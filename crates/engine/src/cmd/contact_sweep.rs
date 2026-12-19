@@ -310,7 +310,7 @@ impl<'g> Placed<'g> {
 /// A box that holds `body`'s contact mesh placed by `frame`: its exact box placed there, grown by how
 /// far the mesh may be off it: twice the record's tolerance, as [`solidcraft_kernel::apart`] grows
 /// it, the mesh's chord, and for rounding a quarter of the least tolerance a pair's boxes are tested
-/// to, as [`super::apart_by_exact_boxes`] does. Where two such boxes are apart, so are the meshes'.
+/// to. Where two such boxes are apart, so are the meshes'.
 /// The whole space where that cannot be told (a box that is empty or not finite).
 fn reach_box(body: &CachedBody, frame: &Mat) -> Aabb3 {
     let off = 2.0 * body.body.tolerance() + body.chord + 0.25 * 1e-4 * body.size.max(1.0);
@@ -466,6 +466,24 @@ pub(super) fn against_bodies(s: &Session, occurrences: &[u64]) -> Result<Vec<Aga
             exact_box: b.exact_box,
         })
         .collect())
+}
+
+/// The exact volume bodies `a` and `b` share, each placed by its frame: one intersection, 0 when
+/// they share none.
+pub(super) fn intersection_volume(
+    (a, fa): (&solidcraft_kernel::Body, Mat),
+    (b, fb): (&solidcraft_kernel::Body, Mat),
+) -> solidcraft_kernel::Result<f64> {
+    let (pa, pb) = (solidcraft_kernel::transform_matrix(a, fa)?, solidcraft_kernel::transform_matrix(b, fb)?);
+    // SMLib's check of the shared part runs here: a part it refuses is not measured.
+    let shared = solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || {
+        solidcraft_kernel::boolean(&pa, &pb, solidcraft_kernel::BoolOp::Intersect)
+    })
+    .0;
+    match shared? {
+        Some(shared) => Ok(solidcraft_kernel::measure(&shared)?.volume),
+        None => Ok(0.0),
+    }
 }
 
 /// A body's exact box where `frame` places it: its eight corners carried there, the least box
@@ -1058,20 +1076,8 @@ impl ContactGeometry {
             return Ok(0.0);
         }
         *booleans = booleans.checked_sub(1).ok_or_else(|| format!("the check's {max_booleans} body intersections ran out"))?;
-        let failed = |e: &dyn std::fmt::Display| format!("the intersection of {} and {} could not be made ({e})", ba.name, bb.name);
-        let (pa, pb) = (
-            solidcraft_kernel::transform_matrix(&ba.body, fa).map_err(|e| failed(&e))?,
-            solidcraft_kernel::transform_matrix(&bb.body, fb).map_err(|e| failed(&e))?,
-        );
-        // SMLib's check of the shared part runs here: a part it refuses is not measured.
-        let shared = solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || {
-            solidcraft_kernel::boolean(&pa, &pb, solidcraft_kernel::BoolOp::Intersect)
-        })
-        .0;
-        match shared.map_err(|e| failed(&e))? {
-            Some(shared) => Ok(solidcraft_kernel::measure(&shared).map_err(|e| failed(&e))?.volume),
-            None => Ok(0.0),
-        }
+        intersection_volume((&ba.body, fa), (&bb.body, fb))
+            .map_err(|e| format!("the intersection of {} and {} could not be made ({e})", ba.name, bb.name))
     }
 
     /// Bracket the depth of the bodies of pair `i` in the given placement. A

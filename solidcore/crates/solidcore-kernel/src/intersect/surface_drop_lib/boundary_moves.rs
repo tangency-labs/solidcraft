@@ -1134,9 +1134,8 @@ fn polygon_bound(
     Ok(Some(spent))
 }
 
-/// Whether flattening the two neighbours of an interior knot
-/// onto `k_pt`'s coordinate along `axis` would bend a strictly
-/// monotone in-domain crossing into a cusp-scale curve.
+/// Whether projecting the handles onto the line through the knot
+/// would reverse the tangent or bend a crossing into a cusp-scale curve.
 ///
 /// Keep the displacement estimate `3 d² / (2 |kc - a|)` for a handle at `a` moved across
 /// to the knot at `kc`. Also check the bend left at the knot. In a cubic `[_, p, a, k]`
@@ -1178,6 +1177,13 @@ pub(super) fn flattening_would_cusp(
         Axis::U => (lo.x, hi.x, Axis::V, hi.y - lo.y),
         Axis::V => (lo.y, hi.y, Axis::U, hi.x - lo.x),
     };
+    // Flattening leaves only the along-boundary component of each
+    // tangent. If both handles lie on the same side of the knot, those
+    // tangents would point in opposite directions, even at an exact contact.
+    let [start, at, end] = [left, k_pt, right].map(|p| coord(p, along_axis));
+    if at < start.min(end) || at > start.max(end) {
+        return true;
+    }
     if !(along_dom.is_finite() && along_dom > 0.0) {
         return false;
     }
@@ -2287,6 +2293,86 @@ mod tests {
                     "{case}"
                 );
                 assert!(small.refused(), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn exact_contact_does_not_project_both_handles_onto_the_same_ray() {
+        for side in 0..4 {
+            let traced = [
+                (0.1, 0.2),
+                (9.5e-7, 0.1),
+                (8e-7, 3e-6),
+                (9e-7, 0.),
+                (8.5e-7, 3e-6),
+                (9.5e-7, 0.1),
+                (0.2, 0.2),
+            ]
+            .map(|(x, y)| map(side, x, y));
+            let mut p = traced;
+            let b = plane(1., 1., 1e-4);
+            fix(&mut p, &[0., 1., 2.], &b);
+            assert_eq!(p, traced, "side {side}");
+            assert_eq!(b.spent(), 0.);
+        }
+    }
+
+    #[test]
+    fn a_one_sided_crossing_keeps_its_exact_contact() {
+        for x in [9.5e-7, 1.1e-6] {
+            let mut p = [
+                (0.1, 0.2),
+                (9.5e-7, 0.1),
+                (9e-7, 1e-5),
+                (9e-7, 0.),
+                (x, 1e-5),
+                (9.5e-7, 0.1),
+                (0.2, 0.2),
+            ]
+            .map(|(x, y)| Point3::new(x, y, 0.));
+            fix_boundary_curves(&mut p, &DOM, 1e-6, 1e-5).unwrap();
+            assert_eq!((p[2].y, p[4].y), (0., 0.), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn restoring_a_crossing_keeps_the_exact_contact_on_the_other_axis() {
+        for side in 0..4 {
+            for reverse in [false, true] {
+                let mut traced = [
+                    (0.1, 0.2),
+                    (9.5e-7, 0.1),
+                    (8e-7, 3e-6),
+                    (9e-7, 0.),
+                    (1e-6, 3e-6),
+                    (9.5e-7, 0.1),
+                    (0.2, 0.2),
+                ]
+                .map(|(x, y)| map(side, x, y));
+                if reverse {
+                    traced.reverse();
+                }
+                let mut p = traced;
+                let bound = plane(1., 1., 1e-4);
+                assert!(fix(&mut p, &[0., 1., 2.], &bound));
+                for i in [2, 4] {
+                    assert_eq!(unmap(side, p[i]), (unmap(side, traced[i]).0, 0.));
+                }
+                let (cross, dot) = turn_through(p[2], p[3], p[4]);
+                assert_eq!(cross, 0.);
+                assert!(dot > 0.);
+                assert!(bound.spent() > 0. && bound.spent() <= bound.budget);
+
+                // At the intermediate budget only the first projection
+                // would fit. It would leave both tangent legs on the same ray.
+                for budget in [1e-6, 1e-10] {
+                    let small = plane(1., 1., budget);
+                    let mut p = traced;
+                    fix(&mut p, &[0., 1., 2.], &small);
+                    assert_eq!(p, traced);
+                    assert_eq!(small.spent(), 0.);
+                }
             }
         }
     }
