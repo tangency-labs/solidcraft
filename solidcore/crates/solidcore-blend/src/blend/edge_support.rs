@@ -47,9 +47,19 @@ pub struct EdgeSupport {
     pub offset: f64,
     /// The parameter of `surface` that runs over the fan between the faces' normals.
     pub fan: FanParameter,
-    /// The pipe is swept about a curve that is neither a line nor a circle ([`swept_support`]):
-    /// it is not clipped where it would fold, so a caller proves its tube regular first.
-    pub swept: bool,
+    /// The pipe is swept about a curve that is neither a line nor a circle ([`swept_support`]).
+    swept: bool,
+}
+
+impl EdgeSupport {
+    /// Whether the pipe is swept about a curve that is neither a line nor a circle
+    /// ([`swept_support`]): such a pipe is not clipped where it would fold, as a torus is, so a
+    /// caller proves its tube regular first; and its fan is the faces' at one parameter carried
+    /// along the edge, so a caller holds a ball to the faces' own normals at its contact.
+    #[must_use]
+    pub fn swept(&self) -> bool {
+        self.swept
+    }
 }
 
 /// The parameter of an edge support that runs over its fan: `U` for a line's bounded cylinder,
@@ -154,7 +164,8 @@ fn clip_at_fold(major: f64, radius: f64, lo: f64, hi: f64) -> Option<(f64, f64)>
 /// The support of the edge `curve` over `ivl` between the faces with outward unit `normals` at
 /// the parameter `at`, for a ball of `radius`: the pipe about the edge over the fan from the
 /// first normal to the second, moved in by its radius toward the centre. About a line or a
-/// circle the pipe is exact; about any other curve it is swept within `fit` ([`swept_support`]).
+/// circle the pipe is exact; about any other curve it is swept, the sweep asked to keep within
+/// `fit` ([`swept_support`]).
 /// `None` where the normals are parallel or span 180 degrees or more, the radius is not positive
 /// and finite, or a curve other than a line or a circle has no B-spline form, cannot be cut to
 /// `ivl` or swept, or `fit` is not positive and finite.
@@ -254,7 +265,7 @@ pub fn edge_support(
 }
 
 /// [`edge_support`] about a curve that is neither a line nor a circle: the arc of `radius` over
-/// the fan swept along the edge within `fit`, kept upright with the first face's normal as its
+/// the fan swept along the edge (the sweep asked to keep within `fit`), kept upright with the first face's normal as its
 /// up ([`BSplineSurface::create_sweep_surface_traced`]): at each section the arc starts from
 /// that normal made square to the edge, the direction the first face's normal has at `at`. The
 /// fan's angle is the normals' at `at`, as for a circle. The swept surface runs along the edge
@@ -272,22 +283,30 @@ fn swept_support(
     if !(fit.is_finite() && fit > 0.0) {
         return Ok(None);
     }
+    // a curve that cannot be cut to the edge, has no tangent there or cannot be swept has no
+    // support, as before; only a cancellation and an unported step stop
+    match sweep_pipe(k, curve, ivl, normals, at, radius, fit) {
+        Err(e) if !e.is_unported_or_cancelled() => Ok(None),
+        made => made,
+    }
+}
+
+/// [`swept_support`]'s construction, its failures not yet read as no support.
+fn sweep_pipe(
+    k: &Kernel,
+    curve: &Curve,
+    ivl: Extent1d,
+    normals: [Vec3; 2],
+    at: f64,
+    radius: f64,
+    fit: f64,
+) -> Result<Option<EdgeSupport>> {
     let Some(path) = curve.bspline_part(k)? else {
         return Ok(None);
     };
     let mut path: BSplineCurve = path.into_owned();
     let mut span = ivl;
-    // a curve that cannot be cut to the edge or swept has no support, as before
-    let none_unless_stopped = |e: SolidError| {
-        if e.is_unported_or_cancelled() {
-            Err(e)
-        } else {
-            Ok(None)
-        }
-    };
-    if let Err(e) = path.trim(k, &mut span, TrimMode::Silent) {
-        return none_unless_stopped(e);
-    }
+    path.trim(k, &mut span, TrimMode::Silent)?;
     let span = path.natural_interval();
     let tangent = |t: f64| -> Result<Vec3> {
         let d = path.evaluate(t, 1, true, true)?;
@@ -300,11 +319,11 @@ fn swept_support(
         d1.unitize()
     };
     // the fan's signed angle about the edge's tangent where the normals were taken
-    let t_at = tangent(at.clamp(span.min(), span.max()))?;
+    let t_at = tangent(at.max(span.min()).min(span.max()))?;
     let square = |n: Vec3, t: Vec3| (n - t * n.dot(t)).unitize();
     let (x_at, n1_at) = (square(normals[0], t_at)?, square(normals[1], t_at)?);
     let sweep = atan2(n1_at.dot(t_at.cross(x_at)), n1_at.dot(x_at)).to_degrees();
-    if sweep.abs() >= 180.0 || sweep == 0.0 {
+    if !sweep.is_finite() || sweep.abs() >= 180.0 || sweep == 0.0 {
         return Ok(None);
     }
     // the arc about the origin, square to the edge's start tangent t0 as the edge lies (the
@@ -330,7 +349,7 @@ fn swept_support(
         sweep.abs(),
         NurbCircleParam::Quadratic,
     )?;
-    let net = match BSplineSurface::create_sweep_surface_traced(
+    let (net, _) = BSplineSurface::create_sweep_surface_traced(
         &section,
         &path,
         None,
@@ -338,10 +357,7 @@ fn swept_support(
         fit,
         None,
         Some(normals[0]),
-    ) {
-        Ok((net, _)) => net,
-        Err(e) => return none_unless_stopped(e),
-    };
+    )?;
     let pipe: Surface = net.into();
     let spine = Curve::from(path);
     finish(
@@ -492,10 +508,15 @@ mod tests {
     }
 
     /// A quarter of the ellipse x^2 / 9 + y^2 / 4 = 1 in z = 0, between a face above it (normal
-    /// +z) and the elliptic wall outside it: its support is the arc over the fan swept along it
-    /// (#16948, a sharp edge neither a line nor a circle). Each of 9 x 9 points of the support
-    /// lies on the ellipse, its pipe's point 0.5 from it, in the fan: above the plane and outside
-    /// the wall, each within the fit's thousand-fold (the drop's own error is far below that).
+    /// +z) and the elliptic wall outside it (#16948, a sharp edge neither a line nor a circle):
+    /// its support is the arc over the fan swept along it. At 9 x 9 points, the support lies on
+    /// the ellipse; along the fan (the second parameter) its foot stays put; the pipe lies the
+    /// radius from it; the fan's ends lie straight up, +z, all along (the first face's normal,
+    /// square to the edge everywhere) and level and outward (the wall's normal at the middle, a
+    /// quarter turn from +z, carried upright); the normal points away from the edge. Each within
+    /// 1e-6, the body's default tolerance, which a support farther from its edge would carry into
+    /// the rail traced on it (the sweep is asked for 1e-8 and keeps within the largest deviation
+    /// the assertion names).
     #[test]
     fn an_ellipse_arc_s_support_is_its_pipe_swept_over_the_fan() {
         let k = k();
@@ -504,13 +525,13 @@ mod tests {
         let curve: Curve = Ellipse::create_canonical(&k, &frame, 3.0, 2.0, Some(&ivl), None)
             .unwrap()
             .into();
-        // the wall's outward normal at 45 degrees: along (2 cos t, 3 sin t)
+        // the wall's outward normal at the middle: along (2 cos t, 3 sin t) at t = 45 degrees
         let wall = Vec3::new(2.0, 3.0, 0.0).unitize().unwrap();
         let (radius, fit) = (0.5, 1e-8);
         let e = edge_support(&k, &curve, ivl, [Vec3::Z, wall], 45.0, radius, fit)
             .unwrap()
             .unwrap();
-        assert!(e.swept);
+        assert!(e.swept());
         assert_eq!(e.fan, FanParameter::V);
         let pipe = OffsetSurface::new(
             &k,
@@ -536,32 +557,54 @@ mod tests {
             assert!(on.success);
             curve.evaluate_point(&k, on.parameter).unwrap()
         };
-        let tol = 1e3 * fit;
+        let tol = 1e-6;
+        // the largest deviation of each kind: off the ellipse, the foot moving along the fan,
+        // the pipe off the radius, the fan's start off +z, its end off level
+        let mut worst = [0.0_f64; 5];
+        let mut keep = |i: usize, x: f64| {
+            if let Some(w) = worst.get_mut(i) {
+                *w = w.max(x.abs());
+            }
+        };
+        let f = |lo: f64, hi: f64, s: usize| lo + (hi - lo) * (s as f64) / 8.0;
         for i in 0..9 {
+            let u = f(d.min().x, d.max().x, i);
+            let first = e
+                .surface
+                .evaluate_point(&k, Point2::new(u, d.min().y))
+                .unwrap();
             for j in 0..9 {
-                let f = |lo: f64, hi: f64, s: usize| lo + (hi - lo) * (s as f64) / 8.0;
-                let uv = Point2::new(f(d.min().x, d.max().x, i), f(d.min().y, d.max().y, j));
+                let v = f(d.min().y, d.max().y, j);
+                let uv = Point2::new(u, v);
                 let on_edge = e.surface.evaluate_point(&k, uv).unwrap();
-                assert!(on_edge.distance(near(on_edge)) < tol, "{uv:?}");
+                keep(0, on_edge.distance(near(on_edge)));
+                keep(1, on_edge.distance(first));
                 let p = pipe.evaluate_point(&k, uv).unwrap();
                 let foot = near(p);
-                assert!((p.distance(foot) - radius).abs() < tol, "{uv:?}");
-                // the support's own normal points away from the edge, as a torus's does
+                keep(2, p.distance(foot) - radius);
                 let n = e
                     .surface
                     .evaluate_normal(&k, uv, Side::Left, Side::Left)
                     .unwrap();
-                assert!(n.dot(p - foot) > 0.0, "{uv:?}");
-                // in the fan: not below the plane, not inside the wall's normal there
+                assert!(
+                    n.dot(p - foot) > 0.0,
+                    "{uv:?}: the normal points at the edge"
+                );
                 let outward = Vec3::new(foot.x / 4.5, foot.y / 2.0, 0.0)
                     .unitize()
                     .unwrap();
-                assert!(
-                    p.z - foot.z > -tol && (p - foot).dot(outward) > -tol,
-                    "{uv:?}"
-                );
+                assert!((p - foot).dot(outward) > -tol, "{uv:?}: inside the wall");
+                // the arc runs from the wall's end of the fan to +z (it turns so that the normal
+                // points away from the edge)
+                if j == 0 {
+                    keep(4, (p.z - foot.z) / radius);
+                }
+                if j == 8 {
+                    keep(3, (p - foot).cross(Vec3::Z).length() / radius);
+                }
             }
         }
+        assert!(worst.iter().all(|&w| w < tol), "{worst:?}");
     }
 
     /// A fan past the pipe's fold is clipped at the fold: its support stays on the edge and its pipe does not pass the axis.
