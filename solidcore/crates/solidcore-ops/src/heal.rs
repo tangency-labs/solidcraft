@@ -1418,10 +1418,11 @@ pub fn heal_face_loops(body: &Body, order: &Order) -> Result<(Option<HealedBody>
     }
     let (record, healed_order) = candidate.to_record()?;
     // the heal removes and creates no face: each face of the copy is one of the body's
+    let source: BTreeMap<_, usize> = copies.iter().enumerate().map(|(ii, &c)| (c, ii)).collect();
     let face_source = healed_order
         .faces
         .iter()
-        .map(|&f| copies.iter().position(|c| *c == f))
+        .map(|f| source.get(f).copied())
         .collect::<Option<Vec<usize>>>()
         .ok_or(Error::Exception)?;
     report.kept = true;

@@ -31,7 +31,7 @@ use crate::topology::brep::p4::{delete_edge, delete_vertex, DeleteEnv};
 use crate::topology::face::p2 as fp2;
 use crate::topology::face::p3 as fp3;
 use crate::topology::loopuse as lu1;
-use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, LoopId, VertexId};
+use crate::topology::{edge, vertex, vertexuse, Brep, EdgeId, FaceId, LoopId, VertexId};
 
 const OP: &str = "heal::face_loops";
 
@@ -127,8 +127,36 @@ fn ends(b: &Brep, edges: &[EdgeId]) -> Result<BTreeSet<VertexId>> {
     Ok(out)
 }
 
+/// Whether every use of `v` is on face `f`: no wire use in the shell, no use on another
+/// face. Only such a vertex goes when a slit of `f` leaves it with no edges; a vertex loop of
+/// another face on it keeps it.
+fn only_on(b: &Brep, v: VertexId, f: FaceId) -> Result<bool> {
+    for vu in vertex::vertexuses(b, v)? {
+        if vertexuse::is_shell_vertexuse(b, vu)? {
+            return Ok(false);
+        }
+        let Some(fu) = vertexuse::faceuse(b, vu)? else {
+            return Ok(false);
+        };
+        if b.faceuse(fu)?.face != Some(f) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// What the first pass found a face needs.
+enum Needs {
+    /// Its slits' edges, deleted in the one edit of all slits.
+    Slits(Vec<Vec<EdgeId>>),
+    /// Its loops' order only, set in the one edit of all reorders.
+    Order,
+}
+
 /// Heals the face loops of `b` the check refuses, where an exact edit fixes them (module
-/// docs). Faces are visited in `b`'s order; the work is bounded by the loops and edges of `b`.
+/// docs). Faces are visited in `b`'s order. All slits are removed in one edit and all faces
+/// reordered in a second, so the topology is refreshed twice whatever the number of faces;
+/// the work is bounded by the loops and edges of `b`, and the stop is checked at each face.
 ///
 /// # Errors
 ///
@@ -137,12 +165,12 @@ fn ends(b: &Brep, edges: &[EdgeId]) -> Result<BTreeSet<VertexId>> {
 /// edited: run it on a copy).
 pub fn heal_face_loops(k: &mut Kernel, b: &mut Brep) -> Result<FaceLoopsHealed> {
     let mut healed = FaceLoopsHealed::default();
-    let faces = b.face_list().to_vec();
-    for f in faces {
+
+    // 1. Which faces fail, and the slits of each: zero-area loops of edges this face alone
+    //    runs along, there and back.
+    let mut failing: Vec<(FaceId, Needs)> = Vec::new();
+    for f in b.face_list().to_vec() {
         k.check_cancelled(OP)?;
-        if b.face(f).is_err() {
-            continue;
-        }
         let Some(loops) = orientations(k, b, f)? else {
             healed
                 .refused_faces
@@ -152,8 +180,6 @@ pub fn heal_face_loops(k: &mut Kernel, b: &mut Brep) -> Result<FaceLoopsHealed> 
         if as_checked(&loops) {
             continue;
         }
-
-        // 1. Slits: zero-area loops of edges this face alone runs along, there and back.
         let has_area = loops.iter().any(|&(_, o)| o != OrientType::Unknown);
         let mut slits: Vec<Vec<EdgeId>> = Vec::new();
         let mut shared = false;
@@ -172,28 +198,55 @@ pub fn heal_face_loops(k: &mut Kernel, b: &mut Brep) -> Result<FaceLoopsHealed> 
                 .push((f, LoopRefusal::ZeroAreaLoopSharesEdges));
             continue;
         }
-        if !slits.is_empty() {
-            let dropped = slits.len();
-            edit_brep(k, b, |k, b, scope| {
-                let mut env = DeleteEnv::from_notify(scope.env);
-                for edges in &slits {
+        failing.push((
+            f,
+            if slits.is_empty() {
+                Needs::Order
+            } else {
+                Needs::Slits(slits)
+            },
+        ));
+    }
+
+    // 2. One edit removes every slit. A slit's edges are its face's alone, so the slits of
+    //    different faces share no edge.
+    if failing.iter().any(|(_, n)| matches!(n, Needs::Slits(_))) {
+        edit_brep(k, b, |k, b, scope| {
+            let mut env = DeleteEnv::from_notify(scope.env);
+            for (f, needs) in &failing {
+                let Needs::Slits(slits) = needs else { continue };
+                for edges in slits {
                     let vertices = ends(b, edges)?;
                     for &e in edges {
                         delete_edge(k, b, &mut env, e, None)?;
                     }
                     // deleting a slit's edges leaves its far ends as vertex loops of the face
                     for v in vertices {
-                        if b.vertex(v).is_ok() && vertex::edges(b, v, None)?.is_empty() {
+                        if b.vertex(v).is_ok()
+                            && vertex::edges(b, v, None)?.is_empty()
+                            && only_on(b, v, *f)?
+                        {
                             delete_vertex(k, b, &mut env, v)?;
                         }
                     }
                 }
-                Ok(())
-            })?;
-            healed.dropped_loops.push((f, dropped));
+            }
+            Ok(())
+        })?;
+        for (f, needs) in &failing {
+            if let Needs::Slits(slits) = needs {
+                healed.dropped_loops.push((*f, slits.len()));
+            }
         }
+    }
 
-        // 2. The one outer loop, first.
+    // 3. The one outer loop of each failing face, first; then one edit sets every order.
+    let mut reorders: Vec<(FaceId, LoopId, Vec<(LoopId, OrientType)>)> = Vec::new();
+    for (f, _) in failing {
+        k.check_cancelled(OP)?;
+        if b.face(f).is_err() {
+            continue;
+        }
         let Some(loops) = orientations(k, b, f)? else {
             healed
                 .refused_faces
@@ -214,30 +267,30 @@ pub fn heal_face_loops(k: &mut Kernel, b: &mut Brep) -> Result<FaceLoopsHealed> 
             .filter(|&&(_, o)| o == OrientType::Same)
             .map(|&(l, _)| l)
             .collect();
-        let outer = match outer.as_slice() {
-            [] => {
-                healed.refused_faces.push((f, LoopRefusal::NoOuterLoop));
-                continue;
-            }
-            [one] => *one,
-            _ => {
-                healed
-                    .refused_faces
-                    .push((f, LoopRefusal::SeveralOuterLoops));
-                continue;
-            }
-        };
+        match outer.as_slice() {
+            [] => healed.refused_faces.push((f, LoopRefusal::NoOuterLoop)),
+            [one] => reorders.push((f, *one, loops)),
+            _ => healed
+                .refused_faces
+                .push((f, LoopRefusal::SeveralOuterLoops)),
+        }
+    }
+    if !reorders.is_empty() {
         edit_brep(k, b, |_, b, _| {
-            crate::topology::trimming_tools::put_loop_first(b, outer)?;
-            for &(l, o) in &loops {
-                let (x, y) = lu1::loop_loopuses(b, l)?;
-                for lu in std::iter::once(x).chain(y) {
-                    lu1::set_orientation(b, lu, o)?;
+            for (_, outer, loops) in &reorders {
+                crate::topology::trimming_tools::put_loop_first(b, *outer)?;
+                for &(l, o) in loops {
+                    let (x, y) = lu1::loop_loopuses(b, l)?;
+                    for lu in std::iter::once(x).chain(y) {
+                        lu1::set_orientation(b, lu, o)?;
+                    }
                 }
             }
             Ok(())
         })?;
-        healed.reordered_faces.push(f);
+        healed
+            .reordered_faces
+            .extend(reorders.iter().map(|&(f, _, _)| f));
     }
     Ok(healed)
 }
