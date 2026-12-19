@@ -194,7 +194,8 @@ fn content_kind(text: &str) -> Option<Content> {
         return Some(Content::Excellon);
     }
     if let Some(f) = head.lines().find_map(|l| l.split_once("TF.FileFunction,").map(|(_, r)| r)) {
-        return Some(Content::Gerber(Some(function_role(f.trim_end_matches(['*', '%'])))));
+        // The attribute ends at its `*`: more commands may follow on the same line.
+        return Some(Content::Gerber(Some(function_role(f.split('*').next().unwrap_or(f).trim()))));
     }
     if head.contains("%FS") || head.contains("%MO") || head.contains("%ADD") {
         return Some(Content::Gerber(None));
