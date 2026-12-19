@@ -2135,8 +2135,24 @@ impl SectionPlane {
 }
 
 /// Commands that only set values: given the values already there, they add no undo step.
-const SETS_A_VALUE: [&str; 6] =
-    ["parameters.change", "appearance.assign", "material.assign", "occurrence.ground", "body.collision", "component.physical_override"];
+const SETS_A_VALUE: &[&str] = &[
+    "parameters.change",
+    "appearance.assign",
+    "material.assign",
+    "occurrence.ground",
+    "body.collision",
+    "component.physical_override",
+    "timeline.suppress",
+    "timeline.roll_to",
+    "config.row",
+    "config.rule",
+    "config.activate",
+    "sheet.manage_rules",
+    "parameters.import",
+    "body.print_face",
+    "contact.enable_sets",
+    "component.rename",
+];
 
 impl Session {
     /// The Section Analysis as an undo step keeps it.
