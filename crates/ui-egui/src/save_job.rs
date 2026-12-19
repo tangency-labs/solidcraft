@@ -1285,6 +1285,7 @@ mod tests {
     use serde_json::{Value, json};
     use std::cell::RefCell;
     use std::rc::Rc;
+    use std::sync::mpsc::{Receiver, Sender};
 
     type HostWrite = (String, Vec<u8>, std::sync::mpsc::Sender<Result<(), String>>);
 
