@@ -1213,6 +1213,63 @@ fn mixed_radius_arc_loop_accepts_a_command_fillet() {
     assert_eq!(measured["bodies"][0]["closed"], true);
 }
 
+/// #9451: a line turning 2.25° into an arc is a corner a round can end at; a
+/// semicircle runs on tangentially and the chain takes it.
+#[test]
+fn issue9451_arc_junction_round_ends_at_a_real_corner() {
+    let line = [[0.82, 0.74, 0.0], [0.24, 0.74, 5.0]];
+    let (mut s, before) = issue9451_block(-0.28);
+    issue9451_fillet(&mut s, &line);
+    let removed = before - volume(&mut s);
+    // R.4 takes a (1 - pi/4)*.4^2 = .03434 section off the bottom line: over its
+    // middle .36 alone that is .0123, over all 1.16 it is .0399. The upright
+    // edge turns only 2.25 degrees, so its own round takes under .001.
+    assert!((0.012..0.06).contains(&removed), "{removed}");
+
+    let (mut s, before) = issue9451_block(-0.28);
+    issue9451_fillet(&mut s, &issue9451_picks(-0.28));
+    let after = volume(&mut s);
+    // The central box [.8,.85] x [1.20,1.28] x [1,9] survives (V=.032). On z in
+    // [1,9] the right upright round alone removes 8*.4^2*(1-pi/4) > .27.
+    assert!((0.032..before - 0.27).contains(&after), "{before} -> {after}");
+}
+
+#[test]
+fn issue9451_truly_tangent_arc_junction_round_follows_chain() {
+    let (mut s, _) = issue9451_block(-0.26);
+    issue9451_fillet(&mut s, &issue9451_picks(-0.26));
+    volume(&mut s);
+    // 15 faces: the 7 the block keeps or trims plus the rounds and corner
+    // patches, the bottom arc's round among them.
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(measured["bodies"][0]["closed"], true);
+    assert_eq!(measured["bodies"][0]["faces"], 15);
+}
+
+/// The 1.16 x 1 x 10 block whose left side is an arc through `through_x`.
+fn issue9451_block(through_x: f64) -> (Session, f64) {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0.24, 0.74], [1.4, 0.74], [1.4, 1.74], [0.24, 1.74]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [0.24, 1.74], "end": [0.24, 0.74], "through": [through_x, 1.24]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "operation": "new", "body_name": "Block"}));
+    let before = volume(&mut s);
+    // The arc's segment holds a radius-.5 semicircle and lies inside the .521
+    // by 1.002 rectangle, so 10*(1.16 + pi/8) <= V < 16.9.
+    assert!((10.0 * (1.16 + std::f64::consts::PI / 8.0) - 1e-6..16.9).contains(&before));
+    (s, before)
+}
+
+/// The top loop, the bottom line and the line's two uprights.
+fn issue9451_picks(through_x: f64) -> [[f64; 3]; 7] {
+    [[0.82, 0.74, 10.0], [1.4, 1.24, 10.0], [0.82, 1.74, 10.0], [through_x, 1.24, 10.0], [0.82, 0.74, 0.0], [1.4, 0.74, 5.0], [0.24, 0.74, 5.0]]
+}
+
+fn issue9451_fillet(s: &mut Session, edges: &[[f64; 3]]) {
+    run(s, "solid.fillet", json!({"edges": edges, "radius": "0.4 mm", "tangent_chain": true}));
+}
+
 /// What a ring's step has cut down into it before the round (#20515).
 #[derive(Clone, Copy)]
 enum StepPocket {
