@@ -1380,6 +1380,42 @@ fn touch(pair: &Pair<'_>, q: &CurvePoint, out: &mut SurfaceIntersection) -> Resu
     Ok(())
 }
 
+/// Fit guarded terminal equator runs without proximity joining or deduplication.
+/// The caller already split periodic seams and proved these are physical
+/// terminals; no isolated tiny run can be discarded by the general link scale.
+pub(crate) fn build_terminal_open(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    patches: [&Patch; 2],
+    runs: &[Vec<CurvePoint>],
+    tol: f64,
+) -> Result<SurfaceIntersection, Error> {
+    let domains = Domains::of(patches)?;
+    let pair = Pair {
+        k,
+        surfaces,
+        domain: domains.domain,
+    };
+    let mut out = SurfaceIntersection::default();
+    for run in runs {
+        if run.len() < 2 || !run.windows(2).all(|p| norm(sub(p[1].p, p[0].p)) > 0.0) {
+            return Err(Error::Unsupported("degenerate terminal equator run"));
+        }
+        let nodes = run.iter().map(Node::of).collect();
+        build_run(
+            &pair,
+            &domains,
+            nodes,
+            false,
+            CurveKind::Crossing,
+            false,
+            tol,
+            &mut out,
+        )?;
+    }
+    Ok(out)
+}
+
 /// The intersection `ssi` found between `patches` (made from `surfaces` by
 /// [`crate::patch::patch`]) as solidcore's intersection curves. `link` is the distance
 /// (absolute) within which two points are one, and `tol` the deviation the spans are

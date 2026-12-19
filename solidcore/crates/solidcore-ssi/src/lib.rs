@@ -154,6 +154,22 @@ pub fn global_surface_intersect(
 ) -> Result<Intersection, Error> {
     let (a, exact_a) = patch::patch_with_exact(k, surface1, domain1)?;
     let (b, exact_b) = patch::patch_with_exact(k, surface2, domain2)?;
+    // A source-bound single-pair equator path owns its terminal events. On any
+    // unsupported chart, unresolved event, or failed fitting, leave legacy SSI
+    // inputs untouched and proceed into the original dispatcher.
+    if let Some(curves) = patch::equator_strip::terminal_pair(
+        k,
+        [surface1, surface2],
+        [&a, &b],
+        [exact_a.as_ref(), exact_b.as_ref()],
+        approx_tol_3d,
+        ang_tol_rad,
+    ) {
+        return Ok(Intersection {
+            curves,
+            vertices: Vec::new(),
+        });
+    }
     let mut options =
         approx_tol_3d.map_or_else(Options::default, |t| shapes::resolving(t, &[&a, &b]));
     options.exact_nets =
