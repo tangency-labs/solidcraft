@@ -88,7 +88,8 @@ pub enum TraceFailure {
     /// The union of the knots of the circular cross section generator's rails and centre
     /// line has two consecutive knots, `knots`, that the B-spline knot fix-up at the kernel's
     /// zero for parameters would merge or spread: no knot vector a B-spline keeps holds every
-    /// curve's knots, and moving a knot moves its curve. The caller's curves
+    /// curve's knots, and moving a knot moves its curve. Also the rails' knots with a station
+    /// refined toward an end where they meet. The caller's curves
     /// ([`ErrorKind::InvalidInput`]); status `SM_ERR`.
     KnotUnionTooClose {
         /// The two consecutive knots of the union.
