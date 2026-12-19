@@ -5592,6 +5592,7 @@ impl SolveApp {
         self.viewport.orbit_free = None;
         // Fit frames the model afresh, as `animate_to` does: a CATIA middle click's centre goes.
         navigation::set_centred_pivot(self, None);
+        self.viewport.fitted_pivot = None;
         let bounds = viewport::view_bounds(self);
         // Framed as the Home button frames: with the navigators' Fit on, that is their shared
         // zoom and centre, so a design opens the way Home shows it (#10091).
@@ -5606,6 +5607,7 @@ impl SolveApp {
         self.cancel_view_animation();
         self.viewport.orbit_free = None;
         navigation::set_centred_pivot(self, None);
+        self.viewport.fitted_pivot = None;
         self.pending_fit = Some((self.cam, bounds, false, false));
         self.fit_waits = 0;
         self.cam = self.fitted_bounds(self.cam, &bounds);
@@ -5732,7 +5734,10 @@ impl SolveApp {
             self.fit_waits = 0;
             if animate {
                 let screen_up_turn = self.cam_anim.as_ref().is_some_and(CameraAnim::is_screen_up_turn);
+                // This frames again the selection a Fit just framed: its orbit point stays (#34648).
+                let fitted_pivot = self.viewport.fitted_pivot.filter(|p| !bounds.is_empty() && *p == bounds.center());
                 self.animate_to(to);
+                self.viewport.fitted_pivot = fitted_pivot;
                 if screen_up_turn {
                     self.cam_anim = self.cam_anim.map(Self::screen_up_turn);
                 }
@@ -5770,6 +5775,7 @@ impl SolveApp {
         self.viewport.orbit_free = None;
         // A view change (Home, Fit, a standard view) lets go of a CATIA middle click's centre.
         navigation::set_centred_pivot(self, None);
+        self.viewport.fitted_pivot = None;
         if !to.is_valid() {
             return;
         }
@@ -5874,6 +5880,7 @@ impl SolveApp {
         }
         self.pending_fit = None;
         let mut to = self.cam;
+        let mut fitted_pivot = None;
         if home {
             to.set_view(StandardView::Iso);
         }
@@ -5897,6 +5904,7 @@ impl SolveApp {
                 Some(bounds) => {
                     self.pending_fit = Some((to, bounds, true, false));
                     to = self.fitted_bounds(to, &bounds);
+                    fitted_pivot = Some(bounds.center()).filter(|c| c.x.is_finite() && c.y.is_finite() && c.z.is_finite());
                 }
                 None => {
                     self.pending_fit = Some((to, viewport::view_bounds(self), true, false));
@@ -5907,6 +5915,9 @@ impl SolveApp {
         let request = self.pending_fit.take();
         self.animate_to(to);
         self.pending_fit = request;
+        // Orbits after Fit turn about the selection it framed (#34648): `animate_to` let go of
+        // any earlier point, and this one stays until the next view change.
+        self.viewport.fitted_pivot = fitted_pivot;
     }
 
     /// Frame `bounds` as Fit frames the selection, leaving the selection as it is.

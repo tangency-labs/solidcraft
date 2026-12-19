@@ -2037,6 +2037,11 @@ pub(crate) fn orbit_custom_gizmo(app: &mut SolveApp, rect: Rect, dx: f64, dy: f6
     }
     let (pivot, kept) = match app.preferences.orbit_around {
         crate::prefs::OrbitAround::Origin => (Some(Vec3::ZERO), (Some(Vec3::ZERO), None)),
+        // Fit framed the selection: with Orbit around the view's centre, turn about its middle until
+        // the next view change (#34648).
+        crate::prefs::OrbitAround::ViewCentre if app.viewport.fitted_pivot.is_some() => {
+            (app.viewport.fitted_pivot, (app.viewport.fitted_pivot, None))
+        }
         crate::prefs::OrbitAround::ViewCentre | crate::prefs::OrbitAround::Cursor => {
             let (p, chosen_at) = kept_view_middle(app, rect, app.viewport.orbit_pivot_at.map(|s| (app.viewport.orbit_pivot, s)));
             (p, (p, chosen_at))
@@ -2134,6 +2139,10 @@ fn orientation_linked(app: &SolveApp) -> bool {
 /// view keeps its own; views whose orientations are linked share one.
 pub(crate) fn set_centred_pivot(app: &mut SolveApp, pivot: Option<Vec3>) {
     app.viewport.centred_pivot = pivot;
+    // A new centre replaces the point a Fit of the selection kept (#34648).
+    if pivot.is_some() {
+        app.viewport.fitted_pivot = None;
+    }
     if orientation_linked(app) {
         app.viewport.linked_centred_pivot = pivot;
     }
@@ -2337,10 +2346,14 @@ fn orbit_pivot(app: &SolveApp, rect: Rect, kept: KeptPivot, at: Pos2) -> (Option
         return (Some(p), (Some(p), None));
     }
     match app.preferences.orbit_around {
-        OrbitAround::ViewCentre => {
-            let (p, chosen_at) = kept_view_middle(app, rect, kept.1.map(|s| (kept.0, s)));
-            (p, (p, chosen_at))
-        }
+        OrbitAround::ViewCentre => match app.viewport.fitted_pivot {
+            // Fit framed the selection: turn about its middle until the next view change (#34648).
+            Some(p) => (Some(p), (Some(p), None)),
+            None => {
+                let (p, chosen_at) = kept_view_middle(app, rect, kept.1.map(|s| (kept.0, s)));
+                (p, (p, chosen_at))
+            }
+        },
         OrbitAround::Origin => (Some(Vec3::ZERO), kept),
         OrbitAround::Cursor => {
             let p = kept.0.unwrap_or_else(|| pivot_under(app, &projection(app, rect), at));
