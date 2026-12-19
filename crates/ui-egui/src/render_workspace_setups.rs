@@ -519,6 +519,8 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 kernel: _,
                 deleted_feature_names: _,
                 user_parameter_groups: _,
+                // Design notes record changes; they draw nothing.
+                design_notes: _,
                 next_id,
                 $($field),*
             } = source.as_ref();

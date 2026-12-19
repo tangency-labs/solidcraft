@@ -34,6 +34,7 @@ mod component_start;
 pub mod config;
 pub mod construct;
 pub mod csv;
+pub mod design_notes;
 pub mod display_opacity;
 pub mod display_quality;
 pub mod display_units;

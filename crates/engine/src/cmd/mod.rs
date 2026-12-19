@@ -55,6 +55,7 @@ mod construct;
 mod construct_auto;
 mod control_net;
 pub(crate) mod delete;
+mod design_notes;
 pub(crate) mod diagnostics;
 mod dogbone;
 mod drag_scope;
@@ -979,6 +980,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(remove_history::COMMANDS.iter());
     v.extend(notes::COMMANDS.iter());
     v.extend(bend_notes::COMMANDS.iter());
+    v.extend(design_notes::COMMANDS.iter());
     v.extend(annotation::COMMANDS.iter());
     v.extend(annotation_check::COMMANDS.iter());
     v.extend(annotation_mode::COMMANDS.iter());
