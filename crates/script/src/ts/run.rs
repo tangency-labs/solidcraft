@@ -419,7 +419,16 @@ delete g.__sc_host; delete g.__sc_print;
 var at = /[ (]{script}:(\d+):(\d+)/;
 function call(name, args) {{
   var m = at.exec(new Error().stack || ''), line = m ? +m[1] : 0, column = m ? +m[2] : 0;
-  var r = JSON.parse(host(name, JSON.stringify(args), line, column));
+  // JSON has no NaN or Infinity: written as they are they became null, which a command reads as a
+  // parameter left out, so a miscalculated depth was a default one and nothing said so.
+  var what = name === 'cmd' && typeof args[0] === 'string' ? args[0] : name;
+  var text = JSON.stringify(args, function (k, v) {{
+    if (typeof v === 'number' && !isFinite(v)) {{
+      throw new RangeError(what + ': ' + (Array.isArray(this) ? 'item ' + k : '`' + k + '`') + ' is ' + v + ', not a number a command can take');
+    }}
+    return v;
+  }});
+  var r = JSON.parse(host(name, text, line, column));
   if (r.fatal) {{ for (;;) {{}} }}
   if ('ok' in r) return r.ok;
   var e;
