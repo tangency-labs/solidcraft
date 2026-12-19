@@ -1,0 +1,1 @@
+boolean: a notch beside a periodic seam retains its meridian and keeps its UV trim on one side (#20537)
