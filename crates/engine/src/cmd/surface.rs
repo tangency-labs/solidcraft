@@ -9350,6 +9350,34 @@ mod tests {
         }
     }
 
+    /// `surface.blend` between two line-arc-line chains, the corners of two flat patches rounded
+    /// r 15, 10 mm apart (#30968): the blend fits its edges within `BLEND_FIT`, so it carries no
+    /// warning, and Stitch sews it to both patches, leaving only their 6 outer edges open.
+    #[test]
+    fn a_blend_between_rounded_corner_chains_fits_them_and_stitches() {
+        let mut s = Session::default();
+        for (name, z, w, h) in [("B", 0, 68, 153), ("A", 10, 42, 126)] {
+            run(&mut s, "sketch.create", json!({"name": format!("Sketch{name}"), "plane": "XY", "offset": z}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [w, 0], [w, h], [0, h], [0, 0]]}));
+            run(&mut s, "sketch.fillet", json!({"a": "l2", "b": "l3", "radius": 15}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"body_name": format!("Patch{name}"), "profiles": [0], "sketch": format!("Sketch{name}")}));
+        }
+        let r = run(
+            &mut s,
+            "surface.blend",
+            json!({
+                "body_name": "BlendChain",
+                "continuity": ["g2", "g2"],
+                "from": {"body": "PatchA", "edges": [[42, 55, 10], [37.6066, 121.6066, 10], [13.5, 126, 10]]},
+                "to": {"body": "PatchB", "edges": [[68, 69, 0], [63.6066, 148.6066, 0], [26.5, 153, 0]]},
+            }),
+        );
+        assert_eq!(r["warning"], json!(null), "{r}");
+        let sewn = run(&mut s, "surface.stitch", json!({"bodies": ["PatchA", "PatchB", "BlendChain"]}));
+        assert_eq!(sewn["warning"], json!("Stitch result `PatchA` remains open (boundary edges: 6)."), "{sewn}");
+    }
+
     /// `surface.blend`: the top rims of two boxes facing each other across a 10 mm gap, bridged
     /// tangentially. The bridge leaves both top faces flat, so it is the sheet between them; the
     /// replies and the timeline carry it, undo takes it back, and `stitch` sews it on.

@@ -24,6 +24,7 @@ use solidcore_record::Vec3;
 use solidcore_record::brep::Brep;
 use solidcraft_geom::bspline::{CurveN, HPoint, NurbsSurface};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::modelling::BLEND_FIT;
 
 use crate::body::Body;
 use crate::continuity_order::Construction;
@@ -1015,8 +1016,6 @@ fn with_breaks(fractions: &[f64], breaks: &[f64]) -> (Vec<f64>, Vec<usize>) {
     (out, marks)
 }
 
-/// How far a blend's boundary may stray from its chains (mm) before it is rebuilt on more stations.
-const BLEND_FIT: f64 = 1e-3;
 /// The most stations a blend is rebuilt on.
 const MAX_REFINED_STATIONS: usize = 641;
 /// The equal steps of their pairing two open chains are read in to find where they turn.
