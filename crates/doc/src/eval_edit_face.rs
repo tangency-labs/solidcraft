@@ -194,7 +194,7 @@ mod tests {
         let net = refused(NetEditRefused::NetChanged { face: 2 }, &base, NetCounts { u: 9, v: 7 });
         assert!(matches!(&net, DocError::Invalid(w) if w.contains("from 7 x 7 to 9 x 7") && w.contains("net_changed")), "{net:?}");
         let plane = refused(NetEditRefused::Net { face: 0, why: NetRefused::NotSpline { kind: "plane" } }, &base, base.count);
-        assert!(matches!(&plane, DocError::Invalid(w) if w.contains("now a plane surface") && w.contains("never converted")), "{plane:?}");
+        assert!(matches!(&plane, DocError::Invalid(w) if w.contains("now a plane surface") && w.contains("no control net to edit")), "{plane:?}");
         let trimmed = refused(NetEditRefused::Net { face: 0, why: NetRefused::Trimmed }, &base, base.count);
         assert!(matches!(&trimmed, DocError::Invalid(w) if w.contains("now trimmed")), "{trimmed:?}");
         assert_eq!(
