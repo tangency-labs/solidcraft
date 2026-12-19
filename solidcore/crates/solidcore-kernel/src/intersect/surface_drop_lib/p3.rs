@@ -1528,27 +1528,34 @@ impl<O: SolutionObject> FailState<'_, O> {
         out: &FailOut<'_, O>,
         propagate: bool,
     ) -> Result<()> {
-        match result {
-            Err(e)
-                if matches!(
-                    e.intersect_failure(),
-                    Some(IntersectFailure::UvPolygonNotInDomain)
-                ) =>
-            {
-                // A failed proof does not imply a failed split. Preserve
-                // the current path and record the reason in the outcome.
-                let path = path_of(record.as_ref());
-                self.set(
-                    record,
-                    3,
-                    DropOutcome::Stopped(DropStop::OutsideDomain),
-                    path,
-                    out,
+        let Err(error) = result else {
+            return Ok(());
+        };
+        let boundary = super::boundary_moves::refused_move(&error);
+        if boundary
+            || matches!(
+                error.intersect_failure(),
+                Some(IntersectFailure::UvPolygonNotInDomain)
+            )
+        {
+            // An inconclusive proof need not mean that the curve left
+            // the domain. Retain the step's status in the record and the typed cause in the error.
+            let path = path_of(record.as_ref());
+            let status = error.sm_status().unwrap_or(crate::error::SM_ERR);
+            self.set(record, 3, DropOutcome::from_status(status), path, out);
+            if boundary && !propagate {
+                return Err(
+                    Failure::new(OP_REFUSED, IntersectFailure::BoundaryFixRefused)
+                        .caused_by(error)
+                        .into_error(),
                 );
-                Err(e)
             }
-            other if propagate => other,
-            other => ignore_status(other),
+            return Err(error);
+        }
+        if propagate {
+            Err(error)
+        } else {
+            ignore_status(Err::<(), _>(error))
         }
     }
 
@@ -2736,6 +2743,36 @@ impl Surface {
             let mut folded_through: Option<usize> = None;
             let mut have_start_uv_tan = false;
             let mut fix_bc_change = false;
+            // A held first span belongs to the trace even when the next
+            // step stops at a seam or an error. Borrow the current buffers
+            // only for the restore, then report any refused polygon intact.
+            macro_rules! restore_lead {
+                ($from:expr, $to:expr) => {
+                    let lead_policy = move_bound
+                        .as_ref()
+                        .map_or(BoundaryPolicy::Unbounded, |b| BoundaryPolicy::Bounded(k, b));
+                    fs.trace_status(
+                        add_to_curve_with_policy(
+                            k,
+                            this,
+                            &s_uv_domain,
+                            &$from,
+                            &$to,
+                            &mut ctrl_poly,
+                            &mut knots,
+                            approx_tol_3d,
+                            uv_tol_x,
+                            uv_tol_y,
+                            &mut out.uv_curves,
+                            &mut fix_bc_change,
+                            lead_policy,
+                        ),
+                        &mut record,
+                        &trace_out!(),
+                        false,
+                    )?;
+                };
+            }
             let seam_t_zero =
                 EFF_ZERO_PARAM * (1.0 + s_interval.min().abs() + s_interval.max().abs());
 
@@ -3040,30 +3077,7 @@ impl Surface {
                         // without the left-out span: the end shortcut below extends its last
                         // knot and a failure records it, as with every span kept)
                         if let Some((sliver_start, sliver_end)) = lead.take() {
-                            let lead_policy =
-                                move_bound.as_ref().map_or(BoundaryPolicy::Unbounded, |b| {
-                                    BoundaryPolicy::Bounded(k, b)
-                                });
-                            fs.trace_status(
-                                add_to_curve_with_policy(
-                                    k,
-                                    this,
-                                    &s_uv_domain,
-                                    &sliver_start,
-                                    &sliver_end,
-                                    &mut ctrl_poly,
-                                    &mut knots,
-                                    approx_tol_3d,
-                                    uv_tol_x,
-                                    uv_tol_y,
-                                    &mut out.uv_curves,
-                                    &mut fix_bc_change,
-                                    lead_policy,
-                                ),
-                                &mut record,
-                                &trace_out!(),
-                                false,
-                            )?;
+                            restore_lead!(sliver_start, sliver_end);
                             last_span = Some(Span::new(sliver_start, sliver_end));
                         }
 
@@ -3732,31 +3746,7 @@ impl Surface {
                                 // Never let a held lead sliver span across a seam wrap or
                                 // touch-and-turn flush: restore it onto the arriving piece first.
                                 if let Some((sliver_start, sliver_end)) = lead.take() {
-                                    let lead_policy = move_bound
-                                        .as_ref()
-                                        .map_or(BoundaryPolicy::Unbounded, |b| {
-                                            BoundaryPolicy::Bounded(k, b)
-                                        });
-                                    fs.trace_status(
-                                        add_to_curve_with_policy(
-                                            k,
-                                            this,
-                                            &s_uv_domain,
-                                            &sliver_start,
-                                            &sliver_end,
-                                            &mut ctrl_poly,
-                                            &mut knots,
-                                            approx_tol_3d,
-                                            uv_tol_x,
-                                            uv_tol_y,
-                                            &mut out.uv_curves,
-                                            &mut fix_bc_change,
-                                            lead_policy,
-                                        ),
-                                        &mut record,
-                                        &trace_out!(),
-                                        false,
-                                    )?;
+                                    restore_lead!(sliver_start, sliver_end);
                                 }
                                 last_span = None;
                                 if let Some(departing_uv) = seam_wrap.wrap_for_outgoing(
@@ -3967,30 +3957,7 @@ impl Surface {
                         // (not upstream: a first span left out is added back, so the failure
                         // records the curve the trace built, as above)
                         if let Some((sliver_start, sliver_end)) = lead.take() {
-                            let lead_policy =
-                                move_bound.as_ref().map_or(BoundaryPolicy::Unbounded, |b| {
-                                    BoundaryPolicy::Bounded(k, b)
-                                });
-                            fs.trace_status(
-                                add_to_curve_with_policy(
-                                    k,
-                                    this,
-                                    &s_uv_domain,
-                                    &sliver_start,
-                                    &sliver_end,
-                                    &mut ctrl_poly,
-                                    &mut knots,
-                                    approx_tol_3d,
-                                    uv_tol_x,
-                                    uv_tol_y,
-                                    &mut out.uv_curves,
-                                    &mut fix_bc_change,
-                                    lead_policy,
-                                ),
-                                &mut record,
-                                &trace_out!(),
-                                false,
-                            )?;
+                            restore_lead!(sliver_start, sliver_end);
                         }
                         fs.set(
                             &mut record,
@@ -4026,29 +3993,7 @@ impl Surface {
             // (not upstream: a first span left out that no span followed is added back,
             // so the curve keeps it, see `clamped_sliver`)
             if let Some((sliver_start, sliver_end)) = lead.take() {
-                let lead_policy = move_bound
-                    .as_ref()
-                    .map_or(BoundaryPolicy::Unbounded, |b| BoundaryPolicy::Bounded(k, b));
-                fs.trace_status(
-                    add_to_curve_with_policy(
-                        k,
-                        this,
-                        &s_uv_domain,
-                        &sliver_start,
-                        &sliver_end,
-                        &mut ctrl_poly,
-                        &mut knots,
-                        approx_tol_3d,
-                        uv_tol_x,
-                        uv_tol_y,
-                        &mut out.uv_curves,
-                        &mut fix_bc_change,
-                        lead_policy,
-                    ),
-                    &mut record,
-                    &trace_out!(),
-                    false,
-                )?;
+                restore_lead!(sliver_start, sliver_end);
             }
 
             // output the curve built for this start point (not upstream: the bounded
@@ -5062,39 +5007,54 @@ mod tests {
                 && (ivls[2].max() - 1.0).abs() < 1e-9,
             "pieces must partition [0, 1]: {ivls:?}"
         );
-        // A refusal at the second seam must stop the enclosing trace,
-        // even though the first piece alone would be a valid result.
-        let mut fail = DropCurveFail::default();
-        super::super::p2::REFUSE_AFTER_PIECE.set(true);
-        let refused = surface.drop_curve_base_in::<NoObject>(
-            &k,
-            &dom,
-            &wave,
-            &wave.natural_interval(),
-            1e-6,
-            true,
-            Some(DropFailRecord {
-                fail: &mut fail,
-                surface: None,
-                curve: None,
-            }),
-            None,
-            None,
-            true,
-        );
-        assert!(!super::super::p2::REFUSE_AFTER_PIECE.replace(false));
-        assert_eq!(
-            refused.err().unwrap().intersect_failure(),
-            Some(&IntersectFailure::UvPolygonNotInDomain)
-        );
-        assert_eq!(fail.outcome, DropOutcome::Stopped(DropStop::OutsideDomain));
-        assert_eq!(fail.create_path_type, CreateUvTrimCurvePathType::Unknown);
-        assert!(fail.knots.len() >= 2);
-        assert_eq!(fail.ctrl_poly.len(), 3 * (fail.knots.len() - 1) + 1);
-        assert_eq!(fail.uv_curves.len(), 1);
-        assert_eq!(fail.knots.first(), Some(&ivls[1].min()));
-        assert_eq!(fail.knots.last(), Some(&ivls[1].max()));
-
+        // A refusal at the second seam or final flush must stop
+        // the enclosing trace and preserve all pending diagnostics.
+        let movement = IntersectFailure::MoveNotProved { budget: 0. };
+        for (pieces, reason) in [
+            (1, IntersectFailure::UvPolygonNotInDomain),
+            (1, movement),
+            (2, movement),
+        ] {
+            let mut fail = DropCurveFail::default();
+            super::super::p2::REFUSE_AFTER_PIECE.set(Some((pieces, reason)));
+            let refused = surface.drop_curve_base_in::<NoObject>(
+                &k,
+                &dom,
+                &wave,
+                &wave.natural_interval(),
+                1e-6,
+                true,
+                Some(DropFailRecord {
+                    fail: &mut fail,
+                    surface: None,
+                    curve: None,
+                }),
+                None,
+                None,
+                true,
+            );
+            assert_eq!(super::super::p2::REFUSE_AFTER_PIECE.take(), None);
+            let err = refused.err().unwrap();
+            let cause = if pieces == 1 && reason == movement {
+                assert_eq!(
+                    err.intersect_failure(),
+                    Some(&IntersectFailure::BoundaryFixRefused)
+                );
+                err.cause().unwrap()
+            } else {
+                &err
+            };
+            assert_eq!(cause.intersect_failure(), Some(&reason));
+            assert_eq!(fail.outcome.status(), cause.sm_status().unwrap());
+            assert_ne!(fail.outcome, DropOutcome::Stopped(DropStop::OutsideDomain));
+            assert!(matches!(fail.outcome, DropOutcome::Stopped(_)));
+            assert_eq!(fail.create_path_type, CreateUvTrimCurvePathType::Unknown);
+            assert!(fail.knots.len() >= 2);
+            assert_eq!(fail.ctrl_poly.len(), 3 * (fail.knots.len() - 1) + 1);
+            assert_eq!(fail.uv_curves.len(), pieces);
+            assert_eq!(fail.knots.first(), Some(&ivls[pieces].min()));
+            assert_eq!(fail.knots.last(), Some(&ivls[pieces].max()));
+        }
         for pair in dropped.uv_curves.windows(2) {
             let end_prev = pair[0]
                 .evaluate_point(&k, pair[0].natural_interval().max())

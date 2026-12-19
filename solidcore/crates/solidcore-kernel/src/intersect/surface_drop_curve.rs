@@ -105,8 +105,8 @@ use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::intersect::surface_drop_lib::p3::DropSolveContext;
 use crate::intersect::surface_tracer::{
-    flush_curve, trace_curve_base, NextPoint, SurfaceTrace, SurfaceTracer, TraceOutput, TracePoint,
-    TracePointId, TracePointType,
+    flush_curve_in, trace_curve_base, NextPoint, SurfaceTrace, SurfaceTracer, TraceOutput,
+    TracePoint, TracePointId, TracePointType,
 };
 use crate::kernel::Kernel;
 use crate::math::{EFF_ZERO, EFF_ZERO_DEG, EFF_ZERO_SQ, EFF_ZERO_SQRT};
@@ -1899,6 +1899,21 @@ impl<'s> SurfaceDropCurve<'s> {
             ) {
                 Ok(d) => Some(d),
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                // A failed containment or movement proof applies to the
+                // entire interval. The base tracer stops at the first
+                // boundary and could report just that prefix as success.
+                Err(e)
+                    if super::surface_drop_lib::boundary_moves::refused_move(&e)
+                        || matches!(
+                            e.intersect_failure(),
+                            Some(
+                                IntersectFailure::UvPolygonNotInDomain
+                                    | IntersectFailure::BoundaryFixRefused
+                            )
+                        ) =>
+                {
+                    return Err(e)
+                }
                 Err(_) => None,
             };
 
@@ -1944,7 +1959,7 @@ impl<'s> SurfaceDropCurve<'s> {
                 // (end test, AddStartPoint). The port's id `Vec`s do not model that
                 // aliasing; the harness reports such a start list as -3 on both sides.
                 match trace_curve_base(self, k, start, &out.curves_3d) {
-                    Ok(()) => flush_curve(k, &mut self.base, out, Some(self.curve))?,
+                    Ok(()) => flush_curve_in(k, &mut self.base, out, Some(self.curve), true)?,
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                     Err(_) => {}
                 }
@@ -2540,6 +2555,34 @@ mod tests {
         t.interior_curves(&Kernel::default(), &mut out).unwrap();
         assert_eq!(out.uv_curves.len(), 1);
         assert_eq!(out.max_drop_dists.len(), 1);
+    }
+
+    #[test]
+    fn trace_preserves_a_failed_boundary_proof() {
+        use crate::intersect::surface_drop_lib::p2::REFUSE_AFTER_PIECE;
+        let k = &Kernel::default();
+        let s = arch();
+        let dom = Extent2d::from_bounds(0., 0., 1., 1.);
+        let c = segment(Vec3::new(0.5, 0.25, 0.5), Vec3::new(0.75, 0.75, 0.375));
+        let mut t = SurfaceDropCurve::new(k, &s, &dom, &c, &c.natural_interval()).unwrap();
+        t.curve_breaks = Some(vec![c.natural_interval().max()]);
+        let mut p = TracePoint::zeroed();
+        p.curve_parameter = c.natural_interval().min();
+        t.compute_point_values_with_prev(k, Vec2::new(0.5, 0.25), &mut p, None)
+            .unwrap();
+        let id = t.base.new_point(p);
+        let mut out = TraceOutput::default();
+        REFUSE_AFTER_PIECE.set(Some((0, IntersectFailure::NotFinite)));
+        let result = t.trace_curve_2(k, id, &mut out);
+        assert!(
+            REFUSE_AFTER_PIECE.take().is_none(),
+            "the drop must reach its final flush"
+        );
+        assert_eq!(
+            result.unwrap_err().intersect_failure(),
+            Some(&IntersectFailure::NotFinite)
+        );
+        assert!(out.curves_3d.is_empty() && out.uv_curves.is_empty());
     }
 
     /// The arch `(u, v, 2u(1 - u))` over `[0, 1]^2`, a B-spline: quadratic in `u`,

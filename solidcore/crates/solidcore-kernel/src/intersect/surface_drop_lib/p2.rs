@@ -1346,7 +1346,7 @@ fn prove_uv_domain(polygon: &[Point3], domain: &Extent2d) -> Result<()> {
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static REFUSE_AFTER_PIECE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(in crate::intersect) static REFUSE_AFTER_PIECE: std::cell::Cell<Option<(usize,IntersectFailure)>> = const {std::cell::Cell::new(None)};
 }
 
 /// Flush with an explicit construction policy, including an unchanged, domain-proved
@@ -1368,8 +1368,12 @@ pub(crate) fn flush_curve_with_policy(
     }
 
     #[cfg(test)]
-    if !curves.is_empty() && REFUSE_AFTER_PIECE.replace(false) {
-        return Err(SolidError::intersect_uv_polygon_not_in_domain(OP_ADD));
+    if let Some((_, reason)) = REFUSE_AFTER_PIECE
+        .get()
+        .filter(|(count, _)| *count == curves.len())
+    {
+        REFUSE_AFTER_PIECE.set(None);
+        return Err(SolidError::intersect(OP_ADD, reason));
     }
 
     // postprocess the curve (not upstream: bounded moves where the surface allows it)

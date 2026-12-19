@@ -1046,56 +1046,37 @@ pub(super) const RUNS_ALONG: f64 = 1.0;
 /// direction; the inner neighbour of an end
 /// point on a boundary is clamped into the domain. Returns whether a boundary
 /// adjustment was made (`rbFixBCChange` is only ever set); fewer than four points
-/// change nothing. Where a guard keeps an interior knot point's handles off the projection
-/// upstream makes (it would reverse the tangent or bend a crossing into a cusp), the spans
-/// about it are not upstream's, and handles inside prove nothing of their other control
-/// points: both spans must be proved inside the domain.
+/// change nothing. Check all spans, since projecting the two neighbours
+/// leaves the far handles unconstrained. If the proposed changes lose
+/// containment, keep the original only when it passes the same check.
 ///
 /// # Errors
 ///
 /// [`SolidError::InvalidInput`] for `3k` points (`k >= 2`), which upstream reads past
-/// (see the module notes); [`IntersectFailure::UvPolygonNotInDomain`] where such a span is
-/// not proved inside (the polygon is then left as given).
+/// (see the module notes). [`IntersectFailure::UvPolygonNotInDomain`] if neither
+/// curve is proved inside. The polygon is then left as given.
 pub fn fix_boundary_curves(
     ctrl_poly: &mut [Point3],
     uv_domain: &Extent2d,
     uv_tol_x: f64,
     uv_tol_y: f64,
 ) -> Result<bool> {
-    use super::boundary_moves::{coord, span_inside, Axis};
-
+    use super::boundary_moves::polygon_inside;
+    if ctrl_poly.len() < 4 {
+        return Ok(false);
+    }
     let traced = ctrl_poly.to_vec();
     let changed = propose_boundary_curves(ctrl_poly, &traced, uv_domain, uv_tol_x, uv_tol_y)?;
-    // Inspect the final handles: a later adjustment can undo a projection.
-    for pair in ctrl_poly.windows(7).step_by(3) {
-        let &[a, b, c, k, d, e, f] = pair else {
-            return Err(SolidError::invalid_input(
-                OP_FIX_CURVES,
-                "control point index",
-            ));
-        };
-        let kept = [
-            (Axis::U, uv_domain.u_interval(), uv_tol_x),
-            (Axis::V, uv_domain.v_interval(), uv_tol_y),
-        ]
-        .into_iter()
-        .any(|(axis, interval, tol)| {
-            let v = coord(k, axis);
-            (v < interval.min() + tol || v > interval.max() - tol)
-                && (coord(c, axis) != v || coord(d, axis) != v)
-        });
-        if kept && !(span_inside([a, b, c, k], uv_domain) && span_inside([k, d, e, f], uv_domain)) {
-            ctrl_poly.copy_from_slice(&traced);
-            // Shortening a handle on one axis can push a contained curve
-            // outside on the other. Fall back only if every original span
-            // is certified, including any earlier boundary adjustments.
-            if super::boundary_moves::polygon_inside(None, &traced, uv_domain)? {
-                return Ok(false);
-            }
-            return Err(SolidError::intersect_uv_polygon_not_in_domain(
-                OP_FIX_CURVES,
-            ));
+    // A projected tangent constrains only one handle of each span.
+    // Certify the complete result before committing any edits.
+    if !polygon_inside(None, ctrl_poly, uv_domain)? {
+        ctrl_poly.copy_from_slice(&traced);
+        if polygon_inside(None, &traced, uv_domain)? {
+            return Ok(false);
         }
+        return Err(SolidError::intersect_uv_polygon_not_in_domain(
+            OP_FIX_CURVES,
+        ));
     }
     Ok(changed)
 }
@@ -2146,6 +2127,19 @@ mod tests {
             );
             (r, p, knots, curves)
         };
+
+        // A projection that succeeds locally still needs a proof
+        // for its far handle. At t = 1/3 the first span reaches 29/27.
+        let mut projected = polygon(2.25);
+        projected[4].x = 0.55;
+        let (r, p, knots, curves) = flush(&projected);
+        assert_eq!(
+            r.unwrap_err().intersect_failure(),
+            Some(&IntersectFailure::UvPolygonNotInDomain)
+        );
+        assert!(curves.is_empty());
+        assert_eq!(p, projected);
+        assert_eq!(knots, [0., 1., 2.]);
 
         for knot_v in [0.0, 5e-7] {
             let mut outside = polygon(1.75);

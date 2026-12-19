@@ -119,6 +119,19 @@ use core::cell::Cell;
 
 const OP: &str = "intersect::surface_drop_lib::fix_boundary_curves_bounded";
 
+/// The bounded fix could not certify a move, including invalid input at
+/// the last flush. Neither a seam split nor a fallback may discard it.
+pub(in crate::intersect) fn refused_move(error: &SolidError) -> bool {
+    matches!(
+        error.intersect_failure(),
+        Some(
+            IntersectFailure::MoveNotProved { .. }
+                | IntersectFailure::NotFinite
+                | IntersectFailure::EmptyDomain
+        )
+    )
+}
+
 /// The largest Bernstein basis value of an interior control point of a cubic Bezier span
 /// (`B_1(1/3) = B_2(2/3) = 4/9`), rounded up.
 fn interior_basis_max() -> f64 {
@@ -1106,18 +1119,26 @@ pub fn fix_boundary_curves_bounded(
 /// interval cannot be improved by further splitting. The budget limits total
 /// work even at a tangency to a domain boundary.
 fn coordinate_inside(points: [f64; 4], lo: f64, hi: f64) -> bool {
-    fn prove([a, b, c, d]: [Ivl; 4], lo: f64, hi: f64, left: &mut u32) -> bool {
-        let inside = |x: Ivl| lo <= x.lo && x.hi <= hi;
+    let mut splits = f64::MANTISSA_DIGITS;
+    let mut pending = Vec::new();
+    let mut span = points.map(|v| Ivl::new(v, v));
+    let inside = |x: Ivl| lo <= x.lo && x.hi <= hi;
+    loop {
+        let [a, b, c, d] = span;
         if !inside(a) || !inside(d) {
             return false;
         }
         if inside(b) && inside(c) {
-            return true;
+            let Some(next) = pending.pop() else {
+                return true;
+            };
+            span = next;
+            continue;
         }
-        if *left == 0 {
+        if splits == 0 {
             return false;
         }
-        *left -= 1;
+        splits -= 1;
         let half = |x: Ivl, y: Ivl| {
             if x.lo == y.lo && x.hi == y.hi {
                 x
@@ -1128,10 +1149,9 @@ fn coordinate_inside(points: [f64; 4], lo: f64, hi: f64) -> bool {
         let (ab, bc, cd) = (half(a, b), half(b, c), half(c, d));
         let (abc, bcd) = (half(ab, bc), half(bc, cd));
         let mid = half(abc, bcd);
-        prove([a, ab, abc, mid], lo, hi, left) && prove([mid, bcd, cd, d], lo, hi, left)
+        pending.push([mid, bcd, cd, d]);
+        span = [a, ab, abc, mid];
     }
-    let mut splits = f64::MANTISSA_DIGITS;
-    prove(points.map(|v| Ivl::new(v, v)), lo, hi, &mut splits)
 }
 
 /// Prove the curve is inside, even if its control polygon is not.
@@ -1142,7 +1162,7 @@ pub(super) fn span_inside(span: [Point3; 4], dom: &Extent2d) -> bool {
 }
 
 /// Prove all traced spans before undoing a domain-breaking repair.
-pub(super) fn polygon_inside(
+pub(in crate::intersect) fn polygon_inside(
     k: Option<&Kernel>,
     polygon: &[Point3],
     dom: &Extent2d,
@@ -1223,6 +1243,14 @@ pub(super) fn flattening_would_cusp(
     dom: &Extent2d,
     (uv_tol_x, uv_tol_y): (f64, f64),
 ) -> bool {
+    // A handle directly across the boundary loses its entire
+    // tangent when projected, even if the other leg points forward.
+    if [left, right]
+        .into_iter()
+        .any(|h| collapses_leg(h, k_pt, axis, coord(k_pt, axis)))
+    {
+        return true;
+    }
     let [a_pt, b_pt] = [left, right].map(|p| handle_into_domain(p, k_pt, dom));
     let (lo, hi) = (dom.min(), dom.max());
     let (l, h, along_axis) = match axis {
@@ -1907,6 +1935,7 @@ mod tests {
         let mut p = poly(0, (0.45, f64::NAN), (0.5, 0.0), (0.55, 0.3));
         let e = bounded(&mut p, &[0.0, 1.0, 2.0], &DOM, &b).unwrap_err();
         assert_eq!(e.intersect_failure(), Some(&IntersectFailure::NotFinite));
+        assert!(refused_move(&e));
         assert_eq!(
             crate::error::upstream_status(&e),
             Some(crate::error::SM_ERR)
@@ -2057,6 +2086,7 @@ mod tests {
         let dom = Extent2d::from_bounds(0.0, f64::NAN, 1.0, 1.0);
         let e = bounded(&mut p, &[0.0, 1.0, 2.0], &dom, &b).unwrap_err();
         assert_eq!(e.intersect_failure(), Some(&IntersectFailure::EmptyDomain));
+        assert!(refused_move(&e));
         assert_eq!(
             crate::error::upstream_status(&e),
             Some(crate::error::SM_ERR)
@@ -2532,8 +2562,23 @@ mod tests {
                 (0.2, 0.2),
             ]
             .map(|(x, y)| Point3::new(x, y, 0.));
+            let mut limited = p;
+            fix_boundary_curves_bounded(
+                &Kernel::default(),
+                &mut limited,
+                &[0., 1., 2.],
+                &DOM,
+                1e-6,
+                1e-5,
+                &plane(1., 1., 1e-4),
+            )
+            .unwrap();
             fix_boundary_curves(&mut p, &DOM, 1e-6, 1e-5).unwrap();
-            assert_eq!((p[2].y, p[4].y), (0., 0.), "{p:?}");
+            for p in [p, limited] {
+                assert_ne!(p[2], p[3], "incoming tangent vanished: {p:?}");
+                assert_ne!(p[4], p[3], "outgoing tangent vanished: {p:?}");
+                assert_eq!(p[3].y, 0.);
+            }
         }
     }
 

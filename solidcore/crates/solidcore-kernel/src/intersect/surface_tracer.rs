@@ -1485,6 +1485,34 @@ pub fn flush_curve(
     out: &mut TraceOutput,
     opt_curve: Option<&Curve>,
 ) -> Result<()> {
+    flush_curve_in(k, t, out, opt_curve, false)
+}
+
+/// Only a drop must stay on the face. A reference
+/// curve by itself asks for distance measurements, not confinement.
+pub(super) fn flush_curve_in(
+    k: &Kernel,
+    t: &mut SurfaceTracer<'_>,
+    out: &mut TraceOutput,
+    opt_curve: Option<&Curve>,
+    confine: bool,
+) -> Result<()> {
+    // A tangent point is the constant cubic. Prove the whole interpolant
+    // before appending either curve, including its endpoint coordinates.
+    let check_uv = |polygon: &[Point3]| -> Result<()> {
+        if confine
+            && !super::surface_drop_lib::boundary_moves::polygon_inside(
+                Some(k),
+                polygon,
+                &t.uv_domain,
+            )?
+        {
+            return Err(SolidError::intersect_uv_polygon_not_in_domain(
+                "intersect::surface_tracer::flush_curve",
+            ));
+        }
+        Ok(())
+    };
     // Grab the m_vCurvePoints list into an array and clear out the list.
     let ids = core::mem::take(&mut t.curve_points);
     let pnts: Vec<TracePoint> = ids
@@ -1513,6 +1541,7 @@ pub fn flush_curve(
                 })
             };
 
+            check_uv(&[curr.uv_point_3d(); 4])?;
             // construct the degenerate BSplineCurve
             let bsp_3d = degenerate(3, curr.curve_3d[0])?;
             out.curves_3d.push(Curve::from(bsp_3d));
@@ -1638,6 +1667,8 @@ pub fn flush_curve(
             }
         }
     }
+
+    check_uv(&ctrl_uv)?;
 
     // set output
     flush_crv(3, &ctrl_3d, &knots, &mut out.curves_3d)?;
@@ -2293,6 +2324,57 @@ mod tests {
         assert_eq!(out.uv_curves.len(), 1);
         assert_eq!(out.max_drop_dists, vec![0.5]);
         assert_eq!(out.deviations, vec![0.25]);
+
+        t.point_mut(id).unwrap().curve_uv[0].y = f64::NAN;
+        t.add_point_to_curve(id);
+        let mut out = TraceOutput::default();
+        let err = flush_curve_in(k, &mut t, &mut out, None, true).unwrap_err();
+        assert_eq!(
+            err.intersect_failure(),
+            Some(&IntersectFailure::UvPolygonNotInDomain)
+        );
+        assert!(out.curves_3d.is_empty() && out.uv_curves.is_empty());
+    }
+
+    #[test]
+    fn fallback_drop_checks_the_whole_uv_span_before_storing_either_curve() {
+        use crate::curve::line::Line;
+        let k = &Kernel::default();
+        let s = plane();
+        let d = Extent2d::from_bounds(0., 0., 10., 10.);
+        let at = |x| Vec3::new(x, 1., 0.);
+        let line = Curve::from(Line::create_line_segment(3, at(0.), at(1.), None).unwrap());
+        for (slope, bounded) in [(0., true), (-6., false), (-6., true)] {
+            let mut t = SurfaceTracer::new(k, &s, &d).unwrap();
+            let mut out = TraceOutput::default();
+            // The ends are inside. Opposite slopes of magnitude six
+            // make the midpoint fall to V = -1/2.
+            for (x, dy) in [(0., slope), (1., -slope)] {
+                let mut p = TracePoint::new();
+                p.curve_parameter = x;
+                p.curve_3d = [at(x), Vec3::new(1., 0., 0.), Vec3::ZERO];
+                p.curve_uv = [Vec2::new(x, 1.), Vec2::new(1., dy), Vec2::ZERO];
+                let id = t.new_point(p);
+                t.add_point_to_curve(id);
+            }
+            let result = if bounded {
+                flush_curve_in(k, &mut t, &mut out, Some(&line), true)
+            } else {
+                flush_curve(k, &mut t, &mut out, Some(&line))
+            };
+            if !bounded || slope == 0. {
+                result.unwrap();
+                assert_eq!(out.uv_curves.len(), 1);
+                assert_eq!(out.curves_3d.len(), 1);
+            } else {
+                assert_eq!(
+                    result.unwrap_err().intersect_failure(),
+                    Some(&IntersectFailure::UvPolygonNotInDomain)
+                );
+                assert!(out.uv_curves.is_empty() && out.curves_3d.is_empty());
+                assert!(out.deviations.is_empty() && out.max_drop_dists.is_empty());
+            }
+        }
     }
 
     #[test]
