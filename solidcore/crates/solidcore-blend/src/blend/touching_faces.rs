@@ -450,6 +450,10 @@ fn on_rail(b: &Brep, e: EdgeId, at: Point3, axis: Vec3, tol: f64) -> Result<bool
 /// the round and its end edges are the same either way. A straight rail is known by its two
 /// ends alone, which a piece beside another face along the line passes too: it stays one edge.
 ///
+/// For a bore, both ends of each piece must lie in the half turn centred on the
+/// contact, as swept by the operations layer. The same supports can meet again
+/// on the opposite side of the bore.
+///
 /// # Errors
 /// Failures reading the B-rep.
 pub fn round_face(
@@ -471,9 +475,15 @@ pub fn round_face(
         let (Some(start), Some(end)) = edge::start_end_vertices(b, e)? else {
             return Ok(false);
         };
+        // A second round can share the same plane and bore. Our half
+        // turn lies on the contact's side of the diameter through its caps.
+        let toward_contact = (round.at - origin).unitize()?;
         for v in [start, end] {
             let d = vertex::point(b, v)? - centre;
-            if d.dot(round.reference).abs() > tol || (d.length() - radius).abs() > tol {
+            if d.dot(toward_contact) < -tol
+                || d.dot(round.reference).abs() > tol
+                || (d.length() - radius).abs() > tol
+            {
                 return Ok(false);
             }
         }

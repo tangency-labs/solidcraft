@@ -30977,6 +30977,40 @@ fn bevel_with_a_touching_bore(sign: f64) -> Body {
     boolean(plate, bore, BooleanOp::Subtract).unwrap().unwrap()
 }
 
+/// Two plates share the same plane and cylindrical support. The rounds on
+/// opposite sides of the bore must each find their own two rails.
+#[test]
+fn opposite_touching_bores_keep_their_own_rounds() {
+    use solidcore_ops::{
+        boolean::{boolean, union_all_with},
+        BooleanOp, Contract,
+    };
+    all_fixes();
+    let plate = |sign| {
+        let gap = make_box([-21., -1., -1.], [42., 2., 17.]).unwrap();
+        boolean(bevel_with_a_touching_bore(sign), gap, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let single = plate(1.);
+    let (made, one) = round_through_the_touch(&single);
+    assert_eq!(made, Ok(vec![false; 4]));
+
+    let both = union_all_with(vec![plate(1.), plate(-1.)], Contract::Proved).unwrap();
+    let mut edges = Vec::new();
+    for sign in [1., -1.] {
+        let pick = edge_at(&both, [2.4, sign * 3.2, 14.2]);
+        let chain = tangent_chain(&both, None, &[pick], &[], PI / 360.).unwrap();
+        assert_eq!(chain.members.len(), 4);
+        edges.extend(chain.members);
+    }
+    let made = blend(&both, Blend::Round, &edges, &[0.2], &[], Corners::Filled).unwrap();
+    assert_eq!(made.dropped, vec![false; 8]);
+    assert!(both.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(both.solid_count().unwrap(), 2);
+    assert!(rel(volume(&both), 2. * one) < 1e-9);
+}
+
 /// The half-turn cutter reaches past the bevel. It envelops the near cube
 /// without leaving any face of its own there. The far cube is clear.
 #[test]
