@@ -41,6 +41,7 @@ use crate::nurbs::crv_basic::CONIC_ANGLE_TOL_DEG;
 use crate::nurbs::crv_common::DEFAULT_ANGLE_TOL;
 
 mod crossing;
+mod rational_area;
 
 pub use crossing::{loop_crosses, near_miss};
 pub use crossing::{on_arc, on_seg};
@@ -846,7 +847,7 @@ impl Seg2 {
                 let tri_err = gamma(6) * (u.x * v.y).abs().max((u.y * v.x).abs());
                 Some((value, gamma(8) * size + tri.abs() * fb + tri_err * f))
             }
-            Seg2::Rational { .. } => rational_area_term(&self.spans()?.pop()?),
+            Seg2::Rational { .. } => rational_area::green(&self.spans()?.pop()?),
             Seg2::Cubic { .. } | Seg2::Bezier { .. } => {
                 let span = self.spans()?.pop()?;
                 let x: Vec<f64> = span.iter().map(|p| p[0]).collect();
@@ -863,55 +864,6 @@ impl Seg2 {
             }
         }
     }
-}
-
-/// Green's term of the rational span `span` (homogeneous `A(t) = (X, Y, k)`),
-/// `1/2 ∫ (X Y' - Y X') / k² dt` over 0…1: eight-point Gauss–Legendre on 32 equal pieces. Its
-/// bound is the gap to the same rule on 16 pieces (the rule's error falls as the 16th power of
-/// the piece, so the gap is far above the finer rule's own error for an integrand this smooth:
-/// positive weights keep `k` away from zero) plus the rounding of the samples, `γ(8 n + 32)` of
-/// their summed size for degree `n`. `None` for a weight sum that is not positive or a result
-/// that is not finite.
-fn rational_area_term(span: &[H2]) -> Option<(f64, f64)> {
-    let diff: Vec<H2> = span
-        .windows(2)
-        .map(|x| match x {
-            [a, b] => [b[0] - a[0], b[1] - a[1], b[2] - a[2]],
-            _ => [0.0; 3],
-        })
-        .collect();
-    #[allow(clippy::cast_precision_loss)]
-    let n = diff.len() as f64;
-    let integrand = |t: f64| -> Option<(f64, f64)> {
-        let a = casteljau(span, t);
-        let d = casteljau(&diff, t);
-        let (dx, dy) = (d[0] * n, d[1] * n);
-        let k = a[2];
-        if !(k > 0.0 && k.is_finite()) {
-            return None;
-        }
-        let (p, q) = (a[0] * dy, a[1] * dx);
-        Some(((p - q) / (k * k), (p.abs() + q.abs()) / (k * k)))
-    };
-    let rule = |pieces: u32| -> Option<(f64, f64)> {
-        let step = 1.0 / f64::from(pieces);
-        let (mut value, mut size) = (0.0, 0.0);
-        for i in 0..pieces {
-            let mid = step * (f64::from(i) + 0.5);
-            for (x, wt) in crate::sweep::skin_ends::GAUSS_8 {
-                let (v, m) = integrand(mid + x * step * 0.5)?;
-                value += v * wt * step * 0.5;
-                size += m * wt * step * 0.5;
-            }
-        }
-        Some((value, size))
-    };
-    let (fine, size) = rule(32)?;
-    let (coarse, _) = rule(16)?;
-    let ops = 8 * diff.len() + 32;
-    let value = fine * 0.5;
-    let bound = ((fine - coarse).abs() + gamma(ops) * size) * 0.5;
-    (value.is_finite() && bound.is_finite()).then_some((value, bound))
 }
 
 /// `θ - sin θ`, and whether it was read directly (`false`: by its series, for `|θ| < 1/2`,
