@@ -48,6 +48,7 @@ use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::sheet::turn_over_sheet;
 use solidcore::{Brep, EntityRef, FaceId, Kernel, SolidError, Vec3};
 
+use crate::blend::SplitEnds;
 use crate::body::{finish_closed, finish_proved, finish_under, Body, Contract, Expect, Proof};
 use crate::error::status as kernel_status;
 use crate::order::{self, Order};
@@ -729,6 +730,38 @@ pub fn offset_faces_with(
     if !distance_ok(distance) || faces.is_empty() {
         return Err(Error::Argument);
     }
+    let note = crate::session::note();
+    match offset_faces_in(body, order, faces, distance, contract, SplitEnds::No) {
+        // (not upstream, tangency-labs/solidcraft#34108) a move whose blends, put back, left
+        // no valid body (its pointer check failing): moved again with the put-back building an
+        // End across a notch split along the notch's line, as a fillet's second try does
+        // ([`crate::blend`]'s `SplitEnds`). Only here, so that a move the first put-back
+        // builds keeps its result.
+        Err(refused @ Error::NotSolidBecause(crate::SolidTest::PointersInvalid)) => {
+            match offset_faces_in(body, order, faces, distance, contract, SplitEnds::AtNotches) {
+                Ok(()) => Ok(()),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    Err(e)
+                }
+                Err(_) => {
+                    crate::session::note_back(note);
+                    Err(refused)
+                }
+            }
+        }
+        other => other,
+    }
+}
+
+/// [`offset_faces_with`] with the put-back's Ends split at notches as `split` asks.
+fn offset_faces_in(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    distance: f64,
+    contract: Contract,
+    split: SplitEnds,
+) -> Result<()> {
     with_body_proof("OffsetFaces", body, |k, b, proof, kept| {
         let picked = match faces_of(b, order, faces) {
             Ok(f) => f,
@@ -790,6 +823,7 @@ pub fn offset_faces_with(
         };
         if !ring {
             let mut exec = OffsetFacesExecutive::new();
+            exec.set_split_ends_at_notches(split == SplitEnds::AtNotches);
             if let Err(e) = exec.offset_faces(k, b, &picked, distance) {
                 return Ok(Err(
                     faces_move_refused(&exec).unwrap_or_else(|| status(e, &in_order(order)))

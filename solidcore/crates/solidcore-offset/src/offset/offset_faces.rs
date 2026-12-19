@@ -570,6 +570,11 @@ pub struct OffsetFacesExecutive {
     reason: String,
     /// `m_lFollowed`.
     followed: usize,
+    /// Not in the fork (tangency-labs/solidcraft#34108): the put-back's fillet session builds
+    /// an End across a notch split along the notch's line
+    /// ([`FilletSession::set_split_ends_at_notches`]). Off unless the caller asks
+    /// ([`Self::set_split_ends_at_notches`]).
+    split_ends_at_notches: bool,
 }
 
 /// What a face `IdentifyFillet` found a fillet is to the face move
@@ -589,6 +594,16 @@ impl OffsetFacesExecutive {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Not in the fork (tangency-labs/solidcraft#34108): whether the blends put back after the
+    /// move build an End whose two side edges lie on two faces meeting at the vertex along a
+    /// straight notch edge split along the notch's line, each part of its cap on its own face,
+    /// as a fillet asked again does ([`FilletSession::set_split_ends_at_notches`]). Off (the
+    /// default): the End keeps its cap on one face. A caller turns it on to move again faces
+    /// whose first move left no valid body.
+    pub fn set_split_ends_at_notches(&mut self, split: bool) {
+        self.split_ends_at_notches = split;
     }
 
     /// `GetRefusal`.
@@ -3080,6 +3095,8 @@ impl OffsetFacesExecutive {
         }
         let (status, code, comment) = {
             let mut session = FilletSession::new(k, b)?;
+            // (#34108) read as the corners are made
+            session.set_split_ends_at_notches(self.split_ends_at_notches);
             let status = session
                 .prepare_per_edge_solvers(k, &edges, &sizes, &sections, &solvers, 1, 1.0)
                 .and_then(|()| session.do_fillet(k));
