@@ -26,8 +26,9 @@
 //!   the new face's surface owner is named by the caller's `this_face`, as in
 //!   [`p7::make_face_with_curves`].
 //! - **Exact natural trims (WR-722, opt-in `keep_exact_pcurves`).** Faces made on a
-//!   surface's parameter rectangle keep its given iso-line pcurves. Reprojecting a
-//!   closed section at a collapsed horn rail can choose a different singular parameter.
+//!   surface's parameter rectangle keep its given iso-line pcurves where every edge use
+//!   takes its own. Reprojecting a closed section at a collapsed horn rail can choose a
+//!   different singular parameter.
 //! - **Pole partitions.** After continuity splitting, a B-spline patch is also split
 //!   at interior knot iso curves whose positive-weight control points coincide within
 //!   the B-rep tolerance. A horn sweep's collapsed rail then lies on face boundaries,
@@ -297,6 +298,10 @@ fn create_face_in_region_from_surface_impl(
 
         // the old algorithm (sbUseOldAlgorithm is a constexpr TRUE)
         let n = natural.curves_3d.len();
+        let natural_trims = k
+            .fixes
+            .keep_exact_pcurves
+            .then(|| (uv_curves.clone(), natural.orients.clone()));
         let input = FaceCurvesInput {
             loops: vec![n],
             curves_3d: Some(natural.curves_3d.into_iter().map(Some).collect()),
@@ -304,7 +309,8 @@ fn create_face_in_region_from_surface_impl(
             orientations: natural.orients,
             loop_points: Vec::new(),
         };
-        let keep = k.fixes.keep_exact_pcurves.then_some(true);
+        // upstream: no `pbOptCrvOnSurf`; with `keep_exact_pcurves` the trims are set below
+        let keep = None;
         let made = if strict_vertex_tol {
             p7::make_face_with_curves_strict(
                 k,
@@ -338,6 +344,9 @@ fn create_face_in_region_from_surface_impl(
         let face = made
             .face
             .ok_or_else(|| invalid("MakeFaceWithCurves made no face"))?;
+        if let Some((trims, orients)) = natural_trims {
+            keep_natural_trims(k, b, face, trims, &orients)?;
+        }
         b.face_mut(face)?.rectangular_trim = 1;
 
         Ok(FaceInRegion {
@@ -345,6 +354,66 @@ fn create_face_in_region_from_surface_impl(
             face,
         })
     })
+}
+
+/// Not upstream (WR-722, `keep_exact_pcurves`): gives the new face's edge uses the natural
+/// iso-line pcurves `trims` as their UV trims, as `MakeFaceWithCurves` does with
+/// `pbOptCrvOnSurf` (`CreateUVTrimCurves(FALSE, ..)`), where upstream leaves each trim to be
+/// projected from its edge's curve later, a fit that can choose another singular parameter
+/// at a collapsed horn rail.
+///
+/// Only when `FindBestUVCurve` takes a given pcurve for every edge use, tried first on a
+/// copy in the order `CreateUVTrimCurves` goes. Where it takes none for an edge use (far
+/// from the origin, the pcurve's lifted point can miss the edge by more than its test
+/// allows), `CreateUVTrimCurves` would project that one trim and keep the others exact,
+/// and the face's loop of trims then has a gap at a corner; the face is left as upstream
+/// leaves it instead. An `SM_ERR` of `CreateUVTrimCurves` drops the trims it set, also as
+/// upstream leaves the face.
+fn keep_natural_trims(
+    k: &Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    trims: Vec<Curve>,
+    orients: &[OrientType],
+) -> Result<()> {
+    use crate::topology::edgeuse::p1 as eu1;
+    let edgeuses = crate::topology::face::p4::upward_edgeuses(b, face, false, None)?;
+    {
+        let surface =
+            face2::surface(b, face)?.ok_or_else(|| invalid("a new face without a surface"))?;
+        let mut tried: Vec<Option<Curve>> = trims.iter().cloned().map(Some).collect();
+        for &eu in &edgeuses {
+            if eu1::edge(b, eu)?.is_none() || eu1::uv_trim_curve(b, eu)?.0.is_some() {
+                continue;
+            }
+            if face2::find_best_uv_curve(k, b, surface, eu, &mut tried, orients)?.is_none() {
+                return Ok(());
+            }
+        }
+    }
+    let mut curves: Vec<Option<Curve>> = trims.into_iter().map(Some).collect();
+    match crate::topology::face::p3::create_uv_trim_curves(
+        k,
+        b,
+        face,
+        false,
+        Some((&mut curves, orients)),
+    ) {
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(cause) if cause.upstream_status() == Some(crate::error::SM_ERR) => {
+            for &eu in &edgeuses {
+                let dropped =
+                    eu1::set_uv_trim_curve(b, eu, eu1::UvTrimCurveArg::Null, 0.0, true, None);
+                if let Err(e) = dropped {
+                    if e.is_unported_or_cancelled() {
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(())
+        }
+        Ok(_) | Err(_) => Ok(()),
+    }
 }
 
 /// `CreateFaceFromSurface`: [`create_face_in_region_from_surface`] in the infinite
