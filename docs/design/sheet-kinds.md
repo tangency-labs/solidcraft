@@ -735,18 +735,18 @@ family's own panel building.
     across that rip, with its lap, whichever features made them. This replaces the cross-body
     corner path in #27890: no combined sheet, no side list, no outline written back from a build.
     Sheets of different gauges are different masters, with no rip between them. Needs 22 and 33.
-36. **Secondary Operations.** An explicit feature ends a body's sheet model. Features after it
-    stay on the body, and the flat is taken from before it. It warns when a cut after it goes
-    through the blank (not in the flat pattern) and when nothing after it needs it. `altered_by`
-    goes: a cut by any tool into a live sheet is shadowed through, and anything else that would
-    change a live sheet's body outside a sheet feature is refused with "add Secondary Operations
-    first". Needs 2.
-37. **The shadow's refusals go.** The shadow is already the whole region of fibers that meet
-    what a cut took, from both faces and every fold inside the thickness. It still refuses a
+36. [#35112][35112] Secondary Operations: an explicit feature ends a body's sheet model.
+    Features after it stay on the body, and the flat is taken from before it. It warns when a cut
+    after it goes through the blank (not in the flat pattern) and when nothing after it needs it.
+    `altered_by` goes: a cut by any tool into a live sheet is shadowed through, and anything else
+    that would change a live sheet's body outside a sheet feature is refused with "add Secondary
+    Operations first". Needs 2.
+37. [#35113][35113] The shadow's refusals go. The shadow is already the whole region of fibers that
+    meet what a cut took, from both faces and every fold inside the thickness. It still refuses a
     leaning cut that reaches the sheet's outline (a formed tube coped into a plate's edge), walls
     that don't run from face to face (a rounded or chamfered face edge, a drill point), and walls
-    whose shapes overlap in the flat. Each is shadowed through instead, tested on a tube at a
-    slant, a ball and a torus. Needs 4.
+    whose shapes overlap in the flat. Each is shadowed through instead, tested on a tube at a slant,
+    a ball and a torus. Needs 4.
 
 Each step leaves every sheet that builds today building the same, except where the step says
 otherwise and tests it.
@@ -780,3 +780,5 @@ otherwise and tests it.
 [34204]: https://github.com/tangency-labs/solidcraft/issues/34204
 [34205]: https://github.com/tangency-labs/solidcraft/issues/34205
 [34667]: https://github.com/tangency-labs/solidcraft/issues/34667
+[35112]: https://github.com/tangency-labs/solidcraft/issues/35112
+[35113]: https://github.com/tangency-labs/solidcraft/issues/35113
