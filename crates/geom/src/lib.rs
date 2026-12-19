@@ -25,7 +25,11 @@ pub mod drawing_detail;
 pub mod drawing_sheet;
 pub mod drawing_view;
 pub mod env;
-pub mod fill;
+/// The one-surface fill of a closed loop: `solidcore_nurbs::fill`, moved there from here, under its
+/// old path while callers move.
+pub mod fill {
+    pub use solidcore_nurbs::fill::*;
+}
 pub mod fill_general;
 pub mod fill_iso;
 pub mod fill_matched;

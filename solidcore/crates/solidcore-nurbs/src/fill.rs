@@ -9,10 +9,15 @@
 //! equations, eq. 9.65), §3.4 (tensor product B-spline surfaces), §3.3 (derivative of a
 //! B-spline curve, eq. 3.4: control values at the knot averages reproduce a linear function),
 //! A2.1 (span search).
+//!
+//! Moved here from solidcraft-geom (`solidcraft_geom::fill`, which re-exports it) unchanged, with
+//! the spline types it builds on (`crate::spline`).
+// geom's text, moved as it is, keeps the lint level it was written to (the app workspace's).
+#![allow(missing_docs, clippy::pedantic, clippy::indexing_slicing, clippy::neg_cmp_op_on_partial_ord)]
 
-use crate::bspline::{Dir, HPoint, NurbsSurface, Side, SplineError, SplineResult, find_span, invalid, local_basis_array};
-use crate::fill_solve::Band;
-use crate::prelude::*;
+use crate::spline::{Dir, HPoint, NurbsSurface, Side, SplineError, SplineResult, find_span, invalid, local_basis_array};
+use crate::ordered_solve::Band;
+use cad_geom::vec_geom::Vec3Geom as _;
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
 
@@ -36,7 +41,7 @@ const GAUSS4: [(f64, f64); 4] = [
     (0.861_136_311_594_052_6, 0.347_854_845_137_453_8),
 ];
 /// The smoothness term's weight per fitted point (see [`fill_loop`]).
-pub(crate) const SMOOTHNESS: f64 = 1e-7;
+pub const SMOOTHNESS: f64 = 1e-7;
 /// A loop step shorter than this fraction of its length in space, seen along the normal, runs
 /// along the normal (steeper than about 87° from the plane).
 const MIN_STEP_SLOPE: f64 = 0.05;
@@ -174,16 +179,16 @@ enum Fit {
 /// first axis `x` towards the fitted point farthest from the centroid in the plane, `y = n × x`;
 /// and whether the points run counter-clockwise about `n`.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct LoopFrame {
-    pub(crate) o: Vec3,
-    pub(crate) x: Vec3,
-    pub(crate) y: Vec3,
-    pub(crate) n: Vec3,
-    pub(crate) counter_clockwise: bool,
+pub struct LoopFrame {
+    pub o: Vec3,
+    pub x: Vec3,
+    pub y: Vec3,
+    pub n: Vec3,
+    pub counter_clockwise: bool,
 }
 
 /// The [`LoopFrame`] of the loop of points `fit`.
-pub(crate) fn loop_frame(fit: &[Vec3]) -> SplineResult<LoopFrame> {
+pub fn loop_frame(fit: &[Vec3]) -> SplineResult<LoopFrame> {
     let m = fit.len();
     if m < 3 {
         return invalid("a loop needs three points");
@@ -330,7 +335,7 @@ fn crown_fill(surface: NurbsSurface, uv: &[[f64; 2]], crown: f64, normal: Vec3) 
 /// [`crown_fill`] moving each control point along `along(ξ, η)` (at its Greville point, the mean
 /// of its knots each way) rather than one normal: what a fill that is not a height field takes,
 /// with its own normal there. Its net may be refined up to `max_spans` each way.
-pub(crate) fn crown_fill_along(
+pub fn crown_fill_along(
     surface: NurbsSurface,
     uv: &[[f64; 2]],
     crown: f64,
@@ -496,7 +501,7 @@ fn loop_gap(uv: &[[f64; 2]]) -> [f64; 2] {
 }
 
 /// Whether `p` is inside the closed loop `uv` (ray casting).
-pub(crate) fn inside_loop(p: [f64; 2], uv: &[[f64; 2]]) -> bool {
+pub fn inside_loop(p: [f64; 2], uv: &[[f64; 2]]) -> bool {
     let m = uv.len();
     let mut inside = false;
     for k in 0..m {
@@ -533,7 +538,7 @@ fn segment_meets_rect(p: [f64; 2], q: [f64; 2], lo: [f64; 2], hi: [f64; 2]) -> b
 }
 
 /// Refuse a loop that does not bound a height field over its plane (see [`fill_loop`]).
-pub(crate) fn check_projectable(points: &[Vec3], uv: &[[f64; 2]]) -> SplineResult<()> {
+pub fn check_projectable(points: &[Vec3], uv: &[[f64; 2]]) -> SplineResult<()> {
     let m = uv.len();
     let q = |k: usize| uv.get(k % m).copied().unwrap_or([0.0; 2]);
     let p = |k: usize| points.get(k % m).copied().unwrap_or(Vec3::ZERO);
@@ -577,7 +582,7 @@ pub(crate) fn check_projectable(points: &[Vec3], uv: &[[f64; 2]]) -> SplineResul
 }
 
 /// Whether the closed segments `ab` and `cd` share a point.
-pub(crate) fn segments_meet(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+pub fn segments_meet(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
     let orient = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
     let within =
         |p: [f64; 2], q: [f64; 2], r: [f64; 2]| r[0] >= p[0].min(q[0]) && r[0] <= p[0].max(q[0]) && r[1] >= p[1].min(q[1]) && r[1] <= p[1].max(q[1]);
@@ -590,9 +595,9 @@ pub(crate) fn segments_meet(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) 
 
 /// A bicubic height field's grid: uniform clamped knots over `[lo, hi]` in each direction,
 /// `count` control points along each.
-pub(crate) struct Grid {
-    pub(crate) knots: [Vec<f64>; 2],
-    pub(crate) count: [usize; 2],
+pub struct Grid {
+    pub knots: [Vec<f64>; 2],
+    pub count: [usize; 2],
 }
 
 impl LoopFill {
@@ -605,7 +610,7 @@ impl LoopFill {
 }
 
 impl Grid {
-    pub(crate) fn new(spans: [usize; 2], lo: [f64; 2], hi: [f64; 2]) -> Grid {
+    pub fn new(spans: [usize; 2], lo: [f64; 2], hi: [f64; 2]) -> Grid {
         let knots = [0, 1].map(|d| {
             let (a, b, s) = (lo[d], hi[d], spans[d]);
             let mut k = vec![a; 4];
@@ -617,7 +622,7 @@ impl Grid {
     }
 
     /// The length of one span in direction `d`.
-    pub(crate) fn cell(&self, d: usize) -> f64 {
+    pub fn cell(&self, d: usize) -> f64 {
         let (Some(k), Some(&c)) = (self.knots.get(d), self.count.get(d)) else { return 0.0 };
         (k.last().copied().unwrap_or(0.0) - k.first().copied().unwrap_or(0.0)) / (c - 3) as f64
     }
@@ -629,7 +634,7 @@ impl Grid {
 
     /// The four non-zero basis functions' `r`-th derivatives and the first index, at `x` in
     /// direction `d`.
-    pub(crate) fn basis_derivative(&self, d: usize, x: f64, r: usize) -> Option<(usize, [f64; 4])> {
+    pub fn basis_derivative(&self, d: usize, x: f64, r: usize) -> Option<(usize, [f64; 4])> {
         let kn = self.knots.get(d)?;
         let x = x.clamp(*kn.first()?, *kn.last()?);
         let span = find_span(kn, 3, *self.count.get(d)?, x)?;
@@ -694,14 +699,14 @@ impl Grid {
     /// Add `lambda` times the thin-plate energy `∫∫ h_uu² + 2·h_uv² + h_vv²` over the grid's box
     /// to the normal equations `band` (unknowns i fastest): each term is a product of
     /// one-direction Gram matrices of the basis functions' derivatives.
-    pub(crate) fn add_energy(&self, band: &mut Band, lambda: f64) {
+    pub fn add_energy(&self, band: &mut Band, lambda: f64) {
         let cu = self.count[0];
         self.energy(lambda, &mut |(i, j), (k, l), e| band.add(j * cu + i, l * cu + k, e));
     }
 
     /// The entries of `lambda` times the thin-plate energy's matrix (see [`Grid::add_energy`]),
     /// control point `(i, j)` against `(k, l)`, for every pair whose supports overlap.
-    pub(crate) fn energy(&self, lambda: f64, add: &mut dyn FnMut((usize, usize), (usize, usize), f64)) {
+    pub fn energy(&self, lambda: f64, add: &mut dyn FnMut((usize, usize), (usize, usize), f64)) {
         let [cu, cv] = self.count;
         let gram = |d: usize, r: usize| -> Vec<f64> {
             let c = self.count.get(d).copied().unwrap_or(0);
@@ -745,7 +750,7 @@ impl Grid {
 
     /// The surface of the net `heights` over the plane `o`, `x`, `y`, `n`: control point `(i, j)`
     /// at the knot averages `(ξᵢ, ηⱼ)` in the plane, `heights[j·count[0] + i]` along `n`.
-    pub(crate) fn surface(&self, heights: &[f64], o: Vec3, x: Vec3, y: Vec3, n: Vec3) -> SplineResult<NurbsSurface> {
+    pub fn surface(&self, heights: &[f64], o: Vec3, x: Vec3, y: Vec3, n: Vec3) -> SplineResult<NurbsSurface> {
         let [cu, cv] = self.count;
         let mut ctrl = Vec::with_capacity(cu * cv);
         for j in 0..cv {
@@ -787,8 +792,9 @@ mod tests {
 
     /// The farthest the surface is from `z` over the polygon's inside (sampled on a grid).
     fn off_inside(f: &LoopFill, corners: &[[f64; 2]], z: &dyn Fn(f64, f64) -> f64) -> f64 {
-        let polygon = crate::Ring::from(corners.to_vec());
-        let inside = |x: f64, y: f64| polygon.contains([x, y]);
+        // (solidcraft-geom's test took the app's `Ring::contains`; this crate's own even-odd test
+        // gives the same answer inside the convex test polygons)
+        let inside = |x: f64, y: f64| inside_loop([x, y], corners);
         let s = &f.surface;
         let [du, dv] = s.domain();
         let mut worst = 0.0f64;
