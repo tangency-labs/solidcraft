@@ -235,6 +235,28 @@ mod weld_tests {
         assert_eq!(s.doc, before);
     }
     #[test]
+    fn a_background_tab_lets_go_of_its_weld_beads_kernel_forms() {
+        // CodeRabbit on #29046: the beads are not in the model's state, so a tab sent to the
+        // background let go of its parts' kernel forms but kept the beads'. They go too, and come
+        // back when the bead is used again
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":100,"width":100,"height":10,"corner":[0,0,0],"body_name":"Base"})).unwrap();
+        s.execute("solid.box", &json!({"length":100,"width":10,"height":60,"corner":[0,45,10],"operation":"new","body_name":"Stem"})).unwrap();
+        let picks = json!({"line":[{"face":[50,30,10],"body":"Base","index":0},{"face":[50,45,40],"body":"Stem","index":3}]});
+        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":"4 mm"},"face":"flat","picks":picks})).unwrap();
+        let bead = s.weld_beads()[0].clone();
+        let volume = bead.body.volume_at(1e-6).unwrap();
+        assert!(bead.body.holds_kernel_form(), "measuring the bead builds its kernel form");
+        let forms = s.release_background_forms();
+        assert!(!forms.is_empty());
+        assert!(!bead.body.holds_kernel_form(), "the bead's kernel form is let go with the tab's");
+        assert!(!s.weld_beads()[0].body.holds_kernel_form());
+        // built again on use, the same bead
+        assert!(s.weld_beads()[0].body.reads_back().is_ok());
+        assert!(s.weld_beads()[0].body.holds_kernel_form(), "using the bead builds its kernel form again");
+        assert!((s.weld_beads()[0].body.volume_at(1e-6).unwrap() - volume).abs() < 1e-9 * volume);
+    }
+    #[test]
     fn a_built_weld_s_bead_is_drawn_in_a_design_with_components() {
         // #24180 W77: with a component placed, the weld's bead is drawn as before, where its
         // parts are (a weld is no component's, so the root's place, the identity), and is still

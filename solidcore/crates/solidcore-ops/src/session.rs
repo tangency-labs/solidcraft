@@ -97,7 +97,8 @@ pub struct Failure<'a> {
     pub code: FailureCode,
     /// Its input bodies by the names the call gives them, each as a binary `.smb` (or why it
     /// could not be written), as they are after the call: a refused or failed edit has put its
-    /// body back as it came in ([`with_body`]).
+    /// body back as it came in ([`with_body`]). For [`Error::ChangedMeanwhile`],
+    /// each entry gives the reason the input could not be written.
     pub inputs: Vec<(&'static str, std::result::Result<Vec<u8>, String>)>,
 }
 
@@ -1001,7 +1002,7 @@ fn run_with<T: Answer>(
     // the callback as the call starts: the one a failure of this call reports to
     let hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner).clone();
     // the operands as they come in, for a call that consumes them, when someone will read them
-    let snapshot = (before && hook.is_some()).then(|| written(&k, inputs));
+    let snapshot = (before && hook.is_some()).then(|| written(&k, inputs, None));
     STOPPED.with(|d| d.set(None));
     // a kernel error an earlier call typed is not this call's, nor its words
     NOTED.with(|n| n.set(None));
@@ -1104,6 +1105,7 @@ fn run_with<T: Answer>(
             DETAIL.with(|d| d.replace(Some(words)));
         }
     }
+    let stale = matches!(failed, Some(Error::ChangedMeanwhile));
     let why = failed.map(|e| {
         // the kernel's error the call failed with, or the one its refusal is as ops typed it
         let code = kernel_code.unwrap_or_else(|| match noted {
@@ -1122,9 +1124,11 @@ fn run_with<T: Answer>(
         let hook = hook?;
         // The kernel the call ran on, or the one that replaced it after a panic; still inside
         // the call, so nothing reenters, and the writer's own panic is caught.
+        // The rejected selection no longer names these bodies. Keep the
+        // failure code and input names without writing a newer revision.
         let inputs = match snapshot {
-            Some(taken) => taken,
-            None => written(&k, inputs),
+            Some(taken) if !stale => taken,
+            _ => written(&k, inputs, stale.then_some(why.as_str())),
         };
         Some((hook, why, code, inputs))
     });
@@ -1152,13 +1156,14 @@ fn run_with<T: Answer>(
 fn written(
     k: &Kernel,
     inputs: Inputs<'_>,
+    stale: Option<&str>,
 ) -> Vec<(&'static str, std::result::Result<Vec<u8>, String>)> {
     inputs
         .iter()
         .map(|&(what, body)| {
-            let bytes = match body.try_read() {
-                Err(why) => Err(why.to_owned()),
-                Ok(b) => {
+            let bytes = match (body.try_read(), stale) {
+                (Err(why), _) | (Ok(_), Some(why)) => Err(why.to_owned()),
+                (Ok(b), None) => {
                     match catch_unwind(AssertUnwindSafe(|| crate::file::bytes(k, &b, false))) {
                         Ok(r) => r.map_err(|e| status(e).to_string()),
                         Err(p) => Err(format!("writing it panicked: {}", message(p.as_ref()))),
@@ -1260,6 +1265,11 @@ fn run_locked<T: Answer>(
         if body.is_poisoned() {
             return Ok(Guarded(Err(unfinished(call))));
         }
+        // An offset retry is scoped to the body its first attempt saw.
+        // Refuse before a callback (including a proof edit) can read it.
+        if crate::body::changed_since_expected(body, b.edits()) {
+            return Ok(Guarded(Err(Error::ChangedMeanwhile)));
+        }
         f(k, b).map(|value| Guarded(Ok((value, ()))))
     })?
     .0
@@ -1346,12 +1356,9 @@ pub(crate) fn with_body_proof<T: Answer>(
         &mut crate::body::Proof,
     ) -> solidcore::Result<T>,
 ) -> Result<T> {
-    let mut stale = false;
-    let r = run_locked(call, body, |k, mut b| {
-        // (not upstream) as [`with_body`]: a retry keeps nothing on a body changed since its attempt
+    run_locked(call, body, |k, mut b| {
         let edits = b.edits();
         let found = b.content();
-        stale = crate::body::changed_since_expected(body, edits);
         let mut made = crate::body::Proof::default();
         let log_before = k.blend_face_log.clone();
         // (#27064) a ring offset counts itself; an edit not kept made no ring
@@ -1363,7 +1370,7 @@ pub(crate) fn with_body_proof<T: Answer>(
                 brep.with_rollback(
                     |br| f(k, br, proof, &mut made),
                     |result| {
-                        committed = kept(result) && !stale;
+                        committed = kept(result);
                         committed
                     },
                 )
@@ -1382,11 +1389,7 @@ pub(crate) fn with_body_proof<T: Answer>(
         }
         drop(b);
         r.unwrap_or_else(|p| resume_unwind(p))
-    });
-    if stale {
-        return Err(Error::ChangedMeanwhile);
-    }
-    r
+    })
 }
 
 /// [`with_body`] for a ray fire (#24499): `f` gets, beside the B-rep, the slot of the search
