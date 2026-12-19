@@ -8359,18 +8359,18 @@ fn a_member_is_coped_to_a_body_and_reads_as_changed() {
 
 /// Coped with a gap to a surface body, the member is cut by the body's faces offset by the gap
 /// (`kernel::offset_surface`), so its result names the offset family (#33587): a change to what
-/// the offset makes reaches it. The body is an L of two flat faces, x = 200 across the bar's way
-/// and y = 100 (x 200…300) off to the side, meeting square at x = 200, y = 100: moved 2 towards
-/// the bar, the first lies at x = 198 and the second at y = 102 (each along the L's one normal),
-/// apart from the first. The bar (45 × 45, area 2025, from x = 0) ends at x = 198. A save from
-/// before, whose tag leaves offset out, is coped again once on opening.
+/// the offset makes reaches it. The body is two flat faces in x = 200 across the bar's way,
+/// y −100…0 and 0…100, sharing the edge at y = 0: the stitch check of #33587 reads that seam,
+/// and moved 2 towards the bar the two stay one sheet in x = 198. The bar (45 × 45, area 2025,
+/// from x = 0) ends at x = 198. A save from before, whose tag leaves offset out, is coped again
+/// once on opening.
 #[test]
 fn a_member_coped_to_a_surface_body_names_the_offset_family() {
     use solidcraft_kernel::result_versions::{Family, version};
     let mut s = Session::default();
     let (m, _, _) = bar_along_x(&mut s);
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "L"}));
-    let l = run(&mut s, "sketch.line", json!({"points": [[200, -100], [200, 100], [300, 100]]}));
+    let l = run(&mut s, "sketch.line", json!({"points": [[200, -100], [200, 0], [200, 100]]}));
     let curves = l["created"]["curves"].clone();
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "surface.extrude", json!({"sketch": "L", "curves": curves, "distance": 100, "direction": "symmetric", "body_name": "Sheet"}));
