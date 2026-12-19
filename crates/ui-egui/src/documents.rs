@@ -313,12 +313,18 @@ struct TabLinkKey {
     eip: Option<(String, String)>,
 }
 
+/// Maximum lifetime of a cached linked-tab graph before re-verifying filesystem canonicalization
+/// (`vfs::same_file`), so symlinks or files created/retargeted on disk without changing open tab
+/// metadata are picked up promptly without scanning on every frame.
+const LINK_GRAPH_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Cached connected components of open tabs linked via external component links or active Edit in
 /// Place. Invalidated automatically whenever any open tab's identity, saved path, component link
-/// paths, active/pending Edit in Place context, or network-location policy changes.
+/// paths, active/pending Edit in Place context, or network-location policy changes, or after
+/// [`LINK_GRAPH_CACHE_TTL`] to pick up filesystem/symlink changes on disk.
 #[derive(Default)]
 struct LinkGraphCache {
-    valid: bool,
+    built_at: Option<web_time::Instant>,
     network_locations: bool,
     network_hosts: Vec<String>,
     tabs: Vec<TabLinkKey>,
@@ -334,8 +340,12 @@ impl LinkGraphCache {
         sessions: &[&'a Session],
         tab_of: &impl Fn(usize) -> u64,
         eip_of: &impl Fn(usize) -> Option<&'a crate::edit_in_place::PartContext>,
+        now: web_time::Instant,
     ) -> bool {
-        if !self.valid
+        let Some(built_at) = self.built_at else {
+            return false;
+        };
+        if now.saturating_duration_since(built_at) >= LINK_GRAPH_CACHE_TTL
             || self.tabs.len() != sessions.len()
             || self.network_locations != app.preferences.network_locations
             || self.network_hosts != app.preferences.network_hosts
@@ -364,8 +374,9 @@ impl LinkGraphCache {
         sessions: &[&'a Session],
         tab_of: &impl Fn(usize) -> u64,
         eip_of: &impl Fn(usize) -> Option<&'a crate::edit_in_place::PartContext>,
+        now: web_time::Instant,
     ) {
-        if self.matches(app, sessions, tab_of, eip_of) {
+        if self.matches(app, sessions, tab_of, eip_of, now) {
             return;
         }
         let n = sessions.len();
@@ -389,7 +400,7 @@ impl LinkGraphCache {
         for i in 0..n {
             parent[i] = find(&mut parent, i);
         }
-        self.valid = true;
+        self.built_at = Some(now);
         self.network_locations = app.preferences.network_locations;
         self.network_hosts.clone_from(&app.preferences.network_hosts);
         self.tabs.clear();
@@ -490,6 +501,9 @@ pub struct Documents {
     /// Cached linked-tab hierarchy components for [`linked_hierarchy_reserved`], avoiding repeated
     /// filesystem canonicalization scans when open tabs and their links have not changed.
     link_graph_cache: std::cell::RefCell<LinkGraphCache>,
+    /// Round-robin starting slot index for background tab job draining, preventing earlier tabs
+    /// from starving later ones when the per-frame drain time budget is reached.
+    pub(crate) background_drain_cursor: usize,
 }
 
 /// A view of the shown design whose name is being typed: the view, the text and whether the
@@ -2693,6 +2707,15 @@ pub(crate) fn linked_hierarchy_reserved(
     target_tab: u64,
     req_turn: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Option<String> {
+    linked_hierarchy_reserved_at(app, target_tab, req_turn, web_time::Instant::now())
+}
+
+fn linked_hierarchy_reserved_at(
+    app: &SolveApp,
+    target_tab: u64,
+    req_turn: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    now: web_time::Instant,
+) -> Option<String> {
     let n = app.docs.count();
     if n <= 1 {
         return None;
@@ -2712,7 +2735,7 @@ pub(crate) fn linked_hierarchy_reserved(
         }
     };
     let mut cache = app.docs.link_graph_cache.borrow_mut();
-    cache.refresh(app, &sessions, &tab_of, &eip_of);
+    cache.refresh(app, &sessions, &tab_of, &eip_of, now);
     let target_comp = cache.components[target_idx];
     let active_turn = app.agent_chat.active_turn();
     for (idx, &comp) in cache.components.iter().enumerate() {
@@ -10619,7 +10642,15 @@ mod tests {
 
         // Clearing Edit in Place invalidates and lifts the reservation.
         a.edit_in_place.active = None;
-        assert_eq!(linked_hierarchy_reserved(&a, tab_b, None), None);
+        let cleared_at = web_time::Instant::now();
+        assert_eq!(linked_hierarchy_reserved_at(&a, tab_b, None, cleared_at), None);
         assert_eq!(a.docs.link_graph_rebuilds(), 5);
+
+        // Within the TTL, unchanged metadata reuses the cache; once LINK_GRAPH_CACHE_TTL elapses,
+        // the graph rebuilds so disk/symlink changes to `vfs::same_file` are picked up promptly.
+        assert_eq!(linked_hierarchy_reserved_at(&a, tab_b, None, cleared_at + LINK_GRAPH_CACHE_TTL - std::time::Duration::from_millis(1)), None);
+        assert_eq!(a.docs.link_graph_rebuilds(), 5);
+        assert_eq!(linked_hierarchy_reserved_at(&a, tab_b, None, cleared_at + LINK_GRAPH_CACHE_TTL), None);
+        assert_eq!(a.docs.link_graph_rebuilds(), 6);
     }
 }

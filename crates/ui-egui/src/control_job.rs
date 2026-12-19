@@ -2640,16 +2640,25 @@ impl SolveApp {
                 revoked_plugins: Vec::new(),
                 read_answers: None,
             };
-            'tabs: for slot in docs.background_mut() {
+            let slot_count = docs.count();
+            let start = if slot_count == 0 { 0 } else { docs.background_drain_cursor % slot_count };
+            let mut next_cursor = None;
+            'tabs: for step in 0..slot_count {
+                let idx = (start + step) % slot_count;
+                let Some(slot) = docs.slot_mut(idx) else {
+                    continue;
+                };
                 if held_tabs.contains(&slot.tab) || slot.jobs.chat_jobs.held.is_empty() {
                     continue;
                 }
+                let mut tab_processed = 0usize;
                 for _ in 0..PER_FRAME {
                     if slot.jobs.chat_jobs.held.is_empty() {
                         break;
                     }
                     if processed > 0 && started.elapsed() >= budget {
                         hit_budget = true;
+                        next_cursor = Some(if tab_processed > 0 { (idx + 1) % slot_count } else { idx });
                         break 'tabs;
                     }
                     while slot.jobs.chat_jobs.held.front().is_some_and(|r| crate::control::chat_turn_cancelled(r.chat_turn.as_deref())) {
@@ -2678,6 +2687,7 @@ impl SolveApp {
                             let _ = req.reply.send(json!({"ok": false, "error": reason}));
                             check_idle_release = true;
                             processed += 1;
+                            tab_processed += 1;
                         }
                         continue;
                     }
@@ -2698,6 +2708,7 @@ impl SolveApp {
                     }
                     let Some(mut req) = slot.jobs.chat_jobs.held.pop_front() else { break };
                     processed += 1;
+                    tab_processed += 1;
                     check_idle_release = true;
                     if req.refuse_cancelled_chat() || crate::agent_chat::refuse_stale_review(&mut slot.session, &req) {
                         continue;
@@ -2729,6 +2740,12 @@ impl SolveApp {
                     let reply = crate::control::handle_background_slot(slot, &mut bg, req_shared, &req);
                     let _ = req.reply.send(reply);
                 }
+                if tab_processed > 0 {
+                    next_cursor = Some((idx + 1) % slot_count);
+                }
+            }
+            if let Some(cursor) = next_cursor {
+                docs.background_drain_cursor = cursor;
             }
             (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins)
         };
@@ -4717,6 +4734,48 @@ mod tests {
         for (i, rx) in replies.iter().enumerate().skip(2) {
             assert_eq!(rx.try_recv().unwrap_or_else(|_| panic!("request {i} answered"))["ok"], true);
         }
+    }
+
+    #[test]
+    fn drain_background_chat_jobs_round_robins_tabs_without_starvation() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = None;
+        let tab_a = h.app.docs.active_tab();
+        crate::documents::new_tab(&mut h.app);
+        let tab_b = h.app.docs.active_tab();
+        crate::documents::new_tab(&mut h.app);
+        assert_ne!(h.app.docs.current_tab(), tab_a);
+        assert_ne!(h.app.docs.current_tab(), tab_b);
+
+        let mut replies_a = Vec::with_capacity(3);
+        let mut replies_b = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let (req_a, rx_a) = ControlRequest::new("document.revision", json!({}));
+            h.app.docs.slot_for_tab_mut(tab_a).unwrap().jobs.chat_jobs.held.push_back(req_a);
+            replies_a.push(rx_a);
+            let (req_b, rx_b) = ControlRequest::new("document.revision", json!({}));
+            h.app.docs.slot_for_tab_mut(tab_b).unwrap().jobs.chat_jobs.held.push_back(req_b);
+            replies_b.push(rx_b);
+        }
+
+        // With budget exhausted after each request (e.g. remaining == 0 after foreground work),
+        // consecutive passes alternate between Tab A and Tab B instead of starving Tab B.
+        for round in 0..3 {
+            h.app.drain_background_chat_jobs_with_budget(&h.ctx, std::time::Duration::ZERO);
+            assert_eq!(replies_a[round].try_recv().unwrap_or_else(|_| panic!("tab A round {round}"))["ok"], true);
+            assert!(replies_b[round].try_recv().is_err(), "tab B round {round} waits for the next pass");
+            assert!(h.ctx.has_requested_repaint(), "early budget break must schedule a repaint");
+
+            h.app.drain_background_chat_jobs_with_budget(&h.ctx, std::time::Duration::ZERO);
+            assert_eq!(replies_b[round].try_recv().unwrap_or_else(|_| panic!("tab B round {round}"))["ok"], true);
+            if round + 1 < 3 {
+                assert!(replies_a[round + 1].try_recv().is_err(), "tab A next round waits for the next pass");
+                assert!(h.ctx.has_requested_repaint(), "early budget break must schedule a repaint");
+            }
+        }
+        assert!(h.app.docs.slot_for_tab(tab_a).unwrap().jobs.chat_jobs.held.is_empty());
+        assert!(h.app.docs.slot_for_tab(tab_b).unwrap().jobs.chat_jobs.held.is_empty());
     }
 
     #[test]
