@@ -892,6 +892,33 @@ mod tests {
         out
     }
 
+    /// A successful deferred cut still benefits from the recipe cache, but
+    /// another rigor or a request to check each step must do its own work.
+    #[test]
+    fn a_checked_cut_is_reused_only_in_its_own_validation_mode_and_rigor() {
+        use cad_values::Vec3;
+        use kernel::{Validation, rigor::Rigor};
+        let block = kernel::box_solid(Vec3::ZERO, Vec3::new(8.0, 8.0, 8.0)).unwrap();
+        let mut target = ModelBody::new("Block".into(), block, 1);
+        target.made = crate::lineage::Made::Before;
+        let tool = kernel::box_solid(Vec3::new(4.0, 4.0, 4.0), Vec3::new(12.0, 12.0, 12.0)).unwrap();
+        let tools = [crate::lineage::box_tool(tool).with_recipe(Some(7))];
+        let cut = |rigor, mode| {
+            kernel::with_rigor(rigor, || kernel::validating(mode, || target.cut(&tools, kernel::BoolOp::Cut, mode).unwrap().unwrap().body))
+        };
+        let (fast, deferred) = cut(Rigor::Fast, Validation::EachFeature);
+        assert!(deferred);
+        kernel::check_kept(&fast).unwrap();
+        let (again, deferred) = cut(Rigor::Fast, Validation::EachFeature);
+        assert!(!deferred && again.same_shape(&fast));
+        let (certified, deferred) = cut(Rigor::Certified, Validation::EachFeature);
+        assert!(deferred && !certified.same_shape(&fast));
+        kernel::check_kept(&certified).unwrap();
+        let (step, deferred) = cut(Rigor::Certified, Validation::EachStep);
+        assert!(!deferred && !step.same_shape(&certified));
+        assert!(cut(Rigor::Certified, Validation::EachStep).0.same_shape(&step));
+    }
+
     /// A fast refusal must rebuild the cut exactly once at certified rigor. The
     /// rejected boolean must not satisfy that retry from the target's recipe cache.
     #[test]
