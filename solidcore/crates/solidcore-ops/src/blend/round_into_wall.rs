@@ -88,7 +88,9 @@ fn swept(profile: &[Curve], up: Vec3, distance: f64) -> Result<Body> {
 /// edges are not found again without the walls, or the blend there is refused.
 ///
 /// `leaning_only`: build only where a planned wall leans over its face (T-7242), for a blend
-/// refused for no room.
+/// refused for no room. `square_runs`: the last answer to the refusal, with the open runs of
+/// walls all square to the face planned too; `None` where none is planned (the build without
+/// them was tried first).
 ///
 /// # Errors
 /// The blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
@@ -101,6 +103,7 @@ pub(super) fn blend_into_walls(
     each: &[f64],
     options: BlendOptions,
     leaning_only: bool,
+    square_runs: bool,
 ) -> Result<Option<Vec<usize>>> {
     let Some(&size) = each.first() else {
         return Ok(None);
@@ -132,8 +135,17 @@ pub(super) fn blend_into_walls(
                 return Ok(Ok(None));
             }
         }
-        let columns = plan(k, b, &picked, size)?;
+        let columns = plan(k, b, &picked, size, square_runs)?;
         if columns.is_empty() {
+            return Ok(Ok(None));
+        }
+        // the last answer only where it plans an open run of square walls, which the first
+        // did not
+        if square_runs
+            && !columns
+                .iter()
+                .any(|c| !c.half_spaces.is_empty() && !c.leans())
+        {
             return Ok(Ok(None));
         }
         // (T-7242) a blend refused for no room on its face is built here only where a wall

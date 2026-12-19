@@ -420,6 +420,13 @@ pub struct BlendOptions {
     /// changed (a second pass, an end piece), checks its own input. `false` (the default):
     /// the input is checked.
     pub input_checked: bool,
+    /// (tangency-labs/solidcore#3466) Build a convex blend refused as running into an open run
+    /// of walls all square to its face, that its edge runs into at its end, cut off by those
+    /// walls carried on ([`round_into_wall::blend_into_walls`]), as the last answer to the
+    /// refusal. For a caller's own last try, once its other answers to the refusal (a blend of
+    /// the edges one at a time, a face carried on) refuse too. `false` (the default): refused,
+    /// as before.
+    pub square_wall_runs: bool,
 }
 
 /// What a lone constant round bigger than a face beside its edge does at that face's far
@@ -3773,6 +3780,7 @@ fn blend_impl_in(
                 &each,
                 options,
                 leaning_only,
+                false,
             ) {
                 Ok(Some(made)) => {
                     return Ok(Blended {
@@ -3920,6 +3928,43 @@ fn blend_impl_in(
                     Ok(Some(made)) => return Ok(made),
                     Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
                     Ok(None) | Err(_) => {}
+                }
+            }
+            // (tangency-labs/solidcore#3466) last, a blend running into an open run of walls
+            // all square to its face, cut off by them ([`round_into_wall::blend_into_walls`]):
+            // after every other answer, which it would otherwise take the place of
+            let square_runs = options.square_wall_runs
+                && matches!(kind, Blend::Round | Blend::Chamfer)
+                && in_turn == InTurn::No
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && edge_turns.is_empty()
+                && matches!(
+                    refused,
+                    Error::FaceClosesToPoint { .. }
+                        | Error::TooLarge {
+                            why: Some(RoomReason::RunsIntoMaterial),
+                            ..
+                        }
+                );
+            if square_runs {
+                let note = crate::session::note();
+                match crate::attempts::run_opt("ops.blend.into_square_walls", || {
+                    round_into_wall::blend_into_walls(
+                        body, order, kind, edges, &each, options, false, true,
+                    )
+                }) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
+                    Ok(None) | Err(_) => crate::session::note_back(note),
                 }
             }
             Err(refused)
