@@ -43,7 +43,7 @@ use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
 const CURVE_TOL: f64 = 1.0e-8;
 
 /// The sine of the angle below which two directions count as parallel.
-const DIR_TOL: f64 = 1.0e-9;
+pub(crate) const DIR_TOL: f64 = 1.0e-9;
 
 /// The most intervals [`trig_roots`] holds at once.
 const TRIG_INTERVALS: usize = 256;
@@ -152,25 +152,25 @@ pub(crate) enum NoPlan {
 /// A face as a support of the ball: its plane or cylinder with the surface's normal, and the
 /// signed offset of the ball's centre along that normal.
 #[derive(Debug, Clone, Copy)]
-struct Support {
-    face: FaceId,
-    quadric: BlendQuadric,
-    offset: f64,
+pub(crate) struct Support {
+    pub(crate) face: FaceId,
+    pub(crate) quadric: BlendQuadric,
+    pub(crate) offset: f64,
 }
 
 impl Support {
     /// The centre of the ball that touches the support at `foot`.
-    fn centre_at(&self, foot: Point3) -> Point3 {
+    pub(crate) fn centre_at(&self, foot: Point3) -> Point3 {
         foot + self.quadric.normal(foot) * self.offset
     }
 
     /// The foot of the ball centred at `centre`.
-    fn foot_of(&self, centre: Point3) -> Option<Point3> {
+    pub(crate) fn foot_of(&self, centre: Point3) -> Option<Point3> {
         self.quadric.foot(centre)
     }
 
     /// The support's offset: the plane or cylinder the centres lie on.
-    fn offset_quadric(&self, tol: f64) -> Option<BlendQuadric> {
+    pub(crate) fn offset_quadric(&self, tol: f64) -> Option<BlendQuadric> {
         let moved = self.quadric.offset(self.offset, tol);
         matches!(moved.kind, QuadricKind::Plane | QuadricKind::Cylinder).then_some(moved)
     }
@@ -178,7 +178,7 @@ impl Support {
 
 /// A curve of centres: `origin + dir t`, or `origin + a cos t + b sin t`.
 #[derive(Debug, Clone, Copy)]
-enum Locus {
+pub(crate) enum Locus {
     Line { origin: Point3, dir: Vec3 },
     Trig { origin: Point3, a: Vec3, b: Vec3 },
 }
@@ -220,7 +220,7 @@ fn plane_section(plane: &BlendQuadric, cylinder: &BlendQuadric, radius: f64) -> 
 }
 
 /// The roots of a locus on a surface: the centres, or `None` where they are not certified.
-type Roots = Option<Vec<Point3>>;
+pub(crate) type Roots = Option<Vec<Point3>>;
 
 /// The points of `locus` on the plane or cylinder `on`, or `None` where they cannot be
 /// certified (the locus lies in it, or touches it).
@@ -228,7 +228,7 @@ type Roots = Option<Vec<Point3>>;
 /// # Errors
 ///
 /// A cancellation ([`trig_roots`]).
-fn locus_roots(k: &Kernel, locus: &Locus, on: &BlendQuadric, tol: f64) -> Result<Roots> {
+pub(crate) fn locus_roots(k: &Kernel, locus: &Locus, on: &BlendQuadric, tol: f64) -> Result<Roots> {
     Ok(match (locus, on.kind) {
         (Locus::Line { origin, dir }, QuadricKind::Plane) => {
             let slope = on.dir.dot(*dir);
@@ -371,7 +371,12 @@ fn trig_roots(k: &Kernel, h: [f64; 5]) -> Result<Option<Vec<f64>>> {
 }
 
 /// The face's plane or cylinder with its surface's normal.
-fn face_quadric(k: &Kernel, b: &Brep, face: FaceId, tol: f64) -> Result<Option<BlendQuadric>> {
+pub(crate) fn face_quadric(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    tol: f64,
+) -> Result<Option<BlendQuadric>> {
     let Some(surface) = face2::surface(b, face)? else {
         return Ok(None);
     };
@@ -401,7 +406,7 @@ fn same_surface(a: &BlendQuadric, b: &BlendQuadric, tol: f64) -> bool {
 /// # Errors
 ///
 /// Those of the spline's control polygon.
-fn proven_line(curve: &Curve) -> Result<Option<(Point3, Vec3)>> {
+pub(crate) fn proven_line(curve: &Curve) -> Result<Option<(Point3, Vec3)>> {
     match curve.kind() {
         CurveKind::Line(line) => Ok(Some(line.is_line())),
         CurveKind::BSpline(spline) => {
@@ -872,10 +877,11 @@ impl FilletSession<'_> {
                         Err(e) if e.is_unported_or_cancelled() => return Err(e),
                         Err(_) => Err(NoPlan::Uncertified("query failed")),
                     };
-                    // kept: a run-out wholly on the last piece (the end face meets no ball
-                    // section of a transfer)
+                    // kept: a chain run-out (the end face crosses each of the last ball
+                    // sections once, or meets none); one that crosses a section twice is not
+                    // built yet
                     if let Ok(plan) = planned {
-                        if matches!(&plan.run_out, RunOut::Chain { ks } if ks.is_empty()) {
+                        if matches!(plan.run_out, RunOut::Chain { .. }) {
                             plans.push((id, end, plan));
                         }
                     }

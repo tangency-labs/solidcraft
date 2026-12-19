@@ -566,7 +566,7 @@ root of a scalar or a small system along the trace, solved where it is well cond
 |---|---|---|
 | an end face's offset: the ball touches the end face E | End | the blend ends on E; its end curve is S ∩ E |
 | an end face tangent to F along a seam T | tangent end | the end curve built outward from P (§3.1) |
-| a smooth edge of its face, before the blend's end: the ball reaches the face beyond | transfer | the round continues on the face it reaches, as a piece of its own between two ball sections, and the End beyond the edge holds the two rail ends, known before the trace (`fillet_executive/session/support_plan.rs`). Built for a constant-radius round of one chain whose fixed face and end face are planes, whose reached face is a plane, and whose end face is clear of the ball sections at the smooth edges. A hop onto a curved face is made after the trace by the rail recovery where it can express it; other cases are open work (§6) |
+| a smooth edge of its face, before the blend's end: the ball reaches the face beyond | transfer | the round continues on the face it reaches, as a piece of its own between two ball sections, and the End beyond the edge holds the two rail ends, known before the trace (`fillet_executive/session/support_plan.rs`). Built for a constant-radius round of one chain whose fixed face and end face are planes, whose reached face is a plane, and whose end face meets the ball section at each smooth edge once or not at all (§3.2). A hop onto a curved face is made after the trace by the rail recovery where it can express it; other cases are open work (§6) |
 | another spine | corner | Turn, Join, Ball, Roll-over or Setback (§3.2) |
 | its face's boundary: the rail reaches a rim | overflow | the blend kept and trimmed at its crease (§3.4) |
 | a face that cannot hold the ball | fold or room | refused, naming the size that fits (§3.3, §3.5) |
@@ -651,18 +651,28 @@ cuts the ball section at each crossing are circle-against-plane roots. The round
 piece per pair of faces its balls touch: the piece on the edge's own faces is the traced one,
 each piece beyond a crossing is built by its exact class on the face it reaches, between the
 ball sections at its crossings, and the last piece runs on past the end face, which cuts it in
-the merge from the rail end on the fixed face to the rail end on the reached face. The rule is
-the definition's: no ball of the round crosses a face of the body. A plan that cannot be
-certified, or a case outside the reach above (an end face that crosses a ball section at a
-smooth edge among them), is not planned and is built as before. Two of the certificates: an
+the merge from the rail end on the fixed face to the rail end on the reached face. Where the
+end face crosses the ball section at a crossing, between the section's two feet, the rail on
+the fixed face ends on the end face before that section, and the end face cuts every piece
+from the one that holds that rail end on: that piece from the rail end to the point where the
+end face crosses its far section, each piece after it from one such point to the next, the
+last to the rail end on the reached face. The rail on the fixed face is split at its end; its
+run past the end and the later pieces' rails on that face lie behind the end face, off the
+fixed face, so they bound the pieces until the merge cuts them away and are imprinted on no
+face. The rule is the definition's: no ball of the round crosses a face of the body, so a
+round never rests on a face's surface carried past the face's tangent line with the next. A
+plan that cannot be certified, or a case outside the reach above (an end face that crosses
+one ball section twice among them), is not planned and is built as before. Two of the
+certificates: an
 edge is read as straight only where its curve is proved to be (an analytic line, or a spline
 whose control points lie on its chord), never from samples of it; and the end face is clear of
 a ball section only where the largest distance of the section's whole arc past it, the
 circle's extremum along the face's normal or a foot's, is behind it by more than the
 tolerance, so an end face that passes within the tolerance of a section between its feet is
 not planned either. Tests:
-`a_round_whose_rail_crosses_a_smooth_edge_onto_a_plane_before_its_end_is_built_on_the_plane`
-and its neighbours in `solidcore-ops/tests/tangent_rollover.rs` (module `strip_step`).
+`a_round_whose_rail_crosses_a_smooth_edge_onto_a_plane_before_its_end_is_built_on_the_plane`,
+`a_round_whose_end_face_crosses_a_ball_section_at_a_smooth_edge_is_cut_on_both_pieces`
+and their neighbours in `solidcore-ops/tests/tangent_rollover.rs` (module `strip_step`).
 
 ![Plan views of the four corner kinds: mitre crease, swept torus, ball sphere patch, setback hole.](generic-blend/corner-events.svg)
 
@@ -742,7 +752,26 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   Where neither order builds, a side refused alone as too large gives that refusal (of the
   two sides', the one naming the smaller size), else a side refused alone for want of room
   gives that one, which names no place; only where neither side is refused so is the corner
-  refused as unsupported, naming the vertex. Rails that cross only
+  refused as unsupported, naming the vertex. A third such corner is built: two rounds of one
+  radius meet at a vertex with a sharp edge that is not rounded between their plane faces, and
+  their other faces there are one smooth skin (a narrow round between a wall and a leaning
+  side, held as one face or as several joined by smooth edges). The corner is at the ball that
+  touches both planes and the skin. While that ball rests on a face at the vertex the corner
+  is the mitre above. Past the radius at which its contact crosses a smooth edge of the skin
+  that does not reach the vertex, each round has left the faces at the vertex before its end
+  (an End past a smooth edge, above), and the pieces that cross are not the two that meet at
+  the vertex. The rounds are then the body with each chain rounded alone, intersected:
+  rounding is the opening of the body by the ball, built for sub-objects and combined by
+  Boolean operations [53]; neither opening touches the edge between the planes, which stays
+  sharp to where the rounds start; and the two rounds cut each other in their mitre, from the
+  end face to the ball's contact with the skin. The plan is the kernel's
+  (`blend/joint_corner.rs`: the ball's centre is a root on the line the two planes' offsets
+  share, the skin walked outward a ring of faces at a time to the face that holds the
+  contact); ops rounds each chain on a copy of the body and intersects the copies. Where a
+  chain alone is refused naming a size, that is the refusal; otherwise the corner is refused
+  as too large, naming the radius under which the ball rests on the vertex's own faces. Tests:
+  `two_rounds_whose_corner_ball_rests_past_a_smooth_edge_cross_in_their_mitre` and its
+  neighbours in `solidcore-ops/tests/tangent_rollover.rs`. Rails that cross only
   past the vertex along one edge, or behind it along both, are refused without being told
   apart.
 - **Swept.** Each round ends on its own section in the plane through the side edge square to its
@@ -1200,7 +1229,7 @@ certificate), `fillet_solver` (the trace and the §3.3 checks), `fillet_overflow
 | [#2403](https://github.com/tangency-labs/solidcore/issues/2403) | a tangent chain over an earlier round's curved end curve fails |
 | [#2404](https://github.com/tangency-labs/solidcore/issues/2404) | building near a refusal's size bound fails |
 | [#2405](https://github.com/tangency-labs/solidcore/issues/2405) | follow-ups: refitted frames, exact plane∩cylinder/torus edges, pcurves, untested paths |
-| [#2406](https://github.com/tangency-labs/solidcore/issues/2406) | a rail that rolls over a tangent edge before a smooth-vertex End. Built by the plan for one chain onto a plane where the end face is clear of the ball sections at the smooth edges. Open: an end face that crosses such a section; the corner of two chains past such an edge; chamfers; reached faces that are not planes and a second crossing onto another surface; one owner for the plan and the rail recovery |
+| [#2406](https://github.com/tangency-labs/solidcore/issues/2406) | a rail that rolls over a tangent edge before a smooth-vertex End. Built by the plan for one chain onto a plane where the end face meets the ball section at each smooth edge once or not at all, and for the corner of two chains of one radius past such an edge, each chain built alone and the two intersected (`blend/joint_corner.rs`). Open: an end face that crosses such a section twice; a chain's second such event (its end face reaching the section after next); a corner of two chains of two radii, or with a round on the edge between them; chamfers; reached faces that are not planes and a second crossing onto another surface; one owner for the plan and the rail recovery |
 | [#2388](https://github.com/tangency-labs/solidcore/issues/2388) | the definition kept through SolidCraft's record: a reopened or split round is solved on S |
 
 ## 7. Case gallery
@@ -1341,3 +1370,4 @@ Titles, pages or DOIs are given only where the project's reading notes record th
 50. Top Systems. *T-FLEX CAD 17 help*: edge blend order and blending at vertices. https://tflex.com/help/eng/T-FLEX%20CAD/17/14_edgeblend_additional_order.htm, https://tflex.com/help/eng/T-FLEX%20CAD/17/14_edgeblend_theory_order.htm
 51. PTC. *Creo Parametric 9.0 help*: round transition types. https://support.ptc.com/help/creo/creo_pma/r9.0/usascii/part_modeling/part_modeling/Round_Transition_Types.html
 52. Top Systems. *T-FLEX CAD 17 help*: overflow processing of edge blends. https://tflex.com/help/eng/T-FLEX%20CAD/17/blendedges_overflowprocessing.htm
+53. J. R. Rossignac, A. A. G. Requicha. Offsetting operations in solid modelling. *Computer Aided Geometric Design* 3 (1986) 129–148.

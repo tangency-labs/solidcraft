@@ -333,6 +333,11 @@ impl FilletSolver {
     ) -> Result<()> {
         let geoms = solver.solver().fillet_geoms();
         for id in geoms {
+            // a piece of a planned End that its end face cuts: its rails are the plan's, one
+            // of them off its face, and nothing rolls over
+            if fillets.geom(id)?.end_cut.is_some() {
+                continue;
+            }
             for ii in 0..2 {
                 let rail = fillets
                     .geom(id)?

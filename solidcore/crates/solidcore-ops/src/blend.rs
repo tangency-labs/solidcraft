@@ -109,6 +109,7 @@ use crate::{Error, FitKind, Result, RoomReason, Unblendable};
 mod attempt_features;
 mod carry_on;
 mod exact_round;
+mod joint_corner;
 mod past_opening;
 mod resize;
 mod rim_cone;
@@ -3514,6 +3515,19 @@ fn blend_impl_in(
         // and the blend goes on as before
         if let Some(made) = crate::attempts::run_opt("ops.blend.round_ending_under_a_wall", || {
             wall_carried_down::round_ending_under_a_wall(body, asked, options)
+        })? {
+            return Ok(made);
+        }
+        // (not upstream) constant rounds of two chains that meet at a vertex where their
+        // corner's ball rests on a face beyond the vertex's own, past a smooth joint of the
+        // side both roll on, an event of the geometry
+        // ([`joint_corner::rounds_meeting_past_a_joint`]: the kernel's plan). The executives
+        // pair the round pieces that meet at the vertex, which are not the ones that cross
+        // there, so each chain is rounded alone and the two results are intersected, and
+        // nothing else is tried; on any other edges the plan does not apply and the blend
+        // goes on as before
+        if let Some(made) = crate::attempts::run_opt("ops.blend.rounds_past_a_joint", || {
+            joint_corner::rounds_meeting_past_a_joint(body, asked, options)
         })? {
             return Ok(made);
         }
