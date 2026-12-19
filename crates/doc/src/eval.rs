@@ -19584,12 +19584,27 @@ fn parallel_tapped_wall(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64,
             // One piece of wall made of several faces (a cylinder split at its seams) is one.
             let mid = (lo + hi) * 0.5;
             if hi > lo + 1e-9 && lo < reach - 1e-6 && !walls.iter().any(|(l, h, _)| (*l..=*h).contains(&mid)) {
-                walls.push((lo, hi, entry + inward * mid + inward.any_perp() * radius));
+                walls.push((lo, hi, wall_probe(body, face, entry + inward * mid + inward.any_perp() * radius, radius, tol)));
             }
         }
     }
     walls.sort_by(|a, b| a.0.total_cmp(&b.0));
     walls
+}
+
+/// A point on wall face `face` of `body` by which the thread finds that face: `guess`, a point
+/// at the wall's middle on one fixed side of the hole, when it lies on the face. A wall that is
+/// only part of a cylinder, as where a Through All hole runs out across the edge of a body
+/// further along, may have no material on that side: the face's own point nearest `guess`, clear
+/// of its edges, is taken instead (#34820).
+fn wall_probe(body: &ModelBody, face: usize, guess: Vec3, radius: f64, tol: f64) -> Vec3 {
+    if matches!(body.body.point_lies_on_face(face, guess, tol), Ok(Some(_))) {
+        return guess;
+    }
+    match body.body.face_point_clear_of_edges(face, guess, (radius * 0.05).max(tol)) {
+        Ok(Some(p)) => p,
+        _ => guess,
+    }
 }
 
 /// One of a hole feature's tools and the information the sheet metal builder needs to rebuild it.
