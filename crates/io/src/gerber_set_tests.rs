@@ -134,6 +134,39 @@ fn a_zip_is_read_by_its_entries() {
     assert_eq!(roles(&s), [("gerber/board.GKO", SetRole::Outline), ("gerber/board.DRL", SetRole::Drill)]);
 }
 
+/// A board file larger than a file may be is left out of the set with a warning naming it, instead
+/// of its layer going missing without a word; files that are not a board's are not mentioned.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_board_file_left_out_for_its_size_is_named_in_the_warnings() {
+    let big = format!("{GERBER}{}", " ".repeat(MAX_DRAWING_BYTES));
+    let expected = [format!("1 board file(s) larger than {} MB were left out: board.GTL", MAX_DRAWING_BYTES >> 20)];
+
+    let dir = std::env::temp_dir().join(format!("solidcraft-gerber-set-large-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("board.GKO"), GERBER).unwrap();
+    std::fs::write(dir.join("board.GTL"), &big).unwrap();
+    std::fs::write(dir.join("board.jpg"), &big).unwrap();
+    let s = read_gerber_set(&dir.to_string_lossy()).unwrap();
+    assert_eq!(roles(&s), [("board.GKO", SetRole::Outline)]);
+    assert_eq!(s.warnings, expected);
+
+    let zip_path = dir.join("board.zip");
+    {
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (name, text) in [("board.GKO", GERBER), ("board.GTL", big.as_str()), ("notes.pdf", big.as_str())] {
+            assert!(z.start_file(name, opts).is_ok());
+            assert!(std::io::Write::write_all(&mut z, text.as_bytes()).is_ok());
+        }
+        assert!(z.finish().is_ok());
+    }
+    let s = read_gerber_set(&zip_path.to_string_lossy()).unwrap();
+    assert_eq!(roles(&s), [("board.GKO", SetRole::Outline)]);
+    assert_eq!(s.warnings, expected);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Bytes that are not a zip, a bad job file or binary files are refused or left out, never a panic.
 #[test]
 fn hostile_sets_never_panic() {
