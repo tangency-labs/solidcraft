@@ -6607,13 +6607,15 @@ pub(super) fn shown_as_placed<'a>(s: &Session, picked: impl IntoIterator<Item = 
 
 /// Whether an exploded view shown now places an occurrence on `path` away from where the design
 /// has it. A view that moves it nothing (an explode amount of 0, a zero move) leaves it as placed.
+/// The shown placement is the view's arithmetic on the design's (its move, scaled, added), so it
+/// is compared as placements are after a joint solve: within that rounding, not bit for bit.
 fn moved_by_shown_view(s: &Session, path: &[u64]) -> bool {
     path.iter().enumerate().any(|(at, id)| {
         let Some(shown) = s.pending_moves.get(id) else {
             return false;
         };
         match s.doc.occurrences.iter().find(|o| o.id == *id) {
-            Some(o) => *shown != s.doc.posed_local(&path[..=at], o),
+            Some(o) => solidcraft_doc::joints::placement_moved(&s.doc.posed_local(&path[..=at], o), shown),
             None => true,
         }
     })
