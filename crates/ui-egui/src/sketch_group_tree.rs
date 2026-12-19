@@ -13,7 +13,7 @@ use crate::{
     SolveApp,
     browser::{Row, Spec, node_row},
     context_menu::Target,
-    ui_kit::browser::Rows,
+    ui_kit::browser::{How, Rows},
 };
 
 pub(crate) fn has_groups(app: &SolveApp, sketch: u64) -> bool {
@@ -100,17 +100,31 @@ fn select(app: &mut SolveApp, sketch: u64, group: &str) {
 /// Select every member of group `group` of the sketch being edited (Select Group, a click on its
 /// glyph). Delete then deletes them, and with them the group and its axis.
 pub(crate) fn select_members(app: &mut SolveApp, group: &str) {
-    let Some(sketch) = app.session.active_sketch else { return };
-    let members = app
-        .session
-        .doc
-        .sketch(sketch)
-        .ok()
-        .and_then(|sk| sk.groups.iter().find(|b| b.id == group))
-        .map(|b| b.curves.iter().map(|id| Sel::SketchCurve { id: id.clone(), sketch: None }).collect::<Vec<_>>());
-    if let Some(members) = members {
+    if let Some(members) = members(app, group) {
         let _ = app.run("select.set", json!({"items":members}));
     }
+}
+
+/// The member curves of group `group` of the sketch being edited, as selection items.
+fn members(app: &SolveApp, group: &str) -> Option<Vec<Sel>> {
+    let sketch = app.session.active_sketch?;
+    let sk = app.session.doc.sketch(sketch).ok()?;
+    Some(sk.groups.iter().find(|b| b.id == group)?.curves.iter().map(|id| Sel::SketchCurve { id: id.clone(), sketch: None }).collect())
+}
+
+/// A Shift range (`how`) over one kind of a sketch's child rows (groups, projections or
+/// patterns) while the sketch is edited: what every row in the range selects, in place of the
+/// clicked row's alone, added to the selection with Cmd/Ctrl. `rows` pairs each row's key with
+/// what it selects. Whether it was such a range (else the row's click acts as before).
+pub(crate) fn select_range(app: &mut SolveApp, sketch: u64, how: Option<&How>, rows: &[(String, Vec<Sel>)]) -> bool {
+    let Some(How::Range(ids) | How::RangeAdd(ids)) = how else { return false };
+    if app.session.active_sketch != Some(sketch) {
+        return false;
+    }
+    let items: Vec<Sel> =
+        rows.iter().filter(|(key, _)| ids.contains(&crate::browser::node_id(key))).flat_map(|(_, items)| items.iter().cloned()).collect();
+    let _ = app.run("select.set", json!({"items": items, "add": matches!(how, Some(How::RangeAdd(_)))}));
+    true
 }
 
 /// A member curve of group `group` in the sketch being edited, as a selection item.
@@ -129,17 +143,21 @@ pub(crate) fn placement_key(occurrence: Option<(u64, &[u64])>) -> String {
 /// The groups under their sketch in the Browser. `dim`: the sketch is hidden (or a placement
 /// above it), so its groups fade with it.
 pub(crate) fn browser_rows(app: &mut SolveApp, rows: &mut Rows<'_>, sketch: u64, depth: usize, occurrence: Option<(u64, &[u64])>, dim: bool) {
-    for entry in entries(app, sketch) {
-        let key = format!("group:{sketch}:{}:{}", placement_key(occurrence), entry.id);
+    let entries = entries(app, sketch);
+    let key = |entry: &Entry| format!("group:{sketch}:{}:{}", placement_key(occurrence), entry.id);
+    let range: Vec<(String, Vec<Sel>)> = entries.iter().map(|e| (key(e), members(app, &e.id).unwrap_or_default())).collect();
+    for entry in entries {
+        let key = key(&entry);
         let hit = node_row(
             rows,
-            Spec { key: &key, ..Default::default() },
+            Spec { key: &key, item: true, class: crate::browser::class::SKETCH_GROUP, ..Default::default() },
             Row { depth, icon: "c_group", label: &entry.label, name: true, selected: entry.selected, dim, ..Default::default() },
         );
         if let Some(rect) = hit.rect {
             crate::scenario::publish_handle(&format!("browser:sketch-group:{sketch}:{}", entry.id), rect.center());
         }
-        act(app, sketch, occurrence, entry, (hit.double, hit.clicked, hit.secondary));
+        let ranged = hit.clicked && !hit.double && select_range(app, sketch, hit.how.as_ref(), &range);
+        act(app, sketch, occurrence, entry, (hit.double, hit.clicked && !ranged, hit.secondary));
     }
 }
 
