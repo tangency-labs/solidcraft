@@ -15444,31 +15444,6 @@ fn a_form_resting_on_a_box_joins_with_trims_that_run_straight_into_its_corner_po
         (v - (v_box + v_form)).abs() <= 1e-9 * v,
         "{v} against {v_box} + {v_form}"
     );
-    // every 2D trim holds no z (NOZ) in every control point, the straightened ones among them:
-    // a moved point with z = 0 beside NOZ ones averages to f64::MAX / 2 on a later split
-    {
-        use solidcore::nurbs::math::NOZ;
-        use solidcore::topology::edgeuse;
-        let brep = joined.kernel();
-        let mut trims = 0;
-        for &e in brep.edge_list() {
-            for &eu in &brep.edge(e).unwrap().edgeuses {
-                let (Some(trim), _) = edgeuse::p1::uv_trim_curve(&brep, eu).unwrap() else {
-                    continue;
-                };
-                let Some(nurb) = trim.b_spline_base().filter(|b| b.dim() == 2) else {
-                    continue;
-                };
-                trims += 1;
-                let zs: Vec<f64> = nurb.control_points().unwrap().iter().map(|c| c.z).collect();
-                assert!(
-                    zs.iter().all(|&z| z == NOZ),
-                    "edge {e:?} use {eu:?}: a 2D trim's control point z {zs:?}"
-                );
-            }
-        }
-        assert!(trims > 0, "the join has no 2D trim to check");
-    }
     // the body as SolidCraft keeps it: its record, read back and checked whole
     let (record, _) = joined.to_record().unwrap();
     let (back, _) = Body::from_record(&record, true).unwrap();

@@ -287,7 +287,6 @@ fn straighten_pole_ends(
     uv: Curve,
     accept: f64,
 ) -> Result<Curve> {
-    use crate::nurbs::b_spline_curve::p2::ControlPointForm;
     use crate::nurbs::math::NOW;
     use crate::surface::surface::p5::{SS_UMAX, SS_UMIN, SS_UNKNOWN, SS_VMAX, SS_VMIN};
     let sides = u64::from(surface.get_singularities(k, false, false)?.singular);
@@ -397,20 +396,8 @@ fn straighten_pole_ends(
     if !changed {
         return Ok(uv);
     }
-    let mut straightened = trim.clone();
     let rational = cpts.iter().any(|c| c.w != NOW);
-    for (i, (p, w)) in moved.iter().enumerate() {
-        let point = Point3::new(p[0], p[1], 0.0);
-        if rational {
-            straightened.set_control_point(ControlPointForm::EuclideanRational, i, point, *w)?;
-        } else {
-            straightened.set_control_point(ControlPointForm::NonRational, i, point, 1.0)?;
-        }
-    }
-    // `set_control_point` wrote z = 0 into a 2D trim, whose control points hold `NOZ`.
-    if trim.dim() == 2 {
-        straightened.convert_to_2d()?;
-    }
+    let straightened = with_control_points(trim, &moved, rational)?;
     let own = uv.natural_interval();
     let gap = crate::query::curve_surface_gap::polynomial_pieces::trim_distance_bound(
         k,
@@ -427,6 +414,34 @@ fn straighten_pole_ends(
     } else {
         uv
     })
+}
+
+/// `trim` with its control points at `moved` (parameters and weight each, in order), for
+/// [`straighten_pole_ends`]. A 2D trim comes back 2D: `set_control_point` writes z = 0, so
+/// its control points are given no z ([`NOZ`](crate::nurbs::math::NOZ)) again.
+///
+/// # Errors
+///
+/// Those of setting a control point or converting the curve to 2D.
+fn with_control_points(
+    trim: &BSplineCurve,
+    moved: &[([f64; 2], f64)],
+    rational: bool,
+) -> Result<BSplineCurve> {
+    use crate::nurbs::b_spline_curve::p2::ControlPointForm;
+    let mut out = trim.clone();
+    for (i, (p, w)) in moved.iter().enumerate() {
+        let point = Point3::new(p[0], p[1], 0.0);
+        if rational {
+            out.set_control_point(ControlPointForm::EuclideanRational, i, point, *w)?;
+        } else {
+            out.set_control_point(ControlPointForm::NonRational, i, point, 1.0)?;
+        }
+    }
+    if trim.dim() == 2 {
+        out.convert_to_2d()?;
+    }
+    Ok(out)
 }
 
 /// The distance a straightened trim ([`straighten_pole_ends`]) may stand from its edge: the
@@ -8337,5 +8352,45 @@ mod tests {
             "lower endpoint at C0 knot must use right span (+Y -> binormal +-X), got {:?}",
             lower.binormal
         );
+    }
+
+    /// A pole-straightened 2D trim holds no z in any control point, whether its points came in
+    /// with z = 0 (as a drop onto a face leaves them) or with no z, rational or not.
+    #[test]
+    fn a_straightened_two_d_trim_holds_no_z_in_any_control_point() {
+        use crate::nurbs::crv_basic::Curve as Nurb;
+        use crate::nurbs::math::{CPoint, NOW, NOZ};
+        for (z, rational) in [(0.0, false), (NOZ, false), (0.0, true), (NOZ, true)] {
+            let w = |i: usize| if rational { 1.0 + 0.25 * i as f64 } else { NOW };
+            let pw: Vec<CPoint> = (0..4)
+                .map(|i| {
+                    let (x, y) = (0.25 * i as f64, if i == 0 { 0.0 } else { 1.0 });
+                    let s = if rational { w(i) } else { 1.0 };
+                    CPoint::new(x * s, y * s, z, w(i))
+                })
+                .collect();
+            let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+            let trim = BSplineCurve::from_nurb(Nurb::new(pw, 3, knots).unwrap(), 2, false);
+            // the first two points on the line into the pole, the others kept
+            let moved: Vec<([f64; 2], f64)> = (0..4)
+                .map(|i| {
+                    let p = if i < 2 {
+                        [0.25, 0.5 * i as f64]
+                    } else {
+                        [0.25 * i as f64, 1.0]
+                    };
+                    (p, if rational { w(i) } else { 1.0 })
+                })
+                .collect();
+            let out = with_control_points(&trim, &moved, rational).unwrap();
+            assert_eq!(out.dim(), 2, "z {z}, rational {rational}");
+            let zs: Vec<f64> = out.control_points().unwrap().iter().map(|c| c.z).collect();
+            assert!(
+                zs.iter().all(|&z| z == NOZ),
+                "z {z}, rational {rational}: {zs:?}"
+            );
+            let at = out.evaluate_point(0.0).unwrap();
+            assert!((at.x - 0.25).abs() < 1e-12 && at.y.abs() < 1e-12, "{at:?}");
+        }
     }
 }
