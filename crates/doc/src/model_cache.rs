@@ -1471,6 +1471,7 @@ impl SavedModel {
                 frame_bodies: Default::default(),
                 fingerprint_texts: Default::default(),
                 dogbones: Default::default(),
+                parting_drafts: Default::default(),
                 // Older saved models have none: no release made a Rebuild Surface.
                 net_edits: match s.get("net_edits") {
                     Some(v) => {
@@ -1578,6 +1579,8 @@ impl SavedModel {
                 // legacy split's picks (`lineage::legacy_picks_digest`) finds no pieces in them
                 // and takes them as the design's evaluation they were saved as.
                 legacy_picks: BTreeMap::new(),
+                // Nor the pieces a cut named by size: a saved model's pieces carry no lineage to choose them again.
+                name_kept_by: BTreeMap::new(),
                 // What a cut was drawn as is read by the evaluation that made it.
                 cut_extents: BTreeMap::new(),
                 // Fold replay falls back to `sources` (pre-fold state) when opened from cache.
@@ -2022,7 +2025,20 @@ impl Model {
         Self::adopt_inner(doc, saved, true, true)
     }
 
+    /// [`Model::adopt`] that never evaluates: refused (an error) where `adopt` would evaluate a
+    /// feature again, because the model left its state out or it is posed otherwise than `doc`
+    /// poses it. For a model another instance evaluated for exactly `doc` and sent whole (the web
+    /// app's worker, `solidcraft_engine::browser_ahead`): the page that takes it must not do the
+    /// evaluation it sent away, and evaluates the command itself instead.
+    pub fn adopt_whole(doc: &Document, saved: &SavedModel) -> Result<Model> {
+        Self::adopt_with(doc, saved, true, false, false)
+    }
+
     fn adopt_inner(doc: &Document, saved: &SavedModel, fingerprints_match: bool, final_only: bool) -> Result<Model> {
+        Self::adopt_with(doc, saved, fingerprints_match, final_only, true)
+    }
+
+    fn adopt_with(doc: &Document, saved: &SavedModel, fingerprints_match: bool, final_only: bool, evaluate_missing: bool) -> Result<Model> {
         if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. }))
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {
@@ -2353,6 +2369,9 @@ impl Model {
             poses,
             ..Model::default()
         };
+        if !evaluate_missing && !skip_unkept_eval && (unkept > 0 || posed) {
+            return Err(bad("saved model: features need evaluating again"));
+        }
         // A file may hold results from before the design recorded a body in another component
         // (#33535). Opening shows the saved model as it is and evaluates nothing for that: the
         // records it was stamped from stay unknown, so the next evaluation checks every kept
@@ -3697,6 +3716,23 @@ mod tests {
         let suppressed_id = add_box(&mut doc, [100.0, 0.0, 0.0], "5", "5", "5");
         doc.feature_mut(suppressed_id).unwrap().suppressed = true;
         doc
+    }
+
+    /// `adopt_whole` takes a whole model without evaluating anything, and refuses one that left
+    /// states out instead of evaluating them (the web app's page, which sent that work away).
+    #[test]
+    fn adopt_whole_refuses_a_thinned_model_instead_of_evaluating() {
+        let doc = thinned_test_doc();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let saved = model.saved(&doc).expect("saved model");
+        let whole = Model::adopt_whole(&doc, &saved).expect("a whole model is adopted");
+        assert_eq!(whole.last_recomputed, 0);
+        assert_eq!(whole.state().bodies.len(), model.state().bodies.len());
+        let pieces: Vec<Vec<(usize, usize)>> = (0..saved.bodies.len()).map(|i| vec![(i, 1 << 20)]).collect();
+        let (thinned, _, _) = saved.thinned_without(&pieces, 0, &[]).expect("thin to final state");
+        assert!(Model::adopt_whole(&doc, &thinned).is_err(), "states left out are refused, not evaluated");
+        assert!(Model::adopt(&doc, &thinned).expect("adopt").last_recomputed > 0, "adopt evaluates them");
     }
 
     #[test]
