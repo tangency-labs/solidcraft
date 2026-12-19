@@ -612,7 +612,7 @@ fn prove_offset_neither_collapses_nor_folds(
 /// offset by `distance` over `uv_box`: over the face's own part of its parameter box
 /// (#20961), sized on the face; over the whole box, knowing its least radius `least`, where
 /// its trims cannot be bounded.
-fn face_regularity(
+pub(crate) fn face_regularity(
     kernel: &Kernel,
     original: &Brep,
     face: FaceId,
@@ -833,6 +833,7 @@ fn settle_planar_trims(
 /// A bilinear net with one repeated side has three control points and lies
 /// in their plane. Give these walls planar charts and remove redundant planar joins
 /// from the cavity's source. The outer operand keeps its original faces.
+#[allow(dead_code)]
 fn chart_planar_triangles(kernel: &mut Kernel, source: &mut Brep, open: &[FaceId]) -> Result<bool> {
     use crate::surface::surface::SurfaceKind;
 
@@ -1745,13 +1746,62 @@ pub fn offset_brep(
     // chamfers meeting at a corner, volume 0. Only a merged offset is held to that: without
     // the merge the overlapping offsets stay as they are, which is what the caller asked
     // for (`OffsetBrep`'s `bDoSelfInt`).
-    executive.use_creator_tangency_tol(kernel);
-    let mut result = collapse_offset_status(executive.do_solid_offset(
-        kernel,
-        Some(&mut *original),
-        SolidOffsetOptions::default(),
-        notifications,
-    ))?;
+    let mut result = if options.merge_results
+        && options.extend_convex_edges
+        && brep_is_manifold_solid(original)?
+        && options.distance != 0.0
+    {
+        let spec = crate::offset::construction::mitres::OffsetSpec::SolidOffset {
+            distance: options.distance,
+        };
+        match crate::offset::construction::extract::construct_offset_solid_with_notifications(
+            kernel,
+            original,
+            &spec,
+            &crate::offset::construction::extract::ConstructionOptions::default(),
+            notifications,
+        ) {
+            Ok(b) => b,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(ref e)
+                if matches!(
+                    e.failure().map(|f| &f.reason),
+                    Some(crate::error::Reason::Offset(
+                        OffsetFailure::ShellLeavesNoCavity { .. }
+                    ))
+                ) || (bp1::num_faces(original) == 1
+                    && matches!(
+                        e.failure().map(|f| &f.reason),
+                        Some(crate::error::Reason::Offset(
+                            OffsetFailure::Collapses { .. }
+                        ))
+                    )) =>
+            {
+                bp3::new_brep(
+                    kernel,
+                    solidcore_kernel::geom::tol::USE_DEFAULT,
+                    solidcore_kernel::geom::tol::USE_DEFAULT,
+                )?
+            }
+            Err(_) => {
+                executive.use_creator_tangency_tol(kernel);
+                collapse_offset_status(executive.do_solid_offset(
+                    kernel,
+                    Some(&mut *original),
+                    SolidOffsetOptions::default(),
+                    notifications,
+                ))?
+            }
+        }
+    } else {
+        executive.use_creator_tangency_tol(kernel);
+        collapse_offset_status(executive.do_solid_offset(
+            kernel,
+            Some(&mut *original),
+            SolidOffsetOptions::default(),
+            notifications,
+        ))?
+    };
     // A result with no faces (the solid offset to nothing, #2092) is returned.
     if options.merge_results && !result.face_list().is_empty() {
         if let Some(what) = lost_manifold(brep_is_closed_manifold(&result)?, || {
@@ -1923,11 +1973,61 @@ impl OffsetExecutive {
                     ));
                 }
             }
+            if !original.faces().is_empty()
+                && options.offset.extend_convex_edges
+                && options.offset.merge_results
+                && (input_is_manifold || options.create_offset_solid)
+            {
+                let spec = if input_is_manifold {
+                    crate::offset::construction::mitres::OffsetSpec::Shell {
+                        thickness: options.offset.distance,
+                        open_faces: faces.iter().copied().collect(),
+                    }
+                } else {
+                    crate::offset::construction::mitres::OffsetSpec::Thicken {
+                        d1: 0.0,
+                        d2: options.offset.distance,
+                    }
+                };
+                let extract_opts = crate::offset::construction::extract::ExtractOptions {
+                    merge_redundant_splits: input_is_manifold
+                        || options.merge_sheet_side_walls
+                        || (options.offset.merge_results && original.faces().len() == 1),
+                    merge_step_walls_only: !input_is_manifold && options.merge_sheet_side_walls,
+                    ..crate::offset::construction::extract::ExtractOptions::default()
+                };
+                let construction_opts = crate::offset::construction::extract::ConstructionOptions {
+                    extract: extract_opts,
+                    ..crate::offset::construction::extract::ConstructionOptions::default()
+                };
+                let source = match unpinched.as_mut() {
+                    Some(copy) => copy,
+                    None => &mut *original,
+                };
+                let shell = crate::offset::construction::extract::construct_offset_solid_with_notifications(
+                    kernel,
+                    source,
+                    &spec,
+                    &construction_opts,
+                    notifications,
+                )?;
+                input = None;
+                return Ok(shell);
+            }
             let source = match unpinched.as_mut() {
                 Some(copy) => copy,
                 None => &mut *original,
             };
-            let mut shell = run_shell_offset(kernel, source, options, faces, notifications)?;
+            let mut shell = {
+                let mut executive = configured_shell_executive(source, options, faces);
+                executive.use_creator_tangency_tol(kernel);
+                executive.do_solid_offset(
+                    kernel,
+                    Some(source),
+                    SolidOffsetOptions::default(),
+                    notifications,
+                )?
+            };
             // Not upstream (WR-454, #380; tangency-labs/smlib@fbe43bb): an inset of a solid
             // whose offset leaves nothing has no cavity to take away (the difference would
             // hand the input back unhollowed). Its non-empty non-manifold case is the shell
@@ -5156,6 +5256,120 @@ pub fn shell_brep_simple(
     shell_brep_simple_reporting(kernel, original, options, faces).map(|made| made.shell)
 }
 
+/// Returns whether sheet body `b` has any topological edge shared by more than two distinct
+/// faces, or any pair of geometrically coincident edges whose combined incident faces exceed two
+/// (e.g. a non-manifold Y-sheet produced by linear sweep where the third arm keeps a separate
+/// coincident seam edge).
+///
+/// # Errors
+///
+/// Propagates kernel cancellation or topology/curve evaluation errors.
+pub fn sheet_has_non_manifold_edge(k: &Kernel, b: &Brep) -> Result<bool> {
+    let mut edge_infos: Vec<(f64, Vec3, Vec3, Vec3, Vec<FaceId>)> = Vec::new();
+    for e in bp1::edges(b, None)? {
+        k.check_cancelled(OP_API_SHELL)?;
+        let faces = crate::topology::edge::faces(b, e, None)?;
+        if faces.len() > 2 {
+            return Ok(true);
+        }
+        if let Some(curve) = b.edge(e)?.curve.as_ref() {
+            let ivl = crate::topology::edge::interval(b, e)?;
+            if ivl.min().is_finite() && ivl.max().is_finite() {
+                let p0 = curve.evaluate_point(k, ivl.min())?;
+                let pm = curve.evaluate_point(k, ivl.evaluate(0.5))?;
+                let p1 = curve.evaluate_point(k, ivl.max())?;
+                edge_infos.push((p0.x.min(p1.x), p0, p1, pm, faces));
+            }
+        }
+    }
+    edge_infos.sort_by(|a, b_info| a.0.total_cmp(&b_info.0));
+    let coinc_tol = b.tolerance().max(1e-6);
+    for i in 0..edge_infos.len() {
+        let Some((min_x_i, p0, p1, pm, faces_i)) = edge_infos.get(i) else {
+            continue;
+        };
+        let mut distinct = faces_i.clone();
+        for j in (i + 1)..edge_infos.len() {
+            let Some((min_x_j, q0, q1, qm, faces_j)) = edge_infos.get(j) else {
+                break;
+            };
+            if *min_x_j > *min_x_i + coinc_tol {
+                break;
+            }
+            let same_dir = p0.distance(*q0) <= coinc_tol && p1.distance(*q1) <= coinc_tol;
+            let opp_dir = p0.distance(*q1) <= coinc_tol && p1.distance(*q0) <= coinc_tol;
+            if (same_dir || opp_dir) && pm.distance(*qm) <= coinc_tol {
+                for &f in faces_j {
+                    if !distinct.contains(&f) {
+                        distinct.push(f);
+                    }
+                }
+                if distinct.len() > 2 {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// (not upstream) Single-pass sheet thickening via unified `#13827` construction from `d1` to `d2`.
+///
+/// # Errors
+///
+/// Refuses unresolved thickness (`ShellWallUnresolved`), construction failures (`Folds`,
+/// `Collapses`, `ShellLeavesNoCavity`, `WallsTouch`, `NotCertified`), or cancellation.
+pub fn thicken_brep_simple(kernel: &mut Kernel, original: &Brep, d1: f64, d2: f64) -> Result<Brep> {
+    crate::profile::profile_scope!(kernel, "offset::thicken");
+    kernel.check_cancelled(OP_API_SHELL)?;
+    check_shell_radius((d2 - d1).abs(), original.tolerance())?;
+
+    let source_id = BrepId::from_index(0);
+    let mut source = original.clone_standing_for_self_keeping_definitions()?;
+    let source_key = attributes::original_key(EntityRef::Brep(source_id)).key;
+    source.set_key(source_key);
+
+    let mut records = attributes::simple_records(&source);
+    let mut store = AttributeStore::default();
+    let mut notifications = OffsetNotifications {
+        records: &mut records,
+        attributes: &mut store,
+        original_key_of: &attributes::original_key,
+        result_key_of: &attributes::result_key,
+        original_curve_ref: &attributes::original_curve,
+        result_curve_ref: &attributes::result_curve,
+        boolean_source_lists: &attributes::source_lists,
+        result_brep: attributes::result_key(EntityRef::Brep(source_id)),
+        merge_identities: Some(&attributes::SimpleIdentities),
+    };
+
+    attributes::seed_attributes(
+        &source,
+        notifications.original_key_of,
+        notifications.attributes,
+    )?;
+    attributes::clear_offset_roles_in_store(
+        &source,
+        notifications.original_key_of,
+        notifications.attributes,
+    )?;
+
+    let spec = crate::offset::construction::mitres::OffsetSpec::Thicken { d1, d2 };
+    let mut result =
+        crate::offset::construction::extract::construct_offset_solid_with_notifications(
+            kernel,
+            &mut source,
+            &spec,
+            &crate::offset::construction::extract::ConstructionOptions::default(),
+            &mut notifications,
+        )?;
+    attributes::finish_attributes(&mut result, source_key, &notifications)?;
+    result.refresh_cached_topology();
+    update_result_tolerances(kernel, &mut result)?;
+    kernel.check_cancelled(OP_API_SHELL)?;
+    Ok(result)
+}
+
 /// A shell of [`shell_brep_simple_reporting`]: the body, and the seam turns that failed.
 #[derive(Debug)]
 pub struct SimpleShell {
@@ -5474,65 +5688,6 @@ pub(super) fn configured_shell_executive(
     executive.set_shell_faces(faces);
     executive.set_create_offset_solid(options.create_offset_solid);
     executive
-}
-
-fn run_shell_offset(
-    kernel: &mut Kernel,
-    original: &mut Brep,
-    options: ShellOptions,
-    faces: &[FaceId],
-    notifications: &mut OffsetNotifications<'_>,
-) -> Result<Brep> {
-    // Both a consumed protrusion and a chart seam crossed by an expanding bore
-    // change the cavity's boundary, not the skin shell_difference subtracts from.
-    let regularized = if options.offset.distance < 0.0
-        && options.offset.extend_convex_edges
-        && brep_is_manifold_solid(original)?
-    {
-        let t = -options.offset.distance;
-        let mut attributed = original.clone_standing_for_self_keeping_definitions()?;
-        attributes::write_back_attributes(
-            &mut attributed,
-            notifications.original_key_of,
-            notifications.attributes,
-        )?;
-        // (not upstream, solidcore#3454) an edge whose inset passes the opening's plane:
-        // the source is cut at that plane and each side's cavity made on its own
-        if let Some(cavity) =
-            super::past_opening::cavity(kernel, &attributed, faces, options, notifications)?
-        {
-            return Ok(cavity);
-        }
-        let clipped = super::consumed::regularize(kernel, &attributed, faces, t)?;
-        let was_clipped = clipped.is_some();
-        let (mut source, open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
-        let sharpened = super::cancel::privately(kernel, |kernel| {
-            crate::offset::offset_faces::sharpen_inside_rounds(kernel, &mut source, &open, t)
-        })?;
-        let seams = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
-        let triangles = !open.is_empty() && chart_planar_triangles(kernel, &mut source, &open)?;
-        (was_clipped || sharpened || seams || triangles).then_some((source, open, triangles))
-    } else {
-        None
-    };
-    let Some((mut source, open, triangles)) = regularized else {
-        let mut executive = configured_shell_executive(original, options, faces);
-        executive.use_creator_tangency_tol(kernel);
-        return executive.do_solid_offset(
-            kernel,
-            Some(original),
-            SolidOffsetOptions::default(),
-            notifications,
-        );
-    };
-    super::isolated::shell_offset(
-        kernel,
-        &mut source,
-        options,
-        &open,
-        triangles,
-        notifications,
-    )
 }
 
 fn shell_difference(
@@ -7278,20 +7433,26 @@ mod tests {
         assert_status(
             {
                 let mut notifications = NotificationFixture::new(&original);
-                run_shell_offset(
-                    &mut kernel,
-                    &mut original,
-                    // a thickness the input resolves, so the call reaches the shell helper
-                    ShellOptions {
-                        offset: OffsetOptions {
-                            distance: 0.25,
-                            ..OffsetOptions::default()
+                {
+                    let mut exec = configured_shell_executive(
+                        &original,
+                        ShellOptions {
+                            offset: OffsetOptions {
+                                distance: 0.25,
+                                ..OffsetOptions::default()
+                            },
+                            ..ShellOptions::default()
                         },
-                        ..ShellOptions::default()
-                    },
-                    &[],
-                    &mut notifications.context(),
-                )
+                        &[],
+                    );
+                    exec.use_creator_tangency_tol(&kernel);
+                    exec.do_solid_offset(
+                        &mut kernel,
+                        Some(&mut original),
+                        SolidOffsetOptions::default(),
+                        &mut notifications.context(),
+                    )
+                }
             },
             SM_ERR_NULL_POINTER,
         );

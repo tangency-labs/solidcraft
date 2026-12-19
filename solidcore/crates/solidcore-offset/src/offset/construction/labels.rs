@@ -25,8 +25,15 @@ use solidcore_kernel::error::offset::{OffsetFailure, WallContact};
 use solidcore_kernel::error::{
     Failure, Result, SolidError, SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_OFFSET_WALLS_TOUCH,
 };
+use solidcore_kernel::geom::global_solver::{SolutionRequested, SolverOperation};
+use solidcore_kernel::geom::vector2d::Point2;
+use solidcore_kernel::geom::vector3d::{Point3, Vec3};
 use solidcore_kernel::kernel::Kernel;
 use solidcore_kernel::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use solidcore_kernel::nurbs::knots::Side;
+use solidcore_kernel::offset::construction::sheets::SheetClass;
+use solidcore_kernel::surface::surface::p2::{Surface, SurfaceKind};
+use solidcore_kernel::surface::surface::p4::NoObject;
 use solidcore_kernel::topology::edgeuse::p1 as eu1;
 use solidcore_kernel::topology::face::p2 as face2;
 use solidcore_kernel::topology::{
@@ -34,7 +41,7 @@ use solidcore_kernel::topology::{
 };
 
 use super::arrangement::{Arrangement, ArrangementPiece, CellId, PieceId};
-use super::mitres::{OffsetSpec, RawOffsetSurface, SheetRole};
+use super::mitres::{OffsetSpec, RawOffsetSurface, SheetId, SheetRole};
 
 const OP: &str = "offset::construction::labels";
 
@@ -571,6 +578,305 @@ where
     Ok(())
 }
 
+fn surface_natural_normal(
+    k: &Kernel,
+    surf: &Surface,
+    pt: Point3,
+    uv_hint: Option<Point2>,
+    tol: f64,
+) -> Result<Option<Vec3>> {
+    if let SurfaceKind::Plane(pl) = surf.kind() {
+        let (_, n, _) = pl.is_planar();
+        return Ok(n.unitize().ok());
+    }
+    let uv = if let Some(uv) = uv_hint {
+        uv
+    } else {
+        let dom = surf.natural_uv_domain_with_nurb(k)?;
+        let sols = surf.global_point_solve::<NoObject>(
+            k,
+            None,
+            &dom,
+            SolverOperation::Minimize,
+            pt,
+            tol.max(1e-6),
+            None,
+            SolutionRequested::Single,
+        )?;
+        let Some(sol) = sols.as_slice().first() else {
+            return Ok(None);
+        };
+        Point2::new(sol.start.param(0)?, sol.start.param(1)?)
+    };
+    let n = surf.evaluate_normal(k, uv, Side::Right, Side::Right)?;
+    Ok(n.unitize().ok())
+}
+
+/// Unit vector from `pt` pointing toward the axis/center/major-circle spine of an analytic
+/// surface (`Cone`, `Sphere`, `BallPatch`, `Torus`). Under an inward offset (`d < 0`), only
+/// convex analytics become `SheetClass::Inverted`: a spurious full-wrap swallowtail cell lies
+/// on the spine side (`n_into_cell · v_to_spine > 0.5`) and wraps `> ~148°` around the spine
+/// (`min_dot < -0.85` over its sampled outward radial directions), whereas a genuine concave
+/// corner fillet (e.g. a `90°` inverted fillet on Rig 316) spans only a narrow angular sector
+/// (`min_dot >= 0.0`).
+fn inward_to_analytic_spine(surf: &Surface, pt: Point3) -> Option<Vec3> {
+    match surf.kind() {
+        SurfaceKind::Cone(cone) => {
+            let origin = cone.rev.position.origin();
+            let axis = cone.rev.position.z_axis().unitize().ok()?;
+            let rel = pt - origin;
+            let radial = rel - axis * rel.dot(axis);
+            (-radial).unitize().ok()
+        }
+        SurfaceKind::Sphere(sphere) => (sphere.base().position.origin() - pt).unitize().ok(),
+        SurfaceKind::BallPatch(ball) => (ball.centre() - pt).unitize().ok(),
+        SurfaceKind::Torus(torus) => {
+            let origin = torus.base.position.origin();
+            let axis = torus.base.position.z_axis().unitize().ok()?;
+            let rel = pt - origin;
+            let in_plane = rel - axis * rel.dot(axis);
+            let radial_dir = in_plane.unitize().ok()?;
+            let spine_pt = origin + radial_dir * torus.major_radius();
+            (spine_pt - pt).unitize().ok()
+        }
+        _ => None,
+    }
+}
+
+fn collect_piece_sample_points(
+    k: &Kernel,
+    complex: &Brep,
+    face: FaceId,
+    face_rec: &solidcore_kernel::topology::Face,
+    p_surf: &Surface,
+) -> Result<Vec<Point3>> {
+    let mut pts = Vec::new();
+    let mut edge_pts_count = 0usize;
+    let (fu1, fu2) = face2::faceuses(complex, face)?;
+    if let Some(fu) = fu1.or(fu2) {
+        let loopuses = complex.faceuse(fu)?.loopuses.clone();
+        for lu in loopuses {
+            if !loopuse::is_edge_loopuse(complex, lu)? {
+                continue;
+            }
+            for eu in eu1::loopuse_edgeuses(complex, lu)? {
+                k.check_cancelled(OP)?;
+                if let Some(v) = edgeuse_start_vertex(complex, eu)? {
+                    pts.push(complex.vertex(v)?.point);
+                    edge_pts_count += 1;
+                }
+                let Some(e) = eu1::edge(complex, eu)? else {
+                    continue;
+                };
+                let Some(curve) = edge::curve(complex, e)? else {
+                    continue;
+                };
+                let ivl = edge::interval(complex, e)?;
+                for step in 0..=8usize {
+                    let frac = (step as f64) * 0.125;
+                    let pt = curve.evaluate_point(k, ivl.evaluate(frac))?;
+                    pts.push(pt);
+                    edge_pts_count += 1;
+                }
+            }
+        }
+    }
+    if edge_pts_count == 0 {
+        let u_ivl = face_rec.uv_domain.u_interval();
+        let v_ivl = face_rec.uv_domain.v_interval();
+        for iu in 0..=4usize {
+            let fu = (iu as f64) * 0.25;
+            let u = u_ivl.evaluate(fu);
+            for iv in 0..=4usize {
+                k.check_cancelled(OP)?;
+                let fv = (iv as f64) * 0.25;
+                let v = v_ivl.evaluate(fv);
+                let pt = p_surf.evaluate_point(k, Point2::new(u, v))?;
+                pts.push(pt);
+            }
+        }
+    }
+    Ok(pts)
+}
+
+fn is_doubly_inverted_swallowtail_cell(
+    k: &Kernel,
+    arrangement: &Arrangement,
+    raw: &RawOffsetSurface,
+    cell_id: CellId,
+) -> Result<bool> {
+    let Some(arr_cell) = arrangement.cells.get(cell_id.0) else {
+        return Ok(false);
+    };
+    let tol = arrangement.tolerance.max(raw.tolerance);
+    let mut inverted_sheet_radials: BTreeMap<SheetId, Vec<Vec3>> = BTreeMap::new();
+
+    for &pid in &arr_cell.boundary_pieces {
+        k.check_cancelled(OP)?;
+        let Some(piece) = arrangement.pieces.get(pid.0) else {
+            continue;
+        };
+        if piece.pos_cell == piece.neg_cell
+            || piece.mult_sigma == 0
+            || !piece.sources_b.is_empty()
+            || piece.sources_sigma.is_empty()
+        {
+            continue;
+        }
+
+        let mut inverted_inward_sheets = Vec::new();
+        let mut has_non_inverted = false;
+        for &(sid, _) in &piece.sources_sigma {
+            if piece.hole_sigma_sheets.contains(&sid) {
+                continue;
+            }
+            let Some(sh) = raw.sheets.get(sid.0) else {
+                has_non_inverted = true;
+                break;
+            };
+            match sh.role {
+                SheetRole::OffsetFace {
+                    displacement,
+                    class: SheetClass::Inverted,
+                    ..
+                } if displacement < 0.0 => {
+                    inverted_inward_sheets.push((sid, sh));
+                }
+                _ => {
+                    has_non_inverted = true;
+                    break;
+                }
+            }
+        }
+        if !has_non_inverted && !inverted_inward_sheets.is_empty() {
+            let face_rec = arrangement.complex.face(piece.face)?;
+            if let Some(ref p_surf) = face_rec.surface {
+                let uv_mid = face_rec.uv_domain.mid();
+                let x_p = p_surf.evaluate_point(k, uv_mid)?;
+                if let Some(n_face) = surface_natural_normal(k, p_surf, x_p, Some(uv_mid), tol)? {
+                    let n_into_cell = if cell_id == piece.pos_cell {
+                        n_face
+                    } else {
+                        -n_face
+                    };
+                    let mut checked = 0usize;
+                    let mut all_toward_spine = true;
+                    for &(_, sh) in &inverted_inward_sheets {
+                        if let Some(to_spine) = inward_to_analytic_spine(&sh.surface, x_p) {
+                            checked += 1;
+                            if n_into_cell.dot(to_spine) <= 0.5 {
+                                all_toward_spine = false;
+                                break;
+                            }
+                        }
+                    }
+                    if checked > 0 && all_toward_spine {
+                        let sample_pts = collect_piece_sample_points(
+                            k,
+                            &arrangement.complex,
+                            piece.face,
+                            face_rec,
+                            p_surf,
+                        )?;
+                        for &(sid, sh) in &inverted_inward_sheets {
+                            let radials = inverted_sheet_radials.entry(sid).or_default();
+                            for &pt in &sample_pts {
+                                if let Some(to_spine) = inward_to_analytic_spine(&sh.surface, pt) {
+                                    radials.push(-to_spine);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        let mut regular_inward_sheets = Vec::new();
+        let mut has_non_regular = false;
+        for &(sid, _) in &piece.sources_sigma {
+            if piece.hole_sigma_sheets.contains(&sid) {
+                continue;
+            }
+            let Some(sheet) = raw.sheets.get(sid.0) else {
+                has_non_regular = true;
+                break;
+            };
+            match sheet.role {
+                SheetRole::OffsetFace {
+                    displacement,
+                    class: SheetClass::Regular,
+                    ..
+                } if displacement < 0.0 => {
+                    regular_inward_sheets.push(sheet);
+                }
+                SheetRole::OffsetFace { .. }
+                | SheetRole::StepWall { .. }
+                | SheetRole::ApexCap { .. }
+                | SheetRole::CornerStep { .. } => {
+                    has_non_regular = true;
+                    break;
+                }
+            }
+        }
+        if has_non_regular || regular_inward_sheets.is_empty() {
+            continue;
+        }
+
+        let face_rec = arrangement.complex.face(piece.face)?;
+        let Some(ref p_surf) = face_rec.surface else {
+            continue;
+        };
+        let uv_mid = face_rec.uv_domain.mid();
+        let x_p = p_surf.evaluate_point(k, uv_mid)?;
+        let Some(n_face) = surface_natural_normal(k, p_surf, x_p, Some(uv_mid), tol)? else {
+            continue;
+        };
+
+        let mut evaluated = 0usize;
+        let mut all_point_into_cell = true;
+        for sheet in regular_inward_sheets {
+            let Some(n_sheet) = surface_natural_normal(k, &sheet.surface, x_p, None, tol)? else {
+                all_point_into_cell = false;
+                break;
+            };
+            let n_sheet_out = if sheet.outward_reversed {
+                -n_sheet
+            } else {
+                n_sheet
+            };
+            let dot = n_sheet_out.dot(n_face);
+            if dot.abs() <= 0.5 {
+                continue;
+            }
+            evaluated += 1;
+            let into_cell = (cell_id == piece.pos_cell && dot > 0.0)
+                || (cell_id == piece.neg_cell && dot < 0.0);
+            if !into_cell {
+                all_point_into_cell = false;
+                break;
+            }
+        }
+        if evaluated > 0 && all_point_into_cell {
+            return Ok(true);
+        }
+    }
+
+    for radials in inverted_sheet_radials.values() {
+        for (i, a) in radials.iter().enumerate() {
+            if let Some(rest) = radials.get(i + 1..) {
+                for b in rest {
+                    if a.dot(*b) < -0.85 {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(false)
+}
+
 /// Applies Stage S4's exact combinatorial winding-number cavity rule to `arrangement`,
 /// returning cell labels, piece roles, cavity/material components, and connected boundary shells.
 ///
@@ -598,23 +904,48 @@ pub fn label_arrangement(
 
     let windings = arrangement.verify_winding_consistency()?;
     let mut cells: Vec<LabelledCell> = Vec::new();
-    let mut has_material = false;
-    let mut has_cavity = false;
 
     for (idx, &(w_b, w_sigma)) in windings.iter().enumerate() {
         k.check_cancelled(OP)?;
         let label = classify_cell(spec, w_b, w_sigma);
-        match label {
-            CellLabel::Material => has_material = true,
-            CellLabel::Cavity => has_cavity = true,
-            CellLabel::Outside => {}
-        }
         cells.push(LabelledCell {
             id: CellId(idx),
             w_b,
             w_sigma,
             label,
         });
+    }
+
+    if let Some(raw_surf) = raw {
+        let reclassify = match spec {
+            OffsetSpec::Shell { thickness, .. } if *thickness < 0.0 => {
+                Some((CellLabel::Cavity, CellLabel::Material))
+            }
+            OffsetSpec::SolidOffset { distance } if *distance < 0.0 => {
+                Some((CellLabel::Material, CellLabel::Outside))
+            }
+            _ => None,
+        };
+        if let Some((target_label, fallback_label)) = reclassify {
+            for lc in &mut cells {
+                k.check_cancelled(OP)?;
+                if lc.label == target_label
+                    && is_doubly_inverted_swallowtail_cell(k, arrangement, raw_surf, lc.id)?
+                {
+                    lc.label = fallback_label;
+                }
+            }
+        }
+    }
+
+    let mut has_material = false;
+    let mut has_cavity = false;
+    for lc in &cells {
+        match lc.label {
+            CellLabel::Material => has_material = true,
+            CellLabel::Cavity => has_cavity = true,
+            CellLabel::Outside => {}
+        }
     }
 
     let is_empty_failure = match spec {

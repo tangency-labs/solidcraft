@@ -33,7 +33,8 @@ use solidcore::offset::offset_executive::closed_thicken::{
 };
 use solidcore::offset::offset_executive::p1::certified_offset_surface;
 use solidcore::offset::offset_executive::p2::{
-    local_operation_simple, offset_brep_simple, shell_brep_simple, OffsetOptions, ShellOptions,
+    local_operation_simple, offset_brep_simple, sheet_has_non_manifold_edge, shell_brep_simple,
+    thicken_brep_simple, OffsetOptions, ShellOptions,
 };
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
@@ -972,20 +973,21 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
         if is_manifold_solid(b)? {
             return Ok(Err(Error::Argument));
         }
+        if sheet_has_non_manifold_edge(k, b)? {
+            return Ok(Err(Error::NotSolid));
+        }
         // a thickened sheet must be a closed solid, whatever the sheet
         let expect = Expect::SOLID;
         #[allow(
             clippy::float_arithmetic,
-            reason = "half the asked thickness back for a symmetric thicken: a choice of parameter"
+            reason = "half the asked thickness for one-pass symmetric thicken: a choice of parameter"
         )]
-        let back = -0.5 * thickness;
-        if symmetric {
-            match offset_brep_simple(k, b, offset_options(back)) {
-                Ok(moved) => *b = moved,
-                Err(e) => return Ok(Err(status(e, &in_list(b)))),
-            }
-        }
-        match shell_brep_full(k, b, thickness, &[]) {
+        let (d1, d2) = if symmetric {
+            (-0.5 * thickness, 0.5 * thickness)
+        } else {
+            (0.0, thickness)
+        };
+        match thicken_brep_simple(k, b, d1, d2) {
             Ok(made) => replace_closed(k, b, made, expect),
             Err(e) if !symmetric && thickness > 0.0 && extended_face_collapses(&e) => {
                 // (solidcraft#13704) a face whose offset collapses (a bend thickened to its axis

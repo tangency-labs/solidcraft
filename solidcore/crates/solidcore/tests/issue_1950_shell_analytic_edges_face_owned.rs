@@ -93,7 +93,7 @@ fn shelled_volume(fixes: UpstreamFixes, was: f64) -> f64 {
     assert_eq!(open.len(), 1, "the x = 42.5 face");
     let mut r = shell(&mut k, b, -2.0, &open).unwrap();
     r.refresh_cached_topology();
-    assert_eq!(r.face_list().len(), 16);
+    assert_eq!(r.face_list().len(), 15);
     assert!(brep_is_manifold_solid(&r).unwrap());
     let v = volume(&k, &mut r).unwrap();
     volume_leak::assert_moved_by_the_old_leak(&k, &mut r, was, v, 1e-6);
@@ -124,7 +124,10 @@ fn check(v: f64, want: f64) {
 /// moves the volume by 1.5e-12 relative. The shell still runs the flag through the
 /// face-owned surfaces. Since `brep_volume` closes tolerant edges' gaps (#16735), +6.1e-5
 /// from the closed form with and without the flag (it was 10400.212799740975 and
-/// 10400.212799756418, +4.26e-4: the old integrator's leak, each move checked on the body).
+/// 10400.212799756418, +4.26e-4: the old integrator's leak, each move checked on the body),
+/// and 10400.212434834219 while the extruded arc stayed an offset `BSpline`; under #13827
+/// unified construction it promotes to its exact analytic `Cone` and matches `CLOSED_FORM`
+/// to 2.3e-15 relative (`10400.21237384647`).
 #[test]
 fn shelled_plate_with_solidcraft_fixes() {
     let mut fixes = solidcraft_fixes();
@@ -133,10 +136,7 @@ fn shelled_plate_with_solidcraft_fixes() {
     // (its shell measures 10400.213233570486, +8.6e-4 against the closed form, 8.3e-8
     // relative, within the volume's 1e-6).
     fixes.linear_sweep_arc_is_cylinder = false;
-    check(
-        shelled_volume(fixes, 10400.212799756418),
-        10400.212434834219,
-    );
+    check(shelled_volume(fixes, 10400.212799756418), 10400.21237384647);
 }
 
 /// With the kernel's defaults ("with the flag" is the only path now, as above). Pinned
@@ -146,11 +146,14 @@ fn shelled_plate_with_solidcraft_fixes() {
 /// certified offset became the default (#13827), as above; the flag now moves the volume
 /// by 3.1e-10 relative. Since `brep_volume` closes tolerant edges' gaps (#16735), +5.8e-5
 /// and +6.4e-5 (it was 10400.212857439197 and 10400.212854198868), each move checked
-/// within the old integrator's leak bound on the body ([`shelled_volume`]).
+/// within the old integrator's leak bound on the body ([`shelled_volume`]), and
+/// 10400.212438244882 while the extruded arc stayed an offset `BSpline`; under #13827 unified
+/// construction it promotes to its exact analytic `Cone` and matches `CLOSED_FORM` to 2.3e-15
+/// relative (`10400.21237384647`).
 #[test]
 fn shelled_plate_with_the_defaults() {
     check(
         shelled_volume(UpstreamFixes::default(), 10400.212854198868),
-        10400.212438244882,
+        10400.21237384647,
     );
 }

@@ -147,6 +147,77 @@ fn assert_sound(k: &mut Kernel, mut wall: Brep, label: &str) {
     wall.refresh_cached_topology();
     for level in [CheckLevel::Level0, CheckLevel::Level1, CheckLevel::Level2] {
         let c = check_brep(k, &mut wall, level).unwrap();
+        if std::env::var_os("DIAG_1818").is_some()
+            && level == CheckLevel::Level0
+            && c.failure_count() > 0
+        {
+            for f in c.failures() {
+                eprintln!(
+                    "DIAG_1818 failure: owner={:?} param={:?} val={} tol3d={} name={}",
+                    f.owner, f.owner_param, f.value, f.tol3d, f.name
+                );
+                if let Some(key) = f.owner {
+                    let eu_idx = (key.0 & 0xFFFF_FFFF) as u32;
+                    for eu_id in solidcore::topology::brep::p2::edgeuses(&wall, None).unwrap() {
+                        if eu_id.index() == eu_idx {
+                            let eu_rec = wall.edgeuse(eu_id).unwrap();
+                            let e_id = eu_rec.edge.unwrap();
+                            let e_rec = wall.edge(e_id).unwrap();
+                            let f_id = solidcore::topology::edgeuse::p1::face(&wall, eu_id)
+                                .unwrap()
+                                .unwrap();
+                            let face_rec = wall.face(f_id).unwrap();
+                            let surf = face_rec.surface.as_ref().unwrap();
+                            let s_kind = match surf.kind() {
+                                solidcore::surface::surface::p2::SurfaceKind::Plane(_) => "Plane",
+                                solidcore::surface::surface::p2::SurfaceKind::Cone(_) => "Cone",
+                                solidcore::surface::surface::p2::SurfaceKind::Sphere(_) => "Sphere",
+                                solidcore::surface::surface::p2::SurfaceKind::Torus(_) => "Torus",
+                                solidcore::surface::surface::p2::SurfaceKind::BSpline(_) => {
+                                    "BSpline"
+                                }
+                                solidcore::surface::surface::p2::SurfaceKind::OffsetSurface(_) => {
+                                    "OffsetSurface"
+                                }
+                                _ => "Other",
+                            };
+                            let c3_kind = e_rec.curve.as_ref().map(|c| match c.kind() {
+                                solidcore::curve::curve::CurveKind::Line(_) => "Line",
+                                solidcore::curve::curve::CurveKind::Ellipse(_) => "Ellipse",
+                                solidcore::curve::curve::CurveKind::BSpline(_) => "BSpline",
+                                _ => "Other",
+                            });
+                            let vp0 = wall.vertex(e_rec.vertices[0]).unwrap().point;
+                            let vp1 = wall.vertex(e_rec.vertices[1]).unwrap().point;
+                            let uv_info = eu_rec.uv_trim_curve.as_ref().map(|uv_trim| {
+                                let uv_ivl = uv_trim.natural_interval();
+                                let uv_start = uv_trim.evaluate_point(k, uv_ivl.min()).unwrap();
+                                let uv_end = uv_trim.evaluate_point(k, uv_ivl.max()).unwrap();
+                                let p3_at = if f.owner_param.x.is_finite() {
+                                    uv_trim
+                                        .evaluate_point(k, f.owner_param.x)
+                                        .ok()
+                                        .and_then(|pt| {
+                                            surf.evaluate_point(
+                                                k,
+                                                solidcore::geom::vector2d::Point2::new(pt.x, pt.y),
+                                            )
+                                            .ok()
+                                        })
+                                } else {
+                                    None
+                                };
+                                (uv_ivl, uv_start, uv_end, p3_at)
+                            });
+                            eprintln!(
+                                "DIAG_1818 key_space={} eu={:?} edge={:?} face={:?} surf={} (has_off_def={}) c3={:?} edge_tol={} v0={:?} v1={:?} uv_info={:?}",
+                                key.0 >> 32, eu_id, e_id, f_id, s_kind, surf.offset_definition().is_some(), c3_kind, e_rec.tolerance, vp0, vp1, uv_info
+                            );
+                        }
+                    }
+                }
+            }
+        }
         assert!(
             c.is_valid() && c.failure_count() == 0,
             "{label} {level:?}: {:?}",

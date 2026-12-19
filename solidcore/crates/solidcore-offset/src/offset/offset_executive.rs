@@ -14,8 +14,8 @@ mod breakthrough;
 pub mod by_shell;
 mod cancel;
 mod cavity;
-mod clip;
 pub mod closed_thicken;
+#[allow(dead_code)]
 pub(in crate::offset) mod consumed;
 mod covered_recess;
 mod crossing_loops;
@@ -25,7 +25,6 @@ mod empty;
 mod empty_lens;
 mod extinct_branches;
 mod face;
-mod isolated;
 mod meeting_index;
 mod merge;
 mod open_lens;
@@ -34,10 +33,8 @@ mod overhang;
 pub mod p1;
 pub mod p2;
 pub mod past_axis;
-mod past_opening;
 mod periodic_boundary;
 pub mod reach;
-mod spline_seams;
 mod spurs;
 mod step_gaps;
 pub mod tube_pinch;
@@ -45,6 +42,6 @@ mod vertex;
 
 // Supported public paths; numbered modules are implementation partitions.
 pub use p2::{
-    api_offset_brep_full, api_shell_brep_full, OffsetNotifications, OffsetOptions,
-    ShellCopyIdentities, ShellOptions,
+    api_offset_brep_full, api_shell_brep_full, thicken_brep_simple, OffsetNotifications,
+    OffsetOptions, ShellCopyIdentities, ShellOptions,
 };
