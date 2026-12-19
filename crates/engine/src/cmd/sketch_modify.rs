@@ -3732,7 +3732,9 @@ fn keep_corner(sk: &mut Sketch, c: usize, [(ca, na), (cb, nb)]: [(usize, usize);
     } else {
         let id = sk.fresh("corner")?;
         if let Some(pt) = sk.points.get_mut(c) {
-            pt.id = id.clone();
+            let old = std::mem::replace(&mut pt.id, id.clone());
+            // A pattern copy's corner, or the original's, stays in its pattern (#34813).
+            sk.rename_pattern_point(&old, &id);
         }
         Some(id)
     };

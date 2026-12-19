@@ -1934,3 +1934,49 @@ fn a_fillet_by_point_names_the_projected_line_it_left_out() {
     let f = run(&mut s, "sketch.fillet", json!({"points": [corner], "radius": "3 mm"}));
     assert_eq!(curves(&f).len(), 1, "{f}");
 }
+
+/// A fillet or chamfer keeps a pattern copy's corner, or the original's, as a virtual sharp
+/// corner under a new name (the pattern relation still places it). The pattern must follow the
+/// new name: it named the old one, so a pattern whose Quantity is an expression was refused
+/// with "invalid sketch pattern instance" at the next evaluation, and one without lost its
+/// association silently (#34813).
+#[test]
+fn fillet_and_chamfer_at_a_circular_pattern_corner_keep_the_pattern() {
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name":"N","expression":"4","unit":""}));
+    run(&mut s, "sketch.line", json!({"points":[[0,173.5],[26.5,173.5],[26.5,200]],"ids":["la","lb"]}));
+    run(&mut s, "sketch.pattern.circular", json!({"entities":["la","lb"],"center":[100,100],"count":"N"}));
+    let at = |s: &Session, x: f64, y: f64| {
+        let sk = sk(s);
+        let found: Vec<_> = sk.points.iter().filter(|p| p.pos.dist(Vec2::new(x, y)) < 1e-6).map(|p| p.id.clone()).collect();
+        assert_eq!(found.len(), 1, "one point at ({x}, {y}): {found:?}");
+        found[0].clone()
+    };
+    // The copy turned half a turn about (100, 100) has its corner at (173.5, 26.5).
+    let copy_corner = at(&s, 173.5, 26.5);
+    let fillet = run(&mut s, "sketch.fillet", json!({"points":[copy_corner],"radius":"4"}));
+    // The original's corner, chamfered.
+    let original_corner = at(&s, 26.5, 173.5);
+    run(&mut s, "sketch.chamfer.equal_distance", json!({"points":[original_corner],"distance":"3"}));
+    let check = |sketch: &solidcraft_sketch::Sketch, copies: usize| {
+        assert_eq!(sketch.patterns.len(), 1, "the pattern is kept");
+        assert_eq!(sketch.patterns[0].instances.len(), copies - 1);
+        sketch.validate_patterns().unwrap();
+        for instance in &sketch.patterns[0].instances {
+            for (seed, copy) in &instance.points {
+                assert!(sketch.resolve_point(seed).is_some() && sketch.resolve_point(copy).is_some(), "{seed} {copy}");
+            }
+        }
+    };
+    check(&sk(&s), 4);
+    assert!(solved(&s));
+    let arc = sk(&s).curve_index(fillet["curves"][0].as_str().unwrap()).unwrap();
+    assert!((sk(&s).radius(arc).unwrap() - 4.0).abs() < 1e-6);
+    // The Quantity still follows its parameter, and the filleted copy keeps its round.
+    run(&mut s, "parameters.change", json!({"name":"N","expression":"5"}));
+    check(&sk(&s), 5);
+    assert!(solved(&s));
+    assert!(sk(&s).curve_index(fillet["curves"][0].as_str().unwrap()).is_some());
+    let reopened = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+    check(reopened.sketch(s.active_sketch.unwrap()).unwrap(), 5);
+}
