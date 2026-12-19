@@ -443,8 +443,12 @@ fn on_rail(b: &Brep, e: EdgeId, at: Point3, axis: Vec3, tol: f64) -> Result<bool
 /// On `b`, the body cut by the sweep: its round face and its two end edges, the
 /// edges the chain runs on through. The face is the one between the two rails (the
 /// edges along the section's tangent points); `None` unless there is exactly one such face,
-/// with one rail on each side and two other edges, as the cut of a sliver that touches
-/// nothing but the two supports and the faces between them leaves it.
+/// with a rail on each side and two other edges, as the cut of a sliver that touches
+/// nothing but the two supports and the faces between them leaves it. A rail is one edge,
+/// or, for a bore's round, one per face where its support is split into faces on its own
+/// surface (a top split across the rail): each piece is shown to lie beside its support, and
+/// the round and its end edges are the same either way. A straight rail is known by its two
+/// ends alone, which a piece beside another face along the line passes too: it stays one edge.
 ///
 /// # Errors
 /// Failures reading the B-rep.
@@ -498,26 +502,34 @@ pub fn round_face(
     let mut found = None;
     for &face in b.face_list() {
         let edges = face4::edges(b, face, None, false, None)?;
-        let (mut rail_a, mut rail_b, mut ends) = (0usize, 0usize, Vec::new());
+        let (mut rail_a, mut rail_b, mut ends) = (Vec::new(), Vec::new(), Vec::new());
         for &e in &edges {
             if rail(face, e, ta, true)? {
-                rail_a += 1;
+                rail_a.push(e);
             } else if rail(face, e, tb, false)? {
-                rail_b += 1;
+                rail_b.push(e);
             } else {
                 ends.push(e);
             }
         }
-        if rail_a == 0 || rail_b == 0 {
+        if rail_a.is_empty() || rail_b.is_empty() {
             continue;
         }
-        let ([first, second], 1, 1) = (ends.as_slice(), rail_a, rail_b) else {
+        // only a bore's rail pieces are shown to lie beside their support
+        let split = rail_a.len() > 1 || rail_b.len() > 1;
+        if split && matches!(round.travel, Travel::Straight { .. }) {
+            return Ok(None);
+        }
+        // a support split into faces on its own surface splits its rail into one edge per
+        // face the rail crosses; anything else the cut met leaves the face a third other edge.
+        // The two rails share no vertex, so between two other edges each runs end to end.
+        let [first, second] = ends[..] else {
             return Ok(None);
         };
         if found.is_some() || first == second {
             return Ok(None);
         }
-        found = Some((face, [*first, *second]));
+        found = Some((face, [first, second]));
     }
     Ok(found)
 }

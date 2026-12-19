@@ -390,3 +390,166 @@ fn a_blend_of_an_input_its_caller_checked_builds_the_same_without_checking_it() 
     );
     assert_eq!(taken, made, "the same result");
 }
+
+/// #26813's touching round is cut ahead of the chain ([`touching_faces_first`]). A cut that
+/// fails answers with its own error, its class and the site it names kept (here a result the
+/// proved boolean found no solid), not the corner's refusal; a cut that takes nothing is that
+/// refusal, naming why and where; a cut that builds goes on with what it built.
+#[test]
+fn a_touching_round_s_failed_cut_keeps_its_own_error() {
+    let at = Vec3::new(1.0, 2.0, 3.0);
+    let failed = Error::NotSolidBecause(crate::SolidTest::NotManifold);
+    assert_eq!(
+        touching_cut_left(at, Err(failed.clone())).err(),
+        Some(failed)
+    );
+    let refused = touching_cut_left(at, Ok(None)).err();
+    let Some(Error::CornerUnsupported {
+        why: Some(_),
+        at: Some(p),
+    }) = &refused
+    else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(*p, [1.0, 2.0, 3.0]);
+    let cut = crate::make_box([0.0; 3], [1.0; 3]).unwrap();
+    let left = touching_cut_left(at, Ok(Some(cut))).unwrap();
+    assert_eq!(left.counts().unwrap(), [6, 12, 8]);
+}
+
+/// #24060's slot with a post on its rounded end (the kernel case's operand `b8`, read as
+/// tests/blend.rs reads it), whose chamfers [`turned_over_in_turns`] and
+/// [`sides_turned_over_in_turns`] build in two turns.
+fn slot_and_post() -> Body {
+    use std::io::Read as _;
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../solidcore/tests/kernel_cases/fillets/",
+        "24060-chamfer-slot-rim-running-into-post-foot.bodies.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let records: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let record = serde_json::from_value(records["b8"].clone()).unwrap();
+    Body::from_record(&record, true).unwrap().0
+}
+
+/// The slot's four top edges ([`slot_and_post`]), the slot moved `dx` in x, by place in its
+/// native edge list: the rims y = 10 and y = -10, the left arc and the post's foot.
+fn slot_edges(b: &Body, dx: f64) -> Vec<usize> {
+    let at = [
+        [0.0, 10.0, 10.0],
+        [-35.0, 0.0, 10.0],
+        [0.0, -10.0, 10.0],
+        [15.0, 0.0, 10.0],
+    ]
+    .map(|[x, y, z]| [x + dx, y, z]);
+    crate::pick::edges(b, &at, 1e-3).unwrap().unwrap()
+}
+
+/// 100 mm in x, and back.
+const SHIFT: [[f64; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [100.0, 0.0, 0.0, 1.0],
+];
+const BACK: [[f64; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [-100.0, 0.0, 0.0, 1.0],
+];
+
+/// Another call's edit ([`TURNS_EDIT`]): the body moved 100 mm in x.
+fn moved(b: &Body) {
+    b.transform(&SHIFT).unwrap();
+}
+
+/// Both chamfer APIs' turns on the slot (`blend`'s [`turned_over_in_turns`],
+/// `chamfer_sides_facing`'s [`sides_turned_over_in_turns`]), the slot moved by another call at
+/// `at`: [`Error::ChangedMeanwhile`], the slot as the move left it, and the chamfer asked
+/// afresh of the moved slot's edges built in full (the case's 11 faces and its volume,
+/// measured moved back).
+fn slot_chamfers_keep_a_move_at(at: TurnsEditAt) {
+    const V: f64 = 16_230.653_924_441;
+    type Chamfer = fn(&Body, &[usize]) -> Result<()>;
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    let by_size: Chamfer =
+        |b, e| blend(b, Blend::Chamfer, e, &[1.0], &[], Corners::Filled).map(|_| ());
+    let by_sides: Chamfer =
+        |b, e| chamfer_sides_facing(b, e, 1.0, ChamferSecond::Distance(1.0), [0.0, 0.0, 1.0]);
+    for (name, chamfer) in [("blend", by_size), ("chamfer_sides_facing", by_sides)] {
+        let slot = slot_and_post();
+        let counts = slot.counts().unwrap();
+        TURNS_EDIT.with(|e| e.set(Some((at, moved))));
+        let got = chamfer(&slot, &slot_edges(&slot, 0.0));
+        let unmade = TURNS_EDIT.with(std::cell::Cell::take);
+        assert!(
+            unmade.is_none(),
+            "{name} {at:?}: no turns reached the edit: {got:?}"
+        );
+        assert_eq!(got, Err(Error::ChangedMeanwhile), "{name} {at:?}");
+        // the slot as the move left it
+        assert_eq!(slot.counts().unwrap(), counts, "{name} {at:?}");
+        let class = |p| slot.classify_point(p).unwrap();
+        assert_eq!(class([70.0, 0.0, 5.0]), crate::PointClass::Inside, "{name}");
+        assert_eq!(
+            class([-30.0, 0.0, 5.0]),
+            crate::PointClass::Outside,
+            "{name}"
+        );
+        // chosen afresh on the moved slot, the chamfer is built in full
+        chamfer(&slot, &slot_edges(&slot, 100.0)).unwrap();
+        assert_eq!(slot.counts().unwrap(), [11, 25, 16], "{name} {at:?}");
+        slot.transform(&BACK).unwrap();
+        let v = slot.volume(1e-8).unwrap();
+        assert!((v - V).abs() < 1e-9 * V, "{name} {at:?}: {v}");
+    }
+}
+
+/// The install guards of the turned chamfers (`turned_over_in_turns`'s and
+/// `sides_turned_over_in_turns`'s): an edit made once the turns are built on the copy, before
+/// the result is installed, keeps the result out.
+#[test]
+fn turned_chamfers_keep_a_move_made_before_their_install() {
+    slot_chamfers_keep_a_move_at(TurnsEditAt::AfterTurns);
+}
+
+/// The turned chamfers' selection ([`Turned::selected`]): an edit made after the edges' places
+/// (and the first faces) were read off the slot, before the turns' copy is taken, keeps the
+/// result out, though the copy and its install see one body: the places name the edges only
+/// on the body they were read off.
+#[test]
+fn turned_chamfers_keep_a_move_made_after_their_edges_were_read() {
+    slot_chamfers_keep_a_move_at(TurnsEditAt::BeforeCopy);
+}
+
+/// #23551's full round of the 40 x 30 x 6 plate (`full_round_in_turns`), the plate moved after
+/// its edges' places were read, before the turns' copy: [`Error::ChangedMeanwhile`], the plate
+/// as the move left it, and the full round asked afresh built (4896 + 558 pi, moved back).
+#[test]
+fn a_full_round_keeps_a_move_made_after_its_edges_were_read() {
+    crate::session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    let plate = crate::make_box([0.0; 3], [40.0, 30.0, 6.0]).unwrap();
+    let all: Vec<usize> = (0..12).collect();
+    TURNS_EDIT.with(|e| e.set(Some((TurnsEditAt::BeforeCopy, moved))));
+    let got = blend(&plate, Blend::Round, &all, &[3.0], &[], Corners::Filled);
+    let unmade = TURNS_EDIT.with(std::cell::Cell::take);
+    assert!(unmade.is_none(), "no turns reached the edit: {got:?}");
+    assert!(matches!(got, Err(Error::ChangedMeanwhile)), "{got:?}");
+    assert_eq!(plate.counts().unwrap(), [6, 12, 8]);
+    let class = |p| plate.classify_point(p).unwrap();
+    assert_eq!(class([120.0, 15.0, 3.0]), crate::PointClass::Inside);
+    assert_eq!(class([20.0, 15.0, 3.0]), crate::PointClass::Outside);
+    blend(&plate, Blend::Round, &all, &[3.0], &[], Corners::Filled).unwrap();
+    assert_eq!(plate.counts().unwrap(), [18, 32, 16]);
+    plate.transform(&BACK).unwrap();
+    let want = 4896.0 + 558.0 * std::f64::consts::PI;
+    let v = plate.volume(1e-8).unwrap();
+    assert!((v - want).abs() < 1e-9 * want, "{v} vs {want}");
+}

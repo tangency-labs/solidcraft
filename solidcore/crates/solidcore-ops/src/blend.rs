@@ -97,7 +97,7 @@ use solidcore::topology::topology_traverser::Marks;
 use solidcore::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use solidcore::{Brep, EntityRef, Kernel, SolidError, Vec3};
 
-use crate::body::{finish, finish_under, Body, Contract, Expect, FinishJudge, Proof};
+use crate::body::{finish, finish_under, Body, BodyStamp, Contract, Expect, FinishJudge, Proof};
 use crate::error::status;
 use crate::session::{answer, measure_body, read_body, with_body};
 use crate::tangent::Chain;
@@ -3895,7 +3895,7 @@ impl AttributeHandlers for TurnMade {}
 /// # Errors
 /// The kernel's errors from tagging and reading the copies; a turn's cancellation;
 /// [`Error::ChangedMeanwhile`], `body` as the other call left it, where another call changed
-/// `body` while the turns were built.
+/// `body` after the asked edges' places were read off it ([`Turned::selected`]).
 fn crossing_in_turns(
     body: &Body,
     asked: Asked<'_>,
@@ -3909,20 +3909,22 @@ fn crossing_in_turns(
         each,
         edge_turns,
     } = asked;
+    // the body the places are read off, which the turns' copy must be of
+    let mut selected = body.stamp();
     let Some(places) = native_places(body, order, edges)? else {
         return Ok(None);
     };
     // (#19967) a chamfer's tangent chain is one turn: an edge of it alone cannot end its
     // chamfer where the chain runs on
     let chain_of = if kind == Blend::Chamfer {
-        with_body("blend_in_turns", body, |k, b| {
+        read_selection("blend_in_turns", body, &mut selected, |k, b| {
             let native = b.edge_list().to_vec();
             let at: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
             let Some(at) = at else {
-                return Ok(Ok::<_, Error>(None));
+                return Ok(None);
             };
-            Ok(Ok(Some(chains_among(k, b, &at, BAND_CHAIN_TANGENCY)?)))
-        })??
+            Ok(Some(chains_among(k, b, &at, BAND_CHAIN_TANGENCY)?))
+        })?
     } else {
         Some(Vec::new())
     };
@@ -3973,6 +3975,7 @@ fn crossing_in_turns(
     let backward: Vec<usize> = (0..turns).rev().collect();
     for sequence in [forward, backward] {
         let turned = Turned {
+            selected: &selected,
             places: &places,
             turn_of: &turn_of,
             build: TurnBuild::Blend {
@@ -4028,10 +4031,12 @@ fn crossing_in_turns(
 /// # Errors
 /// The refusal of the chain's rounds on the cut body, which is the answer: it names what does
 /// not fit. [`Error::CornerUnsupported`] at a planned vertex whose round is not cut: the
-/// difference fails or leaves something else than the round as one face between its two
-/// rails with two end edges, or an asked edge is not found again. The rounds are not built
+/// difference takes nothing or leaves something else than the round as one face between its
+/// two rails with two end edges, or an asked edge is not found again. The rounds are not built
 /// together there: that corner is not the rolling ball's, and builds or fails the result's
-/// check as the radius changes. A cancellation, and the session running out of fuel.
+/// check as the radius changes. The cut's own error where building or subtracting the sliver
+/// fails ([`touching_cut_left`]): a cancellation, the session running out of fuel, or the
+/// difference's typed refusal ([`Error::NotSolidBecause`] under [`Contract::Proved`]).
 /// [`Error::ChangedMeanwhile`] if the body changed between resolving the picked edges and
 /// installing the result. The newer edit stays in the body.
 fn touching_faces_first(
@@ -4045,7 +4050,6 @@ fn touching_faces_first(
         each,
         edge_turns,
     } = asked;
-    let stop = |e: &Error| matches!(e, Error::Cancelled | Error::OutOfFuel { .. });
     // Picks and the touching plan read the body separately. A copy keeps native edge
     // positions, but they name the planned edges only while the B-rep is unchanged.
     let before = body.stamp();
@@ -4062,23 +4066,8 @@ fn touching_faces_first(
         Ok(Ok(touching_plan(k, b, &picked, each, TURN_OVER_ANGLE)?))
     });
     let rounds: Vec<TouchingRound> = planned??;
-    // past the plan, the round is cut or the corner is refused where it stands, with
-    // what stopped the cut where a routine's error did
-    let not_cut = |round: &TouchingRound, cause: Option<&Error>| {
-        let mut why = String::from(
-            "two faces only touch at this corner, and the round between them, which \
-             the edges' rounds end on, could not be cut ahead of them",
-        );
-        if let Some(cause) = cause {
-            why.push_str(" (");
-            why.push_str(&cause.to_string());
-            why.push(')');
-        }
-        Error::CornerUnsupported {
-            why: Some(why),
-            at: Some([round.at.x, round.at.y, round.at.z]),
-        }
-    };
+    // past the plan, the round is cut or the corner is refused where it stands; a cut that
+    // failed answers with its own error ([`touching_cut_left`])
     let Some(first_round) = rounds.first() else {
         return Ok(None);
     };
@@ -4174,17 +4163,12 @@ fn touching_faces_first(
                 options.contract,
             )
         });
-        out = match cut {
-            Ok(Some(cut)) => cut,
-            Ok(None) => return Err(not_cut(round, None)),
-            Err(e) if stop(&e) => return Err(e),
-            Err(e) => return Err(not_cut(round, Some(&e))),
-        };
+        out = touching_cut_left(round.at, cut)?;
         // The cut must leave just the round face. A partial cut elsewhere
         // leaves another marked face, but a solid wholly inside the sliver
         // disappears without a trace. Check the material count as well.
         if marked(&out)? != nth.saturating_add(1) || out.solid_count()? != solids {
-            return Err(not_cut(round, None));
+            return Err(touching_round_not_cut(round.at));
         }
     }
     // the chain on the cut body: what is left of each asked edge, and each round's ends
@@ -4243,7 +4227,7 @@ fn touching_faces_first(
     })??;
     let (at, of, sizes, turns) = match found {
         Ok(found) => found,
-        Err(round) => return Err(not_cut(round, None)),
+        Err(round) => return Err(touching_round_not_cut(round.at)),
     };
     let rounded = blend_impl_in(
         &out,
@@ -4296,6 +4280,30 @@ fn touching_faces_first(
     }))
 }
 
+/// [`touching_faces_first`]'s refusal of the round between two faces that only touch at `at`,
+/// where its cut took nothing or left something else than the round.
+fn touching_round_not_cut(at: Vec3) -> Error {
+    Error::CornerUnsupported {
+        why: Some(
+            "two faces only touch at this corner, and the round between them, which the \
+             edges' rounds end on, could not be cut ahead of them"
+                .into(),
+        ),
+        at: Some([at.x, at.y, at.z]),
+    }
+}
+
+/// What the cut of the round planned at `at` left ([`touching_faces_first`]): the body. A cut
+/// that failed answers with its own error, typed, so its class and the site it names reach the
+/// caller ([`Error::CornerUnsupported`] holds no cause to chain it as); one that took nothing is
+/// the corner's refusal at `at` ([`touching_round_not_cut`]).
+///
+/// # Errors
+/// The cut's own; [`touching_round_not_cut`]'s where it took nothing.
+fn touching_cut_left(at: Vec3, cut: Result<Option<Body>>) -> Result<Body> {
+    cut?.ok_or_else(|| touching_round_not_cut(at))
+}
+
 /// (#27832) The rounds of `asked` built in two turns where their chain passes a vertex at
 /// which its side wall has no height ([`pinched_wall_plan`]): a window's side wall that a
 /// joined ring's ridge just reaches, so the wall is left in two plane parts (two faces, or one
@@ -4319,7 +4327,7 @@ fn touching_faces_first(
 /// # Errors
 /// A turn's cancellation, and the session running out of fuel; the kernel's errors from the
 /// plan; [`Error::ChangedMeanwhile`], `body` as the other call left it, where another call
-/// changed `body` while the turns were built.
+/// changed `body` after the asked edges' places were read off it ([`Turned::selected`]).
 fn pinched_wall_in_turns(
     body: &Body,
     asked: Asked<'_>,
@@ -4331,6 +4339,8 @@ fn pinched_wall_in_turns(
         each,
         edge_turns,
     } = asked;
+    // the body the places are read off, which the turns' copy must be of
+    let selected = body.stamp();
     let Some(places) = native_places(body, order, edges)? else {
         return Ok(None);
     };
@@ -4352,6 +4362,7 @@ fn pinched_wall_in_turns(
     let turn_of: Vec<Option<usize>> = turn_of.into_iter().map(Some).collect();
     for sequence in [[0, 1], [1, 0]] {
         let turned = Turned {
+            selected: &selected,
             places: &places,
             turn_of: &turn_of,
             build: TurnBuild::Blend {
@@ -4462,6 +4473,35 @@ fn native_places(
     })?
 }
 
+/// `f`, a read of `body` an [`in_turns`] caller decides its turns or its places by, made only
+/// while `body` is at `selected`, the stamp it had when the caller began reading it; `selected`
+/// then moves on to the stamp `f` leaves, so a trim the read's own measures build (a lazy
+/// write) is not taken for another call's edit. Each such read checks and moves the stamp under
+/// one lock, so [`Turned::selected`] is the body every read of the selection was made on.
+///
+/// # Errors
+/// [`Error::ChangedMeanwhile`], `f` not run, where another call wrote to `body` since
+/// `selected`; those of [`with_body`] and `f`.
+fn read_selection<V>(
+    call: &'static str,
+    body: &Body,
+    selected: &mut BodyStamp,
+    f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<V>,
+) -> Result<V> {
+    let read = with_body(call, body, |k, b| {
+        if BodyStamp::of(b) != *selected {
+            return Ok(None);
+        }
+        let value = f(k, b)?;
+        Ok(Some((value, BodyStamp::of(b))))
+    })?;
+    let Some((value, now)) = read else {
+        return Err(Error::ChangedMeanwhile);
+    };
+    *selected = now;
+    Ok(value)
+}
+
 /// The angle within which two picked edges leave a vertex in one direction (or one runs on
 /// from the other) for [`turned_over_in_turns`]: SolidCraft's tangent chain's, 2 degrees.
 const TURN_OVER_ANGLE: f64 = 0.034_906_585_039_886_59;
@@ -4492,8 +4532,8 @@ const TURN_OVER_FOLDED: f64 = 3.106_686_068_549_906_5;
 ///
 /// # Errors
 /// A turn's cancellation, and the session running out of fuel; [`Error::ChangedMeanwhile`],
-/// `body` as the other call left it, where another call changed `body` while the turns were
-/// built.
+/// `body` as the other call left it, where another call changed `body` after the turns and the
+/// asked edges' places were read off it ([`Turned::selected`]).
 fn turned_over_in_turns(
     body: &Body,
     asked: Asked<'_>,
@@ -4505,6 +4545,9 @@ fn turned_over_in_turns(
         each,
         edge_turns,
     } = asked;
+    // the body the turns and the places are read off (on copies, and by a read that writes
+    // nothing), which the turns' copy must be of
+    let selected = body.stamp();
     let Some(second) = turned_over_second(body, order, edges)? else {
         return Ok(None);
     };
@@ -4515,6 +4558,7 @@ fn turned_over_in_turns(
     };
     let turn_of: Vec<Option<usize>> = second.iter().map(|&s| Some(usize::from(s))).collect();
     let turned = Turned {
+        selected: &selected,
         places: &places,
         turn_of: &turn_of,
         build: TurnBuild::Blend {
@@ -4537,7 +4581,7 @@ fn turned_over_in_turns(
                 made,
             }))
         }
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         Ok(None) | Err(_) => Ok(None),
     }
 }
@@ -4594,8 +4638,8 @@ fn turned_over_second(
 ///
 /// # Errors
 /// A turn's cancellation, and the session running out of fuel; [`Error::ChangedMeanwhile`],
-/// `body` as the other call left it, where another call changed `body` while the turns were
-/// built.
+/// `body` as the other call left it, where another call changed `body` after the turns, the
+/// asked edges' places or their first faces were read off it ([`Turned::selected`]).
 fn sides_turned_over_in_turns(
     body: &Body,
     order: Option<&crate::Order>,
@@ -4604,6 +4648,9 @@ fn sides_turned_over_in_turns(
     sides: (f64, ChamferSecond, Contract),
 ) -> Result<bool> {
     let (distance, second, contract) = sides;
+    // the body the turns, the places and the first faces are read off, which the turns' copy
+    // must be of
+    let mut selected = body.stamp();
     let Some(turn) = turned_over_second(body, order, edges)? else {
         return Ok(false);
     };
@@ -4613,8 +4660,8 @@ fn sides_turned_over_in_turns(
         Ok(None) | Err(_) => return Ok(false),
     };
     // each edge's first face, as the one-step chamfer takes it ([`first_faces`]), by its place
-    // in the body's native face list (a copy keeps it)
-    let faces = with_body("chamfer_sides_turns", body, |k, b| {
+    // in the body's native face list (a copy keeps it); its measures may build trims
+    let faces = read_selection("chamfer_sides_turns", body, &mut selected, |k, b| {
         let native = b.edge_list().to_vec();
         let picked: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
         let Some(picked) = picked else {
@@ -4631,11 +4678,14 @@ fn sides_turned_over_in_turns(
     });
     let faces = match faces {
         Ok(Some(faces)) => faces,
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e)
+        }
         Ok(None) | Err(_) => return Ok(false),
     };
     let turn_of: Vec<Option<usize>> = turn.iter().map(|&s| Some(usize::from(s))).collect();
     let turned = Turned {
+        selected: &selected,
         places: &places,
         turn_of: &turn_of,
         build: TurnBuild::Sides {
@@ -4654,7 +4704,7 @@ fn sides_turned_over_in_turns(
             }
             Ok(true)
         }
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         Ok(None) | Err(_) => Ok(false),
     }
 }
@@ -4663,6 +4713,9 @@ fn sides_turned_over_in_turns(
 /// turn, and how every turn builds the asked edges it takes.
 #[derive(Clone, Copy)]
 struct Turned<'a> {
+    /// The body's stamp as the caller read the places (and, for [`TurnBuild::Sides`], the
+    /// first faces) off it ([`read_selection`]): they name the asked edges only on that body.
+    selected: &'a BodyStamp,
     places: &'a [usize],
     turn_of: &'a [Option<usize>],
     build: TurnBuild<'a>,
@@ -4732,20 +4785,30 @@ fn along_place(b: &Brep, e: EdgeId, i: usize) -> solidcore::Result<Option<usize>
 /// refused.
 ///
 /// # Errors
-/// The kernel's errors from tagging and reading the copy; a turn's cancellation.
+/// The kernel's errors from tagging and reading the copy; a turn's cancellation;
+/// [`Error::ChangedMeanwhile`], nothing built, where the copy is not of the body the places
+/// were read off ([`Turned::selected`]): another call wrote to it in between.
 fn in_turns(
     body: &Body,
     turned: Turned<'_>,
     sequence: &[usize],
 ) -> Result<Option<(Body, Vec<usize>, u64)>> {
     let Turned {
+        selected,
         places,
         turn_of,
         build,
         caps,
         whole,
     } = turned;
+    #[cfg(test)]
+    turns_edit(TurnsEditAt::BeforeCopy, body);
     let (out, seen) = body.copy_counted()?;
+    // the places are the edges' only on the body they were read off: a copy of one written to
+    // since would tag other edges (or none) at them
+    if body.stamp() != *selected {
+        return Err(Error::ChangedMeanwhile);
+    }
     let mut ends_of = Vec::new();
     with_body("blend_in_turns", &out, |_, b| {
         let native = b.edge_list().to_vec();
@@ -4938,7 +5001,42 @@ fn in_turns(
         }
         Ok(Ok::<_, Error>(made))
     })??;
+    #[cfg(test)]
+    turns_edit(TurnsEditAt::AfterTurns, body);
     Ok(Some((out, made, seen)))
+}
+
+/// For tests: where [`in_turns`] makes the edit [`TURNS_EDIT`] holds.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TurnsEditAt {
+    /// Once its caller has read the places off the body, before the turns' copy.
+    BeforeCopy,
+    /// Once the turns are built on the copy, before its caller installs them.
+    AfterTurns,
+}
+
+/// For tests: an edit of the body and the point of [`in_turns`] it is made at.
+#[cfg(test)]
+pub(crate) type TurnsEdit = (TurnsEditAt, fn(&Body));
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: one edit of the body [`in_turns`] builds on, made on this thread at the point
+    /// it names and then dropped: another call's edit landing in that window, at a fixed point.
+    pub(crate) static TURNS_EDIT: std::cell::Cell<Option<TurnsEdit>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// For tests: [`TURNS_EDIT`]'s edit of `body`, where it is made `now`.
+#[cfg(test)]
+fn turns_edit(now: TurnsEditAt, body: &Body) {
+    if let Some((at, edit)) = TURNS_EDIT.with(std::cell::Cell::get) {
+        if at == now {
+            TURNS_EDIT.with(|e| e.set(None));
+            edit(body);
+        }
+    }
 }
 
 /// The points of `e`'s two vertices; `None` for an edge without both.
@@ -4990,8 +5088,8 @@ fn sharp_edge_of_made(k: &Kernel, b: &mut Brep, e: EdgeId) -> solidcore::Result<
 ///
 /// # Errors
 /// A turn's cancellation, and the session running out of fuel; [`Error::ChangedMeanwhile`],
-/// `body` as the other call left it, where another call changed `body` while the turns were
-/// built.
+/// `body` as the other call left it, where another call changed `body` after the short edges
+/// and the asked edges' places were read off it ([`Turned::selected`]).
 fn full_round_in_turns(
     body: &Body,
     asked: Asked<'_>,
@@ -5009,6 +5107,9 @@ fn full_round_in_turns(
     if each.iter().any(|&r| r != radius) {
         return Ok(None);
     }
+    // the body the short edges and the places are read off (by reads that write nothing), which
+    // the turns' copy must be of
+    let selected = body.stamp();
     let shorts = with_body("full_round_in_turns", body, |k, b| {
         let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
         let Ok(picked) = each_once(&edge_order, edges) else {
@@ -5035,6 +5136,7 @@ fn full_round_in_turns(
         .map(|i| Some(usize::from(!shorts.contains(&i))))
         .collect();
     let turned = Turned {
+        selected: &selected,
         places: &places,
         turn_of: &turn_of,
         build: TurnBuild::Blend {
@@ -5057,7 +5159,7 @@ fn full_round_in_turns(
                 made,
             }))
         }
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         Ok(None) | Err(_) => Ok(None),
     }
 }

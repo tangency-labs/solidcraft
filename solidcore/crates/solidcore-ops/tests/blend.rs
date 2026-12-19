@@ -13832,6 +13832,74 @@ fn a_plate_s_full_round_in_turns_keeps_a_concurrent_move() {
     assert!(rel(volume(body), want) < 1e-9, "{} vs {want}", volume(body));
 }
 
+/// The same turns, the plate's top moved up 1 by `offset_faces` (an edit that takes the body's
+/// proof with its B-rep) in the finish judge of the first turn's result. The turns' result,
+/// built on the 6 mm plate, must not replace the 7 mm one, and the plate as the offset left it
+/// takes its own full round, R3.5: 7 * 33 * 23 + 56 pi 3.5^2 + 4/3 pi 3.5^3.
+#[test]
+fn a_plate_s_full_round_in_turns_keeps_a_concurrent_face_offset() {
+    use solidcore_ops::body::FinishJudge;
+    use solidcore_ops::PointClass;
+    use std::sync::OnceLock;
+    static SUBJECT: OnceLock<Body> = OnceLock::new();
+    static TOP: OnceLock<(Order, usize)> = OnceLock::new();
+    static OFFSET: OnceLock<String> = OnceLock::new();
+    // (the judge's signature; a panic in it is swallowed, so the test asserts what it stored)
+    #[allow(clippy::needless_pass_by_value)]
+    fn offsets(result: Body) -> Option<bool> {
+        if OFFSET.get().is_none() && result.counts().unwrap()[0] == 10 {
+            let (order, top) = TOP.get().unwrap();
+            let done = solidcore_ops::offset_faces(SUBJECT.get().unwrap(), order, &[*top], 1.0);
+            OFFSET.set(format!("{done:?}")).unwrap();
+        }
+        None
+    }
+
+    solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let size = [40.0, 30.0, 6.0];
+    let plate = make_box([0.0; 3], size).unwrap();
+    let edges = box_edges(&plate, size);
+    let top = solidcore_ops::pick::faces(&plate, &[[20.0, 15.0, 6.0]], 1e-3)
+        .unwrap()
+        .unwrap()[0];
+    TOP.set((plate.own_order(), top)).unwrap();
+    SUBJECT.set(plate).unwrap();
+    let body = SUBJECT.get().unwrap();
+    let got = blend_with(
+        body,
+        Blend::Round,
+        &edges,
+        &[3.0],
+        &[],
+        Corners::Filled,
+        BlendOptions {
+            judge: Some(FinishJudge(offsets)),
+            ..BlendOptions::default()
+        },
+    );
+    let offset = OFFSET.get().map(String::as_str);
+    assert_eq!(offset, Some("Ok(())"), "no turn was judged: {got:?}");
+    assert!(matches!(got, Err(Error::ChangedMeanwhile)), "{got:?}");
+    // the plate as the offset left it
+    assert_eq!(body.counts().unwrap(), [6, 12, 8]);
+    assert_eq!(
+        body.classify_point([20., 15., 6.5]).unwrap(),
+        PointClass::Inside
+    );
+    assert_eq!(
+        body.classify_point([20., 15., 7.5]).unwrap(),
+        PointClass::Outside
+    );
+    assert!(rel(volume(body), 8400.0) < 1e-9, "{}", volume(body));
+    // the edges chosen afresh: the full round of the 7 mm plate
+    let all: Vec<usize> = (0..12).collect();
+    let made = blend(body, Blend::Round, &all, &[3.5], &[], Corners::Filled).unwrap();
+    assert!(made.dropped.iter().all(|d| !d), "{made:?}");
+    assert_eq!(body.counts().unwrap(), [18, 32, 16]);
+    let want = 7.0 * 33.0 * 23.0 + 56.0 * PI * 3.5 * 3.5 + 4.0 * PI * 3.5 * 3.5 * 3.5 / 3.0;
+    assert!(rel(volume(body), want) < 1e-9, "{} vs {want}", volume(body));
+}
+
 /// solidcore#3577: a plate whose upright faces meet at any angle, all its edges rounded at half
 /// its thickness, is a full round too. Rounding all edges of a convex solid at one radius r is
 /// its opening (shrink by r, then swell by r), whatever its corners' angles, so the solid is the
@@ -29455,6 +29523,274 @@ fn a_touching_bore_round_keeps_an_unselected_solid() {
             assert_eq!(body.to_record().unwrap().0, before);
         }
     }
+}
+
+/// [`bevel_with_a_touching_bore`] (`sign` 1) with its top z = 15 split on its own plane along
+/// y = 4.15 (`split_faces`): the split crosses the touching round's rail on the top (the circle
+/// of radius 4.2 about the bore's axis) at x = +-0.646, 0.15 from the touch, and passes above
+/// the chain's rail on the top (y = 4.083).
+fn bevel_with_a_touching_bore_and_a_split_top() -> Body {
+    use solidcore_ops::split::{split_faces, Tool};
+    use solidcore_record::brep::Surface;
+    let plate = bevel_with_a_touching_bore(1.);
+    let top = solidcore_ops::pick::faces(&plate, &[[10., 12., 15.]], 1e-3)
+        .unwrap()
+        .unwrap();
+    let across = Tool {
+        surface: Surface::Plane {
+            origin: [0., 4.15, 0.],
+            u_axis: [1., 0., 0.],
+            v_axis: [0., 0., 1.],
+        },
+        domain: [[-30., 30.], [-5., 25.]],
+    };
+    let (split, _) = split_faces(&plate, &plate.own_order(), &top, &[across])
+        .unwrap()
+        .unwrap();
+    assert_eq!(split.counts().unwrap()[0], plate.counts().unwrap()[0] + 1);
+    split
+}
+
+/// The chain through the bore's touch on `body` rounded R0.2: which edges were dropped (or the
+/// refusal), and the volume after.
+fn round_through_the_touch(body: &Body) -> (solidcore_ops::Result<Vec<bool>>, f64) {
+    let pick = edge_at(body, [2.4, 3.2, 14.2]);
+    let chain = tangent_chain(body, None, &[pick], &[], PI / 360.).unwrap();
+    assert_eq!(chain.members.len(), 4);
+    let made = blend(
+        body,
+        Blend::Round,
+        &chain.members,
+        &[0.2],
+        &[],
+        Corners::Filled,
+    );
+    (made.map(|m| m.dropped), volume(body))
+}
+
+/// A coplanar split of the top across the touching round's rail
+/// ([`bevel_with_a_touching_bore_and_a_split_top`]) leaves the caller a sound body either way:
+/// the chain rounded as on the whole top (valid, the same volume), or refused with the body as
+/// it was. It rounds ([`a_touching_bore_round_across_a_split_top_rounds_as_on_the_whole_top`]).
+#[test]
+fn a_touching_bore_round_across_a_split_top_rounds_or_leaves_the_body() {
+    all_fixes();
+    let (made, whole) = round_through_the_touch(&bevel_with_a_touching_bore(1.));
+    assert_eq!(made, Ok(vec![false; 4]));
+    let split = bevel_with_a_touching_bore_and_a_split_top();
+    let before = split.to_record().unwrap().0;
+    match round_through_the_touch(&split) {
+        (Ok(dropped), v) => {
+            assert_eq!(dropped, vec![false; 4]);
+            assert!(split.check(CheckLevel::All).unwrap().is_valid());
+            assert!(rel(v, whole) < 1e-9, "{v} vs {whole}");
+        }
+        (Err(e), _) => assert_eq!(split.to_record().unwrap().0, before, "{e:?}"),
+    }
+}
+
+/// The rails of the touching round on `body`, the one face on the torus about the bore's axis
+/// centred at (0, 0, 14.8) of radii 4.2 and 0.2: its edges along the top (z = 15, 4.2 from the
+/// axis), then its edges along the bore (z = 14.8, 4 from it), each as its two ends in
+/// increasing x with the face beside it, in increasing x.
+fn touching_round_rails(body: &Body) -> [Vec<([Vec3; 2], FaceId)>; 2] {
+    use solidcore::surface::procedural_blend::exact::revolved_circle_torus;
+    let (_, brep) = kernel_copy(body);
+    let on_torus: Vec<FaceId> = brep
+        .face_list()
+        .iter()
+        .copied()
+        .filter(|&f| {
+            let surface = brep.face(f).unwrap().surface.as_ref().unwrap();
+            revolved_circle_torus(surface)
+                .unwrap()
+                .is_some_and(|(centre, _, major, minor)| {
+                    (centre - Vec3::new(0., 0., 14.8)).length() < 1e-8
+                        && (major - 4.2).abs() < 1e-8
+                        && (minor - 0.2).abs() < 1e-8
+                })
+        })
+        .collect();
+    assert_eq!(on_torus.len(), 1, "one face on the touching round's torus");
+    let round = on_torus[0];
+    let mut rails = [Vec::new(), Vec::new()];
+    for e in solidcore::topology::face::p4::edges(&brep, round, None, false, None).unwrap() {
+        let ends = [
+            edge::start_vertex(&brep, e).unwrap().unwrap(),
+            edge::end_vertex(&brep, e).unwrap().unwrap(),
+        ]
+        .map(|v| brep.vertex(v).unwrap().point);
+        let beside = *edge::faces(&brep, e, None)
+            .unwrap()
+            .iter()
+            .find(|&&f| f != round)
+            .unwrap();
+        for (rail, (z, rho)) in rails.iter_mut().zip([(15., 4.2), (14.8, 4.)]) {
+            let on = |p: Vec3| (p.z - z).abs() < 1e-8 && (p.x.hypot(p.y) - rho).abs() < 1e-8;
+            if ends.iter().all(|&p| on(p)) {
+                let [a, b] = ends;
+                rail.push((if a.x <= b.x { [a, b] } else { [b, a] }, beside));
+            }
+        }
+    }
+    for rail in &mut rails {
+        rail.sort_by(|p, q| p.0[0].x.total_cmp(&q.0[0].x));
+    }
+    rails
+}
+
+/// `rail` ([`touching_round_rails`]) runs edge to edge through `points`, each within 1e-8.
+fn rail_runs_through(rail: &[([Vec3; 2], FaceId)], points: &[Vec3]) {
+    assert_eq!(rail.len() + 1, points.len(), "{rail:?} vs {points:?}");
+    for ((ends, _), want) in rail.iter().zip(points.windows(2)) {
+        let near = (ends[0] - want[0]).length() < 1e-8 && (ends[1] - want[1]).length() < 1e-8;
+        assert!(near, "{rail:?} vs {points:?}");
+    }
+}
+
+/// On the split top the chain is rounded as on the whole top: the same volume, one solid, one
+/// face on the touching round's torus, and its rails between the two three-face balls'
+/// contacts, (+-x, y) on the top and the same scaled by 4 / 4.2 on the bore. On the whole top
+/// the rail on the top is one edge; on the split top it is three, broken where it crosses
+/// y = 4.15 at +-s: the strip below the split beside either end, and the rest of the top
+/// beside the middle. The rail on the bore is one edge on both.
+#[test]
+fn a_touching_bore_round_across_a_split_top_rounds_as_on_the_whole_top() {
+    all_fixes();
+    let plate = bevel_with_a_touching_bore(1.);
+    let (made, whole) = round_through_the_touch(&plate);
+    assert_eq!(made, Ok(vec![false; 4]));
+    let split = bevel_with_a_touching_bore_and_a_split_top();
+    let (made, v) = round_through_the_touch(&split);
+    assert_eq!(made, Ok(vec![false; 4]));
+    assert!(split.check(CheckLevel::All).unwrap().is_valid());
+    assert!(rel(v, whole) < 1e-9, "{v} vs {whole}");
+    assert_eq!(split.solid_count().unwrap(), 1);
+    let r = 0.2;
+    let y = 4. + (std::f64::consts::SQRT_2 - 1.) * r;
+    let x = ((4. + r) * (4. + r) - y * y).sqrt();
+    let s = (4.2_f64 * 4.2 - 4.15 * 4.15).sqrt();
+    let top = |x: f64, y: f64| Vec3::new(x, y, 15.);
+    let bore = |x: f64| Vec3::new(x * 4. / 4.2, y * 4. / 4.2, 14.8);
+    let [on_top, on_bore] = touching_round_rails(&plate);
+    rail_runs_through(&on_top, &[top(-x, y), top(x, y)]);
+    rail_runs_through(&on_bore, &[bore(-x), bore(x)]);
+    let [on_top, on_bore] = touching_round_rails(&split);
+    rail_runs_through(
+        &on_top,
+        &[top(-x, y), top(-s, 4.15), top(s, 4.15), top(x, y)],
+    );
+    rail_runs_through(&on_bore, &[bore(-x), bore(x)]);
+    let beside: Vec<FaceId> = on_top.iter().map(|&(_, f)| f).collect();
+    assert!(
+        beside[1] != beside[0] && beside[1] != beside[2],
+        "{beside:?}"
+    );
+}
+
+/// [`a_touching_bore_round_keeps_an_unselected_solid`] on the split top: the split rail does
+/// not let the cut take a solid nobody selected. The near cube, inside the sliver, is refused
+/// with the body as it was; beside the far cube the chain is rounded, the touching round's
+/// rail on the top in its three edges, and both solids kept.
+#[test]
+fn a_touching_bore_round_across_a_split_top_keeps_an_unselected_solid() {
+    use solidcore_ops::{boolean::union_all_with, Contract, PointClass};
+    all_fixes();
+    for (x, clear) in [(4.01, false), (30., true)] {
+        let plate = bevel_with_a_touching_bore_and_a_split_top();
+        let cube = make_box([x, 0.1, 14.98], [0.01; 3]).unwrap();
+        let body = union_all_with(vec![plate, cube], Contract::Proved).unwrap();
+        let centre = [x + 0.005, 0.105, 14.985];
+        assert_eq!(body.solid_count().unwrap(), 2);
+        let before = body.to_record().unwrap().0;
+        let (made, _) = round_through_the_touch(&body);
+        assert_eq!(body.solid_count().unwrap(), 2);
+        assert_eq!(body.classify_point(centre).unwrap(), PointClass::Inside);
+        if clear {
+            assert_eq!(made, Ok(vec![false; 4]));
+            assert!(body.check(CheckLevel::All).unwrap().is_valid());
+            assert_eq!(touching_round_rails(&body)[0].len(), 3);
+        } else {
+            assert!(
+                matches!(made, Err(Error::CornerUnsupported { .. })),
+                "{made:?}"
+            );
+            assert_eq!(body.to_record().unwrap().0, before);
+        }
+    }
+}
+
+/// [`cone_with_a_flat_touching_its_rim`] with its top z = 100 split on its own plane by the
+/// circle of radius 7 about (0, 40) (`split_faces`: a disc and the rest of the top). Clear of
+/// the rim and of the touching point, it crosses the straight round's rail on the top at
+/// radius 5 (y = 45, |x| <= sqrt 475) at x = +-sqrt 24.
+fn cone_with_a_flat_touching_its_rim_and_a_split_top() -> Body {
+    use solidcore_ops::split::{split_faces, Tool};
+    use solidcore_record::brep::{Frame, Surface};
+    let (cone, _) = cone_with_a_flat_touching_its_rim();
+    let top = solidcore_ops::pick::faces(&cone, &[[0., -20., 100.]], 1e-3)
+        .unwrap()
+        .unwrap();
+    let around = Tool {
+        surface: Surface::Cylinder {
+            frame: Frame {
+                origin: [0., 40., 0.],
+                x_axis: [1., 0., 0.],
+                y_axis: [0., 1., 0.],
+            },
+            radius: 7.,
+        },
+        domain: [[0., 2. * PI], [90., 110.]],
+    };
+    let (split, _) = split_faces(&cone, &cone.own_order(), &top, &[around])
+        .unwrap()
+        .unwrap();
+    assert_eq!(split.counts().unwrap()[0], cone.counts().unwrap()[0] + 1);
+    split
+}
+
+/// A straight touching round's rail is known by its two ends alone, so it is taken as one
+/// edge only. On [`cone_with_a_flat_touching_its_rim_and_a_split_top`] the round is still
+/// planned, straight, at the touching point, but the cut leaves its rail on the top in three
+/// edges: the fillet is refused there, the body as it was. Control: the whole top plans the
+/// same round and rounds to its derived volume.
+#[test]
+fn a_flat_touching_a_cone_s_rim_across_a_split_top_is_refused_with_the_body_kept() {
+    use solidcore::blend::touching_faces::{plan, TouchingRound, Travel};
+    all_fixes();
+    let round = |body: &Body| {
+        let pick = edge_at(body, [3125.0_f64.sqrt(), 50.0, 50.0]);
+        let chain = tangent_chain(body, None, &[pick], &[], PI / 360.0)
+            .unwrap()
+            .members;
+        let (k, mut brep) = kernel_copy(body);
+        let picked: Vec<EdgeId> = chain.iter().map(|&i| brep.edge_list()[i]).collect();
+        let rounds = plan(&k, &mut brep, &picked, &[5.0], PI / 90.0).unwrap();
+        let straight = |r: &TouchingRound| {
+            matches!(r.travel, Travel::Straight { .. })
+                && (r.at - Vec3::new(0., 50., 100.)).length() < 1e-6
+        };
+        assert!(
+            matches!(rounds.as_slice(), [r] if straight(r)),
+            "{rounds:?}"
+        );
+        blend(body, Blend::Round, &chain, &[5.0], &[], Corners::Filled)
+    };
+    let (whole, _) = cone_with_a_flat_touching_its_rim();
+    assert!(round(&whole).unwrap().dropped.iter().all(|&d| !d));
+    let v = volume(&whole);
+    assert!((v - TOUCHING_FLAT_ROUNDED[4]).abs() < 2e-3, "{v}");
+    let split = cone_with_a_flat_touching_its_rim_and_a_split_top();
+    let (before, v) = (split.to_record().unwrap().0, volume(&split));
+    match round(&split) {
+        Err(Error::CornerUnsupported { at: Some(at), .. }) => {
+            let off = (Vec3::from(at) - Vec3::new(0., 50., 100.)).length();
+            assert!(off < 1e-6, "{at:?}");
+        }
+        other => panic!("expected the corner refused, got {other:?}"),
+    }
+    assert_eq!(split.to_record().unwrap().0, before);
+    assert!((volume(&split) - v).abs() < 1e-9);
 }
 
 /// The 45-degree bevel z = 11 + y meets the top at y = 4. A bore of

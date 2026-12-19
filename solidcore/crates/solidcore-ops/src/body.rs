@@ -404,10 +404,13 @@ impl BodyGuard<'_> {
 
     /// The B-rep for an edit that takes the body's proof and template with it
     /// ([`crate::session::with_body_proof`]): both taken out (so neither stays beside a B-rep
-    /// the edit changes), the kept ray structure dropped, as any mutable access drops them.
+    /// the edit changes), the kept ray structure dropped and the access counted, as any mutable
+    /// access drops them and counts (`Held::edits`: a face offset is an edit a result built on a
+    /// copy must not be installed over, [`Body::take_from_unchanged`]).
     pub(crate) fn take_proof(&mut self) -> (&mut Brep, Proof) {
         let held = &mut *self.0;
         held.rays = None;
+        held.edits = held.edits.wrapping_add(1);
         let proof = Proof {
             outward: held.outward.take(),
             primitive: held.primitive.take(),
@@ -444,7 +447,15 @@ impl Body {
     /// This body's B-rep as it is now ([`BodyStamp`]).
     #[must_use]
     pub fn stamp(&self) -> BodyStamp {
-        BodyStamp(self.lock().write_stamps())
+        BodyStamp::of(&self.lock())
+    }
+}
+
+impl BodyStamp {
+    /// The stamp of `b`, a body's B-rep as a call holds it under the body's lock (inside
+    /// [`with_body`]): the one [`Body::stamp`] reads under that lock.
+    pub(crate) fn of(b: &Brep) -> BodyStamp {
+        BodyStamp(b.write_stamps())
     }
 }
 
@@ -1758,6 +1769,48 @@ mod tests {
         let bx = primitives::create_box(k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
         let cyl = primitives::create_cylinder(k, Vec3::new(10.0, 5.0, 0.0), 4.0, 10.0).unwrap();
         solidcore::boolean::api_brep::boolean_union(k, bx, cyl).unwrap()
+    }
+
+    /// A face offset, which takes the body's proof with its B-rep ([`BodyGuard::take_proof`]),
+    /// opens the body to change as any edit does: a result built on a copy taken before it is
+    /// refused, the offset kept. Reads in between (a copy, the stamp, the order, the counts,
+    /// the volume, a point's class) open nothing: the result built on the copy is installed.
+    #[test]
+    fn a_face_offset_refuses_a_result_built_on_a_copy_taken_before_it() {
+        let volume = |b: &Body| b.volume(1e-8).unwrap();
+        let top = |b: &Body, z: f64| {
+            crate::pick::faces(b, &[[20.0, 15.0, z]], 1e-3)
+                .unwrap()
+                .unwrap()[0]
+        };
+        let body = make_box([0.0; 3], [40.0, 30.0, 6.0]).unwrap();
+        // control: the copy's top moved down 1, the body only read meanwhile
+        let (built, seen) = body.copy_counted().unwrap();
+        let at = top(&built, 6.0);
+        crate::offset_faces(&built, &built.own_order(), &[at], -1.0).unwrap();
+        let _read = (body.copy().unwrap(), body.stamp(), body.own_order());
+        assert_eq!(body.counts().unwrap(), [6, 12, 8]);
+        assert!((volume(&body) - 7200.0).abs() < 1e-6);
+        let inside = body.classify_point([20.0, 15.0, 5.5]).unwrap();
+        assert_eq!(inside, crate::PointClass::Inside);
+        assert!(
+            body.take_from_unchanged(&built, seen),
+            "reads refused the result"
+        );
+        assert!((volume(&body) - 6000.0).abs() < 1e-6, "{}", volume(&body));
+
+        // another call moves the body's top up 2 after the copy: the stale result is refused
+        let (order, at) = (body.own_order(), top(&body, 5.0));
+        let (stale, seen) = body.copy_counted().unwrap();
+        let stale_top = top(&stale, 5.0);
+        crate::offset_faces(&stale, &stale.own_order(), &[stale_top], -1.0).unwrap();
+        crate::offset_faces(&body, &order, &[at], 2.0).unwrap();
+        assert!(
+            !body.take_from_unchanged(&stale, seen),
+            "installed over the offset"
+        );
+        assert!((volume(&body) - 8400.0).abs() < 1e-6, "{}", volume(&body));
+        assert!((volume(&stale) - 4800.0).abs() < 1e-6, "{}", volume(&stale));
     }
 
     /// A result built on a counted copy is installed while the body is as the copy found it,
