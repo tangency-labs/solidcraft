@@ -39,13 +39,18 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("delete")
         .contract(&DELETE)
         .output(output_schema_for::<contract::SectionDeleted>)
-        .params("section: a saved section's name; the section on show stays as it is"),
+        .params("section: a saved section's name; its planes leave the section on show with it, and other planes on show stay"),
     CommandSpec::new("inspect.section.list", "List Saved Section Analyses", crate::checked!("inspect.section.list", list))
         .icon("list")
         .noundo()
         .contract(&LIST)
         .output(output_schema_for::<contract::SectionListResult>)
-        .doc_only(),
+        .doc_only()
+        .params(
+            "no parameters → sections: [{name, planes: [{id, origin, normal, hidden, slice?}], hatch}], the saved sections in the order they were made; \
+             shown: the name of the saved section that is on show exactly as saved (its planes shown and hidden, their slices and its hatch), \
+             or null, which it is also while the Analysis folder is hidden",
+        ),
     CommandSpec::new("inspect.section", "Section Analysis", crate::checked!("inspect.section", section))
     .contract(&SECTION).output(output_schema_for::<contract::SectionResult>)
     .at("SOLID", "INSPECT").icon("section").params(
@@ -200,11 +205,12 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(Value::Null);
     }
     let (origin, normal, axis) = plane(s, p, cmd)?;
+    // A bare number is in the design's length unit, as the Section Analysis dialog shows it.
     let length = |key: &str| -> Result<Option<f64>> {
-        match expr(p, key) {
-            Some(e) => s.doc.eval(&e, solidcraft_doc::expr::Kind::Length).map(Some).map_err(|e| bad(cmd, format!("{key}: {e}"))),
-            None => Ok(None),
-        }
+        let Some(e) = expr(p, key) else { return Ok(None) };
+        let kind = solidcraft_doc::expr::Kind::Length;
+        let typed: solidcraft_doc::Expr = s.doc.with_design_unit(&e, kind).into();
+        s.doc.eval(&typed, kind).map(Some).map_err(|e| bad(cmd, format!("{key}: {e}")))
     };
     let (offset, at) = (length("offset")?, length("at")?);
     let offset = match (offset, at, axis) {
@@ -606,6 +612,21 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.section.delete";
     let i = saved_index(s, p, cmd)?;
     let gone = s.doc_mut().saved_sections.remove(i);
+    // Its planes leave the section on show with it (#32599): left there, the cut stayed on the
+    // model with no saved section to name it. A plane of the section is the saved one as the
+    // browser tells it: the same cut to a rounding (`same_cut`), and the same slice.
+    let is_saved = |s: &Session, c: &SectionPlane| {
+        gone.planes.iter().any(|p| {
+            !p.hidden && cad_geom::plane_geom::same_cut((c.origin, c.normal), (p.origin, p.normal)) && p.slice == s.section_slices.get(&c.id).copied()
+        })
+    };
+    let off: Vec<u64> = s.section.iter().chain(&s.section_hidden).filter(|c| is_saved(s, c)).map(|c| c.id).collect();
+    if !off.is_empty() {
+        s.section.retain(|c| !off.contains(&c.id));
+        s.section_hidden.retain(|c| !off.contains(&c.id));
+        prune_slices(s);
+        s.refresh_display();
+    }
     serde_json::to_value(contract::SectionDeleted { deleted: gone.name, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
 }
 

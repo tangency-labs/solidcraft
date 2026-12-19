@@ -659,9 +659,12 @@ pub(crate) struct KeyHold {
     since: f64,
 }
 
-/// A menu, the command box or a focused widget has the keyboard, so the view keys are not ours.
+/// A menu, the command box, an open window or modal, or a focused widget has the keyboard, so
+/// the view keys are not ours.
 fn view_keys_blocked(app: &SolveApp, ctx: &egui::Context, canvas: Option<egui::Id>) -> bool {
     (app.prefs_window.shell.open && app.prefs_window.shell.section == crate::prefs::PAGE_LAYOUT)
+        || crate::ui_kit::Window::holds_keyboard(ctx)
+        || ctx.memory(|m| m.top_modal_layer().is_some())
         || (egui::Popup::is_any_open(ctx) || crate::ui_kit::Menu::any_open(ctx))
         || app.viewport.context_menu.is_some()
         || app.ui.palette_open
@@ -685,7 +688,8 @@ fn zoom_key(key: egui::Key) -> Option<bool> {
 
 /// View keys (#1541): the arrows turn the view 15° (with Shift a quarter turn, as the navigation
 /// navigator's arrows), Ctrl+arrows pan it a tenth of the view, and Ctrl+8 looks straight at the
-/// selected face, plane or sketch. PageUp/PageDown and +/− zoom (#717). Held longer than a tap,
+/// selected face, plane or sketch. Alt+← → roll the view 15° about the line of sight (with Shift
+/// a quarter turn). PageUp/PageDown and +/− zoom (#717). Held longer than a tap,
 /// an arrow keeps turning the view at a steady rate (`step_key_hold`); the operating system's key
 /// repeat does nothing. Not while a menu, the command box or a focused widget has the keys.
 /// Returns whether the key was used.
@@ -693,8 +697,11 @@ pub(crate) fn view_key(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, 
     use egui::Key;
     let menu_open = view_keys_blocked(app, ctx, None);
     let ctrl = mods.command || mods.ctrl;
-    if mods.alt || menu_open {
+    if menu_open {
         return false;
+    }
+    if mods.alt {
+        return roll_key(app, key, mods, ctrl, repeat);
     }
     // The Browser has the keyboard (its last click was on a row): plain arrows move through its
     // tree instead of turning the view (#17931).
@@ -719,9 +726,8 @@ pub(crate) fn view_key(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, 
         if !repeat {
             let f = if zoom_in { 1.0 / KEY_ZOOM_FACTOR } else { KEY_ZOOM_FACTOR };
             let zoom = |app: &mut SolveApp| {
-                app.cancel_view_animation();
                 app.viewport.orbit_free = None;
-                zoom_in_view(app, f, None);
+                app.pan_or_zoom_view(|app| zoom_in_view(app, f, None));
             };
             if result {
                 crate::render_workspace::with_result_camera(app, zoom);
@@ -755,17 +761,38 @@ pub(crate) fn view_key(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, 
         app.viewport.key_hold = Some(KeyHold { key, action, shift: mods.shift, since: app.now });
         // Turn from where a step in flight is going, so taps add up and the one animation is
         // retargeted rather than a second started.
-        let from = app.cam_anim.map_or(app.cam, |a| a.to);
+        let from = app.cam_anim.map_or(app.cam, |a| a.end());
         let _ = app.run("view.navigate", json!({"camera": from, "action": action, "degrees": degrees}));
     }
     ctrl || !result
+}
+
+/// Alt+← and Alt+→ (`view_key`): roll the view 15° counterclockwise or clockwise about the line
+/// of sight, a quarter turn with Shift. One step a press, animated as the arrows' steps are; the
+/// operating system's key repeat does nothing. Not with Ctrl, nor over a rendered result.
+fn roll_key(app: &mut SolveApp, key: egui::Key, mods: egui::Modifiers, ctrl: bool, repeat: bool) -> bool {
+    let action = match key {
+        egui::Key::ArrowLeft => "counterclockwise",
+        egui::Key::ArrowRight => "clockwise",
+        _ => return false,
+    };
+    if ctrl || crate::render_workspace::result_active(app) {
+        return false;
+    }
+    if !repeat {
+        let degrees = if mods.shift { 90.0 } else { 15.0 };
+        // From where a step in flight is going, so taps add up.
+        let from = app.cam_anim.map_or(app.cam, |a| a.to);
+        let _ = app.run("view.navigate", json!({"camera": from, "action": action, "degrees": degrees}));
+    }
+    true
 }
 
 /// Level View (#29141): turn a rolled view about its line of sight until up is up, gliding as
 /// the other view changes do. The direction, target, zoom and projection stay.
 pub(crate) fn level(app: &mut SolveApp) {
     // From where a glide in flight is going, as the arrow steps turn.
-    let from = app.cam_anim.map_or(app.cam, |a| a.to);
+    let from = app.cam_anim.map_or(app.cam, |a| a.end());
     let _ = app.run("view.navigate", json!({"camera": from, "action": "level"}));
 }
 
@@ -1045,7 +1072,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // value under the pointer (Preferences › Design, value stepping).
     let wheel_inside = inside
         || (ui.is_enabled()
-            && !crate::value_step::enabled(ui.ctx())
+            && !hover.is_some_and(|p| crate::value_step::covers_wheel_target(ui.ctx(), p))
             && !hover.is_some_and(|p| crate::dim_view::window::covers(ui.ctx(), p))
             && hover.is_some_and(|p| {
                 input_rect.contains(p) && !on_control(p) && ui.ctx().layer_id_at(p).is_some_and(crate::ui_kit::container::is_canvas)
@@ -1177,8 +1204,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             }
             camera_motion(app, rect, params);
         } else {
-            app.cancel_view_animation();
-            zoom_in_view(app, f, anchor);
+            app.pan_or_zoom_view(|app| zoom_in_view(app, f, anchor));
         }
     }
     if wheel_inside && scroll.is_finite() && scroll != 0.0 {
@@ -1192,8 +1218,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             }
             camera_motion(app, rect, params);
         } else {
-            app.cancel_view_animation();
-            zoom_in_view(app, f, anchor);
+            app.pan_or_zoom_view(|app| zoom_in_view(app, f, anchor));
         }
     }
     // Two-finger scroll pans the model with the fingers.
@@ -1202,8 +1227,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         if app.preferences.nav == crate::prefs::TOUCHPAD_NAV {
             camera_motion(app, rect, json!({"motion":"pan","delta":[pan.x,pan.y]}));
         } else {
-            app.cancel_view_animation();
-            pan_in_view(app, f64::from(pan.x), f64::from(pan.y), h);
+            app.pan_or_zoom_view(|app| pan_in_view(app, f64::from(pan.x), f64::from(pan.y), h));
         }
     }
     if wheel_inside && caps.orbit && trackpad_orbit && orbit_points != egui::Vec2::ZERO {
@@ -1272,6 +1296,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
                         && pick(app, &proj, p).is_empty()
                         && (crate::render_workspace::active(app)
                             || (crate::dim_view::hit(p).is_none()
+                                && !crate::feature_dims::at(p)
                                 && crate::sketch_tools::glyph_at(p).is_none()
                                 && crate::sketch_group_canvas::glyph_at(p).is_none()))
                 })
@@ -1488,17 +1513,18 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             touch_twist_turn(app, rect, touch.rotation, touch.centre);
             app.viewport.twist_last = Some(now);
         }
-        if touch.delta != egui::Vec2::ZERO || touch.zoom != 1.0 && touch.zoom > 0.0 {
+        // Fingers that orbit stop a view change under way; a pan or pinch keeps it going.
+        if touch.delta != egui::Vec2::ZERO && touch.mode != Some(NavMode::Pan) {
             app.cancel_view_animation();
         }
         if touch.mode == Some(NavMode::Orbit) && caps.orbit && touch.delta != egui::Vec2::ZERO {
             orbit(app, rect, f64::from(touch.delta.x), f64::from(touch.delta.y), touch.centre);
         } else if touch.mode == Some(NavMode::Pan) && touch.delta != egui::Vec2::ZERO {
-            pan_in_view(app, f64::from(touch.delta.x), f64::from(touch.delta.y), h);
+            app.pan_or_zoom_view(|app| pan_in_view(app, f64::from(touch.delta.x), f64::from(touch.delta.y), h));
         }
         if touch.zoom.is_finite() && touch.zoom > 0.0 && touch.zoom != 1.0 {
             let anchor = zoom_anchor(app, rect, touch.centre, caps.orbit);
-            zoom_in_view(app, f64::from(touch.zoom).det_powf(-crate::prefs::zoom_sign(app)), anchor);
+            app.pan_or_zoom_view(|app| zoom_in_view(app, f64::from(touch.zoom).det_powf(-crate::prefs::zoom_sign(app)), anchor));
         }
         if caps.orbit && app.preferences.touch_twist_turns && touch.settle_twist && touch_flat {
             touch_twist_finish(app, rect, touch.centre);
@@ -1515,11 +1541,11 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             // As a Zoom tool drag (up zooms in unless the preset or the invert-zoom preference
             // turns it round), on what was under the pointer when the mode began.
             if delta.y != 0.0 {
-                app.cancel_view_animation();
                 app.viewport.orbit_free = None;
                 let anchor = model_zoom_anchor(app, rect, app.viewport.nav_toggle_at.or(hover), caps.orbit);
                 let sign = if crate::prefs::nav_preset(&app.preferences.nav).reverse_drag_zoom { -1.0 } else { 1.0 };
-                zoom_in_view(app, (f64::from(delta.y) * 0.01 * sign * crate::prefs::zoom_sign(app)).det_exp(), anchor);
+                let factor = (f64::from(delta.y) * 0.01 * sign * crate::prefs::zoom_sign(app)).det_exp();
+                app.pan_or_zoom_view(|app| zoom_in_view(app, factor, anchor));
             }
         } else if delta != egui::Vec2::ZERO {
             let mut params = json!({"motion":if mode == NavMode::Pan {"pan"} else {"orbit"},"delta":[delta.x,delta.y]});
@@ -1581,11 +1607,8 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             app.viewport.orbit_free = None;
         }
         if delta != egui::Vec2::ZERO {
-            if mode.is_some() {
-                app.cancel_view_animation();
-            }
             match mode {
-                Some(NavMode::Pan) => pan_in_view(app, f64::from(delta.x), f64::from(delta.y), h),
+                Some(NavMode::Pan) => app.pan_or_zoom_view(|app| pan_in_view(app, f64::from(delta.x), f64::from(delta.y), h)),
                 // Opt-in drag-zoom holds the press point (#7435). Following the moving pointer
                 // would slide the zoom away from what was pressed on.
                 Some(NavMode::Zoom) => {
@@ -1598,7 +1621,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
                         && mods.alt;
                     let movement = if horizontal { -delta.x } else { delta.y };
                     let f = (f64::from(movement) * 0.01 * sign * crate::prefs::zoom_sign(app)).det_exp();
-                    zoom_in_view(app, f, anchor);
+                    app.pan_or_zoom_view(|app| zoom_in_view(app, f, anchor));
                 }
                 _ => {}
             }
@@ -1805,8 +1828,13 @@ pub(crate) fn device(app: &mut SolveApp, rect: Rect, caps: NavCaps) {
         p
     };
     // Around the view's centre the cap turns about the camera's target, wherever zooms and pans left it.
-    if turn && cap && pivot.is_none() {
+    // A target they lost is brought back to the model as the cap leaves rest, never during a turn: a
+    // part swinging across the middle of the view would catch it there and stay locked (#32316).
+    if turn && cap && pivot.is_none() && !app.viewport.device_turning {
         find_lost_target(app, rect);
+    }
+    if cap {
+        app.viewport.device_turning = true;
     }
     if let Some(queued) = app.viewport.device_motion.take() {
         let before = app.cam;
@@ -1815,6 +1843,13 @@ pub(crate) fn device(app: &mut SolveApp, rect: Rect, caps: NavCaps) {
         with_fov(&mut app.cam, fov, |cam| device_camera(cam, queued.motion, queued.seconds, height, turn, free, lock, anchor, pivot));
         app.cam = crate::view_angles::keep_locked(app, before, app.cam);
     }
+}
+
+/// The 3D mouse's cap is back at rest: the next push picks what the view turns around afresh, and may
+/// bring a lost view centre back to the model ([`device`]).
+pub(crate) fn device_at_rest(app: &mut SolveApp) {
+    app.viewport.device_pivot = None;
+    app.viewport.device_turning = false;
 }
 
 /// How far a full deflection of the 3D mouse's cap moves the view in a second ([`device_camera`]):
@@ -1965,8 +2000,6 @@ pub(crate) fn orbit_drag(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, press
 fn orbit_drag_styled(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, press: Option<Pos2>, snap: bool, around_cursor: bool, free_style: bool) {
     if around_cursor {
         find_lost_view_centre(app, rect, app.viewport.orbit_pivot_at);
-    } else if app.viewport.orbit_free.is_none() {
-        find_lost_target(app, rect);
     }
     let displayed = app.cam;
     let previous_free = app.viewport.orbit_free.take();
@@ -2087,10 +2120,9 @@ fn middle_click_recentre(app: &mut SolveApp, ui: &egui::Ui, inside: bool, rect: 
     if !pivot.is_finite() {
         return;
     }
-    app.cancel_view_animation();
     // `place` puts `pivot` at the given point of the camera's frame, whose origin is the middle
-    // of the view: the point comes there with the distance unchanged.
-    app.cam.place(pivot, Vec3::ZERO);
+    // of the view: the point comes there with the distance unchanged. A pan.
+    app.pan_or_zoom_view(|app| app.cam.place(pivot, Vec3::ZERO));
     set_centred_pivot(app, Some(pivot));
 }
 
@@ -2140,8 +2172,7 @@ pub(crate) fn middle_double_click(app: &mut SolveApp, ui: &egui::Ui, rect: Rect,
     if single {
         let at = hover.unwrap_or(rect.center());
         let point = crate::prefs::pivot_under(app, &crate::viewport::projection(app, rect), at);
-        app.cancel_view_animation();
-        app.cam.target = point;
+        app.pan_or_zoom_view(|app| app.cam.target = point);
     }
     // egui pairs clicks of any buttons; the first click must have been the middle one too (or
     // both arrive in this frame).
@@ -2420,6 +2451,16 @@ fn model_middle_in_view(app: &SolveApp, rect: Rect) -> Option<Vec3> {
     }
     let middle = bounds.center();
     projection(app, rect).to_screen(middle).is_some_and(|at| rect.contains(at)).then_some(middle)
+}
+
+/// A drag on the axis view turns about the camera's target unless Orbit around is the origin. A target
+/// that earlier zooms and pans lost is brought back to the model as the drag's first step turns the
+/// view, never later in the drag: a part swinging across the middle of the view would catch it there
+/// and stay locked (#32316). A click that doesn't drag leaves it alone.
+pub(crate) fn axis_orbit_begins(app: &mut SolveApp, rect: Rect) {
+    if app.preferences.orbit_around != OrbitAround::Origin {
+        find_lost_target(app, rect);
+    }
 }
 
 /// [`find_lost_view_middle`] for an orbit by Orbit around: only around the view's centre, with no
@@ -3082,7 +3123,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let _ =
+        let mut out =
             ctx.run_ui(raw, |ui| {
                 assert_eq!(super::modifier_wheel(ui.ctx(), 600.0, |m| m.matches_exact(egui::Modifiers::ALT)), 1.5);
                 ui.input(|i| {
@@ -3093,9 +3134,11 @@ mod tests {
                     assert!(i.events.iter().any(|e| matches!(e, egui::Event::Zoom(f) if *f == 1.2)));
                 });
             });
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
             assert_eq!(super::modifier_wheel(ui.ctx(), 600.0, |_| true), 0.0, "no smoothed replay");
         });
+        out.textures_delta.clear();
     }
 
     use solidcraft_engine::geom::prelude::*;
@@ -6287,13 +6330,14 @@ mod tests {
         assert_eq!(h.app.viewport.device_pivot, None, "the view's centre is unmarked");
     }
 
-    /// Turn the 3D mouse's cap for half a second, with Orbit Classic.
+    /// Turn the 3D mouse's cap for half a second, with Orbit Classic, and let it go back to rest.
     fn turn_cap(h: &mut crate::scenario::Harness, rect: egui::Rect) {
         use crate::space_mouse::{DeviceMotion, Motion};
         for _ in 0..10 {
             h.app.viewport.device_motion = Some(DeviceMotion { motion: Motion { translation: [0.0; 3], rotation: [0.5, 0.5, 0.0] }, seconds: 0.05 });
             super::device(&mut h.app, rect, super::NavCaps::MODEL);
         }
+        super::device_at_rest(&mut h.app);
     }
 
     /// A far-off view turned with the part off to one side leaves the camera's target beside the part
@@ -6341,6 +6385,100 @@ mod tests {
             let after = projection(&h.app, rect).to_screen(Vec3::ZERO).expect("the part is still on screen");
             assert!(after.distance(before) < 2.0, "perspective={perspective}: the part moved from {before:?} to {after:?}");
             assert_eq!(h.app.viewport.device_pivot, None, "perspective={perspective}: the view's centre stays unmarked");
+        }
+    }
+
+    /// One turn of the cap keeps the point it began with. The view's centre is in empty space beside the
+    /// part, where a pan put it, and the part swings round it across the middle of the view. There the
+    /// target counts as lost, but the turn is already going: the part goes on round instead of snapping
+    /// to the middle and spinning in place for the rest of the turn (#32316). Let go and turned again,
+    /// the lost target is put right as the new turn begins (#20257).
+    #[test]
+    fn one_turn_of_the_cap_keeps_its_centre_as_the_part_crosses_the_middle() {
+        use super::*;
+        use crate::space_mouse::{DeviceMotion, Motion};
+        for free in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.session.execute("solid.box", &json!({"length": 40, "width": 40, "height": 40, "corner": [-20, -20, -20]})).unwrap();
+            h.app.ui.perspective = false;
+            h.app.preferences.free_orbit = free;
+            h.app.preferences.space_mouse_horizon_lock = false;
+            h.settle();
+            assert_eq!(h.app.preferences.orbit_around, OrbitAround::ViewCentre, "the default");
+            let rect = h.app.viewport.rect.expect("the viewport");
+            // Level, so a turn about the up axis sweeps the part straight across the middle of the view.
+            let level = Camera { distance: 150.0, pitch: 0.0, roll: 0.0, ..Camera::default() };
+            let (right, _, _) = level.basis();
+            h.app.cam = Camera { target: right * 60.0, ..level };
+            let part = Vec3::ZERO;
+            assert!(
+                projection(&h.app, rect).to_screen(part).expect("the part on screen").x < rect.center().x - 20.0,
+                "free={free}: the part starts off to the left"
+            );
+            assert_eq!(found_target(&h.app, rect), None, "free={free}: beside the part the target is where the user put it");
+            // About 200 degrees in one turn: the part goes behind or in front of the target, then out to the right.
+            let mut crossed = false;
+            let mut centre = None;
+            for _ in 0..70 {
+                h.app.viewport.device_motion =
+                    Some(DeviceMotion { motion: Motion { translation: [0.0; 3], rotation: [0.0, 0.5, 0.0] }, seconds: 0.05 });
+                device(&mut h.app, rect, NavCaps::MODEL);
+                let target = *centre.get_or_insert(h.app.cam.target);
+                assert_eq!(h.app.cam.target, target, "free={free}: the turn changed its centre part way through");
+                crossed |= found_target(&h.app, rect).is_some();
+            }
+            assert!(crossed, "free={free}: the part crossed the middle of the view, where the target counts as lost");
+            let after = projection(&h.app, rect).to_screen(part).expect("the part on screen");
+            assert!(
+                after.x > rect.center().x + rect.height() * 0.25,
+                "free={free}: the part went on round, to {after:?}, not stopping at the middle"
+            );
+            // At rest, with the part in the middle and the target behind it, a new turn starts about the part.
+            device_at_rest(&mut h.app);
+            h.app.cam.target = part - h.app.cam.back() * 80.0;
+            assert!(found_target(&h.app, rect).is_some(), "free={free}: the part in the middle, the target off it");
+            let before = projection(&h.app, rect).to_screen(part).expect("the part on screen");
+            turn_cap(&mut h, rect);
+            let now = projection(&h.app, rect).to_screen(part).expect("the part on screen");
+            assert!(now.distance(before) < 2.0, "free={free}: a new turn turns the part in place, it moved from {before:?} to {now:?}");
+        }
+    }
+
+    /// A drag on the axis view keeps its centre for the whole drag, in both orbit styles: the part swings
+    /// on across the middle of the view instead of snapping there (#32316). A lost target is put right as
+    /// the drag begins.
+    #[test]
+    fn an_axis_view_drag_keeps_its_centre_for_the_whole_drag() {
+        use super::*;
+        for free in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.session.execute("solid.box", &json!({"length": 40, "width": 40, "height": 40, "corner": [-20, -20, -20]})).unwrap();
+            h.app.ui.perspective = false;
+            h.app.preferences.free_orbit = free;
+            h.app.preferences.arcball_orbit = false;
+            h.settle();
+            let rect = h.app.viewport.rect.expect("the viewport");
+            let level = Camera { distance: 150.0, pitch: 0.0, roll: 0.0, ..Camera::default() };
+            let (right, _, _) = level.basis();
+            let beside = right * 60.0;
+            h.app.cam = Camera { target: beside, ..level };
+            let part = Vec3::ZERO;
+            axis_orbit_begins(&mut h.app, rect);
+            assert_eq!(h.app.cam.target, beside, "free={free}: beside the part the target is where the user put it");
+            let mut crossed = false;
+            for _ in 0..70 {
+                orbit_drag(&mut h.app, rect, 6.25, 0.0, None, false, false);
+                assert_eq!(h.app.cam.target, beside, "free={free}: the drag changed its centre part way through");
+                crossed |= found_target(&h.app, rect).is_some();
+            }
+            assert!(crossed, "free={free}: the part crossed the middle of the view, where the target counts as lost");
+            // A new drag with the part in the middle and the target behind it: the target comes to the part.
+            h.app.cam.target = part - h.app.cam.back() * 80.0;
+            let before = projection(&h.app, rect).to_screen(part).expect("the part on screen");
+            axis_orbit_begins(&mut h.app, rect);
+            assert!(h.app.cam.target.dist(part) < 20.0, "free={free}: target {:?}", h.app.cam.target);
+            let now = projection(&h.app, rect).to_screen(part).expect("the part on screen");
+            assert!(now.distance(before) < 0.1, "free={free}: putting it right moved the part from {before:?} to {now:?}");
         }
     }
 
@@ -7471,11 +7609,11 @@ mod tests {
         assert!(h.app.preferences.touchscreen_navigation_set_by_user);
         let mut next_launch = crate::SolveApp::new(Default::default(), Default::default());
         next_launch.load_prefs(&h.app.prefs());
-        next_launch.raw_input_hook_with_pointers(&egui::Context::default(), &mut egui::RawInput::default(), pen(Phase::Down));
+        next_launch.raw_input_hook_with_input(&egui::Context::default(), &mut egui::RawInput::default(), pen(Phase::Down));
         assert!(!next_launch.preferences.touchscreen_navigation, "and in the next launch, on the desktop too");
 
         let mut desktop = crate::SolveApp::new(Default::default(), Default::default());
-        desktop.raw_input_hook_with_pointers(&egui::Context::default(), &mut egui::RawInput::default(), pen(Phase::Enter));
+        desktop.raw_input_hook_with_input(&egui::Context::default(), &mut egui::RawInput::default(), pen(Phase::Enter));
         assert!(desktop.preferences.touchscreen_navigation, "a pen on the desktop");
     }
 
@@ -7771,6 +7909,95 @@ mod view_key_tests {
         assert!(yaw.abs() > 0.1, "and the arrows turn the view: {yaw}");
     }
 
+    /// #33290: an open window keeps the view keys even with nothing in it focused (Preferences on
+    /// General); a click in the view gives them back, and so does closing the window.
+    #[test]
+    fn an_open_window_keeps_the_view_keys_until_a_click_in_the_view() {
+        let mut h = Harness::new();
+        h.app.preferences.look_at_anim = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.step(&json!({"call": "ui.view", "params": {"view": "front"}})).unwrap();
+        h.frames(3);
+        h.call("ui.prefs", json!({"open": "General"}));
+        h.frames(3);
+        assert!(h.app.prefs_window.shell.open);
+        assert!(h.ctx.memory(|m| m.focused().is_none()), "nothing in Preferences has focus");
+        let (yaw, pitch) = turned(&mut h, json!({"key": "ArrowLeft"}));
+        assert!(yaw.abs() < 1e-9 && pitch.abs() < 1e-9, "the view behind Preferences does not turn: {yaw} {pitch}");
+        let distance = h.app.cam.distance;
+        h.step(&json!({"key": "PageUp"})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.cam.distance, distance, "nor zoom");
+
+        let rect = h.app.viewport.rect.expect("the view is laid out");
+        let at = egui::pos2(rect.left() + 40.0, rect.center().y);
+        assert_eq!(h.ctx.layer_id_at(at).map(|layer| layer.order), Some(egui::Order::Background), "the click lands on the view, not the window");
+        h.step(&json!({"click": [at.x, at.y]})).unwrap();
+        h.frames(2);
+        assert!(h.app.prefs_window.shell.open, "Preferences stays open");
+        let (yaw, _) = turned(&mut h, json!({"key": "ArrowLeft"}));
+        assert!(yaw.abs() > 0.1, "a click in the view gives it the arrows back: {yaw}");
+
+        h.app.prefs_window.shell.open = false;
+        h.frames(3);
+        h.call("ui.prefs", json!({"open": "General"}));
+        h.frames(3);
+        let (yaw, _) = turned(&mut h, json!({"key": "ArrowLeft"}));
+        assert!(yaw.abs() < 1e-9, "Preferences opened again has the keys: {yaw}");
+        h.app.prefs_window.shell.open = false;
+        h.frames(3);
+        let (yaw, _) = turned(&mut h, json!({"key": "ArrowLeft"}));
+        assert!(yaw.abs() > 0.1, "closing it gives the view its keys back: {yaw}");
+    }
+
+    /// #33290: a quick tap (press and release in one frame) hands the keys over like a slow
+    /// click; a window that appears on its own (Stand this part up?) leaves them to the view; a
+    /// modal keeps them even with nothing in it focused.
+    #[test]
+    fn taps_offers_and_modals_decide_who_has_the_view_keys() {
+        fn tap(at: egui::Pos2) -> Vec<egui::Event> {
+            let button =
+                |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            vec![egui::Event::PointerMoved(at), button(true), button(false)]
+        }
+        let mut h = Harness::new();
+        h.app.preferences.look_at_anim = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.step(&json!({"call": "ui.view", "params": {"view": "front"}})).unwrap();
+        h.frames(3);
+
+        h.call("ui.prefs", json!({"open": "General"}));
+        h.frames(3);
+        let rect = h.app.viewport.rect.expect("the view is laid out");
+        h.frame_with(tap(egui::pos2(rect.left() + 40.0, rect.center().y)));
+        h.frames(2);
+        let (yaw, _) = turned(&mut h, json!({"key": "ArrowLeft"}));
+        assert!(yaw.abs() > 0.1, "a quick tap in the view gives it the arrows back: {yaw}");
+        let window = crate::scenario::rect_of("dialog:window").expect("Preferences is drawn");
+        h.frame_with(tap(egui::pos2(window.center().x, window.top() + 8.0)));
+        h.frames(2);
+        let (yaw, pitch) = turned(&mut h, json!({"key": "ArrowLeft"}));
+        assert!(yaw.abs() < 1e-9 && pitch.abs() < 1e-9, "a quick tap on Preferences takes them again: {yaw} {pitch}");
+        h.app.prefs_window.shell.open = false;
+        h.frames(3);
+
+        h.app.stand_up = Some(vec!["Box".into()]);
+        h.frames(3);
+        let (yaw, _) = turned(&mut h, json!({"key": "ArrowLeft"}));
+        assert!(h.app.stand_up.is_some(), "the offer is still up");
+        assert!(yaw.abs() > 0.1, "the stand-up offer leaves the arrows to the view: {yaw}");
+        h.app.stand_up = None;
+        h.frames(3);
+
+        let ctx = h.ctx.clone();
+        assert!(crate::view_setups_ui::handle(&mut h.app, &ctx, "layout.manage"));
+        h.frames(3);
+        assert!(h.ctx.memory(|m| m.top_modal_layer().is_some()), "Manage views is a modal");
+        assert!(h.ctx.memory(|m| m.focused().is_none()), "nothing in it has focus");
+        let (yaw, pitch) = turned(&mut h, json!({"key": "ArrowLeft"}));
+        assert!(yaw.abs() < 1e-9 && pitch.abs() < 1e-9, "the view behind a modal does not turn: {yaw} {pitch}");
+    }
+
     /// #16601: in an orthographic view, zooming to the cursor and orbiting around it never move the target along
     /// the view direction, and a pick still finds the model when the target has been placed far along it.
     #[test]
@@ -7863,6 +8090,30 @@ mod view_key_tests {
             let proj = projection(&h.app, rect);
             let on_screen = proj.to_screen(Vec3::ZERO);
             assert!(on_screen.is_some() || d < 1.0 || h.app.cam.target.dist(Vec3::ZERO) < 40.0, "step {i}: the model left the frustum");
+        }
+    }
+
+    /// Alt+← → roll the view 15° about the line of sight, a quarter turn with Shift; the keys are
+    /// reserved like the arrows.
+    #[test]
+    fn alt_arrows_roll_the_view() {
+        let mut h = Harness::new();
+        h.app.preferences.look_at_anim = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.frames(2);
+        let turned = |from: f64, to: f64| (to - from).rem_euclid(std::f64::consts::TAU).to_degrees();
+        let start = h.app.cam.roll;
+        let look = h.app.cam.back();
+        h.step(&json!({"key": "ArrowRight", "alt": true})).unwrap();
+        h.frames(2);
+        assert!((turned(start, h.app.cam.roll) - 15.0).abs() < 1e-6, "Alt+→ rolls 15° clockwise: {}", h.app.cam.roll);
+        assert!(h.app.cam.back().dist(look) < 1e-9, "the line of sight stays");
+        let rolled = h.app.cam.roll;
+        h.step(&json!({"key": "ArrowLeft", "alt": true, "shift": true})).unwrap();
+        h.frames(2);
+        assert!((turned(rolled, h.app.cam.roll) - 270.0).abs() < 1e-6, "Alt+Shift+← a quarter turn back: {}", h.app.cam.roll);
+        for key in ["Alt+Left", "Alt+Right", "Alt+Shift+Left", "Alt+Shift+Right"] {
+            assert!(crate::keymap::reserved_for("solid.fillet", key), "{key} is the window's");
         }
     }
 

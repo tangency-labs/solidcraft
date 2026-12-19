@@ -50,7 +50,7 @@ mod imp {
         Ok(out)
     }
     pub fn write(path: &str, bytes: &[u8]) -> Result<()> {
-        check(path)?;
+        check_write(path)?;
         touched();
         std::fs::write(path, bytes)
     }
@@ -105,13 +105,13 @@ mod imp {
         }
     }
     pub fn remove(path: &str) -> Result<()> {
-        check(path)?;
+        check_write(path)?;
         touched();
         std::fs::remove_file(path)
     }
     /// A folder and the folders above it, where missing.
     pub fn create_dir_all(path: &str) -> Result<()> {
-        check(path)?;
+        check_write(path)?;
         touched();
         std::fs::create_dir_all(path)
     }
@@ -122,40 +122,69 @@ mod imp {
         touched();
         std::fs::create_dir_all(path)
     }
-    /// The paths of the regular files directly in a folder, sorted; at most `max` of them.
-    pub fn files_in(dir: &str, max: usize) -> Result<Vec<String>> {
+    /// The entries directly in a folder whose type `keep` takes, with their paths, sorted by path;
+    /// more than `max` of them is an error (`too_many`). A link's type is the link's, never its target's.
+    fn entries_in(dir: &str, max: usize, keep: fn(&std::fs::FileType) -> bool, too_many: &str) -> Result<Vec<(String, std::fs::DirEntry)>> {
         check(dir)?;
         touched();
         let mut out = Vec::new();
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
-            if entry.file_type()?.is_file() {
-                out.push(entry.path().to_string_lossy().into_owned());
+            let Some(file_type) = still_there(entry.file_type())? else { continue };
+            if keep(&file_type) {
+                out.push((entry.path().to_string_lossy().into_owned(), entry));
                 if out.len() > max {
-                    return Err(Error::new(ErrorKind::InvalidData, "too many files in the folder"));
+                    return Err(Error::new(ErrorKind::InvalidData, too_many.to_string()));
                 }
             }
         }
-        out.sort();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
     }
-    /// The paths of the folders directly in a folder, sorted; at most `max` of them. A link to a
-    /// folder is not one (its file type is the link's), so a listing never leaves `dir`.
-    pub fn dirs_in(dir: &str, max: usize) -> Result<Vec<String>> {
-        check(dir)?;
-        touched();
-        let mut out = Vec::new();
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                out.push(entry.path().to_string_lossy().into_owned());
-                if out.len() > max {
-                    return Err(Error::new(ErrorKind::InvalidData, "too many folders in the folder"));
-                }
-            }
+    /// The paths of the regular files directly in a folder, sorted; at most `max` of them.
+    pub fn files_in(dir: &str, max: usize) -> Result<Vec<String>> {
+        Ok(entries_in(dir, max, std::fs::FileType::is_file, "too many files in the folder")?.into_iter().map(|(path, _)| path).collect())
+    }
+    /// [`files_in`] with each file's length and modification time, from the listing itself (on
+    /// Windows the folder read already holds them; elsewhere one `stat` per file, no file opened).
+    pub fn stamped_files_in(dir: &str, max: usize) -> Result<Vec<Stamped>> {
+        let stamped = |(path, entry): (String, std::fs::DirEntry)| {
+            let meta = still_there(entry.metadata()).transpose()?;
+            Some(meta.map(|meta| Stamped { path, len: meta.len(), modified: meta.modified().ok() }))
+        };
+        entries_in(dir, max, std::fs::FileType::is_file, "too many files in the folder")?.into_iter().filter_map(stamped).collect()
+    }
+    /// One entry's details from a folder listing; `None` for an entry removed since the folder was
+    /// read, which is left out, as a listing made a moment later leaves it out. Any other failure is
+    /// the listing's.
+    pub(super) fn still_there<T>(read: Result<T>) -> Result<Option<T>> {
+        match read {
+            Ok(found) => Ok(Some(found)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         }
-        out.sort();
-        Ok(out)
+    }
+    /// The paths of the folders directly in a folder, sorted; at most `max` of them. Only real
+    /// folders ([`real_folder`]), so a listing never leaves `dir`.
+    pub fn dirs_in(dir: &str, max: usize) -> Result<Vec<String>> {
+        Ok(entries_in(dir, max, real_folder, "too many folders in the folder")?.into_iter().map(|(path, _)| path).collect())
+    }
+    /// A real folder: its own type is a folder. A link to a folder (a Windows junction too) is not
+    /// one. Folder listings and the library writes keep this one rule.
+    fn real_folder(t: &std::fs::FileType) -> bool {
+        t.is_dir() && !t.is_symlink()
+    }
+    /// Whether a real folder ([`real_folder`]) is at `path`: `false` when nothing is there yet, an
+    /// error when something else is (a link, a file).
+    pub fn real_dir(path: &str) -> Result<bool> {
+        check_new(path)?;
+        touched();
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if real_folder(&meta.file_type()) => Ok(true),
+            Ok(_) => Err(Error::new(ErrorKind::InvalidInput, format!("{path}: not a folder of its own (a link to a folder is not one)"))),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -265,6 +294,10 @@ mod imp {
         }
         Ok(out)
     }
+    /// [`files_in`] with each file's length; browser storage keeps no times.
+    pub fn stamped_files_in(dir: &str, max: usize) -> Result<Vec<Stamped>> {
+        Ok(files_in(dir, max)?.into_iter().map(|path| Stamped { len: len(&path).unwrap_or(0), path, modified: None }).collect())
+    }
     /// The folders directly in a folder, sorted; at most `max` of them. A folder here is a path
     /// part that some stored file sits under, so a folder no file sits under is not there.
     pub fn dirs_in(dir: &str, max: usize) -> Result<Vec<String>> {
@@ -279,12 +312,30 @@ mod imp {
         }
         Ok(out.into_iter().collect())
     }
+    /// Whether a folder is at `path`: one some stored file sits under (browser storage has no
+    /// links); a stored file at `path` itself is not one.
+    pub fn real_dir(path: &str) -> Result<bool> {
+        if exists(path) {
+            return Err(Error::new(ErrorKind::InvalidInput, format!("{path}: not a folder of its own")));
+        }
+        let prefix = format!("{}/", path.trim_end_matches('/'));
+        Ok(FILES.with(|f| f.borrow().keys().any(|p| p.starts_with(&prefix))))
+    }
     pub fn list(prefix: &str) -> Vec<(String, u64)> {
         FILES.with(|f| f.borrow().iter().filter(|(p, _)| p.starts_with(prefix)).map(|(p, b)| (p.clone(), b.len() as u64)).collect())
     }
 }
 
 pub use imp::*;
+
+/// A file in a folder listing, with what tells whether it changed: its length and its
+/// modification time (`None` where none is kept: browser storage, some drives).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stamped {
+    pub path: String,
+    pub len: u64,
+    pub modified: Option<std::time::SystemTime>,
+}
 
 /// The folders an agent's commands may read, write and delete in (an MCP server's, see
 /// docs/mcp.md). While a scope is active on this thread ([`scoped`]), every file call here
@@ -307,6 +358,10 @@ pub struct PathScope {
     /// Whether a bridged MCP server without explicit `--allow-path` folders may follow the app's
     /// open design (and inherit its folder) rather than refusing designs outside `roots` (#26031).
     follow_open_design: bool,
+    /// Folders of `roots` or `design_roots` that may be read but not written: a plugin's folder
+    /// granted for reading only ([`PathScope::with_read_only`]). A write is allowed only inside a
+    /// folder of the scope that is not one of these.
+    read_only: Vec<std::path::PathBuf>,
 }
 
 /// A folder named for a [`PathScope`] that could not be used, and why (#16662).
@@ -493,9 +548,14 @@ impl PathScope {
     /// its PathScope/Vec headers once with size_of, without revealing paths.
     pub fn retained_heap_bytes(&self) -> Result<u64> {
         let fail = || Error::new(ErrorKind::InvalidData, "path scope byte overflow");
-        let slots = self.roots.capacity().checked_add(self.design_roots.capacity()).ok_or_else(fail)?;
+        let slots = self
+            .roots
+            .capacity()
+            .checked_add(self.design_roots.capacity())
+            .and_then(|n| n.checked_add(self.read_only.capacity()))
+            .ok_or_else(fail)?;
         let mut bytes = slots.checked_mul(std::mem::size_of::<std::path::PathBuf>()).ok_or_else(fail)?;
-        for path in self.roots.iter().chain(&self.design_roots) {
+        for path in self.roots.iter().chain(&self.design_roots).chain(&self.read_only) {
             bytes = bytes.checked_add(path.capacity()).ok_or_else(fail)?;
         }
         let rejected = self.rejected.capacity().checked_mul(std::mem::size_of::<RejectedRoot>()).ok_or_else(fail)?;
@@ -558,6 +618,25 @@ impl PathScope {
         self
     }
 
+    /// The same scope, with `folders` (resolved now) readable but never written: a file in one of
+    /// them may be read, while a write, a new folder or a removal there is refused unless another,
+    /// writable folder of the scope holds the path. For a plugin's folders granted for reading only.
+    pub fn with_read_only(mut self, folders: impl IntoIterator<Item = std::path::PathBuf>) -> PathScope {
+        for folder in folders {
+            if let Some(c) = canonical(&folder)
+                && !self.read_only.contains(&c)
+            {
+                self.read_only.push(c);
+            }
+        }
+        self
+    }
+
+    /// The folders of the scope that may be read but not written.
+    pub fn read_only(&self) -> &[std::path::PathBuf] {
+        &self.read_only
+    }
+
     /// Whether a bridged server using this scope may follow whichever design is open in the app
     /// (true only when the caller passed no explicit `--allow-path` folders, #26031).
     pub fn with_follow_open_design(mut self, allow: bool) -> PathScope {
@@ -590,6 +669,10 @@ impl PathScope {
             let roots = if explicit { &mut out.roots } else { &mut out.design_roots };
             if !roots.contains(root) {
                 roots.push(root.clone());
+            }
+            // Writable only where both scopes may write.
+            if !(self.writes_reach(root) && other.writes_reach(root)) && !out.read_only.contains(root) {
+                out.read_only.push(root.clone());
             }
         }
         out
@@ -649,18 +732,54 @@ impl PathScope {
         &self.design_roots
     }
 
-    /// Whether `path` lies inside one of the folders, after following symlinks and `..`.
+    /// Whether `path` lies inside one of the folders, after following symlinks and `..`, to read.
     pub fn check(&self, path: &str) -> Result<()> {
-        self.check_path(path, false)
+        self.check_path(path, false, false)
     }
 
-    /// Check a destination whose parent directories may not exist yet, without creating them.
-    /// Existing ancestors still resolve through symlinks; missing components must be normal names.
+    /// [`PathScope::check`] for writing to, replacing or removing the existing `path`: it must also
+    /// lie in a folder the scope may write ([`PathScope::with_read_only`]).
+    pub fn check_write(&self, path: &str) -> Result<()> {
+        self.check_path(path, false, true)
+    }
+
+    /// Check a destination to write whose parent directories may not exist yet, without creating
+    /// them. Existing ancestors still resolve through symlinks; missing components must be normal
+    /// names. A folder of the scope that is read-only ([`PathScope::with_read_only`]) refuses it.
     pub fn check_new(&self, path: &str) -> Result<()> {
-        self.check_path(path, true)
+        self.check_path(path, true, true)
     }
 
-    fn check_path(&self, path: &str, new: bool) -> Result<()> {
+    /// [`PathScope::check_new`] for a path that is only resolved or read, never written: a
+    /// read-only folder of the scope counts.
+    pub fn check_new_read(&self, path: &str) -> Result<()> {
+        self.check_path(path, true, false)
+    }
+
+    /// Refuse a write to `path` only when it lies in a read-only folder of the scope and no
+    /// writable one: whatever else the scope would say is left to the caller's own checks. For
+    /// writers that also serve the app's own folders, which a scope does not name.
+    pub fn check_not_read_only(&self, path: &str) -> Result<()> {
+        if self.read_only.is_empty() {
+            return Ok(());
+        }
+        match resolve_new(std::path::Path::new(path)) {
+            Ok(resolved) if self.contains(&resolved) && !self.writes_reach(&resolved) => Err(self.read_only_refusal(path, &resolved)),
+            _ => Ok(()),
+        }
+    }
+
+    /// The refusal of a write inside a read-only folder: it names the folder that needs write access.
+    fn read_only_refusal(&self, path: &str, resolved: &std::path::Path) -> Error {
+        let folder = self.read_only.iter().filter(|r| resolved.starts_with(r)).max_by_key(|r| r.components().count());
+        let folder = folder.map_or_else(|| path.to_string(), |f| f.display().to_string());
+        Error::new(
+            ErrorKind::PermissionDenied,
+            format!("{path}: the folder {folder} is granted for reading only; writing here needs write access to {folder}"),
+        )
+    }
+
+    fn check_path(&self, path: &str, new: bool, write: bool) -> Result<()> {
         let refused = || {
             let roots: Vec<String> = self.roots.iter().chain(&self.design_roots).map(|r| r.display().to_string()).collect();
             // A rejected folder is named by its supplied spelling and by its absolute one, so
@@ -711,7 +830,25 @@ impl PathScope {
         if cfg!(windows) && !local_drive_path(&resolved) {
             return Err(windows("only paths on a local drive"));
         }
-        if self.contains(&resolved) { Ok(()) } else { Err(refused()) }
+        if !self.contains(&resolved) {
+            return Err(refused());
+        }
+        if write && !self.writes_reach(&resolved) {
+            return Err(self.read_only_refusal(path, &resolved));
+        }
+        Ok(())
+    }
+
+    /// Whether the resolved path `p` lies inside a folder of the scope that may be written: one
+    /// that is not read-only, on the same terms as [`PathScope::contains`].
+    fn writes_reach(&self, p: &std::path::Path) -> bool {
+        if self.read_only.is_empty() {
+            return self.contains(p);
+        }
+        let visible = |rel: &std::path::Path| !rel.components().any(|c| hidden(c.as_os_str()));
+        let writable = |r: &&std::path::PathBuf| !self.read_only.contains(r);
+        self.roots.iter().filter(writable).any(|r| p.strip_prefix(r).is_ok_and(|rel| !self.roots_skip_hidden || visible(rel)))
+            || self.design_roots.iter().filter(writable).any(|r| p.strip_prefix(r).is_ok_and(visible))
     }
 
     /// Whether the resolved path `p` lies inside one of the folders.
@@ -811,7 +948,7 @@ pub fn windows_refusal(path: &str) -> Option<&'static str> {
 }
 
 /// Whether a file or folder name is one Windows keeps for a device (`NUL`, `com1.txt`, `Con .x`).
-fn device_name(name: &str) -> bool {
+pub(crate) fn device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("").trim_end_matches([' ', '.']).to_uppercase();
     let numbered =
         |p: &str| stem.strip_prefix(p).is_some_and(|n| matches!(n, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"));
@@ -822,6 +959,15 @@ fn device_name(name: &str) -> bool {
 /// instead of refusing the whole path.
 pub fn is_windows_device_name(name: &str) -> bool {
     device_name(name)
+}
+
+/// A file name as a disk that ignores case and Unicode form compares it (Windows, and macOS by
+/// default): lower case, then NFC. `Étagère.sc`, `étagère.sc` and the same name with its accents
+/// as separate marks are one file there, so callers that must not write one file twice, or must
+/// not replace a neighbour that differs only so, compare by this key on every system.
+pub fn name_key(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization as _;
+    name.to_lowercase().nfc().collect()
 }
 
 /// Where a path would lead other than to a file on this computer, judged from its text by Windows
@@ -975,6 +1121,15 @@ pub fn check_design_path(path: &str, design: Option<&str>) -> Result<()> {
     check(path)
 }
 
+/// [`check_design_path`] for a file or folder about to be made: judged from its text the same
+/// way, then the agent's scope as a new destination ([`check_new`]), whose folders need not exist.
+pub fn check_new_design_path(path: &str, design: Option<&str>) -> Result<()> {
+    if let Some(why) = design_path_refusal(path, design) {
+        return Err(design_path_error(path, &why));
+    }
+    check_new(path)
+}
+
 /// [`read`] of a path a design names ([`check_design_path`] first).
 pub fn read_design_path(path: &str, design: Option<&str>, max: usize) -> Result<Vec<u8>> {
     check_design_path(path, design)?;
@@ -999,7 +1154,7 @@ pub fn design_path_stat(path: &str, design: Option<&str>) -> Option<Result<FileS
     design_path_refusal(path, design).is_none().then(|| stat(path))
 }
 
-/// A font read may also use Windows' installed-font folders. This grant applies
+/// A font read may also use the installed-font folders. This grant applies
 /// only to font reads, never to general file access or writes.
 fn check_font_path(path: &str, dirs: Vec<std::path::PathBuf>) -> Result<()> {
     if let Some(why) = design_path_refusal(path, None) {
@@ -1015,25 +1170,17 @@ fn check_font_path(path: &str, dirs: Vec<std::path::PathBuf>) -> Result<()> {
     }
 }
 
-fn windows_font_dirs() -> Vec<std::path::PathBuf> {
-    #[cfg(windows)]
-    {
-        let env = |key: &str| std::env::var_os(key).map(std::path::PathBuf::from);
-        let mut dirs = vec![env("WINDIR").or_else(|| env("SystemRoot")).unwrap_or_else(|| r"C:\Windows".into()).join("Fonts")];
-        if let Some(local) = env("LOCALAPPDATA") {
-            dirs.push(local.join("Microsoft").join("Windows").join("Fonts"));
-        }
-        dirs
-    }
-    #[cfg(not(windows))]
-    Vec::new()
+/// The folders installed fonts are looked up in (#29975): the system's, the user's and the
+/// ones `SOLIDCRAFT_FONT_DIRS` names. Single files in that list are not granted.
+fn installed_font_dirs() -> Vec<std::path::PathBuf> {
+    solidcraft_doc::sketch::font_folders().into_iter().filter(|d| d.is_dir()).collect()
 }
 
 /// The checks the layers below ask before reading a file a design names (sketch text's font
 /// files), and how the worker threads an evaluation starts keep this thread's scope and the
 /// servers allowed for its action. Done once; every session and agent scope does it.
 pub fn install_checks() {
-    solidcraft_doc::sketch::set_font_file_check(|p| check_font_path(&p.to_string_lossy(), windows_font_dirs()).map_err(|e| e.to_string()));
+    solidcraft_doc::sketch::set_font_file_check(|p| check_font_path(&p.to_string_lossy(), installed_font_dirs()).map_err(|e| e.to_string()));
     solidcraft_doc::worker_scope::set_carrier(|| {
         let scope = current_scope();
         let hosts = current_allowed_hosts();
@@ -1054,8 +1201,15 @@ fn touched() {
 }
 
 /// Whether a file or folder name looks like a short (8.3) name: a `~` and a digit (`PROGRA~1`).
-fn short_name(name: &str) -> bool {
+pub(crate) fn short_name(name: &str) -> bool {
     name.as_bytes().windows(2).any(|w| w[0] == b'~' && w[1].is_ascii_digit())
+}
+
+/// Whether `c` is a format character (Unicode category Cf: the bidirectional controls, zero-width
+/// joiners, the byte order mark): it shows nothing, so a name holding one can read as another.
+pub(crate) fn invisible(c: char) -> bool {
+    use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
+    c.general_category() == GeneralCategory::Format
 }
 
 /// `path` spelled with long names, for the folders SolidCraft derives from the environment
@@ -1259,11 +1413,39 @@ pub fn read_in_library(path: &str, libraries: &[std::path::PathBuf], extensions:
 }
 
 /// Authorize a destination before creating its missing parents. This grants no additional roots.
+/// A read-only folder of the scope refuses it ([`PathScope::check_new`]).
 pub fn check_new(path: &str) -> Result<()> {
     if cfg!(target_arch = "wasm32") {
         return Ok(());
     }
     SCOPE.with(|s| s.borrow().as_ref().map_or(Ok(()), |scope| scope.check_new(path)))
+}
+
+/// [`check_new`] for a path that is only resolved or read, never written ([`PathScope::check_new_read`]).
+pub fn check_new_read(path: &str) -> Result<()> {
+    if cfg!(target_arch = "wasm32") {
+        return Ok(());
+    }
+    SCOPE.with(|s| s.borrow().as_ref().map_or(Ok(()), |scope| scope.check_new_read(path)))
+}
+
+/// [`check`] for writing to, replacing or removing an existing path: a read-only folder of the
+/// scope refuses it ([`PathScope::check_write`]).
+pub fn check_write(path: &str) -> Result<()> {
+    if cfg!(target_arch = "wasm32") {
+        return Ok(());
+    }
+    SCOPE.with(|s| s.borrow().as_ref().map_or(Ok(()), |scope| scope.check_write(path)))
+}
+
+/// Refuse a write to `path` when the active scope may read it but not write it
+/// ([`PathScope::check_not_read_only`]); any other path is left to the caller's checks. The
+/// atomic writers ask this, so no writer can put a file in a folder granted for reading only.
+pub fn check_not_read_only(path: &str) -> Result<()> {
+    if cfg!(target_arch = "wasm32") {
+        return Ok(());
+    }
+    SCOPE.with(|s| s.borrow().as_ref().map_or(Ok(()), |scope| scope.check_not_read_only(path)))
 }
 
 /// The start of a path that names a file in one of a plugin's granted folders by the grant's
@@ -2109,7 +2291,7 @@ mod tests {
 
     #[test]
     fn installed_font_folders_grant_only_contained_font_reads() {
-        let root = std::env::temp_dir().join(format!("solidcraft-font-scope-{}", std::process::id()));
+        let root = super::temp_dir().join(format!("solidcraft-font-scope-{}", std::process::id()));
         let fonts = root.join("Fonts");
         std::fs::create_dir_all(&fonts).unwrap();
         let font = fonts.join("Bold.ttf");
@@ -2131,6 +2313,40 @@ mod tests {
             }
         });
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An agent reads the fonts of the font folders, on every system (#29975). The folder is
+    /// named in a process of its own, so no other test sees the variable.
+    #[test]
+    fn an_agent_reads_a_font_from_a_font_folder() {
+        const CHILD: &str = "SOLIDCRAFT_TEST_FONT_FOLDER";
+        if let Some(folder) = std::env::var_os(CHILD) {
+            let font = std::path::Path::new(&folder).join("Copy.ttf");
+            super::install_checks();
+            super::scoped(Some(super::PathScope::new([])), || {
+                let read = solidcraft_doc::sketch::font_data(Some(&font.to_string_lossy()));
+                assert!(read.is_ok(), "{font:?}: {:?}", read.err());
+                assert!(super::check(&font.to_string_lossy()).is_err());
+                // By family name, as a sketch text asks for it: a family only that folder has.
+                let named = solidcraft_doc::sketch::font_data(Some("SolidCraft Drawing Symbols"));
+                let symbols = std::path::Path::new(&folder).join("Symbols.ttf");
+                assert_eq!(named.ok().and_then(|data| data.path().map(std::path::Path::to_path_buf)), Some(symbols));
+            });
+            return;
+        }
+        let root = super::temp_dir().join(format!("solidcraft-agent-font-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Copy.ttf"), include_bytes!("../../sketch/assets/fonts/liberation-sans/LiberationSans-Regular.ttf")).unwrap();
+        std::fs::write(root.join("Symbols.ttf"), include_bytes!("../../sketch/assets/fonts/drawing-symbols/SolidCraftDrawingSymbols.ttf")).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("an_agent_reads_a_font_from_a_font_folder")
+            .env("SOLIDCRAFT_FONT_DIRS", &root)
+            .env(CHILD, &root)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&child.stderr));
     }
 
     /// The font file a design's sketch text names follows the same rule.
@@ -2203,11 +2419,30 @@ mod tests {
         let expected = ((roots.capacity() + design_roots.capacity()) * std::mem::size_of::<std::path::PathBuf>()
             + roots[0].capacity()
             + design_roots[0].capacity()) as u64;
-        let scope = super::PathScope { roots, design_roots, rejected: Vec::new(), roots_skip_hidden: false, follow_open_design: false };
+        let scope = super::PathScope {
+            roots,
+            design_roots,
+            rejected: Vec::new(),
+            roots_skip_hidden: false,
+            follow_open_design: false,
+            read_only: Vec::new(),
+        };
         let before = scope.clone();
         assert_eq!(scope.retained_heap_bytes().unwrap(), expected);
         assert_eq!(scope, before);
         assert_eq!(super::PathScope::default().retained_heap_bytes().unwrap(), 0);
+    }
+
+    /// A file removed between a folder's listing and the read of its details is left out of the
+    /// listing; it doesn't make the whole folder fail as missing.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_file_removed_since_its_folder_was_listed_is_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = super::imp::still_there(std::fs::symlink_metadata(dir.path().join("gone.json")));
+        assert!(gone.is_ok_and(|meta| meta.is_none()));
+        let held: std::io::Result<()> = Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "held"));
+        assert!(super::imp::still_there(held).is_err(), "any other failure is the listing's");
     }
 
     /// A design saved on a secondary local Windows drive counts as an implicit design folder when
@@ -2263,5 +2498,58 @@ mod tests {
         assert!(err.contains("temporary folder"), "{err}");
         assert_eq!(super::design_folder_refusal_resolved(Path::new(r"\\?\D:\Scratch\Temp\project"), home_p, temp, Some(b'C')), None);
         assert_eq!(super::design_folder_refusal_resolved(Path::new(r"\\?\D:\Projects\CAD"), home_p, temp, Some(b'C')), None);
+    }
+
+    /// A folder granted for reading only (a plugin's) is read, but nothing in it is written,
+    /// replaced, removed or made, by any file call here, unless a writable folder of the scope
+    /// holds the path. Writable folders of the same scope are written as before.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn read_only_folders_are_read_but_never_written() {
+        let root = std::env::temp_dir().join(format!("solidcraft-vfs-read-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (ro, rw, nested) = (root.join("ro"), root.join("rw"), root.join("ro/inner"));
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&rw).unwrap();
+        std::fs::write(ro.join("source.step"), b"keep").unwrap();
+        let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let scope = super::PathScope::new([ro.clone(), rw.clone(), nested.clone()]).without_hidden().with_read_only([ro.clone()]);
+        let read_only = |r: super::Result<()>| matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && e.to_string().contains("needs write access to"));
+        super::scoped(Some(scope.clone()), || {
+            assert_eq!(super::read(&text(&ro.join("source.step")), 16).unwrap(), b"keep", "a read-only folder is read");
+            assert!(super::check_new_read(&text(&ro.join("missing/x.sc"))).is_ok(), "a path there is resolved");
+            assert!(read_only(super::write(&text(&ro.join("source.step")), b"lost")), "an existing file is not replaced");
+            assert!(read_only(super::write(&text(&ro.join("new.sc")), b"x")), "a new file is not made");
+            assert!(read_only(super::remove(&text(&ro.join("source.step")))), "a file is not removed");
+            assert!(read_only(super::create_dir_all(&text(&ro.join("made")))));
+            assert!(read_only(super::create_new_dir_all(&text(&ro.join("made/deeper")))));
+            assert!(read_only(super::check_new(&text(&ro.join("split/part.sc")))), "a destination there is refused");
+            assert!(read_only(super::check_write(&text(&ro.join("source.step")))));
+            assert!(read_only(super::check_not_read_only(&text(&ro.join("part.sc")))));
+            // Writable folders, one of them inside the read-only one, are written as before.
+            super::write(&text(&rw.join("out.sc")), b"ok").unwrap();
+            super::write(&text(&nested.join("out.sc")), b"ok").unwrap();
+            super::create_new_dir_all(&text(&rw.join("made"))).unwrap();
+            assert!(
+                super::check_not_read_only(&text(&std::env::temp_dir().join("app-own.tmp"))).is_ok(),
+                "a folder the scope does not name is left to the caller"
+            );
+        });
+        assert_eq!(std::fs::read(ro.join("source.step")).unwrap(), b"keep");
+        assert!(!ro.join("new.sc").exists() && !ro.join("made").exists() && !ro.join("split").exists());
+        assert!(rw.join("out.sc").is_file() && nested.join("out.sc").is_file());
+        // Narrowed by a caller's scope either way, a folder stays read-only.
+        let caller = super::PathScope::new([root.clone()]);
+        for narrowed in [scope.intersect(&caller), caller.intersect(&scope)] {
+            assert!(narrowed.check(&text(&ro.join("source.step"))).is_ok());
+            assert!(read_only(narrowed.check_new(&text(&ro.join("x.sc")))), "{narrowed:?}");
+            assert!(narrowed.check_new(&text(&rw.join("x.sc"))).is_ok() && narrowed.check_new(&text(&nested.join("x.sc"))).is_ok());
+        }
+        let caller_read_only = super::PathScope::new([root.clone()]).with_read_only([root.clone()]);
+        assert!(
+            read_only(super::PathScope::new([rw.clone()]).intersect(&caller_read_only).check_new(&text(&rw.join("x.sc")))),
+            "the caller's read-only folder holds"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

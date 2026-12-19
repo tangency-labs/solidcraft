@@ -174,7 +174,7 @@ fn a_cut_stroke_keeps_each_retained_run_together() {
     let cut = stroke(&hole, 0.01).unwrap();
     assert_eq!(cut.runs.len(), 1);
     assert!(cut.ends_at_start);
-    assert!(cut.outline.is_empty(), "a whole circle has no ends to meet a break line: {cut:?}");
+    assert!(cut.cut_points.is_empty(), "nothing of a whole circle on a retained end is removed: {cut:?}");
     // A cubic across the band is cut as chords: one run each side, ending on the break lines.
     let curve = [Seg2::Cubic { p0: at(0.0, 0.0), p1: at(70.0, 30.0), p2: at(130.0, -30.0), p3: at(200.0, 0.0) }];
     let cut = stroke(&curve, 0.01).unwrap();
@@ -190,10 +190,124 @@ fn a_cut_stroke_keeps_each_retained_run_together() {
     let square = stroke(&path, 0.01).unwrap();
     assert_eq!(square.runs.len(), 2, "{square:?}");
     assert!(!square.ends_at_start);
-    // The marks: each line crosses the curve's outline once and a straight edge once.
-    let mut outline = cut.outline;
-    outline.extend(line(&frame, &map, at(0.0, -40.0), at(200.0, -40.0)).unwrap());
-    assert_eq!(end_markers(&frame, &map, &outline).unwrap().len(), 2);
+    // The marks: each line crosses the curve's outline once and a straight edge once, where each
+    // had a part removed.
+    let edge = stroke(&[Seg2::Line { a: at(0.0, -40.0), b: at(200.0, -40.0) }], 0.01).unwrap();
+    assert_eq!(cut.cut_points.len(), 2, "{cut:?}");
+    let outline: Vec<_> = cut.outline.iter().chain(&edge.outline).copied().collect();
+    let cuts: Vec<_> = cut.cut_points.iter().chain(&edge.cut_points).copied().collect();
+    let markers = cut_end_markers(&frame, &map, &outline, &cuts).unwrap();
+    assert_eq!(markers.len(), 2);
+    near(markers[0][0], paper_point(&frame, &map, at(60.0, -40.0)).unwrap().unwrap());
+}
+
+/// The break marks of `paths`, each cut as a stroke: from their outlines and cut points.
+fn marks_of(frame: &ViewFrame, map: &BreakMap, paths: &[Vec<Seg2>]) -> Result<Vec<[Vec2; 2]>> {
+    let mut left = MAX_CUT_WORK;
+    let (mut outline, mut cuts) = (Vec::new(), Vec::new());
+    for path in paths {
+        let cut = stroke(frame, map, path, 0.01, &mut left)?;
+        outline.extend(cut.outline);
+        cuts.extend(cut.cut_points);
+    }
+    cut_end_markers(frame, map, &outline, &cuts)
+}
+
+/// #30740 and #30806 reviews: the break marks count a point of a cut line only where a removed
+/// part of an edge met it. A rail 200 x 20 cut at 60..140 keeps its two marks across y=0..20 with
+/// edges that touch x=60 without crossing it, and with ones that end where the outline crosses it.
+#[test]
+fn only_a_removed_part_makes_a_crossing_for_the_break_marks() {
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+    let (frame, map) = (frame(), map());
+    let at = |x: f64, y: f64| frame.paper_map().apply(Vec2::new(x, y));
+    let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: at(a.0, a.1), b: at(b.0, b.1) };
+    let arc = |x: f64, y: f64, radius: f64, start: f64, sweep: f64| frame.seg_to_paper(&Seg2::Arc { center: Vec2::new(x, y), radius, start, sweep });
+    let rail = || vec![vec![line((0.0, 0.0), (200.0, 0.0))], vec![line((0.0, 20.0), (200.0, 20.0))]];
+    let expect_rail = |marks: Vec<[Vec2; 2]>, case: &str| {
+        assert_eq!(marks.len(), 2, "{case}: {marks:?}");
+        for (mark, x) in marks.iter().zip([60.0, 140.0]) {
+            near(mark[0], paper_point(&frame, &map, at(x, 0.0)).unwrap().unwrap());
+            near(mark[1], paper_point(&frame, &map, at(x, 20.0)).unwrap().unwrap());
+        }
+    };
+    let with = |extra: Vec<Vec<Seg2>>| rail().into_iter().chain(extra).collect::<Vec<_>>();
+    expect_rail(marks_of(&frame, &map, &rail()).unwrap(), "the rail alone");
+    // A slot's round end (centre x=55, radius 5) reaching x=60 at its middle: one half circle, or
+    // two quarters meeting on the line.
+    expect_rail(marks_of(&frame, &map, &with(vec![vec![arc(55.0, 10.0, 5.0, -FRAC_PI_2, PI)]])).unwrap(), "a half circle");
+    let quarters = vec![vec![arc(55.0, 10.0, 5.0, -FRAC_PI_2, FRAC_PI_2)], vec![arc(55.0, 10.0, 5.0, 0.0, FRAC_PI_2)]];
+    expect_rail(marks_of(&frame, &map, &with(quarters)).unwrap(), "two quarter circles");
+    // A V whose tip touches x=60, a ledge lying along it from y=6 to y=8, and one rail edge drawn
+    // twice.
+    let v = vec![line((50.0, 3.0), (60.0, 4.0)), line((60.0, 4.0), (50.0, 5.0))];
+    expect_rail(marks_of(&frame, &map, &with(vec![v])).unwrap(), "a V");
+    let ledge = vec![line((50.0, 6.0), (60.0, 6.0)), line((60.0, 6.0), (60.0, 8.0)), line((60.0, 8.0), (50.0, 8.0))];
+    expect_rail(marks_of(&frame, &map, &with(vec![ledge])).unwrap(), "a ledge along the line");
+    expect_rail(marks_of(&frame, &map, &with(vec![vec![line((0.0, 20.0), (200.0, 20.0))]])).unwrap(), "an edge twice");
+    // A chamfer edge ending where the top edge crosses x=60, and the top edge split there into
+    // two edges (the cut picked at a vertex): the crossing stays.
+    let chamfer = vec![line((40.0, 10.0), (60.0, 20.0))];
+    expect_rail(marks_of(&frame, &map, &with(vec![chamfer])).unwrap(), "a chamfer");
+    let split = vec![vec![line((0.0, 0.0), (200.0, 0.0))], vec![line((0.0, 20.0), (60.0, 20.0))], vec![line((60.0, 20.0), (200.0, 20.0))]];
+    expect_rail(marks_of(&frame, &map, &split).unwrap(), "an edge split on the line");
+    // Second codex-sol pass: an edge ending 5e-8 mm beside a crossing is that crossing, and the
+    // bottom edge drawn with a step of under 1e-9 mm across x=60 still crosses it.
+    expect_rail(marks_of(&frame, &map, &with(vec![vec![line((50.0, 5e-8), (60.0, 5e-8))]])).unwrap(), "an end beside a crossing");
+    let across = vec![
+        vec![line((0.0, 0.0), (60.0 - 5e-10, 0.0)), line((60.0 - 5e-10, 0.0), (60.0 + 4.5e-10, 0.0)), line((60.0 + 4.5e-10, 0.0), (200.0, 0.0))],
+        vec![line((0.0, 20.0), (200.0, 20.0))],
+    ];
+    expect_rail(marks_of(&frame, &map, &across).unwrap(), "a tiny step across the line");
+    // A whole circle starting on the line (centre x=60, y=10, radius 10, from the top): its right
+    // half is removed, and both its crossings of x=60 are cut points, its start among them.
+    let mut left = MAX_CUT_WORK;
+    let circle = stroke(&frame, &map, &[arc(60.0, 10.0, 10.0, FRAC_PI_2, TAU)], 0.01, &mut left).unwrap();
+    for y in [0.0, 20.0] {
+        let point = paper_point(&frame, &map, at(60.0, y)).unwrap().unwrap();
+        assert!(circle.cut_points.iter().any(|&cut| (cut - point).length() < 1e-9), "{y}: {circle:?}");
+    }
+    // Nothing removed, nothing cut: an edge that never reaches a band.
+    assert!(stroke(&frame, &map, &[line((0.0, 30.0), (50.0, 30.0))], 0.01, &mut left).unwrap().cut_points.is_empty());
+}
+
+/// #30740 and #30806 reviews: a straight step or curve sample too short for the map to give it a
+/// direction is moved with its side, not refused or dropped, so the stroke keeps its own ends and
+/// stays one run, and every step takes cutting work.
+#[test]
+fn too_short_steps_move_with_their_side() {
+    let (frame, map) = (frame(), map());
+    let at = |x: f64, y: f64| frame.paper_map().apply(Vec2::new(x, y));
+    let mut left = MAX_CUT_WORK;
+    // A cubic whose first sample is 3.75e-11 mm from its start, then a 5e-10 mm line.
+    let o = at(10.0, 10.0);
+    let tiny = [
+        Seg2::Cubic { p0: o, p1: o + Vec2::new(0.0, 1e-10), p2: o + Vec2::new(-1.0 / 256.0, 0.0), p3: o + Vec2::new(3.0 / 256.0, 0.0) },
+        Seg2::Line { a: o + Vec2::new(3.0 / 256.0, 0.0), b: o + Vec2::new(3.0 / 256.0 + 5e-10, 0.0) },
+    ];
+    let cut = stroke(&frame, &map, &tiny, 0.01, &mut left).unwrap();
+    assert_eq!(cut.runs.len(), 1, "{cut:?}");
+    let run = &cut.runs[0];
+    assert!((run.first().unwrap().start() - o).length() < 1e-12, "{cut:?}");
+    assert!((run.last().unwrap().end() - (o + Vec2::new(3.0 / 256.0 + 5e-10, 0.0))).length() < 1e-12, "{cut:?}");
+    // Short steps at the start, between two long ones and at the end, then on past the band: one
+    // run each side, the first from the stroke's own start, the last to its own end moved 75 mm.
+    let xs = [0.0, 1e-9, 10.0, 10.0 + 1.5e-9, 20.0, 20.0 - 0.5e-9, 200.0, 200.0 + 1e-9];
+    let path: Vec<Seg2> = xs.windows(2).map(|pair| Seg2::Line { a: at(pair[0], 5.0), b: at(pair[1], 5.0) }).collect();
+    let cut = stroke(&frame, &map, &path, 0.01, &mut left).unwrap();
+    assert_eq!(cut.runs.len(), 2, "{cut:?}");
+    let start = cut.runs[0].first().unwrap().start();
+    let end = cut.runs[1].last().unwrap().end();
+    assert!((start - at(0.0, 5.0)).length() < 1e-12, "{start:?}");
+    assert!((end - (at(200.0 + 1e-9, 5.0) - Vec2::new(75.0, 0.0))).length() < 1e-12, "{end:?}");
+    // Each of the seven steps and each of the eight pieces kept (the long step leaves one each
+    // side) took work.
+    let before = left;
+    stroke(&frame, &map, &path, 0.01, &mut left).unwrap();
+    assert_eq!(before - left, 15);
+    // A step that is not finite is refused, not dropped.
+    let bad = [Seg2::Line { a: at(0.0, 5.0), b: Vec2::new(f64::NAN, 0.0) }];
+    assert!(stroke(&frame, &map, &bad, 0.01, &mut left).is_err());
 }
 
 /// A view's breaks work through a bounded number of segments and pieces, so a hostile view of

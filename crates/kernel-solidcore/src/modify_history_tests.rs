@@ -882,34 +882,49 @@ mod smlib {
         sb.tagged(0).unwrap().shell(&[], 1e-3, -t).err().unwrap_or_else(|| panic!("a closed shell of {t} builds"))
     }
 
-    /// #18284: a 100 × 100 × 50 block with two r 10 bosses on top, 18 apart, shelled closed by
-    /// 2. The bosses' insets, of radius 8, are 16 across, so they miss each other where the
-    /// bosses' sides cross: the reflex edge there has no offset, and the kernel refuses a body
-    /// that is not a manifold solid. The hint says that (a wall of 0.5, whose insets of
-    /// 9.5 still cross, builds), never that a face curves too tightly.
+    /// #18284: a 100 × 100 × 50 block with two r 10 bosses on top, 18 apart, shelled closed.
+    /// The bosses' insets, of radius 10 - t on the same axes, miss each other from
+    /// t = (10 + 10 - 18) / 2 = 1 (at 1 itself they touch along a line): the reflex edge where
+    /// the bosses' sides cross has no offset, and the kernel refuses the wall as parting the
+    /// bosses' insets, saying it must be thinner than 1. At 1 and 2 the hint says that and names
+    /// a thinner wall that builds (0.5, whose insets of 9.5 still cross); at 4 and 5, where
+    /// neither thinner wall it tries (half and a quarter) builds, the kernel's own words say
+    /// it. Never a largest wall of 1, which is refused, nor a face that curves too tightly, nor
+    /// a result that is not a solid.
     #[test]
-    fn a_closed_shell_of_crossing_bosses_says_it_does_not_close_into_a_solid() {
+    fn a_closed_shell_of_crossing_bosses_says_how_thin_the_wall_must_be() {
         let block = box_solid(Vec3::new(-50.0, -50.0, 0.0), Vec3::new(50.0, 50.0, 50.0)).unwrap();
         let boss = |y: f64| cylinder(Vec3::new(20.0, y, 50.0), Vec3::Z, 10.0, 20.0).unwrap();
         let b = boolean(&block, &boss(-9.0), BoolOp::Union).unwrap().unwrap();
         let b = boolean(&b, &boss(9.0), BoolOp::Union).unwrap().unwrap();
         let refusal = closed_shell_refusal(&b, 2.0);
-        let not_manifold = |r: &solidcore_ops::Error| {
+        let parted = |r: &solidcore_ops::Error| {
             matches!(
                 r,
-                solidcore_ops::Error::OffsetRefused {
-                    why: solidcore_ops::OffsetRefusal::Unsound { what: solidcore_ops::Unsoundness::NotManifoldSolid },
-                    ..
-                }
+                solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::BossInsetsPart { below, .. }, .. } if (*below - 1.0).abs() < 1e-9
             )
         };
         assert!(
-            matches!(&refusal, solidcraft_smlib::Error::RefusedWithDiagnostic { refusal, .. } | solidcraft_smlib::Error::Refused(refusal) if not_manifold(refusal)),
+            matches!(&refusal, solidcraft_smlib::Error::RefusedWithDiagnostic { refusal, .. } | solidcraft_smlib::Error::Refused(refusal) if parted(refusal)),
             "{refusal:?}"
         );
-        let e = offset_backend::shell(&b, &[], 2.0).unwrap_err().to_string();
-        assert!(e.contains("shell: a wall of 2 mm does not fit: the walls offset from this body do not close into a solid; a wall of"), "{e}");
-        assert!(!e.contains("curves"), "{e}");
+        for t in [1.0, 2.0] {
+            let e = offset_backend::shell(&b, &[], t).unwrap_err().to_string();
+            let wall = crate::blend::trimmed_mm(t);
+            assert!(
+                e.contains(&format!(
+                    "shell: a wall of {wall} mm does not fit: the wall parts the insets of two bosses whose sides cross, so the walls do not \
+                     meet where the sides do; a wall there must be thinner than 1 mm; a wall of 0.5 mm builds"
+                )),
+                "{t}: {e}"
+            );
+        }
+        for t in [4.0, 5.0] {
+            let e = offset_backend::shell(&b, &[], t).unwrap_err().to_string();
+            assert!(e.ends_with("a wall must be thinner than 1"), "{t}: {e}");
+            assert!(!e.contains("largest wall that fits"), "{t}: {e}");
+            assert!(!e.contains("curves") && !e.contains("not a manifold solid") && !e.contains("do not close into a solid"), "{t}: {e}");
+        }
     }
 
     /// #18239's S0711 in small: a 30 long prism whose section is a 20 wide base rising in
@@ -1158,5 +1173,22 @@ mod smlib {
         let expected = 93_539_969_999_994.0 / 5.0 + 1_500_015_000_003.0 / 10.0 * std::f64::consts::PI;
         let measured = volume(&final_body);
         assert!((measured - expected).abs() / expected < 1e-10, "measured={measured} expected={expected}");
+    }
+
+    /// Faces given by number to a body SMLib numbers apart: each wanted face must be met by
+    /// exactly one SMLib face's inside point. Met once, it's that SMLib face; not met, or met by
+    /// two (a point that fell on a neighbour), the draft is refused rather than guessed.
+    #[test]
+    fn numbered_faces_match_one_smlib_face_each_or_are_refused() {
+        use crate::offset_backend::one_each;
+        // SMLib faces 0..4 lie on body faces 2, 0, 3, (none), 1
+        let on = [Some(2), Some(0), Some(3), None, Some(1)];
+        assert_eq!(one_each("draft", &on, &[0, 3, 1]).unwrap(), vec![1, 2, 4]);
+        assert!(one_each("draft", &on, &[4]).is_err(), "no SMLib face lies on face 4");
+        // a second SMLib face whose point fell on face 3 makes face 3 ambiguous
+        let twice = [Some(2), Some(0), Some(3), Some(3), Some(1)];
+        let e = one_each("draft", &twice, &[3]).unwrap_err().to_string();
+        assert!(e.contains("more than one"), "{e}");
+        assert_eq!(one_each("draft", &twice, &[0, 2]).unwrap(), vec![1, 0]);
     }
 }

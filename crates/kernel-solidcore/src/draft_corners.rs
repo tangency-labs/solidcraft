@@ -10,57 +10,14 @@
 //! corner turns into the offset the offset curves overlap and every rule trims them where they
 //! cross.
 use cad_geom::det::DetMath;
-use serde::{Deserialize, Serialize};
 use solidcore_record::{Region2, Seg2, Vec2};
 use solidcraft_geom::prelude::*;
 
 use crate::Result;
 
+pub use solidcraft_kernel_api::op_values::{CornerFill, CornerOption, CornerRefusal, CornerReport};
+
 pub use solidcraft_kernel_api::DraftCorner;
-
-/// Why a rule cannot close a corner.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CornerRefusal {
-    /// The continued curves do not meet (two parallel lines, two circles that part).
-    Apart,
-    /// A curve of the profile is neither a line nor an arc: its wall has no exact continuation.
-    NotExact,
-    /// A wall at the corner closes before the far end (its arc shrinks to its centre).
-    WallCloses,
-}
-
-/// What one rule gives at a corner, at the far end of the extrusion.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CornerFill {
-    /// How far the offset curve before the corner and the one after it run on past their ends
-    /// to close it (negative: trimmed back where they overlap). For [`DraftCorner::Round`] the
-    /// arc's length is split between the two.
-    pub extension: [f64; 2],
-    /// Whether the corner cuts inside the exact offset of the corner itself (its far point is
-    /// nearer the profile's corner than the offset distance): the notch preserving curvature
-    /// makes where a curve bends back toward the solid.
-    pub inward: bool,
-}
-
-/// What one rule gives at a corner, or why it cannot close it.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CornerOption {
-    pub rule: DraftCorner,
-    pub fill: std::result::Result<CornerFill, CornerRefusal>,
-}
-
-/// One sharp corner of a profile and what each rule gives there.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CornerReport {
-    /// The corner on the profile, in the sketch's coordinates.
-    pub at: Vec2,
-    /// Whether the offset opens a gap there (the rules differ) or the offset curves overlap
-    /// (every rule trims them where they cross).
-    pub gap: bool,
-    /// [`DraftCorner::ALL`] in order.
-    pub options: [CornerOption; 3],
-}
 
 /// An offset curve at the far end as its rule continues it: a line or a circle, or neither.
 #[derive(Clone, Copy, Debug)]
