@@ -6104,6 +6104,25 @@ fn timeline_rename_renames_the_feature_in_the_errors_that_name_it() {
     check(&s, "Nub");
 }
 
+/// Two sketches clash in any letter case when one is made, so a rename refuses the same: it
+/// names the sketch that has the name, and a sketch may still change the case of its own name.
+#[test]
+fn timeline_rename_refuses_a_sketch_name_another_sketch_has_in_another_letter_case() {
+    let mut s = Session::default();
+    for name in ["Profile A", "Profile B"] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let names = |s: &Session| s.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+    for typed in ["profile a", "PROFILE A", " profile a "] {
+        let error = s.execute("timeline.rename", &json!({"feature": "Profile B", "name": typed})).unwrap_err().to_string();
+        assert!(error.contains("another feature is called `Profile A`"), "{typed:?}: {error}");
+        assert_eq!(names(&s), ["Profile A", "Profile B"], "{typed:?}");
+    }
+    run(&mut s, "timeline.rename", json!({"feature": "Profile A", "name": "PROFILE A"}));
+    assert_eq!(names(&s), ["PROFILE A", "Profile B"]);
+}
+
 /// An open sketch renamed while its extrude is suppressed keeps the new name in the states cached
 /// for the features after it, so an error built from them names it.
 #[test]
