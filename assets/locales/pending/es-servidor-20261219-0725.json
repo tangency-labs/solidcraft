@@ -5,7 +5,7 @@
     "forms.pull.all_faces": "Todas las caras del cuerpo",
     "forms.pull.all_points": "Todos los puntos del Form",
     "forms.pull.clear_faces": "Todas las caras",
-    "forms.pull.clearance": "Mantener la distancia entre puntos",
+    "forms.pull.clearance": "Mantener el desfase también entre los puntos",
     "forms.pull.controls": "Acercar puntos de control",
     "forms.pull.direction": "Dirección",
     "forms.pull.faces_picked": "{count} caras elegidas",
