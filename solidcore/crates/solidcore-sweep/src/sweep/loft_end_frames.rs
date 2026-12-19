@@ -20,7 +20,7 @@ use crate::math::Vec3;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, MODEL_TOL, NOW};
 use crate::nurbs::srf_basic::Surface;
-use crate::sweep::skin_ends::{span_swept, AngleFrame, SkinEnd};
+use crate::sweep::skin_ends::{span_swept, AngleFrame, SkinEnd, SkinStarts};
 use crate::{Result, SolidError};
 
 const OP_FRAMES: &str = "sweep::skin_ends::loft_end_frames";
@@ -132,7 +132,7 @@ pub fn loft_end_frames(
         degree,
         cap_ends,
         [SkinEnd::Free; 2],
-        true,
+        SkinStarts::MATCHED,
     )?;
     let kernel: &Kernel = k;
     // The side faces' domains, and the skin's range across the sections.
