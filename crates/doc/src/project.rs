@@ -1179,8 +1179,21 @@ fn resolve_uncached(
         }
         LinkSource::OnSurface { sketch, curve, body, at, direction } => {
             let ss = st.sketch(*sketch).ok_or_else(|| lost(&format!("sketch {sketch}")))?;
-            let ci = ss.sketch.curve_index(curve).ok_or_else(|| lost(&format!("sketch curve {curve}")))?;
-            let pts: Vec<Vec3> = ss.sketch.polyline(ci).iter().map(|p| ss.plane.to_world(*p)).collect();
+            // The curve: a curve of the sketch's plane, or a 3D curve of the sketch (its exact
+            // pieces in space), each as path spans, with its points for a mesh's face.
+            let (path, pts, in_space) = if let Some(ci) = ss.sketch.curve_index(curve) {
+                let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
+                let path: Vec<crate::kernel::PathSeg> = segs.iter().map(|s| crate::kernel::PathSeg::of_sketch(&ss.plane, s)).collect();
+                (path, ss.sketch.polyline(ci).iter().map(|p| ss.plane.to_world(*p)).collect::<Vec<Vec3>>(), false)
+            } else if let Some(wire) = ss.sketch.wire_index(curve).and_then(|wi| ss.sketch.wires.get(wi)) {
+                let mut path = Vec::new();
+                for piece in wire_exact_curves(wire)? {
+                    path.extend(crate::kernel::curve_path(&piece.curve, piece.interval)?);
+                }
+                (path, wire.pts.clone(), true)
+            } else {
+                return Err(lost(&format!("sketch curve {curve}")));
+            };
             let (bi, mesh) = body_mesh(st, body, *at)?;
             let (f, q, d) = nearest_face(&mesh, *at).ok_or_else(|| lost("the face"))?;
             let size = mesh.bounds().diagonal().max(1e-9);
@@ -1189,21 +1202,37 @@ fn resolve_uncached(
             }
             let name = st.bodies.get(bi).map(|b| b.name.clone()).unwrap_or_else(|| body.clone());
             source = LinkSource::OnSurface { sketch: *sketch, curve: curve.clone(), body: name, at: q, direction: *direction };
-            // Along the normal of the sketch holding the link, or of the curve's own sketch.
+            // Along the normal of the sketch holding the link, or of the curve's own sketch; or
+            // none, square to the face.
             let along = match direction {
-                SurfaceDirection::Sketch => plane.normal(),
-                SurfaceDirection::Curve => ss.plane.normal(),
+                SurfaceDirection::Sketch => Some(plane.normal()),
+                SurfaceDirection::Curve => Some(ss.plane.normal()),
+                SurfaceDirection::FaceNormal => None,
             };
-            match st.bodies.get(bi).filter(|b| !b.body.is_mesh()) {
-                // A solid's face: SMLib's projection of the sketch curve itself.
-                Some(target) => {
-                    let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
-                    (wires, exact) = projected_wires(target, f, q, ss, &segs, along, size)?;
+            let target = st.bodies.get(bi).filter(|b| !b.body.is_mesh());
+            if target.is_some() && path.is_empty() {
+                return Err(DocError::Invalid(format!(
+                    "3D curve {curve} has no exact curve to project (a point, or a curve known only by its points)"
+                )));
+            }
+            match (target, along) {
+                // A solid's face: SMLib's projection of the curve itself.
+                (Some(target), Some(along)) => {
+                    (wires, exact) = projected_wires(target, f, q, &path, (!in_space).then_some(&ss.plane), along, size)?;
+                }
+                // Square to a solid's face: SMLib's drop of the curve onto its surface.
+                (Some(target), None) => {
+                    (wires, exact) = dropped_wires(target, f, q, &path, size)?;
                 }
                 // A mesh body has only its triangles: the curve projected onto them.
-                None => {
+                (None, Some(along)) => {
                     wires = crate::project3d::onto_face(&mesh, f, &pts, along);
                     exact = vec![Vec::new(); wires.len()];
+                }
+                (None, None) => {
+                    return Err(DocError::Invalid(
+                        "projecting along the face's normal needs a face of a solid or a surface; a mesh body has no exact surface".into(),
+                    ));
                 }
             }
             Vec::new()
@@ -1531,20 +1560,83 @@ fn projected_wires(
     target: &crate::ModelBody,
     face: u32,
     at: Vec3,
-    ss: &crate::eval::SolvedSketch,
-    segs: &[Seg2],
+    path: &[crate::kernel::PathSeg],
+    plane: Option<&Plane>,
     normal: Vec3,
     size: f64,
 ) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
-    let from = segs.first().map(|s| ss.plane.to_world(s.start())).unwrap_or(at);
+    let from = path.first().map(crate::kernel::PathSeg::start).unwrap_or(at);
     let toward = if (at - from).dot(normal) < 0.0 { normal * -1.0 } else { normal };
-    let curves = crate::kernel::project_onto_face(&target.body, at, &ss.plane, segs, toward)?;
+    let curves = crate::kernel::project_path_onto_face(&target.body, at, path, toward)?;
+    // The plane the projecting lines start from: the sketch's, or for a 3D curve, the plane
+    // through its start square to the projection.
+    let source = match plane {
+        Some(p) => *p,
+        None => Plane::from_normal(from, toward).ok_or_else(|| DocError::Invalid("the projection has no direction".into()))?,
+    };
     // Each curve without the joints it runs through smoothly: the same curve on fewer control
     // points (the projection gives its rational pieces in Bézier form), the moves within rounding
     // of the body's size, as an intersection curve's pieces are.
     let tolerance = 1e-9 * size.max(1.0);
     let curves = curves.into_iter().map(|(c, interval)| (crate::project3d::without_smooth_joints(&c, tolerance), interval)).collect();
-    joined_wires(first_hits(target, face, curves, toward, &ss.plane)?, size * 1e-6)
+    joined_wires(first_hits(target, face, curves, toward, &source)?, size * 1e-6)
+}
+
+/// The curve `path` dropped onto face `face` of `target` (the face at `at`) along the face's own
+/// normal: each point to its foot on the face's surface (SMLib's surface drop), joined into
+/// wires as a projection's are. A point has one foot on the face, so there is no near or far
+/// side to keep. The drop runs over the face's whole surface, its trims aside, so a piece that
+/// lands outside the face (in a hole of it, or past its edge) is left out, as a projection's
+/// pieces that miss the face are ([`on_face`]); none left is refused.
+fn dropped_wires(
+    target: &crate::ModelBody,
+    face: u32,
+    at: Vec3,
+    path: &[crate::kernel::PathSeg],
+    size: f64,
+) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
+    let curves = crate::kernel::drop_path_onto_face(&target.body, at, path)?;
+    let curves = on_face(target, face, curves, size)?;
+    if curves.is_empty() {
+        return Err(DocError::Invalid("no curve on the face: the curve drops onto the face's surface only outside the face".into()));
+    }
+    let tolerance = 1e-9 * size.max(1.0);
+    let curves = curves.into_iter().map(|(c, interval)| (crate::project3d::without_smooth_joints(&c, tolerance), interval)).collect();
+    joined_wires(curves, size * 1e-6)
+}
+
+/// Of the curves dropped onto the surface of face `face` of `target`, the ones on the face
+/// itself: each piece whose ends and middle lie on the face, decided exactly on its surface and
+/// trims (the kernel's `point_lies_on_face`), within a few millionths of the body's
+/// size `size`. A piece in a hole or past the face's edge is left out. A piece with its middle
+/// on the face and an end off it crosses the face's edge, which the drop does not cut at; it is
+/// refused rather than kept running off the face.
+fn on_face(
+    target: &crate::ModelBody,
+    face: u32,
+    curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>,
+    size: f64,
+) -> Result<Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>> {
+    let tolerance = 4e-6 * size;
+    let lies_on = |p: Vec3| -> Result<bool> {
+        Ok(target.body.point_lies_on_face(face as usize, p, tolerance).map_err(|e| DocError::Invalid(format!("dropped curve: {e}")))?.is_some())
+    };
+    let mut kept = Vec::with_capacity(curves.len());
+    for (curve, interval) in curves {
+        let eval = solidcraft_kernel::record_eval().curve(&curve).map_err(|e| DocError::Invalid(format!("dropped curve: {e}")))?;
+        let point = |t: f64| eval.point(t).ok_or_else(|| DocError::Invalid("dropped curve: a point it does not give".into()));
+        if !lies_on(point(0.5 * (interval[0] + interval[1]))?)? {
+            continue;
+        }
+        if !(lies_on(point(interval[0])?)? && lies_on(point(interval[1])?)?) {
+            return Err(DocError::Invalid(
+                "the curve dropped along the face's normal runs off the face's edge; project it along a direction, or pick a face it lies over"
+                    .into(),
+            ));
+        }
+        kept.push((curve, interval));
+    }
+    Ok(kept)
 }
 
 /// Of the curves a parallel projection along `toward` made on a face of `target`, the ones the

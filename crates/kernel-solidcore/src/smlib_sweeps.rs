@@ -79,10 +79,10 @@ pub(crate) struct Draft {
 }
 
 pub(crate) use imp::{
-    body_from_record, curve, curve_tolerance, cylinder, extrude, extrude_drafted_with_holes, extrusion_sources, face_section, loft, loft_centerline,
-    loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails,
-    nearest_on_chain, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial, sheet_curves,
-    skin_sections, sphere, sweep, sweep_controlled, torus,
+    body_from_record, curve, curve_tolerance, cylinder, drop_path_onto_face, extrude, extrude_drafted_with_holes, extrusion_sources, face_section,
+    loft, loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_to_point, loft_to_point_tangent,
+    loft_to_point_with_rails, nearest_on_chain, path_curve, project_onto_face, project_path_onto_face, rail_curves, railed_skin, revolve, screw,
+    screw_holds_axis, screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
 };
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
@@ -410,11 +410,40 @@ mod imp {
         direction: Vec3,
     ) -> Result<Vec<(solidcore_record::brep::Curve, [f64; 2])>> {
         let c = segs.iter().map(|s| curve(plane, s)).collect::<Result<Vec<_>>>()?;
+        project_curves_onto_face(body, face_at, &c, direction)
+    }
+
+    /// The path spans `path` (sketch pieces or curves in space) projected along `direction`
+    /// onto the face of `body` at `face_at`, as [`project_onto_face`].
+    pub(crate) fn project_path_onto_face(
+        body: &Body,
+        face_at: Vec3,
+        path: &[crate::PathSeg],
+        direction: Vec3,
+    ) -> Result<Vec<(solidcore_record::brep::Curve, [f64; 2])>> {
+        let c = path.iter().map(path_curve).collect::<Result<Vec<_>>>()?;
+        project_curves_onto_face(body, face_at, &c, direction)
+    }
+
+    fn project_curves_onto_face(body: &Body, face_at: Vec3, c: &[Curve], direction: Vec3) -> Result<Vec<(solidcore_record::brep::Curve, [f64; 2])>> {
         let out = body
             .smlib()?
-            .project_curves(p(face_at), pick_reach(body), &c, p(direction), curve_tolerance(body))
+            .project_curves(p(face_at), pick_reach(body), c, p(direction), curve_tolerance(body))
             .map_err(|e| curves_error("curve projection", e))?;
         record_curves(out, "curve projection")
+    }
+
+    /// The path spans `path` dropped onto the face of `body` at `face_at` square to its surface:
+    /// SMLib's surface drop (each point to its foot on the surface, over the face's parameter
+    /// box), each curve within a millionth of the body's size, as record curves on their
+    /// intervals.
+    pub(crate) fn drop_path_onto_face(body: &Body, face_at: Vec3, path: &[crate::PathSeg]) -> Result<Vec<(solidcore_record::brep::Curve, [f64; 2])>> {
+        let c = path.iter().map(path_curve).collect::<Result<Vec<_>>>()?;
+        let out = body
+            .smlib()?
+            .drop_curves(p(face_at), pick_reach(body), &c, curve_tolerance(body))
+            .map_err(|e| curves_error("curve drop along the face's normal", e))?;
+        record_curves(out, "curve drop along the face's normal")
     }
 
     /// The face of `body` at `face_at` cut by the plane through `plane_point` square to `normal`,

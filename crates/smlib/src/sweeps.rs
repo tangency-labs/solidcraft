@@ -213,6 +213,15 @@ impl Brep {
         core::sweep::project_curves(self.core(), face_point, pick_tolerance, curves, direction, tolerance)
     }
 
+    /// The `curves` dropped onto the face nearest `face_point` (within `pick_tolerance`;
+    /// [`Error::NoMatch`] or [`Error::Ambiguous`] otherwise) square to its surface: each point of
+    /// a curve goes to its foot on the surface, over the face's parameter box (the face's own
+    /// trims do not cut it), each curve within `tolerance`, as the NURBS SMLib made with its
+    /// interval. None landing is [`Error::Empty`].
+    pub fn drop_curves(&self, face_point: [f64; 3], pick_tolerance: f64, curves: &[Curve], tolerance: f64) -> Result<Vec<(Curve, [f64; 2])>> {
+        core::sweep::drop_curves(self.core(), face_point, pick_tolerance, curves, tolerance)
+    }
+
     /// The section of the face nearest `face_point` by the plane through `plane_point` square to
     /// `plane_normal`, as the NURBS SMLib made with their intervals. None is [`Error::Empty`].
     pub fn face_section(

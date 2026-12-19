@@ -2833,7 +2833,7 @@ fn project_to_surface_along_the_curves_sketch() {
     let error = s.execute("sketch.project_to_surface", &json!({"curves": curves, "face": [0, 20, 20]})).unwrap_err().to_string();
     assert!(error.contains("no curve on the face"), "{error}");
     let error = s.execute("sketch.project_to_surface", &json!({"curves": curves, "face": [0, 20, 20], "direction": "up"})).unwrap_err().to_string();
-    assert!(error.contains("`direction` must be sketch or curve"), "{error}");
+    assert!(error.contains("`direction` must be sketch, curve or face_normal"), "{error}");
 
     let r = run(&mut s, "sketch.project_to_surface", json!({"curves": curves, "face": [0, 20, 20], "direction": "curve"}));
     let links = r["links"].as_array().unwrap();
@@ -2934,6 +2934,112 @@ fn project_to_surface_from_inside_the_body_lands_on_the_picked_side() {
     assert_eq!(sk.wires.len(), 1, "{r}");
     for p in &sk.wires[0].pts {
         assert!((p.x.det_hypot(p.y) - 20.0).abs() < tol && p.y >= 391f64.sqrt() - tol, "{p:?}");
+    }
+}
+
+/// #34067: Project to Surface along the face's own normal. A circle of radius 5 at z = 15 over
+/// a sphere of radius 10 about the origin: each point goes to its foot on the sphere, along the
+/// line to the centre, so the circle lands at radius 10 · 5/√250 = 3.1623 and height
+/// 10 · 15/√250 = 9.4868, where along the sketch's normal it lands at radius 5 and height
+/// √75 = 8.660. A 3D sketch spline over the sphere is taken as a source too: dropped square
+/// onto the sphere, every point of it lies on the sphere, on the side the spline is.
+#[test]
+fn project_to_surface_along_the_face_normal_and_from_a_3d_curve() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 10, "body_name": "Sp"}));
+    let circle = run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 15, "name": "C"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": "c1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let rail = run(&mut s, "sketch.create3d", json!({"name": "Rail"}))["sketch"].as_u64().unwrap();
+    let spline = run(&mut s, "sketch.spline3d", json!({"points": [[-6, -2, 12], [0, 1, 14], [6, 3, 12]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create3d", json!({"name": "P"}));
+    // The sphere's curves are made to a millionth of its size (its box's diagonal, 34.6 mm); a
+    // few times that.
+    let tol = 4.0 * 35.0 * 1e-6;
+    let wire_points = |s: &Session, link: &str| -> Vec<cad_values::Vec3> {
+        let st = s.model.state();
+        let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+        sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w)).flat_map(|w| w.pts.clone()).collect()
+    };
+
+    let r = run(
+        &mut s,
+        "sketch.project_to_surface",
+        json!({"curves": [{"sketch": circle, "curve": "c1"}], "face": [0, 0, 10], "body": "Sp", "direction": "face_normal"}),
+    );
+    let link = r["links"][0]["link"].as_str().unwrap().to_string();
+    let pts = wire_points(&s, &link);
+    assert!(pts.len() > 8, "{r}");
+    let (radius, height) = (50.0 / 250f64.sqrt(), 150.0 / 250f64.sqrt());
+    for p in &pts {
+        assert!(
+            (p.x.det_hypot(p.y) - radius).abs() < tol && (p.z - height).abs() < tol,
+            "{p:?}: not on the circle of radius {radius} at z = {height}"
+        );
+    }
+
+    let r = run(
+        &mut s,
+        "sketch.project_to_surface",
+        json!({"curves": [{"sketch": rail, "curve": spline}], "face": [0, 0, 10], "body": "Sp", "direction": "face_normal"}),
+    );
+    let link = r["links"][0]["link"].as_str().unwrap().to_string();
+    let pts = wire_points(&s, &link);
+    assert!(pts.len() > 8, "{r}");
+    for p in &pts {
+        assert!((p.len() - 10.0).abs() < tol && p.z > 5.0, "{p:?}: not on the sphere's top");
+    }
+    // The ends are the feet of the spline's ends: (±6, -2|3, 12) scaled onto the sphere.
+    let (a, b) = (pts[0], pts[pts.len() - 1]);
+    let foot = |q: cad_values::Vec3| q * (10.0 / q.len());
+    let (fa, fb) = (foot(cad_values::Vec3::new(-6.0, -2.0, 12.0)), foot(cad_values::Vec3::new(6.0, 3.0, 12.0)));
+    assert!((a.dist(fa) < 1e-3 && b.dist(fb) < 1e-3) || (a.dist(fb) < 1e-3 && b.dist(fa) < 1e-3), "{a:?} {b:?}");
+
+    // Along a direction, a 3D curve is taken too: straight down onto the sphere's top.
+    let r = run(&mut s, "sketch.project_to_surface", json!({"curves": [{"sketch": rail, "curve": spline}], "face": [0, 0, 10], "body": "Sp"}));
+    let link = r["links"][0]["link"].as_str().unwrap().to_string();
+    for p in wire_points(&s, &link) {
+        assert!((p.len() - 10.0).abs() < tol && p.z > 5.0, "{p:?}");
+    }
+}
+
+/// Project to Surface along the face's normal keeps to the face itself, not its whole surface:
+/// on a 40 x 40 x 10 plate with a hole of diameter 10 in its top at (20, 20), a circle of radius 3
+/// at z = 15 over the hole drops onto the top's plane inside the hole, off the face, and is
+/// refused; a circle of radius 8 about the same centre drops onto the top around the hole, at
+/// z = 10, and is kept.
+#[test]
+fn project_to_surface_along_the_face_normal_keeps_to_the_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 10, "depth": 5}));
+    let source = run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 15, "name": "Over"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 20], "radius": 3, "id": "inside"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 20], "radius": 8, "id": "around"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create3d", json!({"name": "P"}));
+    let error = s
+        .execute(
+            "sketch.project_to_surface",
+            &json!({"curves": [{"sketch": source, "curve": "inside"}], "face": [5, 5, 10], "body": "Plate", "direction": "face_normal"}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no curve on the face"), "{error}");
+
+    let r = run(
+        &mut s,
+        "sketch.project_to_surface",
+        json!({"curves": [{"sketch": source, "curve": "around"}], "face": [5, 5, 10], "body": "Plate", "direction": "face_normal"}),
+    );
+    let link = r["links"][0]["link"].as_str().unwrap().to_string();
+    let st = s.model.state();
+    let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+    let pts: Vec<cad_values::Vec3> = sk.link_wires(&link).iter().filter_map(|w| sk.wires.get(*w)).flat_map(|w| w.pts.clone()).collect();
+    assert!(pts.len() > 8, "{r}");
+    for p in &pts {
+        assert!((p.z - 10.0).abs() < 1e-6 && ((p.x - 20.0).det_hypot(p.y - 20.0) - 8.0).abs() < 1e-4, "{p:?}");
     }
 }
 

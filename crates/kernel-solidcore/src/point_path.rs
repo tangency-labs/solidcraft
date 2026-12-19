@@ -180,6 +180,25 @@ pub fn project_onto_face(
     crate::smlib_sweeps::project_onto_face(body, face_at, plane, segs, direction)
 }
 
+/// The path spans `path` (pieces of sketch curves, or curves in space such as a 3D sketch's)
+/// projected along `direction` onto the face of `body` at `face_at`, as [`project_onto_face`].
+pub fn project_path_onto_face(body: &Body, face_at: Vec3, path: &[PathSeg], direction: Vec3) -> Result<Vec<(brep::Curve, [f64; 2])>> {
+    if !(face_at.is_finite() && direction.is_finite() && direction.len() > 1e-12) || path.is_empty() || path.len() > 4096 {
+        return Err(KernelError::Invalid("curve projection: a point, a direction and 1…4096 curves".into()));
+    }
+    crate::smlib_sweeps::project_path_onto_face(body, face_at, path, direction)
+}
+
+/// The path spans `path` dropped onto the face of `body` at `face_at` along the face's own
+/// normal: each point goes to its foot on the face's surface (its nearest point there), as the
+/// record curves SMLib's surface drop makes, each on its interval.
+pub fn drop_path_onto_face(body: &Body, face_at: Vec3, path: &[PathSeg]) -> Result<Vec<(brep::Curve, [f64; 2])>> {
+    if !face_at.is_finite() || path.is_empty() || path.len() > 4096 {
+        return Err(KernelError::Invalid("curve drop along the face's normal: a point and 1…4096 curves".into()));
+    }
+    crate::smlib_sweeps::drop_path_onto_face(body, face_at, path)
+}
+
 /// The face `face` of `body` through `at` cut along `along` by the plane through `at` that holds
 /// the face's normal there (its exact normal from the record) and `along`: SMLib's section curves
 /// on that face, as record curves on their intervals.
