@@ -331,6 +331,274 @@ fn is_cylinder(b: &Brep, f: FaceId) -> Result<bool> {
     Ok(matches!(support, Some(AnalyticSupport::Cylinder { .. })))
 }
 
+/// A face lying on a cylinder with its axis origin, unit axis, radius, and outward normal sense
+/// (`+1.0` for a solid boss whose inset shrinks the radius, `-1.0` for a hole/cavity whose inset
+/// grows it).
+#[derive(Clone, Copy)]
+pub(super) struct CylinderSupport {
+    pub(super) origin: Point3,
+    pub(super) axis: Vec3,
+    pub(super) radius: f64,
+    pub(super) outward: f64,
+}
+
+pub(super) fn cylinder_support(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<CylinderSupport>> {
+    let Some(surface) = face2::surface(b, f)? else {
+        return Ok(None);
+    };
+    let Some(AnalyticSupport::Cylinder { placement, radius }) = AnalyticSupport::of(surface) else {
+        return Ok(None);
+    };
+    let tolerance = b.tolerance();
+    if !radius.is_finite() || radius <= tolerance {
+        return Ok(None);
+    }
+    let Ok(axis) = placement.z_axis().unitize() else {
+        return Ok(None);
+    };
+    let origin = placement.origin();
+    let Some(fu) = face2::outer_faceuse(b, f)? else {
+        return Ok(None);
+    };
+    let uv = b.face(f)?.uv_domain.evaluate(0.5, 0.5);
+    let at = surface.evaluate_point(k, uv)?;
+    let from = at - origin;
+    let radial = from - axis * from.dot(axis);
+    let r = radial.length();
+    if !r.is_finite() || r <= tolerance || (r - radius).abs() > tolerance {
+        return Ok(None);
+    }
+    let normal = match surface.evaluate_normal(k, uv, Side::Left, Side::Left) {
+        Ok(n) => n,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let sense = if b.faceuse(fu)?.orientation == OrientType::Same {
+        1.0
+    } else {
+        -1.0
+    };
+    let out = normal.dot(radial) / r * sense;
+    if !out.is_finite() || out.abs() <= 0.5 {
+        return Ok(None);
+    }
+    Ok(Some(CylinderSupport {
+        origin,
+        axis,
+        radius,
+        outward: out.signum(),
+    }))
+}
+
+/// Project a straight rail edge parallel to `axis` onto the 2D section `(u_axis, v_axis)`
+/// centred at `origin`, returning `None` if the edge is not a line parallel to `axis`.
+fn prismatic_rail_point(
+    b: &Brep,
+    e: EdgeId,
+    origin: Point3,
+    axis: Vec3,
+    u_axis: Vec3,
+    v_axis: Vec3,
+) -> Result<Option<(f64, f64)>> {
+    let Some([(p0, err0), (p1, err1)]) = line_trim(b, e)? else {
+        return Ok(None);
+    };
+    let tolerance = b.tolerance();
+    let span = p1 - p0;
+    let len = span.length();
+    if !len.is_finite() || len <= tolerance {
+        return Ok(None);
+    }
+    let off = (span - axis * span.dot(axis)).length();
+    if !off.is_finite() || off > tolerance + err0 + err1 {
+        return Ok(None);
+    }
+    let d0 = p0 - origin;
+    let u = d0.dot(u_axis);
+    let v = d0.dot(v_axis);
+    Ok((u.is_finite() && v.is_finite()).then_some((u, v)))
+}
+
+/// Pure 2D section check for a planar strip (`u = u_p`, outward normal `(+1, 0)`) between a
+/// parallel plane (`n1 · (u, v) = c1`) and a parallel cylinder centred at `(0, 0)` of radius
+/// `radius` and outward sense `outward` (`+1` solid, `-1` cavity).
+#[allow(clippy::too_many_arguments)]
+fn prismatic_plane_cylinder_closes(
+    u_p: f64,
+    n1: (f64, f64),
+    c1: f64,
+    radius: f64,
+    outward: f64,
+    q_plane: (f64, f64),
+    q_cyl: (f64, f64),
+    d: f64,
+    parallel: f64,
+    tolerance: f64,
+) -> bool {
+    let strip_sd = |q: (f64, f64), dist: f64| q.0 - (u_p - dist);
+    let plane_sd = |q: (f64, f64), dist: f64| n1.0 * q.0 + n1.1 * q.1 - (c1 - dist);
+    let cyl_sd = |q: (f64, f64), dist: f64| {
+        let r_d = radius - outward * dist;
+        if !r_d.is_finite() || r_d <= tolerance {
+            return None;
+        }
+        let val = outward * (det::hypot(q.0, q.1) - r_d);
+        val.is_finite().then_some(val)
+    };
+    let cyl_normal = |q: (f64, f64)| -> Option<(f64, f64)> {
+        let len = det::hypot(q.0, q.1);
+        if !len.is_finite() || len <= tolerance {
+            return None;
+        }
+        Some((outward * q.0 / len, outward * q.1 / len))
+    };
+
+    // Both rails lie on the strip and their neighbour, strictly inside the opposite neighbour's
+    // material side at d = 0.
+    let Some(cyl_at_q_plane) = cyl_sd(q_plane, 0.0) else {
+        return false;
+    };
+    let Some(cyl_at_q_cyl) = cyl_sd(q_cyl, 0.0) else {
+        return false;
+    };
+    if strip_sd(q_plane, 0.0).abs() > tolerance
+        || plane_sd(q_plane, 0.0).abs() > tolerance
+        || strip_sd(q_cyl, 0.0).abs() > tolerance
+        || cyl_at_q_cyl.abs() > tolerance
+        || cyl_at_q_plane >= -tolerance
+        || plane_sd(q_cyl, 0.0) >= -tolerance
+    {
+        return false;
+    }
+
+    // Both rails are convex and non-tangent to the strip.
+    let step = (q_cyl.0 - q_plane.0, q_cyl.1 - q_plane.1);
+    let Some(n2_q) = cyl_normal(q_cyl) else {
+        return false;
+    };
+    if step.0 * n1.0 + step.1 * n1.1 >= -tolerance
+        || (-step.0) * n2_q.0 + (-step.1) * n2_q.1 >= -tolerance
+        || n1.1.abs() <= parallel
+        || n2_q.1.abs() <= parallel
+    {
+        return false;
+    }
+
+    // At inset d: the cylinder keeps a positive radius, and the strip's inset corner with the
+    // plane neighbour has reached or crossed out of the cylinder's material side.
+    let r_d = radius - outward * d;
+    if !r_d.is_finite() || r_d <= tolerance {
+        return false;
+    }
+    let u_m = u_p - d;
+    let v_m = (c1 - d - n1.0 * u_m) / n1.1;
+    if !u_m.is_finite() || !v_m.is_finite() {
+        return false;
+    }
+    let Some(cyl_at_meet) = cyl_sd((u_m, v_m), d) else {
+        return false;
+    };
+    if cyl_at_meet < -tolerance {
+        return false;
+    }
+
+    // The inset plane and inset cylinder intersect transversely at a ridge point qd on or
+    // inside the strip's inset material side, where the strip's normal lies strictly inside
+    // the convex wedge of the two neighbours' normals.
+    let c_d = c1 - d;
+    let disc = r_d * r_d - c_d * c_d;
+    if !disc.is_finite() || disc <= 0.0 {
+        return false;
+    }
+    let half_chord = disc.sqrt();
+    let strip_n = Vec3::new(1.0, 0.0, 0.0);
+    let n1_v = Vec3::new(n1.0, 0.0, n1.1);
+    for branch in [-1.0_f64, 1.0_f64] {
+        let qd = (
+            c_d * n1.0 + branch * half_chord * (-n1.1),
+            c_d * n1.1 + branch * half_chord * n1.0,
+        );
+        if !qd.0.is_finite() || !qd.1.is_finite() {
+            continue;
+        }
+        if strip_sd(qd, d) > tolerance {
+            continue;
+        }
+        let Some(n2_d) = cyl_normal(qd) else {
+            continue;
+        };
+        if wedge_contains(strip_n, n1_v, Vec3::new(n2_d.0, 0.0, n2_d.1), parallel) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a planar strip between a plane neighbour and a parallel-axis cylinder neighbour
+/// (solidcraft#34938) closes to nothing at inset `d`.
+fn prismatic_curved_strip_closes(
+    k: &Kernel,
+    b: &Brep,
+    strip: Plane,
+    r1: (EdgeId, FaceId),
+    r2: (EdgeId, FaceId),
+    d: f64,
+    parallel: f64,
+) -> Result<bool> {
+    let (e_plane, other_plane, e_cyl, cyl) = match (plane(b, r1.1)?, cylinder_support(k, b, r2.1)?)
+    {
+        (Some(p), Some(c)) => (r1.0, p, r2.0, c),
+        _ => match (plane(b, r2.1)?, cylinder_support(k, b, r1.1)?) {
+            (Some(p), Some(c)) => (r2.0, p, r1.0, c),
+            _ => return Ok(false),
+        },
+    };
+    if strip.normal.dot(cyl.axis).abs() > gamma(64)
+        || other_plane.normal.dot(cyl.axis).abs() > gamma(64)
+    {
+        return Ok(false);
+    }
+    let Ok(u_axis) = (strip.normal - cyl.axis * strip.normal.dot(cyl.axis)).unitize() else {
+        return Ok(false);
+    };
+    let Ok(v_axis) = cyl.axis.cross(u_axis).unitize() else {
+        return Ok(false);
+    };
+    let (Some(q_plane), Some(q_cyl)) = (
+        prismatic_rail_point(b, e_plane, cyl.origin, cyl.axis, u_axis, v_axis)?,
+        prismatic_rail_point(b, e_cyl, cyl.origin, cyl.axis, u_axis, v_axis)?,
+    ) else {
+        return Ok(false);
+    };
+    let u_p = (strip.origin - cyl.origin).dot(u_axis);
+    let n1_raw = (
+        other_plane.normal.dot(u_axis),
+        other_plane.normal.dot(v_axis),
+    );
+    let n1_len = det::hypot(n1_raw.0, n1_raw.1);
+    if !u_p.is_finite() || !n1_len.is_finite() || n1_len <= 0.5 {
+        return Ok(false);
+    }
+    let n1 = (n1_raw.0 / n1_len, n1_raw.1 / n1_len);
+    let o1 = other_plane.origin - cyl.origin;
+    let c1 = n1.0 * o1.dot(u_axis) + n1.1 * o1.dot(v_axis);
+    if !c1.is_finite() {
+        return Ok(false);
+    }
+    Ok(prismatic_plane_cylinder_closes(
+        u_p,
+        n1,
+        c1,
+        cyl.radius,
+        cyl.outward,
+        q_plane,
+        q_cyl,
+        d,
+        parallel,
+        b.tolerance(),
+    ))
+}
+
 /// What an inset makes of a strip ([`rails`]) that is empty between its rails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Eliminated {
@@ -677,6 +945,14 @@ pub(super) fn rails(
             continue;
         }
         let (Some(strip), Some(n1), Some(n2)) = (plane(b, p)?, plane(b, f1)?, plane(b, f2)?) else {
+            if let Some(strip) = plane(b, p)? {
+                if !eu2::is_tangent_sector(k, b, ua, tan_tol_deg, false, true)?
+                    && !eu2::is_tangent_sector(k, b, ub, tan_tol_deg, false, true)?
+                    && prismatic_curved_strip_closes(k, b, strip, (e1, f1), (e2, f2), d, parallel)?
+                {
+                    return Ok(Some(Eliminated::Mated([e1, e2])));
+                }
+            }
             let Some(ridge) = closed_section(k, b, [p, f1, f2], d, tan_tol_deg)? else {
                 continue;
             };
@@ -1719,5 +1995,101 @@ mod tests {
         // At d = 2.0 the ridge is at sqrt(8² - 6²) = sqrt(28) = 5.2915 < 7.599 - 2.0 = 5.599.
         let got = closed_curved_section(strip, s2, s1, q1, q2, 2.0, parallel, tol).unwrap();
         assert!((got - 28.0_f64.sqrt()).abs() < 1e-12, "got={got}");
+    }
+
+    /// SolidCraft #34938: a planar strip on the pad's side (`y = 8.5`, normal `(0, -1, 0)`)
+    /// between the pad's left wall (`x = 8.5`, normal `(-1, 0, 0)`) and a Ø2.5 hole (`r = 1.25`,
+    /// cavity `outward = -1`) centred at `(10, hole_y)`. In the `(u, v)` frame (`u = -(y - hole_y)`,
+    /// `v = x - 10`), the strip closes at `d = (4.5 - sqrt(16.5)) / 2 ≈ 0.218990` for `hole_y = 8.0`
+    /// and `d = (3.5 - sqrt(5.5)) / 2 ≈ 0.577396` for `hole_y = 7.5`.
+    #[test]
+    fn prismatic_plane_cylinder_closes_matches_exact_strip_collapse_thresholds() {
+        use super::prismatic_plane_cylinder_closes;
+
+        let r = 1.25_f64;
+        let parallel = det::sin(0.5_f64.to_radians());
+        let tol = 1e-6;
+        // Pad left wall x = 8.5 => v = -1.5, outward normal n1 = (0, -1), c1 = 1.5.
+        let n1 = (0.0, -1.0);
+        let c1 = 1.5;
+
+        for (hole_y, d_alive, d_closed) in [
+            (8.0_f64, 0.21_f64, &[0.22_f64, 0.5, 1.2][..]),
+            (7.5_f64, 0.57_f64, &[0.58_f64, 0.8, 1.2][..]),
+        ] {
+            let u_p = hole_y - 8.5;
+            let q_plane = (u_p, -1.5);
+            let v_cyl = -(r * r - u_p * u_p).sqrt();
+            let q_cyl = (u_p, v_cyl);
+
+            assert!(
+                !prismatic_plane_cylinder_closes(
+                    u_p, n1, c1, r, -1.0, q_plane, q_cyl, d_alive, parallel, tol
+                ),
+                "hole_y={hole_y} d={d_alive} should stay open"
+            );
+            for &d in d_closed {
+                assert!(
+                    prismatic_plane_cylinder_closes(
+                        u_p, n1, c1, r, -1.0, q_plane, q_cyl, d, parallel, tol
+                    ),
+                    "hole_y={hole_y} d={d} should close"
+                );
+            }
+            // Flipping outward to +1 (boss instead of hole) makes q_plane lie outside material -> rejected.
+            assert!(!prismatic_plane_cylinder_closes(
+                u_p, n1, c1, r, 1.0, q_plane, q_cyl, 1.2, parallel, tol
+            ));
+        }
+
+        // Convex boss cylinder (`outward = +1`, R = 10 at origin) meeting plane `y = 6` at `(8, 6)`,
+        // chamfered by a plane with outward normal `u_axis = (1, 2) / sqrt(5)` at `u_p = 8.5`
+        // (0.444 mm inside the sharp corner at `u = 20 / sqrt(5) ≈ 8.944`). In `(u, v)`:
+        // `n1 = (2, 1) / sqrt(5), c1 = 6.0`, `q_plane = (8.5, 6*sqrt(5) - 17)`,
+        // `q_cyl = (8.5, -sqrt(100 - 8.5^2))`. Still open at `d = 1.0`, closed at `d = 4.0`
+        // (ridge at `u = (sqrt(32) + 4) / sqrt(5) ≈ 4.319 < 8.5 - 4.0 = 4.5`), and rejected once
+        // the boss collapses at `d = 10.0`.
+        let s5 = 5.0_f64.sqrt();
+        let boss_n1 = (2.0 / s5, 1.0 / s5);
+        let boss_c1 = 6.0_f64;
+        let boss_u_p = 8.5_f64;
+        let boss_q_plane = (boss_u_p, 6.0 * s5 - 17.0);
+        let boss_q_cyl = (boss_u_p, -(100.0_f64 - boss_u_p * boss_u_p).sqrt());
+        assert!(!prismatic_plane_cylinder_closes(
+            boss_u_p,
+            boss_n1,
+            boss_c1,
+            10.0,
+            1.0,
+            boss_q_plane,
+            boss_q_cyl,
+            1.0,
+            parallel,
+            tol
+        ));
+        assert!(prismatic_plane_cylinder_closes(
+            boss_u_p,
+            boss_n1,
+            boss_c1,
+            10.0,
+            1.0,
+            boss_q_plane,
+            boss_q_cyl,
+            4.0,
+            parallel,
+            tol
+        ));
+        assert!(!prismatic_plane_cylinder_closes(
+            boss_u_p,
+            boss_n1,
+            boss_c1,
+            10.0,
+            1.0,
+            boss_q_plane,
+            boss_q_cyl,
+            10.0,
+            parallel,
+            tol
+        ));
     }
 }

@@ -1,0 +1,1 @@
+offset: eliminate planar strips between a plane and parallel cylinder and simplify protrusions consumed by a biting cavity cylinder (#34938)
