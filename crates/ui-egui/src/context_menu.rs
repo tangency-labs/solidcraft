@@ -164,7 +164,7 @@ pub enum Target {
     },
     /// A point cloud.
     PointCloud {
-        id: u64,
+        id: solidcraft_engine::doc::ids::ObjectId,
     },
     /// A plane of the Section Analysis in the browser's Analysis folder (its id).
     Section {
@@ -1656,6 +1656,10 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         // a sketch curve, so the sketch can be edited or moved to another plane from here
         // (#22106). Its whole-sketch Extrude and Revolve are left out: the profile's ones
         // replace them.
+        if app.preferences.nav == "solidworks" {
+            v.push(cmd(app, "view.normal_to", "Normal to Selection").with(json!({"camera": app.cam})));
+            v.push(Item::sep());
+        }
         v.push(cmd(app, "solid.extrude", "Extrude"));
         v.push(cmd(app, "solid.revolve", "Revolve"));
         v.extend(sketch_items(app, sketch, true).into_iter().filter(|i| i.id != "ui.extrudeSketch" && i.id != "ui.revolveSketch"));
@@ -1923,6 +1927,11 @@ fn sketch_items(app: &SolveApp, id: u64, in_viewport: bool) -> Vec<Item> {
         act("ui.revolveSketch", "Revolve", "revolve").with(json!({ "sketch": id })).on(has_profiles && !editing),
         Item::sep(),
         rule.one(act("ui.editSketch", "Edit Sketch", "sketch").with(json!({ "sketch": id })).on(!editing)),
+        rule.one(
+            act("ui.editSketchInPlace", tr!(app, "sketch.edit_in_place"), "sketch")
+                .with(json!({ "sketch": id }))
+                .on(app.can_edit_sketch_in_place(id)),
+        ),
         // Near the top, so its list has room beside it in a small window.
         used_by_item(app, id),
         draw,
@@ -5247,6 +5256,30 @@ mod tests {
         assert!(h.app.cam.back().dist(flat.plane_normal.unwrap()) < 2e-6);
         h.app.session.selection = vec![Sel::Face { body: body.name.clone(), index: curved.index, point: curved.centroid }];
         assert!(!items(&h.app, &Target::Viewport).iter().any(|i| i.id == "view.normal_to"));
+    }
+
+    /// A sketch over a face takes the click, so its profile's menu offers what the face's does
+    /// (#33732).
+    #[test]
+    fn solidworks_profile_menu_runs_normal_to_selection() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.look_at_anim = false;
+        h.app.run("sketch.create", json!({"plane":"XZ"})).unwrap();
+        let sketch = h.app.session.active_sketch.unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,20]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.session.selection = vec![Sel::Profile { sketch, index: 0 }];
+        assert!(items(&h.app, &Target::Viewport).iter().all(|i| i.id != "view.normal_to"));
+        h.app.preferences.nav = "solidworks".into();
+        h.settle();
+        open_for(&mut h.app, pos2(800.0, 400.0), Target::Viewport);
+        h.settle();
+        assert!(items(&h.app, &Target::Viewport).iter().any(|i| i.id == "view.normal_to" && i.enabled));
+        h.step(&json!({"click":{"handle":"menu:view.normal_to"}})).unwrap();
+        h.settle();
+        let normal = crate::open_meshing::session_world(&h.app.session).sketch(sketch).unwrap().plane.normal();
+        assert!(h.app.cam.back().dist(normal) < 2e-6, "{:?}", h.app.cam.back());
     }
 
     #[test]

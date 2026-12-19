@@ -1,0 +1,90 @@
+{
+  "en": {
+    "FINISH FORM": "FINISH FORM",
+    "SYMMETRY": "SYMMETRY",
+    "help.form.prototype.commit": "Leaves Form mode and fits the cage as CAD: a closed cage becomes a solid and an open one a surface. Edit the Form feature later to change its shape.",
+    "help.form.prototype.close": "Leaves Form mode without keeping the Form. The design stays as it was before you opened it.",
+    "help.form.prototype.insert_edge": "Adds an edge loop across the cage where you click. Use it to add detail where the shape needs more control.",
+    "help.form.prototype.insert_points": "Adds points on the cage's edges where you click. Use it to place new control points exactly.",
+    "help.form.prototype.weld": "Joins the boundary edges you pick so two open parts of the cage become one. Use it to close a gap between Form pieces.",
+    "help.form.prototype.unweld": "Splits the cage along the edges you pick, leaving open boundaries. Use it to cut a piece free or open a hole.",
+    "help.form.prototype.make_symmetric": "Mirrors one side of the cage onto the other about a plane. Use it to make a shape symmetric after editing one half."
+  },
+  "de": {
+    "FINISH FORM": "FORM FERTIGSTELLEN",
+    "SYMMETRY": "SYMMETRIE",
+    "help.form.prototype.commit": "Verlässt den Formmodus und passt den Käfig als CAD an: Ein geschlossener Käfig wird zum Volumenkörper, ein offener zur Fläche. Bearbeiten Sie das Form-Feature später, um seine Gestalt zu ändern.",
+    "help.form.prototype.close": "Verlässt den Formmodus, ohne die Form zu behalten. Die Konstruktion bleibt, wie sie vor dem Öffnen war.",
+    "help.form.prototype.insert_edge": "Fügt dort, wo Sie klicken, einen Kantenring quer über den Käfig ein. Verwenden Sie es, um Details hinzuzufügen, wo die Form mehr Kontrolle braucht.",
+    "help.form.prototype.insert_points": "Fügt dort, wo Sie klicken, Punkte auf den Kanten des Käfigs ein. Verwenden Sie es, um neue Kontrollpunkte genau zu setzen.",
+    "help.form.prototype.weld": "Verbindet die gewählten Randkanten, sodass zwei offene Teile des Käfigs eins werden. Verwenden Sie es, um eine Lücke zwischen Formteilen zu schließen.",
+    "help.form.prototype.unweld": "Trennt den Käfig entlang der gewählten Kanten und lässt offene Ränder zurück. Verwenden Sie es, um ein Teil abzutrennen oder ein Loch zu öffnen.",
+    "help.form.prototype.make_symmetric": "Spiegelt eine Seite des Käfigs an einer Ebene auf die andere. Verwenden Sie es, um eine Form symmetrisch zu machen, nachdem Sie eine Hälfte bearbeitet haben."
+  },
+  "ko": {
+    "FINISH FORM": "자유형 형상 완료",
+    "SYMMETRY": "대칭",
+    "help.form.prototype.commit": "폼 모드를 종료하고 케이지를 CAD로 맞춥니다. 닫힌 케이지는 솔리드가 되고 열린 케이지는 서피스가 됩니다. 나중에 폼 피처를 편집하여 모양을 바꿀 수 있습니다.",
+    "help.form.prototype.close": "폼을 유지하지 않고 폼 모드를 종료합니다. 디자인은 열기 전 상태 그대로 남습니다.",
+    "help.form.prototype.insert_edge": "클릭한 곳에 케이지를 가로지르는 에지 루프를 추가합니다. 모양에 더 많은 제어가 필요한 곳에 디테일을 더할 때 사용합니다.",
+    "help.form.prototype.insert_points": "클릭한 곳의 케이지 에지에 점을 추가합니다. 새 제어점을 정확히 배치할 때 사용합니다.",
+    "help.form.prototype.weld": "선택한 경계 에지를 이어 케이지의 열린 두 부분을 하나로 만듭니다. 폼 조각 사이의 틈을 닫을 때 사용합니다.",
+    "help.form.prototype.unweld": "선택한 에지를 따라 케이지를 나누어 열린 경계를 남깁니다. 조각을 떼어 내거나 구멍을 열 때 사용합니다.",
+    "help.form.prototype.make_symmetric": "평면을 기준으로 케이지의 한쪽을 다른 쪽에 대칭 복사합니다. 한쪽 절반을 편집한 뒤 모양을 대칭으로 만들 때 사용합니다."
+  },
+  "ar": {
+    "FINISH FORM": "إنهاء الشكل الحر",
+    "SYMMETRY": "التماثل",
+    "help.form.prototype.commit": "يغادر وضع الشكل ويلائم القفص كتصميم CAD: يصبح القفص المغلق جسمًا صلبًا والمفتوح سطحًا. عدّل ميزة الشكل لاحقًا لتغيير هيئته.",
+    "help.form.prototype.close": "يغادر وضع الشكل دون الاحتفاظ بالشكل. يبقى التصميم كما كان قبل فتحه.",
+    "help.form.prototype.insert_edge": "يضيف حلقة حواف عبر القفص حيث تنقر. استخدمه لإضافة تفاصيل حيث يحتاج الشكل إلى تحكم أكبر.",
+    "help.form.prototype.insert_points": "يضيف نقاطًا على حواف القفص حيث تنقر. استخدمه لوضع نقاط تحكم جديدة بدقة.",
+    "help.form.prototype.weld": "يصل حواف الحدود التي تختارها فيصبح جزءان مفتوحان من القفص جزءًا واحدًا. استخدمه لإغلاق فجوة بين قطع الشكل.",
+    "help.form.prototype.unweld": "يفصل القفص على طول الحواف التي تختارها تاركًا حدودًا مفتوحة. استخدمه لفصل قطعة أو فتح ثقب.",
+    "help.form.prototype.make_symmetric": "يعكس جانبًا من القفص على الجانب الآخر حول مستوى. استخدمه لجعل الشكل متماثلًا بعد تعديل نصفه."
+  },
+  "he": {
+    "FINISH FORM": "סיום צורה חופשית",
+    "SYMMETRY": "סימטריה",
+    "help.form.prototype.commit": "יוצא ממצב צורה ומתאים את הכלוב כ-CAD: כלוב סגור הופך לגוף מוצק וכלוב פתוח למשטח. ערוך את תכונת הצורה מאוחר יותר כדי לשנות את מבנה הצורה.",
+    "help.form.prototype.close": "יוצא ממצב צורה בלי לשמור את הצורה. התכנון נשאר כפי שהיה לפני שפתחת אותה.",
+    "help.form.prototype.insert_edge": "מוסיף לולאת קצוות לרוחב הכלוב במקום שבו אתה לוחץ. השתמש בזה כדי להוסיף פרטים במקום שבו הצורה צריכה יותר שליטה.",
+    "help.form.prototype.insert_points": "מוסיף נקודות על קצוות הכלוב במקום שבו אתה לוחץ. השתמש בזה כדי למקם נקודות בקרה חדשות במדויק.",
+    "help.form.prototype.weld": "מחבר את קצוות הגבול שבחרת כך ששני חלקים פתוחים של הכלוב הופכים לאחד. השתמש בזה כדי לסגור רווח בין חלקי צורה.",
+    "help.form.prototype.unweld": "מפצל את הכלוב לאורך הקצוות שבחרת ומשאיר גבולות פתוחים. השתמש בזה כדי לנתק חלק או לפתוח חור.",
+    "help.form.prototype.make_symmetric": "משקף צד אחד של הכלוב אל הצד השני סביב מישור. השתמש בזה כדי להפוך צורה לסימטרית אחרי שערכת חצי אחד."
+  },
+  "ja": {
+    "FINISH FORM": "フォーム編集を終了",
+    "SYMMETRY": "対称",
+    "help.form.prototype.commit": "フォームモードを終了し、ケージを CAD としてフィットします。閉じたケージはソリッドに、開いたケージはサーフェスになります。形状を変えるには後でフォームフィーチャーを編集します。",
+    "help.form.prototype.close": "フォームを残さずにフォームモードを終了します。デザインは開く前の状態のままです。",
+    "help.form.prototype.insert_edge": "クリックした位置にケージを横切るエッジループを追加します。形状により細かい制御が必要な箇所にディテールを加えるときに使います。",
+    "help.form.prototype.insert_points": "クリックした位置のケージのエッジに点を追加します。新しい制御点を正確に置くときに使います。",
+    "help.form.prototype.weld": "選んだ境界エッジをつなぎ、ケージの開いた 2 つの部分を 1 つにします。フォームの部品間の隙間を閉じるときに使います。",
+    "help.form.prototype.unweld": "選んだエッジに沿ってケージを分割し、開いた境界を残します。部品を切り離したり穴を開けたりするときに使います。",
+    "help.form.prototype.make_symmetric": "平面を基準にケージの片側をもう片側にミラーします。片側を編集した後で形状を対称にするときに使います。"
+  },
+  "vi": {
+    "FINISH FORM": "HOÀN TẤT TẠO HÌNH",
+    "SYMMETRY": "ĐỐI XỨNG",
+    "help.form.prototype.commit": "Rời chế độ Hình và khớp lồng thành CAD: lồng kín trở thành khối đặc, lồng hở trở thành bề mặt. Sửa tính năng Hình sau này để thay đổi hình dạng.",
+    "help.form.prototype.close": "Rời chế độ Hình mà không giữ lại Hình. Thiết kế vẫn như trước khi bạn mở nó.",
+    "help.form.prototype.insert_edge": "Thêm một vòng cạnh cắt ngang lồng tại chỗ bạn nhấp. Dùng để thêm chi tiết ở nơi hình dạng cần kiểm soát nhiều hơn.",
+    "help.form.prototype.insert_points": "Thêm điểm trên các cạnh của lồng tại chỗ bạn nhấp. Dùng để đặt chính xác các điểm điều khiển mới.",
+    "help.form.prototype.weld": "Nối các cạnh biên bạn chọn để hai phần hở của lồng thành một. Dùng để khép khe hở giữa các mảnh Hình.",
+    "help.form.prototype.unweld": "Tách lồng dọc theo các cạnh bạn chọn, để lại biên hở. Dùng để tách rời một mảnh hoặc mở một lỗ.",
+    "help.form.prototype.make_symmetric": "Phản chiếu một bên của lồng sang bên kia qua một mặt phẳng. Dùng để làm hình dạng đối xứng sau khi sửa một nửa."
+  },
+  "zh": {
+    "FINISH FORM": "完成造型",
+    "SYMMETRY": "对称",
+    "help.form.prototype.commit": "退出造型模式，并将控制笼拟合为 CAD：封闭的控制笼成为实体，开放的成为曲面。之后可编辑造型特征来改变形状。",
+    "help.form.prototype.close": "退出造型模式且不保留造型。设计保持打开前的样子。",
+    "help.form.prototype.insert_edge": "在单击处添加横跨控制笼的边环。用于在形状需要更多控制的地方添加细节。",
+    "help.form.prototype.insert_points": "在单击处的控制笼边上添加点。用于精确放置新的控制点。",
+    "help.form.prototype.weld": "连接所选的边界边，使控制笼的两个开放部分合为一体。用于闭合造型部件之间的缝隙。",
+    "help.form.prototype.unweld": "沿所选边拆分控制笼，留下开放边界。用于分离部件或打开孔。",
+    "help.form.prototype.make_symmetric": "以平面为基准将控制笼的一侧镜像到另一侧。用于在编辑一半后使形状对称。"
+  }
+}
