@@ -1344,6 +1344,11 @@ fn prove_uv_domain(polygon: &[Point3], domain: &Extent2d) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static REFUSE_AFTER_PIECE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+}
+
 /// Flush with an explicit construction policy, including an unchanged, domain-proved
 /// Hermite polynomial for a surface evaluated from its procedural definition.
 pub(crate) fn flush_curve_with_policy(
@@ -1360,6 +1365,11 @@ pub(crate) fn flush_curve_with_policy(
     let num_knots = knots.len();
     if num_knots == 0 {
         return Ok(());
+    }
+
+    #[cfg(test)]
+    if !curves.is_empty() && REFUSE_AFTER_PIECE.replace(false) {
+        return Err(SolidError::intersect_uv_polygon_not_in_domain(OP_ADD));
     }
 
     // postprocess the curve (not upstream: bounded moves where the surface allows it)

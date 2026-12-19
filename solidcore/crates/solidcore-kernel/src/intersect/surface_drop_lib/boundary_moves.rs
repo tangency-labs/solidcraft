@@ -63,8 +63,10 @@
 //! 6. the polygon's total move is bounded span by span against the polygon as traced; a
 //!    span that moved and whose bound is not proved or does not fit the budget (which is
 //!    negative where the trace accepted a short span over the tolerance; an unmoved span
-//!    needs nothing proved) refuses the whole curve
-//!    (an error: the drop fails, and its callers' recoveries run), and the largest span
+//!    needs nothing proved) refuses the curve. There is one fallback when the
+//!    proposed boundary edit itself loses containment. If all the original spans
+//!    are proved inside, keep them without charging for the rejected edit.
+//!    A contained proposal still has to meet the budget. The largest accepted span
 //!    bound is reported ([`MoveBound::spent`]) for the drop to add to the deviation it
 //!    returns.
 //!
@@ -990,6 +992,8 @@ pub fn fix_boundary_curves_bounded(
         return Ok(upstream_changed);
     }
 
+    let proposal_inside = polygon_inside(Some(k), &upstream, uv_domain)?;
+
     // Reuse the rejected proposal's storage. No partial edits may escape
     // on refusal or cancellation, even when the caller retries in place.
     let output = ctrl_poly;
@@ -1082,6 +1086,11 @@ pub fn fix_boundary_curves_bounded(
 
     // 6. the total move of every span, against the traced polygon
     let Some(spent) = polygon_bound(k, bound, &traced, ctrl_poly, uv_domain, bound.budget)? else {
+        // A proposal can leave the domain on the other axis. Preserve
+        // a certified original only if the bounded repair also failed.
+        if !proposal_inside && polygon_inside(Some(k), &traced, uv_domain)? {
+            return Ok(false);
+        }
         // a measured refusal: the move does not fit what is left of the tolerance
         return Err(refuse(IntersectFailure::MoveNotProved {
             budget: bound.budget,
@@ -1096,7 +1105,7 @@ pub fn fix_boundary_curves_bounded(
 /// ambiguous hulls, with outward rounding. An endpoint outside the proof
 /// interval cannot be improved by further splitting. The budget limits total
 /// work even at a tangency to a domain boundary.
-fn coordinate_inside(points: [f64; 4], lo: f64, hi: f64, mut splits: u32) -> bool {
+fn coordinate_inside(points: [f64; 4], lo: f64, hi: f64) -> bool {
     fn prove([a, b, c, d]: [Ivl; 4], lo: f64, hi: f64, left: &mut u32) -> bool {
         let inside = |x: Ivl| lo <= x.lo && x.hi <= hi;
         if !inside(a) || !inside(d) {
@@ -1121,15 +1130,32 @@ fn coordinate_inside(points: [f64; 4], lo: f64, hi: f64, mut splits: u32) -> boo
         let mid = half(abc, bcd);
         prove([a, ab, abc, mid], lo, hi, left) && prove([mid, bcd, cd, d], lo, hi, left)
     }
+    let mut splits = f64::MANTISSA_DIGITS;
     prove(points.map(|v| Ivl::new(v, v)), lo, hi, &mut splits)
 }
 
-/// With no bounded repair to fall back on, refine an inconclusive hull up
-/// to the precision of the parameter.
+/// Prove the curve is inside, even if its control polygon is not.
 pub(super) fn span_inside(span: [Point3; 4], dom: &Extent2d) -> bool {
     let (lo, hi) = (dom.min(), dom.max());
-    coordinate_inside(span.map(|p| p.x), lo.x, hi.x, f64::MANTISSA_DIGITS)
-        && coordinate_inside(span.map(|p| p.y), lo.y, hi.y, f64::MANTISSA_DIGITS)
+    coordinate_inside(span.map(|p| p.x), lo.x, hi.x)
+        && coordinate_inside(span.map(|p| p.y), lo.y, hi.y)
+}
+
+/// Prove all traced spans before undoing a domain-breaking repair.
+pub(super) fn polygon_inside(
+    k: Option<&Kernel>,
+    polygon: &[Point3],
+    dom: &Extent2d,
+) -> Result<bool> {
+    for i in 0..polygon.len() / 3 {
+        if let Some(k) = k {
+            k.check_cancelled(OP)?;
+        }
+        if !span_of(polygon, i).is_some_and(|s| span_inside(s, dom)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The largest bound of a span's move from `traced` to `moved`, `None` where a span that
@@ -1143,16 +1169,13 @@ fn polygon_bound(
     dom: &Extent2d,
     limit: f64,
 ) -> Result<Option<f64>> {
-    let (lo, hi) = (dom.min(), dom.max());
     let mut spent = 0.0_f64;
     for s in 0..traced.len() / 3 {
         k.check_cancelled(OP)?;
         let (Some(old), Some(new)) = (span_of(traced, s), span_of(moved, s)) else {
             return Err(SolidError::invalid_input(OP, "control point index"));
         };
-        if !coordinate_inside(new.map(|p| p.x), lo.x, hi.x, 1)
-            || !coordinate_inside(new.map(|p| p.y), lo.y, hi.y, 1)
-        {
+        if !span_inside(new, dom) {
             return Ok(None);
         }
         match bound.span_bound(old, new, dom) {
@@ -2060,6 +2083,91 @@ mod tests {
     }
 
     #[test]
+    fn a_second_subdivision_proves_an_interior_curve_without_a_move() {
+        let original =
+            [(0.2, 0.9), (0.4, 1.12), (0.6, 0.5), (0.8, 0.25)].map(|(x, y)| Point3::new(x, y, 0.));
+        let mut p = original;
+        let bound = plane(1., 1., 1e-8);
+        assert!(!bounded(&mut p, &[0., 1.], &DOM, &bound).unwrap());
+        assert_eq!(p, original);
+        assert_eq!(bound.spent(), 0.);
+    }
+
+    #[test]
+    fn bounded_shortening_in_v_cannot_push_a_contained_span_out_in_u() {
+        let traced = [
+            (0.9, 0.25),
+            (1.12, 0.9),
+            (0.5, -0.004),
+            (0.95, 0.00005),
+            (0.951, 0.0041),
+            (0.75, 0.5),
+            (0.5, 0.75),
+        ]
+        .map(|(x, y)| Point3::new(x, y, 0.));
+        for reverse in [false, true] {
+            let mut poly = traced;
+            if reverse {
+                poly.reverse();
+            }
+            let original = poly;
+            let bound = plane(1., 1., 1e-8);
+            let changed = fix_boundary_curves_bounded(
+                &Kernel::default(),
+                &mut poly,
+                &[0., 1., 2.],
+                &DOM,
+                1e-4,
+                1e-4,
+                &bound,
+            )
+            .unwrap();
+            assert!(!changed);
+            assert_eq!(poly, original);
+            assert_eq!(bound.spent(), 0.);
+        }
+    }
+
+    #[test]
+    fn a_proved_original_does_not_replace_a_successful_bounded_repair() {
+        let traced = [
+            (0.9, 0.25),
+            (1.12, 0.9),
+            (0.5, -0.004),
+            (0.95, 0.00005),
+            (0.951, 0.0041),
+            (0.75, 0.5),
+            (0.50, 0.75),
+            (0.25, 0.9),
+            (0.2, 0.99998),
+            (0.15, 0.99999),
+            (0.1, 0.99998),
+            (0.05, 0.75),
+            (0., 0.5),
+        ]
+        .map(|(x, y)| Point3::new(x, y, 0.));
+        let mut p = traced;
+        let bound = plane(1., 1., 1.);
+        assert!(fix_boundary_curves_bounded(
+            &Kernel::default(),
+            &mut p,
+            &[0., 1., 2., 3., 4.],
+            &DOM,
+            1e-4,
+            1e-4,
+            &bound
+        )
+        .unwrap());
+        assert_eq!(p[1].x, 1.);
+        assert_eq!(p[2].y, 0.);
+        assert_eq!(p[8].y, p[9].y);
+        assert_eq!(p[10].y, p[9].y);
+        assert!(!bound.refused());
+        let spent = bound.spent();
+        assert!(spent > 0. && spent <= bound.budget);
+    }
+
+    #[test]
     fn a_rejected_boundary_move_leaves_the_original_for_a_retry() {
         let original = poly(0, (0.4, -0.5), (0.5, 0.2), (0.6, 0.3));
         let mut p = original.clone();
@@ -2104,7 +2212,8 @@ mod tests {
         .unwrap();
         assert_ne!(p[2].y, p[3].y);
         assert!((p[2].y + p[4].y - 2. * p[3].y).abs() <= f64::EPSILON);
-        assert!(bound.spent() > 0. && bound.spent() <= bound.budget);
+        let spent = bound.spent();
+        assert!(spent > 0. && spent <= bound.budget);
     }
 
     #[test]
@@ -2454,7 +2563,8 @@ mod tests {
                 let (cross, dot) = turn_through(p[2], p[3], p[4]);
                 assert_eq!(cross, 0.);
                 assert!(dot > 0.);
-                assert!(bound.spent() > 0. && bound.spent() <= bound.budget);
+                let spent = bound.spent();
+                assert!(spent > 0. && spent <= bound.budget);
 
                 // At the intermediate budget only the first projection
                 // would fit. It would leave both tangent legs on the same ray.
@@ -2623,10 +2733,10 @@ mod tests {
     /// the radius from just above the cusp scale to just below it.
     #[test]
     fn a_spacing_edit_does_not_collapse_a_tangent() {
-        for (start, expected_v) in [
-            (1.0 / 65536.0, 1.0 / 128.0),
-            (0.004025, 1.0 / 128.0),
-            (0.006, 6.0 / 1024.0),
+        for (start, inside, expected_v) in [
+            (1.0 / 65536.0, false, 1.0 / 128.0),
+            (0.004025, true, 1.0 / 128.0),
+            (0.006, true, 6.0 / 1024.0),
         ] {
             let traced = [
                 (start, 0.25),
@@ -2638,14 +2748,31 @@ mod tests {
                 (0.9, 0.25),
             ]
             .map(|(x, y)| Point3::new(x, y, 0.0));
-            let mut p = traced;
-            let b = plane(1.0, 1.0, 0.01);
-            let knots = [0.0, 2.0, 3.0];
             let k = Kernel::default();
-            fix_boundary_curves_bounded(&k, &mut p, &knots, &DOM, 1e-6, 0.01, &b).expect("fix");
+            let b = plane(1.0, 1.0, 0.01);
+            let mut p = traced;
+            fix_boundary_curves_bounded(&k, &mut p, &[0., 2., 3.], &DOM, 1e-6, 0.01, &b)
+                .expect("fix");
+            if inside {
+                assert_eq!(p, traced);
+            } else {
+                assert_eq!(p[1].x, 0.);
+            }
+            assert_ne!(p[4], p[3]);
+
+            // A third span really leaves the domain, forcing the spacing
+            // repair even when the first span can be proved inside.
+            let mut p = traced.to_vec();
+            p.extend(
+                [(0.95, 0.25), (1.006, 0.25), (0.99999, 0.25)].map(|(x, y)| Point3::new(x, y, 0.)),
+            );
+            let b = plane(1.0, 1.0, 0.01);
+            fix_boundary_curves_bounded(&k, &mut p, &[0., 2., 3., 4.], &DOM, 1e-6, 0.01, &b)
+                .expect("fix");
             assert!(!b.refused());
+            assert_eq!(p[8].x, 1.0);
             assert_eq!(p[1].x, 0.0);
-            assert_eq!(p[3..], traced[3..]);
+            assert_eq!(p[3..7], traced[3..]);
             assert_ne!(p[4], p[3]);
             assert_eq!(p[2], Point3::new(31.0 / 64.0, expected_v, 0.0));
         }

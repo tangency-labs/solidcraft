@@ -1086,6 +1086,12 @@ pub fn fix_boundary_curves(
         });
         if kept && !(span_inside([a, b, c, k], uv_domain) && span_inside([k, d, e, f], uv_domain)) {
             ctrl_poly.copy_from_slice(&traced);
+            // Shortening a handle on one axis can push a contained curve
+            // outside on the other. Fall back only if every original span
+            // is certified, including any earlier boundary adjustments.
+            if super::boundary_moves::polygon_inside(None, &traced, uv_domain)? {
+                return Ok(false);
+            }
             return Err(SolidError::intersect_uv_polygon_not_in_domain(
                 OP_FIX_CURVES,
             ));
@@ -2083,6 +2089,31 @@ mod tests {
     /// t = 3/8: the flush refuses the curve, its polygon and breakpoints kept as given.
     /// Control: with that point inside (v = 0.75) the same handles are kept and the curve
     /// is stored.
+    #[test]
+    fn shortening_in_v_cannot_push_a_contained_span_out_in_u() {
+        let domain = Extent2d::from_bounds(0., 0., 1., 1.);
+        let traced = [
+            (0.9, 0.25),
+            (1.12, 0.9),
+            (0.5, -0.004),
+            (0.95, 0.00005),
+            (0.951, 0.0041),
+            (0.75, 0.5),
+            (0.5, 0.75),
+        ]
+        .map(|(x, y)| Point3::new(x, y, 0.));
+        for reverse in [false, true] {
+            let mut poly = traced;
+            if reverse {
+                poly.reverse();
+            }
+            let original = poly;
+            let changed = fix_boundary_curves(&mut poly, &domain, 1e-4, 1e-4).unwrap();
+            assert!(!changed);
+            assert_eq!(poly, original);
+        }
+    }
+
     #[test]
     fn a_kept_projection_proves_its_spans_inside_or_refuses() {
         use super::super::p2::flush_curve;
