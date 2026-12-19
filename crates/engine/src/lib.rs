@@ -137,6 +137,7 @@ pub use solidcraft_doc as doc;
 pub use solidcraft_doc::Visibility;
 pub use solidcraft_geom as geom;
 pub use solidcraft_geom::note;
+pub use solidcraft_heap as heap;
 pub use solidcraft_io as io;
 pub use solidcraft_kernel as kernel;
 pub use solidcraft_profile as profile;
@@ -5660,6 +5661,9 @@ impl Session {
     /// gesture's end (`sketch.drag_end`, or whatever runs next after an abandoned gesture) brings
     /// the model up to date before anything reads it.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
+        // A command that ran long (a rebuild, an import, a clearance check) leaves most of the
+        // memory its worker threads used free but held by the allocator: given back when it ends.
+        let _heap = solidcraft_heap::ReleaseAfterLongWork::begin();
         if let Some(call) = plugin::resolve_call(self, id, params)? {
             return self.execute("plugin.run", &call);
         }

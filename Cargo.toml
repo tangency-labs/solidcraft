@@ -24,6 +24,7 @@ solidcraft-geom = { path = "crates/geom" }
 solidcraft-math = { path = "crates/math" }
 solidcraft-smlib = { path = "crates/smlib" }
 solidcraft-profile = { path = "crates/profile" }
+solidcraft-heap = { path = "crates/heap" }
 solidcraft-feature-sheet-metal = { path = "crates/feature-sheet-metal", default-features = false }
 solidcraft-feature-drawing = { path = "crates/feature-drawing" }
 solidcraft-feature-holes = { path = "crates/feature-holes", default-features = false }

@@ -205,9 +205,9 @@ document, engine and UI) holds state and maps input to commands, with no geometr
 4. **Never crash.** People trust a CAD app with their work.
    - Non-test code never uses `unwrap`, `expect`, `panic!` or indexing on input-derived data.
      There's no `unsafe` outside `apps/solidcraft/src/open_documents.rs` (macOS file-open events),
-     `apps/solidcraft/src/native_crash.rs` (Windows native crash capture) and
-     `crates/threedx-client/src/macos.rs` (the 3Dconnexion driver's client API on macOS), and the
-     compiler denies it.
+     `apps/solidcraft/src/native_crash.rs` (Windows native crash capture),
+     `crates/threedx-client/src/macos.rs` (the 3Dconnexion driver's client API on macOS) and
+     `crates/heap/src/lib.rs` (glibc's `malloc_trim` on Linux), and the compiler denies it.
    - An unsupported case returns an error ("not supported yet: …"); it never panics.
    - Every call into the vendored kernel goes through `solidcraft_kernel::guard`.
    - Every crash fix comes with a regression test.

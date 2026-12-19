@@ -106,6 +106,8 @@ solidcraft-io = { workspace = true }
 solidcraft-icon-svg = { workspace = true }
 solidcraft-render = { workspace = true }
 solidcraft-profile = { workspace = true }
+# gives the memory a long command freed back to the system (glibc on Linux; #28872)
+solidcraft-heap = { workspace = true }
 solidcraft-ui-text = { workspace = true }
 # the app-neutral panel placement core (engine::panels re-exports it)
 solidcraft-panel-layout = { workspace = true }

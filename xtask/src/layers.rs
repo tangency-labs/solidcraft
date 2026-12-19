@@ -60,6 +60,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("bookmarks", Class::Standalone),
     // the profiler: timed spans for every layer, the kernel's calls to commands (no workspace dependencies)
     ("profile", Class::Standalone),
+    // gives the heap memory a long command freed back to the system: glibc's malloc_trim on Linux (no workspace dependencies)
+    ("heap", Class::Standalone),
     // a saved design's picture and summary for file browsers, read without the kernel (no workspace dependencies)
     ("design-preview", Class::Standalone),
     // a picture file's header and EXIF orientation, for doc and render alike (no workspace dependencies)
