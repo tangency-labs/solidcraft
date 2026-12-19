@@ -123,7 +123,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CONTACT_NONE_CONTRACT)
         .output(output_schema_for::<ContactCheck>)
         .params(
-            "→ collisions: [{a, b, depth_mm}], one for each pair of bodies whose boundary penetrates the other body beyond the contact tolerance, in two occurrences of one unsuppressed contact set (under Enable All Contact, in any two occurrences). Coincident boundaries have zero penetration. Each set lists its own pairs. a and b name the occurrences. depth_mm is the measured depth or its lower bound if the pair could not be measured completely (0 for a body with no depth bound, such as an offset face, that shares volume with the other). unchecked?: [{occurrence, body, code, reason}], bodies checked only partly or skipped. The code is mesh (a mesh body), placement (invalid placement), overlap (incomplete overlap measurement) or not_in_component (a body in no component under Enable All Contact; occurrence is empty). reason explains the code in English. While contact is off, collisions is empty and unchecked is absent.",
+            "→ collisions: [{a, b, depth_mm}], one for each pair of bodies whose boundary penetrates the other body beyond the contact tolerance, in two occurrences of one unsuppressed contact set (under Enable All Contact, in any two occurrences). Coincident boundaries have zero penetration. A pair the depth search gives no bound for (a body with an offset or other procedural face, or the command's depth work ran out) is decided by the volume the bodies share: any shared volume, coincident copies included, is a collision. Each set lists its own pairs. a and b name the occurrences. depth_mm is the measured depth or its lower bound if the pair could not be measured completely (0 for a pair decided by shared volume). unchecked?: [{occurrence, body, code, reason}], bodies checked only partly or skipped. The code is mesh (a mesh body), placement (invalid placement), overlap (incomplete overlap measurement) or not_in_component (a body in no component under Enable All Contact; occurrence is empty). reason explains the code in English. While contact is off, collisions is empty and unchecked is absent.",
         ),
     CommandSpec::new("motion.study", "Motion Study", crate::checked!("motion.study", study))
         .at("SOLID", "ASSEMBLE")
@@ -496,8 +496,9 @@ fn collisions(s: &Session) -> Result<(Vec<(String, String, f64)>, Vec<Unchecked>
 
 /// The confirmed collisions of one contact set, in pair order, and the indices of bodies
 /// in pairs without a complete measurement. The kernel rejects distant pairs using exact boxes.
-/// A pair with a face that has no depth bound is decided by the exact volume the two bodies share,
-/// at most `intersections_left` intersections for the whole command.
+/// A pair the depth query gives no bracket for (a face with no depth bound, or a search that ran
+/// out of work) is decided by the exact volume the two bodies share, at most `intersections_left`
+/// intersections for the whole command.
 fn collide_set(
     tagged: &[(u64, &Body, &Mat)],
     depth_work_left: &mut usize,
@@ -531,11 +532,12 @@ fn collide_set(
                     upper - lower <= tol
                 }
                 Ok(Penetration::Bracket([_, upper])) => upper <= tol,
-                // No depth bound (a face with a procedural definition, such as an offset): main
-                // answered from the meshes. The exact shared volume answers instead, as it does in
-                // motion.interference. Shared volume is a collision whose depth has the certified
-                // lower bound 0; none is clear.
-                Ok(Penetration::Undecided) => match shared_volume(ba, fa, bb, fb, intersections_left) {
+                // No bracket: a face with no depth bound (a procedural definition, such as an
+                // offset), or the command's depth work ran out, which may drop a witness the search
+                // had found. Main answered from the meshes. The exact shared volume answers
+                // instead, as it does in motion.interference: shared volume is a collision whose
+                // depth has the certified lower bound 0; none is clear.
+                Ok(Penetration::Undecided | Penetration::WorkLimit) => match shared_volume(ba, fa, bb, fb, tol, intersections_left) {
                     Some(volume) if volume > 0.0 => {
                         out.push((*oa, *ob, 0.0));
                         false
@@ -562,7 +564,7 @@ fn collide_set(
 /// worked out: the intersection failed, its result is not finite, or `intersections_left` ran out.
 /// The pair is first placed relative to `fa`'s translation, as the depth query places it, so a
 /// distant common translation does not round away their overlap.
-fn shared_volume(a: &Body, fa: &Mat, b: &Body, fb: &Mat, intersections_left: &mut usize) -> Option<f64> {
+fn shared_volume(a: &Body, fa: &Mat, b: &Body, fb: &Mat, _tol: f64, intersections_left: &mut usize) -> Option<f64> {
     let ([fa, fb], _) = cad_geom::affine::recenter_pair(fa, fb).ok()?;
     *intersections_left = intersections_left.checked_sub(1)?;
     contact_sweep::intersection_volume((a, fa), (b, fb)).ok().filter(|volume| volume.is_finite())

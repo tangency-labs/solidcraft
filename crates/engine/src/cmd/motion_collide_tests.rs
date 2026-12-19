@@ -65,14 +65,23 @@ fn contact_set_uses_the_contact_tolerance() {
     assert_eq!(collide_set(&[(1, &a), (2, &a)]).unwrap(), (Vec::new(), Vec::new()));
 }
 
+/// With no depth work left the near pair gets no bracket. The cubes share a 1 x 10 x 10 mm slab, so
+/// their shared volume reports the collision at the certified depth 0, and both stay named as not
+/// measured. The far cube's box keeps it out of both tests.
 #[test]
-fn exhausted_depth_work_leaves_only_the_near_pair_unchecked() {
+fn exhausted_depth_work_decides_the_near_pair_by_its_shared_volume() {
     let a = cube(0.0, 0.0, 0.0, 10.0);
     let b = cube(9.0, 0.0, 0.0, 10.0);
     let far = cube(100.0, 0.0, 0.0, 10.0);
     let mut work_left = 0;
     let tagged = [(1, &a, &IDENTITY), (2, &b, &IDENTITY), (3, &far, &IDENTITY)];
     let (pairs, unchecked) = collide_placed_set(&tagged, &mut work_left).unwrap();
+    assert_eq!(pairs, [(1, 2, 0.0)]);
+    assert_eq!(unchecked, [(0, NotChecked::Overlap), (1, NotChecked::Overlap)]);
+
+    // With no intersection left either, the pair is only named.
+    let (mut work_left, mut intersections_left) = (0, 0);
+    let (pairs, unchecked) = collide_counted_set(&tagged, &mut work_left, &mut intersections_left).unwrap();
     assert!(pairs.is_empty(), "{pairs:?}");
     assert_eq!(unchecked, [(0, NotChecked::Overlap), (1, NotChecked::Overlap)]);
 }
