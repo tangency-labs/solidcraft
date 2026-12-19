@@ -5013,13 +5013,14 @@ impl Session {
             }
         }
         let held: std::collections::HashSet<&str> = names.values().copied().collect();
-        // An origin item is listed under its own name, which no delete frees.
+        // An origin item (a design's, or a placement's key such as `o:2/origin/X`) is listed under
+        // its own name, which no delete frees, even when a construction was given the same name.
         let deleted: std::collections::HashSet<&str> = previous
             .features
             .iter()
             .filter(|f| f.kind.is_construction() && !names.contains_key(&f.id))
             .map(|f| f.name.as_str())
-            .filter(|name| !held.contains(name) && !origins::ITEMS.contains(name))
+            .filter(|name| !held.contains(name) && !origins::ITEMS.contains(name) && origins::item(name).is_none())
             .collect();
         if !self.visibility.hidden_origin.iter().any(|h| renamed.contains_key(h.as_str()) || deleted.contains(h.as_str())) {
             return;
