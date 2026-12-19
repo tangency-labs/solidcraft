@@ -2769,6 +2769,21 @@ fn a_screen_frame_is_at_most_the_declared_size_with_four_bytes_a_pixel() {
     assert!(screen::Frame { width: 0, height: 2, rgba: Vec::new() }.check(&spec).is_err());
 }
 
+/// Can be copied alone to main: the old permission schema rejects this declaration.
+#[test]
+fn installed_program_permission_is_explicit_and_bounded() {
+    let p: crate::Permissions = serde_json::from_value(serde_json::json!({"programs":[{
+        "name":"worker", "path_names":{"linux":["worker"]},
+        "environment":"WORKER_PROGRAM", "version_args":["version","--json"]
+    }]}))
+    .unwrap();
+    assert!(p.validate().is_ok());
+    let p: crate::Permissions =
+        serde_json::from_value(serde_json::json!({"programs":[{"name":"worker","path_names":{"linux":["../worker"]}}]})).unwrap();
+    assert!(p.validate().is_err());
+    assert!(serde_json::from_value::<crate::Permissions>(serde_json::json!({"net":true})).unwrap().validate().is_err());
+}
+
 #[test]
 fn panel_toolbar_enabled_flags_validate_and_round_trip() {
     for enabled in [json!(true), json!(false), json!({"bind": "/picked"}), json!({"bind": "bad"})] {

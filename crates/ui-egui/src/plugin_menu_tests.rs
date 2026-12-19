@@ -2784,6 +2784,7 @@ pub(crate) fn listed(id: &str, entries: Vec<solidcraft_engine::plugin::Entry>) -
         disabled: false,
         approval: String::new(),
         groups: BTreeSet::new(),
+        programs: Vec::new(),
         entries,
         ribbon_groups: Vec::new(),
         panel_entries: Default::default(),

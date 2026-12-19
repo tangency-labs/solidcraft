@@ -37,7 +37,18 @@ pub fn folder(plugins: &Path) -> PathBuf {
 /// absolute folders.
 pub fn valid_record(grants: &Grants) -> bool {
     let mut names = BTreeSet::new();
+    let mut programs = BTreeSet::new();
     grants.package_hash.as_deref().is_none_or(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        && grants.programs.len() <= 16
+        && grants.programs.iter().all(|p| {
+            valid_id(&p.name)
+                && programs.insert(&p.name)
+                && Path::new(&p.path).is_absolute()
+                && p.path.len() <= 4096
+                && !p.path.chars().any(char::is_control)
+                && p.version.len() <= 128
+                && p.identity.as_ref().is_some_and(|i| i.sha256.len() == 64 && i.sha256.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
         && grants.command_groups.len() <= COMMAND_GROUPS.len()
         && grants.command_groups.iter().all(|group| COMMAND_GROUPS.contains(&group.as_str()))
         && grants.fuel.is_none_or(|fuel| (1..=MAX_APPROVED_FUEL).contains(&fuel))
@@ -93,8 +104,37 @@ pub fn read_all(plugins: &Path) -> BTreeMap<String, Grants> {
     records
 }
 
+// Keep the lock file in place: removing it would let processes lock different inodes.
+fn lock_store(plugins: &Path) -> Result<std::fs::File, String> {
+    let path = folder(plugins).join(".lock");
+    solidcraft_io::vfs::check_new(&path.to_string_lossy()).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(folder(plugins)).map_err(|e| e.to_string())?;
+    let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).map_err(|e| e.to_string())?;
+    // A platform without file locks (the browser build) has one process: nothing can race.
+    match lock.lock() {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    Ok(lock)
+}
+
+/// Replace an approval only if revocation or another approval has not changed it.
+pub fn replace_if_unchanged(plugins: &Path, id: &str, expected: &Grants, grants: &Grants) -> Result<(), String> {
+    let _lock = lock_store(plugins)?;
+    if !valid_id(id) || read_record(&folder(plugins).join(format!("{id}.json"))).as_ref() != Some(expected) {
+        return Err("plugin approval changed; review it again".into());
+    }
+    write_locked(plugins, id, grants)
+}
+
 /// Write the record of plugin `id`, replacing the one stored.
 pub fn write(plugins: &Path, id: &str, grants: &Grants) -> Result<(), String> {
+    let _lock = lock_store(plugins)?;
+    write_locked(plugins, id, grants)
+}
+
+fn write_locked(plugins: &Path, id: &str, grants: &Grants) -> Result<(), String> {
     if !valid_id(id) || !valid_record(grants) {
         return Err(format!("`{id}`: not a plugin approval that can be stored"));
     }
@@ -122,6 +162,7 @@ pub fn write(plugins: &Path, id: &str, grants: &Grants) -> Result<(), String> {
 
 /// Delete the record of plugin `id`; an absent record is already deleted.
 pub fn delete(plugins: &Path, id: &str) -> Result<(), String> {
+    let _lock = lock_store(plugins)?;
     if !valid_id(id) {
         return Err(format!("`{id}` is not a plugin id"));
     }
