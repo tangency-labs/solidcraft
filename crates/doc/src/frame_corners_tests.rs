@@ -504,7 +504,7 @@ fn tees_reference(segments: &Segs, planes: &[MemberPlane], drawn: &[usize], fitt
             );
             against.sort_by_key(|&k| place(k));
             against.dedup();
-            crate::frame_layout::Fit { member: m, at_start, against, gap: None }
+            crate::frame_layout::Fit { member: m, at_start, against, gap: None, coped: None }
         })
         .collect()
 }

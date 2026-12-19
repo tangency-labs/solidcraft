@@ -1401,6 +1401,20 @@ fn a_coped_angle_fills_the_corner_without_gaps() {
     }
 }
 
+/// An Auto override's own `coped: false` on a coped Auto frame fits that butt plain: the left post, short, fits
+/// the bottom rail with the plain outline (its start squared at the rail's face, y = 20), while its top corner, left
+/// to the frame, is coped (its slivers reach 386).
+#[test]
+fn an_auto_corner_fits_plain_by_its_own_coped() {
+    let mut s = Session::default();
+    rectangle_frame(&mut s);
+    let (rails, posts) = rails_and_posts(&s);
+    let corners = json!([{"members": [&rails[0], &posts[0]], "kind": "auto", "coped": false}]);
+    let r = run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": tube(), "corner": "auto", "coped": true, "corners": corners}));
+    let (_, left) = bottom_and_left(&mut s);
+    assert!((left.2[1] - 20.0).abs() < 1e-3 && (left.3[1] - 386.0).abs() < 1e-3, "{r} {left:?}");
+}
+
 #[test]
 fn a_coped_round_tube_is_fishmouthed() {
     let mut s = Session::default();
@@ -7786,6 +7800,40 @@ fn pieces_of_a_grouped_crossing_know_their_member() {
     assert!(made.iter().all(|(_, line)| line.is_some()), "every body knows its member: {made:?}");
     let piece = format!("{across}>{along}");
     assert!(made.iter().any(|(_, line)| line.as_deref() == Some(piece.as_str())), "the later piece is `{piece}`, as ungrouped: {made:?}");
+}
+
+/// Member names that hold ` · ` can make a piece's name read two ways: `A · B · C` is A's piece where `B · C`
+/// crosses it, and would also read as `A · B`'s where `C` does. The piece is the member the build made it, A's.
+#[test]
+fn a_crossing_piece_whose_name_reads_two_ways_is_the_member_built() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cross"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [600, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[300, -300], [300, 300]]}));
+    run(&mut s, "sketch.line", json!({"points": [[1000, 100], [1000, 300]]}));
+    run(&mut s, "sketch.line", json!({"points": [[1200, 500], [1400, 500]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let (h, v) = (line_at_y(&s, "Cross", 0.0), line_at_x(&s, "Cross", 300.0));
+    let (p, q) = (line_at_x(&s, "Cross", 1000.0), line_at_y(&s, "Cross", 500.0));
+    run(
+        &mut s,
+        "frame.member",
+        json!({"sketch": "Cross", "profile": tube(), "corner": "auto", "groups": [
+            {"lines": [h], "body_name": "B · C"},
+            {"lines": [v], "angle": "90 deg", "body_name": "A"},
+            {"lines": [p], "body_name": "A · B"},
+            {"lines": [q], "body_name": "C"},
+        ]}),
+    );
+    let saved = s.model.saved(&s.doc).unwrap();
+    let made: Vec<(String, Option<String>)> = saved.records["model_bodies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| (b["name"].as_str().unwrap().to_string(), b["frame_member_line"].as_str().map(str::to_string)))
+        .collect();
+    let piece = made.iter().find(|(name, _)| name == "A · B · C").unwrap_or_else(|| panic!("no piece named A · B · C: {made:?}"));
+    assert_eq!(piece.1.as_deref(), Some(format!("{v}>{h}").as_str()), "{made:?}");
 }
 
 #[test]

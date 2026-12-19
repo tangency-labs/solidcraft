@@ -879,7 +879,7 @@ fn crowded(segments: &[(String, Vec3, Vec3)], planes: &[MemberPlane], drawn: &[u
         pair.sort_unstable();
         corners.push(Corner { point, ends: pair });
         for (j, e) in rest.iter().enumerate() {
-            fits.push(Fit { member: e.0, at_start: e.1, against: ends.iter().take(j + 2).map(|e| e.0).collect(), gap: None });
+            fits.push(Fit { member: e.0, at_start: e.1, against: ends.iter().take(j + 2).map(|e| e.0).collect(), gap: None, coped: None });
         }
     }
     fits.sort_by_key(|f| place(f.member));
@@ -949,7 +949,7 @@ pub(crate) fn tees(
             against.extend(near.map(|e| e.0));
             against.sort_by_key(|&k| place(k));
             against.dedup();
-            Fit { member: m, at_start, against, gap: None }
+            Fit { member: m, at_start, against, gap: None, coped: None }
         })
         .collect()
 }
@@ -1768,7 +1768,7 @@ fn auto_ends(
                 let (mut through, _) = cuts(CornerType::Butt)?;
                 through.truncate(1);
                 add_corner(&mut out, &c, true, (through, None), segments, regions, placed, g)?;
-                fits.push(Fit { member: ac.short.0, at_start: ac.short.1, against: vec![ac.long.0], gap: ac.gap });
+                fits.push(Fit { member: ac.short.0, at_start: ac.short.1, against: vec![ac.long.0], gap: ac.gap, coped: ac.coped });
             }
             (kind, _) => add_corner(&mut out, &c, kind.flips(), cuts(kind.coped(ac.coped.unwrap_or(coped)))?, segments, regions, placed, g)?,
         }
@@ -1857,13 +1857,14 @@ fn fit_members(
     (coped, gap): (bool, f64),
 ) -> Result<()> {
     let no_member = |m: usize| DocError::Invalid(format!("no member {m}"));
-    // Each member's tool for each gap, by the gap's bits.
-    let mut tools: HashMap<(usize, u64), kernel::Body> = HashMap::new();
+    // Each member's tool for each gap, by the gap's bits, and for each Coped.
+    let mut tools: HashMap<(usize, u64, bool), kernel::Body> = HashMap::new();
     let gap_of = |f: &Fit| f.gap.unwrap_or(gap);
+    let coped_of = |f: &Fit| f.coped.unwrap_or(coped);
     for f in fits {
         for &t in &f.against {
-            if let std::collections::hash_map::Entry::Vacant(slot) = tools.entry((t, gap_of(f).to_bits())) {
-                slot.insert(member_tool(segments, regions, placed, ends, t, coped, gap_of(f))?.body);
+            if let std::collections::hash_map::Entry::Vacant(slot) = tools.entry((t, gap_of(f).to_bits(), coped_of(f))) {
+                slot.insert(member_tool(segments, regions, placed, ends, t, coped_of(f), gap_of(f))?.body);
             }
         }
     }
@@ -1897,7 +1898,7 @@ fn fit_members(
                 .against
                 .iter()
                 .filter_map(|&t| {
-                    let (body, line) = (tools.get(&(t, gap_of(f).to_bits()))?, &segments.get(t)?.0);
+                    let (body, line) = (tools.get(&(t, gap_of(f).to_bits(), coped_of(f)))?, &segments.get(t)?.0);
                     let roles = (0..body.face_count()).map(|k| vec![format!("{end_role}:{line}:face:{k}")]).collect();
                     Some(Traced::made(body.clone(), Some(roles)))
                 })
@@ -3008,23 +3009,33 @@ pub(super) fn members_at(doc: &Document, st: &ModelState, f: &Feature, bodies: &
                 _ => x.to_string(),
             }
         };
+        // Member names may hold ` · ` or end in a number of their own, so a name can read as two pieces: then it is
+        // no member's, never the wrong one's.
         let piece = |body: &str| {
-            let mut best: Option<(usize, String)> = None;
+            let mut found: Option<String> = None;
             for (l, n) in named.iter().enumerate() {
                 let Some(rest) = body.strip_prefix(n.as_str()).and_then(|r| r.strip_prefix(" · ")) else { continue };
-                if best.as_ref().is_some_and(|(len, _)| *len >= n.len()) {
-                    continue;
-                }
-                let x = [rest.to_string(), unnumbered(rest)]
-                    .into_iter()
-                    .find_map(|x| named.iter().enumerate().find(|(k, m)| *k != l && **m == x).map(|(k, _)| k));
-                if let (Some(id), Some(xid)) = (ids.get(l), x.and_then(|k| ids.get(k))) {
-                    best = Some((n.len(), format!("{id}>{xid}")));
+                let Some(id) = ids.get(l) else { continue };
+                for x in [rest.to_string(), unnumbered(rest)] {
+                    for (k, _) in named.iter().enumerate().filter(|(k, m)| *k != l && **m == x) {
+                        let Some(xid) = ids.get(k) else { continue };
+                        let read = format!("{id}>{xid}");
+                        match &found {
+                            Some(f) if *f != read => return None,
+                            _ => found = Some(read),
+                        }
+                    }
                 }
             }
-            best.map(|b| b.1)
+            found
         };
-        return Ok(bodies.iter().map(|b| named.iter().position(|n| n == b).and_then(|k| ids.get(k)).cloned().or_else(|| piece(b))).collect());
+        // The piece the build recorded for the body comes first: a name is read only where there is no record.
+        let recorded =
+            |body: &str| st.frame_members.iter().rev().find(|r| r.feature == f.id && r.body == body && r.line.contains('>')).map(|r| r.line.clone());
+        return Ok(bodies
+            .iter()
+            .map(|b| named.iter().position(|n| n == b).and_then(|k| ids.get(k)).cloned().or_else(|| recorded(b)).or_else(|| piece(b)))
+            .collect());
     }
     // The names evaluation gives (`built`): against the bodies of everything but this feature.
     let base = match body_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
