@@ -769,6 +769,10 @@ pub struct ProjectResult {
     /// What was left out because the sketch shows it already (`sketch.project` only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub already_projected: Vec<String>,
+    /// What was left out because it has no line on the sketch plane: a plane parallel to it, the
+    /// sketch's own plane among them, picked with references that do project (#34442).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects_to_nothing: Vec<String>,
     /// What the command added to the sketch, as every sketch command reports it (the engine adds
     /// it): `{points, curves, constraints, dimensions}`, and `wires` when there are any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
