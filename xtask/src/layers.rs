@@ -41,7 +41,7 @@ impl Class {
 /// The layering table. Names are package names without the `solidcraft-`
 /// prefix.
 pub const TABLE: &[(&str, Class)] = &[
-    // SolidCraft's shared maths on plain values: every feature crate's, and no kernel's (cad-values only)
+    // SolidCraft's shared maths on plain values: every feature crate's, and no kernel's (plain values and kernel-neutral maths)
     ("math", Class::Layer(0)),
     ("geom", Class::Layer(0)),
     ("kernel-services", Class::Layer(0)),
