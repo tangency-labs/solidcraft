@@ -19,10 +19,7 @@ use solidcore::Vec3;
 use common::*;
 use solidcore_ops::blend::{blend, Blend, Corners};
 use solidcore_ops::boolean::boolean;
-use solidcore_ops::{
-    largest_that_fits, make_box, with_estimated_sizes, Body, BooleanOp, CheckLevel, Error,
-    FitRefusal, RoomReason, FIT_CANDIDATES,
-};
+use solidcore_ops::{make_box, Body, BooleanOp, CheckLevel, Error, RoomReason};
 
 /// The prism of the polygon `pts` (in xy, counter-clockwise) from z = 0 to `h`.
 fn prism(pts: &[(f64, f64)], h: f64) -> Body {
@@ -224,89 +221,77 @@ fn the_rounds_in_turns_are_the_rounds_of_each_side() {
     );
 }
 
-/// Away from that case nothing changes: with the ridge's top 1 below the block's top the
-/// wall is one face 1 high at its lowest, the edge is one edge, and a round of 2 is refused
-/// as too large, as before; with the top 1 above, the ridge breaks the edge in two, and both
+/// What the round of `r` takes off with the ridge's top `h0` below the block's top: the
+/// section along the 60-long edge, less what each ridge face falling m per unit, carried on
+/// behind the wall, keeps: at the depth h below the top (h past h0) the length (h - h0) / m of
+/// the round's width r - sqrt(r^2 - (r - h)^2) behind the wall, so (1 / m) times its integral
+/// over h in [h0, r] (Simpson, 2000 intervals). At h0 = 0 that is [`removed`].
+fn removed_below(r: f64, h0: f64) -> f64 {
+    let n = 2000_u32;
+    let step = (r - h0) / f64::from(n);
+    let mut moment = 0.0;
+    for i in 0..=n {
+        let h = h0 + step * f64::from(i);
+        let width = r - (r * r - (r - h) * (r - h)).max(0.0).sqrt();
+        let w = if i == 0 || i == n {
+            1.0
+        } else if i % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        };
+        moment += w * (h - h0) * width;
+    }
+    moment *= step / 3.0;
+    (1.0 - FRAC_PI_4) * r * r * 60.0 - moment * (1.0 / RISE + 1.0 / FALL)
+}
+
+/// With the ridge's top 1 below the block's top the wall is one face 1 high at its lowest and
+/// the edge is one edge. A round of 2 ran into the ridge and was refused as too large; since
+/// tangency-labs/solidcore#3466 it builds, cut off by the ridge's faces carried on behind the
+/// wall ([`removed_below`]). With the top 1 above, the ridge breaks the edge in two, and both
 /// pieces round as before.
 #[test]
-fn a_ridge_below_or_above_the_top_is_rounded_or_refused_as_before() {
+fn a_ridge_below_or_above_the_top_is_rounded() {
     all_fixes();
     let below = part(-1.0);
     let e = edge_at(&below, LEFT);
     assert_eq!(e, edge_at(&below, RIGHT));
-    let refused = blend(&below, Blend::Round, &[e], &[2.0], &[], Corners::Filled).unwrap_err();
+    let before = below.volume(1e-12).unwrap();
+    blend(&below, Blend::Round, &[e], &[2.0], &[], Corners::Filled).unwrap();
+    assert!(below.check(CheckLevel::All).unwrap().is_valid());
+    let v = below.volume(1e-12).unwrap();
     assert!(
-        matches!(
-            refused,
-            Error::TooLarge {
-                why: Some(RoomReason::RunsIntoMaterial),
-                ..
-            }
-        ),
-        "{refused:?}"
+        rel(before - v, removed_below(2.0, 1.0)) < 1e-7,
+        "{}",
+        before - v
     );
+    // at h0 = 0 the width's square root has an infinite slope at the top, which Simpson only
+    // meets to about 1e-7 there
+    assert!(rel(removed_below(2.0, 0.0), removed(2.0)) < 1e-6);
     let above = part(1.0);
     let edges = [edge_at(&above, LEFT), edge_at(&above, RIGHT)];
     blend(&above, Blend::Round, &edges, &[2.0], &[], Corners::Filled).unwrap();
     assert!(above.check(CheckLevel::All).unwrap().is_valid());
 }
 
-/// The issue's second part: with the ridge's top a little below the block's top, a round too
-/// large for the wall was refused naming one size (the kernel's estimate: the bound, the
-/// wall's least height, less its fit margin of 0.01), and a search for the largest size that
-/// builds, as a fillet's reduce-to-fit runs it, then built a larger one (it steps by 0.001 for
-/// a round asked at 2, and climbs past the estimate). The refusal names the size that search
-/// builds: the search's own size next under the bound.
+/// The issue's second part: with the ridge's top 1.0043 below the block's top, a round of 2
+/// was refused naming a size, and a search for the largest that builds was checked against it.
+/// Since tangency-labs/solidcore#3466 the round of 2 builds, cut off by the ridge's faces
+/// ([`removed_below`]), so there is no refusal to name a size.
 #[test]
-fn a_refused_round_names_the_size_a_search_for_the_largest_builds() {
+fn a_round_past_a_ridge_just_below_the_top_is_cut_off_by_its_faces() {
     all_fixes();
-    // the wall is 1.0043 high under the ridge's top: the round's rail on it reaches the ridge
-    // at that radius
     let low = 1.0043;
-    let round = |r: f64| {
-        let b = part(-low);
-        let e = edge_at(&b, LEFT);
-        blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).map(|_| ())
-    };
-    let refused = round(2.0).unwrap_err();
-    let Error::TooLarge {
-        size,
-        builds: true,
-        below: Some(bound),
-        why: Some(RoomReason::RunsIntoMaterial),
-        ..
-    } = refused
-    else {
-        panic!("{refused:?}")
-    };
-    assert!((bound - low).abs() < 1e-6, "{bound}");
-    assert!((size - 1.004).abs() < 1e-12, "{size}");
-    round(size).unwrap();
-    round(size + 0.001).unwrap_err();
-    // the kernel's estimate alone, as a search reads it: the bound less the margin
-    let estimated = with_estimated_sizes(|| round(2.0)).unwrap_err();
-    let Error::TooLarge {
-        size: estimate,
-        builds: false,
-        ..
-    } = estimated
-    else {
-        panic!("{estimated:?}")
-    };
-    assert!((estimate - (bound - 0.01)).abs() < 1e-9, "{estimate}");
-    let search = largest_that_fits(
-        2.0,
-        Some(estimate),
-        FIT_CANDIDATES,
-        |r| with_estimated_sizes(|| round(r)),
-        |e| match e {
-            Error::TooLarge { size, .. } => FitRefusal::TooLarge {
-                named: (*size > 0.0).then_some(*size),
-            },
-            _ => FitRefusal::Failed,
-        },
-    )
-    .unwrap();
-    let found = search.found.map(|(found, ())| found);
-    assert_eq!(found, Some(size), "after {} blends", search.tried);
+    let b = part(-low);
+    let before = b.volume(1e-12).unwrap();
+    let e = edge_at(&b, LEFT);
+    blend(&b, Blend::Round, &[e], &[2.0], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let v = b.volume(1e-12).unwrap();
+    assert!(
+        rel(before - v, removed_below(2.0, low)) < 1e-7,
+        "{}",
+        before - v
+    );
 }
