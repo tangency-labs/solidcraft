@@ -37,6 +37,7 @@ pub fn made_from(made: Arc<dyn HeldBody>, body: &Body) -> Result<Body> {
         Some(Err(e)) => Err(e),
         None => Ok(result),
     }
+    .map(|made| made.inherit_split_lines(&[body]))
 }
 
 /// A body the registered kernel made from all of `bodies` (a stitch of them, say), held, with its
@@ -51,6 +52,7 @@ pub fn made_of(made: Arc<dyn HeldBody>, bodies: &[&Body]) -> Result<Body> {
         Some(Err(e)) => Err(e),
         None => Ok(result),
     }
+    .map(|made| made.inherit_split_lines(bodies))
 }
 
 /// Another kernel's join of `bodies` (apart from each other) into one body of several pieces
@@ -89,8 +91,8 @@ pub fn joined_pieces(made: Arc<dyn HeldBody>, bodies: &[&Body], with_history: bo
 
 /// A morph's options as the kernel interface spells them, `faces` the kernel's ids of the target
 /// faces it moves (none: every face).
-pub fn held_morph(options: &solidcore_ops::morph::MorphOptions, faces: Option<Vec<u64>>) -> solidcraft_kernel_api::HeldMorph {
-    use solidcore_ops::morph::{MorphMapMode, MorphProjection};
+pub fn held_morph(options: &solidcraft_kernel_api::op_values::MorphOptions, faces: Option<Vec<u64>>) -> solidcraft_kernel_api::HeldMorph {
+    use solidcraft_kernel_api::op_values::{MorphMapMode, MorphProjection};
     solidcraft_kernel_api::HeldMorph {
         along: match options.projection {
             MorphProjection::Normal => None,
@@ -429,11 +431,6 @@ pub fn named_primitive(p: &Primitive, body: Body) -> Result<Body> {
 /// A sweep path as the kernel interface's plain data, span for span, to ask a kernel with.
 pub fn sweep_path(path: &[crate::PathSeg]) -> Vec<solidcraft_kernel_api::PathSpan> {
     crate::sweep_api::spans(path)
-}
-
-/// Sweep options as the kernel interface's plain data, field for field, to ask a kernel with.
-pub fn sweep_options(ctl: &crate::SweepControl) -> solidcraft_kernel_api::SweepOptions {
-    crate::sweep_api::options(ctl)
 }
 
 /// A path through 3D sketch curves as the kernel interface's plain data, piece for piece, to ask

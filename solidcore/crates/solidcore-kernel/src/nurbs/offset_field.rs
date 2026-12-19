@@ -19,12 +19,18 @@
 
 use crate::error::{Result, SolidError};
 use crate::math::Vec3;
+use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW};
 use crate::nurbs::srf_basic::{Direction, Surface};
 use crate::nurbs::srf_tool::{p1::insert_knots, p2::elevate_degree};
 
 const OP_FROM_MOVES: &str = "nurbs::offset_field::from_moves";
 const OP_APPLY: &str = "nurbs::offset_field::apply";
+const OP_MOVED_SIDES: &str = "nurbs::offset_field::moved_sides";
+
+/// How far, relative to the coordinates, a point of a still side may read off where it was: the
+/// rounding of the knot insertion and degree raising the field's sum is made with.
+const SIDE_ROUNDING: f64 = 1e-12;
 
 /// Relative tolerance under which two knots, mapped onto one parameter box, are one knot.
 const KNOT_TOL: f64 = 1e-12;
@@ -192,6 +198,89 @@ fn knots_of(sur: &Surface, dir: Direction) -> Result<Vec<f64>> {
     knots
         .map(<[f64]>::to_vec)
         .ok_or_else(|| invalid(OP_APPLY, "a knot vector is shorter than its index"))
+}
+
+/// The stations along `dir` of `sur` that decide whether two of its curves are one: `degree + 1`
+/// evenly spread parameters on each span of its box, ends included. Two polynomials of that
+/// degree that agree there agree all along the span.
+fn stations(sur: &Surface, dir: Direction) -> Result<Vec<f64>> {
+    let knots = knots_of(sur, dir)?;
+    let degree = if dir == Direction::U {
+        sur.p()
+    } else {
+        sur.q()
+    };
+    let count = if dir == Direction::U {
+        sur.n()
+    } else {
+        sur.m()
+    } + 1;
+    let inner = knots
+        .get(degree..=count)
+        .ok_or_else(|| invalid(OP_MOVED_SIDES, "a knot vector is shorter than its net"))?;
+    let steps = u32::try_from(degree.max(1))
+        .map_err(|_| invalid(OP_MOVED_SIDES, "a degree past the kernel's"))?;
+    let mut out = Vec::new();
+    for w in inner.windows(2) {
+        if let [a, b] = *w {
+            if b > a {
+                for k in 0..=steps {
+                    out.push(a + (b - a) * f64::from(k) / f64::from(steps));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Which sides of the box of `base` moved in `displaced`, the surface [`OffsetField::apply`]
+/// made of it (`[u_min, u_max, v_min, v_max]`, as [`Locks`] names them): each side's boundary
+/// curve read on both at the stations of `displaced`'s knots (which hold `base`'s, at least at
+/// its degrees), and a side still where every station lies within a rounding of where it was.
+/// The field's own rows are not read: a field whose knots are not clamped moves a side whose
+/// row is zero.
+///
+/// # Errors
+/// The surfaces on different boxes, or an evaluation the kernel refuses.
+pub fn moved_sides(base: &Surface, displaced: &Surface) -> Result<[bool; 4]> {
+    let (bb, db) = (base.parameter_bounds(), displaced.parameter_bounds());
+    if bb != db {
+        return Err(invalid(OP_MOVED_SIDES, "the surfaces are not on one box"));
+    }
+    let (su, sv) = (
+        stations(displaced, Direction::U)?,
+        stations(displaced, Direction::V)?,
+    );
+    let (Some(&u0), Some(&u1), Some(&v0), Some(&v1)) =
+        (su.first(), su.last(), sv.first(), sv.last())
+    else {
+        return Err(invalid(OP_MOVED_SIDES, "a surface with an empty box"));
+    };
+    // the high end is read from its own span
+    let side_of = |t: f64, end: f64| if t >= end { Side::Right } else { Side::Left };
+    let moved = |uvs: &mut dyn Iterator<Item = (f64, f64)>| -> Result<bool> {
+        for (u, v) in uvs {
+            let (fu, fv) = (side_of(u, u1), side_of(v, v1));
+            let (p, q) = (base.eval(u, v, fu, fv)?, displaced.eval(u, v, fu, fv)?);
+            let scale = [p.x, p.y, p.z, q.x, q.y, q.z]
+                .iter()
+                .fold(1.0_f64, |m, c| m.max(c.abs()));
+            let off = (p.x - q.x)
+                .abs()
+                .max((p.y - q.y).abs())
+                .max((p.z - q.z).abs());
+            if off > SIDE_ROUNDING * scale {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    Ok([
+        moved(&mut sv.iter().map(|&v| (u0, v)))?,
+        moved(&mut sv.iter().map(|&v| (u1, v)))?,
+        moved(&mut su.iter().map(|&u| (u, v0)))?,
+        moved(&mut su.iter().map(|&u| (u, v1)))?,
+    ])
 }
 
 /// `sur` refined in `dir` with `knots`, unchanged when there are none.

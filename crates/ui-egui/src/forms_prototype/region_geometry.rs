@@ -611,6 +611,7 @@ mod tests {
                     matching: None,
                     symmetry: None,
                     hierarchy: None,
+                    frozen: Default::default(),
                 };
                 let mut app = SolveApp::new(Default::default(), Default::default());
                 app.session.forms_prototype = Some(Box::new(solidcraft_engine::forms_prototype::Form::from_definition(definition, 1, None).unwrap()));
