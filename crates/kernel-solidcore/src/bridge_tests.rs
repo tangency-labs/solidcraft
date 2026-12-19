@@ -307,7 +307,7 @@ fn a_bridge_on_a_rim_chord_reports_the_circular_gap() {
             .collect()
     };
     let sheet = bridge(&row(0.0), &row(1.0), [Continuity::G0; 2], [0.0; 2]).unwrap();
-    let gap = boundary_gap(&sheet, &rim, false).unwrap();
+    let gap = boundary_gap(&sheet, &rim, false, &even(5)).unwrap();
     assert!((gap - expected).abs() < 1e-10, "boundary gap {gap}, circular sagitta {expected}");
 }
 
@@ -332,6 +332,116 @@ fn a_blend_between_closed_rims_lines_their_seams_up() {
             }
         }
     }
+}
+
+#[test]
+fn a_blend_too_coarse_for_its_rims_is_rebuilt_until_its_boundary_lies_on_them() {
+    // Five stations round a closed radius-10 rim are four points of it: the cubic through them
+    // strays from the circle by tenths of a millimetre, so the blend takes more stations.
+    let low = open_tube(0.0, 0.0, 30.0);
+    let high = open_tube(40.0, 0.0, 40.0);
+    let (made, gap) = blend_between(&low, &rim_at(30.0), &high, &rim_at(40.0), [Continuity::G1; 2], [0.0, 0.0], None, None, 5, false).unwrap();
+    assert!(gap <= BLEND_FIT, "the boundary lies on the rims: {gap}");
+    for row in sample_grid(&made, 33, 9).unwrap() {
+        for p in row {
+            assert!((Vec3::new(p.x, p.y, 0.0).len() - 10.0).abs() < 2.0 * BLEND_FIT, "off the wall at {p:?}");
+        }
+    }
+}
+
+#[test]
+fn stations_spread_evenly_along_chains_that_never_turn_and_bunch_gradually_where_they_do() {
+    for count in [2, 5, 41, 641] {
+        let flat = station_fractions(&[0.0; TURN_INTERVALS], count);
+        assert_eq!(flat.len(), count);
+        for (f, e) in flat.iter().zip(even(count)) {
+            assert!((f - e).abs() < 1e-12, "{count} stations: {f} against {e}");
+        }
+    }
+    // One sharp turn a twentieth of the way along: the stations crowd round it, no gap between
+    // them grows past twice the even one, and neighbouring gaps differ by at most a quarter.
+    let mut turn = vec![0.0; TURN_INTERVALS];
+    turn[51] = std::f64::consts::FRAC_PI_2;
+    let placed = station_fractions(&turn, 41);
+    assert_eq!((placed.len(), placed.first().copied(), placed.last().copied()), (41, Some(0.0), Some(1.0)));
+    for w in placed.windows(2) {
+        assert!(w[1] > w[0], "rising: {placed:?}");
+        assert!(w[1] - w[0] <= 2.0 / 40.0 + 1e-12, "a gap of {} in {placed:?}", w[1] - w[0]);
+    }
+    let near = placed.iter().filter(|f| (**f - 0.05).abs() < 0.05).count();
+    assert!(near >= 10, "{near} stations within 0.05 of the turn, 4 when even: {placed:?}");
+    let gaps: Vec<f64> = placed.windows(2).map(|w| w[1] - w[0]).collect();
+    for g in gaps.windows(2) {
+        assert!(g[1] <= 1.25 * g[0] && g[0] <= 1.25 * g[1], "neighbouring gaps {g:?} in {placed:?}");
+    }
+}
+
+#[test]
+fn breaks_become_stations_with_room_either_side() {
+    let flat = even(41);
+    assert_eq!(with_breaks(&flat, &[]), (flat.clone(), vec![]));
+    let (params, breaks) = with_breaks(&flat, &[0.3, 0.3 + 1e-4, 0.511, 0.001]);
+    assert_eq!(breaks.iter().map(|b| params[*b]).collect::<Vec<_>>(), vec![0.3, 0.511]);
+    assert_eq!((params.first().copied(), params.last().copied()), (Some(0.0), Some(1.0)));
+    assert!(params.windows(2).all(|w| w[1] > w[0]), "rising: {params:?}");
+    let ends: Vec<usize> = std::iter::once(0).chain(breaks.iter().copied()).chain(std::iter::once(params.len() - 1)).collect();
+    assert!(ends.windows(2).all(|w| w[1] >= w[0] + 3), "four stations a stretch: {ends:?}");
+    // The station at 0.5 moves to 0.511 and its neighbours stretch with it: the spacing stays even
+    // to within a tenth, where dropping it left a gap half the size of the one beside it.
+    assert_eq!(params.len(), 41);
+    let gaps: Vec<f64> = params.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(gaps.windows(2).all(|g| g[1] <= 1.1 * g[0] && g[0] <= 1.1 * g[1]), "{gaps:?}");
+}
+
+#[test]
+fn a_cubic_free_to_change_its_bend_at_joints_follows_a_path_through_them() {
+    // 10 mm straight, a quarter circle of radius 1, 10 mm straight: the bend jumps at both joints.
+    let quarter = std::f64::consts::FRAC_PI_2;
+    let total = 20.0 + quarter;
+    let at = |f: f64| -> [f64; 3] {
+        let s = f * total;
+        if s <= 10.0 {
+            [s, 0.0, 0.0]
+        } else if s <= 10.0 + quarter {
+            [10.0 + (s - 10.0).det_sin(), 1.0 - (s - 10.0).det_cos(), 0.0]
+        } else {
+            [11.0, 1.0 + s - 10.0 - quarter, 0.0]
+        }
+    };
+    let gap = |p: [f64; 3], q: [f64; 3]| Vec3::new(p[0] - q[0], p[1] - q[1], p[2] - q[2]).len();
+    let miss = |c: &CurveN<3>| (0..=4000).map(|i| f64::from(i) / 4000.0).map(|f| gap(c.eval(f).unwrap().0, at(f))).fold(0.0, f64::max);
+    let flat = even(21);
+    let smooth = CurveN::<3>::interpolate(&flat, &flat.iter().map(|f| at(*f)).collect::<Vec<_>>(), 3).unwrap();
+    let (params, breaks) = with_breaks(&flat, &[10.0 / total, (10.0 + quarter) / total]);
+    assert_eq!(breaks.len(), 2);
+    let broken = piecewise_cubic(&params, &params.iter().map(|f| at(*f)).collect::<Vec<_>>(), &breaks).unwrap();
+    let (smooth_miss, broken_miss) = (miss(&smooth), miss(&broken));
+    assert!(broken_miss < smooth_miss / 10.0, "{broken_miss} on {} stations, {smooth_miss} on 21 without breaks", params.len());
+    for &b in &breaks {
+        let (l, r) = (broken.eval(params[b] - 1e-9).unwrap().1, broken.eval(params[b] + 1e-9).unwrap().1);
+        assert!(gap(l, r) < 1e-6 * total, "one slope at the joint: {l:?} against {r:?}");
+    }
+}
+
+#[test]
+fn a_blend_between_rounded_corners_places_its_stations_at_the_corners() {
+    // Two boxes, each with its top end edge rounded (radius 1), facing across a 10 mm gap. Each
+    // chain runs 39 mm along the top, a quarter circle 1.6 mm long, then 9 mm down the end. With
+    // a station on each joint the blend fits its chains on 75 control points along: the stations
+    // thin out gradually from the corners, one doubling more than packing them there (43).
+    let low = crate::fillet(&box_solid(Vec3::ZERO, Vec3::new(40.0, 10.0, 10.0)).unwrap(), &[Vec3::new(40.0, 5.0, 10.0)], 1.0).unwrap();
+    let high =
+        crate::fillet(&box_solid(Vec3::new(0.0, 20.0, 5.0), Vec3::new(40.0, 30.0, 15.0)).unwrap(), &[Vec3::new(40.0, 25.0, 15.0)], 1.0).unwrap();
+    let corner = 1.0 - std::f64::consts::FRAC_1_SQRT_2;
+    let picks_low = [Vec3::new(20.0, 10.0, 10.0), Vec3::new(40.0 - corner, 10.0, 10.0 - corner), Vec3::new(40.0, 10.0, 5.0)];
+    let picks_high = [Vec3::new(20.0, 20.0, 15.0), Vec3::new(40.0 - corner, 20.0, 15.0 - corner), Vec3::new(40.0, 20.0, 10.0)];
+    let (made, gap) = blend_between(&low, &picks_low, &high, &picks_high, [Continuity::G1; 2], [0.0, 0.0], None, None, 9, false).unwrap();
+    assert!(gap <= BLEND_FIT, "the boundary lies on the chains: {gap}");
+    let r = made.record();
+    let Some(solidcore_record::brep::Surface::Spline { points, .. }) = r.faces.first().map(|f| &f.surface) else {
+        panic!("the blend is no B-spline")
+    };
+    assert!(points.len() <= 78, "{} control points along it", points.len());
 }
 
 #[test]
@@ -520,4 +630,67 @@ fn the_solid_of_two_cylinders_joined_by_a_blend_shells() {
     }
     let grown = crate::offset_solid(&solid, 3.0, false).unwrap_or_else(|e| panic!("outward: {e}"));
     assert_eq!((grown.face_count(), grown.edge_count(), grown.vertex_count()), (5, 7, 4), "outward");
+}
+
+#[test]
+fn a_blend_between_rims_of_unequal_length_meets_them_straight_across() {
+    // Two boxes 3 apart in x, the second 2 lower and starting 5 further back in y: its rim is
+    // 105 long, the first's 100. Past the run-out of three times that overhang each station
+    // pairs points level in y, so every cross-section is the same S in the xz plane, chord
+    // (3, 0, -2), leaving each top face at speed (1 + 2) chord / 3 (crown 2): both ends then
+    // bend at 4 / (3 h^2) with h = chord / 3, which is 12 / 13 per mm, a roll radius of 1.083.
+    // The rims may run either way: stations 7 to 33 are clear of a run-out at either end.
+    let a = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 100.0, 10.0)).unwrap();
+    let b = box_solid(Vec3::new(13.0, -5.0, 0.0), Vec3::new(23.0, 100.0, 8.0)).unwrap();
+    let (made, gap) =
+        blend_between(&a, &[Vec3::new(10.0, 50.0, 10.0)], &b, &[Vec3::new(13.0, 50.0, 8.0)], [Continuity::G1; 2], [2.0, 2.0], None, None, 41, false)
+            .unwrap();
+    assert!(gap < 1e-9, "straight rims: {gap}");
+    let (surf, [[u0, u1], [v0, v1]]) = the_face(&made).unwrap();
+    let want = 12.0 / 13.0;
+    for k in 7..=33 {
+        let u = u0 + (u1 - u0) * k as f64 / 40.0;
+        let (pa, pb) = (surf.point([u, v0]).unwrap(), surf.point([u, v1]).unwrap());
+        assert!((pa.y - pb.y).abs() < 1e-6, "station {k} pairs y = {} with y = {}", pa.y, pb.y);
+        let (bend_a, bend_b) = (section_at(&made, u).2.len(), section_end_at(&made, u).2.len());
+        for bend in [bend_a, bend_b] {
+            assert!((bend - want).abs() < 1e-3 * want, "station {k}: the ends bend at {bend_a} and {bend_b} per mm, {want} square across");
+        }
+    }
+}
+
+#[test]
+fn a_blend_opposite_a_rounded_jog_meets_both_rims_straight_across_clear_of_it() {
+    // A box's top front rim, straight from (0, 0, 10) to (100, 0, 10), blended to the top front
+    // rim of a block 6 out and 4 higher whose front jogs back from y 6 to 14 at x = 40, both
+    // corners of the jog rounded (radius 3). 25 clear of the jog each cross-section meets both
+    // rims straight across; beside it they lean at most 6.5 along x.
+    let low = box_solid(Vec3::new(0.0, -20.0, 0.0), Vec3::new(100.0, 0.0, 10.0)).unwrap();
+    let p = solidcore_record::Vec2::new;
+    let corners = [p(0.0, 6.0), p(40.0, 6.0), p(40.0, 14.0), p(100.0, 14.0), p(100.0, 26.0), p(0.0, 26.0)];
+    let segs = (0..6).map(|i| solidcore_record::Seg2::Line { a: corners[i], b: corners[(i + 1) % 6] }).collect();
+    let region = solidcore_record::Region2 { outer: solidcore_record::Loop2 { segs }, holes: vec![] };
+    let block = crate::extrude(&solidcore_record::Plane::XY, &[region], 0.0, 14.0).unwrap().remove(0);
+    let step = crate::fillet(&block, &[Vec3::new(40.0, 6.0, 7.0), Vec3::new(40.0, 14.0, 7.0)], 3.0).unwrap();
+    let picks = [
+        Vec3::new(20.0, 6.0, 14.0),
+        Vec3::new(39.12, 6.88, 14.0),
+        Vec3::new(40.0, 10.0, 14.0),
+        Vec3::new(40.88, 13.12, 14.0),
+        Vec3::new(70.0, 14.0, 14.0),
+    ];
+    let (made, _) = blend_between(&low, &[Vec3::new(50.0, 0.0, 10.0)], &step, &picks, [Continuity::G1; 2], [0.0; 2], None, None, 41, false).unwrap();
+    let (surf, [[u0, u1], [v0, v1]]) = the_face(&made).unwrap();
+    let (mut worst, mut clear) = (0.0f64, (0.0f64, 0.0));
+    for k in 0..=400 {
+        let u = u0 + (u1 - u0) * f64::from(k) / 400.0;
+        let (pa, pb) = (surf.point([u, v0]).unwrap(), surf.point([u, v1]).unwrap());
+        let drift = (pb.x - pa.x).abs();
+        worst = worst.max(drift);
+        if (pa.x - 40.0).abs() >= 25.0 && (pb.x - 40.0).abs() >= 25.0 && drift > clear.0 {
+            clear = (drift, pa.x);
+        }
+    }
+    assert!(clear.0 < 0.05, "clear of the jog a cross-section leans {} along x at x = {}", clear.0, clear.1);
+    assert!(worst <= 6.5, "the cross-sections lean up to {worst} along x");
 }
