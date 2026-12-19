@@ -943,6 +943,60 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         }
         Ok(output.point_class())
     }
+    fn prepared_split_points(
+        &self,
+        k: &Kernel,
+        faces: [H; 2],
+        uvs: &[Point2],
+        tolerance: f64,
+    ) -> crate::Result<Option<Vec<i32>>> {
+        let [first, second] = faces;
+        if first.b != second.b || first.kind != K_FACE || second.kind != K_FACE {
+            return Ok(None);
+        }
+        let b = self.brep_r(first)?;
+        let Some(results) =
+            crate::beside::work_beside(k, uvs.len(), |wk, i| -> crate::Result<i32> {
+                let &uv = uvs.get(i).ok_or_else(|| invalid("missing split point"))?;
+                wk.work_counters.add_split_face_classification();
+                for (face, side) in [(first, 1), (second, 2)] {
+                    let mut pc = PointClassification::new(tolerance);
+                    let options = PointClassifyOptions {
+                        src_zone_tol_3d: tolerance,
+                        do_boundary_intersections: true,
+                        use_uv_classification: true,
+                        ..PointClassifyOptions::default()
+                    };
+                    crate::query::face::p2::point_classify_prepared(
+                        wk,
+                        b,
+                        fid(face),
+                        uv,
+                        &mut pc,
+                        options,
+                    )?;
+                    if pc.point_class() == PointClassType::Face {
+                        return Ok(side);
+                    }
+                }
+                Ok(0)
+            })
+        else {
+            return Ok(None);
+        };
+        // If a point needs preparation, replay the whole batch in order. A
+        // repair on the first point can affect how a later one is classified.
+        if results.iter().any(|(result, _)| result.is_err()) {
+            k.check_cancelled("classify split points")?;
+            return Ok(None);
+        }
+        let mut sides = Vec::with_capacity(uvs.len());
+        for (result, counted) in results {
+            k.work_counters.add_counted(&counted);
+            sides.push(result?);
+        }
+        Ok(Some(sides))
+    }
     fn set_face_uv_domain(&mut self, face: H, domain: Extent2d) -> Option<()> {
         fp2::set_uv_domain(self.brep_mut(face)?, fid(face), &domain).ok()
     }

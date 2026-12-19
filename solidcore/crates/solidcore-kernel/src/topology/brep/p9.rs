@@ -195,7 +195,7 @@ pub fn find_infinite_region(
             Some(bounds) => bounds,
             None => qbrep::calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?,
         };
-        if shell_to_test.is_none() && supplied_box.is_none() && has_offset_screw_wall(b) {
+        if shell_to_test.is_none() && supplied_box.is_none() && has_screw_wall(b) {
             if let Some(region) = exterior_from_planar_face(k, b, query, &bounds, &regions)? {
                 return Ok(Some(region));
             }
@@ -412,14 +412,20 @@ pub fn find_infinite_region(
     ))
 }
 
-/// Use the extra witness only for bodies with an exact offset screw wall.
-fn has_offset_screw_wall(b: &Brep) -> bool {
+/// A long ray can cross many turns of a screw wall. Try a short exterior
+/// witness at a planar cap first, both for the wall and its normal offset.
+pub(crate) fn has_screw_wall(b: &Brep) -> bool {
+    use crate::surface::procedural_sweep::Motion;
     b.face_list().iter().any(|&face| {
         b.face(face)
             .ok()
             .and_then(|face| face.surface.as_ref())
-            .and_then(Surface::procedural_sweep)
-            .is_some_and(|definition| definition.sweep.normal_offset_source().is_some())
+            .is_some_and(|s| {
+                s.kept_sweep()
+                    .is_some_and(|sweep| matches!(sweep.motion(), Motion::Screw(_)))
+                    || s.procedural_sweep()
+                        .is_some_and(|def| def.sweep.normal_offset_source().is_some())
+            })
     })
 }
 

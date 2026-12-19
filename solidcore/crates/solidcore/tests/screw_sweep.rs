@@ -1934,3 +1934,218 @@ fn issue_30105_a_flank_on_a_tilted_rod_moves_as_on_a_z_rod() {
     // moved into the material by 0.05, the flank takes about 0.05 times its area
     assert!(after < before - 0.5 * 0.05 * area, "{before} -> {after}");
 }
+
+fn m6_external_thread_profile(pitch: f64, radius: f64, z0: f64) -> Vec<Curve> {
+    let h = 3.0_f64.sqrt() / 2.0 * pitch;
+    let root_r = radius - (5.0 / 8.0) * h;
+    let outer_r = radius + 0.1 * pitch;
+    let half_root = pitch / 8.0;
+    let half_outer = half_root + (outer_r - root_r) * det::tan(30.0_f64.to_radians());
+    let pts = [
+        (root_r, -half_root),
+        (outer_r, -half_outer),
+        (outer_r, half_outer),
+        (root_r, half_root),
+    ];
+    pts.iter()
+        .zip(pts.iter().cycle().skip(1))
+        .map(|(&(ar, az), &(br, bz))| {
+            Curve::from(
+                create_line_segment(Point3::new(ar, 0.0, z0 + az), Point3::new(br, 0.0, z0 + bz))
+                    .unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn build_m6_16mm_thread(k: &mut Kernel, runout_turns: f64, left_hand: bool) -> (Brep, Brep) {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::primitive::api_primitives::create_cylinder;
+
+    let pitch = 1.0;
+    let radius = 3.0;
+    let length = 16.0;
+    let turns = length / pitch + 1.0;
+    let shaft = create_cylinder(k, O, radius, length).unwrap();
+    let z0 = if left_hand { length + pitch } else { -pitch };
+    let profile = m6_external_thread_profile(pitch, radius, z0);
+    let h = 3.0_f64.sqrt() / 2.0 * pitch;
+    let fade_offset = (5.0 / 8.0) * h + 0.1 * pitch;
+    let law_vec = if runout_turns > 0.0 {
+        vec![
+            (0.0, 0.0),
+            (turns - runout_turns, 0.0),
+            (turns, fade_offset),
+        ]
+    } else {
+        Vec::new()
+    };
+    let law = (!law_vec.is_empty()).then_some(law_vec.as_slice());
+    let groove = screw_sweep_with(
+        k,
+        &profile,
+        O,
+        Z,
+        if left_hand { -pitch } else { pitch },
+        turns,
+        law,
+        1e-4,
+        Walls::Joined,
+    )
+    .unwrap();
+    let cut = boolean_difference(
+        k,
+        shaft,
+        groove.clone_for_trial_keeping_definitions().unwrap(),
+    )
+    .unwrap();
+    (groove, cut)
+}
+
+/// Check direct screw-sweep assembly and cylinder sections on a 16-turn M6x1 thread
+/// with both hands and both runout settings. Face counts and volumes come from the
+/// original stitched construction.
+#[test]
+fn m6_16mm_external_thread_exact_geometry_and_runout() {
+    for &(runout, expected_tool_faces, expected_cut_faces, expected_vol) in &[
+        (0.0_f64, 72_usize, 55_usize, 367.733_643_899_f64),
+        (2.0_f64, 68_usize, 52_usize, 374.212_918_189_f64),
+    ] {
+        for left_hand in [false, true] {
+            let mut k = Kernel::default();
+            let (groove, mut cut) = build_m6_16mm_thread(&mut k, runout, left_hand);
+            assert!(p2::is_manifold_solid(&groove).unwrap());
+            assert!(p2::is_manifold_solid(&cut).unwrap());
+            assert_eq!(
+                p1::faces(&groove, None).unwrap().len(),
+                expected_tool_faces,
+                "tool faces runout={runout} left_hand={left_hand}"
+            );
+            assert_eq!(
+                p1::faces(&cut, None).unwrap().len(),
+                expected_cut_faces,
+                "cut faces runout={runout} left_hand={left_hand}"
+            );
+            let check = check_brep(&mut k, &mut cut, CheckLevel::Level2).unwrap();
+            assert!(
+                check.lines().is_empty(),
+                "Level2 check failed runout={runout} left_hand={left_hand}: {:?}",
+                check.lines()
+            );
+            let vol = volume(&k, &mut cut);
+            assert!(
+                (vol - expected_vol).abs() <= 1e-5,
+                "volume mismatch runout={runout} left_hand={left_hand}: got {vol}, expected {expected_vol}"
+            );
+        }
+    }
+}
+
+/// Verifies that the read-only parallel `check_brep(Level2)` precomputations produce exact
+/// agreement with serial execution (`CancelToken::after_polls(u64::MAX)`, which forces
+/// `beside::declines`) on both a clean multi-turn threaded solid and a perturbed defective copy.
+#[test]
+fn parallel_and_serial_level2_check_agree_on_clean_and_defective_threads() {
+    use solidcore::kernel::CancelToken;
+
+    let mut k_build = Kernel::default();
+    let (_, clean_template) = build_m6_16mm_thread(&mut k_build, 2.0, false);
+
+    // 1. Clean threaded solid: parallel and serial must both pass with zero reports.
+    let mut clean_par = clean_template
+        .clone_for_trial_keeping_definitions()
+        .unwrap();
+    let mut clean_ser = clean_template
+        .clone_for_trial_keeping_definitions()
+        .unwrap();
+    let mut k_par = Kernel::default();
+    let mut k_ser = Kernel::default();
+    k_ser.set_cancel_token(CancelToken::after_polls(u64::MAX));
+    let rep_par = check_brep(&mut k_par, &mut clean_par, CheckLevel::Level2).unwrap();
+    let rep_ser = check_brep(&mut k_ser, &mut clean_ser, CheckLevel::Level2).unwrap();
+    assert!(rep_par.lines().is_empty());
+    assert_eq!(rep_par.lines(), rep_ser.lines());
+
+    // 2. Deliberately perturbed solid (vertex displaced past tolerance): parallel and serial
+    // must report the exact same defects in the exact same order.
+    let mut bad_template = clean_template
+        .clone_for_trial_keeping_definitions()
+        .unwrap();
+    let first_v = p1::vertices(&bad_template, None).unwrap()[0];
+    bad_template.vertex_mut(first_v).unwrap().point += Vec3::new(0.05, 0.0, 0.0);
+    let mut bad_par = bad_template.clone_for_trial_keeping_definitions().unwrap();
+    let mut bad_ser = bad_template;
+    let mut k_par = Kernel::default();
+    let mut k_ser = Kernel::default();
+    k_ser.set_cancel_token(CancelToken::after_polls(u64::MAX));
+    let bad_rep_par = check_brep(&mut k_par, &mut bad_par, CheckLevel::Level2).unwrap();
+    let bad_rep_ser = check_brep(&mut k_ser, &mut bad_ser, CheckLevel::Level2).unwrap();
+    assert!(
+        !bad_rep_par.lines().is_empty(),
+        "perturbed vertex should produce Level2 validation reports"
+    );
+    assert_eq!(
+        bad_rep_par.lines(),
+        bad_rep_ser.lines(),
+        "parallel and serial Level2 reports diverged on defective body"
+    );
+}
+
+/// Verifies that the parallel and serial (`CancelToken::after_polls(u64::MAX)`, which forces
+/// `beside::declines`) Boolean paths agree on topology, volume, Level2 validation, and work
+/// counters on M6x16 external threads across both hands and both runout settings.
+#[test]
+fn parallel_and_serial_m6_thread_boolean_agree() {
+    use solidcore::kernel::CancelToken;
+
+    for runout in [0.0, 2.0] {
+        for left_hand in [false, true] {
+            let mut k_par = Kernel::default();
+            let (_, mut cut_par) = build_m6_16mm_thread(&mut k_par, runout, left_hand);
+            let mut k_ser = Kernel::default();
+            k_ser.set_cancel_token(CancelToken::after_polls(u64::MAX));
+            let (_, mut cut_ser) = build_m6_16mm_thread(&mut k_ser, runout, left_hand);
+
+            assert_eq!(
+                p1::faces(&cut_par, None).unwrap().len(),
+                p1::faces(&cut_ser, None).unwrap().len()
+            );
+            assert_eq!(
+                p1::edges(&cut_par, None).unwrap().len(),
+                p1::edges(&cut_ser, None).unwrap().len()
+            );
+            assert_eq!(
+                p1::vertices(&cut_par, None).unwrap().len(),
+                p1::vertices(&cut_ser, None).unwrap().len()
+            );
+            let vol_par = volume(&k_par, &mut cut_par);
+            let vol_ser = volume(&k_ser, &mut cut_ser);
+            assert!(
+                (vol_par - vol_ser).abs() <= 1e-11,
+                "volume diverged runout={runout} lh={left_hand}: par={vol_par} ser={vol_ser}"
+            );
+            assert_eq!(
+                k_par.work_counters.face_pairs(),
+                k_ser.work_counters.face_pairs()
+            );
+            assert_eq!(
+                k_par.work_counters.face_intersections(),
+                k_ser.work_counters.face_intersections()
+            );
+            assert_eq!(
+                k_par.work_counters.split_face_classifications(),
+                k_ser.work_counters.split_face_classifications()
+            );
+            assert!(check_brep(&mut k_ser, &mut cut_ser, CheckLevel::Level2)
+                .unwrap()
+                .lines()
+                .is_empty());
+            let chk = check_brep(&mut k_par, &mut cut_par, CheckLevel::Level2).unwrap();
+            assert!(
+                chk.lines().is_empty(),
+                "Level2 failed on parallel cut runout={runout} lh={left_hand}: {:?}",
+                chk.lines()
+            );
+        }
+    }
+}
