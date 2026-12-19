@@ -8574,6 +8574,12 @@ fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
             }
             solidcraft_sketch::CurveKind::Line { a, b } => ends.extend([*a, *b]),
             solidcraft_sketch::CurveKind::Ellipse { m, .. } => ends.push(*m),
+            solidcraft_sketch::CurveKind::EllipticalArc { c, m, a, b, .. } => {
+                ends.extend([*m, *a, *b]);
+                if !closed_centres.contains(c) {
+                    ends.push(*c);
+                }
+            }
             solidcraft_sketch::CurveKind::Spline { pts, .. } => ends.extend(pts.iter().copied()),
             solidcraft_sketch::CurveKind::Conic { a, b, apex, .. } => ends.extend([*a, *b, *apex]),
         }

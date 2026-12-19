@@ -8,5 +8,6 @@ pub mod placement;
 pub mod profile;
 pub mod reach;
 pub mod read;
+pub mod recognition;
 pub mod section;
 pub mod sheet;

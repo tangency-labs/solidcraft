@@ -2011,6 +2011,56 @@ pub fn curve_on_frame(k: &Kernel, frame: &Frame, level: f64, seg: &Seg2) -> Resu
         ));
     }
     let at = |p: Point2| to_world(frame, p, level);
+    // An elliptic rational quadratic is constructed as its analytic support ellipse,
+    // bounded to the conic's own parameter interval when that construction succeeds.
+    // Otherwise retain the exact rational conic; an analytic upgrade must not refuse it.
+    if let Seg2::Conic { a, apex, b, w } = *seg {
+        if let Some(arc) = super::recognition::conic_ellipse(a, apex, b, w)
+            .filter(|arc| w >= std::f64::consts::FRAC_1_SQRT_2 && arc.ratio < 1.0)
+        {
+            let (_, x, y, _) = axes(frame);
+            let radius = arc.major.length();
+            let u = arc.major / radius;
+            let (v, start, end) = if arc.end >= arc.start {
+                (Vec2::new(-u.y, u.x), arc.start, arc.end)
+            } else {
+                (Vec2::new(u.y, -u.x), -arc.start, -arc.end)
+            };
+            let placement =
+                Axis2Placement::new(at(arc.center), x * u.x + y * u.y, x * v.x + y * v.y);
+            let interval = Extent1d::from_min_max(start.to_degrees(), end.to_degrees());
+            match Ellipse::create_canonical(
+                k,
+                &placement,
+                radius,
+                radius * arc.ratio,
+                Some(&interval),
+                None,
+            ) {
+                Ok(ellipse) => return Ok(Curve::from(ellipse)),
+                Err(error) if error.is_unported_or_cancelled() => return Err(error),
+                Err(_) => {} // Keep the original rational conic on construction failure.
+            }
+        }
+    }
+    source_curve_on_frame(k, frame, level, seg)
+}
+
+/// Place a segment without changing its rational representation. Planar booleans use
+/// this entry point so an uncut conic reads back with its stored controls and weight,
+/// rather than controls reconstructed from rounded analytic ellipse parameters.
+///
+/// # Errors
+///
+/// The validation and constructor errors of [`curve_on_frame`].
+pub fn source_curve_on_frame(k: &Kernel, frame: &Frame, level: f64, seg: &Seg2) -> Result<Curve> {
+    if !frame_is_orthonormal(frame) || !level.is_finite() {
+        return Err(SolidError::invalid_input(
+            OP_CURVE,
+            "a frame that is not orthonormal",
+        ));
+    }
+    let at = |p: Point2| to_world(frame, p, level);
     match *seg {
         Seg2::Line { a, b } => Ok(Curve::from(Line::create_line_segment(
             3,

@@ -172,7 +172,7 @@ fn face_working(
     let curves = loops
         .iter()
         .flat_map(|lp| &lp.boundary.segs)
-        .map(|s| kp::curve_on_frame(k, &f, 0.0, s))
+        .map(|s| kp::source_curve_on_frame(k, &f, 0.0, s))
         .collect::<solidcore::Result<Vec<_>>>()?;
     if !tracked {
         return create_planar_faces(k, &curves).map(WorkingSheet::plain);

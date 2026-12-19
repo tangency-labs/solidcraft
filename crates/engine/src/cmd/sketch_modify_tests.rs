@@ -328,18 +328,25 @@ fn explicit_ellipse_break_keeps_closed_profile() {
     let mut s = new_sketch();
     let id = ids(&run(&mut s, "sketch.ellipse", json!({"center": [0,0], "major": [10,0], "minor": [0,4]}))["curves"])[0].clone();
     let area = profiles(&s)[0];
-    // Two distinct places: two pieces. The quarter from (10, 0) to (0, 4) stays one conic; the
-    // other three quarters are one rational spline, not three conics.
+    // Two distinct places split the support ellipse into editable CCW intervals:
+    // one quarter and its three-quarter complement, sharing the same support.
     let out = run(&mut s, "sketch.break", json!({"curve": id, "points": [[10,0], [0,4], [10,0]]}));
     assert_eq!(ids(&out["curves"]).len(), 2, "{out}");
     let after = sketch(&s);
-    let kinds: Vec<&CurveKind> = after.curves.iter().filter(|c| !c.construction).map(|c| &c.kind).collect();
-    assert_eq!(kinds.iter().filter(|k| matches!(k, CurveKind::Conic { .. })).count(), 1, "{kinds:?}");
-    assert_eq!(
-        kinds.iter().filter(|k| matches!(k, CurveKind::Spline { control: true, degree: 2, nurbs: Some(n), .. } if !n.weights.is_empty())).count(),
-        1,
-        "{kinds:?}"
-    );
+    let arcs: Vec<_> = after.curves.iter().enumerate().filter(|(_, c)| !c.construction).collect();
+    assert_eq!(arcs.len(), 2);
+    let mut spans = Vec::new();
+    let mut supports = Vec::new();
+    for (i, curve) in arcs {
+        let CurveKind::EllipticalArc { c, m, r, .. } = curve.kind else {
+            panic!("expected an editable ellipse interval: {:?}", curve.kind);
+        };
+        supports.push((c, m, r));
+        spans.push(after.exact_segs(i).unwrap().len());
+    }
+    assert_eq!(supports[0], supports[1]);
+    spans.sort_unstable();
+    assert_eq!(spans, vec![1, 3]);
     assert_eq!(profiles(&s).len(), 1);
     assert!((profiles(&s)[0] - area).abs() < 1e-6);
     run(&mut s, "edit.undo", json!({}));
@@ -10299,6 +10306,10 @@ fn copy_through_reference(
         kind.map_points(&m);
         let helper_line = cu.spline_guide_owner().is_some();
         let (kind, prefix) = match cu.kind {
+            CurveKind::EllipticalArc { c, m: major, r, a, b } => {
+                let (a, b) = if flip { (m(b), m(a)) } else { (m(a), m(b)) };
+                (CurveKind::EllipticalArc { c: m(c), m: m(major), r: r * scale_r, a, b }, "e")
+            }
             CurveKind::Ellipse { r, .. } => {
                 if let CurveKind::Ellipse { r: slot, .. } = &mut kind {
                     *slot = r * scale_r;
@@ -11147,6 +11158,127 @@ fn bench_offset_leaves_out_corner_tests() {
         let (_, before, after) = measure(sk, picks, id, use_chain);
         println!("| {name} | {before} | {after} | {:.1}x |", before as f64 / after.max(1) as f64);
     }
+}
+
+/// The issue's dimensioned ellipse and chord, trimmed and edited through commands.
+fn trimmed_dimensioned_ellipse() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [15, 0], "minor": [0, 10]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "p1", "b": "origin"}));
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "l1"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "length", "value": "width = 30"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "type": "length", "value": "height = 20"}));
+    run(&mut s, "sketch.line", json!({"points": [[-10, 7.453559925], [10, 7.453559925]], "ids": ["chord"]}));
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "chord"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "chord.start", "b": "e1"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "chord.end", "b": "e1"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["chord"], "type": "length", "value": "20"}));
+    assert_eq!(run(&mut s, "sketch.inspect", json!({}))["dof"], 0, "before trim");
+    run(&mut s, "sketch.trim", json!({"curve": "e1", "at": [5, 9.43]}));
+    assert_eq!(run(&mut s, "sketch.inspect", json!({}))["dof"], 0, "after first cap trim");
+    run(&mut s, "sketch.trim", json!({"curve": "s1", "at": [-5, 9.43]}));
+    assert_eq!(run(&mut s, "sketch.inspect", json!({}))["dof"], 0, "after both cap trims");
+    run(&mut s, "parameters.change", json!({"name": "width", "value": "35"}));
+    assert_eq!(run(&mut s, "sketch.inspect", json!({}))["dof"], 0, "after width edit");
+    s
+}
+
+#[test]
+fn trimmed_dimensioned_ellipse_keeps_its_shape_constraints() {
+    let s = trimmed_dimensioned_ellipse();
+    let sk = sketch(&s);
+    // The kept lower interval includes the negative major-axis extremum. Ellipse
+    // quarters meet there, so this checks exact span endpoints rather than a mesh.
+    let left = sk
+        .curves
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.construction && c.id != "chord")
+        .flat_map(|(i, _)| sk.exact_segs(i).unwrap())
+        .flat_map(|seg| [seg.start().x, seg.end().x])
+        .fold(f64::INFINITY, f64::min);
+    assert!((left + 17.5).abs() < 1e-6, "semi-major axis: {}", -left);
+    let chord = &sk.curves[sk.curve_index("chord").unwrap()];
+    let (a, b) = chord.kind.ends().unwrap();
+    for p in [a, b] {
+        let q = sk.point(p).unwrap();
+        // Width 35, height 20: x²/17.5² + y²/10² = 1.
+        let residual = q.x * q.x / (17.5 * 17.5) + q.y * q.y / 100.0 - 1.0;
+        assert!(residual.abs() < 1e-6, "chord endpoint {q:?}: {residual}");
+    }
+}
+
+#[test]
+fn trimmed_dimensioned_ellipse_profile_and_round_trip() {
+    let mut s = trimmed_dimensioned_ellipse();
+    let saved = s.doc.to_json();
+    let restored = solidcraft_doc::format::read(&saved).unwrap();
+    assert_eq!(restored.to_json(), saved);
+    let loaded = restored.sketch(s.active_sketch.unwrap()).unwrap().clone();
+    let arc = loaded.curves.iter().map(|curve| serde_json::to_value(&curve.kind).unwrap()).find(|kind| kind["type"] == "elliptical_arc").unwrap();
+    let point = |key: &str| loaded.point(arc[key].as_u64().unwrap() as usize).unwrap();
+    assert!((point("c").dist(point("m")) - 17.5).abs() < 1e-6);
+    assert!((arc["r"].as_f64().unwrap() - 10.0).abs() < 1e-6);
+    assert!(point("a").dist(point("b")) > 19.999999);
+    // Under x = A cos(t), y = B sin(t), the area below a horizontal chord
+    // of half-width h is A B (pi/2 + acos(h/A) + (h/A) sqrt(1-(h/A)^2)).
+    let ratio = 10.0_f64 / 17.5;
+    let area = 175.0 * (std::f64::consts::FRAC_PI_2 + ratio.det_acos() + ratio * cad_geom::det::sqrt(1.0 - ratio * ratio));
+    s = Session::new(restored);
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 5}));
+    let actual = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let expected = area * 5.0;
+    assert!((actual - expected).abs() <= expected * 1e-9, "{actual} != {expected}");
+}
+
+/// Whole sketch ellipses also reach the shared conic-to-analytic upgrade. Translation
+/// leaves area unchanged; affine scaling of the unit disc gives volume pi * a * b * h.
+#[test]
+fn whole_sketch_ellipses_extrude_at_small_distant_and_nearly_circular_sizes() {
+    for (center, a, b, h) in [([0.0, 0.0], 0.05, 0.03, 0.1), ([10_000.0, -20_000.0], 15.0, 10.0, 5.0), ([0.0, 0.0], 15.0, 14.999, 5.0)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(
+            &mut s,
+            "sketch.ellipse",
+            json!({
+                "center": center, "major": [center[0] + a, center[1]], "minor_radius": b
+            }),
+        );
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": h}));
+        let measured = run(&mut s, "inspect.measure", json!({}));
+        let actual = measured["total"]["volume_mm3"].as_f64().unwrap();
+        let expected = std::f64::consts::PI * a * b * h;
+        assert!((actual - expected).abs() <= expected * 1e-9, "centre {center:?}, axes {a}, {b}, height {h}: {actual} != {expected}");
+    }
+}
+
+#[test]
+fn broken_ellipse_routes_attachments_to_their_surviving_arc() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [15, 0], "minor": [0, 10]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -10], [0, -20]], "ids": ["tail"]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "tail.start", "b": "e1"}));
+    run(&mut s, "sketch.break", json!({"curve": "e1", "points": [[15, 0], [-15, 0]]}));
+    let sk = sketch(&s);
+    let tail = sk.curve_index("tail").unwrap();
+    let point = sk.curves[tail].kind.ends().unwrap().0;
+    let arc = sk
+        .constraints
+        .iter()
+        .find_map(|constraint| match constraint.kind {
+            ConstraintKind::PointOnCurve { p, c } if p == point => Some(c),
+            _ => None,
+        })
+        .expect("the attachment survives the break");
+    let CurveKind::EllipticalArc { a, b, .. } = sk.curves[arc].kind else {
+        panic!("attachment must reference an elliptical arc");
+    };
+    // The lower CCW half runs from the negative to the positive major extremum.
+    assert!(sk.point(a).unwrap().x < -14.999999);
+    assert!(sk.point(b).unwrap().x > 14.999999);
 }
 
 /// Refs #3281: rounding a corner of the enlarged offset must trim the corner,

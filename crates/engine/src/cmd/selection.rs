@@ -346,7 +346,9 @@ fn sketch_curve_point(s: &Session, sketch: Option<u64>, id: &str) -> Option<Vec3
             let (a, b) = (at(a)?, at(b)?);
             Some(ss.plane.to_world(a.lerp(b, 0.5)))
         }
-        solidcraft_sketch::CurveKind::Circle { c, .. } | solidcraft_sketch::CurveKind::Ellipse { c, .. } => Some(ss.plane.to_world(at(c)?)),
+        solidcraft_sketch::CurveKind::Circle { c, .. }
+        | solidcraft_sketch::CurveKind::Ellipse { c, .. }
+        | solidcraft_sketch::CurveKind::EllipticalArc { c, .. } => Some(ss.plane.to_world(at(c)?)),
         solidcraft_sketch::CurveKind::Arc { c, a, b } => {
             let (centre, a, b) = (at(c)?, at(a)?, at(b)?);
             let radius = (a - centre).len();

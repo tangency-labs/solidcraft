@@ -343,7 +343,7 @@ fn sketch_measure(s: &Session, ss: &SolvedSketch, c: &Constraint, basis: &Plane)
     let on_round = |curve: usize| match sketch.curves.get(curve).map(|c| &c.kind) {
         Some(CurveKind::Circle { c: centre, r }) => Ok(point(*centre)? + Vec2::new(ON_CIRCLE.det_cos(), ON_CIRCLE.det_sin()) * *r),
         Some(CurveKind::Arc { c: centre, a, b }) => Ok(arc_middle(point(*centre)?, point(*a)?, point(*b)?)),
-        Some(CurveKind::Ellipse { .. }) => Err(not_supported()),
+        Some(CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. }) => Err(not_supported()),
         _ => Err(lost(format!("the sketch's curve {curve} is not a circle or an arc"))),
     };
     match &c.kind {

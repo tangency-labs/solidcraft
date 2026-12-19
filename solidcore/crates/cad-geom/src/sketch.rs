@@ -939,6 +939,180 @@ pub fn far_side_along(centre: Vec2, other: Vec2, at: Vec2, dir: Vec2) -> Option<
     Some((toward < 0.0) != (click < 0.0))
 }
 
+/// Parameters of the counter-clockwise ellipse interval from `a` to `b`.
+/// The major-axis endpoint encodes both its radius and rotation.
+#[must_use]
+pub fn ellipse_interval(c: Vec2, m: Vec2, r: f64, a: Vec2, b: Vec2) -> Option<[f64; 2]> {
+    if !a.is_finite() || !b.is_finite() {
+        return None;
+    }
+    let u = m - c;
+    let length = len2d(u);
+    if !length.is_finite() || length <= 0.0 || !r.is_finite() || r <= 0.0 {
+        return None;
+    }
+    let angle = |p: Vec2| {
+        let d = p - c;
+        crate::det::atan2(
+            (u.x * d.y - u.y * d.x) / (length * r),
+            (u.x * d.x + u.y * d.y) / (length * length),
+        )
+    };
+    let start = angle(a).rem_euclid(std::f64::consts::TAU);
+    let sweep = (angle(b) - start).rem_euclid(std::f64::consts::TAU);
+    if !start.is_finite() || !sweep.is_finite() {
+        return None;
+    }
+    let sweep = if sweep == 0.0 {
+        std::f64::consts::TAU
+    } else {
+        sweep
+    };
+    Some([start, start + sweep])
+}
+
+/// Counter-clockwise unit tangent and inward curvature vector on a support ellipse.
+/// Returns `None` for non-finite or degenerate input or arithmetic overflow.
+#[must_use]
+pub fn ellipse_directions(c: Vec2, m: Vec2, r: f64, p: Vec2) -> Option<(Vec2, Vec2)> {
+    let [t, _] = ellipse_interval(c, m, r, p, p)?;
+    let u = m - c;
+    let major = len2d(u);
+    let v = perp(u) * (r / major);
+    let (sin, cos) = crate::det::sin_cos(t);
+    let first = u * -sin + v * cos;
+    let second = u * -cos - v * sin;
+    let speed2 = first.x * first.x + first.y * first.y;
+    if !speed2.is_finite() || speed2 <= 0.0 {
+        return None;
+    }
+    // Removing the tangential acceleration and dividing by speed squared gives dT/ds.
+    let curvature =
+        (second - first * ((second.x * first.x + second.y * first.y) / speed2)) / speed2;
+    let tangent = first / crate::det::sqrt(speed2);
+    (tangent.is_finite() && curvature.is_finite()).then_some((tangent, curvature))
+}
+
+/// Exact rational quadratic spans of an ellipse interval. Splitting at quarter turns
+/// keeps every weight positive and includes the principal extrema as span endpoints.
+#[must_use]
+pub fn ellipse_spans(c: Vec2, m: Vec2, r: f64, [start, end]: [f64; 2]) -> Vec<Seg2> {
+    let u = m - c;
+    let length = len2d(u);
+    if !length.is_finite()
+        || length <= 0.0
+        || !r.is_finite()
+        || r <= 0.0
+        || !start.is_finite()
+        || !end.is_finite()
+        || end <= start
+        || end > start + std::f64::consts::TAU
+    {
+        return Vec::new();
+    }
+    let v = perp(u) * (r / length);
+    let on = |t: f64| c + u * crate::det::cos(t) + v * crate::det::sin(t);
+    let quarter = std::f64::consts::FRAC_PI_2;
+    let mut cuts = vec![start];
+    let next = (start / quarter).floor() + 1.0;
+    for i in 0..4 {
+        let t = (next + f64::from(i)) * quarter;
+        if t < end {
+            cuts.push(t);
+        }
+    }
+    cuts.push(end);
+    cuts.windows(2)
+        .filter_map(|pair| {
+            let [a, b] = *pair else { return None };
+            let half = (b - a) * 0.5;
+            let middle = a + half;
+            let w = crate::det::cos(half);
+            Some(Seg2::Conic {
+                a: on(a),
+                apex: c + (u * crate::det::cos(middle) + v * crate::det::sin(middle)) / w,
+                b: on(b),
+                w,
+            })
+        })
+        .collect()
+}
+
+/// Clamped quadratic NURBS data for the exact conic spans of an ellipse interval.
+#[must_use]
+pub fn ellipse_nurbs(
+    c: Vec2,
+    m: Vec2,
+    r: f64,
+    interval: [f64; 2],
+) -> Option<(Vec<Vec2>, Vec<f64>, Vec<f64>)> {
+    let spans = ellipse_spans(c, m, r, interval);
+    let mut points = Vec::new();
+    let mut weights = Vec::new();
+    let mut knots = vec![0.0; 3];
+    for (i, span) in spans.iter().enumerate() {
+        let Seg2::Conic { a, apex, b, w } = *span else {
+            return None;
+        };
+        if i == 0 {
+            points.push(a);
+            weights.push(1.0);
+        }
+        points.extend([apex, b]);
+        weights.extend([w, 1.0]);
+        if i + 1 < spans.len() {
+            knots.extend([(i + 1) as f64; 2]);
+        }
+    }
+    if points.is_empty() {
+        return None;
+    }
+    knots.extend([spans.len() as f64; 3]);
+    Some((points, knots, weights))
+}
+
+/// The chosen extension end, first candidate ahead inside the ellipse's missing interval,
+/// and the exact target. With no intervening candidate, grow halfway across that gap.
+#[must_use]
+pub fn ellipse_extension(
+    c: Vec2,
+    m: Vec2,
+    r: f64,
+    a: Vec2,
+    b: Vec2,
+    pick: Vec2,
+    candidates: &[Vec2],
+) -> Option<(bool, Vec2, Option<usize>)> {
+    let [start, end] = ellipse_interval(c, m, r, a, b)?;
+    let at_end = len2d(pick - b) <= len2d(pick - a);
+    let gap = std::f64::consts::TAU - (end - start);
+    let origin = if at_end { end } else { start };
+    let mut best = None;
+    for (i, &q) in candidates.iter().enumerate() {
+        if q == a || q == b {
+            continue;
+        }
+        let [t, _] = ellipse_interval(c, m, r, q, q)?;
+        let travel = if at_end { t - origin } else { origin - t }.rem_euclid(std::f64::consts::TAU);
+        if travel > 0.0 && travel < gap && best.is_none_or(|(_, old)| travel < old) {
+            best = Some((i, travel));
+        }
+    }
+    let travel = best.map_or(gap * 0.5, |(_, travel)| travel);
+    let t = if at_end {
+        origin + travel
+    } else {
+        origin - travel
+    };
+    let u = m - c;
+    let v = perp(u) * (r / len2d(u));
+    Some((
+        at_end,
+        c + u * crate::det::cos(t) + v * crate::det::sin(t),
+        best.map(|(i, _)| i),
+    ))
+}
+
 /// The line from `a` to `b` moved `distance` to its left (negative: to its right), as an offset
 /// copies it; `None` where the two points have no direction between them.
 pub fn line_copy(a: Vec2, b: Vec2, distance: f64) -> Option<(Vec2, Vec2)> {
@@ -1203,6 +1377,28 @@ mod tests {
         assert!(!far(o, left, None) && !far(o, right, None));
         let below = Vec2::new(0.0, -20.0);
         assert!(far(below, left, Some(Vec2::X)) && !far(below, right, Some(Vec2::X)));
+    }
+
+    #[test]
+    fn elliptical_arc_directions_and_invalid_endpoints() {
+        // At the major endpoint x=A, curvature is A/B² towards the centre.
+        // A=15 gives 0.15 for B=10 and 0.6 for B=5; both tangents are +Y.
+        for (minor, expected) in [(10.0, 0.15), (5.0, 0.6)] {
+            let (t, k) = ellipse_directions(
+                Vec2::ZERO,
+                Vec2::new(15.0, 0.0),
+                minor,
+                Vec2::new(15.0, 0.0),
+            )
+            .unwrap();
+            assert!((t.x).abs() < 1e-12 && (t.y - 1.0).abs() < 1e-12);
+            assert!((k.x + expected).abs() < 1e-12 && k.y.abs() < 1e-12);
+        }
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let q = Vec2::new(bad, 0.0);
+            assert!(ellipse_interval(Vec2::ZERO, Vec2::X, 1.0, q, Vec2::Y).is_none());
+            assert!(ellipse_interval(Vec2::ZERO, Vec2::X, 1.0, Vec2::Y, q).is_none());
+        }
     }
 
     /// Along x, of (3, 0), (-2, 5), (7, 1) and (-2, -4) the first farthest back is (-2, 5) and

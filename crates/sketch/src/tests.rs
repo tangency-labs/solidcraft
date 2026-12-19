@@ -6316,6 +6316,27 @@ mod line_batch {
     }
 }
 
+#[test]
+fn elliptical_arc_has_two_endpoint_parameters_and_round_trips() {
+    let mut sk = Sketch::new();
+    let c = sk.add_point(v(2.0, 3.0), None).unwrap();
+    let m = sk.add_point(v(17.0, 3.0), None).unwrap();
+    let a = sk.add_point(v(17.0, 3.0), None).unwrap();
+    let b = sk.add_point(v(2.0, 13.0), None).unwrap();
+    let curve = sk.add_curve(CurveKind::EllipticalArc { c, m, r: 10.0, a, b }, None).unwrap();
+    let report = solve(&mut sk);
+    assert!(report.ok(), "{report:?}");
+    assert_eq!(report.dof, 7, "five support variables and two endpoint parameters");
+    assert_eq!(sk.curves[curve].kind.ends(), Some((a, b)));
+    let json = serde_json::to_string(&sk).unwrap();
+    let loaded: Sketch = serde_json::from_str(&json).unwrap();
+    assert_eq!(loaded.curves[curve].kind, sk.curves[curve].kind);
+    let segs = sk.exact_segs(curve).unwrap();
+    assert_eq!(segs.len(), 1);
+    assert!(segs[0].start().dist(sk.point(a).unwrap()) < 1e-12);
+    assert!(segs[0].end().dist(sk.point(b).unwrap()) < 1e-12);
+}
+
 /// A line from the origin held perpendicular to an exact horizontal line is exactly vertical,
 /// however the profile tied to its far end was drawn. LM stops once every residual is below
 /// its tolerance, and a perpendicular's residual has no length in it: it left the line
@@ -6398,4 +6419,18 @@ fn crossing_loops_of_a_large_simple_polygon_search_for_no_curve() {
     ID_SEARCHES.with(|c| c.set(0));
     assert_eq!(crossing_loops(&sk), Vec::new());
     assert_eq!(ID_SEARCHES.with(std::cell::Cell::get), 0, "id searches in the crossing check");
+}
+
+#[test]
+fn elliptical_arcs_with_unequal_curvature_are_not_smooth() {
+    let mut sk = Sketch::new();
+    let c = sk.add_point(Vec2::ZERO, None).unwrap();
+    let m = sk.add_point(v(15.0, 0.0), None).unwrap();
+    let joint = sk.add_point(v(15.0, 0.0), None).unwrap();
+    let top = sk.add_point(v(0.0, 10.0), None).unwrap();
+    let bottom = sk.add_point(v(0.0, -5.0), None).unwrap();
+    let a = sk.add_curve(CurveKind::EllipticalArc { c, m, r: 10.0, a: joint, b: top }, None).unwrap();
+    let b = sk.add_curve(CurveKind::EllipticalArc { c, m, r: 5.0, a: bottom, b: joint }, None).unwrap();
+    // The major endpoint has curvature A/B²: 15/100 versus 15/25.
+    assert!(kind_residual(&sk, &ConstraintKind::Smooth { a, b }) > CONSISTENT);
 }

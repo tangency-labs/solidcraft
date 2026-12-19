@@ -215,6 +215,7 @@ fn unmeasured_curve(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> 
     match ss.sketch.curves.get(ss.sketch.curve_index(id)?)?.kind {
         CurveKind::Line { .. } | CurveKind::Circle { .. } | CurveKind::Arc { .. } => None,
         CurveKind::Ellipse { .. } => Some("ellipse"),
+        CurveKind::EllipticalArc { .. } => Some("elliptical arc"),
         CurveKind::Spline { .. } => Some("spline"),
         CurveKind::Conic { .. } => Some("conic"),
     }
