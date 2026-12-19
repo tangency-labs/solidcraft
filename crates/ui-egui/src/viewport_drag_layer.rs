@@ -76,9 +76,9 @@ pub(super) fn follow(app: &mut SolveApp) -> bool {
 /// again.
 pub(super) fn holds_pointer(app: &SolveApp, layered: bool, manipulator_dragging: bool) -> bool {
     let move_layer = crate::dialogs_move::drawn_as_layer(app) && (manipulator_dragging || crate::dialogs_move::dragging(app));
-    // a part dragged in Assemble mode drawn as the layer holds the pointer as the triad does (#35177)
-    let part_drag = layered && crate::occurrence_drag::active(app);
-    ((layered && manipulator_dragging) || part_drag || move_layer) && !app.preferences.move_drag_highlights
+    // (a part dragged in Assemble mode keeps picking under the pointer, as on main: holding the
+    // pointer there would change a default, #35185 review)
+    ((layered && manipulator_dragging) || move_layer) && !app.preferences.move_drag_highlights
 }
 
 fn transform(delta: &Mat) -> [[f32; 4]; 4] {

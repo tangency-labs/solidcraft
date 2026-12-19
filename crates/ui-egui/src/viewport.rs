@@ -130,6 +130,15 @@ pub(crate) struct ViewScenes {
     origin_hidden_postponed: std::sync::atomic::AtomicBool,
 }
 
+#[cfg(test)]
+impl ViewportState {
+    /// The drag layer drawn now, by the key its scene was built for; `None` when no drag is drawn
+    /// as a layer.
+    pub(crate) fn drag_layer_for_test(&self) -> Option<u64> {
+        self.drag.as_ref().map(|_| self.moving_key)
+    }
+}
+
 impl ViewScenes {
     /// Drop a closed view's caches once. A later swap reactivates its fresh upload slots.
     pub(crate) fn retire_uploads(&mut self) {
