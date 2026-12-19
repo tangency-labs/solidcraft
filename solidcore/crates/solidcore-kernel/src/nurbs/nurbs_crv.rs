@@ -440,9 +440,10 @@ pub fn knots_fixup_would_move(knots: &[f64], tol2d: f64) -> Option<[f64; 2]> {
 /// The first of the two pairs a knot `t` inserted into `knots` makes with its neighbours
 /// (the lower first) that [`fixup_knot_vector`] at `tol2d` would change, each read as
 /// [`knots_fixup_would_move`] reads a pair, at the scale of the ends of `knots` (not
-/// upstream). If the split interval already needs repair it stays the caller's responsibility.
-/// A short interval elsewhere matters only if spreading it moves the proposed knot, either
-/// when building the surface or when copying it. Name the pair on the side that pushed it.
+/// upstream). Read both new intervals even when the old span needs repair.
+/// Name the pair that pushes the station during construction or copying. If a
+/// pair still needs spreading on the copy, report that pair. Only a fixed knot
+/// vector guarantees that later copies cannot move the station.
 /// On knots the fix-up keeps, this names the pair [`knots_fixup_would_move`]
 /// names on the knots with `t` inserted. A `t` bit for bit equal to a knot makes no new
 /// pair, and one outside the knots' range falls in none.
@@ -458,30 +459,32 @@ pub fn knot_insertion_fixup_would_move(knots: &[f64], t: f64, tol2d: f64) -> Opt
         knots.get(at.checked_sub(1)?).copied()?,
         knots.get(at).copied()?,
     ];
-    if moves(&split) {
+    let [a, b] = split;
+    if a.to_bits() == t.to_bits() {
         return None;
     }
-    let [a, b] = split;
     if let Some(pair) = [[a, t], [t, b]].into_iter().find(moves) {
         return Some(pair);
     }
-    if a.to_bits() == t.to_bits() || knots_already_fixed(knots, tol2d, zero) {
+    if knots_already_fixed(knots, tol2d, zero) {
         return None;
     }
-    // Construction and copy each fix up the knots from low to high. A short pair
-    // above the new knot can push its upper neighbour down on construction, too
-    // late to affect the new knot until the copy. Only simulate these passes
-    // when the original vector needs repair.
+    // A short pair can push its lower neighbour down too late to affect the
+    // station until a later copy. Follow the actual fix-up to a fixed point.
+    // Bound the work on a rail that cannot settle. Exhausting the budget is
+    // not proof of stability: report the pair that still needs repair.
     let mut with = knots.to_vec();
     with.insert(at, t);
-    for _ in 0..2 {
-        fixup_knot_vector(&mut with, tol2d);
+    for _ in 0..with.len() {
+        if fixup_knot_vector_observed(&mut with, tol2d) {
+            return None;
+        }
         let moved = *with.get(at)?;
         if moved.to_bits() != t.to_bits() {
             return Some(if moved < t { [t, b] } else { [a, t] });
         }
     }
-    None
+    knots_fixup_would_move(&with, tol2d)
 }
 
 /// [`fixup_knot_vector`] on the knots of `c` (and, with `collect_source`, whether its
@@ -2975,7 +2978,10 @@ mod tests {
         assert_eq!(knot_insertion_fixup_would_move(&clean, station, tol), named);
         let before = [0.0, 0.0, 1e-8, near, 1.0, 1.0];
         assert_eq!(knot_insertion_fixup_would_move(&before, mid, tol), None);
-        assert_eq!(knot_insertion_fixup_would_move(&held, 5e-9, tol), None);
+        assert_eq!(
+            knot_insertion_fixup_would_move(&held, 5e-9, tol),
+            Some([0., 5e-9])
+        );
         let kept = [0.0, 0.0, 0.5, 1.0, 1.0];
         for t in [0.25, 0.5, 0.5 + 1e-9, 0.5 - 1e-14, 1.0 - 1e-9] {
             let mut with = kept.to_vec();

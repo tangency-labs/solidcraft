@@ -323,7 +323,7 @@ impl core::fmt::Display for TraceFailure {
             ),
             Self::KnotUnionTooClose { knots: [a, b] } => write!(
                 f,
-                "the knot union of the rails and centre line has knots {a} and {b}, too close for \
+                "the section knots {a} and {b} are too close for \
                  a B-spline to keep both"
             ),
             Self::LawCornerEndMissing { piece } => {
