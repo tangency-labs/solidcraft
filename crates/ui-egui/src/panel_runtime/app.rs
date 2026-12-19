@@ -1864,9 +1864,10 @@ impl crate::SolveApp {
             backdrop.edge_frame(solidcraft_theme::Tokens::get().panel),
             ui.available_rect_before_wrap(),
         );
-        if crate::timeline::naming_at_work() {
+        if crate::timeline::name_followed(self) {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
+        crate::feature_dims::show_waiting(self);
         crate::timeline::follow_view_pick(self);
         crate::dialogs::sync_feature_edit(self);
         if cfg!(not(target_arch = "wasm32")) && self.preferences.agent_chat_popped {

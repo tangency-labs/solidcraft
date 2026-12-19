@@ -249,6 +249,7 @@ fn hover_lights_what_a_click_would_pick() {
     let (_, cube) = stacked(&mut h);
     let top = face(&h, "Base", true);
     set_mode(&mut h, PickMode::Features);
+    name_under(&mut h, &top);
     let shown = |h: &Harness, sel: Sel| crate::viewport::displayed_selection(&h.app, &sel);
     let lit = crate::selection_mode::hovered(&h.app, Some(&top));
     assert!(!lit.is_empty() && lit.iter().all(|s| matches!(s, Sel::Face { .. })), "{lit:?}");
@@ -262,6 +263,62 @@ fn hover_lights_what_a_click_would_pick() {
     h.frames(1);
     assert!(h.app.dialog.is_some());
     assert!(crate::selection_mode::hovered(&h.app, Some(&top)).is_empty());
+}
+
+/// Puts the pointer on `hit` and has the face names its light needs worked out, as the frames after
+/// do.
+fn name_under(h: &mut Harness, hit: &Hit) {
+    crate::timeline::finish_naming();
+    h.app.viewport.hover = Some(hit.clone());
+    crate::timeline::name_followed(&h.app);
+    crate::timeline::finish_naming();
+}
+
+/// In the Features mode the pointer over a body nobody named, as after a command, works out no
+/// face names: nothing lights at first, then the faces of the face's own feature once a thread has
+/// worked the names out, the pointer holding still. A click does not settle for less meanwhile: it
+/// takes the face's own feature, not the one that made the body.
+#[test]
+fn hovering_in_the_features_mode_does_not_name_a_body_nobody_named() {
+    use solidcraft_engine::doc::naming::{face_names, face_names_ready};
+    let plate = || {
+        let mut h = Harness::new();
+        set_mode(&mut h, PickMode::Features);
+        h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Base"})).unwrap();
+        h.app.run("solid.hole", json!({"position": [30, 20, 10], "diameter": 8, "depth": "10 mm"})).unwrap();
+        let ids: Vec<u64> = h.app.session.doc.features.iter().map(|f| f.id).collect();
+        crate::timeline::finish_naming();
+        (h, ids[0], ids[1])
+    };
+    // The hole's wall, found on another plate, so nobody asks these for their names.
+    let (twin, _, made) = plate();
+    let twin = crate::open_meshing::session_world(&twin.app.session);
+    let index = face_names(twin.body("Base").unwrap())
+        .iter()
+        .position(|name| solidcraft_engine::doc::persistent_name::made_by(name) == Some(made))
+        .expect("the hole's wall");
+    let wall = Hit::Face { body: "Base".into(), index, point: Vec3::new(34.0, 20.0, 5.0) };
+    let named = |h: &Harness| face_names_ready(crate::open_meshing::session_world(&h.app.session).body("Base").unwrap()).is_some();
+
+    let (mut h, _, hole) = plate();
+    h.app.viewport.hover = Some(wall.clone());
+    assert!(!named(&h), "nobody named the body");
+    assert!(crate::selection_mode::hovered(&h.app, Some(&wall)).is_empty(), "nothing lights while the feature is not known");
+    let known = crate::viewport::followed_names_known(&h.app);
+    assert!(!named(&h), "the hover worked the names out");
+    assert!(crate::timeline::name_followed(&h.app), "a thread works them out, and the window keeps drawing");
+    crate::timeline::finish_naming();
+    assert!(named(&h));
+    assert_ne!(crate::viewport::followed_names_known(&h.app), known, "the highlight is made again");
+    let lit = crate::selection_mode::hovered(&h.app, Some(&wall));
+    assert!(!lit.is_empty(), "the feature's faces light");
+    assert_eq!(lit, crate::viewport::displayed_selection(&h.app, &Sel::Feature { id: hole }));
+
+    let (h, block, hole) = plate();
+    let hover = crate::selection_mode::whole_pick(&h.app, "Base", index, crate::selection_mode::For::Hover);
+    assert_eq!(hover, Some(Sel::Feature { id: block }), "the body's feature stands in under the pointer");
+    assert!(!named(&h));
+    assert_eq!(picks(&h, &wall), Some(Sel::Feature { id: hole }), "a click takes the face's own");
 }
 
 /// A real click on the model selects the mode's object; Select Other offers a body behind a face
