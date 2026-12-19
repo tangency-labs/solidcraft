@@ -1399,7 +1399,7 @@ pub(crate) fn fits(a: Accept, s: &Sel) -> bool {
         Sel::ExternalSketchPoint { .. } => a & selection::EXTERNAL_POINTS != 0,
         // A point on another copy of a part: a joint's origin there.
         Sel::PlacedSketchPoint { .. } => a & selection::SNAP_POINTS != 0,
-        Sel::Drawing { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } | Sel::Occurrence { .. } => false,
+        Sel::Drawing { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } | Sel::Occurrence { .. } | Sel::JointOrigin { .. } => false,
     }
 }
 
@@ -2647,8 +2647,6 @@ impl Dialog {
                     "Distance"
                 } else if self.extra.get("type").and_then(Value::as_str) == Some("chord") {
                     "Chord length"
-                } else if matches!(self.extra.get("type").and_then(Value::as_str), Some("curvature" | "g2")) {
-                    "Equivalent Radius"
                 } else {
                     "Radius"
                 };
@@ -5426,6 +5424,33 @@ fn switch_pattern_type(d: &mut Dialog, session: &Session, cur: usize, ty: usize)
     if let (Some(slot), Some(objects)) = (next.inputs.first_mut(), objects) {
         *slot = objects;
     }
+    // The Quantity typed, and the pitch a rectangular and a path pattern share, stay as typed
+    // when the pattern type changes (owner, 2026-12-17). A path pattern's `spacing` is its pitch
+    // only at Spacing: at Distance (`distance` in its options) it is the first-to-last extent,
+    // which is not a pitch, so it neither goes nor is overwritten.
+    let (typed_count, typed_spacing) = match &d.kind {
+        Kind::PatternRect { count, spacing, .. } => (Some(count.clone()), Some(spacing.clone())),
+        Kind::PathPattern { count, spacing, .. } => (Some(count.clone()), (!d.extra.contains_key("distance")).then(|| spacing.clone())),
+        Kind::PatternCirc { count, .. } => (Some(count.clone()), None),
+        _ => (None, None),
+    };
+    let next_is_pitch = !next.extra.contains_key("distance");
+    match &mut next.kind {
+        Kind::PatternRect { count, spacing, .. } | Kind::PathPattern { count, spacing, .. } => {
+            if let Some(typed) = typed_count {
+                *count = typed;
+            }
+            if let Some(typed) = typed_spacing.filter(|_| next_is_pitch) {
+                *spacing = typed;
+            }
+        }
+        Kind::PatternCirc { count, .. } => {
+            if let Some(typed) = typed_count {
+                *count = typed;
+            }
+        }
+        _ => {}
+    }
     let last = PatternDraft {
         kind: std::mem::replace(&mut d.kind, next.kind),
         inputs: std::mem::replace(&mut d.inputs, next.inputs),
@@ -5697,7 +5722,7 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
             tr!("dialog.selection_profile", sketch = &sketch_name(*sketch), number = &index.saturating_add(1).to_string())
         }
         Sel::Plane { name, .. } => names.label(name).to_string(),
-        Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. } | Sel::Body { name } => name.clone(),
+        Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. } | Sel::Body { name } | Sel::JointOrigin { name } => name.clone(),
         Sel::Face { body, index, .. } if axis => format!("{body} · face {index} axis"),
         // Points picked on one face are told apart by where they are (#24384).
         Sel::Face { body, index, point } if inp.places => format!("{body} · face {index} · {}", crate::snap_wake::label(*point)),
@@ -8968,7 +8993,12 @@ pub(crate) struct ModeDrafts {
     picks: std::collections::BTreeMap<&'static str, SelInput>,
     extend_to_face: Option<Value>,
     second_to_object: bool,
-    start_offsets: [String; 3],
+    /// The Start offset while Profile Plane hides it (or Profile Plane's own while it is shown).
+    start_offset: String,
+    /// Path Pattern: the length of the Distance Type not shown (a pitch or an extent).
+    path_length_other: Option<String>,
+    /// Coil: the height of the measure not shown (centre line or overall).
+    coil_height_other: Option<String>,
     pub(crate) surface_directions: [Option<usize>; 2],
     fillet_stations: Vec<crate::tool_form::draft_id::DraftId>,
 }
@@ -9423,18 +9453,19 @@ fn usable_fillet_radius(app: &SolveApp, text: &str) -> Option<String> {
     (v.is_finite() && v > 1e-9).then_some(text.to_string())
 }
 
-/// The radius a new (not edited) constant Fillet was applied with, for the next new Fillet.
+/// The radius a new (not edited) constant Fillet, at Tangent (G1) or Curvature (G2), was applied
+/// with, for the next new Fillet. The field keeps what was typed through every type switch, so
+/// another type's size (a chord, two distances) is what was typed for that type, not a radius.
 fn remembered_fillet_radius(app: &SolveApp, d: &Dialog) -> Option<String> {
     let Kind::Fillet { radius, chamfer, .. } = &d.kind else { return None };
     if d.editing.is_some() || *chamfer {
         return None;
     }
-    let constant_radius = if d.extra.get("type").and_then(Value::as_str).is_some_and(|kind| kind != "constant") {
-        d.extra.get("_fillet_size_drafts")?.get("constant")?.as_str()?
-    } else {
-        radius.as_str()
-    };
-    usable_fillet_radius(app, constant_radius)
+    let round = d.extra.get("type").and_then(Value::as_str).is_none_or(|kind| matches!(kind, "constant" | "curvature" | "g2"));
+    if !round {
+        return None;
+    }
+    usable_fillet_radius(app, radius)
 }
 
 /// A feature's length as its edit field shows it. A bare number is kept in millimetres: where the

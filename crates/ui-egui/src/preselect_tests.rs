@@ -2079,7 +2079,9 @@ fn path_pattern_editor(params: serde_json::Value) -> crate::scenario::Harness {
 }
 
 /// #32876: the window has a Distance Type choice. Extent sends the length as `distance`, the
-/// way from the first copy to the last; Spacing sends it as `spacing` again.
+/// way from the first copy to the last; Spacing sends it as `spacing` again. A pitch is not an
+/// extent (owner, 2026-12-17: a mode switch never relabels a value), so Extent starts at the
+/// dialog's own 20 mm, not the saved `pitch`, and Spacing gets `pitch` back.
 #[test]
 fn path_pattern_window_switches_between_spacing_and_extent() {
     let mut h = path_pattern_editor(json!({"bodies":["Pin"],"spacing":"pitch"}));
@@ -2091,15 +2093,22 @@ fn path_pattern_window_switches_between_spacing_and_extent() {
     assert!(sent(&h).get("distance").is_none());
     h.step(&json!({"widget":"Extent"})).unwrap();
     h.frames(3);
-    assert_eq!(sent(&h)["distance"], "pitch", "{}", sent(&h));
+    assert_eq!(sent(&h)["distance"], "20 mm", "{}", sent(&h));
     assert!(sent(&h).get("spacing").is_none(), "{}", sent(&h));
     h.step(&json!({"widget":"Spacing"})).unwrap();
     h.frames(3);
     assert_eq!(sent(&h)["spacing"], "pitch");
     assert!(sent(&h).get("distance").is_none());
-    // Extent, then OK: three copies over 10 mm, the last 10 mm from the first.
+    // Extent again finds its own 20 mm; then OK saves an extent pattern.
     h.step(&json!({"widget":"Extent"})).unwrap();
     h.frames(3);
+    assert_eq!(sent(&h)["distance"], "20 mm", "{}", sent(&h));
+    // Typed there: three copies over 10 mm, the last 10 mm from the first.
+    if let Some(crate::dialogs::Kind::PathPattern { spacing, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *spacing = "pitch".into();
+    }
+    h.frames(2);
+    assert_eq!(sent(&h)["distance"], "pitch", "{}", sent(&h));
     h.step(&json!({"widget":"OK"})).unwrap();
     h.frames(3);
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
@@ -2361,16 +2370,17 @@ fn pattern_and_mirror_switch_from_bodies_to_features_on_feature_pick() {
     assert_eq!(d.other_objects[0], vec![Sel::Body { name: "Body1".into() }]);
 }
 
-/// The canvas names the G2 size correctly and edits the same value when the feature is reopened.
+/// The canvas names the G2 size Radius, as the field and the G1 round do (owner, 2026-12-17), and
+/// edits the same value when the feature is reopened.
 #[test]
-fn curvature_canvas_value_uses_equivalent_radius_when_created_and_reopened() {
+fn curvature_canvas_value_is_the_radius_when_created_and_reopened() {
     for style in ["curvature", "g2"] {
         let mut app = boxed();
         let e = edge(&app, Vec3::new(20.0, 0.0, 20.0));
         let mut d = start(&mut app, vec![e], "solid.fillet");
         d.extra.insert("type".into(), json!(style));
         let (label, kind, value) = d.primary().unwrap();
-        assert_eq!((label, kind), ("Equivalent Radius", ValueKind::Length));
+        assert_eq!((label, kind), ("Radius", ValueKind::Length));
         *value = "3 mm".into();
         let (command, params) = apply_commands(&app, &d).unwrap().remove(0);
         assert_eq!(params["radius"], json!("3 mm"), "the canvas edits the actual command value");
@@ -2378,7 +2388,7 @@ fn curvature_canvas_value_uses_equivalent_radius_when_created_and_reopened() {
         let feature = app.session.doc.features.last().unwrap().id;
         let mut reopened = crate::dialogs::for_feature(&app, feature, None).unwrap();
         let (label, kind, value) = reopened.primary().unwrap();
-        assert_eq!((label, kind), ("Equivalent Radius", ValueKind::Length));
+        assert_eq!((label, kind), ("Radius", ValueKind::Length));
         assert_eq!(value.as_str(), "3 mm");
     }
     for (command, label) in [("solid.fillet", "Radius"), ("solid.chamfer", "Distance")] {
