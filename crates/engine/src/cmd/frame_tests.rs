@@ -13123,3 +13123,22 @@ fn end_plate_mating_hostile_params_never_panic() {
         assert_eq!(s.doc.to_json(), before, "{p} changed the design");
     }
 }
+
+/// #35163: a gap to a surface body of two faces meeting at a sharp corner trims the bar short of the face
+/// it meets, instead of failing in the kernel's split.
+#[test]
+fn a_gap_to_a_sheet_with_a_sharp_corner_trims_short_of_it() {
+    let mut s = Session::default();
+    let bar = members_3d(&mut s, "Bar", &[([0.0, 0.0, 0.0], [100.0, 0.0, 0.0])]);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "L"}));
+    run(&mut s, "sketch.line", json!({"points": [[200, -100], [200, 100], [300, 100]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "L", "distance": 100, "direction": "symmetric", "body_name": "Sheet", "curves": ["l1", "l2"]}));
+    run(&mut s, "frame.trim", json!({"members": bar, "to": {"body": "Sheet"}, "gap": 2}));
+    // The sheet is a surface with no volume, so read the bar from the measure by itself.
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let bar = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Bar").unwrap();
+    let (end, volume) = (f(&bar["bbox"]["max"][0]), f(&bar["volume_mm3"]));
+    assert!((end - 198.0).abs() < 1e-3, "the bar ends at x = {end}");
+    assert!((volume - 2025.0 * 198.0).abs() < 1.0, "volume {volume}");
+}
