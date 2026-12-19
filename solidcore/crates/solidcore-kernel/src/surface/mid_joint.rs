@@ -2083,6 +2083,41 @@ mod tests {
     }
 
     #[test]
+    fn a_move_meets_its_neighbours_on_the_directions_unitize_gives_to_the_last_bit() {
+        // The trapezium (0, 0), (10, 0), (13, 1), (-3, 1): its bottom moved onto y = -0.7 meets
+        // the side from (-3, 1) along (3, -1) at x = -3 + 3 * 1.7 = 2.1, and the side from
+        // (10, 0) along (3, 1) at x = 10 - 3 * 0.7 = 7.9. Each corner is the crossing on a
+        // direction made unit by `Vec3::unitize`, as every move made it before #24285, so a
+        // square-capped wall keeps its sheet to the last bit: (2.0999999999999988,
+        // -0.6999999999999997) and (7.9, -0.7000000000000001). Scaled by their largest coordinate
+        // first (`Vec3::length_and_unit`), (3, -1) and (3, 1) round to other units and the
+        // corners to (2.1000000000000005, -0.7000000000000002) and (7.8999999999999995, ...).
+        let polygon = [
+            v(0.0, 0.0, 0.0),
+            v(10.0, 0.0, 0.0),
+            v(13.0, 1.0, 0.0),
+            v(-3.0, 1.0, 0.0),
+        ];
+        let line = Line3 {
+            point: v(0.0, -0.7, 0.0),
+            direction: v(1.0, 0.0, 0.0),
+        };
+        let got = moved(move_edge_onto_line(&kernel(), &polygon, 0, &line).unwrap());
+        for (g, w) in got.iter().zip([v(2.1, -0.7, 0.0), v(7.9, -0.7, 0.0)]) {
+            assert!((*g - w).length() < 1e-12, "{got:?}");
+        }
+        assert_eq!(
+            got,
+            vec![
+                v(2.0999999999999988, -0.6999999999999997, 0.0),
+                v(7.9, -0.7000000000000001, 0.0),
+                polygon[2],
+                polygon[3],
+            ]
+        );
+    }
+
+    #[test]
     fn a_move_under_no_angular_tolerance_beside_a_nearly_parallel_side_is_made() {
         // With no angular tolerance, the side from (-1, 1e-13) to (0, 0) beside the bottom of
         // (0, 0), (10, 0), (10, 10), (-1, 1e-13) crosses the x axis (their cross has length
