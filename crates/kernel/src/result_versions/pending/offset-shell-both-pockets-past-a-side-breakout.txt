@@ -1,0 +1,1 @@
+offset: a shell of a round part with a side breakout and a second pocket removes both pockets (#34146)
