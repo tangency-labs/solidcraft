@@ -88,7 +88,7 @@ use crate::topology::{edge, Brep, EdgeId, EdgeuseId, VertexId};
 /// How closely the two rounds' points at one station must agree, as a fraction of the
 /// part's size (1 + the largest coordinate at X + the mitre's length): the rounding of the
 /// two evaluations and of the solve, as [`super::exact_mitre_curve`] holds its curves.
-const AGREE: f64 = 1e-12;
+pub(super) const AGREE: f64 = 1e-12;
 
 /// The Newton steps a station's solve may take.
 const STEPS: usize = 40;

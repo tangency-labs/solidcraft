@@ -23,6 +23,7 @@
 //!
 //! Deviations: the B-rep records are the arenas of [`crate::topology::Brep`].
 
+pub mod cavity_shells;
 pub mod cutting;
 pub mod dome;
 pub mod enclosing;
