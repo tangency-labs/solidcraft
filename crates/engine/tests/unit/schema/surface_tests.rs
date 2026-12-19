@@ -102,7 +102,7 @@ fn schemas_and_the_key_check_agree() {
             "touching",
         ]),
     );
-    assert_keys(input_schema_for::<OffsetParams>(), &with(&["body", "chain", "distance", "faces", "stays_surface", "tolerance"]));
+    assert_keys(input_schema_for::<OffsetParams>(), &with(&["body", "chain", "corners", "distance", "faces", "stays_surface", "tolerance"]));
     assert_keys(input_schema_for::<UntrimParams>(), &with(&["face", "holes", "in_place", "outer"]));
     assert_keys(input_schema_for::<FairParams>(), &with(&["body", "faces", "iterations", "keep_edges", "strength", "tolerance"]));
 }

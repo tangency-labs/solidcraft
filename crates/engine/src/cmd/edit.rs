@@ -4805,6 +4805,15 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("extend_target").or_insert_with(|| json!(true));
     }
+    // The Surface Offset window has no choice of corners (#32027): an edit that names none keeps
+    // the feature's, and one saved before it keeps moving each face on its own.
+    if let FeatureKind::SurfaceOffset { corners, .. } = &old.kind
+        && cid == "surface.offset"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        let kept = corners.unwrap_or(solidcraft_kernel::OffsetCorners::Apart);
+        parameters.entry("corners").or_insert_with(|| json!(kept));
+    }
     // The Surface Offset window has no box for the tolerance: an edit that names none keeps it.
     if let FeatureKind::SurfaceOffset { tolerance: Some(tolerance), .. } = &old.kind
         && cid == "surface.offset"
