@@ -203,6 +203,26 @@ const TARGETS: &[Target] = &[
         exes: &["AnycubicSlicerNext", "AnycubicSlicerNext.exe"],
         ..Target::SLICER
     },
+    // Flash Studio (Flashforge) is an OrcaSlicer fork; FlashPrint 5 is Flashforge's older slicer
+    // for its earlier printers. Its Windows installer lays the program out as
+    // `Flashforge\Flash Studio Desktop` or `Flashforge\FlashPrint`, and its macOS bundle is
+    // `Flash Studio.app`.
+    Target {
+        id: "flashforge",
+        name: "Flash Studio",
+        keys: &["flashstudio", "flashprint", "orcaflashforge", "flashforge"],
+        exes: &[
+            "flash-studio",
+            "Flash Studio",
+            "orca-flashforge",
+            "flashprint5",
+            "Flash Studio.exe",
+            "FlashStudio.exe",
+            "Orca-Flashforge.exe",
+            "FlashPrint5.exe",
+        ],
+        ..Target::SLICER
+    },
     Target { id: "ideamaker", name: "ideaMaker", keys: &["ideamaker"], exes: &["ideamaker", "ideaMaker.exe"], ..Target::SLICER },
     Target {
         id: "lychee",
@@ -1391,6 +1411,10 @@ mod tests {
         assert_eq!(known_for("PrusaSlicer").map(|k| k.id), Some("prusa"));
         assert_eq!(known_for("Bambu Studio").map(|k| k.id), Some("bambu"));
         assert_eq!(known_for("UltiMaker Cura 5.9").map(|k| k.id), Some("cura"));
+        assert_eq!(known_for("Flash Studio").map(|k| k.id), Some("flashforge"));
+        assert_eq!(known_for("FlashPrint 5").map(|k| k.id), Some("flashforge"));
+        assert_eq!(known_for("Orca-Flashforge").map(|k| k.id), Some("flashforge"));
+        assert!(known_for("Flashforge Viewer").is_none());
         assert!(known_for("PrusaSlicer G-code Viewer").is_none());
         assert!(known_for("Firefox").is_none());
     }
@@ -1566,6 +1590,34 @@ mod tests {
         assert_eq!(chitubox.target().default_format, "stl");
         assert!(!chitubox.target().accepts("3mf"));
         assert!(!chitubox.target().accepts("step"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// #34321: Flash Studio and FlashPrint 5 as Flashforge's Windows installers lay them out, under
+    /// the vendor's folder: `Flashforge\Flash Studio Desktop` and `Flashforge\FlashPrint`.
+    #[test]
+    fn finds_flashforge_by_its_installed_layouts() {
+        let root = scratch("flashforge");
+        let prog = root.join("Program Files");
+        for (dir, exe) in [("Flashforge/Flash Studio Desktop", "Flash Studio.exe"), ("Flashforge/FlashPrint", "FlashPrint5.exe")] {
+            std::fs::create_dir_all(prog.join(dir)).unwrap();
+            std::fs::write(prog.join(dir).join(exe), b"x").unwrap();
+        }
+        let found = detect_in(&Env { install_dirs: vec![prog.clone()], ..Env::default() });
+        let mut ids: Vec<&str> = found.iter().map(|f| f.base_id()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["flashforge", "flashforge"], "{found:?}");
+        let exe_of = |dir: &str, exe: &str| {
+            let at = prog.join("Flashforge").join(dir).join(exe);
+            found.iter().find(|f| f.command[0] == at.to_string_lossy()).map(|f| (f.name.as_str(), f.id.clone()))
+        };
+        assert!(exe_of("Flash Studio Desktop", "Flash Studio.exe").is_some_and(|(n, _)| n.starts_with("Flash Studio")));
+        assert!(exe_of("FlashPrint", "FlashPrint5.exe").is_some());
+        // Flash Studio takes the file as an argument and is not given a single-instance flag.
+        let studio = found.iter().find(|f| f.base_id() == "flashforge").unwrap();
+        assert_eq!(studio.args("/t/a.3mf", true), ["/t/a.3mf"]);
+        assert!(studio.waits_for_ready().is_none());
+        assert!(studio.target().accepts("3mf") && studio.target().accepts("stl"));
         std::fs::remove_dir_all(root).unwrap();
     }
 

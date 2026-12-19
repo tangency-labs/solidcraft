@@ -97,6 +97,7 @@ const SLICERS: &[&str] = &[
     "creality",
     "elegoo",
     "anycubic",
+    "flashforge",
     "ideamaker",
     "lychee",
     "qidi",
