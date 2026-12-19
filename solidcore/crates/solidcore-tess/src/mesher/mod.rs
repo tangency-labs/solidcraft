@@ -4244,6 +4244,14 @@ fn plan_face(
                         &grid::interior(lu, bbox[0]),
                         &grid::interior(lv, bbox[1]),
                     )
+                    .or_else(|| {
+                        grid::structured(
+                            &uvs,
+                            &q,
+                            &grid::interior(division.lines(0).to_vec(), bbox[0]),
+                            &grid::interior(division.lines(1).to_vec(), bbox[1]),
+                        )
+                    })
                 })
             }
             _ => None,
