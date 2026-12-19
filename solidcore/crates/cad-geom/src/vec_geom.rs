@@ -274,8 +274,8 @@ pub fn axis_line_nearest_ray(
     let a = axis.normalized()?;
     let d = direction.normalized()?;
     let c = a.dot(d);
-    // Also refuses a cosine that is not finite.
-    if !(c.abs() < end_on) {
+    // Also refuses a cosine that is not finite, and an `end_on` that is not a number.
+    if !c.is_finite() || end_on.is_nan() || c.abs() >= end_on {
         return None;
     }
     let w = through - origin;

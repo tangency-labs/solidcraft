@@ -1151,6 +1151,14 @@ fn click_at(h: &mut crate::scenario::Harness, pos: egui::Pos2) -> (crate::viewpo
     (view, pos)
 }
 
+/// [`click_at`] with the suppress-snap keys (Alt) held: the click lands on the drawing plane even
+/// where it passes near the X, Y or Z line through the last point.
+fn click_on_plane(h: &mut crate::scenario::Harness, pos: egui::Pos2) -> (crate::viewport::Proj, egui::Pos2) {
+    let view = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    h.step(&json!({"click": [pos.x, pos.y], "alt": true})).unwrap();
+    (view, pos)
+}
+
 /// #24156: Tab steps the 3D Line tool's drawing plane through XY, YZ and ZX. The plane passes
 /// through the last point taken, a click that snaps to nothing lands on it at any angle, and
 /// neither a click nor turning the view changes it.
@@ -1162,7 +1170,7 @@ fn tab_steps_the_3d_line_tools_drawing_plane_and_clicks_land_on_it() {
     assert_eq!(status(&h), Some(tr!(h.app, "sketch.hint.line3d_plane", plane = "XY").to_string()));
     // Before the first point the plane passes through the sketch origin: z = 0.
     let pos = off_centre(&h, -80.0, 40.0);
-    let mut clicks = vec![click_at(&mut h, pos)];
+    let mut clicks = vec![click_on_plane(&mut h, pos)];
     assert_eq!(plane_name(&h), Some("XY"), "a click keeps the plane");
 
     h.step(&json!({"key": "Tab"})).unwrap();
@@ -1173,18 +1181,18 @@ fn tab_steps_the_3d_line_tools_drawing_plane_and_clicks_land_on_it() {
     h.frames(2);
     assert_eq!(plane_name(&h), Some("YZ"), "orbit keeps the plane");
     let pos = off_centre(&h, 60.0, -30.0);
-    clicks.push(click_at(&mut h, pos));
+    clicks.push(click_on_plane(&mut h, pos));
 
     h.step(&json!({"key": "Tab"})).unwrap();
     assert_eq!(plane_name(&h), Some("ZX"));
     let pos = off_centre(&h, 20.0, -110.0);
-    clicks.push(click_at(&mut h, pos));
+    clicks.push(click_on_plane(&mut h, pos));
 
     h.step(&json!({"key": "Tab"})).unwrap();
     assert_eq!(plane_name(&h), Some("XY"), "after ZX comes XY again");
     // XY through the third point, which is off the sketch plane: the point stays at its height.
     let pos = off_centre(&h, 120.0, 60.0);
-    clicks.push(click_at(&mut h, pos));
+    clicks.push(click_on_plane(&mut h, pos));
 
     h.step(&json!({"key": "Escape"})).unwrap();
     assert_eq!(plane_name(&h), Some("XY"), "finishing the chain keeps the tool and its plane");
@@ -1243,7 +1251,7 @@ fn the_3d_line_tool_on_a_tilted_sketch_plane_draws_on_it_until_tab() {
     assert_eq!(status(&h), Some(tr!(h.app, "sketch.hint.line3d_sketch_plane").to_string()));
     for (dx, dy) in [(-60.0, 30.0), (70.0, -40.0)] {
         let pos = off_centre(&h, dx, dy);
-        let _ = click_at(&mut h, pos);
+        let _ = click_on_plane(&mut h, pos);
     }
     h.step(&json!({"key": "Escape"})).unwrap();
     {
