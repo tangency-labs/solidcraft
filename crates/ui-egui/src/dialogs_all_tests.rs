@@ -2698,6 +2698,49 @@ fn surface_extend_editor_keeps_a_fixed_plane_in_a_placed_component() {
     assert_eq!(shown(&mut h), before, "OK without a change moved the placed component's extension");
 }
 
+/// Edit Feature, with the root active, of a Surface Extend made from the root on a sheet in a
+/// component moved 50 mm along x (#32918): the sheet (x 0...40 in its part, shown at 50...90) is
+/// extended up to a fixed plane or a root block's face at x = 100. The edge and the plane are kept
+/// in the sheet's frame and the face's point in the block's; the window gives them back where
+/// they are shown, so OK without a change leaves the extension where it was.
+#[test]
+fn surface_extend_editor_from_the_root_keeps_its_picks_on_a_moved_sheet() {
+    for target in ["plane", "face"] {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+        h.app.run("surface.offset", json!({"faces": [[20, 15, 20]], "body": "Block", "distance": 5, "body_name": "Sheet"})).unwrap();
+        let occurrence = h.app.session.doc.occurrences.last().map(|o| o.id).unwrap_or_default();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [50, 0, 0]})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 40, "height": 20, "corner": [100, -5, 15], "body_name": "Stop"})).unwrap();
+        let up_to = if target == "plane" {
+            json!({"origin": [100.0, 0.0, 0.0], "normal": [1.0, 0.0, 0.0]})
+        } else {
+            json!({"body": "Stop", "point": [100, 15, 25]})
+        };
+        let id = h.app.run("surface.extend", json!({"body": "Sheet", "edges": [[90, 15, 25]], "up_to": up_to})).unwrap()["feature"].as_u64().unwrap();
+        let shown = |h: &mut Harness| {
+            let measured = h.app.run("inspect.measure", json!({})).unwrap();
+            measured["bodies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| format!("{} {} {}", b["name"], b["kernel"]["faces"], b["area_mm2"].as_f64().unwrap().round()))
+                .collect::<Vec<_>>()
+        };
+        let before = shown(&mut h);
+        assert!(before.iter().any(|b| b.starts_with("\"Sheet\"") && b.ends_with(" 1500")), "{target}: 50 x 30: {before:?}");
+        h.app.edit_feature(id);
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_or_else(|e| panic!("{target}: edit extend: {e}"));
+        crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+        for (name, sent) in commands {
+            h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{target}: {name} {sent}: {e:?}"));
+        }
+        assert_eq!(shown(&mut h), before, "{target}: OK without a change moved the extension");
+    }
+}
+
 /// Edit Feature of a Draft in a turned component sends its pull direction in the same world
 /// frame as its fixed neutral plane, so OK without a change keeps the faces and areas.
 #[test]

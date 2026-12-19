@@ -1,1 +1,0 @@
-offset: a moved piece of a split face whose normal leans along the split (a cone's side, top or bottom half) stands on a step wall ending on the faces beside it, where it was refused (#34024)
