@@ -2,9 +2,10 @@
 //! undo step. It is the one move a drag on the sheet makes, of one thing or of a selection, and what
 //! a script or an agent calls to do the same. Each kind of thing says how its place moves: a view's
 //! centre (the views lined up with it follow, and what sits on it goes with it), a dimension's text
-//! (as `drawing.dimension.edit`'s `text_to_mm` drags it), a note's, a balloon's, a frame's, a datum
-//! feature's, a revision tag's and a placed symbol's point, a table's corner (an anchored table keeps
-//! its anchor, its offset moved), an image's rectangle and a view label's middle.
+//! (as `drawing.dimension.edit`'s `text_to_mm` drags it) or a chain's or a set's line (as its
+//! `line_through_mm` does), a note's, a balloon's, a frame's, a datum feature's, a revision tag's and a
+//! placed symbol's point, a table's corner (an anchored table keeps its anchor, its offset moved), an
+//! image's rectangle and a view label's middle.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -20,7 +21,7 @@ use crate::schema::drawing_object::{MoveParams, MoveResult, NotMoved};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
-const MOVE: &str = "drawing.object.move";
+pub(super) const MOVE: &str = "drawing.object.move";
 const MOVE_CONTRACT: TypedContract<MoveParams> = TypedContract::new();
 
 /// The most a call moves: the things of a busy sheet, and a bit.
@@ -39,9 +40,10 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(MOVE, "Move on Sheet", 
          feature control frames, datum features, tables, revision tags, placed symbols, images; labels?: ids of views whose label moves \
          (the view stays); by_mm: [x, y] on paper → {moved: [ids], not_moved?: [{object, why}]}. Each moves its own place by by_mm: a \
          view its centre (a view lined up with its parent moves along the line only, and the views lined up with it follow); what sits on \
-         a view asked for goes with it, once, and a thing asked for on a view that only followed still ends by_mm from where it was; a dimension its text, as drawing.dimension.edit's text_to_mm drags it; an anchored table \
+         a view asked for goes with it, once, and a thing asked for on a view that only followed still ends by_mm from where it was; a dimension its text, as drawing.dimension.edit's text_to_mm drags it, and a chain or a set its line across, as \
+         line_through_mm drags it; an anchored table \
          keeps its anchor. What can't move stays and says why in not_moved: a centre mark, line or pitch circle sits on what it marks, a sheet sketch \
-         or fill moves by editing its sketch, a chain's or a set's texts sit on its members. One undo step for them all, none when \
+         or fill moves by editing its sketch, a set's line stands outside what it measures. One undo step for them all, none when \
          nothing moves; no model is evaluated.",
     )];
 
@@ -115,7 +117,7 @@ fn move_objects(s: &mut Session, p: &Value) -> Result<Value> {
         let went = if let Some(dimension) = original.dimension(id) {
             match way(Some(dimension.view)) {
                 None => true,
-                Some(way) => match super::drawing_dimension::text_moved(s, &staged, id, way, MOVE) {
+                Some(way) => match super::drawing_dimension::DimensionDrag::of(s, &staged, id, MOVE).and_then(|drag| drag.place(way)) {
                     Ok(placed) => {
                         texts.push((id, placed));
                         true

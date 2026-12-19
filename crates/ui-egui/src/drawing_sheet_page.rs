@@ -31,6 +31,7 @@
 use cad_geom::det::DetMath;
 
 mod detail_region;
+pub(crate) mod text_snap;
 mod view_tools;
 
 use std::cell::RefCell;
@@ -827,12 +828,14 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     painter.rect_filled(sheet_rect, PAPER_CORNER, paper);
     painter.rect_stroke(sheet_rect, PAPER_CORNER, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
     let visible = at.visible(canvas);
+    // A dimension a sheet drag lays out where it goes isn't drawn where it was, nor lit there.
+    let live = crate::dim_view::preview().map(|(items, _, _)| view_tools::live_dimensions(&drawing, &items)).unwrap_or_default();
     let page = &app.drawing_workspace.page;
     let ideal = page.line_width == LineWidthDisplay::Ideal;
     let pen_scale = line_width_scale(page.line_width_scale);
     set_ideal_pen(ideal.then(|| true_size_now(app, ui.ctx()) * pen_scale));
     if let Some(marks) = &page.marks {
-        marks.paint(&painter, &at, visible, colours, ppp as f32, &page.pictures);
+        marks.paint_except(&painter, &at, visible, colours, ppp as f32, &page.pictures, &live);
     }
     crate::scenario::publish_rect("sheet:paper", sheet_rect);
     if app.drawing_workspace.page_view != 0 {
@@ -1051,6 +1054,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         lit.push(balloon_id);
     }
     lit.extend(hit.filter(|hit| drawing.has_object(hit.object) || view_tools::placed(hit.kind)).map(|hit| hit.object));
+    lit.retain(|object| !live.contains(object));
     if !lit.is_empty()
         && let Some(marks) = &app.drawing_workspace.page.marks
     {
@@ -1408,8 +1412,12 @@ pub(crate) struct Marks {
     /// Every mark as the window paints them, tessellated and kept ([`KeptInk`]): while only the
     /// pointer moves or the sheet pans, the sheet's lines aren't stroked and tessellated again each
     /// frame. Only for marks with no pictures, which are painted from their textures in their place
-    /// among the marks.
+    /// among the marks. A new scene keeps the runs of the groups that didn't change ([`Marks::build`]).
     ink: std::sync::Mutex<Option<KeptInk>>,
+    /// The sheet's ink kept before [`Marks::ink`]'s, at most [`LIT_INKS`] with it, as
+    /// [`Marks::lit_before`] keeps highlights: a drag's dimensions left out of the sheet keep the ink
+    /// with them aside, and it is shown again, not made again, once the drag ends with nothing moved.
+    ink_before: std::sync::Mutex<Vec<KeptInk>>,
     /// What a sheet drag moves, kept the same way ([`Marks::paint_dragged`]): the frames after the
     /// first move the same meshes as far as the drag has gone (#30731).
     dragged: std::sync::Mutex<Option<KeptInk>>,
@@ -1438,6 +1446,8 @@ const LIT_INKS: usize = 4;
 #[derive(Clone, PartialEq)]
 struct InkKey {
     only: Option<(Vec<u64>, Vec<u64>)>,
+    /// The objects whose marks are left out ([`Marks::paint_except`]).
+    except: Vec<u64>,
     scale: u64,
     colours: [Color32; 5],
     ppp: u32,
@@ -1459,11 +1469,12 @@ struct InkKey {
 const PHASE_STEPS: f32 = 1024.0;
 
 impl InkKey {
-    /// The key of the marks `only` picks, painted by `painter` at `at`'s scale in `colours`, kept
-    /// as `kept_as` says.
-    fn new(painter: &egui::Painter, at: &OnScreen, colours: [Color32; 5], ppp: f32, only: Option<Only<'_>>, kept_as: KeptAs) -> Self {
+    /// The key of the marks `only` picks less those of `except`, painted by `painter` at `at`'s scale
+    /// in `colours`, kept as `kept_as` says.
+    fn new(painter: &egui::Painter, at: &OnScreen, colours: [Color32; 5], ppp: f32, only: Option<Only<'_>>, except: &[u64], kept_as: KeptAs) -> Self {
         InkKey {
             only: only.map(|only| (only.owners.to_vec(), only.labels.to_vec())),
+            except: except.to_vec(),
             scale: at.scale.to_bits(),
             colours,
             ppp: ppp.to_bits(),
@@ -1475,9 +1486,9 @@ impl InkKey {
     }
 
     /// Whether `other` is ink of the same size and colours, whichever marks it holds. Every field
-    /// is named, so a new one has to be placed here or in [`InkKey::only`].
+    /// is named, so a new one has to be placed here or with [`InkKey::only`].
     fn looks_like(&self, other: &InkKey) -> bool {
-        let InkKey { only: _, scale, colours, ppp, options, tessellated, phase, pen } = self;
+        let InkKey { only: _, except: _, scale, colours, ppp, options, tessellated, phase, pen } = self;
         (*scale, *colours, *ppp, *options, *tessellated, *phase, *pen)
             == (other.scale, other.colours, other.ppp, other.options, other.tessellated, other.phase, other.pen)
     }
@@ -1725,7 +1736,13 @@ impl Marks {
     }
 
     fn build(scene: &Scene, generation: u64, tolerance: f64, detail: bool, previous: Option<Self>) -> Self {
-        let mut previous = previous.filter(|marks| marks.tolerance == tolerance && marks.detail == detail && marks.error.is_none());
+        let previous = previous.filter(|marks| marks.tolerance == tolerance && marks.detail == detail && marks.error.is_none());
+        // Which groups draw what they drew before, and the sheet's ink kept for them then.
+        let same = previous.as_ref().map(|marks| unchanged(marks, scene)).unwrap_or_default();
+        let (mut reuse, ink) = match previous {
+            Some(marks) => (Some(marks.groups), marks.ink.into_inner().ok().flatten()),
+            None => (None, None),
+        };
         let mut marks = Self {
             generation,
             tolerance,
@@ -1734,16 +1751,23 @@ impl Marks {
             source: None,
             error: None,
             ink: Default::default(),
+            ink_before: Default::default(),
             dragged: Default::default(),
             lit: Default::default(),
             lit_before: Default::default(),
         };
         let mut tol = tolerance;
         for _ in 0..8 {
-            match mark_groups(scene, tol, detail, previous.take()) {
+            match mark_groups(scene, tol, detail, reuse.take().map(|groups| (groups, &same[..]))) {
                 Ok(groups) => {
                     marks.groups = groups;
                     marks.error = (tol != tolerance).then(|| tr!("ui.sheet_page.coarse").to_owned());
+                    // The runs of unchanged groups keep their meshes: an edit makes again only the runs it
+                    // changed, not the whole sheet.
+                    if tol == tolerance && same.contains(&true) {
+                        let drew_the_same = |g: usize| same.get(g) == Some(&true);
+                        marks.ink = std::sync::Mutex::new(ink.as_ref().and_then(|ink| marks.ink_over(ink, &ink.key, drew_the_same)));
+                    }
                     return marks;
                 }
                 Err(Fault::TooMany) => tol *= 8.0,
@@ -1771,11 +1795,79 @@ impl Marks {
     /// tessellated once for where the sheet is on screen, then the same meshes each frame until it
     /// moves, zooms or changes ([`Marks::ink`]).
     fn paint(&self, painter: &egui::Painter, at: &OnScreen, visible: Aabb2, colours: [Color32; 5], ppp: f32, pictures: &PictureTextures) {
+        self.paint_except(painter, at, visible, colours, ppp, pictures, &[]);
+    }
+
+    /// [`Marks::paint`] without the marks of the objects in `except`: the dimensions a sheet drag lays
+    /// out where they go ([`view_tools::live_dimensions`]).
+    #[allow(clippy::too_many_arguments)]
+    fn paint_except(
+        &self,
+        painter: &egui::Painter,
+        at: &OnScreen,
+        visible: Aabb2,
+        colours: [Color32; 5],
+        ppp: f32,
+        pictures: &PictureTextures,
+        except: &[u64],
+    ) {
         let Some(mut kept) = (!self.pictured(None)).then(|| self.ink.lock().ok()).flatten() else {
-            self.paint_some(painter, at, visible, colours, ppp, pictures, &[], None, false);
+            if except.is_empty() {
+                self.paint_some(painter, at, visible, colours, ppp, pictures, &[], None, false);
+            } else {
+                // Every other object's marks; no objects, so no view gets a box it has without them.
+                let mut owners: Vec<u64> = self.groups.iter().map(|group| group.owner).filter(|owner| !except.contains(owner)).collect();
+                owners.sort_unstable();
+                owners.dedup();
+                self.paint_some(painter, at, visible, colours, ppp, pictures, &[], Some(Only { owners: &owners, labels: &[] }), false);
+            }
             return;
         };
-        self.paint_kept(&mut kept, painter, at, visible, colours, ppp, None, false, KeptAs::Meshes);
+        // The ink kept for these marks, or else made from ink kept with others left out: a drag's
+        // dimensions leave the sheet's ink without making it all again, and the ink with them comes back.
+        let key = InkKey::new(painter, at, colours, ppp, None, except, KeptAs::Meshes);
+        if let Ok(mut before) = self.ink_before.lock() {
+            reuse_kept(&mut kept, &mut before, &key);
+            if kept.is_none() {
+                *kept = before.iter().rev().find_map(|ink| self.ink_over(ink, &key, |_| true));
+            }
+        }
+        self.paint_kept(&mut kept, painter, at, visible, colours, ppp, None, except, false, KeptAs::Meshes);
+    }
+
+    /// `ink` made over for `key` and these marks. `same` says whether group `g` draws the marks it
+    /// drew when `ink` was made: every group, for ink these marks kept; the groups [`unchanged`] since,
+    /// for ink the sheet's marks before a scene change kept.
+    /// - A run whose marks are all the same and all picked keeps its meshes.
+    /// - A run that lost some is made again without them when it shows; a run that lost all goes.
+    /// - A mark no run holds now (of a group drawn anew, or no longer left out) joins a run as
+    ///   [`Marks::ink_runs`] says.
+    ///
+    /// So a dimension a drag picks up, or a release that moves it, makes one or two runs again, not
+    /// the whole sheet. None when `ink` is for other marks, another size or other colours.
+    fn ink_over(&self, ink: &KeptInk, key: &InkKey, same: impl Fn(usize) -> bool) -> Option<KeptInk> {
+        if ink.key.only != key.only || !ink.key.looks_like(key) {
+            return None;
+        }
+        let ppp = f32::from_bits(key.ppp);
+        let only = key.only.as_ref().map(|(owners, labels)| Only { owners: owners.as_slice(), labels: labels.as_slice() });
+        let picked: Vec<usize> = self.ink_groups(only, &key.except, false).map(|(g, _)| g).collect();
+        let held = |&(g, _): &(usize, usize)| same(g) && picked.binary_search(&g).is_ok();
+        let mark_at = |&(g, index): &(usize, usize)| self.groups.get(g).and_then(|group| group.marks.get(index));
+        let kept = ink
+            .runs
+            .iter()
+            .filter_map(|run| {
+                if run.marks.iter().all(held) {
+                    return Some(InkRun { marks: run.marks.clone(), area: run.area, made: run.made.clone() });
+                }
+                let marks: Vec<(usize, usize)> = run.marks.iter().copied().filter(held).collect();
+                let area = marks.iter().filter_map(mark_at).filter_map(|mark| ink_area(mark, &ink.made_at, ppp)).reduce(Rect::union)?;
+                Some(InkRun { marks, area, made: None })
+            })
+            .collect();
+        let runs = self.ink_runs(kept, &ink.made_at, ppp, only, &key.except, false);
+        Some(KeptInk { key: key.clone(), made_at: ink.made_at, runs, meshes: ink.meshes.clone(), picture: None })
     }
 
     /// Whether any group `only` picks (any group without it) holds a picture. Pictures are painted
@@ -1784,9 +1876,10 @@ impl Marks {
         self.picked(only, false).flat_map(|(_, group)| &group.marks).any(|mark| matches!(mark, Mark::Picture { .. }))
     }
 
-    /// Paints the marks `only` picks (every mark without it) from `kept`, made anew when it was kept
-    /// for other marks, another scale, colours, pixels a point or tessellation options: the runs that
-    /// meet `visible`, each made the first time it shows, moved as far as the sheet has moved since.
+    /// Paints the marks `only` picks (every mark without it), less those of `except`, from `kept`,
+    /// made anew when it was kept for other marks, another scale, colours, pixels a point or
+    /// tessellation options: the runs that meet `visible`, each made the first time it shows, moved
+    /// as far as the sheet has moved since.
     /// Every run's lines go before every run's fills, the order [`Marks::paint_some`] paints them in.
     /// `kept_as` says whether the runs are kept tessellated, and painted as one picture ([`KeptAs`]).
     #[allow(clippy::too_many_arguments)]
@@ -1799,13 +1892,15 @@ impl Marks {
         colours: [Color32; 5],
         ppp: f32,
         only: Option<Only<'_>>,
+        except: &[u64],
         skip_callouts: bool,
         kept_as: KeptAs,
     ) {
-        let key = InkKey::new(painter, at, colours, ppp, only, kept_as);
+        let key = InkKey::new(painter, at, colours, ppp, only, except, kept_as);
         let options = key.options;
         if kept.as_ref().is_none_or(|ink| ink.key != key) {
-            *kept = Some(KeptInk { runs: self.ink_runs(at, ppp, only, skip_callouts), key, made_at: *at, meshes: Vec::new(), picture: None });
+            let runs = self.ink_runs(Vec::new(), at, ppp, only, except, skip_callouts);
+            *kept = Some(KeptInk { runs, key, made_at: *at, meshes: Vec::new(), picture: None });
         }
         let Some(ink) = kept.as_mut() else { return };
         compact(ink);
@@ -1919,35 +2014,56 @@ impl Marks {
         true
     }
 
-    /// The marks `only` picks (every mark without it), pictures left out, in runs for [`KeptInk`]:
-    /// marks next to each other in the sheet's order, a run ending at [`RUN_MARKS`] marks or before
-    /// it would reach past [`RUN_POINTS`] across the screen at `at`.
-    fn ink_runs(&self, at: &OnScreen, ppp: f32, only: Option<Only<'_>>, skip_callouts: bool) -> Vec<InkRun> {
-        // A line is drawn at least a pixel wide, and its edge feathered a pixel further.
-        let edge = 2.0 / ppp.max(0.1);
+    /// The marks `only` picks (every mark without it), less those of `except`, pictures left out, in
+    /// runs for [`KeptInk`]: marks next to each other in the sheet's order, a run ending at
+    /// [`RUN_MARKS`] marks or before it would reach past [`RUN_POINTS`] across the screen at `at`.
+    /// Each run of `kept` (of these marks, in the sheet's order) stays as it is, but a mark that lies
+    /// within its reach in that order joins it, and it is then made again.
+    fn ink_runs(&self, kept: Vec<InkRun>, at: &OnScreen, ppp: f32, only: Option<Only<'_>>, except: &[u64], skip_callouts: bool) -> Vec<InkRun> {
+        let mut kept = kept.into_iter().peekable();
         let mut runs: Vec<InkRun> = Vec::new();
-        for (g, group) in self.picked(only, skip_callouts) {
+        // Whether the last run is one of `kept`, which no mark past its own last one joins.
+        let mut last_kept = false;
+        for (g, group) in self.ink_groups(only, except, skip_callouts) {
             for (index, mark) in group.marks.iter().enumerate() {
-                let reach = match mark {
-                    Mark::Line { width_mm, bounds, .. } | Mark::Dashed { width_mm, bounds, .. } => bounds.inflated(*width_mm),
-                    Mark::Fill { bounds, .. } => *bounds,
-                    Mark::Picture { .. } => continue,
-                };
-                let area = at.rect(&reach).expand(edge);
-                let joins = runs.last().is_some_and(|run| {
-                    let both = run.area.union(area);
-                    run.marks.len() < RUN_MARKS && both.width() <= RUN_POINTS && both.height() <= RUN_POINTS
-                });
+                let Some(area) = ink_area(mark, at, ppp) else { continue };
+                if let Some(run) = kept.next_if(|run| run.marks.first() == Some(&(g, index))) {
+                    runs.push(run);
+                    last_kept = true;
+                    continue;
+                }
+                let within = last_kept && runs.last().and_then(|run| run.marks.last()).is_some_and(|last| *last >= (g, index));
+                let joins = !last_kept
+                    && runs.last().is_some_and(|run| {
+                        let both = run.area.union(area);
+                        run.marks.len() < RUN_MARKS && both.width() <= RUN_POINTS && both.height() <= RUN_POINTS
+                    });
                 match runs.last_mut() {
+                    Some(run) if within => {
+                        if let Err(i) = run.marks.binary_search(&(g, index)) {
+                            run.marks.insert(i, (g, index));
+                            run.area = run.area.union(area);
+                            run.made = None;
+                        }
+                    }
                     Some(run) if joins => {
                         run.marks.push((g, index));
                         run.area = run.area.union(area);
                     }
-                    _ => runs.push(InkRun { marks: vec![(g, index)], area, made: None }),
+                    _ => {
+                        runs.push(InkRun { marks: vec![(g, index)], area, made: None });
+                        last_kept = false;
+                    }
                 }
             }
         }
         runs
+    }
+
+    /// The groups whose marks kept ink holds: those `only` picks (every group without it), less
+    /// those of `except`, a detail view's callout left out with `skip_callouts`.
+    fn ink_groups<'a>(&'a self, only: Option<Only<'a>>, except: &'a [u64], skip_callouts: bool) -> impl Iterator<Item = (usize, &'a GroupMarks)> {
+        self.picked(only, skip_callouts).filter(move |(_, group)| !except.contains(&group.owner))
     }
 
     /// The groups `only` picks (every group without it), by index, a detail view's callout left out
@@ -2027,9 +2143,9 @@ impl Marks {
         };
         // A hover that came and went shows the highlight kept before it again.
         if let Ok(mut before) = self.lit_before.lock() {
-            reuse_kept(&mut kept, &mut before, &InkKey::new(painter, at, [accent; 5], ppp, Some(only), KeptAs::Shapes));
+            reuse_kept(&mut kept, &mut before, &InkKey::new(painter, at, [accent; 5], ppp, Some(only), &[], KeptAs::Shapes));
         }
-        self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, Some(only), false, KeptAs::Shapes);
+        self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, Some(only), &[], false, KeptAs::Shapes);
         drop(kept);
         self.paint_boxes(painter, at, objects, only, accent);
     }
@@ -2072,7 +2188,7 @@ impl Marks {
             self.paint_some(painter, at, visible, [accent; 5], ppp, pictures, objects, Some(only), true);
             return;
         };
-        self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, Some(only), true, KeptAs::Picture);
+        self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, Some(only), &[], true, KeptAs::Picture);
     }
 
     /// Every mark, or with `only` the marks of those objects, each in its role's colour of `colours`
@@ -2159,6 +2275,19 @@ impl Marks {
             painter.rect_stroke(at.rect(&object.boundary_mm.unwrap_or(object.bounds_mm)), 0.0, stroke, egui::StrokeKind::Middle);
         }
     }
+}
+
+/// Where `mark` reaches on screen at `at`, at `ppp` pixels a point, for a run of kept ink
+/// ([`InkRun::area`]); none for a picture, which isn't kept ink.
+fn ink_area(mark: &Mark, at: &OnScreen, ppp: f32) -> Option<Rect> {
+    // A line is drawn at least a pixel wide, and its edge feathered a pixel further.
+    let edge = 2.0 / ppp.max(0.1);
+    let reach = match mark {
+        Mark::Line { width_mm, bounds, .. } | Mark::Dashed { width_mm, bounds, .. } => bounds.inflated(*width_mm),
+        Mark::Fill { bounds, .. } => *bounds,
+        Mark::Picture { .. } => return None,
+    };
+    Some(at.rect(&reach).expand(edge))
 }
 
 /// `shapes` tessellated once inside `clip`, at `ppp` with `options`, as meshes to paint again in
@@ -2619,21 +2748,27 @@ fn marks_detail(scene: &Scene, tol: f64, detail: bool) -> Result<Vec<Mark>, Faul
     mark_groups(scene, tol, detail, None).map(|groups| groups.into_iter().flat_map(|group| group.marks).collect())
 }
 
-/// Reuse an unchanged group's marks when a new scene arrives at the same zoom and detail level.
-fn mark_groups(scene: &Scene, tol: f64, detail: bool, previous: Option<Marks>) -> Result<Vec<GroupMarks>, Fault> {
+/// Which of `scene`'s groups draw what the group at the same place in `previous`'s scene drew, by
+/// index. The checked scene keeps the same group order when prepared, and a group's clipping and font
+/// inputs determine its prepared group and glyph outlines, so a change to those changes every group.
+fn unchanged(previous: &Marks, scene: &Scene) -> Vec<bool> {
+    let same_sheet = |old: &&Arc<Scene>| old.size_mm == scene.size_mm && old.clips == scene.clips && old.fonts == scene.fonts;
+    let Some(old) = previous.source.as_ref().filter(same_sheet) else { return Vec::new() };
+    scene.groups.iter().enumerate().map(|(index, group)| old.groups.get(index) == Some(group)).collect()
+}
+
+/// Reuse an unchanged group's marks when a new scene arrives at the same zoom and detail level:
+/// `previous` holds the marks before and which groups are [`unchanged`].
+fn mark_groups(scene: &Scene, tol: f64, detail: bool, previous: Option<(Vec<GroupMarks>, &[bool])>) -> Result<Vec<GroupMarks>, Fault> {
     let prepared = scene.prepare().map_err(|e| Fault::Invalid(e.to_string()))?;
     let mut budget = MAX_POINTS;
     let mut groups = Vec::with_capacity(prepared.groups().len());
     let sheet = Aabb2 { min: Vec2::ZERO, max: scene.size_mm };
-    // The checked scene keeps the same group order when prepared. Compare the original groups
-    // and their clipping and font inputs, which determine the prepared groups and glyph outlines.
-    let mut previous = previous.and_then(|marks| {
-        let old = marks.source?;
-        (old.size_mm == scene.size_mm && old.clips == scene.clips && old.fonts == scene.fonts).then(|| (old, marks.groups.into_iter()))
-    });
+    let (old, same) = previous.unwrap_or_default();
+    let mut old = old.into_iter();
     let clips: HashMap<u64, Clip> = scene.clips.iter().copied().collect();
-    for (index, (source, group)) in scene.groups.iter().zip(prepared.groups()).enumerate() {
-        let cached = previous.as_mut().and_then(|(old, marks)| marks.next().filter(|_| old.groups.get(index) == Some(source)));
+    for (index, group) in prepared.groups().iter().enumerate() {
+        let cached = old.next().filter(|_| same.get(index) == Some(&true));
         if let Some(cached) = cached {
             budget = budget.checked_sub(cached.points).ok_or(Fault::TooMany)?;
             groups.push(cached);
