@@ -1,1 +1,0 @@
-boolean: body contact used for grouping material regions uses certified exact boundary distance and containment instead of display triangles

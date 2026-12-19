@@ -301,6 +301,111 @@ fn a_g2_rounds_enclosure_holds_the_volume_its_definition_bounds_whatever_its_net
     );
 }
 
+/// #13644: changing the net of a round with a linear radius law changes the volume on
+/// the net. The enclosure on the definition still holds the same volume.
+#[test]
+fn a_linear_radius_round_is_enclosed_on_its_definition() {
+    use crate::blend::fillet_executive::api::variable_radius_fillet;
+    use crate::math::Vec3;
+    use crate::nurbs::b_spline_curve::ControlPointForm;
+    use crate::nurbs::b_spline_surface::p1::SurfParamType;
+    use crate::surface::surface::SurfaceKind;
+    use crate::topology::brep::p1;
+    use crate::topology::face;
+
+    const LENGTH: f64 = 40.0;
+    const R0: f64 = 1.0;
+    const R1: f64 = 2.0;
+    const WIDTH: f64 = 1e-3;
+    let mut k = Kernel::default();
+    let mut b = crate::primitive::api_primitives::create_box(
+        &mut k,
+        Point3::new(0.0, 0.0, 0.0),
+        LENGTH,
+        30.0,
+        20.0,
+    )
+    .unwrap();
+    let q = Point3::new(20.0, 30.0, 20.0);
+    let edge = b
+        .edge_list()
+        .iter()
+        .copied()
+        .find(|&e| {
+            crate::query::api_queries::edge_closest_point(&k, &b, e, q)
+                .is_ok_and(|c| c.closest.distance < 1e-9)
+        })
+        .unwrap();
+    variable_radius_fillet(&mut k, &mut b, &[edge], R0, R1, 1, 1).unwrap();
+    assert_eq!(p1::faces(&b, None).unwrap().len(), 7);
+    assert_eq!(p1::edges(&b, None).unwrap().len(), 15);
+    assert_eq!(p1::vertices(&b, None).unwrap().len(), 10);
+    // Both the solid region and the unbounded region have a shell on this boundary.
+    assert_eq!(p1::shells(&mut k, &b, None).unwrap().len(), 2);
+    let round = b
+        .faces()
+        .ids()
+        .find(|&f| {
+            face::p2::surface(&b, f).unwrap().is_some_and(|s| {
+                matches!(s.kind(), SurfaceKind::ProceduralBlend(d)
+                    if d.order() == 1 && d.law().is_some())
+            })
+        })
+        .expect("the procedural round with a radius law");
+    let original = enclose_volume(&k, &mut b, WIDTH).unwrap();
+    let original_net = enclose_volume_on_nets(&k, &mut b, WIDTH).unwrap();
+
+    let s = b.face_mut(round).unwrap().surface.as_mut().unwrap();
+    let SurfaceKind::ProceduralBlend(d) = s.kind_mut() else {
+        unreachable!();
+    };
+    let net = d.net_mut();
+    let (nu, nv) = (
+        net.number_control_points(SurfParamType::U),
+        net.number_control_points(SurfParamType::V),
+    );
+    assert!(nu > 2 && nv > 2);
+    let (i, j) = (nu / 2, nv / 2);
+    let form = ControlPointForm::EuclideanRational;
+    let (p, w) = net.control_point(form, i, j).unwrap();
+    net.set_control_point(form, i, j, p + Vec3::new(0.0, 0.0, 0.5), w)
+        .unwrap();
+    let moved = enclose_volume(&k, &mut b, WIDTH).unwrap();
+    let moved_net = enclose_volume_on_nets(&k, &mut b, WIDTH).unwrap();
+
+    let gap = (moved_net.lo - original_net.hi).max(original_net.lo - moved_net.hi);
+    assert!(
+        original.hi - original.lo < gap && moved.hi - moved.lo < gap,
+        "nets apart by {gap}: {original_net:?}, {moved_net:?}; defined: {original:?}, {moved:?}"
+    );
+    assert!(
+        original.lo <= moved.hi && moved.lo <= original.hi,
+        "the same definition, enclosures apart: {original:?} and {moved:?}"
+    );
+    // The balls' envelope is a cone. In a plane x = constant with inward distances
+    // y and z, its ellipse satisfies (y-r)^2 + (z-r)^2 - r^2 =
+    // k^2/(1+k^2) * (y+z-r)^2, where k is the radius slope and r = r(x).
+    // The removed area is the triangle of legs r less the ellipse segment between
+    // its tangencies. Integrate the resulting coefficient of r^2 along the edge.
+    let slope = (R1 - R0) / LENGTH;
+    let k2 = slope * slope;
+    let half_angle = crate::math::det::acos(((1.0 + k2) / 2.0).sqrt());
+    let unit_corner = (1.0 - ((1.0 + k2) / (1.0 - k2)).sqrt() * half_angle) / (1.0 - k2);
+    let integral_r2 = LENGTH * (R0 * R0 + R0 * R1 + R1 * R1) / 3.0;
+    let exact = LENGTH * 30.0 * 20.0 - unit_corner * integral_r2;
+    for e in [original, moved] {
+        assert!(
+            e.lo <= exact && exact <= e.hi,
+            "closed-form volume {exact}: {e:?}"
+        );
+        assert!(
+            matches!(e.stop, EnclosureStop::Reached | EnclosureStop::Floor),
+            "{e:?}"
+        );
+        assert_eq!(e.counts.on_net, 0, "{e:?}");
+    }
+}
+
 /// #31253's review: a round whose definition is not enclosed at a trim's end is read on its
 /// net for the whole enclosure, as main reads every face, and counted; the body is not
 /// refused. `wr698`'s pipe root rounded r 2 is read with every point's box on the round
