@@ -18688,6 +18688,55 @@ fn a_dumbbell_shrunk_past_its_neck_is_its_heads_shrunk() {
     assert!(volume(&rounded) > 294.0, "{}", volume(&rounded));
 }
 
+/// solidcore#3762 (review): [`dumbbell_plate`] with a hole of radius 1 through the first head
+/// at (5, 5), its top rim rounded 2, shrunk 1.5 sharp past its neck. The neck is cut out before
+/// the inset, and the copy cut keeps the faces' definitions, so the round is offset by its own
+/// definition, as a plain inset offsets it: it stays a round, of radius 2 - 1.5 = 0.5 on the
+/// hole grown to 2.5, not an offset of its net. The heads shrink as in
+/// [`a_dumbbell_shrunk_past_its_neck_is_its_heads_shrunk`] (294), less the hole, pi 2.5² 3,
+/// less the rim's round, by Pappus 2 pi (2.5 + c) 0.5² (1 - pi/4), the region's centroid c =
+/// 0.5 (10 - 3 pi) / (12 - 3 pi) out from the hole's wall.
+#[test]
+fn a_dumbbell_with_a_rounded_hole_shrunk_past_its_neck_keeps_the_round() {
+    use solidcore_record::brep::blend::{BlendDefinition, RadiusRecord};
+    all_fixes();
+    let plate = dumbbell_plate();
+    let hole = make_cylinder([5.0, 5.0, -1.0], 1.0, 8.0).unwrap();
+    let b = crate::boolean::boolean(plate, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let rim = edge_at(&b, [5.0, 6.0, 6.0]);
+    blend(&b, Blend::Round, &[rim], &[2.0], &[], Corners::Filled).unwrap();
+    offset_solid(&b, -1.5, false).unwrap_or_else(|e| panic!("{e:?}"));
+    let (a, rho) = (2.5, 0.5);
+    let c = rho * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+    let v = 294.0 - PI * a * a * 3.0 - 2.0 * PI * (a + c) * rho * rho * (1.0 - PI / 4.0);
+    assert!(rel(volume(&b), v) < 1e-9, "{} against {v}", volume(&b));
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let (record, _) = b.to_record().unwrap();
+    let mut radii = Vec::new();
+    for f in &record.faces {
+        let solidcore_record::brep::Surface::Blend { definition } = &f.surface else {
+            continue;
+        };
+        radii.push(match definition.as_ref() {
+            BlendDefinition::Procedural(d) => match &d.radius {
+                RadiusRecord::Constant { offsets } => offsets[0].abs(),
+                _ => continue,
+            },
+            BlendDefinition::ExactRound(d) => d.radius,
+            BlendDefinition::Offset(_) | BlendDefinition::BlendOffset(_) => continue,
+        });
+    }
+    assert_eq!(radii.len(), 1, "rounds kept as blends: {radii:?}");
+    assert!(
+        (radii[0] - 0.5).abs() < 1e-9,
+        "the round's radius {}",
+        radii[0]
+    );
+}
+
 /// solidcore#3762 (review): two 10 x 10 x 6 blocks 4 apart joined by a bar 2 x 2 across, a
 /// neck narrower than two walls of 1.5, shelled sharp and open at the first block's face the
 /// bar stands on (x = 10). That face's plane is a shoulder plane of the neck: cutting the bar

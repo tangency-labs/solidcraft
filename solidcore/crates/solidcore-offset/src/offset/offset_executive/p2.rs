@@ -5530,7 +5530,9 @@ pub fn inset_cutting_necks(
         return Ok(None);
     }
     let t = -options.distance;
-    let mut source = b.clone_standing_for_self()?;
+    // keeping the faces' definitions: every face the inset keeps is offset by its own
+    // definition (a round by its radius), as the plain inset offsets `b` itself
+    let mut source = b.clone_standing_for_self_keeping_definitions()?;
     let mut cut_any = false;
     for _ in 0..b.face_list().len() {
         let Some(cut) = super::consumed::bridge_cut(kernel, &source, &[], t)? else {

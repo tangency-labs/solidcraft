@@ -661,7 +661,7 @@ pub(super) fn bridge_cut(
 ) -> Result<Option<Brep>> {
     let tolerance = source.tolerance();
     // (the sector tests take the B-rep mutably, for its UV trims: a copy of its own)
-    let mut work = source.clone_standing_for_self()?;
+    let mut work = source.clone_standing_for_self_keeping_definitions()?;
     let faces = bp1::faces(&work, None)?;
     for &seed in &faces {
         k.check_cancelled(OP)?;
@@ -780,8 +780,8 @@ fn cut_neck(
     )?;
     let placement = crate::geom::axis2_placement::Axis2Placement::from_stored(corner, u, y);
     crate::topology::brep::p5::transform(k, &mut cutter, &placement, None, false)?;
-    let mut before = source.clone_standing_for_self()?;
-    let private = source.clone_standing_for_self()?;
+    let mut before = source.clone_standing_for_self_keeping_definitions()?;
+    let private = source.clone_standing_for_self_keeping_definitions()?;
     let Ok(mut cut) = super::cancel::privately(k, |k| {
         crate::boolean::api_brep::boolean_difference(k, private, cutter)
     }) else {
