@@ -5130,7 +5130,6 @@ pub fn values_holding_poses_at(doc: &Document, st: &ModelState, j: &Joint, place
 pub fn frame_of(o: Vec3, z: Vec3, x: Option<Vec3>) -> Option<Mat> {
     frame(o, z, x)
 }
-
 /// How far two placements differ: (translation mm, rotation rad).
 pub fn transform_mismatch(a: &Mat, b: &Mat) -> (f64, f64) {
     mismatch(a, b)
