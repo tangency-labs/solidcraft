@@ -5390,8 +5390,12 @@ fn placed_occurrences(s: &Session, reply: &mut Value) {
     let made = pattern_occurrences_of(s, reply);
     if made.is_empty() {
         let mut doc = (*s.doc).clone();
-        if let Err(e) = solidcraft_doc::reconcile_component_patterns(&mut doc, &s.model.state()) {
-            append_reply_warning(reply, &format!("no copy was placed: {e}"));
+        let why = match solidcraft_doc::reconcile_component_patterns(&mut doc, &s.model.state()) {
+            Ok(failed) => failed.iter().map(|(id, e)| format!("component pattern {}: {e}", id.0)).collect::<Vec<_>>().join("; "),
+            Err(e) => e.to_string(),
+        };
+        if !why.is_empty() {
+            append_reply_warning(reply, &format!("no copy was placed: {why}"));
         }
     }
     reply["occurrences"] = json!(made);
