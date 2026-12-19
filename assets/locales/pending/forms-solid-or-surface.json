@@ -1,0 +1,8 @@
+{
+  "en": {
+    "forms.prototype.result": "Result",
+    "forms.prototype.result_solid": "Solid",
+    "forms.prototype.result_surface": "Surface",
+    "forms.prototype.result_needs_closed": "A solid needs a closed Form: fill its openings, or choose Surface."
+  }
+}

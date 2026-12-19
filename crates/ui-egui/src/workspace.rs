@@ -792,7 +792,7 @@ pub const SECTIONS: &[Section] = &[
         tab: "MODEL",
         panel: "CREATE",
         promoted: 3,
-        ids: &["solid.extrude", "solid.revolve", "solid.hole", "solid.cell_grid", "solid.living_hinge"],
+        ids: &["solid.extrude", "solid.revolve", "solid.hole", "solid.cell_grid", "solid.living_hinge", "form.prototype.create"],
     },
     Section {
         tab: "MODEL",
@@ -1387,6 +1387,8 @@ pub(crate) fn legacy_render_destination(c: &CommandSpec) -> Option<(&'static str
         "sheet.flat_pattern" => Some(("SHEET METAL", "FLAT")),
         "sheet.manage_rules" => Some(("MANAGE", "RULES")),
         "sheet.convert" | "solid.split_body" => Some(("MODEL", "MODIFY")),
+        // Create Form is on the Model tab too, where it starts a solid Form.
+        "form.prototype.create" => Some(("SURFACE", "FORMS")),
         "parameters.change" => Some(("MANAGE", "PARAMETERS")),
         "file.insert_mesh" | "file.save_mesh" => Some(("INSERT", "FILES")),
         "config.table" | "config.configure" => Some(("MANAGE", "CONFIGURATIONS")),
