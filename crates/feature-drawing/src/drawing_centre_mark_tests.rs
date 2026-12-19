@@ -180,3 +180,25 @@ fn the_gap_budget_bounds_dense_queries() {
     assert_eq!(cutter.cut(a, b), Err(GAP_WORK_LIMIT));
     assert_eq!(cutter.cut(a, b), Err(GAP_WORK_LIMIT));
 }
+
+/// Each arm of a cross, and each end of a centre line, can run its own overshoot: the cross's first
+/// stroke goes from the -x end to the +x end and its second from -y to +y, as the shared one does.
+/// A bad overshoot in any slot is refused.
+#[test]
+fn each_arm_and_line_end_runs_its_own_overshoot() {
+    let centre = Vec2::new(30.0, 40.0);
+    let [across, up] = strokes_ends(centre, 5.0, [9.0, 1.0, 2.0, 0.0]).unwrap();
+    assert_eq!(across, Seg2::Line { a: Vec2::new(23.0, 40.0), b: Vec2::new(44.0, 40.0) });
+    assert_eq!(up, Seg2::Line { a: Vec2::new(30.0, 35.0), b: Vec2::new(30.0, 46.0) });
+    let line = centre_line_ends(Vec2::ZERO, Vec2::new(3.0, 4.0), [5.0, 10.0]).unwrap();
+    assert_eq!(line, Seg2::Line { a: Vec2::new(-3.0, -4.0), b: Vec2::new(9.0, 12.0) });
+    for bad in [-1.0, f64::NAN, f64::INFINITY, MAX_SIDE_MM + 1.0] {
+        for slot in 0..4 {
+            let mut overshoot = [2.0; 4];
+            overshoot[slot] = bad;
+            assert!(strokes_ends(centre, 5.0, overshoot).is_err(), "arm {slot}: {bad}");
+        }
+        assert!(centre_line_ends(Vec2::ZERO, Vec2::X, [bad, 2.0]).is_err(), "past a: {bad}");
+        assert!(centre_line_ends(Vec2::ZERO, Vec2::X, [2.0, bad]).is_err(), "past b: {bad}");
+    }
+}
