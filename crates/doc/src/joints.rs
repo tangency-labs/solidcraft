@@ -5468,13 +5468,41 @@ fn keep_in_place_gap(dt: f64, da: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::FeatureKind;
     use crate::construct::DatumItem;
+    use crate::{FeatureKind, ModelBody};
     use std::cell::Cell;
 
     thread_local! {
         pub(super) static PLACEMENT_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static PLACEMENT_INSERTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn named_cylinder_and_rims_ignore_display_tessellation() {
+        // A radius-5 cylinder from z=0 to z=10 has exactly those axial bounds,
+        // an outward wall, and planar neighbours at z=0 and z=10.
+        // An empty reference tessellation has no wall vertices or rim triangles:
+        // the former mesh-based cylinder and neighbour queries returned None.
+        // A normal tessellation supplied both, so changing it changed the result.
+        let solid = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+        let body = ModelBody::new("Cylinder".into(), solid, 1);
+        body.mesh_cell().upgrade().unwrap().set(std::sync::Arc::new(Default::default())).unwrap();
+        let wall = (0..body.body.face_count())
+            .find(|&f| matches!(solidcraft_kernel::face_surface(&body.body, f), Some(solidcraft_kernel::FaceSurface::Cylinder { .. })))
+            .unwrap();
+        let named = face::NamedFace { body: &body, face: wall, point: Vec3::new(5.0, 0.0, 5.0), offset: IDENTITY };
+        let cylinder = named.cylinder().unwrap();
+        assert_eq!(cylinder.axis_point, Vec3::ZERO);
+        assert_eq!(*cylinder.axis, Vec3::Z);
+        assert_eq!((cylinder.radius, cylinder.start, cylinder.end, cylinder.internal), (5.0, 0.0, 10.0, false));
+        for at in [0.0, 10.0] {
+            let neighbour = face::rim_neighbour(&body, wall, &cylinder, at).unwrap();
+            let Some(solidcraft_kernel::FaceSurface::Plane { point, .. }) = solidcraft_kernel::face_surface(&body.body, neighbour) else {
+                panic!("rim neighbour must be planar");
+            };
+            assert_eq!(point.z, at);
+        }
+        assert!(body.cached_mesh().unwrap().triangles.is_empty());
     }
 
     /// A joint belongs to the deepest placement both its sides are inside (#10878): one between

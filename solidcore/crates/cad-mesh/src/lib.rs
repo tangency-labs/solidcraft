@@ -200,6 +200,15 @@ impl Mesh {
             .collect()
     }
 
+    /// The corners of each triangle of face `f`, leaving out one with an index out of range.
+    pub fn face_corners(&self, f: u32) -> impl Iterator<Item = [Vec3; 3]> + '_ {
+        self.triangles
+            .iter()
+            .zip(&self.tri_face)
+            .filter(move |(_, face)| **face == f)
+            .filter_map(|(t, _)| self.tri(t))
+    }
+
     /// The corners of triangle `t`, `None` where an index is out of range.
     #[must_use]
     pub fn tri(&self, t: &[u32; 3]) -> Option<[Vec3; 3]> {

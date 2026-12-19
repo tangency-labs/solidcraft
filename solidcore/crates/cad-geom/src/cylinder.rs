@@ -171,6 +171,26 @@ pub fn hull_round_axis(
     (b[1] - b[0] < std::f64::consts::PI && b.iter().all(|v| v.is_finite())).then_some(b)
 }
 
+/// Whether an outward normal at a cylinder's wall points towards its axis.
+/// The axis must be unit length, and the point must lie on the wall.
+#[must_use]
+pub fn inward_normal(point: [f64; 3], origin: [f64; 3], axis: [f64; 3], normal: [f64; 3]) -> bool {
+    let v = sub(point, origin);
+    dot(sub(v, scaled(axis, dot(v, axis))), normal) < 0.0
+}
+
+/// Whether a point's axial coordinate is within the supplied band of a rim.
+#[must_use]
+pub fn at_rim(point: [f64; 3], origin: [f64; 3], axis: [f64; 3], at: f64, tolerance: f64) -> bool {
+    (dot(sub(point, origin), axis) - at).abs() <= tolerance
+}
+
+/// Equally spaced parameters on a bounded curve, including both ends.
+#[must_use]
+pub fn boundary_parameters([start, end]: [f64; 2]) -> [f64; 17] {
+    std::array::from_fn(|i| start + (end - start) * (i as f64 / 16.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
