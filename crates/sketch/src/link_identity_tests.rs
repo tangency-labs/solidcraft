@@ -2411,3 +2411,33 @@ fn circular_face_repartition_keeps_saved_profile_curve_ids() {
         .collect();
     assert!(sk.saved_circle_partition(&link, &shifted).is_none());
 }
+
+/// A tilted cylinder's Intersect saved as twenty chord lines, then drawn as its one exact
+/// ellipse: the lines go, so a constraint held on one of them goes with them and is reported
+/// (the sketch's warning names it), and the link holds only the ellipse.
+#[test]
+fn intersect_saved_as_chords_redrawn_as_one_ellipse_reports_the_constraint_on_a_chord() {
+    let (c, a, b) = (Vec2::new(10.0, 0.0), 50f64.sqrt(), 5.0);
+    let at = |k: usize| {
+        let t = k as f64 * std::f64::consts::TAU / 20.0;
+        Vec2::new(c.x + a * t.det_cos(), c.y + b * t.det_sin())
+    };
+    let chords: Vec<LinkGeom> = (0..20).map(|k| LinkGeom::Line(at(k), at(k + 1))).collect();
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Intersect, face(), &chords).unwrap();
+    assert_eq!(sk.link_curves(&link).len(), 20);
+    let first = sk.link_curves(&link).into_iter().find(|ci| sk.curve_link_geom(*ci) == Some(chords[0].clone())).unwrap();
+    let mid = Vec2::new((at(0).x + at(1).x) / 2.0, (at(0).y + at(1).y) / 2.0);
+    let on_chord = sk.add_point(mid, None).unwrap();
+    let held = sk.add_constraint(ConstraintKind::PointOnCurve { p: on_chord, c: first }, None).unwrap();
+
+    let ellipse = [LinkGeom::Ellipse { c, major: Vec2::new(c.x + a, c.y), minor: b }];
+    let update = sk.update_link_detail(&link, &ellipse).unwrap();
+    assert!(update.rebuilt);
+    assert_eq!(update.dropped, vec![held.clone()], "the constraint on the chord goes and is reported");
+    assert!(!sk.constraints.iter().any(|k| k.id == held));
+    let curves = sk.link_curves(&link);
+    assert_eq!(curves.len(), 1);
+    assert!(matches!(sk.curves[curves[0]].kind, CurveKind::Ellipse { .. }));
+    assert!(!sk.link(&link).unwrap().lost);
+}
