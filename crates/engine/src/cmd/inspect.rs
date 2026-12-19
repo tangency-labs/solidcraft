@@ -357,7 +357,7 @@ impl BodyMeasurement {
 }
 
 /// Parse the region before any measurement; a malformed box must never become an unfiltered query.
-fn measure_region(p: &Value, cmd: &str) -> Result<Option<(solidcraft_geom::Aabb3, bool)>> {
+pub(super) fn measure_region(p: &Value, cmd: &str) -> Result<Option<(solidcraft_geom::Aabb3, bool)>> {
     let Some(region) = p.get("within") else {
         if p.get("mode").is_some() {
             return Err(bad(cmd, "`mode` requires `within`"));
