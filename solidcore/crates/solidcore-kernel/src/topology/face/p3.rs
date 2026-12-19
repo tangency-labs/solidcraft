@@ -2615,6 +2615,9 @@ impl qf2::CurveOnClassifyObjects<IntersectObject> for IntersectObjectsMut<'_> {
     fn loop_id(&self, tgt_loop: IntersectObject) -> Option<LoopId> {
         self.view().loop_id(tgt_loop)
     }
+    fn direct_brep_boundary(&self) -> bool {
+        true
+    }
 }
 
 /// The classified face's B-rep: the other face's for side `true` when it is a
@@ -3009,6 +3012,9 @@ pub struct FaceIntersectCaches {
     /// Not upstream: whether each face has a seam edge ([`qf2::face_has_seam`]), so that
     /// a face is scanned once for all the faces it meets, not once for each (#18705).
     seams: BTreeMap<FaceId, Option<bool>>,
+    /// Not upstream: per-face 3D vertex/edge spatial boundary indices reused across
+    /// `curve_on_classify` calls on the same seam-free face (`FaceTopologyStamps` guarded).
+    boundaries: BTreeMap<FaceId, qf2::FaceBoundaryCacheEntry>,
 }
 
 impl core::fmt::Debug for FaceIntersectCaches {
@@ -3016,6 +3022,7 @@ impl core::fmt::Debug for FaceIntersectCaches {
         f.debug_struct("FaceIntersectCaches")
             .field("surfaces", &self.surfaces.len())
             .field("seams", &self.seams)
+            .field("boundaries", &self.boundaries.len())
             .finish()
     }
 }
@@ -3031,6 +3038,7 @@ impl FaceIntersectCaches {
     pub fn clear(&mut self) {
         self.surfaces.clear();
         self.seams.clear();
+        self.boundaries.clear();
     }
 
     /// Whether face `f` of `b` has a seam edge, kept for the next ask.
@@ -3437,18 +3445,6 @@ pub fn face_intersect_breps_cached(
             cc2.set_source_reach(reach);
         }
 
-        // the classifications' lazy face queries (UV trim curves, gap caches, tolerance
-        // growth) edit the faces' own B-reps, as upstream's; they are queries, so the
-        // kept face caches stay
-        let mut objects = IntersectObjectsMut {
-            b: &mut *this_brep,
-            other: other_brep.as_deref_mut(),
-            side: false,
-            curves_3d: &curves_3d,
-            uv1: &uv_curves1,
-            uv2: &uv_curves2,
-            edited: false,
-        };
         // (WR-647) each classification names the other face, whose surface with the
         // classifying face's neighbours across an edge decides a tangency on that edge
         cc1.set_tangency_partner(Some(IntersectObject::Topology(
@@ -3466,31 +3462,98 @@ pub fn face_intersect_breps_cached(
             .copied()
             .flatten()
             .and_then(|(s, e)| (s == 1).then_some(e));
-        qf2::curve_on_classify_mut_with_seams_and_own_edge(
-            k,
-            f,
-            &mut objects,
-            true,
-            &mut cc1,
-            false,
-            false,
-            true,
-            face_seams[0],
-            own_edge_0,
-        )?;
-        objects.side = other_side;
-        qf2::curve_on_classify_mut_with_seams_and_own_edge(
-            k,
-            other,
-            &mut objects,
-            true,
-            &mut cc2,
-            false,
-            false,
-            true,
-            face_seams[1],
-            own_edge_1,
-        )?;
+        let eager_boundary = curves_3d.len() >= 2;
+        let [this_seam, other_seam] = face_seams;
+        // the classifications' lazy face queries (UV trim curves, gap caches, tolerance
+        // growth) edit the faces' own B-reps, as upstream's; they are queries, so the
+        // kept face caches stay (`FaceBoundaryIndex` verifies `FaceTopologyStamps` on use)
+        {
+            let [this_caches, _] = &mut face_caches;
+            let idx1 = if k.memoize_curve_caches && this_seam == Some(false) && own_edge_0.is_none()
+            {
+                match this_caches.as_deref_mut() {
+                    Some(c) => qf2::get_or_build_face_boundary(
+                        &mut c.boundaries,
+                        k,
+                        this_brep,
+                        f,
+                        eager_boundary,
+                        false,
+                    )?,
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let mut objects = IntersectObjectsMut {
+                b: &mut *this_brep,
+                other: other_brep.as_deref_mut(),
+                side: false,
+                curves_3d: &curves_3d,
+                uv1: &uv_curves1,
+                uv2: &uv_curves2,
+                edited: false,
+            };
+            qf2::curve_on_classify_mut_with_seams_and_own_edge_and_index(
+                k,
+                f,
+                &mut objects,
+                true,
+                &mut cc1,
+                false,
+                false,
+                true,
+                this_seam,
+                own_edge_0,
+                idx1,
+            )?;
+        }
+        {
+            let [this_caches, other_caches] = &mut face_caches;
+            let idx2 =
+                if k.memoize_curve_caches && other_seam == Some(false) && own_edge_1.is_none() {
+                    let (cache_slot, target_brep): (Option<&mut FaceIntersectCaches>, &Brep) =
+                        match other_brep.as_deref() {
+                            Some(ob) => (other_caches.as_deref_mut(), ob),
+                            None => (this_caches.as_deref_mut(), this_brep),
+                        };
+                    match cache_slot {
+                        Some(c) => qf2::get_or_build_face_boundary(
+                            &mut c.boundaries,
+                            k,
+                            target_brep,
+                            other,
+                            eager_boundary,
+                            false,
+                        )?,
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+            let mut objects = IntersectObjectsMut {
+                b: &mut *this_brep,
+                other: other_brep.as_deref_mut(),
+                side: other_side,
+                curves_3d: &curves_3d,
+                uv1: &uv_curves1,
+                uv2: &uv_curves2,
+                edited: false,
+            };
+            qf2::curve_on_classify_mut_with_seams_and_own_edge_and_index(
+                k,
+                other,
+                &mut objects,
+                true,
+                &mut cc2,
+                false,
+                false,
+                true,
+                other_seam,
+                own_edge_1,
+                idx2,
+            )?;
+        }
 
         let extract = ExtractOptions {
             uv_curves1: true,

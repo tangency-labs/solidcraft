@@ -761,6 +761,35 @@ impl<O: ClassObject> CurveClassification<O> {
         surface: Option<&Surface>,
         options: IntersectEdgesOptions,
     ) -> Result<()> {
+        let _ = self.intersect_edges_mut_in(k, geometry, edges, surface, options, false)?;
+        Ok(())
+    }
+
+    /// [`CurveClassification::intersect_edges_mut`] stopping immediately after the first
+    /// edge whose insertion writes to non-vertex geometry (`WriteWatch`), returning
+    /// `Ok(Some(idx))` at that edge's slice index so a pre-pruned caller can finish remaining
+    /// face edges against the possibly edited curve or edges. Returns `Ok(None)` when no
+    /// insertion wrote to non-vertex geometry.
+    pub(crate) fn intersect_edges_mut_stopping_on_write(
+        &mut self,
+        k: &Kernel,
+        geometry: &mut impl ClassGeometryMut<O>,
+        edges: &[BoundaryEdge<O>],
+        surface: Option<&Surface>,
+        options: IntersectEdgesOptions,
+    ) -> Result<Option<usize>> {
+        self.intersect_edges_mut_in(k, geometry, edges, surface, options, true)
+    }
+
+    fn intersect_edges_mut_in(
+        &mut self,
+        k: &Kernel,
+        geometry: &mut impl ClassGeometryMut<O>,
+        edges: &[BoundaryEdge<O>],
+        surface: Option<&Surface>,
+        options: IntersectEdgesOptions,
+        stop_on_write: bool,
+    ) -> Result<Option<usize>> {
         let source_handle = self
             .curve()
             .ok_or_else(|| SolidError::intersect(OP, IntersectFailure::NoSourceCurve))?;
@@ -784,7 +813,7 @@ impl<O: ClassObject> CurveClassification<O> {
         let mut source_cache = None;
         let mut source_support = OnceCell::new();
         let mut source_hull = OnceCell::new();
-        for edge in edges {
+        for (idx, edge) in edges.iter().enumerate() {
             let (mut solutions, tolerance) = {
                 let working = match &lift {
                     Some(l) => l,
@@ -881,10 +910,13 @@ impl<O: ClassObject> CurveClassification<O> {
                 if watched.wrote {
                     source_cache = None;
                     source_hull = OnceCell::new();
+                    if stop_on_write {
+                        return Ok(Some(idx));
+                    }
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// The solutions of one edge of `IntersectEdges` and their intersection tolerance.

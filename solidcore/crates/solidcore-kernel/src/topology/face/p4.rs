@@ -173,7 +173,11 @@ use crate::topology::face::p2::{
 use crate::topology::loopuse::{self, AttributeFilter};
 use crate::topology::vertex;
 use crate::topology::vertexuse;
-use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, LoopId, LoopuseId, VertexId, VertexuseId};
+use std::collections::BTreeSet;
+
+use crate::topology::{
+    Brep, EdgeId, EdgeuseId, FaceId, LoopId, LoopuseId, LoopuseStart, VertexId, VertexuseId,
+};
 
 const OP: &str = "topology::face::p4";
 
@@ -229,6 +233,193 @@ fn selected_loopuses(
     }
 }
 
+/// Visits the loop uses of the upward face use selected as [`eu1::faceuse_loopuses`]
+/// selects them without cloning `fu.loopuses` in the common all-loops / outer-loop cases.
+fn for_each_selected_loopuse(
+    b: &Brep,
+    f: FaceId,
+    tgt_loops_only: bool,
+    tgt_loops: Option<&[LoopId]>,
+    mut visit: impl FnMut(LoopuseId) -> Result<()>,
+) -> Result<()> {
+    let Some(fu) = b.face(f)?.faceuse else {
+        return Ok(());
+    };
+    if !tgt_loops_only {
+        for &lu in &b.faceuse(fu)?.loopuses {
+            visit(lu)?;
+        }
+        return Ok(());
+    }
+    match tgt_loops {
+        Some(l) if !l.is_empty() => {
+            for lu in eu1::faceuse_loopuses(b, fu, true, Some(l))? {
+                visit(lu)?;
+            }
+            Ok(())
+        }
+        _ => {
+            if let Some(&first) = b.faceuse(fu)?.loopuses.first() {
+                visit(first)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Appends the distinct edges of `lu` in CCW order directly into `out` without per-loop
+/// `Vec` / `BTreeSet` allocations on valid loops of at most 16 edges; falls back to
+/// [`loopuse::edges`] on a null edge so error precedence matches upstream exactly.
+pub(crate) fn append_loopuse_edges(
+    b: &Brep,
+    lu: LoopuseId,
+    attribute: Option<AttributeFilter<'_>>,
+    out: &mut Vec<EdgeId>,
+    seen_overflow: &mut BTreeSet<EdgeId>,
+) -> Result<()> {
+    let LoopuseStart::Edgeuse(Some(start)) = b.loopuse(lu)?.start else {
+        return Ok(());
+    };
+    let loop_start = out.len();
+    let max_steps = b.edgeuses().len();
+    let mut steps = 0usize;
+    let mut eu = Some(start);
+    let mut use_set = false;
+    while let Some(cur) = eu {
+        if steps > max_steps {
+            return Err(SolidError::invalid_input(
+                "topology::loopuse",
+                "loop use CCW chain does not close",
+            ));
+        }
+        steps += 1;
+        let rec = b.edgeuse(cur)?;
+        let Some(e) = rec.edge else {
+            out.truncate(loop_start);
+            for e in loopuse::edges(b, lu, attribute)? {
+                out.push(e.ok_or_else(|| null("GetEdges: edge use without edge"))?);
+            }
+            return Ok(());
+        };
+        if attribute.is_none_or(|f| f(EntityRef::Edge(e))) {
+            let is_new = if use_set {
+                seen_overflow.insert(e)
+            } else {
+                let slice = out.get(loop_start..).unwrap_or_default();
+                if slice.contains(&e) {
+                    false
+                } else {
+                    if slice.len() >= 16 {
+                        seen_overflow.clear();
+                        seen_overflow.extend(slice.iter().copied());
+                        seen_overflow.insert(e);
+                        use_set = true;
+                    }
+                    true
+                }
+            };
+            if is_new {
+                out.push(e);
+            }
+        }
+        eu = rec.ccw;
+        if eu == Some(start) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Appends the distinct vertices of `lu` in CCW order directly into `out` without per-loop
+/// `Vec` / `BTreeSet` allocations on valid loops of at most 16 vertices; falls back to
+/// [`loopuse::vertices`] on a null vertex use or vertex so error precedence matches upstream.
+pub(crate) fn append_loopuse_vertices(
+    b: &Brep,
+    lu: LoopuseId,
+    attribute: Option<AttributeFilter<'_>>,
+    out: &mut Vec<VertexId>,
+    seen_overflow: &mut BTreeSet<VertexId>,
+) -> Result<()> {
+    match b.loopuse(lu)?.start {
+        LoopuseStart::Vertexuse(Some(vu)) => {
+            let Some(v) = b.vertexuse(vu)?.vertex else {
+                for v in loopuse::vertices(b, lu, attribute)? {
+                    out.push(v.ok_or_else(|| null("GetVertices: vertex use without vertex"))?);
+                }
+                return Ok(());
+            };
+            if attribute.is_none_or(|f| f(EntityRef::Vertex(v))) {
+                out.push(v);
+            }
+            return Ok(());
+        }
+        LoopuseStart::Vertexuse(None) => {
+            for v in loopuse::vertices(b, lu, attribute)? {
+                out.push(v.ok_or_else(|| null("GetVertices: vertex use without vertex"))?);
+            }
+            return Ok(());
+        }
+        LoopuseStart::Unknown | LoopuseStart::Edgeuse(None) => return Ok(()),
+        LoopuseStart::Edgeuse(Some(start)) => {
+            let loop_start = out.len();
+            let max_steps = b.edgeuses().len();
+            let mut steps = 0usize;
+            let mut eu = Some(start);
+            let mut use_set = false;
+            while let Some(cur) = eu {
+                if steps > max_steps {
+                    return Err(SolidError::invalid_input(
+                        "topology::loopuse",
+                        "loop use CCW chain does not close",
+                    ));
+                }
+                steps += 1;
+                let rec = b.edgeuse(cur)?;
+                let Some(vu) = rec.vertexuse else {
+                    out.truncate(loop_start);
+                    for v in loopuse::vertices(b, lu, attribute)? {
+                        out.push(v.ok_or_else(|| null("GetVertices: vertex use without vertex"))?);
+                    }
+                    return Ok(());
+                };
+                let Some(v) = b.vertexuse(vu)?.vertex else {
+                    out.truncate(loop_start);
+                    for v in loopuse::vertices(b, lu, attribute)? {
+                        out.push(v.ok_or_else(|| null("GetVertices: vertex use without vertex"))?);
+                    }
+                    return Ok(());
+                };
+                if attribute.is_none_or(|f| f(EntityRef::Vertex(v))) {
+                    let is_new = if use_set {
+                        seen_overflow.insert(v)
+                    } else {
+                        let slice = out.get(loop_start..).unwrap_or_default();
+                        if slice.contains(&v) {
+                            false
+                        } else {
+                            if slice.len() >= 16 {
+                                seen_overflow.clear();
+                                seen_overflow.extend(slice.iter().copied());
+                                seen_overflow.insert(v);
+                                use_set = true;
+                            }
+                            true
+                        }
+                    };
+                    if is_new {
+                        out.push(v);
+                    }
+                }
+                eu = rec.ccw;
+                if eu == Some(start) {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `GetEdges`: the edges of each selected loop use ([`loopuse::edges`]: distinct within
 /// the loop, in CCW order) appended loop by loop, so an edge two loops share is listed
 /// twice; with `attribute` only those holding the attribute. None without face use.
@@ -246,14 +437,12 @@ pub fn edges(
 ) -> Result<Vec<EdgeId>> {
     // init output
     let mut out = Vec::new();
+    let mut seen_overflow = BTreeSet::new();
 
     // for every UpwardFaceuse->Loopuse
-    for lu in selected_loopuses(b, f, tgt_loops_only, tgt_loops)? {
-        // accumulate edges
-        for e in loopuse::edges(b, lu, attribute)? {
-            out.push(e.ok_or_else(|| null("GetEdges: edge use without edge"))?);
-        }
-    }
+    for_each_selected_loopuse(b, f, tgt_loops_only, tgt_loops, |lu| {
+        append_loopuse_edges(b, lu, attribute, &mut out, &mut seen_overflow)
+    })?;
     Ok(out)
 }
 
@@ -275,14 +464,12 @@ pub fn vertices(
 ) -> Result<Vec<VertexId>> {
     // init output
     let mut out = Vec::new();
+    let mut seen_overflow = BTreeSet::new();
 
     // for every UpwardLoopuse
-    for lu in selected_loopuses(b, f, tgt_loops_only, tgt_loops)? {
-        // accumulate vertices
-        for v in loopuse::vertices(b, lu, attribute)? {
-            out.push(v.ok_or_else(|| null("GetVertices: vertex use without vertex"))?);
-        }
-    }
+    for_each_selected_loopuse(b, f, tgt_loops_only, tgt_loops, |lu| {
+        append_loopuse_vertices(b, lu, attribute, &mut out, &mut seen_overflow)
+    })?;
     Ok(out)
 }
 
@@ -332,14 +519,48 @@ pub fn upward_vertexuses(
 ) -> Result<Vec<VertexuseId>> {
     // init output
     let mut out = Vec::new();
+    let max_steps = b.edgeuses().len();
 
     // for every upwardFaceuse->Loopuse
-    for lu in selected_loopuses(b, f, tgt_loops_only, tgt_loops)? {
-        // accumulate vertices
-        for vu in loopuse::vertexuses(b, lu, None)? {
-            out.push(vu.ok_or_else(|| null("GetUpwardVertexuses: edge use without vertex use"))?);
+    for_each_selected_loopuse(b, f, tgt_loops_only, tgt_loops, |lu| {
+        match b.loopuse(lu)?.start {
+            LoopuseStart::Vertexuse(Some(vu)) => out.push(vu),
+            LoopuseStart::Vertexuse(None) => {
+                return Err(null("GetUpwardVertexuses: edge use without vertex use"));
+            }
+            LoopuseStart::Unknown | LoopuseStart::Edgeuse(None) => {}
+            LoopuseStart::Edgeuse(Some(start)) => {
+                let loop_start = out.len();
+                let mut steps = 0usize;
+                let mut eu = Some(start);
+                while let Some(cur) = eu {
+                    if steps > max_steps {
+                        return Err(SolidError::invalid_input(
+                            "topology::loopuse",
+                            "loop use CCW chain does not close",
+                        ));
+                    }
+                    steps += 1;
+                    let rec = b.edgeuse(cur)?;
+                    let Some(vu) = rec.vertexuse else {
+                        out.truncate(loop_start);
+                        for vu in loopuse::vertexuses(b, lu, None)? {
+                            out.push(vu.ok_or_else(|| {
+                                null("GetUpwardVertexuses: edge use without vertex use")
+                            })?);
+                        }
+                        return Ok(());
+                    };
+                    out.push(vu);
+                    eu = rec.ccw;
+                    if eu == Some(start) {
+                        break;
+                    }
+                }
+            }
         }
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -357,12 +578,31 @@ pub fn upward_edgeuses(
 ) -> Result<Vec<EdgeuseId>> {
     // init output
     let mut out = Vec::new();
+    let max_steps = b.edgeuses().len();
 
     // for every upwardFaceuse->Loopuse
-    for lu in selected_loopuses(b, f, tgt_loops_only, tgt_loops)? {
-        // accumulate edgeuses
-        out.extend(loopuse::edgeuses(b, lu, None, None)?);
-    }
+    for_each_selected_loopuse(b, f, tgt_loops_only, tgt_loops, |lu| {
+        let LoopuseStart::Edgeuse(Some(start)) = b.loopuse(lu)?.start else {
+            return Ok(());
+        };
+        let mut steps = 0usize;
+        let mut eu = Some(start);
+        while let Some(cur) = eu {
+            if steps > max_steps {
+                return Err(SolidError::invalid_input(
+                    "topology::loopuse",
+                    "loop use CCW chain does not close",
+                ));
+            }
+            steps += 1;
+            out.push(cur);
+            eu = b.edgeuse(cur)?.ccw;
+            if eu == Some(start) {
+                break;
+            }
+        }
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -1767,6 +2007,9 @@ where
     fn loop_id(&self, tgt_loop: O) -> Option<LoopId> {
         self.inner.loop_id(tgt_loop)
     }
+    fn direct_brep_boundary(&self) -> bool {
+        self.inner.direct_brep_boundary()
+    }
 }
 
 impl<R: core::ops::DerefMut, O: ClassObject> ClassGeometryMut<O> for WithSeam<'_, R, O>
@@ -3068,6 +3311,16 @@ impl<O: LoopObject, B: FaceBrep> CurveOnClassifyObjects<O> for BrepSeamObjects<'
     fn loop_id(&self, tgt_loop: O) -> Option<LoopId> {
         tgt_loop.as_loop()
     }
+
+    fn direct_brep_boundary(&self) -> bool {
+        let v0 = EntityRef::Vertex(VertexId::from_index(0));
+        let e0 = EdgeId::from_index(0);
+        let v_ok =
+            O::from_topology(v0).is_some_and(|h| h != self.face && h.as_topology() == Some(v0));
+        let e_ok =
+            O::from_edge_curve(e0).is_some_and(|h| h != self.face && h.as_edge_curve() == Some(e0));
+        v_ok && e_ok
+    }
 }
 
 /// `pFace->HasSeamProblem(..)` for a caller holding [`LoopObject`] handles only:
@@ -4133,5 +4386,70 @@ mod tests {
             "a near-axial line through a cylinder seam is a point:\n{}",
             report.join("\n")
         );
+    }
+
+    #[test]
+    fn zero_alloc_getters_match_loopuse_walks_for_large_and_multi_loop_faces() {
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+
+        let mut k = Kernel::default();
+        // 24-gon outer loop (>16 edges -> exercises BTreeSet dedup switch) plus 2 square holes.
+        let mut curves = Vec::new();
+        let n = 24usize;
+        for i in 0..n {
+            let a0 = 2.0 * core::f64::consts::PI * (i as f64) / (n as f64);
+            let a1 = 2.0 * core::f64::consts::PI * (((i + 1) % n) as f64) / (n as f64);
+            let (s0, c0) = det::sin_cos(a0);
+            let (s1, c1) = det::sin_cos(a1);
+            curves.push(Curve::from(
+                create_line_segment(
+                    Point3::new(50.0 * c0, 50.0 * s0, 0.0),
+                    Point3::new(50.0 * c1, 50.0 * s1, 0.0),
+                )
+                .unwrap(),
+            ));
+        }
+        for (cx, cy) in [(-15.0, 0.0), (15.0, 0.0)] {
+            let pts = [
+                Point3::new(cx - 3.0, cy - 3.0, 0.0),
+                Point3::new(cx + 3.0, cy - 3.0, 0.0),
+                Point3::new(cx + 3.0, cy + 3.0, 0.0),
+                Point3::new(cx - 3.0, cy + 3.0, 0.0),
+                Point3::new(cx - 3.0, cy - 3.0, 0.0),
+            ];
+            for w in pts.windows(2) {
+                curves.push(Curve::from(create_line_segment(w[0], w[1]).unwrap()));
+            }
+        }
+        let b = create_planar_faces(&mut k, &curves).unwrap();
+        let f = b.face_list()[0];
+        let lus = upward_loopuses(&b, f, false, None).unwrap();
+        assert_eq!(lus.len(), 3);
+
+        let expected_edges: Vec<EdgeId> = lus
+            .iter()
+            .flat_map(|&lu| loopuse::edges(&b, lu, None).unwrap())
+            .map(Option::unwrap)
+            .collect();
+        let expected_verts: Vec<VertexId> = lus
+            .iter()
+            .flat_map(|&lu| loopuse::vertices(&b, lu, None).unwrap())
+            .map(Option::unwrap)
+            .collect();
+        let expected_eus: Vec<EdgeuseId> = lus
+            .iter()
+            .flat_map(|&lu| loopuse::edgeuses(&b, lu, None, None).unwrap())
+            .collect();
+        let expected_vus: Vec<VertexuseId> = lus
+            .iter()
+            .flat_map(|&lu| loopuse::vertexuses(&b, lu, None).unwrap())
+            .map(Option::unwrap)
+            .collect();
+
+        assert_eq!(edges(&b, f, None, false, None).unwrap(), expected_edges);
+        assert_eq!(vertices(&b, f, None, false, None).unwrap(), expected_verts);
+        assert_eq!(upward_edgeuses(&b, f, false, None).unwrap(), expected_eus);
+        assert_eq!(upward_vertexuses(&b, f, false, None).unwrap(), expected_vus);
     }
 }
