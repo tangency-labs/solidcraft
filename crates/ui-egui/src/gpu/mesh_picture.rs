@@ -304,6 +304,23 @@ pub(crate) mod test_window {
             Some(Self { device, queue, renderer: Arc::new(RwLock::new(renderer)) })
         }
 
+        /// Hands the window a frame's texture changes, as a runner does: the sheet's CPU pictures
+        /// among them. egui's font atlas stays the white texel these tests draw with.
+        pub(crate) fn textures(&self, delta: &egui::TexturesDelta) {
+            let mut renderer = self.renderer.write();
+            for (id, image) in delta
+                .set
+                .iter()
+                .filter(|(id, _)| **id != egui::TextureId::default())
+                .flat_map(|(id, images)| images.iter().map(move |image| (id, image)))
+            {
+                renderer.update_texture(&self.device, &self.queue, *id, image);
+            }
+            for id in &delta.free {
+                renderer.free_texture(id);
+            }
+        }
+
         /// A maker for this window.
         pub(crate) fn pictures(&self) -> Option<MeshPictures> {
             MeshPictures::from_parts(&self.device, &self.queue, &self.renderer, FORMAT, OPTIONS)
@@ -403,9 +420,19 @@ mod tests {
         mesh
     }
 
-    fn max_difference(a: &[u8], b: &[u8]) -> u8 {
+    /// The largest difference between two `width`-wide RGBA pictures in the pixels from `from` on:
+    /// a picture from an origin holds only what is right of and below it.
+    fn max_difference(a: &[u8], b: &[u8], width: u32, from: [i32; 2]) -> u8 {
         assert_eq!(a.len(), b.len());
-        a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0)
+        let [x0, y0] = from.map(|v| v.max(0) as usize);
+        let row = width as usize * 4;
+        a.chunks_exact(row)
+            .zip(b.chunks_exact(row))
+            .skip(y0)
+            .flat_map(|(a, b)| a[x0 * 4..].iter().zip(&b[x0 * 4..]))
+            .map(|(x, y)| x.abs_diff(*y))
+            .max()
+            .unwrap_or(0)
     }
 
     /// The picture is what egui draws of the same meshes (#32723), within one 8-bit step, at 1, 1.25
@@ -427,7 +454,8 @@ mod tests {
                 let picture = slot.as_ref().unwrap();
                 assert!(picture.landed(), "the picture landed");
                 let shown = window.paint(&[mesh_job(picture_mesh(picture, origin, ppp))], screen, ppp, true);
-                assert!(max_difference(&direct, &shown) <= 1, "ppp {ppp}, origin {origin:?}: {}", max_difference(&direct, &shown));
+                let difference = max_difference(&direct, &shown, screen[0], origin);
+                assert!(difference <= 1, "ppp {ppp}, origin {origin:?}: {difference}");
             }
         }
     }

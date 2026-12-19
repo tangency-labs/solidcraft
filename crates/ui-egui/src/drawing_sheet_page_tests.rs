@@ -5301,7 +5301,9 @@ mod still_sheet_on_the_gpu {
         mut paint: impl FnMut(&egui::Painter),
     ) -> (Vec<egui::epaint::ClippedShape>, Vec<u8>) {
         let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)), ..Default::default() };
-        let out = frame_on(ctx, input, |ui| paint(ui.painter()));
+        // The frame's textures go to the window, as a runner hands them over: a CPU picture is one.
+        let out = ctx.run_ui(input, |ui| paint(ui.painter()));
+        window.textures(&out.textures_delta);
         let jobs = ctx.tessellate(out.shapes.clone(), out.pixels_per_point);
         let pixels = window.paint(&jobs, [screen.x as u32, screen.y as u32], out.pixels_per_point, true);
         (out.shapes, pixels)
@@ -5334,9 +5336,9 @@ mod still_sheet_on_the_gpu {
             let marks = wide_sheet();
             let ctx = egui::Context::default();
             let (_, meshes) =
-                frame(&ctx, &window, SCREEN, |painter| marks.paint_with(painter, &at, visible(), [Color32::BLACK; 5], 1.0, &pictures, None));
+                frame(&ctx, &window, SCREEN, |painter| marks.paint_with(painter, &at, visible(), [Color32::WHITE; 5], 1.0, &pictures, None));
             let (shapes, gpu) =
-                frame(&ctx, &window, SCREEN, |painter| marks.paint_with(painter, &at, visible(), [Color32::BLACK; 5], 1.0, &pictures, Some(&maker)));
+                frame(&ctx, &window, SCREEN, |painter| marks.paint_with(painter, &at, visible(), [Color32::WHITE; 5], 1.0, &pictures, Some(&maker)));
             assert!(one_gpu_picture(&shapes), "at {} points a millimetre the ink is one picture: {:?}", at.scale, mesh_textures(&shapes));
             assert!(meshes.chunks_exact(4).any(|p| p[..3] != [0, 0, 0]), "the ink shows");
             let difference = largest_difference(&meshes, &gpu);
