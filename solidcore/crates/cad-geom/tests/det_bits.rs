@@ -488,3 +488,25 @@ const BINARY_BITS: [[u64; 18]; 5] = [
         0xc0a1160000000000, 0x4038c7eb2c93fcc8,
     ],
 ];
+
+/// `sin_cos` is `sin` and `cos` with one argument reduction, bit for bit: callers that need both
+/// call it instead of the two (hidden lines evaluate arcs and turned surfaces this way), and must
+/// get the same points. Every argument the table checks, and a dense sweep over the angles a
+/// curve or surface parameter takes, with the far reductions too.
+#[test]
+fn sin_cos_is_sin_and_cos() {
+    let mut args: Vec<f64> = ARGS.to_vec();
+    for k in 0..200_000_i32 {
+        let x = f64::from(k - 100_000) * 1.000_123_456_7e-4;
+        args.extend([x, x * 1e3, x * 1e9, std::f64::consts::FRAC_PI_4 * x]);
+    }
+    for x in args {
+        let (s, c) = det::sin_cos(x);
+        for (got, want, what) in [(s, det::sin(x), "sin"), (c, det::cos(x), "cos")] {
+            assert!(
+                got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+                "{what} of {x:e}: sin_cos gives {got:e}, {what} {want:e}"
+            );
+        }
+    }
+}
