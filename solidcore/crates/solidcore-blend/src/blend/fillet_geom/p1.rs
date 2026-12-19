@@ -254,7 +254,7 @@ use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::CPoint;
-use crate::surface::surface::p1::get_surface_cache;
+use crate::surface::surface::p1::make_surface_cache;
 use crate::surface::surface::p2::PointIntersection;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -2871,9 +2871,10 @@ pub fn surface_drop_point<O: SolutionObject>(
     pnt: Point3,
     approx_tol: f64,
 ) -> Result<Option<SolutionArray<O>>> {
-    // the surface cache the solves below use; a surface whose cache cannot be built
-    // (its Bezier decomposition fails, UB-166's u direction) is a null pointer here
-    if let Err(e) = get_surface_cache(k, surface, handle) {
+    // the untrimmed surface cache the solves below use (point testing is off below);
+    // a surface whose cache cannot be built (its Bezier decomposition fails, UB-166's
+    // u direction) is a null pointer here
+    if let Err(e) = make_surface_cache(k, surface, handle) {
         return Err(if e.is_unported_or_cancelled() {
             e
         } else {
@@ -5000,6 +5001,50 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(!hit.is_empty());
+    }
+
+    #[test]
+    fn surface_drop_point_accepts_face_owned_surface() {
+        use solidcore_kernel::geom::assert_array::labels::FACE_TYPE;
+        use solidcore_kernel::geom::attribute::ObjectKey;
+        use solidcore_kernel::geom::object::ObjectRef;
+
+        let mut s = bilinear_patch();
+        s.set_owner(Some(ObjectRef {
+            type_code: FACE_TYPE,
+            key: ObjectKey(1),
+        }));
+        s.set_owner_zone_tol_3d(Some(1e-5));
+
+        let mut plane = Surface::from(solidcore_kernel::surface::plane::Plane::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0),
+        ));
+        plane.set_owner(Some(ObjectRef {
+            type_code: FACE_TYPE,
+            key: ObjectKey(2),
+        }));
+        plane.set_owner_zone_tol_3d(Some(1e-5));
+
+        for doing_boolean in [false, true] {
+            let mut k = Kernel::default();
+            k.context.set_doing_boolean(doing_boolean);
+            for surf in [&s, &plane] {
+                let hit = surface_drop_point(
+                    &k,
+                    surf,
+                    Some(SurfaceHandle(surf)),
+                    Point3::new(0.0, 0.0, 0.0),
+                    1e-3,
+                )
+                .expect("untrimmed surface_drop_point must not require SmFace")
+                .expect("point lies on surface");
+                assert!(!hit.is_empty());
+            }
+        }
     }
 
     /// #19827 (TE-B-F1): a start point that drops onto one surface but not the other gives
