@@ -131,3 +131,36 @@ fn shelled_chamfered_revolve_exports() {
     );
     round_trips(&s);
 }
+
+/// A full-turn Surface Revolve of a half circle is a closed surface (`stays_surface`, the
+/// default): exported, it is a SHELL_BASED_SURFACE_MODEL of a CLOSED_SHELL, and it reads back as
+/// a surface of the sphere's area 4 pi 10^2, not as a ball of 4/3 pi 10^3 (#35269).
+#[test]
+fn a_closed_surface_revolve_exports_and_reads_back_as_a_surface() {
+    let mut s = crate::session();
+    run(
+        &mut s,
+        json!([
+            {"command":"sketch.create","params":{"plane":"XZ","name":"S"}},
+            {"command":"sketch.arc.three_point","params":{"start":[0,-10],"through":[10,0],"end":[0,10]}},
+            {"command":"sketch.finish","params":{}},
+            {"command":"surface.revolve","params":{"sketch":"S","curves":["a1"],"axis":"Z","body_name":"Ball"}}
+        ]),
+    );
+    assert!(s.model.state().bodies[0].is_surface(), "the design's body is a surface");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ball.step");
+    if let Err(e) = s.execute("file.export", &json!({"path": path.to_string_lossy()})) {
+        panic!("export: {e}");
+    }
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.matches("MANIFOLD_SOLID_BREP(").count(), 0, "{text}");
+    assert_eq!(text.matches("SHELL_BASED_SURFACE_MODEL(").count(), 1, "{text}");
+    assert_eq!(text.matches("CLOSED_SHELL(").count(), 1, "{text}");
+    let imp = step_import(&text).unwrap_or_else(|e| panic!("import: {e}"));
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(imp.bodies[0].body.is_surface(), "read back as a solid: {:?}", imp.warnings);
+    let want = 4.0 * std::f64::consts::PI * 100.0;
+    let area = measure(&imp.bodies[0].body).unwrap().area;
+    assert!((area - want).abs() < 1e-4 * want, "area {area}, want {want}");
+}

@@ -1,7 +1,8 @@
 //! A schema 4 record ([`solidcore_record::brep`]) as ISO 10303-42 topology, the inverse of
 //! [`crate::topology`]. Each bounded material region becomes a MANIFOLD_SOLID_BREP, or a
 //! BREP_WITH_VOIDS when voids lie inside it (each void's CLOSED_SHELL through an
-//! ORIENTED_CLOSED_SHELL); the open shells become one SHELL_BASED_SURFACE_MODEL. Faces are ADVANCED_FACEs on their
+//! ORIENTED_CLOSED_SHELL); the open shells, and the closed shells that bound no material (a
+//! closed surface, as CLOSED_SHELLs), become one SHELL_BASED_SURFACE_MODEL. Faces are ADVANCED_FACEs on their
 //! exact surface, bounded by a FACE_OUTER_BOUND (the loop that runs counter-clockwise in (u, v))
 //! and FACE_BOUNDs of EDGE_LOOPs of ORIENTED_EDGEs, or of VERTEX_LOOPs. Each EDGE_CURVE runs on
 //! its exact curve from the record edge's start vertex (interval min) to its end (max), its
@@ -400,7 +401,7 @@ pub fn pcurve(c: &Curve2, map: Map) -> R<Curve> {
 pub struct Written {
     /// The MANIFOLD_SOLID_BREP or BREP_WITH_VOIDS of each material region, in region order.
     pub solids: Vec<u64>,
-    /// The SHELL_BASED_SURFACE_MODEL of the open shells, if there are any.
+    /// The SHELL_BASED_SURFACE_MODEL of the open shells and closed surfaces, if there are any.
     pub sheets: Option<u64>,
     /// The ADVANCED_FACE of each record face, in the record's face order (0 for a face no shell
     /// lists, which a valid record has none of).
@@ -421,12 +422,15 @@ pub struct SolidShells {
 }
 
 /// How a record's shells make up exchange items: a solid per material region, in region order,
-/// and the open shells (sheets), in shell order. Wire and vertex shells, and material regions
-/// that meet across a shell, have no exchange form here and are refused.
+/// the open shells (sheets), in shell order, and the closed shells that bound no material (a
+/// closed surface: the region inside is void and no solid lists the shell), in shell order.
+/// Wire and vertex shells, and material regions that meet across a shell, have no exchange form
+/// here and are refused.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layout {
     pub solids: Vec<SolidShells>,
     pub sheets: Vec<u32>,
+    pub closed_sheets: Vec<u32>,
 }
 
 /// The record's [`Layout`].
@@ -452,9 +456,25 @@ pub fn layout(b: &Brep) -> R<Layout> {
         }
         out.solids.push(SolidShells { outer, voids });
     }
+    // The shells a material region lists: the outer shell of a solid, or one of its voids.
+    let mut bounds_material = vec![false; b.shells.len()];
+    for region in b.regions.iter().skip(1).filter(|r| !r.void) {
+        for &shell in &region.shells {
+            if let Some(slot) = bounds_material.get_mut(shell as usize) {
+                *slot = true;
+            }
+        }
+    }
     for (si, shell) in b.shells.iter().enumerate() {
+        let encloses = outer_of.get(si).copied().flatten();
         match shell {
-            Shell::Faces { .. } if outer_of.get(si).copied().flatten().is_none() => out.sheets.push(index(si)?),
+            Shell::Faces { .. } if encloses.is_none() => out.sheets.push(index(si)?),
+            // A closed surface: the region it encloses is empty and no solid has it.
+            Shell::Faces { .. }
+                if encloses.is_some_and(|r| b.regions.get(r).is_some_and(|r| r.void)) && !bounds_material.get(si).copied().unwrap_or(true) =>
+            {
+                out.closed_sheets.push(index(si)?)
+            }
             Shell::Faces { .. } => {}
             Shell::Wire { .. } | Shell::Vertex { .. } => return Err(unsupported("wire and vertex shells")),
         }
@@ -567,9 +587,13 @@ fn named_brep(g: &mut GeomWriter<'_>, b: &Brep, name: &str, use_form: fn(&BSurfa
             w.g.w.add_distinct("BREP_WITH_VOIDS", &[item_name.clone(), r(shell), list(voids)])
         });
     }
-    let mut sheets = Vec::with_capacity(layout.sheets.len());
+    let mut sheets = Vec::with_capacity(layout.sheets.len() + layout.closed_sheets.len());
     for &si in &layout.sheets {
         sheets.push(r(w.shell(si, false)?));
+    }
+    // A closed surface is a surface model's CLOSED_SHELL: a surface, read back as one.
+    for &si in &layout.closed_sheets {
+        sheets.push(r(w.shell(si, true)?));
     }
     if !sheets.is_empty() {
         out.sheets = Some(w.g.w.add_distinct("SHELL_BASED_SURFACE_MODEL", &[item_name, list(sheets)]));

@@ -166,6 +166,38 @@ mod tests {
         assert_eq!(layers, [("On", Some("Frame/Rails")), ("Off", None)], "{text}");
     }
 
+    /// A closed surface (a full turn of a profile from the axis back to the axis, as a surface:
+    /// a can's side and both lids with nothing inside) is written as a surface, a
+    /// SHELL_BASED_SURFACE_MODEL of its CLOSED_SHELL, and read back as a surface of the same area,
+    /// not as a solid of the volume it encloses (#35269).
+    #[test]
+    fn a_closed_surface_is_written_and_read_back_as_a_surface() {
+        use solidcore_record::{Plane, Seg2, Vec2};
+        let p = |x: f64, y: f64| Vec2::new(x, y);
+        let profile = vec![
+            Seg2::Line { a: p(0.0, 0.0), b: p(5.0, 0.0) },
+            Seg2::Line { a: p(5.0, 0.0), b: p(5.0, 10.0) },
+            Seg2::Line { a: p(5.0, 10.0), b: p(0.0, 10.0) },
+        ];
+        let can = crate::revolve_sheet(&Plane::XZ, &[profile], Vec2::ZERO, Vec2::Y, 0.0, std::f64::consts::TAU).unwrap();
+        let skin = crate::as_surface(&can).unwrap();
+        assert!(skin.is_surface());
+        let text = crate::step_export(&[&skin], "test").unwrap();
+        assert_eq!(text.matches("MANIFOLD_SOLID_BREP(").count(), 0, "{text}");
+        assert_eq!(text.matches("SHELL_BASED_SURFACE_MODEL(").count(), 1, "{text}");
+        assert_eq!(text.matches("CLOSED_SHELL(").count(), 1, "{text}");
+        let read = crate::step_import(&text).unwrap();
+        assert_eq!(read.bodies.len(), 1, "{:?}", read.warnings);
+        assert!(read.bodies[0].body.is_surface(), "read back as a solid: {:?}", read.warnings);
+        // pi r^2 for each lid and 2 pi r h for the side
+        let want = std::f64::consts::PI * (2.0 * 25.0 + 2.0 * 5.0 * 10.0);
+        let area = crate::measure(&read.bodies[0].body).unwrap().area;
+        assert!((area - want).abs() < 1e-6 * want, "{area} vs {want}");
+        // The solid it was made from is still written as a solid.
+        let text = crate::step_export(&[&can], "test").unwrap();
+        assert_eq!(text.matches("MANIFOLD_SOLID_BREP(").count(), 1, "{text}");
+    }
+
     #[test]
     fn islands_are_solids_of_their_own_not_voids() {
         use solidcore_record::{Loop2, Plane, Region2, Vec2};

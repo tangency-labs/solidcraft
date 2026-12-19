@@ -3721,6 +3721,23 @@ fn a_closed_shell_beside_open_shells_reads_each_open_shell_as_a_sheet() {
     assert_eq!(counts(&r.solids[2].brep), [1, 1, 1, 4, 4]);
 }
 
+/// A surface model of one closed shell is a closed surface: the shell bounds a region of its own,
+/// and that region is empty (void), so the body holds no material (#35269). Before, it was read
+/// as a solid of the volume it encloses. Beside an open shell, a closed shell is still a solid
+/// body of its own ([`a_closed_shell_beside_open_shells_reads_each_open_shell_as_a_sheet`]).
+#[test]
+fn a_surface_model_of_a_closed_shell_is_a_closed_surface() {
+    let mut w = W::default();
+    let faces = box_faces(&mut w, [0.0; 3], [1.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let closed = closed_shell(&mut w, &faces);
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('skin',(#{closed}))"));
+    let s = one_solid(&w.file(&[model]));
+    assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8]);
+    assert_eq!(s.brep.regions.len(), 2);
+    assert!(s.brep.regions[1].void, "the box's inside is empty: {:?}", s.brep.regions);
+    assert!(s.brep.regions.iter().skip(1).all(|r| r.void), "no material region");
+}
+
 /// A box written with every edge twice (one EDGE_CURVE for each face that uses it, on the same
 /// LINE) reads as the box with 12 edges: the twins are one edge each, the solid closes, and the
 /// reader says so.

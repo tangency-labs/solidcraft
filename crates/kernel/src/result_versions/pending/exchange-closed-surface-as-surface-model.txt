@@ -1,0 +1,1 @@
+exchange: a closed surface body is written to STEP as a SHELL_BASED_SURFACE_MODEL of its CLOSED_SHELL, and a surface model of closed shells only is read as a closed surface (no material), not a solid (#35269)

@@ -465,6 +465,25 @@ fn split_a_body() {
     }
 }
 
+/// A closed solid as a surface: every face and edge kept in its place, nothing inside, and the
+/// same area; a surface comes back a surface.
+#[test]
+fn a_solid_as_a_surface_keeps_every_face() {
+    let b = cube();
+    let skin = crate::as_surface(&b).unwrap();
+    assert!(!b.is_surface() && skin.is_surface());
+    assert_eq!(skin.face_count(), b.face_count());
+    let h = verified(&skin, &b, reach(0.0));
+    for (i, f) in h.faces.iter().enumerate() {
+        assert_eq!(f.origins, [face(i)]);
+        assert_eq!(f.change, Change::Kept);
+    }
+    assert!(h.edges.iter().all(|e| e.origins.len() == 1));
+    let (a, c) = (crate::measure(&b).unwrap().area, crate::measure(&skin).unwrap().area);
+    assert!((a - c).abs() <= 1e-9 * a, "{a} {c}");
+    assert!(crate::as_surface(&skin).unwrap().is_surface());
+}
+
 #[test]
 fn surfaces_keep_their_faces() {
     let b = cube();

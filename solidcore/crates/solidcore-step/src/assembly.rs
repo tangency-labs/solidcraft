@@ -247,6 +247,9 @@ pub enum Kind {
     /// A surface model: open shells in the infinite region, and closed ones each bounding a
     /// region of its own.
     Model,
+    /// A surface model of closed shells only: a closed surface, each shell bounding a region of
+    /// its own that is empty (void), so the body holds no material.
+    Surface,
     /// A region of a general body (CADIR's, a solid's regions beside a sheet's): a solid with
     /// voids ([`Kind::Voids`]) when it has several shells and every one is closed, else a
     /// surface model ([`Kind::Model`]).
@@ -1545,13 +1548,13 @@ impl<'t> Assembly<'t> {
                     }
                 }
             }
-            Kind::Model | Kind::General => {
+            Kind::Model | Kind::General | Kind::Surface => {
                 if let Some(r) = regions.first_mut() {
                     r.shells = (0..index(shells.len())?).collect();
                 }
                 for (k, c) in closed.iter().enumerate() {
                     if *c {
-                        regions.push(Region { shells: vec![index(k)?], void: false });
+                        regions.push(Region { shells: vec![index(k)?], void: kind == Kind::Surface });
                     }
                 }
             }

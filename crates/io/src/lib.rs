@@ -2000,20 +2000,33 @@ fn exact_bodies<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str) -> Resu
     Ok((exact, notes))
 }
 
+/// `b`'s body as STEP and IGES write it. A closed surface the design made (a full-turn Surface
+/// Revolve, [`solidcraft_doc::ModelBody::sheet`]) holds its shells as a closed solid's record,
+/// so it is written as its surface form ([`solidcraft_kernel::as_surface`]): a surface model, not
+/// a solid that reads back with the volume it encloses (#35269).
+fn exchanged(b: &solidcraft_doc::ModelBody) -> Result<std::borrow::Cow<'_, solidcraft_kernel::Body>> {
+    Ok(if b.sheet && !b.body.is_surface() {
+        std::borrow::Cow::Owned(solidcraft_kernel::as_surface(&b.body)?)
+    } else {
+        std::borrow::Cow::Borrowed(&b.body)
+    })
+}
+
 /// Write each selected body (all when `bodies` is empty) as its own STEP product under one
 /// assembly. Unlike [`step_assembly`], this takes placed bodies, so the occurrences need no
 /// further transform. Mesh bodies are skipped with a note as for a flat STEP export.
 pub fn export_step_products(state: &ModelState, bodies: &[String], name: &str, meta: &Metadata) -> Result<(Vec<u8>, Vec<String>)> {
     use solidcraft_kernel::{ExportBody, ExportProduct};
     let (bodies, notes) = exact_bodies(&selected(state, bodies)?, "STEP")?;
+    let written = bodies.iter().map(|b| exchanged(b)).collect::<Result<Vec<_>>>()?;
     let mut products = vec![ExportProduct {
         name: name.to_string(),
         bodies: Vec::new(),
         children: bodies.iter().enumerate().map(|(i, b)| (i + 1, solidcraft_doc::IDENTITY, b.name.clone())).collect(),
     }];
-    products.extend(bodies.into_iter().map(|b| ExportProduct {
+    products.extend(bodies.into_iter().zip(&written).map(|(b, body)| ExportProduct {
         name: b.name.clone(),
-        bodies: vec![ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() }],
+        bodies: vec![ExportBody { name: b.name.clone(), body: body.as_ref(), color: b.body.color() }],
         children: Vec::new(),
     }));
     let header = step_header(format!("{name}.step"), meta);
@@ -2071,8 +2084,12 @@ fn export_step_bodies(
 ) -> Result<(Vec<u8>, Vec<String>, Option<PmiReport>)> {
     let (bodies, notes) = exact_bodies(selected, "STEP")?;
     let header = step_header(format!("{name}.step"), meta);
-    let exported: Vec<_> =
-        bodies.iter().map(|b| solidcraft_kernel::ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() }).collect();
+    let written = bodies.iter().map(|b| exchanged(b)).collect::<Result<Vec<_>>>()?;
+    let exported: Vec<_> = bodies
+        .iter()
+        .zip(&written)
+        .map(|(b, body)| solidcraft_kernel::ExportBody { name: b.name.clone(), body: body.as_ref(), color: b.body.color() })
+        .collect();
     if names.is_none() && pmi.is_none() {
         return Ok((solidcraft_kernel::step_export_bodies(&exported, &header)?.into_bytes(), notes, None));
     }
@@ -2553,8 +2570,12 @@ pub fn export_with_parts_as_noted(
         }
         Format::Iges => {
             let (exact, notes) = exact_bodies(&sel, "IGES")?;
-            let bs: Vec<solidcraft_kernel::ExportBody> =
-                exact.iter().map(|b| solidcraft_kernel::ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() }).collect();
+            let written = exact.iter().map(|b| exchanged(b)).collect::<Result<Vec<_>>>()?;
+            let bs: Vec<solidcraft_kernel::ExportBody> = exact
+                .iter()
+                .zip(&written)
+                .map(|(b, body)| solidcraft_kernel::ExportBody { name: b.name.clone(), body: body.as_ref(), color: b.body.color() })
+                .collect();
             (solidcraft_kernel::iges_export_bodies(&bs, &step_header(format!("{name}.igs"), meta))?.into_bytes(), notes)
         }
         Format::ThreeMf | Format::ThreeMfTagged => {
@@ -2742,11 +2763,17 @@ pub fn step_assembly_with_options(doc: &Document, local: &ModelState, name: &str
     let framed: Vec<Option<solidcraft_kernel::Body>> = local
         .bodies
         .iter()
-        .map(|b| match doc.model_body_offset(b) {
-            Some(offset) if !solidcraft_doc::is_identity(offset) => solidcraft_kernel::transform_matrix(&b.body, *offset).map(Some),
-            _ => Ok(None),
+        .map(|b| -> Result<Option<solidcraft_kernel::Body>> {
+            let body = if b.body.is_mesh() { std::borrow::Cow::Borrowed(&b.body) } else { exchanged(b)? };
+            Ok(match doc.model_body_offset(b) {
+                Some(offset) if !solidcraft_doc::is_identity(offset) => Some(solidcraft_kernel::transform_matrix(&body, *offset)?),
+                _ => match body {
+                    std::borrow::Cow::Owned(surface) => Some(surface),
+                    std::borrow::Cow::Borrowed(_) => None,
+                },
+            })
         })
-        .collect::<std::result::Result<_, _>>()?;
+        .collect::<Result<_>>()?;
     let owners = doc.model_body_components(local);
     let all: Vec<&solidcraft_doc::ModelBody> = local.bodies.iter().collect();
     let (_, notes) = exact_bodies(&all, "STEP")?;
