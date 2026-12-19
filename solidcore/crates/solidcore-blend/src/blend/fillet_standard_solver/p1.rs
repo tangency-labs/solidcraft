@@ -123,7 +123,10 @@
 //!   `rbDoSurf2Calcs` is `0`) and returns the rail of `rpSurface2` and the new index. The
 //!   surface generators drop the solver (they read only its tolerance and type) and
 //!   their unused centre line, surface and UV curve arguments; the rails are plain
-//!   B-spline curves changed in place as upstream (knot insertion and synchronisation).
+//!   B-spline curves changed in place as upstream (knot insertion and synchronisation),
+//!   except that the circular generator's synchronisation keeps every curve's shape and
+//!   knots (`synchronize_section_curves`, where upstream removes and moves knots) and
+//!   refuses a knot union closer than `EFF_ZERO_PARAM`, leaving the curves as they were.
 //!   The circular generator's `CreateSurfaceFromCurves` takes the centre line as a
 //!   [`Curve`] of an `SmBSplineCurve` kind, so `GetDegree` / `IsLine` / `IsArc` /
 //!   `Evaluate` / `GetNaturalInterval` dispatch on its kind as upstream's virtual calls
@@ -167,15 +170,19 @@ use crate::geom::matrix::Matrix;
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::intersect::surface_intersector::p1::TsectPnt;
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI, UNDEF_DOUBLE};
+use crate::math::{
+    Point3, Vec3, EFF_ZERO, EFF_ZERO_PARAM, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI, UNDEF_DOUBLE,
+};
 use crate::nurbs::b_spline_curve::p1::NurbCircleParam;
 use crate::nurbs::b_spline_curve::{BSplineCurve, ControlPointForm};
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType, SkinnedSurfaceOptions};
 use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::crv_fit::p1::ParamMethod;
+use crate::nurbs::crv_tool::p2::make_compatible_exact;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW, NOZ};
+use crate::nurbs::nurbs_crv::knots_fixup_would_move;
 use crate::nurbs::srf_basic::Direction as NurbDirection;
 use crate::nurbs::srf_tool;
 use crate::surface::offset_surface::SS_UNKNOWN;
@@ -2460,6 +2467,36 @@ fn nurb_part_mut(c: &mut Curve) -> Result<Option<&mut BSplineCurve>> {
     })
 }
 
+/// Puts the rails and the centre line's NURB on one degree and knot vector, each curve
+/// keeping its shape: degree elevation, an affine map to `[0, 1]` where their domains
+/// differ, and the exact union of their knots ([`make_compatible_exact`]: no knot removed
+/// or moved). Not upstream's `SyncronizeKnotsOfCurves` (`N_CrvsMakeCompatibleAdjKnots` at
+/// `SM_EFF_ZERO_SQRT`), which removes a last interior knot within that tolerance of the end
+/// and moves knots within it, with no bound on the change (a rail's corner there is cut
+/// off). A union with knots the B-spline knot fix-up would merge or spread
+/// ([`knots_fixup_would_move`] at `EFF_ZERO_PARAM`) cannot hold every curve's knots, so it
+/// is refused: any merge of them moves a knot under its curve, by as much as that changes
+/// the curve. The curves are replaced only once all three are made and accepted.
+fn synchronize_section_curves(curves: [&mut BSplineCurve; 3]) -> Result<()> {
+    let mut nurbs = curves
+        .iter()
+        .map(|c| c.nurb_ref().cloned())
+        .collect::<Result<Vec<NurbCurve>>>()?;
+    make_compatible_exact(&mut nurbs)?;
+    for n in &nurbs {
+        if knots_fixup_would_move(n.knots(), EFF_ZERO_PARAM).is_some() {
+            return Err(SolidError::invalid_input(
+                OP_CIRC,
+                "the rails' knot union has knots closer than the kernel's zero for parameters",
+            ));
+        }
+    }
+    for (c, n) in curves.into_iter().zip(&nurbs) {
+        c.set_from_gw_nurb(Some(n))?;
+    }
+    Ok(())
+}
+
 /// The arc a curve is (`IsArc(11, 1e-8, ..)`, the `SmCurve` base: B-spline curves do
 /// not override it).
 fn bspline_is_arc(k: &Kernel, c: &BSplineCurve) -> Result<Option<(Axis2Placement, f64, f64, f64)>> {
@@ -3614,17 +3651,7 @@ impl CircularCrossSectionFsg {
                 OP,
                 "the centre line is not an SmBSplineCurve kind",
             ))?;
-            let mut rails = [
-                core::mem::take(rail1),
-                core::mem::take(rail2),
-                core::mem::take(cl),
-            ];
-            let sync = BSplineCurve::synchronize_knots_of_curves(&mut rails, EFF_ZERO_SQRT);
-            let [a, b, c] = rails;
-            *rail1 = a;
-            *rail2 = b;
-            *cl = c;
-            sync?;
+            synchronize_section_curves([&mut *rail1, &mut *rail2, cl])?;
             knots = rail1.knots(None)?.0;
         }
 
@@ -4404,6 +4431,105 @@ mod tests {
             .knots(None)
             .unwrap();
         assert_eq!(centre, (vec![0., 1.], vec![2, 2]));
+    }
+
+    /// A degree-1 rail at height `z` with interior knots 0.5 and `last`, turning a
+    /// corner at `last`.
+    fn cornered_rail(last: f64, z: f64) -> BSplineCurve {
+        let pw = [(0., 0.), (0.5, 0.), (1., 0.), (1., 0.5)]
+            .map(|(x, y)| CPoint::new(x, y, z, NOW))
+            .to_vec();
+        let u = vec![0., 0., 0.5, last, 1., 1.];
+        BSplineCurve::from_nurb(NurbCurve::new(pw, 1, u).expect("rail"), 3, false)
+    }
+
+    /// Equal-count degree-1 rails whose last interior knots, 0.9999995 and 0.9999996,
+    /// lie within `SM_EFF_ZERO_SQRT` of the end, each at a corner. The synchronisation
+    /// keeps both knots and both corners in the rails and the centre line, and the
+    /// section refused after it (the centre starts on the first rail) leaves them so.
+    #[test]
+    fn section_sync_keeps_rail_corners_at_close_end_knots() {
+        let k = Kernel::default();
+        let (mut a, mut b) = (cornered_rail(0.9999995, 0.), cornered_rail(0.9999996, 1.));
+        let before = [a.clone(), b.clone()];
+        let mut center = Curve::from(line(p(0., 0., 0.), p(1., 0.5, 0.5)));
+        let err = CircularCrossSectionFsg {
+            approximate_arcs: false,
+            ..Default::default()
+        }
+        .create_surface_from_curves(&k, &mut center, &mut a, &mut b, 1e-4, false)
+        .unwrap_err();
+        assert_eq!(
+            err,
+            SolidError::blend_solver(OP_CIRC, SolverFailure::RadiusVanishes { radius: 0.0 })
+        );
+        let union = [0., 0., 0.5, 0.9999995, 0.9999996, 1., 1.];
+        let ts = [0.75, 0.9999995, 0.99999955, 0.9999996, 0.99999999, 1.];
+        let at = |c: &BSplineCurve, t| c.evaluate_point(t).unwrap();
+        for (rail, was) in [&a, &b].into_iter().zip(&before) {
+            assert_eq!(rail.nurb_ref().unwrap().knots().to_vec(), union);
+            for t in ts {
+                let gap = at(rail, t).distance(at(was, t));
+                assert!(gap < 1e-12, "{t}: {gap:e}");
+            }
+        }
+        assert!(at(&a, 0.9999995).distance(p(1., 0., 0.)) < 1e-12);
+        assert!(at(&b, 0.9999996).distance(p(1., 0., 1.)) < 1e-12);
+        let centre: &BSplineCurve = nurb_part_mut(&mut center).unwrap().unwrap();
+        assert_eq!(centre.nurb_ref().unwrap().knots().to_vec(), union);
+        for t in ts {
+            let gap = at(centre, t).distance(p(t, 0.5 * t, 0.5 * t));
+            assert!(gap < 1e-12, "{t}: {gap:e}");
+        }
+    }
+
+    /// A synchronisation that fails (a centre line above the highest degree, which the
+    /// rails cannot be elevated to) is the generator's error, and leaves both rails and
+    /// the centre line as they were.
+    #[test]
+    fn section_sync_failure_leaves_rails_and_centre() {
+        let k = Kernel::default();
+        let (mut a, mut b) = (cornered_rail(0.75, 0.), cornered_rail(0.8, 1.));
+        let pw = (0..19)
+            .map(|i| CPoint::new(f64::from(i) / 18., 0.5, 0.5, NOW))
+            .collect();
+        let u = [[0.; 19], [1.; 19]].concat();
+        let centre = BSplineCurve::from_nurb(NurbCurve::new(pw, 18, u).expect("centre"), 3, false);
+        let centre_before = centre.nurb_ref().unwrap().clone();
+        let mut center = Curve::from(centre);
+        let before = [&a, &b].map(|r| r.nurb_ref().unwrap().clone());
+        let mut copies = [before[0].clone(), before[1].clone(), centre_before.clone()];
+        let expected = make_compatible_exact(&mut copies).unwrap_err();
+        let err = CircularCrossSectionFsg::default()
+            .create_surface_from_curves(&k, &mut center, &mut a, &mut b, 1e-4, false)
+            .unwrap_err();
+        assert_eq!(err, expected);
+        assert_eq!([&a, &b].map(|r| r.nurb_ref().unwrap().clone()), before);
+        let centre = nurb_part_mut(&mut center).unwrap().unwrap();
+        assert_eq!(centre.nurb_ref().unwrap(), &centre_before);
+    }
+
+    /// Rails cornered at knots 0.75 and 0.75 + 1e-9, closer than `EFF_ZERO_PARAM`: no
+    /// knot vector a B-spline keeps holds both, and merging them would move a corner knot
+    /// under its rail. The synchronisation is refused, and both rails and the centre line
+    /// stay as they were. (Control: `section_sync_keeps_rail_corners_at_close_end_knots`,
+    /// corners 1e-7 apart, are both kept.)
+    #[test]
+    fn section_sync_refuses_corner_knots_closer_than_the_parameter_zero() {
+        let k = Kernel::default();
+        let (mut a, mut b) = (cornered_rail(0.75, 0.), cornered_rail(0.75 + 1e-9, 1.));
+        let before = [&a, &b].map(|r| r.nurb_ref().unwrap().clone());
+        let centre = line(p(0., 0., 0.), p(1., 0.5, 0.5));
+        let centre_before = centre.nurb_ref().unwrap().clone();
+        let mut center = Curve::from(centre);
+        let err = CircularCrossSectionFsg::default()
+            .create_surface_from_curves(&k, &mut center, &mut a, &mut b, 1e-4, false)
+            .unwrap_err();
+        let reason = "the rails' knot union has knots closer than the kernel's zero for parameters";
+        assert_eq!(err, SolidError::invalid_input(OP_CIRC, reason));
+        assert_eq!([&a, &b].map(|r| r.nurb_ref().unwrap().clone()), before);
+        let centre = nurb_part_mut(&mut center).unwrap().unwrap();
+        assert_eq!(centre.nurb_ref().unwrap(), &centre_before);
     }
 
     /// A knot one rail refuses leaves both rails and the station list as
