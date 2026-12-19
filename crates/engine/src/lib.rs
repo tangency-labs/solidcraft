@@ -961,6 +961,10 @@ pub(crate) fn normalize_joint_exprs(raw: &[Option<String>], dofs: usize) -> Vec<
 /// One undo step.
 #[derive(Clone, Debug)]
 pub struct Snapshot {
+    /// This step's identity: each step taken gets a new number, and a copy of it keeps it. Unlike
+    /// the history's depth it never comes back after an undo and a new step, so the app can tell
+    /// whether the last step is still the one it ran (#25482).
+    pub serial: u64,
     pub label: String,
     /// How many commands this one step takes back: 1, or more for a step that grouped several (an
     /// agent chat message's changes, Move/Copy).
@@ -1002,6 +1006,7 @@ impl Snapshot {
     /// taken.
     pub fn of(s: &Session, label: &str) -> Snapshot {
         Snapshot {
+            serial: next_step_serial(),
             label: label.to_string(),
             steps: 1,
             doc: s.doc.clone(),
@@ -1025,6 +1030,7 @@ impl Snapshot {
     /// Empty snapshot of `doc` (used by callers/tests that construct synthetic undo entries).
     pub fn with_doc(doc: Arc<Document>) -> Snapshot {
         Snapshot {
+            serial: next_step_serial(),
             label: String::new(),
             steps: 1,
             doc,
@@ -1049,6 +1055,7 @@ impl Snapshot {
     /// retain evaluated body geometry.
     pub(crate) fn clone_without_evaluated(&self) -> Snapshot {
         Snapshot {
+            serial: self.serial,
             label: self.label.clone(),
             steps: self.steps,
             doc: self.doc.clone(),
@@ -1067,6 +1074,13 @@ impl Snapshot {
             section: self.section.clone(),
             evaluated: None,
         }
+    }
+
+    /// This step now also takes back later steps that were dropped: it is a new step, with a new
+    /// serial, so an app that recorded the serial it had no longer takes it for its own (#25482).
+    /// [`fold_undo`] does it when it folds the history's top steps into one.
+    pub fn renew_serial(&mut self) {
+        self.serial = next_step_serial();
     }
 }
 
@@ -1296,6 +1310,43 @@ impl WorldCache {
 
 /// Source of [`Session::uid`].
 static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A new [`Snapshot::serial`].
+fn next_step_serial() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Make the steps of `undo` from `first` on one step: the one at `first`, which holds the design
+/// from before them all, relabelled `label` when one is given. When it takes in later steps it is
+/// a new step ([`Snapshot::renew_serial`]); a single step keeps its serial. Returns that step, for
+/// the caller to finish (its `steps`, its section), or none when `undo` has no step at `first`.
+/// The places that fold steps into their first one go through here (#25482).
+pub fn fold_undo<'a>(undo: &'a mut Vec<Snapshot>, first: usize, label: Option<&str>) -> Option<&'a mut Snapshot> {
+    let taken = undo.len().checked_sub(first).filter(|&n| n > 0)?;
+    undo.truncate(first + 1);
+    let step = undo.last_mut()?;
+    if taken > 1 {
+        step.renew_serial();
+    }
+    if let Some(label) = label {
+        step.label = label.to_string();
+    }
+    Some(step)
+}
+
+/// Put back `kept`, the history taken out of `undo` while changes ran that belong to its top step:
+/// the steps they took, in `undo` now, are dropped, and the top step, which takes those changes
+/// back too, is a new step ([`Snapshot::renew_serial`]). With none dropped it keeps its serial
+/// (#25482).
+pub fn put_back_undo(undo: &mut Vec<Snapshot>, mut kept: Vec<Snapshot>) {
+    if !undo.is_empty()
+        && let Some(top) = kept.last_mut()
+    {
+        top.renew_serial();
+    }
+    *undo = kept;
+}
 
 /// Commands evaluated in isolation, ready for an atomic handoff to their source session.
 pub struct ComputedCommands {

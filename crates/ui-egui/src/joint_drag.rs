@@ -486,9 +486,11 @@ fn apply(app: &mut SolveApp, params: Value, pushed: bool) -> bool {
     let before = app.session.doc.clone();
     let moved = app.run("joint.reach", params).is_ok() && !Arc::ptr_eq(&before, &app.session.doc);
     match own {
-        Some(step) => {
+        Some(mut step) => {
             if moved {
                 app.session.undo.pop();
+                // It now takes this frame back too: a new step (`fold_undo`).
+                step.renew_serial();
             }
             app.session.undo.push(step);
             true

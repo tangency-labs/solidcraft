@@ -202,6 +202,29 @@ fn assemble_finish_is_one_undo_step_and_cancel_puts_the_parts_back() {
     assert!(refused(&mut s, "assemble.cancel", json!({})).contains("not in Assemble mode"));
 }
 
+/// The step Finish makes of several steps is a new step, with a new serial: the first step's
+/// serial would name a step that now also takes back the later ones (#25482). A single step is
+/// only renamed and keeps its serial.
+#[test]
+fn assemble_finish_gives_a_folded_step_a_new_serial() {
+    let (mut s, free) = two_parts();
+    run(&mut s, "assemble.begin", json!({}));
+    drag(&mut s, free, [0.0, 10.0, 0.0]);
+    let first = s.undo.last().map(|step| step.serial);
+    drag(&mut s, free, [5.0, 0.0, 0.0]);
+    let second = s.undo.last().map(|step| step.serial);
+    run(&mut s, "assemble.finish", json!({}));
+    let folded = s.undo.last().map(|step| step.serial);
+    assert_eq!(s.undo.last().map(|step| step.label.as_str()), Some("Assemble"));
+    assert!(folded != first && folded != second, "the folded step kept an old serial: {folded:?} ({first:?}, {second:?})");
+
+    run(&mut s, "assemble.begin", json!({}));
+    drag(&mut s, free, [0.0, 0.0, 5.0]);
+    let only = s.undo.last().map(|step| step.serial);
+    run(&mut s, "assemble.finish", json!({}));
+    assert_eq!(s.undo.last().map(|step| step.serial), only, "a single step keeps its serial");
+}
+
 /// Entering a sketch or Annotate mode finishes Assemble mode first, keeping what it did; Annotate
 /// mode is finished the same way by Assemble Mode.
 #[test]

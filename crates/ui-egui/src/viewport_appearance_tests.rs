@@ -1446,6 +1446,220 @@ fn a_failed_sketch_is_not_drawn_while_the_model_cannot_be_placed() {
     assert!(sketch_lines_in(&h.app, t.sketch_lost) > 0, "placed again");
 }
 
+#[test]
+fn appearance_dialog_suppresses_selection_and_hover_fill_while_keeping_distinct_outlines_and_restores_on_close() {
+    use solidcraft_engine::Sel;
+
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.ui.ground_shadow = false;
+    h.app.set_origin_shown(false);
+    h.app.viewport.suspend_refinement = true;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Body1"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0], "body_name": "Body2"})).unwrap();
+    h.app.viewport.gpu =
+        Some(super::GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false });
+    let top_face = Sel::Face { body: "Body1".into(), index: 0, point: Vec3::new(5.0, 5.0, 10.0) };
+    h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+    h.frame();
+
+    let has_fill = |sc: &crate::gpu::GpuScene| {
+        !sc.tris.is_empty()
+            || !sc.open_tris.is_empty()
+            || !sc.selected_planned.is_empty()
+            || !sc.selected_blocks.is_empty()
+            || !sc.selected_instanced.is_empty()
+            || !sc.selected_face_instanced.is_empty()
+            || !sc.hover_planned.is_empty()
+            || !sc.hover_blocks.is_empty()
+            || !sc.hover_instanced.is_empty()
+            || !sc.hover_faces.is_empty()
+            || !sc.hover_face_instanced.is_empty()
+            || !sc.recoloured.is_empty()
+            || sc.hover_body.is_some()
+    };
+
+    let normal_body = super::build_highlight(&h.app).merged();
+    assert!(has_fill(&normal_body), "normal body selection uses fill highlight");
+
+    // Open Appearance: body selection uses outline-only highlight (all 12 edges), zero fill.
+    let key_normal = super::highlight_key(&h.app);
+    h.app.start("appearance.assign");
+    h.frame();
+    assert_ne!(super::highlight_key(&h.app), key_normal, "opening Appearance invalidates highlight cache");
+    let body_outlines = super::build_highlight(&h.app).merged();
+    assert!(!has_fill(&body_outlines), "Appearance suppresses opaque selection fill on selected body");
+    assert!(!body_outlines.lines.is_empty(), "selected body draws edge outlines");
+
+    // Hovering Body2 (body and face) also emits outline-only feedback with zero fill.
+    h.app.viewport.hover_bodies = vec!["Body2".into()];
+    let body_plus_hover = super::build_highlight(&h.app).merged();
+    assert!(!has_fill(&body_plus_hover), "Appearance suppresses hover body fill");
+    assert!(body_plus_hover.lines.len() > body_outlines.lines.len(), "hovered body adds outline edges");
+    h.app.viewport.hover_bodies.clear();
+    h.app.viewport.hover = Some(super::Hit::Face { body: "Body2".into(), index: 0, point: Vec3::new(35.0, 5.0, 10.0) });
+    let body_plus_face_hover = super::build_highlight(&h.app).merged();
+    assert!(!has_fill(&body_plus_face_hover), "Appearance suppresses hover face fill");
+    assert!(body_plus_face_hover.lines.len() > body_outlines.lines.len(), "hovered face adds outline edges");
+    h.app.viewport.hover = None;
+
+    // Selecting a single face draws fewer outline edges than the whole body, with zero fill.
+    crate::dialogs::cancel(&mut h.app);
+    h.app.session.selection = vec![top_face];
+    h.app.start("appearance.assign");
+    h.frame();
+    let face_outlines = super::build_highlight(&h.app).merged();
+    assert!(!has_fill(&face_outlines), "Appearance suppresses opaque selection fill on selected face");
+    assert!(!face_outlines.lines.is_empty(), "selected face draws boundary edges");
+    assert!(face_outlines.lines.len() < body_outlines.lines.len(), "single face outline has fewer edges than whole body");
+
+    // Closing Appearance restores normal selection fill.
+    crate::dialogs::cancel(&mut h.app);
+    h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+    h.frame();
+    let restored = super::build_highlight(&h.app).merged();
+    assert!(has_fill(&restored), "closing Appearance restores normal selection fill");
+}
+
+#[test]
+fn appearance_dialog_outlines_edgeless_sphere_without_fill() {
+    use solidcraft_engine::Sel;
+
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.ui.ground_shadow = false;
+    h.app.set_origin_shown(false);
+    h.app.viewport.suspend_refinement = true;
+    h.app.run("solid.sphere", json!({"radius": 10})).unwrap();
+    h.app.fit_view();
+    let mesh = crate::open_meshing::session_world(&h.app.session).bodies[0].mesh();
+    assert!(!super::has_pickable_outline(&mesh), "sphere has no pickable B-rep edges");
+
+    for sel in [Sel::Body { name: "Body1".into() }, Sel::Face { body: "Body1".into(), index: 0, point: Vec3::new(10.0, 0.0, 0.0) }] {
+        h.app.session.selection = vec![sel];
+        h.app.start("appearance.assign");
+        h.frame();
+        let hl = super::build_highlight(&h.app).merged();
+        assert!(
+            hl.tris.is_empty()
+                && hl.selected_planned.is_empty()
+                && hl.selected_blocks.is_empty()
+                && hl.selected_instanced.is_empty()
+                && hl.selected_face_instanced.is_empty()
+                && hl.recoloured.is_empty(),
+            "edgeless sphere must not get opaque fill during Appearance"
+        );
+        assert!(!hl.lines.is_empty(), "edgeless sphere draws silhouette contour outline");
+
+        let before = super::highlight_key(&h.app);
+        h.app.cam.yaw += 0.4;
+        assert_ne!(super::highlight_key(&h.app), before, "orbiting updates edgeless silhouette key");
+        crate::dialogs::cancel(&mut h.app);
+    }
+}
+
+/// A harness showing one edgeless sphere, `Body1`, with nothing selected.
+fn sphere_harness() -> crate::scenario::Harness {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.ui.ground_shadow = false;
+    h.app.set_origin_shown(false);
+    h.app.viewport.suspend_refinement = true;
+    h.app.run("solid.sphere", json!({"radius": 10})).unwrap();
+    h.app.fit_view();
+    h.app.session.selection.clear();
+    h
+}
+
+/// The silhouette drawn for a hovered History row follows the view as a selected body's does:
+/// with nothing selected, orbiting changes the highlight's key, in perspective and orthographic.
+#[test]
+fn appearance_dialog_silhouette_of_a_hovered_feature_follows_the_camera() {
+    let mut h = sphere_harness();
+    let feature = h.app.session.doc.features.last().map(|f| f.id).expect("the sphere's feature");
+    h.app.start("appearance.assign");
+    h.frame();
+    h.app.viewport.hover_feature = Some(feature);
+    h.app.ui.auto_ortho_faces = false;
+    for perspective in [true, false] {
+        h.app.ui.perspective = perspective;
+        assert!(!super::build_highlight(&h.app).merged().lines.is_empty(), "the hovered sphere draws its silhouette");
+        let before = super::highlight_key(&h.app);
+        h.app.cam.yaw += 0.4;
+        assert_ne!(super::highlight_key(&h.app), before, "orbiting changes the key (perspective: {perspective})");
+    }
+    crate::dialogs::cancel(&mut h.app);
+}
+
+/// A silhouette built under a key without the camera (the first build after the hover reached
+/// the sphere) is not kept: after a build that drew none and kept no block, an orbit, and the
+/// same hover again, it is built for the new view instead of coming back from the cache.
+#[test]
+fn appearance_dialog_does_not_keep_a_silhouette_under_a_key_without_the_camera() {
+    let mut h = sphere_harness();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[20, 0], [30, 0]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.features.last().map(|f| f.id).expect("the sketch");
+    h.app.start("appearance.assign");
+    h.frame();
+    let block = |h: &crate::scenario::Harness| super::build_highlight(&h.app).blocks.first().map(|b| b.bytes.clone());
+    // The hover reaches the sphere: its key does not hold the camera yet.
+    h.app.viewport.hover_bodies = vec!["Body1".into()];
+    let first = block(&h).expect("a feedback block");
+    // A hovered sketch: its feedback follows the projection, so that build draws no silhouette
+    // and keeps no block.
+    h.app.viewport.hover_bodies.clear();
+    h.app.viewport.hover_feature = Some(sketch);
+    let _ = super::build_highlight(&h.app);
+    h.app.viewport.hover_feature = None;
+    h.app.cam.yaw += 0.4;
+    h.app.viewport.hover_bodies = vec!["Body1".into()];
+    let again = block(&h).expect("a feedback block");
+    assert!(!std::sync::Arc::ptr_eq(&first, &again), "the silhouette of the old view came back from the cache");
+    crate::dialogs::cancel(&mut h.app);
+}
+
+/// With more edgeless meshes than the Appearance dialog keeps silhouettes for, the ones it holds
+/// are reused: a new mesh no longer clears them all.
+#[test]
+fn appearance_silhouettes_held_are_reused_past_the_limit() {
+    let h = sphere_harness();
+    let mesh = crate::open_meshing::session_world(&h.app.session).bodies[0].mesh();
+    let meshes: Vec<std::sync::Arc<solidcraft_engine::geom::Mesh>> =
+        (0..=super::APPEARANCE_SILHOUETTES_HELD).map(|_| std::sync::Arc::new(solidcraft_engine::geom::Mesh::clone(&mesh))).collect();
+    let prepare = |m: &std::sync::Arc<solidcraft_engine::geom::Mesh>| super::prepared_silhouettes(&h.app, m).expect("a sphere's silhouettes");
+    let first: Vec<_> = meshes.iter().map(prepare).collect();
+    let again: Vec<_> = meshes.iter().map(prepare).collect();
+    let reused = first.iter().zip(&again).filter(|&(a, b)| std::sync::Arc::ptr_eq(a, b)).count();
+    assert_eq!(reused, super::APPEARANCE_SILHOUETTES_HELD, "the held silhouettes are reused");
+}
+
+/// A body selected whole with the Appearance dialog open shows its hidden edges, dimmed, only
+/// when Preferences ask for them, as without the dialog.
+#[test]
+fn appearance_dialog_draws_a_selected_body_s_hidden_edges_only_when_asked() {
+    use solidcraft_engine::Sel;
+
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.ui.ground_shadow = false;
+    h.app.set_origin_shown(false);
+    h.app.viewport.suspend_refinement = true;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Body1"})).unwrap();
+    h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+    h.app.start("appearance.assign");
+    h.frame();
+    h.app.preferences.show_selected_hidden_edges = false;
+    let off = super::build_highlight(&h.app).merged();
+    assert!(!off.lines.is_empty(), "the selected body is outlined");
+    assert!(off.hidden.is_empty(), "off: no hidden edges");
+    h.app.preferences.show_selected_hidden_edges = true;
+    assert!(!super::build_highlight(&h.app).merged().hidden.is_empty(), "on: the hidden edges are drawn");
+    h.app.preferences.show_selected_hidden_edges = false;
+    crate::dialogs::cancel(&mut h.app);
+}
+
 /// Editing one sketch keeps the other sketch's line types recognisable, but faint, including
 /// construction lines, centre lines and standalone points in the same component (#26221).
 #[test]

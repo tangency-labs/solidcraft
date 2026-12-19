@@ -579,11 +579,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         && app.run("pointcloud.edit", p).is_ok()
     {
         // One undo step for the whole edit.
-        if app.session.undo.len() > m.depth + 1 {
-            let keep = app.session.undo.get(m.depth).cloned();
-            app.session.undo.truncate(m.depth);
-            app.session.undo.extend(keep);
-        }
+        solidcraft_engine::fold_undo(&mut app.session.undo, m.depth, None);
     }
     app.tree.cloud_panel = if closed || action == ui_kit::Action::Cancel { None } else { Some(m) };
 }

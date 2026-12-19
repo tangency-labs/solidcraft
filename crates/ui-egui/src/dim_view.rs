@@ -1530,7 +1530,7 @@ fn make_driving(app: &mut SolveApp, constraint: &str, typed: &str) -> Result<ser
     let forget = result.is_ok();
     let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": checkpoint, "forget": forget}));
     if forget {
-        app.session.undo.truncate(depth + 1);
+        solidcraft_engine::fold_undo(&mut app.session.undo, depth, None);
     }
     result
 }
@@ -1583,7 +1583,7 @@ fn with_parameters(app: &mut SolveApp, e: &Edit, changes: serde_json::Map<String
     let forget = result.is_ok();
     let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": checkpoint, "forget": forget}));
     if forget {
-        app.session.undo.truncate(depth + 1);
+        solidcraft_engine::fold_undo(&mut app.session.undo, depth, None);
     }
     result
 }
@@ -1846,7 +1846,7 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
         });
     }
     // Each step keeps the design as it was before it: the first, from before the drag, undoes it all.
-    app.session.undo.truncate(drag.depth + 1);
+    solidcraft_engine::fold_undo(&mut app.session.undo, drag.depth, None);
 }
 
 /// Start dragging the text of the annotation plane dimension under `press` in the model view, or
@@ -1954,7 +1954,7 @@ fn move_sheet_items(app: &mut SolveApp, drag: &mut Drag, to: Vec2, report: bool)
         moved &= run(app, "drawing.object.move", json!({"objects": objects, "labels": labels, "by_mm": [step.x, step.y]}));
     }
     // Each move keeps the design as it was before the drag: one undo step for the whole drag.
-    app.session.undo.truncate(base + 1);
+    solidcraft_engine::fold_undo(&mut app.session.undo, base, None);
     drag.stepped |= app.session.undo.len() > base;
     drag.owned = undo_top(app);
     moved
