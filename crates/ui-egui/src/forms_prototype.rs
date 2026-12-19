@@ -504,6 +504,62 @@ pub(crate) fn resume_document(app: &mut SolveApp) {
 pub(crate) fn source_curves_busy(app: &SolveApp) -> bool {
     curves::busy(app)
 }
+#[cfg(all(test, not(target_arch = "wasm32")))]
+/// Tests: block until the Form worker behind `done` has answered (two minutes at most) and keep the
+/// answer for the next poll.
+fn wait_for_answer<T>(done: &mut std::sync::mpsc::Receiver<T>) {
+    let (keep, answered) = std::sync::mpsc::channel();
+    let answer = done.recv_timeout(std::time::Duration::from_secs(120));
+    assert!(!matches!(answer, Err(std::sync::mpsc::RecvTimeoutError::Timeout)), "a Form worker did not answer in two minutes");
+    // A stopped worker stays stopped: `keep` is dropped, so the next poll reads it as before.
+    if let Ok(answer) = answer {
+        let _ = keep.send(answer);
+    }
+    *done = answered;
+}
+/// Tests: wait for every Form worker now running (the context, CAD preview, source curves, tool and
+/// loop previews, combined preview, a command or a repair), as [`crate::scenario::Harness::frames_after_preview`]
+/// does for a dialog: the frame drawn next shows their answers however fast they ran.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn wait_for_workers(app: &mut SolveApp) {
+    context::wait_for_worker(app);
+    live_cad::wait_for_worker(app);
+    curves::wait_for_worker(app);
+    tool_panel::wait_for_worker(app);
+    tools::wait_for_worker(app);
+    combine_preview::wait_for_worker(app);
+    finish::wait_for_worker(app);
+    if let Some(entry) = app.forms_prototype.repair_entry.as_mut() {
+        wait_for_answer(&mut entry.done);
+    }
+}
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn workers_in_flight(app: &SolveApp) -> bool {
+    context::in_flight(app)
+        || live_cad::busy(app)
+        || curves::busy(app)
+        || tool_panel::in_flight(app)
+        || tools::in_flight(app)
+        || combine_preview::in_flight(app)
+        || app.forms_prototype.pending.is_some()
+        || app.forms_prototype.repair_entry.is_some()
+}
+/// Tests: frames, each drawn once the Form workers have answered, until three in a row start none.
+/// Then the panel's rows and the view hold still, and a click lands where the last frame drew its
+/// target, however loaded the machine is.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn settle(h: &mut crate::scenario::Harness) {
+    let mut quiet = 0;
+    for _ in 0..600 {
+        wait_for_workers(&mut h.app);
+        h.frame();
+        quiet = if workers_in_flight(&h.app) { 0 } else { quiet + 1 };
+        if quiet == 3 {
+            break;
+        }
+    }
+    assert_eq!(quiet, 3, "the Form workers kept starting for 600 frames");
+}
 pub(crate) fn background_tick(app: &mut SolveApp, ctx: &egui::Context) {
     app.forms_prototype.card = app.viewport.palette_rect;
     selection::drain_region(app);
@@ -2814,6 +2870,7 @@ mod tests {
         crate::test_support::click(&mut h, "forms_repair_reattach");
         h.frames(3);
         assert_eq!(tool_panel::inspect(&h.app)["desired"], serde_json::Value::Null, "an explicit mapping is required before preview");
+        settle(&mut h);
         crate::test_support::click(&mut h, "forms_tool_cancel");
         assert_eq!(h.app.session.forms_prototype.as_ref().unwrap().definition(), retained);
         assert!(h.app.session.forms_prototype.as_ref().unwrap().repair.is_some());
@@ -2956,11 +3013,13 @@ mod tests {
         h.frames(2);
         assert_eq!(handle("forms_insert_edge"), Some(edge_button), "fit feedback must never move the insertion tabs");
         assert_eq!(handle("forms_cancel_insertion"), Some(cancel_button), "fit feedback must never move Cancel");
+        settle(&mut h);
         crate::test_support::click(&mut h, "forms_insert_edge");
         h.frames(2);
         assert!(handle("forms_insert_whole_loop").is_some());
         assert!(handle("forms_commit_chain").is_none());
         assert!(handle("forms_refine_selected").is_none());
+        settle(&mut h);
         crate::test_support::click(&mut h, "forms_cancel_insertion");
         h.frames(2);
         assert!(!tools::active(&h.app));
@@ -2997,6 +3056,7 @@ mod tests {
         assert!(projection.to_screen(Vec3::ZERO).unwrap().distance(pick) < 2.0, "the cage's centre lies under the button");
         assert!(rect.contains(pick), "the view runs under the card");
         let source = h.app.session.forms_prototype.as_ref().unwrap().inspect();
+        settle(&mut h);
         crate::test_support::click(&mut h, "forms_pick_vertex");
         assert!(matches!(h.app.forms_prototype.pick, Pick::Vertex), "the card's button took the click");
         assert!(h.app.forms_prototype.elements.is_empty(), "no cage point under the card was picked");
@@ -3509,6 +3569,7 @@ mod tests {
         h.app.cam.fov = 0.0;
         live_cad::install_for_test(&mut h.app);
         h.frames(3);
+        settle(&mut h);
         crate::test_support::click(&mut h, "forms_pick_face");
         let at_face = |h: &crate::scenario::Harness, id: usize| {
             let form = h.app.session.forms_prototype.as_ref().unwrap();
@@ -3647,6 +3708,7 @@ mod tests {
         h.app.forms_prototype.more_open_by_default = true;
         h.call("ui.resize", json!({"width":1600,"height":2400}));
         h.frames(3);
+        settle(&mut h);
         crate::test_support::click(&mut h, "forms_freeze");
         let frozen = h.app.session.forms_prototype.as_ref().unwrap().frozen.clone();
         assert_eq!(frozen, BTreeSet::from([face[0], face[1]]));
@@ -3662,6 +3724,7 @@ mod tests {
         assert!(frozen.iter().all(|id| targets.influence.get(id).is_none_or(|w| *w == 0.0)));
         h.app.forms_prototype.soft.enabled = false;
         h.frames(2);
+        settle(&mut h);
         crate::test_support::click(&mut h, "forms_unfreeze_all");
         assert!(h.app.session.forms_prototype.as_ref().unwrap().frozen.is_empty());
     }

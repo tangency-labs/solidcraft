@@ -337,6 +337,14 @@ pub(super) fn point_count_for_test(app: &SolveApp) -> usize {
     app.forms_prototype.tools.chain.len()
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) fn wait_for_worker(app: &mut SolveApp) {
+    loop_preview::wait_for_worker(app);
+}
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) fn in_flight(app: &SolveApp) -> bool {
+    loop_preview::in_flight(app)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -655,6 +663,24 @@ mod tests {
         panic!("timed out waiting for {what}");
     }
 
+    /// Frames until `done`, each drawn once the Form's workers have answered: how many it takes does not
+    /// depend on how loaded the machine is.
+    fn settled_until(h: &mut crate::scenario::Harness, what: &str, done: impl Fn(&SolveApp) -> bool) {
+        for _ in 0..600 {
+            if done(&h.app) {
+                return;
+            }
+            crate::forms_prototype::wait_for_workers(&mut h.app);
+            h.frame();
+        }
+        panic!("{what} did not come in 600 frames");
+    }
+    /// Click a panel handle once the Form's workers have answered and the panel holds still.
+    fn settled_click(h: &mut crate::scenario::Harness, handle: &str) {
+        crate::forms_prototype::settle(h);
+        crate::test_support::click(h, handle);
+    }
+
     fn look_down(h: &mut crate::scenario::Harness) {
         h.app.cam.yaw = 0.0;
         h.app.cam.pitch = std::f64::consts::FRAC_PI_2;
@@ -686,15 +712,17 @@ mod tests {
                 h.app.run("form.prototype.refine", json!({"faces":[0,1],"counts":[2,2]})).unwrap();
             }
             look_down(&mut h);
-            crate::test_support::click(&mut h, "forms_insert_edge");
-            crate::test_support::click(&mut h, "forms_insert_whole_loop");
+            settled_click(&mut h, "forms_insert_edge");
+            settled_click(&mut h, "forms_insert_whole_loop");
             assert!(edge_pick(&h.app).is_some(), "Middle is the default");
+            crate::forms_prototype::settle(&mut h);
             h.step(&json!({"widget":"Middle"})).unwrap();
+            crate::forms_prototype::settle(&mut h);
             h.step(&json!({"widget":"At cursor"})).unwrap();
-            h.frames(2);
+            crate::forms_prototype::settle(&mut h);
             assert!(loop_position::at_cursor(&h.app) && edge_pick(&h.app).is_none());
             assert_eq!(shown(&h, "moves the surface"), !refined, "a plain split lands beside the chosen place");
-            until(&mut h, "the edge curves", curves::current);
+            settled_until(&mut h, "the edge curves", curves::current);
 
             // The edge on the plus side whose middle lies furthest out along -Y.
             let form = h.app.session.forms_prototype.as_ref().unwrap();
@@ -708,7 +736,7 @@ mod tests {
                 assert!(!refined || !loop_preview::has_pending_for_test(&h.app), "no costly preview while the cursor moves on");
                 assert!(!refined || !shown(&h, "Updating preview"), "nothing is computed yet");
             }
-            until(&mut h, "the preview", |app| loop_preview::has_ready_for_test(app) && app.forms_prototype.tools.preview.is_some());
+            settled_until(&mut h, "the preview", |app| loop_preview::has_ready_for_test(app) && app.forms_prototype.tools.preview.is_some());
             h.frames(1);
             assert_eq!(h.app.session.forms_prototype.as_ref().unwrap().definition(), before, "a preview changes nothing");
             assert!(shown(&h, "30%"), "the cursor shows the position");
@@ -718,7 +746,7 @@ mod tests {
 
             h.frame_with(crate::test_support::pointer(pos, true));
             h.frame_with(crate::test_support::pointer(pos, false));
-            until(&mut h, "the insert", |app| app.session.forms_prototype.as_ref().unwrap().inspect()["undo"] == undo + 1);
+            settled_until(&mut h, "the insert", |app| app.session.forms_prototype.as_ref().unwrap().inspect()["undo"] == undo + 1);
             let form = h.app.session.forms_prototype.as_ref().unwrap();
             let added: Vec<_> = form.surface.vertices[old..].to_vec();
             for end in preview.iter().flat_map(|seam| [seam[0], *seam.last().unwrap()]) {

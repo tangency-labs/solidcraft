@@ -1817,6 +1817,7 @@ fn same_visibility(a: &solidcraft_engine::Visibility, b: &solidcraft_engine::Vis
             && same_items(&a.hidden_sketches, &b.hidden_sketches)
             && same_items(&a.shown_sketches, &b.shown_sketches)
             && same_items(&a.hidden_joints, &b.hidden_joints)
+            && same_items(&a.hidden_joint_origins, &b.hidden_joint_origins)
             && same_items(&a.shown_component_origins, &b.shown_component_origins)
             && same_items(&a.hidden_profiles, &b.hidden_profiles)
             && same_items(&a.shown_dimensions, &b.shown_dimensions)
@@ -1828,12 +1829,13 @@ fn same_visibility(a: &solidcraft_engine::Visibility, b: &solidcraft_engine::Vis
 /// `ui.set {...UiState fields}`: UI state and what is hidden.
 fn ui_set(app: &mut SolveApp, p: &Value) -> Outcome {
     // What is hidden lives in the session (`browser.visibility`); `ui.set` still sets it.
-    const VIS: [(&str, &str); 9] = [
+    const VIS: [(&str, &str); 10] = [
         ("hiddenBodies", "hidden_bodies"),
         ("hiddenOrigin", "hidden_origin"),
         ("hiddenSketches", "hidden_sketches"),
         ("shownSketches", "shown_sketches"),
         ("hiddenJoints", "hidden_joints"),
+        ("hiddenJointOrigins", "hidden_joint_origins"),
         ("hiddenProfiles", "hidden_profiles"),
         ("shownDims", "shown_dimensions"),
         ("lockedBodies", "locked_bodies"),
@@ -3797,6 +3799,20 @@ pub(crate) mod tests {
         assert_eq!(joint_angle(&mut h, arm), 0.0);
         h.app.run("edit.redo", json!({})).unwrap();
         assert_eq!(joint_angle(&mut h, arm), 15.0);
+    }
+
+    #[test]
+    fn ui_set_tracks_hidden_joint_origins_by_name() {
+        let mut h = crate::scenario::Harness::new();
+        let before = h.app.session.visibility.clone();
+        let reply = h.call("ui.set", json!({"hiddenJointOrigins":["Pin", "Socket"]}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        let hidden = h.app.session.visibility.clone();
+        assert_eq!(hidden.hidden_joint_origins, ["Pin", "Socket"]);
+        assert!(!super::same_visibility(&before, &hidden));
+        let reply = h.call("ui.set", json!({"hiddenJointOrigins":["Socket", "Pin", "Socket"]}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(super::same_visibility(&hidden, &h.app.session.visibility));
     }
 
     #[test]

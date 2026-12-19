@@ -775,7 +775,8 @@ fn panel_section(app: &mut SolveApp, ui: &mut egui::Ui) {
             .fold(0.0, f32::max);
         ui_kit::settings_form(ui, label_width, |ui| {
             ui_kit::row(ui, tr!("ui.assistant"), |ui| {
-                ui_kit::checkbox(ui, tr!("ui.agent_chat_own_window"), &mut app.preferences.agent_chat_popped);
+                ui_kit::checkbox(ui, tr!("ui.agent_chat_own_window"), &mut app.preferences.agent_chat_popped)
+                    .backing_on_hover_text(tr!("ui.agent_chat_own_window_tip"));
             });
             ui_kit::row(ui, tr!("ui.agent_chat_tabs"), |ui| {
                 let was = app.preferences.agent_shared_session;
