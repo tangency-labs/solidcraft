@@ -406,7 +406,7 @@ fn same_surface(a: &BlendQuadric, b: &BlendQuadric, tol: f64) -> bool {
 /// # Errors
 ///
 /// Those of the spline's control polygon.
-pub(crate) fn proven_line(curve: &Curve) -> Result<Option<(Point3, Vec3)>> {
+fn proven_line(curve: &Curve) -> Result<Option<(Point3, Vec3)>> {
     match curve.kind() {
         CurveKind::Line(line) => Ok(Some(line.is_line())),
         CurveKind::BSpline(spline) => {
@@ -430,8 +430,32 @@ pub(crate) fn proven_line(curve: &Curve) -> Result<Option<(Point3, Vec3)>> {
     }
 }
 
+/// The line the edge `e` lies on where that is proved ([`proven_line`]), as a point of it on
+/// the edge, at the middle of the edge's interval, and a vector along it. The point
+/// [`proven_line`] gives is the start of the curve, and an unbounded line (a straight edge
+/// of a body read from its record is one) starts at the kernel's stand-in for infinity, 3e7
+/// away for a line of scale 26: a root worked out from there loses the digits that distance
+/// takes, and the root of a line with a cylinder, which takes the difference of two squares
+/// of it, loses them twice over (9e-3 on a body 30 across). `None` for an edge without a
+/// curve or one not proved straight.
+///
+/// # Errors
+///
+/// Those of [`proven_line`] and of the curve's evaluation.
+pub(crate) fn edge_line(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<(Point3, Vec3)>> {
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(None);
+    };
+    let Some((_, vector)) = proven_line(curve)? else {
+        return Ok(None);
+    };
+    let ivl = edge::interval(b, e)?;
+    let middle = curve.evaluate_point(k, 0.5 * (ivl.min() + ivl.max()))?;
+    Ok(Some((middle, vector)))
+}
+
 /// The centres of the balls that touch `rolling` at a point of the curve of `edge`, one of its
-/// face's edges: a line for an edge proved straight ([`proven_line`]), the section of a
+/// face's edges: a line for an edge proved straight ([`edge_line`]), the section of a
 /// cylinder by a plane for an edge between one of each. `None` for any other edge.
 fn edge_locus(
     k: &Kernel,
@@ -440,10 +464,10 @@ fn edge_locus(
     rolling: &Support,
     tol: f64,
 ) -> Result<Option<Locus>> {
-    let Some(curve) = edge::curve(b, e)? else {
+    if edge::curve(b, e)?.is_none() {
         return Ok(None);
-    };
-    if let Some((point, vector)) = proven_line(curve)? {
+    }
+    if let Some((point, vector)) = edge_line(k, b, e)? {
         let Ok(dir) = vector.unitize() else {
             return Ok(None);
         };

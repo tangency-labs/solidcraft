@@ -6563,6 +6563,10 @@ mod strip_step {
     #[derive(Clone, Copy)]
     pub struct Part {
         unsplit: bool,
+        /// The body is read back from its record, as an application holds a body: a record
+        /// keeps a straight edge's line without its ends, so the edges of the body read back
+        /// are unbounded lines, where the built body's are segments.
+        recorded: bool,
         /// The wall W is y = `y_w`.
         y_w: f64,
         /// The strip's axis runs along x through (`y_w - rs`, `z_c`); `rs` its radius.
@@ -6589,6 +6593,7 @@ mod strip_step {
 
     pub const OWN1: Part = Part {
         unsplit: false,
+        recorded: false,
         y_w: 20.5,
         z_c: 32.5,
         rs: 6.5,
@@ -6623,6 +6628,7 @@ mod strip_step {
 
     pub const OWN2: Part = Part {
         unsplit: false,
+        recorded: false,
         y_w: 21.0,
         z_c: 30.0,
         rs: 5.0,
@@ -6663,6 +6669,11 @@ mod strip_step {
     pub const OWN2U: Part = Part {
         unsplit: true,
         ..OWN2
+    };
+    /// [`OWN1`] read back from its record.
+    pub const OWN1R: Part = Part {
+        recorded: true,
+        ..OWN1
     };
 
     impl Part {
@@ -6792,6 +6803,15 @@ mod strip_step {
 
         /// The body, 16 faces (14 unsplit), 38 edges (36), 24 vertices, volume `v0`.
         pub fn build(&self) -> Body {
+            let made = self.made();
+            if !self.recorded {
+                return made;
+            }
+            let (record, _) = made.to_record().unwrap();
+            Body::from_record(&record, true).unwrap().0
+        }
+
+        fn made(&self) -> Body {
             let yz = |region: Region2| {
                 extrude_planar_regions(&Plane::YZ, &[region], -60.0, 60.0).unwrap()
             };
@@ -7182,6 +7202,7 @@ mod strip_step {
             (&OWN2, [16, 38, 24]),
             (&OWN1U, [14, 36, 24]),
             (&OWN2U, [14, 36, 24]),
+            (&OWN1R, [16, 38, 24]),
         ] {
             let b = part.build();
             assert!(b.check(CheckLevel::All).unwrap().is_valid());
@@ -7633,6 +7654,31 @@ mod strip_step {
         }
         for case in &OWN2_CROSSED {
             assert_crossed(&OWN2U, Side::Convex, ORDER, None, case, &UNSPLIT);
+        }
+    }
+
+    /// The same on the part read back from its record, as an application holds a body: its
+    /// straight edges are unbounded lines, whose own start is 1e7 lengths outside the body.
+    /// The end of the rail on the end face is the root of such an edge's line with the
+    /// strip's offset cylinder, worked out from a point on the edge: the same bodies, the
+    /// cove's and the two chains' together with them. From the line's start the root was up
+    /// to 1e-2 off the rail, and the round was not built (`BlendFailed { status: 1001,
+    /// "Fillet Surface Computation Failure" }`).
+    #[test]
+    fn a_round_whose_end_face_crosses_a_ball_section_is_the_same_on_a_body_read_from_its_record() {
+        for case in &OWN1_CROSSED {
+            assert_crossed(&OWN1R, Side::Convex, ORDER, None, case, &SPLIT);
+        }
+        for (what, chain, volume) in [
+            ("own1r cove A 2.0", A, 30276.39566265803),
+            ("own1r cove B 2.0", B, 30294.85218791466),
+        ] {
+            let made = round(&OWN1R, Side::Cove, chain, ORDER, None, 2.0)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert_definition(what, &made, Side::Cove, volume, 1e-5, &[]);
+        }
+        for case in &OWN1_ALL {
+            assert_past_the_joint(&OWN1R, Side::Convex, ORDER, None, case);
         }
     }
 

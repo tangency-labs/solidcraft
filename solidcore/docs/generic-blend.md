@@ -669,9 +669,13 @@ whose control points lie on its chord), never from samples of it; and the end fa
 a ball section only where the largest distance of the section's whole arc past it, the
 circle's extremum along the face's normal or a foot's, is behind it by more than the
 tolerance, so an end face that passes within the tolerance of a section between its feet is
-not planned either. Tests:
+not planned either. A root on a straight edge is worked out from a point of the line on the
+edge: an unbounded line (a straight edge of a body read from its record is one) is held from
+a start far outside the body, and a root worked out from there loses the digits that
+distance takes. Tests:
 `a_round_whose_rail_crosses_a_smooth_edge_onto_a_plane_before_its_end_is_built_on_the_plane`,
-`a_round_whose_end_face_crosses_a_ball_section_at_a_smooth_edge_is_cut_on_both_pieces`
+`a_round_whose_end_face_crosses_a_ball_section_at_a_smooth_edge_is_cut_on_both_pieces`,
+`a_round_whose_end_face_crosses_a_ball_section_is_the_same_on_a_body_read_from_its_record`
 and their neighbours in `solidcore-ops/tests/tangent_rollover.rs` (module `strip_step`).
 
 ![Plan views of the four corner kinds: mitre crease, swept torus, ball sphere patch, setback hole.](generic-blend/corner-events.svg)

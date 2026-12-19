@@ -42,7 +42,7 @@
 
 use crate::blend::fillet_exact::QuadricKind;
 use crate::blend::fillet_executive::session::support_plan::{
-    face_quadric, locus_roots, proven_line, Locus, Support, DIR_TOL,
+    edge_line, face_quadric, locus_roots, Locus, Support, DIR_TOL,
 };
 use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
 use crate::blend::fillet_solver::p5::is_concave_edge;
@@ -233,10 +233,7 @@ fn own_below(
             if !smooth || opposite {
                 continue;
             }
-            let Some(curve) = edge::curve(b, e)? else {
-                continue;
-            };
-            let Some((p, along)) = proven_line(curve)? else {
+            let Some((p, along)) = edge_line(k, b, e)? else {
                 continue;
             };
             let n = side.quadric.normal(p);
