@@ -1793,3 +1793,139 @@ fn chamfers_of_a_notch_through_a_rounded_straight_rim_take_the_closed_form() {
         assert!((removed - want).abs() <= 1e-7, "{removed} vs {want}");
     }
 }
+
+/// tangency-labs/solidcraft#33620: a round of radius `r = 1` run along a straight edge into an
+/// existing perpendicular round of the same radius `r = 1` must meet it in the spherical corner
+/// ball (taking `28(1 - pi/4) + pi/3 = 7.056048976` across the two 16 mm bottom tunnel edges
+/// and four equal-radius corner meets) rather than a sharp Steinmetz groin
+/// (`24(1 - pi/4) + 4/3 = 6.483777412`).
+#[test]
+fn issue_33620_equal_radius_round_into_round_builds_corner_ball() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4, PI};
+
+    all_fixes();
+
+    let outer = make_box([-10.0, 0.0, 0.0], [36.0, 16.0, 20.0]).unwrap();
+    let cutout = make_box([0.0, -1.0, -1.0], [16.0, 18.0, 7.0]).unwrap();
+    let b = boolean(outer, cutout, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+
+    // Step 1: round the two concave arch top edges x = 0 and x = 16 at z = 6 by r = 2.5.
+    let arch_edges = [edge_at(&b, [0.0, 8.0, 6.0]), edge_at(&b, [16.0, 8.0, 6.0])];
+    blend(
+        &b,
+        Blend::Round,
+        &arch_edges,
+        &[2.5, 2.5],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+
+    // Step 2: round the 10 tunnel outline edges at y = 0 and y = 16 by r = 1.0.
+    let d = 2.5 * (1.0 - FRAC_1_SQRT_2);
+    let mut outline_edges = Vec::with_capacity(10);
+    for y in [0.0_f64, 16.0] {
+        for p in [
+            [0.0, y, 1.75],
+            [d, y, 6.0 - d],
+            [8.0, y, 6.0],
+            [16.0 - d, y, 6.0 - d],
+            [16.0, y, 1.75],
+        ] {
+            outline_edges.push(edge_at(&b, p));
+        }
+    }
+    let ones = vec![1.0; outline_edges.len()];
+    blend(
+        &b,
+        Blend::Round,
+        &outline_edges,
+        &ones,
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+
+    // Step 3: round the two bottom tunnel edges at (0, 8, 0) and (16, 8, 0) by the same r = 1.0.
+    // Each 16 mm edge has 14 mm of straight cylinder strip of cross-section (1 - pi/4) between
+    // the two r = 1 end zones, plus four [0, 1]^3 corner transitions where replacing the existing
+    // vertical quarter-cylinder (volume pi/4) with the corner ball (eighth-sphere, volume pi/6)
+    // removes an additional (pi/4 - pi/6) = pi/12 per corner -> 28(1 - pi/4) + pi/3.
+    let before = common::volume(&b);
+    let bottom_edges = [edge_at(&b, [0.0, 8.0, 0.0]), edge_at(&b, [16.0, 8.0, 0.0])];
+    blend(
+        &b,
+        Blend::Round,
+        &bottom_edges,
+        &[1.0, 1.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "invalid body:\n{}", report.text);
+    assert_eq!(b.solid_count().unwrap(), 1);
+    // 22 faces before step 3 + 2 bottom cylinders + 4 eighth-sphere corner balls + 4 smooth caps.
+    assert_eq!(b.counts().unwrap()[0], 32);
+    let taken = before - common::volume(&b);
+    let want = 28.0 * (1.0 - FRAC_PI_4) + PI / 3.0;
+    assert!(
+        (taken - want).abs() < 1e-8,
+        "taken={taken:.9} want={want:.9} diff={:.9}",
+        taken - want
+    );
+
+    // Convex box check: equal radius r = 2 builds the corner ball (10 faces), whereas unequal
+    // radius r = 1.5 keeps the 8-face groin.
+    for (r2, want_faces, want_vol) in [
+        (
+            2.0_f64,
+            10_usize,
+            Some(8000.0 - (1.0 - FRAC_PI_4) * 4.0 * 36.0 - (1.0 - PI / 6.0) * 8.0),
+        ),
+        (1.5_f64, 8_usize, None),
+    ] {
+        let bx = make_box([0.0, 0.0, 0.0], [20.0, 20.0, 20.0]).unwrap();
+        let e1 = edge_at(&bx, [10.0, 0.0, 20.0]);
+        blend(&bx, Blend::Round, &[e1], &[2.0], &[], Corners::Filled).unwrap();
+        let e2 = edge_at(&bx, [20.0, 0.0, 10.0]);
+        blend(&bx, Blend::Round, &[e2], &[r2], &[], Corners::Filled).unwrap();
+        let rep = bx.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "box r2={r2} invalid:\n{}", rep.text);
+        assert_eq!(bx.counts().unwrap()[0], want_faces, "box r2={r2}");
+        if let Some(expected) = want_vol {
+            let got = common::volume(&bx);
+            assert!(
+                (got - expected).abs() < 1e-7,
+                "box r2={r2}: got={got:.9} expected={expected:.9}"
+            );
+        }
+    }
+
+    // Concave equal-radius check: inside corner of a 20^3 block less [10, 20]^3; vertical concave
+    // edge rounded r = 2, then horizontal concave edge rounded r = 2 builds the concave eighth-
+    // sphere corner ball, adding 8 * (1 - pi/4) * 4 + (pi/12) * 8 of material.
+    let base = make_box([0.0, 0.0, 0.0], [20.0, 20.0, 20.0]).unwrap();
+    let pocket = make_box([10.0, 10.0, 10.0], [11.0, 11.0, 11.0]).unwrap();
+    let lb = boolean(base, pocket, BooleanOp::Subtract).unwrap().unwrap();
+    let e_vert = edge_at(&lb, [10.0, 10.0, 15.0]);
+    blend(&lb, Blend::Round, &[e_vert], &[2.0], &[], Corners::Filled).unwrap();
+    let v_before = common::volume(&lb);
+    let e_horiz = edge_at(&lb, [15.0, 10.0, 10.0]);
+    blend(&lb, Blend::Round, &[e_horiz], &[2.0], &[], Corners::Filled).unwrap();
+    let rep = lb.check(CheckLevel::All).unwrap();
+    assert!(rep.is_valid(), "concave invalid:\n{}", rep.text);
+    assert_eq!(lb.solid_count().unwrap(), 1);
+    let added = common::volume(&lb) - v_before;
+    let want_added = 32.0 * (1.0 - FRAC_PI_4) + (2.0 * PI) / 3.0;
+    assert!(
+        (added - want_added).abs() < 1e-7,
+        "concave added={added:.9} want={want_added:.9} diff={:.9}",
+        added - want_added
+    );
+}

@@ -1,0 +1,1 @@
+offset: build spherical corner ball when a circular round runs into an equal-radius earlier round (#33620)

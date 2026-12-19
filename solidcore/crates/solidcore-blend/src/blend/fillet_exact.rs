@@ -914,7 +914,7 @@ pub fn ball_zone_state(
 /// Not the fork's (#18190): whether a ball touching a face whose offset is `other` (not
 /// collapsed: a plane, sphere, cylinder or cone) touches it at one point, the foot of its
 /// centre, and its centre on a collapsed offset is found in closed form ([`fixed_centre`]).
-fn touches_at_one_point(other: &BlendQuadric) -> bool {
+pub(crate) fn touches_at_one_point(other: &BlendQuadric) -> bool {
     matches!(
         other.kind,
         QuadricKind::Plane | QuadricKind::Sphere | QuadricKind::Cylinder | QuadricKind::Cone
@@ -926,7 +926,7 @@ fn touches_at_one_point(other: &BlendQuadric) -> bool {
 /// (a plane, sphere, cylinder, cone, or (solidcore #3650) a second line or circle,
 /// [`curves_cross`]): that point, or where the curve crosses `other`, nearest `near`. `None`
 /// where they do not cross transversally.
-fn fixed_centre(
+pub(crate) fn fixed_centre(
     collapsed: &BlendQuadric,
     other: &BlendQuadric,
     near: Point3,
