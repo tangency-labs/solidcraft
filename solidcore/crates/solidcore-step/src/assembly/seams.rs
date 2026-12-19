@@ -1562,7 +1562,8 @@ impl Assembly<'_> {
     /// rest so: read as the patch turned over, the solid came in with both faces on the patch
     /// and no volume. Turning such a face over is still right where the file has its loop the
     /// wrong way round, so a face is completed only where a face it shares an edge with lies on
-    /// a torus facing the same way, or on a plane that settles the loop's way round
+    /// a torus facing the same way, or on a plane that settles the loop's way round, and runs
+    /// the edges they share against it, while no face beside it runs one the same way
     /// ([`Self::patch_beside`]): then the patch is that face's, and this one is the rest. That
     /// torus may be another: two rings joined into one body are each the torus less the disc of
     /// it inside the other (#20550). The face gets the torus's two seams (a circle round the axis and one round the
@@ -1794,12 +1795,16 @@ impl Assembly<'_> {
     /// A face sharing an edge with one of `loops` (of face `fi`; `users` the faces each edge
     /// bounds) lies on a surface `same` takes for face `fi`'s, and faces the same way as face `fi`;
     /// or it lies on a plane that settles the loops' way round (#25090): a ring or ball cut flat
-    /// is the flat and the rest of the torus or sphere round it. A plane face's outer loop runs
-    /// counter-clockwise about its normal, so a plane face whose outer loop does
-    /// ([`Self::plane_settled`]) has its loops the right way round; where, in the shell, it runs
-    /// every edge it shares with face `fi` against face `fi` (as two faces of a closed shell run
-    /// an edge they share), face `fi`'s loops are the right way round too. `sides` is each face's
-    /// side in its shell (the natural normal or not), where it differs from the face's own.
+    /// is the flat and the rest of the torus or sphere round it. That face runs, in the shell,
+    /// every edge it shares with face `fi` against face `fi`, as two faces of a closed shell run
+    /// an edge they share. A plane face's outer loop runs counter-clockwise about its normal, so
+    /// a plane face whose outer loop does ([`Self::plane_settled`]) has its loops the right way
+    /// round, and then face `fi`'s loops are the right way round too. No face beside face `fi`
+    /// may run an edge they share the same way as face `fi`: the two then disagree about which
+    /// side of the edge each lies on, so one of them has its loop the wrong way round, and
+    /// nothing is settled. A tube bent through two torus faces, one of whose loops was the wrong
+    /// way round, came in with that face as the rest of its torus (#34575). `sides` is each
+    /// face's side in its shell (the natural normal or not), where it differs from the face's own.
     fn patch_beside(
         &self,
         fi: usize,
@@ -1809,15 +1814,11 @@ impl Assembly<'_> {
         same: impl Fn(&BSurface) -> bool,
     ) -> bool {
         let Some(forward) = self.faces.get(fi).map(|f| f.forward) else { return false };
-        let mut planes: Vec<usize> = Vec::new();
+        let mut beside: Vec<usize> = Vec::new();
         for &(e, _) in loops.iter().flatten() {
             for &gi in users.get(&e).into_iter().flatten() {
-                let Some(g) = self.faces.get(gi).filter(|_| gi != fi) else { continue };
-                if g.forward == forward && same(&g.surface) {
-                    return true;
-                }
-                if matches!(g.surface, BSurface::Plane { .. } | BSurface::PlaneThrough { .. }) && !planes.contains(&gi) {
-                    planes.push(gi);
+                if gi != fi && !beside.contains(&gi) {
+                    beside.push(gi);
                 }
             }
         }
@@ -1825,8 +1826,10 @@ impl Assembly<'_> {
         // takes the face's other side.
         let side = |f: usize| sides.get(&f).copied().or_else(|| self.faces.get(f).map(|g| g.forward));
         let Some(own) = side(fi) else { return false };
-        for gi in planes {
-            let (Some(g), Some(theirs)) = (self.faces.get(gi), side(gi)) else { continue };
+        // Whether face `gi` runs every edge it shares with face `fi` against face `fi`, in the
+        // shell; `None` where they share no use.
+        let against = |gi: usize| -> Option<bool> {
+            let (g, theirs) = (self.faces.get(gi)?, side(gi)?);
             let shared: Vec<bool> = g
                 .loops
                 .iter()
@@ -1837,11 +1840,19 @@ impl Assembly<'_> {
                 .flatten()
                 .flat_map(|&(ge, gway)| loops.iter().flatten().filter(move |u| u.0 == ge).map(move |&(_, way)| (way == own) != (gway == theirs)))
                 .collect();
-            if !shared.is_empty() && shared.iter().all(|against| *against) && self.plane_settled(gi) {
-                return true;
-            }
+            (!shared.is_empty()).then(|| shared.iter().all(|against| *against))
+        };
+        let runs: Vec<(usize, Option<bool>)> = beside.into_iter().map(|gi| (gi, against(gi))).collect();
+        if runs.iter().any(|(_, r)| *r == Some(false)) {
+            return false;
         }
-        false
+        runs.into_iter().any(|(gi, r)| {
+            r == Some(true)
+                && self.faces.get(gi).is_some_and(|g| {
+                    (g.forward == forward && same(&g.surface))
+                        || (matches!(g.surface, BSurface::Plane { .. } | BSurface::PlaneThrough { .. }) && self.plane_settled(gi))
+                })
+        })
     }
 
     /// Face `gi`, on a plane, has its loops the right way round: the loop that certainly encloses
@@ -1908,11 +1919,12 @@ impl Assembly<'_> {
     /// so, and read as the cap turned over it came in with both faces on the cap and no mass.
     /// As on a torus, the face is completed only where a face it shares an edge with lies on the
     /// same sphere facing the same way, or on a plane that settles the loop's way round (a ball
-    /// cut flat). Its sphere is turned (any frame about its centre is the
-    /// same surface) to put the upper pole inside the patch, towards the loop's mean point, and
-    /// its x axis through the loop's first vertex: the loop then runs once round the axis the
-    /// way u falls, so the face covers the lower pole, and gets its seam to it as a cap bounded
-    /// by one circle does ([`Self::add_seams`]). Returns whether it was completed. A face with a
+    /// cut flat), and the faces beside it run the edges they share as on a torus. Its sphere is
+    /// turned (any frame about its centre is the same surface) to put the upper pole inside the
+    /// patch, towards the loop's mean point, and its x axis through the loop's first vertex: the
+    /// loop then runs once round the axis the way u falls, so the face covers the lower pole,
+    /// and gets its seam to it as a cap bounded by one circle does ([`Self::add_seams`]).
+    /// Returns whether it was completed. A face with a
     /// vertex loop among its bounds is [`Self::complete_sphere_round_holes`]'s: the vertex says
     /// which side of its loops the face is, so no neighbour has to. One with a slit among them is
     /// [`Self::complete_sphere_round_slit`]'s, for the same reason.

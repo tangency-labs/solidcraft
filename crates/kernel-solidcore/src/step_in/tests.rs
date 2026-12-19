@@ -1010,6 +1010,153 @@ fn two_rings_written_as_a_torus_less_a_disc_each_import_whole() {
     }
 }
 
+/// A hollow tube bent through 180° in two quarter bends (#34575): its centre line is the circle
+/// of radius 30 about the z axis through (0, −30, 0), from (0, 0, 0) round through (30, −30, 0)
+/// to (0, −60, 0); its walls have radii 8 and 5; its ends are flat rings in the plane x = 0.
+/// Each wall of each bend is one face on its own torus about that axis, bounded by the two
+/// circles at its ends and one seam edge round the axis, at tube angle `seam` (0 on the outer
+/// equator, rising towards +z). The inner walls face into the tube (`same_sense` false); a face
+/// `against` has its loop listed counter-clockwise about its surface's normal all the same, the
+/// way round that disagrees with its `same_sense`.
+fn bent_tube_step(against: [bool; 2], seam: f64) -> String {
+    use std::f64::consts::FRAC_PI_2;
+    let (bend, centre) = (30.0_f64, [0.0, -30.0, 0.0]);
+    let longitudes = [FRAC_PI_2, 0.0, -FRAC_PI_2];
+    let mut lines: Vec<String> = Vec::new();
+    fn add(lines: &mut Vec<String>, body: String) -> usize {
+        lines.push(format!("#{}={body};\n", lines.len() + 1));
+        lines.len()
+    }
+    fn point(lines: &mut Vec<String>, p: [f64; 3]) -> usize {
+        add(lines, format!("CARTESIAN_POINT('',({:.16},{:.16},{:.16}))", p[0], p[1], p[2]))
+    }
+    fn frame(lines: &mut Vec<String>, origin: [f64; 3], axis: [f64; 3], x: [f64; 3]) -> usize {
+        let o = point(lines, origin);
+        let a = add(lines, format!("DIRECTION('',({:.16},{:.16},{:.16}))", axis[0], axis[1], axis[2]));
+        let x = add(lines, format!("DIRECTION('',({:.16},{:.16},{:.16}))", x[0], x[1], x[2]));
+        add(lines, format!("AXIS2_PLACEMENT_3D('',#{o},#{a},#{x})"))
+    }
+    let at = |p: [f64; 3], d: [f64; 3], s: f64| [p[0] + d[0] * s, p[1] + d[1] * s, p[2] + d[2] * s];
+    let z = [0.0, 0.0, 1.0];
+    // Out from the axis at a longitude, and the way the tube runs there as the longitude grows.
+    let radial = |u: f64| [u.det_cos(), u.det_sin(), 0.0];
+    let along = |u: f64| [-u.det_sin(), u.det_cos(), 0.0];
+    let back = |d: [f64; 3]| [-d[0], -d[1], -d[2]];
+    // Each wall: the circles at the three longitudes, round the tube the way its tube angle
+    // grows (about the tube's way back), each from its one vertex at the seam's tube angle; and
+    // each bend's seam, round the axis the way the longitude grows, from the bend's far end.
+    let mut circles = [[0_usize; 3]; 2];
+    let mut seams = [[0_usize; 2]; 2];
+    for (w, radius) in [8.0_f64, 5.0].into_iter().enumerate() {
+        let mut vertices = [0_usize; 3];
+        for (k, &u) in longitudes.iter().enumerate() {
+            let middle = at(centre, radial(u), bend);
+            let out = at(at([0.0; 3], radial(u), seam.det_cos()), z, seam.det_sin());
+            let p = point(&mut lines, at(middle, out, radius));
+            vertices[k] = add(&mut lines, format!("VERTEX_POINT('',#{p})"));
+            let f = frame(&mut lines, middle, back(along(u)), out);
+            let c = add(&mut lines, format!("CIRCLE('',#{f},{radius:.1})"));
+            circles[w][k] = add(&mut lines, format!("EDGE_CURVE('',#{},#{},#{c},.T.)", vertices[k], vertices[k]));
+        }
+        for j in 0..2 {
+            let f = frame(&mut lines, at(centre, z, radius * seam.det_sin()), z, [1.0, 0.0, 0.0]);
+            let c = add(&mut lines, format!("CIRCLE('',#{f},{:.16})", bend + radius * seam.det_cos()));
+            seams[w][j] = add(&mut lines, format!("EDGE_CURVE('',#{},#{},#{c},.T.)", vertices[j + 1], vertices[j]));
+        }
+    }
+    let face = |lines: &mut Vec<String>, bounds: &[(&str, Vec<(usize, bool)>)], surface: usize, sense: bool| {
+        let mut ids = Vec::new();
+        for (kind, uses) in bounds {
+            let oriented: Vec<String> = uses
+                .iter()
+                .map(|&(e, s)| format!("#{}", add(lines, format!("ORIENTED_EDGE('',*,*,#{e},.{}.)", if s { 'T' } else { 'F' }))))
+                .collect();
+            let l = add(lines, format!("EDGE_LOOP('',({}))", oriented.join(",")));
+            ids.push(format!("#{}", add(lines, format!("{kind}('',#{l},.T.)"))));
+        }
+        add(lines, format!("ADVANCED_FACE('',({}),#{surface},.{}.)", ids.join(","), if sense { 'T' } else { 'F' }))
+    };
+    let mut faces = Vec::new();
+    for (w, radius) in [8.0_f64, 5.0].into_iter().enumerate() {
+        let outer = w == 0;
+        for j in 0..2 {
+            let f = frame(&mut lines, centre, z, [1.0, 0.0, 0.0]);
+            let torus = add(&mut lines, format!("TOROIDAL_SURFACE('',#{f},{bend:.1},{radius:.1})"));
+            // Counter-clockwise about the torus's normal (out of the tube) round the bend's
+            // (longitude, tube angle) box: along the seam, up the near circle, back along the
+            // seam, down the far circle.
+            let (s, near, far) = (seams[w][j], circles[w][j], circles[w][j + 1]);
+            let mut uses = vec![(s, true), (near, true), (s, false), (far, false)];
+            if !outer && !against[j] {
+                uses.reverse();
+                uses.iter_mut().for_each(|u| u.1 = !u.1);
+            }
+            faces.push(face(&mut lines, &[("FACE_BOUND", uses)], torus, outer));
+        }
+    }
+    // The ends face −x. The circles at the first end run counter-clockwise about +x, those at
+    // the last about −x.
+    for (k, first) in [(0, true), (2, false)] {
+        let f = frame(&mut lines, at(centre, radial(longitudes[k]), bend), [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let plane = add(&mut lines, format!("PLANE('',#{f})"));
+        let bounds = [("FACE_OUTER_BOUND", vec![(circles[0][k], !first)]), ("FACE_BOUND", vec![(circles[1][k], first)])];
+        faces.push(face(&mut lines, &bounds, plane, true));
+    }
+    let list: Vec<String> = faces.iter().map(|f| format!("#{f}")).collect();
+    let shell = add(&mut lines, format!("CLOSED_SHELL('',({}))", list.join(",")));
+    let solid = add(&mut lines, format!("MANIFOLD_SOLID_BREP('tube',#{shell})"));
+    let ctx = lines.len() as u64 + 2;
+    add(&mut lines, format!("ADVANCED_BREP_SHAPE_REPRESENTATION('',(#{solid}),#{ctx})"));
+    let mut t = String::from(HEAD);
+    t += &lines.concat();
+    t += &context(ctx, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += TAIL;
+    t
+}
+
+/// The bent tube of [`bent_tube_step`] imports whole whichever inner wall's loop disagrees with
+/// its `same_sense`. One that did, beside the other bend's inner wall, was read as the rest of
+/// its torus round its loop: the tube came in closed, reaching x = −35, with 2.3 times its
+/// volume and no error (#34575). By Pappus the tube's volume is its ring's area π(8² − 5²) times
+/// its centre line's length 30π, and its area is the two walls' 2π(8 + 5) times 30π and the two
+/// rings.
+#[test]
+fn a_tube_bent_through_two_torus_faces_imports_whole_whichever_loop_disagrees() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let volume = PI * (64.0 - 25.0) * 30.0 * PI;
+    let area = 2.0 * PI * 13.0 * 30.0 * PI + 2.0 * PI * (64.0 - 25.0);
+    let mut failed = Vec::new();
+    for against in [[false, false], [true, false], [false, true], [true, true]] {
+        for seam in [0.0, FRAC_PI_2, PI] {
+            let what = format!("inner loops against same_sense {against:?}, seam at tube angle {seam:.3}");
+            let imp = match step_import(&bent_tube_step(against, seam)) {
+                Ok(imp) => imp,
+                Err(e) => {
+                    failed.push(format!("{what}: {e}"));
+                    continue;
+                }
+            };
+            let body = imp.bodies.first().filter(|b| imp.bodies.len() == 1 && b.closed && b.refused.is_none() && !b.body.is_surface());
+            let m = body.and_then(|b| measure(&b.body).ok());
+            let fits = m.as_ref().is_some_and(|m| {
+                let (lo, hi) = (m.bbox.min, m.bbox.max);
+                let corners = [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z];
+                rel(m.volume, volume) < 1e-6
+                    && rel(m.area, area) < 1e-6
+                    && corners.iter().zip([0.0, -68.0, -8.0, 38.0, 8.0, 8.0]).all(|(a, b)| (a - b).abs() < 1e-4)
+            });
+            if !fits {
+                failed.push(format!(
+                    "{what}: {:?} against volume {volume}, area {area}: {:?}",
+                    m.map(|m| (m.faces, m.volume, m.area, m.bbox)),
+                    imp.warnings
+                ));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// The lens of #22669 on the sphere of radius 100 about the origin, bounded by two circle arcs
 /// that meet at A = (60, 69.28, −40) and B = (60, 69.28, 40): the sphere's circle in the plane
 /// x = 60 (radius 80 about +x) from A to B through (60, 80, 0), and its circle through B,
