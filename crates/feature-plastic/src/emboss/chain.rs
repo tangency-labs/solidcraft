@@ -36,6 +36,7 @@ enum Zone {
 /// One boundary item of a loop in a zone: an edge use with its wall-coordinate segment, or a
 /// stretch of a seam line between two crossings, made an edge once the loops are traced.
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)] // a rational piece's weights make `Seg2` large; these are short-lived and few
 enum Item {
     Use(AUse, Seg2, bool),
     Chord(Crossing, Crossing),

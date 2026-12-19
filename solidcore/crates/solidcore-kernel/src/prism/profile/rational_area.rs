@@ -291,7 +291,7 @@ mod tests {
         ];
         let (value, bound) = green(&span).unwrap();
         let r = 21f64.sqrt();
-        let j = 2.0 / r * ((5.0 - r) / 2.0).ln();
+        let j = 2.0 / r * cad_geom::det::ln((5.0 - r) / 2.0);
         let exact = -900.0 * (8.0 / 21.0 + 2.0 / 7.0 * j);
         assert!(
             (value - exact).abs() <= bound + 1e-12,

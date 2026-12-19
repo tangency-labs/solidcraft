@@ -49,6 +49,7 @@ pub enum FreeformOffsetOutput {
 
 /// One piece of the plain offset.
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)] // a rational piece's weights make `Seg2` large; these are short-lived and few
 enum Src {
     /// An exact source piece, offset along its normal.
     Seg(Seg2),

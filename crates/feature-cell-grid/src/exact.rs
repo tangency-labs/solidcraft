@@ -56,6 +56,7 @@ fn entries(boxes: &[[f64; 4]], lo: Vec2, size: f64, dims: (usize, usize)) -> usi
 /// A piece of the field's boundary: a line, an arc of a circle, or any other curve (a conic or a
 /// Bézier), each measured on itself.
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)] // a rational piece's weights make `Seg2` large; these are short-lived and few
 pub(crate) enum Edge {
     Line(Vec2, Vec2),
     Arc {

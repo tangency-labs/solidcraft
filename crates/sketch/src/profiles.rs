@@ -377,6 +377,7 @@ enum Cut {
 }
 
 /// A stretch of a profile loop: plain segments, or (part of) an exact free-form segment.
+#[allow(clippy::large_enum_variant)] // a rational piece's weights make `Seg2` large; these are short-lived and few
 enum Run {
     Plain(Vec<Seg2>),
     /// `seg` (in loop direction) between parameters `t0` and `t1`; `fixed` ends are exact;
