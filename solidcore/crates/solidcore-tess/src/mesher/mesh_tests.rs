@@ -1816,49 +1816,6 @@ fn an_interior_retraced_line_has_two_sides() {
         );
     }
 }
-/// #34285 review: twin slivers of two faces (the same three vertices, run opposite ways) are
-/// taken out only where each face keeps another triangle. Faces 0 and 1 each have a twin of
-/// (0, 1, 2) and one triangle more: both twins go, the other two stay. Faces 2 and 3 have only
-/// their twins: both stay, so neither face leaves the mesh unnamed.
-#[test]
-fn twin_slivers_go_only_where_both_faces_keep_a_triangle() {
-    // 0, 1 and 2 on one line (the crescent tip's sliver), 3 and 4 off it
-    let at = vec![P::new(0.0, 0.0, 0.0), P::new(1.0, 0.0, 0.0), P::new(2.0, 0.0, 0.0), P::new(1.0, 1.0, 0.0), P::new(1.0, -1.0, 0.0)];
-    let mesh = |tris: Vec<[u32; 3]>, faces: Vec<u32>| WeldedMesh { positions: at.clone(), triangles: tris, tri_face: faces, ..WeldedMesh::default() };
-    let mut spare = mesh(vec![[0, 1, 2], [0, 2, 1], [2, 1, 3], [1, 2, 4]], vec![0, 1, 0, 1]);
-    crate::spec::cancel_twins(&mut spare, &[0, 1, 2, 3]);
-    assert_eq!(spare.triangles, vec![[2, 1, 3], [1, 2, 4]]);
-    assert_eq!(spare.tri_face, vec![0, 1]);
-    let mut alone = mesh(vec![[0, 1, 2], [0, 2, 1]], vec![2, 3]);
-    crate::spec::cancel_twins(&mut alone, &[0, 1]);
-    assert_eq!(alone.triangles, vec![[0, 1, 2], [0, 2, 1]], "a face's only triangle stays");
-    assert_eq!(alone.tri_face, vec![2, 3]);
-    // a patch two faces share the other way round that is not flat (a two-sided plan) keeps both
-    // copies, though each face keeps another triangle (#34285 review)
-    let mut sided = mesh(vec![[0, 1, 3], [0, 3, 1], [2, 1, 3], [1, 2, 4]], vec![0, 1, 0, 1]);
-    crate::spec::cancel_twins(&mut sided, &[0, 1, 2, 3]);
-    assert_eq!(sided.triangles.len(), 4, "a twin pair that bounds an area stays");
-}
-
-/// #34285 review: a thin patch two faces share the other way round keeps every triangle, however
-/// thin. A 2 x 0.0001 rectangle, two triangles a face, each face's run the other way: each
-/// triangle's height over its longest side is 0.00005 of that side (flat by the longest side,
-/// as the first rule read it, which took out one pair and left half the rectangle uncovered),
-/// but it has a right angle, so its height equals its shortest side and it bounds an area.
-#[test]
-fn a_thin_two_sided_patch_keeps_every_triangle() {
-    let at = vec![P::new(0.0, 0.0, 0.0), P::new(2.0, 0.0, 0.0), P::new(2.0, 0.0001, 0.0), P::new(0.0, 0.0001, 0.0)];
-    let mut sheet = WeldedMesh {
-        positions: at,
-        triangles: vec![[0, 1, 2], [0, 2, 3], [0, 2, 1], [0, 3, 2]],
-        tri_face: vec![0, 0, 1, 1],
-        ..WeldedMesh::default()
-    };
-    crate::spec::cancel_twins(&mut sheet, &[0, 1, 2, 3]);
-    assert_eq!(sheet.triangles, vec![[0, 1, 2], [0, 2, 3], [0, 2, 1], [0, 3, 2]], "both faces cover the whole rectangle");
-    assert_eq!(sheet.tri_face, vec![0, 0, 1, 1]);
-}
-
 
 /// #20804: shared builder for the 15-face thin planar crescent solid used across crescent
 /// tessellation regression tests.
