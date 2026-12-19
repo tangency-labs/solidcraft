@@ -5923,6 +5923,47 @@ fn inspecting_a_linked_designs_feature_leaves_out_its_records() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A linked design's feature also keeps the names the design gives its faces (`link_faces`, one
+/// per face of each body) and the threads it carries (`link_threads`). `timeline.inspect` leaves
+/// them out with the records: a linked feature of three bodies gave tens of thousands of lines of
+/// face names, and a large linked sub-assembly several MB.
+#[test]
+fn inspecting_a_linked_designs_feature_leaves_out_its_face_names_and_threads() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-inspect-link-faces-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Stud.sc");
+    let mut part = Session::default();
+    run(&mut part, "solid.cylinder", json!({"radius": 3, "height": 10, "body_name": "Stud"}));
+    run(&mut part, "solid.thread", json!({"face": [3, 0, 5], "designation": "M6", "length": 5, "from": [3, 0, 0]}));
+    run(&mut part, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [20, 0, 0], "body_name": "Plate"}));
+    run(&mut part, "file.save", json!({"path": path.to_string_lossy()}));
+
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": path.to_string_lossy(), "name": "Stud"}));
+    let f = s.doc.find_feature("Stud").unwrap();
+    assert!(!f.link_faces.is_empty() && !f.link_threads.is_empty(), "the link keeps face names and threads");
+    let id = f.id;
+
+    let inspected = run(&mut s, "timeline.inspect", json!({"feature": id}));
+    let def = &inspected["definition"];
+    for field in ["link_faces", "link_threads", "records"] {
+        assert!(def.get(field).is_none(), "`{field}` is left out: {def}");
+    }
+    assert!(def["file"].is_string(), "the rest of the definition stays: {def}");
+    let omitted: Vec<&str> = inspected["omitted"].as_array().unwrap().iter().filter_map(|o| o["field"].as_str()).collect();
+    for field in ["link_faces", "link_threads", "records"] {
+        assert!(omitted.contains(&field), "the reply says it left out `{field}`: {omitted:?}");
+    }
+    // The design keeps them.
+    let f = s.doc.find_feature("Stud").unwrap();
+    assert!(!f.link_faces.is_empty() && !f.link_threads.is_empty());
+    // timeline.edit's unknown-field message does not offer them as fields to set.
+    let e = s.execute("timeline.edit", &json!({"feature": id, "set": {"bogus": 1}})).unwrap_err().to_string();
+    assert!(e.contains("unknown field `bogus`") && !e.contains("link_faces") && !e.contains("link_threads"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A body named while the history is rolled back skips the names the features after the marker give
 /// their bodies: it is numbered as a second body of that name is. Rolled forward, the later body
 /// keeps its name and the later features that name it, the Fillet and the Join, still act on it.
