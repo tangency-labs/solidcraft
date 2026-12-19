@@ -2447,7 +2447,10 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             }
             let shared = own.max(tol_of(brep, partner)?);
             // written so that a NaN tolerance refuses
-            if shared > own && Self::edges_coincide(k, brep, mate, edge, shared)? {
+            if shared > own
+                && (Self::edges_coincide(k, brep, mate, edge, shared)?
+                    || Self::along_partner_between_mate_ends(brep, mate, edge, partner, shared)?)
+            {
                 return Ok(Beside::AtShared(edge, shared));
             }
             Ok(Beside::No)
@@ -2459,6 +2462,63 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             return beside(mate, e2, e1);
         }
         Ok(Beside::No)
+    }
+
+    /// Not upstream (#33918): whether `edge`, of the same operand as `mate`, runs between
+    /// `mate`'s two vertices (in either order) and lies along `partner`, the edge of the other
+    /// operand that `mate` is related to and that `edge` was defined against, within the sum
+    /// of `partner`'s tolerance and `tol`: [`coincidence_bound`] over both whole edges (no
+    /// bound for the pair: not along it). Then `edge` and `mate` are two images of one edge,
+    /// `partner`, joining one pair of vertices, each within `partner`'s tolerance band; `edge`
+    /// needs no relation of its own, as for [`TopologyIntersector::edges_coincide`].
+    ///
+    /// [`coincidence_bound`]: crate::boolean::api_brep::coincidence_bound
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology walks; [`SolidError::InvalidInput`] for an unknown handle.
+    fn along_partner_between_mate_ends(
+        brep: &impl IntersectorBrep<O>,
+        mate: O,
+        edge: O,
+        partner: O,
+        tol: f64,
+    ) -> Result<bool> {
+        if mate == edge || mate.class_kind() != ClassObjectKind::Edge {
+            return Ok(false);
+        }
+        let ends = |e: O| -> Result<Option<(O, O)>> {
+            let Some(start) = brep.edge_start_vertex(e)? else {
+                return Ok(None);
+            };
+            let Some(end) = brep.edge_other_vertex(e, Some(start))? else {
+                return Ok(None);
+            };
+            Ok((start != end).then_some((start, end)))
+        };
+        let (Some((a, b)), Some((c, d))) = (ends(mate)?, ends(edge)?) else {
+            return Ok(false);
+        };
+        if !((a == c && b == d) || (a == d && b == c)) {
+            return Ok(false);
+        }
+        let curve_of_edge = |e: O| -> Result<(&Curve, crate::geom::extent1d::Extent1d)> {
+            let curve = brep
+                .edge_curve(e)
+                .ok_or(invalid(OP_SET_RELS, "edge handle is unknown"))?;
+            let interval = brep
+                .edge_interval(e)
+                .ok_or(invalid(OP_SET_RELS, "edge handle is unknown"))?;
+            Ok((curve_of(brep, curve)?, interval))
+        };
+        let (curve_p, interval_p) = curve_of_edge(partner)?;
+        let (curve_e, interval_e) = curve_of_edge(edge)?;
+        let tol_p = tol_of(brep, partner)?;
+        // written so that a NaN bound or tolerance refuses
+        Ok(
+            crate::boolean::api_brep::coincidence_bound(curve_p, &interval_p, curve_e, &interval_e)
+                .is_some_and(|d| d <= tol_p + tol),
+        )
     }
 
     /// Not upstream (#16937): whether two distinct edges `a` and `b` of one operand stand
