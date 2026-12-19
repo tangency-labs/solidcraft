@@ -3282,7 +3282,6 @@ fn refine_point_span(
     let chord = position.min(tangent);
     // A row of point sections can precede the first chord. Start the
     // search at the last point so a midpoint never crosses a held knot.
-    let mut limit = tip;
     let mut offset = 1;
     let mut inner = tip;
     let mut skipped = None;
@@ -3303,7 +3302,6 @@ fn refine_point_span(
             if offset == n - 1 {
                 return Ok(());
             }
-            limit = t;
             inner = t;
             offset += 1;
             continue;
@@ -3324,10 +3322,14 @@ fn refine_point_span(
             && section_radii_disagree(r.length(), s.length());
         let point = p.distance(q) < tol;
         let unusable = !point && !skip && !usable_section(r, s)?;
-        if width <= position && (point || unusable) {
+        let exhausted = mid == inner || mid == outer || halvings == f64::MANTISSA_DIGITS as usize;
+        // A point midpoint does not rule out an angular arc farther
+        // out. Only fall back there if every chord meeting the angular
+        // bound would itself be classified as a point.
+        if width <= position && (unusable || (point && chord < tol)) {
             return Ok(());
         }
-        if mid == inner || mid == outer || halvings == f64::MANTISSA_DIGITS as usize || unusable {
+        if exhausted || unusable {
             return Err(SolidError::blend(
                 OP_CIRC,
                 crate::error::blend::BlendFailure::NotCertified {
@@ -3385,8 +3387,11 @@ fn refine_point_span(
         }
         [*rail1, *rail2] = next;
         *knots = rail1.knots(None)?.0;
+        // Inserting a knot preserves both curves. The last point
+        // probe still brackets the next arc with the new station.
+        // Restarting at the tip can exhaust the halving budget when
+        // the angular limit lies just above the point threshold.
         skipped = None;
-        inner = limit;
     }
 }
 
@@ -3894,6 +3899,18 @@ impl CircularCrossSectionFsg {
             }
         }
 
+        // Every surface must span both rails. Interior stations can be omitted
+        // for unequal radii, but no section can replace a missing end.
+        let ivl = rail1.natural_interval();
+        if params.first() != Some(&ivl.min()) || params.last() != Some(&ivl.max()) {
+            return Err(SolidError::blend_trace(
+                OP,
+                TraceFailure::TooFewCrossSections {
+                    sections: sections.len(),
+                },
+            ));
+        }
+
         // A point section keeps the adjacent arc structure (WR-711). A round
         // square to its edge has no ball (`ball_radius_varies` is false for it), so
         // a point on the centre line marks a vanishing radius, not a fixed one.
@@ -3964,17 +3981,6 @@ impl CircularCrossSectionFsg {
                 },
             ));
         };
-        // A skin must span both rails. Interior stations can be omitted
-        // for unequal radii, but no section can replace a missing end.
-        let ivl = rail1.natural_interval();
-        if params.first() != Some(&ivl.min()) || params.last() != Some(&ivl.max()) {
-            return Err(SolidError::blend_trace(
-                OP,
-                TraceFailure::TooFewCrossSections {
-                    sections: sections.len(),
-                },
-            ));
-        }
         let mut deriv_surfs: [Option<BSplineSurface>; 2] = [None, None];
 
         // when asked for G1 continuity
@@ -4579,6 +4585,72 @@ mod tests {
     }
 
     #[test]
+    fn ruled_section_rejects_a_missing_end_after_synchronization() {
+        let k = Kernel::default();
+        // End missing, then start missing. Each leaves two usable sections.
+        for (start, end) in [(-2., 1.), (0., 7.)] {
+            let mut a = line(p(0., 1., 0.), p(1., 1., 0.));
+            let mut b = line(p(0., 0., 1.2), p(1., 0., 1.2));
+            for t in [0.5, 0.75] {
+                a.insert_one_knot(t, 1).unwrap();
+            }
+            for t in [0.25, 0.75] {
+                b.insert_one_knot(t, 1).unwrap();
+            }
+            let mut centre = Curve::from(line(p(start, 0., 0.), p(end, 0., 0.)));
+            let result = CircularCrossSectionFsg {
+                approximate_arcs: false,
+                ..Default::default()
+            }
+            .create_surface_from_curves(&k, &mut centre, &mut a, &mut b, 1e-4, false);
+            assert_eq!(
+                result.unwrap_err(),
+                SolidError::blend_trace(OP_CIRC, TraceFailure::TooFewCrossSections { sections: 2 })
+            );
+        }
+    }
+
+    #[test]
+    fn point_span_brackets_an_angular_arc_after_a_point_midpoint() {
+        let k = Kernel::default();
+        for start in [true, false] {
+            let (lo, hi) = if start {
+                (0., 0.000_76)
+            } else {
+                (0.000_76, 0.)
+            };
+            let mut a = line(p(0., 0., 0.), p(1., 0., 0.));
+            let mut b = line(p(0., lo, 0.), p(1., hi, 0.));
+            let t = if start { 0.25 } else { 0.75 };
+            for rail in [&mut a, &mut b] {
+                rail.insert_one_knot(t, 1).unwrap();
+            }
+            let mut knots = a.knots(None).unwrap().0;
+            refine_test_span(&k, &mut a, &mut b, &mut knots, start, 0.01, 1e-4).unwrap();
+            let arc = if start { 0.1875 } else { 0.8125 };
+            assert!(knots.contains(&arc), "stations={knots:?}");
+            assert_eq!(a.knots(None).unwrap().0, knots);
+            assert_eq!(b.knots(None).unwrap().0, knots);
+        }
+    }
+
+    #[test]
+    fn point_span_keeps_the_point_bound_between_insertions() {
+        let k = Kernel::default();
+        let radius = 0.01;
+        let tangent = 2. * radius * det::sin(crate::geom::tol::ANG_TOL_RAD);
+        let tol = 0.999_99 * tangent;
+        let width = 0.00027;
+        let mut a = line(p(0., 0., 0.), p(1., 0., 0.));
+        let mut b = line(p(0., 0., 0.), p(1., width, 0.));
+        let mut knots = a.knots(None).unwrap().0;
+        refine_test_span(&k, &mut a, &mut b, &mut knots, true, radius, tol).unwrap();
+        assert!((tol..=tangent).contains(&(width * knots[1])));
+        assert_eq!(a.knots(None).unwrap().0, knots);
+        assert_eq!(b.knots(None).unwrap().0, knots);
+    }
+
+    #[test]
     fn section_sync_keeps_the_parameter_on_a_longer_centre() {
         let k = Kernel::default();
         let mut a = line(p(0., 1., 0.), p(1., 1., 0.));
@@ -4734,13 +4806,13 @@ mod tests {
         BSplineCurve::from_nurb(NurbCurve::new(pw, 9, u).expect("rail"), 3, false)
     }
 
-    /// Width 0.04 exceeds the positional limit, while at the midpoint
+    /// Width 0.025 already meets the positional limit. Width 0.04 exceeds it, while at the midpoint
     /// it is only 0.04 / 512. The arc at three quarters fits both bounds.
     #[test]
     fn point_span_brackets_an_arc_beyond_a_point_midpoint() {
         let k = Kernel::default();
         for (w, stations) in [
-            (0.025, vec![0., 1.]),
+            (0.025, vec![0., 0.75, 1.]),
             (0.06, vec![0., 0.5, 1.]),
             (0.04, vec![0., 0.75, 1.]),
         ] {

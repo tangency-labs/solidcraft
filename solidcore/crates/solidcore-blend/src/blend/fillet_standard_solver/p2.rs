@@ -3090,7 +3090,9 @@ fn normal_turn(along: Vec3, across: Vec3, circle: Vec3) -> Result<f64> {
 /// appreciably between sections. At either rail the circle's tangent is
 /// (r0 x r1) x r, where r0 and r1 are the radii from the centre to the rails.
 /// Compare the normals made with the *same* longitudinal tangent, so that
-/// only the interpolation across the sections is measured.
+/// the reference is the rolling circle even if the builder moved the arc's
+/// last control point. Using the edited tangent as the reference would hide
+/// the normal error introduced by that edit.
 fn rail_normal_turn(
     skin: &BSplineSurface,
     centre: &BSplineCurve,
@@ -3158,13 +3160,13 @@ type RepairPoll<'a> = dyn FnMut() -> Result<()> + 'a;
 /// so measure the split against its ends after that spread.
 fn station_check(
     rail: &BSplineCurve,
-) -> Result<impl Fn([f64; 3], &mut RepairPoll<'_>) -> Result<bool> + '_> {
+) -> Result<impl FnMut([f64; 3], &mut RepairPoll<'_>) -> Result<bool> + '_> {
     use crate::math::EFF_ZERO_PARAM;
     use crate::nurbs::nurbs_crv::{
         fixup_knot_vector, knot_insertion_check, knots_fixup_would_move,
     };
     let knots = rail.nurb_ref()?.knots();
-    let moved = knot_insertion_check(knots, EFF_ZERO_PARAM);
+    let mut moved = knot_insertion_check(knots, EFF_ZERO_PARAM);
     Ok(move |[a, mid, b]: [f64; 3], poll: &mut RepairPoll<'_>| {
         let span_kept = knots.first().zip(knots.last()).is_some_and(|(&u0, &u1)| {
             let mut own = [u0, a, b, u1];
@@ -3366,8 +3368,8 @@ impl CircularCrossSectionFsg {
                 let mut splits = Vec::new();
                 if rounds < SKIN_ROUNDS {
                     k.check_cancelled(OP)?;
-                    let left = station_check(rail1)?;
-                    let right = station_check(rail2)?;
+                    let mut left = station_check(rail1)?;
+                    let mut right = station_check(rail2)?;
                     // Exhaustion must reach the caller even when we kept a
                     // normal-passing fit for a failed radius check.
                     let mut repair = || {
@@ -5079,8 +5081,8 @@ mod tests {
         span: [f64; 2],
         tolerance: f64,
     ) -> Result<(Option<f64>, f64)> {
-        let left = station_check(rails[0])?;
-        let right = station_check(rails[1])?;
+        let mut left = station_check(rails[0])?;
+        let mut right = station_check(rails[1])?;
         let (split, turn) = checked_span_turn(skin, centre, rails, span, tolerance)?;
         let [a, b] = span;
         if let Some(m) = split {
@@ -5114,6 +5116,43 @@ mod tests {
             let centre = line(p(0., offset, 0.5), p(1., offset, 0.5));
             let turn = rail_normal_turn(&skin, &centre, [&a, &b], 1., 1e-9).unwrap();
             assert_eq!(turn.is_some(), measured);
+        }
+    }
+
+    #[test]
+    fn a_moved_arc_end_is_measured_against_the_round() {
+        let k = Kernel::default();
+        let radius = 0.000_25;
+        let tolerance = 0.00001;
+        for gap in [0., 0.000_012] {
+            let end = radius + gap;
+            let mut a = line(p(0., radius, 0.), p(1., radius, 0.));
+            // A narrow circular section with sine 7/25 and cosine 24/25.
+            let mut b = line(p(0., end * 0.96, end * 0.28), p(1., end * 0.96, end * 0.28));
+            let centre = line(p(0., 0., 0.), p(1., 0., 0.));
+            let skin = CircularCrossSectionFsg {
+                approximate_arcs: false,
+                ..Default::default()
+            }
+            .create_surface_from_curves(
+                &k,
+                &mut Curve::from(centre.clone_exact()),
+                &mut a,
+                &mut b,
+                tolerance,
+                false,
+            )
+            .unwrap();
+            let turn = rail_normal_turn(&skin, &centre, [&a, &b], 0.5, tolerance)
+                .unwrap()
+                .unwrap();
+            let uv = Point2::new(0.5, skin.natural_uv_domain().max().y);
+            let d = skin.evaluate(uv, 1, 1, EvaluateFlags::default()).unwrap();
+            let dv = d.first().unwrap().get(1).unwrap().unitize().unwrap();
+            let circle = p(0., -0.28, 0.96);
+            let actual = dv.angle_between(circle).unwrap();
+            assert_eq!(actual > crate::geom::tol::ANG_TOL_RAD, gap > 0.);
+            assert!((actual - turn).abs() < 1e-8);
         }
     }
 
