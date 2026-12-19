@@ -1236,7 +1236,12 @@ fn default_placed_tables_keep_clear_in_an_asme_sheets_drawing_space() {
     assert_ne!(drawn, crate::drawing_table_paper::drawing_space(&d.sheets[0]), "the ASME zones move the drawing border in");
     let room = Room::on(&resolved, "test").unwrap();
     let mut placed = Vec::new();
-    for (kind, set) in [("parts_list", json!({"row_height_mm": 70.0})), ("parts_list", json!({"row_height_mm": 70.0})), ("revision", json!({})), ("revision", json!({}))] {
+    for (kind, set) in [
+        ("parts_list", json!({"row_height_mm": 70.0})),
+        ("parts_list", json!({"row_height_mm": 70.0})),
+        ("revision", json!({})),
+        ("revision", json!({})),
+    ] {
         let id = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": kind, "set": set})));
         let b = on_sheet(&s, id).1.expect("table bounds");
         assert!(room.holds(&b), "{kind} stays inside the drawn drawing space and off the title block: {b:?} in {drawn:?}");
