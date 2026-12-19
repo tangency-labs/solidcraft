@@ -9934,6 +9934,17 @@ impl OffsetGeometryCreation {
             !inverted
                 && Self::keeps_old_edge(k, brep, other_offset_edgeuse, copy_3d_h, [&s1, &s2])?,
         );
+        // (not upstream, #34749 review) a replacement can fail after it has set the edge's
+        // curve (its interval, tolerance and trim follow), and a caller that takes a failed mate
+        // as "no curve" would go on to extend and trim the half-replaced edges: a failure of
+        // either replacement is a defect, which every caller passes on ([`mating_result`]); a
+        // stop is passed on as it is. No cause is chained: the deepest classed error decides an
+        // error's class, so a refusal cause would make the defect read as a refusal.
+        let whole = |e: SolidError| match e {
+            SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. } => e,
+            e if e.is_defect() => e,
+            _ => defect(OP_MATE, HALF_MATED, SM_ERR),
+        };
         Self::replace_edge_curves_in(
             k,
             brep,
@@ -9944,15 +9955,13 @@ impl OffsetGeometryCreation {
             keep,
             inverted,
             None,
-        )?;
+        )
+        .map_err(whole)?;
 
         // when appropriate - change the pOtherOffsetEdgeuse geometry
         // GWC:BUG?? These two Edgeuses point to the same edge - these two calls should
         //           have the same 3DCurve. It's ok: At this point they do not (yet) point to the same edge.
-        // (not upstream, #34749 review) once the first edge is replaced, a failure here would
-        // leave the pair half mated, and a caller that takes a failed mate as "no curve" would
-        // go on to extend and trim the half-replaced edges: it is a defect, which every caller
-        // passes on ([`mating_result`]); a stop is passed on as it is
+        // (once the first edge is replaced, a failure here leaves the pair half mated: `whole`)
         Self::replace_edge_curves_in(
             k,
             brep,
@@ -9964,15 +9973,7 @@ impl OffsetGeometryCreation {
             inverted,
             None,
         )
-        .map_err(|e| match e {
-            SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. } => e,
-            e if e.is_defect() => e,
-            // (the replacement's own error kept as the cause, #34749 review)
-            e => Failure::new(OP_MATE, OffsetFailure::Defect { why: HALF_MATED })
-                .with_status(SM_ERR)
-                .caused_by(e)
-                .into_error(),
-        })?;
+        .map_err(whole)?;
         if inverted {
             for off in [offset_edgeuse, other_offset_edgeuse] {
                 if let Some(face) = brep.edgeuse_face(off)? {
