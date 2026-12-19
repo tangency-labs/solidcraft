@@ -499,6 +499,13 @@ impl Span {
             .rposition(|&t| t <= mid)
             .ok_or_else(bad)?
             .min(last);
+        Self::from_window(p, &cpts, &knots, j)
+    }
+
+    /// Construct a span from its local window around knot span index `j` (`[t_j, t_(j+1)]`)
+    /// in already-expanded `knots` and `cpts`.
+    fn from_window(p: usize, cpts: &[CPoint], knots: &[f64], j: usize) -> Result<Self> {
+        let bad = || SolidError::invalid_input(OP, "a malformed B-spline");
         let first = j.checked_sub(p).ok_or_else(bad)?;
         let span = cpts.get(first..=j).ok_or_else(bad)?;
         let c0 = *span.first().ok_or_else(bad)?;
@@ -1414,7 +1421,8 @@ pub(crate) fn bspline_centroid_enclosure(
             "a centroid target radius not finite",
         ));
     }
-    if c.degree()? == 0 {
+    let p = c.degree()?;
+    if p == 0 {
         return Err(SolidError::invalid_input(OP, "a B-spline of degree 0"));
     }
     let domain = c.natural_interval();
@@ -1422,16 +1430,55 @@ pub(crate) fn bspline_centroid_enclosure(
     if !(a.is_finite() && b.is_finite() && b > a) {
         return Err(SolidError::invalid_input(OP, "a malformed B-spline"));
     }
-    let mut spans: Vec<Span> = Vec::new();
-    let mut intervals: Vec<(f64, f64)> = Vec::new();
-    for w in breaks(c, a, b)?.windows(2) {
+    let bad = || SolidError::invalid_input(OP, "a malformed B-spline");
+    let cpts = c.control_points()?;
+    let last = cpts.len().checked_sub(1).ok_or_else(bad)?;
+    if last < p {
+        return Err(bad());
+    }
+    let (unique, mult) = c.knots(None)?;
+    let mut knots = Vec::new();
+    for (t, m) in unique.iter().zip(&mult) {
         k.check_cancelled(OP)?;
-        let [lo, hi] = w else { continue };
-        if hi <= lo {
+        for _ in 0..*m {
+            knots.push(*t);
+        }
+    }
+    // Walk nonempty spans inside [a, b] once and cap the initial span count before constructing
+    // spans or the refinement queue.
+    let mut span_entries: Vec<(usize, f64, f64)> = Vec::new();
+    for j in p..=last {
+        k.check_cancelled(OP)?;
+        let (Some(&lo), Some(&hi)) = (knots.get(j), knots.get(j + 1)) else {
+            return Err(bad());
+        };
+        if !(lo.is_finite() && hi.is_finite()) {
+            return Err(bad());
+        }
+        let s_lo = lo.max(a);
+        let s_hi = hi.min(b);
+        if s_hi <= s_lo {
             continue;
         }
-        spans.push(Span::of(c, 0.5 * (lo + hi))?);
-        intervals.push((*lo, *hi));
+        if span_entries.len() >= MAX_PIECES {
+            return Err(Failure::new(
+                OP,
+                CurveFailure::LengthPastPieceCap {
+                    asked: target_radius,
+                    reached: f64::INFINITY,
+                    pieces: span_entries.len() + 1,
+                },
+            )
+            .into_error());
+        }
+        span_entries.push((j, s_lo, s_hi));
+    }
+    let mut spans: Vec<Span> = Vec::new();
+    let mut intervals: Vec<(f64, f64)> = Vec::new();
+    for &(j, s_lo, s_hi) in &span_entries {
+        k.check_cancelled(OP)?;
+        spans.push(Span::from_window(p, &cpts, &knots, j)?);
+        intervals.push((s_lo, s_hi));
     }
     let Some(first) = spans.first() else {
         return Err(SolidError::invalid_input(OP, "a curve of no spans"));
@@ -1570,5 +1617,33 @@ mod tests {
         assert_eq!(bz.hi, 0.0);
         assert!(bx.hi - bx.lo <= 2e-7, "x width {}", bx.hi - bx.lo);
         assert!(by.hi - by.lo <= 2e-7, "y width {}", by.hi - by.lo);
+    }
+
+    #[test]
+    fn bspline_centroid_enclosure_caps_initial_spans_before_queue() {
+        let k = Kernel::default();
+        // A linear spline with MAX_PIECES + 1 nonempty spans must be refused before building
+        // spans or the refinement queue.
+        let n_spans = MAX_PIECES + 1;
+        let cpts: Vec<CPoint> = (0..=n_spans)
+            .map(|i| CPoint::from_point(Vec3::new(i as f64, (i % 2) as f64, 0.0)))
+            .collect();
+        let mut knots = Vec::with_capacity(n_spans + 3);
+        knots.push(0.0);
+        for i in 0..=n_spans {
+            knots.push(i as f64);
+        }
+        knots.push(n_spans as f64);
+        let nurb = NurbCurve::new(cpts, 1, knots).unwrap();
+        let curve = BSplineCurve::from_nurb(nurb, 3, false);
+        let err = bspline_centroid_enclosure(&k, &curve, 1e-4).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SolidError::Failed(ref f)
+                    if matches!(f.detail, crate::error::FailureDetail::Curve(CurveFailure::LengthPastPieceCap { .. }))
+            ),
+            "expected LengthPastPieceCap, got {err:?}"
+        );
     }
 }
