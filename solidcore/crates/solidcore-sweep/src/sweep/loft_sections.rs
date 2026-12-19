@@ -534,7 +534,11 @@ fn bezier(like: &Seg2, h: &[H2]) -> Option<Seg2> {
             Some(Seg2::Bezier { n, p: q })
         }
         // a rational piece keeps its weights: the homogeneous points' last coordinates
-        Seg2::Rational { n, p: old, w: old_w } => {
+        Seg2::Rational {
+            n,
+            p: old,
+            w: old_w,
+        } => {
             let (mut q, mut w) = (old, old_w);
             for ((slot, weight), x) in q.iter_mut().zip(w.iter_mut()).zip(h) {
                 *slot = point_of(*x);

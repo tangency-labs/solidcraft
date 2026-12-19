@@ -1060,10 +1060,7 @@ fn curvature(s: &Seg2) -> f64 {
         Seg2::Arc { radius, sweep, .. } => sweep.signum() / radius.max(1e-12),
         // a weighted piece's exact first and second derivatives at its start: a difference over
         // a fixed step misjudges the turn where the weights crowd the parameter (#34064)
-        Seg2::Rational { .. } => match s.derivatives(0.0, 2).as_deref() {
-            Some([d1, d2]) => d1.cross(*d2) / d1.len().det_powi(3).max(1e-300),
-            _ => 0.0,
-        },
+        Seg2::Rational { .. } => cad_geom::rational_piece::start_curvature(s),
         Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => {
             let (d1, h) = (s.derivative(0.0), 1e-5);
             let d2 = (s.derivative(h) - d1) / h;

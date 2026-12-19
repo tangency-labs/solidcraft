@@ -23,8 +23,16 @@ fn degree(n: u8) -> usize {
 }
 
 /// The homogeneous control points of the piece of degree `n` over `p` with weights `w`.
-pub fn homogeneous(n: u8, p: &[Vec2; MAX_BEZIER_CTRL], w: &[f64; MAX_BEZIER_CTRL]) -> Vec<Homogeneous> {
-    p.iter().zip(w).take(degree(n) + 1).map(|(q, k)| [q.x * k, q.y * k, *k]).collect()
+pub fn homogeneous(
+    n: u8,
+    p: &[Vec2; MAX_BEZIER_CTRL],
+    w: &[f64; MAX_BEZIER_CTRL],
+) -> Vec<Homogeneous> {
+    p.iter()
+        .zip(w)
+        .take(degree(n) + 1)
+        .map(|(q, k)| [q.x * k, q.y * k, *k])
+        .collect()
 }
 
 /// The piece whose homogeneous control points are `h` (2 to [`MAX_BEZIER_CTRL`] of them, each of
@@ -48,7 +56,11 @@ pub fn from_homogeneous(h: &[Homogeneous]) -> Option<Seg2> {
 
 fn lerp(a: Homogeneous, b: Homogeneous, t: f64) -> Homogeneous {
     let u = 1.0 - t;
-    [a[0] * u + b[0] * t, a[1] * u + b[1] * t, a[2] * u + b[2] * t]
+    [
+        a[0] * u + b[0] * t,
+        a[1] * u + b[1] * t,
+        a[2] * u + b[2] * t,
+    ]
 }
 
 /// De Casteljau on homogeneous control points at `t`: the homogeneous point and the control
@@ -63,7 +75,16 @@ pub fn casteljau(h: &[Homogeneous], t: f64) -> (Homogeneous, Vec<Homogeneous>, V
         if row.len() == 1 {
             break;
         }
-        row = row.windows(2).map(|x| if let [a, b] = x { lerp(*a, *b, t) } else { [0.0; 3] }).collect();
+        row = row
+            .windows(2)
+            .map(|x| {
+                if let [a, b] = x {
+                    lerp(*a, *b, t)
+                } else {
+                    [0.0; 3]
+                }
+            })
+            .collect();
     }
     right.reverse();
     (left.last().copied().unwrap_or([0.0; 3]), left, right)
@@ -81,7 +102,12 @@ pub fn point_at(n: u8, p: &[Vec2; MAX_BEZIER_CTRL], w: &[f64; MAX_BEZIER_CTRL], 
 
 /// The piece split at `t`: its parts before and after, each a rational piece of the same degree.
 /// `None` where a part's weights are not positive and finite (a `t` outside 0…1 can do that).
-pub fn split_at(n: u8, p: &[Vec2; MAX_BEZIER_CTRL], w: &[f64; MAX_BEZIER_CTRL], t: f64) -> Option<(Seg2, Seg2)> {
+pub fn split_at(
+    n: u8,
+    p: &[Vec2; MAX_BEZIER_CTRL],
+    w: &[f64; MAX_BEZIER_CTRL],
+    t: f64,
+) -> Option<(Seg2, Seg2)> {
     let (_, left, right) = casteljau(&homogeneous(n, p, w), t);
     Some((from_homogeneous(&left)?, from_homogeneous(&right)?))
 }
@@ -103,7 +129,13 @@ pub fn reversed(n: u8, p: &[Vec2; MAX_BEZIER_CTRL], w: &[f64; MAX_BEZIER_CTRL]) 
 /// the derivatives of `A` and `k` are Bézier curves of their control differences, and the
 /// quotient rule in its product form, `A⁽ʲ⁾ = Σᵢ C(j, i) k⁽ⁱ⁾ x⁽ʲ⁻ⁱ⁾`, gives `x⁽ʲ⁾` from the lower
 /// ones. `None` for a weight sum at `t` that is not positive or a result that is not finite.
-pub fn derivatives(n: u8, p: &[Vec2; MAX_BEZIER_CTRL], w: &[f64; MAX_BEZIER_CTRL], t: f64, order: usize) -> Option<Vec<Vec2>> {
+pub fn derivatives(
+    n: u8,
+    p: &[Vec2; MAX_BEZIER_CTRL],
+    w: &[f64; MAX_BEZIER_CTRL],
+    t: f64,
+    order: usize,
+) -> Option<Vec<Vec2>> {
     if !t.is_finite() || order > MAX_ORDER {
         return None;
     }
@@ -117,7 +149,16 @@ pub fn derivatives(n: u8, p: &[Vec2; MAX_BEZIER_CTRL], w: &[f64; MAX_BEZIER_CTRL
         }
         hd.push(casteljau(&c, t).0);
         let m = (c.len() - 1) as f64;
-        c = c.windows(2).map(|x| if let [a, b] = x { [(b[0] - a[0]) * m, (b[1] - a[1]) * m, (b[2] - a[2]) * m] } else { [0.0; 3] }).collect();
+        c = c
+            .windows(2)
+            .map(|x| {
+                if let [a, b] = x {
+                    [(b[0] - a[0]) * m, (b[1] - a[1]) * m, (b[2] - a[2]) * m]
+                } else {
+                    [0.0; 3]
+                }
+            })
+            .collect();
     }
     let den = hd.first()?[2];
     if !(den > 0.0 && den.is_finite()) {
@@ -161,7 +202,10 @@ pub fn polynomial_bounds(p: &[Vec2]) -> [f64; 4] {
             break;
         }
         factor *= degree as f64;
-        diffs = diffs.windows(2).map(|x| if let [a, b] = x { *b - *a } else { Vec2::ZERO }).collect();
+        diffs = diffs
+            .windows(2)
+            .map(|x| if let [a, b] = x { *b - *a } else { Vec2::ZERO })
+            .collect();
         *slot = factor * diffs.iter().map(|d| d.len()).fold(0.0, f64::max);
     }
     out
@@ -183,18 +227,29 @@ pub fn derivative_bounds(p: &[Vec2], w: &[f64]) -> Option<[f64; 4]> {
     let num: Vec<Vec2> = p.iter().zip(w).map(|(q, k)| (*q - a) * *k).collect();
     let den: Vec<Vec2> = w.iter().map(|k| Vec2::new(*k, 0.0)).collect();
     let (nb, db) = (polynomial_bounds(&num), polynomial_bounds(&den));
-    let mut c = [p.iter().map(|q| (*q - a).len()).fold(0.0, f64::max), 0.0, 0.0, 0.0, 0.0];
+    let mut c = [
+        p.iter().map(|q| (*q - a).len()).fold(0.0, f64::max),
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+    ];
     for k in 1..=4usize {
         let mut s = nb.get(k - 1).copied().unwrap_or(0.0);
         for j in 1..=k {
-            s += binom(k, j) * db.get(j - 1).copied().unwrap_or(0.0) * c.get(k - j).copied().unwrap_or(0.0);
+            s += binom(k, j)
+                * db.get(j - 1).copied().unwrap_or(0.0)
+                * c.get(k - j).copied().unwrap_or(0.0);
         }
         if let Some(slot) = c.get_mut(k) {
             *slot = s / dmin;
         }
     }
     let [_, b1, b2, b3, b4] = c;
-    [b1, b2, b3, b4].iter().all(|x| x.is_finite()).then_some([b1, b2, b3, b4])
+    [b1, b2, b3, b4]
+        .iter()
+        .all(|x| x.is_finite())
+        .then_some([b1, b2, b3, b4])
 }
 
 /// The rational Bézier over `p` with weights `w` raised to `degree` (at least its own), the curve
@@ -205,10 +260,18 @@ pub fn derivative_bounds(p: &[Vec2], w: &[f64]) -> Option<[f64; 4]> {
 /// and within the old least and largest. `None` for lengths that differ, no points, a degree
 /// below the piece's, or a weight that is not positive and finite.
 pub fn raised(p: &[Vec2], w: &[f64], degree: usize) -> Option<(Vec<Vec2>, Vec<f64>)> {
-    if p.is_empty() || p.len() != w.len() || degree + 1 < p.len() || !w.iter().all(|k| k.is_finite() && *k > 0.0) {
+    if p.is_empty()
+        || p.len() != w.len()
+        || degree + 1 < p.len()
+        || !w.iter().all(|k| k.is_finite() && *k > 0.0)
+    {
         return None;
     }
-    let mut h: Vec<[f64; 3]> = p.iter().zip(w).map(|(q, k)| [q.x * k, q.y * k, *k]).collect();
+    let mut h: Vec<[f64; 3]> = p
+        .iter()
+        .zip(w)
+        .map(|(q, k)| [q.x * k, q.y * k, *k])
+        .collect();
     while h.len() < degree + 1 {
         let m1 = h.len() as f64;
         let mut next = Vec::with_capacity(h.len() + 1);
@@ -216,7 +279,11 @@ pub fn raised(p: &[Vec2], w: &[f64], degree: usize) -> Option<(Vec<Vec2>, Vec<f6
             let a = i as f64 / m1;
             let lo = if i == 0 { None } else { h.get(i - 1) };
             let val = match (lo, h.get(i)) {
-                (Some(l), Some(c)) => [a * l[0] + (1.0 - a) * c[0], a * l[1] + (1.0 - a) * c[1], a * l[2] + (1.0 - a) * c[2]],
+                (Some(l), Some(c)) => [
+                    a * l[0] + (1.0 - a) * c[0],
+                    a * l[1] + (1.0 - a) * c[1],
+                    a * l[2] + (1.0 - a) * c[2],
+                ],
                 (Some(l), None) => *l,
                 (None, Some(c)) => *c,
                 (None, None) => return None,
@@ -225,7 +292,10 @@ pub fn raised(p: &[Vec2], w: &[f64], degree: usize) -> Option<(Vec<Vec2>, Vec<f6
         }
         h = next;
     }
-    let pts = h.iter().map(|c| Vec2::new(c[0] / c[2], c[1] / c[2])).collect();
+    let pts = h
+        .iter()
+        .map(|c| Vec2::new(c[0] / c[2], c[1] / c[2]))
+        .collect();
     Some((pts, h.iter().map(|c| c[2]).collect()))
 }
 
@@ -247,7 +317,11 @@ pub fn quotient_slope(a: &[f64], w: &[f64]) -> (Vec<f64>, f64) {
         return (Vec::new(), 0.0);
     }
     let top = w.iter().map(|k| k.abs()).fold(0.0, f64::max);
-    let top = if top > 0.0 && top.is_finite() { top } else { 1.0 };
+    let top = if top > 0.0 && top.is_finite() {
+        top
+    } else {
+        1.0
+    };
     let a: Vec<f64> = a.iter().map(|x| x / top).collect();
     let w: Vec<f64> = w.iter().map(|k| k / top).collect();
     let m = 2 * p - 2;
@@ -256,8 +330,14 @@ pub fn quotient_slope(a: &[f64], w: &[f64]) -> (Vec<f64>, f64) {
         .map(|k| {
             let (mut sum, mut mag) = (0.0, 0.0);
             for i in 0..=p {
-                let Some(j) = (k + 1).checked_sub(i).filter(|&j| j < i) else { continue };
-                let (Some(ai), Some(aj), Some(wi), Some(wj)) = (a.get(i), a.get(j), w.get(i), w.get(j)) else { continue };
+                let Some(j) = (k + 1).checked_sub(i).filter(|&j| j < i) else {
+                    continue;
+                };
+                let (Some(ai), Some(aj), Some(wi), Some(wj)) =
+                    (a.get(i), a.get(j), w.get(i), w.get(j))
+                else {
+                    continue;
+                };
                 let factor = (i - j) as f64 * binom(p, i) * binom(p, j);
                 sum += factor * (ai * wj - aj * wi);
                 mag += factor * ((ai * wj).abs() + (aj * wi).abs());
@@ -268,6 +348,40 @@ pub fn quotient_slope(a: &[f64], w: &[f64]) -> (Vec<f64>, f64) {
         })
         .collect();
     (coefficients, size)
+}
+
+/// [`quotient_slope`] of the rational piece of degree `n` over `p` with weights `w` read along
+/// `way`: `A = Σ w_i ((p_i − p_0)·way) B_i` over `W = Σ w_i B_i` (measured from `p_0`, which
+/// moves `A` by a multiple of `W` and leaves the slope as it was), so its roots are where the
+/// piece turns back along `way`.
+pub fn slope_along(
+    n: u8,
+    p: &[Vec2; MAX_BEZIER_CTRL],
+    w: &[f64; MAX_BEZIER_CTRL],
+    way: Vec2,
+) -> (Vec<f64>, f64) {
+    let k = degree(n) + 1;
+    let first = p.first().copied().unwrap_or(Vec2::ZERO);
+    let a: Vec<f64> = p
+        .iter()
+        .zip(w)
+        .take(k)
+        .map(|(q, wi)| wi * (*q - first).dot(way))
+        .collect();
+    quotient_slope(&a, w.get(..k).unwrap_or(w))
+}
+
+/// The signed curvature (left turns positive) of the rational piece `s` at its start, from its
+/// exact first and second derivatives there: `d1 × d2 / |d1|³`. 0 for a piece whose derivatives
+/// are not finite or that is not rational.
+pub fn start_curvature(s: &Seg2) -> f64 {
+    if !matches!(s, Seg2::Rational { .. }) {
+        return 0.0;
+    }
+    match crate::profile::Seg2Geom::derivatives(s, 0.0, 2).as_deref() {
+        Some([d1, d2]) => d1.cross(*d2) / (d1.len() * d1.len() * d1.len()).max(1e-300),
+        _ => 0.0,
+    }
 }
 
 #[cfg(test)]
@@ -282,7 +396,11 @@ mod tests {
     /// 1, (1 + 2w) / 3, (1 + 2w) / 3, 1.
     fn quarter() -> Seg2 {
         let w = std::f64::consts::FRAC_1_SQRT_2;
-        let (a, apex, b) = (Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0));
+        let (a, apex, b) = (
+            Vec2::new(10.0, 0.0),
+            Vec2::new(10.0, 10.0),
+            Vec2::new(0.0, 10.0),
+        );
         let mut p = [Vec2::ZERO; MAX_BEZIER_CTRL];
         let mut k = [0.0; MAX_BEZIER_CTRL];
         let inner = (1.0 + 2.0 * w) / 3.0;
@@ -314,7 +432,10 @@ mod tests {
         let half = 5.0 * std::f64::consts::SQRT_2;
         assert!(s.point_at(0.5).dist(Vec2::new(half, half)) < 1e-13 * 10.0);
         let d = s.derivative(0.0);
-        assert!(d.dist(Vec2::new(0.0, 10.0 * std::f64::consts::SQRT_2)) < 1e-12, "{d:?}");
+        assert!(
+            d.dist(Vec2::new(0.0, 10.0 * std::f64::consts::SQRT_2)) < 1e-12,
+            "{d:?}"
+        );
         // The speed's square on the circle: x · x' = 0 everywhere, the first derivatives agree
         // with derivatives(), and the second derivative points inward (x · x'' = −|x'|²).
         for i in 1..8 {
@@ -322,7 +443,10 @@ mod tests {
             let ds = s.derivatives(t, 2).unwrap();
             let x = s.point_at(t);
             assert!(x.dot(ds[0]).abs() < 1e-10, "{t}");
-            assert!((x.dot(ds[1]) + ds[0].dot(ds[0])).abs() < 1e-9 * ds[0].dot(ds[0]), "{t}");
+            assert!(
+                (x.dot(ds[1]) + ds[0].dot(ds[0])).abs() < 1e-9 * ds[0].dot(ds[0]),
+                "{t}"
+            );
             assert!(ds[0].dist(s.derivative(t)) < 1e-12 * ds[0].len(), "{t}");
         }
     }
@@ -339,11 +463,18 @@ mod tests {
             let t = f64::from(i) / 16.0;
             assert!(l.point_at(t).dist(s.point_at(0.3 * t)) < 1e-12, "{t}");
             assert!(r.point_at(t).dist(s.point_at(0.3 + 0.7 * t)) < 1e-12, "{t}");
-            assert!(s.reversed().point_at(t).dist(s.point_at(1.0 - t)) < 1e-12, "{t}");
+            assert!(
+                s.reversed().point_at(t).dist(s.point_at(1.0 - t)) < 1e-12,
+                "{t}"
+            );
         }
         let area = std::f64::consts::FRAC_PI_4 * 100.0;
         // Green's term of the arc: the quarter disc's area (the chords from the origin add none).
-        assert!((s.area_term() - area).abs() < 1e-9 * area, "{}", s.area_term());
+        assert!(
+            (s.area_term() - area).abs() < 1e-9 * area,
+            "{}",
+            s.area_term()
+        );
     }
 
     /// A conic's slope numerator against its closed form: for `A = (a0, w a1, a2)` and `W = (1,
@@ -359,12 +490,17 @@ mod tests {
         for (got, want) in n.iter().zip(want) {
             assert!((got - want).abs() < 1e-12, "{got} vs {want}");
         }
-        let Seg2::Rational { n: degree, p, w: k } = quarter() else { panic!("a rational piece") };
+        let Seg2::Rational { n: degree, p, w: k } = quarter() else {
+            panic!("a rational piece")
+        };
         let h = homogeneous(degree, &p, &k);
         let (a, k): (Vec<f64>, Vec<f64>) = h.iter().map(|q| (q[0], q[2])).unzip();
         let (n, size) = quotient_slope(&a, &k);
         assert_eq!(n.len(), 5);
-        assert!(size > 0.0 && n.iter().skip(1).take(3).all(|c| *c < 0.0), "{n:?}");
+        assert!(
+            size > 0.0 && n.iter().skip(1).take(3).all(|c| *c < 0.0),
+            "{n:?}"
+        );
     }
 
     /// End weights made 1 keep the curve: the raised quarter circle with its weights scaled by
@@ -383,7 +519,10 @@ mod tests {
         };
         let (one, size) = slope(1.0);
         let (tiny, tiny_size) = slope(1e-8);
-        assert!(size > 1.0 && (tiny_size - size).abs() <= 1e-12 * size, "{size} {tiny_size}");
+        assert!(
+            size > 1.0 && (tiny_size - size).abs() <= 1e-12 * size,
+            "{size} {tiny_size}"
+        );
         for (p, q) in one.iter().zip(&tiny) {
             assert!((p - q).abs() <= 1e-12 * size, "{one:?} {tiny:?}");
         }
@@ -395,17 +534,35 @@ mod tests {
     #[test]
     fn a_raised_conic_keeps_its_circle_and_parameter() {
         let w = std::f64::consts::FRAC_1_SQRT_2;
-        let (p, k) = ([Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)], [1.0, w, 1.0]);
+        let (p, k) = (
+            [
+                Vec2::new(10.0, 0.0),
+                Vec2::new(10.0, 10.0),
+                Vec2::new(0.0, 10.0),
+            ],
+            [1.0, w, 1.0],
+        );
         let (q, kq) = raised(&p, &k, 5).unwrap();
-        assert_eq!((q.len(), q[0], q[5], kq[0], kq[5]), (6, p[0], p[2], 1.0, 1.0));
+        assert_eq!(
+            (q.len(), q[0], q[5], kq[0], kq[5]),
+            (6, p[0], p[2], 1.0, 1.0)
+        );
         let (mut pp, mut ww) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
         pp[..6].copy_from_slice(&q);
         ww[..6].copy_from_slice(&kq);
-        let conic = Seg2::Conic { a: p[0], apex: p[1], b: p[2], w };
+        let conic = Seg2::Conic {
+            a: p[0],
+            apex: p[1],
+            b: p[2],
+            w,
+        };
         for i in 0..=16 {
             let t = f64::from(i) / 16.0;
             let at = point_at(5, &pp, &ww, t);
-            assert!((at.len() - 10.0).abs() < 1e-12 && at.dist(conic.point_at(t)) < 1e-12, "{t}");
+            assert!(
+                (at.len() - 10.0).abs() < 1e-12 && at.dist(conic.point_at(t)) < 1e-12,
+                "{t}"
+            );
         }
         assert!(kq.iter().all(|x| *x >= w && *x <= 1.0));
         assert!(raised(&p, &k, 1).is_none() && raised(&p, &[1.0, 0.0, 1.0], 4).is_none());
@@ -418,7 +575,12 @@ mod tests {
     /// polyline of `chords` pieces stays within `tol` of the curve at each chord's middle.
     #[test]
     fn the_chord_count_holds_a_sharp_weight() {
-        let pts = [Vec2::new(3.196, 3.831), Vec2::new(5.803, 9.188), Vec2::new(3.999, 8.800), Vec2::new(7.586, 1.523)];
+        let pts = [
+            Vec2::new(3.196, 3.831),
+            Vec2::new(5.803, 9.188),
+            Vec2::new(3.999, 8.800),
+            Vec2::new(7.586, 1.523),
+        ];
         let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
         p[..4].copy_from_slice(&pts);
         w[..4].copy_from_slice(&[1.0, 1.0, 20.0, 1.0]);
@@ -426,14 +588,24 @@ mod tests {
         let h = 1e-4;
         for i in 1..1000 {
             let t = f64::from(i) / 1000.0;
-            let second = (point_at(3, &p, &w, t + h) - point_at(3, &p, &w, t) * 2.0 + point_at(3, &p, &w, t - h)) / (h * h);
-            assert!(second.len() <= d2 * (1.0 + 1e-3), "{t}: {} over {d2}", second.len());
+            let second = (point_at(3, &p, &w, t + h) - point_at(3, &p, &w, t) * 2.0
+                + point_at(3, &p, &w, t - h))
+                / (h * h);
+            assert!(
+                second.len() <= d2 * (1.0 + 1e-3),
+                "{t}: {} over {d2}",
+                second.len()
+            );
         }
         let tol = 1e-3;
         let k = chords(3, &p, &w, tol).ceil() as usize;
         for i in 0..k {
             let (t0, t1) = (i as f64 / k as f64, (i + 1) as f64 / k as f64);
-            let (a, b, m) = (point_at(3, &p, &w, t0), point_at(3, &p, &w, t1), point_at(3, &p, &w, 0.5 * (t0 + t1)));
+            let (a, b, m) = (
+                point_at(3, &p, &w, t0),
+                point_at(3, &p, &w, t1),
+                point_at(3, &p, &w, 0.5 * (t0 + t1)),
+            );
             assert!((m - (a + b) * 0.5).len() <= tol, "chord {i} of {k}");
         }
     }

@@ -2719,7 +2719,6 @@ fn across_bounds(seg: &Seg2) -> Option<[f64; 4]> {
     }
 }
 
-
 /// How many even spans a cubic Hermite fit of the wrap of a segment needs to stay within `room`
 /// of it, from the segment's [`derivative_bounds`] `b`, those of its first coordinate alone
 /// `across` ([`across_bounds`]: only the way round the wall bends the wrap) and the wall radius `r`. The wrap is
@@ -2973,7 +2972,8 @@ fn profile_interval_overlaps(plane: &Plane, regions: &[Region2], o: Vec3, axis: 
                 }
                 // positive weights keep a rational piece in its controls' hull too
                 Seg2::Rational { n, p, w }
-                    if (1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(&n) && w.iter().take(usize::from(n) + 1).all(|k| k.is_finite() && *k > 0.0) =>
+                    if (1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(&n)
+                        && w.iter().take(usize::from(n) + 1).all(|k| k.is_finite() && *k > 0.0) =>
                 {
                     for p in p.iter().take(usize::from(n) + 1) {
                         add(*p)?;

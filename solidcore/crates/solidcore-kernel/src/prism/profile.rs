@@ -2233,9 +2233,7 @@ pub fn seg_on_frame(frame: &Frame, level: f64, seg: &Seg2) -> Option<PlacedSeg> 
         Seg2::Rational { n, p, w } => {
             let degree = usize::from(n);
             ((1..=MAX_BEZIER_DEGREE).contains(&degree)
-                && w.iter()
-                    .take(degree + 1)
-                    .all(|k| k.is_finite() && *k > 0.0))
+                && w.iter().take(degree + 1).all(|k| k.is_finite() && *k > 0.0))
             .then(|| {
                 nurbs(
                     degree,

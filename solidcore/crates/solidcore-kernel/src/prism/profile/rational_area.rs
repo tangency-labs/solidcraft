@@ -69,7 +69,10 @@ pub(super) fn green(controls: &[[f64; 3]]) -> Option<(f64, f64)> {
         .collect();
     // the scale below which the term is rounding: its controls' reach squared (the size every
     // other segment kind's term is bounded against, a term of nearly no area included)
-    let reach = controls.iter().map(|q| q[0].abs().max(q[1].abs())).fold(0.0, f64::max);
+    let reach = controls
+        .iter()
+        .map(|q| q[0].abs().max(q[1].abs()))
+        .fold(0.0, f64::max);
     let mut last: Option<(f64, f64)> = None;
     for pieces in PIECES {
         let (total, size) = pieces_sum(&span, pieces, low)?;
@@ -112,12 +115,20 @@ fn taylor(b: impl Iterator<Item = Ivl>, c: Ivl) -> Vec<Ivl> {
         // de Casteljau of the j-th differences at c
         let mut a = diff.clone();
         while a.len() > 1 {
-            a = a.windows(2).map(|w| match *w {
-                [p, q] => p * u + q * c,
-                _ => p_zero(),
-            }).collect();
+            a = a
+                .windows(2)
+                .map(|w| match *w {
+                    [p, q] => p * u + q * c,
+                    _ => p_zero(),
+                })
+                .collect();
         }
-        out.push(a.first().copied().unwrap_or_else(p_zero).mul_f64(binomial(n, j)));
+        out.push(
+            a.first()
+                .copied()
+                .unwrap_or_else(p_zero)
+                .mul_f64(binomial(n, j)),
+        );
         diff = diff
             .windows(2)
             .map(|w| match *w {
@@ -181,12 +192,9 @@ fn pieces_sum(span: &[[Ivl; 3]], pieces: u32, low: f64) -> Option<(Ivl, f64)> {
         // the quotient's coefficients, read at their middles
         let mut q: Vec<f64> = Vec::new();
         for l in 0..=QUOTIENT_DEGREE {
-            let known = q
-                .iter()
-                .enumerate()
-                .fold(coef(&num, l), |acc, (j, &qj)| {
-                    acc - coef(&den, l - j).mul_f64(qj)
-                });
+            let known = q.iter().enumerate().fold(coef(&num, l), |acc, (j, &qj)| {
+                acc - coef(&den, l - j).mul_f64(qj)
+            });
             let next = (known / den0).mid();
             q.push(if next.is_finite() { next } else { 0.0 });
         }
@@ -244,7 +252,10 @@ mod tests {
         let m = (1.0 + 2.0 * w) / 3.0;
         let (a, apex, b) = ([5.0, 0.0], [5.0, 5.0], [0.0, 5.0]);
         let mid = |p: [f64; 2], q: [f64; 2]| {
-            [(p[0] + 2.0 * w * q[0]) / (1.0 + 2.0 * w), (p[1] + 2.0 * w * q[1]) / (1.0 + 2.0 * w)]
+            [
+                (p[0] + 2.0 * w * q[0]) / (1.0 + 2.0 * w),
+                (p[1] + 2.0 * w * q[1]) / (1.0 + 2.0 * w),
+            ]
         };
         let (p1, p2) = (mid(a, apex), mid(b, apex));
         let span = [
@@ -256,7 +267,10 @@ mod tests {
         let (value, bound) = green(&span).unwrap();
         let exact = 25.0 * std::f64::consts::PI / 4.0;
         // the controls themselves are rounded (w, the middles): a few ulps of the radius
-        assert!((value - exact).abs() <= bound + 1e-13, "{value} vs {exact} ± {bound}");
+        assert!(
+            (value - exact).abs() <= bound + 1e-13,
+            "{value} vs {exact} ± {bound}"
+        );
         assert!(bound <= 1e-12, "bound {bound}");
     }
 
@@ -279,7 +293,10 @@ mod tests {
         let r = 21f64.sqrt();
         let j = 2.0 / r * ((5.0 - r) / 2.0).ln();
         let exact = -900.0 * (8.0 / 21.0 + 2.0 / 7.0 * j);
-        assert!((value - exact).abs() <= bound + 1e-12, "{value} vs {exact} ± {bound}");
+        assert!(
+            (value - exact).abs() <= bound + 1e-12,
+            "{value} vs {exact} ± {bound}"
+        );
         assert!(bound <= 1e-10, "bound {bound}");
     }
 
@@ -303,7 +320,12 @@ mod tests {
     /// rounding of its controls' reach squared at the first level, not refined to the last.
     #[test]
     fn a_term_of_no_area_is_zero_at_once() {
-        let span = [[0.0, 0.0, 1.0], [10.0, 0.0, 2.0], [20.0, 0.0, 5.0], [30.0, 0.0, 1.0]];
+        let span = [
+            [0.0, 0.0, 1.0],
+            [10.0, 0.0, 2.0],
+            [20.0, 0.0, 5.0],
+            [30.0, 0.0, 1.0],
+        ];
         let (value, bound) = green(&span).unwrap();
         assert!(value.abs() <= bound && bound <= 1e-10, "{value} ± {bound}");
     }
@@ -311,7 +333,12 @@ mod tests {
     /// A weight that is not positive has no term.
     #[test]
     fn a_weight_that_is_not_positive_is_refused() {
-        let span = [[0.0, 0.0, 1.0], [1.0, 1.0, 0.0], [2.0, 0.0, 1.0], [3.0, 0.0, 1.0]];
+        let span = [
+            [0.0, 0.0, 1.0],
+            [1.0, 1.0, 0.0],
+            [2.0, 0.0, 1.0],
+            [3.0, 0.0, 1.0],
+        ];
         assert!(green(&span).is_none());
     }
 }

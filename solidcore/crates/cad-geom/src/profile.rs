@@ -518,7 +518,10 @@ impl Seg2Geom for Seg2 {
                     "rational Bezier degree",
                 )?;
                 coordinates(p.iter().flat_map(|q| [q.x, q.y]), max_abs)?;
-                controls(p.get(..=usize::from(n)).ok_or("rational Bezier degree")?, max_abs)?;
+                controls(
+                    p.get(..=usize::from(n)).ok_or("rational Bezier degree")?,
+                    max_abs,
+                )?;
                 require(
                     w.iter()
                         .take(usize::from(n) + 1)
@@ -567,11 +570,9 @@ impl Seg2Geom for Seg2 {
                     .collect();
                 casteljau(&diffs, t).0
             }
-            Seg2::Rational { n, ref p, ref w } => {
-                crate::rational_piece::derivatives(n, p, w, t, 1)
-                    .and_then(|d| d.first().copied())
-                    .unwrap_or(Vec2::ZERO)
-            }
+            Seg2::Rational { n, ref p, ref w } => crate::rational_piece::derivatives(n, p, w, t, 1)
+                .and_then(|d| d.first().copied())
+                .unwrap_or(Vec2::ZERO),
         }
     }
     fn derivatives(&self, t: f64, order: usize) -> Option<Vec<Vec2>> {
@@ -771,7 +772,9 @@ impl Seg2Geom for Seg2 {
             Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => {
                 integrate(self, |s, t| s.derivative(t).len())
             }
-            Seg2::Rational { .. } => integrate_adaptive(self, 1e-13 * reach(self), |s, t| s.derivative(t).len()),
+            Seg2::Rational { .. } => {
+                integrate_adaptive(self, 1e-13 * reach(self), |s, t| s.derivative(t).len())
+            }
         }
     }
     const MIN_SPLIT: f64 = 1e-9;
@@ -1016,7 +1019,9 @@ impl Seg2Geom for Seg2 {
             }
             Seg2::Rational { .. } => {
                 let r = reach(self);
-                integrate_adaptive(self, 1e-13 * r * r, |s, t| 0.5 * s.point_at(t).cross(s.derivative(t)))
+                integrate_adaptive(self, 1e-13 * r * r, |s, t| {
+                    0.5 * s.point_at(t).cross(s.derivative(t))
+                })
             }
         }
     }
@@ -1355,7 +1360,11 @@ fn integrate(seg: &Seg2, f: impl Fn(&Seg2, f64) -> f64) -> f64 {
 /// the scale of its length, and its square that of its area term.
 fn reach(seg: &Seg2) -> f64 {
     match *seg {
-        Seg2::Rational { n, ref p, .. } => p.iter().take(usize::from(n) + 1).map(|q| q.len()).fold(0.0, f64::max),
+        Seg2::Rational { n, ref p, .. } => p
+            .iter()
+            .take(usize::from(n) + 1)
+            .map(|q| q.len())
+            .fold(0.0, f64::max),
         _ => 0.0,
     }
 }
@@ -1365,8 +1374,14 @@ fn reach(seg: &Seg2) -> f64 {
 /// 2¹⁶ pieces in all, past which a piece keeps its halves' sum): a rational piece's weights can
 /// crowd its curve into a sliver of its parameter, which a fixed grid steps over (#34064).
 fn integrate_adaptive(seg: &Seg2, tol: f64, f: impl Fn(&Seg2, f64) -> f64) -> f64 {
-    let rule = |t0: f64, h: f64| GL5.iter().map(|(x, w)| w * h * f(seg, t0 + x * h)).sum::<f64>();
-    let mut stack: Vec<(f64, f64, f64, u8)> = (0..16).map(|k| (f64::from(k) / 16.0, 1.0 / 16.0, 0.0, 0)).collect();
+    let rule = |t0: f64, h: f64| {
+        GL5.iter()
+            .map(|(x, w)| w * h * f(seg, t0 + x * h))
+            .sum::<f64>()
+    };
+    let mut stack: Vec<(f64, f64, f64, u8)> = (0..16)
+        .map(|k| (f64::from(k) / 16.0, 1.0 / 16.0, 0.0, 0))
+        .collect();
     for item in &mut stack {
         item.2 = rule(item.0, item.1);
     }
@@ -1540,7 +1555,12 @@ pub(crate) mod tests {
     /// 1e-9 and 1e-8, where a fixed 16 × 5-point grid gave 36.6 and 26.1.
     pub(crate) fn crowded() -> Seg2 {
         let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
-        p[..4].copy_from_slice(&[Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(30.0, 30.0)]);
+        p[..4].copy_from_slice(&[
+            Vec2::new(0.0, 0.0),
+            Vec2::new(10.0, 0.0),
+            Vec2::new(20.0, 0.0),
+            Vec2::new(30.0, 30.0),
+        ]);
         w[..4].copy_from_slice(&[1.0, 0.002, 4e-6, 8e-9]);
         Seg2::Rational { n: 3, p, w }
     }
@@ -1558,7 +1578,11 @@ pub(crate) mod tests {
                 h / 6.0 * (g(a) + 4.0 * g(a + 0.5 * h) + g(a + h))
             })
             .sum();
-        assert!((s.length() - simpson).abs() < 1e-8, "{} {simpson}", s.length());
+        assert!(
+            (s.length() - simpson).abs() < 1e-8,
+            "{} {simpson}",
+            s.length()
+        );
     }
 
     fn square(x: f64, y: f64, size: f64) -> Loop2 {

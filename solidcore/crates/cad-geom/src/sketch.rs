@@ -377,7 +377,9 @@ fn rational_end(s: &Seg2, last: bool) -> Vec2 {
     match *s {
         Seg2::Rational { n, ref p, .. } => {
             let i = if last { usize::from(n) } else { 0 };
-            p.get(i).copied().unwrap_or_else(|| seg_point_at(s, if last { 1.0 } else { 0.0 }))
+            p.get(i)
+                .copied()
+                .unwrap_or_else(|| seg_point_at(s, if last { 1.0 } else { 0.0 }))
         }
         _ => seg_point_at(s, if last { 1.0 } else { 0.0 }),
     }
@@ -410,13 +412,12 @@ pub fn seg_hull(s: &Seg2) -> Option<(Vec2, Vec2)> {
         Seg2::Conic { a, apex, b, w } if w >= 0.0 && w.is_finite() => {
             [a, apex, b].into_iter().try_for_each(&mut add)?;
         }
-        Seg2::Conic { .. } => return None,
         Seg2::Bezier { p, .. } => p.into_iter().try_for_each(&mut add)?,
         // Positive weights: each point is a mix of the controls with weights >= 0 summing to 1.
         Seg2::Rational { p, w, .. } if w.iter().all(|k| *k >= 0.0 && k.is_finite()) => {
-            p.into_iter().try_for_each(&mut add)?
+            p.into_iter().try_for_each(&mut add)?;
         }
-        Seg2::Rational { .. } => return None,
+        Seg2::Conic { .. } | Seg2::Rational { .. } => return None,
     }
     Some((low, high))
 }
@@ -1023,14 +1024,21 @@ mod tests {
         assert!(seg_chords(&s, 0.01) > 4096.0);
         let pts = seg_polyline(&s, 0.01);
         let (first, last) = (pts.first().copied().unwrap(), pts.last().copied().unwrap());
-        assert!(first == Vec2::new(0.0, 0.0) && last.dist(Vec2::new(30.0, 30.0)) < 1e-12, "{first:?} {last:?}");
+        assert!(
+            first == Vec2::new(0.0, 0.0) && last.dist(Vec2::new(30.0, 30.0)) < 1e-12,
+            "{first:?} {last:?}"
+        );
         for pair in pts.windows(2) {
             let (a, b) = (pair[0], pair[1]);
             let chord = b - a;
             for k in 1..8 {
                 let u = (a.x + (b.x - a.x) * f64::from(k) / 8.0) / 30.0;
                 let q = Vec2::new(30.0 * u, 30.0 * u * u * u) - a;
-                let off = if chord.len() > 0.0 { chord.cross(q).abs() / chord.len() } else { q.len() };
+                let off = if chord.len() > 0.0 {
+                    chord.cross(q).abs() / chord.len()
+                } else {
+                    q.len()
+                };
                 assert!(off <= 0.01 + 1e-9, "{a:?} {b:?} {off}");
             }
         }

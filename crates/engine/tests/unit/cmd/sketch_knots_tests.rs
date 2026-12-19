@@ -304,7 +304,11 @@ fn a_weighted_cubic_extrudes_to_a_rational_face_with_its_weights() {
 fn a_closed_weighted_cubic_extrudes_to_its_closed_form_volume() {
     let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
-    run(&mut s, KNOTS_CMD, json!({"points": [[0, 0], [10, 10], [20, 10], [30, 0]], "degree": 3, "knots": [0, 0, 0, 0, 1, 1, 1, 1], "weights": [1, 2, 2, 1]}));
+    run(
+        &mut s,
+        KNOTS_CMD,
+        json!({"points": [[0, 0], [10, 10], [20, 10], [30, 0]], "degree": 3, "knots": [0, 0, 0, 0, 1, 1, 1, 1], "weights": [1, 2, 2, 1]}),
+    );
     run(&mut s, "sketch.line", json!({"points": [[30, 0], [0, 0]]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Rational"}));
@@ -349,7 +353,10 @@ fn trimming_a_weighted_cubic_keeps_its_rational_and_conic_spans() {
     let ci = spline_index(&before);
     let id = before.curves[ci].id.clone();
     let source = before.exact_pieces(ci);
-    assert!(matches!(source[..], [solidcraft_kernel::api::record::Seg2::Rational { .. }, solidcraft_kernel::api::record::Seg2::Conic { .. }]), "{source:?}");
+    assert!(
+        matches!(source[..], [solidcraft_kernel::api::record::Seg2::Rational { .. }, solidcraft_kernel::api::record::Seg2::Conic { .. }]),
+        "{source:?}"
+    );
     run(&mut s, "sketch.line", json!({"points": [[13, 0], [13, 5]]}));
     run(&mut s, "sketch.trim", json!({"curve": id, "at": [13.8, 1.56]}));
     let after = sketch(&s);

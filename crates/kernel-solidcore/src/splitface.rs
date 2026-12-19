@@ -46,7 +46,7 @@ fn space_seg(s: &PathSeg) -> SpaceSeg {
     match s {
         PathSeg::Line { a, b } => SpaceSeg::Line { a: *a, b: *b },
         PathSeg::Arc { a, center, axis, angle } => SpaceSeg::Arc { a: *a, center: *center, axis: *axis, angle: *angle },
-        PathSeg::Curve { plane, seg } => SpaceSeg::Curve { plane: *plane, seg: *seg },
+        PathSeg::Curve { plane, seg } => SpaceSeg::Curve { plane: *plane, seg: Box::new(*seg) },
         PathSeg::Bezier(b) => SpaceSeg::Bezier(b.ctrl().iter().map(|q| [q.x, q.y, q.z, q.w]).collect()),
     }
 }
@@ -59,7 +59,7 @@ fn path_segs(w: &SweptCurve) -> Result<Vec<PathSeg>> {
         .map(|s| match s {
             SpaceSeg::Line { a, b } => Some(PathSeg::Line { a: *a, b: *b }),
             SpaceSeg::Arc { a, center, axis, angle } => Some(PathSeg::Arc { a: *a, center: *center, axis: *axis, angle: *angle }),
-            SpaceSeg::Curve { plane, seg } => Some(PathSeg::Curve { plane: *plane, seg: *seg }),
+            SpaceSeg::Curve { plane, seg } => Some(PathSeg::Curve { plane: *plane, seg: **seg }),
             SpaceSeg::Bezier(ctrl) => {
                 let h: Vec<HPoint> = ctrl.iter().map(|q| HPoint { x: q[0], y: q[1], z: q[2], w: q[3] }).collect();
                 crate::point_path::SpaceBezier::new(&h).map(PathSeg::Bezier)

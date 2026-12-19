@@ -549,7 +549,6 @@ fn rational_controls(aff: Aff, n: u8, p: &[[f64; 2]; 10], w: &[f64; 10]) -> (Vec
         .unzip()
 }
 
-
 fn eval_conic(sa: f64, sapex: f64, sb: f64, w: f64, t: f64) -> f64 {
     let u = 1.0 - t;
     let d = u * u + 2.0 * w * u * t + t * t;

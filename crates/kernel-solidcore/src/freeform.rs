@@ -70,7 +70,10 @@ fn net(s: &Seg2) -> Result<(Vec<Vec2>, Vec<f64>, Vec<f64>)> {
         }
         Seg2::Rational { n, ref p, ref w } => {
             let n = usize::from(n);
-            let net = p.get(..=n).zip(w.get(..=n)).filter(|(_, w)| (1..=solidcore_record::MAX_BEZIER_DEGREE).contains(&n) && w.iter().all(|k| k.is_finite() && *k > 0.0));
+            let net = p
+                .get(..=n)
+                .zip(w.get(..=n))
+                .filter(|(_, w)| (1..=solidcore_record::MAX_BEZIER_DEGREE).contains(&n) && w.iter().all(|k| k.is_finite() && *k > 0.0));
             let (pts, w) = net.ok_or_else(|| KernelError::Invalid("a rational piece's degree or weights".into()))?;
             (pts.to_vec(), w.to_vec(), bezier_knots(n))
         }

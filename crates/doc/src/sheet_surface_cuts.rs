@@ -2852,7 +2852,7 @@ mod tests {
     use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
     use solidcraft_geom::prelude::*;
 
-    use super::{Left, curve_at, holds, left, loop_box_in, pick_largest, ray_crossings, rational, reaches, seg_box};
+    use super::{Left, curve_at, holds, left, loop_box_in, pick_largest, rational, ray_crossings, reaches, seg_box};
 
     /// #34064: the review's degree-9 piece, controls (i, i² mod 7) and weights 10⁶ then 10⁻⁶ for
     /// the rest, is read at t = 0.99 where its Bernstein sum Σ B_i w_i p_i / Σ B_i w_i puts it

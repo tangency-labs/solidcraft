@@ -395,11 +395,8 @@ fn square_to(s: &Seg2, way: Vec2) -> Vec<f64> {
         // The slope's numerator A'W - AW' of A / W, A = Σ w_i (p_i - p_0)·way B_i, W = Σ w_i B_i
         // (measured from p_0, which leaves the slope as it was).
         Seg2::Rational { n, p, w } => {
-            let k = usize::from(n) + 1;
-            let first = p.first().copied().unwrap_or(Vec2::ZERO);
-            let a: Vec<f64> = p.iter().zip(&w).take(k).map(|(q, wi)| wi * (*q - first).dot(way)).collect();
-            let (c, terms) = cad_geom::rational_piece::quotient_slope(&a, w.get(..k).unwrap_or(&w));
-            roots(&c, 4.0 * terms.max(size(p.get(..k).unwrap_or(&p))))
+            let (c, terms) = cad_geom::rational_piece::slope_along(n, &p, &w, way);
+            roots(&c, 4.0 * terms.max(size(p.get(..=usize::from(n)).unwrap_or(&p))))
         }
         Seg2::Conic { a, apex, b, w } => {
             // In powers of t, measured from `a` (which moves N by a constant times D, and leaves
