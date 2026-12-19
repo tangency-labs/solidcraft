@@ -44,10 +44,7 @@ pub fn panels(tab: &str) -> Vec<&'static str> {
 /// The groups that leave what is open (the sketch, the active component, the edit), pinned at
 /// the ribbon's right end when last: labelled Exit, their own buttons never shown pressed.
 pub(crate) fn exit_panel(tab: &str, panel: &str) -> bool {
-    matches!(
-        (tab, panel),
-        ("SKETCH", "FINISH SKETCH") | (crate::workspace::ASSEMBLE_MODE_TAB, "FINISH ASSEMBLE") | ("MODEL", "ACTIVE COMPONENT" | "FINISH EDITING")
-    )
+    matches!((tab, panel), ("MODEL", "ACTIVE COMPONENT" | "FINISH EDITING")) || crate::environment::is_finish_panel(tab, panel)
 }
 
 /// Whether a panel of `tab` is on the ribbon now: an exit group only while there is something
@@ -697,15 +694,16 @@ impl FileAction {
             Self::NewPart => crate::new_linked::new_part(app),
             Self::NewAssembly => crate::new_linked::new_assembly(app),
             Self::NewDrawingFile => crate::new_linked::new_drawing_file(app),
-            Self::Open => app.pick_open(|app, path| {
-                if let Some(path) = path {
-                    app.open_chosen_file(&path);
-                }
-            }),
+            Self::Open => app.pick_open_file(),
             Self::Save => save(app),
             Self::SaveAs => save_as(app),
             Self::SaveAll => save_all(app),
-            Self::Undo => drop(app.run("edit.undo", json!({}))),
+            // While a spline is being placed, Undo takes its last point back first, as Ctrl+Z does.
+            Self::Undo => {
+                if !crate::tools::undo_spline_point(app) {
+                    drop(app.run("edit.undo", json!({})));
+                }
+            }
             Self::Redo => drop(app.run("edit.redo", json!({}))),
             Self::SaveJson => save_as_with_extension(app, "json"),
             Self::Revert => crate::documents::revert(app),
@@ -834,17 +832,15 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
             row("pointcloud.insert", tr!(app, "file_menu.point_cloud"), &key("pointcloud.insert"), "import", shown),
         ],
     ));
+    let mut cad = vec![row("file.export_step", tr!(app, "file_menu.step"), &key("file.export_step"), "export", shown)];
+    // Keep STEP and its shortcut going straight to Save, even when the design has face groups.
+    if app.session.named_face_selections().next().is_some() {
+        cad.push(row("export_step_options", tr!(app, "file_menu.step_options"), "", "export", FileAction::Export("step").enabled(app)));
+    }
+    cad.push(row("export_iges", tr!(app, "file_menu.iges"), "", "export", shown));
+    cad.push(row("file.export_view_dxf", tr!(app, "file_menu.view_dxf"), &key("file.export_view_dxf"), "export", shown));
     let mut exports = vec![
-        sub(
-            "file.menu.cad_2d",
-            tr!(app, "file_menu.cad_2d"),
-            "export",
-            vec![
-                row("file.export_step", tr!(app, "file_menu.step"), &key("file.export_step"), "export", shown),
-                row("export_iges", tr!(app, "file_menu.iges"), "", "export", shown),
-                row("file.export_view_dxf", tr!(app, "file_menu.view_dxf"), &key("file.export_view_dxf"), "export", shown),
-            ],
-        ),
+        sub("file.menu.cad_2d", tr!(app, "file_menu.cad_2d"), "export", cad),
         sub(
             "file.menu.mesh",
             tr!(app, "file_menu.mesh"),
@@ -1023,6 +1019,15 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
             if let Some(show) = &app.services.browser_files {
                 show();
             }
+        }
+        "export_step_options" => {
+            if !FileAction::Export("step").enabled(app) {
+                return;
+            }
+            if app.dialog.is_some() {
+                crate::dialogs::cancel(app);
+            }
+            app.dialog = Some(crate::dialogs::Dialog::new(crate::dialogs::Kind::StepExport { named_selections: false }, Vec::new()));
         }
         "export_iges" => FileAction::Export("igs").run(app),
         "export_glb" => FileAction::Export("glb").run(app),
@@ -1289,10 +1294,28 @@ pub(crate) fn with_export_writer(app: &SolveApp, name: &str, params: &mut Value)
     }
 }
 
+fn export_filename(app: &SolveApp, ext: &str) -> String {
+    let body = crate::export_name::first_body(app);
+    format!("{}.{ext}", crate::export_name::offered(app, body.as_deref(), &app.session.doc.name))
+}
+
+/// Only SolidCraft's STEP writer supports named faces. Leave the user's usual writer
+/// and assembly structure alone when the box is clear.
+pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool) {
+    if !named_selections {
+        return export_as(app, "step", None);
+    }
+    let name = export_filename(app, "step");
+    app.pick_save(&name, &["step"], |app, path| {
+        if let Some(path) = path {
+            crate::file_load::export_command(app, &path, "file.export_step", json!({"named_selections": true}), true);
+        }
+    });
+}
+
 /// Export to a file with extension `ext`, in `format` when the extension alone doesn't name it.
 fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
-    let body = crate::export_name::first_body(app);
-    let name = format!("{}.{ext}", crate::export_name::offered(app, body.as_deref(), &app.session.doc.name));
+    let name = export_filename(app, ext);
     let format = format.map(str::to_string);
     // OpenUSD: the extension chosen picks binary (`.usd`, `.usdc`), text (`.usda`) or a package
     // (`.usdz`).
@@ -1306,6 +1329,8 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
         with_export_writer(app, format.as_deref().unwrap_or(&path), &mut params);
         // GLB only, and not read for the other formats.
         params["hierarchy"] = json!(app.preferences.glb_export_hierarchy);
+        // STEP only, and not read for the other formats (#31153).
+        params["instance_suffix"] = json!(app.preferences.step_export_instance_suffix);
         // Written on the file worker. A refused export says why on the status line (`run`
         // reports nothing by itself).
         crate::file_load::export(app, &path, params, true);
@@ -1454,7 +1479,7 @@ pub(crate) fn ribbon_label(app: &SolveApp, label: &str) -> String {
 /// WELDMENTS selects itself on a frame member but keeps the ordinary tab look, as MODEL has when
 /// selected.
 pub(crate) fn contextual_tab(app: &SolveApp, tab: &str) -> bool {
-    matches!(tab, "SKETCH" | crate::workspace::ASSEMBLE_MODE_TAB) || (tab == "SHEET METAL" && crate::workspace::sheet_body(app).is_some())
+    crate::environment::is_tab(tab) || (tab == "SHEET METAL" && crate::workspace::sheet_body(app).is_some())
 }
 
 /// The names a tab is also published under: the tabs it took over.
@@ -1524,8 +1549,7 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
                 .map(|(id, label, ready)| ribbon::TabButton { id, label, ready: ready.as_ref().map(|_| ()).map_err(String::as_str) })
                 .collect(),
             floating: Container::for_layout(app.ui.layout, Surface::Panel).floating(),
-            underline: matches!(app.ui.tab.as_str(), "SKETCH" | crate::workspace::ASSEMBLE_MODE_TAB | "SHEET METAL")
-                .then(|| panel_accent(&t, &app.ui.tab, "")),
+            underline: (crate::environment::is_tab(&app.ui.tab) || app.ui.tab == "SHEET METAL").then(|| panel_accent(&t, &app.ui.tab, "")),
             handles: TAB_HANDLES,
         };
         ribbon::tabs(ui, &row_data, row)
@@ -3510,6 +3534,9 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if crate::params_dialog::cancel_on_escape(app, ctx) {
         return;
     }
+    if crate::revision_dialog::cancel_on_escape(app, ctx) {
+        return;
+    }
     if crate::view_tiles::cancel_placement_on_escape(app, ctx) {
         app.esc_handled = true;
         app.last_escape = None;
@@ -3738,13 +3765,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 // Not with Alt: Ctrl+Alt+N, also AltGr+N on Windows (#23867), goes to the keymap.
                 Key::N if !mods.alt => crate::documents::new_design(app),
                 Key::Comma if !mods.alt => crate::prefs::open_at(app, 0),
-                Key::O if !mods.alt => {
-                    app.pick_open(|app, path| {
-                        if let Some(path) = path {
-                            app.open_chosen_file(&path);
-                        }
-                    });
-                }
+                Key::O if !mods.alt => app.pick_open_file(),
                 // Select All's key (Ctrl+A by default) works on the drawing's sheet, and Print's
                 // (Ctrl+P) prints the drawing once per press, after the sheet tools (#32638).
                 // Save and Save As keep their own arms below: a drawing's sheet tools take no S chord (#29427); the Home screen handles its own Ctrl+S (home.rs).
@@ -4364,6 +4385,57 @@ mod header_report_tests {
         crate::dialogs::cancel(&mut h.app);
     }
 
+    #[test]
+    fn step_export_offers_saved_face_names_only_when_available() {
+        fn options_enabled(rows: &[crate::ui_kit::Item]) -> Option<bool> {
+            rows.iter().find_map(|row| if row.id == "export_step_options" { Some(row.enabled) } else { options_enabled(&row.children) })
+        }
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":14,"width":14,"height":8,"body_name":"Air"})).unwrap();
+        h.app.session.doc_mut().name = "Airbox".into();
+        h.app.run("named_selection.save", json!({"name":"parts","items":[{"type":"body","name":"Air"}]})).unwrap();
+        assert_eq!(options_enabled(&file_rows(&h.app)), None);
+        let faces: Vec<_> = (0..6).map(|index| json!({"type":"face","body":"Air","index":index})).collect();
+        h.app.run("named_selection.save", json!({"name":"outer","items":faces})).unwrap();
+        h.app.disk_prompt = true;
+        assert_eq!(options_enabled(&file_rows(&h.app)), Some(false));
+        run_file_row(&mut h.app, "export_step_options");
+        assert!(h.app.dialog.is_none());
+        h.app.disk_prompt = false;
+        assert_eq!(options_enabled(&file_rows(&h.app)), Some(true));
+        let path = h.dir.join("Airbox.step");
+        run_file_row(&mut h.app, "file.export_step");
+        h.frames(3);
+        h.settle();
+        assert!(h.app.dialog.is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap().matches("ADVANCED_FACE('',").count(), 6);
+
+        for (width, height, lang, checked) in [(1280, 720, "en", true), (640, 480, "de", false)] {
+            h.app.preferences.language = lang.into();
+            h.call("ui.resize", json!({"width":width,"height":height}));
+            run_file_row(&mut h.app, "export_step_options");
+            h.frames(3);
+            assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::StepExport { named_selections: false })));
+            assert!(crate::scenario::handle_at("dialog:step:named_selections").is_some());
+            if checked {
+                h.step(&json!({"click":{"handle":"dialog:step:named_selections"}})).unwrap();
+                // A save prompt can also appear after opening options. The export can be retried.
+                h.app.disk_prompt = true;
+                let dialog = h.app.dialog.take().unwrap();
+                assert!(crate::dialogs::run_dialog(&mut h.app, &dialog).is_err());
+                h.app.dialog = Some(dialog);
+                h.app.disk_prompt = false;
+            }
+            h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+            h.frames(3);
+            h.settle();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(text.matches("ADVANCED_FACE('outer',").count(), if checked { 6 } else { 0 });
+            assert_eq!(text.matches("ADVANCED_FACE('',").count(), if checked { 0 } else { 6 });
+        }
+    }
+
     /// File › Export MJCF… offers the usual `.xml` name and writes MuJoCo's format there, which a
     /// `.xml` path alone would not pick (#20786).
     #[test]
@@ -4383,6 +4455,138 @@ mod header_report_tests {
         assert_eq!(offered.borrow().last().cloned(), Some(("Bracket.xml".to_string(), vec!["xml".to_string()])));
         let xml = std::fs::read_to_string(h.dir.join("Bracket.xml")).unwrap();
         assert!(xml.contains("<mujoco"), "an MJCF model is written: {xml}");
+    }
+
+    /// The plane is the XY (Top) plane: origin at zero, sketch x = +X, sketch y = +Y. Read field by
+    /// field, so the app's tests name no kernel type (kernel-layer.md §3).
+    #[cfg(not(target_arch = "wasm32"))]
+    macro_rules! on_top_plane {
+        ($plane:expr) => {{
+            let p = $plane;
+            (p.origin.x, p.origin.y, p.origin.z, p.x.x, p.x.y, p.x.z, p.y.x, p.y.y, p.y.z) == (0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+        }};
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn file_menu_opens_svg_with_placement_in_a_new_unsaved_design() {
+        use crate::dialogs::Kind;
+        use crate::dialogs_insert_drawing::Align;
+        use crate::scenario::{Harness, handle_at};
+
+        let mut h = Harness::new();
+        let name = "plate.SvG";
+        let path = h.dir.join(name);
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 144 72"><rect width="144" height="72"/></svg>"#;
+        std::fs::write(&path, svg).unwrap();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane": "YZ"})).unwrap();
+        h.settle();
+        let original = h.app.session.doc.to_json();
+        let original_id = h.app.session.document_id.clone();
+        let sketch = h.app.session.active_sketch;
+        let pick = |h: &mut Harness, shortcut: bool| {
+            h.step(&json!({"choose_file": name})).unwrap();
+            if shortcut {
+                h.step(&json!({"key": "O", "cmd": true})).unwrap();
+            } else {
+                h.step(&json!({"click": {"handle": "appbar:file"}})).unwrap();
+                h.step(&json!({"widget": "Open…"})).unwrap();
+            }
+            h.step(&json!({"until": {"count": {"name": "sketch_preview_curves", "value": 4}}})).unwrap();
+        };
+
+        pick(&mut h, false);
+        let Some(Kind::InsertDrawing(p)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the SVG placement dialog is open") };
+        assert_eq!(p.align, Align::Origin, "the default Open placement keeps file coordinates");
+        for control in ["dialog:insert:dpi", "dialog:insert:simplify", "dialog:insert:scale"] {
+            assert!(handle_at(control).is_some(), "the dialog shows {control}");
+        }
+        assert!(handle_at("dialog:insert:group").is_none(), "Open keeps the placement controls that create a new design");
+        assert!(on_top_plane!(h.app.preview.sketches[0].sketch.plane), "the preview sketch is on the XY plane");
+        assert_eq!(h.app.session.doc.to_json(), original);
+        assert_eq!(h.app.docs.count(), 1);
+        h.step(&json!({"key": "Escape"})).unwrap();
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.session.doc.to_json(), original);
+        assert_eq!(h.app.session.active_sketch, sketch);
+        assert_eq!(h.app.docs.count(), 1);
+
+        pick(&mut h, false);
+        std::fs::remove_file(&path).unwrap();
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "the failed open is reported");
+        assert_eq!(h.app.session.doc.to_json(), original);
+        assert_eq!(h.app.docs.count(), 1);
+
+        std::fs::write(&path, svg).unwrap();
+        pick(&mut h, true);
+        let Kind::InsertDrawing(p) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("the SVG placement dialog is open") };
+        assert!(p.opens_design());
+        (p.align, p.x, p.y, p.scale, p.angle, p.dpi) = (Align::Middle, 12.0, -8.0, 2.0, 90.0, 72.0);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+
+        assert_eq!(h.app.docs.count(), 2);
+        assert_ne!(h.app.session.document_id, original_id);
+        assert_eq!(h.app.session.doc.name, "plate");
+        assert!(h.app.session.path.is_none() && h.app.session.is_dirty());
+        let state = h.app.session.world_state().unwrap();
+        let imported = &state.sketches[0];
+        assert!(on_top_plane!(imported.plane), "the imported sketch is on the XY plane");
+        assert_eq!(imported.sketch.curves.len(), 4);
+        let near = |actual: f64, expected: f64| (actual - expected).abs() < 1e-6;
+        let limits = imported.sketch.points.iter().fold([f64::MAX, f64::MIN, f64::MAX, f64::MIN], |[lx, hx, ly, hy], p| {
+            [lx.min(p.pos.x), hx.max(p.pos.x), ly.min(p.pos.y), hy.max(p.pos.y)]
+        });
+        assert!(limits.into_iter().zip([-13.4, 37.4, -58.8, 42.8]).all(|(a, b)| near(a, b)), "{limits:?}");
+        crate::documents::switch(&mut h.app, 0);
+        assert_eq!(h.app.session.document_id, original_id);
+        assert_eq!(h.app.session.doc.to_json(), original);
+        assert_eq!(h.app.session.active_sketch, sketch);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn svg_open_respects_ask_import_options_preference() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        assert!(h.app.preferences.ask_import_options);
+        h.call("ui.prefs", json!({"open": "General"}));
+        crate::prefs::reveal_preference(&mut h, "prefs:ask_import_options");
+        h.step(&json!({"click": {"handle": "prefs:ask_import_options"}})).unwrap();
+        let reply = h.call("ui.prefs", json!({"button": "ok"}));
+        assert_eq!(reply["result"]["ask_import_options"], false, "{reply}");
+        let mut restored = SolveApp::new(Default::default(), Default::default());
+        restored.load_prefs(&h.app.prefs());
+        assert!(!restored.preferences.ask_import_options);
+
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><rect width="20" height="10"/></svg>"#;
+        for (name, shortcut) in [("menu", false), ("shortcut", true)] {
+            let file = format!("{name}.svg");
+            std::fs::write(h.dir.join(&file), svg).unwrap();
+            h.step(&json!({"choose_file": file})).unwrap();
+            if shortcut {
+                h.step(&json!({"key": "O", "cmd": true})).unwrap();
+            } else {
+                h.step(&json!({"click": {"handle": "appbar:file"}})).unwrap();
+                h.step(&json!({"widget": "Open…"})).unwrap();
+            }
+            h.settle();
+            assert!(h.app.dialog.is_none(), "{name} opens directly");
+            assert_eq!(h.app.session.doc.name, name);
+            assert!(h.app.session.path.is_none() && h.app.session.is_dirty());
+            assert_eq!(h.app.session.world_state().unwrap().sketches[0].sketch.curves.len(), 4);
+        }
+
+        h.step(&json!({"choose_file": "menu.svg"})).unwrap();
+        h.app.start("sketch.insert_svg");
+        h.step(&json!({"until": {"dialog": "InsertDrawing"}})).unwrap();
+        let Some(crate::dialogs::Kind::InsertDrawing(p)) = h.app.dialog.as_ref().map(|d| &d.kind) else {
+            panic!("Insert SVG opens the placement dialog")
+        };
+        assert!(!p.opens_design());
     }
 
     /// File › Export › IGES… offers an `.igs` name and writes an IGES file there; Export STEP
@@ -8548,7 +8752,8 @@ mod ribbon_label_tests {
                 for hovered in [false, true] {
                     let active = ribbon::tab_style(&t, crate::workspace::tab_accent(&t, tab), true, true, hovered);
                     let inactive = ribbon::tab_style(&t, crate::workspace::tab_accent(&t, tab), true, false, hovered);
-                    assert_eq!(active, ribbon::TabStyle { fill: accent.color, ink: accent.on_fill(&t), outline: Color32::TRANSPARENT });
+                    let (fill, ink) = accent.pill(&t);
+                    assert_eq!(active, ribbon::TabStyle { fill, ink, outline: Color32::TRANSPARENT });
                     assert_eq!(
                         inactive,
                         ribbon::TabStyle {

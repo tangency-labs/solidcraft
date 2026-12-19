@@ -36,16 +36,9 @@ pub fn tab_name(tab: &str) -> String {
 
 pub const TABS: &[&str] = &["MODEL", "SURFACE", "ASSEMBLE", "INSERT", "INSPECT", "ANNOTATE", "MANAGE", "VIEW"];
 
-/// The contextual tab Assemble mode opens while it runs, as a sketch opens SKETCH.
+/// The contextual tab Assemble mode opens while it runs, as a sketch opens SKETCH
+/// ([`crate::environment::Assemble`]).
 pub const ASSEMBLE_MODE_TAB: &str = "ASSEMBLE MODE";
-
-/// The ribbon context Assemble mode holds while its tab is up ([`sync_context`]).
-const ASSEMBLE_CONTEXT: &str = "assemble";
-
-/// Whether Assemble mode is open in the design shown, so its tab is up.
-pub(crate) fn assemble_mode_tab(app: &crate::SolveApp) -> bool {
-    app.session.assembling() && focused_sketch(app).is_none()
-}
 
 pub const DRAWING_TABS: &[&str] = &["DRAWING LAYOUT", "DRAWING ANNOTATE", "DRAWING PARTS", "DRAWING REVIEW"];
 
@@ -648,7 +641,15 @@ pub fn groups(tab: &str, panel: &str) -> &'static [CommandGroup] {
             },
             CommandGroup {
                 label: "Bodies",
-                ids: &["solid.shell", "solid.combine", "solid.finger_joint", "solid.split_body", "solid.scale", "solid.remove"],
+                ids: &[
+                    "solid.shell",
+                    "solid.combine",
+                    "solid.finger_joint",
+                    "solid.split_body",
+                    "solid.parting_draft",
+                    "solid.scale",
+                    "solid.remove",
+                ],
             },
             CommandGroup { label: "Specialise", ids: &["sheet.convert", "solid.dogbone", "solid.tab_slot"] },
         ],
@@ -911,6 +912,17 @@ pub const SECTIONS: &[Section] = &[
     // opening the four choices, its icon the one chosen.
     Section { tab: ASSEMBLE_MODE_TAB, panel: "DRAG", promoted: 1, ids: &["assembly.drag_scope"] },
     Section { tab: ASSEMBLE_MODE_TAB, panel: "FINISH ASSEMBLE", promoted: 2, ids: &["assemble.finish", "assemble.cancel"] },
+    // The tab a Form opens while it is edited (`environment::Form`): the cage tools, and Finish
+    // and Cancel pinned at the right as on SKETCH. The buttons start the Form panel's own tools
+    // (`forms_prototype::start_from_header`).
+    Section {
+        tab: crate::environment::FORM_TAB,
+        panel: "EDIT",
+        promoted: 4,
+        ids: &["form.prototype.insert_edge", "form.prototype.insert_points", "form.prototype.weld", "form.prototype.unweld"],
+    },
+    Section { tab: crate::environment::FORM_TAB, panel: "SYMMETRY", promoted: 1, ids: &["form.prototype.make_symmetric"] },
+    Section { tab: crate::environment::FORM_TAB, panel: "FINISH FORM", promoted: 2, ids: &["form.prototype.commit", "form.prototype.close"] },
     Section {
         tab: "INSERT",
         panel: "FILES",
@@ -1254,6 +1266,9 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("drawing.view.section.planned", "Section View"),
     ("document.units", "Units"),
     ("explode.create", "Explode"),
+    ("form.prototype.insert_edge", "Insert Edge"),
+    ("form.prototype.insert_points", "Insert Point"),
+    ("form.prototype.make_symmetric", "Symmetric"),
     ("frame.rotate_member", "Rotate"),
     ("frame.trim", "Trim"),
     ("generator.insert", "Ordering Code"),
@@ -1576,16 +1591,9 @@ pub fn visible_tabs(app: &crate::SolveApp) -> Vec<&'static str> {
         return ordered_tabs(app, &app.toolbar_custom.tab_order);
     }
     let mut tabs: Vec<_> = TABS.iter().copied().filter(|tab| tab_turned_on(app, tab)).collect();
-    if app.preferences.sketch_tab_always {
-        // Right after MODEL, whether a sketch is open or not (#7904).
-        let at = tabs.iter().position(|t| *t == "MODEL").map_or(0, |i| i + 1);
-        tabs.insert(at, "SKETCH");
-    } else if focused_sketch(app).is_some() {
-        tabs.push("SKETCH");
-    }
-    if assemble_mode_tab(app) {
-        tabs.push(ASSEMBLE_MODE_TAB);
-    }
+    // SKETCH kept shown goes right after MODEL, whether a sketch is open or not (#7904); an
+    // open environment's tab goes at the end.
+    crate::environment::push_tabs(app, &mut tabs);
     tabs.extend(SPECIALTY_TABS.iter().map(|o| o.tab).filter(|tab| tab_turned_on(app, tab)));
     tabs
 }
@@ -1599,15 +1607,7 @@ fn ordered_tabs(app: &crate::SolveApp, order: &[String]) -> Vec<&'static str> {
     let mut tabs: Vec<&'static str> = choosable_tabs().filter(|tab| tab_turned_on(app, tab)).collect();
     // A stable sort: tabs the order leaves out keep their usual order after the listed ones.
     tabs.sort_by_key(|tab| rank(tab));
-    if app.preferences.sketch_tab_always {
-        let at = tabs.iter().position(|t| *t == "MODEL").map_or(0, |i| i + 1);
-        tabs.insert(at, "SKETCH");
-    } else if focused_sketch(app).is_some() {
-        tabs.push("SKETCH");
-    }
-    if assemble_mode_tab(app) {
-        tabs.push(ASSEMBLE_MODE_TAB);
-    }
+    crate::environment::push_tabs(app, &mut tabs);
     tabs
 }
 
@@ -1660,18 +1660,17 @@ pub fn sync_context(app: &mut crate::SolveApp) {
     if crate::render_workspace::active(app) || crate::drawing_workspace::active(app) {
         return;
     }
-    let context = focused_sketch(app)
-        .map(|id| format!("sketch:{id}"))
-        .or_else(|| assemble_mode_tab(app).then(|| ASSEMBLE_CONTEXT.to_string()))
+    let context = crate::environment::open(app)
+        .and_then(|env| env.context(app))
         .or_else(|| sheet_body(app).map(|body| format!("sheet:{body}")))
         .or_else(|| frame_body(app).map(|body| format!("frame:{body}")));
     if app.ui.ribbon_context != context {
-        // A sketch and Assemble mode each open their own tab, and leaving goes back to the tab
-        // the mode was started from (#3250). One mode follows another without changing it.
-        let mode = |c: Option<&str>| c.is_some_and(|c| c.starts_with("sketch:") || c == ASSEMBLE_CONTEXT);
+        // Each contextual environment (a sketch, Assemble mode) opens its own tab, and leaving
+        // goes back to the tab it was started from (#3250). One follows another without changing it.
+        let mode = |c: Option<&str>| c.and_then(crate::environment::of_context).is_some();
         let was_mode = mode(app.ui.ribbon_context.as_deref());
         let back = if mode(context.as_deref()) {
-            if !was_mode && !matches!(app.ui.tab.as_str(), "SKETCH" | ASSEMBLE_MODE_TAB) {
+            if !was_mode && !crate::environment::is_tab(&app.ui.tab) {
                 app.ui.mode_return_tab = Some(app.ui.tab.clone());
             }
             None
@@ -1680,13 +1679,9 @@ pub fn sync_context(app: &mut crate::SolveApp) {
         } else {
             None
         };
-        app.ui.tab = if focused_sketch(app).is_some() {
-            // The 3D Brush's own ink sketch keeps the Annotate tab it is on (owner 2026-12-07: the
-            // brush moves out of sketch); its panel has Done, and Esc finishes it.
-            if brush_on_annotate(app) { "ANNOTATE" } else { "SKETCH" }
-        } else if context.as_deref() == Some(ASSEMBLE_CONTEXT) {
-            ASSEMBLE_MODE_TAB
-        } else if let Some(back) = back.as_deref().filter(|t| !matches!(*t, "SKETCH" | ASSEMBLE_MODE_TAB) && visible_tabs(app).contains(t)) {
+        app.ui.tab = if let Some(env) = context.as_deref().and_then(crate::environment::of_context) {
+            env.entry_tab(app)
+        } else if let Some(back) = back.as_deref().filter(|t| !crate::environment::is_tab(t) && visible_tabs(app).contains(t)) {
             // Finishing a sketch goes back to the tab it came from (#3250).
             visible_tabs(app).into_iter().find(|t| t == &back).unwrap_or_else(|| home_tab(app))
         } else if context.as_deref().is_some_and(|c| c.starts_with("frame:")) {
@@ -1705,7 +1700,7 @@ pub fn sync_context(app: &mut crate::SolveApp) {
 }
 
 /// The 3D Brush draws in the ink sketch it started, from the Annotate tab.
-fn brush_on_annotate(app: &crate::SolveApp) -> bool {
+pub(crate) fn brush_on_annotate(app: &crate::SolveApp) -> bool {
     focused_sketch(app).is_some_and(|sketch| app.ink_sketches.get(&app.session.uid) == Some(&sketch)) && visible_tabs(app).contains(&"ANNOTATE")
 }
 
@@ -2421,7 +2416,9 @@ mod tests {
         assert_eq!(panels("DRAWING REVIEW"), ["CHANGES", "REVISION", "OUTPUT"]);
         let (tables, _) = layout("DRAWING PARTS", "TABLES", &specs).unwrap();
         assert_eq!(tables.iter().map(|command| command.id).collect::<Vec<_>>(), ["drawing.revision_table", "drawing.table.edit.planned"]);
-        assert!(tables.iter().all(|command| command.planned.is_some() && !command.info(&h.app.session).enabled));
+        // Revision Table works; Edit Table is still to come.
+        assert!(tables.iter().skip(1).all(|command| command.planned.is_some() && !command.info(&h.app.session).enabled));
+        assert!(tables.first().is_some_and(|command| command.planned.is_none()));
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
         h.app.run("sketch.finish", json!({})).unwrap();
@@ -2591,6 +2588,7 @@ mod tests {
                 "solid.combine",
                 "solid.finger_joint",
                 "solid.split_body",
+                "solid.parting_draft",
                 "solid.scale",
                 "solid.remove",
                 "sheet.convert",
