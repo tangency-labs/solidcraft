@@ -3044,11 +3044,14 @@ pub(crate) fn relay_path_texts(sk: &mut Sketch) -> Vec<String> {
                 warn.push(format!("{}: kept saved outlines: {}", source.describe(), note.reason()));
             }
             // (A missing font was told when the links were set, before the solve.)
-            Ok((geom, _)) => {
-                if let Err(e) = sk.update_link(&id, &geom) {
-                    warn.push(format!("{}: {e}", source.describe()));
+            Ok((geom, _)) => match sk.update_link(&id, &geom) {
+                Ok(_) => {
+                    if sk.is_closed_group_text_link(&id) {
+                        sk.recapture_group_text(&id);
+                    }
                 }
-            }
+                Err(e) => warn.push(format!("{}: {e}", source.describe())),
+            },
             Err(e) => warn.push(format!("{}: {e}", source.describe())),
         }
     }
@@ -3694,6 +3697,9 @@ pub(crate) fn refresh_sketch_links_with(
                 }
                 match updated {
                     Ok(update) => {
+                        if l.kind == LinkKind::Text && sk.is_closed_group_text_link(&l.id) {
+                            sk.recapture_group_text(&l.id);
+                        }
                         if let Some(m) = &motion {
                             for i in sk.link_points(&l.id) {
                                 if let Some(p) = sk.points.get_mut(i) {

@@ -6137,13 +6137,20 @@ fn with_groups(sk: &Sketch, cs: &mut Vec<usize>, ps: &[usize], axes: bool) -> Ve
     groups
 }
 
-/// The closed groups all of whose members are among the curves `cs`, with their axes taken out
-/// of `cs`: their copies get axes of their own.
-fn whole_groups(sk: &Sketch, cs: &mut Vec<usize>) -> Vec<String> {
+/// The closed groups all of whose members are among the curves `cs` or the text links `links`,
+/// with their axes taken out of `cs`: their copies get axes of their own.
+fn whole_groups(sk: &Sketch, cs: &mut Vec<usize>, links: &[String]) -> Vec<String> {
     let whole: Vec<String> = sk
         .groups
         .iter()
-        .filter(|b| !b.is_open() && b.curves.iter().all(|c| sk.curve_index(c).is_some_and(|i| cs.contains(&i))))
+        .filter(|b| {
+            !b.is_open()
+                && !b.curves.is_empty()
+                && b.curves.iter().all(|c| {
+                    sk.curve_index(c)
+                        .is_some_and(|i| cs.contains(&i) || sk.curves.get(i).and_then(|cu| cu.link.as_ref()).is_some_and(|l| links.contains(l)))
+                })
+        })
         .map(|b| b.id.clone())
         .collect();
     let axes: Vec<usize> = sk.groups.iter().filter(|b| whole.contains(&b.id)).filter_map(|b| sk.curve_index(&b.axis)).collect();
@@ -6151,21 +6158,43 @@ fn whole_groups(sk: &Sketch, cs: &mut Vec<usize>) -> Vec<String> {
     whole
 }
 
-/// After a copy of the curves `originals` as `copies` (the same order), each of the groups
-/// `groups` whose members were all copied gets a new group of its copies, with its scale and name.
-fn copy_groups(sk: &mut Sketch, groups: &[String], originals: &[usize], copies: &[usize]) -> Result<()> {
+/// After a copy of the curves `originals` as `copies` (the same order) and `copied_texts`
+/// (each original text link id with its copied curve indices), each of the groups `groups` whose
+/// members were all copied gets a new group of its copies, with its scale and name.
+fn copy_groups(sk: &mut Sketch, groups: &[String], originals: &[usize], copies: &[usize], copied_texts: &[(String, Vec<usize>)]) -> Result<()> {
     for id in groups {
         let Some(b) = sk.groups.iter().find(|b| b.id == *id).cloned() else { continue };
-        let copied: Option<Vec<String>> = b
-            .curves
-            .iter()
-            .map(|c| {
-                let i = sk.curve_index(c)?;
-                let k = originals.iter().position(|o| *o == i)?;
-                copies.get(k).and_then(|n| sk.curves.get(*n)).map(|n| n.id.clone())
-            })
-            .collect();
-        if let Some(ids) = copied {
+        let mut ids: Vec<String> = Vec::new();
+        let mut seen_texts: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut complete = true;
+        for c in &b.curves {
+            let Some(i) = sk.curve_index(c) else {
+                complete = false;
+                break;
+            };
+            if let Some(link) = sk.curves.get(i).and_then(|cu| cu.link.as_deref()).filter(|_| sk.is_text_curve(i)) {
+                if seen_texts.insert(link) {
+                    if let Some((_, text_copies)) = copied_texts.iter().find(|(old, _)| old == link) {
+                        for &n in text_copies {
+                            if let Some(cu) = sk.curves.get(n) {
+                                ids.push(cu.id.clone());
+                            }
+                        }
+                    } else {
+                        complete = false;
+                        break;
+                    }
+                }
+            } else if let Some(k) = originals.iter().position(|o| *o == i)
+                && let Some(cu) = copies.get(k).and_then(|n| sk.curves.get(*n))
+            {
+                ids.push(cu.id.clone());
+            } else {
+                complete = false;
+                break;
+            }
+        }
+        if complete && !ids.is_empty() {
             sk.make_group(&ids, b.scale, None, b.name.clone())?;
         }
     }
@@ -6435,14 +6464,17 @@ fn transform_in_place(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Ve
     // its source: it cannot move by itself. The refusal names the point and says which of the
     // two it is, so the user knows what to move instead (#16164). One the transform takes onto
     // itself, as a turn or scale about the origin takes the origin, is left where it is (#24823).
-    let held = |x: &solidcraft_sketch::SPoint| x.fixed || x.link.is_some();
+    let held = |q: usize, x: &solidcraft_sketch::SPoint| match x.link.as_deref() {
+        Some(_) => !sk.is_closed_group_text_point(q),
+        None => x.fixed,
+    };
     if let Some((id, reason)) = pts.iter().find_map(|q| {
         let x = sk.points.get(*q)?;
-        (held(x) && (f(x.pos) - x.pos).len() > TOL).then(|| (x.id.as_str(), if x.link.is_some() { "projected" } else { "fixed" }))
+        (held(*q, x) && (f(x.pos) - x.pos).len() > TOL).then(|| (x.id.as_str(), if x.link.is_some() { "projected" } else { "fixed" }))
     }) {
         return Err(bad(cmd, format!("point `{id}` is {reason} and cannot move")));
     }
-    pts.retain(|q| sk.points.get(*q).is_some_and(|x| !held(x)));
+    pts.retain(|q| sk.points.get(*q).is_some_and(|x| !held(*q, x)));
     // A point the origin holds goes where the move takes it: the coincidence that held it
     // there is dropped (#5034).
     let moved: Vec<usize> = pts
@@ -6713,7 +6745,8 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
         let f = move |q: Vec2| rot(q) + t;
         let mut links = Vec::new();
         for entity in &planar {
-            if let Some(link) = super::sketch_create::text_link(sk, entity)
+            if (copy || sk.closed_group_with(entity).is_none())
+                && let Some(link) = super::sketch_create::text_link(sk, entity)
                 && !links.iter().any(|old| old == link)
             {
                 links.push(link.to_owned());
@@ -6721,22 +6754,39 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
         }
         cs.retain(|&i| !sk.curves.get(i).and_then(|c| c.link.as_ref()).is_some_and(|link| links.contains(link)));
         ps.retain(|&i| !sk.points.get(i).and_then(|p| p.link.as_ref()).is_some_and(|link| links.contains(link)));
-        let mut text_curves = Vec::new();
-        for link in links {
-            text_curves.extend(super::sketch_create::move_text(sk, &link, t, ang, c, copy)?);
-        }
         // The points picked on their own (not as part of a picked curve): off the plane they
         // move too, each by itself.
         let own: Vec<usize> = ps.iter().copied().filter(|q| !cs.iter().any(|c| sk.curves.get(*c).is_some_and(|c| c.kind.uses(*q)))).collect();
         let point_ids = |sk: &Sketch, qs: &[usize]| qs.iter().filter_map(|q| sk.points.get(*q).map(|x| x.id.clone())).collect::<Vec<_>>();
         // A pick of a group member moves the whole group once. A copy of a whole group is a new
         // group of its own, with an axis of its own; a copy of part of one is plain geometry.
-        let groups = if copy { whole_groups(sk, &mut cs) } else { with_groups(sk, &mut cs, &ps, true) };
+        let groups = if copy { whole_groups(sk, &mut cs, &links) } else { with_groups(sk, &mut cs, &ps, true) };
         if copy {
             let mut seen = std::collections::BTreeSet::new();
             let originals: Vec<usize> = cs.iter().copied().filter(|c| seen.insert(*c)).collect();
             let (mut m, map) = copy_through(sk, &cs, &ps, &f, false, &|_| false, 1.0)?;
-            copy_groups(sk, &groups, &originals, &m)?;
+            let mut text_curves: Vec<usize> = Vec::new();
+            let mut copied_texts: Vec<(String, Vec<usize>)> = Vec::new();
+            for link in links {
+                let copied_path = sk
+                    .link(&link)
+                    .and_then(|l| match &l.source {
+                        solidcraft_sketch::LinkSource::Text { style, .. } => style.path.as_deref(),
+                        _ => None,
+                    })
+                    .and_then(|pid| sk.curve_index(pid))
+                    .and_then(|pi| originals.iter().position(|&o| o == pi))
+                    .and_then(|k| m.get(k))
+                    .and_then(|&ci| sk.curves.get(ci))
+                    .map(|cu| cu.id.clone());
+                let new_cs = match copied_path {
+                    Some(path) => super::sketch_create::copy_text_on_path(sk, cmd, &link, path, &f, ang)?,
+                    None => super::sketch_create::move_text(sk, &link, t, ang, c, true)?,
+                };
+                text_curves.extend(new_cs.iter().copied());
+                copied_texts.push((link, new_cs));
+            }
+            copy_groups(sk, &groups, &originals, &m, &copied_texts)?;
             m.extend(text_curves);
             let copies: Vec<usize> = own.iter().filter_map(|q| map.iter().find(|(old, _)| old == q).map(|(_, new)| *new)).collect();
             let ids = ids_of(sk, &m);
@@ -6762,6 +6812,10 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
             }
             return Ok((ids, point_ids(sk, &copies), drawn_ids));
         }
+        let mut text_curves = Vec::new();
+        for link in links {
+            text_curves.extend(super::sketch_create::move_text(sk, &link, t, ang, c, false)?);
+        }
         with_ellipse_axes(sk, &mut cs);
         let mut groups = groups;
         groups.extend(with_groups(sk, &mut cs, &ps, true));
@@ -6769,6 +6823,7 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
         ps.extend(riding);
         let held = holding(sk, &involved_points(sk, &cs, &ps), false);
         transform_in_place(sk, &cs, &ps, &f, 1.0, cmd)?;
+        sk.sync_group_texts();
         // Broken external holds must not make the rectangle's replacement relations look redundant.
         released = release_broken(sk, &held);
         if rotate_constraints {
@@ -6840,9 +6895,11 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         };
         // A text's outline points follow its source: the text turns, scales and moves as a
         // unit, as Move turns it, instead of its points being refused as projected (#17315).
+        // A text inside a closed group moves, turns and scales with its group instead.
         let mut links = Vec::new();
         for entity in string_list(cmd, p, "entities")? {
-            if let Some(link) = super::sketch_create::text_link(sk, &entity)
+            if sk.closed_group_with(&entity).is_none()
+                && let Some(link) = super::sketch_create::text_link(sk, &entity)
                 && !links.iter().any(|old| old == link)
             {
                 links.push(link.to_owned());
@@ -6875,6 +6932,7 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         transform_in_place(sk, &cs, &ps, &f, k, cmd)?;
         place_stretched_ellipses(sk, axes);
         sk.scale_group_lengths(&groups, k)?;
+        sk.sync_group_texts();
         let moved = involved_points(sk, &cs, &ps);
         let before: Vec<String> = sk.constraints.iter().map(|c| c.id.clone()).collect();
         let _ = rotate_axis_constraints(sk, doc, &moved, ang)?;
@@ -7183,6 +7241,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         let held = holding(sk, &involved_points(sk, &cs, &ps), false);
         transform_in_place(sk, &cs, &ps, &f, k, cmd)?;
         sk.scale_group_lengths(&groups, k)?;
+        sk.sync_group_texts();
         // The dimensions go with the geometry, else the solve pulls it back to the old sizes (#14411).
         let moved = involved_points(sk, &cs, &ps);
         scale_dimensions(sk, doc, &cs, &moved, k)?;

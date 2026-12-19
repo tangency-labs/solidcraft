@@ -98,6 +98,9 @@ fn target(app: &SolveApp) -> Option<String> {
     }
     let entity = crate::sketch_text::selected_entity(app)?;
     let sk = app.session.doc.sketch(app.session.active_sketch?).ok()?;
+    if sk.closed_group_with(&entity).is_some() {
+        return None;
+    }
     sk.curves.iter().find(|c| c.id == entity)?.link.clone()
 }
 

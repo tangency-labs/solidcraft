@@ -707,14 +707,36 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
     let fixed = bool_(p, "fixed").unwrap_or(false);
     // `sketch::edit`, but keeping the solve as a typed value for the reply.
     let target = sketch_store::target(s, p, cmd)?;
-    let ((curves, texts, n_fixed, made), report) = edit_solved(s, target, false, Analysis::Freedom, |sk, _| {
+    let ((curves, texts, n_text_in_group, n_fixed, made), report) = edit_solved(s, target, false, Analysis::Freedom, |sk, _| {
         let first = sk.points.len();
         let (cs, texts) = add_geometry(sk, &geom, &f, k, tol)?;
-        let added = first..sk.points.len();
         let ids = ids_of(sk, &cs);
-        // As a group: the curves keep their shape about an origin where the placement puts the
-        // file's origin (or the drawing's middle), its axis along the insert angle.
-        if group && !ids.is_empty() {
+        let mut group_ids = ids.clone();
+        let (remaining_texts, n_text_in_group) = if group {
+            let mut n = 0usize;
+            for t in texts {
+                let Geom2::Text { text, at, height, angle: own } = t else { continue };
+                let mark = sk.added_mark();
+                let source =
+                    LinkSource::Text { text, at, height, angle: own + angle, font: None, style: Default::default(), exprs: Default::default() };
+                if let Ok(text_geom) = sk.text_source_geometry(&source)
+                    && !text_geom.is_empty()
+                    && let Ok(link) = sk.add_link(LinkKind::Text, source, &text_geom)
+                {
+                    group_ids.extend(ids_of(sk, &sk.link_curves(&link)));
+                    n += 1;
+                } else {
+                    sk.drop_added(mark);
+                }
+            }
+            (Vec::new(), n)
+        } else {
+            (texts, 0)
+        };
+        let added = first..sk.points.len();
+        // As a group: the curves (and text) keep their shape about an origin where the placement
+        // puts the file's origin (or the drawing's middle), its axis along the insert angle.
+        if group && !group_ids.is_empty() {
             let (points, curves) = (solidcraft_sketch::limits::max_points(), solidcraft_sketch::limits::max_curves());
             if sk.points.len() + 2 > points || sk.curves.len() + 1 > curves {
                 return Err(EngineError::Other(format!(
@@ -722,8 +744,8 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
                 )));
             }
         }
-        let made = if group && !ids.is_empty() {
-            Some(sk.make_group_at(&ids, GroupScale::Fixed, off, angle, None).map_err(|e| bad(cmd, e.to_string()))?)
+        let made = if group && !group_ids.is_empty() {
+            Some(sk.make_group_at(&group_ids, GroupScale::Fixed, off, angle, None).map_err(|e| bad(cmd, e.to_string()))?)
         } else {
             None
         };
@@ -755,7 +777,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
                 batch.add_constraint(ConstraintKind::Fix { p: *q }, None)?;
             }
         }
-        Ok(((ids, texts, to_fix.len(), made), Left::Unsolved))
+        Ok(((ids, remaining_texts, n_text_in_group, to_fix.len(), made), Left::Unsolved))
     })?;
     if group && made.is_none() {
         warnings.push("the drawing has no curves to make a group of; nothing was made a group".into());
@@ -763,10 +785,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
     let info = report.map(|rep| SketchSolve { solved: rep.keeps_orientation(), dof: rep.shown_dof() });
     // Text becomes sketch text.
     let id = sketch_store::active(s).ok_or_else(|| bad(cmd, "no sketch"))?;
-    let n_text = add_texts(s, id, texts, angle)?;
-    if made.is_some() && n_text > 0 {
-        warnings.push(format!("the drawing's text ({n_text}) is not part of the group: groups of text are not supported yet"));
-    }
+    let n_text = if group { n_text_in_group } else { add_texts(s, id, texts, angle)? };
     reply(
         cmd,
         DrawingInserted {
@@ -2579,25 +2598,33 @@ EOF
         assert_eq!(r["info"]["dof"], json!(3), "{r}");
     }
 
-    /// The drawing's text is not part of its group (groups of text are not supported yet): it
-    /// comes in beside it, and the reply says so.
+    /// The drawing's text joins its group alongside the outline curves, and a text-only drawing
+    /// inserted with `group: true` makes a text group on its own (#34470).
     #[test]
-    fn an_inserted_groups_text_stays_outside_it() {
+    fn an_inserted_groups_text_joins_it() {
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="40mm" viewBox="0 0 40 40"><path d="M0 0 H40 V40 H0 Z"/><text x="5" y="20" font-size="10">Hi</text></svg>"#;
         let mut s = Session::default();
         s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
         let r = s.execute("sketch.insert_svg", &json!({"text": svg, "group": true})).unwrap();
         assert_eq!((r["curves"].as_u64(), r["texts"].as_u64()), (Some(4), Some(1)), "{r}");
-        assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("text")), "{r}");
+        assert!(r["group"]["id"].is_string(), "{r}");
+        let warnings = r.get("warnings").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+        assert!(!warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains("not supported yet"))), "{r}");
         let sk = solved_sketch(&s);
-        assert_eq!(sk.groups[0].curves.len(), 4, "the outline only");
-        assert!(sk.groups[0].curves.iter().all(|c| !sk.is_text_curve(sk.curve_index(c).unwrap())));
-        // Only text: nothing to make a group of, and the reply says so.
+        assert_eq!(sk.groups.len(), 1);
+        assert_eq!(sk.groups[0].texts.len(), 1, "drawing text is tracked in the group");
+        assert!(sk.groups[0].curves.len() > 4, "outline and text curves join together");
+        assert!(sk.curves.iter().filter(|c| sk.is_text_curve(sk.curve_index(&c.id).unwrap())).all(|c| sk.groups[0].curves.contains(&c.id)));
+        assert_eq!(r["info"]["dof"], json!(3), "{r}");
+        // Text-only SVG inserted with `group: true` forms a group on its own.
         s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
         let only = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="40mm" viewBox="0 0 40 40"><text x="5" y="20" font-size="10">Hi</text></svg>"#;
         let r = s.execute("sketch.insert_svg", &json!({"text": only, "group": true})).unwrap();
-        assert!(r.get("group").is_none(), "{r}");
-        assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("no curves to make a group")), "{r}");
+        assert!(r["group"]["id"].is_string(), "text-only drawing makes a group: {r}");
+        let sk = solved_sketch(&s);
+        assert_eq!(sk.groups.len(), 1);
+        assert_eq!(sk.groups[0].texts.len(), 1);
+        assert_eq!(r["info"]["dof"], json!(3), "{r}");
     }
 
     /// `group` must be true or false: anything else is refused before the drawing is read, and

@@ -875,6 +875,9 @@ impl Sketch {
             }
         }
         // Nothing refers to the old entities any more: they go without taking anything along.
+        // A rebuild of a closed group's text is not a user deletion: keep the group and its axis
+        // intact while replacing its outlines, then recapture the rebuilt text into the group.
+        let keep_groups = self.is_closed_group_text_link(id).then(|| std::mem::take(&mut self.groups));
         let chain_offsets = self.freeform_chain_offsets.clone();
         self.remove_curves(curves);
         // A rebuild is not a user deletion. An unresolved source must still
@@ -890,6 +893,10 @@ impl Sketch {
         }
         // Removal prunes empty links; this one stays.
         self.links = keep;
+        if let Some(groups) = keep_groups {
+            self.groups = groups;
+            self.recapture_group_text(id);
+        }
         Ok(())
     }
 }

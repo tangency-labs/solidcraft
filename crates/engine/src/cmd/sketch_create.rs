@@ -561,6 +561,20 @@ fn text(s: &mut Session, p: &Value) -> Result<Value> {
     let id = sketch_store::active(s).ok_or_else(|| bad(cmd, "no sketch is being edited"))?;
     let exprs = text_exprs(&src);
     let (l, curves, guide, warnings) = sketch_store::update(s, id, |_, _, sk| {
+        // While a group is open for editing its contents, a new text's path must not change a
+        // curve outside that group.
+        if let Some(open) = sk.open_group_now()
+            && let LinkSource::Text { style, .. } = &src
+            && let Some(path_id) = style.path.as_deref()
+            && let Some((_, inside)) = sk.open_contents()
+            && let Some(ci) = sk.curve_index(path_id)
+            && !inside.get(ci).copied().unwrap_or(false)
+        {
+            return Err(bad(
+                cmd,
+                format!("`{path_id}` is outside group {}, which is open for editing its contents: close the group first", open.label()),
+            ));
+        }
         // A text needs nothing outside its sketch (a path is one of its curves).
         let (geom, missing) = sk.text_source_geometry_with_missing(&src).map_err(|e| bad(cmd, e.to_string()))?;
         if geom.is_empty() {
@@ -603,6 +617,34 @@ pub(super) fn text_link<'a>(sk: &'a Sketch, entity: &str) -> Option<&'a str> {
         .and_then(|c| c.link.as_deref())
         .or_else(|| sk.resolve_point(entity).and_then(|i| sk.points.get(i)).and_then(|p| p.link.as_deref()))?;
     sk.link(link).filter(|source| source.kind == LinkKind::Text).map(|source| source.id.as_str())
+}
+
+/// Copy a text source onto a copied path curve `copied_path`, leaving the original untouched.
+pub(super) fn copy_text_on_path(
+    sk: &mut Sketch,
+    cmd: &str,
+    link: &str,
+    copied_path: String,
+    place: &impl Fn(Vec2) -> Vec2,
+    rotation: f64,
+) -> Result<Vec<usize>> {
+    let Some(LinkSource::Text { text, at, height, angle, font, mut style, mut exprs }) = sk.link(link).map(|l| l.source.clone()) else {
+        return Err(bad(cmd, "the selected source is not text"));
+    };
+    let new_at = place(at);
+    let new_angle = angle + rotation;
+    if new_at != at {
+        exprs.x = None;
+        exprs.y = None;
+    }
+    if rotation != 0.0 {
+        exprs.angle = None;
+    }
+    style.path = Some(copied_path);
+    let source = LinkSource::Text { text, at: new_at, height, angle: new_angle, font, style, exprs };
+    let geom = sk.text_source_geometry(&source).map_err(|e| bad(cmd, e.to_string()))?;
+    let copied = sk.add_link(LinkKind::Text, source, &geom)?;
+    Ok(sk.link_curves(&copied))
 }
 
 /// Transform a text source as a unit; generated outlines remain linked and editable.
@@ -729,7 +771,30 @@ fn apply_text_edit(sk: &mut Sketch, doc: &solidcraft_doc::Document, design: Opti
         Some((LinkKind::Text, LinkSource::Text { text, at, height, angle, font, style, exprs })) => (text, at, height, angle, font, style, *exprs),
         _ => return Err(bad(cmd, format!("`{l}` is not text"))),
     };
+    let existing = sk.link_curves(&l);
+    if let Some(why) = existing.iter().filter_map(|&ci| sk.curves.get(ci)).find_map(|c| sk.group_refusal(&c.id)) {
+        return Err(bad(cmd, why));
+    }
+    if let Some(open) = sk.open_group_now()
+        && let Some((_, inside)) = sk.open_contents()
+        && let Some(cid) =
+            existing.iter().find(|&&ci| !inside.get(ci).copied().unwrap_or(false)).and_then(|&ci| sk.curves.get(ci)).map(|c| c.id.clone())
+    {
+        return Err(bad(cmd, format!("`{cid}` is outside group {}, which is open for editing its contents: close the group first", open.label())));
+    }
     let src = text_source(doc, design, p, cmd, Some(old))?;
+    if let Some(open) = sk.open_group_now()
+        && let LinkSource::Text { style, .. } = &src
+        && let Some(path_id) = style.path.as_deref()
+        && let Some((_, inside)) = sk.open_contents()
+        && let Some(ci) = sk.curve_index(path_id)
+        && !inside.get(ci).copied().unwrap_or(false)
+    {
+        return Err(bad(
+            cmd,
+            format!("`{path_id}` is outside group {}, which is open for editing its contents: close the group first", open.label()),
+        ));
+    }
     let (geom, missing) = sk.text_source_geometry_with_missing(&src).map_err(|e| bad(cmd, e.to_string()))?;
     if geom.is_empty() {
         return Err(bad(cmd, "the text makes no outline"));

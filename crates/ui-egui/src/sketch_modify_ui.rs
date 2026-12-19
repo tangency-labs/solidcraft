@@ -309,9 +309,10 @@ fn inputs(k: &Mod) -> Vec<SelInput> {
         // point (#1824), for both.
         Mod::Corner { .. } => vec![SelInput::new("Corners", SKETCH_POINTS | CURVES, true)],
         Mod::Equation { .. } => Vec::new(),
-        Mod::Divide { .. } | Mod::Group { editing: true, .. } => vec![SelInput::new("Curves", CURVES, true)],
+        Mod::Divide { .. } => vec![SelInput::new("Curves", CURVES, true)],
+        Mod::Group { editing: true, .. } => vec![SelInput::new("Curves", CURVES | PROFILES, true)],
         // The origin is optional: without it the group's origin goes at its curves' box centre.
-        Mod::Group { .. } => vec![SelInput::new("Curves", CURVES, true), SelInput::new("ui.group_origin", SKETCH_POINTS, false)],
+        Mod::Group { .. } => vec![SelInput::new("Curves", CURVES | PROFILES, true), SelInput::new("ui.group_origin", SKETCH_POINTS, false)],
     }
 }
 
@@ -1376,6 +1377,38 @@ pub(crate) fn entity_ids(app: &SolveApp, inputs: &[SelInput], i: usize) -> Vec<S
     out
 }
 
+/// Sketch curve ids of the active sketch picked in input `i`, expanding picked profiles (such as
+/// text letters) to their outer curves.
+fn group_curve_ids(app: &SolveApp, inputs: &[SelInput], i: usize) -> Vec<String> {
+    let session = &app.session;
+    let mut out = Vec::new();
+    for x in items(inputs, i) {
+        if from_other_sketch(session, x) {
+            continue;
+        }
+        match x {
+            Sel::SketchCurve { id, .. } => {
+                if !out.contains(id) {
+                    out.push(id.clone());
+                }
+            }
+            Sel::Profile { sketch, index } => {
+                if let Some(ids) =
+                    crate::open_meshing::session_world(session).sketch(*sketch).and_then(|ss| ss.profiles.get(*index)).map(|p| &p.outer_curves)
+                {
+                    for id in ids {
+                        if !out.contains(id) {
+                            out.push(id.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Sketch curve ids of the active sketch picked in input `i`.
 fn curve_ids(session: &solidcraft_engine::Session, inputs: &[SelInput], i: usize) -> Vec<String> {
     items(inputs, i)
@@ -1837,7 +1870,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             ("sketch.pattern.rectangular", p)
         }
         Mod::Group { name, free, show, editing } => {
-            let curves = curve_ids(&app.session, inputs, 0);
+            let curves = group_curve_ids(app, inputs, 0);
             if curves.is_empty() {
                 return Err("Select the sketch curves of the group first".into());
             }

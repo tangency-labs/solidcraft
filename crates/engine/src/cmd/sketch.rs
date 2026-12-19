@@ -7240,7 +7240,9 @@ fn drag_frame(s: &mut Session, p: &Value, live: bool) -> Result<(Value, Option<c
                     .collect::<Result<Vec<_>>>()?
             }
         };
-        if let Some(link) = super::sketch_create::text_link(sk, r).map(str::to_owned) {
+        if sk.closed_group_with(r).is_none()
+            && let Some(link) = super::sketch_create::text_link(sk, r).map(str::to_owned)
+        {
             let moving = sk.link_points(&link).into_iter().filter_map(|i| sk.point(i).map(|p| (i, p))).collect();
             super::sketch_create::move_text(sk, &link, to - from, 0.0, Vec2::ZERO, false)?;
             return Ok((drag::Dragged { reached: 1.0, moving, ..Default::default() }, Left::Unsolved));

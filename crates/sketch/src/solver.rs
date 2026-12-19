@@ -259,8 +259,8 @@ fn layout(sk: &Sketch, hold: &Hold) -> Layout {
         .enumerate()
         .map(|(i, c)| match c.kind {
             CurveKind::Circle { .. } | CurveKind::Ellipse { .. }
-                if c.link.is_none()
-                    && !c.fixed
+                if !c.fixed
+                    && (c.link.is_none() || sk.is_closed_group_text_curve(i))
                     && !hold.radii.contains(&i)
                     && !sk.offset_circle_follows_source(i)
                     && open.as_ref().is_none_or(|inside| inside.get(i).copied().unwrap_or(false)) =>
@@ -3375,11 +3375,22 @@ pub fn solve_after_link_move(sk: &mut Sketch, stored: &Sketch, old: &DrivingValu
     }
     let to: Vec<Vec2> = sk.points.iter().map(|p| p.pos).collect();
     let from: Vec<Vec2> = stored.points.iter().map(|p| p.pos).collect();
-    let moving: Vec<usize> =
-        sk.points.iter().enumerate().filter(|(i, p)| (p.fixed || p.link.is_some()) && from.get(*i) != to.get(*i)).map(|(i, _)| i).collect();
+    let moving: Vec<usize> = sk
+        .points
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| {
+            let locked = match p.link.as_deref() {
+                Some(_) => !sk.is_closed_group_text_point(*i),
+                None => p.fixed,
+            };
+            locked && from.get(*i) != to.get(*i)
+        })
+        .map(|(i, _)| i)
+        .collect();
     // Linked circles keep their radius as a constant: it is walked with the points.
-    let radius = |c: &crate::model::Curve| match c.kind {
-        CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } if c.link.is_some() => Some(r),
+    let radius = |i: usize, c: &crate::model::Curve| match c.kind {
+        CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } if c.link.is_some() && !sk.is_closed_group_text_curve(i) => Some(r),
         _ => None,
     };
     let radii: Vec<(usize, f64, f64)> = sk
@@ -3387,7 +3398,7 @@ pub fn solve_after_link_move(sk: &mut Sketch, stored: &Sketch, old: &DrivingValu
         .iter()
         .zip(&stored.curves)
         .enumerate()
-        .filter_map(|(i, (c, s))| Some((i, radius(s)?, radius(c)?)))
+        .filter_map(|(i, (c, s))| Some((i, radius(i, s)?, radius(i, c)?)))
         .filter(|(_, a, b)| a != b)
         .collect();
     if moving.is_empty() && radii.is_empty() {
@@ -5758,6 +5769,9 @@ fn solve_inner(
         for (point, position) in sk.points.iter_mut().zip(positions) {
             point.pos = position;
         }
+    }
+    if status == SolveStatus::Solved {
+        sk.sync_group_texts();
     }
     if status == SolveStatus::Failed {
         for (ci, a_before, b_before, reversed) in orientation_before.into_iter().rev() {

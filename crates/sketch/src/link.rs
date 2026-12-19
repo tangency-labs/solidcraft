@@ -3171,10 +3171,22 @@ impl Sketch {
         if let Some(c) = constraints {
             self.constraints = c;
         }
+        let changed_links: Vec<String> = texts.iter().map(|s| (*s).to_string()).collect();
         for i in changed {
             let Some(source) = self.links.get(i).and_then(|l| solved.link(&l.id)).map(|d| d.source.clone()) else { continue };
             if let Some(l) = self.links.get_mut(i) {
                 l.source = source;
+            }
+        }
+        for group in &mut self.groups {
+            if !group.is_open()
+                && group.texts.iter().any(|t| changed_links.contains(&t.link))
+                && let Some(sg) = solved.groups.iter().find(|g| g.id == group.id && !g.is_open())
+            {
+                group.curves.clone_from(&sg.curves);
+                group.points.clone_from(&sg.points);
+                group.radii.clone_from(&sg.radii);
+                group.texts.clone_from(&sg.texts);
             }
         }
         true
@@ -3242,6 +3254,9 @@ impl Sketch {
             }
         }
         self.links.retain(|l| l.id != id);
+        for b in &mut self.groups {
+            b.texts.retain(|t| t.link != id);
+        }
         Ok(())
     }
 
