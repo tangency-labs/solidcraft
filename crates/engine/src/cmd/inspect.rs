@@ -493,9 +493,9 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let total = MeasureTotal {
         open_bodies_skipped: bodies.iter().filter(|b| figures(b).is_some_and(|f| !f.closed)).count(),
-        volume_mm3: bodies.iter().filter_map(|b| b.measurement.volume()).sum(),
-        area_mm2: bodies.iter().filter_map(|b| figures(b)).map(|f| f.area_mm2).filter(|a| a.is_finite()).sum(),
-        mass_g: bodies.iter().filter_map(|b| b.mass_g).filter(|m| m.is_finite()).sum(),
+        volume_mm3: bodies.iter().filter_map(|b| b.measurement.volume()).sum::<f64>() + 0.0,
+        area_mm2: bodies.iter().filter_map(|b| figures(b)).map(|f| f.area_mm2).filter(|a| a.is_finite()).sum::<f64>() + 0.0,
+        mass_g: bodies.iter().filter_map(|b| b.mass_g).filter(|m| m.is_finite()).sum::<f64>() + 0.0,
         faces: bodies.iter().filter_map(|b| faces(b).0).sum(),
         edges: bodies.iter().filter_map(|b| faces(b).1).sum(),
         vertices: bodies.iter().filter_map(|b| faces(b).2).sum(),
