@@ -4038,9 +4038,11 @@ mod tests {
             with.files.iter().filter(|f| f.kind == "kernel_case").map(|f| (f.name.as_str(), f.content_type.as_str())).collect();
         assert_eq!(files, [(case.entry_name().as_str(), "application/json"), (case.bodies_name().as_str(), "application/gzip")]);
         assert!(with.ticket["consent"]["kinds"].as_array().unwrap().contains(&json!("kernel_case")));
-        // Ticked, the case goes to reproduce this report only: neither kept for the test set nor
-        // published as a CC0 test case (the reporter chooses those on the report's page).
-        assert_eq!(with.ticket["consent"]["agreements"], json!({"retain": false, "public_test_case": false}), "{}", with.ticket);
+        // Test change: the owner's call (2026-12-15) is that this box is the person's "build a test
+        // case from this": ticked, the case may be kept privately in the test set (retain, which
+        // the box's note now says); never published as CC0 from here (the report's page asks that).
+        assert_eq!(with.ticket["consent"]["agreements"], json!({"retain": true, "public_test_case": false}), "{}", with.ticket);
+        assert_eq!(without.ticket["consent"]["agreements"], json!({"retain": false, "public_test_case": false}), "unticked, nothing is kept");
         assert_eq!(with.ticket["repro"]["failing"]["kernel_case"]["name"], case.name.as_str());
         assert!(with.ticket["repro"]["failing"]["code"].is_object(), "{}", with.ticket);
 
@@ -4053,6 +4055,70 @@ mod tests {
             app: "solidcraft".into(),
         });
         assert!(!ticket::new_ticket(&mut app, &draft, None).ticks.kernel_case);
+    }
+
+    /// The kernel case box keeps the person's last choice, like the model box: off the first time
+    /// (a box ticked for them is not consent), then as they left it, across restarts (a stored
+    /// preference). A box unticked for them because the failure has no kernel case is not their
+    /// choice and changes nothing; an agent's ask never ticks it; a report with no failed
+    /// operation never starts it ticked.
+    #[test]
+    fn the_kernel_case_box_starts_off_then_as_the_person_left_it() {
+        let ctx = crate::fonts::test_context();
+        let (mut app, _, _, _) = ticket_app(true, None);
+        app.home.open = false;
+        for (c, p) in [
+            ("sketch.create", json!({"plane":"XY", "name":"Wall"})),
+            ("sketch.rectangle.two_point", json!({"p0":[0,0], "p1":[30,2]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance":"10 mm", "body_name":"Wall"})),
+        ] {
+            app.run(c, p).unwrap();
+        }
+        let params = json!({"edges": [[15, 0, 10], [15, 2, 10]], "radius": "1.5 mm"});
+        let error = app.run("solid.fillet", params.clone()).unwrap_err().to_string();
+        let failed = |app: &SolveApp| {
+            let mut draft = draft_for(app, None, Some(&error));
+            draft.failed_command = Some(("solid.fillet".into(), params.clone()));
+            draft
+        };
+        // Shows the form once with the box set as given (or as the failure left it); returns how it started.
+        let shown = |app: &mut SolveApp, tick: Option<bool>, unavailable: bool| {
+            let mut draft = failed(app);
+            let mut t = ticket::new_ticket(app, &draft, None);
+            let started = t.ticks.kernel_case;
+            if let Some(tick) = tick {
+                t.ticks.kernel_case = tick;
+            }
+            if unavailable {
+                t.ticks.kernel_case = false;
+                t.kernel_case = ticket::KernelCaseBuild::Unavailable;
+            }
+            draft.ticket = Some(Box::new(t));
+            app.issue_report.draft = Some(draft);
+            ctx.run_ui(Default::default(), |ui| show(app, ui.ctx())).drop_without_applying_deltas();
+            app.issue_report.draft = None;
+            started
+        };
+        assert!(!app.preferences.report_kernel_case);
+        assert!(!shown(&mut app, Some(true), false), "off until the person first ticks it");
+        assert!(app.preferences.report_kernel_case, "kept as a preference");
+        assert!(shown(&mut app, None, true), "the next report starts ticked");
+        assert!(app.preferences.report_kernel_case, "unticked for the person (no kernel case): their choice stands");
+        assert!(shown(&mut app, Some(false), false));
+        assert!(!app.preferences.report_kernel_case, "unticked, the next starts unticked");
+
+        app.preferences.report_kernel_case = true;
+        let mut draft = failed(&app);
+        draft.agent = Some(crate::tickets::agent::Ask {
+            id: "r-2".into(),
+            ticks: payload::Ticks { kernel_case: true, ..Default::default() },
+            kind: payload::Kind::Bug,
+            app: "solidcraft".into(),
+        });
+        assert!(!ticket::new_ticket(&mut app, &draft, None).ticks.kernel_case, "never on an agent's ask");
+        let plain = draft_for(&app, None, None);
+        assert!(!ticket::new_ticket(&mut app, &plain, None).ticks.kernel_case, "no failed operation, no kernel case box");
     }
 
     #[test]
