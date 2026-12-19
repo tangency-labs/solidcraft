@@ -830,6 +830,7 @@ impl Builder {
                     distance2,
                     angle,
                     flip: flag(g.get("flip")).unwrap_or(false),
+                    profile: None,
                     body: Some(body.into()),
                     tangent_chain: true,
                     measure: solidcraft_doc::ChamferMeasure::NEW,

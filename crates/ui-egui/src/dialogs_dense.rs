@@ -693,6 +693,224 @@ fn delete_mode_row(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     d.error = None;
 }
 
+pub(crate) fn chamfer_point_ids(extra: &mut serde_json::Map<String, Value>) -> Vec<u64> {
+    let count = mid_points(extra).len();
+    let ids: Vec<u64> = extra.get("_chamfer_ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
+    if ids.len() == count {
+        return ids;
+    }
+    let ids: Vec<u64> = (2..count as u64 + 2).collect();
+    extra.insert("_chamfer_ids".into(), json!(ids));
+    extra.insert("_chamfer_sort".into(), json!(true));
+    ids
+}
+
+pub(crate) fn sort_chamfer_points(extra: &mut serde_json::Map<String, Value>) {
+    let ids = chamfer_point_ids(extra);
+    let other = extra.get("mid2").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut points: Vec<_> = mid_points(extra)
+        .into_iter()
+        .zip(ids)
+        .enumerate()
+        .map(|(index, (point, id))| {
+            let second = other.get(index).cloned().unwrap_or(Value::Null);
+            (point, id, second)
+        })
+        .collect();
+    points.sort_by(|first, second| first.0.0.total_cmp(&second.0.0));
+    extra.insert("mid".into(), json!(points.iter().map(|point| &point.0).collect::<Vec<_>>()));
+    extra.insert("mid2".into(), json!(points.iter().map(|point| &point.2).collect::<Vec<_>>()));
+    extra.insert("_chamfer_ids".into(), json!(points.iter().map(|point| point.1).collect::<Vec<_>>()));
+    extra.remove("_chamfer_sort");
+}
+
+fn sort_chamfer_drafts(
+    extra: &mut serde_json::Map<String, Value>,
+    draft_ids: &mut Vec<crate::tool_form::draft_id::DraftId>,
+    positions: &mut Vec<String>,
+) {
+    let old_ids = chamfer_point_ids(extra);
+    let old_drafts = std::mem::take(draft_ids);
+    let old_positions = std::mem::take(positions);
+    sort_chamfer_points(extra);
+    for id in chamfer_point_ids(extra) {
+        let index = old_ids.iter().position(|old| *old == id);
+        draft_ids.push(index.and_then(|i| old_drafts.get(i).copied()).unwrap_or_default());
+        positions.push(index.and_then(|i| old_positions.get(i).cloned()).unwrap_or_default());
+    }
+}
+
+fn variable_chamfer_rows(
+    host: &mut impl ToolBody,
+    session: &solidcraft_engine::Session,
+    extra: &mut serde_json::Map<String, Value>,
+    start: &mut String,
+    second: &mut String,
+    point_drafts: &mut Vec<crate::tool_form::draft_id::DraftId>,
+    position_drafts: &mut Vec<String>,
+) -> bool {
+    if extra.get("_chamfer_sort").and_then(Value::as_bool).unwrap_or(false) {
+        sort_chamfer_drafts(extra, point_drafts, position_drafts);
+    }
+
+    let mut point_ids = chamfer_point_ids(extra);
+    let mut points = mid_points(extra);
+    point_drafts.resize_with(points.len(), Default::default);
+    position_drafts.resize_with(points.len(), String::new);
+    let fallback = if second.trim().is_empty() { length_default(session, "1") } else { second.clone() };
+    let mut other: Vec<String> = points
+        .iter()
+        .enumerate()
+        .map(|(index, _)| {
+            extra.get("mid2").and_then(Value::as_array).and_then(|values| values.get(index)).and_then(Value::as_str).unwrap_or(&fallback).to_owned()
+        })
+        .collect();
+
+    let mut two_distances = extra.get("two_distances").and_then(Value::as_bool).unwrap_or(false);
+    let second_shown = two_distances;
+    let old_swap = extra.get("swap_ends").and_then(Value::as_bool).unwrap_or(false);
+    let mut swap_ends = old_swap;
+    let old_smooth = extra.get("smooth").and_then(Value::as_bool).unwrap_or(false);
+    let mut smooth = old_smooth;
+    let mut end = extra.get("end_distance").and_then(Value::as_str).unwrap_or(start.as_str()).to_owned();
+    let mut end2 = extra.get("end_distance2").and_then(Value::as_str).unwrap_or(&fallback).to_owned();
+    let point_count = points.len();
+    let mut positions: Vec<f64> = points.iter().map(|point| point.0).chain([0.0, 1.0]).collect();
+    positions.sort_by(f64::total_cmp);
+    let duplicates = positions.windows(2).any(|pair| (pair[1] - pair[0]).abs() <= 1e-9);
+    let mut fields = Vec::new();
+    fields.push(Field::toggle("two_distances", "ui.chamfer_two_distances", &mut two_distances));
+    fields.push(Field::positive("start_distance", "ui.start", start, ""));
+    if second_shown {
+        fields.push(Field::positive("start_distance2", "ui.distance_2", second, ""));
+    }
+
+    let point_fields: Vec<_> = point_drafts
+        .iter()
+        .map(|id| [id.key("chamfer_remove"), id.key("chamfer_position"), id.key("chamfer_distance"), id.key("chamfer_distance2")])
+        .collect();
+    let delete_targets: Vec<_> = point_fields.iter().map(|[heading, ..]| format!("dialog:button:{heading}:Delete")).collect();
+    let mut removed = vec![false; point_count];
+    let mut position_before = Vec::with_capacity(point_count);
+    for ((((((position, distance), distance2), position_value), remove), [heading_id, position_id, distance_id, distance2_id]), target) in
+        points.iter_mut().zip(&mut other).zip(position_drafts.iter_mut()).zip(&mut removed).zip(&point_fields).zip(&delete_targets)
+    {
+        if position_value.is_empty() || !host.editing_value(position_id) {
+            *position_value = format!("{:.3} %", *position * 100.0);
+        }
+        position_before.push(position_value.clone());
+        let mut rows = vec![
+            Field::positive(position_id, "Position", position_value, "").with_quantity(solidcraft_ui_intent::form::Quantity::Unitless),
+            Field::positive(distance_id, "ui.distance_1", distance, ""),
+        ];
+        if second_shown {
+            rows.push(Field::positive(distance2_id, "ui.distance_2", distance2, ""));
+        }
+        fields.push(Field::removable_group(
+            heading_id,
+            "ui.chamfer_mid",
+            rows,
+            solidcraft_ui_intent::form::CardDelete { tooltip: solidcraft_ui_text::tr_label("Remove this point"), target, clicked: remove },
+        ));
+    }
+
+    fields.push(Field::positive("end_distance", "ui.end", &mut end, ""));
+    if second_shown {
+        fields.push(Field::positive("end_distance2", "ui.distance_2", &mut end2, ""));
+    }
+    fields.push(Field::toggle("swap_ends", "Swap Ends", &mut swap_ends));
+    fields.push(Field::toggle("smooth", "ui.smooth", &mut smooth));
+    let mut add = false;
+    fields.push(Field::action("add_chamfer_point", "ui.chamfer_add_profile_point", point_count < 20, &mut add));
+
+    if duplicates {
+        fields.push(Field::warning("duplicate_positions", "ui.chamfer_duplicate_positions"));
+    }
+    let enter = render(host, [Field::section("variable_chamfer", "ui.chamfer_variable_distance", true, fields)]);
+
+    let mut selected = extra.get("_chamfer_selected").and_then(Value::as_u64).unwrap_or(0);
+    if selected >= 2 && !point_ids.contains(&selected) {
+        selected = 0;
+    }
+    if host.editing_value("start_distance") || second_shown && host.editing_value("start_distance2") {
+        selected = 0;
+    }
+    for (index, [_, position_id, distance_id, distance2_id]) in point_fields.iter().enumerate() {
+        if host.editing_value(position_id) || host.editing_value(distance_id) || second_shown && host.editing_value(distance2_id) {
+            selected = point_ids.get(index).copied().unwrap_or(0);
+        }
+    }
+    if host.editing_value("end_distance") || second_shown && host.editing_value("end_distance2") {
+        selected = 1;
+    }
+
+    let mut sort = false;
+    for (index, ((position, _), [_, position_id, _, _])) in points.iter_mut().zip(&point_fields).enumerate() {
+        let text = &position_drafts[index];
+        let changed = text != &position_before[index];
+        if changed && let Some(percent) = parse_number(text.strip_suffix('%').unwrap_or(text).trim()).filter(|value| (0.001..=99.999).contains(value))
+        {
+            let next = percent / 100.0;
+            sort |= (*position - next).abs() > 1e-12;
+            *position = next;
+        } else if !host.editing_value(position_id) {
+            position_drafts[index] = format!("{:.3} %", *position * 100.0);
+        }
+    }
+
+    if let Some(index) = removed.iter().position(|remove| *remove) {
+        if point_ids.get(index) == Some(&selected) {
+            selected = 0;
+        }
+        points.remove(index);
+        other.remove(index);
+        point_ids.remove(index);
+        point_drafts.remove(index);
+        position_drafts.remove(index);
+    }
+    if add && points.len() < 20 {
+        let mut gaps: Vec<f64> = points.iter().map(|point| point.0).chain([0.0, 1.0]).filter(|p| p.is_finite()).collect();
+        gaps.sort_by(f64::total_cmp);
+        let position = gaps
+            .windows(2)
+            .max_by(|first, second| (first[1] - first[0]).total_cmp(&(second[1] - second[0])))
+            .map(|gap| (gap[0] + gap[1]) * 0.5)
+            .unwrap_or(0.5);
+        let next_id = (2..=point_ids.len() as u64 + 2).find(|candidate| !point_ids.contains(candidate)).unwrap_or(2);
+        points.push((position, start.clone()));
+        other.push(fallback);
+        point_ids.push(next_id);
+        point_drafts.push(Default::default());
+        position_drafts.push(format!("{:.3} %", position * 100.0));
+        selected = next_id;
+        sort = true;
+    }
+
+    if two_distances != extra.get("two_distances").and_then(Value::as_bool).unwrap_or(false) {
+        extra.insert("two_distances".into(), json!(two_distances));
+    }
+    if swap_ends != old_swap {
+        extra.insert("swap_ends".into(), json!(swap_ends));
+    }
+    if smooth != old_smooth {
+        extra.insert("smooth".into(), json!(smooth));
+    }
+    extra.insert("end_distance".into(), json!(end));
+    if second_shown || extra.contains_key("end_distance2") {
+        extra.insert("end_distance2".into(), json!(end2));
+    }
+    extra.insert("mid".into(), json!(points));
+    if second_shown || extra.contains_key("mid2") {
+        extra.insert("mid2".into(), json!(other));
+    }
+    extra.insert("_chamfer_ids".into(), json!(point_ids));
+    extra.insert("_chamfer_selected".into(), json!(selected));
+    if sort {
+        extra.insert("_chamfer_sort".into(), json!(true));
+    }
+    enter
+}
+
 /// Variable and spline radii have separate field and parameter identities.
 fn variable_fillet_rows(
     host: &mut impl ToolBody,
@@ -1300,6 +1518,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if *chamfer {
                 render(host, [Field::choice("ch_type", "Chamfer Type", ctype, &CHAMFER_TYPES)]);
             }
+            let variable = *chamfer && *ctype == 3;
+            let variable_two = variable && d.extra.get("two_distances").and_then(Value::as_bool).unwrap_or(false);
             let mut rtype = fillet_type(&d.extra);
             if !*chamfer {
                 let previous = rtype;
@@ -1337,7 +1557,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     _ => ("radius", "Radius"),
                 }
             };
-            enter |= render(host, [Field::positive(size_key, size_label, radius, "")]);
+            if !variable {
+                enter |= render(host, [Field::positive(size_key, size_label, radius, "")]);
+            }
             // A chamfer of two distances: the row the keyboard is in is the distance its arrow and
             // the canvas box follow.
             let mut editing = host.value_has_focus().then_some(0usize);
@@ -1360,15 +1582,29 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if *chamfer && *ctype == 2 {
                 enter |= render(host, [Field::expr("angle", "Angle", angle, "")]);
             }
-            if *chamfer && *ctype > 0 {
+            if *chamfer && (matches!(*ctype, 1 | 2) || variable_two) {
                 render(host, [Field::toggle("flip", "Flip", flip)]);
+            }
+            if variable {
+                enter |= variable_chamfer_rows(
+                    host,
+                    &app.session,
+                    &mut d.extra,
+                    radius,
+                    distance2,
+                    &mut d.mode_drafts.chamfer_points,
+                    &mut d.mode_drafts.chamfer_positions,
+                );
             }
             // A round bigger than a face beside its edge keeps that face's far edge (#30466), the
             // default for a new fillet; off, it rolls past it, as a fillet saved before the
             // option does. Kept in `extra` as solid.fillet's `overflow`.
             let kept_edges = d.extra.get("overflow").and_then(Value::as_str) != Some("roll_past");
             let mut keep_edges = kept_edges;
-            let mut options = vec![Field::toggle("tangent_chain", "Tangent Chain", chain).with_help(tr!("ui.fillet_options_tip"))];
+            let mut options = Vec::new();
+            if !variable {
+                options.push(Field::toggle("tangent_chain", "Tangent Chain", chain).with_help(tr!("ui.fillet_options_tip")));
+            }
             if !*chamfer {
                 // Greyed where it has no effect yet: a fillet other than a constant round of the
                 // radius asked, or several edges picked at once, rolls past (#30612, #30568). It
@@ -2944,6 +3180,76 @@ mod tests {
     use crate::scenario::{self, Harness};
     use cad_geom::det::DetMath;
 
+    #[derive(Default)]
+    struct ChamferFields {
+        focus: Option<String>,
+        last_value_focused: bool,
+        remove: Option<String>,
+        add: bool,
+        two_distances: Option<bool>,
+        smooth: Option<bool>,
+        edits: std::collections::BTreeMap<String, String>,
+        unitless_positions: usize,
+    }
+
+    impl ChamferFields {
+        fn apply(&mut self, fields: &mut [Field<'_>]) {
+            for field in fields {
+                if field.id.starts_with("chamfer_position:") {
+                    assert!(matches!(
+                        &field.element,
+                        crate::tool_form::Element::Expression { quantity: Some(solidcraft_ui_intent::form::Quantity::Unitless), .. }
+                    ));
+                    self.unitless_positions += 1;
+                }
+                if let Some(value) = self.edits.get(field.id)
+                    && let crate::tool_form::Element::Expression { value: bound, .. } = &mut field.element
+                {
+                    **bound = value.clone();
+                }
+                match &mut field.element {
+                    crate::tool_form::Element::Section { children, .. } => self.apply(children),
+                    crate::tool_form::Element::Group { children, delete, .. } => {
+                        if self.remove.as_deref() == Some(field.id) {
+                            *delete.clicked = true;
+                        }
+                        self.apply(children);
+                    }
+                    crate::tool_form::Element::Toggle(_, value) if field.id == "two_distances" => {
+                        if let Some(next) = self.two_distances {
+                            **value = next;
+                        }
+                    }
+                    crate::tool_form::Element::Toggle(_, value) if field.id == "smooth" => {
+                        if let Some(next) = self.smooth {
+                            **value = next;
+                        }
+                    }
+                    crate::tool_form::Element::Action { clicked, .. } if field.id == "add_chamfer_point" => {
+                        **clicked = self.add;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    impl ToolBody for ChamferFields {
+        fn picks(&mut self, _picks: crate::dialogs::tool_body::Picks<'_>) {}
+
+        fn fields(&mut self, mut fields: Vec<Field<'_>>) {
+            self.apply(&mut fields);
+        }
+
+        fn value_has_focus(&self) -> bool {
+            self.last_value_focused
+        }
+
+        fn editing_value(&self, id: &str) -> bool {
+            self.focus.as_deref() == Some(id)
+        }
+    }
+
     #[test]
     fn switching_pattern_method_restores_its_angles_and_options() {
         let session = solidcraft_engine::Session::default();
@@ -2970,6 +3276,114 @@ mod tests {
         }
         switch_pattern_type(&mut d, &session, 2, 0);
         assert!(matches!(&d.kind,Kind::PatternRect{count,spacing,..} if count=="17"&&spacing=="33 mm"), "{:?}", d.kind);
+    }
+
+    #[test]
+    fn variable_chamfer_fields_preserve_two_distances_rows_and_stable_selection() {
+        let session = solidcraft_engine::Session::default();
+        let mut extra = serde_json::Map::from_iter([
+            ("two_distances".into(), json!(true)),
+            ("swap_ends".into(), json!(true)),
+            ("smooth".into(), json!(true)),
+            ("end_distance".into(), json!("6 mm")),
+            ("end_distance2".into(), json!("3 mm")),
+            ("mid".into(), json!([[0.75, "30 mm"], [0.5, "5 mm"]])),
+            ("mid2".into(), json!(["4 mm", "17 mm"])),
+            ("_chamfer_ids".into(), json!([2, 3])),
+            ("_chamfer_sort".into(), json!(true)),
+        ]);
+        let mut start = "5 mm".to_owned();
+        let mut second = "3 mm".to_owned();
+        let mut point_drafts = Vec::new();
+        let mut position_drafts = Vec::new();
+        let mut host = ChamferFields::default();
+
+        variable_chamfer_rows(&mut host, &session, &mut extra, &mut start, &mut second, &mut point_drafts, &mut position_drafts);
+        assert_eq!(extra.get("mid"), Some(&json!([[0.5, "5 mm"], [0.75, "30 mm"]])));
+        assert_eq!(extra.get("mid2"), Some(&json!(["17 mm", "4 mm"])));
+        assert_eq!(extra.get("_chamfer_ids"), Some(&json!([3, 2])));
+        assert_eq!(point_drafts.len(), 2);
+        assert_eq!(host.unitless_positions, 2);
+
+        extra.insert("_chamfer_selected".into(), json!(3));
+        host.last_value_focused = true;
+        variable_chamfer_rows(&mut host, &session, &mut extra, &mut start, &mut second, &mut point_drafts, &mut position_drafts);
+        assert_eq!(extra.get("_chamfer_selected"), Some(&json!(3)), "unrelated or stale last-value focus must not select the end");
+        host.last_value_focused = false;
+        for (focus, selected) in [("start_distance2", 0), ("end_distance2", 1)] {
+            host.focus = Some(focus.into());
+            variable_chamfer_rows(&mut host, &session, &mut extra, &mut start, &mut second, &mut point_drafts, &mut position_drafts);
+            assert_eq!(extra.get("_chamfer_selected"), Some(&json!(selected)));
+        }
+        host.focus = None;
+
+        host.two_distances = Some(false);
+        variable_chamfer_rows(&mut host, &session, &mut extra, &mut start, &mut second, &mut point_drafts, &mut position_drafts);
+        assert_eq!(extra.get("two_distances"), Some(&json!(false)));
+        assert_eq!(extra.get("mid2"), Some(&json!(["17 mm", "4 mm"])));
+        host.two_distances = Some(true);
+        host.smooth = Some(false);
+        variable_chamfer_rows(&mut host, &session, &mut extra, &mut start, &mut second, &mut point_drafts, &mut position_drafts);
+        assert_eq!(extra.get("two_distances"), Some(&json!(true)));
+        assert_eq!(extra.get("smooth"), Some(&json!(false)));
+        assert_eq!(extra.get("swap_ends"), Some(&json!(true)));
+        assert_eq!(extra.get("end_distance2"), Some(&json!("3 mm")));
+
+        let remove_id = extra["_chamfer_ids"][0].as_u64().unwrap();
+        let remove_name = point_drafts[0].key("chamfer_remove");
+        extra.insert("_chamfer_selected".into(), json!(remove_id));
+        host.remove = Some(remove_name);
+        variable_chamfer_rows(&mut host, &session, &mut extra, &mut start, &mut second, &mut point_drafts, &mut position_drafts);
+        assert_eq!(extra.get("mid"), Some(&json!([[0.75, "30 mm"]])));
+        assert_eq!(extra.get("mid2"), Some(&json!(["4 mm"])));
+        assert_eq!(extra.get("_chamfer_selected"), Some(&json!(0)));
+
+        host.remove = None;
+        host.add = true;
+        variable_chamfer_rows(&mut host, &session, &mut extra, &mut start, &mut second, &mut point_drafts, &mut position_drafts);
+        assert_eq!(extra.get("mid").and_then(Value::as_array).map(Vec::len), Some(2));
+        assert_eq!(extra.get("mid2"), Some(&json!(["4 mm", "3 mm"])));
+        let new_id = extra["_chamfer_selected"].as_u64().unwrap();
+        host.add = false;
+        variable_chamfer_rows(&mut host, &session, &mut extra, &mut start, &mut second, &mut point_drafts, &mut position_drafts);
+        let new_index = extra["_chamfer_ids"].as_array().unwrap().iter().position(|id| id.as_u64() == Some(new_id)).unwrap();
+        let stable_draft = point_drafts[new_index];
+
+        let position_id = point_drafts[new_index].key("chamfer_position");
+        host.focus = Some(position_id.clone());
+        host.edits.insert(position_id.clone(), "25 mm".into());
+        let before = extra["mid"].clone();
+        variable_chamfer_rows(&mut host, &session, &mut extra, &mut start, &mut second, &mut point_drafts, &mut position_drafts);
+        assert_eq!(extra["mid"], before, "length units must not be accepted as percentages");
+        host.edits.insert(position_id, "25 %".into());
+        variable_chamfer_rows(&mut host, &session, &mut extra, &mut start, &mut second, &mut point_drafts, &mut position_drafts);
+        assert_eq!(extra.get("_chamfer_selected"), Some(&json!(new_id)));
+
+        host.focus = None;
+        host.edits.clear();
+        variable_chamfer_rows(&mut host, &session, &mut extra, &mut start, &mut second, &mut point_drafts, &mut position_drafts);
+        let sorted_ids = extra["_chamfer_ids"].as_array().unwrap();
+        let sorted_points = extra["mid"].as_array().unwrap();
+        let moved_to = sorted_points.iter().position(|point| point[0].as_f64() == Some(0.25)).unwrap();
+        assert_eq!(sorted_ids[moved_to].as_u64(), Some(new_id));
+        assert_eq!(point_drafts[moved_to], stable_draft);
+        assert_eq!(extra["mid2"], json!(["3 mm", "4 mm"]));
+    }
+
+    #[test]
+    fn variable_chamfer_focusing_position_does_not_round_it() {
+        let session = solidcraft_engine::Session::default();
+        let mut extra = serde_json::Map::from_iter([("mid".into(), json!([[0.123456, "5 mm"]])), ("_chamfer_ids".into(), json!([2]))]);
+        let mut start = "5 mm".to_owned();
+        let mut second = "3 mm".to_owned();
+        let mut point_drafts = vec![crate::tool_form::draft_id::DraftId::default()];
+        let mut position_drafts = Vec::new();
+        let mut host = ChamferFields { focus: Some(point_drafts[0].key("chamfer_position")), ..Default::default() };
+        for _ in 0..2 {
+            variable_chamfer_rows(&mut host, &session, &mut extra, &mut start, &mut second, &mut point_drafts, &mut position_drafts);
+        }
+        assert_eq!(extra["mid"], json!([[0.123456, "5 mm"]]));
+        assert_eq!(extra["_chamfer_selected"], json!(2));
     }
 
     #[test]

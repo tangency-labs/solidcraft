@@ -88,6 +88,7 @@ pub trait ToolBody {
     }
 
     fn separator(&mut self) {}
+
     fn highlighted<'a>(&mut self, _name: &str, _lit: bool, fields: impl IntoIterator<Item = Field<'a>>) -> bool {
         self.show(fields)
     }

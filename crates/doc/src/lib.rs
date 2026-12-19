@@ -271,6 +271,7 @@ pub use eval::blend_target;
 pub use eval::cell_grid::MAX_CUT_CELLS;
 pub use eval::cell_grid::SLOW_CUT_CELLS;
 pub use eval::cell_grid::cell_profile;
+pub use eval::chamfer_start_vertex;
 pub use eval::curve_pick_error;
 pub use eval::disambiguated_body_name_base;
 pub use eval::draft_corner_options;
@@ -301,6 +302,7 @@ pub use eval::map_wire;
 pub use eval::mesh_content_digest;
 #[doc(hidden)]
 pub use eval::mirror_torus_salt;
+pub use eval::named_chamfer_start;
 pub use eval::object_height;
 pub use eval::on_a_face_exactly;
 pub use eval::pattern_instance_markers;

@@ -101,7 +101,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             trim: usize = 0 => trim_index(trim),
             extend: bool = false => *extend,
         } => trim_params(json!({"radius": radius, "extend": extend}), *trim);
-        // `ctype`: an index into [`crate::dialogs::CHAMFER_TYPES`]; `distance2` and `angle` are
+        // `ctype`: an index into [`crate::dialogs::CONSTANT_CHAMFER_TYPES`]; `distance2` and `angle` are
         // sent for their type only.
         Chamfer("surface.chamfer", "cmd.surface_chamfer", [("ui.surface_fillet_first", FACES, false), ("ui.surface_fillet_second", FACES, false)],
             FeatureKind::SurfaceChamfer { distance, distance2, angle, flip, trim, extend, .. }) {
@@ -668,7 +668,7 @@ pub(crate) fn rows(
             enter |= fillet_trim_rows(host, trim, extend);
         }
         Surf::Chamfer { distance, ctype, distance2, angle, flip, trim, extend } => {
-            render(host, [Field::choice("ch_type", "Chamfer Type", ctype, &crate::dialogs::CHAMFER_TYPES)]);
+            render(host, [Field::choice("ch_type", "Chamfer Type", ctype, &crate::dialogs::CONSTANT_CHAMFER_TYPES)]);
             enter |= render(host, [Field::positive("distance", if *ctype == 0 { "Distance" } else { "Distance 1" }, distance, "")]);
             match *ctype {
                 1 => enter |= render(host, [Field::positive("distance_2", "ui.distance_2", distance2, "")]),

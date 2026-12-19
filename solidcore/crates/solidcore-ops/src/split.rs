@@ -46,7 +46,7 @@ use solidcore::SolidError;
 use solidcore_convert::brep::Order;
 use solidcore_record::brep::Surface as RecordSurface;
 
-use crate::body::Body;
+use crate::body::{finish, Body, Expect};
 use crate::error::status;
 use crate::session::run_on;
 use crate::{Error, Result};
@@ -374,6 +374,106 @@ fn slice(k: &mut Kernel, body: &Body, sheet: Brep) -> solidcore::Result<Result<O
         Err(e) => return Ok(Err(status(e))),
     };
     Ok(Ok((!r.face_list().is_empty()).then_some(r)))
+}
+
+/// Chamfer the edge nearest `at` within `reach` by slicing off its wedge.
+/// `profile` gives a normalized position and two distances per station, starting at the
+/// end nearest `start`;
+/// the first distance is on the face that faces `facing` most, swapped by `flip`.
+///
+/// Supports independent, positive setbacks on a convex polyhedral edge with square ends.
+/// The kernel checks that the cut reaches no other corner.
+///
+/// # Errors
+/// [`Error::Argument`] for an invalid input or missing edge; [`Error::Unsupported`] for
+/// geometry outside the supported subset; [`Error::NotSolid`] for a non-manifold operand
+/// or result; other errors of the plane cutter and slice.
+pub fn planar_variable_chamfer(
+    body: &Body,
+    at: [f64; 3],
+    reach: f64,
+    start: [f64; 3],
+    facing: [f64; 3],
+    flip: bool,
+    profile: &[(f64, f64, f64)],
+    smooth: bool,
+) -> Result<Body> {
+    let points = crate::pick::checked(&[at], reach)?;
+    let result = run_on("planar_variable_chamfer", &[("brep", body)], |k| {
+        let mut b = brep_copy(k, &body.lock())?;
+        if !is_manifold_solid(&b)? {
+            return Ok(Err(Error::NotSolid));
+        }
+        let Ok(edges) = crate::pick::edges_of(k, &b, &points, reach)? else {
+            return Ok(Err(Error::Argument));
+        };
+        let Some(edge) = edges.first().and_then(|i| b.edge_list().get(*i)).copied() else {
+            return Ok(Err(Error::Argument));
+        };
+        let linear = solidcore::blend::band_room::linear_chamfer_profile(profile);
+        let profile = linear.as_ref().map_or(profile, |ends| ends.as_slice());
+        let sheet = (|| {
+            if let &[(0.0, a, b0), (1.0, c, d)] = profile {
+                if solidcore::blend::band_room::proportional_setbacks([a, b0], [c, d]) {
+                    let mut cutter = solidcore::blend::band_room::planar_chamfer_cutter(
+                        k,
+                        &mut b,
+                        edge,
+                        start.into(),
+                        facing.into(),
+                        flip,
+                        [[a, b0], [c, d]],
+                    )?;
+                    // Like split_body's back half, turn the sheet over to keep what's behind it.
+                    cutter.swap_uv(k)?;
+                    return Ok(sheet_on(k, cutter, b.tolerance())?.0);
+                }
+            }
+            solidcore::blend::band_room::variable_chamfer_sheet(
+                k,
+                &mut b,
+                edge,
+                start.into(),
+                facing.into(),
+                flip,
+                profile,
+                smooth && linear.is_none(),
+            )
+        })();
+        let sheet = match sheet {
+            Ok(sheet) => sheet,
+            Err(SolidError::FilletRefused { fit, entity, .. }) => {
+                let point = |v| b.vertex(v).map(|v| [v.point.x, v.point.y, v.point.z]);
+                let face = match entity {
+                    Some(EntityRef::Vertex(v)) => Some(point(v)?),
+                    Some(EntityRef::Edge(e)) => solidcore::topology::edge::vertices(&b, e, None)?
+                        .into_iter()
+                        .flatten()
+                        .next()
+                        .map(point)
+                        .transpose()?,
+                    _ => None,
+                };
+                return Ok(Err(Error::TooLarge {
+                    size: fit.size,
+                    kind: crate::FitKind::Scale,
+                    at: Some(at),
+                    face,
+                    why: None,
+                    builds: false,
+                    below: None,
+                }));
+            }
+            Err(e) => return Err(e),
+        };
+        let part = match slice(k, body, sheet)? {
+            Ok(Some(part)) => part,
+            Ok(_) => return Ok(Err(Error::NotSolid)),
+            Err(e) => return Ok(Err(e)),
+        };
+        finish(k, part, Expect::SOLID)
+    })??;
+    Ok(Body::new(result))
 }
 
 /// Both parts, `side` making each side's sheet (`true`: turned over, for the back). A body
