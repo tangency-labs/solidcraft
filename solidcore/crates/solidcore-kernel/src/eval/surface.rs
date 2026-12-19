@@ -381,6 +381,40 @@ impl SurfaceEval {
         }
     }
 
+    /// Whether the line through (u, v) square to `along` in the tangent plane is a straight line
+    /// of the surface by its form, not by a reading of its bending: every line of a plane; a
+    /// ruling of a cylinder or a cone (`S_v`), or the parameter line of a spline that is one
+    /// straight span (degree 1, two controls) in that direction, where `along` is square to that
+    /// ruling within `tilt` (the sine of the angle between them). Such a line stays straight as
+    /// the surface is continued naturally past its box, so a run along it is flat however far it
+    /// goes. False on a sphere, a torus, a revolution, a spline curved both ways, at a point that
+    /// cannot be evaluated, or for an `along` that vanishes or is not finite.
+    #[must_use]
+    pub fn straight_square_to(&self, u: f64, v: f64, along: Vec3, tilt: f64) -> bool {
+        let Some(along) = along.normalized() else {
+            return false;
+        };
+        let Some((_, su, sv)) = self.derivs(u, v) else {
+            return false;
+        };
+        let ruling = match self {
+            SurfaceEval::Eval(EvalSurface::Plane { .. }, _) => return true,
+            SurfaceEval::Cylinder { .. } | SurfaceEval::Cone { .. } => sv,
+            SurfaceEval::Eval(EvalSurface::Nurbs(n), _) => match (n.degree(), n.count()) {
+                ([_, 1], [_, 2]) => sv,
+                ([1, _], [2, _]) => su,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let Some(ruling) = ruling.normalized() else {
+            return false;
+        };
+        // `along` square to the ruling: then the line square to `along` in the tangent plane
+        // (spanned by both) is the ruling itself.
+        along.dot(ruling).abs() <= tilt
+    }
+
     /// The partial derivatives at (u, v) up to the fourth order ([`Partials`]), exactly: in closed
     /// form on the analytic surfaces (angles differentiate as `cos(t + kπ/2)`), on the display
     /// evaluator otherwise ([`EvalSurface::partials`]).
