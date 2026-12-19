@@ -921,6 +921,8 @@ mod tests {
             tails: (Tail::Keep, Tail::Trim),
             relief: (Relief::None, Relief::None),
             k_factor: None,
+            corner_relief: None,
+            relief_shape: None,
         };
         Sheet {
             thickness: 2.0,

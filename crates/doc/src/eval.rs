@@ -4571,6 +4571,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // component where it is modelled rather than where it is shown, rebuild once.
         "stitch-shown-frame".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::SheetConvert { .. } | FeatureKind::SheetSurfaceConvert { .. } | FeatureKind::SheetRecognize { .. }) {
+        // Saved converted sheets predating panels keyed by the names of the faces they were, not
+        // the faces' places in the body (#7990), rebuild once with the features after them.
+        "sheet-converted-keys-by-name".hash(&mut h);
+    }
     if matches!(
         f.kind,
         FeatureKind::SheetConvert { .. }
@@ -4631,6 +4636,17 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved flanges predating a return turned outward keeping the rule's gap off the wall
         // beside (#31196) rebuild once, so a design that comes out differently says so.
         "sheet-return-gap-31196".hash(&mut h);
+    }
+    if matches!(
+        f.kind,
+        FeatureKind::SheetFlange { corner_relief_shape: Some(_), .. }
+            | FeatureKind::SheetFlange { corner_relief: Some(_), .. }
+            | FeatureKind::SheetFlange { bend_relief_shape: Some(_), .. }
+    ) {
+        // Saved flanges with their own corner or bend relief, predating the reliefs kept on the
+        // bends they made (#34190), rebuild once: their saved sheets keep the reliefs in lists
+        // this build no longer reads.
+        "sheet-reliefs-on-bends-34190".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::TabSlot { .. } | FeatureKind::FrameEndPlate { mating: Some(_), .. }) {
         // Saved tabs and slots, and end plates with a Mating Surface, predating a face that stands

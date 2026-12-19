@@ -1240,6 +1240,26 @@ fn convert_rule(rv: &crate::sheet::RuleValues) -> crate::ConvertRule {
     }
 }
 
+/// The model's names for the faces of the body Convert reads, by their places in it: `mb`, or
+/// `plain`, `mb` with its threaded holes made plain, and the lineage of its faces from `mb`'s. A
+/// face of `plain` is named as the face of `mb` it was; one the plain holes made, by `plain`'s
+/// own name for it.
+fn converted_face_names(mb: &ModelBody, plain: Option<&(ModelBody, crate::lineage::Lineage)>) -> Vec<String> {
+    use solidcraft_kernel::history::FaceOrigin;
+    let names = crate::naming::face_names(mb);
+    let Some((plain, lineage)) = plain else { return names.to_vec() };
+    let own = crate::naming::face_names(plain);
+    (0..plain.body.face_count())
+        .map(|i| {
+            let was = lineage.history.faces.get(i).and_then(|prov| match prov.origins.as_slice() {
+                [FaceOrigin::Face { face, .. }] => names.get(*face).cloned(),
+                _ => None,
+            });
+            was.or_else(|| own.get(i).cloned()).unwrap_or_default()
+        })
+        .collect()
+}
+
 /// Converts the body `body` to sheet metal from its surfaces (#6748), its `faces` as Convert or
 /// Recognize chooses them, the faces at `engrave` engravings of Convert's panels, and the model
 /// keeps the sheet. The sheet is the rule's: its thickness and bends are, whatever the body's.
@@ -1282,7 +1302,8 @@ fn convert_to_sheet(
         },
         None => mb.name.clone(),
     };
-    let (sheet, solid) = crate::SurfaceSheet::converted(&sheet_name, &r.name, &conversion, f.id)?;
+    let names = converted_face_names(&mb, plain.as_ref());
+    let (sheet, solid) = crate::SurfaceSheet::converted(&sheet_name, &r.name, &conversion, f.id, &names)?;
     // Recognizing, a shell's or a plate's recesses are the sheet's, from either face: read where
     // the body has its own thickness, and kept, each as deep from its face, at the rule's.
     // Converting, the body has none of its own: only the engravings the user picked are kept,
@@ -2286,22 +2307,17 @@ pub(super) fn sheet_eval(
                     }
                     _ => sk.flanges_on(edge, &runs, rr, position, offset, ends, from).map_err(named(k))?,
                 };
-                if own_k.is_some() {
-                    for &joint in &joints {
-                        if let Some(solidcraft_feature_sheet_metal::JointKind::Bend(bend)) = sk.sheet.joints.get_mut(joint).map(|j| &mut j.kind) {
+                // Each new bend keeps what the feature asks for in place of the rule.
+                for &joint in &joints {
+                    if let Some(solidcraft_feature_sheet_metal::JointKind::Bend(bend)) = sk.sheet.joints.get_mut(joint).map(|j| &mut j.kind) {
+                        if own_k.is_some() {
                             bend.k_factor = k_at(bend.angle);
                         }
+                        bend.corner_relief = own.map(|(relief, size)| solidcraft_feature_sheet_metal::OwnCornerRelief { relief, size, order });
+                        bend.relief_shape = own_bend;
                     }
                 }
                 square.push(sides);
-                if let Some((relief, size)) = own {
-                    for &joint in &joints {
-                        sk.corner_reliefs.push((joint, relief, size, order));
-                    }
-                }
-                if let Some(shape) = own_bend {
-                    sk.bend_reliefs.extend(joints.iter().map(|&joint| (joint, shape)));
-                }
                 made.push(joints);
             }
             let mut open = Vec::new();
