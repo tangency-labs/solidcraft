@@ -341,7 +341,11 @@ impl TessPlan {
 /// bound nothing, and each of their sides is used by the other copy where the faces' other
 /// triangles use it too, so the mesh is closed only without both. `rims`: the triangles with
 /// every corner on a face's boundary, the only ones a face shares with another.
-fn cancel_twins(out: &mut WeldedMesh, rims: &[usize]) {
+///
+/// A pair is taken out only where each of its two faces keeps another triangle: a face whose
+/// only triangle is one of the pair stays as it is, so no face the plan evaluated leaves the
+/// mesh without a refusal naming it (#34285 review).
+pub(crate) fn cancel_twins(out: &mut WeldedMesh, rims: &[usize]) {
     // A triangle by its corners from the smallest, in its own turn.
     let turned = |t: [u32; 3]| {
         if t[0] <= t[1] && t[0] <= t[2] {
@@ -355,21 +359,39 @@ fn cancel_twins(out: &mut WeldedMesh, rims: &[usize]) {
     // every candidate not yet matched, per key: more than two faces can meet on one triple
     let mut seen: HashMap<[u32; 3], Vec<usize>> = HashMap::new();
     let mut gone: BTreeSet<usize> = BTreeSet::new();
+    // the triangles each face still has
+    let mut left: HashMap<u32, usize> = HashMap::new();
+    for &face in &out.tri_face {
+        *left.entry(face).or_default() += 1;
+    }
     for &i in rims {
         let (Some(&t), Some(&face)) = (out.triangles.get(i), out.tri_face.get(i)) else {
             continue;
         };
         let key = turned(t);
         let twin = [key[0], key[2], key[1]];
-        let partner = seen.get_mut(&twin).and_then(|open| {
-            let at = open
-                .iter()
-                .position(|&j| out.tri_face.get(j) != Some(&face))?;
-            let j = open.get(at).copied()?;
-            open.retain(|&x| x != j);
-            Some(j)
-        });
+        let spare = |f: u32| left.get(&f).is_some_and(|&n| n > 1);
+        let partner = if spare(face) {
+            seen.get_mut(&twin).and_then(|open| {
+                let at = open
+                    .iter()
+                    .position(|&j| out.tri_face.get(j).is_some_and(|&g| g != face && spare(g)))?;
+                let j = open.get(at).copied()?;
+                open.retain(|&x| x != j);
+                Some(j)
+            })
+        } else {
+            None
+        };
         if let Some(j) = partner {
+            for f in [Some(face), out.tri_face.get(j).copied()]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(n) = left.get_mut(&f) {
+                    *n = n.saturating_sub(1);
+                }
+            }
             gone.insert(i);
             gone.insert(j);
             continue;
