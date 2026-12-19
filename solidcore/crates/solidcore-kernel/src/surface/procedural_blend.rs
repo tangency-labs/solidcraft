@@ -361,6 +361,11 @@ pub struct BlendDefinition {
     /// definition is made and carried with its motions: its stations close on it
     /// ([`crate::blend::fillet_section::shared_profile`]).
     pub(crate) shared: Option<SharedProfile>,
+    /// Not the fork's: with a law, the section is the circle about the ball's centre through
+    /// both feet, in the plane square to the leader there (a round square to its edge,
+    /// [`crate::blend::fillet_law::RoundSection::SquareToEdge`]), not the circle along which
+    /// the balls' envelope touches the ball.
+    pub(crate) square_to_edge: bool,
 }
 
 /// As derived, but `uncertified` is written only when set: a certified definition prints as it
@@ -388,6 +393,9 @@ impl std::fmt::Debug for BlendDefinition {
         }
         if self.shared.is_some() {
             d.field("shared", &self.shared);
+        }
+        if self.square_to_edge {
+            d.field("square_to_edge", &self.square_to_edge);
         }
         d.finish()
     }
@@ -453,6 +461,7 @@ impl ProceduralBlend {
             uncertified,
             // (the supports and the seeds give it)
             shared: _,
+            square_to_edge,
         } = def;
         d.tag(0xB1E4);
         net.content(d)?;
@@ -488,6 +497,10 @@ impl ProceduralBlend {
         // (a certified definition's content is as it was before the mark)
         if *uncertified {
             d.tag(0xB1E5);
+        }
+        // (a rolling ball's content is as it was before the section was kept)
+        if *square_to_edge {
+            d.tag(0xB1E6);
         }
         Some(())
     }
@@ -884,6 +897,7 @@ impl ProceduralBlend {
             identity: new_identity(),
             uncertified: false,
             shared,
+            square_to_edge: false,
         };
         Ok(Self {
             net: net.copy(),
@@ -1334,7 +1348,7 @@ impl ProceduralBlend {
             db.go_to_next_line();
             let failed = db.in_stream().is_none_or(InputStream::fail);
             match (order, swapped, has_law) {
-                (Some(o), Some(s), Some(h)) if read && !failed => (o, s != 0, h != 0, values),
+                (Some(o), Some(s), Some(h)) if read && !failed => (o, s != 0, h, values),
                 // "its definition could not be read"
                 _ => {
                     return Err(SolidError::surface(
@@ -1352,7 +1366,7 @@ impl ProceduralBlend {
                 ));
             }
             let swapped = db.read_boolean()? != 0;
-            let has_law = db.read_boolean()? != 0;
+            let has_law = db.read_boolean()?;
             let v = db.read_doubles(10)?;
             let mut values = [0.0_f64; 10];
             for (x, &y) in values.iter_mut().zip(&v) {
@@ -1425,7 +1439,10 @@ impl ProceduralBlend {
         };
         let seed0 = read_seed(db)?;
         let seed1 = read_seed(db)?;
-        let law = if has_law {
+        // (not the fork's: 2, a law whose section is square to the leader, a round square
+        // to its edge)
+        let square_to_edge = has_law == 2;
+        let law = if has_law != 0 {
             if ascii {
                 db.go_to_next_line();
             }
@@ -1466,6 +1483,9 @@ impl ProceduralBlend {
         blend.def.map_a = [a0, a1];
         blend.def.map_b = [b0, b1];
         blend.def.swapped = swapped;
+        if square_to_edge && blend.def.law.is_some() {
+            blend.def.square_to_edge = true;
+        }
         Ok(blend)
     }
 
@@ -1502,6 +1522,24 @@ impl ProceduralBlend {
     /// sampled estimate).
     pub(crate) fn mark_uncertified(&mut self) {
         self.def.uncertified = true;
+    }
+
+    /// Whether the definition's section is the circle about the ball's centre in the plane
+    /// square to the leader, a round square to its edge (not the fork's;
+    /// [`crate::blend::fillet_law::RoundSection::SquareToEdge`]).
+    #[must_use]
+    pub const fn is_square_to_edge(&self) -> bool {
+        self.def.square_to_edge
+    }
+
+    /// Makes the definition's section the circle about the ball's centre in the plane square
+    /// to the leader (a round square to its edge), for a definition with a law. A new
+    /// definition: its identity is renewed.
+    pub(crate) fn set_square_to_edge(&mut self, square_to_edge: bool) {
+        if self.def.square_to_edge != square_to_edge {
+            self.def.square_to_edge = square_to_edge;
+            self.def.identity = new_identity();
+        }
     }
 
     /// Proves a net built with "Certify geometry" off, on a certifying kernel: within its
@@ -2473,6 +2511,7 @@ impl BlendDefinition {
             identity: Arc::clone(&self.identity),
             uncertified: self.uncertified,
             shared: self.shared,
+            square_to_edge: self.square_to_edge,
         }
     }
 }

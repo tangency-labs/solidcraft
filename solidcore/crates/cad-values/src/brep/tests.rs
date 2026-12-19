@@ -1014,6 +1014,7 @@ fn a_blend(depth: u32) -> blend::BlendDefinitionRecord {
             swapped: false,
         },
         chamfer: None,
+        square_to_edge: false,
     }
 }
 

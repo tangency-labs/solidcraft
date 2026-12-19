@@ -2594,6 +2594,43 @@ fn blend_editor_refills_named_edges_after_sketch_resize() {
     }
 }
 
+/// What a variable radius measures is each fillet's own: with Remember dialog values on, a fillet
+/// applied square to its edge is remembered, and editing a variable fillet saved as the rolling
+/// ball (the default, no `section`) opens without it and applies without it, while editing the
+/// square-to-edge one opens and applies with it.
+#[test]
+fn a_remembered_square_to_edge_section_never_carries_into_a_rolling_ball_edit() {
+    let mut h = Harness::new();
+    h.app.preferences.remember_dialog_values = true;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    let variable = |section: Option<&str>, at: [f64; 3], start: [f64; 3]| {
+        let mut p = json!({"edges": [at], "radius": 1, "type": "variable", "radius2": 2, "start": start});
+        if let Some(section) = section {
+            p["section"] = json!(section);
+        }
+        p
+    };
+    h.app.run("solid.fillet", variable(None, [10.0, 10.0, 5.0], [10.0, 10.0, 0.0])).unwrap();
+    let rolling = h.app.session.doc.features.last().unwrap().id;
+    h.app.run("solid.fillet", variable(Some("square_to_edge"), [0.0, 0.0, 5.0], [0.0, 0.0, 0.0])).unwrap();
+    let square = h.app.session.doc.features.last().unwrap().id;
+    // the square-to-edge fillet's dialog applied: its section remembered
+    h.app.edit_feature(square);
+    let d = h.app.dialog.clone().unwrap();
+    assert_eq!(d.extra.get("section").and_then(Value::as_str), Some("square_to_edge"));
+    let sent = apply_commands(&h.app, &d).unwrap();
+    assert!(sent.iter().any(|(_, p)| p.to_string().contains("square_to_edge")), "{sent:?}");
+    remember(&mut h.app, &d);
+    crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+    h.app.dialog = None;
+    // the rolling-ball fillet edited next: no section, and none sent
+    h.app.edit_feature(rolling);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.extra.get("section"), None);
+    let sent = apply_commands(&h.app, d).unwrap();
+    assert!(sent.iter().all(|(_, p)| !p.to_string().contains("square_to_edge")), "{sent:?}");
+}
+
 /// A surface lies on a solid's face: Edit Feature of a feature on the surface keeps it there, not
 /// on the solid under the same point.
 #[test]

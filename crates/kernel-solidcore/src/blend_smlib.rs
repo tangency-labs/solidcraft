@@ -653,17 +653,26 @@ mod imp {
         run(body, "two-distance fillet", &picked.edges, |b, _| b.fillet_two_distances(&picked.points, tol, distances, flip))
     }
 
+    /// The kernel's round for the app's [`solidcraft_kernel_api::op_values::RoundSection`].
+    fn round_section(section: solidcraft_kernel_api::op_values::RoundSection) -> solidcraft_smlib::RoundSection {
+        match section {
+            solidcraft_kernel_api::op_values::RoundSection::RollingBall => solidcraft_smlib::RoundSection::RollingBall,
+            solidcraft_kernel_api::op_values::RoundSection::SquareToEdge => solidcraft_smlib::RoundSection::SquareToEdge,
+        }
+    }
+
     pub(super) fn variable(body: &Body, edge_at: Vec3, start: Vec3, spline: &RadiusSpline) -> Result<Body> {
         body.require_brep("fillet")?;
         if !start.is_finite() {
             return Err(KernelError::Invalid("the start point must be finite".into()));
         }
         let picked = resolve(body, &[edge_at])?;
+        let section = round_section(spline.section);
         let [at] = picked.points[..] else { return Err(KernelError::Invalid("one edge".into())) };
         let tol = pick_tolerance(body);
         run(body, "variable fillet", &picked.edges, |b, edge_ids| match edge_ids {
-            Some([edge]) => b.fillet_variable_edge(*edge, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii),
-            _ => b.fillet_variable(at, tol, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii),
+            Some([edge]) => b.fillet_variable_edge_as(*edge, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii, section),
+            _ => b.fillet_variable_as(at, tol, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii, section),
         })
         .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden))
     }
@@ -674,10 +683,15 @@ mod imp {
             return Err(KernelError::Invalid("the start point must be finite".into()));
         }
         let picked = resolve(body, edges)?;
+        let section = round_section(spline.section);
         let tol = pick_tolerance(body);
         run(body, "variable fillet", &picked.edges, |b, edge_ids| match edge_ids {
-            Some(edge_ids) => b.fillet_variable_chain_edges(edge_ids, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii),
-            None => b.fillet_variable_chain(&picked.points, tol, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii),
+            Some(edge_ids) => {
+                b.fillet_variable_chain_edges_as(edge_ids, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii, section)
+            }
+            None => {
+                b.fillet_variable_chain_as(&picked.points, tol, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii, section)
+            }
         })
     }
 
@@ -1329,7 +1343,7 @@ mod tests {
         // given as the start with the law reversed.
         let b = cube();
         let at = Vec3::new(10.0, 20.0, 20.0);
-        let law = RadiusSpline { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], radii: vec![3.0, 1.0] };
+        let law = RadiusSpline { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], radii: vec![3.0, 1.0], section: Default::default() };
         let r = imp::variable(&b, at, Vec3::new(0.0, 20.0, 20.0), &law).unwrap();
         let want = 8000.0 - 18.5377834;
         assert!((volume(&r) - want).abs() < 0.01, "{}", volume(&r));
@@ -1509,7 +1523,7 @@ mod tests {
         assert!(unsupported("x").to_string().contains("not supported yet"));
         let b = cube();
         // A radius law down to zero inside the edge would pinch the round to a point.
-        let pinch = RadiusSpline { degree: 1, knots: vec![0.0, 0.0, 0.5, 1.0, 1.0], radii: vec![4.0, 0.0, 4.0] };
+        let pinch = RadiusSpline { degree: 1, knots: vec![0.0, 0.0, 0.5, 1.0, 1.0], radii: vec![4.0, 0.0, 4.0], section: Default::default() };
         assert!(imp::variable(&b, Vec3::new(10.0, 20.0, 20.0), Vec3::new(0.0, 20.0, 20.0), &pinch).is_err());
         assert!(imp::blend(&b, "fillet", Kind::Round(FilletTurn::Mitre), &[Vec3::new(10.0, 20.0, 20.0)], &[f64::NAN]).is_err());
         assert!(imp::blend(&b, "fillet", Kind::Round(FilletTurn::Mitre), &[Vec3::new(f64::NAN, 20.0, 20.0)], &[1.0]).is_err());

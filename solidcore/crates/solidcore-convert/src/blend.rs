@@ -194,6 +194,7 @@ fn definition(d: &r::BlendDefinitionRecord) -> kb::BlendDefinitionRecord {
             swapped: d.map.swapped,
         },
         chamfer: d.chamfer.as_ref().map(chamfer),
+        square_to_edge: d.square_to_edge,
     }
 }
 
@@ -220,6 +221,7 @@ fn record_definition(d: kb::BlendDefinitionRecord) -> r::BlendDefinitionRecord {
             swapped: d.map.swapped,
         },
         chamfer: d.chamfer.map(record_chamfer),
+        square_to_edge: d.square_to_edge,
     }
 }
 
@@ -547,6 +549,7 @@ mod tests {
                 wedge: 0.,
                 kind: r::ChamferKindRecord::Setbacks,
             }),
+            square_to_edge: false,
         }));
         assert_eq!(record_blend(blend(&d)), d);
     }
@@ -607,6 +610,7 @@ mod tests {
                 wedge: 1.5,
                 kind: r::ChamferKindRecord::Offsets,
             }),
+            square_to_edge: false,
         };
         let procedural = r::BlendDefinition::Procedural(Box::new(r::BlendDefinitionRecord {
             supports: [

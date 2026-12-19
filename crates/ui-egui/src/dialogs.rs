@@ -8562,7 +8562,7 @@ fn remembered_extra_keys(kind: &Kind) -> &'static [&'static str] {
         Some("solid.extrude") => &["convention"],
         Some("solid.revolve") => &["angle2", "direction"],
         Some("solid.shell") => &["direction", "tangent_chain"],
-        Some("solid.fillet") => &["type", "fit", "corner", "radius2", "mid", "radii", "swap_ends", "smooth"],
+        Some("solid.fillet") => &["type", "fit", "corner", "radius2", "mid", "radii", "swap_ends", "smooth", "section"],
         Some("solid.mirror") => &["combine"],
         Some("solid.pattern.rectangular") => {
             &["alignment", "reversed", "alignment2", "reversed2", "distance1", "distance2", "copy_at_end1", "copy_at_end2", "join"]
@@ -11130,6 +11130,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     let swap = d.extra.get("swap_ends").and_then(Value::as_bool).unwrap_or(false);
                     if let Some((a, b)) = ends {
                         p["start"] = pt(if swap { b } else { a });
+                    }
+                    if d.extra.get("section").and_then(Value::as_str) == Some("square_to_edge") {
+                        p["section"] = json!("square_to_edge");
                     }
                     let mids = mid_points(&d.extra);
                     if style == Some("variable") && !mids.is_empty() {
@@ -14405,8 +14408,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     d.extra.insert("fit".into(), json!(mode));
                 }
             }
-            // Non-constant fillets restore their section and sizing controls.
+            // Non-constant fillets restore their section and sizing controls. What a variable
+            // radius measures is the feature's own: a remembered choice from another fillet
+            // never carries into it (rolling ball, the default, is no entry).
             if let FeatureKind::Fillet { style, .. } = &f.kind {
+                d.extra.remove("section");
                 match style {
                     FilletStyle::Constant => {}
                     FilletStyle::Curvature => {
@@ -14422,7 +14428,10 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                             *flip = *swapped;
                         }
                     }
-                    FilletStyle::Variable { start, .. } | FilletStyle::Spline { start, .. } => {
+                    FilletStyle::Variable { start, section, .. } | FilletStyle::Spline { start, section, .. } => {
+                        if !section.is_rolling_ball() {
+                            d.extra.insert("section".into(), json!("square_to_edge"));
+                        }
                         match style {
                             FilletStyle::Variable { radius2, mid, smooth, .. } => {
                                 d.extra.insert("type".into(), json!("variable"));

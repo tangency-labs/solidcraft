@@ -517,7 +517,9 @@ pub struct StationMemo {
 /// resolved as a series in s at this station, c6d9b9a); n = 1, the rational quadratic arc
 /// from the first rail to the second on the circle the balls' envelope touches the ball
 /// along: about `m + ((rho - m) . m' / m' . m') m'`, in the plane square to the spine's
-/// tangent `m'`, weights 1, `cos(theta / 2)`, 1.
+/// tangent `m'`, weights 1, `cos(theta / 2)`, 1; for a round square to its edge (not the
+/// fork's, [`BlendDefinition::square_to_edge`]) about `m` itself, in the plane square to the
+/// leader that holds `m` and both feet.
 ///
 /// # Errors
 ///
@@ -910,8 +912,13 @@ pub fn evaluate_definition(
         let rho2 = tv_of(f1, 0, ls, lt);
         let inv_dd = t2_pow(&tv_dot(&sd, &sd), -1.0)?;
         // the touch circle's centre: the ball's moved along m' by
-        // (rho - m) . m' / m' . m' (zero where r is constant)
-        let mc = sm.add(&sd.times(&tv_dot(&rho1.sub(&sm), &sd).mul(&inv_dd)));
+        // (rho - m) . m' / m' . m' (zero where r is constant); a round square to its edge
+        // (not the fork's): the ball's centre, the circle in the plane square to the leader
+        let mc = if def.square_to_edge {
+            sm
+        } else {
+            sm.add(&sd.times(&tv_dot(&rho1.sub(&sm), &sd).mul(&inv_dd)))
+        };
         let b1 = rho1.sub(&mc);
         let b2 = rho2.sub(&mc);
         let i1 = t2_pow(&tv_dot(&b1, &b1), -0.5)?;

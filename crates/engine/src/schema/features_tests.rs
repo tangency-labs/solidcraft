@@ -297,6 +297,7 @@ fn schemas_and_the_key_check_agree() {
             "radii",
             "radius",
             "radius2",
+            "section",
             "setbacks",
             "smooth",
             "start",

@@ -523,15 +523,31 @@ impl FilletSurfaceGenerator {
                 ));
             }
         }
-        // (a round square to its edge: the circles in its stations' planes, about the
-        // centre line through both rails)
-        if let (Self::Circular(g), Some(ball), Some(center)) =
+        // (not the fork's: a round square to its edge whose definition was not made is its
+        // closed form between two planes along a straight edge, exact; anything else would be
+        // a skin of its stations' circles with no definition nor certificate, so it is
+        // refused, not left unproved)
+        if let (Self::Circular(_), Some(ball), Some(center)) =
             (&*self, ball, center_line.as_deref_mut())
         {
             if ball.square_to_edge() {
-                return g
-                    .create_surface_of_sections(k, approx_tol_3d, false, center, rail1, rail2)
-                    .map(|s| (Surface::from(s), None));
+                use crate::blend::fillet_standard_solver::square_plane_round::plane_round_square_to_edge;
+                return match plane_round_square_to_edge(
+                    k,
+                    approx_tol_3d,
+                    center,
+                    [rail1, rail2],
+                    [uv1, uv2],
+                    points,
+                    surfaces,
+                    ball,
+                )? {
+                    Some(s) => Ok((s, None)),
+                    None => Err(SolidError::surface(
+                        OP,
+                        crate::error::surface::SurfaceFailure::NetNotCertified,
+                    )),
+                };
             }
         }
         let uv = [uv1, uv2];

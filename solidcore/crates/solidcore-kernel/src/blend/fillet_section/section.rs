@@ -239,6 +239,11 @@ pub struct GnLawRound<'a> {
     /// Not the fork's (#430): the t the round runs over, within the points' (`None`: the
     /// points', as the fork's); the points about its ends seed its end stations there.
     pub range: Option<Extent1d>,
+    /// The fork's: the section is the circle along which the balls' envelope touches the
+    /// ball (the rolling ball). Not the fork's, `false`: the circle about the ball's centre in
+    /// the plane square to the leader (a round square to its edge,
+    /// [`crate::blend::fillet_law::RoundSection::SquareToEdge`]).
+    pub touch: bool,
 }
 
 /// What `Build` makes: the surface, and with a law and `bReplaceRails` the centre line it
@@ -321,13 +326,18 @@ fn solve_top(
 
 /// The radius, or how the station closes, as the point solve and the enclosure of the same
 /// station take it.
+///
+/// `touch`: with a law, its section is the circle along which the balls' envelope touches the
+/// ball; else the circle about the ball's centre square to the leader (a round square to its
+/// edge).
 pub(crate) fn section_law(
     curve: Option<&BSplineCurve>,
     chamfer: Option<ChamferDefinition>,
     shared: Option<SharedProfile>,
+    touch: bool,
 ) -> Result<Option<GnLaw<'_>>> {
     match curve {
-        Some(curve) => Ok(Some(GnLaw::of(curve)?)),
+        Some(curve) => Ok(Some(GnLaw::of_section(curve, touch)?)),
         None => Ok(chamfer
             .and_then(ChamferDefinition::station_setbacks)
             .map(GnLaw::EqualSetback)
@@ -1655,6 +1665,8 @@ impl GnSectionFsg {
                 "a radius law is for the ball's circle",
             ));
         }
+        // (with a law, the touch circle or the circle square to the leader)
+        let touch = law_round.is_some_and(|l| l.touch);
         let leader: &BSplineCurve = law_round.map_or(center, |l| l.leader);
         let n = self.order;
         let exact_circle = n == 1 && self.arcs.is_exact_circle();
@@ -1876,7 +1888,7 @@ impl GnSectionFsg {
         } else {
             None
         };
-        let gn_law = section_law(law_round.map(|l| l.law), chamfer, shared)?;
+        let gn_law = section_law(law_round.map(|l| l.law), chamfer, shared, touch)?;
         let gn_law = gn_law.as_ref();
 
         // every station's feet and their series: values and s-derivatives (sigma order
@@ -1964,17 +1976,7 @@ impl GnSectionFsg {
 
         // the certificate
         let (mut stations, bound, spans, [certifications, halvings]) = self.certify(
-            k,
-            faces,
-            leader,
-            stations,
-            r,
-            side,
-            tr,
-            tol,
-            equal_area,
-            gn_law,
-            law_round.is_some(),
+            k, faces, leader, stations, r, side, tr, tol, equal_area, gn_law, touch,
         )?;
         self.certified_bound = bound;
         self.certified_spans = spans;
@@ -2054,7 +2056,7 @@ impl GnSectionFsg {
             n,
             thumbweight: self.thumbweight,
             equal_area,
-            law: law_round.is_some(),
+            law: touch,
         };
         let mut rows = Vec::new();
         for st in &stations {
@@ -2227,6 +2229,10 @@ impl GnSectionFsg {
         let mut blend = ProceduralBlend::create(k, &surface, &input, |order, w| {
             Self::is_valid(order as usize, w)
         })?;
+        // (a law's section square to the leader: a round square to its edge)
+        if law_round.is_some() && !touch {
+            blend.set_square_to_edge(true);
+        }
         // its bound sampled, not proved ("Certify geometry" off): marked so a reader proves it
         if k.uncertified() {
             blend.mark_uncertified();

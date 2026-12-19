@@ -114,6 +114,7 @@ fn to_record_at(k: &Kernel, pb: &ProceduralBlend, depth: u32) -> Result<Procedur
                 swapped: d.swapped,
             },
             chamfer: d.chamfer.map(chamfer_record),
+            square_to_edge: d.square_to_edge,
         },
         net: surface_record(pb.net())?,
     })
@@ -611,6 +612,9 @@ fn from_record_at(k: &Kernel, rec: &ProceduralBlendRecord, depth: u32) -> Result
     pb.def.map_a = d.map.a;
     pb.def.map_b = d.map.b;
     pb.def.swapped = d.map.swapped;
+    if d.square_to_edge && pb.def.law.is_some() {
+        pb.def.square_to_edge = true;
+    }
     Ok(pb)
 }
 

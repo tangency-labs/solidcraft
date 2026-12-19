@@ -263,7 +263,7 @@ mod tests {
         let corner_edges = [Vec3::new(5.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.0, 0.0, 15.0)];
         let corner = [(Vec3::new(0.0, 0.0, 0.0), 3.0)];
         // A radius that varies along the edge, alone and as a chain; a tapered and a chord round.
-        let law = RadiusSpline { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], radii: vec![1.0, 2.5] };
+        let law = RadiusSpline { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], radii: vec![1.0, 2.5], section: Default::default() };
         let start = Vec3::new(0.0, 0.0, 0.0);
         let want_variable = fillet_variable_spline(&solid, edge[0], start, &law).unwrap();
         let want_chain = fillet_variable_spline_chain(&solid, &edge, start, &law).unwrap();
