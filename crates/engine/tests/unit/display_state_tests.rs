@@ -554,3 +554,33 @@ fn designs_that_differ_only_in_display_states_are_not_equal() {
     other.config_display_states.insert(1, vec![with_state.display_states[0].clone()]);
     assert_ne!(with_state, other, "a state kept for one configuration is a difference");
 }
+
+/// A joint origin hidden by name is part of what a state shows: it comes back with the state,
+/// and the state counts as shown only while the same origins are hidden.
+#[test]
+fn a_state_keeps_the_joint_origins_it_hid() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 10})).unwrap();
+    s.execute("joint.origin", &json!({"face": [0, 0, 10]})).unwrap();
+    s.execute("joint.origin", &json!({"face": [10, 0, 5]})).unwrap();
+    let origins: Vec<String> = s.doc.assembly.origins.iter().map(|o| o.name.clone()).collect();
+    assert_eq!(origins.len(), 2, "{origins:?}");
+    s.execute("browser.visibility", &json!({"items": origins, "visible": false})).unwrap();
+    assert_eq!(sorted(&s.visibility.hidden_joint_origins), sorted(&origins));
+
+    s.execute("display.save", &json!({"name": "Origins hidden"})).unwrap();
+    assert_eq!(s.active_display_state(), Some("Origins hidden"));
+
+    s.execute("browser.visibility", &json!({"items": origins, "visible": true})).unwrap();
+    assert!(s.visibility.hidden_joint_origins.is_empty());
+    assert_eq!(s.active_display_state(), None, "showing the origins again leaves the state");
+    s.execute("display.apply", &json!({"state": "Origins hidden"})).unwrap();
+    assert_eq!(sorted(&s.visibility.hidden_joint_origins), sorted(&origins));
+    assert_eq!(s.active_display_state(), Some("Origins hidden"));
+
+    // The same origins hidden in another order is the same view: apply leaves the list alone.
+    s.visibility.hidden_joint_origins.reverse();
+    let reversed = s.visibility.hidden_joint_origins.clone();
+    s.execute("display.apply", &json!({"state": "Origins hidden"})).unwrap();
+    assert_eq!(s.visibility.hidden_joint_origins, reversed);
+}
