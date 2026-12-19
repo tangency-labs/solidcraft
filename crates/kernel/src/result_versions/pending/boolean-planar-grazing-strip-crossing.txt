@@ -1,0 +1,1 @@
+boolean: drop certified grazing planar strip crossings beside an edge imprinted by a coincident pair (#35134)
