@@ -1064,6 +1064,8 @@ impl<'a> Track<'a> {
                 step,
                 joint: None,
                 condition: None,
+                closed: false,
+                offset: 0.0,
             });
         }
         if !(acc > 1e-9 && acc.is_finite()) {
@@ -1185,13 +1187,18 @@ impl<'a> Track<'a> {
 
     /// Normalised arc length at the curve's joints, in its current direction.
     fn joint_params(&self) -> Vec<f64> {
-        let mut raw = self.joints.clone();
-        // a closed curve of more than one piece joins its last piece to its first where it
-        // starts, which its seam need not be
-        if self.closed && self.pieces.len() >= 2 {
-            raw.push(0.0);
+        let mut out: Vec<f64> = self.joints.iter().map(|s| self.from_raw(*s)).collect();
+        // A closed curve runs on from its end into its start, where it may turn (pieces that
+        // join there, a drawn loop's corner), and its seam need not be there: its start is a
+        // joint too, unless it is the seam (within the gap breaks are told apart by), where the
+        // domain's ends already break it.
+        if self.closed {
+            let start = self.from_raw(0.0);
+            if start > BREAK_GAP && start < 1.0 - BREAK_GAP {
+                out.push(start);
+            }
         }
-        raw.into_iter().map(|s| self.from_raw(s)).collect()
+        out
     }
 
     /// Normalised arc length at table sample `i` of [`Track::polyline`].
@@ -2980,6 +2987,7 @@ fn construct<'a>(
         end_order_v,
         both,
         meet,
+        closed: _,
     } = network;
     let (nu, nv, size, end_order, end_order_v, both) =
         (*nu, *nv, *size, *end_order, *end_order_v, *both);
@@ -5567,7 +5575,9 @@ mod tests {
 
     /// The surface closes on itself across its seam in u: its first and last columns are one
     /// curve, and its first and second u-derivatives agree there (a periodic C2 cubic), at
-    /// eleven heights.
+    /// eleven heights. The seam rows equal the end values to rounding: an LU solve of a system
+    /// of a few hundred unknowns, its entries the basis values (at most 1), off by a few
+    /// hundred ulps of the derivative's size, far below 1e-9 of it.
     fn closes_round_in_u(s: &Surface) {
         let (du, dv) = domain(s);
         for k in 0..=10 {
@@ -5678,14 +5688,14 @@ mod tests {
     /// across a tube (it lies inside the network).
     #[test]
     fn closed_networks_that_are_not_built_are_refused_by_name() {
-        let meridian = |r: f64| {
-            curve(move |t| {
-                let a = std::f64::consts::TAU * t;
-                v(10.0 + r * a.cos(), 0.0, r * a.sin())
-            })
-        };
+        // a meridian of the torus whose tube is centred on the circle of radius 11 in z = 0:
+        // it crosses both rings, of radius 10 and 12, in that plane
+        let meridian = curve(|t| {
+            let a = std::f64::consts::TAU * t;
+            v(11.0 + a.cos(), 0.0, a.sin())
+        });
         assert_eq!(
-            refused(vec![ring(10.0, 0.0, 0.0, 1.0), ring(12.0, 0.0, 0.0, 1.0)], vec![meridian(1.0)]),
+            refused(vec![ring(10.0, 0.0, 0.0, 1.0), ring(12.0, 0.0, 0.0, 1.0)], vec![meridian]),
             NetworkSurfaceRefusal::ClosedBothWays { u: u_id(0), v: v_id(0) }
         );
         assert_eq!(
@@ -9492,7 +9502,7 @@ mod tests {
                 [Vec::new(), Vec::new()],
             ),
         ];
-        let r = fit_direction(&Kernel::default(), &[0.0, 1.0], [2, 0], &mut targets);
+        let r = fit_direction(&Kernel::default(), &[0.0, 1.0], [2, 0], &mut targets, false);
         assert!(
             matches!(
                 r,
@@ -9520,7 +9530,7 @@ mod tests {
             ),
         ];
         let base = [0.0, 3e-4, 3.5e-4, 0.2, 0.4, 0.6, 0.8, 0.9, 1.0];
-        let r = fit_direction(&Kernel::default(), &base, [2, 0], &mut targets);
+        let r = fit_direction(&Kernel::default(), &base, [2, 0], &mut targets, false);
         let first = r.as_ref().map(|(space, _)| {
             let mut k = space.knots().to_vec();
             k.dedup();
@@ -9565,7 +9575,8 @@ mod tests {
                 joints: Vec::new(),
                 lean: [Some(lean), None],
             }];
-            fit_direction(&Kernel::default(), &[0.0, 1.0], [1, 0], &mut targets).map(|_| "fitted")
+            fit_direction(&Kernel::default(), &[0.0, 1.0], [1, 0], &mut targets, false)
+                .map(|_| "fitted")
         };
         let r = fitted(0.0, 1e-3);
         assert!(r.is_ok(), "{r:?}");

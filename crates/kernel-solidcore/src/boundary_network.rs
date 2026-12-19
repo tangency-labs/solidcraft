@@ -380,8 +380,23 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
         // surface as their tolerance: the B-rep states the construction's real error, and a
         // body built on the same curve is sewn to it within that tolerance.
         let (made, tolerance) = face_of(&surface, &corners, &[])?;
+        // The sides: the first and last curves each way; on a tube, its two end rings and its
+        // seam (the first curve across), the other curves across lying inside it.
+        let mut tube = None;
+        if closed_round(&surface) {
+            let mut rings_u = false;
+            for c in u {
+                rings_u |= is_ring(c)?;
+            }
+            tube = Some(rings_u);
+        }
+        let sides = match tube {
+            Some(true) => [u.first(), u.last(), v.first(), None],
+            Some(false) => [v.first(), v.last(), u.first(), None],
+            None => [u.first(), u.last(), v.first(), v.last()],
+        };
         let mut boundary: Vec<&BoundaryCurve> = Vec::new();
-        for c in [u.first(), u.last(), v.first(), v.last()].into_iter().flatten() {
+        for c in sides.into_iter().flatten() {
             if !boundary.iter().any(|b| std::ptr::eq(*b, c)) {
                 boundary.push(c);
             }
@@ -409,6 +424,24 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
             return Ok(made);
         }
         face_of(&surface, &corners, &inputs).map(|(body, _)| body)
+    }
+}
+
+/// Whether the surface closes round on itself: its first and last columns, or rows, the same
+/// points (as the network makes a tube's).
+fn closed_round(s: &NurbsSurface) -> bool {
+    let [nu, nv] = s.count();
+    let eq = |a: HPointPair| a.0.project().zip(a.1.project()).is_some_and(|(p, q)| p.dist(q) <= 0.0);
+    (nu >= 2 && (0..nv).all(|j| eq((s.point(0, j), s.point(nu - 1, j))))) || (nv >= 2 && (0..nu).all(|i| eq((s.point(i, 0), s.point(i, nv - 1)))))
+}
+
+type HPointPair = (solidcraft_geom::bspline::HPoint, solidcraft_geom::bspline::HPoint);
+
+/// Whether the boundary curve `c` is closed (its pieces leave no free end): a ring round a tube.
+fn is_ring(c: &BoundaryCurve) -> Result<bool> {
+    match input_curves(c)? {
+        Some(curves) => Ok(free_ends(&c.label, &curves)?.is_empty()),
+        None => Ok(false),
     }
 }
 
@@ -721,15 +754,14 @@ fn face_of(s: &NurbsSurface, corners: &[Vec3], inputs: &[(Option<[Vec3; 2]>, f64
         (row(nv - 1), ku, [3, 2], false, [None, Some(v1)]),
         (column(0), kv, [0, 3], false, [Some(u0), None]),
     ];
-    // A side is collapsed where its whole curve is one point; a side whose ends meet but whose
-    // curve moves is a ring, the seam of a tube across it.
-    let collapsed: Vec<bool> =
-        sides.iter().map(|(ctrl, _, [a, ..], ..)| ctrl.iter().all(|p| p.project().is_some_and(|q| q.dist(c[*a]) <= size * 1e-9))).collect();
-    // Opposite sides that are one curve: the seam of a surface closed round (the network makes
-    // them equal exactly). Each side's partner across the face, where they are.
+    // Sides whose ends meet: collapsed to a point, or a ring round a tube.
+    let ends_meet: Vec<bool> = sides.iter().map(|(_, _, [a, z], ..)| c[*a].dist(c[*z]) <= size * 1e-9).collect();
+    // Opposite sides that are one curve, their ends apart: the seam of a surface closed round
+    // (the network makes them equal exactly). Each side's partner across the face, where they
+    // are.
     let same = |x: usize, y: usize| match (sides.get(x), sides.get(y)) {
         (Some((p, ..)), Some((q, ..))) => {
-            !collapsed.get(x).copied().unwrap_or(true)
+            !ends_meet.get(x).copied().unwrap_or(true)
                 && p.len() == q.len()
                 && p.iter().zip(q).all(|(a, b)| a.project().zip(b.project()).is_some_and(|(a, b)| a.dist(b) <= 0.0))
         }
@@ -740,6 +772,20 @@ fn face_of(s: &NurbsSurface, corners: &[Vec3], inputs: &[(Option<[Vec3; 2]>, f64
     const NEXT: [usize; 4] = [1, 2, 3, 0];
     let partner: [Option<usize>; 4] = ACROSS.map(|other| same(ACROSS[other], other).then_some(other));
     let ring = |k: usize| NEXT.get(k).and_then(|n| partner.get(*n)).is_some_and(Option::is_some);
+    // A side is collapsed where its ends meet (as it always was); across a seam, where its ends
+    // always meet, only where its whole curve is one point (a cone's apex), and otherwise it is
+    // a ring.
+    let collapsed: Vec<bool> = sides
+        .iter()
+        .enumerate()
+        .map(|(k, (ctrl, _, [a, ..], ..))| {
+            if ring(k) {
+                ctrl.iter().all(|p| p.project().is_some_and(|q| q.dist(c[*a]) <= size * 1e-9))
+            } else {
+                ends_meet.get(k).copied().unwrap_or(false)
+            }
+        })
+        .collect();
     // Two sides left at least: a lens (the two opposite sides, or two beside each other, shrunk).
     if collapsed.iter().filter(|x| !**x).count() < 2 {
         return Err(KernelError::Invalid("not supported yet: a boundary surface with fewer than two sides left".into()));

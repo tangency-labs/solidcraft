@@ -1,0 +1,1 @@
+make: a curve network whose curves of one direction are closed builds a tube, periodic round them, where it was refused (#34061)
