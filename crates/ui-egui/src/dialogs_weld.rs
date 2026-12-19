@@ -15,7 +15,10 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<crate::selection::Se
     (id == "weld.create").then(|| {
         let mut state = WeldDialog::default();
         state.panel.number = next_number(app);
-        state.panel.symbol_standard = if solidcraft_engine::doc::weld::SYMBOL_STANDARDS.contains(&app.preferences.weld_symbol_standard.as_str()) {
+        // The design's standard (W42), else the preference.
+        state.panel.symbol_standard = if let Some(standard) = &app.session.doc.weld_standard {
+            standard.clone()
+        } else if solidcraft_engine::doc::weld::SYMBOL_STANDARDS.contains(&app.preferences.weld_symbol_standard.as_str()) {
             app.preferences.weld_symbol_standard.clone()
         } else {
             "iso2553_2019_a".into()

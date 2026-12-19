@@ -264,6 +264,24 @@ fn weld_tack_modes_and_butt_choices_save_only_applicable_dimensions() {
     assert_eq!(p["symbol_standard"], "aws_a2_4_2020");
 }
 
+/// W42 (#24180): a design with a weld standard of its own starts the panel on it, whatever the
+/// preference; without one, the preference as before.
+#[test]
+fn a_design_s_weld_standard_starts_the_panel_over_the_preference() {
+    let mut app = app();
+    crate::prefs::control(&mut app, &json!({"weld_symbol_standard":"iso2553_2019_b"})).unwrap();
+    let standard = |app: &SolveApp| {
+        let (kind, _) = start(app, "weld.create").unwrap();
+        let Kind::Weld(dialog) = kind else { panic!() };
+        dialog.panel.symbol_standard
+    };
+    assert_eq!(standard(&app), "iso2553_2019_b");
+    app.session.execute("weld.standard", &json!({"standard":"aws_a2_4_2020"})).unwrap();
+    assert_eq!(standard(&app), "aws_a2_4_2020");
+    app.session.execute("weld.standard", &json!({"clear":true})).unwrap();
+    assert_eq!(standard(&app), "iso2553_2019_b");
+}
+
 #[test]
 fn weld_standard_preference_is_validated_reset_on_design_and_copied_at_start() {
     let mut app = app();
