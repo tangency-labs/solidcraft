@@ -2237,11 +2237,10 @@ pub(crate) fn locate_offset_face_on_body(doc: &crate::Document, st: &ModelState,
     }
     let mut found = None;
     for (i, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh() && body.is_none_or(|owner| b.name == owner)) {
-        let Some(origin) = b.names.origin.as_ref() else { continue };
+        // The body's last feature is the Cylinder that made it as a new body, so nothing has
+        // changed it since. This reads the design alone, so a body detached for the cache
+        // qualifies too and no body is kept out of the cache for it.
         let Some(producer) = doc.feature(b.feature) else { continue };
-        if origin.feature.id != producer.id || origin.before.body(&b.name).is_some() {
-            continue;
-        }
         if !matches!(producer.kind, crate::FeatureKind::Cylinder { operation: crate::Operation::NewBody, .. }) {
             continue;
         }
