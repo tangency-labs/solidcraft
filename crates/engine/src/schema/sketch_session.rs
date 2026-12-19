@@ -125,12 +125,16 @@ fn entity_ids<'de, D: Deserializer<'de>>(d: D, key: &str, empty: &str) -> Result
     if list.is_empty() { Err(refuse(empty)) } else { Ok(Some(EntityIds(list))) }
 }
 
+/// What `sketch.construction` needs, in the handler's words. The handler refuses a call whose
+/// `curves` and `points` both list nothing; the schema refuses an empty list with the same words.
+pub(crate) const CONSTRUCTION_IDS_FORM: &str = "`curves` or `points` must list ids";
+
 fn curves<'de, D: Deserializer<'de>>(d: D) -> Result<Option<EntityIds>, D::Error> {
-    entity_ids(d, "curves", "`curves` must list curve ids")
+    entity_ids(d, "curves", CONSTRUCTION_IDS_FORM)
 }
 
 fn construction_points<'de, D: Deserializer<'de>>(d: D) -> Result<Option<EntityIds>, D::Error> {
-    entity_ids(d, "points", "`points` must list point ids")
+    entity_ids(d, "points", CONSTRUCTION_IDS_FORM)
 }
 
 fn entities<'de, D: Deserializer<'de>>(d: D) -> Result<Option<EntityIds>, D::Error> {
@@ -563,7 +567,7 @@ pub struct ConstructionParams {
 /// What `sketch.construction` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ConstructionResult {
-    /// How many curves changed.
+    /// How many curves and points changed.
     pub changed: usize,
     /// Whether they are construction now.
     pub construction: bool,
@@ -579,7 +583,9 @@ pub struct ConstructionResult {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = entities_required)]
 pub struct DeleteParams {
-    /// Keep identifiable surviving projection edges linked. Default: false, break the remaining link.
+    /// Keep identifiable surviving projection edges linked. Default: false, break the remaining
+    /// link; but true when the delete takes the last piece cut from a projected edge, so the link
+    /// stays for its other edges.
     #[serde(default)]
     pub preserve_projection_link: bool,
     // Optional in the type and required in the schema (`entities_required`).
