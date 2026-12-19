@@ -108,6 +108,53 @@ pub(crate) fn sample_edge_sized(b: &brep::Brep, ei: usize, rules: &Rules, h: f64
     // A closed curve's chord between its ends is empty: start it from a few segments. An open
     // one starts whole, so an arc the tolerance leaves flat stays one segment.
     let initial: u32 = if edge.vertices[0] == edge.vertices[1] { 4 } else { 1 };
+    // On a cone a straight segment in the face's (angle, height) chart bows
+    // between its ends. A plane cut at a slant to the axis can be nearly
+    // straight in 3D, so curve sag alone misses this: the cone's mesh then
+    // leaves the plane between the shared nodes. Limit how far the chart
+    // midpoint of two nodes lies off the plane before either face takes them,
+    // to 5 microns even for a coarse view. A plane square to the axis cuts
+    // the cone along a circle, which the chart follows exactly: such an edge
+    // keeps the sampling below.
+    const MAX_TRIM_GAP: f64 = 0.005;
+    let surfaces = || edge.uses.iter().filter_map(|u| b.faces.get(u.face as usize).map(|f| &f.surface));
+    let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+    if let Some(frame) = surfaces().find_map(|s| match s {
+        brep::Surface::Cone { frame, .. } => Some(frame),
+        _ => None,
+    }) {
+        let (origin, axis) = (v(frame.origin), v(frame.x_axis).cross(v(frame.y_axis)));
+        let slanted = surfaces().find_map(|s| {
+            let (p, n) = match s {
+                brep::Surface::Plane { origin, u_axis, v_axis } => (v(*origin), v(*u_axis).cross(v(*v_axis))),
+                brep::Surface::PlaneThrough { origin, u_point, v_point } => {
+                    (v(*origin), (v(*u_point) - v(*origin)).cross(v(*v_point) - v(*origin)))
+                }
+                _ => return None,
+            };
+            let n = n.normalized()?;
+            (n.cross(axis).len() > 1e-9).then_some((p, n))
+        });
+        if let Some((plane, normal)) = slanted {
+            // The cone's point halfway between two of its points in its chart: the mean height,
+            // the mean radius (the radius is linear in the height) and the mean angle.
+            let chart_mid = |a: Vec3, b: Vec3| {
+                let (ha, hb) = ((a - origin).dot(axis), (b - origin).dot(axis));
+                let (ra, rb) = (a - origin - axis * ha, b - origin - axis * hb);
+                let towards = (ra.normalized()? + rb.normalized()?).normalized()?;
+                Some(origin + axis * (0.5 * (ha + hb)) + towards * (0.5 * (ra.len() + rb.len())))
+            };
+            let limit = rules.tol.min(MAX_TRIM_GAP);
+            let local = |a: Vec3, b: Vec3| {
+                let side = super::size::local(h, size_at, (a + b) * 0.5);
+                // No chart midpoint (at the apex, or half a turn apart): the quarter-turn rule
+                // splits the segment anyway.
+                let gap = chart_mid(a, b).map_or(0.0, |m| (m - plane).dot(normal).abs());
+                if gap > limit { side.min(a.dist(b) * (limit / gap).sqrt()) } else { side }
+            };
+            return bisect_at(&at, [t0, t1], [front, back], initial, rules, &local);
+        }
+    }
     match size_at {
         None => bisect(&at, [t0, t1], [front, back], initial, rules, h),
         Some(f) => bisect_at(&at, [t0, t1], [front, back], initial, rules, &|pa: Vec3, pb: Vec3| super::size::local(h, Some(f), (pa + pb) * 0.5)),
