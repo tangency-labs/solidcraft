@@ -334,6 +334,23 @@ pub static FORMATS: &[FormatSpec] = &[
         // write a new FreeCAD file yet.
         export: Some(ExportSpec { command: "file.export", format: None, options: &[], scope: ExportScope::Bodies, lossless: false }),
     },
+    // Local build: SolidWorks and Fusion read through cadmpeg's codecs, import only.
+    FormatSpec {
+        id: "sldprt",
+        label: "SolidWorks part",
+        extensions: &["sldprt"],
+        role: Role::Artifact,
+        import: Some(ImportSpec { target: ImportTarget::Brep, options: BREP_IMPORT, native_only: true }),
+        export: None,
+    },
+    FormatSpec {
+        id: "f3d",
+        label: "Autodesk Fusion",
+        extensions: &["f3d", "f3z"],
+        role: Role::Artifact,
+        import: Some(ImportSpec { target: ImportTarget::Brep, options: BREP_IMPORT, native_only: true }),
+        export: None,
+    },
     FormatSpec {
         id: "kicad",
         label: "KiCad PCB",
@@ -595,7 +612,7 @@ pub fn import_filters(native: bool) -> Vec<(&'static str, Vec<&'static str>)> {
         match import.target {
             ImportTarget::Design => add("SolidCraft design (container or JSON)", f.extensions),
             ImportTarget::Drawing => add(f.label, f.extensions),
-            ImportTarget::Brep if import.native_only => add("FreeCAD and Rhino", f.extensions),
+            ImportTarget::Brep if import.native_only && matches!(f.id, "fcstd" | "3dm") => add("FreeCAD and Rhino", f.extensions),
             ImportTarget::Brep => add(f.label, f.extensions),
             ImportTarget::Kicad => add(f.label, f.extensions),
             // An OpenUSD scene is read as meshes, but it is its own kind of file to most people.

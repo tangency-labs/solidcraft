@@ -19,7 +19,7 @@
 //! compare with our own STEP reader, without changing that reader.
 
 /// File extensions read through cadmpeg (lower case).
-pub const NATIVE_CAD_EXTS: [&str; 2] = ["fcstd", "3dm"];
+pub const NATIVE_CAD_EXTS: [&str; 5] = ["fcstd", "3dm", "sldprt", "f3d", "f3z"];
 
 /// Is this a FreeCAD or Rhino file name (any case)?
 pub fn is_native_cad_path(path: &str) -> bool {
@@ -476,11 +476,13 @@ pub fn native_cad_records(bytes: &[u8], file: &str) -> Result<RecordsRead, Strin
     let name = file_name(file);
     let ext = extension(&name);
     if !NATIVE_CAD_EXTS.contains(&ext.as_str()) {
-        return Err(format!("{name}: not supported (FreeCAD .FCStd and Rhino .3dm only)"));
+        return Err(format!("{name}: not supported (FreeCAD .FCStd, Rhino .3dm, SolidWorks .sldprt and Fusion .f3d/.f3z only)"));
     }
     let format = match solidcraft_cadmpeg::detect(bytes) {
-        Some(f @ (Format::FreeCad | Format::Rhino)) => f,
+        Some(f @ (Format::FreeCad | Format::Rhino | Format::SolidWorks | Format::Fusion)) => f,
         _ if ext == "fcstd" => Format::FreeCad,
+        _ if ext == "sldprt" => Format::SolidWorks,
+        _ if ext == "f3d" || ext == "f3z" => Format::Fusion,
         _ => Format::Rhino,
     };
     solidcraft_cadmpeg::import(bytes, format, &cadmpeg_options(&name)).map(records_read).map_err(|e| e.to_string())

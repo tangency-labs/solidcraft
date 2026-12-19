@@ -31,7 +31,7 @@ fn decode(name: &str, ext: &str, bytes: &[u8], codecs: &[&str], max_bytes: u64) 
 /// reader keeps in their source form are restated as the sweeps the writer writes exactly.
 pub fn restate_as_step(name: &str, bytes: &[u8], max_bytes: u64) -> Result<(String, Vec<String>), String> {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
-    let (format, decoded) = decode(name, &ext, bytes, &["fcstd", "rhino"], max_bytes)?;
+    let (format, decoded) = decode(name, &ext, bytes, &["fcstd", "rhino", "sldprt", "f3d"], max_bytes)?;
     let (mut ir, report, fidelity) = decoded.into_parts();
     crate::decode::hide_binders(&mut ir);
     crate::decode::fold_freecad_bodies(&mut ir);

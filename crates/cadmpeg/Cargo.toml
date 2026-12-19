@@ -41,7 +41,7 @@ thiserror = { workspace = true }
 # `iges` writes IGES when "Export STEP and IGES with cadmpeg" is on (no IGES import route).
 cadmpeg-core = "=0.7.3"
 cadmpeg-ir = "=0.7.3"
-cadmpeg-registry = { version = "=0.7.3", default-features = false, features = ["fcstd", "iges", "rhino", "step", "usd"] }
+cadmpeg-registry = { version = "=0.7.3", default-features = false, features = ["fcstd", "iges", "rhino", "step", "usd", "sldprt", "f3d"] }
 
 [dev-dependencies]
 png = { workspace = true }
