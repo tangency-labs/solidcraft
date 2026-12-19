@@ -1,0 +1,1 @@
+boolean: a sheet-metal cut by a tool whose extrusion caps are gone now takes the tool's proved prism section when that section has arcs or the tool is large, where it fell back before (#34287)

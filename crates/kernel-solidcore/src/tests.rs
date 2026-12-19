@@ -859,6 +859,72 @@ fn tapered_extrude_closes_a_narrow_slot_and_refuses_a_closing_hole() {
     assert!(e.to_string().contains("the taper closes the profile"), "{e}");
 }
 
+/// A regular tetrahedron (corners (3, 3, 3), (3, -3, -3), (-3, 3, -3), (-3, -3, 3), edge
+/// e = 6 sqrt 2) grown by d = 1, rounded: every point within 1 of it. Steiner's formula gives
+/// V = V0 + S d + (6 e th / 2) d^2 + 4 pi d^3 / 3 and A = S + 6 e th d + 4 pi d^2, with
+/// V0 = e^3 / (6 sqrt 2) = 72, S = sqrt 3 e^2 = 72 sqrt 3 and th = pi - acos(1/3), the turn
+/// across each edge. Each corner's ball is a spherical triangle whose sides span acos(-1/3),
+/// 109.47 degrees, past a quarter turn: the middle of a side lies 125.26 degrees from the
+/// opposite corner. The sphere revolved from a corner reached only 109.47 degrees, so each
+/// ball missed the middle of the side opposite its pole. That side's trim was 0.27 off the
+/// sphere, and the edge's tolerance grew to 1.1 mm to cover it (a body of tolerance 1e-7
+/// that STEP read-back refuses for an edge tolerance over 1 mm).
+#[test]
+fn a_regular_tetrahedron_grown_keeps_tight_edges_at_its_corner_balls() {
+    let corners = [[3.0, 3.0, 3.0], [3.0, -3.0, -3.0], [-3.0, 3.0, -3.0], [-3.0, -3.0, 3.0]];
+    let s = 27f64.sqrt();
+    let faces: Vec<HalfSpace> = corners.iter().map(|c| HalfSpace { n: Vec3::new(-c[0] / s, -c[1] / s, -c[2] / s), d: 3f64.sqrt() }).collect();
+    let tet = convex_polyhedron(&faces).unwrap();
+    let grown = offset_solid(&tet, 1.0, true).unwrap_or_else(|e| panic!("{e}"));
+    let e = 6.0 * 2f64.sqrt();
+    let th = PI - (1.0f64 / 3.0).det_acos();
+    let (v0, s0) = (e * e * e / (6.0 * 2f64.sqrt()), 3f64.sqrt() * e * e);
+    let want_v = v0 + s0 + 3.0 * e * th + 4.0 * PI / 3.0;
+    let want_a = s0 + 6.0 * e * th + 4.0 * PI;
+    let m = measure(&grown).unwrap();
+    assert!(rel(m.volume, want_v) < 1e-9, "V {} vs {want_v}", m.volume);
+    assert!(rel(m.area, want_a) < 1e-9, "A {} vs {want_a}", m.area);
+    let record = grown.record();
+    assert_eq!(record.faces.len(), 14);
+    let worst = record.edges.iter().map(|edge| edge.tolerance).fold(0.0, f64::max);
+    assert!(worst < 1e-6, "an edge's tolerance grew to {worst}");
+    let worst = record.vertices.iter().map(|v| v.tolerance).fold(0.0, f64::max);
+    assert!(worst < 1e-6, "a vertex's tolerance grew to {worst}");
+}
+
+/// The regular tetrahedron of the test above filleted r = 1 on all six edges, the fillet's
+/// rolling-ball corners at its four corners (the corner balls the change above builds, here
+/// through the blend). Its inradius is sqrt 3, so every point of it more than 1 inside lies in
+/// the tetrahedron of inradius sqrt 3 - 1 (edge e' = e (1 - 1 / sqrt 3)), and the filleted body
+/// is that one grown by 1: Steiner's V = e'^3 / (6 sqrt 2) + sqrt 3 e'^2 + 3 e' th + 4 pi / 3 and
+/// A = sqrt 3 e'^2 + 6 e' th + 4 pi, th = pi - acos(1/3), with every edge and vertex tight.
+#[test]
+fn a_regular_tetrahedron_filleted_on_every_edge_is_the_inner_one_grown() {
+    let corners = [[3.0, 3.0, 3.0], [3.0, -3.0, -3.0], [-3.0, 3.0, -3.0], [-3.0, -3.0, 3.0]];
+    let s = 27f64.sqrt();
+    let faces: Vec<HalfSpace> = corners.iter().map(|c| HalfSpace { n: Vec3::new(-c[0] / s, -c[1] / s, -c[2] / s), d: 3f64.sqrt() }).collect();
+    let tet = convex_polyhedron(&faces).unwrap();
+    let mut mids = Vec::new();
+    for (i, a) in corners.iter().enumerate() {
+        for b in &corners[i + 1..] {
+            mids.push(Vec3::new((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0));
+        }
+    }
+    let round = fillet(&tet, &mids, 1.0).unwrap_or_else(|e| panic!("{e}"));
+    let e = 6.0 * 2f64.sqrt() * (1.0 - 1.0 / 3f64.sqrt());
+    let th = PI - (1.0f64 / 3.0).det_acos();
+    let want_v = e * e * e / (6.0 * 2f64.sqrt()) + 3f64.sqrt() * e * e + 3.0 * e * th + 4.0 * PI / 3.0;
+    let want_a = 3f64.sqrt() * e * e + 6.0 * e * th + 4.0 * PI;
+    let m = measure(&round).unwrap();
+    assert!(rel(m.volume, want_v) < 1e-9, "V {} vs {want_v}", m.volume);
+    assert!(rel(m.area, want_a) < 1e-9, "A {} vs {want_a}", m.area);
+    let record = round.record();
+    let worst = record.edges.iter().map(|edge| edge.tolerance).fold(0.0, f64::max);
+    assert!(worst < 1e-6, "an edge's tolerance grew to {worst}");
+    let worst = record.vertices.iter().map(|v| v.tolerance).fold(0.0, f64::max);
+    assert!(worst < 1e-6, "a vertex's tolerance grew to {worst}");
+}
+
 #[test]
 fn polyhedra_shell_and_draft() {
     let b = box_solid(Vec3::ZERO, Vec3::new(50.0, 40.0, 30.0)).unwrap();
@@ -4760,7 +4826,7 @@ fn a_foot_round_wider_than_a_narrow_concave_round_on_its_chain_is_refused_naming
     let chain = tangent_chain(&body, &[Vec3::new(-0.85, -15.48, 19.32)]).unwrap();
     assert_eq!(chain.len(), 14, "the foot: six sides, six corner rounds and the bar's seam twice");
     // solidcore's estimate is the narrow round's own 2 mm, which is itself refused there: the
-    // refusal says where and why and names no size, rather than one that does not build.
+    // refusal keeps that geometric upper bound but names no usable fit.
     for r in [8.0, 5.0] {
         let start = std::time::Instant::now();
         let estimated = solidcore_ops::with_estimated_sizes(|| fillet(&body, &chain, r));
@@ -4772,6 +4838,7 @@ fn a_foot_round_wider_than_a_narrow_concave_round_on_its_chain_is_refused_naming
         let Err(KernelError::TooLarge(why)) = refused else { panic!("{r}: refused as too large") };
         assert!(why.contains("the rolling ball does not fit a face it rolls on"), "{r}: {why}");
         assert_eq!(named_fit(&why), None, "{r}: {why}");
+        assert!(why.contains("the geometry limits the radius to 2 mm"), "{r}: {why}");
     }
     assert!(matches!(fillet(&body, &chain, 2.0), Err(KernelError::TooLarge(_))), "2 mm itself is refused");
 }
@@ -5579,6 +5646,31 @@ fn cylinder_cut_into_nearly_axial_extruded_wall_passes_decoded_check() {
     let expected_vol = slab_vol - seg_area * dy;
     let vol = body.volume_at(1e-6).unwrap();
     assert!((vol - expected_vol).abs() < 1e-3, "volume {vol} vs expected {expected_vol}");
+}
+
+/// solidcore's refusal to move faces keeps its cause, whatever its words, for a caller that
+/// advises by it (Parting Draft); another failure has none. (Crossing loops: the Parting Draft
+/// engine tests, from a real draft.)
+#[test]
+fn a_refusal_to_move_faces_keeps_its_cause() {
+    use solidcore_ops::error::{OffsetRefusal as Why, Unsoundness};
+    use solidcraft_kernel_api::OffsetCause as Cause;
+    let refused = |why| solidcraft_smlib::Error::Refused(solidcore_ops::Error::OffsetRefused { face: Some(4), why });
+    let cause = |why| call_error(&refused(why)).offset;
+    assert_eq!(cause(Why::FaceCloses { largest: 1.0 }), Some(Cause::FaceCloses));
+    assert_eq!(cause(Why::EdgeVanishes), Some(Cause::EdgeVanishes));
+    assert_eq!(cause(Why::LoopGapUncertified), Some(Cause::LoopGap));
+    assert_eq!(cause(Why::Unsound { what: Unsoundness::Check { failures: 2, first: None } }), Some(Cause::FailsCheck));
+    assert_eq!(cause(Why::Unsound { what: Unsoundness::NotManifoldSolid }), Some(Cause::NotManifold));
+    assert_eq!(cause(Why::SeamOpened), None);
+    let with_diagnostic = solidcraft_smlib::Error::RefusedWithDiagnostic {
+        refusal: solidcore_ops::Error::OffsetRefused { face: None, why: Why::EdgeVanishes },
+        diagnostic: "a diagnostic".into(),
+    };
+    assert_eq!(call_error(&with_diagnostic).offset, Some(Cause::EdgeVanishes));
+    assert_eq!(call_error(&solidcraft_smlib::Error::Refused(solidcore_ops::Error::Argument)).offset, None);
+    // The words are the library's own, as before.
+    assert_eq!(call_error(&refused(Why::EdgeVanishes)).words, refused(Why::EdgeVanishes).to_string());
 }
 
 /// #28696: a body revolved from one Bézier that leaves the axis square to it (a smooth nose)
