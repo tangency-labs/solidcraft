@@ -2580,7 +2580,11 @@ pub(super) fn required_family(kind: &FeatureKind) -> Option<kernel::result_versi
         // A join of many bodies (`union_apart`, `join_apart`) went round the router.
         FeatureKind::Combine { .. } => Some(Family::Boolean),
         // Surface Extend moves a face's edges out along its surface (`kernel::extend_surface`).
+        // Frame Trim with a gap copes a member to a surface body's faces offset by it
+        // (`kernel::offset_surface`, marked only since #33587): a save from before names no
+        // offset, so it is made again once rather than keep a cope an offset change moved.
         FeatureKind::SurfaceOffset { .. }
+        | FeatureKind::FrameTrim { .. }
         | FeatureKind::SurfaceMatch { .. }
         | FeatureKind::SurfaceFair { .. }
         | FeatureKind::SurfaceRebuild { .. }
