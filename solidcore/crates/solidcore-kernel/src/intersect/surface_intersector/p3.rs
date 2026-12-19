@@ -232,6 +232,7 @@ impl TsectPnt {
             curve_parameter: 0.0,
             tangent_plane_angle_rad: 0.0,
             deviation: 0.0,
+            start_gap: 0.0,
             user_doubles: [0.0; MAX_USER_DOUBLES],
             user_pointer: [None, None],
             corner: false,
@@ -1062,6 +1063,7 @@ impl SurfaceIntersector<'_> {
                             continue;
                         };
                         tsp.deviation = gap;
+                        tsp.start_gap = gap;
 
                         self.use_boundary_point(
                             k,
@@ -1541,6 +1543,7 @@ impl SurfaceIntersector<'_> {
         if !self.is_point_on_curve(k, tsp.crv_pos(), &out.curves_3d, None)? {
             // (#34749) at least the start point's measured gap, where its caller measured one
             tsp.deviation = sol.start.solution_value.max(tsp.deviation);
+            tsp.start_gap = tsp.deviation;
             if other_domain
                 .is_point_on_boundary(*at(&uvs, other), EFF_ZERO * 100.0)
                 .0

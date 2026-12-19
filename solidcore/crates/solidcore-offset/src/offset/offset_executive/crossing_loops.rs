@@ -968,12 +968,15 @@ fn loop_crosses_itself(
         let curve_a = edge_curve(b, *e_a)?;
         for (e_b, ivl_b, ends_b, tol_b) in edges.iter().skip(i + 1) {
             let curve_b = edge_curve(b, *e_b)?;
+            let ends: Vec<Point3> = ends_a.iter().chain(ends_b.iter()).copied().collect();
             if curves_cross(
                 kernel,
-                (curve_a, ivl_a, ends_a, *tol_a),
-                (curve_b, ivl_b, ends_b, *tol_b),
+                (curve_a, ivl_a, *tol_a),
+                (curve_b, ivl_b, *tol_b),
+                &ends,
                 tol,
                 sine,
+                false,
             )? {
                 return Ok(true);
             }
@@ -982,24 +985,28 @@ fn loop_crosses_itself(
     Ok(false)
 }
 
-/// A curve over an interval, its two end points and its edge's tolerance, as
-/// [`curves_cross`] reads it.
-pub(super) type CurveSpan<'a> = (&'a Curve, &'a Extent1d, &'a [Point3; 2], f64);
+/// A curve over an interval and its edge's tolerance, as [`curves_cross`] reads it.
+pub(super) type CurveSpan<'a> = (&'a Curve, &'a Extent1d, f64);
 
 /// (not upstream, #25013; #34749) Whether two curves, each over its interval, cross: they
 /// meet at a single point (within `tol`) more than ten times the larger of `tol` and both
-/// tolerances from every end of both, where their tangents make more than the angle whose
-/// sine is `sine`. A search that fails (other than by cancellation) finds no crossing.
+/// tolerances from every point of `exempt` (the contacts the caller expects: a loop scan
+/// passes both curves' ends, a bridge only its own two joints), where their tangents make
+/// more than the angle whose sine is `sine`. A search that fails (other than by
+/// cancellation) answers `failed`: a loop scan moves on to the next pair, while a bridge
+/// that could not be checked counts as crossing, so it is not installed (#34749 review).
 ///
 /// # Errors
 ///
 /// A cancellation; those of the curves' evaluations.
 pub(super) fn curves_cross(
     kernel: &Kernel,
-    (curve_a, ivl_a, ends_a, tol_a): CurveSpan<'_>,
-    (curve_b, ivl_b, ends_b, tol_b): CurveSpan<'_>,
+    (curve_a, ivl_a, tol_a): CurveSpan<'_>,
+    (curve_b, ivl_b, tol_b): CurveSpan<'_>,
+    exempt: &[Point3],
     tol: f64,
     sine: f64,
+    failed: bool,
 ) -> Result<bool> {
     let solutions = match curve_a.global_curve_intersect(
         kernel,
@@ -1011,7 +1018,7 @@ pub(super) fn curves_cross(
     ) {
         Ok(solutions) => solutions,
         Err(e) if e.is_cancelled() => return Err(e),
-        Err(_) => return Ok(false),
+        Err(_) => return Ok(failed),
     };
     let near = 10.0 * tol.max(tol_a).max(tol_b);
     for solution in solutions.as_slice() {
@@ -1020,11 +1027,7 @@ pub(super) fn curves_cross(
         }
         let (t_a, t_b) = (solution.start.param(0)?, solution.start.param(1)?);
         let p = curve_a.evaluate_point(kernel, t_a)?;
-        if ends_a
-            .iter()
-            .chain(ends_b.iter())
-            .any(|end| p.distance(*end) <= near)
-        {
+        if exempt.iter().any(|end| p.distance(*end) <= near) {
             continue;
         }
         let tangent = |c: &Curve, t: f64| -> Result<Option<Vec3>> {

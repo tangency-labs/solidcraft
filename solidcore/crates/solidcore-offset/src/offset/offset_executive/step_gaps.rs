@@ -1231,7 +1231,35 @@ impl OffsetExecutive {
                     // the tolerance it is given stays one the B-rep's check accepts (test #59),
                     // or the edit would leave a body refused for that edge (#34749 review)
                     let allowed = value < crate::geom::tol::LARGE_SMALL_SIZE_RATIO * b.tolerance();
-                    if ends_there && on_face && allowed {
+                    // the tolerance raised to `value` covers the edge's far end too: a gap there
+                    // wider than the edge's own tolerance but within `value` would pass under the
+                    // raised one, so it refuses the edit; a far gap wider than `value` stays seen,
+                    // and is bridged on its own (#34749 review)
+                    let far_vertex = if at_curve_start {
+                        edge::end_vertex(b, e)?
+                    } else {
+                        edge::start_vertex(b, e)?
+                    };
+                    let far_end = curve.evaluate_point(if at_curve_start {
+                        joined.max()
+                    } else {
+                        joined.min()
+                    })?;
+                    let far_meets = match far_vertex {
+                        Some(w) => {
+                            let far_gap = b.vertex(w)?.point.distance(far_end);
+                            far_gap <= max2(tol, b.edge(e)?.tolerance) || far_gap > value
+                        }
+                        None => true,
+                    };
+                    // the edited curve stays inside the face: it crosses none of its other
+                    // edges, a hole's included (#34749 review)
+                    let clear = ends_there
+                        && on_face
+                        && allowed
+                        && far_meets
+                        && !Self::bridge_crosses_face(kernel, b, f, e, &curve, tol)?;
+                    if clear {
                         set_edge_curve(kernel, b, e, curve, notifications)?;
                         edge::set_interval(b, e, &joined)?;
                         // (its vertices' tolerances follow, so each still covers the edge's,
@@ -1425,10 +1453,11 @@ impl OffsetExecutive {
         }))
     }
 
-    /// (#34749 review) Whether `segment`, the bridge about to be joined to edge `e` of face `f`,
-    /// crosses any other edge of the face's loops ([`super::crossing_loops::curves_cross`],
-    /// crossings at the ends left out, so the edges it meets at the vertex and the gap end do
-    /// not count).
+    /// (#34749 review) Whether `segment`, a bridge about to be joined to edge `e` of face `f` or
+    /// the edge's edited curve, crosses any other edge of the face's loops
+    /// ([`super::crossing_loops::curves_cross`]). Only contacts at the segment's own two ends
+    /// are passed over (the edges it meets there); a contact anywhere else, the end of an
+    /// unrelated edge included, counts, and a search that fails counts as a crossing.
     ///
     /// # Errors
     ///
@@ -1463,16 +1492,14 @@ impl OffsetExecutive {
                     continue;
                 };
                 let ivl = b.edge(o)?.interval;
-                let ends = [
-                    curve.evaluate_point(kernel, ivl.min())?,
-                    curve.evaluate_point(kernel, ivl.max())?,
-                ];
                 if super::crossing_loops::curves_cross(
                     kernel,
-                    (&bridge, &bridge_ivl, &bridge_ends, tol),
-                    (curve, &ivl, &ends, b.edge(o)?.tolerance),
+                    (&bridge, &bridge_ivl, tol),
+                    (curve, &ivl, b.edge(o)?.tolerance),
+                    &bridge_ends,
                     tol,
                     sine,
+                    true,
                 )? {
                     return Ok(true);
                 }
@@ -5263,7 +5290,8 @@ mod tests {
 
     /// Review r4674266697: of a plane's sections through both ends, one held by the plane
     /// and one whose piece leaves it, the held one is the bridge in either order; two held
-    /// pieces leave it ambiguous.
+    /// pieces on different paths leave it ambiguous, while the same piece returned twice is one
+    /// bridge.
     #[test]
     fn a_section_the_plane_does_not_hold_never_makes_the_bridge_ambiguous() {
         let k = Kernel::default();
@@ -5287,7 +5315,20 @@ mod tests {
             1,
             &[0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0],
         ));
+        // through both ends too, but bowing aside in the plane: held, and another bridge
         let other_held = Curve::from(spline(
+            &[
+                [-0.5, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.5, 0.5, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.5, 0.0, 0.0],
+            ],
+            1,
+            &[0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0],
+        ));
+        // the held line again, longer: the same section returned twice, one bridge
+        let held_again = Curve::from(spline(
             &[[-1.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
             1,
             &[0.0, 0.0, 1.0, 1.0],
@@ -5306,6 +5347,17 @@ mod tests {
         assert!(matches!(
             held_section(&k, std::slice::from_ref(&leaving), ends, &off, tol).unwrap(),
             Held::None
+        ));
+        assert!(matches!(
+            held_section(
+                &k,
+                &[held.clone(), leaving.clone(), held_again],
+                ends,
+                &off,
+                tol
+            )
+            .unwrap(),
+            Held::One(_)
         ));
         assert!(matches!(
             held_section(&k, &[held, leaving, other_held], ends, &off, tol).unwrap(),
