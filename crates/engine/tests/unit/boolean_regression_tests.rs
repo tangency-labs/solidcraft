@@ -5634,6 +5634,50 @@ END-ISO-10303-21;
     assert!((remaining - 1159.633599618958).abs() < 2e-3, "{remaining}");
 }
 
+/// Command-built flare: the wide rim lies in the panel's z=0 face, and
+/// the cubic meridian initially rises before crossing that face again.
+/// The tool extends beyond both panel faces and stays inside its side walls,
+/// so the cut must leave one closed, connected panel with a through hole.
+#[test]
+fn revolved_spline_flare_cuts_panel_at_its_rim() {
+    let mut s = Session::default();
+    for (command, params) in [
+        ("sketch.create", json!({"plane": "YZ", "name": "FlareProfile"})),
+        ("sketch.line", json!({"points": [[0, 4], [36, 4], [36, 0]], "infer": false})),
+        ("sketch.spline.control_point", json!({"points": [[36, 0], [34, 0.002], [30, -1], [28, -8]]})),
+        ("sketch.line", json!({"points": [[28, -8], [26, -22], [0, -22], [0, 4]], "infer": false})),
+        ("sketch.finish", json!({})),
+        ("solid.revolve", json!({"sketch": "FlareProfile", "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": "Tool"})),
+        ("solid.box", json!({"corner": [-55, -55, -18], "length": 110, "width": 110, "height": 18, "body_name": "Panel"})),
+    ] {
+        s.execute(command, &params).unwrap_or_else(|error| panic!("{command}: {error:?}"));
+    }
+    {
+        let state = s.model.state();
+        let tool = &state.body("Tool").unwrap().body;
+        assert!(tool.validity().is_empty(), "{:?}", tool.validity());
+        assert_eq!(tool.shell_count(), 1);
+    }
+
+    let cut = s.execute("solid.combine", &json!({"target": "Panel", "tools": ["Tool"], "operation": "cut"}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(cut.is_ok() && errors.is_empty(), "cut: {cut:?}; feature errors: {errors:?}");
+    {
+        let state = s.model.state();
+        let panel = &state.body("Panel").unwrap().body;
+        assert!(panel.validity().is_empty(), "{:?}", panel.validity());
+        assert_eq!(panel.shell_count(), 1);
+        assert_eq!(state.bodies.len(), 1);
+    }
+    // Every section contains the radius-26 disc and lies inside radius 36.
+    // Thus these enclosing cylinders bound the removed volume independently
+    // of the spline's shallow second intersection with the top face.
+    let removed = 110.0 * 110.0 * 18.0 - volume(&s, "Panel");
+    let pi = std::f64::consts::PI;
+    assert!(removed > pi * 26.0 * 26.0 * 18.0, "{removed}");
+    assert!(removed < pi * 36.0 * 36.0 * 18.0, "{removed}");
+}
+
 /// Original curved-rim variant of #25632: non-rational bicubic surfaces with
 /// two simple interior knots in each direction and cubic spline rim edges.
 /// The unit quadrant is the Bezier [(0,1),(-.55,1),(-1,.55),(-1,0)],
