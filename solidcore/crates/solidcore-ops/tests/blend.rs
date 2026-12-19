@@ -17188,8 +17188,9 @@ fn chamfered_drafted_tray(draft: f64) -> (Body, Vec<usize>) {
 /// chamfer's seam and the wall's: on each, the larger round's rail ends on the side edge and
 /// the smaller's on the side face, where the larger round's cut by that face meets it, so the
 /// joint has four vertices and three edges (the two cuts and the mitre between them), 26
-/// faces, 72 edges and 48 vertices. Every face the rounds make carries its round's
-/// definition.
+/// faces, 72 edges and 48 vertices. The rounds on the four straight runs, between planes, are
+/// exact cylinders; those round the corners are exact tori without the draft and carry their
+/// round's definition with it.
 ///
 /// Without the draft the volume removed is exact: the straight runs (two of 80, two of 50)
 /// each take the round's section, r^2 (tan(a/2) - a/2) with the faces' normals a = 45
@@ -17235,12 +17236,33 @@ fn a_round_along_a_chamfer_round_a_drafted_rounded_tray_builds() {
             };
             assert_eq!(body.counts().unwrap(), counts, "{case}");
             assert_eq!(made.made.len(), 8, "{case}");
+            // each round on a straight run, between two planes, is its exact cylinder (a
+            // cone's kind); one round an R10 corner without the draft is its exact torus (a
+            // surface of revolution), with it a round between the chamfer's curved piece and
+            // the upright cone, which carries its definition
             let (_, brep) = kernel_copy(&body);
             let faces = brep.face_list();
-            for &f in &made.made {
-                let surface = brep.face(faces[f]).unwrap().surface.as_ref().unwrap();
-                assert!(surface.procedural_blend().is_some(), "{case}: face {f}");
-            }
+            let mut kinds: Vec<&str> = made
+                .made
+                .iter()
+                .map(|&f| {
+                    let surface = brep.face(faces[f]).unwrap().surface.as_ref().unwrap();
+                    match surface.procedural_blend() {
+                        Some(_) => "definition",
+                        None => surface_kind_name(surface),
+                    }
+                })
+                .collect();
+            kinds.sort_unstable();
+            let corners = if draft == 0.0 {
+                "surface-of-revolution"
+            } else {
+                "definition"
+            };
+            let mut want = vec!["cone"; 4];
+            want.extend([corners; 4]);
+            want.sort_unstable();
+            assert_eq!(kinds, want, "{case}");
             let removed = before - volume(&body);
             if draft == 0.0 {
                 let (area, moment) = section(r);
