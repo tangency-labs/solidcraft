@@ -79,10 +79,10 @@ pub(crate) struct Draft {
 }
 
 pub(crate) use imp::{
-    body_from_record, curve, curve_tolerance, cylinder, extrude, extrude_drafted_with_holes, extrusion_sources, face_section, loft, loft_centerline,
-    loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails,
-    nearest_on_chain, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial, sheet_curves,
-    skin_sections, sphere, sweep, sweep_controlled, torus,
+    body_from_record, curve, curve_tolerance, cylinder, drop_path_onto_face, extrude, extrude_drafted_with_holes, extrusion_sources, face_section,
+    loft, loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_to_point, loft_to_point_tangent,
+    loft_to_point_with_rails, nearest_on_chain, path_curve, project_onto_face, project_path_onto_face, rail_curves, railed_skin, revolve, screw,
+    screw_holds_axis, screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
 };
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
