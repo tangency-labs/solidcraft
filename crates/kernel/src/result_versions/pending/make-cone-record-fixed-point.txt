@@ -1,0 +1,1 @@
+make: a chamfer's cone read back from a body's record keeps its written NURBS form, so it no longer walks by a few units in the last place on every read (cone record fixed point)

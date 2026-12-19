@@ -88,8 +88,16 @@ pub fn settings_axis_gain(ui: &mut Ui, gain: &mut f32) -> egui::Response {
     if super::settings_search::querying(ui) && (!ui.is_visible() || super::settings_search::suppress_chrome(ui)) {
         return super::settings_search::hidden_response(ui);
     }
-    let response =
+    let mut gain_f64 = f64::from(*gain);
+    let step_changed = super::step_f64(ui, &mut gain_f64, Some(0.0..=3.0), 0.05);
+    if step_changed {
+        *gain = gain_f64 as f32;
+    }
+    let mut response =
         super::add_plain_number(ui, egui::DragValue::new(gain).range(0.0..=3.0).speed(0.05).suffix("×").fixed_decimals(2), super::parse_number);
+    if step_changed {
+        response.mark_changed();
+    }
     response.widget_info(|| {
         let mut info = egui::WidgetInfo::drag_value(ui.is_enabled(), f64::from(*gain));
         info.label = Some(super::layout::label(ui).to_owned());

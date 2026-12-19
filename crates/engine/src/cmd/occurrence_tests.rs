@@ -136,6 +136,87 @@ fn hidden_placement_hides_its_origin_and_restores_it() {
     assert_eq!(s.visibility.shown_component_origins, vec![vec![occurrence]], "the placement stays shown by name");
 }
 
+/// #33539: showing a placement shows the bodies hidden one by one under it too. Hiding a body
+/// stores its world name in `hidden_bodies`, and showing the component used to clear only the
+/// hidden occurrences, so a body hidden by its own eye under a shown component stayed hidden —
+/// saved and reopened that way, with no show short of unisolate to bring it back.
+#[test]
+fn showing_a_placement_shows_the_bodies_hidden_under_it() {
+    let mut s = Session::default();
+    let (component, _first) = created(&mut s, "Part");
+    run(&mut s, "component.activate", json!({"component": component}));
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "body_name": "Box"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "Root"}));
+    let second = run(&mut s, "occurrence.copy", json!({"component": component, "translate": [50, 0, 0]}))["occurrence"].as_u64().unwrap();
+
+    // The body under the first placement keeps its name; the copy's gets the occurrence's, the
+    // copy being `Part:2`.
+    let placed = "Box (Part:2)";
+    assert!(s.body_visible("Box") && s.body_visible(placed) && s.body_visible("Root"), "all three start shown");
+
+    // The issue's saved state: the body under the copy hidden by its own eye, the placement
+    // shown, and a root body hidden by its own eye beside it.
+    run(&mut s, "browser.visibility", json!({"items": [placed], "visible": false}));
+    run(&mut s, "browser.visibility", json!({"items": ["Root"], "visible": false}));
+    assert_eq!(s.visibility.hidden_bodies, vec![placed.to_string(), "Root".to_string()]);
+    assert!(s.visibility.hidden_occurrences.is_empty());
+
+    // Saving and reopening keeps the hide, as the issue reports.
+    let mut saved = (*s.doc).clone();
+    saved.visibility = s.visibility.clone();
+    let mut s = Session::new(serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap());
+    assert!(!s.body_visible(placed), "the hide survives the reopen");
+
+    // Showing the component shows the body hidden under it too (#33539) — and only that one.
+    run(&mut s, "browser.visibility", json!({"paths": [[second]], "visible": true}));
+    assert!(s.body_visible(placed), "the body under the shown placement is shown again");
+    assert_eq!(s.visibility.hidden_bodies, vec!["Root".to_string()], "the other hide stays");
+    assert!(s.body_visible("Box"), "the first placement's body is untouched");
+}
+
+/// The same as above, but the hidden body is under a linked subassembly's first placement
+/// (`structure: true`, its components kept) rather than a local copy: #33539's own case, whose
+/// `hidden_bodies` entry is the linked design's bare body name, not a placement-suffixed one
+/// (review on #33584).
+#[test]
+fn showing_a_linked_placement_shows_the_bodies_hidden_under_it() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-33539-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("part.solidcraft");
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 1, "width": 1, "height": 1, "body_name": "Box"}));
+    run(&mut part, "file.save", json!({"path": path.to_str().unwrap()}));
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "Root"}));
+    let inserted = run(&mut s, "component.insert_design", json!({"path": path.to_str().unwrap(), "structure": true}));
+    let occurrence = inserted["occurrence"].as_u64().expect("the first placement's occurrence id");
+    let bodies: Vec<String> = serde_json::from_value(inserted["bodies"].clone()).unwrap();
+    let placed = bodies.first().expect("the linked design's body").clone();
+    assert_eq!(placed, "Box", "the first placement keeps the linked design's own body name");
+    assert!(s.body_visible(&placed) && s.body_visible("Root"), "both start shown");
+
+    // The issue's saved state: the linked body hidden by its own eye, the placement shown, and
+    // a root body hidden beside it.
+    run(&mut s, "browser.visibility", json!({"items": [placed.clone()], "visible": false}));
+    run(&mut s, "browser.visibility", json!({"items": ["Root"], "visible": false}));
+    assert_eq!(s.visibility.hidden_bodies, vec![placed.clone(), "Root".to_string()]);
+    assert!(s.visibility.hidden_occurrences.is_empty());
+
+    // Saving and reopening keeps the hide, as the issue reports.
+    let mut saved = (*s.doc).clone();
+    saved.visibility = s.visibility.clone();
+    let mut s = Session::new(serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap());
+    assert!(!s.body_visible(&placed), "the hide survives the reopen");
+
+    // Showing the linked placement shows the body hidden under it too (#33539) — and only that one.
+    run(&mut s, "browser.visibility", json!({"paths": [[occurrence]], "visible": true}));
+    assert!(s.body_visible(&placed), "the linked placement's body is shown again");
+    assert_eq!(s.visibility.hidden_bodies, vec!["Root".to_string()], "the other hide stays");
+}
+
 /// A placement that is gone cannot be cleared by hand (browser.visibility refuses a path that
 /// no longer resolves), so its shown Origin prunes like hidden_occurrences, and undo brings
 /// the placement and its shown folder back (#7313).
@@ -179,7 +260,7 @@ fn bare_datum_keys_name_their_item_in_construct_refs() {
         s.doc.features.iter().find(|f| f.name == name).map(|f| &f.kind).unwrap()
     }
     match saved(&s, "From O") {
-        FeatureKind::ConstructionAxis { def } => match def {
+        FeatureKind::ConstructionAxis { def, .. } => match def {
             AxisDef::TwoPoints { a, .. } => match a {
                 GeoRef::Datum { datum } => {
                     assert_eq!(datum.path, path, "the datum names the nested placement");
@@ -192,7 +273,7 @@ fn bare_datum_keys_name_their_item_in_construct_refs() {
         other => panic!("expected a construction axis, got {other:?}"),
     }
     match saved(&s, "On X") {
-        FeatureKind::ConstructionAxis { def } => match def {
+        FeatureKind::ConstructionAxis { def, .. } => match def {
             AxisDef::Edge { edge } => match edge {
                 GeoRef::Datum { datum } => assert_eq!(datum.item, DatumItem::X),
                 other => panic!("expected the X datum, got {other:?}"),
@@ -2883,6 +2964,44 @@ fn absolute_move_to_matrix_in_world_under_a_turned_parent() {
     let r = run(&mut s, "occurrence.move", json!({"occurrence": child, "to_matrix": target}));
     near(&r["transform"][3][0], 10.0);
     near(&r["transform"][3][1], 20.0);
+}
+
+/// `component.list`'s transform is column-major (its translation in the fourth row) and
+/// `to_matrix` is row-major: the listed transform given back as it is stays refused, but the
+/// refusal says it is column-major and to transpose it, not that it is projective. Its transpose
+/// puts the occurrence back. A projective or scaled 4×4 keeps the old refusal.
+#[test]
+fn a_listed_transform_given_to_to_matrix_is_refused_as_column_major() {
+    let mut s = Session::default();
+    let (component, occ) = created(&mut s, "Part");
+    run(&mut s, "occurrence.move", json!({"occurrence": occ, "to": {"position": [0, -222.1, 0], "axis": [0, 0, 1], "angle": "90 deg"}}));
+    let list = run(&mut s, "component.list", json!({}));
+    let block = list["components"].as_array().unwrap().iter().find(|c| c["id"] == component).unwrap().clone();
+    let listed = block["occurrences"].as_array().unwrap().iter().find(|o| o["id"] == occ).unwrap()["transform"].clone();
+    near(&listed[3][1], -222.1);
+    near(&listed[0][1], 1.0);
+    run(&mut s, "occurrence.move", json!({"occurrence": occ, "to": {"position": [5, 5, 5]}}));
+    let flat: Vec<f64> = listed.as_array().unwrap().iter().flat_map(|c| c.as_array().unwrap().iter().map(|x| x.as_f64().unwrap())).collect();
+    for given in [listed.clone(), Value::from(flat)] {
+        let err = s.execute("occurrence.move", &json!({"occurrence": occ, "to_matrix": given})).unwrap_err().to_string();
+        assert!(err.contains("column-major") && err.contains("transpose"), "{err}");
+        assert!(!err.contains("projective"), "{err}");
+    }
+    let still = s.doc.occurrences.iter().find(|o| o.id == occ).unwrap().transform;
+    assert!((still[3][0] - 5.0).abs() < 1e-9, "{still:?}");
+    let rows: Vec<Vec<f64>> = (0..4).map(|row| (0..4).map(|col| listed[col][row].as_f64().unwrap()).collect()).collect();
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": occ, "to_matrix": Value::from(rows)}));
+    for col in 0..4 {
+        for row in 0..4 {
+            near(&r["transform"][col][row], listed[col][row].as_f64().unwrap());
+        }
+    }
+    for projective in
+        [json!([[1, 0, 0, 3], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0.5, 1]]), json!([[2, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [1, 2, 3, 1]])]
+    {
+        let err = s.execute("occurrence.move", &json!({"occurrence": occ, "to_matrix": projective})).unwrap_err().to_string();
+        assert!(err.contains("not affine") && !err.contains("column-major"), "{err}");
+    }
 }
 
 #[test]
