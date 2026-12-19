@@ -759,6 +759,30 @@ mod tests {
         }
     }
 
+    /// A quit asked for while a picker is open is not taken up until the picker has answered, so
+    /// the host can ask again; Cancel then ends it.
+    #[test]
+    fn a_quit_is_not_under_way_until_the_open_picker_answers() {
+        use crate::documents::{Answer, answer_prompt, quit_under_way, request_quit};
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        let answer = picker(&mut h.app, false);
+        h.app.pick_open(|_, _| {});
+        h.frames(1);
+        assert!(h.app.file_picker_busy());
+        request_quit(&mut h.app);
+        assert!(!quit_under_way(&h.app) && h.app.docs.closing.is_none());
+        finish(&mut h.app, &answer, None);
+        h.frames(1);
+        request_quit(&mut h.app);
+        assert!(quit_under_way(&h.app) && h.app.docs.closing == Some(0) && !h.app.quit_requested);
+        answer_prompt(&mut h.app, Answer::Cancel);
+        assert!(!quit_under_way(&h.app));
+        request_quit(&mut h.app);
+        answer_prompt(&mut h.app, Answer::DontSave);
+        assert!(quit_under_way(&h.app) && h.app.quit_requested);
+    }
+
     #[test]
     fn quit_saves_each_untitled_tab_after_its_own_dialog_answers() {
         let mut h = crate::scenario::Harness::new();
