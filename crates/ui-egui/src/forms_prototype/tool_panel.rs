@@ -714,7 +714,7 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
         app.forms_prototype.mirror_face_pick = state.picking_support;
     }
     if state.mode == Mode::Smooth {
-        smooth_panel::show(app, ui, &mut state);
+        smooth_panel::show(app, ui, state);
     }
     if matches!(state.mode, Mode::Match | Mode::Surface) {
         let bodies: Vec<_> = state.supports.iter().map(|(name, _)| name.as_str()).collect();
