@@ -1,0 +1,1 @@
+exchange: a STEP edge that is a corner-only spline with very uneven knots, and no pcurves in the file, gets a face pcurve that follows its speed past each corner (and its mass strips break at the spline's knots), so a face the importer refused or could not measure now reads
