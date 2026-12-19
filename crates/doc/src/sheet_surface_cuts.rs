@@ -33,8 +33,9 @@
 //! through the sheet from face to face (a rounded or chamfered face edge, a drill point, a cut
 //! that stops inside a bend, a bore lying in the sheet that reaches one face or none), a recess or
 //! countersink in a roll or bend, a bore lying in a panel that reaches its edge or ends other than
-//! square to its axis, and, folded, a cut through the sheet's outline at a slant, on a roll or
-//! across a bend (not supported yet).
+//! square to its axis, and, folded, a cut through the sheet's outline whose walls lean, on a roll
+//! or across a bend at a slant (not supported yet); a cut open at the outline square to the sheet
+//! is kept, and the flat loses the stretch of outline it took away.
 //! A piece a cut parts from a panel that holds none of its joints (a letter's counter, the end
 //! of a flange cut off beside its bend) stays where it was, a loose piece of the sheet: in the
 //! folded body, in the flat and in its DXF. A cut that parts a panel into pieces that each hold
@@ -2308,7 +2309,7 @@ fn onto_panels(
                 continue;
             }
             touched.extend(reach.iter().copied());
-            let through = shadow(now, &qb, &folded, &group, &names(sk, &pieces, &reach), 0.0, tol, sag)?;
+            let through = shadow(now, &qb, &folded, &sk.regions, &group, &names(sk, &pieces, &reach), 0.0, tol, sag)?;
             // Each region is kept in the chart of the panel where it lies (see `holder`).
             for r in &through {
                 let anchor = holder(&pieces, r).ok_or("leaves no panel of the sheet any material: not supported yet")?;
@@ -2359,7 +2360,7 @@ fn onto_panels(
             if here.is_empty() {
                 continue;
             }
-            let through = shadow(now, &qb, &slab, &here, &panel.name, around(&panel.region), tol, sag)?;
+            let through = shadow(now, &qb, &slab, std::slice::from_ref(&region), &here, &panel.name, around(&panel.region), tol, sag)?;
             taken.shadowed = true;
             let Left::Kept(kept, origins, parted) = left(&panel.region, sk.panel_origins(p), &through, &holders(sk, p), tol)? else {
                 return Err(format!("cuts {} apart: not supported yet on a roll", panel.name));
@@ -2487,7 +2488,7 @@ fn onto_panels(
             kept
         } else if strict && !others.is_empty() {
             taken.shadowed = true;
-            shadow(now, &qb, &slab, &others, &panel.name, 0.0, tol, sag)?
+            shadow(now, &qb, &slab, &footprint, &others, &panel.name, 0.0, tol, sag)?
         } else if strict {
             // Its walls here run on past the panel.
             return Err("can't be kept in the sheet yet: it reaches a bend or a seam".into());
