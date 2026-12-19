@@ -28,7 +28,12 @@ fn legible(ink: Color32, background: Color32, text: Color32) -> Color32 {
 fn keyword(s: &str) -> bool {
     matches!(
         s,
-        "as" | "async"
+        "abstract"
+            | "accessor"
+            | "as"
+            | "assert"
+            | "asserts"
+            | "async"
             | "await"
             | "break"
             | "case"
@@ -36,6 +41,7 @@ fn keyword(s: &str) -> bool {
             | "class"
             | "const"
             | "continue"
+            | "debugger"
             | "declare"
             | "default"
             | "delete"
@@ -49,6 +55,8 @@ fn keyword(s: &str) -> bool {
             | "for"
             | "from"
             | "function"
+            | "get"
+            | "global"
             | "if"
             | "implements"
             | "import"
@@ -56,17 +64,25 @@ fn keyword(s: &str) -> bool {
             | "infer"
             | "instanceof"
             | "interface"
+            | "is"
             | "keyof"
             | "let"
+            | "module"
+            | "namespace"
             | "new"
             | "null"
             | "of"
+            | "out"
+            | "override"
+            | "package"
             | "private"
             | "protected"
             | "public"
             | "readonly"
+            | "require"
             | "return"
             | "satisfies"
+            | "set"
             | "static"
             | "super"
             | "switch"
@@ -77,6 +93,8 @@ fn keyword(s: &str) -> bool {
             | "type"
             | "typeof"
             | "undefined"
+            | "unique"
+            | "using"
             | "var"
             | "while"
             | "with"
@@ -184,9 +202,15 @@ pub(super) fn highlight(source: &str, font: &FontId, wrap: f32, t: &Tokens) -> L
             let word = &rest[..end];
             let color = if mode == Mode::Tag {
                 if std::mem::take(&mut tag_name) { tag } else { attribute }
+            } else if source[..source.len() - rest.len()].ends_with('.') {
+                plain
             } else if keyword(word) {
                 key
-            } else if c.is_uppercase() || matches!(word, "string" | "number" | "boolean" | "unknown" | "never" | "void" | "any" | "bigint" | "symbol")
+            } else if c.is_uppercase()
+                || matches!(
+                    word,
+                    "string" | "number" | "boolean" | "unknown" | "never" | "void" | "any" | "bigint" | "symbol" | "object" | "intrinsic"
+                )
             {
                 ty
             } else {
@@ -264,6 +288,19 @@ export default <Plate name='π' d={{ value: 4.2e-3 }}><hole id="ø"/></Plate>"#;
         let switched = draw(custom, vec![egui::Event::Text("pitch".into())], &mut text);
         assert_ne!(dark, switched);
         assert_eq!(text, "const pitch = 1");
+    }
+
+    #[test]
+    fn contextual_words_distinguish_types_and_member_access() {
+        let t = Tokens::light();
+        for word in ["abstract", "namespace", "module", "override", "using", "debugger", "get", "set", "assert", "asserts", "is", "unique"] {
+            assert_eq!(layout(word, &t).sections[0].format.color, legible(t.accent, t.input_fill(), t.text), "{word}");
+            let member = format!("part.{word}");
+            assert_eq!(layout(&member, &t).sections.last().unwrap().format.color, legible(t.text, t.input_fill(), t.text));
+        }
+        for word in ["object", "symbol", "bigint", "unknown", "boolean", "Frame"] {
+            assert_eq!(layout(word, &t).sections[0].format.color, legible(t.form_tab_ink, t.input_fill(), t.text));
+        }
     }
 
     #[test]
