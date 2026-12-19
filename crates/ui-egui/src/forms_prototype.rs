@@ -4517,4 +4517,83 @@ mod tests {
             }
         }
     }
+
+    /// Regression test for #35053: the Edit Form transform gizmo must paint above the form
+    /// viewport, yet strictly below floating windows such as Settings/Preferences.
+    #[test]
+    fn forms_transform_gizmo_paints_below_preferences_window() {
+        fn has_ball_circle(shape: &egui::Shape, center: Pos2) -> bool {
+            match shape {
+                egui::Shape::Circle(circle) => circle.center.distance(center) < 1.5 && (circle.radius - 6.0).abs() < 0.5,
+                egui::Shape::Vec(shapes) => shapes.iter().any(|s| has_ball_circle(s, center)),
+                _ => false,
+            }
+        }
+        fn has_rect_near(shape: &egui::Shape, target: Rect, tol: f32) -> bool {
+            match shape {
+                egui::Shape::Rect(rect) => {
+                    let r = rect.rect;
+                    r.is_finite()
+                        && (r.left() - target.left()).abs() <= tol
+                        && (r.top() - target.top()).abs() <= tol
+                        && (r.right() - target.right()).abs() <= tol
+                        && (r.bottom() - target.bottom()).abs() <= tol
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().any(|s| has_rect_near(s, target, tol)),
+                _ => false,
+            }
+        }
+
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[20,20,1],"segments":[4,4,1],"levels":0})).unwrap();
+        h.app.cam.fov = 0.0;
+        h.app.forms_prototype.elements.insert(Element::Vertex(12));
+        selection::sync(&mut h.app);
+        h.app.forms_prototype.pick = Pick::Face;
+        h.frames(3);
+
+        let viewport_rect = h.app.viewport.rect.unwrap();
+        let proj = crate::viewport::projection(&h.app, viewport_rect);
+        let ball_world = crate::gizmo::handle_point("ball", Vec3::ZERO, 0.0).unwrap();
+        let ball = proj.to_screen(ball_world).unwrap();
+
+        // With no window open, the gizmo paints after the viewport background so it stays visible.
+        let viewport_bg_idx = h
+            .shapes
+            .iter()
+            .position(|clipped| has_rect_near(&clipped.shape, viewport_rect, 4.0))
+            .expect("forms viewport background must paint");
+        let gizmo_idx_open = h
+            .shapes
+            .iter()
+            .rposition(|clipped| has_ball_circle(&clipped.shape, ball))
+            .expect("forms transform gizmo ball must paint");
+        assert!(
+            gizmo_idx_open > viewport_bg_idx,
+            "gizmo must paint after the viewport background (gizmo={gizmo_idx_open}, bg={viewport_bg_idx})"
+        );
+
+        // Open Settings/Preferences over the viewport and verify it overlaps the gizmo handle.
+        h.call("ui.prefs", json!({"open": "Interface"}));
+        h.frames(3);
+        let prefs_rect = crate::scenario::rect_of("prefs:window").expect("Preferences window rect");
+        assert!(prefs_rect.contains(ball), "Preferences window {prefs_rect:?} must overlap gizmo ball {ball:?}");
+
+        let gizmo_idx = h
+            .shapes
+            .iter()
+            .rposition(|clipped| has_ball_circle(&clipped.shape, ball))
+            .expect("forms transform gizmo ball must still be emitted");
+        let prefs_bg_idx = h
+            .shapes
+            .iter()
+            .position(|clipped| has_rect_near(&clipped.shape, prefs_rect, 8.0))
+            .expect("Preferences window background must paint");
+        assert!(
+            gizmo_idx < prefs_bg_idx,
+            "forms transform gizmo (shape {gizmo_idx}) must paint before Settings/Preferences window (shape {prefs_bg_idx})"
+        );
+        let top_layer = h.ctx.layer_id_at(ball).expect("layer at gizmo ball");
+        assert_eq!(top_layer.order, egui::Order::Middle, "Preferences window must own pointer events over the gizmo");
+    }
 }
