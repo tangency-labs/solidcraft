@@ -90,6 +90,13 @@ fn arguments_break_the_schema_before_the_tool_runs() {
     assert!(s.tools().calls.is_empty());
     let defs = s.tools().list();
     assert!(check_arguments(&defs, "echo", &json!({"text": "a"})).is_ok());
+    // A misspelt argument names the one it was probably meant to be; a far one only lists them.
+    let refused = |key: &str| check_arguments(&defs, "echo", &json!({"text": "a", key: "a"})).unwrap_err();
+    assert_eq!(refused("txet"), "echo: unknown argument `txet` (did you mean `text`?); its arguments are: text");
+    assert_eq!(refused("Text"), "echo: unknown argument `Text` (did you mean `text`?); its arguments are: text");
+    assert_eq!(refused("tx"), "echo: unknown argument `tx`; its arguments are: text");
+    assert_eq!(refused(""), "echo: unknown argument ``; its arguments are: text");
+    assert!(refused(&"t".repeat(10_000)).ends_with("; its arguments are: text"));
 }
 
 /// Hostile framing: oversized lines, bad UTF-8 and bad JSON are answered and the server goes on.

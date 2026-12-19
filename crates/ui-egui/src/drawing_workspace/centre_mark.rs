@@ -4,7 +4,10 @@
 //! shades only what it can mark: a round edge, not a line, an outline or an ellipse. The tool stays
 //! in hand for the next hole; Esc leaves it.
 use serde_json::json;
-use solidcraft_engine::{doc::ids, drawing_scene::CENTRE_MARK_OVERSHOOT_MM};
+use solidcraft_engine::doc::ids;
+use solidcraft_engine::drawing_scene::{self, CENTRE_MARK_OVERSHOOT_MM, SheetObject};
+use solidcraft_engine::geom::paper::ObjectKind;
+use solidcraft_engine::render::VisualStyle;
 use solidcraft_kernel::api::record::Vec2;
 
 use super::close_panel;
@@ -20,20 +23,51 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
-/// The tool at paper point `point` of sheet `sheet`: the round edge within `band` millimetres is
-/// shaded, and a click marks its centre. A click on any other line says what to pick.
-pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, sheet: u64, point: Vec2, band: f64, clicked: bool) {
+/// The tool at paper point `point` of sheet `sheet`, whose objects the page drew are `objects`: the
+/// round edge within `band` millimetres is shaded, and a click marks its centre at once. A click on
+/// any other line says what to pick, and a click that picks nothing says why ([`say_why_nothing`]).
+pub(crate) fn on_sheet(
+    app: &mut SolveApp,
+    painter: &egui::Painter,
+    at: OnScreen,
+    objects: &[SheetObject],
+    sheet: u64,
+    point: Vec2,
+    band: f64,
+    clicked: bool,
+) {
     if clicked {
         match edge_pick::pick(app, sheet, point, band, true) {
             Ok(Some((view, edge))) if round(app, &edge) => mark(app, view, &edge),
             Ok(Some(_)) => app.set_status(tr!("ui.drawing_centre_mark_tool.not_round").to_owned(), true),
-            Ok(None) => {}
+            Ok(None) => say_why_nothing(app, objects, point, band),
             Err(error) => app.set_status(error, true),
         }
     }
     if let Some((_, edge)) = edge_pick::hovered(app, at, sheet, point, band, true).filter(|(_, edge)| round(app, edge)) {
         edge_pick::paint_pick(painter, at, edge.shape, &edge.stroke);
     }
+}
+
+/// Says on the status line why a click at paper point `point` picked no line, for the tools that
+/// pick holes (Center Mark, Center Line): the view there is shaded with no edges, or has no lines
+/// to pick yet (still drawing, failed, a flat pattern); else no hole's edge is within `band`
+/// millimetres. `objects`: the sheet's objects as the page drew them.
+pub(super) fn say_why_nothing(app: &mut SolveApp, objects: &[SheetObject], point: Vec2, band: f64) {
+    let views: Vec<SheetObject> = objects.iter().filter(|object| object.kind == ObjectKind::View).copied().collect();
+    let bare = drawing_scene::hit(&views, point, band).map(|hit| hit.object).filter(|view| !drawing_scene::has_pickable_lines(&app.session, *view));
+    let why = match bare {
+        Some(view) if shaded(app, view) => tr!("ui.drawing_hole_pick.shaded"),
+        Some(_) => tr!("ui.drawing_hole_pick.no_lines"),
+        None => tr!("ui.drawing_hole_pick.no_hole"),
+    };
+    app.set_status(why.to_owned(), true);
+}
+
+/// Whether view `view` is shaded with no edges: its picture draws it.
+fn shaded(app: &SolveApp, view: u64) -> bool {
+    let resolved = app.session.drawing("drawing.inspect").ok().and_then(|drawing| drawing.resolve_view(view).ok());
+    resolved.is_some_and(|resolved| resolved.visual_style.value == VisualStyle::Shaded)
 }
 
 /// Whether `edge` has a centre to mark: a circle or an arc in the model, not a line, an outline,

@@ -40,6 +40,15 @@ pub(crate) fn every_core() -> usize {
         WORKERS
     }
 }
+
+/// The positions of `weights`, the heaviest first (ties in order): the order workers take jobs
+/// in, so the longest start at once and none is left to run alone at the end.
+pub(crate) fn heaviest_first(weights: impl Iterator<Item = usize>) -> Vec<usize> {
+    let weights: Vec<usize> = weights.collect();
+    let mut order: Vec<usize> = (0..weights.len()).collect();
+    order.sort_by_key(|&k| std::cmp::Reverse(weights.get(k).copied().unwrap_or(0)));
+    order
+}
 const MESH_MIB: usize = 512;
 const MESH_BYTES: usize = MESH_MIB * 1024 * 1024;
 const MAX_BODIES: usize = 100_000;
@@ -430,7 +439,11 @@ fn prepare_limited(
     let tolerance = solidcraft_kernel::MeshTolerance { chord: tolerance, angle: Some(solidcraft_kernel::DISPLAY_ANGLE) };
     let mut prepared: Vec<Option<Prepared>> = (0..items.len()).map(|_| None).collect();
     let mut meshes: Vec<Option<Mesh>> = (0..firsts.len()).map(|_| None).collect();
-    for (index, result) in mesh_jobs.iter().copied().zip(map_with_local_pools(&mesh_jobs, every_core(), |&index| {
+    // The bodies with the most faces start first: one large body meshed last would keep the scene
+    // waiting on it alone while the other workers have finished.
+    let order = heaviest_first(mesh_jobs.iter().map(|&index| items.get(index).map_or(0, |item| item.body.body.face_count())));
+    let mesh_jobs: Vec<usize> = order.into_iter().filter_map(|k| mesh_jobs.get(k).copied()).collect();
+    let job = |&index: &usize| -> solidcraft_kernel::Result<std::result::Result<(Prepared, Option<Mesh>), Refused>> {
         if let Err(refused) = progress.check() {
             return Ok(Err(refused));
         }
@@ -457,7 +470,11 @@ fn prepare_limited(
             return Ok(Err(refused));
         }
         Ok(Ok((edges, geometry)))
-    })) {
+    };
+    let mut results: Vec<_> = mesh_jobs.iter().copied().zip(map_with_local_pools(&mesh_jobs, every_core(), job)).collect();
+    // Read in the bodies' order, so a failure is named as it was whichever body started first.
+    results.sort_by_key(|(index, _)| *index);
+    for (index, result) in results {
         let (edges, geometry) = result?.map_err(|e| bad(cmd, says(e)))?;
         if let Some(mesh) = geometry
             && let Some(item) = items.get(index)
@@ -648,6 +665,12 @@ pub(super) fn transformed_bounds(mesh: &Mesh, m: &Mat) -> Aabb3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heaviest_first_keeps_ties_in_order() {
+        assert_eq!(heaviest_first([3, 9, 3, 0, 9].into_iter()), vec![1, 4, 0, 2, 3]);
+        assert!(heaviest_first(std::iter::empty()).is_empty());
+    }
     #[test]
     fn only_proper_rigid_placements_share_geometry() {
         assert!(rigid(&solidcraft_doc::rigid(Vec3::new(1., 2., 3.), Vec3::ZERO, Vec3::Z, 0.7)));
