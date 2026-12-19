@@ -2256,6 +2256,7 @@ EOF
     /// no part of it, and by its drawn points where it does.
     #[test]
     fn a_curve_starting_very_far_out_is_measured_without_a_panic() {
+        use super::bounds_of;
         for x in [-1e10, 1e10, -1e300] {
             let spline = Geom2::Spline {
                 pts: vec![Vec2::new(x, 0.0), Vec2::new(0.0, 5.0), Vec2::new(5.0, 5.0), Vec2::new(10.0, 0.0)],
