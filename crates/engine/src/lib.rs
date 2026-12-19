@@ -5478,7 +5478,8 @@ impl Session {
             };
             let failed = r.error.is_some() || !k.report.keeps_orientation();
             if own_values(&k.sketch) == *before {
-                if !failed || asked().is_none_or(|(v, p)| v == *before && solved_geometry.get(&r.id).is_none_or(|was| p == placed_points(was))) {
+                // A configuration is switched to anyway (#28994), as below.
+                if keep || !failed || asked().is_none_or(|(v, p)| v == *before && solved_geometry.get(&r.id).is_none_or(|was| p == placed_points(was))) {
                     continue;
                 }
                 let why = r.error.clone().unwrap_or_else(|| k.report.failure(|f| format!("its constraints would conflict ({f})")));

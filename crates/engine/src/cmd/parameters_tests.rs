@@ -2733,3 +2733,26 @@ fn a_batch_with_one_change_its_sketch_cannot_take_changes_nothing() {
     let sketch = d["sketches"].as_array().and_then(|k| k.iter().find(|k| k["name"] == "S")).cloned().unwrap_or_default();
     assert!(matches!(sketch["status"].as_str(), Some(status) if status != "failed"), "{d}");
 }
+
+/// #23248 with a configuration: a row that sets E where the rounds would turn over is refused by
+/// the strict switch (`refuse_failures`), but the plain switch still opens it, as for any sketch
+/// a row's values break (#28994), and the Default row comes back.
+#[test]
+fn a_configuration_row_its_sketch_cannot_take_opens_unless_refused() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "E", "expression": "3 mm", "unit": "mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, "E"]}));
+    run(&mut s, "sketch.fillet", json!({"points": ["p2", "p3"], "radius": 1}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5, "name": "Plate", "body_name": "Plate"}));
+    run(&mut s, "config.configure", json!({"params": ["E"]}));
+    run(&mut s, "config.row", json!({"name": "Thin", "values": {"param:E": "2 mm"}}));
+    let e = err(&mut s, "config.activate", json!({"row": "Thin", "refuse_failures": true}));
+    assert!(e.contains("the values were not changed"), "{e}");
+    let opened = run(&mut s, "config.activate", json!({"row": "Thin"}));
+    assert_eq!(opened["active"], "Thin", "{opened}");
+    run(&mut s, "config.activate", json!({"row": "Default"}));
+    let list = run(&mut s, "parameters.list", json!({}));
+    assert_eq!(row(&list, "E")["expression"], "3 mm", "{list}");
+}
