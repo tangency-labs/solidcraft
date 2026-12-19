@@ -1,0 +1,1 @@
+offset: the put-back recomputes rounds with the blend's pipe about any sharp edge curve (blend-roll-on-curved-sharp-edge)
