@@ -351,18 +351,10 @@ pub(super) fn options() -> hlr::Options {
 }
 
 /// The threads hidden lines and preparing bodies for them run on: every core the process may use
-/// (at most `hlr`'s own cap). Their work is curves, rays and trims, with no mesh of its own, so
-/// unlike meshing ([`mesh_lines::WORKERS`]) it needs no cap for memory; the drawing is the same on
-/// any number of threads. The browser build keeps the meshes' count.
+/// ([`mesh_lines::every_core`]), at most `hlr`'s own cap. Their work is curves, rays and trims;
+/// the drawing is the same on any number of threads.
 fn hlr_workers() -> usize {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        std::thread::available_parallelism().map_or(1, usize::from).clamp(1, hlr::MAX_THREADS)
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        mesh_lines::WORKERS
-    }
+    mesh_lines::every_core().min(hlr::MAX_THREADS)
 }
 
 /// The exact lines of the bodies `placed` holds, one per shown body of `shown` and in its order, in
@@ -401,7 +393,7 @@ pub(super) fn lines(
         let boxes = || {
             boxes
                 .get_or_init(|| {
-                    solidcraft_kernel::map_on_threads(placed, mesh_lines::WORKERS, |item| view_box(item, &basis))
+                    solidcraft_kernel::map_on_threads(placed, mesh_lines::every_core(), |item| view_box(item, &basis))
                         .into_iter()
                         .map(Option::flatten)
                         .collect::<Vec<ViewBox>>()
@@ -796,7 +788,7 @@ fn prepare(
     let ready = |i| index_of(i).and_then(|index| prepared.bodies.get(&index)).filter(|body| !matches!(body, Ok(Group { def: None, .. })));
     // Classify drawn and tangent edges side by side: on a many-body assembly with cold display
     // meshes, calling `edges(item)` serially tessellates every unique body on one thread (#20484).
-    let results = solidcraft_kernel::map_on_threads(&firsts, mesh_lines::WORKERS, |(i, item)| {
+    let results = solidcraft_kernel::map_on_threads(&firsts, mesh_lines::every_core(), |(i, item)| {
         if cancel() {
             return None;
         }
@@ -843,7 +835,11 @@ fn prepare(
             Some(((!item.body.body.is_mesh()).then_some(&item.body.body), omit, left_out))
         })
         .collect();
-    let mut made = solidcraft_kernel::map_on_threads(&wanted, hlr_workers(), |(body, omit, left_out)| {
+    // The bodies with the most faces start first: one large body prepared last would keep the
+    // view waiting on it alone while the other workers have finished.
+    let order = mesh_lines::heaviest_first(wanted.iter().map(|(body, ..)| body.map_or(0, |b| b.face_count())));
+    let jobs: Vec<_> = order.iter().filter_map(|&k| wanted.get(k)).collect();
+    let in_order = solidcraft_kernel::map_on_threads(&jobs, hlr_workers(), |(body, omit, left_out)| {
         // A body not started by the time of a cancel is not prepared at all: the workers take
         // every queued body, and preparing one reads and copies it before the kernel looks.
         if cancel() {
@@ -855,8 +851,15 @@ fn prepare(
             done();
         }
         made
-    })
-    .into_iter();
+    });
+    // Back in the bodies' order.
+    let mut made: Vec<Option<Option<Made>>> = (0..wanted.len()).map(|_| None).collect();
+    for (k, result) in order.into_iter().zip(in_order) {
+        if let Some(slot) = made.get_mut(k) {
+            *slot = result;
+        }
+    }
+    let mut made = made.into_iter();
     let mut cancelled = false;
     let mut groups = Vec::with_capacity(firsts.len());
     // Groups are numbered in the order of their first bodies.
@@ -1066,22 +1069,25 @@ fn edge_on(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Option<Vec<Seg2>> {
 }
 
 /// The circular arc the conic from `a` round `apex` to `b` with weight `w` is, or `None` when it
-/// is another conic: its legs are equal, and `w` is the cosine of the angle each makes with the
-/// chord, both to 1e-9.
+/// is another conic: its legs are equal, to 1e-9 of their length, and `w` is the cosine of the
+/// angle each makes with the chord, that angle and `w`'s arccosine within 1e-9 of each other.
 fn circular(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Option<Seg2> {
     let (leg, chord) = (apex - a, b - a);
     let (length, across) = (leg.len(), chord.len());
     if !(length > 0.0 && across > 0.0 && w > 0.0 && w < 1.0) || ((b - apex).len() - length).abs() > 1e-9 * length {
         return None;
     }
-    if (leg.dot(chord) / (length * across) - w).abs() > 1e-9 {
+    // The angles themselves, not their cosines: a cosine is flat near 0, so on a conic that is nearly
+    // straight every weight near 1 matched it, and a long flat ellipse passed for an arc of a circle
+    // far off the sheet (#33502). Angles within 1e-9 have cosines within 1e-9 too.
+    let (half, turn) = (w.det_acos(), leg.perp().dot(chord));
+    if (turn.abs().det_atan2(leg.dot(chord)) - half).abs() > 1e-9 {
         return None;
     }
     // Half the turn is the angle between a leg and the chord, and the centre lies along the normal
     // to the leg at `a`, on the chord's side.
-    let half = w.det_acos();
     let radius = length / half.det_tan();
-    let side = if leg.perp().dot(chord) >= 0.0 { 1.0 } else { -1.0 };
+    let side = if turn >= 0.0 { 1.0 } else { -1.0 };
     let center = a + leg.perp() * (side * radius / length);
     let arc = Seg2::Arc { center, radius, start: (a - center).angle(), sweep: side * 2.0 * half };
     (arc.end().dist(b) <= 1e-9 * (radius + across)).then_some(arc)
@@ -1372,6 +1378,24 @@ mod tests {
         let (a, apex, b) = quarter(false);
         assert_eq!(circular(squashed(a), squashed(apex), squashed(b), FRAC_1_SQRT_2), None);
         assert_eq!(circular(a, apex, b, 0.8), None);
+    }
+
+    /// A piece of a long, flat ellipse 6 mm across, which bows 0.01 µm off its chord (the edge where a
+    /// hole meets a wall leaning by 2.5 µm, #33502), is no arc: its weight's cosine matched the legs'
+    /// to 1e-9 but not its angle, and the arc it made had a radius past the sheet's limit. It is drawn
+    /// as its chord, which the sheet takes.
+    #[test]
+    fn a_flat_piece_of_ellipse_is_no_arc_of_a_huge_circle() {
+        let (a, apex, b) = (Vec2::new(0.0, 0.0), Vec2::new(3.0, 1e-5), Vec2::new(6.0, 0.0));
+        let w = 1.0 - 1e-10;
+        let basis = solidcraft_geom::drawing_view::NamedView::Front.basis();
+        let frame = ViewFrame::new(basis, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
+        assert_eq!(circular(a, apex, b, w), None);
+        let (path, _) = on_paper(&[Seg2::Conic { a, apex, b, w }], CurveAccuracy::Analytic, &frame, 0.01, false);
+        assert!(solidcraft_geom::paper::check_path(&path, false).is_ok(), "{path:?}");
+        let chord = frame.seg_to_paper(&Seg2::Line { a, b });
+        assert!(path.first().is_some_and(|s| s.start().dist(chord.start()) < 1e-9), "{path:?}");
+        assert!(path.last().is_some_and(|s| s.end().dist(chord.end()) < 1e-9), "{path:?}");
     }
 
     /// A circle of radius 2 seen edge-on, cut into quarters 20 degrees out of phase with the view

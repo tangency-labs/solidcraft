@@ -360,6 +360,84 @@ fn projection_from_a_later_sketch_explains_timeline_order_without_changes() {
 }
 
 #[test]
+fn projection_in_place_refuses_later_bodies_and_new_geometry_on_an_earlier_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Base"}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XY"}))["sketch"].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"corner":[3,3,10],"length":4,"width":4,"height":2,"operation":"join"}));
+    // The new body shares an edge with Base. The fallback for a missing source must not pick Base.
+    let part = run(&mut s, "component.create", json!({"name":"Part"}));
+    run(&mut s, "solid.box", json!({"corner":[10,0,0],"length":10,"width":10,"height":10,"body_name":"Later","operation":"new"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "occurrence.copy", json!({"component":part["component"],"translate":[30,0,0]}));
+    run(&mut s, "sketch.edit", json!({"sketch":sketch,"restore_marker":false}));
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    for source in [
+        json!({"body":"Later","edge":[10,5,10]}),
+        json!({"body":"Later (Part:2)","face":[45,5,10]}),
+        json!({"body":"Later"}),
+        json!({"body":"Base","edge":[5,3,12]}),
+        json!({"body":"Base","face":[5,5,12]}),
+        json!({"body":"Base","vertex":[3,3,12]}),
+    ] {
+        let error = s.execute("sketch.project", &json!({"refs":["origin",source]})).unwrap_err().to_string();
+        assert!(error.contains("comes after the sketch in the timeline"), "{source}: {error}");
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!(s.undo.len(), undo);
+    }
+    for (cmd, params) in [
+        ("sketch.point", json!({"point":{"body":"Later","vertex":[10,0,10]}})),
+        ("sketch.isoparametric_curve", json!({"body":"Base","face":[5,5,12],"direction":"u"})),
+    ] {
+        let error = s.execute(cmd, &params).unwrap_err().to_string();
+        assert!(error.contains("comes after the sketch in the timeline"), "{cmd}: {error}");
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!(s.undo.len(), undo);
+    }
+    // The edge on Base itself still exists at the sketch.
+    run(&mut s, "sketch.project", json!({"refs":[{"body":"Base","edge":[10,5,10]}]}));
+}
+
+#[test]
+fn in_place_vertex_snaps_do_not_substitute_a_nearby_earlier_corner() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Base"}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XY"}))["sketch"].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"corner":[10,0,9],"length":1,"width":1,"height":1,"operation":"new"}));
+    run(&mut s, "sketch.edit", json!({"sketch":sketch,"restore_marker":false}));
+    let before = s.doc.to_json();
+    for (cmd, params) in [
+        ("sketch.project", json!({"refs":[{"vertex":[11,0,10]}]})),
+        ("sketch.point", json!({"point":"vertex:11,0,10"})),
+        ("sketch.point", json!({"point":{"vertex":[11,0,10]}})),
+    ] {
+        let error = s.execute(cmd, &params).unwrap_err().to_string();
+        assert!(error.contains("comes after the sketch in the timeline"), "{cmd}: {error}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+    run(&mut s, "sketch.point", json!({"point":"vertex:10,0,10"}));
+}
+
+#[test]
+fn in_place_vertex_snap_checks_the_picked_placement_after_switching_occurrences() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"Part"}));
+    run(&mut s, "solid.box", json!({"length":30,"width":20,"height":10,"body_name":"Base"}));
+    let id = run(&mut s, "sketch.create", json!({"plane":{"face":[15,10,10]},"project_edges":false}))["sketch"].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"corner":[3,3,10],"length":4,"width":4,"height":2,"operation":"join"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let other = run(&mut s, "occurrence.copy", json!({"component":"Part","translate":[100,0,0]}))["occurrence"].clone();
+    run(&mut s, "sketch.edit", json!({"sketch":id,"restore_marker":false}));
+    run(&mut s, "component.activate", json!({"component":"Part","occurrence":other,"path":[other]}));
+    assert!(!s.can_link_sketch_vertex("Base", cad_values::Vec3::new(3., 3., 12.)));
+    assert!(s.can_link_sketch_vertex("Base", cad_values::Vec3::new(30., 20., 10.)));
+}
+
+#[test]
 fn projection_uses_timeline_order_after_reordering_sketches() {
     let mut s = Session::default();
     let target = run(&mut s, "sketch.create", json!({"plane":"XY", "name":"Target"}))["sketch"].clone();
@@ -1707,6 +1785,142 @@ fn a_face_sketch_snaps_where_its_own_placement_is() {
     assert!((at_first[0] - at_other[0]).abs() < 1e-6 && (at_first[1] - at_other[1]).abs() < 1e-6, "{at_first:?} {at_other:?}");
 }
 
+/// A drawing tool in a root sketch snaps to a corner of a part's further placement, picked
+/// without a body, and the point stays on that placement's corner when it moves (#33715). A
+/// 50 x 50 x 90 box, placed again 200 mm up: its copy's corner (50, 50, 290) is (50, 290) on the
+/// YZ plane. The snap used to be refused ("vertex: the vertex no longer exists"), as only the
+/// first placement was searched for it.
+#[test]
+fn a_root_sketch_snaps_to_a_vertex_of_a_further_placement() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Pack"}));
+    run(&mut s, "solid.box", json!({"length": 50, "width": 50, "height": 90}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let copy = run(&mut s, "occurrence.copy", json!({"component": 1, "translate": [0, 0, 200]}))["occurrence"].as_u64().unwrap();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "YZ"}))["sketch"].as_u64().unwrap();
+    // A linked point at (y, z) on the plane, and with `corner` a rectangle's corner held there.
+    let linked_at = |s: &mut Session, y: f64, z: f64, corner: bool| {
+        let si = inspect(s);
+        let near = |p: &Value| (p["at"][0].as_f64().unwrap() - y).abs() < 1e-6 && (p["at"][1].as_f64().unwrap() - z).abs() < 1e-6;
+        let points = si["points"].as_array().unwrap();
+        assert!(points.iter().any(|p| p["link"].is_string() && near(p)), "no linked point at ({y}, {z}): {si}");
+        assert!(!corner || points.iter().any(|p| p["link"].is_null() && near(p)), "no corner at ({y}, {z}): {si}");
+    };
+    // The first placement's corner, as before, and the copy's.
+    run(&mut s, "sketch.line", json!({"points": [{"vertex": [50, 50, 90]}, [80, 130]]}));
+    linked_at(&mut s, 50.0, 90.0, false);
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": {"vertex": [50, 50, 290]}, "p1": [80, 330]}));
+    linked_at(&mut s, 50.0, 290.0, true);
+    // The point follows the copy, not the first placement.
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "occurrence.move", json!({"occurrence": copy, "translate": [0, 0, 10], "capture": true}));
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    linked_at(&mut s, 50.0, 300.0, true);
+}
+
+/// A drawing tool in a root sketch snaps onto an edge of a part's further placement, picked
+/// without a body, and the point stays on that placement's edge when it moves (#33715). The
+/// copy's top edge along Y, through (50, 25, 290), is the line z = 290 on the YZ plane.
+#[test]
+fn a_root_sketch_snaps_onto_an_edge_of_a_further_placement() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Pack"}));
+    run(&mut s, "solid.box", json!({"length": 50, "width": 50, "height": 90}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let copy = run(&mut s, "occurrence.copy", json!({"component": 1, "translate": [0, 0, 200]}))["occurrence"].as_u64().unwrap();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "YZ"}))["sketch"].as_u64().unwrap();
+    // The line's start, kept on a projected edge.
+    let start_at = |s: &mut Session, line: &str| {
+        let si = inspect(s);
+        assert!(si["constraints"].as_array().unwrap().iter().any(|c| c["type"] == "point_on_curve"), "{si}");
+        let start = si["curves"].as_array().unwrap().iter().find(|c| c["id"] == line).unwrap()["start"].clone();
+        let p = si["points"].as_array().unwrap().iter().find(|p| p["id"] == start).unwrap().clone();
+        (p["at"][0].as_f64().unwrap(), p["at"][1].as_f64().unwrap())
+    };
+    let r = run(&mut s, "sketch.line", json!({"points": [{"on_edge": [50, 25, 290]}, [80, 330]]}));
+    let line = ids(&r["curves"])[0].clone();
+    let (y, z) = start_at(&mut s, &line);
+    assert!((y - 25.0).abs() < 1e-6 && (z - 290.0).abs() < 1e-6, "({y}, {z})");
+    // The point follows the copy, not the first placement.
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "occurrence.move", json!({"occurrence": copy, "translate": [0, 0, 10], "capture": true}));
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    let (y, z) = start_at(&mut s, &line);
+    assert!((y - 25.0).abs() < 1e-6 && (z - 300.0).abs() < 1e-6, "({y}, {z})");
+}
+
+/// A root sketch edited with the timeline left in place looks for a further placement's edge
+/// only among the bodies before it, as the link reads them (#33715): an edge snap 0.5 mm off
+/// the root box's top edge, right on the edge of a part's copy made after the sketch, keeps
+/// to the root box's edge instead of failing on a body the sketch cannot read.
+#[test]
+fn an_edge_snap_in_a_sketch_edited_in_place_ignores_later_placements() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Pack"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.copy", json!({"component": 1, "translate": [0, 0, 40.5]}));
+    run(&mut s, "solid.box", json!({"length": 50, "width": 50, "height": 90}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "YZ"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.point", json!({"point": [-20, -20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    // After the sketch: a box in the part, its copy's top edge through (50, 25, 90.5).
+    run(&mut s, "component.activate", json!({"component": 1}));
+    run(&mut s, "solid.box", json!({"length": 50, "width": 50, "height": 50}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "sketch.edit", json!({"sketch": sketch, "restore_marker": false}));
+    let r = run(&mut s, "sketch.line", json!({"points": [{"on_edge": [50, 25, 90.5]}, [80, 130]]}));
+    let line = ids(&r["curves"])[0].clone();
+    let si = inspect(&mut s);
+    let start = si["curves"].as_array().unwrap().iter().find(|c| c["id"] == line).unwrap()["start"].clone();
+    let p = si["points"].as_array().unwrap().iter().find(|p| p["id"] == start).unwrap().clone();
+    let (y, z) = (p["at"][0].as_f64().unwrap(), p["at"][1].as_f64().unwrap());
+    assert!((z - 90.0).abs() < 1e-6, "({y}, {z}): {si}");
+}
+
+/// A sketch on a face of a part's first placement, with another placement of the part active,
+/// snaps to a further placement of another part where the snap is, not where the active
+/// placement would put it (#33715): the second part's corner (30, 50, 10) on its first
+/// placement lands where it does with the sketch's own placement active, not on its copy 100 mm
+/// along X.
+#[test]
+fn a_face_sketch_snaps_to_the_placement_under_the_snap_with_another_placement_active() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let other = run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let first = s.doc.occurrences.iter().find(|o| o.id != other).unwrap().id;
+    run(&mut s, "component.create", json!({"name": "Bar", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let bar_copy = run(&mut s, "occurrence.copy", json!({"component": "Bar", "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+    // Both bars 40 mm along Y, clear of the part's top face: corners (30, 50, 10) and (130, 50, 10).
+    let bar = s.doc.occurrences.iter().find(|o| o.id == bar_copy).unwrap().component;
+    let bars: Vec<u64> = s.doc.occurrences.iter().filter(|o| o.component == bar).map(|o| o.id).collect();
+    for o in bars {
+        run(&mut s, "occurrence.move", json!({"occurrence": o, "translate": [0, 40, 0], "capture": true}));
+    }
+    run(&mut s, "component.activate", json!({"component": "Part", "occurrence": first, "path": [first]}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [15, 10, 10]}, "project_edges": false}));
+    let snapped = |s: &mut Session| {
+        let before: Vec<Value> = inspect(s)["points"].as_array().unwrap().iter().map(|p| p["id"].clone()).collect();
+        run(s, "sketch.point", json!({"point": {"vertex": [30, 50, 10]}}));
+        let si = inspect(s);
+        let p = si["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| !before.contains(&p["id"]) && p["link"].is_string())
+            .unwrap_or_else(|| panic!("{si}"))
+            .clone();
+        [p["at"][0].as_f64().unwrap(), p["at"][1].as_f64().unwrap()]
+    };
+    let at_first = snapped(&mut s);
+    run(&mut s, "component.activate", json!({"component": "Part", "occurrence": other, "path": [other]}));
+    let at_other = snapped(&mut s);
+    assert!((at_first[0] - at_other[0]).abs() < 1e-6 && (at_first[1] - at_other[1]).abs() < 1e-6, "{at_first:?} {at_other:?}");
+}
+
 #[test]
 fn fit_curves_to_a_mesh_section() {
     let mut s = Session::default();
@@ -2810,6 +3024,114 @@ fn project_to_surface_along_the_curves_sketch() {
     on_surface_links(&saved, &mut found);
     assert_eq!(found.len(), 1);
     assert!(found[0].get("direction").is_none(), "{found:?}");
+}
+
+/// Project to Surface from a sketch inside the body: a circle drawn on the XZ plane through the
+/// middle of a vertical cylinder lands on the side of the wall that was picked. The projecting
+/// lines cross the wall on both sides; the first hit is counted from the circle, not from outside
+/// the body, which used to put the curve on the far side, or drop it when the circle's sketch
+/// lay on a face of the body.
+#[test]
+fn project_to_surface_from_inside_the_body_lands_on_the_picked_side() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 40}));
+    // On XZ the sketch's y runs along world -Z: this circle is centred at x = 0, z = 20, in y = 0.
+    let src = run(&mut s, "sketch.create", json!({"plane": "XZ"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, -20], "radius": 3, "id": "c"}));
+    run(&mut s, "sketch.finish", json!({}));
+    // SMLib makes projected curves to a millionth of the body's size; a few times that.
+    let tol = 4.0 * 60.0 * 1e-6;
+    for side in [-1.0, 1.0] {
+        run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+        let r = run(&mut s, "sketch.project_to_surface", json!({"curves": [{"sketch": src, "curve": "c"}], "face": [0, 20.0 * side, 20]}));
+        assert_eq!(r["links"][0]["wires"].as_array().unwrap().len(), 1, "{r}");
+        let st = s.model.state();
+        let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+        assert_eq!(sk.wires.len(), 1, "{r}");
+        // On the picked side of the wall: |y| = √(400 − x²) with |x| ≤ 3, so |y| ≥ √391.
+        for p in &sk.wires[0].pts {
+            assert!((p.x.det_hypot(p.y) - 20.0).abs() < tol && p.y * side >= 391f64.sqrt() - tol, "side {side}: {p:?}");
+        }
+        drop(st);
+        run(&mut s, "sketch.finish", json!({}));
+    }
+
+    // A source just outside the wall (y = 20.001, closer to it than the display tolerance) keeps
+    // only the near wall's curve: the line stops at the picked face where it starts, and the far
+    // wall's curve stays behind it.
+    let near = run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 20.001}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, -20], "radius": 3, "id": "c"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    let r = run(&mut s, "sketch.project_to_surface", json!({"curves": [{"sketch": near, "curve": "c"}], "face": [0, 20, 20]}));
+    assert_eq!(r["links"][0]["wires"].as_array().unwrap().len(), 1, "{r}");
+    let st = s.model.state();
+    let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+    assert_eq!(sk.wires.len(), 1, "{r}");
+    for p in &sk.wires[0].pts {
+        assert!((p.x.det_hypot(p.y) - 20.0).abs() < tol && p.y >= 391f64.sqrt() - tol, "{p:?}");
+    }
+}
+
+/// Project to Surface from a sketch on a pocket's floor onto a bore below it: the floor is a face
+/// of the body the sketch lies on, not the picked face, so the projecting lines go on through it
+/// and the material under it to the top of the bore. The lines meet the bore twice; the curve is
+/// on its top, where they meet it first. Before, the floor counted as in front of the bore and
+/// the command refused, the projection giving nothing.
+#[test]
+fn project_to_surface_from_a_pocket_floor_reaches_the_face_beyond_it() {
+    let mut s = Session::default();
+    // A 40 mm block on z 0..40, a 10 × 10 pocket down to a floor at z = 30, and a bore of
+    // radius 8 along X with its axis at y = 0, z = 15: its top at z = 23, 7 mm under the floor.
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 40, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"corner": [-5, -5, 30], "length": 10, "width": 10, "height": 10, "operation": "cut"}));
+    run(&mut s, "solid.cylinder", json!({"base": [-20, 0, 15], "axis": "X", "radius": 8, "height": 40, "operation": "cut"}));
+    let src = run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 30}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2, "id": "c"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let r = run(&mut s, "sketch.project_to_surface", json!({"curves": [{"sketch": src, "curve": "c"}], "face": [0, 0, 23]}));
+    assert_eq!(r["links"][0]["wires"].as_array().unwrap().len(), 1, "{r}");
+    let st = s.model.state();
+    let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+    assert_eq!(sk.wires.len(), 1, "{r}");
+    // SMLib makes projected curves to a millionth of the body's size; a few times that.
+    let tol = 4.0 * 70.0 * 1e-6;
+    // On the bore's top: 8 mm from its axis, z = 15 + √(64 − y²) ≥ 15 + √60 with |y| ≤ 2, and
+    // within the circle's x.
+    for p in &sk.wires[0].pts {
+        assert!((p.y.det_hypot(p.z - 15.0) - 8.0).abs() < tol && p.z >= 15.0 + 60f64.sqrt() - tol && p.x.abs() <= 2.0 + tol, "{p:?}");
+    }
+}
+
+/// `project-to-surface-inside-body-0.65.0.sc` was saved by the SolidCraft 0.65.0 release CLI:
+/// a radius-20 cylinder (Drum), a circle of radius 3 drawn on the XZ plane inside it, projected
+/// onto the wall picked at (0, 20, 20), and a 2 mm pipe (Rib) along the projected curve. 0.65.0
+/// put the curve on the far wall, so the Rib lies at y -21 to -18.77. Opened now, the rebuild says
+/// the Rib came out differently and keeps it as saved; Undo shows it rebuilt on the picked wall,
+/// y 18.77 to 21.
+#[test]
+fn a_projection_from_inside_the_body_saved_by_0_65_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/project-to-surface-inside-body-0.65.0.sc");
+    // Opened in a window: the rebuild runs beside it and is taken by `settle_recheck`.
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    // The Rib's extent along Y.
+    let rib_y = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({"bodies": ["Rib"]}));
+        let b = &m["bodies"][0]["bbox"];
+        [b["min"][1].as_f64().unwrap_or(f64::NAN), b["max"][1].as_f64().unwrap_or(f64::NAN)]
+    };
+    let far = |y: [f64; 2]| y[0] < -20.9 && y[1] < -18.7;
+    let saved = rib_y(&mut opened);
+    assert!(far(saved), "shown as 0.65.0 saved it at first: {saved:?}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Rib came out differently"), "{said}");
+    let kept = rib_y(&mut opened);
+    assert!(far(kept), "kept as saved: {kept:?}");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = rib_y(&mut opened);
+    assert!(rebuilt[0] > 18.7 && rebuilt[1] > 20.9, "on the picked wall: {rebuilt:?}");
 }
 
 #[test]
