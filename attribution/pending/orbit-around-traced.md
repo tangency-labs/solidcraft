@@ -1,0 +1,2 @@
+| docs/design/preferences/figures/orbit-traced.dark.svg | SolidCraft contributors | original SolidCraft artwork for the Orbit around Traced choice, drawn from the orbit-centre figure with the cube moved under the middle of the view | MIT OR Apache-2.0 |
+| docs/design/preferences/figures/orbit-traced.light.svg | SolidCraft contributors | original SolidCraft artwork for the Orbit around Traced choice, drawn from the orbit-centre figure with the cube moved under the middle of the view | MIT OR Apache-2.0 |
