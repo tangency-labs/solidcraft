@@ -1,0 +1,34 @@
+{
+  "ar": {
+    "sketch.error.parallel_lines": "يلزم تحديد خطين.",
+    "sketch.error.parallel_round": "يلزم تحديد خطين. استخدم «متساوٍ» لتوحيد نصف قطر الدوائر أو الأقواس."
+  },
+  "de": {
+    "sketch.error.parallel_lines": "Parallel benötigt zwei Linien.",
+    "sketch.error.parallel_round": "Parallel benötigt zwei Linien. Mit Gleich erhalten Kreise oder Bögen denselben Radius."
+  },
+  "en": {
+    "sketch.error.parallel_lines": "Parallel needs two lines.",
+    "sketch.error.parallel_round": "Parallel needs two lines. Use Equal to give circles or arcs the same radius."
+  },
+  "he": {
+    "sketch.error.parallel_lines": "יש לבחור שני קווים.",
+    "sketch.error.parallel_round": "יש לבחור שני קווים. כדי לתת למעגלים או לקשתות אותו רדיוס, השתמשו ב״שווה״."
+  },
+  "ja": {
+    "sketch.error.parallel_lines": "平行には2本の直線が必要です。",
+    "sketch.error.parallel_round": "平行には2本の直線が必要です。「等しい」を使うと、円や円弧の半径を揃えられます。"
+  },
+  "ko": {
+    "sketch.error.parallel_lines": "평행에는 두 직선이 필요합니다.",
+    "sketch.error.parallel_round": "평행에는 두 직선이 필요합니다. 원이나 호의 반지름을 같게 하려면 동일을 사용하세요."
+  },
+  "vi": {
+    "sketch.error.parallel_lines": "Song song cần hai đoạn thẳng.",
+    "sketch.error.parallel_round": "Song song cần hai đoạn thẳng. Dùng Bằng nhau để các đường tròn hoặc cung tròn có cùng bán kính."
+  },
+  "zh": {
+    "sketch.error.parallel_lines": "平行需要两条直线。",
+    "sketch.error.parallel_round": "平行需要两条直线。使用“相等”可使圆或圆弧的半径相同。"
+  }
+}
