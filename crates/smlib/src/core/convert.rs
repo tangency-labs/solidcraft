@@ -59,7 +59,7 @@ use solidcore::topology::brep_data::{
 use solidcore::topology::brep_data_write::FromBrepEnv;
 use solidcore::topology::topology::NotifyRecords;
 use solidcore::topology::{Brep, EdgeId, EdgeuseId, FaceId, ShellId, VertexId, edge, shell, vertex};
-use solidcore::{EntityRef, Kernel, Point2, Point3, SolidError, Vec3};
+use solidcore::{EntityRef, Kernel, Point3, SolidError, Vec3};
 use solidcore_ops::face_surface::AnalyticSupport;
 use solidcore_ops::pcurve::drop_unsupported_knots;
 use solidcore_record::brep::approximation_tolerance;
@@ -1151,25 +1151,8 @@ fn flat_from_brep_with_par(k: &mut Kernel, b: &mut Brep, allow_parallel: bool) -
             // are in; a plane's (u, v) are distances along its unit axes, an affine image of its
             // NURBS (u, v).
             let nurbs_form = !nurbs_kind && ty != SURFACE_PLANE_I;
-            let mut plane_map = None;
-            if let SurfaceKind::Plane(p) = surface.kind() {
-                let scale = p.uv_scale();
-                let mut q = [Point2::new(0.0, 0.0); 3];
-                let mut ok = true;
-                for (qk, at) in q.iter_mut().zip([Point2::new(0.0, 0.0), Point2::new(1.0, 0.0), Point2::new(0.0, 1.0)]) {
-                    match answer(surface.convert_uv_from_nurbs_to_step(wk, at)).map_err(sc("SmSurface::ConvertUVFromNURBSToSTEP"))? {
-                        Some(st) => *qk = Point2::new(st.x * scale.x, st.y * scale.y),
-                        None => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if ok {
-                    let [q0, q1, q2] = q;
-                    plane_map = Some([q0.x, q1.x - q0.x, q2.x - q0.x, q0.y, q1.y - q0.y, q2.y - q0.y]);
-                }
-            }
+            // (the kernel works the map out; a point it has no answer for leaves the plane unmapped)
+            let plane_map = answer(surface.plane_step_uv_map(wk)).map_err(sc("SmSurface::ConvertUVFromNURBSToSTEP"))?.flatten();
             for l in 0..fd.num_loops {
                 let li = index_u64(fd.start_loop.saturating_add(l))?;
                 if li >= n_loops {
