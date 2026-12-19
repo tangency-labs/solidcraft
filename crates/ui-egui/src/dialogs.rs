@@ -14141,8 +14141,20 @@ fn cylinder_references_now(s: &Session, id: u64) -> Option<Vec<Value>> {
     if references.is_empty() {
         return None;
     }
-    let st = crate::open_meshing::session_world(s);
     let [x, y, z] = base.clone().map(|c| c.parse::<f64>().ok());
+    // The design's origin and axes (#33236) are where they are: sent as saved, an edge beside
+    // them where its name finds it now (#34880 review).
+    if references.iter().any(|r| r.datum.is_some()) {
+        let now = match (x, y, z) {
+            (Some(x), Some(y), Some(z)) => {
+                let dir = axis_now(s, &pt_expr(axis)).map(|a| -a);
+                crate::hole_refs::references_now(s, Vec3::new(x, y, z), dir, references, &f.edge_names)
+            }
+            _ => references.clone(),
+        };
+        return Some(now.iter().map(crate::hole_refs::reference_param).collect());
+    }
+    let st = crate::open_meshing::session_world(s);
     // On a reference circle (#18047): the circle where it is now, with its saved offset.
     if let [r] = references.as_slice()
         && let Some(o) = &r.circle
@@ -14154,7 +14166,7 @@ fn cylinder_references_now(s: &Session, id: u64) -> Option<Vec<Value>> {
             }
             _ => None,
         };
-        let now = found.and_then(|c| Some(crate::selection::polyline_mid(st.body(&c.body)?.mesh().edges.get(c.edge)?)));
+        let now = found.and_then(|c| Some(crate::selection::polyline_mid(st.body(&c.body)?.mesh().edges.get(c.edge?)?)));
         return Some(vec![json!({"circle": pt3(now.unwrap_or(r.edge.0)), "offset": [o.x.to_string(), o.y.to_string()]})]);
     }
     let edges: Vec<(Vec3, Option<&str>)> = references.iter().enumerate().map(|(k, r)| (r.edge.0, f.edge_names.get(k).map(String::as_str))).collect();

@@ -91,6 +91,16 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => {}
             }
             f.kind.transform_geometry_with_bodies(&delta, &body_delta);
+            // A hole, cylinder or cone placed from the design's origin or an axis (#33236) keeps
+            // that origin where it was in the world: its references carry the move's frame, so
+            // the offsets and distances stay as written (#34880 review).
+            if let FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. } =
+                &mut f.kind
+            {
+                for r in references.iter_mut().filter(|r| r.datum.is_some()) {
+                    r.datum_frame = Some(r.datum_frame.map_or(delta, |m| mat_mul(&delta, &m)));
+                }
+            }
         } else if picks_on_bodies(&f.kind) {
             f.kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &body_delta);
         }

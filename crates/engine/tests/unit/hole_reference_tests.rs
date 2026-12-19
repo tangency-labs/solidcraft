@@ -223,6 +223,170 @@ fn a_referenced_hole_is_copied_after_a_later_fillet_rounds_its_reference_edge() 
     }
 }
 
+/// #33236: a hole placed from the design's origin and axes, with no edge to measure from. The
+/// plate is not centred on the origin's foot, and grows toward +x with `len`, so a hole that
+/// followed an edge would move; these must stay where the origin and the axes put them.
+/// - the origin, offset (5, -3): the centre is at (5, -3) on the top, X along world X;
+/// - the Y and X axes at 12 and 7: at (12, 7) when picked on their +x, +y side, and at (-12, -7)
+///   when picked on the other side (the distance grows toward the side the hole is on);
+/// - an edge and an axis together: 5 mm from the plate's right edge, on the X axis.
+///
+/// Each reference's stored name is empty for a datum (found by what it is), and a saved design
+/// reopens with the same references and the same bore.
+#[test]
+fn a_hole_is_placed_from_the_designs_origin_and_axes() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "len", "expression": "50 mm"}));
+    run(&mut s, "solid.box", json!({"length": "len", "width": 40, "height": 10, "corner": [-20, -20, 0]}));
+    let at = |x: f64, y: f64, references: Value| json!({"position": [x, y, 10], "diameter": 5, "depth": 4, "references": references});
+    run(&mut s, "solid.hole", at(10.0, 8.0, json!([{"origin": true, "offset": [5, -3]}])));
+    let (position, refs) = hole(&s);
+    assert!(position.dist(Vec3::new(5.0, -3.0, 10.0)) < 1e-6, "on the origin moved by (5, -3), not {position:?}");
+    assert_eq!(refs[0].datum, Some(solidcraft_doc::HoleDatum::Origin));
+    bore_at(&s, 5.0, -3.0, 10.0);
+    run(&mut s, "solid.hole", at(10.0, 8.0, json!([{"axis": "y", "distance": 12}, {"axis": "x", "distance": "7 mm"}])));
+    assert!(hole(&s).0.dist(Vec3::new(12.0, 7.0, 10.0)) < 1e-6, "12 from the Y axis and 7 from the X axis: {:?}", hole(&s).0);
+    bore_at(&s, 12.0, 7.0, 10.0);
+    run(&mut s, "solid.hole", at(-10.0, -8.0, json!([{"axis": "y", "distance": 12}, {"axis": "x", "distance": 7}])));
+    assert!(hole(&s).0.dist(Vec3::new(-12.0, -7.0, 10.0)) < 1e-6, "on the side it was picked: {:?}", hole(&s).0);
+    bore_at(&s, -12.0, -7.0, 10.0);
+    // The right edge is at x = 30: 5 mm in from it, on the X axis.
+    run(&mut s, "solid.hole", at(10.0, 8.0, json!([{"edge": [30, 10, 10], "distance": 5}, {"axis": "X", "distance": 0}])));
+    assert!(hole(&s).0.dist(Vec3::new(25.0, 0.0, 10.0)) < 1e-6, "5 from the right edge, on the X axis: {:?}", hole(&s).0);
+    let last = s.doc.features.last().unwrap();
+    assert_eq!(last.edge_names.len(), 2);
+    assert!(!last.edge_names[0].is_empty() && last.edge_names[1].is_empty(), "the edge keeps its name, the axis has none: {:?}", last.edge_names);
+    // The plate grows toward +x: the datum holes stay, the edge's moves with the edge.
+    run(&mut s, "parameters.change", json!({"name": "len", "expression": "60 mm"}));
+    for f in &s.doc.features {
+        assert!(s.model.result(f.id).is_some_and(|r| r.error.is_none()), "{}: {:?}", f.name, s.model.result(f.id).map(|r| &r.error));
+    }
+    bore_at(&s, 5.0, -3.0, 10.0);
+    bore_at(&s, 12.0, 7.0, 10.0);
+    bore_at(&s, -12.0, -7.0, 10.0);
+    bore_at(&s, 35.0, 0.0, 10.0);
+    // Saved and reopened: the same references and bores.
+    let mut t = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    t.refresh();
+    assert_eq!(hole(&t).1, hole(&s).1);
+    bore_at(&t, 5.0, -3.0, 10.0);
+    bore_at(&t, 35.0, 0.0, 10.0);
+}
+
+/// #33236: what a datum reference cannot be. An axis square to the face (Z on the top) has no
+/// line on it; the origin is the only reference, as a circle is; an axis takes a distance and
+/// the origin an offset; a datum takes no edge; an unknown axis is named.
+/// #34880 review: the origin stays where it is while a later Move carries the body, so a pattern
+/// of a hole placed from it starts from the hole as carried. A hole 5, -3 from the origin, the
+/// plate moved 10 mm along +x: the hole is at (15, -3), and a pattern 20 mm along +x puts its copy
+/// at (35, -3). The marker the pattern shows before OK is there too; taking the hole back
+/// through the Move without carrying the origin with it put the marker at (25, -3).
+#[test]
+fn a_hole_on_the_origin_is_patterned_from_where_a_move_carried_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 70, "width": 40, "height": 10, "corner": [-20, -20, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 8, 10], "diameter": 5, "name": "H", "references": [{"origin": true, "offset": [5, -3]}]}));
+    run(&mut s, "solid.move", json!({"bodies": ["Plate"], "translate": [10, 0, 0]}));
+    bore_at(&s, 15.0, -3.0, 10.0);
+    let pattern = json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20, "name": "P"});
+    let markers = s.pattern_markers("solid.pattern.rectangular", &pattern).expect("the pattern's markers");
+    let near = |p: Vec3, x: f64| (p.x - x).abs() < 1e-6 && (p.y + 3.0).abs() < 1e-6;
+    assert!(
+        markers.iter().any(|m| near(m.positions[0], 35.0)),
+        "a marker at (35, -3): {:?}",
+        markers.iter().map(|m| m.positions).collect::<Vec<_>>()
+    );
+    run(&mut s, "solid.pattern.rectangular", pattern);
+    bore_at(&s, 15.0, -3.0, 10.0);
+    bore_at(&s, 35.0, -3.0, 10.0);
+}
+
+/// #34880 review: a Move that turns the body carries holes placed from the origin and the axes
+/// with it, as it carries a hole placed from edges: the plate turned 90 degrees about Z, the hole
+/// 5, -3 from the origin is at (3, 5), the one 12 from the Y axis and 7 from the X axis at
+/// (-7, 12), and the one 5 mm in from the right edge (x = 50), on the X axis, at (0, 45).
+#[test]
+fn holes_on_the_origin_and_axes_turn_with_a_move() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 70, "width": 40, "height": 10, "corner": [-20, -20, 0], "body_name": "Plate"}));
+    let at = |x: f64, y: f64, references: Value| json!({"position": [x, y, 10], "diameter": 5, "depth": 4, "references": references});
+    run(&mut s, "solid.hole", at(10.0, 8.0, json!([{"origin": true, "offset": [5, -3]}])));
+    run(&mut s, "solid.hole", at(10.0, 8.0, json!([{"axis": "y", "distance": 12}, {"axis": "x", "distance": 7}])));
+    run(&mut s, "solid.hole", at(40.0, 8.0, json!([{"edge": [50, 10, 10], "distance": 5}, {"axis": "x", "distance": 0}])));
+    run(&mut s, "solid.move", json!({"bodies": ["Plate"], "angle": "90 deg"}));
+    for f in &s.doc.features {
+        assert!(s.model.result(f.id).is_some_and(|r| r.error.is_none()), "{}: {:?}", f.name, s.model.result(f.id).map(|r| &r.error));
+    }
+    bore_at(&s, 3.0, 5.0, 10.0);
+    bore_at(&s, -7.0, 12.0, 10.0);
+    bore_at(&s, 0.0, 45.0, 10.0);
+}
+
+/// #34880 review: in an inch design a bare reference distance is inches, as every other bare
+/// length of the hole is: 1 from the Y axis puts the centre 25.4 mm from it, not 1 mm. Read in
+/// millimetres the hole went to x = 1, still on the plate, so only the bore's place shows it.
+#[test]
+fn a_bare_datum_distance_reads_in_the_design_unit() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "solid.box", json!({"length": "70 mm", "width": "40 mm", "height": "10 mm", "corner": [-20, -20, 0], "body_name": "Plate"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [30, 8, 10], "diameter": "5 mm", "depth": "4 mm", "references": [{"axis": "y", "distance": 1}, {"axis": "x", "distance": "5 mm"}]}),
+    );
+    assert!(hole(&s).0.dist(Vec3::new(25.4, 5.0, 10.0)) < 1e-6, "1 in from the Y axis: {:?}", hole(&s).0);
+    bore_at(&s, 25.4, 5.0, 10.0);
+}
+
+/// #34880 review: a cylinder placed from the axes alone stays where the Move took it, so a
+/// pattern copies it from there: 5 mm from the Y axis on the X axis, the plate moved 10 mm
+/// along +x, a pattern 20 mm along +x puts the copy at x = 35. Taking the base back through
+/// the Move, as for a base placed from the body's own edges, put it at x = 25.
+#[test]
+fn a_cylinder_on_the_axes_is_patterned_from_where_a_move_carried_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 70, "width": 40, "height": 10, "corner": [-20, -20, 0], "body_name": "Plate"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [8, 2, 10], "axis": [0, 0, 1], "radius": 2, "height": 5, "operation": "join", "name": "Peg", "references": [{"axis": "y", "distance": 5}, {"axis": "x", "distance": 0}]}),
+    );
+    run(&mut s, "solid.move", json!({"bodies": ["Plate"], "translate": [10, 0, 0]}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Peg"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20, "name": "P"}));
+    for f in &s.doc.features {
+        assert!(s.model.result(f.id).is_some_and(|r| r.error.is_none()), "{}: {:?}", f.name, s.model.result(f.id).map(|r| &r.error));
+    }
+    for x in [15.0, 35.0] {
+        assert!(solid_at(&s, Vec3::new(x, 0.0, 12.5)), "a peg at x = {x}");
+    }
+    assert!(!solid_at(&s, Vec3::new(25.0, 0.0, 12.5)), "no peg at x = 25");
+}
+
+#[test]
+fn a_datum_reference_that_cannot_place_a_hole_is_refused() {
+    let mut s = plate();
+    let refused = |s: &mut Session, references: Value, words: &str| match s.execute("solid.hole", &referenced(references.clone())) {
+        Err(e) => assert!(e.to_string().contains(words), "{references}: {e}"),
+        Ok(_) => panic!("{references} is refused"),
+    };
+    refused(&mut s, json!([{"axis": "z", "distance": 5}]), "square to the face");
+    refused(&mut s, json!([{"origin": true}, {"axis": "x", "distance": 5}]), "the origin is the only reference");
+    refused(&mut s, json!([{"axis": "x", "offset": [1, 2]}]), "give its `distance`");
+    refused(&mut s, json!([{"origin": true, "distance": 3}]), "give its `offset`");
+    refused(&mut s, json!([{"axis": "x", "edge": [0, 20, 10], "distance": 3}]), "takes no `edge`");
+    refused(&mut s, json!([{"axis": "w", "distance": 3}]), "must be \"x\", \"y\" or \"z\"");
+    refused(&mut s, json!([{"origin": true, "axis": "x"}]), "give one");
+    assert!(s.doc.features.iter().all(|f| !matches!(f.kind, FeatureKind::Hole { .. })), "nothing was added");
+    // The origin's offsets are measured square to the drill: on a drill tilted to the top face
+    // they would leave it, and the cylinder would start inside the plate (#34880 review).
+    let tilted = json!({"base": [25, 20, 10], "axis": [-1, 0, 1], "radius": 2, "height": 5, "operation": "join", "references": [{"origin": true}]});
+    match s.execute("solid.cylinder", &tilted) {
+        Err(e) => assert!(e.to_string().contains("square to the face"), "{e}"),
+        Ok(_) => panic!("a tilted cylinder on the origin is refused"),
+    }
+}
+
 #[test]
 fn a_bad_reference_is_refused() {
     let mut s = plate();
