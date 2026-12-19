@@ -5931,3 +5931,68 @@ fn exact_tangent_balls_meet_without_reference_meshes() {
     assert!(a.meets(&b).unwrap());
     assert_eq!(a.meets_each(&[b]).unwrap(), vec![true]);
 }
+
+/// #34473: a later round at a corner where earlier rounds meet in a mitre blends them again from
+/// the body before them (`blend_corner::later_corners`, by the body's record of its rounds). A
+/// plate with a 50° tip, its top edges rounded 5 mm, takes the 4.8 mm round of the tip's vertical
+/// edge and its tangent chain (the mitre) that way. Moved by nothing, by 10 mm, or mirrored, the
+/// plate is the same shape (a rigid motion or reflection keeps lengths, so the round's volume is
+/// the original's), yet `transform_matrix` leaves the moved body no record of its rounds, so the
+/// later round is made on the rounded body alone, which SMLib leaves open ("SMLib's result is not
+/// a closed solid"). The record itself is unchanged by the move by nothing: the rounds are what
+/// the move loses.
+#[test]
+fn a_moved_or_mirrored_rounded_tip_keeps_its_rounds_for_a_later_round() {
+    let pts = [[-685.56, 952.4], [-535.56, 952.4], [-535.56, 1012.4], [-635.7117, 1012.4]];
+    let outer = Loop2::polygon(&pts.iter().map(|p| Vec2::new(p[0], p[1])).collect::<Vec<_>>());
+    let pad = extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0.0, 20.0).unwrap().pop().unwrap();
+    let tops =
+        [Vec3::new(-610.56, 952.4, 20.0), Vec3::new(-535.56, 982.4, 20.0), Vec3::new(-585.6358, 1012.4, 20.0), Vec3::new(-660.6358, 982.4, 20.0)];
+    let rounded = fillet(&pad, &tops, 5.0).unwrap();
+    let tip_round = |b: &Body, tip: Vec3| {
+        let chain = tangent_chain(b, &[tip]).unwrap();
+        measure(&fillet(b, &chain, 4.8).unwrap_or_else(|e| panic!("the tip round at {tip:?}: {e}"))).unwrap().volume
+    };
+    let want = tip_round(&rounded, Vec3::new(-685.56, 952.4, 7.5));
+    let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let shifted = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [10.0, 0.0, 0.0, 1.0]];
+    let mirror = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    for (what, m, tip) in [
+        ("moved by nothing", identity, Vec3::new(-685.56, 952.4, 7.5)),
+        ("moved by 10 mm", shifted, Vec3::new(-675.56, 952.4, 7.5)),
+        ("mirrored", mirror, Vec3::new(-685.56, 952.4, -7.5)),
+    ] {
+        let moved = transform_matrix(&rounded, m).unwrap();
+        assert!(moved.rounds.as_deref().and_then(crate::blend_corner::RoundsOf::get).is_some(), "{what}: the body keeps the rounds that made it");
+        let got = tip_round(&moved, tip);
+        assert!(rel(got, want) <= 1e-6, "{what}: {got} vs {want}");
+    }
+}
+
+/// #34473 review: a saved moved copy's record of its rounds (`Body::with_rounds_moved_from`) is
+/// refused when its history does not take each face and edge of the body moved to one of its own,
+/// as a move's does. Such a history can pass `check_counts` (two faces from the same face of the
+/// body moved), and the rounds, moved only when a later round asks for them, would then not be
+/// carried: the copy opened without its rounds instead of the saved model being refused.
+#[test]
+fn a_saved_moved_copy_whose_history_is_not_one_to_one_is_refused() {
+    let pts = [[-685.56, 952.4], [-535.56, 952.4], [-535.56, 1012.4], [-635.7117, 1012.4]];
+    let outer = Loop2::polygon(&pts.iter().map(|p| Vec2::new(p[0], p[1])).collect::<Vec<_>>());
+    let pad = extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0.0, 20.0).unwrap().pop().unwrap();
+    let tops =
+        [Vec3::new(-610.56, 952.4, 20.0), Vec3::new(-535.56, 982.4, 20.0), Vec3::new(-585.6358, 1012.4, 20.0), Vec3::new(-660.6358, 982.4, 20.0)];
+    let rounded = fillet(&pad, &tops, 5.0).unwrap();
+    let shifted = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [10.0, 0.0, 0.0, 1.0]];
+    let mut copy = transform_matrix(&rounded, shifted).unwrap();
+    copy.rounds = None;
+    let read = copy.clone().with_rounds_moved_from(&rounded, shifted).unwrap();
+    assert!(read.rounds.as_deref().and_then(crate::blend_corner::RoundsOf::get).is_some(), "a move's own history carries the rounds");
+    let mut history = copy.history().unwrap().clone();
+    let first = history.faces[0].origins.clone();
+    history.faces[1].origins = first;
+    let counts = (copy.face_count(), copy.edge_count());
+    assert!(history.check_counts(counts, &[(rounded.face_count(), rounded.edge_count())]).is_ok(), "premise: the counts fit");
+    copy.history = Some(std::sync::Arc::new(history));
+    let refused = copy.with_rounds_moved_from(&rounded, shifted);
+    assert!(refused.is_err(), "two faces from one face of the body moved: the record does not fit");
+}

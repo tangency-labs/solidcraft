@@ -1461,3 +1461,83 @@ fn projected_edge_picks_keep_two_body_cursor_ghost_window() {
         assert_eq!(picks.points[1], Vec3::new(100.8, -100.0, 50.0));
     }
 }
+
+/// #34473's plate: a 20 mm plate with a 50° tip, its top edges rounded 5 mm ("Round").
+fn rounded_tip_plate() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 105, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, -1]}, "name": "Outline"}));
+    run(&mut s, "sketch.line", json!({"points": [[-685.56, 952.4], [-535.56, 952.4], [-535.56, 1012.4], [-635.7117, 1012.4]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 20, "body_name": "Pad", "name": "Pad"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({
+            "edges": [[-610.56, 125, -952.4], [-535.56, 125, -982.4], [-585.6358, 125, -1012.4], [-660.6358, 125, -982.4]],
+            "radius": "5", "body": "Pad", "name": "Round"
+        }),
+    );
+    s
+}
+
+/// The volume of `body` after #34473's later round: the tip's vertical edge (at height `y`)
+/// rounded 4.8 mm with its tangent chain.
+fn round_the_tip(s: &mut Session, body: &str, y: f64) -> f64 {
+    let params = json!({"edges": [[-685.56, y, -952.4]], "radius": "4.8", "tangent_chain": true, "body": body, "name": "MitreFillet"});
+    s.execute("solid.fillet", &params).unwrap_or_else(|e| panic!("the tip of {body}: {e}"));
+    valid_volume(s, body)
+}
+
+/// #34473: a 20 mm plate with a 50° tip, its top edges rounded 5 mm, then the tip's vertical edge
+/// rounded 4.8 mm with its tangent chain (the vertical edge and the mitre where the two top rounds
+/// meet). The plate as the Round left it builds; the same plate moved by nothing, or mirrored, is
+/// refused ("SMLib's result is not a closed solid"). Neither changes the shape: a move by zero is
+/// the identity and a mirror image is congruent, so each takes the original's round and its volume.
+/// On the original the later round meets the Round's mitre and is made with the Round's edges
+/// again from the plate before them (the kernel's record of a body's rounds, `Body::rounds`);
+/// the move and the mirror leave the moved body no such record, so the round is made on the
+/// rounded plate alone, which SMLib leaves open.
+#[test]
+fn a_moved_or_mirrored_rounded_tip_takes_the_round_its_original_takes() {
+    let mut original = rounded_tip_plate();
+    let want = round_the_tip(&mut original, "Pad", 112.5);
+
+    let mut moved = rounded_tip_plate();
+    run(&mut moved, "solid.move", json!({"bodies": ["Pad"], "translate": [0, 0, 0]}));
+    let got = round_the_tip(&mut moved, "Pad", 112.5);
+    assert!((got - want).abs() <= 1e-6 * want, "moved by nothing: {got} vs {want}");
+
+    let mut mirrored = rounded_tip_plate();
+    run(&mut mirrored, "solid.mirror", json!({"bodies": ["Pad"], "plane": {"origin": [0, 105, 0], "normal": [0, 1, 0]}}));
+    let got = round_the_tip(&mut mirrored, "Pad (2)", 97.5);
+    assert!((got - want).abs() <= 1e-6 * want, "mirrored: {got} vs {want}");
+}
+
+/// #34473 saved and opened again: the copy taken from the file's saved model (nothing evaluated
+/// again) still takes the later round. The saved model keeps the rounds a move or a mirror carried
+/// as the body moved and the move's matrix, and reading moves them again; a model that kept only
+/// the rounds that made a body opened the copy without them, and the round was made on the
+/// rounded plate alone, which SMLib leaves open ("not a closed solid").
+#[test]
+fn a_reopened_moved_or_mirrored_rounded_tip_takes_the_round_its_original_takes() {
+    let mut original = rounded_tip_plate();
+    let want = round_the_tip(&mut original, "Pad", 112.5);
+    let reopened = |s: &Session| {
+        let saved = s.model.saved(&s.doc).expect("the model can be saved");
+        let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+        let kept = solidcraft_io::DesignContainerReader::new(std::io::Cursor::new(&bytes)).unwrap().geometry().expect("the file keeps its model");
+        let opened = Session::opened(solidcraft_io::read_design(&bytes).unwrap(), Some(&kept));
+        assert_eq!(opened.model.last_recomputed, 0, "taken from the file, not evaluated");
+        opened
+    };
+    for (what, command, params, body, y) in [
+        ("moved by nothing", "solid.move", json!({"bodies": ["Pad"], "translate": [0, 0, 0]}), "Pad", 112.5),
+        ("mirrored", "solid.mirror", json!({"bodies": ["Pad"], "plane": {"origin": [0, 105, 0], "normal": [0, 1, 0]}}), "Pad (2)", 97.5),
+    ] {
+        let mut s = rounded_tip_plate();
+        run(&mut s, command, params);
+        let mut opened = reopened(&s);
+        let got = round_the_tip(&mut opened, body, y);
+        assert!((got - want).abs() <= 1e-6 * want, "{what}, reopened: {got} vs {want}");
+    }
+}
