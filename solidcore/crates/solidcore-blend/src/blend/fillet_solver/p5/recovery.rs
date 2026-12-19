@@ -24,6 +24,7 @@
 pub(in crate::blend::fillet_solver) mod planned;
 
 pub(super) use super::super::p1::rails::SupportIntersection;
+use super::edge_ride::edge_ride;
 use super::{
     edge, eu, ignored, p2, Brep, CurveClassification, EdgeId, EdgeuseId, EntityRef, FilletBrep,
     FilletCornerId, FilletCornerType, FilletGeomId, FilletGeomType, Kernel, PointClassType, Result,
@@ -37,14 +38,15 @@ use crate::blend::fillet_geom::p1::{
 use crate::blend::fillet_geom::p1::{CornerLookup, FilletSolverId};
 use crate::blend::fillet_geom::p3::SplitCorners;
 use crate::blend::fillet_geom::p5::FilletEdgeContext;
-use crate::blend::fillet_solver::p1::{FilletSolverOffsetsData, OffsetSurfaceSlot};
+use crate::blend::fillet_solver::p1::{FilletSolverOffsetsData, OffsetSurfaceSlot, RolledEdge};
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, CrossingInput, FilletSetUp, SolverFailure as Solver};
 use crate::error::{Failure, SM_ERR_NULL_POINTER};
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::intersect::surface_intersector::p1::TsectPnt;
-use crate::math::{Point3, Vec3, EFF_ZERO_SQRT};
+use crate::math::{Point2, Point3, Vec3, EFF_ZERO_SQRT};
+use crate::nurbs::knots::Side;
 use crate::surface::surface::Surface;
 use crate::topology::{FaceId, Vertex, VertexId};
 
@@ -475,6 +477,9 @@ const CLASSIFIED: &str = "a rail of the roll-over lost its curve classification:
 /// A split's vertex slot is empty.
 const SPLIT_VERTEX: &str = "a split of the roll-over left no vertex for a rail that hit a side \
                             edge: each split fills the vertex of every rail that hit one";
+/// An end of a riding piece's rail has no vertex use in its geometry.
+const RIDE_END_USE: &str = "an end of the rail of a piece that rides an edge has no vertex use \
+                            in its geometry: the split that made the piece gave each rail end one";
 
 impl Recovery<'_> {
     /// Not upstream (#15767): gives rail end `to` of geometry `geom` the intersection point of
@@ -857,6 +862,126 @@ impl Recovery<'_> {
         Ok(out)
     }
 
+    /// Not upstream (#16948): the section at `vertex`, an end of geometry `geom`'s rail `which`
+    /// where that rail rides the edge `side` of the face `rolled_off`, on the solver's offsets as
+    /// they are now (the edge's pipe on the riding side). The ball there touches `rolled_off` at
+    /// the edge: its crossing is the rail's on that face, solved on the face's offsets `saved`
+    /// from `guess` (`sm_CalcRailXEdge`, the solver's offsets and the rail's face put back while
+    /// it runs), whose parameters are not the pipe's. The section is then solved again in the
+    /// plane through the ball's centre square to the spine there, the two offsets' normals'
+    /// cross product along the trace (`sm_FindFilletTsectPnt`), and both rails' ends at the
+    /// vertex take it.
+    ///
+    /// # Errors
+    /// `SM_ERR_NULL_POINTER` for a missing rail, vertex use or offset surface; those of the
+    /// crossing, the normals' evaluation, the spine's direction (the offsets tangent there) and
+    /// the section's solve.
+    #[allow(clippy::too_many_arguments)]
+    fn ride_end(
+        &mut self,
+        ops: &mut impl RecoveryOps,
+        geom: FilletGeomId,
+        vertex: VertexId,
+        which: usize,
+        side: EdgeId,
+        rolled_off: FaceId,
+        saved: &FilletSolverOffsetsData,
+        saved_edges: [Option<RolledEdge>; 2],
+        guess: Option<Point3>,
+    ) -> Result<()> {
+        let rail = caller(
+            self.fillets.geom(geom)?.rail(which),
+            Solver::FilletGeomWithoutRail {
+                fillet_geom: geom,
+                side: which,
+            },
+        )?;
+        let riding = self.solver.solver().offsets_data()?;
+        let riding_edges = self.solver.solver().rolled_edges;
+        let rolled_onto = self.fillets.fillet_edge(rail)?.orig_face;
+        self.solver.solver_mut().set_offsets_data(saved)?;
+        self.solver.solver_mut().rolled_edges = saved_edges;
+        self.fillets
+            .fillet_edge_mut(rail)?
+            .set_original_face(Some(rolled_off));
+        let crossed = ops.rail_x_edge(self, vertex, geom, which, rail, side, guess);
+        self.solver.solver_mut().set_offsets_data(&riding)?;
+        self.solver.solver_mut().rolled_edges = riding_edges;
+        self.fillets
+            .fillet_edge_mut(rail)?
+            .set_original_face(rolled_onto);
+        crossed?;
+        let vu = required(
+            self.fillets
+                .vu_at_rail_end(vertex, Some(geom), None, None)?,
+            RIDE_END_USE,
+        )?;
+        let old = self.fillets.fillet_vertexuse(vu)?.tsect_pnt().clone();
+        // the ball's centre and each offset's normal at the crossing, on the face's offsets it
+        // was solved on, at its parameters there
+        let mut centres = [Point3::UNDEF; 2];
+        let mut normals = [Vec3::UNDEF; 2];
+        for (index, ((centre, normal), slot)) in centres
+            .iter_mut()
+            .zip(normals.iter_mut())
+            .zip(&saved.surfaces)
+            .enumerate()
+        {
+            let offset: Surface = offset_required(slot.as_ref())?
+                .surface
+                .surface
+                .clone()
+                .into();
+            let uv = old
+                .uv_curve_pv
+                .get(index)
+                .and_then(|pv| pv.first())
+                .copied()
+                .ok_or_else(|| SolidError::blend_null_defect(OP, RIDE_END_USE))?;
+            let uv = Point2::new(uv.x, uv.y);
+            *centre = offset.evaluate_point(self.k, uv)?;
+            *normal = offset.evaluate_normal(self.k, uv, Side::Left, Side::Left)?;
+        }
+        let [centre, _] = centres;
+        let [n0, n1] = normals;
+        let along = self.fillets.vertex_point(self.end(rail)?)?
+            - self.fillets.vertex_point(self.start(rail)?)?;
+        let mut spine = n0.cross(n1).unitize()?;
+        if spine.dot(along) < 0.0 {
+            spine = -spine;
+        }
+        let base = |which: usize| -> Result<Surface> {
+            Ok(offset_required(self.solver.solver().surface(which)?)?
+                .surface
+                .base_surface()
+                .clone())
+        };
+        let (base0, base1) = (base(0)?, base(1)?);
+        let mut section = TsectPnt::new();
+        crate::blend::fillet_solver::p3::find_fillet_tsect_pnt(
+            &mut *self.solver,
+            self.k,
+            Some(&mut *self.target),
+            &base0,
+            &base1,
+            centre,
+            spine,
+            &mut section,
+        )?;
+        section.curve_parameter = old.curve_parameter;
+        self.fillets
+            .fillet_vertexuse_mut(vu)?
+            .set_tsect_pnt(&section);
+        if let Some(mate) = self.fillets.fillet_vertex(vertex)?.mate(0) {
+            if let Some(mate_vu) = self.fillets.vu_at_rail_end(mate, Some(geom), None, None)? {
+                self.fillets
+                    .fillet_vertexuse_mut(mate_vu)?
+                    .set_tsect_pnt(&section);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn process(
         &mut self,
         id: FilletGeomId,
@@ -959,6 +1084,9 @@ impl Recovery<'_> {
         let mut corner_eu = None;
         let mut corner_vertex = None;
         let mut support_edges = Vec::new();
+        // the sharp edges a rail rides (#16948, [`edge_ride`]): its crossings are found as a
+        // tangent edge's are
+        let mut ridden: Vec<EdgeId> = Vec::new();
         let mut current_geom = id;
         let mut budget = rails.iter().try_fold(8usize, |b, r| {
             self.target
@@ -977,9 +1105,12 @@ impl Recovery<'_> {
             let first = rails.iter().all(|r| r.index == 0);
             let mut last = rails.iter().all(|r| r.index == r.count - 1);
             let saved = self.solver.solver().offsets_data()?;
+            let saved_rolled_edges = self.solver.solver().rolled_edges;
             let mut geom_type = FilletGeomType::Default;
             let mut hits = [SideHit::default(); 2];
             let mut adjacent = [None; 2];
+            // the face a rail that rides an edge in this segment rolled off (#16948)
+            let mut rode_off: [Option<FaceId>; 2] = [None, None];
             for (which, rail) in rails.iter_mut().enumerate() {
                 // Upstream resets side-edge slots each segment: pPrevSideEdge is
                 // therefore NULL, including on a final unclassified segment.
@@ -992,7 +1123,7 @@ impl Recovery<'_> {
                     CLASSIFIED,
                 )?
                 .clone();
-                let hit = ops.find_side(
+                let mut hit = ops.find_side(
                     self,
                     SideSearch {
                         classification: &cc,
@@ -1007,6 +1138,33 @@ impl Recovery<'_> {
                         tangency_tolerance: self.solver.solver().tangency_tolerance,
                     },
                 )?;
+                // Not upstream (#16948): a concave round's rail that leaves its face across a
+                // sharp convex edge, which no wall carried on trims, rides it: it rolls over
+                // that edge as over a tangent one, onto the edge's pipe ([`edge_ride`])
+                let ride = match hit.edge {
+                    Some(side) if !hit.tangent && !hit.trim => {
+                        let original_face = caller(
+                            self.fillets.fillet_edge(rail.edge)?.original_face(),
+                            Solver::RailWithoutFace { rail: rail.edge },
+                        )?;
+                        edge_ride(
+                            &*self.solver,
+                            self.k,
+                            self.target,
+                            original_face,
+                            side,
+                            which,
+                        )?
+                    }
+                    _ => None,
+                };
+                if let (Some(side), Some(_)) = (hit.edge, ride.as_ref()) {
+                    hit.tangent = true;
+                    hit.opposite_normals = false;
+                    if !ridden.contains(&side) {
+                        ridden.push(side);
+                    }
+                }
                 *get_mut(&mut hits, which)? = hit;
                 let Some(side) = hit.edge else {
                     if rail.index == rail.count - 1 {
@@ -1030,7 +1188,46 @@ impl Recovery<'_> {
                             )
                         })?;
                     *get_mut(&mut adjacent, which)? = Some(face);
-                    if !hit.tangent || hit.trim {
+                    if let Some(ride) = ride {
+                        *get_mut(&mut rode_off, which)? = Some(original_face);
+                        // the ball on the edge's pipe, of the same offset, its sign (and the
+                        // solver's orientation on this side) turned where the pipe's normal
+                        // faces the other way, as a roll onto an edge before the trace
+                        geom_type = FilletGeomType::TangentRollover;
+                        let own = offset_required(self.solver.solver().surface(which)?)?
+                            .surface
+                            .offset_distance();
+                        let mut distance = own;
+                        if ride.support.offset * own < 0.0 {
+                            distance *= -1.0;
+                            *get_mut(&mut self.solver.solver_mut().orientations, which)? *= -1.0;
+                        }
+                        let mut offset = OffsetSurface::new(
+                            self.k,
+                            distance,
+                            ride.support.surface,
+                            SurfaceId::Face(ride.beyond),
+                            crate::surface::offset_surface::SS_UNKNOWN,
+                        )?;
+                        offset.set_allow_extension(true);
+                        let key = self.new_offset_key()?;
+                        self.solver.solver_mut().set_surface(
+                            which,
+                            Some(OffsetSurfaceSlot {
+                                key,
+                                surface: offset.clone(),
+                            }),
+                        )?;
+                        if let Some(slot) = self.solver.solver_mut().rolled_edges.get_mut(which) {
+                            *slot = Some(RolledEdge {
+                                edge: side,
+                                fan: ride.support.fan,
+                            });
+                        }
+                        self.fillets
+                            .geom_mut(current_geom)?
+                            .set_offset_surface(which, Some(offset))?;
+                    } else if !hit.tangent || hit.trim {
                         geom_type = FilletGeomType::CliffRollover;
                     } else {
                         geom_type = FilletGeomType::TangentRollover;
@@ -1194,7 +1391,34 @@ impl Recovery<'_> {
                         self.fillets
                             .fillet_vertex_mut(vertex)?
                             .set_point_class(PointClassType::Edge, Some(EntityRef::Edge(side)));
-                        ops.rail_x_edge(self, vertex, current_geom, which, rail.edge, side, point)?;
+                        match *get(&rode_off, which)? {
+                            // Not upstream (#16948): where the rail comes back onto the face it
+                            // rode an edge of, the piece that rode it ends on the pipe
+                            Some(face) => {
+                                self.ride_end(
+                                    ops,
+                                    current_geom,
+                                    vertex,
+                                    which,
+                                    side,
+                                    face,
+                                    &saved,
+                                    saved_rolled_edges,
+                                    point,
+                                )?;
+                            }
+                            None => {
+                                ops.rail_x_edge(
+                                    self,
+                                    vertex,
+                                    current_geom,
+                                    which,
+                                    rail.edge,
+                                    side,
+                                    point,
+                                )?;
+                            }
+                        }
                     } else {
                         self.fillets
                             .fillet_vertex_mut(vertex)?
@@ -1224,7 +1448,22 @@ impl Recovery<'_> {
                         ));
                     };
                     let guess = self.fillets.vertex_point(vertex)?;
-                    if ops.tangent(self, side, guess)? {
+                    // Not upstream (#16948): the start of a piece that rides the edge takes its
+                    // section on the pipe; the piece after it, back on the face, its crossing
+                    // on the face's offset, as at a tangent edge
+                    if let (true, Some(face)) = (ridden.contains(&side), *get(&rode_off, which)?) {
+                        self.ride_end(
+                            ops,
+                            current_geom,
+                            vertex,
+                            which,
+                            side,
+                            face,
+                            &saved,
+                            saved_rolled_edges,
+                            Some(guess),
+                        )?;
+                    } else if ridden.contains(&side) || ops.tangent(self, side, guess)? {
                         ops.rail_x_edge(
                             self,
                             vertex,
@@ -1495,6 +1734,7 @@ impl Recovery<'_> {
                 ops.trim_rails(self, current_geom)?;
                 if geom_type == FilletGeomType::TangentRollover {
                     self.solver.solver_mut().set_offsets_data(&saved)?;
+                    self.solver.solver_mut().rolled_edges = saved_rolled_edges;
                 }
             }
             if last {

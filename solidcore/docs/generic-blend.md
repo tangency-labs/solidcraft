@@ -964,6 +964,13 @@ The round keeps its radius and the edge stays sharp. Test: `tangent_rollover.rs`
 end faces: the rail ends where the edge it rolls on ends on the end face, at the side edge's far
 end (#24374). Tests: `tangent_rollover.rs` `a_round_wider_than_a_strip_rolls_on_the_strip_s_sharp_rim`,
 `wr696_fit_sizes.rs` `a_concave_round_past_a_wall_rolls_on_its_top_edge_and_ends_on_the_end_faces`.
+Where the rail leaves its face only partway, between the edge's ends, and comes back onto it,
+across sharp convex edges whose faces beyond carry on as no plane, cylinder or cone (so no wall
+carried on trims the round, as below), the ball rides those edges between the two crossings:
+the run's piece of the round has the edge's pipe as its support on that side, the pieces before
+and after keep the face, and the rail meets the edge where the ball touches both
+(`fillet_solver/p5/edge_ride.rs`). Test: `tangent_rollover.rs`
+`a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there`.
 A pocket past its walls is still refused (`blend.rs`). Convex overflow still moves the sharp edge.
 
 A convex round bigger than the wall it rolls on keeps the wall's far edge: the default for new

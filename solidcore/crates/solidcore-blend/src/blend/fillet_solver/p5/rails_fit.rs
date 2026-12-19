@@ -40,6 +40,7 @@
 //! nearest-edge search of `sm_InsideMaterial` keeps the first of equally near edges, in
 //! the face's edge order, as the fork's strict `<` does. There is no recursion.
 
+use super::edge_ride::edge_ride;
 use super::{RailClassificationContext, LENT_CLASSIFICATION, OP};
 use crate::blend::fillet_classification::FilletClassObject;
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletGeomType};
@@ -1469,6 +1470,28 @@ impl FilletSolver {
                                         continued_cliffs.push(wall);
                                     }
                                 }
+                                continue;
+                            }
+                        }
+                    }
+                    // Not the fork's (#16948): a concave round's run off its face between the
+                    // edge's ends that leaves it and comes back onto it across sharp convex
+                    // edges whose faces beyond carry on as no plane, cylinder or cone rides
+                    // those edges ([`edge_ride`]): no wall carried on trims it, and the
+                    // rollover recovery puts the run's ball on their pipes. Not an overflow.
+                    if !closed_rail && j > 0 && j_last + 1 < n {
+                        let back = match (last.end.point_class(), last.end.object()) {
+                            (PointClassType::Edge, Some(o)) => match o.target_entity()? {
+                                EntityRef::Edge(e) => Some(e),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let (Some(out), Some(back)) = (side, back) {
+                            if edge_ride(&*solver, k, target, face, out, ii)?.is_some()
+                                && (back == out
+                                    || edge_ride(&*solver, k, target, face, back, ii)?.is_some())
+                            {
                                 continue;
                             }
                         }
