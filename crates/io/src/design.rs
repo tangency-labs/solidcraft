@@ -3382,7 +3382,7 @@ mod tests {
         crate::limits::test_cap::set(Some(1 << 20));
         let n = max_design() / 15 + 1;
         let cloud = PointCloud {
-            id: 1,
+            id: solidcraft_doc::ids::ObjectId::numbered(1),
             name: "Scan".into(),
             file: "scan.ply".into(),
             origin: cad_values::Vec3::new(0.0, 0.0, 0.0),
@@ -4583,7 +4583,7 @@ mod tests {
         // numbers are a binary part of their own now, beside the points, and the metadata small.
         let count = 1_100_000;
         let values = Floats(vec![1.0; count].into());
-        let id = doc.allocate_id().unwrap();
+        let id = doc.new_object_id().unwrap();
         doc.point_clouds.push(PointCloud {
             id,
             name: "Scan".into(),
@@ -5539,6 +5539,7 @@ mod tests {
             plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
             center: Vec2::new(0.0, 0.0),
             width: 10.0,
+            height: None,
             angle: 0.0,
             opacity: 0.5,
             flip: false,
@@ -6255,7 +6256,7 @@ mod tests {
         use solidcraft_doc::point_cloud::{ColorBy, Colors, Column, Complex, Floats, Indices, On, PointCloud, Points};
         let mut doc = Document::new("Scan");
         doc.point_clouds.push(PointCloud {
-            id: 7,
+            id: solidcraft_doc::ids::ObjectId::numbered(7),
             name: "Scan".into(),
             file: "scan.ply".into(),
             origin: cad_values::Vec3::new(0.0, 0.0, 0.0),
@@ -7294,6 +7295,7 @@ mod tests {
             round: false,
             direction: None,
             slides: false,
+            normal: None,
             sources: vec![],
         };
         doc.cable_routes.push(CableRoute {
@@ -7302,6 +7304,7 @@ mod tests {
             anchors: vec![anchor(Vec3::ZERO), anchor(Vec3::new(25.0, 0.0, 0.0))],
             od: Some(3.0),
             lengths: None,
+            section: None,
             accepted: None,
         });
         let plain = crate::write_design(&doc).unwrap();

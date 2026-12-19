@@ -87,6 +87,7 @@ impl JsonSchema for SelectItem {
             "description": "What to select, by `type`. Keys a type doesn't read are ignored. A face or edge needs `body` and an `index` or a `point` (both are accepted); the engine finds the other.",
             "anyOf": [
                 variant("body", "A body, by name.", serde_json::json!({"name": text()}), &["name"]),
+                variant("joint_origin", "A named joint origin, by its exact name.", serde_json::json!({"name": text()}), &["name"]),
                 pick("face", "A face of a body, by index or by a point on it (world mm, within Measure's pick tolerance)."),
                 pick("edge", "An edge of a body, by index or by a point on it (world mm, within Measure's pick tolerance)."),
                 variant("vertex", "A vertex of a body, at a point.", serde_json::json!({"body": text(), "point": point()}), &["body", "point"]),
