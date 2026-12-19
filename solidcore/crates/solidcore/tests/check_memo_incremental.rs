@@ -768,6 +768,67 @@ fn the_tolerance_update_skips_clean_faces_and_grows_the_same() {
     }
 }
 
+/// A kernel whose memo is on or off (`memoize`), with the prewarm of the gap samples beside the
+/// tolerance walk allowed or not (`prewarm`): a cancel token that counts its polls keeps all
+/// work on the calling thread.
+fn kernel_for_prewarm(memoize: bool, prewarm: bool) -> Kernel {
+    let mut k = Kernel {
+        memoize_curve_caches: memoize,
+        ..Kernel::default()
+    };
+    if !prewarm {
+        k.set_cancel_token(solidcore::kernel::CancelToken::after_polls(u64::MAX));
+    }
+    k
+}
+
+/// The tolerance update of the coil with the memo off takes each edge/face gap sample once,
+/// with its prewarm allowed or not: a sample the prewarm took would not be kept, so the walk
+/// would take it again, and the prewarm takes none (review F10).
+#[test]
+fn an_update_with_the_memo_off_takes_each_gap_sample_once_with_or_without_the_prewarm() {
+    let faces = coil().face_list().len();
+    assert!(
+        faces >= 8,
+        "the coil reaches the prewarm's face count: {faces}"
+    );
+    let samples = |prewarm: bool| {
+        let mut k = kernel_for_prewarm(false, prewarm);
+        let mut b = coil();
+        k.work_counters.reset();
+        update_tolerances_after_boolean(&mut k, &mut b).unwrap();
+        (k.work_counters.edge_face_gap_samples(), tolerances(&b))
+    };
+    let off = samples(false);
+    assert!(off.0 > 0, "the walk took no gap sample");
+    assert_eq!(samples(true), off);
+}
+
+/// The tolerance update of a screw-swept body, run twice on one kernel with the memo on (each
+/// time on a fresh build): the second skips the edge use pairs the first found clean, the same
+/// number with the prewarm beside the walk allowed or not. The prewarm's scan reads the clean
+/// pairs without counting them, so a skip is counted once, by the walk (review F12).
+#[test]
+fn a_repeated_screw_wall_update_skips_the_same_pairs_with_or_without_the_prewarm() {
+    let faces = coil().face_list().len();
+    assert!(
+        faces >= 8,
+        "the coil reaches the prewarm's face count: {faces}"
+    );
+    let skips = |prewarm: bool| {
+        let mut k = kernel_for_prewarm(true, prewarm);
+        update_tolerances_after_boolean(&mut k, &mut coil()).unwrap();
+        let first = k.check_memo.borrow().update_skips();
+        let mut again = coil();
+        update_tolerances_after_boolean(&mut k, &mut again).unwrap();
+        let second = k.check_memo.borrow().update_skips() - first;
+        (first, second, tolerances(&again))
+    };
+    let off = skips(false);
+    assert!(off.1 > 0, "the second update skipped no pair");
+    assert_eq!(skips(true), off);
+}
+
 /// A plate whose update found it clean, then the same plate with a vertex use caching a
 /// vertex/face gap of 1, which the update reads as it is and grows the vertex for: the memo
 /// must not skip that vertex's pairs as the clean ones they look like, so the vertex grows as with the

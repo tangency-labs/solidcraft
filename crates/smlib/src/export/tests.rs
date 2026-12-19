@@ -1259,3 +1259,76 @@ mod long_spline_tests {
         assert!((solid_mass.area - 600.0).abs() < 1e-4, "area={}", solid_mass.area);
     }
 }
+
+mod worker_tests {
+    use super::*;
+    use solidcore_ops::cancel::CancelToken;
+    use solidcore_ops::fuel::Fuel;
+
+    /// What a slice of [`on_workers`] saw of the work it runs under.
+    #[derive(Debug, PartialEq)]
+    struct Seen {
+        base: usize,
+        items: Vec<u32>,
+        ops_token: bool,
+        stopped: bool,
+        fuel: Fuel,
+        certify: bool,
+        smlib_stop: bool,
+    }
+
+    /// The export's worker threads run under the stop token, fuel and "Certify geometry" of the
+    /// thread that starts them, as the share that thread works out itself: a stop reaches every
+    /// worker's solidcore-ops calls at their next check, not only the caller's.
+    #[test]
+    #[allow(clippy::unwrap_used)] // test fixture
+    fn export_workers_run_under_the_callers_stop_fuel_and_certification() {
+        let items: Vec<u32> = (0..7).collect();
+        let token = CancelToken::new();
+        let stop = crate::stop::Stop::new();
+        let run = || {
+            stop.within(|| {
+                solidcore_ops::cancel::within(&token, || {
+                    solidcore_ops::fuel::within(Fuel::Limit(7), || {
+                        solidcore_ops::session::certifying(false, || {
+                            let carried = Carried::here();
+                            assert!(!carried.counts_polls());
+                            on_workers(&items, 3, &carried, ("smlib-export-test", "test"), |base, slice| {
+                                Ok(vec![Seen {
+                                    base,
+                                    items: slice.to_vec(),
+                                    ops_token: solidcore_ops::cancel::current().is_some(),
+                                    stopped: solidcore_ops::cancel::is_cancelled(),
+                                    fuel: solidcore_ops::fuel::current(),
+                                    certify: solidcore_ops::session::certifies(),
+                                    smlib_stop: crate::stop::current().is_some(),
+                                }])
+                            })
+                            .unwrap()
+                        })
+                    })
+                })
+            })
+        };
+        let expect = |stopped: bool| -> Vec<Seen> {
+            [(0, vec![0, 1, 2]), (3, vec![3, 4, 5]), (6, vec![6])]
+                .into_iter()
+                .map(|(base, items)| Seen { base, items, ops_token: true, stopped, fuel: Fuel::Limit(7), certify: false, smlib_stop: true })
+                .collect()
+        };
+        assert_eq!(run(), expect(false));
+        token.cancel();
+        assert_eq!(run(), expect(true), "a stop reaches every worker");
+    }
+
+    /// Under a token that counts its polls (a limit of work) the export stays on its thread: on
+    /// several threads the polls would count in another order and the work stop elsewhere.
+    #[test]
+    fn an_export_under_a_counted_token_stays_on_its_thread() {
+        assert!(!Carried::here().counts_polls());
+        let counted = CancelToken::after_polls(u64::MAX);
+        assert!(solidcore_ops::cancel::within(&counted, || Carried::here().counts_polls()));
+        let (limited, _) = crate::stop::within_polls(u64::MAX, || Carried::here().counts_polls());
+        assert!(limited);
+    }
+}

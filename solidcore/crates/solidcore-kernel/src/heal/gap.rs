@@ -614,6 +614,48 @@ impl EdgeFaceGap {
         Ok(g)
     }
 
+    /// Read-only form of [`EdgeFaceGap::with`] on `&Brep`: evaluates the edge curve at `edge_t`
+    /// and face surface at `face_uv` directly without requiring `&mut Brep`.
+    pub(crate) fn with_readonly(
+        k: &Kernel,
+        b: &Brep,
+        edgeuse: Option<EdgeuseId>,
+        edge_t: f64,
+        face_uv: Option<Point2>,
+    ) -> Result<Self> {
+        let mut g = Self::new();
+        g.edgeuse = edgeuse;
+        g.edge_t = edge_t;
+        match face_uv {
+            Some(uv) if edgeuse.is_some() && edge_t != UNDEF_DOUBLE && uv.is_initialized() => {
+                let eu = edgeuse.ok_or_else(|| null("EdgeFaceGap: missing edgeuse"))?;
+                let e = eu1::edge(b, eu)?
+                    .ok_or_else(|| null("GetGapEndPoints: an EdgeT0 value without an Edge0"))?;
+                let f = eu1::face(b, eu)?
+                    .ok_or_else(|| null("GetGapEndPoints: a FaceUV value without a Face"))?;
+                let c = b
+                    .edge(e)?
+                    .curve
+                    .as_ref()
+                    .ok_or_else(|| null("GetGapEndPoints: edge without curve"))?;
+                let s = b
+                    .face(f)?
+                    .surface
+                    .as_ref()
+                    .ok_or_else(|| null("GetGapEndPoints: face without surface"))?;
+                let p1 = ignored(c.evaluate_point(k, edge_t))?.unwrap_or(Point3::UNDEF);
+                let p2 = ignored(s.evaluate_point(k, uv))?.unwrap_or(Point3::UNDEF);
+                g.face_uv = uv;
+                g.gap_3d = p1.distance(p2);
+            }
+            _ => {
+                g.face_uv.set_uninitialized();
+                g.gap_3d = -UNDEF_DOUBLE;
+            }
+        }
+        Ok(g)
+    }
+
     /// `IsInit`: an edge use is set.
     #[must_use]
     pub const fn is_init(&self) -> bool {

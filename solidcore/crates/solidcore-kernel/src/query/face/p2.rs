@@ -1129,6 +1129,29 @@ pub(crate) fn point_classify_indexed(
     )
 }
 
+/// Read-only form of [`point_classify_indexed`] on `&Brep` (`QueryTopology::Prepared`).
+/// Returns `Err(SolidError::PreparationRequired)` if a missing UV trim would need to be built.
+pub(crate) fn point_classify_indexed_prepared(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    uv: Point2,
+    pc: &mut PointClassification<EntityRef>,
+    opts: PointClassifyOptions<'_>,
+    vertex_index: Option<&FaceVertexIndex>,
+) -> Result<()> {
+    point_classify_with_topology(
+        k,
+        &mut QueryTopology::Prepared(b),
+        f,
+        uv,
+        pc,
+        opts,
+        None,
+        vertex_index,
+    )
+}
+
 fn cache_is_current<O: Copy + PartialEq>(cache: &SurfaceCache<O>) -> bool {
     cache.have_t_surface_cache
         && cache.face_containment_done == FaceContainment::Done

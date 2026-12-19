@@ -75,6 +75,35 @@ use crate::kernel::Kernel;
 use crate::math::UNDEF_DOUBLE;
 use crate::topology::{Brep, BrepId, FaceId, NamingScheme};
 
+/// Gather independent geometry checks in input order. A missing result falls
+/// back to the serial walk. Ordinary failures are reported at the entity's
+/// position in that walk, while cancellation and unported operations stop it.
+fn precompute<T: Sync, Id: Ord + Send, Value: Send>(
+    k: &Kernel,
+    work: &[T],
+    check: impl Fn(&Kernel, &T) -> (Id, Result<Value>) + Sync,
+) -> Result<BTreeMap<Id, Result<Value>>> {
+    let mut out = BTreeMap::new();
+    if work.len() < 4 {
+        return Ok(out);
+    }
+    if let Some(results) = crate::beside::work_beside(k, work.len(), |wk, i| {
+        work.get(i).map(|item| check(wk, item))
+    }) {
+        for (result, counted) in results {
+            k.work_counters.add_counted(&counted);
+            let Some((id, result)) = result else { continue };
+            match result {
+                Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                other => {
+                    out.insert(id, other);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The existing virtual curve check for owned geometry outside an edge or UV trim.
 /// A curve-bounded surface uses it for its contained 3D and UV boundary curves.
 pub(crate) fn standalone_curve_assert_valid(
@@ -381,7 +410,23 @@ pub fn check_brep_scoped(
     level: CheckLevel,
     scope: ValidityScope,
 ) -> Result<BrepCheck> {
-    Ok(check_brep_counted(k, b, level, scope)?.0)
+    Ok(check_brep_counted(k, b, level, scope, false)?.0)
+}
+
+/// [`check_brep_scoped`] on a caller-owned throwaway `b` that will be discarded immediately
+/// after the check: avoids making a second full standing copy when all faces already have UV
+/// trims, while keeping `check_memo` enabled and preserving exact reports.
+///
+/// # Errors
+///
+/// As [`check_brep_scoped`].
+pub fn check_brep_scoped_discarding(
+    k: &mut Kernel,
+    b: &mut Brep,
+    level: CheckLevel,
+    scope: ValidityScope,
+) -> Result<BrepCheck> {
+    Ok(check_brep_counted(k, b, level, scope, true)?.0)
 }
 
 /// (not upstream) [`check_brep_scoped`] in full, the verify mode: with every memo and
@@ -434,6 +479,25 @@ pub fn check_brep_local(
     faces: &[FaceId],
     edges: &[crate::topology::EdgeId],
 ) -> Result<BrepCheck> {
+    check_local_indexed(k, b, level, faces, edges, &LocalIndex::default())
+}
+
+/// Reusable only while the body's lists, naming and geometry owners do not change.
+/// A tolerance pass may reject every candidate before checking one, so build it lazily.
+#[derive(Default)]
+pub(crate) struct LocalIndex {
+    topology: std::cell::OnceCell<base::Index>,
+    owners: std::cell::OnceCell<BTreeMap<EntityRef, ObjectRef>>,
+}
+
+pub(crate) fn check_local_indexed(
+    k: &mut Kernel,
+    b: &mut Brep,
+    level: CheckLevel,
+    faces: &[FaceId],
+    edges: &[crate::topology::EdgeId],
+    local: &LocalIndex,
+) -> Result<BrepCheck> {
     const OP: &str = "topology::brep::validation::check_brep_local";
     let naming = b.naming();
     if naming == NamingScheme::Unknown {
@@ -443,19 +507,20 @@ pub fn check_brep_local(
              set one (Brep::set_naming, Brep::use_arena_naming)",
         ));
     }
-    if faces.iter().any(|f| !b.face_list().contains(f)) {
+    let index = local.topology.get_or_init(|| base::Index::new(b));
+    if faces.iter().any(|&f| !index.contains_face(f)) {
         return Err(SolidError::invalid_input(
             OP,
             "a face to check is not a face of the B-rep",
         ));
     }
-    if edges.iter().any(|e| !b.edge_list().contains(e)) {
+    if edges.iter().any(|&e| !index.contains_edge(e)) {
         return Err(SolidError::invalid_input(
             OP,
             "an edge to check is not an edge of the B-rep",
         ));
     }
-    let recorded = b.geometry_owner_keys().clone();
+    let recorded = local.owners.get_or_init(|| b.geometry_owner_keys().clone());
     let keys =
         |e: EntityRef| crate::topology::owner_identity_of(naming, recorded.get(&e).copied(), e);
     let lacking = faces.iter().any(|&f| {
@@ -471,23 +536,27 @@ pub fn check_brep_local(
     };
     let b = standing.as_mut().unwrap_or(b);
     // each entity once, in the order given
-    let mut face_list = Vec::new();
+    let mut face_seen = std::collections::HashSet::with_capacity(faces.len());
+    let mut loop_seen = std::collections::HashSet::new();
+    let mut face_list = Vec::with_capacity(faces.len());
     let mut loop_list = Vec::new();
     for &f in faces {
-        if face_list.contains(&f) {
+        if !face_seen.insert(f) {
             continue;
         }
         face_list.push(f);
         for l in crate::topology::face::p2::loops(b, f, false, None)? {
-            if !loop_list.contains(&l) {
+            if loop_seen.insert(l) {
                 loop_list.push(l);
             }
         }
     }
-    let mut edge_list = Vec::new();
+    let mut edge_seen = std::collections::HashSet::with_capacity(edges.len());
+    let mut vertex_seen = std::collections::HashSet::new();
+    let mut edge_list = Vec::with_capacity(edges.len());
     let mut vertex_list = Vec::new();
     for &e in edges {
-        if edge_list.contains(&e) {
+        if !edge_seen.insert(e) {
             continue;
         }
         edge_list.push(e);
@@ -495,49 +564,78 @@ pub fn check_brep_local(
             .into_iter()
             .flatten()
         {
-            if !vertex_list.contains(&v) {
+            if vertex_seen.insert(v) {
                 vertex_list.push(v);
             }
         }
     }
-    let mut reports = AssertArray::new();
-    let index = base::Index::new(b);
-    let mut cx = Cx {
-        rep: Rep {
-            array: Some(&mut reports),
-            level: level.code(),
-            stitched: false,
-        },
-        keys: &keys,
-        given: &BTreeSet::new(),
-        index,
-        edge_sets: edge::EdgeSets::default(),
-        net_gaps: NetGapCache::default(),
+    let installed_memo = if let Some(salt) = crate::geom::check_memo::salt(k, false) {
+        let stars = crate::geom::check_memo::Stars::of_subset(
+            b,
+            salt,
+            level.code(),
+            &face_list,
+            &edge_list,
+            &vertex_list,
+            |f| !lacking || trims_present(b, f),
+        );
+        crate::geom::check_memo::begin_local_readonly(k, stars)
+    } else {
+        false
     };
-    // the tolerance pass on the edges' uses, where the whole check runs it: before the walk
-    let mut ok = brep::edge_tolerances(k, b, &mut cx, &edge_list)?;
-    for f in face_list {
-        k.check_cancelled(OP)?;
-        ok &= face::face(k, b, &mut cx, f)?;
+    let res = (|| -> Result<BrepCheck> {
+        let mut reports = AssertArray::new();
+        let mut cx = Cx {
+            rep: Rep {
+                array: Some(&mut reports),
+                level: level.code(),
+                stitched: false,
+            },
+            keys: &keys,
+            given: &BTreeSet::new(),
+            index,
+            edge_sets: edge::EdgeSets::default(),
+            net_gaps: NetGapCache::default(),
+        };
+        // the tolerance pass on the edges' uses, where the whole check runs it: before the walk
+        let mut ok = brep::edge_tolerances(k, b, &mut cx, &edge_list)?;
+        let mut pre_faces = face::precompute_faces_readonly(k, b, &face_list, &cx)?;
+        for f in face_list {
+            k.check_cancelled(OP)?;
+            ok &= face::face(k, b, &mut cx, f, pre_faces.remove(&f))?;
+        }
+        let mut pre_loops = loops::precompute_loops_readonly(k, b, &loop_list, &cx)?;
+        for l in loop_list {
+            k.check_cancelled(OP)?;
+            ok &= loops::loop_(k, b, &mut cx, l, pre_loops.remove(&l))?;
+        }
+        let mut pre_edges = edge::precompute_edges_readonly(
+            k,
+            b,
+            &edge_list,
+            cx.rep.level,
+            cx.rep.array.is_some(),
+        )?;
+        for e in edge_list {
+            k.check_cancelled(OP)?;
+            ok &= edge::edge(k, b, &mut cx, e, pre_edges.remove(&e))?;
+        }
+        let mut pre_vertices = vertex::precompute_vertices_readonly(k, b, &vertex_list, &cx)?;
+        for v in vertex_list {
+            k.check_cancelled(OP)?;
+            ok &= vertex::vertex(k, b, &mut cx, v, pre_vertices.remove(&v))?;
+        }
+        Ok(BrepCheck {
+            pointers: PointerCheck::Passed,
+            pointer_reports: AssertArray::new(),
+            assert_valid: Some(ok),
+            reports,
+        })
+    })();
+    if installed_memo {
+        crate::geom::check_memo::end_local_readonly(k);
     }
-    for l in loop_list {
-        k.check_cancelled(OP)?;
-        ok &= loops::loop_(k, b, &mut cx, l)?;
-    }
-    for e in edge_list {
-        k.check_cancelled(OP)?;
-        ok &= edge::edge(k, b, &mut cx, e)?;
-    }
-    for v in vertex_list {
-        k.check_cancelled(OP)?;
-        ok &= vertex::vertex(k, b, &mut cx, v)?;
-    }
-    Ok(BrepCheck {
-        pointers: PointerCheck::Passed,
-        pointer_reports: AssertArray::new(),
-        assert_valid: Some(ok),
-        reports,
-    })
+    res
 }
 
 /// (not upstream) Whether the faces round each of `edges` read in order round it: the radial
@@ -575,7 +673,7 @@ pub(crate) fn edges_read_in_radial_order(
         },
         keys: &keys,
         given: &BTreeSet::new(),
-        index,
+        index: &index,
         edge_sets: edge::EdgeSets::default(),
         net_gaps: NetGapCache::default(),
     };
@@ -594,6 +692,7 @@ fn check_brep_counted(
     b: &mut Brep,
     level: CheckLevel,
     scope: ValidityScope,
+    discarding: bool,
 ) -> Result<(BrepCheck, usize)> {
     let naming = b.naming();
     if naming == NamingScheme::Unknown {
@@ -606,7 +705,7 @@ fn check_brep_counted(
     let recorded = b.geometry_owner_keys().clone();
     let keys =
         |e: EntityRef| crate::topology::owner_identity_of(naming, recorded.get(&e).copied(), e);
-    check_with_keys_counted(k, b, level, &keys, scope)
+    check_with_keys_counted_inner(k, b, level, &keys, scope, discarding)
 }
 
 /// The capi `smlib_brep_check(brep, level)`: [`validate_pointers`](super::validate_pointers) at `level` (its
@@ -663,6 +762,17 @@ fn check_with_keys_counted(
     keys: &dyn Fn(EntityRef) -> ObjectRef,
     scope: ValidityScope,
 ) -> Result<(BrepCheck, usize)> {
+    check_with_keys_counted_inner(k, b, level, keys, scope, false)
+}
+
+fn check_with_keys_counted_inner(
+    k: &mut Kernel,
+    b: &mut Brep,
+    level: CheckLevel,
+    keys: &dyn Fn(EntityRef) -> ObjectRef,
+    scope: ValidityScope,
+    discarding: bool,
+) -> Result<(BrepCheck, usize)> {
     use crate::geom::check_memo;
     let mut standing = standing_where_trims_lack(b)?;
     // not upstream: the incremental check ([`crate::geom::check_memo`]): the geometric
@@ -670,7 +780,8 @@ fn check_with_keys_counted(
     // found valid with no report at all leaves its neighbourhoods clean
     let salt = check_memo::salt(k, scope == ValidityScope::Stitched);
     let may_lack_trims = standing.is_some();
-    // not upstream: with the memo on, a body that has its trims is checked on a copy too. A
+    // not upstream: with the memo on, a body that has its trims is checked on a copy too,
+    // unless the caller will discard `b` immediately after this check (`discarding`). A
     // check run on the body itself leaves there what it measured and linked (the gaps it caches
     // on the uses, its surfaces' owners), and one that skips the neighbourhoods an earlier check
     // found clean leaves none of it, so the body, and every operation after it, would depend on
@@ -678,7 +789,7 @@ fn check_with_keys_counted(
     // evaluation and share one memo, and the same design gave other last bits from one run to
     // the next. On the copy, `b` keeps nothing of any check, as it keeps nothing of one that
     // builds missing trims (above).
-    if standing.is_none() && salt.is_some() {
+    if !discarding && standing.is_none() && salt.is_some() {
         standing = Some(b.clone_standing_for_self_keeping_definitions()?);
     }
     let stars = |b: &Brep, salt| {
@@ -702,7 +813,7 @@ fn check_with_keys_counted(
         Err(e) => Err(e),
     };
     let b = standing.as_mut().unwrap_or(b);
-    let (clean, after) = match (&ran, salt) {
+    let (clean, allow_partial, after) = match (&ran, salt) {
         (Ok((c, _, true)), Some(salt))
             if c.pointers.is_passed()
                 && c.assert_valid == Some(true)
@@ -711,11 +822,19 @@ fn check_with_keys_counted(
         {
             // a check that wrote nothing left the digests it began with
             let written = stamps.as_ref() != Some(&b.write_stamps());
-            (true, written.then(|| stars(b, salt)))
+            (true, false, written.then(|| stars(b, salt)))
         }
-        _ => (false, None),
+        (Ok((c, _, true)), Some(salt))
+            if c.pointers.is_passed()
+                && c.assert_valid.is_some()
+                && !c.pointer_reports.reports().iter().any(is_failure) =>
+        {
+            let written = stamps.as_ref() != Some(&b.write_stamps());
+            (false, true, written.then(|| stars(b, salt)))
+        }
+        _ => (false, false, None),
     };
-    check_memo::end(k, clean, after.as_ref());
+    check_memo::end(k, clean, allow_partial, after.as_ref());
     ran.map(|(c, passes, _)| (c, passes))
 }
 
@@ -949,7 +1068,7 @@ fn assert_valid_with(
         },
         keys,
         given,
-        index,
+        index: &index,
         edge_sets: edge::EdgeSets::default(),
         net_gaps: NetGapCache::default(),
     };
@@ -1089,7 +1208,7 @@ struct Cx<'a> {
     /// The faces whose trims the check built, or tried to, before its passes
     /// ([`give_face_trims`]), which its `ValidatePointers` checks on a copy.
     given: &'a BTreeSet<FaceId>,
-    index: base::Index,
+    index: &'a base::Index,
     edge_sets: edge::EdgeSets,
     net_gaps: NetGapCache,
 }
@@ -1406,7 +1525,7 @@ mod tests {
 
     /// `check_brep` of `b`, with how many `ValidatePointers` passes `AssertValid` ran.
     fn check_counting(k: &mut Kernel, b: &mut Brep) -> (BrepCheck, usize) {
-        check_brep_counted(k, b, CheckLevel::Level2, ValidityScope::Body).unwrap()
+        check_brep_counted(k, b, CheckLevel::Level2, ValidityScope::Body, false).unwrap()
     }
 
     /// The whole check, as the reports and statuses print.
@@ -2169,5 +2288,213 @@ mod tests {
         for key in other_keys {
             assert_eq!(edge_of_report_key(&b, key), None, "{key:?}");
         }
+    }
+
+    #[test]
+    fn partial_check_memo_on_failing_body_and_discarding_match_full_check() {
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_box(
+            &mut k,
+            crate::math::Point3::ZERO,
+            10.0,
+            10.0,
+            10.0,
+        )
+        .unwrap();
+        crate::topology::brep::p2::create_missing_uv_trim_curves(&k, &mut b).unwrap();
+        // Perturb one vertex by 50x tolerance while giving its incident edges 500x tolerance and
+        // marking the body validate-only: pointer validation passes (dist <= v_tol + e_tol and
+        // e_tol < 1000 * body_tol), while AssertValid's tolerance check fails on that corner
+        // without growing v_tol, leaving opposite faces, edges and vertices clean for partial memo
+        // reuse.
+        let bad_vertex = b.vertex_list()[0];
+        let body_tol = b.tolerance();
+        for e in crate::topology::vertex::edges(&b, bad_vertex, None).unwrap() {
+            b.edge_mut(e).unwrap().tolerance = body_tol * 500.0;
+        }
+        b.vertex_mut(bad_vertex).unwrap().point.x += body_tol * 50.0;
+        b.set_validate_only(true);
+
+        let mut full_copy = b.clone_standing_for_self().unwrap();
+        let full = check_brep_full(
+            &mut k,
+            &mut full_copy,
+            CheckLevel::Level2,
+            ValidityScope::Body,
+        )
+        .unwrap();
+        assert!(!full.is_valid(), "expected failing test body");
+
+        let mut scoped_copy = b.clone_standing_for_self().unwrap();
+        let first = check_brep_scoped(
+            &mut k,
+            &mut scoped_copy,
+            CheckLevel::Level2,
+            ValidityScope::Body,
+        )
+        .unwrap();
+        assert_eq!(first.is_valid(), full.is_valid());
+        assert_eq!(first.reports.len(), full.reports.len());
+        assert!(
+            !k.check_memo.borrow().is_empty(),
+            "partial check memo should remember clean entities on a failing body"
+        );
+
+        let mut second_copy = b.clone_standing_for_self().unwrap();
+        let second = check_brep_scoped_discarding(
+            &mut k,
+            &mut second_copy,
+            CheckLevel::Level2,
+            ValidityScope::Body,
+        )
+        .unwrap();
+        assert_eq!(second.is_valid(), full.is_valid());
+        assert_eq!(second.reports.len(), full.reports.len());
+        for (a, c) in second.reports.reports().iter().zip(full.reports.reports()) {
+            assert_eq!(a.reporting_type, c.reporting_type);
+            assert_eq!(a.list_index, c.list_index);
+            assert_eq!(a.test_index, c.test_index);
+            assert_eq!(a.owner_type, c.owner_type);
+        }
+        let clean_counts = k.check_memo.borrow().last_clean();
+        assert!(
+            clean_counts.iter().any(|&n| n > 0),
+            "second check should reuse partial clean digests: {clean_counts:?}"
+        );
+    }
+
+    #[test]
+    fn check_brep_local_with_check_memo_matches_fresh_kernel() {
+        let mut k_warm = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_box(
+            &mut k_warm,
+            crate::math::Point3::ZERO,
+            10.0,
+            10.0,
+            10.0,
+        )
+        .unwrap();
+        crate::topology::brep::p2::create_missing_uv_trim_curves(&k_warm, &mut b).unwrap();
+        let bad_vertex = b.vertex_list()[0];
+        let body_tol = b.tolerance();
+        for e in crate::topology::vertex::edges(&b, bad_vertex, None).unwrap() {
+            b.edge_mut(e).unwrap().tolerance = body_tol * 500.0;
+        }
+        b.vertex_mut(bad_vertex).unwrap().point.x += body_tol * 50.0;
+        b.set_validate_only(true);
+
+        // Populate warm kernel's check_memo with partial clean digests and clean tolerance pairs.
+        let _ = check_brep_scoped(
+            &mut k_warm,
+            &mut b.clone_standing_for_self().unwrap(),
+            CheckLevel::Level2,
+            ValidityScope::Body,
+        )
+        .unwrap();
+        assert!(!k_warm.check_memo.borrow().is_empty());
+
+        let all_faces = b.face_list().to_vec();
+        let all_edges = b.edge_list().to_vec();
+
+        let mut b_warm = b.clone_standing_for_self().unwrap();
+        let warm = check_brep_local(
+            &mut k_warm,
+            &mut b_warm,
+            CheckLevel::Level2,
+            &all_faces,
+            &all_edges,
+        )
+        .unwrap();
+
+        let mut k_fresh = Kernel {
+            memoize_curve_caches: false,
+            ..Default::default()
+        };
+        let mut b_fresh = b.clone_standing_for_self().unwrap();
+        let fresh = check_brep_local(
+            &mut k_fresh,
+            &mut b_fresh,
+            CheckLevel::Level2,
+            &all_faces,
+            &all_edges,
+        )
+        .unwrap();
+
+        assert_eq!(warm.assert_valid, fresh.assert_valid);
+        assert_eq!(warm.reports.len(), fresh.reports.len());
+        for (a, c) in warm.reports.reports().iter().zip(fresh.reports.reports()) {
+            assert_eq!(a.reporting_type, c.reporting_type);
+            assert_eq!(a.list_index, c.list_index);
+            assert_eq!(a.test_index, c.test_index);
+            assert_eq!(a.owner_type, c.owner_type);
+            assert_eq!(a.owner, c.owner);
+        }
+    }
+
+    #[test]
+    fn parallel_vertex_and_face_precompute_matches_serial() {
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::brep::p3::merge_brep;
+
+        // Build a 3-box body (18 faces, 24 vertices) so both face (>= 4) and vertex (>= 16)
+        // parallel precompute paths trigger and are compared against uncached serial execution.
+        let mut k_build = Kernel::default();
+        let mut b = create_box(&mut k_build, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let b2 = create_box(&mut k_build, Point3::new(20.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let b3 = create_box(&mut k_build, Point3::new(40.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let mut state = crate::topology::brep::p2::ArenaNotifyState::default();
+        let mut env = state.env(None);
+        merge_brep(
+            &mut k_build,
+            &mut env,
+            &mut b,
+            &b2,
+            &crate::topology::loopuse::notify_ref,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        merge_brep(
+            &mut k_build,
+            &mut env,
+            &mut b,
+            &b3,
+            &crate::topology::loopuse::notify_ref,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(b.vertex_list().len() >= 16);
+        assert!(b.face_list().len() >= 16);
+
+        let mut k_par = Kernel::default();
+        let mut b_par = b.clone_standing_for_self().unwrap();
+        let par = check_brep_scoped(
+            &mut k_par,
+            &mut b_par,
+            CheckLevel::Level2,
+            ValidityScope::Body,
+        )
+        .unwrap();
+
+        let mut k_ser = Kernel {
+            memoize_curve_caches: false,
+            ..Default::default()
+        };
+        let mut b_ser = b.clone_standing_for_self().unwrap();
+        let ser = check_brep_scoped(
+            &mut k_ser,
+            &mut b_ser,
+            CheckLevel::Level2,
+            ValidityScope::Body,
+        )
+        .unwrap();
+
+        assert_eq!(par.pointers.is_passed(), ser.pointers.is_passed());
+        assert_eq!(par.assert_valid, ser.assert_valid);
+        assert_eq!(par.reports.len(), ser.reports.len());
     }
 }

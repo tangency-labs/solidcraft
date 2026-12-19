@@ -16,7 +16,7 @@
 //! (`SmOwningTopology` test 2) are checked against an index built once per run instead
 //! of walking each owner's list for every member (upstream is quadratic).
 
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 
 use super::{class, Cx};
 use crate::error::{EntityRef, Result};
@@ -25,7 +25,7 @@ use crate::topology::shell::ShellMembers;
 use crate::topology::{Brep, BrepId, EdgeuseOwner};
 
 /// The owner of a topology object's list (`m_pListOwner`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Owner {
     /// A topology object that owns the list.
     Entity(EntityRef),
@@ -39,13 +39,20 @@ enum Owner {
 
 /// Every (owner, member) pair of the B-rep's lists.
 pub(super) struct Index {
-    members: BTreeSet<(Owner, EntityRef)>,
+    members: HashSet<(Owner, EntityRef)>,
 }
 
 impl Index {
     /// Indexes the lists of `b`.
     pub(super) fn new(b: &Brep) -> Self {
-        let mut members = BTreeSet::new();
+        let cap = b
+            .face_list()
+            .len()
+            .saturating_mul(6)
+            .saturating_add(b.edge_list().len().saturating_mul(6))
+            .saturating_add(b.vertex_list().len().saturating_mul(6))
+            .saturating_add(32);
+        let mut members = HashSet::with_capacity(cap);
         let brep = Owner::Entity(EntityRef::Brep(BrepId::from_index(0)));
         for r in b.region_links() {
             members.insert((brep, EntityRef::Region(r)));
@@ -102,6 +109,16 @@ impl Index {
 
     fn contains(&self, owner: Owner, member: EntityRef) -> bool {
         self.members.contains(&(owner, member))
+    }
+
+    pub(super) fn contains_face(&self, f: crate::topology::FaceId) -> bool {
+        self.members
+            .contains(&(Owner::FaceList, EntityRef::Face(f)))
+    }
+
+    pub(super) fn contains_edge(&self, e: crate::topology::EdgeId) -> bool {
+        self.members
+            .contains(&(Owner::EdgeList, EntityRef::Edge(e)))
     }
 }
 
