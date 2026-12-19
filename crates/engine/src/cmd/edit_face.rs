@@ -158,8 +158,7 @@ fn open_in_form(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut cage_id = vec![usize::MAX; rows * cols];
     let mut points = Vec::new();
-    for n in 0..rows * cols {
-        let owner = point_of[n];
+    for &owner in &point_of {
         if cage_id[owner] == usize::MAX {
             let [x, y, z] = net.points[owner];
             cage_id[owner] = points.len();
