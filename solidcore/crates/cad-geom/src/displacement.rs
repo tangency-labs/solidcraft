@@ -116,7 +116,11 @@ impl Sample {
         let [a, b, c] = axis.map(f64::abs);
         let [x, y, z] = offset.map(f64::abs);
         let scales = [b * z + c * y, c * x + a * z, a * y + b * x];
-        if !tangent.into_iter().zip(scales).any(|(value, scale)| value.abs() > 4. * f64::EPSILON * scale) {
+        if !tangent
+            .into_iter()
+            .zip(scales)
+            .any(|(value, scale)| value.abs() > 4. * f64::EPSILON * scale)
+        {
             return None;
         }
         affine::directed_unit(vector::cross(tangent, axis))
