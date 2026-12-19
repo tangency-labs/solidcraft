@@ -43,6 +43,9 @@ A step is a list, its kind first:
                                         the lines go to the run's timing.txt (what the apps measured)
   ["open_design", path]                 the user opens the design file at `path` (from the repository's
                                         root) in the host, in a tab of its own
+  ["frames_start"]                      the host's page starts counting the frames it draws (web)
+  ["frames_longest", what]              ... and stops: how many it drew and the longest, measured for `what`;
+                                        the host must have drawn some
   ["sleep", seconds]
 
 A reply is `{"ok": true, "result": ...}` or `{"ok": false, "error": "..."}`; "holds" means its JSON
@@ -328,6 +331,14 @@ class Run:
         elif kind == "restart":
             # The host app closed as its user closes it, and started again on what it kept.
             self.check(self.driver.restart(), "the host started again")
+        elif kind == "frames_start":
+            self.check(self.driver.frames_start() is True, "the host's page counts its frames")
+        elif kind == "frames_longest":
+            frames = self.driver.frames_stop() or {}
+            line = f"host frames during {args[0]}: {frames.get('n')} drawn, the longest {frames.get('longest')} ms"
+            self.measured.append(line)
+            self.say(f"  measured: {line}")
+            self.check(bool(frames.get("n")), f"the host drew frames during {args[0]}: {json.dumps(frames)}")
         elif kind == "sleep":
             time.sleep(args[0])
         else:

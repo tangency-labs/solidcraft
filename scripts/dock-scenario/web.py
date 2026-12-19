@@ -225,6 +225,15 @@ def request_in(global_name, method, params):
             f" catch (e) {{ return {{ok: false, error: String(e && e.message || e)}}; }} }})()")
 
 
+# The host page's frame counter: each animation frame its main thread draws, and the longest gap
+# between two (a long one is a frame the page could not draw, its thread busy).
+FRAMES_START = """(() => { const f = window.__dockFrames = {n: 0, longest: 0, last: performance.now(), on: true};
+  const tick = (t) => { if (!f.on) return; f.longest = Math.max(f.longest, t - f.last); f.last = t; f.n += 1; requestAnimationFrame(tick); };
+  requestAnimationFrame(tick); return true; })()"""
+FRAMES_STOP = """(() => { const f = window.__dockFrames; if (!f) return null; f.on = false;
+  f.longest = Math.max(f.longest, performance.now() - f.last); return {n: f.n, longest: Math.round(f.longest)}; })()"""
+
+
 class Web:
     """The scenario's driver in the browser."""
 
@@ -254,6 +263,12 @@ class Web:
             return {"ok": False, "error": "no FieldCraft page"}
         sid, context = page
         return self.chrome.evaluate(sid, request_in("fieldcraft", method, params), context=context)
+
+    def frames_start(self):
+        return self.chrome.evaluate(self.chrome.page, FRAMES_START)
+
+    def frames_stop(self):
+        return self.chrome.evaluate(self.chrome.page, FRAMES_STOP)
 
     def screenshot(self, name):
         """The host's page as the user sees it, written to `name` in the run's folder."""
