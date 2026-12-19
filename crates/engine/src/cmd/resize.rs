@@ -123,9 +123,28 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let field = match &f.kind {
         FeatureKind::Fillet { .. } => "radius",
         FeatureKind::Chamfer { .. } | FeatureKind::VertexChamfer { .. } => "distance",
+        FeatureKind::Hole { thread: Some(thread), .. } => {
+            return Err(bad(cmd, format!("{} is tapped {thread}: its drill follows the thread, so change the thread's size in the hole", f.name)));
+        }
         FeatureKind::Hole { .. } => "diameter",
-        _ => return Err(bad(cmd, format!("that face is a face of {}, which has no size to resize", f.name))),
+        FeatureKind::Import { .. } | FeatureKind::MeshImport { .. } => {
+            return Err(bad(cmd, format!("that face is a face of the base feature {}, which has no sizes: Press Pull, Offset Face or Move Face changes it", f.name)));
+        }
+        _ => {
+            return Err(bad(
+                cmd,
+                format!("that face is a face of {}, which has no size Resize sets: Press Pull or Offset Face moves the face", f.name),
+            ));
+        }
     };
+    match p.get("what").and_then(Value::as_str) {
+        None => {}
+        Some(what) if what == field => {}
+        Some(what @ ("radius" | "distance" | "diameter")) => {
+            return Err(bad(cmd, format!("{} has no {what}: its size is its {field}", f.name)));
+        }
+        Some(what) => return Err(bad(cmd, format!("`{what}` is not a size: radius, distance, diameter, count, count1 or count2"))),
+    }
     let size = solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), &value, Kind::Length)
         .map_err(|e| bad(cmd, format!("value: {e}")))?;
     if !(size > 0.0) {
@@ -155,7 +174,7 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
             set[field] = json!(new);
             old.clone()
         }
-        _ => return Err(bad(cmd, format!("that face is a face of {}, which has no size to resize", f.name))),
+        _ => return Err(bad(cmd, format!("that face is a face of {}, which has no size Resize sets", f.name))),
     };
     let edit = super::find_command("timeline.edit").ok_or_else(|| bad(cmd, "timeline.edit"))?;
     let out = (edit.run)(s, &json!({"feature": f.id, "set": set}))?;

@@ -5093,6 +5093,52 @@ fn resize_sets_a_circular_patterns_count() {
     assert!(rel(v4 - volume(&mut s), 2.0 * PI * 4.0 * 10.0) < 1e-6, "{}", v4 - volume(&mut s));
 }
 
+/// Resize refuses `face` with `what`, the error holding each of `says`, and leaves the design as it was.
+fn resize_refused(s: &mut Session, p: Value, says: &[&str]) {
+    let before = s.doc.to_json();
+    let error = s.execute("solid.resize", &p).unwrap_err().to_string();
+    for word in says {
+        assert!(error.contains(word), "{p}: `{word}` not in: {error}");
+    }
+    assert_eq!(s.doc.to_json(), before, "{p}");
+}
+
+/// A box's side has no size Resize sets: refused, naming what made it and the tools that move it.
+#[test]
+fn resize_refuses_a_boxs_side_and_names_the_tools() {
+    let mut s = rounded_box();
+    resize_refused(&mut s, json!({"face": [20, 30, 5], "value": "3"}), &["Box1", "Press Pull", "Offset Face"]);
+}
+
+/// A face of a base feature (Remove History's, as an import's) has no parameters: refused.
+#[test]
+fn resize_refuses_a_face_of_a_base_feature() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"body_name": "Block", "length": 40, "width": 30, "height": 10}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 1, "tangent_chain": false}));
+    run(&mut s, "body.remove_history", json!({"body": "Block"}));
+    resize_refused(&mut s, json!({"face": on_front_round(1.0), "value": "3"}), &["base feature", "Press Pull"]);
+}
+
+/// A `what` the face does not have is refused: a round has a radius, not a diameter or a count.
+#[test]
+fn resize_refuses_a_what_the_face_does_not_have() {
+    let mut s = rounded_box();
+    resize_refused(&mut s, json!({"face": on_front_round(1.0), "what": "diameter", "value": "3"}), &["Round", "radius"]);
+    resize_refused(&mut s, json!({"face": on_front_round(1.0), "what": "count", "value": "3"}), &["no pattern"]);
+    resize_refused(&mut s, json!({"face": on_front_round(1.0), "what": "size", "value": "3"}), &["`size`"]);
+}
+
+/// A tapped hole's drill follows its thread: Resize refuses it and says where its size is set.
+#[test]
+fn resize_refuses_a_tapped_holes_diameter() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 10], "direction": [0, 0, -1], "thread": "M6", "name": "Tap"}));
+    // The M6 tap drill is 5 mm: a point on its wall, 2.5 mm from the axis.
+    resize_refused(&mut s, json!({"face": [12.5, 10, 5], "value": "8"}), &["Tap", "M6", "thread"]);
+}
+
 /// Press Pull on a vertex chamfer's face changes its distances. It was refused: "that face is not a
 /// fillet's or a chamfer's".
 #[test]
