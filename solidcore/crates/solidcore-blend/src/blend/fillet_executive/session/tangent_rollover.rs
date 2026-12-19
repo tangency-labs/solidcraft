@@ -1427,11 +1427,32 @@ fn edge_pipe_support(
         };
         *normal = face_normal_at_uv(k, target, face, dropped.result_uv, away)?.value;
     }
-    let Some(support) = edge_support(k, &curve, ivl, normals, at, offset.abs())? else {
+    // a pipe swept about a curve that is neither a line nor a circle is within a hundredth of
+    // the body's tolerance of the exact one ([`PIPE_FIT`])
+    let fit = target.tolerance() * PIPE_FIT;
+    let Some(support) = edge_support(k, &curve, ivl, normals, at, offset.abs(), fit)? else {
         return Ok(None);
     };
+    // a swept pipe is not clipped where it folds, as a torus is: its tube is proved regular on
+    // both sides of the edge (the arc toward either face use's side), or it is no support
+    if support.swept {
+        let mut copy = target.clone_standing_for_self()?;
+        for eu in edge::edgeuses(&copy, rollover.edge, None, None)? {
+            let regular =
+                crate::query::tangent_edge::tube_regularity(k, &mut copy, eu, offset.abs(), true)?;
+            if regular != crate::query::tangent_edge::TubeRegularity::Regular {
+                return Ok(None);
+            }
+        }
+    }
     Ok(Some(support))
 }
+
+/// The share of the body's tolerance a pipe swept about a sharp edge's curve may lie from the
+/// exact pipe ([`edge_support`]): a rail traced on it then lies on the edge within the bound
+/// [`rail_on_edge`] proves it by (the solver's fit and twice the edge's zone, each at least the
+/// body's tolerance), with all but a hundredth of the body's tolerance left to the trace.
+const PIPE_FIT: f64 = 0.01;
 
 /// Whether the direction `to` lies in the fan between the unit normals `n0` and `n1`, each
 /// at least `tol` radians from it.
