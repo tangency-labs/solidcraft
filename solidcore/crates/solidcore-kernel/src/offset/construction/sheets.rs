@@ -2960,6 +2960,15 @@ impl Geometry {
         })
     }
 
+    /// The geometry on `within` of its square, as [`RegularityForms::restricted`].
+    fn restricted(&self, within: [f64; 4]) -> Self {
+        Self {
+            p: self.p.each_ref().map(|c| restricted(c, within)),
+            w: self.w.as_ref().map(|w| restricted(w, within)),
+            frob: restricted(&self.frob, within),
+        }
+    }
+
     /// The four quarters, in [`RegularityForms::quarters`]' order.
     fn quarters(&self) -> [Self; 4] {
         let r = |upper_u: bool, upper_v: bool| Self {
@@ -3525,6 +3534,16 @@ impl RegularityForms {
         [r(false), r(true)]
     }
 
+    /// The forms on `[s0, s1] x [t0, t1]` of their square ([`Bounded::restrict`]).
+    fn restricted(&self, [s0, s1, t0, t1]: [f64; 4]) -> Self {
+        Self {
+            q0: self.q0.restrict(s0, s1, t0, t1),
+            q1: self.q1.restrict(s0, s1, t0, t1),
+            x2: self.x2.restrict(s0, s1, t0, t1),
+            pole_factored: self.pole_factored,
+        }
+    }
+
     /// Whether the carried rounding bounds of `x2`, `q0` or `q1` are large compared to this
     /// sub-patch's own coefficients (as happens near a small-radius tip when forms were built
     /// on a much wider parent patch).
@@ -3620,9 +3639,40 @@ pub enum Regularity {
     NotCertified,
 }
 
-/// The patches of `s` over the parameter box `[u0, u1] x [v0, v1]` (clipped to the
-/// domain), each restricted to the box.
-fn patches_in(s: &Nurb, uv_box: Option<[f64; 4]>) -> Result<Vec<Patch>> {
+/// One Bezier span of a surface over the part of a parameter box it holds: the span whole,
+/// and where the box cuts it.
+///
+/// The span is kept whole, not restricted to the box: a box that reaches a hair past a
+/// knot (a face's box padded by the reader) holds a sliver of the next span, and a net
+/// restricted to it is as wide as a few ulps of its coordinates allow, so its second
+/// derivatives are rounding, and the radius and the regularity read from them are noise.
+/// The wall search samples the span inside `within`, and the proof restricts the span's
+/// forms there, with that rounding counted ([`Bounded::restrict`]).
+#[derive(Debug, Clone)]
+struct Piece {
+    /// The Bezier span whole.
+    span: Patch,
+    /// The part of the box in the span, `[u0, u1, v0, v1]` in the surface's domain.
+    range: [f64; 4],
+    /// `range` in the span's own parameters `[s0, s1, t0, t1]`, widened by a few ulps so
+    /// that the rounding of the map and of the restriction's split points stays inside it;
+    /// `None` where the box holds the span whole.
+    within: Option<[f64; 4]>,
+}
+
+/// `c` on `[s0, s1] x [t0, t1]` of its square ([`Bounded::restrict`]).
+fn restricted(c: &Bounded, [s0, s1, t0, t1]: [f64; 4]) -> Bounded {
+    c.restrict(s0, s1, t0, t1)
+}
+
+/// How far [`Piece::within`] reaches past the box, in the span's parameters (`[0, 1]`): the
+/// map's two roundings and the split points' of [`Bernstein2::restrict`] are each a few ulps
+/// of one.
+const WITHIN_SLACK: f64 = 16.0 * f64::EPSILON;
+
+/// The spans of `s` over the parameter box `[u0, u1] x [v0, v1]` (clipped to the domain),
+/// each with where the box cuts it ([`Piece`]).
+fn patches_in(s: &Nurb, uv_box: Option<[f64; 4]>) -> Result<Vec<Piece>> {
     let (_, _, ps) = patches(s)?;
     let mut out = Vec::new();
     for patch in ps.into_iter().flatten() {
@@ -3632,13 +3682,21 @@ fn patches_in(s: &Nurb, uv_box: Option<[f64; 4]>) -> Result<Vec<Patch>> {
         if !positive(hi_u - lo_u) || !positive(hi_v - lo_v) {
             continue;
         }
-        let (s0, t0) = local(patch.range, lo_u, lo_v);
-        let (s1, t1) = local(patch.range, hi_u, hi_v);
-        out.push(Patch {
+        let whole = lo_u <= a && hi_u >= b && lo_v <= c && hi_v >= e;
+        let within = (!whole).then(|| {
+            let (s0, t0) = local(patch.range, lo_u, lo_v);
+            let (s1, t1) = local(patch.range, hi_u, hi_v);
+            [
+                (s0 - WITHIN_SLACK).max(0.0),
+                (s1 + WITHIN_SLACK).min(1.0),
+                (t0 - WITHIN_SLACK).max(0.0),
+                (t1 + WITHIN_SLACK).min(1.0),
+            ]
+        });
+        out.push(Piece {
+            span: patch,
             range: [lo_u, hi_u, lo_v, hi_v],
-            exact_bilinear_triangle: patch.exact_bilinear_triangle,
-            p: restrict3(&patch.p, s0, s1, t0, t1),
-            w: patch.w.as_ref().map(|w| w.restrict(s0, s1, t0, t1)),
+            within,
         });
     }
     Ok(out)
@@ -3795,22 +3853,35 @@ fn certify_regular_counted(
         })
     };
     let mut stack: Vec<RegularityEntry> = Vec::new();
-    for patch in patches_in(s, uv_box)? {
+    for piece in patches_in(s, uv_box)? {
         k.check_cancelled(OP)?;
-        let forms = RegularityForms::new(&patch, d, &b)?;
-        let local_net = if forms.pole_factored {
+        let span = &piece.span;
+        let mut forms = RegularityForms::new(span, d, &b)?;
+        let mut local_net = if forms.pole_factored {
             None
         } else {
-            Some(own_frame(&patch)?)
+            Some(own_frame(span)?)
         };
-        let geometry = if keep {
-            Some(Geometry::of(&patch, &b)?)
+        let mut geometry = if keep {
+            Some(Geometry::of(span, &b)?)
         } else {
             None
         };
-        let [u0, u1, v0, v1] = patch.range;
+        // the span's forms restricted to the box: their derivatives stay in the span's
+        // parameters, so the reach is scaled by the span's side
+        if let Some(within) = piece.within {
+            forms = forms.restricted(within);
+            local_net = local_net.map(|(p, w)| {
+                (
+                    p.each_ref().map(|c| restricted(c, within)),
+                    w.map(|w| restricted(&w, within)),
+                )
+            });
+            geometry = geometry.map(|g| g.restricted(within));
+        }
+        let [u0, u1, v0, v1] = span.range;
         let scale = (u1 - u0).max(v1 - v0);
-        let inside = match face.place(patch.range, &reach(&forms, &geometry, scale)) {
+        let inside = match face.place(piece.range, &reach(&forms, &geometry, scale)) {
             Place::Outside => continue,
             Place::Inside => true,
             Place::Unknown => false,
@@ -3820,12 +3891,12 @@ fn certify_regular_counted(
             forms,
             local_net,
             geometry,
-            patch.range,
+            piece.range,
             inside,
             scale,
             None,
         ));
-        region.push((patch, inside));
+        region.push((piece, inside));
     }
     // the search's budget: each of the surface's patches whole, and the splits past them
     let budget = (*examined)
@@ -4183,6 +4254,8 @@ pub fn singular_at(radius: f64, d: f64, resolution: f64) -> Option<Singular> {
 /// A patch's derivative nets up to second order, built once and evaluated at many
 /// `(s, t)`: the wall search samples each patch at 81 points, and one at up to 240 more.
 struct Derivatives {
+    /// Where the piece lies in the span ([`Piece::within`]).
+    within: Option<[f64; 4]>,
     p: Bernstein3,
     pu: Bernstein3,
     pv: Bernstein3,
@@ -4194,7 +4267,8 @@ struct Derivatives {
 }
 
 impl Derivatives {
-    fn of(patch: &Patch) -> Self {
+    fn of(piece: &Piece) -> Self {
+        let patch = &piece.span;
         let p = match detect_pole(patch)
             .and_then(|(side, pole)| shift_and_zero_pole(patch, side, pole).ok())
         {
@@ -4204,6 +4278,7 @@ impl Derivatives {
         let pu = deriv_u3(&p);
         let pv = deriv_v3(&p);
         Self {
+            within: piece.within,
             p,
             puu: deriv_u3(&pu),
             puv: deriv_v3(&pu),
@@ -4265,8 +4340,13 @@ impl Derivatives {
     }
 
     /// The radius `1 / k` of the largest curvature `k` on the side `side` (the sign of the
-    /// distance) at `(s, t)`; infinite where it bends away or the normal vanishes.
-    fn wall(&self, side: f64, s: f64, t: f64) -> f64 {
+    /// distance) at the piece's point `(a, b)` of its unit square; infinite where it bends
+    /// away or the normal vanishes.
+    fn wall(&self, side: f64, a: f64, b: f64) -> f64 {
+        let (s, t) = match self.within {
+            Some([s0, s1, t0, t1]) => (s0 + a * (s1 - s0), t0 + b * (t1 - t0)),
+            None => (a, b),
+        };
         match self.principal_curvatures(s, t) {
             Some((k1, k2)) => {
                 let k = (k1 * side).max(k2 * side);
@@ -4284,8 +4364,8 @@ impl Derivatives {
 /// The smallest radius of curvature on the side `side` over `region`: a 9 x 9 sample
 /// grid per patch, then a pattern search about the smallest sample. A point where the
 /// normal vanishes says nothing of the curvature; infinite where no sample bends that way.
-fn largest_wall(region: &[Patch], side: f64) -> Result<f64> {
-    let whole: Vec<(&Patch, bool)> = region.iter().map(|p| (p, true)).collect();
+fn largest_wall(region: &[Piece], side: f64) -> Result<f64> {
+    let whole: Vec<(&Piece, bool)> = region.iter().map(|p| (p, true)).collect();
     largest_wall_among(&whole, side, &WholeBox, None)
 }
 
@@ -4294,27 +4374,27 @@ fn largest_wall(region: &[Patch], side: f64) -> Result<f64> {
 /// none of them is on the face (a sliver between the samples), the search starts from
 /// `fold`, the point of the face where a fold was proved.
 fn largest_wall_on(
-    region: &[(Patch, bool)],
+    region: &[(Piece, bool)],
     side: f64,
     face: &dyn FaceRegion,
     fold: [f64; 2],
 ) -> Result<f64> {
-    let patches: Vec<(&Patch, bool)> = region.iter().map(|(p, inside)| (p, *inside)).collect();
+    let patches: Vec<(&Piece, bool)> = region.iter().map(|(p, inside)| (p, *inside)).collect();
     largest_wall_among(&patches, side, face, Some(fold))
 }
 
 fn largest_wall_among(
-    region: &[(&Patch, bool)],
+    region: &[(&Piece, bool)],
     side: f64,
     face: &dyn FaceRegion,
     seed: Option<[f64; 2]>,
 ) -> Result<f64> {
     // whether the point (s, t) of a patch is on the face
-    let on = |patch: &Patch, inside: bool, s: f64, t: f64| {
+    let on = |patch: &Piece, inside: bool, s: f64, t: f64| {
         let [u0, u1, v0, v1] = patch.range;
         inside || face.contains(u0 + s * (u1 - u0), v0 + t * (v1 - v0))
     };
-    let mut best: Option<(f64, Derivatives, &Patch, bool, f64, f64)> = None;
+    let mut best: Option<(f64, Derivatives, &Piece, bool, f64, f64)> = None;
     for &(patch, inside) in region {
         let nets = Derivatives::of(patch);
         let mut here = (f64::INFINITY, 0.5, 0.5);
@@ -4358,7 +4438,7 @@ fn largest_wall_among(
 /// radius it reaches.
 fn descend(
     nets: &Derivatives,
-    patch: &Patch,
+    patch: &Piece,
     inside: bool,
     face: &dyn FaceRegion,
     side: f64,
@@ -4388,7 +4468,7 @@ fn descend(
 /// The least radius on the side `side` that the pattern search of [`largest_wall_among`]
 /// reaches from the parameter point `fold` of `region` (a point of the face where the
 /// offset is proved to fold), over the points on `face`; infinite where no patch holds it.
-fn wall_from(region: &[(Patch, bool)], side: f64, face: &dyn FaceRegion, fold: [f64; 2]) -> f64 {
+fn wall_from(region: &[(Piece, bool)], side: f64, face: &dyn FaceRegion, fold: [f64; 2]) -> f64 {
     let [u, v] = fold;
     let holder = region.iter().find(|(p, _)| {
         let [u0, u1, v0, v1] = p.range;
@@ -5042,6 +5122,92 @@ mod tests {
                 panic!("an inset past the radius folds ({far})");
             };
             assert!((largest - 10.0).abs() < 1e-3, "{largest} {far}");
+        }
+    }
+
+    /// The ellipse with semi-axes 0.2 and 0.12 about `(ox, oy)`, rational quadratic in four
+    /// quarter spans (`u` in `[0, 4]`, knots at 1, 2, 3, counter-clockwise from `(0.2, 0)`),
+    /// extruded 20 along z (`v` in `[0, 1]`); normal outward. Its least radius of curvature is
+    /// `0.12^2 / 0.2 = 0.072`, at the ends of the long axis (`u` = 0, 2, 4).
+    fn extruded_ellipse_at(ox: f64, oy: f64) -> Nurb {
+        extruded_halves_at(ox, oy, 0.2)
+    }
+
+    /// [`extruded_ellipse_at`] with the half on the positive x side (the first and last
+    /// quarters) a quarter ellipse of semi-axes `right` and 0.12: its radius at `u` = 0 and 4
+    /// is `0.12^2 / right`, and the left half's quarters keep theirs.
+    fn extruded_halves_at(ox: f64, oy: f64, right: f64) -> Nurb {
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        let (a, b) = (0.2, 0.12);
+        let net = [
+            (right, 0.0, 1.0),
+            (right, b, c),
+            (0.0, b, 1.0),
+            (-a, b, c),
+            (-a, 0.0, 1.0),
+            (-a, -b, c),
+            (0.0, -b, 1.0),
+            (right, -b, c),
+            (right, 0.0, 1.0),
+        ]
+        .iter()
+        .map(|&(x, y, w)| {
+            let (x, y) = (x + ox, y + oy);
+            vec![
+                CPoint::new(x * w, y * w, 0.0, w),
+                CPoint::new(x * w, y * w, 20.0 * w, w),
+            ]
+        })
+        .collect();
+        let u = vec![0., 0., 0., 1., 1., 2., 2., 3., 3., 4., 4., 4.];
+        Nurb::new(net, 2, 1, u, vec![0., 0., 1., 1.]).unwrap()
+    }
+
+    /// #34654: a face on the second quarter of [`extruded_ellipse_at`] has its parameter box
+    /// padded past both knots, as the STEP reader pads a face's box (`1e-6 (1 + width)`), so
+    /// the box holds a sliver 2e-6 wide of each neighbouring span. The wall search and the
+    /// regularity proof read the slivers from their whole spans, so the face's least radius
+    /// is the ellipse's 0.072 and an inset short of it is proved regular, far from the origin
+    /// as at it; past it, the inset folds and names that radius. A neighbouring span's part
+    /// outside the box does not count: with the first quarter's radius down to 0.048, the
+    /// box's least stays 0.072. (A sliver's net restricted to it is as wide as the rounding
+    /// of its coordinates: it read 0.0719983 at the origin and 0.0584 at 10,000 from it, where
+    /// the insets by 0.06 and 0.0719 were not proved.)
+    #[test]
+    fn an_ellipse_boxed_past_its_knots_keeps_its_least_radius_far_from_the_origin() {
+        let k = Kernel::default();
+        let pad = 1e-6 * (1.0 + 1.0) + 1e-9 * 2.0;
+        let uv_box = Some([1.0 - pad, 2.0 + pad, 0.0, 1.0]);
+        for (ox, oy) in [(0.0, 0.0), (3000.0, -3000.0), (1e4, -1e4)] {
+            let s = extruded_ellipse_at(ox, oy);
+            for d in [-0.02, -0.04, -0.06, -0.0719] {
+                let least = least_wall(&s, d, uv_box).unwrap().unwrap();
+                assert!((least - 0.072).abs() < 1e-9, "{least} {d} at {ox}");
+                assert_eq!(
+                    certify_regular(&k, &s, d, uv_box).unwrap(),
+                    Regularity::Regular,
+                    "{d} at {ox}"
+                );
+            }
+            for d in [-0.0721, -0.0725] {
+                let Regularity::Folds { largest, .. } = certify_regular(&k, &s, d, uv_box).unwrap()
+                else {
+                    panic!("an inset past the least radius folds ({d} at {ox})");
+                };
+                assert!((largest - 0.072).abs() < 1e-9, "{largest} {d} at {ox}");
+            }
+            // the box's own part of a neighbouring span counts, not the whole span: with the
+            // first quarter's radius at u = 0 down to 0.048, the box still holds 0.072 at its
+            // least, and an inset of 0.06 is proved regular
+            let s = extruded_halves_at(ox, oy, 0.3);
+            assert!((least_wall(&s, -0.06, None).unwrap().unwrap() - 0.048).abs() < 1e-9);
+            let least = least_wall(&s, -0.06, uv_box).unwrap().unwrap();
+            assert!((least - 0.072).abs() < 1e-9, "{least} at {ox}");
+            assert_eq!(
+                certify_regular(&k, &s, -0.06, uv_box).unwrap(),
+                Regularity::Regular,
+                "at {ox}"
+            );
         }
     }
 
