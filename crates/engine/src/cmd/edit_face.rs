@@ -282,6 +282,8 @@ pub(super) fn picked_face(
     let fi = solidcraft_doc::appearance::one_face_at(&mb, at)
         .map_err(|held| bad(cmd, solidcraft_doc::appearance::one_face_problem(&model_name, at, &held)))?;
     Ok((model_name, at, mb, fi))
+}
+
 /// An analytic face (plane, cylinder, cone, sphere, torus) is edited only after Convert to
 /// freeform (`freeform: true`), never converted behind the user's back.
 fn needs_freeform(cmd: &str, mb: &solidcraft_doc::ModelBody, face: usize, freeform: bool) -> Result<()> {
