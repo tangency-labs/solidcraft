@@ -182,9 +182,15 @@ fn curved_neighbour(rec: &Brep, del: &BTreeSet<usize>, takes: impl Fn(usize) -> 
 }
 
 /// The refusal for a gap that a curved neighbour `f` of face `by` cannot close.
-fn curved_refusal(rec: &Brep, by: usize, f: usize) -> KernelError {
+fn curved_refusal(rec: &Brep, del: &BTreeSet<usize>, by: usize, f: usize) -> KernelError {
     let reason = if matches!(surf_of(rec, by), Some(Surf::Plane { .. })) {
         "healing this selection requires planar neighbours to close the gap. If a feature created the selected face, edit that feature in the timeline".to_owned()
+    } else if round_chain(rec, del) {
+        // Several curved faces are already picked: asking for "all the round faces" would be a
+        // guess (they may be all there are), so say what is known: nothing could be removed.
+        format!(
+            "no round or chamfer could be taken off with this selection. Face {f} is only worth adding if it is a round or chamfer too; otherwise take off the feature that made the selected faces in the timeline"
+        )
     } else {
         format!(
             "to remove a tangent chain of rounds, select all the round faces. Include face {f} if it should go too, or take off the feature that made it in the timeline"
@@ -921,7 +927,7 @@ fn heal_selection_joining(body: &Body, faces: &[usize], join: Join<'_>) -> Resul
     }
     let takes = |f: usize| gap.as_ref().is_ok_and(|g| g.takes(f));
     if let Some((f, by)) = curved_neighbour(&rec, &del, takes) {
-        let refused = curved_refusal(&rec, by, f);
+        let refused = curved_refusal(&rec, &del, by, f);
         if del.iter().any(|&g| matches!(surf_of(&rec, g), Some(Surf::Plane { .. }))) {
             return guard("delete face", || heal_extending_curved(body, &rec, &del))?.ok_or(refused);
         }
@@ -3620,6 +3626,19 @@ mod tests {
         assert_eq!(wall.len(), 1, "{wall:?}");
         let e = delete_faces(&chamfered, &wall).unwrap_err().to_string();
         assert!(e.contains("to remove a tangent chain of rounds, select all the round faces"), "{e}");
+    }
+
+    /// Both chamfers of a tube picked (every blend face there is): the refusal does not ask for
+    /// "all the round faces" (#31702).
+    #[test]
+    fn deleting_every_chamfer_of_a_tube_does_not_ask_for_more_round_faces() {
+        let tube = turned(&[(14.0, 0.0), (20.0, 0.0), (20.0, 60.0), (14.0, 60.0)]);
+        let chamfered = chamfer(&tube, &[Vec3::new(14.0, 0.0, 60.0), Vec3::new(20.0, 0.0, 60.0)], 2.0).unwrap();
+        let cones = cone_faces(&chamfered, false);
+        assert_eq!(cones.len(), 2, "{cones:?}");
+        let e = delete_faces(&chamfered, &cones).unwrap_err().to_string();
+        assert!(!e.contains("select all the round faces"), "{e}");
+        assert!(e.contains("no round or chamfer could be taken off"), "{e}");
     }
 
     /// The body of the profile `(r, z)` turned about the z axis.
