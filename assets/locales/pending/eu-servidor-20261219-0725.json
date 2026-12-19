@@ -49,7 +49,7 @@
     "prefs.grid_unit": "Saretaren oinarrizko unitatea",
     "prefs.grid_unit_hint": "Saretaren 0 mailako tartea unitate honetan (unitate bat marra txiki bakoitzeko 0 mailan). Gerturatzean saretaren urratsaren arabera zatitzen da; urruntzean biderkatzen da.",
     "step_export.named_selections": "Esportatu izendun hautapenak STEP aurpegi-izen gisa",
-    "step_export.named_selections_help": "Aurpegi bakarreko hautapenak erabiltzen ditu eta kokatutako gorputz guztiak STEP fitxategi lau batean idazten ditu SolidCraft-en idazlearekin. Aurpegi bakoitzak izen bakarra izan dezake.",
+    "step_export.named_selections_help": "Aurpegiak soilik dituzten hautapenak erabiltzen ditu eta kokatutako gorputz guztiak STEP fitxategi lau batean idazten ditu SolidCraft-en idazlearekin. Aurpegi bakoitzak izen bakarra izan dezake.",
     "ui.drawing_centre_line_tool.long_line": "{count} zulo lerroan: zentro-marka bat bakoitzean eta haietatik igarotzen den erdiko lerro bat.",
     "ui.drawing_centre_line_tool.on_neither": "Zulo hau ez dago ez erdiko lerroan ez zirkulu primitiboan. Amaitu hau beste bat hasteko.",
     "ui.drawing_hole_pick.no_hole": "Hemen ez dago zulo-ertzik. Egin klik marrazkiaren ikuspegi bateko zulo baten ertzean.",
