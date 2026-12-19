@@ -775,7 +775,11 @@ fn unequal_rounds_fit_the_spring_above_a_cylindrical_trim() {
         .unwrap()
         .lines();
     assert!(issues.is_empty(), "{issues:?}");
-    assert_eq!(brep1::shells(&mut k, &body, None).unwrap().len(), 1);
+    // Both sides of the connected boundary have a shell, for the material
+    // region and the outside region. The notch opens to the outside.
+    assert_eq!(brep1::shells(&mut k, &body, None).unwrap().len(), 2);
+    assert_eq!(get_edges(&body).unwrap().len(), 42);
+    assert_eq!(brep1::vertices(&body, None).unwrap().len(), 27);
     let faces = get_faces(&body).unwrap();
     assert_eq!(faces.len(), case.faces_want + 4);
     let patches: Vec<_> = faces
