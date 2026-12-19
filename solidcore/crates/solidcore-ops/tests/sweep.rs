@@ -3014,6 +3014,24 @@ fn loft_rows_far_from_the_origin_keep_their_spacing() {
     assert_eq!(params, vec![0.0, 0.5, 1.0]);
 }
 
+/// Rows whose distances differ only in their last bits are refused, not given one parameter
+/// twice (#34991 review): single points at z = 0, 0.8249422188897616 and 0.8249422188897617 and
+/// the apex at z = 1.5449414806032167 are strictly apart, but both inner rows divide to
+/// 0.5339634084830618.
+#[test]
+fn loft_rows_that_round_to_one_parameter_are_refused() {
+    let row = |z: f64| vec![[0.0, 0.0, z]];
+    let params = loft_row_params(
+        &[
+            row(0.0),
+            row(0.824_942_218_889_761_6),
+            row(0.824_942_218_889_761_7),
+        ],
+        [0.0, 0.0, 1.544_941_480_603_216_7],
+    );
+    assert!(params.is_err(), "{params:?}");
+}
+
 #[test]
 fn loft_rows_are_spaced_by_the_distances_between_their_centres() {
     let square = |c: [f64; 3], h: f64| -> Vec<[f64; 3]> {

@@ -164,7 +164,8 @@ pub struct LoftSection {
 /// apex. On a cone or pyramid through the apex, rows spaced by distance keep each skinned wall on
 /// its straight generator, so sections on one cone loft into that cone, not a bulged wall.
 /// `None` for no row, an empty row, or centres and apex not strictly apart in order (a zero or
-/// non-finite length).
+/// non-finite length), also once divided by the sum: two lengths that differ only in their last
+/// bits can round to one parameter (#34991 review).
 #[must_use]
 pub fn loft_row_params(rows: &[Vec<Vec3>], apex: Vec3) -> Option<Vec<f64>> {
     let mut stops = Vec::new();
@@ -198,6 +199,9 @@ pub fn loft_row_params(rows: &[Vec<Vec3>], apex: Vec3) -> Option<Vec<f64>> {
     let mut params: Vec<f64> = along.iter().map(|d| d / total).collect();
     if let Some(last) = params.last_mut() {
         *last = 1.0;
+    }
+    if params.windows(2).any(|w| !matches!(w, [a, b] if a < b)) {
+        return None;
     }
     Some(params)
 }
