@@ -1,1 +1,0 @@
-blend: a smaller wall round whose setback corner a neighbouring mitre of a rounded planar rim cuts off continues across that rim's mitre, and a round between two tubes of one height profile solves its stations on equal profile parameters (solidcore#3742)

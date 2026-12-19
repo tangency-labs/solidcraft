@@ -1,1 +1,0 @@
-offset: a Move or Offset Faces put-back that reblends an equal-radius convex 3-edge corner past thin-block thickness builds it in two passes, as the blend does (coupled with blend-thin-corner-overflow-two-pass, #34105)
