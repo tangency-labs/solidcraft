@@ -11,19 +11,22 @@ use common::*;
 use solidcore_ops::session::{self, Failure};
 use solidcore_ops::*;
 
-/// A 2 thick wall, 30 x 2 x 10, both its top edges rounded at `radius`: past 1 the two rounds'
-/// bands overlap on the 2 wide top.
+/// A slot 2 wide and 5 deep along a 30 x 12 x 10 block, both edges at the foot of its walls
+/// rounded at `radius`: past 1 the two rounds' bands overlap on the 2 wide floor. (Convex
+/// rounds on both top edges of a wall 2 thick now meet in a ridge past 1, #34418; these concave
+/// rounds add material, so they keep the refusal.)
 fn round_wall_top(radius: f64) -> Result<()> {
     all_fixes();
-    let b = make_box([0.0; 3], [30.0, 2.0, 10.0]).unwrap();
-    let edges = [
-        edge_at(&b, [15.0, 0.0, 10.0]),
-        edge_at(&b, [15.0, 2.0, 10.0]),
-    ];
+    let block = make_box([0.0; 3], [30.0, 12.0, 10.0]).unwrap();
+    let slot = make_box([0.0, 5.0, 5.0], [30.0, 2.0, 5.0]).unwrap();
+    let b = boolean::boolean(block, slot, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let edges = [edge_at(&b, [15.0, 5.0, 5.0]), edge_at(&b, [15.0, 7.0, 5.0])];
     blend(&b, Blend::Round, &edges, &[radius], &[], Corners::Filled).map(drop)
 }
 
-/// A round larger than the wall's top allows is refused with the size that fits, found from
+/// A round larger than the slot's floor allows is refused with the size that fits, found from
 /// the kernel's failure: its code is that kernel error's kind and operation (a kind the kernel
 /// defines, not ops' own), on the call that rounds; the callback is handed the same code the
 /// thread takes after the call; two such rounds of other sizes fail with one code; and a round

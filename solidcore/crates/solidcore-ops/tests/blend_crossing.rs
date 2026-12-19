@@ -681,7 +681,18 @@ fn chamfers_consuming_a_skewed_land_are_refused_with_fit() {
     ];
     for (skew, expected_fit) in cases {
         let (part, edges) = skewed_land_part(skew, 0.0, false);
-        for d in [0.9, 1.0] {
+        // short of the land's whole width each chamfer fits it alone and the two meet in a
+        // ridge (#34418); at the whole width the bands' overlap is refused as before
+        let ridge = part.copy().unwrap();
+        blend(&ridge, Blend::Chamfer, &edges, &[0.9], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("skew={skew:e} d=0.9: {e:?}"));
+        assert!(
+            ridge.check(CheckLevel::All).unwrap().is_valid(),
+            "skew={skew:e} d=0.9 invalid"
+        );
+        assert!(volume(&ridge) < volume(&part), "skew={skew:e} d=0.9");
+        {
+            let d = 1.0;
             let c = part.copy().unwrap();
             let err = blend(&c, Blend::Chamfer, &edges, &[d], &[], Corners::Filled).unwrap_err();
             let Error::TooLarge {
@@ -924,6 +935,150 @@ fn rounds_overlapping_past_a_tab_corner_are_refused() {
             .unwrap_or_else(|e| panic!("rim alone at {centre:?}: {e:?}"));
         assert!(c.check(CheckLevel::All).unwrap().is_valid(), "{centre:?}");
     }
+}
+
+/// #2784: a disc 10 across and 1 high, both rims blended past half its height. Each rim's
+/// blend takes off what it takes alone; the side face goes and the two blends meet in a ridge.
+/// The volume: the disc less, at `u` in from the blend's foot on the side (`5 - d`), what both
+/// keep (the bottom blend keeps `z` above `u` for a chamfer, `d - sqrt(d^2 - u^2)` for a round,
+/// the top one the mirror), swept round the axis (Pappus); a chamfer's in closed form,
+/// `pi (5 - d)^2 + 2 pi (0.25 (5 - d) + 1/24)`.
+#[test]
+#[allow(clippy::disallowed_methods)] // test code computing the expected volume (docs/layers.md §4)
+fn both_rims_of_a_disc_past_half_its_height_build_what_each_takes_alone() {
+    all_fixes();
+    let disc_rims = |d: f64, kind: Blend| -> f64 {
+        if kind == Blend::Chamfer {
+            let a = 5.0 - d;
+            return std::f64::consts::PI * a * a
+                + 2.0 * std::f64::consts::PI * (0.25 * a + 1.0 / 24.0);
+        }
+        let kept = |u: f64| {
+            let lift = d - (d * d - u * u).max(0.0).sqrt();
+            2.0 * std::f64::consts::PI
+                * (5.0 - d + u)
+                * ((1.0 - lift).min(1.0) - lift.max(0.0)).max(0.0)
+        };
+        let n: u32 = 200_000;
+        let h = d / f64::from(n);
+        let mut s = kept(0.0) + kept(d);
+        for i in 1..n {
+            s += kept(h * f64::from(i)) * if i % 2 == 1 { 4.0 } else { 2.0 };
+        }
+        std::f64::consts::PI * (5.0 - d) * (5.0 - d) + s * h / 3.0
+    };
+    // the turns the fillet and chamfer commands give (`Auto` without one asked) and `Mitre`
+    for turn in [Turn::Auto, Turn::Mitre] {
+        for kind in [Blend::Round, Blend::Chamfer] {
+            for d in [0.75, 1.0, 1.5, 4.0] {
+                let disc = built(|k| create_cylinder(k, Vec3::new(0.0, 0.0, 0.0), 5.0, 1.0));
+                let rims = [
+                    edge_at(&disc, [-5.0, 0.0, 0.0]),
+                    edge_at(&disc, [-5.0, 0.0, 1.0]),
+                ];
+                let options = BlendOptions {
+                    turn,
+                    ..BlendOptions::default()
+                };
+                let out = blend_with(&disc, kind, &rims, &[d], &[], Corners::Filled, options);
+                assert!(out.is_ok(), "{turn:?} {kind:?} {d}: {out:?}");
+                assert!(
+                    disc.check(CheckLevel::All).unwrap().is_valid(),
+                    "{turn:?} {kind:?} {d}"
+                );
+                let want = disc_rims(d, kind);
+                let v = disc.volume(1e-9).unwrap();
+                assert!(
+                    (v - want).abs() <= 1e-6 * want,
+                    "{turn:?} {kind:?} {d}: volume {v}, want {want}"
+                );
+            }
+        }
+    }
+}
+
+/// The plane case of #2784: a rib 40 long, 4 wide and 10 tall, both long edges of its top
+/// face blended in one pass past half the top's width (and up to all of it, where each fits
+/// alone). Each edge's blend takes off what it takes alone; the top face goes and the two blends
+/// meet in a ridge along the rib, as on the disc above. The volume: 40 times the section, the
+/// width integrated of the lower of the heights each blend keeps (`10 - d + y` for a chamfer at
+/// `y` from its edge, `10 - r + sqrt(r^2 - (r - y)^2)` for a round, 10 past its foot). Seven
+/// faces are left: the bottom, the two ends, the two sides and the two blends.
+#[test]
+#[allow(clippy::disallowed_methods)] // test code computing the expected volume (docs/layers.md §4)
+fn both_edges_of_a_narrow_flat_face_past_half_its_width_meet_in_a_ridge() {
+    all_fixes();
+    let (w, h, len) = (4.0_f64, 10.0_f64, 40.0_f64);
+    let kept = |d: f64, kind: Blend, y: f64| -> f64 {
+        if y >= d {
+            return h;
+        }
+        if kind == Blend::Chamfer {
+            h - d + y
+        } else {
+            h - d + (d * d - (d - y) * (d - y)).max(0.0).sqrt()
+        }
+    };
+    let rib_volume = |d: f64, kind: Blend| -> f64 {
+        let at = |y: f64| kept(d, kind, y).min(kept(d, kind, w - y));
+        let n: u32 = 400_000;
+        let step = w / f64::from(n);
+        let mut s = at(0.0) + at(w);
+        for i in 1..n {
+            s += at(step * f64::from(i)) * if i % 2 == 1 { 4.0 } else { 2.0 };
+        }
+        len * s * step / 3.0
+    };
+    for turn in [Turn::Auto, Turn::Mitre] {
+        for kind in [Blend::Round, Blend::Chamfer] {
+            for d in [2.5, 3.0, 3.5] {
+                let rib = built(|k| create_box(k, Vec3::new(0.0, 0.0, 0.0), len, w, h));
+                let edges = [
+                    edge_at(&rib, [len / 2.0, 0.0, h]),
+                    edge_at(&rib, [len / 2.0, w, h]),
+                ];
+                let options = BlendOptions {
+                    turn,
+                    ..BlendOptions::default()
+                };
+                let out = blend_with(&rib, kind, &edges, &[d], &[], Corners::Filled, options);
+                assert!(out.is_ok(), "{turn:?} {kind:?} {d}: {out:?}");
+                assert!(
+                    rib.check(CheckLevel::All).unwrap().is_valid(),
+                    "{turn:?} {kind:?} {d}"
+                );
+                assert_eq!(
+                    kernel_copy(&rib).1.face_list().len(),
+                    7,
+                    "{turn:?} {kind:?} {d}"
+                );
+                let want = rib_volume(d, kind);
+                let v = rib.volume(1e-9).unwrap();
+                assert!(
+                    (v - want).abs() <= 1e-6 * want,
+                    "{turn:?} {kind:?} {d}: volume {v}, want {want}"
+                );
+            }
+        }
+    }
+}
+
+/// Below half the rib's width the two blends stay apart and the top face keeps a strip, as
+/// before: eight faces, each blend taking off its own corner.
+#[test]
+fn both_edges_of_a_narrow_flat_face_below_half_its_width_stay_apart() {
+    all_fixes();
+    let rib = built(|k| create_box(k, Vec3::new(0.0, 0.0, 0.0), 40.0, 4.0, 10.0));
+    let edges = [
+        edge_at(&rib, [20.0, 0.0, 10.0]),
+        edge_at(&rib, [20.0, 4.0, 10.0]),
+    ];
+    blend(&rib, Blend::Round, &edges, &[1.5], &[], Corners::Filled).unwrap();
+    assert!(rib.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(kernel_copy(&rib).1.face_list().len(), 8);
+    let want = 1600.0 - 2.0 * 40.0 * 1.5 * 1.5 * (1.0 - std::f64::consts::FRAC_PI_4);
+    let v = rib.volume(1e-9).unwrap();
+    assert!((v - want).abs() <= 1e-7 * want, "{v} vs {want}");
 }
 
 /// SolidCraft #24996: a 60 x 40 x 25 block, a notch `gap` wide, 2.4 deep and 12.5 tall in the
