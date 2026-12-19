@@ -20486,8 +20486,11 @@ enum FarExit {
 fn hole_last_exit(st: &ModelState, position: &Vec3, dir: Vec3, reach: f64, cut: &[String]) -> FarExit {
     let size = hole_axis_size(st, position, dir);
     let eps = size * 1e-6;
-    let probe = eps.max(1e-6) * 10.0;
     let cuts = |b: &&ModelBody| !b.body.is_mesh() && (cut.is_empty() || cut.contains(&b.name));
+    // Far enough from a face to be off it: a point within the body's tolerance counts as on the
+    // face, which on a part under a millimetre hid where the hole comes out (#32267).
+    let tolerance = st.bodies.iter().filter(cuts).map(|b| b.body.tolerance()).fold(0.0, f64::max);
+    let probe = (eps.max(1e-6) * 10.0).max(tolerance * 4.0);
     let origin = [position.x, position.y, position.z];
     let along = [dir.x, dir.y, dir.z];
     let mut candidates: Vec<f64> = Vec::new();
@@ -20510,6 +20513,18 @@ fn hole_last_exit(st: &ModelState, position: &Vec3, dir: Vec3, reach: f64, cut: 
         return FarExit::At(t);
     }
     if candidates.is_empty() && !inside(probe) { FarExit::NoMaterial } else { FarExit::Blind }
+}
+
+/// How far two lengths of a hole may differ, relative to their size, and still be the same length:
+/// rounding only, far below any size a design states.
+const HOLE_ROUNDING: f64 = 1e-9;
+
+/// Whether a countersink of radius `rc` cuts anything beside its hole of radius `r`, drilled at
+/// `rb` (narrower under a modelled thread). One exactly as wide as the bore cuts nothing: the hole
+/// is the plain one (#32267). `None` when it is narrower than the hole, which is refused.
+fn countersink_cuts(rc: f64, r: f64, rb: f64) -> Option<bool> {
+    let rounding = r * HOLE_ROUNDING;
+    (rc >= r - rounding).then(|| rc > r.min(rb) + rounding)
 }
 
 /// For a through-all counterbore or countersink with head clearance, check that the recess stops
@@ -20568,8 +20583,11 @@ pub fn hole_through_recess_check(doc: &Document, st: &ModelState, f: &Feature) -
         } else {
             hole_axis_size(st, &spot.at, dir) * 2.0 + 1.0
         };
+        // The exit is found on the faces, so a recess exactly as deep as the material can read a
+        // rounding shallower than it; that is as deep too, at every size of part (#32267).
+        let rounding = hole_axis_size(st, &spot.at, dir) * HOLE_ROUNDING;
         if let FarExit::At(exit) = hole_last_exit(st, &spot.at, dir, reach, &cut)
-            && !(recess < exit)
+            && !(recess < exit - rounding)
         {
             return Err(DocError::Invalid(msg.into()));
         }
@@ -20700,9 +20718,9 @@ fn hole_tools_reaching(
                     ((2.0 * half).to_degrees() * 1e6).round() / 1e6
                 )));
             }
-            if !(rc > r) {
-                return Err(DocError::Invalid("the countersink must be wider than the hole".into()));
-            }
+            let Some(cuts) = countersink_cuts(rc, r, rb) else {
+                return Err(DocError::Invalid("the countersink must be at least as wide as the hole".into()));
+            };
             if !(hc >= 0.0 && hc.is_finite()) {
                 return Err(DocError::Invalid("the countersink head clearance must be non-negative".into()));
             }
@@ -20710,35 +20728,37 @@ fn hole_tools_reaching(
             if hc > 0.0 && !(-hc > bottom) {
                 return Err(DocError::Invalid("the countersink head clearance must be shallower than the hole".into()));
             }
-            // One revolved tool: the cylindrical head-clearance pocket from `+top` down to `-hc`
-            // (when `hc > 0`), then the cone from its rim at `-hc` to just inside the hole radius,
-            // and above the face the rim's cylinder, as the bore's own cylinder runs on above it.
-            // The cone widening on above the face would cut what stands beside the rim (#5041).
-            // The cone is the profile's first segment (`csink:side:0`).
-            // The cone stops at the hole's depth when that comes first: a countersink deeper
-            // than its hole is cut to the hole (#10697).
-            let reach = (rc - r.min(rb) * 0.9) / half.det_tan();
-            let len = reach.min((-bottom - hc).max(0.0));
-            let r_end = rc - len * half.det_tan();
-            let z_rim = 0.0 - hc;
-            let up = -dir;
-            let rp = Plane::new(*position, up.any_perp(), up).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
-            let mut pts = vec![Vec2::new(rc, z_rim), Vec2::new(r_end, z_rim - len), Vec2::new(0.0, z_rim - len), Vec2::new(0.0, top)];
-            if top > z_rim {
-                pts.push(Vec2::new(rc, top));
+            if cuts {
+                // One revolved tool: the cylindrical head-clearance pocket from `+top` down to `-hc`
+                // (when `hc > 0`), then the cone from its rim at `-hc` to just inside the hole radius,
+                // and above the face the rim's cylinder, as the bore's own cylinder runs on above it.
+                // The cone widening on above the face would cut what stands beside the rim (#5041).
+                // The cone is the profile's first segment (`csink:side:0`).
+                // The cone stops at the hole's depth when that comes first: a countersink deeper
+                // than its hole is cut to the hole (#10697).
+                let reach = (rc - r.min(rb) * 0.9) / half.det_tan();
+                let len = reach.min((-bottom - hc).max(0.0));
+                let r_end = rc - len * half.det_tan();
+                let z_rim = 0.0 - hc;
+                let up = -dir;
+                let rp = Plane::new(*position, up.any_perp(), up).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
+                let mut pts = vec![Vec2::new(rc, z_rim), Vec2::new(r_end, z_rim - len), Vec2::new(0.0, z_rim - len), Vec2::new(0.0, top)];
+                if top > z_rim {
+                    pts.push(Vec2::new(rc, top));
+                }
+                let region = Region2 { outer: Loop2::polygon(&pts), holes: vec![] };
+                tools.extend(
+                    kernel::revolve(&rp, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU)?
+                        .into_iter()
+                        .map(|tool| (crate::lineage::part_tool(tool, "csink"), None)),
+                );
+                // The cone's seam is where its profile was revolved from (`rp`'s x axis). The bore's
+                // circle starts there too, so where the cone meets the bore is one circle edge with
+                // one vertex, not two at different angles (#14424). `disc` adds its step first.
+                let cone_seam = solidcraft_kernel::affine::signed_unit_angle(plane.normal().into(), plane.x.into(), rp.x.into())
+                    .map_err(|_| DocError::Invalid("hole axis".into()))?;
+                seam.set(cone_seam - 0.613);
             }
-            let region = Region2 { outer: Loop2::polygon(&pts), holes: vec![] };
-            tools.extend(
-                kernel::revolve(&rp, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU)?
-                    .into_iter()
-                    .map(|tool| (crate::lineage::part_tool(tool, "csink"), None)),
-            );
-            // The cone's seam is where its profile was revolved from (`rp`'s x axis). The bore's
-            // circle starts there too, so where the cone meets the bore is one circle edge with
-            // one vertex, not two at different angles (#14424). `disc` adds its step first.
-            let cone_seam = solidcraft_kernel::affine::signed_unit_angle(plane.normal().into(), plane.x.into(), rp.x.into())
-                .map_err(|_| DocError::Invalid("hole axis".into()))?;
-            seam.set(cone_seam - 0.613);
             tools.extend(bore(tip_angle.as_ref())?);
         }
     }
@@ -20755,7 +20775,9 @@ fn hole_tools_reaching(
             HoleKind::Counterbore { cb_depth, .. } => val(vals, cb_depth, Kind::Length)?,
             HoleKind::Countersink { cs_diameter, cs_angle, head_clearance, .. } => {
                 let hc = head_clearance.as_ref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
-                hc + cone(val(vals, cs_diameter, Kind::Length)? / 2.0, val(vals, cs_angle, Kind::Angle)? / 2.0)
+                let rc = val(vals, cs_diameter, Kind::Length)? / 2.0;
+                // One as wide as the bore cuts nothing, its head clearance included.
+                if countersink_cuts(rc, r, rb) == Some(true) { hc + cone(rc, val(vals, cs_angle, Kind::Angle)? / 2.0) } else { 0.0 }
             }
             HoleKind::Simple | HoleKind::Drilled { .. } => 0.0,
         };
@@ -20766,8 +20788,8 @@ fn hole_tools_reaching(
             }
         };
         // Seats that only touch (within a micrometre, the exit being found on the faces) leave no
-        // bore either.
-        if !(near + far_depth < fr.exit - 1e-3) {
+        // bore either. A far seat that cuts nothing meets none.
+        if !far_tools.is_empty() && !(near + far_depth < fr.exit - 1e-3) {
             return Err(DocError::Invalid(format!(
                 "the hole's two seats meet: {} mm deep at its entry and {} mm at its far side, in a hole {} mm long; together they must be shorter than the hole",
                 show_mm(near),
@@ -20889,8 +20911,10 @@ fn far_seat_tools(
                     ((2.0 * half).to_degrees() * 1e6).round() / 1e6
                 )));
             }
-            if !(rc > r) {
-                return Err(DocError::Invalid("the far countersink must be wider than the hole".into()));
+            match countersink_cuts(rc, r, rb) {
+                Some(true) => {}
+                Some(false) => return Ok(Vec::new()),
+                None => return Err(DocError::Invalid("the far countersink must be at least as wide as the hole".into())),
             }
             // As the entry's countersink: the cone from its rim on the face to just inside the
             // hole radius (the bore's, `rb`, where it is narrower), no longer than the hole, and
