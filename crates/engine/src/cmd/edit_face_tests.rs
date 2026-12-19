@@ -307,6 +307,43 @@ fn form_mode_opens_a_face_s_net_and_finish_adds_the_edit() {
     assert!((volume(&c, "Box") - 1000.0).abs() < 1e-9);
 }
 
+/// Edit Face in Form mode on a box inside a component whose placement is moved 50 mm along X and
+/// turned 30 degrees about Z: opened from a world point on its shown top, the cage lies on the
+/// shown top; its points raised 2 and Finish adds the Edit Face to that body (1200 mm^3), the
+/// root body beside it unchanged.
+#[test]
+fn form_mode_edits_a_face_of_a_moved_and_turned_occurrence() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-40, -40, 0], "length": 10, "width": 10, "height": 10, "body_name": "Other"}));
+    let occurrence = run(&mut s, "component.create", json!({"name": "Part"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "space": "world", "translate": [50, 0, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "space": "world", "axis": [0, 0, 1], "angle": "30 deg", "origin": [50, 0, 0]}));
+    let frames = s.body_frames();
+    let (shown, _, frame) = frames.iter().find(|(_, own, _)| own == "Box").expect("the placed box").clone();
+    let top = solidcraft_doc::apply_point(&frame, solidcraft_kernel::api::record::Vec3::new(5.0, 5.0, 10.0));
+    assert!((top.x - 50.0).abs() > 1.0, "the box is shown away from its own frame: {top:?}");
+    let opened = run(&mut s, "form.edit_face", json!({"face": [top.x, top.y, top.z], "body": shown, "freeform": true}));
+    let points: Vec<[f64; 3]> = serde_json::from_value(opened["points"].clone()).unwrap();
+    // The cage is on the shown top: each point is a corner of it, in the world.
+    let corners: Vec<_> = [[0.0, 0.0], [10.0, 0.0], [0.0, 10.0], [10.0, 10.0]]
+        .iter()
+        .map(|[x, y]| solidcraft_doc::apply_point(&frame, solidcraft_kernel::api::record::Vec3::new(*x, *y, 10.0)))
+        .collect();
+    assert!(points.iter().all(|p| (p[2] - 10.0).abs() < 1e-9), "on the top's plane: {points:?}");
+    let near_corner = points.iter().filter(|p| corners.iter().any(|c| (c.x - p[0]).abs() < 1e-9 && (c.y - p[1]).abs() < 1e-9)).count();
+    assert_eq!(near_corner, 4, "the net's corners are the shown top's corners: {points:?}");
+    let ids: Vec<usize> = (0..points.len()).collect();
+    let raised: Vec<[f64; 3]> = points.iter().map(|p| [p[0], p[1], p[2] + 2.0]).collect();
+    run(&mut s, "form.prototype.set_vertices", json!({"vertices": ids, "positions": raised}));
+    run(&mut s, "form.prototype.commit", json!({}));
+    assert!(s.forms_prototype.is_none(), "Finish closes the Form");
+    let v = volume(&s, &shown);
+    assert!((v - 1200.0).abs() <= 1e-6 * 1200.0, "{v}");
+    assert!((volume(&s, "Other") - 1000.0).abs() < 1e-9, "the root body is unchanged");
+}
+
 /// A cylinder's side in Form mode: its seam twins are one cage point each, so the cage closes
 /// round; the top row's points dragged out from the axis by half the radius make the frustum
 /// (pi h (r^2 + r R + R^2) / 3), the cap following.

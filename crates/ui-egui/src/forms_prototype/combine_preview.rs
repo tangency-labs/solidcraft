@@ -226,7 +226,11 @@ pub(super) fn edit_face(app: &SolveApp) -> bool {
 
 fn edit_face_moved(form: &solidcraft_engine::forms_prototype::Form) -> bool {
     let Some(source) = &form.edit_face else { return false };
-    form.control_positions().iter().zip(&source.start).any(|(now, then)| now != then)
+    // The cage's points read back in the body's frame, as Finish reads them (round-off aside).
+    form.control_positions().into_iter().map(|p| source.frame.local_point(p)).zip(&source.start).any(|(now, then)| {
+        let by = now - *then;
+        by.x.abs().max(by.y.abs()).max(by.z.abs()) > 1e-9
+    })
 }
 
 fn key(app: &SolveApp) -> Option<u64> {

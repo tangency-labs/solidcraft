@@ -91,6 +91,9 @@ pub struct EditFaceSource {
     pub locks: Value,
     /// Convert to freeform was picked: an analytic face is edited on its exact NURBS form.
     pub freeform: bool,
+    /// Where the body is shown (its occurrence's placement) as the session opened: the cage,
+    /// in the body's frame, is placed there, and Finish reads its points back through it.
+    pub frame: crate::doc::forms::Placement,
 }
 
 #[derive(Clone)]

@@ -80,14 +80,28 @@ pub(super) fn edit_face(s: &mut Session, p: &Value) -> Result<Value> {
     let face = edit_face_pick(p.get("face")).ok_or_else(|| bad(cmd, FACE))?;
     let moves = point_moves(p.get("moves")).ok_or_else(|| bad(cmd, MOVES))?;
     let locks = field_locks(p.get("locks")).ok_or_else(|| bad(cmd, LOCKS))?;
-    let (model_name, at, mb, fi) = picked_face(s, cmd, body, &face)?;
+    let (picked, _) = picked_face(s, cmd, body, &face)?;
+    edit_picked(s, p, picked, &moves, locks)
+}
+
+/// The Edit Face of face `fi` of the model body `mb` (`model_name`, picked at `at` in its own
+/// frame), made by `moves` held by `locks`: `surface.edit_face` once the face is found, and
+/// Finish of Form-mode Edit Face on the face it was opened on.
+fn edit_picked(
+    s: &mut Session,
+    p: &Value,
+    (model_name, at, mb, fi): (String, Vec3, solidcraft_doc::ModelBody, usize),
+    moves: &[crate::kernel::nets::PointMove],
+    locks: crate::kernel::nets::FieldLocks,
+) -> Result<Value> {
+    let cmd = "surface.edit_face";
     let freeform = p.get("freeform").and_then(Value::as_bool).unwrap_or(false);
     needs_freeform(cmd, &mb, fi, freeform)?;
     // The face's net now (refused for an analytic, trimmed or rational face in its own words), and
     // the field the moves make on it.
     let refusal = |why: &dyn std::fmt::Display, code: &str| bad(cmd, format!("{why} ({code})"));
     let net = crate::kernel::nets::edit_net(&mb.body, fi, usize::MAX).map_err(|why| refusal(&why, why.code()))?;
-    let field = crate::kernel::nets::face_field(&mb.body, fi, &moves, locks).map_err(|why| refusal(&why, why.code()))?;
+    let field = crate::kernel::nets::face_field(&mb.body, fi, moves, locks).map_err(|why| refusal(&why, why.code()))?;
     if field.is_zero() {
         return Err(bad(cmd, "the moves move nothing"));
     }
@@ -136,8 +150,16 @@ fn open_in_form(s: &mut Session, p: &Value) -> Result<Value> {
     let locks = p.get("locks").cloned().unwrap_or(Value::Null);
     field_locks(Some(&locks).filter(|l| !l.is_null())).ok_or_else(|| bad(cmd, LOCKS))?;
     let freeform = p.get("freeform").and_then(Value::as_bool).unwrap_or(false);
-    let (model_name, at, mb, fi) = picked_face(s, cmd, body, &face)?;
+    let ((model_name, at, mb, fi), shown) = picked_face(s, cmd, body, &face)?;
     needs_freeform(cmd, &mb, fi, freeform)?;
+    // The cage is the net in the body's own frame, placed where the body is shown (its
+    // occurrence's placement), so it is drawn on the shown face.
+    let frames = s.body_frames();
+    let frame = match frames.iter().find(|(w, _, _)| *w == shown) {
+        Some((_, _, m)) => crate::doc::forms::Placement::from_matrix(m)
+            .map_err(|_| bad(cmd, "the face's body is placed mirrored or scaled: edit it with surface.edit_face's moves instead"))?,
+        None => crate::doc::forms::Placement::default(),
+    };
     let refusal = |why: &dyn std::fmt::Display, code: &str| bad(cmd, format!("{why} ({code})"));
     let net = crate::kernel::nets::edit_net(&mb.body, fi, usize::MAX).map_err(|why| refusal(&why, why.code()))?;
     if let Err(why) = &net.editable {
@@ -184,7 +206,7 @@ fn open_in_form(s: &mut Session, p: &Value) -> Result<Value> {
         pipe: None,
         profile: None,
         matching: None,
-        placement: Default::default(),
+        placement: frame.clone(),
         cage: solidcraft_feature_forms::Cage { points, faces, ..Default::default() },
         parameters: solidcraft_feature_forms::primitives::Parameters { kind: "face".into(), ..Default::default() },
         symmetry: None,
@@ -202,6 +224,7 @@ fn open_in_form(s: &mut Session, p: &Value) -> Result<Value> {
         start,
         locks,
         freeform,
+        frame,
     }));
     let reply = form.inspect();
     s.forms_prototype = Some(Box::new(form));
@@ -214,9 +237,9 @@ fn open_in_form(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn finish_in_form(s: &mut Session, name: Option<&Value>) -> Result<Value> {
     let form = s.forms_prototype.as_ref().ok_or_else(|| EngineError::Other("no Form is being edited".into()))?;
     let source = form.edit_face.as_ref().ok_or_else(|| EngineError::Other("this Form edits no face".into()))?;
-    // Where the points are now, the Form's placement included: a move of every point is kept as
-    // the Form's placement, not in its cage.
-    let placed = form.control_positions();
+    // Where the points are now, the Form's placement included (a move of every point is kept as
+    // the Form's placement, not in its cage), read back in the body's own frame.
+    let placed: Vec<Vec3> = form.control_positions().into_iter().map(|p| source.frame.local_point(p)).collect();
     let moves: Vec<Value> = source
         .point_of
         .iter()
@@ -224,12 +247,15 @@ pub(super) fn finish_in_form(s: &mut Session, name: Option<&Value>) -> Result<Va
         .filter_map(|(n, &id)| {
             let (now, then) = (placed.get(id)?, source.start.get(id)?);
             let by = *now - *then;
-            (by != Vec3::default()).then(|| serde_json::json!({"at": [n / source.count[1], n % source.count[1]], "by": by}))
+            // An unmoved point read back through a turned placement is off by round-off only.
+            let moved = by.x.abs().max(by.y.abs()).max(by.z.abs()) > 1e-9;
+            moved.then(|| serde_json::json!({"at": [n / source.count[1], n % source.count[1]], "by": by}))
         })
         .collect();
     if moves.is_empty() {
         return Err(bad("form.prototype.commit", "no point of the face was moved: move one, or Cancel"));
     }
+    let (body, at) = (source.body.clone(), Vec3::new(source.face[0], source.face[1], source.face[2]));
     let mut params = serde_json::json!({"face": source.face, "body": source.body, "moves": moves, "freeform": source.freeform});
     if let Some(map) = params.as_object_mut() {
         if !source.locks.is_null() {
@@ -239,20 +265,29 @@ pub(super) fn finish_in_form(s: &mut Session, name: Option<&Value>) -> Result<Va
             map.insert("name".into(), name.clone());
         }
     }
-    let reply = edit_face(s, &params)?;
+    // The face the Form was opened on, in its model body, found again by its point in the body's
+    // own frame: never looked up again among the placed bodies, where a moved occurrence puts it
+    // somewhere else.
+    let moves = point_moves(params.get("moves")).ok_or_else(|| bad("form.prototype.commit", MOVES))?;
+    let locks = field_locks(params.get("locks")).ok_or_else(|| bad("form.prototype.commit", LOCKS))?;
+    let model = s.model.state();
+    let mb = model.body(&body).ok_or_else(|| bad("form.prototype.commit", format!("no body `{body}`")))?.clone();
+    let fi = solidcraft_doc::appearance::one_face_at(&mb, at)
+        .map_err(|held| bad("form.prototype.commit", solidcraft_doc::appearance::one_face_problem(&body, at, &held)))?;
+    let reply = edit_picked(s, &params, (body, at, mb, fi), &moves, locks)?;
     s.forms_prototype = None;
     Ok(reply)
 }
 
 /// The face `face` names (narrowed to `body`), as `surface.edit_face` and Form-mode Edit Face
 /// read it: the body's model name, the pick in the body's frame, the model body and the face's
-/// index in it.
+/// index in it, and the name of the placed body it was picked on.
 pub(super) fn picked_face(
     s: &Session,
     cmd: &str,
     body: Option<&str>,
     face: &RebuildFace,
-) -> Result<(String, Vec3, solidcraft_doc::ModelBody, usize)> {
+) -> Result<((String, Vec3, solidcraft_doc::ModelBody, usize), String)> {
     let world = s.world_state()?;
     let model = s.model.state();
     // A body named as placed (an occurrence) is that one only: another occurrence of the same
@@ -264,7 +299,7 @@ pub(super) fn picked_face(
     {
         return Err(bad(cmd, super::no_body(name, world.bodies.iter().map(|b| b.name.as_str()))));
     }
-    let (model_name, at): (String, Vec3) = match face {
+    let (model_name, at, shown): (String, Vec3, String) = match face {
         RebuildFace::Point(at) => {
             let picked = crate::frames::picked_world(*at, 0);
             let seen = picked.unwrap_or(*at);
@@ -274,19 +309,19 @@ pub(super) fn picked_face(
                 Some(seen) => crate::frames::in_body_frame(s, &b.name, seen).unwrap_or(*at),
                 None => *at,
             };
-            (b.definition_name().to_owned(), own)
+            (b.definition_name().to_owned(), own, b.name.clone())
         }
         RebuildFace::Name(name) => {
             let hit = solidcraft_doc::naming::locate_one(&model, body, name).map_err(|why| bad(cmd, why))?;
             let b = model.bodies.get(hit.body).ok_or_else(|| bad(cmd, format!("no face is named `{name}`")))?;
             let at = solidcraft_doc::naming::named_face_point(&model, Some(b.name.as_str()), name).map_err(|why| bad(cmd, why))?;
-            (b.name.clone(), at)
+            (b.name.clone(), at, b.name.clone())
         }
     };
     let mb = model.body(&model_name).ok_or_else(|| bad(cmd, format!("no body `{model_name}`")))?.clone();
     let fi = solidcraft_doc::appearance::one_face_at(&mb, at)
         .map_err(|held| bad(cmd, solidcraft_doc::appearance::one_face_problem(&model_name, at, &held)))?;
-    Ok((model_name, at, mb, fi))
+    Ok(((model_name, at, mb, fi), shown))
 }
 
 /// An analytic face (plane, cylinder, cone, sphere, torus) is edited only after Convert to
