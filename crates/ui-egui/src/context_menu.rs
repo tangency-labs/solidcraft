@@ -114,6 +114,10 @@ pub enum Target {
     Joint {
         id: u64,
     },
+    /// A named origin in the Joints folder.
+    JointOrigin {
+        name: String,
+    },
     /// A motion link under the browser's Joints folder, as `joint.list` numbers them (#6825).
     Link {
         index: usize,
@@ -164,7 +168,7 @@ pub enum Target {
     },
     /// A point cloud.
     PointCloud {
-        id: u64,
+        id: solidcraft_engine::doc::ids::ObjectId,
     },
     /// A plane of the Section Analysis in the browser's Analysis folder (its id).
     Section {
@@ -874,6 +878,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::FrameTubes => crate::dialogs_frame::menu_items(app),
         Target::LoftOutline => crate::loft_handles::menu_items(app),
         Target::Joint { id } => joint_items(app, *id),
+        Target::JointOrigin { name } => joint_origin_items(app, name),
         Target::Link { index } => link_items(app, *index),
         Target::ToolbarCommand { id } => crate::toolbar_custom::command_items(app, id),
         Target::Toolbar => crate::toolbar_custom::toolbar_items(app),
@@ -1656,6 +1661,10 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         // a sketch curve, so the sketch can be edited or moved to another plane from here
         // (#22106). Its whole-sketch Extrude and Revolve are left out: the profile's ones
         // replace them.
+        if app.preferences.nav == "solidworks" {
+            v.push(cmd(app, "view.normal_to", "Normal to Selection").with(json!({"camera": app.cam})));
+            v.push(Item::sep());
+        }
         v.push(cmd(app, "solid.extrude", "Extrude"));
         v.push(cmd(app, "solid.revolve", "Revolve"));
         v.extend(sketch_items(app, sketch, true).into_iter().filter(|i| i.id != "ui.extrudeSketch" && i.id != "ui.revolveSketch"));
@@ -1923,6 +1932,11 @@ fn sketch_items(app: &SolveApp, id: u64, in_viewport: bool) -> Vec<Item> {
         act("ui.revolveSketch", "Revolve", "revolve").with(json!({ "sketch": id })).on(has_profiles && !editing),
         Item::sep(),
         rule.one(act("ui.editSketch", "Edit Sketch", "sketch").with(json!({ "sketch": id })).on(!editing)),
+        rule.one(
+            act("ui.editSketchInPlace", tr!(app, "sketch.edit_in_place"), "sketch")
+                .with(json!({ "sketch": id }))
+                .on(app.can_edit_sketch_in_place(id)),
+        ),
         // Near the top, so its list has room beside it in a small window.
         used_by_item(app, id),
         draw,
@@ -2099,6 +2113,32 @@ fn joint_items(app: &SolveApp, id: u64) -> Vec<Item> {
         Item::sep(),
         // Hiding a joint hides only its glyph: it still constrains and moves the parts.
         act("browser.visibility", "Show/Hide", "eye").key("V").with(json!({ "joints": joints, "visible": hidden })),
+    ]
+}
+
+fn selected_joint_origins(app: &SolveApp) -> Vec<&str> {
+    app.session
+        .selection
+        .iter()
+        .filter_map(|s| match s {
+            Sel::JointOrigin { name } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Origin names can also name joints, so always tell Show/Hide which one the row means.
+fn joint_origin_items(app: &SolveApp, name: &str) -> Vec<Item> {
+    let mut names = selected_joint_origins(app);
+    if !names.contains(&name) {
+        names = vec![name];
+    }
+    let show = !names.iter().any(|name| app.session.joint_origin_visible(name));
+    let joints: Vec<Value> = names.iter().map(|name| json!({"origin": name})).collect();
+    let items: Vec<Sel> = names.into_iter().map(|name| Sel::JointOrigin { name: name.to_string() }).collect();
+    vec![
+        act("ui.delete", "Delete", "delete").key("Del").with(json!({"items":items})),
+        act("browser.visibility", "Show/Hide", "eye").key("V").with(json!({"joints":joints,"visible":show})),
     ]
 }
 
@@ -3334,7 +3374,8 @@ fn construction_visibility_item(app: &SolveApp, id: u64, name: &str) -> Item {
 
 /// Show/Hide (the V key): what is selected in the viewport or picked in the browser flips its
 /// visibility (bodies, faces' and edges' bodies, sketches and profiles' sketches, construction and origin planes and
-/// axes, components' bodies, canvases, joints' glyphs). When some are shown and some hidden, all are hidden.
+/// axes, components' bodies, canvases, joints' glyphs, named joint origins' triads). When some are shown and
+/// some hidden, all are hidden.
 /// A clicked folder takes precedence, and toggles its own visibility without changing its items.
 pub fn toggle_visibility(app: &mut SolveApp) {
     use solidcraft_engine::doc::FeatureKind;
@@ -3390,13 +3431,16 @@ pub fn toggle_visibility(app: &mut SolveApp) {
     sketches.dedup();
     let origin = selected_origin_names(app);
     let canvases = app.tree.picked_canvases.clone();
-    let joints = app.tree.picked_joints.clone();
+    let joint_origins = selected_joint_origins(app);
     let any_visible = bodies.iter().any(|b| !app.session.visibility.hidden_bodies.contains(b))
-        || joints.iter().any(|j| app.session.joint_visible(*j))
+        || app.tree.picked_joints.iter().any(|j| app.session.joint_visible(*j))
+        || joint_origins.iter().any(|name| app.session.joint_origin_visible(name))
         || sketches.iter().any(|s| crate::browser::sketch_visible(app, *s))
         || origin.iter().any(|o| !app.session.visibility.hidden_origin.contains(o))
         || app.session.doc.canvases.iter().any(|c| canvases.contains(&c.id) && c.visible);
     let hide = any_visible;
+    let mut joints: Vec<Value> = app.tree.picked_joints.iter().map(|id| json!(id)).collect();
+    joints.extend(joint_origins.into_iter().map(|name| json!({"origin":name})));
     // One command for the picked bodies, construction items and sketches: the same step the
     // menus run, so hiding from the viewport (V) is undone like any other hide (#2219).
     let mut items: Vec<Value> = bodies.iter().map(|b| json!(b)).collect();
@@ -3926,6 +3970,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
                 && crate::browser::scope_shows(app, scope, *id)
         }
         Target::Joint { id } => doc.assembly.joints.iter().any(|j| j.id == *id),
+        Target::JointOrigin { name } => doc.assembly.origins.iter().any(|o| o.name == *name),
         Target::Link { index } => *index < doc.assembly.links.len(),
         Target::ToolbarCommand { id } => solidcraft_engine::find_command(id).is_some(),
         Target::NamedView { name } => {
@@ -5247,6 +5292,30 @@ mod tests {
         assert!(h.app.cam.back().dist(flat.plane_normal.unwrap()) < 2e-6);
         h.app.session.selection = vec![Sel::Face { body: body.name.clone(), index: curved.index, point: curved.centroid }];
         assert!(!items(&h.app, &Target::Viewport).iter().any(|i| i.id == "view.normal_to"));
+    }
+
+    /// A sketch over a face takes the click, so its profile's menu offers what the face's does
+    /// (#33732).
+    #[test]
+    fn solidworks_profile_menu_runs_normal_to_selection() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.look_at_anim = false;
+        h.app.run("sketch.create", json!({"plane":"XZ"})).unwrap();
+        let sketch = h.app.session.active_sketch.unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,20]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.session.selection = vec![Sel::Profile { sketch, index: 0 }];
+        assert!(items(&h.app, &Target::Viewport).iter().all(|i| i.id != "view.normal_to"));
+        h.app.preferences.nav = "solidworks".into();
+        h.settle();
+        open_for(&mut h.app, pos2(800.0, 400.0), Target::Viewport);
+        h.settle();
+        assert!(items(&h.app, &Target::Viewport).iter().any(|i| i.id == "view.normal_to" && i.enabled));
+        h.step(&json!({"click":{"handle":"menu:view.normal_to"}})).unwrap();
+        h.settle();
+        let normal = crate::open_meshing::session_world(&h.app.session).sketch(sketch).unwrap().plane.normal();
+        assert!(h.app.cam.back().dist(normal) < 2e-6, "{:?}", h.app.cam.back());
     }
 
     #[test]

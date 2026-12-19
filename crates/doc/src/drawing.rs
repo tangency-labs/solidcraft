@@ -1578,6 +1578,7 @@ impl Drawing {
                         }
                     }
                 }
+                ModelPoint::Crossing(p) => name(&mut p.crossing.edge.body, old, new),
             }
         }
         fn anchor(a: &mut Anchor, old: &str, new: &str) {
@@ -1610,8 +1611,8 @@ impl Drawing {
                 }
                 K::Length { edge, .. } | K::Radial { edge, .. } => name(&mut edge.body, old, new),
                 K::Angle { a, b, .. } => {
-                    name(&mut a.body, old, new);
-                    name(&mut b.body, old, new);
+                    name(a.body_mut(), old, new);
+                    name(b.body_mut(), old, new);
                 }
                 K::Chain { points, .. } => {
                     for p in points {
