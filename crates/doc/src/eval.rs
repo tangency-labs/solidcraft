@@ -19624,13 +19624,28 @@ fn hole_spots_before_moves<'a>(
         for spot in &mut spots {
             spot.at = crate::apply_point(&back, spot.at);
         }
-        // the drill direction is found on the model now only where it follows the face
-        // outward; else it is the drawn direction, which no Move turned (#32379 review)
-        if hole_mirrors_outward(f) {
+        // the drill direction is found on the model now only where it was mirrored into the
+        // face there; else it is the drawn direction, which no Move turned (#32379 review), also
+        // for a hole saved before the direction was kept whose drawn direction meets the face
+        // (#34880 review)
+        if hole_mirrors_outward(f) && hole_dir_was_mirrored(vals, f, dir)? {
             dir = crate::apply_vector(&back, dir);
         }
     }
     Ok((spots, dir))
+}
+
+/// Whether `dir`, a hole's drill direction as [`hole_spots_raw`] found it, is not the direction the
+/// hole was drawn with: only [`hole_dir_into_face`] mirroring it into the model's face changes a
+/// placed hole's direction, and it gives any other direction back unchanged. A hole on sketch
+/// points takes its direction from the sketch's plane on the model, so it counts as found there.
+fn hole_dir_was_mirrored(vals: &BTreeMap<String, Value>, f: &Feature, dir: Vec3) -> Result<bool> {
+    let FeatureKind::Hole { direction, points, .. } = &f.kind else { return Ok(false) };
+    if points.as_ref().is_some_and(|sp| !sp.single) {
+        return Ok(true);
+    }
+    let d = dir - self::direction(vals, direction, "direction")?;
+    Ok(d.dot(d) > 1e-18)
 }
 
 /// The carry of `src`'s copies (`carried`, from [`moves_since`]), moving them once: a Cylinder

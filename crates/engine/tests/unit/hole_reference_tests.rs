@@ -322,6 +322,51 @@ fn holes_on_the_origin_and_axes_turn_with_a_move() {
     bore_at(&s, 0.0, 45.0, 10.0);
 }
 
+/// #34880 review: a hole saved before its direction was kept (`mirror_outward`), placed from the
+/// origin, keeps drilling where it was drawn when a Move turns the body: the plate (centred on the
+/// origin) turned 90 degrees about +Y takes its top face z = 5 to x = 5 and the -Z drill to -X, so
+/// a pattern copy 15 mm along +Y, at (5, 12, -5), is empty 3 mm in, at (2, 12, -5). Taking the
+/// unmirrored drawn direction back through the Move made the copy drill -Z along the face, which
+/// leaves (2, 12, -5), 3 mm from that axis, solid.
+#[test]
+fn a_saved_hole_on_the_origin_drills_where_a_move_turned_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 70, "width": 40, "height": 10, "corner": [-35, -20, -5], "body_name": "Plate"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 8, 5], "diameter": 5, "depth": 4, "name": "H", "references": [{"origin": true, "offset": [5, -3]}]}),
+    );
+    run(&mut s, "solid.move", json!({"bodies": ["Plate"], "axis": [0, 1, 0], "angle": "90 deg"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 15, "name": "P"}));
+    // the same design as saved before the direction was kept
+    fn mark(v: &mut Value) {
+        match v {
+            Value::Object(m) => {
+                if m.contains_key("references") && m.contains_key("diameter") {
+                    m.insert("mirror_outward".into(), json!(true));
+                }
+                m.values_mut().for_each(mark);
+            }
+            Value::Array(a) => a.iter_mut().for_each(mark),
+            _ => {}
+        }
+    }
+    let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    mark(&mut file);
+    let s = crate::session_new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
+    assert!(s.doc.to_json().contains("mirror_outward"), "the hole is marked as saved before the change");
+    for f in &s.doc.features {
+        assert!(s.model.result(f.id).is_some_and(|r| r.error.is_none()), "{}: {:?}", f.name, s.model.result(f.id).map(|r| &r.error));
+    }
+    for y in [-3.0, 12.0] {
+        assert!(!solid_at(&s, Vec3::new(2.0, y, -5.0)), "the bore at y = {y} runs 3 mm in along -X");
+        for (dy, dz) in [(3.0, 0.0), (-3.0, 0.0), (0.0, 3.0), (0.0, -3.0)] {
+            assert!(solid_at(&s, Vec3::new(2.0, y + dy, -5.0 + dz)), "the wall about y = {y} is solid at ({dy}, {dz})");
+        }
+    }
+}
+
 /// #34880 review: in an inch design a bare reference distance is inches, as every other bare
 /// length of the hole is: 1 from the Y axis puts the centre 25.4 mm from it, not 1 mm. Read in
 /// millimetres the hole went to x = 1, still on the plate, so only the bore's place shows it.
