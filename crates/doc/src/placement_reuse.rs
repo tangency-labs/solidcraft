@@ -873,6 +873,8 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 && modified_or_created_bodies_owned_by(doc, components, before, after, f.component, false)
         }
         FeatureKind::Pattern {
+            faces,
+            faces_body: _,
             body_name_template: _,
             body_name_start: _,
             features,
@@ -885,7 +887,8 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             join: _,
             blend_copies_together: _,
         } => {
-            if !no_attachments(f) || !pat_components.is_empty() || doc.is_component_pattern(f.id) || !placements.is_empty() {
+            // A pattern of picked faces is not reused across placements.
+            if !faces.is_empty() || !no_attachments(f) || !pat_components.is_empty() || doc.is_component_pattern(f.id) || !placements.is_empty() {
                 return false;
             }
             if !local_pattern_kind(doc, before, components, pattern, f.component) {

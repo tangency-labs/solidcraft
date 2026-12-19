@@ -1429,12 +1429,16 @@ solid.pattern.circular .axis<PatternAxis>.origin<PointExpr3>.x LengthExpr
 solid.pattern.circular .axis<PatternAxis>.origin<PointExpr3>.y LengthExpr
 solid.pattern.circular .axis<PatternAxis>.origin<PointExpr3>.z LengthExpr
 solid.pattern.circular .axis<PatternAxis>.origin<PointExpr3>[] LengthExpr
+solid.pattern.circular .faces<FaceRefs>[]<FaceRef> Point3
+solid.pattern.circular .faces<FaceRefs>[]<FaceRef>.point Point3
 solid.pattern.path .distance LengthExpr
 solid.pattern.path .path_edges<PathEdgePoints>[] Point3
 solid.pattern.path .spacing LengthExpr
 solid.pattern.path .start LengthExpr
 solid.pattern.rectangular .extent1 LengthExpr
 solid.pattern.rectangular .extent2 LengthExpr
+solid.pattern.rectangular .faces<FaceRefs>[]<FaceRef> Point3
+solid.pattern.rectangular .faces<FaceRefs>[]<FaceRef>.point Point3
 solid.pattern.rectangular .offset1 LengthExpr
 solid.pattern.rectangular .offset2 LengthExpr
 solid.pattern.rectangular .reference1<GeoRef>.edge Point3

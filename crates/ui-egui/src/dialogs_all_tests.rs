@@ -1362,6 +1362,54 @@ fn rectangular_pattern_takes_features_from_every_history_layout() {
     }
 }
 
+/// #32080: Object Type Faces in Rectangular Pattern sends the picked faces and their body, Path
+/// offers no Faces, and Edit Feature shows the picks again.
+#[test]
+fn a_rectangular_pattern_takes_picked_faces_and_edits_them() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 120, "width": 120, "height": 10, "center": [0, 0, 5], "body_name": "Plate"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [40, 0, 6], "radius": 3, "height": 4, "operation": "cut"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.start("solid.pattern.rectangular");
+    h.frames(4);
+    mirror_object_type(&mut h, "Faces");
+    let d = h.app.dialog.as_mut().unwrap();
+    assert_eq!(d.inputs[0].label, "Faces");
+    assert!(d.pattern_reference_input(0).is_none());
+    let wall = crate::dialogs::face_sel(&h.app.session, Vec3::new(43.0, 0.0, 8.0)).unwrap();
+    d.inputs[0].items = vec![wall];
+    d.inputs[1].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["body"], json!("Plate"), "{commands:?}");
+    assert_eq!(commands[0].1["faces"].as_array().map(Vec::len), Some(1), "{commands:?}");
+    assert!(commands[0].1.get("bodies").is_none(), "{commands:?}");
+    for (command, params) in commands {
+        h.app.run(&command, params).unwrap();
+    }
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.app.dialog = None;
+    h.app.edit_feature(id);
+    h.frames(4);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(d.pattern_uses_faces());
+    assert_eq!(d.inputs[0].items.len(), 1, "{:?}", d.inputs[0].items);
+    let commands = apply_commands(&h.app, d).unwrap();
+    assert_eq!(commands.last().and_then(|(_, p)| p["params"]["faces"].as_array()).map(Vec::len), Some(1), "{commands:?}");
+    for (command, params) in commands {
+        h.app.run(&command, params).unwrap();
+    }
+
+    h.app.dialog = None;
+    h.app.start("solid.pattern.rectangular");
+    h.frames(4);
+    mirror_object_type(&mut h, "Faces");
+    h.step(&json!({"click": {"handle": "dialog:Type"}})).unwrap();
+    h.step(&json!({"click": {"handle": "dialog:Type:Path"}})).unwrap();
+    h.frames(4);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].label, "Objects", "a path pattern copies no faces");
+}
+
 /// #13170: with the History in the Browser, a click on one of its feature rows goes to the open
 /// Pattern or Mirror dialog like a click in the bottom or left History.
 #[test]

@@ -1785,6 +1785,13 @@ pub enum FeatureKind {
         body_name_start: Option<u64>,
         features: Vec<FeatureId>,
         pattern: PatternKind,
+        /// Copy what these picked faces of `faces_body` close in (a pocket, hole or boss),
+        /// cutting or joining each copy into that body, instead of replaying features.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        faces: Vec<FacePick>,
+        /// The body `faces` are on; `None`: the one nearest the first pick.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        faces_body: Option<BodyName>,
         /// Copy these bodies (as new bodies) instead of replaying features.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         bodies: Vec<BodyName>,
