@@ -31,11 +31,11 @@ crate::dialog_descriptor::dialog_descriptors! {
             distance: String = "2 mm".into() => distance.to_string(),
             chain: bool = false => *chain,
         } => json!({"distance": distance});
-        Stitch("surface.stitch", "STITCH", [("Surfaces", BODIES, true)],
+        Stitch("surface.stitch", "STITCH", [("Surfaces", crate::selection::BODY_OR_FEATURE, true)],
             FeatureKind::Stitch { tolerance, .. }) {
             tolerance: String = String::new() => if tolerance.trim() == "0" { String::new() } else { tolerance.to_string() },
         } => json!({});
-        Thicken("surface.thicken", "THICKEN", [("Surfaces", BODIES, true)],
+        Thicken("surface.thicken", "THICKEN", [("Surfaces", crate::selection::BODY_OR_FEATURE, true)],
             FeatureKind::Thicken { thickness, symmetric, operation, .. }) {
             thickness: String = "2 mm".into() => thickness.to_string(),
             symmetric: bool = false => *symmetric,
@@ -206,7 +206,13 @@ crate::dialog_descriptor::dialog_descriptors! {
                 outer: bool,
                 in_place: bool,
             },
-            SplitFace,
+            /// `direction`: the stored sweep direction of the sketch's curves, one no pick stands
+            /// for (Edit Feature); `keep_direction`: it is used while no direction is picked
+            /// (unticked: the default, the sketch's normal or the faces' normal at each 3D curve).
+            SplitFace {
+                direction: Option<Vec3>,
+                keep_direction: bool,
+            },
         }
     }
 }
@@ -229,7 +235,7 @@ impl Surf {
             Surf::Ruled { .. } => "RULED SURFACE",
             Surf::Trim { .. } => "TRIM",
             Surf::Untrim { .. } => "UNTRIM",
-            Surf::SplitFace => "SPLIT FACE",
+            Surf::SplitFace { .. } => "SPLIT FACE",
             _ => self.simple_metadata().map_or("", |(_, title)| title),
         }
     }
@@ -581,10 +587,15 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
             SelInput::new("Keep of the other surface", FACES, true).places(),
         ],
         Surf::Untrim { .. } => vec![SelInput::new("Face", FACES, false), SelInput::new("Holes (edges on them)", EDGES, true)],
-        Surf::SplitFace => vec![
+        Surf::SplitFace { .. } => vec![
             SelInput::new("Faces to split", FACES, true),
-            // A sketch's curves divide the faces, as the command does (#17555).
-            SelInput::new("Splitting tool", PLANES | FACES | SKETCH_LINES, false),
+            // A sketch's curves divide the faces, as the command does (#17555), and so do 3D
+            // curves, each one picked (#22414). One pick, as before 3D curves: a plane, a face or
+            // a planar sketch's curve shows by name and moves on to the next input. Only while
+            // its picks are 3D curves of one sketch does it take several ([`sync_split_tool`]).
+            SelInput::new("Splitting tool", PLANES | FACES | SKETCH_LINES, false).tip("ui.split_face_tool_tip"),
+            // The direction the sketch's curves are swept along (optional).
+            SelInput::new("Direction", AXES | EDGES, false).tip("ui.split_face_direction_tip"),
         ],
         _ => k.simple_inputs(),
     }
@@ -620,7 +631,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         }
         "surface.trim" => Surf::Trim { extend: false, stitch: false, direction: None, face_normal: false },
         "surface.untrim" => Surf::Untrim { holes: 0, outer: false, in_place: false },
-        "solid.split_face" => Surf::SplitFace,
+        "solid.split_face" => Surf::SplitFace { direction: None, keep_direction: false },
         _ => Surf::simple_start(id)?.0,
     };
     let i = inputs(&k);
@@ -867,11 +878,235 @@ pub(crate) fn rows(
             crate::dialogs_sweep::rail_fit_row(host, "sl", rail_fit);
             loft_continuity_rows(host, "sl", continuity);
         }
-        Surf::SplitFace | Surf::RefinedWeld | Surf::Unstitch | Surf::ReverseNormal => {}
+        Surf::SplitFace { direction, keep_direction } => {
+            if let Some(tool) = inputs.get_mut(SPLIT_TOOL) {
+                tidy_split_tool(&mut tool.items);
+            }
+            // A saved direction no pick stands for (Edit Feature): used while it is ticked and no
+            // direction is picked. Shown whatever the Direction pick holds, so a pick changes only
+            // its own value and never the rows around it.
+            if let Some(d) = direction {
+                let shown = format!("{}, {}, {}", d.x, d.y, d.z);
+                render(host, [Field::value("split_face_saved_direction", "ui.split_face_saved_direction", &shown)]);
+                render(
+                    host,
+                    [Field::section(
+                        "split_face_options",
+                        "Options",
+                        true,
+                        // Its own value only: a direction picked is used instead while it is
+                        // picked and leaves the tick as it is (the tip says so).
+                        vec![
+                            Field::toggle("keep_direction", "ui.split_face_keep_direction", keep_direction)
+                                .with_help(solidcraft_ui_text::tr_by_id("ui.split_face_keep_direction_tip")),
+                        ],
+                    )],
+                );
+            }
+        }
+        Surf::RefinedWeld | Surf::Unstitch | Surf::ReverseNormal => {}
         // Its rows ask the engine for the proposal: drawn by the dense dialog, which holds the app.
         Surf::Midsurface(_) => {}
     }
     enter
+}
+
+/// Split Face's inputs: the faces, the splitting tool and the direction.
+pub(crate) const SPLIT_TOOL: usize = 1;
+const SPLIT_DIRECTION: usize = 2;
+
+/// The sketch a curve pick names: its own, or the active sketch's (`None`).
+fn pick_sketch(sel: &Sel) -> Option<Option<u64>> {
+    match sel {
+        Sel::ExternalSketchCurve { sketch, .. } => Some(Some(*sketch)),
+        Sel::SketchCurve { sketch, .. } => Some(*sketch),
+        _ => None,
+    }
+}
+
+/// Split Face's tool picks after a pick: a plane or face is the whole tool, and curves are of one
+/// sketch, so the last pick replaces a plane, a face or curves of another sketch.
+pub(crate) fn tidy_split_tool(picks: &mut Vec<Sel>) {
+    let Some(last) = picks.last().cloned() else { return };
+    match pick_sketch(&last) {
+        Some(sketch) => picks.retain(|x| pick_sketch(x) == Some(sketch)),
+        None => *picks = vec![last],
+    }
+}
+
+/// Whether a view pick into Split Face's tool is a plane, a face or a curve of a planar sketch:
+/// the whole tool, taken as the one-pick input took it before 3D curves (#22414), so clicking it
+/// again keeps it. A 3D curve is added to the picks and, clicked again, taken out.
+pub(crate) fn split_tool_pick_is_whole(s: &solidcraft_engine::Session, picked: &[Sel]) -> bool {
+    let st = crate::open_meshing::session_world(s);
+    // A curve without its sketch's id is the open sketch's.
+    let is_3d_curve =
+        |sketch: Option<u64>, id: &str| sketch.or(s.active_sketch).and_then(|k| st.sketch(k)).is_some_and(|ss| ss.sketch.wire_index(id).is_some());
+    !picked.iter().any(|x| match x {
+        Sel::ExternalSketchCurve { sketch, id } => is_3d_curve(Some(*sketch), id),
+        Sel::SketchCurve { sketch, id } => is_3d_curve(*sketch, id),
+        _ => false,
+    })
+}
+
+/// Whether Split Face's tool picks are 3D curves, so the tool takes several picks (one card each).
+/// A plane, a face or a planar sketch's curve is one pick, as the input took it before 3D curves
+/// (#22414): it shows by name and moves on to the next input.
+pub(crate) fn split_tool_takes_several(s: &solidcraft_engine::Session, picks: &[Sel]) -> bool {
+    !picks.is_empty() && !split_tool_pick_is_whole(s, picks)
+}
+
+/// A curve of the open sketch held without its sketch's id (as a selection made in the sketch
+/// holds it), named by that id as a pick in the view names it, so the curves of one sketch stay
+/// together in Split Face's tool ([`tidy_split_tool`]).
+pub(crate) fn name_open_sketch(active: Option<u64>, picks: &mut [Sel]) {
+    let Some(sketch) = active else { return };
+    for x in picks.iter_mut() {
+        if let Sel::SketchCurve { id, sketch: None } = x {
+            *x = Sel::ExternalSketchCurve { sketch, id: std::mem::take(id) };
+        }
+    }
+}
+
+/// Split Face's tool after its picks change: what one split can take ([`tidy_split_tool`]), and
+/// several picks only while those are 3D curves ([`split_tool_takes_several`]).
+pub(crate) fn sync_split_tool(s: &solidcraft_engine::Session, inputs: &mut [SelInput]) {
+    if let Some(tool) = inputs.get_mut(SPLIT_TOOL) {
+        name_open_sketch(s.active_sketch, &mut tool.items);
+        tidy_split_tool(&mut tool.items);
+        tool.multi = split_tool_takes_several(s, &tool.items);
+    }
+}
+
+/// The tool picks Split Face shows as one card each: every curve picked, unless the tool is one
+/// plane, face or curve of a planar sketch (one reference, which its pick field shows alone). A
+/// curve the edited split names but its sketch no longer holds gets a card too, so it can be
+/// taken out.
+fn split_card_picks(s: &solidcraft_engine::Session, picks: &[Sel]) -> Vec<usize> {
+    let st = crate::open_meshing::session_world(s);
+    let planar = |sketch: Option<u64>, id: &str| sketch.and_then(|k| st.sketch(k)).is_some_and(|ss| ss.sketch.curve_index(id).is_some());
+    if let [only] = picks {
+        let whole = match only {
+            Sel::ExternalSketchCurve { sketch, id } => planar(Some(*sketch), id),
+            Sel::SketchCurve { sketch, id } => planar(*sketch, id),
+            _ => true,
+        };
+        if whole {
+            return Vec::new();
+        }
+    }
+    picks.iter().enumerate().filter(|(_, x)| pick_sketch(x).is_some()).map(|(at, _)| at).collect()
+}
+
+/// Whether input `i` is Split Face's tool showing its curves as cards ([`split_curve_cards`])
+/// instead of a list under its pick field.
+pub(crate) fn split_tool_cards(s: &solidcraft_engine::Session, kind: &Kind, inputs: &[SelInput], i: usize) -> bool {
+    i == SPLIT_TOOL && matches!(kind, Kind::Surface(Surf::SplitFace { .. })) && !split_card_picks(s, items(inputs, i)).is_empty()
+}
+
+/// Split Face's curves picked as the tool, one card each under the Splitting tool field: named by
+/// its sketch and curve ("Marks · curve w1"), with a remove action that takes out that curve
+/// only. Hovering a card lights its curve in the view, as a list row does. Picking in the view
+/// still adds and removes curves; the cards follow the picks.
+pub(crate) fn split_curve_cards(app: &SolveApp, d: &mut crate::dialogs::Dialog, host: &mut impl ToolBody) {
+    struct Card {
+        at: usize,
+        key: String,
+        label: String,
+        target: String,
+        removed: bool,
+        hovered: bool,
+    }
+    let s = &app.session;
+    if !split_tool_cards(s, &d.kind, &d.inputs, SPLIT_TOOL) {
+        return;
+    }
+    let Some(inp) = d.inputs.get(SPLIT_TOOL) else { return };
+    let names = app.preferences.origin_plane_names;
+    let mut cards: Vec<Card> = split_card_picks(s, &inp.items)
+        .into_iter()
+        .filter_map(|at| {
+            let x = inp.items.get(at)?;
+            let label = crate::dialogs::selection_label(s, names, d, inp, x);
+            Some(Card {
+                at,
+                key: format!("split_curve:{x:?}"),
+                target: format!("dialog:list:{}:{label}:remove", inp.label),
+                label,
+                removed: false,
+                hovered: false,
+            })
+        })
+        .collect();
+    let tip = app.tr("ui.split_face_remove_curve").to_string();
+    let fields: Vec<Field> = cards
+        .iter_mut()
+        .map(|c| {
+            Field::reference_card(&c.key, &c.label, "split_face", false, Vec::new())
+                .with_card_hover(&mut c.hovered)
+                .with_card_delete(solidcraft_ui_intent::form::CardDelete { tooltip: &tip, target: &c.target, clicked: &mut c.removed })
+        })
+        .collect();
+    render(host, fields);
+    let hovered = cards.iter().find(|c| c.hovered).and_then(|c| d.inputs.get(SPLIT_TOOL)?.items.get(c.at).cloned());
+    if hovered.is_some() || d.list_hover.as_ref().is_some_and(|(j, _)| *j == SPLIT_TOOL) {
+        let hover = hovered.map(|x| (SPLIT_TOOL, x));
+        if d.list_hover != hover {
+            host.request_repaint();
+        }
+        d.list_hover = hover;
+    }
+    // A card's remove action takes out its own curve and nothing else.
+    if let Some(at) = cards.iter().find(|c| c.removed).map(|c| c.at)
+        && let Some(tool) = d.inputs.get_mut(SPLIT_TOOL)
+        && at < tool.items.len()
+    {
+        tool.items.remove(at);
+        tool.multi = split_tool_takes_several(s, &tool.items);
+        host.request_repaint();
+    }
+}
+
+/// Whether `a` and `b` hold the same ids, in any order.
+fn same_set(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len() && a.iter().all(|x| b.contains(x)) && b.iter().all(|x| a.contains(x))
+}
+
+/// The ids of the picks that are 3D curves of `sketch`, in pick order.
+fn split_wires(app: &SolveApp, sketch: u64, picks: &[Sel]) -> Vec<String> {
+    let st = crate::open_meshing::session_world(&app.session);
+    let Some(ss) = st.sketch(sketch) else { return Vec::new() };
+    picks
+        .iter()
+        .filter_map(|x| match x {
+            Sel::ExternalSketchCurve { id, .. } | Sel::SketchCurve { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .filter(|id| ss.sketch.wire_index(id).is_some())
+        .collect()
+}
+
+/// Whether a curve pick names neither a curve nor a 3D curve of `sketch` (one deleted since a
+/// split was saved), so the dialog refuses it rather than splitting with other curves.
+fn split_curve_gone(app: &SolveApp, sketch: u64, picks: &[Sel]) -> bool {
+    let st = crate::open_meshing::session_world(&app.session);
+    let Some(ss) = st.sketch(sketch) else { return false };
+    picks.iter().any(|x| match x {
+        Sel::ExternalSketchCurve { id, .. } | Sel::SketchCurve { id, .. } => {
+            ss.sketch.curve_index(id).is_none() && ss.sketch.wire_index(id).is_none()
+        }
+        _ => false,
+    })
+}
+
+/// The ids of every 3D curve of `sketch` when it splits with them all for want of planar curves,
+/// as `solid.split_face` does with no 3D curves named (construction geometry aside).
+fn every_split_wire(app: &SolveApp, sketch: u64) -> Vec<String> {
+    let st = crate::open_meshing::session_world(&app.session);
+    match st.sketch(sketch) {
+        Some(ss) if ss.sketch.curves.iter().all(|c| c.construction) => ss.sketch.wires.iter().map(|w| w.id.clone()).collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// One body and points on the picked faces of it (none: a whole body picked).
@@ -1416,7 +1651,8 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         }
         Surf::Stitch { tolerance } => {
             need(0, "the surfaces to stitch")?;
-            let mut p = json!({ "bodies": items(inputs, 0).body_names() });
+            let mut p = json!({});
+            crate::dialogs::put_bodies_and_features(&mut p, items(inputs, 0), "bodies", "body_features", None);
             put(&mut p, &[("tolerance", tolerance)]);
             ("surface.stitch", p)
         }
@@ -1447,7 +1683,9 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         }
         Surf::Thicken { .. } => {
             need(0, "the surfaces to thicken")?;
-            ("surface.thicken", json!({"bodies": items(inputs, 0).body_names()}))
+            let mut p = json!({});
+            crate::dialogs::put_bodies_and_features(&mut p, items(inputs, 0), "bodies", "body_features", None);
+            ("surface.thicken", p)
         }
         Surf::Extend { to_object, each_other, .. } => {
             need(0, "the edges to extend")?;
@@ -1569,34 +1807,75 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         }
         Surf::OffsetCurve(o) => crate::dialogs_offset_curve::command(app, o, inputs)?,
         Surf::Midsurface(o) => crate::dialogs_midsurface::command(o, inputs)?,
-        Surf::SplitFace => {
+        Surf::SplitFace { direction, keep_direction } => {
             if extra.contains_key(SPLIT_MISSING_TARGET) {
                 return Err(tr!(app, "ui.split_face_missing_target").to_string());
             }
             need(0, "the faces to split")?;
+            // The faces and their bodies are filled in below, after the kept values.
             let mut p = json!({});
-            let tool_items = items(inputs, 1);
+            let picks = items(inputs, SPLIT_TOOL);
             // A fixed plane Edit Feature kept stands until something else is picked.
-            let saved = extra.get("plane").filter(|_| tool_items.is_empty());
+            let saved = extra.get("plane").filter(|_| picks.is_empty());
             if saved.is_none() {
-                need(1, "the splitting tool")?;
+                need(SPLIT_TOOL, "the splitting tool")?;
             }
-            // A sketch: its curves divide the faces (#17555).
-            match tool_sketch(app, tool_items) {
+            // The direction picked, else the saved one while it is kept (Edit Feature).
+            let along = match items(inputs, SPLIT_DIRECTION).first() {
+                // `picked_axis`: a part's origin axis picked by its Browser row while its Origin
+                // folder is off is an axis too (#29270).
+                Some(x) => Some(crate::dialogs::picked_axis(app, x).ok_or_else(|| app.tr("ui.split_face_direction_pick").to_string())?.1),
+                None => direction.filter(|_| *keep_direction),
+            };
+            // A sketch: its curves divide the faces (#17555), or the 3D curves picked (#22414).
+            match tool_sketch(app, picks) {
                 Some(sketch) => {
+                    // Curves of one sketch, and nothing else.
+                    let first = picks.first().and_then(pick_sketch);
+                    if first.is_none() || picks.iter().any(|x| pick_sketch(x) != first) {
+                        return Err(app.tr("ui.split_face_one_tool").to_string());
+                    }
+                    // A curve saved in the split but since deleted: never the sketch's other curves.
+                    if split_curve_gone(app, sketch, picks) {
+                        return Err(app.tr("ui.split_face_curve_gone").to_string());
+                    }
                     p["sketch"] = json!(sketch);
-                    // A split that is edited keeps the `loops` it was made with.
-                    if !extra.contains_key("loops") {
-                        p["loops"] = json!(true);
+                    let wires = split_wires(app, sketch, picks);
+                    if wires.is_empty() {
+                        // A split that is edited keeps the `loops` it was made with.
+                        if !extra.contains_key("loops") {
+                            p["loops"] = json!(true);
+                        }
+                    } else if wires.len() != picks.len() {
+                        return Err(app.tr("ui.split_face_mixed_curves").to_string());
+                    } else {
+                        // A split saved with every 3D curve of its sketch (none named) keeps
+                        // that while the picks are those curves.
+                        let every = extra.get("wires").is_some_and(|w| w.as_array().is_some_and(Vec::is_empty));
+                        if !(every && same_set(&wires, &every_split_wire(app, sketch))) {
+                            p["wires"] = json!(wires);
+                        }
+                    }
+                    if let Some(d) = along {
+                        p["direction"] = pt(d);
                     }
                 }
-                None => match saved {
-                    Some(plane) => p["plane"] = plane.clone(),
-                    None => {
-                        let (key, t) = tool(app, tool_items.first())?;
-                        p[key] = t;
+                None => {
+                    if picks.len() > 1 {
+                        return Err(app.tr("ui.split_face_one_tool").to_string());
                     }
-                },
+                    // A plane or a face cuts along itself: a direction picked has nothing to sweep.
+                    if !items(inputs, SPLIT_DIRECTION).is_empty() {
+                        return Err(app.tr("ui.split_face_direction_needs_curves").to_string());
+                    }
+                    match saved {
+                        Some(plane) => p["plane"] = plane.clone(),
+                        None => {
+                            let (key, t) = tool(app, picks.first())?;
+                            p[key] = t;
+                        }
+                    }
+                }
             }
             ("solid.split_face", p)
         }
@@ -1613,7 +1892,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             m.entry(k.clone()).or_insert_with(|| v.clone());
         }
     }
-    if matches!(k, Surf::SplitFace) {
+    if matches!(k, Surf::SplitFace { .. }) {
         let picks = items(inputs, 0)
             .iter()
             .filter_map(|pick| match pick {
@@ -1640,6 +1919,13 @@ fn tool_sel(app: &SolveApp, plane: &PlaneRef, tool: Option<&FaceAt>) -> Option<S
         Some(t) => crate::dialogs::face_sel(&app.session, t.point.0),
         None => crate::dialogs::plane_sel(&app.session, plane),
     }
+}
+
+/// The frame body `name`'s own points are kept in, to where it is shown; `frame` (the feature's
+/// component's) when no body has that name.
+fn body_frame(s: &solidcraft_engine::Session, name: &str, frame: &Mat) -> Mat {
+    let st = s.model.state();
+    s.doc.body_frames(&st).into_iter().find(|(world, ..)| world == name).map_or(*frame, |(.., m)| m)
 }
 
 /// The dialog for editing a surface feature.
@@ -1995,26 +2281,32 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             };
             (if matches!(kind, FeatureKind::Unstitch { .. }) { Surf::Unstitch } else { Surf::ReverseNormal }, vec![sels])
         }
-        FeatureKind::Stitch { bodies, form_seam: None, .. } => {
-            (Surf::simple_restore(kind)?, vec![bodies.iter().map(|n| Sel::Body { name: n.to_string() }).collect()])
+        FeatureKind::Stitch { bodies, body_features, form_seam: None, .. } => {
+            (Surf::simple_restore(kind)?, vec![crate::dialogs::body_and_feature_sels(bodies, body_features)])
         }
-        FeatureKind::Thicken { bodies, targets, .. } => {
+        FeatureKind::Thicken { bodies, body_features, targets, target_features, .. } => {
             // An edit keeps the bodies the Thicken was told to change, as Pipe's does.
             let k = Surf::simple_restore(kind)?;
             let mut ins = inputs(&k);
             if let Some(inp) = ins.first_mut() {
-                inp.items = bodies.iter().map(|n| Sel::Body { name: n.to_string() }).collect();
+                inp.items = crate::dialogs::body_and_feature_sels(bodies, body_features);
             }
             let mut extra = Map::new();
             if !targets.is_empty() {
                 extra.insert("targets".into(), json!(targets));
             }
+            if !target_features.is_empty() {
+                extra.insert("target_features".into(), json!(target_features.iter().map(|id| id.0).collect::<Vec<_>>()));
+            }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::SurfaceExtend { edges, up_to, neighbours, .. } => {
+        FeatureKind::SurfaceExtend { body, edges, up_to, neighbours, picks_on_bodies, .. } => {
             // The dialog edits the edges, the distance or the plane, face or body they go up to, the
             // continuity, and a law extension with its angle; the rest is kept as it was.
             let mut extra = Map::new();
+            // Where a stored point on `name` is shown: kept in that body's frame (#32918), or in
+            // the feature's component frame as designs saved before it keep them.
+            let saved = |name: &str| if *picks_on_bodies { body_frame(s, name, frame) } else { *frame };
             if !*neighbours {
                 extra.insert("neighbours".into(), json!(false));
             }
@@ -2039,12 +2331,13 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 }
                 _ if to_pick.is_some() => {}
                 Some(ExtendTo::Face(t)) => {
-                    extra.insert("up_to".into(), json!({"body": t.body, "point": shown(&t.point)}));
+                    let at = solidcraft_engine::doc::apply_point(&saved(t.body.as_ref()), t.point.0);
+                    extra.insert("up_to".into(), json!({"body": t.body, "point": pt(at)}));
                 }
                 Some(ExtendTo::Plane(PlaneRef::Custom { plane })) => {
-                    // `surface.extend` takes world coordinates as a new Extend does; its
-                    // constructor moves the kept plane into the component's frame.
-                    extra.insert("up_to".into(), crate::dialogs::fixed_plane_value(frame, plane));
+                    // `surface.extend` takes world coordinates as a new Extend does, and puts the
+                    // kept plane back into the sheet's frame.
+                    extra.insert("up_to".into(), crate::dialogs::fixed_plane_value(&saved(body.as_ref()), plane));
                 }
                 Some(ExtendTo::Plane(PlaneRef::Origin { name })) => {
                     extra.insert("up_to".into(), json!(name));
@@ -2058,7 +2351,13 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             let k = Surf::simple_restore(kind)?;
             let mut ins = inputs(&k);
             if let Some(inp) = ins.first_mut() {
-                inp.items = edges.iter().filter_map(edge).collect();
+                // Each edge on the sheet, in its frame: not an edge of another body that lies at
+                // that point in its own.
+                inp.items = if *picks_on_bodies {
+                    edges.iter().filter_map(|p| crate::dialogs::edge_sel_on(s, Some(body.as_ref()), p.0)).collect()
+                } else {
+                    edges.iter().filter_map(edge).collect()
+                };
             }
             if matches!(k, Surf::Extend { to_object: true, .. }) {
                 let mut active = 0;
@@ -2133,32 +2432,65 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 vec![crate::dialogs::saved_face_sel(s, Some(face.body.as_ref()), face.point.0).into_iter().collect(), picked],
             )
         }
-        FeatureKind::SplitFace { faces, body, face_bodies, plane, tool, sketch, loops, .. } => {
-            // The splitting tool: a plane, a face, or the sketch whose curves divide the face
-            // (#17555). A sketch that is gone keeps its place in the kept values, as before.
-            let tool_pick = sketch.and_then(|sketch| sketch_tool(app, sketch.0));
+        FeatureKind::SplitFace { faces, body, face_bodies, plane, tool, sketch, loops, wires, direction, .. } => {
+            // The splitting tool: a plane, a face, the sketch whose curves divide the face
+            // (#17555), or the sketch's 3D curves that do, each picked (#22414). A sketch that is
+            // gone keeps its place in the kept values, as before.
+            let tool_picks: Vec<Sel> = match sketch {
+                Some(sk) => {
+                    let named = if wires.is_empty() {
+                        let every = every_split_wire(app, sk.0);
+                        if !every.is_empty() {
+                            // Saved with every 3D curve (none named): kept so while they stay picked.
+                            kept.insert("wires".into(), json!([]));
+                        }
+                        every
+                    } else {
+                        wires.clone()
+                    };
+                    if named.is_empty() {
+                        sketch_tool(app, sk.0).into_iter().collect()
+                    } else {
+                        named.into_iter().map(|id| Sel::ExternalSketchCurve { sketch: sk.0, id }).collect()
+                    }
+                }
+                None => Vec::new(),
+            };
             if let Some(sketch) = sketch {
                 // A split that is edited keeps the `loops` it was made with.
                 kept.insert("loops".into(), json!(*loops));
-                if tool_pick.is_none() {
+                if tool_picks.is_empty() {
                     kept.insert("sketch".into(), json!(sketch.0));
                 }
             }
-            let tool_item = tool_pick.or_else(|| match (tool, plane) {
+            // A fixed plane is kept as given (origin and normal), not swapped for a pick. A face
+            // tool of a split across bodies reopens on its own body, by its saved name if it has one.
+            let tool_items: Vec<Sel> = match (tool, plane) {
+                _ if !tool_picks.is_empty() => tool_picks,
                 (Some(tool), _) if !face_bodies.is_empty() => {
                     let body = tool.body.as_ref();
                     match face_names.get(faces.len()).filter(|name| !name.is_empty()) {
                         Some(name) => crate::dialogs::named_refill_on_body(s, body, name, tool.point.0),
                         None => crate::dialogs::saved_face_sel(s, Some(body), tool.point.0),
                     }
+                    .into_iter()
+                    .collect()
                 }
                 (None, PlaneRef::Custom { plane }) if sketch.is_none() => {
                     kept.insert("plane".into(), crate::dialogs::fixed_plane_value(frame, plane));
-                    None
+                    Vec::new()
                 }
-                _ => tool_sel(app, plane, tool.as_ref()),
-            });
-            let tool_items = tool_item.into_iter().collect();
+                _ => tool_sel(app, plane, tool.as_ref()).into_iter().collect(),
+            };
+            // The saved direction in world axes, as a picked direction is: Edit Feature maps both
+            // back into the split's component frame, so a component turned since keeps its saved
+            // direction on OK. One that points along a world origin axis is that axis picked; any
+            // other stays as saved.
+            let world = direction.map(|d| solidcraft_engine::doc::apply_vector(frame, d.0));
+            let axis = world.and_then(|d| [("X", Vec3::X), ("Y", Vec3::Y), ("Z", Vec3::Z)].into_iter().find(|(_, a)| *a == d));
+            let saved = world.filter(|_| axis.is_none());
+            let k = Surf::SplitFace { direction: saved, keep_direction: saved.is_some() };
+            let along: Vec<Sel> = axis.map(|(name, _)| Sel::Axis { name: name.into(), feature: None }).into_iter().collect();
             let face_items = if face_bodies.is_empty() {
                 let on = body.as_ref().map(|b| b.as_ref());
                 faces.iter().filter_map(|p| crate::dialogs::saved_face_sel(s, on, p.0)).collect()
@@ -2179,7 +2511,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             if !face_bodies.is_empty() && face_items.len() != faces.len() {
                 kept.insert(SPLIT_MISSING_TARGET.into(), json!(true));
             }
-            (Surf::SplitFace, vec![face_items, tool_items])
+            (k, vec![face_items, tool_items, along])
         }
         _ => return None,
     };
@@ -2196,6 +2528,10 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
         for (inp, items) in ins.iter_mut().zip(fill) {
             inp.items = items;
         }
+    }
+    if matches!(k, Surf::SplitFace { .. }) {
+        // A plane, face or planar sketch tool reopens as the one pick it was; 3D curves as several.
+        sync_split_tool(s, &mut ins);
     }
     Some((Kind::Surface(k), ins, kept))
 }

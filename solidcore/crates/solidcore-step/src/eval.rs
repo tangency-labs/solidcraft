@@ -157,13 +157,28 @@ impl Surface {
         self.normal_at(u, v, 0)
     }
 
+    /// Whether wrapping `RECTANGULAR_TRIMMED_SURFACE` sense flags reverse the surface normal
+    /// relative to its leaf basis's `(u, v)` parameterisation (`u_sense != v_sense` flips the
+    /// sign of `∂S/∂u × ∂S/∂v`).
+    fn senses_reversed(&self, depth: usize) -> Option<bool> {
+        if depth > 16 {
+            return None;
+        }
+        match self {
+            Surface::RectangularTrimmed { basis, u_sense, v_sense, .. } => Some(basis.senses_reversed(depth + 1)? ^ (*u_sense != *v_sense)),
+            Surface::Offset { basis, .. } => basis.senses_reversed(depth + 1),
+            _ => Some(false),
+        }
+    }
+
     fn normal_at(&self, u: f64, v: f64, depth: usize) -> Option<P3> {
+        let flipped = self.senses_reversed(depth)?;
         let h = 1e-6;
         let du = sub(self.point_at(u + h, v, depth)?, self.point_at(u - h, v, depth)?);
         let dv = sub(self.point_at(u, v + h, depth)?, self.point_at(u, v - h, depth)?);
         let n = cross(du, dv);
         let m = norm(n);
-        (m > 1e-30 && m.is_finite()).then(|| scale(n, 1.0 / m))
+        (m > 1e-30 && m.is_finite()).then(|| scale(n, if flipped { -1.0 / m } else { 1.0 / m }))
     }
 
     fn point_at(&self, u: f64, v: f64, depth: usize) -> Option<P3> {
