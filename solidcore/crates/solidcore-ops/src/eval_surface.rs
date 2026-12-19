@@ -8,7 +8,9 @@ use solidcore_record::{
 };
 
 pub use solidcore::eval::normal_section::SectionJet;
-pub use solidcore::eval::{Domain, EvalError, Starts, MAX_PARTIAL_ORDER};
+pub use solidcore::eval::{
+    Domain, EvalError, MatchSide, MatchSideError, Starts, MAX_PARTIAL_ORDER,
+};
 pub use solidcore_convert::Table as Partials;
 
 use solidcore_convert::{record_table, record_triple, record_vec3, vec3};
@@ -221,6 +223,17 @@ impl ExactSurface {
     pub fn pole_within(&self, uv: [f64; 2], reach: f64) -> Result<[bool; 2], EvalError> {
         self.0.pole_within(uv, reach)
     }
+
+    /// Which parameter-rectangle side of this surface should move to meet `target_poly` in a
+    /// surface match ([`SurfaceEval::match_side`], #34799).
+    pub fn match_side(
+        &self,
+        ranges: [(f64, f64); 2],
+        target_poly: &[Vec3],
+    ) -> Result<MatchSide, MatchSideError> {
+        let poly: Vec<_> = target_poly.iter().copied().map(vec3).collect();
+        self.0.match_side(ranges, &poly)
+    }
 }
 
 /// The two principal curvatures `[k1, k2]` (1/mm, `k1 >= k2`) at the point of `d`
@@ -265,4 +278,75 @@ pub fn extent(
         .map(|l| l.iter().map(|(c, i, f)| (c, *i, *f)).collect())
         .collect();
     solidcore::eval::form::extent(&label, &borrowed, reach)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn match_side_prefers_aligned_side_and_refuses_ambiguous_or_perpendicular() {
+        let plane = Surface::Plane {
+            origin: [0.0, 0.0, 0.0],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+        };
+        let surf = ExactSurface::new(&plane).unwrap();
+        let ranges = [(0.0, 20.0), (0.0, 20.0)];
+
+        // Y-parallel target at x = 12 picks U1 (x = 20), not perpendicular V0 (y = 0).
+        let line_at = |x: f64| [Vec3::new(x, -5.0, 3.0), Vec3::new(x, 25.0, 3.0)];
+        assert_eq!(surf.match_side(ranges, &line_at(14.0)), Ok(MatchSide::U1));
+        assert_eq!(surf.match_side(ranges, &line_at(12.0)), Ok(MatchSide::U1));
+        assert_eq!(surf.match_side(ranges, &line_at(8.0)), Ok(MatchSide::U0));
+        assert_eq!(surf.match_side(ranges, &line_at(6.0)), Ok(MatchSide::U0));
+
+        // Exact midpoint x = 10 is ambiguous between U0 and U1.
+        assert_eq!(
+            surf.match_side(ranges, &line_at(10.0)),
+            Err(MatchSideError::Ambiguous)
+        );
+
+        // Purely vertical Z target is perpendicular to every side of the XY plane.
+        let vertical = [Vec3::new(12.0, 10.0, 0.0), Vec3::new(12.0, 10.0, 10.0)];
+        assert_eq!(
+            surf.match_side(ranges, &vertical),
+            Err(MatchSideError::NoAlignedSide)
+        );
+
+        // Zero-length target is rejected cleanly.
+        assert_eq!(
+            surf.match_side(
+                ranges,
+                &[Vec3::new(1.0, 2.0, 3.0), Vec3::new(1.0, 2.0, 3.0)]
+            ),
+            Err(MatchSideError::DegenerateTarget)
+        );
+
+        // A slender 20 x 3000 face with a target coincident with x = 20 picks U1 cleanly:
+        // boundary length along the target must not inflate the transverse ambiguity scale.
+        assert_eq!(
+            surf.match_side(
+                [(0.0, 20.0), (0.0, 3000.0)],
+                &[Vec3::new(20.0, 0.0, 0.0), Vec3::new(20.0, 3000.0, 0.0)]
+            ),
+            Ok(MatchSide::U1)
+        );
+
+        // Scaled parameterisation with small derivative magnitude (|dv| = 1e-10) on a
+        // physically 20 x 20 face still normalises its tangent and picks U1.
+        let scaled_plane = Surface::Plane {
+            origin: [0.0, 0.0, 0.0],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1e-10, 0.0],
+        };
+        let scaled_surf = ExactSurface::new(&scaled_plane).unwrap();
+        assert_eq!(
+            scaled_surf.match_side(
+                [(0.0, 20.0), (0.0, 2e11)],
+                &[Vec3::new(20.0, 0.0, 0.0), Vec3::new(20.0, 20.0, 0.0)]
+            ),
+            Ok(MatchSide::U1)
+        );
+    }
 }

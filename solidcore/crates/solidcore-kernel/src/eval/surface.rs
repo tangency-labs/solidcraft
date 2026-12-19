@@ -878,3 +878,160 @@ pub fn face_flux_resolved(
     }
     total.is_finite().then_some(total)
 }
+
+/// Which parameter-rectangle side of a face a surface match moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatchSide {
+    /// The `u = u0` side (runs along `v`).
+    U0,
+    /// The `u = u1` side (runs along `v`).
+    U1,
+    /// The `v = v0` side (runs along `u`).
+    V0,
+    /// The `v = v1` side (runs along `u`).
+    V1,
+}
+
+/// Why [`SurfaceEval::match_side`] could not unambiguously pick a side to move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatchSideError {
+    /// The target polyline has no positive-length segments.
+    DegenerateTarget,
+    /// No non-degenerate side of the face runs along the target chain.
+    NoAlignedSide,
+    /// Two aligned sides sit equally close to the target chain.
+    Ambiguous,
+    /// The surface could not be evaluated along one of its boundaries.
+    Eval,
+}
+
+impl SurfaceEval {
+    /// Which parameter-rectangle side of this surface should move to meet `target_poly` in a
+    /// surface match (#34799).
+    ///
+    /// Samples each non-degenerate side with its exact surface derivative tangent, disqualifies
+    /// sides whose mean tangent alignment with the nearest target segments is below `0.5`
+    /// (`> 60°` off the target, which would twist the rebuilt surface against the kept opposite
+    /// side), ranks aligned sides by `mean_distance / mean_alignment`, and refuses when the best
+    /// and runner-up aligned sides sit within `1%` of the runner-up's score of each other.
+    pub fn match_side(
+        &self,
+        ranges: [(f64, f64); 2],
+        target_poly: &[Vec3],
+    ) -> Result<MatchSide, MatchSideError> {
+        const SAMPLES: u32 = 17;
+        const MIN_ALIGNMENT: f64 = 0.5;
+        const AMBIGUITY_REL: f64 = 1e-2;
+        const DEGENERATE_LEN: f64 = 1e-9;
+
+        let mut segs: Vec<(Vec3, Vec3, f64, Vec3)> = Vec::new();
+        for (&a, &b) in target_poly.iter().zip(target_poly.iter().skip(1)) {
+            let ab = b - a;
+            let len_sq = ab.dot(ab);
+            if !(len_sq.is_finite() && len_sq > DEGENERATE_LEN * DEGENERATE_LEN) {
+                continue;
+            }
+            let len = det::sqrt(len_sq);
+            let unit = ab * (1.0 / len);
+            segs.push((a, ab, len_sq, unit));
+        }
+        if segs.is_empty() {
+            return Err(MatchSideError::DegenerateTarget);
+        }
+
+        let [(u0, u1), (v0, v1)] = ranges;
+        let sides = [
+            (MatchSide::U0, true, u0, (v0, v1)),
+            (MatchSide::U1, true, u1, (v0, v1)),
+            (MatchSide::V0, false, v0, (u0, u1)),
+            (MatchSide::V1, false, v1, (u0, u1)),
+        ];
+
+        let mut candidates: Vec<(f64, MatchSide)> = Vec::new();
+
+        for (side, is_u, fixed, (a0, a1)) in sides {
+            let mut total_dist = 0.0_f64;
+            let mut total_align = 0.0_f64;
+            let mut align_samples = 0_u32;
+            let mut side_len = 0.0_f64;
+            let mut prev: Option<Vec3> = None;
+
+            for k in 0..SAMPLES {
+                let frac = f64::from(k) / f64::from(SAMPLES - 1);
+                let along = a0 + (a1 - a0) * frac;
+                let (u, v) = if is_u { (fixed, along) } else { (along, fixed) };
+                let Some((p, du, dv)) = self.derivs(u, v) else {
+                    return Err(MatchSideError::Eval);
+                };
+                if let Some(q) = prev {
+                    let dp = p - q;
+                    let d2 = dp.dot(dp);
+                    if d2.is_finite() && d2 > 0.0 {
+                        side_len += det::sqrt(d2);
+                    }
+                }
+                prev = Some(p);
+
+                let mut best_d2 = f64::INFINITY;
+                let mut best_unit = Vec3::ZERO;
+                for &(sa, ab, len_sq, unit) in &segs {
+                    let ap = p - sa;
+                    let t = (ap.dot(ab) / len_sq).clamp(0.0, 1.0);
+                    let diff = ap - ab * t;
+                    let d2 = diff.dot(diff);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_unit = unit;
+                    }
+                }
+                if !best_d2.is_finite() {
+                    return Err(MatchSideError::Eval);
+                }
+                total_dist += det::sqrt(best_d2);
+
+                let tang = if is_u { dv } else { du };
+                let t_max = tang.x.abs().max(tang.y.abs()).max(tang.z.abs());
+                if t_max.is_finite() && t_max > 0.0 {
+                    let scaled = tang * (1.0 / t_max);
+                    let t2 = scaled.dot(scaled);
+                    if t2.is_finite() && t2 > 0.0 {
+                        let inv_t = 1.0 / det::sqrt(t2);
+                        let cos_a = (scaled.dot(best_unit) * inv_t).abs();
+                        if cos_a.is_finite() {
+                            total_align += cos_a;
+                            align_samples += 1;
+                        }
+                    }
+                }
+            }
+
+            if !(side_len.is_finite() && side_len > DEGENERATE_LEN) || align_samples == 0 {
+                continue;
+            }
+            let mean_align = total_align / f64::from(align_samples);
+            if mean_align < MIN_ALIGNMENT {
+                continue;
+            }
+            let mean_dist = total_dist / f64::from(SAMPLES);
+            let score = mean_dist / mean_align;
+            if score.is_finite() {
+                candidates.push((score, side));
+            }
+        }
+
+        if candidates.is_empty() {
+            return Err(MatchSideError::NoAlignedSide);
+        }
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let Some(&(best_score, best_side)) = candidates.first() else {
+            return Err(MatchSideError::NoAlignedSide);
+        };
+        if let Some(&(second_score, _)) = candidates.get(1) {
+            let scale = second_score.max(DEGENERATE_LEN);
+            if second_score - best_score <= AMBIGUITY_REL * scale {
+                return Err(MatchSideError::Ambiguous);
+            }
+        }
+        Ok(best_side)
+    }
+}
