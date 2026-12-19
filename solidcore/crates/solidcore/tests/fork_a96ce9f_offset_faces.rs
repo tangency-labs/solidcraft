@@ -199,7 +199,7 @@ fn the_top_front_round_follows_the_top() {
             ex.refusal(),
             ex.reason()
         );
-        assert_eq!(ex.followed_blends(), 1);
+        assert_eq!(ex.followed_blends(), 0, "up {up}: the stretch: the rounds move with the face as one piece, none taken off (#33987)");
         let want = 2400.0 * (20.0 + up) - 60.0 * corner();
         let v = volume(&k, &mut b);
         assert!(near(v, want, 1e-9), "up {up}: volume {v}, expected {want}");
@@ -250,7 +250,7 @@ fn box_face_beside_round(
     let mut ex = OffsetFacesExecutive::new();
     let r = ex.offset_faces(&mut k, &mut b, &[face], 2.0);
     assert!(r.is_ok(), "{r:?}: {:?} {}", ex.refusal(), ex.reason());
-    assert_eq!(ex.followed_blends(), 1);
+    assert_eq!(ex.followed_blends(), 0, "the stretch: the rounds move with the face as one piece, none taken off (#33987)");
     assert!(brep_is_manifold_solid(&b).unwrap());
     (volume(&k, &mut b), b.face_list().len())
 }
@@ -490,7 +490,7 @@ fn a_rim_round_a_notch_cuts_follows_the_top() {
     let mut ex = OffsetFacesExecutive::new();
     let r = ex.offset_faces(&mut k, &mut b, &[top], 2.0);
     assert!(r.is_ok(), "{r:?}: {:?} {}", ex.refusal(), ex.reason());
-    assert_eq!(ex.followed_blends(), 2);
+    assert_eq!(ex.followed_blends(), 0, "the stretch: the rounds move with the face as one piece, none taken off (#33987)");
     assert!(brep_is_manifold_solid(&b).unwrap());
     // the notch's footprint in the disc: x in [-2, 2], 16 <= y <= sqrt(400 - x^2)
     let footprint = 2.0 * 396f64.sqrt() + 400.0 * det::asin(0.1) - 64.0;
@@ -515,7 +515,7 @@ fn a_rim_round_a_hole_cuts_follows_the_top() {
     let mut ex = OffsetFacesExecutive::new();
     let r = ex.offset_faces(&mut k, &mut b, &[top], 2.0);
     assert!(r.is_ok(), "{r:?}: {:?} {}", ex.refusal(), ex.reason());
-    assert_eq!(ex.followed_blends(), 1);
+    assert_eq!(ex.followed_blends(), 0, "the stretch: the rounds move with the face as one piece, none taken off (#33987)");
     assert!(brep_is_manifold_solid(&b).unwrap());
     // the hole's angular width at rho: rho^2 + 17^2 - 34 rho cos(phi) <= 4
     let gap = round_gap(20.0, 2.0, 18.0, 19.0, |rho| {
@@ -580,7 +580,7 @@ fn a_small_hole_into_the_rim_round_off_its_seam_follows_the_top_up() {
             ex.refusal(),
             ex.reason()
         );
-        assert_eq!(ex.followed_blends(), 1, "at {at}");
+        assert_eq!(ex.followed_blends(), 0, "at {at}: the stretch: the rounds move with the face as one piece, none taken off (#33987)");
         assert!(brep_is_manifold_solid(&b).unwrap(), "at {at}");
         let got = volume(&k, &mut b);
         assert!(near(got, want, 1e-9), "at {at}: volume {got}, want {want}");
