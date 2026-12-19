@@ -2964,6 +2964,16 @@ fn silhouette_is_an_agent_command_not_a_toolbar_button() {
 }
 
 #[test]
+fn silhouette_stops_when_cancelled() {
+    let mut s = Session::default();
+    silhouette_box(&mut s, "Box", 0.0, 20.0, 30.0);
+    let stop = solidcraft_kernel::Stop::new();
+    stop.stop();
+    let err = stop.within(|| s.execute("inspect.silhouette", &json!({"rows": 60}))).unwrap_err();
+    assert!(matches!(err, crate::EngineError::Cancelled(_)), "{err:?}");
+}
+
+#[test]
 fn sample_edges_chain_and_faces() {
     let mut s = Session::default();
     s.run_script(&crate::sample::script()).unwrap();
@@ -15490,6 +15500,50 @@ fn setting_a_value_it_already_has_adds_no_undo_step_and_keeps_redo() {
         assert_eq!((s.undo.len(), s.redo.len()), (undo, redo), "{command}");
         assert!(std::sync::Arc::ptr_eq(&s.doc, &doc), "{command}");
     }
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.doc.params.iter().any(|p| p.name == "later"));
+}
+
+/// The settings and table commands too: given what is already set, they add no undo step.
+#[test]
+fn repeating_a_setting_command_with_the_same_values_adds_no_undo_step() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "body_name": "Tab"}));
+    let tab = s.doc.features.last().unwrap().name.clone();
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "config.configure", json!({"params": ["w"]}));
+    let rule = json!({"id": "span", "name": "Width range", "condition": {"type": "always"},
+        "effect": {"type": "parameter_range", "parameter": "w", "minimum": "5 mm", "maximum": "100 mm"}});
+    let settings = [
+        ("timeline.suppress", json!({"feature": tab, "suppressed": true})),
+        ("timeline.roll_to", json!({"position": "end"})),
+        ("config.row", json!({"name": "Wide", "values": {"param:w": "20 mm"}})),
+        ("config.rule", json!({"rules": [rule]})),
+        ("config.activate", json!({"row": "Wide"})),
+        ("sheet.manage_rules", json!({"name": "Test", "thickness": "2 mm", "bend_radius": "2 mm", "k_factor": "0.44", "active": true})),
+        ("parameters.import", json!({"text": "name,unit,expression,value,comment,favorite\nlen,mm,3,3,,false\n"})),
+        ("body.print_face", json!({"body": "Block", "point": [5, 5, 10]})),
+        ("contact.enable_sets", json!({"enabled": false})),
+        ("component.rename", json!({"component": "Part", "name": "Part"})),
+    ];
+    // Once to give each its value; the second time changes nothing.
+    for (command, params) in &settings {
+        run(&mut s, command, params.clone());
+    }
+    run(&mut s, "parameters.add", json!({"name": "later", "expression": "1 mm"}));
+    run(&mut s, "edit.undo", json!({}));
+    let (undo, redo, doc) = (s.undo.len(), s.redo.len(), s.doc.clone());
+    let mut steps = Vec::new();
+    for (command, params) in settings {
+        run(&mut s, command, params);
+        if (s.undo.len(), s.redo.len()) != (undo, redo) || !std::sync::Arc::ptr_eq(&s.doc, &doc) {
+            steps.push(command);
+        }
+    }
+    assert!(steps.is_empty(), "these made an undo step with nothing to change: {steps:?}");
     run(&mut s, "edit.redo", json!({}));
     assert!(s.doc.params.iter().any(|p| p.name == "later"));
 }
