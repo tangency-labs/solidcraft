@@ -147,7 +147,9 @@ itself be a blend, at most `BLEND_MAX_DEPTH` (3) deep.
 S is evaluated by solving one station per point (Newton from the seeds; the stop is
 `station::STATION_STEP` = 1e-12 relative in each foot parameter) and the section in closed form
 along it; derivatives come order by order from the implicit function theorem
-(`ProceduralBlend::evaluate_definition`). B is built span by span: along s, the cubic Hermite
+(`ProceduralBlend::evaluate_definition`). For a ball of one radius with no law between two supports
+that are not blends and share one height profile over a plane, the station closes on the profiles' parameters instead of the heights, which keeps it regular where the
+rails meet ([generic-blend.md](generic-blend.md) §2.3). B is built span by span: along s, the cubic Hermite
 interpolant of the section's rows at two stations; across, the section's exact rational form.
 Stations stand at the rails' and leader's knots and wherever a foot crosses a support's knot line
 (`blend/fillet_section/section.rs`). Knots are inserted until each span's bound is at most a tenth

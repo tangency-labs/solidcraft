@@ -606,6 +606,9 @@ pub struct CadmpegOptions {
     /// OpenUSD: each body as its mesh alone, without its exact shape (B-rep), for a file a
     /// viewer or a game engine shows rather than a CAD program edits.
     pub meshes_only: bool,
+    /// STEP: omit the trailing `:1`, `:2`, ... occurrence index suffix on exported assembly
+    /// occurrence names (#31153).
+    pub omit_instance_suffix: bool,
 }
 
 pub use solidcraft_cadmpeg::{DecalPlan, OpticsPlan, SurfaceMap, SurfacePlan};

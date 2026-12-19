@@ -177,6 +177,7 @@ use super::definition_box::{definition_partials_over_box, GnDefFace, GnDefs};
 use super::form::{binom, gn_form_normalized, GnSectionFormT};
 use super::interval::{cmax, cmin, round_down, round_up, Ivl};
 use super::series::{GnScalar, Ser, Trunc, VSer, MAX_E, MAX_S, TAYLOR, VZ};
+use super::shared_profile::{SharedProfile, StationRule};
 use super::station::{
     gn_evaluate_point_ref, gn_evaluate_vn, gn_jacobian_ref, gn_solve_station_with, gn_top_jets,
     knot, smax, solve4, span, GnIncremental, GnStation, GnSystem, Nurbs, Partials, StationOptions,
@@ -419,6 +420,7 @@ pub fn leader_series_piecewise(
 /// `sm_GnLaw` (0d43b4c): a ball whose radius varies, its law r(s) over the leader's
 /// parameter (the x of a B-spline curve), with the curve's NURBS data.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum GnLaw<'a> {
     /// A radius prescribed along the leader's parameter.
     Curve {
@@ -427,8 +429,12 @@ pub enum GnLaw<'a> {
         /// The curve's NURBS data.
         n: NurbsCurve,
     },
-    /// Equal setbacks measured at the wedge of the two current feet.
-    EqualSetback(f64),
+    /// The setbacks along faces 0 and 1 (equal, or two that differ: T-7073) measured at the
+    /// wedge of the two current feet.
+    EqualSetback([f64; 2]),
+    /// A constant ball on supports of one height profile: the stations close on the
+    /// profiles' parameters ([`super::shared_profile`]).
+    SharedProfile(SharedProfile),
 }
 
 impl<'a> GnLaw<'a> {
@@ -444,12 +450,13 @@ impl<'a> GnLaw<'a> {
         })
     }
 
-    /// The size of a chamfer measured at the current wedge.
+    /// How the stations close, where not by the offsets' lengths (a law's are lengths too).
     #[must_use]
-    pub const fn equal_setback(&self) -> Option<f64> {
+    pub const fn rule(&self) -> Option<StationRule> {
         match *self {
             Self::Curve { .. } => None,
-            Self::EqualSetback(distance) => Some(distance),
+            Self::EqualSetback(setbacks) => Some(StationRule::EqualSetback(setbacks)),
+            Self::SharedProfile(shared) => Some(StationRule::SharedProfile(shared)),
         }
     }
 }
@@ -527,7 +534,7 @@ pub fn law_series_over(law: &GnLaw<'_>, s: Ivl, order: usize) -> Result<Ser<Ivl>
     let GnLaw::Curve { n: law, .. } = law else {
         return Err(SolidError::invalid_input(
             OP,
-            "equal setbacks use the local support normals",
+            "only a radius prescribed along the leader is a series in it",
         ));
     };
     let mut r = Ser::constant(IZ);
@@ -600,7 +607,7 @@ fn system<'a>(
     r: [f64; 2],
     side: [f64; 2],
     law: Option<&'a Ser<Ivl>>,
-    equal_setback: Option<f64>,
+    rule: Option<StationRule>,
 ) -> GnSystem<'a, Ivl> {
     let [p0, p1] = p;
     GnSystem {
@@ -611,7 +618,7 @@ fn system<'a>(
         side,
         hold: false,
         law,
-        equal_setback,
+        rule,
     }
 }
 
@@ -1151,6 +1158,7 @@ pub(crate) fn gn_enclose_on_held_pieces(
     side: [f64; 2],
     n: usize,
     order_s: usize,
+    law: Option<&GnLaw<'_>>,
     ends: [EndContinuation; 2],
     held: [[f64; 2]; 2],
 ) -> Result<Option<(Enclosure, [bool; 2])>> {
@@ -1171,7 +1179,7 @@ pub(crate) fn gn_enclose_on_held_pieces(
     let [l0, l1] = low;
     let cells = [cell(n0, l0, u0, v0), cell(n1, l1, u1, v1)];
     match enclose_over_cells(
-        k, faces_n, leader_n, at, r, side, n, order_s, None, None, ends, cells, None, false,
+        k, faces_n, leader_n, at, r, side, n, order_s, law, None, ends, cells, None, false,
     )? {
         Inner::Proved(e) => {
             let (enc, b) = *e;
@@ -1671,7 +1679,7 @@ fn enclose_over_cells(
     let s = at.s;
     let tr = Trunc::new(order_s, n)?;
     // a ball whose radius varies: its law over the span (0d43b4c)
-    let equal_setback = law.and_then(GnLaw::equal_setback);
+    let rule = law.and_then(GnLaw::rule);
     let law_r = match law {
         Some(law @ GnLaw::Curve { .. }) => {
             Some(gn_try!(law_series_over(law, s, order_s), Inner::Unproved))
@@ -1794,7 +1802,16 @@ fn enclose_over_cells(
         let pc = gn_try!(partials_over(xm, xm, 2), Inner::Unproved);
         let [pc0, pc1] = &pc;
         gn_try!(
-            gn_evaluate_point_ref([pc0, pc1], &leader, &tangent, r, side, law_r, equal_setback),
+            gn_evaluate_point_ref(
+                [pc0, pc1],
+                &xm.map(Ivl::from),
+                &leader,
+                &tangent,
+                r,
+                side,
+                law_r,
+                rule
+            ),
             Inner::Unproved
         )
     };
@@ -1808,7 +1825,7 @@ fn enclose_over_cells(
         );
         let [pb0, pb1] = &pb;
         let jac = gn_try!(
-            gn_jacobian_ref([pb0, pb1], &leader, &tangent, r, side, law_r, equal_setback),
+            gn_jacobian_ref([pb0, pb1], &bx_, &leader, &tangent, r, side, law_r, rule),
             Inner::Unproved
         );
         let jm = jac.map(|row| row.map(Ivl::mid));
@@ -1896,16 +1913,23 @@ fn enclose_over_cells(
             break;
         };
         let [pc0, pc1] = &pc;
-        let Ok(sgc) =
-            gn_evaluate_point_ref([pc0, pc1], &leader, &tangent, r, side, law_r, equal_setback)
-        else {
+        let Ok(sgc) = gn_evaluate_point_ref(
+            [pc0, pc1],
+            &xc.map(Ivl::from),
+            &leader,
+            &tangent,
+            r,
+            side,
+            law_r,
+            rule,
+        ) else {
             break;
         };
         let Ok(pb) = partials_over(bx_.map(|x| x.lo), bx_.map(|x| x.hi), 2) else {
             break;
         };
         let [pb0, pb1] = &pb;
-        let Ok(jac) = gn_jacobian_ref([pb0, pb1], &leader, &tangent, r, side, law_r, equal_setback)
+        let Ok(jac) = gn_jacobian_ref([pb0, pb1], &bx_, &leader, &tangent, r, side, law_r, rule)
         else {
             break;
         };
@@ -1952,7 +1976,7 @@ fn enclose_over_cells(
         partials_over(bx_.map(|x| x.lo), bx_.map(|x| x.hi), lk),
         Inner::Unproved
     );
-    let sysk = system(&pk, &leader, &tangent, r, side, law_r, equal_setback);
+    let sysk = system(&pk, &leader, &tangent, r, side, law_r, rule);
     let mut sx = bx_.map(Ser::constant);
     // the highest power of eps solved for (the section's jets of order n are the face
     // curve's)
@@ -2291,7 +2315,7 @@ fn piece_middle(
             tol,
             StationOptions {
                 law: mid_r.as_ref(),
-                equal_setback: law.and_then(GnLaw::equal_setback),
+                rule: law.and_then(GnLaw::rule),
                 ..StationOptions::default()
             }
         )
@@ -4804,7 +4828,7 @@ pub fn gn_certify_span_reusing(
                 tol,
                 StationOptions {
                     law: end_r.as_ref(),
-                    equal_setback: law.and_then(GnLaw::equal_setback),
+                    rule: law.and_then(GnLaw::rule),
                     ..StationOptions::default()
                 },
             )
@@ -7742,6 +7766,7 @@ mod tests {
                 side,
                 0,
                 2,
+                None,
                 ends,
                 [[x(0.5), r], [u, 0.0]],
             )
@@ -7779,6 +7804,7 @@ mod tests {
             side,
             0,
             2,
+            None,
             ends,
             [[x(0.1), r], [x(0.1), 0.0]],
         );
@@ -7867,6 +7893,7 @@ mod tests {
             [-1.0, 1.0],
             0,
             2,
+            None,
             [EndContinuation::default(); 2],
             [[x(0.5), r], [x(0.5), 0.0]],
         )
