@@ -1,0 +1,16 @@
+[
+  {"note": "Parents and Children (#26058): opened from the History's menu on a fillet, the graph shows the plate as its parent; Ctrl-click selects two nodes in the design; a node's menu re-centres the graph on it."},
+  {"call": "engine.execute", "params": {"command": "solid.box", "params": {"length": 40, "width": 30, "height": 10, "name": "Plate", "body_name": "Plate"}}},
+  {"call": "engine.execute", "params": {"command": "solid.fillet", "params": {"edges": [[20, 0, 10]], "radius": 2, "name": "Round"}}},
+  {"call": "engine.execute", "params": {"command": "solid.hole", "params": {"position": [10, 15, 10], "diameter": 4, "name": "Bore"}}},
+  {"call": "ui.menu", "params": {"x": 300, "y": 300, "target": {"type": "timeline", "feature": 2}}},
+  {"call": "ui.menuPick", "params": {"item": "Parents and Children…"}},
+  {"shot": "centred_on_the_fillet"},
+  {"click": {"handle": "relations:node:2"}},
+  {"click": {"handle": "relations:node:1"}, "ctrl": true},
+  {"expect": {"selection": 2}},
+  {"call": "ui.menu", "params": {"x": 300, "y": 300, "target": {"type": "relations_node", "id": 1}}},
+  {"call": "ui.menuPick", "params": {"item": "Show Parents and Children"}},
+  {"shot": "centred_on_the_plate"},
+  {"expect": {"selection": 2}}
+]

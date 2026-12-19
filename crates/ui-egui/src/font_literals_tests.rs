@@ -8,6 +8,7 @@ use syn::{Expr, Item, Lit};
 /// These `.size()` calls size spinner geometry, not text. No text sizes are exempt.
 const ALLOWED_LITERALS: &[(&str, usize, &str)] = &[
     ("dialogs.rs", 2, "preview spinners: graphic diameter, not typography"),
+    ("relations_view.rs", 1, "the graph's zoom range for node text (0.5 to 1.6 times the body token): a zoom, not a size"),
     ("ui_kit/file_preview.rs", 1, "the 4:3 units a preview picture is laid out in, scaled to its slot: not a form metric"),
     ("ui_kit/intent/roles/notices.rs", 1, "the returned-views strip sits 64 points above the viewport's bottom edge, where view_windows placed it"),
     ("ui_kit/settings_search.rs", 2, "hidden off-screen areas that measure search matches: never drawn"),
