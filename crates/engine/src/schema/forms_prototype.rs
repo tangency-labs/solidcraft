@@ -270,6 +270,17 @@ pub struct MakeSymmetric {
 pub struct Empty {}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct Detach {
+    /// Keep the rim on the face the Form Surface came from (a G0 Match), so Join and Cut close
+    /// against the solid. `false` frees the rim.
+    #[serde(default = "keep_rim_default")]
+    pub keep_rim: bool,
+}
+fn keep_rim_default() -> bool {
+    true
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Commit {
     pub name: Option<String>,
     pub operation: Option<String>,

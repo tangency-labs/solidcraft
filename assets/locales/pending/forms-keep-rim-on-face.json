@@ -1,0 +1,30 @@
+{
+  "en": {
+    "forms.prototype.keep_rim": "Keep the rim on the face",
+    "forms.prototype.keep_rim_help": "The Form's edge stays on the face it came from, so Join and Cut close against the solid. Turn off to let the rim move freely."
+  },
+  "ar": {
+    "forms.prototype.keep_rim": "إبقاء الحافة على الوجه",
+    "forms.prototype.keep_rim_help": "تبقى حافة الشكل على الوجه الذي جاء منه، فيُغلق الدمج والقطع على المجسم. أوقفه لتتحرك الحافة بحرية."
+  },
+  "he": {
+    "forms.prototype.keep_rim": "השארת השפה על הפאה",
+    "forms.prototype.keep_rim_help": "שפת הצורה נשארת על הפאה שממנה נוצרה, כך שאיחוד וחיתוך נסגרים על הגוף. כבה כדי שהשפה תזוז בחופשיות."
+  },
+  "ja": {
+    "forms.prototype.keep_rim": "縁を面上に保つ",
+    "forms.prototype.keep_rim_help": "フォームの縁は元の面上にとどまるため、結合とカットはソリッドに対して閉じます。オフにすると縁を自由に動かせます。"
+  },
+  "vi": {
+    "forms.prototype.keep_rim": "Giữ mép trên mặt",
+    "forms.prototype.keep_rim_help": "Mép của Form nằm trên mặt mà nó được tạo từ đó, nên Nối và Cắt khép kín với khối đặc. Tắt để mép di chuyển tự do."
+  },
+  "zh": {
+    "forms.prototype.keep_rim": "将边缘保持在面上",
+    "forms.prototype.keep_rim_help": "造型的边缘保持在其来源面上，因此合并和切除会与实体闭合。关闭后边缘可自由移动。"
+  },
+  "de": {
+    "forms.prototype.keep_rim": "Rand auf der Fläche halten",
+    "forms.prototype.keep_rim_help": "Der Rand der Form bleibt auf der Fläche, aus der sie entstand, sodass Vereinigen und Ausschneiden mit dem Körper schließen. Ausschalten, um den Rand frei zu bewegen."
+  }
+}

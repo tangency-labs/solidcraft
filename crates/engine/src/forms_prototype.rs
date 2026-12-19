@@ -481,6 +481,15 @@ impl Form {
     pub fn apply_matching(&mut self, definition: crate::doc::forms::Definition, report: solidcraft_feature_forms::matching::Report) -> Result<()> {
         self.install_matching(definition, report, true)
     }
+    /// Match within the edit just checkpointed (Make Independent Form keeping its rim), so one
+    /// Undo takes back both.
+    pub(crate) fn apply_matching_in_gesture(
+        &mut self,
+        definition: crate::doc::forms::Definition,
+        report: solidcraft_feature_forms::matching::Report,
+    ) -> Result<()> {
+        self.install_matching(definition, report, false)
+    }
     /// Incorporate a qualified release solve into the existing edit gesture.
     /// The caller verifies that the input snapshot is still current.
     pub fn refresh_match_preview(

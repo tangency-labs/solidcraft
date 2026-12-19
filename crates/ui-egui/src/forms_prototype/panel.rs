@@ -457,9 +457,14 @@ fn surface_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     let detach = ui_kit::button(ui, tr!(app, "forms.prototype.detach_surface"), ui_kit::Button::Normal);
     crate::scenario::publish_handle("forms_detach_surface", detach.rect.center());
+    let mut keep_rim = !app.forms_prototype.free_rim;
+    let keep =
+        ui_kit::checkbox(ui, tr!(app, "forms.prototype.keep_rim"), &mut keep_rim).backing_on_hover_text(tr!(app, "forms.prototype.keep_rim_help"));
+    crate::scenario::publish_handle("forms_keep_rim", keep.rect.center());
+    app.forms_prototype.free_rim = !keep_rim;
     ui.add(egui::Label::new(tr!(app, "forms.prototype.detach_surface_help")).wrap());
     if detach.clicked() {
-        run(app, "form.prototype.detach_surface", json!({}));
+        run(app, "form.prototype.detach_surface", json!({"keep_rim":keep_rim}));
     }
 }
 fn display(app: &mut SolveApp, ui: &mut egui::Ui) {

@@ -393,6 +393,13 @@ curves or CAD edges, with per-chain overrides, closed loops and supported
 junctions. Sculpting a pipe freezes its cage until explicit regeneration
 replaces it.
 
+**Make independent form** turns a Form Surface's guide grid into an ordinary Form. With
+**Keep the rim on the face** (on by default) its rim keeps a G0 Match to the face it came
+from. Join and Cut then close against the solid, which gives one body instead of two that
+only touch. Like any matched opening, a kept rim refuses edits that change its topology
+(Insert Edge loops across it, Delete faces, Thicken). Turn the option off to free the rim
+for those tools. One Undo takes back both the change and the Match.
+
 Preferences on the Design page control greedy selection, mesh feedback while
 dragging, the interactive fit tolerance, adjacent-face matching and the
 editable Surface face grid. Saved features retain their own source data.

@@ -23,6 +23,7 @@ const SET: TypedContract<params::SetVertices> = TypedContract::new();
 const QUALITY: TypedContract<params::Quality> = TypedContract::new();
 const ISOLATE: TypedContract<params::Isolate> = TypedContract::new();
 const EMPTY: TypedContract<params::Empty> = TypedContract::new();
+const DETACH: TypedContract<params::Detach> = TypedContract::new();
 const COMMIT: TypedContract<params::Commit> = TypedContract::new();
 const FINISH_OPTIONS: TypedContract<params::FinishOptions> = TypedContract::new();
 const VALIDATE: TypedContract<params::Validate> = TypedContract::new();
@@ -181,8 +182,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<params::Reply>)
         .params("vertices: [indices]; positions: [[x,y,z]] in mm; checkpoint?: true. First frame of a drag checkpoints, later frames use false."),
     CommandSpec::new("form.prototype.detach_surface", "Make Independent Form", crate::checked!("form.prototype.detach_surface", detach_surface)).icon("edit")
-        .noundo().doc_only().contract(&EMPTY).output(output_schema_for::<params::Reply>)
-        .params("Use the current Form Surface grid as an independent subdivision cage. Frees the rim and enables topology tools. Finish defaults to New Body. Undo restores the attached surface."),
+        .noundo().doc_only().contract(&DETACH).output(output_schema_for::<params::Reply>)
+        .params("keep_rim?: true (default) keeps the rim on the source face with a G0 Match, so Join and Cut close against the solid; false frees it. Use the current Form Surface grid as an independent subdivision cage and enable topology tools. Finish defaults to New Body. One Undo step restores the attached surface."),
     CommandSpec::new("form.prototype.isolate", "Show Only This Form", crate::checked!("form.prototype.isolate", isolate)).icon("edit")
         .noundo().doc_only().contract(&ISOLATE).output(output_schema_for::<params::Reply>)
         .params("isolated: show just the active Form while sculpting. Source picking temporarily reveals the design. Leaves design visibility unchanged."),
@@ -1488,10 +1489,40 @@ fn weld(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(f.inspect())
 }
 fn detach_surface(s: &mut Session, p: &Value) -> Result<Value> {
-    let _: params::Empty = parse(p)?;
+    let args: params::Detach = parse(p)?;
     let f = form(s)?;
+    let source = f.profile.as_ref().map(|profile| profile.source.clone());
+    let before = f.clone();
     f.detach_surface()?;
-    Ok(f.inspect())
+    if args.keep_rim
+        && let Some(source) = source
+        && let Err(e) = keep_rim_on(s, source)
+    {
+        s.forms_prototype = Some(Box::new(before));
+        return Err(EngineError::Other(format!("{e}; turn off Keep the rim on the face to make it independent with a free rim")));
+    }
+    Ok(form(s)?.inspect())
+}
+/// Hold the rim of a Form just made independent on the face it came from: a G0 Match of its one
+/// opening to that face, in the same Undo step as Make Independent Form. Joined or cut, the Form then
+/// closes against the solid instead of touching it along a curve.
+fn keep_rim_on(s: &mut Session, source: crate::doc::forms::SupportRef) -> Result<()> {
+    let definition = form(s)?.definition();
+    let edge = free_edge(&definition.cage.faces).ok_or_else(|| EngineError::Other("the Form has no open rim to keep on its face".into()))?;
+    let state = match_state(s)?;
+    let tolerance = active_tolerance(s, None)?;
+    let request = crate::doc::forms::MatchRequest { adjacent_faces: false, source, edge, order: 0, tolerances: Default::default() };
+    let (definition, report) = crate::doc::forms::Matching::attach(&definition, &state, request, tolerance)?;
+    raw_form(s)?.apply_matching_in_gesture(definition, report)
+}
+/// The first edge, in its face's winding, that only one face has.
+fn free_edge(faces: &[Vec<usize>]) -> Option<[usize; 2]> {
+    let mut uses = std::collections::BTreeMap::<[usize; 2], usize>::new();
+    let edges = || faces.iter().flat_map(|face| face.iter().zip(face.iter().cycle().skip(1)).map(|(&a, &b)| [a, b]));
+    for [a, b] in edges() {
+        *uses.entry([a.min(b), a.max(b)]).or_default() += 1;
+    }
+    edges().find(|&[a, b]| uses.get(&[a.min(b), a.max(b)]) == Some(&1))
 }
 fn isolate(s: &mut Session, p: &Value) -> Result<Value> {
     let options: params::Isolate = parse(p)?;
@@ -2799,7 +2830,7 @@ mod tests {
         let isolated = s.execute("form.prototype.isolate", &json!({"isolated":true})).unwrap();
         assert_eq!(isolated["isolated"], true);
         assert!(s.body_visible("Support"));
-        let result = s.execute("form.prototype.detach_surface", &json!({})).unwrap();
+        let result = s.execute("form.prototype.detach_surface", &json!({"keep_rim":false})).unwrap();
         assert_eq!(result["isolated"], true);
         assert!(result["profile"].is_null());
         assert!(s.execute("form.prototype.detach_surface", &json!({})).is_err());
@@ -2822,6 +2853,86 @@ mod tests {
         let reopened = s.forms_prototype.as_ref().unwrap();
         assert!(!reopened.isolated);
         assert_eq!(reopened.definition(), free);
+    }
+    /// A box 60 x 40 x 20 with a Form Surface of 4 x 3 guides on its top face (z = 20), made
+    /// independent with `detach`, its interior points raised (`up`) or lowered by `dz`.
+    fn sculpted_independent_form(detach: Value, dz: f64) -> Session {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":60,"width":40,"height":20,"center":[0,0,10],"body_name":"Support"})).unwrap();
+        let base = s.model.state().bodies[0].body.clone();
+        let top = (0..base.face_count()).find(|&i| base.planar_face(i).is_some_and(|p| p.normal().z > 0.99)).unwrap();
+        s.execute("form.surface", &json!({"body":"Support","face":top,"segments":[4,3]})).unwrap();
+        s.execute("form.prototype.detach_surface", &detach).unwrap();
+        let f = s.forms_prototype.as_ref().unwrap();
+        let rim: std::collections::BTreeSet<usize> = f
+            .cage
+            .faces
+            .iter()
+            .flat_map(|face| face.iter().copied())
+            .filter(|&i| {
+                let p = f.cage.points[i];
+                (p.x.abs() - 30.0).abs() < 1e-6 || (p.y.abs() - 20.0).abs() < 1e-6
+            })
+            .collect();
+        let inner: Vec<usize> = (0..f.cage.points.len()).filter(|i| !rim.contains(i)).collect();
+        assert_eq!(inner.len(), 6, "a 4 x 3 grid has six interior guides");
+        let positions: Vec<_> = inner
+            .iter()
+            .map(|&i| {
+                let p = f.cage.points[i];
+                json!([p.x, p.y, p.z + dz])
+            })
+            .collect();
+        s.execute("form.prototype.set_vertices", &json!({"vertices":inner,"positions":positions})).unwrap();
+        s
+    }
+    /// Each body's volume, which `inspect.measure` gives only for a closed one.
+    fn solid_volumes(s: &mut Session) -> Vec<f64> {
+        let measured = s.execute("inspect.measure", &json!({})).unwrap();
+        measured["bodies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| {
+                assert_eq!(b["closed"], true, "{b}");
+                b["volume_mm3"].as_f64().unwrap()
+            })
+            .collect()
+    }
+    /// Made independent, a Form Surface keeps its rim on the face it came from, so a sculpted bump
+    /// joins the box as one solid. The bump's volume is checked against a dent of the same shape:
+    /// mirrored in the face's plane, the dent cut from the box removes what the bump adds.
+    #[test]
+    fn an_independent_form_keeps_its_rim_on_the_face_and_joins_as_one_solid() {
+        let mut bump = sculpted_independent_form(json!({}), 12.0);
+        assert!(bump.forms_prototype.as_ref().unwrap().matching.is_some(), "the rim is matched to the source face");
+        bump.execute("form.prototype.commit", &json!({"operation":"join","targets":["Support"],"tolerance":0.05})).unwrap();
+        let joined = solid_volumes(&mut bump);
+        assert_eq!(joined.len(), 1, "one closed body");
+        let mut dent = sculpted_independent_form(json!({}), -12.0);
+        dent.execute("form.prototype.commit", &json!({"operation":"cut","targets":["Support"],"tolerance":0.05})).unwrap();
+        let cut = solid_volumes(&mut dent);
+        assert_eq!(cut.len(), 1);
+        let (added, removed) = (joined[0] - 48000.0, 48000.0 - cut[0]);
+        assert!(added > 5000.0, "{added}");
+        // Both fits lie within 0.05 mm of the same surface over a 60 x 40 face: 2 x 0.05 x 2400 mm².
+        assert!((added - removed).abs() < 240.0, "bump {added} vs dent {removed}");
+    }
+    /// With the rim free, the Form is the cage's subdivision limit: its corners round inside the face.
+    #[test]
+    fn an_independent_form_with_a_free_rim_is_not_matched_and_one_undo_restores_the_surface() {
+        let free = sculpted_independent_form(json!({"keep_rim":false}), 12.0);
+        assert!(free.forms_prototype.as_ref().unwrap().matching.is_none());
+        let mut kept = sculpted_independent_form(json!({}), 0.0);
+        // The point move, then Make Independent Form with its Match: one Undo each.
+        kept.execute("form.prototype.undo", &json!({})).unwrap();
+        assert!(kept.forms_prototype.as_ref().unwrap().matching.is_some());
+        let attached = kept.execute("form.prototype.undo", &json!({})).unwrap();
+        assert!(!attached["profile"].is_null(), "Undo brings back the Form Surface");
+        assert!(kept.forms_prototype.as_ref().unwrap().matching.is_none());
+        let redone = kept.execute("form.prototype.redo", &json!({})).unwrap();
+        assert!(redone["profile"].is_null());
+        assert!(kept.forms_prototype.as_ref().unwrap().matching.is_some());
     }
     #[test]
     fn prepared_form_edits_keep_an_isolation_change_made_while_they_computed() {

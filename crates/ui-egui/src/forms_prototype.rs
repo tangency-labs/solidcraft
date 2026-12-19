@@ -174,6 +174,8 @@ pub struct State {
     finish_worker_gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
     interchange: Option<interchange::Pending>,
     blend_surface: Option<bool>,
+    /// Make Independent Form's option: keep the rim on the source face (on by default).
+    free_rim: bool,
     live: live_cad::State,
     tools: tools::State,
     tool_panel: Option<tool_panel::State>,
@@ -230,6 +232,7 @@ impl Default for State {
             finish_worker_gate: Default::default(),
             interchange: None,
             blend_surface: None,
+            free_rim: false,
             live: Default::default(),
             tools: Default::default(),
             tool_panel: None,
