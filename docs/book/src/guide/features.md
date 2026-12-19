@@ -437,8 +437,8 @@ Fillets and chamfers handle straight edges between planar faces, whole smooth lo
 neighbouring edges with mitred or spherical corners, and closed chains of curved edges (a rolling
 ball). See the roadmap's [known limitations](https://github.com/tangency-labs/solidcraft/blob/main/docs/roadmap-detail.md#known-limitations) for the rest.
 
-**Corners** in the Chamfer dialog shows when three or more of the picked edges meet at a corner,
-such as the three edges of a box corner. It sets how the chamfers close that corner. **Mitre**, the
+**Corners** in the Chamfer dialog shows when three or more of the picked edges meet at a corner
+and every edge that meets there is picked, such as all three edges of a box corner. It sets how the chamfers close that corner. **Mitre**, the
 default, runs the chamfers on until they meet in a point. **Chamfer** cuts the corner itself off
 with a flat face through the ends of the chamfers. A chamfered corner is made for equal-distance
 chamfers only, so the row is greyed out for a chamfer with two distances or an angle.

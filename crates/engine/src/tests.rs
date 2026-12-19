@@ -8434,6 +8434,19 @@ fn a_chamfers_corner_is_mitred_or_chamfered() {
     assert!(rel(volume(&mut s), before) < 1e-9, "mitred as before");
     let warning = s.model.result(bevel).and_then(|r| r.warning.clone()).unwrap_or_default();
     assert!(warning.contains("equal-distance chamfers only"), "{warning}");
+    // Each body of a chamfer over two bodies (blended on worker threads) and each corner of a
+    // mirror's copy of it (built after the chamfer's own scope ends) is chamfered too: a mitred
+    // corner would leave 2/3 mm³ more.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "operation": "new", "body_name": "B"}));
+    let edges = json!([[10, 10, 5], [10, 5, 10], [5, 10, 10], [25, 0, 0], [30, 5, 0], [30, 0, 5]]);
+    run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": 2, "tangent_chain": false, "corner": "chamfer", "name": "Corners"}));
+    let corner_cut = 54.0 + 8.0 / 12.0;
+    assert!(rel(volume(&mut s), 2000.0 - 2.0 * corner_cut) < 1e-6, "{}", volume(&mut s));
+    // Across x = 15: A's corner at (10, 10, 10) to B's at (20, 10, 10), B's at (30, 0, 0) to A's at the origin.
+    run(&mut s, "solid.mirror", json!({"features": ["Corners"], "plane": {"origin": [15, 0, 0], "normal": [1, 0, 0]}, "name": "Twin"}));
+    assert!(rel(volume(&mut s), 2000.0 - 4.0 * corner_cut) < 1e-6, "{}", volume(&mut s));
 }
 
 /// #15772: a 70 x 48 x 45 block, its top long edges chamfered 4 mm, the chamfers' edges with the

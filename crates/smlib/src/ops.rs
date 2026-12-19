@@ -136,6 +136,9 @@ thread_local! {
 #[derive(Debug)]
 pub struct ChamferCornerScope {
     before: ChamferCorner,
+    // Not `Send`: dropped on another thread, it would restore that thread's corner type and
+    // leave this one's as the scope set it.
+    _this_thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl Drop for ChamferCornerScope {
@@ -147,7 +150,7 @@ impl Drop for ChamferCornerScope {
 /// This thread's chamfers close their corners as `corner` says until the returned scope is
 /// dropped.
 pub fn chamfer_corner_scope(corner: ChamferCorner) -> ChamferCornerScope {
-    ChamferCornerScope { before: CHAMFER_CORNER.with(|c| c.replace(corner)) }
+    ChamferCornerScope { before: CHAMFER_CORNER.with(|c| c.replace(corner)), _this_thread: std::marker::PhantomData }
 }
 
 /// The [`ChamferCorner`] this thread's chamfers take now.
