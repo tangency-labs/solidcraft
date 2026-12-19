@@ -6116,17 +6116,40 @@ fn joint_kind_changes_keep_limits_for_each_type() {
     let mut form = JointForm::new(false, doc);
     let rotary = TYPES.iter().position(|name| *name == "revolute").unwrap();
     let linear = TYPES.iter().position(|name| *name == "slider").unwrap();
-    form.select_kind(rotary);
+    form.select_kind(rotary, doc);
     form.fit_limits(doc);
     form.limits[0] = (true, "25 deg".into(), "64 deg".into());
-    form.select_kind(linear);
+    form.select_kind(linear, doc);
     form.fit_limits(doc);
-    assert_ne!(form.limits[0].1, "25 deg");
+    assert_ne!(form.limits[0].1, "25 deg", "an angle limit is not a length limit");
     form.limits[0] = (true, "7 mm".into(), "45 mm".into());
-    form.select_kind(rotary);
+    form.select_kind(rotary, doc);
     assert_eq!(form.limits[0], (true, "25 deg".into(), "64 deg".into()));
-    form.select_kind(linear);
+    form.select_kind(linear, doc);
     assert_eq!(form.limits[0], (true, "7 mm".into(), "45 mm".into()));
+}
+
+/// Owner, 2026-12-17: changing a tool's mode keeps the value typed. A Cylindrical joint has a
+/// Revolute's angle and a Slider's distance: the limits typed for those stay when the type
+/// changes to Cylindrical; a value of another kind (an angle and a length) never crosses.
+#[test]
+fn joint_kind_changes_keep_the_limits_of_a_value_both_types_have() {
+    let app = two_boxes();
+    let doc = &app.session.doc;
+    let mut form = JointForm::new(false, doc);
+    let at = |name: &str| TYPES.iter().position(|t| *t == name).unwrap();
+    form.select_kind(at("revolute"), doc);
+    form.fit_limits(doc);
+    form.limits[0] = (true, "25 deg".into(), "64 deg".into());
+    form.select_kind(at("cylindrical"), doc);
+    assert_eq!(form.limits[0], (true, "25 deg".into(), "64 deg".into()), "Cylindrical's angle");
+    assert!(!form.limits[1].0, "its distance was never limited");
+    form.select_kind(at("slider"), doc);
+    form.fit_limits(doc);
+    assert!(!form.limits[0].0 && form.limits[0].1 != "25 deg", "no angle on a slider's distance");
+    form.limits[0] = (true, "7 mm".into(), "45 mm".into());
+    form.select_kind(at("cylindrical"), doc);
+    assert_eq!(form.limits, [(true, "25 deg".into(), "64 deg".into()), (true, "7 mm".into(), "45 mm".into())]);
 }
 
 #[test]

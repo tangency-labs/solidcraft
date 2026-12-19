@@ -226,7 +226,8 @@ view.
   feature takes its sketch along. A later feature built from the same sketch gets a row that
   selects it, and while the marker sits between a sketch and its feature, or the two are in
   different folders, the sketch keeps a row of its own. The timeline along the bottom always lists
-  features in creation order.
+  features in creation order, so picking **Under their feature** while the History is only at the
+  bottom also turns on **Show History in the Browser**.
   Feature Folders can contain joints as well as features; closing a folder hides both behind one tile.
   Click the view button in the History's header, with History placed at the **Bottom**, for a multi-track
   component matrix view that maps features across their owning components, visualizes cross-component actions
