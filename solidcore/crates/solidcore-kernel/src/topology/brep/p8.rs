@@ -293,7 +293,14 @@ fn create_face_in_region_from_surface_impl(
         for (ii, mut uv) in natural.uv_curves.into_iter().enumerate() {
             let crv_domain = at(&natural.curves_3d, ii)?.natural_interval();
             uv.edit_parameterization(&crv_domain)?;
-            uv_curves.push(Curve::from(uv));
+            // On a spline face store the line's degree-one spline. The two
+            // control points and edge interval define the same affine map.
+            // Stitch and corner edits can then enclose its lift directly on
+            // the net (line_trim_data only bounds analytic lines on planes).
+            uv_curves.push(match surface.kind() {
+                SurfaceKind::BSpline(_) => Curve::from(uv.base_with_nurb()?.into_owned()),
+                _ => Curve::from(uv),
+            });
         }
 
         // the old algorithm (sbUseOldAlgorithm is a constexpr TRUE)
