@@ -5,7 +5,7 @@
 # arithmetic on x/y/z, transcendentals or roots on coordinates, solves or mesh queries and is not
 # listed here; on a listed one that uses an operation more often than its line says; and on a crate
 # whose lines or operations here grow against the base's list, so a line can't move to another
-# crate. A listed one that does less or is gone is a warning: its refactor PR lowers or removes the
+# crate, except with its file, its site name unchanged and all crates' lines not growing. A listed one that does less or is gone is a warning: its refactor PR lowers or removes the
 # line. Never add a line or raise a count: move the maths into solidcore and call it there.
 # `--print` regenerates the sites below. See solidcore/docs/layers.md §4 and
 # docs/design/kernel-layer.md.
@@ -61,14 +61,11 @@ crates/doc/src/drawing/dimension.rs:Lookup::faces components=3
 crates/doc/src/drawing/dimension.rs:Lookup::line dot=2
 crates/doc/src/drawing/dimension.rs:Lookup::on_cylinder normalized=1
 crates/doc/src/drawing/dimension.rs:Lookup::on_plane normalized=1
-crates/doc/src/drawing/dimension.rs:OnCylinder::covers cross=1,dot=2
-crates/doc/src/drawing/dimension.rs:OnCylinder::ends dot=1
-crates/doc/src/drawing/dimension.rs:OnPlane::ends cross=1,dot=2
+crates/doc/src/drawing/dimension.rs:OnPlane::ends cross=1
 crates/doc/src/drawing/dimension.rs:as_circle components=1,cross=3,dot=1,normalized=1
 crates/doc/src/drawing/dimension.rs:as_line normalized=1
 crates/doc/src/drawing/dimension.rs:body_extent_in_view components=2
 crates/doc/src/drawing/dimension.rs:check_direction normalized=1
-crates/doc/src/drawing/dimension.rs:face_corners triangles=1
 crates/doc/src/drawing/dimension.rs:one_circle dot=1
 crates/doc/src/drawing/dimension.rs:ray_on cross=1,normalized=1
 crates/doc/src/drawing/dimension.rs:same_cylinder dot=2
@@ -241,7 +238,6 @@ crates/doc/src/hole_reference.rs:ReferenceFrame::onto_plane dot=1
 crates/doc/src/hole_reference.rs:ReferenceFrame::place cross=1,distance=3,dot=2
 crates/doc/src/hole_reference.rs:ReferenceLine::distance dot=1
 crates/doc/src/hole_reference.rs:ReferenceLine::foot dot=1
-crates/doc/src/hole_reference.rs:face_side raycast=1
 crates/doc/src/hole_reference.rs:flat_face dot=5
 crates/doc/src/hole_reference.rs:reference_frame cross=2,dot=2,normalized=3
 crates/doc/src/joints.rs:frame_with_x_policy cross=1,dot=1,normalized=3
@@ -261,19 +257,14 @@ crates/doc/src/joints_cam.rs:touches_turning dot=2,normalized=1
 crates/doc/src/joints_edge.rs:edge_axis dot=1,normalized=1
 crates/doc/src/joints_edge.rs:edge_frame cross=3,dot=4,normalized=2
 crates/doc/src/joints_edge.rs:leaving normalized=1
-crates/doc/src/joints_face.rs:end_by_pick dot=3
-crates/doc/src/joints_face.rs:face_name_at dot=3,triangles=1
-crates/doc/src/joints_face.rs:nearer_end components=2,dot=1
-crates/doc/src/joints_face.rs:rim_neighbour dot=1,triangles=2
+crates/doc/src/joints_face.rs:nearer_end components=2
 crates/doc/src/joints_face.rs:x_axis dot=1
 crates/doc/src/joints_handles.rs:axis_of components=5,cross=1,dot=2,normalized=2
 crates/doc/src/joints_handles.rs:motion_axes cross=1,dot=1
 crates/doc/src/joints_reach.rs:ball_values_from_rotation_vector exp=1
 crates/doc/src/lineage.rs:order_legacy_family closest_on_triangle=1,triangles=1
 crates/doc/src/midsurface.rs:round_about components=2
-crates/doc/src/name_lookup.rs:face_triangles triangles=1
 crates/doc/src/name_lookup.rs:hole_entry_face dot=1
-crates/doc/src/name_lookup.rs:incircle cross=1
 crates/doc/src/name_lookup.rs:nearest_on_face triangles=1
 crates/doc/src/naming.rs:Curves::nearest components=4
 crates/doc/src/naming.rs:FaceIndex::new triangles=1
@@ -468,25 +459,6 @@ crates/doc/src/sheet_surface_shadow.rs:within components=1
 crates/doc/src/sheet_surface_tab.rs:SurfaceSheet::add_tab cross=1,dot=1
 crates/doc/src/sketch_equation.rs:extent components=2
 crates/doc/src/sketch_equation.rs:extent3 components=3
-crates/doc/src/weld_edge.rs:edge_weld_on_as components=5
-crates/doc/src/weld_edge.rs:far_ends components=5
-crates/doc/src/weld_fillet_apart.rs:bead components=7
-crates/doc/src/weld_fillet_apart.rs:whole_under components=5
-crates/doc/src/weld_float.rs:corner components=4
-crates/doc/src/weld_float.rs:len components=5,sqrt=1
-crates/doc/src/weld_float.rs:reach components=3
-crates/doc/src/weld_groove.rs:build components=5
-crates/doc/src/weld_groove.rs:fillet_fill components=1
-crates/doc/src/weld_groove.rs:lerp components=4
-crates/doc/src/weld_groove.rs:near components=2
-crates/doc/src/weld_groove.rs:step components=2
-crates/doc/src/weld_groove_bent.rs:near3 components=3
-crates/doc/src/weld_groove_revolved.rs:seg components=7,sqrt=1
-crates/doc/src/weld_passes.rs:weld_passes components=1
-crates/doc/src/weld_stake.rs:snapped_joints components=10
-crates/doc/src/weld_surfacing.rs:region_prism components=6
-crates/doc/src/weld_surfacing.rs:snapped components=3
-crates/doc/src/weld_tab_slot.rs:slot_cap components=4
 crates/dynamics/src/linalg.rs:solve_psd solve=1
 crates/dynamics/src/loads.rs:Wrench::at cross=1
 crates/dynamics/src/loads.rs:components dot=1
@@ -585,8 +557,8 @@ crates/engine/src/cmd/edit.rs:redefine components=3
 crates/engine/src/cmd/face.rs:circumcircle components=18
 crates/engine/src/cmd/face.rs:face_groups dot=1
 crates/engine/src/cmd/face.rs:face_is_planar dot=1
-crates/engine/src/cmd/face.rs:sketch_of_face cross=4,dot=1,normalized=2,triangles=1
-crates/engine/src/cmd/face.rs:sketch_of_faces cross=2,dot=1,triangles=1
+crates/engine/src/cmd/face.rs:sketch_of_face dot=1
+crates/engine/src/cmd/face.rs:sketch_of_faces dot=1
 crates/engine/src/cmd/features.rs:Session::mirror_meets cross=2,dot=1,normalized=2
 crates/engine/src/cmd/features.rs:auto_operation_in dot=2
 crates/engine/src/cmd/features.rs:axis_dir_form normalized=1
@@ -637,11 +609,8 @@ crates/engine/src/cmd/mesh.rs:facet_normals cross=1,normalized=1,triangles=1
 crates/engine/src/cmd/mesh.rs:nearest_facet triangles=1
 crates/engine/src/cmd/mesh.rs:point_triangle_dist cross=2,dot=2,normalized=1
 crates/engine/src/cmd/mesh.rs:section_stack components=8
-crates/engine/src/cmd/motion.rs:Surface::new cross=2,dot=5
 crates/engine/src/cmd/motion.rs:closest dot=6
-crates/engine/src/cmd/motion.rs:crossing dot=2
 crates/engine/src/cmd/motion.rs:ray_crosses cross=2,dot=4
-crates/engine/src/cmd/motion.rs:tris triangles=1
 crates/engine/src/cmd/parameter_sweep.rs:degrees acos=1,dot=1,normalized=2
 crates/engine/src/cmd/parts.rs:HoleWall::same_hole cross=2,dot=1
 crates/engine/src/cmd/parts.rs:head_direction normalized=1
@@ -1142,7 +1111,6 @@ crates/feature-plastic/src/emboss/wall.rs:ellipse_on_wall dot=4
 crates/feature-plastic/src/emboss/wall.rs:line_along_axis cross=1
 crates/feature-plastic/src/emboss/wall.rs:wall_frame cross=2,dot=2
 crates/feature-plastic/src/lip.rs:Piece::at cross=1
-crates/feature-plastic/src/lip.rs:face_at cross=2,dot=3,normalized=1,triangles=1
 crates/feature-plastic/src/lip.rs:piece_edge cross=1,normalized=1
 crates/feature-plastic/src/lip.rs:pieces cross=2,dot=1
 crates/feature-plastic/src/lip.rs:raise_band cross=1
@@ -1258,9 +1226,28 @@ crates/feature-sheet-metal/src/flat/slit.rs:stretch_through cross=2,dot=3,normal
 crates/feature-sheet-metal/src/flat/slit.rs:tear_slit dot=3,normalized=1
 crates/feature-sheet-metal/src/flat/slit.rs:wall_to_corner dot=1,normalized=1
 crates/feature-weld/src/symbol_place.rs:frame cross=1,dot=2,normalized=1
+crates/feature-weld/src/weld_edge.rs:edge_weld_on_as components=5
+crates/feature-weld/src/weld_edge.rs:far_ends components=5
+crates/feature-weld/src/weld_fillet_apart.rs:bead components=7
+crates/feature-weld/src/weld_fillet_apart.rs:whole_under components=5
+crates/feature-weld/src/weld_float.rs:corner components=4
+crates/feature-weld/src/weld_float.rs:len components=5,sqrt=1
+crates/feature-weld/src/weld_float.rs:reach components=3
+crates/feature-weld/src/weld_groove.rs:build components=5
+crates/feature-weld/src/weld_groove.rs:fillet_fill components=1
+crates/feature-weld/src/weld_groove.rs:lerp components=4
+crates/feature-weld/src/weld_groove.rs:near components=2
+crates/feature-weld/src/weld_groove.rs:step components=2
+crates/feature-weld/src/weld_groove_bent.rs:near3 components=3
+crates/feature-weld/src/weld_groove_revolved.rs:seg components=7,sqrt=1
+crates/feature-weld/src/weld_passes.rs:weld_passes components=1
 crates/feature-weld/src/weld_seam.rs:under components=3
 crates/feature-weld/src/weld_spot.rs:reach components=5
+crates/feature-weld/src/weld_stake.rs:snapped_joints components=10
+crates/feature-weld/src/weld_surfacing.rs:region_prism components=6
+crates/feature-weld/src/weld_surfacing.rs:snapped components=3
 crates/feature-weld/src/weld_symbol.rs:weld_contour_mark components=3,dot=1
+crates/feature-weld/src/weld_tab_slot.rs:slot_cap components=4
 crates/geom/src/arcfit.rs:Seg2::dist_on_span dot=2
 crates/geom/src/arcfit.rs:Seg2::tangent_in normalized=2
 crates/geom/src/arcfit.rs:Seg2::tangent_out normalized=2
@@ -1348,7 +1335,7 @@ crates/gpu/src/path/mod.rs:admission_with_device_limits triangles=5
 crates/gpu/src/path/mod.rs:admit_device_resources triangles=2
 crates/gpu/src/path/photons.rs:validate_punctual_origins cross=1,dot=1,triangles=1
 crates/gpu/src/path/scene.rs:MediumWeld::key dot=1
-crates/gpu/src/path/scene.rs:PreparedKey::from_scene triangles=1
+crates/gpu/src/path/scene.rs:MeshMemo::facts triangles=1
 crates/gpu/src/path/scene.rs:flatten_with_media cross=1,triangles=3
 crates/gpu/src/path/scene.rs:medium_preparation_bytes triangles=1
 crates/gpu/src/path/scene.rs:uploaded_optical_positions cross=2,dot=2
@@ -2123,7 +2110,7 @@ crates/ui-egui/src/canvas.rs:anchor dot=1,normalized=1
 crates/ui-egui/src/canvas.rs:angle_plane_turn cross=1,dot=4,normalized=2
 crates/ui-egui/src/canvas.rs:chamfer_face_dirs dot=2
 crates/ui-egui/src/canvas.rs:drag_arrow_to normalized=1
-crates/ui-egui/src/canvas.rs:draw dot=2,normalized=1
+crates/ui-egui/src/canvas.rs:draw dot=1,normalized=1
 crates/ui-egui/src/canvas.rs:draw_move_rotation cross=1
 crates/ui-egui/src/canvas.rs:draw_revolve cross=1,dot=2
 crates/ui-egui/src/canvas.rs:edge_bisector normalized=1

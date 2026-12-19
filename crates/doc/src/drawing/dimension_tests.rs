@@ -71,7 +71,12 @@ fn measured() -> (Drawing, [u64; 3]) {
             reading: Reading::Projected,
         },
         DimensionKind::Length { edge: edge("F1:front|F1:top"), direction: LinearDirection::Aligned, reading: Reading::True },
-        DimensionKind::Angle { a: edge("F1:front|F1:top"), b: edge("F2:chamfer|F1:front"), reading: Reading::Projected, other_side: true },
+        DimensionKind::Angle {
+            a: edge("F1:front|F1:top").into(),
+            b: edge("F2:chamfer|F1:front").into(),
+            reading: Reading::Projected,
+            other_side: true,
+        },
     ];
     let texts = [TextPlace::Centred, TextPlace::At([0.0, -20.0]), TextPlace::At([12.5, 30.0])];
     let mut added = [0; 3];
@@ -90,6 +95,8 @@ fn measured() -> (Drawing, [u64; 3]) {
             from_model: None,
             text_height: None,
             length_format: None,
+            first_end: None,
+            second_end: None,
         })]);
     }
     d.validate().unwrap();
@@ -235,6 +242,39 @@ fn dimensions_save_what_they_measure_and_read_back_as_saved() {
         "sheets": [{"id": "0000000000001", "name": "S", "sheet": {"size": {"standard": "a4"}}}]
     });
     assert!(Drawing::from_json(&older.to_string()).unwrap().dimensions.is_empty());
+}
+
+/// A drawing saved before end styles reads with none, ends every line in a filled arrow and saves
+/// the same bytes again. A sheet's style and those of a dimension's two ends save by name and read
+/// back; an end's own wins over its sheet's, alone, and a name no style has is refused.
+#[test]
+fn end_styles_save_by_name_and_older_drawings_keep_filled_arrows() {
+    use solidcraft_geom::paper::annotate::EndStyle;
+    let (d, [linear, length, angle]) = measured();
+    let saved = d.to_json().unwrap();
+    assert!(["terminator", "first_end", "second_end"].iter().all(|key| !saved.contains(key)), "no end style, none written");
+    let reopened = Drawing::from_json(&saved).unwrap();
+    assert_eq!(reopened.to_json().unwrap(), saved);
+    assert!(reopened.dimensions.iter().all(|one| reopened.dimension_ends(one) == [EndStyle::FilledArrow; 2]));
+    assert_eq!(reopened.sheet_terminator(0), EndStyle::FilledArrow);
+
+    let mut v = file(&d);
+    v["sheets"][0]["terminator"] = json!("oblique");
+    dim(&mut v, &ids::encode(linear))["first_end"] = json!("dot");
+    dim(&mut v, &ids::encode(angle))["second_end"] = json!("none");
+    let styled = Drawing::from_json(&v.to_string()).unwrap();
+    assert_eq!(styled.sheet_terminator(0), EndStyle::Oblique);
+    let ends = |id| styled.dimension_ends(styled.dimension(id).unwrap());
+    assert_eq!(ends(linear), [EndStyle::Dot, EndStyle::Oblique], "only its first end is its own");
+    assert_eq!(ends(angle), [EndStyle::Oblique, EndStyle::None], "only its second end is its own");
+    assert_eq!(ends(length), [EndStyle::Oblique; 2], "the sheet's");
+    assert_eq!(Drawing::from_json(&styled.to_json().unwrap()).unwrap(), styled);
+    assert_eq!(file(&styled)["sheets"][0]["terminator"], json!("oblique"));
+
+    let unknown = refused(&d, |v| v["sheets"][0]["terminator"] = json!("arrow"));
+    assert!(unknown.contains("arrow"), "{unknown}");
+    let unknown = refused(&d, |v| dim(v, &ids::encode(linear))["second_end"] = json!(3));
+    assert_ne!(unknown, "read");
 }
 
 /// What reading refuses, each rule by name, on both sides of every cap: the view a dimension is
@@ -400,6 +440,8 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
         from_model: None,
         text_height: None,
         length_format: None,
+        first_end: None,
+        second_end: None,
     })]);
     d.validate().unwrap();
     let radial_id = ids::encode(id);
@@ -443,6 +485,8 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
         from_model: None,
         text_height: None,
         length_format: None,
+        first_end: None,
+        second_end: None,
     })]);
     d.validate().unwrap();
     let chain_id = ids::encode(id);
@@ -500,6 +544,8 @@ fn a_baseline_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         from_model: None,
         text_height: None,
         length_format: None,
+        first_end: None,
+        second_end: None,
     };
     d.add_dimensions([Arc::new(dimension)]);
     d.validate().unwrap();
@@ -562,6 +608,8 @@ fn an_ordinate_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         from_model: None,
         text_height: None,
         length_format: None,
+        first_end: None,
+        second_end: None,
     };
     d.add_dimensions([Arc::new(dimension)]);
     d.validate().unwrap();
@@ -615,6 +663,8 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
             from_model: None,
             text_height: None,
             length_format: None,
+            first_end: None,
+            second_end: None,
         })]);
         d.validate().unwrap();
         let encoded = ids::encode(id);
@@ -759,6 +809,8 @@ fn a_silhouettes_dimension_saves_each_face_and_side() {
         from_model: None,
         text_height: None,
         length_format: None,
+        first_end: None,
+        second_end: None,
     })]);
     d.validate().unwrap();
     let silhouettes = ids::encode(id);
@@ -1067,6 +1119,118 @@ fn joined(a: solidcraft_kernel::Body, b: solidcraft_kernel::Body) -> solidcraft_
 }
 fn less(a: solidcraft_kernel::Body, b: solidcraft_kernel::Body) -> solidcraft_kernel::Body {
     solidcraft_kernel::boolean(&a, &b, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap()
+}
+
+fn dimension_cylinder(cut: bool, frame: Mat) -> (Document, Model, ModelBody) {
+    let mut doc = Document::new("Face dimensions");
+    let feature = doc
+        .add_feature(
+            crate::FeatureKind::Cylinder {
+                base: crate::point_expr(Vec3::ZERO),
+                axis: crate::dir_expr(Vec3::Z),
+                radius: "5".into(),
+                height: "8".into(),
+                operation: crate::Operation::NewBody,
+                references: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+    let mut body = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 8.0).unwrap();
+    if cut {
+        // The chord at x = 3 leaves the round at x = -5 and a flat at x = 3.
+        let tool = solidcraft_kernel::box_solid(Vec3::new(3.0, -6.0, -1.0), Vec3::new(6.0, 6.0, 9.0)).unwrap();
+        body = less(body, tool);
+    }
+    let mut b = ModelBody::new(BODY.into(), body, feature);
+    b.names = crate::naming::NameCell::known(Arc::new((0..b.body.face_count()).map(|i| format!("F{feature}:face:{i}")).collect()));
+    doc.body_offsets.insert(BODY.into(), frame);
+    let state = crate::ModelState::default().with_bodies(vec![b.clone()]);
+    let model = Model::showing(&doc, Arc::new(state));
+    (doc, model, b)
+}
+
+fn dimension_frames() -> [Mat; 2] {
+    [crate::IDENTITY, [[0.6, 0.8, 0.0, 0.0], [-0.48, 0.36, 0.8, 0.0], [0.64, -0.48, 0.6, 0.0], [17.0, 2.0, 3.0, 1.0]]]
+}
+
+fn dimension_face(body: &ModelBody, index: usize) -> ModelFace {
+    // Model dimensions already have a saved face name when they reach the measurement code.
+    let name = face_names(body)[index].clone();
+    ModelFace { body: body.name.clone(), origin_feature: body.feature, name, path: Vec::new() }
+}
+
+fn dimension_points(found: &Found, value: f64, expected: &[Vec3]) {
+    assert!((found.measured.value - value).abs() < 1e-8, "value: {:?}", found.measured);
+    assert_eq!(found.points.len(), expected.len());
+    for point in expected {
+        assert!(found.points.iter().any(|p| p.dist(*point) < 1e-8), "expected {point:?} in {:?}", found.points);
+    }
+}
+
+#[test]
+fn exact_face_dimensions_pick_the_round_and_flat_overall_bounds() {
+    for frame in dimension_frames() {
+        let (doc, model, _) = dimension_cylinder(true, frame);
+        let basis = Plane::new(Vec3::ZERO, apply_vector(&frame, Vec3::X), apply_vector(&frame, Vec3::Z)).unwrap();
+        let DimensionKind::Faces { a, b, direction } = doc.overall_kind(&model, BODY, &[], &basis, false).unwrap() else {
+            panic!("expected a face-to-face overall dimension");
+        };
+        let got = Lookup::new(&doc, &model).faces(&a, &b, direction, &basis).unwrap();
+        let points = [(-5.0, 0.0), (-5.0, 8.0), (3.0, 0.0), (3.0, 8.0)].map(|(x, z)| apply_point(&frame, Vec3::new(x, 0.0, z)));
+        // The flat face is 8 mm tall on paper. Its two endpoint depths may be either side of the chord.
+        let on_view = |p: Vec3| Vec3::new(p.dot(basis.x), 0.0, p.dot(basis.y));
+        let got = Found { points: got.points.into_iter().map(on_view).collect(), ..got };
+        dimension_points(&got, 8.0, &points.map(on_view));
+    }
+}
+
+#[test]
+fn exact_face_dimensions_read_both_cylinder_silhouettes() {
+    for frame in dimension_frames() {
+        let (doc, model, body) = dimension_cylinder(false, frame);
+        let basis = Plane::new(Vec3::ZERO, apply_vector(&frame, Vec3::X), apply_vector(&frame, Vec3::Z)).unwrap();
+        let index = curved_of(&body).iter().position(|c| matches!(c, Some(Curved::Cylinder(_)))).unwrap();
+        let face = dimension_face(&body, index);
+        assert!(body.cached_mesh().is_none());
+        assert_eq!(doc.seen_cylinder(&model, &face, &basis).unwrap().on, [true; 2]);
+        let got = Lookup::new(&doc, &model).cylinder(&face, &basis).unwrap();
+        let points = [(-5.0, 0.0), (-5.0, 8.0), (5.0, 0.0), (5.0, 8.0)].map(|(x, z)| apply_point(&frame, Vec3::new(x, 0.0, z)));
+        dimension_points(&got, 10.0, &points);
+        assert!(body.cached_mesh().is_none(), "cylinder dimension tessellated the body");
+    }
+}
+
+#[test]
+fn exact_face_dimensions_keep_silhouettes_far_from_the_origin() {
+    let mut frame = crate::IDENTITY;
+    frame[3] = [1e12, 1e12, 0.0, 1.0];
+    let (doc, model, body) = dimension_cylinder(false, frame);
+    let basis = Plane::new(Vec3::ZERO, Vec3::new(0.28, 0.96, 0.0), Vec3::Z).unwrap();
+    let index = curved_of(&body).iter().position(|c| matches!(c, Some(Curved::Cylinder(_)))).unwrap();
+    let face = dimension_face(&body, index);
+    assert!(body.cached_mesh().is_none());
+    assert_eq!(doc.seen_cylinder(&model, &face, &basis).unwrap().on, [true; 2]);
+    assert!(body.cached_mesh().is_none(), "silhouette selection tessellated the body");
+}
+
+#[test]
+fn exact_face_dimensions_reach_the_extrema_of_round_planar_rims() {
+    for frame in dimension_frames() {
+        let (doc, model, body) = dimension_cylinder(false, frame);
+        // The view's horizontal is independent of the seam angle of the circular edges.
+        let across = Vec3::new(0.6, 0.8, 0.0);
+        let basis = Plane::new(Vec3::ZERO, apply_vector(&frame, across), apply_vector(&frame, Vec3::Z)).unwrap();
+        let faces: Vec<_> = (0..body.body.face_count()).filter(|&i| body.body.planar_face(i).is_some()).map(|i| dimension_face(&body, i)).collect();
+        let [a, b] = faces.as_slice() else {
+            panic!("expected two planar caps");
+        };
+        assert!(body.cached_mesh().is_none());
+        let got = Lookup::new(&doc, &model).faces(a, b, LinearDirection::Vertical, &basis).unwrap();
+        let points = [(-5.0, 0.0), (-5.0, 8.0), (5.0, 0.0), (5.0, 8.0)].map(|(x, z)| apply_point(&frame, across * x + Vec3::Z * z));
+        dimension_points(&got, 8.0, &points);
+        assert!(body.cached_mesh().is_none(), "flat face dimension tessellated the body");
+    }
 }
 
 /// The cone with its base of `radius` at z = 0 and its top of `top` (0: an apex) `height` above,
@@ -1405,6 +1569,8 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         last_good: None,
         from_model: None,
         text_height: None,
+        first_end: None,
+        second_end: None,
         length_format: None,
     })]);
     d.validate().unwrap();
@@ -1447,4 +1613,26 @@ fn a_cones_apex_is_the_end_of_its_seam_alone() {
         .collect();
     assert_eq!(alone.len(), 1, "only the seam ends alone: {alone:?}");
     assert!(alone[0].1.len() == 1 && alone[0].1[0].dist(Vec3::new(0.0, 0.0, 20.0)) < 1e-9, "at the apex: {alone:?}");
+}
+
+/// An angle's line (#33251) is saved as an angle's edge always was, bare, or as `{"axis": face}`
+/// for a cylinder's or cone's axis, and reads back as it was saved. An axis with another field, and
+/// an edge wrapped as `{"edge": …}`, are not an angle's line; a face's name past a reference's
+/// limit is refused as an edge's is.
+#[test]
+fn an_angles_line_saves_an_edge_bare_and_an_axis_by_its_face() {
+    let edge = json!({"body": "B", "origin_feature": 1, "name": "F1:front|F1:top"});
+    let axis = json!({"axis": {"body": "B", "origin_feature": 1, "name": "F2:side"}});
+    let read: AngleArm = serde_json::from_value(edge.clone()).unwrap();
+    assert!(matches!(read, AngleArm::Edge(_)), "{read:?}");
+    assert_eq!(serde_json::to_value(&read).unwrap(), edge);
+    let read: AngleArm = serde_json::from_value(axis.clone()).unwrap();
+    assert!(matches!(&read, AngleArm::Axis(line) if line.axis.name == "F2:side"), "{read:?}");
+    assert_eq!(serde_json::to_value(&read).unwrap(), axis);
+    let mut extra = axis.clone();
+    extra["side"] = json!("near");
+    assert!(serde_json::from_value::<AngleArm>(extra).is_err());
+    assert!(serde_json::from_value::<AngleArm>(json!({"edge": edge})).is_err());
+    let long = ModelFace { body: "B".into(), origin_feature: 1, name: "F".repeat(MAX_REFERENCE_NAME_BYTES + 1), path: Vec::new() };
+    assert!(check_arm(&AngleArm::axis(long)).is_err());
 }

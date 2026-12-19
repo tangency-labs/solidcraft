@@ -178,6 +178,7 @@ extrude	false
 extrude_cut	false
 eye	false
 fastener	false
+favorite_look	false
 feature_group	false
 fillet	false
 filter	false
@@ -204,6 +205,7 @@ gusset	false
 gusset_side_center	false
 gusset_side_negative	false
 gusset_side_positive	false
+helix	false
 help	false
 hem	false
 hole	false
