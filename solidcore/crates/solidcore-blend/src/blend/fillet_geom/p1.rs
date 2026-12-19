@@ -1756,7 +1756,8 @@ impl FilletBrep {
     /// Not upstream: the rail of geometry `g`'s side `side` that lies on the face it rolls
     /// on: its main rail, or where that one is a link off the face
     /// ([`FilletEdge::off_face`]), the first of the side's other links that is not. `None`
-    /// where the side has no rail, or none on its face.
+    /// where the side has no rail, or none on its face, and for a `side` that is neither 0
+    /// nor 1, as [`FilletGeom::rail`].
     ///
     /// # Errors
     ///
@@ -1764,10 +1765,10 @@ impl FilletBrep {
     /// that is not a fillet edge.
     pub fn rail_on_face(&self, g: FilletGeomId, side: usize) -> Result<Option<EdgeId>> {
         let geom = self.geom(g)?;
-        let others = if side == 0 {
-            &geom.other_rails1
-        } else {
-            &geom.other_rails2
+        let others = match side {
+            0 => &geom.other_rails1,
+            1 => &geom.other_rails2,
+            _ => return Ok(None),
         };
         for rail in geom.rail(side).into_iter().chain(others.iter().copied()) {
             if !self.fillet_edge(rail)?.off_face {
@@ -4735,6 +4736,25 @@ mod tests {
         geom.other_rails2.push(rails[3]);
         let g = fb.add_geom(geom);
         (fb, g, rails)
+    }
+
+    /// A side's rail on its face is its main rail, or the first of its other links where the
+    /// main rail is off the face; a side that is neither 0 nor 1 has none, as
+    /// [`FilletGeom::rail`] has none: side 1's other links are not its rails.
+    #[test]
+    fn rail_on_face_is_of_side_0_or_1_and_no_other() {
+        let (mut fb, g, rails) = trim_test_geom();
+        assert_eq!(fb.rail_on_face(g, 0).unwrap(), Some(rails[0]));
+        assert_eq!(fb.rail_on_face(g, 1).unwrap(), Some(rails[1]));
+        for main in [rails[0], rails[1]] {
+            fb.fillet_edge_mut(main).unwrap().off_face = true;
+        }
+        assert_eq!(fb.rail_on_face(g, 0).unwrap(), Some(rails[2]));
+        assert_eq!(fb.rail_on_face(g, 1).unwrap(), Some(rails[3]));
+        for side in [2, 3, usize::MAX] {
+            assert_eq!(fb.geom(g).unwrap().rail(side), None);
+            assert_eq!(fb.rail_on_face(g, side).unwrap(), None, "side {side}");
+        }
     }
 
     #[test]

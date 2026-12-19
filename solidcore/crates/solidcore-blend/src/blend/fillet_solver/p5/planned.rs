@@ -512,7 +512,8 @@ impl Recovery<'_> {
         let (a, b) = (start - end, middle - end);
         let axis = a.cross(b);
         let twice_area_squared = axis.dot(axis);
-        if twice_area_squared <= 0.0 {
+        // written to accept: a NaN or an infinite area is refused with a zero one
+        if !(twice_area_squared.is_finite() && twice_area_squared > 0.0) {
             return Err(SolidError::blend_null_defect(
                 OP,
                 "a round's line across is an arc of its ball",
