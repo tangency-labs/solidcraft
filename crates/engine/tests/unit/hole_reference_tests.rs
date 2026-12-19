@@ -301,6 +301,27 @@ fn a_hole_on_the_origin_is_patterned_from_where_a_move_carried_it() {
     bore_at(&s, 35.0, -3.0, 10.0);
 }
 
+/// #34880 review: a Move that turns the body carries holes placed from the origin and the axes
+/// with it, as it carries a hole placed from edges: the plate turned 90 degrees about Z, the hole
+/// 5, -3 from the origin is at (3, 5), the one 12 from the Y axis and 7 from the X axis at
+/// (-7, 12), and the one 5 mm in from the right edge (x = 50), on the X axis, at (0, 45).
+#[test]
+fn holes_on_the_origin_and_axes_turn_with_a_move() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 70, "width": 40, "height": 10, "corner": [-20, -20, 0], "body_name": "Plate"}));
+    let at = |x: f64, y: f64, references: Value| json!({"position": [x, y, 10], "diameter": 5, "depth": 4, "references": references});
+    run(&mut s, "solid.hole", at(10.0, 8.0, json!([{"origin": true, "offset": [5, -3]}])));
+    run(&mut s, "solid.hole", at(10.0, 8.0, json!([{"axis": "y", "distance": 12}, {"axis": "x", "distance": 7}])));
+    run(&mut s, "solid.hole", at(40.0, 8.0, json!([{"edge": [50, 10, 10], "distance": 5}, {"axis": "x", "distance": 0}])));
+    run(&mut s, "solid.move", json!({"bodies": ["Plate"], "angle": "90 deg"}));
+    for f in &s.doc.features {
+        assert!(s.model.result(f.id).is_some_and(|r| r.error.is_none()), "{}: {:?}", f.name, s.model.result(f.id).map(|r| &r.error));
+    }
+    bore_at(&s, 3.0, 5.0, 10.0);
+    bore_at(&s, -7.0, 12.0, 10.0);
+    bore_at(&s, 0.0, 45.0, 10.0);
+}
+
 #[test]
 fn a_datum_reference_that_cannot_place_a_hole_is_refused() {
     let mut s = plate();
