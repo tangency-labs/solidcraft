@@ -267,7 +267,7 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
     let mut scratch = s.scratch();
     scratch.forms_prototype = Some(Box::new(source.as_ref().clone()));
     type Preview = (&'static str, bool, fn(&mut Session, &Value) -> Result<Value>);
-    let operations: [Preview; 10] = [
+    let operations: [Preview; 11] = [
         ("extrude", args.extrude.is_some(), extrude::create),
         ("revolve", args.revolve.is_some(), revolve::create),
         ("pipe", args.pipe.is_some(), pipe::create),
