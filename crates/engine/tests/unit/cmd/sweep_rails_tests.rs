@@ -159,7 +159,11 @@ fn a_rail_ending_level_with_a_bending_path_is_followed_to_its_end() {
     let at = |sin: f64, cos: f64, dx: f64| json!([100.0 - 100.0 * cos + dx, -100.0 * sin]);
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Bend"}));
     run(&mut s, "sketch.arc.three_point", json!({"start": [0, 0], "through": at(sin10, cos10, 0.0), "end": at(sin20, cos20, 0.0), "id": "bend"}));
-    run(&mut s, "sketch.arc.three_point", json!({"start": [-10, 0], "through": at(sin10, cos10, -10.0), "end": at(sin20, cos20, -10.0), "id": "beside"}));
+    run(
+        &mut s,
+        "sketch.arc.three_point",
+        json!({"start": [-10, 0], "through": at(sin10, cos10, -10.0), "end": at(sin20, cos20, -10.0), "id": "beside"}),
+    );
     let (sin5, cos5) = 5f64.to_radians().det_sin_cos();
     run(&mut s, "sketch.arc.three_point", json!({"start": [-10, 0], "through": at(sin5, cos5, -10.0), "end": at(sin10, cos10, -10.0), "id": "half"}));
     run(&mut s, "sketch.finish", json!({}));
