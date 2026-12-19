@@ -6,6 +6,15 @@ use super::*;
 const BLOCK_FCSTD: &[u8] = include_bytes!("fixtures/block.FCStd");
 /// The same box as a Rhino 7 file, its object named "Block" (`fixtures/make_block_3dm.py`).
 const BLOCK_3DM: &[u8] = include_bytes!("fixtures/block.3dm");
+/// cadmpeg's Creo test files (Apache-2.0, synthetic: made byte by byte for cadmpeg's Creo codec
+/// tests, `crates/cadmpeg-codec-creo/tests/golden/fixtures` at v0.7.3). A solid tetrahedron of
+/// four planes, its corners at the origin, (1, 0, 0), (0, 0.5, 0) and (0, 0, 0.5) mm.
+const TETRA_PRT: &[u8] = include_bytes!("fixtures/creo/closed_plane_intersection_brep.prt");
+/// An assembly placing the part `BRACKET` twice and the subassembly `SUBASM` once, each a file of
+/// its own that the assembly names.
+const MEMBERS_ASM: &[u8] = include_bytes!("fixtures/creo/assembly_member_table.prt");
+/// A Creo part with no geometry.
+const EMPTY_PRT: &[u8] = include_bytes!("fixtures/creo/empty_part.prt");
 
 /// cadmpeg's example model, a 10 mm cube from the origin to (10, 10, 10), written by cadmpeg's
 /// writer for `codec` at `target`.
@@ -104,7 +113,13 @@ fn formats_name_their_extensions() {
     let names: Vec<(&str, &[&str])> = formats().iter().map(|f| (f.name, f.extensions)).collect();
     assert_eq!(
         names,
-        [("FreeCAD", &["fcstd"][..]), ("Rhino", &["3dm"][..]), ("OpenUSD", &["usd", "usda", "usdc", "usdz"][..]), ("IGES", &["igs", "iges"][..])]
+        [
+            ("FreeCAD", &["fcstd"][..]),
+            ("Rhino", &["3dm"][..]),
+            ("OpenUSD", &["usd", "usda", "usdc", "usdz"][..]),
+            ("IGES", &["igs", "iges"][..]),
+            ("Creo", &["prt", "asm"][..])
+        ]
     );
     for f in formats() {
         assert_eq!(f.format.info(), f);
@@ -118,6 +133,8 @@ fn detects_each_format_from_its_contents() {
     assert_eq!(detect(BLOCK_3DM), Some(Format::Rhino));
     assert_eq!(detect(&box_iges()), Some(Format::Iges));
     assert_eq!(detect(&cube_usda()), Some(Format::Usd));
+    assert_eq!(detect(TETRA_PRT), Some(Format::Creo));
+    assert_eq!(detect(MEMBERS_ASM), Some(Format::Creo));
     let step = cube_written(cadmpeg_registry::Format::Step, "ap242e1");
     assert_eq!(detect(&step), None, "STEP is read by our own reader");
     assert_eq!(detect(b"not a CAD file"), None);
@@ -188,7 +205,7 @@ fn an_openusd_cube_reads_as_one_solid() {
 fn other_contents_and_large_files_are_refused() {
     let e = import(BLOCK_3DM, Format::FreeCad, &ImportOptions::new("block.FCStd")).unwrap_err();
     assert!(matches!(&e, ExchangeError::WrongFormat(m) if m == "block.FCStd: rhino files are not supported here"), "{e:?}");
-    for format in [Format::FreeCad, Format::Rhino, Format::Usd, Format::Iges] {
+    for format in [Format::FreeCad, Format::Rhino, Format::Usd, Format::Iges, Format::Creo] {
         let e = import(b"not a CAD file", format, &ImportOptions::new("x")).unwrap_err();
         assert!(matches!(e, ExchangeError::WrongFormat(_) | ExchangeError::Unreadable(_)), "{format:?}: {e:?}");
     }
@@ -196,11 +213,109 @@ fn other_contents_and_large_files_are_refused() {
     assert!(matches!(import(BLOCK_3DM, Format::Rhino, &small), Err(ExchangeError::TooLarge(_))));
 }
 
+/// The tetrahedron's volume, 1 × 0.5 × 0.5 / 6 mm³, from its corners.
+const TETRA_VOLUME: f64 = 1.0 * 0.5 * 0.5 / 6.0;
+
+/// A Creo part's solid: the tetrahedron, four faces, six edges and four corners, its volume the
+/// closed form's, under a root named after the file.
+#[test]
+fn a_creo_part_reads_as_one_solid() {
+    let imported = import(TETRA_PRT, Format::Creo, &ImportOptions::new("dir/tetra.prt")).unwrap();
+    assert_eq!(imported.format, Format::Creo);
+    assert_eq!(imported.records.system, "Creo");
+    assert_eq!(imported.records.tree.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["tetra"]);
+    let bodies = imported_bodies(&imported);
+    assert_eq!(bodies.len(), 1, "{:?} {:?}", imported.records.warnings, imported.warnings);
+    let (v, counts) = bodies[0];
+    assert!((v - TETRA_VOLUME).abs() < 1e-9, "volume {v}, want {TETRA_VOLUME}");
+    assert_eq!(counts, [4, 6, 4], "faces, edges, vertices");
+}
+
+/// The files beside an assembly, by name: `BRACKET` is the tetrahedron, saved as version 2;
+/// `SUBASM` is not there.
+fn beside_members() -> Siblings {
+    Siblings(std::sync::Arc::new(|object: &str, ext: &str| {
+        (object == "BRACKET" && ext == "prt").then(|| ("BRACKET.prt.2".to_string(), TETRA_PRT.to_vec()))
+    }))
+}
+
+/// A Creo assembly's part, a file of its own, comes in at each of its two placements: the first
+/// keeps the part's record and the second is a copy of it, each placed as the assembly says, both
+/// the tetrahedron's volume. The subassembly whose file is not there is left out, saying so.
+#[test]
+fn a_creo_assembly_places_its_parts_from_their_files() {
+    let options = ImportOptions { siblings: Some(beside_members()), ..ImportOptions::new("top.asm") };
+    let imported = import(MEMBERS_ASM, Format::Creo, &options).unwrap();
+    let r = &imported.records;
+    assert_eq!(r.bodies.len(), 2, "{:?}", r.warnings);
+    assert!(r.bodies[0].brep.is_some() && r.bodies[0].copy_of.is_none());
+    assert_eq!(r.bodies[1].copy_of, Some(0));
+    // Column-major: the last column is where each placement puts the part's origin.
+    let origin = |k: usize| r.bodies[k].placement.unwrap()[3];
+    assert_eq!(origin(0), [340.0, 408.0, 0.0, 1.0]);
+    assert_eq!(origin(1), [-355.0, 2.5, 619.0, 1.0]);
+    // The assembly's own model name is the root, its components under it.
+    assert_eq!(r.bodies[0].path, ["TOP_ASSY", "BRACKET"]);
+    assert_eq!(r.tree.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["TOP_ASSY"]);
+    let components = &r.tree[0].children;
+    assert_eq!(components.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["SUBASM", "BRACKET", "BRACKET"]);
+    assert!(components[0].bodies.is_empty());
+    assert_eq!((components[1].bodies.as_slice(), components[2].bodies.as_slice()), (&[0][..], &[1][..]));
+    assert_eq!(components[1].transform[3], [340.0, 408.0, 0.0, 1.0]);
+    assert!(r.warnings.iter().any(|w| w.contains("SUBASM.asm") && w.contains("not found")), "{:?}", r.warnings);
+    let bodies = imported_bodies(&imported);
+    assert_eq!(bodies.len(), 2);
+    for (v, counts) in bodies {
+        assert!((v - TETRA_VOLUME).abs() < 1e-9, "volume {v}");
+        assert_eq!(counts, [4, 6, 4]);
+    }
+}
+
+/// With no files beside it to read (the browser), an assembly has nothing to import and says why;
+/// a part with no geometry is refused too.
+#[test]
+fn a_creo_file_with_nothing_to_read_is_refused() {
+    let e = import(MEMBERS_ASM, Format::Creo, &ImportOptions::new("top.asm")).unwrap_err();
+    assert!(matches!(&e, ExchangeError::NothingToImport(_)), "{e:?}");
+    let e = import(EMPTY_PRT, Format::Creo, &ImportOptions::new("empty.prt")).unwrap_err();
+    assert!(matches!(&e, ExchangeError::NothingToImport(_)), "{e:?}");
+}
+
+/// A part that places itself (an assembly named as its own component) is left out, not read
+/// forever.
+#[test]
+fn a_creo_assembly_that_places_itself_ends() {
+    let siblings = Siblings(std::sync::Arc::new(|_: &str, _: &str| Some(("top.asm".to_string(), MEMBERS_ASM.to_vec()))));
+    let options = ImportOptions { siblings: Some(siblings), ..ImportOptions::new("top.asm") };
+    let e = import(MEMBERS_ASM, Format::Creo, &options).unwrap_err();
+    assert!(matches!(&e, ExchangeError::NothingToImport(m) if m.contains("places itself")), "{e:?}");
+}
+
+/// A Creo file cut short or with its sections overwritten is refused or read, never a panic.
+#[test]
+fn a_corrupt_creo_file_is_refused() {
+    let cut = &TETRA_PRT[..TETRA_PRT.len() / 2];
+    let e = import(cut, Format::Creo, &ImportOptions::new("cut.prt")).unwrap_err();
+    assert!(matches!(e, ExchangeError::Unreadable(_) | ExchangeError::NothingToImport(_)), "{e:?}");
+    let mut garbled = TETRA_PRT.to_vec();
+    for b in garbled.iter_mut().skip(40) {
+        *b = 0xff;
+    }
+    let e = import(&garbled, Format::Creo, &ImportOptions::new("garbled.prt")).unwrap_err();
+    assert!(matches!(e, ExchangeError::Unreadable(_) | ExchangeError::NothingToImport(_)), "{e:?}");
+}
+
 /// Cut, flipped and empty files of each format are refused or read, never a panic.
 #[test]
 fn hostile_files_never_panic() {
-    let files =
-        [(Format::FreeCad, BLOCK_FCSTD.to_vec()), (Format::Rhino, BLOCK_3DM.to_vec()), (Format::Iges, box_iges()), (Format::Usd, cube_usda())];
+    let files = [
+        (Format::FreeCad, BLOCK_FCSTD.to_vec()),
+        (Format::Rhino, BLOCK_3DM.to_vec()),
+        (Format::Iges, box_iges()),
+        (Format::Usd, cube_usda()),
+        (Format::Creo, TETRA_PRT.to_vec()),
+        (Format::Creo, MEMBERS_ASM.to_vec()),
+    ];
     for (format, bytes) in files {
         let mut cases = vec![Vec::new(), bytes.iter().map(|b| !b).collect::<Vec<u8>>()];
         for cut in [1, 2, 3, 5, 8] {

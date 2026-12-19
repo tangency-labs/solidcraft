@@ -92,6 +92,61 @@ fn extensions() {
         assert!(!is_native_cad_path(other), "{other}");
     }
     assert!(crate::is_step_path("c.FCStd") && crate::is_step_path("c.3dm"), "read as an Import feature like STEP and IGES");
+    // Creo: parts and assemblies, each version saved as a file of its own.
+    for creo in ["a/Part.PRT", "top.asm", "part.prt.3", "TOP.ASM.12"] {
+        assert!(is_native_cad_path(creo) && crate::is_creo_path(creo) && crate::is_step_path(creo), "{creo}");
+    }
+    for other in ["part.3", "part.step.2", "c.prt.x", "prt"] {
+        assert!(!crate::is_creo_path(other), "{other}");
+    }
+    assert_eq!(crate::creo_unversioned("dir/part.prt.3"), "dir/part.prt");
+    assert_eq!(crate::creo_unversioned("model.step.2"), "model.step.2");
+}
+
+/// cadmpeg's synthetic Creo test files (Apache-2.0, `crates/cadmpeg/src/fixtures/creo`): a solid
+/// tetrahedron of volume 1 × 0.5 × 0.5 / 6 mm³, an assembly placing the part `BRACKET` twice and
+/// the subassembly `SUBASM` once, and a part with no geometry.
+const TETRA_PRT: &[u8] = include_bytes!("../../../cadmpeg/src/fixtures/creo/closed_plane_intersection_brep.prt");
+const MEMBERS_ASM: &[u8] = include_bytes!("../../../cadmpeg/src/fixtures/creo/assembly_member_table.prt");
+const EMPTY_PRT: &[u8] = include_bytes!("../../../cadmpeg/src/fixtures/creo/empty_part.prt");
+
+/// A Creo assembly opened from a folder reads the part it places from the file beside it, the
+/// latest version of it (version 2 holds the tetrahedron, version 1 nothing), whichever reader is
+/// chosen: two placements of one solid, a component for each. Without the folder (the browser
+/// passes a bare name) nothing can be read, and the message says why.
+#[test]
+fn a_creo_assembly_reads_its_parts_from_its_folder() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-creo-assembly-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("top.asm.4"), MEMBERS_ASM).unwrap();
+    std::fs::write(dir.join("bracket.prt.1"), EMPTY_PRT).unwrap();
+    std::fs::write(dir.join("Bracket.PRT.2"), TETRA_PRT).unwrap();
+    let file = dir.join("top.asm.4").to_string_lossy().to_string();
+    for reader in [crate::StepReader::SolidCraft, crate::StepReader::Cadmpeg] {
+        let sf =
+            crate::step_import_feature_read(MEMBERS_ASM, &file, crate::StepNames::default(), reader).unwrap_or_else(|e| panic!("{reader:?}: {e}"));
+        assert_eq!(sf.import.bodies.len(), 2, "{reader:?}: {:?}", sf.warnings);
+        for b in &sf.import.bodies {
+            let v = solidcraft_kernel::measure(&b.body).unwrap().volume;
+            assert!((v - 1.0 * 0.5 * 0.5 / 6.0).abs() < 1e-9, "{reader:?}: volume {v}");
+            assert_eq!(b.body.face_count(), 4);
+        }
+        assert!(matches!(&sf.kind, solidcraft_doc::FeatureKind::Import { file, records: Some(_), .. } if file == "top.asm"), "{reader:?}");
+        assert!(sf.warnings.iter().any(|w| w.contains("SUBASM.asm") && w.contains("not found")), "{:?}", sf.warnings);
+    }
+    let e = native_cad_records(MEMBERS_ASM, "top.asm").expect_err("no folder");
+    assert!(e.starts_with("top.asm") && e.contains("no files beside the assembly"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Creo part is read whatever its version number, and a cut one is refused naming the file.
+#[test]
+fn a_creo_part_imports_and_a_cut_one_is_refused() {
+    let sf = crate::step_import_feature_read(TETRA_PRT, "tetra.prt.7", crate::StepNames::default(), crate::StepReader::SolidCraft).unwrap();
+    assert_eq!(sf.import.bodies.len(), 1);
+    assert_eq!(sf.name, "tetra");
+    let e = native_cad_records(&TETRA_PRT[..TETRA_PRT.len() / 2], "cut.prt").expect_err("cut");
+    assert!(e.starts_with("cut.prt"), "{e}");
 }
 
 #[test]
