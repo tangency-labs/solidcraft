@@ -223,6 +223,8 @@ pub fn state_for_link<'a>(
 /// A resolved link: its geometry in sketch coordinates and the (possibly moved) reference.
 #[derive(Clone, Debug)]
 pub struct Resolved {
+    /// Number of exact faces whose section had to use the display mesh.
+    pub section_mesh_faces: usize,
     pub geom: Vec<LinkGeom>,
     /// 3D curves (world coordinates).
     pub wires: Vec<Vec<Vec3>>,
@@ -1000,6 +1002,7 @@ fn resolve_uncached(
     in_space: bool,
 ) -> Result<Resolved> {
     let lost = |what: &str| DocError::Invalid(format!("{what} no longer exists"));
+    let mut section_mesh_faces = 0;
     let mut moved = false;
     let mut face_index = None;
     let mut edge_index = None;
@@ -1088,7 +1091,11 @@ fn resolve_uncached(
         LinkSource::Body { body } => {
             let b = st.body(body).ok_or_else(|| lost(&format!("body {body}")))?;
             match kind {
-                LinkKind::Intersect => body_section(b, plane, || b.mesh())?,
+                LinkKind::Intersect => {
+                    let (geometry, fallback_faces) = body_section(b, plane, || b.mesh())?;
+                    section_mesh_faces = fallback_faces;
+                    geometry
+                }
                 _ => {
                     let mesh = b.mesh();
                     match exact_silhouette(b, plane) {
@@ -1349,7 +1356,18 @@ fn resolve_uncached(
     } else {
         edge_names
     };
-    Ok(Resolved { geom: merge_split_circles(geom), wires, exact, source, moved, face_index, edge_index, vertex_index, edge_names })
+    Ok(Resolved {
+        section_mesh_faces,
+        geom: merge_split_circles(geom),
+        wires,
+        exact,
+        source,
+        moved,
+        face_index,
+        edge_index,
+        vertex_index,
+        edge_names,
+    })
 }
 
 /// An origin axis (`X`, `Y`, `Z`) or a component origin's axis by its datum key (#15086), where
@@ -2613,6 +2631,7 @@ fn resolve_named_edge(st: &ModelState, plane: &Plane, kind: LinkKind, body: &str
     }
     let source = LinkSource::Edge { body: body.into(), at };
     let resolved = Resolved {
+        section_mesh_faces: 0,
         geom: merge_split_circles(geom),
         wires,
         exact,
@@ -2635,6 +2654,7 @@ fn resolve_named_vertex(plane: &Plane, kind: LinkKind, body: &str, index: usize,
     let (mut wires, mut exact) = (Vec::new(), Vec::new());
     let geom = include_point(plane, kind, at, in_space, &mut wires, &mut exact);
     Ok(Resolved {
+        section_mesh_faces: 0,
         geom,
         wires,
         exact,
@@ -2706,6 +2726,7 @@ fn resolve_named_face(
         return Err(DocError::Invalid("named face projects to nothing on this sketch plane".into()));
     }
     let resolved = Resolved {
+        section_mesh_faces: 0,
         geom,
         wires,
         exact,
@@ -2850,6 +2871,7 @@ pub fn resolve_face_indices(
         return Err(DocError::Invalid("anchored projection aggregate work limit exceeded".into()));
     }
     let selected: std::collections::BTreeSet<_> = indices.iter().copied().collect();
+    let mut section_mesh_faces = 0;
     let mut geometry = Vec::new();
     let mut edge_names = Vec::new();
     let mut wires = Vec::new();
@@ -2862,7 +2884,10 @@ pub fn resolve_face_indices(
         for (index, exact) in faces.iter().zip(exact_face_sections(body, plane, &faces)?) {
             match exact {
                 Some(exact) => geometry.extend(exact),
-                None => geometry.extend(section(plane, &mesh, Some(*index), shaded_flat(body))),
+                None => {
+                    section_mesh_faces += usize::from(!body.body.is_mesh());
+                    geometry.extend(section(plane, &mesh, Some(*index), shaded_flat(body)));
+                }
             }
         }
     } else {
@@ -2952,6 +2977,7 @@ pub fn resolve_face_indices(
         return Err(lost("anchored projection boundaries"));
     }
     let resolved = Resolved {
+        section_mesh_faces,
         geom: merge_split_circles(geometry),
         wires,
         exact,
@@ -2966,6 +2992,16 @@ pub fn resolve_face_indices(
         cache_insert(lookup, resolved.clone());
     }
     Ok(resolved)
+}
+
+/// Diagnostic metadata only: it never changes the section or its matching policy.
+fn section_mesh_warning(faces: usize, source: &LinkSource, doc: &Document) -> Option<String> {
+    (faces > 0).then(|| {
+        format!(
+            "projected {}: {faces} faces were cut from the display mesh because their exact section could not be made",
+            source.describe_with(&|id| doc.feature_label(id))
+        )
+    })
 }
 
 /// Whether nothing outside sketch `id` names its curves: every feature built from it takes the
@@ -3645,6 +3681,7 @@ pub(crate) fn refresh_sketch_links_with(
                     );
                 }
                 Ok(Resolved {
+                    section_mesh_faces: 0,
                     geom: out.geom,
                     wires: Vec::new(),
                     exact: Vec::new(),
@@ -3781,6 +3818,7 @@ pub(crate) fn refresh_sketch_links_with(
                 }
                 match updated {
                     Ok(update) => {
+                        warn.extend(section_mesh_warning(r.section_mesh_faces, &l.source, doc));
                         if let Some(m) = &motion {
                             for i in sk.link_points(&l.id) {
                                 if let Some(p) = sk.points.get_mut(i) {
@@ -5549,11 +5587,12 @@ fn section_curve_links(
 
 /// Section of a whole body by `plane` (#29763), face by face from its exact geometry: the faces
 /// [`revolved_section`] knows, with the ends they share welded, then every other face
-/// ([`exact_face_section`]). Triangles are cut only for a mesh body.
-fn body_section(body: &crate::ModelBody, plane: &Plane, mesh: impl FnOnce() -> std::sync::Arc<Mesh>) -> Result<Vec<LinkGeom>> {
+/// ([`exact_face_section`]). Returns the number of exact faces cut from triangles as a fallback.
+fn body_section(body: &crate::ModelBody, plane: &Plane, mesh: impl FnOnce() -> std::sync::Arc<Mesh>) -> Result<(Vec<LinkGeom>, usize)> {
     if body.body.is_mesh() {
-        return Ok(section(plane, &mesh(), None, shaded_flat(body)));
+        return Ok((section(plane, &mesh(), None, shaded_flat(body)), 0));
     }
+    let mut section_mesh_faces = 0;
     let (mut revolved, mut others) = (Vec::new(), Vec::new());
     let mut remaining = Vec::new();
     for index in 0..body.body.face_count() {
@@ -5591,6 +5630,7 @@ fn body_section(body: &crate::ModelBody, plane: &Plane, mesh: impl FnOnce() -> s
                 }
             }
         }
+        section_mesh_faces = from_mesh.len();
         if !from_mesh.is_empty() {
             others.extend(section_with_faces(plane, &mesh(), SectionFaces::Within(&from_mesh), shaded_flat(body)));
         }
@@ -5598,7 +5638,7 @@ fn body_section(body: &crate::ModelBody, plane: &Plane, mesh: impl FnOnce() -> s
     // The ends two faces' pieces share, found from each face's own edge, as one point.
     solidcraft_kernel::weld_section_ends(&body.body, &mut revolved);
     let pieces = axial_pieces_to_link_geom(revolved, plane).into_iter().chain(others).map(outline_piece).collect();
-    Ok(solidcraft_kernel::projection::drop_coincident(pieces, body.body.tolerance()).into_iter().map(link_of_piece).collect())
+    Ok((solidcraft_kernel::projection::drop_coincident(pieces, body.body.tolerance()).into_iter().map(link_of_piece).collect(), section_mesh_faces))
 }
 
 /// Which B-rep faces of a display mesh [`section_with_faces`] emits section segments for.
@@ -6839,6 +6879,36 @@ mod projection_cache_tests {
     use std::collections::BTreeSet;
 
     #[test]
+    fn section_fallback_note_survives_cache_and_reaches_link_refresh() {
+        let mut doc = Document::new("section fallback warning");
+        doc.add_feature(box_feature(Vec3::ZERO, "10", "10", "10"), Some("Box")).unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+        let source = LinkSource::Body { body: "Body1".into() };
+        let plane = Plane { origin: Vec3::new(0., 0., 5.), ..Plane::XY };
+        let values = BTreeMap::new();
+        let mut resolved = resolve(&doc, &values, &state, &plane, LinkKind::Intersect, &source).unwrap();
+        let mut sketch = Sketch::new();
+        sketch.add_link(LinkKind::Intersect, source.clone(), &resolved.geom).unwrap();
+        assert!(refresh_links(&doc, &values, &state, &plane, &mut sketch).unwrap().is_empty());
+
+        // Supply the diagnostic independently of kernel failure modes. The geometry stays exact;
+        // this tests the note's cache and refresh plumbing without a fragile failing surface.
+        resolved.section_mesh_faces = 2;
+        let skip = BTreeSet::new();
+        let lookup = cache_lookup(&state, &plane, LinkKind::Intersect, false, &source, &skip).unwrap();
+        cache_insert(&lookup, resolved);
+        let expected = format!(
+            "projected {}: 2 faces were cut from the display mesh because their exact section could not be made",
+            source.describe_with(&|id| doc.feature_label(id))
+        );
+        for _ in 0..2 {
+            assert_eq!(refresh_links(&doc, &values, &state, &plane, &mut sketch).unwrap(), vec![expected.clone()]);
+        }
+    }
+
+    #[test]
     fn exact_sections_and_iso_curves_ignore_reference_tessellation() {
         let body = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
         let doc = Document::new("exact sections");
@@ -6854,7 +6924,8 @@ mod projection_cache_tests {
             let model = crate::ModelBody::new("B".into(), body.clone(), 1).with_reference_mesh_for_test(mesh);
             // On y = 6, x² + 6² = 10² gives x = ±8 exactly; caps give z = 0,20.
             let plane = Plane { origin: Vec3::new(0., 6., 0.), x: Vec3::X, y: Vec3::Z };
-            let cut = body_section(&model, &plane, || model.mesh()).unwrap();
+            let (cut, fallback_faces) = body_section(&model, &plane, || model.mesh()).unwrap();
+            assert_eq!(fallback_faces, 0);
             let mut ends = Vec::new();
             for piece in &cut {
                 let LinkGeom::Line(a, b) = piece else { panic!("{cut:?}") };
@@ -7330,6 +7401,7 @@ mod projection_cache_tests {
         let live_body = live_state.body("Body1").unwrap();
 
         let make_resolved = |wire_pts: usize, tag: f64| Resolved {
+            section_mesh_faces: 0,
             geom: vec![LinkGeom::Line(Vec2::ZERO, Vec2::new(tag, 0.0))],
             wires: vec![vec![Vec3::new(tag, 0.0, 0.0); wire_pts]],
             exact: Vec::new(),
