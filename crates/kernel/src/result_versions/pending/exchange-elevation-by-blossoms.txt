@@ -1,1 +1,0 @@
-exchange: STEP import and Repair Part heal curve cusps by joining pieces raised to one degree (refine_exact_union); a spline with a very short knot span beside longer ones (1000x) is now raised exactly instead of moving by up to ~0.3 (#33567)
