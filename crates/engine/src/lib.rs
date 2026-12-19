@@ -5055,7 +5055,8 @@ impl Session {
 
     /// Hidden construction geometry stays hidden when the design renames it, or undo or redo
     /// gives it another name (#4353): the hidden list keeps it by name. A name another
-    /// construction still has (one in another component) stays listed beside the new one.
+    /// construction still has (one in another component) stays listed beside the new one. A
+    /// deleted construction's name leaves the list: the next construction takes that name.
     fn follow_construction_renames(&mut self, previous: &Document) {
         if self.visibility.hidden_origin.is_empty() {
             return;
@@ -5068,15 +5069,24 @@ impl Session {
                 renamed.entry(f.name.as_str()).or_default().push(new);
             }
         }
-        if !self.visibility.hidden_origin.iter().any(|h| renamed.contains_key(h.as_str())) {
+        let held: std::collections::HashSet<&str> = names.values().copied().collect();
+        // An origin item (a design's, or a placement's key such as `o:2/origin/X`) is listed under
+        // its own name, which no delete frees, even when a construction was given the same name.
+        let deleted: std::collections::HashSet<&str> = previous
+            .features
+            .iter()
+            .filter(|f| f.kind.is_construction() && !names.contains_key(&f.id))
+            .map(|f| f.name.as_str())
+            .filter(|name| !held.contains(name) && !origins::ITEMS.contains(name) && origins::item(name).is_none())
+            .collect();
+        if !self.visibility.hidden_origin.iter().any(|h| renamed.contains_key(h.as_str()) || deleted.contains(h.as_str())) {
             return;
         }
-        let held: std::collections::HashSet<&str> = names.values().copied().collect();
         let mut seen = std::collections::HashSet::new();
         let mut hidden = Vec::new();
         for name in &self.visibility.hidden_origin {
             let new = renamed.get(name.as_str());
-            let old = (new.is_none() || held.contains(name.as_str())).then_some(name.as_str());
+            let old = (held.contains(name.as_str()) || new.is_none() && !deleted.contains(name.as_str())).then_some(name.as_str());
             for n in old.into_iter().chain(new.into_iter().flatten().copied()) {
                 if seen.insert(n) {
                     hidden.push(n.to_string());
