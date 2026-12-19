@@ -964,7 +964,7 @@ volume, mass and body count; check `ok` and `diagnostics` before applying any ca
 ```
 
 Apply the selected values separately with `parameters.change {changes}` if you intend to
-edit the design. Use `describe_command` for the input and output schemas.
+edit the design. Use `describe_command` (with `schemas: true` for the full input and output schemas).
 
 ### Body labels in screenshots
 
