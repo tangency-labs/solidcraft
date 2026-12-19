@@ -612,8 +612,17 @@ fn cope(member: Traced, c: &Cope, gap: f64, out: Vec3, keep: Vec3, past: Vec3, n
             (member, pieces)
         }
         None if body.is_surface() => {
-            let pieces = kernel::split_body_by_sheet_where_it_cuts(&member.body, body, 0)?.ok_or_else(across)?;
-            (member, pieces)
+            // Offset across a sharp corner, a surface body's faces move apart into two separate sheets that the
+            // kernel's split refuses (#35163): the target moved back along the member by the gap cuts instead.
+            let split = match kernel::split_body_by_sheet_where_it_cuts(&member.body, body, 0) {
+                Err(_) if gap > 0.0 && c.face.is_none() => {
+                    let back = Vec3::new(-out.x * gap, -out.y * gap, -out.z * gap);
+                    let moved = kernel::transform(&c.body, back, Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.0)?;
+                    kernel::split_body_by_sheet_where_it_cuts(&member.body, &moved, 0)?
+                }
+                split => split?,
+            };
+            (member, split.ok_or_else(across)?)
         }
         None => {
             let mut left = member;
