@@ -205,6 +205,84 @@ pub fn surface(s: &Surface, domain: [[f64; 2]; 2]) -> Option<(Surface, [[f64; 2]
     surface_within(s, domain, 0.0)
 }
 
+/// A plane's bilinear net over the box `[u, v]`, `at` the plane's point at a parameter: the knots
+/// each way and the control points `[[at(u0, v0), at(u0, v1)], [at(u1, v0), at(u1, v1)]]` at the
+/// box's corners. Bilinear interpolation of an affine map is that map, so the net is the plane on
+/// its own parameters. The one builder of a plane's spline: the record's form ([`plane`], on the
+/// box its face's trims reach) and the kernel's skew plane (`surface::from_parameters`, on the
+/// face's box grown by an eighth each way, having no trims to go by). `None` for a box that is not
+/// finite with positive width each way, or a corner `at` has no point for.
+pub fn bilinear<P>(
+    u: [f64; 2],
+    v: [f64; 2],
+    mut at: impl FnMut(f64, f64) -> Option<P>,
+) -> Option<([f64; 4], [f64; 4], [[P; 2]; 2])> {
+    if !(valid_interval(u) && valid_interval(v)) {
+        return None;
+    }
+    let rows = [
+        [at(u[0], v[0])?, at(u[0], v[1])?],
+        [at(u[1], v[0])?, at(u[1], v[1])?],
+    ];
+    Some(([u[0], u[0], u[1], u[1]], [v[0], v[0], v[1], v[1]], rows))
+}
+
+/// The box a face's trims reach in its surface's parameters: `domain` grown to hold every one of
+/// `controls`, its pcurves' control points as homogeneous `[u·w, v·w, w]` (a polynomial pcurve's
+/// with `w = 1`). A B-spline lies in the convex hull of its control points, and a rational one
+/// with positive weights in that of its dehomogenised points `(u, v)`, so every point of those
+/// pcurves is in the box; a face whose pcurves stay in its box reaches its box. The box [`plane`]
+/// takes. `None` for a weight not positive or a coordinate not finite.
+pub fn reach(
+    domain: [[f64; 2]; 2],
+    controls: impl IntoIterator<Item = [f64; 3]>,
+) -> Option<[[f64; 2]; 2]> {
+    let [mut u, mut v] = domain;
+    for [x, y, w] in controls {
+        if !(w.is_finite() && w > 0.0) {
+            return None;
+        }
+        let p = [x / w, y / w];
+        if !(p[0].is_finite() && p[1].is_finite()) {
+            return None;
+        }
+        u = [u[0].min(p[0]), u[1].max(p[0])];
+        v = [v[0].min(p[1]), v[1].max(p[1])];
+    }
+    Some([u, v])
+}
+
+/// The NURBS form of a plane over `reach` (in the plane's own parameters: the box the face's
+/// trims reach, its own box and every pcurve within it): the degree-1 B-spline whose four control
+/// points are the plane's own points ([`SurfaceEval::point`]) at the corners of `reach`
+/// ([`bilinear`]). A plane is affine in (u, v), and bilinear interpolation of an affine map is that
+/// map, so the form has the plane's own parameters: the face's box and pcurves stay as they are
+/// on it, and a pcurve running a hair past the face's box is still on the net, not clamped to its
+/// edge. A face whose trims stay within its box has `reach` its box, so its net is the face's
+/// own, untrimmed (as the net edits take it). Its points differ from the plane's only by the
+/// rounding of evaluating the four corners and blending them (a few units in the last place of
+/// the coordinates). `None` for another surface, or a box that is not finite with positive width
+/// each way. The other analytic surfaces' forms are [`surface`]'s.
+pub fn plane(s: &Surface, reach: [[f64; 2]; 2]) -> Option<Surface> {
+    if !matches!(s, Surface::Plane { .. } | Surface::PlaneThrough { .. }) {
+        return None;
+    }
+    let eval = SurfaceEval::new(s).ok()?;
+    let at = |u: f64, v: f64| {
+        let p = eval.point([u, v])?;
+        [p.x, p.y, p.z]
+            .iter()
+            .all(|c| c.is_finite())
+            .then_some([p.x, p.y, p.z])
+    };
+    let (u_knots, v_knots, [[a, b], [c, d]]) = bilinear(reach[0], reach[1], at)?;
+    Some(Surface::Spline {
+        u_knots: u_knots.to_vec(),
+        v_knots: v_knots.to_vec(),
+        points: vec![vec![a, b], vec![c, d]],
+    })
+}
+
 /// A cylinder, cone, sphere or torus as `cad-geom`'s round surface on its frame (the frame
 /// aside); `None` for another surface.
 fn round(s: &Surface) -> Option<forms::Round> {
