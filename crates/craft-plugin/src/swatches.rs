@@ -7,7 +7,7 @@ use serde_json::Value;
 
 pub const KEY: &str = "x-solidcraft-swatch";
 pub const MAX_BYTES: usize = 64 * 1024;
-const MAX_IMAGES: usize = 256;
+const MAX_SWATCHES: usize = 256;
 
 /// The annotation for a larger picture of an option (a part, say) that the choice list shows as a
 /// thumbnail and bigger for the highlighted option. Same package rules as a swatch, bigger limits.
@@ -54,6 +54,9 @@ pub struct Report {
 pub fn check(entries: &[crate::Entry], mut read: impl FnMut(&str) -> Result<Vec<u8>, String>) -> Report {
     let mut report = Report::default();
     let mut seen = BTreeSet::new();
+    // Distinct swatch paths so far, counted as they come so the limit check stays linear.
+    let mut swatches = 0usize;
+    let mut limit_warned = false;
     let mut spent = 0usize;
     for entry in entries {
         for property in entry.input_schema.get("properties").and_then(Value::as_object).into_iter().flat_map(|p| p.values()) {
@@ -67,9 +70,16 @@ pub fn check(entries: &[crate::Entry], mut read: impl FnMut(&str) -> Result<Vec<
                     if !seen.insert((key, path)) {
                         continue;
                     }
-                    if seen.len() > MAX_IMAGES {
-                        report.warnings.push(format!("{key}: at most {MAX_IMAGES} distinct {what}s; remaining {what}s omitted"));
-                        return report;
+                    if key == KEY {
+                        swatches += 1;
+                        if swatches > MAX_SWATCHES {
+                            // One warning for all of them: one each buried the install dialog's controls.
+                            if !limit_warned {
+                                limit_warned = true;
+                                report.warnings.push(format!("{key}: at most {MAX_SWATCHES} distinct swatches; remaining swatches omitted"));
+                            }
+                            continue;
+                        }
                     }
                     let image = format_for(path).and_then(|_| read(path)).and_then(|bytes| decode_limited(path, &bytes, limits));
                     match image {
