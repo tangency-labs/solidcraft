@@ -2965,7 +2965,9 @@ fn span_turn(
 ) -> Result<(Option<f64>, f64)> {
     use crate::blend::fillet_intersector::SKIN_SHARES;
     use crate::math::EFF_ZERO_PARAM;
-    use crate::nurbs::nurbs_crv::{fixup_knot_vector, knots_fixup_would_move};
+    use crate::nurbs::nurbs_crv::{
+        fixup_knot_vector, knot_insertion_fixup_would_move, knots_fixup_would_move,
+    };
     let [rail1, rail2] = rails;
     let mid = f64::midpoint(a, b);
     let left = rail1.evaluate_point(mid)?;
@@ -2981,17 +2983,19 @@ fn span_turn(
     // and the fix-up moves it with or without the station. An end span
     // shorter than `EFF_ZERO_PARAM` is spread by moving its inner knot
     // toward the station, so the station is measured from the span's ends
-    // where the fix-up leaves them.
+    // where the fix-up leaves them. A short pair of the rail below the span
+    // spreads `a` toward it too: the station must stay where that leaves it.
     // Check the normals even where the span cannot be subdivided: a share
     // of point width is exempt by itself, a wider one is not.
     let holds = |rail: &BSplineCurve| -> Result<bool> {
         let knots = rail.nurb_ref()?.knots();
-        Ok(knots.first().zip(knots.last()).is_some_and(|(&u0, &u1)| {
+        let span_kept = knots.first().zip(knots.last()).is_some_and(|(&u0, &u1)| {
             let mut own = [u0, a, b, u1];
             fixup_knot_vector(&mut own, EFF_ZERO_PARAM);
             let [lo, near, far, hi] = own;
             knots_fixup_would_move(&[lo, near, mid, far, hi], EFF_ZERO_PARAM).is_none()
-        }))
+        });
+        Ok(span_kept && knot_insertion_fixup_would_move(knots, mid, EFF_ZERO_PARAM).is_none())
     };
     let mut split = None;
     if left.distance(right) >= tolerance && holds(rail1)? && holds(rail2)? {
@@ -5079,6 +5083,61 @@ mod tests {
         assert!(knots.contains(&f64::midpoint(0.75, e)), "{knots:?}");
         let n = knots.len();
         assert_eq!((&knots[n - 2..], mults[n - 2]), (&[e, 1.][..], 1));
+    }
+
+    /// Downstream: the rails of `a_refit_splits_beside_the_rails_short_end_span`
+    /// with a pair `short` long below a last span `[1 - 2^-25, 1]` instead. At
+    /// 1e-9 the skin's fix-up spreads the pair, pushing 1 - 2^-25 into the
+    /// span's middle, so every round leaves that span whole and the caller's
+    /// rails end on the knots they were given. Control: at 1e-8 they gain its
+    /// middle. Both rails stay in step.
+    #[test]
+    fn a_refit_leaves_whole_a_span_a_short_pair_below_pushes_into() {
+        let near = 1. - 1. / f64::from(1u32 << 25);
+        let mid = f64::midpoint(near, 1.);
+        for (short, kept) in [(1e-9, false), (1e-8, true)] {
+            let k = Kernel::default();
+            let mut a = line(p(0., 0., 0.), p(1e4, -320., 0.));
+            let mut b = line(p(0., 0., 0.), p(1e4, 320., 0.));
+            let mut c = line(p(0., 0., 1e8), p(1e4, 0., 1e8));
+            for t in [0.25, 0.5, 0.75] {
+                a.insert_one_knot(t, 1).unwrap();
+                b.insert_one_knot(t, 1).unwrap();
+                c.insert_one_knot(t, 1).unwrap();
+            }
+            let form = crate::nurbs::b_spline_curve::ControlPointForm::EuclideanRational;
+            let z = 1e8 - (1e16_f64 - 1e14).sqrt();
+            a.set_control_point(form, 4, p(1e4, -1e7, z), 1.).unwrap();
+            b.set_control_point(form, 4, p(1e4, 1e7, z), 1.).unwrap();
+            for curve in [&mut a, &mut b, &mut c] {
+                curve.insert_one_knot(near - short, 1).unwrap();
+                curve.insert_one_knot(near, 1).unwrap();
+            }
+            let fsg = CircularCrossSectionFsg {
+                approximate_arcs: false,
+                ..Default::default()
+            };
+            let err = fsg
+                .create_surface(
+                    &k,
+                    1e-5,
+                    FilletSolverType::ConstRadius,
+                    &mut c,
+                    &mut a,
+                    &mut b,
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), crate::error::ErrorKind::NotWithinTolerance);
+            let knots = a.knots(None).unwrap();
+            assert_eq!(b.knots(None).unwrap(), knots);
+            let tail = if kept {
+                vec![near - short, near, mid, 1.]
+            } else {
+                vec![near - short, near, 1.]
+            };
+            let n = knots.0.len();
+            assert_eq!(&knots.0[n - tail.len()..], tail.as_slice(), "{short}");
+        }
     }
 
     /// The rails of `a_point_midpoint_still_checks_the_wider_shares`, the
