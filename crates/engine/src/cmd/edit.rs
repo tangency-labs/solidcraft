@@ -3961,7 +3961,11 @@ fn input_keys(kind: &FeatureKind, edge_names: &[String]) -> Vec<(String, solidcr
     if let FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. } = kind {
         // The walk emits each distance, then the two offsets for a circular reference.
         let reference_keys = references.iter().enumerate().flat_map(|(i, reference)| {
-            let edge = edge_token(edge_names, i, reference.edge.0);
+            // A datum is named by what it is: every datum stores the origin as its point.
+            let edge = match reference.datum {
+                Some(datum) => format!("datum:{datum:?}"),
+                None => edge_token(edge_names, i, reference.edge.0),
+            };
             let fields: &[&str] = if reference.circle.is_some() { &["circle.distance", "circle.x", "circle.y"] } else { &["distance"] };
             fields.iter().map(move |field| format!("reference.edge{edge}.{field}"))
         });
@@ -4115,7 +4119,7 @@ const JOINT_OF_REACH: &str = ".reach in ";
 /// Whether [`matching_input_names`] resolves missing edge names of `f` against the model before
 /// it, which in a deferred batch run must first evaluate the edits before it.
 fn input_names_read_model(f: &Feature) -> bool {
-    let missing = |refs: &[solidcraft_doc::HoleReference]| (0..refs.len()).any(|i| f.edge_names.get(i).is_none_or(String::is_empty));
+    let missing = |refs: &[solidcraft_doc::HoleReference]| missing_edge_name(f, refs);
     match &f.kind {
         FeatureKind::SheetFlange { .. } => f.edge_names.is_empty(),
         FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. } => missing(references),
@@ -4123,12 +4127,18 @@ fn input_names_read_model(f: &Feature) -> bool {
     }
 }
 
+/// Whether a reference edge of `f` other than a datum has no stored name: a datum has none to
+/// recover, and is keyed by what it is ([`input_keys`]).
+fn missing_edge_name(f: &Feature, refs: &[solidcraft_doc::HoleReference]) -> bool {
+    refs.iter().enumerate().any(|(i, r)| r.datum.is_none() && f.edge_names.get(i).is_none_or(String::is_empty))
+}
+
 /// Carry names to the same inputs through a timeline edit or redefine. Empty slots need fresh names.
 pub(super) fn matching_input_names(s: &Session, old: &Feature, new: &Feature) -> Vec<String> {
     // Older designs can have reference picks without stored edge names. Resolve the missing
     // names against the same model as the edit so both sides identify the edge the same way.
     let edge_names = |f: &solidcraft_doc::Feature| -> Vec<String> {
-        let missing = |refs: &[solidcraft_doc::HoleReference]| (0..refs.len()).any(|i| f.edge_names.get(i).is_none_or(String::is_empty));
+        let missing = |refs: &[solidcraft_doc::HoleReference]| missing_edge_name(f, refs);
         let mut resolved = match &f.kind {
             FeatureKind::SheetFlange { edges, body, .. } if f.edge_names.is_empty() => {
                 let points: Vec<_> = edges.iter().map(|e| e.point.0).collect();

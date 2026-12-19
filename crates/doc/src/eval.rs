@@ -19651,7 +19651,9 @@ fn referenced_base_back(vals: &BTreeMap<String, Value>, st: &ModelState, src: &F
     let (FeatureKind::Cylinder { base, axis, references, .. } | FeatureKind::Cone { base, axis, references, .. }) = &src.kind else {
         return None;
     };
-    if references.is_empty() {
+    // The origin and the axes stay where they are when a Move takes the body away, so a base
+    // placed from them alone is rebuilt where the Moves found it, and the carry moves it once.
+    if references.iter().all(|r| r.datum.is_some()) {
         return None;
     }
     let undo = crate::mat_inverse(carried)?;

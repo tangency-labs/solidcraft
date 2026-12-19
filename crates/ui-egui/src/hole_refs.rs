@@ -632,7 +632,8 @@ pub(crate) fn references_now(s: &Session, at: Vec3, dir: Option<Vec3>, reference
 /// drilled along `dir`, with their values worked out now; `None` where they place nothing.
 fn datum_place(s: &Session, at: Vec3, dir: Vec3, refs: &[HoleReference], names: &[String]) -> Option<Vec3> {
     let st = crate::open_meshing::session_world(s);
-    let length = |e: &solidcraft_engine::doc::Expr| s.doc.eval(e, ValueKind::Length).ok();
+    // In the design's unit, as the feature reads a bare number (#34482).
+    let length = |e: &solidcraft_engine::doc::Expr| s.doc.eval(&s.doc.with_design_unit(e, ValueKind::Length), ValueKind::Length).ok();
     if let [r] = refs
         && r.datum == Some(solidcraft_engine::doc::HoleDatum::Origin)
     {

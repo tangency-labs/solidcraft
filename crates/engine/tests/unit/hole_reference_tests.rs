@@ -322,6 +322,47 @@ fn holes_on_the_origin_and_axes_turn_with_a_move() {
     bore_at(&s, 0.0, 45.0, 10.0);
 }
 
+/// #34880 review: in an inch design a bare reference distance is inches, as every other bare
+/// length of the hole is: 1 from the Y axis puts the centre 25.4 mm from it, not 1 mm. Read in
+/// millimetres the hole went to x = 1, still on the plate, so only the bore's place shows it.
+#[test]
+fn a_bare_datum_distance_reads_in_the_design_unit() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "solid.box", json!({"length": "70 mm", "width": "40 mm", "height": "10 mm", "corner": [-20, -20, 0], "body_name": "Plate"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [30, 8, 10], "diameter": "5 mm", "depth": "4 mm", "references": [{"axis": "y", "distance": 1}, {"axis": "x", "distance": "5 mm"}]}),
+    );
+    assert!(hole(&s).0.dist(Vec3::new(25.4, 5.0, 10.0)) < 1e-6, "1 in from the Y axis: {:?}", hole(&s).0);
+    bore_at(&s, 25.4, 5.0, 10.0);
+}
+
+/// #34880 review: a cylinder placed from the axes alone stays where the Move took it, so a
+/// pattern copies it from there: 5 mm from the Y axis on the X axis, the plate moved 10 mm
+/// along +x, a pattern 20 mm along +x puts the copy at x = 35. Taking the base back through
+/// the Move, as for a base placed from the body's own edges, put it at x = 25.
+#[test]
+fn a_cylinder_on_the_axes_is_patterned_from_where_a_move_carried_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 70, "width": 40, "height": 10, "corner": [-20, -20, 0], "body_name": "Plate"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [8, 2, 10], "axis": [0, 0, 1], "radius": 2, "height": 5, "operation": "join", "name": "Peg", "references": [{"axis": "y", "distance": 5}, {"axis": "x", "distance": 0}]}),
+    );
+    run(&mut s, "solid.move", json!({"bodies": ["Plate"], "translate": [10, 0, 0]}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Peg"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20, "name": "P"}));
+    for f in &s.doc.features {
+        assert!(s.model.result(f.id).is_some_and(|r| r.error.is_none()), "{}: {:?}", f.name, s.model.result(f.id).map(|r| &r.error));
+    }
+    for x in [15.0, 35.0] {
+        assert!(solid_at(&s, Vec3::new(x, 0.0, 12.5)), "a peg at x = {x}");
+    }
+    assert!(!solid_at(&s, Vec3::new(25.0, 0.0, 12.5)), "no peg at x = 25");
+}
+
 #[test]
 fn a_datum_reference_that_cannot_place_a_hole_is_refused() {
     let mut s = plate();

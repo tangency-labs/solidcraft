@@ -8436,7 +8436,7 @@ fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleR
     {
         let mut offset = [0.0; 2];
         for (v, e) in offset.iter_mut().zip([&o.x, &o.y]) {
-            *v = built_length(s, e).map_err(|e| bad(cmd, format!("`references`: {e}")))?;
+            *v = built_length(s, &s.doc.with_design_unit(e, Kind::Length)).map_err(|e| bad(cmd, format!("`references`: {e}")))?;
         }
         let frame = if r.datum == Some(solidcraft_doc::HoleDatum::Origin) {
             solidcraft_doc::hole_reference::origin_frame(&st, at, dir, None)
@@ -8448,7 +8448,7 @@ fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleR
     }
     let mut distances = Vec::with_capacity(references.len());
     for r in references {
-        distances.push(built_length(s, &r.distance).map_err(|e| bad(cmd, format!("`references`: {e}")))?);
+        distances.push(built_length(s, &s.doc.with_design_unit(&r.distance, Kind::Length)).map_err(|e| bad(cmd, format!("`references`: {e}")))?);
     }
     let lines = solidcraft_doc::hole_reference::line_refs(references, &[], None);
     let frame = solidcraft_doc::hole_reference::reference_frame_with(&st, at, dir, &lines, true).map_err(|e| bad(cmd, e.to_string()))?;
