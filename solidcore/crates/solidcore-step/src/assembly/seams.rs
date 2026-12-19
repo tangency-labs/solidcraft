@@ -1803,8 +1803,10 @@ impl Assembly<'_> {
     /// may run an edge they share the same way as face `fi`: the two then disagree about which
     /// side of the edge each lies on, so one of them has its loop the wrong way round, and
     /// nothing is settled. A tube bent through two torus faces, one of whose loops was the wrong
-    /// way round, came in with that face as the rest of its torus (#34575). `sides` is each
-    /// face's side in its shell (the natural normal or not), where it differs from the face's own.
+    /// way round, came in with that face as the rest of its torus (#34575). Only the faces of the
+    /// solid's shells count: a void the reader leaves out ([`Self::drop_flat_voids`]) keeps its
+    /// faces in the assembly, and they settle nothing. `sides` is each face's side in its shell
+    /// (the natural normal or not), where it differs from the face's own.
     fn patch_beside(
         &self,
         fi: usize,
@@ -1817,7 +1819,7 @@ impl Assembly<'_> {
         let mut beside: Vec<usize> = Vec::new();
         for &(e, _) in loops.iter().flatten() {
             for &gi in users.get(&e).into_iter().flatten() {
-                if gi != fi && !beside.contains(&gi) {
+                if gi != fi && sides.contains_key(&gi) && !beside.contains(&gi) {
                     beside.push(gi);
                 }
             }
