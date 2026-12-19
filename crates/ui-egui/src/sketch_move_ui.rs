@@ -324,9 +324,9 @@ fn snap_enabled(app: &SolveApp) -> bool {
         && app.session.active_sketch.and_then(|id| st.sketch(id)).is_some_and(|ss| !ss.sketch.view.no_snap)
 }
 
-/// Share the sketch's fine grid and Alt/free-drag behavior.
-pub(crate) fn grid_step(app: &SolveApp) -> f64 {
-    if snap_enabled(app) { solidcraft_engine::view::grid_step(app.cam.half_height()).0 / 10.0 } else { 0.0 }
+/// The lines on screen, the same step the other triads snap to, or 0 when sketch snap is off.
+pub(crate) fn grid_step(app: &SolveApp, ctx: solidcraft_engine::view::GridDrawContext) -> f64 {
+    if snap_enabled(app) { crate::canvas::snap_step(app.cam.half_height(), ctx) } else { 0.0 }
 }
 
 /// Find the exact line shown under the cursor. For a move the selected line is at the
@@ -389,7 +389,7 @@ fn anchor_on_line(app: &SolveApp, d: &Dialog, proj: &Proj, pos: Pos2, pose: Pose
     let (_, a, b) = best?;
     let (origin, direction) = proj.ray(pos);
     let at = crate::viewport::ray_segment_closest(origin, direction, a, b);
-    let step = grid_step(app);
+    let step = grid_step(app, crate::canvas::grid_draw_context(app, proj));
     if step <= 0.0 {
         return Some(at);
     }
@@ -416,7 +416,7 @@ fn anchor_on_grid(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<Vec3> {
     let plane = crate::canvas::profile_plane(app, app.session.active_sketch?)?;
     let (origin, direction) = proj.ray(pos);
     let at = plane.intersect_ray(origin, direction)?;
-    let step = grid_step(app);
+    let step = grid_step(app, crate::canvas::grid_draw_context(app, proj));
     if step <= 0.0 {
         return Some(at);
     }

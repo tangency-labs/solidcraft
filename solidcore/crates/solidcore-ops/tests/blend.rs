@@ -46,6 +46,424 @@ use solidcore_ops::{
     Error, FitKind, Order, SetBack, Turn, Unblendable,
 };
 
+/// A knob of radius 20 and height 15 with `count` scallops: cylinders of radius 8 centred
+/// on its side at `phase` plus whole turns of 2 pi / `count` from +Y, cut from z = 2 up,
+/// each scallop's floor edge rounded at 5.
+struct ScallopedKnob {
+    /// The knob before its top face is rounded.
+    body: Body,
+    /// The top face's rim, by place in the edge list.
+    rim: Vec<usize>,
+    /// The edges round the outside of one scallop: its two walls, the floor round's
+    /// feet on the side and the floor's arc between them.
+    walls: [usize; 5],
+    /// The sine and cosine of the angle that turns (0, 20) to that scallop's axis.
+    frame: (f64, f64),
+    /// [`free_faces_above`] the rim's level with only the rim rounded at 3.5.
+    rim_only: usize,
+    /// The volume with only the rim rounded.
+    rim_rounded: f64,
+    tolerance: f64,
+}
+
+fn scalloped_knob(count: u32, phase: f64, which: u32) -> ScallopedKnob {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    all_fixes();
+    let options = BlendOptions {
+        edge_overflow: EdgeOverflow::RollPast,
+        ..BlendOptions::default()
+    };
+    let step = 2.0 * PI / f64::from(count);
+    let mut knob = make_cylinder([0.0; 3], 20.0, 15.0).unwrap();
+    for i in 0..count {
+        let (sin, cos) = det::sin_cos(f64::from(i) * step + phase);
+        let cutter = make_cylinder([-20.0 * sin, 20.0 * cos, 2.0], 8.0, 13.0).unwrap();
+        knob = boolean(knob, cutter, BooleanOp::Subtract).unwrap().unwrap();
+        let floor = edge_at(&knob, [-12.0 * sin, 12.0 * cos, 2.0]);
+        blend_with(
+            &knob,
+            Blend::Round,
+            &[floor],
+            &[5.0],
+            &[],
+            Corners::Filled,
+            options,
+        )
+        .expect("scallop floor round");
+    }
+
+    let (k, brep) = kernel_copy(&knob);
+    let top = brep
+        .face_list()
+        .iter()
+        .copied()
+        .find(|&face| {
+            let bounds = face_bounding_box(&k, &brep, face, true).unwrap();
+            (bounds.min().z - 15.0).abs() <= brep.tolerance()
+                && (bounds.max().z - 15.0).abs() <= brep.tolerance()
+        })
+        .unwrap();
+    let rim: Vec<_> = brep
+        .edge_list()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &e)| {
+            edge::faces(&brep, e, None)
+                .unwrap()
+                .contains(&top)
+                .then_some(i)
+        })
+        .collect();
+    // In the scallop's frame the side's circle has its centre at (0, 0) and the
+    // scallop's at (0, 20): they cross at y = (400 + 400 - 64) / 40 = 18.4. The floor
+    // round is the torus of tube 5 about the circle of radius 3 at z = 7; its foot on
+    // the side 5.5 from the scallop's axis lies at y = (800 - 5.5^2) / 40.
+    let frame = det::sin_cos(f64::from(which) * step + phase);
+    let (sin, cos) = frame;
+    let wall_x = det::sqrt(400.0 - 18.4 * 18.4);
+    let foot_y = (800.0 - 5.5 * 5.5) / 40.0;
+    let foot_x = det::sqrt(400.0 - foot_y * foot_y);
+    let foot_z = 7.0 - det::sqrt(25.0 - 2.5 * 2.5);
+    let walls = [
+        [wall_x, 18.4, 9.25],
+        [foot_x, foot_y, foot_z],
+        [0.0, 20.0, 2.0],
+        [-foot_x, foot_y, foot_z],
+        [-wall_x, 18.4, 9.25],
+    ]
+    .map(|[u, v, z]| nearest_edge(&knob, [u * cos - v * sin, u * sin + v * cos, z]));
+    let body = Body::from_smb(knob.to_smb(false).unwrap(), false).unwrap();
+    blend_with(
+        &knob,
+        Blend::Round,
+        &rim,
+        &[3.5],
+        &[],
+        Corners::Filled,
+        options,
+    )
+    .expect("top face round");
+    ScallopedKnob {
+        body,
+        rim,
+        walls,
+        frame,
+        rim_only: free_faces_above(&knob, 11.5),
+        rim_rounded: volume(&knob),
+        tolerance: brep.tolerance(),
+    }
+}
+
+/// Faces reaching above `level` with neither an analytic surface nor a blend definition,
+/// such as a corner's fill. On a scalloped knob the rim's level is above the walls'
+/// straight part at z = 11.5.
+fn free_faces_above(body: &Body, level: f64) -> usize {
+    let (k, brep) = kernel_copy(body);
+    brep.face_list()
+        .iter()
+        .filter(|&&f| {
+            let bounds = face_bounding_box(&k, &brep, f, true).unwrap();
+            let surface = brep.face(f).unwrap().surface.as_ref().unwrap();
+            bounds.max().z > level + brep.tolerance()
+                && surface.procedural_blend().is_none()
+                && !matches!(
+                    surface.kind(),
+                    SurfaceKind::Plane(_)
+                        | SurfaceKind::Cone(_)
+                        | SurfaceKind::Sphere(_)
+                        | SurfaceKind::Torus(_)
+                        | SurfaceKind::SurfOfRevolution(_)
+                        | SurfaceKind::SurfOfExtrusion(_)
+                )
+        })
+        .count()
+}
+
+/// Faces with a blend definition that reach the top at z = 15: a round running up a
+/// rim's mitre to its tip. In one pass a wall's round ends at the setback corner below it.
+fn blend_faces_reaching_the_top(body: &Body) -> usize {
+    let (k, brep) = kernel_copy(body);
+    brep.face_list()
+        .iter()
+        .filter(|&&f| {
+            let bounds = face_bounding_box(&k, &brep, f, true).unwrap();
+            let surface = brep.face(f).unwrap().surface.as_ref().unwrap();
+            surface.procedural_blend().is_some() && bounds.max().z >= 15.0 - brep.tolerance()
+        })
+        .count()
+}
+
+/// Whether a vertex of `body` lies at `p`. Two passes end a wall's round where the rim's
+/// rails cross on the top, so its tip is a vertex there; a setback corner's fill meets the
+/// top short of that point.
+fn vertex_lies_at(body: &Body, p: [f64; 3]) -> bool {
+    let (_, brep) = kernel_copy(body);
+    let p = Vec3::new(p[0], p[1], p[2]);
+    brep.vertex_list().iter().any(|&v| {
+        solidcore::topology::vertex::point(&brep, v)
+            .unwrap()
+            .distance(p)
+            <= brep.tolerance()
+    })
+}
+
+/// The knob's rim at 3.5 and its scallop's walls at `radius`, asked together as the app
+/// rebuilds them: the rim's turns mitred, the walls' mitred first.
+fn round_knob(knob: &ScallopedKnob, radius: f64) -> (Body, Result<solidcore_ops::Blended, Error>) {
+    use solidcore_ops::{blend_with_turns, EdgeTurn};
+
+    let edges: Vec<_> = knob.rim.iter().copied().chain(knob.walls).collect();
+    assert_eq!(
+        edges
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        edges.len()
+    );
+    let mut turns = vec![
+        EdgeTurn {
+            turn: Turn::Mitre,
+            group: 0
+        };
+        knob.rim.len()
+    ];
+    turns.extend(
+        [EdgeTurn {
+            turn: Turn::MitreFirst,
+            group: 1,
+        }; 5],
+    );
+    let mut radii = vec![3.5; knob.rim.len()];
+    radii.extend([radius; 5]);
+    let body = Body::from_smb(knob.body.to_smb(false).unwrap(), false).unwrap();
+    let made = blend_with_turns(
+        &body,
+        Blend::Round,
+        &edges,
+        &radii,
+        &turns,
+        &[],
+        Corners::Filled,
+        BlendOptions {
+            turn: Turn::MitreFirst,
+            ..BlendOptions::default()
+        },
+    );
+    (body, made)
+}
+
+#[test]
+fn the_wall_edges_of_a_scalloped_knob_round_without_setbacks() {
+    // The top round makes two mitre seams reached by the wall picks. The app rebuilds
+    // the corner by blending the rim and the five original wall edges together.
+    // Five scallops leave too little side between two of them for a setback corner
+    // where a wall meets the rim: the wall rounds run on along the rim's mitres and
+    // add no corner fill there.
+    let knob = scalloped_knob(5, 0.0, 3);
+    let rim_only = knob.rim_only;
+    for radius in [1.0, 0.5, 0.25] {
+        let (body, made) = round_knob(&knob, radius);
+        let made = made.unwrap_or_else(|error| panic!("wall round R{radius}: {error:?}"));
+        assert_eq!(made.dropped, vec![false; knob.rim.len() + 5]);
+        body.check_solid().unwrap();
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "R{radius}: {check:?}");
+        assert_eq!(body.solid_count().unwrap(), 1);
+        let (record, order) = body.to_record().unwrap();
+        assert_eq!(record.shells.len(), 1);
+        assert!(volume(&body) < knob.rim_rounded, "R{radius}");
+        assert_eq!(free_faces_above(&body, 11.5), rim_only, "R{radius}");
+        // Both rounds along the mitres are kept as definitions that a reader proves again.
+        let read = Body::from_smb(body.to_smb(false).unwrap(), false).unwrap();
+        let check = read.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "R{radius} read back: {check:?}");
+        assert_eq!(
+            free_faces_above(&read, 11.5),
+            rim_only,
+            "R{radius} read back"
+        );
+        let (rk, rb) = kernel_copy(&read);
+        let mut rounds = 0;
+        for &f in rb.face_list() {
+            let bounds = face_bounding_box(&rk, &rb, f, true).unwrap();
+            let surface = rb.face(f).unwrap().surface.as_ref().unwrap();
+            if let (true, SurfaceKind::ProceduralBlend(blend)) =
+                (bounds.max().z > 11.5 + knob.tolerance, surface.kind())
+            {
+                let proved = blend.recertify(&rk).unwrap();
+                assert!(proved <= blend.bound(), "R{radius}: {proved:e}");
+                // each runs up its mitre to the tip where the rails cross the top
+                assert!(
+                    bounds.max().z >= 15.0 - rb.tolerance(),
+                    "R{radius}: {bounds:?}"
+                );
+                rounds += 1;
+            }
+        }
+        assert_eq!(rounds, 2, "R{radius}");
+
+        // Halfway up the straight wall, the ball centre lies on the two offset
+        // circles. In the scallop's frame their centres are (0, 0) and (0, 20).
+        // The bisector of the two contact normals points to the middle of the arc.
+        let faces: Vec<_> = (0..record.faces.len()).collect();
+        let on_body = |p| {
+            let hit = body
+                .closest_to_point(&order, &faces, &[], p)
+                .unwrap()
+                .unwrap();
+            assert!(
+                hit.distance <= knob.tolerance,
+                "R{radius} at {p:?}: {hit:?}"
+            );
+        };
+        // Above z = 11.5 the walls' rounds are the rim's tori, of tube 3.5 about
+        // the circles of radius 16.5 and 11.5 at z = 11.5. The ball's centre lies on
+        // their offsets by R, of tube 3.5 - R, at a height s over those circles; with
+        // s = 0 the offsets are the cylinders, and with s = 3.5 - R the ball touches
+        // the top where the rails cross. Both contact normals have length 3.5 - R.
+        let (sin, cos) = knob.frame;
+        let tube = 3.5 - radius;
+        let mid_arc = |sign: f64, s: f64, z: f64| {
+            let q = det::sqrt(tube * tube - s * s);
+            let (outer, inner) = (16.5 + q, 11.5 - q);
+            let y = (400.0 + outer * outer - inner * inner) / 40.0;
+            let x = sign * det::sqrt(outer * outer - y * y);
+            let n = [
+                q * x / outer - q * x / inner,
+                q * y / outer + q * (20.0 - y) / inner,
+                2.0 * s,
+            ];
+            let scale = radius / det::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            let (u, v) = (x + n[0] * scale, y + n[1] * scale);
+            [u * cos - v * sin, u * sin + v * cos, z + n[2] * scale]
+        };
+        for sign in [-1.0, 1.0] {
+            on_body(mid_arc(sign, 0.0, 9.25));
+            on_body(mid_arc(sign, 0.0, 11.5));
+            on_body(mid_arc(sign, 0.5 * tube, 11.5 + 0.5 * tube));
+            on_body(mid_arc(sign, tube, 11.5 + tube));
+            // The unpicked scallop on +Y still has the sharp R20/R8 crossing.
+            on_body([sign * det::sqrt(400.0 - 18.4 * 18.4), 18.4, 9.25]);
+        }
+    }
+}
+
+#[test]
+fn a_scalloped_knob_with_four_scallops_rounds_its_walls_too() {
+    // Four scallops leave 20 * (pi / 2 - 2 * acos(0.92)) = 15.3 of the side between two
+    // of them, five only 9.0. Main refuses this knob too, its setback corner at the rim
+    // needing more than one Bezier span across its rails; the rim goes first here as well,
+    // and each wall's round runs up the rim's mitre to where the rails cross on the top.
+    // Turned by half a scallop, no floor pick lies on a cutter's seam.
+    let knob = scalloped_knob(4, PI / 4.0, 1);
+    let (body, made) = round_knob(&knob, 1.0);
+    let made = made.unwrap_or_else(|error| panic!("wall round R1: {error:?}"));
+    assert_eq!(made.dropped, vec![false; knob.rim.len() + 5]);
+    body.check_solid().unwrap();
+    let check = body.check(CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "{check:?}");
+    assert_eq!(body.solid_count().unwrap(), 1);
+    let (record, _) = body.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
+    assert!(volume(&body) < knob.rim_rounded);
+    // In the scallop's frame the rails on the top are the circles of radius 20 - 3.5
+    // about (0, 0) and 8 + 3.5 about (0, 20): they cross at y = (400 + 16.5^2 - 11.5^2) / 40.
+    let (sin, cos) = knob.frame;
+    let y = (400.0 + 16.5 * 16.5 - 11.5 * 11.5) / 40.0;
+    for x in [-1.0, 1.0].map(|sign| sign * det::sqrt(16.5 * 16.5 - y * y)) {
+        let tip = [x * cos - y * sin, x * sin + y * cos, 15.0];
+        assert!(vertex_lies_at(&body, tip), "{tip:?}");
+    }
+}
+
+/// Two cylinders of radius 10 about (0, -6) and (0, 6), 15 high, crossed: a lens whose top
+/// face has two arcs meeting at (+-8, 0, 15) over two upright edges. Returns it written,
+/// the top face's two arcs and the two upright edges.
+fn lens_boss() -> (Vec<u8>, Vec<usize>, [usize; 2]) {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    all_fixes();
+    let a = make_cylinder([0.0, -6.0, 0.0], 10.0, 15.0).unwrap();
+    let b = make_cylinder([0.0, 6.0, 0.0], 10.0, 15.0).unwrap();
+    let lens = boolean(a, b, BooleanOp::Intersect).unwrap().unwrap();
+    let (k, brep) = kernel_copy(&lens);
+    let top = brep
+        .face_list()
+        .iter()
+        .copied()
+        .find(|&face| {
+            let bounds = face_bounding_box(&k, &brep, face, true).unwrap();
+            (bounds.min().z - 15.0).abs() <= brep.tolerance()
+                && (bounds.max().z - 15.0).abs() <= brep.tolerance()
+        })
+        .unwrap();
+    let rim: Vec<_> = brep
+        .edge_list()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &e)| {
+            edge::faces(&brep, e, None)
+                .unwrap()
+                .contains(&top)
+                .then_some(i)
+        })
+        .collect();
+    assert_eq!(rim.len(), 2);
+    let walls = [[8.0, 0.0, 7.5], [-8.0, 0.0, 7.5]].map(|p| edge_at(&lens, p));
+    (lens.to_smb(false).unwrap(), rim, walls)
+}
+
+#[test]
+fn a_lens_boss_keeps_its_setback_corners_and_its_refusal() {
+    // The top face's whole rim at the larger radius and the upright edges between the two
+    // cylinders at the smaller: where the setbacks have room the corners stay setback
+    // corners, a free-form fill on the rim's level where each wall's round ends below the
+    // top, and where the corner has no room the refusal says so.
+    let (lens, rim, walls) = lens_boss();
+    let edges: Vec<_> = rim.iter().copied().chain(walls).collect();
+    for (outer, inner) in [(2.0, 1.0), (2.0, 0.5)] {
+        let body = Body::from_smb(lens.clone(), false).unwrap();
+        let before = volume(&body);
+        let made = blend(
+            &body,
+            Blend::Round,
+            &edges,
+            &[outer, outer, inner, inner],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|error| panic!("{outer} / {inner}: {error:?}"));
+        assert_eq!(made.dropped, vec![false; 4]);
+        body.check_solid().unwrap();
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{outer} / {inner}: {check:?}");
+        assert_eq!(body.solid_count().unwrap(), 1);
+        assert!(volume(&body) < before, "{outer} / {inner}");
+        assert!(
+            free_faces_above(&body, 15.0 - outer) > 0,
+            "{outer} / {inner}"
+        );
+        assert_eq!(blend_faces_reaching_the_top(&body), 0, "{outer} / {inner}");
+        // the rails on the top, circles of radius 10 - outer about (0, -6) and (0, 6),
+        // cross on y = 0
+        let x = det::sqrt((10.0 - outer) * (10.0 - outer) - 36.0);
+        for p in [[x, 0.0, 15.0], [-x, 0.0, 15.0]] {
+            assert!(!vertex_lies_at(&body, p), "{outer} / {inner} at {p:?}");
+        }
+    }
+    let body = Body::from_smb(lens, false).unwrap();
+    let refused = blend(
+        &body,
+        Blend::Round,
+        &edges,
+        &[4.0, 4.0, 2.0, 2.0],
+        &[],
+        Corners::Filled,
+    );
+    assert!(matches!(refused, Err(Error::NoRoom)), "{refused:?}");
+}
+
 #[test]
 fn a_slotted_sphere_with_rounded_rims_can_round_its_floor_ring() {
     use solidcore::surface::procedural_blend::exact::ExactClass;
@@ -15243,18 +15661,147 @@ fn open_sloped_boss_end_refusals_name_the_interior_peak_that_fits() {
             blend(&ch, Blend::Chamfer, &e, &[1.0], &[], Corners::Filled).unwrap();
             assert!(ch.check(CheckLevel::All).unwrap().is_valid());
         } else {
-            assert_open_end_refusal_and_fit(
+            // T-7073: a chamfer's setback is held at every station, in the faces' tangent
+            // planes. On the top its rail reaches the top's edge along the slot (x = s0) where
+            // the ball touching the top on that edge and the cylinder holds a setback of `d`
+            // (`boss_slot_edge_setback`, solved here apart from the kernel). Along that edge
+            // the setback rises from 0 at the rim's ends to a peak of 1.06069 near y = 0
+            // (more than the in-plane 3 - s0 = 1.0). So sizes up to the peak build, the
+            // rail landing on the slot's edge where the bound puts it, and a size past it is
+            // refused naming a fit just under the peak (main refused from 0.832).
+            let (peak, _) = boss_slot_edge_peak(s0);
+            assert!(
+                (peak - 1.060_69).abs() < 1e-5,
+                "{label}: bound's peak {peak}"
+            );
+            // sizes main builds with its one offset (its fit 0.8325) still build
+            for d in [0.5, 0.8, 0.8325] {
+                let ch = base.copy().unwrap();
+                let e = solidcore_ops::pick::edges(&ch, &[p], 0.05)
+                    .unwrap()
+                    .expect("pick");
+                blend(&ch, Blend::Chamfer, &e, &[d], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{label} chamfer {d}, built on main: {e:?}"));
+                assert!(ch.check(CheckLevel::All).unwrap().is_valid(), "{label} {d}");
+            }
+            for d in [1.0, 1.03, 1.05] {
+                let ch = base.copy().unwrap();
+                let e = solidcore_ops::pick::edges(&ch, &[p], 0.05)
+                    .unwrap()
+                    .expect("pick");
+                blend(&ch, Blend::Chamfer, &e, &[d], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{label} chamfer {d}: {e:?}"));
+                assert!(ch.check(CheckLevel::All).unwrap().is_valid(), "{label} {d}");
+                // the picked edge is the rim from the slot at y < 0 round to (0, 3), where the
+                // rim's other edge (left sharp) goes on to the slot at y > 0: what is left of the
+                // top's edge along the slot's wall x = s0 runs from the rail's landing, the
+                // bound's lower root, to that sharp end at y = sqrt(9 - s0^2)
+                let order = ch.own_order();
+                let samples = ch.edge_samples(&order, &[0.0, 1.0]).unwrap();
+                let tan = 30_f64.to_radians().tan();
+                let mut inner: Vec<f64> = samples
+                    .iter()
+                    .filter(|e| {
+                        e.iter().all(|q| {
+                            (q[0] - s0).abs() < 1e-6 && (q[2] - 8.0 - q[1] * tan).abs() < 1e-6
+                        })
+                    })
+                    .flat_map(|e| [e[0][1], e[1][1]])
+                    .collect();
+                inner.sort_by(f64::total_cmp);
+                let want = [boss_slot_edge_landings(s0, d)[0], (9.0 - s0 * s0).sqrt()];
+                eprintln!("{label} {d}: slot edge left {inner:?}, bound {want:?}");
+                assert_eq!(inner.len(), 2, "{label} {d}: slot edge left {inner:?}");
+                for (got, want) in inner.iter().zip(want) {
+                    assert!((got - want).abs() < 1e-6, "{label} {d}: y {got} vs {want}");
+                }
+            }
+            let fit = assert_open_end_refusal_and_fit(
                 &label,
                 &base,
                 p,
                 Blend::Chamfer,
-                1.0,
+                1.2,
                 FitKind::Distance,
                 None,
                 true,
             );
+            eprintln!("{label}: fit {fit}, peak {peak}");
+            // the peak less the fit margin (a thousand of the rim's tolerances, 0.01 here),
+            // the peak found from 48 samples along the slot edge
+            assert!(
+                (peak - 0.01 - fit).abs() < 5e-4,
+                "{label}: fit {fit}, peak {peak}"
+            );
         }
     }
+}
+
+/// T-7073, apart from the kernel: on the sloped boss of
+/// [`open_sloped_boss_end_refusals_name_the_interior_peak_that_fits`] (cylinder r = 3 about z,
+/// top plane through (0, 0, 8) tilted 30 degrees about x, slot wall x = `s0`), the ball inside
+/// the boss touching the top at (s0, y) and the cylinder from inside: its radius `rho` by
+/// bisection on `|C_xy| = 3 - rho`, and the setback it holds in the tangent planes,
+/// `rho tan(phi / 2)`, `phi` the angle between its two feet's normals.
+fn boss_slot_edge_setback(s0: f64, y: f64) -> f64 {
+    let a = 30_f64.to_radians();
+    let n = [0.0, -a.sin(), a.cos()];
+    let p = [s0, y, 8.0 + y * a.tan()];
+    let centre = |rho: f64| [p[0] - rho * n[0], p[1] - rho * n[1], p[2] - rho * n[2]];
+    let gap = |rho: f64| {
+        let c = centre(rho);
+        c[0].hypot(c[1]) - (3.0 - rho)
+    };
+    let (mut lo, mut hi) = (1e-12, 3.0);
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if (gap(mid) > 0.0) == (gap(lo) > 0.0) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let rho = 0.5 * (lo + hi);
+    let c = centre(rho);
+    let h = c[0].hypot(c[1]);
+    let phi = (n[0] * c[0] / h + n[1] * c[1] / h).acos();
+    rho * (phi / 2.0).tan()
+}
+
+/// The peak of [`boss_slot_edge_setback`] along the slot edge (golden section) and where it is.
+fn boss_slot_edge_peak(s0: f64) -> (f64, f64) {
+    let end = (9.0 - s0 * s0).sqrt() - 1e-9;
+    let (mut lo, mut hi) = (-end, end);
+    let g = (5_f64.sqrt() - 1.0) / 2.0;
+    for _ in 0..200 {
+        let (c, d) = (hi - g * (hi - lo), lo + g * (hi - lo));
+        if boss_slot_edge_setback(s0, c) > boss_slot_edge_setback(s0, d) {
+            hi = d;
+        } else {
+            lo = c;
+        }
+    }
+    let y = 0.5 * (lo + hi);
+    (boss_slot_edge_setback(s0, y), y)
+}
+
+/// Where a chamfer of setback `d` (under the peak) lands on the slot edge: the y on each side
+/// of the peak where [`boss_slot_edge_setback`] is `d`, low first.
+fn boss_slot_edge_landings(s0: f64, d: f64) -> [f64; 2] {
+    let (_, top) = boss_slot_edge_peak(s0);
+    let end = (9.0 - s0 * s0).sqrt() - 1e-12;
+    [(-end, top), (top, end)].map(|(mut lo, mut hi)| {
+        let f = |y: f64| boss_slot_edge_setback(s0, y) - d;
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            if (f(mid) > 0.0) == (f(lo) > 0.0) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    })
 }
 
 /// SolidCraft #21938: frustum (r=6 to r=1, height 10) with a 25° sloped top at z = 9 and slot
@@ -28912,6 +29459,208 @@ fn a_round_running_on_into_an_earlier_round_builds_in_turns() {
     );
 }
 
+/// #33398: equal-radius flange-foot fillet across prior hub-to-bar corner blends
+/// (NIST MBE PMI CTC-05 geometry: R = 11 in flange, R = 6 in hub, 5.5 in cross-bar,
+/// all rounds R = 0.25 in = 6.35 mm).
+///
+/// Step 1 rounds the four vertical concave hub-to-bar edges at R = 6.35 mm.
+/// Step 2 rounds the six flange-foot edges at z = 25.4 mm (two hub-foot arcs and four
+/// bar-wall foot lines) at the same radius R = 6.35 mm, crossing the four prior R = 6.35 mm
+/// vertical corner blends.
+#[test]
+fn issue_33398_equal_radius_flange_foot_fillet_across_prior_hub_bar_blends() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+
+    rig_fixes();
+    let r = 6.35;
+    let flange_r = 279.4;
+    let flange_h = 25.4;
+    let hub_r = 152.4;
+    let bar_half_x = 269.24;
+    let bar_half_y = 69.85;
+    let rise_h = 60.0;
+
+    let flange = make_cylinder([0.0, 0.0, 0.0], flange_r, flange_h).unwrap();
+    let hub = make_cylinder([0.0, 0.0, flange_h], hub_r, rise_h).unwrap();
+    let bar = make_box(
+        [-bar_half_x, -bar_half_y, flange_h],
+        [2.0 * bar_half_x, 2.0 * bar_half_y, rise_h],
+    )
+    .unwrap();
+    let body = boolean(flange, hub, BooleanOp::Union).unwrap().unwrap();
+    let body = boolean(body, bar, BooleanOp::Union).unwrap().unwrap();
+
+    // Step 1: fillet the 4 vertical concave hub-to-bar edges at R = 6.35 mm.
+    let jx = (hub_r * hub_r - bar_half_y * bar_half_y).sqrt();
+    let hub_bar_edges = [
+        edge_at(&body, [jx, bar_half_y, flange_h + 0.5 * rise_h]),
+        edge_at(&body, [-jx, bar_half_y, flange_h + 0.5 * rise_h]),
+        edge_at(&body, [jx, -bar_half_y, flange_h + 0.5 * rise_h]),
+        edge_at(&body, [-jx, -bar_half_y, flange_h + 0.5 * rise_h]),
+    ];
+    let opts = BlendOptions {
+        turn: Turn::Auto,
+        ..BlendOptions::default()
+    };
+    blend_with(
+        &body,
+        Blend::Round,
+        &hub_bar_edges,
+        &[r],
+        &[],
+        Corners::Filled,
+        opts,
+    )
+    .expect("step 1 hub-to-bar fillet should succeed");
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    let vol_before = volume(&body);
+
+    // Step 2a: fillet the 6 flange-foot edges at z = 25.4 mm at the same R = 6.35 mm.
+    let foot_edges_6 = |b: &Body| {
+        [
+            edge_at(b, [0.0, hub_r, flange_h]),
+            edge_at(b, [0.0, -hub_r, flange_h]),
+            edge_at(b, [200.0, bar_half_y, flange_h]),
+            edge_at(b, [-200.0, bar_half_y, flange_h]),
+            edge_at(b, [200.0, -bar_half_y, flange_h]),
+            edge_at(b, [-200.0, -bar_half_y, flange_h]),
+        ]
+    };
+    let foot_edges_10 = |b: &Body| {
+        // The 6 main foot edges plus the 4 tangent bottom arcs of the prior R = 6.35 mm
+        // vertical hub-to-bar blends (centred at (+-cx, +-cy) with cx = sqrt((hub_r+r)^2 - cy^2)).
+        let cy = bar_half_y + r;
+        let cx = ((hub_r + r) * (hub_r + r) - cy * cy).sqrt();
+        // Midpoint of each corner arc: bisect the directions from (cx, cy) toward the hub
+        // (-sin(alpha), -cos(alpha)) and toward the bar wall (0, -1).
+        let half_angle = 0.5 * (cy / (hub_r + r)).acos();
+        let mx = cx - r * half_angle.sin();
+        let my = cy - r * half_angle.cos();
+        [
+            edge_at(b, [0.0, hub_r, flange_h]),
+            edge_at(b, [0.0, -hub_r, flange_h]),
+            edge_at(b, [200.0, bar_half_y, flange_h]),
+            edge_at(b, [-200.0, bar_half_y, flange_h]),
+            edge_at(b, [200.0, -bar_half_y, flange_h]),
+            edge_at(b, [-200.0, -bar_half_y, flange_h]),
+            edge_at(b, [mx, my, flange_h]),
+            edge_at(b, [-mx, my, flange_h]),
+            edge_at(b, [mx, -my, flange_h]),
+            edge_at(b, [-mx, -my, flange_h]),
+        ]
+    };
+
+    let b6 = body.copy().unwrap();
+    let edges6 = foot_edges_6(&b6);
+    blend_with(&b6, Blend::Round, &edges6, &[r], &[], Corners::Filled, opts)
+        .expect("step 2 equal-radius 6-edge flange-foot fillet should succeed");
+    let check6 = b6.check(CheckLevel::All).unwrap();
+    assert!(check6.is_valid(), "6-edge invalid solid: {}", check6.text);
+    assert_eq!(b6.solid_count().unwrap(), 1);
+    let added6 = volume(&b6) - vol_before;
+    // Upper bound: total foot loop length (~1430 mm) * quarter-circle corner area (1 - pi/4) r^2.
+    let upper = 1430.0 * (1.0 - PI / 4.0) * r * r;
+    assert!(
+        added6 > 1000.0 && added6 < upper,
+        "unexpected flange-foot fillet volume increase: {added6:.3} mm^3 (upper bound {upper:.3})"
+    );
+    // Probe just outside the R = 279.4 mm outer flange rim where the four bar-wall rounds
+    // overflow (bar-end radial clearance along y is sqrt(279.4^2 - 269.24^2) - 69.85 = 4.81 mm < r):
+    // every probe must stay Outside, proving the overflow is clipped flush to the flange wall.
+    for sx in [-1.0_f64, 1.0] {
+        for sy in [-1.0_f64, 1.0] {
+            let x = sx * (bar_half_x - 0.1);
+            let y = sy * ((flange_r + 0.05).powi(2) - x * x).sqrt();
+            let p = [x, y, flange_h + 0.5 * r];
+            assert_eq!(
+                b6.classify_point(p).unwrap(),
+                solidcore_ops::PointClass::Outside,
+                "overflow fillet protrudes past outer flange cylinder at {p:?}"
+            );
+        }
+    }
+
+    // Step 2b: the explicit 10-edge tangent-chained pick at R = 6.35 mm must build the same solid.
+    let b10 = body.copy().unwrap();
+    let edges10 = foot_edges_10(&b10);
+    blend_with(
+        &b10,
+        Blend::Round,
+        &edges10,
+        &[r],
+        &[],
+        Corners::Filled,
+        opts,
+    )
+    .expect("step 2 equal-radius 10-edge flange-foot fillet should succeed");
+    let check10 = b10.check(CheckLevel::All).unwrap();
+    assert!(
+        check10.is_valid(),
+        "10-edge invalid solid: {}",
+        check10.text
+    );
+    assert_eq!(b10.solid_count().unwrap(), 1);
+    let added10 = volume(&b10) - vol_before;
+    assert!(
+        (added6 - added10).abs() < 1e-2,
+        "6-edge ({added6:.4}) and 10-edge ({added10:.4}) equal-radius foot fillets should match"
+    );
+
+    // Step 2c: intermediate concave-rim-overflow radius (4.81 mm < 5.0 mm < 6.35 mm) builds cleanly.
+    let b5 = body.copy().unwrap();
+    let edges5 = foot_edges_6(&b5);
+    blend_with(
+        &b5,
+        Blend::Round,
+        &edges5,
+        &[5.0],
+        &[],
+        Corners::Filled,
+        opts,
+    )
+    .expect("step 2 r = 5.0 mm concave-rim-overflow fillet should succeed");
+    let check5 = b5.check(CheckLevel::All).unwrap();
+    assert!(check5.is_valid(), "r=5 invalid solid: {}", check5.text);
+    assert_eq!(b5.solid_count().unwrap(), 1);
+
+    // Step 2d: small-radius control (r = 2.0 mm, below both rim overflow and corner-arc swallowing):
+    // the 6-edge pick succeeds directly without swallowing the 4 unpicked corner arcs, so it adds
+    // strictly less material than the 10-edge pick at r = 2.0 mm.
+    let b2_6 = body.copy().unwrap();
+    let edges2_6 = foot_edges_6(&b2_6);
+    blend_with(
+        &b2_6,
+        Blend::Round,
+        &edges2_6,
+        &[2.0],
+        &[],
+        Corners::Filled,
+        opts,
+    )
+    .expect("step 2 r = 2.0 mm 6-edge control should succeed");
+    assert!(b2_6.check(CheckLevel::All).unwrap().is_valid());
+    let b2_10 = body.copy().unwrap();
+    let edges2_10 = foot_edges_10(&b2_10);
+    blend_with(
+        &b2_10,
+        Blend::Round,
+        &edges2_10,
+        &[2.0],
+        &[],
+        Corners::Filled,
+        opts,
+    )
+    .expect("step 2 r = 2.0 mm 10-edge control should succeed");
+    assert!(b2_10.check(CheckLevel::All).unwrap().is_valid());
+    let added2_6 = volume(&b2_6) - vol_before;
+    let added2_10 = volume(&b2_10) - vol_before;
+    assert!(
+        added2_6 > 0.0 && added2_6 < added2_10 - 1.0,
+        "r=2.0 6-edge ({added2_6:.3}) should leave the 4 unpicked corner arcs untouched vs 10-edge ({added2_10:.3})"
+    );
+    all_fixes();
+}
+
 /// A block 10 wide and 30 tall, 10 deep, grooved by the half round of radius 5 about the middle
 /// of its top, which takes the whole top: the groove meets each side wall tangentially, two
 /// knife edges. Chamfered 3 on both faces, each distance is the straight line from the edge to
@@ -29885,4 +30634,245 @@ fn a_cavity_walls_foot_rounded_past_a_pocket_touching_it_runs_on_across_the_pock
         let (got, want) = (volume(&b) - before, added(r));
         assert!(rel(got, want) < 1e-9, "r {r}: {got} vs {want}");
     }
+}
+
+/// brep-bench `chamfer/bored-ball-rim-chamfered-through-its-bore` (MIT OR Apache-2.0): a ball of
+/// radius 5 bored 2 through along z, its upper rim `(2, sqrt 21)` chamfered 1 on the ball (a
+/// chord of its meridian) and `2 sqrt 21` down the bore, the bore's whole length. The bore is
+/// gone: the chamfer is the cone from the lower rim `(2, -sqrt 21)` to the foot `(ρ₁, z₁)`,
+/// `ρ₁ = 49/25 + 3 sqrt 231 / 50`, `z₁ = 49 sqrt 21 / 50 - 3 sqrt 11 / 25`, and the solid the ball
+/// between `-sqrt 21` and `z₁` with a conical hole: volume `π(25H − (z₁³ + 21 sqrt 21)/3) −
+/// πH(4 + 2ρ₁ + ρ₁²)/3`, area `10πH + π(2 + ρ₁) sqrt((ρ₁ − 2)² + H²)`, `H = z₁ + sqrt 21`, the
+/// case's closed forms. With anything else within the cone's reach (a bead over the hole), the
+/// cone's cut is not taken and the chamfer is left to the executives, which refuse it as on main.
+#[test]
+fn a_bored_ball_s_rim_chamfered_down_its_whole_bore_is_a_cone_to_the_far_rim() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp, RoomReason};
+    all_fixes();
+    let h = 21.0_f64.sqrt();
+    let bored = || {
+        let ball = make_sphere([0.0; 3], 5.0).unwrap();
+        let bore = make_cylinder([0.0, 0.0, -6.0], 2.0, 12.0).unwrap();
+        boolean(ball, bore, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let chamfer = |b: &Body| {
+        let rim = edge_at(b, [0.0, 2.0, h]);
+        // the ball faces up at the rim, the bore sideways: the first face is the ball's
+        let faces = edge_faces_along(b, rim, [0.0, 0.0, 1.0]).unwrap();
+        let ball = if faces[0].1 > faces[1].1 {
+            faces[0].0
+        } else {
+            faces[1].0
+        };
+        chamfer_sides(b, &[rim], &[ball], 1.0, ChamferSecond::Distance(2.0 * h))
+    };
+    let b = bored();
+    chamfer(&b).unwrap_or_else(|e| panic!("through the bore: {e:?}"));
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let rho1 = 49.0 / 25.0 + 3.0 * 231.0_f64.sqrt() / 50.0;
+    let z1 = 49.0 * h / 50.0 - 3.0 * 11.0_f64.sqrt() / 25.0;
+    let big_h = z1 + h;
+    let want = PI * (25.0 * big_h - (z1.powi(3) + 21.0 * h) / 3.0)
+        - PI * big_h * (4.0 + 2.0 * rho1 + rho1 * rho1) / 3.0;
+    assert!(
+        rel(want, 345.340_653_211_312_14) < 1e-12,
+        "the case's value"
+    );
+    assert!(rel(volume(&b), want) < 1e-9, "{} vs {want}", volume(&b));
+    let want_area =
+        10.0 * PI * big_h + PI * (2.0 + rho1) * ((rho1 - 2.0).powi(2) + big_h * big_h).sqrt();
+    let area = b.area(1e-10).unwrap();
+    assert!(rel(area, want_area) < 1e-9, "{area} vs {want_area}");
+    assert_eq!(b.counts().unwrap()[0], 2, "the ball and the cone");
+    // a bead floating in the cone's reach over the hole
+    let b = bored();
+    let bead = make_sphere([0.0, 0.0, 5.5], 0.3).unwrap();
+    let b = boolean(b, bead, BooleanOp::Union).unwrap().unwrap();
+    let before = volume(&b);
+    // the cone's cut is not taken; the chamfer goes on to the executives, which refuse it as
+    // main does (larger than its faces allow), the ball left as it was
+    match chamfer(&b) {
+        Err(Error::TooLarge {
+            why: Some(RoomReason::RunsIntoMaterial),
+            ..
+        }) => panic!("the cone's refusal, not main's"),
+        Err(_) => {}
+        Ok(()) => panic!("the cone holding the bead built"),
+    }
+    assert_eq!(volume(&b), before, "refused, yet changed");
+}
+
+/// T-7073: the block of [`an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere`],
+/// its rim chamfered by `chamfer`, and the setbacks measured from 19 stations along the rim
+/// (clear of its ends) to the contact lines: `(low, high)` on the top, then on the cylinder.
+fn leaning_rim_setbacks(chamfer: impl Fn(&Body, usize)) -> ([f64; 2], [f64; 2]) {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    let block = make_box([-20.0, -20.0, -10.0], [40.0, 40.0, 10.0]).unwrap();
+    let cutter = make_cylinder([0.0, 20.0, -30.0], 8.0, 60.0).unwrap();
+    cutter.transform(&turn_about(1, 30.0)).unwrap();
+    let body = boolean(block, cutter, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let rim = edge_at(&body, [0.0, 12.0, 0.0]);
+    // the rim before the chamfer: stations along it, clear of its ends
+    let (k0, before) = kernel_copy(&body);
+    let rim_id = before.edge_list()[rim];
+    let curve = edge::evaluation_curve(&before, rim_id).unwrap().unwrap();
+    let ivl = before.edge(rim_id).unwrap().interval;
+    let stations: Vec<Vec3> = (1..20)
+        .map(|i| {
+            curve
+                .evaluate_point(&k0, ivl.evaluate(f64::from(i) / 20.0))
+                .unwrap()
+        })
+        .collect();
+    chamfer(&body, rim);
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    let (k, after) = kernel_copy(&body);
+    let order = body.own_order();
+    let samples = body.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+    // the cylinder's axis: through (0, 20, 0) along (sin 30, 0, cos 30)
+    let axis = Vec3::new(0.5, 0.0, 3f64.sqrt() / 2.0);
+    let off_axis = |p: [f64; 3]| {
+        let v = Vec3::new(p[0], p[1] - 20.0, p[2]);
+        (v - axis * v.dot(axis)).length()
+    };
+    // the contact lines: edges on the top (z = 0) and on the cylinder below it, not on the
+    // block's side face y = 20
+    let on_top: Vec<usize> = (0..samples.len())
+        .filter(|&i| {
+            samples[i].iter().all(|p| p[2].abs() < 1e-7)
+                && samples[i][1][1] < 19.9
+                && samples[i][1][0].abs() < 19.9
+                && samples[i][1][1] > -19.9
+        })
+        .collect();
+    let on_wall: Vec<usize> = (0..samples.len())
+        .filter(|&i| {
+            // on the cylinder to its tolerance (a rail is fitted within it)
+            samples[i].iter().all(|p| (off_axis(*p) - 8.0).abs() < 1e-6)
+                && samples[i][1][2] < -1e-3
+                && samples[i][1][2] > -9.0
+        })
+        .collect();
+    let nearest = |ids: &[usize], p: Vec3| -> f64 {
+        ids.iter()
+            .map(|&i| {
+                edge_closest_point(&k, &after, after.edge_list()[i], p)
+                    .unwrap()
+                    .closest
+                    .distance
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    let mut top = [f64::INFINITY, f64::NEG_INFINITY];
+    let mut wall = [f64::INFINITY, f64::NEG_INFINITY];
+    for &p in &stations {
+        let t = nearest(&on_top, p);
+        let w = nearest(&on_wall, p);
+        top = [top[0].min(t), top[1].max(t)];
+        wall = [wall[0].min(w), wall[1].max(w)];
+    }
+    (top, wall)
+}
+
+/// T-7073: an equal chamfer on an open edge whose wedge varies holds its setback at every
+/// station, not one offset measured at the edge's middle. A 40 mm block, its top at z = 0, cut
+/// by a cylinder of radius 8 whose axis passes through (0, 20, 0) on the block's side face and
+/// leans 30 degrees about y: the top's rim is half an ellipse, open, from (-9.24, 20) to (9.24,
+/// 20) on the side face, and the wedge between the top and the cylinder's wall runs from 60 to
+/// 120 degrees along it. Chamfered 1, the contact lines on the top and on the cylinder lie 1 from
+/// the rim all along it, to within the cylinder's second-order bend in the section. With one
+/// offset for the edge, the setback ran with the wedge (0.58 to 1.72 on the top).
+#[test]
+fn an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere() {
+    let (top, wall) = leaning_rim_setbacks(|body, rim| {
+        blend(body, Blend::Chamfer, &[rim], &[1.0], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("the chamfer does not build: {e:?}"));
+    });
+    // The station solve holds the setback in the faces' tangent planes at the feet; where the
+    // cylinder bends in the section that is off the chord by second order, at most `d^2 / 2R` =
+    // 1/16.
+    let bend = 1.0 / (2.0 * 8.0);
+    for (what, [low, high]) in [("top", top), ("wall", wall)] {
+        assert!(
+            (low - 1.0).abs() < bend && (high - 1.0).abs() < bend,
+            "setback on the {what} {low} to {high}"
+        );
+    }
+}
+
+/// T-7073: as [`an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere`], with
+/// the chamfer by two distances, 1 on the top (the face facing up) and 0.75 on the cylinder: each
+/// contact line keeps its own setback all along the rim, to within the cylinder's second-order
+/// bend over the wall's setback (`0.75^2 / (2 * 8)`). The wedge stays above 60
+/// degrees, where both offsets are positive (`0.75 > cos 60`).
+#[test]
+fn an_open_edge_whose_wedge_varies_keeps_both_its_chamfer_setbacks_everywhere() {
+    let (top, wall) = leaning_rim_setbacks(|body, rim| {
+        chamfer_sides_facing(
+            body,
+            &[rim],
+            1.0,
+            ChamferSecond::Distance(0.75),
+            [0.0, 0.0, 1.0],
+        )
+        .unwrap_or_else(|e| panic!("the chamfer does not build: {e:?}"));
+    });
+    // The station solve holds both setbacks in the faces' tangent planes at the feet; the
+    // cylinder's tangent plane at its foot leaves its section by second order over the wall's
+    // setback, at most `0.75^2 / 2R`, and the edge those tangent planes meet in moves by as
+    // much, so both contact lines are within it of their setbacks from the rim.
+    let bend = 0.75 * 0.75 / (2.0 * 8.0);
+    for (what, [low, high], want) in [("top", top, 1.0), ("wall", wall, 0.75)] {
+        assert!(
+            (low - want).abs() < bend && (high - want).abs() < bend,
+            "setback on the {what} {low} to {high}, {want} asked"
+        );
+    }
+}
+
+/// A cancel while the chamfer through a bore is cut stands: the chamfer returns `Cancelled` and
+/// nothing polls the token after the poll that cancelled it (the executives are not run after
+/// the cone's cut was cancelled). The poll to cancel at is half of those the whole chamfer
+/// makes, all of them the cone's (it builds the case).
+#[test]
+fn a_cancel_during_the_chamfer_through_a_bore_stands() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::cancel::{within, CancelToken};
+    use solidcore_ops::{make_sphere, BooleanOp};
+    all_fixes();
+    let h = 21.0_f64.sqrt();
+    let bored = || {
+        let ball = make_sphere([0.0; 3], 5.0).unwrap();
+        let bore = make_cylinder([0.0, 0.0, -6.0], 2.0, 12.0).unwrap();
+        boolean(ball, bore, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let chamfer = |b: &Body| {
+        let rim = edge_at(b, [0.0, 2.0, h]);
+        let faces = edge_faces_along(b, rim, [0.0, 0.0, 1.0]).unwrap();
+        let ball = if faces[0].1 > faces[1].1 {
+            faces[0].0
+        } else {
+            faces[1].0
+        };
+        chamfer_sides(b, &[rim], &[ball], 1.0, ChamferSecond::Distance(2.0 * h))
+    };
+    let b = bored();
+    let counted = CancelToken::after_polls(u64::MAX);
+    within(&counted, || chamfer(&b)).unwrap();
+    let all = counted.polls().unwrap();
+    assert!(all > 4, "{all} polls");
+    let m = all / 2;
+    let b = bored();
+    let before = volume(&b);
+    let token = CancelToken::after_polls(m);
+    let r = within(&token, || chamfer(&b));
+    assert_eq!(r, Err(Error::Cancelled));
+    assert_eq!(token.polls(), Some(m + 1), "polled after the cancel");
+    assert_eq!(volume(&b), before, "cancelled, yet changed");
 }

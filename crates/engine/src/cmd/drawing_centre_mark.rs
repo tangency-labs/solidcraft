@@ -27,7 +27,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("view: saved view id; edge: model edge pick with optional occurrence path; overshoot_mm: extension on paper at each end → mark and resolved circle. The view must draw the part and show the assembled design. One undo step."),
     CommandSpec::new(EDIT, "Edit Center Mark", crate::checked!("drawing.center_mark.edit", edit))
         .icon("edit").in_drawing().doc_only().contract(&EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
-        .params("mark: id; overshoot_mm: extension on paper at each end. One undo step if changed."),
+        .params("mark: id; overshoot_mm: extension on paper at each end; end?: one arm only, +x, +y, -x or -y along the sheet, as a drag on its end sets it. One undo step if changed."),
     CommandSpec::new(INSPECT, "Inspect Center Mark", crate::checked!("drawing.center_mark.inspect", inspect))
         .icon("inspect").in_drawing().noundo().doc_only().contract(&MARK_CONTRACT).output(output_schema_for::<MarkResult>)
         .params("mark: id → saved record and current circle or reference status, with a warning if its view no longer draws the part or draws another configuration or position."),
@@ -45,7 +45,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let edge = s.doc.edge_reference(&s.model, &request.edge.pick, &request.edge.path).map_err(|e| bad(ADD, e.to_string()))?;
     check_drawn(s, &record, view, [Reference::Edge(&edge)], ADD)?;
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(ADD, e.to_string()))?;
-    let mark = CentreMark { id, view, edge, overshoot_mm: request.overshoot_mm };
+    let mark = CentreMark { id, view, edge, overshoot_mm: request.overshoot_mm, end_overshoot_mm: None };
     let mut probe = (*record).clone();
     probe.add_centre_marks([Arc::new(mark.clone())]);
     probe.validate().map_err(|e| bad(ADD, e.to_string()))?;
@@ -75,11 +75,15 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let changed = s.edit_drawing(EDIT, |d| {
         let index = d.centre_mark_index(id).ok_or_else(|| bad(EDIT, format!("no centre mark {}", ids::encode(id))))?;
         let mark = d.centre_marks.get_mut(index).map(Arc::make_mut).ok_or_else(|| bad(EDIT, "centre mark no longer exists"))?;
-        if mark.overshoot_mm == request.overshoot_mm {
-            return Ok(Vec::new());
+        let before = (mark.overshoot_mm, mark.end_overshoot_mm);
+        match request.end {
+            Some(arm) => mark.set_end(arm.0, request.overshoot_mm),
+            None => {
+                mark.overshoot_mm = request.overshoot_mm;
+                mark.end_overshoot_mm = None;
+            }
         }
-        mark.overshoot_mm = request.overshoot_mm;
-        Ok(vec!["overshoot_mm".into()])
+        Ok(changed_overshoot(before, (mark.overshoot_mm, mark.end_overshoot_mm)))
     })?;
     change_reply(id, changed)
 }
@@ -97,6 +101,18 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
 fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let id = crate::schema::read::<MarkParams>(INSPECT, p)?.mark.0;
     answer(s, INSPECT, id)
+}
+
+/// The saved fields an edit of a centre mark's or line's overshoots changed, in the record's order.
+pub(super) fn changed_overshoot<const N: usize>(before: (f64, Option<[f64; N]>), after: (f64, Option<[f64; N]>)) -> Vec<String> {
+    let mut changed = Vec::new();
+    if before.0 != after.0 {
+        changed.push("overshoot_mm".into());
+    }
+    if before.1 != after.1 {
+        changed.push("end_overshoot_mm".into());
+    }
+    changed
 }
 
 fn change_reply(id: u64, changed: Vec<String>) -> Result<Value> {
