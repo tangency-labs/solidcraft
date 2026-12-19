@@ -4207,6 +4207,11 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stitch: bool,
     },
+    /// A sheet shaped by a grid of control points that can be refined square by square
+    /// (`surface.tspline`, #446): a T-spline, saved whole ([`crate::tspline_surface`]).
+    SurfaceTspline {
+        definition: Box<crate::tspline_surface::Definition>,
+    },
     /// One surface patch through a network of two to four boundary curves of a sketch
     /// (`surface.boundary`, issue #763): the patch runs through the curves in loop order and leaves
     /// each boundary at its own `order` — a sketch curve's boundary is a plane, so G1 and up hold
@@ -6041,6 +6046,7 @@ impl FeatureKind {
             FeatureKind::SurfaceLoft { .. } => "SurfaceLoftFeature",
             FeatureKind::SurfaceBlend { .. } => "BlendFeature",
             FeatureKind::SurfaceBoundary { .. } | FeatureKind::SurfaceNetwork { .. } => "BoundaryFeature",
+            FeatureKind::SurfaceTspline { .. } => "TsplineSurfaceFeature",
             FeatureKind::SurfaceMatch { .. } => "MatchFeature",
             FeatureKind::SurfaceFair { .. } => "FairFeature",
             FeatureKind::SurfaceRebuild { .. } => "RebuildFeature",
@@ -6162,6 +6168,7 @@ impl FeatureKind {
             FeatureKind::SurfaceExtend { .. } => "surface_extend",
             FeatureKind::SurfaceBlend { .. } => "surface_blend",
             FeatureKind::SurfaceBoundary { .. } => "surface_boundary",
+            FeatureKind::SurfaceTspline { .. } => "surface_tspline",
             FeatureKind::SurfaceNetwork { .. } => "surface_network",
             FeatureKind::SurfaceMatch { .. } => "surface_match",
             FeatureKind::SurfaceFair { .. } => "surface_fair",
@@ -6272,6 +6279,7 @@ impl FeatureKind {
             "SurfaceLoftFeature" => "surface_loft",
             "BlendFeature" => "surface_blend",
             "BoundaryFeature" => "surface_boundary",
+            "TsplineSurfaceFeature" => "surface_tspline",
             "MatchFeature" => "surface_match",
             "FairFeature" => "surface_fair",
             "RebuildFeature" => "surface_rebuild",
@@ -6401,6 +6409,7 @@ impl FeatureKind {
             FeatureKind::SurfaceLoft { .. } => DefaultFeatureKind::SurfaceLoft,
             FeatureKind::SurfaceBlend { .. } => DefaultFeatureKind::Blend,
             FeatureKind::SurfaceBoundary { .. } | FeatureKind::SurfaceNetwork { .. } => DefaultFeatureKind::Boundary,
+            FeatureKind::SurfaceTspline { .. } => DefaultFeatureKind::Tspline,
             FeatureKind::SurfaceMatch { .. } => DefaultFeatureKind::Match,
             FeatureKind::SurfaceFair { .. } => DefaultFeatureKind::Fair,
             FeatureKind::SurfaceRebuild { .. } => DefaultFeatureKind::Rebuild,
@@ -6654,6 +6663,7 @@ define_default_feature_kinds!(
     SurfaceLoft => ("SurfaceLoft", "feature_name.SurfaceLoft", Some("cmd.surface_loft")),
     Blend => ("Blend", "feature_name.Blend", Some("cmd.surface_blend")),
     Boundary => ("Boundary", "feature_name.Boundary", None),
+    Tspline => ("TSpline", "feature_name.TSpline", None),
     Match => ("Match", "feature_name.Match", Some("cmd.surface_match")),
     Fair => ("Fair", "feature_name.Fair", Some("cmd.surface_fair")),
     Rebuild => ("Rebuild", "feature_name.Rebuild", Some("cmd.surface_rebuild")),

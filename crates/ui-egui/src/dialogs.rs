@@ -754,6 +754,10 @@ crate::dialog_descriptor::dialog_descriptors! {
             PartSize(crate::dialogs_part_size::Resize),
             /// Insert Pulley: a timing-belt pulley (`dialogs_pulley`).
             Pulley(crate::dialogs_pulley::Pulley),
+            /// T-spline Surface: a flat grid of control points on a plane (`dialogs_tspline`).
+            Tspline(crate::dialogs_tspline::Tspline),
+            /// Edit a T-spline Surface's control net in the view (`tspline_edit`).
+            TsplineEdit(Box<crate::tspline_edit::Edit>),
             /// Insert from an ordering code: a data-only generator package (`dialogs_generator`).
             Generator(crate::dialogs_generator::Gen),
             /// Add Note: a note at a point of the model, its text typed at the callout (`model_notes`).
@@ -1993,6 +1997,7 @@ impl Dialog {
                     .or_else(|| crate::dialogs_part_size::start(app, id))
                     .or_else(|| crate::dialogs_gear::start(app, id))
                     .or_else(|| crate::dialogs_pulley::start(app, id))
+                    .or_else(|| crate::dialogs_tspline::start(app, id))
                     .or_else(|| crate::dialogs_generator::start(app, id))
                     .or_else(|| crate::model_notes::start(app, id))
                     .or_else(|| crate::model_gdt::start(app, id))
@@ -2566,6 +2571,9 @@ impl Dialog {
             Kind::Part(_) | Kind::PartSize(_) | Kind::InsertDrawing(_) | Kind::InsertAirfoil(_) => return true,
             Kind::PartingDraft { .. } => return !cfg!(target_arch = "wasm32"),
             Kind::Pulley(_) => return true,
+            // Nothing shows until the plane is picked: the grid has no place before it.
+            Kind::Tspline(_) => return self.inputs.first().is_some_and(|i| !i.items.is_empty()),
+            Kind::TsplineEdit(_) => return false,
             // Web previews run synchronously; a modelled thread can take seconds.
             Kind::Thread { .. } => return !cfg!(target_arch = "wasm32") && self.extra.get("modeled").and_then(Value::as_bool).unwrap_or(false),
             // A spline of many teeth takes seconds too: its preview is for the desktop, where it is worked out
@@ -5089,6 +5097,8 @@ fn title(k: &Kind) -> &'static str {
         Kind::Part(_) => "INSERT PART",
         Kind::PartSize(_) => "Change Part Size",
         Kind::Pulley(_) => "ui.pulley.title",
+        Kind::Tspline(_) => "ui.tspline.title",
+        Kind::TsplineEdit(_) => "ui.tspline.edit_title",
         Kind::Note(_) => "ui.note_title",
         Kind::ModelGdt(k) => k.title(),
         Kind::Generator(_) => "ui.generator.title",
@@ -7818,7 +7828,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if app.tree.redefine.is_none() {
         app.viewport.dialog_rect = None;
     }
-    let Some(mut d) = app.dialog.take() else {
+    let Some(d) = app.dialog.take() else {
         // The window a check was for closed: it stops (#6901).
         app.op_check.abandon();
         return;
@@ -7834,6 +7844,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
         return;
     }
+    // The T-spline cage editor shows no card: it works on the canvas and its menu, and closes
+    // with its feature.
+    let Some(d) = crate::tspline_edit::frame(app, ctx, d, escape_pressed && !app.esc_handled && escape_routed_here, corner) else {
+        return;
+    };
+    let mut d = d;
     // Edit Text lasts as long as its text: other design changes leave it open.
     if let Kind::Text(k) = &mut d.kind
         && !crate::sketch_text::refresh(app, k)
@@ -8330,6 +8346,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             Kind::ChatContext => Some(crate::agent_chat::pick_done(app, &d)),
             Kind::InsertDrawing(p) if p.opens_design() => Some(crate::dialogs_insert_drawing::apply_open(app, p)),
             Kind::Move { .. } if nothing_to_run => Some(Ok(())),
+            // The net editor's changes ran as they were made: OK keeps them.
+            Kind::TsplineEdit(_) => Some(Ok(())),
             _ => match begin_applying(app, &d) {
                 // Computing: the dialog stays, saying so, until it is in.
                 Some(job) => {
@@ -8463,6 +8481,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         && let Kind::Appearance(k) = &mut d.kind
     {
         crate::dialogs_appearance::cancelled(app, k);
+    }
+    if cancel
+        && !applied
+        && let Kind::TsplineEdit(e) = &d.kind
+    {
+        let _ = crate::tspline_edit::cancelled(app, e);
     }
     if !keep || cancel {
         app.session.feature_edit_sketch = None;
@@ -8915,6 +8939,9 @@ pub fn cancel(app: &mut SolveApp) {
     if let Some(mut d) = app.dialog.take() {
         if let Kind::Appearance(k) = &mut d.kind {
             crate::dialogs_appearance::cancelled(app, k);
+        }
+        if let Kind::TsplineEdit(e) = &d.kind {
+            let _ = crate::tspline_edit::cancelled(app, e);
         }
         app.dialog = Some(d);
     }
@@ -12494,6 +12521,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::Part(k) => return crate::dialogs_parts::commands(app, k, &d.inputs),
         Kind::PartSize(k) => return crate::dialogs_part_size::commands(app, k),
         Kind::Pulley(k) => return crate::dialogs_pulley::commands(app, k),
+        Kind::Tspline(k) => return crate::dialogs_tspline::commands(app, k, &d.inputs),
+        // Its changes ran as they were made.
+        Kind::TsplineEdit(_) => return Ok(Vec::new()),
         Kind::Generator(k) => return crate::dialogs_generator::commands(app, k),
         Kind::Text(k) => return crate::sketch_text::commands(app, k),
         Kind::TextMove(k) => return crate::sketch_text_move::commands(app, k),

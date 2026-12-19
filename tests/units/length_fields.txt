@@ -1687,6 +1687,14 @@ surface.trim .plane<Plane>.origin<PointExpr3>.y LengthExpr
 surface.trim .plane<Plane>.origin<PointExpr3>.z LengthExpr
 surface.trim .plane<Plane>.origin<PointExpr3>[] LengthExpr
 surface.trim .tool.point Point3
+surface.tspline .plane<Plane>.origin PointExpr3
+surface.tspline .plane<Plane>.origin<PointExpr3>.x LengthExpr
+surface.tspline .plane<Plane>.origin<PointExpr3>.y LengthExpr
+surface.tspline .plane<Plane>.origin<PointExpr3>.z LengthExpr
+surface.tspline .plane<Plane>.origin<PointExpr3>[] LengthExpr
+surface.tspline.move_points .by Move3
+surface.tspline.move_points .points[] Point3
+surface.tspline.move_points .to[] Point3
 surface.unstitch .faces[] Point3
 surface.untrim .face.point Point3
 surface.untrim .holes[] Point3

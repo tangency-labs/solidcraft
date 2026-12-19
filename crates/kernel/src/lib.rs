@@ -405,6 +405,9 @@ pub mod surfaces;
 pub mod tessellate;
 pub mod threads;
 pub mod topology;
+/// T-splines: cages built, read, split and merged, and their sheets, by the kernel that runs the
+/// call.
+pub mod tspline;
 pub mod validity;
 
 pub use axes::{

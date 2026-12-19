@@ -234,6 +234,7 @@ pub mod surface_morph;
 pub mod surface_offset_curve;
 pub mod surface_profile;
 pub mod surface_ruled;
+pub mod surface_tspline;
 pub mod sweep_clearance;
 pub mod tab_layouts;
 pub mod tab_slot;

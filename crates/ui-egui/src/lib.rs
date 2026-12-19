@@ -118,6 +118,7 @@ pub mod dialogs_surface;
 pub mod dialogs_sweep;
 pub mod dialogs_tab_slot;
 mod dialogs_thread;
+pub mod dialogs_tspline;
 pub mod dialogs_urdf;
 pub mod dialogs_view_dxf;
 pub mod dialogs_weld;
@@ -534,6 +535,7 @@ pub mod toolbar;
 pub mod toolbar_custom;
 pub mod tools;
 mod touch_keyboard;
+pub mod tspline_edit;
 use solidcraft_ui_intent as ui_intent;
 pub use solidcraft_ui_kit as ui_kit;
 #[cfg(test)]
@@ -4602,7 +4604,8 @@ impl SolveApp {
         let open = self.dialog.as_ref().is_some_and(|d| d.editing.is_some_and(|(feature, _)| feature == id))
             || self.pending_feature_edit.as_ref().is_some_and(|pending| pending.feature() == Some(id))
             || self.session.active_sketch == Some(id)
-            || forms_prototype::editing_feature(self, id);
+            || forms_prototype::editing_feature(self, id)
+            || self.dialog.as_ref().is_some_and(|d| matches!(&d.kind, dialogs::Kind::TsplineEdit(e) if e.feature == id));
         if open {
             return;
         }
@@ -4626,6 +4629,20 @@ impl SolveApp {
         let Some(f) = self.session.doc.feature(id) else { return };
         if matches!(f.kind, FeatureKind::Form { .. }) {
             forms_prototype::enter(self, id);
+            return;
+        }
+        // A T-spline Surface opens its cage editor: redefining it would rebuild a flat grid. A
+        // sketch being drawn is finished first (Finish Sketch, as Forms' editor does) and its tool
+        // ends; when the finish is refused, the sketch stays open and no editor opens.
+        if matches!(f.kind, FeatureKind::SurfaceTspline { .. }) {
+            if self.session.active_sketch.is_some() {
+                self.finish_sketch();
+                if self.session.active_sketch.is_some() {
+                    return;
+                }
+            }
+            self.tool = None;
+            tspline_edit::open(self, id);
             return;
         }
         if matches!(f.kind, FeatureKind::Sketch { .. }) {

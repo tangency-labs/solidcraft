@@ -184,6 +184,8 @@ pub enum Target {
     FrameTubes,
     /// A section's outline in the Loft or Surface Loft dialog: Add Connector (#16528).
     LoftOutline,
+    /// The cage of the T-spline Surface being edited: Split in Four, Finish, Cancel (#446).
+    TsplineCage,
     /// A component's Bodies, Sketches or Construction folder, under the design (`scope` `c0`)
     /// or a placement (`o:<path>`).
     Folder {
@@ -877,6 +879,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::SavedSection { name } => crate::browser::saved_section_items(app, name),
         Target::FrameTubes => crate::dialogs_frame::menu_items(app),
         Target::LoftOutline => crate::loft_handles::menu_items(app),
+        Target::TsplineCage => crate::tspline_edit::menu_items(app),
         Target::Joint { id } => joint_items(app, *id),
         Target::JointOrigin { name } => joint_origin_items(app, name),
         Target::Link { index } => link_items(app, *index),
@@ -3989,6 +3992,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         // The list is the one selected view's: it goes with that selection.
         Target::ViewToSheet { .. } => crate::drawing_sheet_page::selected_drawing_view(app).is_some(),
         Target::LoftOutline => crate::loft_handles::menu_valid(app),
+        Target::TsplineCage => crate::tspline_edit::active(app),
     };
     if found {
         return Ok(());
