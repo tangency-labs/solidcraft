@@ -103,7 +103,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "operation?: new|join|cut|intersect|auto|new_component (auto: cut into a body, otherwise join existing solids; new in an empty component. new_component: new bodies in a new component under the active one, which stays active; the feature belongs to that component); ",
             "component_name?: string (with new_component: the component's name; default Component1, Component2…); ",
             "new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started); ",
-            "touching?: separate|one_body (what a join makes of pieces that share no face: separate, the default, makes each piece that touches another only along an edge or at a point a body of its own and keeps pieces that touch nothing in one body; one_body keeps every piece in one body); keep_removed?: bool (a cut only: each body the cut takes material from also gives a new body of that material, the first named body_name; default false); ",
+            "touching?: separate|one_body (for new extrude, revolve, or sweep bodies, one_body unites all profiles under body_name; separate keeps one body per profile. For joins: separate, the default, makes each piece that touches another only along an edge or at a point a body of its own and keeps pieces that touch nothing in one body; one_body keeps every piece in one body); keep_removed?: bool (a cut only: each body the cut takes material from also gives a new body of that material, the first named body_name; default false); ",
             "targets?: [body] (Join from a face, or from a sketch on a body's face, defaults to that face's body and, To Object, the body `to` lies on; explicit targets or participants override); ",
             "all_bodies_touched?: bool (true with no targets: every body it touches, at each rebuild, hidden or not, without that default or the shown bodies as participants); ",
             "name?; ",
@@ -468,6 +468,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "to_bottom?: bool (modelled internal threads, default false: at a blind hole's bottom the groove runs down to the bottom, its last turn trimmed at the bottom's plane, rather than stopping clear of it, as a printed part wants; a square end only, not with `ease_out`; a bottom that rises back along the hole, or one the kernel can't check, keeps the stop clear of it and the reply's warning says so); ",
             "clearance?: length expr (modelled threads, default 0: the whole thread profile moves this far away from the material, radially, so a printed bolt and nut fit: a hole's thread grows by it, a shaft's shrinks by it, pitch and flanks unchanged; 0.1 to 0.2 mm suits most FDM printers; less than the thread's depth; not on a taper pipe thread); ",
             "continuous_flanks?: bool (default true; false keeps the historical half-turn faces and groove-before-chamfer construction); ",
+            "start_on_face?: bool (default true: a modelled groove on the side of a Cylinder or of an extruded sketch circle starts on the frame that cylinder was built on, round the axis on its y axis and along it at the end its axis starts from, so it turns with the part; any other face, such as an imported one, keeps the start on the world axes; false keeps the start older designs have, on the world axes); ",
             "cone_tip?: bool (default true: chamfered ends are cut as a Chamfer of the threaded rim cuts them; false keeps the ring older designs cut them with, and their faces). Cosmetic: the model is unchanged, model.threads lists it. Modeled: cuts the thread profile into the body: past a free end the groove runs out a pitch into the air (or through a chamfer); ",
             "at a shoulder, a head or a blind hole's bottom it stops with its section clear of it, never cutting into it; ",
             "the face is set to the thread's size with the kernel's face move, so what opens in it (a cross hole, a slot) stays open: a 6.2 mm shaft threaded M6 is an M6 shaft, a 12 mm hole threaded M12 is narrowed to M12's minor diameter; a face that can't be set to it is refused, saying why",
@@ -536,7 +537,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "body: name; keep_name_at?: [x,y,z] world point on or inside the piece that should keep the original body's name; ",
             "trim_planes?: [planes] (one or more, timeline.redefine also accepts {saved_plane: zero-based index} to reuse a plane of the edited split), ",
             "trim_piece?: {sides: [bool], at?: [x,y,z]} (keep the piece on the chosen side of each plane, true for positive; at distinguishes disconnected pieces in the body's frame; omit trim_piece to split into all pieces) — or ",
-            "plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended), tool_plane?: bool (default false; true uses only that face's infinite plane and follows the face) — or sketch: id, line?: curve id, curves?: [curve ids] (sketch curves joined end to end into one chain, swept along the sketch's normal through the body, open ends continued along their tangents past it; one straight line splits as its plane), extend?: bool (default true; false cuts with the curves as drawn, refused where they do not cut through), whole_curves?: bool (default true: each run of spans of one spline or ellipse cuts as one face; false: a face per span, as splits saved before it keep)",
+            "plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended), tool_plane?: bool (default false; true uses only that face's infinite plane and follows the face), tool_sheet?: extended|faces|body, tool_bodies?: [names], tool_body_features?: [id|name] (upstream features whose live surface bodies cut as whole sheets) — or sketch: id, line?: curve id, curves?: [curve ids] (sketch curves joined end to end into one chain, swept along the sketch's normal through the body, open ends continued along their tangents past it; one straight line splits as its plane), extend?: bool (default true; false cuts with the curves as drawn, refused where they do not cut through), whole_curves?: bool (default true: each run of spans of one spline or ellipse cuts as one face; false: a face per span, as splits saved before it keep)",
         )),
     CommandSpec::new("solid.press_pull", "Press Pull", crate::checked!("solid.press_pull", press_pull)).begins_edit()
         .contract(&PRESS_PULL_CONTRACT)
@@ -4276,6 +4277,7 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
             flip,
             body: picks.body.map(BodyName::from),
             tangent_chain: bool_(p, "tangent_chain").unwrap_or(true),
+            measure: solidcraft_doc::ChamferMeasure::NEW,
         },
     )
 }
@@ -7218,7 +7220,8 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             None => None,
             Some(v) => {
                 let d = direction3(v).ok_or_else(|| bad(cmd, "`direction` must be [x, y, z]"))?;
-                if !(d.len() > 1e-12) {
+                // A direction however short or long, saved as given; refused only when zero.
+                if solidcraft_doc::unit_direction(d).is_none() {
                     return Err(bad(cmd, "`direction` must not be zero"));
                 }
                 Some(Dir(d))
@@ -7289,9 +7292,22 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
         if trim_piece.is_some() && keep_name_at.is_some() {
             return Err(bad(cmd, "choose either keep_name_at for a split or trim_piece to retain just one piece"));
         }
-        if ["plane", "tool", "tool_plane", "tool_sheet", "tool_faces", "tool_bodies", "sketch", "line", "curves", "extend", "whole_curves"]
-            .iter()
-            .any(|key| p.get(*key).is_some_and(|value| !value.is_null()))
+        if [
+            "plane",
+            "tool",
+            "tool_plane",
+            "tool_sheet",
+            "tool_faces",
+            "tool_bodies",
+            "tool_body_features",
+            "sketch",
+            "line",
+            "curves",
+            "extend",
+            "whole_curves",
+        ]
+        .iter()
+        .any(|key| p.get(*key).is_some_and(|value| !value.is_null()))
         {
             return Err(bad(cmd, "`trim_planes` takes the place of the other splitting tools"));
         }
@@ -7341,6 +7357,7 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 tool_sheet: SplitSheet::Extended,
                 tool_faces: Vec::new(),
                 tool_bodies: Vec::new(),
+                tool_body_features: Vec::new(),
                 sketch: None,
                 line: None,
                 curves: Vec::new(),
@@ -7352,13 +7369,18 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if trim_piece.is_some() {
         return Err(bad(cmd, "`trim_piece` needs `trim_planes`"));
     }
-    // More surface bodies cut only with a face tool's whole surface body (#13303): a plane or a
-    // sketch line would drop them.
+    // More surface bodies cut only with a face tool's whole surface body (#13303) or dynamic
+    // `tool_body_features`: a plane or a sketch line would drop them.
     let face_tool = p.get("tool").is_some_and(|t| !t.is_null());
+    let has_tool_body_features = p.get("tool_body_features").is_some_and(|v| !v.is_null());
     let lines = ["sketch", "line", "curves"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
-    if p.get("tool_bodies").is_some_and(|v| !v.is_null()) && (!face_tool || lines) {
-        return Err(bad(cmd, "`tool_bodies` needs a face `tool` with `tool_sheet` \"body\""));
+    if p.get("tool_bodies").is_some_and(|v| !v.is_null()) && ((!face_tool && !has_tool_body_features) || lines) {
+        return Err(bad(cmd, "`tool_bodies` needs a face `tool` or `tool_body_features` with `tool_sheet` \"body\""));
     }
+    if has_tool_body_features && lines {
+        return Err(bad(cmd, "`tool_body_features` cannot be combined with sketch curve tools"));
+    }
+    let tool_body_features = feature_body_refs(s, p, "tool_body_features", cmd)?;
     // Sketch curves as the tool: `sketch`, and `line` and/or `curves` (#1552, #7492). One straight
     // line splits as its plane; any other curve, or a chain, as the sheet it sweeps through the body.
     if lines {
@@ -7419,6 +7441,7 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 tool_sheet: SplitSheet::Extended,
                 tool_faces: Vec::new(),
                 tool_bodies: Vec::new(),
+                tool_body_features: Vec::new(),
                 sketch: Some(solidcraft_doc::SketchId(sketch)),
                 line: Some(line),
                 curves,
@@ -7475,39 +7498,9 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("`{tb}` is not a surface body, so it cannot split as a whole")));
         }
         // More surface bodies that cut with the tool's, each whole (#13303).
-        let tool_bodies = match p.get("tool_bodies").filter(|v| !v.is_null()) {
-            None => Vec::new(),
-            Some(v) => {
-                let names = v.as_array().ok_or_else(|| bad(cmd, "`tool_bodies` must be a list of body names"))?;
-                if names.len() > MAX_SPLIT_TOOL_BODIES {
-                    return Err(bad(cmd, format!("`tool_bodies` takes at most {MAX_SPLIT_TOOL_BODIES} bodies")));
-                }
-                let mut bodies: Vec<BodyName> = Vec::with_capacity(names.len());
-                // A further placement's body (`Sheet (Part:2)`) keeps its name and cuts where its
-                // occurrence puts it, as a combine's tool does (#20040); the model holds only a
-                // component's first placement, the placed model the others.
-                let further = names.iter().any(|n| n.as_str().is_some_and(|n| st.body(n).is_none()));
-                let world = if further { Some(s.world_state()?) } else { None };
-                for name in names {
-                    let name = name.as_str().ok_or_else(|| bad(cmd, "`tool_bodies` must be a list of body names"))?;
-                    let other =
-                        st.body(name).or_else(|| world.as_ref().and_then(|w| w.body(name))).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?;
-                    if !other.body.is_surface() {
-                        return Err(bad(cmd, format!("`{name}` is not a surface body, so it cannot split as a whole")));
-                    }
-                    if name == body {
-                        return Err(bad(cmd, format!("`{body}` cannot split itself")));
-                    }
-                    if name == tb || bodies.iter().any(|b| b.as_ref() == name) {
-                        return Err(bad(cmd, format!("`{name}` is a splitting tool twice")));
-                    }
-                    bodies.push(BodyName(name.to_string()));
-                }
-                bodies
-            }
-        };
-        if tool_sheet != SplitSheet::Body && !tool_bodies.is_empty() {
-            return Err(bad(cmd, "`tool_bodies` needs `tool_sheet` \"body\""));
+        let tool_bodies = parse_split_tool_bodies(s, p, &body, Some(&tb), cmd)?;
+        if tool_sheet != SplitSheet::Body && (!tool_bodies.is_empty() || !tool_body_features.is_empty()) {
+            return Err(bad(cmd, "`tool_bodies` and `tool_body_features` need `tool_sheet` \"body\""));
         }
         return add_feature(
             s,
@@ -7522,6 +7515,7 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 tool_sheet,
                 tool_faces,
                 tool_bodies,
+                tool_body_features,
                 sketch: None,
                 line: None,
                 curves: Vec::new(),
@@ -7529,6 +7523,44 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 whole_curves: false,
             },
         );
+    }
+    if !tool_body_features.is_empty() {
+        if bool_(p, "tool_plane").unwrap_or(false) {
+            return Err(bad(cmd, "`tool_plane` splits with one face's plane, so it takes no `tool_body_features`"));
+        }
+        if p.get("tool_faces").is_some_and(|v| !v.is_null()) {
+            return Err(bad(cmd, "`tool_faces` needs a face `tool` with `tool_sheet` \"faces\""));
+        }
+        let tool_sheet = match p.get("tool_sheet").filter(|v| !v.is_null()) {
+            None => SplitSheet::Body,
+            Some(v) if v.as_str() == Some("body") => SplitSheet::Body,
+            _ => return Err(bad(cmd, "`tool_body_features` needs `tool_sheet` \"body\"")),
+        };
+        let tool_bodies = parse_split_tool_bodies(s, p, &body, None, cmd)?;
+        return add_feature(
+            s,
+            p,
+            FeatureKind::Split {
+                body: BodyName(body),
+                plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
+                keep_name_at,
+                plane_trim: None,
+                tool: None,
+                tool_plane: false,
+                tool_sheet,
+                tool_faces: Vec::new(),
+                tool_bodies,
+                tool_body_features,
+                sketch: None,
+                line: None,
+                curves: Vec::new(),
+                extend: true,
+                whole_curves: false,
+            },
+        );
+    }
+    if p.get("tool_bodies").is_some_and(|v| !v.is_null()) {
+        return Err(bad(cmd, "`tool_bodies` needs a face `tool` or `tool_body_features` with `tool_sheet` \"body\""));
     }
     let plane = plane_param(s, p.get("plane"), cmd)?;
     add_feature(
@@ -7544,6 +7576,7 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
             tool_sheet: SplitSheet::Extended,
             tool_faces: Vec::new(),
             tool_bodies: Vec::new(),
+            tool_body_features: Vec::new(),
             sketch: None,
             line: None,
             curves: Vec::new(),
@@ -7551,6 +7584,38 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
             whole_curves: false,
         },
     )
+}
+
+fn parse_split_tool_bodies(s: &mut Session, p: &Value, body: &str, primary: Option<&str>, cmd: &str) -> Result<Vec<BodyName>> {
+    let Some(v) = p.get("tool_bodies").filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let st = s.model.state();
+    let names = v.as_array().ok_or_else(|| bad(cmd, "`tool_bodies` must be a list of body names"))?;
+    if names.len() > MAX_SPLIT_TOOL_BODIES {
+        return Err(bad(cmd, format!("`tool_bodies` takes at most {MAX_SPLIT_TOOL_BODIES} bodies")));
+    }
+    let mut bodies: Vec<BodyName> = Vec::with_capacity(names.len());
+    // A further placement's body (`Sheet (Part:2)`) keeps its name and cuts where its
+    // occurrence puts it, as a combine's tool does (#20040); the model holds only a
+    // component's first placement, the placed model the others.
+    let further = names.iter().any(|n| n.as_str().is_some_and(|n| st.body(n).is_none()));
+    let world = if further { Some(s.world_state()?) } else { None };
+    for name in names {
+        let name = name.as_str().ok_or_else(|| bad(cmd, "`tool_bodies` must be a list of body names"))?;
+        let other = st.body(name).or_else(|| world.as_ref().and_then(|w| w.body(name))).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?;
+        if !other.body.is_surface() {
+            return Err(bad(cmd, format!("`{name}` is not a surface body, so it cannot split as a whole")));
+        }
+        if name == body {
+            return Err(bad(cmd, format!("`{body}` cannot split itself")));
+        }
+        if primary == Some(name) || bodies.iter().any(|b| b.as_ref() == name) {
+            return Err(bad(cmd, format!("`{name}` is a splitting tool twice")));
+        }
+        bodies.push(BodyName(name.to_string()));
+    }
+    Ok(bodies)
 }
 
 /// The most sketch curves one Split Body chains (`curves`), as the surface features chain.
@@ -9638,6 +9703,11 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err(bad(cmd, "`cone_tip` must be a boolean")),
     };
+    let start_on_face = match p.get("start_on_face") {
+        None => true,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(bad(cmd, "`start_on_face` must be a boolean")),
+    };
     let kind = FeatureKind::Thread {
         face: FacePick(*face),
         designation,
@@ -9647,6 +9717,7 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         modeled,
         continuous_flanks,
         cone_tip,
+        start_on_face,
         from,
         up_to,
         series,
