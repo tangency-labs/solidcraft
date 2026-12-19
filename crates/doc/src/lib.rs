@@ -290,6 +290,8 @@ pub use eval::hole_through_recess_check;
 pub use eval::import_body_names;
 pub use eval::join_pieces_added;
 pub use eval::keep_one_sided_direction;
+#[doc(hidden)]
+pub use eval::legacy_piece_order_salt;
 pub use eval::living_hinge::HingeReport;
 pub use eval::living_hinge::MAX_CUT_SLOTS;
 pub use eval::living_hinge::SLOW_CUT_SLOTS;
@@ -299,7 +301,6 @@ pub use eval::loft_shape::{
 pub use eval::lost_blend_picks;
 pub use eval::map_wire;
 pub use eval::mesh_content_digest;
-#[doc(hidden)]
 pub use eval::mirror_torus_salt;
 pub use eval::object_height;
 pub use eval::on_a_face_exactly;

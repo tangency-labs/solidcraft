@@ -9,7 +9,6 @@
 //! bodies the feature built itself (whose faces are named by their role: the sketch curve they
 //! sweep, the cap they are). Naming (`history_names`) reads it; nothing here samples geometry.
 
-use solidcraft_geom::prelude::*;
 use std::sync::{Arc, OnceLock};
 
 use cad_values::{Region2, Vec3};
@@ -1554,31 +1553,31 @@ fn later_picks(doc: &crate::Document, f: &crate::Feature, names: &[String]) -> V
     picks
 }
 
-fn order_legacy_family(bodies: &mut [crate::ModelBody], members: &[usize], doc: &crate::Document, f: &crate::Feature) {
+pub(crate) fn order_legacy_family(bodies: &mut [crate::ModelBody], members: &[usize], doc: &crate::Document, f: &crate::Feature) {
     if members.len() > 64 {
         return;
     }
     let names: Vec<String> = members.iter().filter_map(|i| bodies.get(*i).map(|b| b.name.clone())).collect();
     let picks = later_picks(doc, f, &names);
-    // How far piece `i` is from the points of name `k` (the mesh's nearest triangle).
-    let far = |piece: usize, pts: &[Vec3]| -> f64 {
-        let Some(b) = members.get(piece).and_then(|i| bodies.get(*i)) else { return f64::INFINITY };
-        let m = b.mesh();
-        pts.iter()
-            .map(|p| {
-                m.triangles
-                    .iter()
-                    .filter_map(|t| m.tri(t))
-                    .map(|[a, b, c]| solidcraft_geom::compare::closest_on_triangle(*p, a, b, c).dist(*p))
-                    .fold(f64::INFINITY, f64::min)
-            })
-            .fold(0.0, f64::max)
+    // Rank only faces within the existing pick reach, using exact trimmed-face distances.
+    // A query failure leaves the family in its original order.
+    let far = |piece: usize, pts: &[Vec3]| -> Option<f64> {
+        let b = members.get(piece).and_then(|i| bodies.get(*i))?;
+        let reach = b.body.size().max(1.0) * 1e-3;
+        pts.iter().try_fold(0.0_f64, |worst, p| {
+            let distance = b.body.faces_within(*p, reach).ok()?.into_iter().map(|(_, d)| d).fold(f64::INFINITY, f64::min);
+            Some(worst.max(distance))
+        })
     };
     let mut order: Vec<Option<usize>> = vec![None; names.len()];
     let mut taken = vec![false; members.len()];
     for (k, pts) in picks.iter().enumerate().filter(|(_, p)| !p.is_empty()) {
-        let best =
-            (0..members.len()).filter(|i| !taken.get(*i).copied().unwrap_or(true)).map(|i| (far(i, pts), i)).min_by(|a, b| a.0.total_cmp(&b.0));
+        let mut distances = Vec::new();
+        for i in (0..members.len()).filter(|i| !taken.get(*i).copied().unwrap_or(true)) {
+            let Some(d) = far(i, pts) else { return };
+            distances.push((d, i));
+        }
+        let best = distances.into_iter().min_by(|a, b| a.0.total_cmp(&b.0));
         let Some((d, i)) = best else { return };
         // Only a piece the points lie on: a pick off every piece tells nothing.
         let size = members.get(i).and_then(|m| bodies.get(*m)).map_or(1.0, |b| b.body.size().max(1.0));

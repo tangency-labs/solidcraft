@@ -13038,6 +13038,37 @@ fn saved_mirror_of_a_torus_rebuilds_once_and_one_without_keeps_its_result() {
     assert!(Model::adopt(&doc, &saved).is_ok());
 }
 
+/// #33079: a feature saved before format 14 names its pieces in the kernel's shell order, which
+/// is now ranked by the exact face distance to its picks instead of the display mesh. A design
+/// saved before holds the old ranking's names under the old fingerprint, so it evaluates that
+/// feature again once; a feature saved since (no shell order) keeps its fingerprint and result.
+#[test]
+fn saved_legacy_piece_order_rebuilds_once_and_a_current_one_keeps_its_result() {
+    let made = |legacy: bool| {
+        let mut doc = Document::new("legacy pieces");
+        block(&mut doc, "Base", Vec3::ZERO, [20.0, 10.0, 5.0]);
+        block(&mut doc, "Pieces", Vec3::new(30.0, 0.0, 0.0), [20.0, 10.0, 5.0]);
+        let id = doc.features.last().unwrap().id;
+        doc.feature_mut(id).unwrap().shell_piece_order = legacy;
+        let model = built(&doc);
+        (doc, id, model)
+    };
+    let (doc, id, model) = made(true);
+    let old = mirror_fingerprint_before_salt(&doc, id, &model);
+    let now = model.result(id).unwrap().fingerprint;
+    assert_eq!(now, old ^ super::legacy_piece_order_salt());
+    assert_ne!(now, old);
+    let mut saved = model.saved(&doc).unwrap();
+    assert!(Model::adopt(&doc, &saved).is_ok(), "a result saved with the salt is kept");
+    saved.records["features"].as_array_mut().unwrap().last_mut().unwrap()["fingerprint"] = serde_json::json!(format!("{old:016x}"));
+    assert!(Model::adopt(&doc, &saved).is_err(), "a shell-order feature saved under the old fingerprint is evaluated again");
+    assert_eq!(built(&doc).result(id).unwrap().fingerprint, now);
+
+    let (doc, id, model) = made(false);
+    assert_eq!(model.result(id).unwrap().fingerprint, mirror_fingerprint_before_salt(&doc, id, &model));
+    assert!(Model::adopt(&doc, &model.saved(&doc).unwrap()).is_ok());
+}
+
 /// A Mirror of features reflects each source's tool, not a body: a groove cut by a torus (a
 /// revolve of a circle works the same) is mirrored with no body made by the source in the model.
 /// Its Mirror is salted all the same, as the Mirror of bodies is, and one of a box is not (#26246).

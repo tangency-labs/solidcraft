@@ -5885,7 +5885,21 @@ fn chain_fingerprint(
     // A mirror reflects its sources through `transform_matrix`, which no result number covers.
     // One whose source bodies hold a torus face now keeps that face a torus (#26246), so a saved
     // one rebuilds once. A mirror of bodies without a torus keeps the key it had.
-    if !rolled_back && !f.suppressed && st.is_some_and(|st| mirror_source_holds_torus(doc, f, st)) { fp ^ mirror_torus_salt() } else { fp }
+    let fp = if !rolled_back && !f.suppressed && st.is_some_and(|st| mirror_source_holds_torus(doc, f, st)) { fp ^ mirror_torus_salt() } else { fp };
+    // A feature saved before format 14 names its pieces in the kernel's shell order, ranked by
+    // the exact face distance to its picks now, where the display mesh ranked them before
+    // (#33079). Its saved state holds the old ranking's names, which no saved digest tells
+    // apart, so a saved one rebuilds once and says where its pieces came out differently.
+    if !rolled_back && !f.suppressed && f.shell_piece_order { fp ^ legacy_piece_order_salt() } else { fp }
+}
+
+/// The salt a feature that keeps the kernel's shell order for its pieces adds to its fingerprint
+/// (a saved model's old fingerprint is the new one XOR this; a test of a saved design reads it).
+#[doc(hidden)]
+pub fn legacy_piece_order_salt() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "legacy-piece-order-exact-33079".hash(&mut h);
+    h.finish()
 }
 
 /// The salt a mirror of a torus face adds to its fingerprint (a saved model's old fingerprint is

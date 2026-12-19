@@ -9904,6 +9904,57 @@ fn a_patterned_hole_that_cuts_every_body_keeps_its_run_on_clear() {
     assert!((got - want).abs() < 1e-6 * want, "block {got}, want {want}: its roof is kept");
 }
 
+#[test]
+#[cfg(feature = "solidcore")]
+fn legacy_piece_names_ignore_reference_tessellation() {
+    let mut doc = Document::new("Legacy pieces");
+    let split = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: Sketch::new() }, None).unwrap();
+    doc.add_feature(
+        FeatureKind::Fillet {
+            faces: Vec::new(),
+            edges: vec![Position(Vec3::new(6.0, 8.0, 5.0))],
+            radius: "1".into(),
+            body: Some("First".into()),
+            style: Default::default(),
+            fit: Default::default(),
+            corner: Default::default(),
+            setbacks: Vec::new(),
+            turn: Default::default(),
+            tangent_chain: true,
+            edge_radii: Vec::new(),
+            overflow: crate::FilletOverflow::RollPast,
+        },
+        None,
+    )
+    .unwrap();
+    for fine in [false, true] {
+        let other = solidcraft_kernel::cylinder(Vec3::new(30.0, 0.0, 0.0), Vec3::Z, 10.0, 10.0).unwrap();
+        let picked = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 10.0).unwrap();
+        let mut bodies = vec![ModelBody::new("First".into(), other, split), ModelBody::new("Second".into(), picked, split)];
+        // 6² + 8² = 10²: (6,8,5) lies exactly on the radius-10 cylinder.
+        // A coarse side facet through (10,0) and (0,10) lies on x+y=10:
+        // the pick is at least 4/sqrt(2) away, beyond the old size * 0.001 reach.
+        // Inserting that circle point in the reference mesh makes its distance zero.
+        // Thus the old triangle ranking keeps the wrong names only for the coarse mesh.
+        let mesh = solidcraft_geom::Mesh {
+            positions: if fine {
+                vec![Vec3::new(6.0, 8.0, 5.0), Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 10.0)]
+            } else {
+                vec![Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.0, 10.0, 10.0)]
+            },
+            normals: vec![Vec3::Z; 3],
+            triangles: vec![[0, 1, 2]],
+            tri_face: vec![0],
+            ..Default::default()
+        };
+        assert!(bodies[1].accept_reference(mesh));
+        crate::lineage::order_legacy_family(&mut bodies, &[0, 1], &doc, doc.feature(split).unwrap());
+        assert_eq!(bodies[0].name, "Second");
+        assert_eq!(bodies[1].name, "First");
+        assert_eq!(bodies[1].feature, split);
+    }
+}
+
 /// #851's part made as one box less the wall's cylinder (the rig's
 /// `fillets/851-chamfer-knife-edge-tip-2-box-less-cylinder`): a plate x 0..TIP, y -R..0, 10 high,
 /// less the cylinder of radius R about (TIP, -R), whose wall runs out tangent into the back face

@@ -12689,6 +12689,29 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
     }
 
+    /// #33079: `split-pieces-legacy-order-0.62.0.sc`, a design first saved before format 14 (a
+    /// slot splits a block into `Body1` and `Body1 (1)`, a round on one piece and a bevel on the
+    /// other, picked by position), saved again by the 0.62.0 release with its model. Its features
+    /// keep naming their pieces in the kernel's shell order, which is now ranked by the exact face
+    /// distance to their picks, so its saved model is not taken: they are evaluated again once on
+    /// open, and the pieces carry the names a fresh evaluation gives them.
+    #[test]
+    fn a_legacy_piece_order_design_saved_by_0_62_0_rebuilds_once() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/split-pieces-legacy-order-0.62.0.sc");
+        let mut opened = Session::default();
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        assert!(opened.doc.features.iter().all(|f| f.shell_piece_order), "the 0.62.0 file keeps the shell order");
+        assert!(opened.model.recomputed > 0, "the saved model, ranked by the old mesh, is evaluated again");
+        let names = |s: &Session| {
+            let mut names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(&opened), ["Body1", "Body1 (1)"]);
+        let fresh = Session::new((*opened.doc).clone());
+        assert_eq!(names(&opened), names(&fresh), "the pieces carry the names a fresh evaluation gives them");
+    }
+
     /// #31414: `pattern-named-body-fillet-0.62.0.sc`, saved by the 0.62.0 release with its model:
     /// `Other` and `Block` touch at `x = 20`, `Blend1` fillets that shared edge with
     /// `body: "Block"`, and `Pattern1` copies `Other`, `Block`, and `Blend1`. 0.62.0 rounded the
