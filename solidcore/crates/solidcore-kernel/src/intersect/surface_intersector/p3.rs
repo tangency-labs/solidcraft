@@ -1154,6 +1154,27 @@ impl SurfaceIntersector<'_> {
                             }
                             t = par(&sol.start, 0);
                             uv = Point2::new(par(&sol.start, 1), par(&sol.start, 2));
+                            // (#34749 review) this surface's UV of the start is the boundary's own
+                            // parameter where it is nearer the other surface's point, as for a
+                            // single-value solution above: a start met by both kinds of solution is
+                            // then the same point
+                            let t = match ignored(
+                                self.boundary_parameter(k, this, &tgt_curve, t, &bsc_ivl, this_uv),
+                            )?
+                            .flatten()
+                            {
+                                Some(bt)
+                                    if ignored(self.nearer_other(
+                                        k,
+                                        [this, other],
+                                        uv,
+                                        [this_uv(bt), this_uv(t)],
+                                    ))? == Some(true) =>
+                                {
+                                    bt
+                                }
+                                _ => t,
+                            };
 
                             let mut uvs = [Point2::new(0.0, 0.0); 2];
                             *at_mut(&mut uvs, this) = this_uv(t);

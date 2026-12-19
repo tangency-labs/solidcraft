@@ -3135,6 +3135,23 @@ pub(crate) fn same_curve_within(
     {
         return Ok(false);
     }
+    // (#34749 review) the bound is taken in the curves' own frame, so that its rounding follows
+    // their size and not their distance from the origin: both are moved by `a`'s first control
+    // point once, here (each coordinate then rounds once, at the moved value's size: one
+    // operation more in [`piece_bound`]); the drops below use the curves as they are
+    let origin = a.cpts().first().map(|c| (c.x, c.y, c.z));
+    let local = |c: &crate::nurbs::crv_basic::Curve| {
+        let mut c = c.clone();
+        if let Some((x, y, z)) = origin {
+            for p in c.cpts_mut() {
+                p.x -= x;
+                p.y -= y;
+                p.z -= z;
+            }
+        }
+        c
+    };
+    let (a_local, b_local) = (local(a), local(b));
     let (ia, ib) = (ca.natural_interval(), cb.natural_interval());
     let mut cuts = vec![ia.min()];
     let inner = a
@@ -3203,7 +3220,7 @@ pub(crate) fn same_curve_within(
         if !(t0 < t1 && rising) {
             return Ok(false);
         }
-        let Some(bound) = piece_bound(a, b, [t0, t1], [s0, s1], reversed)? else {
+        let Some(bound) = piece_bound(&a_local, &b_local, [t0, t1], [s0, s1], reversed)? else {
             return Ok(false);
         };
         if !bound.is_finite() {
@@ -3242,9 +3259,10 @@ const MAX_HALVINGS: usize = 256;
 
 /// [`same_curve_within`]'s bound on one pair of pieces: `a` on `t` against `b` on `s` (run the
 /// other way round when `reversed`), both brought to one basis ([`make_compatible_exact`]): the
-/// largest distance between paired control points plus the rounding of the extraction, the
-/// refinement and the subtraction (`γ` of `8 p + 16` operations plus four per inserted control
-/// point, of the coordinates' size). `None` where the two cannot be brought to one basis.
+/// largest distance between paired control points plus the rounding of the move into the
+/// curves' own frame ([`same_curve_within`]), the extraction, the refinement and the subtraction
+/// (`γ` of `8 p + 17` operations plus four per inserted control point, of the coordinates' size
+/// in that frame). `None` where the two cannot be brought to one basis.
 ///
 /// # Errors
 ///
@@ -3274,7 +3292,7 @@ fn piece_bound(
     // each control point the refinement adds is a convex combination of two others, a few
     // roundings more on the points it moves (#34749 review)
     let inserted = (2 * pa.cpts().len()).saturating_sub(before);
-    let ops = 8 * pa.degree() + 16 + 4 * inserted;
+    let ops = 8 * pa.degree() + 17 + 4 * inserted;
     let mut worst = 0.0_f64;
     let mut size = 0.0_f64;
     for (p, q) in pa.cpts().iter().zip(pb.cpts()) {

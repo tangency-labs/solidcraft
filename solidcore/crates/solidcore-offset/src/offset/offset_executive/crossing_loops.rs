@@ -1101,8 +1101,12 @@ pub(super) fn curves_cross(
 
 /// (not upstream, #34749 review) Whether `curve`'s piece between parameters `s` and `t` lies
 /// within `near` of `joint`, proved on its control points: a non-rational B-spline piece lies in
-/// their convex hull, and a ball is convex. `false` (not proved) for any other curve, or a piece
-/// that cannot be cut out.
+/// their convex hull, and a ball is convex. Each pole's distance counts its rounding: the curve
+/// is moved into the joint's frame (one rounding per coordinate, at the moved value's size) and
+/// the piece cut out there, so the allowance (`γ` of the cut's and the distance's operations,
+/// `8 p + 20` plus four per pole) follows the piece's size, not its distance from the origin;
+/// a pole that is inside the ball only by rounding is not taken as inside. `false` (not proved)
+/// for any other curve, or a piece that cannot be cut out.
 pub(super) fn piece_within(curve: &Curve, s: f64, t: f64, joint: Point3, near: f64) -> bool {
     let CurveKind::BSpline(x) = curve.kind() else {
         return false;
@@ -1114,13 +1118,24 @@ pub(super) fn piece_within(curve: &Curve, s: f64, t: f64, joint: Point3, near: f
         return false;
     }
     let (lo, hi) = if s <= t { (s, t) } else { (t, s) };
-    let Ok(piece) = n.extract_seg(lo, hi) else {
+    let mut local = n.clone();
+    for p in local.cpts_mut() {
+        p.x -= joint.x;
+        p.y -= joint.y;
+        p.z -= joint.z;
+    }
+    let Ok(piece) = local.extract_seg(lo, hi) else {
         return false;
     };
-    piece.cpts().iter().all(|p| {
-        let (dx, dy, dz) = (p.x - joint.x, p.y - joint.y, p.z - joint.z);
-        (dx * dx + dy * dy + dz * dz).sqrt() <= near
-    })
+    let poles = piece.cpts();
+    let size = poles.iter().fold(0.0_f64, |m, p| {
+        m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
+    });
+    let ops = 8 * piece.degree() + 20 + 4 * poles.len();
+    let allowance = crate::nurbs::math::gamma(ops) * size;
+    poles
+        .iter()
+        .all(|p| (p.x * p.x + p.y * p.y + p.z * p.z).sqrt() + allowance <= near)
 }
 
 fn edge_of(b: &Brep, edgeuse: EdgeuseId) -> Result<EdgeId> {
