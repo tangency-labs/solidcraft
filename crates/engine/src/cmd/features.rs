@@ -1323,7 +1323,7 @@ pub(super) fn check_expr(s: &Session, e: &str, kind: Kind, cmd: &str, what: &str
 /// A number or an expression under `key` that may be left out: `None` when absent, null or blank
 /// (a dialog sends an empty field). A value given that is neither (a number past 1e9, `true`, a
 /// list) is refused naming it, never read as left out, which would build the default instead.
-fn optional_expr(p: &Value, key: &str, cmd: &str) -> Result<Option<Expr>> {
+pub(super) fn optional_expr(p: &Value, key: &str, cmd: &str) -> Result<Option<Expr>> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(t)) if t.trim().is_empty() => Ok(None),
