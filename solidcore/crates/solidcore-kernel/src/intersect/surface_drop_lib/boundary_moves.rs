@@ -825,24 +825,36 @@ impl MoveBound {
 
 /// One parameter axis of a UV point (`x` = u, `y` = v).
 #[derive(Clone, Copy)]
-enum Axis {
+pub(super) enum Axis {
     U,
     V,
 }
 
-fn coord(p: Point3, axis: Axis) -> f64 {
+pub(super) fn coord(p: Point3, axis: Axis) -> f64 {
     match axis {
         Axis::U => p.x,
         Axis::V => p.y,
     }
 }
 
-fn with_coord(mut p: Point3, axis: Axis, c: f64) -> Point3 {
+pub(super) fn with_coord(mut p: Point3, axis: Axis, c: f64) -> Point3 {
     match axis {
         Axis::U => p.x = c,
         Axis::V => p.y = c,
     }
     p
+}
+
+/// Both legs must travel at least as far along the boundary as across it.
+pub(super) fn runs_along([a, knot, b]: [Point3; 3], axis: Axis) -> bool {
+    let along = match axis {
+        Axis::U => Axis::V,
+        Axis::V => Axis::U,
+    };
+    [a, b].into_iter().all(|p| {
+        (coord(p, axis) - coord(knot, axis)).abs()
+            <= super::p1::RUNS_ALONG * (coord(p, along) - coord(knot, along)).abs()
+    })
 }
 
 /// [`super::p1::fix_boundary_curves`] with every move bounded as the module docs say;
@@ -903,7 +915,7 @@ pub fn fix_boundary_curves_bounded(
     let (lo, hi) = (uv_domain.min(), uv_domain.max());
     let traced = ctrl_poly.to_vec();
 
-    // 0. upstream's fix-up, kept where every span it moved is proved within the budget, or
+    // 0. The shared boundary fix-up, kept where every span it moved is proved within the budget, or
     // proved at all where the trace already left the tolerance (a negative budget), and it
     // does not flatten a strictly monotone in-domain crossing at an interior knot into an
     // S-bend; the largest of those bounds is counted (module docs)
@@ -916,14 +928,12 @@ pub fn fix_boundary_curves_bounded(
     } else {
         bound.budget
     };
-    if !flattens_monotone_crossing(&traced, &upstream, uv_domain, (uv_tol_x, uv_tol_y)) {
-        if let Some(spent) = polygon_bound(k, bound, &traced, &upstream, uv_domain, limit)? {
-            for (p, q) in ctrl_poly.iter_mut().zip(upstream) {
-                *p = q;
-            }
-            bound.spent.set(bound.spent.get().max(spent));
-            return Ok(upstream_changed);
+    if let Some(spent) = polygon_bound(k, bound, &traced, &upstream, uv_domain, limit)? {
+        for (p, q) in ctrl_poly.iter_mut().zip(upstream) {
+            *p = q;
         }
+        bound.spent.set(bound.spent.get().max(spent));
+        return Ok(upstream_changed);
     }
 
     let mut changed = false;
@@ -1018,6 +1028,15 @@ fn polygon_bound(
     dom: &Extent2d,
     limit: f64,
 ) -> Result<Option<f64>> {
+    // A zero move proves no displacement, but the original polygon
+    // can already have an outside handle. Let the clamp pass fix it.
+    let (lo, hi) = (dom.min(), dom.max());
+    if !moved
+        .iter()
+        .all(|p| lo.x <= p.x && p.x <= hi.x && lo.y <= p.y && p.y <= hi.y)
+    {
+        return Ok(None);
+    }
     let mut spent = 0.0_f64;
     for s in 0..traced.len() / 3 {
         k.check_cancelled(OP)?;
@@ -1032,8 +1051,8 @@ fn polygon_bound(
     Ok(Some(spent))
 }
 
-/// Whether flattening both neighbours of interior knot `k_pt` (`prev_span = [_, _, a_pt, k_pt]`,
-/// `next_span = [k_pt, b_pt, _, _]`) onto `k_pt`'s coordinate along `axis` would bend a strictly
+/// Whether flattening the two neighbours of an interior knot
+/// onto `k_pt`'s coordinate along `axis` would bend a strictly
 /// monotone in-domain crossing into a cusp-scale curve.
 ///
 /// Moving `a_pt` onto `k_pt` across `axis` adds `6 * |kc - a|` to the previous cubic span's
@@ -1057,9 +1076,8 @@ fn polygon_bound(
 /// not turn back either: that is the corner the drop puts on a C0 knot line of the surface,
 /// where the span leaving the line takes the other side's tangent. Only the crossing side can
 /// then induce the radius.
-fn flattening_would_cusp(
-    prev_span: [Point3; 4],
-    next_span: [Point3; 4],
+pub(super) fn flattening_would_cusp(
+    [a_pt, k_pt, b_pt]: [Point3; 3],
     axis: Axis,
     dom: &Extent2d,
     (uv_tol_x, uv_tol_y): (f64, f64),
@@ -1072,8 +1090,6 @@ fn flattening_would_cusp(
     if !(along_dom.is_finite() && along_dom > 0.0) {
         return false;
     }
-    let [_, _, a_pt, k_pt] = prev_span;
-    let [_, b_pt, _, _] = next_span;
     let (a, kc, b) = (coord(a_pt, axis), coord(k_pt, axis), coord(b_pt, axis));
     let widen = match axis {
         Axis::U => uneven_widening(uv_tol_y, uv_tol_x),
@@ -1113,37 +1129,6 @@ pub(super) const UNEVEN_SURFACE_RATIO: f64 = 4.0;
 pub(super) fn uneven_widening(tol_along: f64, tol_across: f64) -> Option<f64> {
     let ratio = tol_along / tol_across;
     (ratio.is_finite() && ratio >= UNEVEN_SURFACE_RATIO).then_some(ratio)
-}
-
-/// Whether `moved` flattened at least one interior knot of `traced` where doing so would bend a
-/// strictly monotone in-domain crossing into a cusp-scale curve ([`flattening_would_cusp`]).
-fn flattens_monotone_crossing(
-    traced: &[Point3],
-    moved: &[Point3],
-    dom: &Extent2d,
-    uv_tol: (f64, f64),
-) -> bool {
-    let num_spans = traced.len() / 3;
-    for ii in 1..num_spans {
-        let idx = 3 * ii;
-        let (Some(prev_span), Some(next_span)) = (span_of(traced, ii - 1), span_of(traced, ii))
-        else {
-            continue;
-        };
-        let (Some(&ma), Some(&mk), Some(&mb)) =
-            (moved.get(idx - 1), moved.get(idx), moved.get(idx + 1))
-        else {
-            continue;
-        };
-        for axis in [Axis::U, Axis::V] {
-            if flattening_would_cusp(prev_span, next_span, axis, dom, uv_tol)
-                && (coord(ma, axis) == coord(mk, axis) || coord(mb, axis) == coord(mk, axis))
-            {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// The four control points of span `s`.
@@ -1220,7 +1205,10 @@ fn fix_interior(
 
     // 2. upstream's move: both neighbours onto the knot's coordinate, except where doing so
     // would bend a strictly monotone in-domain crossing into a cusp-scale curve
-    let cusp = flattening_would_cusp(prev_span, next_span, axis, dom, uv_tol);
+    let cusp = flattening_would_cusp([a_pt, k_pt, b_pt], axis, dom, uv_tol);
+    if kc != l && kc != h && !runs_along([a_pt, k_pt, b_pt], axis) {
+        return Ok(());
+    }
     if !cusp {
         let flat_a = fits(old_prev, with(prev_span, 2, kc))?;
         let flat_b = fits(old_next, with(next_span, 1, kc))?;
@@ -1820,6 +1808,64 @@ mod tests {
         assert!(bounded(&mut p, &[0.0, 1.0], &DOM, &b).is_err());
     }
 
+    #[test]
+    fn an_unmoved_interior_handle_must_still_be_in_the_domain() {
+        // Both neighbouring knots are well inside. The shared boundary
+        // routine leaves the outside handle alone, spending nothing.
+        let original = poly(0, (0.4, -1e-5), (0.5, 0.2), (0.6, 0.3));
+        let mut p = original.clone();
+        let ample = plane(1., 1., 1e-3);
+        assert!(fix(&mut p, &[0., 1., 2.], &ample));
+        assert_eq!(p[2].y, 0.);
+        assert!(ample.spent() > 0.);
+        let small = plane(1., 1., 1e-8);
+        let mut p = original;
+        let err = bounded(&mut p, &[0., 1., 2.], &DOM, &small).unwrap_err();
+        assert_eq!(
+            err.intersect_failure(),
+            Some(&IntersectFailure::MoveNotProved {
+                budget: small.budget
+            }),
+        );
+    }
+
+    #[test]
+    fn snapping_one_axis_contains_the_crossing_on_the_other() {
+        let mut p = poly(0, (0.002, -0.001), (0., 1e-7), (0.003, 0.0010002));
+        assert!(fix_boundary_curves(&mut p, &DOM, 1e-6, 1e-6).unwrap());
+        assert_eq!((p[2].x, p[4].x), (0., 0.));
+        assert_eq!((p[2].y, p[4].y), (0., 0.0010002));
+    }
+
+    #[test]
+    fn an_unrelated_outside_handle_preserves_the_boundary_crossing() {
+        let mut p = poly(0, (0.502, 0.001), (0.5, 0.005), (0.502, 0.009));
+        p[1].x = -1e-5;
+        let b = plane(1., 1., 0.01);
+        fix_boundary_curves_bounded(
+            &Kernel::default(),
+            &mut p,
+            &[0., 1., 2.],
+            &DOM,
+            0.01,
+            0.01,
+            &b,
+        )
+        .unwrap();
+        assert_eq!(p[1].x, 0.);
+        assert_eq!((p[2].y, p[4].y), (0.001, 0.009));
+    }
+
+    #[test]
+    fn snapping_one_axis_preserves_the_tangent_on_the_other() {
+        let mut p = poly(0, (0.2, 0.004), (0., 0.005), (0.3, 0.006));
+        assert!(fix_boundary_curves(&mut p, &DOM, 0.01, 0.01).expect("corner"));
+        // The knot touches U exactly. After snapping U, flattening V too
+        // would collapse both handles onto the knot.
+        assert_eq!((p[2].x, p[4].x), (0., 0.));
+        assert_eq!((p[2].y, p[4].y), (0.004, 0.006));
+    }
+
     /// An interior knot strictly inside the domain whose traced neighbours stay inside the
     /// domain strictly on opposite sides (an oblique monotone departure or arrival within
     /// `uv_tol` of a boundary) is never flattened where doing so would induce a cusp-scale
@@ -1833,12 +1879,12 @@ mod tests {
             let b = plane(1.0, 1.0, 1e-2);
             let mut p = poly(side, (0.5 - 1e-6, 0.0), (0.5, 2e-7), (0.5 + 1e-6, 4e-7));
             let traced = p.clone();
-            let mut upstream = p.clone();
-            assert!(fix_boundary_curves(&mut upstream, &DOM, TOL, TOL).expect("upstream"));
-            assert_ne!(
-                upstream, traced,
-                "side {side}: upstream flattens the monotone crossing"
+            let mut unbounded = p.clone();
+            assert!(
+                !fix_boundary_curves(&mut unbounded, &DOM, TOL, TOL).expect("unbounded"),
+                "side {side}: the crossing must report no move"
             );
+            assert_eq!(unbounded, traced, "side {side}: unbounded crossing");
             let _ = fix(&mut p, &[0.0, 1.0, 2.0], &b);
             assert_eq!(
                 p, traced,
@@ -1912,6 +1958,13 @@ mod tests {
                 iso, iso_up,
                 "side {side}: gentle monotone isoline still flattens"
             );
+
+            // At the boundary itself the crossing must stay on the face.
+            let mut contact = poly(side, (0.5 - 1e-6, -2e-7), (0.5, 0.0), (0.5 + 1e-6, 2e-7));
+            assert!(fix_boundary_curves(&mut contact, &DOM, TOL, TOL).expect("contact"));
+            for i in [2, 4] {
+                assert_eq!(unmap(side, contact[i]).1, 0.0, "side {side} point {i}");
+            }
 
             // Boundary turn (both neighbours on the same side of the knot): still flattened.
             let b_turn = plane(1.0, 1.0, 1e-2);
