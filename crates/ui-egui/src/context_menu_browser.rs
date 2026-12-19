@@ -186,7 +186,12 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             let bodies = bodies.to_vec();
             app.pick_save(&format!("{name}.step"), &formats, move |app, path| {
                 let Some(path) = path else { return };
-                let mut params = json!({"bodies": bodies, "path": path, "hierarchy": app.preferences.glb_export_hierarchy});
+                let mut params = json!({
+                    "bodies": bodies,
+                    "path": path,
+                    "hierarchy": app.preferences.glb_export_hierarchy,
+                    "instance_suffix": app.preferences.step_export_instance_suffix,
+                });
                 crate::toolbar::with_export_writer(app, &path, &mut params);
                 // Written on the file worker, as File › Export is.
                 crate::file_load::export(app, &path, params, false);
@@ -208,9 +213,14 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 app.edit_sketch(id);
             }
         }
+        "ui.editSketchInPlace" => {
+            if let Some(id) = id_of(p, "sketch") {
+                app.open_sketch(id, None, None, crate::SketchOpen::InPlace);
+            }
+        }
         "ui.enterBrush3d" => {
             if let Some(id) = id_of(p, "sketch") {
-                app.open_sketch(id, None, None, false);
+                app.open_sketch(id, None, None, crate::SketchOpen::KeepView);
                 if app.session.active_sketch == Some(id) {
                     app.start(crate::brush_3d::COMMAND);
                 }
@@ -369,12 +379,12 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
         }
         "ui.editPointCloud" => {
-            if let Some(c) = id_of(p, "cloud") {
+            if let Some(c) = p.get("cloud").and_then(ObjectId::from_json) {
                 app.tree.cloud_panel = Some(crate::browser::CloudPanel::new(app, c));
             }
         }
         "scan.align" if item.params.is_some() => {
-            if let Some(c) = id_of(p, "cloud") {
+            if let Some(c) = p.get("cloud").and_then(ObjectId::from_json) {
                 app.dialog = Some(crate::dialogs_scan_align::start_for_cloud(&app.session, c));
             } else {
                 app.start("scan.align");
