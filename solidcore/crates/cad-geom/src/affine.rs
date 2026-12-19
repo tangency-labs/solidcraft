@@ -3,7 +3,9 @@
 //! translation.
 
 use crate::Refused;
+use crate::interval::{Interval, norm3_upper, round_up};
 use crate::vector;
+use cad_values::Vec2;
 
 /// An affine map, `m[row][col]`, in the row-vector convention above.
 pub type Matrix = [[f64; 4]; 4];
@@ -109,6 +111,40 @@ pub fn then(first: &Matrix, second: &Matrix) -> Result<Matrix, Refused> {
     Ok(both)
 }
 
+/// Place both frames relative to the first translation and bound the distance
+/// lost to rounding the second translation.
+///
+/// # Errors
+/// [`Refused`] when either frame is non-affine or the result has no finite bound.
+pub fn recenter_pair(a: &Matrix, b: &Matrix) -> Result<([Matrix; 2], f64), Refused> {
+    let affine_column = |m: &Matrix| [m[0][3], m[1][3], m[2][3], m[3][3]] == [0.0, 0.0, 0.0, 1.0];
+    if !affine_column(a) || !affine_column(b) {
+        return Err(Refused);
+    }
+    let [x, y, z, _] = a[3];
+    let local = translation_between([x, y, z], [0.0; 3])?;
+    let a_local = then(a, &local)?;
+    let b_local = then(b, &local)?;
+    let coordinate_error = |first: f64, second: f64, rounded: f64| {
+        if first == second || first == 0.0 || second == 0.0 {
+            return 0.0;
+        }
+        let exact = Interval::point(second).sub(Interval::point(first));
+        round_up((rounded - exact.lo).max(exact.hi - rounded))
+    };
+    let [bx, by, bz, _] = b[3];
+    let [lx, ly, lz, _] = b_local[3];
+    let error = norm3_upper([
+        coordinate_error(x, bx, lx),
+        coordinate_error(y, by, ly),
+        coordinate_error(z, bz, lz),
+    ]);
+    if !error.is_finite() {
+        return Err(Refused);
+    }
+    Ok(([a_local, b_local], error))
+}
+
 /// `p` under `m`: `t + x a + y b + z c` per coordinate, summed in that order (`a`, `b`, `c` the
 /// axes' images, `t` the translation).
 #[must_use]
@@ -127,6 +163,26 @@ pub fn apply_point(m: &Matrix, p: [f64; 3]) -> [f64; 3] {
 #[inline]
 pub fn distance_along(origin: [f64; 3], direction: [f64; 3], point: [f64; 3]) -> f64 {
     vector::distance_along(point, origin, direction)
+}
+
+/// A chord of the line through `on` along `axis` that spans the projection of the box onto
+/// that line, with its midpoint nearest the box's centre.
+#[must_use]
+pub fn line_covering_box(
+    on: [f64; 3],
+    axis: [f64; 3],
+    low: [f64; 3],
+    high: [f64; 3],
+) -> Option<[[f64; 3]; 3]> {
+    let axis = directed_unit(axis)?;
+    let size = vector::sub(high, low);
+    let reach = vector::length(size);
+    let center = vector::add(low, vector::scaled(size, 0.5));
+    let middle = vector::add(on, vector::scaled(axis, distance_along(on, axis, center)));
+    let offset = vector::scaled(axis, reach);
+    let start = vector::sub(middle, offset);
+    let end = vector::add(middle, offset);
+    (reach > 0.0 && finite3(start) && finite3(end) && start != end).then_some([start, middle, end])
 }
 
 /// Whether `to` places a body as `from` does but for a turn about the line through `on` along
@@ -168,6 +224,26 @@ fn finite3(v: [f64; 3]) -> bool {
 #[must_use]
 pub fn directed_unit(axis: [f64; 3]) -> Option<[f64; 3]> {
     vector::length_and_unit(axis).map(|(_, v)| v)
+}
+
+/// The cosine of the angle between directions `a` and `b` ([`vector::direction_cosine`]), each
+/// longer than 1e-9.
+#[must_use]
+pub fn direction_cosine(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
+    vector::direction_cosine(a, b, 1e-9)
+}
+
+/// Lines within this angle (radians) of each other, either way along, are one direction: a
+/// hundredth of a degree. An app comparing edges that run parallel passes it to
+/// [`directions_parallel`].
+pub const PARALLEL_ANGLE: f64 = 0.01 * std::f64::consts::PI / 180.0;
+
+/// Whether the directions `a` and `b` run parallel, either way along, within `angle` radians: the
+/// cosine of the angle between them ([`direction_cosine`]) against the cosine of `angle`. A
+/// direction of no length, or one with numbers that are not finite, is parallel to nothing.
+#[must_use]
+pub fn directions_parallel(a: [f64; 3], b: [f64; 3], angle: f64) -> bool {
+    direction_cosine(a, b).is_some_and(|c| c.abs() >= crate::det::cos(angle))
 }
 
 /// The map with axes' images `x`, `y`, `z` that keeps `fixed` where it is.
@@ -414,6 +490,73 @@ pub fn axis_squared_axes(x: [f64; 3], y: [f64; 3], noise: f64) -> Option<[[f64; 
     let (x, y) = (clean(x)?, clean(y)?);
     vector::unit(vector::cross(x, y))?;
     Some([x, y])
+}
+
+/// The point the plane similarity `q -> (c·q.x - s·q.y, s·q.x + c·q.y) + shift` takes to `p`: moved
+/// back, turned back and scaled back. `c` and `s` are the cosine and sine of its turn, each times its
+/// scale, so `c² + s²` is the scale squared. Not finite when that is 0 or a number is not finite.
+#[must_use]
+pub fn similarity_preimage(c: f64, s: f64, shift: Vec2, p: Vec2) -> Vec2 {
+    let (x, y) = (p.x - shift.x, p.y - shift.y);
+    let inverse_scale2 = 1.0 / (c * c + s * s);
+    Vec2::new(
+        (c * x + s * y) * inverse_scale2,
+        (c * y - s * x) * inverse_scale2,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recentring_encloses_a_displacement_smaller_than_one_ulp() {
+        let far = 9e11;
+        let small = 2.5e-5;
+        let a = translation_of([far, 0.0, 0.0]);
+        let b = translation_of([-small, 0.0, 0.0]);
+        let ([a_local, b_local], error) = recenter_pair(&a, &b).unwrap();
+        assert_eq!(a_local, IDENTITY);
+        assert_eq!(b_local[3], [-far, 0.0, 0.0, 1.0]);
+        assert!(error >= small && error < 2e-4, "{error}");
+    }
+
+    /// The preimage undoes the similarity at every scale and turn, far points included.
+    #[test]
+    fn a_similarity_preimage_gives_each_point_back() {
+        let shift = Vec2::new(185.0, -143.5);
+        for (scale, angle) in [
+            (0.5_f64, 0.0_f64),
+            (2.0, 1.0),
+            (1e-3, -2.5),
+            (1e3, std::f64::consts::PI),
+        ] {
+            let (sin, cos) = crate::det::sin_cos(angle);
+            let (c, s) = (cos * scale, sin * scale);
+            for q in [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(-40.0, 10.0),
+                Vec2::new(1e6, -3.0),
+            ] {
+                let p = Vec2::new(c * q.x - s * q.y + shift.x, s * q.x + c * q.y + shift.y);
+                let back = similarity_preimage(c, s, shift, p);
+                let error = crate::det::hypot(back.x - q.x, back.y - q.y);
+                assert!(
+                    error <= 1e-9 * crate::det::hypot(q.x, q.y).max(1.0),
+                    "{scale} {angle}: {q:?} -> {back:?}"
+                );
+            }
+        }
+    }
+
+    /// A similarity with no scale has no preimage: the result is not finite, never a panic.
+    #[test]
+    fn a_similarity_with_no_scale_gives_no_finite_point() {
+        let back = similarity_preimage(0.0, 0.0, Vec2::ZERO, Vec2::new(1.0, 2.0));
+        assert!(!back.x.is_finite() || !back.y.is_finite());
+        let nan = similarity_preimage(f64::NAN, 1.0, Vec2::ZERO, Vec2::new(1.0, 2.0));
+        assert!(!nan.x.is_finite());
+    }
 }
 
 /// A unit quaternion `[w, x, y, z]` of the turn whose matrix has the rows `m[0..3]` (the images

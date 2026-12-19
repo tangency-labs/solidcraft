@@ -2,7 +2,7 @@
 //! triangle meshes with their measures (volume, area, centroid), and freeform surface maths
 //! (B-spline basis and NURBS surfaces in [`bspline`], spline spaces and the operators that make
 //! splines compatible in [`spline_space`], one-surface fills of closed loops in [`fill`],
-//! surfaces through curve networks in [`network`], T-splines in [`tspline`]). Units are millimetres.
+//! surfaces through curve networks in [`network`]). Units are millimetres.
 //!
 //! This crate has no knowledge of sketches, documents or a modelling backend; every other crate
 //! builds on it.
@@ -31,7 +31,6 @@ pub mod fill_iso;
 pub mod fill_matched;
 mod fill_solve;
 pub mod gdt;
-mod grid;
 pub mod ids;
 pub mod inertia;
 pub mod linkage;
@@ -57,18 +56,9 @@ pub mod tess {
     };
 
     /// The plan representation of a fitted, nonperiodic spline patch.
-    pub fn nurbs_surface(surface: &crate::bspline::NurbsSurface) -> EvalSurface {
-        EvalSurface::Nurbs {
-            degree: surface.degree(),
-            knots: surface.knots().clone(),
-            count: surface.count(),
-            ctrl: surface.homogeneous().iter().map(|p| [p.x, p.y, p.z, p.w]).collect(),
-            closed: [false, false],
-        }
-    }
+    pub use solidcore_nurbs::spline::nurbs_surface;
 }
 pub mod title_block;
-pub mod tspline;
 
 pub use arcfit::Loop2ArcFit;
 pub use arcfit::MAX_FIT_PIECES;
@@ -81,7 +71,6 @@ pub use bvh::MeshIndex;
 pub use bvh::MeshIndexWire;
 pub use bvh::NearestBoxes;
 pub use bvh::PointCloudIndex;
-pub use grid::Grid;
 pub use mesh::Aabb3;
 pub use mesh::BoxedTriangle;
 pub use mesh::InsideIndex;
@@ -93,6 +82,7 @@ pub use mesh::MeshMeasure;
 pub use mesh::TANGENT_CHAIN;
 pub use mesh::find_close_pair;
 pub use mesh::weld_distance;
+pub use solidcore_nurbs::Grid;
 pub use solidcraft_math::Aabb2;
 pub use solidcraft_math::ArcMap;
 pub use solidcraft_math::Chain;

@@ -110,6 +110,81 @@ fn plate(s: &mut Session) {
 }
 
 #[test]
+fn parameter_group_namespaces_precede_the_parameters_that_drive_a_sketch() {
+    let mut s = Session::default();
+    let root = run(&mut s, "parameters.group.create", json!({"name":"servo","namespace":true}));
+    run(&mut s, "parameters.group.create", json!({"name":"mounting","parent":root["group"]["id"]}));
+    plate(&mut s);
+    run(&mut s, "parameters.rename", json!({"name":"w","new_name":"servo.mounting.width"}));
+    let sc = script(&mut s);
+    assert_eq!(commands(&sc).first(), Some(&"parameters.group.create"));
+    let mut t = replay(&sc);
+    same(&mut s, &mut t);
+    assert_eq!(s.doc.user_parameter_groups, t.doc.user_parameter_groups);
+}
+
+#[test]
+fn namespaces_added_after_features_and_empty_namespaces_export_cleanly() {
+    // 1. Box created first (id 1), then empty namespace added afterward: export omits unused
+    //    empty namespace instead of failing on sim_next == 1.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 15, "height": 10}));
+    run(&mut s, "parameters.group.create", json!({"name": "unused", "namespace": true}));
+    let exported = run(&mut s, "timeline.export_script", json!({}));
+    let omitted: Vec<&str> = exported["omitted"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    assert!(omitted.contains(&"user parameter groups"), "{omitted:?}");
+    let mut t = replay(&serde_json::from_str(&exported["script"].to_string()).unwrap());
+    same(&mut s, &mut t);
+
+    // 2. Box created first (id 1), then namespace + nested subgroup + parameter added afterward
+    //    and used by a second box: recorded feature IDs are preserved and replay matches.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 15, "height": 10}));
+    let root = run(&mut s, "parameters.group.create", json!({"name": "servo", "namespace": true}));
+    run(&mut s, "parameters.group.create", json!({"name": "mount", "parent": root["group"]["id"]}));
+    run(&mut s, "parameters.add", json!({"name": "servo.mount.span", "expression": "12 mm"}));
+    run(&mut s, "solid.box", json!({"length": "servo.mount.span", "width": 8, "height": 6, "corner": [30, 0, 0]}));
+    let sc = script(&mut s);
+    let mut t = replay(&sc);
+    same(&mut s, &mut t);
+    assert_eq!(s.doc.user_parameter_groups, t.doc.user_parameter_groups);
+
+    // 3. Dimensioned part created first (ids 1, 2), then namespace created afterward (id 3) and
+    //    the earlier sketch's parameter renamed into the namespace: namespace precedes the
+    //    parameter with a non-colliding replay id and feature ids 1, 2 are preserved.
+    let mut s = Session::default();
+    plate(&mut s);
+    let root = run(&mut s, "parameters.group.create", json!({"name": "servo", "namespace": true}));
+    run(&mut s, "parameters.group.create", json!({"name": "mount", "parent": root["group"]["id"]}));
+    run(&mut s, "parameters.rename", json!({"name": "w", "new_name": "servo.mount.width"}));
+    let sc = script(&mut s);
+    let mut t = replay(&sc);
+    same(&mut s, &mut t);
+    assert_eq!(s.doc.user_parameter_groups, t.doc.user_parameter_groups);
+}
+
+#[test]
+fn late_namespace_replay_preserves_component_and_standard_part_allocations() {
+    for part in [false, true] {
+        let mut s = Session::default();
+        plate(&mut s);
+        if part {
+            run(&mut s, "parts.insert", json!({"family":"socket_head_cap_screw","size":"M6","length":20,"point":[60,10,5]}));
+        } else {
+            run(&mut s, "component.create", json!({"name":"Bracket","activate":false,"grounded":false}));
+        }
+        run(&mut s, "parameters.group.create", json!({"name":"servo","namespace":true}));
+        run(&mut s, "parameters.rename", json!({"name":"w","new_name":"servo.width"}));
+        run(&mut s, "parameters.group.create", json!({"name":"mount","namespace":true}));
+        run(&mut s, "parameters.rename", json!({"name":"count","new_name":"mount.count"}));
+        let sc = script(&mut s);
+        let mut t = replay(&sc);
+        same(&mut s, &mut t);
+        assert_eq!(s.doc.user_parameter_groups, t.doc.user_parameter_groups);
+    }
+}
+
+#[test]
 fn a_dimensioned_part_replays_into_the_same_design() {
     let mut s = Session::default();
     plate(&mut s);
@@ -224,6 +299,26 @@ fn nested_components_are_still_refused() {
     run(&mut s, "component.create", json!({"name": "Inner", "parent": "Outer"}));
     let e = s.execute("timeline.export_script", &json!({})).unwrap_err().to_string();
     assert!(e.contains("nested components"), "{e}");
+}
+
+/// A surface change made from the root on a sheet of a moved part keeps the points it stored in the
+/// sheet's frame through an export and a replay: the replay does not map them again.
+#[test]
+fn a_surface_change_on_a_moved_sheet_replays_with_its_stored_points() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "Sheet"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [100, 0, 0]}));
+    run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[120, 5, 0]], "distance": 5}));
+    let mut t = replay(&script(&mut s));
+    same(&mut s, &mut t);
+    assert!(errors(&t).iter().all(|(_, e)| e.is_none()), "{:?}", errors(&t));
+    let area = |s: &mut Session| run(s, "inspect.measure", json!({"body": "Sheet"}))["total"]["area_mm2"].as_f64();
+    assert_eq!(area(&mut s), area(&mut t));
 }
 
 #[test]
@@ -434,6 +529,36 @@ fn timeline_add_accepts_inspect_result_and_type_names() {
     let added_by_type_name =
         run(&mut s, "timeline.add", json!({"feature": {"type": "BoxFeature", "length": "5", "width": "5", "height": "5", "corner": [50, 0, 0]}}));
     assert!(added_by_type_name["error"].is_null(), "{added_by_type_name}");
+}
+
+/// `timeline.inspect` gives a hole's face names and a fillet's edge names in `pick_names`
+/// (#32268). A hole has a field of its own named `references`, so the new key has another name,
+/// and `timeline.add` still builds both from their inspect results.
+#[test]
+fn timeline_add_builds_a_hole_and_a_fillet_from_inspect_results_with_pick_names() {
+    let block = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"distance": 10, "name": "Block"}));
+    };
+    let mut s = Session::default();
+    block(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [20, 15, 10], "diameter": 4, "name": "Bore"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 15, 10]], "radius": 2, "name": "Round"}));
+    let bore = run(&mut s, "timeline.inspect", json!({"feature": "Bore"}));
+    let round = run(&mut s, "timeline.inspect", json!({"feature": "Round"}));
+    assert!(bore["pick_names"]["face_names"].is_array() && round["pick_names"]["edge_names"].is_array(), "{bore}\n{round}");
+
+    let mut t = Session::default();
+    block(&mut t);
+    for inspected in [bore, round] {
+        let added = run(&mut t, "timeline.add", json!({"feature": inspected}));
+        assert!(added["error"].is_null(), "{added}");
+    }
+    assert_eq!(t.doc.features.len(), s.doc.features.len());
+    let (a, b) = (volume(&mut s), volume(&mut t));
+    assert!((a - b).abs() < 1e-9 * a, "{a} vs {b}");
 }
 
 /// #24962: a Form keeps its cage in its own field `definition`, the key `timeline.inspect` nests
@@ -909,6 +1034,18 @@ fn a_linked_design_replays_and_copies() {
     let mut t = replay(&r["script"]);
     same(&mut s, &mut t);
 
+    // A parameter that acquired its namespace after the link must not shift
+    // either the implicit import feature or the subsequent copy.
+    let mut assembly = Session::default();
+    plate(&mut assembly);
+    run(&mut assembly, "component.insert_design", json!({"path": source.to_string_lossy(), "name": "Cube"}));
+    run(&mut assembly, "occurrence.copy", json!({"occurrence": "Cube:1", "translate": [60, 0, 0]}));
+    run(&mut assembly, "parameters.group.create", json!({"name":"servo","namespace":true}));
+    run(&mut assembly, "parameters.rename", json!({"name":"w","new_name":"servo.width"}));
+    let mut rebuilt = replay(&script(&mut assembly));
+    same(&mut assembly, &mut rebuilt);
+    assert_eq!(assembly.doc.user_parameter_groups, rebuilt.doc.user_parameter_groups);
+
     // A suppressed Import feature is refused: the constructor would bring back
     // the linked geometry the design keeps out.
     run(&mut s, "timeline.suppress", json!({"feature": "Cube", "suppressed": true}));
@@ -928,6 +1065,22 @@ fn a_reordered_features_only_timeline_still_exports() {
     let script = script(&mut s);
     let mut t = replay(&script);
     same(&mut s, &mut t);
+}
+
+/// A design with a component walks its features in id order between the
+/// component steps, so a timeline reordered against creation order is
+/// refused, and the design is not changed.
+#[test]
+fn a_reordered_timeline_with_a_component_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Sub"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "name": "First", "body_name": "Box"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "name": "Second", "body_name": "Cube"}));
+    run(&mut s, "timeline.reorder", json!({"feature": "Second", "position": 0}));
+    let before = (*s.doc).clone();
+    let e = s.execute("timeline.export_script", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("not supported yet") && e.contains("a timeline reordered relative to creation order"), "{e}");
+    assert_eq!(*s.doc, before);
 }
 
 /// A linked file is named as the replay resolves it: a design saved beside its
