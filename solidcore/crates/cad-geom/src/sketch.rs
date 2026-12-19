@@ -353,17 +353,28 @@ pub fn seg_polyline(s: &Seg2, tol: f64) -> Vec<Vec2> {
         .collect()
 }
 
-/// The points after the start of a rational piece's polyline, every chord within `tol` in at most
-/// 4096 chords, as for every kind. A piece whose bound asks for more than 64 even chords is halved
-/// and each half balanced ([`crate::rational_piece::halves`]), each half's own bound counting its
-/// chords: weights far apart crowd a piece's curve into slivers of its parameter, where its bound
-/// (which grows with the spread of its weights) asks for many times the chords the curve needs,
-/// and balanced halves carry the crowding into their middles, where their bounds fall towards the
-/// curve's own (#34064). Halving stops 48 times down or at 1024 parts. Parts that still ask for
-/// more than 4096 chords in all share them: one each, the rest in proportion to what each asks
-/// beyond one (the tolerance then not met, as for any kind past 4096).
+/// The points after the start of a rational piece's polyline: each part of
+/// [`rational_parts`] in its chords, evenly in its own parameter.
 fn rational_polyline(s: &Seg2, tol: f64, out: &mut Vec<Vec2>) {
+    for (piece, k) in rational_parts(s, tol).0 {
+        out.extend((1..k).map(|i| seg_point_at(&piece, i as f64 / k as f64)));
+        out.push(rational_end(&piece, true));
+    }
+}
+
+/// A rational piece (already [`crate::rational_piece::balanced`]) in order along it as parts, each
+/// with its chord count, every chord within `tol` in at most 4096 chords in all, as for every
+/// kind; and whether the parts asked for more than 4096 (the tolerance then not met). A piece
+/// whose bound asks for more than 64 even chords is halved and each half balanced
+/// ([`crate::rational_piece::halves`]), each half's own bound counting its chords: weights far
+/// apart crowd a piece's curve into slivers of its parameter, where its bound (which grows with the
+/// spread of its weights) asks for many times the chords the curve needs, and balanced halves
+/// carry the crowding into their middles, where their bounds fall towards the curve's own
+/// (#34064). Halving stops 48 times down or at 1024 parts. Parts that still ask for more than 4096
+/// chords in all share them: one each, the rest in proportion to what each asks beyond one.
+pub(crate) fn rational_parts(s: &Seg2, tol: f64) -> (Vec<(Seg2, usize)>, bool) {
     const CAP: usize = 4096;
+    let tol = tol.max(1e-9);
     let mut parts: Vec<(Seg2, usize)> = Vec::new();
     let mut stack = vec![(*s, 48u8)];
     while let Some((piece, depth)) = stack.pop() {
@@ -388,16 +399,14 @@ fn rational_polyline(s: &Seg2, tol: f64, out: &mut Vec<Vec2>) {
         *asked = (*asked).max(2);
     }
     let beyond: usize = parts.iter().map(|(_, k)| k - 1).sum();
-    let room = CAP.saturating_sub(parts.len());
-    for (piece, asked) in &parts {
-        let k = if parts.len() + beyond <= CAP {
-            *asked
-        } else {
-            1 + ((asked - 1) as f64 * room as f64 / beyond as f64).floor() as usize
-        };
-        out.extend((1..k).map(|i| seg_point_at(piece, i as f64 / k as f64)));
-        out.push(rational_end(piece, true));
+    let capped = parts.len() + beyond > CAP;
+    if capped {
+        let room = CAP.saturating_sub(parts.len());
+        for (_, asked) in &mut parts {
+            *asked = 1 + ((*asked - 1) as f64 * room as f64 / beyond as f64).floor() as usize;
+        }
     }
+    (parts, capped)
 }
 
 /// A rational piece's first or last control point: its end exactly (an evaluation divides by

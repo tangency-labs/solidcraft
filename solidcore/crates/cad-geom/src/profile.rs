@@ -1363,9 +1363,10 @@ fn reach(seg: &Seg2) -> f64 {
 }
 
 /// A rational piece's length, or with `area` its area term, by [`integrate_pieces`] within
-/// `budget`; where that sum is not trusted, from its polyline at a millionth of its reach (the
-/// chords' length, or their shoelace sum): a polyline inscribed in the curve, so never longer
-/// than it, each chord within the tolerance unless the polyline's 4096 chords run out.
+/// `budget`; where that sum is not trusted, from [`polyline_bounds`] at a millionth of its reach:
+/// the middle of its length bounds, or its shoelace sum, each within the bounds' half-width
+/// (`length.1 − length.0` halved, or `area_slack`) of the true value, whether or not the polyline
+/// ran out of its 4096 chords.
 fn rational_integral(seg: &Seg2, area: bool, budget: usize) -> f64 {
     let r = reach(seg);
     let sum = if area {
@@ -1376,15 +1377,106 @@ fn rational_integral(seg: &Seg2, area: bool, budget: usize) -> f64 {
         integrate_pieces(seg, r, budget, |s, t| s.derivative(t).len())
     };
     sum.unwrap_or_else(|| {
-        seg.polyline(1e-6 * r)
-            .windows(2)
-            .map(|x| match x {
-                [a, b] if area => 0.5 * a.cross(*b),
-                [a, b] => a.dist(*b),
-                _ => 0.0,
-            })
-            .sum()
+        let b = polyline_bounds(seg, 1e-6 * r);
+        if area {
+            b.area
+        } else {
+            0.5 * (b.length.0 + b.length.1)
+        }
     })
+}
+
+/// What [`polyline_bounds`] proves of a rational piece from its polyline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PolylineBounds {
+    /// The length lies in `length.0 ..= length.1`.
+    pub length: (f64, f64),
+    /// The polyline's shoelace sum (`Σ ½ a × b` over its chords).
+    pub area: f64,
+    /// The area term lies within `area_slack` of `area`.
+    pub area_slack: f64,
+    /// The polyline ran out of its 4096 chords, so its chords need not be within the tolerance
+    /// (the bounds hold all the same).
+    pub capped: bool,
+}
+
+/// Bounds on a rational piece's length and area term from its polyline at `tol`
+/// ([`crate::sketch::rational_parts`]), which hold whether or not the polyline met the tolerance
+/// (#34064). Each chord's arc is the part of the curve between its ends, a rational piece of its
+/// own (de Casteljau on the homogeneous controls), of weights > 0, so each step of its subdivision
+/// moves every control point onto its leg of the control polygon (cuts a corner), and the curve is
+/// the limit of the polygons, inside the hull of their controls:
+/// - the arc is no shorter than its chord and no longer than its control polygon (corner cuts
+///   never lengthen a polygon, and length can only drop in the limit), so the length lies between
+///   the chords' sum and the sum of the arcs' control polygons;
+/// - the area term less the chord's `½ a × b` is `½ ∫ (C − a) × C′`. With `u` along the chord and
+///   `v` across it from `a` (`v` is 0 at both ends), that is `∫ u v′ = −∫ v u′` (by parts), at most
+///   `max |v| · ∫ |u′|` in size: `max |v|` is at most the farthest control's distance from the
+///   chord's line, and `∫ |u′|` (the swing of `u`) at most the swing `Σ |Δu|` of the controls' `u`
+///   (corner cuts never add to it), the chord's length when they run in order along it.
+///
+/// Up to rounding (each arc's controls are a few de Casteljau steps from the piece's).
+pub(crate) fn polyline_bounds(seg: &Seg2, tol: f64) -> PolylineBounds {
+    use crate::rational_piece::{casteljau, homogeneous};
+    let mut b = PolylineBounds {
+        length: (0.0, 0.0),
+        area: 0.0,
+        area_slack: 0.0,
+        capped: false,
+    };
+    let Seg2::Rational { n, ref p, ref w } = *seg else {
+        return b;
+    };
+    let (parts, capped) =
+        crate::sketch::rational_parts(&crate::rational_piece::balanced(n, p, w), tol);
+    b.capped = capped;
+    for (piece, k) in parts {
+        let Seg2::Rational { n, ref p, ref w } = piece else {
+            continue;
+        };
+        let h = homogeneous(n, p, w);
+        for i in 0..k {
+            let (t0, t1) = (i as f64 / k as f64, (i + 1) as f64 / k as f64);
+            let upto = if i + 1 == k {
+                h.clone()
+            } else {
+                casteljau(&h, t1).1
+            };
+            let arc = if i == 0 {
+                upto
+            } else {
+                casteljau(&upto, t0 / t1).2
+            };
+            let q: Vec<Vec2> = arc
+                .iter()
+                .map(|[x, y, weight]| Vec2::new(x / weight, y / weight))
+                .collect();
+            let (Some(&a), Some(&z)) = (q.first(), q.last()) else {
+                continue;
+            };
+            let chord = a.dist(z);
+            let e = if chord > 0.0 {
+                (z - a) * (1.0 / chord)
+            } else {
+                Vec2::new(1.0, 0.0)
+            };
+            let (mut polygon, mut swing, mut across) = (0.0, 0.0, 0.0f64);
+            for pair in q.windows(2) {
+                if let [x, y] = pair {
+                    polygon += x.dist(*y);
+                    swing += (*y - *x).dot(e).abs();
+                }
+            }
+            for x in &q {
+                across = across.max(e.cross(*x - a).abs());
+            }
+            b.length.0 += chord;
+            b.length.1 += polygon;
+            b.area += 0.5 * a.cross(z);
+            b.area_slack += across * swing;
+        }
+    }
+    b
 }
 
 /// How many 5-point rules [`integrate_pieces`] may spend on one piece: past it the integral is
@@ -1719,27 +1811,95 @@ pub(crate) mod tests {
     }
 
     /// Where the integral is not trusted (a budget of 8 rules, which the spiked piece outruns),
-    /// the length and area term come from the polyline at a millionth of the reach (3.6e-5 here,
-    /// under 4096 chords): the length lies between the chord from end to end and the control
-    /// polygon's (positive weights cut its corners, which only shortens it), at most the
-    /// integral's and within 1e-4 of it; the area term within ⅔ · 3.6e-5 · 50.2 (1.2e-3) of it.
+    /// the length and area term come from the polyline's bounds at a millionth of the reach
+    /// (3.6e-5 here, under 4096 chords): the length is the middle of its bounds, so between the
+    /// chord from end to end and the control polygon's (positive weights cut its corners, which
+    /// only shortens it), and within half their width of the integral; the area term is the
+    /// shoelace sum, within the bounds' area slack of the integral.
     #[test]
     fn an_untrusted_integral_falls_back_to_the_polyline() {
         let s = spiked();
         let (length, area) = (s.length(), s.area_term());
+        let b = polyline_bounds(&s, 1e-6 * reach(&s));
+        assert!(!b.capped, "{b:?}");
         let fallback = rational_integral(&s, false, 8);
         let polygon = 200f64.sqrt() + 10.0 + 1000f64.sqrt();
         assert!(
             (s.start().dist(s.end())..=polygon).contains(&fallback),
             "{fallback}"
         );
+        let half = 0.5 * (b.length.1 - b.length.0);
         assert!(
-            (-1e-9..1e-4).contains(&(length - fallback)),
-            "{length} {fallback}"
+            (length - fallback).abs() <= half + 1e-9 && half < 1e-4,
+            "{length} {fallback} {b:?}"
         );
         let fallback = rational_integral(&s, true, 8);
-        assert!((area - fallback).abs() < 1.2e-3, "{area} {fallback}");
-        assert!(s.polyline(1e-6 * reach(&s)).len() < 4096);
+        assert!(
+            (area - fallback).abs() <= b.area_slack + 1e-9 && b.area_slack < 1e-2,
+            "{area} {fallback} {b:?}"
+        );
+    }
+
+    /// A quarter of the circle of radius 10 about `c = (3, −2)`: the rational quadratic of
+    /// controls `c + (10, 0)`, `c + (10, 10)`, `c + (0, 10)` and weights 1, √½, 1 raised to a cubic
+    /// (homogeneous controls mixed ⅓ : ⅔: controls `c + (10, 10(2 − √2))`, `c + (10(2 − √2), 10)`
+    /// inside, weights `(1 + √2) / 3` inside), its parameter then moved by the Möbius map with
+    /// `r = 1e-3` (weight `i` times `rⁱ`, down to 1e-9), which keeps the curve.
+    fn crowded_quarter_circle() -> Seg2 {
+        let (c, s) = (Vec2::new(3.0, -2.0), 2.0 - 2f64.sqrt());
+        let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+        p[..4].copy_from_slice(&[
+            c + Vec2::new(10.0, 0.0),
+            c + Vec2::new(10.0, 10.0 * s),
+            c + Vec2::new(10.0 * s, 10.0),
+            c + Vec2::new(0.0, 10.0),
+        ]);
+        let inner = (1.0 + 2f64.sqrt()) / 3.0;
+        w[..4].copy_from_slice(&[1.0, inner * 1e-3, inner * 1e-6, 1e-9]);
+        Seg2::Rational { n: 3, p, w }
+    }
+
+    /// The polyline's bounds hold where its 4096 chords run out. At 1e-9 a quarter of a circle of
+    /// radius 10 needs about 5π / √(8 · 10 · 1e-9) ≈ 55 500 chords (a chord of length `h` strays
+    /// `h² / 8R`), so the polyline is capped; its bounds still hold the closed forms: length
+    /// `10 · π/2 = 5π`, and area term `½ c × (D₁ − D₀) + ½ · 10² · π/2 = 5 + 25π` (with `D` the
+    /// point less `c`, `C × C′ = c × D′ + D × D′`, and `D × D′ = 10²θ′` on the circle;
+    /// `c × ((0, 10) − (10, 0)) = 3 · 10 − (−2)(−10) = 10`). With chords about 5π / 4096 long the
+    /// bounds are tight: an arc's control polygon outruns it by `O(h³/R²)` and its area slack is
+    /// `O(h³/R)`, so both widths stay under 1e-5. The slack of 1e-12 is rounding.
+    #[test]
+    fn the_polyline_bounds_hold_where_the_chords_run_out() {
+        let s = crowded_quarter_circle();
+        let b = polyline_bounds(&s, 1e-9);
+        assert!(b.capped, "{b:?}");
+        let (length, area) = (5.0 * PI, 5.0 + 25.0 * PI);
+        assert!(
+            b.length.0 - 1e-12 <= length && length <= b.length.1 + 1e-12,
+            "{b:?}"
+        );
+        assert!((area - b.area).abs() <= b.area_slack + 1e-12, "{b:?}");
+        assert!(
+            b.length.1 - b.length.0 < 1e-5 && b.area_slack < 1e-5,
+            "{b:?}"
+        );
+        let s = spiked();
+        let b = polyline_bounds(&s, 1e-9);
+        assert!(b.capped, "{b:?}");
+        let r = reach(&s);
+        let length = integrate_pieces(&s, r, INTEGRAL_BUDGET, |s, t| s.derivative(t).len());
+        let area = integrate_pieces(&s, r * r, INTEGRAL_BUDGET, |s, t| {
+            0.5 * s.point_at(t).cross(s.derivative(t))
+        });
+        let (length, area) = (length.expect("settles"), area.expect("settles"));
+        assert!(
+            b.length.0 - 1e-9 <= length && length <= b.length.1 + 1e-9,
+            "{length} {b:?}"
+        );
+        assert!((area - b.area).abs() <= b.area_slack + 1e-9, "{area} {b:?}");
+        assert!(
+            b.length.1 - b.length.0 < 1e-3 && b.area_slack < 1e-2,
+            "{b:?}"
+        );
     }
 
     fn square(x: f64, y: f64, size: f64) -> Loop2 {
