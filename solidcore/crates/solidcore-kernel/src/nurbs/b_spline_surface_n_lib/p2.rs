@@ -1669,6 +1669,58 @@ impl BSplineSurface {
         self.evaluate_impl(uv, highest_u_deriv, highest_v_deriv, flags, true, None)
     }
 
+    /// Zero-allocation upper-triangular evaluation (`D[i][j]` for `i + j <= order`,
+    /// `order <= 3`, `flags.only_upper_half == true`), bit-for-bit identical to
+    /// [`BSplineSurface::evaluate`]. Falls back to [`BSplineSurface::evaluate_impl`] only
+    /// for power-basis (`Polynomial`) form or rare zero-tangent pole repairs.
+    pub(crate) fn evaluate_upper_into(
+        &self,
+        cr_uv: Point2,
+        order: usize,
+        flags: EvaluateFlags,
+        out: &mut [[Vec3; 4]; 4],
+    ) -> Result<()> {
+        const OP: &str = OP_EVAL;
+        if !flags.only_upper_half || order > 3 || self.form == BSplineSurfaceForm::Polynomial {
+            let rows = self.evaluate_impl(cr_uv, order, order, flags, true, None)?;
+            *out = [[Vec3::ZERO; 4]; 4];
+            for (dst_row, src_row) in out.iter_mut().zip(&rows) {
+                for (dst, &src) in dst_row.iter_mut().zip(src_row) {
+                    *dst = src;
+                }
+            }
+            return Ok(());
+        }
+        let s_uv = self
+            .evaluation_domain()
+            .map_or(cr_uv, |domain| domain.clamp_point(cr_uv));
+        let sur = self
+            .nurb
+            .as_ref()
+            .ok_or_else(|| SolidError::b_spline(OP, BSplineFailure::NoNurbsForm))?;
+        sur.derivs_upper_into(s_uv.x, s_uv.y, flags.u_side, flags.v_side, order, out)
+            .map_err(SolidError::nurbs_routine(OP))?;
+        if !flags.non_zero_tangents || order == 0 {
+            return Ok(());
+        }
+        let orig_pnt = out[0][0];
+        let orig_du = out[1][0];
+        let orig_dv = out[0][1];
+        let deriv_lim = Self::deriv_limit(orig_pnt);
+        if orig_du.length() >= deriv_lim && orig_dv.length() >= deriv_lim {
+            return Ok(());
+        }
+        // Rare zero-tangent repair (pole / degenerate boundary): delegate to `evaluate_impl`.
+        let rows = self.evaluate_impl(cr_uv, order, order, flags, true, None)?;
+        *out = [[Vec3::ZERO; 4]; 4];
+        for (dst_row, src_row) in out.iter_mut().zip(&rows) {
+            for (dst, &src) in dst_row.iter_mut().zip(src_row) {
+                *dst = src;
+            }
+        }
+        Ok(())
+    }
+
     /// Preserve the output written before zero-tangent correction reports failure.
     /// `SmSurfaceEval` accessors deliberately read that output after a failed eval.
     pub(crate) fn evaluate_with_partial_output(
@@ -1721,6 +1773,13 @@ impl BSplineSurface {
             Err(_) if !written.is_empty() => Ok(Some(written)),
             Err(e) => Err(e),
         }
+    }
+
+    /// Thin wrapper around the existing `derivative_limit` helper so the layer-4 file keeps
+    /// a single reference to layer-5 `surface::surface::p2`.
+    #[inline]
+    fn deriv_limit(p: Point3) -> f64 {
+        crate::surface::surface::p2::derivative_limit(p)
     }
 
     /// `Evaluate` with its internal `bDoZeroSampling` argument.
@@ -1853,7 +1912,7 @@ impl BSplineSurface {
             let orig_du_len = orig_du.length();
             let orig_dv_len = orig_dv.length();
 
-            let deriv_lim = crate::surface::surface::p2::derivative_limit(orig_pnt);
+            let deriv_lim = Self::deriv_limit(orig_pnt);
 
             // test
             let zero_du = orig_du_len < deriv_lim;

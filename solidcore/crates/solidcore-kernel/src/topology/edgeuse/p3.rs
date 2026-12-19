@@ -5351,7 +5351,7 @@ fn plane_affine_trim_bound_ref(
     };
     let ivl = edge_rec.interval;
     Ok(
-        crate::query::curve_surface_gap::plane_affine_trim_gap_bound(
+        crate::query::curve_surface_gap::analytic_affine_trim_gap_bound(
             surface,
             curve,
             trim,
@@ -5377,7 +5377,7 @@ fn plane_affine_line_bound_ref(
     };
     let ivl = edge_rec.interval;
     Ok(
-        crate::query::curve_surface_gap::plane_affine_line_trim_gap_bound(
+        crate::query::curve_surface_gap::analytic_affine_line_trim_gap_bound(
             surface,
             curve,
             line,

@@ -200,10 +200,54 @@ pub(super) fn zero() -> Ivl {
 /// `a b`.
 pub(super) fn mul(a: &[Ivl], b: &[Ivl]) -> Poly {
     let mut out = Poly::zeros((a.len() + b.len()).saturating_sub(1));
+    let z = zero();
     for (i, &x) in a.iter().enumerate() {
+        let x_zero = x == z;
         for (j, &y) in b.iter().enumerate() {
+            if (x_zero && y.is_finite()) || (y == z && x.is_finite()) {
+                continue;
+            }
+            let prod = x * y;
             if let Some(o) = out.get_mut(i + j) {
-                *o = *o + x * y;
+                *o = if *o == z && prod.is_finite() {
+                    prod
+                } else {
+                    *o + prod
+                };
+            }
+        }
+    }
+    out
+}
+
+/// `a²`, using symmetry (`n(n+1)/2` products instead of `n²`) and tight diagonal squaring.
+pub(super) fn square_poly(a: &[Ivl]) -> Poly {
+    let mut out = Poly::zeros(a.len().saturating_mul(2).saturating_sub(1));
+    let z = zero();
+    for (i, &x) in a.iter().enumerate() {
+        let x_zero = x == z;
+        if !x_zero {
+            let sq = x.square();
+            if let Some(o) = out.get_mut(2 * i) {
+                *o = if *o == z && sq.is_finite() {
+                    sq
+                } else {
+                    *o + sq
+                };
+            }
+        }
+        for (j, &y) in a.iter().enumerate().skip(i + 1) {
+            if (x_zero && y.is_finite()) || (y == z && x.is_finite()) {
+                continue;
+            }
+            let p = x * y;
+            let two_p = p + p;
+            if let Some(o) = out.get_mut(i + j) {
+                *o = if *o == z && two_p.is_finite() {
+                    two_p
+                } else {
+                    *o + two_p
+                };
             }
         }
     }
@@ -212,11 +256,50 @@ pub(super) fn mul(a: &[Ivl], b: &[Ivl]) -> Poly {
 
 /// `acc += s a`.
 pub(super) fn add_scaled(acc: &mut Poly, a: &[Ivl], s: Ivl) {
+    let z = zero();
+    if s == z && a.iter().all(|x| x.is_finite()) {
+        return;
+    }
     if acc.len() < a.len() {
-        acc.resize(a.len(), zero());
+        acc.resize(a.len(), z);
+    }
+    if s == Ivl::from(1.0) {
+        for (o, &x) in acc.iter_mut().zip(a) {
+            if x == z && o.is_finite() {
+                continue;
+            }
+            *o = if *o == z && x.is_finite() { x } else { *o + x };
+        }
+        return;
+    }
+    if s == Ivl::from(-1.0) {
+        for (o, &x) in acc.iter_mut().zip(a) {
+            if x == z && o.is_finite() {
+                continue;
+            }
+            let neg = if x.is_finite() {
+                Ivl::new(-x.hi, -x.lo)
+            } else {
+                Ivl::whole()
+            };
+            *o = if *o == z && neg.is_finite() {
+                neg
+            } else {
+                *o + neg
+            };
+        }
+        return;
     }
     for (o, &x) in acc.iter_mut().zip(a) {
-        *o = *o + x * s;
+        if x == z && s.is_finite() && o.is_finite() {
+            continue;
+        }
+        let prod = x * s;
+        *o = if *o == z && prod.is_finite() {
+            prod
+        } else {
+            *o + prod
+        };
     }
 }
 
@@ -360,26 +443,50 @@ pub(super) fn inverse_factorial(j: usize) -> Ivl {
 pub(super) fn curve_taylor(cn: &NurbsCurve, k: usize, m: f64) -> [Poly; 4] {
     let p = cn.p;
     with_ders_basis(&cn.u, k, p, Ivl::from(m), p, |ders, stride| {
-        let mut out: [Poly; 4] = std::array::from_fn(|_| Poly::zeros(p + 1));
-        for j in 0..=p {
-            let f = inverse_factorial(j);
-            let row = j * stride;
-            for i in 0..=p {
-                let n = ders.get(row + i).copied().unwrap_or_else(zero);
-                let base = (k + i).checked_sub(p).map(|c| 4 * c);
-                for (comp, o) in out.iter_mut().enumerate() {
-                    let w = base
-                        .and_then(|b| cn.pw.get(b + comp))
-                        .copied()
-                        .unwrap_or(f64::NAN);
-                    if let Some(c) = o.get_mut(j) {
-                        *c = *c + n * Ivl::from(w) * f;
-                    }
+        curve_taylor_with_ders(cn, k, ders, stride)
+    })
+}
+
+/// [`curve_taylor`] reusing a precomputed `ders_basis_into` table (`ders`, `stride = p + 1`)
+/// for span `k` of `cn`.
+pub(super) fn curve_taylor_with_ders(
+    cn: &NurbsCurve,
+    k: usize,
+    ders: &[Ivl],
+    stride: usize,
+) -> [Poly; 4] {
+    let p = cn.p;
+    let z = zero();
+    let mut out: [Poly; 4] = std::array::from_fn(|_| Poly::zeros(p + 1));
+    for j in 0..=p {
+        let scale = (j > 1).then(|| inverse_factorial(j));
+        let row = j * stride;
+        for i in 0..=p {
+            let n = ders.get(row + i).copied().unwrap_or(z);
+            let base = (k + i).checked_sub(p).map(|c| 4 * c);
+            for (comp, o) in out.iter_mut().enumerate() {
+                let w = base
+                    .and_then(|b| cn.pw.get(b + comp))
+                    .copied()
+                    .unwrap_or(f64::NAN);
+                if w == 0.0 && n.is_finite() {
+                    continue;
+                }
+                let term = match scale {
+                    Some(f) => n * Ivl::from(w) * f,
+                    None => n * Ivl::from(w),
+                };
+                if let Some(c) = o.get_mut(j) {
+                    *c = if *c == z && term.is_finite() {
+                        term
+                    } else {
+                        *c + term
+                    };
                 }
             }
         }
-        out
-    })
+    }
+    out
 }
 
 /// The non-empty knot spans of `knots` (degree `p`, `n` control points) whose closed span
@@ -1493,57 +1600,73 @@ mod tests {
 
     #[test]
     fn poly_inline_and_heap_spill_match_reference_arithmetic() {
-        // Inline (len <= 16): (1 + 2x)^2 = 1 + 4x + 4x^2 (bit-identical to reference Ivl ops).
+        // Inline (len <= 16): (1 + 2x)^2 = 1 + 4x + 4x^2; exact-zero skip stays tighter
+        // than or equal to naive `zero() + a * b` while enclosing every exact value.
         let p = Poly::from_slice(&[Ivl::from(1.0), Ivl::from(2.0)]);
         assert!(matches!(p, Poly::Inline { len: 2, .. }));
         let sq = mul(&p, &p);
+        let sq_fast = square_poly(&p);
         assert!(matches!(sq, Poly::Inline { len: 3, .. }));
+        assert!(matches!(sq_fast, Poly::Inline { len: 3, .. }));
         assert_eq!(sq.len(), 3);
+        assert_eq!(sq_fast.len(), 3);
         let want0 = zero() + Ivl::from(1.0) * Ivl::from(1.0);
         let want1 = zero() + Ivl::from(1.0) * Ivl::from(2.0) + Ivl::from(2.0) * Ivl::from(1.0);
         let want2 = zero() + Ivl::from(2.0) * Ivl::from(2.0);
-        for (got, want, exact) in [
-            (sq[0], want0, 1.0),
-            (sq[1], want1, 4.0),
-            (sq[2], want2, 4.0),
+        for (got, fast, want, exact) in [
+            (sq[0], sq_fast[0], want0, 1.0),
+            (sq[1], sq_fast[1], want1, 4.0),
+            (sq[2], sq_fast[2], want2, 4.0),
         ] {
-            assert_eq!(got.lo.to_bits(), want.lo.to_bits());
-            assert_eq!(got.hi.to_bits(), want.hi.to_bits());
             assert!(got.lo <= exact && exact <= got.hi);
+            assert!(want.lo <= got.lo && got.hi <= want.hi);
+            assert!(fast.lo <= exact && exact <= fast.hi);
+            assert!(want.lo <= fast.lo && fast.hi <= want.hi);
         }
 
         // Spill (> 16): multiply two 10-term polynomials -> 19-term Heap Poly.
         let a_vec: Vec<Ivl> = (1..=10).map(|i| Ivl::from(f64::from(i))).collect();
         let b_vec: Vec<Ivl> = (1..=10).map(|i| Ivl::from(f64::from(11 - i))).collect();
         let prod = mul(&a_vec, &b_vec);
+        let a_sq = square_poly(&a_vec);
         assert!(matches!(prod, Poly::Heap(_)));
+        assert!(matches!(a_sq, Poly::Heap(_)));
         assert_eq!(prod.len(), 19);
+        assert_eq!(a_sq.len(), 19);
         for k in 0..19 {
+            let mut exact_ab = 0.0_f64;
+            let mut exact_aa = 0.0_f64;
             let mut want = zero();
             for i in 0..10 {
                 if k >= i && k - i < 10 {
+                    exact_ab += f64::from((i + 1) as i32 * (10 - (k - i) as i32));
+                    exact_aa += f64::from((i + 1) as i32 * ((k - i) as i32 + 1));
                     want = want + a_vec[i] * b_vec[k - i];
                 }
             }
-            assert_eq!(prod[k].lo.to_bits(), want.lo.to_bits());
-            assert_eq!(prod[k].hi.to_bits(), want.hi.to_bits());
+            assert!(prod[k].lo <= exact_ab && exact_ab <= prod[k].hi);
+            assert!(want.lo <= prod[k].lo && prod[k].hi <= want.hi);
+            assert!(a_sq[k].lo <= exact_aa && exact_aa <= a_sq[k].hi);
         }
 
-        // Inline -> Heap resize via add_scaled.
+        // Inline -> Heap resize via add_scaled, plus exact 0 / +1 / -1 fast paths.
         let mut acc = Poly::from_slice(&[Ivl::from(5.0)]);
         assert!(matches!(acc, Poly::Inline { .. }));
         add_scaled(&mut acc, &prod, Ivl::from(2.0));
         assert!(matches!(acc, Poly::Heap(_)));
         assert_eq!(acc.len(), 19);
         assert_eq!(acc[0], Ivl::from(5.0) + prod[0] * Ivl::from(2.0));
-        assert_eq!(acc[18], zero() + prod[18] * Ivl::from(2.0));
+        assert_eq!(acc[18], prod[18] * Ivl::from(2.0));
 
-        // Clear & reuse preserves zero-len semantics.
+        // Clear & reuse preserves zero-len semantics, exact -1 negation, and exact 0 no-op.
         acc.clear();
+        assert_eq!(acc.len(), 0);
+        add_scaled(&mut acc, &[Ivl::from(3.0)], Ivl::from(0.0));
         assert_eq!(acc.len(), 0);
         add_scaled(&mut acc, &[Ivl::from(3.0)], Ivl::from(-1.0));
         assert_eq!(acc.len(), 1);
-        assert_eq!(acc[0], zero() + Ivl::from(3.0) * Ivl::from(-1.0));
-        assert!(acc[0].lo <= -3.0 && -3.0 <= acc[0].hi);
+        assert_eq!(acc[0], Ivl::from(-3.0));
+        add_scaled(&mut acc, &[Ivl::from(3.0)], Ivl::from(1.0));
+        assert!(acc[0].lo <= 0.0 && 0.0 <= acc[0].hi);
     }
 }

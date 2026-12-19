@@ -8175,9 +8175,9 @@ enum Correspondence {
 /// Endpoint enclosure of an affine curve `E(t)` over `[lo, hi]` together with a
 /// per-coordinate upper bound `eval_err` on `|E_comp(t) - E(t)|` valid for all `t` in `[lo, hi]`.
 #[derive(Clone, Copy)]
-struct AffineCurveEndpoints {
-    exact: [V3<Ivl>; 2],
-    eval_err: [f64; 3],
+pub(super) struct AffineCurveEndpoints {
+    pub(super) exact: [V3<Ivl>; 2],
+    pub(super) eval_err: [f64; 3],
 }
 
 /// Outward-rounded endpoint enclosure of a bounded analytic [`Line`] over `[lo, hi]`.
@@ -8562,10 +8562,63 @@ fn plane_affine_gap_from_endpoints(
     }
 }
 
+/// Certified gap bound `sup_{t in range} |C(t) - S(W(t))|` for an analytic `surface`
+/// ([`SurfaceKind::Plane`] with affine `C`, `W`, or [`SurfaceKind::Cone`] along a constant-sweep
+/// end-snap ruling with affine `C`, `W`), without building a [`NetSurface`] or [`TrimPair`].
+pub(crate) fn analytic_affine_trim_gap_bound(
+    surface: &Surface,
+    curve: &Curve,
+    uv: &Curve,
+    range: [f64; 2],
+    target: f64,
+) -> Option<f64> {
+    use crate::surface::surface::SurfaceKind;
+    match surface.kind() {
+        SurfaceKind::Plane(_) => {
+            let c = affine_curve_endpoints(curve, range, false)?;
+            let w = affine_curve_endpoints(uv, range, true)?;
+            plane_affine_gap_from_endpoints(surface, c, w, target)
+        }
+        SurfaceKind::Cone(_) => {
+            let c = affine_curve_endpoints(curve, range, false)?;
+            let w = affine_curve_endpoints(uv, range, true)?;
+            cone_residual::cone_ruling_affine_gap_from_endpoints(surface, c, w)
+        }
+        _ => None,
+    }
+}
+
+/// [`analytic_affine_trim_gap_bound`] specialised for a UV [`Line`] trim (`line_trim_bound` /
+/// `raised_trim_bound`), avoiding `Line::base_with_nurb`, `plane_uv_lipschitz` and
+/// `TrimPair::of`.
+pub(crate) fn analytic_affine_line_trim_gap_bound(
+    surface: &Surface,
+    curve: &Curve,
+    uv: &Line,
+    range: [f64; 2],
+    target: f64,
+) -> Option<f64> {
+    use crate::surface::surface::SurfaceKind;
+    match surface.kind() {
+        SurfaceKind::Plane(_) => {
+            let c = affine_curve_endpoints(curve, range, false)?;
+            let w = affine_line_endpoints(uv, range, true)?;
+            plane_affine_gap_from_endpoints(surface, c, w, target)
+        }
+        SurfaceKind::Cone(_) => {
+            let c = affine_curve_endpoints(curve, range, false)?;
+            let w = affine_line_endpoints(uv, range, true)?;
+            cone_residual::cone_ruling_affine_gap_from_endpoints(surface, c, w)
+        }
+        _ => None,
+    }
+}
+
 /// Certified gap bound `sup_{t in range} |C(t) - S(W(t))|` for a planar `surface` with affine
 /// 3D `curve` and affine 2D `uv` trim, without building a [`NetSurface`] or [`TrimPair`].
 /// `None` whenever the surface is not a plane, either curve is not affine over `range`, or a
 /// clamping plane's analytic domain does not enclose the trim's UV box.
+#[cfg(test)]
 pub(crate) fn plane_affine_trim_gap_bound(
     surface: &Surface,
     curve: &Curve,
@@ -8587,6 +8640,7 @@ pub(crate) fn plane_affine_trim_gap_bound(
 /// [`plane_affine_trim_gap_bound`] specialised for a UV [`Line`] trim (`line_trim_bound` /
 /// `raised_trim_bound`), avoiding `Line::base_with_nurb`, `plane_uv_lipschitz` and
 /// `TrimPair::of`.
+#[cfg(test)]
 pub(crate) fn plane_affine_line_trim_gap_bound(
     surface: &Surface,
     curve: &Curve,
@@ -8628,7 +8682,7 @@ pub(crate) fn trim_image_gap_bound_for_move(
         && matches!(uv.kind(), crate::curve::curve::CurveKind::BSpline(_))
     {
         if let Some(bound) =
-            plane_affine_trim_gap_bound(surface, curve, uv, range, enough.min(over))
+            analytic_affine_trim_gap_bound(surface, curve, uv, range, enough.min(over))
         {
             if bound <= enough && bound <= over {
                 k.check_cancelled(OP)?;
@@ -8689,7 +8743,7 @@ fn trim_gap_bound_with(
         && matches!(uv.kind(), crate::curve::curve::CurveKind::BSpline(_))
     {
         if let Some(bound) =
-            plane_affine_trim_gap_bound(surface, curve, uv, range, enough.min(over))
+            analytic_affine_trim_gap_bound(surface, curve, uv, range, enough.min(over))
         {
             if bound <= enough && bound <= over {
                 k.check_cancelled(OP)?;
