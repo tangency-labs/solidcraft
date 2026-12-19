@@ -141,7 +141,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_untrim")
         .contract(&UNTRIM_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("face: {body, point}; holes?: all|[[x,y,z]] (points on the inner loops to remove; default: all); outer?: bool (restore the outer boundary to the surface's natural bounds: a free-form surface's own, an analytic surface's span of the face); in_place?: bool (untrim a surface body's face where it is; a solid's face is always copied out). A surface body; the face keeps its name"),
+        .params("face: {body, point}; holes?: all|[[x,y,z]] (points on the inner loops to remove; default: all); outer?: bool|\"full\" (restore the outer boundary to the surface's natural bounds: a free-form surface's own, an analytic surface's span of the face; \"full\": a cylinder, cone, sphere or torus goes on past the face's span to its full turn, and a sphere to its poles, a cylinder or cone keeping its height); in_place?: bool (untrim a surface body's face where it is; a solid's face is always copied out). A surface body; the face keeps its name"),
     CommandSpec::new("surface.unstitch", "Unstitch", crate::checked!("surface.unstitch", unstitch)).begins_edit()
         .at("SURFACE", "MODIFY")
         .icon("surface_unstitch")
@@ -468,7 +468,12 @@ fn untrim(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Some(_) => return Err(bad(cmd, "`holes` must be \"all\" or a list of points [x, y, z] on the inner loops")),
     };
-    let outer = bool_(p, "outer").unwrap_or(false);
+    // `true` or `false`, or "full" (#34053): the span grown to the full turn where it closes
+    let (outer, full) = match p.get("outer") {
+        Some(Value::String(full)) if full == "full" => (true, true),
+        Some(Value::String(_)) => return Err(bad(cmd, "`outer` must be true, false or \"full\"")),
+        _ => (bool_(p, "outer").unwrap_or(false), false),
+    };
     if !outer && holes.as_ref().is_some_and(Vec::is_empty) {
         return Err(bad(cmd, "nothing to untrim: pick holes to remove or restore the outer boundary"));
     }
@@ -488,6 +493,7 @@ fn untrim(s: &mut Session, p: &Value) -> Result<Value> {
         face: FaceAt { body: BodyName(body), point: Position(point) },
         holes: holes.map(|h| h.into_iter().map(Position).collect()),
         outer,
+        full,
         in_place,
         shown_pick: false,
     };
@@ -6154,6 +6160,29 @@ mod tests {
         let bb = solidcraft_kernel::measure(&st.body("Half").unwrap().body).unwrap().bbox;
         assert!(bb.min.z.abs() < 1e-9 && (bb.max.z - 15.0).abs() < 1e-6, "{bb:?}");
         assert_eq!(solidcraft_doc::naming::face_names(s.model.state().body("Half").unwrap()).first(), Some(&name), "the face keeps its name");
+    }
+
+    /// The issue's quarter cylinder (#34053: radius 10, 90°, 20 tall, area 100π) untrimmed in
+    /// place with `outer: "full"`: the whole cylinder, 2π · 10 · 20 = 400π, its face keeping its
+    /// name; the feature says `full`. Any other string is refused.
+    #[test]
+    fn untrim_full_restores_a_quarter_cylinder_to_the_whole_cylinder() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["a1"], "distance": 20, "body_name": "QC"}));
+        let pi = std::f64::consts::PI;
+        let name = solidcraft_doc::naming::face_names(s.model.state().body("QC").unwrap()).first().cloned().unwrap();
+        let on = [7.0710678, 7.0710678, 10.0];
+        assert!(s.execute("surface.untrim", &json!({"face": {"body": "QC", "point": on}, "outer": "whole"})).is_err(), "not a mode");
+        run(&mut s, "surface.untrim", json!({"face": {"body": "QC", "point": on}, "outer": "full", "in_place": true}));
+        assert!((area(&s, "QC") - 400.0 * pi).abs() < 400.0 * pi * 1e-3, "{}", area(&s, "QC")); // (measured on meshes)
+        assert_eq!(solidcraft_doc::naming::face_names(s.model.state().body("QC").unwrap()).first(), Some(&name), "the face keeps its name");
+        assert!(matches!(
+            s.doc.features.last().map(|f| &f.kind),
+            Some(FeatureKind::SurfaceUntrim { outer: true, full: true, .. })
+        ));
     }
 
     #[cfg(feature = "solidcore")]

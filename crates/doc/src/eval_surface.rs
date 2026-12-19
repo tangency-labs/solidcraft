@@ -1404,7 +1404,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceUntrim { face, holes, outer, in_place, shown_pick } => {
+        FeatureKind::SurfaceUntrim { face, holes, outer, full, in_place, shown_pick } => {
             let i = st.bodies.iter().position(|b| b.name == face.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", face.body)))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let hole_points = holes.as_ref().map(|points| crate::plain(points));
@@ -1417,7 +1417,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     None => kernel::UntrimHoles::All,
                     Some(points) => kernel::UntrimHoles::At(points),
                 };
-                Ok(mb.traced().then(kernel::untrim(&mb.body, fi, which, *outer, replace)?))
+                let outer = match (*outer, *full) {
+                    (true, true) => kernel::UntrimOuter::Full,
+                    (o, _) => o.into(),
+                };
+                Ok(mb.traced().then(kernel::untrim(&mb.body, fi, which, outer, replace)?))
             };
             // The body kept stays in its own frame; a new one is made in this feature's.
             let made = if replace {

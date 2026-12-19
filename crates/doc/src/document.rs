@@ -3899,8 +3899,9 @@ pub enum FeatureKind {
     },
     /// The face at `face` restored towards its surface: the inner loops at the `holes` points
     /// taken away (every one when `None`; none when empty), and with `outer` its outer boundary
-    /// back at the surface's natural bounds (an analytic surface's: the face's own span). A new
-    /// surface body; with `in_place`, a surface body's face is untrimmed where it is.
+    /// back at the surface's natural bounds (an analytic surface's: the face's own span; with
+    /// `full` too, a surface of revolution grown to its full turn and poles where it closes). A
+    /// new surface body; with `in_place`, a surface body's face is untrimmed where it is.
     SurfaceUntrim {
         // The face is picked (and named); the holes are picked by points on their edges.
         #[walk(picks_faces)]
@@ -3909,6 +3910,10 @@ pub enum FeatureKind {
         holes: Option<Vec<Position>>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         outer: bool,
+        /// With `outer`: the outer boundary full (`outer: "full"`, #34053). Absent in features
+        /// saved before, which restore the span.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        full: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         in_place: bool,
         /// The picks are where the source sheet, in another, moved component, is shown
