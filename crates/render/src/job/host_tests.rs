@@ -1325,6 +1325,86 @@ fn registered_executor_checkpoints_are_bounded_immutable_and_never_final() {
     assert_eq!(host.admitted_bytes(), 0);
 }
 
+/// A registered executor of the interactive viewport: raw RGBA8 checkpoints on passes 1 and 3 only.
+struct RawCheckpointExecutor;
+struct RawCheckpointWork {
+    inner: CheckpointWork,
+    raw: Option<super::super::ImageWorkRawPreview>,
+}
+impl ImageWork for RawCheckpointWork {
+    fn take_raw_preview(&mut self) -> Option<super::super::ImageWorkRawPreview> {
+        self.raw.take()
+    }
+    fn step(&mut self, units: usize) -> Result<TaskPoll> {
+        let poll = self.inner.step(units)?;
+        let samples = self.inner.samples;
+        self.inner.preview = None;
+        if matches!(poll, TaskPoll::Pending(_)) && matches!(samples, 1 | 3) {
+            let (width, height) = (self.inner.request.width, self.inner.request.height);
+            self.raw = Some(super::super::ImageWorkRawPreview {
+                rgba: vec![samples as u8; (width * height * 4) as usize],
+                width,
+                height,
+                samples_per_pixel: samples,
+            });
+        }
+        Ok(poll)
+    }
+}
+impl ImageExecutor for RawCheckpointExecutor {
+    fn preview_samples(&self, options: JobOptions) -> Option<u32> {
+        Some(options.samples)
+    }
+    fn descriptor(&self) -> Result<ExecutorDescriptor> {
+        CpuExecutor.descriptor()
+    }
+    fn admit(&self, scene: &ProductScene, request: &ImageRequest, _: JobOptions) -> Result<Admission> {
+        admit(scene, request)
+    }
+    fn begin(&self, _: ProductScene, request: ImageRequest, options: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>> {
+        Ok(Box::new(RawCheckpointWork { inner: CheckpointWork { request, cancel, samples: 0, target: options.samples, preview: None }, raw: None }))
+    }
+}
+
+#[test]
+fn live_job_publishes_sparse_raw_checkpoints_without_png_or_digest_and_a_formal_job_refuses_them() {
+    let host = ImageHost::cooperative_with(Arc::new(RawCheckpointExecutor));
+    let request = ImageRequest { width: 2, height: 2, ..request() };
+    let live = JobOptions { samples: 5, live_preview: true, ..Default::default() };
+    let job = host.submit_with_options(id(9031, 1), 61, empty(), request.clone(), live).unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..200 {
+        host.pump(1).unwrap();
+        if let Some(preview) = job.preview().unwrap()
+            && seen.last() != Some(&preview.info.samples_per_pixel)
+        {
+            assert_eq!(preview.rgba8(), Some(vec![preview.info.samples_per_pixel as u8; 16].as_slice()));
+            assert!(preview.png().is_empty());
+            assert_eq!((preview.info.frame.png_bytes, preview.info.frame.png_sha256.as_str()), (0, ""));
+            assert_eq!(preview.info.frame_sequence, seen.len() as u32 + 1);
+            assert_eq!((preview.info.frame.width, preview.info.frame.height), (2, 2));
+            seen.push(preview.info.samples_per_pixel);
+        }
+        if job.status().unwrap().progress.phase == Phase::Completed {
+            break;
+        }
+    }
+    assert_eq!(seen, [1, 3], "the viewport job skips passes without failing the sequence");
+    let status = job.status().unwrap();
+    assert_eq!(status.progress.phase, Phase::Completed, "{:?}", status.error);
+    let frame = job.frame().unwrap().unwrap();
+    assert!(!frame.png().is_empty());
+    assert_eq!(frame.info.png_sha256, format!("{:x}", Sha256::digest(frame.png())), "the final image keeps its PNG and digest");
+    assert!(job.preview().unwrap().is_none());
+    drop((frame, job));
+
+    let formal = host.submit_with_options(id(9031, 2), 62, empty(), request, JobOptions { samples: 5, ..Default::default() }).unwrap();
+    while host.pump(1).unwrap() {}
+    let status = formal.status().unwrap();
+    assert_eq!(status.progress.phase, Phase::Failed, "a formal job never publishes a raw checkpoint");
+    assert!(formal.preview().unwrap().is_none() && formal.frame().unwrap().is_none());
+}
+
 #[test]
 fn cancelling_registered_checkpoint_work_preserves_held_snapshot_without_final() {
     let host = ImageHost::cooperative_with(Arc::new(CheckpointExecutor));
