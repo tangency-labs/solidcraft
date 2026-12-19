@@ -215,12 +215,15 @@ fn open_in_form(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn finish_in_form(s: &mut Session, name: Option<&Value>) -> Result<Value> {
     let form = s.forms_prototype.as_ref().ok_or_else(|| EngineError::Other("no Form is being edited".into()))?;
     let source = form.edit_face.as_ref().ok_or_else(|| EngineError::Other("this Form edits no face".into()))?;
+    // Where the points are now, the Form's placement included: a move of every point is kept as
+    // the Form's placement, not in its cage.
+    let placed = form.control_positions();
     let moves: Vec<Value> = source
         .point_of
         .iter()
         .enumerate()
         .filter_map(|(n, &id)| {
-            let (now, then) = (form.cage.points.get(id)?, source.start.get(id)?);
+            let (now, then) = (placed.get(id)?, source.start.get(id)?);
             let by = [now.x - then.x, now.y - then.y, now.z - then.z];
             by.iter().any(|c| *c != 0.0).then(|| serde_json::json!({"at": [n / source.count[1], n % source.count[1]], "by": by}))
         })
