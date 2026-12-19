@@ -121,8 +121,10 @@ pub fn extend_surface(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<
 /// [`extend_surface`], with what the caller may want to say about the extension: an extension by
 /// a distance ([`ExtendLimit::Distance`]) of a face that is its surface's whole box, met at the
 /// middle of the side its edge runs along only where it could not be met all along the edge
-/// ([`ExtendNote::MiddleOnly`], one for each such edge). The other limits stop where they are
-/// asked to (a target, the bounds, each other), and say nothing.
+/// ([`ExtendNote::MiddleOnly`], one for each such edge); and a one-face sheet's extension by a
+/// distance that could not be checked for running back through the face it extends
+/// ([`ExtendNote::SelfCrossingUnchecked`]). The other limits stop where they are asked to (a
+/// target, the bounds, each other), and say nothing.
 pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<(Body, Vec<ExtendNote>)> {
     let mut notes = Vec::new();
     let (out, _) = extend_meeting(body, at, opts, &mut notes)?;
@@ -227,7 +229,7 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
             let (out, _, free, said) = continued(body, at, &picked, d, opts.mode, true)?;
             crosses_nothing_now(&out, &free)?;
             if body.face_count() == 1 {
-                runs_back_through_nothing(body, &out, &picked, opts.mode)?;
+                notes.extend(runs_back_through_nothing(body, &out, &picked, opts.mode)?);
             }
             notes.extend(said);
             Ok(alone(out))
@@ -1010,13 +1012,15 @@ fn crosses_nothing_now(out: &Body, free: &BTreeSet<usize>) -> Result<()> {
 /// face ([`crosses_the_face`]). A plane's continuation, and an analytic surface's natural one,
 /// stay on the surface, which never passes through itself: neither is split, nor is any
 /// continuation found on the face's analytic surface (a cylinder's Tangent one along its
-/// rulings). Where the test cannot be made (a split refused), the result stands as it did:
-/// that is no proof of a crossing. A stop, or the kernel failing inside, still ends the work.
-fn runs_back_through_nothing(body: &Body, out: &Body, picked: &[(usize, usize)], mode: ExtendMode) -> Result<()> {
+/// rulings): those need no check and say nothing. Where the test cannot be made (a split
+/// refused), the result stands as it did, that being no proof of a crossing, and says so
+/// ([`ExtendNote::SelfCrossingUnchecked`], [`crossing_verdict`]). A stop, or the kernel failing
+/// inside, still ends the work.
+fn runs_back_through_nothing(body: &Body, out: &Body, picked: &[(usize, usize)], mode: ExtendMode) -> Result<Option<ExtendNote>> {
     let was = crate::face_surface(body, 0);
     match &was {
-        Some(crate::FaceSurface::Plane { .. }) => return Ok(()),
-        Some(_) if mode == ExtendMode::Natural => return Ok(()),
+        Some(crate::FaceSurface::Plane { .. }) => return Ok(None),
+        Some(_) if mode == ExtendMode::Natural => return Ok(None),
         _ => {}
     }
     // A continuation that stayed on the face's analytic surface (a cylinder's along its rulings,
@@ -1024,7 +1028,7 @@ fn runs_back_through_nothing(body: &Body, out: &Body, picked: &[(usize, usize)],
     if let (Some(was), Some(now)) = (&was, crate::face_surface(out, 0))
         && crate::same_surface(was, &now, on_tolerance(out, body), &out.outline_bounds())
     {
-        return Ok(());
+        return Ok(None);
     }
     let edges: Vec<usize> = picked.iter().map(|(e, _)| *e).collect::<BTreeSet<_>>().into_iter().collect();
     let crosses = || -> Result<bool> {
@@ -1035,13 +1039,23 @@ fn runs_back_through_nothing(body: &Body, out: &Body, picked: &[(usize, usize)],
         }
         Ok(false)
     };
-    match crosses() {
+    crossing_verdict(crosses(), halts)
+}
+
+/// What [`runs_back_through_nothing`] makes of its read `got`: a crossing found is refused; none
+/// found passes, saying nothing; a stop (`KernelError::Stopped`, or what `halts` says ends the
+/// work) still ends it; any other failure (the extension could not be split along the picked
+/// edges, or a piece's meeting with the face could not be read at all) leaves the extension as
+/// it was built, with a note that it was not checked ([`ExtendNote::SelfCrossingUnchecked`]),
+/// since nothing was verified.
+fn crossing_verdict(got: Result<bool>, halts: impl Fn(&KernelError) -> bool) -> Result<Option<ExtendNote>> {
+    match got {
         Ok(true) => Err(KernelError::Invalid(
             "the extension would run back through the face it extends: extend it a shorter distance, or in another mode".into(),
         )),
-        Ok(false) => Ok(()),
+        Ok(false) => Ok(None),
         Err(e) if halts(&e) || matches!(e, KernelError::Stopped(_)) => Err(e),
-        Err(_) => Ok(()),
+        Err(e) => Ok(Some(ExtendNote::SelfCrossingUnchecked { why: e.failed_words().unwrap_or_else(|| e.to_string()) })),
     }
 }
 
@@ -2858,6 +2872,45 @@ mod tests {
         let tangent = with(ExtendMode::Tangent, ExtendLimit::Distance(26.0), true);
         let e = extend_surface(&tall, &[Vec3::new(0.0, 10.0, 5_000.0)], &tangent).unwrap_err().to_string();
         assert!(e.contains("run back through the face it extends"), "{e}");
+    }
+
+    /// The verdict on #34464's self-crossing read: a crossing is the typed refusal, none passes
+    /// without a word, a stop still ends the work, and a read that could not be made at all (a
+    /// split refused, the kernel's words kept) leaves the extension built with a note that it was
+    /// not checked, never a silent pass.
+    #[test]
+    fn a_self_crossing_check_that_cannot_be_made_says_so() {
+        let never = |_: &KernelError| false;
+        let e = crossing_verdict(Ok(true), never).unwrap_err().to_string();
+        assert!(e.contains("run back through the face it extends"), "{e}");
+        assert_eq!(crossing_verdict(Ok(false), never), Ok(None));
+        let stop = KernelError::Stopped("split: cancelled".into());
+        assert_eq!(crossing_verdict(Err(stop.clone()), never), Err(stop));
+        let halted = KernelError::Internal("panic".into());
+        assert_eq!(crossing_verdict(Err(halted.clone()), |e| matches!(e, KernelError::Internal(_))), Err(halted));
+        let refused = KernelError::Failed("SMLib extend: a classification found 0 nearest points".into());
+        assert_eq!(
+            crossing_verdict(Err(refused), never),
+            Ok(Some(ExtendNote::SelfCrossingUnchecked { why: "SMLib extend: a classification found 0 nearest points".into() }))
+        );
+        let invalid = KernelError::Invalid("a mesh body has no faces to extend".into());
+        assert_eq!(
+            crossing_verdict(Err(invalid), never),
+            Ok(Some(ExtendNote::SelfCrossingUnchecked { why: "invalid input: a mesh body has no faces to extend".into() }))
+        );
+    }
+
+    /// #34464's strip: the 15 mm Tangent extension, checked and clear of its face, says nothing;
+    /// a plane's and a cylinder's Natural extension need no check and say nothing either.
+    #[test]
+    fn a_checked_or_unneeded_self_crossing_check_says_nothing() {
+        let c = cylinder_strip(FRAC_PI_2);
+        let side = Vec3::new(0.0, 10.0, 10.0);
+        for mode in [ExtendMode::Tangent, ExtendMode::Natural] {
+            let (out, notes) = extend_surface_noted(&c, &[side], &with(mode, ExtendLimit::Distance(15.0), true)).unwrap();
+            assert_eq!(out.face_count(), 1, "{mode:?}");
+            assert!(notes.is_empty(), "{mode:?}: {notes:?}");
+        }
     }
 
     /// The parabolic B-spline sheet z = x²/20 (0 ≤ x, y ≤ 10) extended 5 past its edge x = 10,
