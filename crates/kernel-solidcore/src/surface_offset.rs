@@ -91,6 +91,12 @@ mod tests {
                 validating(mode, || check_kept(&made)).0.unwrap_or_else(|e| panic!("{mode:?}, the kept offset: {e}"));
                 validating(mode, || check_kept(&sewn)).0.unwrap_or_else(|e| panic!("{mode:?}, the kept stitch: {e}"));
             }
+            // The stitch's pass is not the record's own check: a later Fillet on the offset asks
+            // the record's (`known_now`) to take its input as checked, and must find no pass
+            // there, so it checks its input itself.
+            for body in [&made, &sewn] {
+                assert!(!crate::validation::known_now(body).is_some_and(|c| c.is_valid()), "{mode:?}: the stitch's pass taken as the record's check");
+            }
         }
     }
 

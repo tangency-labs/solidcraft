@@ -3259,16 +3259,17 @@ mod imp {
         Ok((kept_as_checked(body, passed), h))
     }
 
-    /// `body`, a stitch's result, with the stitch's own passing check of it (`check`, at the
-    /// stitch's scope, on the body as the stitch made it) kept as its check, so the check of the
-    /// body kept at a feature's end ([`crate::validation::check_kept`]) takes the stitch's verdict
-    /// rather than checking the exported record again: that record's gaps are held to the body's
-    /// own tolerance, not to the zones the stitch sewed within, and the export rewrites what it
-    /// exports (a sheet kinked a hair, #32959, then fails `Bad Gap` there though the stitch passed
-    /// it).
+    /// `body`, a stitch's result, marked as passed by the stitch's own check of it (`check`, at
+    /// the stitch's scope, on the body as the stitch made it: [`crate::validation::Known::stitch_passed`]),
+    /// so the check of the body kept at a feature's end ([`crate::validation::check_kept`]) takes
+    /// the stitch's verdict rather than checking the exported record again: that record's gaps
+    /// are held to the body's own tolerance, not to the zones the stitch sewed within, and the
+    /// export rewrites what it exports (a sheet kinked a hair, #32959, then fails `Bad Gap` there
+    /// though the stitch passed it). The mark is not the record's own check: a later operation that
+    /// asks it (a blend taking its input as checked) still checks the record.
     fn kept_as_checked(body: Body, check: Option<solidcraft_smlib::CheckReport>) -> Body {
-        if let Some(check) = check {
-            crate::validation::know(&body, |k| k.check = Some(check));
+        if check.is_some() {
+            crate::validation::know(&body, |k| k.stitch_passed = true);
         }
         body
     }
