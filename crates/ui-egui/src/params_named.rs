@@ -182,7 +182,7 @@ pub(super) fn columns(name_floor: f32, unit_width: f32, order: &[usize], tree_de
         let narrow = !order.contains(&UNIT);
         if !narrow {
             // Reserve space inside STAR for the leftmost `⋮⋮` drag grip + `│ / ├─ / └─` tree lines + `★`.
-            let star_gutter = (t.control_height + 10.0 + tree_depth.min(4) as f32 * t.space_14).min(80.0);
+            let star_gutter = (t.control_height + 12.0 + tree_depth.min(4) as f32 * t.space_14).min(82.0);
             all[STAR] = all[STAR].clone().min_content_width(star_gutter);
         }
         all[NAME] = ui_kit::GridColumn::new("name", "Name", 2.0, ui_kit::CellKind::Text).flex().min_content_width(name_floor);
@@ -915,8 +915,10 @@ pub(super) fn select_row(ui: &egui::Ui, d: &mut ParamsDialog, rows: &[&Row], row
         let next_inspected = d.redesign.selected.contains(&r.name).then(|| r.name.clone());
         if defer_inspect && d.workbench.inspected.is_none() && d.workbench.inspector_enabled {
             if let Some(name) = next_inspected {
-                d.workbench.pending_inspect = Some((name, ui.ctx().cumulative_frame_nr() + 3));
-                ui.ctx().request_repaint();
+                let clicked_at = ui.ctx().input(|i| i.time);
+                let delay = ui.ctx().options(|o| o.input_options.max_double_click_delay);
+                d.workbench.pending_inspect = Some((name, clicked_at));
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(delay + 0.01));
             } else {
                 d.workbench.pending_inspect = None;
             }
@@ -1085,6 +1087,8 @@ pub(super) fn states(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog
             };
         }
         compact(app, ui, d, all);
+    } else {
+        d.redesign.compact = None;
     }
 }
 

@@ -28,9 +28,9 @@ pub(super) struct State {
     pub tag_match_all: bool,
     /// Explicitly selected parameter shown in the contextual inspector.
     pub inspected: Option<String>,
-    /// Deferred inspector open from a `Name` cell click (`(name, ready_frame)`), preventing
-    /// Right-inspector layout shift mid-double-click-to-rename.
-    pub pending_inspect: Option<(String, u64)>,
+    /// Deferred inspector open from a `Name` cell click (`(name, clicked_at_seconds)`), preventing
+    /// Right-inspector layout shift during egui's `max_double_click_delay` window.
+    pub pending_inspect: Option<(String, f64)>,
     /// Whether the contextual inspector is allowed to display when a parameter is selected.
     pub inspector_enabled: bool,
     /// Newly created parameter queued to enter inline leaf-rename on the next frame.
@@ -39,6 +39,8 @@ pub(super) struct State {
     pub naming_created: Option<String>,
     /// Parameter requested by dependency navigation (`Reads` / `Used by`) to scroll into view.
     pub scroll_to_param: Option<String>,
+    /// Outer row rect recorded during grid rendering and forwarded to `ui_kit::Table::reveal_row`.
+    pub pending_reveal_rect: Option<egui::Rect>,
     /// Pre-filter band expansion snapshot restored when search, type chip, and tag filters clear.
     pub unfiltered: Option<HashMap<String, bool>>,
     /// Current responsive inspector dock computed for the frame.
@@ -83,6 +85,7 @@ impl Default for State {
             focus_created: None,
             naming_created: None,
             scroll_to_param: None,
+            pending_reveal_rect: None,
             unfiltered: None,
             dock: layout::InspectorDock::Hidden,
             wide: false,

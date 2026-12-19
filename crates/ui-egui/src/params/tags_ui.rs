@@ -224,18 +224,25 @@ pub(in crate::params_dialog) fn bulk_tag_controls(app: &mut SolveApp, ui: &mut e
                 ui.close();
             }
         } else if remove.clicked() && !tag.is_empty() {
-            let target_lower = tag.to_lowercase();
-            let steps: Vec<(&str, Value)> = taggable
-                .iter()
-                .map(|r| {
-                    let next: Vec<String> = r.tags.iter().filter(|t| t.to_lowercase() != target_lower).cloned().collect();
-                    ("parameters.tags.set", json!({"name": r.name, "tags": next}))
-                })
-                .collect();
-            d.error = app.run_as_one(&steps).err();
-            if d.error.is_none() {
-                d.workbench.bulk_tag_input.clear();
-                ui.close();
+            match solidcraft_engine::doc::param_tags::normalize_tag(&tag) {
+                Ok(canonical) => {
+                    let target_lower = canonical.to_lowercase();
+                    let steps: Vec<(&str, Value)> = taggable
+                        .iter()
+                        .map(|r| {
+                            let next: Vec<String> = r.tags.iter().filter(|t| t.to_lowercase() != target_lower).cloned().collect();
+                            ("parameters.tags.set", json!({"name": r.name, "tags": next}))
+                        })
+                        .collect();
+                    d.error = app.run_as_one(&steps).err();
+                    if d.error.is_none() {
+                        d.workbench.bulk_tag_input.clear();
+                        ui.close();
+                    }
+                }
+                Err(err) => {
+                    d.error = Some(err.to_string());
+                }
             }
         }
     });
@@ -249,6 +256,7 @@ pub(in crate::params_dialog) fn manage_modal(app: &mut SolveApp, ctx: &egui::Con
     let tags: Vec<(String, usize)> = d.workbench.index.doc_tags().to_vec();
     let mut rename_cmd: Option<(String, String)> = None;
     let mut delete_cmd: Option<String> = None;
+    let mut enter_handled_by_rename = false;
     let id = egui::Id::unique("sc_param_manage_tags");
     let (closed, action) =
         ui_kit::Confirm::new(id, "filter", tr!("parameters.tags.title")).actions(tr!("ui.close"), tr!("ui.cancel"), None).show(ctx, true, |ui| {
@@ -273,7 +281,11 @@ pub(in crate::params_dialog) fn manage_modal(app: &mut SolveApp, ctx: &egui::Con
                             crate::scenario::publish_target(&format!("params:tags:rename_input:{old}"), ed.rect);
                             let save = ui_kit::button(ui, tr!("ui.save"), ui_kit::Button::Enabled(!draft.trim().is_empty()));
                             crate::scenario::publish_target(&format!("params:tags:rename_save:{old}"), save.rect);
-                            if save.clicked() || enter_for(ui, ed.has_focus()) {
+                            let pressed_enter = enter_for(ui, ed.has_focus());
+                            if pressed_enter {
+                                enter_handled_by_rename = true;
+                            }
+                            if save.clicked() || pressed_enter {
                                 rename_cmd = Some((old.clone(), draft.trim().to_owned()));
                             }
                         }
@@ -301,11 +313,17 @@ pub(in crate::params_dialog) fn manage_modal(app: &mut SolveApp, ctx: &egui::Con
         });
     if let Some((old_tag, new_tag)) = rename_cmd {
         match app.run("parameters.tags.rename", json!({"old_tag": old_tag, "new_tag": new_tag})) {
-            Ok(_) => {
+            Ok(reply) => {
                 d.error = None;
                 let old_lower = old_tag.to_lowercase();
                 if d.workbench.tag_filters.remove(&old_lower) {
-                    d.workbench.tag_filters.insert(new_tag.to_lowercase());
+                    let canonical_to = reply
+                        .get("to")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| solidcraft_engine::doc::param_tags::normalize_tag(&new_tag).ok())
+                        .unwrap_or(new_tag);
+                    d.workbench.tag_filters.insert(canonical_to.to_lowercase());
                 }
                 d.workbench.manage_tags_rename = None;
             }
@@ -322,7 +340,8 @@ pub(in crate::params_dialog) fn manage_modal(app: &mut SolveApp, ctx: &egui::Con
             Err(err) => d.error = Some(err),
         }
     }
-    if closed || action != ui_kit::Action::None {
+    let close_requested = closed || action == ui_kit::Action::Cancel || (action == ui_kit::Action::Ok && !enter_handled_by_rename);
+    if close_requested {
         d.workbench.manage_tags_open = false;
         d.workbench.manage_tags_rename = None;
     }

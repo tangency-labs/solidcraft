@@ -83,28 +83,90 @@ pub(in crate::params_dialog) fn bands<'a>(d: &ParamsDialog, sections: &Sections<
     bands
 }
 
-/// Pre-compute ancestor trunk continuations and child-band presence for every visible band.
+/// Pre-compute ancestor trunk continuations and child-band presence for every visible band in a
+/// single reverse linear pass (`O(n * depth)` with `depth <= 8`).
 pub(in crate::params_dialog) fn band_tree_meta(bands: &[NamedBand<'_>]) -> Vec<BandTreeMeta> {
-    let mut out = Vec::with_capacity(bands.len());
-    for (idx, band) in bands.iter().enumerate() {
-        let has_child_band_below = bands.get(idx + 1).is_some_and(|next| next.depth > band.depth);
-        let mut ancestor_continuing = vec![false; band.depth];
-        for (level, slot) in ancestor_continuing.iter_mut().enumerate() {
-            // An ancestor trunk at `level` continues past `band` if a later band at `level + 1`
-            // appears before any band returns to `<= level`.
-            for later in &bands[idx + 1..] {
-                if later.depth <= level {
-                    break;
+    let mut out = vec![BandTreeMeta::default(); bands.len()];
+    let mut continuing: Vec<bool> = Vec::new();
+    let mut next_depth: Option<usize> = None;
+    for (idx, band) in bands.iter().enumerate().rev() {
+        let has_child_band_below = next_depth.is_some_and(|nd| nd > band.depth);
+        let ancestor_continuing = (0..band.depth).map(|level| continuing.get(level).copied().unwrap_or(false)).collect();
+        out[idx] = BandTreeMeta { depth: band.depth, has_child_band_below, ancestor_continuing };
+        continuing.truncate(band.depth);
+        if band.depth > 0 {
+            continuing.resize(band.depth, false);
+            continuing[band.depth - 1] = true;
+        }
+        next_depth = Some(band.depth);
+    }
+    out
+}
+
+/// Collect the names of dimension rows currently visible on the Dimensions tab, omitting rows
+/// inside collapsed component folders (`component:{id}`) or collapsed feature bands (`model:{g}`).
+pub(in crate::params_dialog) fn visible_dimension_names<'a>(app: &SolveApp, d: &ParamsDialog, sections: &Sections<'a>) -> HashSet<&'a str> {
+    let components: Vec<_> = app.session.doc.components.iter().map(|c| (c.id, c.parent, c.name.as_str())).collect();
+    let of_group: Vec<u64> = sections.groups.iter().map(|(_, m)| m.first().map_or(0, |r| r.component)).collect();
+    let order = listing_order(&of_group, &components, app.preferences.params_group_by_component);
+    let mut out = HashSet::new();
+    fn collect<'a>(entries: &[Entry], groups: &[(&str, Vec<&'a Row>)], d: &ParamsDialog, out: &mut HashSet<&'a str>) {
+        for entry in entries {
+            match entry {
+                Entry::Group(i) => {
+                    if let Some((group, rows)) = groups.get(*i)
+                        && d.bands.get(&format!("model:{group}")).copied().unwrap_or(!d.filter.is_empty())
+                    {
+                        out.extend(rows.iter().map(|r| r.name.as_str()));
+                    }
                 }
-                if later.depth == level + 1 {
-                    *slot = true;
-                    break;
+                Entry::Folder { id, entries, .. } => {
+                    if d.bands.get(&format!("component:{id}")).copied().unwrap_or(true) {
+                        collect(entries, groups, d, out);
+                    }
                 }
             }
         }
-        out.push(BandTreeMeta { depth: band.depth, has_child_band_below, ancestor_continuing });
     }
+    collect(&order, &sections.groups, d, &mut out);
     out
+}
+
+/// Resolve the exact engine command for moving user parameter `row` into `target_group`
+/// (`None` = Ungrouped / root). Crossing a namespace boundary performs an atomic qualified
+/// `parameters.rename`; ordinary folder moves use `parameters.group.assign`; moving a namespaced
+/// parameter directly into an organizational folder is disallowed (must return to root first).
+pub(in crate::params_dialog) fn move_param_command(
+    d: &ParamsDialog,
+    row: &Row,
+    target_group: Option<u64>,
+) -> Option<(&'static str, serde_json::Value)> {
+    if row.source != "user" || row.user_group == target_group {
+        return None;
+    }
+    let qualified = row.name.rsplit_once('.');
+    let leaf = qualified.map_or(row.name.as_str(), |(_, leaf)| leaf);
+    match target_group {
+        None => {
+            if qualified.is_some() {
+                Some(("parameters.rename", json!({"name": row.name, "new_name": leaf})))
+            } else {
+                Some(("parameters.group.assign", json!({"name": row.name, "group": serde_json::Value::Null})))
+            }
+        }
+        Some(gid) => {
+            let group = d.user_groups.iter().find(|g| g.id == gid)?;
+            let path = d.group_paths.get(&gid)?;
+            if group.namespace {
+                let new_name = format!("{path}.{leaf}");
+                Some(("parameters.rename", json!({"name": row.name, "new_name": new_name})))
+            } else if qualified.is_some() {
+                None
+            } else {
+                Some(("parameters.group.assign", json!({"name": row.name, "group": gid})))
+            }
+        }
+    }
 }
 
 pub(in crate::params_dialog) fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Row]) {
@@ -272,16 +334,19 @@ fn header_row(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: 
                 crate::scenario::publish_target("params:actions:select_visible", select_all.rect);
                 if select_all.clicked() {
                     let visible = d.workbench.index.visible_rows(all);
-                    let current_page = tab(d);
+                    let visible_sections = params::model::filtered_sections(&visible, d);
                     d.redesign.selected.clear();
-                    for r in visible {
-                        let on_page = match current_page {
-                            0 => redesign::named(r) && r.favorite,
-                            1 => redesign::named(r),
-                            _ => !redesign::named(r),
-                        };
-                        if on_page {
-                            d.redesign.selected.insert(r.name.clone());
+                    if tab(d) == 2 {
+                        for name in visible_dimension_names(app, d, &visible_sections) {
+                            d.redesign.selected.insert(name.to_owned());
+                        }
+                    } else {
+                        for band in bands(d, &visible_sections) {
+                            if d.bands.get(&band.key) != Some(&false) {
+                                for r in band.rows {
+                                    d.redesign.selected.insert(r.name.clone());
+                                }
+                            }
                         }
                     }
                     ui.close();
@@ -362,7 +427,43 @@ fn tree_action_bar(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, 
         d.workbench.inspected.as_deref().and_then(|n| all.iter().find(|r| r.name == n && r.source == "user"))
     };
     let can_delete = !selected_users.is_empty() && selected_users.iter().all(|r| r.readers.is_empty());
-    let can_reorder = single_user.is_some();
+    let (prev, next, move_places) = if let Some(active) = single_user {
+        let can_move_order = d.sort == ui_kit::Sort::Listed && !is_text_param(active);
+        let group_peers: Vec<&Row> = if can_move_order {
+            all.iter().filter(|r| r.source == "user" && !is_text_param(r) && r.user_group == active.user_group).collect()
+        } else {
+            Vec::new()
+        };
+        let pos = group_peers.iter().position(|r| r.name == active.name);
+        let prev = pos.and_then(|i| i.checked_sub(1)).and_then(|i| group_peers.get(i)).map(|r| r.name.clone());
+        let next = pos.and_then(|i| group_peers.get(i + 1)).map(|r| r.name.clone());
+
+        let qualified = active.name.rsplit_once('.');
+        let leaf = qualified.map_or(active.name.as_str(), |(_, leaf)| leaf);
+        let mut places = Vec::new();
+        if let Some((cmd, params)) = move_param_command(d, active, None) {
+            let (label, icon) = if cmd == "parameters.rename" {
+                (tr!("parameters.hierarchy.to_named", name = leaf), "rename")
+            } else {
+                (tr!("parameters.sheet.ungrouped").to_owned(), "folder")
+            };
+            let mut item = ui_kit::Item::action("assign:none", &label, icon);
+            item.params = Some(params);
+            places.push(item);
+        }
+        for group in &d.user_groups {
+            let Some((cmd, params)) = move_param_command(d, active, Some(group.id)) else { continue };
+            let Some(path) = d.group_paths.get(&group.id) else { continue };
+            let (label, icon) = if cmd == "parameters.rename" { (format!("{path}.{leaf}"), "rename") } else { (path.clone(), "folder") };
+            let mut item = ui_kit::Item::action(&format!("assign:{}", group.id), &label, icon);
+            item.params = Some(params);
+            places.push(item);
+        }
+        (prev, next, places)
+    } else {
+        (None, None, Vec::new())
+    };
+    let can_reorder = single_user.is_some() && (prev.is_some() || next.is_some() || !move_places.is_empty());
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = t.space_6;
@@ -384,27 +485,16 @@ fn tree_action_bar(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, 
         // Inline Reorder menu button (accessible non-drag alternative for reordering & moving).
         let reorder_btn = ui_kit::icon_label_button(ui, tr!("parameters.tree.reorder"), "reorder", can_reorder, false);
         crate::scenario::publish_target("params:tree:reorder", reorder_btn.rect);
-        if let Some(active) = single_user {
-            let group_peers: Vec<&Row> = all.iter().filter(|r| r.source == "user" && r.user_group == active.user_group).collect();
-            let pos = group_peers.iter().position(|r| r.name == active.name);
-            let prev = pos.and_then(|i| i.checked_sub(1)).and_then(|i| group_peers.get(i)).map(|r| r.name.clone());
-            let next = pos.and_then(|i| group_peers.get(i + 1)).map(|r| r.name.clone());
-
-            let mut move_places = Vec::new();
-            let mut ungrouped_item = ui_kit::Item::action("assign:none", tr!("parameters.sheet.ungrouped"), "folder");
-            ungrouped_item = ungrouped_item.on_if(active.user_group.is_some());
-            move_places.push(ungrouped_item);
-            for group in &d.user_groups {
-                let path = d.group_paths.get(&group.id).map_or(group.name.as_str(), String::as_str);
-                let mut item = ui_kit::Item::action(&format!("assign:{}", group.id), path, "folder");
-                item = item.on_if(active.user_group != Some(group.id));
-                move_places.push(item);
-            }
-            let items = [
+        if let Some(active) = single_user
+            && can_reorder
+        {
+            let mut items = vec![
                 ui_kit::Item::action("param_up", tr!("parameters.tree.move_up"), "reorder").on_if(prev.is_some()),
                 ui_kit::Item::action("param_down", tr!("parameters.tree.move_down"), "reorder").on_if(next.is_some()),
-                ui_kit::Item::submenu("assign", tr!("parameters.hierarchy.move"), "folder", move_places),
             ];
+            if !move_places.is_empty() {
+                items.push(ui_kit::Item::submenu("assign", tr!("parameters.hierarchy.move"), "folder", move_places));
+            }
             let _names = solidcraft_ui_text::resolved_labels();
             if let Some(pick) = ui_kit::Menu::button_items(&reorder_btn, &items) {
                 match pick.id.as_str() {
@@ -418,12 +508,10 @@ fn tree_action_bar(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, 
                             d.error = app.run("parameters.move", json!({"name": active.name, "after": after})).err();
                         }
                     }
-                    "assign:none" => {
-                        d.error = app.run("parameters.group.assign", json!({"name": active.name, "group": serde_json::Value::Null})).err();
-                    }
                     id_str if id_str.starts_with("assign:") => {
-                        if let Some(gid) = id_str.strip_prefix("assign:").and_then(|s| s.parse::<u64>().ok()) {
-                            d.error = app.run("parameters.group.assign", json!({"name": active.name, "group": gid})).err();
+                        if let Some(params) = pick.params {
+                            let command = if params.get("new_name").is_some() { "parameters.rename" } else { "parameters.group.assign" };
+                            d.group_action = Some((command, params));
                         }
                     }
                     _ => {}
@@ -510,12 +598,7 @@ pub(in crate::params_dialog) fn body(app: &mut SolveApp, ui: &mut egui::Ui, d: &
     let all_is_fresh = d.listed.as_ref().is_some_and(|((_, rev), _)| *rev == app.session.model_revision());
     if all_is_fresh {
         let visible_names: HashSet<&str> = if tab(d) == 2 {
-            sections
-                .groups
-                .iter()
-                .filter(|(g, _)| d.bands.get(&format!("model:{g}")).copied().unwrap_or(!d.filter.is_empty()))
-                .flat_map(|(_, rows)| rows.iter().map(|r| r.name.as_str()))
-                .collect()
+            visible_dimension_names(app, d, sections)
         } else {
             bands(d, sections)
                 .into_iter()
@@ -587,46 +670,52 @@ fn show_table_pane(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, 
     });
 }
 
-/// Paint the leftmost 6-dot `⋮⋮` drag grip inside `rect` (app-geometry safe: no dual coordinate ops).
-pub(in crate::params_dialog) fn paint_drag_grip(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+/// Snap a logical coordinate onto a physical pixel center so `1–1.25 pt` strokes never blur.
+fn snap_half(v: f32, ppp: f32) -> f32 {
+    ((v * ppp).floor() + 0.5) / ppp
+}
+
+/// Paint the leftmost 6-dot `⋮⋮` drag grip inside `rect` (DPI-snapped & app-geometry safe).
+pub(in crate::params_dialog) fn paint_drag_grip(painter: &egui::Painter, rect: egui::Rect, ppp: f32, color: egui::Color32) {
     let left = rect.left();
     let mid_y = rect.center().y;
-    let x0 = left + 2.0;
-    let x1 = left + 4.4;
-    for dy in [-3.5_f32, 0.0, 3.5] {
-        let py = mid_y + dy;
-        painter.circle_filled(egui::pos2(x0, py), 0.95, color);
-        painter.circle_filled(egui::pos2(x1, py), 0.95, color);
+    let x0 = snap_half(left + 3.0, ppp);
+    let x1 = snap_half(left + 6.0, ppp);
+    for dy in [-3.6_f32, 0.0, 3.6] {
+        let py = snap_half(mid_y + dy, ppp);
+        painter.circle_filled(egui::pos2(x0, py), 1.2, color);
+        painter.circle_filled(egui::pos2(x1, py), 1.2, color);
     }
 }
 
-/// Paint crisp `1 pt` tree connector guide lines (`│`, `├─`, `└─`) on a parameter row inside its
-/// parent group band, aligned directly beneath the parent folder's disclosure chevron.
+/// Paint crisp half-pixel snapped tree connector guide lines (`│`, `├─`, `└─`) on a parameter row
+/// inside its parent group band, aligned directly beneath the parent folder's disclosure chevron.
 pub(in crate::params_dialog) fn paint_row_tree_lines(ui: &egui::Ui, rect: egui::Rect, meta: &BandTreeMeta, is_last_row_in_band: bool) {
     let t = Tokens::get();
     let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
-    let stroke = egui::Stroke::new(1.0, t.border.gamma_multiply(0.85));
+    let stroke = egui::Stroke::new(1.25, t.form_dim.gamma_multiply(0.55));
     let ppp = ui.ctx().pixels_per_point().max(0.5);
     let left = rect.left();
     let top = rect.top();
     let bottom = rect.bottom();
-    let mid_y = (rect.center().y * ppp).round() / ppp;
+    let mid_y = snap_half(rect.center().y, ppp);
     let step = t.space_14;
+    let origin = left + t.space_14;
 
     // Continuing vertical `│` lines for outer ancestor groups.
     for (level, &continuing) in meta.ancestor_continuing.iter().enumerate() {
         if continuing {
-            let gx = ((left + t.space_12 + level as f32 * step) * ppp).round() / ppp;
+            let gx = snap_half(origin + level as f32 * step, ppp);
             painter.vline(gx, top..=bottom, stroke);
         }
     }
 
     // Current group's trunk (`├─` for intermediate row or parent with subgroups below, `└─` for last).
-    let trunk_x = ((left + t.space_12 + meta.depth as f32 * step) * ppp).round() / ppp;
+    let trunk_x = snap_half(origin + meta.depth as f32 * step, ppp);
     let continues_down = !is_last_row_in_band || meta.has_child_band_below;
     let end_y = if continues_down { bottom } else { mid_y };
     painter.vline(trunk_x, top..=end_y, stroke);
-    let tick_end = trunk_x + 9.0;
+    let tick_end = trunk_x + 9.5;
     painter.hline(trunk_x..=tick_end, mid_y, stroke);
 }
 
@@ -638,13 +727,13 @@ pub(in crate::params_dialog) fn paint_name_expr_divider(ui: &egui::Ui) {
     let Some(expr_col) = crate::scenario::rect_of("dialog:column:parameters:Expression") else { return };
     let t = Tokens::get();
     let ppp = ui.ctx().pixels_per_point().max(0.5);
-    let divider_x = ((expr_col.left() - t.space_4) * ppp).round() / ppp;
+    let divider_x = snap_half(expr_col.left() - t.space_4, ppp);
     if divider_x <= viewport.left() + 8.0 || divider_x >= viewport.right() - 8.0 {
         return;
     }
     let top = viewport.top();
     let bottom = viewport.bottom();
-    let stroke = egui::Stroke::new(1.0, t.border.gamma_multiply(0.9));
+    let stroke = egui::Stroke::new(1.0, t.form_dim.gamma_multiply(0.45));
     ui.painter().with_clip_rect(ui.clip_rect().intersect(viewport)).vline(divider_x, top..=bottom, stroke);
 }
 
@@ -653,17 +742,13 @@ pub(in crate::params_dialog) fn paint_name_expr_divider(ui: &egui::Ui) {
 fn begin_inline_add_in_group(app: &mut SolveApp, d: &mut ParamsDialog, group: Option<u64>) {
     let missing = d.new_group.is_some_and(|id| app.session.doc.user_parameter_groups.group(id).is_err());
     if d.adding && d.new_group != group && !missing && has_draft(d) {
-        if let Some(mut id) = d.new_group {
-            for _ in 0..16 {
-                d.bands.insert(format!("user-group:{id}"), true);
-                let Ok(g) = app.session.doc.user_parameter_groups.group(id) else { break };
-                let Some(parent) = g.parent else { break };
-                id = parent;
-            }
-        } else {
-            d.bands.insert("user".to_owned(), true);
-        }
         d.filter.clear();
+        d.workbench.chip = FilterChip::All;
+        d.workbench.tag_filters.clear();
+        if let Some(previous) = d.workbench.unfiltered.take() {
+            d.bands = previous;
+        }
+        actions::reveal_group(d, d.new_group);
         refuse_add(app, d, tr!("parameters.hierarchy.finish_draft").to_owned());
     } else {
         if missing {
@@ -682,17 +767,19 @@ fn handle_parameter_drop_on_group(ui: &egui::Ui, d: &mut ParamsDialog, response:
         return;
     }
     let Some(drag) = egui::DragAndDrop::payload::<ParameterDrag>(ui.ctx()) else { return };
+    let Some(drag_row) = d.listed.as_ref().and_then(|(_, rows)| rows.iter().find(|r| r.name == drag.name)).cloned() else {
+        return;
+    };
+    let Some((command, params)) = move_param_command(d, &drag_row, target_group) else {
+        return;
+    };
     let t = Tokens::get();
     let rect = response.rect.shrink2(egui::vec2(2.0, 1.0));
     ui.painter().rect_filled(rect, t.radius_sm, t.selected_bg.gamma_multiply(0.65));
     ui.painter().rect_stroke(rect, t.radius_sm, egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
     if ui.input(|i| i.pointer.primary_released()) {
         egui::DragAndDrop::clear_payload(ui.ctx());
-        let group_val = match target_group {
-            Some(id) => json!(id),
-            None => serde_json::Value::Null,
-        };
-        d.group_action = Some(("parameters.group.assign", json!({"name": drag.name, "group": group_val})));
+        d.group_action = Some((command, params));
     }
 }
 
@@ -739,8 +826,9 @@ pub(in crate::params_dialog) fn draw_ungrouped_band(
     d.bands.insert("user".to_owned(), open);
 
     // Subtle `⋮⋮` gutter alignment matching user group rows.
+    let ppp = ui.ctx().pixels_per_point().max(0.5);
     let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(response.rect));
-    paint_drag_grip(&painter, response.rect, t.form_dim.gamma_multiply(0.45));
+    paint_drag_grip(&painter, response.rect, ppp, t.text_dim.gamma_multiply(0.55));
 
     // Allow dropping any dragged parameter onto `Ungrouped` to unassign its group.
     handle_parameter_drop_on_group(ui, d, &response, None);
@@ -809,10 +897,18 @@ pub(in crate::params_dialog) fn draw_user_group_band(
     d.bands.insert(salt.to_owned(), open);
     crate::scenario::publish_handle(&format!("params:user-group:{id}"), response.rect.center());
 
-    // Paint the leftmost 6-dot `⋮⋮` drag grip on every group row.
+    // Paint the leftmost 6-dot `⋮⋮` drag grip on every group row + continuation trunk for nested sibling groups.
+    let ppp = ui.ctx().pixels_per_point().max(0.5);
     let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(response.rect));
-    let grip_color = if response.hovered() { t.form_ink.gamma_multiply(0.8) } else { t.form_dim.gamma_multiply(0.65) };
-    paint_drag_grip(&painter, response.rect, grip_color);
+    let grip_color = if response.hovered() { t.form_ink } else { t.text_dim };
+    paint_drag_grip(&painter, response.rect, ppp, grip_color);
+    if meta.depth > 0 && meta.ancestor_continuing.get(meta.depth - 1) == Some(&true) {
+        let left = response.rect.left();
+        let bottom = response.rect.bottom();
+        let cy = snap_half(response.rect.center().y, ppp);
+        let gx = snap_half(left + t.space_14 + (meta.depth - 1) as f32 * t.space_14, ppp);
+        painter.vline(gx, cy..=bottom, egui::Stroke::new(1.25, t.form_dim.gamma_multiply(0.55)));
+    }
 
     // Allow dropping any dragged parameter onto this group header (`parameters.group.assign`).
     handle_parameter_drop_on_group(ui, d, &response, Some(id));

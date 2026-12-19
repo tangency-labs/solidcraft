@@ -14,9 +14,11 @@ use super::super::*;
 const MAX_IMPORT_BYTES: usize = 16 << 20;
 
 /// Flat dotted import waiting on explicit user confirmation before creating missing namespaces.
+/// Keeps the exact payload bytes inspected during pre-flight so confirmation never re-reads a
+/// potentially modified file from disk (TOCTOU safe).
 #[derive(Clone, Debug)]
 pub(in crate::params_dialog) struct PendingImport {
-    pub path: String,
+    pub text: String,
     pub preview: ImportPreview,
 }
 
@@ -56,11 +58,11 @@ pub(in crate::params_dialog) fn begin_import_from_path(app: &mut SolveApp, path:
         if let Some(d) = app.params.as_mut() {
             d.error = None;
             d.notice = None;
-            d.workbench.pending_import = Some(PendingImport { path, preview });
+            d.workbench.pending_import = Some(PendingImport { text, preview });
         }
         return;
     }
-    let outcome = app.run("parameters.import", json!({"path": path}));
+    let outcome = app.run("parameters.import", json!({"text": text}));
     if let Some(d) = app.params.as_mut() {
         match outcome {
             Ok(_) => {
@@ -89,7 +91,7 @@ pub(in crate::params_dialog) fn confirm_import_modal(app: &mut SolveApp, ctx: &e
         });
     if action == ui_kit::Action::Ok {
         d.workbench.pending_import = None;
-        match app.run("parameters.import", json!({"path": pending.path, "create_namespace_groups": true})) {
+        match app.run("parameters.import", json!({"text": pending.text, "create_namespace_groups": true})) {
             Ok(_) => {
                 d.error = None;
                 d.notice = None;

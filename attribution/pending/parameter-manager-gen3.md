@@ -1,0 +1,1 @@
+| assets/locales/pending/parameter-manager-gen3.json | SolidCraft contributors | Original Generation 3 Parameter Manager interface strings and their translations; no commercial CAD text used | MIT OR Apache-2.0 |

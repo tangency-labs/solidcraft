@@ -255,6 +255,11 @@ pub trait GridSource {
     fn add_row(&self) -> Option<Cow<'_, str>> {
         None
     }
+    /// Whether a multi-row paste past the last row may emit [`RowRef::New`] edits even when the
+    /// grid omits an inline [`Self::add_row`] footer prompt.
+    fn can_paste_new_rows(&self) -> bool {
+        self.add_row().is_some()
+    }
     /// Whether the last heading holds the add-column control, which opens [`Self::add_column`].
     fn can_add_column(&self) -> bool {
         false
@@ -580,7 +585,7 @@ impl<'a> Grid<'a> {
             let rows = shown.len();
             let first = (((clip.top() - top) / height).floor().max(0.0) as usize).min(rows);
             let last = (((clip.bottom() - top) / height).ceil().max(0.0) as usize).min(rows);
-            if embedded && (first < last || source.add_row().is_some()) {
+            if embedded && (first < last || source.add_row().is_some() || source.can_paste_new_rows()) {
                 table.header_aliases(id);
             }
             // Rows built off screen: the one being edited (its box keeps the keyboard and commits on
@@ -1448,7 +1453,7 @@ fn paste_block<S: GridSource>(
         }
     } else {
         let rows = shown.len();
-        let grows = source.add_row().is_some();
+        let grows = source.can_paste_new_rows();
         for (offset, values) in block.iter().enumerate() {
             let row = range.rows.0 + offset;
             for (dc, value) in values.iter().enumerate() {

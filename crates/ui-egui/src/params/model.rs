@@ -41,6 +41,7 @@ pub(in crate::params_dialog) enum RowKind {
 
 #[derive(Clone, Debug)]
 struct RowHaystack {
+    name: String,
     name_lower: String,
     leaf: String,
     expr_lower: String,
@@ -65,16 +66,17 @@ impl RowHaystack {
         let leaf = r.name.rsplit_once('.').map_or(r.name.as_str(), |(_, leaf)| leaf).to_owned();
         let group_path = r.user_group.and_then(|id| group_paths.get(&id).map(String::as_str)).unwrap_or("");
         Self {
-            name_lower: r.name.to_ascii_lowercase(),
+            name: r.name.clone(),
+            name_lower: r.name.to_lowercase(),
             leaf,
-            expr_lower: r.expression.to_ascii_lowercase(),
-            comment_lower: r.comment.to_ascii_lowercase(),
-            group_lower: r.group.to_ascii_lowercase(),
-            group_path_lower: group_path.to_ascii_lowercase(),
-            measures_lower: r.measures.to_ascii_lowercase(),
-            text_lower: r.text.as_deref().unwrap_or("").to_ascii_lowercase(),
-            unit_lower: r.unit.to_ascii_lowercase(),
-            unit_label_lower: unit_label(&r.unit).to_ascii_lowercase(),
+            expr_lower: r.expression.to_lowercase(),
+            comment_lower: r.comment.to_lowercase(),
+            group_lower: r.group.to_lowercase(),
+            group_path_lower: group_path.to_lowercase(),
+            measures_lower: r.measures.to_lowercase(),
+            text_lower: r.text.as_deref().unwrap_or("").to_lowercase(),
+            unit_lower: r.unit.to_lowercase(),
+            unit_label_lower: unit_label(&r.unit).to_lowercase(),
             tags_lower: r.tags.iter().map(|t| t.to_lowercase()).collect(),
             kind: row_kind(r),
             is_named: redesign::named(r),
@@ -95,7 +97,7 @@ impl RowHaystack {
             || self.group_path_lower.contains(lower)
             || (!default_label_lower.is_empty() && default_label_lower.contains(lower))
             || self.tags_lower.iter().any(|tag| tag.contains(lower))
-            || solidcraft_engine::doc::name_words_match(&self.name_lower, lower)
+            || solidcraft_engine::doc::name_words_match(&self.name, lower)
             || solidcraft_engine::doc::name_words_match(&self.leaf, lower)
     }
 

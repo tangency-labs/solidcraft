@@ -1626,8 +1626,8 @@ pub(super) fn accept_variable_offer(app: &SolveApp, e: &mut Edit, mut offer: Var
 /// that dimension at the new user parameter in a single undo step.
 fn create_qualified_variable(app: &mut SolveApp, e: &Edit, offer: &VariableOffer) -> Result<serde_json::Value, String> {
     let (_, offered_rhs) = solidcraft_engine::doc::expr::definition(&offer.definition).ok_or_else(|| offer.error.clone())?;
-    let depth = app.session.undo.len();
     let checkpoint = app.run("edit.checkpoint", json!({}))?["checkpoint"].clone();
+    let checkpoint_id = checkpoint.as_u64();
     let result = (|| {
         if let Some(changes) = window::parameter_changes(&app.session.doc, &e.param, &e.expr, &e.params) {
             app.run("parameters.change", json!({"changes": changes})).map_err(|err| shown_error("parameters.change", &err))?;
@@ -1663,10 +1663,14 @@ fn create_qualified_variable(app: &mut SolveApp, e: &Edit, offer: &VariableOffer
         change_value(app, &target_param, &offer.name)?;
         Ok(json!({"defined": offer.name}))
     })();
-    let forget = result.is_ok();
-    let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": checkpoint, "forget": forget}));
-    if forget {
-        app.session.undo.truncate(depth + 1);
+    if result.is_ok() {
+        if let Some(id) = checkpoint_id {
+            app.session.collapse_undo_to_checkpoint(id);
+        } else {
+            let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": checkpoint, "forget": true}));
+        }
+    } else {
+        let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": checkpoint, "forget": false}));
     }
     result
 }
@@ -3481,6 +3485,37 @@ mod tests {
         assert_eq!(h.app.session.doc.user_parameter_groups.membership("d1"), None);
         assert_eq!(h.app.session.undo.len(), before + 1);
 
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(h.app.session.doc.param("servo.depth").is_none());
+        assert_eq!(h.app.session.doc.param("d1").unwrap().expr, "30 mm");
+    }
+
+    #[test]
+    fn qualified_create_variable_collapses_to_single_undo_at_history_cap() {
+        cancel();
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("parameters.group.create", json!({"name":"servo","namespace":true})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[30,0]]})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities":["l1"],"value":"30 mm"})).unwrap();
+        // Saturate undo history to its 200-entry cap so old `undo.truncate(depth + 1)` would fail.
+        for i in 0..205 {
+            h.app.run("parameters.comment", json!({"name":"d1","comment":format!("c{i}")})).unwrap();
+        }
+        assert_eq!(h.app.session.undo.len(), 200);
+        h.call("ui.view", json!({"view":"top"}));
+        h.settle();
+        edit_param(&h.app, "d1");
+        h.settle();
+        h.step(&json!({"text":"servo.depth"})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.settle();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.settle();
+        assert!(!editing(), "{:?}", h.app.status);
+        assert!(h.app.session.doc.param("servo.depth").is_some());
+        assert_eq!(h.app.session.doc.param("d1").unwrap().expr, "servo.depth");
+        // One undo must revert BOTH `parameters.add` and `parameters.change` even at the 200-entry cap.
         h.app.run("edit.undo", json!({})).unwrap();
         assert!(h.app.session.doc.param("servo.depth").is_none());
         assert_eq!(h.app.session.doc.param("d1").unwrap().expr, "30 mm");

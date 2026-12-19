@@ -828,26 +828,28 @@ impl<'a> Table<'a> {
             painter.rect_filled(bar, (t.radius_sm / 4).max(1), colour);
         }
         let ppp = ui.ctx().pixels_per_point().max(0.5);
+        let snap = |v: f32| ((v * ppp).floor() + 0.5) / ppp;
         let step = t.space_14;
-        let guide_stroke = egui::Stroke::new(1.0, t.border.gamma_multiply(0.8));
+        let tree_origin = rect.left() + t.space_14;
+        let guide_stroke = egui::Stroke::new(1.25, t.form_dim.gamma_multiply(0.55));
         for level in 0..band.depth {
-            let gx = ((rect.left() + t.space_12 + level as f32 * step) * ppp).round() / ppp;
+            let gx = snap(tree_origin + level as f32 * step);
             if level + 1 == band.depth {
-                let cy = (rect.center().y * ppp).round() / ppp;
+                let cy = snap(rect.center().y);
                 painter.vline(gx, rect.top()..=cy, guide_stroke);
-                painter.hline(gx..=(gx + step * 0.55), cy, guide_stroke);
+                painter.hline(gx..=(gx + step * 0.6), cy, guide_stroke);
             } else {
                 painter.vline(gx, rect.y_range(), guide_stroke);
             }
         }
         let indent = band.depth as f32 * step;
-        let chevron_x = rect.left() + t.space_12 + indent;
+        let chevron_x = tree_origin + indent;
         let icon_rect = egui::Rect::from_center_size(egui::pos2(chevron_x, rect.center().y), vec2(t.space_12, t.space_12));
         super::disclosure(&painter, icon_rect.center(), *open, t.form_dim);
         let mut left = icon_rect.right() + t.space_4;
         if !band.icon.is_empty() {
             let folder = egui::Rect::from_center_size(egui::pos2(left + t.space_8, rect.center().y), vec2(t.space_14, t.space_14));
-            crate::icons::paint_icon(&painter, folder, band.icon, 0.85);
+            crate::icons::paint_icon(&painter, folder, band.icon, 0.95);
             left = folder.right() + t.space_6;
         }
         let mut format = if band.preserve_case {

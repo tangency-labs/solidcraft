@@ -56,17 +56,13 @@ fn taken_parameter_names<'a>(doc: &'a solidcraft_engine::doc::Document, d: &'a P
 
 pub(in crate::params_dialog) fn quick_add(app: &mut SolveApp, d: &mut ParamsDialog, group: Option<u64>) {
     if d.adding && has_draft(d) {
-        if let Some(mut id) = d.new_group {
-            for _ in 0..16 {
-                d.bands.insert(format!("user-group:{id}"), true);
-                let Ok(g) = app.session.doc.user_parameter_groups.group(id) else { break };
-                let Some(parent) = g.parent else { break };
-                id = parent;
-            }
-        } else {
-            d.bands.insert("user".to_owned(), true);
-        }
         d.filter.clear();
+        d.workbench.chip = FilterChip::All;
+        d.workbench.tag_filters.clear();
+        if let Some(previous) = d.workbench.unfiltered.take() {
+            d.bands = previous;
+        }
+        reveal_group(d, d.new_group);
         refuse_add(app, d, tr!("parameters.hierarchy.finish_draft").to_owned());
         d.focus_new = true;
         return;
@@ -152,12 +148,19 @@ pub(in crate::params_dialog) fn duplicate_parameter(app: &mut SolveApp, d: &mut 
         d.error = Some(tr!("parameters.redesign.invalid_name").to_owned());
         return;
     };
+    let expression = if is_text_param(row)
+        && let Some(tp) = doc.text_param(&row.name)
+    {
+        solidcraft_engine::doc::text_params::exported(&tp.text, tp.built)
+    } else {
+        row.expression.clone()
+    };
     let mut steps: Vec<(&'static str, Value)> = Vec::new();
     steps.push((
         "parameters.add",
         json!({
             "name": new_name,
-            "expression": row.expression,
+            "expression": expression,
             "unit": row.unit,
             "comment": row.comment,
             "tags": row.tags,
@@ -174,6 +177,19 @@ pub(in crate::params_dialog) fn duplicate_parameter(app: &mut SolveApp, d: &mut 
         return;
     }
     d.error = None;
+    d.redesign.view = redesign::View::Named;
+    if d.workbench.favorites {
+        // Duplicates start unstarred, so switch to Groups so the new row is visible for rename focus.
+        d.workbench.favorites = false;
+    }
+    if d.workbench.filtered(&d.filter) {
+        d.filter.clear();
+        d.workbench.chip = FilterChip::All;
+        d.workbench.tag_filters.clear();
+        if let Some(previous) = d.workbench.unfiltered.take() {
+            d.bands = previous;
+        }
+    }
     reveal_group(d, row.user_group);
     d.redesign.selected.clear();
     d.redesign.selected.insert(new_name.clone());
@@ -254,7 +270,8 @@ pub(in crate::params_dialog) fn handle_keyboard_shortcuts(app: &mut SolveApp, ui
     if ui.ctx().egui_wants_keyboard_input() {
         return;
     }
-    let ctrl_f = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
+    let ctrl_f_unbound = crate::keymap::commands_for(app, &crate::keymap::key_name(egui::Key::F, egui::Modifiers::COMMAND)).is_empty();
+    let ctrl_f = ctrl_f_unbound && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
     if ctrl_f {
         d.workbench.focus_search = true;
         return;
@@ -262,8 +279,10 @@ pub(in crate::params_dialog) fn handle_keyboard_shortcuts(app: &mut SolveApp, ui
     if d.sort != ui_kit::Sort::Listed || d.redesign.selected.len() != 1 {
         return;
     }
-    let alt_up = ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp));
-    let alt_down = !alt_up && ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown));
+    let alt_up_unbound = crate::keymap::commands_for(app, &crate::keymap::key_name(egui::Key::ArrowUp, egui::Modifiers::ALT)).is_empty();
+    let alt_down_unbound = crate::keymap::commands_for(app, &crate::keymap::key_name(egui::Key::ArrowDown, egui::Modifiers::ALT)).is_empty();
+    let alt_up = alt_up_unbound && ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp));
+    let alt_down = !alt_up && alt_down_unbound && ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown));
     if !alt_up && !alt_down {
         return;
     }
