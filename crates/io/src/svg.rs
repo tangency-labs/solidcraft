@@ -643,22 +643,39 @@ fn hidden(a: &[(String, String)]) -> bool {
 }
 
 /// What an element says of its own `visibility` (SVG 1.1, 11.5), as an attribute or in `style`
-/// (the style wins): `Some(false)` for `hidden` and `collapse`, `Some(true)` for `visible`, and
-/// `None` for anything else, which leaves the value inherited from the parent.
+/// (a `style` declaration that is valid wins over the attribute): `Some(false)` for `hidden` and
+/// `collapse`, `Some(true)` for `visible`, and `None` for `inherit` and anything else, which
+/// leaves the value inherited from the parent. In `style` an `!important` declaration beats a
+/// normal one, and of two of the same weight the later wins; an explicit `inherit` there is the
+/// parent's value even where the attribute says otherwise.
 fn own_visibility(a: &[(String, String)]) -> Option<bool> {
-    let of = |v: &str| match v.trim().trim_end_matches("!important").trim().to_ascii_lowercase().as_str() {
-        "hidden" | "collapse" => Some(false),
-        "visible" => Some(true),
+    // `None` for a value the property does not take (a declaration that is dropped).
+    let value = |v: &str| match v.trim().to_ascii_lowercase().as_str() {
+        "hidden" | "collapse" => Some(Some(false)),
+        "visible" => Some(Some(true)),
+        "inherit" => Some(None),
         _ => None,
     };
     let styled = attr(a, "style").and_then(|s| {
-        s.split(';')
-            .filter_map(|d| d.split_once(':'))
-            .filter(|(k, _)| k.trim().eq_ignore_ascii_case("visibility"))
-            .filter_map(|(_, v)| of(v))
-            .next_back()
+        let mut winner: Option<(bool, Option<bool>)> = None;
+        for (_, v) in s.split(';').filter_map(|d| d.split_once(':')).filter(|(k, _)| k.trim().eq_ignore_ascii_case("visibility")) {
+            let lower = v.trim().to_ascii_lowercase();
+            let (word, important) = match lower.strip_suffix("!important") {
+                Some(word) => (word, true),
+                None => (lower.as_str(), false),
+            };
+            if let Some(read) = value(word)
+                && winner.is_none_or(|(held, _)| important || !held)
+            {
+                winner = Some((important, read));
+            }
+        }
+        winner.map(|(_, read)| read)
     });
-    styled.or_else(|| attr(a, "visibility").and_then(of))
+    match styled {
+        Some(read) => read,
+        None => attr(a, "visibility").and_then(value).flatten(),
+    }
 }
 
 /// Whether an element's contents are only drawn through a reference (#11039): the contents of
@@ -1783,6 +1800,10 @@ mod tests {
         for body in [
             r#"<circle cx="20" cy="20" r="10" visibility="hidden"/>"#,
             r#"<circle cx="20" cy="20" r="10" style="fill: red; visibility : collapse"/>"#,
+            // An explicit `inherit` in `style` takes the parent's value, whatever the attribute says.
+            r#"<g visibility="hidden"><circle cx="20" cy="20" r="10" visibility="visible" style="visibility:inherit"/></g>"#,
+            // A later declaration of the same weight wins; one that is not valid is dropped.
+            r#"<circle cx="20" cy="20" r="10" style="visibility:visible;visibility:hidden;visibility:nonsense"/>"#,
             r#"<g visibility="hidden"><circle cx="20" cy="20" r="10"/><g><line x1="0" y1="0" x2="5" y2="5"/></g></g>"#,
             r#"<circle cx="20" cy="20" r="10" visibility="visible" style="visibility:hidden"/>"#,
             r##"<use href="#d" visibility="hidden"/>"##,
@@ -1793,6 +1814,10 @@ mod tests {
         for body in [
             r#"<g visibility="hidden"><circle cx="20" cy="20" r="10" visibility="visible"/></g>"#,
             r#"<circle cx="20" cy="20" r="10" visibility="inherit"/>"#,
+            r#"<circle cx="20" cy="20" r="10" style="visibility:hidden;visibility:inherit"/>"#,
+            // An `!important` declaration beats a later normal one.
+            r#"<circle cx="20" cy="20" r="10" style="visibility:visible!important;visibility:hidden"/>"#,
+            r#"<g visibility="hidden"><circle cx="20" cy="20" r="10" style="visibility:hidden;visibility:visible !important"/></g>"#,
             r##"<g visibility="hidden"><use href="#d" visibility="visible"/></g>"##,
             r#"<g style="visibility:hidden"><g><circle cx="20" cy="20" r="10" style="visibility:visible"/></g></g>"#,
         ] {
