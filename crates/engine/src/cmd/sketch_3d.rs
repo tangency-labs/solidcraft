@@ -308,7 +308,7 @@ pub fn extend_wire_preview(s: &Session, sketch_id: u64, wire: &str, pick: WirePi
 
 /// World command inputs belong to the target sketch's owner, which may differ from the
 /// active component when a script supplies an explicit sketch.
-fn inverse_owner_frame(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::Mat> {
+pub(super) fn inverse_owner_frame(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::Mat> {
     let id = sketch_store::target(s, p, cmd)?;
     let frame = owner_frame(s, id, cmd)?;
     solidcraft_doc::mat_inverse(&frame).ok_or_else(|| bad(cmd, "the sketch owner placement is not invertible"))
@@ -919,12 +919,12 @@ fn join_all(sk: &mut solidcraft_sketch::Sketch, doc: &solidcraft_doc::Document, 
 
 /// The drawn 3D curves of sketch `id` that motion traces generate: the motion rewrites their
 /// points, so they take no 3D constraints.
-fn trace_wires(doc: &solidcraft_doc::Document, id: u64) -> std::collections::HashSet<&str> {
+pub(super) fn trace_wires(doc: &solidcraft_doc::Document, id: u64) -> std::collections::HashSet<&str> {
     doc.assembly.traces.iter().filter(|t| t.sketch == id).map(|t| t.wire.as_str()).collect()
 }
 
 /// Refused when any of `wires` is a motion trace's curve.
-fn off_traces<'a>(doc: &solidcraft_doc::Document, id: u64, mut wires: impl Iterator<Item = &'a str>, cmd: &str) -> Result<()> {
+pub(super) fn off_traces<'a>(doc: &solidcraft_doc::Document, id: u64, mut wires: impl Iterator<Item = &'a str>, cmd: &str) -> Result<()> {
     let traces = trace_wires(doc, id);
     match wires.find(|w| traces.contains(w)) {
         Some(w) => Err(bad(cmd, format!("`{w}` is a motion trace's curve, which the motion places: draw a curve on it and constrain that"))),
@@ -1332,7 +1332,7 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
     let ((cid, param), info) = edit(s, p, cmd, true, |sk, doc| {
         if driven {
             let dname = if let Some(n) = driven_name.as_deref() {
-                if let Some(why) = solidcraft_doc::Document::param_name_problem(n) {
+                if let Some(why) = doc.flat_parameter_name_problem(n) {
                     return Err(bad(cmd, format!("name: {why}")));
                 }
                 if doc.param(n).is_some()
@@ -1357,9 +1357,6 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
         let (unit, default_expr) = if is_angle { ("deg".to_string(), format!("{} deg", cur.to_degrees())) } else { doc.design_length(cur) };
         let expression = match &defines {
             Some((name, rhs)) => {
-                if let Some(problem) = solidcraft_doc::Document::param_name_problem(name) {
-                    return Err(bad(cmd, format!("value: {problem}")));
-                }
                 if doc.param(name).is_some() {
                     return Err(bad(
                         cmd,
@@ -1491,7 +1488,7 @@ pub(super) fn toggle_driven_3d(
                     }
                     return Ok(Some(dname.to_string()));
                 }
-                if let Some(why) = solidcraft_doc::Document::param_name_problem(dname) {
+                if let Some(why) = doc.flat_parameter_name_problem(dname) {
                     return Err(bad(cmd, format!("name: {why}")));
                 }
                 if doc.param(dname).is_some()
@@ -1517,7 +1514,7 @@ pub(super) fn toggle_driven_3d(
         if driven {
             slot.param = None;
             if let Some(dname) = driven_name {
-                if let Some(why) = solidcraft_doc::Document::param_name_problem(dname) {
+                if let Some(why) = doc.flat_parameter_name_problem(dname) {
                     return Err(bad(cmd, format!("name: {why}")));
                 }
                 let reusing_own = old_param_name.as_deref() == Some(dname) && doc.param(dname).is_some_and(|p| p.model);
@@ -1705,11 +1702,7 @@ fn edit_drawn(
                 which.into_iter().filter_map(|i| drawn.fit.get(i).map(|q| (i, *q))).map(|(i, q)| (i, transform(drawn.space, q))).collect();
             moves.extend(moved.into_iter().map(|(i, to)| (wire.clone(), i, to)));
         }
-        if let Some((wire, index, _)) = moves.iter().find(|(w, i, _)| sk.wire_point_fixed(&WirePoint { wire: w.clone(), index: *i })) {
-            return Err(bad(cmd, format!("`{wire}` point {index} is fixed, or joined to a fixed point (unfix it to move it)")));
-        }
-        let held_before = sk.wire_constraints_holding();
-        sk.move_drawn_points(&moves)?;
+        let moved = move_drawn_points_checked(sk, cmd, &moves)?;
         if factor != 1.0 {
             for (id, _) in picks {
                 if let Some(w) = sk.wires.iter_mut().find(|w| w.id == *id) {
@@ -1717,14 +1710,25 @@ fn edit_drawn(
                 }
             }
         }
-        if !held_before.is_empty() {
-            let held_after = sk.wire_constraints_holding();
-            if held_before.iter().any(|id| !held_after.contains(id)) {
-                return Err(bad(cmd, "the sketch's 3D constraints cannot hold the moved points there"));
-            }
-        }
-        Ok(moves.len())
+        Ok(moved)
     })
+}
+
+/// Apply simultaneous fit/control point moves with the same constraints as sketch Move/Copy.
+/// The caller resolves coordinates, and keeps any carried exact records in sync with their points.
+pub(super) fn move_drawn_points_checked(sk: &mut solidcraft_sketch::Sketch, cmd: &str, moves: &[(String, usize, Vec3)]) -> Result<usize> {
+    if let Some((wire, index, _)) = moves.iter().find(|(w, i, _)| sk.wire_point_fixed(&WirePoint { wire: w.clone(), index: *i })) {
+        return Err(bad(cmd, format!("`{wire}` point {index} is fixed, or joined to a fixed point (unfix it to move it)")));
+    }
+    let held_before = sk.wire_constraints_holding();
+    sk.move_drawn_points(moves)?;
+    if !held_before.is_empty() {
+        let held_after = sk.wire_constraints_holding();
+        if held_before.iter().any(|id| !held_after.contains(id)) {
+            return Err(bad(cmd, "the sketch's 3D constraints cannot hold the moved points there"));
+        }
+    }
+    Ok(moves.len())
 }
 
 #[cfg(test)]
