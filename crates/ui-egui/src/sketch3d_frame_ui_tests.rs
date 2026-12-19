@@ -1459,3 +1459,31 @@ fn included_3d_wire_from_another_sketch_works_in_constraint_tools() {
     let d = wire_direction(&h, s2, &w);
     assert!(d.x.abs() < 1e-6, "3D line perpendicular to included Sketch 1 X-line: {d:?}");
 }
+
+#[test]
+fn true_3d_constraint_does_not_replace_a_foreign_curve_with_its_projection() {
+    let mut h = crate::scenario::Harness::new();
+    let source = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    let foreign = h.app.run("sketch.line", json!({"points":[[0, 10], [20, 30]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.app.run("sketch.finish", json!({})).unwrap();
+
+    let active = h.app.run("sketch.create", json!({"plane":"XZ"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+    let drawn = h.app.run("sketch.line3d", json!({"points":[[2, 2, 4], [18, 8, 14]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.app.run("sketch.project", json!({"refs":[{"sketch": source, "curve": foreign}]})).unwrap();
+    h.call("ui.view", json!({"view":"home"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.frames(3);
+
+    h.app.start("sketch.constraint.parallel");
+    h.frames(2);
+    h.step(&json!({"click":{"world":[10.0, 5.0, 9.0]}})).unwrap();
+    h.step(&json!({"click":{"world":[10.0, 20.0, 0.0]}})).unwrap();
+    h.frames(2);
+
+    let sk = h.app.session.doc.sketch(active).unwrap();
+    assert_eq!(sk.links.iter().filter(|link| link.kind == solidcraft_engine::sketch::LinkKind::Project).count(), 1);
+    assert_eq!(sk.links.iter().filter(|link| link.kind == solidcraft_engine::sketch::LinkKind::Include).count(), 1);
+    let d = wire_direction(&h, active, &drawn);
+    assert!((d.x - d.y).abs() < 1e-6 && d.z.abs() < 1e-6, "drawn line should follow the foreign direction, not its projection: {d:?}");
+}

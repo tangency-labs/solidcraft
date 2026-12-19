@@ -1535,6 +1535,12 @@ fn foreign_pick(app: &mut SolveApp, hits: &[Hit], cmd: &str) -> Option<String> {
     {
         return Some(held);
     }
+    if r.get("curve").is_some()
+        && takes_drawn_3d_line(cmd)
+        && crate::open_meshing::session_world(&app.session).sketch(active).is_some_and(|sk| sk.sketch.view.three_d)
+    {
+        return Some(r.to_string());
+    }
     if let Some((held, _)) = held_projection(app, active, &r, false) {
         return Some(held);
     }
