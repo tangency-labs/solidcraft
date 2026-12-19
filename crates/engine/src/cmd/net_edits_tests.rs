@@ -119,7 +119,9 @@ fn dense_loft(s: &mut Session) {
     run(s, "surface.loft", json!({"sections": [{"sketch": "Low", "curves": [a]}, {"sketch": "High", "curves": [b]}], "body_name": "Wave"}));
 }
 
-/// T3: the dense loft (129 control points along once its sections are made compatible) rebuilt to
+/// T3: the dense loft (112 control points along: its sections on the knots they need within the
+/// kernel's approximation tolerance, tangency-labs/solidcraft#34057; the exact union of their knots
+/// gave 129) rebuilt to
 /// 100 cubic spans along (103 control points) and its one ruled span across, within 0.001 mm.
 /// A cubic spline of span h misses y = 3 sin(2πx/19) by about (5/384) h⁴ max|y⁗|, with
 /// max|y⁗| = 3 (2π/19)⁴ = 0.0359 mm⁻³: 4.7e-4 mm at h = 1 mm, half the tolerance, so the rebuild
@@ -131,7 +133,7 @@ fn a_dense_loft_rebuilds_lighter_within_its_tolerance_and_is_refused_past_it() {
     dense_loft(&mut s);
     let on = [50.0, 3.0 * cad_geom::det::sin(2.0 * std::f64::consts::PI * 50.0 / 19.0), 0.0];
     let r = run(&mut s, "surface.rebuild", json!({"faces": [on], "degree": {"u": 1, "v": 3}, "spans": {"u": 1, "v": 100}, "tolerance": 0.001}));
-    assert_eq!(r["faces"][0]["before"]["count"], json!({"u": 2, "v": 129}), "{r}");
+    assert_eq!(r["faces"][0]["before"]["count"], json!({"u": 2, "v": 112}), "{r}");
     assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 2, "v": 103}), "{r}");
     let bound = r["faces"][0]["bound_mm"].as_f64().unwrap();
     eprintln!("T3: bound at 100 spans {bound:e} mm in {} ms", r["ms"]);
