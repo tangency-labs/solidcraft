@@ -55,7 +55,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          parameters, checked together and rebuilt once, all or nothing) → changed?: {name: value} (with changes), recomputed: features rebuilt, \
          restored: features whose earlier result for the same inputs was reused (e.g. a value set back), switched?: [{feature, name, suppressed}] \
          (the configuration rules that switch a feature's suppression and read a parameter whose value changed run in their order, as on \
-         activation; driven parameters and restrictions wait for a configuration edit or activation)",
+         activation; driven parameters and restrictions wait for a configuration edit or activation), warnings?: [one line for each assembly joint that held before and no longer does after the value changed: its name, the occurrences it joins and how far off it is, in the design's length unit; the change is kept; left out when every joint holds]",
     ),
     CommandSpec::new("parameters.list", "List Parameters", crate::checked!("parameters.list", list))
         .icon("list")
@@ -153,7 +153,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("import")
         .contract(&IMPORT_CONTRACT)
         .output(output_schema_for::<ParamImportResult>)
-        .params("text: CSV (header with name, expression, unit?, comment?) or JSON [{name, expression, unit?, comment?}] | path; all or nothing"),
+        .params("text: CSV (header with name, expression, unit?, comment?) or JSON [{name, expression, unit?, comment?}] | path; all or nothing → imported, errors, warnings?: [one line for each assembly joint that held before and no longer does after the import: its name, the occurrences it joins and how far off it is, in the design's length unit; the import is kept; left out when every joint holds]"),
     CommandSpec::new("expr.evaluate", "Evaluate Expression", crate::checked!("expr.evaluate", evaluate))
         .icon("params")
         .noundo()
@@ -315,14 +315,16 @@ fn rename_pending<'a>(s: &mut Session, lookup: &dyn Fn(&str) -> Option<&'a str>)
 fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.change";
     let solved = s.solved_sketches();
+    let issues_before = s.joint_issues().clone();
     if let Some(changes) = p.get("changes") {
-        return change_many(s, changes, &solved);
+        return change_many(s, changes, &solved, &issues_before);
     }
     if let Some(n) = str_(p, "delete") {
         check_pending_move_delete(s, n.trim(), cmd)?;
         s.doc_mut().remove_param(n.trim())?;
         s.settle_value_edit(&solved)?;
-        return reply(cmd, ParamChanged { body: ParamChangedBody::Deleted { deleted: n.trim().to_string() }, param_warnings: Vec::new() });
+        let warnings = mate_warnings(s, &issues_before);
+        return reply(cmd, ParamChanged { body: ParamChangedBody::Deleted { deleted: n.trim().to_string() }, param_warnings: Vec::new(), warnings });
     }
     let mut name = param_name(cmd, p)?.to_string();
     let mut renamed: Option<ParamRename> = None;
@@ -425,7 +427,8 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         name,
         expression: e,
     };
-    reply(cmd, ParamChanged { body: ParamChangedBody::One(Box::new(one)), param_warnings: Vec::new() })
+    let warnings = mate_warnings(s, &issues_before);
+    reply(cmd, ParamChanged { body: ParamChangedBody::One(Box::new(one)), param_warnings: Vec::new(), warnings })
 }
 
 /// A negative value on a sided distance dimension flips the free side to the opposite side of its
@@ -620,7 +623,7 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
 
 /// `parameters.change {changes}`: several existing parameters set at once, so a design is
 /// rebuilt once for all of them instead of once per parameter.
-fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues) -> Result<Value> {
+fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, issues_before: &crate::JointIssues) -> Result<Value> {
     let cmd = "parameters.change";
     let Some(map) = changes.as_object() else { return Err(bad(cmd, "`changes` must be an object of name: expression")) };
     if map.is_empty() {
@@ -651,7 +654,38 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues) -
     let (vals, _) = s.doc.param_values_with(Some(&live_driven));
     let changed = list.iter().map(|(n, _)| (n.clone(), vals.get(n).map(|v| expr::round_reported(expr::reported_value(*v))))).collect();
     let body = ParamChangedBody::Many { changed, recomputed: s.model.last_recomputed, restored: s.model.last_restored, errors: failing(s), switched };
-    reply(cmd, ParamChanged { body, param_warnings: Vec::new() })
+    let warnings = mate_warnings(s, issues_before);
+    reply(cmd, ParamChanged { body, param_warnings: Vec::new(), warnings })
+}
+
+/// A line for each joint that holds no longer after the value edit: one the solve now finds in
+/// conflict that was not in conflict, or not for this reason, before it. The edit is kept (it
+/// is what was asked for); the line names the joint, the occurrences it joins and how far off it
+/// is, in the design's length unit. Nothing for a joint that still holds, or that was already
+/// off by the same amount.
+fn mate_warnings(s: &Session, before: &crate::JointIssues) -> Vec<String> {
+    let name_of = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map_or_else(|| id.to_string(), |o| o.name.clone());
+    let mut out = Vec::new();
+    for (id, why) in &s.joint_issues().conflicts {
+        if before.conflicts.get(id) == Some(why) {
+            continue;
+        }
+        let Some(joint) = s.doc.assembly.joints.iter().find(|j| j.id == *id) else { continue };
+        let between = format!("{} and {}", name_of(joint.a.occurrence), name_of(joint.b.occurrence));
+        out.push(format!(
+            "Mate {} (between {between}) no longer holds: {}. The change was kept; joint.list shows the conflict",
+            joint.name,
+            gap_in_design_unit(why, &s.doc.units)
+        ));
+    }
+    out
+}
+
+/// A conflict's "off by 6.0000 mm and 0.000° from ..." with its length in the design's unit.
+fn gap_in_design_unit(why: &str, units: &str) -> String {
+    let Some((mm, rest)) = why.strip_prefix("off by ").and_then(|r| r.split_once(" mm")) else { return why.to_string() };
+    let Ok(mm) = mm.trim().parse::<f64>() else { return why.to_string() };
+    format!("off by {}{rest}", solidcraft_doc::display_units::format_length(mm, units, 4))
 }
 
 /// The configuration rules that switch a feature's suppression and read a parameter this edit
@@ -1006,9 +1040,11 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(cmd, "give `text` or `path`")),
     };
     let solved = s.solved_sketches();
+    let issues_before = s.joint_issues().clone();
     let names = s.doc_mut().import_params(&text)?;
     s.settle_value_edit(&solved)?;
-    reply(cmd, ParamImportResult { imported: names, errors: failing(s), param_warnings: Vec::new() })
+    let warnings = mate_warnings(s, &issues_before);
+    reply(cmd, ParamImportResult { imported: names, errors: failing(s), param_warnings: Vec::new(), warnings })
 }
 
 fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
