@@ -347,8 +347,9 @@ pub struct MotionPlot {
     pub stop: StudyStop,
     /// Where two parts in a contact set touched and stopped it, or `null`.
     pub stopped_by_contact: Option<Map<String, Value>>,
-    /// The keyed joints that can move nothing, such as a chain joined to nothing grounded: their
-    /// series stand still, as `motion.play` says.
+    /// The keyed joints classified as unable to move parts at the first sample, such as a chain
+    /// joined to nothing grounded, as `motion.play` says. Their series still hold the values the
+    /// study asks for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unmoved: Vec<UnmovedJoint>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
