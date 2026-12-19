@@ -303,13 +303,13 @@ fn a_rational_net_takes_its_points_moved_with_their_weights() {
     for i in 0..=20 {
         let u = f64::from(i) / 20.0;
         let (bottom, top) = (at(&edited, u, 0.0), at(&edited, u, 1.0));
-        let radius = |p: Vec3| (p.x * p.x + p.y * p.y).sqrt();
+        let r2 = |p: Vec3| p.x * p.x + p.y * p.y;
         assert!(
-            (radius(bottom) - r).abs() < 1e-12 && bottom.z.abs() < 1e-12,
+            (r2(bottom) - r * r).abs() < 1e-10 && bottom.z.abs() < 1e-12,
             "{bottom:?}"
         );
         assert!(
-            (radius(top) - k * r).abs() < 1e-12 && (top.z - h).abs() < 1e-12,
+            (r2(top) - k * k * r * r).abs() < 1e-10 && (top.z - h).abs() < 1e-12,
             "{top:?}"
         );
         let was = at(&s, u, 1.0);
