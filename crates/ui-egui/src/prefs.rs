@@ -2540,15 +2540,18 @@ pub fn desktop_prefers_dark(appearance: Option<u32>, gnome: Option<&str>, gtk_th
     (appearance.is_some() || gnome.is_some() || theme.is_some()).then_some(false)
 }
 
-/// The display quality this window's views are drawn at this frame: what its last [`apply`] set
-/// (the process-wide level before the first).
+/// The display quality this window's views are drawn at this frame: what its last [`apply`] set,
+/// or this window's own preference before the first [`apply`] (never the process-wide level, which
+/// another window in the process may have set).
 pub(crate) fn drawn_quality(app: &SolveApp) -> solidcraft_engine::doc::display_quality::DisplayQuality {
     // Reuse the ready reference buffers during the progressive preview. A
     // separate quality plan would tessellate each part again on the UI thread.
     if crate::file_load::browser_preview(app) {
         return solidcraft_engine::doc::display_quality::DisplayQuality::Normal;
     }
-    app.prefs_window.drawn_quality.unwrap_or_else(solidcraft_engine::doc::display_quality::current)
+    app.prefs_window
+        .drawn_quality
+        .unwrap_or_else(|| solidcraft_engine::doc::display_quality::DisplayQuality::parse(&app.preferences.display_quality).unwrap_or_default())
 }
 
 /// Settings that follow the preferences every frame: the theme when it follows the system, and
@@ -13690,6 +13693,59 @@ mod tests {
         assert_eq!(h.app.preferences.history_sketches, HistorySketches::InOrder);
         h.call("ui.prefs", json!({"button": "cancel"}));
         assert_eq!(h.app.preferences.history_sketches, HistorySketches::UnderFeature);
+    }
+
+    /// Only a vertical History lists sketches under their features. Picking Under their feature
+    /// while the History is only at the bottom also shows the History in the Browser, so the
+    /// choice has a visible result; Cancel takes both back. A History already at the left stays.
+    #[test]
+    fn under_their_feature_with_the_history_at_the_bottom_shows_the_history_in_the_browser() {
+        let mut h = crate::scenario::Harness::new();
+        assert!(!crate::panel_runtime::history_at_side(&h.app) && !h.app.preferences.history_in_browser, "the History starts at the bottom");
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        let row = h.app.tr_by_id("prefs.history_sketches").to_string();
+        let under = h.app.tr_by_id("prefs.history_sketches_under_feature").to_string();
+        let handle = format!("dialog:{row}:{under}");
+        super::reveal_preference(&mut h, &handle);
+        let at = crate::scenario::handle_at(&handle).unwrap();
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        assert_eq!(h.app.preferences.history_sketches, HistorySketches::UnderFeature);
+        assert!(h.app.preferences.history_in_browser, "the History moves into the Browser, where sketches nest");
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert_eq!(h.app.preferences.history_sketches, HistorySketches::InOrder);
+        assert!(!h.app.preferences.history_in_browser, "Cancel takes both choices back");
+
+        let reply = h.call("ui.prefs", json!({"history_sketches": "under_feature"}));
+        assert_eq!(reply["result"]["history_sketches"], "under_feature");
+        assert!(!h.app.preferences.history_in_browser, "a programmatic call sets only the setting it names");
+        h.call("ui.prefs", json!({"history_sketches": "in_order"}));
+
+        h.app.run("view.browser", json!({"visible": false})).unwrap();
+        h.frames(2);
+        assert!(!crate::browser::panel_open(&h.app));
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        super::reveal_preference(&mut h, &handle);
+        let at = crate::scenario::handle_at(&handle).unwrap();
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        assert!(h.app.preferences.history_in_browser);
+        assert!(crate::browser::panel_open(&h.app), "a closed Browser opens, so the History stays in view");
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert!(!h.app.preferences.history_in_browser);
+        assert!(!crate::browser::panel_open(&h.app), "Cancel closes the Browser again");
+        h.app.run("view.browser", json!({"visible": true})).unwrap();
+        h.frames(2);
+
+        h.app.run("view.history_layout", json!({"dock": "left"})).unwrap();
+        h.frames(2);
+        assert!(crate::panel_runtime::history_at_side(&h.app));
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        super::reveal_preference(&mut h, &handle);
+        let at = crate::scenario::handle_at(&handle).unwrap();
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        assert_eq!(h.app.preferences.history_sketches, HistorySketches::UnderFeature);
+        assert!(!h.app.preferences.history_in_browser, "a History at the left already nests sketches");
+        assert!(crate::panel_runtime::history_at_side(&h.app));
+        h.call("ui.prefs", json!({"button": "cancel"}));
     }
 
     #[test]
