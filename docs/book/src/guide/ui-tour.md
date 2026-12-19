@@ -151,6 +151,13 @@ view.
   fits. A left or right click pressed while the middle button is held is part of the gesture: it
   selects nothing and opens no menu, whichever button is let go first.
 
+  **FreeCAD Gesture (Left orbit, Right pan)** turns the view with a left drag and pans with a
+  right drag; holding both buttons and moving sideways tilts it. The wheel and two-finger
+  scroll zoom. A middle click puts the point under the pointer at the centre of rotation.
+  A left click still selects.
+  While editing a sketch or using a tool,
+  hold Alt while left dragging to orbit; an ordinary left drag remains available for editing.
+
   **Mouse gestures** (Preferences › Navigation, off by default) work with **SolidWorks (Middle orbit, Shift zoom)**
   only (the wheel orbits, Ctrl + wheel pans) and take over the right button, which then no longer
   orbits: hold it and move the pointer 4 pt to open a ring of tools (280 pt inside, 350 pt outside), even
