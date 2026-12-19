@@ -2281,6 +2281,13 @@ impl ModelRender {
         if let Some(Err(e)) = self.q.path.as_deref().map(vfs::check) {
             return err(e);
         }
+        // Bodies this picture hides, isolates or fades: drawn from a copy, the design and its
+        // undo history stay as they are.
+        let shown = match solidcraft_engine::view::picture_shown(session, &self.q.shown()) {
+            Ok(shown) => shown,
+            Err(e) => return err(e.to_string()),
+        };
+        let session = shown.as_ref().unwrap_or(session);
         let scene = match self.look.scene(session, &self.cam) {
             Ok(scene) => scene,
             Err(e) => return err(e),
@@ -2374,19 +2381,9 @@ fn render_beside(session: &mut solidcraft_engine::Session, req: &ControlRequest)
     (!session.model.checking_features() && !thickness).then_some((q, scope))
 }
 
-/// A copy of `session` to draw a picture of the view from: [`solidcraft_engine::Session::scratch`],
-/// with what the view shows that a copy leaves out (the poses and the joint drag a preview shows,
-/// the surface analysis and its curves, Surface Types, the components' colours).
+/// A copy of `session` to draw a picture of the view from ([`solidcraft_engine::Session::drawn_copy`]).
 fn drawn_copy(session: &solidcraft_engine::Session) -> solidcraft_engine::Session {
-    let mut copy = session.scratch();
-    copy.pending_poses.clone_from(&session.pending_poses);
-    copy.drag_preview.clone_from(&session.drag_preview);
-    copy.play_preview.clone_from(&session.play_preview);
-    copy.analysis = session.analysis;
-    copy.isocurves.clone_from(&session.isocurves);
-    copy.surface_types = session.surface_types;
-    copy.colored_components = session.colored_components;
-    copy
+    session.drawn_copy()
 }
 
 fn render_model(session: &solidcraft_engine::Session, cam: &Camera, mut scene: solidcraft_viewport::Scene, q: params::Render) -> Outcome {
