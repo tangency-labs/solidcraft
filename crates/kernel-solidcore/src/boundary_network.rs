@@ -772,7 +772,7 @@ fn face_of(s: &NurbsSurface, corners: &[Vec3], inputs: &[(Option<[Vec3; 2]>, f64
         Some([low, high]) => ([None, Some(3), None, Some(1)], [low, false, high, false]),
         None => ([None; 4], sides.each_ref().map(|(_, _, [a, z], ..)| c[*a].dist(c[*z]) <= size * 1e-9)),
     };
-    let ring = |k: usize| tube.is_some() && k % 2 == 0;
+    let ring = |k: usize| tube.is_some() && matches!(k, 0 | 2);
     // Two sides left at least: a lens (the two opposite sides, or two beside each other, shrunk).
     if collapsed.iter().filter(|x| !**x).count() < 2 {
         return Err(KernelError::Invalid("not supported yet: a boundary surface with fewer than two sides left".into()));
