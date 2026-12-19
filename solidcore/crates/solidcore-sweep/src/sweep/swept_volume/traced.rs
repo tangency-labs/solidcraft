@@ -771,9 +771,11 @@ pub fn traced(
     Ok(out)
 }
 
-/// The tolerance a traced characteristic is fitted to: a ten-millionth of the body's size (the
-/// widest distance between its points, or its surfaces' largest radius), and at least the
-/// kernel's own rounding there.
+/// The tolerance a traced characteristic is fitted to: a millionth of the body's size (the
+/// widest distance between its points, or its surfaces' largest radius). The swept volume
+/// barely feels it: moving the split along the surface by `δ` moves the outline the faces' sides
+/// leave by `δ²` times the surface's curvature, so a coarser fit only saves knots, and with them
+/// spans on every wall swept from the outline.
 #[must_use]
 pub fn tolerance(reach: Reach<'_>) -> f64 {
     let mut size = reach.bulge;
@@ -782,7 +784,7 @@ pub fn tolerance(reach: Reach<'_>) -> f64 {
             size = size.max(norm(sub(*p, *q)));
         }
     }
-    1e-7 * size.max(1.0)
+    1e-6 * size.max(1.0)
 }
 
 #[cfg(test)]
