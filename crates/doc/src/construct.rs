@@ -517,14 +517,11 @@ pub(crate) fn pattern_reference_edge(st: &ModelState, at: Vec3, name: Option<&st
 /// edge picked with a name is the edge the name finds, or the reference fails, asking for it to
 /// be picked again.
 fn edge_pick<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>) -> Result<(&'a ModelBody, usize, Vec<Vec3>)> {
-    let mut at = at;
     if let Some(n) = name {
-        // Bodies one feature made share edge names (a frame's members): the named edge nearest the pick.
-        let pick = at;
-        at = bodies(st)
-            .filter_map(|b| crate::naming::find_edge(b, n, pick).ok())
-            .min_by(|p, q| p.dist(pick).total_cmp(&q.dist(pick)))
-            .ok_or_else(|| DocError::reselect(n.as_str()))?;
+        let (body, hit) = named_edge(st, at, n).ok_or_else(|| DocError::reselect(n))?;
+        let tol = (body.body.size() * 1e-3).max(1e-3);
+        let points = body.body.edge_polylines(tol)?.get(hit.edge).cloned().ok_or_else(|| DocError::reselect(n))?;
+        return Ok((body, hit.edge, points));
     }
     let mut best: Option<(f64, &ModelBody, usize, Vec<Vec3>)> = None;
     for b in bodies(st) {
@@ -550,15 +547,27 @@ pub fn saved_edge(st: &ModelState, at: Vec3, name: &Option<String>) -> Option<(S
     edge_pick(st, at, name).ok().map(|(b, i, _)| (b.name.clone(), i))
 }
 
+/// Pick a curve for a centre or axis; these depend on its support, not its endpoints.
+fn supporting_edge<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>) -> Result<(&'a ModelBody, usize)> {
+    let Some(name) = name else { return edge_pick(st, at, name).map(|(body, edge, _)| (body, edge)) };
+    bodies(st)
+        .filter_map(|body| crate::name_lookup::locate_supporting_edge(body, name, at).ok().map(|hit| (body, hit)))
+        .min_by(|(_, a), (_, b)| a.point.dist(at).total_cmp(&b.point.dist(at)))
+        .map(|(body, hit)| (body, hit.edge))
+        .ok_or_else(|| DocError::reselect(name))
+}
+
 fn named_edge<'a>(st: &'a ModelState, at: Vec3, name: &str) -> Option<(&'a ModelBody, crate::name_lookup::EdgeHit)> {
-    let mut named = bodies(st).filter_map(|body| crate::name_lookup::locate_edge(body, name, at).ok().map(|hit| (body, hit)));
-    let first = named.next()?;
+    let mut candidates: Vec<_> = bodies(st).filter_map(|body| crate::name_lookup::locate_edge(body, name, at).ok().map(|hit| (body, hit))).collect();
+    candidates.sort_by(|(_, a), (_, b)| a.point.dist(at).total_cmp(&b.point.dist(at)));
+    let mut named = candidates.into_iter();
+    let nearest = named.next()?;
     // Older references have only a world point to distinguish placements of the same edge.
     let on_edge = |(body, hit): &(&ModelBody, crate::name_lookup::EdgeHit)| {
         let reach = (body.body.size() * 2e-3).max(1e-3);
         kernel::edge_distance(&body.body, hit.edge, at).ok().flatten().is_some_and(|distance| distance <= reach)
     };
-    if on_edge(&first) { Some(first) } else { named.find(on_edge).or(Some(first)) }
+    if on_edge(&nearest) { Some(nearest) } else { named.find(on_edge).or(Some(nearest)) }
 }
 
 /// The body, edge index and current point of an edge found by its persistent name.
@@ -700,7 +709,7 @@ fn sketch_curves(st: &ModelState, sketch: u64, curve: &str) -> Result<Vec<(Curve
             return Ok(vec![(c.curve.clone(), c.interval)]);
         }
         if wire.fit.len() >= 3 {
-            let spline = kernel::PathPiece::Spline { fit: wire.fit.clone(), reversed: false };
+            let spline = kernel::PointPiece::Spline { fit: wire.fit.clone(), reversed: false };
             if let Some(spans) = kernel::piece_spans(&spline)? {
                 return Ok(kernel::datum::record_curves(&spans)?);
             }
@@ -979,7 +988,7 @@ fn line_of_edge(body: &ModelBody, index: usize) -> Result<(Vec3, Vec3)> {
 fn model_line(st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
     match g {
         GeoRef::Edge { at, name } => {
-            let (b, i, _) = edge_pick(st, *at, name)?;
+            let (b, i) = supporting_edge(st, *at, name)?;
             line_of_edge(b, i)
         }
         GeoRef::Face { at, name, body } => {
@@ -1348,7 +1357,7 @@ pub fn object_at_in(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelSt
 fn centre(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
     match g {
         GeoRef::Edge { at, name } => {
-            let (b, i, _) = edge_pick(ctx.st, *at, name)?;
+            let (b, i) = supporting_edge(ctx.st, *at, name)?;
             kernel::datum::edge_circle(&b.body, i).map(|(c, _, _)| c).map_err(|e| worded(Asked::CentreEdge, e))
         }
         GeoRef::SketchCurve { sketch, curve } => {
@@ -1840,7 +1849,15 @@ pub(crate) fn source_bodies(ctx: &Ctx, refs: &[&GeoRef]) -> Vec<String> {
             GeoRef::Face { at, name, body } => {
                 face_of(ctx.st, *at, name, body).map(|(b, ..)| vec![b.definition_name().to_string()]).unwrap_or_default()
             }
-            GeoRef::Edge { at, name } => edge_pick(ctx.st, *at, name).map(|(b, ..)| vec![b.definition_name().to_string()]).unwrap_or_default(),
+            GeoRef::Edge { at, name } => edge_pick(ctx.st, *at, name)
+                .map(|(b, ..)| b)
+                .or_else(|_| {
+                    let (body, edge) = supporting_edge(ctx.st, *at, name)?;
+                    kernel::datum::edge_circle(&body.body, edge)?;
+                    Ok::<_, DocError>(body)
+                })
+                .map(|b| vec![b.definition_name().to_string()])
+                .unwrap_or_default(),
             GeoRef::Vertex { .. } => {
                 point(ctx, g).ok().and_then(|p| vertex_body(ctx.st, p)).map(|b| vec![b.definition_name().to_string()]).unwrap_or_default()
             }
@@ -2274,6 +2291,22 @@ impl PlaneRef {
             pivot: None,
             through_axis: false,
             auto_base: false,
+        }
+    }
+
+    /// A construction plane with Reverse normal (#30164): the plane seen from its other side, in
+    /// the same place, its normal and y axis reversed. What is built on it (a sketch, an offset
+    /// plane) turns over with it.
+    pub fn reversed(self) -> PlaneRef {
+        PlaneRef::Flipped { base: Box::new(self), about_y: false }
+    }
+
+    /// A construction plane's own definition and whether it is reversed ([`PlaneRef::reversed`]):
+    /// `Some(about_y)` for a plane seen from its other side, `None` for one as defined.
+    pub fn unreversed(&self) -> (&PlaneRef, Option<bool>) {
+        match self {
+            PlaneRef::Flipped { base, about_y } => (base, Some(*about_y)),
+            plane => (plane, None),
         }
     }
 

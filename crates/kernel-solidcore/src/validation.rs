@@ -130,6 +130,19 @@ pub(crate) fn step() -> Step {
     })
 }
 
+/// What a step whose result is valid by construction does with SMLib's check of it: a straight
+/// prism over a region proven simple (`cad_geom::simple_region`). Checked at once where every
+/// step is ([`Validation::EachStep`]: the rig and the tests that ask for it keep proving the
+/// construction), and otherwise not checked, nor left for the end of the feature: the body
+/// carries its proof, as a primitive does. Under a recording [`Validation::Off`] it does what
+/// [`Validation::EachFeature`] does, so the recorded build stays that mode's.
+pub(crate) fn step_certified() -> Step {
+    CURRENT.with(|c| match c.borrow().as_deref() {
+        Some(Scope { mode: Validation::EachStep, .. }) => Step::Check,
+        _ => Step::Skip,
+    })
+}
+
 /// Whether the evaluation skips SMLib's checks ([`Validation::Off`]), for a step that checks its
 /// result at once under the other modes. Unlike [`step`], it never leaves a check for the end
 /// of the feature.
@@ -254,10 +267,36 @@ fn check_imported(what: &str, body: &Body) -> Result<DecodedCheck> {
     if let Some(held) = held_check(body) {
         return held;
     }
+    // known already: no copy to check
+    if let Some(known) = known_now(body) {
+        return Ok(DecodedCheck::of(known));
+    }
     match body.smlib().and_then(|b| b.try_clone().map_err(|e| crate::smlib_error("SMLib copy", e))) {
-        Ok(copy) => copy.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error(format!("{what}: check"), e)),
+        Ok(copy) => known_or_checked(body, || copy.check_owned(CheckLevel::All).map_err(|e| crate::smlib_error(format!("{what}: check"), e))),
         Err(_) => check_decoded(what, body.record()),
     }
+}
+
+/// The check known of `body`'s record ([`Known::check`]), unless the work is stopped: a blend
+/// takes a pass of it for its input (`crate::blend_smlib`).
+pub(crate) fn known_now(body: &Body) -> Option<solidcraft_smlib::CheckReport> {
+    if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) {
+        return None;
+    }
+    known_check(body)
+}
+
+/// SMLib's whole check of `body`'s record as `check` makes it, made once ([`Known::check`]):
+/// what [`failing_check`] or an earlier check of the body (or of a clone) found is taken unless
+/// the work is stopped (a stopped check says so, as it always has), and a check made here is
+/// kept for every later one. The checks it stands for are the same check of the same record.
+fn known_or_checked(body: &Body, check: impl FnOnce() -> Result<solidcraft_smlib::CheckReport>) -> Result<DecodedCheck> {
+    if let Some(known) = known_now(body) {
+        return Ok(DecodedCheck::of(known));
+    }
+    let check = check()?;
+    know(body, |k| k.check = Some(check.clone()));
+    Ok(DecodedCheck::of(check))
 }
 
 /// The check of a body another kernel holds, by that kernel
@@ -646,7 +685,7 @@ pub fn check_kept(body: &Body) -> Result<()> {
         None => verdict(
             "SMLib",
             Some(body),
-            body.smlib()?.check(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error("SMLib: check", e)),
+            known_or_checked(body, || body.smlib()?.check(CheckLevel::All).map_err(|e| crate::smlib_error("SMLib: check", e))),
             &[],
             None,
         ),
@@ -690,103 +729,24 @@ fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operand
     }
 }
 
-/// What SMLib's check of a body found ([`failing_check`], [`failing_check_local`]): it passed,
-/// it failed, or it did not run on the body at all. A check that did not run says nothing for
-/// or against the body: a step that keeps a result only once its check passes takes
-/// [`Checked::NotChecked`] as not verified ([`Checked::gate`]), and what reports the check says
-/// "not checked" (or "not applicable"), never "valid".
-#[derive(Clone, Debug, PartialEq)]
-pub enum Checked {
-    /// The check ran and passed.
-    Passed,
-    /// The check ran and failed: what it found.
-    Failed(CheckFailure),
-    /// The check did not run on the body: why.
-    NotChecked(NotChecked),
+/// What SMLib's check of a body found: kernel-api's [`Checked`], so the stub build names it too.
+pub use solidcraft_kernel_api::{Checked, NotChecked};
+
+/// The check of `body` that does not run: a mesh body, or one SMLib refuses outright.
+fn not_run(body: &Body) -> Option<Checked> {
+    if body.is_mesh() {
+        return Some(Checked::NotChecked(NotChecked::Mesh));
+    }
+    #[cfg(test)]
+    if FORCED_REFUSAL.get() {
+        return Some(Checked::NotChecked(NotChecked::Refused("refused for a test".into())));
+    }
+    body.smlib_refusal().map(|r| Checked::NotChecked(NotChecked::Refused(r.why.clone())))
 }
 
-/// Why SMLib's check did not run on a body ([`Checked::NotChecked`]).
-#[derive(Clone, Debug, PartialEq)]
-pub enum NotChecked {
-    /// A mesh body: SMLib's check is of a B-rep, and does not apply.
-    Mesh,
-    /// SMLib refuses the body outright ([`Body::smlib_refusal`]): why, as it words it. The body
-    /// may still be a valid solidcore body that SMLib cannot take.
-    Refused(String),
-}
-
-impl std::fmt::Display for NotChecked {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            NotChecked::Mesh => write!(f, "not applicable: a mesh body has no B-rep for SMLib's check"),
-            NotChecked::Refused(why) => write!(f, "not checked: SMLib refuses the body ({why})"),
-        }
-    }
-}
-
-impl std::fmt::Display for Checked {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Checked::Passed => write!(f, "SMLib's check passes it"),
-            Checked::Failed(failure) => write!(f, "SMLib's check fails it: {failure}"),
-            Checked::NotChecked(why) => write!(f, "{why}"),
-        }
-    }
-}
-
-impl Checked {
-    /// The check's failure, when it ran and failed.
-    pub fn failure(&self) -> Option<&CheckFailure> {
-        match self {
-            Checked::Failed(failure) => Some(failure),
-            Checked::Passed | Checked::NotChecked(_) => None,
-        }
-    }
-
-    /// [`Checked::failure`], taken.
-    pub fn into_failure(self) -> Option<CheckFailure> {
-        match self {
-            Checked::Failed(failure) => Some(failure),
-            Checked::Passed | Checked::NotChecked(_) => None,
-        }
-    }
-
-    /// Whether the check ran and passed. A check that did not run did not pass.
-    pub fn passed(&self) -> bool {
-        matches!(self, Checked::Passed)
-    }
-
-    /// The check as a step that keeps a result only once it passes reads it: `None` when it
-    /// passed, the failure when it failed, and the error why when it did not run on a B-rep
-    /// (SMLib refuses the body), so the step does not take an unchecked result as verified. A
-    /// mesh body reads as it always has, `None`: SMLib's check does not apply to it.
-    ///
-    /// # Errors
-    /// SMLib refuses the body, so its check did not run.
-    pub fn gate(self) -> Result<Option<CheckFailure>> {
-        match self {
-            Checked::Passed | Checked::NotChecked(NotChecked::Mesh) => Ok(None),
-            Checked::Failed(failure) => Ok(Some(failure)),
-            Checked::NotChecked(why @ NotChecked::Refused(_)) => Err(KernelError::Failed(format!("SMLib's check did not run: {why}"))),
-        }
-    }
-
-    /// The check of `body` that does not run: a mesh body, or one SMLib refuses outright.
-    fn not_run(body: &Body) -> Option<Checked> {
-        if body.is_mesh() {
-            return Some(Checked::NotChecked(NotChecked::Mesh));
-        }
-        #[cfg(test)]
-        if FORCED_REFUSAL.get() {
-            return Some(Checked::NotChecked(NotChecked::Refused("refused for a test".into())));
-        }
-        body.smlib_refusal().map(|r| Checked::NotChecked(NotChecked::Refused(r.why.clone())))
-    }
-
-    /// The check whose failure, if any, is `failure`: it ran.
-    fn ran(failure: Option<CheckFailure>) -> Checked {
-        failure.map_or(Checked::Passed, Checked::Failed)
-    }
+/// The check whose failure, if any, is `failure`: it ran.
+fn ran(failure: Option<CheckFailure>) -> Checked {
+    failure.map_or(Checked::Passed, Checked::Failed)
 }
 
 #[cfg(test)]
@@ -819,20 +779,20 @@ pub(crate) fn with_check_refused<T>(f: impl FnOnce() -> T) -> T {
 /// thread's work stops it ([`solidcraft_smlib::Brep::check_owned`]), as it stops a feature's
 /// detached check ([`KeptCheck`]): an import stopped part way stops in the check too.
 pub fn failing_check(body: &Body) -> Result<Checked> {
-    if let Some(not_run) = Checked::not_run(body) {
+    if let Some(not_run) = not_run(body) {
         return Ok(not_run);
     }
     // Known already, unless the work is stopped: a stopped check says so, as it always has.
     if !solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
         && let Some(known) = known_check(body)
     {
-        return Ok(Checked::ran(check_failure_of(&known)));
+        return Ok(ran(check_failure_of(&known)));
     }
     let copy = body.smlib()?.try_clone().map_err(|e| crate::smlib_error("SMLib copy", e))?;
     let check = copy.check_owned(solidcraft_smlib::CheckLevel::All).map_err(|e| crate::smlib_error("SMLib's check", e))?;
     let failure = check_failure_of(&check);
     know(body, |k| k.check = Some(check));
-    Ok(Checked::ran(failure))
+    Ok(ran(failure))
 }
 
 /// What is known of a body's record, made once and shared by the body's clones
@@ -956,7 +916,7 @@ pub(crate) fn know(body: &Body, f: impl FnOnce(&mut Known)) {
 /// cannot run on a body SMLib takes is the error why. Where SMLib numbers the body unlike its
 /// record, it is the whole check.
 pub(crate) fn failing_check_local(body: &Body, faces: &[usize], edges: &[usize]) -> Result<Checked> {
-    if let Some(not_run) = Checked::not_run(body) {
+    if let Some(not_run) = not_run(body) {
         return Ok(not_run);
     }
     let (brep, order) = crate::native::smlib_operand_ordered(body)?;
@@ -972,7 +932,7 @@ pub(crate) fn failing_check_local(body: &Body, faces: &[usize], edges: &[usize])
     });
     let Some((faces, edges)) = numbered else { return failing_check(body) };
     let check = brep.check_local(&faces, &edges, CheckLevel::All).map_err(|e| crate::smlib_error("SMLib's check", e))?;
-    Ok(Checked::ran(check_failure_of(&check)))
+    Ok(ran(check_failure_of(&check)))
 }
 
 /// What SMLib's check failed in a body, shown in a line: the interface's.
@@ -1080,6 +1040,131 @@ impl Kept {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A straight extrusion of a region proven simple (lines and whole circles, holes inside)
+    /// is valid by construction: an evaluation checking each feature leaves no check for its
+    /// end, and SMLib's full check passes on every such solid all the same, over polygons of 3
+    /// to 64 sides, concave ones, ones with collinear runs, discs, and circular and square
+    /// holes, small and large. Where every step is checked the extrusion is still checked. A
+    /// region with a partial arc is not proven: its solid is checked at the feature's end.
+    #[test]
+    fn a_prism_over_a_proven_simple_region_is_valid_by_construction() {
+        use cad_geom::det::DetMath;
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        let gon = |n: u32, r: f64, c: Vec2, turn: f64| {
+            let pts: Vec<Vec2> = (0..n)
+                .map(|i| {
+                    let t = turn + f64::from(i) * std::f64::consts::TAU / f64::from(n);
+                    Vec2::new(c.x + r * t.det_cos(), c.y + r * t.det_sin())
+                })
+                .collect();
+            Loop2::polygon(&pts)
+        };
+        let square = |x: f64, y: f64, s: f64| Loop2::polygon(&[Vec2::new(x, y), Vec2::new(x + s, y), Vec2::new(x + s, y + s), Vec2::new(x, y + s)]);
+        let rev = |l: Loop2| Loop2 {
+            segs: l
+                .segs
+                .iter()
+                .rev()
+                .map(|s| match *s {
+                    Seg2::Line { a, b } => Seg2::Line { a: b, b: a },
+                    Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center, radius, start: start + sweep, sweep: -sweep },
+                    other => other,
+                })
+                .collect(),
+        };
+        let mut regions = Vec::new();
+        for &scale in &[0.5, 20.0, 400.0] {
+            let c = Vec2::new(scale * 0.3, -scale * 0.7);
+            for n in [3, 4, 5, 8, 13, 32, 48, 64] {
+                regions.push(Region2 { outer: gon(n, scale, c, 0.1), holes: vec![] });
+            }
+            regions.push(Region2 { outer: gon(48, scale, c, 0.0), holes: vec![rev(Loop2::circle(c, scale / 3.0))] });
+            regions.push(Region2 { outer: Loop2::circle(c, scale), holes: vec![rev(square(c.x - scale / 4.0, c.y - scale / 4.0, scale / 2.0))] });
+            regions.push(Region2 { outer: Loop2::circle(c, scale), holes: vec![] });
+            // a five-pointed star: concave
+            let star: Vec<Vec2> = (0..10)
+                .map(|i| {
+                    let r = if i % 2 == 0 { scale } else { scale * 0.4 };
+                    let t = f64::from(i) * std::f64::consts::TAU / 10.0;
+                    Vec2::new(c.x + r * t.det_cos(), c.y + r * t.det_sin())
+                })
+                .collect();
+            regions.push(Region2 { outer: Loop2::polygon(&star), holes: vec![] });
+            // a plate with two square holes and a round one, its bottom side drawn in three pieces
+            let s = scale;
+            let plate = Loop2::polygon(&[
+                Vec2::new(0.0, 0.0),
+                Vec2::new(s, 0.0),
+                Vec2::new(2.0 * s, 0.0),
+                Vec2::new(3.0 * s, 0.0),
+                Vec2::new(3.0 * s, s),
+                Vec2::new(0.0, s),
+            ]);
+            let holes = vec![
+                rev(square(0.2 * s, 0.2 * s, 0.4 * s)),
+                rev(square(1.2 * s, 0.2 * s, 0.4 * s)),
+                rev(Loop2::circle(Vec2::new(2.5 * s, 0.5 * s), 0.3 * s)),
+            ];
+            regions.push(Region2 { outer: plate, holes });
+        }
+        for (i, r) in regions.iter().enumerate() {
+            assert!(cad_geom::simple_region::prism_proven(r, 3.0), "region {i} is proven");
+            let (bodies, deferred) = validating(Validation::EachFeature, || crate::extrude(&Plane::XY, std::slice::from_ref(r), 0.0, 3.0));
+            let bodies = bodies.unwrap_or_else(|e| panic!("region {i}: {e}"));
+            assert!(!deferred, "region {i}: no check left for the feature's end");
+            for b in &bodies {
+                assert!(b.holds_kernel_form(), "region {i}: the SMLib form is made, as the skipped check made it");
+                assert_eq!(failing_check(b).unwrap(), Checked::Passed, "region {i}");
+            }
+            let (checked, _) = validating(Validation::EachStep, || crate::extrude(&Plane::XY, std::slice::from_ref(r), 0.0, 3.0));
+            assert!(checked.is_ok(), "region {i}: checked where every step is");
+        }
+        // a slot with a rounded end: a partial arc, so not proven, and its solid is checked
+        let slot = Loop2 {
+            segs: vec![
+                Seg2::Line { a: Vec2::new(0.0, -1.0), b: Vec2::new(5.0, -1.0) },
+                Seg2::Arc { center: Vec2::new(5.0, 0.0), radius: 1.0, start: -std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::PI },
+                Seg2::Line { a: Vec2::new(5.0, 1.0), b: Vec2::new(0.0, 1.0) },
+                Seg2::Line { a: Vec2::new(0.0, 1.0), b: Vec2::new(0.0, -1.0) },
+            ],
+        };
+        let r = Region2 { outer: slot, holes: vec![] };
+        assert!(!cad_geom::simple_region::prism_proven(&r, 3.0));
+        let (bodies, deferred) = validating(Validation::EachFeature, || crate::extrude(&Plane::XY, std::slice::from_ref(&r), 0.0, 3.0));
+        assert!(bodies.is_ok() && deferred, "the slot's solid is left for the feature's check");
+    }
+
+    /// The check at a feature's end is the record's check ([`Known::check`]): kept for the body
+    /// and its clones, so [`failing_check`] and a later end-of-feature check of the same record
+    /// take it instead of checking again; a verdict known first is what the end-of-feature check
+    /// gives.
+    #[test]
+    fn the_end_of_feature_check_is_known_to_later_checks() {
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        let square = Loop2 {
+            segs: vec![
+                Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(4.0, 0.0) },
+                Seg2::Line { a: Vec2::new(4.0, 0.0), b: Vec2::new(4.0, 4.0) },
+                Seg2::Line { a: Vec2::new(4.0, 4.0), b: Vec2::new(0.0, 4.0) },
+                Seg2::Line { a: Vec2::new(0.0, 4.0), b: Vec2::new(0.0, 0.0) },
+            ],
+        };
+        let region = Region2 { outer: square, holes: vec![] };
+        let body = crate::extrude(&Plane::XY, std::slice::from_ref(&region), 0.0, 2.0).unwrap().remove(0);
+        assert!(known_check(&body).is_none());
+        let clone = body.clone();
+        check_kept(&clone).unwrap();
+        let known = known_check(&body).expect("the check is known to the body its clone was checked as");
+        assert!(known.is_valid());
+        assert_eq!(failing_check(&body).unwrap(), Checked::Passed);
+        // a verdict known first is the end-of-feature check's
+        let other = crate::extrude(&Plane::XY, std::slice::from_ref(&region), 0.0, 3.0).unwrap().remove(0);
+        know(&other, |k| {
+            k.check = Some(solidcraft_smlib::CheckReport { failures: 1, text: "SmFace::Test #34 Face has partially Coincident Edges: known".into() })
+        });
+        assert!(matches!(check_imported("SMLib", &other), Ok(DecodedCheck::Refused(t)) if t.contains("known")));
+    }
 
     /// A check that fails only warning tests of a curve keeps the body; a face test failed
     /// beside them, or alone, does not (#31225).
