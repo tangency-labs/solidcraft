@@ -4613,7 +4613,9 @@ mod tests {
     fn a_part_placed_at_a_point_points_its_head_along_direction() {
         let help = super::COMMANDS.iter().find(|c| c.id == "parts.insert").map(|c| c.params).unwrap_or_default();
         assert!(help.contains("seating plane") && help.contains("from the shank's tip toward the head"), "{help}");
-        for (direction, head_up) in [([0, 0, 1], true), ([0, 0, -1], false)] {
+        // A direction a hair off -Z builds too: its frame is orthonormal to rounding, not
+        // refused as a non-rigid pose.
+        for (direction, head_up) in [([0.0_f64, 0.0, 1.0], true), ([0.0, 0.0, -1.0], false), ([2e-6, 0.0, -1.0], false)] {
             let mut s = Session::default();
             run(
                 &mut s,
@@ -4621,9 +4623,12 @@ mod tests {
                 json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "point": [5, 5, 10], "direction": direction}),
             );
             let (lo, hi) = bbox(&s, "SHCS M6x20");
-            // The 6 mm head on one side of z = 10, the 20 mm shank on the other.
+            // The 6 mm head on one side of z = 10, the 20 mm shank on the other. Tilted by t rad, a
+            // round end of radius r (the head's is 5 mm, the widest) reaches r * t further along z.
             let (head, shank) = if head_up { (hi.z - 10.0, 10.0 - lo.z) } else { (10.0 - lo.z, hi.z - 10.0) };
-            assert!((head - 6.0).abs() < 1e-6 && (shank - 20.0).abs() < 1e-6, "{direction:?}: {lo:?} {hi:?}");
+            let tilt = (direction[0] * direction[0] + direction[1] * direction[1]).sqrt() / direction[2].abs();
+            let tol = 1e-6 + 5.0 * tilt;
+            assert!((head - 6.0).abs() < tol && (shank - 20.0).abs() < tol, "{direction:?}: {lo:?} {hi:?}");
         }
     }
 

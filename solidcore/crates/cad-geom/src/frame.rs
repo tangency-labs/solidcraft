@@ -132,7 +132,13 @@ pub fn z_frame(z: [f64; 3], x: Option<[f64; 3]>) -> Result<[[f64; 3]; 3], ZFrame
         return Ok([x, cross(z, x), z]);
     }
     let [a, b, c] = z;
-    let k = 1.0 + c;
+    // 1 + c, written as (a² + b²) / (1 - c) on the lower half (equal for a unit z), so a z just
+    // off -Z does not lose k to cancellation and the frame stays orthonormal to rounding.
+    let k = if c < 0.0 {
+        (a * a + b * b) / (1.0 - c)
+    } else {
+        1.0 + c
+    };
     if k <= 1e-12 {
         return Ok([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]]);
     }
@@ -174,6 +180,17 @@ mod tests {
             (0..3).all(|i| (turned[i] - k[i]).abs() < 1e-12),
             "{turned:?}"
         );
+        // Just off -Z (2e-6 rad on x, 3e-6 rad on y), where 1 + c would cancel: still proper,
+        // and its z is the z given.
+        for z in [[2e-6, 0.0, -1.0], [0.0, 3e-6, -1.0]] {
+            let near = z_frame(z, None).unwrap();
+            assert!(proper_axes(near, 1e-12), "{z:?}: {near:?}");
+            let (_, unit_z) = length_and_unit(z).unwrap();
+            assert!(
+                (0..3).all(|i| (near[2][i] - unit_z[i]).abs() < 1e-15),
+                "{z:?}: {near:?}"
+            );
+        }
         // A given x: its part across z.
         let given = z_frame([0.0, 0.0, 1.0], Some([1.0, 1.0, 5.0])).unwrap();
         assert!(proper_axes(given, 1e-12));
