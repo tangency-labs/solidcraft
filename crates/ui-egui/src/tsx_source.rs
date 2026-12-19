@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod parts;
+pub(crate) use parts::Parts;
+
 const LIMIT: usize = 64 * 1024 * 1024;
 const HISTORY: usize = 16;
 type Create = fn(&Path, &[u8]) -> io::Result<()>;
@@ -15,6 +18,7 @@ type Create = fn(&Path, &[u8]) -> io::Result<()>;
 pub struct Revision {
     pub path: PathBuf,
     pub text: String,
+    pub(crate) parts: Parts,
     build: Option<(PathBuf, [u8; 32])>,
 }
 
@@ -52,7 +56,8 @@ fn fingerprint(path: &Path) -> io::Result<[u8; 32]> {
 
 impl Revision {
     pub fn open(path: PathBuf) -> io::Result<Self> {
-        Ok(Self { text: read(&path)?, path, build: None })
+        let text = read(&path)?;
+        Ok(Self { parts: Parts::index(&text), text, path, build: None })
     }
 
     fn check(&self) -> io::Result<()> {
@@ -69,7 +74,7 @@ impl Revision {
         }
         self.check()?;
         create(&path, text.as_bytes())?;
-        let saved = Self { text, path, build: None };
+        let saved = Self { parts: Parts::index(&text), text, path, build: None };
         saved.check()?;
         Ok(saved)
     }

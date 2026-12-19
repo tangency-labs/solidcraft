@@ -7,7 +7,10 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{Arc, Weak};
 
+pub(super) mod completion;
 mod geometry;
+mod picking;
+mod suggestions;
 mod validation;
 
 pub(crate) fn can_enable(app: &SolveApp) -> bool {
@@ -210,11 +213,7 @@ impl Editor {
         if self.dirty() || self.conflict.is_some() {
             return None;
         }
-        let [item] = app.session.selection.as_slice() else { return None };
-        let feature = match item {
-            solidcraft_engine::Sel::Feature { id } => *id,
-            _ => timeline::picked_feature(app)?,
-        };
+        let feature = picking::picked(app)?;
         if let Some(span) = self.features.get(&feature) {
             return Some((&app.session.doc.feature(feature)?.name, span.clone()));
         }
@@ -422,6 +421,7 @@ impl Editor {
 
 #[derive(Default)]
 pub(crate) struct Search {
+    completion: completion::List,
     query: String,
     replacement: String,
     visible: bool,
@@ -503,7 +503,8 @@ impl Search {
         menu.push(ui_kit::Item::sep());
         menu.push(ui_kit::Item::action("find", tr!("tsx.find"), "").key(&ui_kit::chord_label("Ctrl+F")));
         menu.push(ui_kit::Item::action("replace", tr!("Replace"), "").key(&ui_kit::chord_label("Ctrl+H")));
-        let (response, action) = ui_kit::source_field(ui, id, source, &menu);
+        let (response, action, anchor) = ui_kit::source_field(ui, id, source, &menu);
+        changed |= self.completion.show(&response, anchor, source, self.visible || action.is_some());
         crate::panel_runtime::register_content_focus(ui.ctx(), &response);
         match action.as_deref() {
             Some("find") => self.open(false),

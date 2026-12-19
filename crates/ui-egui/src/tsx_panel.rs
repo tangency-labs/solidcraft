@@ -26,25 +26,43 @@ type Reply = io::Result<Revision>;
 /// Build a snapshot in its own new directory. Native History is literal data.
 /// Never send it to an executable or grant it sibling files as implicit assets.
 pub(crate) fn build(file: Revision, reader: Option<&Path>) -> io::Result<Revision> {
+    build_with_assets(file, reader, &[])
+}
+
+pub(crate) fn build_with_assets(file: Revision, reader: Option<&Path>, assets: &[String]) -> io::Result<Revision> {
+    let selected = file
+        .parts
+        .selected(assets)
+        .filter(|map| map.len() == file.parts.count())
+        .ok_or_else(|| io::Error::other("Select each required linked part exactly once"))?;
     if solidcraft_engine::solid_code::is_history(&file.text) {
         let source = file.text.clone();
-        return file.build(create_atomic, |_, output| build_history(&source, output));
+        let parts = file.parts.clone();
+        return file.build(create_atomic, |_, output| build_history(&source, output, &parts, &selected));
     }
     let reader = reader.ok_or_else(|| io::Error::other("Set SOLIDCRAFT_TSX_RUNTIME to the trusted static reader"))?;
     file.build(create_atomic, |input, output| run_reader(reader, input, output))
 }
 
-fn build_history(source: &str, output: &Path) -> io::Result<PathBuf> {
+fn build_history(
+    source: &str,
+    output: &Path,
+    parts: &crate::tsx_source::Parts,
+    assets: &std::collections::BTreeMap<String, String>,
+) -> io::Result<PathBuf> {
     use solidcraft_engine::{Session, solid_code};
     let mut session = Session::default();
-    session.execute("code.apply", &serde_json::json!({"source":source})).map_err(io::Error::other)?;
+    session.execute("code.apply", &serde_json::json!({"source":source, "assets":assets})).map_err(io::Error::other)?;
+    let linked = output.with_file_name("linked.sc");
+    // Let the normal container writer rebase the approved links for this copy.
+    session.path = Some(linked.to_str().ok_or_else(|| io::Error::other("Invalid design path"))?.to_owned());
     let text = solid_code::verified(&session.doc).map_err(io::Error::other)?;
     let bytes = session.design_container(solidcraft_engine::io::DesignCompression::Fast, false, true).map_err(io::Error::other)?;
     let reopened = solidcraft_engine::io::read_design(&bytes).map_err(io::Error::other)?;
     if solid_code::verified(&reopened).map_err(io::Error::other)? != text {
         return Err(io::Error::other("The saved design did not retain the verified History source"));
     }
-    let linked = output.with_file_name("linked.sc");
+    parts.verify(assets)?;
     create_atomic(&linked, &bytes)?;
     Ok(linked)
 }
@@ -62,7 +80,44 @@ impl Panel {
         self.history.current.as_ref().is_some_and(|file| self.draft != file.text)
     }
 
-    fn start(&mut self, change: Change, ctx: &egui::Context) {
+    fn request_build(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
+        let count = self.history.current.as_ref().map_or(0, |file| file.parts.count());
+        if count == 0 {
+            self.start(Change::Build, ctx, Vec::new());
+            return;
+        }
+        self.error = None;
+        let uid = app.session.uid;
+        Self::choose_parts(app, ctx.clone(), self.editor, uid, count, Vec::new());
+    }
+
+    fn choose_parts(app: &mut SolveApp, ctx: egui::Context, editor: u64, uid: u64, remaining: usize, mut selected: Vec<String>) {
+        let label = tr!(app, "tsx.linked_parts", count = &remaining.to_string());
+        app.pick_files(&label, &["sc", "scprt"], move |app, paths| {
+            if paths.is_empty() || app.session.uid != uid {
+                return;
+            }
+            let Some(panel) = app.tsx.as_mut() else { return };
+            if panel.editor != editor || !panel.visible || !panel.files || panel.worker.is_some() || panel.pending_file() {
+                return;
+            }
+            let Some(file) = &panel.history.current else { return };
+            selected.extend(paths);
+            let Some(grants) = file.parts.selected(&selected) else {
+                panel.error = Some(tr!("tsx.invalid_parts").to_owned());
+                return;
+            };
+            let missing = file.parts.count().saturating_sub(grants.len());
+            if missing == 0 {
+                panel.start(Change::Build, &ctx, selected);
+            } else {
+                // A native picker can select only one directory at a time.
+                Self::choose_parts(app, ctx, editor, uid, missing, selected);
+            }
+        });
+    }
+
+    fn start(&mut self, change: Change, ctx: &egui::Context, assets: Vec<String>) {
         let source = match change {
             Change::Back => self.history.past.last(),
             Change::Forward => self.history.future.last(),
@@ -81,7 +136,7 @@ impl Panel {
             let file = source.ok_or_else(|| io::Error::other("Missing revision"))?;
             match change {
                 Change::Save => file.save_as(path, text, create_atomic),
-                Change::Build => build(file, std::env::var_os("SOLIDCRAFT_TSX_RUNTIME").map(PathBuf::from).as_deref()),
+                Change::Build => build_with_assets(file, std::env::var_os("SOLIDCRAFT_TSX_RUNTIME").map(PathBuf::from).as_deref(), &assets),
                 _ => {
                     file.verify()?;
                     Ok(file)
@@ -213,7 +268,11 @@ impl Panel {
             }
         });
         if let Some(change) = action {
-            self.start(change, ui.ctx());
+            if matches!(change, Change::Build) {
+                self.request_build(app, ui.ctx());
+            } else {
+                self.start(change, ui.ctx(), Vec::new());
+            }
         }
     }
 }
@@ -249,6 +308,66 @@ pub(crate) fn shared_content(app: &mut SolveApp, ui: &mut egui::Ui) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn fresh_history_requires_explicit_part_selection_and_checks_for_races() {
+        use solidcraft_engine::{Session, solid_code};
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let part = h.dir.join("plate.sc");
+        let mut design = Session::default();
+        design.execute("solid.box", &json!({"length":10,"width":8,"height":4})).unwrap();
+        design.execute("file.save", &json!({"path":part})).unwrap();
+        let mut assembly = Session::default();
+        assembly.execute("component.insert_design", &json!({"path":part,"structure":false,"translate":[2,3,5]})).unwrap();
+        assembly.execute("code.enable", &json!({})).unwrap();
+        let source = solid_code::verified(&assembly.doc).unwrap().to_owned();
+        let input = h.dir.join("assembly.tsx");
+        create_atomic(&input, source.as_bytes()).unwrap();
+        let file = Revision::open(input.clone()).unwrap();
+        let path = part.to_str().unwrap().to_owned();
+        // Being beside the source is not a grant.
+        assert!(build(file.clone(), None).is_err());
+        assert!(build_with_assets(file.clone(), None, &[path.clone(), path.clone()]).is_err());
+        assert!(build_with_assets(file.clone(), None, &["plate.sc".to_owned()]).is_err());
+        assert!(build_with_assets(file.clone(), None, &[h.dir.join("other.sc").display().to_string()]).is_err());
+        let mut panel = Panel { visible: true, files: true, draft: source.clone(), ..Default::default() };
+        panel.history.accept(Change::Open, file.clone());
+        h.app.tsx = Some(panel);
+        let request = |h: &mut crate::scenario::Harness, paths: Vec<String>| {
+            h.app.services.pick_files = Some(Box::new(move |_, extensions| {
+                assert_eq!(extensions, &["sc", "scprt"]);
+                Box::pin(std::future::ready(paths.clone()))
+            }));
+            let mut panel = h.app.tsx.take().unwrap();
+            panel.request_build(&mut h.app, &h.ctx);
+            h.app.tsx = Some(panel);
+        };
+        request(&mut h, Vec::new());
+        crate::file_picker::tick(&mut h.app, &h.ctx);
+        assert!(h.app.tsx.as_ref().unwrap().worker.is_none());
+        request(&mut h, vec![path.clone()]);
+        h.app.tsx.as_mut().unwrap().editor += 1;
+        crate::file_picker::tick(&mut h.app, &h.ctx);
+        assert!(h.app.tsx.as_ref().unwrap().worker.is_none());
+        request(&mut h, vec![path.clone()]);
+        crate::file_picker::tick(&mut h.app, &h.ctx);
+        let (_, worker) = h.app.tsx.as_mut().unwrap().worker.take().unwrap();
+        let built = worker.recv().unwrap().unwrap();
+        built.verify().unwrap();
+        let mut reopened = Session::default();
+        reopened.execute("doc.open", &json!({"path":built.design().unwrap()})).unwrap();
+        assert_eq!(solid_code::verified(&reopened.doc).unwrap(), source);
+        assert_eq!(reopened.doc.occurrences, assembly.doc.occurrences);
+        assert!(h.app.session.doc.features.is_empty());
+        let selected = file.parts.selected(std::slice::from_ref(&path)).unwrap();
+        design.execute("solid.box", &json!({"length":1,"width":2,"height":3,"corner":[11,10,5]})).unwrap();
+        design.execute("file.save", &json!({})).unwrap();
+        assert!(file.parts.verify(&selected).is_err());
+        assert!(build_with_assets(file.clone(), None, std::slice::from_ref(&path)).is_err());
+        std::fs::write(input, "// edited elsewhere").unwrap();
+        assert!(build_with_assets(file, None, &[path]).is_err());
+    }
 
     #[test]
     fn build_history_uses_no_reader_and_opens_a_verified_editable_copy() {

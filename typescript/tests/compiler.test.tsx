@@ -105,6 +105,14 @@ test("native command fields agree with the generated CLI contracts", async () =>
   }
 });
 
+// Regenerate from typescript/ with
+// bun -e 'import {nativeFields} from "./src/native.ts"; await Bun.write("../crates/ui-egui/src/solid_code/suggestions/native.txt", Object.keys(nativeFields).sort().join("\n")+"\n")'
+test("desktop completion command IDs match the entire embedded allowlist", async () => {
+  const file = new URL("../../crates/ui-egui/src/solid_code/suggestions/native.txt", import.meta.url);
+  const stored = (await Bun.file(file).text()).replaceAll("\r\n", "\n");
+  expect(stored).toBe(Object.keys(nativeFields).sort().join("\n") + "\n");
+});
+
 test("a large native program validates every command before dispatch", async () => {
   const params = defineParams({});
   const steps = Array.from({length: 4096}, (_, i) =>

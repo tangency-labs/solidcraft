@@ -2522,7 +2522,9 @@ pub struct Slider {
 }
 
 /// A TSX buffer. A fresh ID for each file keeps keyboard undo local to it.
-pub fn source_field(ui: &mut Ui, id: egui::Id, value: &mut String, actions: &[super::Item]) -> (Response, Option<String>) {
+/// The last value is the visible caret rectangle for anchored suggestions.
+pub fn source_field(ui: &mut Ui, id: egui::Id, value: &mut String, actions: &[super::Item]) -> (Response, Option<String>, Option<egui::Rect>) {
+    let mut anchor = None;
     let t = Tokens::get();
     let font = egui::FontId::monospace(t.font_body + t.space_2);
     let height = (font.size * 1.5).round();
@@ -2557,6 +2559,11 @@ pub fn source_field(ui: &mut Ui, id: egui::Id, value: &mut String, actions: &[su
                 .min_size(vec2(available, (ui.clip_rect().height() - t.space_12 * 2.).max(height)))
                 .layouter(&mut layout)
                 .show(&mut code);
+            anchor = output
+                .cursor_range
+                .filter(|r| r.is_empty())
+                .map(|r| output.galley.pos_from_cursor(r.primary).translate(output.galley_pos.to_vec2()))
+                .filter(|r| ui.is_rect_visible(*r));
             // A selection from History or Find can be outside a short dock.
             // Reveal it once; subsequent wheel scrolling must stay independent.
             let selected = output.cursor_range.filter(|r| !r.is_empty());
@@ -2612,7 +2619,7 @@ pub fn source_field(ui: &mut Ui, id: egui::Id, value: &mut String, actions: &[su
         .inner;
     let picked = super::text_menu::menu_with_actions(ui, &mut response, value, super::text_menu::Field::LINES, actions);
     publish(ui, &response, egui::Role::TextInput);
-    (response, picked)
+    (response, picked, anchor)
 }
 
 /// Bounded read-only code box for diagnostic payloads. Native selection and copying

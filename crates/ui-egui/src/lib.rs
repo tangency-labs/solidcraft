@@ -546,6 +546,12 @@ pub fn build_solid_code(source: std::path::PathBuf, reader: &std::path::Path) ->
     let job = tsx_panel::build(tsx_source::Revision::open(source)?, Some(reader))?;
     job.design().map(std::path::Path::to_owned).ok_or_else(|| std::io::Error::other("Missing built design"))
 }
+/// Build a static History document using only the part files authorized by the host.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn build_history_with_assets(source: std::path::PathBuf, assets: &[String]) -> std::io::Result<std::path::PathBuf> {
+    let job = tsx_panel::build_with_assets(tsx_source::Revision::open(source)?, None, assets)?;
+    job.design().map(std::path::Path::to_owned).ok_or_else(|| std::io::Error::other("Missing built design"))
+}
 use solidcraft_ui_intent as ui_intent;
 pub use solidcraft_ui_kit as ui_kit;
 #[cfg(test)]
@@ -6104,6 +6110,8 @@ impl SolveApp {
             // Completion owns its keys before either CAD shortcuts or text editors see them.
             panel_runtime::reserve_host_input(self, ctx);
             if !keymap::capturing(self) {
+                #[cfg(not(target_arch = "wasm32"))]
+                solid_code::completion::begin_frame(ctx);
                 expression_complete::begin_frame(ctx);
             }
             agent_chat::toggle_shortcut(self, ctx);
