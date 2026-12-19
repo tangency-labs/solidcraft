@@ -1731,3 +1731,30 @@ fn a_corner_clipped_by_a_slow_follower_for_many_even_spacings_stops_the_drive() 
     assert!(value <= 1.0 + 1e-6 && value >= 1.0 - 0.05, "stopped at {value} degrees, the cubes touch at 1");
     assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
 }
+
+/// An arm on a revolute follows an input revolute 144 times over (a motion link; the input's part is in no
+/// contact set): 5 degrees of the input turn it twice round, through a blocker a quarter turn on. At the
+/// start, half way and at the end the arm stands alike; the drive stops on the blocker.
+#[test]
+fn an_arm_linked_to_turn_twice_round_stops_on_a_blocker_in_its_first_quarter_turn() {
+    let mut s = Session::default();
+    for (name, corner) in [("Arm", [20, -2, -2]), ("Blocker", [-2, 20, -2])] {
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": corner}));
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Input", "grounded": false}));
+    for (name, occurrence) in [("Pivot", "Arm"), ("Input Joint", "Input")] {
+        let pivot = json!({"type": "revolute", "a": {"occurrence": 0, "point": [0,0,0]}, "b": {"occurrence": occurrence, "point": [0,0,0]}, "flip": true, "name": name});
+        run(&mut s, "joint.create", pivot);
+    }
+    run(&mut s, "joint.motion_link", json!({"a": "Input Joint", "b": "Pivot", "ratio": 144}));
+    run(&mut s, "contact.create", json!({"occurrences": ["Arm", "Blocker"]}));
+    let result = run(&mut s, "joint.drive", json!({"joint": "Input Joint", "value": "5 deg"}));
+    assert!(result["stopped_by_contact"].is_object(), "{result}");
+    let input = s.doc.assembly.joints.iter().find(|j| j.name == "Input Joint").unwrap().values[0] * 144.0;
+    assert!(input > 60_f64.to_radians() && input < 90_f64.to_radians(), "the arm stopped at {} degrees", input.to_degrees());
+    let arm = solidcraft_doc::apply_point(&solidcraft_doc::joints::occurrence_world(&s.doc, occurrence(&s, "Arm")), Vec3::new(22.0, 0.0, 0.0));
+    assert!(arm.y > 20.0 && arm.x > 2.0, "{arm:?}");
+}

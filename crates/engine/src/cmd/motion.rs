@@ -1125,14 +1125,17 @@ fn put_back(doc: &mut solidcraft_doc::Document, baseline: &solidcraft_doc::Docum
     assert!(*doc == *baseline, "a design put back in place is the one the drive started from");
 }
 
-/// The values of the design's joints, in order, each marked whether it is an angle (a value the file
-/// leaves out is 0): what a stretch of a drive turns, and whether a joint turns back in it, is read off
-/// them.
+/// The values of the design's joints, in order, each marked whether it is an angle: what a stretch of a
+/// drive turns, and whether a joint turns back in it, is read off them. They are the values the joints
+/// take ([`joints::joint_values`], as the even spacing reads them): a follower of a motion link in an open
+/// chain takes its value from its link, and does not store it.
 fn joint_values(s: &Session) -> Vec<(bool, f64)> {
+    let values = joints::joint_values(&s.doc.assembly);
     let mut out = Vec::new();
     for joint in s.doc.assembly.joints.iter().filter(|j| !j.suppressed) {
+        let q = values.get(&joint.id);
         for index in 0..joint.kind.dofs().len() {
-            out.push((joint.kind.is_angle(index), joint.values.get(index).copied().unwrap_or(0.0)));
+            out.push((joint.kind.is_angle(index), q.and_then(|q| q.get(index)).copied().unwrap_or(0.0)));
         }
     }
     out
