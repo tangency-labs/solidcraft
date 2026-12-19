@@ -388,7 +388,7 @@ fn command(step: &Value) -> Option<&str> {
     step.get("command").or_else(|| step.get("id")).and_then(Value::as_str)
 }
 
-fn save_command(step: &Value) -> Option<&'static str> {
+pub(crate) fn save_command(step: &Value) -> Option<&'static str> {
     let id = solidcraft_engine::find_command(command(step)?)?.id;
     matches!(id, "file.save" | "file.save_as").then_some(id)
 }

@@ -2417,7 +2417,12 @@ impl SolveApp {
         if id == "document.list" {
             return documents::command(self, id, &params);
         }
-        if self.file_load_holds() || self.file_picker.is_some() || self.saving.is_some() || edit_in_place::saving_finish_host(self) {
+        if self.file_load_holds()
+            || self.file_picker.is_some()
+            || self.saving.is_some()
+            || (self.chat_jobs.is_saving() && matches!(id, "file.save" | "file.save_as" | "file.save_all"))
+            || edit_in_place::saving_finish_host(self)
+        {
             return Err("a file operation is in progress".into());
         }
         if self.session.forms_prototype.is_some() {

@@ -125,6 +125,16 @@ impl ChatJobs {
         self.job.is_some() || !self.answering.is_empty() || !self.held.is_empty()
     }
 
+    /// Whether this tab has an off-thread `file.save` or `file.save_as` worker in flight.
+    pub(crate) fn is_saving(&self) -> bool {
+        self.job.as_ref().is_some_and(crate::control_job::ControlJob::is_save)
+    }
+
+    /// The target path named by an in-flight off-thread save on this tab, if any.
+    pub(crate) fn saving_path(&self) -> Option<&str> {
+        self.job.as_ref().and_then(crate::control_job::ControlJob::save_path)
+    }
+
     /// Whether this tab has any queued or in-flight agent chat tool work (excluding external MCP).
     pub(crate) fn has_chat_work(&self) -> bool {
         self.job.as_ref().is_some_and(crate::control_job::ControlJob::is_chat)
