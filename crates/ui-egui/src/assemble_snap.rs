@@ -22,7 +22,7 @@ use cad_values::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{Mat, apply_point, mat_inverse};
 use solidcraft_engine::snap::{SnapKind, snap_points_from};
-use solidcraft_viewport::point_snap::{SnapPoint, snap_faces, snap_points};
+use solidcraft_viewport::point_snap::{AffineScreen, SnapPoint, snap_faces, snap_points_in};
 
 use crate::SolveApp;
 use crate::viewport::Proj;
@@ -230,9 +230,27 @@ pub fn snap(points: &Points, kinds: Kinds, proj: &Proj, view: Vec3, world: &Mat,
     let moving: Vec<SnapPoint> =
         points.own.iter().map(|p| taking(p, apply_point(world, p.at), p.axis.map(|a| apply_point(world, a) - origin))).collect();
     let fixed: Vec<SnapPoint> = points.targets.iter().map(|p| taking(p, p.at, p.axis)).collect();
-    let found = snap_points(&moving, &fixed, delta, view, REACH, |p| proj.to_screen(p).map(|s| (s.x, s.y)))?;
+    let found = snap_points_in(&moving, &fixed, delta, view, REACH, |p| proj.to_screen(p).map(|s| (s.x, s.y)), affine(proj).as_ref())?;
     let kind = if found.on_axis { SnapKind::Centre } else { points.targets.get(found.to)?.kind };
     Some(Snapped { delta: found.delta, at: found.at, kind })
+}
+
+/// `proj.to_screen` as an affine map, in a parallel view (the clip space's `w` the same for
+/// every point): the axes a snap measures are then found on screen first.
+fn affine(proj: &Proj) -> Option<AffineScreen> {
+    let m = proj.vp.0;
+    let w = m[3][3];
+    if m[0][3] != 0.0 || m[1][3] != 0.0 || m[2][3] != 0.0 || !w.is_finite() || w <= 1e-9 {
+        return None;
+    }
+    let (left, top) = (f64::from(proj.rect.left()), f64::from(proj.rect.top()));
+    let (width, height) = (f64::from(proj.rect.width()), f64::from(proj.rect.height()));
+    // `to_screen`: left + (x / w + 1) width / 2, top + (1 - y / w) height / 2.
+    let (kx, ky) = (0.5 * width / w, -0.5 * height / w);
+    Some(AffineScreen {
+        x: [m[0][0] * kx, m[1][0] * kx, m[2][0] * kx, m[3][0] * kx + left + 0.5 * width],
+        y: [m[0][1] * ky, m[1][1] * ky, m[2][1] * ky, m[3][1] * ky + top + 0.5 * height],
+    })
 }
 
 /// Whether the snap bar shows: in Assemble mode, with no sketch open.
