@@ -6,7 +6,7 @@ description: Use when building a new part, enclosure, bracket, plate, flange or 
 # SolidCraft modeling
 
 ## Overview
-Work the part out as numbers first. Then build it in a few large `batch` calls, and check each stage against values you computed yourself. A clean build takes 3-4 build batches, about 10-13 calls with the checks. Command shapes, plane axes, ids, reply sizes and known traps are in `reference.md` next to this file, so you do not need to explore the command catalog.
+Work the part out as numbers first. Then build it and check each stage against values you computed yourself. Pick the tool by the work: **`run_script`** (one TypeScript program, see "Code mode" below) when the part has loops, a pattern of computed positions (bolt circles, fin or rib arrays, grids), or many features or parts in one go; **`batch`** for a short fixed list of steps and quick edits; `call_command` for one change. A clean build takes 3-4 build batches, about 10-13 calls with the checks. Command shapes, plane axes, ids, reply sizes and known traps are in `reference.md` next to this file, so you do not need to explore the command catalog.
 
 **Build, check, fix.** Before you build, write down the checks the part must pass with the numbers you expect: critical dimensions and fits (an M6 clearance hole 6.4 to 6.6 mm), hole count and positions, walls and minimum thickness, manufacturability, and that it still rebuilds after a parameter change. Mass only against a weight budget, capacity only for a container: never plan or check by volume. Build, run them, fix what fails and run them again until every one passes; report the results and say plainly what still fails. Never say done without a passing check. Before each command, say what it should change and compare with what it did (`report: true` on `batch`, `delta: true` on `call_command`); after each step judge it (a refusal, a failing feature, or a wrong result that succeeded), give the cause in one line and fix that. The loop and the command for each check: "The check loop" in `solidcraft-checking`.
 
@@ -26,6 +26,9 @@ with sc.session() as d:
 ```
 
 It runs SolidCraft's CLI: an installed SolidCraft app (`SolidCraft --cli`) or `solidcraft-cli` on `PATH`, the same minor version or newer; without one it downloads its own version's CLI once. `sc.find("fillet")` lists command ids with their parameters. More: [docs/python-api.md](https://github.com/tangency-labs/solidcraft/blob/main/docs/python-api.md).
+
+## Code mode: one script over MCP
+With only the MCP tools, a part with many steps, computed positions or loops goes in one `run_script` call, not a `batch` you write out by hand: a loop of 12 holes or 9 fins is three lines, each step is checked as it runs, and a wrong step stops the run before anything is built on it. It is a TypeScript program whose commands are functions (`solid.box({...})`), with an expectation on any step (`{expect: {bodies: 1, volume_mm3: ...}}`) and `check(ok, "what")` for your own numbers. The run stops at the first wrong step, names its line, and puts the design back. `dry_run: true` tries a change without keeping it. Guide and tested examples: `skill_reference {"skill":"solidcraft-modeling","file":"code-mode.md"}`.
 
 ## Before the first call
 1. In SolidCraft's own chat or any MCP client, call `skill_reference {"skill":"solidcraft-modeling"}`. From a shell with no MCP session, run `solidcraft-cli skill solidcraft-modeling reference.md` and read its "Command scripts" section. Elsewhere, read `reference.md`.
