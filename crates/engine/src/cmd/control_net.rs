@@ -393,7 +393,7 @@ fn show_nets(s: &mut Session, p: &Value) -> Result<Value> {
         let again = |k: &NetPick| {
             picks
                 .iter()
-                .any(|(f, n)| n.body == k.body && st.body(&k.body).and_then(|b| solidcraft_doc::appearance::face_index_at(b, k.at)) == Some(*f))
+                .any(|(f, n)| n.body == k.body && st.body(&k.body).and_then(|b| face_near(std::iter::once(b), k.at)).map(|(_, face)| face) == Some(*f))
         };
         s.control_nets.retain(|k| !again(k));
     } else {
@@ -413,7 +413,9 @@ fn show_nets(s: &mut Session, p: &Value) -> Result<Value> {
 /// is hidden, not drawn, gone, or its face no longer has a net.
 fn pick_net<'a>(s: &Session, st: &'a solidcraft_doc::ModelState, k: &NetPick) -> Option<(&'a solidcraft_doc::ModelBody, usize, FaceNet)> {
     let b = st.body(&k.body).filter(|b| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0)?;
-    let face = solidcraft_doc::appearance::face_index_at(b, k.at)?;
+    // The face as `show_nets` found it, by exact distance, not by the display mesh: near a planar
+    // cap the mesh can put a point on a curved wall nearer the cap.
+    let (_, face) = face_near(std::iter::once(b), k.at)?;
     let net = crate::kernel::nets::face_net(&b.body, face, MAX_NET_POINTS).ok()?;
     Some((b, face, net))
 }
