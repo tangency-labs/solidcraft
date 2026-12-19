@@ -484,16 +484,27 @@ impl FilletSurfaceGenerator {
             // A collapsed contact needs the radius bound on the extension
             // used to trim a fitted support. At a cusp the first round can
             // be the only fitted support, opposite an analytic wall (#3750).
-            if solver_type == FilletSolverType::ConstRadius
-                && !ball.square_to_edge()
-                && surfaces.iter().any(|s| {
-                    matches!(s.kind(), SurfaceKind::OffsetSurface(offset)
+            if solver_type == FilletSolverType::ConstRadius && !ball.square_to_edge() {
+                let fitted_supports = surfaces
+                    .iter()
+                    .filter(|s| {
+                        matches!(s.kind(), SurfaceKind::OffsetSurface(offset)
                         if matches!(offset.base_surface().kind(), SurfaceKind::BSpline(_)))
-                })
-            {
-                if let Some([r, _]) = ball.radii.filter(|[a, b]| a == b && *a > approx_tol_3d) {
+                    })
+                    .count();
+                if let Some([r, _]) = ball
+                    .radii
+                    .filter(|[a, b]| fitted_supports > 0 && a == b && *a > approx_tol_3d)
+                {
                     return g
-                        .create_radius_checked_skin(k, approx_tol_3d, r, center, [rail1, rail2])
+                        .create_radius_checked_skin(
+                            k,
+                            approx_tol_3d,
+                            r,
+                            center,
+                            [rail1, rail2],
+                            fitted_supports == 1,
+                        )
                         .map(|skin| (Surface::from(skin), None));
                 }
             }
