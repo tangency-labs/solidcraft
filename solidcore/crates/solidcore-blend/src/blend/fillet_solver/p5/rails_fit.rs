@@ -1030,6 +1030,17 @@ impl FilletSolver {
                         },
                     )
                 })?;
+                // Not upstream: a link of a planned End beyond the edge its rail ends on is
+                // off its face by construction, and the End trims it; the side's link on the
+                // face is the one judged, and a side wholly beyond the End has none
+                let rail = if fillets.fillet_edge(rail)?.off_face {
+                    match fillets.rail_on_face(id, ii)? {
+                        Some(on_face) => on_face,
+                        None => continue,
+                    }
+                } else {
+                    rail
+                };
                 let curve = edge::curve(fillets.brep(), rail)?
                     // a rail edge with no curve is [`FilletSetUp::RailCurve`]
                     .ok_or_else(|| SolidError::blend(OP, BlendFailure::FilletSetUpInvalid(FilletSetUp::RailCurve)))?

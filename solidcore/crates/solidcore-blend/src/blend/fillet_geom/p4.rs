@@ -2889,6 +2889,12 @@ impl FilletBrep {
                 let (Some(face), Some(managed_edge)) = (face, managed_edge) else {
                     continue;
                 };
+                // Not upstream: a link off its face is not put on the body; the round is
+                // tangent to the face's surface along it, which is no crossing to look for
+                if self.fillet_edge(rail)?.off_face {
+                    context.register_intersection(self, target, face, &fillet_surface)?;
+                    continue;
+                }
                 if !context.has_attribute_edge(managed_edge)? {
                     continue;
                 }
@@ -2983,7 +2989,13 @@ impl FilletBrep {
             }
             if let Some(vertex) = vertex {
                 if !self.geom(g)?.capped.get(ii).copied().unwrap_or(false) {
+                    // Not upstream: the end face that cuts a piece of a planned End does
+                    // cross it
+                    let end_cut = self.geom(g)?.end_cut;
                     for face in vertex::faces(target, vertex)? {
+                        if Some(face) == end_cut {
+                            continue;
+                        }
                         context.register_intersection(self, target, face, &fillet_surface)?;
                     }
                 }

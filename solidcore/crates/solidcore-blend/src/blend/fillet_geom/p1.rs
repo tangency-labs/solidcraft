@@ -886,6 +886,10 @@ pub struct FilletEdge {
     pub fillet_brep_edge1: Option<EdgeId>,
     /// `m_pFilletBrepEdge2`: a second fillet B-rep edge, when this edge was split.
     pub fillet_brep_edge2: Option<EdgeId>,
+    /// Not upstream: a rail link that lies on its original face's surface continued, off
+    /// the face (a planned End's rail on its fixed face, beyond the edge it ends on). It
+    /// bounds the round's sheet and is never put on the body.
+    pub off_face: bool,
 }
 
 impl FilletEdge {
@@ -905,6 +909,7 @@ impl FilletEdge {
             status: FilStatus::Unprocessed,
             fillet_brep_edge1: None,
             fillet_brep_edge2: None,
+            off_face: false,
         }
     }
 
@@ -1128,6 +1133,9 @@ pub struct FilletGeom {
     pub deviations: [f64; 2],
     /// `m_bCapped[2]`: whether each end required capping.
     pub capped: [bool; 2],
+    /// Not upstream: the face of the body that cuts this geometry in the merge, where it is
+    /// a piece of a planned End that the end face crosses before the last piece.
+    pub end_cut: Option<FaceId>,
     /// `m_bNeedSplit`.
     pub need_split: bool,
     /// `m_eStatus`.
@@ -1189,6 +1197,7 @@ impl FilletGeom {
             orientations: [0.0, 0.0],
             deviations: [0.0, 0.0],
             capped: [false, false],
+            end_cut: None,
             need_split: false,
             status: FilStatus::Unprocessed,
             edges: Vec::new(),
@@ -1742,6 +1751,30 @@ impl FilletBrep {
         self.geoms
             .get(g.0 as usize)
             .ok_or_else(|| SolidError::invalid_input(OP_GEOM, "unknown fillet geometry"))
+    }
+
+    /// Not upstream: the rail of geometry `g`'s side `side` that lies on the face it rolls
+    /// on: its main rail, or where that one is a link off the face
+    /// ([`FilletEdge::off_face`]), the first of the side's other links that is not. `None`
+    /// where the side has no rail, or none on its face.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for an unknown id; [`SolidError::NotFound`] for a rail
+    /// that is not a fillet edge.
+    pub fn rail_on_face(&self, g: FilletGeomId, side: usize) -> Result<Option<EdgeId>> {
+        let geom = self.geom(g)?;
+        let others = if side == 0 {
+            &geom.other_rails1
+        } else {
+            &geom.other_rails2
+        };
+        for rail in geom.rail(side).into_iter().chain(others.iter().copied()) {
+            if !self.fillet_edge(rail)?.off_face {
+                return Ok(Some(rail));
+            }
+        }
+        Ok(None)
     }
 
     /// The fillet geometry `g`, for writing.

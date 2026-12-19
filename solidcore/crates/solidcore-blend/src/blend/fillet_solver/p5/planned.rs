@@ -15,7 +15,7 @@ use super::{
     FilletVertexType, OffsetSurface, OffsetSurfaceSlot, PointClassType, Recovery, Result,
     SolidError, Solver, SurfaceId, TsectPnt, VertexId, OP,
 };
-use crate::blend::fillet_executive::session::support_plan::{EndEvent, EndPlan, Section};
+use crate::blend::fillet_executive::session::support_plan::{EndEvent, EndPlan, RunOut, Section};
 use crate::blend::fillet_geom::p1::FilStatus;
 use crate::blend::fillet_solver::p1::FilletSolver;
 use crate::intersect::surface_intersector::p1::SrfIndex;
@@ -30,6 +30,10 @@ pub(in crate::blend::fillet_solver) struct LastPieceEnd {
     /// By side, where the last piece's rails end: their vertices are placed there as
     /// `Precomputed`, each on the edge its rail stops at.
     rail_ends: [EndEvent; 2],
+    /// How many of the last ball sections the end face crosses: the rail on the fixed face
+    /// ends that many pieces before the last, and from there on it lies on that face
+    /// continued, outside the body.
+    crossed: usize,
 }
 
 impl LastPieceEnd {
@@ -53,10 +57,24 @@ impl LastPieceEnd {
             .offset_distance()
             .abs();
         let mut far = plan.bound;
-        far.centre += far.normal * radius;
+        let past = far.normal * radius;
+        far.centre += past;
+        for foot in &mut far.feet {
+            *foot += past;
+        }
+        let crossed = match &plan.run_out {
+            RunOut::Chain { ks } => ks.len(),
+            RunOut::Twice { .. } => {
+                return Err(SolidError::blend_null_defect(
+                    OP,
+                    "a planned End whose end face crosses one ball section twice is not kept",
+                ))
+            }
+        };
         Ok(Some(Self {
             far,
             rail_ends: plan.end_events,
+            crossed,
         }))
     }
 }
@@ -263,6 +281,13 @@ impl Recovery<'_> {
             // in walk order: the seam before the piece, the seam after it and, on the last
             // piece, the section its end gives (the rail ends lie before it)
             let mut sections: Vec<TsectPnt> = Vec::new();
+            // the far piece holds the end of the rail on the fixed face where the end face
+            // crosses every section: its trace need not run on to its seam, so it is built
+            // between its sections as the pieces beyond are
+            let holds_fixed_end = j == 0 && last.crossed == n;
+            if holds_fixed_end {
+                sections.push(self.traced_far_section(piece, at_rail_end)?);
+            }
             for i in [j.wrapping_sub(1), j] {
                 let (Some(seam), Some(transfer)) = (seams.get(i), plan.transfers.get(i)) else {
                     continue;
@@ -274,12 +299,12 @@ impl Recovery<'_> {
                 sections.push(tsect);
             }
             if j == n {
-                sections.push(self.end_last_piece(piece, last, at_rail_end, tol)?);
+                sections.push(self.end_last_piece(piece, last, side, at_rail_end, tol)?);
             }
             if !at_rail_end {
                 sections.reverse();
             }
-            if j > 0 {
+            if j > 0 || holds_fixed_end {
                 let first = sections
                     .first()
                     .ok_or_else(|| SolidError::invalid_input(OP, "a piece without a section"))?;
@@ -318,32 +343,198 @@ impl Recovery<'_> {
                 self.solver.solver(),
                 self.target,
             )?;
+            // the rail on the fixed face ends on the piece the end face first crosses a
+            // section after; beyond it that rail lies on no face of the body
+            if last.crossed > 0 {
+                let fixed = 1_usize.saturating_sub(side);
+                let holds = n.checked_sub(last.crossed).ok_or_else(|| {
+                    SolidError::invalid_input(OP, "more sections crossed than transfers")
+                })?;
+                if j >= holds {
+                    self.fillets.geom_mut(piece)?.end_cut = Some(plan.cutting_face);
+                }
+                if j == holds {
+                    self.end_fixed_rail(piece, fixed, last, at_rail_end, tol)?;
+                } else if j > holds {
+                    let rail = self.rail_of(piece, fixed)?;
+                    self.fillets.fillet_edge_mut(rail)?.off_face = true;
+                }
+            }
             self.solver.solver_mut().set_offsets_data(&saved)?;
         }
         Ok(())
     }
 
     /// Ends the last piece `piece` as `last` says: its two rail ends placed at `last`'s
-    /// events, and the section it is built up to, solved on its supports. `at_rail_end` where
-    /// the planned end is at the rails' end. In the last piece's build this comes after its
-    /// seam is placed and before its exact build and its trim.
+    /// events, and the section it is built up to, solved on its supports. Where the end face
+    /// crosses a section, the rail on the fixed face (the one not on `side`) ends on an
+    /// earlier piece ([`Self::end_fixed_rail`]) and the last piece's runs on to the section
+    /// it is built up to. `at_rail_end` where the planned end is at the rails' end. In the
+    /// last piece's build this comes after its seam is placed and before its exact build and
+    /// its trim.
     fn end_last_piece(
         &mut self,
         piece: FilletGeomId,
         last: &LastPieceEnd,
+        side: usize,
         at_rail_end: bool,
         tol: f64,
     ) -> Result<TsectPnt> {
+        let far = self.section_of(&last.far, at_rail_end)?;
         for (which, event) in last.rail_ends.iter().enumerate() {
             let rail = self.rail_of(piece, which)?;
             let vertex = self.rail_vertex(rail, at_rail_end)?;
+            if last.crossed > 0 && which != side {
+                self.place(piece, which, vertex, &far, &last.far, tol)?;
+                continue;
+            }
             let tsect = self.section_of(&event.section, at_rail_end)?;
             self.place(piece, which, vertex, &tsect, &event.section, tol)?;
             let record = self.fillets.fillet_vertex_mut(vertex)?;
             record.set_fillet_vertex_type(FilletVertexType::Precomputed);
             record.set_point_class(PointClassType::Edge, Some(EntityRef::Edge(event.edge)));
         }
-        self.section_of(&last.far, at_rail_end)
+        Ok(far)
+    }
+
+    /// Ends rail `fixed` of `piece`, the rail on the fixed face, at `last`'s event on that
+    /// side: the rail is split there, the link before it stays on the fixed face and ends on
+    /// the event's edge, and the link beyond it lies on that face continued, on no face of
+    /// the body. After the piece's trim.
+    fn end_fixed_rail(
+        &mut self,
+        piece: FilletGeomId,
+        fixed: usize,
+        last: &LastPieceEnd,
+        at_rail_end: bool,
+        tol: f64,
+    ) -> Result<()> {
+        let k = self.k;
+        let event = last
+            .rail_ends
+            .get(fixed)
+            .ok_or_else(|| SolidError::invalid_input(OP, "rail index above 1"))?;
+        let foot = *event
+            .section
+            .feet
+            .get(fixed)
+            .ok_or_else(|| SolidError::invalid_input(OP, "rail index above 1"))?;
+        let rail = self.rail_of(piece, fixed)?;
+        let curve = caller(
+            edge::curve(self.fillets.brep(), rail)?,
+            Solver::EdgeWithoutVertex { edge: rail },
+        )?
+        .copy(k)?;
+        let span = curve.natural_interval();
+        let dropped = curve.drop_point(
+            k,
+            &span,
+            foot,
+            None,
+            tol,
+            None,
+            crate::geom::global_solver::SolverOperation::Minimize,
+        )?;
+        if !dropped.success || curve.evaluate_point(k, dropped.parameter)?.distance(foot) > tol {
+            return Err(SolidError::blend_null_defect(
+                OP,
+                "the end of a planned End's rail on its fixed face is not on that rail",
+            ));
+        }
+        let pieces = [
+            crate::geom::extent1d::Extent1d::from_min_max(span.min(), dropped.parameter),
+            crate::geom::extent1d::Extent1d::from_min_max(dropped.parameter, span.max()),
+        ];
+        let links = crate::blend::fillet_solver::p1::split_rail_along(
+            k,
+            self.fillets,
+            self.ownership,
+            piece,
+            rail,
+            &pieces,
+        )?;
+        let [beyond] = links[..] else {
+            return Err(SolidError::blend_null_defect(
+                OP,
+                "a rail split in two has one link after it",
+            ));
+        };
+        if !self
+            .fillets
+            .geom_mut(piece)?
+            .insert_rail_pieces_after(rail, links)
+        {
+            return Err(SolidError::blend_null_defect(
+                OP,
+                "a planned piece's rail is its geometry's",
+            ));
+        }
+        // the links run from solver vertex 0 to vertex 1: the one off the body is the one
+        // toward the planned end
+        let (kept, off) = if at_rail_end {
+            (rail, beyond)
+        } else {
+            (beyond, rail)
+        };
+        self.fillets.fillet_edge_mut(off)?.off_face = true;
+        let vertex = self.rail_vertex(kept, at_rail_end)?;
+        self.fillets.set_vertex_point(vertex, foot)?;
+        let record = self.fillets.fillet_vertex_mut(vertex)?;
+        record.set_fillet_vertex_type(FilletVertexType::Precomputed);
+        record.set_point_class(PointClassType::Edge, Some(EntityRef::Edge(event.edge)));
+        record.set_status(FilStatus::Processed);
+        Ok(())
+    }
+
+    /// The ball section at the end of `piece`'s traced surface away from the planned end,
+    /// solved on the solver's supports as they are now; `along` as [`Self::section_of`] takes
+    /// it. The
+    /// surface's line across at that end is the ball's arc between its two rails: the
+    /// section's plane and centre are those of the circle through its ends and its middle.
+    fn traced_far_section(&mut self, piece: FilletGeomId, along: bool) -> Result<TsectPnt> {
+        /// The fraction of the surface's length at which its direction at an end is read.
+        const INWARD: f64 = 1.0e-3;
+        let k = self.k;
+        let no_surface = || SolidError::blend_null_defect(OP, "a traced round has its surface");
+        let surface = self
+            .fillets
+            .geom(piece)?
+            .fillet_surface(None)?
+            .ok_or_else(no_surface)?
+            .clone_for_evaluation()?;
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        let (lo, hi) = (domain.min(), domain.max());
+        let across = 0.5 * (lo.y + hi.y);
+        let at = |u: f64, v: f64| surface.evaluate_point(k, crate::math::Point2::new(u, v));
+        // the surface runs with its rails, from the solver's vertex 0 to its vertex 1
+        let (far_u, near_u) = if along { (lo.x, hi.x) } else { (hi.x, lo.x) };
+        let (start, middle, end) = (at(far_u, lo.y)?, at(far_u, across)?, at(far_u, hi.y)?);
+        let (a, b) = (start - end, middle - end);
+        let axis = a.cross(b);
+        let twice_area_squared = axis.dot(axis);
+        if twice_area_squared <= 0.0 {
+            return Err(SolidError::blend_null_defect(
+                OP,
+                "a round's line across is an arc of its ball",
+            ));
+        }
+        let centre = end + (b * a.dot(a) - a * b.dot(b)).cross(axis) * (0.5 / twice_area_squared);
+        let normal = axis.unitize()?;
+        let inward = at(far_u + (near_u - far_u) * INWARD, across)? - middle;
+        let normal = if normal.dot(inward) < 0.0 {
+            -normal
+        } else {
+            normal
+        };
+        self.section_of(
+            &Section {
+                centre,
+                feet: [start, end],
+                normal,
+                station: 0.0,
+            },
+            along,
+        )
     }
 
     /// The ball section `section` on the solver's supports as they are now, solved over their
