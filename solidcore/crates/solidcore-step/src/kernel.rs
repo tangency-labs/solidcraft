@@ -13,6 +13,47 @@ pub(crate) use solidcore::eval::uv::{Starts, unwrap};
 /// Why a record cannot be evaluated: it does not convert (too deep), or the kernel refuses it.
 pub(crate) type Error = String;
 
+/// Certified upper bounds on the distance between a spline record's two boundary curves along u
+/// and along v, over the whole of the other parameter, rounding counted
+/// ([`solidcore::nurbs::b_spline_surface::BSplineSurface::boundary_gap_bound`], docs/
+/// definitions-and-certificates.md §4.2, §4.4): `None` in a direction where the net certifies
+/// nothing (a weight not a positive normal number), for a record that is not a spline, is not
+/// clamped exactly both ways, or does not make the kernel's surface.
+pub(crate) fn boundary_gaps(surface: &Surface) -> [Option<f64>; 2] {
+    use solidcore::nurbs::b_spline_surface::SurfParamType;
+    use solidcore::surface::surface::SurfaceKind;
+    let none = [None; 2];
+    let (counts, u_knots, v_knots) = match surface {
+        Surface::Spline { u_knots, v_knots, points } => ((points.len(), points.first().map_or(0, Vec::len)), u_knots, v_knots),
+        Surface::RationalSpline { u_knots, v_knots, homogeneous } => ((homogeneous.len(), homogeneous.first().map_or(0, Vec::len)), u_knots, v_knots),
+        _ => return none,
+    };
+    // Only a net clamped exactly both ways is the kernel's net as it is (a periodic one would be
+    // converted by knot insertion, whose rounding the bound does not count).
+    if !(clamped_exactly(u_knots, counts.0) && clamped_exactly(v_knots, counts.1)) {
+        return none;
+    }
+    let (Some(&u0), Some(&u1), Some(&v0), Some(&v1)) = (u_knots.first(), u_knots.last(), v_knots.first(), v_knots.last()) else { return none };
+    let Ok(record) = c::surface(surface) else { return none };
+    let kernel = solidcore::kernel::Kernel::default();
+    let Ok((made, _)) = solidcore::surface::from_parameters::from_parameters(&kernel, &record, [[u0, u1], [v0, v1]]) else { return none };
+    let SurfaceKind::BSpline(net) = made.kind() else { return none };
+    // (an error is a net the bound refuses: it certifies nothing, and the flag stays unknown)
+    [SurfParamType::U, SurfParamType::V].map(|d| net.boundary_gap_bound(d).ok().flatten())
+}
+
+/// Whether full `knots` over `count` control points start and end with exactly `degree + 1` equal
+/// knots (`degree = knots.len() - count - 1`).
+fn clamped_exactly(knots: &[f64], count: usize) -> bool {
+    let Some(degree) = knots.len().checked_sub(count + 1) else { return false };
+    let ends = |k: &[f64]| match (k.first(), k.get(degree), k.get(degree + 1)) {
+        (Some(a), Some(b), Some(c)) => a == b && b != c,
+        _ => false,
+    };
+    let reversed: Vec<f64> = knots.iter().rev().copied().collect();
+    ends(knots) && ends(&reversed)
+}
+
 /// The kernel's geometric radial order of the faces leaving an edge. Record uses
 /// are returned as a permutation, with their side flags unchanged.
 pub(crate) fn radial_order(curve: &Curve, interval: [f64; 2], faces: &[(&Surface, &Curve2, bool)]) -> Result<Vec<usize>, Error> {
