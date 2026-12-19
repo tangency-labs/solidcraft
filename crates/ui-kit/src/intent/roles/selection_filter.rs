@@ -102,6 +102,8 @@ fn navigation(module: &Described) -> Vec<Item> {
             filters.push(item);
         } else if key == "reset" {
             filters.extend([Item::sep(), row(module, node, action, "filters_reset").alias("nav:filter:reset")]);
+        } else if key == "dimensions_on_click" {
+            rows.extend([Item::sep(), row(module, node, action, key).alias("nav:selection:dimensions_on_click")]);
         }
     }
     rows
