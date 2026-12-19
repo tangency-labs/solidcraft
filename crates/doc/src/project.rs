@@ -5562,7 +5562,8 @@ fn section_with_faces(plane: &Plane, m: &Mesh, faces: SectionFaces<'_>, shaded_f
     let (segs, exact, sag) = section_segments(plane, m, faces, shaded_flat);
     let segs: Vec<(Vec2, Vec2)> = segs.into_iter().map(|(a, b, _)| (a, b)).collect();
     let refine = |v: Vec<LinkGeom>| -> Vec<LinkGeom> { refine_rounds(v, &exact, size) };
-    let lossy = refine(fit_segments_within(&segs, size, false, size * 2e-3, shaded_flat));
+    let loose = if shaded_flat { ChainFit::Scan } else { ChainFit::Standard };
+    let lossy = refine(fit_segments_within(&segs, size, loose, size * 2e-3, shaded_flat));
     // Lines and arcs that follow the section closely (the corners of a rounded profile stay
     // where they are) are kept when they take no more curves than the loose fit. Closely: to a
     // hundred-thousandth of the size, where a display mesh's normals are its surface's. A mesh
@@ -5572,7 +5573,7 @@ fn section_with_faces(plane: &Plane, m: &Mesh, faces: SectionFaces<'_>, shaded_f
     // normals make its sag look larger) the close fit would bend straight walls into wide arcs,
     // and the loose fit is the one to stand.
     let near = if shaded_flat { sag.min(size * STL_CHORD).max(size * 1e-5) } else { size * 1e-5 };
-    let close = refine(fit_segments_within(&segs, size, true, near, shaded_flat));
+    let close = refine(fit_segments_within(&segs, size, ChainFit::Close, near, shaded_flat));
     let plain = |v: &[LinkGeom]| v.iter().all(|g| matches!(g, LinkGeom::Line(..) | LinkGeom::Arc { .. } | LinkGeom::Circle(..)));
     // A loose fit with fewer curves can still be wrong: short faces beside a small round (2 mm
     // walls each side of an R2 corner) fit within its tolerance as one larger arc. The exact
@@ -6083,14 +6084,15 @@ fn fit_segments(segs: &[(Vec2, Vec2)], size: f64, preserve_arcs: bool) -> Vec<Li
     // Mesh chords stray from the surface by up to the display tolerance (1/1000 of the size).
     // A silhouette's vertices lie on the surface, so it is fitted tightly: a loose fit lets a line
     // swallow the start of a tangent arc, or an arc run on into the straight edge after it.
-    fit_segments_within(segs, size, preserve_arcs, if preserve_arcs { size * 1e-5 } else { size * 2e-3 }, false)
+    let (mode, tol) = if preserve_arcs { (ChainFit::Close, size * 1e-5) } else { (ChainFit::Standard, size * 2e-3) };
+    fit_segments_within(segs, size, mode, tol, false)
 }
 
 /// [`fit_segments`], the curves within `tol` of the segments' ends. `rejoin`: a closed chain
-/// that fits as several pieces is fitted again from where its first piece ends. A loop without
+/// that fits as several pieces is fitted again from a joint between them. A loop without
 /// corners starts wherever the walk met it first, and a piece is cut in two there: on a mesh
 /// body's section, the crossing furthest down and left, which can lie on a straight wall.
-fn fit_segments_within(segs: &[(Vec2, Vec2)], size: f64, preserve_arcs: bool, tol: f64, rejoin: bool) -> Vec<LinkGeom> {
+fn fit_segments_within(segs: &[(Vec2, Vec2)], size: f64, mode: ChainFit, tol: f64, rejoin: bool) -> Vec<LinkGeom> {
     let loose = Some(tol);
     let q = size * 1e-7;
     let key = |p: Vec2| ((p.x / q).round() as i64, (p.y / q).round() as i64);
@@ -6139,7 +6141,7 @@ fn fit_segments_within(segs: &[(Vec2, Vec2)], size: f64, preserve_arcs: bool, to
     for s in starts {
         while nodes.get(&s).is_some_and(|n| n.1.iter().any(|e| !used.get(*e).copied().unwrap_or(true))) {
             let c = walk(s, &mut used);
-            fit_chain_with_arcs(&c, loose, &mut out, preserve_arcs);
+            fit_chain_with_arcs(&c, loose, &mut out, mode);
         }
     }
     let keys: Vec<(i64, i64)> = nodes.keys().copied().collect();
@@ -6147,18 +6149,22 @@ fn fit_segments_within(segs: &[(Vec2, Vec2)], size: f64, preserve_arcs: bool, to
         while nodes.get(&s).is_some_and(|n| n.1.iter().any(|e| !used.get(*e).copied().unwrap_or(true))) {
             let c = walk(s, &mut used);
             let mut pieces = Vec::new();
-            fit_chain_with_arcs(&c, loose, &mut pieces, preserve_arcs);
+            fit_chain_with_arcs(&c, loose, &mut pieces, mode);
+            // The first run of a noisy loop can be a fragment of a wall or
+            // round. A wall between two arcs has a fitted joint at both ends.
+            let wall = |w: &[LinkGeom]| matches!(w, [LinkGeom::Arc { .. }, LinkGeom::Line(..), LinkGeom::Arc { .. }]);
+            let joint = if mode == ChainFit::Scan { pieces.windows(3).find(|w| wall(w)).and_then(|w| w.get(1)) } else { None };
             if rejoin
                 && pieces.len() > 1
-                && let Some(c) = from_first_joint(&c, pieces.first())
+                && let Some(c) = from_first_joint(&c, joint.or_else(|| pieces.first()))
             {
                 pieces.clear();
-                fit_chain_with_arcs(&c, loose, &mut pieces, preserve_arcs);
+                fit_chain_with_arcs(&c, loose, &mut pieces, mode);
             }
             out.append(&mut pieces);
         }
     }
-    if preserve_arcs {
+    if mode == ChainFit::Close {
         snap_tangent_arcs(&mut out, size * 1e-3);
     }
     out
@@ -6407,10 +6413,18 @@ fn arc_geom(p: &[Vec2], c: Vec2, r: f64, sweep: f64, tol: f64) -> Option<LinkGeo
 /// else greedy maximal pieces. `loose`: the points are approximate (within `loose` mm), and
 /// sharp corners always split the chain.
 pub(crate) fn fit_chain(raw: &[Vec2], loose: Option<f64>, out: &mut Vec<LinkGeom>) {
-    fit_chain_with_arcs(raw, loose, out, false);
+    fit_chain_with_arcs(raw, loose, out, ChainFit::Standard);
 }
 
-fn fit_chain_with_arcs(raw: &[Vec2], loose: Option<f64>, out: &mut Vec<LinkGeom>, preserve_arcs: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChainFit {
+    Standard,
+    Close,
+    /// Loose fit of a mesh body without shading normals.
+    Scan,
+}
+
+fn fit_chain_with_arcs(raw: &[Vec2], loose: Option<f64>, out: &mut Vec<LinkGeom>, mode: ChainFit) {
     let mut p: Vec<Vec2> = Vec::with_capacity(raw.len());
     let scale = raw.iter().fold(0.0_f64, |m, q| m.max(q.x.abs()).max(q.y.abs())).max(1.0);
     let ext = match (
@@ -6461,11 +6475,13 @@ fn fit_chain_with_arcs(raw: &[Vec2], loose: Option<f64>, out: &mut Vec<LinkGeom>
             }
         };
         // A coarsely tessellated round turns up to ~35 degrees per chord; keep those together.
-        let corner_turn = if preserve_arcs { 50f64 } else { 30f64 }.to_radians();
-        let corners: Vec<usize> = (0..n).filter(|i| turn(*i) > corner_turn).collect();
+        let corner_turn = if mode == ChainFit::Close { 50f64 } else { 30f64 }.to_radians();
+        // Noise can turn two short segments sharply even on a flat wall.
+        let noise = |i: usize| mode == ChainFit::Scan && i > 0 && p.get(i - 1..=i + 1).is_some_and(|s| fits_line(s, tol));
+        let corners: Vec<usize> = (0..n).filter(|&i| turn(i) > corner_turn && !noise(i)).collect();
         let cut = |a: usize, b: usize, out: &mut Vec<LinkGeom>| {
             if let Some(s) = p.get(a..=b) {
-                fit_piece(s, tol, exact, preserve_arcs, out);
+                fit_piece(s, tol, exact, mode, out);
             }
         };
         if closed && let Some(&c0) = corners.first() {
@@ -6479,7 +6495,7 @@ fn fit_chain_with_arcs(raw: &[Vec2], loose: Option<f64>, out: &mut Vec<LinkGeom>
             let mut start = 0;
             for c in cs.into_iter().chain([m - 1]) {
                 if let Some(s) = q.get(start..=c) {
-                    fit_piece(s, tol, exact, preserve_arcs, out);
+                    fit_piece(s, tol, exact, mode, out);
                 }
                 start = c;
             }
@@ -6492,10 +6508,49 @@ fn fit_chain_with_arcs(raw: &[Vec2], loose: Option<f64>, out: &mut Vec<LinkGeom>
         }
         return;
     }
-    fit_piece(&p, tol, exact, preserve_arcs, out);
+    fit_piece(&p, tol, exact, mode, out);
 }
 
-fn fit_piece(p: &[Vec2], tol: f64, exact: bool, preserve_arcs: bool, out: &mut Vec<LinkGeom>) {
+/// An endpoint and an interior point can each stray by the fit tolerance.
+/// Require a bend that this much noise on a straight wall cannot explain.
+fn scan_bend(run: &[Vec2], sweep: f64, tol: f64) -> bool {
+    sweep.abs() >= 20f64.to_radians() && !fits_line(run, 2.0 * tol)
+}
+
+/// A greedy run on a scan can swallow the first few samples of the next
+/// curve. At a line/arc transition choose the split with the least combined
+/// squared error, keeping both runs within the original tolerance.
+fn scan_joint(p: &[Vec2], split: usize, line_first: bool, tol: f64) -> Option<(usize, LinkGeom, LinkGeom)> {
+    let mut best = None;
+    let mut score = f64::INFINITY;
+    // Only reconsider the halves next to the joint. The outer halves anchor
+    // the two fits and bound the work for a long wall between short arcs.
+    let last = p.len().checked_sub(1)?;
+    for j in split.div_ceil(2)..=split.midpoint(last) {
+        let (left, right) = (p.get(..=j)?, p.get(j..)?);
+        let (wall, round) = if line_first { (left, right) } else { (right, left) };
+        if !fits_line(wall, tol) {
+            continue;
+        }
+        let Some((c, r, sweep)) = fits_circle(round, tol, false, false) else { continue };
+        if !scan_bend(round, sweep, tol) {
+            continue;
+        }
+        let line = LinkGeom::Line(*wall.first()?, *wall.last()?);
+        let error = |g: &LinkGeom, samples: &[Vec2]| samples.iter().filter_map(|q| plain_distance(g, *q)).map(|d| d * d).sum::<f64>();
+        let cost = error(&line, wall) + error(&LinkGeom::Circle(c, r), round);
+        if cost < score
+            && let Some(arc @ LinkGeom::Arc { .. }) = arc_geom(round, c, r, sweep, tol)
+        {
+            score = cost;
+            best = Some(if line_first { (j, line, arc) } else { (j, arc, line) });
+        }
+    }
+    best
+}
+
+fn fit_piece(p: &[Vec2], tol: f64, exact: bool, mode: ChainFit, out: &mut Vec<LinkGeom>) {
+    let preserve_arcs = mode == ChainFit::Close;
     if p.len() < 2 {
         return;
     }
@@ -6524,16 +6579,28 @@ fn fit_piece(p: &[Vec2], tol: f64, exact: bool, preserve_arcs: bool, out: &mut V
         return;
     }
     // Greedy pieces.
+    let first = out.len();
+    let mut cuts = Vec::new();
     let mut i = 0;
     let n = p.len();
     let mut guard = 0;
     while i + 1 < n && guard < MAX_CHAIN * 2 {
         guard += 1;
         let mut jl = i + 1;
-        while jl + 1 < n && p.get(i..=jl + 1).is_some_and(|s| fits_line(s, tol)) {
-            jl += 1;
+        for j in i + 2..n {
+            let Some(run) = p.get(i..=j) else { break };
+            if fits_line(run, tol) {
+                jl = j;
+            } else if mode != ChainFit::Scan || j - jl > jl - i || !fits_line(run, 2.0 * tol) {
+                // On a scan the two endpoints can each be noisy. A later endpoint
+                // may restore the fit, but only while the chord is within two errors.
+                break;
+            }
         }
-        let mut jc = i + 1;
+        // A loose circle needs at least five samples. Starting at three stops the
+        // search before the first possible fit. On scans, also wait until the arc
+        // can beat the straight run by two samples: a short noisy prefix is unstable.
+        let mut jc = if mode == ChainFit::Scan { (i + 3).max(jl + 1) } else { i + 1 };
         let mut arc = None;
         while jc + 1 < n {
             match p.get(i..=jc + 1).and_then(|s| fits_circle(s, tol, exact, preserve_arcs)) {
@@ -6544,10 +6611,15 @@ fn fit_piece(p: &[Vec2], tol: f64, exact: bool, preserve_arcs: bool, out: &mut V
                 None => break,
             }
         }
+        if mode == ChainFit::Scan {
+            cuts.push(i);
+        }
         if jc >= jl + 2
             && jc - i >= 3
             && let Some((c, r, sw)) = arc.filter(|(_, _, sw)| curved(*sw))
-            && let Some(g) = p.get(i..=jc).and_then(|s| arc_geom(s, c, r, sw, tol))
+            && let Some(run) = p.get(i..=jc)
+            && (mode != ChainFit::Scan || scan_bend(run, sw, tol))
+            && let Some(g) = arc_geom(run, c, r, sw, tol)
         {
             out.push(g);
             i = jc;
@@ -6556,6 +6628,33 @@ fn fit_piece(p: &[Vec2], tol: f64, exact: bool, preserve_arcs: bool, out: &mut V
                 out.push(LinkGeom::Line(*a, *b));
             }
             i = jl;
+        }
+    }
+    if cuts.len() > 1
+        && let Some(pieces) = out.get_mut(first..)
+    {
+        cuts.push(i);
+        refine_scan_joints(p, pieces, &mut cuts, tol);
+    }
+}
+
+fn refine_scan_joints(p: &[Vec2], pieces: &mut [LinkGeom], cuts: &mut [usize], tol: f64) {
+    // First remove the greedy overshoot, then revisit each joint with
+    // the corrected far end of its neighbour.
+    for j in (1..pieces.len()).rev().chain(1..pieces.len()) {
+        let Some([a, mid, b]) = cuts.get_mut(j - 1..=j + 1) else { continue };
+        let Some([left, right]) = pieces.get_mut(j - 1..=j) else { continue };
+        let line_first = match (&*left, &*right) {
+            (LinkGeom::Line(..), LinkGeom::Arc { .. }) => true,
+            (LinkGeom::Arc { .. }, LinkGeom::Line(..)) => false,
+            _ => continue,
+        };
+        if let Some(pair) = p.get(*a..=*b)
+            && let Some((offset, l, r)) = scan_joint(pair, *mid - *a, line_first, tol)
+        {
+            *mid = *a + offset;
+            *left = l;
+            *right = r;
         }
     }
 }
@@ -6740,7 +6839,7 @@ mod exact_loop_tests {
             Vec2::new(9.8480775301221, 21.736481776669),
         ];
         let mut out = Vec::new();
-        fit_chain_with_arcs(&pts, Some(1e-4), &mut out, true);
+        fit_chain_with_arcs(&pts, Some(1e-4), &mut out, ChainFit::Close);
         assert!(matches!(out.as_slice(), [LinkGeom::Arc { .. }]), "expected 10-degree arc preserved, got {out:?}");
     }
 }
