@@ -9254,7 +9254,8 @@ mod drafts {
     }
 
     /// #32275: a block under 1 mm drafted until its top closes, at k x (100000, -200000, 50000)
-    /// for k = 0, 0.5 and 1. A 0.3 x 0.3 x 0.2 block leaning in 0.75 per unit of height closes to
+    /// for k = 0, 0.15, 0.3, 0.4, 0.5 and 1 (the issue's table: 15000, 30000, 40000 from the
+    /// origin among them). A 0.3 x 0.3 x 0.2 block leaning in 0.75 per unit of height closes to
     /// a point: a pyramid, 0.3^2 x 0.2 / 3 = 0.006, with 5 faces, 8 edges and 5 vertices. A
     /// 0.6 x 0.4 x 0.25 block leaning in 0.8 closes to a ridge 0.2 long; by the prismatoid rule
     /// (the base, four times the section half way up, the ridge),
@@ -9287,7 +9288,7 @@ mod drafts {
             ),
         ];
         for (a, b, c, angle, want, counts) in rows {
-            for k in [0.0, 0.5, 1.0] {
+            for k in [0.0, 0.15, 0.3, 0.4, 0.5, 1.0] {
                 let at = [100_000.0 * k, -200_000.0 * k, 50_000.0 * k];
                 let row = format!("{a} x {b} x {c} at {at:?}");
                 let body = make_box(at, [a, b, c]).unwrap();
