@@ -112,9 +112,8 @@ fn on_common_knots(k: &Kernel, rows: &mut [Vec<Curve>]) -> solidcore::Result<boo
             {
                 made
             }
-            Ok(Some(_) | None) => continue,
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Err(_) => continue,
+            Ok(Some(_) | None) | Err(_) => continue,
         };
         for (row, c) in rows.iter_mut().zip(&made.curves) {
             if let Some(slot) = row.get_mut(col) {
