@@ -63,6 +63,7 @@ body.rename                       a body name
 body.triangle_edges               display only: which mesh bodies draw their triangle edges (crates/engine/src/cmd/component_properties_tests.rs)
 browser.collapse_all              the browser tree: order, groups and folding
 browser.expand_all                the browser tree: order, groups and folding
+browser.expand_visible            the browser tree: order, groups and folding
 browser.find                      the browser tree: search by name; crates/engine/src/browser_find_tests.rs
 browser.group                     the browser tree: order, groups and folding
 browser.isolate                   visibility only: crates/engine/src/cmd/browser.rs tests
@@ -312,6 +313,7 @@ form.prototype.insert_loop       Forms topology: insert_loop_contract_accepts_le
 form.prototype.insert_points     Forms topology: exact_insert_points_ignore_preview_quality_and_keep_reverse_parameter_undo_and_reopen in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.inspect           Forms state query in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.isolate           Forms independent surface: independent_form_keeps_the_sculpt_and_unlocks_topology_without_replacing_the_support in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.make_circular     Forms symmetry: make_circular_repeats_a_pulled_sector_and_turned_copies_follow_edits_scale_undo_and_reopen in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.make_symmetric    Forms symmetry: make_symmetric_about_a_tilted_plane_holds_through_edits_scale_undo_and_reopen in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.match             Forms matching: associative_match_preview_cancel_history_and_upstream_recompute in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.parameters        Forms primitives: changing_a_primitive_preserves_the_previous_sculpt_in_undo in crates/engine/src/cmd/forms_prototype.rs
@@ -894,6 +896,7 @@ weld.import_points                places a CSV file's spot-weld points and build
 weld.size_up_to                   a fillet's size up to a picked edge, face or vertex, measured on the parts: crates/feature-weld/src/weld_build_tests.rs and crates/engine/src/schema/weld.rs
 weld.status                       reads where each weld stands with its parts, nothing saved: crates/doc/src/weld_follow_tests.rs and crates/engine/src/schema/weld.rs
 weld.symbol.place                 moves a weld symbol's 3D place, no geometry: crates/engine/src/schema/weld.rs::tests::weld_symbol_place
+weld.symbol.visibility            hides or shows one weld's symbol on its own, a display record, no geometry: crates/engine/src/schema/weld.rs::tests::weld_symbol_visibility
 window.options.use_as_default     copies pop-out presentation settings to preferences; no geometry
 
 # Commands that make or change geometry and have no case yet. This section only shrinks: the
@@ -923,6 +926,7 @@ sketch.arc3d                      sketch: a curve kind no case profiles yet
 sketch.auto_project               sketch from the model: curves the kernel computes from bodies
 sketch.conic                      sketch: a curve kind no case profiles yet
 sketch.fit_curves_to_section      sketch from the model: curves the kernel computes from bodies
+sketch.helix                      sketch: tested in the engine: crates/engine/tests/unit/cmd/sketch_helix_tests.rs (the curve in cad-geom helix.rs)
 sketch.include_3d                 sketch from the model: curves the kernel computes from bodies
 sketch.intersect                  sketch from the model: curves the kernel computes from bodies
 sketch.intersection_curve         sketch from the model: curves the kernel computes from bodies

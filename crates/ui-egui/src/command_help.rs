@@ -290,6 +290,7 @@ pub const DOCUMENTED: &[&str] = &[
     "sketch.group.open",
     "sketch.group.properties",
     "sketch.group.ungroup",
+    "sketch.helix",
     "sketch.include_3d",
     "sketch.infinite",
     "sketch.insert_airfoil",
