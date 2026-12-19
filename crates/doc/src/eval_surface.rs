@@ -134,7 +134,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     made.push(match ss.profiles_3d.get(i) {
                         Some(p) => kernel::patch_region(&p.plane, &p.region)?,
                         // Past the planar loops, the loops that lie in no plane (#34059).
-                        None => spatial_loop_patch(&path_in_frame(doc, ss, f.component)?, i - ss.profiles_3d.len(), *crown)
+                        None => spatial_loop_patch(path_in_frame(doc, ss, f.component)?.as_ref(), i - ss.profiles_3d.len(), *crown)
                             .ok_or_else(|| DocError::Invalid(format!("sketch {sk} has no 3D profile {i}")))??,
                     });
                 }
