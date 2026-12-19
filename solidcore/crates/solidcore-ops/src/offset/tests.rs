@@ -10440,6 +10440,88 @@ mod drafts {
         assert_eq!(volume(&b), before);
     }
 
+    /// Two adjacent extruded B-spline walls meeting at sharp vertical edges: drafting both walls
+    /// together always hits `ReachUncertified` on `(Exact::Net, Exact::Net)`. `draft_with` must
+    /// refuse upfront before building the expensive certified offset nets for each spline wall,
+    /// while still preserving `WallFolds` on an over-steep draft angle.
+    #[test]
+    fn draft_adjacent_bspline_walls_refuses_reach_uncertified_before_building_offsets() {
+        use crate::cancel::{within, CancelToken};
+        use crate::sweep::Curve;
+        all_fixes();
+
+        let upper = Curve::Nurbs {
+            degree: 3,
+            points: vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [6.0, 8.0, 0.0, 1.0],
+                [14.0, 8.0, 0.0, 1.0],
+                [20.0, 0.0, 0.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        };
+        let lower = Curve::Nurbs {
+            degree: 3,
+            points: vec![
+                [20.0, 0.0, 0.0, 1.0],
+                [14.0, -8.0, 0.0, 1.0],
+                [6.0, -8.0, 0.0, 1.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        };
+        let b = crate::sweep::extrude(
+            &[upper, lower],
+            Z,
+            20.0,
+            0.0,
+            crate::sweep::DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let o = order(&b);
+        let (rec, _) = b.to_record().unwrap();
+        let walls: Vec<usize> = (0..rec.faces.len())
+            .filter(|&i| {
+                !matches!(
+                    rec.faces[i].surface,
+                    solidcore_record::brep::Surface::Plane { .. }
+                )
+            })
+            .collect();
+        assert_eq!(walls.len(), 2);
+
+        let before = volume(&b);
+        let probe = CancelToken::after_polls(u64::MAX);
+        let err = within(&probe, || draft(&b, &o, &walls, [0.0; 3], Z, Z, THREE)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::OffsetRefused {
+                    face: Some(face),
+                    why: crate::OffsetRefusal::ReachUncertified,
+                } if walls.contains(&face)
+            ),
+            "expected ReachUncertified naming a wall face in {walls:?}, got {err:?}"
+        );
+        assert_eq!(volume(&b), before);
+        // Without the upfront check, building 4 certified offset rows for 2 spline walls plus
+        // recertifying both walls spends hundreds of cancel polls; upfront refusal finishes in a
+        // handful of polls (only `wall_of` + `certify_regular` on the base walls).
+        let polls = probe.polls().unwrap();
+        assert!(
+            polls < 40,
+            "expected upfront ReachUncertified before certified_offset, spent {polls} polls"
+        );
+
+        // A folding angle on the same two walls still reports the fold refusal first.
+        let fold_err = draft(&b, &o, &walls, [0.0; 3], Z, Z, FORTY).unwrap_err();
+        assert!(
+            matches!(fold_err, Error::Unsupported(why) if why.contains("fold")),
+            "{fold_err:?}"
+        );
+    }
+
     /// Acid-6's needle: R = 0.5, h = 1000, neutral at z = -1600, theta = 0.02 degrees.
     /// r(z) = R - (z + 1600) tan(theta), so the frustum volume is
     /// `pi h (R^2 + R r_top + r_top^2) / 3` = 364.684642297274456 mm^3;
