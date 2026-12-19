@@ -649,7 +649,9 @@ fn a_meeting_top_edge_that_runs_straight_on_stays_in_its_chain() {
 /// chamfered at the distance `2 sqrt(2 / 3)` (the kernel's `pyramid_apex_of_four_equal_chamfers_
 /// is_a_facet`: radius `2 sqrt 2` across the 120 degree edges, `r / sqrt 3` along each face). The
 /// crossings `(+-2, 0, 8)`, `(0, +-2, 8)` lie in the plane `z = 8`, so the Facet builds; the
-/// solid left is `3776 / 3`. Four chamfers' mitre is not designed and is refused.
+/// solid left is `3776 / 3`. Four chamfers' mitre is not designed: asked for it (ops' default
+/// corner), the corner is the same facet (tangency-labs/solidcore#2345: four or more chamfers
+/// close in the patch through their crossings whichever type was asked, flat here).
 #[test]
 fn a_pyramid_apex_s_four_chamfers_take_the_facet() {
     all_fixes();
@@ -675,7 +677,67 @@ fn a_pyramid_apex_s_four_chamfers_take_the_facet() {
     assert!((v - want).abs() <= 1e-9 * want, "{v} vs {want}");
     let b = pyramid();
     let (order, e) = pick(&b);
-    assert!(chamfer(&b, &order, &e, d, ChamferCorner::Mitre).is_err());
+    chamfer(&b, &order, &e, d, ChamferCorner::Mitre).unwrap();
+    let v = b.volume(1e-10).unwrap();
+    assert!(
+        (v - want).abs() <= 1e-9 * want,
+        "mitre asked: {v} vs {want}"
+    );
+    assert_eq!(
+        b.counts().unwrap()[0],
+        10,
+        "five faces, four chamfers and the facet"
+    );
+}
+
+/// brep-bench `chamfer/octahedron-all-edges` (MIT OR Apache-2.0): the octahedron
+/// `|x| + |y| + |z| <= 10` (the square through its waist lofted to each of its other corners,
+/// the two pyramids united), its twelve edges chamfered `sqrt 6` back along both faces at once,
+/// as ops chamfers with no corner type asked (the Mitre). The chamfer of the edge from
+/// (10, 0, 0) to (0, 10, 0) is the plane `x + y = 8`: across the face `x + y + z = 10` the
+/// line `z = 2` is `sqrt 6` from the edge (the face's in-plane normal to the edge,
+/// (-1, -1, 2) / sqrt 6, from the edge's middle (5, 5, 0) reaches (4, 4, 2)). The four
+/// chamfers at a corner cross the four faces there at (6, +-2, +-2), in the plane `x = 6`, so
+/// the corner is the facet, a square of side 4. The solid is the octahedron cut by
+/// `|x| + |y| <= 8` (and the other two pairs) and `|x| <= 6` (and y, z): in each octant the
+/// three wedges past the chamfers, `3 int_8^10 s (10 - s) ds = 3 (52 / 3) = 52`, overlap
+/// pairwise in `k^3 = 8` (`k = 2`, three pairs), and each of the six corners loses
+/// `(4 / 3) k^3` more past its facet (the brep-bench case's own derivation). So
+/// `V = 4000 / 3 - 8 (3 * 52 / 3 - 8) - 6 (4 / 3) 8 = 4000 / 3 - 352 - 64 = 2752 / 3`, as the
+/// bench derives. Area: eight triangles of side `4 sqrt 2`, twelve rectangles `4 sqrt 2` by 4,
+/// six squares of side 4: `64 sqrt 3 + 192 sqrt 2 + 96`. 26 faces.
+#[test]
+fn an_octahedron_s_twelve_chamfers_close_each_corner_of_four_with_a_square() {
+    all_fixes();
+    let a = 10.0_f64;
+    let waist = [[a, 0.0, 0.0], [0.0, a, 0.0], [-a, 0.0, 0.0], [0.0, -a, 0.0]];
+    let section: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: waist[i],
+            end: waist[(i + 1) % 4],
+        })
+        .collect();
+    let upper = loft_to_point(&section, [0.0, 0.0, a]).unwrap();
+    let lower = loft_to_point(&section, [0.0, 0.0, -a]).unwrap();
+    let octahedron =
+        solidcore_ops::boolean::boolean(upper, lower, solidcore_ops::boolean::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+    let (record, _) = octahedron.to_record().unwrap();
+    let (b, order) = Body::from_record(&record, true).unwrap();
+    let e: Vec<usize> = (0..order.edges.len()).collect();
+    assert_eq!(e.len(), 12);
+    chamfer(&b, &order, &e, 6.0_f64.sqrt(), ChamferCorner::Mitre).unwrap();
+    let v = b.volume(1e-10).unwrap();
+    let want = 2752.0 / 3.0;
+    assert!((v - want).abs() <= 1e-9 * want, "{v} vs {want}");
+    let area = b.area(1e-10).unwrap();
+    let want_area = 64.0 * 3.0_f64.sqrt() + 192.0 * 2.0_f64.sqrt() + 96.0;
+    assert!(
+        (area - want_area).abs() <= 1e-9 * want_area,
+        "{area} vs {want_area}"
+    );
+    assert_eq!(b.counts().unwrap()[0], 26);
 }
 
 /// The blend corner's chamfer event is the only chamfer corner: with no fix turned on, the box
@@ -1650,6 +1712,20 @@ fn chamfer_notch(b: &Body, picks: &[[f64; 3]]) -> (f64, [usize; 3]) {
     (before - b.volume(1e-12).unwrap(), b.counts().unwrap())
 }
 
+/// `issue_25628_notched_spline_rim.record.json.gz`.
+fn notched_spline_rim() -> solidcore_record::brep::Brep {
+    use std::io::Read as _;
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/issue_25628_notched_spline_rim.record.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
 /// #25628 (stress corpus S4162): a closed spline 1000 x 200 extruded 1, its top rim rounded 0.2,
 /// the notch cut through the round where the outline runs along x at its top, as SolidCraft
 /// 0.54.0 builds it (`issue_25628_notched_spline_rim.record.json.gz`, the chamfer's operand
@@ -1667,17 +1743,8 @@ fn chamfer_notch(b: &Body, picks: &[[f64; 3]]) -> (f64, [usize; 3]) {
 /// (about 0.29 mm^2) about its near rail, sweeping at most `0.29 x 3.35e-4 / 2 = 4.9e-5`.
 #[test]
 fn chamfers_of_a_notch_through_a_rounded_spline_rim_build_in_either_order() {
-    use std::io::Read as _;
     all_fixes();
-    let case = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/data/issue_25628_notched_spline_rim.record.json.gz"
-    );
-    let mut text = String::new();
-    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
-        .read_to_string(&mut text)
-        .unwrap();
-    let record: solidcore_record::brep::Brep = serde_json::from_str(&text).unwrap();
+    let record = notched_spline_rim();
     let rim = 90.000_054_7;
     let want = notch_chamfers_take(rim);
     let [app, chain] = notch_picks(rim).map(|picks| {
@@ -1687,6 +1754,24 @@ fn chamfers_of_a_notch_through_a_rounded_spline_rim_build_in_either_order() {
     assert_eq!(app.1, chain.1);
     assert!((app.0 - chain.0).abs() <= 1e-6, "{} vs {}", app.0, chain.0);
     assert!((app.0 - want).abs() <= 1e-4, "{} vs {want}", app.0);
+}
+
+/// #25628: the edge at (0, -110, 1) of the notched rim, where the round runs on into the top
+/// face, is one a blend refuses as smooth, and the test says so before the blend is tried; the
+/// notch's back edge, its walls square, is not. An index past the order is refused.
+#[test]
+fn a_rounds_edge_with_the_top_face_is_smooth_to_a_blend() {
+    use solidcore_ops::tangent::blend_finds_smooth_ordered;
+    all_fixes();
+    let record = notched_spline_rim();
+    let (b, order) = Body::from_record(&record, true).unwrap();
+    let at = [[0.0, -109.8, 1.0], [0.0, 89.76, 1.0]];
+    let picked = solidcore_ops::pick::edges(&b, &at, 1e-2).unwrap().unwrap();
+    assert_eq!(
+        blend_finds_smooth_ordered(&b, &order, &picked).unwrap(),
+        [true, false]
+    );
+    assert!(blend_finds_smooth_ordered(&b, &order, &[record.edges.len()]).is_err());
 }
 
 /// [`chamfers_of_a_notch_through_a_rounded_spline_rim_build_in_either_order`]'s notch through

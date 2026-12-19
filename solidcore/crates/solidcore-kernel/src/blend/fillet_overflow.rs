@@ -63,6 +63,8 @@ use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::query::brep::{BrepFaceServices, BrepQuery, SideObject, SidedFaceServices};
+use crate::surface::implicit::{AnalyticSupport, Implicit};
+use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::plane::Plane;
 use crate::surface::surface::p2::TsectCurveType;
 use crate::surface::surface::p4::NoObject;
@@ -175,6 +177,274 @@ pub fn outward_plane(k: &Kernel, body: &Brep, f: FaceId) -> Result<(Point3, Vec3
             -normal
         },
     ))
+}
+
+/// The exact analytic surface of a wall continued past a rim (a plane, or a cylinder or
+/// cone), with its outward side facing the exterior of the body.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ContinuedWall {
+    /// A planar wall through `origin` with unit outward normal `outward`.
+    Plane {
+        /// A point of the plane.
+        origin: Point3,
+        /// The unit normal facing away from the material.
+        outward: Vec3,
+    },
+    /// A conical wall (a cylinder for `tan_angle = 0`, as [`Implicit::Cone`]) about
+    /// `(origin, axis)`; `material_inside` is true when the body's material lies inside the
+    /// cone (an outer rim) and false when outside (a bore).
+    Cone {
+        /// The point of the axis where the radius is `radius`.
+        origin: Point3,
+        /// The unit axis.
+        axis: Vec3,
+        /// The radius at `origin`.
+        radius: f64,
+        /// The radius gained per length along `axis` (the tangent of the semi-angle).
+        tan_angle: f64,
+        /// Whether the body's material lies inside the cone.
+        material_inside: bool,
+    },
+}
+
+impl ContinuedWall {
+    /// Reads a planar or analytic cylindrical or conical wall of `body` with its outward
+    /// orientation. Returns `Ok(None)` for faces that are neither planar nor an analytic
+    /// cylinder or cone that continues as itself.
+    ///
+    /// # Errors
+    /// Propagates surface, orientation, and evaluation errors.
+    pub fn of(k: &Kernel, body: &Brep, f: FaceId) -> Result<Option<Self>> {
+        let Some(surface) = face::p2::surface(body, f)? else {
+            return Ok(None);
+        };
+        let Some(outer) = face::p2::outer_faceuse(body, f)? else {
+            return Ok(None);
+        };
+        let orientation = crate::topology::edgeuse::p1::faceuse_orientation(body, outer)?;
+        if let Some((origin, normal)) = plane_of(k, surface)? {
+            let outward = if orientation == OrientType::Same {
+                normal
+            } else {
+                -normal
+            };
+            return Ok(Some(Self::Plane { origin, outward }));
+        }
+        if !OffsetSurface::continues_as_itself(surface) {
+            return Ok(None);
+        }
+        let Some(support) = AnalyticSupport::of(surface) else {
+            return Ok(None);
+        };
+        let Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        } = support.implicit()
+        else {
+            return Ok(None);
+        };
+        let Ok(axis) = axis.unitize() else {
+            return Ok(None);
+        };
+        let domain = face::p2::uv_domain(body, f)?;
+        let mid = domain.evaluate(0.5, 0.5);
+        let p = surface.evaluate_point(k, mid)?;
+        let n_raw = surface.evaluate_normal(k, mid, Side::Left, Side::Left)?;
+        let outward = if orientation == OrientType::Same {
+            n_raw
+        } else {
+            -n_raw
+        };
+        let v = p - origin;
+        let s = v.dot(axis);
+        let radial = v - axis * s;
+        let dot = radial.dot(outward);
+        // (the face is on the cone's side of positive radius)
+        let here = radius + tan_angle * s;
+        if !(here.is_finite() && here > 0.0) || dot.abs() <= EFF_ZERO {
+            return Ok(None);
+        }
+        Ok(Some(Self::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+            material_inside: dot > 0.0,
+        }))
+    }
+
+    /// Signed distance of `point` into the exterior beyond this wall (positive outside the
+    /// continued wall, negative on the material side).
+    #[must_use]
+    pub fn signed_outward_distance(&self, point: Point3) -> f64 {
+        match *self {
+            Self::Plane { origin, outward } => (point - origin).dot(outward),
+            Self::Cone {
+                origin,
+                axis,
+                radius,
+                tan_angle,
+                material_inside,
+            } => {
+                let v = point - origin;
+                let s = v.dot(axis);
+                let r = (v - axis * s).length();
+                let out = (r - (radius + tan_angle * s)) / (1.0 + tan_angle * tan_angle).sqrt();
+                if material_inside {
+                    out
+                } else {
+                    -out
+                }
+            }
+        }
+    }
+
+    /// The unit normal facing away from the material at the point of the continued wall
+    /// nearest `point`; `None` on a cone's axis, where it has none.
+    #[must_use]
+    pub fn outward_normal(&self, point: Point3) -> Option<Vec3> {
+        match *self {
+            Self::Plane { outward, .. } => Some(outward),
+            Self::Cone {
+                origin,
+                axis,
+                tan_angle,
+                material_inside,
+                ..
+            } => {
+                let v = point - origin;
+                let radial = (v - axis * v.dot(axis)).unitize().ok()?;
+                let n = (radial - axis * tan_angle).unitize().ok()?;
+                Some(if material_inside { n } else { -n })
+            }
+        }
+    }
+
+    /// Whether `other` is this wall: the same plane with the same outward side, or the same
+    /// cylinder or cone (axes along one line, the same radius where `other`'s origin lies on
+    /// it, the same opening per length along the axis, material on the same side), to `tol` in
+    /// length and `tol` relative in direction and slope.
+    #[must_use]
+    pub fn same_as(&self, other: &Self, tol: f64) -> bool {
+        match (*self, *other) {
+            (
+                Self::Plane { origin, outward },
+                Self::Plane {
+                    origin: o2,
+                    outward: n2,
+                },
+            ) => {
+                outward.dot(n2) > 0.0
+                    && outward.cross(n2).length() <= tol
+                    && (o2 - origin).dot(outward).abs() <= tol
+            }
+            (
+                Self::Cone {
+                    origin,
+                    axis,
+                    radius,
+                    tan_angle,
+                    material_inside,
+                },
+                Self::Cone {
+                    origin: o2,
+                    axis: a2,
+                    radius: r2,
+                    tan_angle: t2,
+                    material_inside: m2,
+                },
+            ) => {
+                if material_inside != m2 || axis.cross(a2).length() > tol {
+                    return false;
+                }
+                // `other`'s slope read along this wall's axis
+                let t2_here = if axis.dot(a2) < 0.0 { -t2 } else { t2 };
+                let v = o2 - origin;
+                let s = v.dot(axis);
+                let off_axis = (v - axis * s).length();
+                off_axis <= tol
+                    && (tan_angle - t2_here).abs() <= tol
+                    && (radius + tan_angle * s - r2).abs() <= tol
+            }
+            _ => false,
+        }
+    }
+
+    /// Unsigned distance of `point` from the infinite continued wall surface.
+    #[must_use]
+    pub fn distance(&self, point: Point3) -> f64 {
+        self.signed_outward_distance(point).abs()
+    }
+}
+
+/// Whether edge `e` of `eb` lies on the infinite continued wall `wall` within `tol`, checked
+/// at five points along the edge (as [`edge_on_surface`] checks a face's surface).
+///
+/// # Errors
+/// [`BlendFailure::OverflowInputMissing`] for an edge without a curve; those of evaluation.
+pub fn edge_on_continued_wall(
+    k: &Kernel,
+    eb: &Brep,
+    e: EdgeId,
+    wall: &ContinuedWall,
+    tol: f64,
+) -> Result<bool> {
+    let curve = edge::curve(eb, e)?.ok_or_else(|| input_missing(OverflowInput::EdgeCurve))?;
+    let ivl = edge::interval(eb, e)?;
+    let mut on = true;
+    let mut i = 0_u32;
+    while i <= 4 && on {
+        let p = curve.evaluate_point(k, ivl.evaluate(f64::from(i) / 4.0))?;
+        i += 1;
+        on = wall.distance(p) <= tol;
+    }
+    Ok(on)
+}
+
+/// Continues a cylindrical or conical wall face `f` of `body` ([`ContinuedWall::Cone`]) along
+/// its axis so its analytic surface domain covers all `points` (plus a small axial margin) as
+/// well as the face itself.
+///
+/// # Errors
+/// Propagates surface continuation and evaluation errors.
+pub fn continued_cone_covering(
+    k: &Kernel,
+    body: &Brep,
+    f: FaceId,
+    origin: Point3,
+    axis: Vec3,
+    radius: f64,
+    tan_angle: f64,
+    points: &[Point3],
+    tol: f64,
+) -> Result<Surface> {
+    let surface =
+        face::p2::surface(body, f)?.ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
+    let domain = face::p2::uv_domain(body, f)?;
+    let p_mid = surface.evaluate_point(k, domain.evaluate(0.5, 0.5))?;
+    let v_mid = p_mid - origin;
+    let s_mid = v_mid.dot(axis);
+    let radial = (v_mid - axis * s_mid).unitize()?;
+    let (mut s_min, mut s_max) = (s_mid, s_mid);
+    for &p in points {
+        let s = (p - origin).dot(axis);
+        s_min = smos_min(s_min, s);
+        s_max = smos_max(s_max, s);
+    }
+    let margin = 0.05 * smos_max(s_max - s_min, 1.0) + 10.0 * tol;
+    let at = |s: f64| origin + axis * s + radial * (radius + tan_angle * s);
+    let targets = [at(s_min - margin), at(s_max + margin)];
+    let continued =
+        crate::blend::fillet_cliff_overflow::continued_surface(k, body, f, &targets, tol)?;
+    if !continued.gap.is_finite() || continued.gap > 10.0 * tol {
+        return Err(SolidError::blend(
+            OP,
+            BlendFailure::OverflowPointDoesNotDrop(OverflowDrop::ContinuedConeExtent),
+        ));
+    }
+    Ok(continued.surface)
 }
 
 /// `sm_DistanceToSurface`: the distance from `point` to face `f`'s surface: to its plane
@@ -297,6 +567,46 @@ pub fn creases(
         &other,
         &other_domain,
         [true, true],
+        Some(tol),
+        None,
+    )?;
+    let mut out = Vec::new();
+    for (i, curve) in all.curves_3d.iter().enumerate() {
+        if all.curve_types.get(i) == Some(&TsectCurveType::Touching) {
+            continue;
+        }
+        out.push(curve.copy(k)?);
+    }
+    Ok(out)
+}
+
+/// The curves where sheet face `sheet` of `sheet_b` meets an already-continued free surface
+/// `other` over `other`'s natural UV domain, excluding touching points.
+///
+/// # Errors
+/// [`BlendFailure::OverflowInputMissing`] for a sheet face without a surface; those of the
+/// surface intersection.
+pub fn creases_with_surface(
+    k: &Kernel,
+    sheet_b: &mut Brep,
+    sheet: FaceId,
+    other: &Surface,
+    tol: f64,
+) -> Result<Vec<Curve>> {
+    let sheet_surface = face::p2::surface(sheet_b, sheet)?
+        .ok_or_else(|| input_missing(OverflowInput::FaceSurface))?
+        .clone_for_evaluation()?;
+    let sheet_domain = face::p2::uv_domain(sheet_b, sheet)?;
+    let other_domain = other.natural_uv_domain_with_nurb(k)?;
+    let mut sided = SidedFaceServices(vec![BrepFaceServices::new(sheet_b)]);
+    let all = sheet_surface.global_surface_intersect_with_context(
+        k,
+        [Some(SideObject(0, CacheObject::Surface(sheet))), None],
+        &mut sided,
+        &sheet_domain,
+        other,
+        &other_domain,
+        [true, false],
         Some(tol),
         None,
     )?;
@@ -976,11 +1286,84 @@ pub fn extend(
         let curve = &rail.curve;
         let all = curve.natural_interval();
         let classes = classify_free_curve_on_face(k, target, f, curve, all, tol, true)?;
-        for class in classes {
+        let n_classes = classes.len();
+        for (ci, class) in classes.iter().enumerate() {
             if class.mid != PointClassType::Unknown {
                 continue;
             }
-            let run = class.interval;
+            let mut run = class.interval;
+            let mut start_class = class.start;
+            let mut end_class = class.end;
+            // A crease on a continued cliff that meets the rim tangentially (such as a torus
+            // round tangent to the top face) stays within `tol` of the rim edge for a short
+            // tip before the exact rail endpoint, so `classify_free_curve_on_face` marks that
+            // tip as `Edge` on the rim. Absorb leading/trailing rim-edge tips back to the
+            // curve's exact ends so the extension meets the imprinted rim edge without a gap.
+            if let Some(rim) = continued_rim {
+                let on_rim_edge = |(pc, id): (PointClassType, Option<EdgeId>)| match pc {
+                    PointClassType::Edge => id.is_some_and(|edge_id| rim.contains(&edge_id)),
+                    PointClassType::Vertex => true,
+                    _ => false,
+                };
+                if let (PointClassType::Edge, Some(e)) = start_class {
+                    if rim.contains(&e) && ci > 0 {
+                        let mut k0 = ci;
+                        while k0 > 0 {
+                            let Some(prev) = classes.get(k0 - 1) else {
+                                break;
+                            };
+                            if prev.mid == PointClassType::Edge
+                                && on_rim_edge(prev.start)
+                                && on_rim_edge(prev.end)
+                            {
+                                k0 -= 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if k0 == 0 {
+                            if let Some(first) = classes.first() {
+                                run = Extent1d::from_min_max(first.interval.min(), run.max());
+                                start_class = match first.start {
+                                    (PointClassType::Edge, Some(e0)) if rim.contains(&e0) => {
+                                        (PointClassType::Edge, Some(e0))
+                                    }
+                                    _ => (PointClassType::Edge, Some(e)),
+                                };
+                            }
+                        }
+                    }
+                }
+                if let (PointClassType::Edge, Some(e)) = end_class {
+                    if rim.contains(&e) && ci + 1 < n_classes {
+                        let mut k1 = ci + 1;
+                        while k1 < n_classes {
+                            let Some(next) = classes.get(k1) else {
+                                break;
+                            };
+                            if next.mid == PointClassType::Edge
+                                && on_rim_edge(next.start)
+                                && on_rim_edge(next.end)
+                            {
+                                k1 += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if k1 == n_classes {
+                            if let Some(last) = classes.last() {
+                                run = Extent1d::from_min_max(run.min(), last.interval.max());
+                                end_class = match last.end {
+                                    (PointClassType::Edge, Some(e1)) if rim.contains(&e1) => {
+                                        (PointClassType::Edge, Some(e1))
+                                    }
+                                    _ => (PointClassType::Edge, Some(e)),
+                                };
+                            }
+                        }
+                    }
+                }
+            }
             let a = curve.evaluate_point(k, run.min())?;
             let bb = curve.evaluate_point(k, run.max())?;
             if a.distance(bb) <= tol {
@@ -1002,7 +1385,7 @@ pub fn extend(
                 vertices: [None, None],
                 crosses: [None, None],
             };
-            let classes_at = [class.start, class.end];
+            let classes_at = [start_class, end_class];
             let params = [run.min(), run.max()];
             for (slot, (&t, &(pc, cross))) in params.iter().zip(classes_at.iter()).enumerate() {
                 let near = EFF_ZERO_SQRT * smos_max(1.0, all.length());
@@ -1061,7 +1444,31 @@ pub fn extend(
             ExtendSurface::Planar { at, normal, x, y }
         }
         None if allow_curved => {
-            let cloned = surface.clone_for_evaluation()?;
+            let cloned = if fills_void {
+                if let Some(ContinuedWall::Cone {
+                    origin,
+                    axis,
+                    radius,
+                    tan_angle,
+                    ..
+                }) = ContinuedWall::of(k, target, f)?
+                {
+                    let mut pts = Vec::new();
+                    for r in &runs {
+                        pts.push(r.ends[0]);
+                        pts.push(r.ends[1]);
+                        let ivl = r.curve.natural_interval();
+                        pts.push(r.curve.evaluate_point(k, ivl.evaluate(0.5))?);
+                    }
+                    continued_cone_covering(
+                        k, target, f, origin, axis, radius, tan_angle, &pts, tol,
+                    )?
+                } else {
+                    surface.clone_for_evaluation()?
+                }
+            } else {
+                surface.clone_for_evaluation()?
+            };
             let natural = cloned.natural_uv_domain_with_nurb(k)?;
             let (fu0, fu1) = face::p2::faceuses(target, f)?;
             let same_fu = [fu0, fu1].into_iter().flatten().find(|&fu| {
@@ -1625,6 +2032,254 @@ fn takes_off(
     Ok(belongs)
 }
 
+/// Certified azimuth change of `bs` over `ivl` about `(origin, axis)`, using the rational
+/// B-spline convex-hull property (`w_i > 0`): each sub-interval is accepted only when every
+/// control point's radial vector lies strictly inside the open half-plane `{r · u_ref > 0}`,
+/// proving `|Δθ| < π` (strictly less than half a period) before calling `atan2`. Sub-intervals
+/// failing that certificate are bisected iteratively up to `MAX_DEPTH`; if the bound cannot be
+/// established (for example, a curve passing through or within tolerance of a cone's apex),
+/// returns `Ok(None)` so callers fall back instead of refusing.
+fn certified_azimuth_delta(
+    bs: &BSplineCurve,
+    ivl: Extent1d,
+    origin: Vec3,
+    axis: Vec3,
+    tol: f64,
+) -> Result<Option<f64>> {
+    const MAX_DEPTH: u8 = 12;
+    let mut stack: Vec<(Extent1d, u8)> = vec![(ivl, 0)];
+    let mut total = 0.0_f64;
+    let nat = bs.natural_interval();
+    while let Some((sub_ivl, depth)) = stack.pop() {
+        let mut sub = bs.clone_exact();
+        if sub_ivl.min() > nat.min() + EFF_ZERO || sub_ivl.max() < nat.max() - EFF_ZERO {
+            let mut trim_ivl = sub_ivl;
+            sub.trim_with_zone_tol(&mut trim_ivl, TrimMode::Silent, tol)?;
+        }
+        let (pts, weights) = sub.control_polygon()?;
+        let weights_pos = weights.iter().all(|&w| w > 0.0 && w.is_finite());
+        let radial = |p: Point3| -> Vec3 {
+            let v = p - origin;
+            v - axis * v.dot(axis)
+        };
+        let certified = if weights_pos {
+            if let (Some(&p_first), Some(&p_last)) = (pts.first(), pts.last()) {
+                let r0 = radial(p_first);
+                let r1 = radial(p_last);
+                let l0 = r0.length();
+                let l1 = r1.length();
+                if l0 > tol && l1 > tol {
+                    let u_sum = r0 * (1.0 / l0) + r1 * (1.0 / l1);
+                    let ul = u_sum.length();
+                    if ul > EFF_ZERO_SQRT {
+                        let u_ref = u_sum * (1.0 / ul);
+                        if pts.iter().all(|&p| radial(p).dot(u_ref) > 0.0) {
+                            Some(crate::math::det::atan2(r0.cross(r1).dot(axis), r0.dot(r1)))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(delta) = certified {
+            total += delta;
+        } else if depth < MAX_DEPTH {
+            let mid = sub_ivl.evaluate(0.5);
+            stack.push((Extent1d::from_min_max(mid, sub_ivl.max()), depth + 1));
+            stack.push((Extent1d::from_min_max(sub_ivl.min(), mid), depth + 1));
+        } else {
+            return Ok(None);
+        }
+    }
+    Ok(Some(total))
+}
+
+/// Certified minor (poloidal) winding change of `bs` over `ivl` on a torus `(centre, axis, major)`:
+/// each sub-interval is accepted only when (a) its azimuth lies in a half-plane `{r · u_ref > 0}`
+/// and (b) the 2D bounding box `[min(r_i · u_ref) - major, max(||r_i||) - major] × [min h_i, max h_i]`
+/// (a certified superset of `(ρ(p) - major, h(p))` for all `p` in the convex hull) lies strictly in
+/// the open half-plane `{m · m_ref > 0}`, proving `|Δφ| < π`. Returns `Ok(None)` when a step
+/// cannot be certified after `MAX_DEPTH` bisections.
+fn certified_torus_minor_delta(
+    bs: &BSplineCurve,
+    ivl: Extent1d,
+    centre: Vec3,
+    axis: Vec3,
+    major: f64,
+    tol: f64,
+) -> Result<Option<f64>> {
+    const MAX_DEPTH: u8 = 12;
+    let mut stack: Vec<(Extent1d, u8)> = vec![(ivl, 0)];
+    let mut total = 0.0_f64;
+    let nat = bs.natural_interval();
+    while let Some((sub_ivl, depth)) = stack.pop() {
+        let mut sub = bs.clone_exact();
+        if sub_ivl.min() > nat.min() + EFF_ZERO || sub_ivl.max() < nat.max() - EFF_ZERO {
+            let mut trim_ivl = sub_ivl;
+            sub.trim_with_zone_tol(&mut trim_ivl, TrimMode::Silent, tol)?;
+        }
+        let (pts, weights) = sub.control_polygon()?;
+        let weights_pos = weights.iter().all(|&w| w > 0.0 && w.is_finite());
+        let mut certified = None;
+        if weights_pos {
+            if let (Some(&p_first), Some(&p_last)) = (pts.first(), pts.last()) {
+                let decomp = |p: Point3| -> (Vec3, f64) {
+                    let v = p - centre;
+                    let h = v.dot(axis);
+                    (v - axis * h, h)
+                };
+                let (r0, h0) = decomp(p_first);
+                let (r1, h1) = decomp(p_last);
+                let (l0, l1) = (r0.length(), r1.length());
+                if l0 > tol && l1 > tol {
+                    let u_sum = r0 * (1.0 / l0) + r1 * (1.0 / l1);
+                    let ul = u_sum.length();
+                    if ul > EFF_ZERO_SQRT {
+                        let u_ref = u_sum * (1.0 / ul);
+                        let mut min_rho = f64::INFINITY;
+                        let mut max_rho = f64::NEG_INFINITY;
+                        let mut min_h = f64::INFINITY;
+                        let mut max_h = f64::NEG_INFINITY;
+                        let mut az_ok = true;
+                        for &p in &pts {
+                            let (r, h) = decomp(p);
+                            let proj = r.dot(u_ref);
+                            if proj <= 0.0 {
+                                az_ok = false;
+                                break;
+                            }
+                            min_rho = min_rho.min(proj);
+                            max_rho = max_rho.max(r.length());
+                            min_h = min_h.min(h);
+                            max_h = max_h.max(h);
+                        }
+                        if az_ok {
+                            let m0 = Vec2::new(l0 - major, h0);
+                            let m1 = Vec2::new(l1 - major, h1);
+                            let (ml0, ml1) = (m0.length(), m1.length());
+                            if ml0 > tol && ml1 > tol {
+                                let m_sum = m0 * (1.0 / ml0) + m1 * (1.0 / ml1);
+                                let ml = m_sum.length();
+                                if ml > EFF_ZERO_SQRT {
+                                    let m_ref = m_sum * (1.0 / ml);
+                                    let corners = [
+                                        Vec2::new(min_rho - major, min_h),
+                                        Vec2::new(min_rho - major, max_h),
+                                        Vec2::new(max_rho - major, min_h),
+                                        Vec2::new(max_rho - major, max_h),
+                                    ];
+                                    if corners.iter().all(|c| c.dot(m_ref) > 0.0) {
+                                        certified = Some(crate::math::det::atan2(
+                                            m0.x * m1.y - m0.y * m1.x,
+                                            m0.dot(m1),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(delta) = certified {
+            total += delta;
+        } else if depth < MAX_DEPTH {
+            let mid = sub_ivl.evaluate(0.5);
+            stack.push((Extent1d::from_min_max(mid, sub_ivl.max()), depth + 1));
+            stack.push((Extent1d::from_min_max(sub_ivl.min(), mid), depth + 1));
+        } else {
+            return Ok(None);
+        }
+    }
+    Ok(Some(total))
+}
+
+/// Whether a single closed loop `lp` is certified to wrap a full period around a periodic
+/// direction of `surface` (non-zero winding number on a cylinder, cone, or torus). A single
+/// non-contractible loop on a periodic surface does not bound a compact face on `surface`
+/// (#33398). Where winding cannot be certified (a curve without a B-spline part, or a step
+/// reaching a cone's apex), returns `Ok(false)` so the candidate falls back to `curved_loop_ccw`
+/// without refusing valid input.
+fn loop_wraps_periodic(
+    k: &Kernel,
+    surface: &Surface,
+    natural: &Extent2d,
+    lp: &[LoopCurve],
+    tol: f64,
+) -> Result<bool> {
+    use crate::nurbs::b_spline_surface::p1::SurfParamType;
+    let per_u = surface.is_periodic(k, natural, SurfParamType::U)?;
+    let per_v = surface.is_periodic(k, natural, SurfParamType::V)?;
+    if !per_u && !per_v {
+        return Ok(false);
+    }
+    let Some(rec) = crate::surface::recognise::analytic_of(k, surface, tol)? else {
+        return Ok(false);
+    };
+    match rec.implicit {
+        Implicit::Cone { origin, axis, .. } => {
+            let mut total = 0.0_f64;
+            for lc in lp {
+                let ivl = lc.curve.natural_interval();
+                let Some(bs) = lc.curve.bspline_part(k)? else {
+                    return Ok(false);
+                };
+                let Some(delta) = certified_azimuth_delta(&bs, ivl, origin, axis, tol)? else {
+                    return Ok(false);
+                };
+                total += if lc.orient == OrientType::Same {
+                    delta
+                } else {
+                    -delta
+                };
+            }
+            Ok(total.abs() > crate::math::PI)
+        }
+        Implicit::Torus {
+            centre,
+            axis,
+            major,
+            ..
+        } => {
+            let mut total_az = 0.0_f64;
+            let mut total_minor = 0.0_f64;
+            for lc in lp {
+                let ivl = lc.curve.natural_interval();
+                let Some(bs) = lc.curve.bspline_part(k)? else {
+                    return Ok(false);
+                };
+                let sign = if lc.orient == OrientType::Same {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let Some(delta_az) = certified_azimuth_delta(&bs, ivl, centre, axis, tol)? else {
+                    return Ok(false);
+                };
+                let Some(delta_minor) =
+                    certified_torus_minor_delta(&bs, ivl, centre, axis, major, tol)?
+                else {
+                    return Ok(false);
+                };
+                total_az += sign * delta_az;
+                total_minor += sign * delta_minor;
+            }
+            Ok(total_az.abs() > crate::math::PI || total_minor.abs() > crate::math::PI)
+        }
+        // Simple closed loops on a plane or sphere are always contractible.
+        Implicit::Plane { .. } | Implicit::Sphere { .. } => Ok(false),
+    }
+}
+
 /// Curved-surface counterpart of [`takes_off`]: establishes loop orientation exactly from the
 /// parent face's `OrientType::Same` boundary edgeuses ([`curved_loop_ccw`]), steps onto `surface`
 /// beside the chain's middle (rejecting the candidate if the probe does not drop onto `surface`),
@@ -1646,10 +2301,25 @@ fn takes_off_on_surface(
     blended: &[EdgeId],
     fills_void: bool,
 ) -> Result<Option<bool>> {
+    if loop_wraps_periodic(k, surface, natural, &ext.lp, target.tolerance())? {
+        return Ok(None);
+    }
     let Some(ccw) = curved_loop_ccw(k, target, same_fu_eus, boundary, &ext.lp)? else {
         return Ok(None);
     };
-    let &(r, rev) = chain.first().ok_or_else(|| null_defect(CHAIN_RUNS))?;
+    // Probe the chain's longest run so a short end-cap closing edge does not mask the main
+    // fillet crease when judging which side of the chain faces the blended edge (#33398).
+    let mut best: Option<(f64, usize, bool)> = None;
+    for &(idx, rv) in chain {
+        let run = runs.get(idx).ok_or_else(|| null_defect(CHAIN_RUNS))?;
+        let chord = run.ends[0].distance(run.ends[1]);
+        if best.is_none_or(|(len, _, _)| chord > len) {
+            best = Some((chord, idx, rv));
+        }
+    }
+    let Some((_, r, rev)) = best else {
+        return Err(null_defect(CHAIN_RUNS));
+    };
     let mid_run = runs.get(r).ok_or_else(|| null_defect(CHAIN_RUNS))?;
     let ivl = mid_run.curve.natural_interval();
     let d = mid_run
@@ -1840,7 +2510,52 @@ pub fn make_extension_face(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::primitive::api_primitives::create_box;
+    use crate::primitive::api_primitives::{create_box, create_cylindrical_box};
+
+    #[test]
+    fn continued_wall_classifies_planes_outer_cylinders_and_bores() -> Result<()> {
+        let mut kernel = Kernel::default();
+        let sector = create_cylindrical_box(&mut kernel, Point3::ZERO, 10.0, 4.0, 9.0, 0.0, 90.0)?;
+        let mut planes = 0_usize;
+        let mut outer_cyl: Option<ContinuedWall> = None;
+        let mut inner_cyl: Option<ContinuedWall> = None;
+        for f in sector.faces().ids() {
+            match ContinuedWall::of(&kernel, &sector, f)? {
+                Some(ContinuedWall::Plane { .. }) => planes += 1,
+                Some(
+                    wall @ ContinuedWall::Cone {
+                        radius,
+                        material_inside,
+                        ..
+                    },
+                ) => {
+                    if (radius - 9.0).abs() < 1e-6 {
+                        assert!(
+                            material_inside,
+                            "outer cylinder should keep material inside"
+                        );
+                        outer_cyl = Some(wall);
+                    } else if (radius - 4.0).abs() < 1e-6 {
+                        assert!(!material_inside, "inner bore should keep material outside");
+                        inner_cyl = Some(wall);
+                    }
+                }
+                None => {}
+            }
+        }
+        assert_eq!(planes, 4, "sector should have 4 planar faces");
+        let outer = outer_cyl.expect("outer cylindrical wall");
+        let inner = inner_cyl.expect("inner cylindrical bore");
+        // Signed outward distance is positive outside the material, negative inside, zero on wall.
+        assert!((outer.signed_outward_distance(Point3::new(11.0, 0.0, 5.0)) - 2.0).abs() < 1e-9);
+        assert!((outer.signed_outward_distance(Point3::new(9.0, 0.0, 5.0))).abs() < 1e-9);
+        assert!((outer.signed_outward_distance(Point3::new(6.0, 0.0, 5.0)) + 3.0).abs() < 1e-9);
+
+        assert!((inner.signed_outward_distance(Point3::new(2.0, 0.0, 5.0)) - 2.0).abs() < 1e-9);
+        assert!((inner.signed_outward_distance(Point3::new(4.0, 0.0, 5.0))).abs() < 1e-9);
+        assert!((inner.signed_outward_distance(Point3::new(6.0, 0.0, 5.0)) + 2.0).abs() < 1e-9);
+        Ok(())
+    }
 
     #[test]
     fn a_boundary_probe_is_not_proved_outside() -> Result<()> {
@@ -1869,6 +2584,86 @@ mod tests {
         assert_eq!(
             material_location(&kernel, &mut target, Point3::new(5.0, 5.0, 5.0))?,
             MaterialLocation::Unknown
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cone_overflow_loop_through_apex_falls_back_instead_of_refusing() -> Result<()> {
+        use crate::curve::curve::p2::CurveKind;
+        use crate::primitive::api_primitives::create_cone;
+        use crate::surface::surface::SurfaceKind;
+
+        let mut kernel = Kernel::default();
+        let cone = create_cone(&mut kernel, Point3::ZERO, 10.0, 0.0, 10.0)?;
+        let cone_face = cone
+            .faces()
+            .ids()
+            .find(|&f| {
+                cone.face(f)
+                    .ok()
+                    .and_then(|rec| rec.surface.as_ref())
+                    .is_some_and(|s| matches!(s.kind(), SurfaceKind::Cone(_)))
+            })
+            .expect("conical face");
+        let surface = cone
+            .face(cone_face)?
+            .surface
+            .as_ref()
+            .expect("cone surface")
+            .clone_for_evaluation()?;
+        let natural = surface.natural_uv_domain_with_nurb(&kernel)?;
+        let tol = cone.tolerance();
+
+        let line = |a: Point3, b: Point3| -> Result<LoopCurve> {
+            let bs = BSplineCurve::create_line_segment(3, a, b)?;
+            Ok(LoopCurve {
+                curve: Curve::new(CurveKind::BSpline(bs)),
+                orient: OrientType::Same,
+            })
+        };
+
+        // 1. A closed loop on the cone passing directly through the apex (0, 0, 10): radial
+        // distance vanishes at the apex, so azimuth winding cannot be certified; must fall back
+        // to `Ok(false)` (never refuse with an error) so `takes_off_on_surface` reaches
+        // `curved_loop_ccw` as on main.
+        let apex = Point3::new(0.0, 0.0, 10.0);
+        let p0 = Point3::new(10.0, 0.0, 0.0);
+        let p1 = Point3::new(0.0, 10.0, 0.0);
+        let apex_loop = vec![line(p0, apex)?, line(apex, p1)?, line(p1, p0)?];
+        assert!(
+            !loop_wraps_periodic(&kernel, &surface, &natural, &apex_loop, tol)?,
+            "uncertain cone loop through apex must fall back as non-wrapping"
+        );
+
+        // 2. A full-circumference loop staying clear of the apex is still certified as wrapping.
+        let q = [
+            Point3::new(10.0, 0.0, 0.0),
+            Point3::new(0.0, 10.0, 0.0),
+            Point3::new(-10.0, 0.0, 0.0),
+            Point3::new(0.0, -10.0, 0.0),
+        ];
+        let wrap_loop = vec![
+            line(q[0], q[1])?,
+            line(q[1], q[2])?,
+            line(q[2], q[3])?,
+            line(q[3], q[0])?,
+        ];
+        assert!(
+            loop_wraps_periodic(&kernel, &surface, &natural, &wrap_loop, tol)?,
+            "full-period loop clear of the apex must remain certified as wrapping"
+        );
+
+        // 3. A contractible loop clear of the apex is certified as not wrapping.
+        let patch_loop = vec![
+            line(Point3::new(10.0, 0.0, 0.0), Point3::new(5.0, 0.0, 5.0))?,
+            line(Point3::new(5.0, 0.0, 5.0), Point3::new(0.0, 5.0, 5.0))?,
+            line(Point3::new(0.0, 5.0, 5.0), Point3::new(0.0, 10.0, 0.0))?,
+            line(Point3::new(0.0, 10.0, 0.0), Point3::new(10.0, 0.0, 0.0))?,
+        ];
+        assert!(
+            !loop_wraps_periodic(&kernel, &surface, &natural, &patch_loop, tol)?,
+            "contractible patch loop clear of the apex must not wrap"
         );
         Ok(())
     }

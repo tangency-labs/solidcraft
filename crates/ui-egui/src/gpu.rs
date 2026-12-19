@@ -312,7 +312,8 @@ mod cpu_picture_tests {
         s.execute("solid.box", &serde_json::json!({"length": 20, "width": 20, "height": 20})).unwrap();
         let cam = solidcraft_engine::view::home_camera(&s).unwrap();
         // As a library card draws it (`home::cutout`): no grid or axes.
-        let guides = solidcraft_engine::view::Guides { grid: false, axes: false };
+        let guides =
+            solidcraft_engine::view::Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
         let mut scene = solidcraft_engine::view::scene_with_guides(&s, &cam, &s.section, guides).unwrap();
         let backdrop = super::cpu_picture(&scene, &cam, 64, 64);
         assert_eq!(backdrop.rgba[3], 255, "with a backdrop, every pixel is opaque");
@@ -540,7 +541,7 @@ mod test_support {
 pub(crate) use test_support::{EguiFixture, test_picture_renderer};
 
 /// The shader's analysis colours and flags for the theme's colours.
-pub fn analysis_colors(c: &solidcraft_color::AnalysisColors) -> [f32; 36] {
+pub fn analysis_colors(c: &solidcraft_color::AnalysisColors) -> [f32; 44] {
     solidcraft_viewport_gpu::view::analysis_colors(c)
 }
 
@@ -652,7 +653,7 @@ pub(crate) fn render_offscreen(
     size: u32,
     tess: Option<&str>,
     analysis: [f32; 8],
-    colors: [f32; 36],
+    colors: [f32; 44],
 ) -> Option<Vec<u8>> {
     offscreen(
         scene,
@@ -701,7 +702,7 @@ pub(crate) fn render_product_offscreen(
             product: true,
             srgb,
             analysis: [0.0; 8],
-            analysis_colors: [0.0; 36],
+            analysis_colors: [0.0; 44],
             ssaa: 1.0,
             ao_radius: 0.0,
             ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
@@ -720,7 +721,7 @@ struct Offscreen<'a> {
     product: bool,
     srgb: bool,
     analysis: [f32; 8],
-    analysis_colors: [f32; 36],
+    analysis_colors: [f32; 44],
     ssaa: f32,
     ao_radius: f32,
     ao_samples: u32,
@@ -756,7 +757,7 @@ pub(crate) fn render_offscreen_preview(
             product: false,
             srgb: false,
             analysis: [0.0; 8],
-            analysis_colors: [0.0; 36],
+            analysis_colors: [0.0; 44],
             ssaa: 1.0,
             ao_radius: 0.0,
             ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
@@ -789,7 +790,7 @@ pub(crate) fn render_ao_offscreen(
             product: false,
             srgb: false,
             analysis: [0.0; 8],
-            analysis_colors: [0.0; 36],
+            analysis_colors: [0.0; 44],
             ssaa: 1.0,
             ao_radius,
             ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
@@ -822,7 +823,7 @@ pub(crate) fn render_offscreen_ssaa(
             product: false,
             srgb: false,
             analysis: [0.0; 8],
-            analysis_colors: [0.0; 36],
+            analysis_colors: [0.0; 44],
             ssaa,
             ao_radius: 0.0,
             ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
@@ -857,7 +858,7 @@ pub(crate) fn render_offscreen_ao(
             product: false,
             srgb: false,
             analysis: [0.0; 8],
-            analysis_colors: [0.0; 36],
+            analysis_colors: [0.0; 44],
             ssaa: 1.0,
             ao_radius,
             ao_samples,
@@ -878,7 +879,7 @@ pub(crate) fn render_offscreen_layers(
     size: u32,
     tess: Option<&str>,
     analysis: [f32; 8],
-    colors: [f32; 36],
+    colors: [f32; 44],
 ) -> Option<Vec<u8>> {
     offscreen_layers(
         scene,
@@ -976,6 +977,7 @@ fn offscreen_layers(
         ao_radius,
         ao_samples,
         occlusion: false,
+        coarse_lod_px: None,
         edge_px: solidcraft_viewport_gpu::view::EDGE_PX,
         ssaa,
         sky: [0.0; 4],

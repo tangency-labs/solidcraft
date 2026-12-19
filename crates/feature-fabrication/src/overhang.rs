@@ -107,7 +107,7 @@ impl Cut {
 }
 
 fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option<FaceReport>, ()> {
-    let bounds = body.face_normal_angle_interval(face, cut.direction).ok().flatten();
+    let bounds = body.face_normal_angle_interval_on_rounds(face, cut.direction).ok().flatten();
     if bounds.is_some_and(|[_, high]| high <= std::f64::consts::FRAC_PI_2 + cut.limit + ANGLE_ROUNDOFF) {
         return Ok(None);
     }
@@ -167,7 +167,7 @@ fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option
                 Some(line_area)
             })?
         };
-        // A face reaches here only when `face_normal_angle_interval` did not prove it
+        // A face reaches here only when `face_normal_angle_interval_on_rounds` did not prove it
         // overhang-free. Keep a zero quadrature estimate in `unchecked_faces` rather than
         // classifying an unproved face as clean.
         if !(area.is_finite() && area > 0.0) {
@@ -684,6 +684,24 @@ mod tests {
         let up = report_body(&block, DEFAULTS, bounds.min.z)?;
         assert!(up.faces.is_empty(), "{up:?}");
         assert!(up.unchecked_faces.is_empty(), "{up:?}");
+        Ok(())
+    }
+
+    /// #31821: the round on a cylinder's top rim is a whole turn of a torus, whose normals all
+    /// point level or up. It is checked and clear; the same round on the bottom rim is measured.
+    #[test]
+    fn a_round_on_a_cylinders_top_rim_is_checked_and_the_bottom_rims_is_measured() -> Result<()> {
+        let disc = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 10.0)?;
+        let top = fillet(&disc, &[Vec3::new(10.0, 0.0, 10.0)], 2.0)?;
+        let up = report_body(&top, Settings { angle_tolerance_deg: 0.05, ..DEFAULTS }, 0.0)?;
+        assert!(up.unchecked_faces.is_empty(), "{up:?}");
+        assert!(up.faces.is_empty(), "{up:?}");
+
+        let bottom = fillet(&disc, &[Vec3::new(10.0, 0.0, 0.0)], 2.0)?;
+        let under = report_body(&bottom, Settings { angle_tolerance_deg: 0.05, ..DEFAULTS }, 0.0)?;
+        assert!(under.unchecked_faces.is_empty(), "{under:?}");
+        let [row] = under.faces.as_slice() else { panic!("expected the round alone in {under:?}") };
+        assert!((row.area_mm2 - 85.208).abs() < 0.01, "{row:?}");
         Ok(())
     }
 

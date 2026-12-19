@@ -184,6 +184,8 @@ pub struct Harness {
     /// The app's request queue, opened by the first queued request.
     queue: Option<std::sync::mpsc::Sender<ControlRequest>>,
     time: f64,
+    /// How long each frame takes, in seconds: 1/60, or more to stand for a slow window.
+    pub frame_seconds: f64,
     size: egui::Vec2,
     /// The pixels per point of the screen the window is on, as the platform reports it for each
     /// screen (none: not reported, and egui takes 1).
@@ -220,6 +222,13 @@ impl Drop for Harness {
 fn new_app() -> Box<SolveApp> {
     let mut app = Box::new(SolveApp::new(Session::default(), Services::default()));
     app.preferences.my_library_folder.clear();
+    // Nor does a frame read the developer's own opt-out: a scenario starts with statistics as a
+    // user who set nothing has them (#34469).
+    #[cfg(feature = "usage-stats")]
+    #[cfg(feature = "usage-stats")]
+    {
+        app.usage.env_off = false;
+    }
     app
 }
 
@@ -245,6 +254,7 @@ impl Harness {
             next_file: Rc::new(RefCell::new(None)),
             queue: None,
             time: 0.0,
+            frame_seconds: 1.0 / 60.0,
             size: egui::vec2(1600.0, 1000.0),
             screen_scale: None,
             window_unfocused: false,
@@ -257,6 +267,10 @@ impl Harness {
         // do. No test here is about the time limit; the engine's and the runtime's tests are.
         #[cfg(test)]
         h.app.session.plugin_state.set_time_limit_clock_stopped(true);
+        // Test-owned plugins folder, empty until a test fills it: never the plugins the developer
+        // has installed, which would join every test's Plugins menu, ribbon and panels. A test
+        // with plugins of its own names their folder (`use_plugins_dir`).
+        h.app.session.plugin_state.plugins_dir = Some(h.dir.join("plugins"));
         WIDTHS.with(|m| m.borrow_mut().clear());
         h.install();
         h.ctx.enable_accesskit();
@@ -294,7 +308,7 @@ impl Harness {
     /// frames can take longer than the message's six seconds, and the message a step posted would
     /// be gone before the next step checks it. On the harness clock it lasts 360 frames.
     fn tick(&mut self) {
-        self.time = self.time.max(self.ctx.input(|i| i.time)) + 1.0 / 60.0;
+        self.time = self.time.max(self.ctx.input(|i| i.time)) + self.frame_seconds;
         self.stamp_status_clock();
     }
 
@@ -409,6 +423,8 @@ impl Harness {
             || crate::pattern_skip::busy(&self.app)
             || !crate::drawing_jobs::idle(&self.app)
             || crate::drawing_workspace::drawing_settings::looking(&self.app)
+            // The Form's source curves: their "Updating preview…" line moves the panel's rows.
+            || crate::forms_prototype::source_curves_busy(&self.app)
             // A step solving, unless the study plays on (a looping study never ends).
             || (crate::motion_study_job::solving(&self.app).is_some() && !crate::dialogs_motion::playing(&self.app))
     }
@@ -587,6 +603,9 @@ impl Harness {
             // The sketch palette's options scroll the same way (see `palette_options_hiding`). Any
             // other widget in that band (the card's own header, or another card) only scrolls the
             // options to their end before it is clicked.
+            if self.ctx.layer_id_at(at).is_some_and(|layer| matches!(layer.order, egui::Order::Foreground | egui::Order::Tooltip)) {
+                return Ok(point);
+            }
             let palette = || palette_options_hiding(at);
             let page = if self.app.prefs_window.shell.open {
                 rect_of("prefs:page_body")
@@ -619,6 +638,49 @@ impl Harness {
             }
         }
         Err(format!("widget `{text}` could not be revealed in its page"))
+    }
+
+    /// A `dialog:` handle's point, scrolled into the card's body first, as a person scrolls to
+    /// a row below what the card shows (the unclipped centre of a choice or button handle, or a
+    /// field's rect when its handle is not published while it is scrolled out). A point in a
+    /// popup layer (a menu, a choice's list) is the popup's and is not scrolled to.
+    fn reveal_dialog_handle(&mut self, v: &Value) -> Result<[f64; 2], String> {
+        let Some(name) = v.get("handle").and_then(Value::as_str).filter(|name| name.starts_with("dialog:")) else {
+            return self.reveal_palette_handle(v);
+        };
+        let own = name.strip_prefix("dialog:").unwrap_or_default();
+        if PAGE_CHROME.contains(&name) || own.starts_with("widget:") || own.starts_with("body:") || self.app.dialog.is_none() {
+            return self.reveal_palette_handle(v);
+        }
+        for _ in 0..32 {
+            let field = rect_of(&format!("dialog:widget:{own}")).map(|rect| rect.center());
+            let at = match (self.at(v), field) {
+                (Ok(point), _) => egui::pos2(point[0] as f32, point[1] as f32),
+                (Err(_), Some(centre)) => centre,
+                (Err(e), None) => return Err(e),
+            };
+            let shown = self.at(v).ok();
+            let Some(body) = rect_of("dialog:body:viewport").filter(|body| body.x_range().contains(at.x)) else {
+                return shown.ok_or_else(|| format!("handle `{name}` is not shown"));
+            };
+            let popup = self.ctx.layer_id_at(at).is_some_and(|layer| matches!(layer.order, egui::Order::Foreground | egui::Order::Tooltip));
+            let chrome = PAGE_CHROME.iter().any(|key| handle_at(key) == Some(at));
+            let (scroll, content) = (count_of("dialog:body:scroll_y").unwrap_or(0.0), count_of("dialog:body:content_height").unwrap_or(0.0));
+            let more_above = scroll > 0.5;
+            let more_below = scroll + f64::from(body.height()) < content - 0.5;
+            let hidden = (at.y < body.top() && more_above) || (at.y > body.bottom() && more_below);
+            if popup || chrome || !hidden {
+                return shown.ok_or_else(|| format!("handle `{name}` is not shown"));
+            }
+            self.call("ui.scroll", json!({"x":body.center().x,"y":body.center().y,"delta":if at.y < body.top() {100} else {-100}}));
+            for _ in 0..120 {
+                if self.ctx.input(|input| !input.is_scrolling()) {
+                    break;
+                }
+                self.frame();
+            }
+        }
+        Err(format!("handle `{name}` could not be scrolled into the dialog's body"))
     }
 
     /// A step's point; a sketch palette handle scrolled out of the palette's options
@@ -741,9 +803,14 @@ impl Harness {
             } else if let Some(t) = s.get("text").and_then(Value::as_str) {
                 self.call("ui.text", json!({ "text": t }))
             } else if let Some(at) = s.get("click") {
-                let [x, y] = self.reveal_palette_handle(at)?;
+                let [x, y] = self.reveal_dialog_handle(at)?;
                 // Hover first, as a hand does.
                 self.call("ui.move", json!({"x": x, "y": y}));
+                let [x, y] = if at.get("handle").and_then(Value::as_str).is_some_and(|name| name.starts_with("dialog:")) {
+                    self.reveal_dialog_handle(at).unwrap_or([x, y])
+                } else {
+                    [x, y]
+                };
                 let mut p = json!({"x": x, "y": y, "double": flag("double"), "shift": flag("shift"), "ctrl": flag("ctrl"), "alt": flag("alt")});
                 if let Some(b) = s.get("button") {
                     p["button"] = b.clone();

@@ -40,22 +40,35 @@ fn a_failed_feature_lookup_leaves_ring_removal_unmatched() {
 fn an_unmatched_ring_does_not_export_the_input_for_history() {
     use solidcore::curve::line::Line;
     use solidcore::geom::extent1d::Extent1d;
-    use solidcore::topology::brep::p5::create_wire_edge_from_curve;
+    use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
+    use solidcore::topology::brep::p2::ArenaNotifyState;
+    use solidcore::topology::brep::p3::make_wire_edge_vertex;
     use solidcore::{Kernel, Vec3};
 
     let body = make_box([0.0; 3], [1.0; 3]).unwrap();
     let (_, order) = body.to_record().unwrap();
     let mut brep = body.into_inner();
-    // The box faces keep their indices. The separate wire is valid in the kernel,
-    // but the record exporter cannot represent it.
-    let line = Line::create_canonical(Vec3::new(4.0, 4.0, 4.0), Vec3::new(1.0, 0.0, 0.0));
-    create_wire_edge_from_curve(
+    // The box faces keep their indices. A wire edge from a box corner lies in the box's own
+    // shell: valid in the kernel, but the record cannot carry a wire edge embedded in a face
+    // shell (a separate wire shell it can).
+    let corner = brep.vertex_list()[0];
+    let start = brep.vertex(corner).unwrap().point;
+    let away = start - Vec3::new(0.5, 0.5, 0.5);
+    let line = Line::create_canonical(start, away);
+    let mut state = ArenaNotifyState::new(&brep);
+    make_wire_edge_vertex(
         &mut Kernel::default(),
         &mut brep,
+        &mut state.env(None),
+        None,
+        corner,
         line.into(),
-        Extent1d::from_min_max(0.0, 1.0),
+        &Extent1d::from_min_max(0.0, 1.0),
+        OrientType::Same,
+        start + away,
     )
     .unwrap();
+    brep.refresh_cached_topology();
     let body = Body::new(brep);
     assert!(body.to_record().is_err());
     assert!(crate::trim::remove_ring_groove(&body, &order, &[0])
@@ -366,6 +379,55 @@ fn a_local_check_names_the_edge_of_an_edge_use_owner() {
     assert!(!lines.is_empty(), "{local}");
     for l in lines {
         assert!(l.ends_with(&tag), "{l}");
+    }
+}
+
+/// The check of a body it takes ([`Body::check_scoped_taken`]), run on that body with no copy of
+/// it, reports what [`Body::check`] of the same body reports, on a valid body and on one that
+/// fails, its lines naming the same edges.
+#[test]
+fn a_taken_check_reports_what_the_check_on_a_copy_reports() {
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::geom::vector3d::{Point3, Vec3};
+    all_fixes();
+    let valid = make_box([0.0; 3], [10.0; 3]).unwrap();
+    for level in [CheckLevel::Basic, CheckLevel::Geometry, CheckLevel::All] {
+        let taken = valid
+            .copy()
+            .unwrap()
+            .check_scoped_taken(level, crate::check::ValidityScope::Body)
+            .unwrap();
+        assert!(taken.is_valid(), "{level:?}: {taken}");
+    }
+    let b = make_box([0.0; 3], [10.0; 3]).unwrap();
+    let order = b.to_record().unwrap().1;
+    let moved = crate::order::edge(&order, 0).unwrap();
+    with_body("move an edge", &b, |k, br| {
+        let shift = Axis2Placement::from_stored(
+            Point3::new(0.01, 0.01, 0.01),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        br.edge_mut(moved)?
+            .curve
+            .as_mut()
+            .expect("a box edge has its curve")
+            .transform(k, &shift, None)?;
+        Ok(())
+    })
+    .unwrap();
+    for level in [CheckLevel::Basic, CheckLevel::Geometry, CheckLevel::All] {
+        // two copies of the body, numbered alike: one checked as `check` checks (on a copy of
+        // it), the other taken
+        let copied = b.copy().unwrap().check(level).unwrap();
+        let taken = b
+            .copy()
+            .unwrap()
+            .check_scoped_taken(level, crate::check::ValidityScope::Body)
+            .unwrap();
+        assert!(!copied.is_valid(), "{level:?}: {copied}");
+        assert_eq!(taken, copied, "{level:?}");
+        assert!(taken.text.contains("[edge "), "{level:?}: {taken}");
     }
 }
 
