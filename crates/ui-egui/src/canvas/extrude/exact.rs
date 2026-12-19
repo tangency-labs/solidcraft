@@ -136,6 +136,10 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, controls: &mut Control
         }
         if (response.lost_focus() || clicked.is_some()) && !completed && !resumed {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                // The canvas paints before dialogs::show. Leave the draft for
+                // cancel_gesture so the same Escape revokes any queued OK
+                // without closing the feature editor.
+                controls.exact = Some(edit);
                 return;
             }
             let change = dirty.then_some((edit.slot, editor.text.as_str()));

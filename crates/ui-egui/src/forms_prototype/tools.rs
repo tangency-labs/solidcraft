@@ -686,6 +686,13 @@ mod tests {
                 h.app.run("form.prototype.refine", json!({"faces":[0,1],"counts":[2,2]})).unwrap();
             }
             look_down(&mut h);
+            if !compact {
+                // In the full panel, Insert Edge sits below the curve spinner and
+                // the wrapping CAD fit message. Let both settle before locating
+                // the button so its centre stays put through press and release.
+                until(&mut h, "the full panel status", |app| curves::current(app) && !live_cad::busy(app));
+                h.frames(1);
+            }
             crate::test_support::click(&mut h, "forms_insert_edge");
             crate::test_support::click(&mut h, "forms_insert_whole_loop");
             assert!(edge_pick(&h.app).is_some(), "Middle is the default");

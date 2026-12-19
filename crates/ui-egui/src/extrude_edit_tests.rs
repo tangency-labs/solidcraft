@@ -4256,27 +4256,44 @@ fn extrude_escape_revokes_a_queued_ok_before_the_operation_check_finishes() {
     h.step(&json!({"key":"A","cmd":true})).unwrap();
     h.step(&json!({"text":"4 mm +"})).unwrap();
     assert!(crate::canvas::extrude::editing(&h.app, h.app.dialog.as_ref().unwrap()));
-    // Simulate an earlier confirmation still waiting on the operation check.
+    // An earlier confirmation was waiting on the operation check. Its
+    // result arrives on the same frame the compact editor loses focus.
     let d = h.app.dialog.as_mut().unwrap();
+    let opened = d.opened;
     d.op_auto.ok_waiting = Some(false);
     d.op_auto.pending = false;
     h.step(&json!({"key":"Escape"})).unwrap();
     h.frames(3);
-    let d = h.app.dialog.as_ref().unwrap();
+    let d = h.app.dialog.as_ref().expect("Escape cancels only the compact draft");
+    assert_eq!(d.opened, opened);
     assert!(d.op_auto.ok_waiting.is_none());
+    assert!(!crate::canvas::extrude::editing(&h.app, d));
+    assert_eq!(crate::extrude_fields::Slot::StartOffset.source(d), Some("1 mm"));
     assert_eq!(h.app.session.undo.len(), history);
 }
 
 #[test]
 fn recalled_symmetric_offset_with_a_from_object_has_no_taper_driver() {
     use crate::extrude_fields::Slot;
-    let mut h = make(json!({"from":[0,0,5],"start_offset":"0 mm","direction":"symmetric","distance":"12 mm","symmetric_offset":true}));
+    // The evaluator rejects a nonzero symmetric gap with From Object.
+    // Cancel the reference height so the stored extent retains both flags.
+    let mut h = make(json!({"from":[0,0,5],"start_offset":"-5 mm","direction":"symmetric","distance":"12 mm","symmetric_offset":true}));
     open(&mut h);
-    let d = h.app.dialog.as_ref().unwrap();
-    assert!(Slot::Taper.source(d).is_none());
     assert!(h.widget("Taper Angle").is_none());
-    let (_, args) = crate::dialogs::apply_commands(&h.app, d).unwrap().remove(0);
-    assert!(args.get("taper").is_none());
+    let d = h.app.dialog.as_mut().unwrap();
+    let crate::dialogs::Kind::Extrude { taper, taper_present, .. } = &mut d.kind else { panic!("expected Extrude") };
+    // A hidden value left by another mode must not leak into the edit.
+    *taper = "2 deg".into();
+    *taper_present = true;
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(Slot::StartOffset.source(d), Some("-5 mm"));
+    assert!(Slot::Taper.source(d).is_none());
+    let (command, args) = crate::dialogs::apply_commands(&h.app, d).unwrap().remove(0);
+    assert_eq!(command, "timeline.redefine");
+    let params = &args["params"];
+    assert_eq!(params["from"], json!([0.0, 0.0, 5.0]));
+    assert_eq!(params["symmetric_offset"], true);
+    assert!(params.get("taper").is_none());
 }
 
 #[test]

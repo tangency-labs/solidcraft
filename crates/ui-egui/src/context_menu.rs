@@ -1610,8 +1610,9 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         }
         v.push(cmd(app, "select.boundary", "Select Boundary"));
         v.push(cmd(app, "inspect.measure", "Measure"));
-        // What cannot act on these faces is left out; Repeat stays, greyed (#28162).
-        v.retain(|i| i.enabled || i.is_sep() || i.id == "ui.repeat");
+        // Hide actions that cannot act on these faces. Keep Repeat (#28162) and the alignment
+        // option so its hint explains why screen projection temporarily disables it.
+        v.retain(|i| i.enabled || i.is_sep() || matches!(i.id.as_str(), "ui.repeat" | "ui.alignDimensionText"));
     } else if has(|s| matches!(s, Sel::Edge { .. })) {
         let body = sel.iter().find_map(|s| if let Sel::Edge { body, .. } = s { Some(body.clone()) } else { None }).unwrap_or_default();
         v.push(cmd(app, "solid.fillet", "Fillet"));

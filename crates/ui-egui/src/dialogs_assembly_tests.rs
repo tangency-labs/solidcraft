@@ -7233,7 +7233,7 @@ fn joint_rest_exact_offset_preserves_precision_and_original_expression() {
     use crate::joint_session as rest;
     use solidcraft_ui_intent::{
         NodeId,
-        manipulation::{Candidate, Capture, Edit},
+        manipulation::{Candidate, Capture, Edit, EditSession},
     };
     let mut app = two_boxes();
     let at = |name| json!({"occurrence":name,"point":[0,0,5]});
@@ -7244,7 +7244,9 @@ fn joint_rest_exact_offset_preserves_precision_and_original_expression() {
         f.offset[2] = "6 mm / 2".into();
         let (epoch, node, _) = rest::offsets(&app).unwrap();
         rest::open(&mut app, &node).unwrap();
-        let capture = Capture { id: 1, revision: 0 };
+        // Each accepted edit advances the advertised revision.
+        let revision = EditSession::new(epoch.clone(), &node, ()).unwrap().revision();
+        let capture = Capture { id: 1, revision };
         for edit in [
             Edit::Begin { operation: NodeId::new("tool/rest_z").unwrap(), capture },
             Edit::Commit { capture, sequence: 1, value: Candidate::Span(mm) },
