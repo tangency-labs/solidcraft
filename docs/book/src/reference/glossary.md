@@ -1034,6 +1034,17 @@ the feature follows its edges when the part changes.
 - **For translators:** an edge of a body, not a construction axis or a reference plane; the
   distance is a length, not a reference value for light or material.
 
+### resize
+
+Setting the size of the feature that made a face, from that face: a fillet's radius, a chamfer's
+distance, a hole's diameter, or the count of the pattern that copied it.
+
+- **In SolidCraft:** `solid.resize` ("Resize" in Model > Modify, and on a face's right-click
+  menu). It edits the feature, as the timeline's Edit Feature does; it adds no feature.
+- **Don't use:** scale (a whole body grows), change part size (a standard part, `parts.resize`).
+- **Elsewhere:** edit feature size.
+- **For translators:** not Scale, and not a standard part's size.
+
 ### restore state
 
 The unsuppress mode in which unsuppressing a feature in the 2D Timeline leaves suppressed the
