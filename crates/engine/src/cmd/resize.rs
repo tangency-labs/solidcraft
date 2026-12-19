@@ -147,7 +147,7 @@ fn own_size(s: &Session, r: &Resized, point: Vec3, body: Option<&str>) -> std::r
                 FilletStyle::TwoDistance { .. } => Some("a fillet of two distances"),
                 FilletStyle::Variable { .. } => Some("a variable fillet"),
                 FilletStyle::Spline { .. } => Some("a fillet whose radius varies along a spline"),
-                FilletStyle::Chord { .. } => Some("a chord fillet, sized by its chord and not its radius"),
+                FilletStyle::Chord => Some("a chord fillet, sized by its chord and not its radius"),
                 FilletStyle::Curvature => Some("a curvature fillet"),
             };
             if let Some(other) = other {

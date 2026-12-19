@@ -5196,7 +5196,7 @@ fn resize_refuses_a_hardware_holes_diameter() {
     run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [50, 30, 2]}));
     run(&mut s, "sheet.hardware", json!({"kind": "nut", "thread": "M3", "position": [50, 30, 2]}));
     let hole = s.doc.features.iter().find(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Hole { hardware: Some(_), .. })).cloned().unwrap();
-    let solidcraft_doc::FeatureKind::Hole { diameter, .. } = &hole.kind else { unreachable!() };
+    let solidcraft_doc::FeatureKind::Hole { diameter, .. } = &hole.kind else { panic!("a hole") };
     let d = solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), diameter, solidcraft_doc::expr::Kind::Length).unwrap();
     resize_refused(&mut s, json!({"face": [50.0 + d / 2.0, 30, 1], "value": "6"}), &[&hole.name, "hardware"]);
 }
