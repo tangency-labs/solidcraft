@@ -345,7 +345,7 @@ fn windows_installer_is_followed_by_the_new_version() {
         out.last().unwrap(),
         &concat!(
             r#"$p = Start-Process -FilePath 'msiexec' -ArgumentList '/i','"C:\Users\a b\Temp\solidcraft-update\x.msi"','/passive','REBOOT=ReallySuppress' -Wait -PassThru; "#,
-            r"Set-Content -LiteralPath 'C:\Users\a b\Temp\solidcraft-update-result.txt' -Value $p.ExitCode; ",
+            r"Set-Content -LiteralPath 'C:\Users\a b\Temp\solidcraft-update-result.txt' -Value ('{0} {1}' -f $p.ExitCode, (Get-Item -LiteralPath 'C:\Program Files\SolidCraft\it''s.exe').LastWriteTimeUtc.Ticks); ",
             r"Start-Process -FilePath 'C:\Program Files\SolidCraft\it''s.exe'"
         )
     );
@@ -375,7 +375,9 @@ fn the_windows_relaunch_keeps_the_installers_exit_code_for_the_next_start() {
     let (_, out) = relaunch_after(Path::new("msiexec"), &args, Path::new(r"C:\S\solidcraft.exe"), Path::new(r"C:\T\result.txt"));
     let script = out.last().unwrap();
     let wait = script.find("-Wait -PassThru").expect("the installer's process is kept to read its exit code");
-    let keep = script.find(r"Set-Content -LiteralPath 'C:\T\result.txt' -Value $p.ExitCode").expect("the exit code is written");
+    let keep = script
+        .find(r"Set-Content -LiteralPath 'C:\T\result.txt' -Value ('{0} {1}' -f $p.ExitCode, (Get-Item -LiteralPath 'C:\S\solidcraft.exe').LastWriteTimeUtc.Ticks)")
+        .expect("the exit code is written with the program's time of last change");
     let start = script.find(r"Start-Process -FilePath 'C:\S\solidcraft.exe'").expect("the program still starts");
     assert!(wait < keep && keep < start, "wait for the installer, keep its code, then start the program: {script}");
     assert!(!script.contains("exit") && !script.contains("if ("), "the program starts whatever the code is: {script}");
@@ -413,12 +415,34 @@ fn an_update_result_is_read_once() {
     let dir = std::env::temp_dir().join(format!("solidcraft-update-result-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("result.txt");
-    std::fs::write(&file, "1603\r\n").unwrap();
-    assert_eq!(take_install_result(&file), Some(1603));
+    let exe = dir.join("solidcraft.exe");
+    std::fs::write(&exe, "program").unwrap();
+    std::fs::write(&file, format!("1603 {}\r\n", file_ticks(&exe).unwrap())).unwrap();
+    assert_eq!(take_install_result(&file, &exe), Some(1603));
     assert!(!file.exists(), "read once");
-    assert_eq!(take_install_result(&file), None);
+    assert_eq!(take_install_result(&file, &exe), None);
     std::fs::write(&file, "not a code").unwrap();
-    assert_eq!(take_install_result(&file), None);
+    assert_eq!(take_install_result(&file, &exe), None);
+    assert!(!file.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #34881 review: a failed attempt's result is dropped once the program file has changed since
+/// (the MSI installed by hand after it), so a successful recovery is never reported as a failure;
+/// the file is still removed. A result without the program's time is dropped the same way.
+#[test]
+fn an_update_result_is_dropped_once_another_version_is_installed() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-update-result-replaced-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("result.txt");
+    let exe = dir.join("solidcraft.exe");
+    std::fs::write(&exe, "old version").unwrap();
+    let stamp = file_ticks(&exe).unwrap();
+    std::fs::write(&file, format!("1603 {}", stamp + 1)).unwrap();
+    assert_eq!(take_install_result(&file, &exe), None, "the program changed after the failed attempt");
+    assert!(!file.exists());
+    std::fs::write(&file, "1603").unwrap();
+    assert_eq!(take_install_result(&file, &exe), None, "no time of last change: nothing ties it to this program");
     assert!(!file.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }

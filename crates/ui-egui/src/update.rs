@@ -788,7 +788,7 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
             #[cfg(windows)]
             if let Some(why) = std::env::current_exe()
                 .ok()
-                .and_then(|exe| install::take_install_result(&install::install_result_file(&exe)))
+                .and_then(|exe| install::take_install_result(&install::install_result_file(&exe), &exe))
                 .and_then(install::not_installed)
             {
                 let message = match why {

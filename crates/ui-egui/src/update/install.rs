@@ -118,16 +118,22 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
 /// a plain process spawn, so PowerShell does the waiting. The program starts whatever the
 /// installer returned (when it fails or is cancelled, the old version is still there to start),
 /// but the exit code is written to `result` first, so the next start can say why the version did
-/// not change (#33082: a failed update used to restart the old version without a word).
+/// not change (#33082: a failed update used to restart the old version without a word). Beside
+/// the code it writes the program file's time of last change after the installer, which ties the
+/// result to the program that attempt left: a later install of another version (the MSI run by
+/// hand) changes the file, and the old result is then dropped unread ([`take_install_result`]).
 pub fn relaunch_after(installer: &Path, args: &[String], exe: &Path, result: &Path) -> (PathBuf, Vec<String>) {
     // PowerShell single-quoted string: only `'` needs doubling.
     let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
     // msiexec splits its command line itself, so an argument with spaces needs its own quotes.
     let list = args.iter().map(|a| if a.contains(' ') { q(&format!("\"{a}\"")) } else { q(a) }).collect::<Vec<_>>().join(",");
     let script = format!(
-        "$p = Start-Process -FilePath {} -ArgumentList {list} -Wait -PassThru; Set-Content -LiteralPath {} -Value $p.ExitCode; Start-Process -FilePath {}",
+        "$p = Start-Process -FilePath {} -ArgumentList {list} -Wait -PassThru; \
+         Set-Content -LiteralPath {} -Value ('{{0}} {{1}}' -f $p.ExitCode, (Get-Item -LiteralPath {}).LastWriteTimeUtc.Ticks); \
+         Start-Process -FilePath {}",
         q(&installer.to_string_lossy()),
         q(&result.to_string_lossy()),
+        q(&exe.to_string_lossy()),
         q(&exe.to_string_lossy())
     );
     (
@@ -509,11 +515,24 @@ pub fn not_installed(code: i32) -> Option<NotInstalled> {
 
 /// At start: the exit code a previous Windows update left in `file`, read once (the file is
 /// deleted, so the message is shown at one start only). `None` when there is no readable code,
-/// and when the file cannot be deleted: its message would then come back at every start.
-pub fn take_install_result(file: &Path) -> Option<i32> {
+/// when the file cannot be deleted (its message would then come back at every start), and when
+/// the program at `exe` is no longer the file that attempt left (its recorded time of last change
+/// differs): the result then speaks of a version that was replaced since (#34881 review).
+pub fn take_install_result(file: &Path, exe: &Path) -> Option<i32> {
     let text = std::fs::read_to_string(file).ok()?;
     std::fs::remove_file(file).ok()?;
-    text.trim().parse().ok()
+    let mut parts = text.split_whitespace();
+    let code = parts.next()?.parse().ok()?;
+    let stamp: u64 = parts.next()?.parse().ok()?;
+    (parts.next().is_none() && file_ticks(exe) == Some(stamp)).then_some(code)
+}
+
+/// A file's time of last change in .NET ticks (100 ns since 0001-01-01 UTC), the unit of
+/// PowerShell's `LastWriteTimeUtc.Ticks`; NTFS keeps the same 100 ns resolution.
+pub(super) fn file_ticks(path: &Path) -> Option<u64> {
+    const UNIX_EPOCH_TICKS: u64 = 621_355_968_000_000_000;
+    let since = std::fs::metadata(path).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    u64::try_from(since.as_nanos() / 100).ok()?.checked_add(UNIX_EPOCH_TICKS)
 }
 
 /// At start: delete the executable a previous update moved aside (`solidcraft.exe.old`).
