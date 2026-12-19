@@ -908,6 +908,11 @@ pub struct FeatureInfo {
     /// chamfer's always give `tangent_chain`.
     #[schemars(schema_with = "definition_schema")]
     pub definition: Value,
+    /// For a hole placed by length expressions (`at`) or at one sketch point: where they place it
+    /// now, as the hole is drilled from it, in the frame of `definition.position`, which keeps
+    /// the point the hole was given when it was made. Left out for any other feature.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position_now: Option<[f64; 3]>,
     /// The names the feature follows its picked edges and faces by; left out when it stores none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pick_names: Option<PickNames>,
