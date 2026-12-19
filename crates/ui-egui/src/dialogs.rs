@@ -10492,6 +10492,7 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
         return Ok(vec![("timeline.delete".into(), json!({ "feature": id }))]);
     }
     let mut normalized = d.clone();
+    targets::prepare_extrude(&app.session, &mut normalized)?;
     // The Name row (#18668): left blank it is the default name when making a feature and the name
     // it has when editing one; an edit that gives another name renames it after the rebuild.
     let rename = feature_dialog_rename(app, &mut normalized)?;
@@ -10977,8 +10978,6 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if object_on(&d.inputs, FROM_OBJECT) {
                 common["from"] = object_point(&d.inputs, FROM_OBJECT).ok_or("select the object to extrude from")?;
             }
-            // Join, Cut and Intersect use the bodies picked in Target Bodies. None picked: every body the
-            // extrusion touches, with no default stored at OK (the box says so).
             // Target Bodies are sent as the box says ([`dialog_commands`]), not as edited.
             let extrude_targets = targets::input(d);
             let with = |extra: Value| -> Value {

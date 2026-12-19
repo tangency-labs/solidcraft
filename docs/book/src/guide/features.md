@@ -127,13 +127,16 @@ still to finish.
 **Target Bodies** shows the bodies a Join, Cut or Intersect will use, in Extrude, Revolve, Sweep,
 Loft, Coil, Pipe, Thicken and the Box, Cylinder, Sphere, Torus and Cone, and OK stores exactly
 those. In Extrude, Revolve, Sweep and Loft a Join starts with the body the profile is sketched
-on (or whose face it uses) as soon as you pick it. A Cut or Intersect starts at All, so a cut
-sketched on one body's face still goes through every body it meets. A profile on no body, and
-the other features, leave it empty. Until you pick or remove a body there, the box follows your
-other choices; after that it keeps yours. Left empty, the box says **All**: a Join joins every
+on (or whose face it uses) as soon as you pick it. Otherwise the box starts at **All**, with
+one exception. When some bodies are hidden, a new Extrude Cut or Join lists only the visible
+bodies it can use. Hiding a component or folder hides its bodies too. If all are hidden, show
+a body to continue. Showing a hidden body after OK leaves the result unchanged.
+
+Until you pick or remove a body there, the box follows your other choices. After that it keeps
+yours. Clear the box with **×** to choose **All**. A Join then joins every
 body the feature touches or intersects, a Cut cuts every body it intersects, and an Intersect
 intersects every body, removing any the feature misses, each time the model rebuilds, even hidden
-bodies. Clearing the box (its **×**) chooses that. Editing a feature shows the bodies it stored,
+bodies. Editing a feature shows the bodies it stored,
 or All when it stored none. Emboss has no Target Bodies: with some bodies hidden, it names the
 shown ones as its targets, so a hidden body is never embossed, and showing it again later changes
 nothing.

@@ -531,9 +531,11 @@ fn hidden_bodies_take_no_part() {
     h.step(&json!({"start": "solid.extrude"})).unwrap();
     checked(&mut h);
     assert_eq!(op(&mut h), NEW, "the hidden cube is not joined");
-    // Join picked by hand, its Target Bodies left at All, joins every body it touches: the
-    // hidden cube too. The automatic choice alone goes by what is shown.
+    // Choose Join and explicitly clear the visible targets to join the hidden cube too.
     pick(&mut h, JOIN);
+    checked(&mut h);
+    assert_eq!(crate::dialogs::targets::bodies(h.app.dialog.as_ref().unwrap()), Some(vec!["Other".into()]));
+    crate::dialogs::targets::clear(h.app.dialog.as_mut().unwrap());
     ok(&mut h);
     let st = h.app.session.model.state();
     let volume = st.body("Base").map(|b| solidcraft_engine::doc::kernel::measure(&b.body).unwrap().volume);
@@ -568,8 +570,10 @@ fn extrude_cut_at_all_leaves_a_mesh_as_it_is() {
             *auto_op = false;
         }
     }
-    // Target Bodies at All: every body the cut touches, hidden or not, and a cut that touches a
-    // solid leaves a mesh as it is.
+    checked(&mut h);
+    assert_eq!(crate::dialogs::targets::bodies(h.app.dialog.as_ref().unwrap()), Some(vec!["Block".into()]));
+    // Explicit All still skips the mesh when a solid is cut.
+    crate::dialogs::targets::clear(h.app.dialog.as_mut().unwrap());
     let cmds = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(cmds[0].1["all_bodies_touched"], json!(true));
     ok(&mut h);
