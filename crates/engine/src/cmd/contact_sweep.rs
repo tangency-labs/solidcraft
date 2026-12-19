@@ -218,6 +218,14 @@ pub(super) enum MemberKey {
     RootBody(String),
 }
 
+/// One side of a pair to skip. An occurrence includes its descendants, while a body
+/// index identifies just one placement in this check, even for a repeated component.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Exclude {
+    Occurrence(u64),
+    Body(usize),
+}
+
 /// A member of a checked set: (key, display name).
 pub(super) type Member = (MemberKey, String);
 
@@ -534,14 +542,30 @@ impl ContactGeometry {
         self.pairs.retain(|(_, _, a, b)| keep(&a.0, &b.0));
     }
 
-    /// Leaves out the pairs of bodies one of `excluded` names: (occurrence, occurrence), each
-    /// side matching a body under that occurrence (0 for root bodies), either way round.
-    pub(super) fn exclude(&mut self, excluded: &[(u64, u64)]) {
+    /// The same placed names as inspection uses, limited to bodies in this check.
+    pub(super) fn body_indices(&self, s: &Session) -> HashMap<String, usize> {
+        let state = s.model.state();
+        let names = solidcraft_doc::WorldNames::new(&s.doc, &state);
+        self.bodies
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                let component = s.doc.model_body_component(state.body(&b.name)?);
+                Some((names.name(&b.name, component, &b.path), i))
+            })
+            .collect()
+    }
+
+    /// Leaves out the pairs of bodies one of `excluded` names, either way round.
+    pub(super) fn exclude(&mut self, excluded: &[(Exclude, Exclude)]) {
         if excluded.is_empty() {
             return;
         }
         let bodies = &self.bodies;
-        let under = |i: usize, o: u64| bodies.get(i).is_some_and(|b| if o == 0 { b.path.is_empty() } else { b.path.contains(&o) });
+        let under = |i: usize, side: Exclude| match side {
+            Exclude::Body(index) => i == index,
+            Exclude::Occurrence(o) => bodies.get(i).is_some_and(|b| if o == 0 { b.path.is_empty() } else { b.path.contains(&o) }),
+        };
         self.pairs.retain(|(a, b, _, _)| !excluded.iter().any(|&(x, y)| (under(*a, x) && under(*b, y)) || (under(*a, y) && under(*b, x))));
     }
 
