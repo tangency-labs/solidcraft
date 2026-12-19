@@ -41,6 +41,24 @@ Absolute paths are unchanged.
 or `--in` without a positional script, cannot use the option. Other CLI commands keep their
 existing path behavior.
 
+## Stop when a sketch font is missing
+
+If a sketch font is unavailable, changing the text can change the shape of
+the letters. By default, `run` and `eval` print the sketch warning on stderr
+and continue. To reject an export that uses a substitute font, use
+
+```sh
+solidcraft-cli run --in label.sc --param rev=R1 --fail-on-missing-fonts --out label.stl
+solidcraft-cli eval label.sc --fail-on-missing-fonts
+```
+
+With this flag, a missing font causes exit status 1 even with `--allow-errors`.
+`run` checks the final design after the script finishes and before writing
+`--out` or `--save`. The check cannot undo files written by commands inside
+the script. `eval` (also called `inspect`) still writes its report. The
+sketch's timeline entry includes the warning. `--quiet` silences stdout
+and leaves the warning on stderr.
+
 ## Stop on an import warning
 
 A STEP file can load even when the reader has to leave out a solid. By default,
