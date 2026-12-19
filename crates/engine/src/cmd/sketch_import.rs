@@ -2,7 +2,8 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use std::collections::HashMap;
+use solidcraft_geom::{Aabb2, Seg2Geom};
+use std::collections::{HashMap, HashSet};
 
 use cad_values::{Seg2, Vec2};
 use serde_json::{Value, json};
@@ -1045,6 +1046,60 @@ fn drawn_profiles(profiles: &[Profile]) -> Vec<(&Profile, bool)> {
     drawn
 }
 
+/// The parts of the profiles' open curves (lines, arcs, splines and conics) that no drawn outline
+/// covers: an end that runs on past the loop it helps to close. An outline holds only the pieces
+/// that bound its region. A closed curve (a circle, an ellipse, a periodic spline) bounds a region
+/// itself, so it has no such end.
+fn past_outlines(sk: &Sketch, drawn: &[(&Profile, bool)], in_profile: &HashSet<&str>) -> Vec<Seg2> {
+    // Closer than this is the same place: outline ends are joined across smaller gaps.
+    const TOL: f64 = 1e-3;
+    let outlines: Vec<(Aabb2, Seg2)> = drawn
+        .iter()
+        .flat_map(|(p, _)| std::iter::once(&p.region.outer).chain(&p.region.holes))
+        .flat_map(|lp| &lp.segs)
+        .map(|seg| (seg.bounds().inflated(TOL), *seg))
+        .collect();
+    let mut past = Vec::new();
+    for (i, c) in sk.curves.iter().enumerate() {
+        let open =
+            matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Conic { .. } | CurveKind::Spline { periodic: false, .. });
+        if c.construction || !open || !in_profile.contains(c.id.as_str()) {
+            continue;
+        }
+        // The pieces the outlines are cut from: exact, as a spline's or a conic's loop pieces are.
+        let pieces = sk.exact_pieces(i);
+        // A curve that ends where it starts (a spline whose last control point is its first) bounds a
+        // region itself, as a periodic one does: it is the outline, with no end running past.
+        if pieces.first().zip(pieces.last()).is_some_and(|(first, last)| first.start().dist(last.end()) <= TOL) {
+            continue;
+        }
+        for seg in pieces {
+            let bounds = seg.bounds();
+            let mut covered: Vec<(f64, f64)> = outlines
+                .iter()
+                .filter(|(b, o)| b.overlaps(&bounds) && [o.start(), o.mid(), o.end()].iter().all(|p| seg.distance_to(*p) <= TOL))
+                .map(|(_, o)| {
+                    let (a, b) = (seg.closest_param(o.start()), seg.closest_param(o.end()));
+                    (a.min(b), a.max(b))
+                })
+                .collect();
+            covered.sort_by(|a, b| a.0.total_cmp(&b.0));
+            covered.push((1.0, 1.0));
+            let mut at = 0.0_f64;
+            for (from, to) in covered {
+                if from > at {
+                    let gap = seg.part(at, from);
+                    if gap.length() > TOL {
+                        past.push(gap);
+                    }
+                }
+                at = at.max(to);
+            }
+        }
+    }
+    past
+}
+
 fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.export_dxf";
     let id = sketch_store::target(s, p, cmd)?;
@@ -1241,7 +1296,8 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let base_layer = custom_layer.unwrap_or("0");
         let mut entities = Vec::new();
-        for (prof, in_hole) in drawn_profiles(&ss.profiles) {
+        let drawn = drawn_profiles(&ss.profiles);
+        for &(prof, in_hole) in &drawn {
             // A part standing in a hole is cut out, as the same curve is without `join`.
             let outer_layer = match (roles_layers, in_hole) {
                 (false, _) => base_layer,
@@ -1270,6 +1326,12 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
                     None => entities.push(DxfEntity { layer: layer.into(), shape: solidcraft_io::loop_lwpolyline_scaled(lp, scale) }),
                 }
             }
+        }
+        let in_profile = outline_ids.union(&cut_ids).copied().collect();
+        for seg in past_outlines(sk, &drawn, &in_profile) {
+            let shapes = solidcraft_io::path_shapes(solidcraft_io::DxfPath::Open(&[seg]), style.unwrap_or(solidcraft_io::DxfPathStyle::Exact))
+                .map_err(|e| EngineError::Other(format!("{cmd}: {e}")))?;
+            entities.extend(shapes.into_iter().map(|shape| DxfEntity { layer: base_layer.into(), shape: shape.scaled(scale) }));
         }
         // Preserve any non-profile open curves as disconnected entities so nothing is lost
         for (i, c) in sk.curves.iter().enumerate() {
@@ -1402,10 +1464,10 @@ fn export_svg(s: &mut Session, p: &Value) -> Result<Value> {
             in_profile.insert(id.as_str());
         }
     }
-    let mut shapes: Vec<SvgShape> = drawn_profiles(&ss.profiles)
-        .into_iter()
-        .map(|(prof, _)| SvgShape::Region { outer: &prof.region.outer, holes: prof.region.holes.iter().collect() })
-        .collect();
+    let drawn = drawn_profiles(&ss.profiles);
+    let mut shapes: Vec<SvgShape> =
+        drawn.iter().map(|(prof, _)| SvgShape::Region { outer: &prof.region.outer, holes: prof.region.holes.iter().collect() }).collect();
+    shapes.extend(past_outlines(sk, &drawn, &in_profile).into_iter().map(|seg| SvgShape::Curve(vec![seg])));
     // Whatever is not part of a profile is drawn on its own, so nothing visible is lost.
     for (i, c) in sk.curves.iter().enumerate() {
         if c.construction || in_profile.contains(c.id.as_str()) {
@@ -3297,6 +3359,145 @@ EOF
         s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [30, 20]})).unwrap();
         s.execute("sketch.circle.center", &json!({"center": [10, 10], "radius": 4})).unwrap();
         s
+    }
+
+    /// A line or arc that runs on past the outline it helps to close keeps that end in the two
+    /// writers that draw outlines.
+    #[test]
+    fn export_keeps_the_ends_that_run_past_an_outline() {
+        let line = |a: [f64; 2], b: [f64; 2]| ("sketch.line", json!({"points": [a, b]}));
+        let rectangle = ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+        // Each case: what is drawn, and the length that runs on past the outlines.
+        let cases = [
+            // A line through the rectangle, 5 mm out below and 10 mm above, and three quarters of
+            // a circle about a point of the top side, whose last quarter ends inside.
+            (
+                vec![
+                    rectangle.clone(),
+                    line([5.0, -5.0], [5.0, 30.0]),
+                    ("sketch.arc.center_point", json!({"center": [25, 20], "start": [25, 12], "end": [17, 20]})),
+                ],
+                15.0 + 4.0 * std::f64::consts::PI,
+            ),
+            // Four lines crossing 2 mm before their ends.
+            (
+                vec![
+                    line([-2.0, 0.0], [42.0, 0.0]),
+                    line([40.0, -2.0], [40.0, 22.0]),
+                    line([42.0, 20.0], [-2.0, 20.0]),
+                    line([0.0, 22.0], [0.0, -2.0]),
+                ],
+                16.0,
+            ),
+            // Nothing runs on: a line from side to side, and a circle beside.
+            (vec![rectangle, line([10.0, 0.0], [10.0, 20.0]), ("sketch.circle.center", json!({"center": [60, 10], "radius": 4}))], 0.0),
+        ];
+        for (draw, past) in cases {
+            let mut s = Session::default();
+            s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+            for (cmd, params) in &draw {
+                s.execute(cmd, params).unwrap();
+            }
+            // The outlines of the parts, each written whole.
+            let outlines: f64 = s.model.state().sketches[0]
+                .profiles
+                .iter()
+                .flat_map(|p| std::iter::once(&p.region.outer).chain(&p.region.holes))
+                .flat_map(|lp| &lp.segs)
+                .map(|seg| seg.length())
+                .sum();
+            let exports = [
+                ("dxf", json!({"join": true})),
+                ("dxf", json!({"join": true, "layers": "roles"})),
+                ("dxf", json!({"join": true, "curves": "exact"})),
+                ("dxf", json!({"join": true, "units": "in"})),
+                ("svg", json!({})),
+            ];
+            for (format, params) in exports {
+                let out = s.execute(&format!("sketch.export_{format}"), &params).unwrap();
+                let mut read = Session::default();
+                let r = read.execute(&format!("sketch.insert_{format}"), &json!({"text": out[format]})).unwrap();
+                let state = read.model.state();
+                let sk = &state.sketch(r["sketch"].as_u64().unwrap()).unwrap().sketch;
+                let length: f64 = (0..sk.curves.len()).flat_map(|i| sk.segs(i)).map(|seg| seg.length()).sum();
+                // SVG coordinates are written to four decimals.
+                assert!((length - outlines - past).abs() < 0.01, "{format} {params}: {length} for {outlines} and {past} past them");
+            }
+        }
+    }
+
+    /// A spline or a conic that runs on past the outline it helps to close keeps that end, as a line
+    /// or an arc does; a curve from side to side has none.
+    #[test]
+    fn export_keeps_the_ends_of_splines_and_conics_that_run_past_an_outline() {
+        use super::{drawn_profiles, past_outlines};
+        use cad_values::Seg2;
+        use solidcraft_geom::Seg2Geom;
+        use std::collections::HashSet;
+        let (width, height) = (40.0, 20.0);
+        let cases = [
+            ("sketch.spline.fit_point", json!({"points": [[10, -10], [15, 10], [30, 30]]})),
+            ("sketch.spline.control_point", json!({"points": [[10, -10], [12, 12], [28, 8], [30, 30]]})),
+            ("sketch.conic", json!({"start": [10, -10], "end": [30, 30], "apex": [30, -10], "rho": 0.5, "connect": false})),
+            // From side to side: nothing runs past.
+            ("sketch.spline.fit_point", json!({"points": [[0, 5], [20, 12], [40, 5]]})),
+        ];
+        for (cmd, params) in cases {
+            let mut s = Session::default();
+            s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+            s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [width, height]})).unwrap();
+            s.execute(cmd, &params).unwrap();
+            let state = s.model.state();
+            let ss = &state.sketches[0];
+            // The curve's own length outside the rectangle, from the chords it is sampled in.
+            let poly = ss.sketch.polyline(4);
+            let outside = |p: Vec2| p.x < -1e-9 || p.x > width + 1e-9 || p.y < -1e-9 || p.y > height + 1e-9;
+            let expected: f64 = poly.windows(2).filter(|w| outside((w[0] + w[1]) * 0.5)).map(|w| w[0].dist(w[1])).sum();
+            let drawn = drawn_profiles(&ss.profiles);
+            let mut in_profile = HashSet::new();
+            for prof in &ss.profiles {
+                in_profile.extend(prof.outer_curves.iter().chain(prof.hole_curves.iter().flatten()).map(String::as_str));
+            }
+            let past = past_outlines(&ss.sketch, &drawn, &in_profile);
+            let length: f64 = past.iter().map(|seg| seg.length()).sum();
+            // The chords it is sampled in straddle each crossing, so they are off by up to a chord there.
+            assert!((length - expected).abs() < 2.5, "{cmd} {params}: {length} past the outlines, {expected} outside them");
+            // The pieces reach both writers: the ends outside are in the DXF, and the SVG draws them.
+            let svg = s.execute("sketch.export_svg", &json!({})).unwrap();
+            assert_eq!(svg["elements"].as_u64(), Some((drawn.len() + past.len()) as u64), "{cmd} {params}");
+            let dxf = s.execute("sketch.export_dxf", &json!({"join": true})).unwrap();
+            let mut read = Session::default();
+            let r = read.execute("sketch.insert_dxf", &json!({"text": dxf["dxf"]})).unwrap();
+            let state = read.model.state();
+            let sk = &state.sketch(r["sketch"].as_u64().unwrap()).unwrap().sketch;
+            let written: Vec<Seg2> = (0..sk.curves.len()).flat_map(|i| sk.segs(i)).collect();
+            for end in [poly.first(), poly.last()].into_iter().flatten().filter(|p| outside(**p)) {
+                let near = written.iter().map(|seg| seg.distance_to(*end)).fold(f64::INFINITY, f64::min);
+                assert!(near < 0.05, "{cmd} {params}: the end {end:?} is {near} from the file");
+            }
+        }
+    }
+
+    /// A spline that ends where it starts, though not periodic, is its own outline: the export does
+    /// not draw it a second time as an end running past one.
+    #[test]
+    fn export_draws_a_closed_spline_once() {
+        use super::{drawn_profiles, past_outlines};
+        use std::collections::HashSet;
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        s.execute("sketch.spline.control_point", &json!({"points": [[0, 0], [30, 30], [-30, 30], [0, 0]]})).unwrap();
+        let state = s.model.state();
+        let ss = &state.sketches[0];
+        assert!(!ss.profiles.is_empty(), "the closed spline bounds a region");
+        let drawn = drawn_profiles(&ss.profiles);
+        let mut in_profile = HashSet::new();
+        for prof in &ss.profiles {
+            in_profile.extend(prof.outer_curves.iter().chain(prof.hole_curves.iter().flatten()).map(String::as_str));
+        }
+        assert!(past_outlines(&ss.sketch, &drawn, &in_profile).is_empty());
+        let svg = s.execute("sketch.export_svg", &json!({})).unwrap();
+        assert_eq!(svg["elements"].as_u64(), Some(drawn.len() as u64), "{svg}");
     }
 
     /// Outlines nested two deep and more, and crossing circles in a hole, all reach the file.
