@@ -765,7 +765,7 @@ fn certify_general_offset(
     };
 
     let reg = if let Some(uv_box) = face_uv_box {
-        let least = least_wall(gw_nurb, total_d, Some(uv_box))?;
+        let least = least_wall(k, gw_nurb, total_d, Some(uv_box))?;
         match crate::offset::offset_executive::p2::face_regularity(
             k, brep, face, gw_nurb, total_d, uv_box, least,
         )? {
@@ -789,7 +789,7 @@ fn certify_general_offset(
             }));
         }
         Regularity::NotCertified => {
-            if let Some(largest) = least_wall(gw_nurb, total_d, face_uv_box)? {
+            if let Some(largest) = least_wall(k, gw_nurb, total_d, face_uv_box)? {
                 if largest <= total_d.abs() + tol {
                     return Err(failed(OffsetFailure::Folds {
                         face,

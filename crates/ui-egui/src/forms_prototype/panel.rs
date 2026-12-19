@@ -66,6 +66,16 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     ui.add_enabled_ui(!busy, |ui| {
                         selection(app, ui);
                         controls::transform_mode(app, ui);
+                        if let Some(form) = app.session.forms_prototype.as_ref()
+                            && (form.isolated || !app.session.model.state().bodies.is_empty() || !form.parts.is_empty())
+                        {
+                            let mut isolated = form.isolated;
+                            let r = ui_kit::checkbox(ui, tr!(app, "forms.prototype.isolate"), &mut isolated);
+                            crate::scenario::publish_handle("forms_isolate", r.rect.center());
+                            if r.changed() {
+                                run(app, "form.prototype.isolate", json!({"isolated":isolated}));
+                            }
+                        }
                         if compact && !profile {
                             tools::show_switches(app, ui, true);
                         }
@@ -448,6 +458,12 @@ fn surface_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::scenario::publish_handle("forms_surface_settings", r.rect.center());
     if r.clicked() {
         tool_panel::start(app, tool_panel::Mode::Surface);
+    }
+    let detach = ui_kit::button(ui, tr!(app, "forms.prototype.detach_surface"), ui_kit::Button::Normal);
+    crate::scenario::publish_handle("forms_detach_surface", detach.rect.center());
+    ui.add(egui::Label::new(tr!(app, "forms.prototype.detach_surface_help")).wrap());
+    if detach.clicked() {
+        run(app, "form.prototype.detach_surface", json!({}));
     }
 }
 fn display(app: &mut SolveApp, ui: &mut egui::Ui) {
