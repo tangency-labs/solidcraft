@@ -139,6 +139,13 @@ macro_rules! unpaged_preferences {
             save_mesh_format: String = "stl".into();
             /// Save as mesh: the last quality (`standard`, `fine` or `finest`, #4747).
             save_mesh_quality: String = "standard".into();
+            /// Add mode (#24826): a plain click in the view adds what it picks to the selection, and
+            /// on what is already selected takes it off, as Ctrl/Cmd+click does; a click on nothing
+            /// keeps the selection, and Esc clears it. A mode of the selection, switched from the
+            /// navigation bar's selection menu and kept across restarts; no Preferences page shows
+            /// or resets it. Off (the default): a plain click replaces the selection and a click on
+            /// nothing clears it, as before.
+            selection_click_adds: bool = false;
             /// Send to App: the last app used (an app target's id).
             send_app: String = String::new();
             /// Send to Slicer: the format last sent to each slicer, by its key in the slicer list (`3mf`,

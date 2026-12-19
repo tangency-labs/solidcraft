@@ -1,0 +1,26 @@
+{
+  "en": {
+    "prefs.selection_click_adds": "A plain click adds to the selection (Esc clears it)"
+  },
+  "ar": {
+    "prefs.selection_click_adds": "النقرة العادية تضيف إلى التحديد (Esc يمسحه)"
+  },
+  "de": {
+    "prefs.selection_click_adds": "Ein einfacher Klick fügt zur Auswahl hinzu (Esc leert sie)"
+  },
+  "he": {
+    "prefs.selection_click_adds": "לחיצה רגילה מוסיפה לבחירה (Esc מנקה אותה)"
+  },
+  "ja": {
+    "prefs.selection_click_adds": "通常のクリックで選択に追加 (Esc で解除)"
+  },
+  "ko": {
+    "prefs.selection_click_adds": "일반 클릭으로 선택에 추가 (Esc로 해제)"
+  },
+  "vi": {
+    "prefs.selection_click_adds": "Nhấp thường sẽ thêm vào vùng chọn (Esc để xóa)"
+  },
+  "zh": {
+    "prefs.selection_click_adds": "普通单击添加到选择集（Esc 清除）"
+  }
+}

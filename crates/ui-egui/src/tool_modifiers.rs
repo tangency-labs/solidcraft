@@ -518,6 +518,21 @@ pub fn selection_click(held: Held, shift_add_only: bool) -> (bool, bool) {
     (add, allow_toggle)
 }
 
+/// [`selection_click`] for a click in the view under the user's settings: in Add mode
+/// (`selection_click_adds`, #24826) a click without a selection modifier adds and may take an
+/// item off, as Ctrl/Cmd+click does. The keys keep their meaning in both modes.
+pub fn selection_click_for(held: Held, prefs: &crate::prefs::Prefs) -> (bool, bool) {
+    in_add_mode(selection_click(held, prefs.selection_shift_add_only), prefs)
+}
+
+/// The Add-mode fallback (#24826) of a click's `(add, allow_toggle)` from [`selection_click`]:
+/// with no selection key held, a click adds and may take an item off; a key keeps its meaning.
+/// Apply it once, to the keys of every event of the click combined: Select Other combines the
+/// keys held when its list opened with those of the pick, so a Shift pick stays add-only.
+pub fn in_add_mode((add, allow_toggle): (bool, bool), prefs: &crate::prefs::Prefs) -> (bool, bool) {
+    if prefs.selection_click_adds && !add { (true, true) } else { (add, allow_toggle) }
+}
+
 /// Whether the configured preview modifier is held without a manipulator drag.
 pub fn preview_reselect(binding: PreviewModifier, held: Held, platform: Platform, manipulator_dragging: bool) -> bool {
     !manipulator_dragging && binding.matches(held, platform)
@@ -769,6 +784,26 @@ mod tests {
         let combo = resolve(&[Scope::Selection], None, both, Trigger::Press);
         assert!(combo.contains(ModAction::SelectToggle));
         assert!(!combo.contains(ModAction::SelectAdd));
+    }
+
+    /// Add mode turns only the plain click into an adding, toggling one: Shift still adds
+    /// without removing when that setting is on, and with Add mode off every chord is as before.
+    #[test]
+    fn add_mode_makes_a_plain_click_add_and_leaves_the_chords_alone() {
+        let plain = Held::default();
+        let shift = Held { shift: true, ..Default::default() };
+        let primary = Held { primary: true, ..Default::default() };
+        let mut prefs = crate::prefs::Prefs::default();
+        for held in [plain, shift, primary] {
+            assert_eq!(selection_click_for(held, &prefs), selection_click(held, false), "off: as before for {held:?}");
+        }
+        prefs.selection_click_adds = true;
+        assert_eq!(selection_click_for(plain, &prefs), (true, true), "a plain click adds and may take off");
+        assert_eq!(selection_click_for(shift, &prefs), (true, true));
+        assert_eq!(selection_click_for(primary, &prefs), (true, true));
+        prefs.selection_shift_add_only = true;
+        assert_eq!(selection_click_for(shift, &prefs), (true, false), "Shift still only adds");
+        assert_eq!(selection_click_for(plain, &prefs), (true, true));
     }
 
     #[test]

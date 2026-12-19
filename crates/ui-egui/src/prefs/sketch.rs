@@ -523,7 +523,7 @@ fn selecting(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui_kit::settings_bindings(
             ui,
             &[
-                (&[click], tr!(app, "prefs.select_one_item")),
+                (&[click], if app.preferences.selection_click_adds { toggle } else { tr!(app, "prefs.select_one_item") }),
                 (&[shift, click], if app.preferences.selection_shift_add_only { tr!(app, "prefs.add_item") } else { toggle }),
                 (&[ctrl, click], toggle),
             ],

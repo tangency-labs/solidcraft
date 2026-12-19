@@ -2875,6 +2875,56 @@ fn edit_dimensions_hide_on_a_click_on_empty_space_or_a_command() {
     assert!(h.app.session.visibility.shown_dimensions.is_empty());
 }
 
+/// Add mode keeps the selection on a click on empty space, but the click still hides the
+/// dimensions Edit Dimensions showed (review of #29725). Before, Add mode's add skipped the
+/// dismissal and they stayed shown.
+#[test]
+fn in_add_mode_a_click_on_empty_space_still_hides_edit_dimensions() {
+    let (mut h, extrude) = plate_without_dimensions();
+    h.app.preferences.selection_click_adds = true;
+    let items = crate::timeline::feature_items(&h.app, extrude);
+    edit_dimensions(&mut h, &items);
+    assert_eq!(crate::dim_view::model_drawn().len(), 2);
+    h.step(&json!({"click":{"world":[-15.0, 25.0, 0.0]}})).unwrap();
+    h.settle();
+    assert!(crate::dim_view::model_drawn().is_empty(), "a click on empty space hides them in Add mode too");
+}
+
+/// Add mode is for selection picks only (review of #29725): with it on, a click on a feature's
+/// value that Edit Dimensions shows still opens the box to type it in, and the selection stays as
+/// it was. Before the fix the value click tested Add mode instead of the held keys, so the click
+/// fell through to the pick and no box opened.
+#[test]
+fn in_add_mode_a_click_on_a_shown_value_opens_its_box() {
+    let (mut h, distance) = plate_values_shown();
+    h.app.preferences.selection_click_adds = true;
+    let selection = h.app.session.selection.clone();
+    let text = crate::scenario::handle_at(&format!("feature_value_text:{distance}")).expect("the Distance's value is shown");
+    h.step(&json!({"click": [text.x, text.y]})).unwrap();
+    h.frames(2);
+    assert!(crate::feature_dims::editing(), "a click on the value opens the box in Add mode too");
+    assert_eq!(h.app.session.selection, selection, "and the selection stays");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.settle();
+}
+
+/// In Add mode a click on a face adds it and shows no dimensions, as with Shift held, even with
+/// "Show dimensions on click" on (review of #29725): a click there builds the selection.
+#[test]
+fn in_add_mode_a_click_on_a_face_adds_it_without_showing_its_dimensions() {
+    crate::feature_dims::cancel();
+    let (mut h, _) = plate_without_dimensions();
+    h.call("ui.view", json!({"view":"iso"}));
+    h.settle();
+    h.app.preferences.dimensions_on_face_click = true;
+    h.app.preferences.selection_click_adds = true;
+    h.step(&json!({"click":{"world":[10.0, 5.0, 5.0]}})).unwrap();
+    h.settle();
+    assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::Face { .. }]), "the face is added");
+    assert_eq!(h.app.viewport.edit_feature, None, "and no dimensions show");
+    assert!(crate::dim_view::model_drawn().is_empty());
+}
+
 /// The plate's sketch, the one the extrude used up.
 fn plate_sketch(h: &Harness) -> u64 {
     h.app.session.doc.features.iter().find(|f| f.name.starts_with("Sketch")).unwrap().id
