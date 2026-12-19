@@ -340,3 +340,100 @@ fn a_parameter_the_command_bounds_publishes_the_bounds() {
         assert!(e.contains("`degree` must be a whole number from 1 to 9"), "degree {degree}: {e}");
     }
 }
+
+/// The same for the numbers the drawing and inspect commands bound: a parameter whose
+/// handler refuses everything outside a range publishes that range. Each row is the command, the
+/// path to the parameter in its input schema, and the schema's `minimum`, `maximum`,
+/// `exclusiveMinimum` and `exclusiveMaximum`: the handler takes `0` and `6` for `decimals`, and
+/// for `max_ld_ratio` anything above 0 up to and including 1e6. Before, each of these said only
+/// what its type allows (`0..255` for a `u8`, or no bound at all).
+#[test]
+fn a_drawing_or_inspect_parameter_the_command_bounds_publishes_the_bounds() {
+    type Bounds = (Option<f64>, Option<f64>, Option<f64>, Option<f64>);
+    fn from_to(min: f64, max: f64) -> Bounds {
+        (Some(min), Some(max), None, None)
+    }
+    let rows: &[(&str, &[&str], Bounds)] = &[
+        ("drawing.dimension.add", &["decimals"], from_to(0.0, 6.0)),
+        ("drawing.dimension.add", &["text_height"], from_to(1.0, 50.0)),
+        ("drawing.dimension.edit", &["set", "decimals"], from_to(0.0, 6.0)),
+        ("drawing.dimension.edit", &["set", "text_height"], from_to(1.0, 50.0)),
+        ("drawing.view.snapshot", &["decimals"], from_to(0.0, 6.0)),
+        ("drawing.view.snapshot", &["reference_shown_percent"], from_to(0.0, 100.0)),
+        ("drawing.view.base", &["reference_shown_percent"], from_to(0.0, 100.0)),
+        ("drawing.view.edit", &["set", "reference_shown_percent"], from_to(0.0, 100.0)),
+        ("drawing.view.standard", &["gap_mm"], from_to(0.0, 1000.0)),
+        ("drawing.note.add", &["cap_mm"], from_to(0.5, 100.0)),
+        ("drawing.note.add", &["wrap_mm"], from_to(1.0, 5000.0)),
+        ("drawing.note.edit", &["set", "cap_mm"], from_to(0.5, 100.0)),
+        ("drawing.note.edit", &["set", "wrap_mm"], from_to(1.0, 5000.0)),
+        ("drawing.sheet.add", &["dpi"], from_to(25.0, 2400.0)),
+        ("drawing.sheet.set", &["dpi"], from_to(25.0, 2400.0)),
+        ("drawing.export", &["dpi"], from_to(25.0, 2400.0)),
+        ("inspect.machinability", &["min_internal_radius_mm"], from_to(0.0, 1e6)),
+        ("inspect.machinability", &["min_wall_mm"], from_to(0.0, 1e6)),
+        ("inspect.machinability", &["max_ld_ratio"], (None, Some(1e6), Some(0.0), None)),
+        ("inspect.continuity", &["gap_tolerance_mm"], (Some(0.0), None, None, Some(1e9))),
+    ];
+    fn deref<'a>(root: &'a Value, node: &'a Value) -> &'a Value {
+        node.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix("#/$defs/")).and_then(|name| root["$defs"].get(name)).unwrap_or(node)
+    }
+    let mut wrong = Vec::new();
+    for (id, path, want) in rows {
+        let Some(contract) = command_specs().iter().find(|c| c.id == *id).and_then(|c| c.contract) else {
+            wrong.push(format!("`{id}` has no contract"));
+            continue;
+        };
+        let root = contract.input_schema().to_value();
+        let mut node = Some(&root);
+        for key in *path {
+            node = node.and_then(|n| deref(&root, n).get("properties")).and_then(|p| p.get(*key));
+        }
+        let Some(node) = node.map(|n| deref(&root, n)) else {
+            wrong.push(format!("`{id}` has no `{}`", path.join(".")));
+            continue;
+        };
+        let got = (node["minimum"].as_f64(), node["maximum"].as_f64(), node["exclusiveMinimum"].as_f64(), node["exclusiveMaximum"].as_f64());
+        if got != *want {
+            wrong.push(format!("`{id}` `{}` publishes {got:?}, its handler takes {want:?}: {node}", path.join(".")));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // The handlers refuse one step beyond either end, with their own messages, whatever the check level says.
+    let mut s = crate::schema::tests::session_at(ParamCheck::Off);
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0]})).unwrap();
+    for (key, value) in [
+        ("min_internal_radius_mm", json!(-1)),
+        ("min_internal_radius_mm", json!(1000001)),
+        ("min_wall_mm", json!(-1)),
+        ("min_wall_mm", json!(1000001)),
+    ] {
+        let e = s.execute("inspect.machinability", &json!({ key: value })).unwrap_err().to_string();
+        assert!(e.contains(&format!("`{key}` must be a number from 0 and at most 1000000")), "{key} {value}: {e}");
+    }
+    for value in [json!(0), json!(1000001)] {
+        let e = s.execute("inspect.machinability", &json!({"max_ld_ratio": value})).unwrap_err().to_string();
+        assert!(e.contains("`max_ld_ratio` must be a number above 0 and at most 1000000"), "max_ld_ratio {value}: {e}");
+    }
+    for value in [json!(-1), json!(1e9)] {
+        let e = s.execute("inspect.continuity", &json!({"gap_tolerance_mm": value})).unwrap_err().to_string();
+        assert!(e.contains("`gap_tolerance_mm` must be a finite number, 0 or more"), "gap_tolerance_mm {value}: {e}");
+    }
+    s.execute("drawing.create", &json!({})).unwrap();
+    let view = s.execute("drawing.view.base", &json!({"sheet": "Sheet 1"})).unwrap()["view"].as_str().unwrap().to_string();
+    for (key, value, why) in [
+        ("decimals", json!(7), "at most 6 decimals"),
+        ("text_height", json!(0.5), "its text height is 1 to 50 mm"),
+        ("text_height", json!(51), "its text height is 1 to 50 mm"),
+    ] {
+        let mut call = json!({"view": view, "kind": {"linear": {"a": [0, 0, 0], "b": [20, 0, 0]}}});
+        call[key] = value.clone();
+        let e = s.execute("drawing.dimension.add", &call).unwrap_err().to_string();
+        assert!(e.contains(why), "drawing.dimension.add {key} {value}: {e}");
+    }
+    for value in [json!(24), json!(2401)] {
+        let e = s.execute("drawing.sheet.set", &json!({"sheet": "Sheet 1", "dpi": value})).unwrap_err().to_string();
+        assert!(e.contains("its pictures are 25 to 2400 dpi"), "dpi {value}: {e}");
+    }
+}

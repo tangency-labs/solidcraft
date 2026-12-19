@@ -49,6 +49,7 @@ pub struct SnapshotParams {
     pub reference_hides_model: bool,
     /// How far the view's boundary grows from the model's box towards the box that also holds its
     /// reference parts, each side on its own: 0 to 100 (0 when not given).
+    #[schemars(range(min = 0.0, max = 100.0))]
     pub reference_shown_percent: f64,
     pub tangent_edges: TangentEdgesParam,
     pub sheet: SheetParam,
@@ -84,7 +85,7 @@ pub struct SnapshotParams {
     pub units: Option<String>,
     /// The decimals of the labels, 0 to 6 (2 when not given).
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "u8")]
+    #[schemars(with = "u8", range(min = 0, max = 6))]
     pub decimals: Option<u8>,
 }
 
@@ -668,7 +669,7 @@ pub struct ViewSet {
     /// How far the view's boundary grows from the model's box towards the box that also holds its
     /// reference parts, each side on its own: 0 to 100.
     #[serde(deserialize_with = "super::present")]
-    #[schemars(with = "f64")]
+    #[schemars(with = "f64", range(min = 0.0, max = 100.0))]
     pub reference_shown_percent: Option<f64>,
     /// How far it is turned on its sheet about its centre, in degrees anticlockwise (#13044): any angle,
     /// kept as 0 up to 360 to 0.01°; 0 turns it back. Its lines, dimensions, notes and balloons turn with
@@ -1046,7 +1047,7 @@ pub struct StandardParams {
     /// thirds of the scale at which they fit 20 mm apart; else 20 mm between the views and none to the border); the
     /// views keep twice it between them.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "f64")]
+    #[schemars(with = "f64", range(min = 0.0, max = 1000.0))]
     pub gap_mm: Option<f64>,
     /// Whether an isometric view goes in the fourth corner (true when not given).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
@@ -1181,7 +1182,7 @@ pub struct BaseParams {
     /// How far the view's boundary grows from the model's box towards the box that also holds its
     /// reference parts, each side on its own: 0 to 100 (0 when not given).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "f64")]
+    #[schemars(with = "f64", range(min = 0.0, max = 100.0))]
     pub reference_shown_percent: Option<f64>,
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "TangentEdgesParam")]
