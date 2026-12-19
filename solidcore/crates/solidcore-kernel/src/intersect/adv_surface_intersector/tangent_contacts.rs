@@ -402,7 +402,8 @@ fn tp_newton(
             let ratio = d_rel / cpp_max(prev, EFF_ZERO_SQ);
             // steps that shrank linearly and stop shrinking have met the rounding of the
             // system at the root: the iteration is there
-            if linear_run >= MIN_LINEAR_RUN && ratio >= 0.95 {
+            // (only past the fork's 25 steps: within them the iteration ends as the fork's)
+            if it >= 25 && linear_run >= MIN_LINEAR_RUN && ratio >= 0.95 {
                 converged = true;
                 break;
             }
