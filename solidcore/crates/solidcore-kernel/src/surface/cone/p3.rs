@@ -463,7 +463,7 @@ fn section_touching_a_rim(
     // side of the plane's domain from outside) is a touch, typed as the sphere's, the
     // surface of revolution's and the extrusion's plane sections type theirs. Its interval
     // is the point curve's own, not the hyperbola's, so the vertex check does not read it.
-    let mut kinds = Vec::with_capacity(pieces.len());
+    let mut kinds = Vec::new();
     for piece in &pieces {
         kinds.push(if piece.is_degenerate(k, EFF_ZERO, None)? {
             TsectCurveType::Touching
