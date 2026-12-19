@@ -741,12 +741,18 @@ impl ContactGeometry {
 
     /// How much of what one stretch of a drive may move its pairs the move through the frames of `path`
     /// (its start, its end and any placements between, in order) takes: at most 1 for a stretch the
-    /// checks at its two ends cover. Of each pair, how far one body moves against the other
-    /// ([`ContactGeometry::relative_travel`], summed over the legs of the path), longer by `arc` for the
-    /// turn on the way, over the step plus the gap between their exact boxes at the start: starting at
-    /// least that gap apart, no point of one gets more than a step into the other, so none passes through
-    /// a body four steps thick. A pair that does not move against the other takes nothing.
-    pub(super) fn stretch_share(&self, path: &[&[Mat]], arc: f64) -> f64 {
+    /// checks at its two ends cover. `spacings`: how many of the drive's even spacings the stretch spans.
+    /// Of each pair, how far one body moves against the other ([`ContactGeometry::relative_travel`],
+    /// summed over the legs of the path), longer by `arc` for the turn on the way, over the gap between
+    /// their exact boxes at the start plus the pair's travel in one even spacing, at most a step.
+    /// Starting that gap apart, the two can pass into each other only in the stretch's last even
+    /// spacing: a pair that passes in and out again between the two checks does so within one even
+    /// spacing, which checking every even position can miss too, wherever they fall; and no point of
+    /// one gets more than a step into the other, so none passes through a body four steps thick. That
+    /// holds where the pair moves at an even pace through the stretch, as where one joint slides or
+    /// turns one part against another; elsewhere the stretch is taken as smooth. A pair that does not
+    /// move against the other takes nothing.
+    pub(super) fn stretch_share(&self, path: &[&[Mat]], arc: f64, spacings: f64) -> f64 {
         let Some(from) = path.first() else { return 0.0 };
         let mut most = 0.0_f64;
         for (a, b, ..) in &self.pairs {
@@ -756,7 +762,9 @@ impl ContactGeometry {
                 travel += t;
             }
             if travel > 0.0 {
-                most = most.max(travel * arc / (self.step + self.box_gap((*a, *b), from)));
+                let travel = travel * arc;
+                let spacing = self.step.min(travel / spacings.max(1.0));
+                most = most.max(travel / (spacing + self.box_gap((*a, *b), from)));
             }
         }
         most
