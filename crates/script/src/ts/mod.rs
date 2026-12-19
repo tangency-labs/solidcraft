@@ -23,6 +23,8 @@
 //! itself (the owner's call on RFC #32260); nothing new goes on it.
 
 #[cfg(not(target_arch = "wasm32"))]
+pub mod history;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod joint_refs;
 
 // QuickJS runs the scripts where rquickjs-sys has bindings for the target; the targets listed here

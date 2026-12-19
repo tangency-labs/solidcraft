@@ -5,6 +5,7 @@ export { edges, Sel, resolveEdges, type ModelEdge } from "./select.ts";
 export { build, reopen, type BuildOptions, type BuildResult, type BodyMeasure } from "./build.ts";
 export { Compiler, CompileError, type CompileReport } from "./compile.ts";
 export { documentToTsx } from "./to-tsx.ts";
+export { historyToDocument, historyToTsx, type HistoryDocument, type HistoryFeature, type HistoryParameter, type FeatureId } from "./history.ts";
 export { Session, type SessionOptions } from "./session.ts";
 export { locateCli, SolidCraftError } from "./cli.ts";
 export { assembly, box, hole, linearPattern, linkedDesign, native, op, part, render, Fragment, type Element, type Node, type Operation, type Component } from "./element.ts";

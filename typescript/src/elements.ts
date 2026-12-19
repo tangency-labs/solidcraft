@@ -1,6 +1,7 @@
 // The intrinsic elements' props, for the editor. Numbers are mm and degrees.
 import type { Child } from "./element.ts";
 import type { Lin } from "./params.ts";
+import type { HistoryDocument, HistoryFeature, HistoryParameter, HistoryProperty } from "./history.ts";
 import type { NativeOperation } from "./native.ts";
 import type { ComponentProps, RevoluteProps } from "./refs.ts";
 import type { Sel } from "./select.ts";
@@ -185,6 +186,10 @@ export interface TranslateProps extends Placement, Children {
 export interface GroupProps extends Placement, Children {}
 
 export interface IntrinsicElements {
+  history: Pick<HistoryDocument, "format" | "units"> & Children;
+  feature: HistoryFeature;
+  parameter: HistoryParameter;
+  property: HistoryProperty;
   component: ComponentProps;
   revolute: RevoluteProps;
   native: NativeOperation;

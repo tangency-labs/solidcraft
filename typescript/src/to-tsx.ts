@@ -1,4 +1,5 @@
 import { readPlate, type Dimension } from "./document.ts";
+import { historyToTsx } from "./history.ts";
 
 type Plate = ReturnType<typeof readPlate>;
 const quote = JSON.stringify;
@@ -11,8 +12,9 @@ function step(dir: Plate["pattern"]["directions"][number]) {
   return typeof dir.spacing === "number" ? "-" + value : value + ".mul(-1)";
 }
 
-/** Turn a plain JSON SolidCraft document into editable TSX for a plate with a patterned hole. */
-export function documentToTsx(input: unknown): string {
+/** Use { mode: "history" } for full native history. The compact plate syntax remains the default. */
+export function documentToTsx(input: unknown, options?: { mode: "history" }): string {
+  if (options?.mode === "history") return historyToTsx(input);
   return renderPlate(readPlate(input));
 }
 
