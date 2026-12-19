@@ -561,9 +561,9 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
     // A thickness the board states but the import does not believe is replaced, and says so.
     let thickness_note = match (stated_thickness, read_thickness) {
         (Some(_), Some(v)) if thickness != v => {
-            Some(format!("the board's thickness {v} mm is outside {BOARD_THICKNESS_MIN_MM} to {BOARD_THICKNESS_MAX_MM} mm, so 1.6 mm is used"))
+            Some(format!("the board's thickness {v} mm is outside {BOARD_THICKNESS_MIN_MM} to {BOARD_THICKNESS_MAX_MM} mm, so 1.6 mm is the fallback, unless the caller gives a thickness"))
         }
-        (Some(_), None) => Some("the board's thickness could not be read, so 1.6 mm is used".to_string()),
+        (Some(_), None) => Some("the board's thickness could not be read, so 1.6 mm is the fallback, unless the caller gives a thickness".to_string()),
         _ => None,
     };
 
