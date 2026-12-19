@@ -62,32 +62,43 @@ fn edit_face(s: &mut Session, p: &Value) -> Result<Value> {
     let locks = field_locks(p.get("locks")).ok_or_else(|| bad(cmd, LOCKS))?;
     let world = s.world_state()?;
     let model = s.model.state();
-    // A body named as placed (an occurrence) is that one only: another occurrence of the same
-    // definition can have a face at the same point. A definition's name takes any of them.
-    let placed = body.is_some_and(|n| world.bodies.iter().any(|b| b.name == n));
-    let scoped = |b: &solidcraft_doc::ModelBody| body.is_none_or(|n| b.name == n || (!placed && b.definition_name() == n));
+    let scoped = |b: &solidcraft_doc::ModelBody| body.is_none_or(|n| b.name == n || b.definition_name() == n);
     if let Some(name) = body
         && !world.bodies.iter().any(&scoped)
     {
         return Err(bad(cmd, super::no_body(name, world.bodies.iter().map(|b| b.name.as_str()))));
     }
-    let (model_name, at): (String, Vec3) = match &face {
-        RebuildFace::Point(at) => {
-            let picked = crate::frames::picked_world(*at, 0);
-            let seen = picked.unwrap_or(*at);
-            let b = super::net_edits::face_near(world.bodies.iter().filter(|b| scoped(b) && s.body_visible(&b.name)), seen)
-                .ok_or_else(|| bad(cmd, format!("no face of a shown body at [{}, {}, {}]", seen.x, seen.y, seen.z)))?;
-            let own = match picked {
-                Some(seen) => crate::frames::in_body_frame(s, &b.name, seen).unwrap_or(*at),
-                None => *at,
-            };
-            (b.definition_name().to_owned(), own)
-        }
-        RebuildFace::Name(name) => {
-            let hit = solidcraft_doc::naming::locate_one(&model, body, name).map_err(|why| bad(cmd, why))?;
-            let b = model.bodies.get(hit.body).ok_or_else(|| bad(cmd, format!("no face is named `{name}`")))?;
-            let at = solidcraft_doc::naming::named_face_point(&model, Some(b.name.as_str()), name).map_err(|why| bad(cmd, why))?;
-            (b.name.clone(), at)
+    // A pick the viewport mapping took into the frame of the body under it (the one `body`
+    // names, an occurrence included) is already on that body: it is never looked for again among
+    // the placed bodies, where another occurrence can have a face at the same point.
+    let under = match &face {
+        RebuildFace::Point(at) => crate::frames::picked_nth(*at, 0)
+            .and_then(|bodies| bodies.into_iter().next())
+            .and_then(|under| world.bodies.iter().find(|b| b.name == under))
+            .map(|b| (b.definition_name().to_owned(), *at)),
+        RebuildFace::Name(_) => None,
+    };
+    let (model_name, at): (String, Vec3) = if let Some(under) = under {
+        under
+    } else {
+        match &face {
+            RebuildFace::Point(at) => {
+                let picked = crate::frames::picked_world(*at, 0);
+                let seen = picked.unwrap_or(*at);
+                let b = super::net_edits::face_near(world.bodies.iter().filter(|b| scoped(b) && s.body_visible(&b.name)), seen)
+                    .ok_or_else(|| bad(cmd, format!("no face of a shown body at [{}, {}, {}]", seen.x, seen.y, seen.z)))?;
+                let own = match picked {
+                    Some(seen) => crate::frames::in_body_frame(s, &b.name, seen).unwrap_or(*at),
+                    None => *at,
+                };
+                (b.definition_name().to_owned(), own)
+            }
+            RebuildFace::Name(name) => {
+                let hit = solidcraft_doc::naming::locate_one(&model, body, name).map_err(|why| bad(cmd, why))?;
+                let b = model.bodies.get(hit.body).ok_or_else(|| bad(cmd, format!("no face is named `{name}`")))?;
+                let at = solidcraft_doc::naming::named_face_point(&model, Some(b.name.as_str()), name).map_err(|why| bad(cmd, why))?;
+                (b.name.clone(), at)
+            }
         }
     };
     let mb = model.body(&model_name).ok_or_else(|| bad(cmd, format!("no body `{model_name}`")))?.clone();
