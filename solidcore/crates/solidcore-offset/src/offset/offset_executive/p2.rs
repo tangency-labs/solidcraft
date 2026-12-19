@@ -574,7 +574,7 @@ fn prove_offset_neither_collapses_nor_folds(
     let distance = offset.offset_distance();
     let resolution = original.tolerance();
     check_reach(distance, resolution)?;
-    let least = least_wall(base, distance, Some(uv_box))?;
+    let least = least_wall(kernel, base, distance, Some(uv_box))?;
     if let Some(singular) = least.and_then(|radius| singular_at(radius, distance, resolution)) {
         if singular.collapses {
             return Err(Failure::new(
@@ -651,7 +651,7 @@ fn face_fold(
     let domain = crate::topology::face::p2::uv_domain(original, face)?;
     let uv_box = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
     let distance = offset.offset_distance();
-    let least = least_wall(base, distance, Some(uv_box))?;
+    let least = least_wall(kernel, base, distance, Some(uv_box))?;
     Ok(
         match face_regularity(kernel, original, face, base, distance, uv_box, least)? {
             Regularity::Folds { largest, at } => Some((largest, at)),
@@ -1411,10 +1411,14 @@ fn collapsed_face_radius(
         };
         let domain = crate::topology::face::p2::uv_domain(original, face)?;
         let uv_box = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
-        Ok(
-            proved_singular(base, displacement, Some(uv_box), original.tolerance())?
-                .map(|singular| singular.radius),
-        )
+        Ok(proved_singular(
+            kernel,
+            base,
+            displacement,
+            Some(uv_box),
+            original.tolerance(),
+        )?
+        .map(|singular| singular.radius))
     };
     proved().ok().flatten().unwrap_or_else(|| distance.abs())
 }

@@ -144,12 +144,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("dimensions?: [x,y,z] mm; segments?: [x,y,z]; radii?: [major,minor] or [outer,inner]; path?: [[x,y,z]] mm. Dimension changes preserve sculpted controls and target exact local CAD extents; tolerance?: fitting/qualification mm (Finish tolerance by default). Topology changes currently require an unedited primitive."),
     CommandSpec::new("form.prototype.topology", "Edit Form Topology", crate::checked!("form.prototype.topology", topology)).icon("edit")
         .noundo().doc_only().contract(&TOPOLOGY).output(output_schema_for::<params::Reply>)
-        .params("tool: extrude_faces|extrude_edges|delete_faces|dissolve|erase_and_fill|fill_hole|bridge|weld|unweld|thicken|subdivide|crease|uncrease; faces?, edges?, vertices?, displacement?, distance?. Crease uses distance as sharpness 0..10. Refined Fill accepts fill_mode: automatic|single|new_cap. Delete a derived cap by its sole face ID. Refined Fill, Erase and Fill and cap deletion accept tolerance? in mm. Atomic validated topology edit."),
+        .params("tool: extrude_faces|extrude_edges|delete_faces|delete_edges|dissolve|erase_and_fill|fill_hole|bridge|weld|unweld|thicken|subdivide|crease|uncrease; faces?, edges?, vertices?, displacement?, distance?. Crease uses distance as sharpness 0..10. Delete Edges takes edges and vertices on a base cage without local refinement or dissolved seams: the faces beside each deleted edge merge, the edges between selected vertices go too, and a point left with two edges is removed; every changed face must end with four sides. Refined Fill accepts fill_mode: automatic|single|new_cap. Delete a derived cap by its sole face ID. Refined Fill, Erase and Fill and cap deletion accept tolerance? in mm. Atomic validated topology edit."),
     CommandSpec::new("form.prototype.commit","Finish Form",crate::checked!("form.prototype.commit",commit)).icon("finish").contract(&COMMIT).output(output_schema_for::<Value>)
-        .params("tolerance?: mm; operation?: new|join|cut|intersect|new_component; new_component?: true makes the Form in its own component, false takes an edited one out of it; component_name?; targets?: body names; name?. Uses staged Finish options when omitted. Fit and sew CAD patches and save the editable Form feature."),
+        .params("tolerance?: mm (default: the staged Finish tolerance, else the saved one, else 0.05 mm as the app uses); operation?: new|join|cut|intersect|new_component; new_component?: true makes the Form in its own component, false takes an edited one out of it; component_name?; targets?: body names; name?. Uses staged Finish options when omitted. Fit and sew CAD patches and save the editable Form feature."),
     CommandSpec::new("form.prototype.validate", "Check Form CAD", crate::checked!("form.prototype.validate", validate)).icon("inspect")
         .noundo().contract(&VALIDATE).output(output_schema_for::<params::ValidationReply>)
-        .params("tolerance?: active/saved Finish tolerance, 0.01 mm by default. Read-only checks of the active fitted Form before Finish booleans; staged Forms are counted but not checked. Reports sampled-fit metrics, conversion stage, shape kind, and separate record/SMLib passed, failed, not-supported or not-run coverage. Does not change Finish acceptance policy."),
+        .params("tolerance?: active/saved Finish tolerance, 0.05 mm by default (the app's Forms CAD tolerance). Read-only checks of the active fitted Form before Finish booleans; staged Forms are counted but not checked. Reports sampled-fit metrics, conversion stage, shape kind, and separate record/SMLib passed, failed, not-supported or not-run coverage. Does not change Finish acceptance policy."),
     CommandSpec::new("form.prototype.finish_options","Form Finish Options",crate::checked!("form.prototype.finish_options",finish_options)).icon("edit")
         .noundo().doc_only().contract(&FINISH_OPTIONS).output(output_schema_for::<params::FinishOptions>)
         .params("tolerance?: CAD fitting expression in mm; operation?: new|join|cut|intersect|new_component. Stages output settings in the active Form without committing it."),
@@ -510,6 +510,14 @@ fn matching_with_mode(s: &mut Session, p: &Value, retained: bool) -> Result<Valu
     Ok(form.inspect())
 }
 fn active_tolerance(s: &Session, requested: Option<f64>) -> Result<f64> {
+    tolerance_or(s, requested, 0.01)
+}
+/// The tolerance Finish fits at: the requested one, else the staged or saved one, else the app's
+/// Forms CAD tolerance default, as the Finish button passes it. Edits keep their 0.01 mm fallback.
+fn finish_fit_tolerance(s: &Session, requested: Option<f64>) -> Result<f64> {
+    tolerance_or(s, requested, crate::forms_prototype::DEFAULT_FINISH_TOLERANCE_MM)
+}
+fn tolerance_or(s: &Session, requested: Option<f64>, fallback: f64) -> Result<f64> {
     let current = s.forms_prototype.as_ref().ok_or_else(|| EngineError::Other("no Form is being edited".into()))?;
     let saved_tolerance = current.editing_feature.and_then(|id| s.doc.feature(id)).and_then(|feature| match &feature.kind {
         crate::doc::FeatureKind::Form { tolerance, .. } => Some(tolerance.as_str()),
@@ -523,7 +531,7 @@ fn active_tolerance(s: &Session, requested: Option<f64>) -> Result<f64> {
                 .as_deref()
                 .or(saved_tolerance)
                 .map(|text| crate::forms_prototype::finish_tolerance(s, text))
-                .unwrap_or(Ok(0.01))
+                .unwrap_or(Ok(fallback))
         },
         |value| {
             if value.is_finite() && (1e-6..=1.0).contains(&value) {
@@ -872,7 +880,7 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
     if form.repair.is_some() {
         return Err(EngineError::Other("reattach the retained Form support and Apply before Finish".into()));
     }
-    let tolerance = active_tolerance(s, args.tolerance)?;
+    let tolerance = finish_fit_tolerance(s, args.tolerance)?;
     let mut definition = form.definition();
     pipe::recompute(s, &mut definition, form.authoring_component, form.editing_feature)?;
     if let Some(matching) = &definition.matching {
@@ -940,7 +948,7 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
         .tolerance
         .map(|v| format!("{v} mm").into())
         .or_else(|| form.finish_options.tolerance.as_ref().map(|text| text.clone().into()))
-        .unwrap_or_else(|| previous.as_ref().map_or_else(|| "0.01 mm".into(), |p| p.0.clone()));
+        .unwrap_or_else(|| previous.as_ref().map_or_else(|| crate::forms_prototype::DEFAULT_FINISH_TOLERANCE.into(), |p| p.0.clone()));
     let kind = crate::doc::FeatureKind::Form {
         definition: Box::new(definition),
         tolerance: fit_tolerance.clone(),
@@ -1056,6 +1064,17 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
     if form.profile.is_some() {
         return Err(EngineError::Other("Form Surface keeps its fixed source boundary and guide grid".into()));
     }
+    if args.tool == "delete_edges" {
+        if form.hierarchy.is_some() {
+            return Err(EngineError::Other("Delete Edges requires a base cage without local refinement or dissolved seams".into()));
+        }
+        if !args.faces.is_empty() {
+            return Err(EngineError::Other("Delete Edges takes edges and points; delete faces with Delete Faces".into()));
+        }
+        // The edges between the picked points go too. They are taken before mirroring, so a loop and
+        // its mirror image stay apart even where they are neighbours.
+        args.edges = form.cage.with_edges_between(&args.edges, &args.vertices).map_err(|e| EngineError::Other(e.to_string()))?;
+    }
     if refined_collapse {
         let [first, second] = args.vertices.as_slice() else {
             return Err(EngineError::Other("select exactly two endpoints of one free side".into()));
@@ -1113,7 +1132,7 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
     if form.symmetry.is_some()
         && !matches!(
             args.tool.as_str(),
-            "crease" | "uncrease" | "delete_faces" | "dissolve" | "subdivide" | "fill_hole" | "erase_and_fill" | "thicken"
+            "crease" | "uncrease" | "delete_faces" | "delete_edges" | "dissolve" | "subdivide" | "fill_hole" | "erase_and_fill" | "thicken"
         )
     {
         return Err(EngineError::Other("disable symmetry before changing topology; mirrored topology edits are not implemented yet".into()));
@@ -1180,6 +1199,7 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
         "extrude_faces" => c.extrude_faces_with_map(&args.faces, d).map(renumbered),
         "extrude_edges" => c.extrude_edges(&args.edges, d).map(unchanged),
         "delete_faces" => c.delete_faces_with_map(&args.faces).map(renumbered),
+        "delete_edges" => c.delete_edges_with_map(&args.edges, &args.vertices).map(renumbered),
         "fill_hole" => {
             let mut edges = args.edges.clone();
             if edges.is_empty() {
@@ -1833,6 +1853,27 @@ mod tests {
         let queried = input.check(&params::Validate { tolerance: None }).unwrap();
         assert_eq!(queried.tolerance_mm, 0.01);
         assert_eq!(crate::recovery::capture_bytes(&edited).unwrap(), before);
+    }
+
+    /// Finish and Check Form CAD without a tolerance fit at the app's Forms CAD tolerance (0.05 mm),
+    /// as the Finish button does. At the 0.01 mm they used before, a box of 2 x 2 x 2 faces with one
+    /// face extruded was refused after about 20 s: its best sampled fit is 0.0158 mm.
+    #[test]
+    fn finish_without_a_tolerance_fits_as_the_finish_button_does() {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[80,40,30],"segments":[2,2,2]})).unwrap();
+        s.execute("form.prototype.topology", &json!({"tool":"extrude_faces","faces":[0],"displacement":[0,0,10]})).unwrap();
+        let checked: params::ValidationReply = serde_json::from_value(s.execute("form.prototype.validate", &json!({})).unwrap()).unwrap();
+        assert_eq!(checked.tolerance_mm, crate::forms_prototype::DEFAULT_FINISH_TOLERANCE_MM);
+        assert_eq!(checked.tolerance_mm, 0.05);
+        let fit = checked.fit.as_ref().expect("the extruded box fits at the default tolerance").sampled_deviation_mm;
+        assert!(fit > 0.01 && fit <= 0.05, "{fit}");
+        let id = s.execute("form.prototype.commit", &json!({})).unwrap()["feature"].as_u64().unwrap();
+        match &s.doc.feature(id).unwrap().kind {
+            crate::doc::FeatureKind::Form { tolerance, .. } => assert_eq!(tolerance.as_str(), "0.05 mm"),
+            other => panic!("{other:?}"),
+        }
+        assert!(s.model.state().bodies.iter().any(|b| b.feature == id));
     }
 
     #[test]
@@ -5484,6 +5525,94 @@ mod tests {
         assert_eq!(s.forms_prototype.as_ref().unwrap().inspect(), after);
         s.execute("form.prototype.undo", &json!({})).unwrap();
         assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), refined);
+    }
+
+    /// The cage edges whose two ends both lie at `x`.
+    fn edges_at_x(s: &Session, x: f64) -> Vec<[usize; 2]> {
+        let cage = &s.forms_prototype.as_ref().unwrap().cage;
+        cage.edges().unwrap().into_iter().filter(|e| e.iter().all(|&v| cage.points[v].x == x)).collect()
+    }
+    #[test]
+    fn delete_edges_takes_the_mirrored_loop_too_and_is_one_undo_step() {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,20,20],"segments":[4,1,1],"levels":0})).unwrap();
+        s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+        let source = s.forms_prototype.as_ref().unwrap().definition();
+        assert_eq!(source.cage.points.len(), 20);
+        let undo = s.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64().unwrap();
+        let mut mixed = s.scratch();
+        // One side's loop: its mirror image at x = +10 goes with it.
+        let left = edges_at_x(&s, -10.0);
+        assert_eq!(left.len(), 4);
+        s.execute("form.prototype.topology", &json!({"tool":"delete_edges","edges":left})).unwrap();
+        let f = s.forms_prototype.as_ref().unwrap();
+        let kept: Vec<_> = source.cage.points.iter().copied().filter(|p| p.x.abs() != 10.0).collect();
+        assert_eq!(f.cage.points, kept);
+        assert_eq!(f.cage.faces.len(), 10);
+        let symmetry = f.symmetry.as_ref().expect("symmetry stays on");
+        symmetry.validate_reflection(&f.cage).unwrap();
+        assert_eq!(f.inspect()["undo"], undo + 1);
+        let once = f.definition();
+        let points: Vec<_> = (0..source.cage.points.len()).filter(|&v| source.cage.points[v].x == -10.0).collect();
+        // The same loop picked as edges and as points: each edge goes once.
+        mixed.execute("form.prototype.topology", &json!({"tool":"delete_edges","edges":left,"vertices":points})).unwrap();
+        assert_eq!(mixed.forms_prototype.as_ref().unwrap().definition(), once);
+        // The loop on the mirror plane is its own image: four points go.
+        let middle = edges_at_x(&s, 0.0);
+        s.execute("form.prototype.topology", &json!({"tool":"delete_edges","edges":middle})).unwrap();
+        let f = s.forms_prototype.as_ref().unwrap();
+        assert_eq!(f.cage.points, source.cage.points.iter().copied().filter(|p| p.x.abs() == 20.0).collect::<Vec<_>>());
+        assert_eq!(f.cage.faces.len(), 6);
+        f.symmetry.as_ref().unwrap().validate_reflection(&f.cage).unwrap();
+        assert_eq!(f.inspect()["undo"], undo + 2);
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), once);
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), source);
+        s.execute("form.prototype.redo", &json!({})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), once);
+        // With the middle loop gone, the loop at x = -10 and its image at x = +10 are neighbours. Delete
+        // Points on one of them takes both loops, not the edges between them.
+        let mut neighbours = Session::default();
+        neighbours.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,20,20],"segments":[4,1,1],"levels":0})).unwrap();
+        neighbours.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+        neighbours.execute("form.prototype.topology", &json!({"tool":"delete_edges","edges":edges_at_x(&neighbours, 0.0)})).unwrap();
+        let cage = &neighbours.forms_prototype.as_ref().unwrap().cage;
+        let left: Vec<_> = (0..cage.points.len()).filter(|&v| cage.points[v].x == -10.0).collect();
+        assert_eq!(left.len(), 4);
+        neighbours.execute("form.prototype.topology", &json!({"tool":"delete_edges","vertices":left})).unwrap();
+        let f = neighbours.forms_prototype.as_ref().unwrap();
+        assert_eq!(f.cage.points, source.cage.points.iter().copied().filter(|p| p.x.abs() == 20.0).collect::<Vec<_>>());
+        assert_eq!(f.cage.faces.len(), 6);
+        f.symmetry.as_ref().unwrap().validate_reflection(&f.cage).unwrap();
+    }
+    #[test]
+    fn delete_edges_refusals_leave_the_form_history_and_recovery_unchanged() {
+        let mut refused = Vec::new();
+        let mut check = |s: &mut Session, params: Value| {
+            let before = s.forms_prototype.as_ref().unwrap().definition();
+            let inspect = s.forms_prototype.as_ref().unwrap().inspect();
+            let recovery = crate::recovery::capture_bytes(s).unwrap();
+            refused.push(s.execute("form.prototype.topology", &params).unwrap_err().to_string());
+            assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), before, "{params}");
+            assert_eq!(s.forms_prototype.as_ref().unwrap().inspect(), inspect, "{params}");
+            assert_eq!(crate::recovery::capture_bytes(s).unwrap(), recovery, "{params}");
+        };
+        // The cage refusals are covered in solidcraft-feature-forms; these are the ones the command adds.
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,20,20],"segments":[4,1,1],"levels":0})).unwrap();
+        let seam = edges_at_x(&s, 0.0);
+        check(&mut s, json!({"tool":"delete_edges","edges":seam,"faces":[0]}));
+        // Dissolve on an unrefined Form keeps a hierarchy too, like local refinement.
+        s.execute("form.prototype.topology", &json!({"tool":"dissolve","edges":[seam[0]]})).unwrap();
+        let loop10 = edges_at_x(&s, 10.0);
+        check(&mut s, json!({"tool":"delete_edges","edges":loop10}));
+        let mut refined = Session::default();
+        refined.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,20,20],"segments":[4,1,1],"levels":0})).unwrap();
+        refined.execute("form.prototype.refine", &json!({"faces":[0],"counts":[2,2]})).unwrap();
+        check(&mut refined, json!({"tool":"delete_edges","edges":loop10}));
+        let base = "Delete Edges requires a base cage without local refinement or dissolved seams";
+        assert_eq!(refused, ["Delete Edges takes edges and points; delete faces with Delete Faces", base, base]);
     }
     fn nested_loop_fixture(primitive: &str) -> Session {
         let mut s = Session::default();
