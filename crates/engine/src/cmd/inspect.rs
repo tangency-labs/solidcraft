@@ -1569,6 +1569,15 @@ fn appearance_look_kept(cmd: &str, p: &Value, kept: Option<&str>) -> Result<Opti
     if copied_name.is_some() && (p.get("color").is_none_or(Value::is_null) || p.get("appearance").is_some_and(|value| !value.is_null())) {
         return Err(bad(cmd, "`name` requires an explicit color and cannot be combined with `appearance`"));
     }
+    if let Some(value) = p.get("appearance")
+        && !value.is_null()
+        && !value.is_string()
+    {
+        return Err(bad(
+            cmd,
+            "`appearance` must be a preset name string, not an object; pass `color`, `opacity`, and `pbr` (`{\"metallic\": ..., \"roughness\": ..., \"dielectric_ior\": 1.5}`) as top-level keys",
+        ));
+    }
     // Both the stable ID and a registered display name explicitly select a recipe.
     // Copied labels use `name`, so color overrides cannot bypass unsupported optics.
     let preset = str_(p, "appearance").and_then(solidcraft_doc::appearance_pack::find);
