@@ -25,6 +25,10 @@ use solidcore_ops::{affine, make_box, make_cylinder, make_sphere, make_torus, Bo
 const TAN_59: f64 = 1.664_279_482_350_518_3;
 /// tan 30° = 1/√3.
 const TAN_30: f64 = 0.577_350_269_189_625_8;
+/// tan 2°, cos 20° and sin 20°, the creased bar's taper and tilt.
+const TAN_2: f64 = 0.034_920_769_491_747_73;
+const COS_20: f64 = 0.939_692_620_785_908_4;
+const SIN_20: f64 = 0.342_020_143_325_668_7;
 
 fn degrees(d: f64) -> f64 {
     d * PI / 180.0
@@ -401,8 +405,11 @@ fn an_end_mill_turned_about_a_line_through_its_end() {
     );
 }
 
-/// A torus slid neither along nor square to its axis, a whole turn and a cylinder turned about
-/// an axis skew to its own are refused by name, never approximated.
+/// A whole turn and a cylinder turned about an axis skew to its own are refused by name, never
+/// approximated. A whole ring slid aslant now has its exact silhouette, but the ring is not
+/// convex (its inner half bends the other way) and a line along the slide may cross a piece of
+/// it twice, so neither its envelope nor its pieces' prisms are certified embedded: it is
+/// refused by that name, never built across itself.
 #[test]
 fn what_has_no_exact_characteristic_is_refused_by_name() {
     let ring = make_torus([0.0; 3], 3.0, 1.0).unwrap();
@@ -413,7 +420,7 @@ fn what_has_no_exact_characteristic_is_refused_by_name() {
         },
     );
     assert!(
-        matches!(r, Err(Error::Unsupported(why)) if why.contains("torus")),
+        matches!(r, Err(Error::Unsupported(why)) if why.contains("across itself")),
         "{r:?}"
     );
     let drum = make_cylinder([10.0, 0.0, 0.0], 1.0, 1.0).unwrap();
@@ -1508,4 +1515,219 @@ fn a_drum_screwed_across_a_ring_sector() {
         62.570_053_654_649_996,
         200.454_280_452_5,
     );
+}
+
+/// A bull-nose mill: a cylinder of radius 2 from 0.5 to 3 along +z, its end corner rounded to
+/// 0.5 (a quarter torus about the circle of radius 1.5 at height 0.5) onto a flat end of radius
+/// 1.5 at the origin, as a solid of revolution about z.
+fn bull_nose() -> Body {
+    let profile = vec![
+        Curve::Line {
+            start: [0.0; 3],
+            end: [1.5, 0.0, 0.0],
+        },
+        Curve::Arc {
+            center: [1.5, 0.0, 0.5],
+            axis: [0.0, -1.0, 0.0],
+            reference: [0.0, 0.0, -1.0],
+            radius: 0.5,
+            start: 0.0,
+            end: FRAC_PI_2,
+        },
+        Curve::Line {
+            start: [2.0, 0.0, 0.5],
+            end: [2.0, 0.0, 3.0],
+        },
+        Curve::Line {
+            start: [2.0, 0.0, 3.0],
+            end: [0.0, 0.0, 3.0],
+        },
+        Curve::Line {
+            start: [0.0, 0.0, 3.0],
+            end: [0.0; 3],
+        },
+    ];
+    revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).unwrap()
+}
+
+/// swept/bull-nose-pushed-in-at-a-lean: the bull nose leaning 30° toward +x, its end's middle at
+/// (0, 0, 4), slid straight down 8 into a block. Its round is a torus slid aslant, whose
+/// silhouette (a curve of degree eight) the kernel cuts exactly with the ruled surface through
+/// the round's core circle; the bench's value is two independent kernels' agreement.
+#[test]
+fn a_bull_nose_pushed_in_at_a_lean() {
+    let block = make_box([-8.0, -8.0, -8.0], [16.0, 16.0, 8.0]).unwrap();
+    let mill = bull_nose();
+    mill.transform(&affine::rotation([0.0; 3], [0.0, 1.0, 0.0], degrees(30.0)).unwrap())
+        .unwrap();
+    mill.transform(&affine::translation([0.0, 0.0, 4.0]).unwrap())
+        .unwrap();
+    let swept = slid(&mill, [0.0, 0.0, -8.0]);
+    matches(
+        "bull nose pushed in at a lean",
+        &cut(block, swept),
+        1_986.590_223_25,
+        1_075.288_225_55,
+    );
+}
+
+/// The leaning bull nose's swept volume alone, against Cauchy's formula: a convex solid slid by
+/// `d` sweeps its own volume and the prism of its shadow, `V + |d| A`, the shadow's area
+/// `A = ½∮|n · d̂| dA`. The discs and the side give theirs in closed form (`|e · d̂|` times each
+/// disc's area, `4 r h |d̂ × e|` for the side); the round's is integrated over its angles
+/// `θ` round the axis and `w` round the tube (`n = cos w ρ̂ + sin w e`, `dA = r (R + r cos w)`),
+/// a quadrature independent of the kernel. The mill's volume: the cylinder above the round
+/// `π 2² · 2.5` and the round's slab `π ∫₀^½ (1.5 + √(¼ − s²))² ds`. The
+/// quadrature's midpoint error is far inside the 1e-6 asked.
+#[test]
+fn a_leaning_bull_nose_slid_sweeps_its_shadow() {
+    // sin 30° and cos 30° in closed form (ops takes no trigonometry of its own)
+    let (sin_lean, cos_lean) = (0.5, det::sqrt(3.0) / 2.0);
+    let e = [sin_lean, 0.0, cos_lean];
+    let d = [0.0, 0.0, -1.0];
+    let length = 8.0;
+    let mill = bull_nose();
+    mill.transform(&affine::rotation([0.0; 3], [0.0, 1.0, 0.0], degrees(30.0)).unwrap())
+        .unwrap();
+    let swept = slid(&mill, [0.0, 0.0, -length]);
+    let ed: f64 = e[0] * d[0] + e[1] * d[1] + e[2] * d[2];
+    let across = det::sqrt(1.0 - ed * ed);
+    let (big, small) = (1.5, 0.5);
+    let discs = ed.abs() * (PI * 1.5 * 1.5 + PI * 2.0 * 2.0) / 2.0;
+    let side = 4.0 * 2.0 * 2.5 * across / 2.0;
+    // the round: w from -π/2 (the flat end) to 0 (the side), θ all round; in the mill's own
+    // frame d̂ = (dx, 0, e · d̂), so d̂ · ρ̂(θ) = dx cos θ. Both angles by their half-angle
+    // tangents t (cos = (1 − t²)/(1 + t²), sin = 2t/(1 + t²), d(angle) = 2 dt/(1 + t²)); the
+    // integrand depends on θ through cos θ only, so θ over [0, 2π] is twice θ over [0, π/2] at
+    // cos θ and at −cos θ.
+    let dx = d[0] * cos_lean - d[2] * sin_lean;
+    let n = 4000;
+    let half_angle = |k: usize, sign: f64| {
+        let t = sign * (k as f64 + 0.5) / n as f64;
+        let q = 1.0 + t * t;
+        ((1.0 - t * t) / q, 2.0 * t / q, 2.0 / q / n as f64)
+    };
+    let mut round = 0.0;
+    for i in 0..n {
+        let (c, _, dtheta) = half_angle(i, 1.0);
+        for j in 0..n {
+            let (cw, sw, dw) = half_angle(j, -1.0);
+            let ring = small * (big + small * cw) * dtheta * dw;
+            for cos_theta in [c, -c] {
+                let nd = cw * dx * cos_theta + sw * ed;
+                round += nd.abs() * ring;
+            }
+        }
+    }
+    // that is θ over [0, π]: twice it for the whole turn, halved for the shadow, leaves it
+    // ∫₀^½ (2.5 − s² + 3√(¼ − s²)) ds = 5/4 − 1/24 + 3π/16 (a quarter disc's area, π/16)
+    let slab = PI * (1.25 - 1.0 / 24.0 + 3.0 * PI / 16.0);
+    let volume = PI * 4.0 * 2.5 + slab;
+    let expected = volume + length * (discs + side + round);
+    let v = swept.volume(1e-10).unwrap();
+    assert!(
+        (v - expected).abs() <= 1e-6 * expected,
+        "volume {v}, Cauchy {expected}"
+    );
+}
+
+/// The bar brep-bench calls creased: corners `a u + b v + h n` for `h` in {-4, 0, 4}, `a` from
+/// `10 + |h| tan 2°` to `13 - |h| tan 2°`, `|b| <= 2 - |h| tan 2°`, with `u = x`,
+/// `v = (0, cos 20°, -sin 20°)`, `n = (0, sin 20°, cos 20°)`: a loft at degree 1 through its
+/// three rectangles, whose edges are degree-1 splines. Returns the bar, its corners and `n`.
+fn creased_bar() -> (Body, Vec<[f64; 3]>, [f64; 3]) {
+    let t = TAN_2;
+    let (c, s) = (COS_20, SIN_20);
+    let (v, n) = ([0.0, c, -s], [0.0, s, c]);
+    let at = |a: f64, b: f64, h: f64| [a, b * v[1] + h * n[1], b * v[2] + h * n[2]];
+    let mut corners = Vec::new();
+    let sections: Vec<Vec<Curve>> = [-4.0, 0.0, 4.0]
+        .iter()
+        .map(|&h: &f64| {
+            let k = h.abs() * t;
+            let (a0, a1, b0) = (10.0 + k, 13.0 - k, 2.0 - k);
+            let p = [at(a0, -b0, h), at(a1, -b0, h), at(a1, b0, h), at(a0, b0, h)];
+            corners.extend(p);
+            polygon(&p)
+        })
+        .collect();
+    let bar = solidcore_ops::sweep::loft(&sections, 1, true).unwrap();
+    (bar, corners, n)
+}
+
+/// The area of the convex hull of `points` (Andrew's monotone chain, then the shoelace).
+fn hull_area(points: &[[f64; 2]]) -> f64 {
+    let mut p = points.to_vec();
+    p.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    let turn = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| {
+        (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    };
+    let mut hull: Vec<[f64; 2]> = Vec::new();
+    for pass in 0..2 {
+        let start = hull.len();
+        let ordered: Vec<[f64; 2]> = if pass == 0 {
+            p.clone()
+        } else {
+            p.iter().rev().copied().collect()
+        };
+        for q in ordered {
+            while hull.len() >= start + 2
+                && turn(hull[hull.len() - 2], hull[hull.len() - 1], q) <= 0.0
+            {
+                hull.pop();
+            }
+            hull.push(q);
+        }
+        hull.pop();
+    }
+    let m = hull.len();
+    (0..m)
+        .map(|i| {
+            let (a, b) = (hull[i], hull[(i + 1) % m]);
+            a[0] * b[1] - b[0] * a[1]
+        })
+        .sum::<f64>()
+        .abs()
+        / 2.0
+}
+
+/// The creased bar slid is convex, so its swept volume is one shell: the bar and the prism of
+/// its shadow, `V + d A`, `A` the area the bar's projection along the slide covers. The bar's
+/// volume is the prismatoid's on each half, `4/6 (A(0) + 4 A(2) + A(4))` with
+/// `A(h) = (3 - 2 h tan 2°)(4 - 2 h tan 2°)`. Slid 3 along `n` the shadow is the middle rectangle,
+/// 3 by 4; slid (0, 0, 3) it is the hull of the corners seen from above. The bar's edges are
+/// degree-1 splines, which the convexity test took for curves: it is certified convex now, its
+/// envelope one shell (found by SCX's truth catalogue).
+#[test]
+fn a_lofted_creased_bar_slid_is_its_envelope() {
+    let (bar, corners, n) = creased_bar();
+    let t = TAN_2;
+    let section = |h: f64| (3.0 - 2.0 * h * t) * (4.0 - 2.0 * h * t);
+    let volume = 2.0 * 4.0 / 6.0 * (section(0.0) + 4.0 * section(2.0) + section(4.0));
+    let from_above: Vec<[f64; 2]> = corners.iter().map(|p| [p[0], p[1]]).collect();
+    // (`n` is a unit vector, so both slides are 3 long)
+    for (by, d, shadow) in [
+        (n.map(|x| 3.0 * x), 3.0, 12.0),
+        ([0.0, 0.0, 3.0], 3.0, hull_area(&from_above)),
+    ] {
+        let truth = volume + d * shadow;
+        let swept = swept_volume(&bar, &Motion::Slide { by }).unwrap();
+        let v = swept.volume(1e-9).unwrap();
+        assert!(
+            (v - truth).abs() <= 1e-8 * truth,
+            "slid {by:?}: {v} against {truth}"
+        );
+        assert_eq!(
+            swept.to_record().unwrap().0.shells.len(),
+            1,
+            "slid {by:?}: one shell"
+        );
+        assert!(
+            swept
+                .check(solidcore_ops::CheckLevel::All)
+                .unwrap()
+                .is_valid(),
+            "slid {by:?}"
+        );
+    }
 }
