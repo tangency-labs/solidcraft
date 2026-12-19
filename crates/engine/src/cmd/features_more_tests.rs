@@ -9616,3 +9616,33 @@ fn a_rib_reads_its_chain_however_its_curves_were_drawn_and_listed() {
         assert!((v - 1760.).abs() < 1e-3, "{curves:?}: {v}");
     }
 }
+
+/// A radius and a diameter that disagree: the radius was used and the diameter dropped, so a
+/// cylinder asked for with radius 5 and diameter 20 came out 10 mm across.
+#[test]
+fn a_primitive_given_a_radius_and_a_diameter_that_disagree_is_refused() {
+    let mut s = Session::default();
+    let cases = [
+        ("solid.cylinder", json!({"radius": 5, "diameter": 20, "height": 10})),
+        ("solid.sphere", json!({"radius": 5, "diameter": 20})),
+        ("solid.cone", json!({"radius": 5, "top_radius": 1, "top_diameter": 8, "height": 10})),
+        ("solid.cone", json!({"radius": 5, "diameter": "20 mm", "height": 10})),
+    ];
+    for (cmd, p) in cases {
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.contains("diameter") && e.contains("radius") && (e.contains("10 mm") || e.contains("2 mm")), "{cmd}: {e}");
+        assert!(s.doc.features.is_empty(), "{cmd}");
+    }
+    // The same size said twice, and either alone, still build.
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "diameter": 10, "height": 10}));
+    run(&mut s, "solid.cylinder", json!({"radius": "5 mm", "diameter": "10 mm", "height": 10}));
+    run(&mut s, "solid.sphere", json!({"diameter": 10}));
+    run(&mut s, "solid.cone", json!({"radius": 5, "diameter": 10, "top_radius": 1, "top_diameter": 2, "height": 10}));
+    // A diameter rounded to everyday precision agrees: radius 5 with 10.0001, and a cone's
+    // top 1 with 2.0001, build. One 0.1 % off (10.01) is refused.
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "diameter": 10.0001, "height": 10}));
+    run(&mut s, "solid.sphere", json!({"radius": 5, "diameter": 9.9999}));
+    run(&mut s, "solid.cone", json!({"radius": 5, "diameter": 10.0001, "top_radius": 1, "top_diameter": 2.0001, "height": 10}));
+    let e = s.execute("solid.cylinder", &json!({"radius": 5, "diameter": 10.01, "height": 10})).unwrap_err().to_string();
+    assert!(e.contains("diameter"), "{e}");
+}
