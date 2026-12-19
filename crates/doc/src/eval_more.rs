@@ -1949,7 +1949,7 @@ pub(super) fn sheet_eval(
                 // The panel's chart runs y against its plane's, so a flipped sheet's is the sketch's own.
                 let chart = |p: Vec2| if *flip { p } else { Vec2::new(p.x, -p.y) };
                 let (sheet, solid) = crate::SurfaceSheet::base_named(&name, &r.name, &rule, plane, region, &curves, f.id, |sheet| {
-                    if !f.only_lines_name_sides {
+                    if f.curves_name_sides {
                         sheet.name_profile(f.id, &ss, &drawn, &chart);
                     }
                 })?;

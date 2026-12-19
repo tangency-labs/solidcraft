@@ -1444,7 +1444,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         name_kept_by,
         section_face_order,
         plate_face_history,
-        only_lines_name_sides,
+        curves_name_sides,
         pattern_names_in_order,
         made_component,
         link_faces,
@@ -1475,7 +1475,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *name_kept_by == b.name_kept_by
         && *section_face_order == b.section_face_order
         && *plate_face_history == b.plate_face_history
-        && *only_lines_name_sides == b.only_lines_name_sides
+        && *curves_name_sides == b.curves_name_sides
         && *pattern_names_in_order == b.pattern_names_in_order
         && *made_component == b.made_component
         && *link_faces == b.link_faces

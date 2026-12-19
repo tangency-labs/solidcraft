@@ -15121,7 +15121,7 @@ fn folded_plate_with_curved_sides(angle: &str, older: bool) -> Session {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "sheet.flange", json!({"sketch": "Outline", "profiles": [{"point": [5, 10]}], "name": "Base"}));
     if older {
-        s.doc_mut().features.iter_mut().find(|f| f.name == "Base").unwrap().only_lines_name_sides = true;
+        s.doc_mut().features.iter_mut().find(|f| f.name == "Base").unwrap().curves_name_sides = false;
         s.refresh();
     }
     run(&mut s, "sheet.fold", json!({"points": [[25, 0, 1], [25, 20, 1]], "angle": angle, "fixed": [5, 10, 1], "name": "Fold"}));
@@ -15179,25 +15179,38 @@ fn a_fold_keeps_the_names_of_a_base_flanges_curved_sides_and_a_joint_on_one() {
 }
 
 /// #29827: a design saved before then keeps the numbers its tilted curved sides had, so a joint
-/// saved on one still finds it. A pasted copy of its base flange names its sides as it does.
+/// saved on one still finds it, also in a file whose format says it is newer, as an older build
+/// saves one it opened. Its replayed script, and a pasted copy of its base flange, name the sides
+/// as it does.
 #[test]
 fn an_older_base_flange_keeps_its_numbered_sides_and_the_joints_on_them() {
     let mut s = folded_plate_with_curved_sides("45", true);
     let sides = plate_sides(&s);
     let numbered = sides.iter().find(|n| n.contains(":face:")).unwrap_or_else(|| panic!("{sides:?}")).clone();
+    // Its script, whose later steps can hold those numbers, makes the same names.
+    let script = run(&mut s, "timeline.export_script", json!({}));
+    let mut replayed = Session::default();
+    replayed.run_script(&script["script"]).unwrap();
+    assert_eq!(plate_sides(&replayed), sides);
     chip_on_the_edge_of(&mut s, &numbered);
-    // The file as a build before the change saved it: neither the mark nor the change's name.
+    let marked = |s: &Session| s.doc.features.iter().filter(|f| f.curves_name_sides).count();
+    // The file with the change's name, as an older build keeps it, and as one saved before the change.
     let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
-    for f in file["features"].as_array_mut().unwrap() {
-        f.as_object_mut().unwrap().remove("only_lines_name_sides");
+    assert!(!file.to_string().contains("curves_name_sides"), "{file}");
+    for newer_format in [true, false] {
+        if !newer_format {
+            file["format_pending"].as_array_mut().unwrap().retain(|n| n != "base-flange-curved-sides");
+        }
+        let mut opened = Session::new(solidcraft_doc::format::read(&file.to_string()).unwrap());
+        assert_eq!(plate_sides(&opened), sides);
+        assert_eq!(lost_joints(&mut opened), [""; 0]);
+        run(&mut opened, "timeline.copy", json!({"features": ["Outline", "Base"]}));
+        run(&mut opened, "timeline.paste", json!({}));
+        assert_eq!(marked(&opened), 0);
     }
-    file["format_pending"].as_array_mut().unwrap().retain(|n| n != "base-flange-curved-sides");
-    let mut opened = Session::new(solidcraft_doc::format::read(&file.to_string()).unwrap());
-    let marked = |s: &Session| s.doc.features.iter().filter(|f| f.only_lines_name_sides).count();
-    assert_eq!(marked(&opened), 1);
-    assert_eq!(plate_sides(&opened), sides);
-    assert_eq!(lost_joints(&mut opened), [""; 0]);
-    run(&mut opened, "timeline.copy", json!({"features": ["Outline", "Base"]}));
-    run(&mut opened, "timeline.paste", json!({}));
-    assert_eq!(marked(&opened), 2);
+    // One made now keeps its mark in a pasted copy.
+    let mut newer = folded_plate_with_curved_sides("45", false);
+    run(&mut newer, "timeline.copy", json!({"features": ["Outline", "Base"]}));
+    run(&mut newer, "timeline.paste", json!({}));
+    assert_eq!(marked(&newer), 2);
 }

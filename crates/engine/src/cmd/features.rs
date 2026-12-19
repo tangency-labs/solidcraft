@@ -1620,11 +1620,14 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let section_face_order = matches!(kind, FeatureKind::FrameMember { .. });
     // A Tab and Slot made now keeps its plates' face history (#26957).
     let plate_face_history = matches!(kind, FeatureKind::TabSlot { .. });
+    // A base flange made now names its curved sides and its holes' walls after their curves (#29827).
+    let curves_name_sides = matches!(kind, FeatureKind::SheetBase { .. });
     let comp = s.active_component;
     let id = s.doc_mut().add_feature_in(kind, name, comp)?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.section_face_order = section_face_order;
         f.plate_face_history = plate_face_history;
+        f.curves_name_sides = curves_name_sides;
         // A cut made now gives a body's name to its largest piece (#29302).
         f.name_kept_by = solidcraft_doc::names_pieces_by_size(f).then(Vec::new);
         f.participants = participants;
