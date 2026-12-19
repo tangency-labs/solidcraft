@@ -1280,7 +1280,6 @@ fn choice(host: &mut impl ToolBody, label: &str, id: &str, selected: &mut usize,
 enum SectionInput<'a> {
     Number(Field, String),
     Choice(&'static str, &'static str, &'a mut usize, &'a [&'a str], Option<&'static str>),
-    Toggle(&'static str, &'static str, &'a mut bool, &'static str),
 }
 
 fn render_number_section(
@@ -1288,6 +1287,7 @@ fn render_number_section(
     id: &str,
     title: &str,
     open: bool,
+    check: Option<(&mut bool, &'static str)>,
     inputs: &mut [SectionInput<'_>],
     flagged: Option<&str>,
 ) -> bool {
@@ -1296,7 +1296,7 @@ fn render_number_section(
         .map(|input| {
             let key = match input {
                 SectionInput::Number(field, _) => field.key,
-                SectionInput::Choice(key, ..) | SectionInput::Toggle(key, ..) => key,
+                SectionInput::Choice(key, ..) => key,
             };
             format!("dialog:shaft_spline:{key}")
         })
@@ -1317,10 +1317,15 @@ fn render_number_section(
                     None => field,
                 }
             }
-            SectionInput::Toggle(key, label, value, help) => ToolField::toggle(key, tr_by_id(label), value).with_help(tr_by_id(help)).target(target),
         })
         .collect();
-    render(host, [ToolField::section(id, title, open, children)])
+    let section = ToolField::section(id, title, open, children);
+    // A section that switches a part of the spline on holds its check box in the heading.
+    let section = match check {
+        Some((value, help)) => section.checked(value).with_help(tr_by_id(help)),
+        None => section,
+    };
+    render(host, [section])
 }
 
 fn section_number(s: &Spline, field: Field) -> SectionInput<'static> {
@@ -1416,7 +1421,7 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, s: &mut Spline, inputs: &[
     let fit: &[Field] = if straight { &FIT_STRAIGHT } else { &FIT_INVOLUTE };
     for (id, title, definitions) in [("ss_form", "shaft_spline.tooth_form", form), ("ss_fit", "shaft_spline.fit", fit)] {
         let mut rows: Vec<_> = definitions.iter().map(|f| section_number(s, *f)).collect();
-        enter |= render_number_section(host, id, title, true, &mut rows, flagged.as_deref());
+        enter |= render_number_section(host, id, title, true, None, &mut rows, flagged.as_deref());
         store_section_numbers(s, rows);
     }
     if straight {
@@ -1427,7 +1432,7 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, s: &mut Spline, inputs: &[
         if show_size {
             rows.push(section_number(s, TIP_SIZE));
         }
-        enter |= render_number_section(host, "ss_corners", "shaft_spline.tip_corners", false, &mut rows, flagged.as_deref());
+        enter |= render_number_section(host, "ss_corners", "shaft_spline.tip_corners", false, None, &mut rows, flagged.as_deref());
         store_section_numbers(s, rows);
         if let Some(value) = s.corner.get_mut(s.kind) {
             *value = corner;
@@ -1453,38 +1458,34 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, s: &mut Spline, inputs: &[
         }
     }
     if !chamfers.is_empty() {
-        enter |= render_number_section(host, "ss_chamfers", "shaft_spline.chamfers", false, &mut chamfers, flagged.as_deref());
+        enter |= render_number_section(host, "ss_chamfers", "shaft_spline.chamfers", false, None, &mut chamfers, flagged.as_deref());
     }
     store_section_numbers(s, chamfers);
     *s.chamfer_type_mut(false) = end_type;
     *s.chamfer_type_mut(true) = entry_type;
+    // Rounded ends and the master spline are switched on by the check box in their heading;
+    // unticked, their rows fold away.
     if picks.shaft.is_some() {
-        let show_diameter = s.cutter;
         let mut cutter = s.cutter;
-        let mut rows = vec![SectionInput::Toggle("cutter", "shaft_spline.cutter_round", &mut cutter, "shaft_spline.cutter_round_help")];
-        if show_diameter {
-            rows.push(section_number(s, CUTTER));
-        }
-        enter |= render_number_section(host, "ss_groove", "shaft_spline.groove_end", false, &mut rows, flagged.as_deref());
+        let mut rows = vec![section_number(s, CUTTER)];
+        let check = Some((&mut cutter, "shaft_spline.cutter_round_help"));
+        enter |= render_number_section(host, "ss_groove", "shaft_spline.groove_end", false, check, &mut rows, flagged.as_deref());
         store_section_numbers(s, rows);
         s.cutter = cutter;
     }
-    let show_master = s.master;
     let mut master = s.master;
     let mut master_form = s.form;
     let options = FORMS.map(|(_, label)| label);
-    let mut rows = vec![SectionInput::Toggle("master", "shaft_spline.master_cut", &mut master, "shaft_spline.master_help")];
-    if show_master {
-        rows.push(SectionInput::Choice("master_form", "shaft_spline.master_form", &mut master_form, &options, None));
-        rows.push(section_number(s, MASTER_ANGLE));
-    }
-    enter |= render_number_section(host, "ss_master", "shaft_spline.master", false, &mut rows, flagged.as_deref());
+    let mut rows =
+        vec![SectionInput::Choice("master_form", "shaft_spline.master_form", &mut master_form, &options, None), section_number(s, MASTER_ANGLE)];
+    let check = Some((&mut master, "shaft_spline.master_help"));
+    enter |= render_number_section(host, "ss_master", "shaft_spline.master", false, check, &mut rows, flagged.as_deref());
     store_section_numbers(s, rows);
     s.master = master;
     s.form = master_form;
     if s.make != 0 && !picks.any() {
         let mut rows = vec![section_number(s, HUB_DIAMETER)];
-        enter |= render_number_section(host, "ss_hub", "shaft_spline.hub", true, &mut rows, flagged.as_deref());
+        enter |= render_number_section(host, "ss_hub", "shaft_spline.hub", true, None, &mut rows, flagged.as_deref());
         store_section_numbers(s, rows);
     }
     readouts(host, doc, s);
