@@ -595,6 +595,26 @@ pub(crate) fn params(d: &Dialog) -> Vec<Value> {
         .collect()
 }
 
+/// The saved `references` of a feature at `at` drilled along `dir`, with each edge's point moved
+/// to where its edge is now, found by its name (`names`) as the model finds it: sent back as a
+/// fresh pick, the saved point of an edge that has moved since would find no edge (#34880
+/// review). The origin and axes stay as saved; an edge not found keeps its point.
+pub(crate) fn references_now(s: &Session, at: Vec3, dir: Option<Vec3>, references: &[HoleReference], names: &[String]) -> Vec<HoleReference> {
+    let mut out = references.to_vec();
+    let Some(dir) = dir else { return out };
+    let st = crate::open_meshing::session_world(s);
+    let lines = solidcraft_engine::doc::hole_reference::line_refs(references, names, None);
+    let Ok(frame) = solidcraft_engine::doc::hole_reference::reference_frame_with(&st, at, dir, &lines, false) else { return out };
+    let Some(mesh) = st.body(&frame.body).map(|b| b.mesh()) else { return out };
+    let mut found = frame.edges.iter();
+    for r in out.iter_mut().filter(|r| r.datum.is_none() && r.circle.is_none()) {
+        if let Some(p) = found.next().and_then(|i| mesh.edges.get(*i)).map(|e| crate::selection::polyline_mid(e)) {
+            r.edge.0 = p;
+        }
+    }
+    out
+}
+
 /// A saved reference as `solid.hole` (or `solid.cylinder`) takes it: the origin with its offset,
 /// an axis with its distance, a circle with its offset, else an edge (a point on it) with its
 /// distance.
@@ -624,8 +644,12 @@ pub(crate) fn restore(s: &Session, d: &mut Dialog, references: &[HoleReference],
         return;
     }
     if references.iter().any(|r| r.datum.is_some()) {
+        let kept = match place(d) {
+            Some(at) => references_now(s, at, direction(s, d, at), references, names),
+            None => references.to_vec(),
+        };
         if let Some(refs) = refs_mut(d) {
-            refs.kept = references.to_vec();
+            refs.kept = kept;
         }
         return;
     }

@@ -186,12 +186,14 @@ pub fn reference_frame_with(st: &ModelState, at: Vec3, dir: Vec3, refs: &[LineRe
 
 /// The frame of the design's origin as a hole's reference (#33236), for a hole at `at` (on its
 /// face) drilled along `dir`: as a reference circle's ([`circle_frame`]) whose centre is the
-/// origin (`origin`, where the placement resolving it puts it), moved along the drill onto the
-/// face's plane through `at`. Its offsets are measured along the same directions as a circle's,
-/// square to the drill, so the drill must be square to a flat face at `at`: on a tilted drill
-/// they would leave the face (#34880 review). It names the body the hole is drilled into and no
-/// edge.
-pub fn origin_frame(st: &ModelState, at: Vec3, dir: Vec3, origin: Vec3) -> Result<CircleFrame> {
+/// origin, moved along the drill onto the face's plane through `at`. Its offsets are measured
+/// along the same directions as a circle's, square to the drill, so the drill must be square to a
+/// flat face at `at`: on a tilted drill they would leave the face (#34880 review). With `carry`
+/// (a seed resolved as the body was carried, [`datum_origin`]) the origin and the world
+/// directions the offsets start from move and turn with it. It names the body the hole is
+/// drilled into and no edge.
+pub fn origin_frame(st: &ModelState, at: Vec3, dir: Vec3, carry: Option<&crate::Mat>) -> Result<CircleFrame> {
+    let origin = datum_origin(carry);
     let down: Vec3 = solidcraft_kernel::affine::directed_unit(dir.into()).ok_or_else(|| DocError::Invalid("hole direction".into()))?.into();
     if !at.is_finite() {
         return Err(DocError::Invalid("the origin reference needs a finite hole point".into()));
@@ -204,7 +206,7 @@ pub fn origin_frame(st: &ModelState, at: Vec3, dir: Vec3, origin: Vec3) -> Resul
     {
         return Err(DocError::Invalid("the origin reference needs the drill square to the face: tilt the hole or pick edges instead".into()));
     }
-    let [x, y] = offset_axes(down)?;
+    let [x, y] = offset_axes_turned(down, carry)?;
     let lift = solidcraft_kernel::affine::distance_along(origin.into(), down.into(), at.into());
     let centre: Vec3 = solidcraft_kernel::affine::parallelogram_point(origin.into(), down.into(), x.into(), lift, 0.0).into();
     Ok(CircleFrame { body: b.name.clone(), edge: None, centre, x, y, radius: 0.0 })
@@ -214,9 +216,15 @@ pub fn origin_frame(st: &ModelState, at: Vec3, dir: Vec3, origin: Vec3) -> Resul
 /// along `down`: X along world X's part square to the drill (world Y's where the drill is along
 /// world X), and Y the axis out of the material crossed with it.
 fn offset_axes(down: Vec3) -> Result<[Vec3; 2]> {
+    offset_axes_turned(down, None)
+}
+
+/// [`offset_axes`], with world X and Y turned by `carry` when given ([`origin_frame`]).
+fn offset_axes_turned(down: Vec3, carry: Option<&crate::Mat>) -> Result<[Vec3; 2]> {
+    let turned = |v: Vec3| -> [f64; 3] { carry.map_or(v, |m| crate::apply_vector(m, v)).into() };
     // The kernel's frame about the drill: its `y` is the offset's X, and its `x` the offset's Y.
-    let [y, x] = solidcraft_kernel::affine::frame_axes(down.into(), [1.0, 0.0, 0.0])
-        .or_else(|_| solidcraft_kernel::affine::frame_axes(down.into(), [0.0, 1.0, 0.0]))
+    let [y, x] = solidcraft_kernel::affine::frame_axes(down.into(), turned(Vec3::new(1.0, 0.0, 0.0)))
+        .or_else(|_| solidcraft_kernel::affine::frame_axes(down.into(), turned(Vec3::new(0.0, 1.0, 0.0))))
         .map_err(|_| DocError::Invalid("the reference circle's plane".into()))?;
     Ok([Vec3::from(x), Vec3::from(y)])
 }

@@ -276,6 +276,31 @@ fn a_hole_is_placed_from_the_designs_origin_and_axes() {
 /// #33236: what a datum reference cannot be. An axis square to the face (Z on the top) has no
 /// line on it; the origin is the only reference, as a circle is; an axis takes a distance and
 /// the origin an offset; a datum takes no edge; an unknown axis is named.
+/// #34880 review: the origin stays where it is while a later Move carries the body, so a pattern
+/// of a hole placed from it starts from the hole as carried. A hole 5, -3 from the origin, the
+/// plate moved 10 mm along +x: the hole is at (15, -3), and a pattern 20 mm along +x puts its copy
+/// at (35, -3). The marker the pattern shows before OK is there too; taking the hole back
+/// through the Move without carrying the origin with it put the marker at (25, -3).
+#[test]
+fn a_hole_on_the_origin_is_patterned_from_where_a_move_carried_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 70, "width": 40, "height": 10, "corner": [-20, -20, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 8, 10], "diameter": 5, "name": "H", "references": [{"origin": true, "offset": [5, -3]}]}));
+    run(&mut s, "solid.move", json!({"bodies": ["Plate"], "translate": [10, 0, 0]}));
+    bore_at(&s, 15.0, -3.0, 10.0);
+    let pattern = json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20, "name": "P"});
+    let markers = s.pattern_markers("solid.pattern.rectangular", &pattern).expect("the pattern's markers");
+    let near = |p: Vec3, x: f64| (p.x - x).abs() < 1e-6 && (p.y + 3.0).abs() < 1e-6;
+    assert!(
+        markers.iter().any(|m| near(m.positions[0], 35.0)),
+        "a marker at (35, -3): {:?}",
+        markers.iter().map(|m| m.positions).collect::<Vec<_>>()
+    );
+    run(&mut s, "solid.pattern.rectangular", pattern);
+    bore_at(&s, 15.0, -3.0, 10.0);
+    bore_at(&s, 35.0, -3.0, 10.0);
+}
+
 #[test]
 fn a_datum_reference_that_cannot_place_a_hole_is_refused() {
     let mut s = plate();

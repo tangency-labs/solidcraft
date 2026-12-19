@@ -8374,7 +8374,7 @@ fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleR
             *v = built_length(s, e).map_err(|e| bad(cmd, format!("`references`: {e}")))?;
         }
         let frame = if r.datum == Some(solidcraft_doc::HoleDatum::Origin) {
-            solidcraft_doc::hole_reference::origin_frame(&st, at, dir, Vec3::ZERO)
+            solidcraft_doc::hole_reference::origin_frame(&st, at, dir, None)
         } else {
             solidcraft_doc::hole_reference::circle_frame(&st, at, dir, (r.edge.0, None), true)
         }
