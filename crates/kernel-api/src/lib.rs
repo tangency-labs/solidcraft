@@ -141,7 +141,7 @@ pub use modelling::{
     SpaceSeg, SplitTool, SweptCurve, Taper, TrimKeep, UntrimHoles,
 };
 pub use nets::{ControlNets, FaceNet, NetCheck, NetRefused};
-pub use picks::{CylinderFace, EdgeCircle, FacePicks};
+pub use picks::{CylinderFace, EdgeCircle, EndOpening, FacePicks};
 pub use planar::{Planar, PlanarRefused};
 pub use points::{ClassifiedPoint, Distance, PointNormalFace, PointSetSummary, Points, PointsRefused, UnitNormal};
 pub use probe::{BodyProbe, PointMaterial, ProbeHit, Probes, SplineNet, WallQuery, WallRun, WallScan, WallVerdict};
