@@ -129,6 +129,9 @@ fn is_junk(path: &str) -> bool {
 /// a manifest the host accepts, safe paths and sizes.
 pub fn unpack(zip: &[u8]) -> Result<Unpacked, InstallError> {
     let files = safe_zip::read(zip, LIMITS)?;
+    if files.iter().any(|f| f.path.split('/').any(|part| part == ".managed-configuration")) {
+        return Err(InstallError::Io("reserved managed origin file".into()));
+    }
     from_files(files, format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(zip)))
 }
 

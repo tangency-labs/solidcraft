@@ -1794,6 +1794,7 @@ mod tests {
         .unwrap();
         let runtime = manifest.runtime.unwrap();
         crate::plugins::Plugin {
+            managed: false,
             id: manifest.id,
             name: manifest.name,
             version: manifest.version,

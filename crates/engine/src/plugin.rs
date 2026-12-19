@@ -1091,7 +1091,7 @@ pub mod run_failures;
 pub mod storage;
 pub mod user_storage;
 #[cfg(not(target_arch = "wasm32"))]
-pub use package::{remove, store_grants, validate_grants};
+pub use package::{remove, remove_managed, store_grants, validate_grants};
 
 pub use export::{describe as describe_exporters, export_file, exporter_for, exporters};
 pub use import::{

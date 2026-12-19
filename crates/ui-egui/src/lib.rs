@@ -212,6 +212,8 @@ pub mod log_file;
 mod look_at_tests;
 #[cfg(test)]
 mod manage_dialogs_tests;
+pub mod managed_fetch;
+pub mod managed_plugins;
 mod material_card_review;
 mod material_editor;
 
@@ -1053,6 +1055,7 @@ pub struct SolveApp {
     /// Open with EasyPrint: the upload in flight and the question before the first one.
     pub(crate) easyprint: easyprint_ui::State,
     /// Install plugin…: the plugin waiting for the user's answer.
+    pub(crate) managed_plugins: managed_plugins::State,
     pub(crate) plugin_install: plugin_install::State,
     /// Plugin updates found at start, and the one being downloaded or reviewed.
     pub(crate) plugin_updates: plugin_updates::State,
@@ -1629,6 +1632,7 @@ impl SolveApp {
             slicer_wait: None,
             app_exit: None,
             easyprint: Default::default(),
+            managed_plugins: Default::default(),
             plugin_install: Default::default(),
             plugin_updates: Default::default(),
             workshop: Default::default(),
@@ -6134,6 +6138,7 @@ impl SolveApp {
         update::tick(self, ctx);
         #[cfg(feature = "usage-stats")]
         usage_stats::tick(self, ctx);
+        managed_plugins::tick(self, ctx);
         plugin_updates::tick(self, ctx);
         workshop::tick(self, ctx);
         if fresh_input && self.issue_report.draft.is_none() && self.file_picker.is_none() {
