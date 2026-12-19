@@ -529,6 +529,31 @@ pub(crate) fn draw_tubes(app: &SolveApp, painter: &egui::Painter, proj: &crate::
     }
 }
 
+/// A profile kind's dimension names, in the order its rows (and `Member::dims`) hold them.
+fn dim_names(k: &frame::ProfileKind) -> impl Iterator<Item = &'static str> + '_ {
+    k.required.iter().chain(k.optional).copied()
+}
+
+/// On a Profile switch from kind `from` to `to`, a dimension both show (a width, a height, a
+/// wall) keeps what was typed for it, instead of the other kind's own value (owner, 2026-12-17).
+/// A dimension still at its kind's default, or left empty, is not carried.
+fn carry_typed_dims(kinds: &[frame::ProfileKind], dims: &mut [Vec<String>], from: usize, to: usize) {
+    let (Some(old), Some(new)) = (kinds.get(from), kinds.get(to)) else { return };
+    let defaults = Member::new().dims;
+    let typed: Vec<(&str, String)> = dim_names(old)
+        .zip(dims.get(from).into_iter().flatten())
+        .zip(defaults.get(from).into_iter().flatten())
+        .filter(|((_, v), default)| !v.trim().is_empty() && v != default)
+        .map(|((name, v), _)| (name, v.clone()))
+        .collect();
+    let Some(values) = dims.get_mut(to) else { return };
+    for (name, slot) in dim_names(new).zip(values.iter_mut()) {
+        if let Some((_, v)) = typed.iter().find(|(n, _)| *n == name) {
+            *slot = v.clone();
+        }
+    }
+}
+
 impl Member {
     fn new() -> Member {
         let dims = frame::profile_kinds()
@@ -1403,7 +1428,11 @@ fn member_rows(app: &SolveApp, host: &mut impl ToolBody, m: &mut Member, inputs:
     } else if !picked {
         let kinds = frame::profile_kinds();
         let labels: Vec<&str> = kinds.iter().map(|k| k.label).collect();
+        let was = m.kind;
         render(host, [Field::choice("frame_profile", "Profile", &mut m.kind, &labels)]);
+        if m.kind != was {
+            carry_typed_dims(&kinds, &mut m.dims, was, m.kind);
+        }
         if let (Some(k), Some(values)) = (kinds.get(m.kind), m.dims.get_mut(m.kind)) {
             for (i, (name, v)) in k.required.iter().chain(k.optional).zip(values.iter_mut()).enumerate() {
                 let id = format!("profile:{}:{name}", k.kind);
