@@ -71,6 +71,8 @@ serde = { version = "1", features = ["derive"] }
 # Each ops call's kernel profile (`session::profiled`): the kernel's profiler (solidcore's
 # `profile` feature), scoped per call. Off by default: without it ops has no profiling code.
 profile = ["solidcore/profile"]
+# The log of the paths each blend tries (`solidcore::attempts`); off, it compiles to nothing.
+attempts = ["solidcore/attempts"]
 
 # The kernel rig corpus's entries are JSON, their records gzip: read by its runner
 # (tests/kernel_cases.rs) and by the unit tests' corpus cases (src/test_corpus.rs).

@@ -16,6 +16,7 @@ use egui::Stroke;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::Mat;
 use solidcraft_engine::doc::construct::ConstructGeom;
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::schema::scan_align::ScanAlignResult;
 use solidcraft_engine::{Sel, Session};
@@ -37,7 +38,7 @@ const ORIGIN_PICKS: crate::selection::Accept = CLOUD_POINTS | VERTICES | ORIGIN 
 #[derive(Clone, Debug)]
 pub struct ScanAlignForm {
     /// Selected point cloud id, or `None` when aligning mesh occurrences from `inputs[0]`.
-    pub target_cloud: Option<u64>,
+    pub target_cloud: Option<ObjectId>,
     /// Target frame: `"world"`, `"XZ"`, `"YZ"`, or a construction plane name.
     pub target_frame: String,
     /// Reverse the primary plane normal (`Z`) while keeping a right-handed frame (`det = +1`).
@@ -72,7 +73,7 @@ fn sync_inputs(d: &mut Dialog, has_cloud: bool) {
 
 /// Start a new `scan.align` dialog targeting an explicitly clicked point cloud (e.g. from the
 /// Point Cloud Browser context menu), falling back to [`start`] if that cloud no longer exists.
-pub(crate) fn start_for_cloud(s: &Session, cloud_id: u64) -> Dialog {
+pub(crate) fn start_for_cloud(s: &Session, cloud_id: ObjectId) -> Dialog {
     if !s.doc.point_clouds.iter().any(|c| c.id == cloud_id) {
         return start(s);
     }
@@ -99,7 +100,7 @@ pub(crate) fn start(s: &Session) -> Dialog {
     build_dialog(target_cloud)
 }
 
-fn build_dialog(target_cloud: Option<u64>) -> Dialog {
+fn build_dialog(target_cloud: Option<ObjectId>) -> Dialog {
     let form =
         ScanAlignForm { target_cloud, target_frame: "world".into(), flip_normal: false, flip_direction: false, mesh_draft: None, cached: None };
     let mut inputs = Vec::with_capacity(4);
@@ -271,7 +272,7 @@ fn evaluate_preview(app: &SolveApp, d: &Dialog, form: &ScanAlignForm) -> Result<
 
 /// Live preview composed placement matrix for a point cloud while the `ScanAlign` dialog is open,
 /// without mutating `app.session.doc`.
-pub(crate) fn preview_cloud_transform(app: &SolveApp, cloud_id: u64) -> Option<Mat> {
+pub(crate) fn preview_cloud_transform(app: &SolveApp, cloud_id: ObjectId) -> Option<Mat> {
     let d = app.dialog.as_ref()?;
     let Kind::ScanAlign(form) = &d.kind else { return None };
     if form.target_cloud != Some(cloud_id) {
@@ -307,7 +308,7 @@ pub(crate) fn fields(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) {
     }
 
     // 1. Target selector: any point cloud in the design, or mesh occurrence picks.
-    let mut choices: Vec<(Option<u64>, String)> = Vec::new();
+    let mut choices: Vec<(Option<ObjectId>, String)> = Vec::new();
     for c in &app.session.doc.point_clouds {
         choices.push((Some(c.id), c.name.clone()));
     }
@@ -475,7 +476,7 @@ mod tests {
         dir
     }
 
-    fn insert_tilted_cloud(h: &mut Harness) -> (u64, std::path::PathBuf) {
+    fn insert_tilted_cloud(h: &mut Harness) -> (ObjectId, std::path::PathBuf) {
         let dir = unique_tmp_dir("cloud");
         let ply = dir.join("tilted_scan.ply");
         // 4 points on a 30°-tilted plane + 1 off-plane origin point (+10 mm along tilted +Z above pt 0)
@@ -495,7 +496,7 @@ end_header
 ";
         std::fs::write(&ply, text).unwrap();
         let ins = h.app.run("pointcloud.insert", json!({"path": ply.to_string_lossy()})).unwrap();
-        (ins["cloud"].as_u64().unwrap(), dir)
+        (ObjectId::from_json(&ins["cloud"]).unwrap(), dir)
     }
 
     #[test]
@@ -612,7 +613,7 @@ end_header
         let mut meshes = build_dialog(None);
         assert_eq!(meshes.inputs.len(), 4);
         explained(&meshes);
-        explained(&build_dialog(Some(1)));
+        explained(&build_dialog(Some(ObjectId::numbered(1))));
         sync_inputs(&mut meshes, true);
         sync_inputs(&mut meshes, false);
         assert_eq!(meshes.inputs.len(), 4);
@@ -681,7 +682,7 @@ end_header
             "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nend_header\n0 0 0\n10 0 0\n0 10 0\n",
         )
         .unwrap();
-        let c2 = h.app.run("pointcloud.insert", json!({"path": ply2.to_string_lossy()})).unwrap()["cloud"].as_u64().unwrap();
+        let c2 = ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": ply2.to_string_lossy()})).unwrap()["cloud"]).unwrap();
 
         // Even with a point on c1 selected, opening Align Scan from c2's context menu targets c2.
         h.app.session.selection = vec![Sel::PointCloudPoint { cloud: c1, index: 0, point: Vec3::ZERO }];
