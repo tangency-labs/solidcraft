@@ -4068,7 +4068,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 members: vec![],
                 exact: true,
                 points: vec![at(0.0), at(0.5), at(-0.5), at(0.5)],
-                reach: [None, None],
+                reach: [Vec::new(), Vec::new()],
             };
             let paper = crate::drawing_dimension_paper::paper_group(
                 &dimension,
@@ -11743,7 +11743,12 @@ fn ordinate_search_builds_one_leader_per_member() {
         let shape = view_shape_now(&s, d, view).unwrap();
         assert_eq!(shape.neighbours.len(), 4, "only the ISO sheet edges bound the view");
         let fonts = PaperFonts::new(&d.font, &d.language, true);
-        let local = paper::ViewShape { boundary: shape.boundary, lines: shape.lines.as_deref(), neighbours: &shape.neighbours };
+        let local = paper::ViewShape {
+            boundary: shape.boundary,
+            lines: shape.lines.as_deref(),
+            neighbours: &shape.neighbours,
+            centre_strokes: &shape.centre_strokes,
+        };
 
         LEADERS.with(|count| count.set(0));
         let laid = paper::paper_group(
@@ -11932,4 +11937,79 @@ mod dropped_view_jobs {
         let (new, old) = (median(&mut times[0]), median(&mut times[1]));
         println!("| 41 bodies, front and top | {old} | {new} | {} | {} |", prepared[1], prepared[0]);
     }
+}
+
+/// Adding, editing (`overshoot_mm`), or removing a hole centre mark on a settled sheet invalidates
+/// cached linear dimensions on that view and refreshes the view's centre strokes before relayout so
+/// the extension line starts past the updated centre mark end (and matches one-shot `build`).
+#[test]
+fn centre_mark_add_edit_and_remove_invalidate_cached_linear_dimensions() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 6, "corner": [-50, -30, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [-20, 0, 6], "direction": [0, 0, -1], "diameter": 8, "targets": ["Plate"]}));
+    run(&mut s, "solid.hole", json!({"position": [20, 0, 6], "direction": [0, 0, -1], "diameter": 12, "targets": ["Plate"]}));
+    run(&mut s, "drawing.create", json!({}));
+    let view_out = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [200, 150]}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let (rim_a, rim_b) = {
+        let state = s.model.state();
+        let mesh = state.body("Plate").unwrap().mesh();
+        let at_xy = |cx: f64, r: f64| {
+            mesh.edges
+                .iter()
+                .position(|l| !l.is_empty() && l.iter().all(|p| (p.z - 6.0).abs() < 1e-4 && (cad_geom::det::hypot(p.x - cx, p.y) - r).abs() < 1e-3))
+                .unwrap()
+        };
+        (at_xy(-20.0, 4.0), at_xy(20.0, 6.0))
+    };
+    let added = run(
+        &mut s,
+        "drawing.dimension.add",
+        json!({
+            "view": view_out["view"],
+            "kind": {
+                "linear": {
+                    "a": {"centre": {"body": "Plate", "index": rim_a}},
+                    "b": {"centre": {"body": "Plate", "index": rim_b}},
+                    "direction": "horizontal"
+                }
+            },
+            "line_through_mm": [200, 195]
+        }),
+    );
+    let dim_id = ids::decode(added["dimension"].as_str().unwrap()).unwrap();
+    let left_ext_y = |s: &Session| {
+        let entry = s.drawing_scenes.dimensions.get(&dim_id).expect("dimension cached");
+        entry.drawn.layout.lines.iter().find(|(role, _)| *role == crate::drawing_dimension_paper::LineRole::Extension).expect("extension line").1[0].y
+    };
+
+    // 1. Settle with no centre marks: extension starts 1.0 mm above the hole centre (view-local y = 1.0).
+    let initial = settled(&mut s, sheet);
+    assert!(initial.stale_dimensions.is_empty());
+    assert!((left_ext_y(&s) - 1.0).abs() < 1e-4, "no mark: {}", left_ext_y(&s));
+    assert_eq!(bytes(&initial.scene), bytes(&built(&s, sheet).scene));
+
+    // 2. Add a centre mark (R4 + 2 mm overshoot) on the settled sheet -> dimension becomes stale and
+    // refreshes to y = 4 + 2 + 1 = 7.0.
+    let mark =
+        run(&mut s, "drawing.center_mark.add", json!({"view": view_out["view"], "edge": {"body": "Plate", "index": rim_a}, "overshoot_mm": 2.0}));
+    assert!(extract(&mut s, sheet).unwrap().stale_dimensions.contains(&dim_id), "add must invalidate cached linear dimension");
+    let after_add = settled(&mut s, sheet);
+    assert!((left_ext_y(&s) - 7.0).abs() < 1e-4, "after add: {}", left_ext_y(&s));
+    assert_eq!(bytes(&after_add.scene), bytes(&built(&s, sheet).scene));
+
+    // 3. Edit overshoot_mm from 2 to 10 on the settled sheet -> dimension becomes stale and
+    // refreshes to y = 4 + 10 + 1 = 15.0.
+    run(&mut s, "drawing.center_mark.edit", json!({"mark": mark["mark"], "overshoot_mm": 10.0}));
+    assert!(extract(&mut s, sheet).unwrap().stale_dimensions.contains(&dim_id), "edit must invalidate cached linear dimension");
+    let after_edit = settled(&mut s, sheet);
+    assert!((left_ext_y(&s) - 15.0).abs() < 1e-4, "after edit: {}", left_ext_y(&s));
+    assert_eq!(bytes(&after_edit.scene), bytes(&built(&s, sheet).scene));
+
+    // 4. Remove the centre mark on the settled sheet -> dimension becomes stale and returns to y = 1.0.
+    run(&mut s, "drawing.center_mark.remove", json!({"mark": mark["mark"]}));
+    assert!(extract(&mut s, sheet).unwrap().stale_dimensions.contains(&dim_id), "remove must invalidate cached linear dimension");
+    let after_remove = settled(&mut s, sheet);
+    assert!((left_ext_y(&s) - 1.0).abs() < 1e-4, "after remove: {}", left_ext_y(&s));
+    assert_eq!(bytes(&after_remove.scene), bytes(&built(&s, sheet).scene));
 }

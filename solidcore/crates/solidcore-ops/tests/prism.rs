@@ -3943,3 +3943,81 @@ fn loop_distance_is_the_gap_between_loops_and_zero_where_they_touch() {
     assert_eq!(loop_distance(&square(0.0), &square(1.0), 1e-9), Some(0.0));
     assert_eq!(loop_distance(&square(0.0), &square(3.0), f64::NAN), None);
 }
+
+/// tangency-labs/solidcore#3751: a planar union whose second operand contains a gently curving
+/// polyline (as a skewed sheet-metal bend zone's side does) runs `boolean_2d` cleanup before
+/// copying that face into the primary operand. When `Line::join_with` merges `(-2e-5, 3) -> (0, 2)`
+/// and `(0, 2) -> (6e-6, 1.1)` (where `(0, 2)` is `6.32e-6 <= 1e-5` off their chord), the joined
+/// edge must end at `(6e-6, 1.1)` rather than extending the first segment's ray `1.2e-5 > 1e-5`
+/// past it; otherwise the copied face places the shared vertex off the next edge's curve and
+/// `sheet_regions` refuses the union ("an edge not read exactly in the plane").
+#[test]
+fn a_planar_union_keeps_a_gently_curved_polylines_vertices_exact() {
+    all_fixes();
+    let a0 = rectangle(v(0.0, -2.0), v(10.0, 0.0));
+    let b0 = Region2 {
+        outer: Loop2::polygon(&[
+            v(0.0, 0.0),
+            v(10.0, 0.0),
+            v(10.0, 3.0),
+            v(-2e-5, 3.0),
+            v(0.0, 2.0),
+            v(6e-6, 1.1),
+        ]),
+        holes: vec![],
+    };
+    let b1 = rectangle(v(20.0, 0.0), v(30.0, 2.0));
+    let b2 = rectangle(v(30.0, 0.0), v(40.0, 2.0));
+    let out = planar_regions_boolean(&[a0], &[b0, b1, b2], BooleanOp::Union, 1e-7).unwrap();
+    assert_eq!(out.len(), 2, "{out:?}");
+    for r in &out {
+        assert!(r.holes.is_empty(), "{r:?}");
+        assert!(closed(&r.outer, 1e-12), "{r:?}");
+    }
+    let assert_polygon = |loop2: &Loop2, expected: &[Vec2]| {
+        assert_eq!(loop2.segs.len(), expected.len(), "{:?}", loop2.segs);
+        let pts: Vec<Vec2> = loop2
+            .segs
+            .iter()
+            .map(|s| match *s {
+                Seg2::Line { a, .. } => a,
+                other => panic!("expected straight segment, got {other:?}"),
+            })
+            .collect();
+        let offset = pts
+            .iter()
+            .position(|p| {
+                (p.x - expected[0].x).abs() < 1e-12 && (p.y - expected[0].y).abs() < 1e-12
+            })
+            .unwrap_or_else(|| panic!("missing vertex {:?} in {pts:?}", expected[0]));
+        for (i, want) in expected.iter().enumerate() {
+            let got = pts[(offset + i) % pts.len()];
+            assert!(
+                (got.x - want.x).abs() < 1e-12 && (got.y - want.y).abs() < 1e-12,
+                "vertex {i}: got {got:?}, want {want:?} (all {pts:?})"
+            );
+        }
+    };
+    assert_polygon(
+        &out[0].outer,
+        &[
+            v(0.0, -2.0),
+            v(10.0, -2.0),
+            v(10.0, 3.0),
+            v(-2e-5, 3.0),
+            v(6e-6, 1.1),
+        ],
+    );
+    assert_polygon(
+        &out[1].outer,
+        &[v(20.0, 0.0), v(40.0, 0.0), v(40.0, 2.0), v(20.0, 2.0)],
+    );
+    // Exact area of (0,-2)->(10,-2)->(10,3)->(-2e-5,3)->(6e-6,1.1):
+    // 50 + 0.5 * (2e-5 - 6e-6) * 1.9 - 0.5 * 6e-6 * 3.1 = 50.000004.
+    assert!(
+        (area(&out[0]) - 50.000004).abs() < 1e-9,
+        "got {}",
+        area(&out[0])
+    );
+    assert!((area(&out[1]) - 40.0).abs() < 1e-9, "got {}", area(&out[1]));
+}
