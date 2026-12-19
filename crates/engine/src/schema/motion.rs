@@ -628,7 +628,7 @@ fn study_key_problem(key: &Value) -> Option<String> {
     if !matches!(key.get("joint"), Some(Value::Number(_) | Value::String(_))) {
         return Some("`joint` must be an id or a name".into());
     }
-    // The handler reads an index that isn't a whole number as 0; the contract refuses it.
+    // The handler refuses an index that isn't a whole number of 0 or more, as the contract does.
     if key.get("index").is_some_and(|i| i.as_u64().is_none()) {
         return Some("a key's `index` must be a whole number of 0 or more".into());
     }
