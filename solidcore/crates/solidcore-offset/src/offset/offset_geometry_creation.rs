@@ -327,6 +327,9 @@ const OP_VERTEX: &str = "offset::offset_geometry_creation::vertex_offset";
 const OP_UPDATE: &str = "offset::offset_geometry_creation::update_face_surface_domain";
 const OP_EXTEND: &str = "offset::offset_geometry_creation::extend_trim_edges";
 const OP_MATE: &str = "offset::offset_geometry_creation::mate_edges";
+/// Why a mate whose second offset edge could not be replaced after the first was is refused.
+const HALF_MATED: &str =
+    "the second offset edge of a mated pair could not be replaced after the first was";
 const OP_TRIM: &str = "offset::offset_geometry_creation::trim_extended_edge";
 const OP_EDGEUSE: &str = "offset::offset_geometry_creation::edgeuse_offset";
 const OP_EXACT_PIECE: &str = "offset::offset_geometry_creation::exact_piece";
@@ -9924,6 +9927,13 @@ impl OffsetGeometryCreation {
         let keep = KeepOld::Decided(
             !inverted && Self::keeps_old_edge(k, brep, offset_edgeuse, curve_3d_found, [&s1, &s2])?,
         );
+        // (not upstream, #34749 review) both decisions are taken before either edge changes:
+        // the other offset edge is read as it is now, which the first replacement does not
+        // touch (the two do not share an edge yet, see below)
+        let other_keep = KeepOld::Decided(
+            !inverted
+                && Self::keeps_old_edge(k, brep, other_offset_edgeuse, copy_3d_h, [&s1, &s2])?,
+        );
         Self::replace_edge_curves_in(
             k,
             brep,
@@ -9939,10 +9949,10 @@ impl OffsetGeometryCreation {
         // when appropriate - change the pOtherOffsetEdgeuse geometry
         // GWC:BUG?? These two Edgeuses point to the same edge - these two calls should
         //           have the same 3DCurve. It's ok: At this point they do not (yet) point to the same edge.
-        let keep = KeepOld::Decided(
-            !inverted
-                && Self::keeps_old_edge(k, brep, other_offset_edgeuse, copy_3d_h, [&s1, &s2])?,
-        );
+        // (not upstream, #34749 review) once the first edge is replaced, a failure here would
+        // leave the pair half mated, and a caller that takes a failed mate as "no curve" would
+        // go on to extend and trim the half-replaced edges: it is a defect, which every caller
+        // passes on ([`mating_result`]); a stop is passed on as it is
         Self::replace_edge_curves_in(
             k,
             brep,
@@ -9950,10 +9960,15 @@ impl OffsetGeometryCreation {
             Some(copy_3d_h),
             Some(uv_curve2_found),
             Some(other_edgeuse),
-            keep,
+            other_keep,
             inverted,
             None,
-        )?;
+        )
+        .map_err(|e| match e {
+            SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. } => e,
+            e if e.is_defect() => e,
+            _ => defect(OP_MATE, HALF_MATED, SM_ERR),
+        })?;
         if inverted {
             for off in [offset_edgeuse, other_offset_edgeuse] {
                 if let Some(face) = brep.edgeuse_face(off)? {

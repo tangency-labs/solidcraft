@@ -1022,16 +1022,26 @@ pub(super) fn curves_cross(
     };
     let near = 10.0 * tol.max(tol_a).max(tol_b);
     let at_joint = |p: Point3| exempt.iter().any(|end| p.distance(*end) <= near);
-    // A bridge check (`failed`) exempts at each joint only the contact nearest it, the edge
-    // meeting the bridge there: another hit near the joint is tested like any (#34749 review).
+    // The joint `p` lies at, if any ([`curves_cross`]'s `exempt`).
+    let joint_of = |p: Point3| exempt.iter().position(|end| p.distance(*end) <= near);
+    // A bridge check (`failed`) exempts at each joint only the contact nearest it, and only
+    // where that contact is an end of the other edge, the edge meeting the bridge there: a
+    // hit near the joint inside the other edge is tested like any (#34749 review).
     let mut own: Vec<Option<usize>> = vec![None; exempt.len()];
     if failed {
+        let b_ends = [
+            curve_b.evaluate_point(kernel, ivl_b.min())?,
+            curve_b.evaluate_point(kernel, ivl_b.max())?,
+        ];
         let mut best = vec![f64::INFINITY; exempt.len()];
         for (k, solution) in solutions.as_slice().iter().enumerate() {
             if solution.solution_type != SolutionType::SingleValue {
                 continue;
             }
             let p = curve_a.evaluate_point(kernel, solution.start.param(0)?)?;
+            if !b_ends.iter().any(|q| p.distance(*q) <= near) {
+                continue;
+            }
             for ((end, slot), d_best) in exempt.iter().zip(own.iter_mut()).zip(best.iter_mut()) {
                 let d = p.distance(*end);
                 if d <= near && d < *d_best {
@@ -1044,11 +1054,13 @@ pub(super) fn curves_cross(
     for (k, solution) in solutions.as_slice().iter().enumerate() {
         if solution.solution_type != SolutionType::SingleValue {
             // the loop scan leaves an overlap to its own pass; a bridge that runs along another
-            // edge, anywhere but at its joints, is not clear of it
+            // edge, anywhere but within one of its joints, is not clear of it: an overlap from
+            // one joint to the other runs along the whole bridge (#34749 review)
             if failed {
                 let from = curve_a.evaluate_point(kernel, solution.start.param(0)?)?;
                 let to = curve_a.evaluate_point(kernel, solution.end.param(0)?)?;
-                if !(at_joint(from) && at_joint(to)) {
+                let within_one = joint_of(from).is_some_and(|j| joint_of(to) == Some(j));
+                if !within_one {
                     return Ok(true);
                 }
             }
@@ -3883,6 +3895,51 @@ fn capped_strip_step(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #34749 review: a bridge check (`failed` = true) exempts a contact only at a joint where
+    /// the other edge ends. An edge that ends at the joint is clear of the bridge; an edge that
+    /// runs on through the joint crosses it there, and one lying along the bridge from one
+    /// joint to the other overlaps it: both refuse the bridge. On the old check both were
+    /// exempt, the first as the contact nearest the joint, the second as an overlap whose two
+    /// ends each lay at a joint.
+    #[test]
+    fn a_bridge_is_exempt_only_where_another_edge_ends_at_its_joint() {
+        let kernel = Kernel::default();
+        let line =
+            |a: Point3, b: Point3| Curve::from(BSplineCurve::create_line_segment(3, a, b).unwrap());
+        let (p0, p1) = (Point3::new(0.0, 0.0, 0.0), Point3::new(10.0, 0.0, 0.0));
+        let bridge = line(p0, p1);
+        let bi = bridge.natural_interval();
+        let (tol, sine) = (1e-4, 0.01);
+        let crosses = |other: &Curve, joints: &[Point3]| {
+            let oi = other.natural_interval();
+            curves_cross(
+                &kernel,
+                (&bridge, &bi, tol),
+                (other, &oi, tol),
+                joints,
+                tol,
+                sine,
+                true,
+            )
+            .unwrap()
+        };
+        let ends_there = line(p0, Point3::new(0.0, 5.0, 0.0));
+        assert!(
+            !crosses(&ends_there, &[p0, p1]),
+            "an edge that ends at the joint is clear"
+        );
+        let runs_through = line(Point3::new(0.0, -5.0, 0.0), Point3::new(0.0, 5.0, 0.0));
+        assert!(
+            crosses(&runs_through, &[p0, p1]),
+            "an edge running on through the joint crosses"
+        );
+        let along = line(p0, p1);
+        assert!(
+            crosses(&along, &[p0, p1]),
+            "an edge along the whole bridge overlaps it"
+        );
+    }
 
     /// The length test still refuses what it is for: a stretch ending at a crossing, or
     /// running between two vertices, whose ends lie within the tolerance, and NaN. Only an

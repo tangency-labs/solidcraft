@@ -1528,6 +1528,10 @@ impl SurfaceIntersector<'_> {
             return Ok(());
         }
 
+        // (#34749) at least the start point's measured gap, where its caller measured one, on a
+        // degenerate contact queued below as on a start point (#34749 review)
+        tsp.deviation = sol.start.solution_value.max(tsp.deviation);
+        tsp.start_gap = tsp.deviation;
         // when a degenerate point not on an output curve yet: classify it at the end
         if is_degenerate && !self.is_point_on_curve(k, tsp.crv_pos(), &out.curves_3d, None)? {
             work.degenerate.push(DegeneratePoint {
@@ -1541,9 +1545,6 @@ impl SurfaceIntersector<'_> {
 
         // when the point is not on an output curve already
         if !self.is_point_on_curve(k, tsp.crv_pos(), &out.curves_3d, None)? {
-            // (#34749) at least the start point's measured gap, where its caller measured one
-            tsp.deviation = sol.start.solution_value.max(tsp.deviation);
-            tsp.start_gap = tsp.deviation;
             if other_domain
                 .is_point_on_boundary(*at(&uvs, other), EFF_ZERO * 100.0)
                 .0

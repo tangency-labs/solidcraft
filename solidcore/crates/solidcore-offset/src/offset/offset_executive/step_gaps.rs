@@ -1477,8 +1477,7 @@ impl OffsetExecutive {
     ) -> Result<bool> {
         let approx_tol = self.approximation_tol_3d();
         let fu = face2::upward_faceuse(b, f)?.ok_or_else(|| null("face without face use"))?;
-        let mut worst_gap = 0.0f64;
-        let mut nb_tol = 0.0f64;
+        let own_tol = b.edge(e)?.tolerance;
         for lu in b.faceuse(fu)?.loopuses.clone() {
             for other in eu::loopuse_edgeuses(b, lu)? {
                 let Some(o) = eu::edge(b, other)? else {
@@ -1499,13 +1498,18 @@ impl OffsetExecutive {
                 };
                 let ivl = b.edge(o)?.interval;
                 let p = curve.evaluate_point(kernel, if at { ivl.min() } else { ivl.max() })?;
-                worst_gap = max2(worst_gap, p.distance(far_end));
-                nb_tol = max2(nb_tol, b.edge(o)?.tolerance);
+                // each joint as the scan judges it, with this pair's own tolerances: a gap
+                // the scan sees now and would skip after the raise is hidden (#34749 review)
+                let gap = p.distance(far_end);
+                let o_tol = b.edge(o)?.tolerance;
+                let before = 10.0 * max2(max2(own_tol, o_tol), approx_tol);
+                let after = 10.0 * max2(max2(value, o_tol), approx_tol);
+                if gap > before && gap <= after {
+                    return Ok(false);
+                }
             }
         }
-        let before = 10.0 * max2(max2(b.edge(e)?.tolerance, nb_tol), approx_tol);
-        let after = 10.0 * max2(max2(value, nb_tol), approx_tol);
-        Ok(worst_gap <= before || worst_gap > after)
+        Ok(true)
     }
 
     fn bridge_crosses_face(
