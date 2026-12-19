@@ -2799,7 +2799,8 @@ fn other_revolutions_leave_their_sides_round_the_axis() {
 /// #30027: the shell's offset of a round a hair larger than its wall, at scale 1000, is a
 /// revolved quarter circle of radius 1e-4 far from the origin, and the shell extends it Ruled
 /// by the wall (3000) past every side. The cup's bottom round (about z, 16999.9999 out, at
-/// height 3000.0001) and the crown's corner round (4999.9999 out, at 21999.9999): its sides
+/// height 3000.0001) and, at the crown's corner round's place and size (4999.9999 out, at
+/// 21999.9999), the same quarter circle (the crown's sits under the ceiling, mirrored): its sides
 /// round the axis turn on as a torus's, and along the generator each side runs on straight,
 /// 3000 across at its middle, its far ends at the box's middle and both its edges on the arc's
 /// end tangent within the 1e-6 of the distance an exact extension is allowed: up the wall from
