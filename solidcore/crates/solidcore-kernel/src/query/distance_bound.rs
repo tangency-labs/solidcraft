@@ -7,8 +7,9 @@ use crate::{Result, SolidError};
 
 pub use crate::surface::distance_bound::{
     bspline_curve_distance_lower_bound, measurable, pieces_about, plane_distance_lower_bound,
-    plane_side_distance_lower_bound, sphere_distance_lower_bound, surface_distance_lower_bound,
-    surface_solve_distance_lower_bound, BezierPatches, Piece, MAX_PATCHES,
+    plane_side_distance_lower_bound, quotient_error, sphere_distance_lower_bound,
+    surface_distance_lower_bound, surface_solve_distance_lower_bound, BezierPatches, Piece,
+    MAX_PATCHES,
 };
 
 /// A certified lower bound of the distance from `p` to face `f` of `b`: no point of the face

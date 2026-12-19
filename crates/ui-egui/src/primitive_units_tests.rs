@@ -1010,6 +1010,24 @@ fn wedge_dialog_makes_a_wedge_and_edits_it_into_a_prismatoid() {
     let (_, params) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
     assert_eq!(params["corner"], json!(["10 mm", "20 mm", "30 mm"]));
     assert_eq!(params["operation"], json!("cut"));
+
+    // Picking a vertex still fills Corner X/Y/Z when Cut (and its Target Bodies input) is already
+    // shown before the pick, even though single-pick auto-advances past Point.
+    h.app.dialog = None;
+    h.app.start("solid.wedge");
+    if let Some(d) = h.app.dialog.as_mut()
+        && let Kind::Primitive { operation, .. } = &mut d.kind
+    {
+        *operation = 2;
+    }
+    h.frames(2);
+    let mut d = h.app.dialog.take().unwrap();
+    assert!(d.inputs.iter().any(|i| i.label == "Target Bodies"), "Cut shows Target Bodies before pick");
+    d.active = 0;
+    d.pick(&h.app.session, Sel::Vertex { body: "Wedge1".into(), point: Vec3::new(12.0, 22.0, 32.0) });
+    h.app.dialog = Some(d);
+    h.frames(2);
+    assert_shown(&h, &[("X", "12 mm".into()), ("Y", "22 mm".into()), ("Z", "32 mm".into())]);
 }
 
 /// A Wedge started in an inch design shows and submits inches, and a pre-selected planar face
@@ -1695,4 +1713,27 @@ fn coil_start_angle_steps_by_ten_degrees() {
     assert_eq!(extra(&h), json!("10 deg"));
     h.step(&json!({"click":{"handle":"dialog:Start angle down"}})).unwrap();
     assert_eq!(extra(&h), json!("0 deg"));
+}
+
+/// Owner, 2026-12-17: a mode switch never relabels a value. A centre-line height is not an
+/// overall one (they differ by the section's size), so each measure keeps the height typed for
+/// it: Overall starts at the dialog's own 20 mm, and switching back finds the 30 mm typed.
+#[test]
+fn a_coil_height_measure_switch_keeps_each_measures_own_height() {
+    let mut h = design("mm");
+    h.app.dialog = Some(crate::dialogs::Dialog::for_command(&h.app, "solid.coil").unwrap());
+    h.frames(3);
+    choose(&mut h, "ui.coil_size_by", "ui.coil_by_height_pitch");
+    let height = |h: &Harness| h.app.dialog.as_ref().and_then(|d| d.extra.get("coil_height")).cloned();
+    h.app.dialog.as_mut().unwrap().extra.insert("coil_height".into(), json!("30 mm"));
+    h.frames(2);
+    choose(&mut h, "ui.coil_height_measure", "ui.coil_overall");
+    assert_eq!(height(&h), Some(json!("20 mm")), "Overall starts at its own height, not the centre line's 30");
+    h.app.dialog.as_mut().unwrap().extra.insert("coil_height".into(), json!("26 mm"));
+    h.frames(2);
+    choose(&mut h, "ui.coil_height_measure", "ui.coil_center_line");
+    assert_eq!(height(&h), Some(json!("30 mm")), "back on the centre line");
+    choose(&mut h, "ui.coil_height_measure", "ui.coil_overall");
+    assert_eq!(height(&h), Some(json!("26 mm")), "and Overall's own again");
+    assert_eq!(sent(&h)["height_measure"], "overall");
 }

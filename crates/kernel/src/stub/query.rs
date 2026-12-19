@@ -50,6 +50,25 @@ impl<'a> Query<'a> {
         self.record
     }
 
+    /// The body's tolerance (mm): its record's.
+    #[must_use]
+    pub fn tolerance(&self) -> f64 {
+        self.record.tolerance
+    }
+
+    /// How many faces the body has: its record's.
+    #[must_use]
+    pub fn face_count(&self) -> usize {
+        self.record.faces.len()
+    }
+
+    /// Face `f`'s loops in stored order, a loop of one vertex included, from the record's
+    /// topology. `None` past the faces.
+    #[must_use]
+    pub fn face_loops(&self, f: usize) -> Option<Vec<solidcraft_kernel_api::topology::TopoLoop>> {
+        solidcraft_kernel_api::topology::BodyTopology::Record(self.record).face_loops(f)
+    }
+
     /// The point and tangent of edge `e` at `t`: none, in the stub build.
     #[must_use]
     pub fn edge_at(&self, _e: usize, _t: f64) -> Option<(Vec3, Vec3)> {
@@ -103,6 +122,44 @@ impl<'a> Query<'a> {
     /// Face `f`'s outward normal at `uv`: none, in the stub build.
     #[must_use]
     pub fn face_normal(&self, _f: usize, _uv: [f64; 2]) -> Option<Vec3> {
+        None
+    }
+
+    /// The exact point on face `f`'s surface at `uv`: none, in the stub build.
+    #[must_use]
+    pub fn face_point(&self, _f: usize, _uv: [f64; 2]) -> Option<Vec3> {
+        None
+    }
+
+    /// The nearest point on the analytic faces inside the ball about `center`, and the faces left
+    /// untested: counted, since the stub reads no face.
+    #[must_use]
+    pub fn closest_in_ball_known(&self, _center: Vec3, _radius: f64, _accept: f64) -> (Option<(f64, usize, Vec3)>, Vec<usize>) {
+        unanswered("query::closest_in_ball_known", (None, Vec::new()))
+    }
+
+    /// The spans of edges whose faces meet convexly by more than `min_angle_rad`: counted, since
+    /// the stub reads no face.
+    #[must_use]
+    pub fn sharp_convex_edges(&self, _min_angle_rad: f64, _accept: f64) -> Vec<(usize, [f64; 2])> {
+        unanswered("query::sharp_convex_edges", Vec::new())
+    }
+
+    /// Whether `p` lies within `margin` of any of the edge spans `edges`: counted, since the stub
+    /// reads no edge.
+    #[must_use]
+    pub fn point_near_edges(&self, _edges: &[(usize, [f64; 2])], _p: Vec3, _margin: f64) -> bool {
+        unanswered("query::point_near_edges", false)
+    }
+
+    /// `source` with its coarse flat triangles subdivided for sampling: none, in the stub build.
+    #[must_use]
+    pub fn subdivide_flat_edges(
+        &self,
+        _source: &solidcraft_kernel_api::Mesh,
+        _max_edge: f64,
+        _max_verts: usize,
+    ) -> Option<solidcraft_kernel_api::Mesh> {
         None
     }
 
@@ -164,6 +221,14 @@ impl FaceSurface {
     /// # Errors
     /// Always, in the stub build.
     pub fn of(_record: &Brep, _face: usize) -> Result<FaceSurface, QueryRefused> {
+        Err(QueryRefused(NO_KERNEL.into()))
+    }
+
+    /// Face `face` of `body`'s surface.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn of_body(_body: &crate::Body, _face: usize) -> Result<FaceSurface, QueryRefused> {
         Err(QueryRefused(NO_KERNEL.into()))
     }
 

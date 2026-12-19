@@ -225,11 +225,13 @@ pub fn body_from_smlib(brep: &solidcraft_smlib::Brep) -> Result<Body> {
 /// edge order ([`crate::history`]).
 pub(crate) fn body_from_smlib_ordered(brep: &solidcraft_smlib::Brep) -> Result<(Body, Option<solidcraft_smlib::history::Order>)> {
     let _span = solidcraft_profile::span("kernel", "body_from_smlib_ordered");
-    let (record, order) = brep.to_native_ordered().map_err(|e| KernelError::Failed(e.to_string()))?;
+    let (record, order) = solidcraft_profile::scope("kernel", "smlib_to_native_ordered", || brep.to_native_ordered())
+        .map_err(|e| KernelError::Failed(e.to_string()))?;
     // The faces built fast, or carried from an operand built fast, as the kernel reports them.
     let fast =
         if crate::rigor::results_may_be_unchecked() { brep.unchecked_faces(&order).map_err(|e| crate::smlib_error("SMLib", e))? } else { Vec::new() };
-    Ok((Body::from_smlib_record_unchecked(record, fast)?, Some(order)))
+    let body = solidcraft_profile::scope("kernel", "body_from_smlib_record", || Body::from_smlib_record_unchecked(record, fast))?;
+    Ok((body, Some(order)))
 }
 
 /// With healing off, a complete trusted import (or its copy) keeps the record's

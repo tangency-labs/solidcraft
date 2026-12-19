@@ -1071,17 +1071,44 @@ fn a_round_builds_through_the_point_where_a_ridge_touches_its_face() {
 }
 
 /// #27832: with the ridge's top 1.0043 mm below the block's top, the wall is 1.0043 mm high at
-/// its lowest and a 2 mm round is refused as too large. The refusal named the kernel's estimate
-/// (the bound less its 0.01 mm margin, 0.9943) while `fit: reduce` then built 1.004 mm, the
-/// largest of its 0.001 mm steps under the bound; the refusal names the radius reduce builds.
+/// its lowest. A 2 mm round there was refused as too large (naming 1.004 mm, the size
+/// `fit: reduce` built); since tangency-labs/solidcore#3466 it builds: the round keeps its
+/// radius and the ridge's faces, carried on behind the wall, cut it off. It takes off its
+/// section (1 - π/4) r² along the 60 mm edge less what each ridge face falling m per mm keeps:
+/// at the depth h below the top (h past h0 = 1.0043, the ridge's top) the face keeps the
+/// length (h - h0) / m of the round's width r - sqrt(r² - (r - h)²) behind the wall, so
+/// (1 / m) times its integral over h in [h0, r] (Simpson, 2000 intervals).
 #[test]
-fn a_refused_round_names_the_radius_reduce_to_fit_builds() {
-    let mut s = ridge_before_a_wall(1.0043);
-    let error = s.execute("solid.fillet", &json!({"edges": [[10, 20, 15]], "radius": 2})).unwrap_err().to_string();
-    assert!(error.contains("it builds at a radius of 1.004 mm"), "{error}");
-    let out = run(&mut s, "solid.fillet", json!({"edges": [[10, 20, 15]], "radius": 2, "fit": "reduce"}));
-    let applied = out["radius_applied"].as_f64().unwrap_or_else(|| panic!("{out}"));
-    assert!((applied - 1.004).abs() < 1e-9, "{out}");
+fn a_round_past_a_ridge_just_below_the_top_is_cut_off_by_its_faces() {
+    let low = 1.0043;
+    let mut s = ridge_before_a_wall(low);
+    let before = volume(&mut s);
+    let reply = run(&mut s, "solid.fillet", json!({"edges": [[10, 20, 15]], "radius": 2}));
+    assert!(reply["warning"].is_null(), "{reply}");
+    let state = s.model.state();
+    let body = &state.body("Main").unwrap().body;
+    assert_eq!(body.shell_count(), 1);
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    let r: f64 = 2.0;
+    let n = 2000_u32;
+    let step = (r - low) / f64::from(n);
+    let mut moment = 0.0;
+    for i in 0..=n {
+        let h = low + step * f64::from(i);
+        let width = r - (r * r - (r - h) * (r - h)).max(0.0).sqrt();
+        let w = if i == 0 || i == n {
+            1.0
+        } else if i % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        };
+        moment += w * (h - low) * width;
+    }
+    moment *= step / 3.0;
+    let expected = (1.0 - PI / 4.0) * r * r * 60.0 - moment * (1.0 / 2.0 + 1.0 / 0.3);
+    let removed = before - volume(&mut s);
+    assert!((removed - expected).abs() < 1e-3, "removed {removed}, expected {expected}");
 }
 
 #[cfg(feature = "solidcore")]
@@ -1119,4 +1146,57 @@ fn a_round_ending_on_an_earlier_round_meshes_every_face_at_ultra() {
         let meshed = plan.faces_with_triangles(body.face_count());
         assert!(meshed.iter().all(|&m| m), "faces left out of the mesh: {meshed:?}");
     });
+}
+
+/// #4782 (the rig's `4782-fillet-two-end-verticals-past-a-full-round-reduce-fit`): both vertical
+/// edges of an 80 x 15 x 20 box's end rounded 10 with fit reduce. The faces beyond the 15 wide
+/// end are the box's parallel sides, so the end is not swallowed (no corner past it for a ball to
+/// roll onto) and the rounds past the full round are refused, as before: reduce gives the full
+/// round, 7.5, half the width, taking 2 (1 - pi/4) 7.5^2 off the end along the 20.
+#[test]
+fn a_box_end_past_its_full_round_reduces_to_the_full_round() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 80, "width": 15, "height": 20}));
+    let out = run(&mut s, "solid.fillet", json!({"edges": [[80, 0, 10], [80, 15, 10]], "radius": 10, "fit": "reduce"}));
+    assert_eq!(out["radius_applied"].as_f64(), Some(7.5), "{out}");
+    let want = 24000.0 - 2.0 * (1.0 - PI / 4.0) * 7.5 * 7.5 * 20.0;
+    let got = volume(&mut s);
+    assert!((got - want).abs() < 1e-6 * want, "{got} vs {want}");
+}
+
+/// The design of `cut-corner-top-round-reduce-0.67.1.sc`: a 20 cube whose front-right upright
+/// edge is chamfered 0.5, its top front, chamfer and right edges then rounded 2 with fit reduce.
+fn cut_corner_top_round(s: &mut Session) {
+    run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+    run(s, "solid.chamfer", json!({"edges": [[20, 0, 10]], "distance": 0.5}));
+    run(s, "solid.fillet", json!({"edges": [[10, 0, 20], [19.75, 0.25, 20], [20, 10, 20]], "radius": 2, "fit": "reduce", "name": "Top round"}));
+}
+
+/// SolidCraft 0.67.1 saved `cut-corner-top-round-reduce-0.67.1.sc` from the design above. It
+/// refused the rounds of 2 (the chamfer's band is crossed whole by the front's and the right's)
+/// and reduced them to 0.853 (the block's volume then 7991.349178109803). This build swallows the
+/// chamfer's short top edge (the blend family's pending result version,
+/// `blend-chain-swallows-short-edge.txt`), so 2 builds as asked: the mitre of the three rounds,
+/// 8000 - 0.5^2 / 2 x 20 less what the three prisms take off together, nothing reduced. Opened,
+/// the saved block is shown as saved, the rebuild says it came out differently and keeps it, and
+/// Undo shows it rebuilt, as the design built fresh here.
+#[test]
+fn a_reduced_top_round_saved_by_0_67_1_says_it_came_out_differently() {
+    let saved_volume = 7991.349178109803;
+    let mut fresh = Session::default();
+    cut_corner_top_round(&mut fresh);
+    let now = volume(&mut fresh);
+    assert!(now < saved_volume - 20.0, "built at the radius asked, the rounds take more: {now} vs {saved_volume}");
+    let round = fresh.model.results.iter().find(|r| r.name == "Top round").expect("the round");
+    assert!(round.error.is_none() && round.warning.is_none(), "nothing reduced: {:?}", round.warning);
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cut-corner-top-round-reduce-0.67.1.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "shown as 0.67.1 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - now).abs() < 1e-6, "rebuilt as built here: {} vs {now}", volume(&mut opened));
 }

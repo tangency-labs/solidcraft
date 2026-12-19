@@ -5,6 +5,7 @@
 use egui::{Event, PointerButton, Pos2, RawInput, Rect, ViewportCommand, ViewportId, pos2, vec2};
 use serde_json::json;
 use solidcraft_engine::Session;
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
@@ -364,7 +365,7 @@ fn reloading_a_point_cloud_runs_off_the_window_thread() {
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;
     h.app.preferences.file_operations_wait = true;
-    let id = h.app.run("pointcloud.insert", json!({"path": path})).unwrap()["cloud"].as_u64().unwrap();
+    let id = ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": path})).unwrap()["cloud"]).unwrap();
     h.app.tree.cloud_panel = Some(crate::browser::CloudPanel::new(&h.app, id));
     h.frames(4);
     std::fs::write(&path, "0 0 0\n1 0 0\n2 0 0\n").unwrap();
@@ -445,7 +446,7 @@ fn a_file_load_is_checked_at_the_requests_own_level() {
     std::fs::write(&path, "0 0 0\n1 0 0\n").unwrap();
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;
-    let id = h.app.run("pointcloud.insert", json!({"path": path})).unwrap()["cloud"].as_u64().unwrap();
+    let id = ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": path})).unwrap()["cloud"]).unwrap();
     std::fs::write(&path, "0 0 0\n1 0 0\n2 0 0\n").unwrap();
     let points = |app: &SolveApp| app.session.doc.point_clouds[0].len();
     let misspelt = |level: &str| json!({"command": "pointcloud.reload", "params": {"cloud": id, "clowd": 1}, "param_check": level});
@@ -493,7 +494,10 @@ fn scoped_update_links_asks_only_for_its_components_host() {
         ids.push(id);
     }
     crate::network_prompt::update_links_for(&mut h.app, Some(vec![ids[0]]));
-    assert_eq!(h.app.network_prompt, Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(Some(vec![ids[0]])) }));
+    assert_eq!(
+        h.app.network_prompt,
+        Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(Some(vec![ids[0]])), design: h.app.session.uid })
+    );
     assert!(h.app.file_load.idle());
     answer(&mut h.app, Answer::Once);
     let request = h.app.file_load.current_request().expect("scoped worker after consent");
@@ -501,6 +505,27 @@ fn scoped_update_links_asks_only_for_its_components_host() {
     assert_eq!(request.options.get("components"), Some(&json!([ids[0]])));
     assert_eq!(request.allow_hosts, vec!["selected.example"]);
     h.app.file_load.cancel();
+}
+
+/// A network question asked for one design does nothing once another design has taken its place
+/// without a tab switch: closing the last design leaves a new blank one, and Allow once then runs
+/// nothing; the question is also dropped from the window.
+#[test]
+fn a_pending_network_question_does_nothing_after_its_design_is_replaced() {
+    use crate::network_prompt::{Answer, NetworkPrompt, Then, answer};
+    let mut h = crate::scenario::Harness::new();
+    let asked_for = h.app.session.uid;
+    h.app.network_prompt = Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(Some(vec![1])), design: asked_for });
+    let active = h.app.docs.active;
+    crate::documents::close(&mut h.app, active, true);
+    h.settle();
+    assert_ne!(h.app.session.uid, asked_for, "closing the last design leaves a new one");
+    answer(&mut h.app, Answer::Once);
+    assert!(h.app.file_load.idle(), "nothing runs for the replaced design");
+    assert_eq!(h.app.network_prompt, None);
+    h.app.network_prompt = Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(None), design: asked_for });
+    h.frames(2);
+    assert_eq!(h.app.network_prompt, None, "the window drops a question for another design");
 }
 
 /// A design may link to a file on another computer (`\\host\share\…`); on Windows reading it, or
@@ -545,7 +570,7 @@ fn update_links_and_open_linked_design_ask_before_a_network_location() {
     // Update Links asks, naming the server, and Cancel reads nothing.
     let assembly = h.app.session.doc.clone();
     h.app.start("component.update_links");
-    let asked = Some(NetworkPrompt { hosts: vec!["evil.example".into()], then: Then::UpdateLinks(None) });
+    let asked = Some(NetworkPrompt { hosts: vec!["evil.example".into()], then: Then::UpdateLinks(None), design: h.app.session.uid });
     assert_eq!(h.app.network_prompt, asked);
     assert!(h.app.file_load.idle(), "nothing is read while it asks");
     h.frames(2);
@@ -589,7 +614,8 @@ fn switching_designs_drops_a_pending_network_question() {
     crate::documents::new_tab(&mut h.app);
     h.settle();
     assert_eq!(h.app.docs.active, 1, "a second design is open");
-    h.app.network_prompt = Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(Some(vec![1])) });
+    h.app.network_prompt =
+        Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(Some(vec![1])), design: h.app.session.uid });
     crate::documents::switch(&mut h.app, 0);
     assert_eq!(h.app.docs.active, 0);
     assert_eq!(h.app.network_prompt, None);
@@ -606,7 +632,7 @@ fn reloading_a_point_cloud_on_a_network_location_asks_first() {
     std::fs::write(&path, "0 0 0\n1 0 0\n").unwrap();
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;
-    let id = h.app.run("pointcloud.insert", json!({"path": path})).unwrap()["cloud"].as_u64().unwrap();
+    let id = ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": path})).unwrap()["cloud"]).unwrap();
     let local = h.app.session.doc.point_clouds[0].source.clone();
     let until_idle = |h: &mut crate::scenario::Harness| {
         let began = std::time::Instant::now();
@@ -622,7 +648,10 @@ fn reloading_a_point_cloud_on_a_network_location_asks_first() {
     h.app.session.doc_mut().point_clouds[0].source = crafted.into();
     let design = h.app.session.doc.clone();
     reload_cloud(&mut h.app, id, crafted);
-    assert_eq!(h.app.network_prompt, Some(NetworkPrompt { hosts: vec!["evil.example".into()], then: Then::ReloadCloud(id) }));
+    assert_eq!(
+        h.app.network_prompt,
+        Some(NetworkPrompt { hosts: vec!["evil.example".into()], then: Then::ReloadCloud(id), design: h.app.session.uid })
+    );
     assert!(h.app.file_load.idle(), "nothing is read while it asks");
     answer(&mut h.app, Answer::Cancel);
     h.frames(2);
@@ -3250,6 +3279,36 @@ fn a_window_frame_runs_from_its_logic_to_the_end_of_its_ui() {
         assert!(names.ends_with(&["the rest of the frame", "after the UI"]), "{names:?}");
         assert!(names.contains(&"control jobs"), "{names:?}");
     }
+}
+
+/// What ran after the viewport's scene is named in the frame's steps, so a slow frame says whether
+/// it was the view's overlays, the panels or the rest: with a design open (not the start page),
+/// the panels end before the rest of the frame, and the view's overlays before the panels. What
+/// ran before the model is named too (the UI pass before the workspace, the view's pick followed,
+/// the panels' layout, the view's world, its hover pick and its joint glyphs).
+#[test]
+fn a_frame_names_the_view_overlays_and_the_panels() {
+    let mut w = Win::new();
+    w.app.home.open = false;
+    w.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    for _ in 0..3 {
+        w.frame(vec![]);
+    }
+    let names: Vec<&str> = w.app.frame_watch.steps().iter().map(|(n, _)| *n).collect();
+    let at = |name: &str| names.iter().position(|n| *n == name);
+    let (Some(panels), Some(rest)) = (at("panels"), at("the rest of the frame")) else { panic!("{names:?}") };
+    assert!(panels < rest, "{names:?}");
+    if let Some(overlays) = at("viewport overlays") {
+        assert!(overlays < panels, "{names:?}");
+    }
+    // Before the viewport's model: the UI pass before the workspace, the timeline following the
+    // view's pick, the panels' layout, then in the view the world it shows, the pick under the
+    // pointer and the joint glyphs, in that order, so a frame held before the model says which
+    // of them held it.
+    let before = ["before the workspace", "view pick", "panel layout", "world placed", "hover pick", "joint glyphs", "viewport before the model"];
+    let order: Vec<Option<usize>> = before.iter().map(|n| at(n)).collect();
+    assert!(order.iter().all(Option::is_some), "{names:?}");
+    assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{names:?}");
 }
 
 /// Measurement (#29140), run with `--include-ignored`: a frame held past the time is written down
