@@ -27184,35 +27184,28 @@ fn variable_sphere_rim_closed_chain() {
         b.check_solid().unwrap();
         volumes.push(b.volume(1e-9).unwrap());
     }
-    for propagate in [false, true] {
-        for (knots, radii) in [
-            (vec![0.0, 0.0, 1.0, 1.0], vec![1.0, 1.0]),
-            (vec![0.0, 0.0, 0.5, 1.0, 1.0], vec![1.0, 2.0, 1.0]),
-        ] {
-            let b = sphere.copy().unwrap();
-            let e = edge_at(&b, [12.0, 16.0, 15.0]);
-            if propagate {
-                fillet_variable_chain_from(
-                    &b,
-                    &[e],
-                    [12.0, 16.0, 15.0],
-                    1,
-                    &knots,
-                    &radii,
-                )
-                .unwrap();
-            } else {
-                fillet_variable_from(&b, e, [12.0, 16.0, 15.0], 1, &knots, &radii).unwrap();
-            }
-            b.check_solid().unwrap();
-            let v = b.volume(1e-9).unwrap();
-            // Partition of unity makes equal control radii constant. The peaked law's
-            // nested rolling balls remove between the two constant-radius envelopes.
-            if radii.len() == 2 {
-                assert!((v - volumes[0]).abs() < volumes[0] * 1e-8);
-            } else {
-                assert!(v > volumes[0].min(volumes[1]) && v < volumes[0].max(volumes[1]));
-            }
+    // The rim is a closed tangent chain, so its law runs along the whole chain through the
+    // explicit chain entry point. A single-edge round (`fillet_variable_from`) stays on the
+    // picked edge and does not propagate; there the neighbouring rim edges stay sharp and the
+    // nonzero end radii leave no room (see FINDING.md), so only the chain path is tested.
+    for (knots, radii) in [
+        (vec![0.0, 0.0, 1.0, 1.0], vec![1.0, 1.0]),
+        (vec![0.0, 0.0, 0.5, 1.0, 1.0], vec![1.0, 2.0, 1.0]),
+    ] {
+        let b = sphere.copy().unwrap();
+        let e = edge_at(&b, [12.0, 16.0, 15.0]);
+        let edges = tangent_chain(&b, None, &[e], &[], 2.0_f64.to_radians())
+            .unwrap()
+            .members;
+        fillet_variable_chain_from(&b, &edges, [12.0, 16.0, 15.0], 1, &knots, &radii).unwrap();
+        b.check_solid().unwrap();
+        let v = b.volume(1e-9).unwrap();
+        // Partition of unity makes equal control radii constant. The peaked law's
+        // nested rolling balls remove between the two constant-radius envelopes.
+        if radii.len() == 2 {
+            assert!((v - volumes[0]).abs() < volumes[0] * 1e-8);
+        } else {
+            assert!(v > volumes[0].min(volumes[1]) && v < volumes[0].max(volumes[1]));
         }
     }
 }
@@ -27752,13 +27745,14 @@ fn variable_round_respects_explicit_tangent_propagation() {
             .unwrap();
         } else {
             // Zero end radii let the selected edge stop at its tangent neighbours
-            // without introducing a discontinuity in the round at either end.
+            // without introducing a discontinuity in the round at either end. A smooth
+            // (degree 2) law has no interior corner, which would split the round's face.
             fillet_variable_from(
                 &b,
                 e,
                 [0.0, 0.0, 2.0],
                 1,
-                &[0.0, 0.0, 0.5, 1.0, 1.0],
+                &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
                 &[0.0, 0.25, 0.0],
             )
             .unwrap();

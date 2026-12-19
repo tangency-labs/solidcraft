@@ -7789,7 +7789,7 @@ fn law_pinches(degree: usize, knots: &[f64], radii: &[f64]) -> bool {
     false
 }
 
-/// The edge of `body` at native edge-list index `edge` and its tangent continuations rounded with the radius law of `degree`, `knots`
+/// The edge of `body` at native edge-list index `edge` rounded with the radius law of `degree`, `knots`
 /// and control radii `radii` (a clamped B-spline from 0 to 1), running from the edge's end at
 /// its vertex of native vertex-list index `start`. A closed manifold body gives one. A law with a corner gives the
 /// union of its balls, the round's faces split there (the kernel's law corners).
@@ -8089,9 +8089,6 @@ fn fillet_variable_impl(
                 point_distance(hi, point)?.value < point_distance(lo, point)?.value
             }
         };
-        // This entry point rounds one edge. Propagation is explicit in
-        // fillet_variable_chain_from, whose caller supplies the chain.
-        let picked = [e];
         // a law wider than its band's room is no refusal of its own: the round overflows
         // across the cliff there (docs/generic-blend.md §3.4), and the construction's own
         // checks refuse what does not build (§3.3 to §3.5)
@@ -8122,16 +8119,15 @@ fn fillet_variable_impl(
             radii.first().copied().unwrap_or(0.0),
             radii.last().copied().unwrap_or(0.0),
         );
-        let laws = vec![law];
         let p = Pass {
-            edges: &picked,
+            edges: &[e],
             section: Section::Variable(if r0 > r1 { r0 } else { r1 }),
-            laws,
+            laws: vec![law],
             setbacks: &[],
             earlier: &[],
             patches: false,
             overflow: None,
-            // tangent continuations share the law; no sharp turn between rounds
+            // one edge: no two rounds meet to turn
             turn: Turn::Mitre,
             edge_turns: &[],
             chamfer_corner: ChamferCorner::Mitre,
