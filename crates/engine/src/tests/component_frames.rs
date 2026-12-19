@@ -409,6 +409,276 @@ fn pipe_from_a_root_path_moves_with_its_component() {
     assert!(near(b.min.x, 48.0) && near(b.max.x, 52.0), "the reopened pipe stays with its component: {b:?}");
 }
 
+/// A 20 mm cube `Cube` and the plane `Cut` at x = 10, both of the root, and a component `Half`,
+/// active, at the root's origin. Gives the component's placement.
+fn cube_and_plane_with_a_component_beside_them(s: &mut Session) -> u64 {
+    run(s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Cube"}));
+    run(s, "construct.plane.offset", json!({"base": "YZ", "offset": 10, "name": "Cut"}));
+    run(s, "component.create", json!({"name": "Half", "activate": true}))["occurrence"].as_u64().unwrap()
+}
+
+/// Moves a placement 50 mm along x and captures the move.
+fn capture_50_along_x(s: &mut Session, occurrence: u64) {
+    run(s, "occurrence.move", json!({"occurrence": occurrence, "translate": [50, 0, 0], "capture": true, "move_grounded": true}));
+}
+
+/// `body` is 10 x 20 x 20 = 4000 mm3 from x = `from`, in `s` and in the design saved and reopened.
+fn assert_half_cube(s: &Session, body: &str, from: f64, when: &str) {
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for (s, how) in [(s, "live"), (&reopened, "reopened")] {
+        let state = s.world_state().unwrap();
+        let b = &state.body(body).unwrap().body;
+        let volume = solidcraft_kernel::measure(b).unwrap().volume;
+        let bounds = b.exact_bounds().unwrap();
+        assert!((volume - 4000.0).abs() < 1e-3, "{when}, {how}: {body} must be 4000 mm3, got {volume} in {bounds:?}");
+        assert!(
+            (bounds.min.x - from).abs() < 1e-6 && (bounds.max.x - from - 10.0).abs() < 1e-6,
+            "{when}, {how}: {body} must start at x {from}: {bounds:?}"
+        );
+    }
+}
+
+/// A Boundary Fill in a component, of a cube and a plane of the root: the half of the cube past
+/// x = 10. When the component is moved and the move is captured, the fill keeps its volume and
+/// moves with the component (#27764), also when it removes the cube, and after reopening.
+#[test]
+fn boundary_fill_of_root_tools_moves_with_its_component() {
+    for remove_tools in [false, true] {
+        let mut s = Session::default();
+        let half = cube_and_plane_with_a_component_beside_them(&mut s);
+        let mut fill = json!({"tools": ["Cube"], "planes": ["Cut"], "cells": [[15, 10, 10]], "operation": "new", "body_name": "Fill"});
+        fill["remove_tools"] = json!(remove_tools);
+        let made = run(&mut s, "solid.boundary_fill", fill);
+        assert_half_cube(&s, "Fill", 10.0, "as made");
+        capture_50_along_x(&mut s, half);
+        assert_half_cube(&s, "Fill", 60.0, "after the move");
+        // An edit that keeps the tools keeps the place.
+        run(&mut s, "timeline.edit", json!({"feature": made["feature"], "set": {"remove_tools": !remove_tools}}));
+        assert_half_cube(&s, "Fill", 60.0, "after an edit");
+    }
+}
+
+/// The fill may name its tool by the feature that makes it: it moves with its component all the
+/// same, and keeps its place when that feature is moved into the component.
+#[test]
+fn boundary_fill_of_a_root_tool_feature_moves_with_its_component() {
+    let mut s = Session::default();
+    let half = cube_and_plane_with_a_component_beside_them(&mut s);
+    let cube = s.model.state().body("Cube").unwrap().feature;
+    let fill = json!({"tools": [], "tool_features": [cube], "planes": ["Cut"], "cells": [[15, 10, 10]], "body_name": "Fill"});
+    run(&mut s, "solid.boundary_fill", fill);
+    assert_half_cube(&s, "Fill", 10.0, "as made");
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    capture_50_along_x(&mut s, half);
+    assert_half_cube(&s, "Fill", 60.0, "after the move");
+    let plane = s.doc.features.iter().find(|f| f.name == "Cut").unwrap().id;
+    run(&mut s, "component.move_features", json!({"features": [cube, plane], "component": "Half"}));
+    assert_half_cube(&s, "Fill", 60.0, "with its tool's feature in its component");
+}
+
+/// The plane that cuts the root's cube may be the fill's own component's: it keeps the place it
+/// had on the cube when the fill was made.
+#[test]
+fn boundary_fill_keeps_its_own_plane_on_a_root_tool() {
+    let mut s = Session::default();
+    let half = cube_and_plane_with_a_component_beside_them(&mut s);
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 10, "name": "Own"}));
+    run(&mut s, "solid.boundary_fill", json!({"tools": ["Cube"], "planes": ["Own"], "cells": [[15, 10, 10]], "body_name": "Fill"}));
+    assert_half_cube(&s, "Fill", 10.0, "as made");
+    capture_50_along_x(&mut s, half);
+    assert_half_cube(&s, "Fill", 60.0, "after the move");
+}
+
+/// The tool is in a component of its own. A move of either component moves the fill, so moving
+/// both moves it twice, as an extrude of another component's sketch does.
+#[test]
+fn boundary_fill_follows_the_component_of_its_tool_and_its_own() {
+    let mut s = Session::default();
+    let source = run(&mut s, "component.create", json!({"name": "Source", "activate": true}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 20, "corner": [10, 0, 0], "body_name": "Tool"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let half = run(&mut s, "component.create", json!({"name": "Half", "activate": true}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.boundary_fill", json!({"tools": ["Tool"], "cells": [[15, 10, 10]], "body_name": "Fill"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    capture_50_along_x(&mut s, source);
+    assert_half_cube(&s, "Fill", 60.0, "after the tool's move");
+    capture_50_along_x(&mut s, half);
+    assert_half_cube(&s, "Fill", 110.0, "after both moves");
+}
+
+/// A fill that cuts takes its cell along too: the component's own 20 mm block keeps the cut it
+/// had before the component was moved.
+#[test]
+fn boundary_fill_cut_by_root_tools_stays_on_its_components_body() {
+    let mut s = Session::default();
+    let half = cube_and_plane_with_a_component_beside_them(&mut s);
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "operation": "new_body", "body_name": "Block"}));
+    run(
+        &mut s,
+        "solid.boundary_fill",
+        json!({"tools": ["Cube"], "planes": ["Cut"], "cells": [[15, 10, 10]], "operation": "cut", "participants": ["Block"]}),
+    );
+    assert_half_cube(&s, "Block", 0.0, "as made");
+    capture_50_along_x(&mut s, half);
+    assert_half_cube(&s, "Block", 50.0, "after the move");
+}
+
+/// The fill stays where it is shown when its component goes under another one, when the fill is
+/// moved to the root, and when its tool is moved into its component.
+#[test]
+fn boundary_fill_keeps_its_place_when_components_are_reorganised() {
+    let filled = |s: &mut Session| {
+        let half = cube_and_plane_with_a_component_beside_them(s);
+        let fill = run(s, "solid.boundary_fill", json!({"tools": ["Cube"], "planes": ["Cut"], "cells": [[15, 10, 10]], "body_name": "Fill"}));
+        run(s, "component.activate", json!({"component": "root"}));
+        capture_50_along_x(s, half);
+        assert_half_cube(s, "Fill", 60.0, "before");
+        (half, fill["feature"].clone())
+    };
+    let mut s = Session::default();
+    let (half, _) = filled(&mut s);
+    let group = run(&mut s, "component.create", json!({"name": "Group", "grounded": false}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": group["occurrence"], "translate": [0, 30, 0], "capture": true, "move_grounded": true}));
+    run(&mut s, "occurrence.reparent", json!({"occurrence": half, "parent": group["component"]}));
+    assert_half_cube(&s, "Fill", 60.0, "under another component");
+
+    let mut s = Session::default();
+    let (_, fill) = filled(&mut s);
+    run(&mut s, "component.move_features", json!({"features": [fill], "component": "root"}));
+    assert_half_cube(&s, "Fill", 60.0, "moved to the root");
+
+    let mut s = Session::default();
+    filled(&mut s);
+    let tool = s.model.state().body("Cube").unwrap().feature;
+    let plane = s.doc.features.iter().find(|f| f.name == "Cut").unwrap().id;
+    run(&mut s, "component.move_features", json!({"features": [tool, plane], "component": "Half"}));
+    assert_half_cube(&s, "Fill", 60.0, "with its tools in its component");
+}
+
+/// An edit of the tools or planes keeps how far the fill went with its component: another plane at
+/// the same place, one more tool, or tools of another component do not bring it back.
+#[test]
+fn boundary_fill_keeps_its_place_when_its_tools_or_planes_are_edited() {
+    for redefine in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 100, 0], "operation": "new_body", "body_name": "Apart"}));
+        run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 10, "name": "Same"}));
+        run(&mut s, "component.create", json!({"name": "Other", "activate": true}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "operation": "new_body", "body_name": "Twin"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let half = cube_and_plane_with_a_component_beside_them(&mut s);
+        let made = run(&mut s, "solid.boundary_fill", json!({"tools": ["Cube"], "planes": ["Cut"], "cells": [[15, 10, 10]], "body_name": "Fill"}));
+        capture_50_along_x(&mut s, half);
+        assert_half_cube(&s, "Fill", 60.0, "before");
+        for (what, tools, plane) in [
+            ("another plane", json!(["Cube"]), "Same"),
+            ("one more tool", json!(["Cube", "Apart"]), "Same"),
+            ("a tool of another component", json!(["Twin"]), "Cut"),
+        ] {
+            let params = json!({"tools": tools, "planes": [plane], "cells": [[15, 10, 10]]});
+            if redefine {
+                run(&mut s, "timeline.redefine", json!({"feature": made["feature"], "command": "solid.boundary_fill", "params": params}));
+            } else {
+                let plane = s.doc.features.iter().find(|f| f.name == plane).unwrap().id;
+                let set = json!({"tools": params["tools"], "planes": [{"type": "construction", "feature": plane}]});
+                run(&mut s, "timeline.edit", json!({"feature": made["feature"], "set": set}));
+            }
+            assert_half_cube(&s, "Fill", 60.0, &format!("with {what}, redefine {redefine}"));
+        }
+    }
+}
+
+/// A plane of the root is read where the root has it also inside a plane at an angle to it.
+#[test]
+fn boundary_fill_reads_a_root_plane_inside_an_angled_one() {
+    let mut s = Session::default();
+    let half = cube_and_plane_with_a_component_beside_them(&mut s);
+    let made = run(&mut s, "solid.boundary_fill", json!({"tools": ["Cube"], "planes": ["Cut"], "cells": [[15, 10, 10]], "body_name": "Fill"}));
+    let id = made["feature"].as_u64().unwrap();
+    if let solidcraft_doc::FeatureKind::BoundaryFill { planes, .. } = &mut s.doc_mut().feature_mut(id).unwrap().kind {
+        let base = Box::new(planes[0].clone());
+        let angled =
+            json!({"type": "at_angle", "base": serde_json::to_value(base).unwrap(), "axis_origin": [10, 0, 0], "axis_dir": [0, 0, 1], "angle": "0"});
+        planes[0] = serde_json::from_value(angled).unwrap();
+    }
+    s.refresh();
+    assert_half_cube(&s, "Fill", 10.0, "as made");
+    capture_50_along_x(&mut s, half);
+    assert_half_cube(&s, "Fill", 60.0, "after the move");
+}
+
+/// Once the fill has moved away from its tools, a feature move that would leave only some of them
+/// in its component has no place to keep it at: it is refused, and nothing changes. With the
+/// component where the fill was made, or with all of them moved, it keeps its place.
+#[test]
+fn moving_only_some_tools_of_a_moved_boundary_fill_is_refused() {
+    let id = |s: &Session, name: &str| s.doc.features.iter().find(|f| f.name == name).unwrap().id;
+    let tool = |s: &Session| s.model.state().body("Cube").unwrap().feature;
+    // The cube is the root's: it, or the plane, moves to the fill's component.
+    for (cube_moves, captured) in [(true, true), (false, true), (true, false), (false, false)] {
+        let mut s = Session::default();
+        let half = cube_and_plane_with_a_component_beside_them(&mut s);
+        // Away from the root's origin before the fill is made.
+        capture_50_along_x(&mut s, half);
+        run(&mut s, "solid.boundary_fill", json!({"tools": ["Cube"], "planes": ["Cut"], "cells": [[15, 10, 10]], "body_name": "Fill"}));
+        assert_half_cube(&s, "Fill", 10.0, "as made");
+        if captured {
+            capture_50_along_x(&mut s, half);
+        }
+        let at = if captured { 60.0 } else { 10.0 };
+        let moves = if cube_moves { tool(&s) } else { id(&s, "Cut") };
+        let params = json!({"features": [moves], "component": "Half"});
+        if captured {
+            let before = s.doc.to_json();
+            let error = s.execute("component.move_features", &params).unwrap_err().to_string();
+            assert!(error.contains("split"), "{error}");
+            assert_eq!(before, s.doc.to_json());
+        } else {
+            run(&mut s, "component.move_features", params);
+        }
+        assert_half_cube(&s, "Fill", at, &format!("cube {cube_moves}, captured {captured}"));
+    }
+    // The cube is the fill's own component's, the plane the root's: the fill alone moves to the root.
+    for captured in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 10, "name": "Cut"}));
+        let half = run(&mut s, "component.create", json!({"name": "Half", "activate": true}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Cube"}));
+        let made = run(&mut s, "solid.boundary_fill", json!({"tools": ["Cube"], "planes": ["Cut"], "cells": [[15, 10, 10]], "body_name": "Fill"}));
+        let params = json!({"features": [made["feature"]], "component": "root"});
+        if captured {
+            capture_50_along_x(&mut s, half);
+            let error = s.execute("component.move_features", &params).unwrap_err().to_string();
+            assert!(error.contains("split"), "{error}");
+        } else {
+            run(&mut s, "component.move_features", params);
+        }
+        assert_half_cube(&s, "Fill", if captured { 60.0 } else { 10.0 }, &format!("own cube, captured {captured}"));
+    }
+}
+
+/// An independent copy of a component with such a fill has its own fill, at the same place in the
+/// copy as in the original, and takes it along when the copy is moved. The original stays.
+#[test]
+fn a_copied_component_keeps_its_boundary_fill_of_root_tools() {
+    let mut s = Session::default();
+    let half = cube_and_plane_with_a_component_beside_them(&mut s);
+    run(&mut s, "solid.boundary_fill", json!({"tools": ["Cube"], "planes": ["Cut"], "cells": [[15, 10, 10]], "body_name": "Fill"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    capture_50_along_x(&mut s, half);
+    let copied = run(&mut s, "component.paste_new", json!({"component": "Half", "translate": [0, 60, 0]}));
+    let component = copied["component"].as_u64().unwrap();
+    let copy = s.doc.occurrences.iter().find(|o| o.component == component).unwrap().id;
+    let body = s.model.state().bodies.iter().find(|b| s.doc.model_body_component(b) == component).unwrap().name.clone();
+    assert_ne!(body, "Fill");
+    assert_half_cube(&s, "Fill", 60.0, "the original, after the copy");
+    assert_half_cube(&s, &body, 60.0, "the copy");
+    capture_50_along_x(&mut s, copy);
+    assert_half_cube(&s, "Fill", 60.0, "the original, after the copy's move");
+    assert_half_cube(&s, &body, 110.0, "the copy, after its move");
+}
+
 /// An extrude in a child component from a shared root sketch captures the relative sketch frame
 /// at creation time, so joining or moving that component later moves the extruded body rigidly
 /// with the component instead of pulling it back to the root sketch's world placement.

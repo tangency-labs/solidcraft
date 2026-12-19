@@ -134,7 +134,7 @@ pub(super) fn apply(trial: &mut Session, id: u64, change: &Change, left_frame: O
             let component = component?;
             let frame = {
                 let kind = &trial.doc.feature(id).ok_or_else(|| bad(cmd, "feature"))?.kind;
-                super::features::cross_component_profile_frame_for(trial, component, kind)
+                super::features::cross_component_profile_frame_for(trial, component, kind, &trial.model.state_before(id))
             };
             if let Some(feature) = trial.doc_mut().feature_mut(id) {
                 feature.component = component;
