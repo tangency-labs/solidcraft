@@ -269,6 +269,7 @@ fn drawing(app: &mut SolveApp, ui: &mut egui::Ui) {
                     Some("prefs.sketch.cursor_coordinates_note"),
                     &mut app.preferences.sketch_cursor_coordinates,
                 );
+                setting::sketch_tool_hints(app, ui).backing_on_hover_text(tr!("prefs.sketch.tool_hints_note"));
             });
         });
         if let Some(child) = detached {

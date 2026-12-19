@@ -144,7 +144,7 @@ impl Notices {
             add(&format!("placement:{}:{}", app.session.uid, tool.cmd), Text::User(crate::tools::hint(tool.cmd)), Persistent, &Notice::dismiss);
         }
         if let Some((text, at, error)) = &app.status
-            && (*error || !app.status_is_tool_hint || crate::workspace::tool_receives_input(app))
+            && (*error || !app.status_is_tool_hint || (app.preferences.sketch_tool_hints && crate::workspace::tool_receives_input(app)))
         {
             let lifetime = if app.status_sticky_at == Some(*at) { Persistent } else { Lifetime::Timed { ms: crate::notice_host::STATUS_MS } };
             let key = format!("status:{}:{}:{}", app.session.uid, frame.status_revision, at.to_bits());
