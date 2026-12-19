@@ -1632,6 +1632,41 @@ mod tests {
         assert!(create_torus_surface(&k, o(), 5.0, 0.0).is_err());
     }
 
+    /// A cone whose top circle has radius 5.3e8 (the goldens' `primitive.api_primitives`
+    /// gen1007) is built as a frustum, with `keep_exact_pcurves` as SolidCraft runs: the
+    /// side, the two caps, the two rims and the seam, with a vertex on each rim. That far
+    /// out, the natural iso-line pcurves of two of its edges miss them by 2.8 and 5.7,
+    /// more than the 100 edge tolerances (1e-3) `FindBestUVCurve` allows, so the faces
+    /// keep no exact trims and are made as upstream makes them. Keeping the pcurves that
+    /// were taken and projecting the others left a gap in the trim loop, and the cone was
+    /// refused (`SM_ERR`).
+    #[test]
+    fn a_cone_with_a_far_rim_is_built_whole() {
+        let k = &mut Kernel::default();
+        k.fixes.keep_exact_pcurves = true;
+        let origin = Point3::new(
+            -54.259_218_159_944_17,
+            -51.111_180_703_031_56,
+            -10.099_072_049_483_95,
+        );
+        let cone = create_cone(
+            k,
+            origin,
+            32.399_598_058_107_89,
+            531_939_851.560_739_7,
+            16.073_961_053_389_51,
+        )
+        .unwrap();
+        assert_eq!(
+            [
+                cone.faces().len(),
+                cone.edges().len(),
+                cone.vertices().len()
+            ],
+            [3, 3, 2]
+        );
+    }
+
     #[test]
     fn extreme_inputs_do_not_panic() {
         // Inputs the difftest fences off on the C++ side (upstream crashes there).
