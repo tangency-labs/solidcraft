@@ -56,6 +56,10 @@
 //! where each passes through the other and they meet again away from there
 //! (`crossed_again_apart`), and a stretch the lens leaves within the face's tolerance of the
 //! other loop is placed by the side it leaves its crossing to (`side_left_at_crossing`).
+//! (solidcraft#32230) So do the loops of a merged offset's face, whose walls the merge cuts
+//! where they pass through each other: a shell's hole whose wall runs 2e-5 into the side wall
+//! leaves the floor's offset with the two loops crossing at 0.13°, which was refused as walls
+//! that touch. Only the local operation polishes its contacts onto the edge curves.
 //!
 //! Not in the fork (solidcraft#16983): a face of one loop is resolved as well. Where the
 //! offsets of the faces either side of a face cross over each other (a wall thicker than
@@ -299,11 +303,16 @@ struct CrossingInputs<'a> {
     first_of_loop: &'a [usize],
     tol_3d: f64,
     uv_tol: f64,
-    /// (not upstream, solidcraft#18301) a local operation's face: loops tangent at a contact
-    /// to the angle tolerance, but passing through each other there, cross
-    /// ([`crossed_again_apart`]); (solidcraft#32075) and each contact is polished onto the two
-    /// edges ([`polished_contact`]).
+    /// (not upstream, solidcraft#18301) a face of more than one loop whose crossing loops' walls
+    /// are cut where they pass through each other (by the merge, or by the local operation's
+    /// `cut_passing_walls`; solidcraft#32230 the merged offset as well): loops tangent at a
+    /// contact to the angle tolerance, but passing through each other there, cross
+    /// ([`crossed_again_apart`]).
     shallow_crossings: bool,
+    /// (not upstream, solidcraft#32075) a local operation's face: each contact is polished onto
+    /// the two edges ([`polished_contact`]), as its walls cut where they pass through each other
+    /// meet the face in one point.
+    polish_contacts: bool,
     /// (not upstream, #25013) a face of one loop no edge's trim marked inverted: only clear
     /// crossings of its loop with itself are taken; where it touches itself, runs along
     /// itself or crosses at a vertex of the loop, the face is left as it is (no crossing),
@@ -493,7 +502,7 @@ fn cut_at_crossings_refusing_touch(
                     return Err(walls_touch(WallContact::RunAlong));
                 }
                 let (mut t_a, mut t_b) = (solution.start.param(0)?, solution.start.param(1)?);
-                if inp.shallow_crossings {
+                if inp.polish_contacts {
                     let edges = [
                         edge_of(b, *at(edgeuses, aa)?)?,
                         edge_of(b, *at(edgeuses, bb)?)?,
@@ -1392,6 +1401,12 @@ impl OffsetExecutive {
         first_of_loop.push(edgeuses.len());
         tol_3d *= 10.0;
 
+        // (not upstream, solidcraft#18301, #32230) where loops cross, the walls their edges bound
+        // are cut where they pass through each other: by the merge, or, unmerged, by the local
+        // operation (`cut_passing_walls`); other unmerged offsets are refused below
+        let walls_cut =
+            self.merge_results() || self.operation() == OffsetOperation::LocalOperation;
+
         // The crossings of edge uses of different loops, in UV space (as SmFace test
         // #38 finds them).
         // per edge use: (parameter, crossing)
@@ -1410,9 +1425,8 @@ impl OffsetExecutive {
                 uvs: &uvs,
                 first_of_loop: &first_of_loop,
                 tol_3d,
-                // (solidcraft#18301) only the local operation cuts walls that pass through
-                // each other at a crossing (`cut_passing_walls`)
-                shallow_crossings: !one_loop && self.operation() == OffsetOperation::LocalOperation,
+                shallow_crossings: !one_loop && walls_cut,
+                polish_contacts: !one_loop && self.operation() == OffsetOperation::LocalOperation,
                 only_clear_crossings: one_loop && !inverted_edge,
                 uv_tol,
             },
@@ -1440,6 +1454,7 @@ impl OffsetExecutive {
                             first_of_loop: &first_of_loop,
                             tol_3d,
                             shallow_crossings: false,
+                            polish_contacts: false,
                             only_clear_crossings: false,
                             uv_tol: orig_uv_tol,
                         },
@@ -1618,7 +1633,7 @@ impl OffsetExecutive {
                     // the tolerance) lies on the side it leaves its crossing to
                     if found != PointContainment::Inside
                         && found != PointContainment::Outside
-                        && self.operation() == OffsetOperation::LocalOperation
+                        && walls_cut
                     {
                         let side = side_left_at_crossing(
                             kernel,
