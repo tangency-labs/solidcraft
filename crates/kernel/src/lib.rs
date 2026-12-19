@@ -132,9 +132,9 @@ pub use unrouted::{
     behind_planes, boundary_join, boundary_patch, boundary_surface, draft_corners, extrude_sheet_tapered, extrude_to_next, face_split_extended,
     face_split_if_on_face, faceted_boolean, fair_faces, half_space, half_space_body_sized, intersect_prism, loft_along_centerline, loft_blend,
     loft_regions_shaped, loft_sheet_planar_g1, loft_sheet_shaped, loft_sheet_space_with_rails_joined, loft_sheet_space_with_rails_legacy_sides,
-    loft_sheet_square_ends, loft_with_rails_shaped, match_surface, mesh_body, offset_loop, offset_on_face, offset_tool, patch_region,
-    planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face, ruled_surface_with, sew_touching_traced,
-    split_sheet_where_it_cuts, stitch_split, stop_at_bodies, sweep_helix_mesh, thicken_opposite_sides, trim_sheet_keep, untrim,
+    loft_sheet_square_ends, loft_with_rails_shaped, match_surface, mesh_body, offset_loop, offset_on_face, offset_surface, offset_surface_with,
+    offset_tool, patch_region, planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face, ruled_surface_with,
+    sew_touching_traced, split_sheet_where_it_cuts, stitch_split, stop_at_bodies, sweep_helix_mesh, thicken_opposite_sides, trim_sheet_keep, untrim,
 };
 
 pub mod affine;
@@ -240,8 +240,8 @@ pub use solidcraft_kernel_api::watch;
 /// kernel-api's value types the application names at the root, in every build: the same items the
 /// solidcore adapter re-exports, so the stub build has them too.
 pub use solidcraft_kernel_api::{
-    ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, OffsetCause, RailFit, SweepOrientation,
-    TrimKeep,
+    ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, OffsetCause, OffsetCorners,
+    OffsetKeptApart, RailFit, SweepOrientation, TrimKeep,
 };
 /// What a body's check found, kernel-api's, in every build.
 pub use solidcraft_kernel_api::{Checked, NotChecked};
