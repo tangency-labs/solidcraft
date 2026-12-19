@@ -183,7 +183,7 @@ fn home_page_buttons_fit_their_translated_labels() {
         let (mut rects, mut texts) = (Vec::new(), Vec::new());
         out.shapes.iter().for_each(|shape| collect(&shape.shape, &mut rects, &mut texts));
         let locale = solidcraft_ui_text::Locale::for_language(catalog.id);
-        for id in ["home.new_mm", "home.new_inches", "home.open", "home.import"] {
+        for id in ["home.new_design", "home.open", "home.import", "home.open_sample"] {
             let label = locale.text(id);
             let (_, text) = texts.iter().find(|(t, _)| t == label).unwrap_or_else(|| panic!("{}: {label:?} is not painted", catalog.id));
             let button = rects
@@ -230,6 +230,8 @@ fn home_page_renders_in_the_active_language() {
         h.app.home.opened_at.insert(gone, now - 2 * 3600);
         let rev = h.app.session.revision;
         h.app.home.show(rev);
+        // The samples are in their own window, over the page.
+        h.app.home.samples_open = true;
         h.frames(2);
         // The recent file counts as there until the background check says it is not.
         h.app.home.wait_for_existence_checks();
