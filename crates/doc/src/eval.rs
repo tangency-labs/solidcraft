@@ -674,19 +674,23 @@ impl ModelBody {
             let tol = (self.body.size() * 2e-3).max(1e-3);
             self.body.faces(tol).map(Arc::from)
         };
-        let (body, faces) = self.joint_faces.get_or_init(|| (self.body.clone(), measure()));
-        if body.same(&self.body) { faces.clone().map_err(Into::into) } else { measure().map_err(Into::into) }
+        if let Some((body, faces)) = self.joint_faces.get() {
+            return if body.same(&self.body) { faces.clone() } else { measure() }.map_err(Into::into);
+        }
+        let faces = measure();
+        if !matches!(&faces, Err(kernel::KernelError::Stopped(_))) {
+            let _ = self.joint_faces.set((self.body.clone(), faces.clone()));
+        }
+        faces.map_err(Into::into)
     }
 
     /// Face measurements ([`Body::faces`]) at chord tolerance `tol`, worked out once for this
-    /// geometry and tolerance. `Body::faces` meshes the whole body, and the viewport asks which
-    /// faces a feature changed at every rebuild of its highlight (every hover change): a picked
-    /// Move feature of a large assembly measured each moved body again each time, for seconds.
+    /// geometry and tolerance. The viewport asks which faces a feature changed at every rebuild
+    /// of its highlight (every hover change).
     ///
     /// A measurement depends on the body and the tolerance alone. Snapshots and scratch copies
     /// of this geometry share it; a geometry edit makes a new body, which is measured anew. The
-    /// last [`FACES_KEPT`] are kept. A failure is kept too: a body never changes in place, so
-    /// the same body fails the same way each time.
+    /// last [`FACES_KEPT`] are kept. A measurement that was stopped can be tried again.
     pub fn faces_at(&self, tol: f64) -> kernel::Result<Arc<[kernel::FaceInfo]>> {
         let key = tol.to_bits();
         let same = |k: &u64, body: &Body| *k == key && body.same(&self.body);
@@ -697,6 +701,9 @@ impl ModelBody {
         #[cfg(test)]
         cost_tests::count(|c| c.faces_at += 1);
         let found: kernel::Result<Arc<[kernel::FaceInfo]>> = self.body.faces(tol).map(Arc::from);
+        if matches!(&found, Err(kernel::KernelError::Stopped(_))) {
+            return found;
+        }
         if let Ok(mut list) = self.faces.lock() {
             list.retain(|(k, body, _)| !same(k, body));
             list.insert(0, (key, self.body.clone(), found.clone()));

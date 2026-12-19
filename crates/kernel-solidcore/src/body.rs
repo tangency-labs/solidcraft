@@ -3821,19 +3821,6 @@ impl Body {
         crate::profile::timed(crate::profile::Kind::Tessellate, "mesh", || crate::mesh_cache::mesh(self, t, || self.mesh_of(plan)))
     }
 
-    /// [`Body::mesh`]'s triangles at `t`, for a caller that reads only the triangles and the face
-    /// of each ([`Body::faces`]): the same triangles to the bit, without the display edges'
-    /// flags ([`Body::flag_mesh_edges`]), which only drawing reads. Those flags measured each
-    /// edge's faces along it, as much as planning the faces on a threaded body: a naming pass
-    /// asking for its faces' centres paid for them on a mesh nothing draws. A mesh already kept
-    /// is read as it is. Only for a body meshed from its own plan
-    /// ([`Body::mesh_flagged_for_itself`]).
-    fn triangles(&self, t: &MeshTolerance) -> Result<Mesh> {
-        crate::profile::timed(crate::profile::Kind::Tessellate, "mesh", || {
-            crate::mesh_cache::triangles(self, t, || Ok(self.made_plan(t)?.plan.evaluate().0))
-        })
-    }
-
     /// The mesh of a plan this body made.
     fn mesh_of_made(&self, made: &MadePlan) -> Result<Mesh> {
         self.flagged(made.plan.evaluate().0)
@@ -4416,40 +4403,44 @@ impl Body {
         })
     }
 
-    /// Faces with area and centroid.
-    pub fn faces(&self, tol: f64) -> Result<Vec<FaceInfo>> {
-        let t = MeshTolerance::chord(tol);
-        // A body whose mesh is not its own plan's (a mesh body, one another kernel holds, a placed
-        // copy, one keeping its meshes) is meshed as [`Body::mesh`] meshes it.
-        let m = if self.mesh_flagged_for_itself() { self.triangles(&t)? } else { self.mesh(&t)? };
-        let nf = self.face_count();
-        let mut acc: Vec<(f64, Vec3, Vec3, bool)> = vec![(0.0, Vec3::ZERO, Vec3::ZERO, true); nf];
-        for (t, f) in m.triangles.iter().zip(&m.tri_face) {
-            let Some([a, b, c]) = m.tri(t) else { continue };
-            let cr = (b - a).cross(c - a);
-            let ar = cr.len() * 0.5;
-            if let Some(slot) = acc.get_mut(*f as usize) {
-                slot.0 += ar;
-                slot.1 += (a + b + c) * (ar / 3.0);
-                if let Some(n) = cr.normalized() {
-                    if slot.2 == Vec3::ZERO {
-                        slot.2 = n;
-                    } else if slot.2.dot(n) < 1.0 - 1e-6 {
-                        slot.3 = false;
-                    }
-                }
-            }
+    /// Face properties in canonical order. Areas and centroids are integrated over the trimmed
+    /// B-rep at [`FACE_AREA_ACCURACY`], and planar normals come from the faces' geometry and
+    /// orientation. A mesh body gives one face measured on its stored facets. The chord argument
+    /// is retained for callers and has no effect on either measurement.
+    ///
+    /// A body held by another kernel needs a canonical B-rep export when solidcore cannot read
+    /// its own form directly. A refused export or failed integration returns an error.
+    pub fn faces(&self, _tol: f64) -> Result<Vec<FaceInfo>> {
+        if crate::watch::stopped() {
+            return Err(KernelError::Stopped("face measurement cancelled".into()));
         }
-        Ok(acc
-            .into_iter()
-            .enumerate()
-            .map(|(index, (area, c, n, planar))| FaceInfo {
-                index,
-                area,
-                centroid: if area > 0.0 { c / area } else { Vec3::ZERO },
-                plane_normal: (planar && n != Vec3::ZERO).then_some(n),
+        let body = self.own().unwrap_or(self);
+        if let Some((points, triangles)) = body.triangle_mesh() {
+            return crate::meshbody::face_info(points, triangles).map(|face| vec![face]);
+        }
+        body.require_brep("faces")?;
+        let form = body.exact_form("faces")?;
+        let (ops, order) = &*form;
+        guard("faces", || {
+            crate::watch::under_stop(|| {
+                (0..body.record.faces.len())
+                    .map(|index| {
+                        if crate::watch::stopped() {
+                            return Err(KernelError::Stopped("face measurement cancelled".into()));
+                        }
+                        let (area, centroid) =
+                            body.face_centroid(index)?.ok_or_else(|| KernelError::Failed(format!("face {index}: area centroid unavailable")))?;
+                        let plane_normal = match ops.face_plane_normal(order, index) {
+                            Ok(normal) => normal.map(|normal| v3(normal.value)),
+                            // A partition has area but no outward side.
+                            Err(solidcore_ops::Error::Unsupported(_)) => None,
+                            Err(error) => return Err(ops_failure("flat face normal", error)),
+                        };
+                        Ok(FaceInfo { index, area, centroid, plane_normal })
+                    })
+                    .collect()
             })
-            .collect())
+        })
     }
 
     /// Index of the edge closest to `p` (by polyline distance).
@@ -4760,7 +4751,7 @@ impl Body {
         let found = guard("face centroid", || match body.face_centroid(order, face_index, FACE_AREA_ACCURACY) {
             Ok(c) if c.area > 0.0 => Ok(Some((c.area, Vec3::new(c.centroid[0], c.centroid[1], c.centroid[2])))),
             Ok(_) | Err(solidcore_ops::Error::Argument | solidcore_ops::Error::Refused { .. }) => Ok(None),
-            Err(e) => Err(KernelError::Failed(format!("face centroid: {e}"))),
+            Err(e) => Err(ops_failure("face centroid", e)),
         })?;
         if let Some(c) = found
             && let Ok(mut kept) = self.faces_measured.centroids.lock()
