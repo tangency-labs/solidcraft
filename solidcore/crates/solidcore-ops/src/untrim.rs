@@ -2,7 +2,7 @@
 //! (`SmFace::DeleteInnerLoop`, on a copy where they are lamina); with `outer`, the outer boundary
 //! goes back to a box of the surface's parameters (a free-form surface's own, an analytic one's
 //! the box of the face's outer loop, the union of the kernel's boxes of its trims; asked
-//! [`Outer::Full`], a surface of revolution grown past that box to its full turn, and to its
+//! [`Outer::Full`], a cylinder, cone, sphere or torus grown past that box to its full turn, and to its
 //! poles, wherever it closes: the kernel's [`closed_whole`]), and the holes
 //! kept are rebuilt in that face from their own edges' curves and intervals (closing a loop splits
 //! off the face inside it, which is deleted). The new face and the rebuilt edges carry the
@@ -58,8 +58,7 @@ pub enum Outer {
     /// Back on the surface's parameter box: a free-form surface's own, an analytic one's the
     /// box of the face's span.
     Span,
-    /// As [`Outer::Span`], a surface of revolution (a cylinder, cone, sphere, torus or general
-    /// one) grown past the face's span in each direction where it closes (a full turn) or ends
+    /// As [`Outer::Span`], a cylinder, cone, sphere or torus grown past the face's span in each direction where it closes (a full turn) or ends
     /// at points on both sides (a sphere's poles), the kernel's [`closed_whole`]; a direction
     /// that does neither (a cylinder's height) keeps the span, and a surface of any other kind is
     /// as [`Outer::Span`] has it.
@@ -247,7 +246,7 @@ fn rebuild_hole(
 /// Record face `face` of `body` (an index into `order`) restored towards its surface: the holes
 /// `holes` names taken away and its outer boundary as `outer` says ([`Outer`]: kept, back on
 /// its surface's parameter box, a free-form surface's own, an analytic one's the box of the
-/// face's outer loop, or with a surface of revolution grown to its full turn and poles where it
+/// face's outer loop, or with a cylinder, cone, sphere or torus grown to its full turn and poles where it
 /// closes). The face alone in a body of its own, or with `in_place` the whole body with it
 /// replaced. The new face and its rebuilt edges carry the attributes of those they stand for;
 /// the face faces the way it did. `body` is unchanged.
@@ -412,10 +411,10 @@ pub fn untrim_face(
                 None => return Ok(Err(Error::Unsupported("an outer loop with no box"))),
             }
         };
-        // asked the full boundary, a surface of revolution grown where it closes: the face on
+        // asked the full boundary, a cylinder, cone, sphere or torus grown where it closes: the face on
         // the whole of the grown surface; else a copy of the surface over the span
         let whole = match outer {
-            Outer::Full => closed_whole(k, &surf, &span)?,
+            Outer::Full => closed_whole(k, &surf, &span, w.tolerance())?,
             Outer::Kept | Outer::Span => None,
         };
         let (copy, bx) = match whole {

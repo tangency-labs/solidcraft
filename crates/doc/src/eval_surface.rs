@@ -1410,9 +1410,16 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let hole_points = holes.as_ref().map(|points| crate::plain(points));
             // A surface body's face is untrimmed where it is when asked; a solid's is copied out.
             let replace = *in_place && mb.body.is_surface();
+            // Full on a face whose surface goes round no axis restores its span: said so (#34053).
+            let span_only = std::cell::Cell::new(false);
             let build = |mb: &ModelBody| -> Result<Traced> {
                 let fi = crate::appearance::face_index_at(mb, face.point.0)
                     .ok_or_else(|| DocError::Invalid(format!("Untrim: no face of {} at {}", mb.name, face.point.0)))?;
+                if *outer && *full {
+                    use kernel::FaceSurface as S;
+                    let turns = matches!(kernel::face_surface(&mb.body, fi), Some(S::Cylinder { .. } | S::Cone { .. } | S::Sphere { .. } | S::Torus { .. }));
+                    span_only.set(!turns);
+                }
                 let which = match &hole_points {
                     None => kernel::UntrimHoles::All,
                     Some(points) => kernel::UntrimHoles::At(points),
@@ -1438,6 +1445,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             } else {
                 let name = new_name(st, f, 0);
                 st.bodies.push(ModelBody::traced_new(name, made, f.id));
+            }
+            if span_only.get() {
+                append_warning(
+                    warning,
+                    "Untrim: the face's surface isn't a cylinder, cone, sphere or torus, so a full outer boundary is restored to the face's span.".to_string(),
+                );
             }
             Ok(())
         }

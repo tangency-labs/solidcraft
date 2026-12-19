@@ -96,30 +96,46 @@ pub fn face_on(k: &mut Kernel, b: &mut Brep, surface: Surface, bx: &Extent2d) ->
 }
 
 /// `surface`, of which a face spans the box `span` of its NURBS parameters, made whole in each
-/// direction in which it closes, for Untrim's full outer boundary (tangency-labs/solidcraft#34053). Only a surface of
-/// revolution (a cylinder, cone, sphere, torus or general one: the kinds whose analytic domain is
-/// a sweep angle by a generator parameter) can close; any other kind is `None`.
+/// direction in which it closes, for Untrim's full outer boundary (tangency-labs/solidcraft#34053).
+/// Only a cylinder, cone, sphere or torus (an analytic surface of revolution, whose analytic
+/// domain is a sweep angle by a generator parameter and whose largest analytic domain is its own
+/// natural bounds) is grown; any other kind is `None`.
 ///
-/// Each direction of the span's analytic (STEP) box goes, on a copy, to the surface's largest
+/// Each direction of the span's analytic (STEP) box is tried, on a copy, at the surface's largest
 /// analytic domain there ([`Surface::max_analytic_domain`], `AdjustSTEPUVDomain` making the NURB
-/// over it). The direction is kept so where the copy closes on itself ([`Surface::is_closed`]: a
-/// full turn) or ends at a point on both sides ([`Surface::side_diameter`]'s proved lower bound
-/// 0, the rule [`Surface::extended_sides`] takes for a collapsed side: a sphere's poles); every
-/// other direction keeps the span (a cylinder's or cone's height: an apex is a point on one side
-/// only). A general surface of revolution is grown round its axis only: its generator's largest
-/// domain is the generator curve's (an arc's whole circle, which would run on past a pole and
-/// over the surface again), not the surface's bounds. The result is the same analytic surface, its placement and radii unchanged, over that
-/// box: a face on its whole natural box ([`face_on`]) closes on its seam. `None` where no
-/// direction grows.
+/// over it). It is kept so where the copy closes on itself ([`Surface::is_closed`]: a full turn,
+/// which then starts where the span starts, so the seam lies on the face's own boundary) or where
+/// both its sides are proved points within `tol` ([`Surface::side_diameter`]'s upper bound: a
+/// sphere's poles); every other direction keeps the span (a cylinder's or cone's height: an apex
+/// is a point on one side only). A spindle torus (major radius not above its minor one) keeps
+/// its tube's span: its whole tube crosses the axis and the surface would run through itself.
+/// The result is the same analytic surface, its placement and radii unchanged, over that box: a
+/// face on its whole natural box ([`face_on`]) closes on its seam. `None` where no direction
+/// grows.
 ///
 /// # Errors
 ///
 /// Those of the conversions, the domain queries, `AdjustSTEPUVDomain` and the closure and
 /// diameter queries.
-pub fn closed_whole(k: &Kernel, surface: &Surface, span: &Extent2d) -> Result<Option<Surface>> {
+pub fn closed_whole(
+    k: &Kernel,
+    surface: &Surface,
+    span: &Extent2d,
+    tol: f64,
+) -> Result<Option<Surface>> {
     use crate::math::INFINITE_PARAMETER;
     use crate::surface::extend::round_the_axis;
-    // the sweep's NURBS direction: u unless the surface swaps them (no answer: not a revolution)
+    use crate::surface::implicit::AnalyticSupport;
+    let tube_too = match AnalyticSupport::of(surface) {
+        Some(AnalyticSupport::Cylinder { .. } | AnalyticSupport::Cone { .. } | AnalyticSupport::Sphere { .. }) => true,
+        Some(AnalyticSupport::Torus {
+            major_radius,
+            minor_radius,
+            ..
+        }) => major_radius > minor_radius,
+        Some(AnalyticSupport::Plane { .. }) | None => return Ok(None),
+    };
+    // the sweep's NURBS direction: u unless the surface swaps them
     let Some(sweep_is_u) = round_the_axis(surface, BoxSide::UMin) else {
         return Ok(None);
     };
@@ -132,9 +148,8 @@ pub fn closed_whole(k: &Kernel, surface: &Surface, span: &Extent2d) -> Result<Op
     let mut whole = step;
     let mut grew = false;
     // the analytic u is the sweep, v the generator; each one's NURBS direction and sides
-    let generator_too = !matches!(surface.kind(), SurfaceKind::SurfOfRevolution(_));
     for analytic_u in [true, false] {
-        if !analytic_u && !generator_too {
+        if !analytic_u && !tube_too {
             continue;
         }
         let (from, to) = interval(&most, analytic_u);
@@ -153,11 +168,13 @@ pub fn closed_whole(k: &Kernel, surface: &Surface, span: &Extent2d) -> Result<Op
         } else {
             (SurfParamType::V, BoxSide::VMin, BoxSide::VMax)
         };
-        let closes = grown.is_closed(k, &dom, param, None, false)?.0;
-        let to_its_ends = closes
-            || (grown.side_diameter(k, &dom, lo)?.lower <= 0.0
-                && grown.side_diameter(k, &dom, hi)?.lower <= 0.0);
-        if to_its_ends {
+        if grown.is_closed(k, &dom, param, None, false)?.0 {
+            // the full turn from where the span starts
+            whole = with_interval(&whole, analytic_u, a, a + (to - from));
+            grew = true;
+        } else if grown.side_diameter(k, &dom, lo)?.upper <= tol
+            && grown.side_diameter(k, &dom, hi)?.upper <= tol
+        {
             whole = with_interval(&whole, analytic_u, from, to);
             grew = true;
         }

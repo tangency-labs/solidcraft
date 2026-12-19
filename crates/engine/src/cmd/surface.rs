@@ -6164,7 +6164,7 @@ mod tests {
 
     /// The issue's quarter cylinder (#34053: radius 10, 90°, 20 tall, area 100π) untrimmed in
     /// place with `outer: "full"`: the whole cylinder, 2π · 10 · 20 = 400π, its face keeping its
-    /// name; the feature says `full`. Any other string is refused.
+    /// name; the feature says `full`. Any other string is refused, and it builds without a warning.
     #[test]
     fn untrim_full_restores_a_quarter_cylinder_to_the_whole_cylinder() {
         let mut s = Session::default();
@@ -6176,13 +6176,25 @@ mod tests {
         let name = solidcraft_doc::naming::face_names(s.model.state().body("QC").unwrap()).first().cloned().unwrap();
         let on = [7.0710678, 7.0710678, 10.0];
         assert!(s.execute("surface.untrim", &json!({"face": {"body": "QC", "point": on}, "outer": "whole"})).is_err(), "not a mode");
-        run(&mut s, "surface.untrim", json!({"face": {"body": "QC", "point": on}, "outer": "full", "in_place": true}));
+        let reply = run(&mut s, "surface.untrim", json!({"face": {"body": "QC", "point": on}, "outer": "full", "in_place": true}));
+        assert!(reply["warning"].is_null(), "{reply}");
         assert!((area(&s, "QC") - 400.0 * pi).abs() < 400.0 * pi * 1e-3, "{}", area(&s, "QC")); // (measured on meshes)
         assert_eq!(solidcraft_doc::naming::face_names(s.model.state().body("QC").unwrap()).first(), Some(&name), "the face keeps its name");
         assert!(matches!(
             s.doc.features.last().map(|f| &f.kind),
             Some(FeatureKind::SurfaceUntrim { outer: true, full: true, .. })
         ));
+    }
+
+    /// Full on a plane restores its span, the plate's top rectangle with its three holes gone
+    /// (800), and says so: a plane goes round no axis.
+    #[test]
+    fn untrim_full_on_a_plane_restores_its_span_and_says_so() {
+        let mut s = Session::default();
+        plate_with_three_holes(&mut s);
+        let reply = run(&mut s, "surface.untrim", json!({"face": {"body": "Plate", "point": [5.0, 5.0, 2.0]}, "outer": "full", "body_name": "Top"}));
+        assert!(reply["warning"].as_str().is_some_and(|w| w.contains("restored to the face's span")), "{reply}");
+        assert!((area(&s, "Top") - 800.0).abs() < 1e-6, "{}", area(&s, "Top"));
     }
 
     #[cfg(feature = "solidcore")]
