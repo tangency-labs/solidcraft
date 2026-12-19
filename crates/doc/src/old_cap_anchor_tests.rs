@@ -68,3 +68,57 @@ fn the_name_does_not_rescue_a_cap_that_is_not_where_the_sketch_was() {
     });
     assert!(model.result(5).unwrap().error.is_some(), "{:?}", model.result(5));
 }
+
+#[test]
+fn an_uncertified_cap_in_the_same_occurrence_keeps_its_saved_plane() {
+    let mut transform = crate::IDENTITY;
+    transform[3][0] = 17.;
+    same_occurrence_keeps_saved_plane(transform);
+}
+
+#[test]
+fn an_uncertified_cap_in_a_rotated_occurrence_keeps_its_saved_plane() {
+    // A rigid Z rotation by 8 degrees and translation by 17 mm. The rounded cos/sin
+    // make inverse(frame) * frame differ from identity, though both paths name one frame.
+    let c = 0.9902680687415704;
+    let s = 0.13917310096006544;
+    same_occurrence_keeps_saved_plane([[c, s, 0., 0.], [-s, c, 0., 0.], [0., 0., 1., 0.], [17., 0., 0., 1.]]);
+}
+
+fn same_occurrence_keeps_saved_plane(transform: crate::Mat) {
+    let mut doc = old_doc(|_| {});
+    let component = doc.add_component(Some("Part"), 0).unwrap();
+    let occurrence = doc.occurrences.iter().find(|o| o.component == component).unwrap().id;
+    // Put the existing join regression in a part, as in #9050. Both paths resolve to
+    // the same frame; the occurrence's rigid placement cancels in source-to-author space.
+    doc.occurrences.iter_mut().find(|o| o.id == occurrence).unwrap().transform = transform;
+    let mut value = serde_json::to_value(&doc).unwrap();
+    for feature in value["features"].as_array_mut().unwrap() {
+        feature["component"] = component.into();
+        if let Some(anchor) = feature["plane"].get_mut("anchor") {
+            anchor["component"] = component.into();
+            anchor["path"] = serde_json::json!([occurrence]);
+            anchor["author_path"] = serde_json::json!([occurrence]);
+        }
+    }
+    let doc = crate::format::read(&value.to_string()).unwrap();
+    let model = evaluate(&doc);
+    for id in 1..=5 {
+        assert!(model.result(id).unwrap().error.is_none(), "{:?}", model.result(id));
+    }
+    // Same local plane as the root fixture: placing the occurrence cannot change
+    // the sketch within its own part. The saved origin is zero and the normal is +Y.
+    let state = model.state();
+    let plane = &state.sketch(5).unwrap().plane;
+    assert!(plane.origin.len() < 1e-9);
+    assert!((plane.normal() - cad_values::Vec3::new(0., 1., 0.)).len() < 1e-9);
+    // An in-plane body offset still cannot leave the attached sketch behind.
+    let mut moved = doc.clone();
+    let mut offset = crate::IDENTITY;
+    offset[3][0] = 5.;
+    moved.body_offsets.insert("Body1".into(), offset);
+    assert!(evaluate(&moved).result(5).unwrap().error.is_some());
+    let mut missing = doc.clone();
+    missing.occurrences.retain(|o| o.id != occurrence);
+    assert!(evaluate(&missing).result(5).unwrap().error.is_some());
+}
