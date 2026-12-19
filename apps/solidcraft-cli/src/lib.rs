@@ -2110,6 +2110,10 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
         return Err(usage());
     }
     let out = flag(args, "--out").ok_or("snapshot needs --out FILE.png")?;
+    // The picture is always a PNG: any other name would hold PNG bytes under the wrong extension.
+    if !std::path::Path::new(out).extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+        return Err(format!("snapshot: --out must be a .png file, not `{out}`: the picture is always a PNG"));
+    }
     let label_bodies = match flag(args, "--labels") {
         Some("bodies") => true,
         Some(mode) => return Err(format!("snapshot: --labels must be `bodies`, not `{mode}`")),
@@ -2189,7 +2193,7 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
     } else {
         (capture::png(&scene, &cam, w, h)?, None)
     };
-    std::fs::write(out, &png.bytes).map_err(|e| format!("{out}: {e}"))?;
+    write_picture(out, &png.bytes)?;
     let mut reply = json!({"path": out, "width": w, "height": h, "bytes": png.bytes.len(), "renderer": png.renderer});
     if let Some(labels) = labels {
         labels.write_to(&mut reply);
@@ -2200,6 +2204,14 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
     }
     println!("{}", pretty(&reply));
     Ok(())
+}
+
+/// Write a picture or an icon as the exporters write their files: after the scope check and through the
+/// atomic writer, so a full disk or a crash leaves the file that was there whole, not empty.
+fn write_picture(out: &str, bytes: &[u8]) -> Result<(), String> {
+    solidcraft_engine::io::vfs::check(out).map_err(|e| format!("{out}: {e}"))?;
+    solidcraft_engine::io::write_atomic(std::path::Path::new(out), bytes, false)
+        .map_err(|e| if solidcraft_engine::io::safe_write::is_write_denied(&e) { e.to_string() } else { format!("{out}: {e}") })
 }
 
 /// The app icon: the SolidCraft logo, drawn in code on a transparent background
@@ -2214,7 +2226,7 @@ fn cmd_icon(args: &[String]) -> Result<(), String> {
     } else {
         icon_png(size)?
     };
-    std::fs::write(out, &bytes).map_err(|e| format!("{out}: {e}"))?;
+    write_picture(out, &bytes)?;
     println!("{}", pretty(&json!({"path": out, "bytes": bytes.len()})));
     Ok(())
 }
