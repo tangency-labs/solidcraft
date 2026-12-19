@@ -341,14 +341,16 @@ pub fn cylinder_edge_names(st: &ModelState, base: &crate::PointExpr, references:
 /// at `at`: an edge's name, empty for one with none and for the design's datums (#33236), which
 /// are found by what they are, not by name.
 pub fn reference_names(st: &ModelState, at: Vec3, references: &[crate::HoleReference]) -> Vec<String> {
-    let edges: Vec<Vec3> = references.iter().map(|r| r.edge.0).collect();
-    let mut names = reference_edge_names(st, at, &edges);
-    for (name, r) in names.iter_mut().zip(references) {
-        if r.datum.is_some() {
-            name.clear();
-        }
+    // The body is found from the real edges alone, as the placement finds it: a datum's point
+    // (the origin) would pull it toward a body near the origin (#34880 review).
+    let edges: Vec<Vec3> = references.iter().filter(|r| r.datum.is_none()).map(|r| r.edge.0).collect();
+    let named = reference_edge_names(st, at, &edges);
+    // no body found for the edges: no names, as for any reference that finds none
+    if named.len() < edges.len() {
+        return Vec::new();
     }
-    names
+    let mut found = named.into_iter();
+    references.iter().map(|r| if r.datum.is_some() { String::new() } else { found.next().unwrap_or_default() }).collect()
 }
 
 /// A hole's straight references as [`reference_frame_with`] takes them: an edge with its stored

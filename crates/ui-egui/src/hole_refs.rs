@@ -451,6 +451,13 @@ pub(crate) fn drag_to(s: &Session, d: &mut Dialog, i: usize, near: Vec3) -> Resu
 /// typed distance moves the place there (when it stays on the face). Run before the dialog's
 /// commands are made.
 pub(crate) fn sync(s: &Session, d: &mut Dialog, decimals: u8) {
+    // A reference picked replaces the saved ones kept for the origin or an axis: clearing that
+    // pick then leaves the references cleared (#34880 review).
+    if edges(d).iter().any(Option::is_some)
+        && let Some(refs) = refs_mut(d)
+    {
+        refs.kept.clear();
+    }
     if !takes(d) {
         return;
     }
