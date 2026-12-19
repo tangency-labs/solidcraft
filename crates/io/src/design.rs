@@ -183,6 +183,11 @@ impl From<solidcraft_format::FormatError> for IoError {
     }
 }
 
+/// What opening a drawing file as a design says. Which kind a file is comes from its name, so a
+/// drawing saved under a design's name opens once it has a drawing's (#34211).
+pub(crate) const DRAWING_NOT_A_DESIGN: &str =
+    "this file is a SolidCraft drawing, not a design: give it a .scdwg name and open that (the design it draws opens with it)";
+
 /// Detect the package signature independently of the file name.
 pub fn is_design_container(bytes: &[u8]) -> bool {
     solidcraft_format::container::is_container(bytes)
@@ -2096,7 +2101,7 @@ fn read_document<R: Read + Seek>(reader: &mut PackageReader<R>) -> Result<Docume
 /// (tests read with fewer than [`MAX_RECORD_BODIES`]).
 fn read_document_within<R: Read + Seek>(reader: &mut PackageReader<R>, record_bodies: usize) -> Result<Document> {
     if drawing::container_kind(reader)? == FileKind::Drawing {
-        return Err(IoError::Invalid("this file is a SolidCraft drawing, not a design: open it as a drawing".into()));
+        return Err(IoError::Invalid(crate::design::DRAWING_NOT_A_DESIGN.into()));
     }
     let bytes = reader.document(max_design())?;
     let container: Value = serde_json::from_slice(&reader.limited_part("container.json", 4096)?).map_err(invalid)?;
