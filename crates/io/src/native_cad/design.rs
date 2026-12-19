@@ -832,6 +832,7 @@ impl Builder {
                     flip: flag(g.get("flip")).unwrap_or(false),
                     body: Some(body.into()),
                     tangent_chain: true,
+                    measure: solidcraft_doc::ChamferMeasure::NEW,
                 }
             };
             let label = if groups.len() > 1 { format!("{name} {}", i + 1) } else { name.to_string() };

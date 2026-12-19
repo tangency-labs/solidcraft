@@ -15216,6 +15216,116 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
     );
 }
 
+/// A plate drilled by a tube leaning 30 degrees: the intersection edges lie on the tube's
+/// cylinder, where the merge carries the tube face's own trims (the intersector's UV curves)
+/// only where their gap from the edge at equal parameters is proved within the edge's
+/// tolerance. The result passes the full check, and its volume is the plate's less the leaning
+/// hole's: a cylinder of radius r cut by two parallel planes t apart at 30 degrees from its
+/// normal section is pi r^2 t / cos 30.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form's angle
+fn a_leaning_drill_keeps_its_carried_trims_within_tolerance() {
+    let (r, t, lean) = (3.0_f64, 10.0_f64, 30.0_f64.to_radians());
+    let plate = make_box([0.0, 0.0, 0.0], [60.0, 60.0, t]).unwrap();
+    let drill = solidcore_ops::make_cylinder([0.0, 0.0, -40.0], r, 80.0).unwrap();
+    drill
+        .transform(&solidcore_ops::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], lean).unwrap())
+        .unwrap();
+    drill
+        .transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [30.0, 30.0, 0.5 * t, 1.0],
+        ])
+        .unwrap();
+    let cut = boolean(plate, drill, BooleanOp::Subtract).unwrap().unwrap();
+    let chk = cut.check(CheckLevel::All).unwrap();
+    assert_eq!(chk.failures, 0, "{}", chk.text);
+    let v = cut.volume(1e-10).unwrap();
+    let want = 60.0 * 60.0 * t - PI * r * r * t / lean.cos();
+    assert!((v - want).abs() <= 1e-6 * want, "{v} against {want}");
+}
+
+/// The same leaning drill, cut on the kernel: the boolean carries the tube's own trims (the
+/// intersector's UV curves) onto at least one edge it made on the tube's cylinder, each only
+/// on a proved gap within the edge's tolerance (`intersection_trims_carried`; on main every
+/// made edge on a cylinder dropped its curve again, so none was carried). Every trim the
+/// cylinder's face holds then lies within its edge's tolerance of the edge's curve at equal
+/// parameters: `|C(t) - S(W(t))| <= tol` at 257 parameters along each edge.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form's angle and the test's samples
+fn a_leaning_drill_carries_its_cylinder_trims_within_the_edge_tolerance() {
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore::topology::edgeuse;
+    use solidcore::Point2;
+
+    let (r, t, lean) = (3.0_f64, 10.0_f64, 30.0_f64.to_radians());
+    let plate = make_box([0.0, 0.0, 0.0], [60.0, 60.0, t]).unwrap();
+    let drill = solidcore_ops::make_cylinder([0.0, 0.0, -40.0], r, 80.0).unwrap();
+    drill
+        .transform(&solidcore_ops::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], lean).unwrap())
+        .unwrap();
+    drill
+        .transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [30.0, 30.0, 0.5 * t, 1.0],
+        ])
+        .unwrap();
+    let mut k = solidcore::Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..solidcore::Kernel::default()
+    };
+    let mut held: Vec<_> = [plate, drill]
+        .iter()
+        .map(|b| {
+            let record = b.to_record().unwrap().0;
+            solidcore_convert::brep::to_kernel(&mut k, &record, true)
+                .unwrap()
+                .0
+        })
+        .collect();
+    let drill = held.pop().unwrap();
+    let plate = held.pop().unwrap();
+    k.work_counters.reset();
+    let cut = solidcore::boolean::api_brep::boolean_difference(&mut k, plate, drill).unwrap();
+    assert!(
+        k.work_counters.intersection_trims_carried() > 0,
+        "no made edge on the tube's cylinder carried its trim"
+    );
+    let mut checked = 0;
+    for &e in cut.edge_list() {
+        let rec = cut.edge(e).unwrap();
+        let (tol, ivl) = (rec.tolerance, rec.interval);
+        let curve = rec.curve.as_ref().unwrap();
+        for &eu in &rec.edgeuses {
+            let (Some(trim), Some(holder)) = edgeuse::p1::uv_trim_curve(&cut, eu).unwrap() else {
+                continue;
+            };
+            let f = edgeuse::p1::face(&cut, holder).unwrap().unwrap();
+            let surface = cut.face(f).unwrap().surface.as_ref().unwrap();
+            if !matches!(surface.kind(), SurfaceKind::Cone(_)) {
+                continue;
+            }
+            for i in 0..=256 {
+                let s = ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / 256.0;
+                let c = curve.evaluate_point(&k, s).unwrap();
+                let w = trim.evaluate_point(&k, s).unwrap();
+                let p = surface.evaluate_point(&k, Point2::new(w.x, w.y)).unwrap();
+                let gap = (c - p).length();
+                assert!(
+                    gap <= tol,
+                    "edge {e:?} at {s}: {gap:e} past its tolerance {tol:e}"
+                );
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked >= 2, "the cylinder's face held {checked} trims");
+}
+
 /// tangency-labs/solidcraft#33627: two pins of radius 0.07, 0.14 apart (tangent along a line),
 /// through the bottom of a 4 x 4 x 1 block, and a box 5e-6 off the side of one pin. Each pair
 /// unites into a valid body, but the union of all of them cuts the block's bottom face with

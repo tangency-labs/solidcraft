@@ -872,7 +872,7 @@ pub fn merged_topology(b: &Body) -> Result<TopoCounts> {
     })
 }
 
-pub use solidcraft_kernel_api::picks::CylinderFace;
+pub use solidcraft_kernel_api::picks::{CylinderFace, CylinderStart};
 
 /// A face's cylinder and whether its canonical axis reverses the surface frame's axis.
 fn cylinder_of(faces: &Faces, face: usize) -> Option<(UnitVec3, Vec3, f64, bool, bool)> {
@@ -960,6 +960,41 @@ pub fn cylinder_face(b: &Body, mesh: &Mesh, face: usize) -> Option<CylinderFace>
     let crate::FaceSurface::Cylinder { origin, axis, radius } = crate::face_surface(b, face)? else { return None };
     let c = cylinder_extent(mesh, u32::try_from(face).ok()?, axis, origin, radius);
     (c.start.is_finite() && c.end.is_finite()).then_some(c)
+}
+
+/// Where a thread on `cyl`, the cylinder `b` has at `p` ([`cylinder_face_at`]), starts: round the
+/// axis on the y axis of the frame the cylinder was built on, and along it from the end that
+/// frame's axis starts at. A cylinder's record frame has its x axis where the circle it was made
+/// from starts, and so its seam: that circle's plane turned by the angle `seam` gives for the face
+/// (by its index in `b`), [`crate::SEAM_ANGLE`] for a cylinder primitive, 0 for a circle starting on its
+/// plane's x axis. Turned back by it ([`cad_geom::cylinder::y_turned_back`]), it is the frame of
+/// that plane again, exactly across its y axis when it lies on the world axes. It moves and turns
+/// with the body: a thread started from it lands at the same place on the part however the part is
+/// placed (#16875). The face is the nearest face of `cyl`'s cylinder (its radius, on its axis) by
+/// exact distance, within the reach [`cylinder_face_at`] takes (5 % of the body's size), so
+/// another cylinder of the same radius that meets it at an edge is never taken. `None` for a mesh
+/// body, where no such cylinder of the record lies (one held as a spline, or by another kernel),
+/// or where `seam` does not know the face's.
+pub fn cylinder_start_at(b: &Body, p: Vec3, cyl: &CylinderFace, seam: impl Fn(usize) -> Option<f64>) -> Option<CylinderStart> {
+    if b.is_mesh() {
+        return None;
+    }
+    let (point, axis) = (<[f64; 3]>::from(cyl.axis_point), <[f64; 3]>::from(*cyl.axis));
+    // Off the axis by more than a rounding: another cylinder.
+    let off_axis = (b.size() * 1e-6).max(1e-9);
+    let near = b.faces_within(p, b.size() * 0.05).ok()?;
+    let (_, face, x, y, reversed) = near
+        .into_iter()
+        .filter_map(|(face, d)| match &b.record().faces.get(face)?.surface {
+            solidcore_record::brep::Surface::Cylinder { frame, radius } if (radius - cyl.radius).abs() <= 1e-9 * (1.0 + cyl.radius) => {
+                let reversed = cad_geom::cylinder::frame_on_axis(frame.origin, frame.x_axis, frame.y_axis, point, axis, off_axis)?;
+                Some((d, face, frame.x_axis, frame.y_axis, reversed))
+            }
+            _ => None,
+        })
+        .min_by(|a, c| a.0.total_cmp(&c.0))?;
+    let across = cad_geom::cylinder::y_turned_back(x, y, seam(face)?);
+    Some(CylinderStart { across: Vec3::from(across), reversed })
 }
 
 /// A cylindrical face's extent and side from its exact B-rep, without tessellation.
