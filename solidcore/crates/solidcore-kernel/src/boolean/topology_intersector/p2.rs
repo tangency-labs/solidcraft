@@ -3440,7 +3440,8 @@ fn teardown_reads_freed<O: ClassObject>(mgr: &ProtoTopologyManager<O>) -> bool {
 
 /// Not upstream: splits each line edge of `edge_brep` at the drop of every vertex of
 /// `vertex_brep` that lies within the intersection tolerance of the edge (the sum of the two
-/// zone tolerances, the kernel's identity radius) off the edge's ends, and returns the pairs
+/// zone tolerances, the kernel's identity radius; at most it, to the drop's rounding) off the
+/// edge's ends, and returns the pairs
 /// (the vertex, the vertex made on the edge). A point's distance to a line, and its drop,
 /// are closed forms exact to rounding, so the decision "this vertex is on that edge" is made
 /// once, before any intersection curve is classified, and every curve through the vertex
@@ -3522,9 +3523,16 @@ fn split_edges_at_vertices<O: ClassObject + SolutionObject + Ord>(
                 // A vertex on the line to its rounding is its own drop: every curve through it
                 // meets the edge at the vertex itself, so there is no second point to decide.
                 let exact = dropped.distance <= rounding;
+                // Within the tolerance to the drop's rounding, as the steps that relate edges take
+                // a point on an edge (`close_intersection_loop`, `edges_coincide`: at most their
+                // tolerance) and as the end test above gives the ends theirs. Taken strictly, a
+                // vertex exactly the tolerance off the edge, whose drop rounds a hair past it,
+                // left the edge unsplit while those steps still took the vertex's curves onto it:
+                // a pocket 0.00002 short of a block's side, every tolerance 0.00002, left the
+                // block's top edge whole under the rim's use on [0.375, 0.625] of it (#27209).
                 if dropped.success
                     && !exact
-                    && dropped.distance + rounding < tol
+                    && dropped.distance - rounding <= tol
                     && ivl.min() < dropped.parameter
                     && dropped.parameter < ivl.max()
                 {
