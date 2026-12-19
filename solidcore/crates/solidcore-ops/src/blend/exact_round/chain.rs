@@ -93,6 +93,7 @@ fn move_line_end(out: &mut r::Brep, edge: u32, from: u32, to: u32) -> Option<()>
         out.vertices.get(new[1] as usize)?.point,
     );
     let e = out.edges.get_mut(edge as usize)?;
+    e.tolerance = e.tolerance.max(solidcore::blend::exact_round::made_tolerance(out.tolerance));
     e.vertices = new;
     e.curve = r::Curve::Line { start: s, end: t };
     e.interval = [0.0, 1.0];
@@ -388,7 +389,10 @@ pub(super) fn round_chain(input: &Input<'_>, picked: &[u32], radius: f64) -> Opt
     }
     // the record: each section's contacts and arc, then each link's contacts and face
     let mut out = rec.clone();
-    let tol = rec.tolerance;
+    // the edges and vertices the rounds make or cut back, at the tolerance the fillet sessions
+    // and `exact_round`'s line rounds give theirs, so what is built after the rounds (a
+    // shell's imprint) meets them as it met those
+    let tol = solidcore::blend::exact_round::made_tolerance(rec.tolerance);
     let mut touched: Vec<(u32, u32)> = Vec::new();
     let mut made: Vec<u32> = Vec::new();
     let mut made_as: Vec<Made> = Vec::new();
@@ -547,7 +551,7 @@ pub(super) fn round_chain(input: &Input<'_>, picked: &[u32], radius: f64) -> Opt
     for &f in &planes {
         let (plane, _) = input.plane(f)?;
         let mut face = out.faces.get(f as usize)?.clone();
-        super::replane(&mut face, plane, &out.edges, &out.vertices, &changed, tol)?;
+        super::replane(&mut face, plane, &out.edges, &out.vertices, &changed, rec.tolerance)?;
         *out.faces.get_mut(f as usize)? = face;
     }
     touched.retain(|(f, _)| !planes.contains(f));
