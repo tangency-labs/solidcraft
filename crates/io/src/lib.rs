@@ -3906,7 +3906,7 @@ mod tests {
             assert_eq!(step_import_feature_named(text.as_bytes(), "frame.step", choice).unwrap().name, "Frame");
         }
         // A product the file leaves unnamed says nothing: its bodies keep the solid's name.
-        let unnamed = text.replace("PRODUCT('Plate','Plate',", "PRODUCT('(unnamed)','(unnamed)',");
+        let unnamed = text.replace("PRODUCT('','Plate',", "PRODUCT('(unnamed)','(unnamed)',");
         assert_eq!(names(&unnamed, StepNames::Product), ["Cut-Extrude3", "Post", "Post"]);
         // A part file has no occurrence: the instance choice gives the product's name.
         let (_, m) = model();
