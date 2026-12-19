@@ -4410,13 +4410,14 @@ fn c6_compute_point_values(
         * curve_trace_direction;
 
     // :3571 surfaces tangent to within tolerance. Not upstream (#31466): with a previous
-    // point, normals parallel to within `SM_EFF_ZERO_RAD` (the intersector's
-    // `start_parallel_tol_radians`) count too. Their cross product there is rounding
-    // noise, not the tangent: at a node, such as the start of a trace on a vertex where
-    // two faces touch, its direction is any between the crossing branches. The previous
-    // point's tangent and the finite differences along it pick the branch.
+    // point, normals parallel to within the NURBS G1 tangency band (`100 * EFF_ZERO_RAD`,
+    // 0.01 deg) count too. Their cross product there is rounding or NURBS fitting noise,
+    // not the tangent: at a node, such as the start of a trace on a vertex where two faces
+    // touch (including across a NURBS blend), its direction is any between the crossing
+    // branches. The previous point's tangent and the finite differences along it pick the
+    // branch.
     let tangent_within_tolerance = point.crv_deriv().length_squared() < 10000.0 * EFF_ZERO_SQ
-        || (previous.is_some() && point.tangent_plane_angle_rad < EFF_ZERO_RAD);
+        || (previous.is_some() && point.tangent_plane_angle_rad < 100.0 * EFF_ZERO_RAD);
     if tangent_within_tolerance {
         point.point_type = IntersectionPointType::TangentPoint;
         match previous {
@@ -4482,13 +4483,66 @@ fn c6_compute_point_values(
         }
 
         // :3629 surface points before the next StepSolve changes the offsets
-        let forw_pts = if found_forw {
+        let mut forw_pts = if found_forw {
             let p0 = offset_evaluate_point(k, ops, 0, step_forw.uv_pos(SrfIndex::First))?;
             let p1 = offset_evaluate_point(k, ops, 1, step_forw.uv_pos(SrfIndex::Second))?;
             Some((p0, p1))
         } else {
             None
         };
+
+        // At a surface tangency where a NURBS face meets an analytic face within B-rep
+        // tolerance, a tiny gap of order `approx_tol_3d` opens a hyperbola gap of width
+        // `sqrt(2 R gap)` around the pinch vertex. A 1e-3 step smaller than that gap misses
+        // the real branch and can land on a linear surface extension past the boundary; grow
+        // the step until the stepped chord stays close to `step` along the seed direction.
+        if point.point_type == IntersectionPointType::TangentPoint {
+            let seed_dir = point.crv_deriv();
+            let on_branch = |pts: Option<(Point3, Point3)>, s: f64| -> bool {
+                let Some((p0, p1)) = pts else {
+                    return false;
+                };
+                if !s.is_finite() || s <= 0.0 {
+                    return false;
+                }
+                let d = (p0 + p1) / 2.0 - point.crv_pos();
+                let len = d.length();
+                len > 0.5 * s && len < 1.5 * s && d.dot(seed_dir) > 0.8 * len
+            };
+            if !on_branch(forw_pts, step) {
+                for try_step in [1.0e-2, 5.0e-2, 1.0e-1] {
+                    if try_step <= step {
+                        continue;
+                    }
+                    let mut s_try = try_step;
+                    let mut cand = TsectPnt::new();
+                    let mut cand_flags = StepSolveFlags::default();
+                    step_solve(
+                        ops,
+                        k,
+                        brep.as_deref_mut(),
+                        point,
+                        &mut s_try,
+                        uv_domain1,
+                        uv_domain2,
+                        &mut cand_flags,
+                        &mut cand,
+                    )?;
+                    if cand_flags.found_answer {
+                        let p0 = offset_evaluate_point(k, ops, 0, cand.uv_pos(SrfIndex::First))?;
+                        let p1 = offset_evaluate_point(k, ops, 1, cand.uv_pos(SrfIndex::Second))?;
+                        if on_branch(Some((p0, p1)), s_try) {
+                            step = s_try;
+                            step_forw = cand;
+                            flags = cand_flags;
+                            found_forw = true;
+                            forw_pts = Some((p0, p1));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
 
         // :3640 backward step
         step = -step;
