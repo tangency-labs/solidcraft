@@ -192,15 +192,15 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&VISIBILITY_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
         .params(
-        "visible: bool; items?: [sketch id (a number) or name | body name | construction name | joint name | O|X|Y|Z|XY|XZ|YZ] (text is a name first, so a body named 1 is that body; text that names nothing is read as an id); \
-         or joints?: [joint id or name] (their glyphs; they still constrain and move parts); \
+        "visible: bool; items?: [sketch id (a number) or name | body name | construction name | joint name | joint origin name | O|X|Y|Z|XY|XZ|YZ] (text is a name first, so a body named 1 is that body; text that names nothing is read as an id); \
+         or joints?: [joint id or name | joint origin name | {origin: name}] (glyphs only. A joint takes precedence over a joint origin of the same name); \
          or features?: [feature id or name] (the bodies they made; path?: [occurrence ids] for only that placement's); \
          or folder?: bodies|sketches|construction|origin|joints|all (all of it; showing also shows its browser folders and groups, and `all` takes in the occurrence hides too); \
          or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
          contents?: bool (with tree_folders of groups, Bodies folders or Sketches folders only, such as c0/g7, c0/bodies or o:4/sketches: also the groups inside them and every item in them, in one step); \
          or paths?: [[occurrence ids]] (exact placements and descendants), isolate?: bool (with paths or items of bodies, and visible:true: everything else is hidden, other placements as placements); \
          or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). Saved with the design and undone like any other change (the camera is not). \
-         → changed: how many hide or show settings really changed (a body, placement, sketch, construction or origin item, joint, folder or group already as asked is not counted; not given by an isolate); hidden_by_folder?: [{body, folder}] (bodies asked to show that a hidden browser folder or group still hides; show it with tree_folders)",
+         → changed: how many hide or show settings really changed (a body, placement, sketch, construction or origin item, joint, joint origin, folder or group already as asked is not counted; not given by an isolate); hidden_by_folder?: [{body, folder}] (bodies asked to show that a hidden browser folder or group still hides; show it with tree_folders)",
     ),
     CommandSpec::new("browser.opacity", "Opacity", crate::checked!("browser.opacity", opacity))
         .icon("style_translucent")
@@ -242,14 +242,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TOGGLE_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
         .params(
-        "(no parameters) the origin planes (XY, XZ, YZ) and every construction plane: hidden when any of them shows, shown otherwise;          axes, points and sketches keep their state. Saved with the design and undone like browser.visibility",
+        "(no parameters) the origin planes (XY, XZ, YZ) and every construction plane: hidden when any of them shows, shown otherwise; axes, points and sketches keep their state. Saved with the design and undone like browser.visibility",
     ),
     CommandSpec::new("browser.toggle_reference", "Show/Hide Reference Geometry", crate::checked!("browser.toggle_reference", toggle_reference))
         .icon("eye")
         .contract(&TOGGLE_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
         .params(
-        "(no parameters) all reference geometry: the origin (point, axes, planes), every construction plane, axis and point, and every sketch;          hidden when any of it shows, shown otherwise (showing does not show a sketch a feature uses unless it was shown on its own).          Bodies and joints keep their state. Saved with the design and undone like browser.visibility",
+        "(no parameters) all reference geometry: the origin (point, axes, planes), every construction plane, axis and point, and every sketch; hidden when any of it shows, shown otherwise (showing does not show a sketch a feature uses unless it was shown on its own). Bodies and joints keep their state. Saved with the design and undone like browser.visibility",
     ),
     CommandSpec::new("browser.expand_all", "Expand All", crate::checked!("browser.expand_all", expand_all))
         .icon("folder")
@@ -284,7 +284,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "text?: what the names hold, ignoring case (with * for any text or ? for any one character it must match the whole name: *:1 ends in :1; at most 256 characters); \
          kinds?: [component|body|sketch|construction|joint|canvas|feature|group] (default every kind; give text, kinds or both) \
          → {found: [{kind, name, key, path, item?}], total, incomplete}: every placement of a component is its own match, path is the placement it is in, \
-         item is what select.set takes (a joint, canvas or group has none; its key is its id); at most 10000 listed, total counts them all",
+         item is what select.set takes (a joint, canvas or group has none; its key is its id; a named joint origin is of kind joint, with the key joint-origin:<name> and an item); at most 10000 listed, total counts them all",
     ),
 ];
 
@@ -616,6 +616,8 @@ enum Shown {
     Origin(String),
     /// An assembly joint's glyph, by joint id.
     Joint(u64),
+    /// The triad of a named joint origin.
+    JointOrigin(String),
 }
 
 /// One key of `items`: a number is a feature id, as the Browser sends a sketch's eye; text is a
@@ -653,12 +655,40 @@ fn item_keys(p: &Value, cmd: &str) -> Result<Vec<ItemKey>> {
 /// is text that is a number read as a feature's id, so a body named "1" is the body, not the
 /// feature whose id is 1 (#26501). With no match yet the key may name a component origin item
 /// by its key; else the name is compared without regard to case, as it always was: a feature
-/// first, then an origin item.
+/// first, then an origin item. A named joint origin comes last, by its exact name, so a name
+/// that meant something else before joint origins could be hidden still means it (#32824);
+/// `joints: [{origin: name}]` names the origin whatever else shares its name.
 fn shown_item(s: &Session, world: &solidcraft_doc::ModelState, key: &ItemKey) -> Option<Shown> {
     match key {
         ItemKey::Id(id) => s.doc.feature(*id).and_then(feature_item).or_else(|| shown_named(s, world, &id.to_string())),
-        ItemKey::Name(name) => shown_named(s, world, name),
+        ItemKey::Name(name) => shown_named(s, world, name).or_else(|| shown_joint_origin(s, name)),
     }
+}
+
+fn shown_joint_origin(s: &Session, name: &str) -> Option<Shown> {
+    s.doc.assembly.origins.iter().find(|o| o.name == name).map(|o| Shown::JointOrigin(o.name.clone()))
+}
+
+/// Plain text still names a joint first. Use an explicit origin when names coincide.
+fn shown_joint(s: &Session, target: &Value, cmd: &str) -> Result<Shown> {
+    if let Some(name) = crate::schema::browser::ShownJoints::origin(target) {
+        return shown_joint_origin(s, name).ok_or_else(|| bad(cmd, format!("no joint origin `{name}`")));
+    }
+    if let Some(key) = target.as_str() {
+        return super::joints::joint_id_by_text(s, key, cmd)?
+            .map(Shown::Joint)
+            .or_else(|| shown_joint_origin(s, key))
+            .ok_or_else(|| bad(cmd, format!("no joint or joint origin `{key}`")));
+    }
+    if !target.is_number() {
+        return Err(bad(cmd, "give a joint id or name, or a named joint origin as {origin: name}"));
+    }
+    super::joints::joint_id(s, Some(target), cmd).map(Shown::Joint)
+}
+
+fn joint_items(s: &Session) -> impl Iterator<Item = Shown> + '_ {
+    let a = &s.doc.assembly;
+    a.joints.iter().map(|j| Shown::Joint(j.id)).chain(a.origins.iter().map(|o| Shown::JointOrigin(o.name.clone())))
 }
 
 /// The item a name names, by the rule `shown_item` gives for text.
@@ -1099,11 +1129,10 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         set_items_visible(s, &items, visible);
         let changed = Some(before.changed(&s.visibility));
         s.refresh_display();
+        // A group around the shown one can still be hidden.
+        let hidden_by_folder = if visible { still_hidden_by_folder(s, &items) } else { Vec::new() };
         let visibility = VisibilityState::from(&s.visibility);
-        return reply(
-            cmd,
-            BrowserVisibilityResult { visible, changed, isolated: None, hidden_by_folder: Vec::new(), visibility, param_warnings: Vec::new() },
-        );
+        return reply(cmd, BrowserVisibilityResult { visible, changed, isolated: None, hidden_by_folder, visibility, param_warnings: Vec::new() });
     }
     if let Some(value) = p.get("paths") {
         if ["items", "folder", "features", "joints"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
@@ -1202,23 +1231,23 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
                 .get("joints")
                 .and_then(Value::as_array)
                 .filter(|a| !a.is_empty() && a.len() <= 10_000)
-                .ok_or_else(|| bad(cmd, "`joints` must list 1..10000 joint ids or names"))?;
-            list.iter().map(|j| super::joints::joint_id(s, Some(j), cmd).map(Shown::Joint)).collect::<Result<_>>()?
+                .ok_or_else(|| bad(cmd, "`joints` must list 1..10000 joints or joint origins"))?;
+            list.iter().map(|j| shown_joint(s, j, cmd)).collect::<Result<_>>()?
         }
         (Some(_), Some(_)) => return Err(bad(cmd, "give `items` or `folder`, not both")),
         (Some("bodies"), None) => s.world_state()?.bodies.iter().map(|b| Shown::Body(b.name.clone())).collect(),
         (Some("sketches"), None) => s.model.state().sketches.iter().map(|x| Shown::Sketch(x.feature)).collect(),
         (Some("construction"), None) => s.doc.features.iter().filter(|f| f.kind.is_construction()).map(|f| Shown::Origin(f.name.clone())).collect(),
         (Some("origin"), None) => crate::origins::ITEMS.iter().map(|o| Shown::Origin(o.to_string())).collect(),
-        (Some("joints"), None) => s.doc.assembly.joints.iter().map(|j| Shown::Joint(j.id)).collect(),
+        (Some("joints"), None) => joint_items(s).collect(),
         // Everything at once, for a single "show all" step: every body, sketch, construction
-        // item, origin item and joint.
+        // item, origin item, joint and joint origin.
         (Some("all"), None) => {
             let mut all: Vec<Shown> = s.world_state()?.bodies.iter().map(|b| Shown::Body(b.name.clone())).collect();
             all.extend(s.model.state().sketches.iter().map(|x| Shown::Sketch(x.feature)));
             all.extend(s.doc.features.iter().filter(|f| f.kind.is_construction()).map(|f| Shown::Origin(f.name.clone())));
             all.extend(crate::origins::ITEMS.iter().map(|o| Shown::Origin(o.to_string())));
-            all.extend(s.doc.assembly.joints.iter().map(|j| Shown::Joint(j.id)));
+            all.extend(joint_items(s));
             all
         }
         (Some(f), None) => return Err(bad(cmd, format!("unknown folder `{f}` (bodies, sketches, construction, origin, joints, all)"))),
@@ -1230,7 +1259,7 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             // Every item is found before anything changes.
             let world = s.world_state()?;
             keys.iter()
-                .map(|k| shown_item(s, &world, k).ok_or_else(|| bad(cmd, format!("no sketch, body, construction item or joint `{k}`"))))
+                .map(|k| shown_item(s, &world, k).ok_or_else(|| bad(cmd, format!("no sketch, body, construction item, joint or joint origin `{k}`"))))
                 .collect::<Result<_>>()?
         }
         (None, None) => return Err(bad(cmd, "`items` or `folder` is required")),
@@ -1260,14 +1289,7 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
     set_items_visible(s, &items, visible);
     let changed = Some(before.changed(&s.visibility));
     s.refresh_display();
-    // A folder keeps its own state, so a body shown in a hidden one is still not drawn (#31170).
-    let hidden_by_folder = items
-        .iter()
-        .filter_map(|item| match item {
-            Shown::Body(body) if visible => Some(HiddenByFolder { folder: s.body_hiding_folder(body)?, body: body.clone() }),
-            _ => None,
-        })
-        .collect();
+    let hidden_by_folder = if visible { still_hidden_by_folder(s, &items) } else { Vec::new() };
     let visibility = VisibilityState::from(&s.visibility);
     reply(cmd, BrowserVisibilityResult { visible, changed, isolated: None, hidden_by_folder, visibility, param_warnings: Vec::new() })
 }
@@ -1282,6 +1304,7 @@ struct OwnStates {
     hidden_sketches: Vec<u64>,
     shown_sketches: Vec<u64>,
     joints: Vec<u64>,
+    joint_origins: Vec<String>,
     folders: Vec<String>,
     component_origins: Vec<Vec<u64>>,
     origin_hidden: Option<bool>,
@@ -1296,6 +1319,7 @@ impl OwnStates {
             hidden_sketches: v.hidden_sketches.clone(),
             shown_sketches: v.shown_sketches.clone(),
             joints: v.hidden_joints.clone(),
+            joint_origins: v.hidden_joint_origins.clone(),
             folders: v.hidden_folders.clone(),
             component_origins: v.shown_component_origins.clone(),
             origin_hidden: v.origin_hidden,
@@ -1319,9 +1343,26 @@ impl OwnStates {
             + moved(&self.origin, &v.hidden_origin).len()
             + sketches
             + moved(&self.joints, &v.hidden_joints).len()
+            + moved(&self.joint_origins, &v.hidden_joint_origins).len()
             + moved(&self.folders, &v.hidden_folders).len()
             + moved(&self.component_origins, &v.shown_component_origins).len()
             + usize::from(self.origin_hidden != v.origin_hidden)
+    }
+}
+
+/// Update a whole folder in one pass, keeping unrelated hides, order and no-ops.
+fn set_names_visible<'a>(hidden: &mut Vec<String>, names: impl Iterator<Item = &'a str>, visible: bool) {
+    let mut names = names.peekable();
+    if names.peek().is_none() {
+        return;
+    }
+    if visible {
+        let targets: HashSet<_> = names.collect();
+        hidden.retain(|name| !targets.contains(name.as_str()));
+    } else {
+        let mut seen: HashSet<&str> = hidden.iter().map(String::as_str).collect();
+        let to_add: Vec<_> = names.filter(|name| seen.insert(*name)).map(str::to_owned).collect();
+        hidden.extend(to_add);
     }
 }
 
@@ -1332,30 +1373,10 @@ fn set_items_visible(s: &mut Session, items: &[Shown], visible: bool) {
     let used: Vec<u64> =
         items.iter().filter_map(|it| if let Shown::Sketch(id) = it { crate::view::sketch_consumed(s, *id).then_some(*id) } else { None }).collect();
     let v = &mut s.visibility;
-    // Update `hidden_bodies` in one pass so bulk Bodies-folder toggles stay O(N + M) instead of
-    // rescanning `hidden_bodies` per body, while preserving unrelated hides, order and no-ops.
-    if items.iter().any(|it| matches!(it, Shown::Body(_))) {
-        if visible {
-            let targets: HashSet<&str> = items
-                .iter()
-                .filter_map(|it| match it {
-                    Shown::Body(n) => Some(n.as_str()),
-                    _ => None,
-                })
-                .collect();
-            v.hidden_bodies.retain(|x| !targets.contains(x.as_str()));
-        } else {
-            let mut seen: HashSet<&str> = v.hidden_bodies.iter().map(String::as_str).collect();
-            let to_add: Vec<String> = items
-                .iter()
-                .filter_map(|it| match it {
-                    Shown::Body(n) if seen.insert(n.as_str()) => Some(n.clone()),
-                    _ => None,
-                })
-                .collect();
-            v.hidden_bodies.extend(to_add);
-        }
-    }
+    let bodies = items.iter().filter_map(|it| if let Shown::Body(n) = it { Some(n.as_str()) } else { None });
+    set_names_visible(&mut v.hidden_bodies, bodies, visible);
+    let origins = items.iter().filter_map(|it| if let Shown::JointOrigin(n) = it { Some(n.as_str()) } else { None });
+    set_names_visible(&mut v.hidden_joint_origins, origins, visible);
     for it in items {
         // Each item ends in the state asked for, and asking for the state it already has leaves
         // the lists exactly as they were: no reordering, so a redundant hide shows up as no
@@ -1374,7 +1395,7 @@ fn set_items_visible(s: &mut Session, items: &[Shown], visible: bool) {
                     }
                 }
             }
-            Shown::Body(_) => {}
+            Shown::Body(_) | Shown::JointOrigin(_) => {}
             Shown::Origin(n) => {
                 if visible {
                     v.hidden_origin.retain(|x| x != n);
@@ -1391,6 +1412,18 @@ fn set_items_visible(s: &mut Session, items: &[Shown], visible: bool) {
             }
         }
     }
+}
+
+/// The bodies among `items`, just shown, that a hidden folder or group still keeps out of the view.
+/// A folder keeps its own state, so a body shown in a hidden one is still not drawn (#31170).
+fn still_hidden_by_folder(s: &Session, items: &[Shown]) -> Vec<HiddenByFolder> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            Shown::Body(body) => Some(HiddenByFolder { folder: s.body_hiding_folder(body)?, body: body.clone() }),
+            _ => None,
+        })
+        .collect()
 }
 
 /// `contents` (#26012): the group keys given, each followed by the keys of the groups inside it, and
@@ -6547,6 +6580,27 @@ mod tests {
         run(&mut s, "browser.visibility", json!({"tree_folders": [key], "visible": false}));
         let r = hide_then_show(&mut s, json!({"items": ["A"]}));
         assert_eq!(r["hidden_by_folder"], json!([{"body": "A", "folder": key}]), "{r}");
+    }
+
+    /// #31170: showing a group with its contents says which group around it still hides them.
+    #[test]
+    fn showing_a_groups_contents_names_the_hidden_group_around_it() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Box1", "body_name": "A"}));
+        let outer = run(&mut s, "browser.group", json!({"component": 0, "folder": "bodies", "items": [], "name": "Outer"}))["group"].clone();
+        let inner = run(&mut s, "browser.group", json!({"component": 0, "parent": outer, "items": ["A"], "name": "Inner"}))["group"].clone();
+        let (outer, inner) = (format!("c0/g{outer}"), format!("c0/g{inner}"));
+        let contents = |s: &mut Session, key: &str, visible: bool| {
+            run(s, "browser.visibility", json!({"tree_folders": [key], "contents": true, "visible": visible}))
+        };
+
+        let r = contents(&mut s, &outer, false);
+        assert!(r.get("hidden_by_folder").is_none(), "hiding says nothing of folders: {r}");
+        let r = contents(&mut s, &inner, true);
+        assert_eq!(r["hidden_by_folder"], json!([{"body": "A", "folder": outer}]), "{r}");
+        assert!(!s.body_visible("A") && s.folder_hidden(&outer));
+        let r = contents(&mut s, &outer, true);
+        assert!(r.get("hidden_by_folder").is_none() && s.body_visible("A"), "{r}");
     }
 
     /// #31170: a copy of a part has a Bodies folder of its own: only the copy whose folder is
