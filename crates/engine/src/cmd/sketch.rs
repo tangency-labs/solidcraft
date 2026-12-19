@@ -2181,6 +2181,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             visibility: entry.visibility.clone(),
             part: None,
             section,
+            active_switch: None,
             evaluated: None,
         });
         s.trim_undo_history();
