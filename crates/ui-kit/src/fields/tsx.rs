@@ -139,6 +139,9 @@ fn number(s: &str) -> usize {
 pub(super) fn highlight(source: &str, font: &FontId, wrap: f32, t: &Tokens) -> LayoutJob {
     let ink = |color| legible(color, t.input_fill(), t.text);
     let (plain, comment, operator) = (ink(t.text), ink(t.text_dim), ink(t.form_ink));
+    // The frameless editor sits directly on the panel. Use its theme's cyan
+    // ink for names, including member access and expressions nested in JSX.
+    let identifier = legible(t.sheet_ink, t.panel, t.text);
     let (key, tag, attribute) = (ink(t.accent), ink(t.sketch_ink), ink(t.surface_ink));
     let (literal, numeric, ty) = (ink(t.agent_ok), ink(t.warning), ink(t.form_tab_ink));
     let mut job = LayoutJob::default();
@@ -203,7 +206,7 @@ pub(super) fn highlight(source: &str, font: &FontId, wrap: f32, t: &Tokens) -> L
             let color = if mode == Mode::Tag {
                 if std::mem::take(&mut tag_name) { tag } else { attribute }
             } else if source[..source.len() - rest.len()].ends_with('.') {
-                plain
+                identifier
             } else if keyword(word) {
                 key
             } else if c.is_uppercase()
@@ -214,7 +217,7 @@ pub(super) fn highlight(source: &str, font: &FontId, wrap: f32, t: &Tokens) -> L
             {
                 ty
             } else {
-                plain
+                identifier
             };
             (end, color)
         } else if c.is_ascii_digit() || c == '.' && tail.as_bytes().first().is_some_and(u8::is_ascii_digit) {
@@ -296,10 +299,45 @@ export default <Plate name='π' d={{ value: 4.2e-3 }}><hole id="ø"/></Plate>"#;
         for word in ["abstract", "namespace", "module", "override", "using", "debugger", "get", "set", "assert", "asserts", "is", "unique"] {
             assert_eq!(layout(word, &t).sections[0].format.color, legible(t.accent, t.input_fill(), t.text), "{word}");
             let member = format!("part.{word}");
-            assert_eq!(layout(&member, &t).sections.last().unwrap().format.color, legible(t.text, t.input_fill(), t.text));
+            assert_eq!(layout(&member, &t).sections.last().unwrap().format.color, legible(t.sheet_ink, t.panel, t.text));
         }
         for word in ["object", "symbol", "bigint", "unknown", "boolean", "Frame"] {
             assert_eq!(layout(word, &t).sections[0].format.color, legible(t.form_tab_ink, t.input_fill(), t.text));
+        }
+    }
+
+    #[test]
+    fn parameter_names_keep_their_ink_from_declaration_to_jsx() {
+        let source = r#"export const params = defineParams({ thickness: {}, pitch: {}, cols: {} });
+const result = model(params, ({ thickness, pitch, cols }) => (
+    <pattern height={thickness} count={cols} dx={pitch} step2={[0,pitch,0]} />
+));"#;
+        for t in [Tokens::dark(), Tokens::light()] {
+            let color = legible(t.sheet_ink, t.panel, t.text);
+            assert!(contrast_ratio(color, t.panel) >= 4.5);
+            let job = layout(source, &t);
+            let mut names = 0;
+            for part in &job.sections {
+                let word = &source[part.byte_range.start.0..part.byte_range.end.0];
+                match word {
+                    "params" | "thickness" | "pitch" | "cols" => {
+                        names += 1;
+                        assert_eq!(part.format.color, color, "{word}");
+                    }
+                    "{" | "}" | "[" | "]" | "," | "=" | "const" | "count" | "0" | "pattern" => {
+                        assert_ne!(part.format.color, color, "{word}");
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(names, 12);
+            let mut custom = t;
+            custom.sheet_ink = t.render_ink;
+            let updated = layout("pitch", &custom);
+            assert_ne!(updated.sections[0].format.color, color);
+            custom.sheet_ink = t.panel;
+            let low_contrast = layout("pitch", &custom);
+            assert!(contrast_ratio(low_contrast.sections[0].format.color, t.panel) >= 4.5);
         }
     }
 
@@ -318,7 +356,7 @@ export default <Plate name='π' d={{ value: 4.2e-3 }}><hole id="ø"/></Plate>"#;
             let ink = |c| legible(c, t.input_fill(), t.text);
             for (word, c) in [
                 ("const", t.accent),
-                ("pitch", t.text),
+                ("pitch", t.sheet_ink),
                 ("number", t.form_tab_ink),
                 ("// α", t.text_dim),
                 ("id", t.surface_ink),
