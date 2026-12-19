@@ -4867,8 +4867,13 @@ fn same_surface(data: &str, us: (f64, f64), vs: (f64, f64)) -> BSurface {
     let grid: Vec<(f64, f64)> = (0..=n)
         .flat_map(|i| (0..=n).map(move |j| (us.0 + (us.1 - us.0) * i as f64 / n as f64, vs.0 + (vs.1 - vs.0) * j as f64 / n as f64)))
         .collect();
-    let ext = swept::Extent { points: grid.iter().map(|&(u, v)| v3(s.point(u, v).unwrap())).collect(), seam: Vec::new(), walks: Vec::new() };
-    let (record, reversed) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE).unwrap();
+    let ext = swept::Extent {
+        points: grid.iter().map(|&(u, v)| v3(s.point(u, v).unwrap())).collect(),
+        seam: Vec::new(),
+        walks: Vec::new(),
+        curves: Vec::new(),
+    };
+    let (record, reversed) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
     let _ = solidcore_ops::label::surface_natural(&record);
     let eval = SurfaceEval::new(&record).unwrap();
     for &(u, v) in &grid {
@@ -4950,7 +4955,8 @@ fn swept_and_offset_surfaces_are_the_files_own() {
         same_surface(&two, (0.1, 2.0), (0.1, 1.2));
     }
     // Refused: offsets that collapse or of other kinds, an extrusion in its profile's plane.
-    let ext = swept::Extent { points: vec![Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 1.0)], seam: Vec::new(), walks: Vec::new() };
+    let ext =
+        swept::Extent { points: vec![Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 1.0)], seam: Vec::new(), walks: Vec::new(), curves: Vec::new() };
     for (data, why) in [
         ("#11=CYLINDRICAL_SURFACE('',#4,5.);#10=OFFSET_SURFACE('',#11,-5.,.F.);", "collapses"),
         ("#11=TOROIDAL_SURFACE('',#4,10.,2.);#10=OFFSET_SURFACE('',#11,9.,.F.);", "meets its axis"),
@@ -4961,9 +4967,176 @@ fn swept_and_offset_surfaces_are_the_files_own() {
             "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);{data}\n"
         ));
         let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
-        let e = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE).unwrap_err();
+        let e = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap_err();
         assert!(e.contains(why), "{data}: {e}");
     }
+}
+
+/// #33823: a cone whose semi-angle is a rounding error from zero is read as the cylinder it is
+/// within the file's tolerance — the same frame and radius, with STEP's normal — while a cone
+/// whose taper over the face exceeds the tolerance is kept as the cone it is written as.
+#[test]
+fn a_cone_rounding_error_from_a_cylinder_reads_as_the_cylinder_it_is() {
+    // 3.49e-14 rad (the issue's face): over the 5 mm of height the radial taper is 1.7e-13 mm.
+    let round = same_surface("#10=CONICAL_SURFACE('',#4,5.,3.49e-14);", (0.0, TAU), (0.0, 5.0));
+    assert!(matches!(round, BSurface::Cylinder { radius: 5.0, .. }), "{round:?}");
+    // A negative semi-angle tapers the same way; the cylinder is the same one.
+    let neg = same_surface("#10=CONICAL_SURFACE('',#4,5.,-3.49e-14);", (0.0, TAU), (0.0, 5.0));
+    assert!(matches!(neg, BSurface::Cylinder { radius: 5.0, .. }), "{neg:?}");
+    // A taper of 0.3 rad over 1 mm is 0.31 mm — far over any tolerance: kept as the cone.
+    let kept = same_surface("#10=CONICAL_SURFACE('',#4,5.,0.3);", (0.0, TAU), (0.0, 1.0));
+    assert!(matches!(kept, BSurface::Cone { .. }), "{kept:?}");
+    // The tolerance boundary itself: a taper of half the file's tolerance over the face's
+    // 10 mm reads as the cylinder, twice it is kept as the cone.
+    let ext =
+        swept::Extent { points: vec![Vec3::new(5.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 10.0)], seam: Vec::new(), walks: Vec::new(), curves: Vec::new() };
+    for (angle, want_cylinder) in [(0.5e-4, true), (2e-4, false)] {
+        let data = format!("#10=CONICAL_SURFACE('',#4,5.,{angle:?});");
+        let exch = parse(&format!(
+            "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);{data}\n"
+        ));
+        let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
+        let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
+        let is_cylinder = matches!(record, BSurface::Cylinder { radius: 5.0, .. });
+        assert_eq!(is_cylinder, want_cylinder, "{data}: {record:?}");
+    }
+}
+
+/// #33823 review: an OFFSET_SURFACE of a cone is its cylinder only once the offset has composed.
+/// The offset shifts a cone's reference radius by d / cos a — a shift the basis cone's taper over
+/// the face cannot see — so the composed geometry, not the basis, is what the cylinder test reads.
+#[test]
+fn an_offset_cone_is_its_cylinder_only_once_composed() {
+    // tan of the semi-angle, over boundary heights ±0.01: at 0.01 the basis taper is 0.0001,
+    // within the file's 0.001 tolerance, but offset by 100 the reference radius shifts by
+    // 100 (sec a − 1) ≈ 0.005 more — the cylinder is the composed one, radius 1 + 100/cos a.
+    // At 0.15 the composed cone's own taper over the heights is 0.0015, over the tolerance:
+    // kept as the composed cone, at its composed reference radius.
+    for (tan, want_cylinder) in [(0.01_f64, true), (0.15, false)] {
+        let angle = det::atan(tan);
+        let r_top = 1.0 + 0.01 * tan;
+        let ext = swept::Extent {
+            points: vec![Vec3::new(r_top, 0.0, 0.01), Vec3::new(2.0 - r_top, 0.0, -0.01)],
+            seam: Vec::new(),
+            walks: Vec::new(),
+            curves: Vec::new(),
+        };
+        let data = format!("#11=CONICAL_SURFACE('',#4,1.,{angle:?});#10=OFFSET_SURFACE('',#11,100.,.F.);");
+        let exch = parse(&format!(
+            "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);{data}\n"
+        ));
+        let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
+        let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
+        let composed = 1.0 + 100.0 / det::cos(angle);
+        if want_cylinder {
+            assert!(matches!(record, BSurface::Cylinder { radius, .. } if (radius - composed).abs() < 1e-12), "{data}: {record:?}");
+        } else {
+            assert!(
+                matches!(record, BSurface::Cone { radius_at_origin, half_angle, .. }
+                    if (radius_at_origin - composed).abs() < 1e-12 && (half_angle - angle).abs() < 1e-15),
+                "{data}: {record:?}"
+            );
+        }
+    }
+}
+
+/// #33823 review: the cone guards' deviation test reads each boundary curve's support, not only
+/// its nine samples. An oblique boundary circle rises 0.3/√2 above the origin — a deviation of
+/// 0.00212 over the taper, past the file's 0.001 — while the samples at heights ±0.01 alone read
+/// the cylinder: the cone is kept. The line through the same samples is exact at its ends, so
+/// it still reads as the cylinder.
+#[test]
+fn a_cone_is_kept_when_its_boundary_curve_rises_past_its_samples() {
+    let angle = det::atan(0.01);
+    let data = format!("#10=CONICAL_SURFACE('',#4,5.,{angle:?});");
+    let exch = parse(&format!(
+        "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);{data}\n"
+    ));
+    let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
+    let points = vec![Vec3::new(5.0, 0.0, 0.01), Vec3::new(5.0, 0.0, -0.01)];
+    // The circle at 45° to the axis: its height rises 0.3·(1/√2) ≈ 0.212 over the origin, so
+    // its support's deviation is 0.00212, over the tolerance.
+    let half = det::sqrt(0.5);
+    let oblique = BCurve::Circle { frame: Frame { origin: [0.0, 0.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, half, half] }, radius: 0.3 };
+    let ext = swept::Extent { points: points.clone(), seam: Vec::new(), walks: Vec::new(), curves: vec![(oblique, [0.0, 1.0])] };
+    let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
+    assert!(matches!(record, BSurface::Cone { .. }), "{data}: {record:?}");
+    // The line through the same two samples: exact at its ends, and the cone reads as the cylinder.
+    let line = BCurve::Line { start: [5.0, 0.0, 0.01], end: [5.0, 0.0, -0.01] };
+    let ext = swept::Extent { points, seam: Vec::new(), walks: Vec::new(), curves: vec![(line, [0.0, 1.0])] };
+    let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
+    assert!(matches!(record, BSurface::Cylinder { radius, .. } if radius == 5.0), "{data}: {record:?}");
+}
+
+/// #33823 review: a face of one loop is read as the cylinder only when its bound winds nothing
+/// round the axis. A loop winding once round bounds a cap running to the apex, where the
+/// deviation is the radius however small the angle: the cap's bare circle keeps the cone it is,
+/// every sample of it lying within tolerance, and so does the same circle with its seam out to
+/// the apex and back. A loop that winds nothing — the split shaft's half wall, two half circles
+/// and the two rulings between them — lies clear of the apex, within the boundary heights, and
+/// reads as the cylinder.
+#[test]
+fn a_one_loop_cone_face_reads_as_a_cylinder_only_when_its_bound_clears_the_apex() {
+    let data = "#10=CONICAL_SURFACE('',#4,5.,3.49e-14);";
+    let exch = parse(&format!(
+        "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);{data}\n"
+    ));
+    let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
+    let at = |a: f64, z: f64| Vec3::new(5.0 * det::cos(a), 5.0 * det::sin(a), z);
+    let quarter = std::f64::consts::PI / 4.0;
+    // The half wall's bound, walked as the reader walks a loop: the lower half circle from angle
+    // 0 to π, the ruling up at angle π, the upper half circle back from π to 0, and the ruling
+    // down at angle 0 — winding nothing round the axis, its heights within 0 to 10 mm.
+    let mut half_wall = Vec::new();
+    for k in 0..=4 {
+        half_wall.push(at(quarter * f64::from(k), 0.0));
+    }
+    for k in 1..=4 {
+        half_wall.push(Vec3::new(-5.0, 0.0, 2.5 * f64::from(k)));
+    }
+    for k in (0..=4).rev() {
+        half_wall.push(at(quarter * f64::from(k), 10.0));
+    }
+    for k in (1..=4).rev() {
+        half_wall.push(Vec3::new(5.0, 0.0, 10.0 - 2.5 * f64::from(k)));
+    }
+    half_wall.push(at(0.0, 0.0));
+    let ext = swept::Extent { points: half_wall.clone(), seam: Vec::new(), walks: vec![half_wall], curves: Vec::new() };
+    let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
+    assert!(matches!(record, BSurface::Cylinder { radius: 5.0, .. }), "{data}: {record:?}");
+    // The same face read as a record: the cylinder reading is a file reader's, and a record
+    // keeps the cone it is stored as (#33823's CADIR round trip).
+    let (kept, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, false).unwrap();
+    assert!(matches!(kept, BSurface::Cone { .. }), "{data}: {kept:?}");
+    // The cap's bare circle: every sample at height 0, the deviation nil — yet the loop winds
+    // once round the axis, so the face is the cap running to the apex and stays the cone.
+    let mut bare = Vec::new();
+    for k in 0..8 {
+        bare.push(at(quarter * f64::from(k), 0.0));
+    }
+    bare.push(at(0.0, 0.0));
+    let ext = swept::Extent { points: bare.clone(), seam: Vec::new(), walks: vec![bare], curves: Vec::new() };
+    let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
+    assert!(matches!(record, BSurface::Cone { .. }), "{data}: {record:?}");
+    // The same circle with its seam out to the apex and back (as #5193's turned pin writes it):
+    // the seam reaches the apex, where the deviation is the radius, and the loop winds once.
+    let apex = -5.0 / 3.49e-14;
+    let mut seamed = Vec::new();
+    for k in 0..8 {
+        seamed.push(at(quarter * f64::from(k), 0.0));
+    }
+    for k in 1..=8 {
+        let t = f64::from(k) / 8.0;
+        seamed.push(Vec3::new(5.0 * (1.0 - t), 0.0, apex * t));
+    }
+    for k in (1..=8).rev() {
+        let t = f64::from(k) / 8.0;
+        seamed.push(Vec3::new(5.0 * (1.0 - t), 0.0, apex * t));
+    }
+    seamed.push(at(0.0, 0.0));
+    let ext = swept::Extent { points: seamed.clone(), seam: Vec::new(), walks: vec![seamed], curves: Vec::new() };
+    let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
+    assert!(matches!(record, BSurface::Cone { .. }), "{data}: {record:?}");
 }
 
 /// An OFFSET_SURFACE of a B-spline (a lofted sheet thickened in MitCad, written by OpenCascade:
@@ -5006,8 +5179,13 @@ fn offset_of_a_spline_is_its_certified_offset() {
             let grid: Vec<(f64, f64)> = (0..=n)
                 .flat_map(|i| (0..=n).map(move |j| (us.0 + (us.1 - us.0) * i as f64 / n as f64, vs.0 + (vs.1 - vs.0) * j as f64 / n as f64)))
                 .collect();
-            let ext = swept::Extent { points: grid.iter().map(|&(u, v)| v3(s.point(u, v).unwrap())).collect(), seam: Vec::new(), walks: Vec::new() };
-            let (record, reversed) = swept::map_surface(&s, &ext, TOL).unwrap_or_else(|e| panic!("offset {d}: {e}"));
+            let ext = swept::Extent {
+                points: grid.iter().map(|&(u, v)| v3(s.point(u, v).unwrap())).collect(),
+                seam: Vec::new(),
+                walks: Vec::new(),
+                curves: Vec::new(),
+            };
+            let (record, reversed) = swept::map_surface(&s, &ext, TOL, true).unwrap_or_else(|e| panic!("offset {d}: {e}"));
             assert!(matches!(record, BSurface::Spline { .. } | BSurface::RationalSpline { .. }), "offset {d}: {record:?}");
             let eval = SurfaceEval::new(&record).unwrap();
             for &(u, v) in &grid {
@@ -8927,10 +9105,10 @@ fn rational_bspline_revolution_halves_recognise_cylinder_torus_and_barrel() {
     let mut r = crate::read::Reader::new(&ex, crate::read::Units::default());
     let s0 = r.surface(off0).unwrap();
     let s1 = r.surface(off1).unwrap();
-    let ext = swept::Extent { points: Vec::new(), seam: Vec::new(), walks: Vec::new() };
-    let (m0, _) = swept::map_surface(&s0, &ext, 1e-3).unwrap();
+    let ext = swept::Extent { points: Vec::new(), seam: Vec::new(), walks: Vec::new(), curves: Vec::new() };
+    let (m0, _) = swept::map_surface(&s0, &ext, 1e-3, true).unwrap();
     assert!(matches!(m0, BSurface::PlacedRevolution { .. }), "{m0:?}");
-    let (m1, _) = swept::map_surface(&s1, &ext, 1e-3).unwrap();
+    let (m1, _) = swept::map_surface(&s1, &ext, 1e-3, true).unwrap();
     assert!(matches!(m1, BSurface::Spline { .. } | BSurface::RationalSpline { .. }), "{m1:?}");
 }
 
@@ -9818,7 +9996,7 @@ fn issue_33643_rectangular_trimmed_surface_honours_senses() {
         let expected_z = if flipped { -1.0 } else { 1.0 };
         assert!((n.z - expected_z).abs() < 1e-9, "plane ({us},{vs}): normal {n:?}");
         let ext = swept::Extent { points: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 0.0)], ..Default::default() };
-        let (_, rev) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE).unwrap();
+        let (_, rev) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
         assert_eq!(rev, flipped, "plane ({us},{vs}): reversed");
 
         // Trimmed cylinder (basis normal outward +r) and an OFFSET_SURFACE(+1) over it.

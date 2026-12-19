@@ -1322,9 +1322,18 @@ fn alone_on_sheet(
     let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, dimension.kind.flat_body().is_none(), INSPECT)
         .map_err(|why| Some(why.to_string()))?;
     let centre = on.centre;
-    // An ordinate set keeps clear of what its view draws, as on the sheet: read only for one.
-    let drawn =
-        if matches!(dimension.kind, DimensionKind::Ordinate { .. }) { crate::drawing_scene::view_shape_now(s, d, dimension.view) } else { None };
+    // An ordinate set keeps clear of what its view draws, and a linear dimension to a hole centre
+    // starts its extension line past any centre mark or centreline on the view: read only when needed.
+    let needs_centre = matches!(dimension.kind, DimensionKind::Linear { .. })
+        && (d.view(dimension.view).is_some_and(|v| v.centre_marks.is_some())
+            || d.centre_marks.iter().any(|m| m.view == dimension.view)
+            || d.centre_lines.iter().any(|l| l.view == dimension.view)
+            || d.centre_circles.iter().any(|c| c.view == dimension.view));
+    let drawn = if matches!(dimension.kind, DimensionKind::Ordinate { .. }) || needs_centre {
+        crate::drawing_scene::view_shape_now(s, d, dimension.view)
+    } else {
+        None
+    };
     let shape = crate::drawing_scene::ShapeNow::shape(drawn.as_ref());
     // Asks for a font to fall back to and doesn't wait: add and its dry run run on the window thread.
     let fonts = PaperFonts::new(&d.font, &d.language, false);

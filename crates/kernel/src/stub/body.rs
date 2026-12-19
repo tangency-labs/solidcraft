@@ -39,6 +39,7 @@ pub use solidcraft_kernel_api::op_values::{DEFAULT_SETBACK_FACTOR, MAX_HELIX_TUR
 pub use solidcraft_kernel_api::op_values::{MAX_CHAIN_CURVES, MAX_EDGE_PICKS, MAX_ISO_COUNT, MAX_TANGENT_STRENGTH, MIN_TANGENT_STRENGTH};
 pub use solidcraft_kernel_api::{DisplayGuide, DisplayGuidePoint, GuidedMesh, Mesh, MeshTolerance};
 
+use super::form_services::form_clearance::{Clearance, FormCage, Raises, Want};
 use super::{NO_KERNEL, unanswered};
 use crate::{KernelError, Result};
 use solidcraft_kernel_api::continuity::{ContinuityReport, ContinuityTolerances, EdgePick};
@@ -919,6 +920,38 @@ impl Body {
         refused("closest to a point")
     }
 
+    /// The points of faces `faces` nearest each of `points`.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn closest_to_points(&self, _faces: &[usize], _points: &[[f64; 3]]) -> Result<Vec<Option<MembersClosest>>> {
+        refused("closest to points")
+    }
+
+    /// Whether the evaluated Form over `faces` of `cage` keeps an offset from this body.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn form_clearance(&self, _cage: &FormCage, _faces: &[usize], _want: Want, _looks: &mut usize) -> Result<Clearance> {
+        refused("Form clearance")
+    }
+
+    /// The smallest raises that bring the evaluated Form to an offset from this body.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn form_raises(
+        &self,
+        _cage: &FormCage,
+        _faces: &[usize],
+        _want: Want,
+        _raises: &[Vec<(usize, Vec3)>],
+        _cap: f64,
+        _looks: &mut usize,
+    ) -> Result<Raises> {
+        refused("Form raises")
+    }
+
     /// The points of faces `faces` and edges `edges` nearest edge `edge` of `other`.
     ///
     /// # Errors
@@ -1269,6 +1302,14 @@ impl Body {
     #[must_use]
     pub fn raycast_face(&self, _origin: Vec3, _dir: Vec3) -> Option<(f64, usize)> {
         unanswered("Body::raycast_face", None)
+    }
+
+    /// A point inside face `face`.
+    ///
+    /// # Errors
+    /// Always: the stub build numbers no faces.
+    pub fn point_inside_face(&self, _face: usize) -> Result<Vec3> {
+        refused("Body::point_inside_face")
     }
 
     /// The polylines of face `face`'s edges: none in the stub build.
