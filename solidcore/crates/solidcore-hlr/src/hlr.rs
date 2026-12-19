@@ -4029,8 +4029,10 @@ fn crossings_past_of(
     let pair = |c: &Crossing| (c.0.min(c.3), c.0.max(c.3));
     let group_of = |c: &Crossing| {
         let (a, b) = pair(c);
-        (a.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ b.wrapping_mul(0xC2B2_AE3D_27D4_EB4F))
-            % PAIR_GROUPS
+        // In u64, so the mix is the same where usize is 32 bits wide (wasm).
+        let mix = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (b as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        (mix % PAIR_GROUPS as u64) as usize
     };
     let parted = ctx.map(&rows_found, 1, |row| {
         let mut parts: Vec<Vec<Crossing>> = vec![Vec::new(); PAIR_GROUPS];
