@@ -76,21 +76,19 @@ pub(crate) struct Held {
     /// on a copy reads it with the copy and installs the result only while it is the same
     /// ([`Body::copy_counted`], [`Body::take_from_unchanged`]).
     edits: u64,
-    /// Where an edit of the B-rep was rolled back ([`BodyGuard::put_back_as`]): the write stamps
-    /// of the B-rep put back, and the content the B-rep had when that edit took it, which it is
-    /// again while those stamps stand ([`Held::content`]).
-    put_back: Option<Box<(solidcore::topology::WriteStamps, BodyStamp)>>,
+    /// The edit that last changed this body, independent of the value it holds.
+    revision: u64,
 }
 
+/// A selection's version of one body. Moving a B-rep back into a body moves its
+/// write stamps with it, but cannot undo the intervening edits of that body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Content(u64);
+
 impl Held {
-    /// What the B-rep is now ([`Body::content`]): its write stamps, or the content they stand
-    /// for where a rolled-back edit left them ([`Held::put_back`]).
-    fn content(&self) -> BodyStamp {
-        let now = self.brep.write_stamps();
-        match self.put_back.as_deref() {
-            Some((stamps, was)) if *stamps == now => was.clone(),
-            _ => BodyStamp(now),
-        }
+    fn open_edit(&mut self) {
+        self.edits = self.edits.wrapping_add(1);
+        self.revision = self.edits;
     }
 
     /// `access` to the B-rep and the slot of its kept ray structure, counted as a change
@@ -104,12 +102,13 @@ impl Held {
         &mut self,
         access: impl FnOnce(&mut Brep, &mut Option<RayCache>) -> T,
     ) -> T {
-        let edits = self.edits;
-        self.edits = edits.wrapping_add(1);
+        let (edits, revision) = (self.edits, self.revision);
+        self.open_edit();
         let before = self.brep.write_stamps();
         let done = access(&mut self.brep, &mut self.rays);
         if self.brep.write_stamps() == before {
             self.edits = edits;
+            self.revision = revision;
         }
         done
     }
@@ -413,7 +412,7 @@ impl std::ops::DerefMut for BodyGuard<'_> {
         self.0.outward = None;
         self.0.primitive = None;
         self.0.rays = None;
-        self.0.edits = self.0.edits.wrapping_add(1);
+        self.0.open_edit();
         &mut self.0.brep
     }
 }
@@ -479,29 +478,31 @@ impl BodyGuard<'_> {
         self.0.edits
     }
 
-    /// Not upstream: after an edit that was rolled back, the B-rep exactly as it was
-    /// when the lock was taken with the count `edits` and the content `was`
-    /// ([`BodyGuard::content`]): the count as it was, so a copy or an expectation read before
-    /// the edit still finds the body unchanged, and the content as it was, the B-rep put back
-    /// (another value, with stamps of its own) standing for the one the edit took
-    /// ([`BodyGuard::put_back_as`]). The proof and the kept ray structure the edit dropped stay
-    /// dropped.
-    pub(crate) fn reset_edits(&mut self, edits: u64, was: BodyStamp) {
+    /// A rolled-back edit leaves the previous count and content in place.
+    pub(crate) fn reset_edits(&mut self, edits: u64, was: &Content) {
         self.0.edits = edits;
         self.put_back_as(was);
     }
 
-    /// Not upstream: after an edit that was rolled back under this lock, the B-rep put back
-    /// (another value, with stamps of its own) standing for `was`, the content the edit took
-    /// ([`BodyGuard::content`]), until it is written to or replaced. The count is left as it
-    /// is: a ray fire's write put back stays counted ([`BodyGuard::for_rays`]).
-    pub(crate) fn put_back_as(&mut self, was: BodyStamp) {
-        self.0.put_back = Some(Box::new((self.0.brep.write_stamps(), was)));
+    /// Restore the previous content without changing the count of mutable accesses.
+    pub(crate) fn put_back_as(&mut self, was: &Content) {
+        self.0.revision = was.0;
     }
 
-    /// What the B-rep is now ([`Body::content`]), under this lock.
-    pub(crate) fn content(&self) -> BodyStamp {
-        self.0.content()
+    pub(crate) fn content(&self) -> Content {
+        Content(self.0.revision)
+    }
+
+    /// A session opens the body for mutation, but may keep it untouched. Compare
+    /// stamps only within this lock, where no other caller can swap the B-rep.
+    pub(crate) fn editing<T>(&mut self, edit: impl FnOnce(&mut Brep) -> T) -> T {
+        let before = self.write_stamps();
+        let was = self.content();
+        let answer = edit(self);
+        if self.write_stamps() == before {
+            self.put_back_as(&was);
+        }
+        answer
     }
 
     /// A copy of the proof and template the body holds beside its B-rep, for an operation that
@@ -593,17 +594,8 @@ impl Body {
         BodyStamp::of(&self.lock())
     }
 
-    /// What this body's B-rep is now, as a token: its stamp ([`Body::stamp`]), but for a B-rep
-    /// an edit that was rolled back put back ([`BodyGuard::reset_edits`]), which is the content
-    /// that edit took, whatever its stamp. Two are equal only when the B-rep is unchanged
-    /// between them: nothing kept was written to it and it was not replaced. An edit refused,
-    /// failed or panicking and put back, and a kept edit that wrote nothing, leave it as it
-    /// was; once changed it never comes back to an earlier one. For an operation that reads a
-    /// selection off the body, builds on a copy and installs the result only on the body the
-    /// selection was read off ([`Body::take_from_same`]): the count of
-    /// [`Body::take_from_unchanged`] moves with every kept edit, written or not, and the stamp
-    /// with every snapshot put back.
-    pub(crate) fn content(&self) -> BodyStamp {
+    /// The selection stays valid across rolled-back edits and no-write sessions.
+    pub(crate) fn content(&self) -> Content {
         self.lock().content()
     }
 }
@@ -658,7 +650,7 @@ impl Body {
             trusted_record: false,
             rays: None,
             edits: 0,
-            put_back: None,
+            revision: 0,
         }))
     }
 
@@ -674,7 +666,7 @@ impl Body {
             trusted_record: false,
             rays: None,
             edits: 0,
-            put_back: None,
+            revision: 0,
         }))
     }
 
@@ -716,7 +708,7 @@ impl Body {
             primitive: held.primitive.take(),
         };
         held.rays = None;
-        held.edits = held.edits.wrapping_add(1);
+        held.open_edit();
         (std::mem::replace(&mut held.brep, Brep::new()), proof)
     }
 
@@ -736,8 +728,8 @@ impl Body {
     /// the copy was made of, and never past a write that was kept or a B-rep put in its place.
     /// Checked and installed under one lock. False, both bodies untouched, where the content
     /// moved, or a panic left the body unfinished since (what it left is not known).
-    pub(crate) fn take_from_same(&self, other: &Body, was: &BodyStamp) -> bool {
-        self.take_from_where(other, |held| !self.is_poisoned() && held.content() == *was)
+    pub(crate) fn take_from_same(&self, other: &Body, was: &Content) -> bool {
+        self.take_from_where(other, |held| held.revision == was.0)
     }
 
     /// `other`'s B-rep, proof and template put in this body's place where `unchanged` says so
@@ -745,7 +737,9 @@ impl Body {
     /// all under one lock: the install of [`Body::take_from_unchanged`] and
     /// [`Body::take_from_same`].
     fn take_from_where(&self, other: &Body, unchanged: impl FnOnce(&Held) -> bool) -> bool {
-        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Ok(mut held) = self.0.lock() else {
+            return false;
+        };
         if !unchanged(&held) || changed_since_expected(self, held.edits) {
             return false;
         }
@@ -755,8 +749,7 @@ impl Body {
         held.outward = proof.outward;
         held.primitive = proof.primitive;
         held.rays = None;
-        held.put_back = None;
-        held.edits = held.edits.wrapping_add(1);
+        held.open_edit();
         true
     }
 
@@ -825,17 +818,28 @@ impl Body {
     /// # Errors
     /// Those of [`Body::copy`].
     pub(crate) fn copy_counted(&self) -> Result<(Body, u64)> {
+        self.copy_matching(None)
+    }
+
+    /// Check the selection under the lock that supplies the copy.
+    pub(crate) fn copy_selected(&self, selected: &Content) -> Result<Body> {
+        self.copy_matching(Some(selected)).map(|(copy, _)| copy)
+    }
+
+    fn copy_matching(&self, selected: Option<&Content>) -> Result<(Body, u64)> {
         let (brep, outward, primitive, trusted_record, edits) =
             read_held("SmApiBrepCopy", self, |k, held| {
-                Ok(Some((
+                if self.is_poisoned() || selected.is_some_and(|s| held.content() != *s) {
+                    return Ok(Err(Error::ChangedMeanwhile));
+                }
+                Ok(Ok((
                     brep_copy(k, held)?,
                     held.0.outward.clone(),
                     held.0.primitive,
                     held.0.trusted_record,
                     held.0.edits,
                 )))
-            })?
-            .ok_or(Error::Exception)?;
+            })??;
         let copy = Body(Mutex::new(Held {
             brep,
             outward,
@@ -843,7 +847,7 @@ impl Body {
             trusted_record,
             rays: None,
             edits: 0,
-            put_back: None,
+            revision: 0,
         }));
         Ok((copy, edits))
     }
@@ -2021,6 +2025,52 @@ mod tests {
         assert!(!body.take_from_unchanged(&stale, seen));
         assert_eq!(faces(&body), built_faces);
         assert_eq!(faces(&stale), 6);
+    }
+
+    #[test]
+    fn a_panicking_answer_puts_back_the_body_with_its_content() {
+        struct Panics;
+        impl crate::session::Answer for Panics {
+            fn refusal(&self) -> Option<Error> {
+                panic!("checking the answer")
+            }
+        }
+        let mut k = Kernel::default();
+        let body =
+            Body::from_kernel(primitives::create_box(&mut k, Vec3::ZERO, 1.0, 1.0, 1.0).unwrap());
+        let before = body.content();
+        let vertices = body.lock().vertices().len();
+        let (built, seen) = body.copy_counted().unwrap();
+        let answer = with_body("on purpose", &body, |_, b| {
+            b.add_vertex(Vec3::new(4.0, 5.0, 6.0))?;
+            Ok(Panics)
+        });
+        assert!(matches!(answer, Err(Error::Internal(_))));
+        assert_eq!(body.lock().vertices().len(), vertices);
+        assert_eq!(body.content(), before);
+        assert_eq!(body.edits_now(), seen);
+        assert!(body.take_from_same(&built, &before));
+    }
+
+    #[test]
+    fn a_poisoned_body_refuses_both_installs_and_leaves_the_result_intact() {
+        let mut k = Kernel::default();
+        let body =
+            Body::from_kernel(primitives::create_box(&mut k, Vec3::ZERO, 1.0, 1.0, 1.0).unwrap());
+        let built = Body::from_kernel(united(&mut k));
+        let before = body.content();
+        let seen = body.edits_now();
+        let faces = built.lock().face_list().len();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = body.lock();
+            panic!("holding the body without writing")
+        }));
+        assert!(panic.is_err() && body.is_poisoned());
+        assert_eq!(body.edits_now(), seen);
+        assert!(!body.take_from_same(&built, &before));
+        assert!(!body.take_from_unchanged(&built, seen));
+        assert_eq!(body.lock().face_list().len(), 6);
+        assert_eq!(built.lock().face_list().len(), faces);
     }
 
     /// An edit that is rolled back leaves the body's count of changes as it was: a result built

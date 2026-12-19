@@ -883,3 +883,72 @@ fn a_selection_read_follows_its_own_write_and_refuses_another_call_s() {
         "the selection moved with the other call's write"
     );
 }
+
+#[test]
+fn a_rejected_selection_leaves_the_newer_body_available_for_install() {
+    let plate = crate::make_box([0.0; 3], [40.0, 30.0, 6.0]).unwrap();
+    let mut at = plate.content();
+    moved(&plate);
+    let (built, seen) = plate.copy_counted().unwrap();
+    let got = read_selection("stale", &plate, &mut at, |_, _| Ok(()));
+    assert_eq!(got, Err(Error::ChangedMeanwhile));
+    assert_eq!(plate.edits_now(), seen);
+    assert!(plate.take_from_unchanged(&built, seen));
+}
+
+#[test]
+fn a_selection_cannot_return_with_a_swapped_back_brep() {
+    let plate = crate::make_box([0.0; 3], [40.0, 30.0, 6.0]).unwrap();
+    let other = crate::make_box([0.0; 3], [4.0, 3.0, 1.0]).unwrap();
+    let mut at = plate.content();
+    let swap = || std::mem::swap(&mut *plate.lock(), &mut *other.lock());
+    swap();
+    let wrong = plate.copy().unwrap();
+    swap();
+    assert!(!plate.take_from_same(&wrong, &at));
+    let got = read_selection("swapped back", &plate, &mut at, |_, _| Ok(()));
+    assert_eq!(got, Err(Error::ChangedMeanwhile));
+    assert!((plate.volume(1e-8).unwrap() - 7200.0).abs() < 1e-8);
+}
+
+#[test]
+fn a_refused_chamfer_does_not_retry_the_picks_on_a_moved_slot() {
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    for sides in [false, true] {
+        let slot = slot_and_post();
+        let edges = slot_edges(&slot, 0.0);
+        let counts = slot.counts().unwrap();
+        TURNS_EDIT.with(|e| e.set(Some((TurnsEditAt::Refused, moved))));
+        // The chamfer is larger than the slot, so a turn refuses on the copy.
+        let result = if sides {
+            chamfer_sides_facing(
+                &slot,
+                &edges,
+                100.0,
+                ChamferSecond::Distance(100.0),
+                [0.0, 0.0, 1.0],
+            )
+        } else {
+            blend(
+                &slot,
+                Blend::Chamfer,
+                &edges,
+                &[100.0],
+                &[],
+                Corners::Filled,
+            )
+            .map(|_| ())
+        };
+        assert!(
+            TURNS_EDIT.with(std::cell::Cell::take).is_none(),
+            "{sides}: {result:?}"
+        );
+        assert_eq!(result, Err(Error::ChangedMeanwhile));
+        assert_eq!(slot.counts().unwrap(), counts);
+        assert_eq!(
+            slot.classify_point([70.0, 0.0, 5.0]).unwrap(),
+            crate::PointClass::Inside
+        );
+    }
+}

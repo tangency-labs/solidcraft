@@ -1209,22 +1209,21 @@ pub fn with_body<T: Answer>(
     body: &Body,
     f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
 ) -> Result<T> {
-    with_body_content(call, body, |k, b, _| f(k, b)).map(|(r, _)| r)
+    with_body_content(call, body, None, f).map(|(r, _)| r)
 }
 
-/// [`with_body`] for an edit that must be of the body its caller read
-/// ([`crate::body::Body::content`]): `f` is also given what the body is as the edit finds it,
-/// and its answer comes with what the body is as the edit leaves it, both read under the
-/// edit's one lock, so no other call's edit comes between the two and `f`. An edit put back
-/// leaves the content it found.
+/// On a stale selection, return the caller's refusal under the lock before
+/// lending the B-rep for mutation. Otherwise return the content left by the edit.
+///
 ///
 /// # Errors
 /// As [`with_body`].
 pub(crate) fn with_body_content<T: Answer>(
     call: &'static str,
     body: &Body,
-    f: impl FnOnce(&mut Kernel, &mut Brep, &crate::body::BodyStamp) -> solidcore::Result<T>,
-) -> Result<(T, crate::body::BodyStamp)> {
+    selection: Option<(&crate::body::Content, T)>,
+    f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
+) -> Result<(T, crate::body::Content)> {
     if body.is_poisoned() {
         return Err(unfinished(call));
     }
@@ -1236,24 +1235,32 @@ pub(crate) fn with_body_content<T: Answer>(
         // ([`crate::body::expecting_unchanged`]) keeps nothing on a body changed since
         let edits = b.edits();
         let found = b.content();
+        if let Some((wanted, refusal)) = selection {
+            if found != *wanted || body.is_poisoned() {
+                left = Some(found);
+                return Ok(refusal);
+            }
+        }
         stale = crate::body::changed_since_expected(body, edits);
         // the kernel puts the body back on a refusal or a panic; the panic is caught again
         // here only to release the body before it goes on
         let log_before = k.blend_face_log.clone();
         let mut committed = false;
         let r = catch_unwind(AssertUnwindSafe(|| {
-            b.with_rollback(
-                |br| f(k, br, &found),
-                |result| {
-                    committed = kept(result) && !stale;
-                    committed
-                },
-            )
+            b.editing(|brep| {
+                brep.with_rollback(
+                    |br| f(k, br),
+                    |result| {
+                        committed = kept(result) && !stale;
+                        committed
+                    },
+                )
+            })
         }));
         if !committed || r.is_err() {
             k.blend_face_log = log_before;
             // put back as it was: as it was counted, and the content it was
-            b.reset_edits(edits, found);
+            b.reset_edits(edits, &found);
         } else {
             crate::body::expected_change_kept(body);
         }
@@ -1328,7 +1335,7 @@ pub(crate) fn with_body_proof<T: Answer>(
         if !committed || r.is_err() {
             k.blend_face_log = log_before;
             k.work_counters.set_cylinder_rings(rings_before);
-            b.reset_edits(edits, found);
+            b.reset_edits(edits, &found);
         } else {
             b.keep_proof(made);
             // a kept edit that wrote nothing kept no change: a retry's expectation stands
@@ -1393,7 +1400,7 @@ pub(crate) fn with_body_rays<T: Answer>(
         if !committed || r.is_err() {
             k.blend_face_log = log_before;
             // put back: the content it was (the count keeps a write put back)
-            b.put_back_as(found);
+            b.put_back_as(&found);
         }
         drop(b);
         r.unwrap_or_else(|p| resume_unwind(p))
@@ -1437,17 +1444,19 @@ pub(crate) fn read_else_edit<T: Answer>(
         let mut refused = false;
         let r = catch_unwind(AssertUnwindSafe(|| match read(k, &b)? {
             Some(v) => Ok(v),
-            None => b.with_rollback(
-                |br| edit(k, br),
-                |result| {
-                    refused = !kept(result);
-                    !refused
-                },
-            ),
+            None => b.editing(|brep| {
+                brep.with_rollback(
+                    |br| edit(k, br),
+                    |result| {
+                        refused = !kept(result);
+                        !refused
+                    },
+                )
+            }),
         }));
         if refused || r.is_err() {
             // put back: the content it was
-            b.put_back_as(found);
+            b.put_back_as(&found);
         }
         drop(b);
         r.unwrap_or_else(|p| resume_unwind(p))

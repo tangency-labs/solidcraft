@@ -1538,7 +1538,7 @@ impl Brep {
     }
 
     /// Runs `edit` on this B-rep and keeps what it did only when `keep` says so of its
-    /// result: otherwise, and when `edit` panics, the B-rep is put back exactly as it came
+    /// result: otherwise, and when `edit` or `keep` panics, the B-rep is put back exactly as it came
     /// in ([`Brep::snapshot`]: what is kept, and that only caches start again), and the
     /// panic then goes on (not upstream: an operation's rollback). The snapshot is taken
     /// and put back in this one place, so no other B-rep can receive its identities.
@@ -1553,9 +1553,12 @@ impl Brep {
     ) -> Result<T> {
         use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
         let saved = self.snapshot()?;
-        match catch_unwind(AssertUnwindSafe(|| edit(&mut *self))) {
-            Ok(r) => {
-                if !keep(&r) {
+        match catch_unwind(AssertUnwindSafe(|| {
+            let r = edit(&mut *self);
+            (keep(&r), r)
+        })) {
+            Ok((kept, r)) => {
+                if !kept {
                     self.restore(saved);
                 }
                 r
@@ -1588,14 +1591,15 @@ impl Brep {
         use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
         let mut saved = None;
         let run = catch_unwind(AssertUnwindSafe(|| {
-            edit(BrepEdit {
+            let r = edit(BrepEdit {
                 brep: &mut *self,
                 saved: Some(&mut saved),
-            })
+            });
+            (keep(&r), r)
         }));
         match run {
-            Ok(r) => {
-                if !keep(&r) {
+            Ok((kept, r)) => {
+                if !kept {
                     if let Some(saved) = saved {
                         self.restore(saved);
                     }
@@ -1631,9 +1635,12 @@ impl Brep {
         let mut saved = self.snapshot()?;
         // the copy is edited; the B-rep itself is kept aside as it came in
         std::mem::swap(self, &mut saved.0);
-        match catch_unwind(AssertUnwindSafe(|| edit(&mut *self))) {
-            Ok(r) => {
-                if !keep(&r) {
+        match catch_unwind(AssertUnwindSafe(|| {
+            let r = edit(&mut *self);
+            (keep(&r), r)
+        })) {
+            Ok((kept, r)) => {
+                if !kept {
                     self.restore(saved);
                 }
                 r
@@ -2595,6 +2602,26 @@ mod tests {
     /// The write stamps hold through reads and move on every write: an accessor's
     /// mutable borrow (even one that changes nothing), a setter, a new record, a rollback
     /// put back in place; a copy never shares the body's stamps.
+    #[test]
+    fn a_panicking_keep_restores_the_original_brep() {
+        for mode in ["ordinary", "untouched", "on write"] {
+            let mut b = Brep::new();
+            b.add_vertex(Vec3::ZERO).unwrap();
+            let edit = |br: &mut Brep| -> Result<()> {
+                br.add_vertex(Vec3::X)?;
+                Ok(())
+            };
+            let keep = |_: &Result<()>| -> bool { panic!("deciding whether to keep the edit") };
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match mode {
+                "ordinary" => b.with_rollback(edit, keep),
+                "untouched" => b.with_rollback_untouched(edit, keep),
+                _ => b.with_rollback_on_write(|mut e| edit(e.edit()?), keep),
+            }));
+            assert!(run.is_err(), "{mode}");
+            assert_eq!(b.vertices().len(), 1, "{mode}");
+        }
+    }
+
     #[test]
     fn write_stamps_move_on_every_write_and_only_then() {
         let mut k = crate::kernel::Kernel::default();

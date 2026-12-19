@@ -80,7 +80,7 @@ use crate::nurbs::nurbs_srf::decompose_srf;
 use crate::nurbs::srf_basic::Surface as Nurb;
 
 use super::bernstein::{
-    add3, add3_bounded, cross, cross_bounded, deriv_u3, deriv_u3_bounded, deriv_v3,
+    add3, add3_bounded, basis_table, cross, cross_bounded, deriv_u3, deriv_u3_bounded, deriv_v3,
     deriv_v3_bounded, div_v1_3, div_v1_3_bounded, dot, dot_bounded, eval3, flip_v3, mul3,
     mul3_bounded, restrict3, scale3, scale3_bounded, sub3, sub3_bounded, transpose_uv3, unbounded3,
     Bernstein2, Bernstein3, Binomials, Bounded, Bounded3, MAX_DEGREE,
@@ -973,6 +973,9 @@ fn each_beside<T: Send>(
 }
 
 /// A rational patch's weight and its two first derivatives.
+/// A point and unit normal at each point of an `N` by `N` grid.
+type PointsAndNormals<const N: usize> = [[(Vec3, Vec3); N]; N];
+
 type WeightDerivs = (Bernstein2, Bernstein2, Bernstein2);
 
 /// What [`PatchEval::point_and_normal`] evaluates on one patch, made once per patch: the
@@ -1035,6 +1038,67 @@ impl PatchEval {
             range: patch.range,
             form,
         }
+    }
+
+    /// [`Self::point_and_normal`] at every `(us[i], vs[j])` of this patch, as `out[i][j]`, each
+    /// Bernstein form evaluated on the whole grid at once ([`Bernstein2::values_on`]) rather
+    /// than by de Casteljau at each point: the same values to a few ULPs. `None` for a patch
+    /// with a pole (its own limit form, point by point) or one whose form failed; the error
+    /// of a point whose normal vanishes.
+    fn points_and_normals_on<const N: usize>(
+        &self,
+        us: &[f64; N],
+        vs: &[f64; N],
+    ) -> Option<Result<PointsAndNormals<N>>> {
+        let Ok(PatchForm::Plain { p, pu, pv, w }) = self.form.as_ref() else {
+            return None;
+        };
+        let ss: [f64; N] =
+            core::array::from_fn(|i| local(self.range, us.get(i).copied().unwrap_or(0.0), 0.0).0);
+        let ts: [f64; N] =
+            core::array::from_fn(|j| local(self.range, 0.0, vs.get(j).copied().unwrap_or(0.0)).1);
+        let grid = |b: &Bernstein2| {
+            let (du, dv) = b.degrees();
+            b.values_on(&basis_table(du, &ss)?, &basis_table(dv, &ts)?)
+        };
+        let grid3 = |b: &Bernstein3| {
+            let [x, y, z] = b;
+            Some([grid(x)?, grid(y)?, grid(z)?])
+        };
+        let (gp, gu, gv) = (grid3(p)?, grid3(pu)?, grid3(pv)?);
+        let gw = match w {
+            None => None,
+            Some((w, wu, wdv)) => Some((grid(w)?, grid(wu)?, grid(wdv)?)),
+        };
+        let at3 = |g: &[[[f64; N]; N]; 3], i: usize, j: usize| {
+            let [x, y, z] = g;
+            let pick = |a: &[[f64; N]; N]| a.get(i).and_then(|r| r.get(j)).copied();
+            Some(Vec3::new(pick(x)?, pick(y)?, pick(z)?))
+        };
+        let at1 = |a: &[[f64; N]; N], i: usize, j: usize| a.get(i).and_then(|r| r.get(j)).copied();
+        let mut out = [[(Vec3::default(), Vec3::default()); N]; N];
+        for (i, row) in out.iter_mut().enumerate() {
+            for (j, slot) in row.iter_mut().enumerate() {
+                let (p, pu, pv) = (at3(&gp, i, j)?, at3(&gu, i, j)?, at3(&gv, i, j)?);
+                let (point, au, av) = match &gw {
+                    None => (p, pu, pv),
+                    Some((w, wu, wdv)) => {
+                        let (wv, wu, wdv) = (at1(w, i, j)?, at1(wu, i, j)?, at1(wdv, i, j)?);
+                        (p * (1.0 / wv), pu * wv - p * wu, pv * wv - p * wdv)
+                    }
+                };
+                let n = au.cross(av);
+                let len = n.length();
+                if !positive(len) {
+                    return Some(Err(SolidError::Degenerate {
+                        operation: OP,
+                        entity: None,
+                    }));
+                }
+                *slot = (point, n * (1.0 / len));
+            }
+        }
+        Some(Ok(out))
     }
 
     /// The point `S` and unit normal `n` (`S_u x S_v`, normalised) of the surface at `(u, v)`
@@ -2739,17 +2803,58 @@ fn sampled_patch_bound(
     let [a, bb, c, e] = sub;
     #[allow(clippy::cast_precision_loss)] // SAMPLES is small
     let at = |i: usize| (i as f64 + 0.5) / SAMPLES as f64;
+    // the candidate patch at every sample at once (a tensor product of basis tables), where
+    // each of its coordinates is not of a degree the tables serve, at each sample alone
+    let ts: [f64; SAMPLES] = core::array::from_fn(at);
+    let [first, _, _] = gpatch;
+    let (du, dv) = first.degrees();
+    let candidate = basis_table(du, &ts)
+        .zip(basis_table(dv, &ts))
+        .and_then(|(bu, bv)| {
+            let [x, y, z] = gpatch;
+            Some([
+                x.values_on(&bu, &bv)?,
+                y.values_on(&bu, &bv)?,
+                z.values_on(&bu, &bv)?,
+            ])
+        });
+    // the base at every sample at once where they all lie on one plain patch of it (the net's
+    // breakpoints hold the base's, so its patches lie within the base's); else point by point
+    let us: [f64; SAMPLES] = core::array::from_fn(|i| a + (bb - a) * at(i));
+    let vs: [f64; SAMPLES] = core::array::from_fn(|j| c + (e - c) * at(j));
+    let one_span = |knots: &[f64], xs: &[f64; SAMPLES]| {
+        let first = span_of(knots, xs.first().copied().unwrap_or(0.0));
+        xs.iter()
+            .all(|&x| span_of(knots, x) == first)
+            .then_some(first)
+    };
+    let base = one_span(ub, &us)
+        .zip(one_span(vb, &vs))
+        .and_then(|(iu, iv)| evals.get(iu)?.get(iv))
+        .and_then(|pe| pe.points_and_normals_on(&us, &vs))
+        .transpose()?;
     let mut exact = [[Vec3::default(); SAMPLES]; SAMPLES];
     let mut worst: f64 = 0.0;
     for (i, row) in exact.iter_mut().enumerate() {
         let s = at(i);
-        let u = a + (bb - a) * s;
+        let u = us.get(i).copied().unwrap_or(a);
         for (j, o) in row.iter_mut().enumerate() {
             let t = at(j);
-            let v = c + (e - c) * t;
-            let (point, n) = point_and_normal_in(ub, vb, evals, u, v)?;
+            let v = vs.get(j).copied().unwrap_or(c);
+            let (point, n) = match base.as_ref().and_then(|g| g.get(i)?.get(j).copied()) {
+                Some(pn) => pn,
+                None => point_and_normal_in(ub, vb, evals, u, v)?,
+            };
             *o = point + n * d;
-            let gap = (eval3(gpatch, s, t) - *o).length();
+            let on = candidate
+                .as_ref()
+                .and_then(|[x, y, z]| {
+                    let at =
+                        |g: &[[f64; SAMPLES]; SAMPLES]| g.get(i).and_then(|r| r.get(j)).copied();
+                    Some(Vec3::new(at(x)?, at(y)?, at(z)?))
+                })
+                .unwrap_or_else(|| eval3(gpatch, s, t));
+            let gap = (on - *o).length();
             if !gap.is_finite() {
                 return Err(invalid("a sampled distance is finite"));
             }
@@ -4597,6 +4702,33 @@ fn wall_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The grid evaluation of a base patch is the point-by-point one to a stated rounding
+    /// bound: on the rational quarter cylinder (r 10, 20 high) and the parabola, every point
+    /// of a 7 x 7 grid on every patch is within 1e-12 of `point_and_normal`'s (about 50 ULPs of
+    /// the coordinates) and every unit normal within 1e-12.
+    #[test]
+    fn a_base_patch_on_its_sample_grid_is_its_points_one_by_one() {
+        for s in [quarter_cylinder(), parabola(true)] {
+            let (_, _, ps) = patches(&s).unwrap();
+            for patch in ps.iter().flatten() {
+                let pe = PatchEval::of(patch);
+                let [u0, u1, v0, v1] = pe.range;
+                let us: [f64; 7] =
+                    core::array::from_fn(|i| u0 + (u1 - u0) * (i as f64 + 0.5) / 7.0);
+                let vs: [f64; 7] =
+                    core::array::from_fn(|j| v0 + (v1 - v0) * (j as f64 + 0.5) / 7.0);
+                let grid = pe.points_and_normals_on(&us, &vs).unwrap().unwrap();
+                for (i, row) in grid.iter().enumerate() {
+                    for (j, &(p, n)) in row.iter().enumerate() {
+                        let (q, m) = pe.point_and_normal(us[i], vs[j]).unwrap();
+                        assert!((p - q).length() <= 1e-12, "{p:?} {q:?}");
+                        assert!((n - m).length() <= 1e-12, "{n:?} {m:?}");
+                    }
+                }
+            }
+        }
+    }
 
     /// The quadratic Bezier `(-10, 0), (0, 10), (10, 0)` in xy extruded 20 along z
     /// (`two_spans`: a knot inserted at 1/2), u along the curve, v along z.

@@ -48,11 +48,9 @@ impl NurbsCurve {
             return invalid("the curve's domain is empty");
         }
         for run in knots.get(p + 1..n).unwrap_or_default().chunk_by(|a, b| a == b) {
-            if let Some(&u) = run.first()
-                && run.len() > p
-                && lo < u
-                && u < hi
-            {
+            // (a let-else plus an if: solidcore's edition, 2021, has no let chains; same test)
+            let Some(&u) = run.first() else { continue };
+            if run.len() > p && lo < u && u < hi {
                 return invalid(format!("the inner knot {u} repeats more than the degree"));
             }
         }
@@ -158,7 +156,7 @@ impl CurvePiece {
 mod tests {
     use super::super::tests::Lcg;
     use super::*;
-    use crate::prelude::*;
+    use cad_geom::vec_geom::Vec3Geom as _;
     use cad_geom::det::DetMath;
     use cad_values::Vec3;
 
@@ -275,7 +273,7 @@ mod tests {
         let want = truth(def, piece.span(), t);
         [h.x, h.y, h.z].iter().zip(want).all(|(c, v)| {
             let held = c.div(h.w);
-            held.lo.next_down() <= v.val() && v.val() <= held.hi.next_up()
+            solidcore_numerics::next_down(held.lo) <= v.val() && v.val() <= solidcore_numerics::next_up(held.hi)
         })
     }
 

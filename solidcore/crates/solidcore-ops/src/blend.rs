@@ -100,7 +100,7 @@ use solidcore::topology::topology_traverser::Marks;
 use solidcore::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use solidcore::{Brep, EntityRef, Kernel, SolidError, Vec3};
 
-use crate::body::{finish, finish_under, Body, BodyStamp, Contract, Expect, FinishJudge, Proof};
+use crate::body::{finish, finish_under, Body, Content, Contract, Expect, FinishJudge, Proof};
 use crate::error::status;
 use crate::session::{answer, measure_body, read_body, with_body, with_body_content};
 use crate::tangent::Chain;
@@ -4238,12 +4238,7 @@ fn touching_faces_first(
     let Some(first_round) = rounds.first() else {
         return Ok(None);
     };
-    let mut out = body.copy()?;
-    // (a body changed never comes back to `before`: still `before` after the copy, it was
-    // `before` when the copy was made; the install checks it again, under its own lock)
-    if body.content() != before {
-        return Err(Error::ChangedMeanwhile);
-    }
+    let mut out = body.copy_selected(&before)?;
     with_body("blend_touching_faces", &out, |_, b| {
         let native = b.edge_list().to_vec();
         for (i, place) in places.iter().enumerate() {
@@ -4628,7 +4623,7 @@ fn native_places(
     order: Option<&crate::Order>,
     edges: &[usize],
 ) -> Result<Option<Vec<usize>>> {
-    with_body("blend_in_turns", body, |_, b| {
+    read_body("blend_in_turns", body, |_, b| {
         let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
         let native = b.edge_list();
         let places: Option<Vec<usize>> = edges
@@ -4655,18 +4650,16 @@ fn native_places(
 fn read_selection<V>(
     call: &'static str,
     body: &Body,
-    selected: &mut BodyStamp,
+    selected: &mut Content,
     f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<V>,
 ) -> Result<V> {
-    let (read, left) = with_body_content(call, body, |k, b, found| {
-        if *found != *selected {
-            return Ok(None);
-        }
-        f(k, b).map(Some)
-    })?;
-    let Some(value) = read else {
-        return Err(Error::ChangedMeanwhile);
-    };
+    let (read, left) = with_body_content(
+        call,
+        body,
+        Some((selected, Err(Error::ChangedMeanwhile))),
+        |k, b| f(k, b).map(Ok),
+    )?;
+    let value = read?;
     *selected = left;
     Ok(value)
 }
@@ -4739,20 +4732,11 @@ fn turned_over_in_turns(
         caps: None,
         whole: false,
     };
-    match in_turns(body, turned, &[0, 1]) {
-        Ok(Some((out, made))) => {
-            if !body.take_from_same(&out, &selected) {
-                return Err(Error::ChangedMeanwhile);
-            }
-            Ok(Some(Blended {
-                dropped: vec![false; edges.len()],
-                holes: Vec::new(),
-                made,
-            }))
-        }
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
-        Ok(None) | Err(_) => Ok(None),
-    }
+    Ok(chamfer_turns(body, turned)?.map(|made| Blended {
+        dropped: vec![false; edges.len()],
+        holes: Vec::new(),
+        made,
+    }))
 }
 
 /// Which of `edges` (through `order`, or the body's own edge order) [`turned_over_in_turns`]
@@ -4866,15 +4850,28 @@ fn sides_turned_over_in_turns(
         caps: None,
         whole: false,
     };
+    Ok(chamfer_turns(body, turned)?.is_some())
+}
+
+/// Both chamfer operations can try another construction after a refused turn.
+/// A refusal gives the original picks back only on the body they came from.
+fn chamfer_turns(body: &Body, turned: Turned<'_>) -> Result<Option<Vec<usize>>> {
     match in_turns(body, turned, &[0, 1]) {
-        Ok(Some((out, _))) => {
-            if !body.take_from_same(&out, &selected) {
+        Ok(Some((out, made))) => {
+            if !body.take_from_same(&out, turned.selected) {
                 return Err(Error::ChangedMeanwhile);
             }
-            Ok(true)
+            Ok(Some(made))
         }
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
-        Ok(None) | Err(_) => Ok(false),
+        Ok(None) | Err(_) => {
+            #[cfg(test)]
+            turns_edit(TurnsEditAt::Refused, body);
+            if body.content() != *turned.selected {
+                return Err(Error::ChangedMeanwhile);
+            }
+            Ok(None)
+        }
     }
 }
 
@@ -4885,7 +4882,7 @@ struct Turned<'a> {
     /// What the body was ([`Body::content`]) as the caller read the places (and, for
     /// [`TurnBuild::Sides`], the first faces) off it ([`read_selection`]): they name the asked
     /// edges only on that body, which the turns' copy is made of and their result installed on.
-    selected: &'a BodyStamp,
+    selected: &'a Content,
     places: &'a [usize],
     turn_of: &'a [Option<usize>],
     build: TurnBuild<'a>,
@@ -4973,14 +4970,7 @@ fn in_turns(
     } = turned;
     #[cfg(test)]
     turns_edit(TurnsEditAt::BeforeCopy, body);
-    let out = body.copy()?;
-    // the places are the edges' only on the body they were read off: a copy of one changed
-    // since would tag other edges (or none) at them (a body changed never comes back to
-    // `selected`: still `selected` after the copy, it was `selected` when the copy was made;
-    // the install checks it again, under its own lock)
-    if body.content() != *selected {
-        return Err(Error::ChangedMeanwhile);
-    }
+    let out = body.copy_selected(selected)?;
     let mut ends_of = Vec::new();
     with_body("blend_in_turns", &out, |_, b| {
         let native = b.edge_list().to_vec();
@@ -5184,6 +5174,8 @@ fn in_turns(
 pub(crate) enum TurnsEditAt {
     /// Once its caller has read the places off the body, before the turns' copy.
     BeforeCopy,
+    /// A chamfer turn refused, before another construction can use its picks.
+    Refused,
     /// Once the turns are built on the copy, before its caller installs them.
     AfterTurns,
 }
