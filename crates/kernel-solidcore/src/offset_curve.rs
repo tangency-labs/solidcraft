@@ -209,7 +209,10 @@ pub fn offset_on_face_to(
                 None => vec![(index, face)],
             };
             // a lone face's edge alone, as before; its ends are where its chain stops
-            let pieces: Vec<(usize, usize)> = if region.ops.is_some() { pieces } else { vec![(index, face)] };
+            let mut pieces: Vec<(usize, usize)> = if region.ops.is_some() { pieces } else { vec![(index, face)] };
+            // the picked edge's offset first, as before the chain: a refresh that reuses curve
+            // ids by place keeps it where it was (the wires join in any order)
+            pieces.sort_by_key(|&p| p != (index, face));
             let mut out = Vec::with_capacity(pieces.len());
             for (e, f) in pieces {
                 let step = (size * 1e-3).min(0.5 * distance);

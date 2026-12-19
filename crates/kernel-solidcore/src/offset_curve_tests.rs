@@ -380,3 +380,21 @@ fn a_chain_stops_at_the_ends_of_the_pieces_that_built() {
     let near = crate::offset_curve::run_ends(&[[a, b], [v(10.0, 1e-10), c]], 1e-9);
     assert!(has(&near, &[a, c]), "{near:?}");
 }
+
+/// The issue's sheet (#34046): a plane x in [0, 20] and a quarter cylinder R10 about (20, 10)
+/// tangent to it, 10 up z. From the cylinder's bottom arc the offset 5 up runs on along the
+/// plane's bottom edge too, but the picked edge's offset comes first, where it was before the
+/// chain (a refresh reuses curve ids by place): the quarter circle at z = 5, its points x >= 20.
+#[test]
+fn the_picked_edges_offset_comes_first_in_a_chain() {
+    let quarter = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -PI / 2.0, sweep: PI / 2.0 };
+    let body = extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) }, quarter]], 0.0, 10.0).unwrap();
+    let at = Vec3::new(20.0 + 10.0 * (-0.5f64).det_cos(), 10.0 + 10.0 * (-0.5f64).det_sin(), 0.0);
+    // the cylinder: the face whose surface holds the point on the arc
+    let face = (0..2).find(|&f| crate::iso::FaceTrims::new(&body, f).unwrap().uv_of(at, 1e-6).is_some()).unwrap();
+    let r = offset_on_face(&body, face, OffsetFrom::Edge(at), 5.0, Vec3::new(at.x, at.y, 5.0), TOL).unwrap();
+    assert_eq!(r.curves.len(), 2, "{r:?}");
+    assert!(points(&r.curves[0], 8).iter().all(|p| p.x >= 20.0 - 1e-6 && (p.z - 5.0).abs() < 1e-3), "{r:?}");
+    let total: f64 = r.curves.iter().map(length).sum();
+    assert!((total - (20.0 + 5.0 * PI)).abs() < 2e-3, "{total}");
+}
