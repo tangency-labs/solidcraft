@@ -594,6 +594,7 @@ impl FilletLaw {
             edge_map: Extent1d::from_min_max(0.0, 1.0),
             edge_arc_length: self.edge_arc_length,
             extended: self.extended.clone(),
+            section: self.section,
         }))
     }
 }
