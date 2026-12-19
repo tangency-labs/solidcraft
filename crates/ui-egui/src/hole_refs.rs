@@ -758,6 +758,13 @@ pub(crate) fn restore(s: &Session, d: &mut Dialog, component: u64, references: &
         return;
     }
     if references.iter().any(|r| r.datum.is_some()) {
+        // an edge selected before the edit fills the reference inputs, and a picked edge would
+        // be sent in place of the saved references: it is no pick of this edit (#34880 review)
+        for label in REFERENCES {
+            if let Some(inp) = d.inputs.iter_mut().find(|i| i.label == label) {
+                inp.items.clear();
+            }
+        }
         let at = place(d);
         let dir = at.and_then(|at| direction(s, d, at));
         let frame = datum_world(s, component, references);

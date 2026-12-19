@@ -592,6 +592,30 @@ fn a_round_edge_puts_the_hole_on_its_centre() {
     }
 }
 
+/// #34880 review: an edge selected before Edit Feature does not replace a hole's saved origin
+/// reference. Edit Feature fills the Reference inputs from the selection, and OK sends a picked
+/// edge in place of the saved references. A hole 5, 5 from the origin, opened with the plate's
+/// front edge selected and OK'd at once, keeps its origin reference and stays at (5, 5); before
+/// the fix the edge filled Reference 1 and replaced the origin.
+#[test]
+fn an_edge_selected_before_an_edit_leaves_the_holes_origin_reference() {
+    let mut h = plate();
+    h.app.run("solid.hole", json!({"position": [5, 5, 10], "diameter": 2, "depth": 4, "references": [{"origin": true, "offset": [5, 5]}]})).unwrap();
+    h.settle();
+    let f = h.app.session.doc.features.last().unwrap().clone();
+    let front = crate::dialogs::edge_sel(&h.app.session, Vec3::new(25.0, 0.0, 10.0)).unwrap();
+    h.app.session.selection = vec![front];
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": f.id}})).unwrap();
+    h.frames(4);
+    assert_eq!(picked_edge(&h, "Reference 1"), None, "the selected edge is no pick of the edit");
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let g = h.app.session.doc.features.iter().find(|g| g.id == f.id).unwrap();
+    let FeatureKind::Hole { references, .. } = &g.kind else { panic!("a hole") };
+    assert!(references.len() == 1 && references[0].datum.is_some(), "the origin reference is kept: {references:?}");
+    assert!(!solid_at(&h, Vec3::new(5.0, 5.0, 8.0)) && solid_at(&h, Vec3::new(25.0, 3.0, 8.0)), "the hole is still at (5, 5)");
+}
+
 #[test]
 fn a_saved_circle_offset_keeps_its_exact_value_when_edited() {
     let mut h = plate();
