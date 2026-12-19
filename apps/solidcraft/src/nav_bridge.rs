@@ -15,9 +15,18 @@
 //! reader thread turns them into cap travel (`space_mouse::drag_travel`) and the egui thread hands
 //! that on a frame at a time, as the cap would move the view as far. `view` shows a standard view
 //! as a 3D mouse key set to it does.
+//!
+//! A device app that asks for it in its hello (`"state": 1`) also hears what SolidCraft is doing,
+//! so its display can show a screen for each place and grey the keys that would do nothing:
+//! `context`, where the user is, most specific first (`sketch`, the ribbon tab, the workspace), and
+//! `unavailable`, the commands that would not start now. The egui thread works both out at most
+//! [`STATE_EVERY`] apart and leaves the latest of each in [`Shared`]; a writer thread of the
+//! connection sends what is new, so neither the window nor the reader waits on the device app.
+//! Without the request nothing more than the hello is sent.
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -50,6 +59,15 @@ const VIEW_HEIGHT: f64 = 600.0;
 const MOTION_HOLD: Duration = Duration::from_millis(500);
 /// The six axes of a `motion` message, in the order of a 3D mouse's reading.
 const MOTION_AXES: [&str; 6] = ["tx", "ty", "tz", "rx", "ry", "rz"];
+/// The least time between two looks at the state for a device app, so each state line goes at
+/// most ten times a second.
+const STATE_EVERY: Duration = Duration::from_millis(100);
+/// How long a state line may wait for the device app to take it before the connection ends.
+const WRITE_WAIT: Duration = Duration::from_secs(2);
+/// The most places a `context` line names.
+const MAX_CONTEXTS: usize = 8;
+/// The longest place id, in characters (ASCII).
+const MAX_CONTEXT_ID: usize = 40;
 
 /// A device app's 3D mouse, from the first `motion` or `button` it sent on this connection.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -94,6 +112,27 @@ struct Shared {
     cap: Option<Cap>,
     /// Counts connections, so keys held across a reconnect are not pressed again.
     generation: u32,
+    /// Whether the connected device app asked for state lines (`"state": 1` in its hello).
+    state: bool,
+    /// The state lines the writer has not sent yet, the latest of each kind.
+    outbox: Outbox,
+    /// Wakes the connection's writer; none without a connection.
+    wake: Option<SyncSender<()>>,
+}
+
+/// State lines waiting for the writer. A newer line replaces one of its kind not sent yet, so a
+/// device app that reads slowly gets the latest state, not a backlog.
+#[derive(Debug, Default)]
+struct Outbox {
+    context: Option<String>,
+    unavailable: Option<String>,
+}
+
+impl Outbox {
+    /// The lines to send, `context` first, leaving none.
+    fn take(&mut self) -> Vec<String> {
+        [self.context.take(), self.unavailable.take()].into_iter().flatten().collect()
+    }
 }
 
 impl Shared {
@@ -197,6 +236,8 @@ fn consume_at(line: &[u8], mode: &mut Mode, shared: &mut Shared, now: Instant) -
         Some("hello") => {
             shared.connected = name(msg.get("server")).or_else(|| shared.connected.clone());
             shared.device = name(msg.get("device"));
+            // Version 1 of the state lines; a later version keeps them.
+            shared.state = msg.get("state").and_then(Value::as_u64).is_some_and(|version| version >= 1);
             true
         }
         _ => false,
@@ -244,8 +285,90 @@ fn hello() -> Value {
     json!({"t": "hello", "app": "solidcraft", "version": env!("CARGO_PKG_VERSION")})
 }
 
+/// A place's id for a device app, from the name the app keeps for it ([`where_now`]): lowercase
+/// ASCII letters, digits, `.` and `-`, starting with a letter, at most [`MAX_CONTEXT_ID`] long.
+/// Spaces go ("SHEET METAL" is `sheetmetal`), `:` and `/` become `.` and `_` becomes `-` (a plugin
+/// workspace `plugin:maker/cam` is `plugin.maker.cam`), other characters go. None when nothing is
+/// left.
+///
+/// [`where_now`]: solidcraft_ui_egui::workspace::where_now
+fn context_id(name: &str) -> Option<String> {
+    let kept = name.chars().filter_map(|c| match c.to_ascii_lowercase() {
+        c @ ('a'..='z' | '0'..='9' | '.' | '-') => Some(c),
+        ':' | '/' => Some('.'),
+        '_' => Some('-'),
+        _ => None,
+    });
+    let id: String = kept.skip_while(|c| !c.is_ascii_lowercase()).take(MAX_CONTEXT_ID).collect();
+    (!id.is_empty()).then_some(id)
+}
+
+/// The places' ids, in their order, each once, at most [`MAX_CONTEXTS`].
+fn context_ids(names: &[&str]) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for id in names.iter().filter_map(|name| context_id(name)) {
+        if ids.len() < MAX_CONTEXTS && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// The `context` line for `ids`, with its newline.
+fn context_line(ids: &[String]) -> String {
+    format!("{}\n", json!({"t": "context", "ids": ids}))
+}
+
+/// The `unavailable` line for `commands`, sorted and each once, with its newline. A list too long
+/// for a line shorter than [`MAX_LINE`] keeps the commands that fit, in sorted order, and says
+/// `"more": true`.
+fn unavailable_line(commands: &[&str]) -> String {
+    let mut commands = commands.to_vec();
+    commands.sort_unstable();
+    commands.dedup();
+    let line = |commands: &[&str], more: bool| {
+        let line =
+            if more { json!({"t": "unavailable", "commands": commands, "more": true}) } else { json!({"t": "unavailable", "commands": commands}) };
+        format!("{line}\n")
+    };
+    let whole = line(&commands, false);
+    if whole.len() < MAX_LINE {
+        return whole;
+    }
+    // Each command takes its JSON string, and a comma after the first; the line without any
+    // command is the rest.
+    let mut room = MAX_LINE.saturating_sub(1 + line(&[], true).len());
+    let mut fit = 0;
+    for command in &commands {
+        let size = json!(command).to_string().len() + usize::from(fit > 0);
+        if size > room {
+            break;
+        }
+        room -= size;
+        fit += 1;
+    }
+    line(commands.get(..fit).unwrap_or_default(), true)
+}
+
+/// Sends one connection's state lines as the egui thread leaves them, until the connection ends
+/// (its wake sender is dropped). A write that fails, or waits past [`WRITE_WAIT`] for a device app
+/// that does not read, shuts the connection, so the reader ends it as it does a failed read.
+fn write_state(mut stream: TcpStream, wake: Receiver<()>, shared: &Mutex<Shared>) {
+    let _ = stream.set_write_timeout(Some(WRITE_WAIT));
+    while wake.recv().is_ok() {
+        let lines = lock(shared).map(|mut shared| shared.outbox.take()).unwrap_or_default();
+        for line in lines {
+            if let Err(error) = stream.write_all(line.as_bytes()) {
+                log::info!("navigation bridge: the device app did not take the state: {error}");
+                let _ = stream.shutdown(Shutdown::Both);
+                return;
+            }
+        }
+    }
+}
+
 /// Reads one connection until the device app closes it, it fails, or the preferences no longer
-/// ask for this port; then forgets what it had.
+/// ask for this port; then forgets what it had. A writer thread sends the state lines meanwhile.
 fn serve(mut stream: TcpStream, port: u16, ctx: &Context, shared: &Mutex<Shared>) {
     // Without a read timeout the reader couldn't notice the bridge being switched off.
     if stream.set_read_timeout(Some(READ_WAKE)).is_err() || writeln!(stream, "{}", hello()).is_err() {
@@ -253,35 +376,49 @@ fn serve(mut stream: TcpStream, port: u16, ctx: &Context, shared: &Mutex<Shared>
     }
     let _ = stream.set_nodelay(true);
     log::info!("navigation bridge: connected to 127.0.0.1:{port}");
-    if let Some(mut shared) = lock(shared) {
-        shared.connected = Some("?".into());
-        shared.generation = shared.generation.wrapping_add(1);
-    }
-    ctx.request_repaint();
-    let (mut lines, mut mode) = (Lines::default(), Mode::default());
-    let mut chunk = [0_u8; 4096];
-    while lock(shared).is_some_and(|shared| shared.wanted == Some(port)) {
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(size) => {
-                let mut news = false;
-                if let Some(mut shared) = lock(shared) {
-                    lines.feed(chunk.get(..size).unwrap_or_default(), |line| news |= consume(line, &mut mode, &mut shared));
+    std::thread::scope(|scope| {
+        // One wake-up stands for any number of lines, so leaving one never waits.
+        let (wake, woken) = std::sync::mpsc::sync_channel(1);
+        let writer = stream.try_clone().and_then(|out| {
+            std::thread::Builder::new().name("solidcraft-nav-bridge-writer".into()).spawn_scoped(scope, move || write_state(out, woken, shared))
+        });
+        if let Err(error) = &writer {
+            log::warn!("navigation bridge: the state writer could not start: {error}");
+        }
+        if let Some(mut shared) = lock(shared) {
+            shared.connected = Some("?".into());
+            shared.generation = shared.generation.wrapping_add(1);
+            shared.wake = writer.is_ok().then_some(wake);
+        }
+        ctx.request_repaint();
+        let (mut lines, mut mode) = (Lines::default(), Mode::default());
+        let mut chunk = [0_u8; 4096];
+        while lock(shared).is_some_and(|shared| shared.wanted == Some(port)) {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(size) => {
+                    let mut news = false;
+                    if let Some(mut shared) = lock(shared) {
+                        lines.feed(chunk.get(..size).unwrap_or_default(), |line| news |= consume(line, &mut mode, &mut shared));
+                    }
+                    if news {
+                        ctx.request_repaint();
+                    }
                 }
-                if news {
-                    ctx.request_repaint();
+                Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
+                Err(error) => {
+                    log::info!("navigation bridge: connection lost: {error}");
+                    break;
                 }
-            }
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
-            Err(error) => {
-                log::info!("navigation bridge: connection lost: {error}");
-                break;
             }
         }
-    }
-    if let Some(mut shared) = lock(shared) {
-        *shared = Shared { wanted: shared.wanted, generation: shared.generation, height: shared.height, ..Shared::default() };
-    }
+        // Forgetting the connection drops the writer's wake sender, which ends it; shutting the
+        // stream ends a write it is waiting in. The scope waits for it.
+        let _ = stream.shutdown(Shutdown::Both);
+        if let Some(mut shared) = lock(shared) {
+            *shared = Shared { wanted: shared.wanted, generation: shared.generation, height: shared.height, ..Shared::default() };
+        }
+    });
     ctx.request_repaint();
 }
 
@@ -322,13 +459,26 @@ pub struct NavBridge {
     last_frame: Option<Instant>,
     /// The last frame handed the drag-like messages' travel on, so the next still one is the cap at rest.
     travelling: bool,
+    /// The state as last left for the device app.
+    reported: Reported,
+}
+
+/// The state the egui thread last left for the connected device app, to send only what changed.
+#[derive(Debug, Default)]
+struct Reported {
+    /// The connection it was left for ([`Shared::generation`]); a new one is told everything.
+    generation: Option<u32>,
+    /// When the state was last looked at, for [`STATE_EVERY`].
+    at: Option<Instant>,
+    context: Option<Vec<String>>,
+    unavailable: Option<Vec<&'static str>>,
 }
 
 impl NavBridge {
     /// Headless lifecycle tests do not start the device-app reader.
     #[cfg(test)]
     pub fn inactive() -> Self {
-        Self { shared: Arc::new(Mutex::new(Shared::default())), last_frame: None, travelling: false }
+        Self { shared: Arc::new(Mutex::new(Shared::default())), last_frame: None, travelling: false, reported: Reported::default() }
     }
 
     pub fn start(ctx: &Context) -> Self {
@@ -337,7 +487,7 @@ impl NavBridge {
         if let Err(error) = std::thread::Builder::new().name("solidcraft-nav-bridge".into()).spawn(move || reader(worker_ctx, worker_state)) {
             log::warn!("navigation bridge: reader could not start: {error}");
         }
-        Self { shared, last_frame: None, travelling: false }
+        Self { shared, last_frame: None, travelling: false, reported: Reported::default() }
     }
 
     #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
@@ -415,6 +565,56 @@ impl NavBridge {
             }
         }
         self.travelling = travelling;
+        self.report_state(app, ctx, now);
+    }
+
+    /// Leaves the state lines that changed for the writer, while the connected device app asked
+    /// for them: where the user is and the commands that would not start, worked out at most every
+    /// [`STATE_EVERY`]. A frame sooner than that asks for one when it is up, so the last state
+    /// always goes. A new connection is told both, even when nothing is unavailable.
+    fn report_state(&mut self, app: &SolveApp, ctx: &Context, now: Instant) {
+        let Some((wanted, generation)) = lock(&self.shared).map(|shared| (shared.state && shared.wake.is_some(), shared.generation)) else { return };
+        if !wanted {
+            self.reported = Reported::default();
+            return;
+        }
+        if self.reported.generation != Some(generation) {
+            self.reported = Reported { generation: Some(generation), ..Reported::default() };
+        }
+        if let Some(since) = self.reported.at.map(|at| now.saturating_duration_since(at))
+            && since < STATE_EVERY
+        {
+            ctx.request_repaint_after(STATE_EVERY - since);
+            return;
+        }
+        self.reported.at = Some(now);
+        let context = context_ids(&solidcraft_ui_egui::workspace::where_now(app));
+        let unavailable = solidcraft_ui_egui::space_mouse::commands_not_running_now(app);
+        let context = (self.reported.context.as_ref() != Some(&context)).then(|| {
+            let line = context_line(&context);
+            self.reported.context = Some(context);
+            line
+        });
+        let unavailable = (self.reported.unavailable.as_ref() != Some(&unavailable)).then(|| {
+            let line = unavailable_line(&unavailable);
+            self.reported.unavailable = Some(unavailable);
+            line
+        });
+        if context.is_none() && unavailable.is_none() {
+            return;
+        }
+        let Some(mut shared) = lock(&self.shared) else { return };
+        if context.is_some() {
+            shared.outbox.context = context;
+        }
+        if unavailable.is_some() {
+            shared.outbox.unavailable = unavailable;
+        }
+        if let Some(wake) = &shared.wake
+            && let Err(TrySendError::Disconnected(())) = wake.try_send(())
+        {
+            shared.wake = None;
+        }
     }
 }
 
@@ -803,6 +1003,237 @@ mod tests {
             let fast = handed_by(lines, |app| app.preferences.space_mouse_speed = 2.0);
             assert!(near(fast[view_axis], 2.0 * want), "{lines}: speed {fast:?}");
         }
+    }
+
+    /// Whether `id` is a place id a device app accepts: `^[a-z][a-z0-9.-]{0,39}$`.
+    fn fits_the_pattern(id: &str) -> bool {
+        let mut chars = id.chars();
+        chars.next().is_some_and(|c| c.is_ascii_lowercase())
+            && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '.' | '-'))
+            && id.len() <= MAX_CONTEXT_ID
+    }
+
+    #[test]
+    fn place_ids_fit_the_pattern_most_specific_first_each_once_and_at_most_eight() {
+        assert_eq!(context_ids(&["SKETCH", "SHEET METAL", "design"]), ["sketch", "sheetmetal", "design"]);
+        assert_eq!(context_ids(&["Machining", "plugin:maker/cam_tools"]), ["machining", "plugin.maker.cam-tools"]);
+        assert_eq!(context_ids(&["MODEL", "model", "Model "]), ["model"], "one id once, whatever the name's case");
+        let odd = ["", "123", "  12 Über Tab", "--x", ".", "\u{0}\u{1}", &"a".repeat(100), "\"quoted\" name"];
+        let ids = context_ids(&odd);
+        assert_eq!(ids, ["bertab".to_string(), "x".into(), "a".repeat(MAX_CONTEXT_ID), "quotedname".into()]);
+        let many: Vec<String> = (0..20).map(|n| format!("tab {n}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let ids = context_ids(&many);
+        assert_eq!(ids.len(), MAX_CONTEXTS);
+        assert_eq!(ids.first().map(String::as_str), Some("tab0"), "the most specific ones are kept");
+        for id in ids.iter().chain(&context_ids(&odd)) {
+            assert!(fits_the_pattern(id), "{id}");
+        }
+        let line: Value = serde_json::from_str(&context_line(&context_ids(&["SKETCH", "design"]))).unwrap();
+        assert_eq!(line, json!({"t": "context", "ids": ["sketch", "design"]}));
+    }
+
+    #[test]
+    fn the_unavailable_line_is_sorted_each_command_once_and_cut_to_fit_with_more() {
+        let line = unavailable_line(&["sketch.line", "drawing.view", "sketch.line", "sketch.arc"]);
+        assert!(line.ends_with('\n') && line.matches('\n').count() == 1);
+        let read: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(read, json!({"t": "unavailable", "commands": ["drawing.view", "sketch.arc", "sketch.line"]}));
+        assert_eq!(serde_json::from_str::<Value>(&unavailable_line(&[])).unwrap(), json!({"t": "unavailable", "commands": []}), "all can run");
+        // Far more than fits: the line stays under 4,096 bytes, newline included, with the first
+        // commands in sorted order and as many as fit.
+        let many: Vec<String> = (0..600).rev().map(|n| format!("family{}.command.{n:03}", n % 7)).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let line = unavailable_line(&many);
+        assert!(line.len() < MAX_LINE, "{}", line.len());
+        let read: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(read["more"], json!(true));
+        let mut sorted = many.clone();
+        sorted.sort_unstable();
+        let sent: Vec<&str> = read["commands"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(!sent.is_empty() && sent.len() < sorted.len());
+        assert_eq!(sent, sorted[..sent.len()], "a prefix of the sorted list");
+        let one_more = json!({"t": "unavailable", "commands": &sorted[..=sent.len()], "more": true}).to_string();
+        assert!(one_more.len() + 1 >= MAX_LINE, "as many as fit");
+        // A list that just fits whole is sent whole, without `more`.
+        let mut fits = sorted.clone();
+        while unavailable_line(&fits).contains("\"more\"") {
+            fits.pop();
+        }
+        let read: Value = serde_json::from_str(&unavailable_line(&fits)).unwrap();
+        assert_eq!(read["commands"].as_array().map(Vec::len), Some(fits.len()));
+        assert!(read.get("more").is_none());
+    }
+
+    /// A bridge whose device app asked for the state, with the writer's wake-ups in the receiver.
+    fn asking_bridge() -> (NavBridge, std::sync::mpsc::Receiver<()>) {
+        let bridge = NavBridge::inactive();
+        let (wake, woken) = std::sync::mpsc::sync_channel(1);
+        let mut shared = bridge.shared.lock().unwrap();
+        shared.connected = Some("Open Orbital".into());
+        shared.state = true;
+        shared.wake = Some(wake);
+        drop(shared);
+        (bridge, woken)
+    }
+
+    /// The lines left for the writer, taken.
+    fn left(bridge: &NavBridge) -> Vec<Value> {
+        bridge.shared.lock().unwrap().outbox.take().iter().map(|line| serde_json::from_str(line).unwrap()).collect()
+    }
+
+    #[test]
+    fn state_goes_when_it_changes_at_most_ten_times_a_second_and_the_last_always_goes() {
+        let (mut bridge, woken) = asking_bridge();
+        let (mut app, ctx) = connected_app(&bridge);
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        bridge.tick_at(&mut app, &ctx, at(0));
+        let first = left(&bridge);
+        assert_eq!(first.len(), 2, "a new connection hears both: {first:?}");
+        assert_eq!(first[0], json!({"t": "context", "ids": ["model", "design"]}));
+        let off = first[1]["commands"].as_array().unwrap();
+        assert!(off.contains(&json!("sketch.line")) && !off.contains(&json!("edit.undo")), "{off:?}");
+        assert!(woken.try_recv().is_ok(), "the writer is woken");
+        // Nothing changed: nothing goes.
+        bridge.tick_at(&mut app, &ctx, at(150));
+        assert!(left(&bridge).is_empty());
+        // A change sooner than 100 ms after the last look waits for the next look, then goes alone.
+        app.ui.tab = "SHEET METAL".into();
+        bridge.tick_at(&mut app, &ctx, at(160));
+        assert!(left(&bridge).is_empty(), "at most ten looks a second");
+        bridge.tick_at(&mut app, &ctx, at(250));
+        assert_eq!(left(&bridge), [json!({"t": "context", "ids": ["sheetmetal", "design"]})], "only what changed");
+        // A sketch opened from Sheet Metal: the sketch tools can start and the place says so first.
+        app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        bridge.tick_at(&mut app, &ctx, at(350));
+        let both = left(&bridge);
+        assert_eq!(both.first(), Some(&json!({"t": "context", "ids": ["sketch", "sheetmetal", "design"]})), "{both:?}");
+        let off = both.get(1).and_then(|line| line["commands"].as_array()).expect("what can run changed");
+        assert!(!off.contains(&json!("sketch.line")), "{off:?}");
+        // Two changes inside one look's wait: only the last state goes, and it does go.
+        app.ui.tab = "INSPECT".into();
+        app.ui.mode_return_tab = None;
+        app.session.active_sketch = None;
+        bridge.tick_at(&mut app, &ctx, at(360));
+        app.ui.tab = "VIEW".into();
+        bridge.tick_at(&mut app, &ctx, at(370));
+        assert!(left(&bridge).is_empty());
+        bridge.tick_at(&mut app, &ctx, at(450));
+        let last = left(&bridge);
+        assert_eq!(last.first(), Some(&json!({"t": "context", "ids": ["view", "design"]})), "{last:?}");
+        // Lines not taken yet are replaced by newer ones, not queued behind them.
+        app.ui.tab = "MANAGE".into();
+        bridge.tick_at(&mut app, &ctx, at(550));
+        app.ui.tab = "ANNOTATE".into();
+        bridge.tick_at(&mut app, &ctx, at(650));
+        assert_eq!(left(&bridge), [json!({"t": "context", "ids": ["annotate", "design"]})]);
+        // A new connection hears everything again.
+        bridge.shared.lock().unwrap().generation += 1;
+        bridge.tick_at(&mut app, &ctx, at(660));
+        assert_eq!(left(&bridge).len(), 2);
+    }
+
+    #[test]
+    fn without_state_1_in_its_hello_a_device_app_hears_nothing_more() {
+        let (mut bridge, _woken) = asking_bridge();
+        let (mut app, ctx) = connected_app(&bridge);
+        feed(&mut bridge.shared.lock().unwrap(), &mut Mode::default(), "{\"t\":\"hello\",\"server\":\"MAKMOUSE\"}\n");
+        assert!(!bridge.shared.lock().unwrap().state, "a hello without it takes the state back");
+        for state in ["0", "true", "\"1\"", "-1", "null"] {
+            feed(&mut bridge.shared.lock().unwrap(), &mut Mode::default(), &format!("{{\"t\":\"hello\",\"state\":{state}}}\n"));
+            assert!(!bridge.shared.lock().unwrap().state, "{state}");
+        }
+        bridge.tick_at(&mut app, &ctx, Instant::now());
+        assert!(left(&bridge).is_empty());
+        feed(&mut bridge.shared.lock().unwrap(), &mut Mode::default(), "{\"t\":\"hello\",\"state\":1}\n");
+        bridge.tick_at(&mut app, &ctx, Instant::now());
+        assert_eq!(left(&bridge).len(), 2);
+    }
+
+    /// A device app on a loopback port: SolidCraft's hello, then nothing until the app asks for the
+    /// state; then the state lines, and a change as it happens. Port 0 lets the system choose a
+    /// free port.
+    #[test]
+    fn a_device_app_that_asks_hears_the_state_over_the_connection() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut bridge = NavBridge::inactive();
+        let (mut app, ctx) = connected_app(&bridge);
+        app.preferences.nav_bridge_port = port;
+        let client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        {
+            let mut shared = bridge.shared.lock().unwrap();
+            shared.wanted = Some(port);
+            shared.connected = None;
+        }
+        let worker = {
+            let shared = Arc::clone(&bridge.shared);
+            std::thread::spawn(move || serve(client, port, &Context::default(), &shared))
+        };
+        let mut from_app = BufReader::new(server.try_clone().unwrap());
+        let mut read_line = || {
+            let mut line = String::new();
+            from_app.read_line(&mut line).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        assert_eq!(read_line()["t"], "hello");
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        wait_for("the connection", || bridge.shared.lock().is_ok_and(|s| s.wake.is_some()));
+        // Frames before the app asks leave nothing to send.
+        bridge.tick_at(&mut app, &ctx, at(0));
+        server.write_all(b"{\"t\":\"hello\",\"server\":\"Open Orbital\",\"state\":1}\n").unwrap();
+        wait_for("the request", || bridge.shared.lock().is_ok_and(|s| s.state));
+        bridge.tick_at(&mut app, &ctx, at(16));
+        // The first line after the hello is the state: nothing went before it.
+        assert_eq!(read_line(), json!({"t": "context", "ids": ["model", "design"]}));
+        let off = read_line();
+        assert_eq!(off["t"], "unavailable");
+        assert!(off["commands"].as_array().is_some_and(|commands| commands.contains(&json!("sketch.line"))));
+        app.ui.tab = "INSPECT".into();
+        bridge.tick_at(&mut app, &ctx, at(116));
+        assert_eq!(read_line(), json!({"t": "context", "ids": ["inspect", "design"]}));
+        // The app going away ends the connection, writer and all.
+        drop(from_app);
+        drop(server);
+        worker.join().unwrap();
+        let after = bridge.shared.lock().unwrap();
+        assert!(after.wake.is_none() && !after.state && after.outbox.context.is_none());
+    }
+
+    /// A device app that stops reading ends the connection once a state line has waited
+    /// [`WRITE_WAIT`] for it: the writer shuts the stream, and the reader stops as on a failed read.
+    #[test]
+    fn a_failed_write_ends_the_connection() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let shared = Arc::new(Mutex::new(Shared { wanted: Some(port), ..Default::default() }));
+        let client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        // The device app stays connected and never reads.
+        let (_server, _) = listener.accept().unwrap();
+        let worker = {
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || serve(client, port, &Context::default(), &shared))
+        };
+        wait_for("the connection", || shared.lock().is_ok_and(|s| s.wake.is_some()));
+        let many: Vec<String> = (0..600).map(|n| format!("family.command.{n:03}")).collect();
+        let line = unavailable_line(&many.iter().map(String::as_str).collect::<Vec<_>>());
+        let deadline = Instant::now() + WRITE_WAIT * 5;
+        while !worker.is_finished() {
+            assert!(Instant::now() < deadline, "the connection did not end");
+            if let Ok(mut shared) = shared.lock() {
+                shared.outbox.unavailable = Some(line.clone());
+                if let Some(wake) = &shared.wake {
+                    let _ = wake.try_send(());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        worker.join().unwrap();
+        let after = shared.lock().unwrap();
+        assert!(after.wake.is_none() && after.connected.is_none() && after.wanted == Some(port), "still wanted, so the reader connects again");
     }
 
     /// `view` shows the standard view as the 3D mouse key set to it does, and only with the bridge on.

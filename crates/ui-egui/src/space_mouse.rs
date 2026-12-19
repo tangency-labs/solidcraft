@@ -514,9 +514,30 @@ pub(crate) fn run_button_job(app: &mut SolveApp, job: &ButtonJob, modifiers: egu
 /// The display greys what this is false for, so it shows what the keys do.
 pub fn job_runs_now(app: &SolveApp, job: &ButtonJob) -> bool {
     match job {
-        ButtonJob::Command(id) => solidcraft_engine::find_command(id).is_some_and(|c| c.info(&app.session).enabled),
+        ButtonJob::Command(id) => solidcraft_engine::find_command(id).is_some_and(|c| command_runs_now(app, c)),
         ButtonJob::Settings | ButtonJob::View(_) | ButtonJob::Key(_) => true,
     }
+}
+
+/// Whether `command` would start now: the engine allows it in the current state, the check that
+/// decides whether the toolbar shows it enabled ([`solidcraft_engine::CommandSpec::allowed`]).
+fn command_runs_now(app: &SolveApp, command: &solidcraft_engine::CommandSpec) -> bool {
+    command.allowed(&app.session).is_ok()
+}
+
+/// The commands a device app may put on its keys that would not start now ([`job_runs_now`]
+/// false for them), in catalogue order. A device app on the navigation bridge greys these keys.
+/// The commands looked at are the ribbons' (a ribbon tab of their own, or a place the design
+/// ribbon gives them, [`crate::workspace::destination`]), except planned ones, which never run:
+/// the whole catalogue also holds commands only scripts and agents use, and the drawing commands
+/// alone would not fit the bridge's line.
+pub fn commands_not_running_now(app: &SolveApp) -> Vec<&'static str> {
+    solidcraft_engine::command_specs()
+        .into_iter()
+        .filter(|command| command.planned.is_none() && (!command.tab.is_empty() || crate::workspace::destination(command).is_some()))
+        .filter(|command| !command_runs_now(app, command))
+        .map(|command| command.id)
+        .collect()
 }
 
 /// Whether `job` acts as a held keyboard modifier rather than a standalone action.
@@ -1474,6 +1495,20 @@ mod tests {
         assert!(!job_runs_now(&app, &ButtonJob::Command("no.such.command".into())));
         for job in [ButtonJob::Settings, ButtonJob::View("top".into()), ButtonJob::Key(ButtonKey::Esc)] {
             assert!(job_runs_now(&app, &job), "{job:?}");
+        }
+    }
+
+    /// The commands that would not start now are ribbon commands a key would not run: the sketch
+    /// tools without a sketch, never a planned command.
+    #[test]
+    fn the_commands_not_running_now_are_the_ones_a_key_would_not_run() {
+        let app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        let off = commands_not_running_now(&app);
+        assert!(off.contains(&"sketch.line") && !off.contains(&"edit.undo"), "{off:?}");
+        for id in &off {
+            let command = solidcraft_engine::find_command(id).unwrap();
+            assert!(command.planned.is_none() && !job_runs_now(&app, &ButtonJob::Command((*id).into())), "{id}");
+            assert!(!command.tab.is_empty() || crate::workspace::destination(command).is_some(), "{id} is on a ribbon");
         }
     }
 
