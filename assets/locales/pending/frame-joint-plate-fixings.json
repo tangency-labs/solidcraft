@@ -1,0 +1,82 @@
+{
+  "ar": {
+    "ui.joint_plate.fixing": "التثبيت",
+    "ui.joint_plate.rivet": "برشام",
+    "ui.joint_plate.setscrew": "برغي ملولب",
+    "ui.joint_plate.plug_weld": "لحام سدادي",
+    "ui.joint_plate.thread": "اللولبة",
+    "ui.joint_plate.rivet_hole": "ثقب البرشام",
+    "ui.joint_plate.plug_diameter": "قطر السدادة",
+    "ui.joint_plate.steel": "درجة الفولاذ"
+  },
+  "de": {
+    "ui.joint_plate.fixing": "Befestigung",
+    "ui.joint_plate.rivet": "Niet",
+    "ui.joint_plate.setscrew": "Gewindeschraube",
+    "ui.joint_plate.plug_weld": "Lochschweißung",
+    "ui.joint_plate.thread": "Gewinde",
+    "ui.joint_plate.rivet_hole": "Nietloch",
+    "ui.joint_plate.plug_diameter": "Lochschweißdurchmesser",
+    "ui.joint_plate.steel": "Stahlsorte"
+  },
+  "en": {
+    "ui.joint_plate.fixing": "Fixing",
+    "ui.joint_plate.rivet": "Rivet",
+    "ui.joint_plate.setscrew": "Setscrew",
+    "ui.joint_plate.plug_weld": "Plug Weld",
+    "ui.joint_plate.thread": "Thread",
+    "ui.joint_plate.rivet_hole": "Rivet Hole",
+    "ui.joint_plate.plug_diameter": "Plug Diameter",
+    "ui.joint_plate.steel": "Steel Grade"
+  },
+  "he": {
+    "ui.joint_plate.fixing": "קיבוע",
+    "ui.joint_plate.rivet": "מסמרת",
+    "ui.joint_plate.setscrew": "בורג מוברג",
+    "ui.joint_plate.plug_weld": "ריתוך פקק",
+    "ui.joint_plate.thread": "הברגה",
+    "ui.joint_plate.rivet_hole": "חור מסמרת",
+    "ui.joint_plate.plug_diameter": "קוטר פקק",
+    "ui.joint_plate.steel": "דרגת פלדה"
+  },
+  "ja": {
+    "ui.joint_plate.fixing": "締結方法",
+    "ui.joint_plate.rivet": "リベット",
+    "ui.joint_plate.setscrew": "タップねじ止め",
+    "ui.joint_plate.plug_weld": "栓溶接",
+    "ui.joint_plate.thread": "ねじ",
+    "ui.joint_plate.rivet_hole": "リベット穴",
+    "ui.joint_plate.plug_diameter": "栓径",
+    "ui.joint_plate.steel": "鋼種"
+  },
+  "ko": {
+    "ui.joint_plate.fixing": "체결 방식",
+    "ui.joint_plate.rivet": "리벳",
+    "ui.joint_plate.setscrew": "탭 볼트",
+    "ui.joint_plate.plug_weld": "플러그 용접",
+    "ui.joint_plate.thread": "나사",
+    "ui.joint_plate.rivet_hole": "리벳 구멍",
+    "ui.joint_plate.plug_diameter": "플러그 지름",
+    "ui.joint_plate.steel": "강종"
+  },
+  "vi": {
+    "ui.joint_plate.fixing": "Cách liên kết",
+    "ui.joint_plate.rivet": "Đinh tán",
+    "ui.joint_plate.setscrew": "Vít ren",
+    "ui.joint_plate.plug_weld": "Hàn nút",
+    "ui.joint_plate.thread": "Ren",
+    "ui.joint_plate.rivet_hole": "Lỗ đinh tán",
+    "ui.joint_plate.plug_diameter": "Đường kính nút",
+    "ui.joint_plate.steel": "Mác thép"
+  },
+  "zh": {
+    "ui.joint_plate.fixing": "紧固方式",
+    "ui.joint_plate.rivet": "铆钉",
+    "ui.joint_plate.setscrew": "螺钉",
+    "ui.joint_plate.plug_weld": "塞焊",
+    "ui.joint_plate.thread": "螺纹",
+    "ui.joint_plate.rivet_hole": "铆钉孔",
+    "ui.joint_plate.plug_diameter": "塞焊直径",
+    "ui.joint_plate.steel": "钢材牌号"
+  }
+}

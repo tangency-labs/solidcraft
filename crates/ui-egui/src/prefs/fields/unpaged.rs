@@ -80,6 +80,9 @@ macro_rules! unpaged_preferences {
             /// Preferences page shows or resets it. Off (the default): a new Hole opens with the usual
             /// defaults (or the session's, with `remember_dialog_values`).
             hole_remember: bool = false;
+            /// Company joint rule sets, offered by the Joint Plate dialog of every design in this profile
+            /// (#21885). No page reset discards this user-authored library.
+            joint_rule_sets: crate::joint_rule_sets::Library = crate::joint_rule_sets::Library::default();
             /// The user's library places, in the order their libraries are used, after the built-in library
             /// and My Library (`library_places`). Changed through `library.places.*`; no page reset
             /// discards them.

@@ -2,8 +2,11 @@
 //! the joint point at the origin: its outline round the members' ends (straight or on one circle,
 //! set back and with its corners cut), the half-plane clip of a boundary of lines and arcs, the
 //! runs of that boundary on the members, the members' side edges under it, hole centre runs along
-//! a member, and the area on one member and a packer's pieces. SolidCraft's joint plate layout
-//! (#21885) calls it and keeps the plate's choices: which members, rule values, refusal text.
+//! a member, the area on one member and a packer's pieces, and the crossings of members' lines and
+//! the lines through a point (a frame's joints), a point on a hole's bore, the sections of the
+//! tools that bevel the plate's edge along a run, and a run's points on a plane. SolidCraft's joint
+//! plate layout (#21885) calls it and keeps the plate's choices: which members, rule values,
+//! refusal text.
 //!
 //! A member's body is a [`Strip`]: a band of its width about a line, from its start out (both ways
 //! for a member running through the joint). Every function takes plain values and returns a
@@ -23,7 +26,7 @@ use cad_values::{Loop2, Plane, Seg2, Vec2, Vec3};
 
 use crate::det;
 use crate::prelude::*;
-use crate::vector::triple_product;
+use crate::vector::{triple_product, unit_ortho_vectors};
 
 /// Distances (mm) this small are none: a point this close to a clipping line is on it, and a
 /// piece of a segment this short is dropped.
@@ -1050,5 +1053,327 @@ pub fn circle_loops(centres: &[Vec2], radius: f64) -> Vec<Loop2> {
                 sweep: -TAU,
             }],
         })
+        .collect()
+}
+
+/// The meets of every pair of `lines` (each its two ends and its unit direction, a later line
+/// after an earlier one) that lie on both, or past an end of either by less than `tol`, measured
+/// along each line: two branches that start just short of where their lines meet meet there.
+/// Parallel pairs (and directions not finite) give none.
+#[must_use]
+pub fn line_meets_inside(lines: &[(Vec2, Vec2, Vec2)], tol: f64) -> Vec<Vec2> {
+    let inside = |x: Vec2, a: Vec2, b: Vec2, u: Vec2| {
+        let t = (x - a).dot(u);
+        t > -tol && t < (b - a).dot(u) + tol
+    };
+    let mut out = Vec::new();
+    for (k, &(a, b, u)) in lines.iter().enumerate() {
+        for &(c, d, v) in lines.iter().skip(k + 1) {
+            if let Some(x) = lines_meet(a, u, c, v)
+                && inside(x, a, b, u)
+                && inside(x, c, d, v)
+            {
+                out.push(x);
+            }
+        }
+    }
+    out
+}
+
+/// The indices, ascending, of the segments of `lines` (each its two ends) passing within `tol` of
+/// `x`; none for an `x` that is not finite.
+#[must_use]
+pub fn lines_near(lines: &[(Vec2, Vec2)], x: Vec2, tol: f64) -> Vec<usize> {
+    lines
+        .iter()
+        .enumerate()
+        .filter(|&(_, &(a, b))| seg_distance(&Seg2::Line { a, b }, x) <= tol)
+        .map(|(k, _)| k)
+        .collect()
+}
+
+/// The distance from each of `points` to `at`.
+#[must_use]
+pub fn distances_to(points: &[Vec2], at: Vec2) -> Vec<f64> {
+    points.iter().map(|p| p.distance(at)).collect()
+}
+
+/// A point on the bore of `radius` drilled along the unit `dir` from `origin`, half way through
+/// `depth` (a range along `dir`): `radius` off the axis, across it on [`unit_ortho_vectors`]' second
+/// axis. `None` for a direction that is zero or not finite.
+#[must_use]
+pub fn bore_point(origin: Vec3, dir: Vec3, radius: f64, depth: (f64, f64)) -> Option<Vec3> {
+    if !(dir.x.is_finite() && dir.y.is_finite() && dir.z.is_finite()) {
+        return None;
+    }
+    let [_, across, _] = unit_ortho_vectors(dir.into(), None).ok()?;
+    Some(origin + dir * (0.5 * (depth.0 + depth.1)) + Vec3::from(across) * radius)
+}
+
+/// How the bevel tools along two pieces of a run meet, where one ends and the next starts
+/// ([`bevel_join`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BevelJoin {
+    /// Each ends square (radially, on an arc) at the corner.
+    Square,
+    /// They meet on the vertical plane through the corner along `m`: the point `w` in from both
+    /// edges is the corner plus `w m`.
+    Mitre(Vec2),
+}
+
+/// How the tools along `a` and `b` meet where `a` ends and `b` starts, `inward` 1 when the plate
+/// lies left of the pieces and -1 when right, for a bevel `width` wide: two lines mitre, unless the
+/// corner is reflex and the mitre reaches past the corner further than either piece is long; at
+/// any corner touching an arc both end square. `None` when the run turns straight back, 1 plus the
+/// cosine of its turn at most `hairpin` (or a tangent is not finite: a piece of no length).
+///
+/// At a convex corner touching an arc, square ends are exact: inside the plate, a point nearest
+/// the line lies behind the line's square end, a point nearest the arc ahead of its radial end,
+/// and the bevel's depth goes with that distance alone. Running either tool on past the corner
+/// would cut beside the other piece's edge where the kink is small.
+#[must_use]
+pub fn bevel_join(a: &Seg2, b: &Seg2, inward: f64, width: f64, hairpin: f64) -> Option<BevelJoin> {
+    let (ta, tb) = (seg_tangent(a, 1.0), seg_tangent(b, 0.0));
+    let dot = ta.dot(tb);
+    if dot.is_nan() || 1.0 + dot <= hairpin {
+        return None;
+    }
+    if !matches!((a, b), (Seg2::Line { .. }, Seg2::Line { .. })) {
+        return Some(BevelJoin::Square);
+    }
+    let m = (ta.perp() + tb.perp()) * (inward / (1.0 + dot));
+    // At a reflex corner the mitre runs each tool on past the corner by width tan(turn / 2), a
+    // spike into the plate that grows without bound as the turn nears a half turn. The shorter
+    // piece's length is only a cap on that spike, not where it stops fitting: past it both tools
+    // end square instead (a small notch).
+    let reach = width * m.dot(ta).abs();
+    let reflex = inward * ta.cross(tb) < 0.0;
+    Some(if reflex && reach > seg_length(a).min(seg_length(b)) {
+        BevelJoin::Square
+    } else {
+        BevelJoin::Mitre(m)
+    })
+}
+
+/// `segs` with each piece that carries straight on from the one before joined to it: a line along
+/// the same line ([`PARALLEL`]), an arc round the same circle ([`EPS`]) the same way, within a
+/// turn.
+#[must_use]
+pub fn joined_pieces(segs: &[Seg2]) -> Vec<Seg2> {
+    let mut out: Vec<Seg2> = Vec::new();
+    for &s in segs {
+        let merged = match (out.last().copied(), s) {
+            (Some(p @ Seg2::Line { a, .. }), Seg2::Line { b, .. })
+                if seg_tangent(&p, 1.0).cross(seg_tangent(&s, 0.0)).abs() <= PARALLEL
+                    && seg_tangent(&p, 1.0).dot(seg_tangent(&s, 0.0)) > 0.0 =>
+            {
+                Some(Seg2::Line { a, b })
+            }
+            (
+                Some(Seg2::Arc {
+                    center,
+                    radius,
+                    start,
+                    sweep,
+                }),
+                Seg2::Arc {
+                    center: c,
+                    radius: r,
+                    sweep: more,
+                    ..
+                },
+            ) if center.distance(c) <= EPS
+                && (radius - r).abs() <= EPS
+                && sweep * more > 0.0
+                && (sweep + more).abs() <= TAU + EPS =>
+            {
+                Some(Seg2::Arc {
+                    center,
+                    radius,
+                    start,
+                    sweep: sweep + more,
+                })
+            }
+            _ => None,
+        };
+        match (merged, out.last_mut()) {
+            (Some(m), Some(last)) => *last = m,
+            _ => out.push(s),
+        }
+    }
+    out
+}
+
+/// The plane through `o` on `p` whose x is `p`'s direction `x` (unit) and whose y is `p`'s normal.
+/// Nothing is checked: a zero or non-unit `x`, or a `p` that isn't orthonormal, gives a plane that
+/// isn't orthonormal either ([`plane_is_orthonormal`] tells).
+#[must_use]
+pub fn upright_plane(p: &Plane, o: Vec2, x: Vec2) -> Plane {
+    let (fx, fy, n) = (p.x, p.y, p.normal());
+    Plane {
+        origin: plane_point(p, o, 0.0),
+        x: fx * x.x + fy * x.y,
+        y: n,
+    }
+}
+
+/// A bevel's cross-section, counter-clockwise, in a plane whose x runs across the edge and whose y
+/// is the height: the edge at x = `edge` from the land's end at `land_z` to the face at `face_z`,
+/// the bevel reaching x = `inner` on that face.
+#[must_use]
+pub fn wedge_triangle(land_z: f64, face_z: f64, edge: f64, inner: f64) -> Loop2 {
+    let p = |x, y| Vec2::new(x, y);
+    let (a, b, c) = (p(edge, land_z), p(edge, face_z), p(inner, face_z));
+    // Counter-clockwise when the face is above the land and the bevel reaches toward -x, or
+    // the face is below it and the bevel reaches toward +x.
+    let corners = if (face_z - land_z) * (inner - edge) < 0.0 {
+        [a, b, c]
+    } else {
+        [a, c, b]
+    };
+    Loop2 {
+        segs: corners
+            .iter()
+            .zip(corners.iter().cycle().skip(1))
+            .map(|(&a, &b)| Seg2::Line { a, b })
+            .collect(),
+    }
+}
+
+/// One section of a bevel tool: a plane standing on the plate's plane ([`upright_plane`]) and the
+/// [`wedge_triangle`] in it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolSection {
+    /// The section's plane: x across the edge, y the plate's normal.
+    pub plane: Plane,
+    /// The triangle, counter-clockwise.
+    pub profile: Loop2,
+}
+
+/// The two end sections of the bevel tool along the line from `a` to `b` on `p`, a loft between
+/// them, its ends meeting the pieces before and after as `start` and `end` say ([`bevel_join`]), the
+/// bevel `width` wide from `land_z` to `face_z` ([`wedge_triangle`]), the plate lying left of the
+/// line for `inward` 1 and right for -1. `None` for a line of no length (or not finite).
+///
+/// A mitre at a convex corner shortens the tool's inner edge. Where that leaves it under half the
+/// piece, the tool ends square at the corner instead, which cuts exactly the same there (the two
+/// pieces' bevels overlap).
+#[must_use]
+pub fn line_tool_sections(
+    p: &Plane,
+    a: Vec2,
+    b: Vec2,
+    start: BevelJoin,
+    end: BevelJoin,
+    land_z: f64,
+    face_z: f64,
+    width: f64,
+    inward: f64,
+) -> Option<[ToolSection; 2]> {
+    let len = a.distance(b);
+    if !(len > 0.0 && len.is_finite()) {
+        return None;
+    }
+    let d = (b - a) / len;
+    let l = d.perp() * inward;
+    let w = width;
+    // Each end's section: its edge vertex on the plane, and the step in from the edge per mm of
+    // the bevel's width.
+    let at = |q: Vec2, j: BevelJoin| match j {
+        BevelJoin::Square => (q, l),
+        BevelJoin::Mitre(m) => (q, m),
+    };
+    let (mut s, mut e) = (at(a, start), at(b, end));
+    let along = |(o, v): (Vec2, Vec2)| (o - a).dot(d) + w * v.dot(d);
+    if along(e) - along(s) < 0.5 * len {
+        if s.1.dot(d) > 0.0 {
+            s = (a, l);
+        }
+        if e.1.dot(d) < 0.0 {
+            e = (b, l);
+        }
+    }
+    let section = |(o, v): (Vec2, Vec2)| {
+        let k = v.length();
+        ToolSection {
+            plane: upright_plane(p, o, v / k),
+            profile: wedge_triangle(land_z, face_z, 0.0, w * k),
+        }
+    };
+    Some([section(s), section(e)])
+}
+
+/// The profile section of the bevel tool along the arc about `center` of `radius` from angle
+/// `start` sweeping `sweep` on `p`, revolved about `p`'s normal through `center` (in the
+/// section's plane, the axis through its origin along its y) by `|sweep|` toward the section's
+/// normal, its ends radial; the bevel `width` wide from `land_z` to `face_z`
+/// ([`wedge_triangle`]), the plate lying left of the arc for `inward` 1 and right for -1. The
+/// section stands at the arc's higher angle, from which a turn toward its normal runs clockwise.
+/// `None` when the plate lies toward the centre and the arc is no wider than the bevel. Other
+/// numbers are not checked: a radius or angle that is not finite gives a section that isn't
+/// either.
+#[must_use]
+pub fn arc_tool_section(
+    p: &Plane,
+    center: Vec2,
+    radius: f64,
+    start: f64,
+    sweep: f64,
+    land_z: f64,
+    face_z: f64,
+    width: f64,
+    inward: f64,
+) -> Option<ToolSection> {
+    let w = width;
+    // The plate lies toward the centre.
+    let toward = inward * sweep > 0.0;
+    if toward && radius <= w {
+        return None;
+    }
+    let at = start + sweep.max(0.0);
+    let inner = if toward { radius - w } else { radius + w };
+    Some(ToolSection {
+        plane: upright_plane(p, center, Vec2::new(det::cos(at), det::sin(at))),
+        profile: wedge_triangle(land_z, face_z, radius, inner),
+    })
+}
+
+/// The pieces `segs` (each starting where the one before ends) on `p`, as one string of points:
+/// each line's ends, and along each arc enough points that no chord strays more than `tolerance`
+/// from it, its ends exact. `None` for more than `max` points (or a count that is not a number).
+/// Any other segment gives its ends only, as its chord; an arc of a NaN radius gives NaN points;
+/// no `segs` give no points.
+#[must_use]
+pub fn seg_points(p: &Plane, segs: &[Seg2], tolerance: f64, max: usize) -> Option<Vec<Vec3>> {
+    // An arc's steps each turn at most 2 acos(1 - tol / radius): a chord's sagitta is within tol.
+    let steps: Vec<f64> = segs
+        .iter()
+        .map(|s| match *s {
+            Seg2::Arc { radius, sweep, .. } => {
+                let most = 2.0 * det::acos((1.0 - tolerance / radius).max(-1.0));
+                (sweep.abs() / most).ceil().max(1.0)
+            }
+            _ => 1.0,
+        })
+        .collect();
+    let total = 1.0 + steps.iter().sum::<f64>();
+    // A huge radius's step of none gives a NaN or an infinity.
+    if total.is_nan() || total > max as f64 {
+        return None;
+    }
+    let at = |q: Vec2| plane_point(p, q, 0.0);
+    let mut out: Vec<Vec3> = segs.first().map(|s| at(s.start())).into_iter().collect();
+    for (seg, &n) in segs.iter().zip(&steps) {
+        out.extend((1..n as usize).map(|k| at(seg.point_at(k as f64 / n))));
+        out.push(at(seg.end()));
+    }
+    Some(out)
+}
+
+/// The middle of each of `segs` on `p`.
+#[must_use]
+pub fn seg_midpoints(p: &Plane, segs: &[Seg2]) -> Vec<Vec3> {
+    segs.iter()
+        .map(|s| plane_point(p, s.point_at(0.5), 0.0))
         .collect()
 }

@@ -9,7 +9,7 @@
 //! | [`clip_half_plane`] | the part of a boundary of lines and arcs on one side of a line        |
 //! | [`holes`]           | the hole centres along each member inside the plate                   |
 //! | [`fit_reaches`]     | the shortest reaches that give each member its hole count             |
-//! | [`edge_runs`]       | the plate's edge lying on members' faces (the weld runs)              |
+//! | [`edge_runs`]       | the plate's edge lying on members' faces                              |
 //! | [`overhang_runs`]   | members' side edges under the plate, off its edge                     |
 //! | [`contact_area`]    | the area of the plate lying on one member's face                      |
 //! | [`packer_region`]   | the packer under the plate on one member                              |
@@ -17,11 +17,17 @@
 //! | [`hole_loops`]      | the hole circles, clockwise, for subtracting from packers             |
 //! | [`plate_region`]    | the plate's boundary less its hole circles                            |
 //! | [`joint_frame`]     | J and the plate's frame, where the members' lines meet on a face      |
+//! | [`find_joints`]     | every joint in a face's plane: the sets of lines meeting at a point   |
 //! | [`axes`]            | a member line's direction at J, through or a branch, and its frame    |
 //! | [`laid`]            | the layout member from its body's bounds in that frame                |
 //! | [`lifted`]          | a frame moved along its normal: a plate's or a packer's plane         |
 //! | [`levels`]          | the plates' heights and ranges and each member's gap under them       |
 //! | [`thin_gaps`]       | the gaps too thin for a packer                                        |
+//! | [`hole_cuts`]       | each hole's axis and the plate, wall and pilot depths it passes       |
+//! | [`bore_point`]      | a point on a hole's bore, within a depth range along its axis         |
+//! | [`bevel_tools`]     | the solids that, cut from the plate, bevel its edge along runs        |
+//! | [`run_points`]      | a run's pieces as points in 3D at a height, for drawing               |
+//! | [`edge_points`]     | a point inside each boundary piece at a height, for picking its edge  |
 //!
 //! The geometry is SolidCore's, in `cad_geom::plate_layout`: this module holds the plate's
 //! choices (its members, the rule values and limits it lays out with, its checks and the words of
@@ -34,9 +40,11 @@
 use std::f64::consts::{PI, TAU};
 
 use cad_geom::Aabb3;
+use cad_geom::det;
 use cad_geom::plate_layout::{
-    self, Arm, CornerCut, EPS, LineInPlane, OutlineLimits, OutlineRefused, OutlineShape, Strip, any_pair_within, circle_loops, line_at_origin,
-    lines_pass_near, meets_mean, member_frame, plane_is_orthonormal, plane_point, seg_distance, seg_length, strip_point,
+    self, Arm, BevelJoin, CornerCut, EPS, LineInPlane, OutlineLimits, OutlineRefused, OutlineShape, Strip, any_pair_within, circle_loops,
+    distances_to, line_at_origin, line_meets_inside, lines_near, lines_pass_near, meets_mean, member_frame, plane_is_orthonormal, plane_point,
+    seg_distance, seg_length, strip_point,
 };
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_math::prelude::*;
@@ -306,10 +314,51 @@ const MIN_HOLE: f64 = 1.0;
 pub enum Band {
     /// Within the flat face: `flat / 2 - d0 / 2`.
     Flat,
-    /// Within the whole width (plug welds): `width / 2 - d0 / 2`.
+    /// Within the whole width: `width / 2 - d0 / 2`.
     Whole,
     /// Within the whole width less a side distance (timber): `width / 2 - x`.
     WholeLess(f64),
+}
+
+impl Band {
+    /// How far either side of `m`'s axis the centre of a hole `d0` wide may sit; negative where
+    /// none may.
+    fn limit(self, m: &Member, d0: f64) -> f64 {
+        match self {
+            Band::Flat => 0.5 * (m.flat - d0),
+            Band::Whole => 0.5 * (m.width - d0),
+            Band::WholeLess(x) => 0.5 * m.width - x,
+        }
+    }
+
+    /// Why a hole `d0` wide can't go on `m` within this band, if it can't: a hole as wide as the
+    /// flat face ([`Band::Flat`]) or the member, or wider; or, for [`Band::WholeLess`] (whose
+    /// centres may sit on the axis), a side distance over half the member's width, not finite or
+    /// under half the hole's diameter. [`holes`] reads only the band's limit, so it leaves a
+    /// member without holes only where that is negative; a caller with typed sizes refuses every
+    /// misfit by this reason.
+    pub fn misfit(self, m: &Member, d0: f64) -> Option<&'static str> {
+        let limit = self.limit(m, d0);
+        // Written so a NaN misfits too.
+        let fits = match self {
+            Band::Flat | Band::Whole => limit > 0.0,
+            Band::WholeLess(x) => {
+                // A side distance under half the hole would let the hole break out of the side.
+                if !(x.is_finite() && x >= 0.5 * d0) {
+                    return Some("a side distance not finite or under half the hole's diameter");
+                }
+                limit >= 0.0 && d0 < m.width
+            }
+        };
+        if fits {
+            return None;
+        }
+        Some(match self {
+            Band::Flat => "a hole as wide as a member's flat face, or wider",
+            Band::Whole => "a hole as wide as a member, or wider",
+            Band::WholeLess(_) => "a hole as wide as a member, or a side distance over half a member's width",
+        })
+    }
 }
 
 /// The hole lines along each member.
@@ -442,11 +491,7 @@ pub fn holes(members: &[Member], boundary: &Loop2, spec: &HoleSpec) -> Result<Ve
     for (mi, m) in members.iter().enumerate() {
         let strip = m.strip();
         let at = |along: f64, across: f64| strip_point(&strip, along, across);
-        let band_lim = match band {
-            Band::Flat => 0.5 * (m.flat - d0),
-            Band::Whole => 0.5 * (m.width - d0),
-            Band::WholeLess(x) => 0.5 * m.width - x,
-        };
+        let band_lim = band.limit(m, d0);
         // A through member ignores branches.
         let others: Vec<Strip> =
             members.iter().enumerate().filter(|&(qi, q)| qi != mi && (q.through || !m.through)).map(|(_, q)| q.strip()).collect();
@@ -688,19 +733,24 @@ fn check_boundary(boundary: &Loop2) -> Result<()> {
     if !boundary.segs.iter().all(|s| matches!(s, Seg2::Line { .. } | Seg2::Arc { .. })) {
         return Err(invalid("not supported yet: a boundary of segments other than lines and arcs"));
     }
+    if !boundary.segs.iter().all(seg_ok) {
+        return Err(invalid("a boundary number that is not finite or out of range"));
+    }
+    Ok(())
+}
+
+/// Whether `seg` is a line with finite ends or an arc with a finite centre and start, a finite
+/// positive radius and a sweep of at most a turn.
+fn seg_ok(seg: &Seg2) -> bool {
     let finite = |p: Point2| p.x.is_finite() && p.y.is_finite();
     // Written so a NaN refuses too.
-    let ok = |seg: &Seg2| match *seg {
+    match *seg {
         Seg2::Line { a, b } => finite(a) && finite(b),
         Seg2::Arc { center, radius, start, sweep } => {
             finite(center) && radius.is_finite() && radius > 0.0 && start.is_finite() && sweep.abs() <= TAU + EPS
         }
         _ => false,
-    };
-    if !boundary.segs.iter().all(ok) {
-        return Err(invalid("a boundary number that is not finite or out of range"));
     }
-    Ok(())
 }
 
 /// The parts of the plate's edge lying on a member's face; a point on several faces counts for
@@ -1008,6 +1058,81 @@ pub fn joint_frame(face: &Frame, lines: &[(Point3, Point3)]) -> Result<JointFram
     Ok(JointFrame { frame: Frame { origin: plane_point(&plane, j, 0.0).to_array(), x_axis: face.x_axis, y_axis: face.y_axis } })
 }
 
+/// Most member lines in the face's plane [`find_joints`] searches for joints.
+pub const MAX_FIND_LINES: usize = 512;
+
+/// Most member lines [`find_joints`] takes, in any plane: only those in the face's plane are
+/// searched, so a frame with many more members than one plane holds still lists its joints.
+pub const MAX_FIND_INPUT: usize = 8192;
+
+/// The joints in `face`'s plane: each a set of line indices, ascending.
+///
+/// A line takes part when it is finite and within 1e6 mm, has length, lies parallel to the face
+/// and both its ends lie between −[`MEET_TOLERANCE`] and `band` + [`MEET_TOLERANCE`] below the
+/// face's plane (along −n, n = x × y); other lines are skipped. The candidate points, in the
+/// plane, are every end of a taking-part line and every meet of two non-parallel ones lying on
+/// both, or past an end by less than [`MEET_TOLERANCE`]. A candidate's joint is every taking-part
+/// line passing within [`MEET_TOLERANCE`] of it; one of 2 to [`MAX_MEMBERS`] lines is kept when
+/// [`joint_frame`] and [`axes`] take its lines, as a plate's evaluation does. Joints are
+/// deduplicated by their index set, each at its candidate point nearest `near` projected into the
+/// plane, and sorted by that distance, ties by the index set.
+///
+/// # Errors
+///
+/// `InvalidInput` for a `face` whose axes are not orthonormal, more than [`MAX_FIND_INPUT`]
+/// lines, more than [`MAX_FIND_LINES`] of them taking part, a `band` not finite or not in
+/// (0, 1e6] mm, and a `near` not finite or past 1e6 mm.
+pub fn find_joints(face: &Frame, lines: &[(Point3, Point3)], band: f64, near: Point3) -> Result<Vec<Vec<usize>>> {
+    let plane = face.to_plane();
+    if !plane_is_orthonormal(&plane) {
+        return Err(invalid("a face frame that is not orthonormal"));
+    }
+    if lines.len() > MAX_FIND_INPUT {
+        return Err(invalid("more than 8192 lines to search for joints"));
+    }
+    if !(band.is_finite() && band > 0.0 && band <= MAX_COORD) {
+        return Err(invalid("a band not finite or not in (0, 1e6] mm"));
+    }
+    if !near.to_array().iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD) {
+        return Err(invalid("a near point not finite or past 1e6 mm"));
+    }
+    // A NaN depth is outside the range, so a line not finite is skipped here or by `in_plane`.
+    let deep_enough = |p: Point3| (-MEET_TOLERANCE..=band + MEET_TOLERANCE).contains(&-plane.height(p));
+    let flat: Vec<(usize, Point2, Point2, Vec2)> = lines
+        .iter()
+        .enumerate()
+        .filter(|&(_, &(a, b))| deep_enough(a) && deep_enough(b))
+        .filter_map(|(i, &l)| in_plane(face, l).ok().map(|(a, b, u)| (i, a, b, u)))
+        .collect();
+    if flat.len() > MAX_FIND_LINES {
+        return Err(invalid("more than 512 lines in the face's plane to search for joints"));
+    }
+    let ends: Vec<(Point2, Point2)> = flat.iter().map(|&(_, a, b, _)| (a, b)).collect();
+    let mut candidates: Vec<Point2> = ends.iter().flat_map(|&(a, b)| [a, b]).collect();
+    candidates.extend(line_meets_inside(&flat.iter().map(|&(_, a, b, u)| (a, b, u)).collect::<Vec<_>>(), MEET_TOLERANCE));
+    let distances = distances_to(&candidates, plane.to_local(near));
+    // ponytail: O(n³) scan over every candidate and line, fine up to MAX_FIND_LINES (512); bucket
+    // the lines on a grid like SolidCraft's `frame_corners::meetings` if trusses grow past that.
+    // Each set at its candidate point nearest `near`.
+    let mut nearest: std::collections::BTreeMap<Vec<usize>, f64> = std::collections::BTreeMap::new();
+    for (&x, &d) in candidates.iter().zip(&distances) {
+        let set: Vec<usize> = lines_near(&ends, x, MEET_TOLERANCE).into_iter().filter_map(|k| flat.get(k).map(|&(i, ..)| i)).collect();
+        if (MIN_MEMBERS..=MAX_MEMBERS).contains(&set.len()) {
+            let at = nearest.entry(set).or_insert(d);
+            *at = at.min(d);
+        }
+    }
+    // Only the sets a plate can be laid on, as evaluation finds them: lines meeting at one point
+    // that each runs through or ends at.
+    let takes = |set: &[usize]| {
+        let ls: Vec<(Point3, Point3)> = set.iter().filter_map(|&i| lines.get(i).copied()).collect();
+        joint_frame(face, &ls).is_ok_and(|j| ls.iter().all(|&l| axes(&j, l).is_ok()))
+    };
+    let mut joints: Vec<(f64, Vec<usize>)> = nearest.into_iter().filter(|(s, _)| takes(s)).map(|(s, d)| (d, s)).collect();
+    joints.sort_by(|(d, s), (e, t)| d.total_cmp(e).then_with(|| s.cmp(t)));
+    Ok(joints.into_iter().map(|(_, s)| s).collect())
+}
+
 /// `line`'s axes at J: through when J lies within [`MEET_TOLERANCE`] of the line and inside it by
 /// more than that from both ends (`dir` from its first end to its second), a branch when one end
 /// is within [`MEET_TOLERANCE`] of J (`dir` away from J).
@@ -1154,6 +1279,342 @@ const FLUSH: f64 = 1e-6;
 /// [`MIN_PACKER`], in member order. For [`Levels::near_gaps`] or [`Levels::far_gaps`].
 pub fn thin_gaps(gaps: &[f64]) -> Vec<(usize, f64)> {
     gaps.iter().copied().enumerate().filter(|&(_, g)| FLUSH < g && g < MIN_PACKER).collect()
+}
+
+/// One hole's axis and the depth ranges it passes, each measured along `dir` from `origin`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HoleCut {
+    /// The member it's on.
+    pub member: usize,
+    /// The hole centre on the near plate's outer face.
+    pub origin: Point3,
+    /// The plate normal into the members: the joint frame's −z.
+    pub dir: Vec3,
+    /// The near plate: 0 to its thickness.
+    pub plate: (f64, f64),
+    /// The far plate, with both sides plated.
+    pub far_plate: Option<(f64, f64)>,
+    /// The member's near wall: from its top face down by its wall (under any packer).
+    pub near_wall: (f64, f64),
+    /// The member's far wall: from its bottom face up by its wall.
+    pub far_wall: (f64, f64),
+    /// The pilot hole from the near wall's start, as deep as the pilot depth.
+    pub pilot: Option<(f64, f64)>,
+    /// The pilot hole from the far wall's end, as deep, with both sides plated.
+    pub far_pilot: Option<(f64, f64)>,
+}
+
+/// Each of `holes`' axis and depths in the joint `frame`: the near plate sits on the highest top
+/// of `laid`, `thickness` thick, and the far plate, when `both`, under the lowest bottom; member
+/// `i`'s wall is `walls[i]`, a tube's wall or a solid section's whole depth: a wall of the depth or
+/// more (or within 1e-6 under it) is taken as the depth, so a solid section may pass its larger
+/// side whichever way up it lies. With a `pilot` depth each hole gets its pilot from the near
+/// wall's start, and with `both` one from the far wall's end too.
+///
+/// # Errors
+///
+/// `InvalidInput` for a frame whose axes are not orthonormal, [`levels`]' refusals, a wall count
+/// other than the member count, a wall not positive, finite and within half its member's depth
+/// or at least all of it, a pilot depth not finite, not positive or not less than a member's
+/// depth, with `both` two pilots that would meet (a pilot depth of half a member's depth or more),
+/// a hole on no member, and a hole centre not finite or past 1e6 mm.
+pub fn hole_cuts(
+    frame: &Frame,
+    laid: &[Laid],
+    walls: &[f64],
+    holes: &[Hole],
+    thickness: f64,
+    both: bool,
+    pilot: Option<f64>,
+) -> Result<Vec<HoleCut>> {
+    let plane = frame.to_plane();
+    if !plane_is_orthonormal(&plane) {
+        return Err(invalid("a frame that is not orthonormal"));
+    }
+    let lv = levels(laid, thickness)?;
+    if walls.len() != laid.len() {
+        return Err(invalid("one wall per member"));
+    }
+    // A solid section's wall is its whole depth: from `laid`'s 1e-6 under it up, the depth itself.
+    let solid = |w: f64, depth: f64| w >= depth - SQUARE * w.max(depth);
+    let walls: Vec<f64> = laid
+        .iter()
+        .zip(walls)
+        .map(|(l, &w)| {
+            let depth = l.top - l.bottom;
+            let positive = w.is_finite() && w > 0.0;
+            if positive && 2.0 * w <= depth {
+                Ok(w)
+            } else if positive && solid(w, depth) {
+                Ok(depth)
+            } else {
+                Err(invalid("a wall not positive, finite and within half its member's depth or all of it"))
+            }
+        })
+        .collect::<Result<_>>()?;
+    if let Some(p) = pilot {
+        let depths = || laid.iter().map(|l| l.top - l.bottom);
+        if !(p.is_finite() && p > 0.0 && depths().all(|d| p < d)) {
+            return Err(invalid("a pilot depth not finite, not positive or not less than a member's depth"));
+        }
+        if both && !depths().all(|d| 2.0 * p < d) {
+            return Err(invalid("pilots from both sides that would meet: a pilot depth of half a member's depth or more"));
+        }
+    }
+    let n = plane.normal();
+    // The near plate's outer face, in the frame's z, and the far plate's inner face below it.
+    let face = lv.top + thickness;
+    let far = face - lv.bottom;
+    holes
+        .iter()
+        .map(|h| {
+            let (l, &wall) = laid.get(h.member).zip(walls.get(h.member)).ok_or_else(|| invalid("a hole on no member"))?;
+            if !(h.at.x.is_finite() && h.at.y.is_finite() && h.at.x.abs() <= MAX_COORD && h.at.y.abs() <= MAX_COORD) {
+                return Err(invalid("a hole centre not finite or past 1e6 mm"));
+            }
+            let (top, bottom) = (face - l.top, face - l.bottom);
+            Ok(HoleCut {
+                member: h.member,
+                origin: plane_point(&plane, h.at, face),
+                dir: -n,
+                plate: lv.near_plate,
+                far_plate: both.then_some((far, far + thickness)),
+                near_wall: (top, top + wall),
+                far_wall: (bottom - wall, bottom),
+                pilot: pilot.map(|p| (top, top + p)),
+                far_pilot: pilot.filter(|_| both).map(|p| (bottom - p, bottom)),
+            })
+        })
+        .collect()
+}
+
+/// A point on the bore of radius `radius` drilled along unit `dir` from `origin`, half way
+/// through `depth` (a range along `dir`, such as a [`HoleCut`]'s wall): where a tapped wall's
+/// cylindrical face is found.
+///
+/// # Errors
+///
+/// `InvalidInput` for an origin or depth not finite or past 1e6 mm, a direction not of unit
+/// length, or a radius not positive and within 1e6 mm.
+pub fn bore_point(origin: Point3, dir: Vec3, radius: f64, depth: (f64, f64)) -> Result<Point3> {
+    let within = |x: f64| x.is_finite() && x.abs() <= MAX_COORD;
+    if ![origin.x, origin.y, origin.z, depth.0, depth.1].into_iter().all(within) {
+        return Err(invalid("a bore origin or depth not finite or past 1e6 mm"));
+    }
+    if !(radius > 0.0 && radius <= MAX_COORD) {
+        return Err(invalid("a bore radius not positive and within 1e6 mm"));
+    }
+    // NaN fails it too.
+    let unit = (dir.length() - 1.0).abs() <= 1e-9;
+    if !unit {
+        return Err(invalid("a bore direction not of unit length"));
+    }
+    plate_layout::bore_point(origin, dir, radius, depth).ok_or_else(|| invalid("a bore direction not of unit length"))
+}
+
+/// The distance between neighbouring holes of two staggered lines `gauge` apart, whose holes
+/// sit `pitch` apart along each line with the second line's half a pitch along.
+pub fn stagger_pair(gauge: f64, pitch: f64) -> f64 {
+    det::hypot(gauge, pitch / 2.0)
+}
+
+/// The gauge of two staggered lines whose neighbouring holes, `pitch` apart along each line with
+/// the second line's half a pitch along, are `pair` apart: the inverse of [`stagger_pair`], 0
+/// when half a pitch already reaches `pair`.
+pub fn stagger_gauge(pair: f64, pitch: f64) -> f64 {
+    (pair * pair - (pitch / 2.0) * (pitch / 2.0)).max(0.0).sqrt()
+}
+
+/// Steepest bevel (radians, 70°) from the plate's normal, taken within 1e-12 rad so that every
+/// rounding of 70° in radians passes.
+const MAX_BEVEL_ANGLE: f64 = 70.0 * (PI / 180.0) + 1e-12;
+/// Under this, 1 plus the cosine of a run's turn at a corner is a turn straight back (within
+/// about 0.1° of it).
+const HAIRPIN: f64 = 1e-6;
+/// Most points [`run_points`] gives for one run.
+pub const MAX_RUN_POINTS: usize = 10_000;
+
+/// The face of the plate a bevel opens onto, named from [`bevel_tools`]' frame. Which of them is
+/// away from the members is the caller's call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BevelFace {
+    /// The face at the frame's plane.
+    Outer,
+    /// The face lying the thickness under the frame's plane.
+    Inner,
+}
+
+/// A bevel along the plate's edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BevelSpec {
+    /// The plate's thickness.
+    pub thickness: f64,
+    /// The land: the height of edge left square, at the face the bevel doesn't open onto.
+    pub land: f64,
+    /// The bevel's angle (radians) from the plate's normal.
+    pub angle: f64,
+    /// The face the bevel opens onto.
+    pub face: BevelFace,
+}
+
+/// A closed solid that, cut from the plate, bevels its edge along one piece of a run.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BevelTool {
+    /// Along a line: the loft between two triangles in vertical planes, each plane's x level and
+    /// its y the plate's normal, the triangles' vertices in corresponding order.
+    Loft {
+        /// The two end sections: a plane and a closed triangle, counter-clockwise, in it.
+        ends: [(Frame, Loop2); 2],
+    },
+    /// Along an arc: a triangle revolved about the plate's normal through the arc's centre.
+    Revolve {
+        /// The profile's plane: origin the arc's centre on the frame's plane, x the radial
+        /// direction at one end of the tool, y the plate's normal.
+        frame: Frame,
+        /// The triangle, counter-clockwise, off the axis.
+        profile: Loop2,
+        /// The axis in `frame`'s coordinates: a point on it and its direction.
+        axis: (Point2, Vec2),
+        /// How far (radians, positive, at most a turn) the profile turns, toward `frame`'s normal
+        /// (`x × y`).
+        angle: f64,
+    },
+}
+
+/// The tools that, cut from the plate, bevel its edge along `runs` (each a string of contiguous
+/// pieces of `boundary`, in its order, as [`edge_runs`] gives them), the plate lying from
+/// `frame`'s plane down to `spec.thickness` under it. Which of its faces is away from the members
+/// is the caller's call: [`BevelFace`] names them from `frame`.
+///
+/// One tool for each piece, after joining pieces that carry straight on (a line along the same
+/// line, an arc round the same circle). Its cross-section is the triangle with vertices on the
+/// edge at the land, on the edge at the bevelled face, and `(thickness - land) tan(angle)` in from
+/// the edge on that face. A line's tool is a [`BevelTool::Loft`], an arc's a
+/// [`BevelTool::Revolve`]. A run's own ends are square to its piece (radial on an arc), and a
+/// closed run has none. Between two lines the tools meet in a mitre. Where a convex corner's mitre
+/// would leave a tool's inner edge under half its piece, that tool ends square at the corner
+/// instead, which cuts the same there (the two bevels overlap). Where a reflex corner's mitre would
+/// reach past the corner further than either piece is long, both end square, keeping a small notch
+/// of square edge. At any corner touching an arc both tools end square (radially, on the arc):
+/// exact at a convex or tangent corner, a small notch at a reflex one.
+///
+/// `boundary` is a simple loop, as [`outline`] gives; a self-crossing loop is not refused and
+/// gives meaningless results, without panicking.
+///
+/// # Errors
+///
+/// `InvalidInput` for a frame whose axes are not orthonormal, a thickness not positive, finite and
+/// within 1e6 mm, a land not in `[0, thickness)`, an angle not in `(0°, 70°]`, a boundary
+/// [`edge_runs`] refuses or that bounds no area, more than [`MAX_SEGMENTS`] run pieces, a run piece
+/// not a finite line or arc of some length, a run that turns straight back on itself, and an arc
+/// with the plate toward its centre no wider than the bevel.
+pub fn bevel_tools(frame: &Frame, boundary: &Loop2, runs: &[EdgeRun], spec: &BevelSpec) -> Result<Vec<BevelTool>> {
+    if !plane_is_orthonormal(&frame.to_plane()) {
+        return Err(invalid("a frame that is not orthonormal"));
+    }
+    let BevelSpec { thickness, land, angle, face } = *spec;
+    // Written so a NaN refuses too.
+    if !(thickness > 0.0 && thickness <= MAX_COORD) {
+        return Err(invalid("a plate thickness not positive, finite and within 1e6 mm"));
+    }
+    if !(land >= 0.0 && land < thickness) {
+        return Err(invalid("a land not in [0, thickness)"));
+    }
+    if !(angle > 0.0 && angle <= MAX_BEVEL_ANGLE) {
+        return Err(invalid("a bevel angle not in (0°, 70°]"));
+    }
+    check_boundary(boundary)?;
+    let area = boundary.signed_area();
+    let inward = if area > EPS * EPS {
+        1.0
+    } else if area < -(EPS * EPS) {
+        -1.0
+    } else {
+        return Err(invalid("a boundary that bounds no area"));
+    };
+    if runs.iter().map(|r| r.segs.len()).sum::<usize>() > MAX_SEGMENTS {
+        return Err(invalid("runs of too many pieces"));
+    }
+    if !runs.iter().flat_map(|r| &r.segs).all(|s| seg_ok(s) && seg_length(s) > EPS) {
+        return Err(invalid("a run piece not a finite line or arc of some length"));
+    }
+    let depth = thickness - land;
+    let (land_z, face_z) = match face {
+        BevelFace::Outer => (-depth, 0.0),
+        BevelFace::Inner => (-land, -thickness),
+    };
+    let width = depth * det::tan(angle);
+    let plane = frame.to_plane();
+    let join = |a: &Seg2, b: &Seg2| {
+        plate_layout::bevel_join(a, b, inward, width, HAIRPIN).ok_or_else(|| invalid("a run that turns straight back on itself"))
+    };
+    let mut tools = Vec::new();
+    for run in runs {
+        let pieces = plate_layout::joined_pieces(&run.segs);
+        // A closed run's first piece follows its last.
+        let before = run.closed.then(|| pieces.last()).flatten();
+        let after = run.closed.then(|| pieces.first()).flatten();
+        let prevs = std::iter::once(before).chain(pieces.iter().map(Some));
+        let nexts = pieces.iter().skip(1).map(Some).chain(std::iter::once(after));
+        for ((seg, prev), next) in pieces.iter().zip(prevs).zip(nexts) {
+            let start = prev.map_or(Ok(BevelJoin::Square), |p| join(p, seg))?;
+            let end = next.map_or(Ok(BevelJoin::Square), |q| join(seg, q))?;
+            tools.push(match *seg {
+                Seg2::Arc { center, radius, start: from, sweep } => {
+                    let s = plate_layout::arc_tool_section(&plane, center, radius, from, sweep, land_z, face_z, width, inward)
+                        .ok_or_else(|| invalid("an arc no wider than its bevel"))?;
+                    BevelTool::Revolve {
+                        frame: Frame::from_plane(&s.plane),
+                        profile: s.profile,
+                        axis: (Point2::new(0.0, 0.0), Vec2::new(0.0, 1.0)),
+                        angle: sweep.abs(),
+                    }
+                }
+                _ => {
+                    let ends = plate_layout::line_tool_sections(&plane, seg.start(), seg.end(), start, end, land_z, face_z, width, inward)
+                        .ok_or_else(|| invalid("a run piece not a finite line or arc of some length"))?;
+                    BevelTool::Loft { ends: ends.map(|e| (Frame::from_plane(&e.plane), e.profile)) }
+                }
+            });
+        }
+    }
+    Ok(tools)
+}
+
+/// The pieces `segs` (each starting where the one before ends) lifted `height` along `frame`'s
+/// normal, as one string of points: each line's ends, and along each arc enough points that no
+/// chord strays more than [`ARC_TOLERANCE`] from it, its ends exact.
+///
+/// # Errors
+///
+/// `InvalidInput` for a frame whose axes are not orthonormal, a height not finite or past 1e6 mm,
+/// more than [`MAX_SEGMENTS`] pieces, a piece not a finite line or arc, and more than
+/// [`MAX_RUN_POINTS`] points.
+pub fn run_points(frame: &Frame, segs: &[Seg2], height: f64) -> Result<Vec<Point3>> {
+    let plane = lifted(frame, height)?.to_plane();
+    if segs.len() > MAX_SEGMENTS {
+        return Err(invalid("a run of too many pieces"));
+    }
+    if !segs.iter().all(seg_ok) {
+        return Err(invalid("a run piece not a finite line or arc"));
+    }
+    plate_layout::seg_points(&plane, segs, ARC_TOLERANCE, MAX_RUN_POINTS).ok_or_else(|| invalid("a run of more than 10,000 points"))
+}
+
+/// One point inside each of `boundary`'s pieces, its middle, lifted `height` along `frame`'s
+/// normal: where that edge of a plate face is picked.
+///
+/// `boundary` is a simple loop, as [`outline`] gives; a self-crossing loop is not refused and
+/// gives meaningless results, without panicking.
+///
+/// # Errors
+///
+/// `InvalidInput` for a frame whose axes are not orthonormal, a height not finite or past 1e6 mm,
+/// and a boundary [`edge_runs`] refuses.
+pub fn edge_points(frame: &Frame, boundary: &Loop2, height: f64) -> Result<Vec<Point3>> {
+    let plane = lifted(frame, height)?.to_plane();
+    check_boundary(boundary)?;
+    Ok(plate_layout::seg_midpoints(&plane, &boundary.segs))
 }
 
 #[cfg(test)]

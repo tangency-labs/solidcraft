@@ -199,6 +199,17 @@ pub fn joint_plate_joint(face: &Plane, lines: &[(Vec3, Vec3)]) -> Result<jp::Joi
     })
 }
 
+/// Every joint in the picked `face`'s plane, as ascending indices into `lines`: those within
+/// `band` below the face, nearest `near` first.
+pub fn joint_plate_find_joints(
+    face: &Plane,
+    lines: &[(Vec3, Vec3)],
+    band: f64,
+    near: Vec3,
+) -> Result<Vec<Vec<usize>>, JointPlateFailure<KernelError>> {
+    joint_plate::find_joints(face, lines, band, near)
+}
+
 /// The plates and packers at `joint` for its members' bodies `measured` (one per line, in
 /// line order), laid out by `settings`.
 pub fn joint_plate_layout(
@@ -209,6 +220,21 @@ pub fn joint_plate_layout(
     let joint = joint_plate::Joint::from_data(joint);
     let settings = joint_plate::Settings::from_data(settings);
     joint_plate::layout(&joint, measured, &settings).map(joint_plate::Layout::data)
+}
+
+/// A point on the bore of `radius` that `cut` drills, half way through `depth` along its axis.
+pub fn joint_plate_bore_point(cut: &jp::HoleCut, radius: f64, depth: (f64, f64)) -> Result<Vec3, JointPlateFailure<KernelError>> {
+    joint_plate::bore_point(cut, radius, depth)
+}
+
+/// The distance between neighbouring holes of two staggered hole lines `gauge` apart at `pitch`.
+pub fn joint_plate_stagger_pair(gauge: f64, pitch: f64) -> f64 {
+    joint_plate::stagger_pair(gauge, pitch)
+}
+
+/// The gauge of two staggered hole lines whose neighbouring holes at `pitch` are `pair` apart.
+pub fn joint_plate_stagger_gauge(pair: f64, pitch: f64) -> f64 {
+    joint_plate::stagger_gauge(pair, pitch)
 }
 
 #[cfg(test)]
