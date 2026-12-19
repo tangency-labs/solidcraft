@@ -33377,6 +33377,19 @@ fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<solidcraft_
                 "mesh repair could not close the mesh: closed shells appear to share edges; separate the shells before converting".into(),
             ));
         }
+        // One closed surface touching itself along an edge (#33929): where, so it can be found.
+        if let Some([a, b]) = report.first_pinched_edge {
+            let at = |p: Vec3| format!("({}, {}, {})", p.x, p.y, p.z);
+            let edges = match report.pinched_edges {
+                1 => "one edge".to_string(),
+                n => format!("{n} edges, the first"),
+            };
+            return Err(DocError::Invalid(format!(
+                "mesh repair could not close the mesh: it is one closed surface that touches itself along {edges} from {} to {}, where four triangles meet; move the two parts apart there before converting",
+                at(a),
+                at(b)
+            )));
+        }
         // A lone sheet is said to be one: it is no damage the repair failed at.
         let sheets = match report.sheets_left_open {
             0 => String::new(),
@@ -33424,6 +33437,46 @@ mod repair_mesh_tests {
         assert!(record.validate().is_err());
         let body = converted_body(record).unwrap();
         assert_eq!(body.record().faces.len(), 6);
+    }
+
+    #[test]
+    fn a_surface_touching_itself_along_an_edge_is_refused_saying_where() {
+        // #33929: five 10 mm cubes as one shell, its own corners to each facet as an STL gives
+        // them, touching itself along x = y = 10, z 0..10. The refusal says it does, and where.
+        let cells = [[0, 0, 0], [1, 1, 0], [0, 0, 1], [0, 1, 1], [1, 1, 1]];
+        let (mut positions, mut triangles) = (Vec::new(), Vec::new());
+        for c in cells {
+            for axis in 0..3 {
+                for side in [0, 1] {
+                    let mut beyond = c;
+                    beyond[axis] += if side == 1 { 1 } else { -1 };
+                    if cells.contains(&beyond) {
+                        continue;
+                    }
+                    let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+                    let mut corners = [[0, 0], [1, 0], [1, 1], [0, 1]];
+                    if side == 0 {
+                        corners.reverse();
+                    }
+                    let first = u32::try_from(positions.len()).unwrap();
+                    for [du, dv] in corners {
+                        let mut p = c;
+                        p[axis] += side;
+                        p[u] += du;
+                        p[v] += dv;
+                        let [x, y, z] = p.map(|k| f64::from(k) * 10.0);
+                        positions.push(Vec3::new(x, y, z));
+                    }
+                    triangles.extend([[first, first + 1, first + 2], [first, first + 2, first + 3]]);
+                }
+            }
+        }
+        match repair_mesh(&positions, &triangles) {
+            Err(DocError::Invalid(why)) => {
+                assert!(why.contains("one closed surface that touches itself along one edge from (10, 10, 0) to (10, 10, 10)"), "{why}")
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
 
     #[test]
