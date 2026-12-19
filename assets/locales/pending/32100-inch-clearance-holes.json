@@ -1,0 +1,26 @@
+{
+  "en": {
+    "hole.clearance_tip_inch": "ASME B18.2.8 clearance hole for {size}, {fit} fit: {diameter} in. Type another diameter to use it instead."
+  },
+  "ar": {
+    "hole.clearance_tip_inch": "ثقب خلوص ASME B18.2.8 لمقاس {size}، توافق {fit}: {diameter} بوصة. اكتب قطرًا آخر لاستخدامه بدلًا منه."
+  },
+  "de": {
+    "hole.clearance_tip_inch": "Durchgangsloch nach ASME B18.2.8 für {size}, Reihe {fit}: {diameter} in. Einen anderen Durchmesser eingeben, um ihn stattdessen zu verwenden."
+  },
+  "he": {
+    "hole.clearance_tip_inch": "חור מרווח לפי ASME B18.2.8 עבור {size}, התאמה {fit}: {diameter} אינץ'. הקלידו קוטר אחר כדי להשתמש בו במקום."
+  },
+  "ja": {
+    "hole.clearance_tip_inch": "{size} の ASME B18.2.8 ばか穴、{fit}: {diameter} in。別の直径を入力するとそちらを使います。"
+  },
+  "ko": {
+    "hole.clearance_tip_inch": "{size}용 ASME B18.2.8 여유 구멍, {fit} 끼워맞춤: {diameter} in. 다른 지름을 입력하면 그 값을 사용합니다."
+  },
+  "vi": {
+    "hole.clearance_tip_inch": "Lỗ lọt ASME B18.2.8 cho {size}, độ lắp {fit}: {diameter} in. Nhập đường kính khác để dùng thay thế."
+  },
+  "zh": {
+    "hole.clearance_tip_inch": "{size} 的 ASME B18.2.8 通孔，{fit}配合：{diameter} in。输入其他直径即改用该值。"
+  }
+}

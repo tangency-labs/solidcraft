@@ -21,8 +21,8 @@ pub(crate) const CLEARANCE_FITS: [(&str, &str); 3] = [("ui.fit_close", "close"),
 /// The normal fit's index in [`CLEARANCE_FITS`], the default.
 pub(crate) const NORMAL_FIT: usize = 1;
 
-/// ISO 273's diameter for the clearance options' bolt size and fit; none for a size outside
-/// the table.
+/// The clearance table's diameter (mm) for the clearance options' bolt size and fit: ISO 273's
+/// for a metric bolt, ASME B18.2.8's for an inch one (#32100); none for a size outside the tables.
 pub(crate) fn clearance_table_diameter(opts: &HoleOpts) -> Option<f64> {
     let (_, fit) = CLEARANCE_FITS.get(opts.clearance_fit)?;
     solidcraft_engine::cmd::clearance_diameter(&opts.clearance_size, fit)
@@ -181,11 +181,26 @@ pub(crate) fn head_row(host: &mut impl ToolBody, opts: &mut HoleOpts, kind: usiz
     }
 }
 
+/// Whether a design's lengths are in an inch unit (in, ft, yd, mil): its Hole window lists the
+/// inch clearance sizes first.
+pub(crate) fn inch_design(doc: &solidcraft_engine::doc::Document) -> bool {
+    matches!(solidcraft_engine::doc::expr::length_unit_or_mm(&doc.units), "in" | "inch" | "ft" | "yd" | "mil")
+}
+
+/// Every bolt size the Clearance rows list (#32100): the inch sizes (#0 to 1-1/2", ASME B18.2.8)
+/// first in an inch design, the metric ones (M1.6 to M64, ISO 273) first in any other. Both are
+/// always listed.
+pub(crate) fn clearance_size_list(inch_first: bool) -> Vec<String> {
+    let (metric, inch) = (solidcraft_engine::cmd::clearance_sizes(), solidcraft_engine::cmd::inch_clearance_sizes());
+    if inch_first { inch.into_iter().chain(metric).collect() } else { metric.into_iter().chain(inch).collect() }
+}
+
 /// The Clearance tap type's rows: the bolt size, the fit, and the hole's diameter, the table's
-/// as an editable default (as the tap drill is for a tapped hole). A new size or fit goes back
-/// to its own diameter. Returns whether Enter was accepted in the diameter field.
-pub(crate) fn clearance_rows(host: &mut impl ToolBody, opts: &mut HoleOpts) -> bool {
-    let sizes = solidcraft_engine::cmd::clearance_sizes();
+/// as an editable default in the design's unit (as the tap drill is for a tapped hole). A new
+/// size or fit goes back to its own diameter. Returns whether Enter was accepted in the diameter
+/// field.
+pub(crate) fn clearance_rows(host: &mut impl ToolBody, doc: &solidcraft_engine::doc::Document, opts: &mut HoleOpts) -> bool {
+    let sizes = clearance_size_list(inch_design(doc));
     let labels: Vec<&str> = sizes.iter().map(String::as_str).collect();
     let before = (opts.clearance_size.clone(), opts.clearance_fit);
     let mut selected = sizes.iter().position(|s| s.eq_ignore_ascii_case(opts.clearance_size.trim())).unwrap_or(0);
@@ -212,9 +227,13 @@ pub(crate) fn clearance_rows(host: &mut impl ToolBody, opts: &mut HoleOpts) -> b
     let Some(d) = clearance_table_diameter(opts) else {
         return render(host, [Field::value("missing_size", "ui.clearance_diameter", tr!("thread.select_size"))]);
     };
-    let default = format!("{d} mm");
-    let fit = CLEARANCE_FITS.get(opts.clearance_fit).map_or("", |fit| solidcraft_ui_text::tr_by_id(fit.0));
-    let tip = tr!("hole.clearance_tip", size = opts.clearance_size.as_str(), fit = fit, diameter = &d.to_string());
+    let default = doc.design_length(d).1;
+    let (fit_label, fit) = CLEARANCE_FITS.get(opts.clearance_fit).map_or(("", ""), |fit| (solidcraft_ui_text::tr_by_id(fit.0), fit.1));
+    // The tip quotes the standard in its own unit: ISO 273 in mm, ASME B18.2.8 in inches.
+    let tip = match solidcraft_engine::cmd::inch_clearance_diameter_in(&opts.clearance_size, fit) {
+        Some(inches) => tr!("hole.clearance_tip_inch", size = opts.clearance_size.as_str(), fit = fit_label, diameter = &inches.to_string()),
+        None => tr!("hole.clearance_tip", size = opts.clearance_size.as_str(), fit = fit_label, diameter = &d.to_string()),
+    };
     let mut text = opts.clearance_diameter.clone().unwrap_or_else(|| default.clone());
     let previous = text.clone();
     let enter = render(host, [Field::text("clearance_diameter", "ui.clearance_diameter", &mut text, &default).with_help(&tip)]);
