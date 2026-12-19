@@ -10,7 +10,9 @@ use crate::blend::chamfer_side::wedge_at_middle;
 use crate::error::Result;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
-use crate::query::api_queries::{edge_closest_point, face_internal_point, face_normal_at_point};
+use crate::query::api_queries::{
+    edge_closest_point, face_internal_point, face_normal_at_edge, face_normal_at_point,
+};
 use crate::topology::{edge, Brep, EdgeId, FaceId};
 
 /// How much wider than the band at the edge's middle a feature's rim may lie and still be
@@ -184,16 +186,18 @@ pub struct BandIsland {
     pub probe: Point3,
 }
 
-/// How far from its far face an island's probe lies: a twentieth of the far face's height
-/// below (a hole) or above (a boss) the rim's middle, along the face's normal.
+/// How far from its far face an island's probe lies: a twentieth of the far face's depth
+/// below (a hole) or height above (a boss) the face its rim is on, along the far face's normal.
 const PROBE_STEP: f64 = 0.05;
 
-/// The middle of `rim` and the island's probe: from the interior point of the island's face
-/// farthest from the rim's middle (a hole's floor, a boss's top), along that face's own normal
-/// to the side the rim is on, a [`PROBE_STEP`] of the rim's height over the face. Along the
-/// face's normal, not toward the rim's middle: a groove round a pillar has its rim's middle on
-/// the pillar's axis, and a step toward it from the groove's floor would land in the pillar.
-/// `None` when the island has no face to read it from, or its far face has no normal there.
+/// The middle of `rim` and the island's probe. The far face is the island's face whose
+/// interior point ([`face_internal_point`], a point of the face) lies deepest below, or
+/// highest above, the face the rim is on, along that face's normal at the rim: a hole's
+/// floor, a boss's top, not a groove's outer wall (which is farther from the rim's middle, on
+/// the axis of a pillar a groove rings, but no deeper). From that point the probe steps along
+/// the far face's own normal to the side the rim is on, a [`PROBE_STEP`] of the depth: into a
+/// hole's void, into a boss's material, never toward the rim's middle. `None` when the island
+/// has no face to read it from, or the faces have no normal there.
 fn probe(
     k: &Kernel,
     b: &mut Brep,
@@ -218,12 +222,30 @@ fn probe(
         return Ok(None);
     }
     let middle = sum * (1.0 / n);
+    // the face the rim is on (the one beside the rim's first edge that is not the island's),
+    // and its normal there: the depth is measured along it
+    let Some(&first) = rim.first() else {
+        return Ok(None);
+    };
+    let Some(support) = edge::faces(b, first, None)?
+        .into_iter()
+        .find(|f| !faces.contains(f))
+    else {
+        return Ok(None);
+    };
+    let Some(sfu) = crate::topology::face::p2::outer_faceuse(b, support)? else {
+        return Ok(None);
+    };
+    let Ok(frame) = face_normal_at_edge(k, b, first, support, sfu) else {
+        return Ok(None);
+    };
+    let up = frame.normal.value;
     let mut far: Option<(f64, Point3, FaceId)> = None;
     for &f in &faces {
         let Ok(p) = face_internal_point(k, b, f) else {
             continue;
         };
-        let d = p.distance(middle);
+        let d = (p - middle).dot(up).abs();
         if far.is_none_or(|(best, _, _)| d > best) {
             far = Some((d, p, f));
         }
@@ -237,12 +259,14 @@ fn probe(
     let Ok(Some(normal)) = face_normal_at_point(k, b, f, p, b.tolerance(), fu) else {
         return Ok(None);
     };
-    // the rim's height over the far face, along its normal: the step is toward the rim
-    let height = (middle - p).dot(normal.value);
-    if !height.is_finite() || height == 0.0 {
+    // the rim's height over the far face, along the far face's normal: the step is toward
+    // the rim, a share of the depth along the support's normal
+    let toward = (middle - p).dot(normal.value);
+    let depth = (middle - p).dot(up).abs();
+    if !toward.is_finite() || toward == 0.0 || !depth.is_finite() || depth == 0.0 {
         return Ok(None);
     }
-    let q = p + normal.value * (height * PROBE_STEP);
+    let q = p + normal.value * (toward.signum() * depth * PROBE_STEP);
     Ok(Some(BandIsland {
         faces,
         at: middle,
