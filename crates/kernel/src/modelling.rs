@@ -664,6 +664,18 @@ pub fn draft_faces(b: &Body, faces: &[usize], neutral: &Plane, pull: Vec3, angle
     }
 }
 
+/// The faces of `b` (by number in its face order) of the full rounds that [`draft_faces`] of
+/// `faces` would leave as they are because a hole through their tip is wider than the drafted
+/// round (Parting Draft lists them). Read only.
+///
+/// # Errors
+/// A body the kernel can't read exactly; the kernel's refusal of the draft's arguments.
+pub fn draft_rounds_held_by_holes(b: &Body, faces: &[usize], neutral: &Plane, pull: Vec3, angle: f64) -> Result<Vec<usize>> {
+    match which(OpKind::Draft) {
+        Which::Solidcore => solidcraft_kernel_solidcore::draft_rounds_held_by_holes(b, faces, neutral, pull, angle),
+    }
+}
+
 /// `op` on `body` made by the registered kernel the route asks first for it, when that kernel
 /// holds the body, and adopted by `adopt` (`M`: what the kernel gives back). `None` when no kernel
 /// is asked, it does not hold the body (counted), or it does not take the operation: solidcore

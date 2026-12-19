@@ -296,6 +296,30 @@ pub fn draft_faces(b: &Body, faces: &[usize], neutral: &solidcore_record::Plane,
     crate::offset_backend::draft(b, crate::offset_backend::Draft::Numbered(faces), neutral, pull, angle)
 }
 
+/// The faces of `b` (by number in its face order) of the full rounds that [`draft_faces`] of
+/// `faces` would leave as they are because a hole through their tip is wider than the drafted
+/// round: solidcore's reading, nothing drafted (Parting Draft lists them).
+///
+/// # Errors
+/// A mesh body; why solidcore can't take an exact body's record; solidcore's refusal of the
+/// draft's arguments and its failure.
+pub fn draft_rounds_held_by_holes(b: &Body, faces: &[usize], neutral: &solidcore_record::Plane, pull: Vec3, angle: f64) -> Result<Vec<usize>> {
+    let form = b.ops_body_result("draft", || KernelError::Failed("draft: the body has no exact faces".into()))?;
+    let (body, order) = &*form;
+    let normal = neutral.normal();
+    let o = neutral.origin;
+    solidcore_ops::offset::draft_rounds_held_by_holes(
+        body,
+        order,
+        faces,
+        [o.x, o.y, o.z],
+        [normal.x, normal.y, normal.z],
+        [pull.x, pull.y, pull.z],
+        angle,
+    )
+    .map_err(|e| crate::body::ops_failure("draft", e))
+}
+
 /// Move the faces at the given points along their outward normals by `distance` (negative: into
 /// the body), SMLib's offset of faces: the faces around them are extended or trimmed to meet them.
 /// The lines `b`'s faces were split along on purpose stay on the result, as a shell's do.

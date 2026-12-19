@@ -19291,4 +19291,38 @@ mod full_round_follow {
             assert!(rel(got, want) < 1e-9, "{angle}: {got} vs {want}");
         }
     }
+
+    /// The rounds a tip hole holds, read without drafting: none just inside the tip-hole limit,
+    /// the rib's round just outside it (the round `full_round_followers` finds no follower for),
+    /// and the body is left as it was.
+    #[test]
+    fn the_rounds_a_tip_hole_holds_are_read_without_drafting() {
+        all_fixes();
+        let b = rib_with_a_tip_hole();
+        let o = order(&b);
+        let before = volume(&b);
+        let walls: Vec<usize> = [[0.0, 5.0, 12.0], [0.0, -5.0, 12.0]]
+            .iter()
+            .map(|&p| through(&b, &o, p))
+            .collect();
+        let held = |angle| {
+            crate::offset::draft_rounds_held_by_holes(
+                &b,
+                &o,
+                &walls,
+                [0.0; 3],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0],
+                angle,
+            )
+            .unwrap()
+        };
+        assert!(held(JUST_INSIDE).is_empty());
+        let outside = held(JUST_OUTSIDE);
+        assert!(
+            outside.len() == 1 && outside.iter().all(|f| !walls.contains(f)),
+            "{outside:?}"
+        );
+        assert_eq!(volume(&b).to_bits(), before.to_bits());
+    }
 }

@@ -834,11 +834,43 @@ pub fn full_round_followers(
     drafted: &[Surface],
     draft: &Draft,
 ) -> Result<Vec<(FaceId, Surface)>> {
+    Ok(full_rounds(k, b, picked, drafted, draft)?.0)
+}
+
+/// The faces of the full rounds that a hole through their tip keeps from following the drafted
+/// walls ([`holes_fit`]): rounds [`full_round_followers`] would grow but for that hole, for a
+/// caller to name before drafting (Parting Draft lists them).
+///
+/// # Errors
+///
+/// Those of [`full_round_followers`].
+pub fn full_rounds_held_by_holes(
+    k: &Kernel,
+    b: &Brep,
+    picked: &[FaceId],
+    drafted: &[Surface],
+    draft: &Draft,
+) -> Result<Vec<FaceId>> {
+    Ok(full_rounds(k, b, picked, drafted, draft)?.1)
+}
+
+/// Each round face that follows and the surface it takes ([`full_round_followers`]).
+type Followers = Vec<(FaceId, Surface)>;
+
+/// [`full_round_followers`]'s followers, and the faces of the rounds a hole through their tip
+/// holds ([`full_rounds_held_by_holes`]).
+fn full_rounds(
+    k: &Kernel,
+    b: &Brep,
+    picked: &[FaceId],
+    drafted: &[Surface],
+    draft: &Draft,
+) -> Result<(Followers, Vec<FaceId>)> {
     use crate::surface::implicit::AnalyticSupport;
     use crate::topology::face::p2::tolerance as face_tolerance;
     use crate::topology::topology_traverser::face_edges;
     let Some((_, pull)) = draft.pull().length_and_unit() else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
     // the face across edge `e` from face `f`, on a manifold edge
     let across = |e, f| -> Result<Option<FaceId>> {
@@ -871,6 +903,7 @@ pub fn full_round_followers(
         Ok(Some((own, cylinder, face_tolerance(b, f)?)))
     };
     let mut out = Vec::new();
+    let mut held = Vec::new();
     let mut seen: Vec<FaceId> = Vec::new();
     for &p in picked {
         for e in face_edges(b, p)? {
@@ -904,16 +937,23 @@ pub fn full_round_followers(
                     }
                 }
             }
-            if let Some(grown) = follow_round(k, b, picked, drafted, pull, &cylinder, &round)? {
+            if let Some(grown) =
+                follow_round(k, b, picked, drafted, pull, &cylinder, &round, &mut held)?
+            {
                 out.extend(grown);
             }
         }
     }
-    Ok(out)
+    Ok((out, held))
 }
 
 /// The surfaces round `round` on `cylinder` takes when its two walls among `picked` are drafted
-/// to `drafted` along `pull` ([`full_round_followers`]), or `None` when it is no follower.
+/// to `drafted` along `pull` ([`full_round_followers`]), or `None` when it is no follower; a
+/// round a hole through its tip holds ([`holes_fit`]) puts its faces in `held`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the rounds a tip hole holds are gathered on the way, for Parting Draft to list"
+)]
 fn follow_round(
     k: &Kernel,
     b: &Brep,
@@ -922,6 +962,7 @@ fn follow_round(
     pull: Vec3,
     cylinder: &Cylinder,
     round: &[Piece<'_>],
+    held: &mut Vec<FaceId>,
 ) -> Result<Option<Vec<(FaceId, Surface)>>> {
     use crate::surface::implicit::AnalyticSupport;
     use crate::topology::face::p4::vertices;
@@ -1041,6 +1082,7 @@ fn follow_round(
         (m1, m2),
         tol,
     )? {
+        held.extend(round.iter().map(|&(f, ..)| f));
         return Ok(None);
     }
     let mut moved = Axis2Placement::IDENTITY;

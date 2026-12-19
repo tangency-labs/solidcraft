@@ -1334,6 +1334,54 @@ pub fn draft(
     )
 }
 
+/// The faces (record indices through `order`) of the full rounds that [`draft`] of `faces` would
+/// leave as they are because a hole through their tip is wider than the drafted round
+/// ([`solidcore::offset::draft::full_rounds_held_by_holes`]): read only, nothing drafted
+/// (Parting Draft lists them). A face the kernel can't draft gives no rounds.
+///
+/// # Errors
+/// [`Error::Argument`] for a draft [`draft`] refuses as one, or a face index it can't take; the
+/// kernel's failures reading the body.
+pub fn draft_rounds_held_by_holes(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    neutral_origin: [f64; 3],
+    neutral_normal: [f64; 3],
+    pull: [f64; 3],
+    angle: f64,
+) -> Result<Vec<usize>> {
+    let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+    let Ok(the_draft) = Draft::new(v(neutral_origin), v(neutral_normal), v(pull), angle) else {
+        return Err(Error::Argument);
+    };
+    let held = read_body("Draft", body, |k, b| {
+        let mut picked = Vec::new();
+        for &i in faces {
+            let Ok(f) = order::face(order, i) else {
+                return Ok(None);
+            };
+            picked.push(f);
+        }
+        let mut surfaces = Vec::new();
+        for &f in &picked {
+            match draft_surface(k, b, f, &the_draft)? {
+                Ok(s) => surfaces.push(s),
+                Err(_) => return Ok(Some(Vec::new())),
+            }
+        }
+        let held = solidcore::offset::draft::full_rounds_held_by_holes(
+            k, b, &picked, &surfaces, &the_draft,
+        )?;
+        Ok(Some(
+            held.iter()
+                .filter_map(|f| order.faces.iter().position(|g| g == f))
+                .collect::<Vec<usize>>(),
+        ))
+    })?;
+    held.ok_or(Error::Argument)
+}
+
 /// [`draft`] under `contract`: [`Contract::Proved`] takes only a body proved valid and facing
 /// out ([`Error::Argument`] otherwise) and proves the result
 /// ([`Error::NotSolidBecause`] naming the test it fails).
