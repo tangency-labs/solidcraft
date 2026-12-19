@@ -1079,10 +1079,10 @@ mod tests {
         }
     }
 
-    /// The review's degree-4 piece: x controls 0…4, y controls 0, 1, −2, 1, 0, weights 1, 2, 1, 2,
-    /// 1. It is symmetric about x = 2, where (t = ½, Bernstein values 1, 4, 6, 4, 1 over 16) y is
-    /// (8 − 12 + 8) / (1 + 8 + 6 + 8 + 1) = 1/6, and y turns there: an exact root of its slope at
-    /// the middle of the parameter, where a split of its coefficients lands.
+    /// The review's degree-4 piece: x controls 0…4, y controls 0, 1, −2, 1, 0, and weights
+    /// 1, 2, 1, 2, 1. It is symmetric about x = 2, where (t = ½, Bernstein values 1, 4, 6, 4, 1
+    /// over 16) y is (8 − 12 + 8) / (1 + 8 + 6 + 8 + 1) = 1/6, and y turns there: an exact root of
+    /// its slope at the middle of the parameter, where a split of its coefficients lands.
     fn dipped() -> ([Vec2; MAX_BEZIER_CTRL], [f64; MAX_BEZIER_CTRL]) {
         let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
         for (i, (y, k)) in [(0.0, 1.0), (1.0, 2.0), (-2.0, 1.0), (1.0, 2.0), (0.0, 1.0)]
