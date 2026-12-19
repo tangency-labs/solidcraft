@@ -7060,6 +7060,39 @@ fn freeform_offsets_trim_folds_and_round_chain_corners_into_an_extrudable_wall()
 }
 
 #[test]
+fn a_splines_offset_trims_the_fold_of_a_hook_at_its_end() {
+    // #33927: the last two control points nearly meet, so the spline ends in a hook far
+    // smaller than the offset distance. On the hook's inner side the plain offset folds there
+    // and its tail runs back over the source without crossing the rest of the offset: it was
+    // refused ("no interior certificate correspondence"). The offset is cut back where it stops
+    // being the distance from the source, the end piece trimmed away. The last point 1 mm past
+    // the third one folds nothing and builds as before. (The hook's outer side, where the offset
+    // swings round the hook, is a fit of its own and not this.)
+    for last in [[19.996, 0.003], [19.9, 0.01], [19.0, 0.1], [21.0, -0.1]] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 1], [20, 0], last]}));
+        let before = s.doc.to_json();
+        let out = run(&mut s, "sketch.offset", json!({"curves": ["s1"], "distance": "0.5", "chain": false}));
+        let curves = ids(&out["curves"]);
+        assert!(!curves.is_empty(), "{last:?}: {out}");
+        // The offset's distance from the spline and how far it runs are checked where the cut is
+        // made (solidcore's `cad_geom::offset_ends` and the sketch's freeform offset tests); here
+        // the command builds it, its distance drives it and undo takes it back.
+        let curves_now = |s: &Session| curves.iter().filter(|c| sketch(s).curve_index(c).is_some()).count();
+        assert_eq!(curves_now(&s), curves.len(), "{last:?}: {out}");
+        let built = s.doc.to_json();
+        // The distance still drives it: a rebuild at another distance trims it again.
+        let param = out["param"].as_str().unwrap_or_else(|| panic!("the offset is driven by its distance: {out}"));
+        run(&mut s, "parameters.change", json!({"name": param, "expression": "0.4 mm"}));
+        assert_eq!(curves_now(&s), curves.len(), "{last:?}: the rebuild at 0.4 mm keeps the offset");
+        assert_ne!(s.doc.to_json(), built, "{last:?}: the rebuild at 0.4 mm moves the offset");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before, "{last:?}");
+    }
+}
+
+#[test]
 fn freeform_chain_offsets_take_the_straight_pieces_of_the_chain_along() {
     // Outlines mix straight pieces with free-form ones: an SVG path with `L` commands, a
     // text glyph (lines and conics). Picking one curve offsets the whole chain, lines too.
