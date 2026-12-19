@@ -320,8 +320,9 @@ fn existing_spots(welds: &[WeldRecord], parts: &[&ModelBody]) -> Vec<(u32, Spot)
     out
 }
 
-/// The sheets the builder finds under a spot at `at` on `top` when its weld names none.
-fn found_below(top: usize, at: [f64; 3], parts: &[&ModelBody]) -> Option<Vec<usize>> {
+/// The sheets the builder finds under a spot at `at` on `top` when its weld names none
+/// ([`crate::weld_unwelded`] reads them too, for the parts a spot's beads touch).
+pub(crate) fn found_below(top: usize, at: [f64; 3], parts: &[&ModelBody]) -> Option<Vec<usize>> {
     let face = parts[top].body.face_within(at.into(), TOUCH).ok().flatten()?;
     let inward = inward(parts[top], face, at).ok()?;
     let mut met: Vec<(f64, usize)> = Vec::new();
