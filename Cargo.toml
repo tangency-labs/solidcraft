@@ -312,15 +312,33 @@ opt-level = 1
 opt-level = 1
 debug = "line-tables-only"
 
+# The UI, command-dispatch and binary crates hold no hot geometry loops (solidcore and external
+# dependencies stay at opt-level 2; kernel, doc, sketch, render and feature crates stay at
+# opt-level 1). Compiling them at opt-level 0 cuts non-incremental rebuilds of `ui-egui` +
+# `solidcraft` by more than half (221 s to 100 s on Windows MSVC). Inherited by `ci`.
+[profile.dev.package.solidcraft]
+opt-level = 0
+[profile.dev.package.solidcraft-cli]
+opt-level = 0
+[profile.dev.package.solidcraft-engine]
+opt-level = 0
+[profile.dev.package.solidcraft-mcp]
+opt-level = 0
+[profile.dev.package.solidcraft-ui-egui]
+opt-level = 0
+[profile.dev.package.solidcraft-ui-kit]
+opt-level = 0
+
 # Tests and lints (`cargo xtask ci`, GitHub CI): quick to build, quick enough to run. Light
 # optimisation, line tables only (file:line in backtraces), no LTO, no debug assertions.
+# Incremental stays inherited from `dev` for local `cargo xtask ci` / `cargo xtask test` runs;
+# GitHub CI jobs that use sccache disable it via `CARGO_INCREMENTAL=0`.
 [profile.ci]
 inherits = "dev"
 opt-level = 1
 debug = "line-tables-only"
 debug-assertions = false
 overflow-checks = true
-incremental = false
 
 [profile.ci.package."*"]
 opt-level = 2
