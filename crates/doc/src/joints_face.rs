@@ -158,7 +158,7 @@ impl NamedFace<'_> {
         let faces = self.body.joint_faces()?;
         Ok(faces.get(self.face).and_then(|f| {
             let n = f.plane_normal?;
-            let c = outline_centre(&self.body.body, self.face, f.centroid, n).unwrap_or(f.centroid);
+            let c = outline_centre(&self.body.body, self.face, f.centroid, n).or_else(|| self.body.plane_centroid(self.face)).unwrap_or(f.centroid);
             Some((apply_point(&self.offset, c), apply_vector(&self.offset, n)))
         }))
     }
