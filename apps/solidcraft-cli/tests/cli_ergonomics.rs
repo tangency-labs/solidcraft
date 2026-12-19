@@ -224,6 +224,63 @@ fn snapshot_accepts_param_and_params_file_overrides() {
     assert!(stdout.contains("--param") && stdout.contains("--params-file"), "{stdout}");
 }
 
+/// `snapshot` always writes a PNG, so `--out` names a `.png` file (any letter case): another
+/// extension, or none, is refused before any work, instead of leaving PNG bytes in `shot.jpg`.
+#[test]
+fn snapshot_refuses_an_out_name_that_is_not_a_png() {
+    let dir = Scratch::new("snapshot-out-extension");
+    let design = parametric_design(&dir);
+    let snapshot = |name: &str| {
+        let out = dir.0.join(name);
+        let output = cli()
+            .env("SOLIDCRAFT_GPU", "cpu")
+            .arg("snapshot")
+            .arg(&design)
+            .arg("--out")
+            .arg(&out)
+            .args(["--width", "64", "--height", "48"])
+            .output()
+            .unwrap();
+        (out, output)
+    };
+    for name in ["shot.jpg", "shot.txt", "shot"] {
+        let (out, output) = snapshot(name);
+        assert_eq!(output.status.code(), Some(1), "{name}: {}", String::from_utf8_lossy(&output.stdout));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("--out must be a .png file"), "{name}: {stderr}");
+        assert!(!out.exists(), "{name} was written");
+    }
+    let (out, output) = snapshot("SHOT.PNG");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let bytes = std::fs::read(&out).unwrap();
+    assert!(bytes.starts_with(b"\x89PNG"), "not a PNG");
+    assert_eq!(reply["bytes"], bytes.len());
+}
+
+/// A picture that cannot be written in full (a full disk) leaves the file that was there whole:
+/// it is written beside it and moved into place, as every export is, not truncated first. The
+/// size limit of `ulimit -f` stands in for the full disk; the signal it raises is ignored so the
+/// write fails with an error.
+#[cfg(unix)]
+#[test]
+fn an_icon_that_cannot_be_written_in_full_leaves_the_old_file_whole() {
+    let dir = Scratch::new("icon-full-disk");
+    let out = dir.0.join("icon.png");
+    std::fs::write(&out, b"previous icon").unwrap();
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg("trap '' XFSZ; ulimit -f 1; exec \"$0\" icon --out \"$1\" --size 256")
+        .arg(env!("CARGO_BIN_EXE_solidcraft-cli"))
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(std::fs::read(&out).unwrap(), b"previous icon", "the old file was damaged");
+    let names: Vec<_> = std::fs::read_dir(&dir.0).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(names, ["icon.png"], "a partial file was left beside it");
+}
+
 /// A command script saved under a design's name runs none of its commands: `snapshot`, `eval`,
 /// `run` and `render` on a `.sc` or `.solidcraft` file someone sent write nothing but their own
 /// output (and refuse it), while the same script as a `.json` file runs as before.
