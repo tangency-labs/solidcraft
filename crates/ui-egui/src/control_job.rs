@@ -5364,6 +5364,6 @@ mod tests {
         // Undoing Break Link restores the link while keeping the concurrent edit.
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(h.app.session.doc.links.len(), 1);
-        assert!(h.app.session.world_state().unwrap().bodies.iter().any(|b| b == "ConcurrentBox"));
+        assert!(h.app.session.world_state().unwrap().bodies.iter().any(|b| b.name == "ConcurrentBox"));
     }
 }
