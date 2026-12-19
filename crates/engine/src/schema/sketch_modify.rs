@@ -817,7 +817,10 @@ fn offset_required(schema: &mut Schema) {
 fn length(p: &Value, key: &str) -> Read<Option<Expr>> {
     match p.get(key) {
         None => Ok(None),
-        Some(_) => expr(p, key).map(Some).ok_or_else(|| format!("`{key}` must be a length expression")),
+        Some(v) => expr(p, key).map(Some).ok_or_else(|| {
+            let why = if params::out_of_range(Some(v)) { params::number_problem(Some(v)) } else { "must be a length expression" };
+            format!("`{key}` {why}")
+        }),
     }
 }
 
