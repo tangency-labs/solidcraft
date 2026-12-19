@@ -1563,6 +1563,8 @@ impl Surface {
         };
         let mut crossed_u = false;
         let mut crossed_v = false;
+        let mut saw_non_pole_u = false;
+        let mut saw_non_pole_v = false;
 
         for ii in 0..4_usize {
             // Get the corner guess.  (Sorry, a bit slick:)
@@ -1624,6 +1626,13 @@ impl Surface {
 
                 // Here we check seams/poles. A step from a pole is measured in v only: the
                 // pole's u is any.
+                if !guess_at_pole && !at_pole {
+                    if ii == 0 || ii == 2 {
+                        saw_non_pole_u = true;
+                    } else {
+                        saw_non_pole_v = true;
+                    }
+                }
                 let from_uv = if guess_at_pole {
                     Point2::new(drop_uv.x, guess_uv.y)
                 } else {
@@ -1666,6 +1675,87 @@ impl Surface {
                 guess_at_pole = at_pole;
             } // end for jj, along this boundary
         } // end for ii, each boundary
+
+        // When both boundaries varying in `u` (or both varying in `v`) collapse onto poles
+        // — for example a pole-to-pole sphere face `[0, 1] x [0, 1]` whose `v_min` and
+        // `v_max` boundaries are the two poles — every boundary step in that direction lies
+        // on a pole, so the boundary walks never detect an interior seam crossing. Walk the
+        // mid-parameter iso-curve so any seam crossing is refused (when
+        // `!across_wrapped_seams`) or expands `new_domain` to the full wrapped period (when
+        // `across_wrapped_seams` and `wraps_u`/`wraps_v`) (#33723).
+        for (need_mid, mid_u) in [(!saw_non_pole_u, true), (!saw_non_pole_v, false)] {
+            if !need_mid {
+                continue;
+            }
+            let mut prev: Option<(Point2, bool)> = None;
+            for jj in 0..NUM_BDRY_SAMPLES {
+                let frac = jj as f64 / denom;
+                let uv_other = if mid_u {
+                    Point2::new(dom_u.evaluate(frac), dom_v.evaluate(0.5))
+                } else {
+                    Point2::new(dom_u.evaluate(0.5), dom_v.evaluate(frac))
+                };
+                let pt = other.evaluate_point(k, uv_other)?;
+                let Some((mut drop_uv, location)) = ignored(cover_step_inversion_in(
+                    self,
+                    k,
+                    &big_domain,
+                    pt,
+                    tol,
+                    prev.map(|(uv, _)| uv),
+                    &mut context,
+                ))?
+                else {
+                    return Ok(failure);
+                };
+                let at_pole = pole_drops && location == LocationType::Pole;
+                if at_pole {
+                    if let Some((prev_uv, _)) = prev {
+                        drop_uv = pole_drop(drop_uv, prev_uv);
+                    }
+                } else {
+                    match ignored(check_seam_drop(
+                        k, self, drop_uv, &window, other, uv_other, &other_dom, location,
+                    ))? {
+                        Some(moved) => drop_uv = moved,
+                        None => return Ok(failure),
+                    }
+                }
+                if let Some((prev_uv, prev_at_pole)) = prev {
+                    let from_uv = if prev_at_pole {
+                        Point2::new(drop_uv.x, prev_uv.y)
+                    } else {
+                        prev_uv
+                    };
+                    if crossed_seam_or_pole(k, self, from_uv, drop_uv, &big_domain)? {
+                        if !across_wrapped_seams {
+                            return Ok(failure);
+                        }
+                        let step = drop_uv - from_uv;
+                        let jump_u =
+                            step.x.abs() > MAX_STEP_RATIO * big_domain.u_interval().length();
+                        let jump_v =
+                            step.y.abs() > MAX_STEP_RATIO * big_domain.v_interval().length();
+                        if (jump_u && !wraps_u)
+                            || (jump_v && !wraps_v)
+                            || location == LocationType::Pole
+                        {
+                            return Ok(failure);
+                        }
+                        crossed_u = crossed_u || jump_u;
+                        crossed_v = crossed_v || jump_v;
+                    }
+                }
+                let pt2 = self.evaluate_step_point(k, drop_uv)?;
+                let dist = pt.distance(pt2);
+                max_dist = max2(dist, max_dist);
+                if dist > tol {
+                    return Ok(failure);
+                }
+                add_drop(&mut new_domain, &mut pole_v, drop_uv, at_pole);
+                prev = Some((drop_uv, at_pole));
+            }
+        }
 
         // Not upstream: drops that all fell on a pole give no u, so no domain: what they
         // cover is the pole alone, and the cover is refused as upstream refused every drop
@@ -3966,5 +4056,90 @@ mod tests {
             .unwrap();
         assert_eq!(sing_rat_exact.singular, SS_VMIN | SS_VMAX);
         assert_eq!(sing_rat_exact.approx_singular, sing_rat_exact.singular);
+    }
+
+    /// #33723: when a pole-to-pole sphere face `[0, 1] x [0, 1]` (or pole-to-pole lune)
+    /// crosses another co-spherical surface's seam, both `u`-varying boundaries lie on the
+    /// poles, so an interior mid-iso walk must detect the seam crossing. Without
+    /// `across_wrapped_seams` the cover is refused; with `across_wrapped_seams` the
+    /// returned STEP domain spans the full `[0, 360]` period rather than a truncated
+    /// interior sample box.
+    #[test]
+    fn cover_pole_to_pole_sphere_detects_interior_seam_crossing() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::surface::sphere::Sphere;
+
+        let k = Kernel::default();
+        let make_sphere = |x_axis: Vec3, y_axis: Vec3| {
+            let frame = Axis2Placement::new(Point3::new(40.0, 8.0, 10.0), x_axis, y_axis);
+            Surface::from(Sphere::create_canonical(&k, &frame, 8.0).unwrap())
+        };
+
+        let s_pos = make_sphere(Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let s_neg = make_sphere(Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, -1.0, 0.0));
+
+        // 1. Full pole-to-pole sphere `[0, 1] x [0, 1]` on `s_neg` crosses `s_pos`'s seam
+        //    at theta = 0 (u_neg = 0.5).
+        let full = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let mut c1 = s_pos.clone();
+        let r1 = c1
+            .cover_coincident_surface_inner::<NoObject>(&k, &s_neg, 1e-5, Some(&full), None, false)
+            .unwrap();
+        assert!(
+            !r1.success,
+            "pole-to-pole sphere crossing seam must fail when across_wrapped_seams=false: {r1:?}"
+        );
+
+        let mut c2 = s_pos.clone();
+        let r2 = c2
+            .cover_coincident_surface_inner::<NoObject>(&k, &s_neg, 1e-5, Some(&full), None, true)
+            .unwrap();
+        assert!(
+            r2.success,
+            "pole-to-pole sphere must succeed when across_wrapped_seams=true"
+        );
+        let dom2 = r2.covered_step_domain.expect("covered_step_domain present");
+        assert!(
+            dom2.u_min().abs() <= 1e-9 && (dom2.u_max() - 360.0).abs() <= 1e-9,
+            "wrapped cover must preserve full [0, 360] period, got {dom2:?}"
+        );
+
+        // 2. Narrow pole-to-pole lune `[0.45, 0.55] x [0, 1]` on `s_neg` crossing `s_pos`'s
+        //    seam at u_neg = 0.5 must likewise be caught.
+        let crossing_lune = Extent2d::from_bounds(0.45, 0.0, 0.55, 1.0);
+        let mut c3 = s_pos.clone();
+        let r3 = c3
+            .cover_coincident_surface_inner::<NoObject>(
+                &k,
+                &s_neg,
+                1e-5,
+                Some(&crossing_lune),
+                None,
+                false,
+            )
+            .unwrap();
+        assert!(
+            !r3.success,
+            "pole-to-pole lune crossing seam must fail when across_wrapped_seams=false: {r3:?}"
+        );
+
+        // 3. Control: pole-to-pole lune `[0.1, 0.4] x [0, 1]` on `s_neg` stays strictly away
+        //    from `s_pos`'s seam (theta = 0) and must still succeed without wrapping.
+        let safe_lune = Extent2d::from_bounds(0.1, 0.0, 0.4, 1.0);
+        let mut c4 = s_pos;
+        let r4 = c4
+            .cover_coincident_surface_inner::<NoObject>(
+                &k,
+                &s_neg,
+                1e-5,
+                Some(&safe_lune),
+                None,
+                false,
+            )
+            .unwrap();
+        assert!(
+            r4.success,
+            "pole-to-pole lune clear of seam must still succeed when across_wrapped_seams=false"
+        );
     }
 }
