@@ -58,13 +58,14 @@ pub(crate) fn of_kernel(doc: &Document, mb: &ModelBody, e: KernelError, head: Re
 
 /// The kernel's facts about a body's faces (`facts`, its answer), or none where it couldn't give
 /// them: the face is then listed and lit by its name alone. A cancelled job's answer
-/// (`cancelled`) is no answer, and a panic the kernel caught is its bug, not a fact it couldn't
+/// (`cancelled`) is no answer, nor is work the kernel stopped before it answered (`Stopped`:
+/// cancelled, or out of fuel), and a panic the kernel caught is its bug, not a fact it couldn't
 /// prove: each goes back as the kernel's error, in place of the refusal.
 fn facts_or_none(facts: Result<Vec<FaceFacts>, KernelError>, cancelled: bool) -> Result<Option<Vec<FaceFacts>>, KernelError> {
     match facts {
         Ok(facts) => Ok(Some(facts)),
         Err(stop) if cancelled => Err(stop),
-        Err(internal @ KernelError::Internal(_)) => Err(internal),
+        Err(internal @ (KernelError::Internal(_) | KernelError::Stopped(_))) => Err(internal),
         // A body the kernel can't read exactly (a mesh, a record it refuses), a pull it can't
         // take, or a fact it can't prove; the rest are kinds the facts query doesn't make.
         Err(
@@ -72,6 +73,7 @@ fn facts_or_none(facts: Result<Vec<FaceFacts>, KernelError>, cancelled: bool) ->
             | KernelError::CoordinateCeiling
             | KernelError::HalfSpaceOutOfRange
             | KernelError::Failed(_)
+            | KernelError::ContactUndecided(_)
             | KernelError::GrazingCut { .. }
             | KernelError::Wrapper { .. }
             | KernelError::TooLarge(_)
@@ -81,6 +83,7 @@ fn facts_or_none(facts: Result<Vec<FaceFacts>, KernelError>, cancelled: bool) ->
             | KernelError::Dome(_)
             | KernelError::WallFolds { .. }
             | KernelError::Datum(_)
+            | KernelError::DegenerateStrip { .. }
             | KernelError::Refused { .. },
         ) => Ok(None),
     }
@@ -163,5 +166,17 @@ mod tests {
         assert_eq!(facts_or_none(Err(unread()), true), Err(unread()));
         let one = vec![facts(Lie::Along, Shape::Plane, Catch::Free)];
         assert!(matches!(facts_or_none(Ok(one), false), Ok(Some(f)) if f.len() == 1));
+    }
+
+    /// Work the kernel stopped before it answered (cancelled, or out of fuel) is no answer either:
+    /// it goes back as the kernel's error, not as a face without facts. A contact it couldn't
+    /// decide is a fact it couldn't prove, and a strip with no area a kind the query doesn't
+    /// make: the face is named alone.
+    #[test]
+    fn a_stopped_facts_query_is_passed_on_not_read_as_no_facts() {
+        let stopped = KernelError::Stopped("pull side: out of fuel".into());
+        assert_eq!(facts_or_none(Err(stopped.clone()), false), Err(stopped));
+        assert!(matches!(facts_or_none(Err(KernelError::ContactUndecided("pull side: bounds".into())), false), Ok(None)));
+        assert!(matches!(facts_or_none(Err(KernelError::DegenerateStrip { section: 0, curve: 1, column: false }), false), Ok(None)));
     }
 }

@@ -5964,6 +5964,38 @@ fn a_table_cell_with_a_link_stays_in_its_column() {
     assert!(h.widget("↗ example.com").is_some(), "the link keeps its button");
 }
 
+/// #32827: a long fenced code block keeps its Copy button inside the visible chat area at the
+/// top right while scrolling through the block, instead of placing it only below the last line.
+#[test]
+fn a_long_code_blocks_copy_button_stays_visible_while_scrolling() {
+    let mut h = crate::scenario::Harness::new();
+    h.call("ui.agent_chat", json!({"open": true}));
+    h.frames(3);
+    let body: String = (1..=120).map(|i| format!("let line_{i} = {i};")).collect::<Vec<_>>().join("\n");
+    h.app.agent_chat.items.push(Item::Agent { thought: false, text: format!("Before:\n\n```rust\n{body}\n```\n\nAfter the block.") });
+    h.frames(5);
+
+    // At the bottom of the chat, Copy is visible inside the window.
+    let at_bottom = h.widget("Copy").expect("Copy button visible at bottom of long block");
+    assert!(at_bottom[1] >= 0.0 && at_bottom[1] <= 720.0, "Copy at bottom should be on-screen: {at_bottom:?}");
+
+    // Scroll up into the middle of the long code block: Copy must follow into the visible area
+    // rather than scrolling off the bottom.
+    for _ in 0..8 {
+        h.call("ui.scroll", json!({"x": at_bottom[0], "y": 300.0, "delta": 240.0}));
+        h.frames(2);
+    }
+    let mid = h.widget("Copy").expect("Copy button visible while scrolled through the middle of the block");
+    assert!(mid[1] >= 0.0 && mid[1] <= 720.0, "Copy mid-block should stay on-screen: {mid:?}");
+    // Scroll all the way to the top of the block: Copy is still reachable near the top right.
+    for _ in 0..16 {
+        h.call("ui.scroll", json!({"x": mid[0], "y": 300.0, "delta": 300.0}));
+        h.frames(2);
+    }
+    let at_top = h.widget("Copy").expect("Copy button visible at top of long block");
+    assert!(at_top[1] >= 0.0 && at_top[1] <= 720.0, "Copy at top should stay on-screen: {at_top:?}");
+}
+
 // ---- Attach selection (#2286) ----
 
 /// A 40 x 30 x 20 block, its first face and first edge as the selection would hold them, its body
