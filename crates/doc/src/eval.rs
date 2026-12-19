@@ -19382,7 +19382,7 @@ fn resolve_sketch_hole_spots<'a>(
             let Some(p) = framed.sketch.points.get(idx) else { continue };
             if !added_here {
                 if let Some(first_n) = primary_normal
-                    && src_normal.dot(first_n).abs() < 1.0 - 1e-6
+                    && !cad_geom::affine::directions_parallel(src_normal.into(), first_n.into(), cad_geom::affine::PARALLEL_ANGLE)
                 {
                     return Err(DocError::Invalid(format!(
                         "all sketches in a hole must lie on parallel planes: `{}` has a different normal",
