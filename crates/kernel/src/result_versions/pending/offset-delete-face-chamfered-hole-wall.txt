@@ -1,0 +1,1 @@
+offset: Delete Face on the wall of a chamfered hole runs the chamfer's cone on to its apex, so a pick it refused now builds (#16449)
