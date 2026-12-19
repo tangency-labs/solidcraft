@@ -741,3 +741,28 @@ fn involute_tooth_profiles_follow_the_explicit_angle_unit() {
         }
     }
 }
+
+#[test]
+fn a_spiral_crossing_two_circles_once_extrudes_as_one_disc() {
+    let spiral = |start: i32| json!({"x": "cos(t) * t", "y": "sin(t) * t", "start": start, "end": 360});
+    for added in [
+        None,
+        Some(("sketch.equation_curve", spiral(0))),
+        Some(("sketch.equation_curve", spiral(1))),
+        Some(("sketch.line", json!({"points": [[0, 0], [200, 30]]}))),
+    ] {
+        let case = format!("{added:?}");
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "diameter": 5}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "diameter": 300}));
+        if let Some((command, params)) = added {
+            run(&mut s, command, params);
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let r = run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 4}));
+        assert_eq!(r["bodies"].as_array().map(Vec::len), Some(1), "{case}: {r}");
+        no_trouble(&s);
+        near(volume(&mut s), std::f64::consts::PI * 90_000.0, 1e-3);
+    }
+}
