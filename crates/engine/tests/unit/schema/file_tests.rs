@@ -366,19 +366,15 @@ fn bad_calls_say_what_is_wrong_and_write_nothing() {
         .to_string();
     assert!(e.contains("whole assembly"), "{e}");
     let model = dir.join("Model").to_string_lossy().to_string();
-    let bad_values = [
-        ("static", json!("yes")),
-        ("model_uris", json!(1)),
-        ("mesh_uris", json!("ftp")),
-        ("simple_collisions", json!("yes")),
-        // Simple collision shapes are a kinematic model's links'.
-        ("simple_collisions", json!(true)),
-        ("name", json!("a/b")),
-        ("bodies", json!(["Nope"])),
-    ];
-    for (key, value) in bad_values {
+    for (key, value) in [("static", json!("yes")), ("model_uris", json!(1)), ("name", json!("a/b")), ("bodies", json!(["Nope"]))] {
         let e = s.execute("file.export_sdf", &json!({"path": model, key: value})).unwrap_err().to_string();
         assert!(e.contains(key) || e.contains("Nope") || e.contains("a/b"), "{key}: {e}");
+    }
+    // Mesh paths that are none of the four, a tick that is not true or false, and simple
+    // collision shapes for a model of one link, which has no links to fit them to (#35273).
+    for (key, value) in [("mesh_uris", json!("ftp")), ("simple_collisions", json!("yes")), ("simple_collisions", json!(true))] {
+        let e = s.execute("file.export_sdf", &json!({"path": model, key: value})).unwrap_err().to_string();
+        assert!(e.contains(key), "{key}: {e}");
     }
     let e = s.execute("file.export_sdf", &json!({"path": model, "model_uris": true, "mesh_uris": "file"})).unwrap_err().to_string();
     assert!(e.contains("disagree"), "{e}");
