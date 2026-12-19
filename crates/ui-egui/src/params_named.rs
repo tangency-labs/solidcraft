@@ -180,9 +180,9 @@ pub(super) fn columns(name_floor: f32, unit_width: f32, order: &[usize]) -> Vec<
     all.push(ui_kit::GridColumn::new("measures", tr!("parameters.redesign.measures"), 1.5, ui_kit::CellKind::ReadOnly).flex());
     if !order.contains(&MEASURES) {
         let narrow = !order.contains(&UNIT);
-        all[EXPRESSION] = all[EXPRESSION].clone().min_content_width(if narrow { 82.0 } else { 116.0 });
-        all[VALUE] = all[VALUE].clone().min_content_width(if narrow { 48.0 } else { 64.0 });
-        all[USED] = all[USED].clone().min_content_width(54.0);
+        all[EXPRESSION] = all[EXPRESSION].clone().min_content_width(if narrow { 82.0 } else { 112.0 });
+        all[VALUE] = all[VALUE].clone().min_content_width(if narrow { 60.0 } else { 78.0 });
+        all[USED] = all[USED].clone().min_content_width(50.0);
     }
     all.push(params::model::kind_column());
     order.iter().filter_map(|index| all.get(*index).cloned()).collect()

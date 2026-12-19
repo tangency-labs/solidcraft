@@ -166,9 +166,9 @@ fn header_row(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: 
     let icons_only = avail < 1140.0;
     let labelled_width: f32 = actions.iter().map(|(label, icon, _)| ui_kit::icon_label_width(ui, label, Some(icon), false)).sum();
     let actions_width = if icons_only { t.control_height * actions.len() as f32 } else { labelled_width };
-    let tags_w = if has_tags { 82.0 } else { 0.0 };
-    let search_target = if narrow { t.space_24 * 5.0 + t.space_10 } else { t.space_24 * 6.5 };
-    let extra_tools = t.control_height * 2.0 + t.form_close_size + TYPE_FILTER_WIDTH + tags_w + t.space_6 * 9.0;
+    let tags_w = if has_tags { 70.0 } else { 0.0 };
+    let search_target = if narrow { t.space_24 * 5.0 + t.space_10 } else { t.space_24 * 5.2 };
+    let extra_tools = t.control_height + t.form_close_size + TYPE_FILTER_WIDTH + tags_w + t.space_6 * 8.0;
     let stacked = natural_page_width + search_target + actions_width + extra_tools > avail;
 
     // Report a bounded header width so the dialog opens strictly at <= 880 pt (<= 900 pt ceiling).

@@ -242,16 +242,24 @@ pub(in crate::params_dialog) fn manage_modal(app: &mut SolveApp, ctx: &egui::Con
     let id = egui::Id::unique("sc_param_manage_tags");
     let (closed, action) =
         ui_kit::Confirm::new(id, "filter", tr!("parameters.tags.title")).actions(tr!("ui.close"), tr!("ui.cancel"), None).show(ctx, true, |ui| {
+            let t = Tokens::get();
+            ui.set_min_width(340.0);
+            ui.set_max_width(380.0);
             if tags.is_empty() {
                 ui_kit::text(ui, tr!("parameters.tags.empty"), ui_kit::Text::Hint("manage_tags_empty"));
                 return;
             }
             for (tag, count) in &tags {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = t.space_6;
                     let editing_this = d.workbench.manage_tags_rename.as_ref().is_some_and(|(old, _)| old == tag);
                     if editing_this {
                         if let Some((old, draft)) = d.workbench.manage_tags_rename.as_mut() {
-                            let ed = ui_kit::cell_editor(ui, id.with(("rename", old.as_str())), draft, tr!("parameters.tags.rename"), false);
+                            let ed = ui
+                                .allocate_ui(egui::vec2(200.0, t.control_height), |ui| {
+                                    ui_kit::cell_editor(ui, id.with(("rename", old.as_str())), draft, tr!("parameters.tags.rename"), false)
+                                })
+                                .inner;
                             crate::scenario::publish_target(&format!("params:tags:rename_input:{old}"), ed.rect);
                             let save = ui_kit::button(ui, tr!("ui.save"), ui_kit::Button::Enabled(!draft.trim().is_empty()));
                             crate::scenario::publish_target(&format!("params:tags:rename_save:{old}"), save.rect);
@@ -261,7 +269,9 @@ pub(in crate::params_dialog) fn manage_modal(app: &mut SolveApp, ctx: &egui::Con
                         }
                     } else {
                         let _names = solidcraft_ui_text::resolved_labels();
-                        ui_kit::text(ui, &format!("{tag} ({count})"), ui_kit::Text::Cell);
+                        ui.allocate_ui_with_layout(egui::vec2(180.0, t.control_height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui_kit::text(ui, &format!("{tag} ({count})"), ui_kit::Text::Inline);
+                        });
                         let ren = ui_kit::button(ui, tr!("parameters.tags.rename"), ui_kit::Button::Normal);
                         crate::scenario::publish_target(&format!("params:tags:rename:{tag}"), ren.rect);
                         if ren.clicked() {

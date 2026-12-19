@@ -36,7 +36,19 @@ pub(in crate::params_dialog) fn show(
             ui.spacing_mut().text_edit_width = (inner_w - t.space_8).max(100.0);
             ui.set_min_height((size.y - t.space_8 * 2.0 - 4.0).max(t.control_height * 3.0));
             ui.push_id(("inspect", &row.name), |ui| {
-                // Header: kind badge, full qualified name, copy-path button, star, close.
+                // Header: close, star, copy-path, full qualified name (plus inline result & slider in Bottom dock).
+                let current_expr = d.editing.get(&row.name).cloned().unwrap_or_else(|| row.expression.clone());
+                let live_result = if !row.read_only && current_expr != row.expression && (is_text_param(row) || !current_expr.trim().is_empty()) {
+                    Some(check_cached(app, d, &current_expr, &row.unit))
+                } else {
+                    None
+                };
+                let (result_text, has_error) = match (&live_result, &row.error) {
+                    (Some(Err(err)), _) | (None, Some(err)) => (err.clone(), true),
+                    (Some(Ok(val)), _) => (val.clone(), false),
+                    (None, None) => (show_value(row), false),
+                };
+
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = t.space_4;
                     let close = ui_kit::compact_button(ui, "×", tr!("ui.close"), true, false);
@@ -71,6 +83,11 @@ pub(in crate::params_dialog) fn show(
                     let title = if row.unnamed.is_some() { tr!("parameters.redesign.unnamed_driven") } else { row.name.as_str() };
                     let tip = format!("{title} · {}", kind_label(row));
                     ui.add(egui::Label::new(egui::RichText::new(title).strong().monospace()).truncate()).backing_on_hover_text(tip);
+                    if dock == InspectorDock::Bottom {
+                        let res_color = if has_error { t.form_error } else { t.form_ink };
+                        ui.add(egui::Label::new(egui::RichText::new(format!("= {result_text}")).monospace().strong().color(res_color)).truncate());
+                        scrub(app, ui, d, row, 140.0);
+                    }
                 });
 
                 ui.add_space(t.space_2);
@@ -85,7 +102,7 @@ pub(in crate::params_dialog) fn show(
                         ui.set_max_width(inner_w);
                         ui.spacing_mut().item_spacing.y = t.space_4;
                         // Expression editor + Result + Literal slider
-                        expression_section(app, ui, d, row, dock);
+                        expression_section(app, ui, d, row, dock, &current_expr, &result_text, has_error);
                         // Clickable Reads (Dependencies) & Used by chips (NO × delete buttons)
                         dependency_section(app, ui, d, row, &mut navigate_target, &mut select_feature_name);
                         // Global Tags editor (mutable chips + autocomplete)
@@ -107,30 +124,30 @@ pub(in crate::params_dialog) fn show(
     }
 }
 
-fn expression_section(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, row: &Row, dock: InspectorDock) {
+#[allow(clippy::too_many_arguments)]
+fn expression_section(
+    app: &mut SolveApp,
+    ui: &mut egui::Ui,
+    d: &mut ParamsDialog,
+    row: &Row,
+    dock: InspectorDock,
+    current: &str,
+    result_text: &str,
+    has_error: bool,
+) {
     let t = Tokens::get();
-    let current = d.editing.get(&row.name).cloned().unwrap_or_else(|| row.expression.clone());
-    let live_result = if !row.read_only && current != row.expression && (is_text_param(row) || !current.trim().is_empty()) {
-        Some(check_cached(app, d, &current, &row.unit))
-    } else {
-        None
-    };
-    let (result_text, has_error) = match (&live_result, &row.error) {
-        (Some(Err(err)), _) | (None, Some(err)) => (err.clone(), true),
-        (Some(Ok(val)), _) => (val.clone(), false),
-        (None, None) => (show_value(row), false),
-    };
+    let res_color = if has_error { t.form_error } else { t.form_ink };
 
     if dock == InspectorDock::Bottom {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = t.space_8;
-            ui_kit::text(ui, tr!("parameters.inspector.expression"), ui_kit::Text::Hint("insp_expr_lbl"));
-            let mut expr_draft = current.clone();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = t.space_6;
+            ui.add(egui::Label::new(egui::RichText::new(tr!("parameters.inspector.expression")).color(t.form_dim)));
+            let mut expr_draft = current.to_owned();
             if row.read_only {
-                ui_kit::text(ui, &row.expression, ui_kit::Text::MonoCell);
+                ui_kit::text(ui, &row.expression, ui_kit::Text::MonoInline);
             } else {
                 let id = ui.make_persistent_id(("inspector_expr", &row.name));
-                let w = (ui.available_width() * 0.42).clamp(140.0, 280.0);
+                let w = ui.available_width().max(120.0);
                 let resp = ui
                     .allocate_ui(egui::vec2(w, t.control_height), |ui| {
                         ui_kit::cell_editor(ui, id, &mut expr_draft, tr!("parameters.inspector.expression"), has_error)
@@ -145,13 +162,10 @@ fn expression_section(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialo
                     redesign::edit_cell(app, ui.ctx(), d, row, "inspector", EXPRESSION, expr_draft);
                 }
             }
-            ui_kit::text(ui, tr!("parameters.inspector.result"), ui_kit::Text::Hint("insp_res_lbl"));
-            ui_kit::text(ui, &result_text, ui_kit::Text::Value("inspector_result", has_error));
-            scrub(app, ui, d, row);
         });
     } else {
         ui_kit::text(ui, tr!("parameters.inspector.expression"), ui_kit::Text::Hint("insp_expr_lbl"));
-        let mut expr_draft = current.clone();
+        let mut expr_draft = current.to_owned();
         if row.read_only {
             ui_kit::text(ui, &row.expression, ui_kit::Text::MonoCell);
         } else {
@@ -167,10 +181,11 @@ fn expression_section(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialo
             }
         }
         ui.horizontal(|ui| {
-            ui_kit::text(ui, tr!("parameters.inspector.result"), ui_kit::Text::Hint("insp_res_lbl"));
-            ui_kit::text(ui, &result_text, ui_kit::Text::Value("inspector_result", has_error));
+            ui.spacing_mut().item_spacing.x = t.space_8;
+            ui.add(egui::Label::new(egui::RichText::new(tr!("parameters.inspector.result")).color(t.form_dim)));
+            ui.add(egui::Label::new(egui::RichText::new(result_text).monospace().strong().color(res_color)).truncate());
         });
-        scrub(app, ui, d, row);
+        scrub(app, ui, d, row, 180.0);
     }
 }
 
@@ -188,8 +203,9 @@ fn dependency_section(
 
     if uses.is_empty() {
         ui.horizontal(|ui| {
-            ui_kit::text(ui, tr!("parameters.inspector.dependencies"), ui_kit::Text::Hint("insp_deps_lbl"));
-            ui_kit::text(ui, tr!("None"), ui_kit::Text::Hint("insp_deps_none"));
+            ui.spacing_mut().item_spacing.x = t.space_8;
+            ui.add(egui::Label::new(egui::RichText::new(tr!("parameters.inspector.dependencies")).color(t.form_dim)));
+            ui.add(egui::Label::new(egui::RichText::new(tr!("None")).color(t.form_dim)));
         });
     } else {
         ui_kit::text(ui, tr!("parameters.inspector.dependencies"), ui_kit::Text::Hint("insp_deps_lbl"));
@@ -209,8 +225,9 @@ fn dependency_section(
 
     if row.readers.is_empty() {
         ui.horizontal(|ui| {
-            ui_kit::text(ui, tr!("parameters.inspector.used_by"), ui_kit::Text::Hint("insp_used_lbl"));
-            ui_kit::text(ui, tr!("None"), ui_kit::Text::Hint("insp_used_none"));
+            ui.spacing_mut().item_spacing.x = t.space_8;
+            ui.add(egui::Label::new(egui::RichText::new(tr!("parameters.inspector.used_by")).color(t.form_dim)));
+            ui.add(egui::Label::new(egui::RichText::new(tr!("None")).color(t.form_dim)));
         });
     } else {
         ui_kit::text(ui, tr!("parameters.inspector.used_by"), ui_kit::Text::Hint("insp_used_lbl"));
@@ -252,7 +269,7 @@ fn comment_section(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, 
     }
 }
 
-fn scrub(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, row: &Row) {
+fn scrub(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, row: &Row, max_width: f32) {
     if row.source != "user" || row_kind(row) != RowKind::Literal {
         return;
     }
@@ -268,7 +285,7 @@ fn scrub(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, row: &Row)
     }
     let (mut value, bound) = d.workbench.slider.as_ref().filter(|(n, ..)| *n == row.name).map_or((number, extent), |(_, v, b)| (*v, *b));
     let response = ui
-        .allocate_ui(egui::vec2(ui.available_width().min(180.0), Tokens::get().control_height), |ui| {
+        .allocate_ui(egui::vec2(ui.available_width().min(max_width), Tokens::get().control_height), |ui| {
             ui_kit::slider(ui, &mut value, -bound..=bound, ui_kit::Slider { format: |x| format!("{x:.3}"), show_value: false, ..Default::default() })
         })
         .inner;

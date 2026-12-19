@@ -23,9 +23,9 @@ pub(crate) const TABLE_COMMENT_MIN_WIDTH: f32 = 720.0;
 /// the Right inspector open, table viewport width is ~556 pt (`>= 520`, keeping Unit & Used by).
 pub(crate) const NARROW_TABLE_WIDTH: f32 = 520.0;
 /// Fixed width for the `Type ▾` dropdown button so counts never jitter adjacent controls.
-pub(crate) const TYPE_FILTER_WIDTH: f32 = 120.0;
-/// Right-docked inspector width at default opening size (`856 - 252 - 8 = 596 pt` table).
-pub(crate) const RIGHT_INSPECTOR_BASE_WIDTH: f32 = 252.0;
+pub(crate) const TYPE_FILTER_WIDTH: f32 = 96.0;
+/// Right-docked inspector width at default opening size (`856 - 244 - 8 = 604 pt` table).
+pub(crate) const RIGHT_INSPECTOR_BASE_WIDTH: f32 = 244.0;
 /// Maximum right-docked inspector width on wide drag-resized windows (`>= 1,100 pt`).
 pub(crate) const RIGHT_INSPECTOR_MAX_WIDTH: f32 = 300.0;
 
