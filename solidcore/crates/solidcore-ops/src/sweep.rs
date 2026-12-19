@@ -4262,6 +4262,27 @@ mod tests {
     use solidcore_record::profile::Seg2;
 
     #[test]
+    fn a_spline_path_is_not_certified_in_the_controlled_sweep() {
+        let path = [controlled::Piece::Spline {
+            degree: 2,
+            points: vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 0.0, 1.0],
+                [2.0, 0.0, 0.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        }];
+        let result = controlled::sweep_controlled(
+            &[],
+            [0.0, 0.0, 1.0],
+            &path,
+            &controlled::ControlledSweep::default(),
+        );
+        assert!(matches!(result, Err(Error::Unsupported(ref why))
+            if *why == "a spline path: not certified in the controlled sweep"));
+    }
+
+    #[test]
     fn a_polynomial_centerline_keeps_its_polynomial_derivative() {
         use solidcore::sweep::stations::Piece as KernelPiece;
 

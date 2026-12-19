@@ -1413,8 +1413,9 @@ fn spline_at(c: &NurbCurve, f: f64) -> Result<(Point3, Vec3, Map)> {
             continue;
         }
         let initial = delta;
+        let mut step = [0.0; 9];
         OdeIntegrator::default().integrate(
-            &mut delta,
+            &mut step,
             from,
             to,
             OdeOptions {
@@ -1445,8 +1446,8 @@ fn spline_at(c: &NurbCurve, f: f64) -> Result<(Point3, Vec3, Map)> {
                 Ok(())
             },
         )?;
-        for (value, prior) in delta.iter_mut().zip(initial) {
-            *value += prior;
+        for (value, increment) in delta.iter_mut().zip(step) {
+            *value += increment;
         }
     }
     let mut map = IDENTITY;
@@ -1464,4 +1465,43 @@ fn spline_at(c: &NurbCurve, f: f64) -> Result<(Point3, Vec3, Map)> {
         )?,
         map,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nurbs::math::{CPoint, NOW};
+
+    #[test]
+    fn a_tiny_last_spline_span_does_not_repeat_the_frame_rotation() {
+        // The first quadratic turns from +x to (1,1,0). The last span is
+        // straight along that tangent, so its exact transport is the identity,
+        // even though its parameter width makes the ODE integrator take no step.
+        let knot = 1.0 - 1e-13;
+        let points = vec![
+            CPoint::new(0.0, 0.0, 0.0, NOW),
+            CPoint::new(1.0, 0.0, 0.0, NOW),
+            CPoint::new(2.0, 1.0, 0.0, NOW),
+        ];
+        let before = NurbCurve::new(
+            points.clone(),
+            2,
+            vec![0.0, 0.0, 0.0, knot, knot, knot],
+        )
+        .unwrap();
+        let mut points = points;
+        points.push(CPoint::new(3.0, 2.0, 0.0, NOW));
+        points.push(CPoint::new(4.0, 3.0, 0.0, NOW));
+        let full = NurbCurve::new(
+            points,
+            2,
+            vec![0.0, 0.0, 0.0, knot, knot, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let (_, _, expected) = spline_at(&before, 1.0).unwrap();
+        let (_, _, actual) = spline_at(&full, 1.0).unwrap();
+        for (a, b) in actual.iter().zip(expected) {
+            assert!((*a - b).length() < 1e-10, "{actual:?} != {expected:?}");
+        }
+    }
 }

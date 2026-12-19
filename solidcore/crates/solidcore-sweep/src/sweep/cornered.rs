@@ -256,7 +256,7 @@ pub fn cornered_sweep(
             Piece::Line { .. } | Piece::Arc { .. } => {}
             Piece::Spline(_) => {
                 return Err(unsupported(
-                    "a spline in an exact piecewise sweep: use the controlled sweep",
+                    "a spline in an exact piecewise sweep: use the centerline loft",
                 ))
             }
             Piece::Helix { .. } => {
@@ -328,7 +328,7 @@ pub fn cornered_sweep(
             }
             Piece::Spline(_) => {
                 return Err(unsupported(
-                    "a spline in an exact piecewise sweep: use the controlled sweep",
+                    "a spline in an exact piecewise sweep: use the centerline loft",
                 ))
             }
             Piece::Helix { .. } => return Err(unsupported("a helix")),
