@@ -965,9 +965,10 @@ pub enum BlendFailure {
     },
     /// At a blending corner a rail meets the side edge `edge` nowhere: every guess along
     /// the side edge, again with a doubled extension, and every continuation of the side
-    /// edge past its far end found no point where the rail crosses it. An empty search
-    /// ([`ErrorKind::NotFound`]); status `SM_ERR`. (At other corners the same miss is a
-    /// vertex status the corner analyses, not a failure.)
+    /// edge past its far end found no point where the rail crosses it. Also at a Join across
+    /// a tangent grid, where the adjacent round's rail meets the continuation `edge` at none
+    /// of its guesses. An empty search ([`ErrorKind::NotFound`]); status `SM_ERR`. (At other
+    /// corners the same miss is a vertex status the corner analyses, not a failure.)
     RailEndMissesSideEdge {
         /// The side edge of the body.
         edge: crate::topology::EdgeId,

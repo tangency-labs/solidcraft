@@ -2117,6 +2117,185 @@ mod tests {
             "the refined contact query lost an end contact the managed tolerance holds"
         );
     }
+    /// What [`split_edge_crossing`] leaves: the chord's boundaries after the face query and
+    /// the merge's fix-up; the crossing on the piece it crosses, on the other piece and on
+    /// the grid vertex; whether the imprint made the crossing a vertex of its own; and the
+    /// grid vertex's point and zone before the imprint and after it.
+    struct SplitEdgeCrossing {
+        contacts: Vec<Boundary>,
+        on: [Boundary; 3],
+        own_vertex: bool,
+        grid: [(Point3, f64); 2],
+    }
+    /// A straight chord across an edge of the rail's face (not the filleted one) that the
+    /// grid vertex splits at its middle, square to it and `d` from the split, after it along
+    /// the edge when `after`, else before it: past the reach of the merge's contact query
+    /// naming that vertex and within the curve's, at the managed tolerance `T`. The other
+    /// piece's line runs on through the crossing, past that piece's end at the grid vertex.
+    /// Classified on the face under the query when `held` (else none), fixed up and imprinted
+    /// as a merge does, in a session of its own.
+    fn split_edge_crossing(after: bool, held: bool) -> SplitEdgeCrossing {
+        use crate::blend::fillet_executive::session::FilletSession;
+        use crate::blend::fillet_solver::p1::FilletSolver;
+        use crate::boolean::topology_intersector::p3::IntersectorBrepP3;
+        use crate::curve::line::Line;
+        use crate::intersect::curve_class::CurveClassification;
+        use crate::intersect::point_class::PointClassType as Pc;
+        use crate::topology::brep::{p1, p9};
+        use crate::topology::edge::start_end_vertices;
+        use crate::topology::EdgeId;
+        let mut k = Kernel::default();
+        let mut target = box_at(&mut k, 0.0);
+        let edge = target.edges().ids().next().unwrap();
+        let mut session = FilletSession::new(&mut k, &mut target).unwrap();
+        session
+            .prepare_constant_radius_edges(&mut k, &[edge], 0.5, 1, 1, 1.0)
+            .unwrap();
+        session.create_corners(&k, None).unwrap();
+        session.create_fillet_brep(&mut k, None).unwrap();
+        session.shrink_fillet_faces(&mut k).unwrap();
+        session.set_fillet_brep_edge_map(&mut k).unwrap();
+        session
+            .with_insertion_geometry(&mut k, |k, _, geometry| {
+                let rail = geometry.pseudo.geom(FilletGeomId(0))?.rail(0).unwrap();
+                let record = geometry.pseudo.fillet_edge(rail)?;
+                let face = record.original_face().unwrap();
+                let managed = record.fillet_brep_edge().unwrap();
+                let own = geometry.intermediate.edge(managed)?.tolerance;
+                // a corner of the face, the edge crossed there (not the filleted one), and the
+                // unit directions along it and square to it into the face
+                let body = &*geometry.target;
+                let corners = crate::topology::face::p4::vertices(body, face, None, false, None)?;
+                let corner = corners[0];
+                let sides = crate::topology::vertex::edges(body, corner, Some(face))?;
+                assert_eq!(sides.len(), 2, "fixture: a corner of two edges");
+                let leaving = |e: EdgeId| -> Result<Point3> {
+                    let (start, end) = start_end_vertices(body, e)?;
+                    let far = if start == Some(corner) { end } else { start }.unwrap();
+                    let along = body.vertex(far)?.point - body.vertex(corner)?.point;
+                    Ok(along * (1.0 / along.length()))
+                };
+                let (crossed, passed) = if sides[0] == edge {
+                    (sides[1], sides[0])
+                } else {
+                    (sides[0], sides[1])
+                };
+                let (along, across) = (leaving(crossed)?, leaving(passed)?);
+                assert!(along.dot(across).abs() < 1e-9, "fixture: a square corner");
+                let t = crate::topology::edge::interval(body, crossed)?.evaluate(0.5);
+                geometry.target.set_editing_enabled(true);
+                let split = geometry.with_edit(InsertionBody::Target, |body, env| {
+                    p9::make_vertex_split_edge_with_curve_identity(
+                        k,
+                        body,
+                        crossed,
+                        t,
+                        env,
+                        p9::CurveIdentity::Actual(&p9::issue_curve_identity),
+                    )
+                })?;
+                let grid = split.vertex.unwrap();
+                let [mut piece, mut other] = split.edges.unwrap();
+                let middle = geometry.target.vertex(grid)?.point;
+                let zone = geometry.target.vertex(grid)?.tolerance;
+                let edges_zone = geometry.target.edge(crossed)?.tolerance;
+                // `d`: past the query's reach of the grid vertex (an edge hit's snap takes a
+                // vertex zone below its edge's for the edge's) and within the curve's, of the
+                // vertex and of the other piece's end
+                let query = FilletSolver::grid_contact_tol(own);
+                let query_reach = query + zone.max(edges_zone);
+                let curve_reach = own + zone.min(edges_zone);
+                assert!(
+                    query_reach < curve_reach,
+                    "fixture: {own} {zone} {edges_zone}"
+                );
+                let d = 0.5 * (query_reach + curve_reach);
+                let side = if after { 1.0 } else { -1.0 };
+                let cross = middle + along * (side * d);
+                // the piece crossed is the one whose far end is on the crossing's side
+                let (start, end) = start_end_vertices(geometry.target, piece)?;
+                let far = if start == Some(grid) { end } else { start }.unwrap();
+                if (geometry.target.vertex(far)?.point - middle).dot(cross - middle) < 0.0 {
+                    core::mem::swap(&mut piece, &mut other);
+                }
+                let chord = Line::from_points(cross - across * 0.5, cross + across * 0.5, 3);
+                let chord = geometry.insert_curve_copy(Curve::from(chord))?;
+                geometry.set_contact_query(held.then_some(ContactQuery {
+                    curve: chord,
+                    face,
+                    vertex: grid,
+                    zone: query,
+                }));
+                // classified on the face and fixed up, as a merge does
+                let on = FilletObject::Topology(FilletBody::Target, EntityRef::Face(face));
+                let interval = geometry.curve(chord).unwrap().natural_interval();
+                let mut cc = CurveClassification::with_curve_interval(k, chord, interval, own);
+                cc.set_surface1(geometry.face_surface(on).unwrap());
+                geometry.face_curve_on_classify_mut(k, on, true, &mut cc)?;
+                geometry.fixup_curve_classification(k, &mut cc)?;
+                let mut contacts = Vec::new();
+                for i in 0..cc.size() {
+                    let interval = cc.at(i)?;
+                    if i == 0 {
+                        contacts.push((interval.start.point_class(), interval.start.object()));
+                    }
+                    contacts.push((interval.end.point_class(), interval.end.object()));
+                }
+                // imprinted
+                let before = geometry.target.vertex(grid)?;
+                let before = (before.point, before.tolerance);
+                cc.merge_intervals_mut(k, geometry, false)?;
+                let body = &*geometry.target;
+                let mut own_vertex = false;
+                for vertex in p1::vertices(body, None)? {
+                    own_vertex |=
+                        vertex != grid && body.vertex(vertex)?.point.distance(cross) <= own;
+                }
+                let now = body.vertex(grid)?;
+                let at = |entity| FilletObject::Topology(FilletBody::Target, entity);
+                Ok(SplitEdgeCrossing {
+                    contacts,
+                    on: [
+                        (Pc::Edge, Some(at(EntityRef::Edge(piece)))),
+                        (Pc::Edge, Some(at(EntityRef::Edge(other)))),
+                        (Pc::Vertex, Some(at(EntityRef::Vertex(grid)))),
+                    ],
+                    own_vertex,
+                    grid: [before, (now.point, now.tolerance)],
+                })
+            })
+            .unwrap()
+    }
+    /// The merge's contact query keeps a crossing by the grid vertex on the piece it crosses
+    /// where that vertex splits a straight edge ([`split_edge_crossing`]). The other piece's
+    /// line runs on through the crossing: the line/line hit there lies past that piece's end
+    /// at the grid vertex, and was kept as that piece's contact off it, which the imprint
+    /// cannot split (`EdgeNotSplit`). Under the query the crossing is the crossed piece's
+    /// alone, and the imprint gives it a vertex of its own, the grid vertex keeping its point
+    /// and zone; with no query it is the grid vertex's. The crossing after the split and
+    /// before it.
+    #[test]
+    fn a_contact_query_keeps_a_crossing_by_a_grid_vertex_splitting_a_straight_edge_on_its_piece() {
+        for after in [false, true] {
+            // the probe: the query held through the face query, the fix-up and the imprint
+            let held = split_edge_crossing(after, true);
+            let ([piece, other, vertex], contacts) = (&held.on, &held.contacts);
+            assert!(contacts.contains(piece), "after {after}: {contacts:?}");
+            assert!(!contacts.contains(other), "after {after}: {contacts:?}");
+            assert!(!contacts.contains(vertex), "after {after}: {contacts:?}");
+            // downstream: the crossing's own vertex, the grid vertex untouched
+            assert!(held.own_vertex, "after {after}");
+            assert_eq!(held.grid[1], held.grid[0], "after {after}");
+            // control: with no query the crossing is the grid vertex's
+            let control = split_edge_crossing(after, false);
+            let contacts = &control.contacts;
+            assert!(
+                contacts.contains(&control.on[2]),
+                "after {after}: {contacts:?}"
+            );
+            assert!(!control.own_vertex, "after {after}");
+        }
+    }
     #[test]
     fn actual_constructed_first_rail_merges_with_the_retained_intersector() {
         use crate::blend::fillet_executive::session::FilletSession;

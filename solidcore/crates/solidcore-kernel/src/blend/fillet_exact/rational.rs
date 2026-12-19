@@ -1744,10 +1744,12 @@ mod tests {
     use crate::blend::fillet_exact::class::{classify_supports, ClassInputs};
     use crate::curve::curve::CurveKind;
     use crate::geom::axis2_placement::Axis2Placement;
+    use crate::nurbs::b_spline_curve::p2::ControlPointForm;
     use crate::surface::cone::Cone;
     use crate::surface::procedural_blend::convert::{exact_rebuild, exact_to_record};
     use crate::surface::procedural_blend::exact::{ExactClass, ExactRound};
     use crate::surface::sphere::Sphere;
+    use crate::surface::surface::SurfaceKind;
 
     #[test]
     fn only_a_section_at_the_common_cylinder_node_collapses() {
@@ -1773,6 +1775,103 @@ mod tests {
             let mut row = thin;
             cylinder_node(&blend, &mut row).unwrap();
             assert_eq!(row, thin);
+        }
+    }
+
+    /// Two r4 cylinders through `c` along `dirs` (in pick order), as [`cylinder_node`] reads
+    /// their conic pair.
+    fn equal_cylinders(c: Point3, dirs: [Vec3; 2]) -> ExactBlend {
+        ExactBlend {
+            spine: BlendSpine::ConicPair,
+            faces: dirs.map(|dir| BlendQuadric {
+                kind: QuadricKind::Cylinder,
+                dir,
+                point: c,
+                radius: 4.0,
+                ..BlendQuadric::default()
+            }),
+            point: c,
+            ..ExactBlend::default()
+        }
+    }
+
+    /// A 1 mm move of the stock along each axis, in either pick order of the faces,
+    /// collapses the same one-ulp section at each node and keeps the same 1e-9 wide arc.
+    #[test]
+    fn a_one_mm_move_in_either_pick_order_keeps_the_cylinder_node_collapse() {
+        for step in [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z] {
+            let c = Point3::new(0.0, 21.0, 9.0) + step;
+            for dirs in [[Vec3::X, Vec3::Y], [Vec3::Y, Vec3::X]] {
+                let blend = equal_cylinders(c, dirs);
+                for tip in [c - Vec3::Z * 4.0, c + Vec3::Z * 4.0] {
+                    let mut row = [tip, Point3::new(tip.x, tip.y, tip.z.next_up()), tip];
+                    cylinder_node(&blend, &mut row).unwrap();
+                    assert_eq!(row, [tip; 3], "{step:?} {dirs:?}");
+                    let thin = [tip, tip + Vec3::X * 1e-9, tip + Vec3::Y * 1e-9];
+                    let mut row = thin;
+                    cylinder_node(&blend, &mut row).unwrap();
+                    assert_eq!(row, thin, "{step:?} {dirs:?}");
+                }
+            }
+        }
+    }
+
+    /// The caller's state under the same moves: the r1 round between the two r4 cylinders,
+    /// its spine their r5 offsets' bisector ellipse from -0.6 to the offsets' node at 0,
+    /// ends on the faces' node in all three poles and keeps its first section's width, for
+    /// a 1 mm move of the stock along each axis and either pick order.
+    #[test]
+    fn a_one_mm_move_in_either_pick_order_ends_the_cylinder_pair_round_at_its_node() {
+        let k = Kernel::default();
+        for step in [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z] {
+            let c = Point3::new(0.0, 21.0, 9.0) + step;
+            for dirs in [[Vec3::X, Vec3::Y], [Vec3::Y, Vec3::X]] {
+                let mut blend = equal_cylinders(c, dirs);
+                blend.offsets = blend.faces.map(|face| face.offset(1.0, 1e-7));
+                blend.contact = [-1.0, -1.0];
+                blend.radius = 1.0;
+                blend.dir = (dirs[0] - dirs[1]).unitize().unwrap();
+                let conic = plane_section(c, blend.dir, &blend.offsets[0]).unwrap();
+                assert_eq!(conic.kind, ConicKind::Ellipse);
+                let segments = vec![
+                    conic_segment(&conic, -0.6, -0.3),
+                    conic_segment(&conic, -0.3, 0.0),
+                ];
+                let parts = rational_spine_parts(&k, &blend, segments, true, 1e-7).unwrap();
+                let SurfaceKind::BSpline(net) = parts.surface.kind() else {
+                    panic!("the round is a rational B-spline");
+                };
+                let pole = |i, j| {
+                    net.control_point(ControlPointForm::EuclideanRational, i, j)
+                        .unwrap()
+                        .0
+                };
+                let last = net.number_control_points(SurfParamType::U) - 1;
+                let node = c + (conic_point(&conic, 0.0) - c) * 0.8;
+                for j in 0..3 {
+                    let off = pole(last, j).distance(node);
+                    assert!(off <= EFF_ZERO, "{step:?} {dirs:?} pole {j}: {off}");
+                }
+                let width = pole(0, 0).distance(pole(0, 2));
+                assert!(width > 0.5, "{step:?} {dirs:?}: {width}");
+            }
+        }
+    }
+
+    /// Evidence for the unverified review note, not a fix (the check's `EFF_ZERO` is
+    /// absolute and stays so): one ulp of the node's z is 2^-50 at z = 6 but 2^-39 (1.8e-12)
+    /// past z = 8192, so the same one-ulp section collapses 1 mm up and is kept 10 m up. A
+    /// translation-invariant check would flip the second case.
+    #[test]
+    fn one_ulp_off_a_cylinder_node_10_m_up_is_past_the_absolute_collapse_check() {
+        for (step, collapses) in [(Vec3::Z, true), (Vec3::Z * 10_000.0, false)] {
+            let c = Point3::new(0.0, 21.0, 9.0) + step;
+            let blend = equal_cylinders(c, [Vec3::X, Vec3::Y]);
+            let tip = c - Vec3::Z * 4.0;
+            let noisy = [tip, Point3::new(tip.x, tip.y, tip.z.next_up()), tip];
+            let mut row = noisy;
+            cylinder_node(&blend, &mut row).unwrap();
+            assert_eq!(row, if collapses { [tip; 3] } else { noisy }, "{step:?}");
         }
     }
 

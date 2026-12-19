@@ -3952,7 +3952,10 @@ impl FilletBrep {
     ///
     /// `SM_ERR_NULL_POINTER` without corner, side edge use, curve, mate face or solver;
     /// `SM_ERR` without a fillet geometry and, for a blending corner, when no
-    /// intersection is found; those of the evaluations and solves;
+    /// intersection is found; at a grid Join, [`BlendFailure::RailEndMissesSideEdge`]
+    /// naming the continuation when the adjacent round meets it nowhere, and
+    /// [`BlendFailure::OutsideDomain`] when it meets it past its trim (either leaves the
+    /// vertex on its side edge, as it was); those of the evaluations and solves;
     /// those of [`CornerLookup::corner`] (`corners` resolves the vertex's corner);
     /// [`SolidError::Unported`] for the temporary radius change of a solver
     /// (`blend.fillet_executive_p2`) and those of `SmFilletSolver::RailEdgeuseIntersect`.
@@ -4295,6 +4298,8 @@ impl FilletBrep {
                     fillet_geom2 = Some(g);
                     vu1 = self.vu_at_rail_end(v, Some(other), None, None)?;
                     grid_side = Some(join);
+                    // set again only where this solve places the Join at the grid
+                    self.fillet_vertex_mut(v)?.placed_at_grid = false;
                     break;
                 }
             }
@@ -4706,10 +4711,14 @@ impl FilletBrep {
             first_end = Some((side_e, edgeuse_parameter));
             first_contact = Some(pnt);
 
-            // set outputs: the point and the classification's curve parameter
-            set_vertex_point(self.brep_mut(), v, pnt)?;
-            self.fillet_vertex_mut(v)?
-                .set_original_t_param(edgeuse_parameter);
+            // set outputs: the point and the classification's curve parameter. At a grid Join
+            // the contact on the continuation places the vertex (below), only once the Join
+            // is placed whole: a refusal leaves it as it was, on the side edge.
+            if grid_side.is_none() {
+                set_vertex_point(self.brep_mut(), v, pnt)?;
+                self.fillet_vertex_mut(v)?
+                    .set_original_t_param(edgeuse_parameter);
+            }
 
             if fillet_geom1 == fillet_geom2 {
                 // Seam cases: the uv on the other side may need adjusting
@@ -4888,6 +4897,15 @@ impl FilletBrep {
             if !found {
                 self.fillet_vertex_mut(v)?
                     .set_status(FilStatus::SolverNotConverge);
+                // Only the adjacent round's contact on the continuation places a grid Join's
+                // vertex. Without one the Join cannot build, so it is refused, naming the
+                // continuation. Left unplaced, its corner's dispatch would go on to the mate,
+                // whose main vertex solve misses again, and build the corner with neither.
+                if grid_side.is_some() {
+                    let e = side_edge2.ok_or_else(|| edge_use_without_edge(OP, side_eu2))?;
+                    let miss = BlendFailure::RailEndMissesSideEdge { edge: e };
+                    return Err(Failure::new(OP, miss).at(EntityRef::Edge(e)).into_error());
+                }
                 return Ok(());
             }
 
@@ -4912,6 +4930,11 @@ impl FilletBrep {
                 self.fillet_vertexuse_mut(vu2)?.set_tsect_pnt(&tsect2);
             }
 
+            // At a grid Join the contact on the continuation places the vertex: its point,
+            // classification, parameter, pending rollover and placement at the grid are written
+            // with the mate's placement, once both are found, so that a refusal leaves the
+            // vertex on the side edge, where a retry detects the grid Join again.
+            let mut placed = None;
             if let Some(join) = grid_side {
                 let base = solvers
                     .offset_surface(self, g2, other_rail_index)?
@@ -4945,18 +4968,12 @@ impl FilletBrep {
                     .at(EntityRef::Edge(e))
                     .into_error());
                 }
-                set_vertex_point(self.brep_mut(), v, contact)?;
                 let on_neighbour = eu1::radial(target, side_eu2)?
                     .ok_or_else(|| missing_set_up(OP, FilletSetUp::RadialEdgeUse))?;
-                let vertex = self.fillet_vertex_mut(v)?;
-                vertex.set_point_class(
-                    crate::intersect::point_class::PointClassType::Edgeuse,
-                    Some(EntityRef::Edgeuse(on_neighbour)),
-                );
-                vertex.set_original_t_param(edgeuse_parameter2);
-                vertex.awaits_grid_rollover = !at_grid;
+                placed = Some((contact, on_neighbour, edgeuse_parameter2, at_grid));
             }
             // Calculate Mate if needed (at most two)
+            let mut mate_placed = None;
             for jj in 0..2 {
                 let Some(mate) = self.fillet_vertex(v)?.mate(jj) else {
                     continue;
@@ -4974,8 +4991,22 @@ impl FilletBrep {
                 let uv1 = tsect2.uv_pos(other_index);
                 let pnt1 =
                     mate_point(self, k, solvers, target, g2, other_index.index(), face, uv1)?;
-                self.set_processed(mate, uv1, pnt1)?;
+                mate_placed = Some((mate, uv1, pnt1));
                 break;
+            }
+            if let Some((contact, on_neighbour, t, at_grid)) = placed {
+                set_vertex_point(self.brep_mut(), v, contact)?;
+                let vertex = self.fillet_vertex_mut(v)?;
+                vertex.set_point_class(
+                    crate::intersect::point_class::PointClassType::Edgeuse,
+                    Some(EntityRef::Edgeuse(on_neighbour)),
+                );
+                vertex.set_original_t_param(t);
+                vertex.awaits_grid_rollover = !at_grid;
+                vertex.placed_at_grid = at_grid;
+            }
+            if let Some((mate, uv1, pnt1)) = mate_placed {
+                self.set_processed(mate, uv1, pnt1)?;
             }
 
             // done with this FilletVertex
@@ -7517,21 +7548,28 @@ mod tests {
         }
 
         /// The Join's corner, its vertex and then its mate, through the corner dispatcher the
-        /// session runs (`FilletCorner::calc_corner_vert_geom_with`), each unprocessed vertex
-        /// solved as [`Self::solve`] solves it. Returns the dispatch's result and the vertices it
-        /// calculated, in order.
+        /// session runs (`FilletCorner::calc_corner_vert_geom_with`), as [`Self::dispatch_in`].
         fn dispatch(&mut self) -> (Result<()>, Vec<VertexId>) {
+            let order = [self.v, self.mate];
+            self.dispatch_in(order)
+        }
+
+        /// The Join's corner with its vertices in `order`, through the corner dispatcher the
+        /// session runs (`FilletCorner::calc_corner_vert_geom_with`). As the session's
+        /// `live_corner_vert_geom` does, each unprocessed vertex is solved as [`Self::solve`]
+        /// solves it, and the mate by the mate calculator (`calc_mate_geom_with`), which solves
+        /// its main vertex first. Returns the dispatch's result and the vertices it calculated,
+        /// in order.
+        fn dispatch_in(&mut self, order: [VertexId; 2]) -> (Result<()>, Vec<VertexId>) {
             let Self {
                 k,
                 target,
                 fb,
                 corners,
-                v,
-                mate,
                 stubs,
                 ..
             } = self;
-            corners[0].vertices = vec![*v, *mate];
+            corners[0].vertices = order.to_vec();
             let (k, corners) = (&*k, &*corners);
             let mut context = (fb, stubs, target, Vec::<VertexId>::new());
             let result = corners[0].calc_corner_vert_geom_with(
@@ -7542,18 +7580,39 @@ mod tests {
                     if fb.fillet_vertex(fv)?.is_processed() {
                         return Ok(());
                     }
-                    let [first, second] = &mut **stubs;
-                    let live = vec![
-                        (FilletSolverId(0), first as &mut dyn FilletSolverOps),
-                        (FilletSolverId(1), second as &mut dyn FilletSolverOps),
-                    ];
-                    fb.calc_rail_int_edgeuse_with_live_solvers(
+                    let main = |fb: &mut FilletBrep,
+                                target: &mut Brep,
+                                stubs: &mut [ContinuationStub; 2],
+                                fv: VertexId| {
+                        let [first, second] = stubs;
+                        let live = vec![
+                            (FilletSolverId(0), first as &mut dyn FilletSolverOps),
+                            (FilletSolverId(1), second as &mut dyn FilletSolverOps),
+                        ];
+                        fb.calc_rail_int_edgeuse_with_live_solvers(
+                            k,
+                            fv,
+                            None,
+                            CornerLookup::table(corners),
+                            live,
+                            target,
+                        )
+                    };
+                    if fb.fillet_vertex(fv)?.fillet_vertex_type() != FilletVertexType::Mate {
+                        return main(fb, target, stubs, fv);
+                    }
+                    fb.calc_mate_geom_with(
                         k,
                         fv,
-                        None,
-                        CornerLookup::table(corners),
-                        live,
                         target,
+                        &mut **stubs,
+                        0,
+                        main,
+                        |stubs, target, solver, side| {
+                            stubs[solver.0 as usize]
+                                .base
+                                .find_index_of_rail_x_side_edgeuse(target, side)
+                        },
                     )
                 },
                 |_, _, _| Ok(()),
@@ -7561,8 +7620,9 @@ mod tests {
             (result, context.3)
         }
 
-        /// Neither the vertex nor its mate is finished, and the vertex is still on the side
-        /// edge: a dispatcher (`calc_corner_vert_geom`, the session's) solves it again.
+        /// Neither the vertex nor its mate is finished, and the vertex is still as built: on the
+        /// side edge, with its classification's parameters and its point, no rollover pending.
+        /// A dispatcher (`calc_corner_vert_geom`, the session's) solves it again.
         fn assert_unfinished(&self) {
             for v in [self.v, self.mate] {
                 let rec = self.fb.fillet_vertex(v).unwrap();
@@ -7572,21 +7632,76 @@ mod tests {
                 self.fb.fillet_vertex(self.v).unwrap().point_class_object(),
                 Some(EntityRef::Edgeuse(self.join.from))
             );
+            let mut built = super::super::p1::FilletVertex::new(&self.k, None);
+            built.set_point_class(
+                crate::intersect::point_class::PointClassType::Edgeuse,
+                Some(EntityRef::Edgeuse(self.join.from)),
+            );
+            assert_eq!(
+                self.fb
+                    .fillet_vertex(self.v)
+                    .unwrap()
+                    .point_classification(),
+                built.point_classification()
+            );
+            assert_eq!(vertex::point(self.fb.brep(), self.v).unwrap(), Point3::ZERO);
+        }
+
+        /// The refusal of a grid Join whose adjacent round meets its continuation nowhere.
+        fn misses_continuation(&self) -> BlendFailure {
+            BlendFailure::RailEndMissesSideEdge {
+                edge: self.continuation,
+            }
+        }
+
+        /// The vertex is finished on the continuation at `t`, waiting for the rollover, and
+        /// its mate is finished.
+        fn assert_on_continuation(&self, t: f64) {
+            let v = self.fb.fillet_vertex(self.v).unwrap();
+            assert!(v.is_processed() && v.awaits_grid_rollover, "{v:?}");
+            assert_eq!(v.original_t_param(), t);
+            let neighbour = eu1::radial(&self.target, self.join.to).unwrap();
+            assert_eq!(v.point_class_object(), neighbour.map(EntityRef::Edgeuse));
+            assert!(self.fb.fillet_vertex(self.mate).unwrap().is_processed());
+        }
+
+        /// Both rounds' contacts on the grid: each stub's contact is its base's point at
+        /// (0.25, 0.5), so every offset's base becomes the plane moving that point there.
+        fn contacts_at_grid(&mut self) {
+            use crate::blend::fillet_custom_solver::{OffsetSurface, SurfaceId};
+            let uv = Point2::new(0.25, 0.5);
+            let off = bilinear(0.0).evaluate_point(&self.k, uv).unwrap();
+            let grid = vertex::point(&self.target, self.join.grid).unwrap();
+            for (n, stub) in self.stubs.iter_mut().enumerate() {
+                for (which, slot) in stub.base.surfaces.iter_mut().enumerate() {
+                    let mut plane = Plane::from_normal(grid - off, Vec3::new(0.0, 0.0, 1.0));
+                    plane.make_nurb().unwrap();
+                    slot.as_mut().unwrap().surface = OffsetSurface::new(
+                        &self.k,
+                        1.0,
+                        Surface::from(plane),
+                        SurfaceId::Free((2 * n + which) as u32),
+                        crate::surface::offset_surface::SS_UNKNOWN,
+                    )
+                    .unwrap();
+                }
+            }
         }
     }
 
     /// A grid Join through its caller. The first round's end is found on the side edge; the
     /// adjacent round's contact is searched on the continuation from its own guesses. A contact
-    /// never found, or past the continuation, leaves the vertex and its mate unfinished, so a
-    /// retry solves the whole Join again and fails again, until the contact lies on the
-    /// continuation: only then are both finished, the vertex on the continuation waiting for
-    /// the rollover.
+    /// never found (refused, naming the continuation), or past the continuation, leaves the
+    /// vertex and its mate unfinished, so a retry solves the whole Join again and fails again,
+    /// until the contact lies on the continuation: only then are both finished, the vertex on
+    /// the continuation waiting for the rollover.
     #[test]
     fn a_grid_join_is_finished_only_by_a_contact_on_its_continuation() {
         let mut case = GridJoinCase::new();
         let ivl = edge::interval(&case.target, case.continuation).unwrap();
 
-        case.solve().unwrap();
+        let err = case.solve().unwrap_err();
+        assert_eq!(err.blend_failure(), Some(&case.misses_continuation()));
         assert_eq!(
             case.fb.fillet_vertex(case.v).unwrap().status(),
             FilStatus::SolverNotConverge
@@ -7662,9 +7777,10 @@ mod tests {
     /// A grid Join through its caller. The continuation's trim is set to the side edge's, so
     /// every side edge guess is a parameter inside it, then half over it, then past it. Each
     /// time the continuation is searched only at its own guesses, from its end at the grid,
-    /// not first at the side edge parameter the other round's end was found from. A miss
-    /// leaves the Join unfinished. Control: a contact inside the shared trim finishes it, the
-    /// vertex on the continuation waiting for the rollover.
+    /// not first at the side edge parameter the other round's end was found from. A miss is
+    /// refused, naming the continuation, and leaves the Join unfinished. Control: a contact
+    /// inside the shared trim finishes it, the vertex on the continuation waiting for the
+    /// rollover.
     #[test]
     fn a_grid_join_searches_its_continuation_only_at_its_own_guesses() {
         let mut case = GridJoinCase::new();
@@ -7681,7 +7797,8 @@ mod tests {
             for stub in &mut case.stubs {
                 stub.searched.clear();
             }
-            case.solve().unwrap();
+            let err = case.solve().unwrap_err();
+            assert_eq!(err.blend_failure(), Some(&case.misses_continuation()));
             assert_eq!(
                 case.fb.fillet_vertex(case.v).unwrap().status(),
                 FilStatus::SolverNotConverge
@@ -7784,6 +7901,7 @@ mod tests {
         for v in [case.v, case.mate] {
             assert!(!case.fb.fillet_vertex(v).unwrap().is_processed());
         }
+        case.assert_unfinished();
 
         let mut case = GridJoinCase::new();
         on_continuation(&mut case);
@@ -7793,6 +7911,228 @@ mod tests {
         let v = case.fb.fillet_vertex(case.v).unwrap();
         assert!(v.is_processed() && v.awaits_grid_rollover);
         assert!(case.fb.fillet_vertex(case.mate).unwrap().is_processed());
+    }
+
+    /// A grid Join whose adjacent round meets its continuation nowhere, through the corner
+    /// dispatcher with the vertex first and with its mate first (the mate calculator solves its
+    /// main vertex). Either way the corner is refused at its first vertex, naming the
+    /// continuation, and the vertex and its mate are left unfinished as built. Before the fix,
+    /// both calls returned `Ok` and placed neither. Control: a retry with a contact on the
+    /// continuation places both, the vertex on the continuation waiting for the rollover.
+    #[test]
+    fn a_grid_join_missing_its_continuation_refuses_its_corner_until_a_contact_is_found() {
+        use crate::error::blend::CornerPatchMiss;
+
+        let mut case = GridJoinCase::new();
+        for order in [[case.v, case.mate], [case.mate, case.v]] {
+            let (result, visited) = case.dispatch_in(order);
+            let err = result.unwrap_err();
+            assert_eq!(
+                err.blend_failure(),
+                Some(&BlendFailure::CornerPatchNotMade(
+                    CornerPatchMiss::VertexGeometryNotCalculated
+                )),
+                "{err:?}"
+            );
+            assert_eq!(
+                err.cause().and_then(SolidError::blend_failure),
+                Some(&case.misses_continuation()),
+                "{err:?}"
+            );
+            assert_eq!(visited, [order[0]]);
+            case.assert_unfinished();
+        }
+
+        let ivl = edge::interval(&case.target, case.continuation).unwrap();
+        let t = ivl.evaluate(0.3);
+        case.stubs[1].continuation = Some(t);
+        let (result, visited) = case.dispatch_in([case.mate, case.v]);
+        result.unwrap();
+        assert_eq!(visited, [case.mate, case.v]);
+        case.assert_on_continuation(t);
+    }
+
+    /// A grid Join whose mate has no face, so its placement is refused once the contact on the
+    /// continuation is found, solved through the mate calculator. The corner is refused and
+    /// nothing of the Join is written: the vertex stays on its side edge at its point and
+    /// parameter, with no rollover pending. Before the fix, it was left on the continuation
+    /// waiting for the rollover. Control: with the mate's face restored, a retry detects the
+    /// grid Join again. It searches the first round on the side edge and the adjacent one on
+    /// the continuation from the grid, then places both.
+    #[test]
+    fn a_refused_grid_join_mate_leaves_the_join_unwritten_for_its_retry() {
+        use crate::intersect::point_class::PointClassType;
+
+        let mut case = GridJoinCase::new();
+        let (v, mate) = (case.v, case.mate);
+        let ivl = edge::interval(&case.target, case.continuation).unwrap();
+        let t = ivl.evaluate(0.3);
+        case.stubs[1].continuation = Some(t);
+        let face = case.fb.fillet_vertex(mate).unwrap().point_class_object();
+        case.fb
+            .fillet_vertex_mut(mate)
+            .unwrap()
+            .set_point_class(PointClassType::Face, None);
+        let (result, visited) = case.dispatch_in([mate, v]);
+        let err = result.unwrap_err();
+        assert_eq!(
+            err.cause().and_then(SolidError::blend_failure),
+            Some(&BlendFailure::FilletSetUpInvalid(
+                FilletSetUp::PointClassFace
+            )),
+            "{err:?}"
+        );
+        assert_eq!(visited, [mate]);
+        case.assert_unfinished();
+
+        case.fb
+            .fillet_vertex_mut(mate)
+            .unwrap()
+            .set_point_class(PointClassType::Face, face);
+        for stub in &mut case.stubs {
+            stub.searched.clear();
+        }
+        let (result, visited) = case.dispatch_in([mate, v]);
+        result.unwrap();
+        assert_eq!(visited, [mate, v]);
+        let side = eu1::edge(&case.target, case.join.from).unwrap();
+        assert!(!case.stubs[0].searched.is_empty());
+        for &(eu, _) in &case.stubs[0].searched {
+            assert_eq!(eu1::edge(&case.target, eu).unwrap(), side);
+        }
+        let guesses = continuation_guesses(&case.target, case.continuation, case.join.grid);
+        let first = guesses.unwrap()[0];
+        assert_eq!(case.stubs[1].searched, [(case.join.to, first)]);
+        case.assert_on_continuation(t);
+    }
+
+    /// Control: the same Join without a grid crossing, its adjacent round meeting the side edge
+    /// nowhere. That miss stays the vertex's status, not a refusal: the call succeeds, and the
+    /// vertex is left unfinished on its side edge, with no rollover pending.
+    #[test]
+    fn a_join_without_a_grid_keeps_its_side_edge_miss_a_vertex_status() {
+        let mut case = GridJoinCase::new();
+        case.stubs[1].base.grid_join = None;
+        case.stubs[1].to = eu1::radial(&case.target, case.join.from).unwrap().unwrap();
+        case.solve().unwrap();
+        assert!(!case.stubs[1].searched.is_empty());
+        for &(eu, _) in &case.stubs[1].searched {
+            assert_eq!(eu, case.stubs[1].to);
+        }
+        let v = case.fb.fillet_vertex(case.v).unwrap();
+        assert_eq!(v.status(), FilStatus::SolverNotConverge);
+        assert!(!v.awaits_grid_rollover);
+        assert_eq!(
+            v.point_class_object(),
+            Some(EntityRef::Edgeuse(case.join.from))
+        );
+    }
+
+    /// A grid Join records whether its solve placed it at the grid. The rolled rail's
+    /// departure proof reads this record, not the prediction. Failure: predicted shared, both
+    /// contacts solved outside the grid's zone. The vertex stays where its contact was found
+    /// on the continuation, waiting for the rollover, not placed at the grid. Control: both
+    /// contacts at the grid place it at the continuation's end there; predicted apart, the
+    /// same contacts do not. Solved again without finding its contact, the Join is refused,
+    /// naming the continuation, and keeps no placement from the solve before.
+    #[test]
+    fn a_grid_join_records_whether_its_solve_placed_it_at_the_grid() {
+        use crate::intersect::point_class::PointClassType;
+        let solved = |shared: bool, on_grid: bool| {
+            let mut case = GridJoinCase::new();
+            case.join.shared = shared;
+            case.stubs[1].base.grid_join = Some(case.join);
+            if on_grid {
+                case.contacts_at_grid();
+            }
+            let t = edge::interval(&case.target, case.continuation)
+                .unwrap()
+                .evaluate(0.3);
+            case.stubs[1].continuation = Some(t);
+            case.solve().unwrap();
+            (case, t)
+        };
+        let state = |case: &GridJoinCase| {
+            let v = case.fb.fillet_vertex(case.v).unwrap();
+            assert!(v.is_processed(), "{v:?}");
+            (
+                v.placed_at_grid,
+                v.awaits_grid_rollover,
+                v.original_t_param(),
+            )
+        };
+        let (case, t) = solved(true, false);
+        assert_eq!(state(&case), (false, true, t));
+        let (case, t) = solved(false, true);
+        assert_eq!(state(&case), (false, true, t));
+        let (mut case, _) = solved(true, true);
+        let ivl = edge::interval(&case.target, case.continuation).unwrap();
+        let from_grid = starts_at_grid(&case.target, case.continuation, case.join.grid).unwrap();
+        let end = if from_grid { ivl.min() } else { ivl.max() };
+        assert_eq!(state(&case), (true, false, end));
+
+        let record = case.fb.fillet_vertex_mut(case.v).unwrap();
+        record.set_point_class(
+            PointClassType::Edgeuse,
+            Some(EntityRef::Edgeuse(case.join.from)),
+        );
+        record.set_status(FilStatus::Unprocessed);
+        case.stubs[1].continuation = None;
+        let err = case.solve().unwrap_err();
+        assert_eq!(err.blend_failure(), Some(&case.misses_continuation()));
+        let v = case.fb.fillet_vertex(case.v).unwrap();
+        assert_eq!(v.status(), FilStatus::SolverNotConverge);
+        assert!(!v.placed_at_grid);
+    }
+
+    /// A grid Join's placement at the grid is written with the rest of the Join, once its
+    /// mate is placed. Failure: predicted shared and both contacts on the grid, the mate with
+    /// no face, through the mate calculator; the corner is refused and the vertex is left as
+    /// built, not placed at the grid, so the rolled rail's departure proof takes no grid
+    /// tolerance from a Join never placed. Control: the mate's face restored, the retry
+    /// places the vertex at the continuation's end at the grid, no rollover pending.
+    #[test]
+    fn a_refused_grid_join_mate_leaves_no_placement_at_the_grid() {
+        use crate::intersect::point_class::PointClassType;
+        let mut case = GridJoinCase::new();
+        case.join.shared = true;
+        case.stubs[1].base.grid_join = Some(case.join);
+        case.contacts_at_grid();
+        let (v, mate) = (case.v, case.mate);
+        let ivl = edge::interval(&case.target, case.continuation).unwrap();
+        case.stubs[1].continuation = Some(ivl.evaluate(0.3));
+        let face = case.fb.fillet_vertex(mate).unwrap().point_class_object();
+        case.fb
+            .fillet_vertex_mut(mate)
+            .unwrap()
+            .set_point_class(PointClassType::Face, None);
+        let (result, visited) = case.dispatch_in([mate, v]);
+        let err = result.unwrap_err();
+        assert_eq!(
+            err.cause().and_then(SolidError::blend_failure),
+            Some(&BlendFailure::FilletSetUpInvalid(
+                FilletSetUp::PointClassFace
+            )),
+            "{err:?}"
+        );
+        assert_eq!(visited, [mate]);
+        case.assert_unfinished();
+        assert!(!case.fb.fillet_vertex(v).unwrap().placed_at_grid);
+
+        case.fb
+            .fillet_vertex_mut(mate)
+            .unwrap()
+            .set_point_class(PointClassType::Face, face);
+        let (result, visited) = case.dispatch_in([mate, v]);
+        result.unwrap();
+        assert_eq!(visited, [mate, v]);
+        let from_grid = starts_at_grid(&case.target, case.continuation, case.join.grid).unwrap();
+        let end = if from_grid { ivl.min() } else { ivl.max() };
+        let rec = case.fb.fillet_vertex(v).unwrap();
+        assert!(rec.is_processed() && rec.placed_at_grid, "{rec:?}");
+        assert!(!rec.awaits_grid_rollover);
+        assert_eq!(rec.original_t_param(), end);
+        assert!(case.fb.fillet_vertex(mate).unwrap().is_processed());
     }
 
     #[test]

@@ -1802,6 +1802,51 @@ fn a_face_past_its_end_face_keeps_the_faces_error() {
     }
 }
 
+/// A clear end run on another edge than a grid Join's, refusing the build the Join stopped
+/// at classification, keeps the Join's failure (`JoinBlendsRollOffSection`) as the
+/// refusal's cause, its reason and edge as before. Control: a run past the far end only to
+/// within the tolerance refuses nothing, and the Join's failure and note are returned as
+/// they are.
+#[test]
+fn an_end_run_refusal_keeps_the_joins_failure_as_its_cause() {
+    let join = || {
+        failure_after(SolidError::blend(
+            OP,
+            BlendFailure::JoinBlendsRollOffSection,
+        ))
+    };
+    for clear in [true, false] {
+        let mut executive = state();
+        executive.solvers.push(Handle(3));
+        let run = EndRun {
+            clear,
+            into_material: false,
+            fit: None,
+        };
+        executive.end_runs.push((Handle(3), run));
+        // a size noted for the run (the scripted access sizes no faces)
+        executive.fit_radius = 2.0;
+        // the Join's failure, noted on its corner, not on the run's edge (Handle(5))
+        executive.error.code = 3;
+        executive.error.vertex = Some(Handle(6));
+        let e = executive
+            .refuse_end_run_not_built(&mut Kernel::default(), &mut Access::default(), join())
+            .unwrap_err();
+        if clear {
+            assert_failure_keeps(&e, &join());
+            assert_eq!(
+                executive.error.no_room_reason(),
+                Some(NoRoomReason::RailLeavesFace)
+            );
+            assert_eq!(executive.error.edge, Some(Handle(5)));
+        } else {
+            assert_eq!(e, join());
+            assert_eq!(executive.error.code, 3);
+            assert_eq!(executive.error.vertex, Some(Handle(6)));
+        }
+    }
+}
+
 /// A solver-geometry access whose ease before the setbacks fails with its error.
 struct Easing(SolidError);
 impl SolverGeometryAccess<Handle> for Easing {
