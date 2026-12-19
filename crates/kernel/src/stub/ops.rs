@@ -1385,6 +1385,15 @@ pub fn loft_sheet_square_ends(
     refused("loft sheet square ends")
 }
 
+/// One fitted face filling a closed path of 3D sketch curves that lies in no plane, its edges
+/// the curves. It has no history: the face and its edges are new.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn patch_path(_path: &PointPath) -> Result<Body> {
+    refused("patch path")
+}
+
 /// A planar surface filling a sketch region. Its history has no operands: the face is new.
 ///
 /// # Errors

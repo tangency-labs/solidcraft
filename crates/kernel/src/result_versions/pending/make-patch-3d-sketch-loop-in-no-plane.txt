@@ -1,0 +1,1 @@
+make: a Patch of a closed 3D sketch loop that lies in no plane (a `profiles_3d` index past the planar loops) builds one fitted face where it was refused (#34059)

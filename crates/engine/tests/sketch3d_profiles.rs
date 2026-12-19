@@ -107,3 +107,63 @@ fn a_missing_3d_profile_index_is_refused() {
     let err = s.execute("surface.patch", &json!({ "sketch": "S", "profiles_3d": [9] })).unwrap_err();
     assert!(err.to_string().contains("profile"), "{err}");
 }
+
+/// A 3D sketch with one 3D polyline through `points` (a 3D line between each two in turn).
+fn sketch_3d(points: &[[f64; 3]]) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create3d", json!({ "name": "A" }));
+    run(&mut s, "sketch.line3d", json!({ "points": points }));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+#[test]
+fn the_issue_saddle_loop_lists_after_the_planar_loops_and_patches_with_one_face() {
+    // #34059: a 20 mm square whose corners rise and fall 4 mm in turn lies in no plane.
+    let mut s = sketch_3d(&[[0.0, 0.0, 0.0], [20.0, 0.0, 4.0], [20.0, 20.0, 0.0], [0.0, 20.0, 4.0], [0.0, 0.0, 0.0]]);
+    let si = run(&mut s, "sketch.inspect", json!({ "sketch": "A" }));
+    let p3 = si["profiles_3d"].as_array().unwrap();
+    assert_eq!(p3.len(), 1, "{si}");
+    assert_eq!((p3[0]["index"].as_u64(), p3[0]["planar"].as_bool()), (Some(0), Some(false)));
+    assert_eq!(p3[0]["curves"].as_array().unwrap().len(), 4);
+    let out = run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0], "body_name": "P" }));
+    assert_eq!(out["bodies"].as_array().unwrap().len(), 1, "{out}");
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let body = &m["bodies"][0];
+    assert_eq!((body["faces"].as_u64(), body["edges"].as_u64()), (Some(1), Some(4)), "{m}");
+    // Between the lowest and highest corners, to the fill's tolerance (10⁻⁶ of the corners'
+    // ball, 28.6 mm across: 2.9·10⁻⁵ mm).
+    let z = |end: &str| body["bbox"][end][2].as_f64().unwrap();
+    assert!(z("min") >= -3e-5 && z("max") <= 4.0 + 3e-5, "{m}");
+}
+
+#[test]
+fn the_issue_five_curve_loop_patches_with_one_face() {
+    let mut s = sketch_3d(&[[0.0, 0.0, 0.0], [20.0, 0.0, 4.0], [25.0, 12.0, 0.0], [10.0, 22.0, 4.0], [-4.0, 12.0, 0.0], [0.0, 0.0, 0.0]]);
+    let out = run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0] }));
+    assert_eq!(out["bodies"].as_array().unwrap().len(), 1, "{out}");
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!((m["bodies"][0]["faces"].as_u64(), m["bodies"][0]["edges"].as_u64()), (Some(1), Some(5)), "{m}");
+}
+
+#[test]
+fn a_planar_loop_keeps_its_index_and_a_loop_in_no_plane_follows_it() {
+    // The tilted square of `a_sketch_with_only_3d_loops_patches` and, apart from it, the saddle:
+    // the planar loop is index 0 and patches as before; the saddle is index 1.
+    let mut s = crate::session();
+    run(&mut s, "sketch.create3d", json!({ "name": "A" }));
+    run(&mut s, "sketch.line3d", json!({ "points": [[50.0, 0.0, 0.0], [70.0, 0.0, 4.0], [70.0, 20.0, 0.0], [50.0, 20.0, 4.0], [50.0, 0.0, 0.0]] }));
+    run(&mut s, "sketch.line3d", json!({ "points": [[-6.0, -6.0, 0.0], [6.0, -6.0, 4.0], [6.0, 6.0, 4.0], [-6.0, 6.0, 0.0], [-6.0, -6.0, 0.0]] }));
+    run(&mut s, "sketch.finish", json!({}));
+    let si = run(&mut s, "sketch.inspect", json!({ "sketch": "A" }));
+    let p3 = si["profiles_3d"].as_array().unwrap();
+    assert_eq!(p3.len(), 2, "{si}");
+    assert!(p3[0]["area_mm2"].is_number() && p3[1]["planar"] == json!(false), "{si}");
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0] }));
+    let area = run(&mut s, "inspect.measure", json!({}))["total"]["area_mm2"].as_f64().unwrap();
+    assert!((area - 12.0 * 160.0f64.sqrt()).abs() < 1e-4, "the tilted square, as before: {area}");
+    let out = run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [1] }));
+    assert_eq!(out["bodies"].as_array().unwrap().len(), 1, "{out}");
+    let err = s.execute("surface.patch", &json!({ "sketch": "A", "profiles_3d": [2] })).unwrap_err();
+    assert!(err.to_string().contains("has no 3D profile 2"), "{err}");
+}

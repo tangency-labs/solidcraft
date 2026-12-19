@@ -33,7 +33,10 @@ use crate::sew::{PartEdge, PartFace, PartUse, Parts, assemble};
 use crate::{KernelError, Result};
 pub use solidcraft_kernel_api::op_values::{PatchReport, PatchSpec};
 
+mod path;
 mod rechart;
+
+pub use path::patch_path;
 
 /// Rebuild one singular subdivision chart on its original exact rim. This is
 /// deliberately separate from exact generic NURBS sheet construction.
@@ -647,11 +650,17 @@ pub fn patch_edges_crowned(body: &Body, at: &[Vec3], crown: f64) -> Result<Body>
 pub(crate) fn patch_loop(body: &Body, at: &[Vec3], crown: f64) -> Result<Body> {
     let record = crate::native::brep_record(body)?;
     let chain = picked_loop(&record, at, pick_reach(body))?;
+    fill_chain(body, &record, &chain, crown)
+}
+
+/// [`patch_loop`] on the loop `chain` of `body`'s record `record` (each edge, and whether the
+/// loop runs along it).
+fn fill_chain(body: &Body, record: &b::Brep, chain: &[(usize, bool)], crown: f64) -> Result<Body> {
     let mut sides = Vec::with_capacity(chain.len());
-    for &(e, forward) in &chain {
-        sides.push(Side::new(&record, e, forward)?);
+    for &(e, forward) in chain {
+        sides.push(Side::new(record, e, forward)?);
     }
-    let (surface, ccw, pcurve): (b::Surface, bool, Option<Projection>) = match planar(&record, &chain, &mut sides, planarity_tolerance(body))? {
+    let (surface, ccw, pcurve): (b::Surface, bool, Option<Projection>) = match planar(record, chain, &mut sides, planarity_tolerance(body))? {
         Some(plane) => (plane, true, None),
         None => {
             let tol = face_tolerance(body);
@@ -662,7 +671,7 @@ pub(crate) fn patch_loop(body: &Body, at: &[Vec3], crown: f64) -> Result<Body> {
                 // height field's bump.
                 Err(SplineError::Unsupported(_)) if crown == 0.0 => {
                     let orders = vec![Continuity::G0; chain.len()];
-                    return general_fill(body, &record, &chain, &orders, &[], 0.0).map(|(b, _)| b);
+                    return general_fill(body, record, chain, &orders, &[], 0.0).map(|(b, _)| b);
                 }
                 Err(e) => return Err(spline_error(e)),
             };
@@ -674,7 +683,7 @@ pub(crate) fn patch_loop(body: &Body, at: &[Vec3], crown: f64) -> Result<Body> {
         Some(p) => Pcurves::Projected(p),
         None => Pcurves::Computed,
     };
-    patch_body(body, &record, &chain, surface, ccw, &pcurves, face_tolerance(body))
+    patch_body(body, record, chain, surface, ccw, &pcurves, face_tolerance(body))
 }
 
 /// The closed loop of `record`'s edges picked by points on them (the edge nearest each, within

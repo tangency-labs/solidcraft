@@ -1881,7 +1881,8 @@ pub struct SketchInspected {
     pub constraints: Vec<SketchConstraint>,
     pub profiles: Vec<SketchProfile>,
     /// Planar closed loops the 3D sketch curves take part in, in planes of their own (#741):
-    /// each has `index`, `area_mm2`, `plane` (origin and unit normal), `centroid`, `curves`, `holes`.
+    /// each has `index`, `area_mm2`, `plane` (origin and unit normal), `centroid`, `curves`, `holes`;
+    /// then the closed loops that lie in no plane (#34059), each `index`, `planar: false`, `curves`.
     #[schemars(with = "Vec<Map<String, Value>>")]
     pub profiles_3d: Vec<Value>,
     /// Links to geometry outside the sketch (projections, intersections, includes), as saved.

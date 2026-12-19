@@ -673,7 +673,7 @@ fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64) -> Opti
         .collect();
     // Planar loops the 3D sketch curves close in planes of their own (#741): the plane is given
     // as an origin and a unit normal, and the centroid is in the same frame as the sketch plane.
-    let profiles_3d: Vec<Value> = ss
+    let mut profiles_3d: Vec<Value> = ss
         .profiles_3d
         .iter()
         .enumerate()
@@ -688,6 +688,12 @@ fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64) -> Opti
             })
         })
         .collect();
+    // Then the closed loops that lie in no plane (#34059), which only a Patch fills: no plane,
+    // area or centroid, `planar: false`.
+    let planar = profiles_3d.len();
+    for (k, l) in solidcraft_sketch::find_spatial_3d_loops(sk, ss.plane, &ss.profiles_3d).into_iter().enumerate() {
+        profiles_3d.push(json!({ "index": planar + k, "planar": false, "curves": l.curves, "holes": [] }));
+    }
     let wires = sk
         .wires
         .iter()

@@ -128,6 +128,13 @@ pub fn patch_region(plane: &Plane, region: &Region2) -> Result<Body> {
     solidcraft_kernel_solidcore::patch_region(plane, region)
 }
 
+/// [`solidcraft_kernel_solidcore::patch_path`], marking the Loft operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn patch_path(path: &PointPath) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::patch_path(path)
+}
+
 /// [`solidcraft_kernel_solidcore::ruled_surface_with`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn ruled_surface_with(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) -> Result<Body> {

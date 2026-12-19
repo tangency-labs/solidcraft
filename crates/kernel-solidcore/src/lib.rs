@@ -484,6 +484,7 @@ pub use fill::patch_edges_across;
 pub use fill::patch_edges_crowned;
 pub use fill::patch_edges_report;
 pub use fill::patch_edges_with;
+pub use fill::patch_path;
 pub use held::RecordReadSite;
 pub use held::RecordReads;
 pub use held::record_reads;

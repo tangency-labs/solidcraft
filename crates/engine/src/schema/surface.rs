@@ -1389,7 +1389,7 @@ fn patch_profiles_3d<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D
 
 fn patch_profiles_3d_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "Indices of the sketch's planar 3D-sketch loops to patch, each in its own plane, as `sketch.inspect` lists them under `profiles_3d`: 1 to 128. Without `profiles`, the sketch's own-plane profiles stay untouched.",
+        "description": "Indices of the sketch's closed 3D-sketch loops to patch, as `sketch.inspect` lists them under `profiles_3d`: a planar loop in its own plane, one that lies in no plane (`planar: false`) with one smooth B-spline face on its curves. 1 to 128. Without `profiles`, the sketch's own-plane profiles stay untouched.",
         "type": "array",
         "items": {"type": "integer", "minimum": 0},
         "minItems": 1,
