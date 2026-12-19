@@ -182,8 +182,11 @@ pub fn fit_with_spare(panels: &[PanelSize], spare: &[bool], room: f32) -> Vec<Pl
         .collect()
 }
 
-/// A spare panel in `room`: whole, narrowed one pixel at a time, or hidden.
+/// A spare panel in `room`: whole, narrowed one pixel at a time, or hidden (as an empty one is).
 fn spare_plan(panel: &PanelSize, room: f32) -> Plan {
+    if panel.buttons.is_empty() {
+        return Plan::hidden();
+    }
     let mut plan = Plan::full(panel);
     for reduction in 0..=((BUTTON_WORD_MAX_WIDTH - BUTTON_MIN_WIDTH) as usize) {
         for (width, button) in plan.widths.iter_mut().zip(&panel.buttons) {

@@ -146,6 +146,8 @@ fn a_spare_panel_never_trims_another_and_shows_only_when_it_fits_whole() {
         }
     }
     assert!(shown > 0 && hidden > 0);
+    // An empty one takes no room at all.
+    assert_eq!(fit_with_spare(&sizes(&[2, 0]), &[false, true], 2000.0)[1].fit, Fit::Hidden);
     // Without a spare mark it is an ordinary panel.
     assert_eq!(fit_with_spare(&panels, &[], 600.0), fit(&panels, 600.0));
 }
