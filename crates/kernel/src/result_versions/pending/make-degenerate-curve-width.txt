@@ -1,0 +1,1 @@
+make: check cross-span width before marking nearly parallel derivatives degenerate (#32979)
