@@ -8,6 +8,11 @@
 //! it is, under a root named after the file. An occurrence that mirrors or scales is left out with
 //! the reason, as a body whose own placement does is ([`solidcore_cadir::read_bodies`]), and so are the bodies
 //! of its part and of everything under it: they do not come in where the file defines them.
+//!
+//! A part in another file (a Creo assembly's components) is read from that file where the import
+//! can ([`crate::creo::Externals`]): its bodies are placed where the occurrence puts it, and its
+//! own tree hangs under the occurrence's node. Each file is read once; its later placements are
+//! copies.
 
 use std::collections::{HashMap, HashSet};
 
@@ -38,6 +43,7 @@ pub(crate) fn placed(
     product: &str,
     read: Vec<Unplaced>,
     layers: &crate::records::HiddenLayers,
+    externals: Option<&crate::creo::Externals>,
     warnings: &mut Vec<String>,
 ) -> (Vec<RecordBody>, Vec<StepNode>, Vec<Origin>) {
     // A root definition the file names (a STEP assembly's top product) is a node of its own, as
@@ -59,6 +65,8 @@ pub(crate) fn placed(
         bodies: Vec::new(),
         origins: Vec::new(),
         first: HashMap::new(),
+        grafted: HashMap::new(),
+        externals,
         layers,
         visits: 0,
         full: false,
@@ -159,6 +167,11 @@ struct Walk<'a, 'w> {
     /// The read bodies some occurrence placed, each with the body its first placement is: later
     /// placements are copies of that one.
     first: HashMap<usize, usize>,
+    /// The same for the bodies of parts read from other files: by the file's key and the body's
+    /// index in its records.
+    grafted: HashMap<(String, usize), usize>,
+    /// Where parts in other files are read from, when they can be.
+    externals: Option<&'a crate::creo::Externals>,
     visits: usize,
     /// The body limit was reached and said so.
     full: bool,
@@ -276,7 +289,16 @@ impl Walk<'_, '_> {
                     }
                 }
             }
-            None if external => self.warnings.push(format!("{label}: not imported: it is a part in another file")),
+            None if external => match (self.externals, stored) {
+                (Some(externals), Some(d)) => match externals.read(d) {
+                    Ok((key, child)) => {
+                        let world = column_major(&world);
+                        self.graft(&mut node, &key, &child, &world, &path, hidden, o);
+                    }
+                    Err(why) => self.warnings.push(format!("{label}: not imported: {why}")),
+                },
+                _ => self.warnings.push(format!("{label}: not imported: it is a part in another file")),
+            },
             None => self.warnings.push(format!("{label}: not imported: the file does not say which part it is")),
         }
         stack.push(o.id.as_str().to_string());
@@ -287,6 +309,85 @@ impl Walk<'_, '_> {
         }
         stack.pop();
         node
+    }
+}
+
+impl Walk<'_, '_> {
+    /// Place `child`, the records of a part or assembly read from another file (`key` names the
+    /// file), where occurrence `o` puts it (`world`), under `node`: each body placed in world
+    /// coordinates (the file's first placement keeps the records, later ones are copies), and
+    /// the file's tree under the node, its bodies numbered as placed here.
+    #[allow(clippy::too_many_arguments)]
+    fn graft(
+        &mut self,
+        node: &mut StepNode,
+        key: &str,
+        child: &solidcraft_kernel::ImportRecords,
+        world: &M4,
+        path: &[String],
+        hidden: bool,
+        o: &Occurrence,
+    ) {
+        let instance = o.name.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
+        let single = child.tree.len() == 1;
+        // The file's warnings once, with its first placement.
+        if !self.grafted.keys().any(|(k, _)| k == key) {
+            self.warnings.extend(child.warnings.iter().cloned());
+        }
+        let mut at: HashMap<usize, usize> = HashMap::new();
+        for (j, b) in child.bodies.iter().enumerate() {
+            if !self.room() {
+                break;
+            }
+            let original = b.copy_of.unwrap_or(j);
+            let placement = solidcraft_doc::mat_mul(world, &b.placement.unwrap_or(IDENTITY));
+            let part = match self.grafted.get(&(key.to_string(), original)) {
+                Some(&first) => {
+                    RecordBody { brep: None, face_origin: Vec::new(), mesh: None, copy_of: Some(first), unchecked_faces: Vec::new(), ..b.clone() }
+                }
+                // A copy whose original did not fit is left out with it.
+                None if b.copy_of.is_some() => continue,
+                None => {
+                    self.grafted.insert((key.to_string(), j), self.bodies.len());
+                    b.clone()
+                }
+            };
+            // The file's own root is this node: its name is not repeated in the path.
+            let below = b.path.iter().skip(usize::from(single)).cloned();
+            let placed = RecordBody {
+                name: if b.name.is_empty() { node.name.clone() } else { b.name.clone() },
+                path: path.iter().cloned().chain(below).collect(),
+                instance: b.instance.clone().or_else(|| instance.clone()),
+                hidden: hidden || b.hidden,
+                placement: (placement != IDENTITY).then_some(placement),
+                ..part
+            };
+            at.insert(j, self.bodies.len());
+            self.bodies.push(placed);
+            // No body of this file's model: the file's own figures were checked when it was read.
+            self.origins.push(Origin { body: String::new(), world: *world });
+        }
+        let renumber = |n: &StepNode| renumbered(n, &at);
+        match child.tree.as_slice() {
+            [root] => {
+                let root = renumber(root);
+                node.bodies.extend(root.bodies);
+                node.children.extend(root.children);
+            }
+            roots => node.children.extend(roots.iter().map(renumber)),
+        }
+    }
+}
+
+/// `n` and the nodes under it with their bodies numbered by `at` (a body not in it left out).
+fn renumbered(n: &StepNode, at: &HashMap<usize, usize>) -> StepNode {
+    let (bodies, items): (Vec<usize>, Vec<u64>) =
+        n.bodies.iter().enumerate().filter_map(|(k, b)| Some((*at.get(b)?, n.items.get(k).copied().unwrap_or_default()))).unzip();
+    StepNode {
+        bodies,
+        items: if n.items.is_empty() { Vec::new() } else { items },
+        children: n.children.iter().map(|c| renumbered(c, at)).collect(),
+        ..n.clone()
     }
 }
 
