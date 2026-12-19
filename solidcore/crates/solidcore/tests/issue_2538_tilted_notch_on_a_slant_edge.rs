@@ -679,4 +679,40 @@ fn shallow_transverse_and_short_wall_grazing_seams_build_cleanly() {
             );
         }
     }
+
+    // 3. Parallel-normal plane sunk deeper than contact tolerance (`5e-5 > tol = 1e-6`) into
+    //    a unit cylinder at its seam (`x = 1`, cutting plane `x = 0.99995`): not tangent, so
+    //    the seam must relocate and the cut must produce the exact segment-removed solid.
+    {
+        let zone = 1e-6;
+        let mut k = Kernel::new(&solidcore::KernelOptions {
+            tolerances: solidcore::Tolerances {
+                zone_tol_3d: zone,
+                xsect_tol_3d: 2.0 * zone,
+                approx_tol_3d: zone / 2.0,
+                ..solidcore::Tolerances::default()
+            },
+            ..solidcore::KernelOptions::default()
+        });
+        k.fixes = UpstreamFixes::all();
+        let r = 1.0_f64;
+        let h = 4.0_f64;
+        let d = 0.99995_f64;
+        let cyl = api::create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), r, h).unwrap();
+        let cutter = api::create_box(&mut k, Point3::new(d, -2.0, -1.0), 2.0, 4.0, 6.0).unwrap();
+        let mut out = boolean_difference(&mut k, cyl, cutter).unwrap();
+        let (v, faces) = graded(&mut k, &mut out, "parallel-normal plane sunk 5e-5 past tol");
+        assert!(
+            (4..=5).contains(&faces),
+            "parallel-normal sunk cut unexpected face count: {faces}"
+        );
+        let alpha = det::acos(d / r);
+        let seg_area = r * r * (alpha - det::sin(alpha) * det::cos(alpha));
+        let want = (PI * r * r - seg_area) * h;
+        let rel = (v - want).abs() / want;
+        assert!(
+            rel <= VOLUME_REL_TOL,
+            "parallel-normal sunk cut volume {v} vs {want} (rel {rel:.2e})"
+        );
+    }
 }
