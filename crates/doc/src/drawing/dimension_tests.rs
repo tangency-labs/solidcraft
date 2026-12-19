@@ -244,6 +244,92 @@ fn dimensions_save_what_they_measure_and_read_back_as_saved() {
     assert!(Drawing::from_json(&older.to_string()).unwrap().dimensions.is_empty());
 }
 
+/// An outline line, one of a cylinder's or a cone's, is saved as its face by name, the direction it
+/// faces on the body (a vector in the body's own frame) and the direction of the surface's axis
+/// there, as a line of an angle (an edge there is saved bare, as ever). It reads back as saved, the
+/// same bytes again. A file whose direction or axis is zero, too small, short, long or not numbers
+/// is refused naming it, as is a key it has no use for, and a missing one.
+#[test]
+fn an_outline_is_saved_as_a_face_a_direction_and_an_axis_and_a_damaged_one_is_refused() {
+    let (d, added) = measured();
+    let [_, _, angle_id] = added.map(ids::encode);
+    let face = json!({"body": "Box", "origin_feature": 7, "name": "F1:side"});
+    let outline = |toward: Value, axis: Value| json!({"outline": {"face": face, "toward": toward, "axis": axis}});
+    let mut v = file(&d);
+    dim(&mut v, &angle_id)["kind"]["angle"]["a"] = outline(json!([0.0, 0.0, 1.0]), json!([1.0, 0.0, 0.0]));
+    let read = Drawing::from_json(&v.to_string()).unwrap();
+    assert_eq!(file(&read), v, "read back as saved");
+    assert_eq!(read.to_json().unwrap(), Drawing::from_json(&read.to_json().unwrap()).unwrap().to_json().unwrap());
+    let top_edge = json!({"body": "Box", "origin_feature": 7, "name": "F2:chamfer|F1:front"});
+    assert_eq!(file(&read)["dimensions"].as_array().unwrap().iter().find(|x| x["id"] == angle_id).unwrap()["kind"]["angle"]["b"], top_edge);
+    let hostile = [
+        json!([0.0, 0.0, 0.0]),
+        json!([1e-12, 0.0, 0.0]),
+        json!([0.0, 1.0]),
+        json!([0.0, 0.0, 1.0, 0.0]),
+        json!(["up", 0.0, 1.0]),
+        json!([null, 0.0, 1.0]),
+        json!(1.0),
+        Value::Null,
+    ];
+    for bad in hostile {
+        for (what, toward, axis) in [("toward", bad.clone(), json!([1.0, 0.0, 0.0])), ("axis", json!([0.0, 0.0, 1.0]), bad.clone())] {
+            let why = refused(&d, |v| dim(v, &angle_id)["kind"]["angle"]["a"] = outline(toward, axis));
+            assert!(why.contains(&format!("`{what}`")), "{what} {bad}: {why}");
+        }
+    }
+    // Neither has to be a unit vector, so a file never becomes unopenable for its length.
+    let long = refused(&d, |v| dim(v, &angle_id)["kind"]["angle"]["a"] = outline(json!([0.0, 0.0, 250.0]), json!([0.0, 3.0, 0.0])));
+    assert_eq!(long, "read");
+    let why = refused(&d, |v| dim(v, &angle_id)["kind"]["angle"]["a"] = json!({"outline": {"face": face, "toward": [0.0, 0.0, 1.0]}}));
+    assert_ne!(why, "read", "an outline keeps its axis");
+    let why = refused(&d, |v| {
+        dim(v, &angle_id)["kind"]["angle"]["a"] =
+            json!({"outline": {"face": face, "toward": [0.0, 0.0, 1.0], "axis": [1.0, 0.0, 0.0], "side": "left"}});
+    });
+    assert_ne!(why, "read", "an outline has no `side` in a file");
+    let why = refused(&d, |v| dim(v, &angle_id)["kind"]["angle"]["a"] = json!({"outline": {"toward": [0.0, 0.0, 1.0], "axis": [1.0, 0.0, 0.0]}}));
+    assert_ne!(why, "read", "an outline names its face");
+}
+
+/// An outline is a line, so only an angle's lines can be one: a file that has one as a point (an end
+/// of a linear dimension, a point of a chain) still opens as a file but fails validation, saying so.
+#[test]
+fn an_outline_as_a_point_is_refused_by_validation_saying_only_an_angle_takes_one() {
+    let (mut d, added) = measured();
+    let face = ModelFace { body: "Box".into(), origin_feature: 7, name: "F1:side".into(), path: Vec::new() };
+    let outline = || ModelPoint::Outline(OutlineRef { outline: ModelOutline { face: face.clone(), toward: [0.0, 0.0, 1.0], axis: [1.0, 0.0, 0.0] } });
+    let ends = d.dimensions.iter().position(|x| x.id == added[0]).unwrap();
+    if let DimensionKind::Linear { b, .. } = &mut Arc::make_mut(&mut d.dimensions[ends]).kind {
+        *b = outline();
+    }
+    let why = d.validate().unwrap_err().to_string();
+    assert!(why.contains("only be a line of an angle dimension"), "{why}");
+    let (mut d, _) = measured();
+    let (view, id) = (d.views[0].id, d.allocate_id(&mut IdSource::seeded(SEED + 1)).unwrap());
+    let points = vec![corner(&["F1:front|F1:bottom", "F1:front|F1:left"]), outline(), corner(&["F1:front|F1:top", "F1:front|F1:left"])];
+    let kind = DimensionKind::Chain { points, direction: LinearDirection::Horizontal };
+    let one = Dimension {
+        id,
+        view,
+        kind,
+        offset_mm: 8.0,
+        text: TextPlace::Centred,
+        decimals: 1,
+        override_text: None,
+        tolerance: None,
+        last_good: None,
+        from_model: None,
+        text_height: None,
+        length_format: None,
+        first_end: None,
+        second_end: None,
+    };
+    d.add_dimensions([Arc::new(one)]);
+    let why = d.validate().unwrap_err().to_string();
+    assert!(why.contains("only be a line of an angle dimension"), "{why}");
+}
+
 /// A drawing saved before end styles reads with none, ends every line in a filled arrow and saves
 /// the same bytes again. A sheet's style and those of a dimension's two ends save by name and read
 /// back; an end's own wins over its sheet's, alone, and a name no style has is refused.

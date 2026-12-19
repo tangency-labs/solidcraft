@@ -5,7 +5,8 @@
 //! the one drawings have always written.
 
 use cad_values::Vec3;
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// An edge of a body, by its persistent name.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -94,6 +95,60 @@ impl ModelLine {
     }
 }
 
+/// One outline (silhouette) line of a cylinder or a cone, as a view draws it: the face it is of, by
+/// name, and which of its two lines it is, by the way that line faces on the body.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelOutline {
+    pub face: ModelFace,
+    /// The way the line faces, a vector in the body's own frame (the frame its faces' surfaces are
+    /// read in, before the placement of the occurrences it is in): the surface's outward normal
+    /// square to its axis where the line was picked. Of the two lines the view shows, the one
+    /// facing nearer this is meant, so the choice follows the occurrences the body is placed through
+    /// when they are moved or turned, and the view when it is turned about; and when both face
+    /// equally near, none is chosen. A change inside the body (a move or rotate feature, a sketch
+    /// edit) is not followed: it can change which of the two lines is picked.
+    #[serde(deserialize_with = "toward")]
+    pub toward: [f64; 3],
+    /// The direction of the surface's axis in the body's own frame as it was when the line was
+    /// picked, a vector kept with its sign. When the axis is read in another direction (a move or
+    /// rotate feature, or a sketch edit, turned the shape inside its body) which line was picked
+    /// can't be told, and the dimension says so. A cylinder's axis is compared up to its sign (the same
+    /// rod built from the other end is the same shape); a cone's is not. A turn about the axis itself
+    /// is not detected, and for a cone it swaps the values of its two lines.
+    #[serde(deserialize_with = "axis")]
+    pub axis: [f64; 3],
+}
+
+/// Three finite numbers as the file has them, a field `what` of an outline.
+fn three_numbers<'de, D: Deserializer<'de>>(d: D, what: &str) -> std::result::Result<[f64; 3], D::Error> {
+    let shape = || D::Error::custom(format!("an outline's `{what}` is [x, y, z], three finite numbers"));
+    let v = serde_json::Value::deserialize(d)?;
+    let list = v.as_array().filter(|list| list.len() == 3).ok_or_else(shape)?;
+    let mut out = [0.0; 3];
+    for (slot, n) in out.iter_mut().zip(list) {
+        *slot = n.as_f64().filter(|n| n.is_finite()).ok_or_else(shape)?;
+    }
+    Ok(out)
+}
+
+/// An outline's `toward` as the file has it.
+fn toward<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<[f64; 3], D::Error> {
+    three_numbers(d, "toward")
+}
+
+/// An outline's `axis` as the file has it.
+fn axis<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<[f64; 3], D::Error> {
+    three_numbers(d, "axis")
+}
+
+/// An outline as saved where a line is named: `{"outline": {face, toward, axis}}`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutlineRef {
+    pub outline: ModelOutline,
+}
+
 /// Saved wrapper for an angle's axis line: `{"axis": face}`, as [`ModelLine::Axis`] is saved. An
 /// angle doesn't take a whole [`ModelLine`], whose `{"edge": …}` would be a second saved form of
 /// the edge an angle saves bare.
@@ -104,15 +159,38 @@ pub struct AxisLine {
     pub axis: ModelFace,
 }
 
-/// One line of an angle dimension (#33251): an edge, saved as angles have always saved theirs, or
-/// the axis of a cylinder or cone face ([`AxisLine`]).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// One line of an angle dimension (#33251): an edge, saved as angles have always saved theirs, the
+/// axis of a cylinder or cone face ([`AxisLine`]), or an outline line of one ([`OutlineRef`]).
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum AngleArm {
     /// A straight edge (or a round edge seen edge-on).
     Edge(ModelEdge),
     /// The axis of a cylinder or cone face.
     Axis(AxisLine),
+    /// An outline (silhouette) line of a cylinder or cone face.
+    Outline(OutlineRef),
+}
+
+impl<'de> Deserialize<'de> for AngleArm {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        if v.get("outline").is_some() {
+            return OutlineRef::deserialize(v).map(AngleArm::Outline).map_err(D::Error::custom);
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Saved {
+            Edge(ModelEdge),
+            Axis(AxisLine),
+        }
+        Saved::deserialize(v)
+            .map(|saved| match saved {
+                Saved::Edge(edge) => AngleArm::Edge(edge),
+                Saved::Axis(line) => AngleArm::Axis(line),
+            })
+            .map_err(D::Error::custom)
+    }
 }
 
 impl AngleArm {
@@ -126,6 +204,7 @@ impl AngleArm {
         match self {
             AngleArm::Edge(edge) => Reference::Edge(edge),
             AngleArm::Axis(line) => Reference::Face(&line.axis),
+            AngleArm::Outline(line) => Reference::Face(&line.outline.face),
         }
     }
 
@@ -134,6 +213,7 @@ impl AngleArm {
         match self {
             AngleArm::Edge(edge) => &mut edge.body,
             AngleArm::Axis(line) => &mut line.axis.body,
+            AngleArm::Outline(line) => &mut line.outline.face.body,
         }
     }
 }
@@ -211,14 +291,38 @@ pub struct CrossingPoint {
 }
 
 /// A named point: a corner or circle/arc centre on one body ([`BodyPoint`]), the virtual sharp
-/// where two named lines intersect ([`IntersectionPoint`]), or where a named edge crosses a
-/// section's cutting plane ([`CrossingPoint`]).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// where two named lines intersect ([`IntersectionPoint`]), where a named edge crosses a section's
+/// cutting plane ([`CrossingPoint`]), or an outline line ([`OutlineRef`]), kept only so a file that
+/// has one opens (an outline is a line of an angle, and refused as a point when checked).
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum ModelPoint {
     Body(BodyPoint),
     Intersection(IntersectionPoint),
     Crossing(CrossingPoint),
+    Outline(OutlineRef),
+}
+
+impl<'de> Deserialize<'de> for ModelPoint {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        if v.get("outline").is_some() {
+            return OutlineRef::deserialize(v).map(ModelPoint::Outline).map_err(D::Error::custom);
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Saved {
+            Body(BodyPoint),
+            Intersection(IntersectionPoint),
+            Crossing(CrossingPoint),
+        }
+        let saved = Saved::deserialize(v).map_err(|_| D::Error::custom("data did not match any variant of untagged enum ModelPoint"))?;
+        Ok(match saved {
+            Saved::Body(point) => ModelPoint::Body(point),
+            Saved::Intersection(point) => ModelPoint::Intersection(point),
+            Saved::Crossing(point) => ModelPoint::Crossing(point),
+        })
+    }
 }
 
 impl ModelPoint {
@@ -244,6 +348,7 @@ impl ModelPoint {
         match self {
             ModelPoint::Body(point) => vec![Reference::Point(point)],
             ModelPoint::Intersection(point) => vec![point.intersection.a.reference(), point.intersection.b.reference()],
+            ModelPoint::Outline(line) => vec![Reference::Face(&line.outline.face)],
             ModelPoint::Crossing(point) => vec![Reference::Edge(&point.crossing.edge)],
         }
     }
