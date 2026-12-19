@@ -514,7 +514,7 @@ fn validate_and_update_body(
     let bad_vertex_gap = |gap: Option<f64>, tol: f64| gap.is_some_and(|g| g > tol / 2.0);
 
     // the marked edge uses (an unlocked mark)
-    let mut marked: BTreeSet<EdgeuseId> = BTreeSet::new();
+    let mut marked = EdgeuseMarks::new(b, only.is_none());
     // the stitch scope's proofs, once per vertex and per edge
     let mut ball_reaches: BTreeMap<VertexId, bool> = BTreeMap::new();
     let mut tube_reaches: BTreeMap<EdgeId, bool> = BTreeMap::new();
@@ -545,7 +545,7 @@ fn validate_and_update_body(
             let mate = eu1::mate(b, eu)?;
 
             // skip marked edgeuses (not upstream: and those of an edge `only` leaves out)
-            if marked.contains(&eu) {
+            if marked.contains(eu) {
                 continue;
             }
             if let Some(only) = only {
@@ -818,6 +818,65 @@ fn validate_and_update_body(
     Ok((true, out))
 }
 
+/// Membership only. Arena slots are stable throughout a tolerance walk, even
+/// when removed uses leave holes. Local checks and sparse arenas use the set
+/// instead of allocating for the entire body. An out-of-range id stays in
+/// the set so that marking never changes the walk's error handling.
+#[derive(Default)]
+struct EdgeuseMarks {
+    slots: Vec<bool>,
+    other: BTreeSet<EdgeuseId>,
+}
+
+impl EdgeuseMarks {
+    fn new(b: &Brep, whole: bool) -> Self {
+        let n = b.edgeuses().slot_count();
+        let mut marks = Self::default();
+        if whole
+            && n <= b.edgeuses().len().saturating_mul(2)
+            && marks.slots.try_reserve_exact(n).is_ok()
+        {
+            marks.slots.resize(n, false);
+        }
+        marks
+    }
+
+    fn contains(&self, id: EdgeuseId) -> bool {
+        self.slots
+            .get(id.index() as usize)
+            .copied()
+            .unwrap_or_else(|| self.other.contains(&id))
+    }
+
+    fn insert(&mut self, id: EdgeuseId) {
+        if let Some(slot) = self.slots.get_mut(id.index() as usize) {
+            *slot = true;
+        } else {
+            self.other.insert(id);
+        }
+    }
+}
+
+#[test]
+fn edgeuse_marks_match_a_set_across_holes_and_out_of_range_ids() {
+    for slots in [0, 3, 10] {
+        let mut marks = EdgeuseMarks {
+            slots: vec![false; slots],
+            ..EdgeuseMarks::default()
+        };
+        let mut expected = BTreeSet::new();
+        for index in [2, 0, 5, 2, u32::MAX, 9] {
+            let id = EdgeuseId::from_index(index);
+            marks.insert(id);
+            expected.insert(id);
+            for i in (0..12).chain([u32::MAX]) {
+                let probe = EdgeuseId::from_index(i);
+                assert_eq!(marks.contains(probe), expected.contains(&probe));
+            }
+        }
+    }
+}
+
 /// Whether skipping vertex use `vu`'s vertex/face gap leaves the rest of the update as measuring
 /// it would. A cached gap is read as it is, with nothing written. An uncached one is measured
 /// after clearing the cached gaps of the vertex's other uses on face `f`; that clearing only
@@ -828,7 +887,7 @@ fn skips_alike(
     f: crate::topology::FaceId,
     vu: VertexuseId,
     v: VertexId,
-    marked: &BTreeSet<EdgeuseId>,
+    marked: &EdgeuseMarks,
 ) -> Result<bool> {
     if b.vertexuse(vu)?.vertex_face_gap.is_init() {
         return Ok(true);
@@ -838,7 +897,7 @@ fn skips_alike(
             continue;
         }
         let pending = match tvu::edgeuse(b, other)? {
-            Some(eu) => !marked.contains(&eu),
+            Some(eu) => !marked.contains(eu),
             None => true,
         };
         if pending {
