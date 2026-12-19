@@ -2030,6 +2030,61 @@ mod tests {
         assert_eq!(sides.len(), 4, "{sides:?}");
     }
 
+    /// On a B-spline surface each natural side is stored as the line's degree-one spline,
+    /// parameterised on its edge's interval, so the trim lifts onto the edge curve
+    /// (the net's own form, which stitching and corner edits bound directly).
+    #[test]
+    fn a_spline_face_keeps_its_natural_sides_as_degree_one_splines_on_the_edge_interval() {
+        // a twisted bilinear patch: not a plane, every iso line straight
+        let net = crate::nurbs::b_spline_surface::BSplineSurface::create_bilinear_surface(
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+            Point3::new(1.0, 1.0, 0.5),
+        )
+        .unwrap();
+        let surface = Surface::from(net);
+        let (made, b) = with_brep(|k, b, fenv| {
+            create_face_in_region_from_surface(k, b, None, Some(surface.clone()), &unit_box(), fenv)
+        });
+        let face = made.unwrap().face;
+        let k = Kernel::default();
+        let edges = crate::topology::topology_traverser::face_edges(&b, face).unwrap();
+        assert_eq!(edges.len(), 4);
+        for e in edges {
+            let curve = crate::topology::edge::curve(&b, e).unwrap().unwrap();
+            let span = curve.natural_interval();
+            let mut trims = 0;
+            for eu in crate::topology::edge::edgeuses(&b, e, None, None).unwrap() {
+                let Some(trim) =
+                    crate::topology::edgeuse::p1::uv_trim_curve_pointer(&b, eu).unwrap()
+                else {
+                    continue;
+                };
+                assert!(
+                    matches!(trim.kind(), crate::curve::curve::CurveKind::BSpline(_)),
+                    "edge {e:?}: {:?}",
+                    trim.kind()
+                );
+                assert_eq!(trim.degree().unwrap(), 1);
+                let t = trim.natural_interval();
+                assert_eq!((t.min(), t.max()), (span.min(), span.max()));
+                for s in [0.25, 0.5, 0.75] {
+                    let at = span.min() + s * (span.max() - span.min());
+                    let uv = trim.evaluate_point(&k, at).unwrap();
+                    let on_net = surface.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap();
+                    let on_edge = curve.evaluate_point(&k, at).unwrap();
+                    assert!(
+                        (on_net - on_edge).length() <= 1e-12,
+                        "{on_net:?} {on_edge:?}"
+                    );
+                }
+                trims += 1;
+            }
+            assert!(trims >= 1, "edge {e:?} has no UV trim");
+        }
+    }
+
     #[test]
     fn null_surfaces_and_curves_are_null_pointer_statuses() {
         let (r, _) = with_brep(|k, b, fenv| {
