@@ -1,0 +1,1 @@
+blend: a straight round of a small radius far from the origin, read as a cylinder on import into SMLib, takes a frame square to its axis, so a face whose frame leaned past the tolerance is a cylinder now (#30027)
