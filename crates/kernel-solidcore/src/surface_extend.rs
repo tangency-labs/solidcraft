@@ -1064,7 +1064,8 @@ const CROSSING_COS: f64 = 0.999_847_695_156_391;
 /// that tolerance. A meeting curve cut into the piece is read at its middle along its own edge
 /// too ([`solidcore_ops::Body::edge_crosses_face_at_middle`]): the piece's surface still runs
 /// through the face as it was outside the piece's trim, so a point dropped onto it can land
-/// there and miss the piece (#34464's 30 and 40 mm rows). A kernel failure or a stop in those reads ends the work
+/// there and miss the piece (#34464's 30 and 40 mm rows); where that read cannot be made, the edge is
+/// skipped. A kernel failure or a stop in the other reads ends the work
 /// ([`crate::body::ops_failure`]). Touching the face, lying on it, or meeting it only along or
 /// next to its edges is no crossing.
 fn crosses_the_face(piece: &Body, body: &Body) -> Result<bool> {
@@ -1126,13 +1127,24 @@ fn crosses_the_face(piece: &Body, body: &Body) -> Result<bool> {
     // one surface still carries outside its trim, and the part of the extension that curls back
     // through it), the drop can land on the first and find the point off the piece. Read along
     // the cut's own edges, each edge's middle lies on the piece by construction.
+    // This read along the cut's edges only adds crossings the drop above could miss: where it
+    // cannot be made (the cut has no exact form, the edge's middle cannot be read), that edge is
+    // skipped, so an extension main builds is never refused for it. A stop still ends the work.
     for (cut, made) in &on_piece {
-        let cut_form = cut.ops_body_result("a crossing", mesh)?;
+        let cut_form = match cut.ops_body_result("a crossing", mesh) {
+            Ok(form) => form,
+            Err(e) if stopping(&e) => return Err(e),
+            Err(_) => continue,
+        };
         let (cut_ops, cut_order) = &*cut_form;
         for e in made {
             let Some(g) = faces_along(cut, *e) else { continue };
             let side = solidcore_ops::FaceIn { body: cut_ops, order: cut_order, face: g };
-            crossings.extend(solidcore_ops::Body::edge_crosses_face_at_middle(side, *e, face, tol, CROSSING_COS).map_err(ops_failed)?);
+            match solidcore_ops::Body::edge_crosses_face_at_middle(side, *e, face, tol, CROSSING_COS).map_err(ops_failed) {
+                Ok(found) => crossings.extend(found),
+                Err(e) if stopping(&e) => return Err(e),
+                Err(_) => {}
+            }
         }
     }
     for on in crossings {
