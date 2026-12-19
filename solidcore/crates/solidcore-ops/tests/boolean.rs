@@ -15497,6 +15497,417 @@ fn cone_united_with_tangent_rod_cut_keeps_both_solids() {
     }
 }
 
+/// solidcraft#33496: subtracting a notch whose side lies along a sheet-metal tear relief's
+/// zero-width slit (where two coplanar, anti-parallel walls share the slit-tip edge with a
+/// 0-degree empty slit and 360-degree solid angle) fails with radial-sector disorder at the
+/// slit edge (`cut_x = 0`) and an open intersection loop 1 um into the flange (`cut_x = +0.001`),
+/// while 1 um inside the cut (`cut_x = -0.001`) succeeds.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form expected bend area in the test
+fn issue_33496_cut_along_tear_relief_slit() {
+    use solidcore_ops::stitch::sew;
+    use solidcore_ops::sweep::{planar_faces, Curve};
+
+    all_fixes();
+
+    let face_poly = |pts: &[[f64; 3]]| -> Body {
+        let mut segs = Vec::with_capacity(pts.len());
+        for i in 0..pts.len() {
+            segs.push(Curve::Line {
+                start: pts[i],
+                end: pts[(i + 1) % pts.len()],
+            });
+        }
+        planar_faces(&segs).unwrap()
+    };
+
+    // Plate [-20, 20] x [-8, 10] x [-2, 0] (vol 1440)
+    // + left tab [-20, 0] x [-10, -8] x [-2, 0] (vol 80)
+    // + right sloped flange [0, 20] x [-11, -8], z in [0.75*(y+8)-2, 0.75*(y+8)] (vol 120)
+    // separated at x = 0, y in [-10, -8] by a zero-width tear slit sharing edge (0, -8, -2..0).
+    let make_tear_plate = || -> Body {
+        let faces = vec![
+            // Top of plate + left tab (z = 0, +Z)
+            face_poly(&[
+                [-20.0, -10.0, 0.0],
+                [0.0, -10.0, 0.0],
+                [0.0, -8.0, 0.0],
+                [20.0, -8.0, 0.0],
+                [20.0, 10.0, 0.0],
+                [-20.0, 10.0, 0.0],
+            ]),
+            // Bottom of plate + left tab (z = -2, -Z)
+            face_poly(&[
+                [-20.0, 10.0, -2.0],
+                [20.0, 10.0, -2.0],
+                [20.0, -8.0, -2.0],
+                [0.0, -8.0, -2.0],
+                [0.0, -10.0, -2.0],
+                [-20.0, -10.0, -2.0],
+            ]),
+            // Back wall (y = 10, +Y)
+            face_poly(&[
+                [20.0, 10.0, 0.0],
+                [20.0, 10.0, -2.0],
+                [-20.0, 10.0, -2.0],
+                [-20.0, 10.0, 0.0],
+            ]),
+            // Left wall (x = -20, -X)
+            face_poly(&[
+                [-20.0, 10.0, 0.0],
+                [-20.0, 10.0, -2.0],
+                [-20.0, -10.0, -2.0],
+                [-20.0, -10.0, 0.0],
+            ]),
+            // Left tab front wall (y = -10, -Y)
+            face_poly(&[
+                [-20.0, -10.0, 0.0],
+                [-20.0, -10.0, -2.0],
+                [0.0, -10.0, -2.0],
+                [0.0, -10.0, 0.0],
+            ]),
+            // Left tab slit wall (x = 0, +X)
+            face_poly(&[
+                [0.0, -10.0, 0.0],
+                [0.0, -10.0, -2.0],
+                [0.0, -8.0, -2.0],
+                [0.0, -8.0, 0.0],
+            ]),
+            // Right plate wall (x = 20, +X)
+            face_poly(&[
+                [20.0, -8.0, 0.0],
+                [20.0, -8.0, -2.0],
+                [20.0, 10.0, -2.0],
+                [20.0, 10.0, 0.0],
+            ]),
+            // Right flange top (sloped from y=-8,z=0 to y=-11,z=-2.25)
+            face_poly(&[
+                [0.0, -8.0, 0.0],
+                [0.0, -11.0, -2.25],
+                [20.0, -11.0, -2.25],
+                [20.0, -8.0, 0.0],
+            ]),
+            // Right flange bottom (sloped from y=-8,z=-2 to y=-11,z=-4.25)
+            face_poly(&[
+                [0.0, -8.0, -2.0],
+                [20.0, -8.0, -2.0],
+                [20.0, -11.0, -4.25],
+                [0.0, -11.0, -4.25],
+            ]),
+            // Right flange front (y = -11, -Y)
+            face_poly(&[
+                [0.0, -11.0, -2.25],
+                [0.0, -11.0, -4.25],
+                [20.0, -11.0, -4.25],
+                [20.0, -11.0, -2.25],
+            ]),
+            // Right flange right wall (x = 20, +X)
+            face_poly(&[
+                [20.0, -8.0, 0.0],
+                [20.0, -11.0, -2.25],
+                [20.0, -11.0, -4.25],
+                [20.0, -8.0, -2.0],
+            ]),
+            // Right flange slit wall (x = 0, -X)
+            face_poly(&[
+                [0.0, -8.0, 0.0],
+                [0.0, -8.0, -2.0],
+                [0.0, -11.0, -4.25],
+                [0.0, -11.0, -2.25],
+            ]),
+        ];
+        let refs: Vec<&Body> = faces.iter().collect();
+        let sewn = sew(&refs, 1e-6).unwrap();
+        assert!(
+            sewn.open_edges.is_empty(),
+            "open edges: {:?}",
+            sewn.open_edges
+        );
+        let rep = sewn.body.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "sewn tear plate invalid: {}", rep.text);
+        sewn.body
+    };
+
+    let assert_vertices_on_planes = |label: &str, body: &Body, cut_x: f64, z_cut_bot: f64| {
+        let g = body.lock();
+        for (idx, &vid) in g.vertex_list().iter().enumerate() {
+            let p = g.vertex(vid).unwrap().point;
+            let (x, y, z) = (p.x, p.y, p.z);
+            let on_x = (x + 20.0).abs() < 1e-9
+                || x.abs() < 1e-9
+                || (x - cut_x).abs() < 1e-9
+                || (x - 20.0).abs() < 1e-9;
+            let on_y = (y + 11.0).abs() < 1e-9
+                || (y + 10.0).abs() < 1e-9
+                || (y + 8.0 + 4.0 / 3.0).abs() < 1e-9
+                || (y + 8.0).abs() < 1e-9
+                || y.abs() < 1e-9
+                || (y - 10.0).abs() < 1e-9;
+            let slope_top = 0.75 * (y + 8.0);
+            let slope_bot = slope_top - 2.0;
+            let on_z = z.abs() < 1e-9
+                || (z + 2.0).abs() < 1e-9
+                || (z - z_cut_bot).abs() < 1e-9
+                || (z - slope_top).abs() < 1e-9
+                || (z - slope_bot).abs() < 1e-9;
+            assert!(
+                on_x && on_y && on_z,
+                "{label}: vertex {idx} ({x}, {y}, {z}) off exact planes"
+            );
+        }
+    };
+
+    // Full-depth cuts: 1 um inside cut (control), exact tear-slit line, and 1 um into flange.
+    // Exact [F, E, V] counts derived from the 12-face planar tear plate (direct, round_tripped):
+    // - cut_x = -0.001: all 12 faces survive + 2 cut walls (y=0, x=-0.001), +4 corner vertices -> [14, 32, 20].
+    // - cut_x =  0.0:   direct keeps the two coplanar x=0 faces separate and keeps the 2 tool-edge
+    //   imprint vertices at (0, -10, -1.5) and (0, -10, -3.5) -> [12, 28, 18]; round_tripped merges
+    //   the two coplanar x=0 faces (dropping the (0,-8,-2..0) seam) and drops the 2 collinear
+    //   imprint vertices -> [11, 25, 16].
+    // - cut_x = +0.001: 12 faces + flange step wall (y=-10), +4 step vertices -> [13, 31, 20].
+    for &(cut_x, want_vol, want_direct, want_rt) in &[
+        (-0.001, 1240.02, [14, 32, 20], [14, 32, 20]),
+        (0.0, 1240.0, [12, 28, 18], [11, 25, 16]),
+        (0.001, 1239.98, [13, 31, 20], [13, 31, 20]),
+    ] {
+        for &(mode, use_rt, want_counts) in &[
+            ("direct", false, want_direct),
+            ("round_tripped", true, want_rt),
+        ] {
+            let label = format!("{mode} cut_x={cut_x}");
+            let plate = make_tear_plate();
+            let tool = make_box([-20.0, -10.0, -10.0], [20.0 + cut_x, 10.0, 10.0]).unwrap();
+            let (plate, tool) = if use_rt {
+                (round_tripped(&plate), round_tripped(&tool))
+            } else {
+                (plate, tool)
+            };
+            let res = boolean(plate, tool, BooleanOp::Subtract)
+                .unwrap_or_else(|e| panic!("{label}: boolean failed: {e:?}"))
+                .unwrap_or_else(|| panic!("{label}: boolean returned empty"));
+            let rep = res.check(CheckLevel::All).unwrap();
+            assert!(rep.is_valid(), "{label}: result invalid: {}", rep.text);
+            assert_eq!(res.solid_count().unwrap(), 1, "{label}: solid count");
+            let counts @ [f, e, v] = res.counts().unwrap();
+            assert_eq!(counts, want_counts, "{label}: exact [F, E, V] topology");
+            assert_eq!(
+                f + v,
+                e + 2,
+                "{label}: Euler invariant F-E+V=2 violated: [{f}, {e}, {v}]"
+            );
+            let got = volume(&res);
+            assert!(
+                near(got, want_vol),
+                "{label}: volume {got:.6} != expected {want_vol:.6}"
+            );
+            assert_vertices_on_planes(&label, &res, cut_x, -10.0);
+        }
+    }
+
+    // Partial-height cut along the tear-slit line (z in [-1, 0]): splits the slit wall mid-face,
+    // removes half the left tab and plate pocket (20 * 10 * 1 = 200), keeping 1440 mm^3.
+    for &(mode, use_rt) in &[("direct", false), ("round_tripped", true)] {
+        let label = format!("{mode} partial_z cut_x=0");
+        let plate = make_tear_plate();
+        let tool = make_box([-20.0, -10.0, -1.0], [20.0, 10.0, 2.0]).unwrap();
+        let (plate, tool) = if use_rt {
+            (round_tripped(&plate), round_tripped(&tool))
+        } else {
+            (plate, tool)
+        };
+        let res = boolean(plate, tool, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{label}: boolean failed: {e:?}"))
+            .unwrap_or_else(|| panic!("{label}: boolean returned empty"));
+        let rep = res.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "{label}: result invalid: {}", rep.text);
+        assert_eq!(res.solid_count().unwrap(), 1, "{label}: solid count");
+        // The lower half of the tear slit (z in [-2, -1]) still meets at the shared slit-tip edge
+        // (0, -8, -2..-1): pinching one edge reduces V by 2 and E by 1, so F - E + V = 1.
+        // 12 original faces + 3 step faces (z=-1, y=0, x=0) = 15 faces; 6 top + 6 bottom + 5 step
+        // + 1 grazed slope vertex at (0, -8 - 4/3, -1) + 4 flange front = 22 vertices;
+        // E = F + V - 1 = 36.
+        let counts @ [f, e, v] = res.counts().unwrap();
+        assert_eq!(counts, [15, 36, 22], "{label}: exact [F, E, V] topology");
+        assert_eq!(
+            f + v,
+            e + 1,
+            "{label}: pinched-slit Euler invariant F-E+V=1 violated: [{f}, {e}, {v}]"
+        );
+        let got = volume(&res);
+        assert!(
+            near(got, 1440.0),
+            "{label}: volume {got:.6} != expected 1440.0"
+        );
+        assert_vertices_on_planes(&label, &res, 0.0, -1.0);
+    }
+
+    // Intersection at cut_x = 0 isolates the 20 x 10 x 2 = 400 mm^3 rectangular block.
+    for &(mode, use_rt) in &[("direct", false), ("round_tripped", true)] {
+        let label = format!("{mode} intersect cut_x=0");
+        let plate = make_tear_plate();
+        let tool = make_box([-20.0, -10.0, -10.0], [20.0, 10.0, 10.0]).unwrap();
+        let (plate, tool) = if use_rt {
+            (round_tripped(&plate), round_tripped(&tool))
+        } else {
+            (plate, tool)
+        };
+        let res = boolean(plate, tool, BooleanOp::Intersect)
+            .unwrap_or_else(|e| panic!("{label}: boolean failed: {e:?}"))
+            .unwrap_or_else(|| panic!("{label}: boolean returned empty"));
+        let rep = res.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "{label}: result invalid: {}", rep.text);
+        assert_eq!(res.solid_count().unwrap(), 1, "{label}: solid count");
+        // The x = 0 face is split at y = -8 (the tear-slit tip) into the tab wall and plate cut:
+        // a 6-face box with one split face has [6+1, 12+3, 8+2] = [7, 15, 10] (F - E + V = 2).
+        assert_eq!(
+            res.counts().unwrap(),
+            [7, 15, 10],
+            "{label}: split-side box topology"
+        );
+        let got = volume(&res);
+        assert!(
+            near(got, 400.0),
+            "{label}: volume {got:.6} != expected 400.0"
+        );
+        assert_vertices_on_planes(&label, &res, 0.0, -10.0);
+    }
+
+    // Exact curved 90-degree cylindrical bend geometry from #33496:
+    // 500 x 78 x 2 base plate with a 400-wide edge flange (50 mm setback each end), R_in = 1,
+    // R_out = 3, height = 12, position = material_outside, tear relief slit at x = -200 (y in
+    // [-39, -38]), cut by a [-250, cut_x] x [-39, -29] x [-10, 0] notch.
+    let make_curved_tear_plate = || {
+        let raw_base = make_box([-250.0, -39.0, -2.0], [500.0, 78.0, 2.0]).unwrap();
+        let bend_slot = make_box([-200.0, -39.0, -2.0], [400.0, 1.0, 2.0]).unwrap();
+        let base = boolean(raw_base, bend_slot, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let bend_profile = [
+            Curve::Arc {
+                center: [-200.0, -38.0, -3.0],
+                axis: [1.0, 0.0, 0.0],
+                reference: [0.0, 0.0, 1.0],
+                radius: 3.0,
+                start: 0.0,
+                end: PI / 2.0,
+            },
+            Curve::Line {
+                start: [-200.0, -41.0, -3.0],
+                end: [-200.0, -41.0, -12.0],
+            },
+            Curve::Line {
+                start: [-200.0, -41.0, -12.0],
+                end: [-200.0, -39.0, -12.0],
+            },
+            Curve::Line {
+                start: [-200.0, -39.0, -12.0],
+                end: [-200.0, -39.0, -3.0],
+            },
+            Curve::Arc {
+                center: [-200.0, -38.0, -3.0],
+                axis: [-1.0, 0.0, 0.0],
+                reference: [0.0, -1.0, 0.0],
+                radius: 1.0,
+                start: 0.0,
+                end: PI / 2.0,
+            },
+            Curve::Line {
+                start: [-200.0, -38.0, -2.0],
+                end: [-200.0, -38.0, 0.0],
+            },
+        ];
+        let flange = extrude(
+            &bend_profile,
+            [1.0, 0.0, 0.0],
+            400.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let joined = boolean(base, flange, BooleanOp::Union).unwrap().unwrap();
+        let rep = joined.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "curved tear plate invalid: {}", rep.text);
+        joined
+    };
+    let v_total = 77200.0 + 400.0 * (2.0 * PI + 18.0);
+    // Exact integral of (sqrt(9 - u^2) - sqrt(1 - u^2)) over u in [0, 1] for y in [-39, -38]:
+    let bend_slit_area = 0.5 * 8.0_f64.sqrt() + 4.5 * det::asin(1.0 / 3.0) - PI / 4.0;
+    // Exact [F, E, V] counts derived from the 16-face curved tear plate (9 base + 7 flange;
+    // base+flange union splits the tab front edges at (+/-200, -39, -3+sqrt(8)), so the intact
+    // curved plate has [16, 40, 26]):
+    // - cut_x = -200.001: all 16 faces survive + 2 cut walls (y=-29, x=-200.001), +4 vertices -> [18, 46, 30].
+    // - cut_x = -200.0:   left tab front & slit walls removed, coplanar x=-200 cut wall merges
+    //   with the flange's left end cap (15 faces), and both (+/-200, -39, -3+sqrt(8)) split
+    //   vertices remain (24 + 2 = 26 vertices, E = 15 + 26 - 2 = 39) -> [15, 39, 26].
+    // - cut_x = -199.999: the bend step at y=-39 (z in [-3, -3+sqrt(8)]) merges coplanar with
+    //   the flange's inner wall y=-39 (16 faces; dropping the collinear vertex at (-200, -39, -3)
+    //   leaves 27 vertices and E = 16 + 27 - 2 = 41) -> [16, 41, 27].
+    for &(cut_x, want_vol, want_counts) in &[
+        (-200.001, v_total - 999.98, [18, 46, 30]),
+        (-200.0, v_total - 1000.0, [15, 39, 26]),
+        (
+            -199.999,
+            v_total - 1000.0 - 0.001 * (18.0 + bend_slit_area),
+            [16, 41, 27],
+        ),
+    ] {
+        for &(mode, use_rt) in &[("direct", false), ("round_tripped", true)] {
+            let label = format!("curved {mode} cut_x={cut_x}");
+            let plate = make_curved_tear_plate();
+            let tool = make_box([-250.0, -39.0, -10.0], [250.0 + cut_x, 10.0, 10.0]).unwrap();
+            let (plate, tool) = if use_rt {
+                (round_tripped(&plate), round_tripped(&tool))
+            } else {
+                (plate, tool)
+            };
+            let res = boolean(plate, tool, BooleanOp::Subtract)
+                .unwrap_or_else(|e| panic!("{label}: boolean failed: {e:?}"))
+                .unwrap_or_else(|| panic!("{label}: boolean returned empty"));
+            let rep = res.check(CheckLevel::All).unwrap();
+            assert!(rep.is_valid(), "{label}: result invalid: {}", rep.text);
+            assert_eq!(res.solid_count().unwrap(), 1, "{label}: solid count");
+            let counts @ [f, e, v] = res.counts().unwrap();
+            assert_eq!(counts, want_counts, "{label}: exact [F, E, V] topology");
+            assert_eq!(
+                f + v,
+                e + 2,
+                "{label}: Euler invariant F-E+V=2 violated: [{f}, {e}, {v}]"
+            );
+            let got = volume(&res);
+            assert!(
+                (got - want_vol).abs() < 1e-4,
+                "{label}: volume {got:.6} != expected {want_vol:.6}"
+            );
+            let g = res.lock();
+            for (idx, &vid) in g.vertex_list().iter().enumerate() {
+                let p = g.vertex(vid).unwrap().point;
+                let (x, y, z) = (p.x, p.y, p.z);
+                let on_x = (x + 250.0).abs() < 1e-6
+                    || (x + 200.0).abs() < 1e-6
+                    || (x - cut_x).abs() < 1e-6
+                    || (x - 200.0).abs() < 1e-6
+                    || (x - 250.0).abs() < 1e-6;
+                let r2 = (y + 38.0) * (y + 38.0) + (z + 3.0) * (z + 3.0);
+                let on_bend_cyl = (r2 - 1.0).abs() < 1e-5 || (r2 - 9.0).abs() < 1e-5;
+                let on_y = (y + 41.0).abs() < 1e-6
+                    || (y + 39.0).abs() < 1e-6
+                    || (y + 38.0).abs() < 1e-6
+                    || (y + 29.0).abs() < 1e-6
+                    || (y - 39.0).abs() < 1e-6;
+                let on_z = z.abs() < 1e-6
+                    || (z + 2.0).abs() < 1e-6
+                    || (z + 3.0).abs() < 1e-6
+                    || (z + 12.0).abs() < 1e-6;
+                assert!(
+                    on_x && (on_bend_cyl || (on_y && on_z)),
+                    "{label}: vertex {idx} ({x}, {y}, {z}) off exact planes/cylinders"
+                );
+            }
+        }
+    }
+}
+
 /// #32800: inward Viviani cylinder cut from a sphere at scale 1000 (`R = 10_000`, `r = 5_000`,
 /// cylinder centred at `(r + g, 0, 0)` with `g = -0.00002`). Both sphere poles lie `|g|` inside
 /// the cylinder, and the intersection curve passes `|g|` from each pole on the `-x` side.

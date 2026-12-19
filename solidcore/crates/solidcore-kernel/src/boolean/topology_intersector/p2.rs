@@ -2395,7 +2395,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
     /// # Errors
     ///
     /// Those of [`TopologyIntersector::edges_coincide`].
-    fn mate_stands_beside(
+    pub(super) fn mate_stands_beside(
         &self,
         k: &Kernel,
         brep: &impl IntersectorBrep<O>,
@@ -2426,7 +2426,12 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
     ///
     /// Those of the topology walks and of the search; [`SolidError::InvalidInput`] for an
     /// unknown handle.
-    fn edges_coincide(k: &Kernel, brep: &impl IntersectorBrep<O>, a: O, b: O) -> Result<bool> {
+    pub(super) fn edges_coincide(
+        k: &Kernel,
+        brep: &impl IntersectorBrep<O>,
+        a: O,
+        b: O,
+    ) -> Result<bool> {
         if a == b || a.class_kind() != ClassObjectKind::Edge {
             return Ok(false);
         }
