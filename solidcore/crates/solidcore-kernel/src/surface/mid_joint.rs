@@ -358,11 +358,15 @@ pub fn move_edge_onto_line(
         return Ok(EdgeMove::Collapsed { side: k });
     }
     // The unit direction of a vector known not to be zero (a side longer than the zone, a cross
-    // of lines that crossed), at any length: [`Vec3::unitize`] refuses one shorter than 1e-12,
-    // which a zone tolerance or an angular one of zero lets through.
+    // of lines that crossed), at any length. [`Vec3::unitize`] first, as before #24285: its
+    // bits are the ones every move made before, so square-capped walls keep their sheets to the
+    // last bit. It refuses a vector shorter than 1e-12, which a zone tolerance or an angular one
+    // of zero lets through; only those are scaled first ([`Vec3::length_and_unit`]), which
+    // rounds differently.
     let unit = |v: Vec3| {
-        v.length_and_unit()
-            .map(|(_, u)| u)
+        v.unitize()
+            .ok()
+            .or_else(|| v.length_and_unit().map(|(_, u)| u))
             .ok_or_else(|| bad("a side or a crossing with no direction"))
     };
     let sine = det::sin(kernel.tolerances.ang_tol_rad());
