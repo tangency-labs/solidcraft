@@ -5834,7 +5834,11 @@ mod tests {
             let (Ok(Some(c)), Ok(ivl)) = (edge::curve(b, e), edge::interval(b, e)) else {
                 continue;
             };
-            let at = |t: f64| c.evaluate(k, t, 1, true, true).ok().and_then(|v| v.first().copied());
+            let at = |t: f64| {
+                c.evaluate(k, t, 1, true, true)
+                    .ok()
+                    .and_then(|v| v.first().copied())
+            };
             if let (Some(p), Some(q)) = (at(ivl.min()), at(ivl.max())) {
                 if ivl.max() > ivl.min() && p.distance(q) < 1e-9 {
                     return (e, c.copy(k).expect("a copy of the circle"), ivl);
@@ -5866,7 +5870,9 @@ mod tests {
         let (b_edge, mut b_curve, b_ivl) = closed_edge(&k, &b);
         // reversed: `this` runs against `other`'s direction
         if reversed {
-            b_curve.reverse_parameterization(&k, &b_ivl).expect("reversed circle");
+            b_curve
+                .reverse_parameterization(&k, &b_ivl)
+                .expect("reversed circle");
         }
         let quarter = 0.25 * (b_ivl.max() - b_ivl.min());
         let this_ivl = if seam_at_end {
@@ -5913,20 +5919,30 @@ mod tests {
     /// circle. The two unreversed cases are unchanged by the direction test.
     #[test]
     fn a_closed_seam_takes_the_end_of_the_other_curve_that_the_arc_runs_into() {
-        for (reversed, seam_at_end) in [(false, false), (true, false), (false, true), (true, true)] {
+        for (reversed, seam_at_end) in [(false, false), (true, false), (false, true), (true, true)]
+        {
             let (seam, centre, pts) = quarter_arc_result(reversed, seam_at_end);
             let case = format!("reversed {reversed}, seam at end {seam_at_end}");
             // the result is an arc of the closed curve (radius 10 about its centre)
             for p in pts {
-                assert!((p.distance(centre) - 10.0).abs() < 1e-6, "{case}: {p:?} off the curve");
+                assert!(
+                    (p.distance(centre) - 10.0).abs() < 1e-6,
+                    "{case}: {p:?} off the curve"
+                );
             }
             // it keeps the seam at its seam end
             let seam_end = if seam_at_end { pts[4] } else { pts[0] };
-            assert!(seam_end.distance(seam) < 1e-5, "{case}: seam end {seam_end:?}");
+            assert!(
+                seam_end.distance(seam) < 1e-5,
+                "{case}: seam end {seam_end:?}"
+            );
             // and is the short arc (about 84 degrees; its midpoint is 7.2 from the seam,
             // the complementary arc's 18.7)
             let d = pts[2].distance(seam);
-            assert!(d < 10.0, "{case}: the complementary arc, midpoint {d} from the seam");
+            assert!(
+                d < 10.0,
+                "{case}: the complementary arc, midpoint {d} from the seam"
+            );
         }
     }
 }
