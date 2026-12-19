@@ -508,10 +508,15 @@ fn accept_plugin_session(live: &mut Session, computed: Session) -> Result<()> {
         live.selection_all_bodies = computed.selection_all_bodies;
         live.refresh_display();
     }
-    // A surface analysis the run turned on stays on, as after the same command called directly.
-    // (The run starts with none, so a run cannot be seen turning one off.)
-    if let Some(analysis) = computed.analysis.filter(|a| live.analysis != Some(*a)) {
+    // A surface analysis the run turned on stays on, as after the same command called directly:
+    // the activation counts even when the settings match the live ones, which decides what a later
+    // single-analysis policy keeps. (The run starts with none, so it cannot be seen turning one off.)
+    if let Some(analysis) = computed.analysis {
         live.analysis = Some(analysis);
+        if matches!(analysis, crate::SurfaceAnalysis::Thickness { .. }) {
+            // The limits' expressions go with their values, so they follow the parameters.
+            live.thickness_limits = computed.thickness_limits.clone();
+        }
         live.analyses_off(Some(analysis.command()));
         live.status_analysis_changed(Some(crate::status_items::StatusId::SurfaceAnalysis));
         live.refresh_display();
