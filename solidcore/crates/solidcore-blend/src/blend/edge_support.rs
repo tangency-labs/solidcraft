@@ -4,6 +4,9 @@
 //! About a line the pipe is a cylinder and about a circle a torus, exact. About any other curve
 //! (a fillet's edge on a plane, an ellipse) it is the arc over the fan swept along the edge,
 //! kept square to it with the first face's normal as its up, within the caller's fit.
+//!
+//! On a body the fan runs between the outward normals of the edge's two faces at its middle
+//! ([`edge_pipe_between`]), the pipe of a swept edge proved regular first.
 
 use crate::curve::curve::Curve;
 use crate::error::{Result, SolidError};
@@ -22,10 +25,15 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::knots::Side;
+use crate::query::api_queries::face_normal_at_uv;
 use crate::surface::cone::Cone;
 use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
+use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::surface::torus::{Torus, TorusOptions};
+use crate::topology::edge as topology_edge;
+use crate::topology::{Brep, EdgeId, FaceId, FaceuseId};
 
 const OP: &str = "blend::edge_support";
 
@@ -403,6 +411,121 @@ fn finish(
         swept: false,
     })
 }
+
+/// The use of `face` whose side is a void region (the side its outward normal points to).
+///
+/// # Errors
+/// Those of the topology queries.
+pub(crate) fn void_faceuse(target: &Brep, face: FaceId) -> Result<Option<FaceuseId>> {
+    let (first, mate) = crate::topology::face::p2::faceuses(target, face)?;
+    for faceuse in [first, mate].into_iter().flatten() {
+        let Some(shell) = target.faceuse(faceuse)?.shell else {
+            continue;
+        };
+        let Some(region) = crate::topology::shell::shell_region(target, shell)? else {
+            continue;
+        };
+        if target.region(region)?.is_void() != 0 {
+            return Ok(Some(faceuse));
+        }
+    }
+    Ok(None)
+}
+
+/// The outward unit normal of `face` at the point of its surface nearest `point`, on the side of
+/// its void region; `None` where the face has no surface, the drop fails or no use of it faces
+/// a void.
+///
+/// # Errors
+/// Those of the drop, the topology queries and the normal's evaluation.
+pub(crate) fn outward_normal_near(
+    k: &Kernel,
+    target: &Brep,
+    face: FaceId,
+    point: Point3,
+) -> Result<Option<Vec3>> {
+    let Some(surface) = crate::topology::face::p2::surface(target, face)? else {
+        return Ok(None);
+    };
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let dropped =
+        surface.drop_point::<NoObject>(k, point, &domain, &DropPointOptions::default())?;
+    if !dropped.success {
+        return Ok(None);
+    }
+    let Some(away) = void_faceuse(target, face)? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        face_normal_at_uv(k, target, face, dropped.result_uv, away)?.value,
+    ))
+}
+
+/// The pipe about the sharp edge `edge` of `target` as the support of a ball of `radius` rolled
+/// off `faces[0]` onto it, `faces[1]` the face beyond: its fan runs from the faces' outward
+/// normals at the edge's middle ([`edge_support`]). `None` where the edge has no curve, a face
+/// has no surface or the drop fails, or [`edge_support`] gives none, and for a pipe swept about a
+/// curve that is neither a line nor a circle whose tube is not proved regular.
+///
+/// # Errors
+/// Those of the topology queries, the drops and the normals' evaluation, and
+/// [`SolidError::Unported`] and a cancellation from the tube's proof.
+pub(crate) fn edge_pipe_between(
+    k: &Kernel,
+    target: &Brep,
+    edge: EdgeId,
+    faces: [FaceId; 2],
+    radius: f64,
+) -> Result<Option<EdgeSupport>> {
+    let Some(curve) = topology_edge::evaluation_curve(target, edge)? else {
+        return Ok(None);
+    };
+    let ivl = topology_edge::interval(target, edge)?;
+    let at = ivl.evaluate(0.5);
+    let middle = curve.evaluate_point(k, at)?;
+    let mut normals = [Vec3::UNDEF; 2];
+    for (normal, face) in normals.iter_mut().zip(faces) {
+        let Some(n) = outward_normal_near(k, target, face, middle)? else {
+            return Ok(None);
+        };
+        *normal = n;
+    }
+    // a pipe swept about a curve that is neither a line nor a circle is asked to lie within a
+    // hundredth of the body's tolerance of the exact one ([`PIPE_FIT`])
+    let fit = target.tolerance() * PIPE_FIT;
+    let Some(support) = edge_support(k, &curve, ivl, normals, at, radius, fit)? else {
+        return Ok(None);
+    };
+    // a swept pipe is not clipped where it folds, as a torus is: the tube of the ball's radius
+    // over the faces' outward fan is proved regular all along the edge, or it is no support.
+    // The proof runs on a standing copy, as the trial that first builds this support does, so
+    // the trial and the roll it decides take the same answer.
+    if support.swept() {
+        let mut copy = target.clone_standing_for_self()?;
+        let Some(eu) = crate::topology::edgeuse::p1::primary_edgeuse(&copy, edge)? else {
+            return Ok(None);
+        };
+        // a proof that fails proves nothing: only a cancellation and an unported step stop
+        let regular =
+            match crate::query::tangent_edge::tube_regularity(k, &mut copy, eu, radius, true) {
+                Ok(regular) => Some(regular),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => None,
+            };
+        if regular != Some(crate::query::tangent_edge::TubeRegularity::Regular) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(support))
+}
+
+/// The share of the body's tolerance the sweep is asked to keep a pipe about a sharp edge's
+/// curve within the exact pipe ([`edge_support`]): a hundredth, so the rail traced on it is
+/// left nearly all of the bound the roll-over's `rail_on_edge` checks it on the edge by (the solver's fit and
+/// twice the edge's zone, each at least the body's tolerance). It is the sweep's asked fit, not
+/// a proved one: the rail is checked on the edge after the trace, and each section's ball in
+/// the faces' own fan (the roll-over's `carried_rolled`).
+pub(crate) const PIPE_FIT: f64 = 0.01;
 
 #[cfg(test)]
 mod tests {
