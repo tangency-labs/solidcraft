@@ -381,16 +381,21 @@ fn draw_level(
             let response = ui
                 .add_enabled_ui(item.enabled, |ui| {
                     ui.put(rect, |ui: &mut egui::Ui| {
+                        let step_changed = crate::step_f64(ui, &mut value, Some(min..=max), speed);
                         let drag = egui::DragValue::new(&mut value).range(min..=max).speed(speed).suffix(&number.suffix);
                         // egui's own reading: spaces ignored, the Unicode minus taken.
-                        crate::add_plain_number(ui, drag, |text| {
+                        let mut response = crate::add_plain_number(ui, drag, |text| {
                             text.chars()
                                 .filter(|c| !c.is_whitespace())
                                 .map(|c| if c == '\u{2212}' { '-' } else { c })
                                 .collect::<String>()
                                 .parse()
                                 .ok()
-                        })
+                        });
+                        if step_changed {
+                            response.mark_changed();
+                        }
+                        response
                     })
                 })
                 .inner;

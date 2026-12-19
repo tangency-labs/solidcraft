@@ -4,6 +4,7 @@
 //! builds. An operation refuses with the words "this build has no geometry kernel"; a read that
 //! cannot refuse answers a value no caller takes for an answer ([`super::unanswered`]).
 
+use solidcraft_kernel_api::body_values::Penetration;
 use solidcraft_kernel_api::history::History;
 use solidcraft_kernel_api::op_values::{Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftSection, Taper};
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -98,6 +99,15 @@ pub fn chamfer_sides_carrying_face(_body: &Body, _edges: &[Vec3], _d1: f64, _sid
 /// Always, in the stub build.
 pub fn draft(_b: &Body, _faces: &[Vec3], _neutral: &Plane, _pull: Vec3, _angle: f64) -> Result<Body> {
     refused("draft")
+}
+
+/// Tilt the faces of `b` at indices `faces` by `angle` about their line on the neutral plane, as
+/// [`draft`] tilts the faces near points.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn draft_faces(_b: &Body, _faces: &[usize], _neutral: &Plane, _pull: Vec3, _angle: f64) -> Result<Body> {
+    refused("draft faces")
 }
 
 /// `region` extruded `length` along `dir_sign` × the plane's normal with its sides sloping by
@@ -889,6 +899,18 @@ pub fn apart(_a: &Body, _b: &Body) -> Result<bool> {
     refused("apart")
 }
 
+/// Depth of overlap of two placed B-reps. The stub kernel refuses the measurement.
+pub fn penetration_at(
+    _a: &Body,
+    _a_frame: &[[f64; 4]; 4],
+    _b: &Body,
+    _b_frame: &[[f64; 4]; 4],
+    _tol: f64,
+    _remaining: &mut usize,
+) -> Result<Penetration> {
+    refused("penetration")
+}
+
 /// `body` cut by every one of `planes` at once, keeping what lies on the side each normal points away from (the
 /// side `half_space` keeps with `positive` false): one boolean with their common region, made of boxes, where
 /// cutting plane by plane would be one each. Planes its box lies wholly behind are passed over, and none left is no
@@ -1133,8 +1155,24 @@ pub fn has_sweep_end_cap_at(_body: &Body, _plane: &Plane, _positive: bool) -> bo
     unanswered("has_sweep_end_cap_at", false)
 }
 
-/// The largest length or distance a build takes, kernel-api's in every build.
-pub use solidcraft_kernel_api::op_values::BUILD_PARAMETER_LIMIT;
+/// The largest length or distance a build takes, and where a primitive starts its circles:
+/// kernel-api's in every build.
+pub use solidcraft_kernel_api::op_values::{BUILD_PARAMETER_LIMIT, SEAM_ANGLE};
+
+/// Where a thread on `cyl`, the cylinder `b` has at `p`, starts on the frame it was built on.
+///
+/// Unanswered in the stub build (`super::unanswered`), so the thread keeps the world's start.
+#[must_use]
+pub fn cylinder_start_at(_b: &Body, _p: Vec3, _cyl: &crate::CylinderFace, _seam: impl Fn(usize) -> Option<f64>) -> Option<crate::CylinderStart> {
+    unanswered("cylinder_start_at", None)
+}
+
+/// How many faces of `b` its record holds by their definition as a sweep: none, as the solidcore
+/// build answers for every body another kernel holds.
+#[must_use]
+pub fn sweep_face_count(_b: &Body) -> usize {
+    0
+}
 
 /// Revolve to a plane: how far a profile revolves before the plane stops it, under the solidcore
 /// build's names.
@@ -1297,6 +1335,15 @@ pub fn loft_section_closed(_chain: &[Seg2]) -> bool {
     unanswered("loft_section_closed", false)
 }
 
+/// Whether a section of a loft through 3D sketch curves is closed: a planar one whose ends
+/// meet at the sketch chain's join tolerance, a 3D one whose path ends where it starts.
+///
+/// Unanswered in the stub build (`super::unanswered`).
+#[must_use]
+pub fn space_loft_section_closed(_section: &SpaceLoftSection) -> bool {
+    unanswered("space_loft_section_closed", false)
+}
+
 /// Whether a planar sketch chain spans a plane of its own (solidcore's
 /// `loft_section_spans_plane`): a section `loft_sheet_square_ends` can be square to.
 ///
@@ -1454,6 +1501,14 @@ pub type ExtendOptions<'a> = solidcraft_kernel_api::op_values::ExtendOptions<'a,
 /// # Errors
 /// Always, in the stub build.
 pub fn extend_surface(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -> Result<Body> {
+    refused("extend surface")
+}
+
+/// [`extend_surface`], with what the caller may want to say about the extension.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extend_surface_noted(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -> Result<(Body, Vec<crate::ExtendNote>)> {
     refused("extend surface")
 }
 
