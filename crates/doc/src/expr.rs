@@ -563,6 +563,29 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
             }
             let t: String = cs.get(st..i).map(|ds| ds.iter().map(|(_, c)| *c).collect()).unwrap_or_default();
             let v: f64 = t.replace(',', ".").parse().map_err(|_| DocError::Expr(format!("bad number `{t}`")))?;
+            // A second decimal mark right after the number (`1,000.5`, `1e3.5`) is no new number to
+            // multiply by: it would read as 0.5 and 500 with no word about it.
+            if cs.get(i).is_some_and(|(_, c)| *c == '.') && digit(i + 1) {
+                let mut k = i;
+                while cs.get(k).is_some_and(|(_, c)| c.is_ascii_digit() || matches!(*c, '.' | ',')) {
+                    k += 1;
+                }
+                let typed = s.get(at(st)..at(k)).unwrap_or_default();
+                return Err(DocError::Expr(format!("bad number `{typed}`: a number has one decimal mark, and no thousands separator")));
+            }
+            // A space inside the digits (`1 000`, `2 500`) is a product, as `2 3` is 6, so it reads
+            // 0 and 1000 where a thousands separator was meant. Refuse it, naming both readings.
+            if t.len() == 3
+                && t.chars().all(|c| c.is_ascii_digit())
+                && let Some(&(Tok::Num(before), ps, pe)) = out.last()
+                && let Some(prev) = s.get(ps..pe).filter(|p| (1..=3).contains(&p.len()) && p.chars().all(|c| c.is_ascii_digit()))
+                && s.get(pe..at(st)).is_some_and(|gap| !gap.is_empty() && gap.chars().all(char::is_whitespace))
+            {
+                return Err(DocError::Expr(format!(
+                    "`{prev} {t}` multiplies {prev} by {t} ({}); for {prev}{t} write the digits without a space, and use `*` to multiply",
+                    before * v
+                )));
+            }
             // A mixed number, as imperial sizes are written (`2 1/8"` is 2.125 in, #1802): a whole
             // number, then a proper fraction of whole numbers, is one value, not `2 × 1/8`.
             if t.chars().all(|c| c.is_ascii_digit())
@@ -1986,6 +2009,38 @@ mod tests {
         assert_eq!(ev("le(2, 2) + gt(2, 2)", Kind::Unitless).unwrap(), 1.0);
         for bad in ["if(1, 2)", "if(1 mm, 2, 3)", "lt(1 mm, 2 deg)", "lt(1)", "eq(1, 2, 3)"] {
             assert!(ev(bad, Kind::Unitless).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_thousands_separator_is_refused_not_read_as_another_number() {
+        // A space inside the digits is a product (`2 3` is 6), which reads 0 for `1 000` and 1000
+        // for `2 500`; a point after a decimal comma multiplies by a fraction (`1,000.5` is 0.5).
+        for typed in ["1 000", "2 500", "12 345", "1 000 mm", "1\u{a0}000", "1\u{3000}000", "width + 1 000", "max(1 000, 5)"] {
+            let why = ev(typed, Kind::Unitless).unwrap_err().to_string();
+            assert!(why.contains("multiplies") && why.contains("write the digits without a space"), "{typed}: {why}");
+        }
+        let why = ev("1 000", Kind::Unitless).unwrap_err().to_string();
+        assert!(why.contains("`1 000` multiplies 1 by 000 (0)"), "{why}");
+        let why = ev("2 500", Kind::Unitless).unwrap_err().to_string();
+        assert!(why.contains("`2 500` multiplies 2 by 500 (1000)"), "{why}");
+        for typed in ["1,000.5", "1,234.5", "1e3.5", "2,5.5 mm"] {
+            let why = ev(typed, Kind::Unitless).unwrap_err().to_string();
+            assert!(why.contains("one decimal mark"), "{typed}: {why}");
+        }
+        // What was a product on purpose stays one.
+        for (typed, value) in [
+            ("2 3", 6.0),
+            ("10 5", 50.0),
+            ("1 1000", 1000.0),
+            ("1000 000", 0.0),
+            ("2 * 500", 1000.0),
+            ("1 / 000.5", 2.0),
+            ("2 007/8", 2.875),
+            ("1,000", 1.0),
+            ("1.000", 1.0),
+        ] {
+            assert_eq!(ev(typed, Kind::Unitless).ok(), Some(value), "{typed}");
         }
     }
 
