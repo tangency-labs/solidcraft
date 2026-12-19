@@ -112,6 +112,8 @@ const OP_PARTIAL_SPHERE: &str = "primitive::api_primitives::create_partial_spher
 const OP_TORUS: &str = "primitive::api_primitives::create_torus";
 const OP_PARTIAL_TORUS: &str = "primitive::api_primitives::create_partial_torus";
 const OP_OFFSET_PROFILE: &str = "primitive::api_primitives::create_offset_profile";
+const OP_POINT: &str = "primitive::api_primitives::create_point";
+const OP_WIRE: &str = "primitive::api_primitives::create_wire";
 
 /// `SmApiIsPositiveDim`: a finite dimension (radius, length, height) above
 /// `SM_EFF_ZERO`.
@@ -1108,6 +1110,149 @@ pub fn create_offset_profile(
     // (not upstream: the port's cached topology fields, true for the caller)
     result.refresh_cached_topology();
     Ok(result)
+}
+
+/// A standalone vertex-shell B-rep holding a single point at `point` (not upstream, #30918).
+///
+/// # Errors
+///
+/// [`PrimitiveFailure::PointNotFinite`] for a non-finite coordinate; those of B-rep and
+/// vertex-shell creation.
+pub fn create_point(k: &mut Kernel, point: Point3) -> Result<Brep> {
+    use crate::error::primitive::PrimitiveFailure;
+
+    if !(is_valid_double(point.x) && is_valid_double(point.y) && is_valid_double(point.z)) {
+        return Err(SolidError::primitive(
+            OP_POINT,
+            PrimitiveFailure::PointNotFinite,
+        ));
+    }
+    let mut brep = new_brep(k)?;
+    let region = brep.infinite_region();
+    crate::topology::brep::p3::edit_brep(k, &mut brep, |_, b, scope| {
+        crate::topology::brep::p9::make_shell_vertex(b, region, point, scope.env)?;
+        Ok(())
+    })?;
+    brep.refresh_cached_topology();
+    Ok(brep)
+}
+
+/// A standalone wire-shell B-rep built from one connected chain of `curves`, open or closed
+/// (not upstream, #30918).
+///
+/// Every curve must be longer than the B-rep tolerance (`SmEdge::Test #7`) and consecutive
+/// curves must meet end-to-start within that tolerance. If the last curve's end meets the
+/// first curve's start within that tolerance (including a single closed curve), the wire
+/// closes on the starting vertex.
+///
+/// # Errors
+///
+/// [`PrimitiveFailure::WireHasNoCurves`], [`PrimitiveFailure::WireCurveEndpointNotFinite`],
+/// [`PrimitiveFailure::WireCurveTooShort`], [`PrimitiveFailure::WireCurveLengthNotProved`], or
+/// [`PrimitiveFailure::WireNotConnected`] for invalid or unproved input; those of curve copying,
+/// length evaluation, and wire construction.
+pub fn create_wire(k: &mut Kernel, curves: &[Curve]) -> Result<Brep> {
+    use crate::error::primitive::PrimitiveFailure;
+    use crate::nurbs::b_spline_surface_n_lib::OrientType;
+    use crate::topology::brep::{p3 as bp3, p9 as bp9};
+
+    if curves.is_empty() {
+        return Err(SolidError::primitive(
+            OP_WIRE,
+            PrimitiveFailure::WireHasNoCurves,
+        ));
+    }
+    let mut brep = new_brep(k)?;
+    let tol = brep.tolerance();
+    let mut pieces = Vec::new();
+    for curve in curves {
+        let ivl = curve.natural_interval();
+        let start = curve.evaluate_point(k, ivl.min())?;
+        let end = curve.evaluate_point(k, ivl.max())?;
+        if !(is_valid_double(start.x)
+            && is_valid_double(start.y)
+            && is_valid_double(start.z)
+            && is_valid_double(end.x)
+            && is_valid_double(end.y)
+            && is_valid_double(end.z))
+        {
+            return Err(SolidError::primitive(
+                OP_WIRE,
+                PrimitiveFailure::WireCurveEndpointNotFinite,
+            ));
+        }
+        match curve.proved_length_at_most(k, &ivl, tol, crate::curve::length_bound::MAX_PIECES)? {
+            Some(false) => {}
+            Some(true) => {
+                return Err(SolidError::primitive(
+                    OP_WIRE,
+                    PrimitiveFailure::WireCurveTooShort,
+                ));
+            }
+            None => {
+                return Err(SolidError::primitive(
+                    OP_WIRE,
+                    PrimitiveFailure::WireCurveLengthNotProved,
+                ));
+            }
+        }
+        pieces.push((curve.copy(k)?, ivl, start, end));
+    }
+    for pair in pieces.windows(2) {
+        if let [(_, _, _, prev_end), (_, _, next_start, _)] = pair {
+            if prev_end.distance(*next_start) > tol {
+                return Err(SolidError::primitive(
+                    OP_WIRE,
+                    PrimitiveFailure::WireNotConnected,
+                ));
+            }
+        }
+    }
+
+    let first_start = pieces.first().map(|(_, _, s, _)| *s);
+    let last_end = pieces.last().map(|(_, _, _, e)| *e);
+    let (Some(first_start), Some(last_end)) = (first_start, last_end) else {
+        return Ok(brep);
+    };
+    let closes = last_end.distance(first_start) <= tol;
+    let last_idx = pieces.len() - 1;
+    let region = brep.infinite_region();
+
+    bp3::edit_brep(k, &mut brep, |k, b, scope| {
+        let (_, first_v) = bp9::make_shell_vertex(b, region, first_start, scope.env)?;
+        let mut cur_v = first_v;
+        for (i, (curve, ivl, _, end)) in pieces.into_iter().enumerate() {
+            if i == last_idx && closes {
+                bp3::make_wire_edge(
+                    k,
+                    b,
+                    scope.env,
+                    region,
+                    cur_v,
+                    first_v,
+                    curve,
+                    &ivl,
+                    OrientType::Same,
+                )?;
+            } else {
+                let (_, next_v) = bp3::make_wire_edge_vertex(
+                    k,
+                    b,
+                    scope.env,
+                    region,
+                    cur_v,
+                    curve,
+                    &ivl,
+                    OrientType::Same,
+                    end,
+                )?;
+                cur_v = next_v;
+            }
+        }
+        Ok(())
+    })?;
+    brep.refresh_cached_topology();
+    Ok(brep)
 }
 
 /// `new SmBrep()` in `k`'s context ([`crate::topology::brep::p3::new_brep`]).
