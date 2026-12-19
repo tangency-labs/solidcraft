@@ -3522,6 +3522,40 @@ pub(crate) fn tab_assistant_busy(app: &SolveApp, i: usize) -> bool {
     chat.is_some_and(|chat| chat.state() == crate::agent_chat::State::Busy || chat.has_active_turn()) || app.agent_chat.is_busy_on_tab(tab_id)
 }
 
+// Saving a native document writes the applied revision. An uncommitted editor
+// buffer must be resolved separately, even for a previously clean design.
+#[cfg(not(target_arch = "wasm32"))]
+fn pending_source(app: &SolveApp, i: usize) -> bool {
+    let uid = if i == app.docs.active {
+        app.session.uid
+    } else if let Some(slot) = app.docs.slots.get(i).and_then(Option::as_ref) {
+        slot.session.uid
+    } else {
+        return false;
+    };
+    app.tsx.as_ref().is_some_and(|panel| panel.pending(uid))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn protect_source(app: &mut SolveApp, tabs: &[usize], quitting: bool) -> bool {
+    let pending = tabs.iter().copied().find(|i| pending_source(app, *i));
+    let file = quitting && app.tsx.as_ref().is_some_and(|panel| panel.pending_file());
+    if let Some(i) = pending {
+        switch(app, i);
+    } else if !file {
+        return false;
+    } else {
+        app.home.open = false;
+    }
+    if let Some(panel) = app.tsx.as_mut() {
+        panel.visible = true;
+        panel.files = pending.is_none();
+    }
+    let message = if pending.is_some() { tr!(app, "tsx.pending") } else { tr!(app, "tsx.draft") };
+    app.set_status(message.to_owned(), true);
+    true
+}
+
 /// Close tab `i`: asks first when an assistant is busy on it or when it has unsaved changes
 /// (`force`: close anyway).
 pub fn close(app: &mut SolveApp, i: usize, force: bool) {
@@ -3536,6 +3570,10 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
     }
     let n = app.docs.count();
     if i >= n {
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if !force && protect_source(app, &[i], false) {
         return;
     }
     let tab_id = tab_id_mut(app, i);
@@ -3845,6 +3883,10 @@ pub fn close_many(app: &mut SolveApp, mut tabs: Vec<usize>) {
     tabs.sort_unstable();
     tabs.dedup();
     tabs.retain(|i| *i < app.docs.count());
+    #[cfg(not(target_arch = "wasm32"))]
+    if protect_source(app, &tabs, false) {
+        return;
+    }
     app.docs.batch = Some(tabs.clone());
     if !start_group(app, &tabs) {
         batch_step(app);
@@ -3879,6 +3921,10 @@ fn batch_step(app: &mut SolveApp) {
 /// Cancel, or a Save that didn't save, stays open.
 pub fn request_quit(app: &mut SolveApp) {
     if app.file_picker_busy() || app.docs.closing_busy.is_some() {
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if protect_source(app, &(0..app.docs.count()).collect::<Vec<_>>(), true) {
         return;
     }
     if app.docs.quitting.is_none() {
@@ -4276,6 +4322,10 @@ pub(crate) fn check_close_without_prompt(app: &SolveApp, index: Option<&Value>, 
     };
     let tabs = tabs_info(app);
     let (name, dirty) = tabs.get(index).ok_or_else(|| format!("no design tab at index {index}"))?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if !force && pending_source(app, index) {
+        return Err(tr!(app, "tsx.pending").to_owned());
+    }
     if !force && tab_assistant_busy(app, index) {
         return Err(format!("an assistant is working on `{name}`; stop it or use force: true to close it"));
     }
@@ -4289,6 +4339,10 @@ pub(crate) fn check_close_without_prompt(app: &SolveApp, index: Option<&Value>, 
 pub(crate) fn check_quit_without_prompt(app: &SolveApp, force: bool) -> Result<(), String> {
     check_noninteractive_idle(app)?;
     if !force {
+        #[cfg(not(target_arch = "wasm32"))]
+        if (0..app.docs.count()).any(|i| pending_source(app, i)) || app.tsx.as_ref().is_some_and(|panel| panel.pending_file()) {
+            return Err(tr!(app, "tsx.pending").to_owned());
+        }
         let names: Vec<String> = tabs_info(app).into_iter().filter(|(_, dirty)| *dirty).map(|(name, _)| format!("`{name}`")).collect();
         if !names.is_empty() {
             return Err(format!("designs with unsaved changes: {}; save them first or use force: true to discard them", names.join(", ")));

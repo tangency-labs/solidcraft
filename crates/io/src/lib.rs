@@ -52,6 +52,7 @@ pub use design::SignatureSource;
 pub use design::Signer;
 pub use design::THUMBNAIL_SIZE;
 pub use design::UnreadStale;
+pub use design::code_generator_part;
 pub use design::design_content_sha256;
 pub use design::design_stamp_facts;
 pub use design::design_stamp_facts_file;
@@ -2954,9 +2955,12 @@ pub fn write_design(doc: &Document) -> Result<Vec<u8>> {
     design::reopens(doc.to_json_checked()?.into_bytes())
 }
 
-/// Why `doc` can't be saved as plain JSON, if it can't: it holds binary data. It depends only on
+/// Why `doc` can't be saved as plain JSON, if it holds binary data or attached source. This depends only on
 /// the design, so a window can refuse before it starts a save.
 pub fn json_refusal(doc: &Document) -> Option<String> {
+    if doc.container_generator.as_ref().is_some_and(design::is_code) {
+        return Some(format!("plain JSON would discard the attached source. Save this design as a .{DESIGN_EXT} file"));
+    }
     let binary = doc.binary_data();
     (!binary.is_empty()).then(|| format!("this design holds {} that {JSON_CANT_CARRY}: save it as a .{DESIGN_EXT} design", binary.join(" and ")))
 }

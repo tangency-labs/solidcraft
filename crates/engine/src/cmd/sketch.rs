@@ -2074,8 +2074,12 @@ pub(crate) fn finish_model_edit(s: &mut Session, restore: bool, fold: bool) -> R
     if let Some(entry) = s.sketch_entry.take().filter(|entry| Some(entry.sketch) == id)
         && let Some(marker) = entry.restore_marker
     {
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::solid_code::source(&entry.doc).is_some_and(crate::solid_code::is_history) {
+            prepare_history_steps(s, &entry, marker, fold)?;
+        }
         if fold {
-            finish_edit_history(s, &entry, marker);
+            finish_edit_history(s, &entry, marker)?;
         } else {
             keep_edit_history(s, &entry, marker);
         }
@@ -2113,6 +2117,28 @@ fn edit_history_start(s: &Session, entry: &SketchEntry) -> Option<usize> {
     .filter(|&start| s.undo.get(start..).is_some_and(|steps| steps.iter().all(|snap| snap.active_sketch == Some(entry.sketch))))
 }
 
+// The marker on each retained step will be restored when the sketch closes.
+// Validate the corresponding source changes before mutating either undo stack.
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_history_steps(s: &mut Session, entry: &SketchEntry, marker: Option<usize>, fold: bool) -> Result<()> {
+    let Some(start) = edit_history_start(s, entry) else { return Ok(()) };
+    let first = if fold { s.undo.len() } else { start };
+    let mut updates = Vec::new();
+    for step in s.undo.iter_mut().skip(first).chain(&mut s.redo) {
+        if step.active_sketch == Some(entry.sketch) {
+            let mut doc = (*step.doc).clone();
+            doc.marker = marker.filter(|m| *m < doc.features.len());
+            super::sketch_group::close_open_groups(&mut doc);
+            crate::solid_code::editor_revision(&entry.doc, &mut doc, &step.visibility)?;
+            updates.push((step, std::sync::Arc::new(doc)));
+        }
+    }
+    for (step, doc) in updates {
+        step.doc = doc;
+    }
+    Ok(())
+}
+
 /// Another edit finished the sketch (#15414): the steps of its edit stay in the history, one
 /// change each, and each of them describes the complete design, with the temporary rollback
 /// undone with it. One Undo then takes back one change of the sketch, not the whole session.
@@ -2146,15 +2172,22 @@ fn complete_edit_step(step: &mut crate::Snapshot, marker: Option<usize>) {
 /// Fold only the steps still belonging to this edit. Its snapshots describe the complete
 /// design, never the temporary marker. The anchor may have moved when the undo limit trimmed
 /// older steps; if it is gone, only a stack entirely from this sketch can be folded safely.
-fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usize>) {
+fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usize>) -> Result<()> {
     use std::sync::Arc;
     let Some(start) = edit_history_start(s, entry) else {
-        return;
+        return Ok(());
     };
     let mut before = (*entry.doc).clone();
     before.marker = marker.filter(|m| *m < before.features.len());
     let mut after = (*s.doc).clone();
     after.marker = marker.filter(|m| *m < after.features.len());
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::solid_code::source(&entry.doc).is_some_and(crate::solid_code::is_history) {
+        crate::solid_code::editor_revision(&entry.doc, &mut before, &entry.visibility)?;
+        // Don't introduce an undo step just because the temporary marker
+        // appeared in the source. The engine commits its restored text later.
+        after.container_generator.clone_from(&before.container_generator);
+    }
     let section = s.undo.get(start..).unwrap_or_default().iter().find_map(|snap| snap.section.clone()).filter(|was| *was != s.section_state());
     let changed = before != after
         || entry.pending_moves != s.pending_moves
@@ -2197,6 +2230,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             snap.sketch_entry = None;
         }
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------

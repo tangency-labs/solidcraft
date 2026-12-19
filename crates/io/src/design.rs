@@ -286,6 +286,8 @@ impl std::ops::DerefMut for PackageWriter {
 fn part_limit(name: &str) -> usize {
     if name == FORM_DRAFT_ENTRY {
         MAX_FORM_DRAFT_BYTES
+    } else if name == CODE_ENTRY {
+        MAX_CODE_BYTES.min(max_part())
     } else if name.ends_with(".step") || name.ends_with(".records") {
         max_step_part()
     } else if name.ends_with(".mesh") {
@@ -603,9 +605,14 @@ fn write_container(
         if !is_generator_metadata(generator) {
             return Err(invalid("container generator must be a string or object"));
         }
-        if let Some(fields) = container.as_object_mut() {
-            fields.insert("generator".into(), generator.clone());
-        }
+        let header = if let Some((record, name, text)) = code_generator_part(generator)? {
+            writer.part(name, text.as_bytes(), true)?;
+            record
+        } else {
+            generator.clone()
+        };
+        let fields = container.as_object_mut().ok_or_else(|| invalid("cannot add generator to an unknown container"))?;
+        fields.insert("generator".into(), header);
     }
     let container_bytes = serde_json::to_vec(&container).map_err(invalid)?;
     if container_bytes.len() > 4096 {
@@ -2003,6 +2010,9 @@ fn hydrate_newer<R: Read + Seek>(
         doc.point_clouds.clear();
         file.keep_section("point_clouds", metadata.get("point_clouds").cloned().unwrap_or_default(), None, "point clouds this version can't read");
     }
+    // The source is already in container_generator. Keeping an opaque second copy
+    // in a newer file would put stale text back on the next save.
+    let has_code = container.get("generator").is_some_and(is_code);
     // The container's own note, when it says something this build doesn't know.
     if !is_known_container(&container) {
         file.container = Some(container);
@@ -2023,6 +2033,7 @@ fn hydrate_newer<R: Read + Seek>(
     }
     for name in &names {
         let ours = matches!(name.as_str(), "document.json" | "container.json" | FORM_DRAFT_ENTRY)
+            || (has_code && name == CODE_ENTRY)
             || name.starts_with("cache/")
             || name.starts_with("drawings/")
             || plugin_part(name).is_some();
@@ -2068,6 +2079,56 @@ fn hydrate_markup_images<R: Read + Seek>(doc: &mut Document, reader: &mut Packag
     }
 }
 
+// Keep code outside the bounded header. The entry is covered by optional
+// provenance signatures and never extracted to the filesystem.
+const CODE_ENTRY: &str = "code/model.tsx";
+const MAX_CODE_BYTES: usize = 64 << 20;
+
+pub(crate) fn is_code(record: &Value) -> bool {
+    record.get("format").and_then(Value::as_str) == Some("solidcraft-solid-code/2")
+}
+
+/// Split a code generator into its small container header and a UTF-8 source
+/// entry. Both ordinary saves and attaching source to a cached build use this
+/// encoding. The engine separately verifies the design and source as a pair.
+pub fn code_generator_part(generator: &Value) -> Result<Option<(Value, &'static str, &str)>> {
+    if !is_code(generator) {
+        return Ok(None);
+    }
+    let fields = generator.as_object().ok_or_else(|| invalid("invalid code metadata"))?;
+    if fields.contains_key("source_part") || fields.contains_key("source_sha256") {
+        return Err(invalid("ambiguous code source metadata"));
+    }
+    let text = fields.get("source").and_then(Value::as_str).ok_or_else(|| invalid("missing code source text"))?;
+    if text.len() > MAX_CODE_BYTES {
+        return Err(invalid("code source exceeds 64 MiB"));
+    }
+    let mut header: Map<_, _> = fields.iter().filter(|(k, _)| *k != "source").map(|(k, v)| (k.clone(), v.clone())).collect();
+    header.insert("source_part".into(), CODE_ENTRY.into());
+    header.insert("source_sha256".into(), digest(text.as_bytes()).into());
+    Ok(Some((Value::Object(header), CODE_ENTRY, text)))
+}
+
+fn read_code_source<R: Read + Seek>(reader: &mut PackageReader<R>, record: &mut Value) -> Result<()> {
+    let fields = record.as_object_mut().ok_or_else(|| invalid("invalid code metadata"))?;
+    if fields.get("source").is_some_and(Value::is_string) {
+        // Older code designs stored the complete source in the header.
+        if reader.has_part(CODE_ENTRY) || fields.contains_key("source_part") || fields.contains_key("source_sha256") {
+            return Err(invalid("ambiguous inline and packaged code source"));
+        }
+        return Ok(());
+    }
+    if fields.contains_key("source") || fields.remove("source_part").as_ref().and_then(Value::as_str) != Some(CODE_ENTRY) {
+        return Err(invalid("invalid code source reference"));
+    }
+    let bytes = reader.limited_part(CODE_ENTRY, part_limit(CODE_ENTRY))?;
+    if fields.remove("source_sha256").as_ref().and_then(Value::as_str) != Some(digest(&bytes).as_str()) {
+        return Err(invalid("code source checksum mismatch"));
+    }
+    fields.insert("source".into(), String::from_utf8(bytes).map_err(invalid)?.into());
+    Ok(())
+}
+
 /// An optional, self-declared generator label or record.
 fn is_generator_metadata(value: &Value) -> bool {
     value.is_string() || value.is_object()
@@ -2101,18 +2162,27 @@ fn read_document_within<R: Read + Seek>(reader: &mut PackageReader<R>, record_bo
     let bytes = reader.document(max_design())?;
     let container: Value = serde_json::from_slice(&reader.limited_part("container.json", 4096)?).map_err(invalid)?;
     let newer_container = !is_known_container(&container);
+    let mut generator = container.get("generator").filter(|value| is_generator_metadata(value)).cloned();
+    let code = generator.as_mut().filter(|record| is_code(record));
+    let has_code = code.is_some();
+    if let Some(record) = code {
+        read_code_source(reader, record)?;
+    } else if generator.is_none() && !newer_container && reader.has_part(CODE_ENTRY) {
+        return Err(invalid("code source without generator metadata"));
+    }
     // Recognizing generator must not lose extension parts that previously went through
     // the newer-file preservation path. A generator by itself needs no such path.
     let unknown_parts = !newer_container
         && container.get("generator").is_some()
         && reader.part_names().iter().any(|name| {
-            !matches!(name.as_str(), "document.json" | "container.json" | provenance::ENTRY)
-                && !name.starts_with("blobs/")
-                && !name.starts_with("cache/")
-                && !name.starts_with("drawings/")
-                && plugin_part(name).is_none()
+            let known = matches!(name.as_str(), "document.json" | "container.json" | provenance::ENTRY)
+                || (has_code && name == CODE_ENTRY)
+                || name.starts_with("blobs/")
+                || name.starts_with("cache/")
+                || name.starts_with("drawings/")
+                || plugin_part(name).is_some();
+            !known
         });
-    let generator = container.get("generator").filter(|value| is_generator_metadata(value)).cloned();
     let text = std::str::from_utf8(&bytes).map_err(invalid)?;
     let newer = newer_container || unknown_parts || solidcraft_doc::format::says_newer(text);
 
@@ -6781,6 +6851,81 @@ mod tests {
             let reopened = crate::read_design(&package(&resaved)).unwrap();
             assert_eq!(reopened, opened);
         }
+    }
+
+    #[test]
+    fn code_generator_preserves_source_as_an_authoritative_part() {
+        let mut doc = Document::new("Generated");
+        let plain = write_design_container(&doc).unwrap();
+        let source = "// \u{03c0} \u{1f6e0} \".\\\r\n".repeat(200_000);
+        doc.container_generator = Some(json!({"format":"solidcraft-solid-code/2","source":source,"sha256":"pair"}));
+        let bytes = write_design_container(&doc).unwrap();
+        let entries = parts(&bytes);
+        assert_eq!(entries[CODE_ENTRY], source.as_bytes());
+        assert_eq!(entries["document.json"], parts(&plain)["document.json"]);
+        let header: Value = serde_json::from_slice(&entries["container.json"]).unwrap();
+        assert_eq!(header["generator"]["source_part"], CODE_ENTRY);
+        assert!(header["generator"].get("source").is_none());
+        let mut opened = crate::read_design(&bytes).unwrap();
+        assert!(opened.newer_file.is_none());
+        assert_eq!(opened.container_generator, doc.container_generator);
+        assert!(crate::write_design(&opened).is_err());
+        opened.container_generator.as_mut().unwrap()["source"] = json!("// changed\n");
+        let saved = write_design_container(&opened).unwrap();
+        assert_ne!(design_content_sha256(&bytes).unwrap(), design_content_sha256(&saved).unwrap());
+        assert_eq!(crate::read_design(&saved).unwrap().container_generator, opened.container_generator);
+    }
+
+    #[test]
+    fn code_generator_upgrades_inline_without_duplicating_unknown_parts() {
+        let mut entries = parts(&write_design_container(&Document::new("Generated")).unwrap());
+        let generator = json!({"format":"solidcraft-solid-code/2","source":"// old","sha256":"pair"});
+        let header = json!({"format":VERSION, "generator":generator, "future":"keep"});
+        entries.insert("container.json".into(), serde_json::to_vec(&header).unwrap());
+        entries.insert("extra/note.txt".into(), b"keep me".to_vec());
+        let opened = crate::read_design(&package(&entries)).unwrap();
+        assert_eq!(opened.container_generator.as_ref(), Some(&generator));
+        let upgraded = write_design_container(&opened).unwrap();
+        assert_eq!(parts(&upgraded)[CODE_ENTRY], b"// old");
+        let mut reopened = crate::read_design(&upgraded).unwrap();
+        reopened.container_generator.as_mut().unwrap()["source"] = json!("// new");
+        let saved = parts(&write_design_container(&reopened).unwrap());
+        assert_eq!(saved[CODE_ENTRY], b"// new");
+        assert_eq!(saved["extra/note.txt"], b"keep me");
+        let header: Value = serde_json::from_slice(&saved["container.json"]).unwrap();
+        assert_eq!(header["future"], "keep");
+    }
+
+    #[test]
+    fn code_generator_rejects_missing_ambiguous_or_invalid_source() {
+        let mut doc = Document::new("Generated");
+        doc.container_generator = Some(json!({"format":"solidcraft-solid-code/2","source":"// checked"}));
+        let mut archive = write_design_container(&doc).unwrap();
+        let mut entries = parts(&archive);
+        // Reject a claimed 64 MiB + 1 entry without allocating or expanding it.
+        let pos = archive.windows(CODE_ENTRY.len()).rposition(|name| name == CODE_ENTRY.as_bytes()).unwrap() - 46;
+        assert_eq!(&archive[pos..pos + 4], b"PK\x01\x02");
+        archive[pos + 24..pos + 28].copy_from_slice(&(MAX_CODE_BYTES as u32 + 1).to_le_bytes());
+        assert!(crate::read_design(&archive).is_err());
+        let mut header: Value = serde_json::from_slice(&entries["container.json"]).unwrap();
+        entries.remove(CODE_ENTRY);
+        assert!(crate::read_design(&package(&entries)).is_err());
+        entries.insert(CODE_ENTRY.into(), b"// changed".to_vec());
+        assert!(crate::read_design(&package(&entries)).is_err());
+        entries.insert(CODE_ENTRY.into(), vec![0xff]);
+        header["generator"]["source_sha256"] = json!(digest(&[0xff]));
+        entries.insert("container.json".into(), serde_json::to_vec(&header).unwrap());
+        assert!(crate::read_design(&package(&entries)).is_err());
+        entries.insert(CODE_ENTRY.into(), b"// checked".to_vec());
+        header["generator"]["source_sha256"] = json!(digest(b"// checked"));
+        header["generator"]["source_part"] = json!("../other.tsx");
+        entries.insert("container.json".into(), serde_json::to_vec(&header).unwrap());
+        assert!(crate::read_design(&package(&entries)).is_err());
+        header["generator"] = doc.container_generator.unwrap();
+        entries.insert("container.json".into(), serde_json::to_vec(&header).unwrap());
+        assert!(crate::read_design(&package(&entries)).is_err());
+        entries.insert("container.json".into(), serde_json::to_vec(&json!({"format": VERSION})).unwrap());
+        assert!(crate::read_design(&package(&entries)).is_err());
     }
 
     #[test]

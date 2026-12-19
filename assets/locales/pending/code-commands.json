@@ -1,0 +1,42 @@
+{
+  "en": {
+    "cmd.code.apply": "Apply Code",
+    "cmd.code.enable": "Enable Code",
+    "cmd.code.source": "Read Code"
+  },
+  "ar": {
+    "cmd.code.apply": "تطبيق الشفرة",
+    "cmd.code.enable": "تفعيل الشفرة",
+    "cmd.code.source": "قراءة الشفرة"
+  },
+  "de": {
+    "cmd.code.apply": "Code anwenden",
+    "cmd.code.enable": "Code aktivieren",
+    "cmd.code.source": "Code lesen"
+  },
+  "he": {
+    "cmd.code.apply": "החלת קוד",
+    "cmd.code.enable": "הפעלת קוד",
+    "cmd.code.source": "קריאת קוד"
+  },
+  "ja": {
+    "cmd.code.apply": "コードを適用",
+    "cmd.code.enable": "コードを有効にする",
+    "cmd.code.source": "コードを読み取る"
+  },
+  "ko": {
+    "cmd.code.apply": "코드 적용",
+    "cmd.code.enable": "코드 활성화",
+    "cmd.code.source": "코드 읽기"
+  },
+  "vi": {
+    "cmd.code.apply": "Áp dụng mã",
+    "cmd.code.enable": "Bật mã",
+    "cmd.code.source": "Đọc mã"
+  },
+  "zh": {
+    "cmd.code.apply": "应用代码",
+    "cmd.code.enable": "启用代码",
+    "cmd.code.source": "读取代码"
+  }
+}

@@ -83,6 +83,9 @@ canvas.frame_sketch               reference images, and sketches traced from the
 canvas.insert                     reference images, and sketches traced from them (sketch only)
 canvas.straighten                 reference images, and sketches traced from them (sketch only); crates/engine/src/cmd/sketch_canvas.rs tests
 canvas.to_sketch                  reference images, and sketches traced from them (sketch only)
+code.apply                        rebuilds the native feature sequence using the ordinary evaluators, tested in crates/engine/src/solid_code/history.rs
+code.enable                       attaches source to a design, tested in crates/engine/src/solid_code/history.rs
+code.source                       reads the current source and revision, tested in crates/engine/src/solid_code/history.rs
 component.activate.parent         the active component: tested in crates/engine/src/cmd/occurrence_tests.rs
 component.break_link              component links
 component.copies                  a listing of identical copies

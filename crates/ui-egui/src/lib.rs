@@ -495,6 +495,8 @@ pub mod smart_extrude;
 #[cfg(test)]
 mod smart_extrude_ui_tests;
 pub mod snap_wake;
+#[cfg(not(target_arch = "wasm32"))]
+mod solid_code;
 pub mod space_mouse;
 pub mod space_mouse_calibration;
 pub mod space_mouse_model;
@@ -534,6 +536,22 @@ pub mod toolbar;
 pub mod toolbar_custom;
 pub mod tools;
 mod touch_keyboard;
+#[cfg(not(target_arch = "wasm32"))]
+mod tsx_panel;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod tsx_source;
+#[cfg(not(target_arch = "wasm32"))]
+pub fn build_solid_code(source: std::path::PathBuf, reader: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let job = tsx_panel::build(tsx_source::Revision::open(source)?, Some(reader))?;
+    job.design().map(std::path::Path::to_owned).ok_or_else(|| std::io::Error::other("Missing built design"))
+}
+/// Build a static History document using only the part files authorized by the host.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn build_history_with_assets(source: std::path::PathBuf, assets: &[String]) -> std::io::Result<std::path::PathBuf> {
+    let job = tsx_panel::build_with_assets(tsx_source::Revision::open(source)?, None, assets)?;
+    job.design().map(std::path::Path::to_owned).ok_or_else(|| std::io::Error::other("Missing built design"))
+}
 use solidcraft_ui_intent as ui_intent;
 pub use solidcraft_ui_kit as ui_kit;
 #[cfg(test)]
@@ -976,6 +994,8 @@ pub struct GraphicsRecovery {
 }
 
 pub struct SolveApp {
+    #[cfg(not(target_arch = "wasm32"))]
+    tsx: Option<tsx_panel::Panel>,
     notice_frame: notice_host::NoticeFrame,
     ui_runtime: ui_intent::Runtime<SolveApp>,
     module_presentation: module_host::DesktopState,
@@ -1584,6 +1604,8 @@ impl SolveApp {
         solidcraft_engine::slicer_files::clean_old();
         let tree = browser::TreeState::for_session(session.uid);
         let mut app = SolveApp {
+            #[cfg(not(target_arch = "wasm32"))]
+            tsx: tsx_panel::configured(),
             panel_runtime: None,
             notice_frame: Default::default(),
             ui_runtime: modules::runtime(),
@@ -6109,6 +6131,8 @@ impl SolveApp {
             // Completion owns its keys before either CAD shortcuts or text editors see them.
             panel_runtime::reserve_host_input(self, ctx);
             if !keymap::capturing(self) {
+                #[cfg(not(target_arch = "wasm32"))]
+                solid_code::completion::begin_frame(ctx);
                 expression_complete::begin_frame(ctx);
             }
             agent_chat::toggle_shortcut(self, ctx);
@@ -6639,6 +6663,8 @@ impl SolveApp {
         // Populate expression completions before dialogs/editors draw only when a focused box is
         // actively receiving identifier-editing input (#24011).
         params_dialog::publish_if_typing(self, ui.ctx());
+        #[cfg(not(target_arch = "wasm32"))]
+        tsx_panel::poll(self);
         self.universal_workspace_ui(ui);
         semantic_content::finalize(self, ui.ctx());
         browser::editors(self, ui);

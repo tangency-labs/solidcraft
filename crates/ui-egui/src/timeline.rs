@@ -1282,7 +1282,7 @@ pub(crate) fn pick_feature_into_dialog(app: &mut SolveApp, id: u64, modifiers: e
 }
 
 /// A plain click on a feature: select it alone.
-fn select_one(app: &mut SolveApp, id: u64) {
+pub(crate) fn select_one(app: &mut SolveApp, id: u64) {
     app.tree.picked_joints.clear();
     app.tree.picked_timeline_groups.clear();
     app.tree.timeline_anchor = Some(anchor_key(id));

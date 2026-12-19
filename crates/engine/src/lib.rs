@@ -69,6 +69,8 @@ pub mod slicer_files;
 mod slicer_icon;
 pub mod slicers;
 pub mod snap;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod solid_code;
 pub mod status_details;
 pub mod status_items;
 pub mod step_delta;
@@ -5867,7 +5869,7 @@ impl Session {
         let raised = if outermost
             && live.is_none()
             && spec.undoable
-            && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
+            && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint" | "code.apply" | "code.enable")
             && self.doc.next_id < self.issued_ids
         {
             self.doc_mut().next_id = self.issued_ids;
@@ -5961,6 +5963,79 @@ impl Session {
             Ok(r) => Ok(r),
             Err(EngineError::BadParams { cmd, msg }) if cmd.is_empty() => Err(EngineError::BadParams { cmd: spec.id.to_string(), msg }),
             Err(e) => Err(e),
+        };
+        // A generated body name, assembly placement or item number belongs to the
+        // same source revision as its feature. Settle these before validating the
+        // rewrite so that failures can still take the normal rollback path.
+        // Entering and finishing a sketch temporarily move the marker without
+        // creating a separate undo step. They still update the attached History.
+        #[cfg(not(target_arch = "wasm32"))]
+        let sketch_history =
+            (self.active_sketch.is_some() || before.active_sketch.is_some()) && solid_code::source(&before.doc).is_some_and(solid_code::is_history);
+        #[cfg(target_arch = "wasm32")]
+        let prepared_history = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let prepared_history = outermost
+            && (spec.undoable || frames::inner_undoable() || sketch_history)
+            && self.replacements == replacements
+            && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint" | "file.save" | "file.save_as")
+            && matches!(&r, Ok((_, None)))
+            && !leaves_evaluation
+            && !self.deferred_dirty
+            && (!Arc::ptr_eq(&self.doc, &before.doc) || self.visibility != before.visibility)
+            && solid_code::source(&before.doc).is_some_and(solid_code::is_history);
+        if prepared_history {
+            if Arc::ptr_eq(&self.doc, &before.doc) {
+                self.refresh_display();
+            } else if self.render_only_change(&before) {
+                self.refresh_render(&before.doc);
+            } else {
+                self.refresh_from(&before.doc, false);
+                if before_state.as_ref().is_some_and(|prev| !Arc::ptr_eq(prev, &self.model.state())) {
+                    self.inherit_new_copy_appearances(&previous_copies);
+                }
+                self.pin_body_names();
+                self.pin_dropped_link_names();
+            }
+            let numbered = self.doc.clone();
+            if spec.undoable && cmd::record_item_numbers(self) {
+                self.refresh_render(&numbered);
+            }
+        }
+        // The UI switch controls visibility only. An embedded source revision
+        // belongs to the native document, including in headless sessions.
+        #[cfg(not(target_arch = "wasm32"))]
+        let r = match r {
+            Ok(done)
+                if outermost
+                    && (spec.undoable || frames::inner_undoable() || sketch_history)
+                    && self.replacements == replacements
+                    && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint" | "file.save" | "file.save_as")
+                    && solid_code::source(&before.doc).is_some_and(|text| {
+                        !Arc::ptr_eq(&self.doc, &before.doc) || self.visibility != before.visibility && solid_code::is_history(text)
+                    }) =>
+            {
+                // Leaving a rolled-back sketch should restore its authored
+                // source exactly, with only actual changes to the sketch.
+                let base = before
+                    .sketch_entry
+                    .as_ref()
+                    .filter(|entry| {
+                        sketch_history && before.active_sketch.is_some() && self.active_sketch.is_none() && entry.restore_marker.is_some()
+                    })
+                    .map_or(&before.doc, |entry| &entry.doc);
+                match solid_code::reflect(base, &self.doc, spec.id, &self.visibility) {
+                    Ok(metadata) => {
+                        self.doc_mut().container_generator = Some(metadata);
+                        Ok(done)
+                    }
+                    Err(msg) => {
+                        (self.active_component, self.active_occurrence_path) = active_before.clone();
+                        Err(EngineError::BadParams { cmd: spec.id.to_string(), msg })
+                    }
+                }
+            }
+            other => other,
         };
         // What a link keeps for its linked design's own is that design's to change. A command
         // that put something of this design into it is refused, whichever command it was: the
@@ -6066,7 +6141,7 @@ impl Session {
                         self.trim_step_evaluations();
                     }
                     let is_save = matches!(spec.id, "file.save" | "file.save_as");
-                    let pin = outermost && live_edit.is_none() && !render_only && !self.deferred_dirty && !is_save;
+                    let pin = !prepared_history && outermost && live_edit.is_none() && !render_only && !self.deferred_dirty && !is_save;
                     // A live frame opens a drag or keeps it open; any other change to the design ends it.
                     self.live_drag = live_edit.is_some() || (self.live_drag && !changed);
                     match live_edit {
@@ -6075,6 +6150,7 @@ impl Session {
                             self.refresh_live(edit);
                             self.live_links = Some((sketch, self.doc.clone(), self.revision));
                         }
+                        None if prepared_history => {}
                         None if render_only => self.refresh_render(&previous_doc),
                         None if display_only => self.refresh_display(),
                         // A save evaluates nothing once its file is written: what it changed (the
@@ -6098,7 +6174,7 @@ impl Session {
                     }
                     // A row the change added takes its item number in the same undo step; numbers
                     // draw nothing, so the model and the placed world stay.
-                    if spec.undoable && outermost && live.is_none() {
+                    if !prepared_history && spec.undoable && outermost && live.is_none() {
                         let numbered = self.doc.clone();
                         if cmd::record_item_numbers(self) {
                             self.refresh_render(&numbered);
@@ -6946,7 +7022,7 @@ impl Session {
         let base = if self.same_document_context(source) {
             None
         } else if self.same_editor_context_with_gained_parameters(source) {
-            Some(self.editor_base(&original))
+            Some(self.editor_base(&original)?)
         } else {
             return Err(EngineError::Other("the design changed while the feature editor was open".into()));
         };
@@ -6989,6 +7065,11 @@ impl Session {
                 }
             }
         }
+        // A code-backed rollback also changes the marker in the attached
+        // source. Derive that exact edit from the pinned original. Never accept
+        // metadata copied from the current design as proof that it matches.
+        #[cfg(not(target_arch = "wasm32"))]
+        solid_code::editor_revision(&original.doc, &mut expected, &source.visibility)?;
         if expected != *source.doc {
             return Err(EngineError::Other("the original editor model does not match its source design".into()));
         }
@@ -7115,7 +7196,7 @@ impl Session {
             // live document is the editor's rollback plus the parameters the design gained
             // since, so it is no use for telling the two apart (#9223).
             let rollback = prepared.editor_rollback.as_ref().unwrap_or(&prepared.source.doc);
-            self.restore_editor_history(rollback, original);
+            self.restore_editor_history(rollback, original)?;
         }
         // Visibility may have changed while the worker ran. Undoing its first command must
         // restore that current view, including sketches, folders and joint glyphs.
@@ -7235,9 +7316,7 @@ impl Session {
         if gained.len() <= pinned.len() || !gained.starts_with(pinned) {
             return false;
         }
-        let mut design = (*self.doc).clone();
-        design.params = pinned.clone();
-        design == *source.doc
+        restored_editor_document(&source.doc, &self.doc, &self.visibility).is_ok_and(|expected| expected == self.doc)
     }
 
     /// The design the editor's edit is computed on when the design gained a parameter while
@@ -7245,12 +7324,10 @@ impl Session {
     /// parameters it gained since. The parameters are not part of the edit, and no feature that
     /// was already built reads them, so the editor's model and its capture state describe the
     /// design this is.
-    fn editor_base(&self, original: &Session) -> Session {
+    fn editor_base(&self, original: &Session) -> Result<Session> {
         let mut base = original.scratch();
-        let mut design = (*original.doc).clone();
-        design.params = self.doc.params.clone();
-        base.doc = Arc::new(design);
-        base
+        base.doc = restored_editor_document(&original.doc, &self.doc, &self.visibility)?;
+        Ok(base)
     }
 
     /// Cancel an unchanged feature editor by restoring its original evaluated model, even
@@ -7268,13 +7345,11 @@ impl Session {
             }
             // The parameters the design gained are not part of the edit being cancelled: they
             // stay with the design it is put back to (#9223).
-            let mut design = (*original.doc).clone();
-            design.params = self.doc.params.clone();
-            original.doc = Arc::new(design);
+            original.doc = restored_editor_document(&original.doc, &self.doc, &self.visibility)?;
         }
         let params = original.doc.marker.map(|position| serde_json::json!({"position":position})).unwrap_or_else(|| serde_json::json!({}));
         crash::accepted_command(self, &self.doc, &original.doc, "timeline.roll_to", &params, !Arc::ptr_eq(&self.doc, &original.doc));
-        self.restore_editor_history(&source.doc, &original.doc);
+        self.restore_editor_history(&source.doc, &original.doc)?;
         let undo = std::mem::take(&mut self.undo);
         let redo = std::mem::take(&mut self.redo);
         let selection = std::mem::take(&mut self.selection);
@@ -7298,17 +7373,20 @@ impl Session {
 
     /// Hide/show steps taken in an editor belong to the complete design, not its temporary
     /// rollback. Keep each step's visibility and ordering, on both sides of the history.
-    fn restore_editor_history(&mut self, source: &Arc<Document>, original: &Arc<Document>) {
+    fn restore_editor_history(&mut self, source: &Arc<Document>, original: &Arc<Document>) -> Result<()> {
         // The editor's rolled-back design, without the parameters the design gained since
         // (#9223): a step taken while the editor was open holds it.
         let pinned = source.params.len().min(original.params.len());
         let rolled = if source.params.len() > pinned {
             let mut design = (**source).clone();
             design.params.truncate(pinned);
+            #[cfg(not(target_arch = "wasm32"))]
+            solid_code::editor_revision(source, &mut design, &self.visibility)?;
             Arc::new(design)
         } else {
             source.clone()
         };
+        let mut replacements = Vec::new();
         for snapshot in self.undo.iter_mut().chain(&mut self.redo) {
             // The editor's own document, by pointer: a step the editor session recorded holds
             // it. A step the user made before the editor opened holds another document with the
@@ -7319,11 +7397,17 @@ impl Session {
                 // yet. The step's own parameters are what counts: a redo step is a snapshot
                 // taken before an undo, so it holds the parameters the design had then, which
                 // the undo can take away again (#9223).
-                || (holds_gained_parameter(&snapshot.doc, pinned) && is_editor_rollback(&snapshot.doc, &rolled));
+                || (holds_gained_parameter(&snapshot.doc, pinned) && is_editor_rollback(&snapshot.doc, &rolled, &snapshot.visibility));
             if editor_rollback {
-                snapshot.doc = restored_editor_document(original, &snapshot.doc);
+                let restored = restored_editor_document(original, &snapshot.doc, &snapshot.visibility)?;
+                replacements.push((snapshot, restored));
             }
         }
+        // An unsafe source rewrite must leave both stacks untouched.
+        for (snapshot, restored) in replacements {
+            snapshot.doc = restored;
+        }
+        Ok(())
     }
 
     /// Refresh UI caches when adopting a session or switching tabs, without discarding its
@@ -8363,7 +8447,7 @@ fn design_revision_generation(token: &str) -> Option<(&str, u64)> {
 /// Whether the design is the editor's rolled-back one: the design as it was when the editor was
 /// opened, with the parameters the design gained since (#9223). Such a step belongs to the
 /// complete design, not to the editor's temporary rollback.
-fn is_editor_rollback(document: &Arc<Document>, rolled: &Arc<Document>) -> bool {
+fn is_editor_rollback(document: &Arc<Document>, rolled: &Arc<Document>, visibility: &Visibility) -> bool {
     if Arc::ptr_eq(document, rolled) {
         return true;
     }
@@ -8373,9 +8457,7 @@ fn is_editor_rollback(document: &Arc<Document>, rolled: &Arc<Document>) -> bool 
     if document.params.len() == rolled.params.len() {
         return **document == **rolled;
     }
-    let mut design = (**document).clone();
-    design.params.truncate(rolled.params.len());
-    design == **rolled
+    restored_editor_document(rolled, document, visibility).is_ok_and(|expected| expected == *document)
 }
 
 /// Whether the step holds a parameter the design did not have when the editor was opened: the
@@ -8391,13 +8473,15 @@ fn holds_gained_parameter(document: &Arc<Document>, pinned: usize) -> bool {
 /// editor was opened, with the parameters the step's own document had. The parameters the
 /// design gained are not part of the editor's edit, so a step taken after they were added keeps
 /// them (#9223).
-fn restored_editor_document(original: &Arc<Document>, step: &Arc<Document>) -> Arc<Document> {
+fn restored_editor_document(original: &Arc<Document>, step: &Arc<Document>, _visibility: &Visibility) -> Result<Arc<Document>> {
     if step.params == original.params {
-        return original.clone();
+        return Ok(original.clone());
     }
     let mut design = (**original).clone();
     design.params = step.params.clone();
-    Arc::new(design)
+    #[cfg(not(target_arch = "wasm32"))]
+    solid_code::editor_revision(original, &mut design, _visibility)?;
+    Ok(Arc::new(design))
 }
 
 /// Whether a joint solve moved a part: the same occurrences, each placed further than the
