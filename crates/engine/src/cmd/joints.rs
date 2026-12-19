@@ -1805,6 +1805,14 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis:
                     return Ok(settled);
                 }
             }
+            // A hole that opens into a cross bore has a circle at one end only: that end, by name,
+            // so the origin follows the hole and not a point (#34468).
+            if let Some(face) = joints::face_name_at(&s.doc, &st, component, local(world), true)
+                && let Some(Snap::CircleCenter { pick, face, end, .. }) = joints::single_rim_end(&s.doc, &st, component, local(world), &face)
+                && let Ok(settled) = settle(s, JointOrigin::new(occurrence, Snap::CircleCenter { pick, face, end, x: x.clone() }), v, cmd)
+            {
+                return Ok(settled);
+            }
             if secondary_axis {
                 return Err(e);
             }
