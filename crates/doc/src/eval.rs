@@ -3785,6 +3785,9 @@ fn pinned_ancestor_bytes(state: &ModelState) -> usize {
     bytes
 }
 
+/// In a pass resumed after a tail, a whole state is cached once per this many features (#27041).
+const RESUMED_CHECKPOINT: usize = 32;
+
 impl CacheEntry {
     /// Stores the entry in `cache`, and its whole result in `kept`.
     fn put(self, cache: &std::sync::Mutex<EvalCache>, kept: &KeptSlot) {
@@ -12880,8 +12883,13 @@ impl Model {
                         reads.zip(change).map(|((k, _), change)| (relative.unwrap_or(*k), CachedEval { unchecked: None, ..whole.with(change) }));
                     // Replay costs no whole-model store. An ahead run still keeps its result and
                     // charges the bodies it adds against that run's separate memory budget.
-                    let entry =
-                        CacheEntry { key: key.whole, feature: f.id, bytes: state.added_bytes(&before), cache_whole: !replayed, whole, change };
+                    // A pass resumed after a tail (#27041) keeps a whole state only every
+                    // `RESUMED_CHECKPOINT` features: the tail holds the last one, and a later
+                    // walk from an earlier state builds at most that many features again, instead
+                    // of every command copying and measuring every body for the cache.
+                    let cache_whole = !replayed && (resumed_at == 0 || i % RESUMED_CHECKPOINT == RESUMED_CHECKPOINT - 1);
+                    let bytes = if cache_whole || self.kept.0.is_some() { state.added_bytes(&before) } else { 0 };
+                    let entry = CacheEntry { key: key.whole, feature: f.id, bytes, cache_whole, whole, change };
                     // Held while a check before it, or its own, runs.
                     checks.store(i, entry, &self.cache, &self.kept);
                 }

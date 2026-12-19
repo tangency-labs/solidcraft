@@ -19598,6 +19598,36 @@ fn a_feature_added_after_an_unchanged_design_walks_that_feature_alone() {
     assert_as_fresh(&model, &doc, "construction plane added");
 }
 
+/// #27041: features added one by one after an unchanged design keep a whole model in the cache
+/// only once per `RESUMED_CHECKPOINT` features, not one per command: 40 boxes added after 6 store
+/// one whole model (the one at feature 32), where the old evaluation stored 40, each a copy of
+/// every body. Going back to an earlier design (as an undo does) still gives the result of a
+/// fresh evaluation, built again from the nearest kept model.
+#[test]
+fn features_added_one_by_one_keep_a_whole_model_once_per_checkpoint() {
+    let mut doc = boxes("checkpoint", 6, 5.0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert_eq!(model.cache.lock().unwrap().len(), 6, "the first evaluation keeps each feature's model");
+    let mut earlier = Vec::new();
+    for k in 6..46 {
+        let x = 20.0 * k as f64;
+        let b = serde_json::json!({"type": "box", "corner": [x, 0.0, 0.0], "length": "10", "width": "10", "height": "5", "operation": "new_body"});
+        doc.add_feature(serde_json::from_value(b).unwrap(), None).unwrap();
+        model.evaluate(&doc);
+        assert_eq!(model.last_walked, 1, "box {k}: only the new feature is walked");
+        if k == 20 || k == 35 {
+            earlier.push(doc.clone());
+        }
+    }
+    assert_eq!(model.cache.lock().unwrap().len(), 7, "40 added boxes keep one whole model, at the checkpoint");
+    assert_as_fresh(&model, &doc, "46 boxes");
+    for back in &earlier {
+        model.evaluate(back);
+        assert_as_fresh(&model, back, &format!("back to {} features", back.features.len()));
+    }
+}
+
 /// #27041: what can change an earlier result is never skipped by resuming after it. A Through
 /// All cut whose distance names `later` before it exists keeps the positive side; once `later`
 /// is defined as -5 mm the cut takes the negative side, as a fresh evaluation does, so the
