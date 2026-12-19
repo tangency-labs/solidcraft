@@ -29317,6 +29317,208 @@ fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
     );
 }
 
+/// #33398: equal-radius flange-foot fillet across prior hub-to-bar corner blends
+/// (NIST MBE PMI CTC-05 geometry: R = 11 in flange, R = 6 in hub, 5.5 in cross-bar,
+/// all rounds R = 0.25 in = 6.35 mm).
+///
+/// Step 1 rounds the four vertical concave hub-to-bar edges at R = 6.35 mm.
+/// Step 2 rounds the six flange-foot edges at z = 25.4 mm (two hub-foot arcs and four
+/// bar-wall foot lines) at the same radius R = 6.35 mm, crossing the four prior R = 6.35 mm
+/// vertical corner blends.
+#[test]
+fn issue_33398_equal_radius_flange_foot_fillet_across_prior_hub_bar_blends() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+
+    rig_fixes();
+    let r = 6.35;
+    let flange_r = 279.4;
+    let flange_h = 25.4;
+    let hub_r = 152.4;
+    let bar_half_x = 269.24;
+    let bar_half_y = 69.85;
+    let rise_h = 60.0;
+
+    let flange = make_cylinder([0.0, 0.0, 0.0], flange_r, flange_h).unwrap();
+    let hub = make_cylinder([0.0, 0.0, flange_h], hub_r, rise_h).unwrap();
+    let bar = make_box(
+        [-bar_half_x, -bar_half_y, flange_h],
+        [2.0 * bar_half_x, 2.0 * bar_half_y, rise_h],
+    )
+    .unwrap();
+    let body = boolean(flange, hub, BooleanOp::Union).unwrap().unwrap();
+    let body = boolean(body, bar, BooleanOp::Union).unwrap().unwrap();
+
+    // Step 1: fillet the 4 vertical concave hub-to-bar edges at R = 6.35 mm.
+    let jx = (hub_r * hub_r - bar_half_y * bar_half_y).sqrt();
+    let hub_bar_edges = [
+        edge_at(&body, [jx, bar_half_y, flange_h + 0.5 * rise_h]),
+        edge_at(&body, [-jx, bar_half_y, flange_h + 0.5 * rise_h]),
+        edge_at(&body, [jx, -bar_half_y, flange_h + 0.5 * rise_h]),
+        edge_at(&body, [-jx, -bar_half_y, flange_h + 0.5 * rise_h]),
+    ];
+    let opts = BlendOptions {
+        turn: Turn::Auto,
+        ..BlendOptions::default()
+    };
+    blend_with(
+        &body,
+        Blend::Round,
+        &hub_bar_edges,
+        &[r],
+        &[],
+        Corners::Filled,
+        opts,
+    )
+    .expect("step 1 hub-to-bar fillet should succeed");
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    let vol_before = volume(&body);
+
+    // Step 2a: fillet the 6 flange-foot edges at z = 25.4 mm at the same R = 6.35 mm.
+    let foot_edges_6 = |b: &Body| {
+        [
+            edge_at(b, [0.0, hub_r, flange_h]),
+            edge_at(b, [0.0, -hub_r, flange_h]),
+            edge_at(b, [200.0, bar_half_y, flange_h]),
+            edge_at(b, [-200.0, bar_half_y, flange_h]),
+            edge_at(b, [200.0, -bar_half_y, flange_h]),
+            edge_at(b, [-200.0, -bar_half_y, flange_h]),
+        ]
+    };
+    let foot_edges_10 = |b: &Body| {
+        // The 6 main foot edges plus the 4 tangent bottom arcs of the prior R = 6.35 mm
+        // vertical hub-to-bar blends (centred at (+-cx, +-cy) with cx = sqrt((hub_r+r)^2 - cy^2)).
+        let cy = bar_half_y + r;
+        let cx = ((hub_r + r) * (hub_r + r) - cy * cy).sqrt();
+        // Midpoint of each corner arc: bisect the directions from (cx, cy) toward the hub
+        // (-sin(alpha), -cos(alpha)) and toward the bar wall (0, -1).
+        let half_angle = 0.5 * (cy / (hub_r + r)).acos();
+        let mx = cx - r * half_angle.sin();
+        let my = cy - r * half_angle.cos();
+        [
+            edge_at(b, [0.0, hub_r, flange_h]),
+            edge_at(b, [0.0, -hub_r, flange_h]),
+            edge_at(b, [200.0, bar_half_y, flange_h]),
+            edge_at(b, [-200.0, bar_half_y, flange_h]),
+            edge_at(b, [200.0, -bar_half_y, flange_h]),
+            edge_at(b, [-200.0, -bar_half_y, flange_h]),
+            edge_at(b, [mx, my, flange_h]),
+            edge_at(b, [-mx, my, flange_h]),
+            edge_at(b, [mx, -my, flange_h]),
+            edge_at(b, [-mx, -my, flange_h]),
+        ]
+    };
+
+    let b6 = body.copy().unwrap();
+    let edges6 = foot_edges_6(&b6);
+    blend_with(&b6, Blend::Round, &edges6, &[r], &[], Corners::Filled, opts)
+        .expect("step 2 equal-radius 6-edge flange-foot fillet should succeed");
+    let check6 = b6.check(CheckLevel::All).unwrap();
+    assert!(check6.is_valid(), "6-edge invalid solid: {}", check6.text);
+    assert_eq!(b6.solid_count().unwrap(), 1);
+    let added6 = volume(&b6) - vol_before;
+    // Upper bound: total foot loop length (~1430 mm) * quarter-circle corner area (1 - pi/4) r^2.
+    let upper = 1430.0 * (1.0 - PI / 4.0) * r * r;
+    assert!(
+        added6 > 1000.0 && added6 < upper,
+        "unexpected flange-foot fillet volume increase: {added6:.3} mm^3 (upper bound {upper:.3})"
+    );
+    // Probe just outside the R = 279.4 mm outer flange rim where the four bar-wall rounds
+    // overflow (bar-end radial clearance along y is sqrt(279.4^2 - 269.24^2) - 69.85 = 4.81 mm < r):
+    // every probe must stay Outside, proving the overflow is clipped flush to the flange wall.
+    for sx in [-1.0_f64, 1.0] {
+        for sy in [-1.0_f64, 1.0] {
+            let x = sx * (bar_half_x - 0.1);
+            let y = sy * ((flange_r + 0.05).powi(2) - x * x).sqrt();
+            let p = [x, y, flange_h + 0.5 * r];
+            assert_eq!(
+                b6.classify_point(p).unwrap(),
+                solidcore_ops::PointClass::Outside,
+                "overflow fillet protrudes past outer flange cylinder at {p:?}"
+            );
+        }
+    }
+
+    // Step 2b: the explicit 10-edge tangent-chained pick at R = 6.35 mm must build the same solid.
+    let b10 = body.copy().unwrap();
+    let edges10 = foot_edges_10(&b10);
+    blend_with(
+        &b10,
+        Blend::Round,
+        &edges10,
+        &[r],
+        &[],
+        Corners::Filled,
+        opts,
+    )
+    .expect("step 2 equal-radius 10-edge flange-foot fillet should succeed");
+    let check10 = b10.check(CheckLevel::All).unwrap();
+    assert!(
+        check10.is_valid(),
+        "10-edge invalid solid: {}",
+        check10.text
+    );
+    assert_eq!(b10.solid_count().unwrap(), 1);
+    let added10 = volume(&b10) - vol_before;
+    assert!(
+        (added6 - added10).abs() < 1e-2,
+        "6-edge ({added6:.4}) and 10-edge ({added10:.4}) equal-radius foot fillets should match"
+    );
+
+    // Step 2c: intermediate concave-rim-overflow radius (4.81 mm < 5.0 mm < 6.35 mm) builds cleanly.
+    let b5 = body.copy().unwrap();
+    let edges5 = foot_edges_6(&b5);
+    blend_with(
+        &b5,
+        Blend::Round,
+        &edges5,
+        &[5.0],
+        &[],
+        Corners::Filled,
+        opts,
+    )
+    .expect("step 2 r = 5.0 mm concave-rim-overflow fillet should succeed");
+    let check5 = b5.check(CheckLevel::All).unwrap();
+    assert!(check5.is_valid(), "r=5 invalid solid: {}", check5.text);
+    assert_eq!(b5.solid_count().unwrap(), 1);
+
+    // Step 2d: small-radius control (r = 2.0 mm, below both rim overflow and corner-arc swallowing):
+    // the 6-edge pick succeeds directly without swallowing the 4 unpicked corner arcs, so it adds
+    // strictly less material than the 10-edge pick at r = 2.0 mm.
+    let b2_6 = body.copy().unwrap();
+    let edges2_6 = foot_edges_6(&b2_6);
+    blend_with(
+        &b2_6,
+        Blend::Round,
+        &edges2_6,
+        &[2.0],
+        &[],
+        Corners::Filled,
+        opts,
+    )
+    .expect("step 2 r = 2.0 mm 6-edge control should succeed");
+    assert!(b2_6.check(CheckLevel::All).unwrap().is_valid());
+    let b2_10 = body.copy().unwrap();
+    let edges2_10 = foot_edges_10(&b2_10);
+    blend_with(
+        &b2_10,
+        Blend::Round,
+        &edges2_10,
+        &[2.0],
+        &[],
+        Corners::Filled,
+        opts,
+    )
+    .expect("step 2 r = 2.0 mm 10-edge control should succeed");
+    assert!(b2_10.check(CheckLevel::All).unwrap().is_valid());
+    let added2_6 = volume(&b2_6) - vol_before;
+    let added2_10 = volume(&b2_10) - vol_before;
+    assert!(
+        added2_6 > 0.0 && added2_6 < added2_10 - 1.0,
+        "r=2.0 6-edge ({added2_6:.3}) should leave the 4 unpicked corner arcs untouched vs 10-edge ({added2_10:.3})"
+    );
+    all_fixes();
+}
+
 /// A block 10 wide and 30 tall, 10 deep, grooved by the half round of radius 5 about the middle
 /// of its top, which takes the whole top: the groove meets each side wall tangentially, two
 /// knife edges. Chamfered 3 on both faces, each distance is the straight line from the edge to
@@ -30328,9 +30530,11 @@ fn assert_same_slot_trims(r: f64, first: Body, second: Body) {
 }
 
 /// Pairs each expected edge with a distinct actual one through the same
-/// points at every station, either way round. An edge without a sample
-/// at every station (`edge_samples` leaves an unmeasured edge empty, and
-/// an empty list zips with anything) fails, never matches.
+/// points at every station, either way round, whatever order either list
+/// is in: a matching grown by augmenting paths ([`augment_slot_trims`]),
+/// where a first fit taken can be the one a later edge needs. An edge
+/// without a sample at every station (`edge_samples` leaves an unmeasured
+/// edge empty, and an empty list zips with anything) fails, never matches.
 fn match_slot_trims(expected: &[Vec<[f64; 3]>], actual: &[Vec<[f64; 3]>]) -> Result<(), String> {
     let stations = SLOT_TRIM_STATIONS.len();
     if let Some(curve) = expected.iter().chain(actual).find(|c| c.len() != stations) {
@@ -30339,19 +30543,44 @@ fn match_slot_trims(expected: &[Vec<[f64; 3]>], actual: &[Vec<[f64; 3]>]) -> Res
     if actual.len() != expected.len() {
         return Err(format!("{} edges, not {}", actual.len(), expected.len()));
     }
-    let mut actual = actual.to_vec();
-    for curve in expected {
-        let matches = |a: &[f64; 3], b: &[f64; 3]| Vec3::from(*a).distance(Vec3::from(*b)) < 1e-8;
-        let index = actual
-            .iter()
-            .position(|other| {
-                curve.iter().zip(other).all(|(a, b)| matches(a, b))
-                    || curve.iter().rev().zip(other).all(|(a, b)| matches(a, b))
-            })
-            .ok_or_else(|| format!("missing edge through {curve:?}"))?;
-        actual.swap_remove(index);
+    let matches = |a: &[f64; 3], b: &[f64; 3]| Vec3::from(*a).distance(Vec3::from(*b)) < 1e-8;
+    let same = |curve: &[[f64; 3]], other: &[[f64; 3]]| {
+        curve.iter().zip(other).all(|(a, b)| matches(a, b))
+            || curve.iter().rev().zip(other).all(|(a, b)| matches(a, b))
+    };
+    let fits: Vec<Vec<bool>> = expected
+        .iter()
+        .map(|curve| actual.iter().map(|other| same(curve, other)).collect())
+        .collect();
+    let mut partner: Vec<Option<usize>> = vec![None; actual.len()];
+    for (i, curve) in expected.iter().enumerate() {
+        if !augment_slot_trims(i, &fits, &mut vec![false; actual.len()], &mut partner) {
+            return Err(format!("missing edge through {curve:?}"));
+        }
     }
     Ok(())
+}
+
+/// Kuhn's augmenting path from expected edge `i`: an actual edge it fits
+/// that is free, or whose partner moves on to another. `partner[j]` is the
+/// expected edge holding actual edge `j`; `seen` the ones this search tried.
+fn augment_slot_trims(
+    i: usize,
+    fits: &[Vec<bool>],
+    seen: &mut [bool],
+    partner: &mut [Option<usize>],
+) -> bool {
+    for (j, &fit) in fits[i].iter().enumerate() {
+        if fit && !seen[j] {
+            seen[j] = true;
+            let held = partner[j];
+            if held.is_none_or(|k| augment_slot_trims(k, fits, seen, partner)) {
+                partner[j] = Some(i);
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// #47: an unmeasured edge (an empty sample list) matched any trim, since
@@ -30364,14 +30593,73 @@ fn the_slot_trim_matcher_needs_every_station() {
     let reversed: Vec<_> = b.iter().rev().copied().collect();
     let complete = match_slot_trims(&[a.clone(), b.clone()], &[reversed, a.clone()]);
     assert_eq!(complete, Ok(()));
-    assert!(match_slot_trims(&[a.clone()], &[b.clone()]).is_err());
+    assert!(match_slot_trims(std::slice::from_ref(&a), std::slice::from_ref(&b)).is_err());
     let unmeasured = match_slot_trims(&[a.clone(), vec![]], &[vec![], b.clone()]);
     assert!(unmeasured.is_err());
     for n in [0, 1, 4, 6] {
         let short: Vec<_> = a.iter().copied().cycle().take(n).collect();
-        let alone = match_slot_trims(&[short.clone()], &[short.clone()]);
-        let against = match_slot_trims(&[a.clone()], &[short]);
+        let alone = match_slot_trims(std::slice::from_ref(&short), std::slice::from_ref(&short));
+        let against = match_slot_trims(std::slice::from_ref(&a), &[short]);
         assert!(alone.is_err() && against.is_err(), "{n}");
+    }
+}
+
+/// A first fit taken could be the partner a later edge needs, so the match
+/// failed or passed with the lists' order. Lines at y = 0 and 1.5e-8
+/// against 0.75e-8 and -0.75e-8 (points under 1e-8 apart are the same):
+/// y = 0 fits both, 1.5e-8 only 0.75e-8. Each order of each list pairs
+/// them, with an actual edge sampled backwards too. Control: 2.5e-8 fits
+/// neither.
+#[test]
+fn the_slot_trim_matcher_pairs_an_ambiguous_set_in_either_order() {
+    let line = |y: f64| -> Vec<[f64; 3]> { SLOT_TRIM_STATIONS.map(|t| [t, y, 0.]).to_vec() };
+    let lines = |ys: &[f64]| -> Vec<_> { ys.iter().copied().map(line).collect() };
+    let orders = |[a, b]: [f64; 2]| [[a, b], [b, a]];
+    for e in orders([0., 1.5e-8]) {
+        for a in orders([0.75e-8, -0.75e-8]) {
+            let (want, mut got) = (lines(&e), lines(&a));
+            assert_eq!(match_slot_trims(&want, &got), Ok(()), "{e:?} {a:?}");
+            got[0].reverse();
+            assert_eq!(match_slot_trims(&want, &got), Ok(()), "{e:?} {a:?}");
+        }
+    }
+    let beyond = match_slot_trims(&lines(&[0., 2.5e-8]), &lines(&[0.75e-8, -0.75e-8]));
+    let why = beyond.unwrap_err();
+    assert!(why.starts_with("missing edge"), "{why}");
+}
+
+/// Every expected edge needs a partner of its own, not just a fit: lines at
+/// y = 0 and 0.5e-8 both fit only 0.25e-8 of 0.25e-8 and 1 (Hall's
+/// condition fails), refused in each order of each list though the counts
+/// agree and every sample is there. Control: each fits 0.25e-8 alone.
+/// Lists of unequal length are refused by their count though every
+/// expected edge has a distinct fit, and an edge with four samples or six
+/// by the station guard, before any pairing.
+#[test]
+fn the_slot_trim_matcher_needs_a_partner_for_every_edge() {
+    let line = |y: f64| -> Vec<[f64; 3]> { SLOT_TRIM_STATIONS.map(|t| [t, y, 0.]).to_vec() };
+    let lines = |ys: &[f64]| -> Vec<_> { ys.iter().copied().map(line).collect() };
+    let alone = lines(&[0.25e-8]);
+    for e in [[0., 0.5e-8], [0.5e-8, 0.]] {
+        for a in [[0.25e-8, 1.], [1., 0.25e-8]] {
+            let why = match_slot_trims(&lines(&e), &lines(&a)).unwrap_err();
+            assert!(why.starts_with("missing edge"), "{e:?} {a:?}: {why}");
+        }
+        for y in e {
+            assert_eq!(match_slot_trims(&lines(&[y]), &alone), Ok(()), "{y}");
+        }
+    }
+    let two = lines(&[0., 1.5e-8]);
+    let three = lines(&[0.75e-8, -0.75e-8, 0.75e-8]);
+    let more = match_slot_trims(&two, &three);
+    assert_eq!(more, Err("3 edges, not 2".to_string()));
+    let fewer = match_slot_trims(&three, &two);
+    assert_eq!(fewer, Err("2 edges, not 3".to_string()));
+    for n in [4, 6] {
+        let mut uneven = lines(&[0.75e-8, -0.75e-8]);
+        uneven[0] = uneven[0].iter().copied().cycle().take(n).collect();
+        let why = match_slot_trims(&two, &uneven).unwrap_err();
+        assert!(why.starts_with("incomplete edge samples"), "{n}: {why}");
     }
 }
 
@@ -30759,6 +31047,12 @@ fn a_floor_round_keeps_both_contacts_up_to_the_tangent_grid() {
 
 /// A crossing closer than the part resolution has one topological
 /// vertex. Its two predicted contacts must both be within that zone.
+/// The edge-end check is the zone's, not each contact's: here both
+/// contacts lie under 1e-5 from the grid point (5.1e-6 at most), where
+/// the blend hands both rails over at the one vertex (`ends_in_grid_zone`),
+/// so one end there meets both. Each contact's own edge end is held at
+/// 1e-6 by [`a_floor_round_keeps_both_contacts_up_to_the_tangent_grid`]
+/// at radii where the two are apart.
 #[test]
 fn a_floor_round_shares_a_tangent_grid_vertex_only_inside_its_zone() {
     all_fixes();
@@ -30930,6 +31224,73 @@ fn a_cavity_walls_foot_rounded_past_a_pocket_touching_it_runs_on_across_the_pock
     }
 }
 
+/// brep-bench `chamfer/bored-ball-rim-chamfered-through-its-bore` (MIT OR Apache-2.0): a ball of
+/// radius 5 bored 2 through along z, its upper rim `(2, sqrt 21)` chamfered 1 on the ball (a
+/// chord of its meridian) and `2 sqrt 21` down the bore, the bore's whole length. The bore is
+/// gone: the chamfer is the cone from the lower rim `(2, -sqrt 21)` to the foot `(ρ₁, z₁)`,
+/// `ρ₁ = 49/25 + 3 sqrt 231 / 50`, `z₁ = 49 sqrt 21 / 50 - 3 sqrt 11 / 25`, and the solid the ball
+/// between `-sqrt 21` and `z₁` with a conical hole: volume `π(25H − (z₁³ + 21 sqrt 21)/3) −
+/// πH(4 + 2ρ₁ + ρ₁²)/3`, area `10πH + π(2 + ρ₁) sqrt((ρ₁ − 2)² + H²)`, `H = z₁ + sqrt 21`, the
+/// case's closed forms. With anything else within the cone's reach (a bead over the hole), the
+/// cone's cut is not taken and the chamfer is left to the executives, which refuse it as on main.
+#[test]
+fn a_bored_ball_s_rim_chamfered_down_its_whole_bore_is_a_cone_to_the_far_rim() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp, RoomReason};
+    all_fixes();
+    let h = 21.0_f64.sqrt();
+    let bored = || {
+        let ball = make_sphere([0.0; 3], 5.0).unwrap();
+        let bore = make_cylinder([0.0, 0.0, -6.0], 2.0, 12.0).unwrap();
+        boolean(ball, bore, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let chamfer = |b: &Body| {
+        let rim = edge_at(b, [0.0, 2.0, h]);
+        // the ball faces up at the rim, the bore sideways: the first face is the ball's
+        let faces = edge_faces_along(b, rim, [0.0, 0.0, 1.0]).unwrap();
+        let ball = if faces[0].1 > faces[1].1 {
+            faces[0].0
+        } else {
+            faces[1].0
+        };
+        chamfer_sides(b, &[rim], &[ball], 1.0, ChamferSecond::Distance(2.0 * h))
+    };
+    let b = bored();
+    chamfer(&b).unwrap_or_else(|e| panic!("through the bore: {e:?}"));
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let rho1 = 49.0 / 25.0 + 3.0 * 231.0_f64.sqrt() / 50.0;
+    let z1 = 49.0 * h / 50.0 - 3.0 * 11.0_f64.sqrt() / 25.0;
+    let big_h = z1 + h;
+    let want = PI * (25.0 * big_h - (z1.powi(3) + 21.0 * h) / 3.0)
+        - PI * big_h * (4.0 + 2.0 * rho1 + rho1 * rho1) / 3.0;
+    assert!(
+        rel(want, 345.340_653_211_312_14) < 1e-12,
+        "the case's value"
+    );
+    assert!(rel(volume(&b), want) < 1e-9, "{} vs {want}", volume(&b));
+    let want_area =
+        10.0 * PI * big_h + PI * (2.0 + rho1) * ((rho1 - 2.0).powi(2) + big_h * big_h).sqrt();
+    let area = b.area(1e-10).unwrap();
+    assert!(rel(area, want_area) < 1e-9, "{area} vs {want_area}");
+    assert_eq!(b.counts().unwrap()[0], 2, "the ball and the cone");
+    // a bead floating in the cone's reach over the hole
+    let b = bored();
+    let bead = make_sphere([0.0, 0.0, 5.5], 0.3).unwrap();
+    let b = boolean(b, bead, BooleanOp::Union).unwrap().unwrap();
+    let before = volume(&b);
+    // the cone's cut is not taken; the chamfer goes on to the executives, which refuse it as
+    // main does (larger than its faces allow), the ball left as it was
+    match chamfer(&b) {
+        Err(Error::TooLarge {
+            why: Some(RoomReason::RunsIntoMaterial),
+            ..
+        }) => panic!("the cone's refusal, not main's"),
+        Err(_) => {}
+        Ok(()) => panic!("the cone holding the bead built"),
+    }
+    assert_eq!(volume(&b), before, "refused, yet changed");
+}
+
 /// T-7073: the block of [`an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere`],
 /// its rim chamfered by `chamfer`, and the setbacks measured from 19 stations along the rim
 /// (clear of its ends) to the contact lines: `(low, high)` on the top, then on the cylinder.
@@ -31061,4 +31422,45 @@ fn an_open_edge_whose_wedge_varies_keeps_both_its_chamfer_setbacks_everywhere() 
             "setback on the {what} {low} to {high}, {want} asked"
         );
     }
+}
+
+/// A cancel while the chamfer through a bore is cut stands: the chamfer returns `Cancelled` and
+/// nothing polls the token after the poll that cancelled it (the executives are not run after
+/// the cone's cut was cancelled). The poll to cancel at is half of those the whole chamfer
+/// makes, all of them the cone's (it builds the case).
+#[test]
+fn a_cancel_during_the_chamfer_through_a_bore_stands() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::cancel::{within, CancelToken};
+    use solidcore_ops::{make_sphere, BooleanOp};
+    all_fixes();
+    let h = 21.0_f64.sqrt();
+    let bored = || {
+        let ball = make_sphere([0.0; 3], 5.0).unwrap();
+        let bore = make_cylinder([0.0, 0.0, -6.0], 2.0, 12.0).unwrap();
+        boolean(ball, bore, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let chamfer = |b: &Body| {
+        let rim = edge_at(b, [0.0, 2.0, h]);
+        let faces = edge_faces_along(b, rim, [0.0, 0.0, 1.0]).unwrap();
+        let ball = if faces[0].1 > faces[1].1 {
+            faces[0].0
+        } else {
+            faces[1].0
+        };
+        chamfer_sides(b, &[rim], &[ball], 1.0, ChamferSecond::Distance(2.0 * h))
+    };
+    let b = bored();
+    let counted = CancelToken::after_polls(u64::MAX);
+    within(&counted, || chamfer(&b)).unwrap();
+    let all = counted.polls().unwrap();
+    assert!(all > 4, "{all} polls");
+    let m = all / 2;
+    let b = bored();
+    let before = volume(&b);
+    let token = CancelToken::after_polls(m);
+    let r = within(&token, || chamfer(&b));
+    assert_eq!(r, Err(Error::Cancelled));
+    assert_eq!(token.polls(), Some(m + 1), "polled after the cancel");
+    assert_eq!(volume(&b), before, "cancelled, yet changed");
 }

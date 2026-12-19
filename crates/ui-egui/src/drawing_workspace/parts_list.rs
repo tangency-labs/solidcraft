@@ -122,7 +122,8 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
         // Placing, or an undo took the list away: nothing to edit, and the fields typed for it are
         // forgotten, so a redo that brings it back shows it as saved.
         app.drawing_workspace.parts_list = None;
-        if drawing_parts_list_tool_panel::placing(app, ctx, title, selected.is_none()) == Some(ui_kit::Action::Cancel) {
+        // Finish, Escape or the close button: each list was made at its click.
+        if drawing_parts_list_tool_panel::placing(app, ctx, title, selected.is_none()).is_some() {
             close_panel(app);
         }
         return;
