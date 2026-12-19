@@ -1377,6 +1377,53 @@ fn a_hole_whose_axis_misses_an_equal_crossing_holes_by_a_hair_cuts() {
     }
 }
 
+/// A hole of radius 1 along y beside a hole of radius 2.5 along z, its axis 3.5 − ε from the
+/// first's, so that its wall dips ε into the first hole across their axes' common
+/// perpendicular (tangency-labs/solidcraft#31988: a hole crossing the start of a round, 2e-6
+/// past its tangent wall). Up to the contact tolerance the walls touch at one point; the loop a
+/// traced curve gave round it, 2√(2 · 2.5 · ε) long, was refused at the round. Each cut is one
+/// valid solid of the block less both holes (what they share is under 1e-9 mm³).
+#[test]
+fn a_hole_whose_wall_dips_a_hair_into_a_crossing_hole_cuts_as_touching() {
+    all_fixes();
+    let (r, s) = (2.5, 1.0);
+    let want = 25.0 * 20.9 * 10.0 - PI * r * r * 10.0 - PI * s * s * 20.9;
+    for eps in [-1e-7, 1e-7, 2e-6, 1e-5] {
+        let block = make_box([0.0, -10.45, 0.0], [25.0, 20.9, 10.0]).unwrap();
+        let along_z = solidcore_ops::make_cylinder([12.5, 0.0, -1.0], r, 12.0).unwrap();
+        let first = boolean(block, along_z, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let rim = [Curve::Arc {
+            center: [12.5 + r + s - eps, -11.45, 5.0],
+            axis: [0.0, 1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: s,
+            start: 0.0,
+            end: TAU,
+        }];
+        let along_y = extrude(
+            &rim,
+            [0.0, 1.0, 0.0],
+            22.9,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let cut = boolean(first, along_y, BooleanOp::Subtract);
+        let cut = cut.unwrap_or_else(|e| panic!("{eps}: {e:?}")).unwrap();
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{eps}: {}", report.text);
+        assert_eq!(cut.solid_count().unwrap(), 1, "{eps}");
+        assert!(
+            near(volume(&cut), want),
+            "{eps}: {}, closed form {want}",
+            volume(&cut)
+        );
+    }
+}
+
 /// The area two circles of radius `r` whose centres are `d` apart have in common.
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn lens_area(r: f64, d: f64) -> f64 {
@@ -14732,6 +14779,164 @@ fn a_loft_cut_to_a_nearly_centred_tangent_tip_keeps_the_pole() {
             "the cut keeps the exact pole at {tip:?}"
         );
     }
+}
+
+/// The difference of `block` and `tool`, checked as one valid solid of volume `want` (within
+/// 1e-6 of it), or what went wrong.
+fn one_valid_cut(block: Body, tool: Body, want: f64) -> Result<(), String> {
+    let cut = match boolean(block, tool, BooleanOp::Subtract) {
+        Ok(Some(cut)) => cut,
+        Ok(None) => return Err("empty".into()),
+        Err(e) => return Err(format!("{e:?}")),
+    };
+    let report = cut.check(CheckLevel::All).unwrap();
+    if !report.is_valid() {
+        return Err(format!("invalid:\n{}", report.text));
+    }
+    let solids = cut.solid_count().unwrap();
+    let got = volume(&cut);
+    if solids != 1 || (got - want).abs() > 1e-6 * want {
+        return Err(format!("{solids} solids, volume {got}, want {want}"));
+    }
+    Ok(())
+}
+
+/// Twice the signed area of the polygon through `p`.
+fn twice_area(p: &[(f64, f64)]) -> f64 {
+    (0..p.len())
+        .map(|i| {
+            let ((ax, ay), (bx, by)) = (p[i], p[(i + 1) % p.len()]);
+            ax * by - bx * ay
+        })
+        .sum()
+}
+
+/// tangency-labs/solidcraft#31988: a 30 x 30 block along z with a through pocket, one of whose
+/// walls a cylinder of radius r = 7.55 about -y runs along, cut 22.5 long from y = 16 as
+/// SolidCraft builds it (its seam at 0.6131 rad). The wall leans off the cylinder's side by a
+/// hair, `lean`, over its length, and turns into a fillet tangent to it at one end.
+///
+/// - The first block (100 long, the cylinder through z = 25): the wall runs from (-r, -2) to
+///   (-r + lean, 2), then a fillet of radius 1 (centre (-r + lean - 1, 2)) turns it into the
+///   pocket's top at y = 3, its other sides x = -11 and y = -2. The cylinder's side touches
+///   the wall at y = -2 and lies `lean` past it at y = 2, where the fillet starts.
+/// - The second (400 long, the cylinder through z = 175): the pocket lies on +x, the wall
+///   from (r - lean, -2.4) to (r, 2.4), then a fillet of radius 0.5 (centre (r + 0.5, 2.4),
+///   135° to 180°) and two lines back to the wall's foot. The cylinder's side lies `lean` past
+///   the wall at its foot.
+///
+/// The plane leans off the axis's direction by `lean / 4.0` rad (`lean / 4.8`), past the
+/// parallel test's 3.6e-8, and cut the wall in an ellipse of major radius r over that angle
+/// (1.5e7 mm at 2e-6): trimmed to the face, a hairpin round the generator whose tip's
+/// radius of curvature is r² over the major, 3.8e-6 mm, that the check refused as a cusp.
+/// Up to the contact tolerance the plane holds the generator, as a parallel plane a hair off
+/// the wall does, and the two touch along it: the cut is one valid solid, the block less the
+/// pocket's prism and the 21.5 of the cylinder inside the block (the sliver past the wall,
+/// under (4/3) √(2r) lean^1.5 · 4 = 4e-8 mm³, is within the volume's 1e-6).
+#[test]
+fn a_cylinder_cut_along_a_pocket_wall_leaning_a_hair_into_it_at_a_fillet_is_valid() {
+    let r = 7.55;
+    let v = Vec2::new;
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    let square = || {
+        Loop2::polygon(&[
+            v(-15.0, -15.0),
+            v(15.0, -15.0),
+            v(15.0, 15.0),
+            v(-15.0, 15.0),
+        ])
+    };
+    let tool = |z: f64| {
+        let circle = [Curve::Arc {
+            center: [0.0, 16.0, z],
+            axis: [0.0, -1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r,
+            start: 0.6131,
+            end: 0.6131 + TAU,
+        }];
+        extrude(
+            &circle,
+            [0.0, -1.0, 0.0],
+            22.5,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let bore = PI * r * r * 21.5;
+    let mut failures = Vec::new();
+    for lean in [0.0, 2e-6] {
+        let (x0, cx) = (-r + lean, -r + lean - 1.0);
+        // clockwise, a hole
+        let pocket = Loop2 {
+            segs: vec![
+                line(v(-r, -2.0), v(-11.0, -2.0)),
+                line(v(-11.0, -2.0), v(-11.0, 3.0)),
+                line(v(-11.0, 3.0), v(cx, 3.0)),
+                Seg2::Arc {
+                    center: v(cx, 2.0),
+                    radius: 1.0,
+                    start: PI / 2.0,
+                    sweep: -PI / 2.0,
+                },
+                line(v(x0, 2.0), v(-r, -2.0)),
+            ],
+        };
+        let region = Region2 {
+            outer: square(),
+            holes: vec![pocket],
+        };
+        let block = extrude_planar_regions(&Plane::XY, &[region], -50.0, 50.0).unwrap();
+        // the pocket: its polygon to the fillet's chord, and the fillet's segment beyond it
+        let area = twice_area(&[
+            (-11.0, -2.0),
+            (-r, -2.0),
+            (x0, 2.0),
+            (cx, 3.0),
+            (-11.0, 3.0),
+        ]) / 2.0
+            + (PI / 4.0 - 0.5);
+        let want = 30.0 * 30.0 * 100.0 - 100.0 * area - bore;
+        if let Err(e) = one_valid_cut(block, tool(25.0), want) {
+            failures.push(format!("fillet end, lean {lean}: {e}"));
+        }
+    }
+    for lean in [0.0, 6e-7] {
+        let (c, rf) = ((r + 0.5, 2.4), 0.5);
+        // the fillet's end at 135°: cos and sin there are -1/√2 and 1/√2
+        let h = rf * std::f64::consts::FRAC_1_SQRT_2;
+        let corner = (c.0 - h, c.1 + h);
+        let (foot, apex) = ((r - lean, -2.4), (8.15, 3.2071));
+        // clockwise, a hole: round the fillet, out to the apex, down to the wall's foot
+        let pocket = Loop2 {
+            segs: vec![
+                Seg2::Arc {
+                    center: v(c.0, c.1),
+                    radius: rf,
+                    start: PI,
+                    sweep: -PI / 4.0,
+                },
+                line(v(corner.0, corner.1), v(apex.0, apex.1)),
+                line(v(apex.0, apex.1), v(foot.0, foot.1)),
+                line(v(foot.0, foot.1), v(r, 2.4)),
+            ],
+        };
+        let region = Region2 {
+            outer: square(),
+            holes: vec![pocket],
+        };
+        let block = extrude_planar_regions(&Plane::XY, &[region], -200.0, 200.0).unwrap();
+        // the polygon to the fillet's chord, and the fillet's segment beyond it
+        let segment = rf * rf * (PI / 4.0 - std::f64::consts::FRAC_1_SQRT_2) / 2.0;
+        let area = twice_area(&[(r, 2.4), foot, apex, corner]) / 2.0 + segment;
+        let want = 30.0 * 30.0 * 400.0 - 400.0 * area - bore;
+        if let Err(e) = one_valid_cut(block, tool(175.0), want) {
+            failures.push(format!("far end, lean {lean}: {e}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// #32155: two linked tori (A about Z at origin with R=30*s, r=15*s; B revolved from the
