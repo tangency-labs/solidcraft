@@ -2954,7 +2954,8 @@ fn rail_normal_turn(
 
 /// One span `[a, b]` of the refit in [`CircularCrossSectionFsg::create_surface`]:
 /// the station it may add (its midpoint, when that is a constructible section
-/// whose knots the skin keeps) and the largest normal turn sampled over it.
+/// whose knots both rails and the skin keep) and the largest normal turn sampled
+/// over it.
 fn span_turn(
     skin: &BSplineSurface,
     centre: &BSplineCurve,
@@ -2971,15 +2972,22 @@ fn span_turn(
     let right = rail2.evaluate_point(mid)?;
     // A second point section cannot supply a tangent, and a refit must not
     // reinsert a section that the point-span refinement stopped short of.
-    // Nor can it add a station the skin's knot fix-up would move: the
-    // skin spreads or merges knots closer than `EFF_ZERO_PARAM`, the rule
-    // by which `synchronize_section_curves` refuses a knot union.
+    // Nor can it add a station a knot fix-up would move: the skin spreads
+    // knots closer than `EFF_ZERO_PARAM`, the rule by which
+    // `synchronize_section_curves` refuses a knot union, and inserting the
+    // station rebuilds each rail, merging knots closer than the scaled zero
+    // of that rail's end knots, not the span's. Those ends bracket the span
+    // only to set the zero: what lies between them and it is the rail's own.
     // Check the normals even where the span cannot be subdivided: a share
     // of point width is exempt by itself, a wider one is not.
+    let holds = |rail: &BSplineCurve| -> Result<bool> {
+        let knots = rail.nurb_ref()?.knots();
+        Ok(knots.first().zip(knots.last()).is_some_and(|(&u0, &u1)| {
+            knots_fixup_would_move(&[u0, a, mid, b, u1], EFF_ZERO_PARAM).is_none()
+        }))
+    };
     let mut split = None;
-    if left.distance(right) >= tolerance
-        && knots_fixup_would_move(&[a, mid, b], EFF_ZERO_PARAM).is_none()
-    {
+    if left.distance(right) >= tolerance && holds(rail1)? && holds(rail2)? {
         let center = centre.evaluate_point(mid)?;
         let angle = (left - center)
             .unitize()?
@@ -4887,6 +4895,92 @@ mod tests {
         assert!(knots.len() > before, "{knots:?}");
     }
 
+    /// The rails of `a_refit_proposes_no_station_the_skin_knots_cannot_hold`
+    /// over `[0, end]`. Inserting a station rebuilds each rail, whose knot
+    /// fix-up merges knots closer than `EFF_ZERO` (1 + end): 1e-4 for an end
+    /// of 1e8. A span 1.5e-4 long at 5e7 has halves of 7.5e-5, above the
+    /// zero of its own ends (5e-5) but below the rails': no station, while
+    /// its miss is still reported. Controls: halves of 2e-4, and the same
+    /// span on rails ending at 6e7 (zero 6e-5), are stations the rails keep.
+    #[test]
+    fn a_refit_proposes_no_station_the_rail_knot_range_would_merge() {
+        use crate::geom::tol::ANG_TOL_RAD;
+        use crate::nurbs::b_spline_surface::SurfParamType;
+        let turn = |end: f64, span: [f64; 2]| {
+            let centre = line_over(p(0., 0., 0.5), p(1., 0., 0.5), end);
+            let a = line_over(p(0., 0., 0.), p(1., -0.75, 0.), end);
+            let b = line_over(p(0., 0., 0.), p(1., 0.75, 0.), end);
+            let skin = BSplineSurface::create_ruled_surface(&a, &b, SurfParamType::V).unwrap();
+            span_turn(&skin, &centre, [&a, &b], span, 0.5).unwrap()
+        };
+        // Whether a rail holding the span keeps its midpoint as a knot.
+        let kept = |end: f64, span: [f64; 2]| {
+            let mut rail = line_over(p(0., 0., 0.), p(1., -0.75, 0.), end);
+            let mid = f64::midpoint(span[0], span[1]);
+            for t in [span[0], span[1], mid] {
+                rail.insert_one_knot(t, 1).unwrap();
+            }
+            rail.knots(None).unwrap().0.contains(&mid)
+        };
+        let narrow = [5e7, 5e7 + 1.5e-4];
+        let (split, worst) = turn(1e8, narrow);
+        assert_eq!(split, None);
+        assert!(worst > ANG_TOL_RAD, "{worst}");
+        assert!(!kept(1e8, narrow));
+        let wide = [5e7, 5e7 + 4e-4];
+        assert_eq!(turn(1e8, wide).0, Some(f64::midpoint(wide[0], wide[1])));
+        assert!(kept(1e8, wide));
+        let midpoint = f64::midpoint(narrow[0], narrow[1]);
+        assert_eq!(turn(6e7, narrow).0, Some(midpoint));
+        assert!(kept(6e7, narrow));
+    }
+
+    /// Downstream: `a_refit_keeps_rail_knots_the_skin_can_hold` over
+    /// `[0, 1e8]`, its span at 3/8 now 1.5e-4 long: halves above the zero of
+    /// their own ends (3.75e-5) but below the rails' (1e-4). Every round
+    /// refines the other spans and leaves that one whole, so the caller's
+    /// rails keep both its knots once each, as they were given.
+    #[test]
+    fn a_refit_keeps_rail_knots_over_the_rails_knot_range() {
+        let end = 1e8;
+        let (near, far) = (0.375 * end, 0.375 * end + 1.5e-4);
+        let k = Kernel::default();
+        let mut a = line_over(p(0., 0., 0.), p(1e4, -320., 0.), end);
+        let mut b = line_over(p(0., 0., 0.), p(1e4, 320., 0.), end);
+        let mut c = line_over(p(0., 0., 1e8), p(1e4, 0., 1e8), end);
+        for t in [0.25 * end, near, far, 0.5 * end, 0.75 * end] {
+            a.insert_one_knot(t, 1).unwrap();
+            b.insert_one_knot(t, 1).unwrap();
+            c.insert_one_knot(t, 1).unwrap();
+        }
+        let form = crate::nurbs::b_spline_curve::ControlPointForm::EuclideanRational;
+        let z = 1e8 - (1e16_f64 - 1e14).sqrt();
+        a.set_control_point(form, 6, p(1e4, -1e7, z), 1.).unwrap();
+        b.set_control_point(form, 6, p(1e4, 1e7, z), 1.).unwrap();
+        let before = a.knots(None).unwrap().0;
+        assert_eq!(before[2..4], [near, far]);
+        let fsg = CircularCrossSectionFsg {
+            approximate_arcs: false,
+            ..Default::default()
+        };
+        let e = fsg
+            .create_surface(
+                &k,
+                1e-5,
+                FilletSolverType::ConstRadius,
+                &mut c,
+                &mut a,
+                &mut b,
+            )
+            .unwrap_err();
+        assert_eq!(e.kind(), crate::error::ErrorKind::NotWithinTolerance);
+        let (knots, mults) = a.knots(None).unwrap();
+        assert_eq!(b.knots(None).unwrap(), (knots.clone(), mults.clone()));
+        let at = knots.iter().position(|&t| t == near).unwrap();
+        assert_eq!((knots[at + 1], mults[at], mults[at + 1]), (far, 1, 1));
+        assert!(knots.len() > before.len(), "{knots:?}");
+    }
+
     /// A G^n section certificate that spent its work budget is not flattened to `SM_ERR`.
     #[test]
     fn a_certificate_past_its_budget_is_not_flattened_to_sm_err() {
@@ -5117,12 +5211,17 @@ mod tests {
     }
 
     fn line(a: Point3, b: Point3) -> BSplineCurve {
+        line_over(a, b, 1.0)
+    }
+
+    /// The segment from `a` to `b` over the parameters `[0, end]`.
+    fn line_over(a: Point3, b: Point3, end: f64) -> BSplineCurve {
         let pw = vec![
             CPoint::new(a.x, a.y, a.z, NOW),
             CPoint::new(b.x, b.y, b.z, NOW),
         ];
         BSplineCurve::from_nurb(
-            NurbCurve::new(pw, 1, vec![0.0, 0.0, 1.0, 1.0]).expect("curve"),
+            NurbCurve::new(pw, 1, vec![0.0, 0.0, end, end]).expect("curve"),
             3,
             false,
         )
