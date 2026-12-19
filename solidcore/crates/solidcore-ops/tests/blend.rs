@@ -28407,6 +28407,419 @@ fn issue_31041_chamfer_loft_bottom_loop_concave_corners() {
     all_fixes();
 }
 
+/// #31668: chamfering two crossed pipes that touch on one side must stay on the constant-offset
+/// solver (not switch to station-wise equal-setback solving when the teardrop loop's two ends meet
+/// at the sharp tangent-pinch corner), keeping refusal fast across all four pipe pairs and sizes;
+/// a smooth plain pipe tee (R 10 along Z and R 6 along X) must keep station-wise equal-setback
+/// solving (`ConstDist`) so a 1 mm chamfer keeps its requested setback round the loop.
+#[test]
+fn issue_31668_chamfer_tangent_crossed_pipes_refuses_fast() {
+    use solidcore::blend::fillet_executive::session::FilletSession;
+    use solidcore::blend::fillet_geom::p1::FilletSolverId;
+    use solidcore::blend::fillet_solver::p1::FilletSolverType;
+    use solidcore::surface::procedural_blend::chamfer::ChamferSize;
+    use solidcore_ops::blend::{blend_ordered, BlendOptions, EdgeOverflow};
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    use solidcore_ops::tangent::edges_smooth_ordered;
+
+    const SEAM_ANGLE: f64 = 0.6131;
+    all_fixes();
+
+    let build_crossed_pipes = |r1: f64, r2: f64, dy: f64, split_z: bool, through: bool| -> Body {
+        let cyl_z = if split_z {
+            let half1 = Curve::Arc {
+                center: [0.0, 0.0, -30.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r1,
+                start: SEAM_ANGLE,
+                end: SEAM_ANGLE + PI,
+            };
+            let half2 = Curve::Arc {
+                center: [0.0, 0.0, -30.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r1,
+                start: SEAM_ANGLE + PI,
+                end: SEAM_ANGLE + std::f64::consts::TAU,
+            };
+            extrude(
+                &[half1, half2],
+                [0.0, 0.0, 1.0],
+                60.0,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap()
+        } else {
+            let circle = Curve::Arc {
+                center: [0.0, 0.0, -30.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r1,
+                start: SEAM_ANGLE,
+                end: SEAM_ANGLE + std::f64::consts::TAU,
+            };
+            extrude(
+                &[circle],
+                [0.0, 0.0, 1.0],
+                60.0,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap()
+        };
+        let (x_start, x_len) = if through { (-40.0, 80.0) } else { (0.0, 40.0) };
+        let cyl_x = {
+            let circle = Curve::Arc {
+                center: [x_start, dy, 0.0],
+                axis: [1.0, 0.0, 0.0],
+                reference: [0.0, 1.0, 0.0],
+                radius: r2,
+                start: SEAM_ANGLE,
+                end: SEAM_ANGLE + std::f64::consts::TAU,
+            };
+            extrude(
+                &[circle],
+                [1.0, 0.0, 0.0],
+                x_len,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap()
+        };
+        boolean(cyl_z, cyl_x, BooleanOp::Union).unwrap().unwrap()
+    };
+
+    let intersection_edges = |body: &Body, r1: f64, r2: f64, dy: f64| -> (Order, Vec<usize>) {
+        let order = body.own_order();
+        let samples = body.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+        let all_idx: Vec<usize> = (0..order.edges.len()).collect();
+        let smooth = edges_smooth_ordered(body, &order, &all_idx, 0.01).unwrap();
+        let edges: Vec<usize> = (0..order.edges.len())
+            .filter(|&e| {
+                let s = &samples[e];
+                smooth[e] == Some(false)
+                    && !s.is_empty()
+                    && s.iter().all(|p| {
+                        (p[0].hypot(p[1]) - r1).abs() < 1e-2
+                            && ((p[1] - dy).hypot(p[2]) - r2).abs() < 1e-2
+                    })
+            })
+            .collect();
+        assert!(
+            edges.len() >= 2,
+            "expected multi-edge intersection loop for r1={r1} r2={r2} dy={dy}, got {edges:?}"
+        );
+        (order, edges)
+    };
+
+    // All four touching pipe pairs from #31668, plus a two-half-cylinder touching pair (distinct
+    // face IDs on the Z pipe).
+    let cases = [
+        ("touching 19 & 18.5", 19.0, 18.5, 0.5, false),
+        ("touching 18.5 & 13", 18.5, 13.0, 5.5, false),
+        ("touching 16 & 15", 16.0, 15.0, 1.0, false),
+        ("touching 11.5 & 10.5", 11.5, 10.5, 1.0, false),
+        ("touching 19 & 18.5 split Z", 19.0, 18.5, 0.5, true),
+    ];
+
+    for (label, r1, r2, dy, split_z) in cases {
+        for through in [false, true] {
+            let body = build_crossed_pipes(r1, r2, dy, split_z, through);
+            let (_, edges) = intersection_edges(&body, r1, r2, dy);
+            let (mut k, mut brep) = kernel_copy(&body);
+            let chain: Vec<EdgeId> = edges.iter().map(|&i| brep.edge_list()[i]).collect();
+            let mut session = FilletSession::new(&mut k, &mut brep).unwrap();
+            session
+                .prepare_chamfers(&k, &chain, &[ChamferSize::Distances([2.0, 2.0])])
+                .unwrap();
+            for idx in 0..chain.len() {
+                let solver = session.solver(FilletSolverId(idx as u32)).unwrap();
+                let kind = solver.solver_type().unwrap();
+                assert_eq!(
+                    kind,
+                    FilletSolverType::ConstRadius,
+                    "{label} (through={through}): edge {idx} switched to {kind:?} instead of staying ConstRadius"
+                );
+            }
+        }
+    }
+
+    // Closed-form rolling-ball chamfer volume integral along one touching-pipe teardrop loop
+    // (x >= 0, y = dy - r2 cos(t), z = r2 sin(t)): at normal dihedral angle phi, each setback is
+    // s = d * tan(phi / 2) and the local chamfer cross-section has area 0.5 * s^2 * sin(phi).
+    let expected_touching_tee_chamfer_vol = |r1: f64, r2: f64, dy: f64, d: f64| -> f64 {
+        let n = 4096_u32;
+        let dt = PI / f64::from(n);
+        let mut total = 0.0;
+        for i in 0..n {
+            let t = (f64::from(i) + 0.5) * dt;
+            let y = dy - r2 * t.cos();
+            let x = (r1 * r1 - y * y).max(0.0).sqrt();
+            if x < 1e-12 {
+                continue;
+            }
+            let dydt = r2 * t.sin();
+            let dzdt = r2 * t.cos();
+            let dxdt = -(y / x) * dydt;
+            let dsdt = (dxdt * dxdt + dydt * dydt + dzdt * dzdt).sqrt();
+            let cos_phi = ((y / r1) * ((y - dy) / r2)).clamp(-1.0, 1.0);
+            let phi = cos_phi.acos();
+            let s = d * (0.5 * phi).tan();
+            let area = 0.5 * s * s * phi.sin();
+            total += 2.0 * area * dsdt * dt;
+        }
+        total
+    };
+
+    // Since #31422, the one-sided touching pipe tee (3-edge pinch vertex at y = +19) builds a
+    // valid single solid under ConstRadius; verify validity, topology, and volume matching the
+    // closed-form integral across d = 2.0, 0.2, 0.005.
+    let one_sided_base = build_crossed_pipes(19.0, 18.5, 0.5, false, false);
+    let one_sided_base_vol = one_sided_base.volume(1e-7).unwrap();
+    for d in [2.0, 0.2, 0.005] {
+        let body = one_sided_base.copy().unwrap();
+        let (order, mut edges) = intersection_edges(&body, 19.0, 18.5, 0.5);
+        let shift = 2.min(edges.len().saturating_sub(1));
+        edges.rotate_left(shift);
+        blend_ordered(
+            &body,
+            &order,
+            Blend::Chamfer,
+            &edges,
+            &[d],
+            &[],
+            Corners::Filled,
+            BlendOptions {
+                turn: Turn::Mitre,
+                edge_overflow: EdgeOverflow::RollPast,
+                ..BlendOptions::default()
+            },
+        )
+        .unwrap();
+        let chk = body.check(CheckLevel::All).unwrap();
+        assert!(
+            chk.is_valid(),
+            "one-sided touching tee d={d} must be valid: {}",
+            chk.text
+        );
+        assert_eq!(body.solid_count().unwrap(), 1);
+        assert_eq!(body.counts().unwrap(), [9, 17, 10]);
+        let added = body.volume(1e-7).unwrap() - one_sided_base_vol;
+        let expected = expected_touching_tee_chamfer_vol(19.0, 18.5, 0.5, d);
+        let rel_err = (added - expected).abs() / expected;
+        assert!(
+            rel_err < 0.01,
+            "one-sided touching tee d={d}: added={added:.6}, expected={expected:.6} (rel_err={rel_err:.4})"
+        );
+    }
+
+    // Full through-crossed touching pipes (the exact #31668 geometry: both +/-X loops meet at
+    // the 4-edge tangency point) still refuse cleanly under ConstRadius across large and small
+    // fit-search distances.
+    let crossed_base = build_crossed_pipes(19.0, 18.5, 0.5, false, true);
+    for d in [2.0, 0.2, 0.005] {
+        let body = crossed_base.copy().unwrap();
+        let (order, mut edges) = intersection_edges(&body, 19.0, 18.5, 0.5);
+        let shift = 2.min(edges.len().saturating_sub(1));
+        edges.rotate_left(shift);
+        let res = blend_ordered(
+            &body,
+            &order,
+            Blend::Chamfer,
+            &edges,
+            &[d],
+            &[],
+            Corners::Filled,
+            BlendOptions {
+                turn: Turn::Mitre,
+                edge_overflow: EdgeOverflow::RollPast,
+                ..BlendOptions::default()
+            },
+        );
+        assert!(
+            res.is_err(),
+            "#31668 through-crossed touching pipes at d={d} unexpectedly succeeded"
+        );
+    }
+
+    // Plain pipe tee (cylinders R = 10 along Z and R = 6 along X, axes meeting): its smooth
+    // closed intersection loop must keep station-wise equal-setback solving (ConstDist) so that
+    // a 1 mm chamfer keeps 1 mm setback on both faces at every station round the loop.
+    let tee = build_crossed_pipes(10.0, 6.0, 0.0, false, false);
+    let (tee_order, tee_edges) = intersection_edges(&tee, 10.0, 6.0, 0.0);
+    {
+        let (mut k, mut brep) = kernel_copy(&tee);
+        let chain: Vec<EdgeId> = tee_edges.iter().map(|&i| brep.edge_list()[i]).collect();
+        let mut session = FilletSession::new(&mut k, &mut brep).unwrap();
+        session
+            .prepare_chamfers(&k, &chain, &[ChamferSize::Distances([1.0, 1.0])])
+            .unwrap();
+        for idx in 0..chain.len() {
+            let solver = session.solver(FilletSolverId(idx as u32)).unwrap();
+            let kind = solver.solver_type().unwrap();
+            assert_eq!(
+                kind,
+                FilletSolverType::ConstDist,
+                "plain pipe tee: edge {idx} should keep ConstDist station-wise solver"
+            );
+        }
+    }
+    blend_ordered(
+        &tee,
+        &tee_order,
+        Blend::Chamfer,
+        &tee_edges,
+        &[1.0],
+        &[],
+        Corners::Filled,
+        BlendOptions {
+            turn: Turn::Mitre,
+            edge_overflow: EdgeOverflow::RollPast,
+            ..BlendOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        tee.check(CheckLevel::All).unwrap().is_valid(),
+        "plain pipe tee 1 mm chamfer must be valid"
+    );
+    // Measure distance from the original intersection loop to each chamfer rail on both
+    // cylinders across stations spanning the full wedge variation (90 deg at z = +/-6 to
+    // ~53.1 deg at y = +/-6).
+    let after_order = tee.own_order();
+    let sample_ts: Vec<f64> = (0..=16).map(|i| f64::from(i) / 16.0).collect();
+    let after_samples = tee.edge_samples(&after_order, &sample_ts).unwrap();
+    let dist_to_tee_edge = |p: [f64; 3]| -> f64 {
+        let mut best_t = p[2].atan2(p[1]);
+        let eval = |t: f64| -> [f64; 3] {
+            let y = 6.0 * t.cos();
+            let z = 6.0 * t.sin();
+            let x = (100.0 - y * y).sqrt();
+            [x, y, z]
+        };
+        let dist2 = |t: f64| -> f64 {
+            let q = eval(t);
+            let (dx, dy, dz) = (p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+            dx * dx + dy * dy + dz * dz
+        };
+        // Coarse scan + golden-section refinement on the exact analytic intersection loop.
+        let mut best_d2 = dist2(best_t);
+        for i in 0..360 {
+            let t = f64::from(i) * std::f64::consts::TAU / 360.0;
+            let d2 = dist2(t);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_t = t;
+            }
+        }
+        let (mut lo, mut hi) = (best_t - 0.05, best_t + 0.05);
+        for _ in 0..60 {
+            let m1 = lo + (hi - lo) / 3.0;
+            let m2 = hi - (hi - lo) / 3.0;
+            if dist2(m1) < dist2(m2) {
+                hi = m2;
+            } else {
+                lo = m1;
+            }
+        }
+        dist2(0.5 * (lo + hi)).sqrt()
+    };
+    let mut z_rail_pts = Vec::new();
+    let mut x_rail_pts = Vec::new();
+    for pts in &after_samples {
+        if pts.is_empty() {
+            continue;
+        }
+        // Rail on cylinder Z: x > 0, r_xy = 10, outside cylinder X (r_yz > 6.2), near the tee.
+        let on_z = pts.iter().all(|p| {
+            p[0] > 0.0
+                && (p[0].hypot(p[1]) - 10.0).abs() < 1e-3
+                && p[1].hypot(p[2]) > 6.2
+                && p[1].hypot(p[2]) < 8.5
+        });
+        // Rail on cylinder X: x > 0, r_yz = 6, outside cylinder Z (r_xy > 10.2), near the tee.
+        let on_x = pts.iter().all(|p| {
+            p[0] > 0.0
+                && (p[1].hypot(p[2]) - 6.0).abs() < 1e-3
+                && p[0].hypot(p[1]) > 10.2
+                && p[0].hypot(p[1]) < 12.5
+        });
+        if on_z {
+            z_rail_pts.extend_from_slice(pts);
+        } else if on_x {
+            x_rail_pts.extend_from_slice(pts);
+        }
+    }
+    assert!(
+        z_rail_pts.len() >= 10 && x_rail_pts.len() >= 10,
+        "expected rail samples on both cylinders: z={} x={}",
+        z_rail_pts.len(),
+        x_rail_pts.len()
+    );
+    // Analytic curvature deviation of a 1 mm tangent-plane equal-setback chamfer at z = 0
+    // (the widest wedge w = 126.87 deg, where ConstRadius with r = 1 mm shrinks to ~0.48 mm):
+    // solving (1 + s)(1 - s) = (10s - 6)^2 for s = |y_Z| / 10 gives exact edge-to-rail
+    // chord distances of ~0.959 mm on cylinder Z and ~1.062 mm on cylinder X (while the
+    // tangent-plane setback at the feet is exactly 1.0 mm on both faces).
+    let s_eq = (120.0 + 260.0_f64.sqrt()) / 202.0;
+    let c_eq = (1.0 - s_eq * s_eq).sqrt();
+    let r_eq = (10.0 * s_eq - 6.0) / (1.0 - s_eq);
+    let exact_z_at_equator = (10.0 * c_eq - 8.0).hypot(10.0 * s_eq - 6.0);
+    let exact_x_at_equator = (10.0 + r_eq) * c_eq - 8.0;
+    let mut saw_equator_z = false;
+    let mut saw_equator_x = false;
+    let mut saw_crown_z = false;
+    let mut saw_crown_x = false;
+    for (face_name, pts, saw_eq, saw_cr, exact_eq) in [
+        (
+            "cyl_z",
+            &z_rail_pts,
+            &mut saw_equator_z,
+            &mut saw_crown_z,
+            exact_z_at_equator,
+        ),
+        (
+            "cyl_x",
+            &x_rail_pts,
+            &mut saw_equator_x,
+            &mut saw_crown_x,
+            exact_x_at_equator,
+        ),
+    ] {
+        for &p in pts {
+            let d = dist_to_tee_edge(p);
+            assert!(
+                (d - 1.0).abs() < 0.07,
+                "{face_name} rail at {p:?}: distance to edge = {d:.6} mm (expected ~1.0 mm)"
+            );
+            if p[2].abs() < 0.5 {
+                *saw_eq = true;
+                assert!(
+                    (d - exact_eq).abs() < 0.01,
+                    "{face_name} equator rail at {p:?}: distance = {d:.6} mm, analytic = {exact_eq:.6} mm"
+                );
+            }
+            if p[1].abs() < 1.5 {
+                *saw_cr = true;
+                assert!(
+                    (d - 1.0).abs() < 0.02,
+                    "{face_name} crown rail at {p:?}: distance = {d:.6} mm (expected ~1.0 mm)"
+                );
+            }
+        }
+    }
+    assert!(
+        saw_equator_z && saw_equator_x && saw_crown_z && saw_crown_x,
+        "rail samples must span both equator (|z|<0.5) and crown (|y|<1.5) stations"
+    );
+}
+
 /// #31044: rounding the lips of a one-turn helical slot cut into a cylinder must succeed
 /// regardless of whether the slot's end caps cross the cylinder's seam (`phase = 0.0` vs
 /// `phase = 0.01`), producing valid solids with matching removed volumes at every radius.

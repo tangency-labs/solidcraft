@@ -82,6 +82,15 @@ fn runs_on_into(
     Ok(out)
 }
 
+/// Tangent chains among a list of edges together with each edge's tangent continuations.
+pub(crate) struct ChainsAndLinks {
+    /// Chain identifier for each input edge index.
+    pub(crate) chains: Vec<usize>,
+    /// For each input edge index `i`, every `(vertex, j)` where edge `i` runs on tangentially
+    /// into edge `j` at `vertex` (recorded on both incident edges).
+    pub(crate) links: Vec<Vec<(VertexId, usize)>>,
+}
+
 /// Which tangent chain among `edges` each of them is on: one number per edge, the same for
 /// two edges exactly when a run of edges of `edges` joins them, each running on into the next
 /// at a vertex as in [`tangent_chain`] (an edge not in `edges` joins nothing). A closed
@@ -95,7 +104,21 @@ pub fn chains_among(
     edges: &[EdgeId],
     tangency: f64,
 ) -> Result<Vec<usize>> {
+    chains_and_links_among(k, b, edges, tangency).map(|cl| cl.chains)
+}
+
+/// Like [`chains_among`], also returning each edge's tangent continuations among `edges`.
+///
+/// # Errors
+/// Those of [`edge::blend_edgeuse`] and [`continuing_edges`].
+pub(crate) fn chains_and_links_among(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    tangency: f64,
+) -> Result<ChainsAndLinks> {
     let mut chains: Vec<usize> = (0..edges.len()).collect();
+    let mut links: Vec<Vec<(VertexId, usize)>> = vec![Vec::new(); edges.len()];
     let mut ends = Vec::new();
     for &e in edges {
         ends.push([edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]);
@@ -109,10 +132,20 @@ pub fn chains_among(
         if !ends.iter().enumerate().any(meets) {
             continue;
         }
-        for (_, f) in runs_on_into(k, b, e, tangency, false)? {
+        for (v, f) in runs_on_into(k, b, e, tangency, false)? {
             let Some(j) = edges.iter().position(|&x| x == f) else {
                 continue;
             };
+            if let Some(slot) = links.get_mut(i) {
+                if !slot.contains(&(v, j)) {
+                    slot.push((v, j));
+                }
+            }
+            if let Some(slot) = links.get_mut(j) {
+                if !slot.contains(&(v, i)) {
+                    slot.push((v, i));
+                }
+            }
             if let (Some(&keep), Some(&gone)) = (chains.get(i), chains.get(j)) {
                 for c in &mut chains {
                     if *c == gone {
@@ -122,7 +155,7 @@ pub fn chains_among(
             }
         }
     }
-    Ok(chains)
+    Ok(ChainsAndLinks { chains, links })
 }
 
 /// The tangent chain of `edges`: `edges` (each once, in order), then every edge with a
