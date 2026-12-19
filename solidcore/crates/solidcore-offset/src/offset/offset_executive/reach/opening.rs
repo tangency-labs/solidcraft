@@ -170,7 +170,9 @@ enum Strip {
 ///   below the crossing, or split there into a second face, is not: the wall's offset would
 ///   be mated to a surface whose face ends before the crossing);
 /// - an edge that starts on `e` is a side of the strip (a slot's round end between its two
-///   flat faces): its other end must be clear.
+///   flat faces): its other end must be clear, unless it is another piece of `e` that a seam
+///   splits off it, with the same wall beyond. An edge on that wall that does not meet `e`
+///   (the rim past a notch) is still in the way.
 ///
 /// [`Strip::Cut`] where an edge has no box, so the edge is bridged. An edge that is not clear
 /// but has a face beyond it is [`Strip::Near`] with that face: where it is a wall whose inset
@@ -230,6 +232,12 @@ fn holds(
                 clear_of_it = box_gap(&of_g, &of_e) > clear;
             }
             if !clear_of_it {
+                // another piece of the tangent edge itself, which a seam splits off it: it meets
+                // `e` at a vertex, with the same wall beyond, so it is no edge in the way. One on
+                // the wall elsewhere, past a notch, still is.
+                if beyond.is_some() && beyond == wall && (on_e(ends.0) || on_e(ends.1)) {
+                    continue;
+                }
                 match beyond {
                     Some(beyond) => near.insert(beyond),
                     None => return Ok(Strip::Cut),
@@ -237,8 +245,6 @@ fn holds(
             }
         }
     }
-    // another piece of the tangent edge itself, which a seam splits, is no edge in the way
-    near.retain(|f| Some(*f) != wall);
     Ok(if near.is_empty() {
         Strip::Clear
     } else {

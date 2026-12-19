@@ -19101,3 +19101,38 @@ fn a_capsule_whose_rim_seams_split_in_three_keeps_the_dome_up_to_the_inner_wall(
         }
     }
 }
+
+/// The capsule of [`capsule_with_its_rim_in_three`] with a cube of side 1 cut from its rim at
+/// x = -5, shelled 1 inward and open at the dome (#34220). The cut leaves two rim pieces on the
+/// same wall, 1 apart across the notch: not pieces of one edge that a seam splits. The dome does
+/// not hold the strip past the notch, so the rim stays bridged, as before: the cavity is the
+/// cylinder r 4 from z = 1 to 10 and the whole dome, each less the notch grown 1 (the cube of
+/// side 3 about it, the notch's walls moved 1 inward meeting square).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own oracle, not ops geometry
+fn a_capsule_notched_at_its_rim_keeps_the_rim_bridged() {
+    all_fixes();
+    for seam in [80.0, 88.0, 89.5] {
+        let b = less(
+            capsule_with_its_rim_in_three(seam),
+            make_box([-5.5, -0.5, 9.5], [1.0, 1.0, 1.0]).unwrap(),
+        );
+        let grown = || make_box([-6.5, -1.5, 8.5], [3.0, 3.0, 3.0]).unwrap();
+        let below = less(make_cylinder([0.0, 0.0, 1.0], 4.0, 9.0).unwrap(), grown());
+        let side = make_box([-6.0, -6.0, -1.0], [12.0, 12.0, 11.0]).unwrap();
+        let dome = less(less(capsule_with_its_rim_in_three(seam), side), grown());
+        let want = volume(&b) - volume(&below) - volume(&dome);
+        let o = order(&b);
+        let open = on_the_dome(&b, &o);
+        if let Err(e) = shell(&b, &o, &open, -1.0) {
+            panic!("seam {seam}: {e:?}");
+        }
+        assert!(b.is_manifold_solid().unwrap(), "seam {seam}");
+        assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+        assert!(
+            rel(volume(&b), want) < 1e-9,
+            "seam {seam}: {} {want}",
+            volume(&b)
+        );
+    }
+}
