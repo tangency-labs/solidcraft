@@ -11,7 +11,9 @@ use super::{Batch, Tally, upload};
 /// A point cloud as the GPU draws it.
 #[derive(Clone)]
 pub struct GpuCloud {
-    pub id: u64,
+    /// The cloud's whole design id, all 128 bits, which keeps its upload apart from every other
+    /// cloud's.
+    pub id: u128,
     /// Changes when the records change (they are uploaded again).
     pub version: u64,
     /// [`CELL_SIZE`] bytes per element, written by [`cloud_cell`]: the points drawn as dots,
@@ -216,7 +218,7 @@ struct Uploaded {
 
 /// The clouds on the GPU, by id.
 #[derive(Default)]
-pub(super) struct CloudDraws(std::collections::HashMap<u64, Uploaded>);
+pub(super) struct CloudDraws(std::collections::HashMap<u128, Uploaded>);
 
 impl CloudDraws {
     /// Upload new or changed clouds, drop removed ones, and write every style.
@@ -272,5 +274,25 @@ pub(super) fn hash_clouds(clouds: &[GpuCloud], h: &mut impl std::hash::Hasher) {
         c.id.hash(h);
         c.version.hash(h);
         style_bytes(&c.style).hash(h);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::hash::Hasher as _;
+
+    fn hashed(id: u128) -> u64 {
+        let empty = Arc::new(Vec::new());
+        let cloud = GpuCloud { id, version: 1, dots: empty.clone(), segments: empty.clone(), triangles: empty, style: CloudStyle::default() };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        hash_clouds(&[cloud], &mut h);
+        h.finish()
+    }
+
+    #[test]
+    fn clouds_whose_ids_differ_only_in_the_high_bits_hash_apart() {
+        assert_ne!(hashed(7), hashed(7 | 1 << 100));
+        assert_ne!(hashed(1 << 64), hashed(1));
     }
 }
