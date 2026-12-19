@@ -10,6 +10,11 @@ macro_rules! unpaged_preferences {
         $next! { $($rest),* ; $($fields)*
             /// "Always allow" answers: per agent, the tools it may use without asking.
             agent_always_allow: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+            /// Read with 24 no longer the default agent chat limit. Missing (false) only in preferences
+            /// saved before this was recorded, where 24 may be the old default: [`migrate`] reads it as
+            /// no limit once and sets this, so 24 chosen from then on stays.
+            #[serde(default)]
+            agent_chat_turn_limit_migrated: bool = true;
             /// Discovered non-model harness configuration options cached per agent id so Preferences displays them even offline.
             agent_config_cache: std::collections::BTreeMap<String, Vec<crate::agent_chat::acp::ConfigOption>> = Default::default();
             /// The agent a new conversation starts with (an agent's id; empty: the first one available).
@@ -44,6 +49,12 @@ macro_rules! unpaged_preferences {
             dialog_dock: std::collections::BTreeMap<String, String> = Default::default();
             /// The user has agreed to Open with EasyPrint uploading a model to Printables' servers.
             easyprint_consent: bool = false;
+            /// Read with double Esc no longer finishing a sketch by default. Missing (false) only in
+            /// preferences saved before that, which all carry `escape_twice_finishes_sketch: true`
+            /// whether it was chosen or not: [`migrate`] turns it off once and sets this, so turning it
+            /// back on in Preferences stays.
+            #[serde(default)]
+            escape_twice_migrated: bool = true;
             /// The distance the last new extrude was applied with, in mm (empty until one is); kept when
             /// defaults are restored.
             extrude_last_distance: String = String::new();
@@ -114,6 +125,14 @@ macro_rules! unpaged_preferences {
             /// the next, across restarts too. Set by the report's own check box; no Preferences page shows
             /// or resets it. Off until the person first ticks it.
             report_include_design: bool = false;
+            /// A problem report's kernel case box ("Include the failing operation's geometry"): ticked or not
+            /// the last time a report offered it, kept for the next. Set by the box only; no Preferences
+            /// page shows or resets it. Off until the person first ticks it.
+            report_kernel_case: bool = false;
+            /// Drawn of the last row Add Drawing Revision added: its window opens with it for the next row,
+            /// in any design and across restarts, so a name is typed once. Set by the window; no
+            /// Preferences page shows or resets it. Empty until a row is added with one.
+            revision_drawn_last: String = String::new();
             /// Save as mesh: the last format (`stl` or `3mf`). Older versions also kept a "send to slicer"
             /// choice here (`save_mesh_send`, `save_mesh_slicer`); a settings file that still has them loads,
             /// and they are ignored.

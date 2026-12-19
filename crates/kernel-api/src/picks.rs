@@ -32,6 +32,17 @@ impl CylinderFace {
     }
 }
 
+/// Where a thread on a body's cylinder `cyl` ([`FacePicks::cylinder_face_at`]) starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CylinderStart {
+    /// Round the axis: the y axis of the frame the cylinder was built on, square to the axis.
+    pub across: Vec3,
+    /// Along the axis: the frame's own axis, the way the cylinder was built, points against
+    /// `cyl.axis`. [`FacePicks::cylinder_face_at`] reads every cylinder with its axis pointing one
+    /// way, so a part turned end over end reads its cylinder the other way round.
+    pub reversed: bool,
+}
+
 /// The circle (or arc of one) an edge's curve lies on, from its exact curve.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EdgeCircle {
@@ -82,6 +93,8 @@ pub trait FacePicks: Backend {
     fn cylinder_face_at(&self, body: &Self::Form, p: Vec3) -> Option<CylinderFace>;
     /// Face `face` as a cylinder, its extent and side read from `mesh` (the body's tessellation).
     fn cylinder_face(&self, body: &Self::Form, mesh: &Mesh, face: usize) -> Option<CylinderFace>;
+    /// A cylinder from its exact boundary curves and oriented surface.
+    fn exact_cylinder_face(&self, body: &Self::Form, face: usize) -> Option<CylinderFace>;
     /// Face `face` as a cone: apex as `axis_point`, axis into the cone, extent, larger-end radius
     /// and side, with its half-angle in radians.
     fn cone_face(&self, body: &Self::Form, face: usize) -> Option<(CylinderFace, f64)>;

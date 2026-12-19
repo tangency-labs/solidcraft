@@ -77,11 +77,13 @@ pub static COMMANDS: &[CommandSpec] = &[
          start_extension?, end_extension? (how far each flange's flat runs on past its bend's start and end, at the same ends, the bend staying as long as the edge; default 0), flip?, body?, corner_relief_shape?: notch|round|rectangular|tear and corner_relief? (size across): \
          the relief at the corners these flanges make (default: the rule's); \
          bend_relief_shape?: rectangular|obround|tear (the relief beside a bend's end where the sheet runs on past it; default: the rule's); \
+         k_factor?: 0…1 or bend_allowance?: length (one of them: these flanges' bends unfold by that K-factor, or by the one that gives each bend that flat length at its own angle, \
+         K = (allowance / angle in radians − radius) / thickness, which may lie outside 0…1; the folded part is the same; default: the rule's K-factor); \
          then?: [{angle?, height, flip?}] further bends (at most 16), each a flange on the far edge of the one before, flip: true turns that bend the other way (edge only); \
          profile?: sketch (one closed profile on the flange's plane, bottom line on the edge: the flange's outline past the bend, its holes cut-outs, its stretch of the edge and its height; one plain edge) or profile_sketch?: true (draw that sketch first, a rectangle edge-long and `height` high on the flange's face, four joined lines with no constraints or dimensions; edit it to reshape the flange) (edge only); \
          type?: base|edge|contour (default from the inputs); name?, body_name? (the new body). \
-         Thickness, K-factor and bend radius come from the rule (sheet.manage_rules); passing them here is refused, \
-         and so is the corner or bend relief on a base or contour flange",
+         Thickness, K-factor and bend radius come from the rule (sheet.manage_rules); passing them here is refused \
+         (but an edge flange's own k_factor), and so is the corner or bend relief, k_factor or bend_allowance on a base or contour flange",
     ),
     CommandSpec::new("sheet.path_flange", "Path Flange", crate::checked!("sheet.path_flange", path_flange)).begins_edit()
         .at("SHEET METAL", "CREATE")
@@ -157,7 +159,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .params(
         "line: sketch + curve (a sketch line on a flat face of the sheet; followed when the sketch changes) or points: [[x,y,z], [x,y,z]]; \
-         angle? (default 90 deg); radius? (default: rule); position?: centerline|start|end|mould (where the line sits in the bend, default centerline); \
+         angle? (default 90 deg; at most 180 deg); radius? (default: rule); position?: centerline|start|end|mould (where the line sits in the bend, default centerline; a fold of 180 deg has no mould line); \
          stays?: left|right (the side of the line as drawn that stays, seen from the sheet's surface) or fixed?: [x,y,z] on the sheet, on that side \
          (default: the side with more of the sheet joined to it; decided once, as the fold is made, and kept); flip? (fold the other way); body?",
     ),
@@ -580,8 +582,9 @@ const RULE_ONLY: &[&str] = &[
     "unfold_value",
 ];
 
-/// The rule values an edge flange may set for itself: the corner relief and the bend relief's shape.
-const EDGE_RELIEF: [&str; 3] = ["corner_relief", "corner_relief_shape", "bend_relief_shape"];
+/// The rule values an edge flange may set for itself: the corner relief, the bend relief's shape
+/// and the K-factor its bends unfold by (#32315).
+const EDGE_RELIEF: [&str; 4] = ["corner_relief", "corner_relief_shape", "bend_relief_shape", "k_factor"];
 
 /// The edge flange's inputs that set where its ends stand on its edge.
 const SET_BACKS: [&str; 4] = ["start_setback", "end_setback", "start_extension", "end_extension"];
@@ -655,6 +658,9 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if ty != "edge" && p.get("corners").is_some_and(|v| !v.is_null()) {
         return Err(bad(cmd, "`corners` is only for edge flanges"));
+    }
+    if ty != "edge" && p.get("bend_allowance").is_some_and(|v| !v.is_null()) {
+        return Err(bad(cmd, "`bend_allowance` is only for edge flanges (a base or contour flange's bends unfold by its rule)"));
     }
     match flange_type(&ty).map_err(|why| bad(cmd, why))? {
         FlangeType::Base => {
@@ -734,6 +740,21 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(no_sheet_body(cmd));
             }
             let body = sheet_body_in_active_component(s, p, cmd)?;
+            // An edge flange is bent from the sheet it stands on, with that sheet's rule: another
+            // rule given for it was read by nobody, and the bend unfolded with another K-factor
+            // than asked (#32315). The sheet's own rule says nothing new and builds as none does.
+            if let Some(given) = p.get("rule").filter(|v| !v.is_null()) {
+                let stands_on = s.doc.flange_sheet_rule(&s.model.state(), body.as_deref(), &edges, s.active_component);
+                if let Some(rule) = stands_on.filter(|rule| given.as_str() != Some(rule.as_str())) {
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "`rule` is only for base and contour flanges: an edge flange takes the rule of the sheet it stands on, and a sheet metal body has one rule: \
+                             the sheet it stands on uses `{rule}` (give `k_factor` or `bend_allowance` for a K-factor of this bend's own)"
+                        ),
+                    ));
+                }
+            }
             // The corner relief these flanges make, in place of the rule's; null is not given.
             let corner_relief_shape = match p.get("corner_relief_shape").filter(|v| !v.is_null()) {
                 Some(v) => Some(
@@ -769,6 +790,19 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                 if let Some(v) = value {
                     check_expr(s, v, Kind::Length, cmd, key)?;
                 }
+            }
+            // The K-factor these flanges' bends unfold by in place of the rule's, given or as a
+            // bend allowance (#32315). Its range is the evaluation's to check: it is an expression.
+            let k_factor = optional_expr(p, "k_factor", cmd)?;
+            if let Some(k) = &k_factor {
+                check_expr(s, k, Kind::Unitless, cmd, "k_factor")?;
+            }
+            let bend_allowance = optional_expr(p, "bend_allowance", cmd)?;
+            if let Some(a) = &bend_allowance {
+                check_expr(s, a, Kind::Length, cmd, "bend_allowance")?;
+            }
+            if k_factor.is_some() && bend_allowance.is_some() {
+                return Err(bad(cmd, "give `k_factor` or `bend_allowance`, not both: the allowance sets the bend's K-factor"));
             }
             let flip = bool_(p, "flip").unwrap_or(false);
             // The flange's profile sketch (#3516): one given by name, or a new one drawn for it.
@@ -816,6 +850,8 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                 end_setback: end_setback.clone(),
                 start_extension: start_extension.clone(),
                 end_extension: end_extension.clone(),
+                k_factor: k_factor.clone(),
+                bend_allowance: bend_allowance.clone(),
             };
             let mut before = surface_panel_counts(s);
             // Drawing the profile, the sketch and the flange are one step to undo.
@@ -880,6 +916,8 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                         end_setback: None,
                         start_extension: None,
                         end_extension: None,
+                        k_factor: k_factor.clone(),
+                        bend_allowance: bend_allowance.clone(),
                     },
                 )?;
             }
@@ -1660,6 +1698,65 @@ pub(crate) fn sheet_rule_name(v: &Value) -> std::result::Result<&str, &'static s
     v.as_str().map(str::trim).filter(|n| !n.is_empty() && n.len() <= 128).ok_or("`name` is required")
 }
 
+/// The unit a sheet metal or plastic rule reads its bare numbers in after `p` types into it
+/// (#9015), and the untouched fields to write anew for that. What a person types reads in the
+/// design's unit. A length field `p` leaves as it was that reads a bare number keeps what it
+/// makes: the rule keeps the unit it was typed in (`now`), or, when a typed length reads a bare
+/// number too, that field is written with `now` made explicit (`w - 0.15 in`) and the rule takes
+/// the design's unit. A field is typed only when `p` gives it text other than the rule had
+/// (`before`, by field name): the rule dialogs send every field on OK, and restating a field is
+/// not typing it.
+pub(super) fn typed_rule_units<'a>(
+    s: &Session,
+    p: &Value,
+    fields: impl IntoIterator<Item = (&'static str, &'a String, solidcraft_doc::expr::Kind)>,
+    before: &[(&'static str, String)],
+    now: &str,
+) -> std::result::Result<(String, Vec<(&'static str, String)>), String> {
+    use solidcraft_doc::expr::{self, Kind, Value as Quantity};
+    let design = s.doc.rule_units();
+    if now == design {
+        return Ok((design, Vec::new()));
+    }
+    let (vals, _) = s.doc.param_values();
+    let look = |n: &str| {
+        if n == "Thickness" {
+            Ok(Quantity::length(1.0))
+        } else {
+            vals.get(n).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter `{n}`")))
+        }
+    };
+    let typed = |k: &str| {
+        self::expr(p, k).is_some_and(|given| before.iter().find(|(name, _)| *name == k).is_none_or(|(_, was)| was.trim() != given.as_str().trim()))
+    };
+    let (mut kept, mut retyped) = (Vec::new(), false);
+    for (k, e, kind) in fields {
+        if kind == Kind::Length && expr::reads_bare_length(e, &look) {
+            if typed(k) {
+                retyped = true;
+            } else {
+                kept.push((k, e));
+            }
+        }
+    }
+    if kept.is_empty() {
+        return Ok((design, Vec::new()));
+    }
+    if !retyped {
+        return Ok((now.to_string(), Vec::new()));
+    }
+    // A rule with no unit reads its bare numbers in mm.
+    let unit = if now.is_empty() { "mm" } else { now };
+    let scale = expr::unit_info(unit).map_or(1.0, |(_, scale)| scale);
+    let mut written = Vec::new();
+    for (k, e) in kept {
+        let new = expr::with_unit_on_added_numbers(e, unit, scale, &look)
+            .ok_or_else(|| format!("`{k}` is `{e}`, whose bare number reads in {unit}: give `{k}` again with that unit written after the number"))?;
+        written.push((k, new));
+    }
+    Ok((design, written))
+}
+
 fn rules(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sheet.manage_rules";
     let name = sheet_rule_name(p.get("name").unwrap_or(&Value::Null)).map_err(|why| bad(cmd, why))?.to_string();
@@ -1690,6 +1787,7 @@ fn rules(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut rule =
         s.doc.sheet.rules.iter().find(|r| r.name == name).cloned().unwrap_or_else(|| SheetRule { name: name.clone(), ..s.doc.sheet_rule(None) });
+    let before: Vec<(&'static str, String)> = rule.fields().into_iter().map(|(k, e, _)| (k, e.clone())).collect();
     let picked = library_material(cmd, p, &mut rule)?;
     // A bare length is in the design's unit, as the Sheet Metal Rules dialog saves it: `0.05` is
     // `0.05 in` in an inch design.
@@ -1734,6 +1832,13 @@ fn rules(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(display) = p.get("angle_display").filter(|v| !v.is_null()) {
         let display = display.as_str().and_then(sheet::AngleDisplay::parse);
         rule.angle_display = display.ok_or_else(|| bad(cmd, "`angle_display` must be bend or included"))?.name().into();
+    }
+    let (units, written) = typed_rule_units(s, p, rule.fields(), &before, &rule.units).map_err(|why| bad(cmd, why))?;
+    rule.units = units;
+    for (k, slot) in rule.fields_mut() {
+        if let Some((_, e)) = written.iter().find(|(name, _)| *name == k) {
+            slot.clone_from(e);
+        }
     }
     let (vals, _) = s.doc.param_values();
     let values = s.doc.rule_values(&vals, &rule).map_err(|e| bad(cmd, e.to_string()))?;
@@ -1952,7 +2057,7 @@ fn pocket_json(p: &solidcraft_doc::sheet::SheetPocket, t: f64, summary: bool) ->
 /// A converted body's flat as `sheet.flat_pattern` reports a sheet's, with how many of its panels are rolls
 /// and the largest stretch any panel's flat leaves.
 fn surface_flat_json(sk: &solidcraft_doc::SurfaceSheet) -> Result<Value> {
-    surface_flat_json_with_summary(sk, false)
+    surface_flat_json_with_summary(&sk.shown(), false)
 }
 
 #[cfg(test)]
@@ -1967,10 +2072,11 @@ pub(crate) fn flats_worked_out() -> u64 {
     FLATS_WORKED_OUT.with(std::cell::Cell::get)
 }
 
-fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, summary: bool) -> Result<Value> {
+/// The flat reply from a validated sheet already mirrored by `SurfaceSheet::shown`. A drawing
+/// creation shares that exact surface between its alignment and reply, transforming it only once.
+pub(crate) fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, summary: bool) -> Result<Value> {
     #[cfg(test)]
     FLATS_WORKED_OUT.with(|n| n.set(n.get() + 1));
-    let sk = &sk.shown();
     let loops: Vec<Ring<Vec2>> = sk.regions.iter().map(|r| r.outer.polyline(1e-3)).collect();
     let size = loops.iter().fold(Aabb2::EMPTY, |b, l| b.union(&l.bounds())).size();
     let pt = |v: &Vec2| json!([v.x, v.y]);
@@ -1991,8 +2097,13 @@ fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, summary: bo
     let bends: Vec<Value> = bend_infos
         .iter()
         .map(|b| {
-            json!({"bend": b.index, "angle_deg": b.angle_deg, "included_angle_deg": b.included_angle_deg(), "radius": b.radius, "direction": if b.up { "up" } else { "down" },
-                "allowance": b.allowance, "length": b.length, "start": pt(&b.start), "end": pt(&b.end)})
+            let mut row = json!({"bend": b.index, "angle_deg": b.angle_deg, "included_angle_deg": b.included_angle_deg(), "radius": b.radius, "direction": if b.up { "up" } else { "down" },
+                "allowance": b.allowance, "length": b.length, "start": pt(&b.start), "end": pt(&b.end)});
+            // A bend that unfolds by a K-factor of its own says so; the rest unfold by `k_factor` above.
+            if let Some(k) = b.k_factor {
+                row["k_factor"] = json!(k);
+            }
+            row
         })
         .collect();
     let bend_zones: Vec<Value> = sk
@@ -2157,7 +2268,7 @@ fn flat_pattern(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let sk = surfaces_named(s, str_(p, "body"), cmd)?;
     sk.flat_matches_body()?;
-    at_design_rigor(s, || surface_flat_json_with_summary(&sk, summary))
+    at_design_rigor(s, || surface_flat_json_with_summary(&sk.shown(), summary))
 }
 
 /// `sheet.flat_pattern`'s reply for the sheet metal body `body` (else the last one): what the
@@ -2166,6 +2277,13 @@ pub(crate) fn flat_reply(s: &Session, body: Option<&str>, cmd: &str) -> Result<V
     let sk = surfaces_named(s, body, cmd)?;
     sk.flat_matches_body()?;
     at_design_rigor(s, || surface_flat_json(&sk))
+}
+
+/// The validated, shown exact sheet behind the flat reply, before display-only outline sampling.
+pub(crate) fn flat_sheet(s: &Session, body: Option<&str>, cmd: &str) -> Result<solidcraft_doc::SurfaceSheet> {
+    let sk = surfaces_named(s, body, cmd)?;
+    sk.flat_matches_body()?;
+    Ok(at_design_rigor(s, || sk.shown()))
 }
 
 /// The press-in hardware holes (#20112) [`flat_reply`] lists for the sheet metal body `body` (else the last
@@ -2186,7 +2304,7 @@ pub(crate) fn flat_hardware(s: &Session, body: Option<&str>, cmd: &str) -> Resul
 
 /// Runs `f` at the rigor of `s`'s design ("Certify geometry", as the application follows it): the
 /// flat outline's and the DXF's arc fits are proved when it is on and sampled when it is off.
-fn at_design_rigor<R>(s: &Session, f: impl FnOnce() -> R) -> R {
+pub(crate) fn at_design_rigor<R>(s: &Session, f: impl FnOnce() -> R) -> R {
     solidcraft_kernel::with_rigor(solidcraft_kernel::rigor::for_design(s.doc.certify_geometry), f)
 }
 
@@ -2828,7 +2946,7 @@ fn export_bend_table(s: &mut Session, p: &Value) -> Result<Value> {
                 quote(&sk.body),
                 quote(&sk.rule),
                 sk.thickness,
-                sk.k_factor,
+                b.k_factor.unwrap_or(sk.k_factor),
                 b.index,
                 b.angle_deg,
                 if b.up { "up" } else { "down" },

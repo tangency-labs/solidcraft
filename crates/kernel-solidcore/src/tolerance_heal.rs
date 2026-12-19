@@ -33,72 +33,11 @@ pub use solidcraft_kernel_api::heal_preference::{
 };
 pub(crate) use solidcraft_kernel_api::heal_preference::{held_current, within_held};
 
-/// What [`heal_tolerance_defects`] did.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ToleranceHeal {
-    /// Edges whose tolerance tightened around their original curves.
-    pub tightened_edges: usize,
-    /// Vertices whose tolerance tightened around their original points.
-    pub tightened_vertices: usize,
-    /// Edges squeezed into one of their vertices.
-    pub squeezed_edges: usize,
-    /// Edges re-ended at a vertex a squeeze kept.
-    pub re_ended_edges: usize,
-    /// Sliver faces between two coincident edges removed.
-    pub collapsed_faces: usize,
-    /// Consecutive coincident edge hairpins folded.
-    pub folded_hairpins: usize,
-    /// Valid-length edges whose degenerate UV trims were rebuilt.
-    pub rebuilt_trims: usize,
-    /// Pieces of no length cut out of edge curves.
-    pub cut_pieces: usize,
-    /// The largest certified distance any of those edits moved the part's boundary, mm.
-    pub largest_bound: f64,
-    /// Failed tests of the check before (the one that decided the heal) and after (SMLib's
-    /// check of the healed body as kept).
-    pub failed: [usize; 2],
-    /// For each face of the healed part, the face of the part it was.
-    pub face_source: Vec<usize>,
-    /// SMLib's check of the healed body as kept ([`crate::validation::failing_check`]): what
-    /// it fails, `None` when it passes. A caller that checks the same body reads it here
-    /// rather than checking again.
-    pub check: Option<CheckFailure>,
-}
-
-impl ToleranceHeal {
-    /// The heal in a line, for an import note or a repair report.
-    pub fn summary(&self) -> String {
-        let mut done = Vec::new();
-        if self.tightened_edges > 0 {
-            done.push(format!("tolerances tightened on {} edges and {} vertices", self.tightened_edges, self.tightened_vertices));
-        }
-        if self.squeezed_edges > 0 {
-            done.push(format!("{} edges shorter than their tolerance collapsed into their vertices", self.squeezed_edges));
-        }
-        if self.collapsed_faces > 0 {
-            done.push(format!("{} sliver faces between coincident edges removed", self.collapsed_faces));
-        }
-        if self.folded_hairpins > 0 {
-            done.push(format!("{} coincident edge hairpins folded", self.folded_hairpins));
-        }
-        if self.rebuilt_trims > 0 {
-            done.push(format!("{} degenerate UV trims rebuilt", self.rebuilt_trims));
-        }
-        if self.cut_pieces > 0 {
-            done.push(format!("{} curve pieces of no length cut out", self.cut_pieces));
-        }
-        format!(
-            "{} (nothing moved more than {:.2e} mm; no tolerance raised); SMLib's check fails {} tests, was {}",
-            done.join(", "),
-            self.largest_bound,
-            self.failed[1],
-            self.failed[0]
-        )
-    }
-}
-
 /// Why [`heal_tolerance_defects`] gave no answer ([`KernelError::Heal`]): the interface's.
 pub use solidcraft_kernel_api::HealFailure;
+
+/// What each heal did: the interface's.
+pub use solidcraft_kernel_api::op_values::{CurveCuspHeal, GapRepair, SeamHeal, ToleranceHeal};
 
 /// `body` healed of its tolerance-scale defects (module docs) and what was done, or `None`
 /// when there is nothing the heal can prove or its result would not be better (the body as it
@@ -227,53 +166,6 @@ fn tolerance_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<(
     Ok(Some((out, heal)))
 }
 
-/// What [`heal_curve_cusps`] did.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct CurveCuspHeal {
-    /// 3D edge curves trimmed to their edge intervals.
-    pub trimmed_edges: usize,
-    /// Edges split at interior cusps or sharp ends.
-    pub split_edges: usize,
-    /// Edges whose 3D curves were smoothly refitted within tolerance.
-    pub refit_edges: usize,
-    /// 2D UV trim curves rebuilt smoothly within tolerance.
-    pub healed_trims: usize,
-    /// Largest certified gap between a rebuilt UV trim and its 3D edge curve, mm.
-    pub largest_gap: f64,
-    /// Failed tests before (the deciding check) and after (SMLib's check of the healed body).
-    pub failed: [usize; 2],
-    /// For each face of the healed part, the face of the part it was.
-    pub face_source: Vec<usize>,
-    /// SMLib's check of the healed body as kept (`None` when it passes).
-    pub check: Option<CheckFailure>,
-}
-
-impl CurveCuspHeal {
-    /// The curve-cusp heal in a line, for an import note or a repair report.
-    pub fn summary(&self) -> String {
-        let mut done = Vec::new();
-        if self.trimmed_edges > 0 {
-            done.push(format!("{} edge curves trimmed", self.trimmed_edges));
-        }
-        if self.split_edges > 0 {
-            done.push(format!("{} cusp edges split", self.split_edges));
-        }
-        if self.refit_edges > 0 {
-            done.push(format!("{} cusp edges refitted within tolerance", self.refit_edges));
-        }
-        if self.healed_trims > 0 {
-            done.push(format!("{} UV trims rebuilt", self.healed_trims));
-        }
-        format!(
-            "{} (max trim gap {:.2e} mm; no tolerance raised); SMLib's check fails {} tests, was {}",
-            done.join(", "),
-            self.largest_gap,
-            self.failed[1],
-            self.failed[0]
-        )
-    }
-}
-
 /// Heals B-spline curve cusps (`SmBSplineCurve::Test #13` and `#14`) on `body` without raising any
 /// edge, vertex, or face tolerance, returning `None` when nothing can be healed or SMLib's check
 /// is not strictly improved.
@@ -372,62 +264,6 @@ fn curve_cusp_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<
         check,
     };
     Ok(Some((out, cusp_heal)))
-}
-
-/// What [`repair_bad_gaps`] did.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct GapRepair {
-    /// Vertices moved onto the center of their incident curve ends.
-    pub moved_vertices: usize,
-    /// Edges whose tolerances were grown to a certified edge-to-face gap bound.
-    pub grown_edges: usize,
-    /// Vertices whose tolerances were grown to cover certified vertex gaps or incident edge
-    /// tolerances.
-    pub grown_vertices: usize,
-    /// Edges whose 3D curve endpoints were snapped onto their vertices (with rebuilt UV trims).
-    pub snapped_edges: usize,
-    /// Edgeuses whose stale UV trim curves were rebuilt on failing loops.
-    pub rebuilt_trims: usize,
-    /// The largest certified gap covered, mm.
-    pub largest_gap: f64,
-    /// The largest entity record tolerance set, mm.
-    pub largest_tolerance: f64,
-    /// Failed tests of the check before (the one that decided the repair) and after (SMLib's
-    /// check of the repaired body as kept).
-    pub failed: [usize; 2],
-    /// SMLib's check of the repaired body as kept ([`crate::validation::failing_check`]): what
-    /// it fails, `None` when it passes.
-    pub check: Option<CheckFailure>,
-}
-
-impl GapRepair {
-    /// The bad-gap repair in a line, for a repair report.
-    pub fn summary(&self) -> String {
-        let mut done = Vec::new();
-        if self.moved_vertices > 0 {
-            done.push(format!("{} vertices re-centered", self.moved_vertices));
-        }
-        if self.grown_edges > 0 {
-            done.push(format!("{} edges covered", self.grown_edges));
-        }
-        if self.grown_vertices > 0 {
-            done.push(format!("{} vertices covered", self.grown_vertices));
-        }
-        if self.snapped_edges > 0 {
-            done.push(format!("{} edges snapped", self.snapped_edges));
-        }
-        if self.rebuilt_trims > 0 {
-            done.push(format!("{} trims rebuilt", self.rebuilt_trims));
-        }
-        format!(
-            "{} (largest certified gap {:.2e} mm, largest tolerance {:.2e} mm); SMLib's check fails {} tests, was {}",
-            done.join(", "),
-            self.largest_gap,
-            self.largest_tolerance,
-            self.failed[1],
-            self.failed[0]
-        )
-    }
 }
 
 /// Result of attempting `bad-gap` tolerance repair on a `Body`.
@@ -600,46 +436,6 @@ pub(crate) fn repair_bad_gaps_exempt(body: &Body, max_gap: f64, own: Option<&Che
         check: raw_check,
     };
     Ok(GapRepairOutcome::Healed(Box::new(out), gap_repair, repaired.face_source))
-}
-
-/// What [`heal_periodic_seams`] did.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct SeamHeal {
-    /// Periodic faces whose seam was rotated or reseamed clear of non-seam boundaries.
-    pub moved_seams: usize,
-    /// Partial analytic faces rebuilt on an open NURBS form with no seam.
-    pub opened_analytics: usize,
-    /// Periodic faces split cleanly at a new or relocated seam edge.
-    pub split_seams: usize,
-    /// Failed tests of SMLib's check before and after the heal.
-    pub failed: [usize; 2],
-    /// For each face of the healed body, the face index of the input body it came from.
-    pub face_source: Vec<usize>,
-    /// SMLib's check of the healed body as kept ([`crate::validation::failing_check`]): what
-    /// it fails, `None` when it passes.
-    pub check: Option<CheckFailure>,
-}
-
-impl SeamHeal {
-    /// The periodic-seam heal in a line, for a repair report or import note.
-    pub fn summary(&self) -> String {
-        let mut done = Vec::new();
-        if self.moved_seams > 0 {
-            done.push(format!("{} seams moved", self.moved_seams));
-        }
-        if self.opened_analytics > 0 {
-            done.push(format!("{} partial faces opened", self.opened_analytics));
-        }
-        if self.split_seams > 0 {
-            done.push(format!("{} faces split at seam", self.split_seams));
-        }
-        format!(
-            "{} (check fails {} tests now, was {})",
-            if done.is_empty() { "repaired".into() } else { done.join(", ") },
-            self.failed[1],
-            self.failed[0],
-        )
-    }
 }
 
 pub(crate) enum SeamHealOutcome {

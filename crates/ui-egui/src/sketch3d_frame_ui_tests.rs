@@ -612,6 +612,67 @@ fn spline3d_tool_fit_points_off_plane() {
 }
 
 #[test]
+fn undo_takes_back_the_last_point_of_a_3d_spline_before_a_curve() {
+    let (mut h, sketch) = box_and_3d_sketch("Spline3dUndoPoint");
+    h.app.start("sketch.spline3d");
+    h.frames(2);
+    // A missed click: the third point is wrong. Ctrl+Z takes back that point, not a curve, so
+    // the spline that finishes passes through the first two only.
+    for p in OFF_PLANE {
+        h.step(&json!({"click": {"world": p}})).unwrap();
+    }
+    h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+    h.frames(2);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let wires = &state.sketch(sketch).unwrap().sketch.wires;
+    assert_eq!(wires.len(), 1, "one spline, not undone as a whole");
+    assert_eq!(wires[0].fit.len(), 2, "the third point was taken back: {:?}", wires[0].fit);
+    for (fit, p) in wires[0].fit.iter().zip(OFF_PLANE) {
+        assert!(fit.dist(Vec3::new(p[0], p[1], p[2])) < 1e-6, "{:?}", wires[0].fit);
+    }
+    // With no point waiting, Ctrl+Z undoes the design as before: the spline goes.
+    h.app.start("sketch.spline3d");
+    h.frames(2);
+    h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+    h.frames(2);
+    let state = crate::open_meshing::session_world(&h.app.session);
+    assert!(state.sketch(sketch).unwrap().sketch.wires.is_empty(), "undo with no pending point removes the finished spline");
+}
+
+#[test]
+fn points_of_a_half_drawn_3d_spline_do_not_follow_a_switch_of_design() {
+    let (mut h, _sketch) = box_and_3d_sketch("Spline3dUndoOtherDesign");
+    h.app.start("sketch.spline3d");
+    h.frames(2);
+    h.step(&json!({"click": {"world": OFF_PLANE[0]}})).unwrap();
+    h.step(&json!({"click": {"world": OFF_PLANE[1]}})).unwrap();
+    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+    crate::documents::switch(&mut h.app, 0);
+    h.frames(2);
+    h.app.start("sketch.spline3d");
+    h.frames(2);
+    assert!(!crate::sketch3d::undo_spline_point(&h.app), "the other design's points are gone");
+}
+
+#[test]
+fn the_undo_button_takes_back_the_last_point_of_a_3d_spline_too() {
+    let (mut h, sketch) = box_and_3d_sketch("Spline3dUndoButton");
+    h.app.start("sketch.spline3d");
+    h.frames(2);
+    for p in OFF_PLANE {
+        h.step(&json!({"click": {"world": p}})).unwrap();
+    }
+    crate::toolbar::FileAction::Undo.run(&mut h.app);
+    h.frames(2);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let wires = &state.sketch(sketch).unwrap().sketch.wires;
+    assert_eq!(wires.len(), 1, "one spline, not undone as a whole");
+    assert_eq!(wires[0].fit.len(), 2, "the third point was taken back: {:?}", wires[0].fit);
+}
+
+#[test]
 fn point3d_tool_places_points_and_stays() {
     let (mut h, sketch) = box_and_3d_sketch("Point3dPicks");
     h.app.start("sketch.point3d");
@@ -1244,7 +1305,8 @@ fn a_tool_that_refuses_a_3d_line_does_not_keep_it_preselected() {
     // (`drop_gone_picks`) is what decides, not the seed: tools that refuse a 3D line drop it,
     // Parallel and Perpendicular keep it, and Coincident, which holds a 3D point on one (#30208).
     for (cmd, kept) in [
-        ("sketch.constraint.tangent", false),
+        ("sketch.constraint.concentric", false),
+        ("sketch.constraint.tangent", true),
         ("sketch.constraint.coincident", true),
         ("sketch.constraint.parallel", true),
         ("sketch.constraint.perpendicular", true),
@@ -1274,4 +1336,54 @@ fn a_3d_line_and_an_axis_selected_for_tangent_start_the_tool() {
     assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.constraint.tangent"), "the Tangent tool runs: {:?}", h.app.status);
     let state = crate::open_meshing::session_world(&h.app.session);
     assert!(state.sketch(sketch).unwrap().sketch.wire_constraints.is_empty());
+}
+
+#[test]
+fn tangent_takes_a_3d_line_and_a_2d_circle() {
+    let (mut h, sketch) = box_and_3d_sketch("Tan3d2d");
+    let circle = h.app.run("sketch.circle.center", json!({"center":[0, 0], "radius": 10})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    let line = h.app.run("sketch.line3d", json!({"points":[[-5, 14, 4], [10, 14, 4]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.frames(2);
+    h.app.start("sketch.constraint.tangent");
+    h.frames(2);
+    h.step(&json!({"click": {"world": [2.5, 14.0, 4.0]}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.tool.as_ref().map(|t| t.picks.clone()), Some(vec![line.clone()]), "{:?}", h.app.status);
+    h.step(&json!({"click": {"world": [0.0, 10.0, 0.0]}})).unwrap();
+    h.frames(2);
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let sk = &state.sketch(sketch).unwrap().sketch;
+    assert!(
+        sk.wire_constraints.iter().any(|c| matches!(
+            &c.kind,
+            solidcraft_engine::sketch::WireConstraintKind::TangentCurve { curve, target, .. } if curve == &line && target == &circle
+        )),
+        "expected TangentCurve({line}, {circle}): {:?}",
+        sk.wire_constraints
+    );
+}
+
+#[test]
+fn perpendicular_takes_a_preselected_3d_line_and_a_planar_face() {
+    let (mut h, sketch) = box_and_3d_sketch("Perp3dFace");
+    let line = h.app.run("sketch.line3d", json!({"points":[[5, 5, 12], [12, 8, 20]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.frames(2);
+    h.app.session.selection = vec![solidcraft_engine::Sel::SketchCurve { id: line.clone(), sketch: None }];
+    h.app.start("sketch.constraint.perpendicular");
+    h.frames(2);
+    // Click on the top face of the box (corner [10,0,5], length 10, width 10, height 5).
+    h.step(&json!({"click": {"world": [15.0, 5.0, 10.0]}})).unwrap();
+    h.frames(2);
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let sk = &state.sketch(sketch).unwrap().sketch;
+    assert!(
+        sk.wire_constraints
+            .iter()
+            .any(|c| matches!(&c.kind, solidcraft_engine::sketch::WireConstraintKind::PerpendicularToPlane { line: l, .. } if l == &line)),
+        "expected PerpendicularToPlane: {:?} / {:?}",
+        sk.wire_constraints,
+        h.app.status
+    );
+    let d = wire_direction(&h, sketch, &line);
+    assert!(d.x.abs() < 1e-6 && d.y.abs() < 1e-6 && d.z.abs() > 0.999, "line perpendicular to top face: {d:?}");
 }
