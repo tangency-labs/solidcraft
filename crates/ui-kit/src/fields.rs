@@ -10,6 +10,8 @@ use egui::{Response, RichText, Ui, vec2};
 use solidcraft_theme::Tokens;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
+mod tsx;
+
 /// One alignment policy for every kit text input. Align the galley itself rather than
 /// approximating font metrics with integer margins (Plex Mono and Sans differ).
 pub(super) fn text_input(edit: egui::TextEdit<'_>) -> egui::TextEdit<'_> {
@@ -2519,9 +2521,14 @@ pub struct Slider {
     pub off_endpoint: bool,
 }
 
-/// A plain code buffer. A fresh ID for each file keeps keyboard undo local to it.
+/// A TSX buffer. A fresh ID for each file keeps keyboard undo local to it.
 pub fn source_field(ui: &mut Ui, id: egui::Id, value: &mut String) -> Response {
-    let edit = egui::TextEdit::multiline(value).id(id).code_editor().desired_width(ui.available_width()).desired_rows(16);
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let mut layout = |ui: &Ui, text: &dyn egui::TextBuffer, wrap: f32| {
+        let job = tsx::highlight(text.as_str(), &font, wrap, &Tokens::get());
+        ui.fonts_mut(|fonts| fonts.layout_job(job))
+    };
+    let edit = egui::TextEdit::multiline(value).id(id).code_editor().desired_width(ui.available_width()).desired_rows(16).layouter(&mut layout);
     let mut response = scroll_text_edit(ui, row_height() * 16.0, true, edit);
     super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINES);
     publish(ui, &response, egui::Role::TextInput);
