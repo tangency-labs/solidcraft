@@ -331,8 +331,12 @@ fn a_drawing_item_is_saved_only_when_its_object_is_in_the_open_drawing() {
     let saved = s.execute("named_selection.save", &json!({"name": "Sheet", "items": [item]}));
     assert!(saved.is_err(), "saved {item} with no drawing open: {saved:?}");
     assert!(s.doc.named_selections.is_empty());
-    // With the drawing open, its own object is kept (and the same item moved to a missing object is not).
-    let (mut s, [front, ..], _, _, drawing) = crate::cmd::delete::sheet_objects();
+    // With a drawing open, its own object is kept, and a number that is no object of it is not.
+    run(&mut s, "solid.box", json!({"length": 100, "width": 80, "height": 20, "body_name": "Plate"}));
+    run(&mut s, "drawing.create", json!({}));
+    let front = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 180]}))["view"].clone();
+    let drawing = s.open_drawing.unwrap();
+    let front = solidcraft_doc::ids::decode(front.as_str().unwrap()).unwrap();
     let item = |object: u64| {
         json!({"type": "drawing", "drawing": solidcraft_doc::ids::encode(drawing), "object": solidcraft_doc::ids::encode(object)})
     };
