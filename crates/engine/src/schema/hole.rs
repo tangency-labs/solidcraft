@@ -177,6 +177,10 @@ pub struct HoleParams {
     /// bodies at `position` (the shown ones while some are hidden).
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// Upstream features whose live created or modified bodies are dynamically drilled alongside
+    /// `targets`.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// The body the position was picked on: the point is read in that body's frame (a moved
     /// component's). With `from_position` (or a position off every face in a component) and no
     /// `targets`, the body to drill.

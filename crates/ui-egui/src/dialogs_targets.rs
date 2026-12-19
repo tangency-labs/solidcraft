@@ -217,10 +217,11 @@ pub(crate) fn sync(s: &Session, d: &mut Dialog) {
         return;
     };
     let items = d.inputs.get(at).map(|i| i.items.body_names()).unwrap_or_default();
+    let has_features = d.inputs.get(at).is_some_and(|i| i.items.iter().any(|sel| matches!(sel, Sel::Feature { .. })));
     let picks = to_picks(d);
     let join = operation == crate::op_auto::JOIN;
     let auto = &mut d.auto_targets;
-    if items.is_empty() {
+    if items.is_empty() && !has_features {
         // Cleared (or stored empty): All, and the window puts nothing back in.
         if auto.by_hand || !auto.added.is_empty() {
             auto.cleared = true;
@@ -232,7 +233,7 @@ pub(crate) fn sync(s: &Session, d: &mut Dialog) {
             auto.key = None;
             return;
         }
-    } else if !auto.by_hand && items != auto.added {
+    } else if !auto.by_hand && (has_features || items != auto.added) {
         auto.by_hand = true;
         auto.cleared = false;
         auto.to_key = picks.clone().map(|pick| Some((pick, join)));
@@ -418,14 +419,16 @@ pub(crate) fn set_input(inputs: &mut Vec<SelInput>, active: &mut usize, extra: &
 pub(crate) fn seed_edit(d: &mut Dialog, f: &Feature) {
     let Some(operation) = operation(&d.kind) else { return };
     let (targets, to_body_apart) = stored_targets(&f.kind);
-    let target_features = f.kind.target_features();
+    let target_features = f.all_target_features();
     let targets: Vec<String> = targets.iter().map(|name| name.0.clone()).collect();
     let participants = &f.participants;
     // Every body, or every body of one part: All in the box, kept as stored.
     let scope = participants.iter().any(|b| b == "*") || f.part_scope().is_some();
+    let names =
+        if targets.is_empty() && !scope && (!f.participant_features.is_empty() || target_features.is_empty()) { participants } else { &targets };
     if !changes_bodies(operation) {
-        if !targets.is_empty() {
-            d.extra.insert("targets".into(), json!(targets));
+        if !names.is_empty() {
+            d.extra.insert("targets".into(), json!(names));
         }
         if !target_features.is_empty() {
             d.extra.insert("target_features".into(), json!(target_features));
@@ -434,7 +437,6 @@ pub(crate) fn seed_edit(d: &mut Dialog, f: &Feature) {
     }
     set_input(&mut d.inputs, &mut d.active, &mut d.extra, operation);
     if let Some(input) = d.inputs.iter_mut().find(|i| i.label == TARGETS) {
-        let names = if targets.is_empty() && target_features.is_empty() && !scope { participants } else { &targets };
         input.items = names
             .iter()
             .filter(|b| *b != "*")
