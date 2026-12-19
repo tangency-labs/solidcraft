@@ -11399,6 +11399,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             crate::loft_handles::shape_params(&d.extra, count, &mut p);
             // Each end's continuity, as the dialog shows it (#20545).
             p["continuity"] = json!(continuity.map(solidcraft_engine::kernel::Continuity::as_str));
+            // Keep circle start points, saved only when ticked.
+            if d.extra.get("keep_circle_starts").and_then(Value::as_bool) == Some(true) {
+                p["keep_circle_starts"] = json!(true);
+            }
             ("solid.loft", p)
         }
         Kind::Sweep { operation, opts } => {
@@ -15434,7 +15438,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::Loft { sections, operation, rails, rail_fit, centerline, connectors, leave, continuity, .. } => {
+        FeatureKind::Loft { sections, operation, rails, rail_fit, centerline, connectors, leave, continuity, keep_circle_starts, .. } => {
             let mut d = start("solid.loft")?;
             let tangent = sections.iter().any(|sec| sec.point.is_some() && sec.tip == solidcraft_engine::doc::LoftTip::Tangent);
             d.kind = Kind::Loft {
@@ -15461,6 +15465,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     .collect();
             }
             crate::loft_handles::restore(&mut d.extra, connectors, leave);
+            if *keep_circle_starts {
+                d.extra.insert("keep_circle_starts".into(), json!(true));
+            }
             d
         }
         FeatureKind::Sweep {

@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.loft_keep_circle_starts": "Keep circle start points",
+    "ui.loft_keep_circle_starts_tip": "Off: each circle starts in line with the circle before, so the walls between circles do not twist. On: each circle keeps the start point it was drawn from, so circles drawn at different angles twist the walls (a ruled loft between circles a quarter turn apart is a hyperboloid)."
+  },
+  "ar": {
+    "ui.loft_keep_circle_starts": "الاحتفاظ بنقاط بداية الدوائر",
+    "ui.loft_keep_circle_starts_tip": "عند الإيقاف: تبدأ كل دائرة على استقامة الدائرة السابقة، فلا تلتوي الجدران بين الدوائر. عند التشغيل: تحتفظ كل دائرة بنقطة البداية التي رُسمت منها، فتلتوي الجدران بين دوائر مرسومة بزوايا مختلفة (التشكيل المسطّر بين دائرتين بينهما ربع دورة يعطي مجسّمًا زائديًا)."
+  },
+  "de": {
+    "ui.loft_keep_circle_starts": "Kreis-Startpunkte beibehalten",
+    "ui.loft_keep_circle_starts_tip": "Aus: Jeder Kreis beginnt auf einer Linie mit dem vorherigen Kreis, sodass sich die Wände zwischen Kreisen nicht verdrehen. Ein: Jeder Kreis behält den Startpunkt, an dem er gezeichnet wurde, sodass Kreise mit unterschiedlichen Winkeln die Wände verdrehen (ein Regelflächen-Loft zwischen um eine Vierteldrehung versetzten Kreisen ist ein Hyperboloid)."
+  },
+  "he": {
+    "ui.loft_keep_circle_starts": "שמירת נקודות ההתחלה של המעגלים",
+    "ui.loft_keep_circle_starts_tip": "כבוי: כל מעגל מתחיל בקו אחד עם המעגל הקודם, כך שהדפנות בין המעגלים אינן מתפתלות. מופעל: כל מעגל שומר את נקודת ההתחלה שממנה צויר, כך שמעגלים שצוירו בזוויות שונות מפתלים את הדפנות (לופט ישר בין מעגלים ברבע סיבוב זה מזה הוא היפרבולואיד)."
+  },
+  "ja": {
+    "ui.loft_keep_circle_starts": "円の始点を保持",
+    "ui.loft_keep_circle_starts_tip": "オフ: 各円は前の円にそろえて始まるため、円の間の壁はねじれません。オン: 各円は描いたときの始点を保つため、異なる角度で描いた円の間では壁がねじれます(4分の1回転ずれた円の間の直線ロフトは双曲面になります)。"
+  },
+  "ko": {
+    "ui.loft_keep_circle_starts": "원 시작점 유지",
+    "ui.loft_keep_circle_starts_tip": "끄기: 각 원이 이전 원에 맞춰 시작하므로 원 사이의 벽이 비틀리지 않습니다. 켜기: 각 원이 그려진 시작점을 유지하므로 다른 각도로 그린 원 사이의 벽이 비틀립니다(4분의 1 회전 어긋난 원 사이의 직선 로프트는 쌍곡면이 됩니다)."
+  },
+  "vi": {
+    "ui.loft_keep_circle_starts": "Giữ điểm bắt đầu của đường tròn",
+    "ui.loft_keep_circle_starts_tip": "Tắt: mỗi đường tròn bắt đầu thẳng hàng với đường tròn trước, nên thành giữa các đường tròn không bị xoắn. Bật: mỗi đường tròn giữ điểm bắt đầu khi được vẽ, nên các đường tròn vẽ ở góc khác nhau làm xoắn thành (loft kẻ thẳng giữa hai đường tròn lệch một phần tư vòng là một hyperboloid)."
+  },
+  "zh": {
+    "ui.loft_keep_circle_starts": "保留圆的起点",
+    "ui.loft_keep_circle_starts_tip": "关闭：每个圆的起点与前一个圆对齐，圆之间的壁不会扭转。开启：每个圆保留绘制时的起点，以不同角度绘制的圆之间的壁会扭转（相差四分之一圈的两个圆之间的直纹放样是单叶双曲面）。"
+  }
+}

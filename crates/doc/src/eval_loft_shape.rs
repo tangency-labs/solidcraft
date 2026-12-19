@@ -173,6 +173,30 @@ pub(crate) fn kernel_shape(connectors: &[LoftConnector], leave: &[Option<LoftEnd
     Ok(kernel::LoftShape { connectors, leave: kernel_leave(leave), ..Default::default() })
 }
 
+/// Keep circle start points on a loft with no connector given: where every section is one whole
+/// sketch circle, a connector through each circle's start (the fraction 0 of its parameter), so
+/// the walls pair the circles start to start and a circle drawn from another angle twists them.
+/// `None` where any section is not one whole circle: its starts are paired as without the choice.
+pub(crate) fn circle_start_connector(sections: &[ShapeSection]) -> Option<LoftConnector> {
+    let points = sections
+        .iter()
+        .map(|sec| {
+            let length: f64 = sec.segs.iter().map(|s| s.length()).sum();
+            let tol = on_section_tolerance(sec.segs);
+            sec.ss.sketch.curves.iter().enumerate().find_map(|(ci, c)| {
+                let solidcraft_sketch::CurveKind::Circle { r, .. } = c.kind else { return None };
+                if c.construction || !((std::f64::consts::TAU * r - length).abs() <= tol) {
+                    return None;
+                }
+                let start = on_curve(&curve_pieces(sec.ss, ci), 0.0)?;
+                let (_, distance) = kernel::loft_section_point(&sec.ss.plane, sec.segs, sec.ss.plane.to_world(start)).ok()??;
+                (distance <= tol).then(|| LoftConnectorPoint { curve: c.id.clone(), at: 0.0 })
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(LoftConnector { points })
+}
+
 /// [`kernel_shape`] for the handles, which show what they can: the connectors that resolve, the
 /// place of each in `connectors`, and why each other one is left out.
 fn kernel_shape_kept(
