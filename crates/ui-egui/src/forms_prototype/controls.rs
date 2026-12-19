@@ -29,7 +29,8 @@ pub(super) struct Fields {
     operation: usize,
     component_name: String,
     projection_direction: usize,
-    projection_controls: bool,
+    /// Align points acts on control points (Flatten, Straighten, Pull).
+    pub(super) projection_controls: bool,
 }
 impl Default for Fields {
     fn default() -> Self {
@@ -535,6 +536,11 @@ pub(super) fn project(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
         }
     });
+    let r = crate::ui_kit::button(ui, tr!(app, "forms.pull.pull_button"), crate::ui_kit::Button::Normal);
+    crate::scenario::publish_handle("forms_pull", r.rect.center());
+    if r.clicked() {
+        action = Some(tool_panel::Mode::Pull);
+    }
     if let Some(mode) = action {
         tool_panel::start(app, mode);
     }
