@@ -2556,11 +2556,7 @@ impl SolveApp {
         selected_before: Vec<solidcraft_engine::Sel>,
         r: Result<Value, String>,
     ) -> Result<Value, String> {
-        // An Undo offered by the last toast is stale once another command changed the design.
-        if self.status_undo && revision != self.session.revision {
-            self.status_undo = false;
-            self.status = None;
-        }
+        self.drop_stale_undo(revision);
         let done = self.command_completed_with_params(id, Some(params), r);
         if done.is_ok()
             && id == "view.navigate"
@@ -2604,6 +2600,15 @@ impl SolveApp {
             }
         }
         done
+    }
+
+    /// An Undo offered by the last toast is stale once another command changed the design, which
+    /// stood at `revision` before it.
+    pub(crate) fn drop_stale_undo(&mut self, revision: u64) {
+        if self.status_undo && revision != self.session.revision {
+            self.status_undo = false;
+            self.status = None;
+        }
     }
 
     /// Host effects shared by directly executed and already evaluated commands.
