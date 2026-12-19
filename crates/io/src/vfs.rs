@@ -1596,6 +1596,25 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A new file's device or network path, and a write into a folder granted for reading only,
+    /// count as refused paths like every other refusal of an agent's scope, so a plugin's run
+    /// ends over them (#25682).
+    #[test]
+    fn a_refused_new_design_path_and_a_read_only_write_count_as_refused() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-vfs-write-count-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inside = dir.join("new.txt").to_string_lossy().into_owned();
+        let scope = super::PathScope::new([dir.clone()]).with_read_only(vec![dir.clone()]);
+        super::scoped(Some(scope), || {
+            let before = super::refused_paths();
+            assert!(super::check_new_design_path(r"\\.\pipe\part.solidcraft", None).is_err());
+            assert_eq!(super::refused_paths(), before + 1, "a device path");
+            assert!(super::check_not_read_only(&inside).is_err());
+            assert_eq!(super::refused_paths(), before + 2, "a write into a read-only folder");
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A design's link to a network location not allowed is never resolved to see whether it is
     /// an open design (Edit in Place asks that before the "network location" question), nor the
     /// file a file command moves or trashes (#27594).
