@@ -97,6 +97,7 @@ pub const DOCUMENTED: &[&str] = &[
     "form.blend.export",
     "form.blend.import",
     "form.extrude",
+    "form.loft",
     "form.pipe",
     "form.prototype.close",
     "form.prototype.commit",

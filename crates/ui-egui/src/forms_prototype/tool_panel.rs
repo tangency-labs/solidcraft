@@ -18,6 +18,7 @@ pub(super) enum Mode {
     Extrude,
     Fill,
     Flatten,
+    Loft,
     MakeSymmetric,
     Match,
     Pipe,
@@ -38,6 +39,7 @@ impl Mode {
             Self::Extrude => "cmd.form.extrude",
             Self::Fill => "forms.prototype.fill_hole",
             Self::Flatten => "forms.prototype.flatten",
+            Self::Loft => "cmd.form.loft",
             Self::MakeSymmetric => "forms.symmetry.make_symmetric",
             Self::Match => "forms.prototype.match",
             Self::Pipe => "cmd.form.pipe",
@@ -52,7 +54,7 @@ impl Mode {
     }
     /// The tools whose source is sketch curves or picked CAD edges.
     fn curve_source(self) -> bool {
-        matches!(self, Self::Pipe | Self::Extrude | Self::Revolve)
+        matches!(self, Self::Pipe | Self::Extrude | Self::Revolve | Self::Loft)
     }
 }
 struct Pending {
@@ -2093,6 +2095,70 @@ mod tests {
         app.forms_prototype.tool_panel = Some(state);
         cancel(&mut app);
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), sculpted);
+    }
+    #[test]
+    fn loft_rows_take_a_sketch_for_each_section_and_keep_the_sections_of_a_reopened_form() {
+        use solidcraft_engine::doc::forms::Generator;
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let mut square = |name: &str, offset: f64, half: f64| {
+            let sketch =
+                app.session.execute("sketch.create", &json!({"plane":"XY","offset":offset,"name":name})).unwrap()["sketch"].as_u64().unwrap();
+            app.session.execute("sketch.rectangle.two_point", &json!({"p0":[-half,-half],"p1":[half,half]})).unwrap();
+            app.session.execute("sketch.finish", &json!({})).unwrap();
+            sketch
+        };
+        let (base, middle, top) = (square("Base", 0.0, 20.0), square("Middle", 10.0, 15.0), square("Top", 30.0, 10.0));
+        app.start("form.loft");
+        assert!(app.dialog.is_none());
+        let original = app.session.forms_prototype.as_ref().unwrap().definition();
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        assert!(state.mode == Mode::Loft);
+        // A new loft offers the first two sketches, each whole, with the defaults of the fields.
+        assert_eq!(pipe_panel::loft_rows_for_test(&state), [Some(base), Some(middle)]);
+        let given = params(&app, &state).unwrap();
+        let expected = json!({"segments":16,"layers":16,"corner_angle":30.0,"caps":true,"regenerate":false,
+            "sections":[{"sketch":base},{"sketch":middle}]});
+        assert_eq!(given, json!({"loft":expected}));
+        // Three sections, eight around and four along, typed as expressions.
+        pipe_panel::set_loft_rows_for_test(&mut state, &[base, middle, top]);
+        pipe_panel::set_loft_field_for_test(&mut state, "segments", "2 * 4");
+        pipe_panel::set_loft_field_for_test(&mut state, "layers", "4");
+        let given = params(&app, &state).unwrap();
+        assert_eq!(given["loft"]["sections"], json!([{"sketch":base},{"sketch":middle},{"sketch":top}]));
+        assert_eq!((&given["loft"]["segments"], &given["loft"]["layers"]), (&json!(8), &json!(4)));
+        app.forms_prototype.tool_panel = Some(state);
+        // Five rings of 8 and a cap of 2 by 2 quads with one control inside at each end.
+        let form = preview(&mut app, given);
+        assert!(matches!(form.pipe.as_ref().unwrap().generator, Some(Generator::Loft(_))));
+        assert_eq!((form.cage.points.len(), form.cage.faces.len()), (5 * 8 + 2, 4 * 8 + 2 * 4));
+        // A value out of the range of its field, and a row without a sketch, are refused before
+        // they are sent.
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        for (field, wrong, right) in [("segments", "2", "8"), ("layers", "0", "4"), ("layers", "65", "4"), ("corner_angle", "0", "30")] {
+            pipe_panel::set_loft_field_for_test(&mut state, field, wrong);
+            assert_eq!(params(&app, &state).unwrap_err(), tr!(app, "forms.prototype.invalid_number"), "{field} {wrong}");
+            pipe_panel::set_loft_field_for_test(&mut state, field, right);
+            assert!(params(&app, &state).is_ok(), "{field} {right}");
+        }
+        pipe_panel::set_loft_rows_for_test(&mut state, &[base]);
+        assert_eq!(params(&app, &state).unwrap_err(), tr!(app, "forms.loft.sections_required"));
+        app.forms_prototype.tool_panel = Some(state);
+        cancel(&mut app);
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), original);
+
+        // Reopened, the rows read the Form's sections, and while they do none are sent: the
+        // command keeps the Form's as they are saved.
+        app.session.execute("form.loft", &json!({"sections":[{"sketch":base},{"sketch":top}],"layers":3})).unwrap();
+        start(&mut app, Mode::Loft);
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        assert_eq!(pipe_panel::loft_rows_for_test(&state), [Some(base), Some(top)]);
+        let given = params(&app, &state).unwrap();
+        assert!(given["loft"].get("sections").is_none(), "{given}");
+        assert_eq!(given["loft"]["layers"], 3);
+        pipe_panel::set_loft_rows_for_test(&mut state, &[base, middle, top]);
+        assert_eq!(params(&app, &state).unwrap()["loft"]["sections"].as_array().unwrap().len(), 3);
+        app.forms_prototype.tool_panel = Some(state);
+        cancel(&mut app);
     }
     #[test]
     fn pipe_panel_requires_reselection_for_missing_saved_sketches_and_edges() {

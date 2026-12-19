@@ -14,6 +14,7 @@ pub mod pipe_network;
 pub mod primitives;
 pub mod profile_cage;
 pub mod profile_extrusion;
+pub mod profile_loft;
 pub mod profile_revolution;
 pub mod projection;
 pub mod smooth;

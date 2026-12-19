@@ -27,7 +27,7 @@ pub use association::{MatchRequest, Matching, NamedEdge, SupportRef, match_openi
 pub(crate) use capping::cap;
 pub use collapse::{PreparedBoundaryCollapse, author_boundary_collapse, prepare_boundary_collapse};
 pub use edge_curve::{EdgeCurve, edge_curves};
-pub use pipe::{Generator, Pipe, PipeSource, Revolve, SourceModel};
+pub use pipe::{Generator, Loft, Pipe, PipeSource, Revolve, SourceModel};
 pub use placement::Placement;
 pub(crate) use planar_wall::build as build_planar_wall;
 pub use planar_wall::can_build_planar_wall;
@@ -1179,6 +1179,179 @@ mod tests {
         );
         assert!(record(json!({"revolve": {"axis": {"point": [0, 0, 0]}, "settings": {}}})).is_err());
         assert!(record(json!({"sweep": {}})).is_err());
+    }
+    #[test]
+    fn a_loft_generator_follows_every_section_and_saves_them_beside_the_source() {
+        use crate::walk::{Geo, Ref, Walk};
+        use serde_json::json;
+        use solidcraft_feature_forms::{pipe_network::PipeSettings, profile_loft::LoftSettings};
+        use solidcraft_kernel::api::{Plane, Vec2, Vec3};
+        // A circle of radius 10 about the Z axis in sketch 7 on XY and in sketch 8 on the plane
+        // 30 mm above it.
+        let circle = |feature: u64, z: f64| {
+            let mut sketch = solidcraft_sketch::Sketch::new();
+            sketch.add_circle(Vec2::new(0.0, 0.0), 10.0, None, Some("rim")).unwrap();
+            let report = solidcraft_sketch::solve(&mut sketch);
+            crate::SolvedSketch {
+                feature,
+                name: format!("Section {feature}"),
+                plane: Plane { origin: Vec3::new(0.0, 0.0, z), ..Plane::XY },
+                sketch,
+                report,
+                profiles: Vec::new(),
+                profiles_3d: Vec::new(),
+                ends: Default::default(),
+            }
+        };
+        let (low, high) = (circle(7, 0.0), circle(8, 30.0));
+        let pipe = Pipe {
+            source: PipeSource::from_sketch(&low, &[]).unwrap(),
+            settings: PipeSettings::default(),
+            follow_path: true,
+            generator: Some(Generator::Loft(Loft {
+                sections: vec![PipeSource::from_sketch(&high, &[]).unwrap()],
+                settings: LoftSettings::default(),
+            })),
+        };
+        let doc = crate::Document::default();
+        let mut state = crate::ModelState::default();
+        state.sketches.push(std::sync::Arc::new(low));
+        state.sketches.push(std::sync::Arc::new(high));
+        let built = pipe.rebuild(&SourceModel::new(&doc, 0, &state)).unwrap();
+        // Seventeen rings of 16 and two caps of 4 by 4 quads with 3 by 3 controls inside; a
+        // generator has no pipe segments.
+        assert_eq!((built.cage.points.len(), built.cage.faces.len()), (17 * 16 + 2 * 9, 16 * 16 + 2 * 16));
+        assert!(built.segments.is_empty());
+        let reach = |cage: &Cage, of: fn(&Vec3) -> f64| {
+            cage.points.iter().map(of).fold([f64::MAX, f64::MIN], |[low, high], value| [low.min(value), high.max(value)])
+        };
+        let [bottom, top] = reach(&built.cage, |p| p.z);
+        assert!(bottom.abs() < 1e-9 && (top - 30.0).abs() < 1e-9, "{bottom} {top}");
+        // A ring's controls lie outside the circle they round off to, 3 / (2 + cos 22.5 degrees)
+        // = 1.026034 of its radius.
+        let [low_x, high_x] = reach(&built.cage, |p| p.x);
+        assert!((low_x + 10.2603).abs() < 1e-3 && (high_x - 10.2603).abs() < 1e-3, "{low_x} {high_x}");
+        // The cage follows the second sketch: at radius 20 the top ring reaches 20.52 mm out.
+        let solved = std::sync::Arc::make_mut(&mut state.sketches[1]);
+        let solidcraft_sketch::CurveKind::Circle { r, .. } = &mut solved.sketch.curves[0].kind else { panic!("circle") };
+        *r = 20.0;
+        let model = SourceModel::new(&doc, 0, &state);
+        let wider = pipe.recompute(&built.cage, &model).unwrap();
+        let [_, high_x] = reach(&wider, |p| p.x);
+        assert!((high_x - 20.5207).abs() < 1e-3, "{high_x}");
+        let mut frozen = pipe.clone();
+        frozen.follow_path = false;
+        assert_eq!(frozen.recompute(&built.cage, &model).unwrap(), built.cage);
+        // Without the second sketch there is no loft, and the refusal names the section.
+        let mut alone = state.clone();
+        alone.sketches.truncate(1);
+        let error = pipe.rebuild(&SourceModel::new(&doc, 0, &alone)).err().unwrap().to_string();
+        assert!(error.contains("section 2: the section's sketch is missing"), "{error}");
+        // The same sources are every section in order, whatever the settings.
+        fn loft_of(pipe: &mut Pipe) -> &mut Loft {
+            let Some(Generator::Loft(loft)) = &mut pipe.generator else { panic!("a loft") };
+            loft
+        }
+        let mut other = pipe.clone();
+        loft_of(&mut other).settings.segments = 8;
+        assert!(pipe.same_sources(&other));
+        loft_of(&mut other).sections[0] = PipeSource::Sketch { sketch: crate::SketchId(9), curves: vec!["rim".into()] };
+        assert!(!pipe.same_sources(&other));
+        loft_of(&mut other).sections.clear();
+        assert!(!pipe.same_sources(&other) && !other.same_sources(&pipe));
+        // The Form names both sketches, and a rename reaches both.
+        let mut definition = Definition {
+            imported: None,
+            pipe: Some(Box::new(pipe.clone())),
+            profile: None,
+            matching: None,
+            placement: Default::default(),
+            cage: built.cage.clone(),
+            parameters: Parameters::default(),
+            symmetry: None,
+            hierarchy: None,
+            frozen: Default::default(),
+        };
+        let names = |definition: &Definition| {
+            let mut named = Vec::new();
+            definition.walk_refs(&mut |item| {
+                if let Ref::Sketch(sketch) = item {
+                    named.push(sketch.0);
+                }
+            });
+            named
+        };
+        assert_eq!(names(&definition), [7, 8]);
+        definition.walk_refs_mut(&mut |item| {
+            if let Ref::Sketch(sketch) = item {
+                sketch.0 += 100;
+            }
+        });
+        assert_eq!(names(&definition), [107, 108]);
+        // A section of CAD edges has its picks walked and carried as the source's are.
+        let edges = PipeSource::Edges { body: "Body 1".into(), edges: vec![NamedEdge { name: "f3:e1".into(), pick: Vec3::new(1.0, 2.0, 3.0) }] };
+        let mut on_body =
+            Pipe { generator: Some(Generator::Loft(Loft { sections: vec![edges], settings: LoftSettings::default() })), ..pipe.clone() };
+        let mut picks = Vec::new();
+        on_body.walk_geometry(&mut |item| {
+            if let Geo::Pos(pick) = item {
+                picks.push(*pick);
+            }
+        });
+        assert_eq!(picks, [Vec3::new(1.0, 2.0, 3.0)]);
+        let shifted = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.5, 0.0, 0.0, 1.0]];
+        on_body.transform_picks(&shifted);
+        let moved = on_body.sources().find_map(|source| match source {
+            PipeSource::Edges { edges, .. } => edges.first().map(|edge| edge.pick),
+            PipeSource::Sketch { .. } => None,
+        });
+        assert_eq!(moved, Some(Vec3::new(1.5, 2.0, 3.0)));
+        on_body.walk_geometry_mut(&mut |item| {
+            if let Geo::Pos(pick) = item {
+                pick.z = 9.0;
+            }
+        });
+        let Some(Generator::Loft(loft)) = &on_body.generator else { panic!("a loft") };
+        let PipeSource::Edges { edges, .. } = &loft.sections[0] else { panic!("edges") };
+        assert_eq!(edges[0].pick, Vec3::new(1.5, 2.0, 9.0));
+        // The generator is saved beside the source, without the pipe settings it does not read.
+        let saved = serde_json::to_value(&pipe).unwrap();
+        let expected = json!({
+            "source": {"kind": "sketch", "sketch": 7, "curves": ["rim"]},
+            "follow_path": true,
+            "generator": {"loft": {
+                "sections": [{"kind": "sketch", "sketch": 8, "curves": ["rim"]}],
+                "settings": {"segments": 16, "layers": 16, "corner_angle": 30.0, "caps": true}
+            }}
+        });
+        assert_eq!(saved, expected);
+        assert_eq!(serde_json::from_value::<Pipe>(saved).unwrap(), pipe);
+        // A loft joins 2 to 32 sections, with settings in range; a record without its sections,
+        // or with a key it does not know, is not read.
+        let section = PipeSource::Sketch { sketch: crate::SketchId(8), curves: vec!["rim".into()] };
+        let lofted = |sections: usize, settings: LoftSettings| Pipe {
+            generator: Some(Generator::Loft(Loft { sections: vec![section.clone(); sections], settings })),
+            ..pipe.clone()
+        };
+        assert!(lofted(31, LoftSettings::default()).validate().is_ok());
+        for sections in [0, 32] {
+            let error = lofted(sections, LoftSettings::default()).validate().unwrap_err().to_string();
+            assert!(error.contains(&format!("joins 2 to 32 sections, and {} were given", sections + 1)), "{error}");
+        }
+        let error = lofted(1, LoftSettings { segments: 2, ..LoftSettings::default() }).validate().unwrap_err().to_string();
+        assert!(error.contains("3 to 256 segments around the sections"), "{error}");
+        // A further section is checked as the source is: one that names no curve is refused.
+        let mut empty = lofted(1, LoftSettings::default());
+        let Some(Generator::Loft(loft)) = &mut empty.generator else { panic!("a loft") };
+        loft.sections[0] = PipeSource::Sketch { sketch: crate::SketchId(8), curves: Vec::new() };
+        let error = empty.validate().unwrap_err().to_string();
+        assert!(error.contains("1..128 distinct bounded curve identities"), "{error}");
+        let source = json!({"kind": "sketch", "sketch": 7, "curves": ["rim"]});
+        let record =
+            |generator: serde_json::Value| serde_json::from_value::<Pipe>(json!({"source": source, "follow_path": true, "generator": generator}));
+        assert!(record(json!({"loft": {"sections": [source], "settings": {}}})).is_ok());
+        assert!(record(json!({"loft": {"settings": {}}})).unwrap_err().to_string().contains("missing field `sections`"));
+        assert!(record(json!({"loft": {"sections": [], "settings": {}, "rails": []}})).unwrap_err().to_string().contains("unknown field `rails`"));
     }
     #[test]
     fn network_pipe_build_covers_the_prepared_chains_once_in_requested_order() {

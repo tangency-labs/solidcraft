@@ -213,6 +213,7 @@ pub(super) fn sculpted(pipe: &Pipe) -> EngineError {
     error(match pipe.generator {
         Some(Generator::Extrude(_)) => "changing a sculpted extrusion requires explicit regeneration from its profile",
         Some(Generator::Revolve(_)) => "changing a sculpted revolve requires explicit regeneration from its profile",
+        Some(Generator::Loft(_)) => "changing a sculpted loft requires explicit regeneration from its sections",
         None => "changing a sculpted pipe requires explicit regeneration from its path",
     })
 }

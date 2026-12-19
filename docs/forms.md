@@ -13,6 +13,7 @@ with other workbenches or of general downstream kernel robustness.
 In the **Surface** tab, choose **Forms** to create a primitive, **Form Pipe**
 for a sketch/edge path, **Form Extrude** for a closed sketch or edge profile,
 **Form Revolve** for a sketch or edge profile turned about an axis,
+**Form Loft** for closed sketch or edge sections joined in their order,
 or **Form Surface** for an existing CAD face. The
 primitive selector offers Box, Cylinder, Quadball, Sphere, Pipe, Plane, Torus
 and Tube.
@@ -510,6 +511,46 @@ least 3, and a full turn at least 3 around the axis. Closed ends are refused
 for a profile that meets the axis; make a full turn, or clear **Close ends**.
 The limits on the source and the cage's 1875 faces are Form Extrude's.
 
+Form Loft starts a Form from 2 to 32 sections, each one closed loop of sketch
+curves or CAD edges in a plane of its own, and passes through them in their
+order. The first section is the Form's source and the others are saved beside
+it. **Around** sets the segments around every section: each section takes the
+same number between its corners, shared out by the lengths of its sides added
+up over all sections, so that a point of one section joins the same point of
+the next and a corner a corner. **Along** sets the segments along the loft,
+shared out by how far apart the middles of the sections lie, at least one
+between two sections. The surface passes through every section; between them
+it follows the natural cubic spline through the sections, so two sections are
+joined in straight lines, as a frustum of two squares is. Every section has as
+many sharp corners, and each stays a sharp edge along the loft. Each section
+starts where it lies nearest to the one before, so the loft does not twist:
+seen from the middles of the two, at the corner, or for a section without
+corners such as a circle at the point, from which its corners or points lie
+least far from those of the one before, summed as squares. A section drawn the
+other way round, or the list of sections in the other order, still makes a
+Form that faces outward and closes. **Close ends** closes the first and
+the last section flat in their own planes, so that the Form finishes to a
+solid. In the panel each section is a whole sketch, chosen in its row; **Add
+section** and **Remove last** change their number. The command also takes a
+list of curves or the edges of a body for each section, and a reopened panel
+keeps the Form's sections until a row is changed. Like a pipe, the cage
+follows all its sections until it is sculpted, and regenerating replaces the
+sculpted cage.
+
+Form Loft refuses a section that Form Extrude refuses as a profile, sections
+with different numbers of sharp corners, two neighbouring sections whose
+middles lie at one place or a section between two whose middles do, and a
+section that lies within 5 degrees of the way from the section before it to
+the one after it. It refuses two sections that meet where the loft joins them,
+such as two squares hinged on a common side or two circles that touch where
+one is tilted about their common tangent, and sections that lie so
+unevenly for the segments along the loft that the cage would run back along
+it: take more segments along the loft or space the sections more evenly.
+Form Loft does not look for sections that cross each other elsewhere.
+Closed ends are refused for an end section with a sharp corner that turns
+inward, as for Form Extrude. The cage's 1875 faces are Form Extrude's: with
+open ends 125 segments around the sections take 15 along the loft.
+
 Preferences on the Design page control greedy selection, mesh feedback while
 dragging, the interactive fit tolerance, adjacent-face matching and the
 editable Surface face grid. Saved features retain their own source data.
@@ -540,7 +581,7 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.match` | Associate an opening with CAD support |
 | `form.prototype.symmetry`, `form.prototype.make_symmetric` | Mirror about the Form's planes, or make a cage symmetric about any plane |
 | `form.prototype.freeze` | Freeze or unfreeze points so that edits leave them where they are |
-| `form.surface`, `form.pipe`, `form.extrude`, `form.revolve` | Start source-driven Forms |
+| `form.surface`, `form.pipe`, `form.extrude`, `form.revolve`, `form.loft` | Start source-driven Forms |
 | `form.prototype.commit`, `form.prototype.close` | Finish or discard editing |
 | `form.prototype.finish_options` | Stage the CAD tolerance and output operation |
 | `form.edit` | Reopen a saved Form feature |

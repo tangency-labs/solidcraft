@@ -190,6 +190,37 @@ pub struct Revolve {
     #[serde(default)]
     pub regenerate: bool,
 }
+/// Two to 32 closed, flat sections of sketch curves or CAD edges, one after another, lofted into
+/// a Form that passes through each of them. Every section has as many sharp corners as the
+/// first, and corners pair with corners; a section without corners starts where it lies nearest
+/// to the one before it.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Loft {
+    /// The sections in loft order, 2..32. Without them, the open Form keeps the ones it has.
+    pub sections: Option<Vec<LoftSection>>,
+    /// Segments around every section, 3..256 (16). Closed ends raise an odd number by one.
+    pub segments: Option<usize>,
+    /// Segments along the loft, 1..64 (16) and at least one between two sections, shared out by
+    /// how far apart the sections lie. The cage has at most 1875 faces, those of closed ends
+    /// included: with open ends, `segments` times `layers`.
+    pub layers: Option<usize>,
+    /// The change of direction in degrees above which a section has a sharp corner, 1..180 (30).
+    pub corner_angle: Option<f64>,
+    /// Close the first and the last section (true).
+    pub caps: Option<bool>,
+    #[serde(default)]
+    pub regenerate: bool,
+}
+/// One section of a loft: a sketch with optional curves, or a body with optional edges.
+#[derive(Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LoftSection {
+    pub sketch: Option<u64>,
+    pub curves: Option<Vec<String>>,
+    pub body: Option<String>,
+    pub edges: Option<Vec<usize>>,
+}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PipeOverride {
@@ -435,6 +466,7 @@ fn half() -> f64 {
 pub struct ToolPreview {
     pub extrude: Option<Extrude>,
     pub revolve: Option<Revolve>,
+    pub loft: Option<Loft>,
     pub pipe: Option<Pipe>,
     pub surface: Option<Surface>,
     pub matching: Option<Match>,

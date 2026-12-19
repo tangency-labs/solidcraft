@@ -526,6 +526,23 @@ Extrude, which makes an exact solid from a profile; a Form Extrude makes a cage 
 - **Elsewhere:** extrude in a freeform or subdivision workspace.
 - **For translators:** not Extrude, and not the drag that extrudes faces or edges of a Form's cage.
 
+### Form Loft
+
+A command that starts a Form from two or more closed, flat sections by passing through them in
+their order.
+
+Every section has as many sharp corners, and the corners of one pair with those of the next. The
+Form's cage follows its sections until it is sculpted, as a Form Pipe follows its path. Compare
+Loft, which makes an exact solid through profiles; a Form Loft makes a cage to sculpt.
+
+- **In SolidCraft:** `form.loft` with `sections` (2 to 32, each `{sketch, curves?}` or `{body,
+  edges?}`), `segments`, `layers`, `corner_angle` and `caps`; a Form's saved `pipe` record keeps
+  the first section as its source and carries `generator: {loft: {sections, settings}}` with the
+  others.
+- **Don't use:** Form blend, Form skin, cage loft (for this command).
+- **Elsewhere:** loft in a freeform or subdivision workspace.
+- **For translators:** not Loft and not Surface Loft.
+
 ### Form Revolve
 
 A command that starts a Form from one profile by turning the profile about an axis in its plane.

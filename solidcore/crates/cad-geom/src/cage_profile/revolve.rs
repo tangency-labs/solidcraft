@@ -676,7 +676,7 @@ pub(super) fn settled(
     let outline = drawn.as_deref().unwrap_or(&profile.chain);
     let normal = profile.side.cross(axis.direction);
     let tolerance = paths.iter().map(|path| path.tolerance).fold(0.0, f64::max);
-    if meets_itself(outline, drawn.is_some(), normal, tolerance)? {
+    if meets_itself(outline, drawn.is_some(), normal, tolerance, &mut 0)? {
         return Err(Refused::MeetsItself);
     }
     oriented(&mut profile, axis)?;
