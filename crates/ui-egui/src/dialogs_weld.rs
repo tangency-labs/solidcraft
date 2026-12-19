@@ -54,7 +54,9 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
             WeldType::Fillet => key == if p.size_by_leg { "z" } else { "a" } || matches!(key, "z1" | "z2" | "s"),
             WeldType::Butt => key != "s" || p.partial_penetration,
             WeldType::Tack => key == "l" || (key == "e" && p.tack_mode == 0) || (key == "n" && p.tack_mode == 1),
-            WeldType::Seam | WeldType::Surfacing | WeldType::Plug | WeldType::Stud | WeldType::Spot | WeldType::Edge => true,
+            // a spot's count belongs to a row along a picked edge, which this panel cannot pick yet
+            WeldType::Spot => key != "n",
+            WeldType::Seam | WeldType::Surfacing | WeldType::Plug | WeldType::Stud | WeldType::Edge => true,
         };
         if visible && solidcraft_engine::doc::weld::size_keys(weld_type).contains(&key) && !value.trim().is_empty() {
             size.insert(key.into(), json!(value));
@@ -220,6 +222,22 @@ pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> 
                     let part = told.words.iter().find(|(n, _)| *n == "part").map(|(_, w)| w.as_str())?;
                     let text = tr!(app, "ui.weld.notice.hole_under_toe", part = part);
                     Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.hole_under_toe", text: Some(text), action: None })
+                }
+                code @ ("row_end_gap" | "row_inset" | "row_spacing") => {
+                    let source = told.words.iter().find(|(n, _)| *n == "source").map(|(_, w)| w.as_str())?;
+                    let (value, passes) = (format!("{:.1}", value("value")?), format!("{:.1}", value("passes")?));
+                    let (message, text) = match code {
+                        "row_end_gap" => {
+                            ("ui.weld.notice.row_end_gap", tr!(app, "ui.weld.notice.row_end_gap", value = &value, passes = &passes, source = source))
+                        }
+                        "row_inset" => {
+                            ("ui.weld.notice.row_inset", tr!(app, "ui.weld.notice.row_inset", value = &value, passes = &passes, source = source))
+                        }
+                        _ => {
+                            ("ui.weld.notice.row_spacing", tr!(app, "ui.weld.notice.row_spacing", value = &value, passes = &passes, source = source))
+                        }
+                    };
+                    Some(WeldNotice { kind: NoticeKind::Warn, message, text: Some(text), action: None })
                 }
                 "concavity_past_standard" => {
                     let source = told.words.iter().find(|(n, _)| *n == "source").map(|(_, w)| w.as_str())?;
