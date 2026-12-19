@@ -362,9 +362,6 @@ pub(super) fn output(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     let name_label = tr!(app, "ui.component_name").to_owned();
     let name_hint = tr!(app, "ui.component_name_hint").to_owned();
-    if !profile {
-        result(app, ui);
-    }
     let fields = &mut app.forms_prototype.controls;
     crate::ui_kit::expr_row(ui, &tolerance, &mut fields.tolerance);
     if !profile {
@@ -394,8 +391,9 @@ pub(super) fn output(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 }
 /// What Finish makes, Solid or Surface: the Model tab's Create Form starts on Solid, the Surface
-/// tab's on Surface. A Form saved before the choice shows what its cage makes.
-fn result(app: &mut SolveApp, ui: &mut egui::Ui) {
+/// tab's on Surface. A Form saved before the choice shows what its cage makes. Shown at the top of
+/// the card, under the selection modes, so the entry's choice is in view.
+pub(super) fn result(app: &mut SolveApp, ui: &mut egui::Ui) {
     use solidcraft_engine::doc::forms::FormResult;
     let closed = source_closed(app);
     let Some(form) = app.session.forms_prototype.as_ref() else { return };

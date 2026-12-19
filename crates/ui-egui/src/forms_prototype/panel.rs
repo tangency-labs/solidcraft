@@ -76,6 +76,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                 run(app, "form.prototype.isolate", json!({"isolated":isolated}));
                             }
                         }
+                        if !profile {
+                            controls::result(app, ui);
+                        }
                         if compact && !profile {
                             tools::show_switches(app, ui, true);
                         }
