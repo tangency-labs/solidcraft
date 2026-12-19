@@ -39,6 +39,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 let profile = app.session.forms_prototype.as_ref().is_some_and(|f| f.profile.is_some());
                 let pipe = app.session.forms_prototype.as_ref().is_some_and(|f| f.pipe.is_some());
                 let imported = app.session.forms_prototype.as_ref().is_some_and(|f| f.imported.is_some());
+                // Edit Face in Form mode keeps the face's net: no primitive to pick.
+                let edit_face = app.session.forms_prototype.as_ref().is_some_and(|f| f.edit_face.is_some());
                 ui.heading(app.tr(if profile {
                     msg!("forms.prototype.surface_edit_title")
                 } else if pipe {
@@ -115,7 +117,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                             if let Some(source) = app.session.forms_prototype.as_ref().and_then(|f| f.imported.as_ref()) {
                                 ui.strong(&source.object);
                             }
-                        } else if !compact {
+                        } else if !compact && !edit_face {
                             section(app, ui, "forms.prototype.primitive_section", true, primitive);
                         }
                         ui.separator();
@@ -176,7 +178,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                         if !profile {
                             section(app, ui, "forms.prototype.symmetry_pivot", false, controls::symmetry);
                         }
-                        if compact && !profile && !pipe && !imported {
+                        if compact && !profile && !pipe && !imported && !edit_face {
                             // Keep the legacy disclosure open by default when switching layouts.
                             ui.push_id("forms_compact_primitive", |ui| {
                                 section(app, ui, "forms.prototype.primitive_section", false, primitive);
