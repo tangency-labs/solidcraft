@@ -7124,7 +7124,11 @@ mod tests {
         let section = 42.0 * 44.0 - (4.0 - std::f64::consts::PI) * 144.0;
         for rim in [12.0, 6.0] {
             for transform in [false, true] {
-                let what = if transform { "Transform Face" } else { "Offset Face" };
+                let what = if transform {
+                    "Transform Face"
+                } else {
+                    "Offset Face"
+                };
                 let (mut k, mut b) = block_rounded(12.0, rim);
                 let faces = b.face_list().to_vec();
                 let v0 = volume(&k, &mut b);
@@ -7132,7 +7136,8 @@ mod tests {
                 let mut ex = OffsetFacesExecutive::new();
                 let r = if transform {
                     let motion =
-                        FaceMotion::new(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+                        FaceMotion::new(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Z, 0.0)
+                            .unwrap();
                     let surface = transformed_face_surface(&k, &b, top, &motion)
                         .unwrap()
                         .unwrap();
@@ -7141,7 +7146,11 @@ mod tests {
                     ex.offset_faces(&mut k, &mut b, &[top], 5.0)
                 };
                 assert!(r.is_ok(), "{what} rim {rim}: {r:?}");
-                assert_eq!(ex.followed_blends(), 0, "{what} rim {rim}: no blend taken off");
+                assert_eq!(
+                    ex.followed_blends(),
+                    0,
+                    "{what} rim {rim}: no blend taken off"
+                );
                 assert_eq!(b.face_list(), faces, "{what} rim {rim}: every face kept");
                 let want = v0 + 5.0 * section;
                 let got = volume(&k, &mut b);
