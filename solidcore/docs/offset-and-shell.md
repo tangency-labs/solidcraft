@@ -872,13 +872,9 @@ stitch:
 
 **An inside round below the fillet limit.** In an open inward shell, a convex
 round of radius r between two walls inset by t leaves an inside radius r − t. When this
-is positive but below the fillet builder's minimum (`is_radius_supported`, eight
+is positive but below the fillet builder's minimum (`is_radius_supported`, eight body
 tolerances), `sharpen_inside_rounds` in `offset/offset_faces.rs` can meet the walls at a
-sharp edge. This changes the inside shape. The outer round keeps its original radius. The
-tolerance is the larger of the body's and the zone tolerance SmTol gives a model of the
-body's size (`size_estimate_to_zone_tol_3d` of its box's diagonal, 1e-3 past 50000): a body
-made at 1e-5 but tens of metres across holds its points only to that, and the offset refuses
-to extend a round below it (`ExtendRefusal::NotExact`).
+sharp edge. This changes the inside shape. The outer round keeps its original radius.
 
 The radius comes from a cylinder or an exact round with a line or circle spine. Both
 tangent supports must move and give straight lines in section. A line spine needs
