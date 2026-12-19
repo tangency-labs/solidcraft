@@ -1562,7 +1562,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
                 let keeps = lists.iter().map(|v| keep_points(Some(v), cmd, "keep_with")).collect::<Result<Vec<_>>>()?;
                 (names, keeps)
             }
-            _ => return Err(bad(cmd, "`with` must name a surface body, or list them")),
+            _ => return Err(bad(cmd, format!("`with` must name a surface body, or list 1 to {MAX_TRIM_WITH} of them"))),
         };
         for (k, name) in withs.iter().enumerate() {
             if *name == body || withs.iter().take(k).any(|n| n == name) {
