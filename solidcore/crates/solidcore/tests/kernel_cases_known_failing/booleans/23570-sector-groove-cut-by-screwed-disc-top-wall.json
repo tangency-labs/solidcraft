@@ -1,5 +1,5 @@
 {
   "issue": "tangency-labs/solidcraft#23885",
-  "reason": "refused by name (`ResultBoundsNoMaterial`, #31708): with det's platform-independent maths (#13866), the swept disc's and the groove's walls are nets about 4e-5 off their exact screw surfaces, so the cut leaves faces whose regions are all void and `solid_result_holds` refuses it by name on every platform; building the cut, V = 479 pi / 24, is the filed follow-up (nets at 2e-6 build it: the -tight-nets case)",
-  "fails": "call 4 (boolean) refused: the result of two solids keeps faces that bound no material: every region of it is void, so its volume is 0 though faces are left"
+  "reason": "refused in the merge's face building (#33642): with det's platform-independent maths (#13866), the swept disc's and the groove's walls are nets about 4e-5 off their exact screw surfaces. Since the curve/curve coincidence trim cuts the second curve's interval where a coincidence ends at its end (#33642; it cut the first curve's before, missing a crossing, and the cut reached `solid_result_holds`, which refused it as `ResultBoundsNoMaterial`, #31708), the crossing is found and face building fails: `topology::brep::p6` `NoSectorForNewEdgeuse`, caused by `topology::edge` `NoRadialSectorBetween` (no radial sector of a duplicate edge takes the new edge use); solidcore-ops passes topology reasons on as the generic status 1001. Building the cut, V = 479 pi / 24, is the filed follow-up (nets at 2e-6 build it: the -tight-nets case)",
+  "fails": "call 4 (boolean) refused: solidcore failed (status 1001)"
 }
