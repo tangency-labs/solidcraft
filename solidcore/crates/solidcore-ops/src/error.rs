@@ -3645,8 +3645,8 @@ mod chamfer_angle_message_tests {
     fn the_limit_is_rounded_down_not_to_the_nearest() {
         let e = Error::ChamferAngleTooLarge {
             edge: 1,
-            angle: 100f64.to_radians(),
-            largest: 89.996f64.to_radians(),
+            angle: 100.0 * std::f64::consts::PI / 180.0,
+            largest: 89.996 * std::f64::consts::PI / 180.0,
         };
         assert!(e.to_string().ends_with("below 89.99° fits"), "{e}");
     }
