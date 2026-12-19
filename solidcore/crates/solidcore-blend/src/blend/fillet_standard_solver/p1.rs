@@ -182,7 +182,7 @@ use crate::nurbs::crv_fit::p1::ParamMethod;
 use crate::nurbs::crv_tool::p2::make_compatible_exact;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW, NOZ};
-use crate::nurbs::nurbs_crv::knots_fixup_would_move;
+use crate::nurbs::nurbs_crv::{knot_insertion_fixup_would_move, knots_fixup_would_move};
 use crate::nurbs::srf_basic::Direction as NurbDirection;
 use crate::nurbs::srf_tool;
 use crate::surface::offset_surface::SS_UNKNOWN;
@@ -3211,7 +3211,17 @@ fn section_mut<'a>(
 /// The chord of a circle of radius r and sagitta h has length squared
 /// 4h(2r - h). Its angle to the end tangent is half the angle subtended
 /// at the centre, so a turn of at most a requires length <= 2r sin(a).
-/// Knot insertion preserves both rail curves.
+/// Knot insertion preserves both rail curves. A chord past the positional
+/// limit whose midpoint would be a point section is
+/// [`crate::error::blend::BlendFailure::NotCertified`], returned before that
+/// station is inserted.
+///
+/// Stations are read from the rails' width, the chord the minor arc and its
+/// complement share; `cross_section_at` bounds both by the minor angle.
+/// A station the skin's knot fix-up would move, in a span of either rail
+/// it does not spread itself, is refused ([`TraceFailure::KnotUnionTooClose`])
+/// before either rail is edited, also where it spreads a short pair below
+/// into the station.
 fn refine_point_span(
     k: &Kernel,
     rail1: &mut BSplineCurve,
@@ -3255,11 +3265,21 @@ fn refine_point_span(
             .evaluate_point(mid)?
             .distance(rail2.evaluate_point(mid)?);
         if next_width < tol {
-            // A second point section cannot supply an arc tangent.
+            // A second point section cannot supply an arc tangent, and the
+            // skin pins it to the first rail, off the second. Keep a chord
+            // that meets the positional limit; refuse one that does not.
             if width <= position {
                 return Ok(());
             }
-        } else if next_width < 2. * radius * crate::math::det::sin(0.5 * EFF_ZERO_SQRT) {
+            return Err(SolidError::blend(
+                OP_CIRC,
+                crate::error::blend::BlendFailure::NotCertified {
+                    halvings,
+                    stations: n,
+                },
+            ));
+        }
+        if next_width < 2. * radius * crate::math::det::sin(0.5 * EFF_ZERO_SQRT) {
             return Ok(());
         }
         if halvings == f64::MANTISSA_DIGITS as usize {
@@ -3272,6 +3292,21 @@ fn refine_point_span(
             ));
         }
         halvings += 1;
+        // The skin fixes its knots up at `EFF_ZERO_PARAM`, above the rails'
+        // zero: a station it would merge or spread lies on the rails at one
+        // parameter and in the skin at another. A span of a rail whose knots
+        // it keeps must keep that, whichever arc the sections build, so the
+        // station is refused as the synchronisation refuses a union. A pair
+        // the rails already hold is the caller's: a span the fix-up spreads
+        // with the stations in it, and any pair elsewhere on the rails that
+        // leaves the station where it is.
+        for rail in [&*rail1, &*rail2] {
+            let held = rail.nurb_ref()?.knots();
+            if let Some(knots) = knot_insertion_fixup_would_move(held, mid, EFF_ZERO_PARAM) {
+                let cause = TraceFailure::KnotUnionTooClose { knots };
+                return Err(SolidError::blend_trace(OP_CIRC, cause));
+            }
+        }
         // Insert into exact copies, kept only if both rails gain the
         // station. A knot one rail refuses, or one the knot fix-up merges
         // into a neighbour, leaves both rails and `knots` as they were.
@@ -3587,7 +3622,10 @@ impl CircularCrossSectionFsg {
     /// of the curve and surface constructions; [`SolidError::InvalidInput`] where
     /// upstream indexes past its cross sections (a second pass for a ruled or revolved
     /// surface), and for an `approx_tol_3d` that is not finite (before either rail is
-    /// edited).
+    /// edited); [`SolidError::Cancelled`] for a kernel cancelled on entry (before any
+    /// curve is edited); [`crate::error::blend::BlendFailure::NotCertified`] where the
+    /// first span at a point end cannot be halved to an arc within the positional
+    /// tolerance.
     ///
     /// `center_line` is upstream's `SmBSplineCurve & rCenterLine`: an `SmBSplineCurve`
     /// kind (B-spline, line, ellipse, hyperbola or parabola) whose `GetDegree`, `IsLine`,
@@ -3644,6 +3682,10 @@ impl CircularCrossSectionFsg {
         ball_radius_varies: bool,
     ) -> Result<BSplineSurface> {
         const OP: &str = OP_CIRC;
+        // The synchronisation, the section knots and the meeting ends below
+        // edit the caller's curves before the point span polls: a call
+        // cancelled on entry returns before any of them.
+        k.check_cancelled(OP)?;
         if !is_b_spline_kind(center_line) {
             return Err(SolidError::invalid_input(
                 OP,
@@ -4343,6 +4385,146 @@ mod tests {
         assert_eq!(knots[1], 1. / 128.);
     }
 
+    /// Two-knot rails sharing a start would get knots at the thirds and the
+    /// point-span stations before the point span polls. A kernel cancelled on
+    /// entry leaves the caller's rails and centre as they were, through the
+    /// generator, the solver's surface and its radius-checked skin. Control:
+    /// uncancelled, the generator builds the skin and refines both rails.
+    #[test]
+    fn generator_entry_cancellation_leaves_rails_and_centre() {
+        let fsg = CircularCrossSectionFsg {
+            approximate_arcs: false,
+            ..Default::default()
+        };
+        let curves = || {
+            [
+                line(p(0., 0., 0.), p(1., 0., 0.)),
+                line(p(0., 0., 0.), p(1., 0.2, 0.)),
+                line(p(0., 0., 1.), p(1., 0., 1.)),
+            ]
+        };
+        let before = curves().map(|c| c.nurb_ref().unwrap().clone());
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        let mut k = Kernel::default();
+        k.set_cancel_token(token);
+
+        let [mut a, mut b, centre] = curves();
+        let mut center = Curve::from(centre);
+        let err = fsg
+            .create_surface_from_curves(&k, &mut center, &mut a, &mut b, 1e-4, false)
+            .unwrap_err();
+        assert!(err.is_cancelled());
+        let centre = nurb_part_mut(&mut center).unwrap().unwrap();
+        let after = [&a, &b, &*centre].map(|r| r.nurb_ref().unwrap().clone());
+        assert_eq!(after, before);
+
+        let [mut a, mut b, mut centre] = curves();
+        let err = fsg
+            .create_surface(
+                &k,
+                1e-4,
+                FilletSolverType::ConstRadius,
+                &mut centre,
+                &mut a,
+                &mut b,
+            )
+            .unwrap_err();
+        assert!(err.is_cancelled());
+        let after = [&a, &b, &centre].map(|r| r.nurb_ref().unwrap().clone());
+        assert_eq!(after, before);
+
+        let [mut a, mut b, mut centre] = curves();
+        let err = fsg
+            .create_radius_checked_skin(&k, 1e-4, 1., &mut centre, [&mut a, &mut b])
+            .unwrap_err();
+        assert!(err.is_cancelled());
+        let after = [&a, &b, &centre].map(|r| r.nurb_ref().unwrap().clone());
+        assert_eq!(after, before);
+
+        let k = Kernel::default();
+        let [mut a, mut b, centre] = curves();
+        let mut center = Curve::from(centre);
+        fsg.create_surface_from_curves(&k, &mut center, &mut a, &mut b, 1e-4, false)
+            .unwrap();
+        let third = 1. / 3.;
+        let stations = [0., third / 4., third / 2., third, 2. * third, 1.];
+        let knots = a.knots(None).unwrap();
+        assert_eq!(knots, b.knots(None).unwrap());
+        assert_eq!(knots.0, stations);
+    }
+
+    /// A degree-9 rail `(t, w t^9, 0)`: its width from the `x` axis falls
+    /// 512-fold per halving toward `t = 0`.
+    fn power_rail(w: f64) -> BSplineCurve {
+        let mut pw: Vec<CPoint> = (0..9)
+            .map(|i| CPoint::new(f64::from(i) / 9., 0., 0., NOW))
+            .collect();
+        pw.push(CPoint::new(1., w, 0., NOW));
+        let u = [[0.; 10], [1.; 10]].concat();
+        BSplineCurve::from_nurb(NurbCurve::new(pw, 9, u).expect("rail"), 3, false)
+    }
+
+    /// At radius 1 and tolerance 1e-4 the positional limit is
+    /// 2 sqrt(1e-4 (2 - 1e-4)) ≈ 0.0283 and the angular one 2 sin(0.5°)
+    /// ≈ 0.0175. Width 0.04 misses both, and its midpoint, width
+    /// 0.04 / 512 ≈ 7.8e-5, would be a point section on the first rail only:
+    /// refused before it is inserted. Controls: width 0.025 meets the
+    /// positional limit and is kept; width 0.06 has an arc (1.2e-4) at its
+    /// midpoint, which is inserted.
+    #[test]
+    fn point_span_refuses_a_point_midpoint_past_the_positional_limit() {
+        let k = Kernel::default();
+        for (w, stations) in [(0.025, vec![0., 1.]), (0.06, vec![0., 0.5, 1.])] {
+            let (mut a, mut b) = (power_rail(0.), power_rail(w));
+            let mut knots = a.knots(None).unwrap().0;
+            refine_point_span(&k, &mut a, &mut b, &mut knots, true, 1., 1e-4).unwrap();
+            assert_eq!(knots, stations);
+            assert_eq!(b.knots(None).unwrap().0, knots);
+        }
+        let (mut a, mut b) = (power_rail(0.), power_rail(0.04));
+        let before = [&a, &b].map(|r| r.nurb_ref().unwrap().clone());
+        let mut knots = a.knots(None).unwrap().0;
+        let err = refine_point_span(&k, &mut a, &mut b, &mut knots, true, 1., 1e-4).unwrap_err();
+        let refusal = crate::error::blend::BlendFailure::NotCertified {
+            halvings: 0,
+            stations: 2,
+        };
+        assert_eq!(err.blend_failure(), Some(&refusal));
+        assert_eq!(knots, [0., 1.]);
+        assert_eq!([&a, &b].map(|r| r.nurb_ref().unwrap().clone()), before);
+    }
+
+    /// Through the generator, the refusal reaches the caller typed, not as the
+    /// skin's refusal of a section off the second rail. Width 800 / 3^9
+    /// ≈ 0.0406 at the third, 7.9e-5 at the sixth: the caller's rails keep
+    /// the section knots and gain no station at 1/6, and the centre is kept.
+    #[test]
+    fn point_span_refusal_reaches_the_generator_without_the_point_station() {
+        let k = Kernel::default();
+        let (mut a, mut b) = (power_rail(0.), power_rail(800.));
+        let centre = line(p(0., 0., 1.), p(1., 0., 1.));
+        let centre_before = centre.nurb_ref().unwrap().clone();
+        let mut center = Curve::from(centre);
+        let err = CircularCrossSectionFsg {
+            approximate_arcs: false,
+            ..Default::default()
+        }
+        .create_surface_from_curves(&k, &mut center, &mut a, &mut b, 1e-4, false)
+        .unwrap_err();
+        let refusal = crate::error::blend::BlendFailure::NotCertified {
+            halvings: 0,
+            stations: 4,
+        };
+        assert_eq!(err.blend_failure(), Some(&refusal));
+        let third = 1. / 3.;
+        let knots = a.knots(None).unwrap();
+        assert_eq!(knots, b.knots(None).unwrap());
+        assert_eq!(knots.0, [0., third, 2. * third, 1.]);
+        let centre = nurb_part_mut(&mut center).unwrap().unwrap();
+        assert_eq!(centre.nurb_ref().unwrap(), &centre_before);
+    }
+
     /// Equal knot counts at different knots: refinement picks 0.125, which
     /// the second degree-1 rail already holds at full multiplicity.
     #[test]
@@ -4388,6 +4570,51 @@ mod tests {
                 assert!(rails.iter().any(|r| r.distance(q) < 1e-4), "{q:?}");
             }
         }
+    }
+
+    /// The skin of `point_span_synchronizes_rails_with_equal_knot_counts`, its
+    /// two sides read as a pair: one pairing of sides to rails, direct or
+    /// swapped, holds at every station. A skin along the first rail on both
+    /// sides passes a per-side check, each side on some rail, but no pairing.
+    #[test]
+    fn point_span_skin_sides_pair_with_both_rails() {
+        let k = Kernel::default();
+        let mut a = line(p(0., 0., 0.), p(1., 0., 0.));
+        let mut b = line(p(0., 0., 0.), p(1., 0.2, 0.));
+        let mut center = Curve::from(line(p(0., 0., 1.), p(1., 0., 1.)));
+        for t in [0.25, 0.5, 0.75] {
+            a.insert_one_knot(t, 1).unwrap();
+        }
+        for t in [0.125, 0.5, 0.75] {
+            b.insert_one_knot(t, 1).unwrap();
+        }
+        let skin = CircularCrossSectionFsg {
+            approximate_arcs: false,
+            ..Default::default()
+        }
+        .create_surface_from_curves(&k, &mut center, &mut a, &mut b, 1e-4, false)
+        .unwrap();
+        // The pairings (swapped or not) of the sides v = min, max with the
+        // rails that hold at every station.
+        let pairings = |skin: &BSplineSurface| {
+            let uv = skin.natural_uv_domain();
+            let holds = |swap: bool| {
+                [0.0625, 0.125, 0.25, 0.5].into_iter().all(|t| {
+                    let rails = [&a, &b].map(|r| r.evaluate_point(t).unwrap());
+                    let [r0, r1] = if swap { [rails[1], rails[0]] } else { rails };
+                    let [s0, s1] = [uv.min().y, uv.max().y]
+                        .map(|v| skin.evaluate_point(Point2::new(t, v)).unwrap());
+                    s0.distance(r0) < 1e-4 && s1.distance(r1) < 1e-4
+                })
+            };
+            [false, true]
+                .into_iter()
+                .filter(|&swap| holds(swap))
+                .count()
+        };
+        assert_eq!(pairings(&skin), 1);
+        let along_a = BSplineSurface::create_ruled_surface(&a, &a, SurfParamType::V).unwrap();
+        assert_eq!(pairings(&along_a), 0);
     }
 
     /// The same mismatch reaches the section knots first: with three knots
@@ -4752,6 +4979,342 @@ mod tests {
         for (curve, kept) in [&a, &b].into_iter().zip(&accepted) {
             assert_eq!(curve.knots(None).unwrap(), kept.0);
             assert_eq!(curve.number_control_points().unwrap(), kept.1);
+        }
+    }
+
+    /// The degree-1 curve through `q` at 0, `first` and 1.
+    fn bent(first: f64, q: [Point3; 3]) -> BSplineCurve {
+        let pw = q
+            .iter()
+            .map(|pt| CPoint::new(pt.x, pt.y, pt.z, NOW))
+            .collect();
+        let nurb = NurbCurve::new(pw, 1, vec![0., 0., first, 1., 1.]).expect("curve");
+        BSplineCurve::from_nurb(nurb, 3, false)
+    }
+
+    /// A rail from the origin that opens to width `w` over `[0, first]`.
+    fn opening(first: f64, w: f64) -> BSplineCurve {
+        bent(first, [p(0., 0., 0.), p(1., w, 0.), p(2., w, 0.)])
+    }
+
+    /// Rails that open to width w over a first span of 2^-25 on [0, 1],
+    /// longer than `EFF_ZERO_PARAM` (1.2e-8). Control: w = 0.01 takes one
+    /// station, 2^-26, knots the skin's fix-up keeps. At w = 0.02 the next,
+    /// 2^-27, would stay on the rails while the skin's fix-up spreads it: it
+    /// is refused, and both rails and `knots` keep the control's stations.
+    #[test]
+    fn point_span_refuses_a_station_the_skin_fixup_moves() {
+        let k = Kernel::default();
+        let first = 1. / f64::from(1u32 << 25);
+        let run = |w: f64| {
+            let (mut a, mut b) = (opening(first, 0.), opening(first, w));
+            let mut knots = a.knots(None).unwrap().0;
+            let res = refine_point_span(&k, &mut a, &mut b, &mut knots, true, 1., 1e-5);
+            (res, knots, [a, b])
+        };
+        // (as the skin's `BSplineSurface::from_gw_nurb` fixes its knots up)
+        let skin = |u: &[f64]| {
+            let mut v = u.to_vec();
+            crate::nurbs::nurbs_crv::fixup_knot_vector(&mut v, EFF_ZERO_PARAM);
+            v
+        };
+        let stations = [0., first / 2., first, 1.];
+        let (res, knots, kept) = run(0.01);
+        res.unwrap();
+        assert_eq!(knots, stations);
+        let held = kept[0].nurb_ref().unwrap().knots().to_vec();
+        assert_eq!(skin(&held), held);
+
+        let (res, knots, rails) = run(0.02);
+        let close = TraceFailure::KnotUnionTooClose {
+            knots: [0., first / 4.],
+        };
+        let err = res.unwrap_err();
+        assert_eq!(err, SolidError::blend_trace(OP_CIRC, close));
+        assert_eq!(err.sm_status(), Some(crate::error::SM_ERR));
+        let asked = [0., 0., first / 4., first / 2., first, 1., 1.];
+        assert_ne!(skin(&asked), asked);
+        assert_eq!(knots, stations);
+        for (rail, control) in rails.iter().zip(&kept) {
+            assert_eq!(rail.knots(None).unwrap(), control.knots(None).unwrap());
+        }
+        let b = opening(first, 0.02);
+        for t in [first / 4., first / 2., 0.5] {
+            let [now, was] = [&rails[1], &b].map(|r| r.evaluate_point(t).unwrap());
+            assert!(now.distance(was) < 1e-12, "{t}");
+        }
+    }
+
+    /// Degree-1 rails over [0, 1] that meet at the end `at_start` names and
+    /// open to width `w` 2^-25 from it, with a pair the skin's fix-up spreads,
+    /// 1e-8 long, at the other end.
+    fn pinched(at_start: bool, w: f64) -> [BSplineCurve; 2] {
+        let open = 1. / f64::from(1u32 << 25);
+        let (u, ys) = if at_start {
+            ([0., 0., open, 1. - 1e-8, 1., 1.], [0., w, w, w])
+        } else {
+            ([0., 0., 1e-8, 1. - open, 1., 1.], [w, w, w, 0.])
+        };
+        [[0.; 4], ys].map(|row| {
+            let pw = [0., 1., 2., 3.]
+                .into_iter()
+                .zip(row)
+                .map(|(x, y)| CPoint::new(x, y, 0., NOW))
+                .collect();
+            let nurb = NurbCurve::new(pw, 1, u.to_vec()).expect("rail");
+            BSplineCurve::from_nurb(nurb, 3, false)
+        })
+    }
+
+    /// Rails holding a pair the skin's fix-up spreads (1e-8 long) at the end
+    /// away from where they meet. Control (w = 0.01): the station 2^-26 from
+    /// the meeting end is kept, the short pair as it was. At w = 0.02 the
+    /// next, 2^-27 from that end, is refused as on rails without the pair, at
+    /// either end; both rails and `knots` keep the control's knots.
+    #[test]
+    fn point_span_refuses_a_moved_station_beside_a_short_pair() {
+        let k = Kernel::default();
+        let run = |at_start: bool, w: f64| {
+            let [mut a, mut b] = pinched(at_start, w);
+            let mut knots = a.knots(None).unwrap().0;
+            let res = refine_point_span(&k, &mut a, &mut b, &mut knots, at_start, 1., 1e-5);
+            (res, knots, [a, b])
+        };
+        let [q, h, e] = [25, 26, 27].map(|i| 1. / f64::from(1u32 << i));
+        for (at_start, stations, short, close) in [
+            (true, [0., h, q, 1. - 1e-8, 1.], [1. - 1e-8, 1.], [0., e]),
+            (
+                false,
+                [0., 1e-8, 1. - q, 1. - h, 1.],
+                [0., 1e-8],
+                [1. - h, 1. - e],
+            ),
+        ] {
+            let (res, knots, kept) = run(at_start, 0.01);
+            res.unwrap();
+            assert_eq!(knots, stations);
+            let held: Vec<Vec<f64>> = kept
+                .iter()
+                .map(|r| r.nurb_ref().unwrap().knots().to_vec())
+                .collect();
+            for u in &held {
+                assert_eq!(knots_fixup_would_move(u, EFF_ZERO_PARAM), Some(short));
+            }
+
+            let (res, knots, rails) = run(at_start, 0.02);
+            let close = TraceFailure::KnotUnionTooClose { knots: close };
+            assert_eq!(res.unwrap_err(), SolidError::blend_trace(OP_CIRC, close));
+            assert_eq!(knots, stations);
+            for (rail, u) in rails.iter().zip(&held) {
+                assert_eq!(rail.nurb_ref().unwrap().knots(), u.as_slice());
+            }
+        }
+    }
+
+    /// Downstream, through the generator, under a centre 1 above the rails'
+    /// meeting end 1: at w = 0.02 the refusal above reaches the caller before
+    /// any section, with the rails on the control's knots, short pair and
+    /// all, and the centre as it was. Control (w = 0.01): the generator takes
+    /// the station 2^-26 from the end onto the same knots, and goes past it.
+    #[test]
+    fn point_span_refusal_beside_a_short_pair_reaches_the_generator() {
+        let k = Kernel::default();
+        let [q, h, e] = [25, 26, 27].map(|i| 1. / f64::from(1u32 << i));
+        let held = [0., 0., 1e-8, 1. - q, 1. - h, 1., 1.];
+        let close = TraceFailure::KnotUnionTooClose {
+            knots: [1. - h, 1. - e],
+        };
+        let refusal = SolidError::blend_trace(OP_CIRC, close);
+        let fsg = CircularCrossSectionFsg {
+            approximate_arcs: false,
+            ..Default::default()
+        };
+        let centre = line(p(0., 0., 1.), p(3., 0., 1.));
+        for (w, refused) in [(0.01, false), (0.02, true)] {
+            let [mut a, mut b] = pinched(false, w);
+            let mut c = Curve::from(centre.clone());
+            let res = fsg.create_surface_from_curves(&k, &mut c, &mut a, &mut b, 1e-5, false);
+            assert_eq!(res.err().as_ref() == Some(&refusal), refused, "w {w}");
+            for rail in [&a, &b] {
+                assert_eq!(rail.nurb_ref().unwrap().knots(), held);
+            }
+            let after = nurb_part_mut(&mut c).unwrap().unwrap();
+            assert_eq!(after.nurb_ref().unwrap(), centre.nurb_ref().unwrap());
+        }
+    }
+
+    /// Degree-1 rails over [0, 1] that meet at 1 and open to width `w` at
+    /// 1 - 2^-25, the upper knot of a pair `short` long.
+    fn pushed(short: f64, w: f64) -> [BSplineCurve; 2] {
+        let near = 1. - 1. / f64::from(1u32 << 25);
+        let u = [0., 0., near - short, near, 1., 1.];
+        [[0.; 4], [w, w, w, 0.]].map(|row| {
+            let pw = [0., 1., 2., 3.]
+                .into_iter()
+                .zip(row)
+                .map(|(x, y)| CPoint::new(x, y, 0., NOW))
+                .collect();
+            let nurb = NurbCurve::new(pw, 1, u.to_vec()).expect("rail");
+            BSplineCurve::from_nurb(nurb, 3, false)
+        })
+    }
+
+    /// The first station, 1 - 2^-26 (w = 0.01), 2^-26 from both neighbours,
+    /// above a pair the skin's fix-up spreads. 1e-9 long, the spread pushes
+    /// 1 - 2^-25 into the station, which the fix-up then moves: refused before
+    /// either rail is edited, and through the generator before any section,
+    /// the centre as it was. Control: a pair 1e-8 long, also spread, leaves
+    /// the station where it is, and it is kept.
+    #[test]
+    fn point_span_refuses_a_station_a_short_pair_pushes_into() {
+        let k = Kernel::default();
+        let [q, h] = [25, 26].map(|i| 1. / f64::from(1u32 << i));
+        let close = TraceFailure::KnotUnionTooClose {
+            knots: [1. - q, 1. - h],
+        };
+        let refusal = SolidError::blend_trace(OP_CIRC, close);
+        for (short, refused) in [(1e-9, true), (1e-8, false)] {
+            let [mut a, mut b] = pushed(short, 0.01);
+            let held = a.nurb_ref().unwrap().knots().to_vec();
+            assert_eq!(
+                knots_fixup_would_move(&held, EFF_ZERO_PARAM),
+                Some([1. - q - short, 1. - q])
+            );
+            let asked = [0., 0., 1. - q - short, 1. - q, 1. - h, 1., 1.];
+            let mut skin = asked.to_vec();
+            crate::nurbs::nurbs_crv::fixup_knot_vector(&mut skin, EFF_ZERO_PARAM);
+            assert_eq!(skin[4].to_bits() != (1. - h).to_bits(), refused, "{short}");
+            let mut knots = a.knots(None).unwrap().0;
+            let res = refine_point_span(&k, &mut a, &mut b, &mut knots, false, 1., 1e-5);
+            let kept: &[f64] = if refused {
+                assert_eq!(res.unwrap_err(), refusal);
+                &held
+            } else {
+                res.unwrap();
+                &asked
+            };
+            assert_eq!(a.knots(None).unwrap().0, knots);
+            for rail in [&a, &b] {
+                assert_eq!(rail.nurb_ref().unwrap().knots(), kept);
+            }
+        }
+        let fsg = CircularCrossSectionFsg {
+            approximate_arcs: false,
+            ..Default::default()
+        };
+        let centre = line(p(0., 0., 1.), p(3., 0., 1.));
+        let [mut a, mut b] = pushed(1e-9, 0.01);
+        let held = a.nurb_ref().unwrap().knots().to_vec();
+        let mut c = Curve::from(centre.clone());
+        let res = fsg.create_surface_from_curves(&k, &mut c, &mut a, &mut b, 1e-5, false);
+        assert_eq!(res.unwrap_err(), refusal);
+        for rail in [&a, &b] {
+            assert_eq!(rail.nurb_ref().unwrap().knots(), held.as_slice());
+        }
+        let after = nurb_part_mut(&mut c).unwrap().unwrap();
+        assert_eq!(after.nurb_ref().unwrap(), centre.nurb_ref().unwrap());
+    }
+
+    /// Downstream, the generator with exact arcs, minor and complementary
+    /// alike: the rails above about a centre 1 above the tip that meets rail a
+    /// at 2^-26. Control (w = 0.01): both keep the station 2^-26 and build
+    /// sections up to it, where the radius vanishes. At w = 0.02 both refuse
+    /// 2^-27 with one cause before any section, leaving the rails at the
+    /// control's stations, on knots a skin keeps, and the centre as it was.
+    #[test]
+    fn point_span_refusal_is_one_path_for_either_arc() {
+        let k = Kernel::default();
+        let first = 1. / f64::from(1u32 << 25);
+        let centre = bent(first, [p(0., 0., 1.), p(1., 0., -1.), p(2., 0., -1.)]);
+        let stations = [0., first / 2., first, (1. + first) / 2., 1.];
+        let vanishes = SolverFailure::RadiusVanishes { radius: 0. };
+        let close = TraceFailure::KnotUnionTooClose {
+            knots: [0., first / 4.],
+        };
+        let outcomes = [
+            (0.01, SolidError::blend_solver(OP_CIRC, vanishes)),
+            (0.02, SolidError::blend_trace(OP_CIRC, close)),
+        ];
+        for complement in [false, true] {
+            let fsg = CircularCrossSectionFsg {
+                approximate_arcs: false,
+                complement,
+                ..Default::default()
+            };
+            for (w, expected) in &outcomes {
+                let (mut a, mut b) = (opening(first, 0.), opening(first, *w));
+                let mut c = Curve::from(centre.clone());
+                let err = fsg
+                    .create_surface_from_curves(&k, &mut c, &mut a, &mut b, 1e-5, false)
+                    .unwrap_err();
+                assert_eq!(&err, expected, "complement {complement}, w {w}");
+                for rail in [&a, &b] {
+                    assert_eq!(rail.knots(None).unwrap().0, stations);
+                    let held = rail.nurb_ref().unwrap().knots();
+                    assert_eq!(knots_fixup_would_move(held, EFF_ZERO_PARAM), None);
+                }
+                let after = nurb_part_mut(&mut c).unwrap().unwrap();
+                assert_eq!(after.nurb_ref().unwrap(), centre.nurb_ref().unwrap());
+            }
+        }
+    }
+
+    /// The sections `cross_section_at` builds at the station kept above
+    /// (2^-26, width 0.005, the centre 1 above rail a): the minor arc, about
+    /// 0.005 radians, and its complement, the rest of that circle. Both run
+    /// from rail a to rail b; the minor arc's middle lies by the rails, the
+    /// complement's across the circle.
+    #[test]
+    fn point_span_station_builds_the_minor_arc_and_its_complement() {
+        let k = Kernel::default();
+        let first = 1. / f64::from(1u32 << 25);
+        let (mut a, mut b) = (opening(first, 0.), opening(first, 0.01));
+        let mut knots = a.knots(None).unwrap().0;
+        refine_point_span(&k, &mut a, &mut b, &mut knots, true, 1., 1e-5).unwrap();
+        let t = first / 2.;
+        assert_eq!(knots[1], t);
+        let centre = Curve::from(bent(first, [p(0., 0., 1.), p(1., 0., 1.), p(2., 0., 1.)]));
+        let ends = [&a, &b].map(|r| r.evaluate_point(t).unwrap());
+        for (complement, middle) in [(false, 0.0025), (true, 2.)] {
+            let fsg = CircularCrossSectionFsg {
+                approximate_arcs: false,
+                complement,
+                ..Default::default()
+            };
+            let (mut sections, mut params) = (Vec::new(), Vec::new());
+            let (mut most, mut fewest) = (0, usize::MAX);
+            let mut arcs = ArcCounts::new(true);
+            fsg.cross_section_at(
+                &k,
+                0,
+                1,
+                &knots,
+                &centre,
+                &a,
+                &b,
+                1e-5,
+                false,
+                &mut sections,
+                &mut params,
+                &mut most,
+                &mut fewest,
+                &mut arcs,
+            )
+            .unwrap();
+            assert_eq!(params, [0., t]);
+            let [Some(point), Some(arc)] = sections.as_slice() else {
+                panic!("a point and an arc");
+            };
+            assert!(section_point(point).unwrap().is_some());
+            let ivl = arc.natural_interval();
+            let at = |s: f64| arc.evaluate_point(s).unwrap();
+            assert!(at(ivl.min()).distance(ends[0]) < 1e-12);
+            assert!(at(ivl.max()).distance(ends[1]) < 1e-12);
+            let off = at(f64::midpoint(ivl.min(), ivl.max())).distance(ends[0]);
+            assert!(
+                (off - middle).abs() < 1e-4,
+                "complement {complement}: {off}"
+            );
         }
     }
 

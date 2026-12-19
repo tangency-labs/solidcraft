@@ -2329,7 +2329,9 @@ impl<'target> FilletSession<'target> {
         &self.executive
     }
 
-    /// The real target (kept exclusively borrowed until the session is dropped).
+    /// The real target (kept exclusively borrowed until the session is dropped), with
+    /// the zones the tangent-grid step refined until the drop gives them back or a
+    /// commit keeps them ([`Self::preview_fillet_surfaces`]).
     #[must_use]
     pub fn target(&self) -> &Brep {
         self.objects.target
@@ -3730,6 +3732,12 @@ impl<'target> FilletSession<'target> {
     /// geometry without one (upstream adds the null pointer). The surfaces are exact
     /// copies: the session's geometries keep the originals, which upstream hands out
     /// (and never frees).
+    ///
+    /// Not upstream: on success the zones the tangent-grid step refined on the target
+    /// stay refined while the session holds it ([`Self::target`] reads them), as the
+    /// corners and the solvers' fit made with them stay for the stages after; the drop
+    /// gives them back, as a preview builds no body, unless a later commit keeps them
+    /// ([`Self::do_filleting`]).
     ///
     /// # Errors
     /// Those of [`Self::create_corners`] and the preview stages, retaining their
