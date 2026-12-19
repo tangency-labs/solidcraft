@@ -849,7 +849,7 @@ impl SurfOfRevolution {
 
     /// Not upstream: the largest distance from the axis of the generator's control points,
     /// which bounds the profile's distance from it (a NURB lies in the hull of its control
-    /// points, whose weights are positive).
+    /// points where its weights are positive; a zero weight puts its point at infinity).
     ///
     /// # Errors
     ///
@@ -859,7 +859,13 @@ impl SurfOfRevolution {
         let (points, _) = gen_base(self.gen()?)?.control_polygon()?;
         Ok(points.iter().fold(0.0_f64, |widest, &p| {
             let d = p - o;
-            widest.max((d - z * d.dot(z)).length())
+            let r = (d - z * d.dot(z)).length();
+            // a point at infinity (a zero weight) bounds nothing: `max` would drop its NaN
+            if r.is_finite() {
+                widest.max(r)
+            } else {
+                f64::INFINITY
+            }
         }))
     }
 
@@ -895,11 +901,15 @@ impl SurfOfRevolution {
         // kept where turning moves no circle of the surface by more than the rounding of its
         // coordinates: a kept circle leaves every circle off by its radius times the angle, so
         // the widest the profile reaches counts, bounded by its control points' distance from the
-        // axis (unknown: the circle is turned, which is exact)
+        // axis. Not finite (a zero weight) or unknown (no NURB on the generator): the circle is
+        // turned, which is exact. Not reached as measured: the constructor makes the generator's
+        // NURB, and `make_nurb` refused the zero-weight profile tried
         let widest = self.widest_control_point_radius().unwrap_or(f64::INFINITY);
         let widest = widest.max(circle.radius().abs());
         let scale = circle.position().origin().max_dimension() + widest;
-        if turned == 0.0 || widest * turned.abs() <= EFF_ZERO * (1.0 + scale) {
+        if turned == 0.0
+            || (widest.is_finite() && widest * turned.abs() <= EFF_ZERO * (1.0 + scale))
+        {
             return Ok(None);
         }
 
