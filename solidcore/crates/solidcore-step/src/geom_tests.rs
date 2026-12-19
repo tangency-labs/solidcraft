@@ -299,6 +299,29 @@ fn analytic_surfaces() {
 }
 
 #[test]
+fn a_cone_of_zero_or_tiny_semi_angle_reads_as_written() {
+    // ISO 10303-42 rules only a cone's radius (>= 0), not its semi-angle: a zero semi-angle is
+    // the cylinder the same formula gives, and a rounding error from zero is a cone the
+    // topology layer may read as its cylinder (#33823). Both are read as written.
+    let z = surface("#10=CONICAL_SURFACE('',#4,5.,0.);", 10, MM);
+    assert!(matches!(*z, Surface::Cone { radius, semi_angle, .. } if radius == 5.0 && semi_angle == 0.0));
+    at_surface(&z, FRAC_PI_2, 7.0, [0.0, 5.0, 7.0]);
+    let t = surface("#10=CONICAL_SURFACE('',#4,5.,3.49e-14);", 10, MM);
+    assert!(matches!(*t, Surface::Cone { radius: 5.0, .. }));
+    at_surface(&t, FRAC_PI_2, 7.0, [0.0, 5.0, 7.0]);
+    // Still refused: a negative radius, and a semi-angle at or past 90° either way.
+    for c in [
+        "#10=CONICAL_SURFACE('',#4,-1.,0.5);",
+        "#10=CONICAL_SURFACE('',#4,1.,2.);",
+        "#10=CONICAL_SURFACE('',#4,1.,-2.);",
+        "#10=CONICAL_SURFACE('',#4,1.,1.5707963267948966);",
+    ] {
+        let ex = file(&format!("{BASE}{c}"));
+        assert!(Reader::new(&ex, MM).surface(10).is_err(), "{c}");
+    }
+}
+
+#[test]
 fn units_scale_lengths_and_angles() {
     let units = Units { len: 25.4, ang: PI / 180.0 };
     let k = surface("#10=CONICAL_SURFACE('',#4,1.,45.);", 10, units);
@@ -833,6 +856,10 @@ fn zero_support_normalization_keeps_invalid_knots_refused() {
         ("2,2", "1.,0.", "must not decrease"),
         ("3,2", "0.,1.", "do not match"),
         ("1,3,1", "0.,0.5,1.", "interior exceeds"),
+        // More knots than two control points of degree 1 can have (#32001).
+        ("1,1,1,1,1", "0.,1.,2.,3.,4.", "too many knots"),
+        ("2,2", "0.,1.,2.,3.,4.", "too many knots"),
+        ("4294967298,2", "0.,1.", "bad knot multiplicity"),
     ] {
         let ex = file(&format!(
             "#1=CARTESIAN_POINT('',(0.,0.,0.));

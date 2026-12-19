@@ -156,6 +156,8 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             listed: (count > 0 && expanded).then_some(solidcraft_ui_intent::form::PickList {
                 count,
                 label: &item_label,
+                detail: None,
+                tone: None,
                 missing: 0,
                 lit: None,
                 turn: None,
@@ -341,7 +343,7 @@ fn notices(host: &mut impl ToolBody, state: &WeldPanelState, event: &mut WeldPan
                 [Field::accessory(
                     &key,
                     crate::tool_form::Accessory::Notice {
-                        message: tr(notice.message),
+                        message: notice.text.as_deref().unwrap_or_else(|| tr(notice.message)),
                         icon: icon_name(notice.kind),
                         severity,
                         inspected: &mut inspected,

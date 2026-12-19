@@ -1,0 +1,1 @@
+split: the screw-wall rule (screw_edge_run) reads only walls of a freeform section: a cut with a screw-swept wall of a straight or rational section touching a plane or quadric past half a turn is made, not refused (brep-bench's bars screwed through a rod)
