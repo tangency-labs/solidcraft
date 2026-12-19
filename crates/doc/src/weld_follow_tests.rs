@@ -474,6 +474,8 @@ fn a_face_or_layer_refused_names_the_height_or_thickness_that_fits() {
     assert_eq!(size_that_fits(&WeldBuildRefusal::Groove(groove(None))), None);
     // surfacing laid as one layer: the thickness of all the layers is the weld's `t`
     assert_eq!(size_that_fits(&WeldBuildRefusal::Surfacing(SurfacingRefusal::TooThick { fits: 2.5 })), Some(("t", 2.5)));
+    // a fillet's leg or throat running off its face (FG11): that size's own key
+    assert_eq!(size_that_fits(&WeldBuildRefusal::TooLarge { key: "z", asked: 15.0, fits: 7.8 }), Some(("z", 7.8)));
 }
 
 /// A design of `features`, rolled back at `marker`, with a weld of each of `welds` (ids 1, 2, …),
@@ -789,8 +791,11 @@ fn a_built_weld_s_beads_are_shown_apart_from_the_bodies() {
     doc.welds[0].label = Some("Rail".into());
     model.lay_weld_beads(&doc);
     assert_eq!(model.weld_beads()[0].name, "Rail bead");
-    // a weld too large for its joint builds nothing: no bead
-    doc.welds[0].settings.size.insert("z".into(), 500.0);
+    // a weld that does not build (its part gone) lays no bead (one too large for its joint is
+    // now built at the thinner part's thickness and told, AWS D1.1:2025 4.5.2.9)
+    for pick in doc.welds[0].settings.picks.values_mut().flatten() {
+        pick.body = Some("Gone".into());
+    }
     model.lay_weld_beads(&doc);
     assert!(model.weld_beads().is_empty());
     // no welds: no beads, and the viewport draws the state itself

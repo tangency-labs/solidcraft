@@ -1018,3 +1018,183 @@ fn weld_floor_timing() {
         println!("{first_line}");
     }
 }
+
+/// Item 20 (his rulings of 18 Dec: 0.1 s per weld AND per joint; reopening aimed 1000x faster):
+/// where the time goes on the part-37 frame, 85 RHS members with 156 T-joints
+/// (`C:\SolidcraftTest\work37`; `WT_GRID` and `WT_EACH` name other files). Numbers before any fix,
+/// each with the profiler's largest spans by their own time: the joints found among all the
+/// members; a fillet a3 on one joint, as the Weld panel builds it, on 20 joints; the same by
+/// `weld.create`; one weld over 32 joints; reopening the design that has a weld on every joint and
+/// building every bead (`weld.status`, 42-46 s in part 37). Lines start `TS`. Run with
+/// `cargo test -p solidcraft-engine --test weld_timing weld_scale_timing -- --ignored --nocapture`.
+#[test]
+#[ignore = "a timing on the part-37 frame: run by hand"]
+fn weld_scale_timing() {
+    solidcraft_engine_app::install();
+    let ms = |start: Instant| start.elapsed().as_secs_f64() * 1e3;
+    // the profiler's largest spans since `profiled` started, by their own time
+    let spans = |n: usize| {
+        let rows = solidcraft_profile::report().sorted();
+        rows.iter()
+            .take(n)
+            .map(|r| format!("{:.0} ms {}/{} x{}", r.self_time.as_secs_f64() * 1e3, r.category, r.name, r.count))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let profiled = |f: &mut dyn FnMut()| {
+        solidcraft_profile::reset();
+        solidcraft_profile::set_enabled(true);
+        f();
+        solidcraft_profile::set_enabled(false);
+    };
+    // the least, the middle and the most of `times` (ms)
+    let spread = |times: &[f64]| {
+        let mut t = times.to_vec();
+        t.sort_by(f64::total_cmp);
+        match (t.first(), t.get(t.len() / 2), t.last()) {
+            (Some(lo), Some(mid), Some(hi)) => format!("least {lo:.0} ms, middle {mid:.0} ms, most {hi:.0} ms"),
+            _ => "none".to_owned(),
+        }
+    };
+    // the floor (as weld_floor_timing's): the finished beads made again from their records and
+    // meshed as the view meshes them, the least of 3 tries; no build of them costs less
+    let floor = |beads: &[Body]| -> (f64, f64) {
+        use solidcraft_doc::kernel::MeshTolerance;
+        let records: Vec<_> = beads.iter().filter_map(|b| solidcraft_kernel::brep_record(b).ok()).collect();
+        let (mut make, mut mesh) = (f64::INFINITY, f64::INFINITY);
+        for _ in 0..3 {
+            let start = Instant::now();
+            let made: Vec<Body> = records.iter().filter_map(|r| Body::from_record(r.clone()).ok()).collect();
+            make = make.min(ms(start));
+            let start = Instant::now();
+            for b in &made {
+                let _ = b.mesh(&MeshTolerance::chord((b.size() * 2e-3).max(1e-3)));
+            }
+            mesh = mesh.min(ms(start));
+        }
+        (make, mesh)
+    };
+    let path = |var: &str, file: &str| std::env::var(var).unwrap_or_else(|_| format!(r"C:\SolidcraftTest\work37\{file}"));
+    let (grid, each) = (path("WT_GRID", "grid_g.sc"), path("WT_EACH", "w_each.sc"));
+    for file in [&grid, &each] {
+        if !std::path::Path::new(file).is_file() {
+            println!("TS MODEL {file}: not found");
+            return;
+        }
+    }
+
+    // the frame, and the joints among all its members ("weld all found joints")
+    let mut s = Session::default();
+    let start = Instant::now();
+    s.execute("doc.open", &json!({"path": grid.as_str()})).unwrap();
+    let world = s.world_state().unwrap();
+    println!("TS OPEN frame without welds: {:.0} ms, {} bodies", ms(start), world.bodies.len());
+    let names: Vec<&str> = world.bodies.iter().map(|b| b.name.as_str()).collect();
+    let bodies: Vec<&Body> = world.bodies.iter().map(|b| &b.body).collect();
+    let mut joints = Vec::new();
+    let mut took = 0.0;
+    profiled(&mut || {
+        let start = Instant::now();
+        joints = find_joints_among(&bodies, DEFAULT_REACH_MM).unwrap_or_default();
+        took = ms(start);
+    });
+    println!("TS JOINTS {} found among {} members in {took:.0} ms | {}", joints.len(), bodies.len(), spans(8));
+    let template = weld("fillet", &[("a", 3.0)], Vec::new(), |_| ());
+    let welds = welds_on_joints(&template, &joints, &bodies, &names).welds;
+    println!("TS WELDS one fillet a3 per joint: {} of {} joints", welds.len(), joints.len());
+
+    // one weld on one joint, as the Weld panel builds it (cold first, then the rest)
+    let mut times = Vec::new();
+    let mut built = 0;
+    let mut beads: Vec<Body> = Vec::new();
+    profiled(&mut || {
+        for (_, w) in welds.iter().take(20) {
+            let start = Instant::now();
+            if let Ok((made, _)) = build_weld_preview_noted(w, &world) {
+                built += 1;
+                beads.extend(made);
+            }
+            times.push(ms(start));
+        }
+    });
+    let (make, mesh) = floor(&beads);
+    let per = (make + mesh) / built.max(1) as f64;
+    let middle = {
+        let mut t = times.clone();
+        t.sort_by(f64::total_cmp);
+        t.get(t.len() / 2).copied().unwrap_or(0.0)
+    };
+    println!("TS FLOOR per joint: {per:.1} ms (make {make:.1} + mesh {mesh:.1} ms for {} beads of {built} welds); the build's middle is {:.0}x the floor", beads.len(), middle / per.max(1e-9));
+    println!("TS PER JOINT panel build, {} welds of one joint ({built} built): first {:.0} ms; {} | {}", times.len(), times.first().copied().unwrap_or(0.0), spread(&times), spans(15));
+
+    // the same by weld.create, as part 37 ran it: each a new weld in the design
+    let create = |s: &mut Session, w: &WeldSettings| -> (f64, Result<serde_json::Value, String>) {
+        let params = json!({"weld_type": w.weld_type, "size": w.size, "picks": w.picks});
+        let start = Instant::now();
+        let reply = s.execute("weld.create", &params).map_err(|e| e.to_string());
+        (ms(start), reply)
+    };
+    let mut times = Vec::new();
+    let mut refused = Vec::new();
+    profiled(&mut || {
+        for (_, w) in welds.iter().take(20) {
+            let (t, reply) = create(&mut s, w);
+            times.push(t);
+            if let Err(why) = reply {
+                refused.push(why);
+            }
+        }
+    });
+    println!("TS PER JOINT weld.create, {} welds of one joint ({} refused{}): {} | {}", times.len(), refused.len(), refused.first().map_or(String::new(), |w| format!(", first: {w}")), spread(&times), spans(15));
+
+    // one weld over 32 joints: the picks of 32 one-joint welds in one
+    let mut many = template.clone();
+    for (_, w) in welds.iter().skip(20).take(32) {
+        for (group, picks) in &w.picks {
+            many.picks.entry(group.clone()).or_default().extend(picks.iter().cloned());
+        }
+    }
+    let mut outcome = String::new();
+    profiled(&mut || {
+        let start = Instant::now();
+        let beads = build_weld_preview_noted(&many, &world).map(|(beads, _)| beads.len());
+        outcome = format!("{:.0} ms, {}", ms(start), beads.map_or_else(|why| format!("REFUSED: {why}"), |n| format!("{n} beads")));
+    });
+    println!("TS PER WELD 32 joints, panel build: {outcome} | {}", spans(15));
+    let (t, reply) = create(&mut s, &many);
+    println!("TS PER WELD 32 joints, weld.create: {t:.0} ms, {}", reply.map_or_else(|why| format!("REFUSED: {why}"), |_| "made".to_owned()));
+
+    // reopening the design with a weld on every joint: the parts, then every bead
+    let mut r = Session::default();
+    let start = Instant::now();
+    r.execute("doc.open", &json!({"path": each.as_str()})).unwrap();
+    println!("TS REOPEN open (parts, records): {:.0} ms", ms(start));
+    let mut status = String::new();
+    profiled(&mut || {
+        let start = Instant::now();
+        let reply = r.execute("weld.status", &json!({}));
+        let welds = reply.as_ref().ok().and_then(|v| v.as_array().map(Vec::len).or_else(|| v.get("welds").and_then(|w| w.as_array()).map(Vec::len)));
+        status = format!("{:.0} ms, {} welds{}", ms(start), welds.map_or("?".to_owned(), |n| n.to_string()), reply.err().map_or(String::new(), |e| format!(", ERROR {e}")));
+    });
+    println!("TS REOPEN weld.status, every bead built: {status} | {}", spans(32));
+    // the general fillet builder's tries, by why each was made, whatever their own time
+    let rows = solidcraft_profile::report().sorted();
+    let tries: Vec<String> = ["fillet_try_first", "fillet_try_skip", "fillet_try_crest", "fillet_try_smaller", "fillet_among", "fillet_meet_read", "fillet_quick_holes", "fillet_quick_concavity", "fillet_quick_sheet"]
+        .iter()
+        .map(|name| {
+            let (count, took) = rows.iter().filter(|r| r.name == *name).fold((0, 0.0), |(c, t), r| (c + r.count, t + r.total.as_secs_f64() * 1e3));
+            format!("{name} x{count} {took:.0} ms in all")
+        })
+        .collect();
+    println!("TS REOPEN tries: {}", tries.join("; "));
+    // the reopen's floor: every bead the status built, made again from its record and meshed
+    let parts = r.world_state().unwrap();
+    let shown = r.with_weld_beads(parts.clone());
+    let kept: Vec<Body> = shown.bodies.iter().skip(parts.bodies.len()).map(|b| b.body.clone()).collect();
+    let (make, mesh) = floor(&kept);
+    println!("TS FLOOR reopen: {:.0} ms (make {make:.0} + mesh {mesh:.0} ms) for {} beads of 156 welds", make + mesh, kept.len());
+    // a second weld.status: what is left once the beads are kept
+    let start = Instant::now();
+    let _ = r.execute("weld.status", &json!({}));
+    println!("TS REOPEN weld.status again: {:.0} ms", ms(start));
+}

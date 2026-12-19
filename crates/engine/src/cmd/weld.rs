@@ -29,7 +29,7 @@ const SYMBOL_LOOK: TypedContract<WeldSymbolLookParams> = TypedContract::new();
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("weld.create", "Weld", crate::checked!("weld.create", create)).begins_edit()
         .at("WELDMENTS", "CREATE").icon("weld").contract(&CREATE).output(output_schema_for::<WeldCreated>)
-        .params("weld_type: fillet|butt|edge|plug|spot|seam|stud|surfacing|tack; replace?: weld id an edit replaces; size?: type-specific {a,z,z1,z2,h,h2,s,d,w,t,l,e: length expr; n: positive integer}; face2?: a fillet's second half's face (flat|convex|concave) with different_halves; picks?: grouped exact references; side?: arrow|other; process?: ISO 4063 text (135, 131-D, 522+15); position?: PA..PK; quality?: e.g. ISO 5817-C; wps?, tail_text?, filler?: text; treatment?: {preheat?, pwht?: text, low_hydrogen?: bool}; ndt?: {methods: {VT|PT|MT|UT|RT: extent %}, note?}; density?, overlap?: optional expressions; spans?: {count,length_mm,pitch_mm}; symbol_standard?: iso2553_2019_a|iso2553_2019_b|aws_a2_4_2020; groove?, penetration?, root?, tack_mode?: names; root_gap?: length; pass_height?: length, each layer no taller; passes_vertical?: bool, layers side by side; add_fillet?: bool; ends?, last_end?, spot_look?, reference_plane?: names; nugget_depth?: seam nugget depth, fraction of each sheet (0..1, default 0.5); symbol?: settings symbol; symbol_look?: the 3D symbol's look, as weld.symbol.look's look → id, number"),
+        .params("weld_type: fillet|butt|edge|plug|spot|seam|stud|surfacing|tack; replace?: weld id an edit replaces; size?: type-specific {a,z,z1,z2,h,h2,s,d,w,t,l,e: length expr, a bare number in the design's unit; n: positive integer}; face2?: a fillet's second half's face (flat|convex|concave) with different_halves; picks?: grouped exact references; side?: arrow|other; process?: ISO 4063 text (135, 131-D, 522+15); position?: PA..PK; quality?: e.g. ISO 5817-C; wps?, tail_text?, filler?: text; treatment?: {preheat?, pwht?: text, low_hydrogen?: bool}; ndt?: {methods: {VT|PT|MT|UT|RT: extent %}, note?}; density?, overlap?: optional expressions; spans?: {count,length_mm,pitch_mm}; symbol_standard?: iso2553_2019_a|iso2553_2019_b|aws_a2_4_2020; groove?, penetration?, root?, tack_mode?: names; root_gap?: length; pass_height?: length, each layer no taller; passes_vertical?: bool, layers side by side; add_fillet?: bool; ends?, last_end?, spot_look?, reference_plane?: names; nugget_depth?: seam nugget depth, fraction of each sheet (0..1, default 0.5); symbol?: settings symbol; symbol_look?: the 3D symbol's look, as weld.symbol.look's look → id, number"),
     CommandSpec::new("weld.delete", "Delete Weld", crate::checked!("weld.delete", delete))
         .icon("delete").contract(&DELETE).output(output_schema_for::<WeldDeleted>)
         .params("id?: weld graphic identity; ids?: several, removed in one undo step → deleted (the first), all? (when several)"),
@@ -96,28 +96,87 @@ fn parse(s: &Session, p: &Value) -> Result<(WeldSettings, Option<Symbol>, Option
     if let Some(raw) = p.as_object_mut() {
         raw.remove("replace");
     }
-    let (settings, symbol) = settings_from(s, CMD, &p)?;
+    let (mut settings, symbol) = settings_from(s, CMD, &p)?;
+    // the old key sharp_mitre: corners mitred, unless corners are named (ruling of 18 Dec)
+    if settings.sharp_mitre && settings.corners.is_empty() && matches!(settings.weld_type.as_str(), "fillet" | "edge") {
+        settings.corners = "mitred".into();
+    }
     Ok((settings, symbol, replace))
+}
+
+/// Why a setting `settings` names cannot be built as asked, naming its key: a setting is built or
+/// refused, never taken and dropped (item 12, rulings of 18 Dec). Only weld.create asks: saved
+/// designs open as they are.
+pub(crate) fn not_built(settings: &WeldSettings) -> Option<String> {
+    let kind = settings.weld_type.as_str();
+    let shaped = |end: &str| end != "square";
+    if let Some(key) = [("ends", Some(settings.ends.as_str())), ("last_end", settings.last_end.as_deref())]
+        .into_iter()
+        .find_map(|(key, end)| end.filter(|e| shaped(e)).map(|_| key))
+        && !matches!(kind, "fillet" | "edge")
+    {
+        return Some(match kind {
+            "butt" => format!("`{key}`: a butt weld keeps its full throat out to its ends (BS EN 1090-2:2008 7.5.9.1), so its ends are square"),
+            "surfacing" => format!("`{key}`: a surfacing layer is given by its thickness over the area it covers (AWS A2.4:2012 clause 15), so its ends are square"),
+            _ => format!("`{key}`: only fillet and edge welds have tapered or rounded ends"),
+        });
+    }
+    if solidcraft_doc::weld::BACKING_ROOTS.contains(&settings.root.as_str()) {
+        return Some(format!("`root` {}: backing strips are not modelled; the root is as welded, melt-through or a backing run", settings.root));
+    }
+    if settings.root != "as_welded" && kind != "butt" {
+        return Some(if matches!(kind, "spot" | "seam") {
+            format!("`root` {}: a spot or seam weld is sized where the sheets meet (ISO 2553:2019 5.8, 5.9); melt-through is for a weld made from one side through the joint (AWS A2.4:2012 6.13)", settings.root)
+        } else {
+            format!("`root` {}: a root finish belongs to a butt weld", settings.root)
+        });
+    }
+    if settings.root_gap.is_some() && kind != "butt" {
+        return Some("`root_gap`: a root gap belongs to a butt weld's groove".into());
+    }
+    if settings.blend_toes && !matches!(kind, "fillet" | "butt") {
+        return Some("`blend_toes`: toes are blended on fillet and butt welds (ISO 2553:2019 Table 3 No. 4)".into());
+    }
+    if settings.overlap.is_some() && !(kind == "surfacing" || (settings.blend_toes && matches!(kind, "fillet" | "butt"))) {
+        return Some(if kind == "seam" {
+            "`overlap`: a seam weld is given by its width c (ISO 2553:2019 5.9); how far the sheets overlap comes from the parts".into()
+        } else {
+            "`overlap`: an overlap is a surfacing layer's between its rows, or blended toes' over the parts".into()
+        });
+    }
+    // drawn as part of the bead where the weld has a depth: a butt's, or the s of a fillet or an
+    // edge weld (ruling 3 of 18 Dec)
+    let deep = kind == "butt" || (matches!(kind, "fillet" | "edge") && settings.size.contains_key("s"));
+    if settings.penetration_shown && !deep {
+        return Some(format!("`penetration_shown`: a {kind} weld's penetration is drawn with its bead where its depth s is given (fillet, edge) or on a butt weld"));
+    }
+    if settings.sharp_mitre && !matches!(kind, "fillet" | "edge") {
+        return Some("`sharp_mitre`: corners are turned by fillet and edge welds".into());
+    }
+    None
 }
 
 /// The sizes of the weld `raw` (weld.create's parameters, or its `other_side`) evaluated, and its
 /// face: omitted sizes are just its type's basic fields, never the fillet default.
 fn sized(s: &Session, cmd: &str, raw: &mut serde_json::Map<String, Value>, tack_mode: Option<&str>) -> Result<()> {
+    // the defaults in millimetres whatever the design's unit (a bare size is in the design's)
     if !raw.contains_key("size") {
         let sizes = match raw.get("weld_type").and_then(Value::as_str) {
-            Some("butt") => serde_json::json!({"h":1}),
+            Some("butt") => serde_json::json!({"h":"1 mm"}),
             // an edge weld's width only when asked: without it the cap spans the stack
             Some("edge") => serde_json::json!({}),
-            Some("seam") => serde_json::json!({"w":6}),
-            Some("plug") => serde_json::json!({"h":20}),
-            Some("spot" | "stud") => serde_json::json!({"d":5}),
-            Some("surfacing") => serde_json::json!({"t":2}),
+            Some("seam") => serde_json::json!({"w":"6 mm"}),
+            // a plug's h is its face's crown or dip, 1 mm as the panel and the builder take it (h 20 was
+            // saved for a 6 mm deep hole)
+            Some("plug") => serde_json::json!({"h":"1 mm"}),
+            Some("spot" | "stud") => serde_json::json!({"d":"5 mm"}),
+            Some("surfacing") => serde_json::json!({"t":"2 mm"}),
             Some("tack") => match tack_mode {
-                Some("count") => serde_json::json!({"l":5,"n":4}),
-                Some("points") => serde_json::json!({"l":5}),
-                _ => serde_json::json!({"l":5,"e":40}),
+                Some("count") => serde_json::json!({"l":"5 mm","n":4}),
+                Some("points") => serde_json::json!({"l":"5 mm"}),
+                _ => serde_json::json!({"l":"5 mm","e":"40 mm"}),
             },
-            _ => serde_json::json!({"a":3}),
+            _ => serde_json::json!({"a":"3 mm"}),
         };
         raw.insert("size".into(), sizes);
     }
@@ -132,12 +191,20 @@ fn sized(s: &Session, cmd: &str, raw: &mut serde_json::Map<String, Value>, tack_
         let mut evaluated = serde_json::Map::new();
         for key in values.keys() {
             let expr = req_expr(cmd, size, key)?;
-            let value = s.doc.eval(&expr, if key == "n" { Kind::Unitless } else { Kind::Length }).map_err(|e| bad(cmd, e.to_string()))?;
+            let value = if key == "n" { s.doc.eval(&expr, Kind::Unitless).map_err(|e| bad(cmd, e.to_string()))? } else { length(s, cmd, &expr)? };
             evaluated.insert(key.clone(), serde_json::json!(value));
         }
         raw.insert("size".into(), Value::Object(evaluated));
     }
     Ok(())
+}
+
+/// Why a weld with nothing picked and no path is refused (weld.create and the Weld panel).
+pub(crate) const NO_PLACE: &str = "pick the joint first: a weld needs the faces or edges it joins, or a sketch path";
+
+/// Whether `settings` places the weld anywhere: picks or a sketch path.
+pub(crate) fn has_place(settings: &WeldSettings) -> bool {
+    settings.picks.values().any(|group| !group.is_empty()) || settings.path.is_some()
 }
 
 fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Symbol>, replace: Option<u64>) -> Result<Value> {
@@ -146,29 +213,44 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
     if settings.picks.values().flatten().any(|pick| pick.body.is_some()) {
         let state = s.world_state().map_err(|e| bad(CMD, e.to_string()))?;
         for (group, picks) in &settings.picks {
-            for pick in picks {
-                if let Some(body) = &pick.body {
-                    let body = state.body(body).ok_or_else(|| bad(CMD, "picked body does not exist"))?;
+            for (n, pick) in picks.iter().enumerate() {
+                if let Some(name) = &pick.body {
+                    let body = state.body(name).ok_or_else(|| bad(CMD, "picked body does not exist"))?;
                     if body.body.is_mesh() {
                         return Err(bad(CMD, "a weld topology pick requires an exact body"));
                     }
                     let exact = &body.body;
                     let face = pick.face.is_some() || (pick.edge.is_none() && ["groove", "area", "backing"].contains(&group.as_str()));
                     let count = if face { exact.face_count() } else { exact.edge_count() };
-                    if pick.index.is_none_or(|index| index >= count) {
+                    let Some(index) = pick.index.filter(|index| *index < count) else {
                         return Err(bad(CMD, "picked topology index does not exist"));
+                    };
+                    // every point must lie on what its index names, as the weld's first follow
+                    // checks it: one off it (a long list running past an edge's end, part 35) is
+                    // refused here, never saved to go "lost" at once
+                    let what = if pick.edge.is_some() { "edge" } else { "face" };
+                    if (pick.edge.is_some() || pick.face.is_some()) && !solidcraft_doc::weld_follow::saved_point_on(body, pick, index) {
+                        return Err(bad(CMD, format!("pick {} in `{group}` is not on {what} {index} of part `{name}`: pick on the {what} itself", n + 1)));
                     }
                 }
             }
         }
     }
-    // A weld placed on the model must build: one whose bead cannot is refused, never saved. A weld
-    // without picks or a path (a floating weld's, T79) is a symbol only. (The weld tool may place
-    // one it is still working out: its beads are then built in the background, and the user told
-    // if they cannot be.)
+    // A weld with neither picks nor a path (a floating weld's, T79) would only be an annotation:
+    // refused, never saved as a symbol only (ruling of 18 Dec).
+    if !has_place(&settings) {
+        return Err(bad(CMD, NO_PLACE));
+    }
+    if let Some(why) = not_built(&settings) {
+        return Err(bad(CMD, why));
+    }
+    // A weld placed on the model must build: one whose bead cannot is refused, never saved. (The
+    // weld tool may place one it is still working out: its beads are then built in the
+    // background, and the user told if they cannot be.)
     let mut placed = None;
     let mut early = None;
-    if settings.picks.values().any(|group| !group.is_empty()) || settings.path.is_some() {
+    let mut notes = Vec::new();
+    {
         let state = s.world_state().map_err(|e| bad(CMD, e.to_string()))?;
         // Tangent Chain on a pick by command, as the Weld panel's picks bring it (FO44)
         solidcraft_doc::weld_path::chain_edge_picks(&mut settings, &state);
@@ -177,16 +259,17 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
         // the bead the weld tool previewed for exactly this weld on this model is placed as it
         // is: building it again here would hold the window for as long as the preview took
         // (either way the weld keeps the start its From/To or intermittent lengths chose, T345)
-        if let Some((beads, start)) = s.previewed_weld_beads(&settings, &state) {
+        if let Some((beads, start, notices)) = s.previewed_weld_beads(&settings, &state) {
             if let Some(start) = start {
                 settings.picks.entry("start".into()).or_insert(start);
             }
-            placed = Some((state.clone(), beads));
+            placed = Some((state.clone(), beads, notices));
         } else if let Some(beads) = s.drafted_weld_beads(&settings, &state) {
             early = Some(beads);
         } else {
-            let beads = crate::weld_beads::build_saving_start(&mut settings, &state).map_err(|why| bad(CMD, why))?;
-            placed = Some((state.clone(), beads));
+            // the builder's words in the design's unit (item 18)
+            let (beads, told, notices) = crate::weld_beads::build_saving_start(&mut settings, &state).map_err(|why| bad(CMD, s.weld_text(&why)))?;
+            (placed, notes) = (Some((state.clone(), beads, notices)), told.iter().map(|n| s.weld_text(n)).collect());
         }
         // saved with their names, so a later move or edit of the parts finds them (SY20: a moved
         // web left its unnamed edge pick "not where it was picked", lost)
@@ -198,12 +281,12 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
         let weld = &mut s.doc_mut().welds[at];
         (weld.settings, weld.symbol) = (settings, symbol);
         let (id, number) = (weld.id, weld.number);
-        if let Some((world, beads)) = placed {
-            s.keep_weld_beads(id, &world, beads);
+        if let Some((world, beads, notices)) = placed {
+            s.keep_weld_beads(id, &world, beads, notices);
         } else if let Some(beads) = early {
             s.keep_early_weld(id, beads);
         }
-        return serde_json::to_value(WeldCreated { id, number: format!("W{number}"), param_warnings: Vec::new() })
+        return serde_json::to_value(WeldCreated { id, number: format!("W{number}"), notes, param_warnings: Vec::new() })
             .map_err(|e| bad(CMD, e.to_string()));
     }
     if s.doc.welds.len() >= MAX_WELDS {
@@ -223,12 +306,12 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
     }
     let id = s.doc_mut().allocate_id()?;
     s.doc_mut().welds.push(WeldRecord { id, number, label: None, settings, symbol, symbol_place: None, suppressed: false, symbol_deleted: false });
-    if let Some((world, beads)) = placed {
-        s.keep_weld_beads(id, &world, beads);
+    if let Some((world, beads, notices)) = placed {
+        s.keep_weld_beads(id, &world, beads, notices);
     } else if let Some(beads) = early {
         s.keep_early_weld(id, beads);
     }
-    serde_json::to_value(WeldCreated { id, number: format!("W{number}"), param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+    serde_json::to_value(WeldCreated { id, number: format!("W{number}"), notes, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
 /// A fillet weld's size measured up to a picked edge, face or vertex (T355, the Size tab's "Up to"
 /// button): once, as a number the panel writes into the size field. Nothing is saved; a refusal
@@ -275,11 +358,46 @@ fn status(s: &mut Session, p: &Value) -> Result<Value> {
 /// Where each weld of `doc` (the session's design, or a copy holding some of its welds) stands
 /// with its parts as they are now, in `doc`'s order: weld.status's entries, read by `weld.export`
 /// too. Built on `doc`, which is dropped.
-pub(crate) fn statuses_of(s: &Session, mut doc: solidcraft_doc::Document, cmd: &str) -> Result<Vec<WeldStatusEntry>> {
+pub(crate) fn statuses_of(s: &Session, doc: solidcraft_doc::Document, cmd: &str) -> Result<Vec<WeldStatusEntry>> {
     use solidcraft_doc::weld_follow::{WeldStatus, follow_document};
     let state = s.world_state().map_err(|e| bad(cmd, e.to_string()))?;
     let numbers: Vec<(u32, bool)> = doc.welds.iter().map(|w| (w.number, w.suppressed)).collect();
-    let welds = follow_document(&mut doc, &state)
+    // the welds converted to bodies (weld.to_bodies): told as such, not built again over their
+    // own body (SY17, WW8: "failed" or "built")
+    let converted = s.converted_welds();
+    // a weld whose beads this session holds, built from its settings on this world, is read from
+    // them; only the others are followed and built (item 20: 156 welds, 44 s every status)
+    let held: Vec<Option<std::sync::Arc<[solidcraft_doc::weld_build::WeldNotice]>>> = doc.welds.iter().map(|w| s.weld_built_on(w.id, &state)).collect();
+    let saved: Vec<(u64, solidcraft_doc::weld::WeldSettings)> =
+        doc.welds.iter().zip(&held).filter(|(_, h)| h.is_none()).map(|(w, _)| (w.id, w.settings.clone())).collect();
+    let mut rest = doc.clone();
+    rest.welds.retain(|w| saved.iter().any(|(id, _)| *id == w.id));
+    let mut followed = follow_document(&mut rest, &state).into_iter();
+    let mut all = Vec::with_capacity(doc.welds.len());
+    for (w, held) in doc.welds.iter().zip(held) {
+        all.push(match held {
+            Some(notices) => solidcraft_doc::weld_follow::DocumentWeld {
+                id: w.id,
+                status: WeldStatus::Built,
+                built: Some(solidcraft_doc::weld_build::BuiltWeld { bodies: Vec::new(), notices: notices.to_vec() }),
+                saved: false,
+            },
+            None => followed.next().ok_or_else(|| bad(cmd, "a weld was not followed"))?,
+        });
+    }
+    // what was built here is kept for the next status and for the view, where it is the session's
+    // own weld as it stands (also where following named or moved its picks: on this copy only,
+    // which is dropped, so a weld saved with unnamed picks is followed afresh every time)
+    for f in &all {
+        let unchanged =
+            saved.iter().any(|(id, settings)| *id == f.id && s.doc.welds.iter().any(|w| w.id == f.id && !w.suppressed && w.settings == *settings));
+        if let (WeldStatus::Built, Some(built), true) = (&f.status, &f.built, unchanged)
+            && !built.bodies.is_empty()
+        {
+            s.keep_weld_beads(f.id, &state, built.bodies.clone(), built.notices.clone().into());
+        }
+    }
+    let welds = all
         .into_iter()
         .zip(numbers)
         .map(|(w, (number, suppressed))| {
@@ -297,6 +415,11 @@ pub(crate) fn statuses_of(s: &Session, mut doc: solidcraft_doc::Document, cmd: &
             match w.status {
                 WeldStatus::Built => {
                     let notices = w.built.map(|b| b.notices).unwrap_or_default();
+                    // a spot with no sheet under it is drawn as its mark and joins nothing: not
+                    // built (WW3, 18 Dec)
+                    if let Some(alone) = notices.iter().find(|n| matches!(n, solidcraft_doc::weld_build::WeldNotice::SpotJoinsNothing { .. })) {
+                        (entry.status, entry.why) = (WeldStatusKind::Failed, alone.text());
+                    }
                     entry.notes = notices
                         .iter()
                         .filter_map(solidcraft_doc::weld_build::WeldNotice::told)
@@ -323,6 +446,13 @@ pub(crate) fn statuses_of(s: &Session, mut doc: solidcraft_doc::Document, cmd: &
                 (entry.status, entry.why) = (WeldStatusKind::Suppressed, Some(format!("W{number} is suppressed")));
                 entry.notes.clear();
             }
+            if converted.contains(&w.id) {
+                let why = format!("W{number} is a body now (weld.to_bodies): delete that body to lay the weld again");
+                (entry.status, entry.why) = (WeldStatusKind::Converted, Some(why));
+                entry.notes.clear();
+            }
+            // the builder's words in the design's unit (item 18); the notes' values stay mm
+            entry.why = entry.why.map(|why| s.weld_text(&why));
             entry
         })
         .collect();
@@ -340,6 +470,12 @@ fn exact_coordinates(cmd: &str, item: &mut Value) -> Result<()> {
 }
 /// The weld settings `p` describes (weld.create's parameters), its expressions evaluated and
 /// validated, and the symbol it gives or its settings build.
+/// `expr` as a length in millimetres, a bare number in the design's unit (an inch design's in
+/// inches), as the rest of the app reads it (item 18, ruling of 18 Dec).
+fn length(s: &Session, cmd: &str, expr: &str) -> Result<f64> {
+    s.doc.eval(&s.doc.with_design_unit(expr, Kind::Length), Kind::Length).map_err(|e| bad(cmd, e.to_string()))
+}
+
 fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Option<solidcraft_feature_weld::symbol_drawing::Weld>)> {
     let mut raw = p.as_object().cloned().ok_or_else(|| bad(cmd, "parameters must be an object"))?;
     let symbol = raw
@@ -375,6 +511,7 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
         other.retain(|_, v| !v.is_null());
         sized(s, cmd, other, tack_mode.as_deref())?;
     }
+    // spans' keys say millimetres: a bare number there is mm in any design (a unit may be typed)
     if let Some(spans) = raw.get_mut("spans") {
         for key in ["length_mm", "pitch_mm"] {
             let expr = req_expr(cmd, spans, key)?;
@@ -387,7 +524,7 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
         let mut mm = Vec::new();
         for (key, value) in ["extent start", "extent length"].into_iter().zip(pair) {
             let expr = req_expr(cmd, &serde_json::json!({ key: value }), key)?;
-            mm.push(s.doc.eval(&expr, Kind::Length).map_err(|e| bad(cmd, e.to_string()))?);
+            mm.push(length(s, cmd, &expr)?);
         }
         *extent = serde_json::json!(mm);
     }
@@ -395,7 +532,7 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
         for section in sections {
             for key in ["start", "length"] {
                 if section.get(key).is_some() {
-                    let value = s.doc.eval(&req_expr(cmd, section, key)?, Kind::Length).map_err(|e| bad(cmd, e.to_string()))?;
+                    let value = length(s, cmd, &req_expr(cmd, section, key)?)?;
                     section[key] = serde_json::json!(value);
                 }
             }
@@ -407,14 +544,12 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
         raw.insert("density".into(), serde_json::json!(value));
     }
     if raw.contains_key("overlap") {
-        let expr = req_expr(cmd, p, "overlap")?;
-        let value = s.doc.eval(&expr, Kind::Length).map_err(|e| bad(cmd, e.to_string()))?;
+        let value = length(s, cmd, &req_expr(cmd, p, "overlap")?)?;
         raw.insert("overlap".into(), serde_json::json!(value));
     }
     for key in ["root_gap", "root_face", "root_radius", "pass_height"] {
         if raw.contains_key(key) {
-            let expr = req_expr(cmd, p, key)?;
-            let value = s.doc.eval(&expr, Kind::Length).map_err(|e| bad(cmd, e.to_string()))?;
+            let value = length(s, cmd, &req_expr(cmd, p, key)?)?;
             raw.insert(key.into(), serde_json::json!(value));
         }
     }
@@ -589,6 +724,10 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(key) = params.clear.iter().find(|k| set.contains_key(k.as_str())) {
         return Err(bad(CMD, format!("`{key}` is both set and cleared")));
+    }
+    // each field once: keeps clear within its schema's 7 (part 35)
+    if let Some((n, key)) = params.clear.iter().enumerate().find(|(n, k)| params.clear[..*n].contains(*k)) {
+        return Err(bad(CMD, format!("`{key}` is cleared twice (entry {})", n + 1)));
     }
     if set.is_empty() && params.clear.is_empty() {
         return Err(bad(CMD, "give set or clear"));

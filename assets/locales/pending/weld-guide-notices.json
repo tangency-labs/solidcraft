@@ -1,0 +1,9 @@
+{
+  "en": {
+    "ui.weld.notice.angle_outside_preparation": "The faces meet at {degrees}°, outside the {least}° to {most}° recommended for a T joint welded from one side ({source}). The bead is built on the faces as they are.",
+    "ui.weld.notice.angle_outside_standard": "The faces meet at {degrees}°, outside the {least}° to {most}° a fillet weld is made for ({source}). The bead is built on the faces as they are; past the band, a groove weld fits the joint better.",
+    "ui.weld.notice.around_ends_flush": "All around: the foot's ends are flush with the part it stands on, so nothing is welded round them. A bead lies along each side.",
+    "ui.weld.notice.convex_built_flat": "A convex face is not built on the inside of a curved face yet: this bead is built flat.",
+    "ui.weld.notice.row_past_joint": "{built} of the {saved} lengths fit on the joint ({length} mm long): the others would start past its end."
+  }
+}

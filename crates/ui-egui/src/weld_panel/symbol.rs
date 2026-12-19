@@ -9,7 +9,8 @@ use solidcraft_feature_weld::symbol_drawing as weld;
 fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engine::doc::weld::WeldSettings> {
     use solidcraft_engine::doc::weld::{ROOTS, WeldPath, WeldSettings, WeldSpans};
     let typ = state.weld_type.info().label.strip_prefix("ui.weld.type.").ok_or(weld::Invalid("unknown panel type"))?;
-    let number = |text: &str, what: &'static str| crate::ui_kit::parse_number(text).ok_or(weld::Invalid(what));
+    // the settings' sizes are mm; the boxes are in the panel's unit (item 18)
+    let number = |text: &str, what: &'static str| state.mm(text).ok_or(weld::Invalid(what));
     let mut size = std::collections::BTreeMap::new();
     if !sized {
         if state.weld_type == WeldType::Fillet {
@@ -45,7 +46,7 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
                     WeldType::Surfacing => ("t", &state.size.t),
                     _ => ("w", &state.size.w),
                 };
-                if let Some(value) = crate::ui_kit::parse_number(value) {
+                if let Some(value) = state.mm(value) {
                     size.insert(key.into(), value);
                 }
             }
@@ -57,7 +58,8 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
                     _ => Some(("e", &state.size.e)),
                 };
                 for (key, value) in std::iter::once(("l", &state.size.l)).chain(second) {
-                    if let Some(value) = crate::ui_kit::parse_number(value) {
+                    // a count stays a count
+                    if let Some(value) = if key == "n" { crate::ui_kit::parse_number(value) } else { state.mm(value) } {
                         size.insert(key.into(), value);
                     }
                 }
@@ -68,7 +70,7 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
     let spans = if state.spans && sized {
         state
             .span_count_value()
-            .zip(crate::ui_kit::parse_number(&state.span_length))
+            .zip(state.mm(&state.span_length))
             .zip(state.span_pitch_value())
             .map(|((count, length_mm), pitch_mm)| WeldSpans { count, length_mm, pitch_mm })
     } else {

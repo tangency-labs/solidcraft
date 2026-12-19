@@ -171,7 +171,7 @@ fn a_convex_fillet_over_a_t_joints_groove_adds_its_crest() {
     let (c, h) = (128.0_f64.sqrt(), 1.0);
     let r = (c * c / 4.0 + h * h) / (2.0 * h);
     let crest = r * r * (1.0 - h / r).det_acos() - (r - h) * (h * (2.0 * r - h)).sqrt();
-    let convex = FillOptions { face: Contour::Convex { height: h }, ..flat() };
+    let convex = FillOptions { run_out: None, face: Contour::Convex { height: h }, ..flat() };
     for picks in [[&s, &t], [&t, &s]] {
         let volume = groove_fillet_weld(picks, &convex, legs(8.0, 8.0)).unwrap().body.volume_at(1e-9).unwrap();
         let want = 120.0 * (50.0 + crest);
@@ -190,7 +190,7 @@ fn a_fillet_leg_off_its_face_or_a_fillet_off_a_t_joint_is_refused() {
     assert_eq!(off([&t, &s], 4.0, 50.0), GrooveRefusal::LegPastFace { part: JointPart::Left });
     assert_eq!(off([&s, &t], 70.0, 4.0), GrooveRefusal::LegPastFace { part: JointPart::Left });
     // a depth, a leg of no length, and a butt joint
-    let deep = FillOptions { depth: Some(2.0), ..flat() };
+    let deep = FillOptions { run_out: None, depth: Some(2.0), ..flat() };
     assert!(matches!(groove_fillet_weld([&s, &t], &deep, legs(4.0, 4.0)), Err(GrooveRefusal::Invalid(_))));
     assert!(matches!(off([&s, &t], 0.0, 4.0), GrooveRefusal::Invalid(_)));
     let (parts, faces) = y_groove();

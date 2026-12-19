@@ -98,7 +98,7 @@ fn outer(b: &Body) -> Vec<usize> {
 }
 
 fn flush() -> FillOptions {
-    FillOptions { face: Contour::Flat, second_face: None, depth: None }
+    FillOptions { run_out: None, face: Contour::Flat, second_face: None, depth: None }
 }
 
 /// The volume of `section` (x across, y away from the bend's axis, toe at the origin) along both

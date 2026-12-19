@@ -528,7 +528,11 @@ fn placed(left: &[Seg2], right: &[Seg2], normal: f64, sx: f64, sy: f64) -> Float
 
 /// `wall` moved `dy` along y.
 fn shifted(wall: &[Seg2], dy: f64) -> Vec<Seg2> {
-    let up = Vec2::new(0.0, dy);
+    moved(wall, Vec2::new(0.0, dy))
+}
+
+/// `wall` moved by `up`.
+pub(crate) fn moved(wall: &[Seg2], up: Vec2) -> Vec<Seg2> {
     wall.iter()
         .map(|&seg| match seg {
             Seg2::Line { a, b } => Seg2::Line { a: a + up, b: b + up },

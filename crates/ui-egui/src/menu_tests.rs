@@ -3066,7 +3066,7 @@ fn every_context_target_has_identified_icon_rows_including_submenus() {
 #[test]
 fn a_weld_menu_acts_on_every_picked_weld() {
     let mut app = SolveApp::new(Session::default(), Services::default());
-    let ids: Vec<u64> = (0..3).map(|_| app.run("weld.create", json!({"weld_type":"fillet"})).unwrap()["id"].as_u64().unwrap()).collect();
+    let ids: Vec<u64> = (0..3).map(|n| crate::dialogs_weld::tests::tee_weld(&mut app, n)).collect();
     // the menu is built before it runs: `run_item` needs the app mutably
     let run = |app: &mut SolveApp, target: Target, label: &str| {
         let item = find(&context_menu::items(app, &target), label);
@@ -3095,7 +3095,7 @@ fn a_weld_menu_acts_on_every_picked_weld() {
 #[test]
 fn picked_welds_go_into_a_new_group_and_the_folder_lists_them_by_kind() {
     let mut app = SolveApp::new(Session::default(), Services::default());
-    let ids: Vec<u64> = (0..3).map(|_| app.run("weld.create", json!({"weld_type":"fillet"})).unwrap()["id"].as_u64().unwrap()).collect();
+    let ids: Vec<u64> = (0..3).map(|n| crate::dialogs_weld::tests::tee_weld(&mut app, n)).collect();
     let run = |app: &mut SolveApp, target: Target, label: &str| {
         let item = find(&context_menu::items(app, &target), label);
         context_menu::run_item(app, &item, pos2(0.0, 0.0));

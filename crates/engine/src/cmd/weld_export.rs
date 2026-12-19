@@ -44,14 +44,14 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Export Welds", cr
     .params(concat!(
         "format?: csv|json (default: by the path's ending, else json); path?: the file to write (left out: the text comes back as text); ",
         "bom?: true (csv only: a UTF-8 byte order mark first, for Excel); ids?: [weld identities]; numbers?: [weld numbers]; ",
-        "process?: [ISO 4063 texts as saved]; weld_type?: [types]; statuses?: [built|no_longer_fits|lost|ambiguous|failed|suppressed] ",
+        "process?: [ISO 4063 texts as saved]; weld_type?: [types]; statuses?: [built|no_longer_fits|lost|ambiguous|failed|suppressed|converted] ",
         "(each filter given narrows the list; a weld that does not exist is refused); with_status?: true (fill status and status_reason ",
         "as weld.status gives them: each weld built on a copy of the design, which takes longer; statuses does it too) ",
         "→ {format, welds, rows? (csv), path?, text?}. Every saved weld is listed in number order, whether it builds or not: ",
         "id, number, label, weld_type, process, position, wps, execution_class, quality, ndt, filler, tail_text, joint_length_mm, ",
         "deposited_length_mm, passes, layer_count, pass_total, status, status_reason, and for each side its size and spans. ",
         "JSON nests the sides in the weld; CSV has one row a side with the weld's values repeated. A value the record does not hold ",
-        "is null in JSON and empty in CSV (execution_class and joint_length_mm always in this version; status and status_reason ",
+        "is null in JSON and empty in CSV (execution_class where the design has none, joint_length_mm always in this version; status and status_reason ",
         "unless with_status or statuses is given). passes: as saved, else as the weld lays them by itself. Nothing is changed.",
     ))];
 
@@ -122,8 +122,9 @@ struct Side {
 
 /// Weld `record`'s entry; `laid`: what its builder said when its beads were last laid
 /// (`Model::weld_notices`), which gives the passes a weld with no layout saved
-/// was laid in by itself; `status`: where it stands, when asked for.
-fn entry(record: &WeldRecord, laid: Option<&[WeldNotice]>, status: Option<&WeldStatusEntry>) -> Entry {
+/// was laid in by itself; `status`: where it stands, when asked for; `class`: the design's
+/// execution class (EN 1090-2), which every weld of it takes.
+fn entry(record: &WeldRecord, laid: Option<&[WeldNotice]>, status: Option<&WeldStatusEntry>, class: Option<String>) -> Entry {
     let s = &record.settings;
     let deposited = s.spans.as_ref().map(|spans| f64::from(spans.count) * spans.length_mm);
     let side = |side| Side { side, size: s.size.clone(), spans: s.spans.clone(), deposited_length_mm: deposited };
@@ -147,7 +148,7 @@ fn entry(record: &WeldRecord, laid: Option<&[WeldNotice]>, status: Option<&WeldS
         process: s.process.clone(),
         position: s.position.clone(),
         wps: s.wps.clone(),
-        execution_class: None,
+        execution_class: class,
         quality: s.quality.clone(),
         ndt: s.ndt.as_ref().map(|ndt| Ndt { methods: ndt.methods.clone(), note: ndt.note.clone() }),
         filler: s.filler.clone(),
@@ -296,7 +297,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         if request.statuses.as_ref().is_some_and(|wanted| !status.is_some_and(|status| wanted.contains(&status.status))) {
             continue;
         }
-        let mut laid = s.model.weld_notices(w.id).map(<[WeldNotice]>::to_vec);
+        let mut laid = s.weld_notices(w.id).map(|n| n.to_vec());
         // a weld just placed keeps its beads without their notices: one that may lay its passes
         // by itself is built here to read them
         if laid.is_none() && lays_passes_itself(&w.settings) {
@@ -308,7 +309,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
                 laid = solidcraft_doc::weld_build::build_weld(&w.settings, &parts).ok().map(|built| built.notices);
             }
         }
-        entries.push(entry(w, laid.as_deref(), status));
+        entries.push(entry(w, laid.as_deref(), status, s.doc.weld_execution_class.map(|c| c.name().to_owned())));
     }
     let welds = entries.len();
     let (mut text, rows) = match format {

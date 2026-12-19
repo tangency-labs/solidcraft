@@ -3097,6 +3097,7 @@ fn a_channel_is_filled_in_the_records_types_and_a_refusal_comes_back_with_its_fi
         face,
         second_face: None,
         depth: None,
+        run_out: None,
     };
     let filled = fill_channel(&left, &right, None, &options(Contour::Flat))
         .unwrap()
@@ -3167,6 +3168,7 @@ fn bridged_walls_come_back_in_the_record_types_and_fill() {
         face: Contour::Flat,
         second_face: None,
         depth: None,
+        run_out: None,
     };
     let filled = fill_channel(&b.left, &b.right, None, &options)
         .unwrap()

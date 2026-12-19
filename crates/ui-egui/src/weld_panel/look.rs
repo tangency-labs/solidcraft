@@ -185,7 +185,7 @@ pub(super) fn passes(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     let label = if state.passes_shown && !state.passes_layout.trim().is_empty() {
         format!("Multiple passes: {}", state.passes_layout.trim())
     } else if !state.pass_height.trim().is_empty() {
-        format!("Multiple passes: layers {} mm", state.pass_height.trim())
+        format!("Multiple passes: layers {} {}", state.pass_height.trim(), state.unit.0)
     } else {
         "Multiple passes: by the standard".to_owned()
     };

@@ -505,3 +505,11 @@ fn a_stem_sunk_into_its_plate_takes_the_tack_in_the_corner_it_shows() {
     assert!(tacks.notices.is_empty(), "{:?}", tacks.notices);
     near(vol(&tacks.bodies[0]), quarter(L), "the tack in the corner the parts show");
 }
+
+/// TA18: a gap too wide for the tack is told counting the tacks from 1, both sizes in mm to two
+/// places (never "tack 0" or 4.242640687119286).
+#[test]
+fn a_gap_too_wide_for_a_tack_is_told_rounded_and_counted_from_one() {
+    let why = TackRefusal::Gap { tack: 0, gap: 8.0, bridges: 4.242_640_687_119_286 }.to_string();
+    assert!(why.contains("at tack 1 ") && why.contains("8.00 mm apart") && why.contains("at most 4.24 mm"), "{why}");
+}

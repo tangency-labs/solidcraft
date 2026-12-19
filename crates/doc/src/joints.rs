@@ -5043,7 +5043,7 @@ pub use rigid_groups::RigidGroup;
 mod rigid_pairs;
 #[path = "joints_welded.rs"]
 mod welded;
-pub use welded::weld_joint_name;
+pub use welded::{WeldTouches, weld_joint_name};
 
 #[cfg(test)]
 #[path = "joints_params_tests.rs"]

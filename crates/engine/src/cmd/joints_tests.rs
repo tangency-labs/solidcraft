@@ -5558,6 +5558,54 @@ fn welded_parts_drag_as_one_and_a_joint_pulling_them_apart_is_refused() {
     let err = s.execute("joint.create", &flat).unwrap_err().to_string();
     assert!(err.contains("Flat would pull apart the parts W1 welds"), "{err}");
     assert_eq!(s.doc, before, "the design is as it was");
+
+    // WW3 (18 Dec): a slider from the plate's top to the stem's foot, driven 25 up, never lifts
+    // the stem off the plate it is welded to, and says why (the weld's joint), at the slider's
+    // creation or at its drive
+    let probe = Vec3::new(0.0, 0.0, 20.0);
+    let stood = place(&s, "Stem", probe);
+    let slider = json!({"type": "slider", "name": "Lift", "a": {"occurrence": "Plate", "face": [0, -20, 0]}, "b": {"occurrence": "Stem", "face": [0, 0, 0]}});
+    let told = match s.execute("joint.create", &slider) {
+        Err(e) => e.to_string(),
+        Ok(created) => match s.execute("joint.drive", &json!({"joint": "Lift", "value": 25})) {
+            Err(e) => e.to_string(),
+            Ok(driven) => format!("{created} {driven}"),
+        },
+    };
+    assert!(near(place(&s, "Stem", probe), stood), "the stem stays on the plate: {told}");
+    assert!(told.contains("W1 weld"), "the weld is named: {told}");
+}
+
+/// A spot weld holds its sheets together although it is picked on the top sheet only (18 Dec):
+/// Bottom (60 x 40 x 1.5) and Top (60 x 40 x 1) lie flat on each other, parts of their own,
+/// neither grounded; a 5 mm spot picked on Top's upper face ties the sheet its bead reaches
+/// under it, also with no view to build the bead (the CLI): a drag of Bottom takes Top, and with
+/// Bottom grounded Top cannot be dragged.
+#[test]
+fn a_spot_picked_on_its_top_sheet_only_ties_the_sheet_under_it() {
+    let mut s = Session::default();
+    for (name, corner, size) in [("Bottom", [-30.0, -20.0, -1.5], [60.0, 40.0, 1.5]), ("Top", [-30.0, -20.0, 0.0], [60.0, 40.0, 1.0])] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        let [length, width, height] = size;
+        run(&mut s, "solid.box", json!({"length": length, "width": width, "height": height, "corner": corner, "body_name": name}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let world = s.world_state().unwrap();
+    let top = &world.body("Top").unwrap().body;
+    let p = [0.0, 0.0, 1.0];
+    let index = (0..top.face_count()).find(|&f| top.face_square_level(f, [0.0, 0.0, 1.0].into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9)).unwrap();
+    run(&mut s, "weld.create", json!({"weld_type": "spot", "size": {"d": 5}, "picks": {"point": [{"face": p, "body": "Top", "index": index}]}}));
+    // no view builds the beads here (as in the CLI): a command that solves parts builds them first
+    run(&mut s, "joint.solve", json!({}));
+    let (bottom, top) = (occ(&s, "Bottom"), occ(&s, "Top"));
+
+    let group = s.drag_group(&[bottom]).unwrap();
+    assert!(group.iter().any(|p| p.last() == Some(&top)), "the top sheet goes with the bottom one: {group:?}");
+
+    run(&mut s, "occurrence.ground", json!({"occurrence": bottom, "grounded": true}));
+    let why = s.drag_group(&[top]).unwrap_err().to_string();
+    assert!(why.contains("W1 weld"), "{why}");
 }
 
 /// A rigid joint whose origin face is gone (its sketch circle replaced) still holds its part at

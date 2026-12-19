@@ -14,6 +14,10 @@ mod weld_tests {
     #[test]
     fn weld_create_keeps_a_point_s_source_id_and_refuses_it_twice() {
         let mut s = Session::default();
+        // two lapped 1 mm sheets, top face at z 2: a spot needs a part under its point
+        for (name, z) in [("Lower", 0), ("Upper", 1)] {
+            s.execute("solid.box", &json!({"length": 100, "width": 60, "height": 1, "corner": [-10, -30, z], "body_name": name})).unwrap();
+        }
         let spot = |id: &str, system: Option<&str>, x: f64| {
             let mut source = json!({"id": id});
             if let Some(system) = system {
@@ -53,29 +57,32 @@ mod weld_tests {
     }
     #[test]
     fn weld_review_choices_evaluate_and_reject_hostile_values_atomically() {
-        let mut s = Session::default();
+        // the settings weld.create saves (a weld needs picks to be saved: these check the values)
+        let s = Session::default();
+        let settings = |p: Value| crate::cmd::weld::settings_of(&s, &p);
+        let mut saved = Vec::new();
         for groove in solidcraft_doc::weld::GROOVES {
-            s.execute("weld.create", &json!({"weld_type":"butt", "groove":groove, "penetration":"partial", "size":{"h":"1 mm","s":"2 mm"}, "root":"backing_run", "root_gap":"0 mm", "add_fillet":true, "symbol_standard":"iso2553_2019_b"})).unwrap();
-            let settings = &s.doc.welds.last().unwrap().settings;
+            let settings = settings(json!({"weld_type":"butt", "groove":groove, "penetration":"partial", "size":{"h":"1 mm","s":"2 mm"}, "root":"backing_run", "root_gap":"0 mm", "add_fillet":true, "symbol_standard":"iso2553_2019_b"})).unwrap();
             assert_eq!(settings.groove, *groove);
             assert_eq!(settings.size["s"], 2.);
             assert_eq!(settings.root_gap, Some(0.));
             assert!(settings.add_fillet);
+            saved.push(settings);
         }
         for root in solidcraft_doc::weld::ROOTS {
-            s.execute("weld.create", &json!({"weld_type":"butt", "root":root})).unwrap();
-            assert_eq!(s.doc.welds.last().unwrap().settings.root, *root);
+            saved.push(settings(json!({"weld_type":"butt", "root":root})).unwrap());
+            assert_eq!(saved.last().unwrap().root, *root);
         }
-        s.execute("weld.create", &json!({"weld_type":"fillet", "size":{"a":3,"z1":4,"z2":6,"s":5}})).unwrap();
-        assert_eq!(s.doc.welds.last().unwrap().settings.size["z2"], 6.);
+        saved.push(settings(json!({"weld_type":"fillet", "size":{"a":3,"z1":4,"z2":6,"s":5}})).unwrap());
+        assert_eq!(saved.last().unwrap().size["z2"], 6.);
         for mode in ["pitch", "count", "points"] {
-            s.execute("weld.create", &json!({"weld_type":"tack", "tack_mode":mode})).unwrap();
-            assert_eq!(s.doc.welds.last().unwrap().settings.tack_mode, mode);
+            saved.push(settings(json!({"weld_type":"tack", "tack_mode":mode})).unwrap());
+            assert_eq!(saved.last().unwrap().tack_mode, mode);
         }
-        s.execute("weld.create", &json!({"weld_type":"tack","tack_mode":"count","size":{"l":"5 mm","n":"2+3"}})).unwrap();
-        assert_eq!(s.doc.welds.last().unwrap().settings.size["n"], 5.);
-        let back = solidcraft_doc::format::read(&serde_json::to_string(&s.doc).unwrap()).unwrap();
-        assert_eq!(back.welds, s.doc.welds);
+        saved.push(settings(json!({"weld_type":"tack","tack_mode":"count","size":{"l":"5 mm","n":"2+3"}})).unwrap());
+        assert_eq!(saved.last().unwrap().size["n"], 5.);
+        let back: Vec<solidcraft_doc::weld::WeldSettings> = serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
+        assert_eq!(back, saved, "read back as saved");
         for invalid in [
             json!({"weld_type":"butt","groove":"unknown"}),
             json!({"weld_type":"butt","penetration":"partial"}),
@@ -93,9 +100,7 @@ mod weld_tests {
             json!({"weld_type":"tack","tack_mode":"points","size":{"l":5,"e":40}}),
             json!({"weld_type":"plug","size":{"fill":20}}),
         ] {
-            let before = s.doc.clone();
-            assert!(matches!(s.execute("weld.create", &invalid), Err(EngineError::BadParams { .. })), "{invalid}");
-            assert_eq!(s.doc, before);
+            assert!(matches!(settings(invalid.clone()), Err(EngineError::BadParams { .. })), "{invalid}");
         }
     }
     /// The joints found among every part of the design `JOINTS_DESIGN` names, written for a
@@ -152,7 +157,10 @@ mod weld_tests {
     #[test]
     fn weld_create_is_a_graphic_and_undoable() {
         let mut s = Session::default();
-        let reply = s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":"0.25 in"}})).unwrap();
+        let first = crate::tests::tee_weld(&mut s, 0, json!({"size":{"a":"0.25 in"}}));
+        let second = crate::tests::tee_weld(&mut s, 1, json!({}));
+        let (features, bodies) = (s.doc.features.len(), s.model.state().bodies.len());
+        let reply = s.execute("weld.create", &first).unwrap();
         assert_eq!(reply["number"], "W1");
         assert_eq!(s.doc.welds.len(), 1);
         assert_eq!(s.doc.welds[0].settings.size["a"], 6.35);
@@ -160,9 +168,8 @@ mod weld_tests {
             s.doc.welds[0].symbol.as_ref().unwrap().arrow_side.as_ref().unwrap().size,
             Some(solidcraft_feature_weld::symbol_drawing::Size::Throat(6.35))
         );
-        assert!(s.doc.features.is_empty());
-        assert!(s.model.state().bodies.is_empty());
-        assert_eq!(s.execute("weld.create", &json!({"weld_type":"spot"})).unwrap()["number"], "W2");
+        assert_eq!((s.doc.features.len(), s.model.state().bodies.len()), (features, bodies), "a graphic: no feature, no body");
+        assert_eq!(s.execute("weld.create", &second).unwrap()["number"], "W2");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.doc.welds.len(), 1);
         s.execute("edit.undo", &json!({})).unwrap();
@@ -215,13 +222,17 @@ mod weld_tests {
     fn weld_all_panel_type_ids_and_delete() {
         let mut s = Session::default();
         for id in solidcraft_doc::weld::TYPES {
-            s.execute("weld.create", &json!({"weld_type":id})).unwrap();
+            crate::cmd::weld::settings_of(&s, &json!({"weld_type":id})).unwrap();
         }
-        assert_eq!(s.doc.welds.len(), solidcraft_doc::weld::TYPES.len());
+        for n in 0..2 {
+            let weld = crate::tests::tee_weld(&mut s, n, json!({}));
+            s.execute("weld.create", &weld).unwrap();
+        }
         let id = s.doc.welds[0].id;
         assert_eq!(s.execute("weld.delete", &json!({"id":id})).unwrap()["deleted"], id);
+        assert_eq!(s.doc.welds.len(), 1);
         s.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(s.doc.welds.len(), solidcraft_doc::weld::TYPES.len());
+        assert_eq!(s.doc.welds.len(), 2);
         assert_eq!(s.doc.welds[0].id, id);
     }
     #[test]
@@ -246,11 +257,33 @@ mod weld_tests {
         let refused = s.execute("weld.create", &json!({"weld_type":"fillet","picks":{"line":[{"edge":[10,10,10],"body":body,"index":0}]}}));
         assert!(matches!(refused, Err(EngineError::BadParams { .. })), "{refused:?}");
         assert_eq!(s.doc, before);
-        // A weld without picks is a symbol only, saved as before.
-        s.execute("weld.create", &json!({"weld_type":"fillet"})).unwrap();
-        assert_eq!(s.doc.welds.len(), 1);
-        let world = s.world_state().unwrap();
-        assert!(Arc::ptr_eq(&s.with_weld_beads(world.clone()), &world), "a symbol only draws no bead");
+        // A weld with neither picks nor a path would be a symbol only: refused, in words, also as
+        // an edit of a saved weld (18 Dec); nothing saved.
+        for bare in [json!({"weld_type":"fillet"}), json!({"weld_type":"spot","size":{"d":5}})] {
+            let refused = s.execute("weld.create", &bare).unwrap_err().to_string();
+            assert!(refused.contains(crate::cmd::weld::NO_PLACE), "{bare}: {refused}");
+            assert_eq!(s.doc, before, "{bare}");
+        }
+        let weld = crate::tests::tee_weld(&mut s, 1, json!({}));
+        let id = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
+        let saved = s.doc.clone();
+        let refused = s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":5},"replace":id})).unwrap_err().to_string();
+        assert!(refused.contains(crate::cmd::weld::NO_PLACE), "{refused}");
+        assert_eq!(s.doc, saved, "the weld it would replace stays as it was");
+        // a long pick list along the web's side running past its end (part 35, 200 points): the
+        // first point off the face is refused by number, nothing saved (was saved, then "lost")
+        let mut long = crate::tests::tee_weld(&mut s, 2, json!({}));
+        let saved = s.doc.clone();
+        let side = long["picks"]["line"][0].clone();
+        let line = long["picks"]["line"].as_array_mut().unwrap();
+        for k in 0..40 {
+            let mut p = side.clone();
+            p["face"][1] = json!(200.0 + f64::from(k));
+            line.push(p);
+        }
+        let refused = s.execute("weld.create", &long).unwrap_err().to_string();
+        assert!(refused.contains("pick 24 in `line` is not on face"), "{refused}");
+        assert_eq!(s.doc, saved);
     }
     /// SY20, SY21 (weld test guide): a weld picked by one edge, as weld.create takes it with no
     /// name, is saved named, so a move of its part finds it again (it was "lost": "edge 9 is not
@@ -469,7 +502,8 @@ mod weld_tests {
         };
         let line = [face("Plate", [0.0, 0.0, 1.0], [0.0, -20.0, 0.0]), face("Stem", [0.0, -1.0, 0.0], [0.0, -4.0, 20.0])];
         s.execute("weld.create", &json!({"weld_type":"fillet","process":"135","size":{"a":4},"picks":{"line":line}})).unwrap();
-        s.execute("weld.create", &json!({"weld_type":"fillet"})).unwrap();
+        let far = [face("Plate", [0.0, 0.0, 1.0], [0.0, 20.0, 0.0]), face("Stem", [0.0, 1.0, 0.0], [0.0, 4.0, 20.0])];
+        s.execute("weld.create", &json!({"weld_type":"fillet","picks":{"line":far}})).unwrap();
         let (id, other) = (s.doc.welds[0].id, s.doc.welds[1].id);
         s.execute("weld.suppress", &json!({"ids":[other],"suppressed":true})).unwrap();
         s.doc_mut().welds[0].settings.bead_colour = Some([200, 30, 30]);
@@ -703,10 +737,15 @@ mod weld_tests {
     #[test]
     fn weld_edit_replaces_the_weld_keeping_its_identity_and_number() {
         let mut s = Session::default();
-        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":3}})).unwrap();
-        s.execute("weld.create", &json!({"weld_type":"spot"})).unwrap();
+        let first = crate::tests::tee_weld(&mut s, 0, json!({"size":{"a":3}}));
+        s.execute("weld.create", &first).unwrap();
+        let second = crate::tests::tee_weld(&mut s, 1, json!({}));
+        s.execute("weld.create", &second).unwrap();
         let (id, number) = (s.doc.welds[0].id, s.doc.welds[0].number);
-        let reply = s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":5},"replace":id})).unwrap();
+        let mut edited = first.clone();
+        edited["size"] = json!({"a":5});
+        edited["replace"] = json!(id);
+        let reply = s.execute("weld.create", &edited).unwrap();
         assert_eq!(reply["id"], id);
         assert_eq!(reply["number"], format!("W{number}"));
         assert_eq!(s.doc.welds.len(), 2);
@@ -714,7 +753,8 @@ mod weld_tests {
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.doc.welds[0].settings.size["a"], 3.);
         let before = s.doc.clone();
-        assert!(s.execute("weld.create", &json!({"weld_type":"fillet","replace":999_999})).is_err());
+        edited["replace"] = json!(999_999);
+        assert!(s.execute("weld.create", &edited).is_err());
         assert_eq!(s.doc, before);
     }
     #[test]
@@ -800,12 +840,96 @@ mod weld_tests {
         s.execute("weld.delete", &json!({"id":id})).unwrap();
         assert!(s.weld_beads().is_empty());
     }
+
+    /// Item 12 (18 Dec): a setting the weld cannot build as asked is refused, naming its key, and
+    /// nothing is saved; the old sharp_mitre turns a fillet's corners mitred.
+    #[test]
+    fn a_setting_the_weld_does_not_build_is_refused_naming_its_key() {
+        let mut s = Session::default();
+        for (n, (extra, key)) in [
+            (json!({"weld_type":"butt","ends":"tapered"}), "`ends`: a butt weld keeps its full throat"),
+            (json!({"weld_type":"butt","last_end":"rounded"}), "`last_end`: a butt weld"),
+            (json!({"weld_type":"surfacing","ends":"rounded"}), "`ends`: a surfacing layer"),
+            (json!({"weld_type":"butt","root":"backing_permanent"}), "`root` backing_permanent: backing strips are not modelled"),
+            (json!({"weld_type":"spot","root":"melt_through"}), "`root` melt_through: a spot or seam weld"),
+            (json!({"weld_type":"seam","root":"melt_through"}), "`root` melt_through: a spot or seam weld"),
+            (json!({"weld_type":"seam","overlap":2}), "`overlap`: a seam weld is given by its width c"),
+            (json!({"weld_type":"plug","blend_toes":true}), "`blend_toes`"),
+            (json!({"weld_type":"fillet","penetration_shown":true}), "`penetration_shown`"),
+            (json!({"weld_type":"spot","sharp_mitre":true}), "`sharp_mitre`"),
+            (json!({"weld_type":"fillet","root_gap":2}), "`root_gap`: a root gap belongs to a butt weld"),
+            (json!({"weld_type":"edge","blend_toes":true}), "`blend_toes`: toes are blended on fillet and butt welds"),
+            (json!({"weld_type":"fillet","overlap":2}), "`overlap`: an overlap is a surfacing layer's"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let weld = crate::tests::tee_weld(&mut s, u32::try_from(n).unwrap(), extra.clone());
+            let before = s.doc.welds.clone();
+            let error = s.execute("weld.create", &weld).unwrap_err().to_string();
+            assert!(error.contains(key), "{extra}: {error}");
+            assert_eq!(s.doc.welds, before);
+        }
+        let mitred = crate::tests::tee_weld(&mut s, 20, json!({"size":{"a":3},"sharp_mitre":true}));
+        assert_eq!(crate::cmd::weld::settings_of(&s, &mitred).unwrap().corners, "mitred");
+        let named = crate::tests::tee_weld(&mut s, 21, json!({"size":{"a":3},"sharp_mitre":true,"corners":"wrapped"}));
+        assert_eq!(crate::cmd::weld::settings_of(&s, &named).unwrap().corners, "wrapped");
+        // a fillet's blended toes build (ISO 2553:2019 Table 3 No. 4): its toes run out 2 mm over
+        // the base and the web
+        let beads = s.weld_beads().len();
+        let blended = crate::tests::tee_weld(&mut s, 22, json!({"size":{"a":3},"face":"convex","blend_toes":true,"overlap":2}));
+        s.execute("weld.create", &blended).unwrap();
+        assert_eq!(s.weld_beads().len(), beads + 1);
+    }
+
+    /// Item 18 (ruling of 18 Dec): a bare weld size is in the design's unit, inches in an inch
+    /// design, saved in mm; a unit typed wins; the defaults stay mm; spans' `_mm` keys stay mm.
+    #[test]
+    fn weld_sizes_are_read_in_the_design_unit() {
+        let mut s = Session::default();
+        s.doc_mut().units = "in".into();
+        let settings = |s: &Session, p: Value| crate::cmd::weld::settings_of(s, &p).unwrap();
+        let fillet = settings(&s, json!({"weld_type":"fillet","size":{"a":0.125,"s":"2 mm"},"overlap":"0.1","spans":{"count":2,"length_mm":50,"pitch_mm":"100"}}));
+        assert!((fillet.size["a"] - 3.175).abs() < 1e-9 && (fillet.size["s"] - 2.0).abs() < 1e-9, "{:?}", fillet.size);
+        assert!(fillet.overlap.is_some_and(|o| (o - 2.54).abs() < 1e-9), "{:?}", fillet.overlap);
+        let spans = fillet.spans.unwrap();
+        assert!((spans.length_mm - 50.0).abs() < 1e-9 && (spans.pitch_mm - 100.0).abs() < 1e-9);
+        let butt = settings(&s, json!({"weld_type":"butt","root_gap":0.1}));
+        assert!(butt.root_gap.is_some_and(|g| (g - 2.54).abs() < 1e-9) && (butt.size["h"] - 1.0).abs() < 1e-9, "{:?} {:?}", butt.root_gap, butt.size);
+        assert!((settings(&s, json!({"weld_type":"fillet"})).size["a"] - 3.0).abs() < 1e-9);
+    }
 }
 
 // The helpers other modules' tests use: one file, also built by tests/integration.rs.
 #[path = "test_helpers.rs"]
 mod helpers;
 pub(crate) use helpers::*;
+
+/// weld.create's parameters for a fillet on a T joint of its own: a base plate and a web standing
+/// on it, made here `n` x 100 mm along y from the others, the web's +x side and the base's top
+/// picked; `extra` keys are added. A weld needs picks or a path (no symbol-only welds, 18 Dec),
+/// so a test that needs a saved weld places it here.
+pub(crate) fn tee_weld(s: &mut Session, n: u32, extra: Value) -> Value {
+    let (base, web, y) = (format!("Base{n}"), format!("Web{n}"), f64::from(n) * 100.0);
+    let corner = y - 20.0;
+    s.execute("solid.box", &json!({"length":42,"width":40,"height":8,"corner":[-30,corner,0],"operation":"new","body_name":&base})).unwrap();
+    s.execute("solid.box", &json!({"length":8,"width":40,"height":32,"corner":[-4,corner,8],"operation":"new","body_name":&web})).unwrap();
+    let state = s.model.state();
+    // the face hit on the plane `axis` = `at`
+    let hit = |name: &str, from: [f64; 3], dir: [f64; 3], axis: usize, at: f64| {
+        state.body(name).unwrap().body.face_hits_by_ray(from, dir).unwrap().into_iter().find(|h| (h.point[axis] - at).abs() < 1e-6).unwrap()
+    };
+    let side = hit(&web, [20.0, y, 20.0], [-1.0, 0.0, 0.0], 0, 4.0);
+    let top = hit(&base, [8.0, y, 50.0], [0.0, 0.0, -1.0], 2, 8.0);
+    let mut weld = json!({"weld_type":"fillet","picks":{"line":[
+        {"face":side.point,"body":web,"index":side.face},
+        {"face":top.point,"body":base,"index":top.face}
+    ]}});
+    if let (Some(weld), Some(extra)) = (weld.as_object_mut(), extra.as_object()) {
+        weld.extend(extra.clone());
+    }
+    weld
+}
 
 pub(crate) mod mesh_convert;
 

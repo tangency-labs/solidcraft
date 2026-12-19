@@ -489,7 +489,8 @@ static FINISHES: [(Face, bool, &str, &str); 5] = [
 fn finish_icon(weld_type: WeldType, mark: &str) -> &'static str {
     match (weld_type, mark) {
         (WeldType::Fillet, "flat") => "weld_contour_fillet_flat",
-        (WeldType::Fillet, "convex") => "weld_contour_fillet_convex",
+        // shortcut: blended toes on a fillet show the convex mark; upgrade with its own icon
+        (WeldType::Fillet, "convex" | "blended") => "weld_contour_fillet_convex",
         (WeldType::Fillet, "concave") => "weld_contour_fillet_concave",
         (WeldType::Fillet, _) => "weld_contour_fillet_none",
         (WeldType::Edge, "flat") => "weld_contour_edge_flat",
@@ -513,16 +514,17 @@ pub(super) fn finished(weld_type: WeldType) -> bool {
 }
 
 /// The finishes this type's bead can be built with, as icons with the chosen one lit. Returns
-/// the chosen finish's name. Blended toes is a groove weld's own choice: a convex cap whose
-/// toes run out smoothly over the plates.
+/// the chosen finish's name. Blended toes is a groove or fillet weld's own choice: a convex face
+/// whose toes run out smoothly over the parts.
 pub(super) fn finish_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState, id: &'static str, label: &str) -> &'static str {
     let (weld_type, mitre) = (state.weld_type, state.mitre_joint);
-    // (blended toes are a groove weld's own finish)
+    // (blended toes are a groove or fillet weld's own finish)
     let choices: Vec<&(Face, bool, &str, &str)> = FINISHES
         .iter()
         .filter(|(face, blended, ..)| match weld_type {
             // no concave face on a touching mitre (B18, Alexander 18 Dec)
             WeldType::Butt => !(mitre && *face == Face::Concave),
+            WeldType::Fillet => true,
             _ => !*blended,
         })
         .collect();
@@ -551,8 +553,8 @@ pub(super) fn finish_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelStat
 
 /// The bead's finish: its face, as icons. Shown for the types whose bead takes one.
 fn finish(host: &mut impl ToolBody, state: &mut WeldPanelState) {
-    // blended toes are built on a groove weld's cap only
-    if state.weld_type != WeldType::Butt {
+    // blended toes are built on a groove weld's cap and a fillet's face only
+    if !matches!(state.weld_type, WeldType::Butt | WeldType::Fillet) {
         state.blend_toes = false;
     }
     if !finished(state.weld_type) {
@@ -563,10 +565,12 @@ fn finish(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         // the chosen finish by name under the icons, and what blended toes are
         render(sink, [Field::hint("face_chosen", tr(chosen))]);
         if state.blend_toes {
-            render(
-                sink,
-                [Field::hint("blend_hint", "A convex cap that runs out smoothly over the plates. Its height and its overlap are under Size.")],
-            );
+            let hint = if state.weld_type == WeldType::Fillet {
+                "A convex face whose toes run out smoothly over the parts. Its height and its overlap are under Size."
+            } else {
+                "A convex cap that runs out smoothly over the plates. Its height and its overlap are under Size."
+            };
+            render(sink, [Field::hint("blend_hint", hint)]);
         }
         // the root's shape under a full-penetration weld (a backing strip is not offered: 8a). A
         // groove welded from both sides has its root inside the weld: no root to choose
@@ -626,15 +630,18 @@ fn length(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     if !state.extent_built() {
         return;
     }
+    // lengths in mm shown in the design's unit (item 18)
+    let (k, unit) = (state.unit.1, state.unit.0.clone());
+    let suffix = format!(" {unit}");
     group_titled(host, "length", "Length", |sink| {
         if let Some(path) = state.path_length.filter(|l| l.is_finite() && *l > 0.0) {
             // how much of the path is welded: typed shorter it is a From/To from the same start,
             // and the whole path again it is none
             let covered = state.covered_length(path);
-            let mut length = covered;
-            render(sink, [Field::numeric("path_length", Numeric::Number("Path length", &mut length, path.min(0.1)..=path, 1.0, " mm"))]);
-            if (length - covered).abs() > 1e-9 {
-                state.cover_length(path, length);
+            let mut length = covered / k;
+            render(sink, [Field::numeric("path_length", Numeric::Number("Path length", &mut length, path.min(0.1) / k..=path / k, 1.0 / k.max(1.0), &suffix))]);
+            if (length * k - covered).abs() > 1e-9 {
+                state.cover_length(path, length * k);
             }
         }
         let whole = !state.extent;
@@ -649,11 +656,13 @@ fn length(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             state.cover_length(path, path);
         }
         if state.extent {
+            let (start_label, length_label) = (format!("Start, {unit} after the path's start"), format!("Length, {unit}"));
+            let length_hint = state.shown(100.0);
             render(
                 sink,
                 [
-                    Field::text("extent_start", "Start, mm after the path's start", &mut state.extent_start, "0"),
-                    Field::text("extent_length", "Length, mm", &mut state.extent_length, "100"),
+                    Field::text("extent_start", &start_label, &mut state.extent_start, "0"),
+                    Field::text("extent_length", &length_label, &mut state.extent_length, &length_hint),
                     Field::hint(
                         "extent_hint",
                         "The path starts at the joint's end the weld keeps as its start. A length past the path's end stops there.",
@@ -670,17 +679,19 @@ fn length(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             if state.span_by_gap != spaced {
                 state.respaced();
             }
+            let (gap_label, pitch_label, weld_label) = (format!("Gap, {unit}"), format!("Pitch, {unit}"), format!("Weld length, {unit}"));
+            let (length_hint, gap_hint) = (state.shown(10.0), state.shown(30.0));
             let (key, label, text) = if state.span_by_gap == 1 {
-                ("span_gap", "Gap, mm", &mut state.span_gap)
+                ("span_gap", gap_label.as_str(), &mut state.span_gap)
             } else {
-                ("span_pitch", "Pitch, mm", &mut state.span_pitch)
+                ("span_pitch", pitch_label.as_str(), &mut state.span_pitch)
             };
             let count = state.span_count.clone();
             render(
                 sink,
                 [
-                    Field::text("span_length", "Weld length, mm", &mut state.span_length, "10"),
-                    Field::text(key, label, text, "30"),
+                    Field::text("span_length", &weld_label, &mut state.span_length, &length_hint),
+                    Field::text(key, label, text, &gap_hint),
                     Field::text("span_count", "Count (empty: as many as fit)", &mut state.span_count, ""),
                 ],
             );
@@ -738,7 +749,10 @@ fn section_rows(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
         let (mut ends, mut last_end) = (shape(&edit.ends, state.ends), shape(&edit.last_end, state.last_end));
         let shown = (ends, last_end);
         let shapes = [tr!("ui.weld.square"), tr!("ui.weld.tapered"), tr!("ui.weld.rounded")];
-        let ([low, high], (mut start, mut length)) = (span.room, (span.start, span.length));
+        // mm, shown in the design's unit (item 18)
+        let (k, suffix) = (state.unit.1, format!(" {}", state.unit.0));
+        let ([low, high], (mut start, mut length)) = (span.room.map(|v| v / k), (span.start / k, span.length / k));
+        let (step, shortest) = (0.5 / k.max(1.0), 0.1 / k);
         let (mut previous, mut next, mut back) = (false, false, false);
         render(
             sink,
@@ -753,8 +767,8 @@ fn section_rows(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
                         ],
                     },
                 ),
-                Field::numeric("section_start", Numeric::Number("Start", &mut start, low..=(high - span.length).max(low), 0.5, " mm")),
-                Field::numeric("section_length", Numeric::Number("Length", &mut length, 0.1..=(high - span.start).max(0.1), 0.5, " mm")),
+                Field::numeric("section_start", Numeric::Number("Start", &mut start, low..=(high - span.length / k).max(low), step, &suffix)),
+                Field::numeric("section_length", Numeric::Number("Length", &mut length, shortest..=(high - span.start / k).max(shortest), step, &suffix)),
                 Field::choice("section_ends", "Start end", &mut ends, &shapes),
                 Field::choice("section_last_end", "Last end", &mut last_end, &shapes),
                 Field::action("section_back", "Back to the row", true, &mut back),
@@ -763,6 +777,7 @@ fn section_rows(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
         );
         let (weld_ends, weld_last) = (state.ends, state.last_end);
         let own = |chosen: usize, weld: usize| END_SHAPES.get(chosen).filter(|_| chosen != weld).map(|s| (*s).to_owned());
+        let (start, length) = (start * k, length * k);
         if (start - span.start).abs() > 1e-9 {
             state.section_mut(side, number).start = Some(start);
         }
@@ -932,13 +947,14 @@ fn advanced(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         if !state.advanced_open {
             return;
         }
+        let unit = if state.unit.0 == "mm" { tr!("ui.weld.mm") } else { state.unit.0.as_str() };
         let rows = vec![SizeRow {
             name: "s",
             label: "Throat with penetration",
             letter: Some("s"),
             value: &mut state.size.s,
             placeholder: "",
-            unit: tr!("ui.weld.mm"),
+            unit,
             hint: Some("The throat (a) plus the depth fused past the corner, so larger than the throat. Drawn inside the parts: seen in a section."),
         }];
         render(
@@ -966,7 +982,10 @@ fn second_half(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
         state.face2 = if curved(state.face) { state.face } else { Face::Flat };
     }
     // a flat half has no height: its field is greyed
-    height(sink, "h1", tr!("ui.weld.h1"), &mut state.size.h1, HALF_HEIGHT, curved(state.face));
+    // the halves' heights in the design's unit (item 18)
+    let unit = if state.unit.0 == "mm" { tr!("ui.weld.mm").to_owned() } else { state.unit.0.clone() };
+    let half_height = state.shown(HALF_HEIGHT.parse::<f64>().unwrap_or(0.0));
+    height(sink, "h1", tr!("ui.weld.h1"), &mut state.size.h1, if state.unit.0 == "mm" { HALF_HEIGHT } else { &half_height }, curved(state.face), &unit);
     let faces = [Face::Flat, Face::Convex, Face::Concave];
     // the standard face is not listed: it is built flat, the first one here
     let before = faces.iter().position(|face| *face == state.face2).unwrap_or(0);
@@ -992,17 +1011,17 @@ fn second_half(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     }
     // an empty second half takes the first half's height (a flat first half's: the default)
     let placeholder = state.second_height_default().to_owned();
-    height(sink, "h2", tr!("ui.weld.h2"), &mut state.size.h2, &placeholder, curved(state.face2));
+    height(sink, "h2", tr!("ui.weld.h2"), &mut state.size.h2, &placeholder, curved(state.face2), &unit);
 }
 
 /// A half's face height, greyed out unless `enabled`; empty, it takes the height shown greyed in
-/// the field.
-fn height(sink: &mut FieldsSink<'_>, key: &str, label: &str, value: &mut String, placeholder: &str, enabled: bool) {
+/// the field. `unit`: the design's, the panel's boxes read in it.
+fn height(sink: &mut FieldsSink<'_>, key: &str, label: &str, value: &mut String, placeholder: &str, enabled: bool, unit: &str) {
     render(
         sink,
         [Field::accessory(
             key,
-            crate::tool_form::Accessory::Dimension { label: Some(label), value, placeholder, unit: tr!("ui.weld.mm"), focus: false },
+            crate::tool_form::Accessory::Dimension { label: Some(label), value, placeholder, unit, focus: false },
         )
         .enabled(enabled)],
     );

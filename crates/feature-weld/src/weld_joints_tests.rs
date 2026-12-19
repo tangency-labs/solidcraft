@@ -382,7 +382,7 @@ fn a_weld_on_a_run_another_part_cuts_keeps_its_stretch_and_builds_only_there() {
         for (got, want) in joint.path.iter().zip(joints[*i].joint.path) {
             assert!(Vec3::from(*got).dist(Vec3::from(want)) < 1e-6, "{got:?} against {want:?}");
         }
-        let options = solidcraft_kernel::FillOptions { face: solidcraft_kernel::Contour::Flat, second_face: None, depth: None };
+        let options = solidcraft_kernel::FillOptions { run_out: None, face: solidcraft_kernel::Contour::Flat, second_face: None, depth: None };
         let bead =
             crate::weld_fillet_apart::fillet_weld_between([&base, &wall], &joint, 6.0, &options, &saved, crate::weld_tolerance::Level::C).unwrap();
         let volume = bead.body.volume_at(1e-9).unwrap();

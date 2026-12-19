@@ -432,6 +432,9 @@ pub struct WeldPanelState {
     pub width_from: String,
     /// The groove was read from the plates picked. The dialog fills it.
     pub groove_read: bool,
+    /// The design's length unit when the panel opened, its name and its length in mm (item 18):
+    /// the boxes show and send bare lengths in it, as weld.create reads them.
+    pub unit: (String, f64),
 }
 
 impl Default for WeldPanelState {
@@ -547,6 +550,7 @@ impl Default for WeldPanelState {
             groove_width: String::new(),
             width_from: String::new(),
             groove_read: false,
+            unit: ("mm".into(), 1.0),
         }
     }
 }
@@ -569,6 +573,49 @@ impl WeldPanelState {
         sections::picks(self)
     }
 
+    /// A length box's text in mm: a bare number in the panel's unit, or a number with its unit
+    /// written (the view's drag arrows write one). None for anything else.
+    pub fn mm(&self, text: &str) -> Option<f64> {
+        let text = text.trim();
+        if let Some(v) = crate::ui_kit::parse_number(text) {
+            return Some(v * self.unit.1);
+        }
+        let (number, unit) = text.rsplit_once(' ')?;
+        let (_, scale) = solidcraft_engine::doc::expr::unit_info(unit.trim())?;
+        crate::ui_kit::parse_number(number).map(|v| v * scale)
+    }
+
+    /// A length in mm as a box shows it: a bare number in the panel's unit, to a millionth of it.
+    pub fn shown(&self, mm: f64) -> String {
+        format!("{}", (mm / self.unit.1 * 1e6).round() / 1e6)
+    }
+
+    /// A box's text for a key read in mm whatever the design (the spans' `length_mm`,
+    /// `pitch_mm`): a bare number gets the panel's unit written; anything else goes as typed.
+    pub fn sent(&self, text: &str) -> String {
+        if self.unit.0 != "mm" && crate::ui_kit::parse_number(text).is_some() { format!("{} {}", text.trim(), self.unit.0) } else { text.to_owned() }
+    }
+
+    /// The panel set to the design's unit `unit` (name, mm per unit) on a new weld: its starting
+    /// lengths (mm) become round numbers of that unit, as other dialogs' defaults do.
+    pub fn in_unit(&mut self, unit: (String, f64), round: impl Fn(&str) -> String) {
+        if unit.0 == "mm" {
+            return;
+        }
+        self.unit = unit;
+        let s = &mut self.size;
+        for text in [&mut s.a, &mut s.z, &mut s.h, &mut s.d, &mut s.t, &mut s.w, &mut self.span_pitch, &mut self.span_length, &mut self.span_gap, &mut self.extent_length]
+        {
+            if !text.trim().is_empty() {
+                *text = round(text);
+            }
+        }
+        // the pitch from the round length and gap, which the panel shows (Gap is the default)
+        if let (Some(length), Some(gap)) = (crate::ui_kit::parse_number(&self.span_length), crate::ui_kit::parse_number(&self.span_gap)) {
+            self.span_pitch = format!("{}", ((length + gap) * 1e6).round() / 1e6);
+        }
+    }
+
     /// The groove's name in the document's list.
     pub fn groove_name(&self) -> &'static str {
         solidcraft_engine::doc::weld::ALL_GROOVES.get(self.groove).copied().unwrap_or("v")
@@ -582,17 +629,17 @@ impl WeldPanelState {
         } else {
             (&self.size.t, solidcraft_engine::doc::weld_float::basic_depth(self.groove_name()))
         };
-        if text.trim().is_empty() { Some(basic) } else { crate::ui_kit::parse_number(text) }
+        if text.trim().is_empty() { Some(basic) } else { self.mm(text) }
     }
 
-    /// A floating groove's preparation as typed, an empty or unread box left out.
+    /// A floating groove's preparation as typed (mm, the angle in degrees), an empty or unread
+    /// box left out.
     pub fn groove_asked(&self) -> solidcraft_engine::doc::weld_float::GrooveAsked {
-        let number = |text: &str| crate::ui_kit::parse_number(text);
         solidcraft_engine::doc::weld_float::GrooveAsked {
-            gap: number(&self.root_gap),
-            angle: number(&self.float_angle),
-            root_face: number(&self.root_face),
-            radius: number(&self.root_radius),
+            gap: self.mm(&self.root_gap),
+            angle: crate::ui_kit::parse_number(&self.float_angle),
+            root_face: self.mm(&self.root_face),
+            radius: self.mm(&self.root_radius),
         }
     }
 
@@ -720,12 +767,12 @@ impl WeldPanelState {
 
     /// Where From/To starts on the path, mm; 0 with no From/To, or while its box holds no number.
     fn extent_from(&self) -> f64 {
-        if self.extent { crate::ui_kit::parse_number(&self.extent_start).filter(|v| *v > 0.0).unwrap_or(0.0) } else { 0.0 }
+        if self.extent { self.mm(&self.extent_start).filter(|v| *v > 0.0).unwrap_or(0.0) } else { 0.0 }
     }
 
     /// How much of its path, `path` mm long, the weld covers: all of it, or its From/To.
     pub fn covered_length(&self, path: f64) -> f64 {
-        let length = crate::ui_kit::parse_number(&self.extent_length).filter(|v| self.extent && *v > 0.0);
+        let length = self.mm(&self.extent_length).filter(|v| self.extent && *v > 0.0);
         length.map_or(path, |l| l.min(path - self.extent_from()).max(path.min(0.1)))
     }
 
@@ -736,8 +783,7 @@ impl WeldPanelState {
         // (an open From/To stays open at the whole path: its boxes do not come and go)
         self.extent |= length < path - 1e-9;
         if self.extent {
-            let text = |v: f64| format!("{}", (v * 1e6).round() / 1e6);
-            (self.extent_start, self.extent_length) = (text(from), text(length));
+            (self.extent_start, self.extent_length) = (self.shown(from), self.shown(length));
         }
     }
 
@@ -762,7 +808,7 @@ impl WeldPanelState {
         if !(self.spans && self.extent_built()) || self.span_count.trim() == "1" {
             return None;
         }
-        let length = crate::ui_kit::parse_number(&self.span_length)?;
+        let length = self.mm(&self.span_length)?;
         if self.span_pitch_value()? > length {
             return None;
         }
@@ -770,39 +816,39 @@ impl WeldPanelState {
             "The gap between two lengths must be more than 0.".to_owned()
         } else {
             format!(
-                "A pitch is from centre to centre: make it more than the weld length ({length} mm), or choose Gap and type the space between them."
+                "A pitch is from centre to centre: make it more than the weld length ({} {}), or choose Gap and type the space between them.",
+                self.shown(length),
+                self.unit.0
             )
         })
     }
 
     /// The intermittent lengths' pitch as saved (an expression): typed, or the length plus the
-    /// gap (6b).
+    /// gap (6b), each bare number with the panel's unit written, as `pitch_mm` reads it.
     pub fn span_pitch_text(&self) -> String {
-        if self.span_by_gap == 1 { format!("({}) + ({})", self.span_length.trim(), self.span_gap.trim()) } else { self.span_pitch.clone() }
+        if self.span_by_gap == 1 { format!("({}) + ({})", self.sent(self.span_length.trim()), self.sent(self.span_gap.trim())) } else { self.sent(&self.span_pitch) }
     }
 
-    /// The intermittent lengths' pitch as a number, where the boxes hold numbers.
+    /// The intermittent lengths' pitch in mm, where the boxes hold numbers.
     pub fn span_pitch_value(&self) -> Option<f64> {
-        let number = crate::ui_kit::parse_number;
-        if self.span_by_gap == 1 { Some(number(&self.span_length)? + number(&self.span_gap)?) } else { number(&self.span_pitch) }
+        if self.span_by_gap == 1 { Some(self.mm(&self.span_length)? + self.mm(&self.span_gap)?) } else { self.mm(&self.span_pitch) }
     }
 
-    /// How much of the path the intermittent lengths have: all of it, or its From/To.
+    /// How much of the path the intermittent lengths have (mm): all of it, or its From/To.
     fn spans_room(&self) -> Option<f64> {
-        let number = crate::ui_kit::parse_number;
         let path = self.path_length?;
         if !self.extent {
             return Some(path);
         }
-        let start = if self.extent_start.trim().is_empty() { 0.0 } else { number(&self.extent_start)? };
-        Some(number(&self.extent_length)?.min(path - start))
+        let start = if self.extent_start.trim().is_empty() { 0.0 } else { self.mm(&self.extent_start)? };
+        Some(self.mm(&self.extent_length)?.min(path - start))
     }
 
     /// The count typed, two or more, with the length of each and the pitches its row takes: one
     /// fewer than the count, and half of one more where the other side is staggered.
     fn spans_counted(&self) -> Option<(u32, f64, f64)> {
         let count: u32 = self.span_count.trim().parse().ok().filter(|n| *n >= 2)?;
-        let length = crate::ui_kit::parse_number(&self.span_length).filter(|l| *l > 0.0)?;
+        let length = self.mm(&self.span_length).filter(|l| *l > 0.0)?;
         let half = if self.staggered && self.staggered_shown() { 0.5 } else { 0.0 };
         Some((count, length, f64::from(count - 1) + half))
     }
@@ -818,8 +864,7 @@ impl WeldPanelState {
         if pitch <= widest || widest <= length {
             return;
         }
-        let text = |v: f64| format!("{}", (v * 1e6).round() / 1e6);
-        (self.span_pitch, self.span_gap) = (text(widest), text(widest - length));
+        (self.span_pitch, self.span_gap) = (self.shown(widest), self.shown(widest - length));
     }
 
     /// That fewer intermittent lengths are built than the count typed, in words, and what would
@@ -830,11 +875,15 @@ impl WeldPanelState {
             return None;
         }
         let widest = (room - length) / pitches - length;
+        // in the panel's unit, to a tenth of a millimetre or a thousandth of an inch
+        let unit = &self.unit.0;
+        let places = if self.unit.1 > 1.0 { 3 } else { 1 };
+        let at = |mm: f64| format!("{:.places$}", mm / self.unit.1);
         Some(if widest > 0.0 {
             let (what, most) = if self.span_by_gap == 1 { ("gap", widest) } else { ("pitch", widest + length) };
-            format!("{count} do not fit in {room:.1} mm: the {what} can be at most {most:.1} mm.")
+            format!("{count} do not fit in {} {unit}: the {what} can be at most {} {unit}.", at(room), at(most))
         } else {
-            format!("{count} lengths of {length} mm do not fit in {room:.1} mm.")
+            format!("{count} lengths of {} {unit} do not fit in {} {unit}.", self.shown(length), at(room))
         })
     }
 
@@ -844,8 +893,7 @@ impl WeldPanelState {
         if !self.span_count.trim().is_empty() {
             return self.span_count.trim().parse().ok();
         }
-        let number = crate::ui_kit::parse_number;
-        let (length, pitch, room) = (number(&self.span_length)?, self.span_pitch_value()?, self.spans_room()?);
+        let (length, pitch, room) = (self.mm(&self.span_length)?, self.span_pitch_value()?, self.spans_room()?);
         if !(length > 0.0 && pitch > 0.0 && room.is_finite()) {
             return None;
         }
@@ -879,6 +927,9 @@ impl WeldPanelState {
                 // a face set on each half has its heights under Advanced
                 if curved && !self.different_halves {
                     letters.push("h");
+                }
+                if self.blend_toes {
+                    letters.push("o");
                 }
             }
             WeldType::Butt => {

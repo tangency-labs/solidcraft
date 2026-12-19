@@ -293,6 +293,24 @@ fn the_gap_s_edge_picked_fills_the_slot_with_a_cap() {
     }
 }
 
+/// TS04: a tab filling its slot (no clearance), the slot's top edge picked for a butt weld: the
+/// slot is still found (the edge is the tab's too, so the way off it is taken from the tab's
+/// middle) and the weld is the flat mark round the tab, never the channel fill's words.
+#[test]
+fn the_slot_s_edge_picked_with_no_clearance_gives_the_flat_mark() {
+    use crate::weld::{WeldPick, WeldSettings};
+    use crate::weld_build::build_weld;
+    let ([plate, tab], _) = flush_tab(0.0);
+    let parts = [("plate", &plate), ("tab", &tab)];
+    let q = [10.0, 0.0, 0.0];
+    let (index, _) = plate.nearest_edge(q.into(), 1e-6).unwrap().expect("the slot's edge");
+    let pick = WeldPick { point: None, edge: Some(q), face: None, body: Some("plate".into()), index: Some(index), name: None, from_edges: None, source: None };
+    let s = WeldSettings { weld_type: "butt".into(), face: "flat".into(), picks: [("groove".to_owned(), vec![pick])].into_iter().collect(), ..WeldSettings::default() };
+    let built = build_weld(&s, &parts).unwrap_or_else(|e| panic!("refused: {e}")).bodies;
+    let [mark] = &built[..] else { panic!("one body, {}", built.len()) };
+    close(mark.exact_bounds().unwrap().max.z, crate::weld_edge::FLUSH_MARK, "the mark's top");
+}
+
 /// "Weld Bead Geometry" p15 (not a standard): a 0.8 clearance stays 0.8 wide, never merged under a
 /// tolerance: the fill is the whole ring (21.6 × 7.6 − 20 × 6) × 6 down to the tab, and the cap
 /// reads the gap as 0.8 (a cap no wider is refused naming it).

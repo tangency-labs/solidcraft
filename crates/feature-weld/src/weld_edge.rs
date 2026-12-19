@@ -1144,6 +1144,25 @@ fn edge_weld_laid(
             edge.body = solidcraft_kernel::boolean(&edge.body, p.body, BoolOp::Cut)?.ok_or(EdgeRefusal::Invalid("an edge weld cut away whole"))?;
         }
     }
+    // the depth `s` (ISO 2553:2019 5.10, Table 6 No. 7): a flat slab `s` deep under the plane the
+    // cap stands on, the cap's width, lying in the plates (penetration is part of the bead, 18 Dec).
+    // shortcut: the slab is not turned round the path's corners (hidden in the plates); upgrade if
+    // a cut section shows the notch
+    if let Some(&depth) = settings.size.get("s") {
+        if !(depth.is_finite() && depth > 0.0) {
+            return bad("an edge weld depth `s` that is not a size");
+        }
+        let sunk = scale(n, base - depth);
+        let slab = EdgeWeld {
+            start: add(start, sunk),
+            path: path.iter().map(|p| moved(p, sunk)).collect(),
+            normal: n,
+            across: weld.across.clone(),
+            face: EdgeFace::Crowned { height: depth, crown: 0.0 },
+        };
+        let below = edge_weld_shaped(&slab, [EdgeEnd::Square; 2])?;
+        edge.body = solidcraft_kernel::boolean(&edge.body, &below.body, BoolOp::Union)?.ok_or(EdgeRefusal::Invalid("an edge weld whose depth leaves nothing"))?;
+    }
     edge.notices.extend(notices);
     Ok(edge)
 }

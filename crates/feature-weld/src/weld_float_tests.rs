@@ -31,7 +31,7 @@ const LEG: f64 = 6.0;
 const AREA: f64 = 18.0;
 
 fn flat() -> FillOptions {
-    FillOptions { face: Contour::Flat, second_face: None, depth: None }
+    FillOptions { run_out: None, face: Contour::Flat, second_face: None, depth: None }
 }
 
 fn fillet() -> FloatSection {
@@ -124,22 +124,22 @@ fn legs_at_120_degrees_and_unequal_legs_have_their_triangle_s_area() {
 fn convex_and_concave_faces_add_and_take_their_segment() {
     let path = lines(&[v(0.0, 0.0, 0.0), v(100.0, 0.0, 0.0)]);
     let c = LEG * 2f64.sqrt();
-    let convex = FillOptions { face: Contour::Convex { height: 1.0 }, ..flat() };
+    let convex = FillOptions { run_out: None, face: Contour::Convex { height: 1.0 }, ..flat() };
     close(volume(&one(&path, &fillet(), &convex).0), (AREA + segment(c, 1.0)) * 100.0, "convex 1.0");
-    let concave = FillOptions { face: Contour::Concave { depth: 1.0 }, ..flat() };
+    let concave = FillOptions { run_out: None, face: Contour::Concave { depth: 1.0 }, ..flat() };
     close(volume(&one(&path, &fillet(), &concave).0), (AREA - segment(c, 1.0)) * 100.0, "concave 1.0");
 }
 
 #[test]
 fn a_concave_face_too_deep_is_refused_with_the_depth_that_builds() {
     let path = lines(&[v(0.0, 0.0, 0.0), v(100.0, 0.0, 0.0)]);
-    let deep = FillOptions { face: Contour::Concave { depth: 2.0 }, ..flat() };
+    let deep = FillOptions { run_out: None, face: Contour::Concave { depth: 2.0 }, ..flat() };
     let got = float_weld(&path, UP, &fillet(), &deep).unwrap_err();
     let FloatRefusal::Fill { fit: Some(fit), .. } = got else { panic!("{got:?}") };
     // the arc tangent to the legs at the toes: (c / 2) tan(45° / 2)
     let touch = LEG * 2f64.sqrt() / 2.0 * (PI / 8.0).det_tan();
     assert!(fit < touch && fit > touch - 0.01, "fit {fit} against {touch}");
-    let fits = FillOptions { face: Contour::Concave { depth: fit }, ..flat() };
+    let fits = FillOptions { run_out: None, face: Contour::Concave { depth: fit }, ..flat() };
     one(&path, &fillet(), &fits);
 }
 
@@ -627,7 +627,7 @@ fn along_a_long_drawn_3d_spline_the_weld_has_a_face_a_side() {
     let arcs = exact_path(&drawn_spline()).unwrap();
     let length = path_length(&arcs).unwrap();
     assert!(arcs.len() > 100, "{} arcs", arcs.len());
-    let round = FillOptions { face: Contour::Convex { height: 1.0 }, ..flat() };
+    let round = FillOptions { run_out: None, face: Contour::Convex { height: 1.0 }, ..flat() };
     for (span, options) in [([0.0, length], flat()), ([0.0, length], round), ([123.4, 567.8], flat())] {
         let up = up_at(&arcs, UP, span[0], true).unwrap();
         let got = float_weld(&sub_path(&arcs, span).unwrap(), up, &fillet(), &options).unwrap();

@@ -582,7 +582,7 @@ pub struct Stretch {
 /// [`GrooveRefusal::Sliver`] where they are only just apart. The errors of the kernel calls otherwise, a
 /// fill's input the kernel refuses among them.
 pub fn groove_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions) -> Result<GrooveWeld> {
-    whole_joint(picks, options, false)
+    whole_joint(picks, options, false, None)
 }
 
 /// [`groove_weld`], except where one part ends before the other along the joint (T208): where the
@@ -595,11 +595,21 @@ pub fn groove_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions) -> Result
 /// # Errors
 /// As [`groove_weld`].
 pub fn groove_weld_to_part_end(picks: [&GroovePick<'_>; 2], options: &FillOptions) -> Result<GrooveWeld> {
-    whole_joint(picks, options, true)
+    whole_joint(picks, options, true, None)
 }
 
-/// [`groove_weld`], and with `to_part_end` [`groove_weld_to_part_end`].
-fn whole_joint(picks: [&GroovePick<'_>; 2], options: &FillOptions, to_part_end: bool) -> Result<GrooveWeld> {
+/// [`groove_weld_to_part_end`] with the root gap `gap` asked (mm): between butt plates the bead is
+/// built at that gap whatever the plates' own, each wall moved half the difference across; the
+/// plates do not move and the bead may lie in them (ruling of 18 Dec). `None`: the plates' gap.
+///
+/// # Errors
+/// As [`groove_weld`]; [`GrooveRefusal::Invalid`] for a gap asked on a T or corner joint.
+pub fn groove_weld_to_part_end_at_gap(picks: [&GroovePick<'_>; 2], options: &FillOptions, gap: Option<f64>) -> Result<GrooveWeld> {
+    whole_joint(picks, options, true, gap)
+}
+
+/// [`groove_weld`], and with `to_part_end` [`groove_weld_to_part_end`], at the root gap `gap`.
+fn whole_joint(picks: [&GroovePick<'_>; 2], options: &FillOptions, to_part_end: bool, gap: Option<f64>) -> Result<GrooveWeld> {
     let zone = zone_tolerance()?;
     let (picks, parts, through) = stem_first(picks)?;
     let joint = cut(picks, parts, through, zone)?;
@@ -608,7 +618,7 @@ fn whole_joint(picks: [&GroovePick<'_>; 2], options: &FillOptions, to_part_end: 
         return Err(joint.refusal());
     };
     if s.from <= zone && s.to >= length - zone {
-        return build(picks, &joint, *s, walls, options, zone);
+        return build(picks, &joint, *s, walls, options, zone, gap);
     }
     let shared = joint.shared().is_some_and(|[lo, hi]| (s.from - lo).abs() <= zone && (s.to - hi).abs() <= zone);
     // each end of the stretch inside the joint is where a part itself ends, not where its picked
@@ -619,7 +629,7 @@ fn whole_joint(picks: [&GroovePick<'_>; 2], options: &FillOptions, to_part_end: 
     if !(to_part_end && shared && from_end && to_end) {
         return Err(joint.refusal());
     }
-    let mut weld = build(picks, &joint, *s, walls, options, zone)?;
+    let mut weld = build(picks, &joint, *s, walls, options, zone, gap)?;
     let built = s.to - s.from;
     weld.own.push(WeldNote {
         text: format!("a part ends before the other along the joint: the weld stops there, {built:.2} mm of the joint's {length:.2} mm"),
@@ -646,7 +656,7 @@ pub fn groove_weld_over(picks: [&GroovePick<'_>; 2], options: &FillOptions, over
     match joint.stretches.iter().find(|(s, _)| within(s)) {
         Some((s, walls)) => {
             let held = Stretch { from: over.from.max(s.from), to: over.to.min(s.to) };
-            if held.to - held.from > zone { build(picks, &joint, held, walls, options, zone) } else { Err(joint.refusal()) }
+            if held.to - held.from > zone { build(picks, &joint, held, walls, options, zone, None) } else { Err(joint.refusal()) }
         }
         None => Err(joint.refusal()),
     }
@@ -789,7 +799,7 @@ pub fn groove_weld_on_backing(picks: [&GroovePick<'_>; 2], options: &FillOptions
             }
         }
     }
-    build(picks, &joint, over, walls, options, zone)
+    build(picks, &joint, over, walls, options, zone, None)
 }
 
 /// The picks with a T joint's stem first, their parts as passed, and whether the second is a
@@ -1304,15 +1314,34 @@ fn on_face(pick: &GroovePick<'_>, face: usize, p: [f64; 3], tol: f64) -> Result<
     Ok(pick.part.closest_to_point(&[face], &[], p)?.is_some_and(|c| c.distance <= tol))
 }
 
-/// The weld over `over`, a stretch (or part of one) whose walls are `walls`.
-fn build(picks: [&GroovePick<'_>; 2], joint: &Joint, over: Stretch, walls: &[Vec<Seg2>; 2], options: &FillOptions, zone: f64) -> Result<GrooveWeld> {
+/// The weld over `over`, a stretch (or part of one) whose walls are `walls`, at the root gap
+/// `gap_asked` where one is asked ([`groove_weld_to_part_end_at_gap`]).
+fn build(
+    picks: [&GroovePick<'_>; 2],
+    joint: &Joint,
+    over: Stretch,
+    walls: &[Vec<Seg2>; 2],
+    options: &FillOptions,
+    zone: f64,
+    gap_asked: Option<f64>,
+) -> Result<GrooveWeld> {
     let (frame, tol) = (joint.frame, zone * ALLOWANCE);
     // a butt joint measures the depth from the plates' outer faces, square to the frame's y (only
     // whether the right one is square is read: its level, and so the origin, does not matter)
     let right = picks[1];
     let butt = right.part.face_square_level(right.outer, frame.y, frame.origin)?.is_some();
     let depth_normal = butt.then_some(Vec2::new(0.0, 1.0));
-    let [left_wall, right_wall] = walls;
+    // the root gap asked: the left wall (lower x) and the right one each moved half the difference
+    // across, so the bead is built at that gap; the plates stay where they are
+    let at_gap = match (gap_asked, walls[0].last(), walls[1].last()) {
+        (None, ..) => None,
+        (Some(g), Some(l), Some(r)) if butt && !joint.through => {
+            let half = (g - (ends(r).1.x - ends(l).1.x)) / 2.0;
+            Some([crate::weld_float::moved(&walls[0], Vec2::new(-half, 0.0)), crate::weld_float::moved(&walls[1], Vec2::new(half, 0.0))])
+        }
+        _ => return Err(GrooveRefusal::Invalid("a root gap asked on a T or corner joint is not built yet: it is built between butt plates")),
+    };
+    let [left_wall, right_wall] = at_gap.as_ref().unwrap_or(walls);
     let along = [joint.start + over.from, joint.start + over.to];
     let piece = Piece { frame: &frame, d: joint.d, along, zone };
     // shortcut: no groove only between butt plates; coincident walls elsewhere get the fill's
@@ -1366,10 +1395,11 @@ fn build(picks: [&GroovePick<'_>; 2], joint: &Joint, over: Stretch, walls: &[Vec
         return Err(GrooveRefusal::Sliver { gap });
     }
     // butt plates too far apart at the root to be a groove weld (a plate moved 1 m away): past
-    // W30's butt gap band; under it the gap is kept as modelled and filled
+    // W30's butt gap band; under it the gap is kept as modelled and filled (the plates' own gap,
+    // not one asked)
     if butt
         && !joint.through
-        && let (Some(lf), Some(ll), Some(rf), Some(rl)) = (left_wall.first(), left_wall.last(), right_wall.first(), right_wall.last())
+        && let (Some(lf), Some(ll), Some(rf), Some(rl)) = (walls[0].first(), walls[0].last(), walls[1].first(), walls[1].last())
         && let Some(opening) = span(ends(ll).1, ends(rl).1)
     {
         let thinner = (ends(lf).0.y - ends(ll).1.y).abs().min((ends(rf).0.y - ends(rl).1.y).abs());
@@ -1391,6 +1421,11 @@ fn build(picks: [&GroovePick<'_>; 2], joint: &Joint, over: Stretch, walls: &[Vec
             // shortcut: a T joint's stem drifting that far is refused; its through wall at each end if asked for
             if joint.through {
                 return Err(GrooveRefusal::GrooveFaceNotStraight { part, face });
+            }
+            // shortcut: a root gap asked over a drifting face is refused; move each end's walls
+            // as above if it is asked for
+            if gap_asked.is_some() {
+                return Err(GrooveRefusal::Invalid("a root gap asked where a groove face drifts along the joint is not built yet"));
             }
             let mut sections: Vec<(Plane, Region2)> = Vec::new();
             for u in along {

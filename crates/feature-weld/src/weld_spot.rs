@@ -967,6 +967,9 @@ pub(crate) fn crossed_sheets(
             [] => return Err(SpotRefusal::FaceNotOuter { sheet }),
             // one hit: the point lies inside that sheet
             [_] => return Err(SpotRefusal::SheetsOverlap { sheet }),
+            // a hollow section (a tube's walls, open space between them): its first wall is the
+            // sheet the spot welds (SP30); layers touching each other (a hem) are still refused
+            [near, far, next, rest @ ..] if rest.len() % 2 == 1 && next.distance - far.distance > tol => crossed.push((sheet, *near, *far)),
             _ => return Err(SpotRefusal::SheetCrossedAgain { sheet }),
         }
     }

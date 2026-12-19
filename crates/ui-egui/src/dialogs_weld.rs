@@ -472,10 +472,13 @@ fn tell_key(items: &[Sel]) -> String {
 /// Show `built` as the preview: its beads ghost white in the view, or why the weld cannot be
 /// placed in red under the panel.
 fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_beads::WeldPreview, String>) {
+    // the builder's words in the design's unit (item 18)
+    let (unit, scale) = (state.panel.unit.0.clone(), state.panel.unit.1);
+    let worded = |text: &str| solidcraft_engine::weld_beads::in_unit(text, &unit, scale);
     let (beads, course) = match built {
         Ok(built) => {
             state.why = None;
-            state.notes = built.notes;
+            state.notes = built.notes.iter().map(|n| worded(n)).collect();
             state.panel.path_length = built.path_length;
             state.panel.path_run = built.path_run;
             state.panel.path_course = built.path_course;
@@ -484,7 +487,7 @@ fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_be
             (built.beads, built.course)
         }
         Err(why) => {
-            state.why = Some(why);
+            state.why = Some(worded(&why));
             state.notes.clear();
             // (the path's length is kept: how many lengths fit is worked out from it, and with
             // none no other number typed could be tried)
@@ -594,7 +597,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
     let hover = match (&d.kind, &app.viewport.hover) {
         (Kind::Weld(state), Some(crate::viewport::Hit::Face { body, index, point })) if state.panel.weld_type == WeldType::Spot => {
             let snap = |v: f64| (v * 4.0).round() / 4.0;
-            let across = crate::ui_kit::parse_number(&state.panel.size.d).filter(|v| *v > 0.0).unwrap_or(5.0);
+            let across = state.panel.mm(&state.panel.size.d).filter(|v| *v > 0.0).unwrap_or(5.0);
             // the snapped point only says when to redraw: the disc sits at the point on the face
             Some((body.clone(), *index, [snap(point.x), snap(point.y), snap(point.z)], across, [point.x, point.y, point.z]))
         }
@@ -736,7 +739,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             state.jobs.last = built.beads.as_ref().ok().map(|preview| Arc::new((built.from.0.clone(), built.from.1.clone(), preview.clone())));
             state.jobs.since = None;
             match &built.beads {
-                Ok(preview) => app.session.keep_weld_preview(built.from.0, &built.from.1, preview.beads.clone()),
+                Ok(preview) => app.session.keep_weld_preview(built.from.0, &built.from.1, preview.beads.clone(), preview.notices.clone()),
                 Err(_) => app.session.drop_weld_draft(),
             }
             // edges picked all round the plates close an edge weld's loop: all around as well
@@ -798,6 +801,10 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<crate::selection::Se
     (id == "weld.create").then(|| {
         let mut state = WeldDialog::default();
         state.panel.number = next_number(app);
+        // an inch design's panel shows inches, its starting sizes round numbers of them (item 18)
+        let doc = &app.session.doc;
+        let unit = crate::length_input::unit(doc).to_owned();
+        state.panel.in_unit(unit_of(doc), |mm| crate::length_input::default(doc, mm).trim_end_matches(unit.as_str()).trim().to_owned());
         state.panel.symbol_standard = if solidcraft_engine::doc::weld::SYMBOL_STANDARDS.contains(&app.preferences.weld_symbol_standard.as_str()) {
             app.preferences.weld_symbol_standard.clone()
         } else {
@@ -812,6 +819,30 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<crate::selection::Se
         picks.places = takes_places(state.panel.weld_type);
         (Kind::Weld(Box::new(state)), vec![picks])
     })
+}
+
+/// The lengths set on their own as weld.create reads them: their starts and lengths are mm, and
+/// a bare number there is the design's unit, so outside a mm design they go with "mm" written.
+fn sections_sent(p: &WeldPanelState) -> Value {
+    let mut sent = json!(p.sections);
+    if p.unit.0 != "mm"
+        && let Some(list) = sent.as_array_mut()
+    {
+        for section in list {
+            for key in ["start", "length"] {
+                if let Some(mm) = section.get(key).and_then(Value::as_f64) {
+                    section[key] = json!(format!("{mm} mm"));
+                }
+            }
+        }
+    }
+    sent
+}
+
+/// The design's length unit: its name and its length in mm.
+fn unit_of(doc: &solidcraft_engine::doc::Document) -> (String, f64) {
+    let unit = crate::length_input::unit(doc);
+    (unit.to_owned(), solidcraft_engine::doc::expr::unit_info(unit).map_or(1.0, |(_, scale)| scale))
 }
 
 /// Tell the user what became of welds placed while they were still being worked out, as any
@@ -1035,23 +1066,29 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
     // fillet, and a height only for a half that is not flat (a flat half's draft is kept, unsent)
     let halves = p.different_halves && p.weld_type == WeldType::Fillet;
     if halves {
+        // an empty box's height is mm, whatever the design's unit (item 18)
+        let height = |text: &str| if text == crate::weld_panel::HALF_HEIGHT && p.unit.0 != "mm" { format!("{text} mm") } else { text.to_owned() };
         if curved(p.face) {
-            size.insert("h".into(), json!(p.first_height()));
+            size.insert("h".into(), json!(height(p.first_height())));
         }
         if curved(p.face2) {
-            size.insert("h2".into(), json!(p.second_height()));
+            size.insert("h2".into(), json!(height(p.second_height())));
         }
     }
     use crate::weld_panel::symbol::face_name;
-    let ends = ["square", "tapered", "rounded"].get(p.ends).copied();
+    // end shapes and a root finish only on the types that build them: one left from another type
+    // shown before is not sent (weld.create refuses it)
+    let shaped = matches!(p.weld_type, WeldType::Fillet | WeldType::Edge);
+    let ends = ["square", "tapered", "rounded"].get(p.ends).copied().filter(|_| shaped).or(Some("square"));
     // the last end's shape saved only where it differs from the start's (6c)
-    let last_end = ["square", "tapered", "rounded"].get(p.last_end).copied().filter(|_| p.last_end != p.ends);
+    let last_end = ["square", "tapered", "rounded"].get(p.last_end).copied().filter(|_| shaped && p.last_end != p.ends);
     let spot_look = ["marks", "ball", "marks_ball", "marks_pin", "pin", "dent"].get(p.spot_look).copied();
-    let root = solidcraft_engine::doc::weld::ROOTS.get(p.root).copied().unwrap_or("as_welded");
+    let root = solidcraft_engine::doc::weld::ROOTS.get(p.root).copied().filter(|_| p.weld_type == WeldType::Butt).unwrap_or("as_welded");
     let tack_mode = ["pitch", "count", "points"].get(p.tack_mode).copied().unwrap_or("pitch");
-    // blended toes (a groove weld's cap only) with an overlap of 0 are the plain convex face
+    // blended toes (a groove weld's cap or a fillet's face) with an overlap of 0 are the plain
+    // convex face
     let no_overlap = crate::ui_kit::parse_number(&p.overlap).is_some_and(|v| v <= 0.0);
-    let blended = p.blend_toes && p.weld_type == WeldType::Butt;
+    let blended = p.blend_toes && matches!(p.weld_type, WeldType::Butt | WeldType::Fillet);
     let face = if blended && no_overlap { Face::Convex } else { p.face };
     // the overlap is a blended cap's over the plates, or a surfacing layer's between its rows
     let overlapped = blended || (p.weld_type == WeldType::Surfacing && p.surfacing_rows);
@@ -1088,7 +1125,7 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         // intermittent lengths on the types that lay them (6b), as many as fit when no count is typed
         "spans":if p.spans && p.extent_built() {
             let count = p.span_count_value().ok_or_else(|| tr!("ui.weld.create.invalid_spans").to_string())?;
-            Some(json!({"count":count,"length_mm":p.span_length,"pitch_mm":p.span_pitch_text()}))
+            Some(json!({"count":count,"length_mm":p.sent(&p.span_length),"pitch_mm":p.span_pitch_text()}))
         } else {None},
         // From/To: on the types that build it, with a length typed (an empty start is 0)
         "extent":(p.extent && p.extent_built() &&!p.extent_length.trim().is_empty()).then(|| {
@@ -1097,7 +1134,7 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         }),
         // the row's lengths set on their own (6d), with the row they belong to; the tacks or
         // spots left out (pg2-4)
-        "sections":(((p.spans && p.extent_built()) || p.instances_built()) && !p.sections.is_empty()).then_some(&p.sections),
+        "sections":(((p.spans && p.extent_built()) || p.instances_built()) && !p.sections.is_empty()).then(|| sections_sent(p)),
         "both_sides":both_sides,
         // staggered: a fillet's intermittent lengths on both sides only (6b)
         "staggered":p.staggered_shown() && p.staggered,
@@ -1428,9 +1465,11 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     let Kind::Weld(state) = &mut d.kind else { return None };
     let (s, p) = (&w.settings, &mut state.panel);
     p.number = w.name();
+    // saved lengths are mm; the panel shows them in the design's unit (item 18)
+    p.unit = unit_of(&app.session.doc);
     shape_from(p, s);
     if let Some(overlap) = s.overlap {
-        p.overlap = overlap.to_string();
+        p.overlap = p.shown(overlap);
     }
     // not in the panel (the weld table's): kept as saved when the weld is edited
     p.density = s.density.map(|density| density.to_string()).unwrap_or_default();
@@ -1460,8 +1499,8 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     p.different_halves = s.different_halves && (s.face2.is_some() || h2.is_some());
     if p.different_halves {
         p.face2 = s.face2.as_deref().map_or(if curved(p.face) { p.face } else { Face::Flat }, face_named);
-        p.size.h1 = s.size.get("h").map(f64::to_string).unwrap_or_default();
-        p.size.h2 = h2.map(f64::to_string).unwrap_or_default();
+        p.size.h1 = s.size.get("h").map(|&h| p.shown(h)).unwrap_or_default();
+        p.size.h2 = h2.map(|&h| p.shown(h)).unwrap_or_default();
     }
     // corners as saved; older designs by their wrap box (wrapped, else mitred)
     let corners = solidcraft_engine::doc::weld::CORNERS;
@@ -1480,7 +1519,7 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     // shortcut: one layer of several passes ([3]) reads back as "3", three layers of one, as the
     // field types no other form for it; give the field a form for it if a one-layer layout is asked
     p.passes_layout = s.passes.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
-    p.pass_height = s.pass_height.map(|h| h.to_string()).unwrap_or_default();
+    p.pass_height = s.pass_height.map(|h| p.shown(h)).unwrap_or_default();
     p.passes_vertical = usize::from(s.passes_vertical);
     // what the Symbol section edits
     p.symbol_standard = s.symbol_standard.clone();
@@ -1497,12 +1536,12 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     }
     p.extent = s.extent.is_some();
     if let Some([from, length]) = s.extent {
-        (p.extent_start, p.extent_length) = (from.to_string(), length.to_string());
+        (p.extent_start, p.extent_length) = (p.shown(from), p.shown(length));
     }
     // intermittent lengths as saved: count, length and pitch (6b)
     p.spans = s.spans.is_some();
     if let Some(r) = &s.spans {
-        (p.span_count, p.span_length, p.span_pitch, p.span_by_gap) = (r.count.to_string(), r.length_mm.to_string(), r.pitch_mm.to_string(), 1);
+        (p.span_count, p.span_length, p.span_pitch, p.span_by_gap) = (r.count.to_string(), p.shown(r.length_mm), p.shown(r.pitch_mm), 1);
         p.respaced();
     }
     p.staggered = s.staggered;
@@ -1531,9 +1570,11 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
             let found = path.contours.iter().filter_map(|ids| solidcraft_engine::doc::sketch::profile_by_curves(&solved.profiles, ids).ok());
             items.extend(found.map(|index| Sel::Profile { sketch: path.sketch, index }));
         }
-        let text = |v: Option<f64>| v.map(|v| v.to_string()).unwrap_or_default();
+        let text = |v: Option<f64>| v.map(|v| p.shown(v)).unwrap_or_default();
+        let lengths = (text(s.root_gap), text(s.root_face), text(s.root_radius));
         p.floating = true;
-        (p.float_angle, p.root_gap, p.root_face, p.root_radius) = (text(s.angle), text(s.root_gap), text(s.root_face), text(s.root_radius));
+        p.float_angle = s.angle.map(|v| v.to_string()).unwrap_or_default();
+        (p.root_gap, p.root_face, p.root_radius) = lengths;
         p.flip_up = s.flip_up;
     }
     if let Some(input) = d.inputs.first_mut() {
@@ -1582,7 +1623,8 @@ fn shape_from(p: &mut WeldPanelState, s: &solidcraft_engine::doc::weld::WeldSett
             "w" => &mut p.size.w,
             _ => continue,
         };
-        *field = value.to_string();
+        // a count stays a count; the lengths in the panel's unit (item 18)
+        *field = if key == "n" { value.to_string() } else { format!("{}", (value / p.unit.1 * 1e6).round() / 1e6) };
     }
     p.size_by_leg = s.size_by_leg;
     // a leg of its own opens a fillet sized by its legs; a row width opens a surfacing layer as
@@ -1691,7 +1733,9 @@ fn size_up_to(app: &mut SolveApp, d: &mut Dialog) {
     match value {
         Some(value) => {
             if let Kind::Weld(state) = &mut d.kind {
-                let text = format!("{value:.2}");
+                // measured in mm, shown in the panel's unit: to a hundredth of a mm, a ten-thousandth of an inch
+                let places = if state.panel.unit.1 > 1.0 { 4 } else { 2 };
+                let text = format!("{:.places$}", value / state.panel.unit.1);
                 let text = text.trim_end_matches('0').trim_end_matches('.').to_owned();
                 match key {
                     "z1" => state.panel.size.z1 = text,
@@ -2016,10 +2060,10 @@ pub(crate) fn symbol_window(app: &mut SolveApp, d: &mut Dialog, ctx: &egui::Cont
     }
 }
 
-/// The notices the weld panel words of weld `id`, as its beads were last laid (the model's
+/// The notices the weld panel words of weld `id`, as its beads were last built (the session's
 /// `weld_notices`, #24180 W19): none when it is not built.
 pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> {
-    let Some(notices) = id.and_then(|id| app.session.model.weld_notices(id)) else {
+    let Some(notices) = id.and_then(|id| app.session.weld_notices(id)) else {
         return Vec::new();
     };
     notices
@@ -2051,9 +2095,38 @@ pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> 
                     let text = tr!(app, "ui.weld.notice.concavity_past_standard", throat = &throat, size = &size, source = source);
                     Some(WeldNotice { kind: NoticeKind::Warn, message: "ui.weld.notice.concavity_past_standard", text: Some(text), action: None })
                 }
+                "angle_outside_standard" => {
+                    let source = told.words.iter().find(|(n, _)| *n == "source").map(|(_, w)| w.as_str())?;
+                    let [degrees, least, most] = [value("degrees")?, value("least")?, value("most")?].map(|v| format!("{v:.0}"));
+                    let text = tr!(app, "ui.weld.notice.angle_outside_standard", degrees = &degrees, least = &least, most = &most, source = source);
+                    Some(WeldNotice { kind: NoticeKind::Warn, message: "ui.weld.notice.angle_outside_standard", text: Some(text), action: None })
+                }
+                "angle_outside_preparation" => {
+                    let source = told.words.iter().find(|(n, _)| *n == "source").map(|(_, w)| w.as_str())?;
+                    let [degrees, least, most] = [value("degrees")?, value("least")?, value("most")?].map(|v| format!("{v:.0}"));
+                    let text =
+                        tr!(app, "ui.weld.notice.angle_outside_preparation", degrees = &degrees, least = &least, most = &most, source = source);
+                    Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.angle_outside_preparation", text: Some(text), action: None })
+                }
+                "row_past_joint" => {
+                    let [built, saved] = [value("built")?, value("saved")?].map(|v| format!("{v:.0}"));
+                    let length = format!("{:.1}", value("length")?);
+                    let text = tr!(app, "ui.weld.notice.row_past_joint", built = &built, saved = &saved, length = &length);
+                    Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.row_past_joint", text: Some(text), action: None })
+                }
+                "around_ends_flush" => {
+                    let text = tr!(app, "ui.weld.notice.around_ends_flush").to_owned();
+                    Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.around_ends_flush", text: Some(text), action: None })
+                }
+                "convex_built_flat" => {
+                    let text = tr!(app, "ui.weld.notice.convex_built_flat").to_owned();
+                    Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.convex_built_flat", text: Some(text), action: None })
+                }
                 _ => None,
             }
         })
+        // their lengths in the design's unit (item 18)
+        .map(|n| WeldNotice { text: n.text.map(|t| app.session.weld_text(&t)), ..n })
         .collect()
 }
 
@@ -2076,4 +2149,4 @@ fn weld_editor_closure_retires_background_work() {
 
 #[cfg(test)]
 #[path = "dialogs_weld_tests.rs"]
-mod tests;
+pub(crate) mod tests;

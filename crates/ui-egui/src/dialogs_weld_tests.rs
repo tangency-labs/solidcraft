@@ -6,6 +6,47 @@ fn app() -> SolveApp {
     SolveApp::new(Session::default(), Services::default())
 }
 
+/// A T joint of its own, `n` x 100 mm along y (a base plate and a web standing on it), and the
+/// web's foot on its +x side picked as the panel takes it: a weld needs picks (18 Dec).
+pub(crate) fn tee(app: &mut SolveApp, n: u32) -> Vec<Sel> {
+    let y = f64::from(n) * 100.0;
+    let (base, web, corner) = (format!("Base{n}"), format!("Web{n}"), y - 20.0);
+    app.run("solid.box", json!({"length":60,"width":40,"height":8,"corner":[-30,corner,-8],"operation":"new","body_name":&base})).unwrap();
+    app.run("solid.box", json!({"length":8,"width":40,"height":30,"corner":[-4,corner,0],"operation":"new","body_name":&web})).unwrap();
+    let world = app.session.world_state().unwrap();
+    let body = &world.body(&web).unwrap().body;
+    let (index, p) = (0..body.edge_count())
+        .find_map(|e| {
+            let curve = body.edge_curve(e)?;
+            let [a, b] = curve.interval();
+            let p = curve.point(0.5 * (a + b))?;
+            ((p.x - 4.0).abs() < 1e-6 && (p.y - y).abs() < 1e-6 && p.z.abs() < 1e-6).then_some((e, p))
+        })
+        .expect("the web's foot");
+    vec![Sel::Edge { body: web, index, point: cad_values::Vec3::new(p.x, p.y, p.z) }]
+}
+
+/// A fillet made through the panel's request on [`tee`]'s joint `n`: its identity.
+pub(crate) fn tee_weld(app: &mut SolveApp, n: u32) -> u64 {
+    let mut d = Dialog::for_command(app, "weld.create").unwrap();
+    d.inputs[0].items = tee(app, n);
+    app.run("weld.create", request(&d).unwrap()).unwrap()["id"].as_u64().unwrap()
+}
+
+/// The weld `p` (weld.create's parameters) saved with no picks, as a design made before 18 Dec may
+/// hold it (weld.create now refuses a weld placed nowhere): for what the panel sends of a weld
+/// type no T joint here builds, and opens again. The symbol is the one sent, or the settings'.
+fn saved_unplaced(s: &mut Session, p: &Value) -> u64 {
+    use solidcraft_engine::doc::weld::WeldRecord;
+    let settings = s.weld_settings(p).unwrap();
+    let symbol = p.get("symbol").and_then(|v| serde_json::from_value(v.clone()).ok()).or_else(|| settings.symbol().ok());
+    let number = 1 + s.doc.welds.iter().map(|w| w.number).max().unwrap_or(0);
+    let doc = s.doc_mut();
+    let id = doc.allocate_id().unwrap();
+    doc.welds.push(WeldRecord { id, number, label: None, settings, symbol, symbol_place: None, suppressed: false, symbol_deleted: false });
+    id
+}
+
 #[test]
 fn weld_dialog_done_creates_one_graphic_and_undo_removes_it() {
     let mut h = crate::scenario::Harness::new();
@@ -13,11 +54,13 @@ fn weld_dialog_done_creates_one_graphic_and_undo_removes_it() {
     h.frames(2);
     h.step(&json!({"click":{"handle":"dialog:action:pick_geometry"}})).unwrap();
     h.frames(2);
+    let picks = tee(&mut h.app, 0);
     let d = h.app.dialog.as_mut().expect("Weld starts as a real dialog");
     assert_eq!(d.inputs.len(), 1, "the faces, edges and vertices picked in the view are the weld's picks");
     assert!(d.error.is_none(), "clicking the picker must not generate a validation error");
 
     assert!(matches!(d.kind, Kind::Weld(_)));
+    d.inputs[0].items = picks;
     d.confirm = true;
     h.frames(2);
     assert!(h.app.dialog.is_none());
@@ -46,8 +89,7 @@ fn weld_picks_in_the_view_are_saved_as_references_and_edit_brings_them_back() {
     chips(&mut d, true);
     assert_eq!(d.inputs[0].items, vec![face.clone()]);
     // Edit Weld opens the panel on the weld with its picks and replaces it on OK.
-    app.run("weld.create", json!({"weld_type":"spot","size":{"d":"7 mm"},"density":"7850"})).unwrap();
-    let id = app.session.doc.welds[0].id;
+    let id = saved_unplaced(&mut app.session, &json!({"weld_type":"spot","size":{"d":"7 mm"},"density":"7850"}));
     edit(&mut app, id);
     let d = app.dialog.as_ref().expect("Edit Weld opens the Weld panel");
     let Kind::Weld(state) = &d.kind else { panic!() };
@@ -60,8 +102,7 @@ fn weld_picks_in_the_view_are_saved_as_references_and_edit_brings_them_back() {
     // density is not in the panel: a saved weld's is kept as it is
     assert_eq!(again["density"], "7850");
     // a weld saved on a backing strip (no longer offered, 8a) opens as welded
-    app.run("weld.create", json!({"weld_type":"butt","size":{"h":"8 mm"},"root":"backing_permanent"})).unwrap();
-    let id = app.session.doc.welds[1].id;
+    let id = saved_unplaced(&mut app.session, &json!({"weld_type":"butt","size":{"h":"8 mm"},"root":"backing_permanent"}));
     edit(&mut app, id);
     let d = app.dialog.as_ref().expect("Edit Weld opens the Weld panel");
     let Kind::Weld(state) = &d.kind else { panic!() };
@@ -84,8 +125,7 @@ fn weld_start_and_last_end_are_saved_apart_and_edit_brings_them_back() {
     for (saved, want) in [(json!({"ends":"tapered","last_end":"rounded"}), (1, 2)), (json!({"ends":"rounded"}), (2, 2))] {
         let mut params = json!({"weld_type":"fillet"});
         params.as_object_mut().unwrap().extend(saved.as_object().unwrap().clone());
-        app.run("weld.create", params).unwrap();
-        let id = app.session.doc.welds.last().unwrap().id;
+        let id = saved_unplaced(&mut app.session, &params);
         edit(&mut app, id);
         let Kind::Weld(state) = &app.dialog.as_ref().expect("Edit Weld opens the Weld panel").kind else { panic!() };
         assert_eq!((state.panel.ends, state.panel.last_end), want, "{saved}");
@@ -98,8 +138,7 @@ fn weld_start_and_last_end_are_saved_apart_and_edit_brings_them_back() {
 fn edit_weld_brings_the_passes_back() {
     let mut app = app();
     let saved = json!({"weld_type":"butt","size":{"h":"8 mm"},"passes_shown":true,"passes":[1, 2, 3],"pass_height":"2.5","passes_vertical":true});
-    app.run("weld.create", saved).unwrap();
-    let id = app.session.doc.welds[0].id;
+    let id = saved_unplaced(&mut app.session, &saved);
     edit(&mut app, id);
     let d = app.dialog.as_ref().expect("Edit Weld opens the Weld panel");
     let Kind::Weld(state) = &d.kind else { panic!() };
@@ -455,6 +494,7 @@ fn another_spot_on_a_face_picked_before_tells_no_type_again() {
 fn weld_new_bead_preserves_settings_and_cancel_does_not_run() {
     let mut app = app();
     let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    d.inputs[0].items = tee(&mut app, 0);
     let Kind::Weld(state) = &mut d.kind else { panic!() };
     state.panel.size.a = "6 mm".into();
     assert!(event(&mut app, &mut d, WeldPanelEvent::NewBead));
@@ -474,6 +514,7 @@ fn weld_panel_saves_the_symbol_look() {
     use solidcraft_engine::doc::weld_symbol_place::{Font, Look};
     let mut app = app();
     let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    d.inputs[0].items = tee(&mut app, 0);
     let Kind::Weld(state) = &mut d.kind else { panic!() };
     state.panel.symbol_colour = "#12ab".into();
     state.panel.symbol_look = Look { font: Some(Font::Monospace), font_size: Some(20.0), ..Default::default() };
@@ -496,6 +537,7 @@ fn weld_panel_saves_the_symbol_look() {
 fn weld_panel_saves_the_bead_colour_and_the_texture_switch() {
     let mut app = app();
     let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    d.inputs[0].items = tee(&mut app, 0);
     let Kind::Weld(state) = &mut d.kind else { panic!() };
     state.panel.bead_colour = "red".into();
     assert!(event(&mut app, &mut d, WeldPanelEvent::NewBead));
@@ -518,6 +560,7 @@ fn weld_panel_saves_the_bead_colour_and_the_texture_switch() {
 fn weld_panel_resets_the_symbol_position() {
     let mut app = app();
     let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    d.inputs[0].items = tee(&mut app, 0);
     assert!(event(&mut app, &mut d, WeldPanelEvent::NewBead));
     let id = app.session.doc.welds[0].id;
     app.run("weld.symbol.place", json!({ "id": id, "offset": [5.0, 10.0, 0.0], "along": 0.2 })).unwrap();
@@ -534,9 +577,10 @@ fn weld_panel_lists_the_welds_made_and_opens_one_again() {
     crate::i18n::install();
     let mut app = app();
     let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    d.inputs[0].items = tee(&mut app, 0);
     assert!(event(&mut app, &mut d, WeldPanelEvent::NewBead));
-    let Kind::Weld(state) = &mut d.kind else { panic!() };
-    state.panel.pick_type(WeldType::Spot);
+    // the second on a joint of its own (a weld needs picks; a T builds no spot)
+    d.inputs[0].items = tee(&mut app, 1);
     assert!(event(&mut app, &mut d, WeldPanelEvent::NewBead));
     let ids: Vec<u64> = app.session.doc.welds.iter().map(|w| w.id).collect();
     assert_eq!(ids.len(), 2);
@@ -546,8 +590,7 @@ fn weld_panel_lists_the_welds_made_and_opens_one_again() {
         state.panel.made.iter().map(|(id, name, current)| (*id, name.clone(), *current)).collect::<Vec<_>>()
     };
     let fillet = solidcraft_ui_text::tr_by_id("ui.weld.type.fillet");
-    let spot = solidcraft_ui_text::tr_by_id("ui.weld.type.spot");
-    assert_eq!(listed(&app, &mut d), [(ids[0], format!("W1 {fillet}"), false), (ids[1], format!("W2 {spot}"), false)]);
+    assert_eq!(listed(&app, &mut d), [(ids[0], format!("W1 {fillet}"), false), (ids[1], format!("W2 {fillet}"), false)]);
     // the first one opened again in the same panel, the list kept
     assert!(event(&mut app, &mut d, WeldPanelEvent::EditMade(ids[0])));
     let Kind::Weld(state) = &d.kind else { panic!() };
@@ -598,6 +641,9 @@ fn weld_dialog_left_new_bead_target_saves_and_keeps_the_tool_open() {
     let mut h = crate::scenario::Harness::new();
     h.app.start("weld.create");
     h.frames(3);
+    let picks = tee(&mut h.app, 0);
+    h.app.dialog.as_mut().expect("the Weld panel").inputs[0].items = picks;
+    h.frames(1);
     let apply = crate::scenario::rect_of("dialog:apply").expect("left New weld bead target");
     let cancel = crate::scenario::rect_of("dialog:cancel").unwrap();
     assert!(apply.right() <= cancel.left());
@@ -618,13 +664,20 @@ fn weld_dialog_left_new_bead_target_saves_and_keeps_the_tool_open() {
 fn weld_done_errors_stay_in_the_dialog_and_programmatic_calls_do_not_open_it() {
     let mut app = app();
     let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    // nothing picked: refused in the panel in weld.create's words, nothing saved (18 Dec)
+    assert!(event(&mut app, &mut d, WeldPanelEvent::Done));
+    assert!(format!("{:?}", d.error).contains("pick the joint first"), "{:?}", d.error);
+    assert!(app.session.doc.welds.is_empty());
+    d.inputs[0].items = tee(&mut app, 0);
     let Kind::Weld(state) = &mut d.kind else { panic!() };
     state.panel.size.a = "-1 mm".into();
     assert!(event(&mut app, &mut d, WeldPanelEvent::Done));
     assert!(d.error.is_some());
     assert!(app.session.doc.welds.is_empty());
     // (the picks are the dialog's own selections now, never typed labels: no bad label to refuse)
-    app.session.execute("weld.create", &json!({"weld_type":"fillet"})).unwrap();
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    state.panel.size.a = "4 mm".into();
+    app.session.execute("weld.create", &request(&d).unwrap()).unwrap();
     assert!(app.dialog.is_none());
 }
 
@@ -727,7 +780,9 @@ fn weld_params_save_type_sizes_names_optional_values_and_symbols() {
         let typ = p["weld_type"].as_str().unwrap();
         let keys: Vec<_> = p["size"].as_object().unwrap().keys().map(String::as_str).collect();
         assert!(keys.iter().all(|key| solidcraft_engine::doc::weld::size_keys(typ).contains(key)));
-        assert_eq!(p["ends"], "tapered");
+        // end shapes only on the types that build them (fillet, edge); weld.create refuses others
+        let shaped = matches!(info.weld_type, crate::weld_panel::WeldType::Fillet | crate::weld_panel::WeldType::Edge);
+        assert_eq!(p["ends"], if shaped { "tapered" } else { "square" }, "{typ}");
         assert_eq!(p["spot_look"], "marks_pin");
         assert_eq!(p["reference_plane"], "sketch");
         assert_eq!(p["side"], "arrow");
@@ -752,7 +807,7 @@ fn weld_params_save_type_sizes_names_optional_values_and_symbols() {
             // Standard face (the default): no contour on the symbol.
             assert!(p["symbol"]["arrow_side"]["contour"].is_null());
         }
-        s.execute("weld.create", &p).unwrap();
+        saved_unplaced(&mut s, &p);
         assert_eq!(s.doc.welds.last().unwrap().symbol.is_some(), supported);
     }
     let back = solidcraft_engine::doc::format::read(&serde_json::to_string(&s.doc).unwrap()).unwrap();
@@ -778,7 +833,7 @@ fn weld_params_save_type_sizes_names_optional_values_and_symbols() {
     assert_eq!(p["spans"], json!({"count":3,"length_mm":"10","pitch_mm":"40"}));
     assert_eq!(p["symbol"]["arrow_side"]["length_mm"], 10.);
     assert_eq!(p["symbol"]["arrow_side"]["intermittent"], json!({"count":3,"pitch_mm":40.}));
-    s.execute("weld.create", &p).unwrap();
+    saved_unplaced(&mut s, &p);
     assert_eq!(s.doc.welds.last().unwrap().settings.density, Some(7850.));
     dialog.panel.span_count = "1.5".into();
     assert!(params(&dialog).is_err());
@@ -797,7 +852,7 @@ fn an_edge_weld_from_the_panel_saves_a_width_only_when_typed() {
     let p = params(&dialog).unwrap();
     assert!(p["size"].get("w").is_none(), "{p}");
     let mut app = app();
-    app.run("weld.create", p).unwrap();
+    saved_unplaced(&mut app.session, &p);
     assert!(!app.session.doc.welds[0].settings.size.contains_key("w"));
     dialog.panel.size.w = "4".into();
     assert_eq!(params(&dialog).unwrap()["size"]["w"], "4");
@@ -839,7 +894,7 @@ fn weld_from_to_is_saved_on_the_types_that_build_it_and_edit_keeps_its_start() {
 
     let mut app = app();
     let start = json!([{"face":[0.0,-20.0,8.0],"body":"Body 1","index":4}]);
-    app.run("weld.create", json!({"weld_type":"fillet","extent":["5 mm","20 mm"]})).unwrap();
+    saved_unplaced(&mut app.session, &json!({"weld_type":"fillet","extent":["5 mm","20 mm"]}));
     // (a start saved as a placed weld saves it; no part here to place one on)
     let doc = std::sync::Arc::make_mut(&mut app.session.doc);
     doc.welds[0].settings.picks.insert("start".into(), serde_json::from_value(start.clone()).unwrap());
@@ -884,7 +939,7 @@ fn weld_section_edits_stop_at_their_neighbours_and_are_saved_with_the_row() {
     assert!(params(&dialog).unwrap().get("sections").is_none(), "no row, no lengths of it");
     dialog.panel.spans = true;
     let mut app = app();
-    app.run("weld.create", params(&dialog).unwrap()).unwrap();
+    saved_unplaced(&mut app.session, &params(&dialog).unwrap());
     let id = app.session.doc.welds[0].id;
     edit(&mut app, id);
     let Kind::Weld(state) = &app.dialog.as_ref().expect("Edit Weld opens the Weld panel").kind else { panic!() };
@@ -914,7 +969,7 @@ fn weld_corners_clicked_in_the_preview_are_saved_by_point_and_wrap_all_forgets_t
     dialog.panel.turn_corner(a, "mitred");
     assert_eq!(params(&dialog).unwrap()["corners_at"], json!([{"at":[0.0,0.0,0.0],"corners":"wrapped"}]));
     let mut app = app();
-    app.run("weld.create", params(&dialog).unwrap()).unwrap();
+    saved_unplaced(&mut app.session, &params(&dialog).unwrap());
     assert_eq!(app.session.doc.welds[0].settings.corners_at, dialog.panel.corners_at);
     let id = app.session.doc.welds[0].id;
     edit(&mut app, id);
@@ -943,7 +998,7 @@ fn weld_tack_modes_and_butt_choices_save_only_applicable_dimensions() {
         assert_eq!(p["size"].as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(), keys);
         assert_eq!(p["tack_mode"], ["pitch", "count", "points"][mode]);
         let mut app = app();
-        app.run("weld.create", p).unwrap();
+        saved_unplaced(&mut app.session, &p);
         assert_eq!(app.session.doc.welds.len(), 1);
     }
     // the corners, set on an edge weld, are not sent for a butt weld (its choice is hidden)
@@ -1018,7 +1073,7 @@ fn the_dialog_sends_the_second_half_only_when_different_halves_is_on() {
     assert!(p["size"].get("h2").is_none(), "a flat half has no height: {p}");
     assert_eq!(p["size"]["h"], "0.5", "the first half's height, at its default");
     let mut app = app();
-    app.run("weld.create", p).unwrap();
+    saved_unplaced(&mut app.session, &p);
     let saved = &app.session.doc.welds[0].settings;
     assert_eq!((saved.face2.as_deref(), saved.size.get("h"), saved.size.get("h2")), (Some("flat"), Some(&0.5), None));
     let contour = |w: &solidcraft_engine::doc::weld::WeldRecord| w.symbol.as_ref().and_then(|s| s.arrow_side.as_ref()).map(|side| side.contour);
@@ -1033,7 +1088,7 @@ fn the_dialog_sends_the_second_half_only_when_different_halves_is_on() {
     dialog.panel.pick_type(WeldType::Butt);
     let p = params(&dialog).unwrap();
     assert!(p.get("face2").is_none() && p["size"].get("h2").is_none(), "{p}");
-    app.run("weld.create", p).unwrap();
+    saved_unplaced(&mut app.session, &p);
     dialog.panel.pick_type(WeldType::Fillet);
     dialog.panel.different_halves = false;
     let p = params(&dialog).unwrap();
@@ -1047,7 +1102,8 @@ fn a_weld_with_a_face_on_each_half_is_edited_as_saved() {
     let mut app = app();
     let weld = json!({"weld_type":"fillet","size":{"a":4,"h":0.7,"h2":0.9},"face":"convex","face2":"concave","different_halves":true,
         "picks":{"line":[{"point":[0,0,0]}]}});
-    let id = app.run("weld.create", weld).unwrap()["id"].as_u64().unwrap();
+    // (a point on no part builds nothing, so weld.create refuses it: saved as an older design holds it)
+    let id = saved_unplaced(&mut app.session, &weld);
     edit(&mut app, id);
     let Some(Kind::Weld(state)) = app.dialog.as_ref().map(|d| &d.kind) else { panic!("the Weld panel is open") };
     assert!(state.panel.different_halves);
@@ -1069,7 +1125,7 @@ fn a_flat_halfs_leftover_height_is_not_sent() {
     let p = params(&dialog).unwrap();
     assert!(p["size"].get("h2").is_none(), "{p}");
     let mut app = app();
-    app.run("weld.create", p).unwrap();
+    saved_unplaced(&mut app.session, &p);
     dialog.panel.size.h2.clear();
     dialog.panel.size.h1 = "0".into();
     dialog.panel.face = Face::Flat;
@@ -1077,7 +1133,7 @@ fn a_flat_halfs_leftover_height_is_not_sent() {
     let p = params(&dialog).unwrap();
     assert!(p["size"].get("h").is_none(), "{p}");
     assert_eq!(p["size"]["h2"], "0.5", "{p}");
-    app.run("weld.create", p).unwrap();
+    saved_unplaced(&mut app.session, &p);
 }
 
 /// #24180 W19: the panel words a built weld's gap notice from the beads the evaluation laid. A

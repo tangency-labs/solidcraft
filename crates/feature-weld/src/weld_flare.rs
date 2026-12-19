@@ -365,7 +365,7 @@ mod tests {
     use super::*;
     use solidcraft_kernel::{Contour, box_solid, cylinder};
 
-    const FLUSH: FillOptions = FillOptions { face: Contour::Flat, second_face: None, depth: None };
+    const FLUSH: FillOptions = FillOptions { run_out: None, face: Contour::Flat, second_face: None, depth: None };
 
     /// A plate 100 × `plate_width` × 10 and a rod of radius 5, 80 long along x, lying on its top
     /// along y = 30 (axis at z = 15), `lift` above it.

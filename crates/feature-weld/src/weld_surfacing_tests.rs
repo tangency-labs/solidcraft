@@ -266,3 +266,11 @@ fn a_pick_beside_an_edge_of_a_long_face_takes_the_face_it_lies_on() {
     let bb = s.layers[0].exact_bounds().unwrap();
     assert!((bb.min.z - 1.0).abs() < 1e-9 && (bb.max.z - 4.0).abs() < 1e-9, "up from the top: {bb:?}");
 }
+
+/// SU17: the thickness that fits is told rounded down to 0.01 mm, so the size named builds
+/// (never 3.9990234375, nor 4.00 where 3.999 is the most that fits).
+#[test]
+fn layers_too_thick_tell_the_thickness_that_fits_rounded_down() {
+    let why = SurfacingRefusal::TooThick { fits: 3.999_023_437_5 }.to_string();
+    assert!(why.contains("at most 3.99 mm in all fits"), "{why}");
+}

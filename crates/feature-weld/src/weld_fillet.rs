@@ -38,7 +38,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_kernel::api::Vec3;
-use solidcraft_kernel::bead::{self, BeadFace, BeadStop, JointRead, Meet, Placed, Run, Size, StopCause};
+use solidcraft_kernel::bead::{self, BeadFace, BeadStop, Between, JointRead, Meet, Placed, Run, Size, StopCause};
 pub use solidcraft_kernel::bead::{CornerRead, End, OutsideCorner, OutsideCorners};
 use solidcraft_kernel::{Body, KernelError, affine, profiles};
 
@@ -262,6 +262,9 @@ pub struct PlacedSection {
 /// What a fillet weld says while it builds.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FilletNotice {
+    /// A convex face asked on a joint the kernel proves it only flat on (the inside of a curved
+    /// face, FJ20): built flat, the user told (A6: build with a notice, not refuse).
+    ConvexBuiltFlat,
     /// Joint `joint` (1-based) was picked as a solid's edge: its other side is another edge, so
     /// the bead lies on the side picked.
     OtherSideIsAnotherEdge { joint: usize },
@@ -382,6 +385,26 @@ const HALVES_DIFFER: &str = "with different halves on a face they share";
 
 /// The kernel's refusal `e` of a bead, with the hint on picking where the halves differ at a
 /// corner.
+/// The words the kernel's refusal of a convex face it cannot prove off a curved face reaches
+/// this layer in (its `WeldGap::ConvexNotProved`, as text inside [`KernelError::Failed`]).
+const CONVEX_UNPROVED: &str = "is built only on planes and on the outside of";
+
+/// `build` with `face`; where the kernel cannot prove a convex face on the joint (FJ20), built
+/// flat once more and `flat` set.
+fn convex_or_flat<T>(
+    face: BeadFace,
+    flat: &std::cell::Cell<bool>,
+    build: impl Fn(BeadFace) -> std::result::Result<T, KernelError>,
+) -> std::result::Result<T, KernelError> {
+    match build(face) {
+        Err(e) if face.sagittas().iter().any(|&s| s > 0.0) && e.to_string().contains(CONVEX_UNPROVED) => {
+            flat.set(true);
+            build(BeadFace::Arc(0.0))
+        }
+        made => made,
+    }
+}
+
 fn bead_refusal(e: KernelError) -> FilletRefusal {
     if e.to_string().contains(HALVES_DIFFER) { FilletRefusal::HalvesDifferAtCorner(e) } else { FilletRefusal::Kernel(e) }
 }
@@ -571,12 +594,16 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
     let chained = groups.iter().any(|(_, _, along)| !along.is_empty());
     let _span = solidcraft_profile::span("weld", "fillet_bead");
     // a row over several edges: each edge's own stretches, within its stops where it has some
+    let flat = std::cell::Cell::new(false);
     let mut bodies = groups.iter().map(|(shapes, spans, along)| {
         let within = if along.is_empty() { within.clone() } else { stretches_within(along, &within) };
-        bead::weld(weld.part, &runs, face, spans, &within, *shapes, &weld.corner).map_err(bead_refusal)
+        convex_or_flat(face, &flat, |face| bead::weld(weld.part, &runs, face, spans, &within, *shapes, &weld.corner)).map_err(bead_refusal)
     });
     let (body, corners) = bodies.next().ok_or(FilletRefusal::AllSectionsSkipped)??;
     let more = bodies.map(|b| b.map(|(body, _)| body)).collect::<Result<Vec<Body>>>()?;
+    if flat.get() {
+        notices.push(FilletNotice::ConvexBuiltFlat);
+    }
     let placed: Vec<Placed> = runs.iter().map(|&run| Placed::Run { part: 0, run }).collect();
     hole_notices(&[weld.part], &placed, &joints, face, &hole_spans(spans), &mut notices);
     Ok(Fillet { body, notices, start, length, run: from.map(ends_of), more, sections, chained, corners })
@@ -909,6 +936,21 @@ pub(crate) fn from_start(
         }
     }
     Ok((spans, None, ends, false))
+}
+
+/// The joint of `each` nearest the picks `at` (the sum of their distances from its chord), where it
+/// is straight: its chord as long as it, within `reach`.
+fn nearest_straight(each: &[JointRead], at: [[f64; 3]; 2], reach: f64) -> Option<JointRead> {
+    let gap = |[a, b]: [[f64; 3]; 2], p: [f64; 3]| {
+        let d = affine::translated_point(b, a.map(|v| -v));
+        let whole = affine::distance_along(a, d, b);
+        let s = if whole > 0.0 { (affine::distance_along(a, d, p) / whole).clamp(0.0, 1.0) } else { 0.0 };
+        solidcraft_kernel::points::point_distance(affine::parallelogram_point(a, d, [0.0; 3], s, 0.0), p).map_or(f64::INFINITY, |d| d.value)
+    };
+    let near = |j: &JointRead| at.iter().map(|&p| gap(j.ends, p)).sum::<f64>();
+    let one = *each.iter().min_by(|x, y| near(x).total_cmp(&near(y)))?;
+    let chord = solidcraft_kernel::points::point_distance(one.ends[0], one.ends[1]).ok()?.value;
+    ((chord - one.length).abs() <= reach).then_some(one)
 }
 
 /// Whether a path with ends `[a, b]` closes: its ends within `reach`.
@@ -1504,20 +1546,66 @@ fn convexity(weld: &FilletWeld, width: f64, height: f64, half: Option<u8>, joint
 /// ([`bead::legs_and_throat`]). A throat given keeps itself (its legs take the dip), so in practice
 /// only legs are told. The band is the user's own where they set one ([`FilletWeld::concavity`]).
 fn concavity(weld: &FilletWeld, size: Size, face: BeadFace, angle: f64, joint: usize, notices: &mut Vec<FilletNotice>) {
+    notices.extend(concavity_band(weld.family, weld.level, weld.concavity, size, face, angle, joint));
+}
+
+/// [`concavity`] for a joint the direct build makes (`weld_build`'s `quick_fillet`), which has no
+/// [`FilletWeld`]: a concave face only, one arc `depth` under its chord.
+pub(crate) fn concavity_told(
+    family: Family,
+    level: Level,
+    own: Option<f64>,
+    size: FilletSize,
+    face: FilletFace,
+    angle: f64,
+    joint: usize,
+) -> Option<FilletNotice> {
+    let FilletFace::Concave { depth } = face else { return None };
+    let size = match size {
+        FilletSize::Throat(a) => Size::Throat(a),
+        FilletSize::Legs(legs) => Size::Legs(legs),
+    };
+    concavity_band(family, level, own, size, BeadFace::Arc(-depth), angle, joint)
+}
+
+/// [`hole_notices`] for joints the direct build makes (`weld_build`'s `quick_fillet`), which has
+/// no [`FilletWeld`]: each `(joint, [(part, face); 2], size)` a whole joint between two faces of
+/// `parts`, with one arc `face`. A joint of two faces of one part is not asked.
+// shortcut: a corner of one part (a Run, which needs its edge) tells no hole here; upgrade when
+// the direct build welds such corners with holes near them
+pub(crate) fn holes_told(parts: &[&Body], joints: &[(usize, [(usize, usize); 2], FilletSize)], face: FilletFace) -> Vec<FilletNotice> {
+    let face = match face {
+        FilletFace::Flat => BeadFace::Arc(0.0),
+        FilletFace::Convex { height } => BeadFace::Arc(height),
+        FilletFace::Concave { depth } => BeadFace::Arc(-depth),
+    };
+    let (numbers, placed): (Vec<usize>, Vec<Placed>) = joints
+        .iter()
+        .filter(|(_, [(a, _), (b, _)], _)| a != b)
+        .map(|&(joint, [(a, f), (b, g)], size)| {
+            let size = match size {
+                FilletSize::Throat(t) => Size::Throat(t),
+                FilletSize::Legs(legs) => Size::Legs(legs),
+            };
+            (joint, Placed::Meet(Meet { parts: [a, b], faces: [f, g], size }))
+        })
+        .unzip();
+    let mut notices = Vec::new();
+    if !placed.is_empty() {
+        hole_notices(parts, &placed, &numbers, face, &[], &mut notices);
+    }
+    notices
+}
+
+fn concavity_band(family: Family, level: Level, own: Option<f64>, size: Size, face: BeadFace, angle: f64, joint: usize) -> Option<FilletNotice> {
     use crate::weld_tolerance::{Deviation, Joint, Sizes, tolerance};
     // the user's own band where set (Q135), as `Weld::tolerance` gives it
-    let Some(band) =
-        tolerance(weld.family, Joint::Fillet, Deviation::Concavity, Sizes::default(), weld.level).map(|b| b.with_override(weld.concavity))
-    else {
-        return;
-    };
+    let band = tolerance(family, Joint::Fillet, Deviation::Concavity, Sizes::default(), level).map(|b| b.with_override(own))?;
     let (Some((_, throat)), Some((_, whole))) = (bead::legs_and_throat(size, angle, face), bead::legs_and_throat(size, angle, 0.0)) else {
-        return;
+        return None;
     };
     let zone = profiles::zone_tolerance().unwrap_or(0.0);
-    if whole - throat > band.silent.max(zone) {
-        notices.push(FilletNotice::ConcavityPastStandard { joint, throat, size: whole, source: band.source });
-    }
+    (whole - throat > band.silent.max(zone)).then_some(FilletNotice::ConcavityPastStandard { joint, throat, size: whole, source: band.source })
 }
 
 /// [`fillet_weld`] among `weld.part` and `weld.others` (T289): each pick on the first part that
@@ -1538,6 +1626,8 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
     let mut pieces: Vec<(usize, Vec<JointRead>)> = Vec::new();
     // the edges (part, edge) a face pick's gaps were told from
     let mut counted: Vec<(usize, usize)> = Vec::new();
+    // each meet narrowed to the one straight stretch picked (by its place in `placed`), and its line
+    let mut narrowed: Vec<(usize, [[f64; 3]; 2])> = Vec::new();
     for (i, pick) in weld.picks.iter().enumerate() {
         let joint = i + 1;
         match *pick {
@@ -1605,17 +1695,35 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
                 let Some(read) = read else {
                     return Err(FilletRefusal::FacesApart { joint });
                 };
+                // a row over faces meeting along several stretches (an opening under a web) lies on
+                // the stretch picked (T345)
+                // shortcut: straight stretches only (a curved one is still refused); upgrade when a
+                // Meet takes a stretch
+                let reach = profiles::zone_tolerance()?;
+                let picked = if weld.row.is_some() && read.joints > 1 { nearest_straight(&read.each, [p, q], reach) } else { None };
                 // an end at a gap in the joint is told as the gap, not as the part's end
-                for cut in &read.cut_short {
+                for cut in read.cut_short.iter().filter(|c| picked.is_none_or(|one| (c.length - one.length).abs() <= reach)) {
                     let ends = [0, 1].map(|i| cut.ends[i] && !cut.gaps[i]);
                     if ends.contains(&true) {
                         cut_ends.push((ends, FilletNotice::StopsAtPartEnd { joint, length: cut.length, edge_length: cut.edge_length }));
                     }
                 }
-                pieces.push((joint, read.each.clone()));
-                reads.push((read.joints, read.length, read.ends.map(Vec3::from), read.points.clone()));
                 let range = [read.range.least.0, read.range.most.0];
-                placed.push((Placed::Meet(meet), joint, Some((read.angle, Vec3::from(read.middle), range))));
+                let middle = match picked {
+                    Some(one) => {
+                        narrowed.push((placed.len(), one.ends));
+                        pieces.push((joint, vec![one]));
+                        reads.push((1, one.length, one.ends.map(Vec3::from), one.ends.to_vec()));
+                        let [a, b] = one.ends;
+                        Vec3::from(affine::parallelogram_point(a, affine::translated_point(b, a.map(|v| -v)), [0.0; 3], 0.5, 0.0))
+                    }
+                    None => {
+                        pieces.push((joint, read.each.clone()));
+                        reads.push((read.joints, read.length, read.ends.map(Vec3::from), read.points.clone()));
+                        Vec3::from(read.middle)
+                    }
+                };
+                placed.push((Placed::Meet(meet), joint, Some((read.angle, middle, range))));
             }
         }
     }
@@ -1720,14 +1828,23 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
         .collect();
     let stops = if stops.iter().all(Option::is_none) { Vec::new() } else { stops };
     let numbers: Vec<usize> = placed.iter().map(|(_, joint, _)| *joint).collect();
-    let joints: Vec<Placed> = placed.into_iter().map(|(j, _, _)| j).collect();
+    let joints: Vec<Placed> = placed
+        .into_iter()
+        .enumerate()
+        .map(|(i, (j, _, _))| match (j, narrowed.iter().find(|n| n.0 == i)) {
+            (Placed::Meet(m), Some(&(_, line))) => Placed::Between(Between { parts: m.parts, faces: m.faces, line, size: m.size }),
+            (j, _) => j,
+        })
+        .collect();
     drop(notices_span);
     let mut bodies = Vec::with_capacity(groups.len());
     let mut stopped = Vec::new();
     let mut corners = Vec::new();
+    let flat = std::cell::Cell::new(false);
     for (shapes, group, along) in &groups {
         let _span = solidcraft_profile::span("weld", "fillet_bead_among");
-        let (body, at, read) = bead::weld_among(&parts, &joints, face, group, *shapes, &stops, along, &weld.corner).map_err(bead_refusal)?;
+        let among = |face: BeadFace| bead::weld_among(&parts, &joints, face, group, *shapes, &stops, along, &weld.corner);
+        let (body, at, read) = convex_or_flat(face, &flat, among).map_err(bead_refusal)?;
         // the first body's corners: the one `body` below
         if bodies.is_empty() {
             corners = read;
@@ -1740,6 +1857,9 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
         }
     }
     let spans = hole_spans(spans);
+    if flat.get() {
+        notices.push(FilletNotice::ConvexBuiltFlat);
+    }
     hole_notices(&parts, &joints, &numbers, face, &spans, &mut notices);
     let reached = |at: f64| spans.is_empty() || spans.iter().any(|&[from, to]| from <= at && at <= to);
     for s in stopped {

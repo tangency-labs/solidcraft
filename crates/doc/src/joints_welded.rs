@@ -1,6 +1,7 @@
 //! Welded parts act as one fixed joint (#24180, 12 Dec 2026): they move as one and cannot be
-//! pulled apart. The parts a weld's picks name are tied together, and with every part welded to
-//! one of them, into a weldment.
+//! pulled apart. The parts a weld's picks name and the parts its beads touch are tied together,
+//! and with every part welded to one of them, into a weldment: a spot picked on its top sheet
+//! ties the sheet under it too (18 Dec).
 //!
 //! - A move of some of a weldment's bodies takes the rest along ([`Document::welded_to`]).
 //! - In an assembly each weld joining parts of two occurrences is one rigid joint for the solver
@@ -8,19 +9,31 @@
 //!   joints and motion carry the weldment, and a joint that would pull it apart conflicts with
 //!   the weld's joint, which every conflict names `W1 weld` ([`weld_joint_name`]).
 //!
-//! shortcut: a weld ties only the parts its picks name; one naming a single part (a spot picked
-//! on its top sheet) or none (a floating weld) ties nothing. Tie the parts its beads touch when
-//! such a weld must hold its parts too.
+//! The parts a bead touches are known once its beads are built ([`Document::weld_touches`], filled
+//! by the engine: by the view, or before a command that moves or solves parts where no view
+//! draws them).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
 use super::{Joint, occurrence_world, rigid_groups::rigid_joint};
 use crate::weld::WeldRecord;
 use crate::{Document, ModelState, mat_inverse, mat_mul};
 
-/// The parts weld `record`'s picks name, by body name.
-fn parts(record: &WeldRecord) -> BTreeSet<&str> {
-    record.settings.picks.values().flatten().filter_map(|p| p.body.as_deref()).collect()
+/// Per weld id, the parts its beads touch, by body name ([`Document::weld_touches`]).
+pub type WeldTouches = Arc<Mutex<BTreeMap<u64, BTreeSet<String>>>>;
+
+impl Document {
+    /// The parts weld `record` ties, by body name: those its picks name and those its beads touch.
+    fn weld_parts(&self, record: &WeldRecord) -> BTreeSet<String> {
+        let mut parts: BTreeSet<String> = record.settings.picks.values().flatten().filter_map(|p| p.body.clone()).collect();
+        if let Ok(touched) = self.weld_touches.lock()
+            && let Some(more) = touched.get(&record.id)
+        {
+            parts.extend(more.iter().cloned());
+        }
+        parts
+    }
 }
 
 /// The name of the rigid joint weld `record` stands for in the solver, which the conflicts and
@@ -33,16 +46,16 @@ impl Document {
     /// The bodies welded to any of `bodies`, directly or through other welds, that are not among
     /// them, each with the id of the weld that ties it in. Empty when none of them is welded.
     pub fn welded_to(&self, bodies: &[String]) -> Vec<(String, u64)> {
-        let ties: Vec<(BTreeSet<&str>, u64)> = self.welds.iter().map(|w| (parts(w), w.id)).filter(|(p, _)| p.len() > 1).collect();
+        let ties: Vec<(BTreeSet<String>, u64)> = self.welds.iter().map(|w| (self.weld_parts(w), w.id)).filter(|(p, _)| p.len() > 1).collect();
         let mut reached: BTreeSet<&str> = bodies.iter().map(String::as_str).collect();
         let mut out = Vec::new();
         loop {
             let mut grew = false;
             for (tied, id) in &ties {
-                if tied.iter().any(|b| reached.contains(b)) {
-                    for &b in tied {
+                if tied.iter().any(|b| reached.contains(b.as_str())) {
+                    for b in tied {
                         if reached.insert(b) {
-                            out.push((b.to_owned(), *id));
+                            out.push((b.clone(), *id));
                             grew = true;
                         }
                     }
@@ -68,7 +81,7 @@ impl Document {
         let mut next = u64::MAX;
         let mut out = Vec::new();
         for weld in &self.welds {
-            let occurrences: BTreeSet<u64> = parts(weld).into_iter().filter_map(|b| placed.get(b).copied()).collect();
+            let occurrences: BTreeSet<u64> = self.weld_parts(weld).iter().filter_map(|b| placed.get(b).copied()).collect();
             let mut each = occurrences.into_iter();
             let Some(a) = each.next() else { continue };
             let Some(from_a) = mat_inverse(&occurrence_world(self, a)) else { continue };

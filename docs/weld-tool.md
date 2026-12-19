@@ -193,7 +193,7 @@ carry the same `id`, and `side_count` says how many rows the weld has.
 - `status` and `status_reason` are `null` / empty unless `"with_status": true` or `statuses` is
   given. Then each listed weld is found again on its parts and built on a copy of the design, as
   `weld.status` does, which takes longer: `status` is weld.status's `status` (`built`,
-  `no_longer_fits`, `lost`, `ambiguous`, `failed`, `suppressed`) and `status_reason` its `why`.
+  `no_longer_fits`, `lost`, `ambiguous`, `failed`, `suppressed`, `converted`) and `status_reason` its `why`.
   `statuses: ["built"]` lists only the welds that build. Nothing is saved.
 - `execution_class` is reserved and always `null` / empty: no record holds an execution class.
 - Both sides of a two-sided weld share one set of settings today, so its two sides are equal.

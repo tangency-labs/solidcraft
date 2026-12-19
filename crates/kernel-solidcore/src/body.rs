@@ -385,7 +385,8 @@ pub struct Body {
 /// A body's record as solidcore-ops' body, with the order of its entities ([`Body::ops_body`]).
 pub type OpsForm = std::sync::Arc<(solidcore_ops::Body, solidcore_ops::Order)>;
 
-/// What a body's ray culling keeps beside its exact box, each worked out on first use.
+/// What a body keeps beside its exact box for rays and edge reads, each worked out on first use;
+/// a moved copy starts with none (each depends on where the body is).
 #[derive(Debug, Default)]
 pub(crate) struct RayKept {
     /// The largest of the record's own tolerance and its edges' ([`Body::ray_tolerance`]): how
@@ -394,6 +395,9 @@ pub(crate) struct RayKept {
     /// The box rays are culled and ordered by while the exact box is not measured
     /// ([`Body::ray_box`]); kept only once worked out, so a failure (a cancellation) is tried again.
     bounds: std::sync::OnceLock<Aabb3>,
+    /// Each edge's faces and polyline points ([`Body::edge_faces_and_points`]): weld picks read
+    /// them many times a build (item 20: most of a weld's time on the part-37 frame).
+    edges: std::sync::OnceLock<std::sync::Arc<Vec<(Vec<u32>, Vec<Vec3>)>>>,
 }
 
 /// Which kernel forms (`smlib`, `ops`) a [`Body`] held at a point in time, returned by
@@ -2467,10 +2471,16 @@ impl Body {
     }
 
     /// For each edge of `self`, the faces it bounds (each once) and its exact polyline points.
+    /// Worked out once and kept with the body (clones share it, a moved copy works it out again).
     pub fn edge_faces_and_points(&self) -> Vec<(Vec<u32>, Vec<Vec3>)> {
         if self.is_mesh() {
             return Vec::new();
         }
+        (**self.ray_kept.edges.get_or_init(|| std::sync::Arc::new(self.edge_faces_and_points_made()))).clone()
+    }
+
+    /// [`Body::edge_faces_and_points`] worked out.
+    fn edge_faces_and_points_made(&self) -> Vec<(Vec<u32>, Vec<Vec3>)> {
         let chord = (self.size() * 1e-3).max(1e-4);
         // A body another kernel holds: the faces by the topology it gives, the points on the
         // exact curves it gives ([`Body::edge_exact`]).

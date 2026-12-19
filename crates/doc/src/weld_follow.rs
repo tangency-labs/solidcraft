@@ -482,7 +482,7 @@ fn from_edges_at(part: &ModelBody, face: usize, p: Vec3) -> Option<FromEdges> {
 
 /// Whether `pick`'s saved point lies on edge or face `index` of `part`, within what the builder
 /// takes as on it ([`TOUCH`]). A face pick saved without a point cannot tell, so it does not.
-fn saved_point_on(part: &ModelBody, pick: &WeldPick, index: usize) -> bool {
+pub fn saved_point_on(part: &ModelBody, pick: &WeldPick, index: usize) -> bool {
     if let Some(at) = pick.edge {
         let edge = solidcraft_kernel::point_closest(Vec3::from(at), &part.body, solidcraft_kernel::Members::Edges(&[index]));
         return matches!(edge, Ok(Some(nearest)) if nearest.distance <= TOUCH);
@@ -531,6 +531,8 @@ fn size_that_fits(refusal: &WeldBuildRefusal) -> Option<(&'static str, f64)> {
         | WeldBuildRefusal::FilletApart(ApartRefusal::Fill { fit, .. }) => fit.map(|f| ("h", f)),
         // the weld is built as one layer, so the thickness of all the layers is its thickness
         WeldBuildRefusal::Surfacing(SurfacingRefusal::TooThick { fits }) => Some(("t", *fits)),
+        // a fillet's leg or throat that runs off its face (FG11)
+        WeldBuildRefusal::TooLarge { key, fits, .. } => Some((*key, *fits)),
         _ => None,
     }
 }

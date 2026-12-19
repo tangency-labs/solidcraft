@@ -7091,6 +7091,11 @@ pub struct Document {
     /// This is informational, not verified provenance, and is not part of document.json.
     #[serde(skip)]
     pub container_generator: Option<serde_json::Value>,
+    /// Per weld id, the parts its beads touch, by body name, as the view last built them: a spot
+    /// picked on its top sheet ties the sheet under it too ([`Document::welded_to`]). Never
+    /// saved; shared by this design's copies (a cache of the built beads, not an input).
+    #[serde(skip)]
+    pub weld_touches: crate::joints::WeldTouches,
     /// Named image intent and immutable embedded HDR sources. Active jobs and device state are not saved.
     #[serde(default, skip_serializing_if = "crate::render_settings::RenderSettings::is_empty")]
     pub render: std::sync::Arc<crate::render_settings::RenderSettings>,
@@ -7795,6 +7800,7 @@ impl Document {
             load_warnings: Vec::new(),
             newer_file: None,
             container_generator: None,
+            weld_touches: Default::default(),
             render: Default::default(),
             format: default_format(),
             format_pending: crate::format::pending_names(),
@@ -8170,6 +8176,8 @@ impl Document {
         }
         let Document {
             load_warnings,
+            // which parts the built beads touch: read from the beads, never an edit
+            weld_touches: _,
             newer_file,
             container_generator,
             render,

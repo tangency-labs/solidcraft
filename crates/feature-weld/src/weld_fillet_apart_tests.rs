@@ -37,7 +37,7 @@ fn joint(p: &[Body; 2], reach: f64) -> FoundJoint {
 }
 
 fn flat() -> FillOptions {
-    FillOptions { face: Contour::Flat, second_face: None, depth: None }
+    FillOptions { run_out: None, face: Contour::Flat, second_face: None, depth: None }
 }
 
 fn iso() -> WeldSettings {

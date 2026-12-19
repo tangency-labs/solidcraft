@@ -1016,7 +1016,7 @@ fn region(tri: &Tri, face: FilletFace, crowned: bool) -> Result<(Plane, Region2)
             let points: Vec<Vec2> = leg.iter().rev().copied().chain(std::iter::once(root)).collect();
             points.windows(2).map(|s| Seg2::Line { a: s[0], b: s[1] }).collect()
         };
-        faced_section(root, [tb, tw], [chain(b), chain(w)], face).ok_or("the bead's face does not fit its legs")?
+        faced_section(root, [tb, tw], [chain(b), chain(w)], face, None).ok_or("the bead's face does not fit its legs")?
     };
     Ok((tri.plane, region))
 }

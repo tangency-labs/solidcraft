@@ -5611,6 +5611,13 @@ impl Session {
             self.flush_deferred_edits();
             self.deferred_edits.clear();
         }
+        // welded parts move as one: the parts each weld's beads touch are known before a command
+        // moves or solves parts, also with no view to build the beads (the CLI)
+        // shortcut: by command name; a solve another command starts (a parameter edit) uses the
+        // ties the last of these left
+        if ["joint.", "occurrence.", "assembly.", "motion."].iter().any(|p| spec.id.starts_with(p)) || ["solid.move", "solid.align"].contains(&spec.id) {
+            self.tie_unbuilt_welds();
+        }
         // Before an open edit is finished for it: a refused sheet sketch leaves the model's open.
         cmd::refuse_outside_drawing(self, spec)?;
         self.note_edit_entry(spec, params);
@@ -8337,6 +8344,7 @@ fn joint_solve_moved(before: &[solidcraft_doc::Occurrence], after: &[solidcraft_
 fn same_but_features(a: &Document, b: &Document) -> bool {
     let Document {
         load_warnings: _,
+        weld_touches: _,
         newer_file: _,
         render,
         format,

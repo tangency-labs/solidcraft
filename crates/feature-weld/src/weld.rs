@@ -102,7 +102,8 @@ pub fn size_keys(weld_type: &str) -> &'static [&'static str] {
         // a, z: an added fillet's throat or legs (`add_fillet`, guide BT08); w: the toes' width
         // across a touching mitre (B18)
         "butt" => &["h", "s", "t", "a", "z", "w"],
-        "edge" => &["w", "h", "c"],
+        // s: the depth into the plates (ISO 2553:2019 5.10, Table 6 No. 7)
+        "edge" => &["w", "h", "c", "s"],
         // (s: a stake weld's depth into the web)
         "seam" => &["w", "l", "s"],
         "plug" => &["h", "e"],
@@ -918,6 +919,14 @@ impl WeldSettings {
         // `different_halves` alone on another type is ignored, so older files open
         if self.weld_type != "fillet" && (self.face2.is_some() || self.size.contains_key("h2")) {
             return Err("the second half's face belongs to a fillet weld".into());
+        }
+        // a size key the type does not take, named with the ones it does (plug and seam refused
+        // a wrong key without naming it)
+        let keys = size_keys(&self.weld_type);
+        if let Some(k) = self.size.keys().find(|k| !keys.contains(&k.as_str()))
+            && !keys.is_empty()
+        {
+            return Err(format!("`size.{k}` is not a size of a {} weld: give {}", self.weld_type, keys.join(", ")));
         }
         // an edge weld needs no size: its cap spans the stack at its default face
         if (self.size.is_empty() && self.weld_type != "edge")

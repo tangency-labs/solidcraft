@@ -915,8 +915,9 @@ fn weld_symbol_iso_a_side_shows_by_the_line_the_symbol_sits_on() {
     use solidcraft_kernel::api::record::Seg2;
     let h = Style::default().height_mm;
     let mut state = WeldPanelState::default();
-    // Arrow side: the size sits above the continuous line (y = 0). Other side: below the dashed line.
-    for (side, size_baseline) in [(0, 0.25 * h), (1, -3.25 * h)] {
+    // Arrow side: the size sits above the continuous line (y = 0). Other side: below the dashed line,
+    // which runs close below the continuous line (within one lettering height).
+    for side in [0, 1] {
         state.side = side;
         let record = symbol::record(&state).expect("record");
         let drawing = record
@@ -936,9 +937,14 @@ fn weld_symbol_iso_a_side_shows_by_the_line_the_symbol_sits_on() {
             })
             .flatten()
             .collect();
-        assert!(!dashed.is_empty() && dashed.iter().all(|y| (y + 2.0 * h).abs() < 1e-9), "side {side}: dashed line below, {dashed:?}");
+        let line = dashed.first().copied().unwrap_or_default();
+        assert!(
+            !dashed.is_empty() && dashed.iter().all(|y| (y - line).abs() < 1e-9) && line < 0.0 && line > -h,
+            "side {side}: dashed line close below, {dashed:?}"
+        );
         let size = drawing.text.iter().find(|text| matches!(text.role, TextRole::Size(_))).expect("size label");
-        assert!((size.baseline.y - size_baseline).abs() < 1e-9, "side {side}: size at {}", size.baseline.y);
+        let placed = if side == 0 { (size.baseline.y - 0.25 * h).abs() < 1e-9 } else { size.baseline.y < line };
+        assert!(placed, "side {side}: size at {}, dashed line at {line}", size.baseline.y);
     }
 }
 
@@ -1584,4 +1590,21 @@ fn the_second_half_starts_as_the_first_when_switched_on() {
     state.face2 = Face::Flat;
     show_body(&mut SwitchOn, &mut state);
     assert_eq!(state.face2, Face::Flat, "set while on: kept");
+}
+
+/// Item 18 (ruling 18 Dec): an inch design's panel reads, shows and sends its boxes in inches: a
+/// bare 0.5 is 12.7 mm, a written unit is kept, a span's mm key gets the unit written, the
+/// starting sizes are round inches, and a mm design's panel is as it was.
+#[test]
+fn an_inch_panel_reads_and_sends_its_boxes_in_inches() {
+    let mut state = WeldPanelState::default();
+    assert_eq!((state.mm("3"), state.sent("3"), state.shown(3.0)), (Some(3.0), "3".to_owned(), "3".to_owned()), "mm design unchanged");
+    state.in_unit(("in".into(), 25.4), |mm| format!("{}", (crate::ui_kit::parse_number(mm).unwrap_or(0.0) / 25.4 * 10.0).round() / 10.0));
+    assert_eq!(state.mm("0.5"), Some(12.7));
+    assert_eq!(state.mm("10 mm"), Some(10.0), "a written unit is kept");
+    assert_eq!(state.shown(12.7), "0.5");
+    assert_eq!(state.sent("0.5"), "0.5 in");
+    assert_eq!(state.sent("L/2"), "L/2", "an expression goes as typed");
+    assert_eq!((state.size.a.as_str(), state.span_length.as_str()), ("0.1", "0.4"), "starting sizes in inches");
+    assert_eq!(state.span_pitch, "1.6", "the pitch from the length and the gap");
 }

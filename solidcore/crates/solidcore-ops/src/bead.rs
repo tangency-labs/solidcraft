@@ -1181,7 +1181,8 @@ pub fn meet_read(parts: &[(&Body, &Order)], meet: &Meet) -> Result<Option<MeetRe
             .collect();
         let read = each.and_then(|each| {
             let points = joint_points(k, first)?;
-            angle_and_middle(k, &refs, first).map(|(angle, middle)| (angle, middle, each, points))
+            angle_and_middle(k, &refs, first)
+                .map(|(angle, middle, first_range)| (angle, middle, each, points, first_range))
         });
         // each joint's range where it is read at every station; one that is not adds nothing
         // (the build reads those places itself), the first joint's middle angle the range's
@@ -1191,16 +1192,23 @@ pub fn meet_read(parts: &[(&Body, &Order)], meet: &Meet) -> Result<Option<MeetRe
                 least: (r.0, r.1),
                 most: (r.0, r.1),
             };
-            let range = found
-                .iter()
-                .filter_map(|(joint, _)| range_of(k, &refs, joint).ok())
+            // (the first joint's range read off its angle's blend)
+            let range = r
+                .4
+                .into_iter()
+                .chain(
+                    found
+                        .iter()
+                        .skip(1)
+                        .filter_map(|(joint, _)| range_of(k, &refs, joint).ok()),
+                )
                 .fold(at_middle, joined_range);
             // a read cut short by a cancel is not a joint that is not read
             k.check_cancelled("meet_read")?;
             Ok((r, range))
         });
         match read {
-            Ok(((angle, middle, each, points), range)) => {
+            Ok(((angle, middle, each, points, _), range)) => {
                 let Some(&JointRead { ends, length }) = each.first() else {
                     return Ok(Ok(None));
                 };
@@ -1457,12 +1465,13 @@ fn angle_of(k: &Kernel, parts: &[&mut Brep], joint: &BeadJoint) -> solidcore::Re
 }
 
 /// The angle of the kernel's joint `joint` ([`angle_of`]) and its point at the middle, where the
-/// angle is read.
+/// angle is read, and its angle range ([`range_of`]) where it is read at every station: from one
+/// blend (each built its own, item 20).
 fn angle_and_middle(
     k: &Kernel,
     parts: &[&mut Brep],
     joint: &BeadJoint,
-) -> solidcore::Result<(f64, [f64; 3])> {
+) -> solidcore::Result<(f64, [f64; 3], Option<AngleRange>)> {
     let BeadJoint::Faces {
         bodies: [i, j],
         faces: [f, g],
@@ -1481,7 +1490,8 @@ fn angle_and_middle(
         ));
     };
     let blend = FootBlend::of_faces(k, a, *f, b, *g, joint)?;
-    Ok((blend.middle_angle(k)?, array_of(blend.middle_root(k)?)))
+    let (angle, middle) = (blend.middle_angle(k)?, array_of(blend.middle_root(k)?));
+    Ok((angle, middle, blend.angle_range(k).ok().map(angle_range_of)))
 }
 
 /// The angle range of the kernel's joint `joint` ([`angle_and_middle`]'s blend), on `parts`.

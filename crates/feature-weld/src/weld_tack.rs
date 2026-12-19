@@ -103,7 +103,8 @@ pub enum TackRefusal {
     /// At tack `tack` the parts stand `gap` apart, wider than the tack's radius `bridges`; or, `gap`
     /// negative, the joint's path lies that deep inside a part, past the zone tolerance.
     #[error(
-        "at tack {tack} the parts stand {gap} apart (negative: one reaches into the other); a tack bridges at most {bridges}: close the gap or lengthen the tacks"
+        "at tack {} the parts stand {:.2} mm apart (negative: one reaches into the other); a tack bridges at most {:.2} mm: close the gap or lengthen the tacks",
+        .tack + 1, .gap, .bridges
     )]
     Gap { tack: usize, gap: f64, bridges: f64 },
     /// The kernel refused a profile's body, in its words.

@@ -10515,7 +10515,8 @@ impl Model {
         // weld playground (local only): beads are display only (weld design decision: no bodies
         // until "Convert welds to bodies"); the engine draws them (engine `weld_beads`), so
         // main's beads as model bodies (#28342) are never laid here
-        const PLAYGROUND_DISPLAY_ONLY_BEADS: bool = true;
+        // (off in this crate's own tests, which keep testing main's laying)
+        const PLAYGROUND_DISPLAY_ONLY_BEADS: bool = !cfg!(test);
         if self.shown_only || PLAYGROUND_DISPLAY_ONLY_BEADS {
             return;
         }

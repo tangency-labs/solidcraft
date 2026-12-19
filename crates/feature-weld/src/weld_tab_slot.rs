@@ -181,7 +181,8 @@ pub fn tab_in_slot_by_edge(edge_part: &Body, edge_faces: &[usize], q: [f64; 3], 
 }
 
 /// A point of `plate`'s face `top` [`OFF_EDGE`] off its point nearest `q`, away from `tab`'s face
-/// `tab_top` across the gap; None with no gap to take the way from.
+/// `tab_top` across the gap; with no gap (a tab filling its slot, TS04: the slot's edge is the
+/// tab's), away from the tab's middle, in the face's plane. None where neither gives a way.
 fn beside_slot(plate: &Body, top: usize, tab: &Body, tab_top: usize, q: [f64; 3]) -> Result<Option<[f64; 3]>> {
     let o = [0.0; 3];
     let Some(foot) = plate.closest_to_point(&[top], &[], q)? else {
@@ -190,8 +191,20 @@ fn beside_slot(plate: &Body, top: usize, tab: &Body, tab_top: usize, q: [f64; 3]
     let Some(near) = tab.closest_to_point(&[tab_top], &[], foot.to)? else {
         return Ok(None);
     };
-    let Some(away) = affine::directed_unit(affine::parallelogram_point(foot.to, near.to, o, -1.0, 0.0)) else {
-        return Ok(None);
+    let away = match affine::directed_unit(affine::parallelogram_point(foot.to, near.to, o, -1.0, 0.0)) {
+        Some(away) => away,
+        None => {
+            let (Ok(b), Some(n)) = (tab.exact_bounds(), plate.face_normal_at(top, foot.to.into())?) else {
+                return Ok(None);
+            };
+            let middle = [(b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0, (b.min.z + b.max.z) / 2.0];
+            let out = affine::parallelogram_point(foot.to, middle, o, -1.0, 0.0);
+            let n = [n.x, n.y, n.z];
+            let Some(away) = affine::directed_unit(affine::parallelogram_point(out, n, o, -affine::distance_along(o, n, out), 0.0)) else {
+                return Ok(None);
+            };
+            away
+        }
     };
     Ok(Some(affine::parallelogram_point(foot.to, away, o, OFF_EDGE, 0.0)))
 }
