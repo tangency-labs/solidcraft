@@ -9693,6 +9693,8 @@ fn switching_tabs_keeps_running_turn_and_executes_tools_on_originating_design() 
     crate::documents::open_tab(&mut app, second_session).unwrap();
     assert_eq!(app.docs.active, 1);
     assert!(!first.calls().iter().any(|c| c == "cancel"));
+    let part_a = &app.docs.slot(0).unwrap().jobs;
+    assert!(!part_a.assistant_editing() && part_a.last_assistant_edit().is_none(), "thinking does not report a design edit");
 
     // Stream tokens and execute tool calls on Tab A while Tab B is active.
     first.report(Event::Text { thought: false, text: "Building in PartA.".into() });
@@ -9704,6 +9706,9 @@ fn switching_tabs_keeps_running_turn_and_executes_tools_on_originating_design() 
     assert!(app.session.doc.features.is_empty(), "Tab B must remain untouched");
     assert!(app.session.undo.is_empty());
     assert!(app.agent_chat.items.is_empty(), "Tab B's chat stays clean");
+    let part_a = &app.docs.slot(0).unwrap().jobs;
+    assert!(!part_a.assistant_editing());
+    assert!(part_a.last_assistant_edit().is_some(), "fast inline commands mark the background design when they land");
 
     // End Tab A's turn while still on Tab B.
     ended(&first, "");
@@ -9714,6 +9719,7 @@ fn switching_tabs_keeps_running_turn_and_executes_tools_on_originating_design() 
     crate::documents::switch(&mut app, 0);
     assert_eq!(app.agent_chat.state(), State::Ready);
     assert!(app.agent_chat.items.iter().any(|i| matches!(i, Item::Agent { text, .. } if text == "Building in PartA.")));
+    assert!(app.docs.slot(1).unwrap().jobs.last_assistant_edit().is_none(), "the old foreground tab never gains the marker");
     assert_eq!(app.session.doc.features.len(), 2);
     assert_eq!(app.session.undo.len(), 1, "background turn merged its own edits into one undo step");
     let changes = app.agent_chat.items.iter().position(|i| matches!(i, Item::Changes { steps: 2, .. })).unwrap();

@@ -2,6 +2,8 @@ use super::*;
 use serde_json::json;
 use solidcraft_engine::Session;
 
+use crate::documents::{assembly_editing_linked_markers, assembly_editing_markers};
+
 fn volume_of(session: &Session, prefix: &str) -> f64 {
     session
         .world_state()
@@ -1182,6 +1184,145 @@ fn a_second_placement_is_the_frame_and_no_copy_of_the_part_is_context() {
     let (x, y) = (-100.0 - world[3][0], -world[3][1]);
     assert!((c.bounds.min.x - x).abs() < 1e-6 && (c.bounds.min.y - y).abs() < 1e-6, "{:?} from {:?}", c.bounds, world[3]);
     assert!(world[3][1] > 50.0 && (y - -100.0).abs() < 1e-6, "the frame is the second placement's: {:?}", world[3]);
+}
+
+fn painted_assembly_flag_labels(app: &SolveApp) -> Vec<String> {
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let ctx = egui::Context::default();
+    let frame = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+        paint_assembly_editing_flags(app, &ui.painter_at(rect), &crate::viewport::projection(app, rect));
+    });
+    let mut labels: Vec<_> = frame
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect();
+    labels.sort_unstable();
+    labels
+}
+
+#[test]
+fn assembly_editing_marker_follows_the_edited_placement_until_finish_or_close() {
+    let mut f = assembly("assembly-editing-marker");
+    f.app.preferences.language = "en".into();
+    let first_path = f.app.session.doc.first_path(f.plate);
+    let second = f.app.run("component.insert_design", json!({"path": f.plate_file, "translate": [0, 100, 0], "reuse": true})).unwrap();
+    let second_path = [second["occurrence"].as_u64().unwrap()];
+    f.app.run("file.save", json!({})).unwrap();
+
+    let mut opened = solidcraft_engine_app::session();
+    opened.execute("doc.open", &json!({"path": f.plate_file})).unwrap();
+    crate::documents::open_tab(&mut f.app, opened).unwrap();
+    crate::documents::switch(&mut f.app, 0);
+    assert!(assembly_editing_markers(&f.app).next().is_none(), "an ordinary source tab is not an Edit in Place");
+
+    double_click_component(&mut f.app, json!({"component": f.plate, "path": second_path}));
+    settle(&mut f.app);
+    assert!(showing(&f.app, &f.plate_file));
+    assert!(assembly_editing_markers(&f.app).next().is_none(), "the marker belongs on the assembly, not the part");
+    crate::documents::switch(&mut f.app, 0);
+    f.app.fit_view();
+    assert_eq!(assembly_editing_markers(&f.app).map(|(path, _)| path).collect::<Vec<_>>(), [second_path.as_slice()]);
+    assert_eq!(painted_assembly_flag_labels(&f.app), ["Editing"]);
+
+    let mut post = solidcraft_engine_app::session();
+    post.execute("doc.open", &json!({"path": f.post_file})).unwrap();
+    post.execute("solid.box", &json!({"length": 2, "width": 2, "height": 2, "corner": [30, 0, 0]})).unwrap();
+    crate::documents::open_tab_behind(&mut f.app, post).unwrap();
+    assert_eq!(painted_assembly_flag_labels(&f.app), ["Editing", "Unsaved changes"]);
+    crate::documents::close(&mut f.app, 1, true);
+
+    crate::documents::switch(&mut f.app, 1);
+    finish(&mut f.app);
+    settle(&mut f.app);
+    assert_eq!(f.app.docs.count(), 2, "Finish Edit leaves the pre-opened part tab open");
+    assert_eq!(f.app.docs.active, 0);
+    assert!(assembly_editing_markers(&f.app).next().is_none());
+    assert!(painted_assembly_flag_labels(&f.app).is_empty());
+
+    double_click_component(&mut f.app, json!({"component": f.plate, "path": first_path}));
+    settle(&mut f.app);
+    assert!(showing(&f.app, &f.plate_file));
+    f.app.run("solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [30, 0, 0]})).unwrap();
+    crate::documents::switch(&mut f.app, 0);
+    assert_eq!(assembly_editing_markers(&f.app).map(|(path, _)| path).collect::<Vec<_>>(), [first_path.as_slice()]);
+    crate::documents::close(&mut f.app, 1, false);
+    assert_eq!(f.app.docs.count(), 2, "the marker stays while the discard prompt is open");
+    assert_eq!(assembly_editing_markers(&f.app).map(|(path, _)| path).collect::<Vec<_>>(), [first_path.as_slice()]);
+    crate::documents::answer_prompt(&mut f.app, crate::documents::Answer::DontSave);
+    assert_eq!(f.app.docs.count(), 1);
+    assert!(assembly_editing_markers(&f.app).next().is_none(), "discarding the edit removes its marker");
+}
+
+#[test]
+fn separate_linked_source_markers_follow_unsaved_document_changes() {
+    let mut f = assembly("separate-linked-source-markers");
+    f.app.preferences.language = "en".into();
+    let first = f.app.session.doc.first_path(f.plate);
+    let second = f.app.run("component.insert_design", json!({"path": f.plate_file, "translate": [0, 100, 0], "reuse": true})).unwrap();
+    let mut expected = vec![first, vec![second["occurrence"].as_u64().unwrap()]];
+    expected.sort_unstable();
+    f.app.run("file.save", json!({})).unwrap();
+
+    let add_body = |app: &mut SolveApp, x| {
+        app.run("solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [x, 0, 0]})).unwrap();
+    };
+    let markers = |app: &SolveApp| {
+        let mut paths: Vec<_> = assembly_editing_linked_markers(app).into_iter().map(|(path, _)| path).collect();
+        paths.sort_unstable();
+        paths
+    };
+
+    let other = f.folder.join("other").join(f.plate_file.file_name().unwrap());
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    save_box(&other, [5.0, 5.0, 5.0], false);
+    let mut unrelated = solidcraft_engine_app::session();
+    unrelated.execute("doc.open", &json!({"path": other})).unwrap();
+    crate::documents::open_tab(&mut f.app, unrelated).unwrap();
+    add_body(&mut f.app, 20);
+    crate::documents::switch(&mut f.app, 0);
+    assert!(markers(&f.app).is_empty(), "same basename in another folder is unrelated");
+
+    let mut source = solidcraft_engine_app::session();
+    source.execute("doc.open", &json!({"path": f.plate_file})).unwrap();
+    crate::documents::open_tab(&mut f.app, source).unwrap();
+    crate::documents::switch(&mut f.app, 0);
+    assert!(markers(&f.app).is_empty(), "opening a clean source is not a change");
+
+    crate::documents::switch(&mut f.app, 1);
+    let body = f.app.session.world_state().unwrap().bodies[0].name.clone();
+    f.app.run("browser.visibility", json!({"items": [body], "visible": false})).unwrap();
+    assert!(f.app.session.is_dirty(), "visibility alone can make a file dirty");
+    crate::documents::switch(&mut f.app, 0);
+    assert!(markers(&f.app).is_empty(), "visibility alone does not change the source model");
+    crate::documents::switch(&mut f.app, 1);
+    f.app.run("edit.undo", json!({})).unwrap();
+
+    for (x, command) in [(30, "file.save"), (40, "edit.undo")] {
+        add_body(&mut f.app, x);
+        crate::documents::switch(&mut f.app, 0);
+        assert_eq!(markers(&f.app), expected, "both visible placements refer to the changed source");
+        f.app.fit_view();
+        assert_eq!(painted_assembly_flag_labels(&f.app), ["Unsaved changes", "Unsaved changes"]);
+        crate::documents::switch(&mut f.app, 1);
+        f.app.run(command, json!({})).unwrap();
+        settle(&mut f.app);
+        crate::documents::switch(&mut f.app, 0);
+        settle(&mut f.app);
+        assert!(markers(&f.app).is_empty(), "{command} clears the source's unsaved change");
+        crate::documents::switch(&mut f.app, 1);
+    }
+
+    add_body(&mut f.app, 50);
+    crate::documents::switch(&mut f.app, 0);
+    crate::documents::close(&mut f.app, 1, false);
+    assert_eq!(markers(&f.app), expected, "the marker stays while the discard prompt is open");
+    crate::documents::answer_prompt(&mut f.app, crate::documents::Answer::DontSave);
+    assert_eq!(f.app.docs.count(), 2, "the unrelated file remains open");
+    assert!(markers(&f.app).is_empty(), "discarding the source changes removes both markers");
 }
 
 #[test]

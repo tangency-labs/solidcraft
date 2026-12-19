@@ -2205,15 +2205,22 @@ pub fn shutdown(app: &mut SolveApp) {
 pub(crate) fn with_tool_request_on<T>(
     chat: &mut AgentChat,
     session: &mut solidcraft_engine::Session,
-    active: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    jobs: &mut crate::deferred::ChatJobs,
+    req: &ControlRequest,
     run: impl FnOnce(&mut solidcraft_engine::Session) -> T,
+    applied: impl FnOnce(&T) -> bool,
 ) -> T {
+    let active = req.chat_turn.as_ref();
     let own = active.is_some_and(|active| {
         active.load(std::sync::atomic::Ordering::Relaxed) && chat.turn.as_ref().is_some_and(|turn| Arc::ptr_eq(active, &turn.active))
     });
+    let edit = own.then(|| crate::control_job::AssistantEdit::before(session, req)).flatten();
     let before =
         chat.turn.as_ref().filter(|_| own).map(|t| (session.doc.clone(), session.document_id.clone(), t.start.clone(), t.start_undo.clone()));
     let result = run(session);
+    if edit.is_some_and(|edit| edit.landed(session)) && applied(&result) {
+        jobs.record_assistant_edit();
+    }
     if let Some((doc, document, start, start_undo)) = before
         && let Some(turn) = chat.turn.as_mut()
         && active.is_some_and(|active| Arc::ptr_eq(active, &turn.active))
@@ -2254,6 +2261,23 @@ pub(crate) fn turn_target_tab(app: &SolveApp, turn: &Arc<std::sync::atomic::Atom
     app.docs.background_slots().find_map(|slot| {
         slot.agent_chat.active_turn().is_some_and(|active| Arc::ptr_eq(&active, turn)).then(|| slot.agent_chat.target_tab().unwrap_or(slot.tab))
     })
+}
+
+/// Run a control command and remember any design change it actually applied here.
+pub(crate) fn with_edit_tool_request<T>(
+    app: &mut SolveApp,
+    req: &ControlRequest,
+    run: impl FnOnce(&mut SolveApp) -> T,
+    applied: impl FnOnce(&T) -> bool,
+) -> T {
+    let active = req.chat_turn.as_ref();
+    let edit =
+        crate::control_job::AssistantEdit::before(&app.session, req).filter(|_| active.is_some_and(|turn| turn_belongs_to_any_chat(app, turn)));
+    let result = with_tool_request(app, active, run);
+    if edit.is_some_and(|edit| edit.landed(&app.session)) && applied(&result) {
+        app.chat_jobs.record_assistant_edit();
+    }
+    result
 }
 
 /// Mark the origin only for this synchronous dispatch. Deferred work carries the same trusted

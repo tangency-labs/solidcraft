@@ -1,0 +1,34 @@
+{
+  "ar": {
+    "ui.assembly_agent_editing_flag": "الوكيل يجري تعديلات",
+    "ui.edit_in_place_assembly_flag": "قيد التحرير"
+  },
+  "de": {
+    "ui.assembly_agent_editing_flag": "Agent bearbeitet",
+    "ui.edit_in_place_assembly_flag": "Wird bearbeitet"
+  },
+  "en": {
+    "ui.assembly_agent_editing_flag": "Agent is editing",
+    "ui.edit_in_place_assembly_flag": "Editing"
+  },
+  "he": {
+    "ui.assembly_agent_editing_flag": "הסוכן עורך",
+    "ui.edit_in_place_assembly_flag": "בעריכה"
+  },
+  "ja": {
+    "ui.assembly_agent_editing_flag": "エージェントが編集中",
+    "ui.edit_in_place_assembly_flag": "編集中"
+  },
+  "ko": {
+    "ui.assembly_agent_editing_flag": "에이전트가 편집 중",
+    "ui.edit_in_place_assembly_flag": "편집 중"
+  },
+  "vi": {
+    "ui.assembly_agent_editing_flag": "AI Agent đang chỉnh sửa",
+    "ui.edit_in_place_assembly_flag": "Đang chỉnh sửa"
+  },
+  "zh": {
+    "ui.assembly_agent_editing_flag": "智能体正在编辑",
+    "ui.edit_in_place_assembly_flag": "编辑中"
+  }
+}

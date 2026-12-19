@@ -684,6 +684,35 @@ pub(crate) enum JobTarget {
     Chat,
 }
 
+/// The design just before a trusted Assistant command applies, on the window thread.
+pub(crate) struct AssistantEdit {
+    uid: u64,
+    doc: Arc<solidcraft_engine::doc::Document>,
+}
+
+impl AssistantEdit {
+    pub(crate) fn before(session: &solidcraft_engine::Session, req: &ControlRequest) -> Option<Self> {
+        if !live_assistant_request(req) || req.params.get("dry_run").and_then(Value::as_bool) == Some(true) {
+            return None;
+        }
+        let changes_design = match req.method.as_str() {
+            "engine.execute" | "command" => assistant_edit_step(&req.params),
+            "engine.batch" | "engine.script" => request_steps(&req.params).is_some_and(|steps| steps.iter().any(assistant_edit_step)),
+            _ => false,
+        };
+        changes_design.then(|| Self { uid: session.uid, doc: session.doc.clone() })
+    }
+
+    /// A rollback or a no-op may have put the same contents in a new allocation.
+    pub(crate) fn landed(&self, session: &solidcraft_engine::Session) -> bool {
+        self.uid == session.uid && !Arc::ptr_eq(&self.doc, &session.doc) && self.doc != session.doc
+    }
+}
+
+fn live_assistant_request(req: &ControlRequest) -> bool {
+    req.chat_turn.as_deref().is_some_and(|turn| turn.load(Ordering::Relaxed)) && !req.ticket.is_cancelled()
+}
+
 impl ControlJob {
     /// Stop a reviewed edit that the Assistant already handed to the background worker.
     pub(crate) fn cancel_reviewed_edit(&self) {
@@ -741,6 +770,12 @@ impl ControlJob {
     /// Stop the worker and refuse the request when its owning tab closes or is replaced.
     pub(crate) fn is_chat(&self) -> bool {
         self.req.chat_turn.is_some()
+    }
+
+    pub(crate) fn is_assistant_editing(&self) -> bool {
+        live_assistant_request(&self.req)
+            && self.req.params.get("dry_run").and_then(Value::as_bool) != Some(true)
+            && matches!(&self.work, Work::Ahead { commands, .. } if commands.iter().any(|(id, params)| assistant_edit_command(id, params)))
     }
 
     pub(crate) fn cancel_for_close(self) {
@@ -1486,6 +1521,18 @@ fn leaves_the_design(command: &str, params: &Value) -> bool {
         || id.starts_with("select.")
 }
 
+fn assistant_edit_step(step: &Value) -> bool {
+    step.get("command")
+        .or_else(|| step.get("id"))
+        .and_then(Value::as_str)
+        .is_some_and(|id| assistant_edit_command(id, step.get("params").unwrap_or(&Value::Null)))
+}
+
+fn assistant_edit_command(command: &str, params: &Value) -> bool {
+    spec_id(command)
+        .is_some_and(|id| !leaves_the_design(id, params) && !matches!(id, "browser.visibility" | "browser.opacity" | "edit.restore_checkpoint"))
+}
+
 /// Whether a batch step measures the bodies (`inspect.measure`, an inspection that measures) or
 /// pairs of them (`inspect.clearance`, `inspect.interference`): it runs ahead on the copy too. A
 /// body keeps its measure (`ModelBody::measure`, shared by the copy and the design the window
@@ -2166,8 +2213,8 @@ impl SolveApp {
                         let before = self.session.doc.clone();
                         // Move the redo stack instead of cloning the whole history on the window thread.
                         let redo = std::mem::take(&mut self.session.redo);
-                        let chat_turn = job.req.chat_turn.as_ref();
-                        let replies = crate::agent_chat::with_tool_request(self, chat_turn, |app| app.session.accept_commands(prepared));
+                        let replies =
+                            crate::agent_chat::with_edit_tool_request(self, &job.req, |app| app.session.accept_commands(prepared), Result::is_ok);
                         // A read or a failed run leaves this design's document as it was, so the
                         // Start page stays up. An edit that landed shows this design, as clicking
                         // its tab does (`documents::switch`). The dialog only runs on the session
@@ -2456,9 +2503,14 @@ impl SolveApp {
                                 let redo = std::mem::take(&mut slot.session.redo);
                                 let chat_turn = job.req.chat_turn.as_ref();
                                 let chat = shared_chat.as_deref_mut().filter(|_| chat_turn.is_some()).unwrap_or(&mut slot.agent_chat);
-                                let replies = crate::agent_chat::with_tool_request_on(chat, &mut slot.session, chat_turn, |session| {
-                                    session.accept_commands(prepared)
-                                });
+                                let replies = crate::agent_chat::with_tool_request_on(
+                                    chat,
+                                    &mut slot.session,
+                                    &mut slot.jobs.chat_jobs,
+                                    &job.req,
+                                    |session| session.accept_commands(prepared),
+                                    Result::is_ok,
+                                );
                                 if replies.is_err() || Arc::ptr_eq(&before, &slot.session.doc) {
                                     slot.session.redo = redo;
                                 }
@@ -3261,6 +3313,60 @@ fn offload_background_chat_control(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assistant_editing_requires_live_model_work() {
+        let session = solidcraft_engine_app::session();
+        let (req, _reply) = ControlRequest::new("engine.execute", json!({"command": "solid.box"}));
+        let (_worker, done) = std::sync::mpsc::channel();
+        let mut job = ControlJob {
+            req,
+            work: Work::Ahead {
+                commands: vec![("inspect.measure".into(), json!({})), ("solid.box".into(), json!({}))],
+                doc: session.doc,
+                revision: session.revision,
+                tries: 0,
+                kept: Default::default(),
+                answers: None,
+            },
+            done,
+            started: 0.0,
+            label: String::new(),
+            steps: None,
+        };
+        assert!(!job.is_assistant_editing(), "external requests have no Assistant turn");
+        let turn = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        job.req.chat_turn = Some(Arc::clone(&turn));
+        assert!(job.is_assistant_editing());
+        turn.store(false, Ordering::Relaxed);
+        assert!(!job.is_assistant_editing());
+        turn.store(true, Ordering::Relaxed);
+        let Work::Ahead { commands, .. } = &mut job.work else { panic!("the job evaluates ahead") };
+        commands.truncate(1);
+        assert!(!job.is_assistant_editing(), "evaluation ahead can include a read-only measure");
+        let Work::Ahead { commands, .. } = &mut job.work else { panic!("the job evaluates ahead") };
+        commands.push(("solid.box".into(), json!({})));
+        job.req.ticket.stop();
+        assert!(!job.is_assistant_editing());
+    }
+
+    #[test]
+    fn assistant_edit_requires_a_net_change_to_the_original_design() {
+        let mut session = solidcraft_engine_app::session();
+        let original = session.doc.clone();
+        let (mut req, _reply) = ControlRequest::new("engine.execute", json!({"command": "solid.box"}));
+        assert!(AssistantEdit::before(&session, &req).is_none());
+        req.chat_turn = Some(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let edit = AssistantEdit::before(&session, &req).unwrap();
+        session.doc_mut().name.push_str(" changed");
+        assert!(edit.landed(&session));
+        session.doc = Arc::new((*original).clone());
+        assert!(!edit.landed(&session), "restoring the same contents is not a committed change");
+        let mut replacement = solidcraft_engine_app::session();
+        replacement.doc_mut().name.push_str(" replaced");
+        session.replace_design(replacement);
+        assert!(!edit.landed(&session));
+    }
 
     /// A computing batch is one row of the operations panel; its tooltip and `next` list the
     /// steps still to come (at most [`MAX_NEXT_SHOWN`]) and move up as the batch advances.

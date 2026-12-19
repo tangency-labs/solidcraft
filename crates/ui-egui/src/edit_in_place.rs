@@ -76,8 +76,14 @@ pub struct PartContext {
     /// The assembly's file and name.
     pub assembly: String,
     pub assembly_name: String,
+    /// The open assembly session that started the edit.
+    pub(crate) assembly_uid: u64,
     /// The part's file.
     pub part: String,
+    /// The stored link path when this edit started, for matching without file access.
+    pub(crate) link_path: String,
+    /// The path as opened by the part tab. It may spell the same file differently.
+    pub(crate) part_tab_path: Option<String>,
     /// The linked component edited, and the placement the assembly is drawn around.
     pub component: u64,
     pub placement: Vec<u64>,
@@ -473,13 +479,15 @@ fn matches_original_disk_state(session: &Session, restore: &SavedRowRestore) -> 
 /// and nothing changes.
 fn prepare(app: &mut SolveApp, component: u64, path: Option<Vec<u64>>, ask: bool) -> Result<(PartContext, Value), String> {
     check_enter(app)?;
-    let configuration =
-        app.session.doc.links.get(&component).and_then(|link| {
-            link.configuration.map(|row_id| LinkConfiguration { row_id, row_identity: link.configuration_identity, row_name: None })
-        });
     let Some(assembly) = app.session.path.clone() else {
         return Err(tr!("ui.edit_in_place_save_first").to_string());
     };
+    let Some(model_link) = app.session.doc.links.get(&component) else {
+        return Err(app.tr_label("ui.relink_not_linked").to_string());
+    };
+    let link_path = model_link.path.clone();
+    let configuration =
+        model_link.configuration.map(|row_id| LinkConfiguration { row_id, row_identity: model_link.configuration_identity, row_name: None });
     let links = app.session.execute("component.links", &json!({})).map_err(|e| e.to_string())?;
     let Some(link) = links["links"].as_array().into_iter().flatten().find(|l| l["component"].as_u64() == Some(component)).cloned() else {
         return Err(app.tr_label("ui.relink_not_linked").to_string());
@@ -570,7 +578,10 @@ fn prepare(app: &mut SolveApp, component: u64, path: Option<Vec<u64>>, ask: bool
     let context = PartContext {
         assembly,
         assembly_name: app.session.doc.name.clone(),
+        assembly_uid: app.session.uid,
         part,
+        link_path,
+        part_tab_path: None,
         component,
         placement,
         configuration,
@@ -729,6 +740,7 @@ pub(crate) fn attach(app: &mut SolveApp) {
             context.restore = Some(prev);
         }
     }
+    context.part_tab_path = app.session.path.clone();
     app.edit_in_place.active = Some(context);
     app.fit_view();
 }
@@ -1236,6 +1248,82 @@ pub(crate) fn browser_strip(app: &SolveApp, ui: &mut egui::Ui) {
         crate::ui_kit::text(ui, &text, crate::ui_kit::Text::Hint("edit_in_place"));
     });
     ui.add_space(t.space_3);
+}
+
+/// Mark a placed part's edit state and acknowledge changes applied by the Assistant.
+pub(crate) fn paint_assembly_editing_flags(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj) {
+    let mut in_place = crate::documents::assembly_editing_markers(app).peekable();
+    let linked = crate::documents::assembly_editing_linked_markers(app);
+    let has_in_place = in_place.peek().is_some();
+    if !has_in_place && linked.is_empty() {
+        return;
+    }
+    let t = Tokens::get();
+    let lang = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+    let padding = egui::vec2(t.space_6, t.space_3);
+    let clip = proj.rect.intersect(painter.clip_rect());
+    let room = clip.shrink(t.space_4);
+    let painter = painter.with_clip_rect(clip);
+    let world = crate::open_meshing::shown_world(app);
+    let bodies: HashMap<_, _> = world.bodies.iter().map(|body| (body.name.as_str(), body)).collect();
+    let layout = |text: &str| painter.layout_no_wrap(text.to_owned(), egui::FontId::proportional(t.font_small), t.text);
+    let now = web_time::Instant::now();
+    let agent_color = t.icons.agent;
+    let mut agent_galley = None;
+    let mut paint_flag = |path: &[u64], base_galley: &Arc<egui::Galley>, jobs: &crate::deferred::DocJobs| {
+        let agent_editing = jobs.assistant_editing();
+        let galley: &Arc<egui::Galley> =
+            if agent_editing { agent_galley.get_or_insert_with(|| layout(tr!(lang, "ui.assembly_agent_editing_flag"))) } else { base_galley };
+        let icon_width = if agent_editing { t.space_12 + t.space_4 } else { 0.0 };
+        let size = galley.size() + 2.0 * padding + egui::vec2(icon_width, 0.0);
+        if room.width() < size.x || room.height() < size.y {
+            return;
+        }
+        let Ok(names) = app.session.occurrence_bodies_shared(path, true) else { return };
+        let bounds = names
+            .iter()
+            .filter_map(|name| bodies.get(name.as_str()))
+            .filter(|body| app.body_visible(&body.name) && app.display_opacity(&body.name) > 0.0)
+            .fold(Aabb3::EMPTY, |bounds, body| bounds.union(&body.mesh_bounds()));
+        if bounds.is_empty() {
+            return;
+        }
+        let Some(anchor) = proj.to_screen(bounds.center()).filter(|at| clip.contains(*at)) else { return };
+        let min = egui::Rect::from_min_max(room.min, room.max - size).clamp(anchor + egui::vec2(t.space_10, -t.space_8 - size.y));
+        let label = egui::Rect::from_min_size(min, size);
+        let color = if agent_editing { agent_color } else { t.accent };
+        let stroke = egui::Stroke::new(1.0, color);
+        painter.line_segment([anchor, label.clamp(anchor)], stroke);
+        painter.circle_filled(anchor, t.space_2, color);
+        painter.rect_filled(label, t.radius_sm, t.panel);
+        painter.rect_stroke(label, t.radius_sm, stroke, egui::StrokeKind::Inside);
+        if agent_editing {
+            let icon = egui::Align2::LEFT_CENTER.align_size_within_rect(egui::Vec2::splat(t.space_12), label.shrink2(padding));
+            crate::ui_kit::icons::paint_icon(&painter, icon, "assistant", 1.0);
+        } else if let Some(applied) = jobs.last_assistant_edit() {
+            const PULSE: web_time::Duration = web_time::Duration::from_millis(1400);
+            let age = now.saturating_duration_since(applied);
+            if age < PULSE {
+                let fade = 1.0 - age.as_secs_f32() / PULSE.as_secs_f32();
+                let halo = egui::Stroke::new(t.space_2, agent_color.gamma_multiply(fade * fade));
+                painter.rect_stroke(label.expand(t.space_2), t.radius_sm, halo, egui::StrokeKind::Outside);
+                painter.ctx().request_repaint_after(web_time::Duration::from_millis(16));
+            }
+        }
+        painter.galley(min + padding + egui::vec2(icon_width, 0.0), galley.clone(), t.text);
+    };
+    if has_in_place {
+        let galley = layout(tr!(lang, "ui.edit_in_place_assembly_flag"));
+        for (path, jobs) in in_place {
+            paint_flag(path, &galley, jobs);
+        }
+    }
+    if !linked.is_empty() {
+        let galley = layout(tr!(lang, "document.tab_unsaved_changes"));
+        for (path, jobs) in linked {
+            paint_flag(&path, &galley, jobs);
+        }
+    }
 }
 
 #[cfg(test)]
