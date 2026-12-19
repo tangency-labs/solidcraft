@@ -2042,8 +2042,12 @@ impl Local {
             ends.iter()
                 .filter(|(pn, pn1)| pn1[3] / pn[3] == rho)
                 .map(|(pn, pn1)| {
-                    let off = ((-rho).mul_add(pn[3], pn1[3]) / pn[3]).abs() * (1.0 + gamma(1));
-                    if off.is_finite() {
+                    // (the residual is exact only past underflow: below the floor, one
+                    // division's relative rounding instead)
+                    let off = ((-rho).mul_add(pn[3], pn1[3]) / pn[3]).abs() * (1.0 + gamma(2));
+                    let exact = pn[3].abs() >= EXACT_PRODUCT_FLOOR
+                        && pn1[3].abs() >= EXACT_PRODUCT_FLOOR;
+                    if exact && off.is_finite() {
                         off
                     } else {
                         gamma(1) * rho.abs()
@@ -2075,13 +2079,15 @@ impl Local {
             // remainder gives exactly ([`leg_rounding`]), out to `t` and no more: the bound is
             // that times `p e / h` and the rest as for an exact leg, or the terms' where they
             // are smaller. Taking the leg's rounding at its terms' size instead held a side of
-            // a short rational arc far from the origin (a 1e-4 round at 17000, ruled 2970:
+            // a short rational arc far from the origin (a 1e-4 round at 17000, ruled 3000:
             // `p e / h` about 4e7) to `gamma_6` of the part's size times that, a bound of
             // 4.9e-3 against the distance's 3e-3 allowance; its own rounding bounds it by
             // 2.4e-4 (#30027). The rounding of rho itself (`rho_off`) is carried out the same
-            // way; the terms' bound holds it already (`rho_off <= gamma_1 rho`).
+            // way, on both bounds (the terms' `gamma_6` counts the leg's, `t`'s and the
+            // point's roundings, not the division that made rho).
             let coordinate = |((pj, p1j), lj): ((&f64, &f64), &f64)| {
-                let terms = gamma(6) * (pj.abs() + c * pf * (rho.abs() * pj.abs() + p1j.abs()));
+                let terms = gamma(6) * (pj.abs() + c * pf * (rho.abs() * pj.abs() + p1j.abs()))
+                    + c * pf * rho_off * pj.abs() * (1.0 + gamma(3));
                 leg_rounding(rho, *pj, *p1j, *lj).map_or(terms, |r| {
                     let leg = r + rho_off * pj.abs();
                     terms.min(
