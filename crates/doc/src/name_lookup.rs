@@ -693,15 +693,125 @@ fn recover_old_copied_blend_edge(b: &ModelBody, name: &str, near: Vec3) -> Optio
     found
 }
 
-fn recover_numbered_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<EdgeHit> {
+/// Resolve a construction reference that uses the supporting circle or line, not its extent.
+/// A former half-rim may become a full circle; this must never be used by blends or paths.
+pub(crate) fn locate_supporting_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, String> {
+    let mut recovered = false;
+    let hit = locate_edge(b, name, near).or_else(|miss| {
+        let whole = numbered_edge_whole_faces(name).ok_or_else(|| miss.clone())?;
+        if !whole.iter().all(|face| faces_with_stem(b, face).len() == 1) {
+            return Err(miss);
+        }
+        let hit = locate_edge(b, &whole.join("|"), near)?;
+        if !hit.verified {
+            return Err(miss);
+        }
+        recovered = true;
+        Ok(hit)
+    })?;
+    // Some kernels store a periodic seam with one use, others with two uses of
+    // the same face. The deduplicated face list identifies both representations.
+    let topology = b.body.topology();
+    let faces = topology.edge_faces(hit.edge);
+    if let [face] = faces.as_slice() {
+        // Only the actual junction selects a rim. A point just below it still
+        // selects the straight seam, even within the display pick tolerance.
+        let reach = (b.body.size() * 1e-6).max(1e-6);
+        let mut rims = (0..topology.edge_count()).filter(|&edge| {
+            let adjacent = topology.edge_faces(edge);
+            adjacent.len() == 2
+                && adjacent.contains(face)
+                && solidcraft_kernel::edge_circle(&b.body, edge).is_some()
+                && solidcraft_kernel::edge_distance(&b.body, edge, near).ok().flatten().is_some_and(|d| d.is_finite() && d <= reach)
+        });
+        if let Some(edge) = rims.next()
+            && rims.next().is_none()
+        {
+            return Ok(EdgeHit { edge, point: near, verified: hit.verified, on_point: true });
+        }
+    }
+    if recovered
+        && (solidcraft_kernel::edge_circle(&b.body, hit.edge).is_none()
+            || !solidcraft_kernel::edge_distance(&b.body, hit.edge, near).ok().flatten().is_some_and(|d| d.is_finite() && d <= pick_reach(b)))
+    {
+        return Err(format!("edge `{name}` no longer exists at the pick"));
+    }
+    Ok(hit)
+}
+
+pub(crate) fn recover_numbered_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<EdgeHit> {
     if b.body.is_mesh() || !near.is_finite() {
         return None;
     }
     let whole = numbered_edge_whole_faces(name)?;
-    let hit = locate_edge(b, &whole.join("|"), near).ok().filter(|hit| hit.verified && hit.on_point)?;
-    // Each face it separates is whole: no other piece of it is left to be the one picked. The
-    // edge is verified by that name, so the faces it separates are the `whole` stems.
-    whole.iter().all(|face| faces_with_stem(b, face).len() == 1).then_some(hit)
+    if let Some(hit) = locate_edge(b, &whole.join("|"), near).ok().filter(|hit| hit.verified && hit.on_point)
+        // A single obsolete piece must never silently become a whole rim.
+        && whole.iter().all(|face| faces_with_stem(b, face).len() == 1)
+        && solidcraft_kernel::edge_distance(&b.body, hit.edge, near).ok().flatten().is_some_and(|d| d <= pick_reach(b))
+    {
+        return Some(hit);
+    }
+    // Each saved face must now be one whole face. Two whole faces can meet along
+    // several edges (a clipped cylinder has two vertical rims), so an edge ordinal
+    // is not evidence. Require exactly one edge through the saved point, to the body's own
+    // tolerance: where two curved faces meet, the edge's curve is only that close to both.
+    let [left, right] = whole.as_slice() else { return None };
+    let [left] = faces_with_stem(b, left)[..] else { return None };
+    let [right] = faces_with_stem(b, right)[..] else { return None };
+    let faces = naming::names(b);
+    if !faces.verified(left)
+        || !faces.verified(right)
+        || faces.faces.get(left).map(String::as_str) != whole.first().copied()
+        || faces.faces.get(right).map(String::as_str) != whole.get(1).copied()
+    {
+        return None;
+    }
+    let reach = b.body.tolerance().max(1e-8);
+    let topology = b.body.topology();
+    let mut candidates = (0..topology.edge_count()).filter(|&edge| {
+        let Some([a, z]) = topology.edge_face_pair(edge) else { return false };
+        ((a as usize == left && z as usize == right) || (a as usize == right && z as usize == left))
+            && solidcraft_kernel::edge_distance(&b.body, edge, near).ok().flatten().is_some_and(|distance| distance.is_finite() && distance <= reach)
+    });
+    let edge = candidates.next().filter(|_| candidates.next().is_none())?;
+    Some(EdgeHit { edge, point: near, verified: false, on_point: true })
+}
+
+/// Both halves of an old cylindrical rim, selected together, may recover the whole
+/// rim. A lone half cannot: its saved operation need not have covered the whole edge.
+/// The neighbour-qualified cap remains exact even when other caps share its stem.
+pub(crate) fn recover_complete_round_rim(b: &ModelBody, name: &str, near: Vec3, names: &[&str]) -> Option<EdgeHit> {
+    let whole = numbered_edge_whole_faces(name)?;
+    let saved = split_top_level_bars(name);
+    if saved.len() != 2 || whole.len() != 2 {
+        return None;
+    }
+    let changed: Vec<usize> = saved.iter().zip(&whole).enumerate().filter_map(|(i, (a, b))| (a != b).then_some(i)).collect();
+    let &[side] = changed.as_slice() else { return None };
+    let cap = *saved.get(1 - side)?;
+    let stem = *whole.get(side)?;
+    let piece = *saved.get(side)?;
+    if piece != format!("{stem}#1") && piece != format!("{stem}#2") {
+        return None;
+    }
+    // This historical construction split cylinders into exactly two halves. Do
+    // not infer the extent of a conical or otherwise split face from two numbers.
+    let &[face] = faces_with_stem(b, whole.get(side)?).as_slice() else { return None };
+    if !matches!(b.body.face_exact(face)?.surface, solidcraft_kernel::api::record::brep::Surface::Cylinder { .. }) {
+        return None;
+    }
+    for number in [1, 2] {
+        let piece = format!("{}#{number}", whole.get(side)?);
+        if !names.iter().any(|n| {
+            let parts = split_top_level_bars(n);
+            parts.len() == 2 && parts.contains(&piece.as_str()) && parts.contains(&cap)
+        }) {
+            return None;
+        }
+    }
+    let hit = locate_edge(b, &whole.join("|"), near).ok().filter(|h| h.verified && h.on_point)?;
+    solidcraft_kernel::edge_distance(&b.body, hit.edge, near).ok().flatten().filter(|d| *d <= pick_reach(b))?;
+    Some(hit)
 }
 
 /// Pre-format-14 round walls were split into numbered halves, including in the
@@ -1017,7 +1127,9 @@ fn recover_numbered_projected_vertex(b: &ModelBody, name: &str, near: Vec3) -> O
         return None;
     }
     let hit = locate_vertex(b, &whole.join("|"), near).ok().filter(|hit| hit.verified && hit.on_point)?;
-    whole.iter().all(|face| faces_with_stem(b, face).len() == 1).then_some(hit)
+    let whole_numbered = whole.iter().all(|face| faces_with_stem(b, face).len() == 1);
+    // `on_point` above checks the exact vertex position against the saved pick.
+    whole_numbered.then_some(hit)
 }
 
 fn parse_vertex_wanted(name: &str) -> (Vec<String>, bool) {
@@ -1756,7 +1868,7 @@ impl FaceHit {
     /// face did not move, or the pick was made on one of its edges); else the face's point nearest
     /// `p`, so a move of any size is followed. A nearest point on an edge of the face (the face
     /// moved off the pick sideways, or shrank) picks the face beside it as well: then the point of
-    /// the face nearest `p` clear of its edges ([`pick_point`](Self::pick_point)). `None` for a mesh
+    /// an exact interior point of the trimmed face. `None` for a mesh
     /// body or when the exact query refuses.
     pub fn exact_pick(&self, st: &ModelState, p: Vec3) -> Option<Vec3> {
         use solidcraft_kernel::{Members, point_closest};
@@ -1771,7 +1883,7 @@ impl FaceHit {
             .filter(|&e| topology.edge_uses(e).is_some_and(|mut uses| uses.any(|u| u.face as usize == self.face)))
             .collect();
         let clear = edges.is_empty() || point_closest(nearest.to, &b.body, Members::Edges(&edges)).ok()??.distance > tolerance;
-        Some(if clear { nearest.to } else { self.pick_point(st, p) })
+        if clear { Some(nearest.to) } else { b.body.point_inside_face(self.face).ok() }
     }
 }
 
