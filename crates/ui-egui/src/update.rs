@@ -1214,9 +1214,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // Other SolidCraft programs from this installation being closed, or still open (#33082).
     let closing = app.updater.closing.is_some();
     let blocked = (!app.updater.blocked.is_empty()).then(|| others::describe(&app.updater.blocked));
+    // Where windows are not asked to close (macOS, Linux), the user closes them: the card says
+    // so, and its button waits for them.
+    let user_closes = !others::ASKS_WINDOWS && app.updater.blocked.iter().any(|o| o.role == others::Role::Window);
     let handing_off = matches!(state, State::Started | State::ReadyDmg);
     let (ok, cancel, apply) = match state {
         _ if handing_off && closing => ("", tr!("ui.close"), None),
+        _ if handing_off && blocked.is_some() && user_closes => (tr!("update.update_when_closed"), tr!("ui.close"), None),
         _ if handing_off && blocked.is_some() => (tr!("update.close_others_and_update"), tr!("ui.close"), None),
         State::Downloading => ("", tr!("ui.cancel"), None),
         State::Restart => (tr!("update.restart"), tr!("update.restart_later"), None),
@@ -1295,7 +1299,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             if handing_off && closing {
                 ui_kit::text(ui, tr!("update.closing_others"), ui_kit::Text::Note("closing_others"));
             } else if let Some(what) = blocked.as_deref().filter(|_| handing_off) {
-                ui_kit::text(ui, &tr!("update.others_running", what = what), ui_kit::Text::Report("others_running", true));
+                let said =
+                    if user_closes { tr!("update.others_running_close_yourself", what = what) } else { tr!("update.others_running", what = what) };
+                ui_kit::text(ui, &said, ui_kit::Text::Report("others_running", true));
             }
             // With a one-click install the footer's main action installs; the download stays one click away.
             if state == State::Offer && one_click {

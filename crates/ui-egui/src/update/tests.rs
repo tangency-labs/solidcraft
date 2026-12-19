@@ -1948,6 +1948,10 @@ struct FakeSystem {
 
 impl FakeSystem {
     fn close(&self, others: &[others::Other], windows: bool) -> Vec<u32> {
+        self.close_asking(others, windows, true)
+    }
+
+    fn close_asking(&self, others: &[others::Other], windows: bool, ask_windows: bool) -> Vec<u32> {
         let ask = |pid: u32| {
             self.log.borrow_mut().push(format!("ask {pid}"));
             if self.unaskable.contains(&pid) {
@@ -1967,7 +1971,7 @@ impl FakeSystem {
         // Waiting takes no time: the fake clock jumps past every grace period.
         let sleep = |_: std::time::Duration| {};
         let how = others::Ending { ask: &ask, end: &end, running: &running, sleep: &sleep };
-        let left = others::close(others, windows, &how);
+        let left = others::close_asking(others, windows, ask_windows, &how);
         left.iter().map(|o| o.pid).collect()
     }
 }
@@ -1990,7 +1994,8 @@ fn mcp_servers_are_asked_to_close_then_ended_but_a_window_is_never_ended() {
     }
     assert!(!log.iter().any(|l| l.ends_with(" 40") || l.ends_with(" 41")), "windows are not touched before the user says so: {log:?}");
 
-    // Close them and update: the window is asked, never ended; it keeps its prompt open.
+    // Close them and update, where windows are asked (Windows: the close button's request): the
+    // window is asked, never ended; it keeps its prompt open.
     fake.log.borrow_mut().clear();
     let left = fake.close(&found, true);
     assert_eq!(left, vec![40, 41]);
@@ -1998,6 +2003,52 @@ fn mcp_servers_are_asked_to_close_then_ended_but_a_window_is_never_ended() {
     assert!(log.contains(&"ask 41".into()), "{log:?}");
     assert!(!log.contains(&"ask 40".into()), "the window is asked, not the copy that watches it: {log:?}");
     assert!(!log.iter().any(|l| l.starts_with("end 4")), "a window is never ended: {log:?}");
+}
+
+/// On macOS and Linux a window answers SIGTERM by quitting without asking about unsaved designs
+/// (system_quit.rs), so the update never signals one: with the windows included it ends the MCP
+/// servers as always, sends nothing to the window, and waits for the user to close it. A window
+/// closed within the wait lets the update go on; one still open is what is left.
+#[test]
+fn on_unix_a_window_is_never_signalled_and_the_update_waits_for_the_user_to_close_it() {
+    assert_eq!(others::ASKS_WINDOWS, !cfg!(unix));
+    let found = others::find(&windows_machine(), 11, Path::new(r"C:\Program Files\SolidCraft"));
+    let all: Vec<u32> = found.iter().map(|o| o.pid).collect();
+    let fake = FakeSystem { running: std::cell::RefCell::new(all.clone()), log: Default::default(), answers: vec![22, 24], unaskable: vec![32] };
+    let left = fake.close_asking(&found, true, false);
+    assert_eq!(left, vec![40, 41], "the window stays until the user closes it");
+    let log = fake.log.borrow().clone();
+    assert!(!log.iter().any(|l| l.ends_with(" 40") || l.ends_with(" 41")), "a window is never signalled: {log:?}");
+    assert!(log.contains(&"ask 22".into()) && log.contains(&"end 32".into()), "the MCP servers are still closed: {log:?}");
+
+    // The user closes the window while the update waits: nothing is left, and still nothing was
+    // sent to it.
+    let user = FakeSystem { running: std::cell::RefCell::new(all), log: Default::default(), answers: vec![22, 24], unaskable: vec![32] };
+    let waited = std::cell::Cell::new(0u32);
+    let ask = |pid: u32| {
+        user.log.borrow_mut().push(format!("ask {pid}"));
+        if user.answers.contains(&pid) {
+            user.running.borrow_mut().retain(|p| *p != pid);
+        }
+        !user.unaskable.contains(&pid)
+    };
+    let end = |pid: u32| {
+        user.log.borrow_mut().push(format!("end {pid}"));
+        user.running.borrow_mut().retain(|p| *p != pid);
+        true
+    };
+    let running = |pid: u32| user.running.borrow().contains(&pid);
+    // Ten seconds into the wait, the user closes the window (and the copy that watches it).
+    let sleep = |step: std::time::Duration| {
+        waited.set(waited.get() + u32::try_from(step.as_millis()).unwrap_or(u32::MAX));
+        if waited.get() >= 10_000 {
+            user.running.borrow_mut().retain(|p| *p != 40 && *p != 41);
+        }
+    };
+    let how = others::Ending { ask: &ask, end: &end, running: &running, sleep: &sleep };
+    assert!(others::close_asking(&found, true, false, &how).is_empty());
+    let log = user.log.borrow().clone();
+    assert!(!log.iter().any(|l| l.ends_with(" 40") || l.ends_with(" 41")), "{log:?}");
 }
 
 /// Real programs that look like SolidCraft's: copies of `sleep` named `solidcraft-cli` (a CLI,
@@ -2056,9 +2107,21 @@ fn a_blocked_update_names_what_runs_and_close_them_and_update_goes_on() {
         .collect();
     h.frames(3);
     assert!(h.app.updater.launch.is_none() && !h.app.quit_requested, "a blocked update does not quit");
-    let message = "Still running from this installation: 1 SolidCraft window. The update can't replace SolidCraft while they run. Close them and update asks them to close; a SolidCraft window asks about unsaved designs first.";
-    assert!(h.widget(message).is_some());
-    let button = h.widget("Close them and update").unwrap();
+    // Where windows are asked (Windows), the button asks them; on macOS and Linux the user
+    // closes them, and the button waits for that.
+    let (message, label) = if others::ASKS_WINDOWS {
+        (
+            "Still running from this installation: 1 SolidCraft window. The update can't replace SolidCraft while they run. Close them and update asks them to close; a SolidCraft window asks about unsaved designs first.",
+            "Close them and update",
+        )
+    } else {
+        (
+            "Still running from this installation: 1 SolidCraft window. The update can't replace SolidCraft while they run. Close those SolidCraft windows yourself, so each can ask about its unsaved designs; Update when they're closed ends the MCP servers and waits up to a minute for the windows.",
+            "Update when they're closed",
+        )
+    };
+    assert!(h.widget(message).is_some(), "{message}");
+    let button = h.widget(label).unwrap();
     h.call("ui.click", json!({"x":button[0],"y":button[1]}));
     // The test program is no installer-replaced installation (see others::installation), so the
     // hand-off goes on without waiting; a frame or two at most.

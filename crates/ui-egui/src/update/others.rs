@@ -13,9 +13,12 @@
 //! ones that did not. That is safe: an MCP server shows nothing and keeps no one's designs open
 //! in a window, and AI apps start it again when they next need it (on the new version).
 //!
-//! Another SolidCraft *window* is never ended. The update asks it to close only when the user
-//! says so (Close them and update), and it then asks about its unsaved designs as its close
-//! button would; if it stays open, the update waits and says so.
+//! Another SolidCraft *window* is never ended. On Windows the update asks it to close only when
+//! the user says so (Close them and update), and it then asks about its unsaved designs as its
+//! close button would. On macOS and Linux it is never signalled at all: a window answers SIGTERM
+//! as the system's quit at log-out (apps/solidcraft/src/system_quit.rs), closing without asking
+//! about unsaved designs, so the Update window names the windows and asks the user to close them,
+//! and the update waits for that ([`ASKS_WINDOWS`]). If one stays open, the update says so.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -137,12 +140,25 @@ pub const BACKGROUND_GRACE: Duration = Duration::from_secs(3);
 /// unsaved designs first.
 pub const WINDOW_GRACE: Duration = Duration::from_secs(60);
 
-/// Close `others`: the MCP servers always (asked, then ended after [`BACKGROUND_GRACE`]), the
-/// windows only when `windows` (asked, never ended). Returns the ones still running.
+/// Whether the update asks another SolidCraft window to close. On Windows the request is the
+/// close button's (`taskkill` without `/F`), which asks about unsaved designs. On Unix the only
+/// request is SIGTERM, which a window takes as the system quitting and closes without asking:
+/// there the user closes the windows, and the update only waits for them.
+pub const ASKS_WINDOWS: bool = !cfg!(unix);
+
+/// Close `others`: the MCP servers always (asked, then ended after [`BACKGROUND_GRACE`]); with
+/// `windows`, the other windows too: asked where [`ASKS_WINDOWS`], never ended, and waited for up
+/// to [`WINDOW_GRACE`]. Returns the ones still running.
 pub fn close(others: &[Other], windows: bool, how: &Ending) -> Vec<Other> {
+    close_asking(others, windows, ASKS_WINDOWS, how)
+}
+
+/// [`close`], asking the windows only when `ask_windows` (the tests take both ways).
+pub fn close_asking(others: &[Other], windows: bool, ask_windows: bool, how: &Ending) -> Vec<Other> {
     // A window is asked through the app itself, not the copy that watches it for crashes, which
     // ends after it.
-    let asked: Vec<&Other> = others.iter().filter(|o| o.role == Role::Background || (windows && o.counted)).collect();
+    let asked: Vec<&Other> =
+        others.iter().filter(|o| o.role == Role::Background || (windows && ask_windows && o.role == Role::Window && o.counted)).collect();
     for o in &asked {
         // A launcher has nothing to ask: it ends with the app it started (and is ended with the
         // stragglers if it does not). An MCP server that can't be asked (on Windows, a CLI older
@@ -174,7 +190,8 @@ pub fn close(others: &[Other], windows: bool, how: &Ending) -> Vec<Other> {
         wait(&background, Duration::from_secs(2));
     }
     if windows {
-        let open: Vec<u32> = asked.iter().filter(|o| o.role == Role::Window).map(|o| o.pid).collect();
+        // Asked or not, the windows get the same time to close: the user may be closing them.
+        let open: Vec<u32> = others.iter().filter(|o| o.role == Role::Window && o.counted).map(|o| o.pid).collect();
         wait(&open, WINDOW_GRACE);
     }
     others.iter().filter(|o| (how.running)(o.pid)).cloned().collect()

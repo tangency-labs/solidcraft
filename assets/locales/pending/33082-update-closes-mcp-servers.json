@@ -7,7 +7,9 @@
     "update.running_servers_one": "1 MCP server",
     "update.running_started_by": "{what} (started by {clients})",
     "update.running_windows": "{count} SolidCraft windows",
-    "update.running_windows_one": "1 SolidCraft window"
+    "update.running_windows_one": "1 SolidCraft window",
+    "update.update_when_closed": "Update when they're closed",
+    "update.others_running_close_yourself": "Still running from this installation: {what}. The update can't replace SolidCraft while they run. Close those SolidCraft windows yourself, so each can ask about its unsaved designs; Update when they're closed ends the MCP servers and waits up to a minute for the windows."
   },
   "ar": {
     "update.close_others_and_update": "أغلقها وحدّث",
@@ -17,7 +19,9 @@
     "update.running_servers_one": "خادم MCP واحد",
     "update.running_started_by": "{what} (شغّلها {clients})",
     "update.running_windows": "نوافذ SolidCraft: {count}",
-    "update.running_windows_one": "نافذة SolidCraft واحدة"
+    "update.running_windows_one": "نافذة SolidCraft واحدة",
+    "update.update_when_closed": "حدّث بعد إغلاقها",
+    "update.others_running_close_yourself": "لا يزال قيد التشغيل من هذا التثبيت: {what}. لا يستطيع التحديث استبدال SolidCraft أثناء تشغيلها. أغلق نوافذ SolidCraft هذه بنفسك لتسأل كل منها عن تصاميمها غير المحفوظة؛ «حدّث بعد إغلاقها» ينهي خوادم MCP وينتظر النوافذ حتى دقيقة."
   },
   "de": {
     "update.close_others_and_update": "Schließen und aktualisieren",
@@ -27,7 +31,9 @@
     "update.running_servers_one": "1 MCP-Server",
     "update.running_started_by": "{what} (gestartet von {clients})",
     "update.running_windows": "{count} SolidCraft-Fenster",
-    "update.running_windows_one": "1 SolidCraft-Fenster"
+    "update.running_windows_one": "1 SolidCraft-Fenster",
+    "update.update_when_closed": "Aktualisieren, wenn sie geschlossen sind",
+    "update.others_running_close_yourself": "Aus dieser Installation läuft noch: {what}. Solange sie laufen, kann das Update SolidCraft nicht ersetzen. Schließen Sie diese SolidCraft-Fenster selbst, damit jedes nach ungespeicherten Konstruktionen fragen kann; „Aktualisieren, wenn sie geschlossen sind“ beendet die MCP-Server und wartet bis zu einer Minute auf die Fenster."
   },
   "he": {
     "update.close_others_and_update": "לסגור ולעדכן",
@@ -37,7 +43,9 @@
     "update.running_servers_one": "שרת MCP אחד",
     "update.running_started_by": "{what} (הופעלו על ידי {clients})",
     "update.running_windows": "{count} חלונות SolidCraft",
-    "update.running_windows_one": "חלון SolidCraft אחד"
+    "update.running_windows_one": "חלון SolidCraft אחד",
+    "update.update_when_closed": "לעדכן כשייסגרו",
+    "update.others_running_close_yourself": "עדיין פועלים מהתקנה זו: {what}. העדכון לא יכול להחליף את SolidCraft בזמן שהם פועלים. סגרו בעצמכם את חלונות SolidCraft האלה, כדי שכל אחד ישאל על תכנונים שלא נשמרו; \"לעדכן כשייסגרו\" מסיים את שרתי ה-MCP וממתין לחלונות עד דקה."
   },
   "ja": {
     "update.close_others_and_update": "閉じて更新",
@@ -47,7 +55,9 @@
     "update.running_servers_one": "MCP サーバー 1 個",
     "update.running_started_by": "{what}（{clients} が起動）",
     "update.running_windows": "SolidCraft ウィンドウ {count} 個",
-    "update.running_windows_one": "SolidCraft ウィンドウ 1 個"
+    "update.running_windows_one": "SolidCraft ウィンドウ 1 個",
+    "update.update_when_closed": "閉じたら更新",
+    "update.others_running_close_yourself": "このインストールからまだ実行中です: {what}。実行中は更新で SolidCraft を置き換えられません。未保存の設計について各ウィンドウが確認できるよう、これらの SolidCraft ウィンドウはご自身で閉じてください。「閉じたら更新」は MCP サーバーを終了し、ウィンドウが閉じるのを最大 1 分待ちます。"
   },
   "ko": {
     "update.close_others_and_update": "닫고 업데이트",
@@ -57,7 +67,9 @@
     "update.running_servers_one": "MCP 서버 1개",
     "update.running_started_by": "{what} ({clients}에서 시작)",
     "update.running_windows": "SolidCraft 창 {count}개",
-    "update.running_windows_one": "SolidCraft 창 1개"
+    "update.running_windows_one": "SolidCraft 창 1개",
+    "update.update_when_closed": "닫히면 업데이트",
+    "update.others_running_close_yourself": "이 설치에서 아직 실행 중: {what}. 실행 중에는 업데이트가 SolidCraft를 교체할 수 없습니다. 각 창이 저장하지 않은 디자인을 물어볼 수 있도록 SolidCraft 창은 직접 닫으세요. \"닫히면 업데이트\"는 MCP 서버를 종료하고 창이 닫히기를 최대 1분 기다립니다."
   },
   "vi": {
     "update.close_others_and_update": "Đóng chúng và cập nhật",
@@ -67,7 +79,9 @@
     "update.running_servers_one": "1 máy chủ MCP",
     "update.running_started_by": "{what} (do {clients} khởi động)",
     "update.running_windows": "{count} cửa sổ SolidCraft",
-    "update.running_windows_one": "1 cửa sổ SolidCraft"
+    "update.running_windows_one": "1 cửa sổ SolidCraft",
+    "update.update_when_closed": "Cập nhật khi đã đóng",
+    "update.others_running_close_yourself": "Vẫn đang chạy từ bản cài đặt này: {what}. Bản cập nhật không thể thay SolidCraft khi chúng đang chạy. Hãy tự đóng các cửa sổ SolidCraft đó để mỗi cửa sổ có thể hỏi về các thiết kế chưa lưu; \"Cập nhật khi đã đóng\" sẽ dừng các máy chủ MCP và chờ các cửa sổ tối đa một phút."
   },
   "zh": {
     "update.close_others_and_update": "关闭它们并更新",
@@ -77,6 +91,8 @@
     "update.running_servers_one": "1 个 MCP 服务器",
     "update.running_started_by": "{what}（由 {clients} 启动）",
     "update.running_windows": "{count} 个 SolidCraft 窗口",
-    "update.running_windows_one": "1 个 SolidCraft 窗口"
+    "update.running_windows_one": "1 个 SolidCraft 窗口",
+    "update.update_when_closed": "关闭后更新",
+    "update.others_running_close_yourself": "此安装中仍在运行：{what}。它们运行时，更新无法替换 SolidCraft。请自行关闭这些 SolidCraft 窗口，以便每个窗口询问未保存的设计；“关闭后更新”会结束 MCP 服务器，并最多等待一分钟让窗口关闭。"
   }
 }
