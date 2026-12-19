@@ -865,9 +865,10 @@ impl FeatureResult {
     /// Whether a saved model keeps this failing feature's outcome (its error, code, warning and
     /// the state it left, and a sketch's lost projections), so opening the design takes the
     /// failure as it was instead of running the feature again. A kernel panic is no outcome to
-    /// keep (the kernel was replaced after it), and a repair's report is not recorded.
+    /// keep (the kernel was replaced after it), and neither a repair's report nor a refusal's list
+    /// of faces is recorded: opening runs those features again, so the list is back.
     pub fn failure_saved(&self) -> bool {
-        self.error.is_some() && !self.internal && self.repair.is_none()
+        self.error.is_some() && !self.internal && self.repair.is_none() && self.refused_faces.is_none()
     }
 }
 
@@ -875,9 +876,9 @@ impl Model {
     /// The model as a design file keeps it: `None` unless it is `doc`'s evaluation with at least
     /// one valid non-skipped feature (when any feature has an error) and `doc` keeps no names
     /// saved before format 14. A failing feature keeps its error and the state it left, so
-    /// opening with this build shows the same failure without running it again; a kernel panic
-    /// and a repair ([`FeatureResult::failure_saved`]) are left out, and opening evaluates only
-    /// them again (#18815). Works out the face names
+    /// opening with this build shows the same failure without running it again; a kernel panic,
+    /// a repair and a refusal that lists its faces ([`FeatureResult::failure_saved`]) are left
+    /// out, and opening evaluates only them again (#18815). Works out the face names
     /// not asked for yet (a saved model keeps them as worked out).
     ///
     /// An import whose SMLib check of its parts is still running is saved with what the check
@@ -987,9 +988,9 @@ impl Model {
                     // warning and the state it left (the one before it), so opening the design
                     // with this build shows the same failure without running the feature again
                     // (fast, then certified). Its fingerprint is its inputs: a design changed
-                    // since, or another build, evaluates it as before. A kernel panic and a
-                    // repair's report are not kept: those still leave the state out, and opening
-                    // evaluates them again (#18815).
+                    // since, or another build, evaluates it as before. A kernel panic, a repair's
+                    // report and a refusal's list of faces are not kept: those still leave the
+                    // state out, and opening evaluates them again (#18815).
                     if r.failure_saved() {
                         let state = w.state(&r.state).ok_or_else(|| kernel::KernelError::Invalid("not kept".into()))?;
                         f["state"] = json!(state);

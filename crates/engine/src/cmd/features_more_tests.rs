@@ -9201,6 +9201,72 @@ fn a_fast_preview_draft_refusal_keeps_its_faces_and_is_retried_certified() {
     });
 }
 
+/// A refused face is listed by the feature that made it under that feature's name now: the post's
+/// draft, refused once its angle parameter goes to 20°, lists the -X wall under Box1, and after
+/// Box1 is renamed Base, under Base (a rename that changes no error's words still evaluates again
+/// where a list names the renamed feature).
+#[test]
+fn a_refused_face_is_listed_under_the_new_name_of_the_feature_that_made_it() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": "5 deg"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
+    let faces = json!([[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]]);
+    run(&mut s, "solid.draft", json!({"faces": faces, "angle": "A", "neutral": "XY", "body": "Post", "name": "Taper"}));
+    let _ = s.execute("parameters.change", &json!({"name": "A", "expression": "20 deg"}));
+    let made_by = |s: &Session| {
+        let id = s.doc.features.iter().find(|f| f.name == "Taper").map(|f| f.id).expect("the draft");
+        let listed = s.model.result(id).and_then(|r| r.refused_faces.clone()).unwrap_or_else(|| panic!("the 20° draft lists no face"));
+        listed.groups.iter().flat_map(|g| &g.faces).map(|f| f.feature.clone()).collect::<Vec<_>>()
+    };
+    let before = made_by(&s);
+    assert!(!before.is_empty() && before.iter().all(|f| f.as_deref() == Some("Box1")), "{before:?}");
+    run(&mut s, "timeline.rename", json!({"feature": "Box1", "name": "Base"}));
+    let after = made_by(&s);
+    assert!(!after.is_empty() && after.iter().all(|f| f.as_deref() == Some("Base")), "{after:?}");
+}
+
+/// A saved design keeps a refused face's list: the model cache leaves a failure that lists faces
+/// out, so opening runs that feature again (as it does a repair's), and the post's 20° draft
+/// lists the -X wall again, with the same error, where a saved failure would have come back bare.
+#[test]
+fn a_reopened_design_lists_the_faces_its_refused_draft_refused() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": "5 deg"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
+    let faces = json!([[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]]);
+    run(&mut s, "solid.draft", json!({"faces": faces, "angle": "A", "neutral": "XY", "body": "Post", "name": "Taper"}));
+    let _ = s.execute("parameters.change", &json!({"name": "A", "expression": "20 deg"}));
+    let id = s.doc.features.iter().find(|f| f.name == "Taper").map(|f| f.id).expect("the draft");
+    let before = s.model.result(id).cloned().expect("the draft's result");
+    let listed = before.refused_faces.clone().unwrap_or_else(|| panic!("the 20° draft lists no face: {:?}", before.error));
+    assert!(!before.failure_saved(), "a failure that lists faces is not kept as a failure");
+    let saved = s.model.saved(&s.doc).expect("the design keeps a model cache");
+    let opened = solidcraft_doc::Model::adopt(&s.doc, &saved).expect("the model cache is adopted");
+    let after = opened.result(id).expect("the draft's result on opening");
+    assert_eq!(after.error, before.error, "the same error");
+    assert_eq!(after.refused_faces.as_deref(), Some(listed.as_ref()), "the same faces, listed again");
+}
+
+/// A refused face's list names the body its faces are on under that body's name now: the post's
+/// draft, refused at 20°, lists its face on Post, and after Post is renamed Column, on Column (the
+/// draft's error doesn't quote the body, so the rename evaluates again for the list).
+#[test]
+fn a_refused_face_is_listed_on_the_new_name_of_its_body() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": "5 deg"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
+    let faces = json!([[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]]);
+    run(&mut s, "solid.draft", json!({"faces": faces, "angle": "A", "neutral": "XY", "body": "Post", "name": "Taper"}));
+    let _ = s.execute("parameters.change", &json!({"name": "A", "expression": "20 deg"}));
+    let on = |s: &Session| {
+        let id = s.doc.features.iter().find(|f| f.name == "Taper").map(|f| f.id).expect("the draft");
+        s.model.result(id).and_then(|r| r.refused_faces.as_ref().map(|l| l.body.clone())).unwrap_or_else(|| panic!("the 20° draft lists no face"))
+    };
+    assert_eq!(on(&s), "Post");
+    run(&mut s, "body.rename", json!({"body": "Post", "name": "Column"}));
+    assert_eq!(on(&s), "Column");
+}
+
 /// A wedge whose top face slopes across the axis of a Ø4.2 x 15 hole at the origin, the hole
 /// naming the wedge alone, and `Block`, another body, inside the wedge beside the entry point:
 /// from y = -1 out and up to 0.5 mm over the entry face's plane.
