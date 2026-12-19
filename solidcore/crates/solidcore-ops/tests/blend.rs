@@ -27661,13 +27661,14 @@ fn arch_into_a_curved_wall(radius: f64, off: f64) -> (Body, [f64; 3]) {
 
 /// A round of the arch and the sides of a lofted tunnel where it runs into a curved wall
 /// (`arch_into_a_curved_wall`). Each edge of the chain is rounded as its own
-/// face; where two meet, at a station on the line between the arch and a side, the one face's
-/// rail ends a gap just over the B-rep's tolerance short of the section they share, and the
-/// face's builder closed that gap with an edge both of whose ends found one vertex: an edge on
-/// one face only, and the blend was refused as not a solid at r 0.15 to 0.3. The gap's curve,
-/// shorter than the reach its ends are matched within, is now dropped as degenerate
-/// (`topology::brep::p7::make_face_with_curves`), so the result is a closed valid solid, and
-/// each face the round made bends at 1/r.
+/// face; where two meet, at a station on the line between the arch and a side, the arch's
+/// round crosses the crease between the two a few tolerances before the section they share,
+/// so its rail has a piece on the side face between the zone tolerance and twice it long. The
+/// face's builder matched both its ends to the one vertex and made it an edge from that vertex
+/// to itself, on one face only, and the blend was refused as not a solid at r 0.15 to 0.3. The
+/// piece now ends at a vertex of its own (`topology::brep::p7::make_face_with_curves`), the
+/// stitch of the fillet's faces squeezes it, and the merge covers its ends within the vertex's
+/// tolerance, so the result is a closed valid solid, and each face the round made bends at 1/r.
 #[test]
 fn a_round_of_an_arch_running_into_a_curved_wall_closes_where_its_faces_meet() {
     use solidcore_ops::face_surface::{Exact, FaceSurface};

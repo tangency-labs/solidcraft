@@ -1489,33 +1489,9 @@ pub fn make_face_with_curves_transfer(
     )
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-/// (not upstream) whether the loop has at least two curves at least twice `zone_tol` long:
-/// the `long_seen` before `from` and those in `from..to` not yet taken.
-fn loop_spans_reach(
-    k: &mut Kernel,
-    curves: &[Option<Curve>],
-    from: usize,
-    to: usize,
-    long_seen: usize,
-    zone_tol: f64,
-) -> Result<bool> {
-    let mut long = long_seen;
-    for curve in curves.get(from..to).unwrap_or_default().iter().flatten() {
-        if long >= 2 {
-            break;
-        }
-        let ivl = curve.natural_interval();
-        if curve.approximate_length(k, &ivl, 5, false)?.0 >= 2.0 * zone_tol {
-            long += 1;
-        }
-    }
-    Ok(long >= 2)
-}
-
-/// (not upstream) whether the loop has another curve collapsing at `v` as one ending there
-/// does: an edge of it made already starting and ending at `v`, or a curve still to come in
-/// `rest` with both ends within `reach` of it. Two such are a seam's two sides.
+/// (not upstream) whether the loop has another curve with both ends at `v`: an edge of it
+/// made already starting and ending at `v`, or a curve still to come in `rest` with both ends
+/// within `reach` of it. Two such are a seam's two sides.
 fn seam_partner_at(
     k: &mut Kernel,
     b: &Brep,
@@ -1542,6 +1518,7 @@ fn seam_partner_at(
     Ok(false)
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn make_face_with_curves_transfer_impl(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1741,15 +1718,11 @@ fn make_face_with_curves_transfer_impl(
     let mut curve_total = 0usize;
     for &n in &loops {
         let mut degenerate = 0usize;
-        // (not upstream) the curves of the loop seen so far at least twice the zone tolerance
-        // long, for the rule below that drops a short curve whose two ends find one vertex
-        let mut long_seen = 0usize;
-        // (not upstream) the first edge of this loop in `edges`
-        let loop_edges_from = edges.len();
         let mut vertices: Vec<VertexId> = Vec::new();
         // (not upstream) the end vertex of the last edge made, which the next curve starts
         // at when a vertex slot stands between them
         let mut last_end: Option<VertexId> = None;
+        let loop_edges_from = edges.len();
         let is_vertex_slot = |i: usize| vertex_slots.contains(&i);
         for jj in 0..n {
             let slot = curve_total + jj;
@@ -1769,9 +1742,6 @@ fn make_face_with_curves_transfer_impl(
             if is_degen || approx_len < zone_tol {
                 degenerate += 1;
                 continue;
-            }
-            if approx_len >= 2.0 * zone_tol {
-                long_seen += 1;
             }
 
             let (start_param, end_param, orient, mut l_orient) =
@@ -1872,43 +1842,21 @@ fn make_face_with_curves_transfer_impl(
                     return Err(SolidError::invalid_input(OP, "loop does not close"));
                 }
             }
-
-            if me.found {
+            // (not upstream) an open curve whose ends lie more than the zone tolerance apart
+            // is not an edge from a vertex to itself: an edge made so would have no face
+            // across it and leave the body open. The search above reaches twice the zone
+            // tolerance, so the end of a curve between the zone tolerance and twice it long
+            // (a fillet's rail crossing a crease a few tolerances before the section it ends
+            // at) finds the vertex the curve starts at. Its end is then matched by the
+            // vertex's own tolerance only, as `strict_vertex_tol` matches every end, and
+            // where no vertex is that near the curve ends at a new vertex of its own. Not
+            // for the curve that closes the loop, nor where another curve of the loop has
+            // both ends at that vertex too: a short seam the face lies on both sides of (a
+            // cylinder a few tolerances high) is one edge at one vertex.
+            if !strict_vertex_tol && me.found && found_start && jj + 1 < n && !closes_at_vertex {
                 let end_vertex = *at(&vertices, me.index)?;
-                last_end = Some(end_vertex);
-                // (not upstream) a curve of a loop of several whose two ends find one vertex
-                // and that is shorter than the reach they were found within (twice the zone
-                // tolerance; strict, once) lies at that vertex: it is degenerate there as one
-                // shorter than the zone tolerance is above, and an edge made of it would start
-                // and end at one vertex with no face across it, leaving the body open. A rail
-                // ending a gap's length short of the section it meets is closed by such a cap
-                // when the gap is just over the zone tolerance. The curves either side then end
-                // up to that gap off the vertex, which grows to twice it, as the tolerance
-                // update grows a vertex for a gap (`validate_and_update_tolerances`), so that
-                // the gap is within half its tolerance. Only in a loop with two curves of at
-                // least twice the zone tolerance: on a body of a few tolerances across every
-                // curve is that short and each is an edge of its own; and not for one with a
-                // partner at the same vertex in the loop, a short seam the face lies on both
-                // sides of (a cylinder a few tolerances high); nor for a closed one, a small
-                // circle (round a revolve's axis) that is an edge at one vertex of its own.
-                let reach = if strict_vertex_tol {
-                    zone_tol
-                } else {
-                    2.0 * zone_tol
-                };
-                if found_start
-                    && end_vertex == start_vertex
-                    && n > 1
-                    && approx_len < reach
+                if end_vertex == start_vertex
                     && start_pt.distance(end_pt) > zone_tol
-                    && loop_spans_reach(
-                        k,
-                        &curves_3d,
-                        slot + 1,
-                        curve_total + n,
-                        long_seen,
-                        zone_tol,
-                    )?
                     && !seam_partner_at(
                         k,
                         b,
@@ -1916,21 +1864,19 @@ fn make_face_with_curves_transfer_impl(
                         edges.get(loop_edges_from..).unwrap_or_default(),
                         slot + 1..curve_total + n,
                         end_vertex,
-                        reach,
+                        2.0 * zone_tol,
                     )?
                 {
-                    let at = crate::topology::vertex::point(b, end_vertex)?;
-                    let gap = at.distance(start_pt).max(at.distance(end_pt));
-                    crate::topology::vertex::set_tolerance(
-                        b,
-                        end_vertex,
-                        zone_tol3d(k, 2.0 * gap),
-                        true,
-                        true,
-                    )?;
-                    degenerate += 1;
-                    continue;
+                    let strict = find_first_vertex_within_tol_to_pnt(b, &vertices, end_pt, 0.0)?;
+                    if !(strict.found && *at(&vertices, strict.index)? == start_vertex) {
+                        me = strict;
+                    }
                 }
+            }
+
+            if me.found {
+                let end_vertex = *at(&vertices, me.index)?;
+                last_end = Some(end_vertex);
                 if found_start {
                     let query = CoincidentEdgeQuery {
                         start_vertex,

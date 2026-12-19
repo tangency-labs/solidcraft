@@ -2424,21 +2424,20 @@ impl FilletBrep {
             return Ok(());
         }
 
-        // (not upstream) a curve no edge matches, shorter than the reach the face's vertices
-        // are found within (twice the B-rep's tolerance), its ends more than the tolerance
-        // apart and both within that reach of one vertex has no edge: the face was made
-        // without it (`topology::brep::p7::make_face_with_curves`), as it is for a
-        // degenerate one above
-        let reach = 2.0 * fillet_brep.tolerance();
-        if curve_3d.approximate_length(k, &ivl, 5, false)?.0 < reach {
-            let start = curve_3d.evaluate_point(k, ivl.min())?;
-            let end = curve_3d.evaluate_point(k, ivl.max())?;
-            if start.distance(end) > fillet_brep.tolerance() {
-                for &v in fillet_brep.vertex_list() {
-                    let at = solidcore_kernel::topology::vertex::point(fillet_brep, v)?;
-                    if at.distance(start) < reach && at.distance(end) < reach {
-                        return Ok(());
-                    }
+        // (not upstream) a fillet edge shorter than the stitch's reach, a rail's piece between
+        // a crease and the section it ends at, is squeezed out of the fillet B-rep when its
+        // faces are stitched (`squeeze_small_edges`): its two ends become one vertex and no
+        // edge is left to match. It maps to none, as a degenerate one does above, where the
+        // whole of it lies within that vertex's tolerance: the points whose hull holds the
+        // curve, each with its error bound, not samples of it.
+        if let Some(hull) = curve_3d.piece_hull_points(&ivl) {
+            for &v in fillet_brep.vertex_list() {
+                let vertex = fillet_brep.vertex(v)?;
+                if hull
+                    .iter()
+                    .all(|&(p, err)| p.distance(vertex.point) + err <= vertex.tolerance)
+                {
+                    return Ok(());
                 }
             }
         }
