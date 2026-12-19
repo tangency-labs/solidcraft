@@ -318,8 +318,12 @@ fn form_mode_edits_a_face_of_a_moved_and_turned_occurrence() {
     let occurrence = run(&mut s, "component.create", json!({"name": "Part"}))["occurrence"].as_u64().unwrap();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
     run(&mut s, "component.activate", json!({"component": "root"}));
-    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "space": "world", "translate": [50, 0, 0]}));
-    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "space": "world", "axis": [0, 0, 1], "angle": "30 deg", "origin": [50, 0, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "space": "world", "translate": [50, 0, 0], "move_grounded": true}));
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": occurrence, "space": "world", "axis": [0, 0, 1], "angle": "30 deg", "origin": [50, 0, 0], "move_grounded": true}),
+    );
     let frames = s.body_frames();
     let (shown, _, frame) = frames.iter().find(|(_, own, _)| own == "Box").expect("the placed box").clone();
     let top = solidcraft_doc::apply_point(&frame, solidcraft_kernel::api::record::Vec3::new(5.0, 5.0, 10.0));
