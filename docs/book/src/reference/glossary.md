@@ -1209,6 +1209,18 @@ buttons.
   buttons, not Menus › Large icons (`ribbon_icon_grid`), which lays out a panel's drop-down,
   and not the interface scale.
 
+### Smooth, Even out
+
+Two Form edits that step points toward the average of their neighbours along the cage edges:
+Smooth takes the whole step, Even out only the part of it that lies along the cage.
+
+- **In SolidCraft:** `form.prototype.smooth` with `mode` (`smooth`, `even_out`), `strength`,
+  `iterations`, `weights` and `points`.
+- **Don't use:** relax; fair (Fair Surface smooths a CAD surface).
+- **Elsewhere:** relax, Laplacian smoothing; tangential smoothing, slide (Even out).
+- **For translators:** Smooth is the action here, not the soft selection falloff of the same
+  name; Even out spreads the points evenly and is not "flatten".
+
 ### standard part
 
 A ready-made component, such as a screw, nut, washer, pin or bearing, that SolidCraft builds from

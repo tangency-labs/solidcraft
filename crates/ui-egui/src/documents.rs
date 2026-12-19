@@ -162,6 +162,8 @@ fn free_forms_off_window(forms: Vec<solidcraft_kernel::LetGoForm>) {
 /// kept either way: they set what this design passes to another one, which is often open in the
 /// tab being shown, and act on no other design (`link_parameters_dialog`).
 fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
+    // Points of a 3D curve half drawn stay in the design they were clicked in.
+    crate::sketch3d::clear_chain();
     let bom = app.bom.take();
     let link_parameters = app.link_parameters.take();
     let link_parameters_reading = app.link_parameters_reading.take();

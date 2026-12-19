@@ -1,0 +1,1 @@
+split: Surface Trim and Mutual Trim that extend a trimmed curved face up to a tool now grow it with the same knot-by-knot edge offset as Surface Extend (one_face -> curved_trim_grown), so the extended face, and the cut made with it, may sit elsewhere within the tolerance (#32916)

@@ -3458,6 +3458,7 @@ pub(crate) fn refresh_sketch_links_with(
         // edge has the name any more no other edge is taken for it: the sketch fails.
         let mut named_edge = None;
         let mut recovered_rim = None;
+        let mut keep_numbered_pick = false;
         if let (Some(name), LinkSource::Edge { body, at }) = (&l.edge_name, &source) {
             let found = locate_named_edge(st, l.kind, body, name, *at);
             if l.kind == LinkKind::Project && relative.is_none() && !found.as_ref().is_some_and(|(_, hit)| hit.verified && hit.on_point) {
@@ -3480,6 +3481,14 @@ pub(crate) fn refresh_sketch_links_with(
                     lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
                     continue;
                 };
+                // Recovery depends on the exact saved point, not the display chord's
+                // nearest point. Keep the old name and its evidence through edits.
+                keep_numbered_pick = l.kind == LinkKind::Project
+                    && relative.is_none()
+                    && st
+                        .body(&body)
+                        .and_then(|b| crate::name_lookup::recover_numbered_projected_edge(b, name, *at))
+                        .is_some_and(|saved| saved.edge == hit.edge);
                 warn.extend(hit.note(name).map(|note| format!("projected {note}")));
                 named_edge = Some((body, hit.edge, *at, hit.verified && hit.on_point));
             }
@@ -3620,7 +3629,7 @@ pub(crate) fn refresh_sketch_links_with(
                 });
                 let read_into = |sk: &mut Sketch, r: &Resolved, warn: &mut Vec<String>, renew: bool| {
                     // Retain the arc's saved pick. The resolved point is on the display polyline.
-                    if saved_arc.is_none() {
+                    if saved_arc.is_none() && !keep_numbered_pick {
                         sk.set_link_source(&l.id, r.source.clone());
                     }
                     if let Err(e) = sk.set_link_wires(&l.id, &r.wires).and_then(|()| sk.set_link_wire_curves(&l.id, &r.exact)) {
@@ -7054,6 +7063,7 @@ mod projection_cache_tests {
                 extent: serde_json::from_value(serde_json::json!({"distance": "20"})).unwrap(),
                 operation: crate::Operation::NewBody,
                 targets: vec![],
+                target_features: vec![],
             },
             Some("Arch"),
         )
