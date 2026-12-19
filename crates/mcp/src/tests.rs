@@ -3625,6 +3625,37 @@ fn screenshot_renders_a_saved_named_view() {
     assert_eq!(shot(&mut s, "iso"), iso);
 }
 
+/// The `camera` of `screenshot` names `view.apply`'s camera keys, both forms of it: agents give a
+/// camera by the point it looks from, and that renders the same picture as its angles.
+#[test]
+fn screenshot_takes_a_camera_by_its_eye_as_view_apply_does() {
+    let mut s = server();
+    let listed = call(&mut s, 1, "tools/list", json!({}));
+    let screenshot = listed["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "screenshot").unwrap().clone();
+    let camera = &screenshot["inputSchema"]["properties"]["camera"];
+    let published = solidcraft_engine::schema::browser::apply_camera_schema();
+    for key in camera["properties"].as_object().unwrap().keys() {
+        assert!(published["properties"].get(key).is_some(), "`{key}` is a key of view.apply's camera");
+    }
+    for key in ["eye", "up", "yaw", "pitch"] {
+        assert!(camera["properties"].get(key).is_some(), "`{key}` is listed: {camera}");
+    }
+    assert!(camera["description"].as_str().unwrap().contains("radians, not degrees"), "{camera}");
+    if !renders() {
+        return;
+    }
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 40, "width": 20, "height": 10}}));
+    let shot = |s: &mut Server, camera: Value| {
+        tool(s, "screenshot", json!({"camera": camera, "width": 96, "height": 64}))["data"].as_str().unwrap_or_default().to_string()
+    };
+    let by_angles = shot(&mut s, json!({"target": [20, 10, 5], "yaw": 0, "pitch": 0, "distance": 150}));
+    let by_eye = shot(&mut s, json!({"eye": [20, -140, 5], "target": [20, 10, 5], "up": [0, 0, 1]}));
+    assert!(by_eye.starts_with("iVBORw0KGgo"), "not a PNG");
+    assert_eq!(by_eye, by_angles);
+    let with_metadata = shot(&mut s, json!({"target":[20,10,5],"yaw":0,"pitch":0,"distance":150,"eye":"metadata","position":[0,0,100]}));
+    assert_eq!(with_metadata, by_angles);
+}
+
 /// The ground grid lies on Z 0 and cuts through a part that straddles it: `grid: false` and
 /// `axes: false` leave it and the origin's axes out of the render. An axis hidden with
 /// `browser.visibility` stays out whatever `axes` says.

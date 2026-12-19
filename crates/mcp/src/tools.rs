@@ -432,7 +432,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "view": string(
                         "Standard view (iso, home, front, back, top, bottom, left, right, fit) or the name of a saved named view (default: keep the current one; headless starts at iso)"
                     ),
-                    "camera": {"type": "object", "description": "Look from this camera instead: {target: [x,y,z], yaw, pitch, distance, fov?} (radians, mm; as view.save and view.apply)"},
+                    "camera": screenshot_camera_schema(),
                     "path": string("Also keep the PNG at this path"),
                     "width": {"type": "integer", "description": "Render width in pixels (model renders; default 960)"},
                     "height": {"type": "integer", "description": "Render height in pixels (model renders; default 600)"},
@@ -1825,6 +1825,24 @@ fn command_distance(a: &str, b: &str) -> usize {
         }
     }
     row.last().copied().unwrap_or(a.len())
+}
+
+/// The `camera` of `screenshot`: the keys of `view.apply`'s camera (the engine's
+/// `apply_camera_schema`, which `find_commands` gives in full), described in one sentence, as
+/// the tool listing has room for. `view.apply` checks the camera.
+fn screenshot_camera_schema() -> Value {
+    let point = json!({"type": "array", "items": {"type": "number"}});
+    let number = json!({"type": "number"});
+    json!({
+        "type": "object",
+        "description": "Look from this camera instead of `view`: {eye, target, up?} in world mm, \
+            or {target, yaw, pitch, distance} in radians, not degrees (yaw 0 looks along +Y, π/2 along +X; pitch π/2 is Top); \
+            fov? radians, 0 orthographic",
+        "properties": {"eye": {"description": "The point the camera looks from in world mm."}, "target": point, "up": point,
+            "yaw": number, "pitch": number, "distance": number, "fov": number, "roll": number},
+        "if": {"required": ["target", "yaw", "pitch", "distance"]},
+        "else": {"properties": {"eye": point}},
+    })
 }
 
 /// The properties of the `open` tool: `own`, and the KiCad board options, which are `doc.open`'s
