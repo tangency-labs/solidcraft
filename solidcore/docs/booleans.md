@@ -465,9 +465,11 @@ falls on that lies within the tolerance of T everywhere. F leaving T between E a
 by more than the tolerance fails the enclosure, and the curve is kept. A curved coincident pair is covered where `same_analytic_surface`
 proves B and T one cone or cylinder (the strip is enclosed against a cone); spheres and tori
 are not (the enclosure takes planes and cones only). F must be a B-spline face or a procedural
-blend, whose net is certified (`net_of`); an analytic F meets a plane or a cone in a curve
+blend whose net's bound is proved (`net_of`; not one built with "Certify geometry" off,
+whose bound is a sampled estimate); an analytic F meets a plane or a cone in a curve
 computed from the two definitions, which does not stray, and any other F is intersected as
-before. A curve that never leaves E's band and that T reads on its edges all along is the run
+before. A detour from one vertex of E to the other, with no end classified to E itself, is
+not covered: the certificate names E from such an end, so that chain is refused as before. A curve that never leaves E's band and that T reads on its edges all along is the run
 rule's, above (tests `boolean.rs` `a_slab_pressed_onto_an_imported_rib_side_joins_the_part`
 and `a_slab_pressed_onto_the_far_side_of_an_imported_rib_joins_the_part`).
 

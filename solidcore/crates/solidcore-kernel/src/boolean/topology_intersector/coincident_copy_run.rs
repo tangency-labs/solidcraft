@@ -90,8 +90,10 @@
 //! the enclosure, and the curve is kept. Curved pairs are covered where B
 //! and T are one cone or cylinder (the enclosure takes planes and cones); spheres and tori
 //! are not, nor an F whose net is not certified (only B-spline faces and procedural blends
-//! have one; an analytic F meets T in a curve from the two definitions, which does not
-//! stray). A curve that stays in E's band throughout and that T reads on its edges all along
+//! have one, and only with a proved bound: not one built with "Certify geometry" off; an
+//! analytic F meets T in a curve from the two definitions, which does not stray). Nor is a
+//! detour whose two ends are both at E's vertices, none classified to E itself: the
+//! certificate names E from such an end, so that chain is refused and the curve kept. A curve that stays in E's band throughout and that T reads on its edges all along
 //! is left to the run rule above.
 //!
 //! | Rust | Upstream |

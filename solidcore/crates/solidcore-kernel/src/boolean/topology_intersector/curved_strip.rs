@@ -117,6 +117,7 @@ use crate::nurbs::srf_basic::Surface as NurbSurface;
 use crate::nurbs::srf_tool::p1::{extract_patch, snap as patch_snap};
 use crate::query::curve_surface_gap::curve_uv_gap_bound;
 use crate::surface::implicit::{off_surface_bound, AnalyticSupport, Implicit};
+use crate::surface::offset_wall::kept_bound_proved;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p1::uv_copy_3d;
@@ -916,7 +917,9 @@ pub(super) fn detour_faces<O: ClassObject + SolutionObject + Ord>(
 /// Not upstream (#33918): whether the interval `ivl` of `curve` (its UV curve `uv` on face
 /// A of `faces`), as A's classification reads it, leaves an edge E of A and comes back to it
 /// over a strip of A within `tol` of B's surface: both ends of the interval lie on one edge
-/// E of A (classified to E, or to an end of E that is not also its other end), E's trim on
+/// E of A (classified to E, or to an end of E that is not also its other end; at least one
+/// classified to E itself, which names E: a detour from one vertex of E to the other is
+/// refused), E's trim on
 /// A and the curve's UV curve meet their 3D points at those ends (a cheap filter), and
 /// [`detour_strip_within`] certifies the strip between the interval and E's trim between
 /// those two points. Nothing is made on the B-rep.
@@ -1405,9 +1408,14 @@ enum Far {
 /// A's net and its certified distance `ε` from A's surface: a B-spline surface is its own
 /// net, `ε` the bound of the definition it is kept as the net of (a round's, a corner's, a
 /// draft's, a section blend's or a sweep's) or 0 for a plain one; a procedural blend its
-/// net with the net's bound. `None` for every other kind, and for a bound that is not a
-/// finite number at least 0.
+/// net with the net's bound. `None` for every other kind, for a bound that is not a finite
+/// number at least 0, and for a bound that is stated, not proved
+/// ([`kept_bound_proved`]: a blend or offset sheet built with "Certify geometry" off, whose
+/// bound is a sampled estimate, or a weld bead's shaped end): the certificate rests on it.
 pub fn net_of(surface: &Surface) -> Option<(BSplineSurface, f64)> {
+    if !kept_bound_proved(surface) {
+        return None;
+    }
     let net = match surface.kind() {
         SurfaceKind::BSpline(b) => b,
         SurfaceKind::ProceduralBlend(pb) => pb.net(),
