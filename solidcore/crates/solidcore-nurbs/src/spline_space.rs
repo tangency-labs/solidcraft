@@ -335,6 +335,9 @@ pub struct Interpolant {
     space: Space,
     conds: Vec<Cond>,
     lu: Lu,
+    /// Rows past the conditions whose data is 0: a periodic interpolant's seam rows
+    /// ([`Interpolant::periodic`]); none otherwise.
+    seam: usize,
 }
 
 impl Interpolant {
@@ -354,7 +357,52 @@ impl Interpolant {
             }
         }
         let lu = Lu::new(n, a)?;
-        Ok(Interpolant { space, conds, lu })
+        Ok(Interpolant { space, conds, lu, seam: 0 })
+    }
+
+    /// Periodic interpolation: the spline of `space` (domain `[a, b]`, degree `p`) whose values
+    /// at `nodes` (in `[a, b)`, increasing) are given and whose value and first `p - 1`
+    /// derivatives at `b` are those at `a`, so that it closes on itself with the continuity of
+    /// its interior knots (C^{p-1} across the seam where they are simple). The `p` seam rows,
+    /// `B(b) - B(a)` for each derivative order, take 0 as data ([`Interpolant::fit`] adds them),
+    /// so the space needs `nodes + p` basis functions: a space with simple knots at
+    /// `a = t_0 < ... < t_n = b` interpolated at `t_0 .. t_{n-1}` (Schoenberg's periodic
+    /// interpolation at the knots, which odd degrees always solve; de Boor, A Practical Guide to
+    /// Splines, ch. IV). In the clamped form the spline's first and last control values are its
+    /// value at the seam, equal to rounding.
+    pub fn periodic(space: Space, nodes: Vec<f64>) -> Result<Interpolant> {
+        let (n, p) = (space.count(), space.degree());
+        let [a, b] = space.domain();
+        if nodes.len().checked_add(p) != Some(n) {
+            return refuse(Refusal::CurveDefinition);
+        }
+        if nodes.iter().any(|t| !(t.is_finite() && *t >= a && *t < b))
+            || nodes.windows(2).any(|w| !matches!(w, [x, y] if x < y))
+        {
+            return refuse(Refusal::Parameter);
+        }
+        let mut a_mat = filled(n * n, 0.0)?;
+        let mut put = |r: usize, first: usize, values: &[f64], sign: f64| {
+            for (k, v) in values.iter().enumerate() {
+                if let Some(x) = a_mat.get_mut(r * n + first + k) {
+                    *x += sign * v;
+                }
+            }
+        };
+        for (r, &t) in nodes.iter().enumerate() {
+            let (first, values) = space.basis(t, 0)?;
+            put(r, first, &values, 1.0);
+        }
+        for der in 0..p {
+            let r = nodes.len() + der;
+            let (first, values) = space.basis(b, der)?;
+            put(r, first, &values, 1.0);
+            let (first, values) = space.basis(a, der)?;
+            put(r, first, &values, -1.0);
+        }
+        let lu = Lu::new(n, a_mat)?;
+        let conds = nodes.into_iter().map(|t| Cond { t, der: 0 }).collect();
+        Ok(Interpolant { space, conds, lu, seam: p })
     }
 
     /// Interpolation by a single polynomial piece of the lowest degree that meets `conds` (degree
@@ -425,7 +473,15 @@ impl Interpolant {
         if data.len() != self.conds.len() {
             return refuse(Refusal::CurveDefinition);
         }
-        let out = self.lu.solve(data)?;
+        let out = if self.seam == 0 {
+            self.lu.solve(data)?
+        } else {
+            let mut all = filled(data.len() + self.seam, T::zero())?;
+            for (slot, value) in all.iter_mut().zip(data) {
+                *slot = *value;
+            }
+            self.lu.solve(&all)?
+        };
         if out.iter().any(|x| !x.finite()) {
             return refuse(Refusal::Numerical);
         }
@@ -957,6 +1013,49 @@ mod tests {
             assert!((contract(&net, &n0, &m1) - fv(u, v)).abs() < 1e-12);
             assert!((contract(&net, &n1, &m1) - fuv(u, v)).abs() < 1e-12);
         }
+    }
+
+    /// Periodic cubic interpolation at `n` uniform knots of `cos 2πt`. On uniform knots the
+    /// periodic spline is `Σ c_k B(t n − k)` with `c_k = λ cos(2πk/n)` (a Fourier mode stays a
+    /// mode): at a knot the cubic B-splines weigh `(1, 4, 1) / 6`, so the value there is
+    /// `λ cos(2πk/n) (4 + 2 cos 2δ) / 6` with `δ = π/n`, and interpolation gives
+    /// `λ = 6 / (4 + 2 cos 2δ)`. Halfway between knots they weigh `(1, 23, 23, 1) / 48`, so with
+    /// `θ` the angle there, `c_k + c_{k+1} = 2λ cos θ cos δ` and `c_{k−1} + c_{k+2} =
+    /// 2λ cos θ cos 3δ` give `S = λ cos θ (2 cos 3δ + 46 cos δ) / 48`. The seam closes with
+    /// its value, slope and curvature, and the clamped form's end controls are the seam's value.
+    #[test]
+    fn periodic_cubic_interpolation_is_the_closed_form_fourier_mode() {
+        use std::f64::consts::PI;
+        let n = 8usize;
+        let breaks: Vec<f64> = (0..=n).map(|k| k as f64 / n as f64).collect();
+        let space = Space::with_breaks(3, &breaks).unwrap();
+        let nodes: Vec<f64> = breaks[..n].to_vec();
+        let operator = Interpolant::periodic(space, nodes.clone()).unwrap();
+        let data: Vec<f64> = nodes.iter().map(|t| (2.0 * PI * t).cos()).collect();
+        let c = operator.fit(&data).unwrap();
+        let sp = operator.space();
+        let d = PI / n as f64;
+        let lambda = 6.0 / (4.0 + 2.0 * (2.0 * d).cos());
+        for k in 0..n {
+            let t = (k as f64 + 0.5) / n as f64;
+            let want = lambda * (2.0 * PI * t).cos() * (2.0 * (3.0 * d).cos() + 46.0 * d.cos()) / 48.0;
+            assert!((sp.eval(&c, t, 0).unwrap() - want).abs() < 1e-12, "{t}");
+            assert!((sp.eval(&c, nodes[k], 0).unwrap() - data[k]).abs() < 1e-12);
+        }
+        for der in 0..3 {
+            let (a, b) = (sp.eval(&c, 0.0, der).unwrap(), sp.eval(&c, 1.0, der).unwrap());
+            assert!((a - b).abs() < 1e-9 * (1.0 + a.abs()), "order {der}: {a} {b}");
+        }
+        assert!((c[0] - c[c.len() - 1]).abs() < 1e-12);
+        // a constant stays itself; data of the wrong length and nodes past the seam are refused
+        let one = operator.fit(&vec![2.5; n]).unwrap();
+        assert!(one.iter().all(|x| (x - 2.5).abs() < 1e-12));
+        assert_eq!(operator.fit(&[1.0]).unwrap_err(), Refusal::CurveDefinition);
+        let sp2 = Space::with_breaks(3, &breaks).unwrap();
+        let mut past = nodes.clone();
+        past[n - 1] = 1.0;
+        assert_eq!(Interpolant::periodic(sp2.clone(), past).unwrap_err(), Refusal::Parameter);
+        assert_eq!(Interpolant::periodic(sp2, nodes[1..].to_vec()).unwrap_err(), Refusal::CurveDefinition);
     }
 
     #[test]
