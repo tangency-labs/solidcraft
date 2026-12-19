@@ -1038,4 +1038,83 @@ mod tests {
             assert!(!exempt(residue(at(grid), at_end), 1 - j), "at_end {at_end}");
         }
     }
+
+    /// A terminal residue is exempt only where its whole interval is proved within the part
+    /// tolerance of the grid vertex. In units of the tolerance, the grid at the origin, a
+    /// residue from (0, 0.85) through (0.1, 1.2) to (0.2, 0.85) has both ends inside and is
+    /// 0.73 long, but its corner is 1.2 from the grid: it goes on to the ordinary fit (its
+    /// ends and length exempted it). Control: the same residue bowing only to (0.1, 0.9) is
+    /// proved inside and stays exempt. The rail runs on along x on its face; the residue is
+    /// at its start or, the rail reversed, at its end.
+    #[test]
+    fn a_terminal_residue_bowing_out_of_the_grid_zone_is_not_exempt() {
+        use crate::blend::fillet_classification::FilletBody;
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        let k = Kernel::default();
+        let mut target = Brep::new();
+        let tol = target.tolerance();
+        let grid = target.add_vertex(Vec3::ZERO).unwrap();
+        let at_grid = FilletClassObject::Topology(FilletBody::Target, EntityRef::Vertex(grid));
+        // a class set with no object reads as Unknown: the face interval names its face
+        let face = FilletClassObject::Topology(
+            FilletBody::Target,
+            EntityRef::Face(crate::topology::FaceId::from_index(0)),
+        );
+        let p = |x: f64, y: f64| Vec3::new(x * tol, y * tol, 0.0);
+        // the rail and its two intervals: the residue's two segments, the face's one
+        let residue = |bow: f64, at_end: bool| {
+            let mut points = [
+                p(0.0, 0.85),
+                p(0.1, bow),
+                p(0.2, 0.85),
+                Vec3::new(1.0, 0.85 * tol, 0.0),
+            ];
+            if at_end {
+                points.reverse();
+            }
+            let mut segments: Vec<BSplineCurve> = points
+                .windows(2)
+                .map(|w| BSplineCurve::create_line_segment(3, w[0], w[1]).unwrap())
+                .collect();
+            let (joined, breaks) =
+                BSplineCurve::create_by_joining_with_breaks(&mut segments, None).unwrap();
+            let cut = breaks[if at_end { 1 } else { 2 }];
+            let pieces = [(breaks[0], cut), (cut, breaks[3])];
+            let mut cc = CurveClassification::<FilletClassObject>::new(&k);
+            cc.set_size(&k, 2).unwrap();
+            for (i, (a, b)) in pieces.into_iter().enumerate() {
+                let ivl = cc.at_mut(i).unwrap();
+                ivl.interval.set_min_max(a, b).unwrap();
+                if i != usize::from(at_end) {
+                    ivl.mid.set_class_object(PointClassType::Face, Some(face));
+                }
+            }
+            let ivl = cc.at_mut(0).unwrap();
+            ivl.end
+                .set_class_object(PointClassType::Vertex, Some(at_grid));
+            let ivl = cc.at_mut(1).unwrap();
+            ivl.start
+                .set_class_object(PointClassType::Vertex, Some(at_grid));
+            (Curve::from(joined), cc.intervals().to_vec())
+        };
+        for at_end in [false, true] {
+            let j = usize::from(at_end);
+            let exempt = |bow: f64| {
+                let (rail, intervals) = residue(bow, at_end);
+                // the residue's ends are inside and it is short, whichever way it bows
+                let ivl = &intervals[j].interval;
+                for t in [ivl.min(), ivl.max()] {
+                    assert!(rail.evaluate_point(&k, t).unwrap().length() < 0.9 * tol);
+                }
+                let length = rail.length(&k, ivl, crate::math::EFF_ZERO).unwrap();
+                assert!(length < 0.75 * tol);
+                rails_fit::grid_end_residue(&k, &target, &rail, &intervals, j, grid).unwrap()
+            };
+            // its corner outside the zone: left to the ordinary fit
+            assert!(!exempt(1.2), "at_end {at_end}");
+            // control: wholly inside the zone, exempt
+            assert!(exempt(0.9), "at_end {at_end}");
+        }
+    }
 }

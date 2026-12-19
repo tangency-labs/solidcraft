@@ -133,9 +133,11 @@ impl SurfaceBinding {
 }
 
 /// The zone a merge holds one curve's contact with the grid vertex of a target face to,
-/// finer than the curve's own. It bounds that vertex's drop in the curve's query of that
-/// face alone (`CurveClassification::set_vertex_zone`): every other contact, and
-/// everything the merge reads from the classification, keeps the curve's own zone.
+/// finer than the curve's own. It bounds that vertex's contact (its drop, an edge hit's
+/// snap to it, or the fix-up's move of an edge end onto it) in the curve's query of that
+/// face and in the merge's fix-up of that query's classification alone
+/// (`CurveClassification::set_vertex_zone`): every other contact, and everything else
+/// the merge reads from the classification, keeps the curve's own zone.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct ContactQuery {
     /// The merged curve.
@@ -1674,6 +1676,301 @@ mod tests {
                         Some(&at(EntityRef::Edge(sides[1])))
                     )
                 );
+                Ok(())
+            })
+            .unwrap();
+    }
+    /// A boundary of a classification: its class and object.
+    type Boundary = (
+        crate::intersect::point_class::PointClassType,
+        Option<FilletObject>,
+    );
+    /// The boundaries of `chord` on `face`, in curve order, under the merge's contact query
+    /// naming `vertex` (as [`chord_contacts`]): after the face query, after the fix-up of
+    /// the classification at the curve's own zone alone (`fixup_classification`, which
+    /// `MergeCurveClasses` called before), and after the merge's fix-up
+    /// (`IntersectorBrepP3::fixup_curve_classification`, which it calls). The classification
+    /// keeps its own source zone, and no vertex zone, after each; the geometry keeps its
+    /// contact query.
+    fn fixed_chord_contacts(
+        k: &Kernel,
+        geometry: &mut InsertionGeometry<'_>,
+        chord: FilletObject,
+        face: FaceId,
+        own: f64,
+        vertex: Option<VertexId>,
+    ) -> Result<[Vec<Boundary>; 3]> {
+        use crate::blend::fillet_solver::p1::FilletSolver;
+        use crate::boolean::topology_intersector::p3::IntersectorBrepP3;
+        use crate::intersect::curve_class::CurveClassification;
+        let boundaries = |cc: &CurveClassification<FilletObject>| -> Result<Vec<Boundary>> {
+            assert!(cc.vertex_zone().is_none() && cc.src_zone_tol_3d() == own);
+            let mut met = Vec::new();
+            for i in 0..cc.size() {
+                let interval = cc.at(i)?;
+                if i == 0 {
+                    met.push((interval.start.point_class(), interval.start.object()));
+                }
+                met.push((interval.end.point_class(), interval.end.object()));
+            }
+            Ok(met)
+        };
+        let query = vertex.map(|vertex| ContactQuery {
+            curve: chord,
+            face,
+            vertex,
+            zone: FilletSolver::grid_contact_tol(own),
+        });
+        geometry.set_contact_query(query);
+        let on = FilletObject::Topology(FilletBody::Target, EntityRef::Face(face));
+        let interval = geometry.curve(chord).unwrap().natural_interval();
+        let mut cc = CurveClassification::with_curve_interval(k, chord, interval, own);
+        cc.set_surface1(geometry.face_surface(on).unwrap());
+        geometry.face_curve_on_classify_mut(k, on, true, &mut cc)?;
+        let queried = boundaries(&cc)?;
+        let mut unheld = cc.clone();
+        unheld.fixup_classification(k, &*geometry)?;
+        geometry.fixup_curve_classification(k, &mut cc)?;
+        assert_eq!(geometry.contact_query, query);
+        Ok([queried, boundaries(&unheld)?, boundaries(&cc)?])
+    }
+    /// The merge's fix-up holds the grid vertex to the contact query's zone, as the face
+    /// query does. A chord crosses one edge of a corner of the rail's face `d` from the
+    /// corner, 5° off square and leaning away from the corner's other edge, and passes the
+    /// corner `d sin 85°` from it. The corner's zone is raised past its edges' by the managed
+    /// tolerance `T`, so that the other edge is out of the chord's reach; `d` and that
+    /// nearest approach lie past the query's reach of the corner and within the curve's.
+    /// Under the query naming the corner the face query leaves the crossing on its edge,
+    /// the fix-up at the curve's own zone alone (the merge's before) moves it onto the
+    /// corner, and the merge's fix-up keeps it on the edge. With no query, or one naming
+    /// another vertex, the chord meets the corner after the merge's fix-up.
+    #[test]
+    fn the_merges_fixup_holds_the_grid_vertex_to_the_contact_querys_zone() {
+        use crate::blend::fillet_executive::session::FilletSession;
+        use crate::blend::fillet_solver::p1::FilletSolver;
+        use crate::intersect::point_class::PointClassType as Pc;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::topology::EdgeId;
+        let mut k = Kernel::default();
+        let mut target = box_at(&mut k, 0.0);
+        let edge = target.edges().ids().next().unwrap();
+        let mut session = FilletSession::new(&mut k, &mut target).unwrap();
+        session
+            .prepare_constant_radius_edges(&mut k, &[edge], 0.5, 1, 1, 1.0)
+            .unwrap();
+        session.create_corners(&k, None).unwrap();
+        session.create_fillet_brep(&mut k, None).unwrap();
+        session.shrink_fillet_faces(&mut k).unwrap();
+        session.set_fillet_brep_edge_map(&mut k).unwrap();
+        session
+            .with_insertion_geometry(&mut k, |k, _, geometry| {
+                let rail = geometry.pseudo.geom(FilletGeomId(0))?.rail(0).unwrap();
+                let record = geometry.pseudo.fillet_edge(rail)?;
+                let face = record.original_face().unwrap();
+                let managed = record.fillet_brep_edge().unwrap();
+                let own = geometry.intermediate.edge(managed)?.tolerance;
+                let held = FilletSolver::grid_contact_tol(own);
+                let body = &*geometry.target;
+                let corners = crate::topology::face::p4::vertices(body, face, None, false, None)?;
+                let (grid, other) = (corners[0], corners[1]);
+                let sides = crate::topology::vertex::edges(body, grid, Some(face))?;
+                assert_eq!(sides.len(), 2, "fixture: a corner of two edges");
+                let mut edges_zone = 0.0_f64;
+                for &side in &sides {
+                    edges_zone = edges_zone.max(body.edge(side)?.tolerance);
+                }
+                // the test body's corner zone, raised past its edges' by T
+                crate::topology::vertex::set_tolerance(
+                    geometry.target,
+                    grid,
+                    edges_zone + own,
+                    true,
+                    true,
+                )?;
+                let target = &*geometry.target;
+                let zone = target.vertex(grid)?.tolerance;
+                let corner = target.vertex(grid)?.point;
+                let leaving = |e: EdgeId| -> Result<Point3> {
+                    let (start, end) = crate::topology::edge::start_end_vertices(target, e)?;
+                    let far = if start == Some(grid) { end } else { start }.unwrap();
+                    let along = target.vertex(far)?.point - corner;
+                    Ok(along * (1.0 / along.length()))
+                };
+                let (a, b) = (leaving(sides[0])?, leaving(sides[1])?);
+                assert!(a.dot(b).abs() < 1e-9, "fixture: a square corner");
+                let (sin, cos) = crate::math::det::sin_cos(85.0_f64.to_radians());
+                let d = zone + 0.5 * (held + own);
+                let nearest = d * sin;
+                assert!(
+                    held < own && held + zone < nearest && d < own + zone,
+                    "fixture: the crossing and the chord's nearest approach to the corner lie \
+                     past the query's reach of it and within the curve's"
+                );
+                assert!(
+                    own + edges_zone < nearest,
+                    "fixture: the corner's other edge is out of the chord's reach"
+                );
+                let lean = a * cos + b * sin;
+                let cross = corner + a * d;
+                let chord = BSplineCurve::create_line_segment(3, cross - lean, cross + lean)?;
+                let chord = geometry.insert_curve_copy(Curve::from(chord))?;
+                let at = |entity| FilletObject::Topology(FilletBody::Target, entity);
+                let on_edge = (Pc::Edge, Some(at(EntityRef::Edge(sides[0]))));
+                let on_corner = (Pc::Vertex, Some(at(EntityRef::Vertex(grid))));
+                let [queried, unheld, fixed] =
+                    fixed_chord_contacts(k, geometry, chord, face, own, Some(grid))?;
+                assert!(queried.contains(&on_edge), "{queried:?}");
+                assert!(!queried.contains(&on_corner), "{queried:?}");
+                // the failure: the fix-up at the curve's own zone alone meets the corner
+                assert!(unheld.contains(&on_corner), "{unheld:?}");
+                // the probe: the merge's fix-up keeps the crossing on its edge
+                assert_eq!(fixed, queried);
+                // controls: the merge's fix-up meets the corner with no query, and with one
+                // naming another vertex
+                let [_, _, control] = fixed_chord_contacts(k, geometry, chord, face, own, None)?;
+                assert!(control.contains(&on_corner), "{control:?}");
+                let [_, _, elsewhere] =
+                    fixed_chord_contacts(k, geometry, chord, face, own, Some(other))?;
+                assert_eq!(elsewhere, control);
+                Ok(())
+            })
+            .unwrap();
+    }
+    /// The contact query holds the grid vertex to its zone through the vertex's other edge
+    /// too, at the corner's own zone and the managed tolerance `T` of the default fit. A
+    /// chord crosses one edge of a corner of the rail's face, 5° off square and leaning away
+    /// from the corner's other edge, which it passes without crossing: the corner, that
+    /// edge's end, is the edge's nearest point to the chord, so within the chord's reach of
+    /// the edge the edge is hit at its end, on the corner, however far the chord passes.
+    /// Passing the corner past the query's reach of it and within the curve's, the chord
+    /// under the query naming the corner meets neither the corner nor its other edge, and
+    /// keeps its crossing on the edge it crosses through the merge's fix-up; with no query,
+    /// or one naming another vertex, it meets the corner. Passing within the query's reach,
+    /// it meets the corner under the query too; passing out of the curve's reach, it keeps
+    /// its crossing alone, query or none. Each of the corner's edges is the crossed one in
+    /// turn, whatever the order the face query takes them in.
+    #[test]
+    fn a_contact_query_holds_the_grid_vertex_to_its_zone_past_the_vertexs_other_edge() {
+        use crate::blend::fillet_executive::session::FilletSession;
+        use crate::blend::fillet_solver::p1::FilletSolver;
+        use crate::intersect::point_class::PointClassType as Pc;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::topology::EdgeId;
+        let mut k = Kernel::default();
+        let mut target = box_at(&mut k, 0.0);
+        let edge = target.edges().ids().next().unwrap();
+        let mut session = FilletSession::new(&mut k, &mut target).unwrap();
+        session
+            .prepare_constant_radius_edges(&mut k, &[edge], 0.5, 1, 1, 1.0)
+            .unwrap();
+        session.create_corners(&k, None).unwrap();
+        session.create_fillet_brep(&mut k, None).unwrap();
+        session.shrink_fillet_faces(&mut k).unwrap();
+        session.set_fillet_brep_edge_map(&mut k).unwrap();
+        session
+            .with_insertion_geometry(&mut k, |k, _, geometry| {
+                let rail = geometry.pseudo.geom(FilletGeomId(0))?.rail(0).unwrap();
+                let record = geometry.pseudo.fillet_edge(rail)?;
+                let face = record.original_face().unwrap();
+                let managed = record.fillet_brep_edge().unwrap();
+                let own = geometry.intermediate.edge(managed)?.tolerance;
+                let held = FilletSolver::grid_contact_tol(own);
+                let target = &*geometry.target;
+                let corners = crate::topology::face::p4::vertices(target, face, None, false, None)?;
+                let (grid, other) = (corners[0], corners[1]);
+                let sides = crate::topology::vertex::edges(target, grid, Some(face))?;
+                assert_eq!(sides.len(), 2, "fixture: a corner of two edges");
+                // the corner as the body has it: its own zone, and its edges'
+                let corner = target.vertex(grid)?.point;
+                let zone = target.vertex(grid)?.tolerance;
+                let mut edges_zone = 0.0_f64;
+                for &side in &sides {
+                    edges_zone = edges_zone.max(target.edge(side)?.tolerance);
+                }
+                let leaving = |e: EdgeId| -> Result<Point3> {
+                    let (start, end) = crate::topology::edge::start_end_vertices(target, e)?;
+                    let far = if start == Some(grid) { end } else { start }.unwrap();
+                    let along = target.vertex(far)?.point - corner;
+                    Ok(along * (1.0 / along.length()))
+                };
+                let away = [leaving(sides[0])?, leaving(sides[1])?];
+                assert!(
+                    away[0].dot(away[1]).abs() < 1e-9,
+                    "fixture: a square corner"
+                );
+                let (sin, cos) = crate::math::det::sin_cos(85.0_f64.to_radians());
+                // the query's reach of the corner (an edge hit's snap takes a corner zone
+                // below its edges' for theirs), and the curve's reach of the corner and of
+                // its edges
+                let query_reach = held + zone.max(edges_zone);
+                let curve_reach = own + zone.min(edges_zone);
+                assert!(
+                    held < own && query_reach < curve_reach,
+                    "fixture: the query's reach of the corner is short of the curve's, of the \
+                     corner and of its edges: {own} {zone} {edges_zone}"
+                );
+                // the chord's nearest approach to the corner: past the query's reach and
+                // within the curve's, within the query's, and out of the curve's
+                let past = 0.5 * (query_reach + curve_reach);
+                let within = 0.5 * (held + zone);
+                let out = 2.0 * own + zone.max(edges_zone);
+                let at = |entity| FilletObject::Topology(FilletBody::Target, entity);
+                let on_corner = (Pc::Vertex, Some(at(EntityRef::Vertex(grid))));
+                for crossed in 0..2 {
+                    let on_edge = (Pc::Edge, Some(at(EntityRef::Edge(sides[crossed]))));
+                    let passed = Some(at(EntityRef::Edge(sides[1 - crossed])));
+                    // under the query naming the corner, the face query's contacts and the
+                    // merge's fix-up's; with no query, the fix-up's
+                    let mut met = Vec::new();
+                    for nearest in [past, within, out] {
+                        let cross = corner + away[crossed] * (nearest / sin);
+                        let lean = away[crossed] * cos + away[1 - crossed] * sin;
+                        let chord =
+                            BSplineCurve::create_line_segment(3, cross - lean, cross + lean)?;
+                        let chord = geometry.insert_curve_copy(Curve::from(chord))?;
+                        let [queried, _, fixed] =
+                            fixed_chord_contacts(k, geometry, chord, face, own, Some(grid))?;
+                        let [_, _, control] =
+                            fixed_chord_contacts(k, geometry, chord, face, own, None)?;
+                        let [_, _, elsewhere] =
+                            fixed_chord_contacts(k, geometry, chord, face, own, Some(other))?;
+                        assert_eq!(elsewhere, control, "edge {crossed}, {nearest} off");
+                        met.push((queried, fixed, control));
+                    }
+                    // the probe: past the query's reach the corner takes no contact through
+                    // its other edge's end, nor that edge one on the corner; the crossing
+                    // stays on its edge, through the merge's fix-up
+                    let (queried, fixed, control) = &met[0];
+                    assert!(queried.contains(&on_edge), "edge {crossed}: {queried:?}");
+                    assert!(!queried.contains(&on_corner), "edge {crossed}: {queried:?}");
+                    assert!(
+                        queried.iter().all(|contact| contact.1 != passed),
+                        "edge {crossed}: {queried:?}"
+                    );
+                    assert_eq!(fixed, queried, "edge {crossed}");
+                    // control: the curve's own zone meets the corner there
+                    assert!(control.contains(&on_corner), "edge {crossed}: {control:?}");
+                    // co-located control: within the query's reach the corner is met, under
+                    // the query as with none
+                    let (queried, fixed, control) = &met[1];
+                    for contacts in [queried, fixed, control] {
+                        assert!(
+                            contacts.contains(&on_corner),
+                            "edge {crossed}: {contacts:?}"
+                        );
+                    }
+                    // off contact: out of the curve's reach the crossing is the one contact
+                    // with the corner's edges, query or none
+                    let (queried, fixed, control) = &met[2];
+                    assert!(queried.contains(&on_edge), "edge {crossed}: {queried:?}");
+                    assert!(!queried.contains(&on_corner), "edge {crossed}: {queried:?}");
+                    assert!(
+                        queried.iter().all(|contact| contact.1 != passed),
+                        "edge {crossed}: {queried:?}"
+                    );
+                    assert_eq!(fixed, queried, "edge {crossed}");
+                    assert_eq!(control, queried, "edge {crossed}");
+                }
                 Ok(())
             })
             .unwrap();

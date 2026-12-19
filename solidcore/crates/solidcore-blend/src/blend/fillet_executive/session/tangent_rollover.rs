@@ -387,19 +387,27 @@ impl FilletSession<'_> {
         self.refine_grid_zones(k, &grids)
     }
 
-    /// The zones of each near grid of `grids` refined to the part tolerance
-    /// ([`GridZones::refine`]), then the creation fit at it. A grid whose zones
-    /// cannot be refined keeps them; an error is the query's own.
+    /// The creation fit at the part tolerance, then the zones of each near grid of
+    /// `grids` refined to it ([`GridZones::refine`]). The two are one refinement: where
+    /// a solver of the blend keeps a coarser fit (the fit is refused for a blend with a
+    /// solver that is not a round of circular section), no zone is refined, as that fit
+    /// lets insertion identify the two ends of the short rail whatever the zones. A grid
+    /// whose zones cannot be refined keeps them; an error is the query's own.
     fn refine_grid_zones(&mut self, k: &Kernel, grids: &[GridEnd]) -> Result<()> {
         use super::BrepCreationAccess;
         if !grids.iter().any(|g| g.near) {
+            return Ok(());
+        }
+        self.objects.creation_fit_at_part_tolerance()?;
+        let tol = self.objects.target.tolerance();
+        let coarser = |s: &SolverObject| s.base().approx_tol_3d > tol;
+        if self.objects.solvers.iter().flatten().any(coarser) {
             return Ok(());
         }
         for g in grids.iter().filter(|g| g.near) {
             self.grid_zones
                 .refine(k, self.objects.target, g.grid, g.shared)?;
         }
-        self.objects.creation_fit_at_part_tolerance()?;
         Ok(())
     }
 
@@ -4214,6 +4222,85 @@ mod tests {
         assert_eq!(zones(session.target()), before);
         drop(session);
         assert_eq!(zones(&b), before);
+    }
+
+    /// An edge of `b` with no vertex on any of `edges`.
+    fn apart(b: &Brep, edges: &[EdgeId]) -> EdgeId {
+        let taken: Vec<VertexId> = edges
+            .iter()
+            .flat_map(|&e| edge::vertices(b, e, None).unwrap().into_iter().flatten())
+            .collect();
+        b.edges()
+            .ids()
+            .find(|&o| {
+                edge::vertices(b, o, None)
+                    .unwrap()
+                    .into_iter()
+                    .flatten()
+                    .all(|v| !taken.contains(&v))
+            })
+            .unwrap()
+    }
+
+    /// Review, the solver state at a near grid: its zones and the fit at the part
+    /// tolerance T are one refinement. A round beside a chamfer, as the per-edge
+    /// sections prepare it (`fillet_edges_per_edge`), is fitted above T and the fit at T is
+    /// refused (it is for rounds only): every solver keeps its fit, the grid keeps its 2 T
+    /// zones and nothing is recorded to give back. Control: beside a second round both
+    /// solvers take T and the grid's zones are refined. The drop leaves the zones from
+    /// before the session either way.
+    #[test]
+    fn a_grid_s_zones_are_refined_only_with_every_solver_s_fit() {
+        use crate::topology::vertex;
+        let circular = FilletSurfaceGeneratorType::Circular;
+        for second in [FilletSurfaceGeneratorType::Linear, circular] {
+            let mut k = Kernel::default();
+            let (mut b, e, grid, far, tol) = loose_grid(&mut k, 0.);
+            let before = zones(&b);
+            let round = across(&b, e);
+            let beside = apart(&b, &[e, round]);
+            let mut session = FilletSession::new(&mut k, &mut b).unwrap();
+            session
+                .prepare_per_edge_constant_radius(
+                    &mut k,
+                    &[round, beside],
+                    &[1., 1.],
+                    &[circular, second],
+                    1,
+                    1.,
+                )
+                .unwrap();
+            let ids: Vec<FilletSolverId> = session
+                .executive
+                .solvers
+                .iter()
+                .filter_map(|o| match o {
+                    FilletObject::Solver(id) => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ids.len(), 2);
+            let fits = |s: &FilletSession<'_>| -> Vec<f64> {
+                let fit = |id| s.objects.solver(id).unwrap().base().approx_tol_3d;
+                ids.iter().copied().map(fit).collect()
+            };
+            let prepared = (fits(&session), zones(session.target()));
+            assert!(prepared.0.iter().all(|&fit| fit > tol), "{:?}", prepared.0);
+            session
+                .refine_grid_zones(&k, &[near_grid(grid, far)])
+                .unwrap();
+            if second == circular {
+                assert_eq!(fits(&session), [tol; 2]);
+                assert_eq!(edge::tolerance(session.target(), e).unwrap(), tol);
+                assert_eq!(vertex::tolerance(session.target(), grid).unwrap(), tol);
+            } else {
+                assert_eq!((fits(&session), zones(session.target())), prepared);
+                assert!(session.grid_zones.vertices.is_empty());
+                assert!(session.grid_zones.edges.is_empty());
+            }
+            drop(session);
+            assert_eq!(zones(&b), before);
+        }
     }
 
     /// An edge of the round's first face other than its own, and the face across it.

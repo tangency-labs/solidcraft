@@ -254,15 +254,12 @@ pub(super) fn classify(
     };
     geometry.body(role).face(face)?;
     // A merge may hold this curve's contact with this face's grid vertex to a zone finer
-    // than the curve's own ([`super::ContactQuery`]): that vertex's drop alone, for this
-    // query alone. The classification's earlier vertex zone is back on every return.
+    // than the curve's own ([`super::ContactQuery`]): that vertex's contact alone, for this
+    // query and the merge's fix-up of it ([`fixup`]) alone. The classification's earlier
+    // vertex zone is back on every return.
     let earlier = cc.vertex_zone();
-    let refined = geometry.contact_query.filter(|query| {
-        role == InsertionBody::Target && query.face == face && cc.curve() == Some(query.curve)
-    });
-    if let Some(query) = refined {
-        let grid = InsertionGeometry::handle(role, EntityRef::Vertex(query.vertex));
-        cc.set_vertex_zone(Some((grid, query.zone)));
+    if let Some(zone) = contact_zone(geometry, role, face, cc) {
+        cc.set_vertex_zone(Some(zone));
     }
     let mut objects = FaceObjectsMut { geometry, role };
     let modified = curve_on_classify_mut(
@@ -277,6 +274,43 @@ pub(super) fn classify(
     );
     cc.set_vertex_zone(earlier);
     modified
+}
+
+/// The merge's fix-up of a classification [`classify`] made
+/// (`IntersectorBrepP3::fixup_curve_classification`): an edge end moves onto the grid
+/// vertex of the merge's contact query only within the query's zone, as the face query
+/// met that vertex; every other end keeps the curve's own zone. The classification's
+/// earlier vertex zone is back on every return.
+pub(super) fn fixup(
+    geometry: &InsertionGeometry<'_>,
+    k: &crate::Kernel,
+    cc: &mut CurveClassification<FilletObject>,
+) -> Result<()> {
+    let earlier = cc.vertex_zone();
+    if let Some((role, EntityRef::Face(face))) = cc.face().and_then(InsertionGeometry::topology) {
+        if let Some(zone) = contact_zone(geometry, role, face, cc) {
+            cc.set_vertex_zone(Some(zone));
+        }
+    }
+    let fixed = cc.fixup_classification(k, geometry);
+    cc.set_vertex_zone(earlier);
+    fixed
+}
+
+/// The vertex zone the merge's contact query ([`super::ContactQuery`]) gives `cc` on
+/// `face` of `role`: the grid vertex and the query's zone when the query is for that
+/// target face and `cc`'s curve, else none.
+fn contact_zone(
+    geometry: &InsertionGeometry<'_>,
+    role: InsertionBody,
+    face: FaceId,
+    cc: &CurveClassification<FilletObject>,
+) -> Option<(FilletObject, f64)> {
+    let query = geometry.contact_query.filter(|query| {
+        role == InsertionBody::Target && query.face == face && cc.curve() == Some(query.curve)
+    })?;
+    let grid = InsertionGeometry::handle(role, EntityRef::Vertex(query.vertex));
+    Some((grid, query.zone))
 }
 
 /// Legacy const query entry; owning native paths call `classify` instead.

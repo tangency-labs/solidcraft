@@ -638,11 +638,14 @@ pub struct CurveClassification<O> {
     /// two edges share, be the contact they have at that vertex
     /// ([`super::shared_vertex_run`]).
     pub(super) own_edge: Option<O>,
-    /// Not upstream: one vertex whose drop onto the classified curve
-    /// ([`CurveClassification::intersect_vertices_mut`]) takes this source zone in place of
-    /// the classification's, and the zone. Every other contact keeps the classification's
-    /// source zone. A fillet rail's merge holds its contact with the grid vertex to the
-    /// grid's contact budget this way, for one face query.
+    /// Not upstream: one vertex whose contact with the classified curve, by its drop
+    /// ([`CurveClassification::intersect_vertices_mut`]), by an edge hit's snap to it
+    /// ([`super::p5::insert_solutions_mut`]) or by the fix-up's move of an edge end onto
+    /// it ([`super::p3::change_edge_point_class_to_near_vertex`]), takes this source zone
+    /// in place of the classification's, and the zone. Every other contact, and finding the
+    /// edge hit, keeps the classification's source zone. A fillet rail's merge holds its
+    /// contact with the grid vertex to the grid's contact budget this way, for one face
+    /// query and the merge's fix-up of its classification.
     pub(super) vertex_zone: Option<(O, f64)>,
     /// Explicit ordinary face classification policy, retained with that face's result.
     pub(super) native_material_face: Option<O>,

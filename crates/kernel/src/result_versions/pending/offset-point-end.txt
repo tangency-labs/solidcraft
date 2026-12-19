@@ -1,1 +1,1 @@
-offset: an offset cap whose rails meet at an end gets stations there until its first section is within the positional tolerance (#35014)
+offset: refinement at a closing cap targets the positional tolerance and can stop at the last constructible arc (#35014)

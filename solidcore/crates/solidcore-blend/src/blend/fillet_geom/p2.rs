@@ -7500,6 +7500,51 @@ mod tests {
             )
         }
 
+        /// The Join's corner, its vertex and then its mate, through the corner dispatcher the
+        /// session runs (`FilletCorner::calc_corner_vert_geom_with`), each unprocessed vertex
+        /// solved as [`Self::solve`] solves it. Returns the dispatch's result and the vertices it
+        /// calculated, in order.
+        fn dispatch(&mut self) -> (Result<()>, Vec<VertexId>) {
+            let Self {
+                k,
+                target,
+                fb,
+                corners,
+                v,
+                mate,
+                stubs,
+                ..
+            } = self;
+            corners[0].vertices = vec![*v, *mate];
+            let (k, corners) = (&*k, &*corners);
+            let mut context = (fb, stubs, target, Vec::<VertexId>::new());
+            let result = corners[0].calc_corner_vert_geom_with(
+                &mut context,
+                |(fb, _, _, _), fv| Ok(fb.fillet_vertex(fv)?.is_processed()),
+                |(fb, stubs, target, visited), fv| {
+                    visited.push(fv);
+                    if fb.fillet_vertex(fv)?.is_processed() {
+                        return Ok(());
+                    }
+                    let [first, second] = &mut **stubs;
+                    let live = vec![
+                        (FilletSolverId(0), first as &mut dyn FilletSolverOps),
+                        (FilletSolverId(1), second as &mut dyn FilletSolverOps),
+                    ];
+                    fb.calc_rail_int_edgeuse_with_live_solvers(
+                        k,
+                        fv,
+                        None,
+                        CornerLookup::table(corners),
+                        live,
+                        target,
+                    )
+                },
+                |_, _, _| Ok(()),
+            );
+            (result, context.3)
+        }
+
         /// Neither the vertex nor its mate is finished, and the vertex is still on the side
         /// edge: a dispatcher (`calc_corner_vert_geom`, the session's) solves it again.
         fn assert_unfinished(&self) {
@@ -7679,6 +7724,58 @@ mod tests {
             v.point_class_object(),
             Some(EntityRef::Edgeuse(case.join.from))
         );
+        assert!(case.fb.fillet_vertex(case.mate).unwrap().is_processed());
+    }
+
+    /// A grid Join whose mate is not placed once its contact on the continuation is found (the
+    /// mate classified on no face). The failure is the corner's: the session's dispatcher stops
+    /// at the vertex, calculated once, and never reaches the mate, so nothing solves the Join
+    /// again from the state the failed placement left. Control: with the mate on its face both
+    /// are finished, the vertex on the continuation waiting for the rollover.
+    #[test]
+    fn a_grid_join_whose_mate_is_not_placed_ends_its_corner_dispatch() {
+        use crate::error::blend::CornerPatchMiss;
+        use crate::intersect::point_class::PointClassType;
+
+        let on_continuation = |case: &mut GridJoinCase| {
+            let ivl = edge::interval(&case.target, case.continuation).unwrap();
+            case.stubs[1].continuation = Some(ivl.evaluate(0.3));
+        };
+
+        let mut case = GridJoinCase::new();
+        on_continuation(&mut case);
+        case.fb
+            .fillet_vertex_mut(case.mate)
+            .unwrap()
+            .set_point_class(PointClassType::Face, None);
+        let (result, visited) = case.dispatch();
+        let err = result.unwrap_err();
+        assert_eq!(
+            err.blend_failure(),
+            Some(&BlendFailure::CornerPatchNotMade(
+                CornerPatchMiss::VertexGeometryNotCalculated
+            )),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.cause().and_then(SolidError::blend_failure),
+            Some(&BlendFailure::FilletSetUpInvalid(
+                FilletSetUp::PointClassFace
+            )),
+            "{err:?}"
+        );
+        assert_eq!(visited, [case.v]);
+        for v in [case.v, case.mate] {
+            assert!(!case.fb.fillet_vertex(v).unwrap().is_processed());
+        }
+
+        let mut case = GridJoinCase::new();
+        on_continuation(&mut case);
+        let (result, visited) = case.dispatch();
+        result.unwrap();
+        assert_eq!(visited, [case.v, case.mate]);
+        let v = case.fb.fillet_vertex(case.v).unwrap();
+        assert!(v.is_processed() && v.awaits_grid_rollover);
         assert!(case.fb.fillet_vertex(case.mate).unwrap().is_processed());
     }
 
