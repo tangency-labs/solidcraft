@@ -17,7 +17,7 @@ use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::{CurveKind, LinkKind, SPoint};
 
 use crate::dialogs::Kind;
-use crate::scenario::Harness;
+use crate::scenario::{Harness, rect_of};
 use crate::viewport::Hit;
 
 fn personal_preset_harness() -> Harness {
@@ -1146,6 +1146,9 @@ fn hole_presets_dirty_invalid_expression_refuses_overwrite_and_cancel_changes_no
     assert!(preset_dirty_save_enabled(&h));
     dirty_save(&mut h);
     assert_eq!(serde_json::to_value(&h.app.preferences.hole_presets).unwrap(), saved);
+    let body = rect_of("dialog:body:viewport").expect("the dialog's body");
+    h.call("ui.scroll", json!({"x": body.center().x, "y": body.center().y, "delta": -2000}));
+    h.frames(30);
     h.step(&json!({"expect":{"shown":"Complete the hole parameters using valid expressions of reasonable length."}})).unwrap();
     assert!(preset_dirty_save_enabled(&h));
     h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
