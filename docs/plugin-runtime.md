@@ -43,8 +43,8 @@ supplies an owned scratch session and adopts its edits only after a successful c
    `doc` command sees only the granted folders; see below).
    Explicit paths and implicit reads during feature evaluation cannot inherit the caller's broader
    file access. Results are bounded JSON. Refused calls poison the transaction, even if guest code
-   catches the error and returns success: a command not granted, a missing permission, a limit, a
-   cancel, and a command that fails because a path outside the granted folders was refused (a
+   catches the error and returns success: a command not granted, a missing permission (also one
+   refused to a plugin it runs by name with `plugin.run`), a limit, a cancel, and a command that fails because a path outside the granted folders was refused (a
    command that gets past such a refusal and succeeds does not end the run). A command's own error is not a
    refusal: `command_failed` (a body that is not there, a shell too thick for its part, a mesh over
    the transfer budget) comes back to the plugin as it does to a script, the design stays as it
