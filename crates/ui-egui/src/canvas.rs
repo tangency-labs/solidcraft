@@ -15,7 +15,7 @@ use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{ObjectEnd, PatternDistance};
 use solidcraft_engine::geom::Mesh;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_kernel::services::form_curves::segment_direction;
+use solidcraft_kernel::form_maths::segment_direction;
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};

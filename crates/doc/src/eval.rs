@@ -19268,7 +19268,8 @@ pub fn chamfer_start_vertex(st: &ModelState, body: &Option<crate::BodyName>, edg
     let index = blend_target(st, body, &[edge])?;
     let mb = st.bodies.get(index).ok_or_else(|| DocError::Invalid("chamfer body not found".into()))?;
     let [a, b] = chamfer_edge_vertices(&mb.body, edge)?;
-    let point = |v: u32| mb.body.record().vertices.get(v as usize).map(|p| Vec3::from(p.point));
+    let record = mb.body.try_record()?;
+    let point = |v: u32| record.vertices.get(v as usize).map(|p| Vec3::from(p.point));
     let (Some(first), Some(last)) = (point(a), point(b)) else {
         return Err(DocError::Invalid("chamfer endpoint not found".into()));
     };
@@ -19288,7 +19289,7 @@ pub fn named_chamfer_start(mb: &ModelBody, edge: usize, name: &str) -> Option<Ve
     if !vertices.iter().any(|id| *id as usize == v) {
         return None;
     }
-    mb.body.record().vertices.get(v).map(|p| Vec3::from(p.point))
+    mb.body.try_record().ok()?.vertices.get(v).map(|p| Vec3::from(p.point))
 }
 
 /// The stored pick sits on the axis of a round, not on an edge. The nearest edge within a
