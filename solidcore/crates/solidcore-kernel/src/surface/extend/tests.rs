@@ -2827,7 +2827,10 @@ fn a_small_arc_far_from_the_origin_extends_ruled_along_its_generator() {
             let SideExtension::Extended(a) = done else {
                 panic!("({c}, {h}): {:?}", e.sides);
             };
-            assert!((a.enclosure.mid() - d).abs() <= 1e-6 * d, "({c}, {h}): {a:?}");
+            assert!(
+                (a.enclosure.mid() - d).abs() <= 1e-6 * d,
+                "({c}, {h}): {a:?}"
+            );
         }
         let grown = e.surface.natural_uv_domain_with_nurb(&kk).unwrap();
         let at = |v: f64| e.surface.evaluate_point(&kk, Point2::new(0.5, v)).unwrap();
@@ -2835,8 +2838,14 @@ fn a_small_arc_far_from_the_origin_extends_ruled_along_its_generator() {
         let near = e.extension + 1e-9;
         let (top, foot) = (at(grown.max().y), at(grown.min().y));
         assert!((out(top) - (c + r)).abs() <= near, "({c}, {h}): {top:?}");
-        assert!((top.z - (h + d)).abs() <= 1e-6 * d + near, "({c}, {h}): {top:?}");
-        assert!((out(foot) - (c - d)).abs() <= 1e-6 * d + near, "({c}, {h}): {foot:?}");
+        assert!(
+            (top.z - (h + d)).abs() <= 1e-6 * d + near,
+            "({c}, {h}): {top:?}"
+        );
+        assert!(
+            (out(foot) - (c - d)).abs() <= 1e-6 * d + near,
+            "({c}, {h}): {foot:?}"
+        );
         assert!((foot.z - (h - r)).abs() <= near, "({c}, {h}): {foot:?}");
     }
 }

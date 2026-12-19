@@ -41,11 +41,7 @@ pub fn point_on_circle(q: [f64; 3], axes: [[f64; 3]; 3], radius: f64, tol: f64) 
 /// axis toward `toward` with the part along `normal` taken out; `None` where either direction
 /// is too short to have one.
 #[must_use]
-pub fn circle_axes(
-    centre: [f64; 3],
-    toward: [f64; 3],
-    normal: [f64; 3],
-) -> Option<[[f64; 3]; 3]> {
+pub fn circle_axes(centre: [f64; 3], toward: [f64; 3], normal: [f64; 3]) -> Option<[[f64; 3]; 3]> {
     solidcore::eval::sphere::circle_axes(centre, toward, normal)
 }
 
