@@ -1,5 +1,5 @@
 //! Bounded quad topology tools independent of document and viewport state.
-use super::{Cage, Result, bad, key};
+use super::{Cage, Result, bad, key, symmetry::Symmetry};
 use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,6 +16,10 @@ impl Cage {
     /// Split a closed base cage along a separating seam, with independent
     /// compact controls on each new free boundary.
     pub fn split_seam(&self, selected: &[[usize; 2]]) -> Result<[Self; 2]> {
+        Ok(self.split_seam_with_map(selected)?.map(|(part, _)| part))
+    }
+    /// [`Cage::split_seam`], with where each point went in each part. A seam point is in both.
+    pub fn split_seam_with_map(&self, selected: &[[usize; 2]]) -> Result<[(Self, BTreeMap<usize, usize>); 2]> {
         self.validate()?;
         if self.faces.iter().any(|f| f.len() != 4) || !self.boundary_loops()?.is_empty() {
             return Err(bad("Unweld requires a closed all-quad base cage"));
@@ -60,7 +64,7 @@ impl Cage {
             }
             let mut part = self.clone();
             part.faces = faces.into_iter().map(|id| self.faces.get(id).cloned().ok_or_else(|| bad("invalid seam face"))).collect::<Result<_>>()?;
-            parts.push(part.finish_edit()?);
+            parts.push(part.finish_edit_with_map()?);
         }
         if parts.len() != 2 {
             return Err(bad("the selected seam does not separate the cage"));
@@ -200,6 +204,10 @@ impl Cage {
     }
 
     pub fn erase_and_fill(&self, selected: &[usize]) -> Result<Self> {
+        self.erase_and_fill_with_map(selected).map(|(cage, _)| cage)
+    }
+    /// [`Cage::erase_and_fill`], with where each kept point went: the erased interior points are dropped.
+    pub fn erase_and_fill_with_map(&self, selected: &[usize]) -> Result<(Self, BTreeMap<usize, usize>)> {
         let topology = self.topology()?;
         let removed = self.selected_faces(selected)?;
         if removed.len() == self.faces.len() {
@@ -229,7 +237,8 @@ impl Cage {
                 ])
             })
             .collect::<Result<Vec<_>>>()?;
-        out.fill_boundaries(&edges, FillMode::Minimal)
+        // A minimal fill only adds faces, so the kept points keep their numbers.
+        Ok((out.fill_boundaries(&edges, FillMode::Minimal)?, remap))
     }
 
     pub fn insert_edge_ring(&self, seed: [usize; 2], fraction: f64) -> Result<(Self, Vec<[usize; 2]>)> {
@@ -316,6 +325,46 @@ impl Cage {
                 Ok([*remap.get(&e[0]).ok_or_else(|| bad("inserted seam was lost"))?, *remap.get(&e[1]).ok_or_else(|| bad("inserted seam was lost"))?])
             })
             .collect::<Result<Vec<_>>>()?;
+        Ok((out, seams))
+    }
+
+    /// [`Cage::insert_edge_ring`] on a mirrored cage: the ring's mirror image is cut as well, unless the
+    /// ring is its own image. `fraction` starts at the seed's lower vertex ID, as it does there.
+    pub fn insert_mirrored_edge_ring(&self, seed: [usize; 2], fraction: f64, symmetry: &Symmetry) -> Result<(Self, Vec<[usize; 2]>)> {
+        let (first, seams) = self.insert_edge_ring(seed, fraction)?;
+        if symmetry.rederive(&first).is_ok() {
+            return Ok((first, seams));
+        }
+        // The ring only appends points, so the partners recorded for this cage still hold in `first`.
+        let image = |v: usize| symmetry.partners.get(v).copied().ok_or_else(|| bad("invalid mirror partner"));
+        let (low, high) = key(seed[0], seed[1]);
+        let (a, b) = (image(low)?, image(high)?);
+        let edges = first.topology()?.lookup;
+        let ([a, b], fraction) = if edges.contains_key(&key(a, b)) {
+            ([a, b], fraction)
+        } else {
+            // The ring crosses the plane and comes back against its own direction. It has cut this
+            // edge at `fraction` from `b`; the image belongs at `fraction` from `a`, in the longer part.
+            let cut = (self.points.len()..first.points.len())
+                .find(|&cut| edges.contains_key(&(a, cut)) && edges.contains_key(&(b, cut)))
+                .ok_or_else(|| bad("missing inserted endpoint"))?;
+            if fraction < 0.5 { ([a, cut], fraction / (1.0 - fraction)) } else { ([b, cut], (1.0 - fraction) / fraction) }
+        };
+        let (mut out, mut seams) = first.insert_edge_ring([a, b], if a < b { fraction } else { 1.0 - fraction })?;
+        let partners = symmetry.rederive(&out)?.partners;
+        let image = |v: usize| partners.get(v).copied().ok_or_else(|| bad("invalid mirror partner"));
+        // The second ring may have split seams of the first, so the first ring's are read as images.
+        let mirrored = seams.iter().map(|&[p, q]| Ok(<[usize; 2]>::from(key(image(p)?, image(q)?)))).collect::<Result<Vec<_>>>()?;
+        seams.extend(mirrored);
+        seams.sort_unstable();
+        seams.dedup();
+        // A point's sharpness must equal its image's exactly, not up to the rounding of the two cuts.
+        let sharpness: BTreeMap<_, _> = out.vertex_creases.iter().map(|c| (c.vertex, c.sharpness)).collect();
+        for crease in &mut out.vertex_creases {
+            if let Some(&given) = sharpness.get(&image(crease.vertex)?.min(crease.vertex)) {
+                crease.sharpness = given;
+            }
+        }
         Ok((out, seams))
     }
 
