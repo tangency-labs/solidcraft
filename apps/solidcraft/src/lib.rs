@@ -20,6 +20,8 @@
 #[cfg(not(target_os = "macos"))]
 use solidcraft_viewport::app_icon;
 #[cfg(target_os = "windows")]
+mod cli_close;
+#[cfg(target_os = "windows")]
 mod cli_console;
 #[cfg(test)]
 mod clipboard_tests;
@@ -34,6 +36,8 @@ mod desktop_transparency;
 mod device_lost;
 mod device_recovery;
 mod gpu_probe;
+#[cfg(target_os = "windows")]
+mod local_zone;
 #[cfg(target_os = "windows")]
 mod native_crash;
 #[cfg(target_os = "macos")]
@@ -369,6 +373,7 @@ impl eframe::App for App {
         // X11: the pen and mouse devices for the raw input stream, once the window is there.
         #[cfg(all(unix, not(target_os = "macos")))]
         self.pointers.attach_x11(window);
+        self.solve.desktop_pen_reader = self.pointers.reads_pens();
         #[cfg(target_os = "macos")]
         for f in if self.solve.file_picker_busy() { Vec::new() } else { open_documents::take() } {
             self.solve.open_chosen_file(&f);
@@ -484,7 +489,7 @@ impl eframe::App for App {
         if let Some(seen) = self.nav_bridge.buttons().or_else(|| self.openaxis.buttons()).or(read) {
             solidcraft_ui_egui::space_mouse::buttons_hook(&mut self.solve, ctx, seen, raw);
         }
-        self.solve.raw_input_hook_with_pointers(ctx, raw, self.pointers.take(ctx.pixels_per_point()));
+        self.solve.raw_input_hook_with_input(ctx, raw, self.pointers.take(ctx.pixels_per_point()));
     }
     /// A frame's UI: the starting page while the setup runs (in the saved language and fonts),
     /// then the app's, whose changed settings are written soon after (#8275).
@@ -862,7 +867,7 @@ impl App {
         if self.up && self.recovery.available() {
             let software = self.recovery.lost();
             log::error!("graphics: the device was lost ({reason}); making a new one (loss {} this session)", self.recovery.losses);
-            solidcraft_engine::note!("SolidCraft graphics: the device was lost ({reason}); making a new one, software {software}");
+            solidcraft_engine::note!("SolidCraft graphics: the device was lost ({reason}); making a new one, software requested {software}");
             // No crash: the session goes on and nothing closed. The loss is still kept, as a report
             // of its own kind (`device_lost_recovered`, with the renderer), so it can be counted.
             solidcraft_engine::crash::device_lost_recovered(&reason);
@@ -915,15 +920,13 @@ impl App {
             self.watch_device();
             return;
         };
-        let software = self.recovery.on_software || rs.adapter.get_info().device_type == eframe::wgpu::DeviceType::Cpu;
-        // The fallback (the software renderer) may be what was made.
-        self.recovery.on_software = software;
-        let (after_loss, cpu_renderer) = self.recovery.lost.as_ref().map_or((true, software), |l| (l.after_loss, l.cpu_renderer || software));
+        let message = self.recovery.replaced(&mut self.solve.graphics, rs.adapter.get_info().device_type);
+        let after_loss = self.recovery.lost.as_ref().is_none_or(|l| l.after_loss);
         solidcraft_ui_egui::gpu::log_window_errors(rs);
         self.gpu = Some(LostWatch {
             lost: solidcraft_ui_egui::gpu::watch_window(rs, 1).lost,
             after_loss,
-            cpu_renderer,
+            cpu_renderer: self.solve.graphics.software,
             lost_at: None,
             reason: String::new(),
         });
@@ -931,17 +934,14 @@ impl App {
         self.solve.device_replaced();
         let inputs = self.recovery.inputs;
         let saved_samples = recovery_msaa(self.solve.services.graphics_path.as_deref(), inputs.safe_mode);
-        let setup = gpu_setup(&mut self.solve, rs, saved_samples, inputs.safe, inputs.cpu_renderer || software);
+        let setup = gpu_setup(&mut self.solve, rs, saved_samples, inputs.safe);
         self.recovery.setup = Some(setup);
-        self.solve.graphics.replaced = self.recovery.losses;
-        self.solve.graphics.software = software;
         #[cfg(target_os = "windows")]
         {
             self.gl_backend_active = rs.adapter.get_info().backend == eframe::wgpu::Backend::Gl;
             let ctx = self.ctx.clone();
             self.reconcile_gl_titlebar(&ctx);
         }
-        let message = self.recovery.message(self.recovery.switched);
         log::warn!("graphics: {message}");
         self.solve.set_status(message, false);
     }
@@ -1963,7 +1963,10 @@ pub fn run() -> eframe::Result {
     // (they are delay-loaded, build.rs), so it also runs on Server Core.
     if solidcraft_cli::invoked_as_cli() {
         #[cfg(target_os = "windows")]
-        cli_console::attach_to_the_launchers_console();
+        {
+            cli_console::attach_to_the_launchers_console();
+            cli_close::answer_close_requests();
+        }
         cli_exit(solidcraft_cli::run());
     }
     // The agent chat starts this executable with `--cli` as its agent's MCP server.
@@ -2531,6 +2534,8 @@ pub fn run() -> eframe::Result {
         solidcraft_engine::crash::phase("app setup");
         mark("window and device ready");
         solidcraft_ui_egui::install_logic_input_guard(&cc.egui_ctx);
+        #[cfg(target_os = "windows")]
+        solidcraft_ui_egui::revision_dialog::set_local_offset_source(local_zone::offset_seconds);
         solidcraft_ui_egui::fonts::setup_bundled_fonts(&cc.egui_ctx);
         solidcraft_ui_egui::fonts::load_system_fonts_in_background(&cc.egui_ctx);
         solidcraft_ui_egui::fonts::add_system_font_fallback(&cc.egui_ctx);
@@ -2620,11 +2625,12 @@ pub fn run() -> eframe::Result {
         // A GPU error before the 3D view's setup is logged, not wgpu's panic.
         if let Some(rs) = cc.wgpu_render_state.as_ref() {
             solidcraft_ui_egui::gpu::log_window_errors(rs);
+            app.graphics.software = rs.adapter.get_info().device_type == eframe::wgpu::DeviceType::Cpu;
         }
         let gpu = cc.wgpu_render_state.as_ref().map(|rs| LostWatch {
             lost: solidcraft_ui_egui::gpu::watch_window(rs, 1).lost,
             after_loss: after_driver_loss,
-            cpu_renderer,
+            cpu_renderer: app.graphics.software,
             lost_at: None,
             reason: String::new(),
         });
@@ -2632,7 +2638,7 @@ pub fn run() -> eframe::Result {
         if let (Some(path), Some(rs)) = (&probe_confirm, cc.wgpu_render_state.as_ref()) {
             gpu_probe::confirm(path, &rs.adapter.get_info());
         }
-        let gpu_setup = cc.wgpu_render_state.as_ref().map(|rs| gpu_setup(&mut app, rs, saved_samples, safe, cpu_renderer));
+        let gpu_setup = cc.wgpu_render_state.as_ref().map(|rs| gpu_setup(&mut app, rs, saved_samples, safe));
         // `--control`/the environment name a port for this run; otherwise the preference (off
         // by default) opens its port, and turning it off or on later takes effect at once
         // (docs/control-protocol.md).
@@ -2822,7 +2828,6 @@ pub fn run() -> eframe::Result {
             recovery: device_recovery::Recovery {
                 software: Some(software_wgpu_options),
                 inputs: device_recovery::Inputs { safe, safe_mode, cpu_renderer },
-                on_software: cpu_renderer,
                 ..Default::default()
             },
             starting,
@@ -2896,8 +2901,8 @@ struct GpuSetup {
 /// The window device's setup for the 3D view (adapters for Preferences, the API, the depth format
 /// and the sample counts), at the start and for a new device after a lost one
 /// (`device_recovery`). `saved_samples`: the anti-aliasing the settings ask for; `safe`: safe
-/// graphics mode; `cpu_renderer`: the launch chose the software renderer.
-fn gpu_setup(app: &mut SolveApp, rs: &eframe::egui_wgpu::RenderState, saved_samples: Option<u16>, safe: bool, cpu_renderer: bool) -> GpuSetup {
+/// graphics mode.
+fn gpu_setup(app: &mut SolveApp, rs: &eframe::egui_wgpu::RenderState, saved_samples: Option<u16>, safe: bool) -> GpuSetup {
     app.services.graphics_adapters = rs
         .available_adapters
         .iter()
@@ -2935,7 +2940,7 @@ fn gpu_setup(app: &mut SolveApp, rs: &eframe::egui_wgpu::RenderState, saved_samp
     });
     // Safe graphics draws the scene without anti-aliasing; the saved choice is kept. The
     // software renderer draws 1x unless a level was chosen (#3321).
-    let software = cpu_renderer || info.device_type == eframe::wgpu::DeviceType::Cpu;
+    let software = info.device_type == eframe::wgpu::DeviceType::Cpu;
     let scene_samples =
         if safe { 1 } else { software_samples(scene_samples(info.backend, u32::from(samples), &supported), software, saved_samples.is_some()) };
     GpuSetup { rs: rs.clone(), depth_bits, samples, supported, scene_samples }
