@@ -933,6 +933,14 @@ pub fn half_space(_body: &Body, _plane: &Plane, _positive: bool) -> Result<(Opti
     refused("half space")
 }
 
+/// [`half_space`] without returning the auxiliary half-space box.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn half_space_part(_body: &Body, _plane: &Plane, _positive: bool) -> Result<Option<Body>> {
+    refused("half space")
+}
+
 /// [`half_space`] with a box sized from the body alone, so where the plane's origin sits does not
 /// matter (revolve to a plane cuts with it).
 ///

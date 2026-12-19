@@ -119,17 +119,10 @@ pub(crate) struct ExtrusionPlan<'a> {
     pub distance: f64,
 }
 
-/// The extrusion of `regions` from `start` to `end`, checked and planned region by region as
-/// [`extrude`] and [`extrude_whole_sides`] build it, each plan handed to `each` as soon as it is
-/// made: what another kernel builds the same solids from, and what names them after.
-pub(crate) fn extrusion_plans<'a, T>(
-    plane: &Plane,
-    regions: &'a [Region2],
-    start: f64,
-    end: f64,
-    one_curve: Option<&dyn Fn(&Seg2, &Seg2) -> bool>,
-    mut each: impl FnMut(ExtrusionPlan<'a>) -> Result<T>,
-) -> Result<Vec<T>> {
+/// What an extrusion refuses before it looks at its regions: the plane's frame, its offsets and
+/// their distance. Gives the offsets in order. `ops::half_space_part` asks the same before it
+/// leaves out a box it has no use for.
+pub(crate) fn check_extrude_inputs(plane: &Plane, regions: &[Region2], start: f64, end: f64) -> Result<(f64, f64)> {
     if !frame_ok(plane) {
         return Err(KernelError::Invalid("extrude frame is not finite and orthonormal".into()));
     }
@@ -141,6 +134,21 @@ pub(crate) fn extrusion_plans<'a, T>(
     if regions.is_empty() {
         return Err(KernelError::Invalid("no profile selected".into()));
     }
+    Ok((lo, hi))
+}
+
+/// The extrusion of `regions` from `start` to `end`, checked and planned region by region as
+/// [`extrude`] and [`extrude_whole_sides`] build it, each plan handed to `each` as soon as it is
+/// made: what another kernel builds the same solids from, and what names them after.
+pub(crate) fn extrusion_plans<'a, T>(
+    plane: &Plane,
+    regions: &'a [Region2],
+    start: f64,
+    end: f64,
+    one_curve: Option<&dyn Fn(&Seg2, &Seg2) -> bool>,
+    mut each: impl FnMut(ExtrusionPlan<'a>) -> Result<T>,
+) -> Result<Vec<T>> {
+    let (lo, hi) = check_extrude_inputs(plane, regions, start, end)?;
     regions
         .iter()
         .map(|r| {
