@@ -21994,6 +21994,7 @@ fn twin_chamfer(doc: &mut Document, comp: u64, p: Vec3, name: String) -> u64 {
             distance2: None,
             angle: None,
             flip: false,
+            profile: None,
             body: Some("Screw".into()),
             tangent_chain: false,
             measure: crate::ChamferMeasure::NEW,

@@ -10569,6 +10569,7 @@ fn knife_chamfer_doc(d: f64, measure: crate::ChamferMeasure) -> Document {
             distance2: None,
             angle: None,
             flip: false,
+            profile: None,
             body: None,
             tangent_chain: true,
             measure,
