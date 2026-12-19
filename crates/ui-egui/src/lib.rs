@@ -6714,12 +6714,12 @@ impl SolveApp {
             // The model view is not drawn, so no shown dimension can be double-clicked.
             dim_view::set_model_drawn(Vec::new());
             render_workspace::show(self, ui);
-        } else if self.session.forms_prototype.is_some() {
-            // Form mode draws the cage with the design around it in the main view, with the
-            // ribbon, browser and timeline as they are in a sketch.
-            dim_view::set_model_drawn(Vec::new());
-            forms_prototype::show(self, ui);
         } else {
+            // Form mode's jobs run first; the main view then draws the cage with the design, as
+            // it draws an open sketch (`viewport::show_view`).
+            if forms_prototype::open(self) {
+                forms_prototype::tick(self, ui.ctx());
+            }
             viewport::show(self, ui);
         }
         view_window_drag::paint_hover_outline(self, ui);

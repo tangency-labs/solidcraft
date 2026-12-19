@@ -4290,6 +4290,87 @@ fn a_through_hole_made_larger_is_cut_by_one_ring() {
     assert_eq!(rings, 1, "the ring's difference");
 }
 
+/// Two through holes of radius 3, 10 apart in a 40 x 30 x 8 plate, both walls moved 3 into the
+/// plate at once: radius 6, so the holes overlap and merge into one opening. The general move
+/// left the two walls crossing uncut and refused ("the results are not merged"); the two rings
+/// cut together give the plate less the union of the two discs. With `a = acos(5/6)` the discs
+/// overlap in `72 a - 10 sqrt 11`, so the union is `U = 72 (pi - a) + 10 sqrt 11` and the
+/// opening's outline `24 (pi - a)` long: `V = 8 (1200 - U)`, `A = 2 (1200 - U) + 1120 +
+/// 8 * 24 (pi - a)`. Moved 1 instead (radius 4, rings 2 apart), the rings stay apart and the
+/// walls move the general way, as before: two holes of radius 4. Moved back in (radius 2) the
+/// rings never meet either.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form's angle and root, not ops geometry
+fn two_holes_grown_until_they_merge_are_cut_by_their_rings_together() {
+    use solidcore::kernel::WorkCounters;
+    all_fixes();
+    let plate = || {
+        let mut b = make_box([0.0; 3], [40.0, 30.0, 8.0]).unwrap();
+        for x in [15.0, 25.0] {
+            let hole = make_cylinder([x, 15.0, -1.0], 3.0, 10.0).unwrap();
+            b = crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        }
+        b
+    };
+    let walls = |b: &Body, o: &Order| {
+        [
+            through(b, o, [15.0, 18.0, 4.0]),
+            through(b, o, [25.0, 18.0, 4.0]),
+        ]
+    };
+
+    // the general move alone is refused here (its walls cross uncut), so what follows is the
+    // rings' retry, made from the body as it was before that move
+    let b = plate();
+    let o = order(&b);
+    let picked: Vec<_> = walls(&b, &o).iter().map(|&i| o.faces[i]).collect();
+    let general = session::with_body("probe", &b, |k, kb| {
+        let mut exec = solidcore::offset::offset_faces::OffsetFacesExecutive::new();
+        Ok(exec.offset_faces(k, kb, &picked, -3.0).is_err())
+    })
+    .unwrap();
+    assert!(general, "the general move of the two walls is refused");
+    let b = plate();
+    let o = order(&b);
+    let (moved, rings) = session::counted(WorkCounters::cylinder_rings, || {
+        offset_faces(&b, &o, &walls(&b, &o), -3.0)
+    });
+    moved.unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(rings, 2, "both rings cut");
+    let a = det::acos(5.0 / 6.0);
+    let union = 72.0 * (PI - a) + 10.0 * 11f64.sqrt();
+    let want_v = 8.0 * (1200.0 - union);
+    let want_a = 2.0 * (1200.0 - union) + 1120.0 + 8.0 * 24.0 * (PI - a);
+    assert!(
+        rel(volume(&b), want_v) < 1e-9,
+        "V {} vs {want_v}",
+        volume(&b)
+    );
+    let area = b.area(1e-10).unwrap();
+    assert!(rel(area, want_a) < 1e-9, "A {area} vs {want_a}");
+    assert_eq!(b.solid_count().unwrap(), 1);
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+
+    for (d, r) in [(-1.0, 4.0), (1.0, 2.0)] {
+        let b = plate();
+        let o = order(&b);
+        let (moved, rings) = session::counted(WorkCounters::cylinder_rings, || {
+            offset_faces(&b, &o, &walls(&b, &o), d)
+        });
+        moved.unwrap_or_else(|e| panic!("{d}: {e:?}"));
+        assert_eq!(rings, 0, "{d}: rings apart, the general move");
+        let want = 8.0 * (1200.0 - 2.0 * PI * r * r);
+        assert!(
+            rel(volume(&b), want) < 1e-9,
+            "{d}: V {} vs {want}",
+            volume(&b)
+        );
+    }
+}
+
 /// A blind hole, its floor a plane square to its axis: the ring runs from the floor to the top,
 /// and the floor shrinks with the wall. A boss, its outward normal away from its axis, turned
 /// from a block 20 high (so its top is the block's own plane): moved out it grows by a ring
