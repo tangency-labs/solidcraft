@@ -657,6 +657,10 @@ pub struct UiState {
     pub pick_mode: solidcraft_engine::PickMode,
     /// 0: shaded with edges, 1: shaded, 2: wireframe, 3: shaded with hidden edges.
     pub visual_style: u8,
+    /// The shading to restore when leaving Wireframe. A view opened in Wireframe
+    /// starts with Shaded with edges as its return style.
+    #[serde(skip)]
+    pub last_shaded_style: u8,
     /// What a left drag on a part moves (`assembly.drag_scope`, the Navigation Bar's Drag): kept
     /// for the session.
     pub drag_scope: solidcraft_engine::schema::drag_scope::DragScope,
@@ -674,6 +678,20 @@ pub struct UiState {
 }
 
 impl UiState {
+    fn shaded_style(&self) -> u8 {
+        match self.visual_style {
+            0 | 1 | 3 => self.visual_style,
+            _ => self.last_shaded_style,
+        }
+    }
+
+    fn set_visual_style(&mut self, style: u8) {
+        if style == solidcraft_engine::schema::view_navigation::VisualStyle::Wireframe.index() {
+            self.last_shaded_style = self.shaded_style();
+        }
+        self.visual_style = style;
+    }
+
     /// Keeps the session-only fields (`#[serde(skip)]`) of `now`: `ui.set` reads the rest from
     /// JSON, which never carries them, so without this a `ui.set {perspective}` turned the Sketch
     /// Palette's display choices and the open ribbon state back to their defaults.
@@ -699,6 +717,7 @@ impl UiState {
         self.dimension_hide_design_unit = *dimension_hide_design_unit;
         self.constraint_glyphs_selected_only = *constraint_glyphs_selected_only;
         self.sketch_open_view = *sketch_open_view;
+        self.last_shaded_style = now.shaded_style();
     }
 }
 
@@ -732,6 +751,7 @@ impl Default for UiState {
             lasso_select: false,
             pick_mode: Default::default(),
             visual_style: 0,
+            last_shaded_style: 0,
             drag_scope: Default::default(),
             ground_shadow: true,
             up_axis: Default::default(),
@@ -2187,7 +2207,7 @@ impl SolveApp {
             self.autosave_minutes = m.clamp(0.0, 600.0);
         }
         if let Some(s) = v.get("visual_style").and_then(Value::as_u64) {
-            self.ui.visual_style = u8::try_from(s.min(3)).unwrap_or(0);
+            self.ui.set_visual_style(u8::try_from(s.min(3)).unwrap_or(0));
         }
         // Browser folders the user opened or closed.
         let keys = |k: &str| -> std::collections::BTreeSet<String> {
@@ -2803,7 +2823,14 @@ impl SolveApp {
                 crate::drag_scope::COMMAND => crate::drag_scope::applied(self, v),
                 "view.visual_style" => {
                     if let Some(index) = v.get("index").and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok()) {
-                        self.ui.visual_style = index;
+                        self.ui.set_visual_style(index);
+                    }
+                }
+                "view.wireframe" => {
+                    let wire = solidcraft_engine::schema::view_navigation::VisualStyle::Wireframe.index();
+                    let active = self.ui.visual_style == wire;
+                    if v.get("on").and_then(Value::as_bool).unwrap_or(!active) != active {
+                        self.ui.set_visual_style(if active { self.ui.last_shaded_style } else { wire });
                     }
                 }
                 // The command and the preference are one setting.
@@ -3787,6 +3814,7 @@ impl SolveApp {
                 | "view.orbit_mode"
                 | "view.zoom_mode"
                 | "view.spin"
+                | "view.wireframe"
                 | "view.grid"
                 | "view.ground_shadow"
                 | "view.navigation_bar"
