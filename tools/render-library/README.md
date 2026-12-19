@@ -10,9 +10,9 @@ manifests and their authoring-readiness flags are never rewritten.
 python tools/render-library/generate.py --check
 ```
 
-Without `--check`, the generator writes `library_data.rs`. It verifies all 192
+Without `--check`, the generator writes `library_data.rs`. It verifies all 280
 runtime eight-bit maps and 24 HDR files against their published encoded hashes.
-The 48 sixteen-bit height maps remain authoring-only and are not silently decoded
+The 70 sixteen-bit height maps remain authoring-only and are not silently decoded
 as eight-bit color.
 
 ## Focused hardware GPU probe

@@ -22,6 +22,17 @@ engineering grades. Visual edits do not change density, mass or geometry. Wood,
 solar and regolith entries are labelled uniform previews; their future texture
 metadata does not install textures, grain, displacement or electrical properties.
 
+For CPU and GPU path-traced renders, each starter wood has a built-in surface map
+set made to its texture recipe (SURF-063 to SURF-070: the same repeat in
+millimetres, grain along V, a colour range whose mean over the tile is the appearance's colour),
+and Soft Satin Stainless has the cross-satin set SURF-002. `render.library.list`
+and `render.library.describe` give a surface's `projection.starter_appearances`
+and a material concept's `projection.surfaces`; bind the maps with
+`render.library.surface.bind`. Binding needs a build with the `bundled-render-library`
+feature, as the desktop app is built; the CLI's default build lists the surfaces but
+refuses to bind them. Assigning the appearance itself still sets only its
+uniform colour. The table is `crates/engine/src/cmd/render/starter_surfaces.rs`.
+
 This change uses existing appearance commands and persistence. It adds no image
 pack, runtime network access, new renderer, UI layout or manual format version.
 

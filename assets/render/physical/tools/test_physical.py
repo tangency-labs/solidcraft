@@ -24,7 +24,7 @@ class PhysicalTests(unittest.TestCase):
     def test_all_profiles_and_associations_validate(self):
         self.assertGreaterEqual(len(self.profiles),51)
         self.assertEqual(len(self.bindings['catalog']),600)
-        self.assertEqual(len(self.bindings['surfaces']),48)
+        self.assertEqual(len(self.bindings['surfaces']),70)
 
     def test_duplicate_json_fields_and_nonfinite_literals_refuse(self):
         with self.assertRaises(p.Invalid):json.loads('{"density":1,"density":2}',object_pairs_hook=p.unique)
@@ -239,7 +239,11 @@ class PhysicalTests(unittest.TestCase):
         self.assertEqual(c['nonempty_native_cards']+c['extended_only_profiles'],c['profile_count'])
         self.assertEqual(c['concepts_with_reference_candidates']+c['concepts_needing_specific_recipe'],600)
         self.assertFalse(c['numerically_complete_catalog_claim'])
-        self.assertEqual(c['surfaces_with_reference_candidates'],48)
+        # A surface has candidates exactly when its first concept has reference profiles.
+        concepts={b['catalog_id']:b for b in self.bindings['catalog']}
+        expected=sum(bool(concepts[s['catalog_ids'][0]]['references']) for s in self.bindings['surfaces'])
+        self.assertEqual(c['surfaces_with_reference_candidates'],expected)
+        self.assertLessEqual(c['surfaces_with_reference_candidates'],c['surface_specifications'])
 
     def test_cured_resin_state_survives_native_projection(self):
         result=p.native_card(self.profiles['sikafloor161-cured'],self.source_map)

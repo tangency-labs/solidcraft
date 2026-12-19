@@ -54,10 +54,10 @@ an explicit update and review rather than an automatic acceptance-hash refresh.
 
 | Resource | Native checks |
 | --- | --- |
-| 192 eight-bit maps | Exact encoded SHA-256/size, full `TextureSource` decode and equality with the authoring tool's decoded-pixel digest |
-| 192 normalized inputs | `NormalizationSource` with an explicit source-sRGB declaration, independent transfer/data expectations for every channel, no unexpected clipping or orientation operation |
-| 1,920 mip levels including base levels | `TextureView` and `MipChain`, ten levels per map, final 1x1 mean conservation and periodic bilinear/trilinear sampling |
-| 48 height sources | Full native grayscale-16 PNG decode, little-endian sample digest and range, plus deliberate refusal by the strict eight-bit input route; no invented height role |
+| 280 eight-bit maps | Exact encoded SHA-256/size, full `TextureSource` decode and equality with the authoring tool's decoded-pixel digest |
+| 280 normalized inputs | `NormalizationSource` with an explicit source-sRGB declaration, independent transfer/data expectations for every channel, no unexpected clipping or orientation operation |
+| 2,800 mip levels including base levels | `TextureView` and `MipChain`, ten levels per map, final 1x1 mean conservation and periodic bilinear/trilinear sampling |
+| 70 height sources | Full native grayscale-16 PNG decode, little-endian sample digest and range, plus deliberate refusal by the strict eight-bit input route; no invented height role |
 | 24 HDR probes | `HdrSource` and the cooperative `HdrDecodeTask`, bounded completion, full float pixel digest, primaries/exposure/correction, radiance range, spherical mean and six directional cosine integrals |
 | Cancellation and hostile inputs | Source reuse after texture cancellation, consumed HDR task after cancellation, no partial mip chain, altered hashes, bounded reads, ambiguous paths, duplicate known fields and unsupported map roles |
 

@@ -14,7 +14,7 @@ second independently edited dataset.
 | Material concept specifications | **600/600** have an explicit physical role, identification requirements and unknowns |
 | Concepts with reference candidates | **306**; these can be substrate, constituent, comparison or named-grade candidates |
 | Concepts still requiring a specific formulation | **294**; no unrelated numerical material is substituted |
-| Authored PBR surface associations | **48/48** linked to reviewed reference candidates and explicit physical-role rules |
+| Authored PBR surface associations | **70** with explicit physical-role rules; **61** linked to reviewed reference candidates (the other 9 name concepts that need a specific recipe) |
 | Schema-1 native projections | **59 envelopes**: **48 nonempty**, **11 extended-only**, **113 native property blocks** |
 | References eligible for material creation | **46** have a supported point density; other references do not acquire an invented mass density |
 
@@ -33,7 +33,7 @@ assigned to a body, and no appearance edit changes its engineering data.
   records. Public availability is not a redistribution licence or authentication.
 - [quantities.json](quantities.json): units, dimensions and bounds. Hardness scales,
   thermal transitions, frequencies and directional measurements remain distinct.
-- [bindings.json](bindings.json): all 600 concept specifications and 48 authored
+- [bindings.json](bindings.json): all 600 concept specifications and 70 authored
   surface relationships, including substrate/stack/recipe dependencies.
 - [exports/native-cards.json](exports/native-cards.json): conservative native
   schema-1 projections, with every excluded property identified and retained in

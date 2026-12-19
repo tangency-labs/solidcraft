@@ -9,8 +9,8 @@
     },
     "surfaces": {
       "path": "assets/render/starter/materials/manifest.json",
-      "sha256": "3e509042c0deaebf2332eee4040cc3cca77be89ec27ae12894e876cf69febe89",
-      "count": 48
+      "sha256": "561cf7361331449d139f87504cfcba79d38bd875f0aad9fc89c0ea1574c298b4",
+      "count": 70
     }
   },
   "role_definitions": {
@@ -16576,6 +16576,322 @@
       ],
       "physical_role": "granular",
       "status": "reference_selection_required",
+      "auto_assign_body": false,
+      "preserve_existing_material": true
+    },
+    {
+      "surface_id": "SURF-049",
+      "name": "Smooth-formwork concrete",
+      "catalog_ids": [
+        "MAT-091"
+      ],
+      "physical_binding_ids": [
+        "MAT-091"
+      ],
+      "physical_role": "composite",
+      "status": "specific_recipe_required",
+      "auto_assign_body": false,
+      "preserve_existing_material": true
+    },
+    {
+      "surface_id": "SURF-050",
+      "name": "Diamond knurl, 1.0 mm pitch, steel",
+      "catalog_ids": [
+        "MAT-268"
+      ],
+      "physical_binding_ids": [
+        "MAT-268"
+      ],
+      "physical_role": "bulk",
+      "status": "reference_selection_required",
+      "auto_assign_body": false,
+      "preserve_existing_material": true
+    },
+    {
+      "surface_id": "SURF-051",
+      "name": "Steel chequer plate, mill scale",
+      "catalog_ids": [
+        "MAT-005",
+        "MAT-017"
+      ],
+      "physical_binding_ids": [
+        "MAT-005",
+        "MAT-017"
+      ],
+      "physical_role": "bulk",
+      "status": "reference_selection_required",
+      "auto_assign_body": false,
+      "preserve_existing_material": true
+    },
+    {
+      "surface_id": "SURF-052",
+      "name": "Aluminium chequer plate",
+      "catalog_ids": [
+        "MAT-017"
+      ],
+      "physical_binding_ids": [
+        "MAT-017"
+      ],
+      "physical_role": "bulk",
+      "status": "reference_selection_required",
+      "auto_assign_body": false,
+      "preserve_existing_material": true
+    },
+    {
+      "surface_id": "SURF-053",
+      "name": "Pebble-grain leather, dark brown",
+      "catalog_ids": [
+        "MAT-138",
+        "MAT-140"
+      ],
+      "physical_binding_ids": [
+        "MAT-138",
+        "MAT-140"
+      ],
+      "physical_role": "textile",
+      "status": "specific_recipe_required",
+      "auto_assign_body": false,
+      "preserve_existing_material": true
+    },
+    {
+      "surface_id": "SURF-054",
+      "name": "Natural cotton canvas",
+      "catalog_ids": [
+        "MAT-133",
+        "MAT-131"
+      ],
+      "physical_binding_ids": [
+        "MAT-133",
+        "MAT-131"
+      ],
+      "physical_role": "textile",
+      "status": "specific_recipe_required",
+      "auto_assign_body": false,
+      "preserve_existing_material": true
+    },
+    {
+      "surface_id": "SURF-055",
+      "name": "Oriented strand board face",
+      "catalog_ids": [
+        "MAT-122"
+      ],
+      "physical_binding_ids": [
+        "MAT-122"
+      ],
+      "physical_role": "panel",
+      "status": "specific_recipe_required",
+      "auto_assign_body": false,
+      "preserve_existing_material": true
+    },
+    {
+      "surface_id": "SURF-056",
+      "name": "Particleboard (chipboard) face, raw",
+      "catalog_ids": [
+        "MAT-124"
+      ],
+      "physical_binding_ids": [
+        "MAT-124"
+      ],
+      "physical_role": "panel",
+      "status": "specific_recipe_required",
+      "auto_assign_body": false,
+      "preserve_existing_material": true
+    },
+    {
+      "surface_id": "SURF-057",
+      "name": "White melamine-faced board",
+      "catalog_ids": [
+        "MAT-125"
+      ],
+      "physical_binding_ids": [
+        "MAT-125"
+      ],
+      "physical_role": "panel",
+      "status": "reference_selection_required",
+      "auto_assign_body": false,
+      "preserve_existing_material": true
+    },
+    {
+      "surface_id": "SURF-058",
+      "name": "Glass-fibre chopped strand mat laminate",
+      "catalog_ids": [
+        "MAT-156"
+      ],
+      "physical_binding_ids": [
+        "MAT-156"
+      ],
+      "physical_role": "composite",
+      "status": "specific_recipe_required",
+      "auto_assign_body": false,
+      "preserve_existing_material": true
+    },
+    {
+      "surface_id": "SURF-059",
+      "name": "Red anodised aluminium, brushed",
+      "catalog_ids": [
+        "MAT-015"
+      ],
+      "physical_binding_ids": [
+        "MAT-015"
+      ],
+      "physical_role": "layer",
+      "status": "reference_selection_required",
+      "auto_assign_body": false,
+      "preserve_existing_material": true
+    },
+    {
+      "surface_id": "SURF-060",
+      "name": "Blue anodised aluminium, bead-blasted",
+      "catalog_ids": [
+        "MAT-015"
+      ],
+      "physical_binding_ids": [
+        "MAT-015"
+      ],
+      "physical_role": "layer",
+      "status": "reference_selection_required",
+      "auto_assign_body": false,
+      "preserve_existing_material": true
+    },
+    {
+      "surface_id": "SURF-061",
+      "name": "Gold anodised aluminium, brushed",
+      "catalog_ids": [
+        "MAT-015"
+      ],
+      "physical_binding_ids": [
+        "MAT-015"
+      ],
+      "physical_role": "layer",
+      "status": "reference_selection_required",
+      "auto_assign_body": false,
+      "preserve_existing_material": true
+    },
+    {
+      "surface_id": "SURF-062",
+      "name": "Sand-cast grey iron, as cast",
+      "catalog_ids": [
+        "MAT-009",
+        "MAT-018"
+      ],
+      "physical_binding_ids": [
+        "MAT-009",
+        "MAT-018"
+      ],
+      "physical_role": "bulk",
+      "status": "specific_recipe_required",
+      "auto_assign_body": false,
+      "preserve_existing_material": true
+    },
+    {
+      "surface_id": "SURF-063",
+      "name": "Honey oak grain",
+      "catalog_ids": [
+        "MAT-111"
+      ],
+      "physical_binding_ids": [
+        "MAT-111"
+      ],
+      "physical_role": "wood",
+      "status": "reference_selection_required",
+      "auto_assign_body": false,
+      "preserve_existing_material": true
+    },
+    {
+      "surface_id": "SURF-064",
+      "name": "Smoked oak grain",
+      "catalog_ids": [
+        "MAT-111"
+      ],
+      "physical_binding_ids": [
+        "MAT-111"
+      ],
+      "physical_role": "wood",
+      "status": "reference_selection_required",
+      "auto_assign_body": false,
+      "preserve_existing_material": true
+    },
+    {
+      "surface_id": "SURF-065",
+      "name": "Dark walnut grain",
+      "catalog_ids": [
+        "MAT-113"
+      ],
+      "physical_binding_ids": [
+        "MAT-113"
+      ],
+      "physical_role": "wood",
+      "status": "reference_selection_required",
+      "auto_assign_body": false,
+      "preserve_existing_material": true
+    },
+    {
+      "surface_id": "SURF-066",
+      "name": "Light maple grain",
+      "catalog_ids": [
+        "MAT-115"
+      ],
+      "physical_binding_ids": [
+        "MAT-115"
+      ],
+      "physical_role": "wood",
+      "status": "specific_recipe_required",
+      "auto_assign_body": false,
+      "preserve_existing_material": true
+    },
+    {
+      "surface_id": "SURF-067",
+      "name": "Warm cherry grain",
+      "catalog_ids": [
+        "MAT-403"
+      ],
+      "physical_binding_ids": [
+        "MAT-403"
+      ],
+      "physical_role": "wood",
+      "status": "reference_selection_required",
+      "auto_assign_body": false,
+      "preserve_existing_material": true
+    },
+    {
+      "surface_id": "SURF-068",
+      "name": "Pale ash grain",
+      "catalog_ids": [
+        "MAT-401"
+      ],
+      "physical_binding_ids": [
+        "MAT-401"
+      ],
+      "physical_role": "wood",
+      "status": "reference_selection_required",
+      "auto_assign_body": false,
+      "preserve_existing_material": true
+    },
+    {
+      "surface_id": "SURF-069",
+      "name": "Cream birch grain",
+      "catalog_ids": [
+        "MAT-117"
+      ],
+      "physical_binding_ids": [
+        "MAT-117"
+      ],
+      "physical_role": "wood",
+      "status": "reference_selection_required",
+      "auto_assign_body": false,
+      "preserve_existing_material": true
+    },
+    {
+      "surface_id": "SURF-070",
+      "name": "Golden teak grain",
+      "catalog_ids": [
+        "MAT-118"
+      ],
+      "physical_binding_ids": [
+        "MAT-118"
+      ],
+      "physical_role": "wood",
+      "status": "specific_recipe_required",
       "auto_assign_body": false,
       "preserve_existing_material": true
     }

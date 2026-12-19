@@ -123,6 +123,134 @@ class NumericalSurfaceChecks(unittest.TestCase):
         np.testing.assert_array_equal(plain_low, [True, False] * 4)
         self.assertFalse(np.allclose(twill, plain))
 
+    def test_knurl_crests_follow_the_cycle_counts(self):
+        item = synthetic_item()
+        item.update(pattern="knurl", cycles_u=32, cycles_v=16)
+        u = (np.arange(8192) + 0.5) / 8192
+
+        def maxima(height):
+            return int(np.sum((height > np.roll(height, 1)) & (height >= np.roll(height, -1))))
+
+        with patch.object(mat, "noise", lambda x, y, _s, _f=1: np.zeros(np.broadcast_shapes(np.shape(x), np.shape(y)))):
+            # On v = 0 both groove sets are in phase: h = triangle(cu u), one crest per cycle.
+            self.assertEqual(maxima(mat.fields(item, u, 0.0)[0]), 32)
+            # A quarter V-cycle later the sets are half a period apart: two crests per cycle,
+            # each where the rising flank of one set meets the falling flank of the other.
+            self.assertEqual(maxima(mat.fields(item, u, 0.25 / 16)[0]), 64)
+
+    def test_knurl_recipe_has_the_cited_pitch_helix_and_flank_slope(self):
+        recipe = next(x for x in mat.load_json(mat.RECIPES)["items"] if x["pattern"] == "knurl")
+        tu, tv = recipe["tile_mm"]
+        # Groove set a = cu u + cv v has crest lines with normal (cu/tu, cv/tv) per mm.
+        normal = np.array([recipe["cycles_u"] / tu, recipe["cycles_v"] / tv])
+        self.assertAlmostEqual(1 / np.linalg.norm(normal), 1.0, places=12)  # DIN 403 pitch 1.0 mm
+        # The crest lines make 30 degrees with V, the knurled cylinder's axis.
+        self.assertAlmostEqual(math.degrees(math.atan2(normal[1], normal[0])), 30.0, places=10)
+        # Sharp 90-degree teeth: depth half the pitch, so every flank has slope 1 and a
+        # normal at 45 degrees, nz = 1/sqrt(2).
+        self.assertEqual(recipe["height_span_mm"], 0.5)
+        with patch.object(mat, "noise", lambda x, y, _s, _f=1: np.zeros(np.broadcast_shapes(np.shape(x), np.shape(y)))):
+            maps = mat.make_maps(recipe, 2048)
+        nz = maps["normal_open_gl"][..., 2].astype(np.float64) / 255 * 2 - 1
+        # At 2048 pixels a flank is 32 pixels wide, and the central difference is exact on it
+        # except one pixel from each crease, so most pixels are flank pixels and the median is a
+        # flank normal. One 8-bit step of the encoding is 2/255; height quantization adds
+        # 0.5/65535 per pixel, negligible here.
+        self.assertLessEqual(abs(float(np.median(nz)) - 1 / math.sqrt(2)), 2 / 255)
+
+    def test_chequer_and_sand_cast_recipes_have_their_stated_relief(self):
+        recipes = {x["id"]: x for x in mat.load_json(mat.RECIPES)["items"]}
+        zero = lambda x, y, _s, _f=1: np.zeros(np.broadcast_shapes(np.shape(x), np.shape(y)))
+        # A lozenge's centre is 4.5 mm (a sixth of the 27 mm pitch) inside its edge, more than the
+        # 1.2 mm flank, so the field is at the top, 0.92; a cell corner is bare plate, 0.08. The
+        # exported rise is that difference times height_span_mm, and must be the stated rise.
+        # The spans are rounded to 4 decimals, so the rise is exact to 0.84 * 0.00005 mm.
+        for surface, stated_rise in (("SURF-051", 1.5), ("SURF-052", 1.2)):
+            item = recipes[surface]
+            cu, cv = item["cycles_u"], item["cycles_v"]
+            with patch.object(mat, "noise", zero):
+                top = float(mat.fields(item, 0.5 / cu, 0.5 / cv)[0])
+                bare = float(mat.fields(item, 0.0, 0.0)[0])
+            with self.subTest(surface=surface):
+                self.assertAlmostEqual(top, 0.92, places=12)
+                self.assertAlmostEqual(bare, 0.08, places=12)
+                self.assertAlmostEqual((top - bare) * item["height_span_mm"], stated_rise,
+                                       delta=0.84 * 0.00005)
+        # A sand-grain dimple is a spherical cap: at its centre (distance 0) the field drops by its
+        # full depth, outside it (distance past the radius) not at all. Depth times the span must
+        # be the stated 0.15 mm.
+        item = recipes["SURF-062"]
+
+        def at_distance(first):
+            def cells(u, v, _n, _seed, values=1):
+                shape = np.broadcast_shapes(np.shape(u), np.shape(v))
+                return np.full(shape, first), np.ones(shape), np.full(shape + (values,), 0.5)
+            with patch.object(mat, "noise", zero), patch.object(mat, "cells", cells):
+                return float(mat.fields(item, 0.25, 0.25)[0])
+
+        self.assertAlmostEqual((at_distance(1.0) - at_distance(0.0)) * item["height_span_mm"], 0.15,
+                               places=12)
+
+    def test_chequer_lozenges_alternate_per_cell(self):
+        item = synthetic_item()
+        item.update(pattern="chequer", tile_mm=[216.0, 216.0], cycles_u=8, cycles_v=8)
+        pitch = 27.0
+        zero = lambda x, y, _s, _f=1: np.zeros(np.broadcast_shapes(np.shape(x), np.shape(y)))
+        i, j = np.meshgrid(np.arange(8), np.arange(8), indexing="ij")
+        cu, cv = (i.ravel() + 0.5) / 8, (j.ravel() + 0.5) / 8
+        sign = np.where((i.ravel() + j.ravel()) % 2 == 0, 1.0, -1.0)
+        # 0.35 pitch from the centre along a diagonal, in tile units.
+        step = 0.35 * pitch / math.sqrt(2) / 216
+        with patch.object(mat, "noise", zero):
+            top = mat.fields(item, cu, cv)[0]
+            corner = mat.fields(item, i.ravel() / 8, j.ravel() / 8)[0]
+            on_axis = mat.fields(item, cu + step, cv + sign * step)[0]
+            across = mat.fields(item, cu + step, cv - sign * step)[0]
+        # Each of the 64 cells carries one lozenge, full height (0.08 + 0.84) at its centre;
+        # the cell corners are bare plate (0.08).
+        np.testing.assert_allclose(top, 0.92, atol=1e-12)
+        np.testing.assert_allclose(corner, 0.08, atol=1e-12)
+        # Along its own diagonal a lozenge (half-length 13.5 mm) still stands 0.35 pitch out;
+        # across it (half-width 4.5 mm) the same distance is bare plate. Neighbours alternate.
+        self.assertTrue(np.all(on_axis > 0.5))
+        np.testing.assert_allclose(across, 0.08, atol=1e-12)
+
+    def test_jittered_cells_find_the_exact_nearest_points(self):
+        n, seed = 6, 4711
+        rng = np.random.Generator(np.random.PCG64(seed))
+        table = rng.random((n, n, 3))
+        points = np.stack(((np.arange(n)[:, None] + table[..., 0]) / n,
+                           (np.arange(n)[None, :] + table[..., 1]) / n), -1).reshape(-1, 2)
+        sample = np.random.Generator(np.random.PCG64(1)).random((400, 2))
+        first, second, value = mat.cells(sample[:, 0], sample[:, 1], n, seed)
+        # Brute force over all n*n points and their eight periodic images.
+        d = sample[:, None, :] - points[None, :, :]
+        d = (d + 0.5) % 1 - 0.5
+        dist = np.sort(np.linalg.norm(d, axis=-1), axis=1)
+        np.testing.assert_allclose(first, dist[:, 0], atol=1e-14)
+        np.testing.assert_allclose(second, dist[:, 1], atol=1e-14)
+        self.assertTrue(np.all(first <= math.sqrt(2) / n))
+        nearest = np.argmin(np.linalg.norm(d, axis=-1), axis=1)
+        np.testing.assert_array_equal(value[:, 0], table.reshape(-1, 3)[nearest, 2])
+
+    def test_strands_follow_their_layout(self):
+        item = synthetic_item()
+        item.update(pattern="osb", tile_mm=[300.0, 300.0], cycles_u=15, cycles_v=3)
+        centres, angles, shades, lifts, sizes = mat.strand_layout(item)
+        # Three layers of cycles_u * cycles_v strands, each layer the tile's area.
+        self.assertEqual(len(angles), 3 * 15 * 3)
+        self.assertTrue(np.all(np.abs(angles) <= math.radians(20)))
+        self.assertTrue(np.all((sizes >= 0.7) & (sizes < 1.3)))
+        # The last strand is painted over everything: its centre shows its own shade exactly.
+        zero = lambda x, y, _s, _f=1: np.zeros(np.broadcast_shapes(np.shape(x), np.shape(y)))
+        with patch.object(mat, "noise", zero):
+            tone = mat.fields(item, centres[-1, 0], centres[-1, 1])[1]
+        # On the centre line (across = along = 0) the fibre is 0.6 sin(2 pi shade) +
+        # 0.4 sin(2 pi lift), and the centre is more than 1 mm from the edge, so no edge darkening.
+        fibre = 0.6 * math.sin(2 * math.pi * shades[-1]) + 0.4 * math.sin(2 * math.pi * lifts[-1])
+        expected = 0.55 + 0.40 * shades[-1] + 0.12 * fibre
+        self.assertAlmostEqual(float(tone), min(max(expected, 0), 1), places=12)
+
     def test_exported_height_and_normals_agree_with_analytic_surface(self):
         item = synthetic_item()
         item.update(tile_mm=[10.0, 20.0], height_span_mm=0.4)
@@ -203,6 +331,21 @@ class SourceAdmissionChecks(unittest.TestCase):
                     self.rejects(lambda source, key=axis, value=invalid:
                                  source["items"][0].__setitem__(key, value))
 
+    def test_new_pattern_kinds_admit_only_their_geometric_preconditions(self):
+        item = self.source["items"][0]
+        item.update(pattern="chequer", tile_mm=[216.0, 216.0], cycles_u=8, cycles_v=8)
+        mat.validate_source(self.source)
+        self.rejects(lambda source: source["items"][0].__setitem__("cycles_u", 7))
+        self.rejects(lambda source: source["items"][0].update(cycles_u=10))  # 21.6 x 27 mm cells
+        item.update(pattern="leather", tile_mm=[60.0, 60.0], cycles_u=5, cycles_v=5)
+        mat.validate_source(self.source)
+        self.rejects(lambda source: source["items"][0].__setitem__("cycles_u", 4))
+        item.update(pattern="osb", tile_mm=[300.0, 300.0], cycles_u=15, cycles_v=3)
+        mat.validate_source(self.source)
+        for change in ({"cycles_v": 1}, {"cycles_v": 16}, {"cycles_u": 64, "cycles_v": 9}):
+            with self.subTest(change=change):
+                self.rejects(lambda source, c=change: source["items"][0].update(c))
+
     def test_finite_numbers_and_booleans_do_not_alias_numeric_fields(self):
         mutations = [("height_span_mm", -1), ("height_span_mm", 10),
                      ("height_span_mm", float("nan")), ("roughness", float("inf")),
@@ -228,7 +371,7 @@ class SourceAdmissionChecks(unittest.TestCase):
                 self.rejects(lambda source, v=value: source["items"][0].__setitem__("id", v))
         self.rejects(lambda source: source["items"].append(copy.deepcopy(source["items"][0])))
         self.rejects(lambda source: source.__setitem__("items", []))
-        self.rejects(lambda source: source.__setitem__("items", [synthetic_item()] * 65))
+        self.rejects(lambda source: source.__setitem__("items", [synthetic_item()] * 129))
 
     def test_fidelity_metadata_cannot_be_missing_empty_or_malformed(self):
         mutations = [("name", " "), ("limitations", []), ("limitations", [None]),

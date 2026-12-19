@@ -35,6 +35,7 @@ mod physical_library;
 mod resources;
 mod shots;
 mod staging;
+mod starter_surfaces;
 mod studio_presets;
 pub(super) mod surface_bindings;
 mod surface_resources;
