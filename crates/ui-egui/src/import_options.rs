@@ -16,7 +16,7 @@
 //! an `up` sent with the import would skip that offer: asking it before the file is read, without
 //! seeing it, would ask the same question twice in two ways.
 //!
-//! A KiCad board is asked here too: the components, the copper, the silkscreen, the board's colour
+//! A KiCad board is asked here too: the components, copper, solder mask, silkscreen, board colour
 //! and thickness (starting at the board's own, read from its file) and whether the board is a solid
 //! or a mesh. A board always asks, whatever the preference says: it had its own window before the
 //! preference existed, and turning the preference off must not take its choices away. A board
@@ -415,7 +415,7 @@ mod tests {
             assert!(v.fields.iter().all(|f| f.param != "split_to_files"), "{path}: split is STEP only");
             assert!(v.fields.iter().all(|f| f.param != "structure"), "{path}: structure is STEP split only");
         }
-        let board = Values::for_path("b.kicad_pcb", &["components", "copper", "silkscreen", "holes", "color"], &none).unwrap();
+        let board = Values::for_path("b.kicad_pcb", &["components", "copper", "silkscreen", "holes", "color", "solder_mask"], &none).unwrap();
         assert_eq!(board.fields.iter().map(|f| f.param).collect::<Vec<_>>(), ["thickness", "representation"], "`skip` leaves options out");
     }
 
@@ -832,6 +832,7 @@ mod tests {
                 ("color", Choice::Color([13, 84, 46])),
                 ("thickness", Choice::Number(2.2)),
                 ("representation", Choice::Choice(0)),
+                ("solder_mask", Choice::Choice(0)),
             ],
             "every option the old window had, the holes, and the board as a solid or a mesh"
         );
@@ -853,13 +854,14 @@ mod tests {
             Choice::Color([1, 2, 3]),
             Choice::Number(2.4),
             Choice::Choice(1),
+            Choice::Choice(1),
         ];
         for (field, value) in v.fields.iter_mut().zip(changes) {
             field.value = value;
         }
         assert_eq!(
             Value::Object(v.params()),
-            json!({"components": false, "copper": "mesh", "silkscreen": false, "holes": "all", "color": "#010203", "thickness": 2.4, "representation": "mesh"})
+            json!({"components": false, "copper": "mesh", "silkscreen": false, "holes": "all", "color": "#010203", "thickness": 2.4, "representation": "mesh", "solder_mask": "mesh"})
         );
         // The copper back at the overlay it started at is not sent again.
         v.fields[1].value = Choice::Choice(1);
@@ -946,7 +948,7 @@ mod tests {
             })
             .expect("the copper row drew its label");
         assert!(drawn.contains("pads)") && !drawn.contains('…'), "the copper label is cut short: {drawn:?}");
-        for handle in ["components", "copper", "silkscreen", "holes", "color", "thickness", "representation"] {
+        for handle in ["components", "copper", "silkscreen", "holes", "color", "thickness", "representation", "solder_mask"] {
             assert!(crate::scenario::handle_at(&format!("import_options:{handle}")).is_some(), "no `{handle}` row");
         }
         assert_eq!(h.app.import_options.as_ref().unwrap().values.fields[5].value, Choice::Number(2.2), "the board's thickness");
