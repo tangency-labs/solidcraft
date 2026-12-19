@@ -1762,6 +1762,58 @@ fn disjoint_coaxial_cylinder_intersection_uses_zero_ssi_starts() {
     }
 }
 
+/// The disc in #23886 has a regular screw wall, but at its radial extrema
+/// the profile and motion tangents meet at atan(0.5 / (TAU * 11)) < 0.5 degrees.
+/// A free circle seam must not put a surface corner on those iso lines.
+#[test]
+fn issue_23886_square_disc_screw_has_no_flat_seam_corner() {
+    let mut k = Kernel::default();
+    for axis in [Z, -Z] {
+        for reference in [Vec3::X, Vec3::Y] {
+            let frame =
+                Axis2Placement::new(Point3::new(10.0, 0.0, 0.0), reference, Z.cross(reference));
+            let disc = Curve::from(
+                BSplineCurve::create_circle_segment(
+                    3,
+                    &frame,
+                    1.0,
+                    0.0,
+                    360.0,
+                    NurbCircleParam::Quadratic,
+                )
+                .unwrap(),
+            );
+            for layout in [Walls::Pieces, Walls::Joined] {
+                let mut body = screw_sweep_with(
+                    &mut k,
+                    std::slice::from_ref(&disc),
+                    O,
+                    axis,
+                    0.5,
+                    280.0 / 360.0,
+                    None,
+                    1e-4,
+                    layout,
+                )
+                .unwrap();
+                let checked = check_brep(&mut k, &mut body, CheckLevel::Level0).unwrap();
+                assert!(checked.is_valid(), "{:?}", checked.lines());
+                assert!(p2::is_manifold_solid(&body).unwrap());
+                // F(x,y,theta) = R(theta)(x,y,0) + Z*pitch*theta/TAU.
+                // det(F_x,F_y,F_theta) = pitch/TAU: rotation is in-plane.
+                // Integrating over the disc and angle gives area * axial lift,
+                // not area times the centroid helix length (an oblique sweep).
+                let expected = PI * 0.5 * (280.0 / 360.0);
+                let got = union_volume(&k, &mut body).abs();
+                assert!(
+                    (got - expected).abs() <= expected * 1e-9,
+                    "volume {got}, expected {expected}"
+                );
+            }
+        }
+    }
+}
+
 /// A normal offset of an M20 thread and its lands has shallow cap intersections.
 /// A coarse cap–flank rail can miss the land's corner even when its fit passes
 /// the face tolerance, leaving the exact attempt to fall back to spline faces.
