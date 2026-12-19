@@ -1,0 +1,1 @@
+offset: a two-distance chamfer reblended by Move or Offset Faces on a closed chain holds both setbacks at every station (T-7073)
