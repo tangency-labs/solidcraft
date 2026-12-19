@@ -1009,7 +1009,7 @@ versions. This covers the in-app bug report, a crash report, the system block a 
   non-solidcore backend's `operation` starts with its adapter's crate path (§6). A report also
   names the backend that made each body the failing feature read, which the router knows.
 - **Triage replays on solidcore first.** A report on a non-default route is replayed with
-  `solidcraft-cli run replay.json --in <design>.sc --kernel solidcore`, then on the reported
+  `solidcraft-cli --kernel solidcore run replay.json --in <design>.sc`, then on the reported
   route. That separates the cases:
   - fails on both routes: an app or solidcore bug, triaged as today;
   - fails only on the reported route: a bug in that backend or its adapter, labelled with the
