@@ -1886,8 +1886,8 @@ pub fn make_point(at: [f64; 3]) -> Result<Body> {
 /// the wire closes on its starting vertex.
 ///
 /// # Errors
-/// [`Error::Argument`] for an empty or invalid curve list; [`Error::Refused`] when the curves
-/// do not form a connected chain.
+/// [`Error::Argument`] for an empty or invalid curve list; [`Error::Refused`] when a curve is
+/// shorter than the B-rep tolerance or the curves do not form a connected chain.
 pub fn make_wire(curves: &[crate::sweep::Curve]) -> Result<Body> {
     if curves.is_empty() {
         return Err(Error::Argument);
@@ -2894,6 +2894,33 @@ mod tests {
         assert!(
             matches!(short_in_chain, Err(Error::Refused { .. })),
             "expected Refused for too-short segment in wire chain, got {short_in_chain:?}"
+        );
+        // Near-threshold closed circles: a circle of radius 1.62e-6 has exact circumference
+        // 2*pi*1.62e-6 ~= 1.018e-5 > 1e-5 (accepted even though its 5-chord length is < 1e-5),
+        // while radius 1.5e-6 has circumference ~= 9.425e-6 <= 1e-5 (refused).
+        let near_above = make_wire(&[SweepCurve::Arc {
+            center: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 1.62e-6,
+            start: 0.0,
+            end: std::f64::consts::TAU,
+        }])
+        .unwrap();
+        let (na_rec, _) = near_above.to_record().unwrap();
+        assert_eq!(na_rec.edges.len(), 1);
+        assert_eq!(na_rec.vertices.len(), 1);
+        let near_below = make_wire(&[SweepCurve::Arc {
+            center: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 1.5e-6,
+            start: 0.0,
+            end: std::f64::consts::TAU,
+        }]);
+        assert!(
+            matches!(near_below, Err(Error::Refused { .. })),
+            "expected Refused for sub-tolerance closed circle, got {near_below:?}"
         );
         let gap = make_wire(&[
             SweepCurve::Line {

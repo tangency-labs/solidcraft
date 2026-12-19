@@ -1180,8 +1180,9 @@ pub fn create_wire(k: &mut Kernel, curves: &[Curve]) -> Result<Brep> {
                 PrimitiveFailure::WireCurveEndpointNotFinite,
             ));
         }
-        let arc_len = curve.approximate_length(k, &ivl, 5, false)?.0;
-        if !(arc_len.is_finite() && arc_len > tol) {
+        if curve.proved_length_at_most(k, &ivl, tol, crate::curve::length_bound::MAX_PIECES)?
+            == Some(true)
+        {
             return Err(SolidError::primitive(
                 OP_WIRE,
                 PrimitiveFailure::WireCurveTooShort,
