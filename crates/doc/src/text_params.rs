@@ -409,6 +409,23 @@ impl Document {
         self.text_params.iter().find(|p| p.name == name)
     }
 
+    /// The parameter in an explicit font reference (`=LabelFont`). A file such as
+    /// `=label.ttf` stays a file even though its name resembles a parameter path.
+    pub fn font_parameter(font: &str) -> Option<&str> {
+        let name = font.trim_start().strip_prefix('=')?.trim();
+        (crate::expr::parameter_path(name) && solidcraft_sketch::check_family(name).is_ok()).then_some(name)
+    }
+
+    /// Resolve a sketch text's font family. Only literal font choices can name files.
+    pub fn text_font(&self, name: &str, vals: &BTreeMap<String, Value>) -> Result<String> {
+        let value = self.text_value(name, vals)?;
+        let family = value.trim();
+        if family.is_empty() || solidcraft_sketch::check_family(family).is_err() {
+            return Err(DocError::Invalid(format!("text parameter `{name}` must give a font family name")));
+        }
+        Ok(family.to_string())
+    }
+
     /// Resolve a thread size with the sketch text evaluator, preserving literal designations.
     pub fn eval_thread_designation(&self, source: &str, vals: &BTreeMap<String, Value>) -> String {
         // A designation the thread service reads is literal, whatever words it shares with a

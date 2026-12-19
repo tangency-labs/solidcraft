@@ -281,6 +281,13 @@ not two numbers or expressions, a `height` or `angle` that is neither (or a `hei
 expression that cannot be worked out with a message, instead of drawing the text with a default; left out, they
 keep their defaults.
 
+To share a font across labels, create a text parameter called `LabelFont` and set its value to
+an installed font family such as `Liberation Sans`. Choose `=LabelFont` in **Edit Text** under
+**Font** for each label, or use `"font": "=LabelFont"` in `sketch.text` or `sketch.edit_text`.
+Changing the parameter updates the linked labels and keeps their individual sizes and styles.
+A missing family or a file path in the parameter gives an error. Choose a font directly to
+stop following the parameter.
+
 Right-click a letter's filled interior or outline and choose **Edit Text**. You can also
 start **Edit Text** first and click the letter. All outlines belonging to that text are
 highlighted while the dialog is open. A profile bounded by multiple text sources or other

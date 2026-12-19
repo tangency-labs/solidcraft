@@ -10440,14 +10440,12 @@ impl Document {
         Ok(())
     }
 
-    /// Give the texts of a sketch the numbers and words their expressions come to (in place): a
-    /// text's height, place, angle and spacing that were typed as expressions, and its words built from
-    /// text parameters. A text's outlines are rebuilt from them when the sketch's links are
-    /// refreshed, so this comes before that. What was typed as such is left as it is.
+    /// Evaluate the numbers, words and font families of sketch texts before the link refresh
+    /// rebuilds their outlines. Literal values stay as typed.
     pub fn apply_text_values(&self, vals: &std::collections::BTreeMap<String, expr::Value>, sk: &mut Sketch) -> Result<()> {
         use crate::eval::val;
         for link in &mut sk.links {
-            let solidcraft_sketch::LinkSource::Text { text, at, height, angle, style, exprs, .. } = &mut link.source else { continue };
+            let solidcraft_sketch::LinkSource::Text { text, at, height, angle, font, style, exprs } = &mut link.source else { continue };
             let number = |e: &Option<String>, kind: Kind, what: &str| -> Result<Option<f64>> {
                 match e {
                     None => Ok(None),
@@ -10489,6 +10487,12 @@ impl Document {
                     return Err(DocError::Invalid(format!("text: `{e}` gives no words, or too many")));
                 }
                 *text = words;
+            }
+            if let Some(name) = &exprs.font {
+                let family = self.text_font(name, vals)?;
+                // A parameter must name an available face, even when a saved font could fall back.
+                solidcraft_sketch::font_data_styled(Some(&family), style.bold, style.italic)?;
+                *font = Some(family);
             }
         }
         Ok(())
