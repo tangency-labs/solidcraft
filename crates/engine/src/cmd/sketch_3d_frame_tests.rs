@@ -3024,9 +3024,15 @@ fn blend_curve3d_g2_meets_the_curvature_of_the_issues_line_and_arc_and_follows_t
     let restored = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
     assert_eq!(restored.sketch(sketch).unwrap().wires, s.doc.sketch(sketch).unwrap().wires);
     assert!(stored_wire(&s, sketch, &id).blend.is_some());
-    // A dimension to an inner control point takes the blend over: it removes a freedom, so it is
-    // placed, and the blend keeps its shape from then on.
-    run(&mut s, "sketch.dimension", json!({"entities": [format!("{id}.2"), format!("{arc}.end")], "value": 12}));
+    // A driven dimension to an inner control point only measures; turned driving, it takes the
+    // blend over as one added driving does: it removes a freedom, so it is placed, and the blend
+    // keeps its shape from then on.
+    let k = run(&mut s, "sketch.dimension", json!({"entities": [format!("{id}.2"), format!("{arc}.end")], "driven": true}))["constraint"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(stored_wire(&s, sketch, &id).blend.is_some());
+    run(&mut s, "sketch.toggle_driven", json!({"constraint": k, "driven": false}));
     assert_eq!(stored_wire(&s, sketch, &id).blend, None);
 }
 

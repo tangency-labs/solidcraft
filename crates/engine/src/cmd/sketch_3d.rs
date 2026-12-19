@@ -1554,6 +1554,10 @@ pub(super) fn toggle_driven_3d(
             }
             None => doc.new_model_param(&e, &unit)?,
         });
+        // Driving now, it takes over a blend whose inner control point it names, as a driving
+        // dimension added there does; a refused toggle puts the design back as it was.
+        let kind = slot.kind.clone();
+        sk.release_blends_held_by(&kind);
         Ok(None)
     })?;
     if !driven && c.driven && sketch_store::read(&s.doc, id)?.clone().solve_wires(None).dof >= freed {

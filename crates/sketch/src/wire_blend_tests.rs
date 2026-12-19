@@ -234,7 +234,10 @@ fn a_blend_meets_the_issues_line_and_arc_to_g4() {
         let id = sk.blend_wire_ends_to((&line, WireEnd::End), (&arc, WireEnd::Start), order).unwrap();
         let w = wire(&sk, &id);
         assert_eq!((w.fit.len(), w.control.map(|c| c.degree)), (2 * order + 2, Some(u8::try_from(2 * order + 1).unwrap())));
-        assert_eq!(w.blend, Some(WireBlend { a: line.clone(), a_end: WireEnd::End, b: arc.clone(), b_end: WireEnd::Start, order: order as u8 }));
+        assert_eq!(
+            w.blend,
+            Some(WireBlend { wire: id.clone(), a: line.clone(), a_end: WireEnd::End, b: arc.clone(), b_end: WireEnd::Start, order: order as u8 })
+        );
         let (start, end) = blend_jets(&sk, &id, order);
         assert!(start[0].dist(v(1.0, 0.0, 0.0)) < 1e-9 && start.iter().skip(1).all(|e| e.len() < 1e-9), "G{order} start: {start:?}");
         for (k, (got, want)) in end.iter().zip(at_arc).enumerate() {
@@ -327,7 +330,7 @@ fn a_blend_follows_its_curves_when_they_move_or_turn() {
     assert_meets(&sk, &id, (&line, WireEnd::End), (&arc, WireEnd::Start), 2);
     // Saved and read back, it still knows what it follows.
     let json = serde_json::to_value(wire(&sk, &id)).unwrap();
-    assert_eq!(json["blend"], serde_json::json!({"a": line, "a_end": "end", "b": arc, "b_end": "start", "order": 2}));
+    assert_eq!(json["blend"], serde_json::json!({"wire": id, "a": line, "a_end": "end", "b": arc, "b_end": "start", "order": 2}));
     let back: Wire = serde_json::from_value(json).unwrap();
     assert_eq!(&back, wire(&sk, &id));
 }
@@ -460,4 +463,24 @@ fn a_blend_is_judged_after_it_follows_its_curves() {
     assert!(near(wire(&sk, &id).fit[1], v(h, -h, 0.0)), "{:?}", wire(&sk, &id).fit);
     let value = sk.wire_constraints.iter().find(|c| c.id == driven).and_then(|c| c.kind.value()).unwrap();
     assert!((value - (10.0 - 3.0 * 2.0_f64.sqrt()).sqrt()).abs() < 1e-9, "{value}");
+}
+
+/// A blend record on a curve other than the blend it was made for (an older build that saved
+/// the design put it back by its place in the list, say) is not followed: the curve keeps the
+/// shape it was drawn with, and the blend itself, without its record, keeps its own.
+#[test]
+fn a_blend_record_on_another_curve_is_not_followed() {
+    let mut sk = Sketch::new();
+    let (line, arc) = line_and_arc(&mut sk);
+    let id = sk.blend_wire_ends_to((&line, WireEnd::End), (&arc, WireEnd::Start), 2).unwrap();
+    let blend = wire(&sk, &id).clone();
+    let other = sk.add_drawn_control_in(&blend.fit, 5, WireSpace::Component).unwrap();
+    let record = sk.wires.iter_mut().find(|w| w.id == id).unwrap().blend.take();
+    sk.wires.iter_mut().find(|w| w.id == other).unwrap().blend = record;
+    assert!(!sk.is_following_blend(&other) && !sk.is_following_blend(&id));
+    let drawn = wire(&sk, &other).fit.clone();
+    sk.move_drawn_point(&arc, 1, v(25.0, 10.0, 10.0)).unwrap();
+    sk.solve_wires(None);
+    assert_eq!(wire(&sk, &other).fit, drawn);
+    assert_eq!(wire(&sk, &id).fit, blend.fit);
 }

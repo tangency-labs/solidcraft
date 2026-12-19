@@ -52,6 +52,10 @@ pub enum WireEnd {
 /// it has none, and its blends keep the shape they were made with.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireBlend {
+    /// The blend's own id: a record that finds itself on another curve (an older build that
+    /// saved the design put it back by its place in the list, say) is not followed.
+    #[serde(default)]
+    pub wire: String,
     pub a: String,
     pub a_end: WireEnd,
     pub b: String,
@@ -202,7 +206,7 @@ impl Sketch {
         let order = u8::try_from(order).map_err(|_| SketchError::Invalid("continuity out of range".into()))?;
         let id = self.add_drawn_control_in(&control, degree, space)?;
         if let Some(w) = self.wires.iter_mut().find(|w| w.id == id) {
-            w.blend = Some(WireBlend { a: a.0.to_string(), a_end: a.1, b: b.0.to_string(), b_end: b.1, order });
+            w.blend = Some(WireBlend { wire: id.clone(), a: a.0.to_string(), a_end: a.1, b: b.0.to_string(), b_end: b.1, order });
         }
         Ok(id)
     }
@@ -278,7 +282,7 @@ impl Sketch {
 
     /// Stop the blends that `kind`, a 3D constraint being added, holds from following their
     /// curves ([`Sketch::follow_blends`]): those it names at an inner control point or as a curve.
-    pub(crate) fn release_blends_held_by(&mut self, kind: &WireConstraintKind) {
+    pub fn release_blends_held_by(&mut self, kind: &WireConstraintKind) {
         let held: Vec<String> =
             self.wires.iter().filter(|w| w.blend.is_some() && holds_blend(kind, &w.id, w.fit.len())).map(|w| w.id.clone()).collect();
         for w in self.wires.iter_mut().filter(|w| held.contains(&w.id)) {
@@ -316,7 +320,8 @@ impl Sketch {
         };
         let free = !self.wire_constraints.iter().any(|c| !c.driven && holds_blend(&c.kind, &w.id, w.fit.len()));
         let order = usize::from(link.order);
-        w.link.is_none()
+        link.wire == w.id
+            && w.link.is_none()
             && (1..=MAX_BLEND_ORDER).contains(&order)
             && w.control.is_some_and(|c| usize::from(c.degree) == 2 * order + 1)
             && w.fit.len() == 2 * order + 2
