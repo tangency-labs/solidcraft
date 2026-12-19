@@ -7311,7 +7311,7 @@ fn blend_running_out(
                 continue;
             }
         }
-        let build = |prism: &Prism| {
+        let build = |out: &Body, prism: &Prism| {
             if p.cut_together {
                 // a chain cut together finds its pieces in the part as it was, before any is
                 // cut: `snapshot`, which no step of the build changes
@@ -7329,8 +7329,13 @@ fn blend_running_out(
                 cut_running_out(out, prism, p)
             }
         };
+        // An earlier member of the chain may have trimmed the far end
+        // of a protected span. Judge this cut alone on the same body
+        // used to find its pieces, then apply those pieces to the result.
+        let isolated = p.cut_together && p.has_stops() && built.is_some();
+        let base = if isolated { &snapshot } else { out };
         let mut prism = Prism::of(p);
-        let Some(mut blended) = build(&prism)? else {
+        let Some(mut blended) = build(base, &prism)? else {
             return Ok(None);
         };
         if p.has_stops() {
@@ -7341,7 +7346,7 @@ fn blend_running_out(
             if let Some([from, to]) = lost(&blended)? {
                 prism.from = from;
                 prism.to = to;
-                let Some(stopped) = build(&prism)? else {
+                let Some(stopped) = build(base, &prism)? else {
                     return Ok(None);
                 };
                 if lost(&stopped)?.is_some() {
@@ -7349,6 +7354,12 @@ fn blend_running_out(
                 }
                 blended = stopped;
             }
+        }
+        if isolated {
+            let Some(applied) = build(out, &prism)? else {
+                return Ok(None);
+            };
+            blended = applied;
         }
         built = Some(blended);
     }

@@ -33,7 +33,7 @@
 //! tangency-labs/solidcraft#22821).
 
 use crate::blend::carried_face::{face_normal_at, plane_normal};
-use crate::blend::straight_wedge::{straight_wedge, StraightWedge};
+use crate::blend::straight_wedge::{straight_along, straight_wedge, StraightWedge};
 use crate::error::SolidError;
 use crate::eval::Frame;
 use crate::geom::tol::{brep_approx_tol_3d, brep_zone_tol_3d, SmallTopoType};
@@ -390,7 +390,18 @@ pub fn plan_past_swallowed_edges(
             }
         }
     }
-    for p in &mut plans {
+    for ((p, w), &section) in plans.iter_mut().zip(&wedges).zip(each) {
+        // The chain exemption above allows different sections even on
+        // one line. Each must leave the other's span for its own cut.
+        let group: Vec<_> = wedges
+            .iter()
+            .zip(each)
+            .filter_map(|(other, &d)| {
+                let apart = line_distance(w.start, w.along, other.start, other.along);
+                one_prism([w, other], [section, d], apart, tolerance).then_some(*other)
+            })
+            .collect();
+        bound_run(k, b, &group, w, p)?;
         p.cut_together = true;
     }
     Ok(Some(plans))
@@ -540,9 +551,18 @@ struct Stop {
     keep: [f64; 2],
 }
 
+#[derive(Clone, Copy)]
+enum Span {
+    /// An uncertain straight edge must still limit a cut.
+    Obstacle,
+    /// Sharing a cut or proving an edge survived needs the whole curve.
+    Certified,
+}
+
 /// An edge on the line in increasing order of distance along it. A rib may
 /// rule the edge out as a [`straight_wedge`] without taking it off the line.
 fn line_span(
+    need: Span,
     k: &Kernel,
     b: &Brep,
     e: EdgeId,
@@ -554,13 +574,16 @@ fn line_span(
         return Ok(None);
     };
     let (u, v) = (vertex::point(b, a)? - origin, vertex::point(b, z)? - origin);
-    if u == v || u.cross(along).length() > tol || v.cross(along).length() > tol {
+    if u == v || !(u.cross(along).length() <= tol && v.cross(along).length() <= tol) {
         return Ok(None);
     }
     let Some(curve) = edge::curve(b, e)? else {
         return Ok(None);
     };
-    if !curve.is_linear(k, tol, false)?.linear {
+    k.check_cancelled("run_out")?;
+    let on_line = straight_along(curve, origin, along, tol)?
+        || (matches!(need, Span::Obstacle) && curve.is_linear(k, tol, false)?.linear);
+    if !on_line {
         return Ok(None);
     }
     let (a, z) = (u.dot(along), v.dot(along));
@@ -584,7 +607,8 @@ fn bound_run(
         if wedges.iter().any(|q| q.edge == e) {
             continue;
         }
-        let Some([a, z]) = line_span(k, b, e, w.start, w.along, p.tolerance)? else {
+        let Some([a, z]) = line_span(Span::Obstacle, k, b, e, w.start, w.along, p.tolerance)?
+        else {
             continue;
         };
         if z <= p.tolerance && z > before {
@@ -607,7 +631,8 @@ fn bound_run(
             earlier = false;
             continue;
         }
-        let Some([a, z]) = line_span(k, b, q.edge, w.start, w.along, p.tolerance)? else {
+        let Some([a, z]) = line_span(Span::Certified, k, b, q.edge, w.start, w.along, p.tolerance)?
+        else {
             continue;
         };
         let mid = 0.5 * (a + z);
@@ -651,7 +676,9 @@ impl RunOut {
         let along = self.x.cross(self.y);
         let mut spans = Vec::new();
         for e in b.edge_list().to_vec() {
-            if let Some(span) = line_span(k, b, e, self.origin, along, self.tolerance)? {
+            if let Some(span) =
+                line_span(Span::Certified, k, b, e, self.origin, along, self.tolerance)?
+            {
                 spans.push(span);
             }
         }
@@ -1186,6 +1213,38 @@ mod tests {
             .ok_or_else(|| SolidError::invalid_input("test", "no wedge"))?;
         let i = usize::from(w.normals[0].z < 0.5);
         Ok((w, w.faces[i], w.into[i]))
+    }
+
+    /// A short excursion between the samples of `is_linear` does not cover the line.
+    #[test]
+    fn straight_span_requires_the_whole_curve() -> Result<()> {
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 18.0, 10.0, 10.0)?;
+        let (w, _, _) = top_front(&k, &mut b)?;
+        let span = |b: &Brep| line_span(Span::Certified, &k, b, w.edge, w.start, w.along, 1e-9);
+        assert!(span(&b)?.is_some());
+        for height in [0.0, 0.01] {
+            let controls = [0.0, 0.4, 0.415, 0.43, 1.0]
+                .into_iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    let p = w.start + (w.end - w.start) * t;
+                    CPoint::new(p.x, if i == 2 { height } else { 0.0 }, p.z, NOW)
+                })
+                .collect();
+            let knots = vec![0.0, 0.0, 0.4, 0.415, 0.43, 1.0, 1.0];
+            let spline = NurbCurve::new(controls, 1, knots).unwrap();
+            let curve = Curve::from(BSplineCurve::from_nurb(spline, 3, false));
+            b.edge_mut(w.edge)?.interval = curve.natural_interval();
+            b.edge_mut(w.edge)?.curve = Some(curve);
+            assert_eq!(span(&b)?.is_some(), height == 0.0, "bend {height}");
+            assert!(line_span(Span::Obstacle, &k, &b, w.edge, w.start, w.along, 1e-9)?.is_some());
+        }
+        Ok(())
     }
 
     /// The contact line 1 mm in from an 18 mm box's top front edge, from x = 1 to x = 17, is

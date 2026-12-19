@@ -1839,3 +1839,77 @@ fn a_swallowed_chain_asked_with_swept_turns_is_not_built_as_the_mitre() {
         );
     }
 }
+
+/// A short diagonal is swallowed by its two neighbours. The first band's
+/// prism passes under the bore. The far span stays sharp or gets its own
+/// smaller radius, including when a neighbouring cut has trimmed its end.
+#[test]
+fn a_swallowed_chain_stops_at_the_bore_in_either_order() {
+    use solidcore_ops::{
+        boolean::boolean,
+        BooleanOp::Subtract,
+        PointClass::{Inside, OnBoundary, Outside},
+    };
+    all_fixes();
+    // A common radius cuts through the bore. Otherwise the upper
+    // span stops at the bore and its flat end contributes a face.
+    for (other, lower, before, faces) in [
+        (None, [Inside, Inside], Inside, 6),
+        (Some(1.0), [OnBoundary, Inside], Inside, 7),
+        (Some(1.5), [Outside, OnBoundary], Outside, 5),
+    ] {
+        for reverse in [false, true] {
+            let block = prism(
+                &[(0., 0.), (60., 0.), (60., 40.), (0.2, 40.), (0., 39.8)],
+                30.,
+            );
+            let bore = make_cylinder([0.; 3], 3., 75.).unwrap();
+            let (s, c) = (0.5, det::sqrt(0.75));
+            let x = 1.35 - 3. / c;
+            bore.transform(&[
+                [-c, 0., -s, 0.],
+                [0., 1., 0., 0.],
+                [s, 0., -c, 0.],
+                [x - 6. * s / c, 20., 36., 1.],
+            ])
+            .unwrap();
+            let b = boolean(block, bore, Subtract).unwrap().unwrap();
+            let mut edges = vec![
+                [0., 34., 30.],
+                [0.1, 39.9, 30.],
+                [30., 40., 30.],
+                [60., 20., 30.],
+                [30., 0., 30.],
+            ];
+            let mut sizes = vec![1.5; edges.len()];
+            if let Some(radius) = other {
+                edges.push([0., 6., 30.]);
+                sizes.push(radius);
+            }
+            if reverse {
+                edges.reverse();
+                sizes.reverse();
+            }
+            let edges = edges
+                .into_iter()
+                .map(|pt| edge_at(&b, pt))
+                .collect::<Vec<_>>();
+            let made = blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled)
+                .unwrap()
+                .made;
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            // On the bisector a quarter round of radius r removes r(1 - cos 45°).
+            let band = |y, r: f64| {
+                let d = r * (1. - std::f64::consts::FRAC_1_SQRT_2);
+                b.classify_point([d, y, 30. - d]).unwrap()
+            };
+            assert_eq!(band(34., 1.5), OnBoundary);
+            assert_eq!([band(6., 1.0), band(6., 1.5)], lower);
+            let at = |y| b.classify_point([0.2, y, 29.8]).unwrap();
+            let offset = 1. - 0.45 * c;
+            let stop = 20. + 3. * det::sqrt(1. - offset * offset);
+            assert_eq!([at(stop - 0.001), at(stop + 0.001)], [before, Outside]);
+            assert_eq!(made.len(), faces);
+        }
+    }
+}
