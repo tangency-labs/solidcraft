@@ -562,7 +562,9 @@ fn prove_offset_neither_collapses_nor_folds(
     offset: &crate::surface::offset_surface::OffsetSurface,
     operation: &'static str,
 ) -> Result<()> {
-    use crate::offset::construction::sheets::{check_reach, least_wall, singular_at, Regularity};
+    use crate::offset::construction::sheets::{
+        check_reach, least_wall_at, singular_at, Regularity,
+    };
     let Some(nurb) = crate::topology::brep::p3::with_nurb(kernel, offset.base_surface())? else {
         return Ok(());
     };
@@ -574,8 +576,9 @@ fn prove_offset_neither_collapses_nor_folds(
     let distance = offset.offset_distance();
     let resolution = original.tolerance();
     check_reach(distance, resolution)?;
-    let least = least_wall(kernel, base, distance, Some(uv_box))?;
-    if let Some(singular) = least.and_then(|radius| singular_at(radius, distance, resolution)) {
+    let least = least_wall_at(kernel, base, distance, Some(uv_box))?;
+    if let Some(singular) = least.and_then(|least| singular_at(least.radius, distance, resolution))
+    {
         if singular.collapses {
             return Err(Failure::new(
                 operation,
@@ -619,7 +622,7 @@ fn face_regularity(
     base: &crate::nurbs::srf_basic::Surface,
     distance: f64,
     uv_box: [f64; 4],
-    least: Option<f64>,
+    least: Option<crate::offset::construction::sheets::LeastWall>,
 ) -> Result<crate::offset::construction::sheets::Regularity> {
     use crate::offset::construction::sheets::{certify_regular_knowing, certify_regular_on};
     Ok(match TrimmedFace::of(kernel, original, face, uv_box)? {
@@ -641,7 +644,7 @@ fn face_fold(
     face: FaceId,
     offset: &crate::surface::offset_surface::OffsetSurface,
 ) -> Result<FaceFold> {
-    use crate::offset::construction::sheets::{least_wall, Regularity};
+    use crate::offset::construction::sheets::{least_wall_at, Regularity};
     let Some(nurb) = crate::topology::brep::p3::with_nurb(kernel, offset.base_surface())? else {
         return Ok(None);
     };
@@ -651,7 +654,7 @@ fn face_fold(
     let domain = crate::topology::face::p2::uv_domain(original, face)?;
     let uv_box = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
     let distance = offset.offset_distance();
-    let least = least_wall(kernel, base, distance, Some(uv_box))?;
+    let least = least_wall_at(kernel, base, distance, Some(uv_box))?;
     Ok(
         match face_regularity(kernel, original, face, base, distance, uv_box, least)? {
             Regularity::Folds { largest, at } => Some((largest, at)),
