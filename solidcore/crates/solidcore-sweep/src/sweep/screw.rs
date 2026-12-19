@@ -2109,9 +2109,12 @@ fn section_seam(k: &Kernel, profile: &[Curve], m: &Screw) -> Result<Vec<Curve>> 
     let mut rotated = Vec::new();
     let mut widths = Vec::new();
     for i in (start..spans).chain(0..start) {
-        if let (Some(a), Some(b), Some(lo), Some(hi)) =
-            (poles.get(2 * i), poles.get(2 * i + 1), knots.get(i), knots.get(i + 1))
-        {
+        if let (Some(a), Some(b), Some(lo), Some(hi)) = (
+            poles.get(2 * i),
+            poles.get(2 * i + 1),
+            knots.get(i),
+            knots.get(i + 1),
+        ) {
             rotated.push(*a);
             rotated.push(*b);
             widths.push(hi - lo);
@@ -2128,7 +2131,12 @@ fn section_seam(k: &Kernel, profile: &[Curve], m: &Screw) -> Result<Vec<Curve>> 
         u.extend(core::iter::repeat_n(t, if i + 1 == spans { 3 } else { 2 }));
     }
     let rebased = BSplineCurve::from_data(
-        3, rotated.len().saturating_sub(1), u.len().saturating_sub(1), 2, &rotated, &u,
+        3,
+        rotated.len().saturating_sub(1),
+        u.len().saturating_sub(1),
+        2,
+        &rotated,
+        &u,
     )?;
     section = vec![Curve::from(rebased)];
     Ok(section)
@@ -2301,17 +2309,21 @@ mod tests {
         let circle = BSplineCurve::create_circle_segment(
             3,
             &Axis2Placement::new(Point3::new(10.0, 0.0, 0.0), Vec3::X, Vec3::Y),
-            1.0, 0.0, 360.0, NurbCircleParam::Quadratic,
-        ).unwrap();
+            1.0,
+            0.0,
+            360.0,
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap();
         for b in [1.25, 1.0 + 1e-14] {
             let mut poles = circle.control_points().unwrap().to_vec();
             for p in &mut poles {
                 p.y *= b;
             }
             let knots = circle.nurb_ref().unwrap().knots();
-            let ellipse = BSplineCurve::from_data(
-                3, poles.len() - 1, knots.len() - 1, 2, &poles, knots,
-            ).unwrap();
+            let ellipse =
+                BSplineCurve::from_data(3, poles.len() - 1, knots.len() - 1, 2, &poles, knots)
+                    .unwrap();
             let section = section_seam(&k, &[Curve::from(ellipse)], &m).unwrap();
             let result = bspline_of(&section[0]).unwrap();
             let actual = result.control_points().unwrap();

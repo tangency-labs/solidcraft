@@ -1624,13 +1624,37 @@ fn classify_edge_faces(
         };
         for partner_use in edge::edgeuses(partner_b, partner_edge, None, None)? {
             if let Some(partner_face) = eu::face(partner_b, partner_use)? {
-                if reverse && p1::faces_coincide(kernels.primary, primary, partner_face, other, source_face)? {
+                if reverse
+                    && p1::faces_coincide(
+                        kernels.primary,
+                        primary,
+                        partner_face,
+                        other,
+                        source_face,
+                    )?
+                {
                     crate::boolean::screw_edge_run::refuse_coincident_screw_wall(
-                        kernels.primary, primary, partner_face, other, source_face,
+                        kernels.primary,
+                        primary,
+                        partner_face,
+                        other,
+                        source_face,
                     )?;
-                } else if !reverse && p1::faces_coincide(kernels.primary, primary, source_face, other, partner_face)? {
+                } else if !reverse
+                    && p1::faces_coincide(
+                        kernels.primary,
+                        primary,
+                        source_face,
+                        other,
+                        partner_face,
+                    )?
+                {
                     crate::boolean::screw_edge_run::refuse_coincident_screw_wall(
-                        kernels.primary, primary, source_face, other, partner_face,
+                        kernels.primary,
+                        primary,
+                        source_face,
+                        other,
+                        partner_face,
                     )?;
                 }
             }
