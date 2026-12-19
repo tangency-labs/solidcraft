@@ -1838,6 +1838,21 @@ mod tests {
         }
     }
 
+    /// #32339: a body adopted from a held kernel's result keeps the lines the body it was made from
+    /// was split along on purpose, as solidcore's own operations keep them.
+    #[test]
+    fn a_body_adopted_from_a_held_result_keeps_the_split_lines_of_its_source() {
+        let line = vec![Vec3::new(0.0, 0.0, 15.0), Vec3::new(10.0, 0.0, 15.0)];
+        let split = boxed().with_split_lines(Some(Arc::new(vec![line.clone()])));
+        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let held = hold(boxed());
+        let made = held.held_body().unwrap().transformed(identity).unwrap().unwrap();
+        let from_one = crate::adopt::made_from(made.clone(), &split).unwrap();
+        assert_eq!(from_one.split_keep(), &[line.clone()][..], "made_from");
+        let from_many = crate::adopt::made_of(made, &[&split]).unwrap();
+        assert_eq!(from_many.split_keep(), &[line][..], "made_of");
+    }
+
     /// A held body's face areas are its kernel's integration ([`HeldBody::face_area`]), the same
     /// as solidcore's on its own body, with no record made: every face of a drilled box.
     #[test]

@@ -161,3 +161,105 @@ fn a_link_reads_the_bodies_of_its_sources() {
     assert_eq!(LinkSource::Intersection { a: Box::new(edge), b: Box::new(face) }.bodies(), ["A", "B"]);
     assert!(LinkSource::Origin.bodies().is_empty());
 }
+
+/// Remove History leaves a `Remove` feature and, right after it, a base import that builds the
+/// same body again: at the end of the timeline the body is there, so editing a sketch before the
+/// `Remove` must not hide it (#1167 only hides a body the end of the timeline does not have).
+#[test]
+fn a_body_the_base_import_of_remove_history_builds_again_is_not_hidden() {
+    let mut s = crate::session();
+    block(&mut s, "Kept", 0.0);
+    block(&mut s, "Gone", 20.0);
+    // A feature both bodies share, so Remove History keeps it and adds a Remove feature.
+    run(&mut s, "solid.move", json!({"bodies": ["Kept", "Gone"], "translate": [0, 0, 5]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "30 mm", "name": "Edited"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [5, 5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    // A feature only Gone's history has, after the shared one: removable, so a Remove goes in.
+    run(&mut s, "solid.fillet", json!({"body": "Gone", "edges": [[30, 5, 10]], "radius": 1}));
+    let out = run(&mut s, "body.remove_history", json!({"body": "Gone"}));
+    assert!(out["remove"].is_string(), "a Remove feature was added: {out}");
+    assert!(s.doc.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Remove { .. })));
+    run(&mut s, "timeline.roll_to", json!({"feature": "Edited"}));
+    run(&mut s, "sketch.edit", json!({"sketch": "Edited"}));
+    // The rolled-back history still has the body, and the base import builds it again at the end.
+    assert!(s.model.state().body("Gone").is_some());
+    assert!(!s.body_removed_later("Gone"), "the base import builds Gone again at the end of the timeline");
+    assert!(s.body_visible("Gone"));
+    let gone = inspected(&mut s, "Gone");
+    assert_eq!(gone["visible"], json!(true), "{gone}");
+    assert!(gone.get("removed_later").is_none(), "{gone}");
+    run(&mut s, "sketch.finish", json!({}));
+}
+
+/// The Remove History scenario of the test above, ending in a Combine: with `keep_tools` off the
+/// tool body is consumed at the end of the timeline, so it is hidden again while the sketch is
+/// edited; with `keep_tools` on it stays in the design and stays shown.
+#[test]
+fn a_body_consumed_after_its_rebuild_is_hidden_again_but_not_when_the_combine_keeps_tools() {
+    let setup = |s: &mut Session| {
+        block(s, "Kept", 0.0);
+        block(s, "Gone", 5.0);
+        run(s, "solid.move", json!({"bodies": ["Kept", "Gone"], "translate": [0, 0, 5]}));
+        run(s, "sketch.create", json!({"plane": "XY", "offset": "30 mm", "name": "Edited"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [5, 5]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.fillet", json!({"body": "Gone", "edges": [[15, 5, 10]], "radius": 1}));
+        let out = run(s, "body.remove_history", json!({"body": "Gone"}));
+        assert!(out["remove"].is_string(), "a Remove feature was added: {out}");
+    };
+    let edit_edited = |s: &mut Session| {
+        run(s, "timeline.roll_to", json!({"feature": "Edited"}));
+        run(s, "sketch.edit", json!({"sketch": "Edited"}));
+    };
+    // Consumed by the combine at the end of the timeline: hidden again while editing the sketch.
+    let mut s = crate::session();
+    setup(&mut s);
+    run(&mut s, "solid.combine", json!({"target": "Kept", "tools": ["Gone"], "operation": "cut"}));
+    edit_edited(&mut s);
+    assert!(s.body_removed_later("Gone"), "the combine consumes Gone at the end of the timeline");
+    assert!(!s.body_visible("Gone"));
+    run(&mut s, "sketch.finish", json!({}));
+    // Kept as a tool: still in the design at the end, so it stays shown.
+    let mut t = crate::session();
+    setup(&mut t);
+    run(&mut t, "solid.combine", json!({"target": "Kept", "tools": ["Gone"], "operation": "cut", "keep_tools": true}));
+    edit_edited(&mut t);
+    assert!(!t.body_removed_later("Gone"));
+    assert!(t.body_visible("Gone"));
+    run(&mut t, "sketch.finish", json!({}));
+}
+
+/// An import whose `skip` lists a body does not build it, so it must not clear that body's removal:
+/// the body stays hidden while the sketch is edited.
+#[test]
+fn an_import_that_skips_a_body_does_not_clear_its_removal() {
+    let mut s = crate::session();
+    block(&mut s, "Kept", 0.0);
+    block(&mut s, "Gone", 20.0);
+    run(&mut s, "solid.move", json!({"bodies": ["Kept", "Gone"], "translate": [0, 0, 5]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "30 mm", "name": "Edited"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [5, 5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.fillet", json!({"body": "Gone", "edges": [[30, 5, 10]], "radius": 1}));
+    let out = run(&mut s, "body.remove_history", json!({"body": "Gone"}));
+    assert!(out["remove"].is_string(), "{out}");
+    // The base import skips its only body: it does not build Gone, so the Remove stands.
+    let base = s
+        .doc
+        .features
+        .iter()
+        .find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. }) && f.body_names.iter().any(|n| n == "Gone"))
+        .map(|f| f.id)
+        .expect("the base import");
+    if let Some(f) = s.doc_mut().feature_mut(base)
+        && let solidcraft_doc::FeatureKind::Import { skip, .. } = &mut f.kind
+    {
+        *skip = vec![0];
+    }
+    run(&mut s, "timeline.roll_to", json!({"feature": "Edited"}));
+    run(&mut s, "sketch.edit", json!({"sketch": "Edited"}));
+    assert!(s.body_removed_later("Gone"), "the import skips Gone, so nothing builds it again");
+    assert!(!s.body_visible("Gone"));
+    run(&mut s, "sketch.finish", json!({}));
+}
