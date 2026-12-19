@@ -415,33 +415,43 @@ mod tests {
         assert!(rel(measure(&full).unwrap().area, 800.0) < 1e-9);
     }
 
-    /// The edge of `b` along the cylinder's height (length 20) at angle `deg` on radius 10, half
-    /// way up.
-    fn has_seam_at(b: &Body, deg: f64) -> bool {
-        let r = deg.to_radians();
-        let at = Vec3::new(10.0 * r.det_cos(), 10.0 * r.det_sin(), 10.0);
-        b.edges(1e-3).unwrap().iter().any(|e| e.mid.dist(at) < 1e-6 && (e.length - 20.0).abs() < 1e-6)
+    /// The angle of each edge of `b` along the cylinder's height (length 20, on radius 10, z 0…20).
+    fn seams(b: &Body) -> Vec<f64> {
+        let edges = b.edges(1e-3).unwrap();
+        let along = edges.iter().filter(|e| (e.length - 20.0).abs() < 1e-6 && (e.mid.z - 10.0).abs() < 1e-6);
+        along.map(|e| e.mid.y.det_atan2(e.mid.x)).collect()
     }
 
-    /// A face whose angles run across its cylinder's seam: the side of the cylinder r 10, 20 high
-    /// (its seam on +x, angle 0), with a hole r 2 bored at angle 30° half way up, cut to x > 5:
-    /// angles −60°…60°, so its span crosses 0°. Untrimmed full, the cylinder closes round its axis:
+    /// `a` and `b` the same angle.
+    fn same_angle(a: f64, b: f64) -> bool {
+        let d = (a - b).rem_euclid(2.0 * PI);
+        d.min(2.0 * PI - d) < 1e-6
+    }
+
+    /// A face whose angles run across its cylinder's seam: the cylinder sheet r 10, 20 high,
+    /// extruded from one full circle (its seam at an angle s), cut to the third within 60° of s
+    /// (area (2π/3) · 10 · 20 = 400π/3) with a hole cut by the bore r 2 at angle s + 30° half way
+    /// up: its span crosses the surface's seam. Untrimmed full, the cylinder closes round its axis:
     /// all of it, 2π · 10 · 20 = 400π, and the full turn starts where the face's span starts, so
-    /// its seam is the cut at −60° (x = 5, y = −10 sin 60°), on the face's own boundary, clear of
-    /// the hole. Kept, the hole is rebuilt in the full face and takes away what it takes from the
-    /// span: the span's area (2π/3) · 10 · 20 = 400π/3 less the span with the hole kept. Each
-    /// result is one valid face on the same cylinder.
+    /// its seam is the cut at s − 60°, on the face's own boundary, clear of the hole. Kept, the
+    /// hole is rebuilt in the full face and takes away what it takes from the span (the span's
+    /// area less the span with the hole kept). Each result is one valid face on the same cylinder.
     #[test]
     fn a_face_across_the_seam_untrims_full_with_its_hole() {
-        let solid = crate::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
-        let (c, s) = (30f64.to_radians().det_cos(), 30f64.to_radians().det_sin());
-        let bore = crate::cylinder(Vec3::new(0.0, 0.0, 10.0), Vec3::new(c, s, 0.0), 2.0, 15.0).unwrap();
-        let bored = crate::boolean(&solid, &bore, crate::BoolOp::Cut).unwrap().unwrap();
-        let on = Vec3::new(10.0 * c, -10.0 * s, 10.0);
-        let side = crate::copy_faces(&bored, &[on]).unwrap();
-        assert!(has_seam_at(&side, 0.0), "the cylinder's seam is at angle 0");
-        let tool = crate::SplitTool::Plane(Plane::from_normal(Vec3::new(5.0, 0.0, 0.0), Vec3::X).unwrap());
-        let piece = crate::trim(&side, &tool, on).unwrap();
+        let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: 2.0 * PI }];
+        let sheet = crate::extrude_sheet(&Plane::XY, &[circle], 0.0, 20.0).unwrap();
+        let seam = seams(&sheet);
+        assert_eq!(seam.len(), 1, "one seam: {seam:?}");
+        let s = *seam.first().unwrap();
+        let at = |angle: f64, r: f64, z: f64| Vec3::new(r * angle.det_cos(), r * angle.det_sin(), z);
+        let third = PI / 3.0;
+        let on = at(s - third / 2.0, 10.0, 10.0);
+        let tool = crate::SplitTool::Plane(Plane::from_normal(at(s, 5.0, 0.0), at(s, 1.0, 0.0)).unwrap());
+        let piece = crate::trim(&sheet, &tool, on).unwrap();
+        let hole = s + third / 2.0;
+        let bore = crate::cylinder(at(hole, 0.0, 10.0), at(hole, 1.0, 0.0), 2.0, 15.0).unwrap();
+        let bore_side = face_at(&bore, at(hole, 12.0, 12.0));
+        let piece = crate::trim(&piece, &crate::SplitTool::Face { body: &bore, face: bore_side }, on).unwrap();
         assert_eq!((piece.face_count(), inner_loops(&piece)), (1, 1));
         let span = untrim(&piece, 0, UntrimHoles::All, true, false).unwrap();
         let span_area = measure(&span).unwrap().area;
@@ -456,7 +466,8 @@ mod tests {
             assert!(rel(m.area, want) < 1e-3, "{what}: {} vs {want}", m.area); // (measured on meshes)
             assert!((m.bbox.min.x + 10.0).abs() < 1e-6 && (m.bbox.max.x - 10.0).abs() < 1e-6, "{what}: {:?}", m.bbox);
             assert!(m.bbox.min.z.abs() < 1e-9 && (m.bbox.max.z - 20.0).abs() < 1e-9, "{what}: {:?}", m.bbox);
-            assert!(has_seam_at(b, -60.0), "{what}: its seam at the span's start");
+            let seam = seams(b);
+            assert!(matches!(seam[..], [one] if same_angle(one, s - third)), "{what}: seams at {seam:?}, s {s}");
             assert!(matches!(
                 crate::face_surface(b, 0),
                 Some(crate::FaceSurface::Cylinder { radius, .. }) if (radius - 10.0).abs() < 1e-9
