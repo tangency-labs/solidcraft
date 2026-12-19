@@ -6587,8 +6587,66 @@ mod tests {
         }
     }
 
-    /// A design saved by SolidCraft 0.62.0 (its `solidcraft-cli run --save`), opened in a window
-    /// as the rebuild beside the window sees it.
+    /// #34464, the issue's script: the quarter cylinder r 10 about Z (0° to 90°, 20 high, an
+    /// extruded arc, so a weighted surface) extended in Tangent mode past its straight edge at
+    /// (0, 10). The weighted surface's tangent continuation curls (#34307): 15 mm on, its far
+    /// edge is at (−1.30, 1.60), 2.06 from the axis and past 90°, short of the face; 26 mm on it
+    /// is at (9.24, 4.65), 10.35 from the axis at 26.7°, so between 0° and 90° it went from
+    /// inside the cylinder to outside it, through the face as it was. The first is kept, the
+    /// second refused and the design left as it was.
+    #[test]
+    fn a_tangent_extension_curling_back_through_its_own_face_is_refused() {
+        for (distance, refused) in [(15.0, false), (26.0, true)] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10]}))["created"]["curves"][0]
+                .as_str()
+                .unwrap()
+                .to_string();
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": [arc], "distance": 20, "body_name": "QC"}));
+            let before = s.doc.features.len();
+            let got = s.execute("surface.extend", &json!({"body": "QC", "edges": [[0, 10, 10]], "mode": "tangent", "distance": distance}));
+            if refused {
+                let e = got.unwrap_err().to_string();
+                assert!(e.contains("run back through the face it extends"), "{distance}: {e}");
+                assert_eq!(s.doc.features.len(), before);
+            } else {
+                got.unwrap_or_else(|e| panic!("{distance}: {e}"));
+                assert_eq!(s.world_state().unwrap().body("QC").unwrap().body.face_count(), 1);
+            }
+        }
+    }
+
+    /// #34464's other rows, the same quarter cylinder extended further round the same curl: 30 mm
+    /// on, the far edge at (12.97, 6.09), 14.33 from the axis at 25.1°; 40 mm on, (22.24, 9.85),
+    /// 24.32 from the axis at 23.9° (the 0.67.1 release CLI's numbers, as in the issue). Each
+    /// ends outside the cylinder between 0° and 90° and holds the 26 mm extension as its first
+    /// 26 mm, so each has passed through the face too and is refused as 26 mm is. The crossing is
+    /// the generator at 26.9° ((8.91, 4.53)), clear of the face's edges; dropped onto the
+    /// extension's surface, which still runs through the face as it was outside its trim, a
+    /// point there landed on that part and was read as off the extension, so both had built.
+    #[test]
+    fn a_longer_tangent_extension_through_its_own_face_is_refused_too() {
+        let mut built = Vec::new();
+        for distance in [30.0, 40.0] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["a1"], "distance": 20, "body_name": "QC"}));
+            let before = s.doc.features.len();
+            match s.execute("surface.extend", &json!({"body": "QC", "edges": [[0, 10, 10]], "mode": "tangent", "distance": distance})) {
+                Err(e) if e.to_string().contains("run back through the face it extends") => assert_eq!(s.doc.features.len(), before),
+                Err(e) => built.push(format!("{distance}: refused otherwise: {e}")),
+                Ok(_) => built.push(format!("{distance}: built, area {}", area(&s, "QC"))),
+            }
+        }
+        assert!(built.is_empty(), "{built:?}");
+    }
+
+    /// A design saved by a SolidCraft release (its `solidcraft-cli run --save`; 0.62.0's first),
+    /// opened in a window as the rebuild beside the window sees it.
     fn opened_0_62_0(name: &str) -> Session {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name);
         let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
@@ -6622,6 +6680,49 @@ mod tests {
         let kept = saved.up_to_first_changed(&s.doc).expect("kept");
         let reopened = solidcraft_doc::Model::adopt(&s.doc, &kept).expect("adopted");
         assert_eq!(reopened.last_recomputed, 0, "the saved extension is taken, not made again");
+    }
+
+    /// #34464's script saved by the 0.67.1 release CLI (`solidcraft-cli run --save`), the issue's
+    /// quarter cylinder r 10, 20 high, its edge at (0, 10) extended in Tangent mode. 0.67.1 built
+    /// both with no warning, one face each: 15 mm on, area 614.15926518619 (5π · 20 + 15 · 20), its
+    /// far edge at (−1.30, 1.60), inside the cylinder; 26 mm on, area 834.1592650413028, its far
+    /// edge at (9.24, 4.65), 10.35 from the axis at 26.7°: a sheet through itself. The offset
+    /// family's result version went up with the refusal, so each opens shown as saved and then
+    /// rebuilds once beside the window. The 15 mm extension comes out the same: nothing said, the
+    /// same area and one face, its result this build's, tagged with the offset family. The 26 mm
+    /// one is refused on the rebuild ("run back through the face it extends"), the feature's
+    /// error in the timeline; the quarter cylinder it leaves differs from the saved body, so
+    /// that body is kept as saved (a base feature after it, as for any result another build
+    /// made) and said: the user sees the saved sheet, the note and the extension's error.
+    #[test]
+    fn a_tangent_extension_through_its_own_face_saved_by_0_67_1_is_refused_when_opened() {
+        let pi = std::f64::consts::PI;
+        let quarter = 5.0 * pi * 20.0;
+        for (name, distance, refused) in [("surface-extend-tangent-15-0.67.1.sc", 15.0, false), ("surface-extend-tangent-26-0.67.1.sc", 26.0, true)] {
+            let saved = quarter + distance * 20.0;
+            let mut s = opened_0_62_0(name);
+            assert!((area(&s, "QC") - saved).abs() < saved * 1e-6, "{name}: shown as saved: {}", area(&s, "QC"));
+            let grow = s.doc.find_feature("Extend1").unwrap().id;
+            let error = |s: &Session| s.model.results.iter().find(|r| r.id == grow).and_then(|r| r.error.clone());
+            assert_eq!(error(&s), None, "{name}: 0.67.1 built it");
+            let said = s.settle_recheck(true);
+            assert!(s.model.recomputed > 0, "{name}: the rebuild evaluates the design again");
+            if refused {
+                let e = error(&s).unwrap_or_default();
+                assert!(e.contains("run back through the face it extends"), "{name}: {e:?}; said {said:?}");
+                let said = said.join(" ");
+                assert!(said.contains("QC came out differently") && said.contains("The body as it was saved is kept"), "{name}: {said}");
+                assert!(s.doc.find_feature("QC Saved Model").is_some(), "{name}: {said}");
+                assert!((area(&s, "QC") - saved).abs() < saved * 1e-6, "{name}: kept as saved: {}", area(&s, "QC"));
+            } else {
+                assert!(said.is_empty(), "{name}: {said:?}");
+                assert_eq!(error(&s), None, "{name}");
+                let tag = s.model.results.iter().find(|r| r.id == grow).and_then(|r| r.result_tag()).unwrap_or_default();
+                assert!(tag.iter().any(|(family, _)| *family == "offset"), "{name}: {tag:?}");
+                assert!((area(&s, "QC") - saved).abs() < saved * 1e-6, "{name}: {}", area(&s, "QC"));
+                assert_eq!(s.world_state().unwrap().body("QC").unwrap().body.face_count(), 1, "{name}");
+            }
+        }
     }
 
     /// The trimmed top 0.62.0 refused (`surface-extend-refused-0.62.0.sc`: the half cylinder 15
