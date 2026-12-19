@@ -81,7 +81,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cad_values::{Loop2, Region2, Seg2, Vec2};
+use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_doc::bom::{Tree, Unlisted};
 use solidcraft_doc::drawing::balloon::{Balloon, RowRead, balloon_rows};
 use solidcraft_doc::drawing::cutting_line::CuttingLine;
@@ -2181,6 +2181,13 @@ fn read_with<T>(
     }
 }
 
+/// The weld symbols `ids` of `d` read on `from`'s bodies as it places them, where `weld.create`
+/// checked the welds' picks ([`solidcraft_doc::Document::resolve_weld_symbols`]).
+pub(crate) fn read_weld_symbols(from: &Session, d: &Drawing, ids: &[u64]) -> solidcraft_doc::Result<Vec<Reading>> {
+    let state = from.world_state().map_err(|e| DocError::Invalid(e.to_string()))?;
+    from.doc.resolve_weld_symbols(&state, d, ids)
+}
+
 /// How far view `view` of `d` is turned on its sheet, in degrees anticlockwise (#13044): what is
 /// placed on it, its dimensions and its sketches, turns with it. A turn is the view's own, never its
 /// parent's; a view not in `d` has none.
@@ -2451,7 +2458,10 @@ fn drawn_weld_symbols<'a>(
         return Vec::new();
     }
     let on: Vec<(u64, u64)> = symbols.iter().map(|symbol| (symbol.id, symbol.view)).collect();
-    let read = read_with(s, sessions, d, &on, solidcraft_doc::Document::resolve_weld_symbols);
+    let read = match sessions {
+        Some(sessions) => sessions.read_sessions_on(d, &on, read_weld_symbols),
+        None => read_weld_symbols(s, d, &on.iter().map(|(id, _)| *id).collect::<Vec<_>>()),
+    };
     let profile = d.drafting_profile();
     let sizes = |value: f64| crate::drawing_weld_paper::size_text(value, profile.length_decimals, &profile.number);
     let one = |at: usize, symbol: &Arc<WeldSymbol>| {
@@ -2483,20 +2493,26 @@ fn drawn_weld_symbols<'a>(
         // the side the arrow points at as the arrow side.
         let (seen, arrow) = match reading {
             Reading::Found { tie, .. } => {
-                let arrow = frame.to_paper(tie.at(symbol.along.unwrap_or(0.5)).into());
-                let basis = frame.basis();
-                let (dx, dy) = ((elbow - arrow).x, (elbow - arrow).y);
-                let leader = basis.x * dx + basis.y * dy;
-                let across = tie.seen_from_across(leader.into(), basis.x.cross(basis.y).into());
-                let seen = as_seen(weld, across);
-                // Without the view's lines (a label laid out alone) it can't tell, and keeps its leader.
-                let joint = tie.run.map(|p| frame.to_paper(p.into()));
-                match shape(symbol.view).lines.map(|lines| crate::drawing_weld_paper::seen_at(lines, joint, arrow)) {
-                    None | Some(Some(true)) => (seen, Some(arrow)),
-                    Some(Some(false) | None) => {
-                        why = Some("its joint is hidden in this view".into());
+                let along = symbol.along.unwrap_or(0.5);
+                let at = tie.at(along);
+                let samples = crate::drawing_weld_paper::joint_samples(tie.run.map(|p| frame.to_paper(p.into())), along);
+                let arrow = frame.to_paper(at.into());
+                let seen = as_seen(weld, tie.seen_from_across(frame.basis().dir_to_world(elbow - arrow).into(), frame.basis().normal().into()));
+                let cut = d.resolve_view(symbol.view).ok().and_then(|view| view.cut);
+                match shape(symbol.view).lines {
+                    _ if cut.is_some_and(|cut| !section_keeps(&cut, at.into())) => {
+                        why = Some("its joint is cut away in this section".into());
                         (seen, None)
                     }
+                    // Without the view's lines (a label laid out alone) it can't tell, and keeps its leader.
+                    None => (seen, Some(arrow)),
+                    Some(lines) => match crate::drawing_weld_paper::seen_at(lines, &samples) {
+                        Some(true) => (seen, Some(arrow)),
+                        Some(false) | None => {
+                            why = Some("its joint is hidden in this view".into());
+                            (seen, None)
+                        }
+                    },
                 }
             }
             _ => (weld.clone(), None),
@@ -2511,6 +2527,7 @@ fn drawn_weld_symbols<'a>(
             elbow,
             arrow,
             LineKind::Thin.width_mm(group),
+            d.view_terminator(symbol.view),
             lettering,
             sizes,
         );
@@ -2529,9 +2546,10 @@ fn drawn_weld_symbols<'a>(
 
 /// Weld symbol `id` of `d` as its sheet draws it now, read alone, its view's lines read as
 /// [`view_shape_now`] reads them: what `drawing.weld.add` refuses a hidden joint by, and
-/// `drawing.weld.inspect` answers: where its arrow lands on paper from its view's centre, when it
-/// has a leader, and why it has none. None when `d` has no such symbol.
-pub(crate) fn weld_symbol_now(s: &Session, d: &Drawing, id: u64) -> Option<(Option<Vec2>, Option<String>)> {
+/// `drawing.weld.inspect` answers: where its arrow lands on paper from its view's centre when the
+/// view shows its joint there, where its leader's arrowhead is drawn (none when its leader can't be
+/// drawn, as when its elbow is too near), and why it has no leader. None when `d` has no such symbol.
+pub(crate) fn weld_symbol_now(s: &Session, d: &Drawing, id: u64) -> Option<(Option<Vec2>, Option<Vec2>, Option<String>)> {
     let symbol = d.weld_symbols.iter().find(|symbol| symbol.id == id)?;
     let group = d.resolve_view(symbol.view).ok().map(|view| view.line_group.value);
     let now = view_shape_now(s, d, symbol.view);
@@ -2539,7 +2557,8 @@ pub(crate) fn weld_symbol_now(s: &Session, d: &Drawing, id: u64) -> Option<(Opti
     let shape = |_| ShapeNow::shape(now.as_ref());
     let lettering = PaperFonts::new(&d.font, &d.language, true);
     let drawn = drawn_weld_symbols(s, Some(&mut ViewSessions::new(s)), d, &[symbol], &frame, &shape, &lettering).pop()?;
-    Some((drawn.tip_mm, drawn.why))
+    let drawn_tip = drawn.layout.arrows.first().map(|(tip, _)| *tip);
+    Some((drawn.tip_mm, drawn_tip, drawn.why))
 }
 
 /// The welds of the design view `view` of the open drawing shows whose joint the view draws within
@@ -2550,20 +2569,23 @@ pub(crate) fn weld_symbol_now(s: &Session, d: &Drawing, id: u64) -> Option<(Opti
 pub fn weld_joints_near(s: &Session, view: u64, point: Vec2, band_mm: f64) -> Vec<(u64, f64, Option<String>)> {
     let Ok(d) = s.drawing("drawing.weld") else { return Vec::new() };
     let Some(frame) = view_shape_now(s, d, view).and_then(|now| now.frame) else { return Vec::new() };
-    let all = |doc: &solidcraft_doc::Document, model: &solidcraft_doc::Model, _: &Drawing, _: &[u64]| {
-        let joint = |weld: u64| match doc.read_weld(model, weld) {
+    let all = |from: &Session, _: &Drawing, _: &[u64]| {
+        let (doc, state) = (&from.doc, from.world_state().map_err(|e| DocError::Invalid(e.to_string()))?);
+        let joint = |weld: u64| match doc.read_weld(&state, weld) {
             Reading::Found { tie, .. } => Some((tie, None)),
-            reading @ Reading::NoSymbol { .. } => Some((doc.weld_joint(model, weld)?, reading.why())),
+            reading @ Reading::NoSymbol { .. } => Some((doc.weld_joint(&state, weld)?, reading.why())),
             Reading::JointLost { .. } | Reading::NoWeld => None,
         };
         Ok(vec![doc.welds.iter().filter_map(|weld| Some((weld.id, joint(weld.id)?))).collect::<Vec<_>>()])
     };
-    let read = ViewSessions::new(s).read_on(d, &[(view, view)], all).ok().and_then(|mut all| all.pop()).unwrap_or_default();
+    let read = ViewSessions::new(s).read_sessions_on(d, &[(view, view)], all).ok().and_then(|mut all| all.pop()).unwrap_or_default();
     let mut near: Vec<(u64, f64, f64, Option<String>)> = read
         .into_iter()
         .filter_map(|(weld, (tie, why))| {
             let [a, b] = tie.run.map(|p| frame.to_paper(p.into()));
-            let (along, distance) = along_segment(a, b, point);
+            let joint = Seg2::Line { a, b };
+            let along = if a == b { 0.5 } else { joint.closest_param(point) };
+            let distance = joint.distance_to(point);
             (distance <= band_mm).then_some((weld, along, distance, why))
         })
         .collect();
@@ -2577,12 +2599,15 @@ fn annotated(d: &Drawing, id: u64) -> bool {
     d.dimension(id).is_some() || d.notes.by_id(id).is_some() || d.balloons.by_id(id).is_some() || d.weld_symbols.by_id(id).is_some()
 }
 
-/// How far along the segment `a`..`b` the point on it nearest `p` is (0 to 1; the middle of a
-/// segment of no length), and how far `p` is from it.
-fn along_segment(a: Vec2, b: Vec2, p: Vec2) -> (f64, f64) {
-    let d = b - a;
-    let t = if d.len2() > 0.0 { ((p - a).dot(d) / d.len2()).clamp(0.0, 1.0) } else { 0.5 };
-    (t, p.dist(a + d * t))
+/// How near its cutting line, in the design's millimetres, a point counts as on a section's cut.
+const ON_CUT_MM: f64 = 1e-6;
+
+/// Whether the section `cut` keeps the design's point `point`: on its arrows' side of its cutting
+/// line, or on the cut.
+fn section_keeps(cut: &Cut, point: Vec3) -> bool {
+    let at = cut.parent.to_local(point);
+    let around = Aabb2 { min: at - Vec2::new(1.0, 1.0), max: at + Vec2::new(1.0, 1.0) };
+    cut.line.kept(around).is_ok_and(|kept| kept.contains(at) || kept.outer.segs.iter().any(|seg| seg.distance_to(at) <= ON_CUT_MM))
 }
 
 /// Why a balloon shows no number, in a sentence: none when it has one.

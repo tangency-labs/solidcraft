@@ -5,6 +5,7 @@
 //! the side the leader comes from. The elbow's offset is in the joint's own frame
 //! ([`frame`]): along the run, toward that side, across both, so it turns with the parts.
 
+use solidcraft_kernel::affine::{directed_unit, distance_along};
 use solidcraft_math::Vec3;
 use solidcraft_math::prelude::*;
 
@@ -75,18 +76,19 @@ pub const LEADER_DECIDES: f64 = 0.05;
 /// the other half, across. Where the view looks along `side`, or the leader comes in along the
 /// joint, the way the view faces decides: a view facing `side` is on its side.
 pub fn across(side: [f64; 3], leader: [f64; 3], toward_viewer: [f64; 3]) -> bool {
-    let s = Vec3::from(side);
-    let Some(n) = Vec3::from(toward_viewer).normalized() else { return false };
-    let in_view = s - n * s.dot(n);
-    let leader = Vec3::from(leader);
-    let leader = leader - n * leader.dot(n);
-    if let (Some(on), Some(l)) = (in_view.normalized().filter(|_| in_view.len() > SIDE_ACROSS_VIEW), leader.normalized()) {
-        let cos = on.dot(l);
+    let Some(n) = directed_unit(toward_viewer) else { return false };
+    // A direction as the view sees it: its part along the way the view faces taken out.
+    let flat = |v: [f64; 3]| Vec3::from(v) - Vec3::from(n) * distance_along([0.0; 3], n, v);
+    let in_view = flat(side);
+    if in_view.len() > SIDE_ACROSS_VIEW
+        && let (Some(on), Some(l)) = (directed_unit(in_view.into()), directed_unit(flat(leader).into()))
+    {
+        let cos = distance_along([0.0; 3], on, l);
         if cos.abs() > LEADER_DECIDES {
             return cos < 0.0;
         }
     }
-    s.dot(n) < 0.0
+    distance_along([0.0; 3], n, side) < 0.0
 }
 
 #[cfg(test)]

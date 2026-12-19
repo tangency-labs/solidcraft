@@ -23,7 +23,13 @@ fn fixture() -> (Session, u64, String, String) {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length":42,"width":40,"height":8,"corner":[-30,-20,0],"operation":"new","body_name":"Base"}));
     run(&mut s, "solid.box", json!({"length":8,"width":40,"height":32,"corner":[-4,-20,8],"operation":"new","body_name":"Web"}));
-    let state = s.model.state();
+    welded(s)
+}
+
+/// [`fixture`]'s weld and drawing on `s`, whose Base and Web stand as the fixture has them in the
+/// design as it places them.
+fn welded(mut s: Session) -> (Session, u64, String, String) {
+    let state = s.world_state().unwrap();
     let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
     let side = web.face_hits_by_ray([20.0, 0.0, 20.0], [-1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] - 4.0).abs() < 1e-6).unwrap();
     let top = base.face_hits_by_ray([8.0, 0.0, 50.0], [0.0, 0.0, -1.0]).unwrap().into_iter().find(|h| (h.point[2] - 8.0).abs() < 1e-6).unwrap();
@@ -168,4 +174,62 @@ fn the_asme_profile_draws_aws_and_warns_of_a_weld_saved_to_iso() {
     assert_eq!(read["drawn_to"], "aws_a2_4_2020", "{read}");
     let warnings = read["warnings"].to_string();
     assert!(warnings.contains("iso2553_2019_a") && warnings.contains("aws_a2_4_2020"), "{read}");
+}
+
+/// The web stood on the base again by a section through it: the half the section keeps with the web
+/// shows the joint, and the other half, where only the base plate's edge is left where the joint
+/// was on paper, refuses the symbol.
+#[test]
+fn a_joint_a_section_cuts_away_is_refused() {
+    let (mut s, weld, _, _) = fixture();
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let top = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [120, 60]}));
+    // Along the design's Y at x 10, past the web's +X face (x 4): left keeps the web, right only the
+    // base plate's last 2 mm.
+    let mut section = |arrows: &str, at: [f64; 2]| {
+        let line = json!({"kind": "full", "points": [[10, -30], [10, 30]], "arrows": arrows});
+        run(&mut s, "drawing.view.section", json!({"parent": top["view"], "line": line, "place": {"at": at}}))["view"].as_str().unwrap().to_string()
+    };
+    let (keeps, cuts) = (section("left", [300.0, 60.0]), section("right", [300.0, 250.0]));
+    let symbol = add(&mut s, &keeps, weld, [40.0, 30.0]);
+    assert_eq!(run(&mut s, INSPECT, json!({"symbol": symbol}))["status"], "ok");
+    let why = refused(&mut s, ADD, json!({"view": cuts, "weld": weld, "at": [40.0, 30.0]}));
+    assert!(why.contains("cut away"), "{why}");
+}
+
+/// A broken view holds no weld symbol, as it holds no balloon or note: a break moves the view's lines
+/// but not what is placed on it.
+#[test]
+fn a_broken_view_refuses_a_weld_symbol() {
+    let (mut s, weld, _, _) = fixture();
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let top = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [120, 60]}));
+    let view = top["view"].as_str().unwrap().to_string();
+    let breaks = json!({"view": view, "angle_rad": -std::f64::consts::FRAC_PI_2, "breaks": [{"start": -25, "end": -15, "gap_mm": 2}]});
+    run(&mut s, "drawing.view.break", breaks.clone());
+    let why = refused(&mut s, ADD, json!({"view": view, "weld": weld, "at": [40.0, 30.0]}));
+    assert!(why.contains("broken view"), "{why}");
+    run(&mut s, "drawing.view.break", json!({"view": view, "angle_rad": -std::f64::consts::FRAC_PI_2, "breaks": []}));
+    add(&mut s, &view, weld, [40.0, 30.0]);
+    let why = refused(&mut s, "drawing.view.break", breaks);
+    assert!(why.contains("broken view"), "{why}");
+}
+
+/// The web built 100 mm up as a part of its own, its occurrence moved 100 mm down onto the base:
+/// the weld's picks name its body as the design places it, and a view finds the joint there.
+#[test]
+fn a_joint_on_a_moved_part_is_found_where_the_part_stands() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":42,"width":40,"height":8,"corner":[-30,-20,0],"operation":"new","body_name":"Base"}));
+    run(&mut s, "solid.box", json!({"length":8,"width":40,"height":32,"corner":[-4,-20,108],"operation":"new","body_name":"Web"}));
+    run(&mut s, "component.create", json!({"name": "Upright", "parent": "root", "activate": false}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Web"], "component": "Upright"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Upright:1", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Upright:1", "translate": [0, 0, -100]}));
+    let (mut s, weld, front, _) = welded(s);
+    let symbol = add(&mut s, &front, weld, [40.0, 30.0]);
+    let read = run(&mut s, INSPECT, json!({"symbol": symbol}));
+    assert_eq!(read["status"], "ok", "{read}");
+    let point: Vec<f64> = read["point"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    assert!((point[0] - 4.0).abs() < 1e-6 && (point[2] - 8.0).abs() < 1e-6, "{read}");
 }

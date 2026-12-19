@@ -116,27 +116,34 @@ is added.
 (`solidcraft_doc::drawing::weld_symbol::WeldSymbol`). The drawing saves only the placement: the
 view, the weld's id, the elbow `at` on paper from the view's centre and where along the joint the
 arrow lands (`along`, 0 to 1, default the middle). What the symbol says is read from the weld each
-time the sheet is drawn, and its joint is found the one way the 3D symbol finds it (`weld_tie`).
+time the sheet is drawn, and its joint is found the one way the 3D symbol finds it (`weld_tie`),
+on the bodies as the design places them, where `weld.create` checked its picks: a part moved as a
+component's occurrence is found where it stands.
 
 - **Standard:** the drawing's drafting profile picks it (RFC 0025 4.6): `asme_y14_5` draws
   `AwsA2_4_2020`; the ISO profiles draw `Iso2553_2019B` for a weld saved as system B and
   `Iso2553_2019A` for any other, its identification line below when the view reads the weld as
   on the other side only. A weld saved to another standard is drawn anyway, and
-  `drawing.weld.inspect` warns of it.
+  `drawing.weld.inspect` warns of it, unless its sizes have no form in the drawing's standard (an
+  ISO fillet sized by its throat has none in AWS A2.4): then nothing is drawn for it, and inspect
+  says why in its warnings.
 - **Arrow and other side:** worked out for each view by one function
   (`feature-weld` `symbol_place::across`): the side the weld is on, as the view sees it, against the
   way the leader leaves the joint. A one-sided weld seen from the far side reads as the other side
   (ISO 2553:2019 4.7.2.1).
 - **Hidden joints:** the arrow must point at the joint as drawn (ISO 2553:2019 4.6.1). Adding a
   symbol, or moving its arrow along the joint, where the view shows the joint only dashed or not
-  at all is refused. A section view is allowed wherever the joint is seen, cut or behind the cut.
-  A joint that is hidden or lost later keeps its symbol with no leader, and inspect says why.
-- **Leader:** from the arrow on the joint to the elbow, ending in a dimension's arrowhead; for an
-  all-round weld it stops at the circle. The reference line runs from the elbow away from the
+  at all is refused. A section view is allowed wherever the joint is seen, cut or behind the cut,
+  and refused where the section cuts the joint away, even where a kept edge lies on it on paper. A
+  broken view holds no weld symbol, as it holds no balloon or note. A joint that is hidden or lost
+  later keeps its symbol with no leader, and inspect says why.
+- **Leader:** from the arrow on the joint to the elbow, ending in the sheet's end style, as a
+  balloon's leader does; for an all-round weld it stops at the circle. The reference line runs from the elbow away from the
   arrow, left when the arrow is right of the elbow. Text is set in the drawing's lettering at 3.5 mm.
-- **Seen:** a joint seen side-on is shown by a solid line running along it at the arrow; a line
-  that only crosses it there, such as a plate's edge at the joint's end, doesn't show it. A joint
-  seen end-on is shown by any solid line through it.
+- **Seen:** a joint seen side-on is shown by one solid line running along it at the arrow: it passes
+  the arrow and two points 0.5 and 1 mm further along the joint, toward its middle. A line that only
+  crosses it there, such as a plate's edge at the joint's end, or a small circle beside it, doesn't
+  show it. A joint seen end-on is shown by any solid line through it.
 
 ## Standards references and limits
 

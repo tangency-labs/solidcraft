@@ -36,7 +36,6 @@ pub static COMMANDS: &[CommandSpec] = &[
         .begins_edit()
         .icon("new")
         .in_drawing()
-        .doc_only()
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<WeldSymbolResult>)
         .params(
@@ -58,7 +57,6 @@ pub static COMMANDS: &[CommandSpec] = &[
         .begins_edit_when(crate::edit_start::changes_editor_fields)
         .icon("edit")
         .in_drawing()
-        .doc_only()
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<EditResult>)
         .params(
@@ -70,14 +68,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("inspect")
         .in_drawing()
         .noundo()
-        .doc_only()
+        .read_only()
         .contract(&SYMBOL_CONTRACT)
         .output(output_schema_for::<WeldSymbolResult>)
         .params(
             "symbol: its id → {symbol, view, weld, record: as saved, status: ok, hidden, joint_lost, no_symbol or no_weld, why?, name?: \
              its weld's name, drawn_to?: iso2553_2019_a, iso2553_2019_b or aws_a2_4_2020, point?: where its arrow lands on the joint in \
-             the design's frame, arrow?: there on paper from the view's centre, warnings?: such as its weld saved to another standard \
-             than its drawing draws}. Read-only.",
+             the design's frame, arrow?: where its leader's arrowhead is drawn on paper from the view's centre, warnings?: such as its \
+             weld saved to another standard than its drawing draws, or why an ok one's leader can't be drawn}. Read-only.",
         ),
 ];
 
@@ -152,9 +150,9 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
 /// with the sheet's own words for why not.
 fn check_arrow(s: &Session, candidate: &Drawing, id: u64, cmd: &str) -> Result<()> {
     match crate::drawing_scene::weld_symbol_now(s, candidate, id) {
-        Some((Some(_), _)) => Ok(()),
-        Some((None, Some(why))) => Err(bad(cmd, format!("its arrow can't point at the weld here: {why}"))),
-        Some((None, None)) | None => Err(bad(cmd, "its view draws nothing for its arrow to point at")),
+        Some((Some(_), _, _)) => Ok(()),
+        Some((None, _, Some(why))) => Err(bad(cmd, format!("its arrow can't point at the weld here: {why}"))),
+        Some((None, _, None)) | None => Err(bad(cmd, "its view draws nothing for its arrow to point at")),
     }
 }
 
@@ -167,15 +165,15 @@ fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
     let d = s.drawing(cmd)?;
     let symbol = d.weld_symbols.by_id(id).ok_or_else(|| unknown(cmd, id))?;
     let read = crate::drawing_view::ViewSessions::new(s)
-        .read_on(d, &[(id, symbol.view)], solidcraft_doc::Document::resolve_weld_symbols)
+        .read_sessions_on(d, &[(id, symbol.view)], crate::drawing_scene::read_weld_symbols)
         .map_err(|e| bad(cmd, e.to_string()))?;
     let reading = read.into_iter().next().ok_or_else(|| bad(cmd, format!("weld symbol {} wasn't read", ids::encode(id))))?;
-    let (arrow, why) = crate::drawing_scene::weld_symbol_now(s, d, id).unwrap_or((None, reading.why()));
+    let (lands, arrow, why) = crate::drawing_scene::weld_symbol_now(s, d, id).unwrap_or((None, None, reading.why()));
     let profile = d.drafting_profile();
     let (status, name, drawn_to, point, mut warnings) = match &reading {
         Reading::Found { symbol: weld, name, standard, tie } => {
             let drawn = convention(profile, standard, weld.arrow_side.is_none() && weld.other_side.is_some());
-            let status = if arrow.is_some() { "ok" } else { "hidden" };
+            let status = if lands.is_some() { "ok" } else { "hidden" };
             (status, Some(name.clone()), Some(drawn), Some(tie.at(symbol.along.unwrap_or(0.5))), standard_warning(standard, drawn))
         }
         Reading::JointLost { symbol: weld, name, standard } => {

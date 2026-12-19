@@ -106,9 +106,10 @@ pub struct WeldSymbolResult {
     pub weld: u64,
     /// The record, as the drawing saves it.
     pub record: Value,
-    /// `ok` (drawn with its leader), `hidden` (its joint is hidden in its view where its arrow
-    /// lands), `joint_lost`, `no_symbol` (its weld says nothing a symbol shows) or `no_weld` (its
-    /// weld is gone). Every one but `ok` keeps its symbol with no leader.
+    /// `ok` (its view shows its joint where its arrow lands), `hidden` (its view hides or cuts away
+    /// its joint there, or a break takes it out), `joint_lost`, `no_symbol` (its weld says nothing a
+    /// symbol shows) or `no_weld` (its weld is gone). Every one but `ok` keeps its symbol with no
+    /// leader; an `ok` one whose leader or symbol can't be drawn says why in `warnings`.
     pub status: String,
     /// Why it has no leader.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -123,7 +124,8 @@ pub struct WeldSymbolResult {
     /// Where its arrow lands on its joint, in the design's frame.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub point: Option<[f64; 3]>,
-    /// Where its arrow lands on paper, in millimetres from its view's centre, when it has a leader.
+    /// Where its leader's arrowhead is drawn on paper, in millimetres from its view's centre: none
+    /// when it has no leader.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arrow: Option<[f64; 2]>,
     /// Such as its weld saved to another standard than its drawing draws.

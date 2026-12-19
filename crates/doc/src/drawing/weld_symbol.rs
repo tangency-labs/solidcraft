@@ -29,7 +29,7 @@ use super::{Drawing, require};
 use crate::drafting_profile::DraftingProfile;
 use crate::weld::WeldRecord;
 use crate::weld_symbol_place::{Tie, weld_tie};
-use crate::{DocError, Document, Model, Result, ids};
+use crate::{DocError, Document, ModelState, Result, ids};
 use solidcraft_feature_weld::symbol_drawing::{Convention, IdentificationLine, Weld};
 
 /// The most weld symbols a drawing may have.
@@ -134,27 +134,28 @@ pub fn name_of(record: &WeldRecord) -> String {
 }
 
 impl Document {
-    /// The weld symbols `wanted` of `drawing` (one of this design's drawings) as `model` (this
-    /// design's) has them now: each one's weld found by id and its joint found again
-    /// ([`weld_tie`]), as the 3D symbol finds it. `Err` only for an id the drawing doesn't have.
-    pub fn resolve_weld_symbols(&self, model: &Model, drawing: &Drawing, wanted: &[u64]) -> Result<Vec<Reading>> {
+    /// The weld symbols `wanted` of `drawing` (one of this design's drawings) as `state` (this
+    /// design's bodies as it places them, where `weld.create` checked its picks) has them now: each
+    /// one's weld found by id and its joint found again ([`weld_tie`]), as the 3D symbol finds it.
+    /// `Err` only for an id the drawing doesn't have.
+    pub fn resolve_weld_symbols(&self, state: &ModelState, drawing: &Drawing, wanted: &[u64]) -> Result<Vec<Reading>> {
         wanted
             .iter()
             .map(|id| {
                 let w = drawing.weld_symbols.by_id(*id).ok_or_else(|| DocError::Unknown(format!("weld symbol {}", ids::encode(*id))))?;
-                Ok(self.read_weld(model, w.weld))
+                Ok(self.read_weld(state, w.weld))
             })
             .collect()
     }
 
-    /// Weld `weld` of this design as `model` (this design's) has it now: what a symbol showing it
-    /// reads ([`Document::resolve_weld_symbols`]).
-    pub fn read_weld(&self, model: &Model, weld: u64) -> Reading {
+    /// Weld `weld` of this design as `state` (this design's, placed) has it now: what a symbol
+    /// showing it reads ([`Document::resolve_weld_symbols`]).
+    pub fn read_weld(&self, state: &ModelState, weld: u64) -> Reading {
         let Some(record) = self.welds.iter().find(|r| r.id == weld) else { return Reading::NoWeld };
         let name = name_of(record);
         let Some(symbol) = symbol_of(record) else { return Reading::NoSymbol { name } };
         let standard = record.settings.symbol_standard.clone();
-        match joint_of(record, model) {
+        match joint_of(record, state) {
             Some(tie) => Reading::Found { symbol, name, standard, tie },
             None => Reading::JointLost { symbol, name, standard },
         }
@@ -162,14 +163,13 @@ impl Document {
 
     /// Where weld `weld`'s joint is now between its parts, whether or not it has a symbol: none when
     /// the design has no such weld or the joint isn't found.
-    pub fn weld_joint(&self, model: &Model, weld: u64) -> Option<Tie> {
-        joint_of(self.welds.iter().find(|r| r.id == weld)?, model)
+    pub fn weld_joint(&self, state: &ModelState, weld: u64) -> Option<Tie> {
+        joint_of(self.welds.iter().find(|r| r.id == weld)?, state)
     }
 }
 
-/// `record`'s joint between the parts its picks name, as they are placed now.
-fn joint_of(record: &WeldRecord, model: &Model) -> Option<Tie> {
-    let state = model.state();
+/// `record`'s joint between the parts its picks name, as `state` places them now.
+fn joint_of(record: &WeldRecord, state: &ModelState) -> Option<Tie> {
     let parts: Vec<(&str, &solidcraft_kernel::Body)> = record
         .settings
         .picks

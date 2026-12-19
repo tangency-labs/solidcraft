@@ -1,7 +1,8 @@
 //! A drawing's weld symbols on paper (W50, #24180): one group for each, the weld's own symbol drawn
 //! from its elbow ([`Weld::draw`]), with a leader from the elbow to where its arrow lands on the
-//! weld's joint, ending in a dimension's arrowhead. Its words are set in the drawing's lettering by
-//! the dimension's text rule ([`Text::set`]), at a dimension's cap height.
+//! weld's joint, ending in its sheet's end style, as a balloon's leader does. Its words are set in
+//! the drawing's lettering by the dimension's text rule ([`Text::set`]), at a dimension's cap
+//! height.
 //!
 //! - The symbol reads along the sheet's x, its words upright, as ISO 2553 and AWS A2.4 want them,
 //!   wherever the arrow is. Its reference line runs from the elbow away from the arrow: left when the
@@ -14,13 +15,13 @@
 
 use solidcraft_doc::display_units::{NumberFormat, format_number};
 use solidcraft_feature_weld::symbol_drawing::{self as weld, Convention, Runs, Weld};
-use solidcraft_geom::paper::annotate::Leader;
+use solidcraft_geom::paper::annotate::EndStyle;
 use solidcraft_geom::paper::{Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::{Seg2, Vec2};
 use solidcraft_sketch::{PaperFonts, TextStyle};
 
-use crate::drawing_dimension_paper::{ARROW, Layout, LineRole, OnPaper, TEXT_MM, Text, placed};
+use crate::drawing_dimension_paper::{Layout, LineRole, OnPaper, TEXT_MM, Text, placed};
 
 /// How near a line of the view must pass to where the arrow lands, on paper, to show the joint
 /// there.
@@ -29,24 +30,32 @@ pub const SEEN_MM: f64 = 0.3;
 /// How far along a joint seen side-on [`seen_at`] looks for the line that shows it, paper mm.
 pub const ALONG_MM: f64 = 1.0;
 
-/// Whether `lines` (a view's group, centred on the view) show the point `at` of a joint running from
-/// `joint[0]` to `joint[1]` on paper: `Some(true)` where a solid line (what the view sees) shows it,
-/// `Some(false)` where only a dashed one does (a hidden line, or a centre line), none where no line
-/// passes. A joint seen side-on shows as a line along it, so a line counts only where it also passes
-/// [`ALONG_MM`] further along the joint: a plate's edge crossing the joint's end doesn't show it. A
-/// joint seen end-on is a point, and any line within [`SEEN_MM`] of it shows it.
-pub fn seen_at(lines: &Group, joint: [Vec2; 2], at: Vec2) -> Option<bool> {
-    let run = joint[1] - joint[0];
-    // The second point is on the joint, toward its middle.
-    let further = run.normalized().filter(|_| run.len() > SEEN_MM).map(|dir| {
-        let step = ALONG_MM.min(run.len() / 2.0);
-        if (joint[0] + run * 0.5 - at).dot(run) >= 0.0 { at + dir * step } else { at - dir * step }
-    });
+/// The points on paper that show a joint running from `joint[0]` to `joint[1]` at `along` (0 to 1)
+/// where one line passes them all ([`seen_at`]): that point, and for a joint seen side-on two more
+/// toward its middle, half of [`ALONG_MM`] and all of it further along the joint, so that only a line
+/// running along the joint passes all three. A joint seen end-on is a point, and has only the one.
+pub fn joint_samples(joint: [Vec2; 2], along: f64) -> Vec<Vec2> {
+    let run = Seg2::Line { a: joint[0], b: joint[1] };
+    let length = joint[0].dist(joint[1]);
+    if length <= SEEN_MM {
+        return vec![run.point_at(along)];
+    }
+    let step = ALONG_MM.min(length / 2.0) / length;
+    let toward = if along <= 0.5 { step } else { -step };
+    vec![run.point_at(along), run.point_at(along + toward / 2.0), run.point_at(along + toward)]
+}
+
+/// Whether `lines` (a view's group, centred on the view) show a joint at `samples` ([`joint_samples`],
+/// where the view draws them): `Some(true)` where one piece of a solid line (what the view sees)
+/// passes within [`SEEN_MM`] of every one, `Some(false)` where only a dashed one does (a hidden line,
+/// or a centre line), none where no line does. A line that only crosses a joint seen side-on misses
+/// the points further along it, as a plate's edge at the joint's end does, and so does a small circle
+/// beside it.
+pub fn seen_at(lines: &Group, samples: &[Vec2]) -> Option<bool> {
     let mut dashed = false;
     for item in &lines.items {
         let Item::Stroke { path, pattern, .. } = item else { continue };
-        let passes = |point: Vec2| path.iter().any(|seg| seg.distance_to(point) <= SEEN_MM);
-        if passes(at) && further.is_none_or(passes) {
+        if path.iter().any(|seg| samples.iter().all(|point| seg.distance_to(*point) <= SEEN_MM)) {
             if pattern.is_none() {
                 return Some(true);
             }
@@ -65,8 +74,9 @@ pub fn size_text(value: f64, decimals: u8, number: &NumberFormat) -> weld::Resul
 }
 
 /// Weld symbol `id` saying `symbol` in `convention`, its elbow at `elbow` from its view's centre, in
-/// lines `line_mm` wide, its leader ending at `arrow` when its joint is found and seen there: its
-/// group. `sizes` writes its sizes ([`size_text`]).
+/// lines `line_mm` wide, its leader ending at `arrow` in `ends` (its sheet's end style, as a
+/// balloon's leader ends) when its joint is found and seen there: its group. `sizes` writes its
+/// sizes ([`size_text`]).
 pub fn weld_symbol_group(
     id: u64,
     symbol: &Weld,
@@ -74,6 +84,7 @@ pub fn weld_symbol_group(
     elbow: Vec2,
     arrow: Option<Vec2>,
     line_mm: f64,
+    ends: EndStyle,
     lettering: &PaperFonts,
     sizes: impl Fn(f64) -> weld::Result<(String, f64)>,
 ) -> OnPaper {
@@ -109,19 +120,15 @@ pub fn weld_symbol_group(
     }
     let mut layout = Layout::default();
     if let Some(arrow) = arrow {
-        // An all-round weld's leader stops at its circle, round the elbow.
+        // An all-round weld's leader stops at its circle, round the elbow, as a balloon's does.
         let round = drawn.items.iter().find_map(full_circle_radius).unwrap_or(0.0);
-        let to = (elbow - arrow).normalized().map(|dir| elbow - dir * round);
-        let leader = to.and_then(|to| Leader { points: vec![arrow, to], landing_mm: None, terminator: ARROW, width_mm: line_mm }.items().ok());
-        match (to, leader) {
-            (Some(to), Some(leader)) => {
+        match crate::drawing_balloon_paper::leader(arrow, elbow, round, line_mm, ends) {
+            Some((leader, to, dir)) => {
                 items.extend(leader);
                 layout.lines.push((LineRole::Leader, vec![arrow, to]));
-                if let Some(dir) = (arrow - to).normalized() {
-                    layout.arrows.push((arrow, dir));
-                }
+                layout.arrows.push((arrow, dir));
             }
-            _ => why = why.or_else(|| Some("its arrow lands too near its elbow to draw".to_string())),
+            None => why = why.or_else(|| Some("its arrow lands too near its elbow to draw".to_string())),
         }
     }
     let group = Group { object: id, kind: ObjectKind::WeldSymbol, items };

@@ -46,8 +46,9 @@ pub fn balloon_group(balloon: &Balloon, item: Option<&str>, tip: Option<Vec2>, l
 }
 
 /// The leader from `tip` to the rim of the circle `radius` round `centre`, along the line to the
-/// centre. None when `tip` is inside the circle or nearer its rim than an arrowhead.
-fn leader(tip: Vec2, centre: Vec2, radius: f64, line_mm: f64, style: EndStyle) -> Option<(Vec<Item>, Vec2, Vec2)> {
+/// centre, and the way from the rim to `tip`. None when `tip` is inside the circle or nearer its rim
+/// than an arrowhead. A weld symbol's leader ends at its all-round circle, or its elbow, the same way.
+pub(crate) fn leader(tip: Vec2, centre: Vec2, radius: f64, line_mm: f64, style: EndStyle) -> Option<(Vec<Item>, Vec2, Vec2)> {
     if tip.dist(centre) <= radius {
         return None;
     }
