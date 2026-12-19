@@ -1229,7 +1229,7 @@ fn default_placed_parts_list_shifts_left_when_right_column_hits_title_block() {
 fn default_placed_tables_keep_clear_in_an_asme_sheets_drawing_space() {
     let mut s = assembly();
     let sheet = sheet_of(&s);
-    run(&mut s, "drawing.gdt.standard", json!({"standard": "asme"}));
+    s.execute("drawing.gdt.standard", &json!({"standard": "asme"})).unwrap();
     let d = s.drawing("test").unwrap().clone();
     let resolved = d.resolved_sheet(&d.sheets[0]).unwrap();
     let drawn = d.sheet_drawing_space(&d.sheets[0]).unwrap();
