@@ -42,7 +42,7 @@
 //! leaves the ledge's side of the rim, so within the blend's reach the column gives back only
 //! what stands behind the wall. The picked edges past those ends lie between other faces than
 //! the body without the walls has there (the face below the rim and the wall standing at the
-//! ledge's level), so they are no edges of the blend of step 2: [`second_turn`] names them,
+//! ledge's level), so they are no edges of the blend of step 2: [`turns`] names them,
 //! and the application blends them after step 3, on the body the first blend left. Each ends
 //! at the foot's end as a blend ends alone (`blend_corner::end`'s End: the edge runs on there,
 //! a few degrees off tangent, into the edge the wall carried on cut in the face below, so the
@@ -50,6 +50,14 @@
 //! towards the blend, the blend run on until it runs out on the wall). The result is the step
 //! the two blends' different sections make at the foot's end: the ledge's blend stops on the
 //! wall and dies out where the ledge does, and the blend past it ends there.
+//!
+//! The box cut away for such a foot is the one over the whole body, and the column given back
+//! is the body's material outside the wall's circle, all round. So only the picked edges of
+//! the planned faces, with those linked to them, are blended in step 2, each linked set as a
+//! blend of its own ([`Turns::first`]): the application can then tell which of them the walls
+//! given back left nothing of. Every other picked edge is blended after step 3 too
+//! ([`Turns::second`]): step 1 cuts away an edge on the walls' side of the face, and step 3
+//! gives back, with the column, the material a blend of step 2 took off an edge within it.
 //!
 //! An open run of planar walls (T-7242). A wall that is a plane need not stand square to the
 //! face, and its feet need not close a loop either: an overhang leans out over the face
@@ -74,7 +82,7 @@
 //! | Rust          | What                                                                 |
 //! |---------------|----------------------------------------------------------------------|
 //! | [`plan`]      | each wall loop a picked edge's blend can run into, as a column       |
-//! | [`second_turn`] | the picked edges past a foot left open, blended after the first   |
+//! | [`turns`]     | the picked edges blended without the walls, and those blended after  |
 //! | [`WallColumn`] | the loop's pieces and the column's reach either side of the face    |
 //! | [`WallPiece`] | one piece of a loop: a line, a circular arc, or an edge's own NURBS  |
 //! | [`HalfSpace`] | one planar wall of an open run, carried on along its slope           |
@@ -1238,25 +1246,47 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Ve
     Ok(columns)
 }
 
-/// Not the fork's (SolidCraft #18424): which of the edges `picked` are blended in a second
-/// turn, on what the blend into the walls of `columns` left: `true` at each such edge's place.
+/// The order the application blends the picked edges in ([`turns`]), each edge by its place in
+/// the picked edges.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Turns {
+    /// The blends on the part without the walls, before the walls are given back: each the
+    /// places of the picked edges of one blend, in order. One blend of every picked edge
+    /// where no foot is left open.
+    pub first: Vec<Vec<usize>>,
+    /// The places of the picked edges blended after, on what the first blends left with the
+    /// walls given back, in one blend. Empty where no foot is left open.
+    pub second: Vec<usize>,
+}
+
+/// Not the fork's (SolidCraft #18424): when each of the edges `picked` is blended, for the
+/// blend into the walls of `columns`.
 ///
-/// At an end of a foot left open ([`WallColumn::open_ends`]) the picked chain leaves the flat
-/// face: the picked edge past it lies between other faces (the face below and a wall standing
-/// at the face's level), which the part without the walls does not have. So the picked edges
-/// that reach such an end without lying on its flat face, and those linked to them through
-/// vertices that are no such end, are blended next, each ending there as a blend ends alone.
-/// All `false` where no foot is left open. `None` where an edge of a planned flat face is
-/// linked to an edge past a foot's end without passing one: no order builds both.
+/// Where no foot is left open ([`WallColumn::open_ends`]) every picked edge is blended at
+/// once, on the part without the walls ([`Turns::first`], one blend).
+///
+/// Where one is, the picked edges are taken in sets linked through shared vertices that are
+/// no foot's end (the edges of one set meet in corners, so one blend builds them):
+///
+/// - A set with an edge of a planned flat face is blended on the part without the walls, as
+///   a blend of its own ([`Turns::first`]): those are the blends that run into the walls, and
+///   the walls given back can take all of one back while another is left.
+/// - A set with an edge past a foot's end is blended after ([`Turns::second`]). At an end of
+///   a foot left open the picked chain leaves the flat face: the picked edge past it lies
+///   between other faces (the face below and a wall standing at the face's level), which the
+///   part without the walls does not have. It ends there as a blend ends alone.
+/// - Every other set is blended after too. The box cut away for a foot left open is the one
+///   over the whole body, and the column given back is the body's material outside the wall's
+///   circle: an edge on the walls' side of the flat face is no edge of the part without the
+///   walls, and what a blend takes off an edge within the column there is given back with it.
+///   Blended after, on the body with its walls, each is the blend it is alone.
+///
+/// `None` where a set has both an edge of a planned flat face and an edge past a foot's end:
+/// no order builds both.
 ///
 /// # Errors
 /// The kernel's errors reading the edges' faces and vertices.
-pub fn second_turn(
-    b: &Brep,
-    picked: &[EdgeId],
-    columns: &[WallColumn],
-) -> Result<Option<Vec<bool>>> {
-    let mut later: Vec<bool> = picked.iter().map(|_| false).collect();
+pub fn turns(b: &Brep, picked: &[EdgeId], columns: &[WallColumn]) -> Result<Option<Turns>> {
     let mut steps: Vec<(VertexId, FaceId)> = Vec::new();
     for column in columns {
         for v in column.open_ends.into_iter().flatten() {
@@ -1264,7 +1294,10 @@ pub fn second_turn(
         }
     }
     if steps.is_empty() {
-        return Ok(Some(later));
+        return Ok(Some(Turns {
+            first: vec![(0..picked.len()).collect()],
+            second: Vec::new(),
+        }));
     }
     let mut ends_of = Vec::new();
     let mut faces_of = Vec::new();
@@ -1317,24 +1350,27 @@ pub fn second_turn(
         };
         steps.iter().any(|(v, f)| vs.contains(v) && !fs.contains(f))
     };
-    for i in 0..picked.len() {
-        if !past_an_end(i) {
+    let mut turns = Turns::default();
+    // a group's place is its least edge's, so the groups come in the order of their first edges
+    for g in 0..picked.len() {
+        let of: Vec<usize> = group
+            .iter()
+            .enumerate()
+            .filter(|&(_, &h)| h == g)
+            .map(|(j, _)| j)
+            .collect();
+        if of.is_empty() {
             continue;
         }
-        let Some(&g) = group.get(i) else {
-            continue;
-        };
-        for (j, &h) in group.iter().enumerate() {
-            if h != g {
-                continue;
-            }
-            if on_a_flat_face(j) {
+        if of.iter().any(|&j| on_a_flat_face(j)) {
+            if of.iter().any(|&j| past_an_end(j)) {
                 return Ok(None);
             }
-            if let Some(l) = later.get_mut(j) {
-                *l = true;
-            }
+            turns.first.push(of);
+        } else {
+            turns.second.extend(of);
         }
     }
-    Ok(Some(later))
+    turns.second.sort_unstable();
+    Ok(Some(turns))
 }
