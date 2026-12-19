@@ -1061,18 +1061,31 @@ const CROSSING_COS: f64 = 0.999_847_695_156_391;
 /// [`solidcore_ops::Body::faces_cross_at`]), clear of every edge of `body` (the picked edges,
 /// along which the piece continues the face, among them) by a thousandth of the face's least
 /// extent ([`solidcore_ops::Body::face_box_least_side`]), and never less than a hundred times
-/// that tolerance. A kernel failure or a stop in those reads ends the work
+/// that tolerance. A meeting curve cut into the piece is read at its middle along its own edge
+/// too ([`solidcore_ops::Body::edge_crosses_face_at_middle`]): the piece's surface still runs
+/// through the face as it was outside the piece's trim, so a point dropped onto it can land
+/// there and miss the piece (#34464's 30 and 40 mm rows). A kernel failure or a stop in those reads ends the work
 /// ([`crate::body::ops_failure`]). Touching the face, lying on it, or meeting it only along or
 /// next to its edges is no crossing.
 fn crosses_the_face(piece: &Body, body: &Body) -> Result<bool> {
     let stopping = |e: &KernelError| halts(e) || matches!(e, KernelError::Stopped(_));
     let mut points = Vec::new();
+    // The piece cut along where it meets the face, with the edges the cut made: read along
+    // those edges too (`edge_crosses_face_at_middle`).
+    let mut on_piece = Vec::new();
     let mut refused = false;
-    for got in
+    for (i, got) in
         [crate::intersection::imprinted_edges(piece, None, body, Some(&[0])), crate::intersection::imprinted_edges(body, Some(&[0]), piece, None)]
+            .into_iter()
+            .enumerate()
     {
         match got {
-            Ok(Some((cut, made))) => curve_points(&cut, made, &mut points)?,
+            Ok(Some((cut, made))) => {
+                curve_points(&cut, made.clone(), &mut points)?;
+                if i == 0 {
+                    on_piece.push((cut, made));
+                }
+            }
             Ok(None) => {}
             Err(e) if stopping(&e) => return Err(e),
             Err(_) => refused = true,
@@ -1089,7 +1102,8 @@ fn crosses_the_face(piece: &Body, body: &Body) -> Result<bool> {
                 .filter(|(_, prov)| !prov.origins.iter().any(|o| matches!(o, crate::history::EdgeOrigin::Edge { .. })))
                 .map(|(i, _)| i)
                 .collect();
-            curve_points(&split, made, &mut points)?;
+            curve_points(&split, made.clone(), &mut points)?;
+            on_piece.push((split, made));
         }
     }
     let tol = on_tolerance(piece, body);
@@ -1103,16 +1117,39 @@ fn crosses_the_face(piece: &Body, body: &Body) -> Result<bool> {
     // its height), at least a hundred times the tolerance the points lie on it within.
     let clear = (ops.face_box_least_side(order, 0).map_err(ops_failed)? * 1e-3).max(100.0 * tol);
     let all_edges: Vec<usize> = (0..body.edge_count()).collect();
+    let mut crossings = Vec::new();
     for p in points {
-        let Some(on) = solidcore_ops::Body::faces_cross_at(face, other, [p.x, p.y, p.z], tol, CROSSING_COS).map_err(ops_failed)? else {
-            continue;
-        };
+        crossings.extend(solidcore_ops::Body::faces_cross_at(face, other, [p.x, p.y, p.z], tol, CROSSING_COS).map_err(ops_failed)?);
+    }
+    // A point of a meeting curve is dropped onto the piece's surface above; where that surface
+    // passes through the point twice (its part on the face as it was, which a continuation on
+    // one surface still carries outside its trim, and the part of the extension that curls back
+    // through it), the drop can land on the first and find the point off the piece. Read along
+    // the cut's own edges, each edge's middle lies on the piece by construction.
+    for (cut, made) in &on_piece {
+        let cut_form = cut.ops_body_result("a crossing", mesh)?;
+        let (cut_ops, cut_order) = &*cut_form;
+        for e in made {
+            let Some(g) = faces_along(cut, *e) else { continue };
+            let side = solidcore_ops::FaceIn { body: cut_ops, order: cut_order, face: g };
+            crossings.extend(solidcore_ops::Body::edge_crosses_face_at_middle(side, *e, face, tol, CROSSING_COS).map_err(ops_failed)?);
+        }
+    }
+    for on in crossings {
         let near_edge = ops.closest_to_point(order, &[], &all_edges, on).map_err(ops_failed)?.is_none_or(|c| c.distance <= clear);
         if !near_edge {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// The first face of `b` whose loops use record edge `e`.
+fn faces_along(b: &Body, e: usize) -> Option<usize> {
+    b.record()
+        .faces
+        .iter()
+        .position(|f| f.loops.iter().any(|l| matches!(l, brep::Loop::Edges { edges } if edges.iter().any(|u| u.edge as usize == e))))
 }
 
 /// Points along record edges `edges` of `b` ([`CROSSING_SAMPLES`] inside each), added to `out`.
@@ -2786,8 +2823,13 @@ mod tests {
         let tangent = |d: f64| with(ExtendMode::Tangent, ExtendLimit::Distance(d), true);
         let short = extend_surface(&c, &[side], &tangent(15.0)).unwrap();
         assert_eq!(short.face_count(), 1);
-        let e = extend_surface(&c, &[side], &tangent(26.0)).unwrap_err().to_string();
-        assert!(e.contains("run back through the face it extends"), "{e}");
+        // 30 and 40 mm on, the same curl further (its far edge at 25.1° and 23.9°): the crossing
+        // at 26.9° is read along the edge the cut makes there, which a point dropped onto the
+        // extension's surface missed.
+        for d in [26.0, 30.0, 40.0] {
+            let e = extend_surface(&c, &[side], &tangent(d)).unwrap_err().to_string();
+            assert!(e.contains("run back through the face it extends"), "{d}: {e}");
+        }
     }
 
     /// The strip of [`a_tangent_extension_curling_back_through_its_own_face_is_refused`] made
