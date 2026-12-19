@@ -366,6 +366,7 @@ impl Search {
         menu.push(ui_kit::Item::action("find", tr!("tsx.find"), "").key(&ui_kit::chord_label("Ctrl+F")));
         menu.push(ui_kit::Item::action("replace", tr!("Replace"), "").key(&ui_kit::chord_label("Ctrl+H")));
         let (response, action) = ui_kit::source_field(ui, id, source, &menu);
+        crate::panel_runtime::register_content_focus(ui.ctx(), &response);
         match action.as_deref() {
             Some("find") => self.open(false),
             Some("replace") => self.open(true),

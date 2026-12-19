@@ -17,6 +17,8 @@ fn checked(mut session: Session, path: &Path) -> Result<Session, String> {
 }
 
 fn check() -> Result<(), String> {
+    let plugins = std::env::temp_dir().join(format!("tsx-numeric-plugins-{}", std::process::id()));
+    solidcraft_engine::plugin::configure_process_plugins(Some(plugins), false).map_err(|e| e.to_string())?;
     solidcraft_engine_app::install();
     solidcraft_engine::io::set_source_commit(solidcraft_cli::COMMIT);
     solidcraft_engine::kernel::start();
@@ -56,7 +58,10 @@ fn check() -> Result<(), String> {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1700., 1100.))),
             ..Default::default()
         };
-        let mut output = ctx.run_ui(raw, |ui| app.ui(ui));
+        let mut output = ctx.run_ui(raw, |ui| {
+            app.logic(ui.ctx());
+            app.ui(ui)
+        });
         let mut text = Vec::new();
         for clipped in &output.shapes {
             visible(&clipped.shape, &mut text);
@@ -66,6 +71,9 @@ fn check() -> Result<(), String> {
         text
     };
     let draw = |app: &mut SolveApp| frame(app, vec![]);
+    for _ in 0..8 {
+        draw(&mut app);
+    }
     app.session.selection = vec![solidcraft_engine::Sel::Feature { id: 2 }];
     draw(&mut app);
     draw(&mut app);

@@ -2557,6 +2557,27 @@ pub fn source_field(ui: &mut Ui, id: egui::Id, value: &mut String, actions: &[su
                 .min_size(vec2(available, (ui.clip_rect().height() - t.space_12 * 2.).max(height)))
                 .layouter(&mut layout)
                 .show(&mut code);
+            // A selection from History or Find can be outside a short dock.
+            // Reveal it once; subsequent wheel scrolling must stay independent.
+            let selected = output.cursor_range.filter(|r| !r.is_empty());
+            let range = selected.map(|r| (r.primary.index.0, r.secondary.index.0));
+            let changed = ui.ctx().data_mut(|data| {
+                let previous = data.get_temp::<Option<(usize, usize)>>(id.with("selection")).flatten();
+                if previous != range {
+                    data.insert_temp(id.with("selection"), range);
+                }
+                previous != range
+            });
+            if changed
+                && output.response.has_focus()
+                && let Some(selected) = selected
+            {
+                let selection = output.galley.pos_from_cursor(selected.primary).union(output.galley.pos_from_cursor(selected.secondary));
+                let selection = selection.translate(output.galley_pos.to_vec2());
+                if !ui.clip_rect().contains_rect(selection) {
+                    ui.scroll_to_rect(selection, Some(egui::Align::Center));
+                }
+            }
             let rect = output.response.rect.expand2(vec2(0., t.space_12));
             ui.advance_cursor_after_rect(rect);
             // Count logical lines, but position each number by its real shaped row.

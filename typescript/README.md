@@ -72,7 +72,7 @@ files as they are.
 ## Try the desktop code editor
 
 Open **Home → Experiments → New code-based design**. The starter needs no launch
-flags or external reader. Use **{}** on the ribbon to reopen **Code** for this
+flags or external reader. Use **{}** next to Assistant on the app bar to toggle **Code** for this
 document. Ordinary designs keep their usual New Design workflow.
 
 1. In Parameters, change `pitch` from 24 mm to 18 mm. Check both row spacings and
@@ -81,7 +81,8 @@ document. Ordinary designs keep their usual New Design workflow.
 2. Change `d={5.5}` to `d={9}`. Press Ctrl+Enter (Cmd+Enter on macOS), or
    right-click and choose **Apply to design**. **Undo design** and **Redo design**
    in that menu restore the source and geometry together. Ctrl+F opens Find,
-   Ctrl+H opens Replace and Escape dismisses either. Drag the divider to resize.
+   Ctrl+H opens Replace and Escape dismisses either. Drag the panel by its header to float it or dock it on either side. The shared
+   workspace host remembers placement and size with the other panel preferences.
 3. Save the design as `.sc` and reopen it. The editor and native features belong
    to that design. Saving writes only the last applied revision. For unapplied
    edits, right-click and choose **Export TSX copy** before discarding the draft.

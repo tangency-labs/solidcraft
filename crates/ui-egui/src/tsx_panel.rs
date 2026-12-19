@@ -197,26 +197,19 @@ impl Panel {
     }
 }
 
-pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
+pub(crate) fn available(app: &SolveApp) -> bool {
+    solidcraft_engine::solid_code::source(&app.session.doc).is_some() || app.tsx.as_ref().is_some_and(|panel| panel.files)
+}
+
+// Workers finish even while a tab, collapsed section or hidden panel owns the editor.
+pub(crate) fn poll(app: &mut SolveApp) {
     let Some(mut panel) = app.tsx.take() else { return };
     panel.poll(app);
-    if panel.visible && !app.home.open && (panel.files || solidcraft_engine::solid_code::source(&app.session.doc).is_some()) {
-        let t = solidcraft_theme::Tokens::get();
-        let width = ui.available_width();
-        let max = (width * 0.60).max(1.);
-        let dock = ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Panel);
-        dock.edge("tsx_source", ui_kit::Edge::Right)
-            .default_size((width * 0.42).min(t.form_card_width * 2.2))
-            .size_range(t.form_card_width.min(width * 0.35)..=max)
-            .resizable(true)
-            .frame(dock.edge_frame(t.panel))
-            .show(ui, |ui| {
-                let rect = ui.available_rect_before_wrap();
-                ui.take_available_space();
-                let mut content = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-                content.set_clip_rect(ui.clip_rect().intersect(rect));
-                ui_kit::scope(&mut content, |ui| panel.body(app, ui));
-            });
-    }
+    app.tsx = Some(panel);
+}
+
+pub(crate) fn shared_content(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let Some(mut panel) = app.tsx.take() else { return };
+    panel.body(app, ui);
     app.tsx = Some(panel);
 }

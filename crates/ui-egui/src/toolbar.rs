@@ -347,6 +347,10 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
             };
             let measure = |text: &str| app_bar::chip_width(ui.ctx(), Some(text));
             let offers = app_bar::Offers {
+                #[cfg(not(target_arch = "wasm32"))]
+                code: app.tsx.as_ref().filter(|_| shown && solidcraft_engine::solid_code::source(&app.session.doc).is_some()).map(|p| p.visible),
+                #[cfg(target_arch = "wasm32")]
+                code: None,
                 update: crate::update::offered(app).map(|release| measure(&tr!("update.button_version", version = release.version()))),
                 managed: app.policy.managed_by().map(|label| measure(&label)),
             };
@@ -539,6 +543,7 @@ fn fill_overflow_rows(app: &SolveApp, rows: &mut [app_bar::OverflowItem], shown:
                 row.label = app.policy.managed_by().unwrap_or_else(|| tr!(app, "policy.managed_short").to_string());
                 row.icon = "briefcase".to_string();
             }
+            "code" => row.label = tr!(app, "tsx.title").to_string(),
             "assistant" => {
                 row.label = tr!(app, "ui.assistant").to_string();
                 row.icon = "assistant".to_string();
@@ -576,6 +581,14 @@ fn run_overflow_control(app: &mut SolveApp, id: &str) {
             }
         }
         "managed" => crate::prefs::open_at(app, 0),
+        #[cfg(not(target_arch = "wasm32"))]
+        "code" => {
+            if let Some(panel) = app.tsx.as_mut()
+                && solidcraft_engine::solid_code::source(&app.session.doc).is_some()
+            {
+                panel.visible = !panel.visible;
+            }
+        }
         "assistant" => crate::agent_chat::toggle(app),
         "search" => app.start("ui.palette"),
         "leading" => crate::parts_library::toggle(app),
@@ -1494,14 +1507,6 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
     } else {
         Vec::new()
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    let jobs = {
-        let mut jobs = jobs;
-        if app.tsx.is_some() && solidcraft_engine::solid_code::source(&app.session.doc).is_some() {
-            jobs.push(("tsx.source", "{}", Ok(())));
-        }
-        jobs
-    };
     let add_tip = tr!(app, "prefs.toolbar_tabs").to_string();
     let out = {
         let row_data = ribbon::Tabs {
@@ -1535,12 +1540,7 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
             underline: (crate::environment::is_tab(&app.ui.tab) || app.ui.tab == "SHEET METAL").then(|| panel_accent(&t, &app.ui.tab, "")),
             handles: TAB_HANDLES,
         };
-        if jobs.iter().any(|(id, _, _)| *id == "tsx.source") {
-            let title = tr!(app, "tsx.title").to_string();
-            ribbon::tabs_with_button_tips(ui, &row_data, row, &[("tsx.source", &title)])
-        } else {
-            ribbon::tabs(ui, &row_data, row)
-        }
+        ribbon::tabs(ui, &row_data, row)
     };
     // The single editor is drawn on the foreground layer by shortcut_box::show, so it
     // can grow over the ribbon without being clipped to the tab row.
@@ -1562,12 +1562,6 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
             ribbon::TabAction::Menu { at } => crate::context_menu::open_for(app, at, crate::context_menu::Target::Toolbar),
             ribbon::TabAction::Add { rect } => {
                 crate::context_menu::toggle_for(app, rect, rect.left_bottom(), crate::context_menu::Target::Toolbar);
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            ribbon::TabAction::Run { id } if id == "tsx.source" => {
-                if let Some(panel) = app.tsx.as_mut() {
-                    panel.visible = !panel.visible;
-                }
             }
             ribbon::TabAction::Run { id } => app.start(&id),
         }

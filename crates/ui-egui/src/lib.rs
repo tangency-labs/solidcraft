@@ -6636,7 +6636,7 @@ impl SolveApp {
         // actively receiving identifier-editing input (#24011).
         params_dialog::publish_if_typing(self, ui.ctx());
         #[cfg(not(target_arch = "wasm32"))]
-        tsx_panel::show(self, ui);
+        tsx_panel::poll(self);
         self.universal_workspace_ui(ui);
         semantic_content::finalize(self, ui.ctx());
         browser::editors(self, ui);
@@ -6660,7 +6660,6 @@ impl SolveApp {
         new_linked::show(self, ui.ctx());
         sketch_report::show(self, ui.ctx());
         design_report::show(self, ui.ctx());
-
         material_card_review::show(self, ui.ctx());
         recovery_ui::show(self, ui.ctx());
         mesh_units::show(self, ui.ctx());

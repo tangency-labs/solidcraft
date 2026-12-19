@@ -1214,11 +1214,6 @@ fn tab_width(ui: &egui::Ui, label: &str) -> f32 {
 /// Draws the tab row in `row`: the tabs (scrolled sideways when they don't fit), the + button,
 /// room for the search field and the buttons after it.
 pub fn tabs(ui: &mut egui::Ui, row_data: &Tabs, row: Rect) -> TabsOut {
-    tabs_with_button_tips(ui, row_data, row, &[])
-}
-
-/// Draw the same tab row with optional hover text keyed by the trailing button ID.
-pub fn tabs_with_button_tips(ui: &mut egui::Ui, row_data: &Tabs, row: Rect, tips: &[(&str, &str)]) -> TabsOut {
     let t = Tokens::get();
     let h = &row_data.handles;
     let widths: Vec<f32> = row_data.tabs.iter().map(|tab| tab_width(ui, tab.label)).collect();
@@ -1248,8 +1243,6 @@ pub fn tabs_with_button_tips(ui: &mut egui::Ui, row_data: &Tabs, row: Rect, tips
         }
         if let Err(reason) = b.ready {
             response.backing_on_disabled_hover_text(reason);
-        } else if let Some((_, tip)) = tips.iter().find(|(id, _)| *id == b.id) {
-            response.backing_on_hover_text(*tip);
         }
         x += width + t.space_2;
     }
@@ -1261,7 +1254,7 @@ pub fn tabs_with_button_tips(ui: &mut egui::Ui, row_data: &Tabs, row: Rect, tips
         d.insert_temp(id, state);
         changed
     });
-    let end = if row_data.search_width > 0.0 || !tips.is_empty() { search.left() - 6.0 } else { row.right() - inset };
+    let end = if row_data.search_width > 0.0 { search.left() - 6.0 } else { row.right() - inset };
     let span = Rect::from_min_max(row.left_top() + vec2(inset, 0.0), pos2(end.max(row.left() + inset), row.bottom()));
     ui.scope_builder(egui::UiBuilder::new().max_rect(span), |ui| {
         ui.set_clip_rect(span);

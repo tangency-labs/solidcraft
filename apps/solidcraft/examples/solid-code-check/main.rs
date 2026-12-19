@@ -16,6 +16,33 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use solidcraft_engine::panels::{InstanceId, LogicalRect, Zone};
+use solidcraft_ui_egui::panel_runtime::{HostControlTarget, HostDropTargetId, HostPointerTarget, host_drop_targets};
+
+fn center(rect: LogicalRect) -> egui::Pos2 {
+    egui::pos2(rect.origin.x + rect.size.width * 0.5, rect.origin.y + rect.size.height * 0.5)
+}
+
+fn code_id() -> InstanceId {
+    InstanceId::new("code").unwrap()
+}
+
+fn code_header(app: &SolveApp) -> egui::Pos2 {
+    let frame = app.universal_panel_frame().unwrap();
+    let target = HostPointerTarget::Header { instance: code_id() };
+    center(frame.controls.iter().find(|c| c.target == HostControlTarget::Pointer(target.clone())).expect("shared Code drag handle").bounds)
+}
+
+fn zone(app: &SolveApp) -> Zone {
+    app.panel_runtime().unwrap().layout().layout().containing(&code_id()).unwrap().location.zone()
+}
+
+fn dock_target(app: &SolveApp, zone: Zone) -> egui::Pos2 {
+    let frame = app.universal_panel_frame().unwrap();
+    let targets = host_drop_targets(app.panel_runtime().unwrap().layout(), &frame.layout, &code_id()).unwrap();
+    center(targets.iter().rev().find(|target| target.id == HostDropTargetId::Dock { zone, before: None }).expect("host dock band").bounds)
+}
+
 type Check<T = ()> = Result<T, String>;
 
 fn checked(path: &Path, expected: &str) -> Check<Session> {
@@ -72,6 +99,21 @@ impl Host {
             visit(&clipped.shape, &mut self.labels)
         }
     }
+    fn settle(&mut self) {
+        for _ in 0..12 {
+            self.frame(vec![])
+        }
+    }
+    fn drag(&mut self, from: egui::Pos2, to: egui::Pos2) {
+        let down = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        self.frame(vec![egui::Event::PointerMoved(from)]);
+        self.frame(vec![down(from, true)]);
+        self.frame(vec![egui::Event::PointerMoved(from + (to - from) * 0.5)]);
+        self.frame(vec![egui::Event::PointerMoved(to)]);
+        self.frame(vec![down(to, false)]);
+        self.frame(vec![egui::Event::PointerGone]);
+        self.settle();
+    }
     fn click(&mut self, label: &str) -> Check {
         for _ in 0..3 {
             self.frame(vec![])
@@ -88,7 +130,11 @@ impl Host {
                 egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
             ]);
         }
-        self.frame(vec![]);
+        if label == "{}" || label == "New code-based design" {
+            self.settle();
+        } else {
+            self.frame(vec![]);
+        }
         println!("Activated {label}");
         Ok(())
     }
@@ -188,6 +234,10 @@ fn starter(folder: &Path) -> Check {
     assert!(host.labels.iter().any(|(s, _)| s == &initial));
     assert!(!host.labels.iter().any(|(s, _)| s.contains("JSON") || s == "pitch mm"));
     assert!(!host.labels.iter().any(|(s, _)| matches!(s.as_str(), "Apply to design" | "Find" | "Replace" | "Close" | "TSX 1:1")));
+    assert_eq!(zone(&host.app), Zone::Right);
+    let buttons = host.labels.iter().filter(|(s, _)| s == "{}").collect::<Vec<_>>();
+    assert_eq!(buttons.len(), 1);
+    assert!(buttons[0].1.y < 34., "editor toggle belongs in the app bar");
     host.click("{}")?;
     assert!(!host.labels.iter().any(|(s, _)| s == &initial));
     host.click("{}")?;
@@ -237,7 +287,57 @@ fn starter(folder: &Path) -> Check {
     assert_eq!(text(&host.app)?, changed);
     host.app.run("edit.redo", json!({}))?;
     assert_eq!(text(&host.app)?, draft);
-    save(&mut host.app, folder, "plate", &draft)?;
+    let reopened = save(&mut host.app, folder, "plate", &draft)?;
+    host.settle();
+    // The editor follows the active document without changing the ordinary tab.
+    solidcraft_ui_egui::documents::switch(&mut host.app, 0);
+    host.settle();
+    assert!(!host.labels.iter().any(|(s, _)| s == "{}" || s == &draft));
+    solidcraft_ui_egui::documents::switch(&mut host.app, 1);
+    host.settle();
+    assert!(host.labels.iter().any(|(s, _)| s == &draft));
+    for collapsed in [true, false] {
+        let frame = host.app.universal_panel_frame().unwrap();
+        let toggle = frame
+            .controls
+            .iter()
+            .find(|control| control.target == HostControlTarget::Pointer(HostPointerTarget::Collapse { instance: code_id() }))
+            .unwrap();
+        let pos = center(toggle.bounds);
+        host.frame(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            host.frame(vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+        }
+        host.settle();
+        assert_eq!(host.app.panel_runtime().unwrap().layout().layout().containing(&code_id()).unwrap().collapsed, collapsed);
+    }
+    let grab = code_header(&host.app);
+    host.drag(grab, egui::pos2(700., 460.));
+    assert_eq!(zone(&host.app), Zone::Floating);
+    let float_rect = |app: &SolveApp| app.universal_panel_frame().unwrap().layout.sections.iter().find(|s| s.instance == code_id()).unwrap().outer;
+    let floating = float_rect(&host.app);
+    let corner = egui::pos2(floating.origin.x + floating.size.width - 2., floating.origin.y + floating.size.height - 2.);
+    host.drag(corner, corner + egui::vec2(35., 20.));
+    assert_ne!(floating.size, float_rect(&host.app).size);
+    let before = host.app.panel_runtime().unwrap().layout().layout().containing(&code_id()).unwrap().clone();
+    let settings = host.app.prefs();
+    let ctx = egui::Context::default();
+    solidcraft_look::install(&ctx);
+    let mut second = Host { ctx, app: SolveApp::new(reopened, Default::default()), labels: Vec::new() };
+    second.app.load_prefs(&settings);
+    second.settle();
+    if !second.labels.iter().any(|(s, _)| s == &draft) {
+        second.click("{}")?;
+    }
+    let restored = second.app.panel_runtime().unwrap().layout().layout().containing(&code_id()).unwrap();
+    assert_eq!((&restored.location, restored.size), (&before.location, before.size));
+    let grab = code_header(&second.app);
+    let target = dock_target(&second.app, Zone::Left);
+    second.drag(grab, target);
+    assert_eq!(zone(&second.app), Zone::Left);
+    assert!(second.labels.iter().any(|(s, _)| s == &draft));
+    assert_eq!(text(&second.app)?, draft);
+    println!("Code collapsed, floated by dragging, resized, restored its placement from preferences and docked left.");
     println!("Home, native parameters, timeline, code edit, undo, redo and reopen passed.");
     Ok(())
 }
@@ -269,9 +369,7 @@ fn run() -> Check {
     let ctx = egui::Context::default();
     solidcraft_look::install(&ctx);
     let mut host = Host { ctx, app: SolveApp::new(session, Default::default()), labels: Vec::new() };
-    for _ in 0..3 {
-        host.frame(vec![])
-    }
+    host.settle();
     assert!(host.labels.iter().any(|(s, _)| s == "{}"), "Code toolbar button");
     assert!(host.labels.iter().any(|(s, _)| s == &initial));
     println!(
