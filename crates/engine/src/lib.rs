@@ -7572,6 +7572,8 @@ impl Session {
                 computed.world_state().map(|world| world.bodies.iter().map(|b| b.name.clone()).collect()).unwrap_or_default();
             let mut opacity = (*computed.visibility.opacity).clone();
             opacity.take_changes(&base, &changed, |name| bodies.contains(name), |path| computed.occurrence_placement(path).is_ok());
+            // A percentage the copy forgot with its body (Delete, Update Links, Relink Source) goes here too.
+            opacity.take_forgotten(&base, &changed);
             computed.visibility.opacity = opacity.into();
         }
         self.visibility.opacity = std::mem::take(&mut computed.visibility.opacity);
