@@ -450,6 +450,64 @@ fn the_menu_and_the_v_key_hide_and_show_picked_joints() {
     assert!(h.app.session.joint_visible(hinge) && h.app.session.joint_visible(glue));
 }
 
+/// #32824: even a design with no joints has a row for each named joint origin.
+#[test]
+fn joint_origin_browser_eyes_selection_delete_and_undo() {
+    use crate::dialogs_assembly::origin_drawn;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"body_name":"Plate"})).unwrap();
+    h.app.run("joint.origin", json!({"face":[10,10,10]})).unwrap();
+    h.app.run("joint.origin", json!({"face":[10,10,0],"name":"Base"})).unwrap();
+    h.frames(3);
+    let name = "Joint Origin1";
+    assert!(origin_drawn(&h.app.session, name));
+    click(&mut h, "eye:Joint Origin1");
+    assert!(!origin_drawn(&h.app.session, name));
+    assert!(origin_drawn(&h.app.session, "Base"));
+    click(&mut h, "eye:Joints");
+    assert!(!origin_drawn(&h.app.session, "Base"));
+    click(&mut h, "eye:Joints");
+    assert!(origin_drawn(&h.app.session, "Base"));
+    assert!(!origin_drawn(&h.app.session, name), "the folder keeps each eye's state");
+
+    h.app.run("select.set", json!({"items":[{"type":"body","name":"Plate"}]})).unwrap();
+    click(&mut h, "row:Joint Origin1");
+    assert_eq!(h.app.session.selection, [solidcraft_engine::Sel::JointOrigin { name: name.into() }]);
+    h.step(&json!({"key":"V"})).unwrap();
+    assert!(origin_drawn(&h.app.session, name));
+    h.step(&json!({"key":"Delete"})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at("row:Joint Origin1").is_none());
+    assert!(h.app.session.model.state().body("Plate").is_some(), "the body selected before the row was clicked is not deleted");
+    assert!(origin_drawn(&h.app.session, "Base"));
+    assert_eq!(h.app.session.doc.assembly.origins.len(), 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at("row:Joint Origin1").is_some());
+    assert!(origin_drawn(&h.app.session, name));
+}
+
+#[test]
+fn joint_origin_browser_menu_leaves_a_joint_of_the_same_name_alone() {
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    h.app.run("joint.origin", json!({"name":"Hinge","occurrence":"A:1","face":[10,10,10]})).unwrap();
+    let target = Target::JointOrigin { name: "Hinge".into() };
+    for action in ["browser.visibility", "ui.delete"] {
+        let items = context_menu::items(&h.app, &target);
+        let item = items.iter().find(|i| i.id == action).unwrap();
+        context_menu::run_item(&mut h.app, item, pos2(0.0, 0.0));
+        if action == "browser.visibility" {
+            assert!(!h.app.session.joint_origin_visible("Hinge"));
+        }
+        assert!(h.app.session.joint_visible(hinge));
+        assert_eq!(id(&h, "Hinge"), hinge);
+    }
+    assert!(h.app.session.doc.assembly.origins.is_empty());
+}
+
 /// The badges after each placement's name, by its label ("A:1" → ["pin"]), as drawn this frame.
 fn row_badges() -> std::collections::BTreeMap<String, Vec<String>> {
     let mut out: std::collections::BTreeMap<String, Vec<String>> = Default::default();
