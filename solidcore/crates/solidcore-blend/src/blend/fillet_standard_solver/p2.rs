@@ -2953,8 +2953,8 @@ fn rail_normal_turn(
 }
 
 /// One span `[a, b]` of the refit in [`CircularCrossSectionFsg::create_surface`]:
-/// the station it may add (its midpoint) and the largest normal turn sampled
-/// over it.
+/// the station it may add (its midpoint, when that is a constructible section
+/// whose knots the skin keeps) and the largest normal turn sampled over it.
 fn span_turn(
     skin: &BSplineSurface,
     centre: &BSplineCurve,
@@ -2963,16 +2963,23 @@ fn span_turn(
     tolerance: f64,
 ) -> Result<(Option<f64>, f64)> {
     use crate::blend::fillet_intersector::SKIN_SHARES;
+    use crate::math::EFF_ZERO_PARAM;
+    use crate::nurbs::nurbs_crv::knots_fixup_would_move;
     let [rail1, rail2] = rails;
     let mid = f64::midpoint(a, b);
     let left = rail1.evaluate_point(mid)?;
     let right = rail2.evaluate_point(mid)?;
     // A second point section cannot supply a tangent, and a refit must not
     // reinsert a section that the point-span refinement stopped short of.
+    // Nor can it add a station the skin's knot fix-up would move: the
+    // skin spreads or merges knots closer than `EFF_ZERO_PARAM`, the rule
+    // by which `synchronize_section_curves` refuses a knot union.
     // Check the normals even where the span cannot be subdivided: a share
     // of point width is exempt by itself, a wider one is not.
     let mut split = None;
-    if left.distance(right) >= tolerance {
+    if left.distance(right) >= tolerance
+        && knots_fixup_would_move(&[a, mid, b], EFF_ZERO_PARAM).is_none()
+    {
         let center = centre.evaluate_point(mid)?;
         let angle = (left - center)
             .unitize()?
@@ -4811,6 +4818,73 @@ mod tests {
         assert_eq!(turn(0.4, 1.), (None, 0.));
         // Control: a span wide at its midpoint is still split there.
         assert_eq!(turn(0.75, 0.5).0, Some(0.5));
+    }
+
+    /// The rails of `a_point_midpoint_still_checks_the_wider_shares`, wide
+    /// at 1/2. A span 2e-8 long there has a constructible midpoint, but its
+    /// halves of 1e-8 are closer than `EFF_ZERO_PARAM`, which the skin's
+    /// knot fix-up would spread under the surface: no station, while its
+    /// miss is still reported. Control: halves of 2e-8 are a station.
+    #[test]
+    fn a_refit_proposes_no_station_the_skin_knots_cannot_hold() {
+        use crate::geom::tol::ANG_TOL_RAD;
+        use crate::nurbs::b_spline_surface::SurfParamType;
+        let centre = line(p(0., 0., 0.5), p(1., 0., 0.5));
+        let a = line(p(0., 0., 0.), p(1., -0.75, 0.));
+        let b = line(p(0., 0., 0.), p(1., 0.75, 0.));
+        let skin = BSplineSurface::create_ruled_surface(&a, &b, SurfParamType::V).unwrap();
+        let turn = |span: [f64; 2]| span_turn(&skin, &centre, [&a, &b], span, 0.5).unwrap();
+        let (split, worst) = turn([0.5, 0.5 + 2e-8]);
+        assert_eq!(split, None);
+        assert!(worst > ANG_TOL_RAD, "{worst}");
+        let [lo, hi] = [0.5, 0.5 + 4e-8];
+        assert_eq!(turn([lo, hi]).0, Some(f64::midpoint(lo, hi)));
+    }
+
+    /// Downstream: the rails of `a_refit_preserves_the_last_constructible_section`
+    /// (half width 1e7) with a span 2e-8 long at 3/8, whose midpoint subtends
+    /// 2.4e-6. Every round refines the other spans and leaves that one whole,
+    /// so the caller's rails hold no knots the skin's fix-up would move.
+    #[test]
+    fn a_refit_keeps_rail_knots_the_skin_can_hold() {
+        use crate::math::EFF_ZERO_PARAM;
+        use crate::nurbs::nurbs_crv::knots_fixup_would_move;
+        let (near, far) = (0.375, 0.375 + 2e-8);
+        let k = Kernel::default();
+        let mut a = line(p(0., 0., 0.), p(1e4, -320., 0.));
+        let mut b = line(p(0., 0., 0.), p(1e4, 320., 0.));
+        let mut c = line(p(0., 0., 1e8), p(1e4, 0., 1e8));
+        for t in [0.25, near, far, 0.5, 0.75] {
+            a.insert_one_knot(t, 1).unwrap();
+            b.insert_one_knot(t, 1).unwrap();
+            c.insert_one_knot(t, 1).unwrap();
+        }
+        let form = crate::nurbs::b_spline_curve::ControlPointForm::EuclideanRational;
+        let z = 1e8 - (1e16_f64 - 1e14).sqrt();
+        a.set_control_point(form, 6, p(1e4, -1e7, z), 1.).unwrap();
+        b.set_control_point(form, 6, p(1e4, 1e7, z), 1.).unwrap();
+        let before = a.knots(None).unwrap().0.len();
+        let fsg = CircularCrossSectionFsg {
+            approximate_arcs: false,
+            ..Default::default()
+        };
+        let e = fsg
+            .create_surface(
+                &k,
+                1e-5,
+                FilletSolverType::ConstRadius,
+                &mut c,
+                &mut a,
+                &mut b,
+            )
+            .unwrap_err();
+        assert_eq!(e.kind(), crate::error::ErrorKind::NotWithinTolerance);
+        let knots = a.knots(None).unwrap().0;
+        assert_eq!(knots, b.knots(None).unwrap().0);
+        assert_eq!(knots_fixup_would_move(&knots, EFF_ZERO_PARAM), None);
+        let at = knots.iter().position(|&t| t == near).unwrap();
+        assert_eq!(knots[at + 1], far);
+        assert!(knots.len() > before, "{knots:?}");
     }
 
     /// A G^n section certificate that spent its work budget is not flattened to `SM_ERR`.
