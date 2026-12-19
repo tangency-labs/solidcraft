@@ -211,6 +211,7 @@ fn a_crease_stops_the_chain_and_the_offset() {
             side,
             TOL,
             ANGLE,
+            &anywhere,
         );
         assert!(
             r.as_ref()
