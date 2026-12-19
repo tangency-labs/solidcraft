@@ -512,7 +512,7 @@ mod classify_once {
         let drill = doc
             .add_feature(
                 feature(serde_json::json!({
-                    "type": "hole", "position": [35, 0, 10], "direction": [0, 0, -1], "diameter": "6", "depth": "15",
+                    "type": "hole", "position": [35, 0, 10], "direction": [0, 0, -1], "diameter": "6", "depth": "10",
                 })),
                 Some("Drill"),
             )
