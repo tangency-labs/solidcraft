@@ -322,5 +322,31 @@ mod tests {
             ),
             Err(MatchSideError::DegenerateTarget)
         );
+
+        // A slender 20 x 3000 face with a target coincident with x = 20 picks U1 cleanly:
+        // boundary length along the target must not inflate the transverse ambiguity scale.
+        assert_eq!(
+            surf.match_side(
+                [(0.0, 20.0), (0.0, 3000.0)],
+                &[Vec3::new(20.0, 0.0, 0.0), Vec3::new(20.0, 3000.0, 0.0)]
+            ),
+            Ok(MatchSide::U1)
+        );
+
+        // Scaled parameterisation with small derivative magnitude (|dv| = 1e-10) on a
+        // physically 20 x 20 face still normalises its tangent and picks U1.
+        let scaled_plane = Surface::Plane {
+            origin: [0.0, 0.0, 0.0],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1e-10, 0.0],
+        };
+        let scaled_surf = ExactSurface::new(&scaled_plane).unwrap();
+        assert_eq!(
+            scaled_surf.match_side(
+                [(0.0, 20.0), (0.0, 2e11)],
+                &[Vec3::new(20.0, 0.0, 0.0), Vec3::new(20.0, 20.0, 0.0)]
+            ),
+            Ok(MatchSide::U1)
+        );
     }
 }

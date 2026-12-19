@@ -913,7 +913,7 @@ impl SurfaceEval {
     /// sides whose mean tangent alignment with the nearest target segments is below `0.5`
     /// (`> 60°` off the target, which would twist the rebuilt surface against the kept opposite
     /// side), ranks aligned sides by `mean_distance / mean_alignment`, and refuses when the best
-    /// and runner-up aligned sides sit within `1%` of the face span/distance of each other.
+    /// and runner-up aligned sides sit within `1%` of the runner-up's score of each other.
     pub fn match_side(
         &self,
         ranges: [(f64, f64); 2],
@@ -948,7 +948,6 @@ impl SurfaceEval {
         ];
 
         let mut candidates: Vec<(f64, MatchSide)> = Vec::new();
-        let mut max_span = 0.0_f64;
 
         for (side, is_u, fixed, (a0, a1)) in sides {
             let mut total_dist = 0.0_f64;
@@ -991,13 +990,17 @@ impl SurfaceEval {
                 total_dist += det::sqrt(best_d2);
 
                 let tang = if is_u { dv } else { du };
-                let t2 = tang.dot(tang);
-                if t2.is_finite() && t2 > DEGENERATE_LEN * DEGENERATE_LEN {
-                    let inv_t = 1.0 / det::sqrt(t2);
-                    let cos_a = (tang.dot(best_unit) * inv_t).abs();
-                    if cos_a.is_finite() {
-                        total_align += cos_a;
-                        align_samples += 1;
+                let t_max = tang.x.abs().max(tang.y.abs()).max(tang.z.abs());
+                if t_max.is_finite() && t_max > 0.0 {
+                    let scaled = tang * (1.0 / t_max);
+                    let t2 = scaled.dot(scaled);
+                    if t2.is_finite() && t2 > 0.0 {
+                        let inv_t = 1.0 / det::sqrt(t2);
+                        let cos_a = (scaled.dot(best_unit) * inv_t).abs();
+                        if cos_a.is_finite() {
+                            total_align += cos_a;
+                            align_samples += 1;
+                        }
                     }
                 }
             }
@@ -1005,7 +1008,6 @@ impl SurfaceEval {
             if !(side_len.is_finite() && side_len > DEGENERATE_LEN) || align_samples == 0 {
                 continue;
             }
-            max_span = max_span.max(side_len);
             let mean_align = total_align / f64::from(align_samples);
             if mean_align < MIN_ALIGNMENT {
                 continue;
@@ -1025,7 +1027,7 @@ impl SurfaceEval {
             return Err(MatchSideError::NoAlignedSide);
         };
         if let Some(&(second_score, _)) = candidates.get(1) {
-            let scale = best_score.max(max_span);
+            let scale = second_score.max(DEGENERATE_LEN);
             if second_score - best_score <= AMBIGUITY_REL * scale {
                 return Err(MatchSideError::Ambiguous);
             }
