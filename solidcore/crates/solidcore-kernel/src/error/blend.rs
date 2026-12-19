@@ -838,17 +838,6 @@ pub enum BlendFailure {
     /// does: status `SM_ERR_NULL_POINTER` (upstream `NER`) and the kind of that status
     /// ([`ErrorKind::Missing`]), neither a defect nor a refusal.
     OverflowInputMissing(OverflowInput),
-    /// A periodic-surface overflow loop step could not prove its parameter travel was under half
-    /// a period after subdivision (`curve_index` in the candidate loop, `[t0, t1]` the
-    /// uncertified sub-interval). Status `SM_ERR`; [`ErrorKind::NotWithinTolerance`].
-    OverflowPeriodicStepUncertified {
-        /// Index of the curve in the candidate loop.
-        curve_index: usize,
-        /// Start of the uncertified parameter sub-interval.
-        t0: f64,
-        /// End of the uncertified parameter sub-interval.
-        t1: f64,
-    },
     /// A point of the cliff overflow does not drop onto the geometry named
     /// ([`OverflowDrop`]): the closest-point search found no foot (within ten tolerances, for
     /// an edge's curve). An empty search ([`ErrorKind::NotFound`]); status `SM_ERR`.
@@ -1561,7 +1550,6 @@ impl BlendFailure {
             Self::NotWithinTolerance(_) => SM_ERR_NOT_WITHIN_TOLERANCE,
             Self::OutsideDomain(_) => SM_ERR_OUTSIDE_OF_DOMAIN,
             Self::OverflowInputMissing(_) => SM_ERR_NULL_POINTER,
-            Self::OverflowPeriodicStepUncertified { .. } => SM_ERR,
             Self::OverflowPointDoesNotDrop(_) => SM_ERR,
             Self::ParameterListSizes { .. } => SM_ERR_INVALID_INPUT,
             Self::PassedOn { status, .. } => *status,
@@ -1742,7 +1730,6 @@ impl BlendFailure {
             Self::NotWithinTolerance(_) => ErrorKind::NotWithinTolerance,
             Self::OutsideDomain(_) => ErrorKind::OutsideDomain,
             Self::OverflowInputMissing(_) => ErrorKind::Missing,
-            Self::OverflowPeriodicStepUncertified { .. } => ErrorKind::NotWithinTolerance,
             Self::OverflowPointDoesNotDrop(_) => ErrorKind::NotFound,
             Self::ParameterListSizes { .. } => ErrorKind::InvalidInput,
             // built by no library site, and deleted with the other phrase causes (#21566)
@@ -1936,7 +1923,6 @@ impl BlendFailure {
             Self::NotWithinTolerance(_) => true,
             Self::OutsideDomain(_) => true,
             Self::OverflowInputMissing(_) => true,
-            Self::OverflowPeriodicStepUncertified { .. } => true,
             Self::OverflowPointDoesNotDrop(_) => true,
             Self::ParameterListSizes { .. } => true,
             Self::PassedOn { .. } => true,
@@ -2434,16 +2420,6 @@ impl core::fmt::Display for BlendFailure {
             Self::NotWithinTolerance(what) => f.write_str(what),
             Self::OutsideDomain(what) => f.write_str(what),
             Self::OverflowInputMissing(input) => write!(f, "{}: {}", self.class(), input.what()),
-            Self::OverflowPeriodicStepUncertified {
-                curve_index,
-                t0,
-                t1,
-            } => write!(
-                f,
-                "{}: periodic overflow loop curve {curve_index} could not certify a half-period \
-                 step on [{t0:.6}, {t1:.6}]",
-                self.class()
-            ),
             Self::OverflowPointDoesNotDrop(drop) => {
                 write!(f, "{}: {}", self.class(), drop.what())
             }

@@ -2037,15 +2037,15 @@ fn takes_off(
 /// control point's radial vector lies strictly inside the open half-plane `{r · u_ref > 0}`,
 /// proving `|Δθ| < π` (strictly less than half a period) before calling `atan2`. Sub-intervals
 /// failing that certificate are bisected iteratively up to `MAX_DEPTH`; if the bound cannot be
-/// established, returns a typed error naming the loop curve and step.
+/// established (for example, a curve passing through or within tolerance of a cone's apex),
+/// returns `Ok(None)` so callers fall back instead of refusing.
 fn certified_azimuth_delta(
     bs: &BSplineCurve,
     ivl: Extent1d,
     origin: Vec3,
     axis: Vec3,
     tol: f64,
-    curve_index: usize,
-) -> Result<f64> {
+) -> Result<Option<f64>> {
     const MAX_DEPTH: u8 = 12;
     let mut stack: Vec<(Extent1d, u8)> = vec![(ivl, 0)];
     let mut total = 0.0_f64;
@@ -2097,24 +2097,18 @@ fn certified_azimuth_delta(
             stack.push((Extent1d::from_min_max(mid, sub_ivl.max()), depth + 1));
             stack.push((Extent1d::from_min_max(sub_ivl.min(), mid), depth + 1));
         } else {
-            return Err(SolidError::blend(
-                OP,
-                BlendFailure::OverflowPeriodicStepUncertified {
-                    curve_index,
-                    t0: sub_ivl.min(),
-                    t1: sub_ivl.max(),
-                },
-            ));
+            return Ok(None);
         }
     }
-    Ok(total)
+    Ok(Some(total))
 }
 
 /// Certified minor (poloidal) winding change of `bs` over `ivl` on a torus `(centre, axis, major)`:
 /// each sub-interval is accepted only when (a) its azimuth lies in a half-plane `{r · u_ref > 0}`
 /// and (b) the 2D bounding box `[min(r_i · u_ref) - major, max(||r_i||) - major] × [min h_i, max h_i]`
 /// (a certified superset of `(ρ(p) - major, h(p))` for all `p` in the convex hull) lies strictly in
-/// the open half-plane `{m · m_ref > 0}`, proving `|Δφ| < π`.
+/// the open half-plane `{m · m_ref > 0}`, proving `|Δφ| < π`. Returns `Ok(None)` when a step
+/// cannot be certified after `MAX_DEPTH` bisections.
 fn certified_torus_minor_delta(
     bs: &BSplineCurve,
     ivl: Extent1d,
@@ -2122,8 +2116,7 @@ fn certified_torus_minor_delta(
     axis: Vec3,
     major: f64,
     tol: f64,
-    curve_index: usize,
-) -> Result<f64> {
+) -> Result<Option<f64>> {
     const MAX_DEPTH: u8 = 12;
     let mut stack: Vec<(Extent1d, u8)> = vec![(ivl, 0)];
     let mut total = 0.0_f64;
@@ -2204,22 +2197,18 @@ fn certified_torus_minor_delta(
             stack.push((Extent1d::from_min_max(mid, sub_ivl.max()), depth + 1));
             stack.push((Extent1d::from_min_max(sub_ivl.min(), mid), depth + 1));
         } else {
-            return Err(SolidError::blend(
-                OP,
-                BlendFailure::OverflowPeriodicStepUncertified {
-                    curve_index,
-                    t0: sub_ivl.min(),
-                    t1: sub_ivl.max(),
-                },
-            ));
+            return Ok(None);
         }
     }
-    Ok(total)
+    Ok(Some(total))
 }
 
-/// Whether a single closed loop `lp` wraps a full period around a periodic direction of `surface`
-/// (non-zero winding number on a cylinder, cone, or torus). A single non-contractible loop on a
-/// periodic surface does not bound a compact face on `surface` (#33398).
+/// Whether a single closed loop `lp` is certified to wrap a full period around a periodic
+/// direction of `surface` (non-zero winding number on a cylinder, cone, or torus). A single
+/// non-contractible loop on a periodic surface does not bound a compact face on `surface`
+/// (#33398). Where winding cannot be certified (a curve without a B-spline part, or a step
+/// reaching a cone's apex), returns `Ok(false)` so the candidate falls back to `curved_loop_ccw`
+/// without refusing valid input.
 fn loop_wraps_periodic(
     k: &Kernel,
     surface: &Surface,
@@ -2239,19 +2228,14 @@ fn loop_wraps_periodic(
     match rec.implicit {
         Implicit::Cone { origin, axis, .. } => {
             let mut total = 0.0_f64;
-            for (idx, lc) in lp.iter().enumerate() {
+            for lc in lp {
                 let ivl = lc.curve.natural_interval();
                 let Some(bs) = lc.curve.bspline_part(k)? else {
-                    return Err(SolidError::blend(
-                        OP,
-                        BlendFailure::OverflowPeriodicStepUncertified {
-                            curve_index: idx,
-                            t0: ivl.min(),
-                            t1: ivl.max(),
-                        },
-                    ));
+                    return Ok(false);
                 };
-                let delta = certified_azimuth_delta(&bs, ivl, origin, axis, tol, idx)?;
+                let Some(delta) = certified_azimuth_delta(&bs, ivl, origin, axis, tol)? else {
+                    return Ok(false);
+                };
                 total += if lc.orient == OrientType::Same {
                     delta
                 } else {
@@ -2268,26 +2252,26 @@ fn loop_wraps_periodic(
         } => {
             let mut total_az = 0.0_f64;
             let mut total_minor = 0.0_f64;
-            for (idx, lc) in lp.iter().enumerate() {
+            for lc in lp {
                 let ivl = lc.curve.natural_interval();
                 let Some(bs) = lc.curve.bspline_part(k)? else {
-                    return Err(SolidError::blend(
-                        OP,
-                        BlendFailure::OverflowPeriodicStepUncertified {
-                            curve_index: idx,
-                            t0: ivl.min(),
-                            t1: ivl.max(),
-                        },
-                    ));
+                    return Ok(false);
                 };
                 let sign = if lc.orient == OrientType::Same {
                     1.0
                 } else {
                     -1.0
                 };
-                total_az += sign * certified_azimuth_delta(&bs, ivl, centre, axis, tol, idx)?;
-                total_minor +=
-                    sign * certified_torus_minor_delta(&bs, ivl, centre, axis, major, tol, idx)?;
+                let Some(delta_az) = certified_azimuth_delta(&bs, ivl, centre, axis, tol)? else {
+                    return Ok(false);
+                };
+                let Some(delta_minor) =
+                    certified_torus_minor_delta(&bs, ivl, centre, axis, major, tol)?
+                else {
+                    return Ok(false);
+                };
+                total_az += sign * delta_az;
+                total_minor += sign * delta_minor;
             }
             Ok(total_az.abs() > crate::math::PI || total_minor.abs() > crate::math::PI)
         }
@@ -2600,6 +2584,86 @@ mod tests {
         assert_eq!(
             material_location(&kernel, &mut target, Point3::new(5.0, 5.0, 5.0))?,
             MaterialLocation::Unknown
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cone_overflow_loop_through_apex_falls_back_instead_of_refusing() -> Result<()> {
+        use crate::curve::curve::p2::CurveKind;
+        use crate::primitive::api_primitives::create_cone;
+        use crate::surface::surface::SurfaceKind;
+
+        let mut kernel = Kernel::default();
+        let cone = create_cone(&mut kernel, Point3::ZERO, 10.0, 0.0, 10.0)?;
+        let cone_face = cone
+            .faces()
+            .ids()
+            .find(|&f| {
+                cone.face(f)
+                    .ok()
+                    .and_then(|rec| rec.surface.as_ref())
+                    .is_some_and(|s| matches!(s.kind(), SurfaceKind::Cone(_)))
+            })
+            .expect("conical face");
+        let surface = cone
+            .face(cone_face)?
+            .surface
+            .as_ref()
+            .expect("cone surface")
+            .clone_for_evaluation()?;
+        let natural = surface.natural_uv_domain_with_nurb(&kernel)?;
+        let tol = cone.tolerance();
+
+        let line = |a: Point3, b: Point3| -> Result<LoopCurve> {
+            let bs = BSplineCurve::create_line_segment(3, a, b)?;
+            Ok(LoopCurve {
+                curve: Curve::new(CurveKind::BSpline(bs)),
+                orient: OrientType::Same,
+            })
+        };
+
+        // 1. A closed loop on the cone passing directly through the apex (0, 0, 10): radial
+        // distance vanishes at the apex, so azimuth winding cannot be certified; must fall back
+        // to `Ok(false)` (never refuse with an error) so `takes_off_on_surface` reaches
+        // `curved_loop_ccw` as on main.
+        let apex = Point3::new(0.0, 0.0, 10.0);
+        let p0 = Point3::new(10.0, 0.0, 0.0);
+        let p1 = Point3::new(0.0, 10.0, 0.0);
+        let apex_loop = vec![line(p0, apex)?, line(apex, p1)?, line(p1, p0)?];
+        assert!(
+            !loop_wraps_periodic(&kernel, &surface, &natural, &apex_loop, tol)?,
+            "uncertain cone loop through apex must fall back as non-wrapping"
+        );
+
+        // 2. A full-circumference loop staying clear of the apex is still certified as wrapping.
+        let q = [
+            Point3::new(10.0, 0.0, 0.0),
+            Point3::new(0.0, 10.0, 0.0),
+            Point3::new(-10.0, 0.0, 0.0),
+            Point3::new(0.0, -10.0, 0.0),
+        ];
+        let wrap_loop = vec![
+            line(q[0], q[1])?,
+            line(q[1], q[2])?,
+            line(q[2], q[3])?,
+            line(q[3], q[0])?,
+        ];
+        assert!(
+            loop_wraps_periodic(&kernel, &surface, &natural, &wrap_loop, tol)?,
+            "full-period loop clear of the apex must remain certified as wrapping"
+        );
+
+        // 3. A contractible loop clear of the apex is certified as not wrapping.
+        let patch_loop = vec![
+            line(Point3::new(10.0, 0.0, 0.0), Point3::new(5.0, 0.0, 5.0))?,
+            line(Point3::new(5.0, 0.0, 5.0), Point3::new(0.0, 5.0, 5.0))?,
+            line(Point3::new(0.0, 5.0, 5.0), Point3::new(0.0, 10.0, 0.0))?,
+            line(Point3::new(0.0, 10.0, 0.0), Point3::new(10.0, 0.0, 0.0))?,
+        ];
+        assert!(
+            !loop_wraps_periodic(&kernel, &surface, &natural, &patch_loop, tol)?,
+            "contractible patch loop clear of the apex must not wrap"
         );
         Ok(())
     }
