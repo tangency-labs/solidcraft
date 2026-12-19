@@ -1,1 +1,0 @@
-blend: a knife edge's chamfer distances are measured along each face from the edge, as on any other edge, not at the contacts of a ball of that radius

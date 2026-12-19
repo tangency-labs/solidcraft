@@ -915,13 +915,17 @@ pub(crate) fn window_guides(app: &SolveApp) -> solidcraft_engine::view::Guides {
     solidcraft_engine::view::Guides {
         grid: (app.session.active_sketch.is_some() || app.ui.show_grid) && !crate::viewport::active_view(app).hide_grid,
         axes: app.origin_visible(),
+        viewport_height_px: 0,
+        ladder: crate::prefs::grid_ladder(&app.preferences, &app.session.doc.units),
     }
 }
 
 /// A picture of the view as the window shows it, RGBA, drawn on the GPU with the viewport's
 /// pipelines (the renderer the app installs).
 pub(crate) fn view_rgba(app: &SolveApp, w: u32, h: u32) -> Result<Vec<u8>, String> {
-    solidcraft_engine::capture::rgba(&view_scene(app, window_guides(app))?, &app.cam, w, h).map(|p| p.rgba)
+    let mut guides = window_guides(app);
+    guides.viewport_height_px = h;
+    solidcraft_engine::capture::rgba(&view_scene(app, guides)?, &app.cam, w, h).map(|p| p.rgba)
 }
 
 /// [`view_rgba`] as PNG.
@@ -961,7 +965,12 @@ pub(crate) fn view_png_for(
     w: u32,
     h: u32,
 ) -> Result<Vec<u8>, String> {
-    let guides = solidcraft_engine::view::Guides { grid: session.active_sketch.is_some() || show_grid, axes: origin_shown_for(session, preferences) };
+    let guides = solidcraft_engine::view::Guides {
+        grid: session.active_sketch.is_some() || show_grid,
+        axes: origin_shown_for(session, preferences),
+        viewport_height_px: h,
+        ladder: crate::prefs::grid_ladder(preferences, &session.doc.units),
+    };
     let scene = view_scene_for(session, cam, preferences, dark, guides)?;
     let rgba = solidcraft_engine::capture::rgba(&scene, cam, w, h).map(|p| p.rgba)?;
     solidcraft_viewport::png(w as usize, h as usize, rgba).ok_or_else(|| "PNG encoding failed".to_string())
@@ -2284,16 +2293,25 @@ impl ModelRender {
 fn model_render(app: &SolveApp, q: params::Render) -> ModelRender {
     // As the window shows it (`view_scene`). The grid and the axes as the window shows
     // them, unless the request says: `grid` and `axes` leave them out or put them in.
+    // The same clamp `render_model` uses for the picture, so minor lines fade on that height.
     let shown = window_guides(app);
-    let guides = solidcraft_engine::view::Guides { grid: q.grid.unwrap_or(shown.grid), axes: q.axes.unwrap_or(shown.axes) };
+    let guides = solidcraft_engine::view::Guides {
+        grid: q.grid.unwrap_or(shown.grid),
+        axes: q.axes.unwrap_or(shown.axes),
+        viewport_height_px: q.height.clamp(16.0, 8192.0) as u32,
+        ladder: shown.ladder,
+    };
     ModelRender { look: ViewLook::of(app, guides), cam: app.cam, q }
 }
 
 /// A background design tab's [`ModelRender`].
 fn model_render_for(session: &solidcraft_engine::Session, cam: &Camera, bg: &BackgroundContext<'_>, q: params::Render) -> ModelRender {
+    // The same clamp `render_model` uses for the picture, so minor lines fade on that height.
     let guides = solidcraft_engine::view::Guides {
         grid: q.grid.unwrap_or(session.active_sketch.is_some() || bg.show_grid),
         axes: q.axes.unwrap_or_else(|| origin_shown_for(session, bg.preferences)),
+        viewport_height_px: q.height.clamp(16.0, 8192.0) as u32,
+        ladder: crate::prefs::grid_ladder(bg.preferences, &session.doc.units),
     };
     ModelRender { look: ViewLook::of_tab(session, bg.preferences, bg.viewport_dark, guides), cam: *cam, q }
 }
