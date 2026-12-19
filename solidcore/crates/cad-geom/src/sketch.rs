@@ -343,7 +343,7 @@ pub fn seg_polyline(s: &Seg2, tol: f64) -> Vec<Vec2> {
     }
     .max(1e-9);
     if let Seg2::Rational { .. } = *s {
-        let mut out = vec![s.start()];
+        let mut out = vec![rational_end(s, false)];
         rational_polyline(s, tol, 24, &mut out);
         return out;
     }
@@ -367,7 +367,20 @@ fn rational_polyline(s: &Seg2, tol: f64, depth: u8, out: &mut Vec<Vec2>) {
         return;
     }
     let n = (chords.ceil() as usize).clamp(2, 4096);
-    out.extend((1..=n).map(|i| seg_point_at(s, i as f64 / n as f64)));
+    out.extend((1..n).map(|i| seg_point_at(s, i as f64 / n as f64)));
+    out.push(rational_end(s, true));
+}
+
+/// A rational piece's first or last control point: its end exactly (an evaluation divides by
+/// the end weight, and rounds).
+fn rational_end(s: &Seg2, last: bool) -> Vec2 {
+    match *s {
+        Seg2::Rational { n, ref p, .. } => {
+            let i = if last { usize::from(n) } else { 0 };
+            p.get(i).copied().unwrap_or_else(|| seg_point_at(s, if last { 1.0 } else { 0.0 }))
+        }
+        _ => seg_point_at(s, if last { 1.0 } else { 0.0 }),
+    }
 }
 
 /// A box `(low, high)` round every point [`seg_point_at`] gives on the segment for `t` in 0…1,
@@ -998,6 +1011,7 @@ pub fn runs_along(start: Vec2, end: Vec2, a: Vec2, b: Vec2, tol: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vec_geom::Vec2Geom;
 
     /// The review's crowded rational cubic (`profile::tests::crowded`, the curve (30u, 30u³) with
     /// u = r t / (1 − t + r t), r = 0.002) needs more than 4096 even chords at 0.01: its polyline
