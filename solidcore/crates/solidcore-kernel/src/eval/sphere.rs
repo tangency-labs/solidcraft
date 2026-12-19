@@ -695,6 +695,8 @@ mod tests {
         assert!((x[2] - 1.0).abs() <= 1e-12 && x[0].abs() <= 1e-7, "{x:?}");
         let on_axis = [56_999.999_9, 9_000.0, 21_999.999_9];
         assert!(circle_axes(centre, on_axis, [0.0, 1.0, 0.0]).is_none());
+        // on a slanted axis its projection is rounding, 4.2e-8 long (Codex's review)
+        assert!(circle_axes([0.0; 3], [1e8, 1e8, 0.0], [1.0, 1.0, 0.0]).is_none());
     }
 
     /// A quarter of the unit circle about `o` in the plane z = o.z, rational quadratic.
