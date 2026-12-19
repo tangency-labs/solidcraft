@@ -2054,9 +2054,10 @@ impl Local {
             // remainder gives exactly ([`leg_rounding`]), out to `t` and no more: the bound is
             // that times `p e / h` and the rest as for an exact leg, or the terms' where they
             // are smaller. Taking the leg's rounding at its terms' size instead held a side of
-            // a short rational arc far from the origin (a 1e-4 round at 17000, ruled 3000:
-            // `p e / h` about 4e7) to `gamma_6` of the part's size times that, 5e-3 of the
-            // distance's 3e-3 allowance, where the leg is 7e-13 off (#30027)
+            // a short rational arc far from the origin (a 1e-4 round at 17000, ruled 2970:
+            // `p e / h` about 4e7) to `gamma_6` of the part's size times that, a bound of
+            // 4.9e-3 against the distance's 3e-3 allowance; its own rounding bounds it by
+            // 2.4e-4 (#30027)
             let coordinate = |((pj, p1j), lj): ((&f64, &f64), &f64)| {
                 let terms = gamma(6) * (pj.abs() + c * pf * (rho.abs() * pj.abs() + p1j.abs()));
                 leg_rounding(rho, *pj, *p1j, *lj).map_or(terms, |r| {
