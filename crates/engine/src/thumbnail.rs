@@ -206,8 +206,9 @@ fn scene(s: &Session, size: [usize; 2], exported: Option<&[String]>) -> Option<(
         let mesh: Arc<Mesh> = body.mesh_uncached();
         let channel = |x: f32| (x.clamp(0., 1.) * 255.).round() as u8;
         let color = s.doc.body_color(body).map_or(crate::view::colors::BODY, |[r, g, b]| Rgb(channel(r), channel(g), channel(b)));
-        let face_colors =
-            s.doc.face_colors(body).into_iter().map(|(face, look)| (face as u32, Rgb(look.color[0], look.color[1], look.color[2]), None)).collect();
+        let face_looks = s.doc.face_colors(body);
+        let face_patterns = face_looks.iter().filter_map(|(face, look)| Some((*face as u32, look.pattern_shade(&body.source_transform)?))).collect();
+        let face_colors = face_looks.into_iter().map(|(face, look)| (face as u32, Rgb(look.color[0], look.color[1], look.color[2]), None)).collect();
         let opacity = s.doc.model_body_opacity(body) as f32;
         for (i, edge) in mesh.edges.iter().enumerate() {
             if mesh.shaded_edge_visible(i) {
@@ -230,6 +231,8 @@ fn scene(s: &Session, size: [usize; 2], exported: Option<&[String]>) -> Option<(
             shown,
             closed: body.is_closed(),
             hatch: Default::default(),
+            pattern: s.doc.model_body_pattern(body),
+            face_patterns,
             values: None,
             motion_slot: 0,
         });

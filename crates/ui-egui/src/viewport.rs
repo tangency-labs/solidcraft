@@ -1483,6 +1483,8 @@ fn base_scene_key_with_names(
     frame_ghosting(app).hash(&mut h);
     crate::occurrence_drag::ghosted(app).hash(&mut h);
     app.preferences.section_hatch.hash(&mut h);
+    // Procedural patterns are part of the material finish: without it bodies are plain.
+    crate::safe_graphics::material_finish(app).hash(&mut h);
     solidcraft_theme::is_dark().hash(&mut h);
     solidcraft_theme::vision().hash(&mut h);
     // Two themes may share a light/dark base while drawing different geometry colours.
@@ -2600,6 +2602,8 @@ fn hash_look(look: Option<&solidcraft_engine::doc::appearance::Look>, h: &mut im
                 }
                 None => 0u8.hash(h),
             }
+            // A procedural pattern, by what it saves.
+            l.pattern.as_ref().and_then(|p| serde_json::to_string(p).ok()).hash(h);
         }
         None => 0u8.hash(h),
     }
@@ -2708,7 +2712,7 @@ fn surface_types_looks(body: &solidcraft_kernel::Body) -> std::collections::Hash
         .filter_map(|(f, kind)| {
             let at = solidcraft_kernel::FaceKind::ALL.iter().position(|k| *k == kind)?;
             let color = colors.of(at)?;
-            Some((f, solidcraft_engine::doc::appearance::Look { name: kind.id().to_string(), color, opacity: 1.0, pbr: None }))
+            Some((f, solidcraft_engine::doc::appearance::Look { name: kind.id().to_string(), color, opacity: 1.0, pbr: None, pattern: None }))
         })
         .collect()
 }
@@ -3260,6 +3264,49 @@ fn push_block(
 }
 
 /// Write a body's colour into the stable arena and into the scene palette being built from it.
+/// Procedural patterns on a body's palette entries: its body and instance entries and the faces
+/// without looks of their own take its own look's pattern; a face whose own look has a pattern
+/// takes that. The arena keeps the records by body, for the model scene and the highlight scene
+/// alike; a body without a pattern has none.
+fn body_patterns(
+    doc: &solidcraft_engine::doc::Document,
+    b: &solidcraft_engine::doc::ModelBody,
+    arena: &mut crate::scene_palette::PaletteArena,
+    slots: &crate::scene_palette::BodySlots,
+    face_looks: &std::collections::HashMap<usize, solidcraft_engine::doc::appearance::Look>,
+) {
+    let record = |shade: &solidcraft_viewport::pattern::PatternShade| {
+        let mut texels = vec![[solidcraft_viewport::pattern::PROCEDURE, 0.0, 0.0, 0.0]];
+        texels.extend(shade.texels());
+        texels
+    };
+    let mut records: Vec<(Vec<crate::gpu::PaletteIndex>, Vec<[f32; 4]>)> = Vec::new();
+    if let Some(shade) = doc.model_body_pattern(b) {
+        let mut drawn = vec![slots.body, slots.instance];
+        drawn.extend((0..b.body.face_count()).filter(|f| !face_looks.contains_key(f)).map(|f| slots.face(f)));
+        records.push((drawn, record(&shade)));
+    }
+    // Faces in one look share its record, in face order so the same design gives the same palette.
+    let mut patterned: Vec<(usize, &solidcraft_engine::doc::appearance::Look)> =
+        face_looks.iter().filter(|(_, l)| l.pattern.is_some()).map(|(f, l)| (*f, l)).collect();
+    patterned.sort_by_key(|(f, _)| *f);
+    let mut made: Vec<(&solidcraft_engine::doc::appearance::Look, usize)> = Vec::new();
+    for (f, look) in patterned {
+        let at = match made.iter().find(|(l, _)| *l == look) {
+            Some((_, at)) => Some(*at),
+            None => look.pattern_shade(&b.source_transform).map(|shade| {
+                records.push((Vec::new(), record(&shade)));
+                made.push((look, records.len() - 1));
+                records.len() - 1
+            }),
+        };
+        if let Some((drawn, _)) = at.and_then(|at| records.get_mut(at)) {
+            drawn.push(slots.face(f));
+        }
+    }
+    arena.set_procedures(&b.name, records);
+}
+
 fn set_palette_color(
     arena: &mut crate::scene_palette::PaletteArena,
     palette: &mut std::sync::Arc<crate::gpu::Palette>,
@@ -4344,6 +4391,8 @@ fn body_scene(
                 // A copy drawn finer than the others (zoomed in on) is drawn from its own plan, in
                 // its face slots: shared, they would name no motion, and a joint drag would leave it.
                 .filter(|_| repeated_copy(app, b) && refined(app, b).is_none())
+                // A body with a procedural pattern has a pattern frame of its own, so slots of its own.
+                .filter(|_| !patterned(scene_doc, b))
                 .map(|definition| (definition, at_display_key(look_key(scene_doc, b, &appearance.faces, colored), display)));
             let slots = match copy {
                 Some((definition, look)) => {
@@ -4501,6 +4550,13 @@ fn body_scene(
                 made
             }
         };
+        // A pattern is part of the material finish: with the finish off in Preferences, or in
+        // safe graphics mode, a body is drawn in its look's one colour.
+        if !faded && !colored.components && !colored.kernel && crate::safe_graphics::material_finish(app) {
+            body_patterns(scene_doc, b, &mut arena, &slots, face_looks);
+        } else {
+            arena.set_procedures(&b.name, Vec::new());
+        }
         let closed = b.is_closed();
         let class = plan_class(app, &face_classes);
         // A Thickness analysis colours the faces by a value at each position of the mesh it
@@ -4658,6 +4714,11 @@ fn body_scene(
         let palette = std::sync::Arc::make_mut(&mut sc.palette);
         *palette = std::mem::take(palette).with_materials(materials);
     }
+    // The procedural appearances of the bodies shown, after the finishes they take the place of.
+    if arena.has_procedures() {
+        arena.keep_procedures(&shown_names.iter().copied().collect());
+        arena.apply_procedures(std::sync::Arc::make_mut(&mut sc.palette));
+    }
     (sc, made, published)
 }
 
@@ -4670,6 +4731,7 @@ fn finish(color: Color32, pbr: Option<solidcraft_engine::doc::pbr_appearance::Pb
         roughness: p.roughness() as f32,
         ior: p.dielectric_ior() as f32,
         pbr: true,
+        procedure: 0,
         two_sided: false,
         turn: None,
         sphere: false,
@@ -10303,6 +10365,11 @@ impl<'a> BodiesByName<'a> {
     }
 }
 
+/// Does `b`, or a face of it, wear a look with a procedural pattern?
+fn patterned(doc: &solidcraft_engine::doc::Document, b: &solidcraft_engine::doc::ModelBody) -> bool {
+    doc.model_body_look(b).is_some_and(|look| look.pattern.is_some()) || doc.face_colors(b).into_iter().any(|(_, look)| look.pattern.is_some())
+}
+
 /// How a whole body is lit: hovered or selected, and in which colour (where the model's own
 /// colour is not kept: placements, and faded or see-through bodies).
 #[derive(Clone, Copy)]
@@ -10464,9 +10531,11 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // The key first: it reads the arena (`scene_key`), which is held below.
     let key = highlight_geometry_key(app);
     let body_slots = app.viewport.palette.lock().unwrap_or_else(|e| e.into_inner());
-    let mut sc = GpuScene::with_palette(
-        crate::gpu::Palette::with_stable(body_slots.entries()).with_materials(body_slots.materials()).with_motions(body_slots.motions()),
-    );
+    let mut palette =
+        crate::gpu::Palette::with_stable(body_slots.entries()).with_materials(body_slots.materials()).with_motions(body_slots.motions());
+    // A body lit from the model's own triangles keeps its procedural appearance under the light.
+    body_slots.apply_procedures(&mut palette);
+    let mut sc = GpuScene::with_palette(palette);
     let st = interaction_state(app);
     let s = &app.session;
     let active_bodies = active_body_names(app);

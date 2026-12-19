@@ -22,6 +22,11 @@ pub struct Look {
     pub opacity: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pbr: Option<crate::pbr_appearance::PbrParameters>,
+    /// A procedural pattern the shaded view draws in place of the one colour (`None`: a plain
+    /// look), boxed so a plain look stays small. `color` stays the look's average colour, for
+    /// everything that carries one colour per body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<Box<crate::procedural_appearance::Pattern>>,
 }
 
 #[derive(Deserialize)]
@@ -32,6 +37,8 @@ struct LookWire {
     opacity: f64,
     #[serde(default)]
     pbr: Option<crate::pbr_appearance::PbrParameters>,
+    #[serde(default)]
+    pattern: Option<crate::procedural_appearance::Pattern>,
 }
 
 impl TryFrom<LookWire> for Look {
@@ -40,7 +47,7 @@ impl TryFrom<LookWire> for Look {
         if value.pbr.is_some() && value.opacity != 1.0 {
             return Err("opaque PBR requires opacity 1; refraction/transmission is not supported".into());
         }
-        Ok(Self { name: value.name, color: value.color, opacity: value.opacity, pbr: value.pbr })
+        Ok(Self { name: value.name, color: value.color, opacity: value.opacity, pbr: value.pbr, pattern: value.pattern.map(Box::new) })
     }
 }
 
@@ -69,14 +76,14 @@ pub fn unnamed_colour(color: [u8; 3], opacity: f64) -> String {
 
 impl Look {
     pub fn custom(color: [u8; 3], opacity: f64) -> Look {
-        Look { name: CUSTOM.into(), color, opacity: opacity.clamp(0.0, 1.0), pbr: None }
+        Look { name: CUSTOM.into(), color, opacity: opacity.clamp(0.0, 1.0), pbr: None, pattern: None }
     }
 
     /// A colour read from a file: called what the file calls it, else [`unnamed_colour`].
     pub fn imported(color: [u8; 3], opacity: f64, name: Option<&str>) -> Look {
         let opacity = opacity.clamp(0.0, 1.0);
         let name = name.map_or_else(|| unnamed_colour(color, opacity), str::to_string);
-        Look { name, color, opacity, pbr: None }
+        Look { name, color, opacity, pbr: None, pattern: None }
     }
 
     /// The name to write with this look's colour in a file (a STEP `COLOUR_RGB` name): its own,
@@ -89,6 +96,60 @@ impl Look {
             return Err(crate::DocError::Invalid("opaque PBR requires opacity 1".into()));
         }
         self.pbr.map(|p| p.surface(self.color).map_err(|e| crate::DocError::Invalid(e.to_string()))).transpose()
+    }
+    /// The look's procedural pattern as the shaded view draws it on a body whose own frame
+    /// `frame` places in the model (`None`: a plain look, or a frame that cannot be undone).
+    /// Pure arithmetic on the saved numbers: the body's shape is not read.
+    pub fn pattern_shade(&self, frame: &crate::Mat) -> Option<solidcraft_viewport::pattern::PatternShade> {
+        use solidcraft_viewport::pattern as shown;
+        let saved = self.pattern.as_deref()?;
+        let back = crate::assembly::mat_inverse(frame)?;
+        let rgb = |c: [u8; 3]| c.map(|v| f32::from(v) / 255.0);
+        let mut warps = [shown::Warp::default(); 2];
+        for (to, from) in warps.iter_mut().zip(&saved.warps) {
+            *to = shown::Warp { amount_mm: from.amount_mm as f32, size_mm: from.size_mm as f32, stretch: from.stretch as f32 };
+        }
+        // Fewer than four stops: the last one holds to the end.
+        let last = saved.stops.last()?;
+        let mut stops = [shown::Stop { srgb: rgb(last.color), at: 1.0 }; 4];
+        for (to, from) in stops.iter_mut().zip(&saved.stops) {
+            *to = shown::Stop { srgb: rgb(from.color), at: from.at as f32 };
+        }
+        let mut layers = [shown::Layer::default(); 3];
+        for (to, from) in layers.iter_mut().zip(&saved.layers) {
+            *to = shown::Layer {
+                srgb: rgb(from.color),
+                strength: from.strength as f32,
+                size_mm: from.size_mm as f32,
+                stretch: from.stretch as f32,
+                cover: from.cover as f32,
+            };
+        }
+        let pattern = shown::Pattern {
+            seed: saved.seed & 0x00ff_ffff,
+            field: match saved.field {
+                crate::procedural_appearance::Field::Noise => shown::Field::Noise,
+                crate::procedural_appearance::Field::Rings => shown::Field::Rings,
+                crate::procedural_appearance::Field::Bands => shown::Field::Bands,
+            },
+            period_mm: saved.period_mm as f32,
+            edge: saved.edge as f32,
+            stretch: saved.stretch as f32,
+            jitter: saved.jitter as f32,
+            relief_mm: saved.relief_mm as f32,
+            fibre_mm: saved.fibre_mm as f32,
+            warps,
+            stops,
+            layers,
+            roughness: saved.roughness.map(|v| v as f32),
+        };
+        // Model point to the body's own frame, then onto the pattern's axes, at its scale.
+        let scale = if saved.scale.is_finite() && saved.scale > 0.0 { saved.scale } else { 1.0 };
+        let to_pattern = saved.frame().map(|axis| {
+            let row = |k: usize| (axis[0] * back[k][0] + axis[1] * back[k][1] + axis[2] * back[k][2]) / scale;
+            [row(0) as f32, row(1) as f32, row(2) as f32, row(3) as f32]
+        });
+        to_pattern.iter().flatten().all(|v| v.is_finite()).then_some(shown::PatternShade { pattern, to_pattern })
     }
     /// Colour as 0–1 fractions.
     pub fn rgb(&self) -> [f32; 3] {
@@ -296,11 +357,11 @@ pub fn library(name: &str) -> Option<Look> {
     LIBRARY
         .iter()
         .find(|(n, _, _)| n.eq_ignore_ascii_case(name.trim()))
-        .map(|(n, c, o)| Look { name: n.to_string(), color: *c, opacity: *o, pbr: None })
+        .map(|(n, c, o)| Look { name: n.to_string(), color: *c, opacity: *o, pbr: None, pattern: None })
         .or_else(|| {
             let (name, color, metallic, roughness) = OPAQUE_FINISHES.iter().find(|(n, ..)| n.eq_ignore_ascii_case(name.trim()))?;
             let pbr = crate::pbr_appearance::PbrParameters::new(*metallic, *roughness, 1.5).ok()?;
-            Some(Look { name: (*name).to_string(), color: *color, opacity: 1.0, pbr: Some(pbr) })
+            Some(Look { name: (*name).to_string(), color: *color, opacity: 1.0, pbr: Some(pbr), pattern: None })
         })
         .or_else(|| crate::appearance_pack::find(name)?.opaque_look().ok())
 }
@@ -311,7 +372,7 @@ pub fn library(name: &str) -> Option<Look> {
 pub fn material_look(material: &str) -> Option<Look> {
     let (name, _, look) = crate::MATERIALS.iter().find(|(n, ..)| n.eq_ignore_ascii_case(material.trim()))?;
     let (color, opacity) = (*look)?;
-    Some(Look { name: name.to_string(), color, opacity, pbr: None })
+    Some(Look { name: name.to_string(), color, opacity, pbr: None, pattern: None })
 }
 
 /// Whether a model body has a colour of its own from the file it came from: its kernel paint
@@ -497,6 +558,12 @@ impl Document {
     /// Shared definition appearance for a computed occurrence body.
     pub fn model_body_look(&self, body: &crate::ModelBody) -> Option<Look> {
         self.model_body_look_in(body, self.model_body_component(body), &BodyCreators::search(self))
+    }
+
+    /// The procedural pattern a body's own look draws it with (face looks aside): `None` for a
+    /// plain look.
+    pub fn model_body_pattern(&self, body: &crate::ModelBody) -> Option<solidcraft_viewport::pattern::PatternShade> {
+        self.model_body_look(body)?.pattern_shade(&body.source_transform)
     }
 
     /// Effective body opacity given an already-resolved [`Self::model_body_look`].
@@ -1157,7 +1224,7 @@ mod tests {
         let (mut doc, mut state) = chain_fixture();
         doc.materials.insert("B".into(), "Brass".into());
         doc.file_materials.insert("B".into(), "Brass".into());
-        let brass = Look { name: "Brass".into(), color: [208, 172, 88], opacity: 1.0, pbr: None };
+        let brass = Look { name: "Brass".into(), color: [208, 172, 88], opacity: 1.0, pbr: None, pattern: None };
         // No colour of its own: the material's look.
         assert_eq!(doc.model_body_look(&state.bodies[0]), Some(brass.clone()));
         assert_eq!(doc.model_display_look(&state.bodies[0]), Some(brass.clone()));
@@ -1200,7 +1267,7 @@ mod tests {
     #[test]
     fn a_material_assigned_after_import_shows_over_the_file_colour() {
         let (mut doc, mut state) = chain_fixture();
-        let brass = Look { name: "Brass".into(), color: [208, 172, 88], opacity: 1.0, pbr: None };
+        let brass = Look { name: "Brass".into(), color: [208, 172, 88], opacity: 1.0, pbr: None, pattern: None };
         let carried = Look::imported([51, 102, 153], 1.0, None);
         state.bodies[0].imported = Some(std::sync::Arc::new(ImportedLook { color: Some([0.2, 0.4, 0.6]), ..Default::default() }));
         let shown = |doc: &Document, state: &crate::ModelState| doc.model_display_look(&state.bodies[0]);

@@ -155,12 +155,20 @@ fn material_at(i: u32) -> vec2<u32> {
     return vec2<u32>(i & 2047u, (i >> 11u) * 4u);
 }
 
-/// Palette entry `i`'s hatch word (`hatch`, under 256) with the entry's PBR finish packed above
-/// it: metallic in bits 8-15, roughness in 16-23, bit 24 set when the entry has one. An entry
-/// past the material texture has none (a load out of range is not defined).
+/// Palette entry `i`'s hatch word (`hatch`, under 256) with the entry's material packed above
+/// it. A PBR finish: metallic in bits 8-15, roughness in 16-23, bit 24 set. A procedural
+/// appearance (the material's flag is 2): its record's first palette entry in bits 8-23, bit 25
+/// set; such an entry is drawn by its procedure (`patterned`) and takes no finish. An entry past
+/// the material texture has neither (a load out of range is not defined).
 fn finish_h(i: u32, hatch: u32) -> u32 {
     let at = material_at(i);
-    if (at.y + 3u >= textureDimensions(pbr_materials).y || textureLoad(pbr_materials, at, 0).w < 0.5) { return hatch; }
+    if (at.y + 3u >= textureDimensions(pbr_materials).y) { return hatch; }
+    let flag = textureLoad(pbr_materials, at, 0).w;
+    if (flag < 0.5) { return hatch; }
+    if (flag > 1.5) {
+        let record = u32(textureLoad(pbr_materials, at + vec2<u32>(0u, 1u), 0).x) & 65535u;
+        return hatch | (record << 8u) | (1u << 25u);
+    }
     let p = clamp(textureLoad(pbr_materials, at + vec2<u32>(0u, 1u), 0).xy, vec2<f32>(0.0), vec2<f32>(1.0));
     let q = vec2<u32>(round(p * 255.0));
     return hatch | (q.x << 8u) | (q.y << 16u) | (1u << 24u);
@@ -531,9 +539,10 @@ fn cap_depth(wp: vec3<f32>, z: f32) -> f32 {
 /// The cut face in its body's colour ("from component" colouring), tinted toward the cap colour
 /// so it reads as a cut, hatched at the angle of the plane it lies on; by part, toward the body's
 /// own hatch colour, a turned part's stripes a quarter turn round. With the hatch off (`u.cap.a`
-/// 0), plain in the body's own colour.
-fn cap_color(i: TOut) -> vec4<f32> {
-    if (u.cap.a < 0.5) { return out_color(vec4<f32>(i.c.rgb, 1.0)); }
+/// 0), plain in the body's own colour. `own` is that colour: the entry's, or its procedural
+/// appearance's at this point (`patterned`, which the caller takes before any branch).
+fn cap_color(i: TOut, own: vec3<f32>) -> vec4<f32> {
+    if (u.cap.a < 0.5) { return out_color(vec4<f32>(own, 1.0)); }
     var tint = u.cap.rgb;
     var s = u.plane_hatch[min(kept_span(i.wp).k, 5u)].xy;
     if ((i.h & 255u) > 0u) {
@@ -541,7 +550,7 @@ fn cap_color(i: TOut) -> vec4<f32> {
         tint = u.hatch[min(k >> 1u, 2u)].rgb;
         if ((k & 1u) == 1u) { s = vec2<f32>(-s.y, s.x); }
     }
-    let base = mix(i.c.rgb, tint, 0.35);
+    let base = mix(own, tint, 0.35);
     let h = fract(dot(i.pos.xy, s));
     return out_color(vec4<f32>(select(base, base * 0.6, h < 0.22), 1.0));
 }
@@ -567,15 +576,17 @@ fn fs_section_count_flat(i: FOut) -> @location(0) vec4<f32> {
 /// wall.
 @fragment
 fn fs_section_fill(i: TOut) -> @location(0) vec4<f32> {
+    let s = patterned(i);
     if (!past_entry(kept_span(i.wp))) { discard; }
-    return cap_color(i);
+    return cap_color(i, s.c.rgb);
 }
 
 @fragment
 fn fs_section_fill_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let t = flat_fragment(i, front);
+    let s = patterned(t);
     if (!past_entry(kept_span(t.wp))) { discard; }
-    return cap_color(t);
+    return cap_color(t, s.c.rgb);
 }
 
 fn solid(i: TOut, front: bool) -> vec4<f32> {
@@ -584,8 +595,9 @@ fn solid(i: TOut, front: bool) -> vec4<f32> {
     let k = curvature(i);
     let ndv = dot(normalize(i.n), normalize(u.back.xyz));
     let fw = fwidth(ndv);
+    let s = patterned(i);
     if (clipped(i.wp)) { discard; }
-    return solid_shaded(i, front, k, ndv, fw);
+    return solid_shaded(i, front, k, ndv, fw, s);
 }
 
 /// `solid` while no section is shown, so with nothing to cut away: no `discard` in it. A GPU
@@ -596,12 +608,13 @@ fn solid_whole(i: TOut, front: bool) -> vec4<f32> {
     let k = curvature(i);
     let ndv = dot(normalize(i.n), normalize(u.back.xyz));
     let fw = fwidth(ndv);
-    return solid_shaded(i, front, k, ndv, fw);
+    let s = patterned(i);
+    return solid_shaded(i, front, k, ndv, fw, s);
 }
 
-/// `solid` past its cut: `k`, `ndv` and `fw` its derivatives, taken before.
-fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32) -> vec4<f32> {
-    if (!front && sectioned()) { return cap_color(i); }
+/// `solid` past its cut: `k`, `ndv` and `fw` its derivatives and `s` its surface, taken before.
+fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32, s: Patterned) -> vec4<f32> {
+    if (!front && sectioned()) { return cap_color(i, s.c.rgb); }
     // Under surface analysis a selected face shows the selection tint (the one-body highlight's
     // own pass draws it over the analysis); with every shown body selected, every face does.
     if (u.ana.x > 0.5 && length(i.n) > 0.5 && u.sel.w < 0.5) {
@@ -621,7 +634,10 @@ fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32) -> vec4<f32> {
     if (u.sel.w > 0.5) {
         c = lit_color(i, 1.0, vec4<f32>(u.sel.rgb, i.c.a), false);
     } else {
-        c = lit(i, occlusion(i));
+        // An opaque face, with its material finish where the viewport shows them. A face with
+        // a procedural appearance keeps the plain lighting, by the normal its relief leaves:
+        // the finish is for plain colours.
+        c = lit_shaded(i, occlusion(i), s.c, s.slot == 0u, s.n, s.rough);
     }
     // Silhouettes (styles with edges): where a curved surface turns away from the eye, a line
     // about 1.5 px wide, on the visible surface only (depth-correct).
@@ -964,22 +980,27 @@ fn fs_tri(i: TOut) -> @location(0) vec4<f32> {
     return shade(i);
 }
 
-fn hover_color(i: TOut) -> vec4<f32> {
+/// A hovered body or face in a lifted colour; `s` is its surface (`patterned`), taken by the
+/// caller before any branch.
+fn hover_color(i: TOut, s: Patterned) -> vec4<f32> {
     if (clipped(i.wp)) { discard; }
-    // An opaque body keeps its finish under the hover; a faded or see-through one stays plain.
-    return lit_color(i, 1.0, vec4<f32>(i.c.rgb + u.tint.rgb, i.c.a), i.c.a > 0.99);
+    // An opaque body keeps its finish under the hover; a faded or see-through one stays plain,
+    // and one with a procedural appearance keeps its pattern.
+    return lit_shaded(i, 1.0, vec4<f32>(s.c.rgb + u.tint.rgb, i.c.a), i.c.a > 0.99 && s.slot == 0u, s.n, select(-1.0, s.rough, i.c.a > 0.99));
 }
 
 /// A hovered body or face, lit over the model in a lifted colour.
 @fragment
 fn fs_hl_hover(i: TOut) -> @location(0) vec4<f32> {
-    return hover_color(i);
+    let s = patterned(i);
+    return hover_color(i, s);
 }
 
 @fragment
 fn fs_hl_hover_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let t = flat_fragment(i, front);
-    return hover_color(t);
+    let s = patterned(t);
+    return hover_color(t, s);
 }
 
 /// A whole selected body, lit over the model from its own plan triangles in the selection colour.
@@ -1031,9 +1052,50 @@ fn product_light_sample(k: u32, p: vec3<f32>) -> mat2x3<f32> {
     return mat2x3<f32>(direction,colour.xyz*weight);
 }
 
-/// An opaque face, with its material finish where the viewport shows them.
-fn lit(i: TOut, visibility: f32) -> vec4<f32> {
-    return lit_color(i, visibility, i.c, true);
+/// The `k`th `vec4` of the procedural record at palette entry `slot`
+/// (`Palette::add_procedure`): two palette texels of `f32` bits. The first holds the
+/// procedure's id, the rest its settings.
+fn procedure_texel(slot: u32, k: u32) -> vec4<f32> {
+    let a = palette_entry(slot + 2u * k);
+    let b = palette_entry(slot + 2u * k + 1u);
+    return vec4<f32>(bitcast<f32>(a.x), bitcast<f32>(a.y), bitcast<f32>(b.x), bitcast<f32>(b.y));
+}
+
+/// The procedural record a fragment's `h` names (`finish_h`), 0: none.
+fn procedure_slot(h: u32) -> u32 {
+    return select(0u, (h >> 8u) & 65535u, ((h >> 25u) & 1u) != 0u);
+}
+
+/// A fragment's surface: its colour and the normal to light it by, and the procedural record
+/// they come from (0: none, the entry's own colour and the face's own normal).
+struct Patterned {
+    c: vec4<f32>,
+    n: vec3<f32>,
+    slot: u32,
+    /// The pattern's roughness here (below 0: no pattern).
+    rough: f32,
+}
+
+/// The fragment's surface. The one place a procedural appearance enters the viewport: a new one
+/// adds its id here and its code in a file of its own.
+fn patterned(i: TOut) -> Patterned {
+    // The pixel's steps on the surface, mm (taken before the branch: derivatives need uniform
+    // control flow).
+    let dx = dpdx(i.wp);
+    let dy = dpdy(i.wp);
+    let slot = procedure_slot(i.h);
+    if (slot == 0u) { return Patterned(i.c, i.n, 0u, -1.0); }
+    let id = u32(procedure_texel(slot, 0u).x);
+    if (id == 2u) {
+        // A zero normal marks flat colour: the pattern's colour alone.
+        if (length(i.n) < 0.5) {
+            let c = pat_color(slot, pat_point(slot, i.wp), max(length(pat_step(slot, dx)), length(pat_step(slot, dy))));
+            return Patterned(vec4<f32>(c.rgb, i.c.a), i.n, slot, c.a);
+        }
+        let s = pattern_surface(slot, i.wp, dx, dy, normalize(i.n), normalize(u.back.xyz));
+        return Patterned(vec4<f32>(s.c.rgb, i.c.a), s.n, slot, s.c.a);
+    }
+    return Patterned(i.c, i.n, 0u, -1.0);
 }
 
 /// sRGB to linear light, exact, with the straight segment near black.
@@ -1271,9 +1333,14 @@ fn brushing(p: vec3<f32>, n: vec3<f32>, metallic: f32, roughness: f32, turn_at: 
 /// light and, by Lagarde's approximation, the specular (Filament). Khronos PBR Neutral, then
 /// encoded as `lit_color` does.
 fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32> {
-    let pbr = (i.h >> 24u) != 0u;
+    let pbr = ((i.h >> 24u) & 1u) != 0u;
     let metallic = select(0.0, f32((i.h >> 8u) & 255u) / 255.0, pbr);
     let satin = select(0.5, f32((i.h >> 16u) & 255u) / 255.0, pbr);
+    return finished_as(i, n, visibility, base, metallic, satin);
+}
+
+/// [`finished`] with the finish given: how metallic the surface is and its roughness.
+fn finished_as(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>, metallic: f32, satin: f32) -> vec4<f32> {
     let brush = brushing(i.wp, n, metallic, satin, i.turn_at, i.turn_along);
     let roughness = clamp(satin + BRUSH_ROUGHNESS * brush.grain, 0.045, 1.0);
     let a = roughness * roughness;
@@ -1316,12 +1383,18 @@ fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32
 /// hover amount, or in the selection colour, from the model's own plan triangles. `finish`: an
 /// opaque face, which takes its material finish (`finished`) where the viewport shows them.
 fn lit_color(i: TOut, visibility: f32, base: vec4<f32>, finish: bool) -> vec4<f32> {
+    return lit_shaded(i, visibility, base, finish, i.n, -1.0);
+}
+
+/// [`lit_color`] by the normal `n_in`: the face's own, or the one a procedural appearance's
+/// relief leaves.
+fn lit_shaded(i: TOut, visibility: f32, base: vec4<f32>, finish: bool, n_in: vec3<f32>, rough: f32) -> vec4<f32> {
     // A zero normal marks flat colour (selection fills, translucent planes).
     if (length(i.n) < 0.5) {
         return out_color(base);
     }
     let v = normalize(u.back.xyz);
-    var n = normalize(i.n);
+    var n = normalize(n_in);
     if (dot(n, v) < 0.0) { n = -n; }
     if u.product_lights_meta.x>0.0 {
         var radiance=vec3<f32>(0.0);
@@ -1340,10 +1413,14 @@ fn lit_color(i: TOut, visibility: f32, base: vec4<f32>, finish: bool) -> vec4<f3
         let encoded=select(mapped*12.92,1.055*pow(mapped,vec3<f32>(1.0/2.4))-vec3<f32>(0.055),mapped>vec3<f32>(0.0031308));
         return vec4<f32>(encoded,base.a);
     }
+    // A procedural appearance is its own finish: a dielectric of the roughness it has here.
+    if (rough >= 0.0 && finishes()) {
+        return finished_as(i, n, visibility, base, 0.0, rough);
+    }
     if (finish && finishes()) {
         // A face with a finish is shaded with it; a face without one keeps the plain shading
         // where only the faces with a finish are finished (a headless picture).
-        if (!only_finished() || (i.h >> 24u) != 0u) {
+        if (!only_finished() || ((i.h >> 24u) & 1u) != 0u) {
             return finished(i, n, visibility, base);
         }
     }

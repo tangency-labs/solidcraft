@@ -1633,8 +1633,11 @@ fn appearance_look_kept(cmd: &str, p: &Value, kept: Option<&str>) -> Result<Opti
             l.name = name.clone();
         }
         attach_pbr(cmd, p, l)?;
+        attach_pattern(cmd, p, l)?;
     } else if p.get("pbr").is_some_and(|v| !v.is_null()) {
         return Err(bad(cmd, "`pbr` requires a color or appearance"));
+    } else if p.get("pattern").is_some_and(|v| !v.is_null()) {
+        return Err(bad(cmd, "`pattern` requires a color or appearance"));
     }
     Ok(look)
 }
@@ -1707,7 +1710,27 @@ pub(super) fn look_json(l: &solidcraft_doc::appearance::Look) -> Value {
     if let Some(pbr) = l.pbr {
         value["pbr"] = json!(pbr);
     }
+    if let Some(pattern) = &l.pattern {
+        value["pattern"] = json!(pattern);
+    }
     value
+}
+
+/// `pattern` on a look: `null` removes it, an object is the whole pattern (every number of it
+/// checked as a saved one is).
+pub(super) fn attach_pattern(cmd: &str, params: &Value, look: &mut solidcraft_doc::appearance::Look) -> Result<()> {
+    let Some(value) = params.get("pattern") else { return Ok(()) };
+    look.pattern = if value.is_null() {
+        None
+    } else {
+        if !value.is_object() {
+            return Err(bad(cmd, "`pattern` must be an object or null"));
+        }
+        let pattern: solidcraft_doc::procedural_appearance::Pattern =
+            serde_json::from_value(value.clone()).map_err(|e| bad(cmd, format!("`pattern`: {e}")))?;
+        Some(Box::new(pattern))
+    };
+    Ok(())
 }
 
 pub(super) fn attach_pbr(cmd: &str, params: &Value, look: &mut solidcraft_doc::appearance::Look) -> Result<()> {
@@ -1746,7 +1769,8 @@ fn appearance_library(_s: &mut Session, _p: &Value) -> Result<Value> {
     let mut list: Vec<LibraryAppearance> = solidcraft_doc::appearance::LIBRARY
         .iter()
         .map(|(n, c, o)| {
-            let look = LookReply { name: n.to_string(), color: format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]), opacity: *o, pbr: None };
+            let look =
+                LookReply { name: n.to_string(), color: format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]), opacity: *o, pbr: None, pattern: None };
             LibraryAppearance::Plain(PlainAppearance { look, category: category(n) })
         })
         .collect();

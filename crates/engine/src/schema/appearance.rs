@@ -58,6 +58,23 @@ pub struct AppearanceAssignParams {
     /// recipe keeps its own; `null` clears it.
     #[serde(default)]
     pub pbr: Option<PbrParam>,
+    /// A procedural pattern the shaded view draws in place of the one colour (needs `color` or
+    /// `appearance`; `color` stays the look's average colour). The whole pattern: `{field,
+    /// period_mm, stops, seed, edge, stretch, jitter, relief_mm, fibre_mm, warps, layers,
+    /// roughness, direction, scale}`. `field`: `"noise"`, `"rings"` (about the direction) or
+    /// `"bands"` (stacked across it). `period_mm`: 0.01…10000, one ring or band, or the size of
+    /// the noise. `stops`: 1 to 4 of `{color: [r, g, b], at}`, the field's colours through a
+    /// period, in rising `at` (0…1). `seed`: 0…16777215. `edge`: 0…1 (0: an even rise and fall;
+    /// 1: a late climb and a sharp drop). `stretch`: 0.01…1000, how many times longer the
+    /// features are along the direction. `jitter`: 0…1, how uneven the periods are.
+    /// `relief_mm`: 0…5, the depth of a fine fibre relief (0: smooth); `fibre_mm`: 0.01…100, one
+    /// fibre's size. `warps`: up to 2 of `{amount_mm, size_mm, stretch}`, noise that bends the
+    /// field. `layers`: up to 3 of `{color, strength, size_mm, stretch, cover}`, flecks laid
+    /// over it. `roughness`: `[at the field's start, at its end]`, each 0…1. `direction`:
+    /// `[x, y, z]` in the body's own frame (default `[1, 0, 0]`). `scale`: 0.001…1000 (1: the
+    /// lengths as given). Left out, the look keeps its own; `null` removes it.
+    #[serde(default)]
+    pub pattern: Option<Value>,
 }
 
 /// `appearance.assign`'s `faces`: at most 10000, each a point `[x, y, z]` (or `{x, y, z}`),
@@ -226,11 +243,20 @@ pub struct LookReply {
     /// Its opaque PBR response, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pbr: Option<PbrReply>,
+    /// Its procedural pattern, when it has one (as `appearance.assign` takes `pattern`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<Value>,
 }
 
 impl From<&Look> for LookReply {
     fn from(l: &Look) -> Self {
-        LookReply { name: l.name.clone(), color: l.hex(), opacity: l.opacity, pbr: l.pbr.map(PbrReply::from) }
+        LookReply {
+            name: l.name.clone(),
+            color: l.hex(),
+            opacity: l.opacity,
+            pbr: l.pbr.map(PbrReply::from),
+            pattern: l.pattern.as_ref().and_then(|p| serde_json::to_value(p).ok()),
+        }
     }
 }
 

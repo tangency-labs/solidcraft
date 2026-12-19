@@ -1112,6 +1112,52 @@ fn a_pbr_appearance_reaches_the_model_palette_and_the_finish_preference_the_shad
     assert_eq!(sky(&app), [0.0, 0.0, 1.0, 0.0], "off: shaded flat, as before");
 }
 
+/// A body whose look has a procedural pattern is drawn with it in the model scene and under the
+/// highlight: its body, instance and face slots name the pattern's record, a face in a plain
+/// look of its own and a plain body name none, and removing the pattern leaves the palette as
+/// a design without one has it.
+#[test]
+fn a_procedural_pattern_reaches_the_model_and_highlight_palettes() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("solid.box", json!({"length": 20, "width": 15, "height": 10, "body_name": "Part"})).unwrap();
+    app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "Plain", "operation": "new"})).unwrap();
+    let before = build_scene(&app);
+    assert!(before.palette.materials().iter().all(|m| m.procedure == 0), "no look has a pattern");
+    let pattern = json!({"field": "rings", "period_mm": 4.0, "stops": [{"color": [200, 160, 110], "at": 0.0}, {"color": [120, 80, 40], "at": 1.0}]});
+    app.run("appearance.assign", json!({"bodies": ["Part"], "color": "#a07850", "pattern": pattern})).unwrap();
+    app.run("appearance.assign", json!({"body": "Part", "faces": [[10, 7.5, 10]], "color": "#00ff00"})).unwrap();
+    let scene = build_scene(&app);
+    let slots = |name: &str| app.viewport.palette.lock().unwrap().slots(name).unwrap();
+    let at = |scene: &crate::gpu::GpuScene, slot: crate::gpu::PaletteIndex| scene.palette.materials().get(slot.0 as usize).map_or(0, |m| m.procedure);
+    let (part, plain) = (slots("Part"), slots("Plain"));
+    let record = at(&scene, part.body);
+    assert_ne!(record, 0, "the body's slot names a record");
+    assert!(scene.palette.len() >= record as usize + 2 * (1 + solidcraft_viewport::pattern::TEXELS), "the record is in the palette");
+    assert_eq!(at(&scene, part.instance), record);
+    let faces: Vec<u32> = (0..6).map(|f| at(&scene, part.face(f))).collect();
+    assert_eq!(faces.iter().filter(|r| **r == record).count(), 5, "five faces wear the pattern: {faces:?}");
+    assert_eq!(faces.iter().filter(|r| **r == 0).count(), 1, "the face in its own plain look does not: {faces:?}");
+    for slot in [plain.body, plain.instance, plain.face(0)] {
+        assert_eq!(at(&scene, slot), 0, "a plain body has no pattern");
+    }
+    let highlight = super::build_highlight(&app);
+    assert_eq!(at(&highlight, part.body), record, "the highlight scene draws the same record");
+    // The same scene built again gives the same palette: the record is not added twice.
+    assert_eq!(build_scene(&app).palette.len(), scene.palette.len());
+    // A pattern is part of the material finish: with that off in Preferences the body is plain,
+    // and with it on again the pattern is back.
+    app.preferences.viewport_material_finish = false;
+    let unfinished = build_scene(&app);
+    assert!(unfinished.palette.materials().iter().all(|m| m.procedure == 0), "plain without the finish");
+    assert_eq!(unfinished.palette.len(), before.palette.len());
+    app.preferences.viewport_material_finish = true;
+    assert_ne!(at(&build_scene(&app), slots("Part").body), 0, "the pattern is back with the finish");
+    app.run("appearance.assign", json!({"bodies": ["Part"], "color": "#a07850", "pattern": null})).unwrap();
+    let after = build_scene(&app);
+    assert!(after.palette.materials().iter().all(|m| m.procedure == 0), "plain again");
+    assert_eq!(after.palette.len(), before.palette.len(), "and no record left behind");
+}
+
 /// #29067: a satin sphere has a turn axis like a cylinder or cone does. Without one the shader
 /// picks a world axis for the grooves per pixel, and they jump along curves of the sphere.
 #[test]
