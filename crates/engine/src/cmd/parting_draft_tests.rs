@@ -823,6 +823,48 @@ fn a_cylinder_joined_on_a_box_follows_the_drafted_sides() {
     assert!((volume - 60.0 * section).abs() < 1e-6 * volume, "{volume} against {}", 60.0 * section);
 }
 
+/// A rib on a plate with a hole down through its round top: the plate 60 × 40 × 10 (z −10 to
+/// 0), the rib 10 thick and 40 long, its walls y = ±5 up to z = 25 and its round top r 5 about
+/// the x axis at z = 25 (tip z = 30), and a hole r 2 along z through both.
+fn rib_with_a_tip_hole() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "center": [0, 0, -5], "body_name": "Rib"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "offset": -20, "name": "RibSketch"}));
+    run(&mut s, "sketch.slot.overall", json!({"p0": [0, -5], "p1": [0, 30], "width": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "RibSketch", "distance": 40, "operation": "join", "targets": ["Rib"], "name": "RibTop"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 60, "base": [0, 0, -20], "axis": "Z", "operation": "cut", "targets": ["Rib"]}));
+    s
+}
+
+/// The tip-hole rib parted on its bottom face (flat back), Shrink.
+/// The walls are drafted to y = ±(5 − (z + 10) tan θ), so the round's new radius is
+/// (5 − 40 tan θ) / (sec θ − tan θ), and its half-width at its tangent lines is that times
+/// cos θ; the hole, drafted too, is a cone widening up from r 2 at z = −10. At 1° the round
+/// (r 4.377541, half-width 4.376874) holds the hole (r 2.698 at the tip) and follows; at 3°
+/// (r 3.059850, half-width 3.055656, the hole r 4.096 at the tip) the hole is wider than the
+/// drafted round, so the round can't follow: it's listed with that reason, and nothing changes.
+#[test]
+fn a_round_whose_tip_hole_is_wider_than_the_drafted_round_is_listed_with_that_reason() {
+    use solidcraft_doc::RefusedWhy;
+    let sec = |deg: f64| 1.0 / deg.to_radians().det_cos();
+    let plane = json!({"origin": [0, 0, -10], "normal": [0, 0, 1]});
+    let mut s = rib_with_a_tip_hole();
+    run(&mut s, "solid.parting_draft", json!({"plane": plane, "angle": "1 deg", "method": "shrink"}));
+    let want = (5.0 - 40.0 * t(1.0)) / (sec(1.0) - t(1.0));
+    let radii = cylinder_radii(&mut s, "Rib");
+    assert!(radii.iter().any(|r| (r - want).abs() < 1e-9 * want), "{radii:?} against {want}");
+
+    let mut s = rib_with_a_tip_hole();
+    let before = measure(&mut s).0;
+    let e = s.execute("solid.parting_draft", &json!({"plane": plane, "angle": "3 deg", "method": "shrink"})).expect_err("refused");
+    let group = group_of(&e, RefusedWhy::TipHole);
+    assert!(group.faces.len() == 1 && group.faces.iter().all(|f| f.name.contains(":side:a")), "{group:?}");
+    let words = e.to_string();
+    assert!(words.contains("the hole through its top is wider than the drafted round"), "{words}");
+    assert!((measure(&mut s).0 - before).abs() < 1e-9 * before);
+}
+
 /// A plate drawn as one sketch, `outline` (closed line points, with an arc from `arc[0]` to
 /// `arc[1]` about `arc[2]` counter-clockwise after the first lines), extruded 10 from XY.
 fn plate_with_arc(lines_before: Value, arc: [[f64; 2]; 3], lines_after: Value) -> Session {

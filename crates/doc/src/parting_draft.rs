@@ -90,6 +90,10 @@ enum Why {
     NearlySquare,
     /// It has less than the draft angle somewhere and can't follow the drafted walls.
     TooLittle,
+    /// A full round that would follow the drafted walls, but a hole through its top is wider than
+    /// the drafted round would be (the kernel's draft leaves it as it is: solidcore's
+    /// `full_rounds_held_by_holes`).
+    TipHole,
     /// Its draft can't be proved (a surface the kernel can't bound).
     Unproved,
 }
@@ -195,7 +199,8 @@ fn follows_drafted_walls(facts: &[FaceFacts], i: usize, angle: f64, drafted: imp
 /// plane across the pull that hangs over material; and any face that is neither a wall, left
 /// alone nor cut through its axis, unless it already has the angle's draft everywhere (a
 /// tapered plane, a cone, a dome) or is a round riding drafted planes.
-fn sort_side(facts: &[FaceFacts], angle: f64, kept: &BTreeSet<usize>) -> Sorted {
+/// `held` are the full rounds a hole through their top keeps from following ([`Why::TipHole`]).
+fn sort_side(facts: &[FaceFacts], angle: f64, kept: &BTreeSet<usize>, held: &BTreeSet<usize>) -> Sorted {
     use std::f64::consts::FRAC_PI_2;
     let lie = |i: usize| facts.get(i).map_or(Lie::Other, |f| f.lie);
     let wall = |i: usize| lie(i) == Lie::Along && !kept.contains(&i);
@@ -238,7 +243,9 @@ fn sort_side(facts: &[FaceFacts], angle: f64, kept: &BTreeSet<usize>) -> Sorted 
                 }
             }
             Lie::RoundAcross | Lie::Other => {
-                let why = if hi.is_some_and(|hi| has_angle(hi, angle))
+                let why = if held.contains(&i) {
+                    Why::TipHole
+                } else if hi.is_some_and(|hi| has_angle(hi, angle))
                     || rides_drafted_planes(facts, i, angle, hi)
                     || follows_drafted_walls(facts, i, angle, wall)
                 {
@@ -439,6 +446,7 @@ fn advice(doc: &Document, mb: &ModelBody, why: Why, faces: &[(String, bool)], an
         Why::DraftedLess => format!("give them at least {} where they're made: their sketch or an earlier draft", degrees(angle)),
         Why::NearlySquare => "make them exactly along the pull where they're made".into(),
         Why::TooLittle => rounds_words(&rounds_advice(doc, mb, faces)),
+        Why::TipHole => "make the hole smaller, or draft at a smaller angle".into(),
         // Faces of later rounds (a Fillet's) that can't be checked get the advice the rounds'
         // other faces get.
         Why::Unproved => match some_later(doc, mb, &names) {
@@ -451,7 +459,8 @@ fn advice(doc: &Document, mb: &ModelBody, why: Why, faces: &[(String, bool)], an
 }
 
 /// The reasons a face is refused, in the order a refusal lists them.
-const WHYS: [Why; 7] = [Why::Undercut, Why::KeptTangent, Why::HoleAcross, Why::DraftedLess, Why::NearlySquare, Why::TooLittle, Why::Unproved];
+const WHYS: [Why; 8] =
+    [Why::Undercut, Why::KeptTangent, Why::HoleAcross, Why::DraftedLess, Why::NearlySquare, Why::TooLittle, Why::TipHole, Why::Unproved];
 
 /// The refusal of faces `refused` of `mb` (faces of the body before the feature): its words are
 /// [`refusal_message`]'s, and it carries the faces, grouped by why, for the dialog to list and
@@ -598,6 +607,7 @@ fn refused_why(why: Why) -> crate::RefusedWhy {
         Why::DraftedLess => crate::RefusedWhy::DraftedLess,
         Why::NearlySquare => crate::RefusedWhy::NearlySquare,
         Why::TooLittle => crate::RefusedWhy::TooLittle,
+        Why::TipHole => crate::RefusedWhy::TipHole,
         Why::Unproved => crate::RefusedWhy::Unproved,
     }
 }
@@ -655,6 +665,13 @@ fn refusal_message(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], ang
                     "has less than the draft angle and can't follow the drafted walls yet"
                 } else {
                     "have less than the draft angle and can't follow the drafted walls yet"
+                }
+            }
+            Why::TipHole => {
+                if one {
+                    "can't follow the drafted walls: the hole through its top is wider than the drafted round"
+                } else {
+                    "can't follow the drafted walls: the hole through their top is wider than the drafted round"
                 }
             }
             Why::KeptTangent => {
@@ -1073,7 +1090,21 @@ pub(crate) fn evaluate(
     // How solidcore's sorting treats each face of one side `body` (pulled along `side` × `n`),
     // `kept` its faces kept as drawn.
     let side_of = |body: &kernel::Body, side: f64, kept: &BTreeSet<usize>| -> Result<Sorted> {
-        Ok(sort_side(&kernel::pull_side_facts(body, &pull(side))?, a, kept))
+        let facts = kernel::pull_side_facts(body, &pull(side))?;
+        // the full rounds a hole through their top keeps from following the walls this side
+        // drafts (best effort: a reading that fails lists none, and the draft decides)
+        let walls: Vec<usize> = facts
+            .iter()
+            .enumerate()
+            .filter(|&(k, f)| f.lie == Lie::Along && !kept.contains(&k) && !has_draft(&facts, k, a))
+            .map(|(k, _)| k)
+            .collect();
+        let held: BTreeSet<usize> = if walls.is_empty() {
+            BTreeSet::new()
+        } else {
+            kernel::draft_rounds_held_by_holes(body, &walls, &neutral(side), n * side, a).unwrap_or_default().into_iter().collect()
+        };
+        Ok(sort_side(&facts, a, kept, &held))
     };
     // The walls of `cut` that `done` (its faces' treatment) drafts: not kept as drawn (Keep
     // undrafted), and not a cone that already leans away by the angle (it keeps its taper).
@@ -1339,14 +1370,14 @@ mod tests {
         let wall = |plane| facts(Lie::Along, Shape::Plane, [FRAC_PI_2, FRAC_PI_2], Vec::new(), Some(plane));
         let whole = vec![round(vec![side(1), side(2)]), wall(1), wall(2)];
         let none = BTreeSet::new();
-        assert_eq!(sort_side(&whole, angle, &none), Sorted { refused: Vec::new(), done: vec![Done::Follows, Done::Drafted, Done::Drafted] });
+        assert_eq!(sort_side(&whole, angle, &none, &none), Sorted { refused: Vec::new(), done: vec![Done::Follows, Done::Drafted, Done::Drafted] });
         let piece = vec![round(vec![side(1)]), wall(1)];
-        assert_eq!(sort_side(&piece, angle, &none).done, vec![Done::Follows, Done::Drafted]);
+        assert_eq!(sort_side(&piece, angle, &none, &none).done, vec![Done::Follows, Done::Drafted]);
         let kept = BTreeSet::from([2]);
-        assert_eq!(sort_side(&whole, angle, &kept).refused, vec![(0, Why::TooLittle)]);
+        assert_eq!(sort_side(&whole, angle, &kept, &none).refused, vec![(0, Why::TooLittle)]);
         // a round that isn't a full round (a corner round) gets nothing from its walls being drafted
         let corner = vec![facts(Lie::RoundAcross, Shape::Cylinder, [0.0, FRAC_PI_2], vec![side(1), side(2)], None), wall(1), wall(2)];
-        assert_eq!(sort_side(&corner, angle, &none).refused, vec![(0, Why::TooLittle)]);
+        assert_eq!(sort_side(&corner, angle, &none, &none).refused, vec![(0, Why::TooLittle)]);
     }
 
     /// A round across the pull rides two drafted planes only where it meets them along edges:
@@ -1381,7 +1412,7 @@ mod tests {
                 facts(Lie::Along, Shape::Plane, [FRAC_PI_2, FRAC_PI_2], Vec::new(), Some(1)),
             ]
         };
-        let refused = |facts: &[FaceFacts]| sort_side(facts, angle, &BTreeSet::new()).refused;
+        let refused = |facts: &[FaceFacts]| sort_side(facts, angle, &BTreeSet::new(), &BTreeSet::new()).refused;
         assert_eq!(refused(&with(true)), vec![(0, Why::TooLittle)]);
         assert!(refused(&with(false)).is_empty());
     }

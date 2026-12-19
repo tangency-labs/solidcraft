@@ -6934,6 +6934,7 @@ pub(crate) fn refused_why_ids(why: solidcraft_engine::doc::RefusedWhy) -> (&'sta
         W::DraftedLess => ("refused_faces.drafted_less", "refused_faces.drafted_less_advice"),
         W::NearlySquare => ("refused_faces.nearly_square", "refused_faces.nearly_square_advice"),
         W::TooLittle => ("refused_faces.too_little", "refused_faces.too_little_advice"),
+        W::TipHole => ("refused_faces.tip_hole", "refused_faces.tip_hole_advice"),
         W::Unproved => ("refused_faces.unproved", "refused_faces.unproved_advice"),
         W::GrowsInto => ("refused_faces.grows_into", "refused_faces.grows_into_advice"),
         W::GrowsIntoOnFloor => ("refused_faces.grows_into", "refused_faces.grows_into_floor_advice"),

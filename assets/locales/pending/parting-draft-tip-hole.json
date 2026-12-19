@@ -1,0 +1,34 @@
+{
+  "en": {
+    "refused_faces.tip_hole": "Rounds that can't follow the drafted walls",
+    "refused_faces.tip_hole_advice": "The hole through the top is wider than the drafted round: make the hole smaller, or draft at a smaller angle."
+  },
+  "ar": {
+    "refused_faces.tip_hole": "تقويسات لا يمكنها اتباع الجدران المسحوبة",
+    "refused_faces.tip_hole_advice": "الثقب عبر القمة أعرض من التقويس بعد السحب: صغّر الثقب، أو قلّل الزاوية."
+  },
+  "de": {
+    "refused_faces.tip_hole": "Rundungen, die den Wänden mit Formschräge nicht folgen können",
+    "refused_faces.tip_hole_advice": "Die Bohrung durch die Oberseite ist breiter als die Rundung mit Formschräge: Machen Sie die Bohrung kleiner oder verringern Sie den Winkel."
+  },
+  "he": {
+    "refused_faces.tip_hole": "עיגולים שלא יכולים לעקוב אחרי הדפנות עם השיפוע",
+    "refused_faces.tip_hole_advice": "החור דרך החלק העליון רחב מהעיגול עם השיפוע: הקטינו את החור או הקטינו את הזווית."
+  },
+  "ja": {
+    "refused_faces.tip_hole": "抜き勾配の壁に追従できない丸み",
+    "refused_faces.tip_hole_advice": "上部を通る穴が抜き勾配後の丸みより広くなります。穴を小さくするか、角度を小さくしてください。"
+  },
+  "ko": {
+    "refused_faces.tip_hole": "구배 벽을 따라갈 수 없는 라운드",
+    "refused_faces.tip_hole_advice": "윗부분을 지나는 구멍이 구배 후 라운드보다 넓습니다. 구멍을 작게 하거나 각도를 줄이세요."
+  },
+  "vi": {
+    "refused_faces.tip_hole": "Bo tròn không thể theo các thành đã vát",
+    "refused_faces.tip_hole_advice": "Lỗ xuyên qua đỉnh rộng hơn bo tròn sau khi vát: hãy làm lỗ nhỏ lại, hoặc giảm góc."
+  },
+  "zh": {
+    "refused_faces.tip_hole": "无法跟随拔模壁的圆角",
+    "refused_faces.tip_hole_advice": "穿过顶部的孔比拔模后的圆角更宽：请把孔改小，或减小角度。"
+  }
+}

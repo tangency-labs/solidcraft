@@ -497,6 +497,9 @@ pub enum RefusedWhy {
     NearlySquare,
     /// A round with less than the angle somewhere that can't follow the drafted walls.
     TooLittle,
+    /// A full round that can't follow the drafted walls because a hole through its top is wider
+    /// than the drafted round would be.
+    TipHole,
     /// Its draft can't be checked (a surface the kernel can't bound).
     Unproved,
     /// Enlarged walls would run into each other: the face whose moved outline crossed, one
