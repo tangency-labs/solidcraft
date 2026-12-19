@@ -238,7 +238,7 @@ impl SourceTree {
                     let flip = j.flip != solidcraft_doc::joints::both_datums(&j.a.snap, &j.b.snap);
                     // What Capture Position saved in the linked design is that design's: here
                     // a joint has none until this design captures its own.
-                    self.joints.push(Joint { a, b, flip, exprs: Default::default(), captured: None, ..(*j).clone() });
+                    self.joints.push(Joint { a, b, flip, exprs: Default::default(), captured: None, value_params: Vec::new(), ..(*j).clone() });
                 }
                 _ => left += 1,
             }
@@ -1097,7 +1097,9 @@ fn sync_doc_inner(
                     let mut values = if here.kind == j.kind && here.values.len() == j.values.len() { here.values.clone() } else { j.values.clone() };
                     solidcraft_doc::joints::clamp(j, &mut values);
                     let captured = here.captured.clone();
-                    let next_joint = Joint { id: here.id, name: here.name.clone(), suppressed: here.suppressed, captured, a, b, values, ..j.clone() };
+                    let value_params = here.value_params.clone();
+                    let next_joint =
+                        Joint { id: here.id, name: here.name.clone(), suppressed: here.suppressed, captured, a, b, values, value_params, ..j.clone() };
                     if *here != next_joint {
                         *here = next_joint;
                         changed = true;
@@ -1108,7 +1110,7 @@ fn sync_doc_inner(
                     let id = d.allocate_id().map_err(fail)?;
                     let name = joint_names.next(tops.get(occurrence).map_or(top_name.as_str(), String::as_str), &j.name);
                     joint_at.insert(id, d.assembly.joints.len());
-                    d.assembly.joints.push(Joint { id, name, a, b, ..j.clone() });
+                    d.assembly.joints.push(Joint { id, name, a, b, value_params: Vec::new(), ..j.clone() });
                     changed = true;
                     id
                 }
@@ -1342,7 +1344,7 @@ pub(super) fn copy_placement(d: &mut Document, from: u64, to: u64) -> Result<()>
         let own = j.name.strip_prefix(&format!("{from_name}: ")).unwrap_or(&j.name).to_string();
         let id = d.allocate_id().map_err(fail)?;
         let name = names.next(&to_name, &own);
-        d.assembly.joints.push(Joint { id, name, a: moved(&j.a), b: moved(&j.b), ..j });
+        d.assembly.joints.push(Joint { id, name, a: moved(&j.a), b: moved(&j.b), value_params: Vec::new(), ..j });
         made.insert(*design, id);
         theirs.insert(*joint, id);
     }

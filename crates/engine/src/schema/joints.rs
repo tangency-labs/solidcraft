@@ -1541,6 +1541,10 @@ pub struct ListedJoint {
     pub b_inside: Vec<u64>,
     /// Its values as the solver places them (after motion links), with their limits.
     pub values: Vec<NamedValue>,
+    /// Per value, the name it has as a read-only parameter (`parameters.name_joint_value`), or
+    /// `null`. Left out when no value of the joint is named.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<Option<String>>,
     /// Whether b's z lies along a's.
     pub flip: bool,
     /// The distance from a's frame to b's along z, in mm.

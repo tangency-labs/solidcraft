@@ -501,6 +501,7 @@ fn joint_face_measurements_are_shared_across_motion_samples_and_snap_kinds() {
         starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
+        value_params: Vec::new(),
     });
     // One body supplies both old nearest-face snaps and persistent named-face snaps.
     // A scratch model shares its measurements, even though each sample changes the pose.
@@ -2241,6 +2242,7 @@ fn a_cams_profile_is_meshed_once() {
         values: Vec::new(),
         limits: Vec::new(),
         dynamics: Vec::new(),
+        value_params: Vec::new(),
         flip: false,
         offset: 0.0,
         angle: 0.0,
@@ -10141,6 +10143,7 @@ fn saved_model_states_share_origin_frames() {
         values: Vec::new(),
         limits: Vec::new(),
         dynamics: Vec::new(),
+        value_params: Vec::new(),
         flip: false,
         offset: 0.0,
         offset_xy: [0.0; 2],
@@ -10344,6 +10347,7 @@ fn capture_position_lazy_step_joints_match_cold_and_reduce_solves() {
         values: vec![15.0],
         limits: vec![None],
         dynamics: Vec::new(),
+        value_params: Vec::new(),
         flip: false,
         offset: 0.0,
         offset_xy: [0.0; 2],
@@ -10571,6 +10575,7 @@ fn capture_position_preserves_last_valid_joint_pose_when_body_removed() {
         values: Vec::new(),
         limits: Vec::new(),
         dynamics: Vec::new(),
+        value_params: Vec::new(),
         flip: false,
         offset: 0.0,
         offset_xy: [0.0; 2],
@@ -10645,6 +10650,7 @@ fn capture_position_keeps_the_centered_pose_after_a_wall_is_removed() {
         values: vec![0.0; 3],
         limits: vec![None; 3],
         dynamics: Vec::new(),
+        value_params: Vec::new(),
         flip: false,
         offset: 0.0,
         offset_xy: [0.0; 2],
@@ -10743,6 +10749,7 @@ fn capture_position_revolute_joint_on_built_faces_matches_eager_solve() {
         values: vec![angle],
         limits: vec![None],
         dynamics: Vec::new(),
+        value_params: Vec::new(),
         flip: true,
         offset: 0.0,
         offset_xy: [0.0; 2],
@@ -10857,6 +10864,7 @@ fn capture_position_resolves_sketch_point_joint_when_sketch_appears() {
         values: Vec::new(),
         limits: Vec::new(),
         dynamics: Vec::new(),
+        value_params: Vec::new(),
         flip: false,
         offset: 0.0,
         offset_xy: [0.0; 2],
@@ -10997,6 +11005,7 @@ fn capture_position_flushes_joints_for_foreign_revolve_axis_in_adopt() {
         values: Vec::new(),
         limits: Vec::new(),
         dynamics: Vec::new(),
+        value_params: Vec::new(),
         flip: true,
         offset: 0.0,
         offset_xy: [0.0; 2],
@@ -11648,6 +11657,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
         starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
+        value_params: Vec::new(),
     });
 
     let mut doc = Arc::new(doc);
@@ -13840,6 +13850,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
             starts_at: None,
             constraint: None,
             dynamics: Vec::new(),
+            value_params: Vec::new(),
         });
 
         let mut doc = Arc::new(doc);
@@ -14077,6 +14088,7 @@ fn grounded_and_turned_parts(name: &str) -> (Document, u64, u64) {
         starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
+        value_params: Vec::new(),
     });
     (doc, fixed, turned)
 }
@@ -19372,6 +19384,7 @@ fn stacked_capture_design(parts: usize) -> (Document, u64) {
             values: if k % 2 == 0 { Vec::new() } else { vec![0.0] },
             limits: if k % 2 == 0 { Vec::new() } else { vec![None] },
             dynamics: Vec::new(),
+            value_params: Vec::new(),
             flip: true,
             offset: 0.0,
             offset_xy: [0.0; 2],
@@ -19520,6 +19533,7 @@ fn cam_profile_uses_retained_curves() {
         values: Vec::new(),
         limits: Vec::new(),
         dynamics: Vec::new(),
+        value_params: Vec::new(),
         flip: false,
         offset: 0.0,
         angle: 0.0,

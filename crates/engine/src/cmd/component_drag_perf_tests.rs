@@ -158,6 +158,7 @@ fn joint(id: u64, a: u64, b: u64, suppressed: bool) -> Joint {
         starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
+        value_params: Vec::new(),
     }
 }
 

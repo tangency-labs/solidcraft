@@ -9995,6 +9995,9 @@ impl Document {
         if self.is_driven_param(name) {
             return Err(DocError::Invalid(format!("`{name}` is a read-only driven dimension parameter and cannot be edited")));
         }
+        if let Some(why) = self.joint_value_edit_refusal(name) {
+            return Err(DocError::Invalid(why));
+        }
         if self.features.iter().any(|f| f.param_names.iter().any(|n| n == name)) {
             return Err(DocError::Invalid(format!("`{name}` is a feature's parameter")));
         }

@@ -5790,6 +5790,8 @@ fn driven_tables(doc: &Document, feature_index: usize, st: &ModelState, driven_m
             );
         }
     }
+    // A joint's value is the design's, the same for every feature.
+    available.extend(doc.joint_value_table());
     (available, unavailable)
 }
 
@@ -13465,7 +13467,7 @@ impl Model {
     /// solve: the solved copies the states keep of it take the new name as the design's sketch
     /// did ([`crate::params::rename_param_in_sketch`]), and their cache keys follow.
     pub fn rename_param(&mut self, previous: &Document, doc: &Document, old: &str, new: &str) -> bool {
-        if previous.has_driven_params() || doc.has_driven_params() {
+        if previous.has_driven_params() || doc.has_driven_params() || previous.has_joint_value_params() || doc.has_joint_value_params() {
             return false;
         }
         if self.results.len() != doc.features.len() || self.results.iter().zip(&doc.features).any(|(r, f)| r.id != f.id || r.stale) {
@@ -37124,6 +37126,7 @@ pub fn combine_tool_placement(
             starts_at: None,
             constraint: Some(c.rule),
             dynamics: Vec::new(),
+            value_params: Vec::new(),
         };
         rules.push(PlacementJoint { joint, a: fa, b: fb });
     }

@@ -87,6 +87,7 @@ impl Document {
                     values: Vec::new(),
                     limits: Vec::new(),
                     dynamics: Vec::new(),
+                    value_params: Vec::new(),
                     flip: true,
                     offset: 0.0,
                     angle: 0.0,

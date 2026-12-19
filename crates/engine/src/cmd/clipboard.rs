@@ -383,6 +383,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                         let taken = doc.param(&cand).is_some()
                             || doc.text_param(&cand).is_some()
                             || doc.is_driven_param(&cand)
+                            || doc.is_joint_value_param(&cand)
                             || doc.features.iter().any(|x| x.param_names.iter().any(|y| y == &cand))
                             || taken_driven.contains(&cand);
                         if !taken {

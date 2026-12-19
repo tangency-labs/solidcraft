@@ -8009,6 +8009,7 @@ fn hinged_to_root(n: u64, joints: u64) -> Session {
         starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
+        value_params: Vec::new(),
     };
     let mut s = Session::default();
     let doc = s.doc_mut();
@@ -8112,6 +8113,7 @@ fn a_body_move_holds_the_most_joints_with_one_look_at_the_design() {
         starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
+        value_params: Vec::new(),
     };
     let n = 100_000u64;
     let mut s = Session::default();
@@ -8504,6 +8506,7 @@ fn a_solve_of_the_most_conflicts_names_their_parts_from_one_look() {
         starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
+        value_params: Vec::new(),
     };
     let mut s = Session::default();
     let doc = s.doc_mut();
@@ -8566,6 +8569,7 @@ fn listing_the_most_joints_looks_their_parts_up_once() {
         starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
+        value_params: Vec::new(),
     };
     let mut s = Session::default();
     let doc = s.doc_mut();

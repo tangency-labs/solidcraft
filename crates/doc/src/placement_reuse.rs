@@ -1407,6 +1407,9 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *saved_sections == b.saved_sections
         && *visibility == b.visibility
         && *point_clouds == b.point_clouds
+        // A joint's value is a parameter features read, so a joint that moved is not a placement
+        // only (`assembly` is left out above).
+        && a.joint_value_table() == b.joint_value_table()
 }
 
 /// Compare component fields that geometry evaluation can read; display and metadata fields

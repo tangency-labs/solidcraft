@@ -156,6 +156,7 @@ fn two_flexible() -> Document {
         starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
+        value_params: Vec::new(),
     };
     let mut doc = Document {
         occurrences: vec![
@@ -339,6 +340,7 @@ fn two_hinges_in_a_unit() -> Document {
         starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
+        value_params: Vec::new(),
     };
     let mut doc = Document {
         occurrences: vec![
@@ -465,6 +467,7 @@ fn an_arm_on_a_carriage_that_moves() -> Document {
         starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
+        value_params: Vec::new(),
     };
     let mut doc = Document {
         occurrences: vec![
@@ -807,6 +810,7 @@ fn a_solve_of_the_most_placements_finds_its_grounded_and_held_parts_in_one_look(
         starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
+        value_params: Vec::new(),
     };
     let n = crate::assembly::MAX_OCCURRENCES as u64;
     let pairs = crate::joints::MAX_JOINTS as u64;

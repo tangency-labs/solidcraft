@@ -384,6 +384,8 @@ pub(super) fn clone_assembly_with_joint_ids(
                 let mut item = old.clone();
                 item.id = next_id(&mut item_id)?;
                 item.name = unique_name(&old.name, &mut joint_names)?;
+                // A value's parameter name is the original's: a copy has none.
+                item.value_params.clear();
                 item.a = aa;
                 item.b = bb;
                 joints.insert(old.id, item.id);
