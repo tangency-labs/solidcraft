@@ -39,6 +39,7 @@ pub use solidcraft_kernel_api::op_values::{DEFAULT_SETBACK_FACTOR, MAX_HELIX_TUR
 pub use solidcraft_kernel_api::op_values::{MAX_CHAIN_CURVES, MAX_EDGE_PICKS, MAX_ISO_COUNT, MAX_TANGENT_STRENGTH, MIN_TANGENT_STRENGTH};
 pub use solidcraft_kernel_api::{DisplayGuide, DisplayGuidePoint, GuidedMesh, Mesh, MeshTolerance};
 
+use super::form_services::form_clearance::{Clearance, FormCage, Raises, Want};
 use super::{NO_KERNEL, unanswered};
 use crate::{KernelError, Result};
 use solidcraft_kernel_api::continuity::{ContinuityReport, ContinuityTolerances, EdgePick};
@@ -919,6 +920,38 @@ impl Body {
         refused("closest to a point")
     }
 
+    /// The points of faces `faces` nearest each of `points`.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn closest_to_points(&self, _faces: &[usize], _points: &[[f64; 3]]) -> Result<Vec<Option<MembersClosest>>> {
+        refused("closest to points")
+    }
+
+    /// Whether the evaluated Form over `faces` of `cage` keeps an offset from this body.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn form_clearance(&self, _cage: &FormCage, _faces: &[usize], _want: Want, _looks: &mut usize) -> Result<Clearance> {
+        refused("Form clearance")
+    }
+
+    /// The smallest raises that bring the evaluated Form to an offset from this body.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn form_raises(
+        &self,
+        _cage: &FormCage,
+        _faces: &[usize],
+        _want: Want,
+        _raises: &[Vec<(usize, Vec3)>],
+        _cap: f64,
+        _looks: &mut usize,
+    ) -> Result<Raises> {
+        refused("Form raises")
+    }
+
     /// The points of faces `faces` and edges `edges` nearest edge `edge` of `other`.
     ///
     /// # Errors
@@ -954,6 +987,14 @@ impl Body {
     /// Always, in the stub build.
     pub fn point_lies_on_face(&self, _face_index: usize, _point: Vec3, _tolerance: f64) -> Result<Option<Vec3>> {
         refused("point on face")
+    }
+
+    /// The point of face `face_index` nearest `near` clear of the face's edges by `reach`.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn face_point_clear_of_edges(&self, _face_index: usize, _near: Vec3, _reach: f64) -> Result<Option<Vec3>> {
+        refused("a face's point clear of its edges")
     }
 
     /// How square face `face_index` stands to `direction` through `origin`.
@@ -1664,12 +1705,13 @@ pub fn faces_closest(_a: &Body, _faces: &[usize], _b: &Body, _to: &[usize]) -> R
     refused("the closest points between faces")
 }
 
-/// A body made ready for distance queries. The stub build keeps the body's mesh and its chord
-/// tolerance, which give the box around the body, and answers no exact query ([`body_distance`],
-/// [`overlap_witness`]).
+/// A body made ready for distance queries. The stub build keeps the body's mesh, where it is
+/// placed and its chord tolerance, which give the box around the body, and answers no exact query
+/// ([`body_distance`], [`overlap_witness`]).
 pub struct DistanceShape<'a> {
     body: std::marker::PhantomData<&'a Body>,
     mesh: &'a solidcraft_kernel_api::Mesh,
+    mesh_transform: Option<[[f64; 4]; 4]>,
     chord: f64,
 }
 
@@ -1677,12 +1719,12 @@ impl<'a> DistanceShape<'a> {
     /// `mesh` is `body`'s mesh, within `chord` (mm) of its faces.
     pub fn new(_body: &'a Body, mesh: &'a solidcraft_kernel_api::Mesh, chord: f64) -> DistanceShape<'a> {
         let chord = if chord.is_finite() && chord > 0.0 { chord } else { 0.0 };
-        DistanceShape { body: std::marker::PhantomData, mesh, chord }
+        DistanceShape { body: std::marker::PhantomData, mesh, mesh_transform: None, chord }
     }
 
     /// [`DistanceShape::new`] from a prebuilt triangle hierarchy of the mesh placed by
-    /// `mesh_transform`: the stub keeps no hierarchy (it answers no mesh query), so it takes the
-    /// mesh and chord alone.
+    /// `mesh_transform`: the stub keeps no hierarchy (it answers no mesh query), but keeps the
+    /// placement, so its box is the placed mesh's, as solidcore's is.
     pub fn with_triangle_set<S>(
         body: &'a Body,
         mesh: &'a solidcraft_kernel_api::Mesh,
@@ -1690,8 +1732,8 @@ impl<'a> DistanceShape<'a> {
         set: S,
         chord: f64,
     ) -> DistanceShape<'a> {
-        let _ = (mesh_transform, set);
-        Self::new(body, mesh, chord)
+        let _ = set;
+        DistanceShape { mesh_transform, ..Self::new(body, mesh, chord) }
     }
 
     /// Rough heap footprint of what this shape holds: nothing past the borrowed mesh in the stub.
@@ -1713,9 +1755,16 @@ impl<'a> DistanceShape<'a> {
         self.mesh_bounds().inflated(self.chord)
     }
 
-    /// The box around the mesh's finite positions.
+    /// The box around the mesh's finite positions, where the mesh is placed.
     pub fn mesh_bounds(&self) -> cad_geom::Aabb3 {
-        self.mesh.positions.iter().copied().filter(|p| p.is_finite()).collect()
+        let placed = |p: solidcraft_kernel_api::record::Vec3| match &self.mesh_transform {
+            Some(m) => {
+                let [x, y, z] = cad_geom::affine::apply_point(m, [p.x, p.y, p.z]);
+                solidcraft_kernel_api::record::Vec3::new(x, y, z)
+            }
+            None => p,
+        };
+        self.mesh.positions.iter().copied().map(placed).filter(|p| p.is_finite()).collect()
     }
 
     /// How far the mesh may lie from the faces (mm).
@@ -2648,6 +2697,24 @@ mod tests {
         assert!(placed_mesh(&solidcraft_kernel_api::Mesh::default(), &[[0.0; 4]; 4]).is_none());
     }
 
+    /// A distance shape's box is where its mesh is placed: the clearance prefilter skips pairs
+    /// whose boxes are apart, so a box at the definition mesh's place would skip a pair that meets.
+    #[test]
+    fn a_placed_distance_shape_boxes_the_placed_mesh() {
+        let body = Body::held(std::sync::Arc::new(Held));
+        let mesh = solidcraft_kernel_api::Mesh { positions: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 2.0, 3.0)], ..Default::default() };
+        let mut moved = [[0.0; 4]; 4];
+        for (k, row) in moved.iter_mut().enumerate() {
+            row[k] = 1.0;
+        }
+        moved[3] = [10.0, 20.0, 30.0, 1.0];
+        let shape = DistanceShape::with_triangle_set(&body, &mesh, Some(moved), (), 0.0);
+        let b = shape.mesh_bounds();
+        assert_eq!((b.min, b.max), (Vec3::new(10.0, 20.0, 30.0), Vec3::new(11.0, 22.0, 33.0)));
+        let at_home = DistanceShape::new(&body, &mesh, 0.5).bounds();
+        assert_eq!((at_home.min, at_home.max), (Vec3::new(-0.5, -0.5, -0.5), Vec3::new(1.5, 2.5, 3.5)));
+    }
+
     /// Contact tests sharing their meshes refuse as one pair's test does (a pair past the bodies is
     /// invalid), a pair done with keeps nothing, and a distance from a nearest mesh pair is
     /// refused; so is an extension that grows its target.
@@ -2724,6 +2791,12 @@ mod tests {
         assert!(crate::half_space(&body, &plane, true).is_err());
         assert!(!crate::has_sweep_end_cap_at(&body, &plane, true));
         assert_eq!(crate::BUILD_PARAMETER_LIMIT, solidcraft_kernel_api::op_values::BUILD_PARAMETER_LIMIT);
+        assert_eq!(crate::SEAM_ANGLE, solidcraft_kernel_api::op_values::SEAM_ANGLE);
+        // A held body has no sweep for an Offset Face to lose, and no frame a thread starts on.
+        assert_eq!(crate::sweep_face_count(&body), 0);
+        let axis = cad_geom::vec_geom::Vec3Geom::unit(Vec3::new(0.0, 0.0, 1.0)).unwrap();
+        let bore = crate::CylinderFace { axis_point: o, axis, radius: 1.0, start: 0.0, end: 1.0, internal: true };
+        assert_eq!(crate::cylinder_start_at(&body, o, &bore, |_| Some(0.0)), None);
 
         let face = |loops| brep::Face {
             surface: brep::Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] },

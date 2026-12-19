@@ -223,6 +223,7 @@ const ANSWERING: &[&str] = &[
     "split_sheet",
     "untrim_face",
     "extend_sheet",
+    "extend_sheet_measured",
     "extend_distances_at_corners",
     "face_points",
     "trim_by_dropped_curves",
@@ -320,7 +321,7 @@ fn every_entry_point_is_in_the_guard() {
 #[test]
 fn every_entry_point_answers() {
     use crate::sweeps::{Affine, Curve, DraftCorner, Ends, SweepFrame};
-    use crate::trim::{Continuation, Holes};
+    use crate::trim::{Continuation, Holes, Measure};
     use crate::{Blend, BooleanOp, ChamferSecond, CheckLevel, Turn};
     fn says<T>(_name: &str, r: Result<T>) -> Option<T> {
         r.ok()
@@ -411,6 +412,7 @@ fn every_entry_point_answers() {
     says("split_sheet", a.split_sheet(&sheet));
     says("untrim_face", sheet.untrim_face(p(5.0, 5.0, 5.0), 0.1, Holes::All, true, false));
     says("extend_sheet", sheet.extend_sheet(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural));
+    says("extend_sheet_measured", sheet.extend_sheet_measured(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
     says("extend_distances_at_corners", sheet.extend_distances_at_corners(&[p(5.0, 0.0, 5.0)], 0.1, 1.0, Continuation::Natural));
     assert!(sheet.extend_distances_at_corners(&[], 0.1, 1.0, Continuation::Natural).is_err());
     assert!(a.extend_distances_at_corners(&[p(5.0, 10.0, 10.0)], 0.1, f64::NAN, Continuation::Natural).is_err());
