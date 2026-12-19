@@ -8211,6 +8211,85 @@ mod strip_step {
             .is_empty());
     }
 
+    /// A sheet's edges bound no material: there is no ball inside the body, so no corner of
+    /// it is planned, and its rounds are built as before. The sheet is the top, the front and
+    /// the right face of the box from 0 to 10; the top's and the front's edges with the right
+    /// face are rounded at 1, the crease between the top and the front left sharp, the same
+    /// three-edge vertex as the planned corner's. The rounds meet in a mitre in the plane
+    /// y + z = 10: each is a quarter cylinder of radius 1 from the mitre to the sheet's
+    /// border, 9 pi / 2 + 1 in area; the top and the front keep 9 x 10 each and the right
+    /// face 9 x 9: 263 + 9 pi in all. Before, the plan asked whether a sheet's edge is
+    /// concave, which is an error on an edge that bounds no material, and the round failed
+    /// with status 1001.
+    #[test]
+    fn two_rounds_meeting_at_a_sheet_s_corner_are_not_planned_and_build_as_before() {
+        use solidcore::blend::fillet_solver::p5::edge_bounds_material;
+        use solidcore::blend::joint_corner::{may_apply, plan};
+        use solidcore::query::api_queries::edge_closest_point;
+        use solidcore::Vec3;
+        use solidcore_ops::query::Query;
+        use solidcore_ops::trim::remove_faces;
+        const TANGENT: f64 = 0.034_906_585_039_886_59;
+        fixes();
+        let sheet = || {
+            let solid = make_box([0.0; 3], [10.0; 3]).unwrap();
+            let (record, order) = solid.to_record().unwrap();
+            let query = Query::new(&record);
+            let gone: Vec<usize> = [[5.0, 5.0, 0.0], [5.0, 10.0, 5.0], [0.0, 5.0, 5.0]]
+                .into_iter()
+                .map(|p| {
+                    let p = solidcore_record::Vec3 {
+                        x: p[0],
+                        y: p[1],
+                        z: p[2],
+                    };
+                    let at = query.faces_at(p, 1e-9);
+                    assert_eq!(at.len(), 1);
+                    at[0].1
+                })
+                .collect();
+            let sheet = remove_faces(&solid, &order, &gone).unwrap();
+            assert_eq!(sheet.counts().unwrap(), [3, 9, 7]);
+            sheet
+        };
+        let picks = [[10.0, 5.0, 10.0], [10.0, 0.0, 5.0]];
+        // the kernel's read: the picked edges bound no material, so there is nothing to plan,
+        // and the first read says so
+        let (k, mut b) = common::kernel_copy(&sheet());
+        let edges: Vec<_> = picks
+            .iter()
+            .map(|p| {
+                let p = Vec3::new(p[0], p[1], p[2]);
+                let found: Vec<_> = b
+                    .edge_list()
+                    .iter()
+                    .copied()
+                    .filter(|&e| {
+                        edge_closest_point(&k, &b, e, p)
+                            .is_ok_and(|near| near.closest.distance < 1e-6)
+                    })
+                    .collect();
+                assert_eq!(found.len(), 1, "{p:?}");
+                found[0]
+            })
+            .collect();
+        for &e in &edges {
+            assert!(!edge_bounds_material(&b, e).unwrap());
+        }
+        assert!(!may_apply(&k, &b, &edges, &[1.0]).unwrap());
+        assert!(plan(&k, &mut b, &edges, &[1.0], TANGENT)
+            .unwrap()
+            .is_empty());
+        // the rounds
+        let made = sheet();
+        let edges: Vec<usize> = picks.iter().map(|&p| edge_at(&made, p)).collect();
+        blend(&made, Blend::Round, &edges, &[1.0; 2], &[], Corners::Filled).unwrap();
+        assert_eq!(made.counts().unwrap()[0], 5);
+        let area = made.area(1e-8).unwrap();
+        let want = 263.0 + 9.0 * PI;
+        assert!((area - want).abs() <= 1e-6, "{area} for {want}");
+    }
+
     /// Past the radius up to which each chain alone is built (own1: chain A's second event,
     /// 2.6; own2: 65/32) the four edges are refused as too large, naming a radius that
     /// builds, the body as it was. Before: own1 was refused naming no size (0), or with the

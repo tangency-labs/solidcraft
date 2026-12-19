@@ -31,7 +31,9 @@
 //! **What is planned.** A vertex with exactly two picked edges, of one radius, both convex
 //! and neither closed; exactly one other edge at the vertex that is not smooth, convex,
 //! between two plane faces of which one bounds each picked edge; every remaining edge at the
-//! vertex smooth; every face of the side a plane or a circular cylinder. The ball's centre is
+//! vertex smooth; every face of the side a plane or a circular cylinder. The ball is inside
+//! the body, so the three edges bound material: a sheet's edges bound none, a sheet has no
+//! such corner, and nothing of it is planned. The ball's centre is
 //! on the line both planes' offsets share, and on a side face's offset: a root of a linear or
 //! a quadratic equation. A centre whose foot lies in a side face at the vertex makes the
 //! corner an ordinary one, which is not planned. Otherwise the skin is walked outward across
@@ -45,7 +47,7 @@ use crate::blend::fillet_executive::session::support_plan::{
     edge_line, face_quadric, locus_roots, Locus, Support, DIR_TOL,
 };
 use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
-use crate::blend::fillet_solver::p5::is_concave_edge;
+use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
 use crate::error::Result;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
@@ -316,6 +318,11 @@ fn corner_at(
         return Ok(None);
     };
     for e in [ea, eb, ex] {
+        // the ball is inside the body's material: an edge that bounds none (a sheet's) has no
+        // such corner, and no material side to be convex or concave on
+        if !edge_bounds_material(b, e)? {
+            return Ok(None);
+        }
         if test_manifold_tangent_rollover(k, b, e, tangent)?.0 || is_concave_edge(k, b, e)? {
             return Ok(None);
         }
@@ -436,8 +443,8 @@ fn corner_at(
 
 /// Whether [`plan`] can plan a corner of the edges `picked` at `sizes`, from the body's
 /// topology and its faces' classes alone: some vertex has exactly two picked edges, of one
-/// radius, and an edge that is not picked between two plane faces, one beside each. `false`
-/// says [`plan`] is empty; `true` says nothing of it.
+/// radius, that bound material, and an edge that is not picked between two plane faces, one
+/// beside each. `false` says [`plan`] is empty; `true` says nothing of it.
 ///
 /// # Errors
 /// Failures reading the B-rep or a face's surface.
@@ -468,6 +475,9 @@ pub fn may_apply(k: &Kernel, b: &Brep, picked: &[EdgeId], sizes: &[f64]) -> Resu
                 continue;
             };
             if size_of(ea).is_none() || size_of(ea) != size_of(eb) {
+                continue;
+            }
+            if !(edge_bounds_material(b, ea)? && edge_bounds_material(b, eb)?) {
                 continue;
             }
             let (Some(fa), Some(fb)) = (two_faces(b, ea)?, two_faces(b, eb)?) else {

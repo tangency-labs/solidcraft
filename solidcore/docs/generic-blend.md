@@ -771,11 +771,15 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   end face to the ball's contact with the skin. The plan is the kernel's
   (`blend/joint_corner.rs`: the ball's centre is a root on the line the two planes' offsets
   share, the skin walked outward a ring of faces at a time to the face that holds the
-  contact); ops rounds each chain on a copy of the body and intersects the copies. Where a
+  contact; the ball is inside the body, so only edges that bound material are planned, and
+  a sheet's rounds, whose edges bound none, are built as before); ops rounds each chain on a
+  copy of the body and intersects the copies. Where a
   chain alone is refused naming a size, that is the refusal; otherwise the corner is refused
   as too large, naming the radius under which the ball rests on the vertex's own faces. Tests:
   `two_rounds_whose_corner_ball_rests_past_a_smooth_edge_cross_in_their_mitre` and its
-  neighbours in `solidcore-ops/tests/tangent_rollover.rs`. Rails that cross only
+  neighbours in `solidcore-ops/tests/tangent_rollover.rs`, and
+  `two_rounds_meeting_at_a_sheet_s_corner_are_not_planned_and_build_as_before` there for a
+  sheet. Rails that cross only
   past the vertex along one edge, or behind it along both, are refused without being told
   apart.
 - **Swept.** Each round ends on its own section in the plane through the side edge square to its
