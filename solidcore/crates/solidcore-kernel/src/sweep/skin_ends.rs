@@ -520,8 +520,12 @@ fn prepared(
         Some(p) if p.len() == cur.len() => p.to_vec(),
         Some(_) => return Err(bad("one skinning parameter for each section")),
         None => {
-            let net: Vec<Vec<CPoint>> = cur.iter().map(|c| c.cpts().to_vec()).collect();
-            interp_params(&net, ParamMethod::ChordLength, DataDir::U)?
+            if let Some(pts) = crate::nurbs::srf_adv::p4::skin_sample_grid(cur)? {
+                interp_params(&pts, ParamMethod::ChordLength, DataDir::U)?
+            } else {
+                let net: Vec<Vec<CPoint>> = cur.iter().map(|c| c.cpts().to_vec()).collect();
+                interp_params(&net, ParamMethod::ChordLength, DataDir::U)?
+            }
         }
     };
     if ts.len() != cur.len() {
