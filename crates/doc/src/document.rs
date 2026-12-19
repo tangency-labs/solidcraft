@@ -6703,7 +6703,7 @@ define_default_feature_kinds!(
     Match => ("Match", "feature_name.Match", Some("cmd.surface_match")),
     Fair => ("Fair", "feature_name.Fair", Some("cmd.surface_fair")),
     Rebuild => ("Rebuild", "feature_name.Rebuild", Some("cmd.surface_rebuild")),
-    EditFace => ("Edit Face", "feature_name.EditFace", Some("cmd.surface_edit_face")),
+    EditFace => ("EditFace", "feature_name.EditFace", Some("cmd.surface_edit_face")),
     Morph => ("Morph", "feature_name.Morph", Some("cmd.surface.morph")),
     Stitch => ("Stitch", "feature_name.Stitch", Some("cmd.surface_stitch")),
     Thicken => ("Thicken", "feature_name.Thicken", Some("cmd.surface_thicken")),
