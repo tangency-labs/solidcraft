@@ -221,6 +221,21 @@ pub fn create_linear_sweep(
     cap_ends: bool,
 ) -> Result<Brep> {
     crate::profile::profile_scope!(k, "sweep::linear");
+    validate_linear_sweep_profile(k, curves_to_sweep)?;
+    create_linear_sweep_prevalidated(k, curves_to_sweep, sweep_dir, sweep_dist, cap_ends)
+}
+
+/// Checks that no individual profile curve crosses itself (a closed seam is allowed).
+///
+/// Rigidly carrying these curves preserves this verdict, so a piecewise sweep can
+/// validate once before constructing its translated or rotated sections.
+///
+/// # Errors
+/// Returns the curve solver's error or `InvalidInput` for a crossing curve.
+pub fn validate_linear_sweep_profile(
+    k: &mut Kernel,
+    curves_to_sweep: &[Option<&Curve>],
+) -> Result<()> {
     // A profile crossing itself remains crossed at every translated section.
     // Reuse the definition-based curve solver; a closed profile's seam is allowed.
     // A line, circle or arc cannot cross itself, so only other curves pay for the solve.
@@ -254,6 +269,22 @@ pub fn create_linear_sweep(
             }
         }
     }
+    Ok(())
+}
+
+/// Builds a linear sweep of a profile already checked by
+/// [`validate_linear_sweep_profile`], possibly carried by a rigid motion.
+/// Callers must validate the profile once before using this entry point.
+///
+/// # Errors
+/// Returns the same copy and construction errors as [`create_linear_sweep`].
+pub fn create_linear_sweep_prevalidated(
+    k: &mut Kernel,
+    curves_to_sweep: &[Option<&Curve>],
+    sweep_dir: Vec3,
+    sweep_dist: f64,
+    cap_ends: bool,
+) -> Result<Brep> {
     // Sweep copies of the inputs: CreateLinearSweep consumes the curves.
     let curve_copies = copy_curves_for_consuming_sweep(k, curves_to_sweep)?;
 
