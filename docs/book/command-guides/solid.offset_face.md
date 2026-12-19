@@ -24,6 +24,7 @@ Push faces of a solid in or out by a set distance, and the faces around them fol
 - **Do** remember a bore moves on the radius. To open a bore 0.010 in on the diameter, offset its wall -0.005 in.
 - **Do** watch the arrow before clicking OK. It shows which way the face will move.
 - **Do** type the unit with the number when the print uses another unit. In a millimetre design, typing 0.010 in enters 0.254 mm.
+- **Do** expect a warning when you move a flank of a modelled thread that does not run along a world axis (X, Y or Z), or whose groove does not start in a world plane, for example on a part turned about the thread's axis. Such a flank is moved as an approximation of its exact offset. A pattern or mirror that repeats the Offset Face warns the same way when a copy moves such a flank.
 - **Do** use Offset Face for a quick size change on a finished model, such as a stock allowance or a fit adjustment. If the size will change again, change the sketch or the feature instead, so the dimension lives where the print puts it.
 
 #### See also

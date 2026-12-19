@@ -875,3 +875,24 @@ fn an_unrelated_shared_menu_keeps_offscreen_history_virtualized() {
     assert_eq!(chips_painted(&rig, &during), chips_painted(&rig, &before));
     assert_eq!(QUIET_READS.with(Cell::get), 1);
 }
+
+#[test]
+fn horizontal_scrollbar_uses_four_point_lane_below_chips() {
+    let labels = many(40);
+    let mut rig = Rig::new(&labels, labels.len());
+    // The 44-point History bar has a 40-point inner strip. Chips span 6..34,
+    // leaving a two-point gap before the scrollbar at 36..40.
+    rig.rect = Rect::from_min_size(pos2(0.0, 100.0), vec2(300.0, 40.0));
+    rig.frame(Vec::new());
+    let first = rig.at("test:S0");
+    // Clicking two points above the bottom of the 28-point chip selects it.
+    assert_eq!(rig.click(pos2(first.x, first.y + 12.0)), vec![Action::Select { step: 1, modifiers: Modifiers::NONE }]);
+    // Drag inside the expanded target and outside the two-point idle bar.
+    let bar_y = rig.rect.bottom() - 3.0;
+    let start = pos2(rig.rect.left() + 20.0, bar_y);
+    let end = pos2(rig.rect.left() + 140.0, bar_y);
+    let actions = rig.drag(start, end);
+    assert!(actions.is_empty(), "dragging the scrollbar lane must not select or reorder steps: {actions:?}");
+    rig.frame(Vec::new());
+    assert!(rig.at("test:S0").x < first.x - 20.0, "dragging three points above the bottom scrolls the strip");
+}
