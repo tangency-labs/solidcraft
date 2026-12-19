@@ -3072,12 +3072,24 @@ impl Dialog {
     /// sweep's path may never be a curve of the profile's own sketch, so such a curve is
     /// never a valid pick for the path (#2216). `None` when the dialog is not a sweep's
     /// path input, or when the profile is not picked yet.
-    fn sweep_path_profile_sketch(&self, s: &Session) -> Option<u64> {
+    pub(crate) fn sweep_path_profile_sketch(&self, s: &Session) -> Option<u64> {
         let sweep = matches!(self.kind, Kind::Sweep { .. }) || matches!(self.kind, Kind::Surface(crate::dialogs_surface::Surf::Sweep(_)));
         if !sweep || self.active != 1 {
             return None;
         }
         crate::dialogs_sweep::profile_sketch(&self.inputs.first()?.items, s.active_sketch)
+    }
+
+    /// Inputs that take a whole run of sketch curves: paths, guide rails (including a loft's
+    /// centerline) and Surface Loft sections. A sweep's profile and direction are separate picks.
+    pub(crate) fn accepts_sketch_path(&self) -> bool {
+        use crate::dialogs_surface::Surf;
+        self.active_input().is_some_and(|input| input.accept & CURVES != 0)
+            && match self.kind {
+                Kind::Sweep { .. } | Kind::Surface(Surf::Sweep(_)) => self.active != 0,
+                Kind::Pipe { .. } | Kind::Loft { .. } | Kind::Surface(Surf::Loft { .. }) => true,
+                _ => false,
+            }
     }
 
     /// The selection a hit would add to the active input, given the face under the cursor
@@ -3344,8 +3356,8 @@ impl Dialog {
         self.restore_value_focus = true;
     }
 
-    /// A sketch clicked in the Browser or History while a profile-based feature form is open
-    /// (#6106): Profiles takes every profile of what was drawn (`drawn_profiles`), as when the
+    /// A sketch clicked in the Browser or History fills a path or rail with its curves.
+    /// Profiles takes every profile of what was drawn (`drawn_profiles`, #6106), as when the
     /// sketch is selected before the command starts. The island inside another profile's hole is
     /// left out, or it would fill the hole. Sweep and the surface Extrude, Revolve and Sweep take
     /// the sketch the same way (#7381); both lofts add its profiles as sections after the ones
@@ -3373,19 +3385,33 @@ impl Dialog {
                 | Kind::Sweep { .. }
                 | Kind::Surface(Surf::Extrude { .. } | Surf::Revolve { .. } | Surf::Sweep(_))
         );
-        if self.active != 0 || !(sections || one_sketch) || !self.inputs.first().is_some_and(|i| i.accept & PROFILES != 0) {
+        let takes_profiles = self.active == 0 && (sections || one_sketch) && self.active_input().is_some_and(|i| i.accept & PROFILES != 0);
+        if !takes_profiles && !self.accepts_sketch_path() {
             return false;
         }
         // A sweep's path is never in its profile's sketch (#2216): the sketch the path is already
         // drawn in is no profile for it, and the command would refuse the pair.
         let sweep = matches!(self.kind, Kind::Sweep { .. } | Kind::Surface(Surf::Sweep(_)));
         if sweep
+            && takes_profiles
             && self.inputs.get(1).is_some_and(|path| path.items.iter().any(|x| matches!(x, Sel::SketchCurve { sketch: Some(k), .. } if *k == id)))
         {
             return false;
         }
-        let profiles = sketch_profiles(s, id);
+        let profiles = if takes_profiles { sketch_profiles(s, id) } else { Vec::new() };
         if profiles.is_empty() {
+            // Surface Loft keeps taking closed profiles first. An open sketch adds its chains
+            // as further sections. A path or one rail replaces that row's previous picks.
+            if self.accepts_sketch_path() && self.sweep_path_profile_sketch(s) != Some(id) {
+                let curves = sketch_path_curves(s, id);
+                if curves.is_empty() {
+                    return false;
+                }
+                self.take_box(s, curves, sections && self.active == 0);
+                self.focus = true;
+                self.error = None;
+                return true;
+            }
             if matches!(self.kind, Kind::Revolve { .. })
                 && let Some(input) = self.inputs.first_mut()
             {
@@ -4339,6 +4365,18 @@ fn outermost_profiles(profiles: &[solidcraft_engine::sketch::Profile]) -> impl I
     };
     let holes: Vec<Vec<String>> = profiles.iter().flat_map(|p| p.hole_curves.iter().map(|h| key(h))).collect();
     (0..profiles.len()).filter(move |&i| profiles.get(i).is_some_and(|p| !holes.contains(&key(&p.outer_curves))))
+}
+
+/// Curves a whole sketch contributes to a path. The sketch row is available even if the sketch
+/// itself is hidden. Leave out construction geometry and individual hidden references.
+pub(crate) fn sketch_path_curves(s: &Session, id: u64) -> Vec<Sel> {
+    let st = crate::open_meshing::session_world(s);
+    let Some(ss) = st.sketch(id) else { return Vec::new() };
+    let sk = &ss.sketch;
+    let shown = solidcraft_engine::view::sketch_curves_visible(sk);
+    let planar = sk.curves.iter().zip(shown).filter(|(c, visible)| *visible && !c.construction && !c.centerline && !c.infinite).map(|(c, _)| &c.id);
+    let wires = sk.wires.iter().filter(|w| selection::path_wire(sk, w)).map(|w| &w.id);
+    planar.chain(wires).map(|curve| selection::curve_pick(curve, id, s.active_sketch)).collect()
 }
 
 /// The Profiles picks a whole sketch `id` stands for (`drawn_profiles`); none when it is no sketch.

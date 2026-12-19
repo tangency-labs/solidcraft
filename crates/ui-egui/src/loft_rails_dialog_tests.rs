@@ -140,6 +140,44 @@ fn sketch_at(h: &mut Harness, name: &str, z: i32, draw: &[(&str, serde_json::Val
     h.app.session.doc.find_feature(name).unwrap().id
 }
 
+#[test]
+fn browser_sketches_fill_loft_rails_centerlines_and_open_surface_sections() {
+    let mut h = Harness::new();
+    let (base, top, rail) = setup(&mut h);
+    let center = sketch_at(
+        &mut h,
+        "Center",
+        0,
+        &[("sketch.options", json!({"sketch_3d":true})), ("sketch.line3d", json!({"points":[[0,0,0],[0,0,20],[0,0,40]]}))],
+    );
+    let wires = h.app.session.doc.sketch(center).unwrap().wires.iter().map(|w| w.id.clone()).collect::<Vec<_>>();
+    for command in ["solid.loft", "surface.loft"] {
+        let mut d = crate::dialogs::Dialog::for_command(&h.app, command).unwrap();
+        d.active = 0;
+        for sketch in [base, top] {
+            assert!(d.pick_sketch(&h.app.session, sketch));
+        }
+        d.active = 1;
+        assert!(d.pick_sketch(&h.app.session, rail));
+        let commands = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+        assert_eq!(commands[0].1["rails"], json!([{"sketch":rail,"curves":["out"]}]));
+        if let Kind::Loft { rail_type, .. } = &mut d.kind {
+            *rail_type = crate::dialogs_sweep::rail_type_index(true);
+            assert!(d.pick_sketch(&h.app.session, center));
+            let commands = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+            assert_eq!(commands[0].1["centerline"], json!({"sketch":center,"curves":wires}));
+        } else {
+            d.active = 0;
+            d.inputs[0].items.clear();
+            for sketch in [rail, center, rail] {
+                assert!(d.pick_sketch(&h.app.session, sketch));
+            }
+            let commands = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+            assert_eq!(commands[0].1["sections"], json!([{"sketch":rail,"curves":["out"]},{"sketch":center,"curves":wires}]));
+        }
+    }
+}
+
 /// Two sections can come from one sketch (#8221): Surface Loft from one line of `A`, over `B`'s,
 /// back to `A`'s other line makes three sections in pick order, and an edit keeps them.
 #[test]
