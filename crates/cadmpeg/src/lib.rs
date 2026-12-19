@@ -432,6 +432,47 @@ pub struct ExportOptions {
     pub physics: bool,
     /// OpenUSD: each body as its mesh alone, without its exact shape (B-rep).
     pub meshes_only: bool,
+    /// OpenUSD: how the physics is written, when [`Self::physics`] asks for it.
+    pub simulation: Simulation,
+    /// OpenUSD: the root prim's name. Default: the design's name, else the file's stem.
+    pub root_name: Option<String>,
+    /// OpenUSD: name each placement after its component when the component is placed once, rather
+    /// than after the placement (`Arm` rather than `Arm_1`).
+    pub component_names: bool,
+}
+
+/// How a motion link between two joints is written in an OpenUSD physics export.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CouplingForm {
+    /// A mimic constraint on the follower joint (`PhysxMimicJointAPI`), which keeps the coupling
+    /// inside the articulation: Newton and PhysX both read it.
+    Mimic,
+    /// A PhysX gear or rack-and-pinion joint beside the articulation, as physics exports always
+    /// wrote them.
+    #[default]
+    Joint,
+}
+
+/// How a design's physics is written for a simulator.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Simulation {
+    /// The grounded placements are not fixed to the world: the robot floats, its articulation
+    /// rooted where the grounding put it.
+    pub floating_base: bool,
+    /// A `PhysicsScene` is written (gravity), which an asset loaded into a simulator's own scene
+    /// leaves out.
+    pub scene: bool,
+    /// How motion links are written.
+    pub couplings: CouplingForm,
+    /// How far past its leader's range a follower's limits reach (degrees for a revolute
+    /// follower, mm for a slider), so that the leader's own limit always stops the pair first.
+    pub follower_margin: f64,
+}
+
+impl Default for Simulation {
+    fn default() -> Self {
+        Simulation { floating_base: false, scene: true, couplings: CouplingForm::Joint, follower_margin: 0.0 }
+    }
 }
 
 /// Which bodies of a model [`export`] reads the mesh of.

@@ -606,12 +606,18 @@ pub struct CadmpegOptions {
     /// OpenUSD: each body as its mesh alone, without its exact shape (B-rep), for a file a
     /// viewer or a game engine shows rather than a CAD program edits.
     pub meshes_only: bool,
+    /// OpenUSD: how the physics is written for a simulator.
+    pub simulation: Simulation,
+    /// OpenUSD: the root prim's name. Default: the design's name.
+    pub root_name: Option<String>,
+    /// OpenUSD: each placement of a component placed once is named after the component.
+    pub component_names: bool,
     /// STEP: omit the trailing `:1`, `:2`, ... occurrence index suffix on exported assembly
     /// occurrence names (#31153).
     pub omit_instance_suffix: bool,
 }
 
-pub use solidcraft_cadmpeg::{DecalPlan, OpticsPlan, SurfaceMap, SurfacePlan};
+pub use solidcraft_cadmpeg::{CouplingForm, DecalPlan, OpticsPlan, Simulation, SurfaceMap, SurfacePlan};
 
 impl CadmpegOptions {
     /// Whether an export of `bodies` (all when empty) of `doc` writes the physics
