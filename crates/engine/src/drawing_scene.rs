@@ -568,6 +568,26 @@ fn nearest_indexed_stroke<'a>(items: impl Iterator<Item = (usize, &'a Item)>, po
     found
 }
 
+/// Every stroke of `items` within `band_mm` of `point_mm`, nearest first, and how far each is: of two as
+/// near, the one painted later first. The first is [`nearest_stroke`]'s.
+fn strokes_in_band<'a>(items: impl Iterator<Item = (usize, &'a Item)>, point_mm: Vec2, band_mm: f64) -> Vec<(usize, f64)> {
+    let mut found: Vec<(usize, f64)> = Vec::new();
+    for (at, item) in items {
+        let Item::Stroke { path, .. } = item else { continue };
+        let nearest = path
+            .iter()
+            .filter(|seg| seg.bounds().inflated(band_mm).contains(point_mm))
+            .map(|seg| seg.point_at(seg.closest_param(point_mm)).dist(point_mm))
+            .filter(|distance| *distance <= band_mm)
+            .min_by(f64::total_cmp);
+        if let Some(distance) = nearest {
+            found.push((at, distance));
+        }
+    }
+    found.sort_by(|(a, near_a), (b, near_b)| near_a.total_cmp(near_b).then(b.cmp(a)));
+    found
+}
+
 /// A line of a view on a sheet ([`line_at`]): the body that drew it and what of the body.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LineHit {
@@ -602,6 +622,17 @@ pub fn line_shown_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) 
 
 /// [`line_at`], drawing the sheet's views out of date first when `draw`, else leaving them out.
 fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool) -> Result<Option<LineHit>> {
+    Ok(lines_in(s, sheet, point_mm, band_mm, draw)?.into_iter().next())
+}
+
+/// Every line of the view under `point_mm` within `band_mm`, nearest first (the first is [`line_at`]'s),
+/// drawing the sheet's views out of date first when `draw`. A filleted edge draws strokes almost on top
+/// of each other, so a tool that can use only some of them (Center Mark) takes the nearest it can.
+pub fn lines_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool) -> Result<Vec<LineHit>> {
+    lines_in(s, sheet, point_mm, band_mm, draw)
+}
+
+fn lines_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool) -> Result<Vec<LineHit>> {
     let d = s.drawing(CMD)?.clone();
     let answer = if draw {
         extract(s, sheet)?;
@@ -611,33 +642,37 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
         extract(s, sheet)?
     };
     let views: Vec<SheetObject> = answer.objects.iter().filter(|o| o.kind == ObjectKind::View).copied().collect();
-    let Some(view) = hit(&views, point_mm, band_mm).map(|h| h.object) else { return Ok(None) };
+    let Some(view) = hit(&views, point_mm, band_mm).map(|h| h.object) else { return Ok(Vec::new()) };
     // Following the pointer, a view out of date has no lines until it is drawn beside the window.
     // A drawing held until it is updated draws nothing meanwhile: there, as for a click, the lines
     // picked are those the view shows, of the model as it was.
     let drawing_soon = !draw && !held(s, &d) && answer.stale.contains(&view);
     if drawing_soon || !answer.views.iter().any(|v| v.view == view && v.status == Status::Drawn) {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let centre = views_on(s, &d, sheet)?.into_iter().find(|(id, ..)| *id == view).map(|(.., centre)| centre);
-    let (Some(centre), Some(entry)) = (centre, s.drawing_scenes.views.get(&view)) else { return Ok(None) };
-    let Drawn { group: Some(group), owners: Some(owners), .. } = &entry.drawn else { return Ok(None) };
+    let (Some(centre), Some(entry)) = (centre, s.drawing_scenes.views.get(&view)) else { return Ok(Vec::new()) };
+    let Drawn { group: Some(group), owners: Some(owners), .. } = &entry.drawn else { return Ok(Vec::new()) };
     // The group is centred on the view, as it was drawn.
     // Break marks and section outlines can touch a genuine model edge. Only strokes with a
     // model source compete for a model pick, even when a decoration is painted over that edge.
     let pickable = group.items.iter().enumerate().filter(|(at, _)| owners.items.get(*at).is_some_and(Option::is_some));
-    let Some((at, distance_mm)) = nearest_indexed_stroke(pickable, point_mm - centre, band_mm) else { return Ok(None) };
-    let Some((body, source)) = owners.items.get(at).copied().flatten().and_then(|(shown, source)| Some((owners.bodies.get(shown)?.clone(), source)))
-    else {
-        return Ok(None);
-    };
-    let path = match group.items.get(at) {
-        // Moved as the sheet draws it ([`moved`]).
-        Some(Item::Stroke { path, .. }) => shifted(path, centre),
-        _ => Vec::new(),
-    };
     let turn = crate::drawing_dimension_paper::Turn::of(entry.view.rotation);
-    Ok(Some(LineHit { view, body, source, distance_mm, path, turn }))
+    let mut lines = Vec::new();
+    for (at, distance_mm) in strokes_in_band(pickable, point_mm - centre, band_mm) {
+        let Some((body, source)) =
+            owners.items.get(at).copied().flatten().and_then(|(shown, source)| Some((owners.bodies.get(shown)?.clone(), source)))
+        else {
+            continue;
+        };
+        let path = match group.items.get(at) {
+            // Moved as the sheet draws it ([`moved`]).
+            Some(Item::Stroke { path, .. }) => shifted(path, centre),
+            _ => Vec::new(),
+        };
+        lines.push(LineHit { view, body, source, distance_mm, path, turn });
+    }
+    Ok(lines)
 }
 
 /// A place of a flat pattern view's flat under a point (#19754): a straight edge, a bend line or a
