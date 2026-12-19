@@ -3311,8 +3311,8 @@ fn turnable(b: &Brep, attributes: &PropertyAttributes<'_>) -> Result<bool> {
 /// summands recorded on `terms`. Not upstream (#33013): where its face summands' volumes
 /// cancel ([`cancelling_turn`]), the body is measured on a copy turned so it is thin along z
 /// ([`turned_pass`]), and that measure, turned back, is the body's: the first pass only
-/// decides that the body is measured turned. A failure of the turned measure is the body's
-/// failure.
+/// decides that the body is measured turned. Where the turned measure fails (other than a
+/// cancel or a spent work budget, which stop the measure), the first pass's is kept.
 #[allow(clippy::too_many_arguments)] // brep_properties_in_box's inputs and the record
 fn properties_in_box(
     k: &Kernel,
@@ -3344,7 +3344,7 @@ fn properties_in_box(
         Some(turn) => {
             k.work_counters.add_mass_turned_pass();
             let mut second = terms.as_ref().map(|_| Vec::new());
-            let turned = turned_pass(
+            match turned_pass(
                 k,
                 b,
                 turn,
@@ -3354,8 +3354,13 @@ fn properties_in_box(
                 attributes,
                 bbox,
                 second.as_mut(),
-            )?;
-            (turned, second)
+            ) {
+                Ok(turned) => (turned, second),
+                // A stop the caller asked for stops the measure; any other failure of the
+                // turned copy leaves the body its first pass's measure, as before the turn.
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => (total, first),
+            }
         }
         None => (total, first),
     };
@@ -5043,6 +5048,57 @@ mod tests {
                 p.volume
             );
         }
+    }
+
+    /// A disc 2000 across and 0.01 thick, turned about x by the 3-4-5 rotation, is measured
+    /// again turned thin along z. A work budget spent in that second pass stops the measure
+    /// as out of fuel: only failures other than a stop keep the first pass's measure.
+    #[test]
+    fn a_work_budget_spent_in_the_turned_pass_stops_the_measure() {
+        let about_x = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.6, -0.8, 0.0],
+            [0.0, 0.8, 0.6, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let measure = |cancel: crate::kernel::CancelToken| {
+            let mut k = Kernel::default();
+            let mut b = crate::primitive::api_primitives::create_cylinder(
+                &mut k,
+                Point3::new(5.0, -3.0, 2.0),
+                1000.0,
+                0.01,
+            )
+            .unwrap();
+            transform_matrix(&mut k, &mut b, &about_x, false).unwrap();
+            let bbox = crate::query::api_queries::brep_bounding_box(&k, &b, true).unwrap();
+            let store = no_attributes();
+            let attrs = PropertyAttributes {
+                store: &store,
+                key_of: &|_| ObjectKey(0),
+            };
+            k.work_counters.reset();
+            k.cancel = Some(cancel.clone());
+            let p = brep_properties_in_box(
+                &k,
+                &mut b,
+                1e-8,
+                bbox.mid(),
+                MassPropertyBehavior::default(),
+                &attrs,
+                &bbox,
+            );
+            (p, k.work_counters.mass_turned_passes(), cancel.polls().unwrap())
+        };
+        let (whole, turned, polls) = measure(crate::kernel::CancelToken::after_polls(u64::MAX));
+        let exact = std::f64::consts::PI * 1000.0 * 1000.0 * 0.01;
+        let whole = whole.unwrap();
+        assert_eq!(turned, 1);
+        assert!((whole.volume - exact).abs() <= 1e-6 * exact, "volume {}", whole.volume);
+        // the last poll is the turned pass's
+        let (spent, turned, _) = measure(crate::kernel::CancelToken::with_fuel(polls - 1));
+        assert_eq!(turned, 1);
+        assert!(spent.as_ref().is_err_and(SolidError::is_out_of_fuel), "{spent:?}");
     }
 
     /// #27205: a cylinder of radius 0.0075 and height 0.015 based at (1e5, -2e5, 5e4), 1.5e7
