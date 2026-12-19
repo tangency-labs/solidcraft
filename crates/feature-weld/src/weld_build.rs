@@ -37,7 +37,7 @@ use solidcraft_kernel::{Body, Contour, FillOptions, KernelError};
 use crate::up_to;
 use crate::weld::{WeldPick, WeldRecord, WeldSettings};
 use crate::weld_edge::{EdgeAsked, EdgeCorner, EdgeEnd, EdgeFace, EdgeNotice, EdgeRefusal, EdgeSide, edge_weld_found_as};
-use crate::weld_fillet::{Fillet, FilletFace, FilletNotice, FilletPick, FilletSize, FilletWeld, Row, fillet_weld};
+use crate::weld_fillet::{Fillet, FilletFace, FilletNotice, FilletPick, FilletSize, FilletWeld, Row, TubeZone, fillet_weld};
 use crate::weld_fillet_apart::{fillet_weld_between, fillet_weld_between_joints};
 use crate::weld_flare::{FlareRefusal, rod_on_plate, rounds_side_by_side};
 use crate::weld_fusion::{FusionRefusal, FusionShape, FusionWeld, fusion_seam_site, fusion_weld};
@@ -133,6 +133,16 @@ fn corner_words(joint: usize, angle: f64) -> String {
     format!("the path turns a sharp corner at joint {joint} by {:.1}°: a seam wheel cannot follow it, the band is rounded there", angle.to_degrees())
 }
 
+/// Where round a tube on a tube an angle notice lies, as words after the angle (none off a tube).
+fn zone_words(zone: Option<TubeZone>) -> &'static str {
+    match zone {
+        None => "",
+        Some(TubeZone::Heel) => " (the tube joint's heel)",
+        Some(TubeZone::Side) => " (the tube joint's side)",
+        Some(TubeZone::Toe) => " (the tube joint's toe)",
+    }
+}
+
 /// What a weld's builder had to say about it, in its words: sizes in mm to two decimals, angles in
 /// degrees. The one source of these words: `weld.status` reports them, and the Weld panel's notices
 /// section shows them (#24180 W83).
@@ -152,17 +162,37 @@ impl std::fmt::Display for WeldNotice {
                     };
                     write!(f, "joint {joint}: {whose} height {height:.2} mm passes {source}'s limit of {limit:.2} mm for this weld's face width")
                 }
-                FilletNotice::AngleOutsideStandard { joint, degrees, band, source } => write!(
+                FilletNotice::AngleOutsideStandard { joint, degrees, band, source, zone } => write!(
                     f,
-                    "the faces of joint {joint} meet at {degrees:.1}°, outside the {:.0} to {:.0}° {source} gives for a fillet weld: \
+                    "the faces of joint {joint} meet at {degrees:.1}°{}, outside the {:.0} to {:.0}° {source} gives for a fillet weld: \
                      the bead builds on the real faces all the same",
-                    band[0], band[1]
+                    zone_words(*zone),
+                    band[0],
+                    band[1]
                 ),
-                FilletNotice::AngleOutsidePreparation { joint, degrees, band, source } => write!(
+                FilletNotice::AngleOutsidePreparation { joint, degrees, band, source, zone } => write!(
                     f,
-                    "the faces of joint {joint} meet at {degrees:.1}°, outside the {:.0} to {:.0}° {source} recommends for a T welded \
+                    "the faces of joint {joint} meet at {degrees:.1}°{}, outside the {:.0} to {:.0}° {source} recommends for a T welded \
                      from one side: advice on the preparation, not a strength problem",
-                    band[0], band[1]
+                    zone_words(*zone),
+                    band[0],
+                    band[1]
+                ),
+                FilletNotice::BranchPastPrequalified { joint, beta, limit, source } => write!(
+                    f,
+                    "joint {joint} is a branch tube on a main tube with a diameter ratio of {beta:.2}, past the {limit:.2} {source} \
+                     prequalifies a fillet weld for: the weld builds all the same"
+                ),
+                FilletNotice::StopsPastFilletAngle { joint, degrees, zone, source } => write!(
+                    f,
+                    "the bead on joint {joint} stops where the tubes' faces open past {degrees:.1}°{}: beyond it a groove weld is \
+                     needed ({source})",
+                    zone_words(Some(*zone))
+                ),
+                FilletNotice::StopsWhereLegLeavesFace { joint, degrees, zone } => write!(
+                    f,
+                    "the bead on joint {joint} stops where a leg runs off its face, the faces meeting at {degrees:.1}°{}",
+                    zone_words(Some(*zone))
                 ),
                 FilletNotice::StopsAtPartEnd { joint, length, edge_length } => write!(
                     f,

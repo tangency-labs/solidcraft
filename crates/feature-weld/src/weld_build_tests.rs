@@ -1261,9 +1261,34 @@ fn notices_say_what_they_build_with_in_the_builders_words() {
             joint: 2,
             degrees: 120.0,
             band: [60.0, 100.0],
-            source: "ISO 5817"
+            source: "ISO 5817",
+            zone: None
         })),
         want
+    );
+    // round a tube on a tube: the zone the angle lies in, and where the bead stops
+    use crate::weld_fillet::{FilletNotice, TubeZone};
+    assert_eq!(
+        said(&WeldNotice::Fillet(FilletNotice::AngleOutsideStandard {
+            joint: 2,
+            degrees: 130.0,
+            band: [60.0, 120.0],
+            source: "ISO 5817",
+            zone: Some(TubeZone::Toe)
+        })),
+        "the faces of joint 2 meet at 130.0° (the tube joint's toe), outside the 60 to 120° ISO 5817 gives for a fillet weld: the bead builds on the real faces all the same"
+    );
+    assert_eq!(
+        said(&WeldNotice::Fillet(FilletNotice::BranchPastPrequalified { joint: 3, beta: 0.9, limit: 0.8, source: "AWS D1.1" })),
+        "joint 3 is a branch tube on a main tube with a diameter ratio of 0.90, past the 0.80 AWS D1.1 prequalifies a fillet weld for: the weld builds all the same"
+    );
+    assert_eq!(
+        said(&WeldNotice::Fillet(FilletNotice::StopsPastFilletAngle { joint: 1, degrees: 135.0, zone: TubeZone::Toe, source: "AWS D1.1" })),
+        "the bead on joint 1 stops where the tubes' faces open past 135.0° (the tube joint's toe): beyond it a groove weld is needed (AWS D1.1)"
+    );
+    assert_eq!(
+        said(&WeldNotice::Fillet(FilletNotice::StopsWhereLegLeavesFace { joint: 1, degrees: 40.0, zone: TubeZone::Heel })),
+        "the bead on joint 1 stops where a leg runs off its face, the faces meeting at 40.0° (the tube joint's heel)"
     );
     // a fillet past the standard's face width: the one arc's, and each half's (W23)
     assert_eq!(
