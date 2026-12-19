@@ -734,20 +734,35 @@ fn move_features_refuses_a_move_that_would_break_a_feature() {
     }
 }
 
-/// A hole placed from the design's origin moved into a component placed 100 mm along X would
-/// move with that placement (#34880 review): the move is refused, naming the hole, and changes
-/// nothing; the same hole moves when the component is placed where the design is.
+/// A hole placed from the design's origin, moved with its block into a component placed 100 mm
+/// along X (#34880 review): it stays where it was in the world, its offset unchanged, because its
+/// reference carries the move's frame; without it the hole would follow the placement and leave
+/// the block. A Move of the component's body afterwards still carries the hole with it.
 #[test]
-fn move_features_refuses_a_hole_placed_from_the_origin_into_a_placed_component() {
+fn move_features_keeps_a_hole_placed_from_the_origin_in_the_world() {
     let (mut s, part) = block_and_part();
-    run(&mut s, "solid.hole", json!({"position": [5, 5, 5], "diameter": 2, "name": "H", "references": [{"origin": true, "offset": [5, 5]}]}));
-    let (before, steps) = (s.doc.to_json(), s.undo.len());
-    let e = s.execute("component.move_features", &json!({"features": ["S", "Extrude1", "Top", "H"], "component": part})).unwrap_err().to_string();
-    assert!(e.contains("H is placed from the design's origin"), "{e}");
-    assert_eq!((s.doc.to_json(), s.undo.len()), (before, steps));
-    let unplaced = run(&mut s, "component.create", json!({"name": "Here", "activate": false}))["component"].as_u64().unwrap();
-    let r = run(&mut s, "component.move_features", json!({"features": ["S", "Extrude1", "Top", "H"], "component": unplaced}));
+    run(&mut s, "solid.hole", json!({"position": [3, 3, 5], "diameter": 2, "name": "H", "references": [{"origin": true, "offset": [5, 5]}]}));
+    let bored = |s: &Session, p: Vec3| {
+        s.world_state().unwrap().bodies.iter().all(|b| b.body.classify_point(p).unwrap() != solidcraft_kernel::PointClass::Inside)
+    };
+    assert!(bored(&s, Vec3::new(5.0, 5.0, 3.0)) && !bored(&s, Vec3::new(7.0, 5.0, 3.0)), "the bore is at (5, 5) before the move");
+    let corners = world_corners(&s);
+    let r = run(&mut s, "component.move_features", json!({"features": ["S", "Extrude1", "Top", "H"], "component": part}));
     assert_eq!(r["moved"], json!(["S", "Extrude1", "Top", "H"]), "{r}");
+    assert_eq!(world_corners(&s), corners, "the block is where it was");
+    assert!(bored(&s, Vec3::new(5.0, 5.0, 3.0)) && !bored(&s, Vec3::new(7.0, 5.0, 3.0)), "the bore is still at (5, 5) in the world");
+    let h = s.doc.find_feature("H").unwrap();
+    match &h.kind {
+        FeatureKind::Hole { references, .. } => {
+            assert_eq!(
+                references[0].circle.as_ref().map(|c| (c.x.to_string(), c.y.to_string())),
+                Some(("5".into(), "5".into())),
+                "the offset is as written"
+            );
+            assert!(references[0].datum_frame.is_some(), "the reference carries the move's frame");
+        }
+        k => panic!("{k:?}"),
+    }
 }
 
 #[test]

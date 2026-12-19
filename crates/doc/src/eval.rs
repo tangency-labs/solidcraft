@@ -19612,6 +19612,14 @@ fn with_references(
     if references.is_empty() {
         return Ok(at);
     }
+    // The origin and axes where a move into another component left them (#34880 review), then
+    // carried by the Moves after the hole.
+    let framed = references.iter().find_map(|r| r.datum_frame);
+    let both = match (carry, framed.as_ref()) {
+        (Some(c), Some(m)) => Some(crate::mat_mul(c, m)),
+        (c, m) => c.or(m).copied(),
+    };
+    let carry = both.as_ref();
     // A reference circle (#18047): the centre is its centre, moved by the offset.
     if let [r] = references
         && let Some(o) = &r.circle

@@ -5419,6 +5419,12 @@ pub struct HoleReference {
     pub circle: Option<CircleOffset>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub datum: Option<HoleDatum>,
+    /// (#34880 review) Where the design's origin and axes lie for a `datum` reference, in its
+    /// feature's component frame: set when the feature is moved into a component placed
+    /// elsewhere, so the hole keeps its place in the world while its offset or distance stay as
+    /// written (as a box's `turn` keeps a box's). `None`: the component's own origin and axes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datum_frame: Option<crate::Mat>,
 }
 
 /// The design's own datums a hole (or a cylinder's base) can be placed from instead of an edge

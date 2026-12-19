@@ -63,28 +63,6 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let to_dest = mat_inverse(&s.doc.component_transform(dest)).ok_or_else(|| bad(cmd, "the target component's frame is not invertible"))?;
-    // A hole, cylinder or cone placed from the design's origin or an axis (#33236) is placed in its
-    // component's own frame: moved into a component placed elsewhere, its centre would move by
-    // that placement. Re-expressing its offsets there needs the face's frame, which this move does
-    // not work out yet, so it is refused, named, before anything changes (#34880 review).
-    if let Some(f) = moved.iter().find(|f| {
-        let delta = mat_mul(&to_dest, &s.doc.component_transform(f.component));
-        let datum = match &f.kind {
-            FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. } => {
-                references.iter().any(|r| r.datum.is_some())
-            }
-            _ => false,
-        };
-        datum && !is_identity(&delta)
-    }) {
-        return Err(bad(
-            cmd,
-            format!(
-                "{} is placed from the design's origin or an axis, which would move it in a component placed elsewhere; place it from edges first, then move it",
-                f.name
-            ),
-        ));
-    }
     let dest_path = s.doc.first_path(dest);
     let before_errors: BTreeMap<u64, bool> = s.doc.features.iter().map(|f| (f.id, s.model.result(f.id).is_some_and(|r| r.error.is_some()))).collect();
 
@@ -102,6 +80,16 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => {}
             }
             f.kind.transform_geometry(&delta);
+            // A hole, cylinder or cone placed from the design's origin or an axis (#33236) keeps
+            // that origin where it was in the world: its references carry the move's frame, so
+            // the offsets and distances stay as written (#34880 review).
+            if let FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. } =
+                &mut f.kind
+            {
+                for r in references.iter_mut().filter(|r| r.datum.is_some()) {
+                    r.datum_frame = Some(r.datum_frame.map_or(delta, |m| mat_mul(&delta, &m)));
+                }
+            }
         }
         if let Some(m) = f.profile_frame
             && let Some(sketch_id) = f.kind.constructor_profile_sketch()

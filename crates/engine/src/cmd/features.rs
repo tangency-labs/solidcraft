@@ -8465,6 +8465,7 @@ fn hole_reference_params(s: &Session, p: &Value, cmd: &str) -> Result<Vec<solidc
                 distance: "0".into(),
                 circle: Some(solidcraft_doc::CircleOffset { x, y }),
                 datum,
+                datum_frame: None,
             });
             continue;
         }
@@ -8477,7 +8478,7 @@ fn hole_reference_params(s: &Session, p: &Value, cmd: &str) -> Result<Vec<solidc
         };
         let distance = expr(r, "distance").ok_or_else(|| bad(cmd, format!("`references[{i}].distance` {}", expr_problem(r.get("distance")))))?;
         check_expr(s, &distance, Kind::Length, cmd, "references")?;
-        out.push(solidcraft_doc::HoleReference { edge: Position(edge), distance, circle: None, datum });
+        out.push(solidcraft_doc::HoleReference { edge: Position(edge), distance, circle: None, datum, datum_frame: None });
     }
     Ok(out)
 }
