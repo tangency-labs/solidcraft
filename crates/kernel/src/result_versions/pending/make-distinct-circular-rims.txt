@@ -1,1 +1,0 @@
-make: internal sweep booleans resolve distinct concentric rims within the contact tolerance (#29913)
