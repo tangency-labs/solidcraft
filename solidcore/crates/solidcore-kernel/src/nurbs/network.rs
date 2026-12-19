@@ -2491,17 +2491,57 @@ pub fn network_surface(
     v: Vec<NetworkCurve>,
     tol: Tolerances,
 ) -> Result<std::result::Result<BSplineSurface, NetworkSurfaceRefusal>> {
+    Ok(network_surface_with_sides(k, u, v, tol)?.map(|(s, _)| s))
+}
+
+/// [`network_surface`] with the curves at the surface's sides, as the network placed them
+/// ([`NetworkSides`]): which curves a caller proves the sides on, and whether the surface is
+/// closed round.
+///
+/// # Errors
+///
+/// As [`network_surface`].
+pub fn network_surface_with_sides(
+    k: &Kernel,
+    u: Vec<NetworkCurve>,
+    v: Vec<NetworkCurve>,
+    tol: Tolerances,
+) -> Result<std::result::Result<(BSplineSurface, NetworkSides), NetworkSurfaceRefusal>> {
     surface_within(k, u, v, tol, FOLD_EXTRA_CELLS)
 }
 
-/// [`network_surface`] with `extra` cells of the fold check's work ([`check_folds`]).
+/// The curves at the sides of a network surface, after the network has ordered, oriented and
+/// (where a direction's curves are closed, or carry the conditions) swapped its curves: the
+/// surface's u runs along its u-curves, which are at `v` = its first and last parameter, and
+/// its v along the v-curves, at `u` = its first and last. A caller proves the sides on these
+/// curves, and reads whether the surface is closed round from here rather than from the
+/// curves' geometry, so that the two never disagree (a curve whose ends are within the
+/// crossing tolerance is a ring here, whatever its ends' topology says).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetworkSides {
+    /// The u-curves are rings round a tube: the surface is periodic in u, its seam at u's first
+    /// and last parameter (one curve), and its two sides along u are rings, each closed on
+    /// itself.
+    pub closed: bool,
+    /// The first and last u-curve (along the v-curves, or as given in a loft): the sides at the
+    /// first and last v. A point stands for a side collapsed to it; with one u-curve, both are
+    /// that curve.
+    pub u_ends: [CurveId; 2],
+    /// The first and last v-curve (along the u-curves): the sides at the first and last u. On a
+    /// closed surface both are the seam curve, the first v-curve (the other v-curves lie
+    /// inside); `None` where there are no v-curves (a loft: its sides there are the curves'
+    /// ends, or, round rings, the seam through their starts).
+    pub v_ends: Option<[CurveId; 2]>,
+}
+
+/// [`network_surface_with_sides`] with `extra` cells of the fold check's work ([`check_folds`]).
 fn surface_within(
     k: &Kernel,
     u: Vec<NetworkCurve>,
     v: Vec<NetworkCurve>,
     tol: Tolerances,
     extra: usize,
-) -> Result<std::result::Result<BSplineSurface, NetworkSurfaceRefusal>> {
+) -> Result<std::result::Result<(BSplineSurface, NetworkSides), NetworkSurfaceRefusal>> {
     match build(k, u, v, tol, extra) {
         Ok(s) => Ok(Ok(s)),
         Err(Stop::Refused(r)) => Ok(Err(r)),
@@ -2515,7 +2555,7 @@ fn build(
     v: Vec<NetworkCurve>,
     tol: Tolerances,
     extra: usize,
-) -> Step<BSplineSurface> {
+) -> Step<(BSplineSurface, NetworkSides)> {
     if !(tol.cross > 0.0 && tol.cross.is_finite() && tol.fit > 0.0 && tol.fit.is_finite()) {
         return Err(Stop::Failed(bad("the tolerances must be positive")));
     }
@@ -2875,6 +2915,16 @@ fn build(
         }
     }
 
+    let ends = |ts: &[Track]| Some([ts.first()?.id, ts.last()?.id]);
+    let Some(u_ends) = ends(&us) else {
+        return refuse(NetworkSurfaceRefusal::TooFewCurves);
+    };
+    let v_ends = ends(&vs).map(|[first, last]| [first, if closed { first } else { last }]);
+    let sides = NetworkSides {
+        closed,
+        u_ends,
+        v_ends,
+    };
     let network = Network {
         x,
         ubar,
@@ -2900,11 +2950,11 @@ fn build(
         }
     }
     if made.checks.is_empty() {
-        return surface(&made.su, &made.sv, &made.net);
+        return Ok((surface(&made.su, &made.sv, &made.net)?, sides));
     }
     let mut at_one = || at_strength_one(k, &mut us, &mut vs, &network, tol);
     check_folds(k, &made, &mut at_one, extra)?;
-    surface(&made.su, &made.sv, &made.net)
+    Ok((surface(&made.su, &made.sv, &made.net)?, sides))
 }
 
 /// What [`build`] finds before the strengths enter: the crossings, the network parameters, the
@@ -5657,6 +5707,77 @@ mod tests {
         assert!(off_frustum(&s, 10.0, 10.0, 20.0) < 2e-5);
         assert!((eval(&s, domain(&s).0[0], 0.5) - v(0.0, 10.0, 10.0)).length() < 2e-5);
         closes_round_in_u(&s);
+    }
+
+    /// The sides are the curves the network placed there, not the first and last given. Rings
+    /// of radius 10 at z = 0, 20 and 10 (given out of order) with lines across at 0°, 90°, 180°
+    /// and 270°: the tube runs from the first ring given to the second (the third lies inside,
+    /// at z = 10), its seam the first line. The same lines given as the u-curves, with the rings
+    /// across: the rings are put in u, so the ends are the same rings, named in their own
+    /// family. An open Coons patch keeps its order: its sides are its four curves. A loft of
+    /// rings names no curve across.
+    #[test]
+    fn the_sides_are_the_curves_placed_there() {
+        let sides = |u: Vec<NetworkCurve>, vs: Vec<NetworkCurve>| {
+            network_surface_with_sides(&Kernel::default(), u, vs, TOL)
+                .unwrap()
+                .unwrap()
+                .1
+        };
+        let rings = || {
+            vec![
+                ring(10.0, 0.0, 0.0, 1.0),
+                ring(10.0, 20.0, 0.0, 1.0),
+                ring(10.0, 10.0, 0.0, 1.0),
+            ]
+        };
+        let lines = || generators(10.0, 10.0, 20.0, &[0.0, 90.0, 180.0, 270.0]);
+        assert_eq!(
+            sides(rings(), lines()),
+            NetworkSides {
+                closed: true,
+                u_ends: [u_id(0), u_id(1)],
+                v_ends: Some([v_id(0), v_id(0)]),
+            }
+        );
+        assert_eq!(
+            sides(lines(), rings()),
+            NetworkSides {
+                closed: true,
+                u_ends: [v_id(0), v_id(1)],
+                v_ends: Some([u_id(0), u_id(0)]),
+            }
+        );
+        let open = sides(
+            vec![
+                line(v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0)),
+                line(v(0.0, 10.0, 0.0), v(10.0, 10.0, 0.0)),
+            ],
+            vec![
+                line(v(0.0, 0.0, 0.0), v(0.0, 10.0, 0.0)),
+                line(v(10.0, 0.0, 0.0), v(10.0, 10.0, 0.0)),
+            ],
+        );
+        assert_eq!(
+            open,
+            NetworkSides {
+                closed: false,
+                u_ends: [u_id(0), u_id(1)],
+                v_ends: Some([v_id(0), v_id(1)]),
+            }
+        );
+        let loft = sides(
+            vec![ring(10.0, 0.0, 0.0, 1.0), ring(10.0, 20.0, 0.0, 1.0)],
+            vec![],
+        );
+        assert_eq!(
+            loft,
+            NetworkSides {
+                closed: true,
+                u_ends: [u_id(0), u_id(1)],
+                v_ends: None,
+            }
+        );
     }
 
     /// A ring of radius `r` at height `z` read with joints at its quarter points, as a sketch
