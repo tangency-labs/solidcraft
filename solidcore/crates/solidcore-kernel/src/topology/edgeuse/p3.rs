@@ -407,6 +407,10 @@ fn straighten_pole_ends(
             straightened.set_control_point(ControlPointForm::NonRational, i, point, 1.0)?;
         }
     }
+    // `set_control_point` wrote z = 0 into a 2D trim, whose control points hold `NOZ`.
+    if trim.dim() == 2 {
+        straightened.convert_to_2d()?;
+    }
     let own = uv.natural_interval();
     let gap = crate::query::curve_surface_gap::polynomial_pieces::trim_distance_bound(
         k,
