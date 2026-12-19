@@ -136,6 +136,87 @@ fn hidden_placement_hides_its_origin_and_restores_it() {
     assert_eq!(s.visibility.shown_component_origins, vec![vec![occurrence]], "the placement stays shown by name");
 }
 
+/// #33539: showing a placement shows the bodies hidden one by one under it too. Hiding a body
+/// stores its world name in `hidden_bodies`, and showing the component used to clear only the
+/// hidden occurrences, so a body hidden by its own eye under a shown component stayed hidden —
+/// saved and reopened that way, with no show short of unisolate to bring it back.
+#[test]
+fn showing_a_placement_shows_the_bodies_hidden_under_it() {
+    let mut s = Session::default();
+    let (component, _first) = created(&mut s, "Part");
+    run(&mut s, "component.activate", json!({"component": component}));
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "body_name": "Box"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "Root"}));
+    let second = run(&mut s, "occurrence.copy", json!({"component": component, "translate": [50, 0, 0]}))["occurrence"].as_u64().unwrap();
+
+    // The body under the first placement keeps its name; the copy's gets the occurrence's, the
+    // copy being `Part:2`.
+    let placed = "Box (Part:2)";
+    assert!(s.body_visible("Box") && s.body_visible(placed) && s.body_visible("Root"), "all three start shown");
+
+    // The issue's saved state: the body under the copy hidden by its own eye, the placement
+    // shown, and a root body hidden by its own eye beside it.
+    run(&mut s, "browser.visibility", json!({"items": [placed], "visible": false}));
+    run(&mut s, "browser.visibility", json!({"items": ["Root"], "visible": false}));
+    assert_eq!(s.visibility.hidden_bodies, vec![placed.to_string(), "Root".to_string()]);
+    assert!(s.visibility.hidden_occurrences.is_empty());
+
+    // Saving and reopening keeps the hide, as the issue reports.
+    let mut saved = (*s.doc).clone();
+    saved.visibility = s.visibility.clone();
+    let mut s = Session::new(serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap());
+    assert!(!s.body_visible(placed), "the hide survives the reopen");
+
+    // Showing the component shows the body hidden under it too (#33539) — and only that one.
+    run(&mut s, "browser.visibility", json!({"paths": [[second]], "visible": true}));
+    assert!(s.body_visible(placed), "the body under the shown placement is shown again");
+    assert_eq!(s.visibility.hidden_bodies, vec!["Root".to_string()], "the other hide stays");
+    assert!(s.body_visible("Box"), "the first placement's body is untouched");
+}
+
+/// The same as above, but the hidden body is under a linked subassembly's first placement
+/// (`structure: true`, its components kept) rather than a local copy: #33539's own case, whose
+/// `hidden_bodies` entry is the linked design's bare body name, not a placement-suffixed one
+/// (review on #33584).
+#[test]
+fn showing_a_linked_placement_shows_the_bodies_hidden_under_it() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-33539-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("part.solidcraft");
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 1, "width": 1, "height": 1, "body_name": "Box"}));
+    run(&mut part, "file.save", json!({"path": path.to_str().unwrap()}));
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "Root"}));
+    let inserted = run(&mut s, "component.insert_design", json!({"path": path.to_str().unwrap(), "structure": true}));
+    let occurrence = inserted["occurrence"].as_u64().expect("the first placement's occurrence id");
+    let bodies: Vec<String> = serde_json::from_value(inserted["bodies"].clone()).unwrap();
+    let placed = bodies.first().expect("the linked design's body").clone();
+    assert_eq!(placed, "Box", "the first placement keeps the linked design's own body name");
+    assert!(s.body_visible(&placed) && s.body_visible("Root"), "both start shown");
+
+    // The issue's saved state: the linked body hidden by its own eye, the placement shown, and
+    // a root body hidden beside it.
+    run(&mut s, "browser.visibility", json!({"items": [placed.clone()], "visible": false}));
+    run(&mut s, "browser.visibility", json!({"items": ["Root"], "visible": false}));
+    assert_eq!(s.visibility.hidden_bodies, vec![placed.clone(), "Root".to_string()]);
+    assert!(s.visibility.hidden_occurrences.is_empty());
+
+    // Saving and reopening keeps the hide, as the issue reports.
+    let mut saved = (*s.doc).clone();
+    saved.visibility = s.visibility.clone();
+    let mut s = Session::new(serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap());
+    assert!(!s.body_visible(&placed), "the hide survives the reopen");
+
+    // Showing the linked placement shows the body hidden under it too (#33539) — and only that one.
+    run(&mut s, "browser.visibility", json!({"paths": [[occurrence]], "visible": true}));
+    assert!(s.body_visible(&placed), "the linked placement's body is shown again");
+    assert_eq!(s.visibility.hidden_bodies, vec!["Root".to_string()], "the other hide stays");
+}
+
 /// A placement that is gone cannot be cleared by hand (browser.visibility refuses a path that
 /// no longer resolves), so its shown Origin prunes like hidden_occurrences, and undo brings
 /// the placement and its shown folder back (#7313).
