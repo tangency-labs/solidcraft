@@ -164,9 +164,11 @@ impl PathSpan {
             } => {
                 let k = unit3(axis)?;
                 let end = rotate_about(a, center, k, angle);
+                // a negative angle runs the other way round the axis
+                let s = if angle < 0.0 { -1.0 } else { 1.0 };
                 Some((
-                    unit3(cross3(k, a - center))?,
-                    unit3(cross3(k, end - center))?,
+                    unit3(cross3(k, a - center) * s)?,
+                    unit3(cross3(k, end - center) * s)?,
                 ))
             }
             PathSpan::Curve { plane, seg } => Some((
@@ -515,6 +517,33 @@ mod tests {
             1e-6
         ));
         assert!(!runs_square_to(&[], z, 16, 1e-6));
+    }
+
+    /// An arc of negative angle runs the other way round its axis, and its tangents say so:
+    /// a quarter turn clockwise from (0, 3.5) about Z starts along +x and ends along -y, as the
+    /// same arc reversed (axis flipped, angle kept) does backwards; so it meets a line on along
+    /// -y smoothly, not turning back.
+    #[test]
+    fn an_arc_of_negative_angle_has_its_tangents_the_way_it_runs() {
+        let arc = PathSpan::Arc {
+            a: Vec3::new(0.0, 3.5, 0.0),
+            center: Vec3::new(0.0, 0.0, 0.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            angle: -std::f64::consts::FRAC_PI_2,
+        };
+        let near = |p: Vec3, q: [f64; 3]| {
+            (p.x - q[0]).abs() + (p.y - q[1]).abs() + (p.z - q[2]).abs() < 1e-12
+        };
+        let (t0, t1) = arc.tangents().unwrap();
+        assert!(
+            near(t0, [1.0, 0.0, 0.0]) && near(t1, [0.0, -1.0, 0.0]),
+            "{t0:?} {t1:?}"
+        );
+        let (r0, r1) = arc.reversed().tangents().unwrap();
+        assert!(
+            near(r0, [0.0, 1.0, 0.0]) && near(r1, [-1.0, 0.0, 0.0]),
+            "{r0:?} {r1:?}"
+        );
     }
 
     fn bits(v: Vec3) -> [u64; 3] {

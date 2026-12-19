@@ -1745,6 +1745,14 @@ impl FootBlend {
                     }
                     continue;
                 }
+                SurfaceKind::Cone(cone) if cone.is_cylinder() => {
+                    if let Some(clear) = self.ruling_clear(k, s, i, cone)? {
+                        if !clear {
+                            return Ok(Some(i));
+                        }
+                        continue;
+                    }
+                }
                 SurfaceKind::Cone(_) | SurfaceKind::Sphere(_) => {}
                 _ => return Ok(Some(i)),
             }
@@ -1784,7 +1792,73 @@ impl FootBlend {
         }
         Ok(None)
     }
+
+    /// Whether an arc at the station `s` is clear of support `i`, a cylinder, where the other
+    /// support is a plane square to its axis (a bulkhead fitted square in a bent channel, B3
+    /// SM33); `None` where it is not that case, for [`FootBlend::arc_unproved`] to read as
+    /// before. The joint is then a circle square to the axis, so every station plane holds the
+    /// axis and cuts the cylinder in two rulings. The one through the foot (and the root, on
+    /// the same side of the axis) is the section's tangent there, read as a plane's: the other
+    /// foot strictly on the side the other face leaves the root on. The other ruling, the far
+    /// wall 2R across, lies beyond the chord: an arc of at most half a circle (the overhang and
+    /// concave bounds are under `c / 2`) stays within its chord of the foot, so a chord under
+    /// 2R keeps it short of that wall.
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluations.
+    fn ruling_clear(
+        &self,
+        k: &Kernel,
+        s: &FootStation,
+        i: usize,
+        cone: &crate::surface::cone::Cone,
+    ) -> Result<Option<bool>> {
+        use crate::surface::surface::p2::SurfaceKind;
+        let (Some(side), Some(across)) = (self.sides.get(i), self.sides.get(1 - i)) else {
+            return Ok(None);
+        };
+        if !matches!(across.surface.geometry().kind(), SurfaceKind::Plane(_)) {
+            return Ok(None);
+        }
+        let (Some(&uv), Some(&across_uv), Some(&foot), Some(&other)) = (
+            s.uv.get(i),
+            s.root_uv.get(1 - i),
+            s.feet.get(i),
+            s.feet.get(1 - i),
+        ) else {
+            return Ok(None);
+        };
+        let Some(m) = normal_at(k, &across.surface, across_uv)? else {
+            return Ok(None);
+        };
+        let axis = cone.rev.position.z_axis();
+        if m.cross(axis).length() > SQUARE_TO_AXIS {
+            return Ok(None);
+        }
+        let Some(n) = normal_at(k, &side.surface, uv)? else {
+            return Ok(Some(false));
+        };
+        let o = cone.rev.position.origin();
+        let radial = |p: Point3| {
+            let off = p - o;
+            off - axis * off.dot(axis)
+        };
+        let (at_foot, at_root) = (radial(foot), radial(s.root));
+        // the foot on the root's ruling, not the far wall's
+        let same_ruling = at_foot.dot(at_root) > 0.0;
+        // the foot's ruling: the other foot strictly on the bead's side of it (a NaN is not)
+        let rise = n.dot(m.cross(s.tangent) * across.side);
+        let off_ruling = rise * n.dot(other - foot) > 0.0;
+        // the far wall: the chord under the bore's width
+        let short = foot.distance(other) < 2.0 * at_foot.length() * (1.0 - 1e-9);
+        Ok(Some(same_ruling && off_ruling && short))
+    }
 }
+
+/// How far a plane's normal may lean off a cylinder's axis and still be read as square to it
+/// ([`FootBlend::ruling_clear`]: the length of their cross product, unit vectors).
+const SQUARE_TO_AXIS: f64 = 1e-9;
 
 impl FootBlend {
     /// Checks `within`, the spans' leader parameters (none: the whole interval): each a number,

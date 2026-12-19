@@ -99,8 +99,9 @@ pub fn size_keys(weld_type: &str) -> &'static [&'static str] {
     match weld_type {
         "fillet" => &["a", "z", "z1", "z2", "h", "h2", "s"],
         // t: a floating groove's plate thickness, its depth (it has no plates to read it from);
-        // a, z: an added fillet's throat or legs (`add_fillet`, guide BT08)
-        "butt" => &["h", "s", "t", "a", "z"],
+        // a, z: an added fillet's throat or legs (`add_fillet`, guide BT08); w: the toes' width
+        // across a touching mitre (B18)
+        "butt" => &["h", "s", "t", "a", "z", "w"],
         "edge" => &["w", "h", "c"],
         // (s: a stake weld's depth into the web)
         "seam" => &["w", "l", "s"],

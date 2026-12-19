@@ -127,6 +127,24 @@ pub fn tab_in_slot(plate: &Body, plate_top: usize, at: [f64; 3], tab: &Body, tab
         })
     };
     let depth = thickness()?.ok_or(SlotRefusal::Invalid("the plate's thickness beside the tab cannot be read at the pick"))?;
+    // the gap runs no deeper than the tab does beside it (SM18: a lid 2 mm thick let in a box,
+    // whose rim reads the wall's 40 mm height): read down just inside the tab's edge nearest `at`
+    let tab_depth = || -> Result<Option<f64>> {
+        let Some(edge) = tab.closest_to_point(&[tab_top], &[], at)? else {
+            return Ok(None);
+        };
+        let Some(inward) = affine::directed_unit(affine::parallelogram_point(edge.to, at, o, -1.0, 0.0)) else {
+            return Ok(None);
+        };
+        let inside = affine::parallelogram_point(edge.to, inward, o, OFF_EDGE, 0.0);
+        let from = affine::parallelogram_point(inside, normal, o, 1.0, 0.0);
+        let down = affine::parallelogram_point(o, normal, o, -1.0, 0.0);
+        Ok(match tab.face_hits_by_ray(from, down)?.as_slice() {
+            [top, under, ..] if under.distance - top.distance > zone => Some(under.distance - top.distance),
+            _ => None,
+        })
+    };
+    let depth = tab_depth()?.map_or(depth, |t| depth.min(t));
     Ok(Some(TabInSlot { plane, normal, hole, tab: tab_region.clone(), depth }))
 }
 
@@ -272,7 +290,9 @@ pub fn slot_cap_told(slot: &TabInSlot, plate: &Body, width: Option<f64>, face: O
     // and its middle, just under the top (a slot wall that tapers is widest at an end)
     let eps = 10.0 * zone;
     let under = affine::parallelogram_point(o, slot.normal, o, -eps, 0.0);
-    let gap_beside = |a: Vec2, b: Vec2| -> Result<f64> {
+    // (and the plate's material across beside it, the narrowest: a box's rim round a let-in lid is
+    // a wall's thickness, however tall the wall below it)
+    let gap_beside = |a: Vec2, b: Vec2| -> Result<(f64, f64)> {
         let no_length = SlotRefusal::Invalid("the tab's top has a side of no length");
         let wa = world(a);
         let side = affine::parallelogram_point(world(b), wa, o, -1.0, 0.0);
@@ -286,21 +306,27 @@ pub fn slot_cap_told(slot: &TabInSlot, plate: &Body, width: Option<f64>, face: O
         let away = affine::directed_unit(affine::parallelogram_point(o, x, y, ux, uy)).ok_or(no_length)?;
         // the ends taken a little in, off the corners where the walls meet
         let inset = (1e-3_f64).min(0.25 * len) / len;
-        let mut widest: f64 = 0.0;
+        let (mut widest, mut wall): (f64, f64) = (0.0, f64::INFINITY);
         for t in [inset, 0.5, 1.0 - inset] {
             // a point of the side, a little into the tab and just under the top
             let on = affine::parallelogram_point(wa, side, away, t, -eps);
             let from = affine::parallelogram_point(on, under, o, 1.0, 0.0);
-            let Some(hit) = plate.face_hits_by_ray(from, away)?.first().map(|h| h.distance) else {
+            let hits = plate.face_hits_by_ray(from, away)?;
+            let Some(hit) = hits.first().map(|h| h.distance) else {
                 return Err(SlotRefusal::Invalid("no plate beside a side of the tab"));
             };
             widest = widest.max(hit - eps);
+            if let Some(out) = hits.get(1) {
+                wall = wall.min(out.distance - hit);
+            }
         }
-        Ok(widest.max(0.0))
+        Ok((widest.max(0.0), wall))
     };
-    let gaps = (0..n).map(|i| gap_beside(corners[i], corners[(i + 1) % n])).collect::<Result<Vec<f64>>>()?;
+    let sides = (0..n).map(|i| gap_beside(corners[i], corners[(i + 1) % n])).collect::<Result<Vec<(f64, f64)>>>()?;
+    let gaps: Vec<f64> = sides.iter().map(|s| s.0).collect();
     let widest = gaps.iter().copied().fold(0.0, f64::max);
-    let width = width.unwrap_or(widest + slot.depth);
+    let wall = sides.iter().map(|s| s.1).fold(f64::INFINITY, f64::min);
+    let width = width.unwrap_or(widest + slot.depth.min(wall));
     if !(width.is_finite() && width > 0.0) {
         return Err(SlotRefusal::Invalid("a cap width that is not finite and positive"));
     }

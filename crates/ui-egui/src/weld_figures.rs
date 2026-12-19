@@ -79,6 +79,7 @@ pub(crate) fn from_panel(p: &crate::weld_panel::WeldPanelState) -> FigureState {
         groove: p.groove,
         tack_mode: p.tack_mode,
         rows: p.rows_separate(),
+        mitre: p.mitre_joint && p.weld_type == crate::weld_panel::WeldType::Butt,
         values,
         shown,
         highlight: None,
@@ -101,6 +102,7 @@ pub(crate) fn paint_size_figure(ui: &mut egui::Ui, tokens: &Tokens, figure: Size
     let drawing = Drawing { painter: ui.painter(), origin: rect.min, scale: width / 176.0, tokens, state, figure, labels: Default::default() };
     match figure {
         SizeFigure::Fillet => drawing.fillet(),
+        SizeFigure::Groove if state.mitre => drawing.mitre(),
         SizeFigure::Groove => drawing.groove(),
         SizeFigure::Spot => drawing.spot(),
         SizeFigure::Plug => drawing.plug(),
@@ -525,6 +527,90 @@ impl Drawing<'_> {
             };
             across("W", 0.0, GROOVE_BOTTOM + 22.0);
             across("b", if double { 0.5 } else { 1.0 }, GROOVE_BOTTOM + 11.0);
+        }
+    }
+
+    /// A touching mitre (B18) seen along its seam where the two parts meet square: the corner,
+    /// the mitre down its middle, and the bead over the corner: the flush mark on both skins
+    /// (Standard, Flat), an arc through the toes `w` apart with its crest `h` out (Convex), run
+    /// out `o` past each toe (Blended toes).
+    fn mitre(&self) {
+        let t = self.tokens;
+        const CORNER: Pos2 = pos2(88.0, 40.0);
+        const THICK: f32 = 14.0;
+        const LONG: f32 = 60.0;
+        const TOE: f32 = 14.0;
+        const CREST: f32 = 8.0;
+        const RUN: f32 = 10.0;
+        // the outer skin `a` across the mitre (right: the first part), down its 45° face
+        let skin = |a: f32| pos2(CORNER.x + a, CORNER.y + a.abs());
+        let inner = pos2(CORNER.x, CORNER.y + THICK * std::f32::consts::SQRT_2);
+        for side in [1.0_f32, -1.0] {
+            let end = skin(side * LONG / std::f32::consts::SQRT_2);
+            let back = end + vec2(-side, 1.0) * (THICK / std::f32::consts::SQRT_2);
+            let plate = [CORNER, end, back, inner];
+            self.fill(&plate, t.figure_face_left);
+            self.outline(&plate);
+        }
+        let crest = pos2(CORNER.x, CORNER.y - CREST);
+        let face: Vec<Pos2> = if self.state.blend_toes {
+            // from each skin's far point along it, level at the crest
+            let curve = |side: f32| -> Vec<Pos2> {
+                let p0 = skin(side * (TOE + RUN));
+                let p1 = p0 + vec2(-side, -1.0) * ((TOE + RUN) / 2.5 / std::f32::consts::SQRT_2);
+                let p2 = crest + vec2(side, 0.0) * ((TOE + RUN) / 2.5);
+                (0..=CURVE)
+                    .map(|i| {
+                        let s = i as f32 / CURVE as f32;
+                        let u = 1.0 - s;
+                        (p0.to_vec2() * (u * u * u)
+                            + p1.to_vec2() * (3.0 * u * u * s)
+                            + p2.to_vec2() * (3.0 * u * s * s)
+                            + crest.to_vec2() * (s * s * s))
+                            .to_pos2()
+                    })
+                    .collect()
+            };
+            let mut face = curve(-1.0);
+            face.extend(curve(1.0).into_iter().rev().skip(1));
+            face
+        } else if self.state.face == Face::Convex {
+            arc(skin(-TOE), skin(TOE), skin(TOE).y - crest.y)
+        } else {
+            // the flush mark on both skins
+            let off = 3.0;
+            vec![
+                skin(-TOE / 2.0),
+                skin(-TOE / 2.0) + vec2(-1.0, -1.0) * (off / std::f32::consts::SQRT_2),
+                pos2(CORNER.x, CORNER.y - off * std::f32::consts::SQRT_2),
+                skin(TOE / 2.0) + vec2(1.0, -1.0) * (off / std::f32::consts::SQRT_2),
+                skin(TOE / 2.0),
+            ]
+        };
+        self.bead(CORNER, &face);
+        // the mitre, down the corner's middle
+        self.line(CORNER, inner, THIN, t.icon);
+        if self.shows("h") {
+            // up the middle of the bead, its letter out to the left
+            self.dimension("h", CORNER, crest, true);
+            self.leader(crest, pos2(CORNER.x - 26.0, crest.y));
+            self.label("h", pos2(CORNER.x - 29.0, crest.y), 1.0);
+        }
+        if self.shows("w") {
+            let above = 14.0;
+            for a in [-TOE, TOE] {
+                self.leader(skin(a), pos2(skin(a).x, above + 3.0));
+            }
+            self.dimension("w", pos2(CORNER.x - TOE, above), pos2(CORNER.x + TOE, above), false);
+            self.label("w", pos2(CORNER.x + TOE + 4.0, above), 0.0);
+        }
+        if self.shows("o") && self.state.blend_toes {
+            let above = 30.0;
+            let (toe, far) = (skin(TOE), skin(TOE + RUN));
+            self.leader(toe, pos2(toe.x, above + 3.0));
+            self.leader(far, pos2(far.x, above + 3.0));
+            self.dimension("o", pos2(toe.x, above), pos2(far.x, above), false);
+            self.label("o", pos2(far.x + 4.0, above), 0.0);
         }
     }
 
