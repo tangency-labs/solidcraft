@@ -354,8 +354,10 @@ fn has_legacy_names(doc: &Document) -> bool {
         let encoded = match &f.kind {
             FeatureKind::Import { .. } => return false,
             FeatureKind::Sketch { plane, sketch } => {
-                if sketch.links.iter().any(|link| link.face_name.iter().chain(&link.edge_name).chain(&link.curve_edges).any(marked))
-                    || sketch.wire_constraints.iter().filter_map(|c| c.kind.model_plane()?.face_name.as_ref()).any(marked)
+                if sketch.links.iter().any(|link| {
+                    let beside = link.section_lines.iter().flat_map(|line| [&line.inner, &line.outer]);
+                    link.face_name.iter().chain(&link.edge_name).chain(&link.curve_edges).chain(beside).any(marked)
+                }) || sketch.wire_constraints.iter().filter_map(|c| c.kind.model_plane()?.face_name.as_ref()).any(marked)
                 {
                     return true;
                 }

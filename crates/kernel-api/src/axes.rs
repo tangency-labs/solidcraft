@@ -39,6 +39,20 @@ pub enum AxialPiece {
     },
 }
 
+/// A line of a cone or cylinder face's section, as [`SurfaceAxes::axial_section_lines`] gives it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AxialSectionLine {
+    /// On a cone the end nearer the axis first; on a cylinder the one reached first going along
+    /// the plane's normal × `outward`.
+    pub ends: [[f64; 3]; 2],
+    /// The unit direction from the axis out to the line.
+    pub outward: [f64; 3],
+    /// The face's edges at each end.
+    pub edges: [Vec<usize>; 2],
+    /// Whether it is a line of a cylinder.
+    pub on_cylinder: bool,
+}
+
 /// The axis a set of faces share, as [`SurfaceAxes::common_axis`] finds it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CommonAxis {
@@ -89,6 +103,9 @@ pub trait SurfaceAxes: Backend {
     fn axial_face_section(&self, body: &Self::Form, face: usize, plane: &Plane) -> Result<Option<Vec<AxialPiece>>, Self::Error>;
     /// [`SurfaceAxes::axial_face_section`], and a plane face too when its normal lies in `plane`.
     fn revolved_face_section(&self, body: &Self::Form, face: usize, plane: &Plane) -> Result<Option<Vec<AxialPiece>>, Self::Error>;
+    /// The lines of a cone or cylinder face's section by a plane through its axis, each with the face's edges
+    /// that end it. `None` for any other face or section.
+    fn axial_section_lines(&self, body: &Self::Form, face: usize, plane: &Plane) -> Result<Option<Vec<AxialSectionLine>>, Self::Error>;
     /// Gives the ends of `pieces`, the [`SurfaceAxes::revolved_face_section`]s of `body`'s faces
     /// by one plane, that lie within a few model tolerances of each other one shared point, in
     /// place. A mesh body moves nothing.

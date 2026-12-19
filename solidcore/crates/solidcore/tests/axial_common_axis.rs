@@ -5,8 +5,8 @@
 //! plane through the axis is its two lines, kept where the face is (T49, #18500).
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // test helpers
 use solidcore::geom::axial_section::{
-    axial_section, common_axis, holds_axis, points_round_axis, spread_about_axis, AxialPiece,
-    CommonAxis, Revolved,
+    axial_lines, axial_section, common_axis, holds_axis, points_round_axis, spread_about_axis,
+    AxialPiece, CommonAxis, Revolved,
 };
 use solidcore::geom::vector3d::Vec3;
 use solidcore::math::det;
@@ -387,5 +387,160 @@ fn section_piece_ends_near_each_other_become_one_point() {
         let mut pieces = apart.clone();
         weld_piece_ends(&mut pieces, g);
         assert_eq!(pieces, apart, "gap {g}");
+    }
+}
+
+/// A piece of a cone's section shorter than the weld gap is still a line: a level cut a hair from
+/// the end of a cone wall leaves one, and it keeps the cut at each of its ends, not both cuts at
+/// both ends; beside a long piece that shares one of its cuts the two ends stay apart.
+#[test]
+fn a_piece_shorter_than_the_weld_gap_is_a_line_with_one_cut_at_each_end() {
+    let cone = Revolved::Cone {
+        apex: v(0.0, 0.0, 0.0),
+        axis: v(0.0, 0.0, -1.0),
+        half_angle: std::f64::consts::FRAC_PI_4,
+    };
+    let normal = v(1.0, 0.0, 0.0);
+    let gap = 16.0 * 2e-5;
+    for d in [1e-4, 3e-4] {
+        let hair = AxialPiece::Line {
+            start: v(0.0, 2.0, -2.0),
+            end: v(0.0, 2.0 + d, -2.0 - d),
+        };
+        let long = AxialPiece::Line {
+            start: v(0.0, 2.0 + d, -2.0 - d),
+            end: v(0.0, 13.0, -13.0),
+        };
+        let cuts = [hair_start(), v(0.0, 2.0 + d, -2.0 - d)];
+        let lines = axial_lines(&cone, normal, &[hair, long], &cuts, gap)
+            .unwrap_or_else(|| panic!("d = {d}: no lines"));
+        assert_eq!(lines.len(), 2, "d = {d}");
+        assert_eq!(lines[0].cuts, [vec![0], vec![1]], "d = {d}");
+        assert_eq!(lines[1].cuts, [vec![1], vec![]], "d = {d}");
+    }
+    // A piece of no length is still none.
+    let point = AxialPiece::Line {
+        start: v(0.0, 2.0, -2.0),
+        end: v(0.0, 2.0, -2.0),
+    };
+    assert!(axial_lines(&cone, normal, &[point], &[], gap).is_none());
+}
+
+fn hair_start() -> Vec3 {
+    v(0.0, 2.0, -2.0)
+}
+
+/// A line is a line while its ends differ at all: a cone's piece whose radius changes by more than
+/// the weld gap (0.0005 against 0.00032) far from the axis is kept, whatever the radius.
+#[test]
+fn a_piece_far_from_the_axis_is_a_line_while_its_ends_differ() {
+    let cone = Revolved::Cone {
+        apex: v(0.0, 0.0, 0.0),
+        axis: v(0.0, 0.0, -1.0),
+        half_angle: std::f64::consts::FRAC_PI_4,
+    };
+    let (r0, r1) = (1e9, 1e9 + 0.0005);
+    let piece = AxialPiece::Line {
+        start: v(0.0, r0, -r0),
+        end: v(0.0, r1, -r1),
+    };
+    let lines = axial_lines(&cone, v(1.0, 0.0, 0.0), &[piece], &[], 16.0 * 2e-5).unwrap();
+    assert_eq!(lines.len(), 1);
+}
+
+/// A cut belongs to the end nearest it of any piece: a hair piece beside a long one does not take
+/// the cut that lies exactly on the long piece's end.
+#[test]
+fn a_cut_goes_to_the_nearest_end_of_any_piece() {
+    let cone = Revolved::Cone {
+        apex: v(0.0, 0.0, 0.0),
+        axis: v(0.0, 0.0, -1.0),
+        half_angle: std::f64::consts::FRAC_PI_4,
+    };
+    let at = |r: f64| v(0.0, r, -r);
+    let pieces = [
+        AxialPiece::Line {
+            start: at(1.0),
+            end: at(2.0),
+        },
+        AxialPiece::Line {
+            start: at(2.0001),
+            end: at(2.0002),
+        },
+    ];
+    let cuts = [at(1.0), at(2.0), at(2.0001), at(2.0002)];
+    let lines = axial_lines(&cone, v(1.0, 0.0, 0.0), &pieces, &cuts, 16.0 * 2e-5).unwrap();
+    assert_eq!(lines[0].cuts, [vec![0], vec![1]]);
+    assert_eq!(lines[1].cuts, [vec![2], vec![3]]);
+}
+
+/// A cut equally near two ends is shared only where the two ends are one point (within the weld
+/// gap of each other). A tangent cut between ends that stay apart goes to neither, in whatever
+/// order the pieces, cuts and axis come.
+#[test]
+fn a_cut_equally_near_two_ends_that_stay_apart_goes_to_neither() {
+    let normal = v(1.0, 0.0, 0.0);
+    let gap = 16.0 * 2e-5;
+    let at = |z: f64| v(0.0, 2.0, z);
+    let span = |a: f64, b: f64| AxialPiece::Line {
+        start: at(a),
+        end: at(b),
+    };
+    for axis in [1.0, -1.0] {
+        let cylinder = Revolved::Cylinder {
+            origin: v(0.0, 0.0, 0.0),
+            axis: v(0.0, 0.0, axis),
+            radius: 2.0,
+        };
+        // The face touches the plane at z = 1: only the two outer spans are kept, 2h = 0.000488
+        // apart, more than the gap.
+        let h = 1.0 / 4096.0; // 2^-12
+        let cuts = [at(0.0), at(1.0 - h), at(1.0), at(1.0 + h), at(2.0)];
+        let lines = axial_lines(
+            &cylinder,
+            normal,
+            &[span(0.0, 1.0 - h), span(1.0 + h, 2.0)],
+            &cuts,
+            gap,
+        )
+        .unwrap();
+        assert_eq!(lines[0].cuts, [vec![0], vec![1]], "axis {axis}");
+        assert_eq!(lines[1].cuts, [vec![3], vec![4]], "axis {axis}");
+        // The same, the pieces, their ends and the cuts all given the other way round.
+        let cuts = [at(2.0), at(1.0 + h), at(1.0), at(1.0 - h), at(0.0)];
+        let lines = axial_lines(
+            &cylinder,
+            normal,
+            &[span(2.0, 1.0 + h), span(1.0 - h, 0.0)],
+            &cuts,
+            gap,
+        )
+        .unwrap();
+        assert_eq!(lines[0].cuts, [vec![1], vec![0]], "axis {axis}, reversed");
+        assert_eq!(lines[1].cuts, [vec![4], vec![3]], "axis {axis}, reversed");
+        // Ends within the gap of each other (2h = 0.000244) are one vertex: both take the cut.
+        let h = 1.0 / 8192.0; // 2^-13
+        let cuts = [at(0.0), at(1.0 - h), at(1.0), at(1.0 + h), at(2.0)];
+        let lines = axial_lines(
+            &cylinder,
+            normal,
+            &[span(0.0, 1.0 - h), span(1.0 + h, 2.0)],
+            &cuts,
+            gap,
+        )
+        .unwrap();
+        assert_eq!(lines[0].cuts, [vec![0], vec![1, 2]], "axis {axis}, 2^-13");
+        assert_eq!(lines[1].cuts, [vec![2, 3], vec![4]], "axis {axis}, 2^-13");
+        // Ends that are one point share the cut they both lie on.
+        let lines = axial_lines(
+            &cylinder,
+            normal,
+            &[span(0.0, 1.0), span(1.0, 2.0)],
+            &[at(0.0), at(1.0), at(2.0)],
+            gap,
+        )
+        .unwrap();
+        assert_eq!(lines[0].cuts, [vec![0], vec![1]], "axis {axis}");
+        assert_eq!(lines[1].cuts, [vec![1], vec![2]], "axis {axis}");
     }
 }

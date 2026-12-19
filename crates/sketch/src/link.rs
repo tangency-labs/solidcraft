@@ -396,6 +396,36 @@ pub struct Link {
     /// name no edge has any more makes the link lost.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omit_edges: Vec<String>,
+    /// For each line of an `Intersect` link on a cone or cylinder face, what it runs between, saved when the
+    /// link is made or picked again and never when the model changes. When a line is cut, what
+    /// held its end follows it by it; once a cone face is in several pieces, the lines are found
+    /// on the pieces by it. Empty for every other link.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub section_lines: Vec<SectionLine>,
+}
+
+/// What one section line of a link runs between: see [`Link::section_lines`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SectionLine {
+    /// The id of the link's curve.
+    pub curve: String,
+    /// The persistent name of the face beyond the end nearer the axis; on a cylinder, beyond the
+    /// end reached first going a quarter turn anticlockwise from `side`.
+    pub inner: String,
+    /// The persistent name of the face beyond the other end.
+    pub outer: String,
+    /// The unit direction in the sketch from the axis to the line: which half of the plane it
+    /// is on.
+    pub side: Vec2,
+    /// The names, without piece parts, of the faces that shared an edge with the face linked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beside: Vec<String>,
+    /// Whether it was the only line on its side of the axis of all the pieces of its face.
+    #[serde(default)]
+    pub alone: bool,
+    /// The unit direction from the `inner` end to the `outer` one, as linked.
+    #[serde(default)]
+    pub toward: Vec2,
 }
 
 /// Most members one link may leave out.
@@ -462,6 +492,7 @@ impl Link {
             frozen: false,
             hidden: false,
             omit_edges: Vec::new(),
+            section_lines: Vec::new(),
         }
     }
 }
@@ -2004,7 +2035,7 @@ impl Sketch {
 
     /// [`Sketch::update_link`], also reporting constraints removed by a rebuild.
     pub fn update_link_detail(&mut self, id: &str, geom: &[LinkGeom]) -> Result<LinkUpdate> {
-        self.update_link_read(id, geom, false, &[], false, None, false).map(|(update, _)| update)
+        self.update_link_read(id, geom, false, &[], false, None, &[], false).map(|(update, _)| update)
     }
 
     /// Record which model edge each curve of link `id` stands for: `names[i]` is the persistent
@@ -2044,18 +2075,41 @@ impl Sketch {
     /// index): the pieces a saved link holds one edge in, given back cut where it held them,
     /// share that edge's name, which alone cannot tell them apart.
     pub fn update_link_named_pieces(&mut self, id: &str, geom: &[LinkGeom], names: &[String], pieces: &[(usize, usize)]) -> Result<LinkUpdate> {
-        self.update_link_from(id, geom, names, pieces, false)
+        self.update_link_from(id, geom, names, pieces, &[], false)
+    }
+
+    /// [`Sketch::update_link_named_pieces`] for a link some of whose lines were cut: each of
+    /// `ends` is where an end of the link was and the end of `geom` it is now, `None` when
+    /// there is none to take. What held such an end follows it there, however far, or is let
+    /// go and reported with the constraints removed.
+    pub fn update_link_cut_lines(
+        &mut self,
+        id: &str,
+        geom: &[LinkGeom],
+        names: &[String],
+        pieces: &[(usize, usize)],
+        ends: &[(Vec2, Option<Vec2>)],
+    ) -> Result<LinkUpdate> {
+        self.update_link_from(id, geom, names, pieces, ends, false)
     }
 
     /// [`Sketch::update_link_named_detail`] for a source picked on purpose to replace the link's
     /// old one. A face boundary that can't be told to be the old one is no reason to refuse the
     /// pick: the link is rebuilt on it, and the constraints that found no match are reported.
     pub fn relink(&mut self, id: &str, geom: &[LinkGeom], names: &[String]) -> Result<LinkUpdate> {
-        self.update_link_from(id, geom, names, &[], true)
+        self.update_link_from(id, geom, names, &[], &[], true)
     }
 
     /// [`Sketch::update_link_named_pieces`]; with `picked`, [`Sketch::relink`].
-    fn update_link_from(&mut self, id: &str, geom: &[LinkGeom], names: &[String], pieces: &[(usize, usize)], picked: bool) -> Result<LinkUpdate> {
+    fn update_link_from(
+        &mut self,
+        id: &str,
+        geom: &[LinkGeom],
+        names: &[String],
+        pieces: &[(usize, usize)],
+        ends: &[(Vec2, Option<Vec2>)],
+        picked: bool,
+    ) -> Result<LinkUpdate> {
         // An exact Edge link predates per-curve edge names. One curve on each
         // reading covers that link's entire named edge, just as a face's pieces do.
         let edge = self
@@ -2171,7 +2225,7 @@ impl Sketch {
         if let Some(pairs) = by_face {
             identities = pairs;
         }
-        let (update, read) = self.update_link_read(id, &geom, by_name.is_some(), &identities, moved_by_face, precomputed_lay, picked)?;
+        let (update, read) = self.update_link_read(id, &geom, by_name.is_some(), &identities, moved_by_face, precomputed_lay, ends, picked)?;
         let edges: Vec<String> = match read {
             Some(read) if names.len() == geom.len() => read.iter().filter_map(|j| names.get(*j).cloned()).collect(),
             _ => Vec::new(),
@@ -2181,6 +2235,40 @@ impl Sketch {
             link.curve_edges = if keep { edges } else { Vec::new() };
         }
         Ok(update)
+    }
+
+    /// Moves the lines of link `id` to `geom`, where the caller has proven which is which: `geom`
+    /// holds one line for each curve of the link, in the curves' order and drawn the way each is.
+    /// Nothing is matched here by name or place, so no line can take another's curve. The curves,
+    /// the points, their names and what the sketch ties to them stay. `Err`, and nothing moves,
+    /// unless every curve and every piece is a line and curves that share a point still meet.
+    pub fn move_link_lines(&mut self, id: &str, geom: &[LinkGeom]) -> Result<LinkUpdate> {
+        let refused = || SketchError::Invalid("the projected lines no longer join the same way; last geometry retained".into());
+        let curves = self.link_curves(id);
+        if curves.is_empty() || curves.len() != geom.len() {
+            return Err(refused());
+        }
+        let mut moves: std::collections::BTreeMap<usize, Vec2> = std::collections::BTreeMap::new();
+        for (curve, fresh) in curves.iter().zip(geom) {
+            let (Some(CurveKind::Line { a, b }), LinkGeom::Line(p, q)) = (self.curves.get(*curve).map(|c| &c.kind), fresh) else {
+                return Err(refused());
+            };
+            if !p.is_finite() || !q.is_finite() || p.dist(*q) <= MERGE_TOL {
+                return Err(refused());
+            }
+            for (point, to) in [(*a, *p), (*b, *q)] {
+                if moves.insert(point, to).is_some_and(|other| other.dist(to) > MERGE_TOL) {
+                    return Err(refused());
+                }
+            }
+        }
+        for (point, to) in moves {
+            if let Some(p) = self.points.get_mut(point) {
+                p.pos = to;
+            }
+        }
+        self.set_link_lost(id, false);
+        Ok(LinkUpdate { rebuilt: false, dropped: Vec::new() })
     }
 
     /// Link `id` made again from `geom`, a fresh reading of its source, with new points and
@@ -2222,7 +2310,7 @@ impl Sketch {
         if closed && lay.lone.is_empty() && !flat(&lay.curves, &lay.pts) && !loops::valid(&lay.curves, &lay.pts) {
             return Err(SketchError::Invalid("projected face boundaries cross, touch or have ambiguous topology; last geometry retained".into()));
         }
-        self.rebuild_link(id, &lay, &points, &curves, None, &[], false, None)?;
+        self.rebuild_link(id, &lay, &points, &curves, None, &[], false, None, &[])?;
         self.set_link_curve_edges(id, geom, names);
         self.set_link_lost(id, false);
         Ok(LinkUpdate { rebuilt: true, dropped: Vec::new() })
@@ -2448,6 +2536,7 @@ impl Sketch {
         identities: &[(usize, usize)],
         by_face: bool,
         precomputed_lay: Option<Layout>,
+        ends: &[(Vec2, Option<Vec2>)],
         picked: bool,
     ) -> Result<(LinkUpdate, Option<Vec<usize>>)> {
         let Some(kind) = self.link(id).map(|l| l.kind) else {
@@ -2989,6 +3078,7 @@ impl Sketch {
             if one_for_one { identities } else { &[] },
             by_face && geometric.is_none(),
             depths.as_ref(),
+            ends,
         )?;
         // What the rebuild could not move to a matching new entity went: those constraints are
         // reported, so the sketch's warning can name them.

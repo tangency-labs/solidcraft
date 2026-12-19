@@ -627,6 +627,109 @@ pub fn points_round_axis(
     )
 }
 
+/// A line of a cone's or cylinder's section.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AxialLine {
+    /// The ends: on a cone the one nearer the axis first; on a cylinder, whose ends are as far
+    /// from it, the one reached first going along the plane's normal × `outward`.
+    pub ends: [Point3; 2],
+    /// The unit direction from the axis out to the line: which half of the plane it is on.
+    pub outward: Vec3,
+    /// Which of the cuts lie at each end.
+    pub cuts: [Vec<usize>; 2],
+    /// Whether it is a line of a cylinder.
+    pub on_cylinder: bool,
+}
+
+/// Each of `pieces`, a section of the cone or cylinder `on` by a plane through its axis with the
+/// normal `plane_normal`, as an [`AxialLine`] with the `cuts` within `gap` of each end (a cut
+/// nearer another end of a piece is that end's). `None` for any other surface, a piece that is no line, a
+/// line of no length, and a cone's line whose ends are as far from the axis as each other; a
+/// line shorter than `gap` is a line.
+#[must_use]
+pub fn axial_lines(
+    on: &Revolved,
+    plane_normal: Vec3,
+    pieces: &[AxialPiece],
+    cuts: &[Point3],
+    gap: f64,
+) -> Option<Vec<AxialLine>> {
+    let (on_axis, axis, on_cylinder) = match on {
+        Revolved::Cone { apex, axis, .. } => (*apex, *axis, false),
+        Revolved::Cylinder { origin, axis, .. } => (*origin, *axis, true),
+        _ => return None,
+    };
+    let along = axis.unitize().ok()?;
+    let normal = plane_normal.unitize().ok()?;
+    let from_axis = |p: Point3| {
+        let d = p - on_axis;
+        d - along * d.dot(along)
+    };
+    // Every end of a line piece, two to a piece in the order given (none for another kind). A cut
+    // within `gap` of an end belongs to it only if no end of any piece is nearer to the cut. An
+    // end equally near shares it only where the two ends are one point (within `gap` of each
+    // other, welded as one vertex): between ends that stay apart it is a stray tangent cut and
+    // goes to neither, whichever order the pieces come in.
+    let all_ends: Vec<Option<Point3>> = pieces
+        .iter()
+        .flat_map(|piece| match *piece {
+            AxialPiece::Line { start, end } => [Some(start), Some(end)],
+            _ => [None, None],
+        })
+        .collect();
+    let at = |index: usize| {
+        let Some(Some(end)) = all_ends.get(index) else {
+            return Vec::new();
+        };
+        cuts.iter()
+            .enumerate()
+            .filter(|(_, cut)| {
+                let here = (**cut - *end).length();
+                here <= gap
+                    && all_ends.iter().enumerate().all(|(k, other)| {
+                        let Some(other) = other else { return true };
+                        let there = (**cut - *other).length();
+                        here < there
+                            || (here == there && (*end - *other).length() <= gap)
+                            || k == index
+                    })
+            })
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>()
+    };
+    pieces
+        .iter()
+        .enumerate()
+        .map(|(number, piece)| {
+            let AxialPiece::Line { start, end } = *piece else {
+                return None;
+            };
+            // How far the end lies past the start, in the order the ends are given in.
+            let past = if on_cylinder {
+                (end - start).dot(normal.cross(from_axis(start).unitize().ok()?))
+            } else {
+                from_axis(end).length() - from_axis(start).length()
+            };
+            // No length is no length at all, as a number: a piece shorter than `gap` is a line.
+            if past.partial_cmp(&0.0).is_none() || past == 0.0 {
+                return None;
+            }
+            let (ends, kept) = if past > 0.0 {
+                ([start, end], [2 * number, 2 * number + 1])
+            } else {
+                ([end, start], [2 * number + 1, 2 * number])
+            };
+            let outward = from_axis(ends[1]).unitize().ok()?;
+            Some(AxialLine {
+                ends,
+                outward,
+                cuts: [at(kept[0]), at(kept[1])],
+                on_cylinder,
+            })
+        })
+        .collect()
+}
+
 /// Whether the plane through `plane_point` square to `plane_normal` (any length) holds the axis
 /// of `surface` within `tol` (the model's tolerance) wherever the axis passes the points
 /// `extent` (the corners of a box around the face), or for a sphere its centre: whether

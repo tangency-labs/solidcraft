@@ -3429,30 +3429,67 @@ pub(crate) fn refresh_sketch_links_with(
         let st = framed.as_ref();
         let plane = &plane;
         let mut named_face = None;
+        let mut on_pieces = None;
+        // An older link saved nothing to tell its lines by, so it can only follow one piece.
+        let mut one_of_pieces = false;
         if !l.auto_face
             && let (Some(name), LinkSource::Face { body, at }) = (&l.face_name, &mut source)
         {
-            let found = st.body(body).and_then(|target| {
-                if l.kind == LinkKind::Project {
-                    crate::name_lookup::locate_projected_face(target, name, *at)
-                } else {
-                    crate::naming::face_on_body(target, name, *at)
+            // A piece whose face is whole again: the lines the link saved, where each is proven.
+            // Looking the piece's name up could give it the whole face with every line on it.
+            if let Some(face) = relative.is_none().then(|| crate::section_lines::whole_again(st, l, name, body)).flatten() {
+                match crate::section_lines::merged_lines(st, plane, sk, l, body, face) {
+                    Some(geom) => on_pieces = Some(geom),
+                    None => {
+                        lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
+                        continue;
+                    }
                 }
-            });
-            let found = found.or_else(|| {
-                if !crate::name_lookup::refound_at_saved_point(name, st.body(body)) {
-                    return None;
+            // A cone face in several pieces: the lines the link saved, where each is proven,
+            // wherever on the pieces the saved point lies.
+            } else if let Some(geom) = relative.is_none().then(|| crate::section_lines::lines_on_pieces(st, plane, sk, l, name, body)).flatten() {
+                on_pieces = Some(geom);
+            } else {
+                let found = st.body(body).and_then(|target| {
+                    if l.kind == LinkKind::Project {
+                        crate::name_lookup::locate_projected_face(target, name, *at)
+                    } else {
+                        crate::naming::face_on_body(target, name, *at)
+                    }
+                });
+                let found = found.or_else(|| {
+                    if !crate::name_lookup::refound_at_saved_point(name, st.body(body)) {
+                        return None;
+                    }
+                    let hit = unchanged_face_at_saved_point(st, plane, l, sk, body, *at)?;
+                    warn.push(format!("projected face `{name}` has a new name; it was found again at its saved point, with the same edges"));
+                    Some(hit)
+                });
+                // Never a piece that would leave out a line the link saved.
+                let found = found.map(|(index, p)| {
+                    let kept = match relative {
+                        Some(_) => crate::section_lines::OnePiece::AsBefore,
+                        None => crate::section_lines::on_one_piece(st, plane, sk, l, name, body, index),
+                    };
+                    (index, p, kept)
+                });
+                match found {
+                    Some((_, p, crate::section_lines::OnePiece::Proven(geom))) => {
+                        *at = p;
+                        on_pieces = Some(geom);
+                    }
+                    Some((index, p, crate::section_lines::OnePiece::AsBefore)) => {
+                        one_of_pieces =
+                            l.kind == LinkKind::Intersect && l.section_lines.is_empty() && crate::section_lines::in_pieces(st, name, body);
+                        *at = p;
+                        named_face = Some((body.clone(), index, p));
+                    }
+                    _ => {
+                        lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
+                        continue;
+                    }
                 }
-                let hit = unchanged_face_at_saved_point(st, plane, l, sk, body, *at)?;
-                warn.push(format!("projected face `{name}` has a new name; it was found again at its saved point, with the same edges"));
-                Some(hit)
-            });
-            let Some((index, p)) = found else {
-                lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
-                continue;
-            };
-            *at = p;
-            named_face = Some((body.clone(), index, p));
+            }
         }
         // An edge the link keeps by name is that edge of its body, wherever it went. When no
         // edge has the name any more no other edge is taken for it: the sketch fails.
@@ -3530,6 +3567,13 @@ pub(crate) fn refresh_sketch_links_with(
         // plane (#27440). A link that owns no wire is read as before, so a planar include that
         // leaves the plane still becomes 3D.
         let in_space = l.kind == LinkKind::Include && !sk.link_wires(&l.id).is_empty();
+        let proven = on_pieces.is_some();
+        // Where the ends of section lines cut since the link was picked went, read before the
+        // link is made again.
+        let cut_ends = match &named_face {
+            Some((body, index, _)) if relative.is_none() => crate::section_lines::cut_ends(st, plane, sk, l, body, *index),
+            _ => Vec::new(),
+        };
         let resolved = if let LinkSource::Text { font, style, exprs, .. } = &source {
             let outlines = sk.saved_text_source_geometry_with_missing(&source);
             // A static text's stored source describes its stored curves. Explicit edits generate
@@ -3591,6 +3635,18 @@ pub(crate) fn refresh_sketch_links_with(
                     }
                     found => found,
                 })
+        } else if let Some(geom) = on_pieces {
+            Ok(Resolved {
+                geom,
+                wires: Vec::new(),
+                exact: Vec::new(),
+                source: source.clone(),
+                moved: false,
+                face_index: None,
+                edge_index: None,
+                vertex_index: None,
+                edge_names: l.curve_edges.clone(),
+            })
         } else if let Some((body, index, at)) = named_face {
             resolve_named_face(st, plane, l.kind, &body, index, at, &skip, in_space)
         } else if let Some(edge) = recovered_edge {
@@ -3640,6 +3696,11 @@ pub(crate) fn refresh_sketch_links_with(
                         let back = m.inverse();
                         geom = geom.iter().map(|g| back.geom(g)).collect();
                     }
+                    // Lines found again by what they run between are already in the order of the
+                    // link's curves: matching them again by name or place could swap them.
+                    if proven {
+                        return sk.move_link_lines(&l.id, &geom);
+                    }
                     let geom = saved_spline_copies(sk, &l.id, geom);
                     let (geom, edge_names, pieces) = saved_spline_pieces(sk, &l.id, geom, &r.edge_names);
                     // Match a face by its saved model-edge names while retaining the occurrence
@@ -3647,7 +3708,7 @@ pub(crate) fn refresh_sketch_links_with(
                     if renew {
                         sk.renew_unheld_link(&l.id, &geom, &edge_names)
                     } else if matches!(l.kind, LinkKind::Project | LinkKind::Intersect) {
-                        sk.update_link_named_pieces(&l.id, &geom, &edge_names, &pieces)
+                        sk.update_link_cut_lines(&l.id, &geom, &edge_names, &pieces, &cut_ends)
                     } else {
                         sk.update_link_detail(&l.id, &geom)
                     }
@@ -3655,6 +3716,7 @@ pub(crate) fn refresh_sketch_links_with(
                 // An attached face whose fresh outline cannot be matched to the link's (#9001's checks
                 // find its loops too changed to tell apart) is still the face its anchor finds.
                 let before = (l.auto_face && anchor.is_some()).then(|| sk.clone());
+                let had = sk.link_curves(&l.id).len();
                 let mut updated = read_into(sk, &r, &mut warn, false);
                 // Both readings below make the link from another outline than the one it was
                 // matched to, so its curves may change: they are taken only while nothing outside
@@ -3662,6 +3724,7 @@ pub(crate) fn refresh_sketch_links_with(
                 // outlines, and no sketch projects its curves). Otherwise the link keeps its last
                 // outline, as a profile picked by its curves needs.
                 if updated.is_err()
+                    && !proven
                     && let Some(before) = before
                     && sketch_id.is_some_and(|id| sketch_curves_unnamed(doc, id))
                 {
@@ -3705,6 +3768,13 @@ pub(crate) fn refresh_sketch_links_with(
                             && let Some(placement) = link.placement.as_mut()
                         {
                             placement.seen = Some(now);
+                        }
+                        let has = sk.link_curves(&l.id).len();
+                        if one_of_pieces && has < had {
+                            warn.push(format!(
+                                "projected {}: its face is in pieces now and only one is followed, with {has} of its {had} curves",
+                                l.source.describe_with(&|id| doc.feature_label(id))
+                            ));
                         }
                         if update.rebuilt && !update.dropped.is_empty() {
                             warn.push(format!(

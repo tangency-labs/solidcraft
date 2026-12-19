@@ -7926,3 +7926,1166 @@ fn offset_curve_from_an_imported_ellipse_rim_lies_its_distance_away() {
         serde_json::json!({"found": found, "curves": r.curves, "edge_at": [e.x, e.y, e.z], "deviation": r.deviation, "clipped": r.clipped})
     );
 }
+
+/// A turned cup (a cone from radius 2 out to radius 14, a second cone above it) with a ring joined
+/// across its wall, and a sketch holding the section of the lower cone by YZ: two lines, one each
+/// side of the axis. The ring's inner diameter is `inner_d`, its outer one `ring_d`. `split` adds
+/// more to the cup before the sketch is made: each feature it names is suppressed while the sketch
+/// is made, then restored.
+fn intersect_cup(inner_d: &str, ring_d: &str, split: &[&str]) -> (Session, u64) {
+    intersect_cup_shelved(inner_d, ring_d, split, ([0.0, 0.0, -8.0], [0.0, 0.0, 1.0]))
+}
+
+/// [`intersect_cup`] with the plane of a "Shelf" given: its origin and normal.
+fn intersect_cup_shelved(inner_d: &str, ring_d: &str, split: &[&str], shelf: ([f64; 3], [f64; 3])) -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "ring_d", "expression": ring_d}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Wall"}));
+    run(&mut s, "sketch.line", json!({"points": [[2, 2], [14, 14], [22, 30], [22, 34], [12.8, 16], [2, 5]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Wall", "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": "Cup", "name": "Cup"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ring"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 13}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 14}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "type": "diameter", "value": inner_d}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c2"], "type": "diameter", "value": "ring_d"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Ring", "profiles": [["c2"]], "operation": "join", "distance": "-15 mm", "name": "RingJoin"}));
+    for feature in split {
+        match *feature {
+            "Shelf" => {
+                run(&mut s, "solid.split_face", json!({"body": "Cup", "faces": [[0, 6, -6]], "plane": {"origin": shelf.0, "normal": shelf.1}}));
+                let name = s.doc.features.last().unwrap().name.clone();
+                run(&mut s, "timeline.suppress", json!({"feature": name, "suppressed": true}));
+            }
+            _ => {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bore"}));
+                run(&mut s, "sketch.circle.center", json!({"center": [0, 7], "radius": 0.5}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "solid.extrude", json!({"sketch": "Bore", "operation": "cut", "distance": "-36 mm", "name": "Hole"}));
+                run(&mut s, "timeline.suppress", json!({"feature": "Hole", "suppressed": true}));
+            }
+        }
+    }
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Cut"}));
+    run(&mut s, "sketch.intersect", json!({"refs": [{"face": [0, 6, -6], "body": "Cup"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let cut = s.doc.features.last().unwrap().id;
+    (s, cut)
+}
+
+fn ring_d(s: &mut Session, value: &str) {
+    run(s, "parameters.change", json!({"name": "ring_d", "expression": value}));
+}
+
+fn saved_sketch(s: &Session, cut: u64) -> solidcraft_sketch::Sketch {
+    s.doc.sketch(cut).unwrap().clone()
+}
+
+/// The lengths of the sketch's lines as the model reads them.
+fn line_lengths(s: &Session, cut: u64) -> Vec<f64> {
+    let state = s.model.state();
+    let sketch = &state.sketch(cut).unwrap().sketch;
+    (0..sketch.curves.len())
+        .map(|i| match sketch.curve_link_geom(i) {
+            Some(solidcraft_sketch::LinkGeom::Line(a, b)) => a.dist(b),
+            other => panic!("not a line: {other:?}"),
+        })
+        .collect()
+}
+
+fn assert_lines(s: &Session, cut: u64, ids: &[String], point_ids: &[String], length: f64) {
+    let (curves, points) = linked_ids_and_places(s, cut);
+    assert_eq!(curves, ids);
+    assert_eq!(points.into_iter().map(|p| p.0).collect::<Vec<_>>(), point_ids);
+    let lengths = line_lengths(s, cut);
+    assert!(lengths.iter().all(|l| (l - length).abs() < 1e-6), "{lengths:?} != {length}");
+}
+
+fn linked_names(s: &Session, cut: u64) -> (Vec<String>, Vec<String>) {
+    let (curves, points) = linked_ids_and_places(s, cut);
+    (curves, points.into_iter().map(|p| p.0).collect())
+}
+
+fn refused(s: &Session, cut: u64) -> bool {
+    s.model.result(cut).unwrap().error.is_some()
+}
+
+#[test]
+fn an_intersect_line_is_found_again_on_the_pieces_of_its_split_face() {
+    let (mut s, cut) = intersect_cup("ring_d - 2 mm", "28 mm", &[]);
+    let (curves, points) = linked_names(&s, cut);
+    // Two lines, their four ends and the origin.
+    assert_eq!((curves.len(), points.len()), (2, 5));
+    let saved = saved_sketch(&s, cut);
+    assert_eq!(saved.links[0].section_lines.len(), 2);
+    let root2 = std::f64::consts::SQRT_2;
+    ring_d(&mut s, "27 mm");
+    assert_lines(&s, cut, &curves, &points, 10.5 * root2);
+    let direct = linked_ids_and_places(&s, cut);
+    ring_d(&mut s, "27.99 mm");
+    assert_lines(&s, cut, &curves, &points, 10.995 * root2);
+    ring_d(&mut s, "31 mm");
+    ring_d(&mut s, "27 mm");
+    let through = linked_ids_and_places(&s, cut);
+    assert_eq!(through.0, direct.0);
+    assert!(through.1.iter().zip(&direct.1).all(|(a, b)| a.0 == b.0 && a.1.dist(b.1) < 1e-8), "{through:?} {direct:?}");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
+    assert_lines(&s, cut, &curves, &points, 10.5 * root2);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_lines(&reopened, cut, &curves, &points, 10.5 * root2);
+}
+
+#[test]
+fn a_strip_left_above_the_ring_does_not_join_an_intersect_line() {
+    let (mut s, cut) = intersect_cup("26 mm", "28 mm", &[]);
+    let (curves, points) = linked_names(&s, cut);
+    ring_d(&mut s, "27.99 mm");
+    assert_lines(&s, cut, &curves, &points, 11.0 * std::f64::consts::SQRT_2);
+}
+
+#[test]
+fn two_pieces_meeting_at_their_shared_edge_are_one_intersect_line() {
+    let (mut s, cut) = intersect_cup("26 mm", "28 mm", &["Shelf"]);
+    let (curves, points) = linked_names(&s, cut);
+    let shelf = s.doc.features.iter().find(|f| f.suppressed).unwrap().name.clone();
+    run(&mut s, "timeline.suppress", json!({"feature": shelf, "suppressed": false}));
+    assert_lines(&s, cut, &curves, &points, 11.0 * std::f64::consts::SQRT_2);
+}
+
+#[test]
+fn an_intersect_link_is_refused_whole_when_its_lines_are_not_proven() {
+    // Made while the ring clears the lower cone: each line runs on to the second cone, and with
+    // the ring across it no piece does.
+    let (mut s, cut) = intersect_cup("ring_d - 2 mm", "31 mm", &[]);
+    let saved = saved_sketch(&s, cut);
+    ring_d(&mut s, "27 mm");
+    assert!(refused(&s, cut), "{:?}", line_lengths(&s, cut));
+    assert_eq!(saved_sketch(&s, cut), saved);
+
+    // A hole through one line of the two, with the face split as well.
+    let (mut s, cut) = intersect_cup("ring_d - 2 mm", "28 mm", &["Hole"]);
+    ring_d(&mut s, "27 mm");
+    let saved = saved_sketch(&s, cut);
+    run(&mut s, "timeline.suppress", json!({"feature": "Hole", "suppressed": false}));
+    assert!(refused(&s, cut), "{:?}", line_lengths(&s, cut));
+    assert_eq!(saved_sketch(&s, cut), saved);
+}
+
+#[test]
+fn an_intersect_link_saved_without_its_neighbours_stays_lost_until_picked_again() {
+    let (s, cut) = intersect_cup("ring_d - 2 mm", "28 mm", &[]);
+    let (curves, points) = linked_names(&s, cut);
+    let mut doc = (*s.doc).clone();
+    let mut old = saved_sketch(&s, cut);
+    old.links[0].section_lines.clear();
+    for feature in &mut doc.features {
+        if feature.id == cut
+            && let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut feature.kind
+        {
+            *sketch = old.clone();
+        }
+    }
+    assert!(!doc.to_json().contains("section_lines"));
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
+    assert!(saved_sketch(&s, cut).links[0].section_lines.is_empty());
+    ring_d(&mut s, "27 mm");
+    assert!(refused(&s, cut));
+    assert!(saved_sketch(&s, cut).links[0].section_lines.is_empty());
+
+    ring_d(&mut s, "28 mm");
+    run(&mut s, "sketch.edit", json!({"sketch": cut}));
+    let link = old.links[0].id.clone();
+    run(&mut s, "sketch.repair_link", json!({"link": link, "ref": {"face": [0, 6, -6], "body": "Cup"}}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(saved_sketch(&s, cut).links[0].section_lines.len(), 2);
+    ring_d(&mut s, "27 mm");
+    assert_lines(&s, cut, &curves, &points, 10.5 * std::f64::consts::SQRT_2);
+}
+
+/// The curves and points of sketch `cut` as the model reads them, by id.
+fn linked_ids_and_places(s: &Session, cut: u64) -> (Vec<String>, Vec<(String, cad_values::Vec2)>) {
+    assert!(s.model.result(cut).unwrap().error.is_none(), "{:?}", s.model.result(cut));
+    let state = s.model.state();
+    let sketch = &state.sketch(cut).unwrap().sketch;
+    assert!(sketch.links.iter().all(|l| !l.lost));
+    (sketch.curves.iter().map(|c| c.id.clone()).collect(), sketch.points.iter().map(|p| (p.id.clone(), p.pos)).collect())
+}
+
+/// A body `Pin`: a cone of radius 2 at `z = 0` to 4 at `z = 60`.
+fn thin_cone() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Wall"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [2, 0], [4, -60], [0, -60]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Wall", "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": "Pin", "name": "Pin"}));
+    s
+}
+
+/// A thin cone with two slots to each side of the `YZ` plane, so that its section there is one line
+/// on each side: at `y > 0` from `a` to `a + 10`, at `y < 0` from `50 - a` to `60 - a`. The face is
+/// picked while whole, a line is drawn from the lower end of each section line, and the face is
+/// then split by the plane through `origin` across `normal`, clear of both.
+fn slotted_cone(origin: [f64; 3], normal: [f64; 3]) -> (Session, u64) {
+    let mut s = thin_cone();
+    run(&mut s, "parameters.add", json!({"name": "a", "expression": "1 mm"}));
+    for (name, y, start, distance) in [
+        ("LowFront", [0.5, 6.0], "0 mm", "a"),
+        ("HighFront", [0.5, 6.0], "a + 10 mm", "50 mm - a"),
+        ("LowBack", [-6.0, -0.5], "0 mm", "50 mm - a"),
+        ("HighBack", [-6.0, -0.5], "60 mm - a", "a"),
+    ] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+        run(&mut s, "sketch.line", json!({"points": [[-1, y[0]], [1, y[0]], [1, y[1]], [-1, y[1]]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": name, "operation": "cut", "start_offset": start, "distance": distance, "name": format!("{name}Cut")}),
+        );
+    }
+    run(&mut s, "solid.split_face", json!({"body": "Pin", "faces": [[-1.8, -2.4, 30]], "plane": {"origin": origin, "normal": normal}}));
+    let split = s.doc.features.last().unwrap().name.clone();
+    run(&mut s, "timeline.suppress", json!({"feature": split, "suppressed": true}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Cut"}));
+    run(&mut s, "sketch.intersect", json!({"refs": [{"face": [-1.8, -2.4, 30], "body": "Pin"}]}));
+    let cut = s.doc.features.last().unwrap().id;
+    let starts: Vec<_> = section_line_ends(&s, cut).into_iter().map(|(_, ends)| ends[0]).collect();
+    for p in starts {
+        run(&mut s, "sketch.line", json!({"points": [[p.x, p.y], [p.x * 3.0, p.y]]}));
+    }
+    // Drawing on the sketch leaves the curve names empty; picking the face again reads them.
+    let link = s.model.state().sketch(cut).unwrap().sketch.links[0].id.clone();
+    run(&mut s, "sketch.repair_link", json!({"link": link, "ref": {"face": [-1.8, -2.4, 30], "body": "Pin"}}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "timeline.suppress", json!({"feature": split, "suppressed": false}));
+    (s, cut)
+}
+
+/// Each linked line of sketch `cut` by curve id, its lower end first.
+fn section_line_ends(s: &Session, cut: u64) -> Vec<(String, [cad_values::Vec2; 2])> {
+    let state = s.model.state();
+    let sketch = &state.sketch(cut).unwrap().sketch;
+    (0..sketch.curves.len())
+        .filter(|i| sketch.curves[*i].link.is_some())
+        .filter_map(|i| match sketch.curve_link_geom(i) {
+            Some(solidcraft_sketch::LinkGeom::Line(a, b)) => Some((sketch.curves[i].id.clone(), if a.y <= b.y { [a, b] } else { [b, a] })),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_section_line_proven_by_its_neighbours_is_not_paired_again_by_place() {
+    let (mut s, cut) = slotted_cone([0.0; 3], [0.0, 1.0, 0.0]);
+    let before = section_line_ends(&s, cut);
+    assert_eq!(before.len(), 2, "{before:?}");
+    // Both lines carry the one face's name, so the names alone cannot tell them apart.
+    let names = saved_sketch(&s, cut).links[0].curve_edges.clone();
+    assert_eq!(names.len(), 2);
+    assert_eq!(names[0], names[1]);
+    let ties: Vec<_> = s.model.state().sketch(cut).unwrap().sketch.constraints.clone();
+    // Each line's side of the axis, and the heights it then spans: they trade heights.
+    run(&mut s, "parameters.change", json!({"name": "a", "expression": "49 mm"}));
+    let after = section_line_ends(&s, cut);
+    assert_eq!(after.len(), 2, "{after:?}");
+    for (id, old) in &before {
+        let Some((_, new)) = after.iter().find(|line| line.0 == *id) else { panic!("{id} is gone: {after:?}") };
+        assert_eq!(old[0].x > 0.0, new[0].x > 0.0, "{id} crossed the axis: {old:?} {new:?}");
+        let low = if old[0].y < 30.0 { 49.0 } else { 1.0 };
+        assert!((new[0].y - low).abs() < 1e-6 && (new[1].y - low - 10.0).abs() < 1e-6, "{id}: {new:?}");
+    }
+    assert_eq!(s.model.state().sketch(cut).unwrap().sketch.constraints, ties);
+    assert!(s.model.result(cut).unwrap().error.is_none(), "{:?}", s.model.result(cut));
+}
+
+#[test]
+fn an_intersect_link_is_refused_whole_when_a_piece_of_its_face_is_only_numbered() {
+    // Split across the slots, the face is in pieces that only their places tell apart.
+    let (s, cut) = slotted_cone([0.0, 0.0, 30.0], [0.0, 0.0, 1.0]);
+    assert!(refused(&s, cut), "{:?}", section_line_ends(&s, cut));
+}
+
+/// The thin cone with a slot at `y > 0` whose floor weaves across the cone line there, so that the
+/// one wavy face is met four times and two bands of the line are left between it and itself. Two
+/// suppressed slots, `LowCut` and `HighCut`, each take one of the bands away. The face is picked,
+/// then split into its parts below and above `z = 9`, with that split suppressed too.
+fn woven_cone() -> (Session, u64, String) {
+    let mut s = thin_cone();
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Weave"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[1, 0], [4, 12], [1.2, 24], [4.5, 36], [1.5, 48], [1.8, 60]]}));
+    run(&mut s, "sketch.line", json!({"points": [[1.8, 60], [7, 60], [7, 0], [1, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Weave", "distance": 2, "direction": "symmetric", "operation": "cut", "name": "WeaveCut"}));
+    for (name, start, distance) in [("LowCut", 2, 17), ("HighCut", 29, 15)] {
+        let sketch = format!("{name}Profile");
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": sketch}));
+        run(&mut s, "sketch.line", json!({"points": [[-1, 0.5], [1, 0.5], [1, 6], [-1, 6]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": sketch, "operation": "cut", "start_offset": start, "distance": distance, "name": name}));
+        run(&mut s, "timeline.suppress", json!({"feature": name, "suppressed": true}));
+    }
+    run(&mut s, "solid.split_face", json!({"body": "Pin", "faces": [[-1.8, -2.4, 30]], "plane": {"origin": [0, 0, 9], "normal": [0, 0, 1]}}));
+    let split = s.doc.features.last().unwrap().name.clone();
+    run(&mut s, "timeline.suppress", json!({"feature": split, "suppressed": true}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Cut"}));
+    run(&mut s, "sketch.intersect", json!({"refs": [{"face": [-1.8, -2.4, 30], "body": "Pin"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let cut = s.doc.features.last().unwrap().id;
+    (s, cut, split)
+}
+
+#[test]
+fn an_intersect_link_with_two_lines_between_the_same_faces_never_takes_the_other_band() {
+    let set = |s: &mut Session, feature: &str, suppressed: bool| {
+        run(s, "timeline.suppress", json!({"feature": feature, "suppressed": suppressed}));
+    };
+    let linked = |s: &Session, cut| saved_sketch(s, cut).curves.iter().filter(|c| c.link.is_some()).count();
+
+    // Straight from the pick: the face splits and the lower band goes.
+    let (mut s, cut, split) = woven_cone();
+    // Two bands at `y > 0` and the whole line at `y < 0`.
+    assert_eq!(section_line_ends(&s, cut).len(), 3);
+    let saved = saved_sketch(&s, cut);
+    set(&mut s, &split, false);
+    set(&mut s, "LowCut", false);
+    assert!(refused(&s, cut));
+    assert_eq!(saved_sketch(&s, cut), saved);
+
+    // With an update of the whole face in between, which takes the upper band and leaves the link
+    // the lower one. Then the face splits, the lower band goes and the upper one is back: it lies
+    // between the same faces on the same side as the line the link held.
+    let (mut s, cut, split) = woven_cone();
+    set(&mut s, "HighCut", false);
+    // Drawing on the sketch writes what the update left back into the design.
+    run(&mut s, "sketch.edit", json!({"sketch": cut}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 40], [45, 47]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(linked(&s, cut), 2);
+    let saved = saved_sketch(&s, cut);
+    set(&mut s, &split, false);
+    set(&mut s, "LowCut", false);
+    set(&mut s, "HighCut", true);
+    assert!(refused(&s, cut), "{:?}", section_line_ends(&s, cut));
+    assert_eq!(saved_sketch(&s, cut), saved);
+}
+
+#[test]
+fn deleting_an_intersect_line_by_hand_breaks_its_link() {
+    let (mut s, cut) = intersect_cup("ring_d - 2 mm", "28 mm", &[]);
+    let (curves, _) = linked_names(&s, cut);
+    run(&mut s, "sketch.edit", json!({"sketch": cut}));
+    run(&mut s, "sketch.delete", json!({"entities": [curves[0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let saved = saved_sketch(&s, cut);
+    assert!(saved.links.is_empty(), "{:?}", saved.links);
+    assert!(saved.curves.iter().all(|c| c.link.is_none()));
+    ring_d(&mut s, "27 mm");
+    assert!(!refused(&s, cut));
+    assert_eq!(saved_sketch(&s, cut), saved);
+}
+
+#[test]
+fn a_line_drawn_by_hand_stays_and_undo_gives_back_the_exact_intersect_sketch() {
+    let (mut s, cut) = intersect_cup("ring_d - 2 mm", "28 mm", &[]);
+    run(&mut s, "sketch.edit", json!({"sketch": cut}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 40], [45, 47]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let drawn = |s: &Session| {
+        let state = s.model.state();
+        let sketch = &state.sketch(cut).unwrap().sketch;
+        let i = sketch.curves.iter().position(|c| c.link.is_none()).unwrap();
+        (sketch.curves[i].id.clone(), sketch.curve_link_geom(i))
+    };
+    let (hand, lines, document) = (drawn(&s), section_line_ends(&s, cut), s.doc.to_json());
+    ring_d(&mut s, "27 mm");
+    let shorter = section_line_ends(&s, cut);
+    assert_eq!(shorter.iter().map(|l| &l.0).collect::<Vec<_>>(), lines.iter().map(|l| &l.0).collect::<Vec<_>>());
+    assert!(shorter.iter().all(|(_, [a, b])| (a.dist(*b) - 10.5 * std::f64::consts::SQRT_2).abs() < 1e-6), "{shorter:?}");
+    assert_eq!(drawn(&s), hand);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), document);
+    assert_eq!(section_line_ends(&s, cut), lines);
+    assert_eq!(drawn(&s), hand);
+}
+
+/// An older release reads `section_lines` as a field it does not know in a newer file. Read here
+/// under a name this build does not know either, it is kept and written back as it came.
+#[test]
+fn saved_section_lines_are_kept_by_a_release_that_does_not_know_them() {
+    let (s, _) = intersect_cup("ring_d - 2 mm", "28 mm", &[]);
+    let text = s.doc.to_json();
+    assert!(text.contains("\"section_lines\""));
+    let mut raw: Value = serde_json::from_str(&text.replace("\"section_lines\"", "\"section_lines_later\"")).unwrap();
+    let format = raw["format"].as_str().unwrap().to_string();
+    let family = format.trim_end_matches(|c: char| c.is_ascii_digit());
+    raw["format"] = json!(format!("{family}{}", u32::MAX));
+    let loaded = solidcraft_doc::Document::from_json(&raw.to_string()).unwrap();
+    let saved: Value = serde_json::from_str(&loaded.to_json()).unwrap();
+    let lines = |v: &Value| -> Vec<Value> {
+        v["features"].as_array().unwrap().iter().filter_map(|f| f["sketch"]["links"][0].get("section_lines_later").cloned()).collect()
+    };
+    assert_eq!(lines(&raw).len(), 1);
+    assert_eq!(lines(&saved), lines(&raw));
+}
+
+/// A round wall (radius 10, height 20) with a window cut into it on each side from z = `gz`
+/// upwards, a sketch holding the wall's section by XZ, and a line of the sketch's own tied to
+/// the far end of the first section line, where the wall meets the window's floor.
+fn tied_wall() -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "gz", "expression": "12 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S1", "distance": "20 mm"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "gz", "name": "P"}));
+    run(&mut s, "sketch.create", json!({"plane": "P", "name": "S2"}));
+    run(&mut s, "sketch.line", json!({"points": [[6, -5], [12, -5], [12, 5], [6, 5], [6, -5]]}));
+    run(&mut s, "sketch.line", json!({"points": [[-12, -5], [-6, -5], [-6, 5], [-12, 5], [-12, -5]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S2", "distance": "10 mm - 40*(12 mm - gz)", "operation": "cut"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S3"}));
+    run(&mut s, "sketch.intersect", json!({"refs": [{"face": [0, 10, 5]}], "construction": false}));
+    run(&mut s, "sketch.line", json!({"points": [[14, -12], [16, -25]], "connect": false}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l3.start", "b": "l1.end"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sketch = s.doc.features.last().unwrap().id;
+    (s, sketch)
+}
+
+/// How far from the XY plane the start of the sketch's own line is, and its x.
+fn tie(s: &Session, sketch: u64) -> (f64, f64) {
+    assert!(s.model.result(sketch).unwrap().error.is_none(), "{:?}", s.model.result(sketch));
+    let state = s.model.state();
+    let held = &state.sketch(sketch).unwrap().sketch;
+    let line = held.curves.iter().find(|c| c.link.is_none()).unwrap();
+    let solidcraft_sketch::CurveKind::Line { a, .. } = line.kind else { panic!("line") };
+    let p = held.points[a].pos;
+    (p.y.abs(), p.x)
+}
+
+fn assert_tie(s: &Session, sketch: u64, far: f64, x: f64) {
+    let found = tie(s, sketch);
+    assert!((found.0 - far).abs() < 1e-6 && (found.1 - x).abs() < 1e-6, "{found:?} != ({far}, {x})");
+}
+
+fn gz(s: &mut Session, value: &str) {
+    run(s, "parameters.change", json!({"name": "gz", "expression": value}));
+}
+
+#[test]
+fn a_tie_stays_where_its_section_line_meets_the_same_face_when_the_line_is_cut() {
+    for (value, far) in [("11.8 mm", 11.8), ("11.95 mm", 11.95)] {
+        let (mut s, sketch) = tied_wall();
+        let x = tie(&s, sketch).1;
+        assert_tie(&s, sketch, 12.0, x);
+        gz(&mut s, value);
+        assert_tie(&s, sketch, far, x);
+        run(&mut s, "edit.undo", json!({}));
+        assert_tie(&s, sketch, 12.0, x);
+        run(&mut s, "edit.redo", json!({}));
+        assert_tie(&s, sketch, far, x);
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_tie(&reopened, sketch, far, x);
+    }
+}
+
+#[test]
+fn a_tie_goes_when_the_face_it_met_is_gone_from_a_cut_section_line() {
+    let (mut s, sketch) = tied_wall();
+    let x = tie(&s, sketch).1;
+    // Two more windows: one across the old floor, one lower down, so the line is in two pieces
+    // and neither ends on the floor the tie was on.
+    for (from, depth) in [("3 mm", "1 mm"), ("9 mm", "4 mm")] {
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": from, "name": format!("at {from}")}));
+        run(&mut s, "sketch.create", json!({"plane": format!("at {from}"), "name": format!("w {from}")}));
+        run(&mut s, "sketch.line", json!({"points": [[6, -5], [12, -5], [12, 5], [6, 5], [6, -5]]}));
+        run(&mut s, "sketch.line", json!({"points": [[-12, -5], [-6, -5], [-6, 5], [-12, 5], [-12, -5]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": format!("w {from}"), "distance": depth, "operation": "cut"}));
+        let made = s.doc.features.len();
+        let extrude = s.doc.features[made - 1].id;
+        for name in [format!("at {from}"), format!("w {from}")] {
+            // Where the tied sketch is now: each move before it shifts it one place on.
+            let at = s.doc.features.iter().position(|f| f.id == sketch).unwrap();
+            let id = s.doc.features.iter().find(|f| f.name == name).unwrap().id;
+            run(&mut s, "timeline.reorder", json!({"feature": id, "position": at}));
+        }
+        let at = s.doc.features.iter().position(|f| f.id == sketch).unwrap();
+        run(&mut s, "timeline.reorder", json!({"feature": extrude, "position": at}));
+    }
+    // It stays where it was, tied to nothing.
+    assert_tie(&s, sketch, 12.0, x);
+    let state = s.model.state();
+    let held = &state.sketch(sketch).unwrap().sketch;
+    assert!(held.constraints.is_empty(), "{:?}", held.constraints);
+    let warning = s.model.result(sketch).unwrap().warning.clone().unwrap_or_default();
+    assert!(warning.contains("removed 1 constraint") && warning.contains("k1"), "{warning}");
+}
+
+#[test]
+fn a_tie_saved_without_the_neighbours_moves_as_before_until_the_link_is_picked_again() {
+    for picked_again in [false, true] {
+        let (s, sketch) = tied_wall();
+        let x = tie(&s, sketch).1;
+        let mut doc = (*s.doc).clone();
+        let mut old = saved_sketch(&s, sketch);
+        old.links[0].section_lines.clear();
+        for feature in &mut doc.features {
+            if feature.id == sketch
+                && let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut feature.kind
+            {
+                *sketch = old.clone();
+            }
+        }
+        let mut s = Session::new(doc);
+        if picked_again {
+            run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+            run(&mut s, "sketch.repair_link", json!({"link": old.links[0].id, "ref": {"face": [0, 10, 5]}}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        gz(&mut s, "11.8 mm");
+        // Today's result without the field: the far end of the whole link.
+        assert_tie(&s, sketch, if picked_again { 11.8 } else { 20.0 }, x);
+    }
+}
+
+#[test]
+fn a_tie_where_the_wall_meets_its_top_stays_there_when_the_line_is_cut_below() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S1", "distance": "20 mm"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "9 mm", "name": "P"}));
+    run(&mut s, "sketch.create", json!({"plane": "P", "name": "S2"}));
+    run(&mut s, "sketch.line", json!({"points": [[6, -5], [12, -5], [12, 5], [6, 5], [6, -5]]}));
+    run(&mut s, "sketch.line", json!({"points": [[-12, -5], [-6, -5], [-6, 5], [-12, 5], [-12, -5]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S2", "distance": "2 mm", "operation": "cut"}));
+    let window = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.suppress", json!({"feature": window, "suppressed": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S3"}));
+    run(&mut s, "sketch.intersect", json!({"refs": [{"face": [0, 10, 5]}], "construction": false}));
+    let sketch = s.doc.features.last().unwrap().id;
+    let top = saved_sketch(&s, sketch).points.iter().filter(|p| p.link.is_some() && p.pos.x > 0.0).map(|p| p.pos.y).fold(0.0, f64::min);
+    assert!((top + 20.0).abs() < 1e-6, "{top}");
+    run(&mut s, "sketch.line", json!({"points": [[14, -22], [16, -25]], "connect": false}));
+    let end = saved_sketch(&s, sketch)
+        .curves
+        .iter()
+        .filter(|c| c.link.is_some())
+        .find_map(|c| {
+            let solidcraft_sketch::CurveKind::Line { a, b } = c.kind else { return None };
+            let held = saved_sketch(&s, sketch);
+            [(a, "start"), (b, "end")].into_iter().find_map(|(p, at)| {
+                let p = held.points[p].pos;
+                (p.x > 0.0 && (p.y + 20.0).abs() < 1e-6).then(|| format!("{}.{at}", c.id))
+            })
+        })
+        .unwrap();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l3.start", "b": end}));
+    run(&mut s, "sketch.finish", json!({}));
+    let x = tie(&s, sketch).1;
+    assert_tie(&s, sketch, 20.0, x);
+    run(&mut s, "timeline.suppress", json!({"feature": window, "suppressed": false}));
+    assert_tie(&s, sketch, 20.0, x);
+    assert_eq!(s.model.state().sketch(sketch).unwrap().sketch.constraints.len(), 1);
+}
+
+/// A cone, radius 10 at the bottom and 5 at the top, and a slab of the height `h` across it, its
+/// two sides along X: `profile` in the XY plane. The `YZ` section of each piece of the cone face
+/// that `picks` name is then taken while the slab is 12 mm high.
+fn slabbed_cone(profile: &[[i64; 2]], picks: &[[i64; 3]]) -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "12 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Cone"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [5, -10], [0, -10]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Cone", "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": "Body1"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Slab"}));
+    run(&mut s, "sketch.line", json!({"points": profile, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Slab", "distance": "h", "operation": "join"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Section"}));
+    for at in picks {
+        run(&mut s, "sketch.intersect", json!({"refs": [{"face": at, "body": "Body1"}]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let sketch = s.doc.features.last().unwrap().id;
+    (s, sketch)
+}
+
+const WIDE_ONE_SIDE: [[i64; 2]; 8] = [[-20, -1], [20, -1], [20, 1], [4, 1], [4, 4], [-4, 4], [-4, 1], [-20, 1]];
+const WIDE_BOTH_SIDES: [[i64; 2]; 12] =
+    [[-20, -1], [-4, -1], [-4, -4], [4, -4], [4, -1], [20, -1], [20, 1], [4, 1], [4, 4], [-4, 4], [-4, 1], [-20, 1]];
+const PLAIN_SLAB: [[i64; 2]; 4] = [[-20, -1], [20, -1], [20, 1], [-20, 1]];
+const BOTH_PIECES: [[i64; 3]; 2] = [[0, 9, 2], [0, -9, 2]];
+
+/// The sketch's linked lines: id and ends, the lower end first.
+fn linked_sections(s: &Session, sketch: u64) -> Vec<(String, [cad_values::Vec2; 2])> {
+    assert!(s.model.result(sketch).unwrap().error.is_none(), "{:?}", s.model.result(sketch));
+    section_line_ends(s, sketch)
+}
+
+fn set(s: &mut Session, name: &str, value: &str) {
+    run(s, "parameters.change", json!({"name": name, "expression": value}));
+}
+
+#[test]
+fn section_lines_of_pieces_that_become_one_face_keep_their_links() {
+    for profile in [&WIDE_ONE_SIDE[..], &WIDE_BOTH_SIDES, &PLAIN_SLAB] {
+        let (mut s, sketch) = slabbed_cone(profile, &BOTH_PIECES);
+        let before = linked_sections(&s, sketch);
+        assert_eq!(before.len(), 2, "{before:?}");
+        set(&mut s, "h", "6 mm");
+        let file = std::env::temp_dir().join(format!("solidcraft-merged-pieces-{}-{}.solidcraft", std::process::id(), profile.len()));
+        run(&mut s, "file.save_as", json!({"path": file.to_string_lossy()}));
+        let mut reopened = Session::default();
+        run(&mut reopened, "doc.open", json!({"path": file.to_string_lossy()}));
+        let _ = std::fs::remove_file(&file);
+        for after in [linked_sections(&s, sketch), linked_sections(&reopened, sketch)] {
+            assert_eq!(after.len(), 2, "one line per link: {after:?}");
+            for ((id, old), (new_id, new)) in before.iter().zip(&after) {
+                assert_eq!(id, new_id);
+                assert_eq!(old[0].x > 0.0, new[0].x > 0.0, "{id} crossed the axis: {old:?} {new:?}");
+                // The whole side of the cone, from the bottom to the top.
+                assert!((new[0].y - new[1].y).abs() - 10.0 < 1e-6 && ((new[0] - new[1]).length() - 125f64.sqrt()).abs() < 1e-6, "{new:?}");
+            }
+        }
+        set(&mut reopened, "h", "12 mm");
+        run(&mut s, "edit.undo", json!({}));
+        for again in [linked_sections(&s, sketch), linked_sections(&reopened, sketch)] {
+            assert_eq!(again.len(), 2, "{again:?}");
+            for ((_, old), (_, new)) in before.iter().zip(&again) {
+                assert!((old[0] - new[0]).length() < 1e-6 && (old[1] - new[1]).length() < 1e-6, "{old:?} {new:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_merged_section_line_follows_an_end_onto_a_face_that_was_already_beside_its_piece() {
+    // A tall wide part: at 12 mm the line ends below, on its wall.
+    let profile = [[-20, -1], [20, -1], [20, 1], [4, 1], [4, 7], [-4, 7], [-4, 1], [-20, 1]];
+    let (mut s, sketch) = slabbed_cone(&profile, &[[0, 9, 2]]);
+    let before = linked_sections(&s, sketch);
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert!((before[0].1[1].y - before[0].1[0].y).abs() < 9.0, "cut short by the wall: {before:?}");
+    set(&mut s, "h", "4 mm");
+    let after = linked_sections(&s, sketch);
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert_eq!((&after[0].0, after[0].1[0].x > 0.0), (&before[0].0, before[0].1[0].x > 0.0), "{after:?}");
+    assert!(((after[0].1[0] - after[0].1[1]).length() - 125f64.sqrt()).abs() < 1e-6, "{after:?}");
+}
+
+/// The sketch says its projections are lost.
+fn assert_lost(s: &Session, sketch: u64) {
+    let error = s.model.result(sketch).unwrap().error.clone().unwrap_or_default();
+    assert!(error.contains("lost") && error.contains("project it again"), "{error:?}");
+}
+
+#[test]
+fn a_merged_face_is_refused_when_the_line_now_ends_on_a_face_the_piece_never_touched() {
+    // The slab covers the whole top of the cone, so the piece picked does not reach it.
+    let profile = [[-20, -1], [20, -1], [20, 1], [6, 1], [6, 7], [-6, 7], [-6, 1], [-20, 1]];
+    let (mut s, sketch) = slabbed_cone(&profile, &[[0, 9, 2]]);
+    assert_eq!(linked_sections(&s, sketch).len(), 1);
+    set(&mut s, "h", "4 mm");
+    assert_lost(&s, sketch);
+}
+
+/// A cylinder of radius 10 and height 30, with a groove `depth` deep from z = 10 to 14, and the
+/// `YZ` section of each band that `picks` name.
+fn grooved_cylinder(picks: &[[i64; 3]]) -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "depth", "expression": "2 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S1", "distance": "30 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Groove"}));
+    run(&mut s, "sketch.line", json!({"points": [[8, -10], [12, -10], [12, -14], [8, -14]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Groove", "axis": "Z", "angle": "360 deg", "operation": "cut", "name": "Ring"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Section"}));
+    for at in picks {
+        run(&mut s, "sketch.intersect", json!({"refs": [{"face": at}]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let sketch = s.doc.features.last().unwrap().id;
+    (s, sketch)
+}
+
+#[test]
+fn one_band_of_two_does_not_take_the_other_when_the_groove_between_them_is_filled() {
+    for picks in [&[[0, 10, 5]][..], &[[0, 10, 22]], &[[0, 10, 5], [0, 10, 22]]] {
+        let (mut s, sketch) = grooved_cylinder(picks);
+        // A band's section is a line on each side of the axis.
+        let before = linked_sections(&s, sketch);
+        assert_eq!(before.len(), 2 * picks.len(), "{before:?}");
+        run(&mut s, "timeline.suppress", json!({"feature": "Ring", "suppressed": true}));
+        assert_lost(&s, sketch);
+    }
+}
+
+#[test]
+fn a_merged_face_without_the_saved_neighbours_is_lost_as_before() {
+    let (s, sketch) = slabbed_cone(&WIDE_BOTH_SIDES, &BOTH_PIECES);
+    let mut doc = (*s.doc).clone();
+    let mut old = saved_sketch(&s, sketch);
+    old.links.iter_mut().for_each(|link| link.section_lines.clear());
+    for feature in &mut doc.features {
+        if feature.id == sketch
+            && let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut feature.kind
+        {
+            *sketch = old.clone();
+        }
+    }
+    let mut s = Session::new(doc);
+    set(&mut s, "h", "6 mm");
+    assert_lost(&s, sketch);
+}
+
+/// A single connected cone face whose positive-Y generator can be removed without
+/// removing its negative-Y generator. The Y=0 split is off when the link is picked.
+fn a_section_link_before_one_side_is_removed() -> (Session, u64, String) {
+    // Wide enough to take the revolve's seam with the line, so that one face is left.
+    a_section_link_with_an_eraser([[-1.0, -0.5], [6.0, -0.5], [6.0, 6.0], [-1.0, 6.0]])
+}
+
+/// The same with the slot that takes the line out drawn as `eraser`.
+fn a_section_link_with_an_eraser(eraser: [[f64; 2]; 4]) -> (Session, u64, String) {
+    let mut s = thin_cone();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "EraseFrontProfile"}));
+    run(&mut s, "sketch.line", json!({"points": [[-1, 0.5], [1, 0.5], [1, 6], [-1, 6]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    // A permanent short slot gives the two half-cones different neighbours,
+    // rather than pieces distinguished only by unproven numeric suffixes.
+    run(&mut s, "solid.extrude", json!({"sketch": "EraseFrontProfile", "operation": "cut", "distance": 1, "name": "FrontRelief"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "EraserProfile"}));
+    run(&mut s, "sketch.line", json!({"points": eraser, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "EraserProfile", "operation": "cut", "distance": 60, "name": "EraseFront"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "EraseFront", "suppressed": true}));
+    run(&mut s, "solid.split_face", json!({"body": "Pin", "faces": [[-1.8, -2.4, 30]], "plane": {"origin": [0, 0, 0], "normal": [0, 1, 0]}}));
+    let split = s.doc.features.last().unwrap().name.clone();
+    run(&mut s, "timeline.suppress", json!({"feature": split, "suppressed": true}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Cut"}));
+    run(&mut s, "sketch.intersect", json!({"refs": [{"face": [-1.8, -2.4, 30], "body": "Pin"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let cut = s.doc.features.last().unwrap().id;
+    assert!(!refused(&s, cut));
+    assert_eq!(section_line_ends(&s, cut).len(), 2);
+    assert_eq!(saved_sketch(&s, cut).links[0].section_lines.len(), 2);
+    (s, cut, split)
+}
+
+#[test]
+fn a_split_that_parts_the_two_section_lines_keeps_both() {
+    let (mut s, cut, split) = a_section_link_before_one_side_is_removed();
+    let before = section_line_ends(&s, cut);
+    run(&mut s, "timeline.suppress", json!({"feature": split, "suppressed": false}));
+    assert_section_source_has_proven_pieces(&s, cut);
+    assert!(!refused(&s, cut), "{:?}", s.model.result(cut));
+    assert_eq!(section_line_ends(&s, cut), before);
+}
+
+/// The sketch `cut` as a design from before the lines' neighbours were saved has it.
+fn without_section_lines(s: &Session, cut: u64) -> Session {
+    let mut doc = (*s.doc).clone();
+    for feature in &mut doc.features {
+        if feature.id == cut
+            && let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut feature.kind
+        {
+            sketch.links.iter_mut().for_each(|link| link.section_lines.clear());
+        }
+    }
+    Session::new(doc)
+}
+
+#[test]
+fn an_older_link_that_follows_one_piece_says_that_a_line_is_gone() {
+    let (s, cut, split) = a_section_link_before_one_side_is_removed();
+    let mut s = without_section_lines(&s, cut);
+    run(&mut s, "timeline.suppress", json!({"feature": split, "suppressed": false}));
+    let result = s.model.result(cut).unwrap();
+    assert!(result.error.is_none(), "{result:?}");
+    assert_eq!(section_line_ends(&s, cut).len(), 1);
+    let warning = result.warning.clone().unwrap_or_default();
+    assert!(warning.contains("in pieces") && warning.contains("1 of its 2 curves"), "{warning:?}");
+}
+
+fn assert_section_source_has_proven_pieces(s: &Session, cut: u64) {
+    use solidcraft_doc::persistent_name::{FaceName, Suffix};
+    let whole = |name: &str| {
+        let mut face = FaceName::parse(name).unwrap();
+        while matches!(face.suffixes.last(), Some(Suffix::Piece(_) | Suffix::Numbered(_))) {
+            face.suffixes.pop();
+        }
+        face
+    };
+    let saved = saved_sketch(s, cut);
+    let wanted = whole(saved.links[0].face_name.as_deref().unwrap());
+    let state = s.model.state();
+    let body = state.body("Pin").unwrap();
+    let names = solidcraft_doc::naming::face_names(body);
+    let pieces: Vec<_> = names.iter().enumerate().filter(|(_, name)| whole(name) == wanted).map(|(i, _)| i).collect();
+    assert!(pieces.len() >= 2, "setup must reach split-face recovery: {pieces:?}");
+    assert!(
+        pieces.iter().all(|i| solidcraft_doc::naming::face_name_exact(body, *i)),
+        "setup must not refuse at the unproven-piece guard: {pieces:?}"
+    );
+}
+
+#[test]
+fn a_missing_saved_section_line_refuses_the_split_face_link_without_an_intermediate_edit() {
+    let (mut s, cut, split) = a_section_link_before_one_side_is_removed();
+    let saved = saved_sketch(&s, cut);
+    // The whole face keeps its legacy behavior: just the negative-Y line remains.
+    run(&mut s, "timeline.suppress", json!({"feature": "EraseFront", "suppressed": false}));
+    assert!(!refused(&s, cut));
+    let current = section_line_ends(&s, cut);
+    assert_eq!(current.len(), 1, "setup must remove exactly one generator: {current:?}");
+    assert!(current[0].1.iter().all(|p| p.x < 0.0), "{current:?}");
+    assert_eq!(saved_sketch(&s, cut), saved);
+    run(&mut s, "timeline.suppress", json!({"feature": split, "suppressed": false}));
+    assert_section_source_has_proven_pieces(&s, cut);
+    assert!(refused(&s, cut), "one original saved line has no current match");
+    assert_eq!(saved_sketch(&s, cut), saved);
+}
+
+fn a_section_link_after_a_whole_face_update_is_saved() -> (Session, u64, String) {
+    let (mut s, cut, split) = a_section_link_before_one_side_is_removed();
+    let original = saved_sketch(&s, cut).links[0].section_lines.clone();
+    run(&mut s, "timeline.suppress", json!({"feature": "EraseFront", "suppressed": false}));
+    assert!(!refused(&s, cut));
+    let current = section_line_ends(&s, cut);
+    assert_eq!(current.len(), 1, "setup must remove exactly one generator: {current:?}");
+    assert!(current[0].1.iter().all(|p| p.x < 0.0), "{current:?}");
+    // A harmless ordinary curve persists the refreshed whole-face link. It does
+    // not repick the source, so both original saved section-line keys must stay.
+    run(&mut s, "sketch.edit", json!({"sketch": cut}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 40], [45, 47]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let saved = saved_sketch(&s, cut);
+    assert_eq!(saved.links[0].section_lines, original);
+    let held: Vec<_> = saved.curves.iter().filter(|c| c.link.is_some()).collect();
+    assert_eq!(held.len(), 1);
+    // Distinguish the intended source path from a rebuild that assigned a new ID.
+    assert!(original.iter().any(|line| line.curve == held[0].id), "the surviving line must keep its saved identity");
+    assert_eq!(saved.curves.iter().filter(|c| c.link.is_none()).count(), 1);
+    (s, cut, split)
+}
+
+#[test]
+fn a_missing_saved_section_line_still_refuses_after_a_whole_face_update_is_saved() {
+    let (mut s, cut, split) = a_section_link_after_a_whole_face_update_is_saved();
+    let saved = saved_sketch(&s, cut);
+    run(&mut s, "timeline.suppress", json!({"feature": split, "suppressed": false}));
+    assert_section_source_has_proven_pieces(&s, cut);
+    assert!(refused(&s, cut), "an edit must not turn a missing original saved line into an ignorable extra: {:?}", section_line_ends(&s, cut));
+    assert_eq!(saved_sketch(&s, cut), saved);
+}
+
+#[test]
+fn restoring_the_body_after_a_saved_one_line_update_never_silently_omits_an_original_line() {
+    let (mut s, cut, split) = a_section_link_after_a_whole_face_update_is_saved();
+    let saved = saved_sketch(&s, cut);
+    run(&mut s, "timeline.suppress", json!({"feature": split, "suppressed": false}));
+    run(&mut s, "timeline.suppress", json!({"feature": "EraseFront", "suppressed": true}));
+    assert_section_source_has_proven_pieces(&s, cut);
+    // The cone is geometrically back to the body picked, merely split at Y=0.
+    // A successful recovery cannot call an original saved line an extra and omit it.
+    if !refused(&s, cut) {
+        let found = section_line_ends(&s, cut);
+        let mut ids: Vec<_> = found.into_iter().map(|(id, _)| id).collect();
+        let mut original: Vec<_> = saved.links[0].section_lines.iter().map(|line| line.curve.clone()).collect();
+        ids.sort();
+        original.sort();
+        assert_eq!(ids, original, "successful recovery silently omitted an original saved line after a body round trip");
+        assert!(s.model.state().sketch(cut).unwrap().sketch.links.iter().all(|link| !link.lost));
+    }
+    assert_eq!(saved_sketch(&s, cut), saved);
+}
+
+#[test]
+fn a_slot_that_leaves_the_face_in_two_faces_and_takes_a_saved_line_refuses_the_link() {
+    // A narrow slot: the seam stays, and with the slot it parts the face in two.
+    let (mut s, cut, _) = a_section_link_with_an_eraser([[-1.0, 0.5], [1.0, 0.5], [1.0, 6.0], [-1.0, 6.0]]);
+    run(&mut s, "timeline.suppress", json!({"feature": "EraseFront", "suppressed": false}));
+    assert!(refused(&s, cut), "{:?}", section_line_ends(&s, cut));
+}
+
+#[test]
+fn a_section_line_the_user_deleted_does_not_refuse_anything_at_the_next_split() {
+    let (mut s, cut, split) = a_section_link_before_one_side_is_removed();
+    let lines = section_line_ends(&s, cut);
+    run(&mut s, "sketch.edit", json!({"sketch": cut}));
+    run(&mut s, "sketch.delete", json!({"entities": [lines[0].0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "timeline.suppress", json!({"feature": split, "suppressed": false}));
+    assert!(!refused(&s, cut), "{:?}", s.model.result(cut));
+    // Deleting one line of a section link breaks the link: the other stays as plain geometry.
+    let sketch = saved_sketch(&s, cut);
+    assert!(sketch.links.is_empty(), "{:?}", sketch.links);
+    assert!(sketch.curves.iter().any(|c| c.id == lines[1].0), "{:?}", sketch.curves);
+}
+
+/// The sketch `cut` as one from a file that named faces the plain way: the name of a face that
+/// is in pieces since means the piece the saved point lies on. `change` alters its saved curves.
+fn plain_named(s: &Session, cut: u64, change: impl Fn(&mut solidcraft_sketch::Sketch)) -> Session {
+    let mut doc = (*s.doc).clone();
+    for feature in &mut doc.features {
+        if feature.id == cut {
+            feature.plain_face_names = true;
+            if let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut feature.kind {
+                change(sketch);
+            }
+        }
+    }
+    Session::new(doc)
+}
+
+/// A cylinder whose face two slots part into a narrow strip and the rest, which has both lines of
+/// the section through `YZ`; with `notched`, the upper end of the line at `y > 0` is cut away too.
+/// The section is linked before those cuts, with a line of the sketch's own tied to the end of
+/// each section line. Returns the ends of the section lines and of those lines, as linked.
+fn slotted_cylinder(notched: bool) -> (Session, u64, Vec<String>, Vec<(String, [cad_values::Vec2; 2])>) {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S1", "distance": "30 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Slots"}));
+    run(&mut s, "sketch.line", json!({"points": [[7, 3], [11, 3], [11, 4], [7, 4]], "closed": true}));
+    run(&mut s, "sketch.line", json!({"points": [[7, -4], [11, -4], [11, -3], [7, -3]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Slots", "distance": "30 mm", "operation": "cut", "name": "SlotCut"}));
+    let mut cuts = vec!["SlotCut".to_string()];
+    if notched {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "NotchProfile"}));
+        run(&mut s, "sketch.line", json!({"points": [[-1, 8], [1, 8], [1, 12], [-1, 12]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "NotchProfile", "operation": "cut", "start_offset": 20, "distance": 10, "name": "Notch"}));
+        cuts.push("Notch".to_string());
+    }
+    for name in cuts.iter().rev() {
+        run(&mut s, "timeline.suppress", json!({"feature": name, "suppressed": true}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Cut"}));
+    run(&mut s, "sketch.intersect", json!({"refs": [{"face": [0, 10, 5]}]}));
+    let cut = s.doc.features.last().unwrap().id;
+    let before = section_line_ends(&s, cut);
+    assert_eq!(before.len(), 2);
+    for (i, (id, ends)) in before.iter().enumerate() {
+        let p = ends[0];
+        run(&mut s, "sketch.line", json!({"points": [[p.x * 2.0, p.y], [p.x * 3.0, p.y]], "connect": false}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": format!("l{}.start", i + 3), "b": format!("{id}.start")}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(saved_sketch(&s, cut).links[0].section_lines.len(), 2);
+    (s, cut, cuts, before)
+}
+
+/// Every line of sketch `cut` by id, its ends.
+fn all_line_ends(s: &Session, cut: u64) -> std::collections::BTreeMap<String, [cad_values::Vec2; 2]> {
+    let state = s.model.state();
+    let sketch = &state.sketch(cut).unwrap().sketch;
+    sketch
+        .curves
+        .iter()
+        .filter_map(|curve| match curve.kind {
+            solidcraft_sketch::CurveKind::Line { a, b } => Some((curve.id.clone(), [sketch.points.get(a)?.pos, sketch.points.get(b)?.pos])),
+            _ => None,
+        })
+        .collect()
+}
+
+fn turn_on(s: &mut Session, features: &[String]) {
+    for name in features {
+        run(s, "timeline.suppress", json!({"feature": name, "suppressed": false}));
+    }
+}
+
+#[test]
+fn the_piece_that_has_both_section_lines_keeps_their_ids_ends_and_ties() {
+    for reversed in [false, true] {
+        let (s, cut, cuts, _) = slotted_cylinder(false);
+        let before = all_line_ends(&s, cut);
+        let mut s = plain_named(&s, cut, |sketch| {
+            if reversed {
+                sketch.curves.swap(0, 1);
+            }
+        });
+        turn_on(&mut s, &cuts);
+        assert!(!refused(&s, cut), "{:?}", s.model.result(cut));
+        let after = all_line_ends(&s, cut);
+        assert_eq!(after.len(), 4);
+        for (id, ends) in &before {
+            assert!(ends.iter().zip(&after[id]).all(|(a, b)| a.dist(*b) < 1e-6), "{reversed} {id}: {ends:?} {:?}", after[id]);
+        }
+    }
+}
+
+#[test]
+fn a_line_shortened_on_the_piece_that_has_all_of_it_is_followed() {
+    let (s, cut, cuts, linked) = slotted_cylinder(true);
+    let mut s = plain_named(&s, cut, |_| {});
+    turn_on(&mut s, &cuts);
+    assert!(!refused(&s, cut), "{:?}", s.model.result(cut));
+    let after = all_line_ends(&s, cut);
+    for (id, ends) in &linked {
+        let length = if ends[0].x > 0.0 { 20.0 } else { 30.0 };
+        let [a, b] = after[id];
+        assert!((a.dist(b) - length).abs() < 1e-6, "{id}: {a:?} {b:?}");
+        assert!(a.x * ends[0].x > 0.0, "{id} changed sides: {a:?}");
+    }
+    // The tied lines still start where their section lines do.
+    for (i, (id, _)) in linked.iter().enumerate() {
+        assert!(after[&format!("l{}", i + 3)][0].dist(after[id][0]) < 1e-6, "{after:?}");
+    }
+}
+
+/// The slotted cylinder, older names, with a ring groove that parts its face in two, the saved
+/// point on the lower piece, which has both lines. `lose` is a curve of the link an update took.
+fn ringed_cylinder(lose: Option<&str>) -> (Session, u64) {
+    let (s, cut, _, _) = slotted_cylinder(false);
+    let mut s = plain_named(&s, cut, |_| {});
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ring"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 8}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 12}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Ring", "profiles": [{"point": [9, 0]}], "operation": "cut", "start_offset": 20, "distance": 5, "name": "Groove"}),
+    );
+    // Before the sketch in the timeline, so that it sees the groove.
+    let mut doc = (*s.doc).clone();
+    let groove: Vec<_> = doc.features.split_off(doc.features.len() - 2);
+    let at = doc.features.iter().position(|feature| feature.id == cut).unwrap();
+    doc.features.splice(at..at, groove);
+    for feature in &mut doc.features {
+        if feature.id == cut
+            && let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut feature.kind
+        {
+            sketch.curves.retain(|curve| Some(curve.id.as_str()) != lose);
+        }
+    }
+    (Session::new(doc), cut)
+}
+
+#[test]
+fn a_ring_groove_across_both_lines_builds_the_link_with_each_line_stopped_at_the_groove() {
+    // The face is parted into a lower piece, which the saved point lies on, and an upper one. Each
+    // line is stopped by the groove; the link is built, as it was before the pieces were read, and
+    // each line is whole between its saved ends.
+    let (s, cut) = ringed_cylinder(None);
+    assert!(!refused(&s, cut), "{:?}", s.model.result(cut));
+    let ends: std::collections::BTreeMap<_, _> = section_line_ends(&s, cut).into_iter().collect();
+    assert_eq!(ends.len(), 2, "{ends:?}");
+    // Each saved line on its own side, from the foot to the groove.
+    for (id, x) in [("l1", -10.0), ("l2", 10.0)] {
+        let [a, b] = ends[id];
+        assert!((a.x - x).abs() < 1e-6 && (b.x - x).abs() < 1e-6 && a.y.abs() < 1e-6 && (b.y - 20.0).abs() < 1e-6, "{id}: {ends:?}");
+    }
+}
+
+#[test]
+fn a_line_an_update_took_does_not_refuse_the_piece_that_has_both_sides_of_the_section() {
+    // The link saved two lines and holds one, `l1`; the piece the saved point lies on has a line on
+    // each side. Nothing is left out of what the link holds.
+    let (s, cut) = ringed_cylinder(Some("l2"));
+    assert!(!refused(&s, cut), "{:?}", s.model.result(cut));
+    let ends = section_line_ends(&s, cut);
+    // The held curve keeps its id and its own side; the line the link had no curve for is drawn as
+    // the face reads, as before the pieces were read.
+    assert_eq!(ends.len(), 2, "{ends:?}");
+    let [a, b] = ends.iter().find(|(id, _)| id == "l1").unwrap().1;
+    assert!((a.x + 10.0).abs() < 1e-6 && (b.x + 10.0).abs() < 1e-6 && a.y.abs() < 1e-6 && (b.y - 20.0).abs() < 1e-6, "{ends:?}");
+    // Same ids and ends as before the pieces were read: the held curve and the one drawn anew.
+    assert_eq!(ends.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["l1", "l6"], "{ends:?}");
+    let [c, d] = ends.iter().find(|(id, _)| id == "l6").unwrap().1;
+    assert!((c.x - 10.0).abs() < 1e-6 && (d.x - 10.0).abs() < 1e-6 && c.y.abs() < 1e-6 && (d.y - 20.0).abs() < 1e-6, "{ends:?}");
+}
+
+/// The design of `s` with the sketches that draw the slotted cylinder moved along `y`.
+fn moved_cylinder(s: &Session, by: f64) -> Session {
+    let mut doc = (*s.doc).clone();
+    for feature in &mut doc.features {
+        if ["S1", "Slots", "NotchProfile"].contains(&feature.name.as_str())
+            && let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut feature.kind
+        {
+            for point in &mut sketch.points {
+                point.pos.y += by;
+            }
+        }
+    }
+    Session::new(doc)
+}
+
+#[test]
+fn a_line_that_moved_to_where_the_other_was_keeps_its_own_curve() {
+    for notched in [false, true] {
+        let (s, cut, cuts, linked) = slotted_cylinder(notched);
+        // By twice the radius: the line at y < 0 now lies where the line at y > 0 was.
+        let mut s = moved_cylinder(&plain_named(&s, cut, |_| {}), 20.0);
+        turn_on(&mut s, &cuts);
+        assert!(!refused(&s, cut), "{notched} {:?}", s.model.result(cut));
+        let after = all_line_ends(&s, cut);
+        for (i, (id, ends)) in linked.iter().enumerate() {
+            let [a, b] = after[id];
+            let length = if notched && ends[0].x > 0.0 { 20.0 } else { 30.0 };
+            assert!((a.x - ends[0].x - 20.0).abs() < 1e-6 && (a.dist(b) - length).abs() < 1e-6, "{notched} {id}: {ends:?} {:?}", after[id]);
+            assert!(after[&format!("l{}", i + 3)][0].dist(a) < 1e-6, "{notched} {after:?}");
+        }
+    }
+}
+
+/// The cup with the section made before a shelf splits its cone face by the plane through `origin`
+/// square to `normal`; then the shelf is restored. Returns it as a new file and as an older one,
+/// whose sketch is read by plain face names.
+fn shelved_cup(origin: [f64; 3], normal: [f64; 3]) -> (Session, u64, Session) {
+    let (mut s, cut) = intersect_cup_shelved("ring_d - 2 mm", "28 mm", &["Shelf"], (origin, normal));
+    let shelf = s.doc.features.iter().find(|f| f.suppressed).unwrap().name.clone();
+    let old = plain_named(&s, cut, |_| {});
+    run(&mut s, "timeline.suppress", json!({"feature": shelf, "suppressed": false}));
+    let mut old = old;
+    run(&mut old, "timeline.suppress", json!({"feature": shelf, "suppressed": false}));
+    (s, cut, old)
+}
+
+fn assert_whole(s: &Session, cut: u64, what: &str) {
+    assert!(!refused(s, cut), "{what}: the link is refused");
+    let lengths = line_lengths(s, cut);
+    let root2 = std::f64::consts::SQRT_2;
+    assert!(lengths.len() == 2 && lengths.iter().all(|l| (l - 11.0 * root2).abs() < 1e-6), "{what}: {lengths:?}");
+}
+
+#[test]
+fn a_tilted_shelf_joins_the_section_lines_it_crosses() {
+    for (origin, normal) in [
+        ([0.0, 0.0, -8.0], [0.0, 0.3, 1.0]),
+        ([0.0, 0.0, -8.0], [0.0, 0.01, 1.0]),
+        ([0.0, 0.0, -8.0], [0.0, 1e-6, 1.0]),
+        ([0.0, 0.0, -5.0], [0.0, 0.01, 1.0]),
+        ([0.0, 0.0, -5.0], [0.0, 0.3, 1.0]),
+    ] {
+        let (s, cut, old) = shelved_cup(origin, normal);
+        assert_whole(&s, cut, &format!("{origin:?} {normal:?} new"));
+        assert_whole(&old, cut, &format!("{origin:?} {normal:?} older"));
+    }
+}
+
+#[test]
+fn a_level_shelf_a_hair_from_an_end_keeps_both_section_lines_whole() {
+    // Pieces thinner than the weld gap (16 model tolerances) at either end, and just past it.
+    for z in [-2.0001, -2.0003, -12.9999, -12.9997, -8.0, -2.001, -12.999] {
+        let (s, cut, old) = shelved_cup([0.0, 0.0, z], [0.0, 0.0, 1.0]);
+        assert_whole(&s, cut, &format!("{z} new"));
+        assert_whole(&old, cut, &format!("{z} older"));
+    }
+}

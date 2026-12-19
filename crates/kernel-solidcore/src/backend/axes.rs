@@ -6,7 +6,7 @@ use solidcore_record::brep::Surface;
 use solidcore_record::{Plane, Vec3};
 use solidcraft_geom::Aabb3;
 use solidcraft_kernel_api::FaceExact;
-use solidcraft_kernel_api::axes::{AxialPiece, AxisSpread, CommonAxis, SurfaceAxes};
+use solidcraft_kernel_api::axes::{AxialPiece, AxialSectionLine, AxisSpread, CommonAxis, SurfaceAxes};
 use solidcraft_kernel_api::face_surface::FaceSurface;
 
 use super::Solidcore;
@@ -41,6 +41,13 @@ impl SurfaceAxes for Solidcore {
 
     fn revolved_face_section(&self, body: &Body, face: usize, plane: &Plane) -> Result<Option<Vec<AxialPiece>>> {
         pieces(sk::revolved_face_section(body, face, plane))
+    }
+
+    fn axial_section_lines(&self, body: &Body, face: usize, plane: &Plane) -> Result<Option<Vec<AxialSectionLine>>> {
+        let lines = sk::axial_section_lines(body, face, plane)?;
+        Ok(lines.map(|lines| {
+            lines.into_iter().map(|l| AxialSectionLine { ends: l.ends, outward: l.outward, edges: l.edges, on_cylinder: l.on_cylinder }).collect()
+        }))
     }
 
     fn weld_section_ends(&self, body: &Body, found: &mut [AxialPiece]) {
