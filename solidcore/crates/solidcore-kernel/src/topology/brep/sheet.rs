@@ -127,7 +127,11 @@ pub fn closed_whole(
     use crate::surface::extend::round_the_axis;
     use crate::surface::implicit::AnalyticSupport;
     let tube_too = match AnalyticSupport::of(surface) {
-        Some(AnalyticSupport::Cylinder { .. } | AnalyticSupport::Cone { .. } | AnalyticSupport::Sphere { .. }) => true,
+        Some(
+            AnalyticSupport::Cylinder { .. }
+            | AnalyticSupport::Cone { .. }
+            | AnalyticSupport::Sphere { .. },
+        ) => true,
         Some(AnalyticSupport::Torus {
             major_radius,
             minor_radius,

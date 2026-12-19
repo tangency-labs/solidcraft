@@ -816,9 +816,7 @@ fn call_with_copy(
             let holes = p.get("holes").ok_or_else(|| bad("holes"))?;
             // `true` / `false`, or `"full"` (#34053)
             let outer = match &p["outer"] {
-                serde_json::Value::String(full) if full == "full" => {
-                    solidcore_ops::untrim::Outer::Full
-                }
+                Value::String(full) if full == "full" => solidcore_ops::untrim::Outer::Full,
                 o => o.as_bool().ok_or_else(|| bad("outer"))?.into(),
             };
             let in_place = p["in_place"].as_bool().ok_or_else(|| bad("in_place"))?;

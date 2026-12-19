@@ -222,7 +222,13 @@ pub fn face_split_if_on_face(tool: &Body, target: &Body, face: usize, near: Vec3
 /// solidcore's. A held kernel is asked for a kept or span outer boundary (its `outer`), never
 /// for a full one ([`solidcraft_kernel_api::op_values::UntrimOuter::Full`]), which solidcore's runs.
 #[allow(clippy::too_many_arguments)]
-pub fn untrim(body: &Body, face: usize, holes: UntrimHoles, outer: impl Into<solidcraft_kernel_api::op_values::UntrimOuter>, in_place: bool) -> Result<Body> {
+pub fn untrim(
+    body: &Body,
+    face: usize,
+    holes: UntrimHoles,
+    outer: impl Into<solidcraft_kernel_api::op_values::UntrimOuter>,
+    in_place: bool,
+) -> Result<Body> {
     use solidcraft_kernel_api::op_values::UntrimOuter;
     let outer = outer.into();
     let held_outer = match outer {

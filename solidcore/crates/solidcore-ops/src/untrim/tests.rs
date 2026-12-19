@@ -213,7 +213,11 @@ fn a_quarter_cylinder_goes_all_the_way_round() {
     one_face("span", &span, 100.0 * PI);
     let kept = area(&untrim_face(&b, &o, 0, Holes::Along(&[]), Outer::Span, true).unwrap());
     let windowed = untrim_face(&b, &o, 0, Holes::Along(&[]), Outer::Full, true).unwrap();
-    one_face("full, window kept", &windowed, 400.0 * PI - (100.0 * PI - kept));
+    one_face(
+        "full, window kept",
+        &windowed,
+        400.0 * PI - (100.0 * PI - kept),
+    );
     // copied out of the body too
     let copied = untrim_face(&b, &o, 0, Holes::All, Outer::Full, false).unwrap();
     one_face("full, copied", &copied, 400.0 * PI);

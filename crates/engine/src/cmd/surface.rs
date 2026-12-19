@@ -6180,10 +6180,7 @@ mod tests {
         assert!(reply["warning"].is_null(), "{reply}");
         assert!((area(&s, "QC") - 400.0 * pi).abs() < 400.0 * pi * 1e-3, "{}", area(&s, "QC")); // (measured on meshes)
         assert_eq!(solidcraft_doc::naming::face_names(s.model.state().body("QC").unwrap()).first(), Some(&name), "the face keeps its name");
-        assert!(matches!(
-            s.doc.features.last().map(|f| &f.kind),
-            Some(FeatureKind::SurfaceUntrim { outer: true, full: true, .. })
-        ));
+        assert!(matches!(s.doc.features.last().map(|f| &f.kind), Some(FeatureKind::SurfaceUntrim { outer: true, full: true, .. })));
     }
 
     /// Full on a plane restores its span, the plate's top rectangle with its three holes gone

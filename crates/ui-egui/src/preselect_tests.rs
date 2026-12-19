@@ -4559,7 +4559,7 @@ fn untrim_dialog_takes_a_face_its_holes_and_the_outer_boundary() {
 /// "Restore outer boundary" stays on (off, it sends no `outer`).
 #[test]
 fn untrim_dialog_keeps_a_full_outer_boundary_through_an_edit() {
-    let mut app = app_with(json!([
+    let app = app_with(json!([
         {"command": "sketch.create", "params": {"plane": "XY", "name": "S"}},
         {"command": "sketch.arc.center_point", "params": {"center": [0, 0], "start": [10, 0], "end": [0, 10]}},
         {"command": "sketch.finish", "params": {}},

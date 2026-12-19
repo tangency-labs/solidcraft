@@ -45,7 +45,14 @@ pub(super) fn nearest_within(distances: impl IntoIterator<Item = Option<f64>>, t
 /// ([`solidcore_ops::Body::face_distances_within`]), and per hole point the inner loop of that
 /// face whose nearest edge is nearest it ([`solidcore_ops::Body::face_loops`],
 /// [`solidcore_ops::Body::edge_closest_point`]), each within `tol`, the first of equal ones.
-pub(crate) fn untrim_face(body: &Body, point: [f64; 3], tol: f64, holes: Option<&[[f64; 3]]>, outer: impl Into<solidcore_ops::untrim::Outer>, in_place: bool) -> Result<Body> {
+pub(crate) fn untrim_face(
+    body: &Body,
+    point: [f64; 3],
+    tol: f64,
+    holes: Option<&[[f64; 3]]>,
+    outer: impl Into<solidcore_ops::untrim::Outer>,
+    in_place: bool,
+) -> Result<Body> {
     let outer = outer.into();
     let n_holes = holes.map(<[_]>::len);
     if !point.iter().all(|x| x.is_finite())

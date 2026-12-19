@@ -1417,7 +1417,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     .ok_or_else(|| DocError::Invalid(format!("Untrim: no face of {} at {}", mb.name, face.point.0)))?;
                 if *outer && *full {
                     use kernel::FaceSurface as S;
-                    let turns = matches!(kernel::face_surface(&mb.body, fi), Some(S::Cylinder { .. } | S::Cone { .. } | S::Sphere { .. } | S::Torus { .. }));
+                    let turns =
+                        matches!(kernel::face_surface(&mb.body, fi), Some(S::Cylinder { .. } | S::Cone { .. } | S::Sphere { .. } | S::Torus { .. }));
                     span_only.set(!turns);
                 }
                 let which = match &hole_points {
@@ -1449,7 +1450,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if span_only.get() {
                 append_warning(
                     warning,
-                    "Untrim: the face's surface isn't a cylinder, cone, sphere or torus, so a full outer boundary is restored to the face's span.".to_string(),
+                    "Untrim: the face's surface isn't a cylinder, cone, sphere or torus, so a full outer boundary is restored to the face's span."
+                        .to_string(),
                 );
             }
             Ok(())
