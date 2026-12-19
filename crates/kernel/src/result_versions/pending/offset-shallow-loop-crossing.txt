@@ -1,0 +1,1 @@
+offset: a shell whose hole's wall crosses a side wall at under 0.5 degrees is cut there instead of refused as walls that touch (#32230)
