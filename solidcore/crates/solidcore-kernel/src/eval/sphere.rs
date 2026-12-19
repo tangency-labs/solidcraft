@@ -510,7 +510,10 @@ pub fn point_on_circle(q: [f64; 3], axes: [[f64; 3]; 3], radius: f64, tol: f64) 
 /// plane. The unprojected direction is not: a 1e-4 arc 57000 from the origin reads its points
 /// an ulp of the part off that plane, 1e-8 of its radius, and a frame turned that much off its
 /// axis carries a cylinder 24000 long more than its radius off its own wall (#30027). `None`
-/// where `normal` or the projected direction is too short to have one ([`VecExt::normalized`]).
+/// where `normal` is too short to have a direction ([`VecExt::normalized`]), or where `toward`
+/// is no point of such a circle: the projected direction not at least half of `toward -
+/// centre` (a point on the axis or near it, whose projection is mostly rounding and would turn
+/// the frame onto the normal).
 ///
 /// [`VecExt::normalized`]: super::vec::VecExt::normalized
 #[must_use]
@@ -519,7 +522,11 @@ pub fn circle_axes(centre: [f64; 3], toward: [f64; 3], normal: [f64; 3]) -> Opti
 
     let z = v3(normal).normalized()?;
     let out = v3(toward) - v3(centre);
-    let x = (out - z * out.dot(z)).normalized()?;
+    let across = out - z * out.dot(z);
+    if !(across.len() >= 0.5 * out.len()) {
+        return None;
+    }
+    let x = across.normalized()?;
     Some([x.to_array(), z.cross(x).to_array(), z.to_array()])
 }
 
