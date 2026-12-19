@@ -26157,9 +26157,9 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         }
         let seed = match &kind {
             // The first component still placed: one no longer placed is dropped below.
-            ComponentPatternPlan::Direct { components, seeds } => {
-                components.iter().find(|id| doc.occurrence_of(**id).is_some()).and_then(|id| occurrence_origin(doc, feature_component, *id, seeds))
-            }
+            ComponentPatternPlan::Direct { components, seeds } => (0..components.len())
+                .find(|l| doc.pattern_seed_at(components, seeds, *l).is_some())
+                .and_then(|l| occurrence_origin(doc, feature_component, components, seeds, l)),
             ComponentPatternPlan::Chained { features } => chained_pattern_seed_origin(doc, feature_component, features),
         };
         let mats = match pattern_transforms(doc, &vals, st, feature_component, &pattern, seed) {
@@ -26218,13 +26218,14 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                     n => previous.len() / n,
                 };
                 let mut placed = Vec::new();
-                for (ci, component) in components.into_iter().enumerate() {
+                for (ci, &component) in components.iter().enumerate() {
                     let start = ci.saturating_mul(old_per);
                     let block = previous.get(start..start.saturating_add(old_per)).unwrap_or(&[]);
                     // A component no longer placed (its seed deleted in a design saved before
                     // that took its pattern with it) has nothing to copy: its copies go, and the
-                    // design's other patterns are still placed.
-                    let Some(src) = doc.pattern_seed(component, &seeds).cloned() else {
+                    // design's other patterns are still placed. A component listed twice copies
+                    // each listing from its own placement (#34451).
+                    let Some(src) = doc.pattern_seed_at(&components, &seeds, ci).cloned() else {
                         leftover.extend(block.iter().copied());
                         continue;
                     };
@@ -26375,7 +26376,7 @@ fn chained_pattern_seed_origin(doc: &Document, own: u64, features: &[FeatureId])
         let Some(f) = doc.feature(id.0) else { continue };
         match &f.kind {
             FeatureKind::Pattern { components, seeds, .. } if !components.is_empty() => {
-                if let Some(origin) = components.first().and_then(|cid| occurrence_origin(doc, own, *cid, seeds)) {
+                if let Some(origin) = occurrence_origin(doc, own, components, seeds, 0) {
                     return Some(origin);
                 }
             }
@@ -26390,11 +26391,11 @@ fn chained_pattern_seed_origin(doc: &Document, own: u64, features: &[FeatureId])
     None
 }
 
-/// The origin of the placement a pattern copies a component from (its `seeds`' one, else the
-/// component's first), in the frame of component `own` (the pattern's, where its path is): the
-/// occurrence may sit in a subassembly placed inside it.
-fn occurrence_origin(doc: &Document, own: u64, component: u64, seeds: &[u64]) -> Option<Vec3> {
-    let o = doc.pattern_seed(component, seeds)?;
+/// The origin of the placement a pattern copies its `index`th listed component from (its `seeds`'
+/// one, else the component's first), in the frame of component `own` (the pattern's, where its
+/// path is): the occurrence may sit in a subassembly placed inside it.
+fn occurrence_origin(doc: &Document, own: u64, components: &[u64], seeds: &[u64], index: usize) -> Option<Vec3> {
+    let o = doc.pattern_seed_at(components, seeds, index)?;
     let t = o.transform;
     let p = Vec3::new(t[3][0], t[3][1], t[3][2]);
     let p = component_in(doc, own, o.parent).map_or(p, |m| crate::apply_point(&m, p));
@@ -28232,7 +28233,7 @@ fn pattern_total_extent(
 fn own_copies(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<Mat>> {
     match &f.kind {
         FeatureKind::Pattern { pattern, features, bodies, placements, components, seeds, .. } => {
-            let seed = components.first().and_then(|id| occurrence_origin(doc, f.component, *id, seeds)).or_else(|| {
+            let seed = occurrence_origin(doc, f.component, components, seeds, 0).or_else(|| {
                 (components.is_empty() && doc.is_component_pattern(f.id)).then(|| chained_pattern_seed_origin(doc, f.component, features)).flatten()
             });
             let copier = doc.feature_index(f.id);

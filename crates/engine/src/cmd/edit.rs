@@ -4460,6 +4460,32 @@ fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value
     }
 }
 
+/// The copies an edited pattern of components keeps when it is given the placements picked
+/// (#34928): for each listing of the edit, in its order, the block of copies of the old listing of
+/// the same component copied from the same placement. `None` when a listing copies a placement the
+/// pattern did not, or copies none: its copies are all placed again, as when its components change.
+fn kept_pattern_copies(
+    doc: &solidcraft_doc::Document,
+    (before, was_seeded, copies): (&[u64], &[u64], &[u64]),
+    (after, seeds): (&[u64], &[u64]),
+) -> Option<Vec<u64>> {
+    let per = copies.len().checked_div(before.len())?;
+    let source = |components: &[u64], seeds: &[u64], listing: usize| doc.pattern_seed_at(components, seeds, listing).map(|o| o.id);
+    let mut used = vec![false; before.len()];
+    let mut kept = Vec::with_capacity(after.len().saturating_mul(per));
+    for (listing, component) in after.iter().enumerate() {
+        let seed = source(after, seeds, listing)?;
+        let old = (0..before.len())
+            .find(|old| used.get(*old) == Some(&false) && before.get(*old) == Some(component) && source(before, was_seeded, *old) == Some(seed))?;
+        if let Some(slot) = used.get_mut(old) {
+            *slot = true;
+        }
+        let start = old.saturating_mul(per);
+        kept.extend_from_slice(copies.get(start..start.saturating_add(per))?);
+    }
+    Some(kept)
+}
+
 fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.redefine";
     let id = feature_id(s, p.get("feature"), cmd)?;
@@ -5158,6 +5184,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(parameters) = params.as_object_mut() {
         parameters.remove("name");
     }
+    // An edit of a pattern of components that sends the placements picked (as the Pattern window
+    // does for one that copies from placements it names) copies from those alone (#34928).
+    let picked_placements = params.get("occurrences").and_then(Value::as_array).is_some_and(|paths| !paths.is_empty());
     trial.redefining = Some(id);
     // A fillet or chamfer is built once, in place, by the trial's evaluation below: its
     // constructor only makes the feature (its picks are read from the model before it), instead
@@ -5188,14 +5217,39 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         None => bad(cmd, format!("`{cid}` did not make a feature")),
     })?;
     let mut new = trial.doc.feature(made).cloned().ok_or_else(|| bad(cmd, format!("`{cid}` did not make a feature")))?;
-    // A pattern of components redefined by component name (as the Pattern dialog sends it) keeps
-    // each old seed whose component stays in the new list.
-    if let (FeatureKind::Pattern { seeds, .. }, FeatureKind::Pattern { components: after, seeds: copied_from, .. }) = (&old.kind, &mut new.kind)
+    // A pattern of components redefined by component name (as scripts and older windows send it)
+    // keeps each old seed whose component stays in the new list. A component it copied from two of
+    // its placements (#34451) is named once, and stays listed once for each of them. One redefined
+    // by the placements picked copies from those.
+    if let (FeatureKind::Pattern { seeds, components: before, .. }, FeatureKind::Pattern { components: after, seeds: copied_from, .. }) =
+        (&old.kind, &mut new.kind)
+        && !picked_placements
         && copied_from.is_empty()
         && !seeds.is_empty()
         && trial.doc.is_component_pattern(made)
     {
         copied_from.extend(seeds.iter().copied().filter(|seed| trial.doc.occurrences.iter().any(|o| o.id == *seed && after.contains(&o.component))));
+        if solidcraft_doc::Document::lists_a_component_twice(before) {
+            // How many times each named component is listed: as often as before for one named once
+            // that was listed more than once (each of its placements still copied), else as named.
+            let listings = |component: u64| {
+                let times = before.iter().filter(|c| **c == component).count();
+                let named = after.iter().filter(|c| **c == component).count();
+                let placed =
+                    copied_from.iter().filter(|seed| trial.doc.occurrences.iter().any(|o| o.id == **seed && o.component == component)).count();
+                if named == 1 && times > 1 { times.min(placed).max(1) } else { named }
+            };
+            // The listings kept stay in their old order, so the copies of each keep their block
+            // (and their ids and joints) through an edit of the spacing or count; a component newly
+            // named follows them.
+            let mut listed: Vec<u64> = Vec::with_capacity(before.len().max(after.len()));
+            for &component in before.iter().chain(after.iter()) {
+                if after.contains(&component) && listed.iter().filter(|c| **c == component).count() < listings(component) {
+                    listed.push(component);
+                }
+            }
+            *after = listed;
+        }
     }
     // The trial turned to the reference to see that the revolve builds. The feature keeps the
     // reference as it is stored, and its point.
@@ -5205,15 +5259,33 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         *to = *was;
         *to_ref = was_ref.clone();
     }
-    if let FeatureKind::Pattern { components, occurrences, .. } = &old.kind
+    if let FeatureKind::Pattern { components, occurrences, seeds: was_seeded, .. } = &old.kind
         && !occurrences.is_empty()
     {
         let made_is_comp_pattern = trial.doc.is_component_pattern(made);
         let removed = match &mut new.kind {
-            FeatureKind::Pattern { components: after, occurrences: copies, .. } if made_is_comp_pattern && after == components => {
-                // The constructor built a temporary pattern. Rebuild the edited feature with
-                // its original placements so a spacing or count edit keeps its surviving ids.
-                std::mem::replace(copies, occurrences.clone())
+            FeatureKind::Pattern { components: after, occurrences: copies, seeds, .. } if made_is_comp_pattern => {
+                // The constructor built a temporary pattern. Rebuild the edited feature with its
+                // original placements so a spacing or count edit keeps its surviving ids. Given
+                // the placements picked, each listing still copied from the same placement keeps
+                // its copies, and one no longer picked loses them (#34928).
+                let kept = if picked_placements {
+                    kept_pattern_copies(
+                        &trial.doc,
+                        (components.as_slice(), was_seeded.as_slice(), occurrences.as_slice()),
+                        (after.as_slice(), seeds.as_slice()),
+                    )
+                } else {
+                    (*after == *components).then(|| occurrences.clone())
+                };
+                match kept {
+                    Some(kept) => {
+                        let lost = occurrences.iter().copied().filter(|copy| !kept.contains(copy));
+                        let temporary = std::mem::replace(copies, kept.clone());
+                        temporary.into_iter().chain(lost).collect::<Vec<u64>>()
+                    }
+                    None => occurrences.clone(),
+                }
             }
             _ => occurrences.clone(),
         };
