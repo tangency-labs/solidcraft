@@ -5104,7 +5104,10 @@ fn resize_sizes_lists_what_a_face_can_resize() {
     assert_eq!(owned(at([32.0, 15.0, 10.0])), [("diameter".to_string(), "4".to_string()), ("count1".into(), "3".into())]);
     assert_eq!(at([30.0, 0.0, 10.0]), Vec::<(String, String)>::new(), "the block's side");
     let s = rounded_box();
-    assert_eq!(crate::resize_sizes(&s, cad_values::Vec3::new(20.0, 0.29289321881345254, 9.707106781186548), None), [("radius".to_string(), "1".to_string())]);
+    assert_eq!(
+        crate::resize_sizes(&s, cad_values::Vec3::new(20.0, 0.29289321881345254, 9.707106781186548), None),
+        [("radius".to_string(), "1".to_string())]
+    );
 }
 
 /// Resize refuses `face` with `what`, the error holding each of `says`, and leaves the design as it was.

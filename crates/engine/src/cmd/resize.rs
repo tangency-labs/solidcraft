@@ -106,7 +106,9 @@ fn resized_feature(s: &Session, point: Vec3, body: Option<&str>) -> std::result:
 fn copying_pattern(s: &Session, f: &Feature, copied_by: Option<u64>) -> Option<Feature> {
     copied_by
         .and_then(|id| s.doc.feature(id))
-        .or_else(|| s.doc.features.iter().find(|p| matches!(&p.kind, FeatureKind::Pattern { features, .. } if features.iter().any(|id| id.0 == f.id))))
+        .or_else(|| {
+            s.doc.features.iter().find(|p| matches!(&p.kind, FeatureKind::Pattern { features, .. } if features.iter().any(|id| id.0 == f.id)))
+        })
         .cloned()
 }
 
@@ -172,7 +174,10 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
         }
         FeatureKind::Hole { .. } => "diameter",
         FeatureKind::Import { .. } | FeatureKind::MeshImport { .. } => {
-            return Err(bad(cmd, format!("that face is a face of the base feature {}, which has no sizes: Press Pull, Offset Face or Move Face changes it", f.name)));
+            return Err(bad(
+                cmd,
+                format!("that face is a face of the base feature {}, which has no sizes: Press Pull, Offset Face or Move Face changes it", f.name),
+            ));
         }
         _ => {
             return Err(bad(
@@ -189,8 +194,8 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Some(what) => return Err(bad(cmd, format!("`{what}` is not a size: radius, distance, diameter, count, count1 or count2"))),
     }
-    let size = solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), &value, Kind::Length)
-        .map_err(|e| bad(cmd, format!("value: {e}")))?;
+    let size =
+        solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), &value, Kind::Length).map_err(|e| bad(cmd, format!("value: {e}")))?;
     if !(size > 0.0) {
         return Err(bad(cmd, format!("the {field} must be more than zero")));
     }
@@ -247,8 +252,8 @@ fn set_count(s: &mut Session, cmd: &str, pattern: &Feature, what: &str, value: &
         (PatternKind::Circular { count, .. } | PatternKind::Path { count, .. }, "count") => ("count", count),
         _ => return Err(bad(cmd, format!("{} has one count: `count`", pattern.name))),
     };
-    let n = solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), value, Kind::Unitless)
-        .map_err(|e| bad(cmd, format!("value: {e}")))?;
+    let n =
+        solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), value, Kind::Unitless).map_err(|e| bad(cmd, format!("value: {e}")))?;
     if !(n >= 1.0 && n.fract() == 0.0) {
         return Err(bad(cmd, format!("the count must be a whole number of at least 1, not {n}")));
     }
