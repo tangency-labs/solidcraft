@@ -2677,3 +2677,90 @@ fn namespace_dimensions_define_qualified_users_and_reserve_roots_for_driven_name
     let opened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
     assert_eq!(opened.user_parameter_groups.membership("servo.width"), Some(group));
 }
+
+/// A grounded Base, a Carriage on a slider `Slider Joint1`, and a root-level box 4 x 4 whose
+/// height is `reads` when it is given.
+fn joint_value_design(reads: Option<&str>) -> Session {
+    let mut s = Session::default();
+    super::tests::part(&mut s, "Base", [-1.0, -1.0, -1.0]);
+    super::tests::part(&mut s, "Carriage", [30.0, -1.0, -1.0]);
+    let base = super::tests::occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [1, 0, 0]});
+    run(&mut s, "joint.create", json!({"type": "slider", "a": at("Base"), "b": at("Carriage"), "flip": true, "name": "Slider Joint1", "values": [3]}));
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "Slider Joint1", "name": "x"}));
+    if let Some(h) = reads {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": h, "corner": [100, 0, 0], "body_name": "Reader"}));
+    }
+    s
+}
+
+#[test]
+fn joint_value_param_list_row_has_its_source_feature_and_input() {
+    let mut s = joint_value_design(None);
+    let l = run(&mut s, "parameters.list", json!({}));
+    let r = row(&l, "x");
+    assert_eq!((&r["source"], &r["read_only"], &r["feature"], &r["input"]), (&json!("joint"), &json!(true), &json!("Slider Joint1"), &json!("distance")), "{r}");
+    assert!((r["value"].as_f64().unwrap_or(f64::NAN) - 3.0).abs() < 1e-9, "{r}");
+    let only = run(&mut s, "parameters.list", json!({"source": "joint"}));
+    assert_eq!(only["parameters"].as_array().map(Vec::len), Some(1), "{only}");
+}
+
+#[test]
+fn joint_value_param_change_is_refused_and_says_to_drive_the_joint() {
+    let mut s = joint_value_design(None);
+    let e = err(&mut s, "parameters.change", json!({"name": "x", "expression": "5 mm"}));
+    assert!(e.contains("`x` is the value of joint `Slider Joint1`; drive the joint to change it"), "{e}");
+    // Driving the joint changes it.
+    run(&mut s, "joint.drive", json!({"joint": "Slider Joint1", "value": 6}));
+    let l = run(&mut s, "parameters.list", json!({}));
+    assert!((row(&l, "x")["value"].as_f64().unwrap_or(f64::NAN) - 6.0).abs() < 1e-9);
+}
+
+#[test]
+fn joint_value_param_users_are_listed_and_guard_the_joint() {
+    let mut s = joint_value_design(Some("x + 2 mm"));
+    let u = run(&mut s, "parameters.users", json!({"name": "x"}));
+    assert!(u.to_string().contains("Reader") || u["users"].as_array().is_some_and(|a| !a.is_empty()), "{u}");
+    let e = err(&mut s, "parameters.name_joint_value", json!({"joint": "Slider Joint1", "name": null}));
+    assert!(e.contains('x') && e.contains("used"), "{e}");
+    let e = err(&mut s, "joint.delete", json!({"joint": "Slider Joint1"}));
+    assert!(e.contains('x'), "{e}");
+    let e = err(&mut s, "joint.edit", json!({"joint": "Slider Joint1", "type": "revolute"}));
+    assert!(e.contains('x'), "{e}");
+    assert!(s.doc.is_joint_value_param("x"));
+}
+
+#[test]
+fn joint_value_param_command_reports_and_refuses_bad_input() {
+    let mut s = joint_value_design(None);
+    let r = run(&mut s, "parameters.name_joint_value", json!({"joint": "Slider Joint1", "name": "x"}));
+    assert_eq!((&r["name"], &r["unit"], &r["index"]), (&json!("x"), &json!("mm"), &json!(0)), "{r}");
+    // A name on a second value that is not there, a name already taken, a name that is not one.
+    err(&mut s, "parameters.name_joint_value", json!({"joint": "Slider Joint1", "value": "angle", "name": "y"}));
+    err(&mut s, "parameters.name_joint_value", json!({"joint": "Nope", "name": "y"}));
+    run(&mut s, "parameters.add", json!({"name": "taken", "expression": "1 mm"}));
+    err(&mut s, "parameters.name_joint_value", json!({"joint": "Slider Joint1", "name": "taken"}));
+    err(&mut s, "parameters.name_joint_value", json!({"joint": "Slider Joint1", "name": "1 bad"}));
+    // A name is required (null clears).
+    err(&mut s, "parameters.name_joint_value", json!({"joint": "Slider Joint1"}));
+    let r = run(&mut s, "parameters.name_joint_value", json!({"joint": "Slider Joint1", "name": null}));
+    assert_eq!(r["name"], serde_json::Value::Null, "{r}");
+    assert!(!s.doc.has_joint_value_params());
+    // A parameter cannot be added over a joint's name.
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "Slider Joint1", "name": "x"}));
+    err(&mut s, "parameters.add", json!({"name": "x", "expression": "1 mm"}));
+}
+
+#[test]
+fn joint_value_param_in_a_component_pattern_is_refused() {
+    let mut s = joint_value_design(None);
+    run(&mut s, "component.create", json!({"name": "Peg"}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [300, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let before = s.doc.features.len();
+    let e = err(&mut s, "solid.pattern.rectangular", json!({"components": ["Peg"], "dir1": [0, 0, 1], "count1": 3, "spacing1": "x + 20 mm"}));
+    assert!(e.contains("`x`") && e.contains("Component Pattern") && e.contains("Slider Joint1"), "{e}");
+    assert_eq!(s.doc.features.len(), before, "the design is as it was");
+}

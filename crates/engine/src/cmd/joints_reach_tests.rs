@@ -1231,3 +1231,58 @@ fn a_scope_the_joints_given_leave_out_says_so() {
     assert_eq!(r["moved"], false, "{r}");
     assert_eq!(r["reason"], "none of the joints given is in the scope asked for", "{r}");
 }
+
+/// A grounded Base, a Carriage on a slider `Rail` whose value is the parameter `slide`, and a
+/// 4 x 4 box in its own part as tall as `slide`.
+fn rail_and_reader() -> Session {
+    let mut s = Session::default();
+    part(&mut s, "Base", [-1.0, -1.0, -1.0]);
+    part(&mut s, "Carriage", [30.0, -1.0, -1.0]);
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    pin(&mut s, "slider", "Rail", "Base", "Carriage", Vec3::ZERO, Vec3::X);
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "Rail", "name": "slide"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Reader"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": "slide + 1 mm", "corner": [100, 0, 0]}));
+    s
+}
+
+fn joint_value_volume(s: &mut Session) -> f64 {
+    run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN)
+}
+
+#[test]
+fn joint_value_preview_frames_leave_evaluations_unchanged_and_the_release_evaluates_once() {
+    let mut s = rail_and_reader();
+    let st = s.model.state();
+    let rail = s.doc.assembly.joints.iter().find(|j| j.name == "Rail").map_or(0, |j| j.id);
+    let (evaluations, volume) = (s.evaluations, joint_value_volume(&mut s));
+    let mut frame = (*s.doc).clone();
+    for wanted in [2.0, 5.0, 9.0] {
+        super::drive_preview(&mut frame, &st, rail, 0, wanted);
+        assert!((frame.param_values().0["slide"].v - wanted).abs() < 1e-6, "the frame's copy reads its value");
+    }
+    assert_eq!(s.evaluations, evaluations, "preview frames do not build the model");
+    assert!((joint_value_volume(&mut s) - volume).abs() < 1e-9);
+    let evaluations = s.evaluations;
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 9}));
+    assert_eq!(s.evaluations, evaluations + 1, "the release builds the readers once");
+    assert!((joint_value_volume(&mut s) - volume - 16.0 * 9.0).abs() < 1e-6);
+}
+
+#[test]
+fn joint_value_continuous_frames_on_the_design_do_not_rebuild_readers() {
+    let mut s = rail_and_reader();
+    let (evaluations, volume) = (s.evaluations, joint_value_volume(&mut s));
+    for v in [2.0, 5.0, 8.0] {
+        run(&mut s, "joint.drive", json!({"joint": "Rail", "value": v, "continuous": true, "quiet": true}));
+        assert_eq!(s.evaluations, evaluations, "a frame of a drag keeps the readers as they were");
+        assert!((joint_value_volume(&mut s) - volume).abs() < 1e-9, "the reader stays as it was while the drag runs");
+        assert!((value(&mut s, "Rail") - v).abs() < 1e-9, "the joint itself moves");
+    }
+    // The first command that is not a frame builds the readers for where the drag ended.
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 8}));
+    assert!(s.evaluations > evaluations, "the end of the drag builds them");
+    assert!((joint_value_volume(&mut s) - volume - 16.0 * 8.0).abs() < 1e-6);
+}

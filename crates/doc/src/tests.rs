@@ -10019,3 +10019,169 @@ fn a_knife_chamfer_saved_before_rebuilds_by_the_ball() {
         }
     }
 }
+
+/// Two components with a slider joint `id` between them (value `value` mm, limited to 0..20) and
+/// the second joint of a pair when `pair` is set.
+fn joint_value_doc(value: f64, pair: bool) -> Document {
+    let mut doc = Document::new("joint values");
+    let a = doc.add_component(Some("A"), 0).unwrap();
+    let b = doc.add_component(Some("B"), 0).unwrap();
+    let occ_a = doc.occurrences.iter().find(|o| o.component == a).unwrap().id;
+    let occ_b = doc.occurrences.iter().find(|o| o.component == b).unwrap().id;
+    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    for (id, name) in [(77u64, "Slide 1"), (78, "Slide 2")].into_iter().take(if pair { 2 } else { 1 }) {
+        doc.assembly.joints.push(crate::joints::Joint {
+            id,
+            name: name.into(),
+            kind: crate::joints::JointKind::Slider,
+            a: crate::joints::JointOrigin { occurrence: occ_a, ..origin.clone() },
+            b: crate::joints::JointOrigin { occurrence: occ_b, ..origin.clone() },
+            values: vec![if id == 77 { value } else { 0.0 }],
+            limits: vec![Some((0.0, 20.0))],
+            dynamics: Vec::new(),
+            value_params: Vec::new(),
+            flip: false,
+            offset: 0.0,
+            offset_xy: [0.0; 2],
+            angle: 0.0,
+            suppressed: false,
+            exprs: Default::default(),
+            captured: None,
+            base_values: None,
+            base_exprs: Vec::new(),
+            starts_at: None,
+            constraint: None,
+        });
+    }
+    doc
+}
+
+fn joint_value_box(doc: &mut Document, height: &str) -> u64 {
+    doc.add_feature(
+        FeatureKind::Box {
+            corner: point_expr(Vec3::ZERO),
+            length: "10".into(),
+            width: "10".into(),
+            height: height.into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        },
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn joint_value_param_has_the_joints_value_and_unit_and_feeds_features() {
+    let mut doc = joint_value_doc(5.0, false);
+    assert!(!doc.has_joint_value_params());
+    doc.set_joint_value_param(77, 0, Some("slide")).unwrap();
+    assert!(doc.has_joint_value_params() && doc.is_joint_value_param("slide") && doc.has_parameter("slide"));
+    let p = doc.joint_value_params();
+    assert_eq!((p.len(), p[0].name.as_str(), p[0].dof, p[0].is_angle), (1, "slide", "distance", false));
+    assert!((p[0].value.v - 5.0).abs() < 1e-9, "{:?}", p[0].value);
+    assert!((doc.param_values().0["slide"].v - 5.0).abs() < 1e-9);
+    assert!((doc.evaluation_values()["slide"].v - 5.0).abs() < 1e-9);
+    let row = doc.param_rows().into_iter().find(|r| r.name == "slide").unwrap();
+    assert_eq!((row.source, row.read_only, row.feature.as_deref(), row.input), ("joint", true, Some("Slide 1"), Some("distance")));
+    let id = joint_value_box(&mut doc, "slide + 2 mm");
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert!(m.result(id).and_then(|r| r.error.as_ref()).is_none(), "{:?}", m.result(id).and_then(|r| r.error.clone()));
+    assert_eq!(doc.param_users("slide").len(), 1);
+}
+
+#[test]
+fn joint_value_param_follows_links_and_is_clamped() {
+    let mut doc = joint_value_doc(50.0, true);
+    doc.set_joint_value_param(77, 0, Some("lead")).unwrap();
+    doc.set_joint_value_param(78, 0, Some("follower")).unwrap();
+    // Past its limit the joint reads 20, the limit.
+    assert!((doc.param_values().0["lead"].v - 20.0).abs() < 1e-9);
+    doc.assembly.joints[0].values = vec![4.0];
+    doc.assembly.links.push(crate::joints::MotionLink {
+        a: 77,
+        ia: 0,
+        b: 78,
+        ib: 0,
+        ratio: 3.0,
+        offset: 1.0,
+        coupling: None,
+        lift: Vec::new(),
+        carried_cam: false,
+    });
+    assert!((doc.param_values().0["follower"].v - 13.0).abs() < 1e-9, "{:?}", doc.param_values().0["follower"]);
+    // The follower is clamped to its own limit.
+    doc.assembly.joints[0].values = vec![10.0];
+    assert!((doc.param_values().0["follower"].v - 20.0).abs() < 1e-9);
+}
+
+#[test]
+fn joint_value_param_names_are_saved_and_opened() {
+    let mut doc = joint_value_doc(5.0, false);
+    doc.set_joint_value_param(77, 0, Some("slide")).unwrap();
+    let json = doc.to_json();
+    assert!(json.contains("\"slide\""), "the name is saved");
+    let back = Document::from_json(&json).unwrap();
+    assert!(back.is_joint_value_param("slide"));
+    assert_eq!(back.joint_value_params().len(), 1);
+    // A design that names nothing saves no field for it.
+    let plain = joint_value_doc(5.0, false);
+    assert!(!plain.to_json().contains("value_params"));
+}
+
+#[test]
+fn joint_value_param_rename_carries_into_features_and_a_clash_is_refused() {
+    let mut doc = joint_value_doc(5.0, false);
+    doc.set_joint_value_param(77, 0, Some("slide")).unwrap();
+    let id = joint_value_box(&mut doc, "slide + 2 mm");
+    doc.add_user_param("taken", "1 mm", Some("mm"), None).unwrap();
+    doc.rename_param("slide", "travel").unwrap();
+    assert!(doc.is_joint_value_param("travel") && !doc.is_joint_value_param("slide"));
+    assert_eq!(doc.assembly.joints[0].value_params, vec![Some("travel".to_string())]);
+    match &doc.feature(id).unwrap().kind {
+        FeatureKind::Box { height, .. } => assert_eq!(height, "travel + 2 mm"),
+        other => panic!("{other:?}"),
+    }
+    assert!(doc.set_joint_value_param(77, 0, Some("taken")).is_err());
+    assert!(doc.set_joint_value_param(77, 0, Some("not a name")).is_err());
+    assert!(doc.set_joint_value_param(77, 1, Some("beyond")).is_err());
+}
+
+#[test]
+fn joint_value_param_cannot_be_edited_or_cleared_while_used() {
+    let mut doc = joint_value_doc(5.0, false);
+    doc.set_joint_value_param(77, 0, Some("slide")).unwrap();
+    let e = doc.change_param("slide", "9 mm", None, None).unwrap_err().to_string();
+    assert!(e.contains("value of joint `Slide 1`") && e.contains("drive the joint"), "{e}");
+    assert!(doc.set_param("slide", "9 mm").is_err());
+    joint_value_box(&mut doc, "slide");
+    let e = doc.set_joint_value_param(77, 0, None).unwrap_err().to_string();
+    assert!(e.contains("slide") && e.contains("used"), "{e}");
+    assert!(doc.remove_param("slide").is_err());
+    assert!(doc.is_joint_value_param("slide"));
+    assert_eq!(doc.joint_value_users(77, 0).len(), 1);
+}
+
+#[test]
+fn joint_value_param_static_cycles_are_refused() {
+    // A joint's own value in its own expression.
+    let mut doc = joint_value_doc(5.0, true);
+    doc.assembly.joints[0].exprs.values = vec![Some("slide + 1 mm".into())];
+    let e = doc.set_joint_value_param(77, 0, Some("slide")).unwrap_err().to_string();
+    assert!(e.contains("circular") && e.contains("slide"), "{e}");
+    assert!(!doc.has_joint_value_params());
+    // Two joints that read each other's values.
+    let mut doc = joint_value_doc(5.0, true);
+    doc.set_joint_value_param(77, 0, Some("p")).unwrap();
+    doc.assembly.joints[0].exprs.values = vec![Some("q".into())];
+    doc.assembly.joints[1].exprs.values = vec![Some("p".into())];
+    let e = doc.set_joint_value_param(78, 0, Some("q")).unwrap_err().to_string();
+    assert!(e.contains("circular") && e.contains('p') && e.contains('q'), "{e}");
+    // Chains that do not close are fine.
+    let mut doc = joint_value_doc(5.0, true);
+    doc.set_joint_value_param(77, 0, Some("p")).unwrap();
+    doc.assembly.joints[1].exprs.values = vec![Some("2 * p".into())];
+    doc.set_joint_value_param(78, 0, Some("q")).unwrap();
+}

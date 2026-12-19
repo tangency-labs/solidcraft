@@ -20580,3 +20580,58 @@ fn many_cosmetic_threads_edited_many_times_hold_no_body_once_the_model_is_droppe
     let held = seen.iter().filter(|w| w.is_alive()).count();
     assert_eq!(held, 0, "{held} of {} bodies are still held after the model and the design are dropped", seen.len());
 }
+
+/// A feature that reads a named joint value is recomputed when the joint's value changes, and the
+/// features that do not read it are reused as they were.
+#[test]
+fn joint_value_change_recomputes_only_the_reader() {
+    let mut doc = Document::new("joint value reader");
+    let a = doc.add_component(Some("A"), 0).unwrap();
+    let b = doc.add_component(Some("B"), 0).unwrap();
+    let occ = |c: u64| doc.occurrences.iter().find(|o| o.component == c).unwrap().id;
+    let (occ_a, occ_b) = (occ(a), occ(b));
+    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    doc.assembly.joints.push(crate::joints::Joint {
+        id: 77,
+        name: "Slide".into(),
+        kind: crate::joints::JointKind::Slider,
+        a: crate::joints::JointOrigin { occurrence: occ_a, ..origin.clone() },
+        b: crate::joints::JointOrigin { occurrence: occ_b, ..origin },
+        values: vec![5.0],
+        limits: vec![None],
+        dynamics: Vec::new(),
+        value_params: vec![Some("slide".into())],
+        flip: false,
+        offset: 0.0,
+        offset_xy: [0.0; 2],
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        starts_at: None,
+        constraint: None,
+    });
+    for (i, height) in ["10", "slide + 1 mm", "10", "10"].into_iter().enumerate() {
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(20.0 * i as f64, 0.0, 0.0)),
+                length: "10".into(),
+                width: "10".into(),
+                height: height.into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+    }
+    let mut doc = Arc::new(doc);
+    let mut model = Model::new();
+    assert!(model.evaluate_shared(&doc));
+    Arc::make_mut(&mut doc).assembly.joints[0].values = vec![8.0];
+    model.evaluate_shared(&doc);
+    assert_eq!(model.last_recomputed, 1, "only the feature that reads the value is recomputed");
+}

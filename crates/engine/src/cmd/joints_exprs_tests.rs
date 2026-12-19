@@ -338,3 +338,130 @@ fn an_empty_offset_or_angle_is_read_as_left_out() {
     let e = s.execute("joint.create", &json!({"type": "rigid", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "offset": "5 +"}));
     assert!(e.is_err(), "{e:?}");
 }
+
+fn failure(s: &mut Session, id: &str, p: serde_json::Value) -> String {
+    match s.execute(id, &p) {
+        Ok(v) => panic!("{id} {p} should fail, gave {v}"),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// The volume of every body in the design, in mm3.
+fn total_volume(s: &mut Session) -> f64 {
+    run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN)
+}
+
+/// A slider along +X between occurrences `a` and `b` at the origin, starting at `values`.
+fn slider(s: &mut Session, name: &str, a: &str, b: &str, values: serde_json::Value) {
+    let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [1, 0, 0]});
+    run(s, "joint.create", json!({"type": "slider", "a": at(a), "b": at(b), "flip": true, "name": name, "values": values}));
+}
+
+/// A grounded part, a part on a slider, and a reader: a 4 x 4 box in its own component, as tall
+/// as `reads`.
+fn slider_and_reader(reads: &str) -> Session {
+    let mut s = Session::default();
+    super::tests::part(&mut s, "Base", [-1.0, -1.0, -1.0]);
+    super::tests::part(&mut s, "Carriage", [30.0, -1.0, -1.0]);
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    slider(&mut s, "Rail", "Base", "Carriage", json!([3]));
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "Rail", "name": "slide"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Reader"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": reads, "corner": [100, 0, 0]}));
+    s
+}
+
+fn joint_value_of(s: &mut Session, joint: &str) -> f64 {
+    let l = run(s, "joint.list", json!({"quiet": true}));
+    l["joints"].as_array().and_then(|js| js.iter().find(|j| j["name"] == joint)).map_or(f64::NAN, |j| j["values"][0]["value"].as_f64().unwrap_or(f64::NAN))
+}
+
+#[test]
+fn joint_value_extrude_follows_the_drive_and_undo_restores_it() {
+    let mut s = slider_and_reader("slide + 2 mm");
+    let base = total_volume(&mut s);
+    assert!(base > 0.0, "{base}");
+    let at = |s: &mut Session, v: f64| {
+        run(s, "joint.drive", json!({"joint": "Rail", "value": v}));
+        total_volume(s)
+    };
+    let (three, nine) = (base, at(&mut s, 9.0));
+    assert!((nine - three - 16.0 * 6.0).abs() < 1e-6, "{three} -> {nine}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!((total_volume(&mut s) - three).abs() < 1e-6);
+    assert!((joint_value_of(&mut s, "Rail") - 3.0).abs() < 1e-9);
+    // The list shows the name.
+    let l = run(&mut s, "joint.list", json!({}));
+    assert_eq!(l["joints"][0]["params"], json!(["slide"]), "{l}");
+    let p = run(&mut s, "parameters.list", json!({}));
+    let row = p["parameters"].as_array().and_then(|a| a.iter().find(|r| r["name"] == "slide")).cloned().unwrap_or_default();
+    assert_eq!((&row["source"], &row["read_only"], &row["feature"], &row["input"]), (&json!("joint"), &json!(true), &json!("Rail"), &json!("distance")), "{row}");
+}
+
+#[test]
+fn joint_value_param_follower_expression_and_a_three_joint_chain_settle_in_one_command() {
+    let mut s = Session::default();
+    for (n, x) in [("P0", -1.0), ("P1", 30.0), ("P2", 60.0), ("P3", 90.0)] {
+        super::tests::part(&mut s, n, [x, -1.0, -1.0]);
+    }
+    let base = occ(&s, "P0");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    slider(&mut s, "J1", "P0", "P1", json!([1]));
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "J1", "name": "j1_p"}));
+    slider(&mut s, "J2", "P1", "P2", json!(["2 * j1_p"]));
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "J2", "name": "j2_p"}));
+    slider(&mut s, "J3", "P2", "P3", json!(["j2_p + 1 mm"]));
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "J3", "name": "j3_p"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Reader"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": "j3_p", "corner": [200, 0, 0]}));
+    assert!((joint_value_of(&mut s, "J3") - 3.0).abs() < 1e-6);
+    let v0 = total_volume(&mut s);
+    run(&mut s, "joint.drive", json!({"joint": "J1", "value": 4}));
+    let (j2, j3) = (joint_value_of(&mut s, "J2"), joint_value_of(&mut s, "J3"));
+    assert!((j2 - 8.0).abs() < 1e-6 && (j3 - 9.0).abs() < 1e-6, "{j2} {j3}");
+    // The reader is as tall as the end of the chain: 9, not 3.
+    assert!((total_volume(&mut s) - v0 - 16.0 * 6.0).abs() < 1e-6);
+}
+
+#[test]
+fn joint_value_own_value_in_own_expression_is_refused() {
+    let mut s = slider_and_reader("slide");
+    let before = serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default();
+    let e = failure(&mut s, "joint.edit", json!({"joint": "Rail", "values": ["slide + 1 mm"]}));
+    assert!(e.contains("circular") && e.contains("slide"), "{e}");
+    assert_eq!(serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default(), before);
+}
+
+#[test]
+fn joint_value_four_bar_follower_updates_a_part() {
+    let (mut s, _, _) = super::tests::four_bar();
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "Rocker", "name": "rk"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Reader"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": "10 mm * (2 + cos(rk))", "corner": [200, 0, 0]}));
+    let height = |s: &mut Session| 10.0 * (2.0 + joint_value_of(s, "Rocker").to_radians().cos());
+    let v0 = total_volume(&mut s);
+    run(&mut s, "joint.drive", json!({"joint": "Crank", "value": 60}));
+    let v1 = total_volume(&mut s);
+    assert!((v1 - v0).abs() > 1e-3, "the reader changed with the rocker: {v0} {v1}");
+    let h = height(&mut s);
+    let reader_volume = 16.0 * h;
+    assert!(reader_volume > 0.0 && v1 > reader_volume, "{v1} {reader_volume}");
+}
+
+#[test]
+fn joint_value_loop_origin_on_the_readers_moved_face_is_refused() {
+    let (mut s, _, _) = super::tests::four_bar();
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "Rocker", "name": "rk"}));
+    // A pier in the ground part whose length follows the rocker's angle, its top face the
+    // rocker's pivot: the pivot moves with the angle it sets.
+    run(&mut s, "component.activate", json!({"component": "Ground"}));
+    run(&mut s, "solid.box", json!({"length": "10 mm + 10 mm * cos(rk)", "width": 10, "height": 5, "corner": [35, -5, -5], "body_name": "Pier"}));
+    let before = serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default();
+    let e = failure(&mut s, "joint.edit", json!({"joint": "Rocker", "a": {"occurrence": "Ground", "face": [40, 0, 0]}}));
+    assert!(e.contains("`rk`") && e.contains("circular") && e.contains("Rocker"), "{e}");
+    assert_eq!(serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default(), before, "the design is as it was");
+}
