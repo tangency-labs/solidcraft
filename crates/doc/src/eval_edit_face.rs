@@ -101,7 +101,7 @@ fn refused(why: NetEditRefused, made_on: &EditFaceBase, now: NetCounts) -> DocEr
 
 /// `EditFace`: the face of `body` at the feature's pick displaced by its field.
 pub(super) fn eval(f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
-    let FeatureKind::EditFace { body, face, field, made_on } = &f.kind else {
+    let FeatureKind::EditFace { body, face, field, made_on, freeform } = &f.kind else {
         return Err(DocError::Invalid("Edit Face: not an Edit Face".into()));
     };
     if let Some(why) = field_problem(field) {
@@ -110,6 +110,12 @@ pub(super) fn eval(f: &Feature, st: &mut ModelState, warning: &mut Option<String
     let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
     let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
     let fi = followed_face(body, &mb, face.0)?;
+    // An analytic face is taken on its exact form only where Convert to freeform was picked.
+    if !freeform && let Err(NetRefused::NotSpline { kind }) = kernel::nets::face_net(&mb.body, fi, usize::MAX) {
+        return Err(DocError::Invalid(format!(
+            "Edit Face can't follow its face: it is now a {kind} surface; edit it again with Convert to freeform (not_spline)"
+        )));
+    }
     let net = kernel::nets::edit_net(&mb.body, fi, usize::MAX)
         .map_err(|why| DocError::Invalid(format!("Edit Face can't follow its face: {} ({})", changed_face(&why), why.code())))?;
     if let (Some(then), Some(now)) = (made_on.same_sense, net.same_sense)

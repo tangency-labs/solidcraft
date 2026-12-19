@@ -155,7 +155,7 @@ fn a_cylinder_widened_at_its_top_is_a_frustum_with_its_cap_following() {
     assert!(moves.len() >= 3, "{moves:?}");
     let before = volume(&s, "Can");
     assert!((before - PI * 100.0 * 20.0).abs() < 1e-6 * before);
-    run(&mut s, "surface.edit_face", json!({"face": side, "body": "Can", "moves": moves}));
+    run(&mut s, "surface.edit_face", json!({"face": side, "body": "Can", "moves": moves, "freeform": true}));
     let frustum = PI * 20.0 * (100.0 + 150.0 + 225.0) / 3.0;
     let v = volume(&s, "Can");
     assert!((v - frustum).abs() <= 1e-6 * frustum, "{v} {frustum}");
@@ -173,7 +173,10 @@ fn a_box_top_raised_takes_its_walls_along_and_a_lifted_rim_is_refused() {
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
     let top = [5.0, 5.0, 10.0];
     let moves: Vec<Value> = edit_points(&mut s, "Box", top).into_iter().map(|(at, _)| json!({"at": at, "by": [0, 0, 2]})).collect();
-    run(&mut s, "surface.edit_face", json!({"face": top, "body": "Box", "moves": moves}));
+    // Never converted behind the user's back: without Convert to freeform the plane is refused.
+    let asked = refused(&mut s, json!({"face": top, "body": "Box", "moves": moves.clone()}));
+    assert!(asked.contains("Convert to freeform") && asked.contains("not_spline"), "{asked}");
+    run(&mut s, "surface.edit_face", json!({"face": top, "body": "Box", "moves": moves, "freeform": true}));
     let v = volume(&s, "Box");
     assert!((v - 1200.0).abs() <= 1e-6 * 1200.0, "{v}");
 
@@ -185,7 +188,7 @@ fn a_box_top_raised_takes_its_walls_along_and_a_lifted_rim_is_refused() {
         .filter(|(_, p)| (p[2] - 20.0).abs() < 1e-9 && p[1] > 5.0)
         .map(|(at, _)| json!({"at": at, "by": [0, 0, 3]}))
         .collect();
-    let lifted = refused(&mut can, json!({"face": side, "body": "Can", "moves": moves}));
+    let lifted = refused(&mut can, json!({"face": side, "body": "Can", "moves": moves, "freeform": true}));
     assert!(lifted.contains("plane"), "{lifted}");
 }
 
