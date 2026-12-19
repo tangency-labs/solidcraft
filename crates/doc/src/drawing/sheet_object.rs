@@ -48,6 +48,23 @@ impl Drawing {
         SheetKind::ALL.into_iter().find(|kind| self.holds(*kind, id))
     }
 
+    /// The view object `id` of `kind` sits on and moves with, or none for an object on the sheet
+    /// itself, a view, or an id this drawing has no `kind` for.
+    pub fn view_of(&self, kind: SheetKind, id: u64) -> Option<u64> {
+        match kind {
+            SheetKind::View | SheetKind::RevisionTag | SheetKind::SheetImage | SheetKind::Table => None,
+            SheetKind::Dimension => self.dimension(id).map(|record| record.view),
+            SheetKind::Balloon => self.balloons.by_id(id).map(|record| record.view),
+            SheetKind::Note => self.notes.by_id(id).and_then(|record| record.anchor.view()),
+            SheetKind::CentreMark => self.centre_mark(id).map(|record| record.view),
+            SheetKind::CentreLine => self.centre_line(id).map(|record| record.view),
+            SheetKind::CentreCircle => self.centre_circle(id).map(|record| record.view),
+            SheetKind::PlacedSymbol => self.placed_symbols.by_id(id).and_then(|record| record.anchor.view()),
+            SheetKind::FeatureFrame => self.feature_frame(id).map(|record| record.view),
+            SheetKind::DatumFeature => self.datum_feature(id).map(|record| record.view),
+        }
+    }
+
     /// Whether this drawing has an object of `kind` with id `id`.
     pub fn holds(&self, kind: SheetKind, id: u64) -> bool {
         match kind {
