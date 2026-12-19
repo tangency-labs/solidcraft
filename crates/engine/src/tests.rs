@@ -3242,6 +3242,12 @@ fn step_insert_matrix_translation_follows_its_parameters() {
         assert!(e.contains(expected), "{e}");
         assert_eq!(d.doc, before);
     }
+    // `translate` and the other options of an importer plugin's files are refused, not ignored (T-5949).
+    for (key, value) in [("translate", json!([50, 0, 0])), ("axis", json!([0, 0, 1])), ("angle", json!(30)), ("origin", json!([1, 2, 3]))] {
+        let e = d.execute("file.insert_step", &json!({"path": p.to_string_lossy(), key: value})).unwrap_err().to_string();
+        assert!(e.contains(&format!("`{key}` places a file an importer plugin reads")), "{e}");
+        assert_eq!(d.doc, before);
+    }
 }
 
 /// Shell an imported body; insert STEP into an existing design; extension case; bad files.

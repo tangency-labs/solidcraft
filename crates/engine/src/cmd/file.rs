@@ -1629,6 +1629,18 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
             },
         ));
     }
+    // `translate`, `axis`, `angle` and `origin` place a file an importer plugin reads; a built-in
+    // file takes its placement from `matrix`, so these are refused rather than ignored (T-5949).
+    for key in ["translate", "axis", "angle", "origin"] {
+        if p.get(key).is_some_and(|v| !v.is_null()) {
+            return Err(bad(
+                cmd,
+                format!(
+                    "`{key}` places a file an importer plugin reads; place this file with `matrix`, such as [1, 0, 0, x, 0, 1, 0, y, 0, 0, 1, z]"
+                ),
+            ));
+        }
+    }
     let mut options = step_options(p, cmd)?;
     check_step_body_index(path, &options, cmd)?;
     // The translation column may be length expressions that name parameters (#8192): the
