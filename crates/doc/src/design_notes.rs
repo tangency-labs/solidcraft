@@ -59,15 +59,40 @@ pub struct DesignNote {
     pub parameters: Vec<ParamChange>,
 }
 
-/// A parameter's expression before and after the turn: no `from` for one it added, no `to` for one
-/// it removed.
+/// A parameter's expression and unit before and after the turn: no `from` for one it added, no `to`
+/// for one it removed. A text parameter's expression is its text, and its unit `text`
+/// ([`crate::text_params::TEXT_UNIT`]); a number parameter without a unit has none.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ParamChange {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_unit: Option<String>,
+}
+
+/// A user parameter as a turn's entry compares it: its expression (or text) and its unit.
+struct ParamValue<'a> {
+    expr: &'a str,
+    unit: &'a str,
+    /// Made by a dimension or feature, not by the user.
+    model: bool,
+}
+
+/// Every parameter of `doc` by name, the number ones and the text ones.
+fn param_values(doc: &crate::Document) -> std::collections::BTreeMap<&str, ParamValue<'_>> {
+    let numbers = doc.params.iter().map(|p| (p.name.as_str(), ParamValue { expr: &p.expr, unit: &p.unit, model: p.model }));
+    let texts = doc.text_params.iter().map(|p| (p.name.as_str(), ParamValue { expr: &p.text, unit: crate::text_params::TEXT_UNIT, model: false }));
+    numbers.chain(texts).collect()
+}
+
+/// A unit as an entry keeps it: none for a unit-less number.
+fn unit_of(unit: &str) -> Option<String> {
+    (!unit.is_empty()).then(|| unit.to_owned())
 }
 
 impl DesignNotes {
@@ -76,9 +101,21 @@ impl DesignNotes {
         !self.record && self.entries.is_empty()
     }
 
-    /// Add `note` with the next id; past [`MAX_ENTRIES`] the oldest go. Returns its id.
+    /// Add `note` with the next id; past [`MAX_ENTRIES`] the oldest go. Returns its id. When the
+    /// largest id has no next one (only a hostile file could hold it, and reading renumbers those),
+    /// the entries are numbered again from 1 first, so ids stay distinct.
     pub fn push(&mut self, mut note: DesignNote) -> u64 {
-        let id = self.entries.iter().map(|e| e.id).max().unwrap_or(0).saturating_add(1);
+        let next = match self.entries.iter().map(|e| e.id).max() {
+            None => Some(1),
+            Some(max) => max.checked_add(1),
+        };
+        let id = match next {
+            Some(id) => id,
+            None => {
+                self.renumber();
+                u64::try_from(self.entries.len()).unwrap_or(u64::MAX - 1).saturating_add(1)
+            }
+        };
         note.id = id;
         self.entries.push(note.bounded());
         let over = self.entries.len().saturating_sub(MAX_ENTRIES);
@@ -87,16 +124,36 @@ impl DesignNotes {
         }
         id
     }
+
+    /// Number the entries 1, 2, 3… oldest first.
+    fn renumber(&mut self) {
+        for (id, e) in (1u64..).zip(self.entries.iter_mut()) {
+            e.id = id;
+        }
+    }
+
+    /// Whether every id is distinct and has a next one: the ids rise oldest first, as `push` makes
+    /// them, and none is the largest there is.
+    fn ids_are_sound(&self) -> bool {
+        self.entries.windows(2).all(|w| matches!(w, [a, b] if a.id < b.id)) && self.entries.last().is_none_or(|e| e.id < u64::MAX)
+    }
 }
 
 impl DesignNote {
     /// The entry for a turn that took the design from `before` to `after`, or `None` when it changed
     /// no feature and no parameter. `at`: when the turn ended (ms since the epoch, UTC).
     pub fn between(before: &crate::Document, after: &crate::Document, at: u64, agent: &str, request: &str) -> Option<DesignNote> {
+        DesignNote { at, agent: agent.to_owned(), request: request.to_owned(), ..DesignNote::changes(before, after) }.within_caps()
+    }
+
+    /// What changed from `before` to `after`: the features added, edited and deleted, by id, and the
+    /// user parameters (number and text) added, changed (expression or unit) and removed. Nothing
+    /// else is set, and nothing is cut to the caps yet.
+    pub fn changes(before: &crate::Document, after: &crate::Document) -> DesignNote {
         use std::collections::HashMap;
         let old: HashMap<u64, &crate::Feature> = before.features.iter().map(|f| (f.id, f)).collect();
         let new: HashMap<u64, &crate::Feature> = after.features.iter().map(|f| (f.id, f)).collect();
-        let mut note = DesignNote { at, agent: agent.to_owned(), request: request.to_owned(), ..DesignNote::default() };
+        let mut note = DesignNote::default();
         for f in &after.features {
             match old.get(&f.id) {
                 None => note.added.push(f.id),
@@ -105,23 +162,54 @@ impl DesignNote {
             }
         }
         note.deleted.extend(before.features.iter().filter(|f| !new.contains_key(&f.id)).map(|f| f.id));
-        let old_params: HashMap<&str, &crate::Param> = before.params.iter().map(|p| (p.name.as_str(), p)).collect();
-        let new_params: HashMap<&str, &crate::Param> = after.params.iter().map(|p| (p.name.as_str(), p)).collect();
-        for p in &after.params {
-            match old_params.get(p.name.as_str()) {
-                Some(was) if was.expr == p.expr => {}
-                Some(was) => note.parameters.push(ParamChange { name: p.name.clone(), from: Some(was.expr.clone()), to: Some(p.expr.clone()) }),
+        let old_params = param_values(before);
+        let new_params = param_values(after);
+        for (name, p) in &new_params {
+            match old_params.get(name) {
+                Some(was) if was.expr == p.expr && was.unit == p.unit => {}
+                Some(was) => note.parameters.push(ParamChange {
+                    name: (*name).to_owned(),
+                    from: Some(was.expr.to_owned()),
+                    from_unit: unit_of(was.unit),
+                    to: Some(p.expr.to_owned()),
+                    to_unit: unit_of(p.unit),
+                }),
                 None if p.model => {}
-                None => note.parameters.push(ParamChange { name: p.name.clone(), from: None, to: Some(p.expr.clone()) }),
+                None => note.parameters.push(ParamChange {
+                    name: (*name).to_owned(),
+                    to: Some(p.expr.to_owned()),
+                    to_unit: unit_of(p.unit),
+                    ..ParamChange::default()
+                }),
             }
         }
-        note.parameters.extend(before.params.iter().filter(|p| !p.model && !new_params.contains_key(p.name.as_str())).map(|p| ParamChange {
-            name: p.name.clone(),
-            from: Some(p.expr.clone()),
-            to: None,
+        note.parameters.extend(old_params.iter().filter(|(name, p)| !p.model && !new_params.contains_key(*name)).map(|(name, p)| ParamChange {
+            name: (*name).to_owned(),
+            from: Some(p.expr.to_owned()),
+            from_unit: unit_of(p.unit),
+            ..ParamChange::default()
         }));
-        let changed = !(note.added.is_empty() && note.edited.is_empty() && note.deleted.is_empty() && note.parameters.is_empty());
-        changed.then(|| note.bounded())
+        note
+    }
+
+    /// This entry with only the features in `features` and the parameters in `parameters` (those
+    /// the Assistant itself changed, for one).
+    pub fn only(mut self, features: &std::collections::HashSet<u64>, parameters: &std::collections::HashSet<String>) -> DesignNote {
+        for ids in [&mut self.added, &mut self.edited, &mut self.deleted] {
+            ids.retain(|id| features.contains(id));
+        }
+        self.parameters.retain(|p| parameters.contains(&p.name));
+        self
+    }
+
+    /// Whether this entry lists a change.
+    pub fn has_changes(&self) -> bool {
+        !(self.added.is_empty() && self.edited.is_empty() && self.deleted.is_empty() && self.parameters.is_empty())
+    }
+
+    /// This entry within the caps, or `None` when it lists no change.
+    pub fn within_caps(self) -> Option<DesignNote> {
+        self.has_changes().then(|| self.bounded())
     }
 
     /// This entry within the caps: texts cut, link lists shortened.
@@ -135,7 +223,7 @@ impl DesignNote {
         self.parameters.truncate(MAX_LINKS);
         for p in &mut self.parameters {
             p.name = clip(&p.name, MAX_PARAM_CHARS);
-            for value in [&mut p.from, &mut p.to].into_iter().flatten() {
+            for value in [&mut p.from, &mut p.from_unit, &mut p.to, &mut p.to_unit].into_iter().flatten() {
                 *value = clip(value, MAX_PARAM_CHARS);
             }
         }
@@ -154,12 +242,16 @@ fn clip(text: &str, max: usize) -> String {
     cut
 }
 
-/// Read a design's notes within the caps: a file is untrusted, so a long text is cut and only the
-/// newest [`MAX_ENTRIES`] entries are kept.
+/// Read a design's notes within the caps: a file is untrusted, so a long text is cut, only the
+/// newest [`MAX_ENTRIES`] entries are kept, and entries whose ids repeat, fall or leave no next
+/// one are numbered again from 1 (nothing is refused for it).
 pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<DesignNotes, D::Error> {
     let mut notes = DesignNotes::deserialize(d)?;
     let over = notes.entries.len().saturating_sub(MAX_ENTRIES);
     notes.entries = notes.entries.split_off(over).into_iter().map(DesignNote::bounded).collect();
+    if !notes.ids_are_sound() {
+        notes.renumber();
+    }
     Ok(notes)
 }
 
@@ -177,7 +269,13 @@ mod tests {
             added: vec![4],
             edited: vec![2],
             deleted: vec![3],
-            parameters: vec![ParamChange { name: "wall".into(), from: Some("2 mm".into()), to: Some("3 mm".into()) }],
+            parameters: vec![ParamChange {
+                name: "wall".into(),
+                from: Some("2".into()),
+                from_unit: Some("mm".into()),
+                to: Some("3".into()),
+                to_unit: Some("mm".into()),
+            }],
         }
     }
 
@@ -229,10 +327,72 @@ mod tests {
         assert_eq!(note.at, 7);
         assert_eq!(
             note.parameters,
-            vec![ParamChange { name: "wall".into(), from: None, to: Some("3 mm".into()) }],
+            vec![ParamChange { name: "wall".into(), to: Some("3 mm".into()), to_unit: Some("mm".into()), ..ParamChange::default() }],
             "a feature's own parameter is left out"
         );
         assert!(note.added.is_empty() && note.edited.is_empty() && note.deleted.is_empty());
+    }
+
+    /// A text parameter is a user parameter too, and a unit changed under the same expression is a
+    /// change: the entry keeps both units, so `1 mm` and `1 in` read apart.
+    #[test]
+    fn an_entry_lists_text_parameters_and_unit_changes() {
+        let text =
+            |name: &str, text: &str| crate::text_params::TextParam { name: name.into(), text: text.into(), comment: String::new(), built: false };
+        let mut before = crate::Document::new("Part");
+        before.params.push(crate::Param { name: "wall".into(), expr: "1".into(), unit: "mm".into(), comment: String::new(), model: false });
+        before.text_params.push(text("Label", "A"));
+        before.text_params.push(text("Old", "gone"));
+        let mut after = before.clone();
+        if let Some(wall) = after.params.iter_mut().find(|p| p.name == "wall") {
+            wall.unit = "in".into();
+        }
+        after.text_params = vec![text("Label", "B"), text("Code", "X-1")];
+        let note = DesignNote::between(&before, &after, 1, "Agent", "relabel").unwrap();
+        let some = |u: &str| Some(u.to_owned());
+        assert_eq!(
+            note.parameters,
+            vec![
+                ParamChange { name: "Code".into(), to: some("X-1"), to_unit: some("text"), ..ParamChange::default() },
+                ParamChange { name: "Label".into(), from: some("A"), from_unit: some("text"), to: some("B"), to_unit: some("text") },
+                ParamChange { name: "wall".into(), from: some("1"), from_unit: some("mm"), to: some("1"), to_unit: some("in") },
+                ParamChange { name: "Old".into(), from: some("gone"), from_unit: some("text"), ..ParamChange::default() },
+            ]
+        );
+        // Only a unit changed: still an entry.
+        let mut inch = before.clone();
+        inch.params.iter_mut().for_each(|p| p.unit = "in".into());
+        assert!(DesignNote::between(&before, &inch, 1, "Agent", "").is_some(), "a unit change alone is recorded");
+        // `only` keeps what is listed.
+        let kept = DesignNote::changes(&before, &after).only(&Default::default(), &["Label".to_owned()].into_iter().collect());
+        assert_eq!(kept.parameters.len(), 1);
+        assert!(DesignNote::changes(&before, &after).only(&Default::default(), &Default::default()).within_caps().is_none());
+        let json = serde_json::to_string(&note).unwrap();
+        assert_eq!(serde_json::from_str::<DesignNote>(&json).unwrap(), note, "units survive a round trip");
+    }
+
+    /// A hostile file can hold the largest id, or one id twice: reading numbers them again, so each
+    /// id is distinct and the next entry gets a new one; nothing is refused and nothing panics.
+    #[test]
+    fn hostile_note_ids_are_made_distinct_on_reading() {
+        let mut doc = crate::Document::new("Ids");
+        doc.design_notes.entries = [u64::MAX, 5, 5].into_iter().map(|id| DesignNote { id, ..entry() }).collect();
+        let plain = serde_json::to_string(&doc).unwrap();
+        for back in [serde_json::from_str::<crate::Document>(&plain).unwrap(), crate::format::read(&doc.to_json()).unwrap()] {
+            let mut notes = back.design_notes;
+            let ids: Vec<u64> = notes.entries.iter().map(|e| e.id).collect();
+            assert_eq!(ids, vec![1, 2, 3], "numbered again, oldest first");
+            let id = notes.push(entry());
+            assert_eq!(id, 4);
+        }
+        // Sound ids are kept as they are.
+        doc.design_notes.entries = [3, 9].into_iter().map(|id| DesignNote { id, ..entry() }).collect();
+        let back = crate::format::read(&doc.to_json()).unwrap();
+        assert_eq!(back.design_notes.entries.iter().map(|e| e.id).collect::<Vec<_>>(), vec![3, 9]);
+        // Set in memory past the reader, the largest id still gives a distinct next one.
+        let mut notes = DesignNotes { record: true, entries: vec![DesignNote { id: u64::MAX, ..entry() }] };
+        assert_eq!(notes.push(entry()), 2);
+        assert_eq!(notes.entries.iter().map(|e| e.id).collect::<Vec<_>>(), vec![1, 2]);
     }
 
     #[test]
