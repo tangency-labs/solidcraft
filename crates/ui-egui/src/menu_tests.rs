@@ -2219,17 +2219,26 @@ fn start_view_set_home_captures_the_screen_camera() {
 
     app.start("view.set_home");
 
-    assert!(
-        !app.status.as_ref().is_some_and(|(_, _, error)| *error),
-        "starting view.set_home must not fail: {:?}",
-        app.status
-    );
+    assert!(!app.status.as_ref().is_some_and(|(_, _, error)| *error), "starting view.set_home must not fail: {:?}", app.status);
     let home = app.session.doc.home_view.as_ref().expect("view.set_home stored the current camera as Home");
     assert_eq!(home.target, before.target);
     assert_eq!(home.distance, before.distance);
     assert_eq!(home.roll, before.roll);
     assert_eq!(home.up, before.up);
     assert_eq!(app.ui.tab, tab_before, "setting Home leaves the active ribbon tab unchanged");
+
+    // Starting the same command from the Command Palette captures the updated on-screen camera.
+    app.cam.target = [-3.0, 9.0, 2.0].into();
+    app.cam.distance = 210.0;
+    crate::shortcut_box::activate_command(&mut app, "view.set_home");
+    assert!(
+        !app.status.as_ref().is_some_and(|(_, _, error)| *error),
+        "activating view.set_home from command palette must not fail: {:?}",
+        app.status
+    );
+    let updated = app.session.doc.home_view.as_ref().expect("command palette updated Home");
+    assert_eq!(updated.target, app.cam.target);
+    assert_eq!(updated.distance, app.cam.distance);
 
     // Programmatic execution still enforces the required `camera` parameter.
     assert!(app.session.execute("view.set_home", &json!({})).is_err());
