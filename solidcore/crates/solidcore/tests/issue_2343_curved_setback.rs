@@ -812,8 +812,6 @@ fn unequal_rounds_fit_the_spring_above_a_cylindrical_trim() {
         rebuilt.procedural_blend().unwrap().recertify(&k).unwrap(),
         0.0
     );
-    springs_are_the_fills(&k, &body, &rounded, case.name, 3);
-
     let point = |h: [f64; 4]| Point3::new(h[0], h[1], h[2]) / h[3];
     let upright_angle = det::acos(1.5 / 7.5);
     let top_angle = det::acos(4.0 / 10.0) + 6.0 / 10.0;
@@ -839,6 +837,25 @@ fn unequal_rounds_fit_the_spring_above_a_cylindrical_trim() {
     assert!(leave(upright).distance(Vec3::Z) < 1e-10);
     let toward_corner = Vec3::new(det::sin(top_angle), -det::cos(top_angle), 0.0);
     assert!(leave(top).distance(toward_corner) < 1e-10);
+
+    // Locate the actual patch boundary by both endpoints, then grade its rail
+    // tangent on that same edge.
+    for (rail, direction) in [(expected_upright, Vec3::Z), (expected_top, toward_corner)] {
+        let mut matched = Vec::new();
+        for &id in &patch_edges {
+            let curve = edge::curve(&body, id).unwrap().unwrap();
+            let ivl = edge::interval(&body, id).unwrap();
+            for (end, other, sign) in [(ivl.min(), ivl.max(), 1.0), (ivl.max(), ivl.min(), -1.0)] {
+                if curve.evaluate_point(&k, end).unwrap().distance(rail) < 1e-10
+                    && curve.evaluate_point(&k, other).unwrap().distance(middle) < 1e-10
+                {
+                    matched.push(curve.evaluate(&k, end, 1, true, false).unwrap()[1] * sign);
+                }
+            }
+        }
+        assert_eq!(matched.len(), 1, "one installed spring from {rail:?}");
+        assert!(matched[0].unitize().unwrap().distance(direction) < 1e-10);
+    }
 }
 
 #[test]
