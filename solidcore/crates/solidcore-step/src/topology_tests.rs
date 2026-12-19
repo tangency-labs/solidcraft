@@ -9793,3 +9793,156 @@ fn a_trimmed_torus_sector_across_its_seam_imports_closed() {
     let area = body.area(1e-7).unwrap();
     assert!((area - expected).abs() < 1e-6 * expected, "{area} versus {expected}");
 }
+
+/// STEP `RECTANGULAR_TRIMMED_SURFACE` flips its basis normal iff `usense != vsense`
+/// (ISO 10303-42 §4.4.129). Covers surface mapping, `Surface::normal`, nested
+/// `OFFSET_SURFACE` / `SURFACE_OF_LINEAR_EXTRUSION` / nested trims, an open cylinder band
+/// whose two circle loops do not uniquely pick the normal side, and a closed cylinder.
+#[test]
+fn issue_33643_rectangular_trimmed_surface_honours_senses() {
+    let step_bool = |b: bool| if b { ".T." } else { ".F." };
+
+    // 1. Direct surface mapping, eval::Surface::normal, and nested OFFSET_SURFACE / extrusion.
+    for (usense, vsense) in [(true, true), (false, true), (true, false), (false, false)] {
+        let flipped = usense != vsense;
+        let (us, vs) = (step_bool(usense), step_bool(vsense));
+
+        // Trimmed plane (basis normal +z).
+        let plane = format!("#11=PLANE('',#4);#10=RECTANGULAR_TRIMMED_SURFACE('',#11,0.,10.,0.,10.,{us},{vs});");
+        same_surface(&plane, (1.0, 9.0), (1.0, 9.0));
+        let ex = parse(&format!(
+            "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);{plane}\n"
+        ));
+        let s = crate::read::Reader::new(&ex, crate::read::Units::default()).surface(10).unwrap();
+        let n = v3(s.normal(5.0, 5.0).unwrap());
+        let expected_z = if flipped { -1.0 } else { 1.0 };
+        assert!((n.z - expected_z).abs() < 1e-9, "plane ({us},{vs}): normal {n:?}");
+        let ext = swept::Extent { points: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 0.0)], ..Default::default() };
+        let (_, rev) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE).unwrap();
+        assert_eq!(rev, flipped, "plane ({us},{vs}): reversed");
+
+        // Trimmed cylinder (basis normal outward +r) and an OFFSET_SURFACE(+1) over it.
+        let cyl = format!("#11=CYLINDRICAL_SURFACE('',#4,5.);#10=RECTANGULAR_TRIMMED_SURFACE('',#11,0.,6.283185307179586,0.,10.,{us},{vs});");
+        same_surface(&cyl, (0.2, 6.0), (1.0, 9.0));
+        let off = format!(
+            "#12=CYLINDRICAL_SURFACE('',#4,5.);#11=RECTANGULAR_TRIMMED_SURFACE('',#12,0.,6.283185307179586,0.,10.,{us},{vs});#10=OFFSET_SURFACE('',#11,1.,.F.);"
+        );
+        let want_r = if flipped { 4.0 } else { 6.0 };
+        assert!(
+            matches!(same_surface(&off, (0.2, 6.0), (1.0, 9.0)), BSurface::Cylinder { radius, .. } if (radius - want_r).abs() < 1e-12),
+            "offset(trimmed cyl) ({us},{vs}): want radius {want_r}"
+        );
+
+        // Trimmed extrusion of a circle along -z (canonical() already flips basis normal to inward).
+        let ext_cyl = format!(
+            "#7=DIRECTION('',(0.,0.,-1.));#8=CIRCLE('',#4,5.);#9=VECTOR('',#7,3.);#11=SURFACE_OF_LINEAR_EXTRUSION('',#8,#9);#10=RECTANGULAR_TRIMMED_SURFACE('',#11,0.,6.283185307179586,0.,3.,{us},{vs});"
+        );
+        same_surface(&ext_cyl, (0.2, 6.0), (0.2, 2.8));
+        let ext_off = ext_cyl.replace("#10=RECTANGULAR", "#12=RECTANGULAR") + "#10=OFFSET_SURFACE('',#12,1.,.F.);";
+        let want_ext_r = if flipped { 6.0 } else { 4.0 };
+        assert!(
+            matches!(same_surface(&ext_off, (0.2, 6.0), (0.2, 2.8)), BSurface::Cylinder { radius, .. } if (radius - want_ext_r).abs() < 1e-12),
+            "offset(trimmed -z extrusion) ({us},{vs}): want radius {want_ext_r}"
+        );
+    }
+
+    // Double-nested trimmed surfaces: two flips cancel back to the basis normal.
+    let double_off = "#13=CYLINDRICAL_SURFACE('',#4,5.);\
+#12=RECTANGULAR_TRIMMED_SURFACE('',#13,0.,6.283185307179586,0.,10.,.F.,.T.);\
+#11=RECTANGULAR_TRIMMED_SURFACE('',#12,0.,6.283185307179586,0.,10.,.T.,.F.);\
+#10=OFFSET_SURFACE('',#11,1.,.F.);";
+    assert!(matches!(same_surface(double_off, (0.2, 6.0), (1.0, 9.0)), BSurface::Cylinder { radius, .. } if (radius - 6.0).abs() < 1e-12));
+
+    // 2. Open cylinder band (two full circle loops, no seam edge): loops do not decide the side.
+    for outward in [true, false] {
+        for (usense, vsense) in [(true, true), (false, true), (true, false), (false, false)] {
+            let flipped = usense != vsense;
+            let (us, vs) = (step_bool(usense), step_bool(vsense));
+            let mut w = W::default();
+            let c = cylinder(&mut w, [0.0, 0.0], 5.0, [0.0, 10.0]);
+            let trimmed = w.add(format!("RECTANGULAR_TRIMMED_SURFACE('',#{},0.,6.283185307179586,0.,10.,{us},{vs})", c.surface));
+            // Outward normal (+r): bottom circle CCW (+u), top circle CW (-u).
+            let ob = w.oe(c.circles[0], outward);
+            let ot = w.oe(c.circles[1], !outward);
+            let b0 = w.bound(&[ob], true, true);
+            let b1 = w.bound(&[ot], false, true);
+            let same_sense = outward != flipped;
+            let face = w.face(&[b0, b1], trimmed, same_sense);
+            let open = w.add(format!("OPEN_SHELL('',(#{face}))"));
+            let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('band',(#{open}))"));
+            let s = one_solid(&w.file(&[model]));
+            assert!(s.sheet, "outward={outward} ({us},{vs})");
+            assert!(!s.notes.iter().any(|n| n.contains("turned over")), "outward={outward} ({us},{vs}): unexpected notes {:?}", s.notes);
+            let Shell::Faces { faces, .. } = &s.brep.shells[0] else { panic!("expected face shell") };
+            assert_eq!(faces.len(), 1);
+            let eval = SurfaceEval::new(&s.brep.faces[faces[0].face as usize].surface).unwrap();
+            let uv = eval.project(Vec3::new(5.0, 0.0, 5.0), None, f64::INFINITY).unwrap();
+            let (_, su, sv) = eval.derivs(uv[0], uv[1]).unwrap();
+            let nat = su.cross(sv).normalized().unwrap();
+            let face_n = if faces[0].forward { nat } else { -nat };
+            let want_x = if outward { 1.0 } else { -1.0 };
+            assert!(
+                (face_n.x - want_x).abs() < 1e-9 && face_n.y.abs() < 1e-9 && face_n.z.abs() < 1e-9,
+                "outward={outward} ({us},{vs}): got normal {face_n:?}, want ({want_x}, 0, 0)"
+            );
+        }
+    }
+
+    // 3. Closed cylinder whose side uses RECTANGULAR_TRIMMED_SURFACE(.F., .T.) with same_sense=.F.:
+    // reads closed with exact volume and zero "faces turned over" notes.
+    {
+        let mut w = W::default();
+        let c = cylinder(&mut w, [0.0, 0.0], 5.0, [0.0, 10.0]);
+        let trimmed = w.add(format!("RECTANGULAR_TRIMMED_SURFACE('',#{},0.,6.283185307179586,0.,10.,.F.,.T.)", c.surface));
+        let ring = [(c.circles[0], true), (c.seam, true), (c.circles[1], false), (c.seam, false)];
+        let oes: Vec<u64> = ring.iter().map(|&(e, o)| w.oe(e, o)).collect();
+        let side_bound = w.bound(&oes, true, true);
+        let side_face = w.face(&[side_bound], trimmed, false);
+        let ob = w.oe(c.circles[0], false);
+        let bottom_bound = w.bound(&[ob], true, true);
+        let bottom_plane = w.plane([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let bottom = w.face(&[bottom_bound], bottom_plane, false);
+        let ot = w.oe(c.circles[1], true);
+        let top_bound = w.bound(&[ot], true, true);
+        let top_plane = w.plane([0.0, 0.0, 10.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let top = w.face(&[top_bound], top_plane, true);
+        let shell = closed_shell(&mut w, &[bottom, side_face, top]);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('trimmed cyl',#{shell})"));
+        let s = one_solid(&w.file(&[solid]));
+        assert!(!s.sheet);
+        assert!(s.notes.is_empty(), "unexpected notes {:?}", s.notes);
+        let (body, _) = solidcore_ops::Body::from_record(&s.brep, false).unwrap();
+        let check = body.check(solidcore_ops::CheckLevel::All).unwrap();
+        assert_eq!(check.failures, 0, "{check:?}");
+        let expected_vol = PI * 25.0 * 10.0;
+        let vol = body.volume(1e-7).unwrap();
+        assert!((vol - expected_vol).abs() < 1e-6 * expected_vol, "{vol} vs {expected_vol}");
+    }
+
+    // 4. Open cylinder band on OFFSET_SURFACE(RECTANGULAR_TRIMMED_SURFACE(CYL(R=5), .F., .T.), 1.0):
+    // offset moves inward along the trimmed surface's flipped normal to radius 4.0.
+    {
+        let mut w = W::default();
+        let band_edges = cylinder(&mut w, [0.0, 0.0], 4.0, [0.0, 10.0]);
+        let base_a = w.axis([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let base_cyl = w.add(format!("CYLINDRICAL_SURFACE('',#{base_a},5.)"));
+        let trimmed = w.add(format!("RECTANGULAR_TRIMMED_SURFACE('',#{base_cyl},0.,6.283185307179586,0.,10.,.F.,.T.)"));
+        let off = w.add(format!("OFFSET_SURFACE('',#{trimmed},1.,.F.)"));
+        let ob = w.oe(band_edges.circles[0], true);
+        let ot = w.oe(band_edges.circles[1], false);
+        let b0 = w.bound(&[ob], true, true);
+        let b1 = w.bound(&[ot], false, true);
+        let face = w.face(&[b0, b1], off, false);
+        let open = w.add(format!("OPEN_SHELL('',(#{face}))"));
+        let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('offset trimmed band',(#{open}))"));
+        let s = one_solid(&w.file(&[model]));
+        assert!(s.sheet);
+        assert!(!s.notes.iter().any(|n| n.contains("turned over")), "unexpected notes {:?}", s.notes);
+        let BSurface::Cylinder { radius, .. } = s.brep.faces[0].surface else {
+            panic!("expected cylinder, got {:?}", s.brep.faces[0].surface);
+        };
+        assert!((radius - 4.0).abs() < 1e-12, "radius {radius}");
+        let Shell::Faces { faces, .. } = &s.brep.shells[0] else { panic!("expected face shell") };
+        assert!(faces[0].forward, "expected outward face normal");
+    }
+}

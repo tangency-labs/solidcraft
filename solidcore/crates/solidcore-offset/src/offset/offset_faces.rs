@@ -2045,6 +2045,265 @@ fn outward_normal(
     Ok(Some((at, if same { normal } else { normal * -1.0 })))
 }
 
+/// On the private source of an open shell, take off a convex round whose two walls
+/// move inward together and leave a positive radius too small for a fillet (#30027).
+/// The walls then meet on their sharp edge. The outer operand keeps the entire round.
+/// Zero and negative radii belong to the offset's own collapse test.
+pub(super) fn sharpen_inside_rounds(
+    k: &mut Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<bool> {
+    if open.is_empty() {
+        return Ok(false);
+    }
+    let mut rounds = Vec::new();
+    for f in crate::topology::brep::p1::faces(b, None)? {
+        k.check_cancelled(OP)?;
+        if !open.contains(&f) && small_inside_round(k, b, f, open, wall)? {
+            rounds.push(f);
+        }
+    }
+    if rounds.is_empty() {
+        return Ok(false);
+    }
+    // Only the faces bordering the whole selection need to grow. A section at
+    // the end of another section goes away with it.
+    for &f in &rounds {
+        k.check_cancelled(OP)?;
+        let edges = face_edges(b, f)?;
+        let mut joins = 0;
+        for &e in &edges {
+            k.check_cancelled(OP)?;
+            let Some(other) = face_across(b, e, f)? else {
+                continue; // the round's own seam
+            };
+            if rounds.contains(&other) {
+                joins += 1;
+                continue;
+            }
+            let Some(s) = crate::topology::face::p2::surface(b, other)? else {
+                return Ok(false);
+            };
+            if !grows_exactly(s)? {
+                return Ok(false);
+            }
+        }
+        // The chain edit joins opposite ends of four-sided sections. A lone
+        // ring has no joins and uses the ordinary ring edit instead.
+        if joins > 0 && (edges.len() != 4 || joins > 2) {
+            return Ok(false);
+        }
+    }
+
+    // At a smooth corner all four edges of a section can be tangent. Remove
+    // adjoining sections together so the chain identifies each section's ends.
+    let editing = b.editing_enabled();
+    b.set_editing_enabled(true);
+    let result = crate::blend::fillet_removal::delete_fillet_faces(k, b, &rounds, None);
+    b.set_editing_enabled(editing);
+    result?;
+    // A cap at a round's end may disappear if no area remains. Each selected
+    // opening must still be a face of the cavity source.
+    let remaining = crate::topology::brep::p1::faces(b, None)?;
+    if open.iter().any(|f| !remaining.contains(f)) {
+        return Err(defect(
+            "sharpening the shell cavity removed a selected opening",
+            SM_ERR,
+        ));
+    }
+    Ok(true)
+}
+
+/// Read the radius from the cylinder or the exact rolling-ball definition. The
+/// radius alone cannot distinguish a fillet from a boss, a hole or a half round.
+fn small_inside_round(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<bool> {
+    use crate::blend::fillet_section::interval::Ivl;
+    use crate::surface::procedural_blend::{exact::ExactClass, BlendRef};
+
+    let Some(s) = crate::topology::face::p2::surface(b, f)? else {
+        return Ok(false);
+    };
+    let (radius, straight_spine) = match (s.procedural_blend(), s.kind()) {
+        (Some(BlendRef::Exact { round, .. }), _)
+            if round.order() == 1
+                && matches!(round.class(), ExactClass::Line | ExactClass::Circle) =>
+        {
+            (round.radius(), round.class() == ExactClass::Line)
+        }
+        (None, SurfaceKind::Cone(c)) if c.is_cylinder() => (c.base_radius(), true),
+        _ => return Ok(false),
+    };
+    let tol = b.tolerance();
+    let residual = Ivl::from(radius) - Ivl::from(wall);
+    let resolved = tol.is_finite()
+        && tol > 0.0
+        && wall >= 2.0 * tol
+        && residual.is_positive()
+        && residual.is_finite();
+    if !resolved
+        || is_radius_supported(residual.hi, tol)
+        || !inside_round_turn_fits(k, s, radius, tol)?
+    {
+        return Ok(false);
+    }
+    let id = identify_fillet(
+        k,
+        b,
+        f,
+        &IdentifyFilletOptions {
+            tol_3d: tol,
+            tangency_tol_deg: TANGENCY_TOL_DEG,
+            require_tangent: true,
+            require_manifold: true,
+            want_min_max_radii: false,
+        },
+    )?;
+    let ([first], [last]) = (id.rail_edges_min.as_slice(), id.rail_edges_max.as_slice()) else {
+        return Ok(false);
+    };
+    if !id.is_fillet || first == last {
+        return Ok(false);
+    }
+    let [Some(a), Some(z)] = [face_across(b, *first, f)?, face_across(b, *last, f)?] else {
+        return Ok(false);
+    };
+    if a == z || open.contains(&a) || open.contains(&z) {
+        return Ok(false);
+    }
+    // The reach proof uses straight supports in the section. A line spine
+    // needs planar walls. In the exact circle class the same section turns
+    // about the common axis, so a revolved line is also a straight support.
+    for wall_face in [a, z] {
+        let Some(support) = crate::topology::face::p2::surface(b, wall_face)? else {
+            return Ok(false);
+        };
+        match support.kind() {
+            SurfaceKind::Plane(_) => {}
+            SurfaceKind::Cone(_) if !straight_spine => {}
+            _ => return Ok(false),
+        }
+    }
+    let Recognised::Blend(round, bulge) = OffsetFacesExecutive::recognised(k, b, f, &id, tol)?
+    else {
+        return Ok(false);
+    };
+    let Some(outer) = crate::topology::face::p2::outer_faceuse(b, f)? else {
+        return Ok(false);
+    };
+    let with_surface = b.faceuse(outer)?.orientation == OrientType::Same;
+    if !bulge.is_finite()
+        || bulge == 0.0
+        || (bulge > 0.0) != with_surface
+        || round.solver != FilletSolverType::ConstRadius
+    {
+        return Ok(false);
+    }
+    if !round.size.is_finite() || (round.size - radius).abs() > tol {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Bound the section's turn from its analytic chart. For a turn a the
+/// continuation on each inset wall is (r - wall) tan(a/2). Requiring
+/// 2r cos(a) >= -tol bounds that continuation by the residual radius plus
+/// tol: tan(a/2) <= sqrt((2r+tol)/(2r-tol)) <= 1 + tol/(2r-tol).
+fn inside_round_turn_fits(k: &Kernel, s: &Surface, radius: f64, tol: f64) -> Result<bool> {
+    use crate::blend::fillet_section::interval::{sin_cos_certified, Ivl};
+
+    let cosine = match s.kind() {
+        SurfaceKind::Cone(c) if c.is_cylinder() => {
+            let rev = c.rev();
+            let degrees = Ivl::from(rev.end_angle_deg()) - Ivl::from(rev.start_angle_deg());
+            if !(degrees.is_positive() && degrees.hi < 180.0) {
+                return Ok(false);
+            }
+            let radians =
+                degrees * Ivl::checked(crate::math::PI, crate::math::PI) / Ivl::from(180.0);
+            sin_cos_certified(radians).1
+        }
+        SurfaceKind::SurfOfRevolution(rev) => {
+            let Some(cosine) = round_generator_cosine(k, rev)? else {
+                return Ok(false);
+            };
+            cosine
+        }
+        SurfaceKind::Torus(torus) => {
+            let Some(cosine) = round_generator_cosine(k, torus.base())? else {
+                return Ok(false);
+            };
+            cosine
+        }
+        _ => return Ok(false),
+    };
+    let bound = cosine * Ivl::from(radius).mul_f64(2.0);
+    Ok(bound.is_finite() && bound.lo >= -tol)
+}
+
+/// The exact circle class uses a rational quadratic arc as its meridian.
+/// For each Bézier span, its middle weight divided by the geometric mean of
+/// its end weights is the cosine of half its turn. Compose these rotations
+/// to bound the complete arc using the weights alone.
+fn round_generator_cosine(
+    k: &Kernel,
+    rev: &crate::surface::surf_of_revolution::SurfOfRevolution,
+) -> Result<Option<crate::blend::fillet_section::interval::Ivl>> {
+    use crate::blend::fillet_section::interval::Ivl;
+    use crate::curve::curve::Curve;
+    use crate::nurbs::math::NOW;
+
+    let Some(CurveKind::BSpline(arc)) = rev.gen_curve().map(Curve::kind) else {
+        return Ok(None);
+    };
+    let (_, multiplicities) = arc.knots(None)?;
+    let [3, inner @ .., 3] = multiplicities.as_slice() else {
+        return Ok(None);
+    };
+    if arc.degree()? != 2 || !inner.iter().all(|&count| count == 2) {
+        return Ok(None);
+    }
+    let points = arc.control_points()?;
+    if points.len() != 2 * inner.len() + 3 {
+        return Ok(None);
+    }
+    let mut cosine = Ivl::from(1.0);
+    let mut sine = Ivl::from(0.0);
+    let weight = |w: f64| Ivl::from(if w == NOW { 1.0 } else { w });
+    for span in points.windows(3).step_by(2) {
+        k.check_cancelled(OP)?;
+        let [first, middle, last] = span else {
+            return Ok(None);
+        };
+        let [w0, w1, w2] = [first.w, middle.w, last.w].map(weight);
+        if ![w0, w1, w2]
+            .into_iter()
+            .all(|w| w.is_finite() && w.is_positive())
+        {
+            return Ok(None);
+        }
+        let c = w1 / (w0 * w2).sqrt();
+        if !(c.is_positive() && c.hi < 1.0) {
+            return Ok(None);
+        }
+        let s = (Ivl::from(1.0) - c.square()).sqrt();
+        (cosine, sine) = (cosine * c - sine * s, sine * c + cosine * s);
+        // The accumulated half-angle must stay below 90 degrees. Each new
+        // half-angle is below 90 degrees, so no sum can wrap around.
+        if !cosine.is_positive() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(cosine.square() - sine.square()))
+}
+
 /// The faces marked [`MARK_MOVED`].
 fn marked_moved(b: &Brep) -> Result<Vec<FaceId>> {
     Ok(crate::topology::brep::p1::faces(b, None)?

@@ -872,7 +872,7 @@ pub fn merged_topology(b: &Body) -> Result<TopoCounts> {
     })
 }
 
-pub use solidcraft_kernel_api::picks::CylinderFace;
+pub use solidcraft_kernel_api::picks::{CylinderFace, CylinderStart};
 
 /// A face's cylinder and whether its canonical axis reverses the surface frame's axis.
 fn cylinder_of(faces: &Faces, face: usize) -> Option<(UnitVec3, Vec3, f64, bool, bool)> {
@@ -960,6 +960,41 @@ pub fn cylinder_face(b: &Body, mesh: &Mesh, face: usize) -> Option<CylinderFace>
     let crate::FaceSurface::Cylinder { origin, axis, radius } = crate::face_surface(b, face)? else { return None };
     let c = cylinder_extent(mesh, u32::try_from(face).ok()?, axis, origin, radius);
     (c.start.is_finite() && c.end.is_finite()).then_some(c)
+}
+
+/// Where a thread on `cyl`, the cylinder `b` has at `p` ([`cylinder_face_at`]), starts: round the
+/// axis on the y axis of the frame the cylinder was built on, and along it from the end that
+/// frame's axis starts at. A cylinder's record frame has its x axis where the circle it was made
+/// from starts, and so its seam: that circle's plane turned by the angle `seam` gives for the face
+/// (by its index in `b`), [`crate::SEAM_ANGLE`] for a cylinder primitive, 0 for a circle starting on its
+/// plane's x axis. Turned back by it ([`cad_geom::cylinder::y_turned_back`]), it is the frame of
+/// that plane again, exactly across its y axis when it lies on the world axes. It moves and turns
+/// with the body: a thread started from it lands at the same place on the part however the part is
+/// placed (#16875). The face is the nearest face of `cyl`'s cylinder (its radius, on its axis) by
+/// exact distance, within the reach [`cylinder_face_at`] takes (5 % of the body's size), so
+/// another cylinder of the same radius that meets it at an edge is never taken. `None` for a mesh
+/// body, where no such cylinder of the record lies (one held as a spline, or by another kernel),
+/// or where `seam` does not know the face's.
+pub fn cylinder_start_at(b: &Body, p: Vec3, cyl: &CylinderFace, seam: impl Fn(usize) -> Option<f64>) -> Option<CylinderStart> {
+    if b.is_mesh() {
+        return None;
+    }
+    let (point, axis) = (<[f64; 3]>::from(cyl.axis_point), <[f64; 3]>::from(*cyl.axis));
+    // Off the axis by more than a rounding: another cylinder.
+    let off_axis = (b.size() * 1e-6).max(1e-9);
+    let near = b.faces_within(p, b.size() * 0.05).ok()?;
+    let (_, face, x, y, reversed) = near
+        .into_iter()
+        .filter_map(|(face, d)| match &b.record().faces.get(face)?.surface {
+            solidcore_record::brep::Surface::Cylinder { frame, radius } if (radius - cyl.radius).abs() <= 1e-9 * (1.0 + cyl.radius) => {
+                let reversed = cad_geom::cylinder::frame_on_axis(frame.origin, frame.x_axis, frame.y_axis, point, axis, off_axis)?;
+                Some((d, face, frame.x_axis, frame.y_axis, reversed))
+            }
+            _ => None,
+        })
+        .min_by(|a, c| a.0.total_cmp(&c.0))?;
+    let across = cad_geom::cylinder::y_turned_back(x, y, seam(face)?);
+    Some(CylinderStart { across: Vec3::from(across), reversed })
 }
 
 /// A cylindrical face's extent and side from its exact B-rep, without tessellation.
@@ -1060,7 +1095,34 @@ pub fn material_in_ring(b: &Body, c: &CylinderFace, r_in: f64, r_out: f64, along
     let seam = crate::build::SEAM_ANGLE;
     let holes = if r_in > 0.0 { vec![Loop2::circle_from(Vec2::ZERO, r_in, seam).reversed()] } else { Vec::new() };
     let region = Region2 { outer: Loop2::circle_from(Vec2::ZERO, r_out, seam), holes };
-    let ring = crate::extrude(&plane, &[region], 0.0, a1 - a0)?.pop().ok_or_else(|| crate::KernelError::Failed("ring".into()))?;
+    // Validate the extrusion as usual, but avoid building and importing a probe beyond a
+    // free end. Only a conservative solid box can rule out material, never a display mesh.
+    let mut plans = crate::build::extrusion_plans(&plane, std::slice::from_ref(&region), 0.0, a1 - a0, None, Ok)?;
+    let plan = plans.pop().ok_or_else(|| crate::KernelError::Failed("ring".into()))?;
+    // A probe the sweep would refuse (a radius past its largest coordinate) is built, for that
+    // refusal, wherever it lies; a stopped probe stops before the body's bounds are measured
+    // (a placed copy's first measure imports its source, which no stop interrupts).
+    let stopped = || crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|stop| stop.is_stopped());
+    if !b.is_mesh() && plan.within_sweep_limits(&plane) {
+        if stopped() {
+            return Err(crate::watch::cancelled_error("ring"));
+        }
+        if let Ok((bb, _)) = b.conservative_bounds() {
+            let [lo, hi] = cad_geom::vec_geom::span_along(bb.min, bb.max, plane.origin, plane.normal());
+            // Leave more than both tolerance zones (including the ring's 2e-5 mm) and
+            // projection roundoff. Close calls, including a touching cap, take the boolean.
+            let scale = bb.min.len() + bb.max.len() + plane.origin.len() + r_out + plan.distance;
+            let gap = 4.0 * (b.tolerance().abs() + 2e-5) + 128.0 * f64::EPSILON * scale;
+            if lo.is_finite() && hi.is_finite() && (hi < -gap || lo > plan.distance + gap) {
+                // (a stop while the bounds were measured)
+                if stopped() {
+                    return Err(crate::watch::cancelled_error("ring"));
+                }
+                return Ok(false);
+            }
+        }
+    }
+    let ring = plan.build(&plane)?;
     Ok(crate::boolean(b, &ring, crate::BoolOp::Intersect)?.is_some())
 }
 

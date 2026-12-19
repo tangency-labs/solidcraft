@@ -45,6 +45,7 @@ use solidcore::offset::wall_room::{
 use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
 use solidcore::topology::brep::p2::is_manifold_solid;
+use solidcore::topology::brep::sheet::turn_over_sheet;
 use solidcore::{Brep, EntityRef, FaceId, Kernel, SolidError, Vec3};
 
 use crate::body::{finish_closed, finish_proved, finish_under, Body, Contract, Expect, Proof};
@@ -650,6 +651,17 @@ pub fn shell_with(
             reason = "the asked thickness's size: a sign, not geometry"
         )]
         let inward = -thickness;
+        // A uniform prism opened at one end face: the body less the prism of its section moved
+        // in by the wall, in closed form, where the kernel proves the route covers it
+        // (`prism_shell`); every other shell as before.
+        if thickness < 0.0 && expect.solid() {
+            if let Some(made) = solidcore::prism::shell::prism_shell(k, b, &open, inward)? {
+                return match contract {
+                    Contract::Proved => replace_keeping(k, b, made, expect, kept),
+                    Contract::Closed => replace_closed(k, b, made, expect),
+                };
+            }
+        }
         if thickness < 0.0 && expect.solid() {
             // Proved: the expect proved the input a valid solid facing out just now. Closed: the
             // input counts as a solid by its topology (the contract), so its orientation is
@@ -751,6 +763,19 @@ pub fn offset_faces_with(
         // once built (`ring_failed`): its edit is rolled back with the body, so the general move
         // starts from the body as it was, and the ring never refuses a wall the general move
         // would move. A cancelled call, or one out of fuel, stops there.
+        // A whole torus (one face) moved past its hole: the solid's every face moved, so the
+        // move is the solid's offset, trimmed at the axis as [`offset_solid`] trims it (the
+        // general move keeps the tube crossing itself through the axis, and is refused). The
+        // face made keeps the moved face's attributes, as a face the general move moves does.
+        if let [f] = picked.as_slice() {
+            if let Some(mut made) = torus_grown_past_its_hole(k, b, distance)? {
+                carry_face_attributes(b, *f, &mut made)?;
+                return match contract {
+                    Contract::Proved => replace_keeping(k, b, made, expect, kept),
+                    Contract::Closed => replace_closed(k, b, made, expect),
+                };
+            }
+        }
         let ring = match picked.as_slice() {
             [f] => match solidcore::topology::brep::local_operation::offset_complete_cylinder(
                 k, b, *f, distance,
@@ -764,11 +789,36 @@ pub fn offset_faces_with(
             _ => false,
         };
         if !ring {
+            // (the general move leaves its B-rep unspecified where it fails: the rings' retry
+            // below starts from this copy of the body as it was)
+            let before = if picked.len() > 1 {
+                Some(b.clone_standing_for_self()?)
+            } else {
+                None
+            };
             let mut exec = OffsetFacesExecutive::new();
             if let Err(e) = exec.offset_faces(k, b, &picked, distance) {
-                return Ok(Err(
-                    faces_move_refused(&exec).unwrap_or_else(|| status(e, &in_order(order)))
-                ));
+                let refused =
+                    faces_move_refused(&exec).unwrap_or_else(|| status(e, &in_order(order)));
+                if let Some(before) = before {
+                    *b = before;
+                }
+                // (not upstream) several complete cylinder walls whose rings reach each other
+                // (two holes grown until they merge): the general move leaves the walls that
+                // cross uncut and is refused; they move by their rings together instead
+                let rings = picked.len() > 1
+                    && match solidcore::topology::brep::local_operation::offset_complete_cylinders(
+                        k, b, &picked, distance,
+                    ) {
+                        Ok(found) => found.is_some(),
+                        Err(e) => match ring_failed(status(e, &in_order(order))) {
+                            Some(stop) => return Ok(Err(stop)),
+                            None => false,
+                        },
+                    };
+                if !rings {
+                    return Ok(Err(refused));
+                }
             }
         }
         let moved = std::mem::take(b);
@@ -777,6 +827,29 @@ pub fn offset_faces_with(
             Contract::Closed => replace_closed(k, b, moved, expect),
         }
     })?
+}
+
+/// Gives every face of `made` the attributes face `f` of `b` carries: `made` is built in `f`'s
+/// place, so it carries what rides on `f` (its tags among them), as a face a local operation
+/// moves keeps them.
+///
+/// # Errors
+/// The kernel's, from the face walk and the attribute writes.
+fn carry_face_attributes(b: &Brep, f: FaceId, made: &mut Brep) -> solidcore::Result<()> {
+    // (a copy as the kernel's propagation places one: no users yet; a temporary one is not
+    // passed on)
+    let carried: Vec<Attribute> = b
+        .entity_attributes(EntityRef::Face(f))
+        .into_iter()
+        .filter(|(_, a)| a.behavior() != Behavior::Temp)
+        .map(|(_, a)| a.make_copy())
+        .collect();
+    for g in solidcore::topology::brep::p1::faces(made, None)? {
+        for a in &carried {
+            made.add_attribute(EntityRef::Face(g), a.make_copy())?;
+        }
+    }
+    Ok(())
 }
 
 /// Rotate one face's supporting surface about `axis` through `origin` by `angle` radians,
@@ -939,9 +1012,38 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
         }
         match shell_brep_full(k, b, thickness, &[]) {
             Ok(made) => replace_closed(k, b, made, expect),
+            Err(e) if !symmetric && thickness > 0.0 && extended_face_collapses(&e) => {
+                // (solidcraft#13704) a face whose offset collapses (a bend thickened to its axis
+                // or past it, a half sphere to its centre) is mated across only by an inward
+                // move: the same solid is the sheet turned over and thickened against its new
+                // normals, which is tried once; the sheet is turned back when that fails too
+                turn_over_sheet(k, b)?;
+                #[allow(
+                    clippy::float_arithmetic,
+                    reason = "the same thickness against the turned sheet's normals: a sign"
+                )]
+                let against = -thickness;
+                match shell_brep_full(k, b, against, &[]) {
+                    Ok(made) => replace_closed(k, b, made, expect),
+                    Err(again) if again.is_cancelled() => Err(again),
+                    Err(_) => {
+                        turn_over_sheet(k, b)?;
+                        Ok(Err(status(e, &in_list(b))))
+                    }
+                }
+            }
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
     })?
+}
+
+/// Whether `e` is the extended offset's refusal of a face whose offset collapses to no surface
+/// ([`OffsetFailure::ExtendedFaceCollapses`]): an outward move does not mate across such a face.
+fn extended_face_collapses(e: &SolidError) -> bool {
+    matches!(
+        e.failure().map(|f| &f.reason),
+        Some(Reason::Offset(OffsetFailure::ExtendedFaceCollapses { .. }))
+    )
 }
 
 /// The closed single-shell sheet `body` thickened into a hollow two-shell solid by `thickness`

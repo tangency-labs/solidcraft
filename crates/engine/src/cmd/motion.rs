@@ -120,7 +120,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&CONTACT_NONE_CONTRACT)
         .output(output_schema_for::<ContactCheck>)
-        .params("→ pairs in contact sets that pass through each other now"),
+        .params(
+            "→ collisions: [{a, b, depth_mm}], one for each pair of bodies that pass through each other now, more than touching, in two occurrences of one contact set that is not suppressed (under Enable All Contact, in any two occurrences); each such set lists its own pairs, so a pair in two such sets is listed once for each; a and b are those occurrences' names, depth_mm how deep; unchecked?: [{occurrence, body, code, reason}], bodies of those sets checked only partly or not at all, so a pair with one of them can be missing from collisions; code: mesh (a mesh body), placement (its placement could not be applied), tessellation (it could not be tessellated), partly (more than 200000 sample points or edges, and no collision among those tested) or not_in_component (under Enable All Contact, a body in no component; occurrence is empty); reason: why, in English. While contact is off, collisions is empty and unchecked is absent.",
+        ),
     CommandSpec::new("motion.study", "Motion Study", crate::checked!("motion.study", study))
         .at("SOLID", "ASSEMBLE")
         .icon("play")
@@ -549,7 +551,7 @@ fn collide_set(tagged: &[(u64, &Body)]) -> (Vec<(u64, u64, f64)>, Vec<(usize, No
     (out, unchecked)
 }
 
-/// Whether two bodies' exact boxes keep them apart for [`mesh_overlap`]'s box test. A mesh's
+/// Whether two bodies' exact boxes keep them apart for [`mesh_overlap_sampled`]'s box test. A mesh's
 /// vertices lie on its body's faces, so inside its exact box up to rounding: each box is grown by
 /// a quarter of `tol` (far above rounding, and both together still under `tol`, so faces resting
 /// on each other stay apart), and boxes apart here leave the meshes' boxes apart there. A box the
@@ -562,7 +564,7 @@ fn apart_by_exact_boxes(ea: Option<Aabb3>, eb: Option<Aabb3>, tol: f64) -> bool 
     }
 }
 
-/// [`mesh_overlap`]'s box test: apart or touching, `tol` counting as touching.
+/// [`mesh_overlap_sampled`]'s box test: apart or touching, `tol` counting as touching.
 fn boxes_apart(ba: &Aabb3, bb: &Aabb3, tol: f64) -> bool {
     ba.max.x < bb.min.x + tol
         || bb.max.x < ba.min.x + tol
@@ -577,11 +579,12 @@ fn boxes_apart(ba: &Aabb3, bb: &Aabb3, tol: f64) -> bool {
 /// tested against the other closed mesh: inside by ray parity, and deeper than the tolerance.
 /// Edges are tested for crossing the other's surface too: plates crossing face to face have
 /// no sample point inside (#3323).
+#[cfg(test)]
 fn mesh_overlap(ma: &solidcraft_geom::Mesh, mb: &solidcraft_geom::Mesh, tol: f64) -> Option<f64> {
     mesh_overlap_sampled(ma, mb, tol).0
 }
 
-/// [`mesh_overlap`], and for each mesh whether its sample points or edges ran past
+/// Penetration depth, and for each mesh whether its sample points or edges ran past
 /// [`SAMPLE_CAP`], so that only the first of them were tested against the other.
 fn mesh_overlap_sampled(ma: &solidcraft_geom::Mesh, mb: &solidcraft_geom::Mesh, tol: f64) -> (Option<f64>, [bool; 2]) {
     if boxes_apart(&ma.bounds(), &mb.bounds(), tol) {

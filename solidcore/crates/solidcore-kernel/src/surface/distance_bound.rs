@@ -32,8 +32,9 @@ use crate::geom::certified::above;
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
 use crate::math::Point3;
+use crate::nurbs::knots::BEZIER_POLL_MASK;
 use crate::nurbs::math::{gamma, NOW, NOZ};
-use crate::nurbs::srf_tool::p1::decompose_to_bez;
+use crate::nurbs::srf_tool::p1::decompose_to_bez_with_poll;
 use crate::offset::construction::bernstein::Bernstein2;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::surface_cache::p3::definition_bound;
@@ -304,6 +305,10 @@ fn analytic_origin(k: &Kernel, surf: &Surface) -> Result<Option<Point3>> {
 ///
 /// Those of making the NURB.
 pub fn measurable(k: &Kernel, surf: &Surface) -> Result<bool> {
+    measurable_with_poll(k, surf, || Ok(()))
+}
+
+fn measurable_with_poll(k: &Kernel, surf: &Surface, poll: impl Fn() -> Result<()>) -> Result<bool> {
     let Some(form) = as_b_spline(k, surf)? else {
         return Ok(false);
     };
@@ -311,7 +316,10 @@ pub fn measurable(k: &Kernel, surf: &Surface) -> Result<bool> {
         return Ok(false);
     };
     for row in nurb.rows() {
-        for q in row {
+        for (i, q) in row.iter().enumerate() {
+            if i & BEZIER_POLL_MASK == 0 {
+                poll()?;
+            }
             let w = if q.w == NOW { 1.0 } else { q.w };
             let finite = q.x.is_finite() && q.y.is_finite() && q.z.is_finite() && w.is_finite();
             if q.z == NOZ || !finite || !above(w, 0.0) {
@@ -632,7 +640,15 @@ impl BezierPatches {
     /// of positive weights, or an analytic surface without its analytic data; those of making
     /// the form and of its Bézier decomposition.
     pub fn of(k: &Kernel, surf: &Surface) -> Result<Self> {
-        if !measurable(k, surf)? {
+        Self::of_with_poll(k, surf, || Ok(()))
+    }
+
+    pub(crate) fn of_with_poll(
+        k: &Kernel,
+        surf: &Surface,
+        poll: impl Fn() -> Result<()>,
+    ) -> Result<Self> {
+        if !measurable_with_poll(k, surf, &poll)? {
             return Err(SolidError::Unsupported {
                 operation: OP,
                 reason: "a surface without a finite 3D NURBS form of positive weights",
@@ -648,7 +664,10 @@ impl BezierPatches {
         // the net's largest homogeneous coefficient, for the extraction's and the form's rounding
         let mut net_size = 0.0_f64;
         for row in nurb.rows() {
-            for q in row {
+            for (i, q) in row.iter().enumerate() {
+                if i & BEZIER_POLL_MASK == 0 {
+                    poll()?;
+                }
                 let w = if q.w == NOW { 1.0 } else { q.w };
                 net_size = net_size
                     .max(q.x.abs())
@@ -659,25 +678,29 @@ impl BezierPatches {
         }
         let (np, nq) = (nurb.p(), nurb.q());
         // an interior knot below full multiplicity is where the extraction inserts
-        let inserts = |knots: &[f64], degree: usize| {
+        let inserts = |knots: &[f64], degree: usize| -> Result<bool> {
             let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else {
-                return false;
+                return Ok(false);
             };
             let mut i = 0;
             while let Some(&u) = knots.get(i) {
+                poll()?;
                 let mut m = 1;
                 while knots.get(i + m) == Some(&u) {
                     m += 1;
+                    if m & BEZIER_POLL_MASK == 0 {
+                        poll()?;
+                    }
                 }
                 if u > first && u < last && m < degree {
-                    return true;
+                    return Ok(true);
                 }
                 i += m;
             }
-            false
+            Ok(false)
         };
         let mut form_err = 0.0;
-        if inserts(nurb.u_knots(), np) || inserts(nurb.v_knots(), nq) {
+        if inserts(nurb.u_knots(), np)? || inserts(nurb.v_knots(), nq)? {
             form_err += gamma(16 * (np + nq)) * net_size;
         }
         let kind = surf.kind_with_nurb(k)?;
@@ -701,7 +724,7 @@ impl BezierPatches {
             let far = o.x.abs().max(o.y.abs()).max(o.z.abs());
             form_err += gamma(32) * (2.0 * net_size + far);
         }
-        let patches = decompose_to_bez(nurb)?;
+        let patches = decompose_to_bez_with_poll(nurb, &poll)?;
         // the patches' knot range
         let (mut ulo, mut uhi, mut vlo, mut vhi) = (
             f64::INFINITY,
@@ -710,6 +733,7 @@ impl BezierPatches {
             f64::NEG_INFINITY,
         );
         for patch in patches.iter().flatten() {
+            poll()?;
             let (uk, vk) = (patch.u_knots(), patch.v_knots());
             for &u in uk {
                 ulo = ulo.min(u);
@@ -778,6 +802,16 @@ impl BezierPatches {
     ///
     /// As [`pieces_about`]'s for the box and the point.
     pub fn pieces_about(&self, uv_box: Option<&Extent2d>, p: Point3) -> Result<(Vec<Piece>, f64)> {
+        self.pieces_about_with_poll(uv_box, p, || Ok(()))
+    }
+
+    /// Also poll the caller's work limit before reading each patch.
+    pub(crate) fn pieces_about_with_poll(
+        &self,
+        uv_box: Option<&Extent2d>,
+        p: Point3,
+        mut poll: impl FnMut() -> Result<()>,
+    ) -> Result<(Vec<Piece>, f64)> {
         if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
             return Err(SolidError::invalid_input(OP, "point not finite"));
         }
@@ -808,6 +842,7 @@ impl BezierPatches {
         let mut pieces = Vec::new();
         let _ = pieces.try_reserve_exact(patches.iter().map(Vec::len).sum());
         for patch in patches.iter().flatten() {
+            poll()?;
             let [u0, u1, v0, v1] = knots_of(patch)?;
             // the part of the patch inside the UV box, in the patch's [0, 1]^2
             let mut part = WHOLE;

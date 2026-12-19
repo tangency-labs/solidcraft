@@ -6104,6 +6104,51 @@ fn capture_position_joint_baseline_multi_capture_reopen_and_uncaptured_drive() {
 }
 
 #[test]
+fn editing_a_captured_distance_or_angle_keeps_the_joint_drivable() {
+    use solidcraft_doc::joints::{Analysis, Held, solve_holding_with_analysis};
+
+    // Drive Joints checks relative motion, even when the component can move in the world (#32849).
+    let assert_free = |s: &Session| {
+        let pair = (occ(s, "A"), occ(s, "B"));
+        let solved = solve_holding_with_analysis(&s.doc, &s.model.state(), &Held::new(), Analysis::PairFreedom);
+        assert_eq!(solved.pair_dof.get(&pair), Some(&1), "{:?}", solved.errors);
+    };
+    for (kind, literal, expected) in [("slider", "1 mm", 1.0), ("revolute", "60 deg", 60_f64.to_radians())] {
+        let mut s = two_cubes();
+        let id = run(&mut s, "joint.create", json!({"type": kind, "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}}))["joint"].as_u64().unwrap();
+        run(&mut s, "joint.drive", json!({"joint": id, "value": 3}));
+        let capture = run(&mut s, "component.capture_position", json!({}))["feature"].as_u64().unwrap();
+        assert_free(&s);
+        // The Capture Position editor sends the typed text alongside the value.
+        run(
+            &mut s,
+            "timeline.redefine",
+            json!({
+                "feature": capture, "command": "component.capture_position",
+                "params": {"joints": [{"joint": id, "values": [3.0], "exprs": [literal]}]}
+            }),
+        );
+        assert_free(&s);
+        assert!((s.doc.assembly.joints[0].values[0] - expected).abs() < 1e-9);
+        assert!(matches!(
+            &s.doc.feature(capture).unwrap().kind,
+            solidcraft_doc::FeatureKind::CapturePosition { joints, .. } if joints[0].exprs[0].as_deref() == Some(literal)
+        ));
+
+        // Older files also stored the literal on the live joint.
+        let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        doc.assembly.joints[0].exprs.set_value(0, Some(literal.into()));
+        let mut reopened = Session::new(doc);
+        assert_free(&reopened);
+        run(&mut reopened, "joint.drive", json!({"joint": id, "value": 10}));
+        assert!((reopened.doc.assembly.joints[0].values[0] - expected).abs() > 0.01);
+        run(&mut reopened, "component.revert_position", json!({}));
+        assert!((reopened.doc.assembly.joints[0].values[0] - expected).abs() < 1e-9);
+        assert_free(&reopened);
+    }
+}
+
+#[test]
 fn capture_position_joint_exprs_sync_redefine_revert_and_legacy_captured() {
     let mut s = two_cubes();
     run(&mut s, "parameters.add", json!({"name": "gap", "expression": "5 mm"}));
@@ -7615,6 +7660,33 @@ fn joint_edit_keep_in_place_tolerates_solver_noise_on_constraints_and_reports_re
             .to_string();
         assert!(err.contains("lateral offsets require a plain joint") && err.contains("0.5000 mm"), "{err}");
     }
+}
+
+#[test]
+fn joint_edit_keep_in_place_refusal_shows_a_microradian_tilt_and_its_limit() {
+    // A new origin on B tilted by 5e-6 rad, about B's own origin: parallel enough for a rigid
+    // joint (1e-5 rad), but the parts would turn by more than the 1e-6 rad keep_in_place holds
+    // them to. The refusal gave "off by 0.0000 mm and 0.000°".
+    let mut s = two_cubes();
+    run(&mut s, "joint.create", json!({"type": "rigid", "name": "Stack", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}}));
+    let before_doc = s.doc.clone();
+    let b_origin = place(&s, "B", Vec3::new(0.0, 0.0, 0.0));
+    let err = s
+        .execute(
+            "joint.edit",
+            &json!({
+                "joint": "Stack",
+                "b": {"occurrence": "B", "point": [b_origin.x, b_origin.y, b_origin.z], "z": [0, 5e-6, 1], "x": [1, 0, 0]},
+                "keep_in_place": true
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains("0.000°") && !err.contains("0.0000 mm"), "{err}");
+    assert!(err.contains("cannot hold the parts in place"), "{err}");
+    assert!(err.contains("by 5.00e-6 rad") && err.contains("over the 1e-6 rad limit"), "{err}");
+    assert!(err.contains("within the 1e-4 mm limit"), "{err}");
+    assert_eq!(s.doc, before_doc);
 }
 
 #[test]

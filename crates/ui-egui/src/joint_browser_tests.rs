@@ -450,6 +450,40 @@ fn the_menu_and_the_v_key_hide_and_show_picked_joints() {
     assert!(h.app.session.joint_visible(hinge) && h.app.session.joint_visible(glue));
 }
 
+/// The badges after each placement's name, by its label ("A:1" → ["pin"]), as drawn this frame.
+fn row_badges() -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut out: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for (name, _) in solidcraft_ui_registry::rects("row_badge:") {
+        if let Some((badge, row)) = name.trim_start_matches("row_badge:").split_once(':') {
+            out.entry(row.to_string()).or_default().push(badge.to_string());
+        }
+    }
+    out
+}
+
+/// A placement that can still move shows the free badge where a grounded one shows its pin
+/// (#33827): the hinged part can turn, the glued one and the grounded one can't, and a part
+/// with no joint at all is free. Grounding the hinged part swaps its badge for the pin.
+#[test]
+fn a_placement_that_can_still_move_shows_the_free_badge() {
+    let mut h = harness();
+    let badges = |h: &mut Harness| {
+        h.frames(2);
+        let all = row_badges();
+        ["A:1", "B:1", "C:1", "D:1"].map(|row| all.get(row).cloned().unwrap_or_default())
+    };
+    let none: Vec<String> = Vec::new();
+    assert_eq!(badges(&mut h), [vec!["pin".to_string()], vec!["free".to_string()], none.clone(), none]);
+    assert_eq!(crate::joint_symbols::free_placements(&h.app.session).get(&occurrence(&h, "B:1")), Some(&1), "a hinge leaves one turn");
+
+    crate::test_support::grounded_boxes(&[("D", 90)], |id, p| h.app.run(id, p).unwrap());
+    assert_eq!(badges(&mut h)[3], ["free"], "a placement with no joint is free");
+    assert_eq!(crate::joint_symbols::free_placements(&h.app.session).get(&occurrence(&h, "D:1")), Some(&6));
+
+    h.app.run("occurrence.ground", json!({"occurrence": "B:1", "grounded": true})).unwrap();
+    assert_eq!(badges(&mut h)[1], ["pin"], "grounding the hinged part swaps its badge for the pin");
+}
+
 /// Each placement has a Joints folder listing the joints that attach it, beside the placement
 /// each joins it to (#9130). Its rows are the root folder's joints: a click picks, the eye
 /// hides, a double-click edits and the menu acts on the same joint.

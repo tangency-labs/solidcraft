@@ -290,6 +290,35 @@ fn a_drawing_from_a_template_has_ids_of_its_own() {
     assert!(refusal.starts_with("a template draws no design"), "{refusal}");
 }
 
+#[test]
+fn a_drawing_from_a_template_with_an_unread_profile_saves_and_reopens() {
+    let mut profile = serde_json::to_value(crate::drafting_profile::DraftingProfile::default()).unwrap();
+    profile["future_count_position"] = serde_json::json!("after");
+    let mut more_pending = DRAWING.pending_names();
+    more_pending.push("future-profile-position".into());
+
+    for (version, pending) in [(DRAWING.current() + 1, DRAWING.pending_names()), (DRAWING.current(), more_pending)] {
+        let mut record: serde_json::Value = serde_json::from_str(&made("iso-a1-part").to_json().unwrap()).unwrap();
+        record["format"] = serde_json::json!(DRAWING.format_string(version));
+        record["format_pending"] = serde_json::json!(pending);
+        record["drafting_profile"] = profile.clone();
+        let template = read(&record.to_string()).unwrap();
+        assert!(template.readable_drafting_profile().is_err());
+
+        let drawing = instantiate(&template, "Bracket drawing", &BTreeSet::new(), &mut IdSource::seeded(9)).unwrap();
+        let saved = drawing.to_json().unwrap();
+        let reopened = Drawing::from_json(&saved).unwrap();
+        assert!(reopened.readable_drafting_profile().is_err());
+        assert_eq!(reopened.format, template.format);
+        assert_eq!(reopened.format_pending, template.format_pending);
+        assert_eq!(reopened.name, "Bracket drawing");
+        assert_ne!(reopened.id, template.id);
+        assert_ne!(reopened.sheets[0].id, template.sheets[0].id);
+        let saved_record: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(saved_record["drafting_profile"], profile);
+    }
+}
+
 /// Saving a reusable sheet format must not leave annotations referring to the views it removes.
 #[test]
 fn a_template_drops_centre_annotations_with_their_views() {

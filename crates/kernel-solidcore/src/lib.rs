@@ -60,7 +60,7 @@ pub use offset_backend::transform_face;
 /// first.
 pub use ops::boolean;
 pub use point_path::sweep_point_path_with;
-pub use polyhedron::{draft, offset_faces, shell};
+pub use polyhedron::{draft, draft_faces, offset_faces, shell};
 pub use prism::extrude_planar_regions;
 /// solidcore's splits and trims, made by solidcore: the router's (`crates/kernel`) ask a
 /// registered kernel first.
@@ -312,7 +312,7 @@ pub use blend::tangent_chain_closes;
 pub use blend::tangent_chain_edges;
 pub use blend::with_fit_note;
 pub use blend::without_fit_note;
-pub use blend::{FilletOverflow, fillet_overflow_scope};
+pub use blend::{FilletOverflow, chamfers_as_before_scope, fillet_overflow_scope};
 pub use blend_corner::fillet_radii;
 pub use blend_variable::RadiusSpline;
 pub use blend_variable::Taper;
@@ -380,6 +380,7 @@ pub use bridge::sample_grid;
 pub use bridge::tangent_face_chain_of_faces;
 pub use build::BUILD_PARAMETER_LIMIT;
 pub use build::PathSeg;
+pub use build::SEAM_ANGLE;
 pub use build::canonical_revolve_axis;
 pub use build::half_planes_about;
 pub use build::level_on_plane;
@@ -434,6 +435,7 @@ pub use distance::edges_closest;
 pub use distance::faces_closest;
 pub use distance::interiors_disjoint;
 pub use distance::overlap_witness;
+pub use distance::penetration_at;
 pub use distance::point_closest;
 pub use distance::segment_closest;
 pub use dome::dome;
@@ -612,6 +614,8 @@ pub use sew::SurfSpec;
 pub use sew::sew;
 pub use sew::sew_touching;
 pub use sew::sew_touching_traced;
+/// What [`chamfers_as_before_scope`] holds.
+pub use solidcore_ops::ChamfersAsBeforeScope;
 pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, SideEdges, flush_edges};
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};
 pub use solidcore_ops::measure::angle_between_deg;
@@ -757,6 +761,7 @@ pub use surface_extend::ExtendOptions;
 pub use surface_extend::LAW_ANGLE_LIMIT;
 pub use surface_extend::extend_surface;
 pub use surface_extend::extend_surface_growing_target;
+pub use surface_extend::extend_surface_noted;
 pub use surface_kind::AxialPiece;
 pub use surface_kind::AxisSpread;
 pub use surface_kind::CommonAxis;
@@ -788,6 +793,7 @@ pub use surface_kind::same_exact_surface;
 pub use surface_kind::same_face_record_surface;
 pub use surface_kind::same_record_surface;
 pub use surface_kind::same_surface;
+pub use surface_kind::sweep_face_count;
 pub use surface_kind::turns_about;
 pub use surface_kind::walls_draft_to;
 pub use surface_kind::weld_section_ends;
@@ -837,6 +843,7 @@ pub use surfaces::reverse_faces;
 pub use surfaces::revolve_sheet;
 pub use surfaces::revolve_sheet_legacy_sides;
 pub use surfaces::revolve_sheet_whole_curves;
+pub use surfaces::space_loft_section_closed;
 pub use surfaces::stitch;
 pub use surfaces::sweep_sheet;
 pub use surfaces::sweep_sheet_point_path_whole_curves;
@@ -865,6 +872,7 @@ pub use tolerance_heal::heal_tolerance_defects;
 pub use tolerance_heal::heals_tolerance_defects;
 pub use tolerance_heal::set_heals_tolerance_defects;
 pub use topo::CylinderFace;
+pub use topo::CylinderStart;
 pub use topo::RunningOn;
 pub use topo::TopoCounts;
 pub use topo::cone_face;
@@ -872,6 +880,7 @@ pub use topo::cylinder_between_rims;
 pub use topo::cylinder_end_at;
 pub use topo::cylinder_face;
 pub use topo::cylinder_face_at;
+pub use topo::cylinder_start_at;
 pub use topo::material_in_ring;
 pub use topo::merged_topology;
 pub use topo::running_on_vertices;
@@ -925,7 +934,27 @@ pub(crate) fn call_error(error: &solidcraft_smlib::Error) -> solidcraft_kernel_a
         | SmError::RefusedWithDiagnostic { refusal: Ops::Status(s) | Ops::BlendFailed { status: s, .. }, .. } => Some(*s),
         _ => None,
     };
-    solidcraft_kernel_api::CallError { words: error.to_string(), status }
+    let offset = match error {
+        SmError::Refused(refusal) | SmError::RefusedWithDiagnostic { refusal, .. } => offset_cause(refusal),
+        _ => None,
+    };
+    solidcraft_kernel_api::CallError { words: error.to_string(), status, offset }
+}
+
+/// The interface's cause of solidcore's refusal to move faces, for those it names.
+fn offset_cause(refusal: &solidcore_ops::Error) -> Option<solidcraft_kernel_api::OffsetCause> {
+    use solidcore_ops::error::{OffsetRefusal as Why, Unsoundness};
+    use solidcraft_kernel_api::OffsetCause as Cause;
+    let solidcore_ops::Error::OffsetRefused { why, .. } = refusal else { return None };
+    Some(match why {
+        Why::FaceCloses { .. } => Cause::FaceCloses,
+        Why::EdgeVanishes => Cause::EdgeVanishes,
+        Why::LoopsCross { .. } => Cause::LoopsCross,
+        Why::LoopGapUncertified => Cause::LoopGap,
+        Why::Unsound { what: Unsoundness::Check { .. } } => Cause::FailsCheck,
+        Why::Unsound { what: Unsoundness::NotManifoldSolid } => Cause::NotManifold,
+        _ => return None,
+    })
 }
 
 /// Most guide rails a loft takes: kernel-api's, so every build names it.

@@ -1,5 +1,5 @@
 //! The Forms maths `solidcraft-feature-forms` computes with, as `solidcraft_kernel::form_services`:
-//! control cages ([`form_cage`]: primitives, extrusion, projection, offsets, cubic tensor fits),
+//! control cages ([`form_cage`]: primitives, extrusion, projection, smoothing, offsets, cubic tensor fits),
 //! Catmull-Clark subdivision ([`form_subdivision`]: stencils, limits, display normals, trim walls),
 //! Match ([`form_match`]) and the Form curve checks ([`form_curves`]). A cage's symmetry is open
 //! maths the feature names directly (`cad_geom::cage_symmetry`).

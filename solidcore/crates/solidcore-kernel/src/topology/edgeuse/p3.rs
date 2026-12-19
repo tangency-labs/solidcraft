@@ -2720,9 +2720,18 @@ fn sampled_trim_raise_distance(
     trim: &Curve,
     upstream: f64,
 ) -> Result<Option<f64>> {
-    let Some(seen) = sampled_trim_gap(k, b, eu, trim)? else {
+    let Some((along, ends)) = sampled_trim_gap_parts(k, b, eu, trim)? else {
         return Ok(None);
     };
+    // (an image seen on the curve all along, within upstream's distance, but off it at an end
+    // by more: the trim and the curve run over the edge's interval at different speeds, or one
+    // stops short of the other's end. Twice that end gap would raise the edge by the slip, where
+    // the proof, which compares the two through a reparametrisation, may not enclose it and then
+    // keeps upstream's raise: the proof decides, as for a trim not sampled)
+    if ends > upstream && along <= upstream {
+        return Ok(None);
+    }
+    let seen = along.max(ends);
     let tol = b.edge(e)?.tolerance;
     let need = 2.0 * seen;
     let covers = |zone: f64| -> Result<bool> {
@@ -2846,6 +2855,22 @@ pub(crate) fn sampled_trim_gap(
     eu: EdgeuseId,
     trim: &Curve,
 ) -> Result<Option<f64>> {
+    Ok(sampled_trim_gap_parts(k, b, eu, trim)?.map(|(along, ends)| along.max(ends)))
+}
+
+/// Not upstream: [`sampled_trim_gap`] in its two parts: the largest distance seen along the
+/// edge's interval (from the trim's image to the curve's nearest points), and the largest at the
+/// interval's two ends (at equal parameters). `None` where [`sampled_trim_gap`] is.
+///
+/// # Errors
+///
+/// Those of [`sampled_trim_gap`].
+fn sampled_trim_gap_parts(
+    k: &Kernel,
+    b: &Brep,
+    eu: EdgeuseId,
+    trim: &Curve,
+) -> Result<Option<(f64, f64)>> {
     let (Some(e), Some(fu)) = (edge(b, eu)?, faceuse(b, eu)?) else {
         return Ok(None);
     };
@@ -2866,11 +2891,11 @@ pub(crate) fn sampled_trim_gap(
     if !(trim_ivl.min() <= ivl.min() && ivl.max() <= trim_ivl.max()) {
         return Ok(None);
     }
-    let mut most = 0.0_f64;
+    let mut along = 0.0_f64;
     for t in trim_gap_parameters(k, curve, trim, &ivl)? {
         k.check_cancelled(OP)?;
         match sampled_gap_at(k, &surface, curve, trim, &ivl, t) {
-            Ok(d) if d.is_finite() => most = most.max(d),
+            Ok(d) if d.is_finite() => along = along.max(d),
             Err(err) if err.is_unported_or_cancelled() => return Err(err),
             // (a distance not finite, or an evaluation that failed: not sampled)
             Ok(_) | Err(_) => return Ok(None),
@@ -2881,14 +2906,15 @@ pub(crate) fn sampled_trim_gap(
     // that starts and ends at the curve's ends and stays near it all along passes near every
     // point of it. An image that stops short of an end, as one whose surface does not reach
     // it, is seen there)
+    let mut ends = 0.0_f64;
     for t in [ivl.min(), ivl.max()] {
         match same_parameter_gap_at(k, &surface, curve, trim, t) {
-            Ok(d) if d.is_finite() => most = most.max(d),
+            Ok(d) if d.is_finite() => ends = ends.max(d),
             Err(err) if err.is_unported_or_cancelled() => return Err(err),
             Ok(_) | Err(_) => return Ok(None),
         }
     }
-    Ok(Some(most))
+    Ok(Some((along, ends)))
 }
 
 /// Not upstream: the distance [`sampled_trim_gap`] sees at the parameter `t` of `ivl`: from the
@@ -2927,6 +2953,39 @@ fn sampled_gap_at(
         s = next;
     }
     Ok(least)
+}
+
+/// Not upstream: the largest distance seen between the image of `trim` on `surface` and `curve`
+/// at equal parameters ([`same_parameter_gap_at`]), at the parameters [`sampled_trim_gap`]
+/// samples (the ends of equal pieces of `ivl` and of each knot span of the trim and of a
+/// B-spline curve within it). MEASURED, not a bound. For "Certify geometry" off:
+/// [`trim_same_parameter_deviation_bound`]. `None` where the trim's interval does not hold
+/// `ivl`, or where an evaluation fails or a distance is not finite.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+fn sampled_same_parameter_gap(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    trim: &Curve,
+    ivl: &Extent1d,
+) -> Result<Option<f64>> {
+    let trim_ivl = trim.natural_interval();
+    if !(trim_ivl.min() <= ivl.min() && ivl.max() <= trim_ivl.max()) {
+        return Ok(None);
+    }
+    let mut most = 0.0_f64;
+    for t in trim_gap_parameters(k, curve, trim, ivl)? {
+        k.check_cancelled(OP)?;
+        match same_parameter_gap_at(k, surface, curve, trim, t) {
+            Ok(d) if d.is_finite() => most = most.max(d),
+            Err(err) if err.is_unported_or_cancelled() => return Err(err),
+            Ok(_) | Err(_) => return Ok(None),
+        }
+    }
+    Ok(Some(most))
 }
 
 /// Not upstream: the distance between the trim's point on `surface` and the curve's point at the
@@ -4305,6 +4364,17 @@ pub fn raised_trim_bound(
                 }
             }
         }
+        // "Certify geometry" off (`Kernel::uncertified`): a trim whose sampled distance from
+        // the edge is within half of `tol` is covered by it, not proved (twice what is seen is
+        // the distance taken, as `keep_trim_covered` takes it, #25181). One seen past that, or
+        // not sampled, is proved as with the setting on, so every raise is the proved one.
+        if k.uncertified() {
+            if let Some(seen) = sampled_trim_gap(k, b, eu, trim)? {
+                if 2.0 * seen <= tol {
+                    return Ok(Some(2.0 * seen));
+                }
+            }
+        }
         // (its only caller, `cover_raised_trims`, raises past `tol` alone: any bound at most
         // `tol` is alike to it, so the bisection may leap, [`trim_deviation_bound_with`])
         return trim_deviation_bound_with(k, b, eu, trim, tol, over, None, true, true);
@@ -4912,6 +4982,17 @@ pub(crate) fn trim_same_parameter_deviation_bound(
         return Ok(None);
     };
     let ivl = edge_rec.interval;
+    // "Certify geometry" off (`Kernel::uncertified`): twice the largest gap sampled at equal
+    // parameters is the bound taken, where it is within `enough`, as the setting takes a trim's
+    // sampled distance (`keep_trim_covered`, #25181). A trim seen past half of `enough`, or not
+    // sampled, is proved as with the setting on, so every bound past it is the proved one.
+    if k.uncertified() {
+        if let Some(seen) = sampled_same_parameter_gap(k, &surface, curve, trim, &ivl)? {
+            if 2.0 * seen <= enough {
+                return Ok(Some(2.0 * seen));
+            }
+        }
+    }
     let floor = TRIM_BOUND_FLOOR * fit;
     k.work_counters.add_trim_deviation_bound();
     crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within(
@@ -6172,6 +6253,56 @@ mod tests {
         );
     }
 
+    /// "Certify geometry" off: a trim whose image runs along its edge's curve but stops short of
+    /// the curve's end (its parameters stretched over the edge's interval) is seen on the curve
+    /// all along and off it only at that end. It raises the edge as the proof does, not by twice
+    /// the end gap: the sampled raise is left to the proof there. (NIST `ctc_01`'s face 0 offset by
+    /// 2 mm raised sixteen edges to 4 mm this way, mid-offset, where the proof keeps upstream's
+    /// raise, and the body came back with an edge past the record's 1 mm.)
+    #[test]
+    fn with_certify_off_a_trim_short_of_its_edge_s_end_is_raised_as_the_proof_raises_it() {
+        let (mut k, mut b, edges) = sphere_edges(Point3::new(0.0, 0.0, 0.0));
+        let (e, eu, trim) = edges.first().cloned().expect("a sphere edge");
+        let tol = b.edge(e).unwrap().tolerance;
+        let ivl = b.edge(e).unwrap().interval;
+        let CurveKind::BSpline(spline) = trim.kind() else {
+            panic!("a B-spline trim");
+        };
+        // the trim's parameters stretched by 1 / (1 - f) from the interval's start: over the
+        // edge's interval its image is its own first 1 - f, so it stops short of the end; the
+        // largest `f = 2^-i` that leaves the end more than `3 T` short and the raise to twice
+        // that within the B-rep check's limit (past it the proof decides anyway)
+        let stretched = |f: f64| {
+            let mut nurb = spline.nurb_ref().unwrap().clone();
+            let natural = trim.natural_interval();
+            let hi = natural.min() + (natural.max() - natural.min()) / (1.0 - f);
+            nurb.reparam(natural.min(), hi).unwrap();
+            Curve::from(BSplineCurve::from_nurb(nurb, 2, false))
+        };
+        let short = std::iter::successors(Some(0.25_f64), |f| Some(0.5 * f))
+            .take(58)
+            .map(stretched)
+            .filter(|c| c.natural_interval().min() <= ivl.min())
+            .find(|c| {
+                sampled_trim_gap_parts(&k, &b, eu, c)
+                    .unwrap()
+                    .is_some_and(|(along, ends)| {
+                        along <= 0.6 * tol
+                            && ends > 3.0 * tol
+                            && within_edge_tolerance_limit(&b, 2.0 * ends)
+                    })
+            })
+            .expect("a trim 3 T short of its edge's end, on the curve all along");
+        let proved = trim_raise_distance(&k, &mut b, eu, &short, 0.6 * tol).unwrap();
+        k.certify_geometry = false;
+        let (_, ends) = sampled_trim_gap_parts(&k, &b, eu, &short).unwrap().unwrap();
+        let raise = trim_raise_distance(&k, &mut b, eu, &short, 0.6 * tol).unwrap();
+        assert_eq!(
+            raise, proved,
+            "raised by {raise:e} where the proof raises by {proved:e} (end gap {ends:e})"
+        );
+    }
+
     /// A file import's sampled trim raise makes the same edges keep upstream's distance, not be
     /// lowered to a proved bound: no trim is proved, and the proved raise is back afterwards.
     #[test]
@@ -7336,6 +7467,54 @@ mod tests {
         b.edgeuse_mut(x).unwrap().uv_trim_curve =
             Some(Curve::from(BSplineCurve::from_nurb(nl, 2, false)));
         Some((k, b, e, x))
+    }
+
+    /// WR-450 (#18923) with "Certify geometry" off: the carried-trim gate samples the gap at
+    /// equal parameters instead of proving it, and still refuses a trim that slips. On a box
+    /// edge a held trim is replaced by a quadratic B-spline on the same UV segment whose middle
+    /// control point is moved `s` of the way along it: the same image (its distance from the edge
+    /// as curves is 0), but at the middle of the edge's interval its point is `s / 2` of the
+    /// edge's length from the edge's point. Both settings give a bound past the tolerance for it
+    /// (the sample sees the slip, so Fast proves it as Certify does), and both pass the trim the
+    /// box came with (Fast from its samples, at twice the gap seen).
+    #[test]
+    fn a_slipped_trim_is_refused_at_equal_parameters_with_certify_off() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::{CPoint, NOW, NOZ};
+        for certify in [true, false] {
+            let (mut k, b, e, x) = box_with_moved_trim(0.0);
+            k.certify_geometry = certify;
+            let tol = b.edge(e).unwrap().tolerance;
+            let iv = b.edge(e).unwrap().interval;
+            let kept = b.edgeuse(x).unwrap().uv_trim_curve.clone().unwrap();
+            let bound = |trim: &Curve| {
+                trim_same_parameter_deviation_bound(&k, &b, x, trim, tol, [tol, tol], Some(64))
+                    .unwrap()
+                    .unwrap()
+            };
+            let held = bound(&kept);
+            assert!(
+                held <= tol,
+                "certify {certify}: the box's own trim {held:e} within {tol:e}"
+            );
+            let [a, z] = [iv.min(), iv.max()].map(|t| kept.evaluate_point(&k, t).unwrap());
+            let s = 0.2;
+            let m = |c: f64, d: f64| 0.5 * (c + d) + s * (d - c);
+            let pw = vec![
+                CPoint::new(a.x, a.y, NOZ, NOW),
+                CPoint::new(m(a.x, z.x), m(a.y, z.y), NOZ, NOW),
+                CPoint::new(z.x, z.y, NOZ, NOW),
+            ];
+            let knots = vec![iv.min(), iv.min(), iv.min(), iv.max(), iv.max(), iv.max()];
+            let nl = NlCurve::new(pw, 2, knots).unwrap();
+            let slipped = Curve::from(BSplineCurve::from_nurb(nl, 2, false));
+            let gap = bound(&slipped);
+            assert!(
+                gap > tol,
+                "certify {certify}: a slipped trim {gap:e} past {tol:e}"
+            );
+        }
     }
 
     /// #20373 review: a joined edge's trim cover ([`cover_joined_edge_trims`]) keeps a raise

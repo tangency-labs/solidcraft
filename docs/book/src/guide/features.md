@@ -58,7 +58,7 @@ does the same.
 | Panel | Features |
 |---|---|
 | Create | extrude (one side, two sides, symmetric, taper, start offset, to a distance or through all; new body, join, cut, intersect; thin walls along curves), revolve, sweep, loft, box, cylinder, sphere, torus, coil, pipe, rib, web, emboss, hole (simple, counterbore, countersink, tapped; on faces, at distances from edges, or at sketch points), thread, shaft spline, rectangular/circular/path patterns, mirror |
-| Modify | press pull, fillet, chamfer, shell, draft, scale, combine, split body, offset face, replace face, move/copy, align, remove |
+| Modify | press pull, fillet, chamfer, shell, draft, parting draft, scale, combine, split body, offset face, replace face, move/copy, align, remove |
 | Construct | offset plane (at a distance or through a point), plane at angle, plane along path |
 | Inspect | measure, section analysis, interference, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass, surface types |
 
@@ -485,6 +485,34 @@ takes **Constant radius** and **Exact** fit. Its **Setback** is how far along ea
 corner the patch starts, one distance for every corner (`setbacks`); left empty, it is 1.5 × the
 radius.
 
+Parting Draft drafts every wall of a body away from a parting plane, on both sides, without the
+need to pick faces. It is meant for a pattern or a casting that splits at a parting line. Walls
+are the faces that run along the direction of pull, which is square to the parting plane: flat
+sides, and the round sides of bosses and holes whose axis runs along the pull. Tops and bottoms,
+which face along the pull, are left alone, and so are rounds the parting plane cuts through their
+axis, which have natural draft. Certain shapes are refused, including a face that leans back
+toward the parting plane (an undercut), a hole or inside round not square to the parting plane,
+and a round that can't follow the drafted walls. The refusal, shown in the dialog, names the faces
+and says how to deal with them. **Keep undrafted** leaves a face exactly
+as drawn, which suits a cored bore or a machined face.
+
+**Method** sets where the walls keep the size you designed. **Enlarge at parting line** (the
+default) adds material: both sides grow to one outline at the parting line, H × tan(angle)
+larger, where H is the height of the taller side. The far end of the taller side keeps its size,
+and the far end of a shorter side comes out larger by (H − its height) × tan(angle). **Shrink at
+far ends** removes material: the walls keep their size at the parting line and get smaller
+toward the far ends. **Split body** splits the part into two bodies at the parting plane, one for
+each side, named ‹body› (pos) and ‹body› (neg) unless you name them. It is not available when the
+parting plane lies on a face of the part (a flat-back pattern), since there is only one side to
+draft.
+
+Scripts and MCP use `solid.parting_draft`, for example a block parted on XY at 1°:
+```json
+{"command": "solid.parting_draft", "params": {"plane": "XY", "angle": 1}}
+```
+The reply lists the body's faces by what was done with each: `kept`, `drafted`, `kept_taper`,
+`natural_draft` and `left_alone`.
+
 Feature references to faces and edges are stored by name, so an upstream edit that moves geometry
 keeps them on the right face (see [Persistent naming](../dev/naming.md)). When a reference can't
 be found, the feature warns instead of silently picking another face.
@@ -560,6 +588,25 @@ From a script, the command is `construct.plane.at_angle`:
 ```
 
 Omit `base` to use the axis alone, including an explicit `{"origin": [0, 0, 10], "dir": [1, 0, 0]}`.
+
+## Turning a construction plane or axis around
+
+A construction plane faces one way, and a construction axis points one way. Sketches and features
+built on them follow that way. If a plane faces the wrong way, a sketch on it faces the wrong way
+too, and an offset plane from it goes to the wrong side.
+
+To turn one around, edit it (double-click it, or **Edit Feature**) and tick **Reverse normal** for a
+plane, or **Reverse direction** for an axis, under **Options**. The same option is in the window
+when you make one. An arrow in the view shows which way the plane faces or the axis points.
+
+- A plane stays where it is, and its normal points the other way. Sketches on it turn over, and
+  offset planes from it go to the other side.
+- An axis stays where it is, and points the other way. A plane at an angle about it, and a
+  circular pattern of less than a full turn about it, turn the other way. A revolve about it
+  stays as it is: it turns the way its own direction option says.
+
+The plane or axis stays the same feature, so you don't need to fix what is built on it one by
+one. From a script, give `reverse: true` to any `construct.plane.*` or `construct.axis.*` command.
 
 ## Cell Grid
 
@@ -756,12 +803,18 @@ still be added through `set`. The fields of the common features:
 | Hole | `diameter`, `depth`, `position`, `direction`, `hole` (simple, drilled, counterbore, countersink), `thread`, `to`, `references` (an `edge` point and a `distance` each), `far` (a counterbore or countersink on the far side) |
 | Shell | `thickness`, `faces`, `direction`, `body`, `tangent_chain` |
 | Draft | `angle`, `faces`, `neutral`, `pull`, `body` |
+| Parting Draft | `plane`, `angle`, `method`: enlarge\|shrink, `split`, `body`, `exclude` (a point on each face to keep undrafted) |
 | Offset face | `distance`, `faces`, `body` |
 | Transform Face | `face`, `body`, `translate`, `rotate_axis`, `origin`, `angle` |
 | Pattern | `pattern` (its kind and counts/spacing), `features`, `bodies` |
 | Mirror | `plane`, `features`, `bodies`, `combine` |
 
 For any other feature, `timeline.inspect` shows the fields.
+
+A hole placed by length expressions keeps them in `at`, and one placed at a single sketch point
+follows that point; its `position` stays the point it was given when it was made. For such a hole
+`timeline.inspect` also returns `position_now`: where the expressions or the point place it now,
+after a parameter or the sketch changed.
 
 Where a command takes a face as a point (`face.delete`, `solid.shell`, `solid.draft`,
 `solid.offset_face`, `solid.transform_face`, `solid.split_face`, the `faces` of `solid.replace_face`, and the `face` of

@@ -833,7 +833,9 @@ mod tests {
             .to_string();
         let hole = run(&mut s, "sketch.circle.center", json!({"center": [30, 15], "radius": 2}))["curves"][0].as_str().unwrap().to_string();
         run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "solid.extrude", json!({"distance": 5, "name": "Plate"}));
+        // The plate is picked: left to the default, it would take the hole's circle alone once the
+        // outline is gone, as an extrude made then does (#33362).
+        run(&mut s, "solid.extrude", json!({"distance": 5, "name": "Plate", "profiles": [{"point": [5, 2]}]}));
         for i in 0..6 {
             run(&mut s, "solid.cylinder", json!({"base": [12 + 3 * i, 8, -1], "radius": 1, "height": 10, "operation": "cut"}));
         }

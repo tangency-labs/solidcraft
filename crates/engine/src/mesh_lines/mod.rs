@@ -22,6 +22,7 @@ pub(crate) use meshes::Placed;
 pub(crate) use meshes::Scene;
 pub(crate) use meshes::WORKERS;
 pub(crate) use meshes::drawn_edges;
+pub(crate) use meshes::every_core;
 pub(crate) use meshes::placed;
 pub(crate) use meshes::prepare;
 pub(crate) use meshes::prepare_placed;

@@ -308,6 +308,10 @@ pub struct OffsetExecutive {
     /// surface was offset by along its own NURB normal (the offset distance, negated where
     /// the offset face use is opposite its face), for [`OffsetFailure::Collapses`]'s radius.
     pub(super) collapsed_displacements: Vec<(FaceId, f64)>,
+    /// Not upstream (solidcraft#13704): those of [`Self::collapsed_faces`] that have an open
+    /// edge (a sheet's bend thickened to its axis or past it, a half sphere to its centre),
+    /// whose side walls close on a single point ([`Self::build_side_wall_to_apex`]).
+    pub(super) open_collapsed_faces: Vec<FaceId>,
     /// Not upstream (solidcraft#17130): those of [`Self::collapsed_faces`] that are plane
     /// strips whose inset is empty between their two rails (`eliminated_strip`), with the
     /// rails: the edges their neighbours' offsets are mated across.
@@ -446,6 +450,7 @@ impl OffsetExecutive {
             crossing_edgeuses: BTreeSet::new(),
             collapsed_faces: Vec::new(),
             collapsed_displacements: Vec::new(),
+            open_collapsed_faces: Vec::new(),
             eliminated_strips: BTreeMap::new(),
             eliminated_bands: Vec::new(),
             band_opposites: BTreeMap::new(),
@@ -542,6 +547,15 @@ impl OffsetExecutive {
     /// leave as it is.
     pub(super) fn push_closing_face(&mut self, face: FaceId) {
         self.closing_faces.push(face);
+    }
+
+    /// Not upstream (#33621): puts `new` in `old`'s place among the closing faces.
+    pub(super) fn replace_closing_face(&mut self, old: FaceId, new: FaceId) {
+        for f in &mut self.closing_faces {
+            if *f == old {
+                *f = new;
+            }
+        }
     }
 
     /// Sets `m_bInset`.
@@ -1892,6 +1906,62 @@ impl OffsetExecutive {
             )?,
         };
         self.closing_faces.push(new_face); // [B549]
+        Ok(())
+    }
+
+    /// Not upstream (solidcraft#13704): the side wall of the open edge `edge` of a collapsed
+    /// face (a sheet's bend thickened to its axis or past it, a half sphere to its centre),
+    /// which has no offset edge to rule a wall to: the cone over the edge's curve to `apex`,
+    /// the one point its offset closes on (where the faces beside it are mated, or the
+    /// centre a sphere shrinks to). The rail collapsed onto the apex keeps the edge's
+    /// degree, knots and weights, so the wall is the exact ruled surface between them; it is
+    /// a closing face, trimmed by the merge as the other side walls are.
+    pub(super) fn build_side_wall_to_apex(
+        &mut self,
+        kernel: &mut Kernel,
+        original_brep: &Brep,
+        edge: EdgeId,
+        apex: crate::math::Point3,
+        notifications: Option<&mut NotifyState<'_>>,
+    ) -> Result<()> {
+        use crate::nurbs::b_spline_surface::p1::BSplineSurface;
+        use crate::offset::construction::mitres::edges::{collapsed_rail, curve_to_bspline_rail};
+        let curve = present(edge::curve(original_brep, edge)?, NO_OFFSET)?.clone();
+        let interval = edge::interval(original_brep, edge)?;
+        let rail = curve_to_bspline_rail(kernel, &curve, interval)?;
+        let to_apex = collapsed_rail(&rail, apex)?;
+        let ruled = BSplineSurface::create_ruled_surface(&rail, &to_apex, SurfParamType::U)?;
+        let new_surface = Surface::from(ruled);
+        let domain = new_surface.natural_uv_domain_with_nurb(kernel)?;
+        let offset_brep = present(self.offset_brep.as_mut(), NO_OFFSET)?;
+        let new_face = match notifications {
+            Some(notifications) => {
+                let key_of = notifications.key_of;
+                let this_face = |face: FaceId| key_of(EntityRef::Face(face));
+                notifications.with_kernel_env(kernel, |kernel, env| {
+                    let mut marks = crate::topology::topology_traverser::Marks::default();
+                    let mut fenv = crate::topology::brep::p8::FaceBuildEnv {
+                        env,
+                        marks: &mut marks,
+                        this_face: &this_face,
+                    };
+                    crate::topology::brep::p8::create_face_from_surface(
+                        kernel,
+                        offset_brep,
+                        Some(new_surface),
+                        &domain,
+                        &mut fenv,
+                    )
+                })?
+            }
+            None => crate::topology::brep::sheet::face_on(
+                kernel,
+                offset_brep,
+                new_surface.clone(),
+                &domain,
+            )?,
+        };
+        self.closing_faces.push(new_face);
         Ok(())
     }
 

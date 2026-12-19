@@ -533,6 +533,153 @@ fn a_ball_cut_flat_imports_as_the_sphere_less_the_cap_its_one_loop_bounds() {
     }
 }
 
+/// The ball of radius 5 about the origin cut flat by the plane x = 3, its sphere face bounded by
+/// the cut's circle and by a slit: an edge for each step of `angles` along the circle of radius 5
+/// in the plane y = 0 (the angle runs from +x towards -z), out and back. From π/2 to 3π/2 that is
+/// the sphere's seam, from pole to pole through -x. `bounds` names the sphere face's bounds in
+/// order: the slit (`S`) and the circle (`C`), in capitals where it is marked the outer one. The
+/// circle runs as the rim of a hole, or with `cap` as the edge of the cap past the cut.
+fn cut_ball_with_slit(angles: &[f64], bounds: &str, cap: bool) -> String {
+    let (rim, flat, side) = if cap { (".T.", ".F.", ".F.") } else { (".F.", ".T.", ".T.") };
+    let mut t = format!(
+        "{HEAD}#1=CARTESIAN_POINT('',(0.,0.,0.));
+#2=DIRECTION('',(0.,0.,1.));
+#3=DIRECTION('',(1.,0.,0.));
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);
+#5=SPHERICAL_SURFACE('',#4,5.);
+#6=DIRECTION('',(0.,1.,0.));
+#7=AXIS2_PLACEMENT_3D('',#1,#6,#3);
+#8=CIRCLE('',#7,5.);
+#9=CARTESIAN_POINT('',(3.,0.,0.));
+#10=AXIS2_PLACEMENT_3D('',#9,#3,#6);
+#11=CIRCLE('',#10,4.);
+#12=CARTESIAN_POINT('',(3.,4.,0.));
+#13=VERTEX_POINT('',#12);
+#14=EDGE_CURVE('',#13,#13,#11,.T.);
+#15=ORIENTED_EDGE('',*,*,#14,{rim});
+#16=EDGE_LOOP('',(#15));
+#17=ORIENTED_EDGE('',*,*,#14,{flat});
+#18=EDGE_LOOP('',(#17));
+#19=FACE_OUTER_BOUND('',#18,.T.);
+#20=PLANE('',#10);
+#21=ADVANCED_FACE('',(#19),#20,{side});
+"
+    );
+    for (k, a) in angles.iter().enumerate() {
+        let v = 100 + 10 * k;
+        t += &format!("#{v}=CARTESIAN_POINT('',({:.15},0.,{:.15}));\n#{}=VERTEX_POINT('',#{v});\n", 5.0 * a.det_cos(), -5.0 * a.det_sin(), v + 1);
+        if k > 0 {
+            t += &format!("#{}=EDGE_CURVE('',#{},#{},#8,.T.);\n", v + 2, v - 9, v + 1);
+            t += &format!("#{}=ORIENTED_EDGE('',*,*,#{},.T.);\n#{}=ORIENTED_EDGE('',*,*,#{},.F.);\n", v + 3, v + 2, v + 4, v + 2);
+        }
+    }
+    let steps = 1..angles.len();
+    let uses: Vec<String> = steps.clone().map(|k| format!("#{}", 103 + 10 * k)).chain(steps.rev().map(|k| format!("#{}", 104 + 10 * k))).collect();
+    t += &format!("#30=EDGE_LOOP('',({}));\n", uses.join(","));
+    for (k, b) in bounds.chars().enumerate() {
+        let (name, on) = (if b.is_uppercase() { "FACE_OUTER_BOUND" } else { "FACE_BOUND" }, if b.eq_ignore_ascii_case(&'s') { 30 } else { 16 });
+        t += &format!("#{}={name}('',#{on},.T.);\n", 31 + k);
+    }
+    t += "#33=ADVANCED_FACE('',(#31,#32),#5,.T.);\n#34=CLOSED_SHELL('',(#33,#21));\n#35=MANIFOLD_SOLID_BREP('Ball',#34);\n#36=SHAPE_REPRESENTATION('',(#35),$);\n";
+    t + TAIL
+}
+
+/// A sphere face that has a slit beside the rim of a cut (#34295): a ball of radius 5 cut flat by
+/// the plane x = 3, with the sphere's seam written as a bound of its own, came in as the cap past
+/// the cut, 52π/3, the seam taken for a slit of no area and left out. The seam is the face's outer
+/// bound whichever bound comes first or is marked outer, and whether it is one edge or two. A slit
+/// that is only a part of the seam is left out, but it lies on the face, so the face is still the
+/// ball's side of the rim. Volume 4/3·π·5³ less the cap's π·2²·(3·5 − 2)/3, so 448π/3; area
+/// 2π·5·8 plus the disc's 16π, so 96π. With the seam the body has its edge and the rim, the two
+/// poles and the rim's vertex; without it, the rim, a seam from it to the pole the face covers,
+/// the rim's vertex and that pole. A slit in the cap itself leaves the cap: 52π/3, area
+/// 2π·5·2 + 16π = 36π, the rim alone its edge.
+#[test]
+fn a_cut_ball_whose_sphere_face_has_a_slit_imports_on_the_slits_side() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let seam = [FRAC_PI_2, 3.0 * FRAC_PI_2];
+    let (ball, cap) = ((448.0 * PI / 3.0, 96.0 * PI), (52.0 * PI / 3.0, 36.0 * PI));
+    for (what, angles, bounds, is_cap, (volume, area), counts) in [
+        ("the seam, as the issue writes it", &seam[..], "sc", false, ball, (2, 2, 3, 1)),
+        ("the rim first", &seam, "cs", false, ball, (2, 2, 3, 1)),
+        ("the rim marked outer", &seam, "sC", false, ball, (2, 2, 3, 1)),
+        ("the seam marked outer", &seam, "Sc", false, ball, (2, 2, 3, 1)),
+        ("the seam in two edges", &[FRAC_PI_2, 3.0, 3.0 * FRAC_PI_2], "sc", false, ball, (2, 3, 4, 1)),
+        ("a part of the seam", &[2.5, 4.0], "sc", false, ball, (2, 2, 2, 1)),
+        ("a part of the seam, marked outer", &[2.5, 4.0], "Sc", false, ball, (2, 2, 2, 1)),
+        ("a part of the seam from a pole", &[FRAC_PI_2, 4.0], "cs", false, ball, (2, 2, 2, 1)),
+        ("a slit in the cap", &[-0.3, 0.4], "sc", true, cap, (2, 1, 1, 1)),
+    ] {
+        let imp = step_import(&cut_ball_with_slit(angles, bounds, is_cap)).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(imp.bodies.len(), 1, "{what}: {:?}", imp.warnings);
+        assert!(!imp.warnings.iter().any(|w| w.contains("turned over") || w.contains("needs repair")), "{what}: {:?}", imp.warnings);
+        assert!(imp.bodies[0].closed, "{what}: {:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(rel(m.volume, volume) < 1e-6, "{what}: volume {} vs {volume}", m.volume);
+        assert!(rel(m.area, area) < 1e-5, "{what}: area {} vs {area}", m.area);
+        assert_eq!((m.faces, m.edges, m.vertices, m.shells), counts, "{what}");
+    }
+}
+
+/// The same ball with a blind hole of radius 3 bored along x from x = 4 down to x = 0 (#34295):
+/// no flat face lies beside the sphere's, so only the slit says which side of the rim the face is.
+/// With the seam or a part of it the ball is left: 4/3·π·5³ less the cap past x = 4,
+/// π·1²·(3·5 − 1)/3, and less the bore, 36π, so 126π; area 2π·5·9 + 2π·3·4 + 9π = 123π.
+/// And an ellipsoid, the ball of the issue squashed to 3/5 along z, a revolved ellipse with its
+/// seam as a bound of its own: 3/5 of 448π/3.
+#[test]
+fn a_bored_ball_and_a_cut_ellipsoid_with_their_seam_as_a_bound_import_whole() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let whole = [FRAC_PI_2, 3.0 * FRAC_PI_2];
+    let bore = "#40=CARTESIAN_POINT('',(0.,3.,0.));
+#41=VERTEX_POINT('',#40);
+#42=AXIS2_PLACEMENT_3D('',#1,#3,#6);
+#43=CIRCLE('',#42,3.);
+#44=EDGE_CURVE('',#41,#41,#43,.T.);
+#45=VECTOR('',#3,1.);
+#46=LINE('',#40,#45);
+#47=EDGE_CURVE('',#41,#13,#46,.T.);
+#48=ORIENTED_EDGE('',*,*,#44,.F.);
+#49=ORIENTED_EDGE('',*,*,#47,.T.);
+#50=ORIENTED_EDGE('',*,*,#47,.F.);
+#51=EDGE_LOOP('',(#48,#49,#17,#50));
+#52=FACE_OUTER_BOUND('',#51,.T.);
+#53=CYLINDRICAL_SURFACE('',#42,3.);
+#54=ADVANCED_FACE('',(#52),#53,.F.);
+#55=ORIENTED_EDGE('',*,*,#44,.T.);
+#56=EDGE_LOOP('',(#55));
+#57=FACE_OUTER_BOUND('',#56,.T.);
+#58=PLANE('',#42);
+#59=ADVANCED_FACE('',(#57),#58,.T.);
+#34=CLOSED_SHELL('',(#33,#54,#59));
+";
+    let bored = |angles: &[f64]| {
+        let t = cut_ball_with_slit(angles, "sc", false);
+        t.replace("(3.,0.,0.)", "(4.,0.,0.)")
+            .replace("#11=CIRCLE('',#10,4.)", "#11=CIRCLE('',#10,3.)")
+            .replace("(3.,4.,0.)", "(4.,3.,0.)")
+            .replace("#34=CLOSED_SHELL('',(#33,#21));\n", bore)
+    };
+    let ellipsoid = cut_ball_with_slit(&whole, "sc", false)
+        .replace("#5=SPHERICAL_SURFACE('',#4,5.)", "#60=AXIS1_PLACEMENT('',#1,#2);\n#5=SURFACE_OF_REVOLUTION('',#8,#60)")
+        .replace("#8=CIRCLE('',#7,5.)", "#8=ELLIPSE('',#7,5.,3.)")
+        .replace("#11=CIRCLE('',#10,4.)", "#11=ELLIPSE('',#10,4.,2.4)")
+        .replace("5.000000000000000));", "3.));");
+    for (what, text, volume, area) in [
+        ("bored, its seam a bound", bored(&whole), 126.0 * PI, Some(123.0 * PI)),
+        ("bored, a part of the seam", bored(&[2.5, 4.0]), 126.0 * PI, Some(123.0 * PI)),
+        ("an ellipsoid, its seam a bound", ellipsoid, 0.6 * 448.0 * PI / 3.0, None),
+    ] {
+        let imp = step_import(&text).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(imp.bodies.len(), 1, "{what}: {:?}", imp.warnings);
+        assert!(!imp.warnings.iter().any(|w| w.contains("turned over") || w.contains("needs repair")), "{what}: {:?}", imp.warnings);
+        assert!(imp.bodies[0].closed, "{what}: {:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(rel(m.volume, volume) < 1e-6, "{what}: volume {} vs {volume}", m.volume);
+        assert!(area.is_none_or(|a| rel(m.area, a) < 1e-5), "{what}: area {} vs {area:?}", m.area);
+    }
+}
+
 /// A tube of radii 10 and 8, 10 high about z, with two windows through its wall (#25089): one from
 /// −100° to 100° at z 2 to 4, one from 80° to 280° at z 6 to 8, their sides in planes through the
 /// axis. Each wall is one cylinder face bounded by its two rims and the two windows, with no seam.

@@ -710,7 +710,7 @@ fn certify_general_offset(
             }));
         }
         Regularity::NotCertified => {
-            if let Some(largest) = least_wall(gw_nurb, total_d, None)? {
+            if let Some(largest) = least_wall(k, gw_nurb, total_d, None)? {
                 if largest <= total_d.abs() + tol {
                     return Err(failed(OffsetFailure::Folds {
                         face,

@@ -1317,6 +1317,34 @@ impl FilletSolver {
                                 && !came.is_empty()
                                 && [0, 1].iter().all(|i| left.contains(i) || came.contains(i));
                             let run = [Extent1d::from_min_max(d_leave, d_back)];
+                            // Not upstream (T-7073): a chamfer held at every station whose rail
+                            // leaves and comes back across one side edge at an end (a sloped
+                            // boss's top cut by a slot: its rail on the plane, run on past the
+                            // ends at the setback held, reaches that edge between the ends'
+                            // planes, where a rail of one offset, whose setback falls towards
+                            // the ends, leaves past them) lies off the face only beyond that
+                            // edge: the end's corner trims it there.
+                            let left_edge = match (leave.point_class(), leave.object()) {
+                                (PointClassType::Edge, Some(o)) => match o.target_entity()? {
+                                    EntityRef::Edge(e) => Some(e),
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            let came_edge = match (last.end.point_class(), last.end.object()) {
+                                (PointClassType::Edge, Some(o)) => match o.target_entity()? {
+                                    EntityRef::Edge(e) => Some(e),
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            let one_side_edge = solver.solver().station_setbacks().is_some()
+                                && !left.is_empty()
+                                && left_edge.is_some()
+                                && left_edge == came_edge;
+                            if one_side_edge {
+                                continue;
+                            }
                             if across_the_gap
                                 && in_span_stretches(solver.solver(), k, target, &curve, &run)?
                                     .is_empty()

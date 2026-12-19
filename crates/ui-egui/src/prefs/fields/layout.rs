@@ -100,6 +100,10 @@ macro_rules! layout_preferences {
             /// A Play History button in the History controls, between Previous and Next (#3688). Off
             /// gives the four controls History had before; right-clicking the controls toggles it too.
             history_play_button: bool = true, PAGE_LAYOUT;
+            /// The History panel on the left or right lists a sketch's projections under it, with a fold
+            /// arrow, as the Browser does: its ⋯ menu's "Show sketch contents" (T-7454). Off by default:
+            /// a sketch is one row there.
+            history_sketch_contents: bool = false, PAGE_LAYOUT;
             /// Whether vertical History lists a sketch under the feature built from it.
             history_sketches: HistorySketches = HistorySketches::default(), PAGE_LAYOUT;
             /// The History controls (First, Back, Forward, Last) step through the features the bottom bar

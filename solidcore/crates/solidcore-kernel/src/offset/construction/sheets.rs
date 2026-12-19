@@ -284,10 +284,12 @@ type Patches = (Vec<f64>, Vec<f64>, Vec<Vec<Patch>>);
 /// The index of the span of `breaks` holding `x` (the last span at its end).
 fn span_of(breaks: &[f64], x: f64) -> usize {
     let last = breaks.len().saturating_sub(2);
+    // the first span whose end is past `x`, by bisection over the rising breakpoints (a big
+    // net's offset looks one up for each of its million points): the breakpoints after the
+    // first at or before `x` (all of them for a NaN), each of which starts a span before it
     breaks
-        .windows(2)
-        .position(|w| matches!(*w, [_, b] if x < b))
-        .unwrap_or(last)
+        .get(1..)
+        .map_or(0, |ends| ends.partition_point(|&b| b <= x || x.is_nan()))
         .min(last)
 }
 
@@ -942,6 +944,32 @@ fn point_and_normal_in(
         .and_then(|r| r.get(span_of(vb, v)))
         .ok_or_else(|| invalid("no patch at the parameter"))?
         .point_and_normal(u, v)
+}
+
+/// `work(k, i)` for every `i` in `0..n`, in item order, or the first item's error: on threads
+/// beside each other where the kernel shares items out ([`crate::beside::work_beside`]), each
+/// item's counted work then added to `k`, else one after another on `k`, stopping at the first
+/// error. The items are independent (a row of a net's points, a row of its patches'
+/// certificates), so the answers are the same either way.
+fn each_beside<T: Send>(
+    k: &Kernel,
+    n: usize,
+    work: impl Fn(&Kernel, usize) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    if n > 1 && !crate::beside::declines(k) {
+        if let Some(made) = crate::beside::work_beside(k, n, &work) {
+            return made
+                .into_iter()
+                .map(|(answer, counted)| {
+                    k.work_counters.add_counted(&counted);
+                    answer
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .collect();
+        }
+    }
+    (0..n).map(|i| work(k, i)).collect()
 }
 
 /// A rational patch's weight and its two first derivatives.
@@ -2558,17 +2586,21 @@ fn prove_offset_net_bound(
     let gp = offset_patches(g)?;
     let (gub, _) = breakpoints(g.u_knots(), DEGREE)?;
     let (gvb, _) = breakpoints(g.v_knots(), DEGREE)?;
-    let mut worst: f64 = 0.0;
-    for (iu, row) in gp.iter().enumerate() {
-        let (Some(&a), Some(&bb)) = (gub.get(iu), gub.get(iu + 1)) else {
+    // each row of the net's patches folded on its own, a row per item (on threads beside each
+    // other: a big net has hundreds of thousands of patches), then the rows' folds: every
+    // patch's bound is `min(whole, quarters)` wherever it can raise the fold, so the largest
+    // is the same in any order of the patches
+    let rows = each_beside(k, gp.len(), |wk, iu| -> Result<f64> {
+        let (Some(row), Some(&a), Some(&bb)) = (gp.get(iu), gub.get(iu), gub.get(iu + 1)) else {
             return Err(invalid("net u breakpoint"));
         };
         let (a, bb) = (
             breakpoint_on_base(map[0], a, &ub),
             breakpoint_on_base(map[0], bb, &ub),
         );
+        let mut worst: f64 = 0.0;
         for (iv, gpatch) in row.iter().enumerate() {
-            k.check_cancelled(OP)?;
+            wk.check_cancelled(OP)?;
             let (Some(&c), Some(&e)) = (gvb.get(iv), gvb.get(iv + 1)) else {
                 return Err(invalid("net v breakpoint"));
             };
@@ -2597,8 +2629,9 @@ fn prove_offset_net_bound(
             let forms = error_forms_for_patch(spatch, [a, bb, c, e], gpatch, d, &b)?;
             worst = include_patch_bound(worst, forms.bound(d), || forms.quarter_bound(d).0);
         }
-    }
-    Ok(worst)
+        Ok(worst)
+    })?;
+    Ok(rows.into_iter().fold(0.0, f64::max))
 }
 
 /// A net breakpoint `x` at the base's parameter `a + scale x`, as [`offset_net_bound`] reads it:
@@ -2608,10 +2641,12 @@ fn prove_offset_net_bound(
 /// is the enclosure's middle.
 fn breakpoint_on_base((a, scale): AxisMap, x: f64, breaks: &[f64]) -> f64 {
     let at = Ivl::from(a) + Ivl::from(scale) * Ivl::from(x);
+    // the first breakpoint in the enclosure, by bisection over the rising breakpoints: the
+    // first at or past its low end, if that is within its high end
     breaks
-        .iter()
+        .get(breaks.partition_point(|&t| t < at.lo))
         .copied()
-        .find(|&t| at.lo <= t && t <= at.hi)
+        .filter(|&t| at.lo <= t && t <= at.hi)
         .unwrap_or(0.5 * (at.lo + at.hi))
 }
 
@@ -2752,6 +2787,10 @@ fn sampled_patch_bound(
     Ok((bound, splits))
 }
 
+/// One patch of a candidate net as [`offset_net`] judges it: its bound, the splits it asks
+/// for, and (proved) its certificates.
+type Judged = (f64, [Option<f64>; 2], Option<PatchProof>);
+
 /// [`certified_offset`] and [`sampled_offset`]: the net refined until every patch is within
 /// `tol`, judged as `judge` says.
 fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<CertifiedOffset> {
@@ -2800,8 +2839,11 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
         let gu = greville(&ku);
         let gv = greville(&kv);
         let (nu_g, nv_g) = (gu.len(), gv.len());
-        let mut grid: Vec<Vec<Vec3>> = Vec::new();
-        for (i, &u) in gu.iter().enumerate() {
+        // the exact offset at the net's Greville points, a row of them per item
+        let grid: Vec<Vec<Vec3>> = each_beside(k, nu_g, |_, i| -> Result<Vec<Vec3>> {
+            let &u = gu
+                .get(i)
+                .ok_or_else(|| invalid("offset u Greville point"))?;
             let mut row = Vec::new();
             for (j, &v) in gv.iter().enumerate() {
                 let clamped = pole_clamps.iter().find_map(|&(side, q)| {
@@ -2821,21 +2863,21 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
                 };
                 row.push(pt);
             }
-            grid.push(row);
-        }
+            Ok(row)
+        })?;
         let g = interpolate(&grid, &gu, &gv, &ku, &kv, &pole_clamps, seams)?;
         let (gub, _) = breakpoints(&ku, DEGREE)?;
         let (gvb, _) = breakpoints(&kv, DEGREE)?;
         let gp = offset_patches(&g)?;
-        let mut worst: f64 = 0.0;
-        let mut split_u: Vec<f64> = Vec::new();
-        let mut split_v: Vec<f64> = Vec::new();
-        let mut proofs: Vec<PatchProof> = Vec::new();
-        for (iu, row) in gp.iter().enumerate() {
-            let (Some(&a), Some(&bb)) = (gub.get(iu), gub.get(iu + 1)) else {
+        // each patch judged, a row of them per item: its bound, the splits it asks for and
+        // (proved) its certificates
+        let judged = each_beside(k, gp.len(), |wk, iu| -> Result<Vec<Judged>> {
+            let (Some(row), Some(&a), Some(&bb)) = (gp.get(iu), gub.get(iu), gub.get(iu + 1))
+            else {
                 return Err(invalid("offset u breakpoint"));
             };
-            k.check_cancelled(OP)?;
+            wk.check_cancelled(OP)?;
+            let mut out = Vec::new();
             for (iv, gpatch) in row.iter().enumerate() {
                 let (Some(&c), Some(&e)) = (gvb.get(iv), gvb.get(iv + 1)) else {
                     return Err(invalid("offset v breakpoint"));
@@ -2846,24 +2888,36 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
                     .get(span_of(&ub, um))
                     .and_then(|r| r.get(span_of(&vb, vm)))
                     .ok_or_else(|| invalid("no base patch under an offset patch"))?;
-                let (bound, splits) = match judge {
+                out.push(match judge {
                     Judge::Proved => {
                         let proof =
                             patch_proof(spatch, [a, bb, c, e], gpatch, d, tol, &b, (um, vm))?;
-                        proofs.push(proof);
-                        (proof.bound, proof.splits)
+                        (proof.bound, proof.splits, Some(proof))
                     }
-                    Judge::Sampled => sampled_patch_bound(
-                        &ub,
-                        &vb,
-                        &evals,
-                        [a, bb, c, e],
-                        gpatch,
-                        d,
-                        tol,
-                        (um, vm),
-                    )?,
-                };
+                    Judge::Sampled => {
+                        let (bound, splits) = sampled_patch_bound(
+                            &ub,
+                            &vb,
+                            &evals,
+                            [a, bb, c, e],
+                            gpatch,
+                            d,
+                            tol,
+                            (um, vm),
+                        )?;
+                        (bound, splits, None)
+                    }
+                });
+            }
+            Ok(out)
+        })?;
+        let mut worst: f64 = 0.0;
+        let mut split_u: Vec<f64> = Vec::new();
+        let mut split_v: Vec<f64> = Vec::new();
+        let mut proofs: Vec<PatchProof> = Vec::new();
+        for row in judged {
+            for (bound, splits, proof) in row {
+                proofs.extend(proof);
                 split_u.extend(splits[0]);
                 split_v.extend(splits[1]);
                 worst = worst.max(bound);
@@ -3735,6 +3789,39 @@ type RegularityEntry = (
     Option<usize>,
 );
 
+/// `patches` in runs of [`REGULARITY_RUN`], in order (the last one shorter), each an item of
+/// [`each_beside`].
+///
+/// # Errors
+///
+/// `InvalidInput` where a run is not a part of `patches` (never).
+fn runs_of(patches: &[Patch]) -> Result<Vec<&[Patch]>> {
+    let mut runs = Vec::new();
+    let mut first = 0;
+    while first < patches.len() {
+        let last = first.saturating_add(REGULARITY_RUN).min(patches.len());
+        runs.push(
+            patches
+                .get(first..last)
+                .ok_or_else(|| invalid("a run of patches"))?,
+        );
+        first = last;
+    }
+    Ok(runs)
+}
+
+/// A patch of the surface's own as [`certify_regular_counted`] first takes it: its forms, its
+/// local net, its geometry, and whether its forms certify it.
+type PreparedPatch = (
+    RegularityForms,
+    Option<LocalNet>,
+    Option<Geometry>,
+    Result<bool>,
+);
+
+/// How many of the surface's own patches [`certify_regular_counted`] prepares as one item.
+const REGULARITY_RUN: usize = 64;
+
 /// How many splits one narrow patch of [`certify_regular_on`] is given: a box as narrow as the
 /// parameters go in one direction (#3447), and all the quarters split from it. Such a box's
 /// middle rounds to an end there, so its range is kept whole in that direction, while its forms
@@ -3794,20 +3881,37 @@ fn certify_regular_counted(
             r
         })
     };
-    let mut stack: Vec<RegularityEntry> = Vec::new();
-    for patch in patches_in(s, uv_box)? {
-        k.check_cancelled(OP)?;
-        let forms = RegularityForms::new(&patch, d, &b)?;
-        let local_net = if forms.pole_factored {
-            None
-        } else {
-            Some(own_frame(&patch)?)
-        };
-        let geometry = if keep {
-            Some(Geometry::of(&patch, &b)?)
-        } else {
-            None
-        };
+    // each entry with, for a patch of the surface's own, whether its forms certify it, worked
+    // out with the forms (`None` for a part split off one, judged when it is taken)
+    let mut stack: Vec<(RegularityEntry, Option<Result<bool>>)> = Vec::new();
+    let patches = patches_in(s, uv_box)?;
+    // each patch's forms, its local net, its geometry and whether its forms certify it, a run
+    // of patches per item (on threads beside each other: a big net has hundreds of thousands)
+    let runs = runs_of(&patches)?;
+    let prepared = each_beside(k, runs.len(), |wk, run| -> Result<Vec<PreparedPatch>> {
+        let mine = runs.get(run).ok_or_else(|| invalid("a run of patches"))?;
+        mine.iter()
+            .map(|patch| {
+                wk.check_cancelled(OP)?;
+                let forms = RegularityForms::new(patch, d, &b)?;
+                let local_net = if forms.pole_factored {
+                    None
+                } else {
+                    Some(own_frame(patch)?)
+                };
+                let geometry = if keep {
+                    Some(Geometry::of(patch, &b)?)
+                } else {
+                    None
+                };
+                let certified = forms.certified(&b);
+                Ok((forms, local_net, geometry, certified))
+            })
+            .collect()
+    })?;
+    for (patch, (forms, local_net, geometry, certified)) in
+        patches.into_iter().zip(prepared.into_iter().flatten())
+    {
         let [u0, u1, v0, v1] = patch.range;
         let scale = (u1 - u0).max(v1 - v0);
         let inside = match face.place(patch.range, &reach(&forms, &geometry, scale)) {
@@ -3816,14 +3920,17 @@ fn certify_regular_counted(
             Place::Unknown => false,
         };
         stack.push((
-            forms.middle(),
-            forms,
-            local_net,
-            geometry,
-            patch.range,
-            inside,
-            scale,
-            None,
+            (
+                forms.middle(),
+                forms,
+                local_net,
+                geometry,
+                patch.range,
+                inside,
+                scale,
+                None,
+            ),
+            Some(certified),
         ));
         region.push((patch, inside));
     }
@@ -3840,11 +3947,16 @@ fn certify_regular_counted(
     let mut unsplittable = false;
     // each narrow patch's count of splits, its halves naming it by index
     let mut narrow_splits: Vec<usize> = Vec::new();
-    while let Some((middle, forms, local_net, geometry, range, inside, scale, patch)) = stack.pop()
+    while let Some(((middle, forms, local_net, geometry, range, inside, scale, patch), certified)) =
+        stack.pop()
     {
         k.check_cancelled(OP)?;
         *examined += 1;
-        if forms.certified(&b)? {
+        let certified = match certified {
+            Some(certified) => certified?,
+            None => forms.certified(&b)?,
+        };
+        if certified {
             continue;
         }
         let [u0, u1, v0, v1] = range;
@@ -3983,7 +4095,7 @@ fn certify_regular_counted(
         }
         // the least middle first: a fold is found before the budget runs out along Q = 0
         quarters.sort_by(|a, b| b.0.total_cmp(&a.0));
-        stack.extend(quarters);
+        stack.extend(quarters.into_iter().map(|q| (q, None)));
     }
     let Some(fold) = fold else {
         return Ok(if unsplittable {
@@ -4122,13 +4234,14 @@ fn proved_fold(net: &Nurbs, d: f64, u: f64, v: f64) -> bool {
 /// [`SolidError::InvalidInput`] for a distance or resolution that is not finite or a
 /// negative resolution; those of the Bezier decomposition.
 pub fn proved_singular(
+    k: &Kernel,
     s: &Nurb,
     d: f64,
     uv_box: Option<[f64; 4]>,
     resolution: f64,
 ) -> Result<Option<Singular>> {
     check_reach(d, resolution)?;
-    let Some(radius) = least_wall(s, d, uv_box)? else {
+    let Some(radius) = least_wall(k, s, d, uv_box)? else {
         return Ok(None);
     };
     Ok(singular_at(radius, d, resolution))
@@ -4155,7 +4268,7 @@ pub fn check_reach(d: f64, resolution: f64) -> Result<()> {
 ///
 /// [`SolidError::InvalidInput`] for a distance that is not finite; those of the Bezier
 /// decomposition.
-pub fn least_wall(s: &Nurb, d: f64, uv_box: Option<[f64; 4]>) -> Result<Option<f64>> {
+pub fn least_wall(k: &Kernel, s: &Nurb, d: f64, uv_box: Option<[f64; 4]>) -> Result<Option<f64>> {
     if !d.is_finite() {
         return Err(invalid("a distance or resolution that is not finite"));
     }
@@ -4163,7 +4276,7 @@ pub fn least_wall(s: &Nurb, d: f64, uv_box: Option<[f64; 4]>) -> Result<Option<f
     if region.is_empty() || !positive(d.abs()) {
         return Ok(None);
     }
-    largest_wall(&region, d.signum()).map(Some)
+    largest_wall(k, &region, d.signum()).map(Some)
 }
 
 /// [`proved_singular`]'s verdict for the least radius `radius` on the displaced side:
@@ -4284,9 +4397,50 @@ impl Derivatives {
 /// The smallest radius of curvature on the side `side` over `region`: a 9 x 9 sample
 /// grid per patch, then a pattern search about the smallest sample. A point where the
 /// normal vanishes says nothing of the curvature; infinite where no sample bends that way.
-fn largest_wall(region: &[Patch], side: f64) -> Result<f64> {
-    let whole: Vec<(&Patch, bool)> = region.iter().map(|p| (p, true)).collect();
-    largest_wall_among(&whole, side, &WholeBox, None)
+fn largest_wall(k: &Kernel, region: &[Patch], side: f64) -> Result<f64> {
+    // each patch's least sampled radius and where, a run of patches per item (on threads
+    // beside each other: a big net has hundreds of thousands of patches, 81 samples each)
+    let runs = runs_of(region)?;
+    let sampled = each_beside(k, runs.len(), |_, run| -> Result<Vec<(f64, f64, f64)>> {
+        let mine = runs.get(run).ok_or_else(|| invalid("a run of patches"))?;
+        Ok(mine
+            .iter()
+            .map(|patch| sampled_least(&Derivatives::of(patch), side, |_, _| true))
+            .collect())
+    })?;
+    // the first patch with the least radius, as one pass over them in order takes it
+    let mut best: Option<(f64, usize, f64, f64)> = None;
+    for (i, (r, s, t)) in sampled.into_iter().flatten().enumerate() {
+        if best.is_none_or(|b| r < b.0) {
+            best = Some((r, i, s, t));
+        }
+    }
+    let (r, i, s, t) = best.ok_or_else(|| invalid("no patch"))?;
+    let patch = region.get(i).ok_or_else(|| invalid("no patch"))?;
+    Ok(descend(
+        &Derivatives::of(patch),
+        patch,
+        true,
+        &WholeBox,
+        side,
+        (r, s, t),
+    ))
+}
+
+/// The least radius on the side `side` of a patch (its derivative nets `nets`) at its 9 by 9
+/// samples where `on` holds, and where: `(r, s, t)`, `r` infinite at `(0.5, 0.5)` where none.
+fn sampled_least(nets: &Derivatives, side: f64, on: impl Fn(f64, f64) -> bool) -> (f64, f64, f64) {
+    let mut here = (f64::INFINITY, 0.5, 0.5);
+    for a in 0..=8 {
+        for c in 0..=8 {
+            let (s, t) = (f64::from(a) / 8.0, f64::from(c) / 8.0);
+            let r = nets.wall(side, s, t);
+            if r < here.0 && on(s, t) {
+                here = (r, s, t);
+            }
+        }
+    }
+    here
 }
 
 /// [`largest_wall`] over the points of `region` on `face`: each patch with whether it lies
@@ -4317,16 +4471,7 @@ fn largest_wall_among(
     let mut best: Option<(f64, Derivatives, &Patch, bool, f64, f64)> = None;
     for &(patch, inside) in region {
         let nets = Derivatives::of(patch);
-        let mut here = (f64::INFINITY, 0.5, 0.5);
-        for a in 0..=8 {
-            for c in 0..=8 {
-                let (s, t) = (f64::from(a) / 8.0, f64::from(c) / 8.0);
-                let r = nets.wall(side, s, t);
-                if r < here.0 && on(patch, inside, s, t) {
-                    here = (r, s, t);
-                }
-            }
-        }
+        let here = sampled_least(&nets, side, |s, t| on(patch, inside, s, t));
         let smallest = best.as_ref().map_or(f64::INFINITY, |b| b.0);
         if best.is_none() || here.0 < smallest {
             best = Some((here.0, nets, patch, inside, here.1, here.2));
@@ -5451,7 +5596,7 @@ mod tests {
         let res = 1e-6;
         // the distances `a_septic_rational_patch_is_certified_as_its_cylinder` certifies
         for d in [-10.5, -9.0, 2.0] {
-            let least = least_wall(&s, d, None).unwrap();
+            let least = least_wall(&Kernel::default(), &s, d, None).unwrap();
             let searched = certify_regular(&k, &s, d, None).unwrap();
             assert_eq!(
                 certify_regular_knowing(&k, &s, d, None, least).unwrap(),
@@ -5464,15 +5609,15 @@ mod tests {
         }
         // the collapse test at, short of and past the radius, and outwards
         for d in [-10.5, -10.0, -9.0, 2.0] {
-            let least = least_wall(&s, d, None).unwrap();
+            let least = least_wall(&Kernel::default(), &s, d, None).unwrap();
             assert_eq!(
                 least.and_then(|r| singular_at(r, d, res)),
-                proved_singular(&s, d, None, res).unwrap(),
+                proved_singular(&Kernel::default(), &s, d, None, res).unwrap(),
                 "{d}"
             );
         }
-        assert_eq!(least_wall(&s, 0.0, None).unwrap(), None);
-        assert!(least_wall(&s, f64::NAN, None).is_err());
+        assert_eq!(least_wall(&Kernel::default(), &s, 0.0, None).unwrap(), None);
+        assert!(least_wall(&Kernel::default(), &s, f64::NAN, None).is_err());
     }
 
     /// A cylinder of radius 10 offset towards its axis: by 10 the offset collapses onto
@@ -5483,29 +5628,40 @@ mod tests {
     fn a_round_offset_by_its_radius_is_proved_to_collapse() {
         let s = quarter_cylinder();
         let res = 1e-6;
-        let at = proved_singular(&s, -10.0, None, res).unwrap().unwrap();
+        let at = proved_singular(&Kernel::default(), &s, -10.0, None, res)
+            .unwrap()
+            .unwrap();
         assert!(at.collapses, "{at:?}");
         assert!((at.radius - 10.0).abs() < 1e-12, "{at:?}");
         // within the resolution either side of the radius: still a collapse
         for d in [-10.0 + 0.5e-6, -10.0 - 0.5e-6] {
             assert!(
-                proved_singular(&s, d, None, res)
+                proved_singular(&Kernel::default(), &s, d, None, res)
                     .unwrap()
                     .unwrap()
                     .collapses
             );
         }
-        assert_eq!(proved_singular(&s, -9.99, None, res).unwrap(), None);
-        let folds = proved_singular(&s, -10.5, None, res).unwrap().unwrap();
+        assert_eq!(
+            proved_singular(&Kernel::default(), &s, -9.99, None, res).unwrap(),
+            None
+        );
+        let folds = proved_singular(&Kernel::default(), &s, -10.5, None, res)
+            .unwrap()
+            .unwrap();
         assert!(
             !folds.collapses && (folds.radius - 10.0).abs() < 1e-12,
             "{folds:?}"
         );
         for d in [10.0, 25.0, 0.0] {
-            assert_eq!(proved_singular(&s, d, None, res).unwrap(), None, "{d}");
+            assert_eq!(
+                proved_singular(&Kernel::default(), &s, d, None, res).unwrap(),
+                None,
+                "{d}"
+            );
         }
-        assert!(proved_singular(&s, f64::NAN, None, res).is_err());
-        assert!(proved_singular(&s, -10.0, None, -1.0).is_err());
+        assert!(proved_singular(&Kernel::default(), &s, f64::NAN, None, res).is_err());
+        assert!(proved_singular(&Kernel::default(), &s, -10.0, None, -1.0).is_err());
     }
 
     /// A smooth order-1 polar cap (rational biquadratic with `v = 0` collapsed to an apex `P`

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cad_values::Vec2;
+use cad_values::{Seg2, Vec2};
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::auto_marks::{
     CircularEdge, LineCandidate, MAX_GROUP_EDGES, MarkCandidate, axis_lines, bolt_circles, circular_edges, group_candidates, resolve_exclusions,
@@ -57,24 +57,48 @@ fn missing(status: solidcraft_doc::drawing::dimension::Status) -> String {
     }
 }
 
-pub(super) fn groups(
+/// Straight centre-mark and centreline strokes in `marks`, in their view-local paper coordinates,
+/// for linear dimensions anchored to a hole or circle centre to start their extension lines a gap
+/// past the end of the centre mark or centreline.
+pub(super) fn centre_strokes(marks: &[Mark]) -> Vec<(Vec2, Vec2)> {
+    let mut strokes = Vec::new();
+    for mark in marks {
+        if !matches!(mark.kind, ObjectKind::CentreMark | ObjectKind::CentreLine) {
+            continue;
+        }
+        let Some(group) = &mark.group else { continue };
+        for item in &group.items {
+            if let Item::Stroke { path, .. } = item {
+                for seg in path {
+                    if let Seg2::Line { a, b } = *seg {
+                        strokes.push((a, b));
+                    }
+                }
+            }
+        }
+    }
+    strokes
+}
+
+/// All centre annotations (manual and automatic centre marks, centre lines and pitch circles) on
+/// `frames`, without GD&T frames or datum features. Unlike [`groups`], this does not depend on
+/// laid-out dimensions, so it can run before dimensions are laid out.
+pub(super) fn centre_groups(
     s: &Session,
     drawing: &Drawing,
     frames: &BTreeMap<u64, (ViewFrame, Vec2)>,
     shown: Option<&std::result::Result<ShownSet, Unmeasured>>,
-    dimensions: &super::gdt::DimensionLines,
 ) -> Vec<Mark> {
     let view_ids: BTreeSet<_> = frames.keys().copied().collect();
     let marks: Vec<_> = drawing.centre_marks.iter().filter(|mark| view_ids.contains(&mark.view)).collect();
     let lines: Vec<_> = drawing.centre_lines.iter().filter(|line| view_ids.contains(&line.view)).collect();
     let circles: Vec<_> = drawing.centre_circles.iter().filter(|circle| view_ids.contains(&circle.view)).collect();
-    let gdt = super::gdt::groups(s, drawing, frames, dimensions);
     if marks.is_empty()
         && lines.is_empty()
         && circles.is_empty()
         && !view_ids.iter().any(|id| drawing.view(*id).is_some_and(|view| view.centre_marks.is_some()))
     {
-        return gdt;
+        return Vec::new();
     }
     let wanted: Vec<_> = marks.iter().map(|mark| mark.id).collect();
     let resolved = s.doc.resolve_centre_marks(&s.model, drawing, &wanted);
@@ -90,7 +114,7 @@ pub(super) fn groups(
             (id, (drawing_view::unsupported_centre_view(drawing, id), view_line_group(drawing, id), iso))
         })
         .collect();
-    let mut groups = gdt;
+    let mut groups = Vec::new();
     for (i, mark) in marks.into_iter().enumerate() {
         let (apart, line_group, iso) = view_info.get(&mark.view).copied().unwrap_or((None, drawing.line_group, false));
         let result = if let Some(apart) = apart {
@@ -268,6 +292,18 @@ pub(super) fn groups(
         }
     }
     groups
+}
+
+pub(super) fn groups(
+    s: &Session,
+    drawing: &Drawing,
+    frames: &BTreeMap<u64, (ViewFrame, Vec2)>,
+    shown: Option<&std::result::Result<ShownSet, Unmeasured>>,
+    dimensions: &super::gdt::DimensionLines,
+) -> Vec<Mark> {
+    let mut out = super::gdt::groups(s, drawing, frames, dimensions);
+    out.extend(centre_groups(s, drawing, frames, shown));
+    out
 }
 
 /// The windows of the detail views among `frames`, in the sheet coordinates the marks are built

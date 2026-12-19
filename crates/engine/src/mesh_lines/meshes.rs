@@ -22,6 +22,24 @@ use crate::{Result, Session};
 pub(crate) const WORKERS: usize = 8;
 #[cfg(target_arch = "wasm32")]
 pub(crate) const WORKERS: usize = 1;
+/// The most threads [`every_core`] gives.
+const MOST_CORES: usize = 64;
+
+/// The threads work that holds nothing past its own item runs on: every core the process may use,
+/// at least 1 and at most 64. Meshing a view's bodies and projecting them keep each item's result
+/// (the meshes stay within their byte budget whatever the count), so like hidden lines they need no
+/// cap of [`WORKERS`]: the result is the same on any number of threads. The browser build keeps
+/// [`WORKERS`].
+pub(crate) fn every_core() -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::available_parallelism().map_or(1, usize::from).clamp(1, MOST_CORES)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        WORKERS
+    }
+}
 const MESH_MIB: usize = 512;
 const MESH_BYTES: usize = MESH_MIB * 1024 * 1024;
 const MAX_BODIES: usize = 100_000;
@@ -412,7 +430,7 @@ fn prepare_limited(
     let tolerance = solidcraft_kernel::MeshTolerance { chord: tolerance, angle: Some(solidcraft_kernel::DISPLAY_ANGLE) };
     let mut prepared: Vec<Option<Prepared>> = (0..items.len()).map(|_| None).collect();
     let mut meshes: Vec<Option<Mesh>> = (0..firsts.len()).map(|_| None).collect();
-    for (index, result) in mesh_jobs.iter().copied().zip(map_with_local_pools(&mesh_jobs, WORKERS, |&index| {
+    for (index, result) in mesh_jobs.iter().copied().zip(map_with_local_pools(&mesh_jobs, every_core(), |&index| {
         if let Err(refused) = progress.check() {
             return Ok(Err(refused));
         }

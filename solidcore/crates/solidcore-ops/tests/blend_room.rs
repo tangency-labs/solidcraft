@@ -8,7 +8,8 @@
 //! (solidcore#3553); a boss's foot round running past the block's rim, trimmed by the block's
 //! side continued (owner 2026-12-06: overflow builds), and past a leaning round wall's rim, by that
 //! wall continued (SolidCraft #31899); a concave chamfer at least as wide as
-//! the floor it runs along, built flush with the continued outer wall (#24779).
+//! the floor it runs along, built flush with the continued outer wall (#24779); a chamfer or
+//! round at a flush tab's foot built beside a rounded boss with chamfered feet (solidcore#3741).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
 
 mod common;
@@ -1234,6 +1235,103 @@ fn a_concave_chamfer_as_wide_as_its_floor_ends_flush_with_the_outer_wall() {
     let yc = det::sqrt(36.0 - (5.0 + c) * (5.0 + c));
     for y in [-yc, yc] {
         vertex_at(&b, [5.0 + c, y, -4.0]);
+    }
+}
+
+/// A chamfer or round at the foot of a tab flush with the plate's side builds while a boss
+/// elsewhere on the plate's top has rounded upright edges and chamfered feet (solidcore#3741).
+/// Plate x 0..60, y 0..40, z -3..0; tab x 20..30, y 32..40, z 0..10, its back flush with the
+/// plate's side y = 40; boss x 5..15, y 5..15, z 0..10, its upright edges rounded 4 and the
+/// four flat runs of its foot chamfered 1. Each foot chamfer ends at a round in a small triangle on a plane
+/// across the boss (x or y = 9 or 11). The blended edge is the tab's side x = 30 or x = 20 on
+/// the plate's top, 8 long.
+///
+/// The body before: 7200 + 800 of plate and tab, the boss 1000 less four corners of
+/// 10 (16 - 4 pi), plus four foot chamfers of 2 x 1/2: 8364 + 160 pi. A chamfer of `d` adds the
+/// prism d^2 / 2 x 8 and meets the plate's top and the tab's side at 45 degrees; a round of `r`
+/// adds r^2 (1 - pi / 4) x 8 and is tangent to both. Either one's ends lie on the tab's front
+/// y = 32 and the shared side y = 40, square to them, so it adds one face, three edges (two
+/// rails and the old edge's two ends less the edge) and two vertices. Before the fix each was
+/// refused (status 1001): keeping the boss in the blend's band looked for a point inside its
+/// first wall, one of the small triangles, and the interior point sampler found none.
+#[test]
+fn a_blend_at_a_flush_tab_s_foot_builds_beside_a_rounded_boss_with_chamfered_feet() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    let body = || {
+        let plate = make_box([0.0, 0.0, -3.0], [60.0, 40.0, 3.0]).unwrap();
+        let tab = make_box([20.0, 32.0, 0.0], [10.0, 8.0, 10.0]).unwrap();
+        let b = boolean(plate, tab, BooleanOp::Union).unwrap().unwrap();
+        let boss = make_box([5.0, 5.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+        let b = boolean(b, boss, BooleanOp::Union).unwrap().unwrap();
+        let upright: Vec<usize> = [[5.0, 5.0], [15.0, 5.0], [5.0, 15.0], [15.0, 15.0]]
+            .iter()
+            .map(|&[x, y]| edge_at(&b, [x, y, 5.0]))
+            .collect();
+        blend(&b, Blend::Round, &upright, &[4.0; 4], &[], Corners::Filled).unwrap();
+        let feet: Vec<usize> = [[10.0, 5.0], [10.0, 15.0], [5.0, 10.0], [15.0, 10.0]]
+            .iter()
+            .map(|&[x, y]| edge_at(&b, [x, y, 0.0]))
+            .collect();
+        blend(&b, Blend::Chamfer, &feet, &[1.0; 4], &[], Corners::Filled).unwrap();
+        b
+    };
+    let base = 8364.0 + 160.0 * pi;
+    let (quarter, root_half) = (std::f64::consts::FRAC_PI_4, std::f64::consts::FRAC_1_SQRT_2);
+    // (the tab side's x, the side the blend lies to, the blend, its size)
+    for (x, s, kind, d) in [
+        (30.0, 1.0, Blend::Chamfer, 1.0),
+        (30.0, 1.0, Blend::Chamfer, 4.0),
+        (30.0, 1.0, Blend::Round, 4.0),
+        (20.0, -1.0, Blend::Chamfer, 4.0),
+    ] {
+        let case = format!("{kind:?} {d} at x = {x}");
+        let b = body();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "valid before");
+        let v0 = b.volume(1e-12).unwrap();
+        assert!((v0 - base).abs() < 1e-9, "{v0} vs {base}");
+        assert_eq!(b.counts().unwrap(), [31, 76, 48], "counts before");
+        let e = edge_at(&b, [x, 36.0, 0.0]);
+        blend(&b, kind, &[e], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{case}: valid"
+        );
+        let (added, rail_angle, end_mid) = if kind == Blend::Chamfer {
+            (d * d / 2.0 * 8.0, quarter, d / 2.0)
+        } else {
+            (d * d * (1.0 - quarter) * 8.0, 0.0, d * (1.0 - root_half))
+        };
+        let want = base + added;
+        let v = b.volume(1e-12).unwrap();
+        assert!((v - want).abs() < 1e-9, "{case}: {v} vs {want}");
+        assert_eq!(b.counts().unwrap(), [32, 79, 50], "{case}: counts");
+        let (k, brep) = kernel_copy(&b);
+        let angle = |p: [f64; 3]| {
+            let e = brep.edge_list()[edge_at(&b, p)];
+            wall_angle(&k, &brep, e, Vec3::new(p[0], p[1], p[2]))
+        };
+        // its rails: 45 degrees to the plate's top and the tab's side for a chamfer, tangent
+        // for a round
+        for p in [[x + s * d, 36.0, 0.0], [x, 36.0, d]] {
+            let a = angle(p);
+            assert!((a - rail_angle).abs() < 1e-9, "{case}: rail at {p:?}: {a}");
+        }
+        // its ends: on the shared side y = 40 and on the tab's front y = 32, square to them; an
+        // end's middle is (x + s m, m), m = d / 2 on a chamfer's line, d (1 - 1 / sqrt 2) on a
+        // round's quarter circle about (x + s d, d)
+        for y in [40.0, 32.0] {
+            vertex_at(&b, [x + s * d, y, 0.0]);
+            vertex_at(&b, [x, y, d]);
+            let p = [x + s * end_mid, y, end_mid];
+            let a = angle(p);
+            assert!(
+                (a - std::f64::consts::FRAC_PI_2).abs() < 1e-9,
+                "{case}: end at {p:?}: {a}"
+            );
+        }
     }
 }
 

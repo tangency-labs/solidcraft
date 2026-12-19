@@ -48,6 +48,26 @@ pub enum FilletLawKind {
     },
 }
 
+/// Which round a variable-radius law builds: what its radius measures (not upstream, which
+/// builds the rolling ball only).
+///
+/// Both put the section's centre in the plane square to the edge at each point of it, the
+/// same distance from both faces; they differ in the section that centre carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RoundSection {
+    /// The envelope of balls of radius `r(s)` rolled along the edge touching both faces:
+    /// each section is the circle along which the envelope touches its ball, tilted from
+    /// the plane square to the edge where the radius changes. The radius is the round's
+    /// curvature across it and a ball of that radius touches it without cutting in.
+    #[default]
+    RollingBall,
+    /// The circle of radius `r(s)` in the plane square to the edge at `s`, tangent there to
+    /// both faces' sections: the section definition, whose cross-sections are circles in
+    /// planes square to the spine (brep-bench's variable round). A section square to the edge
+    /// cuts the round in that circle exactly.
+    SquareToEdge,
+}
+
 /// A fillet law (`SmFilletLaw`, CO-PORTED from unit `blend.fillet_executive_p1`,
 /// whose [`FilletLaw::evaluate`](crate::blend::fillet_executive::p1) lives in that
 /// unit): the radius along the filleted edge and the extended edge curve it keeps.
@@ -62,6 +82,8 @@ pub struct FilletLaw {
     pub edge_arc_length: f64,
     /// `m_pExtended`: the extended edge curve.
     pub extended: Option<BSplineCurve>,
+    /// Not upstream: the round the law builds ([`RoundSection::RollingBall`] by default).
+    pub section: RoundSection,
 }
 
 impl FilletLaw {
@@ -74,7 +96,15 @@ impl FilletLaw {
             edge_map: Extent1d::from_raw(0.0, 1.0),
             edge_arc_length: 0.0,
             extended: None,
+            section: RoundSection::RollingBall,
         }
+    }
+
+    /// This law building the round `section` ([`RoundSection`]).
+    #[must_use]
+    pub fn with_section(mut self, section: RoundSection) -> Self {
+        self.section = section;
+        self
     }
 
     /// `IsLinearLaw`: a linear law, or a B-spline law of degree 1.

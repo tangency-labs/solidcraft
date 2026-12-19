@@ -2012,7 +2012,11 @@ pub fn trim_curve_between_points(
 /// Converts a trimmed `Curve` into its exact `BSplineCurve` form suitable as a rail of a
 /// ruled step wall — preserving exact lines and exact rational NURB forms for conics
 /// (`Ellipse`, `Hyperbola`, `Parabola`) over `ivl` without sampling chord polylines.
-fn curve_to_bspline_rail(k: &Kernel, curve: &Curve, ivl: Extent1d) -> Result<BSplineCurve> {
+pub(crate) fn curve_to_bspline_rail(
+    k: &Kernel,
+    curve: &Curve,
+    ivl: Extent1d,
+) -> Result<BSplineCurve> {
     if matches!(curve.kind(), CurveKind::Line(_)) {
         let p0 = curve.evaluate_point(k, ivl.min())?;
         let p1 = curve.evaluate_point(k, ivl.max())?;
@@ -2408,7 +2412,7 @@ pub fn build_corner_step_surface(
 
 /// `rail` collapsed onto `apex`: the same degree, knots and weights, every control point at
 /// `apex`, so the ruled surface to it is the exact cone over `rail` with that apex.
-fn collapsed_rail(rail: &BSplineCurve, apex: Point3) -> Result<BSplineCurve> {
+pub(crate) fn collapsed_rail(rail: &BSplineCurve, apex: Point3) -> Result<BSplineCurve> {
     let rational = rail.is_rational()?;
     let nurb = rail.nurb_ref()?;
     let pw: Vec<CPoint> = nurb
