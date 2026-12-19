@@ -2,12 +2,14 @@
 //!
 //! Pairs are pruned by exact boxes first (sort and sweep), then by certified contact:
 //! bodies whose boundaries stay apart and neither encloses the other are
-//! clear without a boolean. The pairs left are intersected exactly and measured, in parallel on
-//! desktop (one after another in the browser), the slowest first, under a time budget: pairs not
-//! finished when it runs out are listed as not checked rather than holding the call. The shared
-//! part is measured as `solidcraft_kernel::measure` measures it (its mass properties alone). A
-//! pair whose bodies have not changed or moved since a call answered it is answered as it was,
-//! without its contact test or boolean ([`PairCache`]).
+//! clear without a boolean. Two solids whose meshes cross or nearly touch skip that test and go
+//! straight to the boolean, which answers them exactly for far less than certifying a narrow gap
+//! costs ([`near_meshes`]): a mesh never clears a pair. The pairs left are intersected exactly
+//! and measured, in parallel on desktop (one after another in the browser), the slowest first,
+//! under a time budget: pairs not finished when it runs out are listed as not checked rather
+//! than holding the call. The shared part is measured as `solidcraft_kernel::measure` measures
+//! it (its mass properties alone). A pair whose bodies have not changed or moved since a call
+//! answered it is answered as it was, without its contact test or boolean ([`PairCache`]).
 
 use cad_geom::det::DetMath;
 use std::collections::HashMap;
@@ -15,6 +17,7 @@ use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 use solidcraft_geom::Aabb3;
+use solidcraft_geom::mesh_distance::TriangleSet;
 use solidcraft_kernel::profile::KernelTimes;
 use solidcraft_kernel::{Body, KernelFormMask};
 
@@ -77,11 +80,85 @@ struct Done {
     kernel: KernelTimes,
 }
 
-enum Contact {
+/// What the contact phase says of a pair before any boolean.
+pub(super) enum Contact {
+    /// Cleared, by the boxes or the exact contact test.
     Apart,
+    /// The exact contact test says the two meet.
     Meets,
+    /// Two solids whose meshes come within [`near_meshes`]'s reach: intersected without the
+    /// exact contact test, whose certificate costs most there and which the boolean replaces.
+    Near,
     Undecided,
     TimedOut,
+}
+
+/// A pair of solids closer than this fraction of the smaller one's size goes to the boolean
+/// without the exact contact test ([`near_meshes`]). Certifying a narrow gap means refining both
+/// boundaries down to it: on a real assembly a pin 0.1 mm clear of its bore took 95 to 135 s, a
+/// washer 0.5 mm clear of a flange 20 to 60 s, a block 1.1 mm (2.4% of its size) clear of a
+/// plate 11 s, each where the boolean answers in about a second. Gaps of 5% and more were
+/// cleared in milliseconds to a second.
+const NEAR_FRACTION: f64 = 0.05;
+
+/// Each body's mesh, placed and indexed once for all the pairs it is in ([`near_meshes`]), made
+/// when a pair first needs it.
+pub(super) struct NearMeshes(Vec<OnceLock<Option<TriangleSet>>>);
+
+impl NearMeshes {
+    pub(super) fn new(bodies: usize) -> Self {
+        NearMeshes((0..bodies).map(|_| OnceLock::new()).collect())
+    }
+
+    fn set(&self, bodies: &[&solidcraft_doc::ModelBody], k: usize) -> Option<&TriangleSet> {
+        self.0.get(k)?.get_or_init(|| bodies.get(k).and_then(|b| near_set_of(b))).as_ref()
+    }
+
+    /// The contact phase of bodies `i` and `j`: their boxes, then for two solids their meshes,
+    /// then the exact contact test.
+    pub(super) fn contact(&self, bodies: &[&solidcraft_doc::ModelBody], i: usize, j: usize) -> Contact {
+        let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else {
+            return Contact::Undecided;
+        };
+        if solidcraft_kernel::apart(&a.body, &b.body).unwrap_or(false) {
+            return Contact::Apart;
+        }
+        if !a.is_surface()
+            && !b.is_surface()
+            && let (Some(sa), Some(sb)) = (self.set(bodies, i), self.set(bodies, j))
+            && near_meshes(a, sa, b, sb)
+        {
+            return Contact::Near;
+        }
+        match a.body.meets(&b.body) {
+            Ok(false) => Contact::Apart,
+            Ok(true) => Contact::Meets,
+            Err(_) => Contact::Undecided,
+        }
+    }
+}
+
+/// Most triangles of a body's mesh [`near_set_of`] indexes; a larger body has no mesh test.
+const MAX_NEAR_TRIANGLES: usize = 500_000;
+
+/// The body's mesh ([`solidcraft_doc::ModelBody::mesh_in_place`], made once for the body and
+/// kept with it) in place, indexed for [`near_meshes`]; none when it is too large or cannot be
+/// indexed.
+fn near_set_of(b: &solidcraft_doc::ModelBody) -> Option<TriangleSet> {
+    let (mesh, placement) = b.mesh_in_place();
+    if mesh.triangles.len() > MAX_NEAR_TRIANGLES {
+        return None;
+    }
+    let placement = (!solidcraft_doc::is_identity(&placement)).then_some(placement);
+    TriangleSet::try_from_indexed(&mesh.positions, &mesh.triangles, &mesh.tri_face, placement.as_ref()).ok().filter(|set| !set.is_empty())
+}
+
+/// Whether two solids' meshes cross or come within [`NEAR_FRACTION`] of the smaller one's
+/// size, plus both meshes' chords. Only routes the pair: near, it is intersected without the
+/// exact contact test; otherwise that test decides. Neither way clears a pair on a mesh.
+fn near_meshes(a: &solidcraft_doc::ModelBody, sa: &TriangleSet, b: &solidcraft_doc::ModelBody, sb: &TriangleSet) -> bool {
+    let reach = NEAR_FRACTION * a.body.size().min(b.body.size()) + a.display_tol() + b.display_tol();
+    reach.is_finite() && sa.closest(sb, reach).is_some()
 }
 
 /// Most pairs [`PairCache`] keeps; it starts over when full.
@@ -290,10 +367,11 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     };
 
     // Then prune by contact: pairs whose boundaries stay apart and neither encloses the other
-    // are clear without a boolean.
+    // are clear without a boolean. Solids whose meshes nearly touch are left to the boolean.
     let unknown: Vec<(usize, usize)> = pairs.iter().zip(&known).filter(|(_, cached)| cached.is_none()).map(|(&pair, _)| pair).collect();
     #[cfg(test)]
     let contact_tests = unknown.len();
+    let near = NearMeshes::new(bodies.len());
     let contacts = if unknown.is_empty() {
         Vec::new()
     } else {
@@ -302,18 +380,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
                 if started.elapsed() >= budget {
                     return Contact::TimedOut;
                 }
-                let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else {
-                    return Contact::Undecided;
-                };
-                let contact = if solidcraft_kernel::apart(&a.body, &b.body).unwrap_or(false) {
-                    Contact::Apart
-                } else {
-                    match a.body.meets(&b.body) {
-                        Ok(false) => Contact::Apart,
-                        Ok(true) => Contact::Meets,
-                        Err(_) => Contact::Undecided,
-                    }
-                };
+                let contact = near.contact(&bodies, i, j);
                 if started.elapsed() >= budget {
                     return Contact::TimedOut;
                 }
@@ -372,7 +439,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // A pair whose contact test failed is intersected, but its answer is not kept: the
         // test is tried again next time.
-        if !matches!(contact, Contact::Meets)
+        if matches!(contact, Contact::Undecided)
             && let Some(key) = keys.get_mut(k)
         {
             *key = None;

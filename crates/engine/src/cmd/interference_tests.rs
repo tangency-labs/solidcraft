@@ -1629,14 +1629,12 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
 
     // Then prune by contact: pairs whose boundaries stay apart and neither encloses the other
     // are clear without a boolean.
-    let need_exact = solidcraft_kernel::map_with_local_pools(&pairs, usize::MAX, |&(i, j)| {
-        let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else {
-            return Ok(true);
-        };
-        if solidcraft_kernel::apart(&a.body, &b.body).unwrap_or(false) {
-            return Ok(false);
-        }
-        a.body.meets(&b.body)
+    // Solids whose meshes nearly touch go to the boolean, as the handler sends them.
+    let near = super::NearMeshes::new(bodies.len());
+    let need_exact = solidcraft_kernel::map_with_local_pools(&pairs, usize::MAX, |&(i, j)| match near.contact(&bodies, i, j) {
+        super::Contact::Apart => Ok(false),
+        super::Contact::Meets | super::Contact::Near => Ok(true),
+        super::Contact::Undecided | super::Contact::TimedOut => Err(solidcraft_kernel::KernelError::ContactUndecided("contact undecided".into())),
     });
     let mut jobs = Vec::new();
     let mut cleared = 0usize;
@@ -2150,19 +2148,42 @@ fn pinned_plates(n: u32) -> Session {
 }
 
 /// Pins through two plates, each plate in a pair with every pin: answered as the old handler
-/// answers, every pair cleared by its contact test.
+/// answers. A pin 0.3 mm clear of its bore is near on the meshes, so each pair goes to the
+/// boolean, which finds nothing shared, rather than to the exact contact test.
 #[test]
 fn pins_through_plates_answer_as_the_old_handler_does() {
     let mut s = pinned_plates(6);
     let (cold, _) = same_twice(&mut s, &json!({}));
-    assert_eq!(cold, (12, 0));
+    assert_eq!(cold, (12, 12));
     let v = now(&mut s, &json!({}));
-    assert_eq!((&v["count"], &v["pairs_candidate"], &v["pairs_cleared"]), (&json!(0), &json!(12), &json!(12)), "{v}");
+    assert_eq!(
+        (&v["count"], &v["pairs_candidate"], &v["pairs_cleared"], &v["pairs_intersected"]),
+        (&json!(0), &json!(12), &json!(0), &json!(12)),
+        "{v}"
+    );
 }
 
-/// What the contact tests of one call cost on 30 pins through two plates (32 bodies): the bodies
-/// meshed for them (kernel `mesh` calls and the plans that made a mesh afresh) and the time. Run
-/// with `-- --ignored --nocapture`.
+/// The same pins with bores of Ø12 (3 mm clear, about a tenth of a pin's size): far apart on
+/// the meshes, so the exact contact test clears every pair without a boolean.
+#[test]
+fn pins_well_clear_of_their_bores_are_cleared_by_the_contact_test() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 8, "corner": [0, 0, 0], "operation": "new", "body_name": "P1"}));
+    for k in 0..2u32 {
+        let x = 15.0 + 30.0 * f64::from(k);
+        run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 12, "base": [x, 20, -2], "operation": "cut", "targets": ["P1"]}));
+        run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 30, "base": [x, 20, -10], "operation": "new", "body_name": format!("Pin{k}")}));
+    }
+    let (cold, _) = same_twice(&mut s, &json!({}));
+    assert_eq!(cold, (2, 0));
+    let v = now(&mut s, &json!({}));
+    assert_eq!((&v["count"], &v["pairs_candidate"], &v["pairs_cleared"]), (&json!(0), &json!(2), &json!(2)), "{v}");
+}
+
+/// What the contact phase of one call costs on 30 pins through two plates (32 bodies), each pin
+/// 0.3 mm clear of its bores: the bodies meshed for it (kernel `mesh` calls and the plans that
+/// made a mesh afresh), the booleans the near pairs go to, and the time. Run with
+/// `-- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn contact_meshes_bench() {
@@ -2175,7 +2196,7 @@ fn contact_meshes_bench() {
     let ms = t.elapsed().as_secs_f64() * 1000.0;
     let rep = mark.report();
     let count = |name: &str| rep.rows.iter().filter(|r| r.category == "kernel" && r.name == name).map(|r| r.count).sum::<u64>();
-    assert_eq!((&v["count"], &v["pairs_candidate"], &v["pairs_cleared"]), (&json!(0), &json!(60), &json!(60)), "{v}");
+    assert_eq!((&v["count"], &v["pairs_candidate"], &v["pairs_intersected"]), (&json!(0), &json!(60), &json!(60)), "{v}");
     println!(
         "INTERFERENCE_CONTACT_MESHES bodies=32 pairs={} contact_tests={contacts} checks={checks} mesh_calls={} mesh_plans={} ms={ms:.0}",
         v["pairs_candidate"],
