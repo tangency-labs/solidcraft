@@ -38,6 +38,8 @@ struct Bright {
     state: (u64, u64),
     joints: Arc<BTreeSet<u64>>,
     drivable: Arc<BTreeSet<u64>>,
+    /// The placements that can still move ([`free_placements`]).
+    free: Arc<BTreeMap<u64, usize>>,
     /// What the freedom depends on ([`construction`]). `None`: the solve found errors, so it may
     /// have run on a model still being built, and the next design state solves again.
     construction: Option<u64>,
@@ -74,9 +76,11 @@ fn construction(s: &Session) -> u64 {
 
 /// The bright and drivable joints of this design, from a solve made once for each construction
 /// and model geometry.
-fn cached(s: &Session) -> (Arc<BTreeSet<u64>>, Arc<BTreeSet<u64>>) {
+fn cached(s: &Session) -> (Arc<BTreeSet<u64>>, Arc<BTreeSet<u64>>, Arc<BTreeMap<u64, usize>>) {
     let state = (s.uid, s.revision);
-    if let Some(hit) = BRIGHT.with(|b| b.borrow().as_ref().filter(|b| b.state == state).map(|b| (b.joints.clone(), b.drivable.clone()))) {
+    if let Some(hit) =
+        BRIGHT.with(|b| b.borrow().as_ref().filter(|b| b.state == state).map(|b| (b.joints.clone(), b.drivable.clone(), b.free.clone())))
+    {
         return hit;
     }
     let built = construction(s);
@@ -96,9 +100,14 @@ fn cached(s: &Session) -> (Arc<BTreeSet<u64>>, Arc<BTreeSet<u64>>) {
     );
     let joints = Arc::new(bright_joints(&s.doc.assembly.joints, &dof, &pairs));
     let drivable = Arc::new(drivable_joints(&s.doc.assembly.joints, &s.doc.assembly.links, &dof, &pairs));
+    let followed = s.doc.followed_occurrences();
+    let free: Arc<BTreeMap<u64, usize>> = Arc::new(s.doc.loose_occurrences(&dof).into_iter().filter(|(id, _)| !followed.contains_key(id)).collect());
     let geometry = Arc::downgrade(&model);
-    BRIGHT.with(|b| *b.borrow_mut() = Some(Bright { state, joints: joints.clone(), drivable: drivable.clone(), construction, geometry, dof, pairs }));
-    (joints, drivable)
+    BRIGHT.with(|b| {
+        *b.borrow_mut() =
+            Some(Bright { state, joints: joints.clone(), drivable: drivable.clone(), free: free.clone(), construction, geometry, dof, pairs })
+    });
+    (joints, drivable, free)
 }
 
 /// The joints [`bright_joints`] picks in this design, from a solve made once for each
@@ -110,6 +119,14 @@ pub(crate) fn bright(s: &Session) -> Arc<BTreeSet<u64>> {
 /// The joints [`drivable_joints`] picks in this design, from the same cached solve.
 pub(crate) fn drivable(s: &Session) -> Arc<BTreeSet<u64>> {
     cached(s).1
+}
+
+/// The top-level placements that can still move, with how many degrees of freedom each has
+/// left, from the same cached solve: not grounded, not held fully by their joints, and not a
+/// mirror image or pattern copy that follows another placement (as `inspect.free_occurrences`
+/// lists them). The Browser marks them (#33827).
+pub(crate) fn free_placements(s: &Session) -> Arc<BTreeMap<u64, usize>> {
+    cached(s).2
 }
 
 /// The values of a joint with a stop on them.
