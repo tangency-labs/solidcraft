@@ -222,6 +222,29 @@ fn roll_to_takes_a_number_or_end_and_refuses_anything_else() {
     }
 }
 
+/// #33913: a marker call that gives both `feature` and `position` is refused at every check
+/// level, instead of reading `feature` and ignoring `position`. A `null` position is not given.
+#[test]
+fn marker_commands_refuse_feature_and_position_together() {
+    for check in crate::schema::ParamCheck::ALL {
+        let mut s = Session { param_check: check, ..Session::default() };
+        for name in ["A", "B", "C"] {
+            run(&mut s, "solid.box", json!({"name": name, "length": 10, "width": 10, "height": 10}));
+        }
+        for cmd in ["timeline.rollback", "timeline.roll_to"] {
+            run(&mut s, cmd, json!({"position": 2}));
+            for position in [json!(3), json!("end"), json!(-1), json!(true)] {
+                let e = s.execute(cmd, &json!({"feature": "A", "position": position})).unwrap_err().to_string();
+                assert!(e.contains("give `feature` or `position`, not both") && e.contains(cmd), "{check:?} {cmd} {position}: {e}");
+                assert_eq!(s.doc.marker, Some(2), "{check:?} {cmd} {position}: the marker stays");
+            }
+            assert_eq!(run(&mut s, cmd, json!({"feature": "A"}))["marker"], 1, "{check:?} {cmd}");
+            assert_eq!(run(&mut s, cmd, json!({"position": 2}))["marker"], 2, "{check:?} {cmd}");
+            assert_eq!(run(&mut s, cmd, json!({"feature": "A", "position": null}))["marker"], 1, "{check:?} {cmd}: a null position");
+        }
+    }
+}
+
 /// The History bar's Back and Forward controls are click-only, so they carry no key. The same
 /// steps are commands, which is what the shortcut editor binds: one feature at a time, staying at
 /// either end of the history, and taking no parameters.
