@@ -78,6 +78,7 @@ pub use crate::route::flat_hole_masses;
 pub use crate::route::hermite;
 pub use crate::route::hole_masses;
 pub use crate::route::offset_contour;
+pub use crate::route::out_of_zone;
 pub use crate::route::overlap_across;
 pub use crate::route::profile_frame;
 pub use crate::route::profile_tilt;
@@ -91,6 +92,7 @@ pub use crate::route::set_back_past_with_history;
 pub use crate::route::shared_edge_ways;
 pub use crate::route::shift_along;
 pub use crate::route::tear_slit;
+pub use crate::route::zone_half;
 pub use crate::route::zone_middle;
 pub use crate::route::zones_cross;
 pub use solidcraft_kernel::query::Query;
@@ -172,6 +174,7 @@ fn joint_words(why: JointRefusal) -> &'static str {
             "an edge beside the bend's end doesn't run on to the bend line (it turns back, or runs along the bend's edge), so the bend's end can't follow it"
         }
         JointRefusal::OutlineFit => "the bend's end can't follow the curve of an edge beside it through the bend closely enough",
+        JointRefusal::CutFit => "a hole or notch a panel has under the bend can't be carried into the bend closely enough",
         JointRefusal::NoFrame => "an anchor has no frame on its panel",
     }
 }

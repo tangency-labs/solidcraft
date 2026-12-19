@@ -10,7 +10,7 @@ use super::cut_holes;
 use super::{
     Anchor, Bend, Corner, CornerRelief, Datum, Development, EdgeFrom, HoleBend, HolePanel, HoleRefusal, Joint, JointKind, JointRefusal, Lap, Panel,
     Refusal, Relief, Rigid2, Rigid3, Rip, RuleRefusal, Sheet, Surface, Tail, Zone, ZoneEnds, develop, flat_hole_masses, fold, hole_masses,
-    overlap_across, shared_edge_ways, zone_middle, zones_cross,
+    out_of_zone, overlap_across, shared_edge_ways, zone_half, zone_middle, zones_cross,
 };
 use cad_values::Vec2;
 use cad_values::Vec3;
@@ -1486,6 +1486,244 @@ fn perforation_holes_the_masses_are_refused_for() {
     assert_eq!(refused(&panels, Vec2::new(50.0, 40.0), T), Some(HoleRefusal::OnRoll));
 }
 
+/// The bracket with its base's region `base`: its sharp still runs along y = 0 from x 0 to 100.
+fn bracket_with_base(b: Bend, base: Region2) -> Sheet {
+    let mut sheet = bracket(b);
+    if let Some(p) = sheet.panels.first_mut() {
+        p.region = base;
+    }
+    sheet
+}
+
+/// The base, 100 x 60, with the given holes (each made to run clockwise, round no material).
+fn base_with_holes(holes: Vec<Loop2>) -> Region2 {
+    Region2 { outer: rect(0.0, 0.0, 100.0, 60.0).outer, holes: holes.into_iter().map(|h| h.ccw().reversed()).collect() }
+}
+
+/// A circle as two half arcs.
+fn circle_loop(c: Vec2, r: f64) -> Loop2 {
+    Loop2 { segs: vec![Seg2::Arc { center: c, radius: r, start: 0.0, sweep: PI }, Seg2::Arc { center: c, radius: r, start: PI, sweep: PI }] }
+}
+
+/// The bracket's one zone, laid out from its base.
+fn only_zone(sheet: &Sheet) -> Zone {
+    let dev = match develop(sheet, &[(0, Rigid2::IDENTITY)]) {
+        Ok(d) => d,
+        Err(e) => panic!("the bracket lays out: {e:?}"),
+    };
+    match dev.zones.as_slice() {
+        [zone] => zone.clone(),
+        _ => panic!("one zone: {dev:?}"),
+    }
+}
+
+/// Points along every segment of a region's outline.
+fn outline_points(r: &Region2) -> Vec<Vec2> {
+    r.outer.segs.iter().flat_map(|s| (0..=40).map(move |k| s.point_at(k as f64 / 40.0))).collect()
+}
+
+/// A slot through the base under the bend (x 40 to 46, from y 10 down to y 1, past the base's
+/// tangent line at y = (R + T) tan 45° = 4) runs on into the zone, square through the sheet: the
+/// ray that meets the base's surface at the slot's end, 3 past the tangent line, is atan(3/4) round
+/// the bend, which the neutral arc puts (R + K T) atan(3/4) = 3 × 0.6435 = 1.9305 past the tangent
+/// line in the flat, at y 2.0695. Its sides, square across the joint, stay straight; before the
+/// tangent line it lies as the base has it.
+#[test]
+fn a_slot_under_a_bend_runs_on_into_its_zone() {
+    let slot = Loop2::polygon(&[Vec2::new(40.0, 1.0), Vec2::new(46.0, 1.0), Vec2::new(46.0, 10.0), Vec2::new(40.0, 10.0)]).ccw();
+    let zone = only_zone(&bracket_with_base(bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0)), base_with_holes(vec![slot])));
+    let [cut] = zone.cuts.as_slice() else { panic!("one cut: {:?}", zone.cuts) };
+    let b = bounds(cut);
+    let end = 4.0 - 3.0 * 0.75_f64.det_atan();
+    assert!(near(b.min, Vec2::new(40.0, end)) && near(b.max, Vec2::new(46.0, 10.0)), "{b:?}, the slot's end at y {end}");
+    assert!(cut.outer.segs.iter().all(|s| matches!(s, Seg2::Line { .. })));
+}
+
+/// A round hole through the base under the bend (Ø4 at (60, 3), reaching 3 past the base's tangent
+/// line at y 4) is carried into the zone square through the sheet: each point of its outline in the
+/// zone, `d` past the tangent line in the flat, lies on the ray d / (R + K T) round the bend, which
+/// meets the base's surface (R + T) tan(d / (R + K T)) past the tangent line, on the hole's circle
+/// there. Its deepest point lands 3 atan(3/4) = 1.9305 past the tangent line.
+#[test]
+fn a_round_hole_under_a_bend_is_carried_into_its_zone_square_through_the_sheet() {
+    let zone =
+        only_zone(&bracket_with_base(bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0)), base_with_holes(vec![circle_loop(Vec2::new(60.0, 3.0), 2.0)])));
+    let [cut] = zone.cuts.as_slice() else { panic!("one cut: {:?}", zone.cuts) };
+    let pts: Vec<Vec2> = outline_points(cut).into_iter().filter(|p| p.y < 4.0 - 1e-6).collect();
+    assert!(pts.len() > 20, "the hole reaches the zone: {pts:?}");
+    for p in &pts {
+        let on_base = 4.0 - 4.0 * ((4.0 - p.y) / 3.0).det_tan();
+        let off = (Vec2::new(p.x, on_base) - Vec2::new(60.0, 3.0)).len() - 2.0;
+        assert!(off.abs() < 2e-3, "({}, {}) is {off} off the circle", p.x, p.y);
+    }
+    let deepest = pts.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+    assert!((deepest - (4.0 - 3.0 * 0.75_f64.det_atan())).abs() < 2e-3, "{deepest}");
+}
+
+/// A notch in the base from the sharp (x 40 to 46, 2 deep) and one in the flange at the same place
+/// (a hole cut through the bend's sharp, as the two panels hold it) are each carried into the
+/// zone, and meet in its middle, where the sharp lands from both sides: 3 × π/4 = 2.3562 past
+/// either tangent line, at y 4 − 2.3562 = 1.6438. The base's runs from there to 3 atan(2/4) =
+/// 1.3909 past its tangent line (y 2.6091), the flange's to as far past the flange's (at
+/// y 4 − BA = −0.7124), y 0.6785.
+#[test]
+fn notches_in_from_the_sharp_on_both_sides_meet_in_the_middle_of_the_zone() {
+    let chart = Rigid2::onto(Vec2::ZERO, Vec2::X, Vec2::new(7.0, -3.0), Vec2::from_angle(1.1)).unwrap_or(Rigid2::IDENTITY);
+    let notched = |pts: &[(f64, f64)]| Region2 {
+        outer: Loop2::polygon(&pts.iter().map(|&(x, y)| Vec2::new(x, y)).collect::<Vec<_>>()).ccw(),
+        holes: Vec::new(),
+    };
+    let mut sheet = bracket_with_base(
+        bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0)),
+        notched(&[(0.0, 0.0), (40.0, 0.0), (40.0, 2.0), (46.0, 2.0), (46.0, 0.0), (100.0, 0.0), (100.0, 60.0), (0.0, 60.0)]),
+    );
+    if let Some(p) = sheet.panels.get_mut(1) {
+        p.region =
+            chart.region(&notched(&[(0.0, -20.0), (100.0, -20.0), (100.0, 0.0), (46.0, 0.0), (46.0, -2.0), (40.0, -2.0), (40.0, 0.0), (0.0, 0.0)]));
+    }
+    let zone = only_zone(&sheet);
+    let [a, b] = zone.cuts.as_slice() else { panic!("a cut from each panel: {:?}", zone.cuts) };
+    let mid = 4.0 - 3.0 * FRAC_PI_4;
+    let (ba, bb) = (bounds(a), bounds(b));
+    assert!(near(ba.min, Vec2::new(40.0, mid)) && near(ba.max, Vec2::new(46.0, 4.0 - 3.0 * 0.5_f64.det_atan())), "the base's: {ba:?}");
+    assert!(
+        near(bb.min, Vec2::new(40.0, 4.0 - 3.0 * FRAC_PI_2 + 3.0 * 0.5_f64.det_atan())) && near(bb.max, Vec2::new(46.0, mid)),
+        "the flange's: {bb:?}"
+    );
+}
+
+/// A hole under the base's sharp past the zone's end along the joint (the bend runs x 0 to 50; the
+/// hole lies at x 70 to 76, in the base's kept tail) is no cut of the zone.
+#[test]
+fn a_hole_beside_a_bend_past_its_end_is_no_cut_of_its_zone() {
+    let hole = Loop2::polygon(&[Vec2::new(70.0, 1.0), Vec2::new(76.0, 1.0), Vec2::new(76.0, 10.0), Vec2::new(70.0, 10.0)]).ccw();
+    let zone = only_zone(&bracket_with_base(bend(FRAC_PI_2, Datum::Sharp, (0.0, 50.0)), base_with_holes(vec![hole])));
+    assert!(zone.cuts.is_empty(), "{:?}", zone.cuts);
+}
+
+/// Laid out 1e12 mm from the flat frame's origin, a round hole under the bend can't be carried
+/// within the tolerance (see
+/// `a_free_end_laid_out_too_far_to_carry_within_its_tolerance_is_refused`): it is refused,
+/// naming the joint. Near the origin the same bracket lays out.
+#[test]
+fn a_hole_under_a_bend_laid_out_too_far_to_carry_is_refused() {
+    let sheet = bracket_with_base(bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0)), base_with_holes(vec![circle_loop(Vec2::new(60.0, 3.0), 2.0)]));
+    let far = Rigid2::onto(Vec2::ZERO, Vec2::X, Vec2::new(1e12, 0.0), Vec2::X).unwrap_or(Rigid2::IDENTITY);
+    assert!(matches!(develop(&sheet, &[(0, far)]), Err(Refusal::Joint { joint: 0, why: JointRefusal::CutFit })));
+    assert!(develop(&sheet, &[(0, Rigid2::IDENTITY)]).is_ok());
+}
+
+/// The bracket laid out from its base, nothing under its bend.
+fn bracket_flat() -> (Sheet, Development) {
+    let sheet = bracket(bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0)));
+    match develop(&sheet, &[(0, Rigid2::IDENTITY)]) {
+        Ok(dev) => (sheet, dev),
+        Err(e) => panic!("the bracket lays out: {e:?}"),
+    }
+}
+
+/// A slot x 40 to 46 from y `y0` to `y1`.
+fn slot_between(y0: f64, y1: f64) -> Region2 {
+    rect(40.0, y0, 46.0, y1)
+}
+
+/// The bracket's zone's halves meet in its middle, where the sharp lands from both sides: 3 × π/4
+/// = 2.3562 past either tangent line, at y 1.6438. The base's half runs from its tangent line at
+/// y 4, the flange's from the flange's at y 4 − 3π/2 = −0.7124, each a tolerance (1e-3) past it
+/// and past the zone's ends at x 0 and 100.
+#[test]
+fn a_zones_halves_meet_in_its_middle_where_the_sharp_lands() {
+    let (sheet, dev) = bracket_flat();
+    let (mid, tol) = (4.0 - 3.0 * FRAC_PI_4, 1e-3);
+    let half = |b| zone_half(&sheet, &dev, 0, b).map(|h| bounds(&h)).unwrap_or_else(|| panic!("the zone has halves"));
+    let (base, flange) = (half(false), half(true));
+    assert!(near(base.min, Vec2::new(-tol, mid)) && near(base.max, Vec2::new(100.0 + tol, 4.0 + tol)), "the base's: {base:?}");
+    assert!(
+        near(flange.min, Vec2::new(-tol, 4.0 - 3.0 * FRAC_PI_2 - tol)) && near(flange.max, Vec2::new(100.0 + tol, mid)),
+        "the flange's: {flange:?}"
+    );
+}
+
+/// A slot in the base's half of the zone (x 40 to 46, from the base's tangent line at y 4 down to
+/// 3 atan(3/4) = 1.9305 past it) goes back onto the base's surface square through the sheet: its
+/// end lies on the ray atan(3/4) round the bend, which meets the base's surface (R + T) × 3/4 = 3
+/// past the tangent line, at y 1. Its sides, square across the joint, and its end, along it, stay
+/// lines. In the flange's half, a slot as far past the flange's tangent line (y −0.7124) goes back
+/// onto the flange laid flat where the flat has it, 3 past that line toward the base.
+#[test]
+fn a_slot_in_a_zones_half_goes_back_onto_its_panel_square_through_the_sheet() {
+    let (sheet, dev) = bracket_flat();
+    let reach = 3.0 * 0.75_f64.det_atan();
+    let base = out_of_zone(&sheet, &dev, 0, false, &slot_between(4.0 - reach, 4.0)).unwrap_or_else(|e| panic!("{e:?}"));
+    let b = bounds(&base);
+    assert!(near(b.min, Vec2::new(40.0, 1.0)) && near(b.max, Vec2::new(46.0, 4.0)), "{b:?}");
+    assert!(base.outer.segs.iter().all(|s| matches!(s, Seg2::Line { .. })), "{base:?}");
+    let tangent = 4.0 - 3.0 * FRAC_PI_2;
+    let flange = out_of_zone(&sheet, &dev, 0, true, &slot_between(tangent, tangent + reach)).unwrap_or_else(|e| panic!("{e:?}"));
+    let f = bounds(&flange);
+    assert!(near(f.min, Vec2::new(40.0, tangent)) && near(f.max, Vec2::new(46.0, tangent + 3.0)), "{f:?}");
+    assert!(flange.outer.segs.iter().all(|s| matches!(s, Seg2::Line { .. })), "{flange:?}");
+}
+
+/// A round hole in the base's half of the zone (Ø1 at (60, 3)) goes back onto the base's surface
+/// along the rays from the bend's axis: each point of what the base then has, `q` past its
+/// tangent line at y 4, lies on the ray atan(q / 4) round the bend, which the neutral arc puts
+/// 3 atan(q / 4) past the tangent line in the flat, on the hole's circle there. Laid out again with
+/// that hole in its base, the bracket carries it back into the zone, onto the same circle.
+#[test]
+fn a_round_hole_in_a_zones_half_goes_back_onto_its_panel_and_comes_back_into_the_zone() {
+    let (sheet, dev) = bracket_flat();
+    let (c, r) = (Vec2::new(60.0, 3.0), 0.5);
+    let hole = Region2 { outer: circle_loop(c, r).ccw(), holes: Vec::new() };
+    let on_base = out_of_zone(&sheet, &dev, 0, false, &hole).unwrap_or_else(|e| panic!("{e:?}"));
+    let off = |p: Vec2, y: f64| (Vec2::new(p.x, y) - c).len() - r;
+    let pts = outline_points(&on_base);
+    assert!(pts.iter().all(|p| p.y > 1.8 && p.y < 3.4), "on the base under the bend: {pts:?}");
+    for p in &pts {
+        let in_zone = 4.0 - 3.0 * ((4.0 - p.y) / 4.0).det_atan();
+        assert!(off(*p, in_zone).abs() < 1e-3, "({}, {}) lands {} off the circle", p.x, p.y, off(*p, in_zone));
+    }
+    // The base lies in the flat where it is drawn.
+    let zone = only_zone(&bracket_with_base(bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0)), base_with_holes(vec![on_base.outer.clone()])));
+    let [cut] = zone.cuts.as_slice() else { panic!("one cut: {:?}", zone.cuts) };
+    for p in outline_points(cut) {
+        assert!(off(p, p.y).abs() < 2e-3, "({}, {}) is {} off the circle", p.x, p.y, off(p, p.y));
+    }
+}
+
+/// A bend anchored at its tangent lines has no band of its panels under it: its zone has no
+/// halves, and nothing goes back out of it.
+#[test]
+fn a_zone_with_no_band_of_its_panels_under_it_has_no_halves() {
+    let sheet = bracket(bend(FRAC_PI_2, Datum::Tangent, (0.0, 100.0)));
+    let dev = develop(&sheet, &[(0, Rigid2::IDENTITY)]).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(zone_half(&sheet, &dev, 0, false).is_none());
+    assert!(matches!(out_of_zone(&sheet, &dev, 0, false, &slot_between(1.0, 3.0)), Err(JointRefusal::CutFit)));
+}
+
+/// A hole under the bend whose arc, kept as the base has it, starts `gap` off where the carried
+/// side before it ends (the hole x 40 to 46 from y 1 to its tangent line at y 4, its top an arc
+/// over to y 7) is refused where the arc can't be moved onto it and the booleans wouldn't close
+/// the loop: 1e-5 off, though a line's or a cubic's start is moved as far as 2.5e-4 (the
+/// layout's `TEAR_TOL` / 4). Within a rounding it lays out, cut into the zone.
+#[test]
+fn a_hole_under_a_bend_whose_kept_arc_starts_off_its_carried_side_is_refused() {
+    let hole = |gap: f64| Loop2 {
+        segs: vec![
+            Seg2::Line { a: Vec2::new(46.0, 1.0), b: Vec2::new(46.0, 4.0) },
+            // Counter-clockwise from (46, 4) over the top to `gap` short of (40, 4); the base
+            // holds the hole the other way round, so the arc then starts there.
+            Seg2::Arc { center: Vec2::new(43.0 - gap / 2.0, 4.0), radius: 3.0 + gap / 2.0, start: 0.0, sweep: PI },
+            Seg2::Line { a: Vec2::new(40.0, 4.0), b: Vec2::new(40.0, 1.0) },
+            Seg2::Line { a: Vec2::new(40.0, 1.0), b: Vec2::new(46.0, 1.0) },
+        ],
+    };
+    let sheet = |gap: f64| bracket_with_base(bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0)), base_with_holes(vec![hole(gap)]));
+    assert!(matches!(develop(&sheet(1e-5), &[(0, Rigid2::IDENTITY)]), Err(Refusal::Joint { joint: 0, why: JointRefusal::CutFit })));
+    let zone = only_zone(&sheet(1e-12));
+    assert_eq!(zone.cuts.len(), 1, "{:?}", zone.cuts);
+}
+
 /// A bend's zone `w` wide along x from 0 to `len`, its near edge on y = 0.
 fn zone_along_x(len: f64, w: f64) -> Zone {
     Zone {
@@ -1494,6 +1732,7 @@ fn zone_along_x(len: f64, w: f64) -> Zone {
         near: [Vec2::new(0.0, 0.0), Vec2::new(len, 0.0)],
         far: [Vec2::new(0.0, w), Vec2::new(len, w)],
         panels: [0, 1],
+        cuts: Vec::new(),
     }
 }
 

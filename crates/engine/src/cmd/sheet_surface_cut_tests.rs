@@ -6,7 +6,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_derive::json;
-use std::f64::consts::{PI, SQRT_2};
+use std::f64::consts::{FRAC_PI_4, PI, SQRT_2};
 
 use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 
@@ -930,6 +930,32 @@ fn a_drill_through_a_bend_is_cut_as_its_shadow() {
     let removed = simpson(|x: f64| ((r * r - x * x).max(0.0).sqrt() / inside).det_asin(), -r, r, 20000) * T * (2.0 * inside + T);
     let want = v0 - removed;
     assert!((exact_volume(&s) - want).abs() < 1e-5 * removed, "{} vs {want}", exact_volume(&s));
+}
+
+/// The drill through the middle of the bend (see `a_drill_through_a_bend_is_cut_as_its_shadow`)
+/// is the panels' own, as if they had been drawn so: the sheet keeps no cut of its own, and the
+/// plate and the flange each lose the half of its shadow on their side of the bend's middle,
+/// carried back along the bend's rays onto their surfaces under the bend, a notch in from the
+/// sharp. The panels' surfaces are the bend's inside, 10 from its axis, so the sharp lies 10 past
+/// each tangent line, on the ray 45° round, the drill's axis. At `x` along the drill, its half
+/// chord `c = √(4 − x²)` meets the fibers within asin(c / 10) of that ray, which meet the panel's
+/// surface from 10 tan(45° − asin(c / 10)) past its tangent line on: each panel loses
+/// ∫ 10 (1 − tan(45° − asin(c / 10))) dx over the drill's width, alike.
+#[test]
+fn a_drill_through_a_bend_is_cut_from_the_panels_under_it() {
+    let mut s = wide_bend();
+    let areas = |s: &Session| {
+        let Some(sk) = s.model.state().surface_sheets.first().cloned() else { panic!("the plate is a sheet") };
+        (sk.sheet.panels.iter().map(|p| p.region.area()).collect::<Vec<f64>>(), sk.sheet.cuts.len())
+    };
+    let (before, _) = areas(&s);
+    let d = std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 20, "base": [50, 12, 12], "axis": [0, -d, -d], "operation": "cut"}));
+    let (after, cuts) = areas(&s);
+    assert_eq!(cuts, 0, "the sheet keeps no cut of its own");
+    let notch = simpson(|x: f64| 10.0 * (1.0 - (FRAC_PI_4 - ((4.0 - x * x).max(0.0).sqrt() / 10.0).det_asin()).det_tan()), -2.0, 2.0, 20000);
+    let lost: Vec<f64> = before.iter().zip(&after).map(|(b, a)| b - a).collect();
+    assert!(lost.len() == 2 && lost.iter().all(|l| (l - notch).abs() < 1e-4 * notch), "{lost:?} vs {notch} each");
 }
 
 /// A hole drilled square through the plate beside its bend runs on into the bend: one outline
