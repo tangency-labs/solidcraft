@@ -135,6 +135,9 @@ pub struct CallError {
     pub status: Option<i32>,
     /// Why an offset of faces was refused, where the library names one of these causes.
     pub offset: Option<OffsetCause>,
+    /// The face of the body the call was made on that the refusal names, by its index among the
+    /// body's record faces, where the library names one and the adapter can tell which it is.
+    pub face: Option<usize>,
 }
 
 /// Why the kernel refused to move faces (a draft, a shell, an offset of faces), for a caller

@@ -112,8 +112,18 @@ pub(crate) fn ring(app: &mut SolveApp, body: &str, face: usize) {
     }
 }
 
-/// The faces asked for last frame are the ones ringed now; a change is drawn at once.
+/// The faces asked for when the window was last drawn are the ones ringed now; a change is drawn
+/// at once. Only on a frame's first pass, so a layout re-pass keeps what the drawing asked for.
 pub(crate) fn next_frame(app: &mut SolveApp, ctx: &egui::Context) {
+    if ctx.current_pass_index() > 0 {
+        return;
+    }
+    // The app's logic can run more than once between two drawings of the window: only a
+    // drawing asks for faces again, so hand over only after one, or a logic run with nothing
+    // asked in between would take the ring away (it blinked while a row stayed under the pointer).
+    if !std::mem::take(&mut app.viewport.refused_ring_drawn) {
+        return;
+    }
     let next = std::mem::take(&mut app.viewport.refused_ring_next);
     if next != app.viewport.refused_ring {
         app.viewport.refused_ring = next;
