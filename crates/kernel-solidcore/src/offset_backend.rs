@@ -370,7 +370,21 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
                     if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
                         crate::rigor::worded_by_rigor();
                     }
-                    thinner_shell_hint(thickness, &f, first, |t| attempt(t).is_ok())
+                    // a stop during a thinner wall's try ends the search (taken as found) and
+                    // is the answer, not one more wall tried (#34749 review)
+                    let mut stopped = None;
+                    let hint = thinner_shell_hint(thickness, &f, first, |t| match attempt(t) {
+                        Ok(_) => true,
+                        Err(stop @ KernelError::Stopped(_)) => {
+                            stopped = Some(stop);
+                            true
+                        }
+                        Err(_) => false,
+                    });
+                    if let Some(stop) = stopped {
+                        return Err(stop);
+                    }
+                    hint
                 }
                 _ => first,
             };
