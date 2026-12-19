@@ -312,6 +312,10 @@ pub enum PrimitiveFailure {
     /// A wire curve's start or end point is not finite (#30918). [`ErrorKind::InvalidInput`],
     /// status `SM_ERR_INVALID_INPUT`.
     WireCurveEndpointNotFinite,
+    /// A wire curve's arc length could not be proved strictly greater than the B-rep's
+    /// tolerance (#30918). [`ErrorKind::NotWithinTolerance`], status
+    /// `SM_ERR_NOT_WITHIN_TOLERANCE`.
+    WireCurveLengthNotProved,
     /// A wire curve is shorter than the B-rep's tolerance (#30918).
     /// [`ErrorKind::InvalidInput`], status `SM_ERR_INVALID_INPUT`.
     WireCurveTooShort,
@@ -439,7 +443,9 @@ impl PrimitiveFailure {
             | Self::PlanarDifferenceEmpty
             | Self::SphereEdgeNotDropped { .. }
             | Self::TreeLeftNoBrep => SM_ERR_NULL_POINTER,
-            Self::HelixDeviates { .. } => SM_ERR_NOT_WITHIN_TOLERANCE,
+            Self::HelixDeviates { .. } | Self::WireCurveLengthNotProved => {
+                SM_ERR_NOT_WITHIN_TOLERANCE
+            }
             Self::PlaneCannotCover
             | Self::PointNotFinite
             | Self::WireCurveEndpointNotFinite
@@ -514,7 +520,9 @@ impl PrimitiveFailure {
             | Self::SweptFaceNotMade
             | Self::SweptSurfaceNotMade
             | Self::TreeLeftNoBrep => ErrorKind::Failed,
-            Self::HelixDeviates { .. } => ErrorKind::NotWithinTolerance,
+            Self::HelixDeviates { .. } | Self::WireCurveLengthNotProved => {
+                ErrorKind::NotWithinTolerance
+            }
             Self::Missing(_) => ErrorKind::Missing,
             Self::OffsetMakesNoSurface
             | Self::PlanarDifferenceEmpty
@@ -662,6 +670,9 @@ impl core::fmt::Display for PrimitiveFailure {
             ),
             Self::TreeLeftNoBrep => f.write_str("a slot the Boolean tree leaves holds no B-rep"),
             Self::WireCurveEndpointNotFinite => f.write_str("wire curve endpoint is not finite"),
+            Self::WireCurveLengthNotProved => {
+                f.write_str("wire curve length could not be proved greater than tolerance")
+            }
             Self::WireCurveTooShort => f.write_str("wire curve is shorter than tolerance"),
             Self::WireHasNoCurves => f.write_str("a wire requires at least one curve"),
             Self::WireNotConnected => f.write_str("wire curves do not form a connected chain"),

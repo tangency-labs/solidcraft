@@ -2922,6 +2922,46 @@ mod tests {
             matches!(near_below, Err(Error::Refused { .. })),
             "expected Refused for sub-tolerance closed circle, got {near_below:?}"
         );
+        // Length boundary on a line: below tolerance is refused as too short, exact tolerance
+        // (inconclusive rounding bracket straddling tol) is refused with the distinct unproved
+        // refusal rather than constructing an edge of length == tol, and above tolerance succeeds.
+        let tol = 1e-5_f64;
+        let line_below = make_wire(&[SweepCurve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [0.5 * tol, 0.0, 0.0],
+        }]);
+        assert!(
+            matches!(
+                line_below,
+                Err(Error::Refused {
+                    reason: "wire curve is shorter than tolerance",
+                    ..
+                })
+            ),
+            "expected WireCurveTooShort below tolerance, got {line_below:?}"
+        );
+        let line_exact = make_wire(&[SweepCurve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [tol, 0.0, 0.0],
+        }]);
+        assert!(
+            matches!(
+                line_exact,
+                Err(Error::Refused {
+                    reason: "wire curve length could not be proved greater than tolerance",
+                    ..
+                })
+            ),
+            "expected WireCurveLengthNotProved at exact tolerance, got {line_exact:?}"
+        );
+        let line_above = make_wire(&[SweepCurve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [2.0 * tol, 0.0, 0.0],
+        }])
+        .unwrap();
+        let (la_rec, _) = line_above.to_record().unwrap();
+        assert_eq!(la_rec.edges.len(), 1);
+        assert_eq!(la_rec.vertices.len(), 2);
         let gap = make_wire(&[
             SweepCurve::Line {
                 start: [0.0, 0.0, 0.0],
@@ -2939,7 +2979,6 @@ mod tests {
 
         // Closure boundary on single-curve wires matches multi-curve wires: exact endpoint gap
         // <= tol closes (1 vertex), gap > tol stays open (2 vertices).
-        let tol = 1e-5_f64;
         for (label, gap_len, want_vertices) in [
             ("below tol", 0.5 * tol, 1_usize),
             ("equal tol", tol, 1_usize),

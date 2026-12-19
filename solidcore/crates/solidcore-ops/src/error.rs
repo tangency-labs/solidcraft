@@ -2414,6 +2414,7 @@ fn typed(e: SolidError) -> Error {
             Some(
                 PrimitiveFailure::PointNotFinite
                     | PrimitiveFailure::WireCurveEndpointNotFinite
+                    | PrimitiveFailure::WireCurveLengthNotProved
                     | PrimitiveFailure::WireCurveTooShort
                     | PrimitiveFailure::WireHasNoCurves
                     | PrimitiveFailure::WireNotConnected
@@ -2424,6 +2425,9 @@ fn typed(e: SolidError) -> Error {
                 Some(PrimitiveFailure::PointNotFinite) => "point coordinate is not finite",
                 Some(PrimitiveFailure::WireCurveEndpointNotFinite) => {
                     "wire curve endpoint is not finite"
+                }
+                Some(PrimitiveFailure::WireCurveLengthNotProved) => {
+                    "wire curve length could not be proved greater than tolerance"
                 }
                 Some(PrimitiveFailure::WireCurveTooShort) => "wire curve is shorter than tolerance",
                 Some(PrimitiveFailure::WireHasNoCurves) => "a wire requires at least one curve",
