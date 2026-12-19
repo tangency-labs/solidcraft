@@ -212,6 +212,15 @@ impl ExactSurface {
         self.0.project_with(starts, vec3(p), near, accept)
     }
 
+    /// Whether the line through the point nearest `p` (within `accept`) square to `along` in the
+    /// tangent plane is a straight line of the surface by its form: any line of a plane, a ruling
+    /// of a cylinder, a cone or a spline straight one way where `along` is square to it within
+    /// `tilt` ([`SurfaceEval::straight_square_to`]). False where `p` is not on the surface.
+    pub fn straight_square_to(&self, p: Vec3, along: Vec3, accept: f64, tilt: f64) -> bool {
+        self.project(p, None, accept)
+            .is_some_and(|[u, v]| self.0.straight_square_to(u, v, vec3(along), tilt))
+    }
+
     /// Whether moving along each direction at `uv` leaves the point where it is (a pole).
     pub fn pole(&self, uv: [f64; 2]) -> Result<[bool; 2], EvalError> {
         self.0.pole(uv)

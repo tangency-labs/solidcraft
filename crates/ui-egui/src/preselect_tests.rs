@@ -4052,7 +4052,21 @@ fn extend_dialog_builds_a_law_extension_at_an_angle_and_reopens_it() {
     assert_eq!(tangent["mode"], "tangent");
     assert!(tangent.get("angle").is_none(), "only a law extension takes an angle: {tangent}");
 
-    choose_in(&mut h, "Type", "ui.extend_law");
+    // Perpendicular: a law strip at a right angle, Flip turning it to the other side; no Angle
+    // or Continuity row.
+    choose_in(&mut h, "Type", "ui.extend_perpendicular");
+    assert_eq!(extend_values(&h).2, crate::dialogs_surface::EXTEND_PERPENDICULAR);
+    assert!(crate::scenario::rect_of("dialog:row:Angle").is_none() && crate::scenario::rect_of("dialog:row:Continuity").is_none());
+    let (_, square) = sent(&h);
+    assert_eq!((&square["mode"], &square["angle"]), (&json!("law"), &json!("90 deg")), "{square}");
+    if let Some(Dialog { kind: Kind::Surface(crate::dialogs_surface::Surf::Extend { flip, .. }), .. }) = &mut h.app.dialog {
+        *flip = true;
+    }
+    h.frames(2);
+    let (_, flipped) = sent(&h);
+    assert_eq!(flipped["angle"], "-90 deg", "{flipped}");
+
+    choose_in(&mut h, "Type", "ui.angle");
     assert_eq!(extend_values(&h).2, crate::dialogs_surface::EXTEND_LAW);
     assert!(crate::scenario::rect_of("dialog:row:Angle").is_some(), "Law shows its Angle");
     assert!(crate::scenario::rect_of("dialog:row:Continuity").is_none(), "and no Continuity row");
@@ -4180,7 +4194,7 @@ fn extend_dialog_takes_a_law_extension_up_to_a_face() {
     h.app.run("solid.box", json!({"corner":[30,-5,2],"length":5,"width":20,"height":10,"body_name":"Block"})).unwrap();
     h.frames(2);
     open_extend_on(&mut h, Vec3::new(10.0, 5.0, 0.0));
-    choose_in(&mut h, "Type", "ui.extend_law");
+    choose_in(&mut h, "Type", "ui.angle");
     type_extend(&mut h, "10 mm", "30 deg");
     choose_in(&mut h, "Extent Type", "ui.to_object");
     let pick = crate::dialogs::face_sel_on(&h.app.session, Some("Block"), Vec3::new(32.5, 5.0, 2.0)).expect("the box's bottom face");
@@ -4205,7 +4219,7 @@ fn extend_dialog_takes_a_law_extension_up_to_a_face() {
 }
 
 /// What a law extension can't build is refused with the command's reason, shown in the window,
-/// and the design stays as it was: an angle of 90° (the strip would stand square to the surface).
+/// and the design stays as it was: an angle of 100°, past the right angle.
 /// 30° then builds, and the reason goes.
 #[test]
 fn extend_dialog_shows_why_a_law_extension_is_refused_and_leaves_the_design() {
@@ -4229,8 +4243,8 @@ fn extend_dialog_shows_why_a_law_extension_is_refused_and_leaves_the_design() {
     let before = h.app.session.doc.to_json();
     let count = h.app.session.doc.features.len();
     open_extend_on(&mut h, Vec3::new(10.0, 5.0, 0.0));
-    choose_in(&mut h, "Type", "ui.extend_law");
-    type_extend(&mut h, "5 mm", "90 deg");
+    choose_in(&mut h, "Type", "ui.angle");
+    type_extend(&mut h, "5 mm", "100 deg");
     h.step(&json!({"widget":"OK"})).unwrap();
     let error = reason(&mut h);
     assert!(error.as_deref().is_some_and(|e| e.contains("90")), "the reason shows: {error:?}");

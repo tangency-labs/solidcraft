@@ -3,8 +3,9 @@
 //! surface it is built as. Each strip has an edge (its base curve) and a far edge, with one
 //! parameter between them, joined by straight rulings.
 //!
-//! - The angle: the law extension's angle to the surface, `±`[`ANGLE_LIMIT`] at most, as the
-//!   angle from the surface's normal a ruled surface takes ([`ruling_angle`]).
+//! - The angle: the law extension's angle to the surface, `±`[`ANGLE_LIMIT`] (a right angle:
+//!   perpendicular to the surface) at most, as the angle from the surface's normal a ruled
+//!   surface takes ([`ruling_angle`]).
 //! - Folding: where the far edge runs against the edge (or stands still), the rulings between
 //!   have crossed and the strip overlaps itself ([`folds`], [`strip_folds`] at
 //!   [`FOLD_SAMPLES`] parameters).
@@ -18,9 +19,14 @@
 
 use crate::geom::vector3d::Vec3;
 
-/// The largest law-extension angle (radians, either way) short of a right angle: at 90° the
-/// strip would stand along the surface's normal, no longer an extension of it.
-pub const ANGLE_LIMIT: f64 = std::f64::consts::FRAC_PI_2 - 1e-6;
+/// The largest law-extension angle (radians, either way): a right angle, where the strip stands
+/// along the surface's normal (a perpendicular extension). An angle past it within
+/// [`ANGLE_ROUNDING`] (a right angle typed in degrees and converted) is taken as the right angle.
+pub const ANGLE_LIMIT: f64 = std::f64::consts::FRAC_PI_2;
+
+/// How far past [`ANGLE_LIMIT`] (radians) an angle is still taken as the right angle: the
+/// rounding of a right angle converted from degrees, with room to spare.
+pub const ANGLE_ROUNDING: f64 = 1e-12;
 
 /// How near its rulings' ends a law strip's far edge passes, in parts of the body's size and the
 /// strip's length together ([`far_tolerance`]).
@@ -40,10 +46,12 @@ pub const MAX_HALVINGS: usize = 6;
 /// The angle from the surface's normal, turned away from the face, that a ruled surface takes
 /// for a law extension at `angle` to the surface (0: tangent to it, positive toward the side the
 /// face's normal points to): `π/2 − angle`. `None` for an angle that is not finite or lies past
-/// `±`[`ANGLE_LIMIT`].
+/// `±`[`ANGLE_LIMIT`] by more than [`ANGLE_ROUNDING`]; within it, the right angle itself (0 or
+/// `π` from the normal: along it, or against it).
 #[must_use]
 pub fn ruling_angle(angle: f64) -> Option<f64> {
-    (angle.is_finite() && angle.abs() <= ANGLE_LIMIT).then_some(std::f64::consts::FRAC_PI_2 - angle)
+    (angle.is_finite() && angle.abs() <= ANGLE_LIMIT + ANGLE_ROUNDING)
+        .then(|| std::f64::consts::FRAC_PI_2 - angle.clamp(-ANGLE_LIMIT, ANGLE_LIMIT))
 }
 
 /// How near its rulings' ends the far edge of a law strip `length` long, on a body of `size`,
@@ -143,8 +151,17 @@ mod tests {
         assert_eq!(ruling_angle(0.0), Some(FRAC_PI_2));
         assert_eq!(ruling_angle(FRAC_PI_6), Some(FRAC_PI_2 - FRAC_PI_6));
         assert_eq!(ruling_angle(-FRAC_PI_3), Some(FRAC_PI_2 + FRAC_PI_3));
-        assert!(ruling_angle(ANGLE_LIMIT).is_some());
-        for a in [FRAC_PI_2, -FRAC_PI_2, 2.0, f64::NAN, f64::INFINITY] {
+        // A right angle stands along the normal, either way: perpendicular to the surface.
+        assert_eq!(ruling_angle(FRAC_PI_2), Some(0.0));
+        assert_eq!(ruling_angle(-FRAC_PI_2), Some(std::f64::consts::PI));
+        assert_eq!(ruling_angle(90f64.to_radians() + 1e-15), Some(0.0));
+        for a in [
+            FRAC_PI_2 + 1e-6,
+            -FRAC_PI_2 - 1e-6,
+            2.0,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
             assert_eq!(ruling_angle(a), None, "{a}");
         }
     }
