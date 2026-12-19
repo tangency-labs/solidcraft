@@ -142,26 +142,7 @@ pub fn geodesic_offset(
                 ends.push(end);
                 tangents.push(tangent);
             }
-            // Past the curve's radius of curvature on the surface the geodesics cross and the
-            // ends run back against the curve's direction carried to them: the offset folds
-            // over itself. (Each chord against the carried tangents at its own ends, in the
-            // tangent planes there: on a curved surface the source's tangent can point anywhere
-            // at the far end.)
-            let back = ends
-                .windows(2)
-                .zip(tangents.windows(2))
-                .any(|(e, t)| match (e, t) {
-                    ([p, q], [a, b]) => {
-                        let chord = *q - *p;
-                        chord.dot(*a) < 0.0 || chord.dot(*b) < 0.0
-                    }
-                    _ => false,
-                });
-            if back {
-                return Err(invalid(
-                    "the offset folds over itself: the distance is past the curve's radius of curvature on the surface",
-                ));
-            }
+            unfolded(&ends, &tangents)?;
             Ok((params, ends))
         },
         |t| Ok(shoot.end_at(t)?.0),
@@ -169,10 +150,34 @@ pub fn geodesic_offset(
     )
 }
 
+/// Refused where neighbouring `ends` run back against the curve's direction carried to them
+/// (`tangents`): past the curve's radius of curvature on the surface the geodesics cross and the
+/// offset folds over itself. (Each chord against the carried tangents at its own ends, in the
+/// tangent planes there: on a curved surface the source's tangent can point anywhere at the far
+/// end.)
+pub(crate) fn unfolded(ends: &[Point3], tangents: &[Vec3]) -> Result<()> {
+    let back = ends
+        .windows(2)
+        .zip(tangents.windows(2))
+        .any(|(e, t)| match (e, t) {
+            ([p, q], [a, b]) => {
+                let chord = *q - *p;
+                chord.dot(*a) < 0.0 || chord.dot(*b) < 0.0
+            }
+            _ => false,
+        });
+    if back {
+        return Err(invalid(
+            "the offset folds over itself: the distance is past the curve's radius of curvature on the surface",
+        ));
+    }
+    Ok(())
+}
+
 /// The parameters of `count` stations evenly spread over `ivl`, its ends included: where
 /// [`geodesic_offset`] shoots its geodesics.
 #[allow(clippy::cast_precision_loss)] // at most MAX_STATIONS
-fn station_params(ivl: &Extent1d, count: usize) -> Vec<f64> {
+pub(crate) fn station_params(ivl: &Extent1d, count: usize) -> Vec<f64> {
     let steps = count.saturating_sub(1) as f64;
     (0..count).map(|i| ivl.evaluate(i as f64 / steps)).collect()
 }
@@ -223,7 +228,7 @@ fn gap_at_quarters(
 /// the middle of every span against `truth` there, the stations doubled from
 /// [`FIRST_STATIONS`] while the worst is past `tolerance` (at most [`MAX_STATIONS`]): the one
 /// fit [`geodesic_offset`] and [`geodesic_from`] make.
-fn fitted(
+pub(crate) fn fitted(
     k: &Kernel,
     mut stations: impl FnMut(usize) -> Result<(Vec<f64>, Vec<Point3>)>,
     mut truth: impl FnMut(f64) -> Result<Point3>,

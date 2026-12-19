@@ -584,7 +584,10 @@ fn offset_curve_runs_over_a_chain_of_three_faces() {
 /// z = 5 (along y). The plane's left edge offset 25 crosses onto the cylinder 5 along it (the
 /// vertical line through (20 + 10 sin 0.5, 10 − 10 cos 0.5)) only where its geodesic, the line
 /// at the station's height, misses the hole: z outside (3, 7). The stations that run over the
-/// hole leave, so the offset is cut there instead of crossing through it.
+/// hole leave, so the offset is cut there instead of crossing through it. Each leg is read at
+/// 32 points along its 20 mm, so a chord of the hole shorter than 20 / 32 = 0.625 mm may slip
+/// between them: 2 √(4 − (5 − z)²) < 0.625 for |5 − z| > 1.9754, so each run ends between
+/// z = 3 and 3.0246 (and 6.9754 and 7), 6 to 6.049 mm in all.
 #[test]
 fn offset_curve_does_not_cross_a_smooth_edge_through_a_hole() {
     let mut s = crate::session();
@@ -608,9 +611,9 @@ fn offset_curve_does_not_cross_a_smooth_edge_through_a_hole() {
     let pts = wire_points(&s, &r, 32);
     for p in pts.iter().flatten() {
         assert!((p.x - x).abs() < 1e-3 && (p.y - y).abs() < 1e-3, "{p:?} {r}");
-        // nothing behind the hole; its run ends found to within a sample of a leg (20 / 32)
-        assert!(!(3.7..=6.3).contains(&p.z), "{p:?} {r}");
+        // nothing behind the hole
+        assert!(!(3.03..=6.97).contains(&p.z), "{p:?} {r}");
     }
     let total: f64 = pts.iter().map(|p| length(p)).sum();
-    assert!((4.6..=6.0 + 1e-3).contains(&total), "{total} {r}");
+    assert!((6.0 - 1e-3..=6.05).contains(&total), "{total} {r}");
 }

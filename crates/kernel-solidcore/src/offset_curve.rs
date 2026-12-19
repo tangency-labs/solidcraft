@@ -251,7 +251,8 @@ pub fn offset_on_face_to(
             out
         }
     };
-    let inside = |p: Vec3| ons.iter().any(|o| o.inside(p));
+    // the offset is fitted within `tolerance` of the surface: a point that near a face is on it
+    let inside = |p: Vec3| ons.iter().any(|o| o.inside_near(p, tolerance));
     let mut out = FaceOffset { curves: Vec::new(), deviation: 0.0, clipped: false, edge_at, stopped_at: Vec::new() };
     for s in sources {
         let made = match region.offset(&s, s.range, distance, tolerance, None) {
@@ -523,7 +524,13 @@ impl OnFace<'_> {
     }
 
     fn inside(&self, p: Vec3) -> bool {
-        self.trims.uv_of(p, self.accept).is_some_and(|uv| self.trims.contains(uv, self.eps))
+        self.inside_near(p, 0.0)
+    }
+
+    /// [`Self::inside`] for a point that may lie off the surface by `near` too (an offset fitted
+    /// within that tolerance).
+    fn inside_near(&self, p: Vec3, near: f64) -> bool {
+        self.trims.uv_of(p, self.accept.max(near)).is_some_and(|uv| self.trims.contains(uv, self.eps))
     }
 
     /// Refused unless the curve lies on the face at every sample.
