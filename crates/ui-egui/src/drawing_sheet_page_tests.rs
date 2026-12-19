@@ -3586,6 +3586,76 @@ fn a_drag_of_a_view_and_a_note_shows_each_thing_where_the_move_puts_it() {
     }
 }
 
+/// A view's sketch goes as its view goes in a drag's preview (#30731), though no object of it is on
+/// the sheet: the front view and a note dragged, the right view lined up with the front view follows
+/// it up and down, and the right view's sketch, with no strokes yet, goes the same way as the right view.
+#[test]
+fn a_sketch_on_a_view_that_follows_a_dragged_view_goes_with_it() {
+    let (mut h, front) = plate_sheet();
+    let decode = solidcraft_engine::doc::ids::decode;
+    let front = decode(&front).unwrap();
+    let note = h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [300, 230], "content": "DEBURR"})).unwrap();
+    let note = decode(note["note"].as_str().unwrap()).unwrap();
+    let right = h.app.session.drawing("drawing.inspect").unwrap().views.iter().map(|v| v.id).find(|&id| id != front).unwrap();
+    let made = h.app.run("drawing.sketch.create", json!({"owner": solidcraft_engine::doc::ids::encode(right)})).unwrap();
+    let sketch = decode(made["sketch"].as_str().unwrap()).unwrap();
+    let d = (**h.app.session.drawing("drawing.inspect").unwrap()).clone();
+    // The sheet's objects, as the drag passes them: a view that only follows is found among them.
+    let objects = drawing_scene::extract(&mut h.app.session, d.sheets[0].id).unwrap().objects;
+    let shown = view_tools::preview_moves(&d, &objects, &[front, note], Vec2::new(30.0, -20.0));
+    let shift = |object: u64| shown.iter().find(|(_, group)| group.contains(&object)).map(|(went, _)| *went);
+    let followed = shift(right).expect("the right view follows the front view");
+    assert_eq!(followed.x, 0.0, "the right view keeps to its free axis: {followed:?}");
+    assert_eq!(shift(sketch), Some(followed), "the right view's sketch goes with it");
+}
+
+/// A centre mark is never moved by itself, so a drag's preview shows it only as its view goes
+/// (#30731), as the release moves it. With the right view and the front view's centre mark dragged,
+/// the front view stays and so does its mark; with the front view and its mark, the mark goes with
+/// the front view.
+#[test]
+fn a_dragged_centre_mark_is_shown_going_only_as_its_view_goes() {
+    let (mut h, front) = holed_plate_dimensioning();
+    let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_mark"));
+    h.frames(4);
+    click_paper(&mut h, 143.0, 180.0);
+    let d = (**h.app.session.drawing("drawing.inspect").unwrap()).clone();
+    let mark = d.centre_marks.first().expect("the hole's edge is marked").id;
+    let right = d.views.iter().map(|v| v.id).find(|&id| id != front).unwrap();
+    let way = Vec2::new(30.0, -20.0);
+    let shift = |shown: &[(Vec2, Vec<u64>)], object: u64| shown.iter().find(|(_, group)| group.contains(&object)).map(|(went, _)| *went);
+    let shown = view_tools::preview_moves(&d, &[], &[right, mark], way);
+    assert_eq!(shift(&shown, front), None, "the front view isn't moved");
+    assert_eq!(shift(&shown, mark), None, "nor its centre mark, dragged or not");
+    let shown = view_tools::preview_moves(&d, &[], &[front, mark], way);
+    assert_eq!(shift(&shown, mark), shift(&shown, front), "the mark goes with the front view");
+    assert!(shift(&shown, mark).is_some());
+}
+
+/// A balloon on a view that keeps to its free axis is shown as that view goes, and so is its arrow
+/// (#30731): with the right view and its balloon dragged across and down, the right view goes only
+/// down, and the arrow's head goes with the balloon and its tip with the view, not the whole way.
+#[test]
+fn a_balloon_arrow_is_shown_as_far_as_its_balloon_and_view_go() {
+    let (mut h, part) = ballooned_plate();
+    let encode = solidcraft_engine::doc::ids::encode;
+    let front = h.app.session.drawing("drawing.inspect").unwrap().views[0].id;
+    h.app.run("drawing.view.projected", json!({"parent": encode(front), "side": "right"})).unwrap();
+    let right = h.app.session.drawing("drawing.inspect").unwrap().views.iter().map(|v| v.id).find(|&id| id != front).unwrap();
+    let params = json!({"view": encode(right), "edge": {"point": [100, 40, 0], "path": [part]}, "at": [-40, -30]});
+    let added = h.app.run("drawing.balloon.add", params).unwrap();
+    let balloon = solidcraft_engine::doc::ids::decode(added["balloon"].as_str().unwrap()).unwrap();
+    let d = (**h.app.session.drawing("drawing.inspect").unwrap()).clone();
+    let way = Vec2::new(30.0, -20.0);
+    let shown = view_tools::preview_moves(&d, &[], &[right, balloon], way);
+    let went = shown.iter().find(|(_, group)| group.contains(&right)).map(|(went, _)| *went).unwrap();
+    assert_ne!(went, way, "the right view keeps to its free axis");
+    let tip = Vec2::new(200.0, 150.0);
+    let head = d.view_centre(right).unwrap() + Vec2::from(d.balloons.by_id(balloon).unwrap().at);
+    assert_eq!(view_tools::balloon_arrow(&d, &shown, balloon, tip), Some([tip + went, head + went]));
+}
+
 /// A selection with a view in it, dragged, runs nothing until the pointer lets go (#30731). No frame
 /// of the drag runs a command or makes the sheet again, and each group it shows (the note dragged
 /// with the view; the front view with its dimension; the right view lined up with it) keeps the

@@ -206,22 +206,36 @@ pub(super) fn preview_moves(drawing: &Drawing, objects: &[SheetObject], owners: 
     let mut whole = Vec::new();
     let mut with: BTreeMap<u64, Vec<u64>> = went.keys().map(|&view| (view, Vec::new())).collect();
     let mut seen = BTreeSet::new();
-    for object in objects.iter().map(|o| o.object).chain(owners.iter().copied()) {
+    // A view's sketches too, by the drawing's own list: one with no strokes has no object on the sheet.
+    let sketches = drawing.sketches.iter().filter(|sketch| sketch.owner.view().is_some_and(|view| went.contains_key(&view))).map(|sketch| sketch.id);
+    for object in objects.iter().map(|o| o.object).chain(owners.iter().copied()).chain(sketches) {
         if !seen.insert(object) {
             continue;
         }
         // What sits on a view that moved goes with it, unless it is dragged itself and its view only
-        // followed: then it goes the whole way, as the move makes up the rest.
+        // followed: then it goes the whole way, as the move makes up the rest. What a move never
+        // takes by itself (a centre mark, a sketch) only ever goes as its view goes.
+        let alone = drawing.never_moved_alone(object);
         let under = drawing.view_under(object).filter(|view| went.contains_key(view));
         let goes_with =
-            if went.contains_key(&object) { Some(object) } else { under.filter(|view| !dragged.contains(&object) || listed.contains(view)) };
+            if went.contains_key(&object) { Some(object) } else { under.filter(|view| alone || !dragged.contains(&object) || listed.contains(view)) };
         match goes_with.and_then(|view| with.get_mut(&view)) {
             Some(group) => group.push(object),
-            None if dragged.contains(&object) => whole.push(object),
+            None if dragged.contains(&object) && !alone => whole.push(object),
             None => {}
         }
     }
     std::iter::once((way, whole)).chain(with.into_iter().filter_map(|(view, group)| Some((*went.get(&view)?, group)))).collect()
+}
+
+/// The arrow of balloon `id` with its tip at `tip` on paper, as a preview's `groups`
+/// ([`preview_moves`]) show it: its head goes as the group that holds the balloon goes, and its tip,
+/// on the part, as its view goes.
+pub(super) fn balloon_arrow(drawing: &Drawing, groups: &[(Vec2, Vec<u64>)], id: u64, tip: Vec2) -> Option<[Vec2; 2]> {
+    let balloon = drawing.balloons.by_id(id)?;
+    let head = drawing.view_centre(balloon.view).ok()? + Vec2::from(balloon.at);
+    let shift = |object: u64| groups.iter().find(|(_, group)| group.contains(&object)).map_or(Vec2::ZERO, |(went, _)| *went);
+    Some([tip + shift(balloon.view), head + shift(id)])
 }
 
 /// What a drag from `hit` moves.
@@ -572,9 +586,9 @@ impl Canvas<'_> {
         let page = &app.drawing_workspace.page;
         let owners: Vec<u64> = items.iter().filter_map(|(item, _)| if let Dragged::Drawing(id) = item { Some(*id) } else { None }).collect();
         let labels: Vec<u64> = items.iter().filter_map(|(item, _)| if let Dragged::Label(view) = item { Some(*view) } else { None }).collect();
+        let groups = preview_moves(self.drawing, self.objects, &owners, way);
         if let Some(marks) = &page.marks {
             let ppp = self.painter.ctx().pixels_per_point();
-            let groups = preview_moves(self.drawing, self.objects, &owners, way);
             for (slot, (went, group)) in groups.iter().enumerate() {
                 let shifted = OnScreen { target: self.at.target - *went, ..self.at };
                 let visible = shifted.visible(self.painter.clip_rect());
@@ -598,8 +612,8 @@ impl Canvas<'_> {
             match item {
                 Dragged::Drawing(id) => {
                     let tip = self.balloons.iter().find(|state| state.balloon == *id).and_then(|state| state.tip_mm);
-                    if let (Some((_, at)), Some(tip)) = (balloon(*id), tip) {
-                        self.painter.line_segment([self.at.screen(tip), self.at.screen(at + way)], arrow);
+                    if let Some([tip, head]) = tip.and_then(|tip| balloon_arrow(self.drawing, &groups, *id, tip)) {
+                        self.painter.line_segment([self.at.screen(tip), self.at.screen(head)], arrow);
                     }
                 }
                 // `from` is where the tip was when the drag began, before any of the way moved: the
