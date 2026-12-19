@@ -83,6 +83,12 @@ macro_rules! design_preferences {
             /// viewer can move each part on its own (#5296). Off: every body under the root in world
             /// coordinates, named as the model names it, as SolidCraft 0.40 wrote it.
             glb_export_hierarchy: bool = true, PAGE_DESIGN => check_id_help("ui.glb_export_hierarchy", "ui.glb_export_hierarchy_help");
+            /// Viewport grid level `0` tracks the open design's length unit ([`grid_units`] when off).
+            grid_match_design_unit: bool = true, PAGE_DESIGN;
+            /// How many minor grid steps between major lines (default 10); at least 2.
+            grid_subdivisions: u32 = 10, PAGE_DESIGN, accept(2..=1000);
+            /// Viewport grid level `0` spacing unit when [`grid_match_design_unit`] is off: one of [`UNITS`].
+            grid_units: String = "mm".into(), PAGE_DESIGN;
             /// A STEP part SMLib's check fails is healed of its tolerance-scale defects (edges shorter
             /// than their tolerance, slivers between coincident edges, curve pieces of no length) in the
             /// background once it is imported, and Repair heals a part first (#17689). Off: the part
@@ -144,6 +150,10 @@ macro_rules! design_preferences {
             /// How the offer is made for a file whose header names no program known to save Y up: a note
             /// over the view (the default), the dialog, or nothing (#7717).
             stand_up_unknown: StandUpUnknown = StandUpUnknown::default(), PAGE_DESIGN;
+            /// STEP assembly export keeps the `:1`, `:2`, ... occurrence index suffix on exported
+            /// occurrence names (the default). Off omits the trailing `:n` suffix so downstream
+            /// CAE/EM tools see clean base names (#31153).
+            step_export_instance_suffix: bool = true, PAGE_DESIGN => check_id_help("ui.step_export_instance_suffix", "ui.step_export_instance_suffix_help");
             /// Up/Down and the wheel over a focused value field step its plain number (`value_step`,
             /// #2320). Off by default: the keys move the text cursor and the wheel scrolls, as before.
             step_values: bool = false, PAGE_DESIGN => check_id("ui.step_values");

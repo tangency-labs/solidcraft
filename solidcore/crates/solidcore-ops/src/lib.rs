@@ -130,6 +130,8 @@ pub mod provenance;
 pub mod pull_side;
 pub mod query;
 pub mod rational_rim;
+/// The log of the construction paths each blend tries (feature `attempts`; off, nothing).
+pub use solidcore::attempts;
 #[doc(hidden)]
 pub use solidcore::eval::ray_spline;
 #[doc(hidden)]
@@ -189,12 +191,15 @@ pub use blend::chamfer_sides_ordered_with;
 pub use blend::chamfer_sides_with;
 pub use blend::edge_faces_along;
 pub use blend::edge_faces_along_ordered;
+pub use blend::edges_kept;
 pub use blend::edges_share_wedge;
 pub use blend::fill_past_rim;
 pub use blend::fill_past_rim_ordered;
 pub use blend::fillet_variable;
 pub use blend::fillet_variable_chain_from;
+pub use blend::fillet_variable_chain_from_section;
 pub use blend::fillet_variable_from;
+pub use blend::fillet_variable_from_section;
 pub use blend::fillet_variable_from_with;
 pub use blend::fillet_variable_ordered;
 pub use blend::fillet_variable_ordered_with;
@@ -228,11 +233,13 @@ pub use blend::Hole;
 pub use blend::HoleEdge;
 pub use blend::RimBound;
 pub use blend::Room;
+pub use blend::RoundSection;
 pub use blend::SetBack;
 pub use blend::StepCause;
 pub use blend::StepFailure;
 pub use blend::Turn;
 pub use blend::FIT_CANDIDATES;
+pub use blend::{chamfers_as_before, ChamfersAsBeforeScope};
 pub use body::backward_sheet_faces;
 pub use body::make_box;
 pub use body::make_cone;
