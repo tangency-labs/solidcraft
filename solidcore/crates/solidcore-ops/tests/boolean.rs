@@ -15421,6 +15421,82 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
     );
 }
 
+/// #34101: a cone frustum (`make_cone([0,0,0], 4, 1, 6)`, radius 4 at z = 0 to 1 at z = 6)
+/// and a rod of radius 1 and length 3 lying on it along one ruling (axis parallel to the
+/// ruling through (0, 4, 0), one radius off it), united into two solids touching along the
+/// ruling, then cut by z >= 3 or z >= 2. The ruling split the rod's wall into two faces with
+/// an edge on the cone's face; the split point where the cut's circle crossed that edge was
+/// classified on the rod's edge instead of the cone's face, so neither half of the circle
+/// was imprinted, and the cut removed the whole cone, leaving one solid of 1.354π. The union is
+/// the two volumes added, 42π + 3π = 45π. Below z = 3: the frustum from radius 4 to 2.5,
+/// π·3·(16 + 10 + 6.25)/3 = 32.25π, and the rod below the plane, 1.354101966π (its
+/// circular slices across the axis, each less the segment above the plane, integrated along
+/// its length); below z = 2: π·2·(16 + 12 + 9)/3 = 24.666666667π and 0.258940202π. The
+/// part kept by an intersection is the union less the part below. Each result is two solids
+/// that only touch. The rod turned by -1e-5 about the ruling (crossing the cone's face there
+/// at that angle instead of lying on it) lost the cone too at z >= 2, and has the same
+/// result.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test operands, not ops computing geometry
+fn cone_united_with_tangent_rod_cut_keeps_both_solids() {
+    all_fixes();
+    let inv_sqrt5 = 1.0 / 5.0_f64.sqrt();
+    // the ruling's direction (up the cone), the cone's outward normal there, and their
+    // cross product's partner along x: a right-handed frame x, n, d
+    let d = [0.0, -inv_sqrt5, 2.0 * inv_sqrt5];
+    let n = [0.0, 2.0 * inv_sqrt5, inv_sqrt5];
+    let p0 = [0.0, 4.0 + 1.5 * d[1], 1.5 * d[2]];
+    let union = |turn: f64| {
+        // turned about the ruling by `turn`: x -> x cos + n sin, n -> n cos - x sin
+        let (s, c) = det::sin_cos(turn);
+        let x = [c, s * n[1], s * n[2]];
+        let n = [-s, c * n[1], c * n[2]];
+        let o = [p0[0] + n[0], p0[1] + n[1], p0[2] + n[2]];
+        let cone = make_cone([0.0, 0.0, 0.0], 4.0, 1.0, 6.0).unwrap();
+        let rod = solidcore_ops::make_cylinder([0.0, 0.0, 0.0], 1.0, 3.0).unwrap();
+        rod.transform(&[
+            [x[0], x[1], x[2], 0.0],
+            [n[0], n[1], n[2], 0.0],
+            [d[0], d[1], d[2], 0.0],
+            [o[0], o[1], o[2], 1.0],
+        ])
+        .unwrap();
+        let u = boolean(cone, rod, BooleanOp::Union).unwrap().unwrap();
+        assert!(u.check(CheckLevel::All).unwrap().is_valid(), "turn {turn}");
+        assert!(
+            near(volume(&u), 45.0 * PI),
+            "turn {turn}: union vol={}",
+            volume(&u)
+        );
+        u
+    };
+
+    for turn in [0.0, -1e-5] {
+        for (z_cut, below) in [(3.0, 33.604_101_966 * PI), (2.0, 24.925_606_869 * PI)] {
+            for (op, want) in [
+                (BooleanOp::Subtract, below),
+                (BooleanOp::Intersect, 45.0 * PI - below),
+            ] {
+                let cutter = make_box([-10.0, -10.0, z_cut], [20.0, 20.0, 10.0]).unwrap();
+                let at = format!("turn {turn} z >= {z_cut} {op:?}");
+                let cut = boolean(union(turn), cutter, op)
+                    .unwrap_or_else(|e| panic!("{at}: {e:?}"))
+                    .unwrap();
+                let report = cut.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{at}: {}", report.text);
+                let v = volume(&cut);
+                assert!(
+                    (v - want).abs() <= 1e-6 * want,
+                    "{at}: vol={} pi, want {} pi",
+                    v / PI,
+                    want / PI
+                );
+                assert_eq!(cut.solid_count().unwrap(), 2, "{at}");
+            }
+        }
+    }
+}
+
 /// #32800: inward Viviani cylinder cut from a sphere at scale 1000 (`R = 10_000`, `r = 5_000`,
 /// cylinder centred at `(r + g, 0, 0)` with `g = -0.00002`). Both sphere poles lie `|g|` inside
 /// the cylinder, and the intersection curve passes `|g|` from each pole on the `-x` side.
@@ -15832,6 +15908,51 @@ fn a_wedge_a_hair_steep_is_cut_or_empty_never_refused() {
             }
         }
     }
+}
+
+/// Forms QA's join: a thickened Form surfaced on a box's top face (box 60 x 40 x 20 about
+/// z = 10, the Form's cage raised 10-18 mm inside, thickened 3 mm) united with the box, both as
+/// SolidCraft hands them over (records). The Form's rim is the limit curve of its cage's edge:
+/// on z = 20 along the long sides, rounded in at the corners, where each corner patch is a
+/// triangle collapsed to a point at `u = 0` whose side `v = 1` is the rim, and lifting off the
+/// plane past the box's ends. So the two bodies only touch, along curves in z = 20, and the
+/// union is both of them: V = 60 x 40 x 20 + V(Form), the Form's own volume as the kernel
+/// measures it.
+///
+/// The merge projects the rim edge onto a corner patch, and the drop started at the patch's
+/// pole with the pole's own `v` (0.553), the next control point on the pole a hair away, then
+/// turned to the rim's `v = 1`: a trim whose first two control points coincide with a cusp
+/// (`SmBSplineCurve` tests 3 and 13), refused by the check of the body read back from its
+/// record, and a union that took 8.6 s. The trim's ends on the pole now run straight into it
+/// (`topology::edgeuse::p3::straighten_pole_ends`).
+#[test]
+fn a_form_resting_on_a_box_joins_with_trims_that_run_straight_into_its_corner_poles() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let gz: &[u8] = include_bytes!("data/forms_join_rim_on_face.bodies.json.gz");
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(gz)
+        .read_to_string(&mut text)
+        .unwrap();
+    let mut records: Value = serde_json::from_str(&text).unwrap();
+    let mut body = |name: &str| {
+        let record: solidcore_record::brep::Brep =
+            serde_json::from_value(records[name].take()).unwrap();
+        Body::from_record(&record, true).unwrap().0
+    };
+    let (block, form) = (body("b2"), body("b86"));
+    let (v_box, v_form) = (block.volume(1e-10).unwrap(), form.volume(1e-10).unwrap());
+    assert!((v_box - 48_000.0).abs() <= 1e-9 * 48_000.0, "{v_box}");
+    let joined = boolean(block, form, BooleanOp::Union).unwrap().unwrap();
+    let v = joined.volume(1e-10).unwrap();
+    assert!(
+        (v - (v_box + v_form)).abs() <= 1e-9 * v,
+        "{v} against {v_box} + {v_form}"
+    );
+    // the body as SolidCraft keeps it: its record, read back and checked whole
+    let (record, _) = joined.to_record().unwrap();
+    let (back, _) = Body::from_record(&record, true).unwrap();
+    let report = back.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
 }
 
 /// #33627: union of two externally tangent pins (`r = 0.07`, `h = 0.3`, `z in [-0.14, 0.16]` at
