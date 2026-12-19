@@ -5625,6 +5625,12 @@ fn box_tool(corner: Vec3, size: (f64, f64, f64)) -> FeatureKind {
 
 /// [`plate_cut_by_cylinders`] with any tools, each a feature making its own body.
 fn plate_cut_by(tool_kinds: Vec<FeatureKind>, limit: Option<usize>) -> (f64, usize, Vec<String>, usize) {
+    plate_cut_by_made(move |_| tool_kinds, limit)
+}
+
+/// [`plate_cut_by`] with tools `make` adds to the design (it may add a sketch first), each a
+/// feature making its own body.
+fn plate_cut_by_made(make: impl FnOnce(&mut Document) -> Vec<FeatureKind>, limit: Option<usize>) -> (f64, usize, Vec<String>, usize) {
     if let Some(limit) = limit {
         super::JOINED_TOOLS_LIMIT.with(|l| l.set(limit));
     }
@@ -5639,17 +5645,19 @@ fn plate_cut_by(tool_kinds: Vec<FeatureKind>, limit: Option<usize>) -> (f64, usi
         turn: None,
     };
     let plate = doc.add_feature(plate, Some("Plate")).unwrap();
-    let mut made = Vec::new();
-    for kind in tool_kinds {
-        made.push(doc.add_feature(kind, None).unwrap());
+    for kind in make(&mut doc) {
+        doc.add_feature(kind, None).unwrap();
     }
     let mut model = Model::new();
     model.evaluate(&doc);
     let name_of = |id: u64| model.state().bodies.iter().find(|b| b.feature == id).unwrap().name.clone();
-    let (target, tools) = (name_of(plate), made.iter().map(|&id| name_of(id).into()).collect());
+    let target = name_of(plate);
+    // Every body but the plate, in the order the tools made them (a tool may join another).
+    let tools = model.state().bodies.iter().filter(|b| b.feature != plate).map(|b| b.name.clone().into()).collect();
     let combine = FeatureKind::Combine {
         target: target.clone().into(),
         tools,
+        tool_features: Vec::new(),
         operation: Operation::Cut,
         keep_tools: false,
         offset: None,
@@ -5658,10 +5666,12 @@ fn plate_cut_by(tool_kinds: Vec<FeatureKind>, limit: Option<usize>) -> (f64, usi
         offset_radius: None,
         placement: Vec::new(),
     };
-    doc.add_feature(combine, Some("Drill")).unwrap();
+    let drill = doc.add_feature(combine, Some("Drill")).unwrap();
     let work = counted(|| model.evaluate(&doc));
     super::JOINED_TOOLS_LIMIT.with(|l| l.set(super::MAX_JOINED_TOOLS));
-    assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
+    // A tool may be a Join that keeps two pieces apart, which says so; the cut says nothing.
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert!(model.result(drill).is_some_and(|r| r.warning.is_none()), "{:?}", model.result(drill));
     let st = model.state();
     assert_eq!(st.bodies.len(), 1);
     let mut names = crate::naming::face_names(&st.bodies[0]).to_vec();
@@ -5801,6 +5811,116 @@ fn a_tool_of_two_pieces_crossing_another_is_not_apart_from_it() {
     // In place of the crossing tool, one between the two pieces: all of them are apart.
     *bodies.get_mut(1).unwrap() = piece(10.0);
     assert!(super::tools_clearly_apart(&bodies));
+}
+
+/// The tools of [`a_cut_by_many_tools_with_a_two_piece_tool_crossing_another_leaves_what_cuts_one_by_one_leave`],
+/// added to `doc`: two 4 mm boxes apart made one body of two pieces by a Combine Join (the
+/// returned Join), the twelve diagonal cylinders, and a cylinder crossing the second box.
+fn two_piece_tool_and_crossing(doc: &mut Document) -> Vec<FeatureKind> {
+    let squares: Vec<u64> = [100.0, 140.0].map(|x| doc.add_feature(box_tool(Vec3::new(x, 100.0, -1.0), (4.0, 4.0, 6.0)), None).unwrap()).into();
+    let mut model = Model::new();
+    model.evaluate(doc);
+    let name_of = |id: u64| model.state().bodies.iter().find(|b| b.feature == id).unwrap().name.clone();
+    let join = FeatureKind::Combine {
+        target: name_of(squares[0]).into(),
+        tools: vec![name_of(squares[1]).into()],
+        tool_features: Vec::new(),
+        operation: Operation::Join,
+        keep_tools: false,
+        offset: None,
+        offset_edges: OffsetEdges::Sharp,
+        offset_faces: Vec::new(),
+        offset_radius: None,
+        placement: Vec::new(),
+    };
+    let mut kinds: Vec<FeatureKind> = vec![join];
+    kinds.extend(diagonal_tools().into_iter().map(|(x, y)| cylinder_tool(x, y)));
+    // Centred on the second box's x = 144 side: half of it inside the box.
+    kinds.push(cylinder_tool(144.0, 102.0));
+    kinds
+}
+
+/// A design's cut by 14 tools, one of them a Combine Join of two 4 mm boxes apart (one body of
+/// two pieces) whose second box a through cylinder crosses: the union of all the tools also has
+/// as many pieces as there are tools. The two-piece tool and the cylinder are cut one by one, the
+/// twelve diagonal tools that meet nothing together, and the plate comes out as 14 cuts one tool
+/// at a time leave it, its volume (and the closed form), faces and names.
+#[test]
+fn a_cut_by_many_tools_with_a_two_piece_tool_crossing_another_leaves_what_cuts_one_by_one_leave() {
+    let tools = two_piece_tool_and_crossing;
+    let mut doc = Document::new("two boxes joined");
+    for kind in tools(&mut doc) {
+        doc.add_feature(kind, None).unwrap();
+    }
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let pieces: Vec<usize> = model.state().bodies.iter().map(|b| b.body.material_region_count()).filter(|&n| n > 1).collect();
+    assert_eq!(pieces, [2], "the Join is one body of two pieces");
+
+    let (volume, faces, names, cuts) = plate_cut_by_made(tools, None);
+    let (one_volume, one_faces, one_names, _) = plate_cut_by_made(tools, Some(1));
+    assert_eq!(cuts, 3, "the twelve apart tools as one, then the two that meet one by one");
+    assert!((volume - one_volume).abs() <= 1e-9 * volume, "{volume} vs {one_volume}");
+    assert_eq!((faces, &names), (one_faces, &one_names));
+    // The plate less 12 cylinders, two boxes 4 x 4, and the half of the crossing cylinder outside
+    // its box, all through the plate's 4.
+    let disc = std::f64::consts::PI * 4.0;
+    let expected = 200.0 * 200.0 * 4.0 - (12.0 * disc + 2.0 * 16.0 + disc / 2.0) * 4.0;
+    assert!((volume - expected).abs() <= 1e-9 * expected, "{volume} vs {expected}");
+}
+
+/// A design saved before the tools' pieces were counted (#34393) kept the cut by 8 or more tools
+/// it made then, for the design of
+/// [`a_cut_by_many_tools_with_a_two_piece_tool_crossing_another_leaves_what_cuts_one_by_one_leave`]
+/// a failed cut, and a saved failure is taken as it failed. The cut's fingerprint carries a salt,
+/// so that saved result is refused and the cut is made again once, with nothing said.
+#[test]
+fn a_cut_by_many_tools_saved_before_pieces_were_counted_rebuilds() {
+    let mut doc = Document::new("drilled plate");
+    let plate = doc.add_feature(box_tool(Vec3::ZERO, (200.0, 200.0, 4.0)), Some("Plate")).unwrap();
+    for kind in two_piece_tool_and_crossing(&mut doc) {
+        doc.add_feature(kind, None).unwrap();
+    }
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let target = model.state().bodies.iter().find(|b| b.feature == plate).unwrap().name.clone();
+    let tools = model.state().bodies.iter().filter(|b| b.feature != plate).map(|b| b.name.clone().into()).collect();
+    let combine = FeatureKind::Combine {
+        target: target.into(),
+        tools,
+        tool_features: Vec::new(),
+        operation: Operation::Cut,
+        keep_tools: false,
+        offset: None,
+        offset_edges: OffsetEdges::Sharp,
+        offset_faces: Vec::new(),
+        offset_radius: None,
+        placement: Vec::new(),
+    };
+    let id = doc.add_feature(combine, Some("Drill")).unwrap();
+    let model = built(&doc);
+    assert!(model.result(id).is_some_and(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.result(id));
+    let mut saved = model.saved(&doc).unwrap();
+    assert!(Model::adopt(&doc, &saved).is_ok(), "a model this build saved is adopted as it is");
+    // The fingerprint a build before the salt computed for the same cut.
+    let vals = super::evaluation_values(&doc).0;
+    let f = doc.feature(id).unwrap();
+    let prev = model.results[model.results.len() - 2].fingerprint;
+    let steps = ImportDigests::default();
+    let current = fingerprint(&doc, prev, f, &vals, false, &steps);
+    super::CUT_TOOL_PIECES_SALTED.with(|s| s.set(false));
+    let legacy = fingerprint(&doc, prev, f, &vals, false, &steps);
+    super::CUT_TOOL_PIECES_SALTED.with(|s| s.set(true));
+    assert_ne!(current, legacy);
+    let old_chain = model.result(id).unwrap().fingerprint ^ current ^ legacy;
+    let record = saved.records["features"].as_array_mut().unwrap().last_mut().unwrap();
+    record["fingerprint"] = serde_json::json!(format!("{old_chain:016x}"));
+    assert!(Model::adopt(&doc, &saved).is_err(), "a cut saved before the pieces were counted is made again");
+    let rebuilt = built(&doc);
+    assert!(rebuilt.result(id).is_some_and(|r| r.error.is_none() && r.warning.is_none()), "{:?}", rebuilt.result(id));
+    let disc = std::f64::consts::PI * 4.0;
+    let expected = 200.0 * 200.0 * 4.0 - (12.0 * disc + 2.0 * 16.0 + disc / 2.0) * 4.0;
+    assert!((disc_volume(&rebuilt) - expected).abs() <= 1e-9 * expected, "{} vs {expected}", disc_volume(&rebuilt));
 }
 
 /// A tool that touches the plate only along a line is cut with the twelve diagonal tools as cuts
