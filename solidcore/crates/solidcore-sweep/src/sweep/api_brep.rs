@@ -223,7 +223,12 @@ pub fn create_linear_sweep(
     crate::profile::profile_scope!(k, "sweep::linear");
     // A profile crossing itself remains crossed at every translated section.
     // Reuse the definition-based curve solver; a closed profile's seam is allowed.
-    for curve in curves_to_sweep.iter().flatten() {
+    // A line, circle or arc cannot cross itself, so only other curves pay for the solve.
+    for curve in curves_to_sweep
+        .iter()
+        .flatten()
+        .filter(|c| !matches!(c.kind(), CurveKind::Line(_) | CurveKind::Ellipse(_)))
+    {
         let interval = curve.natural_interval();
         let intersections = curve.global_curve_self_intersect::<ProfileCurve>(
             k,
@@ -1582,6 +1587,40 @@ mod tests {
             error.to_string().contains("profile curve crosses itself"),
             "{error}"
         );
+    }
+
+    /// A closed periodic cubic (unclamped, its seam at knots 3 and 7 inside the knot vector)
+    /// meets itself only at that seam, so its linear sweep still builds.
+    #[test]
+    fn issue_33727_closed_periodic_profile_still_sweeps() {
+        let mut k = Kernel::default();
+        let square = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(4.0, 0.0, 0.0),
+            Point3::new(4.0, 4.0, 0.0),
+            Point3::new(0.0, 4.0, 0.0),
+        ];
+        let points: Vec<Point3> = square.iter().chain(&square[..3]).copied().collect();
+        let knots: Vec<f64> = (0..11).map(f64::from).collect();
+        let profile = Curve::from(
+            api_curves::create_canonical_curve(&api_curves::CanonicalCurveParams {
+                points: &points,
+                knots: &knots,
+                knot_multiplicities: &[1; 11],
+                weights: None,
+                degree: 3,
+                form: BSplineCurveForm::Unspecified,
+            })
+            .unwrap(),
+        );
+        create_linear_sweep(
+            &mut k,
+            &[Some(&profile)],
+            Vec3::new(0.0, 0.0, 1.0),
+            3.0,
+            false,
+        )
+        .expect("a closed periodic profile sweeps");
     }
 
     #[test]

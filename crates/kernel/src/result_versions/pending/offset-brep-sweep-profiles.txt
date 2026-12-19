@@ -1,0 +1,1 @@
+offset: a linear sweep inside an offset with a self-crossing profile curve is refused rather than built into a self-intersecting sheet (#33727)
