@@ -225,6 +225,37 @@ pub fn create_linear_sweep(
     create_linear_sweep_prevalidated(k, curves_to_sweep, sweep_dir, sweep_dist, cap_ends)
 }
 
+/// A successful crossing check reusable for rigid copies of a linear sweep profile.
+/// Construct this once per piecewise sweep, before building any segments.
+pub struct CheckedLinearSweepProfile(());
+
+impl CheckedLinearSweepProfile {
+    /// Checks the profile before any construction.
+    ///
+    /// # Errors
+    /// Returns the errors of [`validate_linear_sweep_profile`].
+    pub fn check(k: &mut Kernel, curves: &[Option<&Curve>]) -> Result<Self> {
+        validate_linear_sweep_profile(k, curves)?;
+        Ok(Self(()))
+    }
+
+    /// Sweeps the checked profile or a rigid copy of it without repeating the check.
+    /// The caller must supply only curves rigidly equivalent to the checked profile.
+    ///
+    /// # Errors
+    /// Returns the copy and construction errors of [`create_linear_sweep_prevalidated`].
+    pub fn sweep(
+        &self,
+        k: &mut Kernel,
+        curves: &[Option<&Curve>],
+        direction: Vec3,
+        distance: f64,
+        cap_ends: bool,
+    ) -> Result<Brep> {
+        create_linear_sweep_prevalidated(k, curves, direction, distance, cap_ends)
+    }
+}
+
 /// Checks that no individual profile curve crosses itself (a closed seam is allowed).
 ///
 /// Rigidly carrying these curves preserves this verdict, so a piecewise sweep can
@@ -2875,5 +2906,48 @@ mod tests {
         )
         .unwrap();
         assert!(check.is_valid(), "{:?}", check.lines());
+    }
+    #[test]
+    fn crossing_bspline_profile_is_refused_before_prevalidated_sweep() {
+        let mut k = Kernel::default();
+        // x(t)=14t³-21t²+9t, y(t)=9t(1-t): the distinct parameters
+        // (1 ± sqrt(3/7))/2 both give (1, 9/7).
+        let profile = Curve::from(
+            api_curves::create_canonical_curve(&api_curves::CanonicalCurveParams {
+                points: &[
+                    Point3::new(0.0, 0.0, 0.0),
+                    Point3::new(3.0, 3.0, 0.0),
+                    Point3::new(-1.0, 3.0, 0.0),
+                    Point3::new(2.0, 0.0, 0.0),
+                ],
+                knots: &[0.0, 1.0],
+                knot_multiplicities: &[4, 4],
+                weights: None,
+                degree: 3,
+                form: BSplineCurveForm::Unspecified,
+            })
+            .unwrap(),
+        );
+        let refs = [Some(&profile)];
+        let err = validate_linear_sweep_profile(&mut k, &refs).unwrap_err();
+        assert!(err.to_string().contains("profile curve crosses itself"));
+        assert!(CheckedLinearSweepProfile::check(&mut k, &refs).is_err());
+    }
+
+    #[test]
+    fn checked_profile_sweeps_multiple_segments() {
+        let mut k = Kernel::default();
+        let profile = Curve::from(
+            api_curves::create_line_segment(Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0))
+                .unwrap(),
+        );
+        let refs = [Some(&profile)];
+        let checked = CheckedLinearSweepProfile::check(&mut k, &refs).unwrap();
+        for distance in [2.0, 3.0] {
+            let body = checked
+                .sweep(&mut k, &refs, Vec3::new(0.0, 0.0, 1.0), distance, false)
+                .unwrap();
+            assert_eq!(body.face_list().len(), 1);
+        }
     }
 }

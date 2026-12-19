@@ -37,8 +37,7 @@ use solidcore::heal::stitch::p1::api_stitch_into_solid;
 use solidcore::kernel::Kernel;
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use solidcore::sweep::api_brep::{
-    CornerRefusal, OffsetCornerType, TaperExtrude, create_linear_sweep, create_linear_sweep_prevalidated, create_rotational_sweep,
-    create_taper_extrude_along, validate_linear_sweep_profile,
+    CheckedLinearSweepProfile, CornerRefusal, OffsetCornerType, TaperExtrude, create_rotational_sweep, create_taper_extrude_along,
 };
 use solidcore::topology::brep::p1 as brep_p1;
 use solidcore::topology::brep::p2::{ArenaNotifyState, is_manifold_solid};
@@ -611,9 +610,10 @@ fn piecewise(k: &mut Kernel, profile: &[Curve], segs: &[Segment], cap: bool) -> 
     // Every section is a rigid copy of this profile; crossing is invariant under
     // those motions. Check once, before any segment construction.
     let refs: Vec<Option<&Curve>> = profile.iter().map(Some).collect();
-    if let Err(e) = validate_linear_sweep_profile(k, &refs) {
-        return Ok(Err(status(e)));
-    }
+    let checked = match CheckedLinearSweepProfile::check(k, &refs) {
+        Ok(checked) => checked,
+        Err(e) => return Ok(Err(status(e))),
+    };
     let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
     let mut m = Rigid::IDENTITY;
     let mut starts = Vec::with_capacity(segs.len());
@@ -626,7 +626,7 @@ fn piecewise(k: &mut Kernel, profile: &[Curve], segs: &[Segment], cap: bool) -> 
         let piece = if g.arc {
             create_rotational_sweep(k, &refs, g.c, g.k, g.angle * 180.0 / PI, false)
         } else {
-            create_linear_sweep_prevalidated(k, &refs, g.dir, g.length, false)
+            checked.sweep(k, &refs, g.dir, g.length, false)
         };
         let mut piece = match piece {
             Ok(p) => p,
@@ -691,7 +691,7 @@ pub(crate) fn sweep_placed(profile: &[Profile], path: &[Profile], frame: SweepFr
         };
         let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
         if let Some((dir, distance)) = straight(k, &along)? {
-            let r = match create_linear_sweep(k, &refs, dir, distance, cap) {
+            let r = match CheckedLinearSweepProfile::check(k, &refs).and_then(|checked| checked.sweep(k, &refs, dir, distance, cap)) {
                 Ok(r) => r,
                 Err(e) => return Ok(Err(status(e))),
             };
@@ -1125,32 +1125,4 @@ pub(crate) fn face_section(
         solidcore_ops::sweep::face_section(body, &order, face, plane_point, plane_normal, tolerance)
     })?;
     Ok(from_ops(made))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn piecewise_crossing_bspline_profile_is_refused() {
-        let mut k = Kernel::default();
-        // x(t)=14t³-21t²+9t, y(t)=9t(1-t): the distinct parameters
-        // (1 ± sqrt(3/7))/2 both give (1, 9/7).
-        let profile = Curve::from(
-            solidcore::primitive::api_curves::create_canonical_curve(&solidcore::primitive::api_curves::CanonicalCurveParams {
-                points: &[Point3::new(0.0, 0.0, 0.0), Point3::new(3.0, 3.0, 0.0), Point3::new(-1.0, 3.0, 0.0), Point3::new(2.0, 0.0, 0.0)],
-                knots: &[0.0, 1.0],
-                knot_multiplicities: &[4, 4],
-                weights: None,
-                degree: 3,
-                form: BSplineCurveForm::Unspecified,
-            })
-            .unwrap(),
-        );
-        let segment =
-            Segment { arc: false, dir: Vec3::new(0.0, 0.0, 1.0), c: Vec3::new(0.0, 0.0, 0.0), k: Vec3::new(0.0, 0.0, 0.0), angle: 0.0, length: 2.0 };
-        let result = piecewise(&mut k, &[profile], &[segment, segment], false).unwrap();
-        assert!(matches!(result, Err(Error::Rejected { reason, .. })
-            if reason.contains("profile curve crosses itself")));
-    }
 }
