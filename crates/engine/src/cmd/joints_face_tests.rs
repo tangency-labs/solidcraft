@@ -1699,24 +1699,24 @@ fn between_faces_on_a_prisms_ends_sits_at_their_centre() {
     assert!(near(Vec3::new(m[3][0], m[3][1], m[3][2]), Vec3::new(314.0, 12.0, 2.0)), "{m:?}");
 }
 
-/// A prism whose far end leans 0.2 degrees off parallel to the near one, as an imported part's
-/// often does, still offers its ends' centre: recognising the ends keeps the half-degree window,
-/// though over its 100 mm length that lean moves the far end 0.35 mm, past the length tolerance
-/// the kernel now pairs a flat wall by.
+/// A long prism whose far end leans 8e-10 rad off parallel to the near one, as an imported
+/// part's can, still offers its ends' centre: recognising the ends keeps the angular window it
+/// had. Center itself takes the walls as parallel within 1e-9 (`construct::midway`), but over
+/// the bar's 50 m that lean moves the far end 4e-5 mm, past the 1e-5 length tolerance the
+/// kernel now pairs a flat wall by, so the ends were no longer recognised.
 #[test]
 fn between_faces_on_a_slightly_leaning_prisms_ends_sits_at_their_centre() {
     let mut s = slot();
     run(&mut s, "component.create", json!({"name": "Bar"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
-    // 10 tan 0.2 degrees = 0.0349 across the 10 wide end.
-    let lean = 10.0 * 0.2f64.to_radians().tan();
-    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0], [100.0 + lean, 10], [0, 10]], "closed": true}));
+    // 1000 wide: the far end runs 1000 * 8e-10 = 8e-7 further out at its top.
+    let lean = 1000.0 * 8e-10;
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [50000, 0], [50000.0 + lean, 1000], [0, 1000]], "closed": true}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "Profile", "distance": 10}));
     run(&mut s, "component.activate", json!({"component": "root"}));
-    let origin = s
-        .joint_origin_for_alignment(&json!({"occurrence": "Bar:1", "faces": [[0, 5, 5], [100.0 + lean / 2.0, 5, 5]]}))
-        .expect("origin");
+    let origin =
+        s.joint_origin_for_alignment(&json!({"occurrence": "Bar:1", "faces": [[0, 500, 5], [50000.0 + lean / 2.0, 500, 5]]})).expect("origin");
     assert!(matches!(origin.snap, Snap::BetweenFaces { snap: Some(_), .. }), "{:?}", origin.snap);
 }
 
