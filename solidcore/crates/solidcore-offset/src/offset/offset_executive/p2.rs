@@ -2841,6 +2841,7 @@ impl OffsetExecutive {
                 let status = super::cancel::coincident_opposites(
                     self,
                     kernel,
+                    original,
                     &mut temporary,
                     notifications,
                 );
