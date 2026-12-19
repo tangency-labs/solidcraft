@@ -3218,10 +3218,11 @@ pub(super) fn section_radii_disagree(first: f64, second: f64) -> bool {
     (first - second).abs() > first / 10.0
 }
 
-/// The arc builder moves its endpoints to the rails within this band.
-/// Beyond it the section is a separate interpolating curve.
-pub(super) fn adjusts_arc(gap: f64, tolerance: f64) -> bool {
-    gap < tolerance * 4.0
+/// Keep the original arc through the generator's analytic cutoff.
+/// Above it, only a gap inside the fit band permits editing the arc.
+/// Otherwise the section is a separate interpolating curve.
+pub(super) fn retains_arc(gap: f64, tolerance: f64) -> bool {
+    gap <= ANALYTIC_TOL || gap < tolerance * 4.0
 }
 
 /// A prospective section must survive the same radius and angle checks
@@ -3234,6 +3235,13 @@ pub(super) fn usable_section(r: Vec3, s: Vec3) -> Result<bool> {
     let angle = r.unitize()?.angle_between(s.unitize()?)?;
     Ok((EFF_ZERO_SQRT..=PI - EFF_ZERO_SQRT).contains(&angle))
 }
+
+/// At most one station per halving on each rail at either end.
+/// Allow a repair and a confirming pass for every such proposal.
+/// Pool the passes so a cluster can borrow from simpler proposals.
+/// Each pass visits at most the initial rail length plus one knot
+/// per halving per end, so the total work stays linear in input size.
+const POINT_REPAIR_PASSES: usize = 2 * 2 * 2 * f64::MANTISSA_DIGITS as usize;
 
 /// At the end of a constant-radius round that narrows to a point, the two rails
 /// can be quite straight even where the arc between them changes rapidly. The
@@ -3254,10 +3262,10 @@ pub(super) fn usable_section(r: Vec3, s: Vec3) -> Result<bool> {
 /// into the station.
 fn refine_point_span(
     k: &Kernel,
-    rail1: &mut BSplineCurve,
-    rail2: &mut BSplineCurve,
+    [rail1, rail2]: [&mut BSplineCurve; 2],
     knots: &mut Vec<f64>,
     at_start: bool,
+    repair_passes: &mut usize,
     center_line: &Curve,
     tol: f64,
 ) -> Result<()> {
@@ -3326,9 +3334,20 @@ fn refine_point_span(
         // even if the span was already too short before subdivision.
         for rail in [&*rail1, &*rail2] {
             let held = rail.nurb_ref()?.knots();
-            if let Some(knots) =
-                knot_insertion_check(held, EFF_ZERO_PARAM)(mid, &mut || k.check_cancelled(OP_CIRC))?
-            {
+            let mut repair = || {
+                k.check_cancelled(OP_CIRC)?;
+                *repair_passes = repair_passes.checked_sub(1).ok_or_else(|| {
+                    SolidError::blend(
+                        OP_CIRC,
+                        crate::error::blend::BlendFailure::NotCertified {
+                            halvings,
+                            stations: n,
+                        },
+                    )
+                })?;
+                Ok(())
+            };
+            if let Some(knots) = knot_insertion_check(held, EFF_ZERO_PARAM)(mid, &mut repair)? {
                 let cause = TraceFailure::KnotUnionTooClose { knots };
                 return Err(SolidError::blend_trace(OP_CIRC, cause));
             }
@@ -3749,6 +3768,7 @@ impl CircularCrossSectionFsg {
         // some extra knots if needed.
         let mut knots = add_section_knots(rail1, rail2, knots, true, OP)?;
 
+        let mut repair_passes = POINT_REPAIR_PASSES;
         // Where the rails meet at an end of the fillet (a degenerate corner whose cross
         // section is a point, or a trace that ends where the blend closes up), both rails
         // end at that one point (not upstream: tangency-labs/smlib@5fdefb9, WR-594). Each
@@ -3784,10 +3804,10 @@ impl CircularCrossSectionFsg {
             if !ball_radius_varies && !self.approximate_arcs && !self.complement {
                 refine_point_span(
                     k,
-                    rail1,
-                    rail2,
+                    [rail1, rail2],
                     &mut knots,
                     end == 0,
+                    &mut repair_passes,
                     center_line,
                     approx_tol_3d,
                 )?;
@@ -4067,7 +4087,15 @@ impl CircularCrossSectionFsg {
                 // As the chord closes the complementary arc approaches a
                 // full circle. Only a vanishing radius permits a point.
                 // Use the section centre after the varying-ball adjustment.
-                if self.complement && v1.length().max(v2.length()) > approx_tol_3d {
+                // The replacement point is on the rim, so the far side
+                // can be a diameter away. Bound both adjusted radii.
+                if self.complement
+                    && ![p1, p2].into_iter().all(|p| {
+                        crate::geom::certified::distance(p, cent)
+                            .at_most(approx_tol_3d * 0.5)
+                            .is_yes()
+                    })
+                {
                     return Err(SolidError::blend(
                         OP_CIRC,
                         crate::error::blend::BlendFailure::NotCertified {
@@ -4254,7 +4282,7 @@ impl CircularCrossSectionFsg {
                     NurbCircleParam::Quadratic,
                     arcs.most,
                 )?;
-                if (radius1 - radius2).abs() > 1.0e-8 {
+                if (radius1 - radius2).abs() > ANALYTIC_TOL {
                     a.edit_end_point(p1, true, None)?;
                     a.edit_end_point(p2, false, None)?;
                 }
@@ -4268,7 +4296,7 @@ impl CircularCrossSectionFsg {
             }
 
             // on 1st pass - See if we have a non-circle case
-            if kkk == 0 && (radius1 - radius2).abs() > 1.0e-8 {
+            if kkk == 0 && (radius1 - radius2).abs() > ANALYTIC_TOL {
                 let a = arc.as_mut().ok_or_else(|| defect(OP, FIRST_PASS_ARC))?;
                 // Tweak arc or create a blend curve using railPoints and current pArc tangents
                 // to interpolate the railCurve sample points
@@ -4280,7 +4308,7 @@ impl CircularCrossSectionFsg {
 
                 // Here either tweak the arc a little by moving the ends or
                 // create an interpolating curve.
-                if adjusts_arc((radius1 - radius2).abs(), approx_tol_3d) {
+                if retains_arc((radius1 - radius2).abs(), approx_tol_3d) {
                     // move the arc endPoints to lie directly on the rail curves
                     a.edit_end_point(p1, true, None)?;
                     a.edit_end_point(p2, false, None)?;
@@ -4383,7 +4411,16 @@ mod tests {
             let (pt, w) = centre.control_point(form, i)?;
             centre.set_control_point(form, i, pt + Vec3::Z * radius, w)?;
         }
-        refine_point_span(k, a, b, knots, start, &Curve::from(centre), tol)
+        let mut passes = POINT_REPAIR_PASSES;
+        refine_point_span(
+            k,
+            [a, b],
+            knots,
+            start,
+            &mut passes,
+            &Curve::from(centre),
+            tol,
+        )
     }
 
     /// The next arc is too small at either scale. A chord of 160 exceeds
@@ -4654,10 +4691,17 @@ mod tests {
     #[test]
     fn complementary_arc_cannot_close_to_a_point_away_from_its_centre() {
         let k = Kernel::default();
-        for (approximate_arcs, varies) in [(false, false), (true, false), (false, true)] {
+        // A circle of radius 9e-6 fits about its centre, but a point
+        // on its rim misses the far side by 18e-6 at tolerance 1e-5.
+        for (radius, approximate_arcs, varies) in [
+            (9e-6, false, false),
+            (1., false, false),
+            (1., true, false),
+            (1., false, true),
+        ] {
             let mut a = line(p(0., 0., 0.), p(1., 0., 0.));
             let mut b = line(p(0., 0., 0.), p(1., 0.005, 0.));
-            let mut c = Curve::from(line(p(0., 0., 1.), p(1., 0., 1.)));
+            let mut c = Curve::from(line(p(0., 0., radius), p(1., 0., 1.)));
             let fsg = CircularCrossSectionFsg {
                 complement: true,
                 approximate_arcs,
@@ -5409,6 +5453,50 @@ mod tests {
         }
         let after = nurb_part_mut(&mut c).unwrap().unwrap();
         assert_eq!(after.nurb_ref().unwrap(), centre.nurb_ref().unwrap());
+    }
+
+    #[test]
+    fn point_span_stops_before_a_repair_over_budget() {
+        let k = Kernel::default();
+        let [mut a, mut b] = pushed(1e-8, 0.01);
+        let mut knots = a.knots(None).unwrap().0;
+        let held = knots.clone();
+        let centre = Curve::from(line(p(0., 0., 1.), p(3., 0., 1.)));
+        // A spread and its confirming pass fit on the first rail.
+        // The second rail must not start a fresh allowance.
+        let mut passes = 2;
+        let err = refine_point_span(
+            &k,
+            [&mut a, &mut b],
+            &mut knots,
+            false,
+            &mut passes,
+            &centre,
+            1e-5,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err.blend_failure(),
+            Some(crate::error::blend::BlendFailure::NotCertified { .. })
+        ));
+        assert_eq!(passes, 0);
+        assert_eq!(knots, held);
+        for rail in [&a, &b] {
+            assert_eq!(rail.knots(None).unwrap().0, held);
+        }
+        let mut passes = POINT_REPAIR_PASSES;
+        refine_point_span(
+            &k,
+            [&mut a, &mut b],
+            &mut knots,
+            false,
+            &mut passes,
+            &centre,
+            1e-5,
+        )
+        .unwrap();
+        assert!(passes < POINT_REPAIR_PASSES - 2);
+        assert!(knots.len() > held.len());
     }
 
     /// The centre meets rail a at the midpoint. Neither arc can use it.

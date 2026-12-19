@@ -3111,7 +3111,7 @@ fn rail_normal_turn(
     if p.distance(q) < tolerance
         || (gap > tolerance
             && (super::p1::section_radii_disagree(first, second)
-                || !super::p1::adjusts_arc(gap, tolerance)))
+                || !super::p1::retains_arc(gap, tolerance)))
     {
         return Ok(None);
     }
@@ -5103,6 +5103,21 @@ mod tests {
         let skin = BSplineSurface::create_ruled_surface(&a, &b, SurfParamType::V).unwrap();
         let (_, turn) = span_turn(&skin, &centre, [&a, &b], [0.5, 1.], 1e-5).unwrap();
         assert!(turn > crate::geom::tol::ANG_TOL_RAD, "turn {turn}");
+    }
+
+    #[test]
+    fn tight_fit_measures_an_unadjusted_arc_but_skips_an_interpolant() {
+        use crate::nurbs::b_spline_surface::SurfParamType;
+        let a = line(p(0., 0., 0.), p(1., -0.75, 0.));
+        let b = line(p(0., 0., 0.), p(1., 0.75, 0.));
+        let skin = BSplineSurface::create_ruled_surface(&a, &b, SurfParamType::V).unwrap();
+        // Both gaps exceed four times the fit tolerance. Only the
+        // second exceeds the builder's threshold for editing an arc.
+        for (offset, measured) in [(3.6e-9, true), (1e-8, false)] {
+            let centre = line(p(0., offset, 0.5), p(1., offset, 0.5));
+            let turn = rail_normal_turn(&skin, &centre, [&a, &b], 1., 1e-9).unwrap();
+            assert_eq!(turn.is_some(), measured);
+        }
     }
 
     #[test]
