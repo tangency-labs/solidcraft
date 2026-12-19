@@ -445,9 +445,13 @@ struct Turn {
     replied: bool,
     edit_requested: bool,
     label: String,
-    /// What was asked, for the design's notes (#33142): the message's words, cut to what an entry
-    /// keeps.
+    /// What was asked, for the design's notes (#33142): the user's own words, cut to what an entry
+    /// keeps ([`own_request`]).
     request: String,
+    /// The features and user parameters the agent's own requests changed in this turn (by id, by
+    /// name), for the design's notes: changes the user made by hand meanwhile are not the turn's.
+    made_features: HashSet<u64>,
+    made_params: HashSet<String>,
     /// When it was sent, and when the agent last said or did something (ms since the epoch).
     began: f64,
     heard: f64,
@@ -3462,7 +3466,7 @@ fn start_turn_with_on(
     // The undo step is named after the message, or its first file when it has no words.
     let first_line = text.lines().find(|l| !l.trim().is_empty()).or_else(|| files.first().map(|f| f.name.as_str())).unwrap_or("");
     let label: String = first_line.chars().take(48).collect();
-    let request: String = text.trim().chars().take(solidcraft_engine::doc::design_notes::MAX_REQUEST_CHARS + 1).collect();
+    let request = own_request(chat, at, &text);
     chat.turn_warning = None;
     let now = crate::now_ms();
     chat.turn = Some(Turn {
@@ -3481,6 +3485,8 @@ fn start_turn_with_on(
         replied: false,
         edit_requested: requests_edit(&text),
         request,
+        made_features: HashSet::new(),
+        made_params: HashSet::new(),
         began: now,
         heard: now,
         current_stage: None,
@@ -3495,6 +3501,19 @@ fn start_turn_with_on(
     if let Some(b) = chat.backend.as_mut() {
         b.prompt(&parts);
     }
+}
+
+/// The request a message's design note keeps: the user's words as the conversation shows them at
+/// `at`, without its quote pills (the prompt the agent gets has the quotes written out and the
+/// selection after the words, which are not what was asked); else `text`. Cut to what an entry keeps.
+fn own_request(chat: &AgentChat, at: Option<usize>, text: &str) -> String {
+    let typed = match at.and_then(|at| chat.items.get(at)) {
+        Some(Item::User { text: shown, .. }) => {
+            pills::quote_spans(shown).iter().rev().fold(shown.clone(), |t, span| pills::remove(&t, span.start, span.end))
+        }
+        _ => text.to_owned(),
+    };
+    typed.trim().chars().take(solidcraft_engine::doc::design_notes::MAX_REQUEST_CHARS + 1).collect()
 }
 
 /// Add a file to the next message. A picture or text file is read and kept (see [`attach`]); a CAD
@@ -3976,9 +3995,7 @@ fn finish_turn(chat: &mut AgentChat, session: &mut solidcraft_engine::Session) {
     let Some(turn) = chat.turn.take() else { return };
     turn.active.store(false, std::sync::atomic::Ordering::Relaxed);
     let steps = merge_turn(&mut session.undo, &turn);
-    if steps > 0 {
-        record_design_note(&chat.agent, session, &turn);
-    }
+    record_design_note(&chat.agent, session, &turn);
     // A turn the agent never answered (a sign-in, an error before its reply) showed it nothing.
     if turn.replied || turn.tool_called || turn.requests > 0 {
         chat.seen = Some(Revision::of(&session.doc));
@@ -4011,38 +4028,55 @@ fn finish_turn(chat: &mut AgentChat, session: &mut solidcraft_engine::Session) {
     }
 }
 
-/// With the design's notes on (`design_notes.record`, #33142), keep one entry for a turn that changed
-/// features or parameters: when it ended, the agent, the request and what changed, by id. It joins
-/// the turn's undo step, so undoing the turn takes it away too.
+/// With the design's notes on (`design_notes.record`, #33142), keep one entry for a turn whose
+/// agent changed features or parameters: when it ended, the agent, the request and what changed
+/// from the turn's start to now, by id, of what the agent's own requests changed (an edit the user
+/// made by hand meanwhile is left out unless the agent changed the same thing).
+///
+/// The entry is added after the turn's steps, with no step of its own. When they were merged into
+/// one, that step's design is the one from before the turn, so undoing it takes the entry away too.
+/// When they were not (the turn changed the model and a drawing, whose steps undo in their own
+/// part), undoing any of the turn's model steps brings back a design saved before the entry, so the
+/// entry goes with the first of them; undoing a drawing step keeps it, and an entry lists no drawing
+/// changes. An entry never stays to describe model changes that were undone.
 fn record_design_note(agent: &str, session: &mut solidcraft_engine::Session, turn: &Turn) {
     use solidcraft_engine::doc::design_notes::DesignNote;
-    if !session.doc.design_notes.record {
+    if !session.doc.design_notes.record || (turn.made_features.is_empty() && turn.made_params.is_empty()) {
         return;
     }
     let Some(before) = turn.start.get::<solidcraft_engine::doc::Document>() else { return };
+    let changes = DesignNote::changes(&before, &session.doc).only(&turn.made_features, &turn.made_params);
     let at = crate::now_ms().max(0.0) as u64;
-    if let Some(note) = DesignNote::between(&before, &session.doc, at, agent, &turn.request) {
+    let note = DesignNote { at, agent: agent.to_owned(), request: turn.request.clone(), ..changes };
+    if let Some(note) = note.within_caps() {
         session.doc_mut().design_notes.push(note);
     }
 }
 
 /// Collect only the features written by this request. Human edits that happened while the
 /// command computed are already part of `before`, taken on the window thread at commit time.
-fn record_feature_changes(turn: &mut Turn, document: &str, before: &solidcraft_engine::doc::Document, after: &solidcraft_engine::doc::Document) {
+fn record_feature_changes(turn: &mut Turn, document: &str, before_doc: &solidcraft_engine::doc::Document, after: &solidcraft_engine::doc::Document) {
     let (recorded_document, features) = &mut turn.feature_changes;
     if recorded_document != document {
         recorded_document.clear();
         recorded_document.push_str(document);
         features.clear();
+        turn.made_features.clear();
+        turn.made_params.clear();
     }
-    let before: HashMap<_, _> = before.features.iter().map(|feature| (feature.id, feature)).collect();
+    let before: HashMap<_, _> = before_doc.features.iter().map(|feature| (feature.id, feature)).collect();
     let present: HashSet<_> = after.features.iter().map(|feature| feature.id).collect();
     features.retain(|id, _| present.contains(id));
     for feature in &after.features {
         if before.get(&feature.id).is_none_or(|old| *old != feature) {
             features.insert(feature.id, feature.clone());
+            turn.made_features.insert(feature.id);
         }
     }
+    // For the design's notes: the features it deleted too, and the user parameters it changed.
+    turn.made_features.extend(before.keys().filter(|id| !present.contains(*id)));
+    let made = solidcraft_engine::doc::design_notes::parameter_changes(before_doc, after);
+    turn.made_params.extend(made.into_iter().map(|p| p.name));
 }
 
 /// The card's model targets are still present and evaluated at the end of the message.

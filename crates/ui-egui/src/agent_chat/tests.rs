@@ -644,6 +644,83 @@ fn each_turn_that_changes_the_design_records_one_design_note() {
     assert_eq!(app.session.doc.design_notes.entries.len(), 1);
 }
 
+/// #33142 (review): the request a design note keeps is what the user typed, not the prompt: a long
+/// quote before the words is written out for the agent but left out of the request, for a message
+/// sent at once and for one queued until the agent is ready.
+#[test]
+fn a_design_note_keeps_the_request_as_typed_not_the_prompt() {
+    let (mut app, script, ctx) = app_with_script();
+    let quoted = "an earlier reply ".repeat(50);
+    quote_selection(&mut app, &ctx, &quoted);
+    app.agent_chat.input.push_str("make the wall 3 mm");
+    let typed = std::mem::take(&mut app.agent_chat.input);
+    send(&mut app, &ctx, typed);
+    assert!(text_of(&script.prompts()[0]).contains("> an earlier reply"), "the agent gets the quote written out");
+    assert_eq!(app.agent_chat.turn.as_ref().map(|t| t.request.as_str()), Some("make the wall 3 mm"));
+
+    // Queued before the agent is ready, then sent: the same.
+    app.agent_chat.state = Some(State::Starting);
+    quote_selection(&mut app, &ctx, &quoted);
+    app.agent_chat.input.push_str("and the floor 2 mm");
+    let typed = std::mem::take(&mut app.agent_chat.input);
+    send(&mut app, &ctx, typed);
+    let (text, image, at, files) = app.agent_chat.queued.take().unwrap();
+    assert!(text.contains("> an earlier reply"), "the queued prompt carries the quote: {text}");
+    app.agent_chat.state = Some(State::Ready);
+    start_turn(&mut app, text, image, at, files);
+    assert_eq!(app.agent_chat.turn.as_ref().map(|t| t.request.as_str()), Some("and the floor 2 mm"));
+}
+
+/// #33142 (review): a turn that changes the model and then a drawing has no merged step (each part
+/// undoes on its own) but still records its note; undoing its model step takes the note away and
+/// redoing brings it back, so no note is left about undone changes.
+#[test]
+fn a_turn_without_a_merged_step_records_its_note_and_model_undo_takes_it() {
+    let (mut app, tx) = app_in_a_turn();
+    app.run("design_notes.record", json!({"on": true})).unwrap();
+    let reply = ask(&tx, "engine.execute", boxed(0.0));
+    frame(&mut app);
+    assert_eq!(reply.recv_timeout(std::time::Duration::from_secs(30)).unwrap()["ok"], true);
+    // A drawing's step after the model's, as a drawing command in the same turn makes.
+    let mut drawing_step = app.session.undo.last().cloned().unwrap();
+    drawing_step.part = Some(7);
+    app.session.undo.push(drawing_step);
+    let boxes = app.session.doc.features.len();
+    app.agent_chat.on_event(Event::TurnEnded { reason: String::new() });
+    end_turn(&mut app);
+    assert!(!app.agent_chat.items.iter().any(|i| matches!(i, Item::Changes { .. })), "no merged step");
+    assert_eq!(app.session.doc.design_notes.entries.len(), 1, "the note is recorded all the same");
+    assert_eq!(app.session.doc.design_notes.entries[0].added.len(), 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert!(app.session.doc.features.len() < boxes, "the model step was undone");
+    assert!(app.session.doc.design_notes.entries.is_empty(), "and its note with it");
+    app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(app.session.doc.design_notes.entries.len(), 1, "redo brings the note back");
+}
+
+/// #33142 (review): what the user changes by hand while the agent works is not the agent's: the
+/// note lists only the features and parameters the agent's own requests changed.
+#[test]
+fn a_design_note_leaves_out_what_the_user_changed_by_hand_during_the_turn() {
+    let (mut app, tx) = app_in_a_turn();
+    app.run("design_notes.record", json!({"on": true})).unwrap();
+    let had: HashSet<u64> = app.session.doc.features.iter().map(|f| f.id).collect();
+    let reply = ask(&tx, "engine.execute", boxed(0.0));
+    frame(&mut app);
+    assert_eq!(reply.recv_timeout(std::time::Duration::from_secs(30)).unwrap()["ok"], true);
+    let agents: Vec<u64> = app.session.doc.features.iter().map(|f| f.id).filter(|id| !had.contains(id)).collect();
+    // The user, by hand, meanwhile.
+    app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0]})).unwrap();
+    app.run("parameters.change", json!({"name": "by_hand", "expression": "4 mm"})).unwrap();
+    assert!(app.session.doc.features.len() > had.len() + agents.len(), "the user's box is there");
+    app.agent_chat.on_event(Event::TurnEnded { reason: String::new() });
+    end_turn(&mut app);
+    let entries = &app.session.doc.design_notes.entries;
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0].added, agents, "only the agent's box");
+    assert!(entries[0].parameters.is_empty(), "not the user's parameter: {:?}", entries[0].parameters);
+}
+
 fn hole_proposal(diameter: f64) -> Value {
     json!({
         "command": HOLE_REVIEW_COMMAND,

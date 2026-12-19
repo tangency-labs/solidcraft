@@ -90,6 +90,41 @@ fn param_values(doc: &crate::Document) -> std::collections::BTreeMap<&str, Param
     numbers.chain(texts).collect()
 }
 
+/// The user parameters (number and text) `after` added, changed (expression or unit) and removed
+/// since `before`, by name; a parameter a dimension or feature made for itself is left out when it
+/// comes or goes.
+pub fn parameter_changes(before: &crate::Document, after: &crate::Document) -> Vec<ParamChange> {
+    let mut changes = Vec::new();
+    let old_params = param_values(before);
+    let new_params = param_values(after);
+    for (name, p) in &new_params {
+        match old_params.get(name) {
+            Some(was) if was.expr == p.expr && was.unit == p.unit => {}
+            Some(was) => changes.push(ParamChange {
+                name: (*name).to_owned(),
+                from: Some(was.expr.to_owned()),
+                from_unit: unit_of(was.unit),
+                to: Some(p.expr.to_owned()),
+                to_unit: unit_of(p.unit),
+            }),
+            None if p.model => {}
+            None => changes.push(ParamChange {
+                name: (*name).to_owned(),
+                to: Some(p.expr.to_owned()),
+                to_unit: unit_of(p.unit),
+                ..ParamChange::default()
+            }),
+        }
+    }
+    changes.extend(old_params.iter().filter(|(name, p)| !p.model && !new_params.contains_key(*name)).map(|(name, p)| ParamChange {
+        name: (*name).to_owned(),
+        from: Some(p.expr.to_owned()),
+        from_unit: unit_of(p.unit),
+        ..ParamChange::default()
+    }));
+    changes
+}
+
 /// A unit as an entry keeps it: none for a unit-less number.
 fn unit_of(unit: &str) -> Option<String> {
     (!unit.is_empty()).then(|| unit.to_owned())
@@ -162,33 +197,7 @@ impl DesignNote {
             }
         }
         note.deleted.extend(before.features.iter().filter(|f| !new.contains_key(&f.id)).map(|f| f.id));
-        let old_params = param_values(before);
-        let new_params = param_values(after);
-        for (name, p) in &new_params {
-            match old_params.get(name) {
-                Some(was) if was.expr == p.expr && was.unit == p.unit => {}
-                Some(was) => note.parameters.push(ParamChange {
-                    name: (*name).to_owned(),
-                    from: Some(was.expr.to_owned()),
-                    from_unit: unit_of(was.unit),
-                    to: Some(p.expr.to_owned()),
-                    to_unit: unit_of(p.unit),
-                }),
-                None if p.model => {}
-                None => note.parameters.push(ParamChange {
-                    name: (*name).to_owned(),
-                    to: Some(p.expr.to_owned()),
-                    to_unit: unit_of(p.unit),
-                    ..ParamChange::default()
-                }),
-            }
-        }
-        note.parameters.extend(old_params.iter().filter(|(name, p)| !p.model && !new_params.contains_key(*name)).map(|(name, p)| ParamChange {
-            name: (*name).to_owned(),
-            from: Some(p.expr.to_owned()),
-            from_unit: unit_of(p.unit),
-            ..ParamChange::default()
-        }));
+        note.parameters = parameter_changes(before, after);
         note
     }
 
