@@ -331,7 +331,9 @@ fn the_faces_a_refusal_says_to_skip_are_named_so_skip_leaves_them_out() {
     let mut s = Session::default();
     thin_block(&mut s);
     rule(&mut s, "Thin", 0.45, TEST.k_factor, 0.45, 0.1);
-    let refused = s.execute("sheet.convert", &json!({"body": "Block"})).err().map(|e| e.to_string()).unwrap_or_default();
+    // Kept beside its sheet, the block is Convert's alone: a thin body Convert refuses is
+    // recognized otherwise (T-7526).
+    let refused = s.execute("sheet.convert", &json!({"body": "Block", "keep_body": true})).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(refused.matches("the panel from the face at").count() == 4 && refused.contains("leave it no material"), "{refused}");
     let sides = names_in(&refused, "skip those faces (");
     let distinct: std::collections::BTreeSet<&String> = sides.iter().collect();
@@ -344,7 +346,8 @@ fn the_faces_a_refusal_says_to_skip_are_named_so_skip_leaves_them_out() {
     thin_block(&mut s);
     rule(&mut s, "Thick", 0.6, TEST.k_factor, 0.6, 0.6);
     let sides = json!([[10.0, 0.0, 0.5], [20.0, 10.0, 0.5], [10.0, 20.0, 0.5], [0.0, 10.0, 0.5]]);
-    let refused = s.execute("sheet.convert", &json!({"body": "Block", "skip": sides})).err().map(|e| e.to_string()).unwrap_or_default();
+    let refused =
+        s.execute("sheet.convert", &json!({"body": "Block", "skip": sides, "keep_body": true})).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(refused.contains("overlap at (10.000, 10.000, 0.500)"), "{refused}");
     let panels = names_in(&refused, "Skip one of the faces (");
     assert_eq!(panels.len(), 2, "both panels named: {refused}");
@@ -420,9 +423,10 @@ fn panels_whose_material_would_overlap_are_refused_naming_them() {
     let outside = convert(&s, "Block", of(0.6), &[], &sides, true).unwrap_or_else(|e| panic!("{e}"));
     let (v, _) = folded(&outside);
     assert!((v - 480.0).abs() < 1e-8 * 480.0, "{v}");
-    // Through the command: refused, and the block stays as it was.
+    // Through the command, the block kept beside its sheet (Convert's alone: a thin body Convert
+    // refuses is recognized otherwise, T-7526): refused, and the block stays as it was.
     rule(&mut s, "Thick", 0.6, TEST.k_factor, 0.6, 0.6);
-    let e = s.execute("sheet.convert", &json!({"body": "Block", "skip": sides})).err().map(|e| e.to_string()).unwrap_or_default();
+    let e = s.execute("sheet.convert", &json!({"body": "Block", "skip": sides, "keep_body": true})).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("overlap at (10.000, 10.000, 0.500)"), "{e}");
     assert!(s.model.state().surface_sheets.is_empty());
 }
@@ -441,18 +445,24 @@ fn a_whole_thin_block_under_a_thick_rule_is_refused_naming_its_sides() {
     assert!(e.matches("the panel from the face at").count() == 4 && e.contains("leave it no material"), "{e}");
 }
 
-/// A plate is sheet metal already (#22938): Convert of the whole plate 199 x 85 x 2 under the
-/// default rule, 2.5 thick, is refused by its four sides, each 2 tall and mitred in 2.5 from both
-/// its long edges, as any thin block under a thicker rule is. The refusal says the body is sheet
-/// metal 2 thick already, as Recognize reads it, and points to Recognize; nothing is made.
+/// A plate is sheet metal already (#22938): Convert alone (the plate kept beside its sheet) of the
+/// whole plate 199 x 85 x 2 under the default rule, 2.5 thick, is refused by its four sides, each
+/// 2 tall and mitred in 2.5 from both its long edges, as any thin block under a thicker rule is.
+/// The refusal says the body is sheet metal 2 thick already, as Recognize reads it, and points to
+/// Recognize; nothing is made. Converted in place, the plate is recognized instead (T-7526), its
+/// own 2 mm: 199 × 85 × 2 = 33 830 mm³.
 #[test]
 fn a_plate_converted_whole_is_refused_pointing_to_recognize() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 199, "width": 85, "height": 2, "body_name": "Plate"}));
-    let e = s.execute("sheet.convert", &json!({"body": "Plate"})).err().map(|e| e.to_string()).unwrap_or_default();
+    let e = s.execute("sheet.convert", &json!({"body": "Plate", "keep_body": true})).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.matches("the panel from the face at").count() == 4 && e.contains("leave it no material"), "{e}");
     assert!(e.contains("The body is sheet metal 2.000 mm thick already: Recognize it instead"), "{e}");
     assert!(s.model.state().surface_sheets.is_empty());
+    let got = run(&mut s, "sheet.convert", json!({"body": "Plate"}));
+    assert!(got["warning"].as_str().is_some_and(|w| w.contains("sheet metal 2 mm thick already: recognized as it is")), "{got}");
+    assert!(!s.model.state().surface_sheets.is_empty());
+    assert!((body_volume(&s, "Plate") - 33_830.0).abs() < 1e-6 * 33_830.0, "{}", body_volume(&s, "Plate"));
 }
 
 /// The shapes of corner relief a rule can ask for.

@@ -1545,6 +1545,33 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         named = Some(q);
     }
     let p = named.as_ref().unwrap_or(p);
+    // A body that is sheet metal already (T-7526), converted whole, that Convert refuses is
+    // recognized instead: Convert takes every face as a panel, the body's other side and the
+    // walls of its openings too, so their material meets, or the walls round an opening with
+    // rounded corners close a ring of bends. Recognize reads its two sides as one sheet of its own
+    // thickness. A body Convert takes (a thin block under a foil's rule, six panels) is converted
+    // as before. Only where nothing Convert alone does is asked for: no faces picked or engraved,
+    // the material inside, and the body not kept beside the sheet.
+    if picked.is_empty() && engrave.is_empty() && direction.is_empty() && !keep_body {
+        let points: Vec<Vec3> = skip.iter().map(|f| f.0).collect();
+        if let Ok(m) = measure(s, cmd, &body, None, &points)
+            && refused_whole(s, &body, rule.as_deref(), &bends, &points)
+        {
+            let rule = match rule {
+                Some(rule) => Some(rule),
+                None => own_rule(s, cmd, &body, None, &skip, &m)?,
+            };
+            let kind = FeatureKind::SheetRecognize { body: BodyName(body), face: None, skip, bends: bends.into_iter().map(Position).collect(), rule };
+            let mut reply = add_feature(s, p, kind)?;
+            let said = format!("the body is sheet metal {} mm thick already: recognized as it is", compact(m.thickness, 3));
+            let warning = match reply.get("warning").and_then(Value::as_str).filter(|w| !w.is_empty()) {
+                Some(w) => format!("{said}; {w}"),
+                None => said,
+            };
+            reply["warning"] = json!(warning);
+            return Ok(reply);
+        }
+    }
     let (body, bends): (BodyName, Vec<Position>) = (BodyName(body), bends.into_iter().map(Position).collect());
     let kind = match picked.split_first() {
         Some((face, faces)) => FeatureKind::SheetConvert { body, face: *face, faces: faces.to_vec(), rule, bends, engrave, direction, keep_body },
@@ -1583,7 +1610,8 @@ fn material_side_of(p: &Value, cmd: &str) -> Result<String> {
 }
 
 /// `sheet.recognize` (#6748): a body that is sheet metal already becomes the rule's sheet: the
-/// rule named, the active one, or with `new_rule`, one made from the body.
+/// rule named, with `new_rule` one made from the body, or with neither the active one where it is
+/// as thick as the body, else one made from the body (see [`own_rule`], T-7526).
 fn recognize(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sheet.recognize";
     let body = str_(p, "body").ok_or_else(|| bad(cmd, "`body` is required"))?.to_string();
@@ -1618,10 +1646,30 @@ fn recognize(s: &mut Session, p: &Value) -> Result<Value> {
             let name = sheet_rule_name(v).map_err(|why| bad(cmd, why))?.to_string();
             Some(rule_from_body(s, cmd, &name, &body, face, &skip)?)
         }
-        None => rule_param(s, p, cmd)?,
+        None => match rule_param(s, p, cmd)? {
+            Some(rule) => Some(rule),
+            // No rule named: the active one where it is as thick as the body (see `own_rule`). A
+            // body that measures as no sheet takes it, and the feature says why it is none.
+            None => {
+                let points: Vec<Vec3> = skip.iter().map(|f| f.0).collect();
+                match measure(s, cmd, &body, face.map(|f| f.0), &points) {
+                    Ok(m) => own_rule(s, cmd, &body, face, &skip, &m)?,
+                    Err(_) => None,
+                }
+            }
+        },
     };
     let bends = bends.into_iter().map(Position).collect();
     add_feature(s, p, FeatureKind::SheetRecognize { body: BodyName(body), face, skip, bends, rule })
+}
+
+/// Whether Convert refuses body `body` taken whole, less the faces at `skip`, bent at `bends`,
+/// under `rule` (the active one where none is named): see [`solidcraft_doc::Document::whole_convert_refusal`].
+fn refused_whole(s: &Session, body: &str, rule: Option<&str>, bends: &[Vec3], skip: &[Vec3]) -> bool {
+    let state = s.model.state();
+    let Some(mb) = state.body(body) else { return false };
+    let (vals, _) = s.doc.param_values();
+    s.doc.whole_convert_refusal(&vals, &s.doc.sheet_rule(rule), mb, bends, skip).is_some()
 }
 
 /// Body `body` measured as sheet metal, as Recognize reads it (see `measure_sheet_body`): the
@@ -1642,8 +1690,58 @@ fn rule_from_body(s: &mut Session, cmd: &str, name: &str, body: &str, face: Opti
     if s.doc.sheet.rules.iter().any(|r| r.name == name) || name == SheetRule::steel().name {
         return Err(bad(cmd, format!("there is a sheet metal rule `{name}` already: pass it as `rule`, or name the new one otherwise")));
     }
+    let points: Vec<Vec3> = skip.iter().map(|f| f.0).collect();
+    let m = measure(s, cmd, body, face.map(|f| f.0), &points)?;
+    let rule = body_rule(s, name, body, face, skip, &m);
+    let doc = s.doc_mut();
+    if doc.sheet.rules.len() >= 1000 {
+        return Err(EngineError::Other("too many rules".into()));
+    }
+    doc.sheet.rules.push(rule);
+    Ok(name.to_string())
+}
+
+/// The rule a body that is sheet metal already, measured `m`, is recognized under when the user
+/// names none (T-7526): none (the active one) where the active rule is as thick as the body, else
+/// one made from the body as `new_rule` makes it (see [`rule_from_body`]), so the sheet keeps the
+/// body's own thickness instead of rebuilding it at the active rule's. A rule of the design with
+/// the same values already is taken again; a new one is named after its thickness.
+fn own_rule(
+    s: &mut Session,
+    cmd: &str,
+    body: &str,
+    face: Option<FacePick>,
+    skip: &[FacePick],
+    m: &solidcraft_doc::SheetMeasure,
+) -> Result<Option<String>> {
+    let (vals, _) = s.doc.param_values();
+    let active = s.doc.rule_values(&vals, &s.doc.sheet_rule(None)).ok().map(|r| r.thickness);
+    // The body's thickness is read to 1e-9 mm (see `rule_from_body`).
+    if active.is_some_and(|t| (t - m.thickness).abs() <= 1e-9 * m.thickness.max(1.0)) {
+        return Ok(None);
+    }
+    let rule = body_rule(s, "", body, face, skip, m);
+    let same = |r: &SheetRule| SheetRule { name: String::new(), ..r.clone() } == rule;
+    if let Some(r) = s.doc.sheet.rules.iter().find(|r| same(r)) {
+        return Ok(Some(r.name.clone()));
+    }
+    let base = format!("{} mm sheet", compact(m.thickness, 3));
+    let taken = |n: &str| s.doc.sheet.rules.iter().any(|r| r.name == n) || n == SheetRule::steel().name;
+    let name = std::iter::once(base.clone())
+        .chain((2..1000).map(|i| format!("{base} ({i})")))
+        .find(|n| !taken(n))
+        .ok_or_else(|| bad(cmd, "no free name for a rule made from the body"))?;
+    let doc = s.doc_mut();
+    if doc.sheet.rules.len() >= 1000 {
+        return Err(EngineError::Other("too many rules".into()));
+    }
+    doc.sheet.rules.push(SheetRule { name: name.clone(), ..rule });
+    Ok(Some(name))
+}
+
+/// The rule `name` made from body `body`, measured `m` (see [`rule_from_body`]).
+fn body_rule(s: &Session, name: &str, body: &str, face: Option<FacePick>, skip: &[FacePick], m: &solidcraft_doc::SheetMeasure) -> SheetRule {
     let skip: Vec<Vec3> = skip.iter().map(|f| f.0).collect();
-    let m = measure(s, cmd, body, face.map(|f| f.0), &skip)?;
     let mut radii: Vec<f64> = m.radii.iter().map(|r| (r * 1e9).round() / 1e9).collect();
     radii.sort_by(f64::total_cmp);
     let smaller = |x: &[f64], y: &[f64]| match (x.first(), y.first()) {
@@ -1663,12 +1761,7 @@ fn rule_from_body(s: &mut Session, cmd: &str, name: &str, body: &str, face: Opti
     if let Some(g) = own_gap {
         rule.gap = format!("{} mm", (g * 1e9).round() / 1e9);
     }
-    let doc = s.doc_mut();
-    if doc.sheet.rules.len() >= 1000 {
-        return Err(EngineError::Other("too many rules".into()));
-    }
-    doc.sheet.rules.push(rule);
-    Ok(name.to_string())
+    rule
 }
 
 /// `sheet.measure_body` (#6748): a body measured as sheet metal, as Recognize reads it.

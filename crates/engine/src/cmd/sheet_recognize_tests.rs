@@ -85,15 +85,16 @@ fn a_new_rule_from_the_body_gives_the_body_back() {
     assert_eq!(again.doc.sheet.rules.len(), 1, "a refused call makes no rule");
 }
 
-/// The rule wins over the body: a 3 mm rule of R 3 recognizes the 2 mm L as its own sheet, the
-/// rule's thickness taken in from the outside, bent R 3 at the outside's virtual sharp: 40 + 60
-/// less 2·6·tan 45° − (π/2)(3 + 0.44·3).
+/// The rule named wins over the body: a 3 mm rule of R 3 recognizes the 2 mm L as its own sheet,
+/// the rule's thickness taken in from the outside, bent R 3 at the outside's virtual sharp: 40 + 60
+/// less 2·6·tan 45° − (π/2)(3 + 0.44·3). (With no rule named, Recognize keeps the body's own
+/// thickness, T-7526.)
 #[test]
 fn a_recognized_body_takes_the_rules_thickness_and_radius() {
     let mut s = Session::default();
     rule(&mut s, "Thick", 3.0, 0.44, 3.0, 0.5);
     modelled_l(&mut s);
-    run(&mut s, "sheet.recognize", json!({"body": "Section"}));
+    run(&mut s, "sheet.recognize", json!({"body": "Section", "rule": "Thick"}));
     assert!((flat(&mut s)["thickness"].as_f64().unwrap_or(0.0) - 3.0).abs() < 1e-9);
     let across = 100.0 - deduction(FRAC_PI_2, 3.0, 3.0, 0.44);
     assert!(same_size(flat_size(&mut s), (across, 100.0), 1e-6), "{:?} vs {across}", flat_size(&mut s));
