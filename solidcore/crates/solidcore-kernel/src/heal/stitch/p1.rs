@@ -581,6 +581,86 @@ impl StitchCallback for SharedCurveStitchCallback {
     }
 }
 
+/// Not upstream: the keep choice of a screw sweep's stitch. Neighbouring walls of a screw
+/// sweep share their boundary helices: each is the path of one point of the section, built
+/// from either side, so the two edges have the same degree, knots and weights over the same
+/// interval and control points that differ by rounding alone (the same point moved a whole
+/// pitch by two sums). Such curves are at most `d` apart, `d` the largest distance between
+/// corresponding control points: with equal weights each curve point is the same convex
+/// combination of its control points. Where `d` is within a thousandth of the smaller edge
+/// tolerance, the drop distances [`select_topology_to_keep`] measures weigh only rounding
+/// against rounding, so the choice is its simple selection (more faces, then fewer knots,
+/// then the first) without measuring, at the distance `d`. Every other pair is
+/// [`select_topology_to_keep`]'s.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NearCurveStitchCallback;
+
+impl StitchCallback for NearCurveStitchCallback {
+    fn select_topology_to_keep(
+        &mut self,
+        k: &Kernel,
+        b: &Brep,
+        first: EntityRef,
+        second: EntityRef,
+        dist_between: f64,
+    ) -> Result<KeepChoice> {
+        if let (EntityRef::Edge(edge1), EntityRef::Edge(edge2)) = (first, second) {
+            if let Some(d) = control_point_gap(b, edge1, edge2)? {
+                let room = 1e-3 * edge::tolerance(b, edge1)?.min(edge::tolerance(b, edge2)?);
+                if d <= room {
+                    let faces1 = edge::faces(b, edge1, None)?.len();
+                    let faces2 = edge::faces(b, edge2, None)?.len();
+                    let out = KeepChoice {
+                        max_distance: d,
+                        keep_first: true,
+                    };
+                    return simple_edge_choice(k, b, edge1, edge2, faces1, faces2, out);
+                }
+            }
+        }
+        select_topology_to_keep(self, k, b, first, second, dist_between)
+    }
+}
+
+/// The largest distance between corresponding control points of the B-splines of edges
+/// `edge1` and `edge2`, rounded up, where both have the same interval, dimension, degree,
+/// knots and weights to the bit (each curve then lies within it of the other); `None`
+/// otherwise.
+fn control_point_gap(b: &Brep, edge1: EdgeId, edge2: EdgeId) -> Result<Option<f64>> {
+    let (i1, i2) = (edge::interval(b, edge1)?, edge::interval(b, edge2)?);
+    if i1.min() != i2.min() || i1.max() != i2.max() {
+        return Ok(None);
+    }
+    let (Some(c1), Some(c2)) = (edge::curve(b, edge1)?, edge::curve(b, edge2)?) else {
+        return Ok(None);
+    };
+    let (CurveKind::BSpline(s1), CurveKind::BSpline(s2)) = (c1.kind(), c2.kind()) else {
+        return Ok(None);
+    };
+    let (Ok(a), Ok(z)) = (s1.canonical(), s2.canonical()) else {
+        return Ok(None);
+    };
+    if a.dim != z.dim
+        || a.degree != z.degree
+        || a.knot_multiplicities != z.knot_multiplicities
+        || a.knots != z.knots
+        || a.weights != z.weights
+        || a.control_points.len() != z.control_points.len()
+    {
+        return Ok(None);
+    }
+    let mut gap = 0.0_f64;
+    for (p, q) in a.control_points.iter().zip(&z.control_points) {
+        let d = p.distance(*q);
+        if !d.is_finite() {
+            return Ok(None);
+        }
+        gap = gap.max(d);
+    }
+    // one rounding of the distance, a few units in its last place
+    Ok(Some(gap * (1.0 + 4.0 * f64::EPSILON)))
+}
+
 /// Whether edges `edge1` and `edge2` lie on the same B-spline over the same interval, to
 /// the bit.
 fn one_curve(b: &Brep, edge1: EdgeId, edge2: EdgeId) -> Result<bool> {
@@ -3356,6 +3436,59 @@ mod tests {
         assert_eq!(e.cause(), Some(&error));
         assert!(e.is_defect());
         assert_eq!(e.upstream_status(), Some(crate::error::SM_ERR));
+    }
+
+    /// Two edges on B-splines alike but for an end point three units in the last place apart
+    /// are kept by the near-curve choice without measuring, at their control points' gap;
+    /// an end point a micron apart, or other knots, are the default choice's.
+    #[test]
+    fn near_curves_keep_without_measuring_within_their_control_point_gap() {
+        let k = Kernel::default();
+        let mut b = Brep::new_with_infinite_region().unwrap();
+        let shell = b
+            .add_shell_record(crate::topology::Shell {
+                region: b.infinite_region(),
+                ..Default::default()
+            })
+            .unwrap();
+        let edges = edges_between(&mut b, EdgeuseOwner::Shell(Some(shell)), 2);
+        let end = Point3::new(1.0, 0.25, 0.5);
+        let set = |b: &mut Brep, e: EdgeId, q: Point3| {
+            let line =
+                crate::nurbs::b_spline_curve::BSplineCurve::create_line_segment(3, Point3::ZERO, q)
+                    .unwrap();
+            let rec = b.edge_mut(e).unwrap();
+            rec.curve = Some(Curve::from(line));
+            rec.tolerance = 1e-5;
+        };
+        let nudged = Point3::new(1.0 + 3.0 * f64::EPSILON, 0.25, 0.5);
+        set(&mut b, edges[0], end);
+        set(&mut b, edges[1], nudged);
+        let d = control_point_gap(&b, edges[0], edges[1]).unwrap().unwrap();
+        assert!(d >= end.distance(nudged) && d < 1e-15, "{d}");
+        let (first, second) = (EntityRef::Edge(edges[0]), EntityRef::Edge(edges[1]));
+        let choice = NearCurveStitchCallback
+            .select_topology_to_keep(&k, &b, first, second, 1e-4)
+            .unwrap();
+        assert_eq!(
+            choice,
+            KeepChoice {
+                max_distance: d,
+                keep_first: true
+            }
+        );
+
+        set(&mut b, edges[1], Point3::new(1.0 + 1e-3, 0.25, 0.5));
+        let far = control_point_gap(&b, edges[0], edges[1]).unwrap().unwrap();
+        assert!(far > 1e-3 * 1e-5, "{far}");
+        let choice = NearCurveStitchCallback
+            .select_topology_to_keep(&k, &b, first, second, 1e-4)
+            .unwrap();
+        assert_ne!(choice.max_distance, far);
+
+        b.edge_mut(edges[1]).unwrap().interval =
+            crate::geom::extent1d::Extent1d::from_raw(0.0, 0.5);
+        assert_eq!(control_point_gap(&b, edges[0], edges[1]).unwrap(), None);
     }
 
     /// The stitcher's checks of the caller's arguments, and its declined split, are named
