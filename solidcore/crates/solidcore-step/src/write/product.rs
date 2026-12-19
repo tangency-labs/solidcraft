@@ -1442,4 +1442,36 @@ mod tests {
             assert_eq!(bodies(vec![made("A", Some(&bad))], &Header::default()), Err(ExportError::Material { name: "A".into() }), "{density}");
         }
     }
+
+    /// #35269: a closed surface body (a closed shell whose enclosed region is marked void rather
+    /// than solid) writes a `SHELL_BASED_SURFACE_MODEL` over a `CLOSED_SHELL` in a
+    /// `MANIFOLD_SURFACE_SHAPE_REPRESENTATION` (never a `MANIFOLD_SOLID_BREP`), and reading that
+    /// STEP text back gives a closed surface body (`sheet == true`, no material region).
+    #[test]
+    fn a_closed_surface_body_writes_a_closed_shell_surface_model_and_reads_back_as_a_surface() {
+        let mut record = box_record();
+        for region in record.regions.iter_mut().skip(1) {
+            region.void = true;
+        }
+        assert!(record.material_regions().is_empty());
+
+        let text = bodies(vec![body("ShellBox", &record)], &Header::default()).unwrap();
+        assert!(!text.contains("MANIFOLD_SOLID_BREP("), "closed surface must not write MANIFOLD_SOLID_BREP:\n{text}");
+        assert!(text.contains("SHELL_BASED_SURFACE_MODEL('ShellBox',"), "missing SHELL_BASED_SURFACE_MODEL:\n{text}");
+        assert!(text.contains("CLOSED_SHELL("), "closed surface must keep its CLOSED_SHELL:\n{text}");
+        assert!(text.contains("MANIFOLD_SURFACE_SHAPE_REPRESENTATION("), "missing MANIFOLD_SURFACE_SHAPE_REPRESENTATION:\n{text}");
+        assert!(!text.contains("OPEN_SHELL("), "closed surface must not downgrade to OPEN_SHELL:\n{text}");
+
+        let ex = p21::parse(&text).unwrap();
+        let model = ex.entities.iter().find(|(_, e)| e.name() == "SHELL_BASED_SURFACE_MODEL").map(|(id, _)| *id).expect("SHELL_BASED_SURFACE_MODEL");
+        let context = crate::units::Context::default();
+        let read = crate::topology::read_solid(&ex, model, context).unwrap();
+        assert!(read.sheet, "reading a SHELL_BASED_SURFACE_MODEL over a CLOSED_SHELL must produce a sheet");
+        assert!(
+            read.brep.material_regions().is_empty(),
+            "reading a closed-shell surface model must leave no material region: {:?}",
+            read.brep.regions
+        );
+        assert_eq!(read.brep.faces.len(), record.faces.len());
+    }
 }
