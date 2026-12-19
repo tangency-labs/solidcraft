@@ -46,8 +46,13 @@
 //! splits T's edge along E, two vertices and two edges of T for one, and `Relate` refused
 //! them. Such a curve is read as a chain: consecutive intervals on F whose ends all lie on E
 //! or its vertices, each a run along E or a detour (its middle inside F, or left unknown as
-//! the #33918 wall's is; any other class ends the chain), at least one a detour. The whole
-//! chain is dropped from both faces when:
+//! the #33918 wall's is; any other class ends the chain). At least one is a detour, or a run
+//! along E that T's classification reads inside T rather than on T's edge along E: the far
+//! side of the same rib, where the curve stays in E's band (E's tolerance 2.58e-4) all along
+//! but strays past the band of T's edge (1e-5) in the middle, so its middle piece would be
+//! a second edge inside T beside the copy. A run along E is E within E's tolerance wherever
+//! T reads it (its middle is classified to E on F), so it is the copy too. The whole chain
+//! is dropped from both faces when:
 //! - no interval of it is vertex/edge/vertex on T;
 //! - no other interval of the intersection ends on E strictly inside the chain's stretch of
 //!   E (between its outer ends): that end would be left with nothing to meet;
@@ -79,7 +84,8 @@
 //! and T are one cone or cylinder (the enclosure takes planes and cones); spheres and tori
 //! are not, nor an F whose net is not certified (only B-spline faces and procedural blends
 //! have one; an analytic F meets T in a curve from the two definitions, which does not
-//! stray). A curve that stays in E's band throughout is left to the run rule above.
+//! stray). A curve that stays in E's band throughout and that T reads on its edges all along
+//! is left to the run rule above.
 //!
 //! | Rust | Upstream |
 //! |------|----------|
@@ -426,9 +432,11 @@ fn chain_link<O: ClassObject>(
     }
 }
 
-/// The chains in the links of a curve's intervals to one edge E ([`chain_link`], in the
-/// curve's order): the maximal runs of consecutive linked intervals (first and last index)
-/// that hold at least one detour. A run along E alone is the run rule's.
+/// The chains in the marked links of a curve's intervals to one edge E (`None` for an
+/// interval [`chain_link`] does not link, `Some(marked)` for one it does, in the curve's
+/// order): the maximal runs of consecutive linked intervals (first and last index) that
+/// hold at least one marked link, a detour on F or a run along E that T reads inside T.
+/// Runs along E that T reads on its edges are the run rule's.
 fn chains(links: &[Option<bool>]) -> Vec<[usize; 2]> {
     let mut out = Vec::new();
     let mut start: Option<(usize, bool)> = None;
@@ -515,7 +523,8 @@ fn other_end_on_stretch<O: ClassObject>(
 /// Whether the intervals `chain` (from the first to the last, consecutive in the curve's
 /// classifications) of a pair's curve `own` (pair, curve, side), `run_cc` on face `f` and
 /// `t_cc` on face `t`, are one copy of an edge E of `f` that a coincident pair copies onto
-/// `t`, though some of them leave E's band over a strip of `f` tangent to `t` (module docs,
+/// `t`, though some of them leave E's band over a strip of `f` tangent to `t`, or T reads them
+/// inside `t` (module docs,
 /// "Tangent along E"): none is vertex/edge/vertex on T; no other interval ends on E inside
 /// the chain's stretch; a coincident pair (B, T) with B the other face of E copies E whole,
 /// B and T are one surface over E's box (one plane, or
@@ -541,28 +550,6 @@ fn tangent_chain_copied<O: ClassObject + SolutionObject + Ord>(
         if is_vertex_edge_vertex(t_cc.at(l)?) {
             return Ok(false);
         }
-    }
-    let (Some(curve), Some(uv)) = (
-        run_cc.curve().and_then(|h| ClassGeometry::curve(g, h)),
-        uv.and_then(|h| ClassGeometry::curve(g, h)),
-    ) else {
-        return Ok(false);
-    };
-    // the chain's stretch of E, between its outer ends, holds no other curve's end
-    let (Some(e0), Some(e1)) = (
-        param_on_edge(g, ends, &run_cc.at(first)?.start),
-        param_on_edge(g, ends, &run_cc.at(last)?.end),
-    ) else {
-        return Ok(false);
-    };
-    if other_end_on_stretch(
-        g,
-        all,
-        (pi, ci, side, chain),
-        ends,
-        [e0.min(e1), e0.max(e1)],
-    )? {
-        return Ok(false);
     }
     let (eb, e, _, _) = ends;
     let Some((tb, tf)) = face_of(g, t) else {
@@ -652,16 +639,43 @@ fn tangent_chain_copied<O: ClassObject + SolutionObject + Ord>(
     if !copied {
         return Ok(false);
     }
-    // (A's net and B's equation, once for the chain)
-    let Some(faces) = detour_faces(brep, f, t)? else {
+    // the chain's stretch of E, between its outer ends, holds no other curve's end (read
+    // after the pair is found, the cheaper test)
+    let (Some(e0), Some(e1)) = (
+        param_on_edge(g, ends, &run_cc.at(first)?.start),
+        param_on_edge(g, ends, &run_cc.at(last)?.end),
+    ) else {
         return Ok(false);
     };
+    if other_end_on_stretch(
+        g,
+        all,
+        (pi, ci, side, chain),
+        ends,
+        [e0.min(e1), e0.max(e1)],
+    )? {
+        return Ok(false);
+    }
+    // every detour's strip certified (A's net and B's equation looked up once for the
+    // chain, and only for a chain with a detour)
+    let mut faces = None;
     for l in first..=last {
         k.check_cancelled(OP)?;
         let ivl = run_cc.at(l)?;
-        if chain_link(g, ivl, ends) == Some(true)
-            && !detour_within(k, brep, &faces, ivl, curve, uv, tol)?
-        {
+        if chain_link(g, ivl, ends) != Some(true) {
+            continue;
+        }
+        if faces.is_none() {
+            faces = detour_faces(brep, f, t)?;
+        }
+        let (Some(faces), Some(curve), Some(uv)) = (
+            faces.as_ref(),
+            run_cc.curve().and_then(|h| ClassGeometry::curve(g, h)),
+            uv.and_then(|h| ClassGeometry::curve(g, h)),
+        ) else {
+            return Ok(false);
+        };
+        if !detour_within(k, brep, faces, ivl, curve, uv, tol)? {
             return Ok(false);
         }
     }
@@ -733,9 +747,13 @@ pub(super) fn drop_runs_along_coincident_copies<O: ClassObject + SolutionObject 
                     }
                 }
                 for ends in edges {
+                    // (each link marked when the chain rule must take it: a detour, or a
+                    // run that T reads off its edges, inside T)
                     let mut links = Vec::new();
                     for l in 0..n {
-                        links.push(chain_link(g, ccs.0.at(l)?, ends));
+                        let link = chain_link(g, ccs.0.at(l)?, ends);
+                        let off_t_edges = detour_class(ccs.1.at(l)?.mid.point_class());
+                        links.push(link.map(|detour| detour || off_t_edges));
                     }
                     for chain in chains(&links) {
                         if tangent_chain_copied(
@@ -776,10 +794,10 @@ pub(super) fn drop_runs_along_coincident_copies<O: ClassObject + SolutionObject 
 mod tests {
     use super::*;
 
-    /// A chain is a maximal run of linked intervals holding a detour: run, detour, run, then
-    /// an interval off E, then a detour alone at the end, gives the first three only when
-    /// the lone detour is linked to nothing (it is a chain of its own: one detour); runs
-    /// along E alone give none.
+    /// A chain is a maximal run of linked intervals holding a marked one (a detour, or a run
+    /// T reads inside T): marked, unmarked and marked links around an unlinked interval give
+    /// the run before it and the lone marked link after it (a chain of its own); unmarked
+    /// runs alone give none.
     #[test]
     fn chains_are_the_linked_runs_that_hold_a_detour() {
         let (run, detour) = (Some(false), Some(true));

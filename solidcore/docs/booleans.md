@@ -423,9 +423,13 @@ inside T that no other curve reaches, beside the split points the coincident pai
 makes on T's edge along E: two vertices and two edges of T for one, which `Relate` refuses.
 The rule above then reads the curve as a chain: consecutive intervals of the curve on F whose
 ends all lie on E (on E or at its vertices), each running along E (its middle classified to E)
-or leaving E and coming back to it (a detour, at least one: its middle inside F, or left
-unknown by the classification; any other class ends the chain). The whole chain is dropped
-from the pair, on both faces, when:
+or leaving E and coming back to it (a detour: its middle inside F, or left unknown by the
+classification; any other class ends the chain). At least one is a detour, or a run along E
+that T's classification reads inside T rather than on T's edge along E: on the far side of
+the same rib the curve stays in E's band (E's tolerance 2.58e-4) all along but strays past
+the band of T's edge (1e-5) in the middle, which made the same second edge inside T. A run
+along E is E within E's tolerance wherever T reads it, so it is the copy too. The whole
+chain is dropped from the pair, on both faces, when:
 - B and T are proved one surface over E's box, one plane by the plane test of
   `query::same_surface` (its rounding counted) or by `same_analytic_surface`;
 - the coincident pair (B, T) has a curve that is E whole on B (it imprints E's copy on T);
@@ -456,8 +460,9 @@ proves B and T one cone or cylinder (the strip is enclosed against a cone); sphe
 are not (the enclosure takes planes and cones only). F must be a B-spline face or a procedural
 blend, whose net is certified (`net_of`); an analytic F meets a plane or a cone in a curve
 computed from the two definitions, which does not stray, and any other F is intersected as
-before. A curve that never leaves E's band is the run rule's, above (test `boolean.rs`
-`a_slab_pressed_onto_an_imported_rib_side_joins_the_part`).
+before. A curve that never leaves E's band and that T reads on its edges all along is the run
+rule's, above (tests `boolean.rs` `a_slab_pressed_onto_an_imported_rib_side_joins_the_part`
+and `a_slab_pressed_onto_the_far_side_of_an_imported_rib_joins_the_part`).
 
 **One point per proto vertex.** Each body classifies a curve end within its own band, so a point
 1.4e-5 from a vertex of each body classifies onto both even when the two vertices are 2.8e-5 apart,

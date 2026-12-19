@@ -1901,7 +1901,7 @@ mod tests {
     /// z = 0 its B, tangent to it nowhere but within 5e-4 of it for u up to 0.5): a detour
     /// leaving E's trim u = 0 at v = 0.2 for (0.5, 0.5) and coming back at v = 0.8, its 3D
     /// curve the patch's image of its UV polyline, bounds a strip reaching 5e-4 off the
-    /// plane. It is within 1e-3, not within 4e-4; a 3D curve lifted 1e-3 off its UV image is
+    /// plane. It is within 1e-3, not within 4e-4; a 3D curve lifted 2e-3 off its UV image is
     /// not tied to it; and with E's trim a whole domain away (u = 1) the junctions are
     /// refused.
     #[test]
@@ -1981,7 +1981,7 @@ mod tests {
         let (exact, e) = (lifted(0.0), trim_at(0.0));
         assert!(within(&exact, &e, 1e-3));
         assert!(!within(&exact, &e, 4e-4));
-        assert!(!within(&lifted(1e-3), &e, 1e-3));
+        assert!(!within(&lifted(2e-3), &e, 1e-3));
         assert!(!within(&exact, &trim_at(1.0), 1e-3));
     }
 

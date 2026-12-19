@@ -15417,9 +15417,23 @@ fn a_wedge_a_hair_steep_is_cut_or_empty_never_refused() {
 /// and the sum of the two; it is one closed solid.
 #[test]
 fn a_slab_pressed_onto_an_imported_rib_side_joins_the_part() {
+    rib_side_slab_joins(include_bytes!("data/issue_17597_rib_side_slab.smb.gz"));
+}
+
+/// tangency-labs/solidcraft#17597: the same Press Pull +2.5 mm on the far side of the same rib
+/// (the issue's pick at (-69.69, -23.26, -11.47), the side that built before 0.58.0), its
+/// slab as SolidCraft hands it to the union; the same checks.
+#[test]
+fn a_slab_pressed_onto_the_far_side_of_an_imported_rib_joins_the_part() {
+    rib_side_slab_joins(include_bytes!("data/issue_17597_rib_side_slab_far.smb.gz"));
+}
+
+/// The union of #17597's imported part with `slab` (a gzipped `.smb`) is one solid holding
+/// both, whose geometry report adds nothing to the part's.
+fn rib_side_slab_joins(slab: &[u8]) {
     all_fixes();
     let part = smb_gz(include_bytes!("data/issue_17597_ribbed_part.smb.gz"));
-    let slab = smb_gz(include_bytes!("data/issue_17597_rib_side_slab.smb.gz"));
+    let slab = smb_gz(slab);
     let (vp, vs) = (volume(&part), volume(&slab));
     let joined = union_copies(&part, &slab).unwrap().unwrap();
     assert_eq!(joined.solid_count().unwrap(), 1);
