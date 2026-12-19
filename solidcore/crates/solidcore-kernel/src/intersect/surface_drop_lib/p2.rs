@@ -1900,6 +1900,159 @@ mod tests {
         assert!(curves.is_empty() && !ch);
     }
 
+    /// The two-span polygon about the knot point `k` with neighbours `a` and `b` (its end
+    /// knot points well inside `[0, 1]^2`), flushed with UV tolerances 0.01 through the
+    /// fix-up `bound` gives (upstream's without): the result, the stored curves, the
+    /// `fix_bc_change` flag and the breakpoints left behind.
+    fn flush_about(
+        a: (f64, f64),
+        k: (f64, f64),
+        b: (f64, f64),
+        knots: [f64; 3],
+        bound: Option<&MoveBound>,
+    ) -> (Result<()>, Vec<BSplineCurve>, bool, Vec<f64>) {
+        let kernel = Kernel::default();
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let mut polygon: Vec<Point3> = [(0.2, 0.3), (0.3, 0.2), a, k, b, (0.7, 0.2), (0.8, 0.3)]
+            .iter()
+            .map(|&(u, v)| Point3::new(u, v, 0.0))
+            .collect();
+        let mut knots = knots.to_vec();
+        let (mut curves, mut changed) = (Vec::new(), false);
+        let r = flush_curve_bounded(
+            &domain,
+            &mut polygon,
+            &mut knots,
+            0.01,
+            0.01,
+            &mut curves,
+            &mut changed,
+            bound.map(|m| (&kernel, m)),
+        );
+        (r, curves, changed, knots)
+    }
+
+    /// The stored curve's control points, asserted in `[0, 1]^2`, and the sine of its turn at
+    /// the knot `t` (from its left first derivative to its right one, asserted not reversed).
+    fn stored_turn(curve: &BSplineCurve, t: f64) -> (Vec<Point3>, f64) {
+        let (points, _) = curve.control_polygon().unwrap();
+        let inside = |c: f64| (0.0..=1.0).contains(&c);
+        assert!(
+            points.iter().all(|p| inside(p.x) && inside(p.y)),
+            "{points:?}"
+        );
+        let left = curve.evaluate(t, 1, true, false).unwrap()[1];
+        let right = curve.evaluate(t, 1, false, false).unwrap()[1];
+        assert!(left.dot(right) > 0.0, "{left:?} {right:?}");
+        let sin = (left.x * right.y - left.y * right.x) / (left.length() * right.length());
+        (points, sin)
+    }
+
+    /// #35013: at an interior knot within the UV tolerance of v = 0 that the curve crosses
+    /// (mostly across it, so not flattened), a handle outside the domain is shortened towards
+    /// the knot onto v = 0, and the stored curve keeps its tangent there. The review's polygon
+    /// (knot spans 3 and 1, both derivatives (0.003, 0.012) at the knot) had only its v
+    /// clamped: (0.003, 0.005) in, a 17 degree corner (sine 0.29). Controls: handles inside
+    /// are stored as traced, and a knot on v = 0 flattens both handles onto it (none is
+    /// collapsed onto the knot). At a corner knot (within the tolerance of u = 0 and v = 0) a
+    /// handle outside both is shortened onto u = 0 and stays inside v = 0 on the traced
+    /// direction (0.004, 0.003); clamping each coordinate made a 52 degree corner.
+    #[test]
+    fn a_flush_shortens_a_crossing_handle_into_the_domain_keeping_its_tangent() {
+        let k = (0.5, 0.005);
+        // the review's counterexample: 5/12 of the handle kept, (0.49875, 0)
+        let (r, curves, changed, knots) =
+            flush_about((0.497, -0.007), k, (0.501, 0.009), [0.0, 3.0, 4.0], None);
+        r.unwrap();
+        assert!(changed && knots.is_empty() && curves.len() == 1);
+        let (p, sin) = stored_turn(&curves[0], 3.0);
+        assert!(sin.abs() < 1e-9, "{sin}");
+        assert_eq!(p[2].y, 0.0);
+        assert!((p[2].x - 0.49875).abs() < 1e-12, "{:?}", p[2]);
+        assert_eq!((p[4].x, p[4].y), (0.501, 0.009));
+
+        // control: both handles inside (the same direction, shorter) are stored as traced
+        let (a, b) = ((0.49925, 0.002), (0.50025, 0.006));
+        let (r, curves, changed, _) = flush_about(a, k, b, [0.0, 3.0, 4.0], None);
+        r.unwrap();
+        assert!(!changed);
+        let (p, sin) = stored_turn(&curves[0], 3.0);
+        assert!(sin.abs() < 1e-9, "{sin}");
+        assert_eq!([(p[2].x, p[2].y), (p[4].x, p[4].y)], [a, b]);
+
+        // exact boundary: a knot on v = 0 flattens both handles onto it, as upstream
+        let (r, curves, changed, _) = flush_about(
+            (0.497, -0.012),
+            (0.5, 0.0),
+            (0.501, 0.004),
+            [0.0, 3.0, 4.0],
+            None,
+        );
+        r.unwrap();
+        assert!(changed);
+        let (p, sin) = stored_turn(&curves[0], 3.0);
+        assert!(sin.abs() < 1e-9, "{sin}");
+        assert_eq!(
+            [(p[2].x, p[2].y), (p[4].x, p[4].y)],
+            [(0.497, 0.0), (0.501, 0.0)]
+        );
+
+        // corner: 1/400 of the handle kept, on u = 0 at v = 0.0009925
+        let b = (0.00401, 0.004);
+        let (r, curves, changed, _) =
+            flush_about((-0.00399, -0.002), (1e-5, 0.001), b, [0.0, 1.0, 2.0], None);
+        r.unwrap();
+        assert!(changed);
+        let (p, sin) = stored_turn(&curves[0], 1.0);
+        assert!(sin.abs() < 1e-9, "{sin}");
+        assert_eq!(p[2].x, 0.0);
+        assert!(p[2].y > 0.0, "{:?}", p[2]);
+        assert_eq!((p[4].x, p[4].y), b);
+    }
+
+    /// #35013 through the bounded fix-up, on the plane `(u, v, 0)` (both partials of length
+    /// 1): the review's handle shortened onto v = 0 moves by (0.00175, 0.007), a span bound of
+    /// 4/9 0.00875 = 0.0039. Within a 0.01 budget the curve is stored with its tangent and
+    /// that bound counted. Within 0.0035, under that bound but over the 4/9 0.007 = 0.0031 of
+    /// clamping v alone (which stored the 17 degree corner), the curve is refused: nothing is
+    /// stored and the breakpoints are kept.
+    #[test]
+    fn a_bounded_flush_shortens_a_crossing_handle_or_refuses_the_curve() {
+        use crate::nurbs::b_spline_surface::p1::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        let plane = |budget: f64| {
+            let w = |u: f64, v: f64| CPoint::new(u, v, 0.0, 1.0);
+            let pw = vec![
+                vec![w(0.0, 0.0), w(0.0, 1.0)],
+                vec![w(1.0, 0.0), w(1.0, 1.0)],
+            ];
+            let kn = [0.0, 0.0, 1.0, 1.0];
+            let s = BSplineSurface::from_data(1, 1, 1, 1, 3, 3, &pw, &kn, &kn).unwrap();
+            MoveBound::of(&Kernel::default(), &Surface::from(s), budget).unwrap()
+        };
+        let (a, k, b) = ((0.497, -0.007), (0.5, 0.005), (0.501, 0.009));
+        let knots = [0.0, 3.0, 4.0];
+
+        let ample = plane(0.01);
+        let (r, curves, changed, left) = flush_about(a, k, b, knots, Some(&ample));
+        r.unwrap();
+        assert!(changed && left.is_empty() && !ample.refused());
+        let (p, sin) = stored_turn(&curves[0], 3.0);
+        assert!(sin.abs() < 1e-9, "{sin}");
+        assert_eq!(p[2].y, 0.0);
+        let spent = ample.spent();
+        assert!((0.0038..0.004).contains(&spent), "{spent}");
+
+        let short = plane(0.0035);
+        let (r, curves, changed, left) = flush_about(a, k, b, knots, Some(&short));
+        assert_eq!(
+            r.unwrap_err().intersect_failure(),
+            Some(&IntersectFailure::MoveNotProved { budget: 0.0035 })
+        );
+        assert!(curves.is_empty() && !changed && short.refused());
+        assert_eq!(left, knots);
+    }
+
     #[test]
     fn next_point_early_returns() {
         let k = Kernel::default();

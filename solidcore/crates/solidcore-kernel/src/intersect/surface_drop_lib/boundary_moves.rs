@@ -51,8 +51,11 @@
 //!    the knots' ratio, as a trim that took a short end span out of the 3D curve leaves
 //!    it, is G1 as it is, and spacing one coordinate by the knots bends it);
 //! 4. otherwise neither neighbour moves for the collinearity;
-//! 5. every control point still outside the domain is clamped into it, so the curve (in the
-//!    convex hull of its control points) lies in the domain, as upstream's moves left it;
+//! 5. every control point still outside the domain is brought into it, so the curve (in the
+//!    convex hull of its control points) lies in the domain, as upstream's moves left it: an
+//!    interior knot point's handle is shortened towards the knot point along itself, so the
+//!    tangent there keeps its direction (clamping one coordinate turns it, a corner), and any
+//!    other point is clamped;
 //! 6. the polygon's total move is bounded span by span against the polygon as traced; a
 //!    span that moved and whose bound is not proved or does not fit the budget (which is
 //!    negative where the trace accepted a short span over the tolerance; an unmoved span
@@ -97,6 +100,7 @@ use crate::blend::fillet_section::series::V3;
 use crate::blend::fillet_section::station::Nurbs;
 use crate::error::intersect::IntersectFailure;
 use crate::error::{Result, SolidError};
+use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector3d::Point3;
 use crate::kernel::Kernel;
@@ -857,6 +861,39 @@ pub(super) fn runs_along([a, knot, b]: [Point3; 3], axis: Axis) -> bool {
     })
 }
 
+/// An interior knot point's handle `p` brought within `[lo, hi]` across `axis`, the polygon's
+/// tangent at the knot point `k_pt` keeping its direction: a handle past a bound is shortened
+/// towards `k_pt` along itself until it is on that bound (moving its coordinate across alone
+/// turns the tangent, a corner where the curve was smooth). Its coordinate along stays between
+/// the knot point's and its own. A knot point on that bound leaves no shorter handle, and the
+/// handle is put on the bound, as an exact boundary contact is flattened. A handle within the
+/// bounds, or whose coordinate across is not a number, is returned as it is.
+pub(super) fn handle_into(p: Point3, k_pt: Point3, axis: Axis, (lo, hi): (f64, f64)) -> Point3 {
+    let c = coord(p, axis);
+    let bound = if c < lo {
+        lo
+    } else if c > hi {
+        hi
+    } else {
+        return p;
+    };
+    let kc = coord(k_pt, axis);
+    // the fraction of the handle kept: in (0, 1) for a knot point strictly inside
+    let s = (bound - kc) / (c - kc);
+    let on = with_coord(p, axis, bound);
+    if s > 0.0 && s < 1.0 {
+        let along = match axis {
+            Axis::U => Axis::V,
+            Axis::V => Axis::U,
+        };
+        let (ka, pa) = (coord(k_pt, along), coord(p, along));
+        let a = Extent1d::from_min_max(ka, pa).clamp_value(ka + s * (pa - ka));
+        with_coord(on, along, a)
+    } else {
+        on
+    }
+}
+
 /// [`super::p1::fix_boundary_curves`] with every move bounded as the module docs say;
 /// `knots` are the breakpoints (one per knot point of the polygon). Returns whether a
 /// boundary adjustment was made (set where upstream sets it).
@@ -993,7 +1030,20 @@ pub fn fix_boundary_curves_bounded(
         }
     }
 
-    // 5. every control point into the domain
+    // 5. every control point into the domain: an interior knot point's handles shortened
+    // towards it, so its tangent keeps its direction ([`handle_into`]), then every point clamped
+    for ii in 1..num_spans {
+        let k_pt = *ctrl_poly.get(3 * ii).ok_or_else(bad)?;
+        for j in [3 * ii - 1, 3 * ii + 1] {
+            let p = ctrl_poly.get_mut(j).ok_or_else(bad)?;
+            let q = handle_into(*p, k_pt, Axis::U, (lo.x, hi.x));
+            let q = handle_into(q, k_pt, Axis::V, (lo.y, hi.y));
+            if q != *p {
+                *p = q;
+                changed = true;
+            }
+        }
+    }
     for p in ctrl_poly.iter_mut() {
         let (x, y) = (
             uv_domain.u_interval().clamp_value(p.x),

@@ -39,7 +39,9 @@
 //!   mostly across the boundary keeps it (`FixBoundaryTangents`,
 //!   `sm_FixBoundaryCurves`); flattening it would fold the trace into a cusp.
 //!   Shallow in-domain crossings also keep their tangent when flattening
-//!   would introduce a cusp. Exact boundary contacts flatten as upstream.
+//!   would introduce a cusp. Exact boundary contacts flatten as upstream. A kept
+//!   tangent whose handle lies outside the domain is shortened towards its knot point
+//!   onto the boundary, keeping its direction (clamping one coordinate made a corner).
 //!   Not upstream: on a surface whose traced UV jets are kept (#17016) upstream's
 //!   fix-up is not made; [`DropPt::keep_boundary_tangents_inside`] instead zeroes only
 //!   the across component of a tangent at an end on the boundary (within the rounding of
@@ -1039,7 +1041,9 @@ pub(super) const RUNS_ALONG: f64 = 1.0;
 /// Keeps the piecewise cubic Bezier UV curve of `ctrl_poly` (knot points at every
 /// third point) inside `uv_domain` (`sm_FixBoundaryCurves`): knot points outside are
 /// snapped to the boundary; the neighbours of an interior knot point exactly on a
-/// boundary move onto it; the inner neighbour of an end
+/// boundary move onto it; a neighbour outside the domain of one near a boundary that the
+/// curve crosses is shortened towards it onto the boundary, keeping the tangent's
+/// direction; the inner neighbour of an end
 /// point on a boundary is clamped into the domain. Returns whether a boundary
 /// adjustment was made (`rbFixBCChange` is only ever set); fewer than four points
 /// change nothing.
@@ -1054,7 +1058,9 @@ pub fn fix_boundary_curves(
     uv_tol_x: f64,
     uv_tol_y: f64,
 ) -> Result<bool> {
-    use super::boundary_moves::{coord, flattening_would_cusp, runs_along, with_coord, Axis};
+    use super::boundary_moves::{
+        coord, flattening_would_cusp, handle_into, runs_along, with_coord, Axis,
+    };
 
     let num_pts = ctrl_poly.len();
 
@@ -1124,15 +1130,15 @@ pub fn fix_boundary_curves(
                         && !flattening_would_cusp(handles, axis, uv_domain, (uv_tol_x, uv_tol_y));
                 for i in [prev, next] {
                     let p = ctrl_poly.get_mut(i).ok_or_else(bad)?;
-                    let old = coord(*p, axis);
-                    // A crossing keeps its tangent unless its handle lies outside.
+                    // A crossing keeps its tangent's direction: a handle outside is
+                    // shortened towards the knot onto the boundary.
                     let new = if flatten {
-                        c
+                        with_coord(*p, axis, c)
                     } else {
-                        interval.clamp_value(old)
+                        handle_into(*p, knot, axis, (interval.min(), interval.max()))
                     };
-                    *p = with_coord(*p, axis, new);
-                    changed |= flatten || new != old;
+                    changed |= flatten || new != *p;
+                    *p = new;
                 }
             }
         }
