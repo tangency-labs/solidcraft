@@ -205,7 +205,7 @@ impl From<crate::drawing_scene::AutoMarkState> for SheetAutoMark {
             view: ids::encode(mark.view),
             line: mark.line,
             reference: serde_json::to_value(&mark.reference).unwrap_or(serde_json::Value::Null),
-            bounds_mm: on_paper(mark.bounds_mm),
+            bounds_mm: BoxResult { min: mark.bounds_mm.min.into(), max: mark.bounds_mm.max.into() },
         }
     }
 }
