@@ -4469,7 +4469,7 @@ fn bend_notes_are_added_once_per_bend_and_read_their_text_from_the_bend() {
     // 1 mm (the bend radius) from the axis, which runs along x.
     let mut s = shop_bend(90.0, None);
     let added = run(&mut s, "sheet.bend_notes.add", json!({}));
-    let id = added["notes"][0].as_u64().expect("a note");
+    let id = solidcraft_doc::ids::ObjectId::from_json(&added["notes"][0]).expect("a note");
     assert_eq!(added["notes"].as_array().map(Vec::len), Some(1), "{added}");
     assert_eq!(run(&mut s, "sheet.bend_notes.add", json!({}))["notes"], json!([]));
     let list = run(&mut s, "bend_note.list", json!({}));
