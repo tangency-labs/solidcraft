@@ -1564,24 +1564,25 @@ fn segment_grazes_plane(
     if plane.normal.dot(dir).abs() >= MAX_SIN_ANGLE {
         return false;
     }
-    if let Some((surf_normal, radius)) = surface_check {
-        // Analytic tangency test: a plane tangent to the cylinder/cone along this generator
-        // has `surf_normal` parallel to `±plane.normal`, so the circular cross-section's
-        // sagitta relative to the plane `radius * (1 - |surf_normal · plane.normal|)` stays
-        // within contact tolerance `tol`. Any transverse cut (even a shallow one) penetrates
-        // well past `tol`.
-        let sagitta = radius * (1.0 - surf_normal.dot(plane.normal).abs());
-        if sagitta <= tol {
-            return false;
-        }
-    }
     let seg = p1 - p0;
     let s_lo = (p0 + seg * t_lo - plane.origin).dot(plane.normal);
     let s_hi = (p0 + seg * t_hi - plane.origin).dot(plane.normal);
-    if surface_check.is_some() && s_lo.abs().max(s_hi.abs()) <= crate::math::EFF_ZERO * 1000.0 {
-        // Exact coincidence over the overlapping span (within `has_near_misses`'s 1e-9
-        // threshold) puts the intersection line directly on the seam with no sliver.
-        return false;
+    let max_offset = s_lo.abs().max(s_hi.abs());
+    if let Some((surf_normal, radius)) = surface_check {
+        if max_offset <= crate::math::EFF_ZERO * 1000.0 {
+            // Exact coincidence over the overlapping span (within `has_near_misses`'s 1e-9
+            // threshold) puts the intersection line directly on the seam with no sliver.
+            return false;
+        }
+        // Analytic tangency test: a plane tangent to the cylinder/cone along this generator
+        // within contact tolerance `tol` both aligns with `±surf_normal` (cross-section
+        // sagitta `radius * (1 - |surf_normal · plane.normal|) <= tol`) and keeps the seam
+        // within `tol` of the plane (`max_offset <= tol`). Any transverse cut — including a
+        // parallel-normal plane sunk deeper than `tol` into the cylinder — fails this test.
+        let sagitta = radius * (1.0 - surf_normal.dot(plane.normal).abs());
+        if sagitta <= tol && max_offset <= tol {
+            return false;
+        }
     }
     (s_lo * s_hi <= 0.0) || s_lo.abs().min(s_hi.abs()) <= margin
 }
