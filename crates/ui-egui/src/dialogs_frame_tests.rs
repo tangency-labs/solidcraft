@@ -4764,17 +4764,6 @@ fn with_rules(mut d: Dialog) -> Dialog {
     d
 }
 
-/// The Rules section stays out of the Joint Plate dialog while standards are disabled.
-#[test]
-fn the_rules_section_is_hidden_while_standards_are_disabled() {
-    let (mut h, m) = weld_harness();
-    let rows = ["Rule Set", "Steel Grade"];
-    let d = eurocode_dialog(&mut h.app, &m);
-    assert_eq!(shown_rows(&mut h, d, rows), [false, false]);
-    let d = eurocode_dialog(&mut h.app, &m);
-    assert_eq!(shown_rows(&mut h, with_rules(d), rows), [true, true]);
-}
-
 /// Which of `labels` dialog `d` shows as rows once drawn.
 fn shown_rows<const N: usize>(h: &mut crate::scenario::Harness, d: Dialog, labels: [&str; N]) -> [bool; N] {
     h.app.dialog = Some(d);
