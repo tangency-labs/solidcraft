@@ -450,6 +450,98 @@ fn the_menu_and_the_v_key_hide_and_show_picked_joints() {
     assert!(h.app.session.joint_visible(hinge) && h.app.session.joint_visible(glue));
 }
 
+/// #32824: even a design with no joints has a row for each named joint origin.
+#[test]
+fn joint_origin_browser_eyes_selection_delete_and_undo() {
+    use crate::dialogs_assembly::origin_drawn;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"body_name":"Plate"})).unwrap();
+    h.app.run("joint.origin", json!({"face":[10,10,10]})).unwrap();
+    h.app.run("joint.origin", json!({"face":[10,10,0],"name":"Base"})).unwrap();
+    h.frames(3);
+    let name = "Joint Origin1";
+    assert!(origin_drawn(&h.app.session, name));
+    click(&mut h, "eye:Joint Origin1");
+    assert!(!origin_drawn(&h.app.session, name));
+    assert!(origin_drawn(&h.app.session, "Base"));
+    click(&mut h, "eye:Joints");
+    assert!(!origin_drawn(&h.app.session, "Base"));
+    click(&mut h, "eye:Joints");
+    assert!(origin_drawn(&h.app.session, "Base"));
+    assert!(!origin_drawn(&h.app.session, name), "the folder keeps each eye's state");
+
+    h.app.run("select.set", json!({"items":[{"type":"body","name":"Plate"}]})).unwrap();
+    click(&mut h, "row:Joint Origin1");
+    assert_eq!(h.app.session.selection, [solidcraft_engine::Sel::JointOrigin { name: name.into() }]);
+    h.step(&json!({"key":"V"})).unwrap();
+    assert!(origin_drawn(&h.app.session, name));
+    h.step(&json!({"key":"Delete"})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at("row:Joint Origin1").is_none());
+    assert!(h.app.session.model.state().body("Plate").is_some(), "the body selected before the row was clicked is not deleted");
+    assert!(origin_drawn(&h.app.session, "Base"));
+    assert_eq!(h.app.session.doc.assembly.origins.len(), 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at("row:Joint Origin1").is_some());
+    assert!(origin_drawn(&h.app.session, name));
+}
+
+#[test]
+fn joint_origin_browser_menu_leaves_a_joint_of_the_same_name_alone() {
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    h.app.run("joint.origin", json!({"name":"Hinge","occurrence":"A:1","face":[10,10,10]})).unwrap();
+    let target = Target::JointOrigin { name: "Hinge".into() };
+    for action in ["browser.visibility", "ui.delete"] {
+        let items = context_menu::items(&h.app, &target);
+        let item = items.iter().find(|i| i.id == action).unwrap();
+        context_menu::run_item(&mut h.app, item, pos2(0.0, 0.0));
+        if action == "browser.visibility" {
+            assert!(!h.app.session.joint_origin_visible("Hinge"));
+        }
+        assert!(h.app.session.joint_visible(hinge));
+        assert_eq!(id(&h, "Hinge"), hinge);
+    }
+    assert!(h.app.session.doc.assembly.origins.is_empty());
+}
+
+/// The badges after each placement's name, by its label ("A:1" → ["pin"]), as drawn this frame.
+fn row_badges() -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut out: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for (name, _) in solidcraft_ui_registry::rects("row_badge:") {
+        if let Some((badge, row)) = name.trim_start_matches("row_badge:").split_once(':') {
+            out.entry(row.to_string()).or_default().push(badge.to_string());
+        }
+    }
+    out
+}
+
+/// A placement that can still move shows the free badge where a grounded one shows its pin
+/// (#33827): the hinged part can turn, the glued one and the grounded one can't, and a part
+/// with no joint at all is free. Grounding the hinged part swaps its badge for the pin.
+#[test]
+fn a_placement_that_can_still_move_shows_the_free_badge() {
+    let mut h = harness();
+    let badges = |h: &mut Harness| {
+        h.frames(2);
+        let all = row_badges();
+        ["A:1", "B:1", "C:1", "D:1"].map(|row| all.get(row).cloned().unwrap_or_default())
+    };
+    let none: Vec<String> = Vec::new();
+    assert_eq!(badges(&mut h), [vec!["pin".to_string()], vec!["free".to_string()], none.clone(), none]);
+    assert_eq!(crate::joint_symbols::free_placements(&h.app.session).get(&occurrence(&h, "B:1")), Some(&1), "a hinge leaves one turn");
+
+    crate::test_support::grounded_boxes(&[("D", 90)], |id, p| h.app.run(id, p).unwrap());
+    assert_eq!(badges(&mut h)[3], ["free"], "a placement with no joint is free");
+    assert_eq!(crate::joint_symbols::free_placements(&h.app.session).get(&occurrence(&h, "D:1")), Some(&6));
+
+    h.app.run("occurrence.ground", json!({"occurrence": "B:1", "grounded": true})).unwrap();
+    assert_eq!(badges(&mut h)[1], ["pin"], "grounding the hinged part swaps its badge for the pin");
+}
+
 /// Each placement has a Joints folder listing the joints that attach it, beside the placement
 /// each joins it to (#9130). Its rows are the root folder's joints: a click picks, the eye
 /// hides, a double-click edits and the menu acts on the same joint.

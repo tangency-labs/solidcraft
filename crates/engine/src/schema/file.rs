@@ -136,6 +136,10 @@ pub struct ExportStepParams {
     /// Per-export names by placed body and persistent face reference. Each name can appear on several faces.
     #[serde(default)]
     pub face_names: solidcraft_io::StepFaceNames,
+    /// Use the names of saved face-only selections as STEP face names in a flat export.
+    /// Default: false. A face cannot have two different names.
+    #[serde(default)]
+    pub named_selections: Option<bool>,
     /// The file to write.
     pub path: String,
     /// Name every exported face that `face_names` leaves out by its persistent name, the one
