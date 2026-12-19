@@ -3838,6 +3838,158 @@ impl SurfaceSheet {
         Ok(FreeEdge { a: a + d * lo, b: a + d * hi, ..edge })
     }
 
+    /// Where an edge that the sheet's cuts across joints leave inside a flat panel (see [`Cut`]:
+    /// no panel's outline shows them) is the free edge nearest `p` (the body's coordinates, see
+    /// [`SurfaceSheet::free_edge_at`]), takes what those cuts take from that panel into its
+    /// outline, so that the edge is one of the outline's, and returns the panel. The sheet builds
+    /// the same: the cuts still take that material from the flat. None where the nearest edge is
+    /// one of the outline as it is (or a part of one), or the cuts would part the panel in pieces
+    /// (#25042). An outline edge a cut runs through still runs on in the outline, so a pick on
+    /// the cut's edge near its end can lie nearer that edge than the reach; the edge the cut left
+    /// is the one there.
+    /// Where the cuts can't be read in the flat, nothing is taken: the edge is looked for in the
+    /// outline as it is.
+    /// A stopgap: it goes when cuts across a tangent line move onto the panels' outlines (#34174,
+    /// step 2), so don't build anything new on it.
+    pub fn take_cuts_into_panel_at(&mut self, p: Vec3) -> Option<usize> {
+        if self.sheet.cuts.is_empty() {
+            return None;
+        }
+        let found = self.free_edge_at(p).ok()?;
+        self.take_cuts_into_panel_near(p, found).ok().flatten()
+    }
+
+    /// [`SurfaceSheet::take_cuts_into_panel_at`] at `p`, where `found` is the free edge of the
+    /// outline as it is nearest `p`.
+    fn take_cuts_into_panel_near(&mut self, p: Vec3, found: Option<FreeEdge>) -> Result<Option<usize>> {
+        // Whether the edge `e` of panel `i` lies on the edge found before: taking cuts in only
+        // shortens an outline's edges.
+        let along = |i: usize, e: &FreeEdge| {
+            found.is_some_and(|f| {
+                let s = Seg2::Line { a: f.a, b: f.b };
+                let tol = AT_CORNER.max(1e-9 * f.a.dist(f.b));
+                let on = |q: Vec2| s.point_at(s.closest_param(q)).dist(q) <= tol;
+                f.panel == i && on(e.a) && on(e.b)
+            })
+        };
+        let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
+        let folded = crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places)?;
+        let t = self.sheet.thickness;
+        for (i, (panel, place)) in self.sheet.panels.iter().zip(&folded.places).enumerate() {
+            let (Surface::Plane, Some(place)) = (&panel.surface, place) else { continue };
+            let q = place.inverse().point(p);
+            let Some(back) = dev.placements.get(i).copied().flatten().map(|x| x.inverse()) else { continue };
+            if !(q.z >= -t - 1e-6 && q.z <= 2.0 * t + 1e-6) {
+                continue;
+            }
+            // The cuts in the panel's chart: through the flat, where every panel's chart has
+            // its place.
+            let cuts: Vec<Region2> = self
+                .sheet
+                .cuts
+                .iter()
+                .filter_map(|c| dev.placements.get(c.panel).copied().flatten().map(|x| x.then(&back).region(&c.region)))
+                .map(ccw_region)
+                .collect();
+            let origins: Vec<RegionOrigins> = cuts.iter().map(RegionOrigins::unknown).collect();
+            let mut work = crate::sheet::FlatWork::new();
+            let left = crate::sheet_surface::boolean_past_holes(
+                std::slice::from_ref(&panel.region),
+                &cuts,
+                BoolOp::Cut,
+                &[self.panel_origins(i)],
+                &origins,
+                &mut work,
+            )?;
+            let kept: Vec<usize> = (0..left.geometry.len()).filter(|&k| left.geometry.get(k).is_some_and(|r| width(r) > SLIVER)).collect();
+            let [k] = kept.as_slice() else { continue };
+            let whole = panel.region.area();
+            let (Some(region), Some(source)) = (left.geometry.get(*k).cloned(), left.origins.get(*k).cloned()) else { continue };
+            if !(whole - region.area() > 1e-9 * whole.max(1.0)) {
+                continue;
+            }
+            let mut taken = self.clone();
+            taken.set_panel_region(i, region, source)?;
+            if taken.free_edge_at(p).ok().flatten().is_some_and(|e| e.panel == i && !along(i, &e)) {
+                *self = taken;
+                return Ok(Some(i));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Gives back from the sheet's cuts across joints (see [`Cut`]) what the panels and bends
+    /// added since `before` cover in the flat, and what `panels`, whose outlines took the cuts in
+    /// (see [`SurfaceSheet::take_cuts_into_panel_at`]), gained since then. A flange on an edge
+    /// such a cut left lies flat where the cut took the material: the cut takes what was there
+    /// when it was made, not what is added on its edge later, as a tab over it fills it (see
+    /// `tab_on`). Refused where what it would give back lies on the flat of a panel or a bend
+    /// that `before` has: that material would come back too.
+    /// A stopgap: it rewrites `Sheet.cuts` from the built flat, and it goes when cuts across a
+    /// tangent line move onto the panels' outlines (#34174, step 2), so don't build anything new
+    /// on it.
+    pub fn give_back_cuts(&mut self, before: &SurfaceSheet, panels: &[usize]) -> Result<()> {
+        if self.sheet.cuts.is_empty() || panels.is_empty() {
+            return Ok(());
+        }
+        let (n0, j0) = (before.sheet.panels.len(), before.sheet.joints.len());
+        let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
+        let old = before.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
+        // What is new, in the flat: the new panels and bends, and the strips the panels that
+        // took the cuts in gained.
+        let placed = |d: &Development, i: usize| d.panels.get(i).cloned().flatten().map(|f| f.region);
+        // What `before`'s flat holds of panel `i`'s piece, where this flat lays that piece: the
+        // two may lay a piece out from different panels (see `develop`).
+        let moved = |i: usize, r: Region2| {
+            let (Some(was), Some(now)) = (old.placements.get(i).copied().flatten(), dev.placements.get(i).copied().flatten()) else { return None };
+            Some(was.inverse().then(&now).region(&r))
+        };
+        let mut cover: Vec<Region2> = (n0..self.sheet.panels.len()).filter_map(|i| placed(&dev, i)).collect();
+        cover.extend(dev.zones.iter().filter(|z| z.joint >= j0).map(|z| z.region.clone()));
+        for &i in panels {
+            let (Some(now), Some(was)) = (placed(&dev, i), placed(&old, i).and_then(|r| moved(i, r))) else { continue };
+            cover.extend(solidcraft_kernel::planar_regions_boolean(&[now], &[was], BoolOp::Cut, 1e-9)?);
+        }
+        let cover: Vec<Region2> = cover.into_iter().filter(|r| width(r) > SLIVER).map(ccw_region).collect();
+        if cover.is_empty() {
+            return Ok(());
+        }
+        let mut work = crate::sheet::FlatWork::new();
+        let cover = crate::sheet_surface::planar_union(crate::sheet_surface::Regions::unknown(cover), &mut work)?.geometry;
+        // The flat of what was there before, other than the panels whose outlines took the cuts in.
+        let mut there: Vec<Region2> = (0..n0).filter(|i| !panels.contains(i)).filter_map(|i| placed(&old, i).and_then(|r| moved(i, r))).collect();
+        there.extend(old.zones.iter().filter_map(|z| moved(before.sheet.joints.get(z.joint)?.a.panel, z.region.clone())));
+        let mut cuts = Vec::with_capacity(self.sheet.cuts.len());
+        for c in &self.sheet.cuts {
+            let Some(at) = dev.placements.get(c.panel).copied().flatten() else {
+                cuts.push(c.clone());
+                continue;
+            };
+            let flat = at.region(&c.region);
+            let back = solidcraft_kernel::planar_regions_boolean(std::slice::from_ref(&flat), &cover, BoolOp::Intersect, 1e-9)?;
+            if !(area(&back) > 1e-6) {
+                cuts.push(c.clone());
+                continue;
+            }
+            let onto = at.inverse();
+            for r in &there {
+                let both = solidcraft_kernel::planar_regions_boolean(&back, std::slice::from_ref(r), BoolOp::Intersect, 1e-9)?;
+                if area(&both) > 1e-6 {
+                    return err(
+                        "not supported yet: the flange lies flat where the cut across the bend took material of another panel or bend; make the flange lower",
+                    );
+                }
+            }
+            let mine: Vec<Region2> = cover.iter().map(|r| onto.region(r)).collect();
+            let left = solidcraft_kernel::planar_regions_boolean(std::slice::from_ref(&c.region), &mine, BoolOp::Cut, 1e-9)?;
+            // What is left of the cut, however small, stays cut; only the booleans' slivers of no
+            // width, where the cover's edge lies along the cut's, are none.
+            cuts.extend(left.into_iter().filter(|r| width(r) > SLIVER).map(|r| Cut { panel: c.panel, region: ccw_region(r) }));
+        }
+        self.sheet.cuts = cuts;
+        Ok(())
+    }
+
     /// How far back from each end of the straight free edge `edge`, at `a` and at `b`, a bend
     /// between two walls of one contour flange that runs across the edge's line at that end
     /// starts: its tangent line on the edge's panel, its setback in from the sharp the panel's
@@ -4907,6 +5059,11 @@ fn half(region: &Region2, n: Vec2, from: f64) -> Result<Vec<Region2>> {
 
 fn area(r: &[Region2]) -> f64 {
     r.iter().map(Region2::area).sum()
+}
+
+/// `r` with its outer loop counter-clockwise and its holes clockwise.
+fn ccw_region(r: Region2) -> Region2 {
+    Region2 { outer: r.outer.ccw(), holes: r.holes.iter().map(|h| h.ccw().reversed()).collect() }
 }
 
 /// How far a point lies from the segment `a`–`b`.
