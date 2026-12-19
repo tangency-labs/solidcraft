@@ -52,9 +52,14 @@ fn atrous(@builtin(global_invocation_id) gid:vec3<u32>) {
         let b=guides[j*6u]; let m=guides[j*6u+1u]; let r=guides[j*6u+2u];
         let v=source[j];
         if b.w!=a.w || abs(v.w-c.w)>samples*0.01 { continue; }
-        let guide_weight=geometry_weight(a,n,p,b,m,r,f32(f.image.z))
-            *geometry_weight(guides[local*6u+3u],guides[local*6u+4u],guides[local*6u+5u],
-                             guides[j*6u+3u],guides[j*6u+4u],guides[j*6u+5u],f32(f.image.z));
+        var guide_weight=geometry_weight(a,n,p,b,m,r,f32(f.image.z));
+        // The optical slots 3..5 are written for optical pixels only; every other pixel keeps
+        // them zero, and a tap sharing a non-optical tag is not optical either, so that second
+        // weight is exactly 1. Read and evaluate it only where it can differ.
+        if optical {
+            guide_weight*=geometry_weight(guides[local*6u+3u],guides[local*6u+4u],guides[local*6u+5u],
+                                          guides[j*6u+3u],guides[j*6u+4u],guides[j*6u+5u],f32(f.image.z));
+        }
         let tap_color=v.xyz/samples;
         let tap_peak=max_component(tap_color);
         // A genuine bright feature has bright compatible neighbours. Only the
