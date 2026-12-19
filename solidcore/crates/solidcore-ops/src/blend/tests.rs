@@ -694,3 +694,58 @@ fn a_full_round_keeps_out_a_ray_that_wrote_while_it_was_built() {
     let v = plate.volume(1e-8).unwrap();
     assert!((v - want).abs() < 1e-9 * want, "{v} vs {want}");
 }
+
+thread_local! {
+    /// What [`exported`] did at [`TURNS_EDIT`]: whether the export succeeded, whether it moved
+    /// the plate's stamp ([`Body::stamp`]) and whether it counted as a change of the plate.
+    static EXPORTED: std::cell::Cell<Option<(bool, bool, bool)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Another call's record export of the plate ([`TURNS_EDIT`]), read only: the plate has every
+/// trim, so [`Body::to_record`] makes none.
+fn exported(b: &Body) {
+    let (stamp, edits) = (b.stamp(), b.edits_now());
+    let ok = b.to_record().is_ok();
+    let one = (ok, b.stamp() != stamp, b.edits_now() != edits);
+    EXPORTED.with(|e| e.set(Some(one)));
+}
+
+/// [`exported`], then another call's edit through the export's guard: the plate's top raised
+/// 1 ([`crate::offset_faces`]).
+fn exported_then_top_raised(b: &Body) {
+    exported(b);
+    let picked = crate::pick::faces(b, &[[20.0, 15.0, 6.0]], 1e-3).unwrap();
+    let (top, order) = (picked.unwrap()[0], b.own_order());
+    crate::offset_faces(b, &order, &[top], 1.0).unwrap();
+}
+
+/// A record export of the plate while its full round is built on a copy ([`exported`]): it
+/// succeeds, writes nothing and is no change of the plate, so the round is installed, where
+/// the export counted as an edit and the blend answered [`Error::ChangedMeanwhile`]. Control:
+/// the same export, then a face offset through the same guard, keep the round out, the plate
+/// as the offset left it (40 x 30 x 7).
+#[test]
+fn a_full_round_is_installed_past_a_record_export_that_writes_nothing() {
+    crate::session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    let quiet = Some((true, false, false));
+    EXPORTED.with(|e| e.set(None));
+    let (plate, got, _) = full_round_with(exported);
+    let made = EXPORTED.with(std::cell::Cell::take);
+    assert_eq!(made, quiet, "the export");
+    assert_eq!(got, Ok(()));
+    assert_eq!(plate.counts().unwrap(), [18, 32, 16]);
+    let want = 4896.0 + 558.0 * std::f64::consts::PI;
+    let v = plate.volume(1e-8).unwrap();
+    assert!((v - want).abs() < 1e-9 * want, "{v} vs {want}");
+
+    // control: the same export, then the top raised
+    let (plate, got, _) = full_round_with(exported_then_top_raised);
+    let made = EXPORTED.with(std::cell::Cell::take);
+    assert_eq!(made, quiet, "then the offset");
+    assert_eq!(got, Err(Error::ChangedMeanwhile));
+    assert_eq!(plate.counts().unwrap(), [6, 12, 8]);
+    let v = plate.volume(1e-8).unwrap();
+    assert!((v - 8400.0).abs() < 1e-6, "{v}");
+}

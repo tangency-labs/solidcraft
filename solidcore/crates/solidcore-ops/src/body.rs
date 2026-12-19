@@ -70,11 +70,35 @@ pub(crate) struct Held {
     /// it drops the proof ([`BodyGuard`]).
     rays: Option<RayCache>,
     /// How many times the B-rep has been open to change: every mutable access counts, whether
-    /// or not it changed anything ([`BodyGuard`], [`Body::take_held`]), but a ray fire's, which
-    /// counts only where it wrote to the B-rep ([`BodyGuard::for_rays`]). An operation that
-    /// builds its result on a copy reads it with the copy and installs the result only while it
-    /// is the same ([`Body::copy_counted`], [`Body::take_from_unchanged`]).
+    /// or not it changed anything ([`BodyGuard`], [`Body::take_held`]), but a ray fire's and a
+    /// proof-taking edit's (a record export's, a face offset's), which count only where they
+    /// wrote to the B-rep ([`Held::counted_where_written`]). An operation that builds its result
+    /// on a copy reads it with the copy and installs the result only while it is the same
+    /// ([`Body::copy_counted`], [`Body::take_from_unchanged`]).
     edits: u64,
+}
+
+impl Held {
+    /// `access` to the B-rep and the slot of its kept ray structure, counted as a change
+    /// ([`Held::edits`]) only where it left the B-rep written to ([`Brep::write_stamps`] moved:
+    /// a field mutably accessed, the B-rep's value swapped, replaced or taken out, or a snapshot
+    /// put back in its place). It is counted before `access` runs and given back only once
+    /// `access` has returned with the stamps unmoved, so a panic out of `access` stays counted.
+    /// The one rule of every guard that lends the B-rep to a call that may write nothing
+    /// ([`BodyGuard::for_rays`], [`BodyGuard::for_proof`]).
+    fn counted_where_written<T>(
+        &mut self,
+        access: impl FnOnce(&mut Brep, &mut Option<RayCache>) -> T,
+    ) -> T {
+        let edits = self.edits;
+        self.edits = edits.wrapping_add(1);
+        let before = self.brep.write_stamps();
+        let done = access(&mut self.brep, &mut self.rays);
+        if self.brep.write_stamps() == before {
+            self.edits = edits;
+        }
+        done
+    }
 }
 
 /// The B-rep cache (`SM_OC_BREP`, the trees a ray's solve walks) of a body's B-rep, with the
@@ -471,9 +495,10 @@ impl BodyGuard<'_> {
     /// still installed ([`Body::take_from_unchanged`]), and a retry expecting the body
     /// unchanged still finds it so ([`expecting_unchanged`]). The access is counted before
     /// `fire` runs and given back only once `fire` has returned with the stamps unmoved, so a
-    /// panic out of `fire` stays counted. [`crate::session::with_body_rays`] catches the
-    /// solve's panic inside `fire`, after the rollback: there a panic returns, and counts only
-    /// where the solve had written (the snapshot put back moves the stamps).
+    /// panic out of `fire` stays counted ([`Held::counted_where_written`]).
+    /// [`crate::session::with_body_rays`] catches the solve's panic inside `fire`, after the
+    /// rollback: there a panic returns, and counts only where the solve had written (the
+    /// snapshot put back moves the stamps).
     pub(crate) fn for_rays<T>(
         &mut self,
         fire: impl FnOnce(&mut Brep, &mut Option<RayCache>) -> T,
@@ -481,30 +506,28 @@ impl BodyGuard<'_> {
         let held = &mut *self.0;
         held.outward = None;
         held.primitive = None;
-        let edits = held.edits;
-        held.edits = edits.wrapping_add(1);
-        let before = held.brep.write_stamps();
-        let fired = fire(&mut held.brep, &mut held.rays);
-        if held.brep.write_stamps() == before {
-            held.edits = edits;
-        }
-        fired
+        held.counted_where_written(fire)
     }
 
     /// The B-rep for an edit that takes the body's proof and template with it
-    /// ([`crate::session::with_body_proof`]): both taken out (so neither stays beside a B-rep
-    /// the edit changes), the kept ray structure dropped and the access counted, as any mutable
-    /// access drops them and counts (`Held::edits`: a face offset is an edit a result built on a
-    /// copy must not be installed over, [`Body::take_from_unchanged`]).
-    pub(crate) fn take_proof(&mut self) -> (&mut Brep, Proof) {
+    /// ([`crate::session::with_body_proof`]), lent to `edit` with them: both taken out (so
+    /// neither stays beside a B-rep the edit changes) and the kept ray structure dropped, as any
+    /// mutable access drops them. The access counts as a change (`Held::edits`) only where
+    /// `edit` left the B-rep written to, by the ray fire's rule ([`Held::counted_where_written`]):
+    /// a face offset, a move, the trims an export makes, the B-rep swapped or taken out, a
+    /// snapshot put back are each an edit a result built on a copy must not be installed over
+    /// ([`Body::take_from_unchanged`]), and a panic out of `edit` stays counted. A record export
+    /// of a body that has every trim writes nothing, so a result built on a copy counted before
+    /// it is still installed, and a retry expecting the body unchanged still finds it so
+    /// ([`expecting_unchanged`]).
+    pub(crate) fn for_proof<T>(&mut self, edit: impl FnOnce(&mut Brep, Proof) -> T) -> T {
         let held = &mut *self.0;
         held.rays = None;
-        held.edits = held.edits.wrapping_add(1);
         let proof = Proof {
             outward: held.outward.take(),
             primitive: held.primitive.take(),
         };
-        (&mut held.brep, proof)
+        held.counted_where_written(|brep, _| edit(brep, proof))
     }
 
     /// Keeps `proof`: a proof made on the B-rep this body now holds ([`finish_proved`]'s), or
@@ -1127,7 +1150,8 @@ impl Body {
 
     /// This body as the record in canonical order ([`to_record`]), and the kernel entity each
     /// record face, edge and vertex is. The kernel gives every use on a face its UV trim first,
-    /// which is why the body is edited.
+    /// which is why the body is edited; a body that has every trim is only read, and the export
+    /// is no change of it (`BodyGuard::for_proof`).
     ///
     /// # Errors
     /// [`Error::Unsupported`] for what the record cannot carry (yet); [`Error::Record`] for
@@ -1861,7 +1885,7 @@ mod tests {
         solidcore::boolean::api_brep::boolean_union(k, bx, cyl).unwrap()
     }
 
-    /// A face offset, which takes the body's proof with its B-rep ([`BodyGuard::take_proof`]),
+    /// A face offset, which takes the body's proof with its B-rep ([`BodyGuard::for_proof`]),
     /// opens the body to change as any edit does: a result built on a copy taken before it is
     /// refused, the offset kept. Reads in between (a copy, the stamp, the order, the counts,
     /// the volume, a point's class) open nothing: the result built on the copy is installed.
@@ -2271,6 +2295,136 @@ mod tests {
         ];
         let move_it = |b: &Body| b.transform(&shift).unwrap();
         refused_after("move", &body, move_it, &other);
+    }
+
+    /// A record export of a body that has every trim makes none and writes nothing (its stamp
+    /// unmoved), so it is no change of the body: a retry expecting the body as its attempt left
+    /// it keeps its edit past an export, and a result built on a copy counted before exports is
+    /// installed. Each export counted as an edit before ([`BodyGuard::for_proof`]), so a blend
+    /// built on a copy, or retried, answered `ChangedMeanwhile` to it. Control: the union's first
+    /// export, which makes its missing trims, still counts and refuses such a result.
+    #[test]
+    fn a_record_export_that_writes_nothing_is_no_change_of_the_body() {
+        let mut k = Kernel::default();
+        let body = Body::new(united(&mut k));
+        assert!(
+            lacking(&body.lock()) > 0,
+            "the union already has every trim"
+        );
+        let other = make_box([0.0; 3], [1.0; 3]).unwrap();
+        let export = |b: &Body| {
+            b.to_record().unwrap();
+        };
+        refused_after("the export making the trims", &body, export, &other);
+        assert_eq!(lacking(&body.lock()), 0, "the export left trims missing");
+
+        let expected = body.edits_now();
+        let exported = body.to_record().unwrap();
+        let r: Result<()> = expecting_unchanged(&body, expected, || {
+            with_body("the retry", &body, |_, _| Ok(()))
+        });
+        assert_eq!(r, Ok(()), "an export made the retry stale");
+        assert_ne!(body.edits_now(), expected, "the retry was not kept");
+
+        let (stamp, edits) = (body.stamp(), body.edits_now());
+        let (_, seen) = body.copy_counted().unwrap();
+        for _ in 0..2 {
+            assert_eq!(body.to_record().unwrap(), exported, "the export changed");
+        }
+        assert_eq!(body.stamp(), stamp, "an export wrote to the body");
+        assert_eq!(body.edits_now(), edits, "an export counted");
+        assert!(
+            body.take_from_unchanged(&other, seen),
+            "an export refused the result"
+        );
+        assert_eq!(body.counts().unwrap(), [6, 12, 8]);
+    }
+
+    /// Every write a kept edit leaves through the proof guard ([`with_body_proof`]) still counts
+    /// as a change of the body: a write the edit put back itself (a snapshot restored), the B-rep
+    /// swapped for its own copy (the same content, another value), the B-rep taken out (the body
+    /// left empty), a move. Each refuses a result built on a copy counted before it. An edit
+    /// refused after its move is put back with the count as it was, as [`with_body`]'s is: the
+    /// result is installed then.
+    #[test]
+    fn the_proof_guard_counts_every_write_a_kept_edit_leaves() {
+        type Write = fn(&mut Kernel, &mut Brep) -> solidcore::Result<()>;
+        const SHIFT: [[f64; 4]; 4] = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [5.0, 0.0, 0.0, 1.0],
+        ];
+        fn put_back(_: &mut Kernel, b: &mut Brep) -> solidcore::Result<()> {
+            let saved = b.snapshot()?;
+            b.set_tolerance(1e-3);
+            b.restore(saved);
+            Ok(())
+        }
+        fn swapped(_: &mut Kernel, b: &mut Brep) -> solidcore::Result<()> {
+            let mut copy = b.clone_standing_for_self()?;
+            std::mem::swap(b, &mut copy);
+            Ok(())
+        }
+        fn moved(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<()> {
+            transform_matrix(k, b, &SHIFT, true)
+        }
+        fn points(b: &Body) -> Vec<Vec3> {
+            b.lock().vertices().iter().map(|(_, v)| v.point).collect()
+        }
+        let writes: [(&'static str, Write); 4] = [
+            ("a write put back", put_back),
+            ("swapped for its copy", swapped),
+            ("taken out", |_, b| {
+                drop(std::mem::take(b));
+                Ok(())
+            }),
+            ("moved", moved),
+        ];
+        let other = make_box([0.0; 3], [1.0; 3]).unwrap();
+        for (name, write) in writes {
+            let body = make_box([0.0; 3], [10.0; 3]).unwrap();
+            let edit = |b: &Body| {
+                let r: Result<()> = with_body_proof(name, b, |k, br, _, _| write(k, br));
+                assert_eq!(r, Ok(()), "{name}");
+            };
+            refused_after(name, &body, edit, &other);
+        }
+
+        let body = make_box([0.0; 3], [10.0; 3]).unwrap();
+        let (at, edits) = (points(&body), body.edits_now());
+        let (_, seen) = body.copy_counted().unwrap();
+        let r: Result<()> = with_body_proof("moved, then refused", &body, |k, b, _, _| {
+            transform_matrix(k, b, &SHIFT, true)?;
+            Err(SolidError::invalid_input("test", "refused"))
+        });
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!(points(&body), at, "the move was kept");
+        assert_eq!(body.edits_now(), edits, "rolled back: the count as it was");
+        assert!(body.take_from_unchanged(&other, seen));
+        assert_eq!(body.counts().unwrap(), [6, 12, 8]);
+    }
+
+    /// An exceptional exit from the proof guard's access ([`BodyGuard::for_proof`]) stays
+    /// counted, written or not, as a ray fire's does: the guard cannot tell what a panicking edit
+    /// left, so a result built on a copy counted before it is refused.
+    #[test]
+    fn a_proof_access_that_panics_stays_counted() {
+        let body = make_box([0.0; 3], [10.0; 3]).unwrap();
+        let other = make_box([0.0; 3], [1.0; 3]).unwrap();
+        let (stamp, edits) = (body.stamp(), body.edits_now());
+        let (_, seen) = body.copy_counted().unwrap();
+        let exited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            body.lock().for_proof::<()>(|_, _| panic!("an exit"));
+        }));
+        assert!(exited.is_err());
+        assert_eq!(body.stamp(), stamp, "the exit wrote to the body");
+        assert_ne!(body.edits_now(), edits, "the exit was not counted");
+        assert!(
+            !body.take_from_unchanged(&other, seen),
+            "installed past the exit"
+        );
+        assert_eq!(other.counts().unwrap(), [6, 12, 8]);
     }
 
     /// #24499: the state a kept ray cache is checked against moves when a UV trim is made
