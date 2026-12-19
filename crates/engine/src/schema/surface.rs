@@ -100,7 +100,7 @@ fn bodies_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 fn bodies_required(schema: &mut Schema) {
-    require(schema, "bodies");
+    schema.insert("anyOf".into(), json!([{"required": ["bodies"]}, {"required": ["body_features"]}]));
 }
 
 /// Sew surface bodies into the first one along the edges they share; a solid when they close.
@@ -113,6 +113,9 @@ pub struct StitchParams {
     #[serde(default, deserialize_with = "surface_bodies")]
     #[schemars(schema_with = "bodies_schema")]
     pub bodies: Option<NameList>,
+    /// Upstream features whose live created surface bodies are stitched.
+    #[serde(default)]
+    pub body_features: Option<super::types::FeatureRefList<true>>,
     /// How far apart two edges may be and still be sewn together. Default: 0, edges that meet.
     #[serde(default)]
     pub tolerance: Option<LengthExpr>,
@@ -161,6 +164,9 @@ pub struct ThickenParams {
     #[serde(default, deserialize_with = "surface_bodies")]
     #[schemars(schema_with = "bodies_schema")]
     pub bodies: Option<NameList>,
+    /// Upstream features whose live created surface bodies are thickened.
+    #[serde(default)]
+    pub body_features: Option<super::types::FeatureRefList<true>>,
     /// How thick, along each surface's normal; negative: against it.
     pub thickness: LengthExpr,
     /// True: half the thickness each side of the surface. Default: false.
@@ -184,6 +190,9 @@ pub struct ThickenParams {
     /// component.
     #[serde(default)]
     pub targets: Option<NameList>,
+    /// Upstream features whose live created bodies take part in a join, cut or intersect.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
     /// the model rebuilds, hidden or not, without a default of its own: the window's All.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -266,8 +275,25 @@ pub struct OffsetParams {
     /// true. False makes a solid of it, as features saved before it keep.
     #[serde(default)]
     pub stays_surface: Option<bool>,
+    /// How picked faces that turn sharply across an edge they share move. "extended" (the
+    /// default): as one sheet, each extended until the offsets meet or trimmed where they cross,
+    /// joined exactly (the tolerance plays no part there); faces it cannot join move apart, with
+    /// a warning naming them. "apart": each face on its own, so they
+    /// come apart there, as features saved before it build.
+    #[serde(default)]
+    pub corners: Option<OffsetCornersParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
+}
+
+/// Surface Offset's `corners`.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OffsetCornersParam {
+    /// Faces across a sharp edge move as one sheet, extended or trimmed to meet.
+    Extended,
+    /// Each face moves on its own; across a sharp edge they come apart.
+    Apart,
 }
 
 /// Untrim's `face`: `{body, point}`, a point on a face of a body, read as the handler reads it,
@@ -983,6 +1009,14 @@ pub struct SurfaceLoftParams {
     /// continuity asked, exactly, as `solid.loft`'s.
     #[serde(default)]
     pub sampled_ends: Option<bool>,
+    /// Open sections drawn in a 3D sketch, with both ends g0 and no guide rails, are blended
+    /// through points sampled along each section, which rounds their corners, as surface lofts
+    /// saved before #32055 build them. Default: false, the loft runs through the sections' own
+    /// curves, exactly, as it does with guide rails; where it cannot (a section of more than 4096
+    /// pieces, or a strip with no area) it is blended, with a warning saying why. Closed sections
+    /// are always lofted exactly, whatever this says (the blend never built them).
+    #[serde(default)]
+    pub sampled_sections: Option<bool>,
     /// A result whose shells close stays a surface body, which Stitch makes a solid. Default:
     /// true. False makes a solid of it, as features saved before it keep.
     #[serde(default)]

@@ -135,13 +135,13 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              finds that command rather than every command whose docs mention it). Narrow it further with `prefix` \
              (start of the id) and `panel` (a whole panel or tab name); shrink each entry with `compact` (id and label) \
              or `fields`; page it with `limit` and `offset`, which make the reply {commands, total, offset, next_offset}. \
-             With none of these the reply is the whole catalog, about 350 KB.",
+             With none of these the reply defaults to a compact id-only list (`[{id}, ...]`, about 37 KB); pass `compact: false` for the full catalog (about 1 MB).",
             object(
                 json!({
                     "filter": string("Substring to match, e.g. \"sketch\", \"fillet\", \"pattern\""),
                     "prefix": string("Case-insensitive start of the command id, e.g. \"sketch.\""),
                     "panel": string("A whole toolbar panel or tab name, case-insensitive, e.g. \"Modify\" or \"SKETCH\""),
-                    "compact": {"type": "boolean", "description": "Each entry is only {id, label} (default false)"},
+                    "compact": {"type": "boolean", "description": "true: only {id, label}; false: full entries even when unfiltered (unfiltered default without `compact` or `fields`: id-only list)"},
                     "fields": {
                         "type": "array",
                         "items": {"type": "string", "enum": COMMAND_FIELDS},
@@ -157,9 +157,15 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
         tool(
             "describe_command",
             "Describe a command",
-            "One command's parameter docs and, for commands with a typed contract (every new command, and more of the older ones as they are converted), the \
-             JSON Schemas (2020-12) of its parameters (`input`) and of a successful result (`output`); null for the others.",
-            object(json!({"id": string("Command id, e.g. \"solid.extrude\"")}), &["id"]),
+            "One command's parameter docs and compact input signature (pass `{\"id\": \"<command>\"}` — argument is named `id`, not `command`). \
+             Set `schemas: true` for the full JSON Schemas (2020-12) of `input` and `output`.",
+            object(
+                json!({
+                    "id": string("Command id (named `id`, not `command`), e.g. \"solid.extrude\""),
+                    "schemas": {"type": "boolean", "description": "Include full raw JSON Schemas for input and output (default false: compact signature)"},
+                }),
+                &["id"],
+            ),
             Effect::ReadOnly,
         ),
         tool(
@@ -202,10 +208,10 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "execute",
             "Execute a command",
             "Run one command with JSON parameters, exactly as the toolbar, palette and scripts do. Never opens a dialog. \
-             Examples: sketch.create {plane: \"XY\"}; sketch.rectangle.two_point {p0: [0,0], p1: [40,30]}; sketch.circle.center \
+             Examples: sketch.create {plane: \"XY\"}; sketch.line {points: [[0,0],[30,0],[0,20]], closed: true}; sketch.rectangle.two_point {p0: [0,0], p1: [40,30]}; sketch.circle.center \
              {center: [20,15], radius: 5}; sketch.dimension {entities: [curve id], value: \"width\"}; sketch.finish {}; solid.extrude \
-             {distance: 20, operation: \"cut\"}; solid.fillet {edges: [[0,0,10]], radius: 3}; solid.box {length, \
-             width, height}. Lengths are mm; expressions may use parameters and units (\"width / 2\", \"30 deg\"). Returns \
+             {distance: 20, operation: \"cut\"}; solid.fillet {edges: [[0,15,30]], radius: 3}; solid.box {length, \
+             width, height}; timeline.edit {feature: \"Cylinder1\", set: {radius: 7}}; appearance.assign {bodies: [\"Body1\"], color: \"#2f353d\", opacity: 1, pbr: {metallic: 0.8, roughness: 0.35, dielectric_ior: 1.5}}. Lengths are mm; expressions may use parameters and units (\"width / 2\", \"30 deg\"). Returns \
              the command's result; failures leave the design unchanged. Sketch commands that add geometry return \
              created: {points, curves, constraints, dimensions}: the ids of what they added, stable and not reused \
              after a delete (undo rewinds the counters with the design), usable right away \
@@ -355,7 +361,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
         tool(
             "set_parameter",
             "Set a parameter",
-            "Create or change a user parameter and re-evaluate the timeline. `value` is a number (mm) or an expression \
+            "Create or change a user parameter (a feature's field such as Cylinder1.diameter is not a parameter: \
+             to edit an existing feature's field in the timeline, use execute/call_command with `timeline.edit` `{\"feature\": ..., \"set\": {...}}` after `timeline.inspect`) and re-evaluate the timeline. `value` is a number (mm) or an expression \
              (\"40 mm\", \"width * 2\", \"30 deg\"); `expression` is the same thing under the name the parameters.change command \
              uses. Give one of the two (both only when they agree). Returns the new value, the features recomputed (`recomputed`), the \
              features whose earlier result for the same inputs was reused instead (`restored`, e.g. after setting a value back) and any \
@@ -426,6 +433,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                         "Standard view (iso, home, front, back, top, bottom, left, right, fit) or the name of a saved named view (default: keep the current one; headless starts at iso)"
                     ),
                     "camera": {"type": "object", "description": "Look from this camera instead: {target: [x,y,z], yaw, pitch, distance, fov?} (radians, mm; as view.save and view.apply)"},
+                    "fit": {"type": "boolean", "description": "true: frame the whole model, keeping the direction (after `camera`, a saved view or home; as view \"fit\"). A standard view already frames it, and a headless render starts framed"},
                     "path": string("Also keep the PNG at this path"),
                     "width": {"type": "integer", "description": "Render width in pixels (model renders; default 960)"},
                     "height": {"type": "integer", "description": "Render height in pixels (model renders; default 600)"},
@@ -501,6 +509,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "effort": {"type": "number", "description": "urdf: effort limit for joints with none saved, N or N m (default 1000)"},
                     "velocity": {"type": "number", "description": "urdf: velocity limit for joints with none saved, m/s or rad/s (default 10)"},
                     "hierarchy": {"type": "boolean", "description": "glb: false writes every body flat under the root in world coordinates, as SolidCraft 0.40 did (default true: a named node per occurrence)"},
+                    "instance_suffix": {"type": "boolean", "description": "step: false omits the :1, :2 occurrence index suffix on exported STEP assembly occurrence names to preserve clean base names (default true: keep :n suffixes)"},
                     "images": {"type": "boolean", "description": "urdf and usd: also write each picture shown on the model as a textured visual; usd writes it only in a .usdz package (default false)"},
                     "physics": {"type": "boolean", "description": "usd: also write the joints, grounded parts and each component's mass as OpenUSD physics, for a simulator (default false)"},
                     "render_setup": string("usd: the saved render setup whose image textures a .usdz package holds (default: none)"),
@@ -1354,11 +1363,11 @@ fn execute(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &Cal
 /// command run as `execute` runs it, with a compact reply.
 fn call_command(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallContext) -> Value {
     let Some(id) = str_arg(a, "id") else {
-        return text_result(&Value::String("`id` is required: a command id from find_commands".into()), true, opts);
+        return text_result(&Value::String("`id` is required: a command id from find_commands (pass `id`, not `command`)".into()), true, opts);
     };
     let params = a.get("params").cloned().filter(Value::is_object).unwrap_or(json!({}));
     if let Some(why) = crate::find::refusal(id, &params) {
-        return text_result(&Value::String(why), true, opts);
+        return text_result(&Value::String(enrich_command_error(id, &params, why)), true, opts);
     }
     let mut call = Map::new();
     call.insert("command".into(), json!(id));
@@ -1575,8 +1584,111 @@ fn with_expectation(b: &mut dyn Backend, reply: Value, expect: Option<Expect>, o
     attach_expectation(reply, expectation, false, opts)
 }
 
+/// Strict pre-flight rejection for MCP-specific invalid parameter shapes. Never fuzzes or rewrites
+/// inputs — only rejects with a clear suggestion.
+fn strict_mcp_precheck(command: &str, params: &Value) -> Result<(), String> {
+    let Some(obj) = params.as_object() else { return Ok(()) };
+    if command == "document.activate" && obj.contains_key("index") && !obj.contains_key("document") && !obj.contains_key("tab_id") {
+        return Err(
+            "invalid parameters for `document.activate`: use `document` (document_id, file path, or title) or `tab_id` (1-based tab id), not `index`"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Enrich strict command errors with canonical parameter/command suggestions (zero input fuzzing).
+fn enrich_command_error(command: &str, params: &Value, error: String) -> String {
+    let obj = params.as_object();
+    match command {
+        "appearance.assign" => {
+            if error.contains("give `bodies`, `faces` or `components`") && obj.is_some_and(|o| o.contains_key("body")) {
+                return format!("{error} (use `bodies: [\"<name>\"]` to target a whole body; `body` only disambiguates `faces`)");
+            }
+            if error.contains("requires exactly metallic, roughness and dielectric_ior") {
+                return format!(
+                    "{error} (pass all three keys inside `pbr`, e.g. {{\"metallic\": 0.8, \"roughness\": 0.35, \"dielectric_ior\": 1.5}})"
+                );
+            }
+        }
+        "timeline.edit" if error.contains("`set` must be an object") || error.contains("unknown key") || error.contains("unknown field") => {
+            return format!(
+                "{error}; canonical shape is {{\"feature\": <id or name>, \"set\": {{<stored fields from timeline.inspect>}}}} (Cylinder uses `radius`, Extrude uses `extent: {{\"distance\": ...}}`, Box uses `corner`/`centred`)"
+            );
+        }
+        "sketch.line" if error.contains("`points`") || error.contains("unknown key") => {
+            return format!("{error}; pass `points: [[x0, y0], [x1, y1], ...]` (with optional `closed: true`), not `p0`/`p1` or `start`/`end`");
+        }
+        "sketch.constraint.fix" if error.contains("`entity`") || error.contains("unknown key `point`") => {
+            return format!("{error}; pass `entity: \"<id>\"` or `entities: [\"<id>\", ...]`, not `point`");
+        }
+        "solid.cylinder"
+            if error.contains("unknown key `center`") || error.contains("unknown key `position`") || error.contains("unknown key `origin`") =>
+        {
+            return format!("{error}; use `base: [x, y, z]` for the cylinder's bottom center in mm (and `operation: \"join\"|\"new\"|\"cut\"`)");
+        }
+        "solid.box" if error.contains("unknown key `size`") => {
+            return format!(
+                "{error}; use `length`, `width`, `height` (not `size`), placed by `corner: [x, y, z]` (minimum corner, default origin) or `center: [x, y, z]` (centroid)"
+            );
+        }
+        "solid.box" if error.contains("`center` must be a point") => {
+            return format!("{error} (3D centroid in mm, e.g. `center: [0, 0, 5]`, not booleans)");
+        }
+        "sketch.constraint.horizontal" | "sketch.constraint.vertical"
+            if error.contains("unknown key `entity`") || error.contains("unknown key `entities`") =>
+        {
+            return format!("{error}; pass `line: \"<curve_id>\"` or `points: [\"p1\", \"p2\"]`, not `entity`");
+        }
+        "solid.extrude" if error.contains("unknown operation `edit`") || error.contains("unknown operation `modify`") => {
+            return format!(
+                "{error}; to edit an existing feature in place, use `timeline.edit` with {{\"feature\": <id or name>, \"set\": {{\"extent\": {{\"distance\": <new>}}}}}}"
+            );
+        }
+        "parameters.change"
+            if error.contains("parameter namespace")
+                || error.contains("parameter path")
+                || error.contains("no parameter")
+                || error.contains("not a valid parameter name") =>
+        {
+            if let Some((feature, field)) = obj
+                .and_then(|o| o.get("name"))
+                .and_then(Value::as_str)
+                .and_then(|n| n.split_once('.'))
+                .filter(|(feature, field)| !feature.is_empty() && !field.is_empty())
+            {
+                return format!(
+                    "{error}; a feature's field (`{field}` on `{feature}`) is not a user parameter — run `timeline.inspect` {{\"feature\": \"{feature}\"}} to see its stored field names and update it with `timeline.edit` {{\"feature\": \"{feature}\", \"set\": {{...}}}} (e.g. Cylinder stores `radius`, Extrude stores `extent: {{\"distance\": ...}}`)"
+                );
+            }
+        }
+        _ => {}
+    }
+    error
+}
+
+/// When `body_topology` fails with `no body \`...\``, list existing bodies so callers immediately
+/// see the canonical body name (or know the design currently has no bodies).
+fn enrich_missing_body_error(b: &mut dyn Backend, error: String) -> String {
+    if !error.contains("no body `") {
+        return error;
+    }
+    let Ok(m) = b.call("engine.execute", json!({"command": "inspect.measure", "params": {"names_only": true}})) else {
+        return error;
+    };
+    let names: Vec<&str> = m["bodies"].as_array().into_iter().flatten().filter_map(|row| row["name"].as_str()).collect();
+    if names.is_empty() {
+        format!("{error} (the design currently has no bodies)")
+    } else {
+        let shown: Vec<String> = names.iter().take(10).map(|n| format!("`{n}`")).collect();
+        format!("{error} (existing bodies: {})", shown.join(", "))
+    }
+}
+
 pub(crate) fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
-    b.call("engine.execute", json!({"command": command, "params": params})).map_err(|error| command_error(command, error))
+    strict_mcp_precheck(command, &params)?;
+    b.call("engine.execute", json!({"command": command, "params": params}))
+        .map_err(|error| enrich_command_error(command, &params, command_error(command, error)))
 }
 
 /// Enrich an unknown-id error without retrying or changing the command that was requested.
@@ -1588,13 +1700,14 @@ fn command_error(command: &str, error: String) -> String {
     if command.len() > 128 {
         return error;
     }
-    let id = command.split(['{', '(']).next().unwrap_or(command).trim();
+    let raw_id = command.split(['{', '(']).next().unwrap_or(command).trim();
+    let id = raw_id.strip_prefix("solidcraft.").or_else(|| raw_id.strip_prefix("SolidCraft.")).unwrap_or(raw_id);
     // An id that is exactly a registered tool name confuses the two namespaces: name the
     // distinction and its recovery instead of offering unrelated closest-command suggestions.
-    if id == command.trim() && is_tool_name(id) {
+    if raw_id == command.trim() && is_tool_name(id) {
         return tool_name_error(id);
     }
-    let packed = id != command.trim();
+    let packed = raw_id != command.trim();
     let normalize = |s: &str| s.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect::<String>();
     let normalized = normalize(id);
     if normalized.is_empty() {
@@ -1603,19 +1716,52 @@ fn command_error(command: &str, error: String) -> String {
     let near = (normalized.len() / 4).max(2);
     let verb = id.rsplit(['.', ' ', '-']).find(|s| !s.is_empty());
     let words: Vec<_> = id.split(|c: char| !c.is_ascii_alphanumeric()).filter(|s| !s.is_empty()).collect();
+    let primary_verbs = ["assign", "set", "create", "add", "edit", "apply", "new"];
     let mut closest: Vec<_> = solidcraft_engine::command_specs()
         .into_iter()
         .filter_map(|spec| {
             let candidate = normalize(spec.id);
             let distance = command_distance(&normalized, &candidate);
-            let shared = spec.id.split('.').filter(|word| words.iter().any(|w| w.eq_ignore_ascii_case(word))).count();
-            let same_verb = verb.is_some_and(|v| spec.id.rsplit('.').next().is_some_and(|cand_verb| cand_verb.eq_ignore_ascii_case(v)));
-            let alternative = solidcraft_engine::cmd::command_verb_alternative(id, spec.id);
-            (alternative || distance <= near || same_verb || shared > 0).then_some((
+            let cand_words: Vec<&str> = spec.id.split(['.', '_']).filter(|w| !w.is_empty()).collect();
+            let shared = cand_words.iter().filter(|word| words.iter().any(|w| w.eq_ignore_ascii_case(word))).count();
+            let last_seg = spec.id.rsplit('.').next();
+            let first_seg = spec.id.split('.').next();
+            let exact_verb = verb.is_some_and(|v| last_seg.is_some_and(|cand_verb| cand_verb.eq_ignore_ascii_case(v)));
+            let subword_verb = verb.is_some_and(|v| last_seg.is_some_and(|cand_verb| cand_verb.split('_').any(|part| part.eq_ignore_ascii_case(v))));
+            let dot_prefix =
+                id.len() > spec.id.len() && id.as_bytes().get(spec.id.len()) == Some(&b'.') && id[..spec.id.len()].eq_ignore_ascii_case(spec.id);
+            let ns_primary = verb.is_some_and(|v| {
+                first_seg.is_some_and(|ns| ns.eq_ignore_ascii_case(v) || v.split('_').any(|part| ns.eq_ignore_ascii_case(part)))
+                    && last_seg.is_some_and(|cv| primary_verbs.iter().any(|pv| cv.eq_ignore_ascii_case(pv)))
+            });
+            let cad_synonym = (spec.id == "timeline.edit"
+                && words.iter().any(|w| w.eq_ignore_ascii_case("feature") || w.eq_ignore_ascii_case("timeline"))
+                && words.iter().any(|w| w.eq_ignore_ascii_case("update") || w.eq_ignore_ascii_case("edit") || w.eq_ignore_ascii_case("modify")))
+                || (spec.id == "appearance.assign"
+                    && words
+                        .iter()
+                        .any(|w| w.eq_ignore_ascii_case("material") || w.eq_ignore_ascii_case("appearance") || w.eq_ignore_ascii_case("color"))
+                    && words.iter().any(|w| w.eq_ignore_ascii_case("set") || w.eq_ignore_ascii_case("assign") || w.eq_ignore_ascii_case("apply")))
+                || (spec.id == "solid.combine"
+                    && words.iter().any(|w| {
+                        w.eq_ignore_ascii_case("fuse")
+                            || w.eq_ignore_ascii_case("union")
+                            || w.eq_ignore_ascii_case("boolean")
+                            || w.eq_ignore_ascii_case("subtract")
+                            || w.eq_ignore_ascii_case("intersect")
+                    }))
+                || (spec.id == "body.move"
+                    && words.iter().any(|w| w.eq_ignore_ascii_case("translate") || w.eq_ignore_ascii_case("move"))
+                    && words.iter().any(|w| w.eq_ignore_ascii_case("solid") || w.eq_ignore_ascii_case("body")));
+            let alternative = solidcraft_engine::cmd::command_verb_alternative(id, spec.id) || cad_synonym;
+            (alternative || dot_prefix || ns_primary || distance <= near || exact_verb || subword_verb || shared > 0).then_some((
                 normalized != candidate,
                 !alternative,
+                !dot_prefix,
+                !ns_primary,
                 distance > near,
-                !same_verb,
+                !exact_verb,
+                !subword_verb,
                 distance,
                 std::cmp::Reverse(shared),
                 spec.id,
@@ -1623,7 +1769,7 @@ fn command_error(command: &str, error: String) -> String {
         })
         .collect();
     closest.sort_unstable();
-    let hints: Vec<_> = closest.iter().take(3).map(|(_, _, _, _, _, _, id)| format!("`{id}`")).collect();
+    let hints: Vec<_> = closest.iter().take(3).map(|t| format!("`{}`", t.9)).collect();
     let mut message = format!("unknown command `{command}`");
     if !hints.is_empty() {
         message.push_str(&format!("; closest: {}", hints.join(", ")));
@@ -1641,18 +1787,28 @@ fn is_tool_name(name: &str) -> bool {
 }
 
 /// The reply when a rejected command id is exactly a tool name: the recovery belongs to the
-/// tool namespace, not to a typo's closest-command suggestions.
+/// tool namespace, not to a typo's closest-command suggestions. A tool that stands for one
+/// engine command (`undo` is `edit.undo`) names that command id.
 fn tool_name_error(id: &str) -> String {
-    format!(
-        "unknown command `{id}`: `{id}` is an MCP tool, not an engine command id. Use MCP tools/list for its tool schema, or list_commands for engine command ids."
-    )
+    match solidcraft_engine::agent_tools::tool_command(id) {
+        Some(command) => format!(
+            "unknown command `{id}`: `{id}` is an MCP tool, not an engine command id. Its engine command id is `{command}` (describe_command {{\"id\": \"{command}\"}} gives its parameters), or call the `{id}` tool itself."
+        ),
+        None => format!(
+            "unknown command `{id}`: `{id}` is an MCP tool, not an engine command id. Use MCP tools/list for its tool schema, or list_commands for engine command ids."
+        ),
+    }
 }
 
-/// A `describe_command` rejection of an id that is exactly a tool name gets the namespace
-/// hint; every other error is left exactly as the engine said it.
+/// A `describe_command` rejection of an unknown id gets the same namespace hint or closest-command
+/// suggestions as `execute` (`command_error`), formatted with `did you mean`.
 fn describe_error(id: &str, error: String) -> String {
-    if error.starts_with(&format!("unknown command `{id}`")) && is_tool_name(id) {
-        return tool_name_error(id);
+    if error.starts_with(&format!("unknown command `{id}`")) {
+        let enriched = command_error(id, error);
+        if let Some((head, rest)) = enriched.split_once("; closest: ") {
+            return format!("{head} (did you mean {rest}?)");
+        }
+        return enriched;
     }
     error
 }
@@ -1759,13 +1915,34 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
         "list_commands" => {
             let query = CommandQuery::parse(a)?;
             let all = b.call("engine.commands", json!({}))?;
-            Ok(query.apply(all))
+            let narrowed = query.apply(all);
+            if query.fields.as_deref() == Some(&["id".to_string()])
+                && let Ok(compact_json) = serde_json::to_string(&narrowed)
+            {
+                return Ok(Value::String(compact_json));
+            }
+            Ok(narrowed)
         }
         "describe_command" => {
-            let id = str_arg(a, "id").ok_or("`id` is required")?;
+            let id = str_arg(a, "id").ok_or("`id` is required (pass `id`, not `command`)")?;
+            let full_schemas = a.get("schemas").and_then(Value::as_bool).unwrap_or(false);
             // The engine rejects the requested id inside its own error, so the tool-name
             // hint must inspect the `id`, not the outer `engine.describe` command `exec` sees.
-            exec(b, "engine.describe", json!({"command": id})).map_err(|e| describe_error(id, e))
+            let mut reply = exec(b, "engine.describe", json!({"command": id})).map_err(|e| describe_error(id, e))?;
+            if !full_schemas
+                && let Some(spec) = solidcraft_engine::find_command(id)
+                && let Some(obj) = reply.as_object_mut()
+            {
+                let sig_entry = crate::find::entry(spec, false);
+                if let Some(sig_in) = sig_entry.get("input") {
+                    obj.insert("input".into(), sig_in.clone());
+                }
+                if let Some(sig_types) = sig_entry.get("types") {
+                    obj.insert("types".into(), sig_types.clone());
+                }
+                obj.remove("output");
+            }
+            Ok(reply)
         }
         "execute" => {
             let id = str_arg(a, "command").ok_or("`command` is required")?;
@@ -1805,8 +1982,8 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                 return Err("face_normal cannot be combined with faces".into());
             }
             if normal_filter.is_none() && length_filter.is_none() {
-                let edges = exec(b, "model.edges", p.clone())?;
-                let faces = exec(b, "model.faces", p)?;
+                let edges = exec(b, "model.edges", p.clone()).map_err(|e| enrich_missing_body_error(b, e))?;
+                let faces = exec(b, "model.faces", p).map_err(|e| enrich_missing_body_error(b, e))?;
                 return Ok(match str_arg(a, "faces") {
                     Some("cylinders") => json!({"body": a.get("body"), "cylinders": topology_cylinders(&faces["faces"], &edges["edges"])}),
                     _ => json!({"body": a.get("body"), "edges": edges["edges"], "faces": faces["faces"]}),
@@ -1885,6 +2062,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     "effort",
                     "velocity",
                     "hierarchy",
+                    "instance_suffix",
                     "mimic",
                     "images",
                     "physics",
@@ -2020,7 +2198,8 @@ fn assistant(b: &mut dyn Backend, tool: &str, a: &Map<String, Value>) -> Result<
 const COMMAND_FIELDS: &[&str] = &["id", "label", "tab", "panel", "icon", "shortcut", "params", "enabled", "disabled_reason", "planned"];
 
 /// How `list_commands` narrows the catalog (#11726): which commands, which keys of each, and
-/// which page. The default keeps the whole catalog as it is.
+/// which page. An unfiltered call with neither `compact` nor `fields` defaults to id-only entries;
+/// pass `compact: false` (or a filter/prefix/panel/page) for full catalog entries.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct CommandQuery {
     filter: Option<String>,
@@ -2050,12 +2229,25 @@ impl CommandQuery {
                     .ok_or_else(|| format!("`{k}` must be a whole number of at least {least}")),
             }
         };
-        let compact = match a.get("compact") {
-            None | Some(Value::Null) => false,
-            Some(v) => v.as_bool().ok_or("`compact` must be true or false")?,
+        let filter = text("filter")?;
+        let prefix = text("prefix")?;
+        let panel = text("panel")?;
+        let limit = count("limit", 1)?;
+        let offset = count("offset", 0)?;
+        let explicit_compact = match a.get("compact") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_bool().ok_or("`compact` must be true or false")?),
         };
+        let unfiltered = filter.is_none() && prefix.is_none() && panel.is_none() && limit.is_none() && offset.is_none();
         let fields = match a.get("fields") {
-            None | Some(Value::Null) => compact.then(|| vec!["id".to_string(), "label".to_string()]),
+            None | Some(Value::Null) => match explicit_compact {
+                Some(true) => Some(vec!["id".to_string(), "label".to_string()]),
+                Some(false) => None,
+                // Unfiltered catalog defaults to compact `{id}` list (~37 KB instead of ~800 KB);
+                // pass `compact: false` or `filter`/`prefix`/`panel`/`limit` for full entries.
+                None if unfiltered => Some(vec!["id".to_string()]),
+                None => None,
+            },
             Some(Value::Array(v)) => {
                 let mut keep = Vec::new();
                 for f in v {
@@ -2071,14 +2263,7 @@ impl CommandQuery {
             }
             Some(_) => return Err("`fields` must be a list of entry keys".into()),
         };
-        Ok(Self {
-            filter: text("filter")?,
-            prefix: text("prefix")?,
-            panel: text("panel")?,
-            fields,
-            limit: count("limit", 1)?,
-            offset: count("offset", 0)?,
-        })
+        Ok(Self { filter, prefix, panel, fields, limit, offset })
     }
 
     fn matches(&self, c: &Value) -> bool {
@@ -2196,6 +2381,15 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
         if k == "expect" {
             return Err("unknown key `expect` in a step: `expect` is the batch's argument, checked after the last step".into());
         }
+        if k == "args" {
+            return Err("unknown key `args` in a step: pass command parameters under `params`, not `args`".into());
+        }
+        if matches!(k.as_str(), "feature" | "feature_id") {
+            let k: String = k.chars().take(64).collect();
+            return Err(format!(
+                "unknown key `{k}` in a step: a step is {{command, params}}. To edit an existing feature in the timeline, use {{\"command\": \"timeline.edit\", \"params\": {{\"feature\": <id or name>, \"set\": {{...}}}}}}"
+            ));
+        }
         let k: String = k.chars().take(64).collect();
         return Err(format!("unknown key `{k}` in a step: a step is {{command, params}}, its parameters go in `params`"));
     }
@@ -2262,6 +2456,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                     "effort",
                     "velocity",
                     "hierarchy",
+                    "instance_suffix",
                     "mimic",
                     "images",
                     "physics",
@@ -2983,15 +3178,16 @@ fn atomic_layout_refusal(count: usize, rule: solidcraft_engine::panels::Rule, de
     BatchOutcome::err(reply)
 }
 
-fn preflight_refusal(refusal: solidcraft_engine::batch_preflight::Refusal, count: usize, rollback: bool, dry_run: bool) -> BatchOutcome {
-    let mut reply = refusal.reply(count, rollback);
+fn preflight_refusal(refusal: solidcraft_engine::batch_preflight::Refusal, steps: &[Value], rollback: bool, dry_run: bool) -> BatchOutcome {
+    let mut reply = refusal.reply(steps.len(), rollback);
     reply["ok"] = json!(false);
     reply["applied"] = json!([]);
     if dry_run {
         reply["dry_run"] = json!(true);
     }
     if let Some(command) = refusal.command.as_deref() {
-        reply["failed"]["error"] = Value::String(command_error(command, refusal.error));
+        let params = steps.get(refusal.index).and_then(|s| s.get("params")).unwrap_or(&Value::Null);
+        reply["failed"]["error"] = Value::String(enrich_command_error(command, params, command_error(command, refusal.error)));
     }
     BatchOutcome::err(reply)
 }
@@ -3112,7 +3308,7 @@ fn batch_run(
         (false, _) => None,
     };
     if let Some(refusal) = refusal {
-        return preflight_refusal(refusal, steps.len(), rollback, dry_run);
+        return preflight_refusal(refusal, steps, rollback, dry_run);
     }
     // A tool step's result as the tool would reply it: a `list_commands` step's catalog filtered,
     // a `measure {summary: true}` step's reply summarised.
@@ -3153,7 +3349,7 @@ fn batch_run(
         if let Some(command) = &refusal.command {
             refusal.error = format!("this MCP server does not recognize `{command}`. Run it separately or use `rollback: false`");
         }
-        return preflight_refusal(refusal, steps.len(), rollback, dry_run);
+        return preflight_refusal(refusal, steps, rollback, dry_run);
     }
     let dry_checkpoint = if dry_run {
         match exec(b, "edit.checkpoint", json!({})) {
@@ -3187,7 +3383,14 @@ fn batch_run(
                 if let Some(failed) = r.get_mut("failed")
                     && let (Some(command), Some(error)) = (failed.get("command").and_then(Value::as_str), failed.get("error").and_then(Value::as_str))
                 {
-                    let error = command_error(command, error.to_string());
+                    let step_params = failed
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .and_then(|i| usize::try_from(i).ok())
+                        .and_then(|i| steps.get(i))
+                        .and_then(|s| s.get("params"))
+                        .unwrap_or(&Value::Null);
+                    let error = enrich_command_error(command, step_params, command_error(command, error.to_string()));
                     if let Some(failed) = failed.as_object_mut() {
                         failed.insert("error".into(), Value::String(error));
                     }
@@ -3281,7 +3484,7 @@ fn batch_run(
         if let Some(command) = &refusal.command {
             refusal.error = format!("this MCP server does not recognize `{command}`. Run it separately or use `rollback: false`");
         }
-        return preflight_refusal(refusal, steps.len(), rollback, dry_run);
+        return preflight_refusal(refusal, steps, rollback, dry_run);
     }
     let start = if dry_checkpoint.is_none() && rollback { Undo::begin(b) } else { Undo::None };
     // Every feature's error before the first step, to name the features the batch leaves failing.
@@ -4146,6 +4349,12 @@ fn compare_picture(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -
 }
 
 fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Value), String> {
+    // Reject degree-valued FOV upfront with a clear radians suggestion instead of a generic camera failure.
+    if let Some(fov) = a.get("camera").and_then(|c| c.get("fov")).and_then(Value::as_f64)
+        && (!fov.is_finite() || !(0.0..std::f64::consts::PI).contains(&fov))
+    {
+        return Err("screenshot: camera `fov` must be in radians between 0 (orthographic) and π (e.g. 0.56 rad ≈ 32°), not degrees".into());
+    }
     // Guides and labels shape a model render; the window shows what it shows.
     let guides: Vec<(&str, bool)> = ["grid", "axes"].into_iter().filter_map(|k| a.get(k).and_then(Value::as_bool).map(|v| (k, v))).collect();
     let labels = match a.get("labels").filter(|v| !v.is_null()) {
@@ -4184,6 +4393,11 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
             apply(b, json!({"view": v}))?;
         }
         (None, None) => {}
+    }
+    // `fit: true` frames the model from where the camera now looks; a standard view did already,
+    // but `home` keeps a saved home camera as it is.
+    if a.get("fit").and_then(Value::as_bool) == Some(true) && !str_arg(a, "view").is_some_and(|v| VIEWS.contains(&v) && v != "home") {
+        b.call("ui.view", json!({"view": "fit"}))?;
     }
     let keep = str_arg(a, "path").filter(|p| !p.trim().is_empty()).map(str::to_string);
     let path = keep.clone().unwrap_or_else(|| {

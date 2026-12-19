@@ -15,15 +15,29 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<ExportStepParams>(), &["bodies", "face_names", "path", "persistent_face_names", "pmi", "stamp", "structure"]);
-    assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "curved_faces", "flat_faces", "path", "quality"]);
+    assert_keys(
+        input_schema_for::<ExportStepParams>(),
+        &[
+            "bodies",
+            "face_names",
+            "instance_suffix",
+            "named_selections",
+            "path",
+            "persistent_face_names",
+            "pmi",
+            "stamp",
+            "structure",
+            "visible_only",
+        ],
+    );
+    assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "curved_faces", "flat_faces", "path", "quality", "visible_only"]);
     assert_keys(
         input_schema_for::<ExportStlParams>(),
-        &["ascii", "bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "path", "quality", "solids"],
+        &["ascii", "bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "path", "quality", "solids", "visible_only"],
     );
     assert_keys(
         input_schema_for::<Export3mfParams>(),
-        &["bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "objects", "path", "quality"],
+        &["bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "objects", "path", "quality", "visible_only"],
     );
     assert_keys(
         input_schema_for::<ExportUrdfParams>(),
@@ -48,6 +62,7 @@ fn schemas_and_the_key_check_agree() {
             "gravity",
             "hierarchy",
             "images",
+            "instance_suffix",
             "kinematics",
             "lay_on_print_faces",
             "mesh_prefix",
@@ -69,6 +84,7 @@ fn schemas_and_the_key_check_agree() {
             "stamp",
             "static",
             "velocity",
+            "visible_only",
             "writer",
         ],
     );
@@ -100,6 +116,7 @@ fn schemas_and_the_key_check_agree() {
             "split_folder",
             "split_to_files",
             "structure",
+            "svg_placement",
             "tab",
             "thickness",
             "units",

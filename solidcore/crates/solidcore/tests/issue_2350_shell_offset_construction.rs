@@ -1729,6 +1729,8 @@ fn s2a_verify_closed_certifies_via_curve_on_surfaces_and_detects_defects() {
         edges,
         vertices,
         dropped_spines: Vec::new(),
+        vertex_graph_corners: Vec::new(),
+        unextended: Vec::new(),
     };
     let report = base.verify_closed(&k).unwrap();
     assert!(
@@ -1829,7 +1831,7 @@ fn s2a_verify_closed_certifies_via_curve_on_surfaces_and_detects_defects() {
 
 #[test]
 fn s2b_plane_intersections_global_closest_point_and_strict_branch_selection() {
-    use solidcore::curve::curve::Curve;
+    use solidcore::curve::curve::{Curve, CurveKind};
     use solidcore::curve::ellipse::{Ellipse, EllipseOptions};
     use solidcore::curve::line::Line;
     use solidcore::geom::extent1d::Extent1d;
@@ -2122,6 +2124,66 @@ fn s2b_plane_intersections_global_closest_point_and_strict_branch_selection() {
         .is_err(),
         "collapsed line trim must be rejected"
     );
+    // A span longer than `tol` on a long line is kept: collapse is judged in model units, not
+    // by the line's parameter (an 80-long `[0, 1]` line puts a 5 tol span at 6.25e-7 in `t`).
+    let long = Curve::from(Line::from_points(
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(80.0, 0.0, 0.0),
+        3,
+    ));
+    let (short, short_ivl) = trim_curve_between_points(
+        &k,
+        &long,
+        long.natural_interval(),
+        Point3::new(10.0, 0.0, 0.0),
+        Point3::new(10.0 + 5.0 * tol, 0.0, 0.0),
+        None,
+        tol,
+    )
+    .unwrap();
+    let s0 = short.evaluate_point(&k, short_ivl.min()).unwrap();
+    let s1 = short.evaluate_point(&k, short_ivl.max()).unwrap();
+    assert!(
+        (s0.distance(s1) - 5.0 * tol).abs() < 1e-9,
+        "{s0:?} -> {s1:?}"
+    );
+    assert!(trim_curve_between_points(
+        &k,
+        &long,
+        long.natural_interval(),
+        Point3::new(10.0, 0.0, 0.0),
+        Point3::new(10.0 + 0.5 * tol, 0.0, 0.0),
+        None,
+        tol,
+    )
+    .is_err());
+    // The branch selection judges two endpoints distinct the same way. The 80-long line joins
+    // two points 12 tol apart, past the ends' budget of 10 tol: 1.5e-6 in `t`, under the 2e-6
+    // a parameter bound refused (the 800-long mitre of
+    // s2c_thicken_slanted_corner_keeps_a_short_free_segment_on_a_long_mitre puts its 5e-4
+    // free segment at 6.25e-7). It does not join two points 12 tol apart whose feet coincide.
+    let on_long = [(long.clone(), long.natural_interval())];
+    let mid = Point3::new(40.0, 0.0, 0.0);
+    assert!(select_curve_for_endpoints(
+        &k,
+        &on_long,
+        Point3::new(10.0, 0.0, 0.0),
+        Point3::new(10.0 + 12.0 * tol, 0.0, 0.0),
+        mid,
+        tol,
+    )
+    .unwrap()
+    .is_some());
+    assert!(select_curve_for_endpoints(
+        &k,
+        &on_long,
+        Point3::new(10.0, 6.0 * tol, 0.0),
+        Point3::new(10.0, -6.0 * tol, 0.0),
+        mid,
+        tol,
+    )
+    .unwrap()
+    .is_none());
 
     // 7. Full-loop trim re-anchors a closed curve when the requested vertex sits off the seam.
     let top_v = Point3::new(0.0, r, 0.0);
@@ -2151,6 +2213,108 @@ fn s2b_plane_intersections_global_closest_point_and_strict_branch_selection() {
             < 1e-6,
         "re-anchored full circle midpoint must be opposite requested vertex"
     );
+
+    // 8. Two distinct points 3 tol apart on a closed curve, inside its seam's 10 tol, get the
+    //    short arc between them, not the whole loop (a lamina corner's free segment between
+    //    two crossings on a closed mitre, CodeRabbit on #32958): on the circle, and on its
+    //    closed NURB, where the span is under the parameter bound that alone refused it.
+    let closed_nurb = {
+        let mut c = full_circle.clone();
+        let CurveKind::Ellipse(ell) = c.kind_mut() else {
+            panic!("the full circle is an ellipse");
+        };
+        if ell.base.gw_nurb().is_none() {
+            ell.make_nurb(&k).unwrap();
+        }
+        Curve::from(ell.base.clone())
+    };
+    let half_angle = 1.5 * tol / r;
+    let near = Point3::new(-r * det::sin(half_angle), r * det::cos(half_angle), 0.0);
+    let far = Point3::new(r * det::sin(half_angle), r * det::cos(half_angle), 0.0);
+    assert!((near.distance(far) - 3.0 * tol).abs() < 1e-9);
+    let nurb_ivl = closed_nurb.natural_interval();
+    let (t_near, _, _) = closest_param_on_curve(&k, &closed_nurb, nurb_ivl, near, tol).unwrap();
+    let (t_far, _, _) = closest_param_on_curve(&k, &closed_nurb, nurb_ivl, far, tol).unwrap();
+    assert!((t_far - t_near).abs() <= 1e-6 * (1.0 + nurb_ivl.length()));
+    for closed in [&full_circle, &closed_nurb] {
+        let (arc, arc_ivl) =
+            trim_curve_between_points(&k, closed, closed.natural_interval(), near, far, None, tol)
+                .unwrap();
+        let at = |s: f64| arc.evaluate_point(&k, arc_ivl.evaluate(s)).unwrap();
+        assert!(at(0.0).distance(near) < 1e-9, "{:?}", closed.kind());
+        assert!(at(1.0).distance(far) < 1e-9, "{:?}", closed.kind());
+        assert!(
+            at(0.5).distance(top_v) < 1e-9,
+            "the arc between two crossings 3 tol apart is the short one, not the loop: {:?}",
+            closed.kind()
+        );
+    }
+
+    // 9. The same short arc across the seam (review of #32958): each piece of it on the closed
+    //    NURB is under the parameter bound, which alone dropped both and returned the loop. Both
+    //    pieces longer than tol are kept, ends exact; a piece within tol is left out (the arc
+    //    ends at the seam, within tol of its point); two pieces each within tol give the longer,
+    //    never the loop. Both directions, on the circle and on its NURB.
+    let on_circle = |turns_of_tol: f64| {
+        let a = turns_of_tol * tol / r;
+        Point3::new(r * det::cos(a), r * det::sin(a), 0.0)
+    };
+    let seam = Point3::new(r, 0.0, 0.0);
+    assert!(
+        closed_nurb
+            .evaluate_point(&k, nurb_ivl.min())
+            .unwrap()
+            .distance(seam)
+            < 1e-9
+    );
+    let param_tol = 1e-6 * (1.0 + nurb_ivl.length());
+    let (t_before, _, _) =
+        closest_param_on_curve(&k, &closed_nurb, nurb_ivl, on_circle(-1.5), tol).unwrap();
+    let (t_after, _, _) =
+        closest_param_on_curve(&k, &closed_nurb, nurb_ivl, on_circle(1.5), tol).unwrap();
+    assert!(
+        nurb_ivl.max() - t_before <= param_tol,
+        "{t_before} in {nurb_ivl:?}"
+    );
+    assert!(
+        t_after - nurb_ivl.min() <= param_tol,
+        "{t_after} in {nurb_ivl:?}"
+    );
+    // (point before the seam, point after it, how near each end must be, how far from the seam
+    // the arc may go)
+    for (before, after, end_tol, reach) in [
+        (-1.5, 1.5, 1e-9, 1.5),
+        (-0.4, 2.6, 0.4 * tol, 2.6),
+        (-2.6, 0.4, 0.4 * tol, 2.6),
+        (-0.6, 0.6, 0.6 * tol, 0.6),
+    ] {
+        let (p_before, p_after) = (on_circle(before), on_circle(after));
+        for (from, to) in [(p_before, p_after), (p_after, p_before)] {
+            for closed in [&full_circle, &closed_nurb] {
+                let case = format!("{before} to {after} tol, {:?}", closed.kind());
+                let (arc, arc_ivl) = trim_curve_between_points(
+                    &k,
+                    closed,
+                    closed.natural_interval(),
+                    from,
+                    to,
+                    None,
+                    tol,
+                )
+                .unwrap();
+                let at = |s: f64| arc.evaluate_point(&k, arc_ivl.evaluate(s)).unwrap();
+                assert!(at(0.0).distance(from) <= end_tol, "start, {case}");
+                assert!(at(1.0).distance(to) <= end_tol, "end, {case}");
+                for i in 0..=10 {
+                    let q = at(f64::from(i) / 10.0);
+                    assert!(
+                        q.distance(seam) <= reach * tol * (1.0 + 1e-6),
+                        "the seam-crossing arc is the short one, not the loop: {q:?}, {case}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -2158,7 +2322,8 @@ fn s2b_classify_edge_pair_sharp_tangent_step_and_tilting_spline() {
     use offset_fixture::planar_faces_at;
     use solidcore::blend::fillet_executive::api::fillet_edges;
     use solidcore::math::Point3;
-    use solidcore::offset::construction::mitres::edges::classify_edge_pair;
+    use solidcore::offset::construction::mitres::edges::{brep_turns_sharply, classify_edge_pair};
+    use solidcore::offset::construction::mitres::sheet_meets_sharply;
     use solidcore::offset::construction::mitres::sheets::build_offset_sheets;
     use solidcore::offset::construction::mitres::{MitreKind, MitreOptions, OffsetSpec, SheetSide};
     use solidcore::primitive::api_primitives::create_box;
@@ -2342,6 +2507,17 @@ fn s2b_classify_edge_pair_sharp_tangent_step_and_tilting_spline() {
             }
         }
         assert!(shared_found, "stitched faces must share the straight edge");
+    }
+
+    // tangency-labs/solidcraft#32027: the joined sheet offset's question "does this sheet
+    // turn sharply?" must not stop at the sampled test, which this face passes (flat at every
+    // station); the whole-edge proof finds the tilt, on either side.
+    assert!(!brep_turns_sharply(&k, &mut sewn, opts.tangency_tol_rad).unwrap());
+    for d in [0.2, -0.2] {
+        assert!(
+            sheet_meets_sharply(&k, &mut sewn, d, &opts).unwrap(),
+            "by {d}: the tilt between stations is a sharp edge"
+        );
     }
 }
 
@@ -2765,7 +2941,8 @@ fn s2b_unified_step_walls_preserve_exact_conics_and_analytic_recognition() {
         c1.natural_interval(),
         1e-6,
     )
-    .unwrap();
+    .unwrap()
+    .surface;
     let SurfaceKind::Cone(cyl) = wall.kind() else {
         panic!("step wall between coaxial circles must recognize an exact cylinder");
     };
@@ -2830,7 +3007,8 @@ fn s2b_unified_step_walls_preserve_exact_conics_and_analytic_recognition() {
         a1.natural_interval(),
         1e-6,
     )
-    .unwrap();
+    .unwrap()
+    .surface;
     let arc_wall_nurb = Surface::from(
         solidcore::topology::brep::p3::with_nurb(&k, &arc_wall)
             .unwrap()
@@ -2906,7 +3084,8 @@ fn s2b_unified_step_walls_preserve_exact_conics_and_analytic_recognition() {
         r_rev.interval,
         tol,
     )
-    .unwrap();
+    .unwrap()
+    .surface;
     // Verify the parabolic thicken end step wall lies identically in the plane z = 0 and
     // proves both certified offset rails via `curve_on_surfaces`.
     let p_dom = p_wall.natural_uv_domain_with_nurb(&k).unwrap();
@@ -2950,7 +3129,8 @@ fn s2b_unified_step_walls_preserve_exact_conics_and_analytic_recognition() {
         c1_rot.natural_interval(),
         1e-6,
     )
-    .unwrap();
+    .unwrap()
+    .surface;
     let SurfaceKind::Cone(aligned_cyl) = aligned_wall.kind() else {
         panic!("rotated-seam circular rails must align and recognize an exact cylinder");
     };
@@ -3023,7 +3203,8 @@ fn s2b_unified_step_walls_preserve_exact_conics_and_analytic_recognition() {
         flat_rail.natural_interval(),
         1e-5,
     )
-    .unwrap();
+    .unwrap()
+    .surface;
     assert!(
         !matches!(bump_wall.kind(), SurfaceKind::Plane(_)),
         "localized out-of-plane bump on rail must not collapse to a flat Plane"
@@ -3067,7 +3248,8 @@ fn s2b_unified_step_walls_preserve_exact_conics_and_analytic_recognition() {
         c1_rot_rev.natural_interval(),
         1e-6,
     )
-    .unwrap();
+    .unwrap()
+    .surface;
     let SurfaceKind::Cone(rev_cyl) = rev_wall.kind() else {
         panic!("opposite-winding rotated-seam circles must align and recognize an exact cylinder");
     };
@@ -3084,6 +3266,57 @@ fn s2b_unified_step_walls_preserve_exact_conics_and_analytic_recognition() {
         )
         .is_err(),
         "closed-vs-open step-wall rail mismatch must be refused"
+    );
+}
+
+/// A step-wall rail whose ends meet only because it is shorter than the seam test (10 `tol`)
+/// has collapsed to a point, and is said so; a closed circle beside an open arc is still a
+/// closed rail beside an open one.
+#[test]
+fn s2b_a_collapsed_step_wall_rail_is_said_collapsed_not_closed() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::curve::ellipse::{Ellipse, EllipseOptions};
+    use solidcore::curve::line::Line;
+    use solidcore::geom::extent1d::Extent1d;
+    use solidcore::math::{Point3, Vec3};
+    use solidcore::offset::construction::mitres::edges::{
+        build_step_wall_surface, STEP_WALL_RAIL_COLLAPSED,
+    };
+    let k = Kernel::default();
+    let tol = 1e-5;
+    let why = |a: &Curve, b: &Curve| {
+        let e = build_step_wall_surface(&k, a, a.natural_interval(), b, b.natural_interval(), tol)
+            .unwrap_err();
+        match e.offset_failure() {
+            Some(OffsetFailure::Defect { why }) => *why,
+            _ => panic!("a defect: {e:?}"),
+        }
+    };
+    let p = Point3::new;
+    let open = Curve::from(Line::from_points(p(0.0, 0.0, 40.0), p(50.0, 0.0, 40.0), 3));
+    // 5.3e-5 long, as leg a's free edge moved 2.2e-5 past its limit (the L at 45° by -20.7107)
+    let point = Curve::from(Line::from_points(
+        p(50.0, 20.0, 40.0),
+        p(50.0 - 5.3e-5, 20.0, 40.0),
+        3,
+    ));
+    assert_eq!(why(&open, &point), STEP_WALL_RAIL_COLLAPSED);
+    assert_eq!(why(&point, &open), STEP_WALL_RAIL_COLLAPSED);
+    let circle = Curve::from(
+        Ellipse::new_circle(
+            &k,
+            p(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Extent1d::from_min_max(0.0, 360.0),
+            10.0,
+            &EllipseOptions::default(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        why(&circle, &open),
+        "step-wall rails must either both be closed or both be open"
     );
 }
 
@@ -5280,6 +5513,7 @@ fn s4_walls_touch_rig_4711_and_non_manifold_vertex() {
             mult_sigma: if rev { -1 } else { 1 },
             sources_b: Vec::new(),
             sources_sigma: Vec::new(),
+            sigma_winding: Vec::new(),
         });
         cells[pc.0].boundary_pieces.push(pid);
         cells[nc.0].boundary_pieces.push(pid);
@@ -5362,6 +5596,721 @@ fn s4_thicken_parabolic_sheet_and_solid_offset_labels() {
         assert_eq!(lbl.boundary_shells.len(), 1, "d={distance}");
         assert_eq!(lbl.material_boundary_pieces().count(), 6, "d={distance}");
     }
+}
+
+/// An open sheet bent in an L along the z axis (tangency-labs/solidcraft#32027): leg a in
+/// x = 0 (y 0..50) with its top at z = 10, leg b in y = 0 (x 0..80) with its top at
+/// z = 10 + x / 2 when `slant` (else z = 10), both from z = 0. The legs meet square at the
+/// sharp edge x = y = 0, z 0..10.
+fn slanted_l_sheet(k: &mut Kernel, slant: bool) -> Brep {
+    l_sheet_with_top(k, 10.0, if slant { 0.5 } else { 0.0 })
+}
+
+/// The side an L sheet ([`l_sheet_with_top`], [`slanted_alike_l_sheet`]) faces, read from the
+/// input before any offset: `s` where leg a (x = 0) faces (s, 0, 0) and leg b (y = 0) faces
+/// (0, s, 0), each its surface's normal turned by its outer faceuse's orientation, the normal
+/// a thicken displaces along. A one-sided thicken by `d` (the request's nonzero side) puts
+/// the offset legs on x = s d and y = s d, so its corner on the mitre x = y = s d.
+fn l_sheet_facing(k: &Kernel, sheet: &Brep) -> f64 {
+    use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
+    use solidcore::nurbs::knots::Side;
+    use solidcore::topology::brep::p1::faces;
+    use solidcore::topology::face;
+
+    let (mut leg_a, mut leg_b) = (None, None);
+    for f in faces(sheet, None).unwrap() {
+        let rec = sheet.face(f).unwrap();
+        let fu = face::p2::outer_faceuse(sheet, f)
+            .unwrap()
+            .or(rec.faceuse)
+            .unwrap();
+        let surf = rec.surface.as_ref().unwrap();
+        let dom = surf.natural_uv_domain_with_nurb(k).unwrap();
+        let mut n = surf
+            .evaluate_normal(k, dom.evaluate(0.5, 0.5), Side::Right, Side::Right)
+            .unwrap();
+        if sheet.faceuse(fu).unwrap().orientation == OrientType::Opposite {
+            n = -n;
+        }
+        let n = n.unitize().unwrap();
+        let (leg, s) = if n.x.abs() > 1.0 - 1e-6 {
+            (&mut leg_a, n.x.signum())
+        } else if n.y.abs() > 1.0 - 1e-6 {
+            (&mut leg_b, n.y.signum())
+        } else {
+            panic!("an L sheet's faces are its legs: normal {n:?}");
+        };
+        if let Some(before) = leg.replace(s) {
+            assert_eq!(before, s, "a leg's faces face alike");
+        }
+    }
+    let (a, b) = (leg_a.unwrap(), leg_b.unwrap());
+    assert_eq!(a, b, "the L's legs face alike");
+    a
+}
+
+/// The L of [`slanted_l_sheet`] `height` tall: leg a's top at z = `height`, leg b's at
+/// z = `height` + `slope` x (`slope` at most 0.5), so the sharp edge is x = y = 0,
+/// z 0..`height`.
+fn l_sheet_with_top(k: &mut Kernel, height: f64, slope: f64) -> Brep {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::curve::curve::Curve;
+    use solidcore::math::{Point3, Vec3};
+    use solidcore::primitive::api_curves::create_line_segment;
+    use solidcore::sweep::api_brep::create_linear_sweep;
+
+    let line = |p: Point3, q: Point3| Curve::from(create_line_segment(p, q).unwrap());
+    let a = line(Point3::new(0.0, 50.0, 0.0), Point3::new(0.0, 0.0, 0.0));
+    let b = line(Point3::new(0.0, 0.0, 0.0), Point3::new(80.0, 0.0, 0.0));
+    let sheet = create_linear_sweep(
+        k,
+        &[Some(&a), Some(&b)],
+        Vec3::new(0.0, 0.0, 1.0),
+        height + 50.0,
+        false,
+    )
+    .unwrap();
+
+    // Cut away everything above the top: a prism over the xz profile, swept along y.
+    let top = |x: f64| height + slope * x;
+    let corners = [
+        Point3::new(-10.0, -10.0, top(-10.0)),
+        Point3::new(90.0, -10.0, top(90.0)),
+        Point3::new(90.0, -10.0, height + 90.0),
+        Point3::new(-10.0, -10.0, height + 90.0),
+    ];
+    let sides: Vec<Curve> = (0..4)
+        .map(|i| line(corners[i], corners[(i + 1) % 4]))
+        .collect();
+    let refs: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+    let cutter = create_linear_sweep(k, &refs, Vec3::new(0.0, 1.0, 0.0), 80.0, true).unwrap();
+    let mut l = boolean_difference(k, sheet, cutter).unwrap();
+    l.refresh_cached_topology();
+    l
+}
+
+/// tangency-labs/solidcraft#32027, convention (α): where a sheet's free edge meets a sharp
+/// edge at a slant, each face's rail meets the shared mitre at its own point. The slanted L
+/// thickened by (0, d): leg a's rail (z = 10) meets the mitre x = y = c (c = ±d, by the
+/// sheet's normal) at z = 10, leg b's (z = 10 + x / 2) at z = 10 + c / 2. The shared mitre
+/// ends at the nearer point, the leg reaching further keeps the free segment between them,
+/// and one planar corner step, the triangle (0, 0, 10), (c, c, 10), (c, c, 10 + c / 2), closes
+/// `Σ` (the d = 0 side meets at the input vertex). Thickened by (-1, 1) both sides split with
+/// the far leg changing sides, so the walls' end rulings cross at (0, 0, 10): each is split
+/// there and each side's step is its own triangle. The square L has no corner step, and nor
+/// has an L whose tops slant alike: there the rails cross the mitre at one point, which is the
+/// corner's vertex. (Whether the thickened solids' volumes are right is checked through
+/// Surface Offset's sheet route, #32027's second PR.)
+/// A corner step from a straight segment to an apex is a plane through the segment and the
+/// apex (tangency-labs/solidcraft#32027): its ruled net collapses a rail onto the apex, which
+/// the plane recogniser cannot read, so the plane is made from the three points. The plane's
+/// domain covers the triangle.
+#[test]
+fn s2c_corner_step_from_a_straight_segment_to_an_apex_is_a_plane() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::curve::line::Line;
+    use solidcore::geom::vector2d::Point2;
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::mitres::edges::{
+        build_corner_step_surface, CornerStepRail,
+    };
+    use solidcore::surface::surface::p2::SurfaceKind;
+    let k = Kernel::default();
+    let tol = 1e-6;
+    let (p0, p1, apex) = (
+        Point3::new(0.0, 0.0, 10.0),
+        Point3::new(2.0, 2.0, 10.0),
+        Point3::new(1.0, -1.0, 9.5),
+    );
+    let curve = Curve::from(Line::from_points(p0, p1, 3));
+    let segment = CornerStepRail::Segment {
+        interval: curve.natural_interval(),
+        curve: Box::new(curve),
+    };
+    for (one, two) in [
+        (segment.clone(), CornerStepRail::Apex(apex)),
+        (CornerStepRail::Apex(apex), segment),
+    ] {
+        let surface = build_corner_step_surface(&k, &one, &two, tol).unwrap();
+        let SurfaceKind::Plane(plane) = surface.kind() else {
+            panic!("{:?}", surface.kind());
+        };
+        let (o, n) = (plane.position().origin(), plane.position().z_axis());
+        for q in [p0, p1, apex] {
+            assert!((q - o).dot(n).abs() <= 1e-12, "{q:?} off the plane");
+        }
+        // unit scales: a point's (u, v) is its offset along the frame's axes
+        let dom = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        let (x, y) = (plane.position().x_axis(), plane.position().y_axis());
+        for q in [p0, p1, apex] {
+            let uv = Point2::new((q - o).dot(x), (q - o).dot(y));
+            assert!(
+                dom.contains_point(uv, 0.0),
+                "{q:?} at {uv:?} outside {dom:?}"
+            );
+        }
+    }
+}
+
+/// A step wall whose rails' nets lie in one plane is that plane though not a rectangle (a
+/// slanted lamina corner's trapezoid, tangency-labs/solidcraft#32027), and one whose nets
+/// twist is not, near the origin or far from it. Flatness is judged in the net's own frame and
+/// the wall records the bound it proved (the distance plus its rounding, `64 ε` times the net's
+/// extent), so a net so long that the rounding alone passes `tol` gets no plane: a wall 1e9
+/// long warped by 1e-5 out of its plane (10 `tol`) stays ruled (review of #32958; the
+/// exact branch accepted it to `64 ε` times the length, 1.4e-5, and the wall recorded 0).
+#[test]
+fn s2c_a_flat_trapezoid_step_wall_is_a_plane_and_a_twisted_one_is_not() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::curve::line::Line;
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::mitres::edges::build_step_wall_surface;
+    use solidcore::surface::surface::p2::SurfaceKind;
+    let k = Kernel::default();
+    let tol = 1e-6;
+    let wall = |a0: Point3, a1: Point3, b0: Point3, b1: Point3| {
+        let (ra, rb) = (
+            Curve::from(Line::from_points(a0, a1, 3)),
+            Curve::from(Line::from_points(b0, b1, 3)),
+        );
+        build_step_wall_surface(
+            &k,
+            &ra,
+            ra.natural_interval(),
+            &rb,
+            rb.natural_interval(),
+            tol,
+        )
+        .unwrap()
+    };
+    let p = Point3::new;
+    let trapezoid = wall(
+        p(0.0, 0.0, 10.0),
+        p(0.0, 50.0, 10.0),
+        p(-2.0, -2.0, 10.0),
+        p(-2.0, 50.0, 10.0),
+    );
+    assert!(
+        matches!(trapezoid.surface.kind(), SurfaceKind::Plane(_)),
+        "{:?}",
+        trapezoid.surface.kind()
+    );
+    // Its bound: the rounding of a net about 52 long, well inside `tol`.
+    assert!(
+        (0.0..=1e-12).contains(&trapezoid.tolerance),
+        "{}",
+        trapezoid.tolerance
+    );
+    let warped_long = wall(
+        p(0.0, 0.0, 0.0),
+        p(1e9, 0.0, 0.0),
+        p(0.0, 4.0, 0.0),
+        p(8e8, 4.0, 1e-5),
+    );
+    assert!(
+        !matches!(warped_long.surface.kind(), SurfaceKind::Plane(_)),
+        "a wall 1e-5 out of its plane must not be a plane recorded within {}",
+        warped_long.tolerance
+    );
+    assert_eq!(warped_long.tolerance, tol);
+    for x in [0.0, 1e12] {
+        let twisted = wall(
+            p(x, 0.0, 0.0),
+            p(x + 10.0, 0.0, 0.0),
+            p(x, 4.0, 0.0),
+            p(x + 10.0, 4.0, 0.001),
+        );
+        assert!(
+            !matches!(twisted.surface.kind(), SurfaceKind::Plane(_)),
+            "at x = {x}"
+        );
+    }
+}
+
+/// A flat step wall over a rational rail records the rounding of its net's division by the
+/// weights (review of #32958): the rail's last point (0.1, 0.1, 1e5) with weight 0.1 divides
+/// to z = 1e6 exactly in floating point, the other three points are at z = 1e6, but the true
+/// point is about 5.55e-11 below. The plane z = 1e6 is still within `tol`, and the wall's
+/// bound must reach that point, where the frame's rounding alone gave about 2.8e-14.
+#[test]
+fn s2c_a_flat_step_wall_bound_holds_its_rational_rails_rounding() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::nurbs::b_spline_curve::p1::BSplineCurve;
+    use solidcore::offset::construction::mitres::edges::build_step_wall_surface;
+    use solidcore::surface::surface::p2::SurfaceKind;
+    let k = Kernel::default();
+    let tol = 1e-6;
+    let knots = [0.0, 0.0, 1.0, 1.0];
+    let rail = |a: CPoint, b: CPoint| {
+        Curve::from(BSplineCurve::from_data(3, 1, 3, 1, &[a, b], &knots).unwrap())
+    };
+    let w = 0.1;
+    let ra = rail(
+        CPoint::new(0.0, 0.0, 1e6, 1.0),
+        CPoint::new(2.0, 0.0, 1e6, 1.0),
+    );
+    let rb = rail(
+        CPoint::new(0.0, 1.0, 1e6, 1.0),
+        CPoint::new(0.1, 0.1, 1e5, w),
+    );
+    assert_eq!(1e5 / w, 1e6, "the division rounds onto the plane");
+    // 1e6 - 1e5 / w, exactly (1e6 w - 1e5) / w; the product's remainder from one fused step
+    let below = w.mul_add(1e6, -1e5) / w;
+    assert!((5.5e-11..5.6e-11).contains(&below), "{below}");
+    let wall = build_step_wall_surface(
+        &k,
+        &ra,
+        ra.natural_interval(),
+        &rb,
+        rb.natural_interval(),
+        tol,
+    )
+    .unwrap();
+    let SurfaceKind::Plane(plane) = wall.surface.kind() else {
+        panic!(
+            "a net within tol of a plane is that plane: {:?}",
+            wall.surface.kind()
+        );
+    };
+    let (o, n) = (plane.position().origin(), plane.position().z_axis());
+    assert!(o.z == 1e6 && n.x == 0.0 && n.y == 0.0, "{o:?}, {n:?}");
+    assert!(
+        (below..=tol).contains(&wall.tolerance),
+        "the bound {} must reach the true point {below} below the plane",
+        wall.tolerance
+    );
+}
+
+/// A corner step whose rail has a negative weight keeps its ruled surface: the curve need not
+/// lie in its control points' hull, so their lying within `tol` of a plane proves nothing (the
+/// rail's middle is 4.5 `tol` off it here).
+#[test]
+fn s2c_a_corner_step_rail_with_a_negative_weight_is_not_taken_flat() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::curve::line::Line;
+    use solidcore::math::Point3;
+    use solidcore::nurbs::b_spline_curve::p1::BSplineCurve;
+    use solidcore::offset::construction::mitres::edges::{
+        build_corner_step_surface, CornerStepRail,
+    };
+    use solidcore::surface::surface::p2::SurfaceKind;
+    let k = Kernel::default();
+    let tol = 1e-6;
+    // (0, 0, 0), (5, 0, 0.5e-6), (10, 0, 0) with weights 1, -0.9, 1, stored homogeneous
+    let w = -0.9;
+    let cpw = [
+        CPoint::new(0.0, 0.0, 0.0, 1.0),
+        CPoint::new(5.0 * w, 0.0, 0.5e-6 * w, w),
+        CPoint::new(10.0, 0.0, 0.0, 1.0),
+    ];
+    let bent = Curve::from(
+        BSplineCurve::from_data(3, 2, 5, 2, &cpw, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap(),
+    );
+    let straight = Curve::from(Line::from_points(
+        Point3::new(0.0, 4.0, 0.0),
+        Point3::new(10.0, 4.0, 0.0),
+        3,
+    ));
+    let side = |c: Curve| CornerStepRail::Segment {
+        interval: c.natural_interval(),
+        curve: Box::new(c),
+    };
+    let surface = build_corner_step_surface(&k, &side(bent), &side(straight), tol).unwrap();
+    assert!(
+        !matches!(surface.kind(), SurfaceKind::Plane(_)),
+        "{:?}",
+        surface.kind()
+    );
+}
+
+#[test]
+fn s2c_thicken_slanted_lamina_corner_closes_with_a_corner_step() {
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::arrangement::{build_arrangement, ArrangementOptions};
+    use solidcore::offset::construction::labels::label_arrangement;
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, EdgeDirection, MitreKind, MitreOptions, OffsetSpec,
+        RawOffsetSurface, SheetRole,
+    };
+    use solidcore::surface::surface::SurfaceKind;
+
+    // Each corner step's loop, as the points its edges start at: a plane, one simple loop
+    // (no vertex twice).
+    fn step_loops(raw: &RawOffsetSurface) -> Vec<Vec<Point3>> {
+        raw.sheets
+            .iter()
+            .filter(|s| matches!(s.role, SheetRole::CornerStep { .. }))
+            .map(|step| {
+                assert!(
+                    matches!(step.surface.kind(), SurfaceKind::Plane(_)),
+                    "a corner step between straight mitre segments is a plane"
+                );
+                assert_eq!(step.loops.len(), 1);
+                let starts: Vec<_> = step.loops[0]
+                    .edges
+                    .iter()
+                    .map(|oe| match oe.direction {
+                        EdgeDirection::Forward => raw.edges[oe.edge.0].start,
+                        EdgeDirection::Reversed => raw.edges[oe.edge.0].end,
+                    })
+                    .collect();
+                let distinct: std::collections::BTreeSet<_> = starts.iter().collect();
+                assert_eq!(
+                    distinct.len(),
+                    starts.len(),
+                    "a corner step's loop is simple"
+                );
+                starts.iter().map(|v| raw.vertices[v.0].point).collect()
+            })
+            .collect()
+    }
+
+    fn step_points(raw: &RawOffsetSurface) -> Vec<Point3> {
+        let loops = step_loops(raw);
+        assert_eq!(loops.len(), 1, "one corner step");
+        loops.into_iter().next().unwrap()
+    }
+
+    fn same_points(got: &[Point3], want: &[Point3]) -> bool {
+        got.len() == want.len()
+            && want
+                .iter()
+                .all(|w| got.iter().any(|g| g.distance(*w) < 1e-6))
+    }
+
+    let mut k = Kernel::default();
+    let mut sheet = slanted_l_sheet(&mut k, true);
+    let facing = l_sheet_facing(&k, &sheet);
+    let tri = |c: f64| {
+        vec![
+            Point3::new(0.0, 0.0, 10.0),
+            Point3::new(c, c, 10.0),
+            Point3::new(c, c, 10.0 + c / 2.0),
+        ]
+    };
+
+    // One-sided both ways: each request's own triangle, on the side its nonzero distance
+    // moves the legs to (x = y = c).
+    for (d1, d2) in [(0.0, 2.0), (-2.0, 0.0)] {
+        let c: f64 = facing * (d1 + d2);
+        let spec = OffsetSpec::Thicken { d1, d2 };
+        let raw = build_raw_offset_surface(&k, &mut sheet, &spec, &MitreOptions::default())
+            .unwrap_or_else(|e| panic!("({d1}, {d2}): {e:?}"));
+        let report = raw.verify_closed(&k).unwrap();
+        assert!(report.is_closed(), "({d1}, {d2}): {:?}", report.defects);
+        // The convention solved both lamina corners; none fell back to the vertex graph.
+        assert_eq!(raw.vertex_graph_corners, Vec::new(), "({d1}, {d2})");
+        assert_eq!(
+            raw.sheets.len(),
+            11,
+            "({d1}, {d2}): 4 offset sheets, 6 step walls, 1 corner step"
+        );
+        assert_eq!(
+            raw.edges
+                .iter()
+                .filter(|e| e.kind == MitreKind::CornerStep)
+                .count(),
+            1,
+            "({d1}, {d2}): one free mitre segment"
+        );
+        let pts = step_points(&raw);
+        assert!(
+            same_points(&pts, &tri(c)),
+            "({d1}, {d2}): corner step {pts:?}, want {:?}",
+            tri(c)
+        );
+
+        // The face reaching further keeps the free segment: leg a (the plane x = c) where leg
+        // b's rail meets the mitre lower (c < 0), leg b (y = c) otherwise; the shared mitre
+        // ends at the nearer point, z = 10 + min(c / 2, 0).
+        let free = raw
+            .edges
+            .iter()
+            .find(|e| e.kind == MitreKind::CornerStep)
+            .unwrap()
+            .id;
+        let keeper = raw
+            .sheets
+            .iter()
+            .find(|s| {
+                matches!(s.role, SheetRole::OffsetFace { .. })
+                    && s.loops
+                        .iter()
+                        .any(|l| l.edges.iter().any(|oe| oe.edge == free))
+            })
+            .unwrap_or_else(|| panic!("({d1}, {d2}): no face keeps the free segment"));
+        let SurfaceKind::Plane(plane) = keeper.surface.kind() else {
+            panic!("({d1}, {d2}): the keeper is a plane");
+        };
+        let n = plane.position().z_axis();
+        let along = if c < 0.0 { n.x } else { n.y };
+        assert!(
+            along.abs() > 1.0 - 1e-9,
+            "({d1}, {d2}): the free segment is on the wrong leg (normal {n:?})"
+        );
+        let z_end = 10.0 + (c / 2.0).min(0.0);
+        let shared_ends_there = raw.edges.iter().any(|e| {
+            e.kind == MitreKind::Sharp
+                && [e.start, e.end]
+                    .iter()
+                    .any(|v| raw.vertices[v.0].point.distance(Point3::new(c, c, z_end)) < 1e-6)
+        });
+        assert!(
+            shared_ends_there,
+            "({d1}, {d2}): the shared mitre ends at z = {z_end}"
+        );
+
+        let arr = build_arrangement(&mut k, None, &raw, &ArrangementOptions::default()).unwrap();
+        let mut w = arr.verify_winding_consistency().unwrap();
+        w.sort_unstable();
+        assert_eq!(w, vec![(0, 0), (0, 1)], "({d1}, {d2})");
+        let lbl = label_arrangement(&k, &arr, Some(&raw), &spec).unwrap();
+        assert_eq!(lbl.material_components.len(), 1, "({d1}, {d2})");
+        assert_eq!(lbl.cavity_components.len(), 0, "({d1}, {d2})");
+        assert_eq!(lbl.boundary_shells.len(), 1, "({d1}, {d2})");
+    }
+
+    // Symmetric: both sides split, and the far leg differs between them (leg b reaches
+    // further at c = 1, leg a at c = -1), so the walls' end rulings, (-1, -1, 10) to
+    // (1, 1, 10) and (-1, -1, 9.5) to (1, 1, 10.5), cross at (0, 0, 10). Both are split
+    // there, and each side has its own triangular step (one step over all four corners would
+    // be a bow tie).
+    let spec = OffsetSpec::Thicken { d1: -1.0, d2: 1.0 };
+    let raw = build_raw_offset_surface(&k, &mut sheet, &spec, &MitreOptions::default()).unwrap();
+    let report = raw.verify_closed(&k).unwrap();
+    assert!(report.is_closed(), "(-1, 1): {:?}", report.defects);
+    assert_eq!(
+        raw.sheets.len(),
+        12,
+        "(-1, 1): 4 offset sheets, 6 walls, 2 corner steps"
+    );
+    assert_eq!(
+        raw.edges
+            .iter()
+            .filter(|e| e.kind == MitreKind::CornerStep)
+            .count(),
+        2,
+        "(-1, 1): a free segment on each side"
+    );
+    let crossing = Point3::new(0.0, 0.0, 10.0);
+    let mut loops = step_loops(&raw);
+    assert_eq!(loops.len(), 2, "(-1, 1): a step on each side");
+    loops.sort_by(|p, q| p[0].x.min(p[1].x).total_cmp(&q[0].x.min(q[1].x)));
+    for (pts, c) in loops.iter().zip([-1.0, 1.0]) {
+        let tri = [
+            crossing,
+            Point3::new(c, c, 10.0),
+            Point3::new(c, c, 10.0 + c / 2.0),
+        ];
+        assert!(same_points(pts, &tri), "(-1, 1): side {c} step {pts:?}");
+    }
+    // Each wall's end ruling at the corner is split at the crossing: four ruling pieces meet
+    // there, and the two steps.
+    let at_crossing = raw
+        .edges
+        .iter()
+        .filter(|e| {
+            [e.start, e.end]
+                .iter()
+                .any(|v| raw.vertices[v.0].point.distance(crossing) < 1e-9)
+        })
+        .count();
+    assert_eq!(
+        at_crossing, 4,
+        "(-1, 1): the rulings' pieces at the crossing"
+    );
+    let arr = build_arrangement(&mut k, None, &raw, &ArrangementOptions::default()).unwrap();
+    let lbl = label_arrangement(&k, &arr, Some(&raw), &spec).unwrap();
+    assert_eq!(lbl.material_components.len(), 1);
+    assert_eq!(lbl.boundary_shells.len(), 1);
+
+    // Square corner: the rails meet the mitre at one point, as before.
+    let mut square = slanted_l_sheet(&mut k, false);
+    for (d1, d2) in [(0.0, 2.0), (-2.0, 0.0), (-1.0, 1.0)] {
+        let raw = build_raw_offset_surface(
+            &k,
+            &mut square,
+            &OffsetSpec::Thicken { d1, d2 },
+            &MitreOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            raw.verify_closed(&k).unwrap().is_closed(),
+            "square ({d1}, {d2})"
+        );
+        assert_eq!(raw.sheets.len(), 10, "square ({d1}, {d2}): no corner step");
+        assert!(
+            !raw.sheets
+                .iter()
+                .any(|s| matches!(s.role, SheetRole::CornerStep { .. })),
+            "square ({d1}, {d2})"
+        );
+    }
+
+    // Both tops slanting alike (z = 10 + (x + y) / 2): the rails cross the mitre at one point,
+    // (c, c, 10 + c / 2), which is the corner's vertex; the input vertex's projection
+    // (c, c, 10) is not on either rail.
+    let mut alike = slanted_alike_l_sheet(&mut k);
+    let alike_facing = l_sheet_facing(&k, &alike);
+    for (d1, d2) in [(0.0, 2.0), (-2.0, 0.0)] {
+        let raw = build_raw_offset_surface(
+            &k,
+            &mut alike,
+            &OffsetSpec::Thicken { d1, d2 },
+            &MitreOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("alike ({d1}, {d2}): {e:?}"));
+        let report = raw.verify_closed(&k).unwrap();
+        assert!(
+            report.is_closed(),
+            "alike ({d1}, {d2}): {:?}",
+            report.defects
+        );
+        assert_eq!(raw.sheets.len(), 10, "alike ({d1}, {d2}): no corner step");
+        let c: f64 = alike_facing * (d1 + d2);
+        let at = |p: Point3| raw.vertices.iter().any(|v| v.point.distance(p) < 1e-6);
+        assert!(
+            at(Point3::new(c, c, 10.0 + c / 2.0)),
+            "alike ({d1}, {d2}): no vertex where the rails cross, at x = y = {c}"
+        );
+        assert!(
+            !at(Point3::new(c, c, 10.0)),
+            "alike ({d1}, {d2}): a vertex at the input vertex's projection"
+        );
+    }
+}
+
+/// A slanted lamina corner whose free segment is short against a long mitre
+/// (tangency-labs/solidcraft#32027): the L of [`l_sheet_with_top`] 100 tall, leg b's top
+/// rising as z = 100 + x / 4000, thickened by (0, 2) and (-2, 0). The rails meet the mitre
+/// x = y = c (c = ±2) at z = 100 and z = 100 + c / 4000, 5e-4 apart: far past the 2 tol that
+/// joins them, so the corner splits. The mitre is the line through the 100-long sharp edge,
+/// reaching at least 4 spans each way (at least 800 long) and parametrised on [0, 1], so the
+/// free segment spans at most 6.25e-7 of its parameter: under the 2e-6 the line trim once took
+/// for a collapse, which refused this corner. The corner builds, its free segment 5e-4 long and
+/// its step the triangle (0, 0, 100), (c, c, 100), (c, c, 100 + c / 4000).
+#[test]
+fn s2c_thicken_slanted_corner_keeps_a_short_free_segment_on_a_long_mitre() {
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, EdgeDirection, MitreKind, MitreOptions, OffsetSpec, SheetRole,
+    };
+    use solidcore::surface::surface::SurfaceKind;
+
+    let (height, slope) = (100.0, 2.5e-4);
+    let mut k = Kernel::default();
+    let mut sheet = l_sheet_with_top(&mut k, height, slope);
+    let tol = sheet.tolerance();
+    let facing = l_sheet_facing(&k, &sheet);
+    for (d1, d2) in [(0.0, 2.0), (-2.0, 0.0)] {
+        // The request's side: the corner at x = y = c.
+        let c: f64 = facing * (d1 + d2);
+        let spec = OffsetSpec::Thicken { d1, d2 };
+        let raw = build_raw_offset_surface(&k, &mut sheet, &spec, &MitreOptions::default())
+            .unwrap_or_else(|e| panic!("({d1}, {d2}): {e:?}"));
+        let report = raw.verify_closed(&k).unwrap();
+        assert!(report.is_closed(), "({d1}, {d2}): {:?}", report.defects);
+        assert_eq!(raw.vertex_graph_corners, Vec::new(), "({d1}, {d2})");
+
+        // The free segment: from (c, c, 100) to (c, c, 100 + c / 4000).
+        let free: Vec<_> = raw
+            .edges
+            .iter()
+            .filter(|e| e.kind == MitreKind::CornerStep)
+            .collect();
+        assert_eq!(free.len(), 1, "({d1}, {d2}): one free mitre segment");
+        let ends = [free[0].start, free[0].end].map(|v| raw.vertices[v.0].point);
+        let gap = 2.0 * slope;
+        assert!(gap > 2.0 * tol, "the crossings must not join (tol {tol})");
+        let want = [
+            Point3::new(c, c, height),
+            Point3::new(c, c, height + c * slope),
+        ];
+        assert!(
+            want.iter()
+                .all(|w| ends.iter().any(|e| e.distance(*w) < 1e-6)),
+            "({d1}, {d2}): free segment {ends:?}, want {want:?}"
+        );
+        assert!(
+            (ends[0].distance(ends[1]) - gap).abs() < 1e-7,
+            "({d1}, {d2}): free segment {ends:?}"
+        );
+
+        // One corner step, the plane triangle on the input vertex and the free segment.
+        let steps: Vec<_> = raw
+            .sheets
+            .iter()
+            .filter(|s| matches!(s.role, SheetRole::CornerStep { .. }))
+            .collect();
+        assert_eq!(steps.len(), 1, "({d1}, {d2}): one corner step");
+        assert!(
+            matches!(steps[0].surface.kind(), SurfaceKind::Plane(_)),
+            "({d1}, {d2}): {:?}",
+            steps[0].surface.kind()
+        );
+        let tri = [Point3::new(0.0, 0.0, height), want[0], want[1]];
+        let pts: Vec<_> = steps[0].loops[0]
+            .edges
+            .iter()
+            .map(|oe| {
+                let e = &raw.edges[oe.edge.0];
+                let v = match oe.direction {
+                    EdgeDirection::Forward => e.start,
+                    EdgeDirection::Reversed => e.end,
+                };
+                raw.vertices[v.0].point
+            })
+            .collect();
+        assert!(
+            pts.len() == 3
+                && tri
+                    .iter()
+                    .all(|t| pts.iter().any(|p| p.distance(*t) < 1e-6)),
+            "({d1}, {d2}): corner step {pts:?}"
+        );
+    }
+}
+
+/// The L of [`slanted_l_sheet`] with both tops slanting alike: cut above the plane
+/// z = 10 + (x + y) / 2, so leg a's top is z = 10 + y / 2 and leg b's z = 10 + x / 2.
+fn slanted_alike_l_sheet(k: &mut Kernel) -> Brep {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::curve::curve::Curve;
+    use solidcore::math::{Point3, Vec3};
+    use solidcore::primitive::api_curves::create_line_segment;
+    use solidcore::sweep::api_brep::create_linear_sweep;
+
+    let line = |p: Point3, q: Point3| Curve::from(create_line_segment(p, q).unwrap());
+    let a = line(Point3::new(0.0, 50.0, 0.0), Point3::new(0.0, 0.0, 0.0));
+    let b = line(Point3::new(0.0, 0.0, 0.0), Point3::new(80.0, 0.0, 0.0));
+    let sheet = create_linear_sweep(
+        k,
+        &[Some(&a), Some(&b)],
+        Vec3::new(0.0, 0.0, 1.0),
+        60.0,
+        false,
+    )
+    .unwrap();
+
+    // A prism over the profile in y = -10 (its bottom on the plane), swept along the plane's
+    // y slope (0, 1, 1/2) past y = 80.
+    let top = |x: f64| 10.0 + (x - 10.0) / 2.0;
+    let corners = [
+        Point3::new(-10.0, -10.0, top(-10.0)),
+        Point3::new(90.0, -10.0, top(90.0)),
+        Point3::new(90.0, -10.0, 150.0),
+        Point3::new(-10.0, -10.0, 150.0),
+    ];
+    let sides: Vec<Curve> = (0..4)
+        .map(|i| line(corners[i], corners[(i + 1) % 4]))
+        .collect();
+    let refs: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+    let dir = Vec3::new(0.0, 1.0, 0.5);
+    let length = 100.0 * dir.length();
+    let cutter = create_linear_sweep(k, &refs, dir.unitize().unwrap(), length, true).unwrap();
+    let mut l = boolean_difference(k, sheet, cutter).unwrap();
+    l.refresh_cached_topology();
+    l
 }
 
 #[test]
@@ -6021,6 +6970,1040 @@ fn s5_rigs_545_4711_316_cov_shell_again_and_crossing_plate() {
         });
         assert!((got - want).abs() <= 5e-4, "316 r={r}: got {got} vs {want}");
     }
+}
+
+// ---- S5 on a sheet: the joined sheet offset (tangency-labs/solidcraft#32027) ---------------
+
+/// A test tag for provenance: each source face carries its index, which the joined offset
+/// hands on to the faces it makes of it.
+const S6_TAG: u64 = 0x0032_027A;
+
+/// The sheet of `curves` (one chain in a plane) swept `length` along `dir`
+/// (`create_linear_sweep`): each face's normal is its curve's direction crossed with `dir`.
+fn s6_swept(
+    k: &mut Kernel,
+    curves: &[solidcore::curve::curve::Curve],
+    dir: solidcore::math::Vec3,
+    length: f64,
+) -> Brep {
+    use solidcore::sweep::api_brep::create_linear_sweep;
+    let refs: Vec<Option<&solidcore::curve::curve::Curve>> = curves.iter().map(Some).collect();
+    let mut b = create_linear_sweep(k, &refs, dir, length, false).unwrap();
+    b.refresh_cached_topology();
+    b
+}
+
+/// The polyline through `points` in z = 0 swept 40 (or `h`) along +z.
+fn s6_polyline(k: &mut Kernel, points: &[(f64, f64)], h: f64) -> Brep {
+    use solidcore::curve::curve::Curve;
+    use solidcore::math::{Point3, Vec3};
+    use solidcore::primitive::api_curves::create_line_segment;
+    let curves: Vec<Curve> = points
+        .windows(2)
+        .map(|w| {
+            Curve::from(
+                create_line_segment(
+                    Point3::new(w[0].0, w[0].1, 0.0),
+                    Point3::new(w[1].0, w[1].1, 0.0),
+                )
+                .unwrap(),
+            )
+        })
+        .collect();
+    s6_swept(k, &curves, Vec3::new(0.0, 0.0, 1.0), h)
+}
+
+/// The matrix's L: leg a (50 long, at `theta` degrees) into the corner, leg b (80) along x,
+/// 40 high; the normals point away from the wedge, so a positive distance separates.
+fn s6_l(k: &mut Kernel, theta: f64) -> Brep {
+    let t = theta.to_radians();
+    s6_polyline(
+        k,
+        &[
+            (50.0 * det::cos(t), 50.0 * det::sin(t)),
+            (0.0, 0.0),
+            (80.0, 0.0),
+        ],
+        40.0,
+    )
+}
+
+/// A block's faces with every face but those whose middles `keep` takes removed (a sheet of
+/// the rest, facing out as the block's faces do).
+fn s6_block_faces(k: &mut Kernel, size: [f64; 3], keep: impl Fn(&[f64; 3]) -> bool) -> Brep {
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::create_box;
+    use solidcore::topology::brep::p5 as bp5;
+    let mut b = create_box(k, Point3::new(0.0, 0.0, 0.0), size[0], size[1], size[2]).unwrap();
+    b.refresh_cached_topology();
+    let drop: Vec<FaceId> = b
+        .face_list()
+        .iter()
+        .copied()
+        .filter(|&f| !keep(&s6_face_middle(k, &b, f)))
+        .collect();
+    b.set_editing_enabled(true);
+    bp5::remove_faces(k, &mut b, true, &drop).unwrap();
+    b.refresh_cached_topology();
+    b
+}
+
+/// The point at the middle of face `f`'s parameter box.
+fn s6_face_middle(k: &Kernel, b: &Brep, f: FaceId) -> [f64; 3] {
+    let face = b.face(f).unwrap();
+    let p = face
+        .surface
+        .as_ref()
+        .unwrap()
+        .evaluate_point(k, face.uv_domain.mid())
+        .unwrap();
+    [p.x, p.y, p.z]
+}
+
+/// The unit normal of the plane face `f` on the side the face faces (its upward use's).
+fn s6_plane_side(b: &Brep, f: FaceId) -> [f64; 3] {
+    use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore::topology::face::p2 as fp2;
+    let face = b.face(f).unwrap();
+    let SurfaceKind::Plane(plane) = face.surface.as_ref().unwrap().kind() else {
+        panic!("face {f:?} is not a plane");
+    };
+    let n = plane.is_planar().1.unitize().unwrap();
+    let up = fp2::upward_faceuse(b, f).unwrap().unwrap();
+    let s = if b.faceuse(up).unwrap().orientation == OrientType::Same {
+        1.0
+    } else {
+        -1.0
+    };
+    [s * n.x, s * n.y, s * n.z]
+}
+
+/// Tags each face of `b` with its index in `b`'s face list.
+fn s6_tag(b: &mut Brep) {
+    use solidcore::geom::attribute::{Attribute, Behavior};
+    for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
+        b.add_attribute(
+            EntityRef::Face(f),
+            Attribute::long(S6_TAG, i64::try_from(i).unwrap(), Behavior::Copy),
+        )
+        .unwrap();
+    }
+}
+
+/// The source indices face `f` of `b` carries ([`s6_tag`]), each once.
+fn s6_tags(b: &Brep, f: FaceId) -> Vec<i64> {
+    use solidcore::geom::attribute::AttributeValue;
+    b.entity_attributes(EntityRef::Face(f))
+        .into_iter()
+        .filter(|(_, a)| a.attribute_id() == S6_TAG)
+        .filter_map(|(_, a)| match a.value() {
+            AttributeValue::Long(v) => Some(*v),
+            _ => None,
+        })
+        .collect::<std::collections::BTreeSet<i64>>()
+        .into_iter()
+        .collect()
+}
+
+/// The joined sheet offset of `source` by `d` (the source tagged first).
+fn s6_offset(k: &mut Kernel, source: &mut Brep, d: f64) -> solidcore::Result<Brep> {
+    use solidcore::offset::construction::extract::ConstructionOptions;
+    use solidcore::offset::construction::extract_sheet::construct_offset_sheet;
+    s6_tag(source);
+    construct_offset_sheet(k, source, d, &ConstructionOptions::default())
+}
+
+/// The area of `b` (each face once).
+fn s6_area(k: &Kernel, b: &mut Brep) -> f64 {
+    solidcore::mass::integrator::properties::brep_area(k, b, 1e-9).unwrap()
+}
+
+/// What every built row asserts: a valid body of `faces` faces and `edges` edges, a sheet (no
+/// material region) unless `solid`, each face carrying exactly one source's tag with every
+/// source face represented, and each plane face facing as its source does.
+fn s6_check(
+    k: &mut Kernel,
+    source: &Brep,
+    made: &mut Brep,
+    faces: usize,
+    edges: usize,
+    solid: bool,
+    what: &str,
+) {
+    use solidcore::query::api_queries::brep_material_census;
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore::topology::brep::p1 as bp1;
+    assert_eq!(
+        check_brep(k, made, CheckLevel::Level2)
+            .unwrap()
+            .failures()
+            .count(),
+        0,
+        "{what}: valid"
+    );
+    assert_eq!(
+        bp1::faces(made, None).unwrap().len(),
+        faces,
+        "{what}: faces"
+    );
+    assert_eq!(
+        bp1::edges(made, None).unwrap().len(),
+        edges,
+        "{what}: edges"
+    );
+    let census = brep_material_census(made).unwrap();
+    assert_eq!(census.0 > 0, solid, "{what}: material {census:?}");
+    let sources = source.face_list().to_vec();
+    let mut seen = std::collections::BTreeSet::new();
+    for f in made.face_list().to_vec() {
+        let tags = s6_tags(made, f);
+        assert_eq!(tags.len(), 1, "{what}: face {f:?} tags {tags:?}");
+        let src = sources[usize::try_from(tags[0]).unwrap()];
+        seen.insert(src);
+        let is_plane = |b: &Brep, f: FaceId| {
+            matches!(
+                b.face(f).unwrap().surface.as_ref().unwrap().kind(),
+                SurfaceKind::Plane(_)
+            )
+        };
+        if !solid && is_plane(made, f) && is_plane(source, src) {
+            let (n, m) = (s6_plane_side(made, f), s6_plane_side(source, src));
+            let dot = n[0] * m[0] + n[1] * m[1] + n[2] * m[2];
+            assert!(
+                dot > 1.0 - 1e-9,
+                "{what}: face {f:?} faces {n:?}, its source {m:?}"
+            );
+        }
+    }
+    assert_eq!(seen.len(), sources.len(), "{what}: every source has a face");
+}
+
+/// Rows 1 to 3″, 14 and 15: the L at 90°, 45° and 135° offset by ±5 and ±2 joins at its
+/// mitre: each leg grows by d cot(θ/2) where the offsets separate and shrinks by as much where
+/// they cross, so the area is h (a + b + 2 d cot(θ/2)) (5600 / 4800 at 90° by ±5). Two faces,
+/// one sheet, 7 edges. At 90° by +5 the mitre runs at x = y = -5, by -5 at x = y = 5. At 45°
+/// by -20 leg a is 50 - 20 cot 22.5° = 1.7157 long (1337.2583); at 90° by +60 the legs grow by
+/// 60 each (10000).
+#[test]
+fn s6_sheet_l_sheets_extend_or_trim_to_their_mitre() {
+    let cot = |deg: f64| 1.0 / det::tan(deg.to_radians() / 2.0);
+    let mut cases = Vec::new();
+    for theta in [90.0, 45.0, 135.0] {
+        for d in [5.0, -5.0, 2.0, -2.0] {
+            cases.push((theta, d));
+        }
+    }
+    cases.push((45.0, -20.0));
+    cases.push((90.0, 60.0));
+    for (theta, d) in cases {
+        let what = format!("L {theta}° by {d}");
+        let mut k = Kernel::default();
+        let mut l = s6_l(&mut k, theta);
+        let mut made = s6_offset(&mut k, &mut l, d).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        s6_check(&mut k, &l, &mut made, 2, 7, false, &what);
+        let want = 40.0 * (130.0 + 2.0 * d * cot(theta));
+        let got = s6_area(&k, &mut made);
+        assert!((got - want).abs() <= 1e-7 * want, "{what}: {got} vs {want}");
+        if theta == 90.0 && d.abs() == 5.0 {
+            let on_mitre = made.vertex_list().iter().any(|&v| {
+                let p = made.vertex(v).unwrap().point;
+                (p.x + d).abs() < 1e-9 && (p.y + d).abs() < 1e-9
+            });
+            assert!(on_mitre, "{what}: a vertex at x = y = {}", -d);
+        }
+    }
+}
+
+/// Rows 14′, 14″ and 15′: an inward offset that trims a face away is refused naming it past
+/// the vanishing distance: the L at 45° by -21, the L at 90° by -60 (leg a, 50 long). At the
+/// vanishing distance itself (45° by -20.7107, a tan 22.5°) leg a's mitre line collapses in S2,
+/// so the faces are not joined, the collapse named (`SheetNotJoined`): the kernel's caller
+/// moves them apart, saying so. The U channel (walls 40, bottom 6, 20 high) moved into the
+/// channel by 2 keeps its bottom (20 (38 + 2 + 38) = 1560); by 4 the bottom (limit 3) vanishes.
+#[test]
+fn s6_sheet_a_face_trimmed_away_is_refused_naming_it() {
+    let leg_a = |k: &Kernel, b: &Brep| {
+        b.face_list()
+            .iter()
+            .copied()
+            .find(|&f| {
+                let m = s6_face_middle(k, b, f);
+                m[1] > 1.0
+            })
+            .unwrap()
+    };
+    let limit = 50.0 * det::tan(22.5f64.to_radians());
+    let mut k = Kernel::default();
+    let mut l = s6_l(&mut k, 45.0);
+    let e = s6_offset(&mut k, &mut l, -limit).unwrap_err();
+    assert!(
+        matches!(e.offset_failure(), Some(OffsetFailure::SheetNotJoined { defect, .. }) if defect.contains("collapsed")),
+        "L 45° by {}: {e:?}",
+        -limit
+    );
+    for (theta, d) in [(45.0, -21.0), (90.0, -60.0)] {
+        let mut k = Kernel::default();
+        let mut l = s6_l(&mut k, theta);
+        let a = leg_a(&k, &l);
+        let e = s6_offset(&mut k, &mut l, d).unwrap_err();
+        assert!(
+            matches!(
+                e.offset_failure(),
+                Some(OffsetFailure::SheetFaceVanishes { face, distance }) if *face == a && *distance == d
+            ),
+            "L {theta}° by {d}: {e:?}"
+        );
+    }
+
+    let u = [(0.0, 40.0), (0.0, 0.0), (6.0, 0.0), (6.0, 40.0)];
+    let mut k = Kernel::default();
+    let mut channel = s6_polyline(&mut k, &u, 20.0);
+    let mut made = s6_offset(&mut k, &mut channel, -2.0).unwrap();
+    s6_check(&mut k, &channel, &mut made, 3, 10, false, "U by -2");
+    let got = s6_area(&k, &mut made);
+    assert!((got - 1560.0).abs() <= 1e-6, "U by -2: {got}");
+    let mut k = Kernel::default();
+    let mut channel = s6_polyline(&mut k, &u, 20.0);
+    let bottom = channel
+        .face_list()
+        .iter()
+        .copied()
+        .find(|&f| s6_face_middle(&k, &channel, f)[1].abs() < 1e-9)
+        .unwrap();
+    let e = s6_offset(&mut k, &mut channel, -4.0).unwrap_err();
+    assert!(
+        matches!(e.offset_failure(), Some(OffsetFailure::SheetFaceVanishes { face, .. }) if *face == bottom),
+        "U by -4: {e:?}"
+    );
+}
+
+/// Row 14′ a hair past its limit: the L at 45° by -20.7107 (the limit 50 tan 22.5° rounded
+/// out, 2.2e-5 past it) leaves leg a's moved free edges 5.3e-5 long, inside the step wall's
+/// seam test. S2 stops on them as collapsed, as it stops on the mitre line at the limit
+/// itself, so the faces are not joined and the collapse is named (not a closed rail beside an
+/// open one); from 1e-4 past the limit the face is refused by name.
+#[test]
+fn s6_sheet_l_a_hair_past_its_limit_names_the_collapse() {
+    use solidcore::offset::construction::mitres::edges::STEP_WALL_RAIL_COLLAPSED;
+    let mut k = Kernel::default();
+    let mut l = s6_l(&mut k, 45.0);
+    let e = s6_offset(&mut k, &mut l, -20.7107).unwrap_err();
+    assert!(
+        matches!(
+            e.offset_failure(),
+            Some(OffsetFailure::SheetNotJoined { defect, .. }) if *defect == STEP_WALL_RAIL_COLLAPSED
+        ),
+        "{e:?}"
+    );
+    let mut k = Kernel::default();
+    let mut l = s6_l(&mut k, 45.0);
+    let e = s6_offset(&mut k, &mut l, -20.7108).unwrap_err();
+    assert!(
+        matches!(
+            e.offset_failure(),
+            Some(OffsetFailure::SheetFaceVanishes { .. })
+        ),
+        "{e:?}"
+    );
+}
+
+/// Row 14‴: an edge turned over in faces that keep most of themselves. A hip roof, the wedge
+/// 24 × 20 × 40 with its ridge from x 10 to 14 at z 20, its base taken away: the trapezoids
+/// slope 45°, the end triangles 63.43° (rise 20 over 10). Moved in by d, each ridge end runs
+/// along the ridge by d (√5 − √2) / 2 = 0.4112 d, so by -6 the ridge (4 long) has turned over
+/// (by 0.93) while both trapezoids keep most of themselves and no face vanishes: not joined at
+/// the ridge (`SheetNotJoined`, the edge turning over), naming a trapezoid and the ridge.
+#[test]
+fn s6_sheet_an_edge_turned_over_in_faces_that_stay_is_not_joined() {
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::create_wedge;
+    use solidcore::topology::brep::p5 as bp5;
+    let mut k = Kernel::default();
+    let mut roof = create_wedge(
+        &mut k,
+        Point3::new(0.0, 0.0, 0.0),
+        [24.0, 20.0, 40.0],
+        [10.0, 14.0],
+        [20.0, 20.0],
+    )
+    .unwrap();
+    roof.refresh_cached_topology();
+    let base: Vec<FaceId> = roof
+        .face_list()
+        .iter()
+        .copied()
+        .filter(|&f| s6_face_middle(&k, &roof, f)[1].abs() < 1e-9)
+        .collect();
+    assert_eq!(base.len(), 1, "the roof's base");
+    roof.set_editing_enabled(true);
+    bp5::remove_faces(&mut k, &mut roof, true, &base).unwrap();
+    roof.refresh_cached_topology();
+    let trapezoids: Vec<FaceId> = roof
+        .face_list()
+        .iter()
+        .copied()
+        .filter(|&f| (s6_face_middle(&k, &roof, f)[2] - 20.0).abs() > 2.0)
+        .collect();
+    assert_eq!((roof.face_list().len(), trapezoids.len()), (4, 2));
+    let e = s6_offset(&mut k, &mut roof, -6.0).unwrap_err();
+    match e.offset_failure() {
+        Some(OffsetFailure::SheetNotJoined {
+            defect,
+            stage,
+            face: Some(face),
+            edge: Some(edge),
+            ..
+        }) => {
+            assert!(defect.contains("turns over"), "roof by -6: {e:?}");
+            assert!(stage.contains("S2"), "roof by -6: {e:?}");
+            assert!(trapezoids.contains(face), "roof by -6: {e:?}");
+            let on = solidcore::topology::edge::faces(&roof, *edge, None).unwrap();
+            assert!(
+                trapezoids.iter().all(|t| on.contains(t)),
+                "roof by -6, the ridge: {e:?}"
+            );
+        }
+        _ => panic!("roof by -6: {e:?}"),
+    }
+}
+
+/// Rows 4 to 4″: a block's top and one side as a sheet (the top z = 20 for x 0..100 and the
+/// side x = 100 down to z = 0, 60 deep) meet at their mitre x = 105, z = 25 by +5:
+/// (105 + 25) 60 = 7800; by -5 (95 + 15) 60 = 6600. Two faces of the cube 100: 21000 / 19000.
+#[test]
+fn s6_sheet_block_top_and_side_meet_at_their_mitre() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::math::{Point3, Vec3};
+    use solidcore::primitive::api_curves::create_line_segment;
+    for (d, want) in [(5.0, 7800.0), (-5.0, 6600.0)] {
+        let mut k = Kernel::default();
+        let line = |p: Point3, q: Point3| Curve::from(create_line_segment(p, q).unwrap());
+        let curves = [
+            line(Point3::new(0.0, 0.0, 20.0), Point3::new(100.0, 0.0, 20.0)),
+            line(Point3::new(100.0, 0.0, 20.0), Point3::new(100.0, 0.0, 0.0)),
+        ];
+        let mut sheet = s6_swept(&mut k, &curves, Vec3::new(0.0, 1.0, 0.0), 60.0);
+        let mut made = s6_offset(&mut k, &mut sheet, d).unwrap();
+        s6_check(
+            &mut k,
+            &sheet,
+            &mut made,
+            2,
+            7,
+            false,
+            &format!("top and side by {d}"),
+        );
+        let got = s6_area(&k, &mut made);
+        assert!(
+            (got - want).abs() <= 1e-6,
+            "top and side by {d}: {got} vs {want}"
+        );
+    }
+    for (d, want) in [(5.0, 21000.0), (-5.0, 19000.0)] {
+        let mut k = Kernel::default();
+        let mut two = s6_block_faces(&mut k, [100.0; 3], |m| {
+            (m[2] - 100.0).abs() < 1e-9 || (m[0] - 100.0).abs() < 1e-9
+        });
+        let mut made = s6_offset(&mut k, &mut two, d).unwrap();
+        s6_check(
+            &mut k,
+            &two,
+            &mut made,
+            2,
+            7,
+            false,
+            &format!("cube top and side by {d}"),
+        );
+        let got = s6_area(&k, &mut made);
+        assert!(
+            (got - want).abs() <= 1e-6,
+            "cube top and side by {d}: {got} vs {want}"
+        );
+    }
+}
+
+/// Rows 5 to 5‴: all of a block's faces take the same route (the thicken of a closed set has
+/// no walls; its d side is the offset shell, a solid): the cube 100 by +5 is [-5, 105]³
+/// (72600, 1331000), by -5 [5, 95]³ (48600, 729000); the probe block 100 × 60 × 20 by +5
+/// 26200 / 231000, by -5 11800 / 45000. By -10 and -30 a mitre line collapses in S2: not joined.
+#[test]
+fn s6_sheet_a_closed_set_offsets_to_its_offset_solid() {
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::create_box;
+    for (size, d, area, vol) in [
+        ([100.0, 100.0, 100.0], 5.0, 72600.0, 1_331_000.0),
+        ([100.0, 100.0, 100.0], -5.0, 48600.0, 729_000.0),
+        ([100.0, 60.0, 20.0], 5.0, 26200.0, 231_000.0),
+        ([100.0, 60.0, 20.0], -5.0, 11800.0, 45000.0),
+    ] {
+        let what = format!("block {size:?} by {d}");
+        let mut k = Kernel::default();
+        let mut b = create_box(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            size[0],
+            size[1],
+            size[2],
+        )
+        .unwrap();
+        b.refresh_cached_topology();
+        let mut made = s6_offset(&mut k, &mut b, d).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        s6_check(&mut k, &b, &mut made, 6, 12, true, &what);
+        assert!(brep_is_manifold_solid(&made).unwrap(), "{what}");
+        let got = s6_area(&k, &mut made);
+        assert!(
+            (got - area).abs() <= 1e-6 * area,
+            "{what}: area {got} vs {area}"
+        );
+        let got = volume(&k, &mut made).unwrap();
+        assert!(
+            (got - vol).abs() <= 1e-6 * vol,
+            "{what}: volume {got} vs {vol}"
+        );
+    }
+    // By -10 the block's 20 high sides close to nothing, and by -30 every face does: a mitre
+    // line collapses in S2 either way, so the faces are not joined (`SheetNotJoined`, the
+    // collapse named), which the kernel's caller moves apart, saying so. One rule for every
+    // S2 defect: the caller gives 0.65.0's body, kept apart, with a note.
+    for d in [-10.0, -30.0] {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 60.0, 20.0).unwrap();
+        b.refresh_cached_topology();
+        let e = s6_offset(&mut k, &mut b, d).unwrap_err();
+        assert!(
+            matches!(e.offset_failure(), Some(OffsetFailure::SheetNotJoined { defect, .. }) if defect.contains("collapsed")),
+            "block by {d}: {e:?}"
+        );
+    }
+}
+
+/// Rows 6 to 6″ and 19: an open block (no top) offset out by 5 keeps one sheet of 5 faces and
+/// 12 edges (8 mitres, 4 rim): bottom 110 × 70, walls 25 high, 16700; in by 5, 8700; the open
+/// cube 100: 58300 / 42300. Three faces of the cube 10 at a corner: 3 · 12² = 432 / 3 · 8² = 192,
+/// the three mitres meeting at one vertex ((8, 2, 8) by -2 at the corner (10, 0, 10)).
+#[test]
+fn s6_sheet_open_block_and_three_faces_at_a_corner() {
+    for (size, d, want) in [
+        ([100.0, 60.0, 20.0], 5.0, 16700.0),
+        ([100.0, 60.0, 20.0], -5.0, 8700.0),
+        ([100.0, 100.0, 100.0], 5.0, 58300.0),
+        ([100.0, 100.0, 100.0], -5.0, 42300.0),
+    ] {
+        let what = format!("open block {size:?} by {d}");
+        let mut k = Kernel::default();
+        let top = size[2];
+        let mut open = s6_block_faces(&mut k, size, |m| (m[2] - top).abs() > 1e-9);
+        let mut made = s6_offset(&mut k, &mut open, d).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        s6_check(&mut k, &open, &mut made, 5, 12, false, &what);
+        let got = s6_area(&k, &mut made);
+        assert!((got - want).abs() <= 1e-6 * want, "{what}: {got} vs {want}");
+    }
+    for (d, want) in [(2.0, 432.0), (-2.0, 192.0)] {
+        let what = format!("cube corner by {d}");
+        let mut k = Kernel::default();
+        let mut three = s6_block_faces(&mut k, [10.0; 3], |m| {
+            (m[2] - 10.0).abs() < 1e-9 || m[1].abs() < 1e-9 || (m[0] - 10.0).abs() < 1e-9
+        });
+        let mut made = s6_offset(&mut k, &mut three, d).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        s6_check(&mut k, &three, &mut made, 3, 9, false, &what);
+        let got = s6_area(&k, &mut made);
+        assert!((got - want).abs() <= 1e-7 * want, "{what}: {got} vs {want}");
+        if d < 0.0 {
+            let corner = made.vertex_list().iter().any(|&v| {
+                let p = made.vertex(v).unwrap().point;
+                (p.x - 8.0).abs() < 1e-9 && (p.y - 2.0).abs() < 1e-9 && (p.z - 8.0).abs() < 1e-9
+            });
+            assert!(corner, "{what}: the three mitres meet at (8, 2, 8)");
+        }
+    }
+}
+
+/// Row 11: a cylinder r10 h20's side and top cap, its bottom edge free: by +2 the side
+/// (r 12, 22 high) and the cap (r 12) meet on the circle r 12 at z = 22: 672π; by -2 352π.
+#[test]
+fn s6_sheet_cylinder_side_and_cap_meet_on_a_circle() {
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::create_cylinder;
+    use solidcore::topology::brep::p5 as bp5;
+    use std::f64::consts::PI;
+    for (d, want) in [(2.0, 672.0 * PI), (-2.0, 352.0 * PI)] {
+        let what = format!("cylinder side and cap by {d}");
+        let mut k = Kernel::default();
+        let mut c = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 20.0).unwrap();
+        c.refresh_cached_topology();
+        let bottom = offset_fixture::planar_faces_at(&k, &c, 2, 0.0);
+        c.set_editing_enabled(true);
+        bp5::remove_faces(&mut k, &mut c, true, &bottom).unwrap();
+        c.refresh_cached_topology();
+        let mut made = s6_offset(&mut k, &mut c, d).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let edges = c.edge_list().len();
+        s6_check(&mut k, &c, &mut made, 2, edges, false, &what);
+        let got = s6_area(&k, &mut made);
+        assert!((got - want).abs() <= 1e-6 * want, "{what}: {got} vs {want}");
+    }
+}
+
+/// A face moved past its centre of curvature is turned inside out, never built: the cylinder
+/// (r 10) and its cap moved in by 12 refuse naming the side (S1's fold, or the extraction's
+/// check that no kept piece comes from a sheet S1 turned inside out), and the cap's offset is
+/// not built without it. A distance the model cannot tell from zero is refused before S1.
+#[test]
+fn s6_sheet_a_face_moved_past_its_centre_is_refused_naming_it() {
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::create_cylinder;
+    use solidcore::topology::brep::p5 as bp5;
+    let mut k = Kernel::default();
+    let mut c = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 20.0).unwrap();
+    c.refresh_cached_topology();
+    let bottom = offset_fixture::planar_faces_at(&k, &c, 2, 0.0);
+    c.set_editing_enabled(true);
+    bp5::remove_faces(&mut k, &mut c, true, &bottom).unwrap();
+    c.refresh_cached_topology();
+    let top = offset_fixture::planar_faces_at(&k, &c, 2, 20.0);
+    let side = c
+        .face_list()
+        .iter()
+        .copied()
+        .find(|f| !top.contains(f))
+        .unwrap();
+    let e = s6_offset(&mut k, &mut c, -12.0).unwrap_err();
+    assert!(
+        matches!(
+            e.offset_failure(),
+            Some(
+                OffsetFailure::SheetFaceVanishes { face, .. }
+                    | OffsetFailure::Folds { face, .. }
+                    | OffsetFailure::Collapses { face, .. }
+            ) if *face == side
+        ),
+        "{e:?}"
+    );
+    for d in [0.0, f64::NAN, 1e-12] {
+        let e = s6_offset(&mut k, &mut c, d).unwrap_err();
+        assert!(
+            matches!(
+                e.offset_failure(),
+                Some(OffsetFailure::DistanceUnresolved { .. })
+            ),
+            "{d}: {e:?}"
+        );
+    }
+}
+
+/// A closed set with a seam (a cylinder r 10, 20 high, its wall and both caps): the seam has
+/// the wall on both sides and is no free edge, so the set takes the closed route and its
+/// offset is the offset solid, r 12 by 24 (3456π) moved out 2 and r 8 by 16 (1024π) moved in 2.
+#[test]
+fn s6_sheet_a_closed_cylinder_with_its_seam_offsets_to_its_offset_solid() {
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::create_cylinder;
+    use std::f64::consts::PI;
+    for (d, want) in [(2.0, 3456.0 * PI), (-2.0, 1024.0 * PI)] {
+        let mut k = Kernel::default();
+        let mut c = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 20.0).unwrap();
+        c.refresh_cached_topology();
+        let mut made = s6_offset(&mut k, &mut c, d).unwrap_or_else(|e| panic!("by {d}: {e:?}"));
+        assert!(brep_is_manifold_solid(&made).unwrap(), "by {d}: a solid");
+        let got = volume(&k, &mut made).unwrap();
+        assert!((got - want).abs() <= 1e-6 * want, "by {d}: {got} vs {want}");
+    }
+}
+
+/// A closed block beside an open one (the second's top taken away) in one body: one
+/// extraction cannot make the block's offset bound material and the open box's bound none, so
+/// it is refused naming a face of the closed block.
+#[test]
+fn s6_sheet_a_closed_set_beside_an_open_sheet_is_refused_naming_it() {
+    use solidcore::boolean::api_brep::boolean_union;
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::create_box;
+    use solidcore::topology::brep::p5 as bp5;
+    let mut k = Kernel::default();
+    let closed = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+    let open = create_box(&mut k, Point3::new(100.0, 0.0, 0.0), 10.0, 10.0, 20.0).unwrap();
+    let mut b = boolean_union(&mut k, closed, open).unwrap();
+    b.refresh_cached_topology();
+    let top = offset_fixture::planar_faces_at(&k, &b, 2, 20.0);
+    assert_eq!(top.len(), 1, "the open box's top");
+    b.set_editing_enabled(true);
+    bp5::remove_faces(&mut k, &mut b, true, &top).unwrap();
+    b.refresh_cached_topology();
+    let e = s6_offset(&mut k, &mut b, 1.0).unwrap_err();
+    let Some(OffsetFailure::SheetClosedBesideOpen { face }) = e.offset_failure() else {
+        panic!("{e:?}");
+    };
+    assert!(
+        s6_face_middle(&k, &b, *face)[0] < 50.0,
+        "a face of the closed block"
+    );
+}
+
+/// Row 23: a Y of three walls meeting along one edge has no one way its offsets meet there:
+/// refused naming that edge, the edge the three faces share.
+#[test]
+fn s6_sheet_three_faces_on_one_edge_are_refused_naming_it() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::curve::line::Line;
+    use solidcore::math::{Point3, Vec3};
+    let mut k = Kernel::default();
+    let arms: Vec<Curve> = [(10.0, 0.0), (-5.0, 8.0), (-5.0, -8.0)]
+        .iter()
+        .map(|&(x, y)| {
+            Curve::from(
+                Line::create_line_segment(
+                    3,
+                    Point3::new(0.0, 0.0, 0.0),
+                    Point3::new(x, y, 0.0),
+                    None,
+                )
+                .unwrap(),
+            )
+        })
+        .collect();
+    // the sweep keeps each arm's strip apart: stitching (spine edges allowed) joins the three
+    // along the edge at the origin
+    let mut y = s6_swept(&mut k, &arms, Vec3::new(0.0, 0.0, 1.0), 10.0);
+    y.set_editing_enabled(true);
+    solidcore::topology::brep::p4::stitch_faces(&mut k, &mut y, 1e-6, None, true).unwrap();
+    y.refresh_cached_topology();
+    let spine = y
+        .edge_list()
+        .iter()
+        .copied()
+        .find(|&e| solidcore::topology::edge::faces(&y, e, None).unwrap().len() == 3)
+        .expect("the Y's spine");
+    let e = s6_offset(&mut k, &mut y, 1.0).unwrap_err();
+    assert!(
+        matches!(e.offset_failure(), Some(OffsetFailure::SheetNonManifold { edge }) if *edge == spine),
+        "{e:?}"
+    );
+}
+
+/// Row 9: a hole r10 through leg b of the L at 90°. Centred (12, 0, 20) by +5 it stays inside
+/// (5600 - 100π); by -5 the mitre x = 5 cuts it, leaving a notch: 4800 - (100π - cap), cap
+/// = 100 acos(0.7) - 7√51. Centred (40, 0, 20): 5600 - 100π / 4800 - 100π.
+#[test]
+fn s6_sheet_a_hole_beside_the_sharp_edge() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::math::{Point3, Vec3};
+    use solidcore::primitive::api_primitives::create_cylinder_on;
+    use std::f64::consts::PI;
+    let cap = 100.0 * det::acos(0.7) - 7.0 * 51f64.sqrt();
+    let hole = 100.0 * PI;
+    for (x, d, want) in [
+        (12.0, 5.0, 5600.0 - hole),
+        (12.0, -5.0, 4800.0 - (hole - cap)),
+        (40.0, 5.0, 5600.0 - hole),
+        (40.0, -5.0, 4800.0 - hole),
+    ] {
+        let what = format!("hole at x = {x} by {d}");
+        let mut k = Kernel::default();
+        let l = s6_l(&mut k, 90.0);
+        let frame = Axis2Placement::new(
+            Point3::new(x, -50.0, 20.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        );
+        let cutter = create_cylinder_on(&mut k, &frame, 10.0, 100.0).unwrap();
+        let mut holed = boolean_difference(&mut k, l, cutter).unwrap();
+        holed.refresh_cached_topology();
+        let mut made = s6_offset(&mut k, &mut holed, d).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let got = s6_area(&k, &mut made);
+        assert!((got - want).abs() <= 1e-6 * want, "{what}: {got} vs {want}");
+        assert_eq!(
+            solidcore::topology::brep::p1::faces(&made, None)
+                .unwrap()
+                .len(),
+            2,
+            "{what}"
+        );
+    }
+}
+
+/// A sheet of the quadratic Bezier arches `arches` (each (-10, 0), (0, 10), (10, 0) shifted
+/// along x by its value) followed by the line to `(line_to, 0)` where given, extruded 20.
+fn s6_arches(k: &mut Kernel, arches: &[f64], line_to: Option<f64>) -> Brep {
+    use solidcore::curve::curve::Curve;
+    use solidcore::math::{Point3, Vec3};
+    use solidcore::nurbs::b_spline_curve::p1::BSplineCurve;
+    use solidcore::primitive::api_curves::create_line_segment;
+    let mut curves: Vec<Curve> = arches
+        .iter()
+        .map(|&s| {
+            let pw = [
+                CPoint::new(s - 10.0, 0.0, 0.0, 1.0),
+                CPoint::new(s, 10.0, 0.0, 1.0),
+                CPoint::new(s + 10.0, 0.0, 0.0, 1.0),
+            ];
+            Curve::from(
+                BSplineCurve::from_data(3, 2, 5, 2, &pw, &[0., 0., 0., 1., 1., 1.]).unwrap(),
+            )
+        })
+        .collect();
+    if let (Some(to), Some(&last)) = (line_to, arches.last()) {
+        curves.push(Curve::from(
+            create_line_segment(
+                Point3::new(last + 10.0, 0.0, 0.0),
+                Point3::new(to, 0.0, 0.0),
+            )
+            .unwrap(),
+        ));
+    }
+    s6_swept(k, &curves, Vec3::new(0.0, 0.0, 1.0), 20.0)
+}
+
+/// Rows 12 and 13: B-spline faces across a sharp joint, certified. The arch and the line on
+/// (turn 45°): by +2 (the arch's concave side; the joint separates) 20 (L - π + 20 + 4 tan
+/// 22.5°) = 829.4227; by -2 (the joint crosses) 888.9091; by +11 the arch folds (its apex's
+/// radius is 10). Two arches (turn 90°): by +2 872.5712, by -2 966.4677. Each within the
+/// certified bound (boundary length times the face and edge tolerances, far under 1e-3 here).
+#[test]
+fn s6_sheet_bspline_joints_meet_on_their_certified_mitre() {
+    for (arches, line_to, d, want) in [
+        (vec![0.0], Some(30.0), 2.0, 829.4227),
+        (vec![0.0], Some(30.0), -2.0, 888.9091),
+        (vec![0.0, 20.0], None, 2.0, 872.5712),
+        (vec![0.0, 20.0], None, -2.0, 966.4677),
+    ] {
+        let what = format!("arches {arches:?} by {d}");
+        let mut k = Kernel::default();
+        let mut sheet = s6_arches(&mut k, &arches, line_to);
+        let mut made = s6_offset(&mut k, &mut sheet, d).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        s6_check(&mut k, &sheet, &mut made, 2, 7, false, &what);
+        let got = s6_area(&k, &mut made);
+        assert!((got - want).abs() <= 1e-3, "{what}: {got} vs {want}");
+    }
+    let mut k = Kernel::default();
+    let mut sheet = s6_arches(&mut k, &[0.0], Some(30.0));
+    let e = s6_offset(&mut k, &mut sheet, 11.0).unwrap_err();
+    assert!(
+        matches!(
+            e.failure().map(|f| &f.reason),
+            Some(Reason::Offset(OffsetFailure::Folds { largest, .. })) if (*largest - 10.0).abs() <= 1e-2
+        ),
+        "arch by 11: {e:?}"
+    );
+}
+
+/// Row 18's sheet (PR 1a's slanted L): the joined offset by ±2 is 2939 (leg b 2419, leg a 520)
+/// / 2859 (2379 + 480), one sheet whose faces share the mitre where both reach it, the face
+/// reaching further keeping its free segment (8 edges); the S4 thicken between 0 and d is
+/// 5839.3333 / 5759.3333.
+#[test]
+fn s6_sheet_slanted_lamina_corner_keeps_the_free_segment() {
+    use solidcore::offset::construction::extract::{construct_offset_solid, ConstructionOptions};
+    use solidcore::offset::construction::mitres::OffsetSpec;
+    for (d, area, vol) in [(2.0, 2939.0, 17518.0 / 3.0), (-2.0, 2859.0, 17278.0 / 3.0)] {
+        let what = format!("slanted L by {d}");
+        let mut k = Kernel::default();
+        let mut l = slanted_l_sheet(&mut k, true);
+        let mut made = s6_offset(&mut k, &mut l, d).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        s6_check(&mut k, &l, &mut made, 2, 8, false, &what);
+        let got = s6_area(&k, &mut made);
+        assert!((got - area).abs() <= 1e-6 * area, "{what}: {got} vs {area}");
+
+        let mut k = Kernel::default();
+        let mut l = slanted_l_sheet(&mut k, true);
+        let spec = OffsetSpec::Thicken { d1: 0.0, d2: d };
+        let mut solid =
+            construct_offset_solid(&mut k, &mut l, &spec, &ConstructionOptions::default())
+                .unwrap_or_else(|e| panic!("{what} thicken: {e:?}"));
+        let got = volume(&k, &mut solid).unwrap();
+        assert!(
+            (got - vol).abs() <= 1e-6 * vol,
+            "{what} thicken: {got} vs {vol}"
+        );
+    }
+}
+
+/// The joined offset resolves a distance as long as the sheet's tolerance, as the offset
+/// executive does and as ops' remedy (at least the tolerance) says: the L at 90° by its
+/// tolerance and just past it is not refused (it builds, or where the construction cannot
+/// part sheets that close it is not joined, which its caller moves apart); just short of it,
+/// it is refused as unresolved.
+#[test]
+fn s6_sheet_a_distance_as_long_as_the_tolerance_is_resolved() {
+    let unresolved = |r: &solidcore::Result<Brep>| {
+        matches!(
+            r.as_ref().err().and_then(|e| e.offset_failure()),
+            Some(OffsetFailure::DistanceUnresolved { .. })
+        )
+    };
+    let built_or_not_joined = |r: &solidcore::Result<Brep>| match r {
+        Ok(_) => true,
+        Err(e) => matches!(
+            e.offset_failure(),
+            Some(OffsetFailure::SheetNotJoined { .. })
+        ),
+    };
+    let mut k = Kernel::default();
+    let tol = s6_l(&mut k, 90.0).tolerance();
+    assert!(tol > 0.0);
+    let past = f64::from_bits(tol.to_bits() + 1);
+    let short = f64::from_bits(tol.to_bits() - 1);
+    for d in [tol, -tol, past, -past] {
+        let mut k = Kernel::default();
+        let mut l = s6_l(&mut k, 90.0);
+        let r = s6_offset(&mut k, &mut l, d);
+        assert!(built_or_not_joined(&r), "L by {d:e}: {r:?}");
+    }
+    for d in [short, -short, 0.0] {
+        let mut k = Kernel::default();
+        let mut l = s6_l(&mut k, 90.0);
+        let r = s6_offset(&mut k, &mut l, d);
+        assert!(unresolved(&r), "L by {d:e}: {r:?}");
+    }
+}
+
+/// A step of the joined construction that fails as the kernel's fault is not joined with that
+/// failure kept as its cause, whose class it takes: the block 100 × 60 × 20 moved in by 10,
+/// where a mitre line collapses in S2 (a defect).
+#[test]
+fn s6_sheet_not_joined_keeps_the_failed_steps_error_as_its_cause() {
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::create_box;
+    let mut k = Kernel::default();
+    let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 60.0, 20.0).unwrap();
+    b.refresh_cached_topology();
+    let e = s6_offset(&mut k, &mut b, -10.0).unwrap_err();
+    let Some(OffsetFailure::SheetNotJoined {
+        cause: Some(kind), ..
+    }) = e.offset_failure()
+    else {
+        panic!("block by -10: {e:?}");
+    };
+    let inner = e
+        .cause()
+        .unwrap_or_else(|| panic!("block by -10, a cause: {e:?}"));
+    assert!(
+        matches!(inner.offset_failure(), Some(OffsetFailure::Defect { .. })),
+        "{e:?}"
+    );
+    assert_eq!(*kind, inner.kind(), "{e:?}");
+    assert!(e.is_defect(), "{e:?}");
+}
+
+/// A face whose neighbours' mitres meet past every edge of it is trimmed away whole, though
+/// its loop through its vertices' images, reflected through its middle, encloses its area the
+/// same way round: the cube 10 moved in by 6 (each face's square, 10 wide, comes back 2 wide
+/// and turned half a turn) is refused naming a face, not an edge turned over.
+#[test]
+fn s6_sheet_a_face_whose_loop_is_reflected_through_its_middle_vanishes() {
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::create_box;
+    let mut k = Kernel::default();
+    let mut cube = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+    cube.refresh_cached_topology();
+    let faces = cube.face_list().to_vec();
+    let e = s6_offset(&mut k, &mut cube, -6.0).unwrap_err();
+    assert!(
+        matches!(
+            e.offset_failure(),
+            Some(OffsetFailure::SheetFaceVanishes { face, distance })
+                if faces.contains(face) && *distance == -6.0
+        ),
+        "cube 10 by -6: {e:?}"
+    );
+}
+
+/// The ruled B-spline sheet from the parabola y = 5 - x²/20 (x from -10 to 10) at z = 0 to
+/// the same parabola scaled by 1/2 about the z axis at z = 10, offset by `d0` towards the
+/// parabolas' centres of curvature (certified, keeping its offset definition), as a sheet of
+/// one face, with the face's `d0` (on its surface's normal) and the side it faces (1 along
+/// its surface's normal, else -1). Its apex radius is 10 at z = 0 and 5 at z = 10, and goes on
+/// shrinking past z = 10, where a ruled extension continues the rulings.
+fn s6_tapered_offset_sheet(k: &mut Kernel, d0: f64) -> (Brep, f64, f64) {
+    use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
+    use solidcore::nurbs::knots::Side;
+    use solidcore::offset::offset_executive::p1::certified_offset_surface;
+    use solidcore::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
+    use solidcore::topology::face;
+    let pw: Vec<Vec<CPoint>> = [(-10.0, 0.0), (0.0, 10.0), (10.0, 0.0)]
+        .iter()
+        .map(|&(x, y)| {
+            vec![
+                CPoint::new(x, y, 0.0, 1.0),
+                CPoint::new(x / 2.0, y / 2.0, 10.0, 1.0),
+            ]
+        })
+        .collect();
+    let uk = [0., 0., 0., 1., 1., 1.];
+    let base = Surface::from(
+        BSplineSurface::from_data(2, 1, 2, 1, uk.len() - 1, 3, &pw, &uk, &[0., 0., 1., 1.])
+            .unwrap(),
+    );
+    let dom = base.natural_uv_domain_with_nurb(k).unwrap();
+    let n = base
+        .evaluate_normal(k, dom.evaluate(0.5, 0.5), Side::Right, Side::Right)
+        .unwrap();
+    // the centres of curvature lie on the parabolas' -y side
+    let d0 = if n.y < 0.0 { d0 } else { -d0 };
+    let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();
+    let off = OffsetSurface::new(k, d0, base, true, SS_UNKNOWN).unwrap();
+    let (surface, _) = certified_offset_surface(k, &off, b.tolerance()).unwrap();
+    assert!(surface.offset_definition().is_some());
+    let dom = surface.natural_uv_domain_with_nurb(k).unwrap();
+    {
+        let this_face = |f: FaceId| -> ObjectRef { notify_ref(EntityRef::Face(f)) };
+        let mut state = ArenaNotifyState::new(&b);
+        let mut env = state.env(None);
+        let mut marks = Marks::default();
+        let mut fenv = FaceBuildEnv {
+            env: &mut env,
+            marks: &mut marks,
+            this_face: &this_face,
+        };
+        create_face_from_surface(k, &mut b, Some(surface), &dom, &mut fenv).unwrap();
+    }
+    b.refresh_cached_topology();
+    let f = b.face_list()[0];
+    let fu = face::p2::outer_faceuse(&b, f)
+        .unwrap()
+        .or_else(|| b.face(f).unwrap().faceuse)
+        .unwrap();
+    let facing = if b.faceuse(fu).unwrap().orientation == OrientType::Opposite {
+        -1.0
+    } else {
+        1.0
+    };
+    (b, d0, facing)
+}
+
+/// A thicken's unmoved copy of a face whose extension's offset cannot be certified keeps its
+/// face's own domain, as one whose extension fails does, and the build goes on: the tapered
+/// sheet ([`s6_tapered_offset_sheet`], offset 4 towards its centres, its least radius 5)
+/// thickened by 3.5 back towards the parabolas. The unmoved copy is the sheet at 4, extended
+/// by 3.5 past z = 10, where the apex radius falls below 4, so its extension folds; the moved
+/// one at 0.5 certifies. The fold is kept for the closedness check to name.
+#[test]
+fn s6_sheet_an_unmoved_copy_whose_extension_is_not_certified_keeps_its_face() {
+    use solidcore::offset::construction::mitres::sheets::build_offset_sheets;
+    use solidcore::offset::construction::mitres::{MitreOptions, OffsetSpec, SheetSide};
+    let mut k = Kernel::default();
+    let (mut sheet, d0, facing) = s6_tapered_offset_sheet(&mut k, 4.0);
+    let d = -d0.signum() * facing * 3.5;
+    let plan = build_offset_sheets(
+        &k,
+        &mut sheet,
+        &OffsetSpec::Thicken { d1: 0.0, d2: d },
+        &MitreOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("tapered sheet by {d}: {e:?}"));
+    let face = sheet.face_list()[0];
+    let unmoved = if d > 0.0 {
+        SheetSide::Reversed
+    } else {
+        SheetSide::Forward
+    };
+    let (kind, operation) = plan
+        .unextended
+        .get(&(face, unmoved))
+        .copied()
+        .unwrap_or_else(|| panic!("tapered sheet by {d}: unextended {:?}", plan.unextended));
+    assert_eq!(kind, ErrorKind::OffsetFolds, "{operation}");
+    assert_eq!(plan.sheets.len(), 2);
 }
 
 #[test]
