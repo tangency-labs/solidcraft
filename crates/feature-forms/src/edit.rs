@@ -1,9 +1,22 @@
 //! Transactional topology edits. Invalid, nonmanifold results never replace the source cage.
+use super::hierarchy::{Merge, MergeRefusal};
 use super::{Cage, Result, bad, key};
 use cad_values::Vec3;
 #[cfg(test)]
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// "points 0, 4 and 7", for a message; a long list is cut after eight.
+fn named(points: &[usize]) -> String {
+    let mut names: Vec<_> = points.iter().take(8).map(ToString::to_string).collect();
+    if points.len() > 8 {
+        names.push(format!("{} more", points.len() - 8));
+    }
+    match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("points {} and {last}", rest.join(", ")),
+        _ => format!("point {}", names.concat()),
+    }
+}
 
 impl Cage {
     fn copy_creases(&mut self, source: &Self, duplicates: &BTreeMap<usize, usize>) {
@@ -58,13 +71,22 @@ impl Cage {
         Ok((self, remap))
     }
     pub fn delete_faces(&self, selected: &[usize]) -> Result<Self> {
+        self.delete_faces_with_map(selected).map(|(cage, _)| cage)
+    }
+    /// [`Cage::delete_faces`], with where each kept point went: points used by no face are dropped.
+    pub fn delete_faces_with_map(&self, selected: &[usize]) -> Result<(Self, BTreeMap<usize, usize>)> {
         let selected = self.selected_faces(selected)?;
         let mut out = self.clone();
         out.faces = self.faces.iter().enumerate().filter(|(i, _)| !selected.contains(i)).map(|(_, f)| f.clone()).collect();
-        out.finish_edit()
+        out.finish_edit_with_map()
     }
     /// Extrude a connected or disconnected face region, retaining its internal connectivity.
     pub fn extrude_faces(&self, selected: &[usize], delta: Vec3) -> Result<Self> {
+        self.extrude_faces_with_map(selected, delta).map(|(cage, _)| cage)
+    }
+    /// [`Cage::extrude_faces`], with where each kept point went: points inside the extruded region
+    /// are dropped.
+    pub fn extrude_faces_with_map(&self, selected: &[usize], delta: Vec3) -> Result<(Self, BTreeMap<usize, usize>)> {
         self.validate()?;
         let selected = self.selected_faces(selected)?;
         if !solidcraft_kernel::form_services::form_subdivision::extrusion_delta(delta) {
@@ -92,7 +114,7 @@ impl Cage {
             out.faces.push(vec![a, b, duplicates[&b], duplicates[&a]]);
         }
         out.copy_creases(self, &duplicates);
-        out.finish_edit()
+        out.finish_edit_with_map()
     }
     pub fn extrude_edges(&self, selected: &[[usize; 2]], delta: Vec3) -> Result<Self> {
         let topology = self.topology()?;
@@ -217,7 +239,155 @@ impl Cage {
         out.faces.push(ring);
         out.finish_edit()
     }
+    /// `edges`, and the edges whose two ends are both in `points`: the edges that Delete Points takes out.
+    pub fn with_edges_between(&self, edges: &[[usize; 2]], points: &[usize]) -> Result<Vec<[usize; 2]>> {
+        let points: BTreeSet<_> = points.iter().collect();
+        let picked: BTreeSet<_> = edges.iter().map(|&[a, b]| key(a, b)).collect();
+        let between = self.edges()?.into_iter().filter(|e| e.iter().all(|v| points.contains(v)) && !picked.contains(&key(e[0], e[1])));
+        Ok(edges.iter().copied().chain(between).collect())
+    }
+    /// Delete edges, merging the faces on both sides. A point left with two edges goes, and its two edges
+    /// become one with the larger crease of the two. Each of `points` must be left with no edge or two, and
+    /// goes. Every face this changes must end with four sides; the other points keep their places.
+    pub fn delete_edges(&self, edges: &[[usize; 2]], points: &[usize]) -> Result<Self> {
+        self.delete_edges_with_map(edges, points).map(|(cage, _)| cage)
+    }
+    /// [`Cage::delete_edges`], with where each kept point went: the points it deletes are dropped.
+    pub fn delete_edges_with_map(&self, edges: &[[usize; 2]], points: &[usize]) -> Result<(Self, BTreeMap<usize, usize>)> {
+        if edges.is_empty() && points.is_empty() {
+            return Err(bad("select edges or points to delete"));
+        }
+        let t = self.topology()?;
+        let selected: BTreeSet<_> = points.iter().copied().collect();
+        let deleted: BTreeSet<_> = edges.iter().map(|&[a, b]| key(a, b)).collect();
+        if selected.len() != points.len()
+            || selected.last().is_some_and(|&v| v >= self.points.len())
+            || !deleted.iter().all(|e| t.lookup.contains_key(e))
+        {
+            return Err(bad("select distinct existing cage edges and points"));
+        }
+        let mut kept = BTreeMap::<usize, usize>::new();
+        for v in t.edges.iter().filter(|e| !deleted.contains(&(e.a, e.b))).flat_map(|e| [e.a, e.b]) {
+            *kept.entry(v).or_default() += 1;
+        }
+        self.without_edges(&t, edges, &deleted, &selected, &kept).map_err(|error| {
+            // Points on every corner of a face take all its edges, also those between two neighbouring loops.
+            let enclosed = self.faces.iter().find(|f| {
+                f.iter().all(|v| selected.contains(v))
+                    && f.iter().any(|v| kept.contains_key(v))
+                    && f.iter().zip(f.iter().cycle().skip(1)).all(|(&a, &b)| deleted.contains(&key(a, b)))
+            });
+            enclosed.map_or(error, |f| {
+                super::SubdivisionError(format!(
+                    "{} are the corners of one face, so all its edges would go while others at these points stay; pick those other edges too, or one loop at a time",
+                    named(f)
+                ))
+            })
+        })
+    }
+    /// The checks and the result of `delete_edges`, with the edges each point keeps counted in `kept`.
+    fn without_edges(
+        &self,
+        t: &super::Topology,
+        edges: &[[usize; 2]],
+        deleted: &BTreeSet<(usize, usize)>,
+        selected: &BTreeSet<usize>,
+        kept: &BTreeMap<usize, usize>,
+    ) -> Result<(Self, BTreeMap<usize, usize>)> {
+        let merge = Merge::across(&self.faces, edges).map_err(|refusal| match refusal {
+            MergeRefusal::NotInterior([a, b]) => super::SubdivisionError(format!(
+                "edge {a}-{b} is on the Form's open boundary and has no second face to merge with; delete its face with Delete Faces"
+            )),
+            _ => bad("select distinct existing cage edges and points"),
+        })?;
+        let owner: BTreeMap<usize, usize> =
+            merge.groups.iter().flat_map(|group| group.iter().map(|&f| (f, group.first().copied().unwrap_or(f)))).collect();
+        if let Some(e) = t
+            .edges
+            .iter()
+            .find(|e| !deleted.contains(&(e.a, e.b)) && matches!(e.faces.as_slice(), [f, g] if owner.get(f).is_some_and(|o| owner.get(g) == Some(o))))
+        {
+            return Err(super::SubdivisionError(format!(
+                "edge {}-{} would be left inside the merged face; delete it as well, or fewer edges",
+                e.a, e.b
+            )));
+        }
+        let mut merged = BTreeMap::new();
+        for group in &merge.groups {
+            let ring = merge.boundary(group, 1..=usize::MAX).map_err(|refusal| match refusal {
+                MergeRefusal::Branching(v) => super::SubdivisionError(format!(
+                    "the faces joined across these edges would meet at point {v} without a shared edge; delete fewer edges"
+                )),
+                MergeRefusal::Hole => bad("the faces joined across these edges would surround another face or an opening; delete fewer edges"),
+                MergeRefusal::Corners => bad("deleting every edge of a closed piece would leave its merged face without a boundary"),
+                _ => bad("invalid merged boundary"),
+            })?;
+            merged.insert(group.first().copied().unwrap_or_default(), ring);
+        }
+        if let Some((v, k)) = selected.iter().find_map(|v| kept.get(v).filter(|&&k| k != 2).map(|k| (v, k))) {
+            return Err(super::SubdivisionError(format!("point {v} would keep {k} of its edges; a point can go only when two or none stay")));
+        }
+        let mut removed = selected.clone();
+        removed.extend(deleted.iter().flat_map(|&(a, b)| [a, b]).filter(|v| kept.get(v) == Some(&2)));
+        // A joined edge takes the larger sharpness of its parts; a part without a crease counts 0.
+        let sharp: BTreeMap<_, _> = self.edge_creases.iter().map(|c| (key(c.edge[0], c.edge[1]), c.sharpness)).collect();
+        let mut creases = BTreeMap::new();
+        // The lowest part of each edge of the result. Its faces on both sides must find the same one:
+        // otherwise two chains of edges would become one, and close a ring or an opening.
+        let mut parts = BTreeMap::new();
+        let mut doubled = None;
+        let mut faces = Vec::with_capacity(self.faces.len());
+        for (fi, f) in self.faces.iter().enumerate() {
+            let polygon = match (owner.get(&fi), merged.get(&fi)) {
+                (Some(_), Some(ring)) => ring,
+                (Some(_), None) => continue,
+                (None, _) => f,
+            };
+            let face: Vec<_> = polygon.iter().copied().filter(|v| !removed.contains(v)).collect();
+            if (owner.contains_key(&fi) || face.len() != polygon.len()) && face.len() != 4 {
+                return Err(super::SubdivisionError(format!(
+                    "this would leave a face with {} sides at {}; every changed face must end with four sides",
+                    face.len(),
+                    named(if face.is_empty() { polygon } else { &face })
+                )));
+            }
+            let first = polygon.iter().position(|v| !removed.contains(v)).ok_or_else(|| bad("empty merged face"))?;
+            let (mut from, mut weight, mut part) = (polygon[first], None::<f64>, None);
+            for step in 1..=polygon.len() {
+                let [a, b] = [first + step - 1, first + step].map(|i| polygon[i % polygon.len()]);
+                if let Some(&s) = sharp.get(&key(a, b)) {
+                    weight = Some(weight.map_or(s, |w| w.max(s)));
+                }
+                let lowest = part.map_or(key(a, b), |p| key(a, b).min(p));
+                part = Some(lowest);
+                if !removed.contains(&b) {
+                    if *parts.entry(key(from, b)).or_insert(lowest) != lowest {
+                        doubled = Some(key(from, b));
+                    }
+                    if let Some(s) = weight.take() {
+                        creases.insert(key(from, b), s);
+                    }
+                    (from, part) = (b, None);
+                }
+            }
+            faces.push(face);
+        }
+        if let Some((a, b)) = doubled {
+            return Err(super::SubdivisionError(format!(
+                "points {a} and {b} would be joined by two separate edges; keep at least one more loop between them"
+            )));
+        }
+        let mut out = self.clone();
+        out.faces = faces;
+        out.edge_creases = creases.into_iter().map(|((a, b), sharpness)| super::EdgeCrease { edge: [a, b], sharpness }).collect();
+        out.finish_edit_with_map()
+    }
     pub fn weld(&self, selected: &[usize]) -> Result<Self> {
+        self.weld_with_map(selected).map(|(cage, _)| cage)
+    }
+    /// [`Cage::weld`], with where each kept point went. The welded points become the lowest of them; the
+    /// others are absent from the map, so a frozen one counts as removed.
+    pub fn weld_with_map(&self, selected: &[usize]) -> Result<(Self, BTreeMap<usize, usize>)> {
         self.validate()?;
         let set: BTreeSet<_> = selected.iter().copied().collect();
         if set.len() < 2 || set.len() != selected.len() {
@@ -257,10 +427,15 @@ impl Cage {
         }
         out.edge_creases = edge_weights.into_iter().map(|((a, b), sharpness)| super::EdgeCrease { edge: [a, b], sharpness }).collect();
         out.vertex_creases = vertex_weights.into_iter().map(|(vertex, sharpness)| super::VertexCrease { vertex, sharpness }).collect();
-        out.finish_edit()
+        out.finish_edit_with_map()
     }
     /// Detach a face region into a separate connected component, keeping its shape.
     pub fn unweld(&self, selected: &[usize]) -> Result<Self> {
+        self.unweld_with_map(selected).map(|(cage, _)| cage)
+    }
+    /// [`Cage::unweld`], with where each kept point went: points inside the detached region are
+    /// dropped.
+    pub fn unweld_with_map(&self, selected: &[usize]) -> Result<(Self, BTreeMap<usize, usize>)> {
         self.validate()?;
         let selected = self.selected_faces(selected)?;
         let mut out = self.clone();
@@ -281,7 +456,7 @@ impl Cage {
             out.faces[fi] = face;
         }
         out.copy_creases(self, &duplicates);
-        out.finish_edit()
+        out.finish_edit_with_map()
     }
     pub fn thicken(&self, distance: f64, sharp: bool) -> Result<Self> {
         self.validate()?;
@@ -1176,6 +1351,62 @@ mod tests {
         assert!(cage.insert_edge_ring([usize::MAX, 0], 0.5).is_err());
     }
     #[test]
+    fn a_mirrored_ring_cuts_its_image_too_wherever_the_mirror_plane_lies() {
+        use super::super::symmetry::Symmetry;
+        let sheet = |points: &[[f64; 2]], faces: &[[usize; 4]]| Cage {
+            points: points.iter().map(|&[x, y]| Vec3::new(x, y, 0.0)).collect(),
+            faces: faces.iter().map(|f| f.to_vec()).collect(),
+            ..Default::default()
+        };
+        // The new points by position, and the seams between them by theirs.
+        let cut = |cage: &Cage, symmetry: &Symmetry, seed, fraction| {
+            let (out, seams) = cage.insert_mirrored_edge_ring(seed, fraction, symmetry).unwrap();
+            symmetry.rederive(&out).unwrap().validate_reflection(&out).unwrap();
+            assert_eq!(&out.points[..cage.points.len()], cage.points.as_slice());
+            let at = |id: usize| [out.points[id].x, out.points[id].y].map(|v| (v * 1e9).round() / 1e9);
+            let mut points: Vec<_> = (cage.points.len()..out.points.len()).map(at).collect();
+            let mut seams: Vec<_> = seams.iter().map(|&[a, b]| if at(a) < at(b) { [at(a), at(b)] } else { [at(b), at(a)] }).collect();
+            points.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            seams.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            (points, seams)
+        };
+        // Two faces that meet on the plane: the ring is in one, its image in the other.
+        let pair = sheet(&[[-4.0, 0.0], [0.0, 0.0], [4.0, 0.0], [-4.0, 2.0], [0.0, 2.0], [4.0, 2.0]], &[[0, 1, 4, 3], [1, 2, 5, 4]]);
+        let symmetry = Symmetry::new(&pair, 0).unwrap();
+        // The two cuts round the sharpness 0.7 x 0.3 of the creased corners differently.
+        for pair in [pair.clone(), pair.with_creases(&[], &[0, 2], 0.7).unwrap()] {
+            let expected = (vec![[-1.2, 0.0], [-1.2, 2.0], [1.2, 0.0], [1.2, 2.0]], vec![[[-1.2, 0.0], [-1.2, 2.0]], [[1.2, 0.0], [1.2, 2.0]]]);
+            assert_eq!(cut(&pair, &symmetry, [1, 2], 0.3), expected);
+            assert_eq!(cut(&pair, &symmetry, [2, 1], 0.3), expected, "the fraction starts at the lower vertex ID in either order");
+        }
+        // One face across the plane: the ring runs against its image, so each crossed edge has two cuts.
+        let across = sheet(&[[-4.0, 0.0], [4.0, 0.0], [4.0, 2.0], [-4.0, 2.0]], &[[0, 1, 2, 3]]);
+        let symmetry = Symmetry::new(&across, 0).unwrap();
+        for fraction in [0.25, 0.75] {
+            let expected = (vec![[-2.0, 0.0], [-2.0, 2.0], [2.0, 0.0], [2.0, 2.0]], vec![[[-2.0, 0.0], [-2.0, 2.0]], [[2.0, 0.0], [2.0, 2.0]]]);
+            assert_eq!(cut(&across, &symmetry, [0, 1], fraction), expected);
+        }
+        let middle = (vec![[0.0, 0.0], [0.0, 2.0]], vec![[[0.0, 0.0], [0.0, 2.0]]]);
+        assert_eq!(cut(&across, &symmetry, [0, 1], 0.5), middle, "the middle lies on the plane");
+        // A ring and its image need the room every cut needs, a millionth of the edge it cuts. At 0.5000002 of these
+        // 8 mm the image would lie 3.2e-6 mm from the ring, 0.8 millionths of the part it cuts: both are refused.
+        assert!(across.insert_mirrored_edge_ring([0, 1], 0.5000002, &symmetry).is_err());
+        let beside = (vec![[-8e-6, 0.0], [-8e-6, 2.0], [8e-6, 0.0], [8e-6, 2.0]], vec![[[-8e-6, 0.0], [-8e-6, 2.0]], [[8e-6, 0.0], [8e-6, 2.0]]]);
+        assert_eq!(cut(&across, &symmetry, [0, 1], 0.500001), beside);
+        // A ring along the plane's normal direction is its own image at every fraction.
+        let along = (vec![[-4.0, 0.5], [4.0, 0.5]], vec![[[-4.0, 0.5], [4.0, 0.5]]]);
+        assert_eq!(cut(&across, &symmetry, [1, 2], 0.25), along);
+        // A plane through two opposite corners: the image crosses the ring and splits its seam.
+        let square = sheet(&[[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]], &[[0, 1, 2, 3]]);
+        let diagonal = cad_geom::symmetry::MirrorPlane::new(Vec3::new(1.0, -1.0, 0.0).normalized().unwrap(), 0.0).unwrap();
+        let symmetry = Symmetry::of(diagonal, vec![0, 3, 2, 1]);
+        let expected = (
+            vec![[0.0, 1.0], [1.0, 0.0], [1.0, 1.0], [1.0, 4.0], [4.0, 1.0]],
+            vec![[[0.0, 1.0], [1.0, 1.0]], [[1.0, 0.0], [1.0, 1.0]], [[1.0, 1.0], [1.0, 4.0]], [[1.0, 1.0], [4.0, 1.0]]],
+        );
+        assert_eq!(cut(&square, &symmetry, [0, 1], 0.25), expected);
+    }
+    #[test]
     fn quad_fill_modes_and_erasing_an_extrusion_preserve_unrelated_openings() {
         use super::super::topology_tools::FillMode;
         let cylinder =
@@ -1276,5 +1507,282 @@ mod tests {
         assert_eq!(extruded.faces.len(), 2);
         assert_eq!(c.faces.len(), 6);
         assert!(c.extrude_faces(&[999], Vec3::Z).is_err());
+    }
+
+    /// The edges of `cage` whose two ends both pass `on`.
+    fn edges_where(cage: &Cage, on: impl Fn(Vec3) -> bool) -> Vec<[usize; 2]> {
+        cage.edges().unwrap().into_iter().filter(|e| e.iter().all(|&v| on(cage.points[v]))).collect()
+    }
+    /// Faces as point positions, each turned to start at its smallest point, then sorted.
+    fn face_cycles(cage: &Cage) -> Vec<Vec<[u64; 3]>> {
+        let mut cycles: Vec<Vec<[u64; 3]>> = cage
+            .faces
+            .iter()
+            .map(|f| {
+                let mut cycle: Vec<_> = f.iter().map(|&v| [cage.points[v].x, cage.points[v].y, cage.points[v].z].map(f64::to_bits)).collect();
+                let first = (0..cycle.len()).min_by_key(|&i| cycle[i]).unwrap();
+                cycle.rotate_left(first);
+                cycle
+            })
+            .collect();
+        cycles.sort();
+        cycles
+    }
+    fn sorted_creases(cage: &Cage) -> Vec<((usize, usize), u64)> {
+        let mut creases: Vec<_> = cage.edge_creases.iter().map(|c| (key(c.edge[0], c.edge[1]), c.sharpness.to_bits())).collect();
+        creases.sort();
+        creases
+    }
+    fn refusal(result: Result<Cage>) -> String {
+        result.unwrap_err().0
+    }
+    /// What Delete Points says when `points` hold every corner of a face and other edges at them stay.
+    fn enclosed(cage: &Cage, points: &[usize]) -> String {
+        let face = cage.faces.iter().find(|f| f.iter().all(|v| points.contains(v))).unwrap();
+        format!(
+            "points {}, {}, {} and {} are the corners of one face, so all its edges would go while others at these points stay; pick those other edges too, or one loop at a time",
+            face[0], face[1], face[2], face[3]
+        )
+    }
+    /// Delete Points as the command runs it, with `edges` picked as well.
+    fn delete_points(cage: &Cage, edges: &[[usize; 2]], points: &[usize]) -> Result<Cage> {
+        cage.delete_edges(&cage.with_edges_between(edges, points)?, points)
+    }
+
+    #[test]
+    fn deleting_a_box_middle_loop_or_its_points_gives_the_one_segment_box() {
+        let source = Parameters { segments: [2, 1, 1], ..Default::default() }.build().unwrap();
+        assert_eq!((source.points.len(), source.faces.len()), (12, 10));
+        let middle = edges_where(&source, |p| p.x == 0.0);
+        assert_eq!(middle.len(), 4);
+        let result = source.delete_edges(&middle, &[]).unwrap();
+        assert_eq!((result.points.len(), result.faces.len()), (8, 6));
+        assert!(result.faces.iter().all(|f| f.len() == 4));
+        // The other points keep their exact positions and their order.
+        let kept: Vec<_> = source.points.iter().copied().filter(|p| p.x != 0.0).collect();
+        assert_eq!(result.points, kept);
+        let one = Parameters { segments: [1, 1, 1], ..Default::default() }.build().unwrap();
+        assert_eq!(face_cycles(&result), face_cycles(&one), "the same faces, with the same winding");
+        let points: Vec<_> = (0..source.points.len()).filter(|&v| source.points[v].x == 0.0).collect();
+        assert_eq!(source.with_edges_between(&[], &points).unwrap(), middle);
+        assert_eq!(delete_points(&source, &[], &points).unwrap(), result);
+        assert_eq!(delete_points(&source, &middle, &points).unwrap(), result, "each edge goes once");
+        // One end by its four points and the four edges that lead away from them: the box becomes shorter.
+        let end: Vec<_> = (0..source.points.len()).filter(|&v| source.points[v].x == -20.0).collect();
+        let away: Vec<_> = source.edges().unwrap().into_iter().filter(|e| end.contains(&e[0]) != end.contains(&e[1])).collect();
+        assert_eq!((end.len(), away.len()), (4, 4));
+        let shorter = delete_points(&source, &away, &end).unwrap();
+        assert_eq!(shorter.points, source.points.iter().copied().filter(|p| p.x != -20.0).collect::<Vec<_>>());
+        assert_eq!((shorter.faces.len(), shorter.boundary_loops().unwrap().len()), (6, 0));
+        assert_eq!(refusal(delete_points(&source, &[], &end)), enclosed(&source, &end), "the four points alone");
+    }
+
+    #[test]
+    fn deleting_the_loop_insert_edge_ring_added_gives_back_the_cage() {
+        let plain = Parameters { segments: [2, 2, 1], dimensions: [30.0, 20.0, 10.0], ..Default::default() }.build().unwrap();
+        let seed = plain.edges().unwrap()[0];
+        let far = *plain.edges().unwrap().iter().find(|e| !e.iter().any(|v| seed.contains(v))).unwrap();
+        let source = plain.with_creases(&[seed], &[seed[0]], 2.5).unwrap().with_creases(&[far], &[], 1.0).unwrap();
+        for fraction in [0.3, 0.5] {
+            let (inserted, seams) = source.insert_edge_ring(seed, fraction).unwrap();
+            assert!(inserted.points.len() > source.points.len() && inserted.vertex_creases.len() > 1, "{fraction}");
+            let added: Vec<_> = (source.points.len()..inserted.points.len()).collect();
+            for back in [inserted.delete_edges(&seams, &[]).unwrap(), delete_points(&inserted, &[], &added).unwrap()] {
+                assert_eq!(back.points, source.points, "{fraction}");
+                assert_eq!(back.faces.len(), source.faces.len());
+                for (face, original) in back.faces.iter().zip(&source.faces) {
+                    assert!((0..face.len()).any(|turn| face.iter().cycle().skip(turn).take(face.len()).eq(original.iter())), "{face:?} {original:?}");
+                }
+                assert_eq!(sorted_creases(&back), sorted_creases(&source), "{fraction}");
+                assert_eq!(back.vertex_creases, source.vertex_creases, "{fraction}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_open_strip_takes_its_rim_points_with_it() {
+        let strip = Parameters { kind: "face".into(), segments: [2, 1, 1], ..Default::default() }.build().unwrap();
+        assert_eq!((strip.points.len(), strip.faces.len()), (6, 2));
+        let seam = edges_where(&strip, |p| p.x == 0.0);
+        assert_eq!(seam.len(), 1);
+        let result = strip.delete_edges(&seam, &[]).unwrap();
+        assert_eq!((result.points.len(), result.faces.len()), (4, 1));
+        assert_eq!(result.points, strip.points.iter().copied().filter(|p| p.x != 0.0).collect::<Vec<_>>());
+        assert_eq!(result.boundary_loops().unwrap()[0].len(), 4);
+        // Every inner edge of a 2 × 2 plane: the centre point goes with its last edge.
+        let plane = Parameters { kind: "face".into(), segments: [2, 2, 1], ..Default::default() }.build().unwrap();
+        let rim: BTreeSet<_> = plane.boundary_loops().unwrap().concat().into_iter().collect();
+        let centre = (0..plane.points.len()).find(|v| !rim.contains(v)).unwrap();
+        let spokes: Vec<_> = plane.edges().unwrap().into_iter().filter(|e| e.contains(&centre)).collect();
+        let one = Parameters { kind: "face".into(), segments: [1, 1, 1], ..Default::default() }.build().unwrap();
+        let result = plane.delete_edges(&spokes, &[]).unwrap();
+        assert_eq!(face_cycles(&result), face_cycles(&one));
+        // By points: the centre is joined to four others, which is a crossing, not two neighbouring loops.
+        let mut points: Vec<_> = spokes.iter().flatten().copied().collect();
+        points.sort_unstable();
+        points.dedup();
+        assert_eq!(delete_points(&plane, &[], &points).unwrap(), result);
+    }
+
+    #[test]
+    fn a_joined_edge_keeps_the_larger_sharpness_of_its_halves() {
+        let source = Parameters { segments: [2, 1, 1], ..Default::default() }.build().unwrap();
+        let at = |x: f64, y: f64, z: f64| source.points.iter().position(|&p| p == Vec3::new(x, y, z)).unwrap();
+        let (a, m, b) = (at(-20.0, -20.0, 20.0), at(0.0, -20.0, 20.0), at(20.0, -20.0, 20.0));
+        let (c, n, d) = (at(-20.0, 20.0, -20.0), at(0.0, 20.0, -20.0), at(20.0, 20.0, -20.0));
+        let marked = source
+            .with_creases(&[[a, m]], &[a], 1.5)
+            .unwrap()
+            .with_creases(&[[m, b]], &[m], 3.0)
+            .unwrap()
+            .with_creases(&[[n, d]], &[], 2.0)
+            .unwrap()
+            .with_creases(&[[c, n]], &[], 0.0)
+            .unwrap();
+        let result = marked.delete_edges(&edges_where(&source, |p| p.x == 0.0), &[]).unwrap();
+        let id = |v: usize| result.points.iter().position(|&p| p == source.points[v]).unwrap();
+        let mut expected = vec![(key(id(a), id(b)), 3.0_f64.to_bits()), (key(id(c), id(d)), 2.0_f64.to_bits())];
+        expected.sort();
+        assert_eq!(sorted_creases(&result), expected);
+        assert_eq!(result.vertex_creases, vec![super::super::VertexCrease { vertex: id(a), sharpness: 1.5 }], "the removed point's crease goes");
+    }
+
+    #[test]
+    fn delete_edges_refuses_what_would_not_leave_quads() {
+        let plane = Parameters { kind: "face".into(), segments: [3, 3, 1], ..Default::default() }.build().unwrap();
+        let rim: BTreeSet<_> = plane.boundary_loops().unwrap().concat().into_iter().collect();
+        let inner = *plane.edges().unwrap().iter().find(|e| e.iter().all(|v| !rim.contains(v))).unwrap();
+        let outer = *plane.edges().unwrap().iter().find(|e| e.iter().all(|v| rim.contains(v))).unwrap();
+        assert_eq!(refusal(plane.delete_edges(&[], &[])), "select edges or points to delete");
+        // A triangle that the deletion does not touch stays as it is.
+        let mut beside = Parameters { kind: "box".into(), segments: [2, 1, 1], ..Default::default() }.build().unwrap();
+        let middle = edges_where(&beside, |p| p.x == 0.0);
+        let n = beside.points.len();
+        beside.points.extend([Vec3::X * 500.0, Vec3::X * 510.0, Vec3::X * 500.0 + Vec3::Y * 10.0]);
+        beside.faces.push(vec![n, n + 1, n + 2]);
+        let left = beside.delete_edges(&middle, &[]).unwrap();
+        assert_eq!((left.faces.len(), left.faces.iter().filter(|f| f.len() == 3).count()), (7, 1));
+        for (edges, points) in [
+            (vec![[usize::MAX, 0]], vec![]),
+            (vec![[inner[0], inner[0]]], vec![]),
+            (vec![inner, [inner[1], inner[0]]], vec![]),
+            (vec![], vec![plane.points.len()]),
+            (vec![], vec![inner[0], inner[0]]),
+        ] {
+            assert_eq!(refusal(plane.delete_edges(&edges, &points)), "select distinct existing cage edges and points", "{edges:?} {points:?}");
+        }
+        let open = format!(
+            "edge {}-{} is on the Form's open boundary and has no second face to merge with; delete its face with Delete Faces",
+            outer[0], outer[1]
+        );
+        assert_eq!(refusal(plane.delete_edges(&[outer], &[])), open);
+        assert_eq!(refusal(plane.delete_edges(&[outer], &outer)), open);
+        // Between two points with four edges each: both stay, and the two quads become a hexagon.
+        let message = refusal(plane.delete_edges(&[inner], &[]));
+        assert!(message.starts_with("this would leave a face with 6 sides at points "), "{message}");
+        for (edges, points, kept) in [(vec![], vec![inner[0]], 4), (vec![inner], inner.to_vec(), 3)] {
+            let expected = format!("point {} would keep {kept} of its edges; a point can go only when two or none stay", inner[0]);
+            assert_eq!(refusal(plane.delete_edges(&edges, &points)), expected);
+        }
+        // A corner point of a sheet, by hand; a ridge of a box, whose ends are corners with three edges.
+        let quad = Cage { points: vec![Vec3::ZERO, Vec3::X, Vec3::X + Vec3::Y, Vec3::Y], faces: vec![vec![0, 1, 2, 3]], ..Default::default() };
+        assert_eq!(
+            refusal(quad.delete_edges(&[], &[0])),
+            "this would leave a face with 3 sides at points 1, 2 and 3; every changed face must end with four sides"
+        );
+        // Its four points: no other edge stays at them, so the open boundary is the reason. And the corners of
+        // the middle face without its edges, as a mirrored pick can have them: the points are the reason.
+        assert!(refusal(delete_points(&quad, &[], &[0, 1, 2, 3])).starts_with("edge 0-1 is on the Form's open boundary "));
+        let centre: Vec<_> = (0..plane.points.len()).filter(|v| !rim.contains(v)).collect();
+        let expected = format!("point {} would keep 4 of its edges; a point can go only when two or none stay", centre[0]);
+        assert_eq!(refusal(plane.delete_edges(&[], &centre)), expected);
+        let boxed = Parameters::default().build().unwrap();
+        let ridge = edges_where(&boxed, |p| p.y == -20.0 && p.z == 20.0);
+        assert_eq!(ridge.len(), 2);
+        let message = refusal(boxed.delete_edges(&ridge, &[]));
+        assert!(message.starts_with("this would leave a face with 3 sides at points "), "{message}");
+        // Only the middle loop of the box stays: the face on each side of it would have no corner.
+        let only: Vec<_> = boxed.edges().unwrap().into_iter().filter(|e| !e.iter().all(|&v| boxed.points[v].x == 0.0)).collect();
+        let message = refusal(boxed.delete_edges(&only, &[]));
+        assert!(message.starts_with("this would leave a face with 0 sides at points "), "{message}");
+        assert_eq!(named(&(0..10).collect::<Vec<_>>()), "points 0, 1, 2, 3, 4, 5, 6, 7 and 2 more");
+        // The edges between the eight outer faces: they would join into a ring around the middle face.
+        let spokes = plane.edges().unwrap().into_iter().filter(|e| rim.contains(&e[0]) != rim.contains(&e[1])).collect::<Vec<_>>();
+        assert_eq!(spokes.len(), 8);
+        assert_eq!(
+            refusal(plane.delete_edges(&spokes, &[])),
+            "the faces joined across these edges would surround another face or an opening; delete fewer edges"
+        );
+        // Seven faces of a 4 × 4 plane joined in a chain whose ends touch only at one corner.
+        let wide = Parameters { kind: "face".into(), segments: [4, 4, 1], ..Default::default() }.build().unwrap();
+        let mut lines: [Vec<f64>; 2] = [0, 1].map(|axis| wide.points.iter().map(|p| if axis == 0 { p.x } else { p.y }).collect());
+        for line in &mut lines {
+            line.sort_by(f64::total_cmp);
+            line.dedup();
+        }
+        let at = |column: usize, row: usize| wide.points.iter().position(|p| p.x == lines[0][column] && p.y == lines[1][row]).unwrap();
+        // (row, column) faces (1,1) (0,1) (0,2) (0,3) (1,3) (2,3) (2,2), joined across the edges between them.
+        let chain =
+            [[at(1, 1), at(2, 1)], [at(2, 0), at(2, 1)], [at(3, 0), at(3, 1)], [at(3, 1), at(4, 1)], [at(3, 2), at(4, 2)], [at(3, 2), at(3, 3)]];
+        assert_eq!(
+            refusal(wide.delete_edges(&chain, &[])),
+            format!("the faces joined across these edges would meet at point {} without a shared edge; delete fewer edges", at(2, 2))
+        );
+        // Two neighbouring loops by their points, on a box and on a strip: the edges between them would go too.
+        for kind in ["box", "face"] {
+            let two = Parameters { kind: kind.into(), segments: [3, 1, 1], ..Default::default() }.build().unwrap();
+            let mut columns: Vec<f64> = two.points.iter().map(|p| p.x).collect();
+            columns.sort_by(f64::total_cmp);
+            columns.dedup();
+            let both: Vec<_> = (0..two.points.len()).filter(|&v| two.points[v].x == columns[1] || two.points[v].x == columns[2]).collect();
+            assert_eq!(refusal(delete_points(&two, &[], &both)), enclosed(&two, &both), "{kind}");
+        }
+        // Three of the four inner edges of a 2 × 2 plane: the fourth would end inside the merged face.
+        let small = Parameters { kind: "face".into(), segments: [2, 2, 1], ..Default::default() }.build().unwrap();
+        let rim: BTreeSet<_> = small.boundary_loops().unwrap().concat().into_iter().collect();
+        let mut spokes: Vec<_> = small.edges().unwrap().into_iter().filter(|e| !rim.contains(&e[0]) || !rim.contains(&e[1])).collect();
+        let last = spokes.pop().unwrap();
+        assert_eq!(
+            refusal(small.delete_edges(&spokes, &[])),
+            format!("edge {}-{} would be left inside the merged face; delete it as well, or fewer edges", last[0], last[1])
+        );
+        // One edge of a one-segment box: its ends keep two edges each and go, so the faces beside them lose a corner.
+        let cube = Parameters { segments: [1; 3], ..Default::default() }.build().unwrap();
+        let edges = cube.edges().unwrap();
+        let message = refusal(cube.delete_edges(&edges[..1], &[]));
+        assert!(message.starts_with("this would leave a face with 3 sides at points "), "{message}");
+        assert_eq!(refusal(cube.delete_edges(&edges, &[])), "deleting every edge of a closed piece would leave its merged face without a boundary");
+    }
+
+    #[test]
+    fn delete_edges_keeps_rings_and_openings_open() {
+        // A torus of four rings: three rings are still a torus; with two, both spans would use the same points.
+        let torus = Parameters { kind: "torus".into(), segments: [1; 3], ..Default::default() }.build().unwrap();
+        assert_eq!((torus.points.len(), torus.faces.len()), (16, 16));
+        let ring = |x: f64| edges_where(&torus, move |p| p.y.abs() < 1e-9 && p.x * x > 0.0);
+        let one = torus.delete_edges(&ring(1.0), &[]).unwrap();
+        assert_eq!((one.points.len(), one.faces.len()), (12, 12));
+        let message = refusal(torus.delete_edges(&[ring(1.0), ring(-1.0)].concat(), &[]));
+        assert!(
+            message.starts_with("points ") && message.ends_with(" would be joined by two separate edges; keep at least one more loop between them"),
+            "{message}"
+        );
+        // A sheet with the opening 0-1-2-3. Without points 1 and 3 both its sides would be one edge 0-2,
+        // a valid cage in which the opening is gone.
+        let at = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        let sheet = Cage {
+            points: [(-2, 0), (0, 1), (2, 0), (0, -1), (3, 4), (0, 4), (-3, 4), (3, -4), (0, -4), (-3, -4), (6, 0), (-6, 0)]
+                .map(|(x, y)| at(f64::from(x), f64::from(y)))
+                .to_vec(),
+            faces: [[0, 1, 5, 6], [1, 2, 4, 5], [2, 3, 8, 7], [3, 0, 9, 8], [2, 7, 10, 4], [0, 6, 11, 9]].map(|f| f.to_vec()).to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(sheet.boundary_loops().unwrap().len(), 2);
+        let seams = [[1, 5], [3, 8]];
+        assert_eq!(
+            refusal(sheet.delete_edges(&seams, &[])),
+            "points 0 and 2 would be joined by two separate edges; keep at least one more loop between them"
+        );
+        assert_eq!(sheet.delete_edges(&seams[..1], &[]).unwrap().boundary_loops().unwrap().len(), 2);
     }
 }

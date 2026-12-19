@@ -20,7 +20,7 @@
 //! | [`edge_plane_crossings`] | not upstream: where an edge, over its own interval, meets a plane |
 //! | [`edge_crossing_on_face`] | not upstream: where a curve meets an edge, solved on one of the edge's faces |
 //! | [`vertex_on_edge`] | not upstream: whether a vertex lies on an edge within the two's tolerances |
-//! | [`closest_to_members`], [`edge_curve_copy`] | not upstream: `ShapeCurveSolve`/`ShapePointSolve` minimum of a curve or point against faces and edges |
+//! | [`closest_to_members`], [`closest_to_points`], [`edge_curve_copy`] | not upstream: `ShapeCurveSolve`/`ShapePointSolve` minimum of a curve or points against faces and edges |
 //! | [`closest_between_faces`] | not upstream: selected-shape minimum on trimmed faces and their boundaries |
 //! | [`point_distance`], [`vertex_distance`], [`edge_face_gap_samples`], [`edgeuse_face_frame`] | not upstream: certified distances (the last on `SmCrvSrfGapFunction`'s samples) |
 //! | [`FacePointCandidates`] | not upstream: cached kernel face boxes for narrowing point queries |
@@ -1213,6 +1213,58 @@ pub fn closest_to_members(
             0,
         ),
     };
+    first_members_closest(k, &objects, &solutions, member, probe)
+}
+
+/// [`closest_to_members`] of each of `points` and `faces` (not upstream): the faces' shape and the
+/// search objects are made once for all the points, where a call a point makes them again each time.
+/// Each point has its own answer: an error of its solve (no closest point, a point that does not
+/// evaluate) is that point's and leaves the others measured. A stop is never a point's: it ends
+/// the call at the point it comes at, and no later point is solved.
+///
+/// # Errors
+///
+/// Those of the shape and the search objects; [`crate::SolidError::Cancelled`] (or the fuel
+/// running out) when the kernel's token stops a point's solve.
+pub fn closest_to_points(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    id: BrepId,
+    faces: &[FaceId],
+    points: &[Point3],
+) -> Result<Vec<Result<MembersClosest>>> {
+    let face_keys: Vec<FaceKey> = faces.iter().map(|f| (id, *f)).collect();
+    let shape = Shape::new(k, &(id, &*brep), &[], &face_keys, &[], &[])?;
+    let query = qbrep::BrepQuery::of_brep(brep);
+    let identity = query.effective_identity();
+    let objects = qbrep::LiveBrepObjects::new(brep, &identity, None)?;
+    let k = &*k;
+    let mut found = Vec::new();
+    for &point in points {
+        let options = solve_options(k, SolutionRequested::Single);
+        let one = TopologySolver::shape_point_solve(k, &objects, &shape, point, options).and_then(
+            |solutions| first_members_closest(k, &objects, &solutions, 0, Probe::Point(point)),
+        );
+        match one {
+            // (a stop is the caller's, not this point's: the points after it are not solved)
+            Err(e) if e.is_cancelled() => return Err(e),
+            one => found.push(one),
+        }
+    }
+    Ok(found)
+}
+
+/// The closest points of a probe-against-shape solve's first solution: the probe's point (the
+/// probe curve's at the solution's parameter) and the members' point, on the solution's object
+/// at slot `member` (after the probe curve's, whose one parameter comes first; a point probe
+/// has neither).
+fn first_members_closest<O: SolutionObject>(
+    k: &Kernel,
+    objects: &dyn TopologyObjects<O>,
+    solutions: &SolutionArray<O>,
+    member: usize,
+    probe: Probe<'_>,
+) -> Result<MembersClosest> {
     let solution = solutions
         .as_slice()
         .first()
@@ -1231,7 +1283,7 @@ pub fn closest_to_members(
         .flatten()
         .ok_or_else(|| SolidError::query(OP, QueryFailure::Defect { why: "a solution of the probe-against-shape solve names the probe's object (a curve probe's) and then the member's, so the member's slot is filled" }))?;
     let first_parameter = member; // the probe curve's one parameter comes first
-    let on_members = object_point(k, &objects, object, solution, first_parameter)?;
+    let on_members = object_point(k, objects, object, solution, first_parameter)?;
     let evaluated =
         |p: Point3| !p.is_undef() && p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
     if !(evaluated(on_probe) && evaluated(on_members)) {
@@ -1245,6 +1297,155 @@ pub fn closest_to_members(
         on_probe,
         on_members,
     })
+}
+
+/// How finely [`face_point_clear_of_edges`] narrows a stretch between a point too near the
+/// face's edges and one clear of them while it looks for the ways into the face: to this share
+/// of the margin. The way in it reads there is square to the edge however far past the margin
+/// the point lies, so only the answer itself is narrowed further, to a double's precision.
+const CLEAR_POINT_SHARE: f64 = 0.125;
+
+/// A point of face `face` of B-rep `brep` (known as `id`) near `near` that keeps clear of the
+/// face's edges, so a pick there finds the face alone (not upstream): the nearest such point past
+/// a straight or smoothly curved edge or a corner where two edges meet square, a clear point
+/// toward the face's inside past other corners. Clear means at least a margin from every edge of
+/// the face except its seams (which run between two sides of the face itself): `reach`, capped at
+/// half the clearance of the roomiest of the face's interior samples
+/// ([`face::interior_line_samples`], the middle of each interior interval of the face's
+/// constant-V and constant-U lines), so a face narrower than twice `reach` still has room. All on
+/// the exact surface, trims and edges ([`closest_to_members`]), never a tessellation. A sample
+/// whose clearance has no answer is left out.
+///
+/// The face's point nearest `near` when that is clear; else, from it toward the nearest clear
+/// sample, each step dropped back onto the face, the stretch is halved until it is no longer than
+/// [`CLEAR_POINT_SHARE`] of the margin, which gives a clear point `c`. The way from `c`'s nearest
+/// edge point to `c` runs into the face square to that edge; the same search from the face's
+/// point nearest `near` toward twice that way in from it, to a double's precision, gives the
+/// point the margin in from the edge straight across from the pick (a straight or smoothly
+/// curved edge). When that far point is not clear (a corner between edges), the clear point on
+/// the way from it to `c` gives the second edge's way in, and the search runs from the pick
+/// along both ways in, each by twice the margin the pick still lacks from its edge; when that
+/// point is not clear either, the clear point on the way from the pick to `c` is the answer.
+/// `None` when no point of the face is clear of its edges.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a `reach` that is not finite and positive; those of
+/// [`closest_to_members`], the face's topology and its interior samples.
+pub fn face_point_clear_of_edges(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    id: BrepId,
+    face_id: FaceId,
+    near: Point3,
+    reach: f64,
+) -> Result<Option<Point3>> {
+    if !(reach.is_finite() && reach > 0.0) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a clear point's reach is finite and positive",
+        ));
+    }
+    let mut edges = Vec::new();
+    for e in crate::topology::topology_traverser::face_edges(brep, face_id)? {
+        if !crate::topology::vertex::is_seam_edge(brep, e)? && !edges.contains(&e) {
+            edges.push(e);
+        }
+    }
+    let on_face = |k: &mut Kernel, b: &mut Brep, p: Point3| {
+        closest_to_members(k, b, id, &[face_id], &[], Probe::Point(p)).map(|c| c.on_members)
+    };
+    // The distance from `p` to the face's edges and the edge point nearest it.
+    let clearance = |k: &mut Kernel, b: &mut Brep, p: Point3| -> Result<(f64, Point3)> {
+        if edges.is_empty() {
+            return Ok((f64::INFINITY, p));
+        }
+        closest_to_members(k, b, id, &[], &edges, Probe::Point(p))
+            .map(|c| (c.distance, c.on_members))
+    };
+    let start = on_face(k, brep, near)?;
+    let (at_start, _) = clearance(k, brep, start)?;
+    if at_start >= reach {
+        return Ok(Some(start));
+    }
+    let mut samples = Vec::new();
+    let mut room = at_start;
+    // A sample whose clearance has no answer is left out, so one awkward point of the face does
+    // not cost the whole answer; a stop or an unported path still ends the query.
+    for s in face::interior_line_samples(k, brep, face_id, 0.5)? {
+        let c = match clearance(k, brep, s) {
+            Ok((c, _)) => c,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => continue,
+        };
+        room = room.max(c);
+        samples.push((s, c));
+    }
+    if room.is_nan() || room <= 0.0 {
+        return Ok(None);
+    }
+    let margin = reach.min(0.5 * room);
+    if at_start >= margin {
+        return Ok(Some(start));
+    }
+    let Some(sample) = samples
+        .iter()
+        .filter(|(_, c)| *c >= margin)
+        .map(|(s, _)| *s)
+        .min_by(|a, b| a.distance(start).total_cmp(&b.distance(start)))
+    else {
+        return Ok(None);
+    };
+    // The clear point nearest `outside` (not clear) on the way to `inside` (clear), the stretch
+    // halved till it is no longer than `to` (0 for a double's precision). Each halving halves the
+    // stretch on a flat face; on a curved one the drop onto the face may lengthen it again, so the
+    // halvings stop at a double's precision either way.
+    let narrow =
+        |k: &mut Kernel, b: &mut Brep, mut outside: Point3, mut inside: Point3, to: f64| {
+            for _ in 0..f64::MANTISSA_DIGITS {
+                if outside.distance(inside) <= to {
+                    break;
+                }
+                let mid = on_face(k, b, (outside + inside) * 0.5)?;
+                if clearance(k, b, mid)?.0 >= margin {
+                    inside = mid;
+                } else {
+                    outside = mid;
+                }
+            }
+            Ok::<_, SolidError>(inside)
+        };
+    let rough = CLEAR_POINT_SHARE * margin;
+    let clear = narrow(k, brep, start, sample, rough)?;
+    // From `clear`'s nearest edge point to it is the way into the face, square to that edge; a
+    // point twice that far in from `start` is clear past a straight or smoothly curved edge, and
+    // the stretch to it crosses the margin straight across from the pick.
+    let (_, foot) = clearance(k, brep, clear)?;
+    let inward = (clear - foot) * 2.0;
+    let across = on_face(k, brep, start + inward)?;
+    if clearance(k, brep, across)?.0 >= margin {
+        return narrow(k, brep, start, across, 0.0).map(Some);
+    }
+    // A corner: the point straight across lies too near a second edge. The clear point on the
+    // way from it to `clear` gives that edge's way in the same way. Past a square corner the
+    // nearest clear point lies, from `start`, along each way in by the margin `start` still
+    // lacks from that edge (none when it is that far in already); the stretch to twice that
+    // crosses the margin of both edges at once, there.
+    let beside = narrow(k, brep, across, clear, rough)?;
+    let (_, foot_beside) = clearance(k, brep, beside)?;
+    let lacking = |inside: Point3, edge: Point3| {
+        (inside - edge)
+            .length_and_unit()
+            .map(|(_, unit)| unit * (2.0 * (margin - start.distance_along(edge, unit)).max(0.0)))
+    };
+    let (Some(first), Some(second)) = (lacking(clear, foot), lacking(beside, foot_beside)) else {
+        return narrow(k, brep, start, clear, 0.0).map(Some);
+    };
+    let corner = on_face(k, brep, start + first + second)?;
+    if clearance(k, brep, corner)?.0 >= margin {
+        return narrow(k, brep, start, corner, 0.0).map(Some);
+    }
+    narrow(k, brep, start, clear, 0.0).map(Some)
 }
 
 /// The minimum distance between two sets of trimmed faces of one B-rep, including their
@@ -2927,6 +3128,73 @@ mod tests {
                 assert!(near.distance <= 1e-9, "{c:?}: {near:?}");
             }
         }
+    }
+
+    /// A 1 × 2 × 3 block measured from several points at once: off a face, an edge and a vertex,
+    /// and from inside, each in its own place and as the one-point query answers it.
+    #[test]
+    fn closest_to_points_answers_each_point_as_its_own_query() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0)
+                .unwrap();
+        let faces = get_faces(&b).unwrap();
+        let id = BrepId::from_index(0);
+        let cases = [
+            (Point3::new(0.5, 1.0, 7.0), Point3::new(0.5, 1.0, 3.0), 4.0),
+            (Point3::new(4.0, 6.0, 1.5), Point3::new(1.0, 2.0, 1.5), 5.0),
+            (Point3::new(-1.0, -2.0, -2.0), Point3::ZERO, 3.0),
+            (Point3::new(0.9, 1.0, 1.5), Point3::new(1.0, 1.0, 1.5), 0.1),
+        ];
+        let points: Vec<Point3> = cases.iter().map(|c| c.0).collect();
+        let found = closest_to_points(&mut k, &mut b, id, &faces, &points).unwrap();
+        assert_eq!(found.len(), cases.len());
+        for ((point, foot, distance), found) in cases.into_iter().zip(found) {
+            let found = found.unwrap();
+            assert!((found.distance - distance).abs() <= 1e-9, "{found:?}");
+            assert!(found.on_members.distance(foot) <= 1e-9, "{found:?}");
+            let alone =
+                closest_to_members(&mut k, &mut b, id, &faces, &[], Probe::Point(point)).unwrap();
+            assert_eq!(found, alone);
+        }
+    }
+
+    /// A stop that comes while a point is solved ends the call with the stop: it is never one
+    /// point's error beside measured points, at whichever of the call's polls it comes.
+    #[test]
+    fn closest_to_points_stopped_at_a_point_is_the_calls_error() {
+        use crate::kernel::CancelToken;
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0)
+                .unwrap();
+        let faces = get_faces(&b).unwrap();
+        let id = BrepId::from_index(0);
+        let points = [
+            Point3::new(0.5, 1.0, 7.0),
+            Point3::new(4.0, 6.0, 1.5),
+            Point3::new(-1.0, -2.0, -2.0),
+        ];
+        // (a token that only counts: how often the whole call polls)
+        let count = CancelToken::after_polls(u64::MAX);
+        k.set_cancel_token(count.clone());
+        let whole = closest_to_points(&mut k, &mut b, id, &faces, &points).unwrap();
+        assert!(whole.iter().all(Result::is_ok), "{whole:?}");
+        let polls = count.polls().unwrap();
+        assert!(polls >= 3, "{polls}");
+        let mut stopped = 0;
+        for n in 1..=polls {
+            k.set_cancel_token(CancelToken::after_polls(n));
+            match closest_to_points(&mut k, &mut b, id, &faces, &points) {
+                Err(e) => {
+                    assert!(e.is_cancelled(), "poll {n}: {e}");
+                    stopped += 1;
+                }
+                // (a poll that only skips optional work stops nothing: every point is measured)
+                Ok(found) => assert!(found.iter().all(Result::is_ok), "poll {n}: {found:?}"),
+            }
+        }
+        assert!(stopped >= 3, "{stopped} of {polls}");
     }
 
     /// The caller's argument and body, named at their sites with the status upstream returns:
