@@ -692,10 +692,13 @@ const INSIDE_ROUNDS_30027: [f64; 11] = [1e-6, 2e-6, 5e-6, 1e-5, 1.5e-5, 2e-5, 3e
 /// round kept or closed to the sharp corner, which differ by at most (1 - π/4)·d²·54 (1.2e-7 mm³
 /// at d = 1e-4); SMLib's volume at relative accuracy 1e-8 (2e-4 mm³ here) with a bound of 1e-7 of
 /// the volume (2e-3 mm³) takes both. The block's topology and radii are checked separately.
-fn shell_30027<E: std::fmt::Display>(tag: &str, rounded: std::result::Result<Body, E>, open: Vec3, wall: f64, want: f64, failures: &mut Vec<String>) {
+fn shell_30027<E: std::fmt::Display>(tag: &str, rounded: std::result::Result<Body, E>, open: Vec3, wall: f64, want: f64, failures: &mut Vec<String>) -> Option<Body> {
     let body = match rounded {
         Ok(body) => body,
-        Err(e) => return failures.push(format!("{tag}: round failed: {e}")),
+        Err(e) => {
+            failures.push(format!("{tag}: round failed: {e}"));
+            return None;
+        }
     };
     match shell(&body, &[open], wall) {
         Ok(shelled) => {
@@ -709,11 +712,13 @@ fn shell_30027<E: std::fmt::Display>(tag: &str, rounded: std::result::Result<Bod
                     failures.push(format!("{tag}: vol={got:.9} vs want={want:.9}"));
                 } else {
                     println!("{tag}: built {got:.9}");
+                    return Some(shelled);
                 }
             }
         }
         Err(e) => failures.push(format!("{tag}: shell failed: {e}")),
     }
+    None
 }
 
 /// Issue #30027 (its own script): a 60 x 40 x 25 block with one top edge rounded 3 + d, hollowed
@@ -807,6 +812,14 @@ fn cone_cap_30027(s: f64, d: f64) -> f64 {
 /// 1e-4 larger than the wall, so the cavity keeps an inside round of radius 1e-4 on a part tens of
 /// metres across. The crown is a 60000 x 40000 x 25000 block with its uprights rounded 8000 and the
 /// loop around its top 3000.0001, hollowed to walls 3000 with the bottom open.
+///
+/// The kept round shows in the topology (faces, edges, vertices, shells). The cup and the cone cap
+/// have three faces outside (wall, round, end), three inside and the rim: 7 faces, 6 circles and 4
+/// seams (10 edges), a vertex on each circle (6); sharp inside, 6 faces. The crown has 17 faces
+/// outside (top, 4 straight rounds and 4 corner rounds, 4 uprights, 4 sides), 17 inside and the
+/// rim: 35 faces; on each side five loops of 8 edges (the top's, between the straight and corner
+/// rounds, under the rounds, the uprights' 8 vertical edges, the rim's), 80 edges, and three
+/// loops of 8 vertices, 48; sharp inside, 27 faces.
 #[test]
 fn issue_30027_shell_parts_at_scale_1000_with_a_round_a_hair_larger_than_the_wall() {
     let (crown, cup, cone_cap) = (
@@ -821,14 +834,24 @@ fn issue_30027_shell_parts_at_scale_1000_with_a_round_a_hair_larger_than_the_wal
     let mut failures = Vec::new();
     let cylinder_body = cylinder(Vec3::ZERO, Vec3::Z, 20_000.0, 30_000.0).unwrap();
     let rounded = fillet(&cylinder_body, &[Vec3::new(12_000.0, 16_000.0, 0.0)], 3000.0001);
-    shell_30027("cup at scale 1000, d=1e-4", rounded, Vec3::new(0.0, 0.0, 30_000.0), 3000.0, cup, &mut failures);
+    let keeps = |tag: &str, shelled: Option<Body>, want: (usize, usize, usize, usize), failures: &mut Vec<String>| {
+        if let Some(b) = shelled {
+            let got = (b.face_count(), b.edge_count(), b.vertex_count(), b.shell_count());
+            if got != want {
+                failures.push(format!("{tag}: topology {got:?}, want {want:?} with the inside round kept"));
+            }
+        }
+    };
+    let shelled = shell_30027("cup at scale 1000, d=1e-4", rounded, Vec3::new(0.0, 0.0, 30_000.0), 3000.0, cup, &mut failures);
+    keeps("cup at scale 1000", shelled, (7, 10, 6, 1), &mut failures);
     let region = Region2 {
         outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(30_000.0, 0.0), Vec2::new(21_000.0, 40_000.0), Vec2::new(0.0, 40_000.0)]),
         holes: vec![],
     };
     let frustum_body = revolve(&Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap(), &[region], Vec2::ZERO, Vec2::Y, 2.0 * PI).unwrap().pop().unwrap();
     let rounded = fillet(&frustum_body, &[Vec3::new(12_600.0, 16_800.0, 40_000.0)], 2000.0001);
-    shell_30027("cone_cap at scale 1000, d=1e-4", rounded, Vec3::ZERO, 2000.0, cone_cap, &mut failures);
+    let shelled = shell_30027("cone_cap at scale 1000, d=1e-4", rounded, Vec3::ZERO, 2000.0, cone_cap, &mut failures);
+    keeps("cone_cap at scale 1000", shelled, (7, 10, 6, 1), &mut failures);
     let block = box_solid(Vec3::ZERO, Vec3::new(60_000.0, 40_000.0, 25_000.0)).unwrap();
     let uprights = [
         Vec3::new(0.0, 0.0, 12_500.0),
@@ -847,7 +870,8 @@ fn issue_30027_shell_parts_at_scale_1000_with_a_round_a_hair_larger_than_the_wal
         Vec3::new(56_800.0, 38_400.0, 25_000.0),
     ];
     let rounded = fillet(&fillet(&block, &uprights, 8_000.0).unwrap(), &tops, 3000.0001);
-    shell_30027("crown at scale 1000, d=1e-4", rounded, Vec3::new(30_000.0, 20_000.0, 0.0), 3_000.0, crown, &mut failures);
+    let shelled = shell_30027("crown at scale 1000, d=1e-4", rounded, Vec3::new(30_000.0, 20_000.0, 0.0), 3_000.0, crown, &mut failures);
+    keeps("crown at scale 1000", shelled, (35, 80, 48, 1), &mut failures);
     assert!(failures.is_empty(), "#30027 at scale 1000, {} of 3 refused or wrong:\n{}", failures.len(), failures.join("\n"));
 }
 
