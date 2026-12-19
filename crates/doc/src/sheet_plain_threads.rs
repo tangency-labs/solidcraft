@@ -144,7 +144,8 @@ fn single_origins(b: &Body) -> Option<Vec<Option<usize>>> {
 /// planes square to it at two levels, with no material on the axis between them or just past
 /// them.
 fn threaded_holes(b: &Body) -> Vec<ThreadedHole> {
-    let q = Query::new(b.record());
+    let Ok(record) = b.try_record() else { return Vec::new() };
+    let q = Query::new(record);
     let (count, edge_count) = (q.record().faces.len(), q.record().edges.len());
     let kinds: Vec<Option<FaceSurface>> = (0..count).map(|f| face_surface(b, f)).collect();
     if kinds.iter().all(Option::is_some) {

@@ -1,5 +1,6 @@
 use super::*;
 use crate::{BoolOp, boolean, box_solid, measure, sphere, step_export, step_import};
+use cad_geom::det::DetMath;
 
 fn cube(half: f64) -> Body {
     box_solid(Vec3::new(-half, -half, -half), Vec3::new(half, half, half)).unwrap()
@@ -312,7 +313,7 @@ fn points_just_inside_a_cylinder_wall_are_inside_at_any_seam() {
         let points: Vec<Vec3> = (0..720)
             .map(|i| {
                 let a = (f64::from(i) * 0.5).to_radians();
-                Vec3::new(9.97 * a.cos(), 9.97 * a.sin(), 10.0)
+                Vec3::new(9.97 * a.det_cos(), 9.97 * a.det_sin(), 10.0)
             })
             .collect();
         let outside: Vec<f64> =
@@ -402,7 +403,7 @@ fn outline_cuts_answer_through_solidcore() {
     let normal = x.cross(y);
     let mut cuts = cut.outline_cuts(&on_sphere(&cut), &contour, [0.0, TAU], Vec3::ZERO, normal).unwrap();
     cuts.sort_by(f64::total_cmp);
-    let low = 0.6f64.asin();
+    let low = 0.6f64.det_asin();
     assert!(cuts.len() == 2 && (cuts[0] - low).abs() < 1e-9 && (cuts[1] - (PI - low)).abs() < 1e-9, "{cuts:?}");
     let ball = sphere(Vec3::ZERO, 5.0).unwrap();
     assert_eq!(ball.outline_cuts(&on_sphere(&ball), &contour, [0.0, TAU], Vec3::ZERO, normal).unwrap(), Vec::<f64>::new());
@@ -436,4 +437,22 @@ fn ops_refusal_on_exact_body_surfaces_reason_not_mesh_error() {
     assert!(matches!(&err, KernelError::Failed(msg) if msg.contains("surface derive failed") && !msg.contains("needs an exact body")), "{err:?}");
     let ray_err = body.fire_ray(Vec3::new(-5.0, 5.0, 5.0), Vec3::X).unwrap_err();
     assert!(matches!(&ray_err, KernelError::Failed(msg) if msg.contains("surface derive failed")), "{ray_err:?}");
+}
+
+/// A face pick takes the face the point lies on, by exact distance; a body whose record
+/// solidcore-ops refuses is still picked, over its display triangles, as before.
+#[test]
+fn a_face_pick_on_a_refused_record_falls_back_to_the_triangles() {
+    let plate = || box_solid(Vec3::ZERO, Vec3::new(100.0, 100.0, 1.0)).unwrap();
+    // On the top, 1 mm from the front wall, whose triangle's middle is nearer than any of the top's.
+    let at = Vec3::new(50.0, 1.0, 1.0);
+    let measured = plate();
+    let face = crate::surfaces::picked_face(&measured, at).unwrap();
+    assert!(measured.point_lies_on_face(face, at, 1e-9).unwrap().is_some());
+
+    let refused = plate();
+    refused.ops.refuse(OpsRefusal { why: "surface derive failed".into(), internal: false });
+    let face = crate::surfaces::picked_face(&refused, at).unwrap();
+    let wall = measured.face_at(Vec3::new(50.0, 0.0, 0.5), 1e-9).unwrap();
+    assert_eq!(face, wall, "the face the triangles give");
 }

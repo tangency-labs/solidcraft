@@ -1,6 +1,6 @@
 //! Proportional transforms use authored logical adjacency and evaluated world points.
 use super::*;
-use solidcraft_kernel::services::form_transform::MAX_WEIGHT_POINTS;
+use solidcraft_kernel::form_maths::MAX_WEIGHT_POINTS;
 use solidcraft_ui_kit::BackingTooltipExt as _;
 use std::collections::BTreeMap;
 
@@ -66,13 +66,12 @@ pub(super) fn weights(
     radius: f64,
     kind: usize,
 ) -> Result<BTreeMap<usize, f64>, String> {
-    use solidcraft_kernel::services::form_transform::WeightError;
-    solidcraft_kernel::services::form_transform::weights(points, faces, seeds, editable, locked, radius, kind).map_err(|error| {
-        message(match error {
-            WeightError::InvalidRadius => "forms.soft.invalid_radius",
-            WeightError::InvalidSource => "forms.soft.invalid_source",
-            WeightError::Limit => "forms.soft.limit",
-        })
+    use solidcraft_kernel::form_maths::WeightError;
+    solidcraft_kernel::form_maths::weights(points, faces, seeds, editable, locked, radius, kind).map_err(|error| match error {
+        WeightError::InvalidRadius => message("forms.soft.invalid_radius"),
+        WeightError::InvalidSource => message("forms.soft.invalid_source"),
+        WeightError::Limit => message("forms.soft.limit"),
+        WeightError::Refused(refused) => refused.to_string(),
     })
 }
 fn capture(app: &SolveApp) -> Result<Targets, String> {
@@ -81,7 +80,9 @@ fn capture(app: &SolveApp) -> Result<Targets, String> {
         .ok_or_else(|| message("forms.soft.invalid_radius"))?;
     let editable =
         form.logical.faces.iter().flatten().copied().filter(|&id| form.selectable_control(id) && live_cad::handle_available(app, id)).collect();
-    let locked = form.profile.as_ref().map(|p| p.boundary()).unwrap_or_default();
+    // Frozen points hold like the fixed rim of a Form Surface.
+    let mut locked = form.profile.as_ref().map(|p| p.boundary()).unwrap_or_default();
+    locked.extend(form.frozen.iter().copied());
     let mut influence = weights(
         &form.surface.vertices,
         &form.logical.faces,

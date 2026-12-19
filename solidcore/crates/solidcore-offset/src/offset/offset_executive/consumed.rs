@@ -114,46 +114,7 @@ fn hull(k: &Kernel, b: &Brep, f: FaceId, pieces: u32) -> Result<Option<Vec<CPoin
         // A linear functional on a bounded planar region attains its extrema on
         // the boundary. Enclose the actual trimmed curves: a rotated UV rectangle
         // can extend beyond the face and cannot decide this case tightly.
-        let edges = face4::edges(b, f, None, false, None)?;
-        if edges.is_empty() {
-            return Ok(None);
-        }
-        let mut points = Vec::new();
-        for e in edges {
-            let Some(curve) = edge::create_trimmed_nurbs_curve(k, b, e)? else {
-                return Ok(None);
-            };
-            let CurveKind::BSpline(curve) = curve.kind() else {
-                return Ok(None);
-            };
-            let Some(net) = curve.gw_nurb() else {
-                return Ok(None);
-            };
-            if net.cpts().is_empty() {
-                return Ok(None);
-            }
-            if pieces == 1 {
-                points.extend_from_slice(net.cpts());
-                continue;
-            }
-            let (Some(&first), Some(&last)) = (net.knots().first(), net.knots().last()) else {
-                return Ok(None);
-            };
-            if !first.is_finite() || !last.is_finite() || first >= last {
-                return Ok(None);
-            }
-            let mut rest = net.clone();
-            for i in 1..pieces {
-                let at = first + (last - first) * f64::from(i) / f64::from(pieces);
-                let Ok((piece, after)) = crv_split(&rest, at) else {
-                    return Ok(None);
-                };
-                points.extend_from_slice(piece.cpts());
-                rest = after;
-            }
-            points.extend_from_slice(rest.cpts());
-        }
-        return Ok(Some(points));
+        return boundary_hull(k, b, f, pieces);
     }
     let own_net = matches!(surface.kind(), SurfaceKind::BSpline(_)) && !surface.net_is_fitted();
     if !(own_net || surface.is_analytic()?) {
@@ -193,6 +154,123 @@ fn hull(k: &Kernel, b: &Brep, f: FaceId, pieces: u32) -> Result<Option<Vec<CPoin
         }
     }
     Ok(Some(points))
+}
+
+/// The control points whose positive rational hulls enclose the trimmed boundary curves of
+/// face `f`, each curve cut into `pieces` equal parts first. `None` for a face without edges
+/// or a curve without a net.
+fn boundary_hull(k: &Kernel, b: &Brep, f: FaceId, pieces: u32) -> Result<Option<Vec<CPoint>>> {
+    let edges = face4::edges(b, f, None, false, None)?;
+    if edges.is_empty() {
+        return Ok(None);
+    }
+    let mut points = Vec::new();
+    for e in edges {
+        let Some(curve) = edge::create_trimmed_nurbs_curve(k, b, e)? else {
+            return Ok(None);
+        };
+        let CurveKind::BSpline(curve) = curve.kind() else {
+            return Ok(None);
+        };
+        let Some(net) = curve.gw_nurb() else {
+            return Ok(None);
+        };
+        if net.cpts().is_empty() {
+            return Ok(None);
+        }
+        if pieces == 1 {
+            points.extend_from_slice(net.cpts());
+            continue;
+        }
+        let (Some(&first), Some(&last)) = (net.knots().first(), net.knots().last()) else {
+            return Ok(None);
+        };
+        if !first.is_finite() || !last.is_finite() || first >= last {
+            return Ok(None);
+        }
+        let mut rest = net.clone();
+        for i in 1..pieces {
+            let at = first + (last - first) * f64::from(i) / f64::from(pieces);
+            let Ok((piece, after)) = crv_split(&rest, at) else {
+                return Ok(None);
+            };
+            points.extend_from_slice(piece.cpts());
+            rest = after;
+        }
+        points.extend_from_slice(rest.cpts());
+    }
+    Ok(Some(points))
+}
+
+/// Whether the trimmed part of the B-spline face `f` lies on the near side of `p`
+/// ([`in_slab`] with no upper bound), read from its boundary curves. The whole parameter
+/// rectangle may cross `p` where the face does not: a thread's flank runs out along the
+/// plane it stands on, and the rectangle goes on below it. Where the depth along `p`'s
+/// normal is monotone along one parameter direction over the rectangle, the trimmed region
+/// has no interior minimum: from any point of it, that parameter line falls until it leaves
+/// the region, at its boundary. The depth is monotone there when every two neighbours of the
+/// net along that direction step the same way and have one weight, for then the weights
+/// factor out of the derivative in that direction. The edges
+/// are held to the body's tolerance. `false` where that is not shown, and for a net fitted to
+/// a definition, which is not the surface.
+fn boundary_before(k: &Kernel, b: &Brep, f: FaceId, p: Plane) -> Result<bool> {
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(false);
+    };
+    if !matches!(surface.kind(), SurfaceKind::BSpline(_)) || surface.net_is_fitted() {
+        return Ok(false);
+    }
+    let Some(nurb) = with_nurb(k, surface)? else {
+        return Ok(false);
+    };
+    let Some(net) = nurb.gw_nurb() else {
+        return Ok(false);
+    };
+    let rows: Vec<&[CPoint]> = net.rows().collect();
+    let along = rows
+        .iter()
+        .flat_map(|row| row.windows(2))
+        .filter_map(|pair| <[CPoint; 2]>::try_from(pair).ok());
+    let across = rows
+        .windows(2)
+        .filter_map(|pair| <[&[CPoint]; 2]>::try_from(pair).ok())
+        .flat_map(|[row, next]| row.iter().zip(next).map(|(&q, &r)| [q, r]));
+    if !one_way(along, p) && !one_way(across, p) {
+        return Ok(false);
+    }
+    let tolerance = b.tolerance();
+    Ok(boundary_hull(k, b, f, 1)?.is_some_and(|points| {
+        points
+            .iter()
+            .all(|&point| point_in_slab(point, p, f64::INFINITY, tolerance))
+    }))
+}
+
+/// Whether every step of `steps` changes the depth along `p`'s normal in one sense, beyond
+/// its rounding, between two control points of one positive weight. Coincident points do not
+/// change it. `false` for no step.
+fn one_way(steps: impl Iterator<Item = [CPoint; 2]>, p: Plane) -> bool {
+    let (mut rises, mut falls) = (false, false);
+    for [from, to] in steps {
+        if from.w != to.w || !(from.w > 0.0 && from.w.is_finite()) {
+            return false;
+        }
+        let (q, r) = (from.to_euclid(), to.to_euclid());
+        if q == r {
+            continue;
+        }
+        let step = -p.normal.dot(r - q);
+        let magnitude = p.normal.x.abs() * (q.x.abs() + r.x.abs())
+            + p.normal.y.abs() * (q.y.abs() + r.y.abs())
+            + p.normal.z.abs() * (q.z.abs() + r.z.abs());
+        // a step that is not a number shows no sense
+        if step.abs().partial_cmp(&(gamma(32) * magnitude)) != Some(std::cmp::Ordering::Greater) {
+            return false;
+        }
+        rises |= step > 0.0;
+        falls |= step < 0.0;
+    }
+    rises != falls
 }
 
 /// Whether every face of `faces` lies, by its hulls ([`hull`]), between two planes at most
@@ -286,7 +364,7 @@ pub(in crate::offset) fn beyond_shoulder(
     for &f in group {
         // The upper bound is absent: the same control-hull proof bounds only the
         // signed distance towards the shoulder's outward halfspace.
-        if !in_slab(k, b, f, halfspace, f64::INFINITY)? {
+        if !in_slab(k, b, f, halfspace, f64::INFINITY)? && !boundary_before(k, b, f, halfspace)? {
             return Ok(false);
         }
     }
@@ -309,9 +387,16 @@ fn candidates(k: &Kernel, b: &mut Brep, open: &[FaceId], t: f64) -> Result<Vec<C
         }
         let Some(a) = plane(b, seed)? else { continue };
         for &persistent in &faces {
-            if seed == persistent || open.contains(&persistent) {
+            if seed == persistent {
                 continue;
             }
+            // Not upstream (SCX catalogue 17, #34025): an open face can be the opposing wall.
+            // It does not move, so the seed's inset alone meets it: only where that inset
+            // lands on it, the gap the wall's thickness within the tolerance. There the
+            // offset leaves a cavity of no width, and the protrusion is consumed. A gap
+            // short of the wall (the inset passes the open plane) or past it is left to the
+            // ordinary offset, as before.
+            let opening = open.contains(&persistent);
             let Some(p) = plane(b, persistent)? else {
                 continue;
             };
@@ -328,7 +413,12 @@ fn candidates(k: &Kernel, b: &mut Brep, open: &[FaceId], t: f64) -> Result<Vec<C
             // Independently intersected planes can differ by rounding at the
             // collapse event. Resolve their separation at the B-rep's tolerance.
             let rounding = gamma(32) * (magnitude + 2.0 * t);
-            if !(gap > b.tolerance() && gap <= 2.0 * t + b.tolerance() + rounding) {
+            let meets = if opening {
+                (gap - t).abs() <= b.tolerance() + rounding
+            } else {
+                gap > b.tolerance() && gap <= 2.0 * t + b.tolerance() + rounding
+            };
+            if !meets {
                 continue;
             }
             if !in_slab(k, b, seed, p, gap)? {
@@ -541,8 +631,11 @@ pub(super) fn regularize(
         for &f in &consumed {
             for e in face4::edges(&source, f, None, false, None)? {
                 for next in edge::faces(&source, e, None)? {
+                    // an opening that is the opposing wall itself is cut at the shoulder
+                    // with the protrusion and found again by its plane (SCX catalogue 17)
+                    let other_opening = openings.contains(&next) && !persistent.contains(&next);
                     if !consumed.contains(&next)
-                        && (openings.contains(&next) || plane(&source, next)?.is_none())
+                        && (other_opening || plane(&source, next)?.is_none())
                     {
                         planar_boundary = false;
                     }

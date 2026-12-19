@@ -11,7 +11,7 @@ fn decode_map(bytes: &[u8]) -> Result<Vec<f32>, Box<dyn Error>> {
     if bytes.len() != 128 * 128 * 4 {
         return Err("wrong map size".into());
     }
-    Ok(bytes.chunks_exact(4).map(|p| f32::from_le_bytes(p.try_into().unwrap())).collect())
+    Ok(bytes.as_chunks::<4>().0.iter().map(|p| f32::from_le_bytes(*p)).collect())
 }
 fn make_receiver(y: f64) -> Result<ProductScene, Box<dyn Error>> {
     let mut scene = Session::default();
@@ -37,6 +37,7 @@ fn render(h: &ImageHost, ledger: &mut Ledger, key: &str, i: u64, s: ProductScene
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     use solidcraft_geom::MeshGeom;
     use solidcraft_kernel_api::Vec3;
     use solidcraft_render::transmission::Transmission;
@@ -200,10 +201,10 @@ impl<'a> Ledger<'a> {
     }
     fn verify(&mut self, key: &str) -> AnyResult<bool> {
         let m = self.marker(key);
-        if let Ok(meta) = fs::symlink_metadata(&m) {
-            if !meta.is_file() {
-                return Err(format!("invalid commit marker for {key}").into());
-            }
+        if let Ok(meta) = fs::symlink_metadata(&m)
+            && !meta.is_file()
+        {
+            return Err(format!("invalid commit marker for {key}").into());
         }
         let bytes = match fs::read(m) {
             Ok(bytes) => bytes,

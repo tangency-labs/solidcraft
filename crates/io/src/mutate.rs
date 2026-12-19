@@ -246,7 +246,7 @@ fn designs_survive_mutation() {
         corner_normals: Default::default(),
         fan_diagonals: Default::default(),
     };
-    let preview = crate::DesignPreview { meshes: vec![mesh] };
+    let preview = crate::DesignPreview { meshes: vec![mesh], ..Default::default() };
     let container = crate::write_design_container_with_preview(&doc, crate::DesignCompression::Fast, Some(&preview)).unwrap();
     assert!(crate::read_design(&container).is_ok() && crate::read_design_preview(&container).is_some());
     survives("design container", &mutations(&container, false, 0xde5), usize::MAX, |b| {
@@ -326,7 +326,7 @@ fn paper_scenes_survive_mutation_into_svg() {
             pattern: Some(dashes()),
         },
         Item::Fill { region: Region2 { outer: border, holes: vec![] } },
-        Item::Picture(Picture { source: 3, rect: Aabb2 { min: p(150.0, 100.0), max: p(250.0, 150.0) }, opacity: 0.8 }),
+        Item::Picture(Picture { source: 3, rect: Aabb2 { min: p(150.0, 100.0), max: p(250.0, 150.0) }, opacity: 0.8, clip: None }),
     ];
     let scene = Scene::new(p(420.0, 297.0), vec![Group { object: 7, kind: ObjectKind::DrawingBorder, items }]);
     let json = serde_json::to_vec(&scene).unwrap();
@@ -351,7 +351,7 @@ fn paper_scenes_with_clips_survive_mutation() {
     for (seed, clip) in clips {
         let items = vec![
             Item::Stroke { path: vec![Seg2::Line { a: p(150.0, 110.0), b: p(250.0, 110.0) }], closed: false, width_mm: 0.35, pattern: None },
-            Item::Picture(Picture { source: 3, rect: Aabb2 { min: p(150.0, 100.0), max: p(250.0, 150.0) }, opacity: 0.8 }),
+            Item::Picture(Picture { source: 3, rect: Aabb2 { min: p(150.0, 100.0), max: p(250.0, 150.0) }, opacity: 0.8, clip: None }),
         ];
         let scene = Scene { clips: vec![(7, clip)], ..Scene::new(p(420.0, 297.0), vec![Group { object: 7, kind: ObjectKind::View, items }]) };
         let json = serde_json::to_vec(&scene).unwrap();
@@ -388,7 +388,7 @@ fn paper_scenes_survive_mutation_into_png() {
             pattern: Some(dashes()),
         },
         Item::Fill { region: Region2 { outer: border, holes: vec![Loop2::circle(p(100.0, 100.0), 20.0)] } },
-        Item::Picture(Picture { source: 3, rect: Aabb2 { min: p(150.0, 100.0), max: p(250.0, 150.0) }, opacity: 0.8 }),
+        Item::Picture(Picture { source: 3, rect: Aabb2 { min: p(150.0, 100.0), max: p(250.0, 150.0) }, opacity: 0.8, clip: None }),
     ];
     let scene = Scene::new(p(420.0, 297.0), vec![Group { object: 7, kind: ObjectKind::DrawingBorder, items }]);
     let json = serde_json::to_vec(&scene).unwrap();
@@ -423,7 +423,7 @@ fn paper_scenes_survive_mutation_into_pdf() {
             pattern: Some(dashes),
         },
         Item::Fill { region: Region2 { outer: border, holes: vec![Loop2::circle(p(100.0, 100.0), 20.0)] } },
-        Item::Picture(Picture { source: 3, rect: Aabb2 { min: p(150.0, 100.0), max: p(250.0, 150.0) }, opacity: 0.8 }),
+        Item::Picture(Picture { source: 3, rect: Aabb2 { min: p(150.0, 100.0), max: p(250.0, 150.0) }, opacity: 0.8, clip: None }),
     ];
     let scene = Scene::new(p(420.0, 297.0), vec![Group { object: 7, kind: ObjectKind::DrawingBorder, items }]);
     let json = serde_json::to_vec(&scene).unwrap();

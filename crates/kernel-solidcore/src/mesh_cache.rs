@@ -40,6 +40,9 @@ struct Entry {
     tolerance: (u64, u64),
     mesh: Arc<Mesh>,
     bytes: usize,
+    /// Whether the mesh has its display edges flagged ([`Body::flag_mesh_edges`]), as
+    /// [`Body::mesh`] gives it, or only the triangles [`triangles`] reads.
+    flagged: bool,
 }
 
 impl Entry {
@@ -72,7 +75,7 @@ impl Key<'_> {
 }
 
 /// The heap a mesh holds, near enough to bound the cache.
-fn bytes(m: &Mesh) -> usize {
+pub(crate) fn bytes(m: &Mesh) -> usize {
     let v = std::mem::size_of::<Vec3>();
     (m.positions.len() + m.normals.len()) * v
         // a triangle's three indices and its face, one face per triangle
@@ -88,8 +91,24 @@ fn bytes(m: &Mesh) -> usize {
 /// else `make`'s, kept. The lock is not held while `make` meshes, so bodies mesh in parallel; two
 /// asks of one mesh at once may both make it (the same mesh), and one is kept.
 pub(crate) fn mesh(body: &Body, t: &MeshTolerance, make: impl FnOnce() -> Result<Mesh>) -> Result<Mesh> {
+    kept_or_made(body, t, true, make)
+}
+
+/// `body`'s triangles at `t`, for a caller that reads only the triangles and the face of each
+/// (areas, centroids): a mesh kept for the body at `t`, flagged or not, else `make`'s (the plan
+/// evaluated without [`Body::flag_mesh_edges`]), kept as unflagged. Flagging sets only the
+/// display edges' flags, so the triangles are those of [`mesh`] to the bit; a later [`mesh`]
+/// of the body makes the flagged mesh and keeps it in this one's place.
+pub(crate) fn triangles(body: &Body, t: &MeshTolerance, make: impl FnOnce() -> Result<Mesh>) -> Result<Mesh> {
+    kept_or_made(body, t, false, make)
+}
+
+/// [`mesh`] (`flagged`) or [`triangles`]: an entry found for the key that is flagged when
+/// `flagged` asks for it, else `make`'s, kept with `flagged`.
+fn kept_or_made(body: &Body, t: &MeshTolerance, flagged: bool, make: impl FnOnce() -> Result<Mesh>) -> Result<Mesh> {
     let key = Key { record: body.record.arc(), splits: body.splits.as_ref(), size: body.size().to_bits(), tolerance: t.key() };
-    let found = RECENT.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|e| key.finds(e)).map(|e| e.mesh.clone());
+    let found =
+        RECENT.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|e| key.finds(e) && (e.flagged || !flagged)).map(|e| e.mesh.clone());
     if let Some(m) = found {
         return Ok(Mesh::clone(&m));
     }
@@ -105,8 +124,14 @@ pub(crate) fn mesh(body: &Body, t: &MeshTolerance, make: impl FnOnce() -> Result
         tolerance: key.tolerance,
         mesh: Arc::new(made.clone()),
         bytes: size,
+        flagged,
     };
     let mut recent = RECENT.lock().unwrap_or_else(PoisonError::into_inner);
+    // (a flagged mesh made beside one kept takes its place; an unflagged one never displaces a
+    // flagged one, found first above unless another thread kept it meanwhile)
+    if !flagged && recent.iter().any(|e| key.finds(e) && e.flagged) {
+        return Ok(made);
+    }
     recent.retain(|e| e.alive() && !key.finds(e));
     recent.push_back(entry);
     let mut total: usize = recent.iter().map(|e| e.bytes).sum();

@@ -2,7 +2,7 @@
 
 Penumbra is an opt-in SolidCraft **image renderer** for product visualization and CAD optics. This is a draft engineering checkpoint, not a release or a change to the default renderer. The interactive CAD viewport is separate. Start with the [product roadmap](ROADMAP.md), [implementation and evidence](VALIDATION.md), and [experiment index](../../tools/penumbra/README.md).
 
-For the full development story, see the [milestone history](HISTORY.md) and the [expanded render archive](GALLERY.md): 21 contact sheets from the first software Vulkan experiments through native Radeon Opus tests.
+For the full development story, see the [milestone history](HISTORY.md) and the [expanded render archive](GALLERY.md): 26 contact sheets from the first software Vulkan experiments through native Radeon Opus tests.
 
 ## Current review scope
 
@@ -11,6 +11,13 @@ For the full development story, see the [milestone history](HISTORY.md) and the 
 - Offline and native tests for transparent dielectrics, thin films, controlled dispersion and refractive caustics; draft performance experiments remain opt-in.
 - Native repeatable Opus animation and guarded sequence export. Camera, light and object motions were measured separately. No final 4K video is included.
 - Selective history of alternatives, including rejected proposals. Patches are experiments, **not** an apply-all recipe.
+
+Explore the [editable five-finish material library workflow](MATERIAL_LIBRARY.md) for a single scene and exact CAD-target assignment. Read the [scanned wood preparation](WOOD_MATERIALS.md) and [denoising qualification gate](DENOISE_QUALIFICATION.md) for separate end-grain maps and reversible image-quality checks.
+
+See the [full original Opus IV qualification gates](OPUS_FULL_QUALIFICATION.md) for what still prevents the untouched master from rendering.
+The [tiled final film](TILED_FINAL_FILM.md) is a separate native path for UHD EXR and true supersampling.
+The [ordered aging path](ORDERED_AGING.md) carries the existing seven layer types into Penumbra.
+The [HDRI workflow](HDRI.md) documents native studio lighting, rotation and the source previews.
 
 ### Preview gallery
 

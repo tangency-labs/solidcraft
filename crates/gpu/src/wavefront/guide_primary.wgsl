@@ -13,9 +13,10 @@ fn guide_primary(@builtin(global_invocation_id) id: vec3<u32>) {
     let empty=GuidePixel(vec4(0.0),vec4(0u));
     guide_pixels[i]=empty;
     if camera.sun_rgb.w>0.0 {return;} // unsupported multi-ray depth-of-field guidance
-    let x=f32(i%camera.dims.x)+0.5;
-    let y=f32(i/camera.dims.x)+0.5;
-    let uv=vec2(2.0*x/f32(camera.dims.x)-1.0,1.0-2.0*y/f32(camera.dims.y));
+    let xy=vec2(i%camera.dims.x,i/camera.dims.x)+camera.film_window.zw;
+    let x=f32(xy.x)+0.5;
+    let y=f32(xy.y)+0.5;
+    let uv=vec2(2.0*x/f32(camera.film_window.x)-1.0,1.0-2.0*y/f32(camera.film_window.y));
     let offset=camera.right.xyz*uv.x+camera.up.xyz*uv.y;
     var o=camera.eye.xyz+offset;
     var d=-camera.back.xyz;

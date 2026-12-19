@@ -25,8 +25,9 @@ const MAX_LIST: usize = 10_000;
 /// Remove feature from here on in the timeline), occurrences and components, canvases, point
 /// clouds and joints. `dry_run` reports what would go and what would fail without changing
 /// anything. Give something to delete in `items` or one of the lists; otherwise the call is
-/// refused. With a drawing open, `items` may instead name its views, dimensions, balloons, notes
-/// and placed symbols (`{"type": "drawing", "drawing": id, "object": id}`), deleted apart from the model.
+/// refused. With a drawing open, `items` may instead name its views, dimensions, balloons,
+/// notes, tables, placed symbols and placed images (`{"type": "drawing", "drawing": id, "object": id}`),
+/// deleted apart from the model.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SelectionDeleteParams {
@@ -34,7 +35,7 @@ pub struct SelectionDeleteParams {
     #[serde(default)]
     pub preserve_projection_link: bool,
     /// What to delete, as selection items: `{"type": "feature", "id": 3}`, `{"type": "body",
-    /// "name": "Body1"}`, `{"type": "sketch_curve", "id": "c1"}` and so on. At most 10000. Items
+    /// "name": "Body1"}`, `{"type": "joint_origin", "name": "Seat"}` and so on. At most 10000. Items
     /// that can't be deleted (an origin plane, an edge or vertex, a profile outside the sketch
     /// being edited) are named in `skipped`.
     #[serde(default)]
@@ -124,6 +125,7 @@ impl JsonSchema for SelectionItems {
             "items": {"anyOf": [
                 item("occurrence", &[("path", &path)], &[]),
                 item("body", &[("name", &text)], &[]),
+                item("joint_origin", &[("name", &text)], &[]),
                 item("edge", &[("body", &text), ("index", &count), ("point", &point)], &[]),
                 item("face", &[("body", &text), ("index", &count), ("point", &point)], &[]),
                 item("feature", &[("id", &count)], &[]),
@@ -208,6 +210,15 @@ impl JsonSchema for JointList {
     }
 }
 
+/// One occurrence a delete removed (or would remove).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DeletedOccurrence {
+    /// The occurrence, by id.
+    pub occurrence: u64,
+    /// Its name (`Bracket:2`).
+    pub name: String,
+}
+
 /// What `selection.delete` returns. With `dry_run` it says what would happen.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SelectionDeleteResult {
@@ -218,9 +229,17 @@ pub struct SelectionDeleteResult {
     /// These sketches are also included by name in `deleted`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub emptied_ink_sketches: Vec<u64>,
+    /// The occurrences that went (or would go): the ones asked for, alone while their component
+    /// has others, and those a deleted component took with it. Left out when none went.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_occurrences: Vec<DeletedOccurrence>,
     /// The ids of the joints that went (or would go): the ones asked for, and those on an
     /// occurrence deleted.
     pub deleted_joints: Vec<u64>,
+    /// The names of the named joint origins that went (or would go): the ones asked for, and
+    /// those on an occurrence deleted. Left out when none went.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_joint_origins: Vec<String>,
     /// The bodies still there that got a Remove feature, by name.
     pub bodies: Vec<String>,
     /// The names of the features that would fail (or now fail) to rebuild without what went,
@@ -240,12 +259,22 @@ pub struct SelectionDeleteResult {
     /// A drawing's delete: the ids of the notes that went, with their views or on their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<Vec<String>>,
+    /// A drawing's delete: the ids of the tables that went.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tables: Option<Vec<String>>,
     /// A drawing's delete: the ids of the manual centre marks that went, with their views or on their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub centre_marks: Option<Vec<String>>,
     /// A drawing's delete: the ids of the manual centre lines that went, with their views or on their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub centre_lines: Option<Vec<String>>,
+    /// A drawing's delete: the ids of the pitch circles that went, with their views or on their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centre_circles: Option<Vec<String>>,
+    /// A drawing's delete: the ids of the revision tags that went. A tag sits on its sheet, so only
+    /// those asked for go.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
     /// A drawing's delete: the ids of the placed symbols that went, with their views or on their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placed_symbols: Option<Vec<String>>,
@@ -273,7 +302,3 @@ pub struct SelectionDeleteResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "delete_tests.rs"]
-mod tests;

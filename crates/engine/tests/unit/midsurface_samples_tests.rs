@@ -9,8 +9,6 @@ use solidcraft_doc::midsurface::{
     Analysis, Confidence, Options, Reason, analyze, completeness, confident, report, sheets, surface_body, thickness_clusters,
 };
 
-use crate::Session;
-
 fn reasons(a: &Analysis) -> String {
     let (mut planar, mut range, mut none, mut rim, mut unchecked) = (0, 0, 0, 0, 0);
     for l in &a.leftovers {
@@ -40,7 +38,7 @@ fn reasons(a: &Analysis) -> String {
 
 /// One body at one limit: a line for the table, or the panic's message.
 fn survey(body: &solidcraft_kernel::Body, max: f64) -> Result<String, String> {
-    let opts = Options { min_thickness: 0.0, max_thickness: max, min_aspect: 5.0, tolerance: 0.0 };
+    let opts = Options { min_thickness: 0.0, max_thickness: max, min_aspect: 5.0, tolerance: 0.0, mid_tolerance: 0.0 };
     let run = catch_unwind(AssertUnwindSafe(|| -> String {
         let a = match analyze(body, &opts) {
             Ok(a) => a,
@@ -87,12 +85,12 @@ fn survey(body: &solidcraft_kernel::Body, max: f64) -> Result<String, String> {
 /// a rim, the mid-surface's area is the solid's volume over 2.
 #[test]
 fn the_sheet_metal_brackets_midsurface_is_its_volume_over_its_thickness() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let bracket = crate::sample::samples().into_iter().find(|x| x.name == "Sheet Metal Bracket").expect("the bracket sample");
     s.run_script(&(bracket.script)()).expect("the bracket builds");
     let state = s.model.state();
     let body = &state.bodies.first().expect("a body").body;
-    let a = analyze(body, &Options { min_thickness: 0.0, max_thickness: 3.0, min_aspect: 5.0, tolerance: 0.0 }).unwrap();
+    let a = analyze(body, &Options { min_thickness: 0.0, max_thickness: 3.0, min_aspect: 5.0, tolerance: 0.0, mid_tolerance: 0.0 }).unwrap();
     assert!(a.pairs.iter().all(|p| p.confidence == Confidence::High && (p.thickness - 2.0).abs() < 1e-6), "{:?}", a.pairs);
     let c = completeness(&a, &confident(&a));
     assert!(c.reported.is_empty() && c.accounts_for_every_face(), "{c:?}");
@@ -111,7 +109,7 @@ fn every_built_in_sample_survives_the_midsurface_chain() {
     let mut unbuilt = Vec::new();
     let mut table = String::new();
     for sample in crate::sample::samples() {
-        let mut s = Session::default();
+        let mut s = crate::session();
         if let Err(e) = s.run_script(&(sample.script)()) {
             table.push_str(&format!("{}: the sample itself did not build: {e}\n", sample.name));
             unbuilt.push(sample.name.to_string());

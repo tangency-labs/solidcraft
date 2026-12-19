@@ -1341,6 +1341,52 @@ fn window_is_one_and_a_half_cards_wide_with_its_actions_in_both_themes() {
     solidcraft_theme::set_dark(previous);
 }
 
+/// #33158. Design Properties at 125% on the right edge. Its content can measure
+/// half a pixel wider on alternate frames. The title must stay on the same pixel.
+#[test]
+fn a_right_aligned_window_keeps_its_painted_corner_at_fractional_scale() {
+    let scale = 1.25;
+    let half_pixel = 0.5 / scale;
+    for width in [1024.0, 1120.0] {
+        let ctx = crate::test_support::context();
+        ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 720.0));
+        let id = egui::Id::unique("fractional_window");
+        let pivot = egui::Align2::RIGHT_TOP;
+        // The remembered left edge is halfway between pixels. At the wider size
+        // the right edge runs half a pixel past the screen, so egui moves it in.
+        let at = egui::pos2(screen.right(), 40.0);
+        let state = egui::containers::AreaState {
+            pivot,
+            pivot_pos: Some(at + egui::vec2(half_pixel, 0.0)),
+            size: Some(egui::vec2(394.0 + half_pixel, 100.0)),
+            ..Default::default()
+        };
+        ctx.memory_mut(|m| m.areas_mut().set_state(egui::LayerId::new(egui::Order::Middle, id), state));
+        let mut left = Vec::new();
+        for frame in 0..6 {
+            let viewport = egui::ViewportInfo { native_pixels_per_point: Some(scale), ..Default::default() };
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                viewports: std::iter::once((egui::ViewportId::ROOT, viewport)).collect(),
+                ..Default::default()
+            };
+            registry::clear_handles();
+            crate::test_support::raw_frame(&ctx, input, |root| {
+                let outer = if frame % 2 == 0 { 394.0 } else { 394.0 + half_pixel };
+                let margin = Panel::card_frame(root.ctx()).total_margin().sum().x;
+                Window::new(id, "settings", "Design Properties").placed(pivot, at).surface(root.ctx(), false, |ui| {
+                    ui.set_width(outer - margin);
+                    header(ui, "settings", "Design Properties", || {});
+                    (false, Action::None)
+                });
+            });
+            left.push((registry::rect_of("dialog:header").unwrap().left() * scale).round());
+        }
+        assert!(left.windows(2).all(|pair| pair[0] == pair[1]), "title moved on a {width} pt screen: {left:?}");
+    }
+}
+
 #[test]
 fn escape_closes_a_window_unless_it_keeps_the_card_open() {
     for keep in [false, true] {
@@ -1817,6 +1863,58 @@ fn a_wrapping_footer_keeps_the_native_actions_at_wide_and_narrow_widths() {
         }
         assert_eq!(run(key(egui::Key::Enter)), Action::Ok);
         assert_eq!(run(key(egui::Key::Escape)), Action::Cancel);
+    }
+}
+
+/// A tool card whose translated Cancel, Apply and Done are wider than the card asks its host for
+/// the width their one row needs, and at that width none starts outside the card (#29323);
+/// labels that fit leave the card at its design width. The busy spinner keeps its place beside them.
+#[test]
+fn a_tool_card_asks_for_the_width_its_row_of_footer_actions_needs() {
+    for (ok, apply, cancel, wider) in
+        [("Done", "Apply", "Cancel", false), ("Finish this operation", "Apply and keep the tool open", "Cancel without applying", true)]
+    {
+        let ctx = crate::test_support::context();
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let design = Tokens::get().form_card_width;
+        let grow_key = egui::Id::unique("row_of_actions_grow");
+        let asked = || ctx.data(|d| d.get_temp::<f32>(Panel::actions_width_key(grow_key))).unwrap_or(0.0);
+        for _ in 0..3 {
+            registry::clear_handles();
+            let width = design.max(asked());
+            crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |_| {
+                let side = crate::frame::Side::Right;
+                let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
+                let frame = Panel::feature_frame(&ctx, crate::LayoutMode::Floating, side);
+                let panel = Panel::new("Fillet", egui::Id::unique("row_of_actions"), anchor, vp, side, frame)
+                    .actions(ok, cancel)
+                    .width(width)
+                    .grow_label(grow_key);
+                panel.window(&ctx).show(&ctx, |ui| {
+                    let heading = FeatureOptions {
+                        icon: "fillet",
+                        title: "Fillet",
+                        drag_key: "row_of_actions",
+                        moved: egui::Vec2::ZERO,
+                        docked: anchor,
+                        apply_label: Some(apply),
+                    };
+                    panel.feature(ui, heading, true, true, |ui| {
+                        text(ui, "Input", Text::Note("row"));
+                        ComputeStatus { text: None, busy: true, applying: false }
+                    });
+                });
+            });
+        }
+        assert_eq!(asked() > design, wider, "{ok}: asked for {} of {design}", asked());
+        let footer = registry::rect_of("dialog:footer").unwrap();
+        let targets = ["dialog:ok", "dialog:apply", "dialog:cancel"].map(|id| registry::rect_of(id).unwrap());
+        assert_eq!(footer.height(), Tokens::get().form_footer_height);
+        assert!(vp.contains_rect(footer), "{ok}: {footer:?}");
+        assert!(targets.iter().all(|target| footer.contains_rect(*target)), "{ok}: {targets:?} in {footer:?}");
+        assert!(targets.windows(2).all(|pair| pair[0].left() >= pair[1].right()), "{ok}: {targets:?}");
+        let spinner = registry::rect_of("dialog:footer:spinner").unwrap();
+        assert!(spinner.left() >= footer.left() && spinner.right() <= targets[2].left(), "{ok}: {spinner:?} beside {targets:?}");
     }
 }
 
@@ -2356,4 +2454,40 @@ fn a_page_window_shows_its_whole_list_when_the_screen_has_room() {
         let row = registry::rect_of(handle).expect("every page row is published");
         assert!(pages.contains_rect(row), "{handle} at {row:?} is inside the list {pages:?}");
     }
+}
+
+/// What a card reports it wanted beyond its room (`Panel::wanted_height`, which places a card
+/// docked by its bottom edge): the body the room cut off; nothing for a body held to a set height
+/// or row count, which hides the rest by design; nothing once the card is folded.
+#[test]
+fn a_card_wants_only_the_height_its_room_cut_off() {
+    let ctx = crate::test_support::context();
+    let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 300.0));
+    let side = crate::frame::Side::Right;
+    let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
+    let id = egui::Id::unique("wanted_height");
+    let draw = |shape: &dyn Fn(Panel<'static>) -> Panel<'static>, collapsed: bool| {
+        for _ in 0..3 {
+            crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |_| {
+                let panel = shape(Panel::new("Hole", id, anchor, vp, side, Panel::feature_frame(&ctx, crate::LayoutMode::Floating, side)));
+                panel.window(&ctx).show(&ctx, |ui| {
+                    let heading =
+                        FeatureOptions { icon: "hole", title: "Hole", drag_key: "", moved: egui::Vec2::ZERO, docked: anchor, apply_label: None };
+                    let mut folded = collapsed;
+                    panel.feature_collapsible(ui, heading, false, true, &mut folded, |ui| {
+                        for row in 0..40 {
+                            text(ui, &format!("Row {row}"), Text::Note("row"));
+                        }
+                        ComputeStatus { text: None, busy: false, applying: false }
+                    });
+                });
+            });
+        }
+        Panel::wanted_height(&ctx, id)
+    };
+    assert!(draw(&|p| p, false) > 100.0, "a long body in a short room wants the rest");
+    assert_eq!(draw(&|p| p, true), 0.0, "folded, it wants nothing");
+    assert!(draw(&|p| p, false) > 100.0);
+    assert_eq!(draw(&|p| p.body_height(Some(80.0)), false), 0.0, "a body held to a set height");
+    assert_eq!(draw(&|p| p.body_rows(3.0), false), 0.0, "a body held to a row count");
 }

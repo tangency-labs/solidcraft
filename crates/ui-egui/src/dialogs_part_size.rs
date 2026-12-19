@@ -486,7 +486,7 @@ mod tests {
         menu(&mut app, Target::Occurrence { path: vec![occurrence] });
         assert_eq!(editor(&app).component, id);
         assert!(component_for_bodies(&app, &["missing".into()]).is_none());
-        app.session.selection = vec![Sel::Body { name: body }, Sel::Plane { name: "XY".into() }];
+        app.session.selection = vec![Sel::Body { name: body }, Sel::Plane { name: "XY".into(), feature: None }];
         assert!(selected_component(&app).is_none());
         assert!(!context_menu::items(&app, &Target::Component { id: 0 }).iter().any(|i| i.id == "parts.resize"));
     }
@@ -516,6 +516,12 @@ mod tests {
             assert!(app.messages.iter().all(|m| !m.text.contains("must be an id or a name")));
         }
         app.session.selection.clear();
+        // Standard Parts looks the library over first, and Insert Part opens on the part picked
+        // there (`parts_gallery`).
+        app.start("parts.library");
+        assert!(app.parts_gallery.open, "the gallery, not the dialog, comes first");
+        app.parts_gallery.open = false;
+        app.parts_pick = Some(crate::parts_gallery::Pick { family: "hex_nut".into(), size: None, grade: None });
         app.start("parts.library");
         assert!(matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Part(_))));
 
@@ -629,7 +635,7 @@ mod tests {
             apply(&mut app);
             assert_eq!(app.session.doc, before);
             assert_eq!(app.session.undo.len(), undo);
-            assert_eq!(app.session.doc.parts[&id].size, size);
+            assert_eq!(app.session.doc.parts[&id].size, size.trim());
         }
     }
 

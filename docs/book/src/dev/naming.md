@@ -46,13 +46,22 @@ curve the profile segment lies on exactly; nothing is sampled.
   then unverified.
 - **Merged faces.** A face made of several (a join flush with the body) takes the name of the face
   they are all pieces of, else the target's; it answers to the others' names too (aliases).
+- **Pushed faces.** Press Pull of a flat face, or an Extrude from a face that joins or cuts the
+  face's own body and starts on the face, buries or removes that face and leaves the extrude's far
+  cap where the push took it. The cap keeps its own name (`F4:top`) and also answers to the pushed
+  face's name (`F1:+x`) and to what that face answered to, as synonyms: a reference to the pushed
+  face finds it moved, as after Offset Face. Only when the cap is one whole face of the result and
+  no other face has the name or is another piece of the pushed face; an extrude with a start offset, to two sides, as a new body or as a
+  thin wall pushes no face.
 - **Edges** are named by the faces they separate, `<face A>|<face B>`, `~k` when several edges run
   between the same two faces (numbered by where they lie; a reference by such a number is
   reported when only geometry confirms it).
 - **Lumps.** When a cut leaves a body in pieces, the whole is named first, so pieces of one face in
   different bodies are told apart, and the bodies (`Bar`, `Bar (1)`) are assigned in the order of
   their least face name, not the kernel's shell order (which an upstream edit can swap; see
-  [Older designs](#older-designs)).
+  [Older designs](#older-designs)). A cut made since #29302 that first splits a single body gives
+  the body's name to its largest piece, and keeps it on that piece afterwards (`name_kept_by`); a
+  cut that first splits several bodies keeps the order of their faces.
 
 Names are worked out lazily, on first request, and shared by a body's clones.
 
@@ -97,7 +106,7 @@ longer lies on the face says so: `face ... was found by geometry, not exact hist
 An edge name is found as the edge between the two faces it names, each found as above: when
 exactly one edge runs between them it is that edge, even after a split of one of its faces.
 
-A sketch's link to a projected edge (`sketch.project {edge: [x, y, z]}`, and Intersect and
+A sketch's link to a projected edge (`sketch.project {ref: {edge: [x, y, z]}}`, and Intersect and
 Include 3D Geometry of an edge) keeps the edge's name beside its point. The link is that edge
 wherever a change takes it; of an edge that was split it is the piece nearest the link's point,
 and the sketch says so. When no edge has the name any more the link is lost and keeps its last
@@ -146,9 +155,13 @@ longer puts in the loop (#25597). It falls back to that profile, with a note. A 
 with a free curve (a conic, an ellipse, a spline) and no offset output is saved with one curve ID
 per span only where the span counts are what tells the region from another bounded by the same
 curves; else it names each curve once, so a parameter that changes how many spans a free curve is
-flattened into keeps the pick, and the pick falls back as a loop of lines, arcs and circles does. A free-curve pick an older version saved span
-by span keeps its exact meaning: after such a change it is an error until the profile is picked
-again. Commands still check a pick with the exact rule, so a curve list that names no profile is
+flattened into keeps the pick, and the pick falls back as a loop of lines, arcs and circles does. A pick saved span by span whose curves
+each make one stretch of its loop, three curves or more, is still found after such a change: by
+the order of those curves round the loop, when exactly one profile has that order (also a loop
+with an offset's output, which only older versions saved span by span). The region
+across a free curve, bounded by the same curves the other way round, never stands for it. Any
+other free-curve pick saved span by span (as older versions saved them) keeps its exact meaning:
+after such a change it is an error until the profile is picked again. Commands still check a pick with the exact rule, so a curve list that names no profile is
 refused when given.
 A sketch on such an extrude's cap falls back the same way: its certificate names the loop, and
 the cap of the same solid extrude at the same end, from the same sketch and on the same body,

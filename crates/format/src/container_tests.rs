@@ -181,3 +181,14 @@ fn a_blob_whose_part_does_not_hold_the_content_is_encoded_not_copied() {
     copy.blob_reusing(&payload, "bin", true, Some(&mut reader)).unwrap();
     assert_eq!(copy.finish().unwrap(), expected, "absent: encoded");
 }
+
+#[test]
+fn a_container_over_the_expanded_limit_reports_the_whole_total() {
+    let mut writer = Writer::new(LIMITS);
+    writer.part("a.json", b"123456", false).unwrap();
+    writer.part("b.json", b"123", false).unwrap();
+    writer.part("c.json", b"12", false).unwrap();
+    let bytes = writer.finish().unwrap();
+    let limits = Limits { max_expanded: || 8, ..LIMITS };
+    assert_eq!(Reader::new(Cursor::new(bytes), limits).err(), Some(FormatError::TooLarge { size: 11, limit: 8 }));
+}

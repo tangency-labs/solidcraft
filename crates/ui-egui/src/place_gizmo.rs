@@ -26,6 +26,8 @@
 //! its key. Most tools keep their place as the face item of one input ([`PlaceSource::Input`]): the
 //! marker reads it from there and moves it by replacing the item, as a click on the input does.
 
+use cad_geom::det::DetMath;
+
 mod boss;
 mod emboss;
 pub(crate) mod frame_anchor;
@@ -310,13 +312,13 @@ pub(crate) fn axes(n: Vec3) -> (Vec3, Vec3) {
 /// The direction in the face at `angle` about `n` from [`axes`]'s x.
 pub(crate) fn dir_at(n: Vec3, angle: f64) -> Vec3 {
     let (x, y) = axes(n);
-    x * angle.cos() + y * angle.sin()
+    x * angle.det_cos() + y * angle.det_sin()
 }
 
 /// The angle of `v` about `n` from [`axes`]'s x.
 pub(crate) fn angle_of(v: Vec3, n: Vec3) -> f64 {
     let (x, y) = axes(n);
-    v.dot(y).atan2(v.dot(x))
+    v.dot(y).det_atan2(v.dot(x))
 }
 
 /// `deg` rounded to `step` degrees unless `free`.
@@ -369,7 +371,7 @@ pub(crate) fn circle(base: Vec3, n: Vec3, r: f64) -> Vec<Vec3> {
     (0..FOOTPRINT_SEGS)
         .map(|i| {
             let a = std::f64::consts::TAU * i as f64 / FOOTPRINT_SEGS as f64;
-            base + (x * a.cos() + y * a.sin()) * r
+            base + (x * a.det_cos() + y * a.det_sin()) * r
         })
         .collect()
 }
@@ -561,18 +563,11 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
     // A point of the ring's plane by its angle and its offsets from the circle in screen points
     // (outwards along the radius, along the tangent), so the grip and the compass lie on the
     // face like the ring and foreshorten with it.
-    let per_px = radius / f64::from(RING_PX);
-    let on = |a: f64, r_px: f32, t_px: f32| {
-        let (rd, td) = (x * a.cos() + y * a.sin(), y * a.cos() - x * a.sin());
-        proj.to_screen(base + rd * (radius + f64::from(r_px) * per_px) + td * (f64::from(t_px) * per_px))
-    };
+    let on = |a: f64, r_px: f32, t_px: f32| ring_point(proj, base, n, radius, a, r_px, t_px);
     let at = |a: f64| on(a, 0.0, 0.0);
     let Some(mut gs) = at(angle) else { return };
     let r = motion::handle(ui, hit_area(gs), id("rotate"), egui::Sense::drag());
-    let pointer_angle = |p: Pos2| match on_plane(proj, p, base, n) {
-        Some(q) => Some((q - base).dot(y).atan2((q - base).dot(x))),
-        None => crate::canvas::projected_rotation_angle(proj, p, base, x, y, radius, angle, (-std::f64::consts::PI, std::f64::consts::PI)),
-    };
+    let pointer_angle = |p: Pos2| ring_angle(proj, p, base, n, angle);
     // As for the marker, the press lands somewhere on the grip, not on its exact angle: the drag
     // keeps that angular gap.
     let grab = motion::grab(ui, id("rotate_grab"), &r, |p| pointer_angle(p).filter(|a| a.is_finite()).map(|a| a - angle));
@@ -635,13 +630,56 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
     }
 }
 
+/// A point of the turn ring about `base` across `n`, of world radius `radius` ([`RING_PX`] on
+/// screen), by its angle about `n` (from [`axes`]'s x) and its offsets from the circle in screen
+/// points (outwards along the radius, along the tangent), so the grip and the compass lie on the
+/// face like the ring and foreshorten with it. `None` behind the eye.
+#[allow(clippy::too_many_arguments)]
+fn ring_point(proj: &Proj, base: Vec3, n: Vec3, radius: f64, a: f64, r_px: f32, t_px: f32) -> Option<Pos2> {
+    let (x, y) = axes(n);
+    let per_px = radius / f64::from(RING_PX);
+    let (rd, td) = (x * a.det_cos() + y * a.det_sin(), y * a.det_cos() - x * a.det_sin());
+    proj.to_screen(base + rd * (radius + f64::from(r_px) * per_px) + td * (f64::from(t_px) * per_px))
+}
+
+/// The angle about `n` (from [`axes`]'s x) of the pointer at `p` on the turn ring about `base`, as
+/// the ring reads a drag on its grip: where the view ray meets the ring's plane, or, with the
+/// plane seen edge-on, the ring's nearest point on screen. `current` breaks ties.
+pub(crate) fn ring_angle(proj: &Proj, p: Pos2, base: Vec3, n: Vec3, current: f64) -> Option<f64> {
+    let (x, y) = axes(n);
+    let angle = match on_plane(proj, p, base, n) {
+        Some(q) => angle_of(q - base, n),
+        None => {
+            let radius = ring_radius(proj, base, x, y)?;
+            crate::canvas::projected_rotation_angle(proj, p, base, x, y, radius, current, (-std::f64::consts::PI, std::f64::consts::PI))?
+        }
+    };
+    angle.is_finite().then_some(angle)
+}
+
+/// The turn ring while something turns by hand outside a dialog (a part Alt-dragged in Assemble
+/// mode): the ring a one-place feature turns with, open and solid at the grip, with its compass
+/// and the turn so far beside the grip. It lies across `n` about `base`, the grip at `grip`
+/// (about `n` from [`axes`]'s x); `turned` is the angle the readout shows.
+pub(crate) fn turn_cue(painter: &egui::Painter, proj: &Proj, base: Vec3, n: Vec3, grip: f64, turned: f64) {
+    let t = Tokens::get();
+    let (x, y) = axes(n);
+    let Some(radius) = ring_radius(proj, base, x, y) else { return };
+    let on = |a: f64, r_px: f32, t_px: f32| ring_point(proj, base, n, radius, a, r_px, t_px);
+    let (Some(gs), Some(bs)) = (on(grip, 0.0, 0.0), proj.to_screen(base)) else { return };
+    ring(painter, &on, grip, &RingStyle { hot: 1.0, active: 1.0, fading: false, alpha: 1.0, tint: None });
+    let dirs: Vec<(f64, egui::Color32)> = cardinals(n).into_iter().map(|(name, a)| (a, axis_colour(&name, &t))).collect();
+    compass(painter, &on, &dirs, 1.0);
+    angle_label(painter, gs, bs, turned, None, &t);
+}
+
 /// The world radius of a circle about `base` across the face spanned by `x` and `y` that is
 /// [`RING_PX`] on screen along the face direction the view foreshortens least.
 fn ring_radius(proj: &Proj, base: Vec3, x: Vec3, y: Vec3) -> Option<f64> {
     let o = proj.to_screen(base)?;
     let (a, b) = (proj.to_screen(base + x)? - o, proj.to_screen(base + y)? - o);
     let (p, q, r) = (f64::from(a.length_sq()), f64::from(b.length_sq()), f64::from(a.dot(b)));
-    let px_per_mm = ((p + q + ((p - q).powi(2) + 4.0 * r * r).sqrt()) / 2.0).sqrt();
+    let px_per_mm = ((p + q + ((p - q).det_powi(2) + 4.0 * r * r).sqrt()) / 2.0).sqrt();
     (px_per_mm > 1e-6).then(|| f64::from(RING_PX) / px_per_mm)
 }
 

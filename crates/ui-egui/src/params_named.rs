@@ -23,7 +23,7 @@ pub(super) struct State {
     pub naming: Option<(String, bool, bool)>,
     pub demote: Option<String>,
     pub selected: BTreeSet<String>,
-    anchor: Option<String>,
+    pub(super) anchor: Option<String>,
     pub selected_group: Option<String>,
     ordered_group: Option<String>,
     pub reveal_group: bool,
@@ -74,7 +74,27 @@ pub(super) fn readers(graph: &Value) -> BTreeMap<String, Vec<String>> {
 pub(super) fn listed(app: &mut SolveApp, d: &mut ParamsDialog) -> Arc<Vec<Row>> {
     let key = (app.session.document_id.clone(), app.session.model_revision());
     if d.listed.as_ref().is_none_or(|(listed_key, _)| *listed_key != key) {
-        let mut rows = rows(app);
+        if d.listed.as_ref().is_some_and(|((document, _), _)| *document != key.0) {
+            d.bands.retain(|key, _| !key.starts_with("user-group:"));
+            d.group_name = None;
+            d.group_action = None;
+            d.clear_add();
+        }
+        let (mut rows, mut groups) = read_rows(app, true);
+        let tree = app.session.doc.user_parameter_groups.tree().unwrap_or_default();
+        let order: BTreeMap<_, _> = tree.iter().enumerate().map(|(index, (g, ..))| (g.id, index)).collect();
+        groups.sort_by_key(|g| order.get(&g.id).copied());
+        d.group_paths = tree.into_iter().map(|(g, path, _)| (g.id, path)).collect();
+        d.user_groups = groups;
+        if d.new_group.is_some_and(|id| !d.user_groups.iter().any(|group| group.id == id)) {
+            if d.adding && has_draft(d) {
+                // An external delete or undo removed the destination. Keep the draft
+                // detached until the user explicitly picks another Add row.
+                refuse_add(app, d, tr!("parameters.hierarchy.choose_group").to_owned());
+            } else {
+                d.clear_add();
+            }
+        }
         let graph = app.session.execute("parameters.graph", &json!({})).unwrap_or_default();
         let mut readers = readers(&graph);
         let owners: BTreeMap<_, _> = rows.iter().filter(|r| !r.group.is_empty()).map(|r| (r.name.clone(), r.group.clone())).collect();
@@ -191,6 +211,14 @@ pub(super) fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialo
         d.renaming = None;
         d.redesign.selected.clear();
         d.forget_grids(ui.ctx());
+    }
+    if d.redesign.view == View::Named {
+        let create = ui_kit::button(ui, tr!("cmd.parameters.group.create"), ui_kit::Button::Normal);
+        crate::scenario::publish_handle("params:user-group:create", create.rect.center());
+        if create.clicked() {
+            d.error = None;
+            d.group_name = Some(GroupNameDraft { id: None, name: String::new(), focus: true, parent: None, namespace: false });
+        }
     }
     ui.ctx().data_mut(|m| m.insert_persisted(view_id(), d.redesign.view == View::Dimensions));
     crate::scenario::publish_count("params:named:count", counts[0] as f64);
@@ -367,7 +395,10 @@ pub(super) fn follow_selection(app: &SolveApp, d: &mut ParamsDialog, sections: &
 
 pub(super) fn validate_name(app: &SolveApp, old: &str, new: &str, promoting: bool) -> Result<(), String> {
     let new = new.trim();
-    if solidcraft_engine::doc::Document::param_name_problem(new).is_some() || (promoting && auto_name(new)) {
+    if app.session.doc.user_parameter_namespace(new).is_err()
+        || (promoting && auto_name(new))
+        || (new.contains('.') && !app.session.doc.is_groupable_parameter(old))
+    {
         return Err(tr!("parameters.redesign.invalid_name").to_owned());
     }
     let taken = app.session.doc.param(new).is_some()
@@ -414,34 +445,84 @@ pub(super) fn name_editor(app: &SolveApp, ui: &mut egui::Ui, r: &Row, id: egui::
     ui_kit::CellEditor { response, taken: false }
 }
 
-pub(super) fn renamed(app: &SolveApp, d: &mut ParamsDialog, old: &str, new: &str) {
-    for drafts in [&mut d.editing, &mut d.comments, &mut d.applying] {
-        if let Some(value) = drafts.remove(old) {
-            drafts.insert(new.to_owned(), value);
+fn rekey_map<V>(map: &mut BTreeMap<String, V>, mapping: &BTreeMap<&str, &str>) {
+    if mapping.is_empty() || map.is_empty() {
+        return;
+    }
+    let entries = std::mem::take(map);
+    for (key, value) in entries {
+        let next = mapping.get(key.as_str()).map_or(key, |&to| to.to_owned());
+        map.insert(next, value);
+    }
+}
+
+fn rewrite_draft(app: &SolveApp, name: &str, expression: &mut String, old: &str, new: &str) {
+    if app.session.doc.text_param(name).is_some() {
+        if solidcraft_engine::doc::text_params::is_built(expression) {
+            *expression = solidcraft_engine::doc::text_params::rename_reference(expression, old, new);
+        }
+    } else {
+        *expression = solidcraft_engine::doc::expr::rename_reference(expression, old, new);
+    }
+}
+
+/// Re-key every affected draft map across `pairs` first so every draft carries its final
+/// post-rename parameter identity and type before rewriting any expression references.
+pub(super) fn reconcile_renamed_drafts(app: &SolveApp, d: &mut ParamsDialog, pairs: &[(String, String)], select_all: bool) {
+    if pairs.is_empty() {
+        return;
+    }
+    let mapping: BTreeMap<&str, &str> = pairs.iter().map(|(old, new)| (old.as_str(), new.as_str())).collect();
+    rekey_map(&mut d.editing, &mapping);
+    rekey_map(&mut d.comments, &mapping);
+    rekey_map(&mut d.applying, &mapping);
+    rekey_map(&mut d.applied, &mapping);
+    if let Some(originals) = &mut d.redesign.compact {
+        rekey_map(originals, &mapping);
+    }
+    for (old, new) in pairs {
+        if d.adding {
+            if UNITS.get(d.new_unit).is_some_and(|u| solidcraft_engine::doc::text_params::is_text_unit(u)) {
+                if solidcraft_engine::doc::text_params::is_built(&d.new_expr) {
+                    d.new_expr = solidcraft_engine::doc::text_params::rename_reference(&d.new_expr, old, new);
+                }
+            } else {
+                d.new_expr = solidcraft_engine::doc::expr::rename_reference(&d.new_expr, old, new);
+            }
+        }
+        for (name, expression) in d.editing.iter_mut().chain(d.applying.iter_mut()).chain(d.redesign.compact.iter_mut().flat_map(|m| m.iter_mut())) {
+            rewrite_draft(app, name, expression, old, new);
+        }
+        for (name, (before, after)) in &mut d.applied {
+            rewrite_draft(app, name, before, old, new);
+            rewrite_draft(app, name, after, old, new);
         }
     }
-    if let Some(value) = d.applied.remove(old) {
-        d.applied.insert(new.to_owned(), value);
-    }
-    if let Some(originals) = &mut d.redesign.compact
-        && let Some(value) = originals.remove(old)
+    if let Some(anchor) = &mut d.redesign.anchor
+        && let Some(to) = mapping.get(anchor.as_str())
     {
-        originals.insert(new.to_owned(), value);
+        *anchor = (*to).to_owned();
     }
-    for (name, expression) in d.editing.iter_mut().chain(d.applying.iter_mut()).chain(d.redesign.compact.iter_mut().flat_map(|m| m.iter_mut())) {
-        if app.session.doc.text_param(name).is_none() {
-            *expression = solidcraft_engine::doc::expr::rename_reference(expression, old, new);
+    let selected = std::mem::take(&mut d.redesign.selected);
+    for name in selected {
+        let next = mapping.get(name.as_str()).map_or(name, |&to| to.to_owned());
+        d.redesign.selected.insert(next);
+    }
+    if select_all {
+        for (_, new) in pairs {
+            d.redesign.selected.insert(new.clone());
         }
     }
-    for (name, (before, after)) in &mut d.applied {
-        if app.session.doc.text_param(name).is_some() {
-            continue;
-        }
-        *before = solidcraft_engine::doc::expr::rename_reference(before, old, new);
-        *after = solidcraft_engine::doc::expr::rename_reference(after, old, new);
-    }
-    d.redesign.selected.remove(old);
-    d.redesign.selected.insert(new.to_owned());
+}
+
+pub(super) fn renamed(app: &SolveApp, d: &mut ParamsDialog, old: &str, new: &str) {
+    renamed_batch(app, d, &[(old.to_owned(), new.to_owned())]);
+}
+
+pub(super) fn renamed_batch(app: &SolveApp, d: &mut ParamsDialog, pairs: &[(String, String)]) {
+    let Some((old, new)) = pairs.last() else { return };
+    let (old, new) = (old.as_str(), new.as_str());
+    reconcile_renamed_drafts(app, d, pairs, true);
     d.redesign.naming = None;
     d.redesign.view = View::Named;
     let old = if is_unnamed_key(old) { tr!("parameters.redesign.unnamed_driven") } else { old };
@@ -597,7 +678,10 @@ pub(super) fn row_menu(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDial
         items.push(ui_kit::Item::action("demote", tr!("parameters.redesign.demote"), "rename"));
     } else {
         items.push(ui_kit::Item::action("delete", solidcraft_ui_text::tr_label("Delete"), "delete"));
-        let users = members.iter().copied().filter(|row| row.source == "user").collect::<Vec<_>>();
+        if !d.redesign.narrow && !d.user_groups.is_empty() && (response.clicked() || ui_kit::Menu::response_is_open(&response)) {
+            items.push(group_destinations(d, r));
+        }
+        let users = members.iter().copied().filter(|row| row.source == "user" && !is_text_param(row)).collect::<Vec<_>>();
         if let Some(index) = users.iter().position(|row| row.name == r.name) {
             for (label, side, neighbour) in
                 [("Move up", "before", index.checked_sub(1).and_then(|i| users.get(i))), ("Move down", "after", users.get(index + 1))]
@@ -614,13 +698,24 @@ pub(super) fn row_menu(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDial
     }
     let mut picked = None;
     if !d.redesign.narrow {
-        picked = ui_kit::Menu::button_items(&response, &items);
+        picked = {
+            // User group names and already resolved captions must remain literal.
+            let _names = solidcraft_ui_text::resolved_labels();
+            ui_kit::Menu::button_items(&response, &items)
+        };
     } else {
         // This host also contains real unit/comment editors; its action rows use the shared menu.
         let menu =
             ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Popup).menu(&response).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
         menu.show(|ui| {
-            let output = ui_kit::Menu::items(ui, response.id.with("actions"), &items, response.clicked());
+            if r.source == "user" && !d.user_groups.is_empty() {
+                items.push(group_destinations(d, r));
+            }
+            let output = {
+                // User group names and already resolved captions must remain literal.
+                let _names = solidcraft_ui_text::resolved_labels();
+                ui_kit::Menu::items(ui, response.id.with("actions"), &items, response.clicked())
+            };
             picked = output.picked;
             if output.close {
                 ui.close();
@@ -666,10 +761,213 @@ pub(super) fn row_menu(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDial
                     d.error = app.run("parameters.move", params).err();
                 }
             }
+            id if id == "assign-group" || id.starts_with("assign-group:") => {
+                if let Some(params) = picked.params {
+                    let command = if params.get("new_name").is_some() { "parameters.rename" } else { "parameters.group.assign" };
+                    d.group_action = Some((command, params));
+                }
+            }
             _ => {}
         }
     }
     response
+}
+
+fn group_destinations(d: &ParamsDialog, row: &Row) -> ui_kit::Item {
+    let mut groups = Vec::new();
+    let qualified = row.name.rsplit_once('.');
+    let leaf = qualified.map_or(row.name.as_str(), |(_, leaf)| leaf);
+    if row.user_group.is_some() {
+        let (mut item, params) = if qualified.is_some() {
+            let label = tr!("parameters.hierarchy.to_named", name = leaf);
+            (ui_kit::Item::action("assign-group", &label, "rename"), json!({"name":row.name,"new_name":leaf}))
+        } else {
+            (ui_kit::Item::action("assign-group", tr!("parameters.groups.unassign"), ""), json!({"name": row.name, "group": null}))
+        };
+        item.params = Some(params);
+        groups.push(item);
+    }
+    for group in &d.user_groups {
+        let Some(path) = d.group_paths.get(&group.id) else { continue };
+        let id = format!("assign-group:{}", group.id);
+        let item = if group.namespace {
+            let new = format!("{path}.{leaf}");
+            let mut item = ui_kit::Item::action(&id, &new, "rename");
+            item.params = Some(json!({"name":row.name, "new_name":new}));
+            item
+        } else {
+            // Leaving a namespace first requires an explicit move to the root.
+            if qualified.is_some() {
+                continue;
+            }
+            let mut item = ui_kit::Item::action(&id, path, "folder");
+            item.params = Some(json!({"name":row.name, "group":group.id}));
+            item
+        };
+        groups.push(item.on_if(row.user_group != Some(group.id)));
+    }
+    ui_kit::Item::submenu("parameter-groups", tr!("cmd.parameters.group.assign"), "folder", groups)
+}
+
+pub(super) fn group_menu(d: &mut ParamsDialog, response: &egui::Response, id: u64) {
+    if !ui_kit::Menu::context_active(response) {
+        return;
+    }
+    let Some(current) = d.user_groups.iter().find(|g| g.id == id) else { return };
+    let mut excluded = BTreeSet::from([id]);
+    let destination = |parent: Option<u64>, label: &str| {
+        let mut item = ui_kit::Item::action(&format!("parent:{}", parent.unwrap_or_default()), label, "folder");
+        item.params = Some(json!({"group":id, "name":current.name, "parent":parent}));
+        item.on_if(parent != current.parent)
+    };
+    let mut places = vec![destination(None, tr!("parameters.hierarchy.root"))];
+    for group in &d.user_groups {
+        if group.parent.is_some_and(|p| excluded.contains(&p)) {
+            excluded.insert(group.id);
+        } else if group.namespace == current.namespace
+            && group.id != id
+            && let Some(path) = d.group_paths.get(&group.id)
+        {
+            places.push(destination(Some(group.id), path));
+        }
+    }
+    let items = [
+        ui_kit::Item::action("child", tr!("parameters.hierarchy.child"), "folder"),
+        ui_kit::Item::action("rename", tr!("cmd.parameters.group.rename"), "rename"),
+        ui_kit::Item::submenu("parent", tr!("parameters.hierarchy.move"), "folder", places),
+        ui_kit::Item::action("delete", tr!("cmd.parameters.group.delete"), "delete"),
+    ];
+    let picked = {
+        // User group names and already resolved captions must remain literal.
+        let _names = solidcraft_ui_text::resolved_labels();
+        ui_kit::Menu::context_items(response, &items)
+    };
+    if let Some(picked) = picked {
+        match picked.id.as_str() {
+            "rename" | "child" => {
+                d.error = None;
+                let child = picked.id == "child";
+                d.group_name = Some(GroupNameDraft {
+                    id: (!child).then_some(id),
+                    name: if child { String::new() } else { current.name.clone() },
+                    parent: if child { Some(id) } else { current.parent },
+                    namespace: current.namespace,
+                    focus: true,
+                });
+            }
+            "delete" => d.group_action = Some(("parameters.group.delete", json!({"group": id}))),
+            key if key.starts_with("parent:") => {
+                if let Some(params) = picked.params {
+                    d.group_action = Some(("parameters.group.rename", params));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Keep held edits and the current selection attached to their parameter
+/// across a whole subtree rename, including a change of parent.
+pub(super) fn run_group_action(app: &mut SolveApp, d: &mut ParamsDialog, all: &[Row], command: &str, params: Value) {
+    if command == "parameters.group.delete" && d.adding && d.new_group.is_some() && params["group"].as_u64() == d.new_group && has_draft(d) {
+        refuse_add(app, d, tr!("parameters.hierarchy.finish_draft").to_owned());
+        return;
+    }
+    let result = match app.run(command, params) {
+        Ok(result) => result,
+        Err(error) => {
+            d.error = Some(error);
+            return;
+        }
+    };
+    d.error = None;
+    if command == "parameters.rename" {
+        if let (Some(old), Some(new)) = (result["from"].as_str(), result["to"].as_str()) {
+            renamed(app, d, old, new);
+        }
+        return;
+    }
+    if !matches!(command, "parameters.group.create" | "parameters.group.rename") {
+        return;
+    }
+    d.group_name = None;
+    if let Some(parent) = result["group"]["parent"].as_u64() {
+        d.bands.insert(format!("user-group:{parent}"), true);
+    }
+    if command == "parameters.group.rename"
+        && result["group"]["namespace"] == true
+        && let Ok(tree) = app.session.doc.user_parameter_groups.tree()
+    {
+        let paths: BTreeMap<_, _> = tree.into_iter().map(|(g, path, _)| (g.id, path)).collect();
+        // An explicitly qualified draft can name an otherwise empty namespace.
+        // Its old path is still in the dialog until the next listing refresh.
+        if d.adding
+            && d.new_group.is_none()
+            && let Some((prefix, leaf)) = d.new_name.rsplit_once('.')
+            && let Some((id, _)) = d.group_paths.iter().find(|(_, path)| path.as_str() == prefix)
+            && let Some(path) = paths.get(id)
+            && path != prefix
+        {
+            d.new_name = format!("{path}.{leaf}");
+        }
+        let mut pairs = Vec::new();
+        for row in all {
+            let Some((prefix, leaf)) = row.name.rsplit_once('.') else { continue };
+            if let Some(path) = row.user_group.and_then(|id| paths.get(&id))
+                && path != prefix
+            {
+                pairs.push((row.name.clone(), format!("{path}.{leaf}")));
+            }
+        }
+        reconcile_renamed_drafts(app, d, &pairs, false);
+    }
+}
+
+pub(super) struct GroupNameDraft {
+    id: Option<u64>,
+    parent: Option<u64>,
+    namespace: bool,
+    name: String,
+    focus: bool,
+}
+
+pub(super) fn edit_group_name(ctx: &egui::Context, d: &mut ParamsDialog) {
+    let Some(draft) = d.group_name.as_mut() else { return };
+    let group = draft.id;
+    let title = if group.is_some() { tr!("cmd.parameters.group.rename") } else { tr!("cmd.parameters.group.create") };
+    let submit = if group.is_some() { tr!("ui.save") } else { tr!("ui.create") };
+    let id = egui::Id::unique("sc_user_parameter_group_name");
+    let (closed, action) =
+        ui_kit::Confirm::new(id, "rename", title).actions(submit, tr!("ui.cancel"), None).show(ctx, !draft.name.trim().is_empty(), |ui| {
+            let response = ui_kit::cell_editor(ui, id.with("name"), &mut draft.name, tr!("parameters.groups.name"), false);
+            if std::mem::take(&mut draft.focus) {
+                response.request_focus();
+            }
+            crate::scenario::publish_handle("params:user-group:name", response.rect.center());
+            if draft.id.is_none() && draft.parent.is_none() {
+                let toggle = ui_kit::checkbox(ui, tr!("parameters.hierarchy.namespace"), &mut draft.namespace);
+                crate::scenario::publish_handle("params:user-group:namespace", toggle.rect.center());
+            }
+            if draft.namespace {
+                let parent = draft.parent.and_then(|p| d.group_paths.get(&p)).map(|p| format!("{p}.")).unwrap_or_default();
+                let name = if draft.name.trim().is_empty() { "servo" } else { draft.name.trim() };
+                let example = format!("{parent}{name}.width");
+                ui_kit::text(ui, &example, ui_kit::Text::Hint("parameter_path"));
+            }
+            if let Some(error) = &d.error {
+                ui_kit::text(ui, error, ui_kit::Text::Error("parameter_group_error"));
+            }
+        });
+    if action == ui_kit::Action::Ok {
+        d.group_action = Some(if let Some(group) = group {
+            ("parameters.group.rename", json!({"group": group, "name": draft.name}))
+        } else {
+            ("parameters.group.create", json!({"name": draft.name, "parent":draft.parent, "namespace":draft.namespace}))
+        });
+    } else if closed || action == ui_kit::Action::Cancel {
+        d.group_name = None;
+        d.error = None;
+    }
 }
 
 fn free_dimension(all: &[Row]) -> Option<String> {
@@ -682,10 +980,10 @@ pub(super) fn demote(app: &mut SolveApp, d: &mut ParamsDialog, r: &Row, all: &[R
         return Err(tr!("parameters.redesign.user_demote").to_owned());
     }
     let new = free_dimension(all).ok_or_else(|| tr!("parameters.redesign.invalid_name").to_owned())?;
-    run_as_one(
-        app,
-        &[("parameters.favorite", json!({"name":r.name,"favorite":false})), ("parameters.rename", json!({"name":r.name,"new_name":new}))],
-    )?;
+    app.run_as_one(&[
+        ("parameters.favorite", json!({"name":r.name,"favorite":false})),
+        ("parameters.rename", json!({"name":r.name,"new_name":new})),
+    ])?;
     renamed(app, d, &r.name, &new);
     d.redesign.toast = None;
     d.redesign.view = View::Dimensions;
@@ -747,10 +1045,10 @@ fn selection_order(d: &ParamsDialog) -> Vec<String> {
     let visible: Vec<_> = all.iter().filter(|r| r.matches(&filter)).collect();
     let mut sections = sections(&visible, d.sort);
     if d.redesign.view == View::Named {
-        return [("fav", sections.favorites), ("user", sections.users)]
+        return visible_bands(d, &sections)
             .into_iter()
-            .filter(|(key, _)| d.bands.get(*key).copied().unwrap_or(true))
-            .flat_map(|(_, rows)| rows.into_iter().map(|r| r.name.clone()))
+            .filter(|band| d.bands.get(&band.key).copied().unwrap_or(true))
+            .flat_map(|band| band.rows.into_iter().map(|r| r.name.clone()))
             .collect();
     }
     if let Some(group) = &d.redesign.ordered_group
@@ -793,7 +1091,7 @@ pub(super) fn bulk(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, 
     for (index, favorite) in [(0, true), (1, false)] {
         if bar.actions.get(index).is_some_and(|r| r.clicked()) {
             let steps: Vec<_> = selected.iter().map(|r| ("parameters.favorite", json!({"name":r.name,"favorite":favorite}))).collect();
-            d.error = run_as_one(app, &steps).err();
+            d.error = app.run_as_one(&steps).err();
         }
     }
     if bar.actions.get(2).is_some_and(|r| r.clicked()) {
@@ -802,7 +1100,7 @@ pub(super) fn bulk(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, 
     }
     if bar.actions.get(3).is_some_and(|r| r.clicked()) {
         let steps: Vec<_> = selected.iter().rev().map(|r| ("parameters.delete", json!({"name":r.name}))).collect();
-        d.error = run_as_one(app, &steps).err();
+        d.error = app.run_as_one(&steps).err();
     }
     if bar.clear.clicked() {
         d.redesign.selected.clear();
@@ -820,17 +1118,25 @@ fn name_prefix(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sele
             d.error = Some(tr!("parameters.redesign.invalid_name").to_owned());
             return;
         }
-        let targets: Vec<_> =
-            selected.iter().filter(|r| r.unnamed.is_none()).map(|r| (r.name.clone(), format!("{}{}", d.redesign.prefix, r.name))).collect();
+        let targets: Vec<_> = selected
+            .iter()
+            .filter(|r| r.unnamed.is_none())
+            .map(|r| {
+                let prefix = &d.redesign.prefix;
+                let name = match r.name.rsplit_once('.') {
+                    Some((path, leaf)) => format!("{path}.{prefix}{leaf}"),
+                    None => format!("{prefix}{}", r.name),
+                };
+                (r.name.clone(), name)
+            })
+            .collect();
         let validation = targets.iter().try_for_each(|(old, new)| validate_name(app, old, new, false));
         d.error = validation.err();
         if d.error.is_none() {
             let steps: Vec<_> = targets.iter().map(|(old, new)| ("parameters.rename", json!({"name":old,"new_name":new}))).collect();
-            d.error = run_as_one(app, &steps).err();
+            d.error = app.run_as_one(&steps).err();
             if d.error.is_none() {
-                for (old, new) in targets {
-                    renamed(app, d, &old, &new);
-                }
+                renamed_batch(app, d, &targets);
                 ui.close();
             }
         }
