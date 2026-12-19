@@ -658,3 +658,39 @@ fn a_blend_between_rims_of_unequal_length_meets_them_straight_across() {
         }
     }
 }
+
+#[test]
+fn a_blend_opposite_a_rounded_jog_meets_both_rims_straight_across_clear_of_it() {
+    // A box's top front rim, straight from (0, 0, 10) to (100, 0, 10), blended to the top front
+    // rim of a block 6 out and 4 higher whose front jogs back from y 6 to 14 at x = 40, both
+    // corners of the jog rounded (radius 3). 25 clear of the jog each cross-section meets both
+    // rims straight across; beside it they lean at most 6.5 along x.
+    let low = box_solid(Vec3::new(0.0, -20.0, 0.0), Vec3::new(100.0, 0.0, 10.0)).unwrap();
+    let p = solidcore_record::Vec2::new;
+    let corners = [p(0.0, 6.0), p(40.0, 6.0), p(40.0, 14.0), p(100.0, 14.0), p(100.0, 26.0), p(0.0, 26.0)];
+    let segs = (0..6).map(|i| solidcore_record::Seg2::Line { a: corners[i], b: corners[(i + 1) % 6] }).collect();
+    let region = solidcore_record::Region2 { outer: solidcore_record::Loop2 { segs }, holes: vec![] };
+    let block = crate::extrude(&solidcore_record::Plane::XY, &[region], 0.0, 14.0).unwrap().remove(0);
+    let step = crate::fillet(&block, &[Vec3::new(40.0, 6.0, 7.0), Vec3::new(40.0, 14.0, 7.0)], 3.0).unwrap();
+    let picks = [
+        Vec3::new(20.0, 6.0, 14.0),
+        Vec3::new(39.12, 6.88, 14.0),
+        Vec3::new(40.0, 10.0, 14.0),
+        Vec3::new(40.88, 13.12, 14.0),
+        Vec3::new(70.0, 14.0, 14.0),
+    ];
+    let (made, _) = blend_between(&low, &[Vec3::new(50.0, 0.0, 10.0)], &step, &picks, [Continuity::G1; 2], [0.0; 2], None, None, 41, false).unwrap();
+    let (surf, [[u0, u1], [v0, v1]]) = the_face(&made).unwrap();
+    let (mut worst, mut clear) = (0.0f64, (0.0f64, 0.0));
+    for k in 0..=400 {
+        let u = u0 + (u1 - u0) * f64::from(k) / 400.0;
+        let (pa, pb) = (surf.point([u, v0]).unwrap(), surf.point([u, v1]).unwrap());
+        let drift = (pb.x - pa.x).abs();
+        worst = worst.max(drift);
+        if (pa.x - 40.0).abs() >= 25.0 && (pb.x - 40.0).abs() >= 25.0 && drift > clear.0 {
+            clear = (drift, pa.x);
+        }
+    }
+    assert!(clear.0 < 0.05, "clear of the jog a cross-section leans {} along x at x = {}", clear.0, clear.1);
+    assert!(worst <= 6.5, "the cross-sections lean up to {worst} along x");
+}

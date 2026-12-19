@@ -6,7 +6,7 @@
 use cad_values::Vec3;
 
 use crate::det::DetMath as _;
-use crate::vec_geom::Vec3Geom as _;
+use crate::vec_geom::Vec3Geom;
 
 /// Cells of mean arclength the pairing is shaped on.
 pub const PAIRING_CELLS: usize = 4096;
@@ -23,6 +23,10 @@ pub const PAIRING_SMOOTH: f64 = 0.5;
 /// A section plane must cross the chain at least this steeply (sin 30 degrees) to set how a
 /// side leaves: flatter, the side leaves square to the chain.
 pub const SECTION_ACROSS: f64 = 0.5;
+/// How far a square partner's chord may lean off square to either chain's own direction, as the
+/// sine of the angle (45 degrees): a chord running nearer along a chain than across it pairs
+/// nothing.
+pub const PARTNER_LEAN: f64 = std::f64::consts::FRAC_1_SQRT_2;
 
 /// The square partner on `b` of each point of `a` that has one, as (arclength on `a`, on `b`):
 /// the nearest point of `b` whose chord from it runs square to the sum of the two chains'
@@ -78,9 +82,11 @@ fn square_partners(
 /// where one chain runs on past the other, the pairs swing from square to those ends over three
 /// times the overhang. "Square" is to a spine that leans to the chain turning faster
 /// ([`TURN_FLOOR`], turning averaged over [`TURN_REACH`] gaps): opposite a straight chain the
-/// pairs leave a bend square to it and fan out or bunch on the straight one. The pairing is then
-/// smoothed over [`PAIRING_SMOOTH`] gaps, the swings to the ends kept as they are. `None` when the
-/// chains do not run side by side.
+/// pairs leave a bend square to it and fan out or bunch on the straight one. Near a bend that spine
+/// follows the bent chain, so a chord square to it can reach far along the straight chain: a
+/// partner whose chord leans more than 45 degrees off square to either chain's own direction
+/// ([`PARTNER_LEAN`]) pairs nothing. The pairing is then smoothed over [`PAIRING_SMOOTH`] gaps,
+/// the swings to the ends kept as they are. `None` when the chains do not run side by side.
 #[must_use]
 pub fn square_pairing(a: &[Vec3], b: &[Vec3]) -> Option<Pairing> {
     let along = |p: &[Vec3]| -> Vec<f64> {
@@ -101,11 +107,11 @@ pub fn square_pairing(a: &[Vec3], b: &[Vec3]) -> Option<Pairing> {
     };
     let (sa, sb) = (along(a), along(b));
     let (la, lb) = (*sa.last()?, *sb.last()?);
-    let (da, db) = (directions(a)?, directions(b)?);
+    let (ua, ub) = (directions(a)?, directions(b)?);
     if !(la > 0.0 && lb > 0.0) {
         return None;
     }
-    let mut chords: Vec<f64> = square_partners(a, &da, &sa, b, &db, &sb)
+    let mut chords: Vec<f64> = square_partners(a, &ua, &sa, b, &ub, &sb)
         .into_iter()
         .filter_map(|(s, t)| Some(point_at(a, &sa, s)?.dist(point_at(b, &sb, t)?)))
         .collect();
@@ -118,7 +124,20 @@ pub fn square_pairing(a: &[Vec3], b: &[Vec3]) -> Option<Pairing> {
             .map(|(v, k)| Some(*v * ((k * gap) * (k * gap) + TURN_FLOOR * TURN_FLOOR)))
             .collect()
     };
-    let (da, db) = (weighed(&da, &sa)?, weighed(&db, &sb)?);
+    let (da, db) = (weighed(&ua, &sa)?, weighed(&ub, &sb)?);
+    let across = |&(s, t): &(f64, f64)| -> bool {
+        let (Some(pa), Some(pb)) = (point_at(a, &sa, s), point_at(b, &sb, t)) else {
+            return false;
+        };
+        let chord = pb - pa;
+        let most = PARTNER_LEAN * chord.len();
+        [point_at(&ua, &sa, s), point_at(&ub, &sb, t)]
+            .into_iter()
+            .all(|u| {
+                u.and_then(Vec3Geom::normalized)
+                    .is_none_or(|u| chord.dot(u).abs() <= most)
+            })
+    };
     // Square partners found from both chains, as (mean arclength, how far `b`'s arclength runs
     // ahead of `a`'s): a fold shows as several values at one mean.
     let mut square: Vec<(f64, f64)> = square_partners(a, &da, &sa, b, &db, &sb)
@@ -128,6 +147,7 @@ pub fn square_pairing(a: &[Vec3], b: &[Vec3]) -> Option<Pairing> {
                 .into_iter()
                 .map(|(t, s)| (s, t)),
         )
+        .filter(across)
         .map(|(s, t)| (0.5 * (s + t), t - s))
         .collect();
     square.sort_by(|x, y| x.0.total_cmp(&y.0));

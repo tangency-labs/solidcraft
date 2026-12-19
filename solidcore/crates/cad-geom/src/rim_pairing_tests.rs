@@ -365,3 +365,94 @@ fn a_chain_turns_by_its_corners_and_by_the_way_it_is_left() {
     }
     assert!(turning(&[Vec3::ZERO], None).is_empty());
 }
+
+/// `count` values from `from` to `to`, both included, evenly spaced.
+fn spaced(from: f64, to: f64, count: usize) -> impl Iterator<Item = f64> {
+    (0..count).map(move |i| from + (to - from) * i as f64 / (count - 1) as f64)
+}
+
+/// A rim 6 out in y from the straight rim (0, 0, 10) to (100, 0, 10) and 4 higher, with a step at
+/// x = 40 rounded at both corners: back in plan from y 6 to 14 (radius 3 either side of a 2 run
+/// along y) or, with `climb`, up from z 14 to 24 (radius 4 either side of a 2 run up). The points
+/// are 2049, even by arclength.
+fn stepped_rim(climb: bool) -> Vec<Vec3> {
+    let quarter = || spaced(0.0, FRAC_PI_2, 40);
+    let mut p: Vec<Vec3> = Vec::new();
+    if climb {
+        p.extend(spaced(0.0, 36.0, 50).map(|x| Vec3::new(x, 6.0, 14.0)));
+        p.extend(
+            quarter().map(|t| Vec3::new(36.0 + 4.0 * t.det_sin(), 6.0, 18.0 - 4.0 * t.det_cos())),
+        );
+        p.extend(spaced(18.0, 20.0, 5).map(|z| Vec3::new(40.0, 6.0, z)));
+        p.extend(
+            quarter().map(|t| Vec3::new(44.0 - 4.0 * t.det_cos(), 6.0, 20.0 + 4.0 * t.det_sin())),
+        );
+        p.extend(spaced(44.0, 100.0, 80).map(|x| Vec3::new(x, 6.0, 24.0)));
+    } else {
+        p.extend(spaced(0.0, 37.0, 50).map(|x| Vec3::new(x, 6.0, 14.0)));
+        p.extend(
+            quarter().map(|t| Vec3::new(37.0 + 3.0 * t.det_sin(), 9.0 - 3.0 * t.det_cos(), 14.0)),
+        );
+        p.extend(spaced(9.0, 11.0, 5).map(|y| Vec3::new(40.0, y, 14.0)));
+        p.extend(
+            quarter().map(|t| Vec3::new(43.0 - 3.0 * t.det_cos(), 11.0 + 3.0 * t.det_sin(), 14.0)),
+        );
+        p.extend(spaced(43.0, 100.0, 80).map(|x| Vec3::new(x, 14.0, 14.0)));
+    }
+    p.dedup();
+    path(2049, |f| along_polyline(&p, f).0)
+}
+
+/// The straight rim paired with [`stepped_rim`] at 301 even stations: each pair's ends meet
+/// straight across 25 clear of the step, lean at most 6.5 along x, and lean under 2 degrees apart
+/// from their neighbours'.
+fn pairs_clear_of_the_step_meet_straight_across(climb: bool) {
+    let a = path(2049, |f| Vec3::new(100.0 * f, 0.0, 10.0));
+    let b = stepped_rim(climb);
+    let pairs = square_pairing(&a, &b).unwrap().pairs(&even(301)).unwrap().0;
+    let ends: Vec<(Vec3, Vec3)> = pairs
+        .iter()
+        .map(|[fa, fb]| (along_polyline(&a, *fa).0, along_polyline(&b, *fb).0))
+        .collect();
+    let mut worst = 0.0f64;
+    for (pa, pb) in &ends {
+        let drift = pb.x - pa.x;
+        worst = worst.max(drift.abs());
+        if (pa.x - 40.0).abs() >= 25.0 && (pb.x - 40.0).abs() >= 25.0 {
+            assert!(
+                drift.abs() < 0.05,
+                "straight across at x = {}: {drift} along x",
+                pa.x
+            );
+        }
+    }
+    assert!(worst <= 6.5, "the pairs lean up to {worst} along x");
+    let lean = |(pa, pb): &(Vec3, Vec3)| {
+        let c = *pb - *pa;
+        c.x.det_atan2(Vec3::new(0.0, c.y, c.z).len()).to_degrees()
+    };
+    for w in ends.windows(2) {
+        let (l0, l1) = (lean(&w[0]), lean(&w[1]));
+        assert!(
+            (l0 - l1).abs() < 2.0,
+            "neighbouring chords at x = {} lean {l0}° and {l1}°",
+            w[0].0.x
+        );
+    }
+}
+
+#[test]
+fn opposite_a_straight_rim_a_rounded_jog_leans_only_the_pairs_near_it() {
+    // Near the jog the spine follows the stepped rim, so a chord square to it can run nearer along
+    // the straight rim than across it, to a partner far past the jog. Kept, such partners lean the
+    // pairs 16.6 along x at x = 70, 30 past the jog. A chord leaning more than 45 degrees off
+    // square to either rim pairs nothing: then the pairs lean at most 5.6, beside the jog.
+    pairs_clear_of_the_step_meet_straight_across(false);
+}
+
+#[test]
+fn opposite_a_straight_rim_a_rounded_climb_leans_only_the_pairs_near_it() {
+    // The same step climbing: the far partners lean the pairs 18.8 along x at x = 70; without
+    // them the pairs lean at most 6.0, beside the climb.
+    pairs_clear_of_the_step_meet_straight_across(true);
+}
