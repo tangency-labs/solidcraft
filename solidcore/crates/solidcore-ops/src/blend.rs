@@ -3113,6 +3113,7 @@ fn blend_impl(
     corners: Corners,
     options: BlendOptions,
 ) -> Result<Blended> {
+    let prior = crate::session::failed_so_far();
     let mut op = crate::attempts::begin("ops.blend");
     if crate::attempts::enabled() {
         attempt_features::note_blend_features(
@@ -3122,7 +3123,7 @@ fn blend_impl(
     let made = blend_impl_tried(
         body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
     );
-    report_selection_change("blend", &made);
+    report_blend_result("blend", &made, prior);
     op.end(&made);
     made
 }
@@ -3289,11 +3290,7 @@ fn blend_impl_tried(
             return Err(e);
         }
         // The fit describes the original only if its selection survived the probe.
-        if crate::session::read_locked(body, |held| {
-            body.is_poisoned() || held.content() != selected
-        }) {
-            return Err(Error::ChangedMeanwhile);
-        }
+        selected_edits(body, &selected)?;
         if verified.is_ok() {
             return Err(too_large(size, true));
         }
@@ -8337,8 +8334,9 @@ fn chamfer_sides_impl(
     };
     match in_turn {
         InTurn::No => {
+            let prior = crate::session::failed_so_far();
             let result = held_or_one_offset(body, &mut selected, once);
-            report_selection_change("chamfer_sides", &result);
+            report_blend_result("chamfer_sides", &result, prior);
             result
         }
         InTurn::Yes => once(&mut selected),
@@ -8381,6 +8379,20 @@ fn held_or_one_offset<T>(
     }
 }
 
+/// Check cancellation after waiting for the same lock that verifies the picks.
+/// A fit report and a retry both depend on this selection still being current.
+fn selected_edits(body: &Body, selected: &Content) -> Result<u64> {
+    crate::session::read_locked(body, |b| {
+        if crate::cancel::is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if body.is_poisoned() || b.content() != *selected {
+            return Err(Error::ChangedMeanwhile);
+        }
+        Ok(b.edits())
+    })
+}
+
 /// A first-face measure can keep its own lazy trim even when the chamfer
 /// declines. Use the edit count belonging to that selection, under the
 /// same lock. A different edit between attempts still invalidates the picks.
@@ -8390,25 +8402,21 @@ fn retry_offset<T>(
     attempt: impl FnOnce(&mut Content) -> Result<T>,
 ) -> Result<T> {
     use solidcore::blend::fillet_executive::session::with_open_chains_one_offset;
-    let edits = crate::session::read_locked(body, |b| {
-        if crate::cancel::is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        if body.is_poisoned() || b.content() != *selected {
-            return Err(Error::ChangedMeanwhile);
-        }
-        Ok(b.edits())
-    })?;
+    let edits = selected_edits(body, selected)?;
     crate::body::expecting_unchanged(body, edits, || {
         with_open_chains_one_offset(|| attempt(selected))
     })
 }
 
-/// The last refusal belongs to the public operation, including when
-/// a diagnostic after the last attempt detected the change.
-fn report_selection_change<T>(call: &'static str, result: &Result<T>) {
-    if matches!(result, Err(Error::ChangedMeanwhile)) {
-        crate::session::failure_back((Some(Error::ChangedMeanwhile.failure_code(call)), None));
+/// The failure record belongs to the public operation. A cancelled
+/// operation must not leave the refusal from an intermediate attempt.
+fn report_blend_result<T>(call: &'static str, result: &Result<T>, prior: crate::session::Failed) {
+    match result {
+        Err(Error::ChangedMeanwhile) => {
+            crate::session::failure_back((Some(Error::ChangedMeanwhile.failure_code(call)), None));
+        }
+        Err(Error::Cancelled) => crate::session::failure_back(prior),
+        _ => {}
     }
 }
 

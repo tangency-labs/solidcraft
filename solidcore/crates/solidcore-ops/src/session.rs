@@ -1212,9 +1212,38 @@ pub fn with_body<T: Answer>(
     with_body_content(call, body, None, f).map(|(r, _)| r)
 }
 
+/// Keep the call's refusal visible to the session alongside the content
+/// it left. The body can become unfinished while we wait for its lock.
+struct Guarded<T>(Result<(T, crate::body::Content)>);
+
+impl<T: Answer> Answer for Guarded<T> {
+    fn refusal(&self) -> Option<Error> {
+        match &self.0 {
+            Ok((answer, _)) => answer.refusal(),
+            Err(error) => Some(error.clone()),
+        }
+    }
+}
+
+impl<T> Guarded<T> {
+    fn refused(
+        call: &'static str,
+        body: &Body,
+        held: &crate::body::BodyGuard<'_>,
+        selection: Option<(&crate::body::Content, T)>,
+    ) -> Option<Self> {
+        match selection {
+            Some((wanted, refusal)) if body.is_poisoned() || held.content() != *wanted => {
+                Some(Self(Ok((refusal, held.content()))))
+            }
+            None if body.is_poisoned() => Some(Self(Err(unfinished(call)))),
+            _ => None,
+        }
+    }
+}
+
 /// On a stale selection, return the caller's refusal under the lock before
 /// lending the B-rep for mutation. Otherwise return the content left by the edit.
-///
 ///
 /// # Errors
 /// As [`with_body`].
@@ -1227,21 +1256,16 @@ pub(crate) fn with_body_content<T: Answer>(
     if selection.is_none() && body.is_poisoned() {
         return Err(unfinished(call));
     }
-    let mut stale = false;
-    let mut left = None;
-    let r = run_on(call, &[("brep", body)], |k| {
+    run_on(call, &[("brep", body)], |k| {
         let mut b = body.lock();
-        // (not upstream) a retry that must find the body as its failed attempt left it
-        // ([`crate::body::expecting_unchanged`]) keeps nothing on a body changed since
-        let edits = b.edits();
-        let found = b.content();
-        if let Some((wanted, refusal)) = selection {
-            if found != *wanted || body.is_poisoned() {
-                left = Some(found);
-                return Ok(refusal);
-            }
+        if let Some(answer) = Guarded::refused(call, body, &b, selection) {
+            return Ok(answer);
         }
-        stale = crate::body::changed_since_expected(body, edits);
+        let edits = b.edits();
+        if crate::body::changed_since_expected(body, edits) {
+            return Ok(Guarded(Err(Error::ChangedMeanwhile)));
+        }
+        let found = b.content();
         // the kernel puts the body back on a refusal or a panic; the panic is caught again
         // here only to release the body before it goes on
         let log_before = k.blend_face_log.clone();
@@ -1251,7 +1275,7 @@ pub(crate) fn with_body_content<T: Answer>(
                 brep.with_rollback(
                     |br| f(k, br),
                     |result| {
-                        committed = kept(result) && !stale;
+                        committed = kept(result);
                         committed
                     },
                 )
@@ -1264,19 +1288,12 @@ pub(crate) fn with_body_content<T: Answer>(
         } else {
             crate::body::expected_change_kept(body);
         }
-        left = Some(b.content());
+        let left = b.content();
         drop(b);
         r.unwrap_or_else(|p| resume_unwind(p))
-    });
-    if stale {
-        return Err(Error::ChangedMeanwhile);
-    }
-    match (r, left) {
-        (Ok(v), Some(left)) => Ok((v, left)),
-        (Err(e), _) => Err(e),
-        // (an answer comes only out of the lock the content was read under)
-        (Ok(_), None) => Err(Error::Exception),
-    }
+            .map(|value| Guarded(Ok((value, left))))
+    })?
+    .0
 }
 
 /// [`with_body`] for an edit that proves its input and its result (a [`crate::Contract::Proved`]
@@ -1493,16 +1510,15 @@ pub(crate) fn read_held<T: Answer>(
     if selection.is_none() && body.is_poisoned() {
         return Err(unfinished(call));
     }
-    run_on(call, &[("brep", body)], |k| {
+    let answer = run_on(call, &[("brep", body)], |k| {
         read_locked(body, |b| {
-            if let Some((wanted, refusal)) = selection {
-                if body.is_poisoned() || b.content() != *wanted {
-                    return Ok(refusal);
-                }
+            if let Some(answer) = Guarded::refused(call, body, b, selection) {
+                return Ok(answer);
             }
-            f(k, b)
+            f(k, b).map(|value| Guarded(Ok((value, b.content()))))
         })
-    })
+    })?;
+    answer.0.map(|(value, _)| value)
 }
 
 /// Reads a body within a running kernel call. Release the unchanged body before sending

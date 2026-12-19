@@ -2178,9 +2178,14 @@ mod tests {
         });
         let after_other = body.edits_now();
         assert_ne!(after_other, expected);
+        let mut ran = false;
         let r: Result<()> = expecting_unchanged(&body, expected, || {
-            with_body("the retry", &body, |_, _| Ok(()))
+            with_body("the retry", &body, |_, _| {
+                ran = true;
+                Ok(())
+            })
         });
+        assert!(!ran, "a stale retry must not run");
         assert_eq!(r, Err(Error::ChangedMeanwhile));
         assert_eq!(
             body.edits_now(),

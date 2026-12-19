@@ -1109,25 +1109,24 @@ fn cancellation_after_turns_keeps_the_original_body() {
         .unwrap();
     let plate = crate::make_box([0.; 3], [40., 30., 6.]).unwrap();
     let selected = plate.content();
-    let token = crate::cancel::CancelToken::new();
-    TURNS_EDIT.with(|e| {
-        e.set(Some((TurnsEditAt::AfterTurns, |_| {
-            crate::cancel::current().unwrap().cancel();
-        })));
-    });
-    let got = crate::cancel::within(&token, || {
-        blend(
-            &plate,
-            Blend::Round,
-            &(0..12).collect::<Vec<_>>(),
-            &[3.],
-            &[],
-            Corners::Filled,
-        )
-    });
-    assert!(TURNS_EDIT.with(std::cell::Cell::take).is_none());
-    assert_eq!(plate.content(), selected);
-    assert!(matches!(got, Err(Error::Cancelled)), "{got:?}");
+    let all: Vec<_> = (0..12).collect();
+    for (step, radius) in [(TurnsEditAt::AfterTurns, 3.), (TurnsEditAt::AfterFit, 3.01)] {
+        let token = crate::cancel::CancelToken::new();
+        TURNS_EDIT.with(|e| {
+            e.set(Some((step, |_| {
+                crate::cancel::current().unwrap().cancel();
+            })));
+        });
+        let prior = (Some(Error::ChangedMeanwhile.failure_code("before")), None);
+        crate::session::failure_back(prior.clone());
+        let got = crate::cancel::within(&token, || {
+            blend(&plate, Blend::Round, &all, &[radius], &[], Corners::Filled)
+        });
+        assert!(TURNS_EDIT.with(std::cell::Cell::take).is_none());
+        assert_eq!(plate.content(), selected);
+        assert!(matches!(got, Err(Error::Cancelled)), "{got:?}");
+        assert_eq!(crate::session::failed_so_far(), prior, "radius {radius}");
+    }
 }
 
 #[test]
@@ -1187,7 +1186,13 @@ fn a_poisoned_selection_refuses_both_copy_orders() {
             Err(Error::Cancelled)
         ));
     });
+    let prior = crate::session::failed_so_far();
     assert!(matches!(plate.copy(), Err(Error::Internal(_))));
+    assert_eq!(crate::session::failed_so_far(), prior);
+    assert!(matches!(
+        plate.copy_with_order(&order),
+        Err(Error::Internal(_))
+    ));
     assert_eq!(
         native_places(&plate, &selected, None, &[0]),
         Err(Error::ChangedMeanwhile)
