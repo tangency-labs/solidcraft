@@ -368,7 +368,7 @@ fn face_seam(doc: &Document, name: &str) -> Option<f64> {
 /// point, and without this the second part's thread went on the first part's body.
 pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>, p: Vec3, ask: &ThreadAsk) -> Result<ThreadOn> {
     // The component's own bodies are searched first; the others only when none of its own has
-    // a face there (each body searched is tessellated).
+    // a face there (each body searched uses exact trimmed-face distances).
     let own = |b: &ModelBody| component.is_some_and(|c| b.component == c);
     let search = |want_own: bool| -> Vec<(usize, kernel::CylinderFace)> {
         st.bodies
@@ -753,7 +753,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
     let full_depth = (if ends[0] == End::Free { a + ease[0] } else { a }, if ends[1] == End::Free { b - ease[1] } else { b });
     if ask.modeled
         && !taper
-        && let Some(wall) = wall_cut_through(&mb.body, &cyl, if cyl.internal { r_hi } else { r_lo }, full_depth)
+        && let Some(wall) = wall_cut_through(&mb.body, &cyl, if cyl.internal { r_hi } else { r_lo }, full_depth)?
     {
         let m = &thread.designation;
         if !cyl.internal {
@@ -868,15 +868,13 @@ fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace) -> Option<(f64, 
             continue;
         }
         // Only faces on the same side of the cylinder (bore vs shaft) belong to the same thread.
-        let (chart, material_inward) = crate::sheet_surface_convert::cylinder_chart_with_side(body, &q, f, tol)?;
+        let (_, material_inward) = crate::sheet_surface_convert::cylinder_chart_with_side(body, &q, f, tol)?;
         if material_inward != !cyl.internal {
             continue;
         }
-        // The piece's extent along its own axis, from its outline in its own chart.
-        let (mut a, mut b) = (f64::INFINITY, f64::NEG_INFINITY);
-        for p in chart.outer.polyline(tol) {
-            (a, b) = (a.min(p.x), b.max(p.x));
-        }
+        // The kernel reads the B-rep boundary, including analytic extrema between vertices.
+        let extent = q.cylinder_axial_extent(f, body.tolerance())?;
+        let [a, b] = extent.range;
         let own = CylinderFace { axis_point: arr(origin), axis: arr(*axis), radius, material_toward_axis: !cyl.internal };
         let [x0, x1] = axial_range_in(&host, &own, [a, b]).ok()?;
         if x1 > x0 {
@@ -965,13 +963,13 @@ fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace) -> Option<(f64, 
 /// (#29912), a tube's bore wider than a shaft's groove reaches in to. The deepest cut one when
 /// several are; `None` when the wall stands clear of the groove wherever it runs. Only faces round
 /// the thread's own axis count: a cross hole or a slot the groove opens into leaves the wall round
-/// it standing.
-fn wall_cut_through(body: &kernel::Body, cyl: &kernel::CylinderFace, root: f64, along: (f64, f64)) -> Option<f64> {
+/// it standing. An uncertified candidate wall extent is refused: it cannot prove clearance.
+fn wall_cut_through(body: &kernel::Body, cyl: &kernel::CylinderFace, root: f64, along: (f64, f64)) -> Result<Option<f64>> {
     use kernel::midsurface::{CylinderFace, axial_range_in};
     if body.is_mesh() {
-        return None;
+        return Ok(None);
     }
-    let region = body.exact_bounds().ok()?;
+    let region = body.exact_bounds()?;
     let tol = (body.size() * 1e-6).max(1e-6);
     let gap_tol = tol * 100.0;
     let arr = |v: Vec3| [v.x, v.y, v.z];
@@ -992,14 +990,14 @@ fn wall_cut_through(body: &kernel::Body, cyl: &kernel::CylinderFace, root: f64, 
         // The far side of the wall: a hole's outside holds its material toward the axis, a
         // shaft's bore away from it.
         let query = q.get_or_insert_with(|| solidcraft_feature_sheet_metal::Query::of(body));
-        let Some((chart, material_inward)) = crate::sheet_surface_convert::cylinder_chart_with_side(body, query, f, tol) else { continue };
+        let Some((_, material_inward)) = crate::sheet_surface_convert::cylinder_chart_with_side(body, query, f, tol) else { continue };
         if material_inward != cyl.internal {
             continue;
         }
-        let (mut a, mut b) = (f64::INFINITY, f64::NEG_INFINITY);
-        for p in chart.outer.polyline(tol) {
-            (a, b) = (a.min(p.x), b.max(p.x));
-        }
+        // The same exact boundary query as the picked face: sampling the chart can miss
+        // an extremum between its vertices and change whether the wall overlaps the groove.
+        let Some(extent) = query.cylinder_axial_extent(f, body.tolerance()) else { continue };
+        let [a, b] = certified_wall_range(extent)?;
         let own = CylinderFace { axis_point: arr(origin), axis: arr(*axis), radius, material_toward_axis: material_inward };
         let Ok([x0, x1]) = axial_range_in(&host, &own, [a, b]) else { continue };
         if x1.min(along.1) - x0.max(along.0) <= gap_tol {
@@ -1009,7 +1007,16 @@ fn wall_cut_through(body: &kernel::Body, cyl: &kernel::CylinderFace, root: f64, 
             cut = Some(radius);
         }
     }
-    cut
+    Ok(cut)
+}
+
+/// A capped boundary query only covers the achieved range. It cannot prove a wall clear,
+/// even when that range misses the groove, so refuse before comparing axial overlap.
+fn certified_wall_range(extent: kernel::query::AxialExtent) -> Result<[f64; 2]> {
+    if !extent.within_tolerance {
+        return Err(DocError::Invalid("the wall's axial extent could not be certified, so a modelled thread could cut through it".into()));
+    }
+    Ok(extent.range)
 }
 
 /// The end of the face (0: its start, 1: its end) a thread of limited length starts at: the end
@@ -1031,9 +1038,11 @@ fn start_side(ends: &mut FaceEnds, from: Option<f64>, at: f64) -> Result<usize> 
         _ => {}
     }
     let third = (hi - lo) / 3.0;
-    if at - lo < third {
+    // Include the boundary: on a 6 mm face, z=2 is exactly one third.
+    // Mesh rounding previously put this valid pick just inside the interval.
+    if at - lo <= third {
         Ok(0)
-    } else if hi - at < third {
+    } else if hi - at <= third {
         Ok(1)
     } else {
         let alike = if ends.free(0)? { "both ends of the face are free" } else { "material goes on past both ends of the face" };
@@ -2355,6 +2364,18 @@ pub(super) fn replace_empty_trim_for_test(value: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_uncertified_wall_range_cannot_clear_a_modelled_thread() {
+        // Certification is required regardless of whether the achieved range overlaps
+        // the thread: unseen extrema could extend into its run.
+        for range in [[0.0, 1.0], [10.0, 11.0]] {
+            let extent = kernel::query::AxialExtent { range, within_tolerance: false };
+            let error = certified_wall_range(extent).unwrap_err().to_string();
+            assert!(error.contains("could not be certified"), "{error}");
+            assert_eq!(certified_wall_range(kernel::query::AxialExtent { within_tolerance: true, ..extent }).unwrap(), range);
+        }
+    }
 
     /// #28937 review: the box that tells two taps' groove tools apart, before they are joined
     /// without a check, reaches past the groove's root once a clearance moved it out (#4087). A
