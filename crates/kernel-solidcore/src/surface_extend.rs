@@ -270,7 +270,7 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
                 _ => body.size().max(1e-6) * REACH,
             };
             let grown = |notes: &mut Vec<ExtendNote>| match opts.limit {
-                ExtendLimit::Distance(d) => continued(body, at, &picked, d, ExtendMode::Natural, true).and_then(|(out, _, free, said)| {
+                ExtendLimit::Distance(d) => continued(body, at, &picked, d, ExtendMode::Natural, true).and_then(|(out, _, free, said, _)| {
                     crosses_nothing_now(&out, &free)?;
                     notes.extend(said);
                     Ok(alone(out))
