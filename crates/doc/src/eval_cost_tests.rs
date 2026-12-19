@@ -5591,6 +5591,248 @@ fn many_copies_cut_in_groups_leave_what_one_cut_leaves() {
     assert_eq!(names, one_names);
 }
 
+/// A 200 x 200 x 4 plate cut by one Combine with a cylinder of 2 mm radius through it at each of
+/// `centres` (the tools are separate bodies): the plate's volume, its face count and names, and the
+/// tools the cut was made with. `limit` is the most tools joined into one (None: as a design does).
+fn plate_cut_by_cylinders(centres: &[(f64, f64)], limit: Option<usize>) -> (f64, usize, Vec<String>, usize) {
+    plate_cut_by(centres.iter().map(|&(x, y)| cylinder_tool(x, y)).collect(), limit)
+}
+
+/// A cylinder tool of 2 mm radius standing through the 4 mm plate at (`x`, `y`).
+fn cylinder_tool(x: f64, y: f64) -> FeatureKind {
+    FeatureKind::Cylinder {
+        base: point_expr(Vec3::new(x, y, -1.0)),
+        axis: crate::dir_expr(Vec3::Z),
+        radius: "2".into(),
+        height: "6".into(),
+        operation: Operation::NewBody,
+        references: Vec::new(),
+    }
+}
+
+/// A box tool from `corner`, `size` long in x, y and z.
+fn box_tool(corner: Vec3, size: (f64, f64, f64)) -> FeatureKind {
+    FeatureKind::Box {
+        corner: point_expr(corner),
+        length: size.0.to_string().into(),
+        width: size.1.to_string().into(),
+        height: size.2.to_string().into(),
+        operation: Operation::NewBody,
+        centred: false,
+        turn: None,
+    }
+}
+
+/// [`plate_cut_by_cylinders`] with any tools, each a feature making its own body.
+fn plate_cut_by(tool_kinds: Vec<FeatureKind>, limit: Option<usize>) -> (f64, usize, Vec<String>, usize) {
+    if let Some(limit) = limit {
+        super::JOINED_TOOLS_LIMIT.with(|l| l.set(limit));
+    }
+    let mut doc = Document::new("drilled plate");
+    let plate = FeatureKind::Box {
+        corner: point_expr(Vec3::ZERO),
+        length: "200".into(),
+        width: "200".into(),
+        height: "4".into(),
+        operation: Operation::NewBody,
+        centred: false,
+        turn: None,
+    };
+    let plate = doc.add_feature(plate, Some("Plate")).unwrap();
+    let mut made = Vec::new();
+    for kind in tool_kinds {
+        made.push(doc.add_feature(kind, None).unwrap());
+    }
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let name_of = |id: u64| model.state().bodies.iter().find(|b| b.feature == id).unwrap().name.clone();
+    let (target, tools) = (name_of(plate), made.iter().map(|&id| name_of(id).into()).collect());
+    let combine = FeatureKind::Combine {
+        target: target.clone().into(),
+        tools,
+        operation: Operation::Cut,
+        keep_tools: false,
+        offset: None,
+        offset_edges: OffsetEdges::Sharp,
+        offset_faces: Vec::new(),
+        offset_radius: None,
+        placement: Vec::new(),
+    };
+    doc.add_feature(combine, Some("Drill")).unwrap();
+    let work = counted(|| model.evaluate(&doc));
+    super::JOINED_TOOLS_LIMIT.with(|l| l.set(super::MAX_JOINED_TOOLS));
+    assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
+    let st = model.state();
+    assert_eq!(st.bodies.len(), 1);
+    let mut names = crate::naming::face_names(&st.bodies[0]).to_vec();
+    names.sort();
+    (disc_volume(&model), st.bodies[0].body.face_count(), names, work.cut_tools)
+}
+
+/// Twelve tools on a diagonal, 4.243 mm apart with 4 mm across (so their boxes overlap while the
+/// tools are 0.243 mm apart), as they are placed.
+fn diagonal_tools() -> Vec<(f64, f64)> {
+    (0..12).map(|i| (10.0 + 3.0 * i as f64, 10.0 + 3.0 * i as f64)).collect()
+}
+
+/// The area two circles of radius 2 whose centres are 3 apart share: twice the segment cut off by
+/// their common chord, 2 r^2 acos(d / 2r) - (d / 2) sqrt(4 r^2 - d^2) = 8 acos(0.75) - 1.5 sqrt(7).
+const LENS_R2_D3: f64 = 1.813_247_015_910_439;
+
+/// A cut by many tools of which only a pair meets: the tools that meet no other are one tool of
+/// many pieces, one cut, and the pair is cut one tool at a time, so 12 + 2 tools are 3 cuts and
+/// not 14. The plate comes out as 14 cuts one at a time leave it (1e-9), and as the closed form:
+/// the plate less 12 cylinders and the union of two of them, a lens of area [`LENS_R2_D3`] shared.
+#[test]
+fn a_cut_by_many_tools_joins_those_apart_and_cuts_the_overlapping_pair_one_by_one() {
+    let mut centres = diagonal_tools();
+    // Two tools 3 mm apart (2 mm radius) overlap in a lens, far from the others.
+    centres.extend([(100.0, 100.0), (103.0, 100.0)]);
+    let (volume, faces, names, tools) = plate_cut_by_cylinders(&centres, None);
+    // With at most one tool joined, each is cut on its own (and none is counted as joined).
+    let (one_volume, one_faces, one_names, _) = plate_cut_by_cylinders(&centres, Some(1));
+    assert_eq!(tools, 3);
+    assert!((volume - one_volume).abs() <= 1e-9 * volume, "{volume} vs {one_volume}");
+    assert_eq!((faces, &names), (one_faces, &one_names));
+    let disc = std::f64::consts::PI * 4.0;
+    let removed = (12.0 * disc + 2.0 * disc - LENS_R2_D3) * 4.0;
+    let expected = 200.0 * 200.0 * 4.0 - removed;
+    assert!((volume - expected).abs() <= 1e-9 * expected, "{volume} vs {expected}");
+}
+
+/// 138 tools: 134 on a grid 15 mm apart, and two pairs that overlap. The pairs are cut one tool at
+/// a time and the 134 others are joined, so the plate loses the volume the closed form says
+/// and the cut is a handful of booleans, not 138 (the time of each is printed).
+#[test]
+fn a_cut_by_138_tools_with_two_overlapping_pairs_is_a_handful_of_cuts() {
+    let mut centres: Vec<(f64, f64)> = (0..134).map(|i| (10.0 + 15.0 * (i % 12) as f64, 10.0 + 15.0 * (i / 12) as f64)).collect();
+    centres.extend([(190.0, 100.0), (193.0, 100.0), (190.0, 150.0), (193.0, 150.0)]);
+    assert_eq!(centres.len(), 138);
+    let started = std::time::Instant::now();
+    let (volume, _, _, tools) = plate_cut_by_cylinders(&centres, None);
+    println!("138 tools: {tools} cuts, {:.2} s", started.elapsed().as_secs_f64());
+    // 134 tools of 4 mm across and two overlapping pairs; the groups of at most 32 tools are cut in
+    // turn: 5 groups of the 134, and the 4 tools of the pairs one by one.
+    assert_eq!(tools, 5 + 4);
+    let disc = std::f64::consts::PI * 4.0;
+    let removed = (134.0 * disc + 4.0 * disc - 2.0 * LENS_R2_D3) * 4.0;
+    let expected = 200.0 * 200.0 * 4.0 - removed;
+    assert!((volume - expected).abs() <= 1e-9 * expected, "{volume} vs {expected}");
+}
+
+/// Tools that all meet a neighbour are not joined: a chain of 10 tools each 3 mm from the next
+/// overlaps pair by pair, and is cut one tool at a time. Two tools that only touch (4 mm apart,
+/// 2 mm radius: tangent) are told from the tools apart too, and are cut one at a time. The
+/// volumes are the closed forms.
+#[test]
+fn tools_that_overlap_or_touch_are_cut_one_by_one() {
+    let chain: Vec<(f64, f64)> = (0..10).map(|i| (20.0 + 3.0 * i as f64, 20.0)).collect();
+    let (volume, _, _, tools) = plate_cut_by_cylinders(&chain, None);
+    assert_eq!(tools, 10);
+    let disc = std::f64::consts::PI * 4.0;
+    // Neighbours share a lens; tools two apart (6 mm) do not meet.
+    let removed = (10.0 * disc - 9.0 * LENS_R2_D3) * 4.0;
+    let expected = 200.0 * 200.0 * 4.0 - removed;
+    assert!((volume - expected).abs() <= 1e-9 * expected, "{volume} vs {expected}");
+
+    let mut centres = diagonal_tools();
+    centres.extend([(100.0, 150.0), (104.0, 150.0)]);
+    let (volume, faces, names, tools) = plate_cut_by_cylinders(&centres, None);
+    // With at most one tool joined, each is cut on its own (and none is counted as joined).
+    let (one_volume, one_faces, one_names, _) = plate_cut_by_cylinders(&centres, Some(1));
+    assert_eq!(tools, 3);
+    let expected = 200.0 * 200.0 * 4.0 - 14.0 * disc * 4.0;
+    assert!((volume - expected).abs() <= 1e-9 * expected, "{volume} vs {expected}");
+    assert!((volume - one_volume).abs() <= 1e-9 * volume, "{volume} vs {one_volume}");
+    assert_eq!((faces, &names), (one_faces, &one_names));
+}
+
+/// Tools that touch, whether at a corner, along an edge or a line, or over a face, are never read
+/// as apart: with the twelve diagonal tools that meet nothing, each kind of contact between two
+/// tools, or between a tool and the plate, leaves the plate as cuts one tool at a time leave it,
+/// its volume, faces and face names (#23696 reported a line contact read as apart losing a face).
+#[test]
+fn tools_in_any_kind_of_contact_leave_what_cuts_one_by_one_leave() {
+    let b = |x: f64, y: f64, z: f64, sx: f64, sy: f64, sz: f64| box_tool(Vec3::new(x, y, z), (sx, sy, sz));
+    let cases: Vec<(&str, Vec<FeatureKind>)> = vec![
+        ("boxes corner to corner", vec![b(100.0, 100.0, -1.0, 6.0, 6.0, 6.0), b(106.0, 106.0, -1.0, 6.0, 6.0, 6.0)]),
+        ("boxes face to face", vec![b(100.0, 100.0, -1.0, 6.0, 6.0, 6.0), b(106.0, 100.0, -1.0, 6.0, 6.0, 6.0)]),
+        ("boxes vertex only", vec![b(100.0, 100.0, -1.0, 6.0, 6.0, 3.0), b(106.0, 106.0, 2.0, 6.0, 6.0, 3.0)]),
+        ("box edge on box top edge", vec![b(100.0, 100.0, -1.0, 6.0, 6.0, 3.0), b(106.0, 100.0, 2.0, 6.0, 6.0, 3.0)]),
+        ("box on plate top", vec![b(100.0, 100.0, 4.0, 6.0, 6.0, 3.0)]),
+        ("box beside plate", vec![b(200.0, 100.0, -1.0, 6.0, 6.0, 6.0)]),
+        ("box on plate edge line", vec![b(200.0, 100.0, 4.0, 6.0, 6.0, 3.0)]),
+        ("box at plate corner", vec![b(200.0, 200.0, 4.0, 6.0, 6.0, 3.0)]),
+        ("blind box edge to through box", vec![b(100.0, 100.0, 2.0, 6.0, 6.0, 3.0), b(106.0, 100.0, -1.0, 6.0, 6.0, 3.0)]),
+        ("cylinder tangent to box face", vec![b(100.0, 100.0, -1.0, 6.0, 6.0, 6.0), cylinder_tool(108.0, 103.0)]),
+        ("cylinder tangent to box, blind", vec![b(100.0, 100.0, 2.0, 6.0, 6.0, 6.0), cylinder_tool(108.0, 103.0)]),
+        ("box pocket edge to pocket", vec![b(100.0, 100.0, 2.0, 6.0, 6.0, 3.0), b(106.0, 106.0, 2.0, 6.0, 6.0, 3.0)]),
+    ];
+    for (name, touching) in cases {
+        let mut kinds: Vec<FeatureKind> = diagonal_tools().into_iter().map(|(x, y)| cylinder_tool(x, y)).collect();
+        kinds.extend(touching);
+        let (volume, faces, names, _) = plate_cut_by(kinds.clone(), None);
+        let (one_volume, one_faces, one_names, _) = plate_cut_by(kinds, Some(1));
+        assert!((volume - one_volume).abs() <= 1e-9 * volume, "{name}: {volume} vs {one_volume}");
+        assert_eq!((faces, &names), (one_faces, &one_names), "{name}");
+    }
+}
+
+/// A tool of two pieces whose second piece crosses another tool is not apart from it, though
+/// their union also comes out in two pieces: the apart tests count the tools' pieces, both the
+/// pair test and the union of a whole group. Apart from every other tool, a tool of two pieces
+/// is still apart and joined with them.
+#[test]
+fn a_tool_of_two_pieces_crossing_another_is_not_apart_from_it() {
+    let piece = |x: f64| kernel::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 4.0, 4.0, 4.0)).unwrap();
+    let two = kernel::join_apart(&[piece(0.0), piece(20.0)]).unwrap().unwrap();
+    assert_eq!(two.material_region_count(), 2);
+    let crossing = piece(22.0);
+    assert!(!super::apart_by_union(&two, &crossing), "the second piece crosses the other tool");
+    assert!(super::apart_by_union(&two, &piece(10.0)), "a tool between its two pieces meets neither");
+    // With six tools far off: the union of the whole group does not take them as apart, and the
+    // pairs keep the two to be cut one by one.
+    let mut bodies = vec![two.clone(), crossing];
+    bodies.extend((0..6).map(|i| piece(100.0 + 10.0 * f64::from(i))));
+    assert!(!super::tools_clearly_apart(&bodies), "the group's union has a piece fewer than its tools have");
+    let (apart, meeting) = super::split_apart(&bodies).unwrap();
+    assert_eq!(meeting, [0, 1]);
+    assert_eq!(apart, [2, 3, 4, 5, 6, 7]);
+    // In place of the crossing tool, one between the two pieces: all of them are apart.
+    *bodies.get_mut(1).unwrap() = piece(10.0);
+    assert!(super::tools_clearly_apart(&bodies));
+}
+
+/// A tool that touches the plate only along a line is cut with the twelve diagonal tools as cuts
+/// one tool at a time cut it: the plate keeps every face.
+#[test]
+fn a_tool_touching_the_plate_along_a_line_leaves_what_cuts_one_by_one_leave() {
+    let mut kinds: Vec<FeatureKind> = diagonal_tools().into_iter().map(|(x, y)| cylinder_tool(x, y)).collect();
+    // A cylinder beside the plate, tangent to its x = 200 side along the line x = 200, y = 100.
+    kinds.push(cylinder_tool(202.0, 100.0));
+    let (volume, faces, names, _) = plate_cut_by(kinds.clone(), None);
+    let (one_volume, one_faces, one_names, _) = plate_cut_by(kinds, Some(1));
+    assert!((volume - one_volume).abs() <= 1e-9 * volume, "{volume} vs {one_volume}");
+    assert_eq!((faces, &names), (one_faces, &one_names));
+
+    // A cylinder lying along x on the plate's top face, touching it along the line y = 100, z = 4,
+    // with a through cylinder cutting across it, so the two tools meet.
+    let mut kinds: Vec<FeatureKind> = diagonal_tools().into_iter().map(|(x, y)| cylinder_tool(x, y)).collect();
+    kinds.push(FeatureKind::Cylinder {
+        base: point_expr(Vec3::new(120.0, 100.0, 6.0)),
+        axis: crate::dir_expr(Vec3::X),
+        radius: "2".into(),
+        height: "40".into(),
+        operation: Operation::NewBody,
+        references: Vec::new(),
+    });
+    kinds.push(cylinder_tool(140.0, 100.0));
+    let (volume, faces, names, _) = plate_cut_by(kinds.clone(), None);
+    let (one_volume, one_faces, one_names, _) = plate_cut_by(kinds, Some(1));
+    assert!((volume - one_volume).abs() <= 1e-9 * volume, "{volume} vs {one_volume}");
+    assert_eq!((faces, &names), (one_faces, &one_names));
+}
+
 /// A 60 x 60 x 3 plate cut through by one sketch of `n` x `n` separate 2 mm squares, 4 mm apart,
 /// with at most `shells` shells in one joined tool: the plate's volume, its face count and the
 /// extrude's error.
