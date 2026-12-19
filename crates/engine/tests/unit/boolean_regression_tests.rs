@@ -2190,8 +2190,16 @@ fn noncoplanar_face_extrude_review_edit_and_scope() {
         s.execute("solid.extrude", &p).unwrap();
         if scope == "participants" {
             assert!((volume(&s, "A") - 17_500.).abs() < 1e-6, "source A must not participate");
-            // B + top + right - B/top overlap: 40*20*5 + 25*20*10 + 10*20*35 - 25*20*5 = 13,500 mm³.
-            assert!((volume(&s, "B") - 13_500.).abs() < 1e-6);
+            // B (z 40..45) meets only the top prism (z 35..45); the right prism (x 25..35, z 0..35)
+            // touches the top one along an edge alone, so it stays a body of its own.
+            // B + top - B/top overlap: 40*20*5 + 25*20*10 - 25*20*5 = 6,500 mm³, and the right
+            // prism 10*20*35 = 7,000 mm³: 13,500 mm³ between them.
+            let bodies: Vec<_> =
+                s.model.state().bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).map(|m| m.volume).ok())).collect();
+            assert!((volume(&s, "B") - 6_500.).abs() < 1e-6, "B {} bodies {bodies:?}", volume(&s, "B"));
+            let others: Vec<f64> = bodies.iter().filter(|(n, _)| n != "A" && n != "B").filter_map(|(_, v)| *v).collect();
+            assert_eq!(others.len(), 1, "{bodies:?}");
+            assert!((others.iter().sum::<f64>() - 7_000.).abs() < 1e-6, "{bodies:?}");
         } else if distant {
             // B is 40*20*5, and neither extrusion can reach x=100.
             assert!((volume(&s, "B") - 4_000.).abs() < 1e-6);
