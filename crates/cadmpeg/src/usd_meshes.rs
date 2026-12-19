@@ -545,6 +545,7 @@ impl<'a> Reader<'a> {
                 corner_normals: corner_normals.into(),
                 fan_diagonals: Default::default(),
                 color: None,
+                placement: None,
             });
             self.body_looks.push(look);
             self.plan_bodies.push(slot);

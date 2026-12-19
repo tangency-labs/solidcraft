@@ -151,6 +151,7 @@ pub(crate) fn imported_box() -> Session {
                 color: Some([0.2, 0.5, 0.8]),
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
+                placement: None,
             }],
         },
         Some("Imported mesh"),

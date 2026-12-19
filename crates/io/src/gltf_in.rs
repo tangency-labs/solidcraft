@@ -793,6 +793,7 @@ impl<'d> Reader<'d, '_, '_> {
                 color: look.as_ref().map(Look::rgb),
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
+                placement: None,
             });
             self.looks.push(look);
             self.plan.bodies.push(slot);

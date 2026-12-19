@@ -283,6 +283,7 @@ fn mesh_box_session() -> Session {
                 color: None,
                 corner_normals: Default::default(),
                 fan_diagonals: Default::default(),
+                placement: None,
             }],
         },
         Some("Imported mesh"),
