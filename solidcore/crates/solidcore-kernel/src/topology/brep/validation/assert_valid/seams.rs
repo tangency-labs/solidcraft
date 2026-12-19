@@ -141,13 +141,13 @@ pub(super) fn surface_assert_valid(
 
 /// `sm_AssertTestFace32(this)` (`== TRUE`): no coincident vertices
 /// (`HasCoincidentVertices`). Face test 32, evaluated only at `SM_LEVEL_2` and above.
-pub(super) fn assert_test_face32(_k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
+pub(super) fn assert_test_face32(_k: &Kernel, b: &Brep, f: FaceId) -> Result<bool> {
     crate::topology::face::assert_tests::assert_test_face32(b, f)
 }
 
 /// `sm_AssertTestFace33(this)` (`== TRUE`): no coincident edges (`HasCoincidentEdges`).
 /// Face test 33, evaluated only at `SM_LEVEL_2` and above.
-pub(super) fn assert_test_face33(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
+pub(super) fn assert_test_face33(k: &Kernel, b: &Brep, f: FaceId) -> Result<bool> {
     crate::topology::face::assert_tests::assert_test_face33(k, b, f)
 }
 
