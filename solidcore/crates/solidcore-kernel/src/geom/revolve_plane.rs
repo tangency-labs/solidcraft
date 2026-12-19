@@ -63,6 +63,16 @@ pub enum ProfileSeg {
         /// Controls; entries past `n` are unused.
         p: [[f64; 2]; 10],
     },
+    /// Rational Bézier of degree `n` (at most 9) over `p[0..=n]` with positive weights
+    /// `w[0..=n]` (the rest unused).
+    Rational {
+        /// Degree.
+        n: u8,
+        /// Controls; entries past `n` are unused.
+        p: [[f64; 2]; 10],
+        /// Their weights; entries past `n` are unused.
+        w: [f64; 10],
+    },
 }
 
 /// Sketch frame: world point `origin + u axis_x + v axis_y`.
@@ -517,7 +527,60 @@ fn eval_scalar(seg: &ProfileSeg, aff: Aff, t: f64) -> f64 {
             }
             de_casteljau(c.get(..=degree).unwrap_or(c.as_slice()), t)
         }
+        ProfileSeg::Rational { n, p, w } => {
+            let (a, k) = rational_controls(aff, n, &p, &w);
+            let d = de_casteljau(&k, t);
+            if d > 0.0 && d.is_finite() {
+                de_casteljau(&a, t) / d
+            } else {
+                f64::NAN
+            }
+        }
     }
+}
+
+/// A rational piece's scalar `s = A / W` in homogeneous Bernstein form: `A_i = w_i s_i` and
+/// `W_i = w_i`, `i` in `0..=n` (`n` at most 9).
+fn rational_controls(aff: Aff, n: u8, p: &[[f64; 2]; 10], w: &[f64; 10]) -> (Vec<f64>, Vec<f64>) {
+    p.iter()
+        .zip(w)
+        .take(bezier_degree(n) + 1)
+        .map(|(q, k)| (aff.at_pt(*q) * k, *k))
+        .unzip()
+}
+
+/// `C(n, k)` for `n` at most 16: exact, each step an integer below `2^53`.
+fn binomial(n: usize, k: usize) -> f64 {
+    if k > n {
+        return 0.0;
+    }
+    (0..k.min(n - k)).fold(1.0, |v, i| v * (n - i) as f64 / (i + 1) as f64)
+}
+
+/// The numerator `N = A' W - A W'` of the derivative of `A / W` (degree `p`, both in Bernstein
+/// form), in Bernstein form of degree `2p - 2`. From `B_i' = B_i (i / t - (p - i) / (1 - t))`,
+/// `B_i' B_j - B_i B_j' = (i - j) B_i B_j / (t (1 - t))`, and `B_i B_j / (t (1 - t)) = C(p, i)
+/// C(p, j) / C(2p - 2, i + j - 1) B_(i+j-1)^(2p-2)` for `1 <= i + j <= 2p - 1`; pairing `(i, j)`
+/// with `(j, i)`, `N_k = Σ_(i > j, i + j = k + 1) (i - j) C(p, i) C(p, j) / C(2p - 2, k) (A_i
+/// W_j - A_j W_i)`. Its sign is the sign of the derivative wherever `W > 0`.
+fn rational_derivative_numerator(a: &[f64], w: &[f64]) -> Vec<f64> {
+    let p = a.len().min(w.len()).saturating_sub(1);
+    if p == 0 {
+        return Vec::new();
+    }
+    let m = 2 * p - 2;
+    (0..=m)
+        .map(|k| {
+            let sum: f64 = (0..=p)
+                .filter_map(|i| {
+                    let j = (k + 1).checked_sub(i).filter(|&j| j < i)?;
+                    let (ai, aj, wi, wj) = (a.get(i)?, a.get(j)?, w.get(i)?, w.get(j)?);
+                    Some((i - j) as f64 * binomial(p, i) * binomial(p, j) * (ai * wj - aj * wi))
+                })
+                .sum();
+            sum / binomial(m, k)
+        })
+        .collect()
 }
 
 fn eval_conic(sa: f64, sapex: f64, sb: f64, w: f64, t: f64) -> f64 {
@@ -561,6 +624,11 @@ fn critical_times(seg: &ProfileSeg, aff: Aff) -> Vec<f64> {
                 &derivative_controls(b.get(..=degree).unwrap_or(b.as_slice())),
                 &mut ts,
             );
+        }
+        // positive weights: no pole, the extremes are the derivative numerator's roots
+        ProfileSeg::Rational { n, p, w } => {
+            let (a, k) = rational_controls(aff, n, &p, &w);
+            push_roots(&rational_derivative_numerator(&a, &k), &mut ts);
         }
     }
     ts.retain(|t| t.is_finite() && (0.0..=1.0).contains(t));

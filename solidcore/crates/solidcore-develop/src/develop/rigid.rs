@@ -257,6 +257,17 @@ impl Rigid2 {
                 }
                 Seg2::Bezier { n: *n, p: moved }
             }
+            Seg2::Rational { n, p, w } => {
+                let mut moved = *p;
+                for q in moved.iter_mut().take(usize::from(*n) + 1) {
+                    *q = self.point(*q);
+                }
+                Seg2::Rational {
+                    n: *n,
+                    p: moved,
+                    w: *w,
+                }
+            }
         }
     }
 

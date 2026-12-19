@@ -369,7 +369,7 @@ fn derivative(s: &Seg2, t: f64) -> Vec2 {
             let (x, y) = (px / pw, py / pw);
             Vec2::new((dpx - x * dpw) / pw, (dpy - y * dpw) / pw)
         }
-        Seg2::Bezier { .. } => {
+        Seg2::Bezier { .. } | Seg2::Rational { .. } => {
             span(s).map_or(Vec2::new(f64::NAN, f64::NAN), |sp| span_derivative(&sp, t))
         }
     }
@@ -382,7 +382,9 @@ fn controls(s: &Seg2) -> Vec<Point2> {
         Seg2::Arc { .. } => Vec::new(),
         Seg2::Cubic { p0, p1, p2, p3 } => vec![p0, p1, p2, p3],
         Seg2::Conic { a, apex, b, .. } => vec![a, apex, b],
-        Seg2::Bezier { n, p } => p.get(..=usize::from(n)).unwrap_or(p.as_slice()).to_vec(),
+        Seg2::Bezier { n, p } | Seg2::Rational { n, p, .. } => {
+            p.get(..=usize::from(n)).unwrap_or(p.as_slice()).to_vec()
+        }
     }
 }
 
@@ -531,6 +533,15 @@ fn bezier(like: &Seg2, h: &[H2]) -> Option<Seg2> {
             }
             Some(Seg2::Bezier { n, p: q })
         }
+        // a rational piece keeps its weights: the homogeneous points' last coordinates
+        Seg2::Rational { n, p: old, w: old_w } => {
+            let (mut q, mut w) = (old, old_w);
+            for ((slot, weight), x) in q.iter_mut().zip(w.iter_mut()).zip(h) {
+                *slot = point_of(*x);
+                *weight = x[2];
+            }
+            Some(Seg2::Rational { n, p: q, w })
+        }
         _ => None,
     }
 }
@@ -568,7 +579,7 @@ fn split_at(s: &Seg2, t: f64) -> Option<(Seg2, Seg2)> {
             let (l, r) = split_span(&span(s)?, t);
             Some((conic(&l)?, conic(&r)?))
         }
-        Seg2::Cubic { .. } | Seg2::Bezier { .. } => {
+        Seg2::Cubic { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. } => {
             let (l, r) = split_span(&span(s)?, t);
             Some((bezier(s, &l)?, bezier(s, &r)?))
         }
@@ -586,7 +597,8 @@ fn reach(s: &Seg2) -> f64 {
         Seg2::Arc { radius, sweep, .. } => (radius * sweep).abs(),
         Seg2::Cubic { p0, p1, p2, p3 } => dist(p0, p1) + dist(p1, p2) + dist(p2, p3),
         Seg2::Conic { a, apex, b, .. } => dist(a, apex) + dist(apex, b),
-        Seg2::Bezier { n, p } => p
+        // a rational piece's too: with positive weights its de Casteljau steps cut corners
+        Seg2::Bezier { n, p } | Seg2::Rational { n, p, .. } => p
             .windows(2)
             .take(usize::from(n))
             .map(|w| match *w {
