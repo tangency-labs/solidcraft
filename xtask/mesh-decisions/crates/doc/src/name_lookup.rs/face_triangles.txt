@@ -1,1 +1,0 @@
-reads a face's mesh triangles for name lookup

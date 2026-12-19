@@ -1307,7 +1307,8 @@ impl FilletCorner {
                                     != eu2::is_convex_radial_sector(k, b, eu1_, 4, false, 0.0)?
                             {
                                 // a classification that fails is no Roll-over: the
-                                // refusal stands
+                                // refusal stands (a ledge, cusp or notch, #23148, is
+                                // noted and built in two passes)
                                 if let Some(noted) = roll_overs.as_mut() {
                                     match crate::blend::blend_corner::rollover::classify_roll_over(
                                         k,

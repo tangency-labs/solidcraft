@@ -1843,3 +1843,14 @@ fn the_ease_before_the_setbacks_keeps_its_error() {
     );
     assert_eq!(executive.error.code, 0);
 }
+
+#[test]
+fn a_geometric_limit_does_not_require_a_working_radius() {
+    let mut executive = state();
+    executive.error.code = FilletErrorType::NoRoom as i32;
+    executive.note_fit_radius(0.0, None, FitKind::Radius);
+    // The support curvature k = 2 gives 1/k = 0.5, independently of any trial build.
+    executive.fit_open_limit = 0.5;
+    assert_eq!(executive.fit_size().map(|fit| fit.size), Some(0.0));
+    assert_eq!(executive.fit_open_limit(), Some(0.5));
+}
