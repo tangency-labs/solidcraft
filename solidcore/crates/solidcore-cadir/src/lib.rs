@@ -717,7 +717,9 @@ impl<'a> Model<'a> {
         };
         let mut b = Builder {
             model: self,
-            asm: Assembly::new(tol, trims).anchoring_lines(),
+            asm: Assembly::new(tol, trims)
+                .anchoring_lines()
+                .cones_as_stored(),
             vertices: HashMap::new(),
             joined: HashMap::new(),
             edges: HashMap::new(),
