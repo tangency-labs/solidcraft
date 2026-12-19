@@ -197,7 +197,7 @@ fn open_in_form(s: &mut Session, p: &Value) -> Result<Value> {
     form.authoring_path = s.active_occurrence_path.clone();
     form.edit_face = Some(Box::new(crate::forms_prototype::EditFaceSource {
         body: model_name,
-        face: [at.x, at.y, at.z],
+        face: at.into(),
         count: [rows, cols],
         point_of,
         start,
@@ -224,8 +224,8 @@ pub(super) fn finish_in_form(s: &mut Session, name: Option<&Value>) -> Result<Va
         .enumerate()
         .filter_map(|(n, &id)| {
             let (now, then) = (placed.get(id)?, source.start.get(id)?);
-            let by = [now.x - then.x, now.y - then.y, now.z - then.z];
-            by.iter().any(|c| *c != 0.0).then(|| serde_json::json!({"at": [n / source.count[1], n % source.count[1]], "by": by}))
+            let by = *now - *then;
+            (by != Vec3::default()).then(|| serde_json::json!({"at": [n / source.count[1], n % source.count[1]], "by": by}))
         })
         .collect();
     if moves.is_empty() {
