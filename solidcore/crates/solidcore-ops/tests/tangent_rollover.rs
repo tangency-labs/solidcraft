@@ -8339,4 +8339,124 @@ mod strip_step {
             assert!(made.volume(1e-12).unwrap() < part.v0);
         }
     }
+
+    /// The four edges and a concave edge far from their corner (the foot of the upper block's
+    /// back, x = -10 at z = 31), rounded in one call. A concave edge's round adds material:
+    /// here 24 (1 - pi / 4) r^2, the spandrel of its quarter circle along the edge's 24 (the
+    /// side cuts both ends of the round at one slant). The body with a chain rounded alone
+    /// lacks it, so the intersection of the chains' bodies gave the body of the four edges
+    /// without that round: valid, 11.588 short at 1.5, no edge reported as left out. The
+    /// kernel plans nothing for a request with an edge that is not convex, and the rounds are
+    /// built as before the plan: at their corner that is the corner's own failure, the body
+    /// as it was. Whatever is built of such a request has every round asked for.
+    #[test]
+    fn two_rounds_past_a_smooth_edge_asked_with_a_concave_edge_never_lose_its_round() {
+        use solidcore::blend::fillet_solver::p5::is_concave_edge;
+        use solidcore::blend::joint_corner::plan;
+        use solidcore::query::api_queries::edge_closest_point;
+        use solidcore::Vec3;
+        const TANGENT: f64 = 0.034_906_585_039_886_59;
+        fixes();
+        let case = &OWN1_ALL[0];
+        let part = &OWN1;
+        let mut points = part.picks().to_vec();
+        points.push([-10.0, 8.0, 31.0]);
+        // the kernel's read: the corner is planned for the four edges, and not with the fifth
+        let (k, mut b) = common::kernel_copy(&body(part, Side::Convex));
+        let picked: Vec<_> = points
+            .iter()
+            .map(|p| {
+                let p = Vec3::new(p[0], p[1], p[2]);
+                let found: Vec<_> = b
+                    .edge_list()
+                    .iter()
+                    .copied()
+                    .filter(|&e| {
+                        edge_closest_point(&k, &b, e, p)
+                            .is_ok_and(|near| near.closest.distance < 1e-6)
+                    })
+                    .collect();
+                assert_eq!(found.len(), 1, "{p:?}");
+                found[0]
+            })
+            .collect();
+        for (i, &e) in picked.iter().enumerate() {
+            assert_eq!(is_concave_edge(&k, &mut b, e).unwrap(), i == 4, "edge {i}");
+        }
+        let four = plan(&k, &mut b, &picked[..4], &[case.r], TANGENT).unwrap();
+        assert_eq!(four.len(), 1);
+        let five = plan(&k, &mut b, &picked, &[case.r], TANGENT).unwrap();
+        assert!(five.is_empty(), "{five:?}");
+        // the rounds
+        let made = body(part, Side::Convex);
+        let edges: Vec<usize> = points.iter().map(|&p| edge_at(&made, p)).collect();
+        let got = blend(
+            &made,
+            Blend::Round,
+            &edges,
+            &[case.r; 5],
+            &[],
+            Corners::Filled,
+        );
+        let volume = made.volume(1e-12).unwrap();
+        match got {
+            Err(e) => assert_eq!(
+                volume.to_bits(),
+                part.v0.to_bits(),
+                "refused ({e:?}) with the body changed"
+            ),
+            Ok(blended) => {
+                let want = case.volume + 24.0 * (1.0 - PI / 4.0) * case.r * case.r;
+                assert!(
+                    (volume - want).abs() <= 1e-6,
+                    "volume {volume}, with the five rounds {want}: {:e} off, the concave round {:e}",
+                    volume - want,
+                    want - case.volume
+                );
+                assert!(made.check(CheckLevel::All).unwrap().is_valid());
+                assert_eq!(blended.dropped, [false; 5]);
+            }
+        }
+    }
+
+    /// The four edges and the wall's edge with the front of the upper block (x = 10, above the
+    /// step). That edge meets chain B at the top of the step in a corner that is not planned
+    /// (the third edge there, the step's with the front, is concave), which the blend builds
+    /// with the two rounded together. It is far from the planned corner, so the body is the
+    /// four edges' less what the fifth takes off the body with chain B alone:
+    /// V(A, B, G) = V(A, B) + V(B, G) - V(B), the last two as the blend builds them where
+    /// nothing is planned. Each chain took the first turn no chain of a planned corner with
+    /// it had taken, so the fifth edge was rounded on chain A's copy and chain B on the other,
+    /// and their corner was the two rounded apart, intersected: valid, no edge reported as
+    /// left out, 0.4576 more than this at 1.5. Chains that meet in a corner that is not
+    /// planned are rounded on one copy.
+    #[test]
+    fn a_round_meeting_a_planned_corner_s_chain_elsewhere_is_built_with_that_chain() {
+        fixes();
+        let case = &OWN1_ALL[0];
+        let part = &OWN1;
+        let picks = part.picks();
+        let front = [10.0, part.y_w, 0.5 * (part.z_top + part.z_hi)];
+        let volume_of = |points: &[[f64; 3]]| {
+            let b = body(part, Side::Convex);
+            let edges: Vec<usize> = points.iter().map(|&p| edge_at(&b, p)).collect();
+            let sizes = vec![case.r; edges.len()];
+            let blended = blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{points:?}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{points:?}");
+            assert!(blended.dropped.iter().all(|dropped| !dropped), "{points:?}");
+            assert!(blended.holes.is_empty(), "{points:?}");
+            b.volume(1e-12).unwrap()
+        };
+        let chain_b = volume_of(&picks[..2]);
+        let with_front = volume_of(&[picks[0], picks[1], front]);
+        assert!(with_front < chain_b);
+        let all = volume_of(&[picks[0], picks[1], picks[2], picks[3], front]);
+        let want = case.volume + with_front - chain_b;
+        assert!(
+            (all - want).abs() <= 1e-6,
+            "volume {all}, the four edges' less the fifth's share {want}: {:e} off",
+            all - want
+        );
+    }
 }

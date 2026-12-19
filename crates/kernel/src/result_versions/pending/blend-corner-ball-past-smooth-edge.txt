@@ -1,1 +1,1 @@
-blend: two rounds of one radius whose corner ball rests on a face past a smooth edge of their side are each chain's round alone, intersected, where they failed with status 1001 (#24318)
+blend: two rounds of one radius whose corner ball rests on a face past a smooth edge of their side, in a fillet whose edges are all convex, are each chain's round alone, intersected (chains that meet in another corner rounded together), where they failed with status 1001; with a concave edge in the fillet they fail as before (#24318)

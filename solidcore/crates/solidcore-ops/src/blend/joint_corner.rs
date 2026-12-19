@@ -5,11 +5,14 @@
 //! whether it holds ([`solidcore::blend::joint_corner`], whose note gives the construction).
 //! Where it holds, each chain is rounded alone on a copy of the body, where it ends at the
 //! vertex as an End past a smooth edge, and the body takes the intersection of the copies: the
-//! two rounds cut each other in their mitre. Nothing else is tried.
+//! two rounds cut each other in their mitre. Nothing else is tried. The intersection holds
+//! what the rounds take off and nothing a round adds, so the kernel plans only a request
+//! whose edges are all convex; chains that have a corner of their own, at a vertex without a
+//! planned corner, are rounded on one copy ([`turns_of`]).
 
 use solidcore::blend::blend_refusal::chains_among;
 use solidcore::blend::fillet_executive::session::BAND_CHAIN_TANGENCY;
-use solidcore::blend::joint_corner::{may_apply, plan, JointCorner};
+use solidcore::blend::joint_corner::{may_apply, meeting_elsewhere, plan, JointCorner};
 use solidcore::geom::attribute::{Attribute, AttributeHandle, Behavior};
 use solidcore::topology::{Brep, EdgeId};
 use solidcore::EntityRef;
@@ -55,17 +58,33 @@ fn no_new_failure(before: &[u32], after: &[u32]) -> bool {
     })
 }
 
-/// The refusal where the event holds and its construction does not build. A chain's own
-/// refusal as too large that names a size is the answer as it stands (the blend's own pass
-/// builds at it before naming it). Anything else is refused at the corner as too large, its
-/// corner not built, naming the radius under which the corner's ball rests on the vertex's
-/// own faces, less the fit margin, where the kernel's plan has it (built before it is named,
-/// too), with that bound.
+/// Whether `e` is the answer as it stands, whatever the corner: a stop ([`stops`]), or a
+/// refusal that is not of the size, which the blend's session passes on the same way: a
+/// surface not certified in the work its certificate is allowed
+/// ([`Error::BlendNotCertified`]: the budget decides it, not the geometry, and a smaller
+/// radius is not its remedy), or something the kernel does not build yet.
+fn stands(e: &Error) -> bool {
+    stops(e)
+        || matches!(
+            e,
+            Error::BlendNotCertified { .. } | Error::Unsupported(_) | Error::Unported(_)
+        )
+}
+
+/// The refusal where the event holds and its construction does not build. A cause that is
+/// the answer as it stands ([`stands`]) is passed on, and so is a chain's own refusal as too
+/// large that names a size (the blend's own pass builds at it before naming it). Anything
+/// else is refused at the corner as too large, its corner not built, naming as the estimate
+/// the radius under which the corner's ball rests on the vertex's own faces, less the fit
+/// margin, where the kernel's plan has it (built before it is named, too). That radius is
+/// where the corner stops being the vertex's own, not a bound of what fits: past it the
+/// rounds are built by this construction up to a radius the plan does not know, so the
+/// refusal carries no bound.
 fn refusal(corner: &JointCorner, cause: Option<Error>) -> Error {
-    if let Some(e @ Error::TooLarge { size, .. }) = cause {
-        if size > 0.0 {
-            return e;
-        }
+    match cause {
+        Some(e) if stands(&e) => return e,
+        Some(e @ Error::TooLarge { size, .. }) if size > 0.0 => return e,
+        _ => {}
     }
     Error::TooLarge {
         size: corner.own_fits.unwrap_or(0.0),
@@ -74,8 +93,79 @@ fn refusal(corner: &JointCorner, cause: Option<Error>) -> Error {
         face: None,
         why: Some(RoomReason::CornerNotBuilt),
         builds: false,
-        below: corner.own_below,
+        below: None,
     }
+}
+
+/// The turn of each asked edge: the copy of the body its round is built on. `chain_of` is
+/// the tangent chain of each edge, `planned` the two edges of each planned corner, `meet`
+/// the pairs of edges that meet at a vertex without a planned corner, `by_place` the edges in
+/// the body's own order.
+///
+/// Chains joined by `meet`, straight or through other chains, are one group: they have
+/// corners of their own, which are built with the rounds together, so a group takes one turn.
+/// The two chains of a planned corner are built apart, so their groups take different turns:
+/// each group the first turn that no group it has a planned corner with has taken, in the
+/// body's own order, so the turns do not depend on the order of selection.
+///
+/// `None` where a planned corner's two edges are in one group (of one chain, or of chains
+/// that also meet elsewhere): no turns build them both apart and together.
+fn turns_of(
+    chain_of: &[usize],
+    planned: &[[usize; 2]],
+    meet: &[[usize; 2]],
+    by_place: &[usize],
+) -> Option<Vec<usize>> {
+    let count = chain_of.len();
+    // each edge's group, named by the first edge in it: its chain's first, then merged
+    let mut group: Vec<usize> = chain_of
+        .iter()
+        .map(|chain| chain_of.iter().position(|c| c == chain).unwrap_or(0))
+        .collect();
+    for &[a, b] in meet {
+        let (ga, gb) = (group.get(a).copied()?, group.get(b).copied()?);
+        let (keep, gone) = (ga.min(gb), ga.max(gb));
+        for g in &mut group {
+            if *g == gone {
+                *g = keep;
+            }
+        }
+    }
+    let of = |i: usize| group.get(i).copied();
+    if planned
+        .iter()
+        .any(|&[a, b]| of(a).is_none() || of(b).is_none() || of(a) == of(b))
+    {
+        return None;
+    }
+    let mut turn_of: Vec<Option<usize>> = vec![None; count];
+    for &i in by_place {
+        if turn_of.get(i).copied()?.is_some() {
+            continue;
+        }
+        let mine = of(i)?;
+        let taken: Vec<usize> = planned
+            .iter()
+            .filter_map(|&[a, b]| {
+                let other = if of(a) == Some(mine) {
+                    b
+                } else if of(b) == Some(mine) {
+                    a
+                } else {
+                    return None;
+                };
+                turn_of.get(other).copied().flatten()
+            })
+            .collect();
+        // at most as many turns are taken as the group has planned corners, so one is free
+        let first = (0..=taken.len()).find(|t| !taken.contains(t))?;
+        for (slot, g) in turn_of.iter_mut().zip(&group) {
+            if *g == mine {
+                *slot = Some(first);
+            }
+        }
+    }
+    turn_of.into_iter().collect()
 }
 
 /// What [`build`] builds from: the copy of the body, each asked edge's place in its native
@@ -96,20 +186,23 @@ struct Laid<'a> {
 /// [`Blended::made`]. A cheap read of `body`'s topology ([`may_apply`]) comes first, so a
 /// round of any other edges costs no copy.
 ///
-/// The chains ([`chains_among`]) take turns so that the two chains of a planned corner are in
-/// different ones: each chain the first turn that no chain it meets so has taken, in the
-/// body's own edge order, so the turns do not depend on the order of selection. Chains that
-/// meet in a corner that is not planned stay in one turn, and that corner is built as before.
+/// The chains ([`chains_among`]) take turns ([`turns_of`]) so that the two chains of a planned
+/// corner are in different ones, and chains that meet in a corner that is not planned
+/// ([`meeting_elsewhere`]) are in one, where that corner is built as before.
 ///
 /// `None`, `body` untouched, only where the event does not hold: an index is past the edge
-/// list, or the kernel has no plan. Then the blend goes on as before.
+/// list, the kernel has no plan (it has none for a request with an edge that is not convex,
+/// whose round the intersection would lose), or no turns hold the plan (a planned corner
+/// between chains that also meet in a corner that is not). Then the blend goes on as before.
 ///
 /// # Errors
 /// Once the event holds, `body` untouched: [`Error::TooLarge`] ([`refusal`]) where a chain
 /// alone is refused, the intersection is not built, the rounds take nothing off, the result is
 /// not a solid that fails no test of the model check the body passes, or the blends' finish
-/// contract (the caller's judge with it) refuses it. A cancellation, and a session running
-/// out of fuel; [`Error::ChangedMeanwhile`] where another call changed `body` since the copy.
+/// contract (the caller's judge with it) refuses it. A turn's refusal that is not of the size
+/// as it stands ([`stands`]): [`Error::BlendNotCertified`], and what the kernel does not
+/// build yet. A cancellation, and a session running out of fuel;
+/// [`Error::ChangedMeanwhile`] where another call changed `body` since the copy.
 pub(super) fn rounds_meeting_past_a_joint(
     body: &Body,
     asked: Asked<'_>,
@@ -152,6 +245,7 @@ pub(super) fn rounds_meeting_past_a_joint(
             return Ok(Ok(None));
         }
         let chain_of = chains_among(k, b, &picked, BAND_CHAIN_TANGENCY)?;
+        let meet = meeting_elsewhere(b, &picked, &corners)?;
         // each corner's two edges by their places in the asking
         let mut pairs = Vec::new();
         for corner in &corners {
@@ -168,51 +262,24 @@ pub(super) fn rounds_meeting_past_a_joint(
             .map(|e| native.iter().position(|n| n == e))
             .collect();
         let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
-        Ok(Ok::<_, Error>(
-            places.map(|places| (corners, pairs, chain_of, places, expect)),
-        ))
+        Ok(Ok::<_, Error>(places.map(|places| {
+            (corners, pairs, chain_of, meet, places, expect)
+        })))
     })??;
-    let Some((corners, pairs, chain_of, places, expect)) = planned else {
+    let Some((corners, pairs, chain_of, meet, places, expect)) = planned else {
         return Ok(None);
     };
     let Some(first_corner) = corners.first() else {
         return Ok(None);
     };
-    let chain = |i: usize| chain_of.get(i).copied().unwrap_or(i);
-    // two edges of one chain have no corner of two rounds between them
-    if pairs.iter().any(|&[a, b]| chain(a) == chain(b)) {
+    if chain_of.len() != edges.len() {
         return Ok(None);
     }
     let mut by_place: Vec<usize> = (0..edges.len()).collect();
     by_place.sort_unstable_by_key(|&i| places.get(i).copied().unwrap_or(usize::MAX));
-    let mut turn_of: Vec<Option<usize>> = vec![None; edges.len()];
-    for &i in &by_place {
-        if turn_of.get(i).copied().flatten().is_some() {
-            continue;
-        }
-        let members: Vec<usize> = (0..edges.len()).filter(|&j| chain(j) == chain(i)).collect();
-        let taken: Vec<usize> = pairs
-            .iter()
-            .filter_map(|&[a, b]| {
-                let other = if members.contains(&a) {
-                    b
-                } else if members.contains(&b) {
-                    a
-                } else {
-                    return None;
-                };
-                turn_of.get(other).copied().flatten()
-            })
-            .collect();
-        // at most as many turns are taken as the chain has planned corners, so one is free
-        let first = (0..=taken.len()).find(|t| !taken.contains(t));
-        for j in members {
-            if let (Some(slot), Some(first)) = (turn_of.get_mut(j), first) {
-                *slot = Some(first);
-            }
-        }
-    }
-    let turn_of: Vec<usize> = turn_of.into_iter().map(|t| t.unwrap_or(0)).collect();
+    let Some(turn_of) = turns_of(&chain_of, &pairs, &meet, &by_place) else {
+        return Ok(None);
+    };
     let turns = turn_of.iter().max().map_or(0, |&t| t.saturating_add(1));
     // from here the event holds: this is the rounds' one construction, and where it does not
     // build that is the answer
@@ -226,7 +293,6 @@ pub(super) fn rounds_meeting_past_a_joint(
     };
     let (out, made) = match build(laid, options, expect) {
         Ok(Some(built)) => built,
-        Err(e) if stops(&e) => return Err(e),
         Ok(None) => return Err(refusal(first_corner, None)),
         Err(e) => return Err(refusal(first_corner, Some(e))),
     };
@@ -369,4 +435,151 @@ fn build(
         return Ok(None);
     }
     Ok(Some((out, made)))
+}
+
+#[cfg(test)]
+mod tests {
+    use solidcore::topology::{FaceId, VertexId};
+    use solidcore::Vec3;
+
+    use super::*;
+
+    /// Edges 0 and 1 are chain B, edges 2 and 3 chain A, and their corner is planned: two
+    /// turns, in the body's own order whatever the order asked in.
+    #[test]
+    fn the_chains_of_a_planned_corner_take_different_turns() {
+        let chains = [0, 0, 2, 2];
+        let planned = [[1, 2]];
+        assert_eq!(
+            turns_of(&chains, &planned, &[[0, 1], [2, 3]], &[0, 1, 2, 3]),
+            Some(vec![0, 0, 1, 1])
+        );
+        assert_eq!(
+            turns_of(&chains, &planned, &[], &[3, 2, 1, 0]),
+            Some(vec![1, 1, 0, 0])
+        );
+    }
+
+    /// A chain that meets one of a planned corner's chains at another vertex has a corner of
+    /// its own with it there, built with the two rounded together: it takes that chain's
+    /// turn, wherever it lies in the body's order. Taking each chain the first free turn put
+    /// it (edge 4, first in the body's order here) in turn 0 and the chain it meets (edges 2
+    /// and 3, last) in turn 1, so their corner was the intersection of the two rounded apart.
+    #[test]
+    fn chains_that_meet_at_a_corner_that_is_not_planned_take_one_turn() {
+        let chains = [0, 0, 2, 2, 4];
+        let planned = [[1, 2]];
+        let meet = [[3, 4]];
+        let turns = turns_of(&chains, &planned, &meet, &[4, 0, 1, 2, 3]).unwrap();
+        assert_eq!(turns, [1, 1, 0, 0, 0]);
+        let turns = turns_of(&chains, &planned, &meet, &[0, 1, 2, 3, 4]).unwrap();
+        assert_eq!(turns, [0, 0, 1, 1, 1]);
+        // through a third chain too: 5 meets 4, which meets 3
+        let chains = [0, 0, 2, 2, 4, 5];
+        let meet = [[3, 4], [4, 5]];
+        let turns = turns_of(&chains, &planned, &meet, &[5, 0, 1, 2, 3, 4]).unwrap();
+        assert_eq!(turns, [1, 1, 0, 0, 0, 0]);
+        // a chain that meets none has no corner: the first turn
+        let chains = [0, 0, 2, 2, 4];
+        let turns = turns_of(&chains, &planned, &[], &[0, 1, 2, 3, 4]).unwrap();
+        assert_eq!(turns, [0, 0, 1, 1, 0]);
+    }
+
+    /// No turns hold a planned corner between chains that are also built together: of one
+    /// chain, or meeting at another vertex, straight or through a third chain.
+    #[test]
+    fn a_planned_corner_within_one_group_has_no_turns() {
+        assert_eq!(turns_of(&[0, 0], &[[0, 1]], &[], &[0, 1]), None);
+        assert_eq!(turns_of(&[0, 1], &[[0, 1]], &[[0, 1]], &[0, 1]), None);
+        assert_eq!(
+            turns_of(&[0, 1, 2], &[[0, 1]], &[[0, 2], [2, 1]], &[0, 1, 2]),
+            None
+        );
+        // an index past the edges is no plan either
+        assert_eq!(turns_of(&[0, 1], &[[0, 2]], &[], &[0, 1]), None);
+        assert_eq!(turns_of(&[0, 1], &[[0, 1]], &[[0, 2]], &[0, 1]), None);
+    }
+
+    /// Three chains with planned corners between each two take three turns.
+    #[test]
+    fn three_chains_planned_two_by_two_take_three_turns() {
+        let turns = turns_of(&[0, 1, 2], &[[0, 1], [1, 2], [0, 2]], &[], &[2, 1, 0]).unwrap();
+        assert_eq!(turns, [2, 1, 0]);
+    }
+
+    fn corner() -> JointCorner {
+        JointCorner {
+            vertex: VertexId::from_index(1),
+            at: Vec3::new(15.0, 20.0, 31.0),
+            edges: [EdgeId::from_index(1), EdgeId::from_index(2)],
+            radius: 2.7,
+            centre: Vec3::new(12.3, 18.0, 29.9),
+            foot: Vec3::new(12.3, 20.5, 28.8),
+            face: FaceId::from_index(1),
+            own_below: Some(1.25),
+            own_fits: Some(1.249),
+        }
+    }
+
+    /// A turn whose surface is not certified in its certificate's work is refused as that,
+    /// with its counts: the budget decides it, and it is not a refusal of the size. So is
+    /// what the kernel does not build yet, and a stop.
+    #[test]
+    fn a_turn_s_refusal_that_is_not_of_the_size_is_passed_on() {
+        let not_certified = Error::BlendNotCertified {
+            halvings: 499,
+            stations: 523,
+        };
+        assert_eq!(
+            refusal(&corner(), Some(not_certified.clone())),
+            not_certified
+        );
+        for e in [
+            Error::Unsupported("a round the kernel does not build"),
+            Error::Unported("SmFilletCorner::Compute"),
+            Error::Cancelled,
+            Error::ChangedMeanwhile,
+        ] {
+            assert_eq!(refusal(&corner(), Some(e.clone())), e);
+        }
+    }
+
+    /// A chain's refusal as too large that names a size is the answer; a failure that names
+    /// none is the corner's: too large, its corner not built, naming the radius under which
+    /// the corner is the vertex's own as the estimate, and no bound, since larger radii are
+    /// built by the construction (the transition is not where the rounds stop fitting).
+    #[test]
+    fn a_corner_that_does_not_build_is_refused_naming_an_estimate_and_no_bound() {
+        let named = Error::TooLarge {
+            size: 2.59,
+            kind: FitKind::Radius,
+            at: None,
+            face: None,
+            why: None,
+            builds: true,
+            below: Some(2.6),
+        };
+        assert_eq!(refusal(&corner(), Some(named.clone())), named);
+        let want = Error::TooLarge {
+            size: 1.249,
+            kind: FitKind::Radius,
+            at: Some([15.0, 20.0, 31.0]),
+            face: None,
+            why: Some(RoomReason::CornerNotBuilt),
+            builds: false,
+            below: None,
+        };
+        assert_eq!(refusal(&corner(), None), want);
+        assert_eq!(refusal(&corner(), Some(Error::NoEffect)), want);
+        let unnamed = Error::TooLarge {
+            size: 0.0,
+            kind: FitKind::Radius,
+            at: None,
+            face: None,
+            why: None,
+            builds: false,
+            below: None,
+        };
+        assert_eq!(refusal(&corner(), Some(unnamed)), want);
+    }
 }

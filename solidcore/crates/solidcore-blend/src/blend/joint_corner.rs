@@ -27,6 +27,18 @@
 //! |----------|-------------------------------------------------------------------------|
 //! | [`plan`] | each vertex of the picked edges where the corner ball rests beyond the vertex's own faces, with the ball |
 //! | [`may_apply`] | whether [`plan`] can plan anything, from the topology and the faces' classes alone |
+//! | [`meeting_elsewhere`] | the picked edges that meet at a vertex without a planned corner, whose rounds are built together |
+//!
+//! **What the intersection holds.** `B_a ∩ B_b` is the body less what either round takes off:
+//! it keeps what a round removes and loses what a round adds. A round of a concave edge adds
+//! material, which the body rounded on another chain alone does not have, so the intersection
+//! would give the body without that round. Nothing is planned for a request with a picked
+//! edge, at the corner or anywhere else on the body, that is not convex or bounds no
+//! material: such a request is blended as before. Two picked edges that meet at a vertex
+//! without a planned corner have a corner of their own there, which is the rounds built
+//! together and not their intersection (three rounds at a convex vertex meet in a patch the
+//! ball rests in, where the three bodies' intersection keeps a tip): [`meeting_elsewhere`]
+//! names them, for the caller to build them on one copy.
 //!
 //! **What is planned.** A vertex with exactly two picked edges, of one radius, both convex
 //! and neither closed; exactly one other edge at the vertex that is not smooth, convex,
@@ -523,6 +535,9 @@ pub fn may_apply(k: &Kernel, b: &Brep, picked: &[EdgeId], sizes: &[f64]) -> Resu
 /// where there is none. The body's geometry is not changed (classifying a point in a face
 /// builds what the face lacks of its trims).
 ///
+/// Nothing is planned, whatever the corners, where a picked edge is not convex or bounds no
+/// material (module docs, "What the intersection holds").
+///
 /// # Errors
 /// Cancellation, and failures reading the B-rep, testing an edge's tangency or convexity or
 /// classifying a point in a face.
@@ -559,12 +574,58 @@ pub fn plan(
             }
         }
     }
+    if corners.is_empty() {
+        return Ok(corners);
+    }
+    // the construction intersects the bodies of the chains rounded alone, which holds only
+    // what the rounds take off: a round that adds material (a concave edge's) would be lost
+    for &e in picked {
+        if !edge_bounds_material(b, e)? || is_concave_edge(k, b, e)? {
+            return Ok(Vec::new());
+        }
+    }
     Ok(corners)
+}
+
+/// The picked edges that meet at a vertex where no corner of `corners` is, two by two by
+/// their places in `picked`: the first picked edge at the vertex with each other one there.
+/// The rounds of two such edges are built together, with the corner they have at that vertex
+/// (module docs, "What the intersection holds"); two edges of one chain meet so where one
+/// runs on into the other.
+///
+/// # Errors
+/// Failures reading the B-rep.
+pub fn meeting_elsewhere(
+    b: &Brep,
+    picked: &[EdgeId],
+    corners: &[JointCorner],
+) -> Result<Vec<[usize; 2]>> {
+    let mut first_at: Vec<(VertexId, usize)> = Vec::new();
+    let mut pairs = Vec::new();
+    for (i, &e) in picked.iter().enumerate() {
+        let (start, end) = edge::start_end_vertices(b, e)?;
+        let ends = if start == end {
+            [start, None]
+        } else {
+            [start, end]
+        };
+        for v in ends.into_iter().flatten() {
+            if corners.iter().any(|corner| corner.vertex == v) {
+                continue;
+            }
+            match first_at.iter().find(|(seen, _)| *seen == v) {
+                Some(&(_, first)) => pairs.push([first, i]),
+                None => first_at.push((v, i)),
+            }
+        }
+    }
+    Ok(pairs)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blend::fillet_exact::BlendQuadric;
 
     #[test]
     fn the_line_of_two_planes_lies_on_both() {

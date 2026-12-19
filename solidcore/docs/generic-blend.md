@@ -773,12 +773,21 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   share, the skin walked outward a ring of faces at a time to the face that holds the
   contact; the ball is inside the body, so only edges that bound material are planned, and
   a sheet's rounds, whose edges bound none, are built as before); ops rounds each chain on a
-  copy of the body and intersects the copies. Where a
-  chain alone is refused naming a size, that is the refusal; otherwise the corner is refused
-  as too large, naming the radius under which the ball rests on the vertex's own faces. Tests:
+  copy of the body and intersects the copies. The intersection keeps what a round takes off
+  and would lose what a round adds, so nothing is planned for a request with an edge that is
+  not convex, anywhere on the body: it is built as before. Chains that meet at a vertex
+  without a planned corner have a corner of their own there and are rounded on one copy; a
+  planned corner between two chains that also meet so is not planned
+  (`turns_of` in `solidcore-ops/src/blend/joint_corner.rs`). Where a
+  chain alone is refused naming a size, that is the refusal; a surface not certified in its
+  certificate's work is refused as that; otherwise the corner is refused as too large, naming
+  as its estimate the radius under which the ball rests on the vertex's own faces, and no
+  bound, since the construction builds larger radii. Tests:
   `two_rounds_whose_corner_ball_rests_past_a_smooth_edge_cross_in_their_mitre` and its
-  neighbours in `solidcore-ops/tests/tangent_rollover.rs`, and
-  `two_rounds_meeting_at_a_sheet_s_corner_are_not_planned_and_build_as_before` there for a
+  neighbours in `solidcore-ops/tests/tangent_rollover.rs`,
+  `two_rounds_past_a_smooth_edge_asked_with_a_concave_edge_never_lose_its_round` there for a
+  concave edge, and
+  `two_rounds_meeting_at_a_sheet_s_corner_are_not_planned_and_build_as_before` for a
   sheet. Rails that cross only
   past the vertex along one edge, or behind it along both, are refused without being told
   apart.
@@ -1237,7 +1246,7 @@ certificate), `fillet_solver` (the trace and the §3.3 checks), `fillet_overflow
 | [#2403](https://github.com/tangency-labs/solidcore/issues/2403) | a tangent chain over an earlier round's curved end curve fails |
 | [#2404](https://github.com/tangency-labs/solidcore/issues/2404) | building near a refusal's size bound fails |
 | [#2405](https://github.com/tangency-labs/solidcore/issues/2405) | follow-ups: refitted frames, exact plane∩cylinder/torus edges, pcurves, untested paths |
-| [#2406](https://github.com/tangency-labs/solidcore/issues/2406) | a rail that rolls over a tangent edge before a smooth-vertex End. Built by the plan for one chain onto a plane where the end face meets the ball section at each smooth edge once or not at all, and for the corner of two chains of one radius past such an edge, each chain built alone and the two intersected (`blend/joint_corner.rs`). Open: an end face that crosses such a section twice; a chain's second such event (its end face reaching the section after next); a corner of two chains of two radii, or with a round on the edge between them; chamfers; reached faces that are not planes and a second crossing onto another surface; one owner for the plan and the rail recovery |
+| [#2406](https://github.com/tangency-labs/solidcore/issues/2406) | a rail that rolls over a tangent edge before a smooth-vertex End. Built by the plan for one chain onto a plane where the end face meets the ball section at each smooth edge once or not at all, and for the corner of two chains of one radius past such an edge, each chain built alone and the two intersected, in a request whose edges are all convex (`blend/joint_corner.rs`; the intersection keeps what a round takes off and would lose what a concave edge's round adds). Open: an end face that crosses such a section twice; a chain's second such event (its end face reaching the section after next); a corner of two chains of two radii, or with a round on the edge between them; such a corner in a request that also rounds a concave edge, or between chains that meet in another corner too; chamfers; reached faces that are not planes and a second crossing onto another surface; one owner for the plan and the rail recovery |
 | [#2388](https://github.com/tangency-labs/solidcore/issues/2388) | the definition kept through SolidCraft's record: a reopened or split round is solved on S |
 
 ## 7. Case gallery
