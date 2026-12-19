@@ -4,8 +4,8 @@
 
 use std::sync::Arc;
 
+use cad_mesh::Mesh;
 use cad_values::Vec3;
-use solidcore_tess::Mesh;
 
 use crate::SceneAnalysis;
 use crate::hatch::{HATCH_COLOURS, Hatch};
@@ -144,6 +144,10 @@ pub struct Scene {
     pub part_hatch: Option<[Rgb; HATCH_COLOURS]>,
     /// A surface analysis shading the meshes (zebra, draft, curvature map, ...).
     pub analysis: Option<SceneAnalysis>,
+    /// How many times the picture's pixels each way a GPU picture is drawn before it is filtered
+    /// down (the viewport's Supersampling): 1 (off) or 2; `None`: the renderer's default (2 on a
+    /// hardware GPU, 1 on a software one). The CPU rasterizer ignores it.
+    pub supersample: Option<u32>,
 }
 
 /// The most planes a section cuts with: the viewport shader's fixed array of clip planes.

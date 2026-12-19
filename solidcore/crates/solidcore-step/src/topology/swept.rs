@@ -659,6 +659,7 @@ fn offset(s: BSurface, d: f64, tol: f64) -> R<BSurface> {
             }
             BSurface::Torus { frame, major_radius, minor_radius: r, tube_start }
         }
+        BSurface::PlacedRevolution { .. } if d == 0.0 => s,
         BSurface::Spline { .. } | BSurface::RationalSpline { .. } => spline_offset(&s, d, tol)?,
         _ => return Err(unsupported("an OFFSET_SURFACE of a spline or swept surface")),
     })
@@ -715,7 +716,7 @@ fn spline_offset(s: &BSurface, d: f64, tol: f64) -> R<BSurface> {
 /// over `ext` is read as that plane.
 pub(super) fn map_surface(s: &Surface, ext: &Extent, tol: f64) -> R<(BSurface, bool)> {
     let mut reversed = false;
-    let s = map_surface_in(s, ext, tol, 0, &mut reversed)?;
+    let s = map_surface_in(s, ext, tol, 0, &mut reversed, true)?;
     Ok((s, reversed))
 }
 
@@ -915,7 +916,7 @@ fn canonical(s: &Surface, reversed: &mut bool) -> Option<BSurface> {
             }
             // STEP's normal is the profile's tangent × the vector: out of the axis when the
             // vector runs along the circle's axis.
-            *reversed = d.dot(n) < 0.0;
+            *reversed ^= d.dot(n) < 0.0;
             Some(BSurface::Cylinder { frame: frame(position), radius: *radius })
         }
         Surface::Revolution { axis, .. } => {
@@ -936,7 +937,7 @@ fn canonical(s: &Surface, reversed: &mut bool) -> Option<BSurface> {
             let (cx, cy) = (v3(position.ref_direction), v3(position.y()));
             let at = centre + cx * *radius;
             let step_normal = k.cross(at - o).cross(cy * *radius);
-            *reversed = step_normal.dot(cx) < 0.0;
+            *reversed ^= step_normal.dot(cx) < 0.0;
             Some(BSurface::Torus {
                 frame: solidcore_record::brep::Frame { origin: p3(foot), x_axis: p3(x), y_axis: p3(k.cross(x)) },
                 major_radius: big,
@@ -948,7 +949,7 @@ fn canonical(s: &Surface, reversed: &mut bool) -> Option<BSurface> {
     }
 }
 
-fn map_surface_in(s: &Surface, ext: &Extent, tol: f64, depth: usize, reversed: &mut bool) -> R<BSurface> {
+fn map_surface_in(s: &Surface, ext: &Extent, tol: f64, depth: usize, reversed: &mut bool, recognise_bspline: bool) -> R<BSurface> {
     if depth > MAX_NESTING {
         return Err("surfaces nested too deeply".into());
     }
@@ -977,14 +978,36 @@ fn map_surface_in(s: &Surface, ext: &Extent, tol: f64, depth: usize, reversed: &
         Surface::DegenerateTorus { position, major_radius, minor_radius, .. } => {
             return torus_revolved(position, *major_radius, *minor_radius, ext);
         }
-        Surface::BSpline(b) => super::map_bspline_surface(b)?,
-        Surface::RectangularTrimmed { basis, .. } => map_surface_in(basis, ext, tol, depth + 1, reversed)?,
+        Surface::BSpline(b) => {
+            let mapped = super::map_bspline_surface(b)?;
+            if recognise_bspline && let Some((recognised, flip)) = crate::kernel::recognise_revolved_bspline(&mapped)? {
+                *reversed ^= flip;
+                recognised
+            } else {
+                mapped
+            }
+        }
+        Surface::RectangularTrimmed { basis, u_sense, v_sense, .. } => {
+            let b = map_surface_in(basis, ext, tol, depth + 1, reversed, recognise_bspline)?;
+            *reversed ^= *u_sense != *v_sense;
+            b
+        }
         Surface::Revolution { profile, axis } => revolution(profile, axis, ext)?,
         Surface::Extrusion { profile, direction, magnitude } => extrusion(profile, *direction, *magnitude, ext)?,
         Surface::Offset { basis, distance, .. } => {
-            // Along STEP's normal: the record's, or its opposite.
-            let b = map_surface_in(basis, ext, tol, depth + 1, reversed)?;
-            offset(b, if *reversed { -*distance } else { *distance }, tol)?
+            // Along STEP's normal: the record's, or its opposite. If a rational B-spline basis
+            // recognised as `PlacedRevolution` is offset by a non-zero distance, fall back to
+            // offsetting the original B-spline so previously-supported offsets are never refused.
+            let mut rev = *reversed;
+            let b = map_surface_in(basis, ext, tol, depth + 1, &mut rev, recognise_bspline)?;
+            let d = if rev { -*distance } else { *distance };
+            if recognise_bspline && d != 0.0 && matches!(b, BSurface::PlacedRevolution { .. }) {
+                let raw = map_surface_in(basis, ext, tol, depth + 1, reversed, false)?;
+                offset(raw, if *reversed { -*distance } else { *distance }, tol)?
+            } else {
+                *reversed = rev;
+                offset(b, d, tol)?
+            }
         }
     })
 }

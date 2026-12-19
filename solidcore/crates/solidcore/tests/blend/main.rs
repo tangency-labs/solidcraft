@@ -13,12 +13,16 @@
 // Each file keeps the `#[path]` support modules it had as a binary of its own.
 #![allow(clippy::duplicate_mod)]
 
+#[path = "../blend_bead_section.rs"]
+mod blend_bead_section;
 #[path = "../blend_refusal.rs"]
 mod blend_refusal;
 #[path = "../brep_file_round_trip.rs"]
 mod brep_file_round_trip;
 #[path = "../chamfer_band_scale.rs"]
 mod chamfer_band_scale;
+#[path = "../chamfer_knife_edge_by_the_ball.rs"]
+mod chamfer_knife_edge_by_the_ball;
 #[path = "../chamfer_knife_edge_equal_distances.rs"]
 mod chamfer_knife_edge_equal_distances;
 #[path = "../chamfer_past_wall_foot_trimmed.rs"]

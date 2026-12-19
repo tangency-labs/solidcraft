@@ -104,6 +104,9 @@ pub fn raster(
     // in barycentric arithmetic at different form/menu screen positions.
     let offset = -bounds.min.to_vec2();
     for clipped in &mut shapes {
+        // Procedural strokes such as the object-view grid sample absolute screen positions.
+        // Keep their source coordinate system when the crop translates their geometry.
+        preserve_stroke_coordinates(&mut clipped.shape, offset);
         clipped.shape.translate(offset);
         clipped.clip_rect = clipped.clip_rect.translate(offset);
     }
@@ -179,6 +182,26 @@ pub fn raster(
     pixels
 }
 
+fn preserve_stroke_coordinates(shape: &mut Shape, offset: egui::Vec2) {
+    use egui::epaint::ColorMode;
+    let stroke = match shape {
+        Shape::Vec(shapes) => {
+            for shape in shapes {
+                preserve_stroke_coordinates(shape, offset);
+            }
+            return;
+        }
+        Shape::Path(path) => &mut path.stroke,
+        Shape::QuadraticBezier(curve) => &mut curve.stroke,
+        Shape::CubicBezier(curve) => &mut curve.stroke,
+        _ => return,
+    };
+    if let ColorMode::UV(color) = &stroke.color {
+        let color = color.clone();
+        stroke.color = ColorMode::UV(std::sync::Arc::new(move |bounds, point| color(bounds.translate(-offset), point - offset)));
+    }
+}
+
 pub fn textures_update(textures: &mut HashMap<egui::TextureId, egui::ColorImage>, delta: &egui::TexturesDelta) {
     for (id, deltas) in &delta.set {
         for delta in deltas {
@@ -238,7 +261,6 @@ fn render_results_shared_divider_clamps_hostile_positions_and_uses_bounded_chrom
 }
 
 fn draw_frame(ctx: &egui::Context, events: Vec<egui::Event>, mut add: impl FnMut(&mut Ui)) -> egui::FullOutput {
-    registry::clear_handles();
     raw_frame(
         ctx,
         egui::RawInput {
@@ -248,6 +270,9 @@ fn draw_frame(ctx: &egui::Context, events: Vec<egui::Event>, mut add: impl FnMut
             ..Default::default()
         },
         |ui| {
+            // Each pass, as the app clears them: a pass run again (a form's label column grew)
+            // publishes its rows anew.
+            registry::clear_handles();
             ui.set_width(280.0);
             scope(ui, &mut add);
         },

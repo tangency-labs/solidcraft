@@ -37,6 +37,7 @@ can run it. People without administrator rights can install it just for themselv
 | AI agent permissions | `AiPermissions` | `REG_SZ` | `ask` (every change asks first), `edits` (modelling runs, files and destructive actions ask) or `all` (nothing asks). An agent's own permissions and the **Always allowed** answers don't apply while it is set. SolidCraft 0.46 or later. |
 | Changes per message | `AgentTurnLimit` | `REG_DWORD` | `1` to `200`: the most changes an agent in the chat makes for one message. `0`: no limit. SolidCraft 0.46 or later. |
 | Let AI agents connect | `AgentControl` | `REG_DWORD` | `1`: the control channel (MCP, this computer only) is on. `0`: SolidCraft opens no port for agents, not even one named with `--control` or `SOLIDCRAFT_CONTROL_PORT`. SolidCraft 0.46 or later. |
+| Allow crash reports | `AllowCrashReports` | `REG_DWORD` | `0`: SolidCraft writes no [crash report](https://github.com/tangency-labs/solidcraft/blob/main/docs/crash-reports.md), so it keeps no copy of a design for one. Reports written before stay until deleted. `1` or not set: it writes them. SolidCraft 0.54 or later. |
 | Allow Open with EasyPrint | `AllowEasyPrint` | `REG_DWORD` | `0`: SolidCraft offers no EasyPrint and sends no model to Printables, whoever asks. `1` or not set: people can use it after agreeing once. SolidCraft 0.46 or later. |
 | Allow problem reports | `AllowProblemReports` | `REG_DWORD` | `0`: no problem report opens or is sent, to SolidCraft's ticket server or GitHub. Help, About SolidCraft, **Copy diagnostic information** still copies the details. `1` or not set: people can send reports. SolidCraft 0.46 or later. |
 | Add SolidCraft to AI apps | `ConnectAiApps` | `REG_DWORD` | `1`: SolidCraft adds its MCP server to the AI apps on the computer at start. `0`: it adds none and takes out the entries it added. SolidCraft 0.46 or later. |
@@ -48,9 +49,11 @@ can run it. People without administrator rights can install it just for themselv
 | Curve tolerance of DXF view exports | `DxfTolerance` | `REG_SZ` | a number of millimetres from `0.001` to `1`, such as `0.01`: how far the segments File, Export Current View as DXF writes for a curve may stray from it, which people cannot change. A macOS profile or the JSON file may give it as a number. SolidCraft 0.51 or later. |
 | Mesh export format | `MeshExportFormat` | `REG_SZ` | `stl`, `3mf` or `3mf-tagged` (3MF with face tags): the format File, Save As Mesh and Send to Slicer write; Export STL and Export 3MF open the dialog with it too. SolidCraft 0.51 or later. |
 | Mesh export quality | `MeshExportQuality` | `REG_SZ` | `standard`, `fine` or `finest`: how closely a saved mesh follows curved faces. SolidCraft 0.51 or later. |
+| Saved model compression | `SavedModelCompression` | `REG_SZ` | `fastest`, `balanced` or `smallest`: how hard a save from the window compresses the saved model, which people cannot change in Preferences (General, Files). A design that has a level of its own, and a save that names a `cache_level`, keep theirs. SolidCraft 0.54 or later. |
 | Slicer | `Slicer` | `REG_SZ` | `prusa`, `bambu`, `orca`, `cura`, `superslicer`, `creality`, `elegoo`, `anycubic`, `ideamaker`, `lychee`, `qidi`, `chitubox`, `creatware`, `slic3r` or `easyprint` (EasyPrint, in the browser): the slicer File, Send to Slicer uses, which people cannot change; when it is not installed, Send to Slicer says no slicer was found. Open in EasyPrint uses it too. SolidCraft 0.51 or later. |
 | Theme | `Theme` | `REG_SZ` | `dark`, `light` or the id of a built-in theme, such as `nord`, `high-contrast` or `solarized-light` (the file names in [`crates/look/themes`](https://github.com/tangency-labs/solidcraft/tree/main/crates/look/themes)): the interface theme, which people cannot change, import over or follow from a file; it does not switch between day and night. SolidCraft 0.51 or later. |
 | Theme file | `ThemeFile` | `REG_SZ` | The full path of a SolidCraft theme file (`.json`) everyone follows, up to 4096 characters on one line. See [A theme for everyone](#a-theme-for-everyone). SolidCraft 0.51 or later. |
+| Log folder | `LogFolder` | `REG_EXPAND_SZ` (or `REG_SZ`) | The full path of a folder on the computer SolidCraft writes its log (`solidcraft.log`, and the run before's `solidcraft.previous.log`) in, in place of the `logs` folder of its data folder; up to 4096 characters on one line. Each `%NAME%` is filled in from the environment of the person running SolidCraft, for example `%LOCALAPPDATA%\ACME\SolidCraft logs` or `C:\ProgramData\ACME\SolidCraft logs\%USERNAME%`; a variable that is not set leaves the policy unset. Use a local folder everyone can write to; two people running SolidCraft at once with the same folder share the one log, so use `%USERNAME%` to give each their own. If the folder can't be written, the log stays in the data folder and says why. SolidCraft 0.54 or later. |
 | Settings profile | `SettingsProfile` | `REG_SZ` | The full path of a settings profile file (`solidcraft-profile/1`, written by `settings.profile.export`), up to 4096 characters on one line, that gives each new person your preferred settings. See [A settings profile for new people](#a-settings-profile-for-new-people). SolidCraft 0.54 or later. |
 
 On Windows the values live in the key `Software\Policies\SolidCraft`:
@@ -66,8 +69,16 @@ SolidCraft reads the policy when it starts. A change applies the next time Solid
 SolidCraft keeps each person's own choice for a setting under policy, and saves it: when the
 policy is removed, that choice is back.
 
-The same value names under `Software\Policies\SolidCraft\Recommended` are reserved for defaults
-that people may change. SolidCraft reads them and does not apply them yet.
+The same value names and types under `Software\Policies\SolidCraft\Recommended` set defaults
+that people may change. Precedence is mandatory policy, the person's own choice, Recommended,
+then the built-in default. Existing saved preference keys count as personal choices, including
+choices equal to the built-in default. Untouched defaults are omitted when saving so later
+recommendations can apply. Recommended never locks a control.
+
+Interface, units, startup, theme, export, compression, and slicer preferences can be recommended.
+AI, agent permissions and connections, update controls, telemetry, reports, EasyPrint restrictions,
+log location, organization identity, and settings profiles remain mandatory-only. Recommended
+values for those keys have no effect.
 
 ## The templates
 
@@ -109,7 +120,7 @@ name as `string`. `packaging/macos/policies/solidcraft.mobileconfig` in the sour
 profile; remove the keys you don't set and give it your own identifiers before you deploy it with
 your MDM (or install it by opening it). A profile for the computer (`/Library/Managed
 Preferences/io.tangencylabs.solidcraft.plist`) wins over one for the user, value by value.
-Values under a `Recommended` dictionary are reserved, as on Windows.
+Values under a `Recommended` dictionary set changeable defaults, as on Windows.
 
 ## Linux and FreeBSD
 
@@ -119,6 +130,9 @@ names (`packaging/linux/policies/policy.json` in the source is a sample):
 ```json
 { "CheckForUpdates": 0, "UsageStatistics": 0, "OrganizationName": "Example Corp" }
 ```
+
+A `recommended` object (also accepted as `Recommended`) carries the same names and types
+for changeable defaults, for example `{"recommended": {"DefaultUnits": "mm"}}`.
 
 Make it owned by root and not writable by others (`chmod 644`): a file anyone may write is
 ignored. A Flatpak or Snap sees its own `/etc`, not the computer's, so use the distribution's
@@ -136,6 +150,9 @@ organization, and the policy that turns each off:
 | What a person asks an AI agent, and what the agent sees | The AI provider the agent uses | `AiFeatures` = `0`, `AgentControl` = `0`, `ConnectAiApps` = `0` |
 | Problem reports, with what the person ticks | SolidCraft's ticket server, or GitHub | `AllowProblemReports` = `0` |
 | A model sent to Open with EasyPrint | Printables | `AllowEasyPrint` = `0` |
+
+Crash reports never leave the computer on their own, but a report often holds the design it
+crashed on. `AllowCrashReports` = `0` stops SolidCraft writing them.
 
 Linked designs and fonts on network locations are read from your own file servers
 (Preferences, General, Network locations).
@@ -157,7 +174,7 @@ unavailable too. A Donate or Discord button the policy shows has no way to hide 
 
 An agent or a script sees the same through the control channel: the reply of `ui.prefs` has a
 `policy` object that lists the locked settings, their values in force (`settings`), the
-features turned off (`off`: `easyprint`, `problem_reports`) and the organization's name. The settings themselves report each person's own stored choice, and a
+features turned off (`off`: `crash_reports`, `easyprint`, `problem_reports`) and the organization's name. The settings themselves report each person's own stored choice, and a
 request that changes a locked setting is refused ([control protocol](https://github.com/tangency-labs/solidcraft/blob/main/docs/control-protocol.md)).
 
 ## Your own update feed

@@ -2,6 +2,8 @@
 
 use std::f64::consts::TAU;
 
+use crate::geom::geom_utility::p1::line_coplanar_circle_intersect;
+use crate::geom::geom_utility::p2::{intersect_two_planes, PlanesIntersection};
 use crate::math::{det, Vec3};
 
 /// A cylinder: a point of its axis, its unit axis and its radius.
@@ -86,6 +88,102 @@ impl Cylinder {
             (p.distance(c) - self.radius).abs() <= tol && (normal.dot(p) - d).abs() <= tol
         };
         (on(a) && on(b)).then_some(c)
+    }
+    /// Whether `other` is this cylinder: the same radius and axis within `tol`, a tilt counted at
+    /// the rim (`|a × b| · radius <= tol`).
+    #[must_use]
+    pub fn same_cylinder(&self, other: &Cylinder, tol: f64) -> bool {
+        let across = other.origin - self.origin;
+        (self.radius - other.radius).abs() <= tol
+            && self.axis.cross(other.axis).length() * self.radius <= tol
+            && (across - self.axis * across.dot(self.axis)).length() <= tol
+    }
+
+    /// Whether `p` lies within `tol` of the cylinder's wall: its distance from the axis is the radius.
+    #[must_use]
+    pub fn on_wall(&self, p: Vec3, tol: f64) -> bool {
+        ((p - self.centre_at(p)).length() - self.radius).abs() <= tol
+    }
+
+    /// Whether the line from `a` to `b` is a ruling: `|(b − a) × axis| <= tol`.
+    #[must_use]
+    pub fn runs_along_axis(&self, a: Vec3, b: Vec3, tol: f64) -> bool {
+        (b - a).cross(self.axis).length() <= tol
+    }
+
+    /// Where the line `p0 + u·t` (`u` unit) meets the cylinder; empty when it misses or runs along
+    /// it (`tol` is a length: `|u × axis| · radius <= tol`).
+    #[must_use]
+    pub fn line_hits(&self, p0: Vec3, u: Vec3, tol: f64) -> Vec<Vec3> {
+        if (u - self.axis * u.dot(self.axis)).length() * self.radius <= tol {
+            return Vec::new();
+        }
+        // The line and the cylinder's circle, both seen along the axis.
+        let mut ts =
+            line_coplanar_circle_intersect(p0, u, self.origin, self.axis, self.radius, tol)
+                .unwrap_or_default();
+        ts.sort_by(f64::total_cmp);
+        ts.into_iter().map(|t| p0 + u * t).collect()
+    }
+
+    /// The centre and outward side of an edge from `a` to `b` round the cylinder, its samples `pts`
+    /// and `b` on the circle at `a`'s height within `tol`; the side is the middle sample's.
+    #[must_use]
+    pub fn round_side(&self, pts: &[Vec3], a: Vec3, b: Vec3, tol: f64) -> Option<(Vec3, Vec3)> {
+        let h = self.height(a);
+        let on = |p: Vec3| (self.height(p) - h).abs() <= tol && self.on_wall(p, tol);
+        let mid = *pts.get(pts.len() / 2)?;
+        (pts.iter().all(|p| on(*p)) && (self.height(b) - h).abs() <= tol)
+            .then(|| (self.centre_at(a), mid - (a + b) * 0.5))
+    }
+
+    /// The section of the cylinder by the plane through `a` and `b` with normal `n`, from `a`
+    /// to `b` (both on the cylinder and the plane), exactly: an elliptic arc as a rational
+    /// quadratic (t from 0 to 1). `None` for a ruling, a circle's half or more, or a plane along
+    /// the axis.
+    #[must_use]
+    pub fn plane_section(
+        &self,
+        n: Vec3,
+        a: Vec3,
+        b: Vec3,
+        tol: f64,
+    ) -> Option<super::cone_gap::ConicArc> {
+        if self.runs_along_axis(a, b, tol) {
+            return None;
+        }
+        let off = |p: Vec3| {
+            let w = p - self.origin;
+            w - self.axis * w.dot(self.axis)
+        };
+        super::cone_gap::conic_arc(
+            |p| off(p).dot(off(p)) - self.radius * self.radius,
+            |p| off(p) * 2.0,
+            |p, t| self.on_wall(p, t),
+            n,
+            a,
+            b,
+            tol,
+        )
+    }
+}
+
+/// The line where planes `n1·x = d1` and `n2·x = d2` (unit normals) meet: a point and its unit
+/// direction; `None` when `|n1 × n2| <= parallel_sine`, a sine, not a length.
+#[must_use]
+pub fn plane_pair_line(
+    n1: Vec3,
+    d1: f64,
+    n2: Vec3,
+    d2: f64,
+    parallel_sine: f64,
+) -> Option<(Vec3, Vec3)> {
+    if n1.cross(n2).length() <= parallel_sine {
+        return None;
+    }
+    match intersect_two_planes(n1 * d1, n1, n2 * d2, n2).ok()? {
+        PlanesIntersection::Line { point, direction } => Some((point, direction)),
+        PlanesIntersection::Parallel { .. } => None,
     }
 }
 
@@ -353,5 +451,194 @@ mod tests {
             !c.is_circle_at(at, x, tilted(0.011), 2.0, 5.0, tol),
             "outside tol"
         );
+    }
+
+    #[test]
+    fn two_planes_meet_in_a_line_on_both_planes() {
+        let (p0, u) = plane_pair_line(
+            Vec3::new(1.0, 0.0, 0.0),
+            2.0,
+            Vec3::new(0.0, 1.0, 0.0),
+            3.0,
+            1e-9,
+        )
+        .expect("the planes meet");
+        assert!(
+            (p0 - Vec3::new(2.0, 3.0, 0.0)).length() < 1e-12,
+            "p0 on both planes"
+        );
+        assert!(
+            (u - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-12,
+            "u along the line"
+        );
+        assert!(
+            plane_pair_line(
+                Vec3::new(1.0, 0.0, 0.0),
+                2.0,
+                Vec3::new(2.0, 0.0, 0.0),
+                3.0,
+                1e-9
+            )
+            .is_none(),
+            "parallel planes"
+        );
+    }
+
+    #[test]
+    fn a_line_meets_the_cylinder_at_its_two_roots_or_misses() {
+        let c = cylinder();
+        let hits = c.line_hits(Vec3::new(0.0, 0.0, 7.0), Vec3::new(1.0, 0.0, 0.0), 1e-9);
+        assert_eq!(hits.len(), 2);
+        assert!((hits[0] - Vec3::new(-2.0, 0.0, 7.0)).length() < 1e-12);
+        assert!((hits[1] - Vec3::new(2.0, 0.0, 7.0)).length() < 1e-12);
+        assert!(c
+            .line_hits(Vec3::new(0.0, 5.0, 7.0), Vec3::new(1.0, 0.0, 0.0), 1e-9)
+            .is_empty());
+    }
+
+    #[test]
+    fn planes_are_parallel_by_the_sine_between_them_at_any_size() {
+        let tilted = |s: f64| Vec3::new(s, 0.0, (1.0 - s * s).sqrt());
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        for d in [1.0e-3, 2.0e5] {
+            assert!(plane_pair_line(z, d, tilted(0.1), d, 1e-6).is_some(), "{d}");
+            assert!(
+                plane_pair_line(z, d, tilted(1e-7), d, 1e-6).is_none(),
+                "{d}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_runs_along_the_cylinder_by_its_drift_over_one_radius() {
+        let leaning = |s: f64| Vec3::new(s, 0.0, (1.0 - s * s).sqrt());
+        for r in [5.0e-4, 1.0e5] {
+            let c = Cylinder {
+                radius: r,
+                ..cylinder()
+            };
+            // A length tolerance of 1e-6 of the diameter.
+            let tol = 2.0 * r * 1e-6;
+            let p0 = Vec3::new(0.0, 0.0, 0.0);
+            assert_eq!(c.line_hits(p0, leaning(0.1), tol).len(), 2, "{r}");
+            assert!(c.line_hits(p0, leaning(1e-6), tol).is_empty(), "{r}");
+        }
+    }
+
+    #[test]
+    fn a_cylinder_with_the_same_axis_and_radius_is_the_same_one() {
+        let c = cylinder();
+        let shifted = Cylinder {
+            origin: Vec3::new(0.0, 0.0, 9.0),
+            ..c
+        };
+        assert!(c.same_cylinder(&shifted, 1e-9), "a point of the same axis");
+        let off = Cylinder {
+            origin: Vec3::new(0.5, 0.0, 0.0),
+            ..c
+        };
+        assert!(!c.same_cylinder(&off, 1e-9), "another axis");
+        let wider = Cylinder { radius: 3.0, ..c };
+        assert!(!c.same_cylinder(&wider, 1e-9), "another radius");
+    }
+
+    #[test]
+    fn a_point_on_the_wall_is_within_tol_of_it() {
+        let c = cylinder();
+        assert!(c.on_wall(Vec3::new(2.0, 0.0, 5.0), 1e-9));
+        assert!(!c.on_wall(Vec3::new(1.0, 0.0, 5.0), 1e-9));
+    }
+
+    #[test]
+    fn a_line_runs_along_the_axis_only_within_tol() {
+        let c = cylinder();
+        let (o, up) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.1, 0.0, 3.0));
+        assert!(c.runs_along_axis(o, Vec3::new(0.0, 0.0, 3.0), 1e-6));
+        assert!(!c.runs_along_axis(o, up, 1e-6), "leans off the axis");
+        assert!(c.runs_along_axis(o, up, 0.2), "within a looser tol");
+    }
+
+    #[test]
+    fn a_round_edge_arcs_about_the_axis_on_the_middle_samples_side() {
+        let c = cylinder();
+        let at = |deg: f64, z: f64| {
+            let t = deg.to_radians();
+            Vec3::new(2.0 * det::cos(t), 2.0 * det::sin(t), z)
+        };
+        let pts: Vec<Vec3> = (0..=4).map(|i| at(f64::from(i) * 22.5, 5.0)).collect();
+        let (centre, out) = c
+            .round_side(&pts, at(0.0, 5.0), at(90.0, 5.0), 1e-9)
+            .expect("round");
+        assert!(
+            (centre - Vec3::new(0.0, 0.0, 5.0)).length() < 1e-12,
+            "centre on the axis"
+        );
+        assert!(
+            out.dot(Vec3::new(1.0, 1.0, 0.0)) > 0.0,
+            "the middle's side of the chord"
+        );
+        assert!(
+            c.round_side(&pts, at(0.0, 5.0), at(90.0, 6.0), 1e-9)
+                .is_none(),
+            "b off the height"
+        );
+    }
+
+    #[test]
+    fn a_slanted_plane_cuts_the_cylinder_in_an_exact_elliptic_arc() {
+        let c = cylinder();
+        // The plane z = x tilts 45 degrees to the axis: its section is an ellipse.
+        let n = Vec3::new(1.0, 0.0, -1.0) * (1.0 / det::sqrt(2.0));
+        let (a, b) = (Vec3::new(2.0, 0.0, 2.0), Vec3::new(0.0, 2.0, 0.0));
+        let arc = c.plane_section(n, a, b, 1e-9).expect("an elliptic arc");
+        for i in 0..=16 {
+            let t = f64::from(i) / 16.0;
+            let basis = [(1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t];
+            let mut h = [0.0; 4];
+            for (row, bw) in arc.iter().zip(basis) {
+                for (x, r) in h.iter_mut().zip(row) {
+                    *x += bw * r;
+                }
+            }
+            let p = Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+            assert!(c.on_wall(p, 1e-9), "{p:?} off the wall");
+            assert!((p.x - p.z).abs() <= 1e-9, "{p:?} off the plane");
+            assert!(p.x >= -1e-9 && p.y >= -1e-9, "{p:?} on the far side");
+        }
+        assert!(
+            c.plane_section(n, Vec3::new(2.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 5.0), 1e-9)
+                .is_none(),
+            "a ruling"
+        );
+    }
+
+    /// The unit cylinder cut by the plane z = 4 x, a quarter turn from (0.6, -0.8, 2.4) to
+    /// (0.8, 0.6, 3.2): the tangent at the start points away from the chord (its dot with it is
+    /// -1.56), and the arc is still the short one between them.
+    #[test]
+    fn an_end_tangent_pointing_away_from_the_chord_still_gives_the_elliptic_arc() {
+        let c = Cylinder {
+            radius: 1.0,
+            ..cylinder()
+        };
+        let n = Vec3::new(4.0, 0.0, -1.0) * (1.0 / det::sqrt(17.0));
+        let (a, b) = (Vec3::new(0.6, -0.8, 2.4), Vec3::new(0.8, 0.6, 3.2));
+        let arc = c.plane_section(n, a, b, 1e-9).expect("an elliptic arc");
+        assert!(arc[1][3] > 0.0, "a positive middle weight");
+        for i in 0..=16 {
+            let t = f64::from(i) / 16.0;
+            let basis = [(1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t];
+            let mut h = [0.0; 4];
+            for (row, bw) in arc.iter().zip(basis) {
+                for (x, r) in h.iter_mut().zip(row) {
+                    *x += bw * r;
+                }
+            }
+            let p = Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+            assert!(c.on_wall(p, 1e-9), "{p:?} off the wall");
+            assert!((p.z - 4.0 * p.x).abs() <= 1e-9, "{p:?} off the plane");
+            // the short way round: x stays at 0.6 or more
+            assert!(p.x >= 0.6 - 1e-9, "{p:?} the long way round");
+        }
     }
 }

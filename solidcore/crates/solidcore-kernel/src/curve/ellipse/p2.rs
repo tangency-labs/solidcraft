@@ -71,10 +71,13 @@
 //!   An open arc's (WR-719, the fork's cbeb14b) end angles are its ends' own polar angles rather than
 //!   `STEPInversion`'s, whose seam rule turns an end just short of 360 into 0.
 //!   A NURB end angle keeps the STEP interval's end where the two are one point to the
-//!   scaled zero of the end point's coordinates (`SM_EFF_ZERO * (1 + |p|)`), as well as
-//!   where they are within upstream's 1e-9 degrees (#18461): a measured angle is off by the
-//!   rounding of the point's coordinates over the radius, which grows with the distance
-//!   from the origin, so a small arc far from it lost its own interval to rounding.
+//!   scaled zero of the end point's coordinates (`SM_EFF_ZERO * (1 + |p|)`), or where they
+//!   are within upstream's 1e-9 degrees (#18461) and the STEP end point itself lies within
+//!   `10 * SM_EFF_ZERO * (1 + |p|)` of the NURB end (solidcraft#27978: on a huge near-line
+//!   ellipse, 1e-9 degrees is tenths of a micrometre, so an affine-angle end must not
+//!   override the exact foot-angle end). A measured angle is off by the rounding of the
+//!   point's coordinates over the radius, which grows with the distance from the origin, so
+//!   a small arc far from it keeps its own interval through `same_point_angles`.
 //!   [`PolarConversion::angle_param_to_nurb_param`] takes the span's end weights and
 //!   maps the standard-form root to the span's own parameter, exact for a span whose
 //!   end weights differ (an arc split off a longer arc away from its middle); upstream
@@ -148,6 +151,7 @@ use crate::error::{ignore_status, Failure, Result, SolidError};
 use crate::geom::assert_array::labels::POLAR_CONVERSION_TYPE;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::{
     circle_coplanar_circle_intersect_in_contact, line_coplanar_circle_intersect_distinct,
     line_coplanar_ellipse_touch, line_plane_intersect, point_project_to_plane,
@@ -163,11 +167,12 @@ use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{
-    max2, min2, rad_to_deg, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_DEG, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI,
-    TWO_PI,
+    max2, min2, rad_to_deg, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_DEG, EFF_ZERO_SQ, EFF_ZERO_SQRT,
+    HALF_PI, PI, TWO_PI,
 };
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
+use crate::nurbs::knots::Side;
 use crate::nurbs::math::NOW;
 
 /// Only a private query Kernel has an owner; source-frame observers do not.
@@ -588,19 +593,26 @@ impl PolarConversion {
     /// s)`, so `B(u)` is `((1 - s)^2, 2 l s (1 - s), l^2 s^2)` over the common factor
     /// `((1 - s) + l s)^2`, which cancels, and in `s` the weights are `(w0, l w1, l^2
     /// w2)`. With `l = sqrt(w0 / w2)` the end weights are equal: the span in `s` is in
-    /// standard form, the quadratic's root is its parameter, and `u = l s / ((1 - s) + l
-    /// s)` is the span's own. Equal end weights give `l = 1` and `u = s` exactly
-    /// (`(1 - s) + s` rounds to 1 for `s` in `[0, 1]`). On arcs 3e-5 to 1.2e-4 long
-    /// split off a sphere's crossing circles (a box's corner cut off by a ball), `s` put
-    /// the point up to 1.4e-6 off, and the point inversion that refines it stopped
-    /// 3.6e-10 off, beyond the check's conversion test (Ellipse test 1, 1e-10); `u` puts
-    /// it within 3e-18.
+    /// standard form. Equal end weights give `l = 1` and `u = s`.
+    ///
+    /// On short spans (`|theta| < 0.1` rad, `< ~11.5` deg) or angles close to the span
+    /// start (`|angle - start| < 0.01` rad, `< ~0.57` deg) on any valid arc span
+    /// (`|theta| < pi / 2`), the quadratic's `1 - cos(theta)` and `cos(a) - 1` terms suffer
+    /// catastrophic cancellation (on a `0.0018` deg seam span of a large sphere, losing ~10
+    /// digits and leaving point inversion off beyond Ellipse test 1's tolerance). In that
+    /// regime the equivalent half-angle identity `tan(a / 2) = s sin(theta) / ((1 - s) + s
+    /// cos(theta))` rearranges to `s / (1 - s) = sin(a / 2) / sin(theta - a / 2)` and
+    /// combines with the end-weight reparameterization into
+    /// `u = l sin(a / 2) / (sin(theta - a / 2) + l sin(a / 2))`, written directly from
+    /// `(angle - start) / 2` and `(end - angle) / 2` with no cancellation. Outside that
+    /// regime the quadratic keeps at least ~14 digits of angular accuracy (distance error
+    /// `< 2e-14 * R`, well inside `EFF_ZERO * (1 + R)`) and preserves existing rounding.
     ///
     /// # Errors
     ///
-    /// `SM_ERR` when the angle is outside the span, the quadratic has no real root or
-    /// no root in `[0, 1]`; `InvalidInput` when an end weight is not positive and finite
-    /// (not an arc).
+    /// `SM_ERR` when the angle is outside the span, the quadratic has no real root in
+    /// `[0, 1]`, or the half-angle ratio does not land in `[0, 1]`; `InvalidInput` when an
+    /// end weight is not positive and finite (not an arc).
     pub fn angle_param_to_nurb_param(
         start_nurb: f64,
         end_nurb: f64,
@@ -650,20 +662,35 @@ impl PolarConversion {
             return Ok(end_nurb);
         }
 
-        // shift angle to measure from StartAngle
+        // Convert to radians relative to the start of the span.
         let angle_rad = (angle_deg - start_angle_deg) * PI / 180.0;
 
-        // get coefficients of quadratic equation
+        // Where `1 - cos(theta)` or `cos(angle_rad) - 1` would cancel in the quadratic
+        // (short spans or angles near `start_angle_deg` on a valid `< 180` deg span), use
+        // the exact cancellation-free half-angle form.
+        if theta.abs() < HALF_PI && (theta.abs() < 0.1 || angle_rad.abs() < 1e-2) {
+            let half_deg_to_rad = 0.5 * PI / 180.0;
+            let s_start = det::sin((angle_deg - start_angle_deg) * half_deg_to_rad);
+            let s_end = det::sin((end_angle_deg - angle_deg) * half_deg_to_rad);
+            let num = lambda * s_start;
+            let denom = s_end + num;
+            let t = num / denom;
+            if !denom.is_finite() || denom == 0.0 || !(0.0..=1.0).contains(&t) {
+                return Err(SolidError::curve(
+                    OP_ANGLE,
+                    CurveFailure::AngleHasNoNurbParameter { angle_deg },
+                ));
+            }
+            return Ok((end_nurb - start_nurb) * t + start_nurb);
+        }
+
         let cos_angle = det::cos(angle_rad);
         let cos_theta = det::cos(theta);
         let a = 2.0 * cos_angle * (1.0 - cos_theta) - 1.0 + 2.0 * cos_theta - det::cos(2.0 * theta);
         let b = 2.0 * cos_angle * (-1.0 + cos_theta) + 2.0 - 2.0 * cos_theta;
         let c = cos_angle - 1.0;
 
-        // quadratic equation determinate
         let mut d = b * b - 4.0 * a * c;
-
-        // check determinate for error condition
         if d < 0.0 {
             return Err(SolidError::curve(
                 OP_ANGLE,
@@ -671,13 +698,10 @@ impl PolarConversion {
             ));
         }
 
-        // Solve quadratic Equation for Normalized T - get solution in region [0.0 to 1.0]
         d = d.sqrt();
         let mut t = (-b + d) / (2.0 * a);
-
         if !(0.0..=1.0).contains(&t) {
             t = (-b - d) / (2.0 * a);
-
             if !(0.0..=1.0).contains(&t) {
                 return Err(SolidError::curve(
                     OP_ANGLE,
@@ -687,8 +711,6 @@ impl PolarConversion {
         }
 
         let t = lambda * t / ((1.0 - t) + lambda * t);
-
-        // scale normalized T to Nurb interval
         Ok((end_nurb - start_nurb) * t + start_nurb)
     }
 
@@ -1305,6 +1327,84 @@ impl Ellipse {
         (max_radius < tol / 2.0) || (arc_length < tol)
     }
 
+    /// Interval-aware degeneracy check for [`crate::curve::curve::Curve::is_degenerate`].
+    ///
+    /// - For `None` or the full natural interval, delegates to [`Self::is_degenerate`].
+    /// - For a proper sub-interval `[u0, u1]` inside the underlying NURBS domain, extracts
+    ///   the exact rational B-spline segment over `[u0, u1]` by knot insertion and proves
+    ///   degeneracy from its control-polygon convex-hull enclosure: every control point must
+    ///   have finite positive weight (guaranteeing convex-hull containment of the entire
+    ///   sub-arc) and the Euclidean control-polygon bounding-box diagonal must be strictly
+    ///   below `max(tol3d, SM_EFF_ZERO * (1 + max |coord|))`.
+    /// - Returns `Ok(false)` conservatively when no valid NURB enclosure is available or the
+    ///   interval is invalid or outside the curve's natural domain.
+    ///
+    /// # Errors
+    ///
+    /// Propagates cancellation or [`SolidError::Unported`] from the NURB operations.
+    pub fn is_degenerate_on_interval(
+        &self,
+        tol3d: f64,
+        interval: Option<&Extent1d>,
+    ) -> Result<bool> {
+        if self.is_degenerate(tol3d) {
+            return Ok(true);
+        }
+        let Some(ivl) = interval else {
+            return Ok(false);
+        };
+        if ivl.are_equal(&self.base.natural_interval(), 0.0) {
+            return Ok(false);
+        }
+        let cur = match self.base.nurb_ref() {
+            Err(e) if !e.is_unported_or_cancelled() => return Ok(false),
+            r => r?,
+        };
+        let (u_min, u_max) = cur.param_bounds();
+        let (u0, u1) = (ivl.min(), ivl.max());
+        if !u0.is_finite() || !u1.is_finite() || u0 > u1 || u0 < u_min || u1 > u_max {
+            return Ok(false);
+        }
+        if u0 == u1 {
+            return Ok(true);
+        }
+        // Fast O(1) lower-bound reject without allocating a trimmed NURB: the chord between
+        // the sub-arc's endpoints cannot exceed its diameter, so endpoints separated by at
+        // least `tol_hi` prove the sub-arc is not degenerate.
+        if let (Ok(p0), Ok(p1)) = (cur.eval(u0, Side::Left), cur.eval(u1, Side::Left)) {
+            let scaled_zero = EFF_ZERO * (1.0 + max2(p0.max_dimension(), p1.max_dimension())) * 2.0;
+            let tol_hi = max2(tol3d, scaled_zero);
+            if p0.distance_squared(p1) >= tol_hi * tol_hi {
+                return Ok(false);
+            }
+        }
+        let seg = match cur.extract_seg(u0, u1) {
+            Err(e) if !e.is_unported_or_cancelled() => return Ok(false),
+            r => r?,
+        };
+        if seg.cpts().is_empty() {
+            return Ok(false);
+        }
+        for cp in seg.cpts() {
+            if cp.w != NOW && !(cp.w.is_finite() && cp.w > 0.0) {
+                return Ok(false);
+            }
+            let p = cp.to_euclid();
+            if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
+                return Ok(false);
+            }
+        }
+        let b = match seg.bbox() {
+            Err(e) if !e.is_unported_or_cancelled() => return Ok(false),
+            r => r?,
+        };
+        let bx = Extent3d::from_bounds(b.xl, b.yb, b.zn, b.xr, b.yt, b.zf);
+        let scaled_zero = EFF_ZERO * (1.0 + bx.max_dimension());
+        let tol = max2(tol3d, scaled_zero);
+        let diag = b.diagonal();
+        Ok(diag.is_finite() && diag < tol)
+    }
+
     // ---- comparison -------------------------------------------------------------------
 
     /// `operator==`: equal B-spline bases, placements equal within the scaled zero,
@@ -1520,10 +1620,14 @@ impl Ellipse {
             + self.radius_x * cos_u * self.position.x_axis()
             + self.radius_y * sin_u * self.position.y_axis();
 
-        // return min seam values for closed ellipses
+        // return min seam values for closed ellipses (only when min and max actually coincide
+        // in 3D, not on an open near-full arc such as [0, 359.9999] deg where the slit is
+        // wider than scaled zero, #30054)
+        let scale =
+            self.position.origin().max_dimension() + max2(self.radius_x.abs(), self.radius_y.abs());
         if is_zero_to_tol(end.distance(point), approx_tol)
             && are_same_to_tol(self.anal_domain.max(), angular_param, EFF_ZERO_DEG)
-            && are_same_to_tol(self.anal_domain.length(), 360.0, EFF_ZERO_DEG)
+            && same_point_angles(self, self.anal_domain.length(), 360.0, scale)
         {
             angular_param = self.anal_domain.min();
         }
@@ -2697,6 +2801,7 @@ pub(crate) fn set_up_polar_conversion(
             if highest_deg <= lowest_deg + EFF_ZERO {
                 highest_deg += 360.0; // closed curve.
             }
+            let whole_turn = highest_deg - lowest_deg >= 360.0 - EFF_ZERO;
 
             // Move to period of greatest overlap with input sAnalIvl.
             let input_mid = anal_ivl.mid();
@@ -2733,12 +2838,22 @@ pub(crate) fn set_up_polar_conversion(
             }
 
             // watch out for tolerance creep: a measured end that is the STEP end to rounding
-            // keeps the STEP end, by its angle (upstream) or, not upstream (#18461), where the
-            // two are one point to the scaled zero of the measured point's coordinates
+            // keeps the STEP end, by its angle (upstream, guarded so a tiny angle change on
+            // a huge near-line ellipse does not keep an end point farther off the NURB end
+            // than scaled point zero, solidcraft#27978) or, not upstream (#18461), where the
+            // two are one point to the scaled zero of the measured point's coordinates. A NURB
+            // of a whole turn keeps its own ends there: the STEP interval is short of a turn
+            // here, by the rounding of the coordinates over a small radius, and taking an end
+            // of it opened the circle, so its seam was no longer closed (solidcraft#29879)
             let same_end = |measured_deg: f64, step_deg: f64, pnt: Point3| {
                 let change_deg = measured_deg - step_deg;
-                (change_deg < EFF_ZERO * 1000.0 && change_deg > -EFF_ZERO * 1000.0)
-                    || same_point_angles(e, measured_deg, step_deg, pnt.max_dimension())
+                let within_angle = change_deg < EFF_ZERO * 1000.0
+                    && change_deg > -EFF_ZERO * 1000.0
+                    && (e.step_point(step_deg) - pnt).length()
+                        <= EFF_ZERO * 10.0 * (1.0 + pnt.max_dimension());
+                within_angle
+                    || !whole_turn
+                        && same_point_angles(e, measured_deg, step_deg, pnt.max_dimension())
             };
             if same_end(lowest_deg, anal_ivl.min(), pnt1) {
                 lowest_deg = anal_ivl.min();
@@ -3513,6 +3628,49 @@ mod tests {
         assert!((got - 9.1e-6).abs() < 1e-8, "{got}");
     }
 
+    /// A NURB of a whole turn keeps its whole turn where the interval it is given is short of
+    /// one by the rounding of its coordinates (solidcraft#29879). On the rim of a hole 1e-4
+    /// across its radius, 2e5 from the origin, 5.8e-11 of rounding is 3.3e-5 degrees: the
+    /// interval's end and the NURB's are one point to rounding, and taking the interval's end
+    /// opened the circle.
+    #[test]
+    fn a_whole_turn_keeps_its_ends_beside_an_interval_short_by_rounding() {
+        let k = kernel();
+        let rounding = 5.8e-11_f64;
+        for centre in [
+            Vec3::new(12_345.6, -789.0, 4_321.0),
+            Vec3::new(1.0e5, -2.0e5, 5.0e4),
+        ] {
+            for radius in [1.0e-4, 3.0e-4] {
+                let make = |end: f64, nurb: Option<&BSplineCurve>| {
+                    Ellipse::new(
+                        &k,
+                        centre,
+                        Vec3::X,
+                        Vec3::Y,
+                        Extent1d::from_min_max(0.0, end),
+                        radius,
+                        radius,
+                        &EllipseOptions {
+                            nurb,
+                            ..EllipseOptions::default()
+                        },
+                    )
+                    .expect("circle")
+                };
+                let whole = make(360.0, None);
+                let short = 360.0 - rad_to_deg(rounding / radius);
+                let step = make(short, Some(whole.base())).step_interval();
+                assert!(
+                    (step.length() - 360.0).abs() < 1e-9,
+                    "at {centre:?}, radius {radius}: [{}, {}] from [0, {short}]",
+                    step.min(),
+                    step.max()
+                );
+            }
+        }
+    }
+
     /// An arc of the very long section ellipse trimmed inside its interval: its STEP domain,
     /// set from its NURB ends' own angles, puts its STEP points on its NURB points. With the
     /// affine angle those ends were taken micrometres along the curve from where they are.
@@ -3544,6 +3702,68 @@ mod tests {
             off = off.max((a - b).length());
         }
         assert!(off < 1e-6, "STEP and NURB points {off} apart");
+    }
+
+    /// solidcraft#27978: an eccentric near-line ellipse (`rx ≈ 1.67e7`, `ry ≈ 4.5`) constructed
+    /// from an exact quadratic NURB with affine-angle input domain endpoints (`~7e-13°` off,
+    /// which is `~9.8e-8 mm` along the major axis) must keep the `foot_angle`-measured NURB ends
+    /// rather than letting the `1e-9°` tolerance-creep guard preserve the stale STEP ends.
+    #[test]
+    fn eccentric_ellipse_with_affine_end_angles_re_derives_exact_ends_from_nurb() {
+        use crate::geom::assert_array::ObjectKey;
+        use crate::nurbs::math::CPoint;
+
+        let k = kernel();
+        let w = |x: f64, y: f64, z: f64, wt: f64| CPoint::new(x * wt, y * wt, z * wt, wt);
+        let p0 = Point3::new(4.000_000_000_000_001, -16.282_48, 177.070_841_176_063_17);
+        let p2 = Point3::new(4.000_000_344_917_808, -15.0, 177.070_840_514_685_22);
+        let pw = [
+            w(p0.x, p0.y, p0.z, 1.0),
+            w(
+                4.000_000_172_458_889,
+                -15.641_240_000_931_274,
+                177.070_840_845_373_65,
+                0.999_999_999_999_996_4,
+            ),
+            w(p2.x, p2.y, p2.z, 1.0),
+        ];
+        let t0 = -1.774_456_497_133_454_2e-9;
+        let t1 = 1.000_000_001_452_377_6;
+        let nurb = BSplineCurve::from_data(3, 2, 5, 2, &pw, &[t0, t0, t0, t1, t1, t1]).unwrap();
+        let mut e = Ellipse::new(
+            &k,
+            Point3::new(
+                0.009_999_999_999_976_694,
+                -14_835_710.776_332_758,
+                174.990_000_000_000_04,
+            ),
+            Vec3::new(2.689_459_533_999_675_5e-7, 0.999_999_999_999_963_8, 0.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            Extent1d::from_min_max(-27.542_675_154_458_117, -27.542_665_657_174_176),
+            16_731_986.271_262_897,
+            4.499_999_999_999_968,
+            &EllipseOptions {
+                nurb: Some(&nurb),
+                ..EllipseOptions::default()
+            },
+        )
+        .expect("ellipse");
+        assert!(
+            e.assert_valid(&k, None, false, ObjectKey(0), ObjectKey(0))
+                .unwrap(),
+            "SmEllipse::assert_valid must accept re-derived near-line ellipse ends"
+        );
+        let step = e.step_interval();
+        assert!(
+            (e.step_point(step.min()) - p0).length() < 1e-8,
+            "start mismatch: {}",
+            (e.step_point(step.min()) - p0).length()
+        );
+        assert!(
+            (e.step_point(step.max()) - p2).length() < 1e-8,
+            "end mismatch: {}",
+            (e.step_point(step.max()) - p2).length()
+        );
     }
 
     #[test]
@@ -3824,6 +4044,107 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Regression for #31839: a short rational quadratic arc split off a larger circle
+    /// (e.g. a ~0.0018 deg seam meridian on a sphere of radius `40_000`, with unequal end
+    /// weights), as well as angles very close to a normal span's start, must convert polar
+    /// angles to NURB parameters without `1 - cos(...)` cancellation in both forward and
+    /// reversed orientations.
+    #[test]
+    fn angle_param_conversion_is_exact_on_tiny_arc_with_unequal_end_weights() {
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        let quarter = [[1.0, 0.0, 1.0], [c, c, c], [0.0, 1.0, 1.0]];
+        let lerp =
+            |a: [f64; 3], b: [f64; 3], t: f64| [0, 1, 2].map(|i| (1.0 - t) * a[i] + t * b[i]);
+        // Split a tiny prefix (f ~ 2.24e-5 -> ~0.00181 deg, matching #31839's sphere seam
+        // arc) off the quarter circle and test interior angles outside the EFF_ZERO_DEG
+        // endpoint snap in both forward and reversed orientations.
+        let f = 2.236_067_98e-5_f64;
+        let q1 = lerp(quarter[0], quarter[1], f);
+        let q2 = lerp(q1, lerp(quarter[1], quarter[2], f), f);
+        let span = [quarter[0], q1, q2];
+        let (w0, w2) = (span[0][2], span[2][2]);
+        let end_deg = det::atan2(q2[1], q2[0]).to_degrees();
+        let point = |u: f64, rev: bool| {
+            let s = if rev { 1.0 - u } else { u };
+            let b = [(1.0 - s) * (1.0 - s), 2.0 * s * (1.0 - s), s * s];
+            let h = [0, 1, 2].map(|i| b[0] * span[0][i] + b[1] * span[1][i] + b[2] * span[2][i]);
+            (h[0] / h[2], h[1] / h[2])
+        };
+
+        for rev in [false, true] {
+            let (a0, a1, weights) = if rev {
+                (end_deg, 0.0, (w2, w0))
+            } else {
+                (0.0, end_deg, (w0, w2))
+            };
+            let mut worst_unit = 0.0_f64;
+            for i in 2..=18 {
+                let angle_deg = end_deg * f64::from(i) / 20.0;
+                let u = PolarConversion::angle_param_to_nurb_param(
+                    0.0, 1.0, a0, a1, angle_deg, weights,
+                )
+                .expect("u");
+                let (x, y) = point(u, rev);
+                let a = angle_deg.to_radians();
+                worst_unit = worst_unit.max(det::hypot(x - det::cos(a), y - det::sin(a)));
+            }
+            // On R = 40_000 this keeps 3D error well below 1e-10 (Ellipse test 1).
+            assert!(
+                worst_unit < 1e-15,
+                "f={f}, rev={rev}: worst unit-circle distance {worst_unit}"
+            );
+        }
+
+        // Angles very close to the start of a normal 90-degree span (where `cos(a) - 1`
+        // would otherwise lose digits) also convert to machine precision.
+        let quarter_point = |u: f64, rev: bool| {
+            let s = if rev { 1.0 - u } else { u };
+            let b = [(1.0 - s) * (1.0 - s), 2.0 * s * (1.0 - s), s * s];
+            let h = [0, 1, 2]
+                .map(|i| b[0] * quarter[0][i] + b[1] * quarter[1][i] + b[2] * quarter[2][i]);
+            (h[0] / h[2], h[1] / h[2])
+        };
+        for rev in [false, true] {
+            let (a0, a1) = if rev { (90.0, 0.0) } else { (0.0, 90.0) };
+            for offset_deg in [2e-4_f64, 1e-3, 1e-2, 0.1, 0.5] {
+                let angle_deg = if rev { 90.0 - offset_deg } else { offset_deg };
+                let u = PolarConversion::angle_param_to_nurb_param(
+                    0.0,
+                    1.0,
+                    a0,
+                    a1,
+                    angle_deg,
+                    (1.0, 1.0),
+                )
+                .expect("u");
+                let (x, y) = quarter_point(u, rev);
+                let a = angle_deg.to_radians();
+                let err = det::hypot(x - det::cos(a), y - det::sin(a));
+                assert!(
+                    err < 1e-15,
+                    "90-deg span offset={offset_deg} rev={rev}: unit-circle error {err}"
+                );
+            }
+        }
+
+        // A short large-radius arc (0.00181 deg on R = 40_000.00002, matching #31839's
+        // trimmed sphere seam) must pass Ellipse::assert_valid (Test #1 and #2).
+        let k = kernel();
+        let mut tiny_large = circle(&k, 0.0, 0.001_811_851_581, 40_000.000_02, false);
+        assert!(
+            tiny_large
+                .assert_valid(
+                    &k,
+                    None,
+                    false,
+                    crate::geom::assert_array::ObjectKey(0),
+                    crate::geom::assert_array::ObjectKey(0),
+                )
+                .expect("valid"),
+            "tiny large-radius arc must pass Ellipse::assert_valid (Test #1 and #2)"
+        );
     }
 
     #[test]
@@ -4164,5 +4485,32 @@ mod tests {
         assert_eq!(actual.natural_knots, expected.natural_knots);
         assert_eq!(actual.angles, expected.angles);
         assert_eq!(actual.exact_conversion, expected.exact_conversion);
+    }
+
+    /// Regression for #30054: `step_inversion` at the end of an open `[0, 359.9999]` deg arc
+    /// (radius 38 -> slit 6.63e-5 mm) must NOT wrap `angular_param` to `0.0`, while a genuinely
+    /// closed `[0, 360]` deg circle still wraps to `0.0`.
+    #[test]
+    fn step_inversion_does_not_wrap_open_near_full_arc_to_start() {
+        let k = kernel();
+        let open = circle(&k, 0.0, 359.9999, 38.0, false);
+        let end_pt = open.step_point(359.9999);
+        let (ang, _) = open.step_inversion(&k, end_pt, false, 0.0);
+        assert!(
+            (ang - 359.9999).abs() < 1e-9,
+            "open near-full arc end must invert to 359.9999, got {ang}"
+        );
+        let round_trip = open.step_point(ang);
+        assert!(
+            round_trip.distance(end_pt) < 1e-11,
+            "round-trip gap {} at angle {ang}",
+            round_trip.distance(end_pt)
+        );
+
+        let closed = circle(&k, 0.0, 360.0, 38.0, false);
+        let seam_pt = closed.step_point(360.0);
+        let (seam_ang, loc) = closed.step_inversion(&k, seam_pt, true, 0.0);
+        assert_eq!(seam_ang, 0.0, "closed circle end must wrap to 0.0");
+        assert_eq!(loc, Some(CurveLocationType::Seam));
     }
 }

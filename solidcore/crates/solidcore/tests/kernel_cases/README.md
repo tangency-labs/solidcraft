@@ -74,6 +74,12 @@ Entries without a recorded volume, including hand-written cases, skip this compa
 Re-exporting a passing case without a known-failure marker must not hide a disagreement
 with its independent expected volume.
 
+For a hand-written case whose expected result is relative to an unchanged operand, `expected`
+may name that body with `volume_increase_over` and give `volume_increase_upper_mm3`. The runner
+measures the unchanged body and requires the result volume to be strictly greater and no more
+than that upper bound above it. Derive the bound independently from the operation's geometry;
+the measured operand is only the baseline, not an expected output value.
+
 ### Seam expectations
 
 `expected.seams` is a nonempty array of geometric edge expectations. Each names a result
@@ -105,7 +111,7 @@ To export a case from SolidCraft instead of writing it: draft it there as `tests
 cargo test --release -p solidcore-ops --test kernel_cases -- --ignored --nocapture
 ```
 
-replays every entry through `solidcore-ops`' public operations, with SolidCraft's fixes (every flag on, as SolidCraft's `fixes()`; built in tests by `tests/support/solidcraft_fixes.rs`), and grades it against its `rig` values (a hand-written entry, against `expected`): the bodies' count, their face, edge and vertex counts against the records' (`outcome.raw_counts`; the rig's merge faces across analytic surfaces) exactly, the volume within `expected.tolerance` (the rig's relative 1e-3 where none is given), and every refusal where the rig's trace has one. It prints, per area, pass, fail, unsupported (not the kernel's alone, rated unsupported by the rig, or not carried by the conversion yet), unported (an operation `solidcore-ops` doesn't have yet, named) and known-failing, and fails on a case that fails, a listed case whose result moves from the rig's (fixed, or failing differently: shrink the list), or a hang. The test is `#[ignore]`d, so the workspace run skips it; run it with `--ignored`. Environment: `KERNEL_CASES_AREA` (comma-separated areas, `ladder` taking every tier: the CI shards), `KERNEL_CASES_CASE` (a substring of the case's path), `KERNEL_CASES_TIMEOUT_S` (180 by default), `KERNEL_CASES_REPORT` (a file for the table) and `KERNEL_CASES_REPORT_ONLY` (report without failing).
+replays every entry through `solidcore-ops`' public operations, with SolidCraft's fixes (every flag on, as SolidCraft's `fixes()`; built in tests by `tests/support/solidcraft_fixes.rs`), and grades it against its `rig` values (a hand-written entry, against `expected`): the bodies' count, their face, edge and vertex counts against the records' (`outcome.raw_counts`; the rig's merge faces across analytic surfaces) exactly, the volume within `expected.tolerance` (the rig's relative 1e-3 where none is given) and inside `expected.volume_mm3` where that is an interval, and every refusal where the rig's trace has one. It prints, per area, pass, fail, unsupported (not the kernel's alone, rated unsupported by the rig, or not carried by the conversion yet), unported (an operation `solidcore-ops` doesn't have yet, named) and known-failing, and fails on a case that fails, a listed case whose result moves from the rig's (fixed, or failing differently: shrink the list), or a hang. The test is `#[ignore]`d, so the workspace run skips it; run it with `--ignored`. Environment: `KERNEL_CASES_AREA` (comma-separated areas, `ladder` taking every tier: the CI shards), `KERNEL_CASES_CASE` (a substring of the case's path), `KERNEL_CASES_TIMEOUT_S` (180 by default), `KERNEL_CASES_REPORT` (a file for the table) and `KERNEL_CASES_REPORT_ONLY` (report without failing).
 
 ## Updating
 

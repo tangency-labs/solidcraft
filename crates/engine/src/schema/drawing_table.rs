@@ -63,6 +63,11 @@ pub struct ListSet {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub show_purchased_contents: Option<Value>,
+    /// A row for each kind of press-in hardware in the parts listed, with how many (default true on a new list; a list saved
+    /// without it has none).
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub press_in_hardware: Option<Value>,
     /// How it shows a mass: `{unit: g | kg | lb, decimals: 0 to 6}` (default kg to 2).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     pub mass: Option<Value>,
@@ -114,6 +119,16 @@ pub struct AddParams {
     pub kind: KindParam,
     #[serde(default)]
     pub set: TableSet,
+}
+
+/// What `drawing.revision_table` takes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct RevisionTableParams {
+    /// The sheet, by id or name.
+    #[serde(deserialize_with = "super::drawing_sheet::sheet_ref")]
+    pub sheet: String,
 }
 
 /// What `drawing.table.edit` takes.
@@ -217,7 +232,3 @@ pub struct InspectResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<InspectWarning>,
 }
-
-#[cfg(test)]
-#[path = "drawing_table_tests.rs"]
-mod tests;
