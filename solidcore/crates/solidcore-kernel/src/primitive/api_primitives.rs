@@ -1148,8 +1148,9 @@ pub fn create_point(k: &mut Kernel, point: Point3) -> Result<Brep> {
 /// # Errors
 ///
 /// [`PrimitiveFailure::WireHasNoCurves`], [`PrimitiveFailure::WireCurveEndpointNotFinite`],
-/// [`PrimitiveFailure::WireCurveTooShort`], or [`PrimitiveFailure::WireNotConnected`] for
-/// invalid input; those of curve copying, length evaluation, and wire construction.
+/// [`PrimitiveFailure::WireCurveTooShort`], [`PrimitiveFailure::WireCurveLengthNotProved`], or
+/// [`PrimitiveFailure::WireNotConnected`] for invalid or unproved input; those of curve copying,
+/// length evaluation, and wire construction.
 pub fn create_wire(k: &mut Kernel, curves: &[Curve]) -> Result<Brep> {
     use crate::error::primitive::PrimitiveFailure;
     use crate::nurbs::b_spline_surface_n_lib::OrientType;
@@ -1180,13 +1181,20 @@ pub fn create_wire(k: &mut Kernel, curves: &[Curve]) -> Result<Brep> {
                 PrimitiveFailure::WireCurveEndpointNotFinite,
             ));
         }
-        if curve.proved_length_at_most(k, &ivl, tol, crate::curve::length_bound::MAX_PIECES)?
-            == Some(true)
-        {
-            return Err(SolidError::primitive(
-                OP_WIRE,
-                PrimitiveFailure::WireCurveTooShort,
-            ));
+        match curve.proved_length_at_most(k, &ivl, tol, crate::curve::length_bound::MAX_PIECES)? {
+            Some(false) => {}
+            Some(true) => {
+                return Err(SolidError::primitive(
+                    OP_WIRE,
+                    PrimitiveFailure::WireCurveTooShort,
+                ));
+            }
+            None => {
+                return Err(SolidError::primitive(
+                    OP_WIRE,
+                    PrimitiveFailure::WireCurveLengthNotProved,
+                ));
+            }
         }
         pieces.push((curve.copy(k)?, ivl, start, end));
     }
