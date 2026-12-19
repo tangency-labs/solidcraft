@@ -784,6 +784,63 @@ fn rolls_anywhere(fb: &FilletBrep, solvers: &RailSolvers<'_>, g: FilletGeomId) -
     Ok(solver.rolled_faces.iter().any(Option::is_some))
 }
 
+/// Not upstream: the Join transition a round carries at the side edge `side_edge` its corner's
+/// section end lies on. At a corner with a classified seam pair (`seam_pair`), the pair's
+/// passage, carried by its exit round (its solver's edge uses `edgeuses`); elsewhere the
+/// round's own grid Join (`grid_join`). `None` where it carries none, or where the transition
+/// leaves from another edge (`edge_of` its edge use `from`).
+///
+/// A seam pair is the corner's topology, not a round's rollover. Its exit round places the
+/// common section on the exit seam, and its entry round's rail ends on its own side of the
+/// entry seam, whatever either round rolled onto the whole length: an entry rail rolled off its
+/// face has its end looked for as any rolled rail's is, and one that meets the side edge
+/// nowhere fails as such ([`BlendFailure::RailEndMissesSideEdge`]). Neither round has a rail on
+/// the intervening face's side of the entry seam, so neither end is solved there. A grid Join,
+/// made by the round's own rollover, is not carried where the Join's other round rolled the
+/// whole length too (`other_rolls`, asked only then).
+///
+/// # Errors
+/// Those of `edge_of` and `other_rolls`.
+fn carried_transition(
+    seam_pair: Option<crate::blend::fillet_corner::topology::join::SeamPair>,
+    edgeuses: &[Option<EdgeuseId>; 2],
+    grid_join: Option<crate::blend::fillet_solver::p1::GridJoin>,
+    side_edge: EdgeId,
+    edge_of: impl Fn(EdgeuseId) -> Result<Option<EdgeId>>,
+    other_rolls: impl FnOnce() -> Result<bool>,
+) -> Result<Option<crate::blend::fillet_solver::p1::GridJoin>> {
+    let transition = match seam_pair {
+        Some(pair) => edgeuses
+            .contains(&Some(pair.exit_blend))
+            .then_some(pair.passage),
+        None => grid_join,
+    };
+    let Some(join) = transition else {
+        return Ok(None);
+    };
+    if edge_of(join.from)? != Some(side_edge) || (seam_pair.is_none() && other_rolls()?) {
+        return Ok(None);
+    }
+    Ok(Some(join))
+}
+
+/// The side edge uses a Join's second round's end is indexed by and solved on, `radial` the
+/// first round's side edge use seen across its edge: across a transition (`grid_side`) it is
+/// solved on the continuation `to`, and indexed by it too at a seam pair (`seam_pair`), where
+/// `radial` lies on the intervening face, on neither round. A moved grid Join still indexes by
+/// `radial`, its original face. Without a transition both are `radial`.
+fn second_side_uses(
+    seam_pair: bool,
+    grid_side: Option<crate::blend::fillet_solver::p1::GridJoin>,
+    radial: EdgeuseId,
+) -> (EdgeuseId, EdgeuseId) {
+    let index_use = match (seam_pair, grid_side) {
+        (true, Some(join)) => join.to,
+        _ => radial,
+    };
+    (index_use, grid_side.map_or(radial, |join| join.to))
+}
+
 /// Not upstream: the start of geometry `g`'s solve at vertex `v` taken from the ball of `other`,
 /// the other blend at the same Join vertex, where `start` (`g`'s rail end there) is no ball of
 /// `g`'s own offsets and `other`'s is one of both blends'. A rollover partway along `g`'s rail
@@ -794,6 +851,9 @@ fn rolls_anywhere(fb: &FilletBrep, solvers: &RailSolvers<'_>, g: FilletGeomId) -
 /// already, except at a pending grid rollover where the old section can
 /// still be close to both offsets but miss the new side edge. Where `other` has no
 /// such ball at `v`, or where its centre is not on both of `g`'s offsets: nothing is changed.
+/// `other`'s offsets are its geometry's own copies (its solver gives them to each of its
+/// geometries, at construction and at each split), so the rollover's call, which holds `g`'s
+/// solver alone, reads them without `other`'s solver.
 ///
 /// # Errors
 /// Those of the lookups, evaluations and drops.
@@ -4270,19 +4330,26 @@ impl FilletBrep {
         // A Join that moved across a tangent grid has two different side
         // edges until the partial rollover. Solve the original side first,
         // then let the round already on the continuation place the section.
+        // A seam pair's passage holds whatever either round rolled onto
+        // ([`carried_transition`]).
+        let seam_pair = corners.corner(corner)?.seam_pair;
         let mut grid_side = None;
         if let (None, Some(g1), Some(g2)) = (opt_fg, fillet_geom1, fillet_geom2) {
             if g1 != g2 {
                 for (g, other) in [(g1, g2), (g2, g1)] {
                     let si = RailSolvers::geom_solver(self, g)?;
-                    let Some(join) = solvers.solver(si)?.grid_join else {
+                    let solver = solvers.solver(si)?;
+                    let Some(join) = carried_transition(
+                        seam_pair,
+                        &solver.edgeuses,
+                        solver.grid_join,
+                        side_edge,
+                        |eu| eu1::edge(&*target, eu),
+                        || rolls_anywhere(&*self, &*solvers, other),
+                    )?
+                    else {
                         continue;
                     };
-                    if eu1::edge(target, join.from)? != Some(side_edge)
-                        || rolls_anywhere(self, solvers, other)?
-                    {
-                        continue;
-                    }
                     side_eu1 = eu1::radial(target, join.from)?
                         .ok_or_else(|| missing_set_up(OP, FilletSetUp::RadialEdgeUse))?;
                     fillet_geom1 = Some(other);
@@ -4765,12 +4832,15 @@ impl FilletBrep {
             // upstream dereferences a NULL side edge use there
             let side_eu2 =
                 side_eu2.ok_or_else(|| missing_set_up(OP, FilletSetUp::RadialEdgeUse))?;
+            // At a two-seam corner the near radial is on the intervening
+            // face, never on this solver. A moved grid still indexes by
+            // its original face, before following the continuation.
+            let (index_use, side_eu2) = second_side_uses(seam_pair.is_some(), grid_side, side_eu2);
             let other_rail_index =
-                self.rail_index_of_side_eu_resolved(g2, side_eu2, target, &|id| {
+                self.rail_index_of_side_eu_resolved(g2, index_use, target, &|id| {
                     solvers.solver(id)
                 })?;
 
-            let side_eu2 = grid_side.map_or(side_eu2, |join| join.to);
             let (vu2, mut tsect2) = self.rail_end_tsect(v, Some(g2), vu1, OP)?;
             let mut found = false;
             let mut edgeuse_parameter2 = 0.0;
@@ -4796,6 +4866,10 @@ impl FilletBrep {
             } else {
                 guess_edge_parameters
             };
+            // The solver can find a root on the extension of a side edge.
+            // Prefer a root on the continuation itself. Only fall back to
+            // the first extension hit for the shared-end check below.
+            let mut extension = None;
             for guess in guesses {
                 if found {
                     break;
@@ -4813,6 +4887,7 @@ impl FilletBrep {
                 } else {
                     None
                 };
+                let initial = grid_side.map(|_| tsect2.clone());
                 let r = rail_edgeuse_intersect(
                     self,
                     k,
@@ -4829,6 +4904,13 @@ impl FilletBrep {
                     self.fillet_vertexuse_mut(vu2)?.set_tsect_pnt(&tsect2);
                 }
                 if let Some(p) = r? {
+                    if let (Some(initial), Some(e)) = (initial, side_edge2) {
+                        if !edge::interval(target, e)?.contains_value(p, 0.) {
+                            let candidate = std::mem::replace(&mut tsect2, initial);
+                            extension.get_or_insert((p, candidate));
+                            continue;
+                        }
+                    }
                     found = true;
                     edgeuse_parameter2 = p;
                     break;
@@ -4842,6 +4924,13 @@ impl FilletBrep {
             // the side edge (where a face cuts a cylinder at a shallow angle, the ball that
             // touches the cylinder's surface past the edge that cut it away), which the solve
             // then finds. Ends that agree are left as found, to the last bit.
+            if !found {
+                if let Some((t, point)) = extension {
+                    tsect2 = point;
+                    edgeuse_parameter2 = t;
+                    found = true;
+                }
+            }
             if let Some((e, t1)) = first_end.filter(|&(e, _)| found && Some(e) == side_edge2) {
                 let zone = k.tolerances.zone_tol_3d;
                 let on_edge = |target: &Brep, t: f64| -> Result<Point3> {
@@ -4929,13 +5018,17 @@ impl FilletBrep {
                 let ivl = edge::interval(target, e)?;
                 // At the shared vertex the two rail ends already meet.
                 // There is no interval on the continuation to roll over.
-                let at_grid = join.shared
-                    && ends_in_grid_zone(
-                        vertex::point(target, join.grid)?,
-                        [first_contact, Some(contact)],
-                        target.tolerance(),
-                    );
-                if at_grid {
+                // The two contacts may lie on opposite sides of the grid and
+                // farther than the tolerance from each other. Only the grid
+                // point is known to fit both when the parameter snaps there.
+                let at_grid = join
+                    .shared
+                    .then(|| vertex::point(target, join.grid))
+                    .transpose()?
+                    .filter(|&point| {
+                        ends_in_grid_zone(point, [first_contact, Some(contact)], target.tolerance())
+                    });
+                if at_grid.is_some() {
                     edgeuse_parameter2 = if starts_at_grid(target, e, join.grid)? {
                         ivl.min()
                     } else {
@@ -4954,7 +5047,12 @@ impl FilletBrep {
                 }
                 let on_neighbour = eu1::radial(target, side_eu2)?
                     .ok_or_else(|| missing_set_up(OP, FilletSetUp::RadialEdgeUse))?;
-                placed = Some((contact, on_neighbour, edgeuse_parameter2, at_grid));
+                placed = Some((
+                    at_grid.unwrap_or(contact),
+                    on_neighbour,
+                    edgeuse_parameter2,
+                    at_grid.is_some(),
+                ));
             }
             // Calculate Mate if needed (at most two)
             let mut mate_placed = None;
@@ -6545,6 +6643,64 @@ mod tests {
             .is_some());
     }
 
+    /// A seam pair's passage holds whatever the entry round rolled onto the whole length: the
+    /// exit round carries it from the entry seam, and is indexed by and solved on the exit
+    /// seam (`to`). Dropped where the entry round rolled anywhere, it left both on the entry
+    /// seam's use on the intervening face (`from`), on neither round. The entry round, and the
+    /// exit round at another side edge, carry nothing; a grid Join is still not carried where
+    /// the other round rolled, and is still indexed by its original face.
+    #[test]
+    fn a_seam_pair_passage_holds_after_the_entry_round_rolled() {
+        use crate::blend::fillet_corner::topology::join::SeamPair;
+        use crate::blend::fillet_solver::p1::GridJoin;
+
+        let id = EdgeuseId::from_index;
+        let (entry_seam, exit_seam) = (EdgeId::from_index(1), EdgeId::from_index(2));
+        // the entry seam's use on the intervening face; the exit seam's on the exit support
+        let (from, to) = (id(11), id(21));
+        let edge_of = |eu: EdgeuseId| -> Result<Option<EdgeId>> {
+            Ok(Some(if eu == from { entry_seam } else { exit_seam }))
+        };
+        let passage = GridJoin {
+            grid: VertexId::from_index(3),
+            shared: false,
+            retained: None,
+            from,
+            to,
+        };
+        let pair = Some(SeamPair {
+            exit_blend: id(20),
+            passage,
+        });
+        let entry = [Some(id(10)), Some(id(12))];
+        let exit = [Some(id(20)), Some(id(22))];
+        let carried = |pair, eus: &[Option<EdgeuseId>; 2], grid, side, rolls: bool| {
+            let found = carried_transition(pair, eus, grid, side, edge_of, move || Ok(rolls));
+            found.unwrap()
+        };
+        // rolled: the case the passage was dropped in; not rolled: the control
+        for rolls in [true, false] {
+            let join = carried(pair, &exit, None, entry_seam, rolls).unwrap();
+            assert_eq!((join.from, join.to), (from, to));
+            // the caller indexes and solves the exit round's end on the exit seam
+            assert_eq!(second_side_uses(true, Some(join), from), (to, to));
+            assert!(carried(pair, &entry, None, entry_seam, rolls).is_none());
+            assert!(carried(pair, &exit, None, exit_seam, rolls).is_none());
+        }
+        // the passage dropped: both on the intervening face's use
+        assert_eq!(second_side_uses(true, None, from), (from, from));
+        // a seam pair never asks whether the other round rolled
+        let asked = || Err(defect(OP_RAIL_EU, "asked whether the entry round rolled"));
+        let unasked = carried_transition(pair, &exit, None, entry_seam, edge_of, asked);
+        assert!(matches!(unasked, Ok(Some(_))));
+        // a grid Join (control): not carried where the other round rolled
+        let grid = Some(passage);
+        assert!(carried(None, &entry, grid, entry_seam, true).is_none());
+        let join = carried(None, &entry, grid, entry_seam, false).unwrap();
+        // indexed by its original face, solved on the continuation
+        assert_eq!(second_side_uses(false, Some(join), from), (from, to));
+    }
+
     /// Two straight rails in the plane z = 0 beside a vertex at the origin. Rail 0's edge
     /// leaves along -x and its rail is the line y = d0. Rail 1's edge leaves along
     /// (cos t, sin t), turned t from running straight on, and its rail is that line moved d1
@@ -7294,6 +7450,7 @@ mod tests {
         base: FilletSolver,
         to: EdgeuseId,
         continuation: Option<f64>,
+        first_hit: Option<f64>,
         searched: Vec<(EdgeuseId, f64)>,
     }
 
@@ -7320,7 +7477,7 @@ mod tests {
             }
             tsect.point_type = IntersectionPointType::Crossing;
             Ok(if edgeuse == self.to {
-                self.continuation
+                self.first_hit.take().or(self.continuation)
             } else {
                 Some(guess)
             })
@@ -7390,6 +7547,7 @@ mod tests {
             let join = GridJoin {
                 grid,
                 shared: false,
+                retained: None,
                 from,
                 to: uses[0],
             };
@@ -7488,6 +7646,7 @@ mod tests {
                     base,
                     to: join.to,
                     continuation: None,
+                    first_hit: None,
                     searched: Vec::new(),
                 }
             };
@@ -7652,13 +7811,20 @@ mod tests {
         /// Both rounds' contacts on the grid: each stub's contact is its base's point at
         /// (0.25, 0.5), so every offset's base becomes the plane moving that point there.
         fn contacts_at_grid(&mut self) {
+            self.contacts_near_grid([0., 0.]);
+        }
+
+        fn contacts_near_grid(&mut self, offsets: [f64; 2]) {
             use crate::blend::fillet_custom_solver::{OffsetSurface, SurfaceId};
             let uv = Point2::new(0.25, 0.5);
             let off = bilinear(0.0).evaluate_point(&self.k, uv).unwrap();
             let grid = vertex::point(&self.target, self.join.grid).unwrap();
             for (n, stub) in self.stubs.iter_mut().enumerate() {
                 for (which, slot) in stub.base.surfaces.iter_mut().enumerate() {
-                    let mut plane = Plane::from_normal(grid - off, Vec3::new(0.0, 0.0, 1.0));
+                    let mut plane = Plane::from_normal(
+                        grid + Vec3::new(0., offsets[n], 0.) - off,
+                        Vec3::new(0.0, 0.0, 1.0),
+                    );
                     plane.make_nurb().unwrap();
                     slot.as_mut().unwrap().surface = OffsetSurface::new(
                         &self.k,
@@ -7711,6 +7877,8 @@ mod tests {
             case.assert_unfinished();
         }
 
+        // A root on the extension must not hide a later hit on the trim.
+        case.stubs[1].first_hit = case.stubs[1].continuation;
         let t = ivl.evaluate(0.3);
         case.stubs[1].continuation = Some(t);
         case.solve().unwrap();
@@ -8067,6 +8235,32 @@ mod tests {
         let v = case.fb.fillet_vertex(case.v).unwrap();
         assert_eq!(v.status(), FilStatus::SolverNotConverge);
         assert!(!v.placed_at_grid);
+    }
+
+    #[test]
+    fn a_shared_grid_join_places_the_vertex_within_both_contacts() {
+        for signs in [[0.5, -0.9], [-0.9, 0.5]] {
+            let mut case = GridJoinCase::new();
+            case.join.shared = true;
+            case.stubs[1].base.grid_join = Some(case.join);
+            let grid = vertex::point(&case.target, case.join.grid).unwrap();
+            let tol = case.target.tolerance();
+            let offsets = signs.map(|x| x * tol);
+            case.contacts_near_grid(offsets);
+            case.stubs[1].continuation = Some(
+                edge::interval(&case.target, case.continuation)
+                    .unwrap()
+                    .evaluate(0.3),
+            );
+            case.solve().unwrap();
+            let v = case.fb.fillet_vertex(case.v).unwrap();
+            assert!(v.placed_at_grid && !v.awaits_grid_rollover);
+            let stored = vertex::point(case.fb.brep(), case.v).unwrap();
+            assert_eq!(stored, grid);
+            for offset in offsets {
+                assert!(stored.distance(grid + Vec3::new(0., offset, 0.)) <= tol);
+            }
+        }
     }
 
     /// A grid Join's placement at the grid is written with the rest of the Join, once its

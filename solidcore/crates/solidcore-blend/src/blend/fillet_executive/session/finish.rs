@@ -599,6 +599,12 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
             keys: &keys,
             owner_of: &owner_of,
         };
+        let separate_contacts = self
+            .0
+            .solvers
+            .iter()
+            .flatten()
+            .any(|solver| solver.base().grid_end.is_some());
         let SessionObjects {
             target,
             notification_records,
@@ -638,6 +644,7 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
             stitch.ignore_problems = settings.ignore_problems;
             stitch.fast_edge_compare = settings.fast_edge_compare;
             stitch.squeeze_small_edges = settings.squeeze_small_edges;
+            stitch.preserve_joined_vertices(separate_contacts);
             stitch.split_edges_with_vertices = settings.split_edges_with_vertices;
             stitch.making_manifold_solid = settings.making_manifold_solid;
             stitch.remove_laminar_slivers = settings.remove_laminar_slivers;
@@ -959,8 +966,6 @@ impl FilletSession<'_> {
     ///
     /// # Errors
     /// The first stage error, with the executive's error info recorded as upstream.
-    /// Not upstream: the zones the corners' tangent-grid step refined on the target are
-    /// given back on an error, and kept on success.
     /// Not upstream (WR-513, #1469): a missing-corner note written by this call's corner
     /// stage is kept in [`FilletSession::error_info`] across the later failure, unless
     /// that failure is a no-room refusal; the returned error is still the later stage's
@@ -977,15 +982,11 @@ impl FilletSession<'_> {
     /// [`Self::create_corners`] as solidcore-ops does, opens the same scope.
     pub fn do_fillet(&mut self, k: &mut Kernel) -> Result<()> {
         crate::profile::profile_scope!(k, "blend::session::do_fillet");
-        let separate = self.finish_separate_ends(k);
-        if self.grid_zones_back_on_error(separate)? {
+        if self.finish_separate_ends(k)? {
             return Ok(());
         }
         let tolerance = self.net_tolerance(k);
-        let built = NetScope::within_mut(k, tolerance, |k| self.do_fillet_within(k));
-        self.grid_zones_back_on_error(built)?;
-        self.grid_zones = super::tangent_rollover::GridZones::default();
-        Ok(())
+        NetScope::within_mut(k, tolerance, |k| self.do_fillet_within(k))
     }
 
     /// The tolerance the fillet is built to, the target's approximation tolerance
@@ -1054,9 +1055,7 @@ impl FilletSession<'_> {
     /// restored on every result.
     ///
     /// # Errors
-    /// The first stage error, with all earlier mutations retained but the zones the
-    /// corners' tangent-grid step refined on the target, which are given back (kept on
-    /// success).
+    /// The first stage error, with all earlier mutations retained.
     ///
     /// As the fork does (WR-665, tangency-labs/smlib@e418750), the vertices the fillet
     /// parameters split by fans are joined again afterwards where the blends left more
@@ -1075,13 +1074,10 @@ impl FilletSession<'_> {
         error_out: Option<&mut ErrorInfo<FilletObject>>,
     ) -> Result<()> {
         let tolerance = self.net_tolerance(k);
-        let built = NetScope::within_mut(k, tolerance, |k| {
+        NetScope::within_mut(k, tolerance, |k| {
             let (status, split_and_logged) = self.filleting_split_and_logged(k, error_out);
             status.and(split_and_logged)
-        });
-        self.grid_zones_back_on_error(built)?;
-        self.grid_zones = super::tangent_rollover::GridZones::default();
-        Ok(())
+        })
     }
 
     /// The filleting's status, then the split at the radius law's corners and the blend

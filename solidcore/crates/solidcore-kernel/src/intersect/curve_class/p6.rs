@@ -18,7 +18,9 @@
 //! order, bounded by the initial interval count plus three (every restart removes one,
 //! or splits an interval at one of the input's two ends). Not upstream (WR-647): an
 //! E-E-E or F-F-F input that ends inside an interval it spans splits that interval at
-//! its end before it is combined, so it labels only its own extent.
+//! its end before it is combined, so it labels only its own extent. Not upstream:
+//! `FixEndPointClass` leaves a fillet end at its solved surface/surface/surface point on
+//! the edge when that point lies outside the own zone of both of the edge's vertices.
 //! Homogenization's final squeezes must reduce the count. Nonempty boundary lookups
 //! await p2, as does interval splicing/squeezing.
 //!
@@ -50,7 +52,7 @@
 
 use super::p1::{
     compute_face_point_class, compute_face_point_class_in, missing_defect, src_zone_tol_3d_of,
-    MutableParams, PointParams, ReadOnlyParams, EDGE_NO_VERTEX, EVAL_1ST,
+    MutableParams, PointParams, ReadOnlyParams, EDGE_NO_VERTEX, EVAL_1ST, PC_NO_OBJECT,
 };
 use super::p3::{
     are_coincident_maybe, classify_crv_loc_by_index, connect_intervals, point_class_loc_by_index,
@@ -646,7 +648,37 @@ impl<O: ClassObject> CurveClassification<O> {
         if index < self.size() && self.at(index)?.mid.point_class() == Pc::Edge {
             open = false;
         }
-        if open && super::change_edge_point_class_to_near_vertex(k, geometry, index, self, point)? {
+        let grid_rail = self.doing_fillets()
+            && geometry
+                .grid_rail()
+                .is_some_and(|rail| Some(rail) == self.curve());
+        // A fillet rail between two solved surface/surface/surface
+        // contacts already has a split on each edge. Snapping either
+        // to a nearby vertex would lose the span across the face.
+        if grid_rail
+            && matches!(self.intervals(), [span] if span.mid.point_class() == Pc::Face
+                && span.start.point_class() == Pc::Edge
+                && span.end.point_class() == Pc::Edge
+                && span.start.object() != span.end.object()
+                && span.start.sss_point_flag() && span.end.sss_point_flag())
+            && pc.sss_point().distance(point) <= point.scaled_zero()
+        {
+            return Ok(false);
+        }
+        // A fillet end at its solved surface/surface/surface point is a
+        // vertex of the edge only inside that vertex's own zone, the rule
+        // the edge's split applies (`split_at_contact`). The near-vertex
+        // snap sums the curve's zone with the vertex's. Only an open end
+        // can take that snap, so only there are the edge's vertices read.
+        let solved_apart = open
+            && grid_rail
+            && pc.sss_point_flag()
+            && pc.sss_point().distance(point) <= point.scaled_zero()
+            && outside_end_vertices(k, geometry, &pc, point)?;
+        if open
+            && !solved_apart
+            && super::change_edge_point_class_to_near_vertex(k, geometry, index, self, point)?
+        {
             return Ok(true);
         }
         if index > 0 && index < self.size() {
@@ -785,8 +817,17 @@ impl<O: ClassObject> CurveClassification<O> {
         let closed_xsect_tol_3d =
             xsect_tol_3d_from_zones(a.kernel(), start_obj_zone_tol_3d, end_obj_zone_tol_3d);
 
+        // A rail that cuts off a corner has two independently solved
+        // seam contacts. Combining them would undo the certified split.
+        let cut = self.doing_fillets()
+            && ivl.mid.point_class() == Pc::Face
+            && ivl.start.point_class() == Pc::Edge
+            && ivl.end.point_class() == Pc::Edge
+            && ivl.start.object() != ivl.end.object()
+            && (ivl.start.cuts_corner() || ivl.end.cuts_corner());
+        let ends_meet = end_end_dist < closed_xsect_tol_3d && !cut;
         let mut closed = false;
-        if end_end_dist < closed_xsect_tol_3d {
+        if ends_meet {
             // find out if interval is closed or degenerate
             closed = !self.is_degenerate_interval(a, index, closed_xsect_tol_3d)?;
         }
@@ -844,7 +885,7 @@ impl<O: ClassObject> CurveClassification<O> {
             // When StartPt and EndPt are close together -
             //  - handle closed curves so that ends share a vertex (use start vertex)
             //  - handle short edges - add only start vertex to topology graph
-            if end_end_dist < closed_xsect_tol_3d {
+            if ends_meet {
                 // find out if interval is closed or degenerate
                 let degenerate = self.is_degenerate_interval(a, index, closed_xsect_tol_3d)?;
                 closed = !degenerate;
@@ -2326,6 +2367,26 @@ fn edge_vertices<O: ClassObject>(g: &impl ClassGeometry<O>, e: O) -> Result<(O, 
     }
 }
 
+/// Whether `point` lies outside the own zone of both end vertices of the
+/// edge `pc` classifies to.
+fn outside_end_vertices<O: ClassObject>(
+    k: &Kernel,
+    g: &impl ClassGeometry<O>,
+    pc: &PointClassification<O>,
+    point: Point3,
+) -> Result<bool> {
+    let edge = pc
+        .object()
+        .ok_or_else(|| missing_defect(OP, PC_NO_OBJECT))?;
+    let (first, second) = edge_vertices(g, edge)?;
+    for v in [first, second] {
+        if vertex_point(g, v)?.distance(point) <= object_zone_tol_3d(k, g, Some(v))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn interval_degenerate<O: ClassObject>(
     k: &Kernel,
     geometry: &impl ClassGeometry<O>,
@@ -2598,6 +2659,74 @@ mod tests {
             Err(SolidError::InvalidInput { .. })
         ));
     }
+    /// An edge classification object that no adapter resolves to topology.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    struct Ed;
+    impl ClassObject for Ed {
+        fn class_kind(&self) -> ClassObjectKind {
+            ClassObjectKind::Edge
+        }
+    }
+    struct Ge(Curve);
+    impl ClassGeometry<Ed> for Ge {
+        fn grid_rail(&self) -> Option<Ed> {
+            Some(Ed)
+        }
+        fn curve(&self, _: Ed) -> Option<&Curve> {
+            Some(&self.0)
+        }
+        fn surface(&self, _: Ed) -> Option<&Surface> {
+            None
+        }
+        fn volume(&self, _: Ed) -> Option<&Volume> {
+            None
+        }
+        fn point(&self, _: Ed) -> Option<Point3> {
+            None
+        }
+    }
+
+    /// A fillet end at its solved surface/surface/surface point, beside an interval that
+    /// runs along an edge, is not open: the near-vertex snap never applies there, so the
+    /// end's own edge is not asked for its vertices. Its edge resolves to no topology
+    /// here, so reading them would fail the repair, as it did before the end's own-zone
+    /// rule was limited to open ends.
+    #[test]
+    fn a_solved_fillet_end_beside_an_edge_run_reads_no_vertices() {
+        let k = Kernel::default();
+        let range = Extent1d::from_min_max(0.0, 1.0);
+        let g = Ge(Curve::from(Line::bounded(
+            Vec3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            &range,
+            &BoundedLineOptions::default(),
+        )));
+        let mut cc = CurveClassification::new(&k);
+        cc.set_curve(Some(Ed), false);
+        cc.set_fillet_data(None, true);
+        cc.set_size(&k, 2).unwrap();
+        cc.at_mut(0)
+            .unwrap()
+            .set_interval(&Extent1d::from_min_max(0.0, 0.5));
+        cc.at_mut(1)
+            .unwrap()
+            .set_interval(&Extent1d::from_min_max(0.5, 1.0));
+        cc.at_mut(0)
+            .unwrap()
+            .mid
+            .set_class_object(Pc::Edge, Some(Ed));
+        let point = Vec3::new(0.5, 0.0, 0.0);
+        let end = &mut cc.at_mut(1).unwrap().start;
+        end.set_class_object(Pc::Edge, Some(Ed));
+        end.set_sss_point(point);
+        assert!(cc.doing_fillets());
+        let fixed = cc.fix_end_point_class(&k, &g, 1, point);
+        assert!(matches!(fixed, Ok(false)));
+        // the classification is as it was
+        assert_eq!(cc.size(), 2);
+        assert_eq!(cc.at(1).unwrap().start.point_class(), Pc::Edge);
+    }
+
     /// A face classification object, for the WR-647 split of an F-F-F input.
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum Fc {

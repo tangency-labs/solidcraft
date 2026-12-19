@@ -1610,6 +1610,17 @@ impl FilletBrep {
             tol = crate::topology::face::p2::tolerance(target.brep(), orig_face)?;
         }
 
+        // A tangent split leaves its mate use without a geometry pointer.
+        // On a grid the re-traced piece supplies the section; on the
+        // fitted piece it runs across the skin. Use the same proved
+        // trim as for a section running across a corner round.
+        if g2.is_none() && matches!(surface1.kind(), SurfaceKind::BSpline(_)) {
+            second = self.rolled_grid_section(mate, g1, resolve)?;
+            if second.is_some() {
+                crossed = g1;
+            }
+        }
+
         // Not upstream (#23151): the section is the end row of one round and runs across
         // the other. Its curve is the first one's, so that round is taken first whichever
         // use of the edge is the primary one; the other's trim is the curve lifted onto it.
@@ -1812,6 +1823,48 @@ impl FilletBrep {
         Ok(line)
     }
 
+    fn rolled_grid_section<'solver>(
+        &self,
+        mate: EdgeuseId,
+        first: Option<FilletGeomId>,
+        resolve: &impl Fn(FilletSolverId) -> Result<&'solver FilletSolver>,
+    ) -> Result<Option<(FilletGeomId, f64, Surface)>> {
+        let (Some(_), Some(rolled)) = (first, self.rolled_piece(mate, first)) else {
+            return Ok(None);
+        };
+        let piece = self.geom(rolled)?;
+        let Some(id) = piece.fillet_solver() else {
+            return Ok(None);
+        };
+        let solver = resolve(id)?;
+        if solver.grid_end.is_none() {
+            return Ok(None);
+        }
+        let Some(surface) = piece.fillet_surface(None)?.map(exact_surface).transpose()? else {
+            return Ok(None);
+        };
+        Ok(
+            matches!(surface.kind(), SurfaceKind::ProceduralBlend(_)).then_some((
+                rolled,
+                solver.approx_tol_3d,
+                surface,
+            )),
+        )
+    }
+
+    fn rolled_piece(&self, mate: EdgeuseId, g1: Option<FilletGeomId>) -> Option<FilletGeomId> {
+        self.geoms()
+            .iter()
+            .enumerate()
+            .find_map(|(i, g)| {
+                (g.fillet_geom_type() == FilletGeomType::TangentRollover
+                    && g.side_eus.contains(&mate))
+                .then(|| u32::try_from(i).ok().map(FilletGeomId))
+                .flatten()
+            })
+            .filter(|&r| Some(r) != g1)
+    }
+
     /// Not upstream (#15767): the side curve on a tangent roll-over's rolled piece of
     /// the cross section that `SmFilletGeom::TopologySplit` put between it and the piece
     /// after it. The split gives the section's mate use no fillet geometry (its
@@ -1831,12 +1884,7 @@ impl FilletBrep {
         end_fv: VertexId,
         resolve: &impl Fn(FilletSolverId) -> Result<&'solver FilletSolver>,
     ) -> Result<()> {
-        let rolled = self.geoms().iter().enumerate().find_map(|(i, g)| {
-            (g.fillet_geom_type() == FilletGeomType::TangentRollover && g.side_eus.contains(&mate))
-                .then(|| u32::try_from(i).ok().map(FilletGeomId))
-                .flatten()
-        });
-        let Some(rolled) = rolled.filter(|&r| Some(r) != g1) else {
+        let Some(rolled) = self.rolled_piece(mate, g1) else {
             return Ok(());
         };
         let Some(surface) = self
@@ -3254,6 +3302,33 @@ impl FilletBrep {
         )
     }
 
+    /// A section solved on a seam is shared by the two patches of
+    /// the rollover. Moving either end to one trace's knot would
+    /// detach it from the seam and the neighbouring patch.
+    fn at_grid_split(
+        &self,
+        target: &Brep,
+        solver: &FilletSolver,
+        vertex: VertexId,
+    ) -> Result<bool> {
+        let Some(grid) = solver.grid_end else {
+            return Ok(false);
+        };
+        let end = self.fillet_vertex(vertex)?;
+        let Some(mate) = end.mate(0) else {
+            return Ok(false);
+        };
+        for contact in [end, self.fillet_vertex(mate)?] {
+            if let Some(EntityRef::Edge(seam)) = contact.point_class_object() {
+                let (a, b) = edge::start_end_vertices(target, seam)?;
+                if a == Some(grid) || b == Some(grid) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     #[allow(clippy::too_many_lines)] // one upstream routine
     fn trim_rail_curves_resolved<'s>(
         &mut self,
@@ -3282,7 +3357,8 @@ impl FilletBrep {
             .geom(g)?
             .fillet_solver()
             .ok_or_else(|| broken_link(OP_TRIM, GEOM_NO_SOLVER))?;
-        let app_tol = resolve(sid, OP_TRIM)?.approx_tol_3d;
+        let solver = resolve(sid, OP_TRIM)?;
+        let app_tol = solver.approx_tol_3d;
         // WR-664 (the fork's tangency-labs/smlib@7d79866): the target B-rep's zone
         // tolerance. The fork reads it as `SmTol::GetZoneTol3d(GetEdgeuse(0)->GetBrep())`;
         // the solver's edge uses live in `target`, so it is read from `target` directly
@@ -3414,15 +3490,17 @@ impl FilletBrep {
                     // fork 7d79866: no end span shorter than the zone tolerance
                     let rail_tol = held_curve_zone_tol_3d(k, self.brep(), Some(rail))?;
                     let dropped = t;
-                    t = snap_rail_end_to_knot(
-                        k,
-                        &rail_curve,
-                        rail_tol,
-                        &trim_ivl,
-                        zone_tol,
-                        true,
-                        t,
-                    )?;
+                    if !self.at_grid_split(target, solver, v0)? {
+                        t = snap_rail_end_to_knot(
+                            k,
+                            &rail_curve,
+                            rail_tol,
+                            &trim_ivl,
+                            zone_tol,
+                            true,
+                            t,
+                        )?;
+                    }
 
                     // set Vertexuse0->UVPoint on filletSurface
                     self.fillet_vertexuse_mut(vu0)?
@@ -3473,15 +3551,17 @@ impl FilletBrep {
                     from_start.set_min_max(param1, trim_ivl.max())?;
                     let rail_tol = held_curve_zone_tol_3d(k, self.brep(), Some(rail))?;
                     let solved = param2;
-                    param2 = snap_rail_end_to_knot(
-                        k,
-                        &rail_curve,
-                        rail_tol,
-                        &from_start,
-                        zone_tol,
-                        false,
-                        param2,
-                    )?;
+                    if !self.at_grid_split(target, solver, v1)? {
+                        param2 = snap_rail_end_to_knot(
+                            k,
+                            &rail_curve,
+                            rail_tol,
+                            &from_start,
+                            zone_tol,
+                            false,
+                            param2,
+                        )?;
+                    }
 
                     // set Vertexuse1->UVPoint on filletSurface
                     self.fillet_vertexuse_mut(vu1)?

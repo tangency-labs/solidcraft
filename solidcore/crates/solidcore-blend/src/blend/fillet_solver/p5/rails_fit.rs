@@ -38,9 +38,12 @@
 //! fork's `IsKnifeEdge` ([`is_knife_edge`], `e418750`, WR-665) is here too, used by
 //! `SmFilletCorner::Create`. The
 //! nearest-edge search of `sm_InsideMaterial` keeps the first of equally near edges, in
-//! the face's edge order, as the fork's strict `<` does. There is no recursion.
+//! the face's edge order, as the fork's strict `<` does. A grid round's rail is judged by
+//! its classification as `TestRollOver` resolves it at the grid (`resolve_grid_crossings`):
+//! a touch of the grid vertex is the crossing of the seam the rollover acts on. There is
+//! no recursion.
 
-use super::{RailClassificationContext, LENT_CLASSIFICATION, OP};
+use super::{resolve_grid_crossings, RailClassificationContext, LENT_CLASSIFICATION, OP};
 use crate::blend::fillet_classification::FilletClassObject;
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletGeomType};
 use crate::blend::fillet_solver::p1::{
@@ -864,7 +867,17 @@ pub(super) fn grid_end_residue(
                 .at_most(tol)
                 .is_yes()
         });
-    Ok(contained && rail.length(k, &ivl.interval, crate::math::EFF_ZERO)? <= tol)
+    // A sum of rounded segment lengths can round down to the limit.
+    // As in seam_pieces, leave uncertain intervals to ordinary judgement.
+    if !contained {
+        return Ok(false);
+    }
+    k.check_cancelled(OP)?;
+    match rail.proved_length_at_most(k, &ivl.interval, tol, 256) {
+        Ok(bound) => Ok(bound == Some(true)),
+        Err(SolidError::Unsupported { .. }) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Whether the first and last intervals of a closed rail of an open edge (`closed_rail`),
@@ -1014,7 +1027,8 @@ impl FilletSolver {
     /// means the blend is larger than the faces: `false`. Touching or running along the
     /// face's boundary is on the face.
     ///
-    /// The classification is made as `TestRollOver`'s is and is not kept: each rail's
+    /// The classification is made as `TestRollOver`'s is, a grid round's touch of the grid
+    /// vertex resolved to the crossing its rollover acts on, and is not kept: each rail's
     /// attached classification is as it was.
     ///
     /// # Errors
@@ -1149,14 +1163,23 @@ impl FilletSolver {
                         curve: Some(context.rail_curve(rail)),
                         interval: Some(curve.natural_interval()),
                         uv_curve: context.rail_mate_uv_curve(fillets.brep(), mate),
-                        zone_tol_3d: solver.solver().trace_tol(),
+                        zone_tol_3d: solver.solver().approx_tol_3d,
                         ..ResetOptions::default()
                     },
                 )?;
                 let attached = fillets.fillet_edge_mut(rail)?.curve_class.replace(cc);
-                let classified = fillets.with_rail_classification(rail, |pseudo, cc| {
-                    context.classify(k, target, pseudo, face, cc)
-                });
+                // a grid round's rail is judged as `TestRollOver` reads it: by the crossing its
+                // rollover acts on, the seam crossing a grid's touch hides restored, not by the
+                // classifier's touch of the grid vertex
+                let grid = solver.solver().grid_end;
+                let classified = fillets
+                    .with_rail_classification(rail, |pseudo, cc| {
+                        context.classify(k, target, pseudo, face, cc)
+                    })
+                    .and_then(|()| match grid {
+                        Some(grid) => resolve_grid_crossings(k, target, fillets, rail, face, grid),
+                        None => Ok(()),
+                    });
                 let intervals = fillets
                     .fillet_edge(rail)?
                     .curve_class()

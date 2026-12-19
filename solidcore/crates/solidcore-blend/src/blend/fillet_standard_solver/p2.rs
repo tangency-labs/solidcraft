@@ -126,9 +126,9 @@ use crate::blend::fillet_solver::p4::IntersectorSolver;
 use crate::blend::fillet_standard_solver::p1::SolverRails;
 use crate::blend::fillet_standard_solver::p1::{
     constant_radius_is_kind_of, BoundaryTrimmingType, CircularCrossSectionFsg, ConstantDistanceFs,
-    ConstantRadiusFs, CurveBasedFs, DistanceInitialValues, FilletLaw, FilletSolverType,
-    JacobianSurfaces, SurfaceSurfaceFs, VariableRadiusFs, CONSTANT_RADIUS_ASSISTED_FS_TYPE,
-    CURVE_BASED_FS_TYPE, FIRST_PARTIALS,
+    ConstantRadiusFs, CurveBasedFs, DistanceInitialValues, FilletLaw, FilletLawKind,
+    FilletSolverType, JacobianSurfaces, SurfaceSurfaceFs, VariableRadiusFs,
+    CONSTANT_RADIUS_ASSISTED_FS_TYPE, CURVE_BASED_FS_TYPE, FIRST_PARTIALS,
 };
 use crate::blend::law_corners::{ArcApproximation, LawCornerPieces};
 use crate::curve::curve::p1::GlobalPointSolveOptions;
@@ -1586,22 +1586,187 @@ impl ConstantDistanceFs {
 /// `if (m_pOriginal->GetDegree() > 1)`: `SE(m_pOriginal->Length(m_vLawInterval,
 /// dThisApproxTol3d * 10, dEdgeArcLength))` (a failure leaves `0.0`) and
 /// `rFilletLaw.SetEdgeArcLength(dEdgeArcLength)`.
+///
+/// Not upstream (T-5031): the law is then taken to run along the curve's arc length
+/// ([`FilletLaw::along_arc_length`]), so a law linear from one radius to another is linear
+/// along the edge's length on every curve, not only where its parameter runs with its length
+/// (a line, which keeps the law as it is). A law of one radius (a linear law with equal ends,
+/// a B-spline law whose control radii are one) reads the same everywhere and is kept. Only an
+/// edge's law is taken so (`reverse` its orientation); a law over a centre curve (`None`, a
+/// corner's) keeps the curve's parameter.
 fn set_law_arc_length(
     k: &Kernel,
     curve: &Curve,
     interval: &Extent1d,
     approx_tol_3d: f64,
     law: &mut FilletLaw,
+    reverse: Option<bool>,
 ) -> Result<()> {
     if curve.degree()? > 1 {
         let accuracy = approx_tol_3d * 10.0;
         let edge_arc_length = ignored(curve.length(k, interval, accuracy))?.unwrap_or(0.0);
         law.edge_arc_length = edge_arc_length;
     }
+    let constant = match &law.kind {
+        FilletLawKind::Linear {
+            start_radius,
+            end_radius,
+        } => start_radius == end_radius,
+        FilletLawKind::BSpline { law_curve, .. } => law_curve
+            .control_points()
+            .ok()
+            .and_then(|cps| {
+                cps.first().map(|first| {
+                    cps.iter()
+                        .all(|c| c.x == first.x && c.w.to_bits() == first.w.to_bits())
+                })
+            })
+            .unwrap_or(false),
+        FilletLawKind::Base => true,
+    };
+    if let (false, Some(reverse)) = (constant, reverse) {
+        if let Some(along) = law.along_arc_length(k, curve, interval, reverse, LAW_RUN_ON)? {
+            *law = along;
+        }
+    }
     Ok(())
 }
 
+/// How far past each end of its edge, as a share of the edge's interval, the law of
+/// [`set_law_arc_length`] follows the curve's continuation: as far as the trace's run-on
+/// reaches (the solver's extension factor, at most a half).
+const LAW_RUN_ON: f64 = 0.5;
+
+/// The number of spans [`VariableRadiusFs::cap_run_on`] measures the edge's turn over.
+const TURN_SPANS: usize = 64;
+
+/// The turn (radians) above which [`VariableRadiusFs::cap_run_on`] takes an edge as curved.
+const TURN_TOL: f64 = 1.0e-9;
+
+/// How much of the way to a radius of 0 a falling law runs on past a curved edge's end
+/// ([`VariableRadiusFs::cap_run_on`]).
+const LAW_RUN_ON_SHARE: f64 = 0.9;
+
 impl VariableRadiusFs {
+    /// Not upstream: caps how far the trace's base surface domains run on past their own
+    /// (the solver's extension factor, upstream's 0.5 of each domain's size) where a variable
+    /// round would run on past what it can use.
+    ///
+    /// The run-on past the edge's ends reads the law continued past them
+    /// ([`FilletLaw::evaluate`]), and its stations' law parameters are their feet on the edge's
+    /// curve continued past its ends. Upstream's half of the face's size is no measure of
+    /// either, and on a curved edge it can run the trace onto itself: the rim of a half
+    /// cylinder, a half turn, takes a quarter turn of run-on at each end, so the two run-ons
+    /// meet behind the cylinder, where a point's foot on the continued edge is either one's, and
+    /// a law that grows along the rim reads two radii there (1 and about 3 for a round of 1 to
+    /// 2): the trace's sections across that seam are not one round's, and the solve between
+    /// them fails (`CrossSectionPointNotFound`, "Fillet Surface Computation Failure"). So for
+    /// an edge whose tangent turns through `theta` (less than a full turn) the factor is at
+    /// most a quarter of the turn left, `2 pi - theta`, over `theta`: the share of the edge
+    /// that turns half of the way to where its two continuations meet (an arc's own
+    /// continuation turns on as it does, and a run-on of `(2 pi - theta) / 2` at each end
+    /// closes the circle). The turn is the sum of the angles between its tangents at
+    /// [`TURN_SPANS`] + 1 points evenly spaced in its parameter, each taken as the atan2 of
+    /// its sine and cosine, so a straight edge in any direction turns by a rounding.
+    ///
+    /// On such a curved edge a law that falls toward an end runs on past it, along the
+    /// curve, toward a radius of 0, where the balls shrink to nothing and the trace's
+    /// sections fail (the rim's round of 0.5 to 3, run on a quarter turn past its 0.5 end,
+    /// reaches 0.025 and fails; held to a tenth of the end's radius it builds, to the
+    /// rolling ball's volume). So there the factor is also at most the share of the edge's
+    /// parameter that takes the law from its radius `r` at that end to a tenth of it
+    /// ([`LAW_RUN_ON_SHARE`] `r / |r'|`, `r'` the law's slope in the edge's parameter). A
+    /// straight edge keeps its run-on whatever its law: there the run-on past a falling end
+    /// runs to a radius of 0 and below and the round builds whatever its continuation does
+    /// out there, which the end faces trim away, as before (a steep law, 2 to 50, builds so).
+    ///
+    /// A closed edge (its ends one point) keeps the factor: its faces run on round it as
+    /// periodic ones.
+    ///
+    /// Across the edge the trace's reach is the session's (`extend_trace_to_its_rails`,
+    /// which takes the larger of it and the factor's), so a round wider than its faces is
+    /// still traced to its rails.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::Unported`] and a cancellation from the edge curve's or the law's
+    /// evaluation (a failed evaluation otherwise caps nothing).
+    pub fn cap_run_on(&mut self, k: &Kernel) -> Result<()> {
+        let ivl = self.law_interval;
+        let length = ivl.max() - ivl.min();
+        if !(length > 0.0 && length.is_finite()) {
+            return Ok(());
+        }
+        let Some(curve) = self.curve_based.original.as_ref() else {
+            return Ok(());
+        };
+        let tol = self.curve_based.solver.approx_tol_3d;
+        // a closed edge (a whole rim) runs on as its periodic faces do: nothing to cap
+        let ends = (
+            curve.evaluate_point(k, ivl.min()),
+            curve.evaluate_point(k, ivl.max()),
+        );
+        match ends {
+            (Ok(a), Ok(b)) if a.distance(b) > tol => {}
+            (Err(e), _) | (_, Err(e)) if e.is_unported_or_cancelled() => return Err(e),
+            _ => return Ok(()),
+        }
+        let mut factor = self.curve_based.solver.extension_factor();
+        // the edge's turn
+        {
+            let mut turn = 0.0;
+            let mut last: Option<Vec3> = None;
+            for i in 0..=TURN_SPANS {
+                let t = ivl.evaluate(i as f64 / TURN_SPANS as f64);
+                let derivs = match curve.evaluate(k, t, 1, true, true) {
+                    Ok(derivs) => derivs,
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    // a curve with no evaluation of its own (a composite) is not measured
+                    Err(_) => {
+                        turn = f64::NAN;
+                        break;
+                    }
+                };
+                let Some(tangent) = derivs.get(1).and_then(|d| d.unitize().ok()) else {
+                    continue;
+                };
+                if let Some(prev) = last {
+                    // (the angle by its sine and cosine: acos of a dot a rounding under 1
+                    // reads a straight edge as turning by 1e-8 a span)
+                    turn += det::atan2(prev.cross(tangent).length(), prev.dot(tangent));
+                }
+                last = Some(tangent);
+            }
+            let left = 2.0 * PI - turn;
+            if turn > 0.0 && left > 0.0 {
+                let room = left / (4.0 * turn);
+                if room < factor {
+                    factor = room;
+                }
+            }
+            // a turning edge's law: from each end where it falls outward, as far as a tenth
+            // of the end's radius
+            if turn > TURN_TOL {
+                for (t, outward) in [(ivl.min(), -1.0), (ivl.max(), 1.0)] {
+                    let [r, slope, _] = match self.law.evaluate(t, &ivl, self.law_orientation) {
+                        Ok(values) => values,
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        // a law with no value there caps nothing
+                        Err(_) => continue,
+                    };
+                    if slope * outward < 0.0 && r.abs() > tol {
+                        let room = LAW_RUN_ON_SHARE * r.abs() / slope.abs() / length;
+                        if room < factor {
+                            factor = room;
+                        }
+                    }
+                }
+            }
+        }
+        self.curve_based.solver.set_extension_factor(factor);
+        Ok(())
+    }
+
     /// `SmVariableRadiusFS(crContext, dThisApproxTol3d, dAngleTolerance,
     /// dTangencyTolerance, dDistance, pEdgeuse, rFilletLaw, bLawOrientation)`: the edge
     /// use and its radial, the edge curve as original curve and its interval as law
@@ -1652,7 +1817,14 @@ impl VariableRadiusFs {
             .curve
             .clone()
             .ok_or_else(|| SolidError::invalid_input(OP, "edge without curve"))?;
-        set_law_arc_length(k, &original, &law_interval, approx_tol_3d, &mut law)?;
+        set_law_arc_length(
+            k,
+            &original,
+            &law_interval,
+            approx_tol_3d,
+            &mut law,
+            Some(law_orientation),
+        )?;
         curve_based.original = Some(original);
 
         if k.fixes.fillet_knife_edge_rounds {
@@ -1794,7 +1966,15 @@ impl VariableRadiusFs {
         )?;
         curve_based.solver.edgeuses = [None, None];
         let law_interval = center_curve.natural_interval();
-        set_law_arc_length(k, &center_curve, &law_interval, approx_tol_3d, &mut law)?;
+        // (a law over a centre curve, a corner's, keeps its parameter)
+        set_law_arc_length(
+            k,
+            &center_curve,
+            &law_interval,
+            approx_tol_3d,
+            &mut law,
+            None,
+        )?;
         curve_based.original = Some(center_curve);
         curve_based.solver.orientations = orientations;
 
@@ -2910,24 +3090,44 @@ fn normal_turn(along: Vec3, across: Vec3, circle: Vec3) -> Result<f64> {
 /// appreciably between sections. At either rail the circle's tangent is
 /// (r0 x r1) x r, where r0 and r1 are the radii from the centre to the rails.
 /// Compare the normals made with the *same* longitudinal tangent, so that
-/// only the interpolation across the sections is measured.
+/// the reference is the rolling circle even if the builder moved the arc's
+/// last control point. Using the edited tangent as the reference would hide
+/// the normal error introduced by that edit.
 fn rail_normal_turn(
     skin: &BSplineSurface,
     centre: &BSplineCurve,
     rails: [&BSplineCurve; 2],
     t: f64,
     tolerance: f64,
-) -> Result<f64> {
+) -> Result<Option<f64>> {
     const OP: &str = "blend::fillet_standard_solver::p2::rail_normal_turn";
     let [a, b] = rails;
     let (p, q) = (a.evaluate_point(t)?, b.evaluate_point(t)?);
     let c = centre.evaluate_point(t)?;
     let (r, s) = (p - c, q - c);
-    // A point or a section joining unequal radii has no such circle.
-    if p.distance(q) < tolerance || (r.length() - s.length()).abs() > tolerance {
-        return Ok(0.);
+    // The generator drops a relative radius mismatch even when
+    // the absolute gap is inside the fit tolerance.
+    let (first, second) = (r.length(), s.length());
+    if p.distance(q) < tolerance
+        || super::p1::section_radii_disagree(first, second)
+        || !super::p1::retains_arc((first - second).abs(), tolerance)
+    {
+        return Ok(None);
     }
-    let plane = r.unitize()?.cross(s.unitize()?).unitize()?;
+    let (u, v) = (r.unitize()?, s.unitize()?);
+    let cross = u.cross(v);
+    if cross.length_squared() < EFF_ZERO_SQ {
+        // The fit has no reference plane here. Keep this a solver
+        // refusal, as in the circular section builder.
+        let angle = u.angle_between(v)?;
+        let cause = if angle < EFF_ZERO_SQRT {
+            SolverFailure::SweepAngleTooSmall { angle }
+        } else {
+            SolverFailure::SweepAngleNearHalfTurn { angle }
+        };
+        return Err(SolidError::blend_solver(OP, cause));
+    }
+    let plane = cross.unitize()?;
     let domain = skin.natural_uv_domain();
     let mut worst: f64 = 0.;
     for (v, radius) in [(domain.min().y, r), (domain.max().y, s)] {
@@ -2949,14 +3149,47 @@ fn rail_normal_turn(
         }
         worst = worst.max(turn);
     }
-    Ok(worst)
+    Ok(Some(worst))
+}
+
+/// Poll cancellation and charge one full pass against the shared budget.
+type RepairPoll<'a> = dyn FnMut() -> Result<()> + 'a;
+
+/// Reuse each rail's stability check across the spans of one fit. Rebuild
+/// it only after inserting stations. The skin also spreads a short end span,
+/// so measure the split against its ends after that spread.
+fn station_check(
+    rail: &BSplineCurve,
+) -> Result<impl FnMut([f64; 3], &mut RepairPoll<'_>) -> Result<bool> + '_> {
+    use crate::math::EFF_ZERO_PARAM;
+    use crate::nurbs::nurbs_crv::{
+        fixup_knot_vector, knot_insertion_check, knots_fixup_would_move,
+    };
+    let knots = rail.nurb_ref()?.knots();
+    let mut moved = knot_insertion_check(knots, EFF_ZERO_PARAM);
+    Ok(move |[a, mid, b]: [f64; 3], poll: &mut RepairPoll<'_>| {
+        let span_kept = knots.first().zip(knots.last()).is_some_and(|(&u0, &u1)| {
+            let mut own = [u0, a, b, u1];
+            fixup_knot_vector(&mut own, EFF_ZERO_PARAM);
+            let [lo, near, far, hi] = own;
+            knots_fixup_would_move(&[lo, near, mid, far, hi], EFF_ZERO_PARAM).is_none()
+        });
+        if !span_kept {
+            return Ok(false);
+        }
+        // An unresolved cluster blocks this proposal only. Other spans
+        // may still refine the fit. Propagate cancellation and budget errors.
+        match moved(mid, poll) {
+            Err(SolidError::NotConverged { .. }) => Ok(false),
+            result => result.map(|collision| collision.is_none()),
+        }
+    })
 }
 
 /// One span `[a, b]` of the refit in [`CircularCrossSectionFsg::create_surface`]:
-/// the station it may add (its midpoint, when that is a constructible section
-/// whose knots both rails and the skin keep) and the largest normal turn sampled
-/// over it.
-fn span_turn(
+/// its candidate midpoint and the largest normal turn sampled over it.
+/// Check the candidate's knots only if another fit is necessary.
+fn checked_span_turn(
     skin: &BSplineSurface,
     centre: &BSplineCurve,
     rails: [&BSplineCurve; 2],
@@ -2964,60 +3197,26 @@ fn span_turn(
     tolerance: f64,
 ) -> Result<(Option<f64>, f64)> {
     use crate::blend::fillet_intersector::SKIN_SHARES;
-    use crate::math::EFF_ZERO_PARAM;
-    use crate::nurbs::nurbs_crv::{
-        fixup_knot_vector, knot_insertion_fixup_would_move, knots_fixup_would_move,
-    };
     let [rail1, rail2] = rails;
     let mid = f64::midpoint(a, b);
     let left = rail1.evaluate_point(mid)?;
     let right = rail2.evaluate_point(mid)?;
-    // A second point section cannot supply a tangent, and a refit must not
-    // reinsert a section that the point-span refinement stopped short of.
-    // Nor can it add a station a knot fix-up would move: the skin spreads
-    // knots closer than `EFF_ZERO_PARAM`, the rule by which
-    // `synchronize_section_curves` refuses a knot union, and inserting the
-    // station rebuilds each rail, merging knots closer than the scaled zero
-    // of that rail's end knots, not the span's. Those ends bracket the span
-    // only to set the zero: what lies between them and it is the rail's own,
-    // and the fix-up moves it with or without the station. An end span
-    // shorter than `EFF_ZERO_PARAM` is spread by moving its inner knot
-    // toward the station, so the station is measured from the span's ends
-    // where the fix-up leaves them. A short pair of the rail below the span
-    // spreads `a` toward it too: the station must stay where that leaves it.
-    // A short pair above the span can push the other end down and move
-    // the station on a copy of the skin. Check both passes on both rails.
-    // Check the normals even where the span cannot be subdivided: a share
-    // of point width is exempt by itself, a wider one is not.
-    let holds = |rail: &BSplineCurve| -> Result<bool> {
-        let knots = rail.nurb_ref()?.knots();
-        let span_kept = knots.first().zip(knots.last()).is_some_and(|(&u0, &u1)| {
-            let mut own = [u0, a, b, u1];
-            fixup_knot_vector(&mut own, EFF_ZERO_PARAM);
-            let [lo, near, far, hi] = own;
-            knots_fixup_would_move(&[lo, near, mid, far, hi], EFF_ZERO_PARAM).is_none()
-        });
-        Ok(span_kept && knot_insertion_fixup_would_move(knots, mid, EFF_ZERO_PARAM).is_none())
-    };
+    // Measure the normals even when a station cannot be inserted.
     let mut split = None;
-    if left.distance(right) >= tolerance && holds(rail1)? && holds(rail2)? {
+    if left.distance(right) >= tolerance {
         let center = centre.evaluate_point(mid)?;
         let (r, s) = (left - center, right - center);
-        // A rail on the centre leaves the section no radius, which the
-        // refit's section refuses (`RadiusVanishes`): no station. The shares
-        // below still measure the span, exempting its unequal radii.
-        if r.length_squared() >= EFF_ZERO_SQ && s.length_squared() >= EFF_ZERO_SQ {
-            let angle = r.unitize()?.angle_between(s.unitize()?)?;
-            if (EFF_ZERO_SQRT..=PI - EFF_ZERO_SQRT).contains(&angle) {
-                split = Some(mid);
-            }
+        if super::p1::usable_section(r, s)? {
+            split = Some(mid);
         }
     }
     let mut worst: f64 = 0.;
     for share in SKIN_SHARES {
         if share > 0. && share < 1. {
             let t = a + (b - a) * share;
-            worst = worst.max(rail_normal_turn(skin, centre, rails, t, tolerance)?);
+            if let Some(turn) = rail_normal_turn(skin, centre, rails, t, tolerance)? {
+                worst = worst.max(turn);
+            }
         }
     }
     Ok((split, worst))
@@ -3049,6 +3248,55 @@ impl CircularCrossSectionFsg {
         rail1: &mut BSplineCurve,
         rail2: &mut BSplineCurve,
     ) -> Result<BSplineSurface> {
+        self.fit_circular_skin(
+            k,
+            approx_tol_3d,
+            solver_type,
+            center_line,
+            [rail1, rail2],
+            None,
+        )
+    }
+
+    /// Require the radius bound over the full fitting domain, including
+    /// for modes without normal refinement. Publish the three curves only
+    /// with a certified skin.
+    pub(crate) fn create_radius_checked_skin(
+        &self,
+        k: &Kernel,
+        tolerance: f64,
+        radius: f64,
+        centre: &mut BSplineCurve,
+        rails: [&mut BSplineCurve; 2],
+    ) -> Result<BSplineSurface> {
+        let [left, right] = rails;
+        let (mut c, mut a, mut b) = (
+            centre.clone_exact(),
+            left.clone_exact(),
+            right.clone_exact(),
+        );
+        let skin = self.fit_circular_skin(
+            k,
+            tolerance,
+            FilletSolverType::ConstRadius,
+            &mut c,
+            [&mut a, &mut b],
+            Some(radius),
+        )?;
+        (*centre, *left, *right) = (c, a, b);
+        Ok(skin)
+    }
+
+    fn fit_circular_skin(
+        &self,
+        k: &Kernel,
+        approx_tol_3d: f64,
+        solver_type: FilletSolverType,
+        center_line: &mut BSplineCurve,
+        [rail1, rail2]: [&mut BSplineCurve; 2],
+        radius: Option<f64>,
+    ) -> Result<BSplineSurface> {
+        use crate::blend::fillet_intersector::round_within_radius;
         use crate::blend::fillet_intersector::SKIN_ROUNDS;
         use crate::geom::tol::ANG_TOL_RAD;
         const OP: &str =
@@ -3064,27 +3312,49 @@ impl CircularCrossSectionFsg {
             )
         };
         let mut skin = fit(center_line, rail1, rail2)?;
+        let span = rail1.natural_interval();
+        let width =
+            |t| -> Result<f64> { Ok(rail1.evaluate_point(t)?.distance(rail2.evaluate_point(t)?)) };
+        // Refinement is specific to collapsed circular sections. A caller
+        // asking for a radius bound still needs it on a single-pass fit.
         if solver_type != FilletSolverType::ConstRadius
             || self.approximate_arcs
             || self.mirror
             || self.complement
+            || (width(span.min())? >= approx_tol_3d && width(span.max())? >= approx_tol_3d)
         {
-            return Ok(skin);
-        }
-        let span = rail1.natural_interval();
-        let width =
-            |t| -> Result<f64> { Ok(rail1.evaluate_point(t)?.distance(rail2.evaluate_point(t)?)) };
-        if width(span.min())? >= approx_tol_3d && width(span.max())? >= approx_tol_3d {
+            if let Some(r) = radius {
+                if !round_within_radius(k, &skin, center_line, r, approx_tol_3d)? {
+                    return Err(SolidError::blend(
+                        OP,
+                        BlendFailure::NotCertified {
+                            halvings: 0,
+                            stations: rail1.knots(None)?.0.len(),
+                        },
+                    ));
+                }
+            }
             return Ok(skin);
         }
 
         // The interior column is interpolated through all sections. Adding
         // a station can move its worst turn into a neighbouring span. Refine
         // the whole fit together, retaining both rail curves by knot insertion.
+        // A clustered rail can require many whole-vector repairs per
+        // proposal. Share the skin's station budget across both rails
+        // and every round. A fixed rail never spends this budget.
+        let mut passes = rail1
+            .nurb_ref()?
+            .knots()
+            .len()
+            .saturating_mul(crate::blend::fillet_intersector::SKIN_STATION_FACTOR);
+        // A single sequence of fits serves both checks. Do not start a
+        // new sequence for every subdivision of the original rails.
+        let mut radius_unproved = false;
         let mut rounds = 0;
         loop {
             let knots = rail1.knots(None)?.0;
-            let mut splits = Vec::new();
+            let mut candidates = Vec::new();
             let mut worst: f64 = 0.;
             for pair in knots.windows(2) {
                 k.check_cancelled(OP)?;
@@ -3092,14 +3362,63 @@ impl CircularCrossSectionFsg {
                     return Err(defect(OP, "a span has two knots"));
                 };
                 let (split, turn) =
-                    span_turn(&skin, center_line, [rail1, rail2], [a, b], approx_tol_3d)?;
-                splits.extend(split);
+                    checked_span_turn(&skin, center_line, [rail1, rail2], [a, b], approx_tol_3d)?;
+                if let Some(mid) = split {
+                    candidates.push([a, mid, b]);
+                }
                 worst = worst.max(turn);
             }
-            if worst < ANG_TOL_RAD {
-                return Ok(skin);
+            // Detect an unsupported continuation on the very first fit.
+            // Refining the rails cannot change the centre's end polynomial.
+            let domain = center_line.natural_interval();
+            let extended = span.min() < domain.min() || span.max() > domain.max();
+            if worst < ANG_TOL_RAD || (rounds == 0 && extended) {
+                let certified = match radius {
+                    Some(r) => round_within_radius(k, &skin, center_line, r, approx_tol_3d)?,
+                    None => true,
+                };
+                if worst < ANG_TOL_RAD {
+                    if certified {
+                        return Ok(skin);
+                    }
+                    radius_unproved = true;
+                }
             }
-            if rounds == SKIN_ROUNDS || splits.is_empty() {
+            // Only a failed fit needs to test proposed knots.
+            let mut splits = Vec::new();
+            if rounds < SKIN_ROUNDS {
+                k.check_cancelled(OP)?;
+                let mut left = station_check(rail1)?;
+                let mut right = station_check(rail2)?;
+                let mut repair = || {
+                    k.check_cancelled(OP)?;
+                    passes = passes.checked_sub(1).ok_or_else(|| {
+                        SolidError::blend(
+                            OP,
+                            BlendFailure::NotCertified {
+                                halvings: rounds,
+                                stations: knots.len(),
+                            },
+                        )
+                    })?;
+                    Ok(())
+                };
+                for span @ [_, mid, _] in candidates {
+                    if left(span, &mut repair)? && right(span, &mut repair)? {
+                        splits.push(mid);
+                    }
+                }
+            }
+            if splits.is_empty() {
+                if radius_unproved {
+                    return Err(SolidError::blend(
+                        OP,
+                        BlendFailure::NotCertified {
+                            halvings: rounds,
+                            stations: knots.len(),
+                        },
+                    ));
+                }
                 return Err(SolidError::blend(
                     OP,
                     BlendFailure::SkinNormalPastStationCap {
@@ -3110,14 +3429,17 @@ impl CircularCrossSectionFsg {
                     },
                 ));
             }
-            // The last span's measure follows its poll. A stop seen here
-            // leaves both rails as the last fit made them, with no station.
+            // Publish all three curves together only after a successful fit.
             k.check_cancelled(OP)?;
-            for t in splits {
-                rail1.insert_one_knot(t, 1)?;
-                rail2.insert_one_knot(t, 1)?;
-            }
-            skin = fit(center_line, rail1, rail2)?;
+            let (mut center, mut left, mut right) = (
+                center_line.clone_exact(),
+                rail1.clone_exact(),
+                rail2.clone_exact(),
+            );
+            left.insert_knots(&splits)?;
+            right.insert_knots(&splits)?;
+            skin = fit(&mut center, &mut left, &mut right)?;
+            (*center_line, *rail1, *rail2) = (center, left, right);
             rounds += 1;
         }
     }
@@ -3163,91 +3485,6 @@ impl CircularCrossSectionFsg {
         };
         *center_line = b;
         r
-    }
-    /// Refines a circular skin at a collapsed end until its full fitting domain
-    /// meets the radius tolerance about the traced centre line. Knot insertion
-    /// leaves the input rails' geometry unchanged. A trial is installed only
-    /// after it passes the bound. If no refinement passes, keep the original fit.
-    pub(crate) fn create_radius_checked_skin(
-        &self,
-        k: &Kernel,
-        tolerance: f64,
-        radius: f64,
-        centre: &mut BSplineCurve,
-        rails: [&mut BSplineCurve; 2],
-    ) -> Result<BSplineSurface> {
-        use crate::blend::fillet_intersector::round_within_radius;
-        const FIT: &str = "blend::fillet_standard_solver::p2::create_radius_checked_skin";
-        let [left, right] = rails;
-        let trial = |cl: &mut BSplineCurve, a: &mut BSplineCurve, b: &mut BSplineCurve| {
-            self.create_surface(k, tolerance, FilletSolverType::ConstRadius, cl, a, b)
-        };
-        let span = left.natural_interval();
-        let collapsed = !self.approximate_arcs
-            && !self.mirror
-            && !self.complement
-            && [span.min(), span.max()].into_iter().any(|t| {
-                left.evaluate_point(t)
-                    .ok()
-                    .zip(right.evaluate_point(t).ok())
-                    .is_some_and(|(a, b)| a.distance(b) < tolerance)
-            });
-        if !collapsed {
-            return trial(centre, left, right);
-        }
-        // Start each fit from the same curves, before the skin synchronizes
-        // knots or moves a shared endpoint.
-        let [source, a, b] = [centre.copy(), left.copy(), right.copy()];
-        let original = trial(centre, left, right)?;
-        let radius_check = |skin: &BSplineSurface, cl: &BSplineCurve| match round_within_radius(
-            k, skin, cl, radius, tolerance,
-        ) {
-            Ok(within) => Ok(Some(within)),
-            Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
-            Err(_) => Ok(None),
-        };
-        if radius_check(&original, centre)? == Some(true) {
-            return Ok(original);
-        }
-        for parts in [2_u32, 4] {
-            k.check_cancelled(FIT)?;
-            let refit = || -> Result<_> {
-                let mut cl = source.copy();
-                let [mut a, mut b] = [a.copy(), b.copy()];
-                for rail in [&mut a, &mut b] {
-                    let (knots, _) = rail.knots(None)?;
-                    for pair in knots.windows(2) {
-                        let [first, last] = *pair else {
-                            continue;
-                        };
-                        for i in 1..parts {
-                            let t = first + (last - first) * f64::from(i) / f64::from(parts);
-                            if t > first && t < last {
-                                rail.insert_one_knot(t, 1)?;
-                            }
-                        }
-                    }
-                }
-                let skin = trial(&mut cl, &mut a, &mut b)?;
-                Ok((skin, cl, a, b))
-            };
-            match refit() {
-                Ok((skin, cl, a, b)) => {
-                    if radius_check(&skin, &cl)? == Some(true) {
-                        *centre = cl;
-                        *left = a;
-                        *right = b;
-                        return Ok(skin);
-                    }
-                }
-                Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
-                    return Err(e)
-                }
-                _ => {}
-            }
-        }
-        k.check_cancelled(FIT)?;
-        Ok(original)
     }
 }
 
@@ -4726,26 +4963,121 @@ pub struct SurfaceSurfaceStart {
 mod tests {
     use super::*;
 
+    // At a quarter of the original scale, the first chord of 40 is
+    // within the 1e-5 sag limit. The sweep is still 1.6e-6 and its
+    // midpoint still cannot supply a section. The original, out-of-budget
+    // chord is covered by point_span_keeps_the_last_constructible_arc.
+    const REFIT_RADIUS: f64 = 2.5e7;
+
+    fn refit_curves(
+        end: f64,
+        knots: impl IntoIterator<Item = f64>,
+        half_width: f64,
+    ) -> (BSplineCurve, BSplineCurve, BSplineCurve) {
+        use crate::nurbs::b_spline_curve::ControlPointForm;
+        let length = 2500.;
+        let mut a = line_over(p(0., 0., 0.), p(length, -80., 0.), end);
+        let mut b = line_over(p(0., 0., 0.), p(length, 80., 0.), end);
+        let mut c = line_over(p(0., 0., REFIT_RADIUS), p(length, 0., REFIT_RADIUS), end);
+        for t in knots {
+            for curve in [&mut a, &mut b, &mut c] {
+                curve.insert_one_knot(t, 1).unwrap();
+            }
+        }
+        let z = REFIT_RADIUS - (REFIT_RADIUS * REFIT_RADIUS - half_width * half_width).sqrt();
+        let last = a.number_control_points().unwrap() - 1;
+        for (curve, y) in [(&mut a, -half_width), (&mut b, half_width)] {
+            curve
+                .set_control_point(
+                    ControlPointForm::EuclideanRational,
+                    last,
+                    p(length, y, z),
+                    1.,
+                )
+                .unwrap();
+        }
+        (c, a, b)
+    }
+
+    /// One straight rail and one rational cubic on the same unit cylinder.
+    /// The sweep grows from zero to 2 atan(2). The normals pass before
+    /// the interior of the skin fits the cylinder.
+    #[test]
+    fn a_wide_opening_meets_the_radius_between_the_rails() {
+        let k = Kernel::default();
+        let fsg = CircularCrossSectionFsg {
+            approximate_arcs: false,
+            ..Default::default()
+        };
+        for end in [1., 0.5] {
+            let mut c = BSplineCurve::from_nurb(
+                NurbCurve::new(
+                    vec![CPoint::new(0., 0., 0., 1.), CPoint::new(end, 0., 0., 1.)],
+                    1,
+                    vec![0., 0., end, end],
+                )
+                .unwrap(),
+                3,
+                true,
+            );
+            c.set_out_of_bounds_enabled(end < 1.);
+            let mut a = line(p(0., 0., 1.), p(1., 0., 1.));
+            // (t, 4t / (1 + 4t²), (1 - 4t²) / (1 + 4t²)), in Bernstein form.
+            let controls = vec![
+                CPoint::new(0., 0., 1., 1.),
+                CPoint::new(1. / 3., 4. / 3., 1., 1.),
+                CPoint::new(2. / 3., 8. / 3., -1. / 3., 7. / 3.),
+                CPoint::new(5., 4., -3., 5.),
+            ];
+            let mut b = BSplineCurve::from_nurb(
+                NurbCurve::new(controls, 3, vec![0., 0., 0., 0., 1., 1., 1., 1.]).unwrap(),
+                3,
+                true,
+            );
+            let tolerance = 1e-5;
+            let skin = fsg
+                .create_radius_checked_skin(&k, tolerance, 1., &mut c, [&mut a, &mut b])
+                .unwrap();
+            assert!(crate::blend::fillet_intersector::round_within_radius(
+                &k, &skin, &c, 1., tolerance
+            )
+            .unwrap());
+        }
+    }
+
+    /// The checked entry preserves both the normal refusal and the caller's
+    /// curves. The following test checks the stations inside the refit.
+    #[test]
+    fn subdivision_keeps_the_normal_refusal_when_no_trial_fits() {
+        let k = Kernel::default();
+        let (mut c, mut a, mut b) = refit_curves(1., [0.25, 0.5, 0.75], 2.5e6);
+        let fsg = CircularCrossSectionFsg {
+            approximate_arcs: false,
+            ..Default::default()
+        };
+        let before = [&c, &a, &b].map(|r| r.nurb_ref().unwrap().clone());
+        let err = fsg
+            .create_radius_checked_skin(&k, 1e-5, REFIT_RADIUS, &mut c, [&mut a, &mut b])
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.blend_failure(),
+                Some(BlendFailure::SkinNormalPastStationCap { .. })
+            ),
+            "{err:?}"
+        );
+        assert_eq!([&c, &a, &b].map(|r| r.nurb_ref().unwrap().clone()), before);
+        assert_eq!(a.knots(None).unwrap(), b.knots(None).unwrap());
+        assert_eq!(a.knots(None).unwrap().0[1], 0.25);
+    }
+
     #[test]
     fn a_refit_preserves_the_last_constructible_section() {
         // At t = 1/4 the sweep is 1.6e-6. Refining the last
         // span must not split that first span below the angular limit.
-        for (half_width, fits) in [(320., true), (1e7, false)] {
+        for (half_width, fits) in [(80., true), (2.5e6, false)] {
             let k = Kernel::default();
-            let mut a = line(p(0., 0., 0.), p(1e4, -320., 0.));
-            let mut b = line(p(0., 0., 0.), p(1e4, 320., 0.));
-            let mut c = line(p(0., 0., 1e8), p(1e4, 0., 1e8));
-            for t in [0.25, 0.5, 0.75] {
-                a.insert_one_knot(t, 1).unwrap();
-                b.insert_one_knot(t, 1).unwrap();
-                c.insert_one_knot(t, 1).unwrap();
-            }
-            let form = crate::nurbs::b_spline_curve::ControlPointForm::EuclideanRational;
-            let z = 1e8 - (1e16_f64 - half_width * half_width).sqrt();
-            a.set_control_point(form, 4, p(1e4, -half_width, z), 1.)
-                .unwrap();
-            b.set_control_point(form, 4, p(1e4, half_width, z), 1.)
-                .unwrap();
+            let (mut c, mut a, mut b) = refit_curves(1., [0.25, 0.5, 0.75], half_width);
             let fsg = CircularCrossSectionFsg {
                 approximate_arcs: false,
                 ..Default::default()
@@ -4771,6 +5103,119 @@ mod tests {
             assert_eq!(knots[1], 0.25);
             assert_eq!(knots, b.knots(None).unwrap().0);
         }
+    }
+
+    fn span_turn(
+        skin: &BSplineSurface,
+        centre: &BSplineCurve,
+        rails: [&BSplineCurve; 2],
+        span: [f64; 2],
+        tolerance: f64,
+    ) -> Result<(Option<f64>, f64)> {
+        let mut left = station_check(rails[0])?;
+        let mut right = station_check(rails[1])?;
+        let (split, turn) = checked_span_turn(skin, centre, rails, span, tolerance)?;
+        let [a, b] = span;
+        if let Some(m) = split {
+            if !left([a, m, b], &mut || Ok(()))? || !right([a, m, b], &mut || Ok(()))? {
+                return Ok((None, turn));
+            }
+        }
+        Ok((split, turn))
+    }
+
+    #[test]
+    fn a_corrected_section_still_measures_its_normal() {
+        use crate::nurbs::b_spline_surface::SurfParamType;
+        let centre = line(p(0., 2e-5, 0.5), p(1., 2e-5, 0.5));
+        let a = line(p(0., 0., 0.), p(1., -0.75, 0.));
+        let b = line(p(0., 0., 0.), p(1., 0.75, 0.));
+        let skin = BSplineSurface::create_ruled_surface(&a, &b, SurfParamType::V).unwrap();
+        let (_, turn) = span_turn(&skin, &centre, [&a, &b], [0.5, 1.], 1e-5).unwrap();
+        assert!(turn > crate::geom::tol::ANG_TOL_RAD, "turn {turn}");
+    }
+
+    #[test]
+    fn tight_fit_measures_an_unadjusted_arc_but_skips_an_interpolant() {
+        use crate::nurbs::b_spline_surface::SurfParamType;
+        let a = line(p(0., 0., 0.), p(1., -0.75, 0.));
+        let b = line(p(0., 0., 0.), p(1., 0.75, 0.));
+        let skin = BSplineSurface::create_ruled_surface(&a, &b, SurfParamType::V).unwrap();
+        // Both gaps exceed four times the fit tolerance. Only the
+        // second exceeds the builder's threshold for editing an arc.
+        for (offset, measured) in [(3.6e-9, true), (1e-8, false)] {
+            let centre = line(p(0., offset, 0.5), p(1., offset, 0.5));
+            let turn = rail_normal_turn(&skin, &centre, [&a, &b], 1., 1e-9).unwrap();
+            assert_eq!(turn.is_some(), measured);
+        }
+    }
+
+    #[test]
+    fn a_moved_arc_end_is_measured_against_the_round() {
+        let k = Kernel::default();
+        let radius = 0.000_25;
+        let tolerance = 0.00001;
+        for gap in [0., 0.000_012] {
+            let end = radius + gap;
+            let mut a = line(p(0., radius, 0.), p(1., radius, 0.));
+            // A narrow circular section with sine 7/25 and cosine 24/25.
+            let mut b = line(p(0., end * 0.96, end * 0.28), p(1., end * 0.96, end * 0.28));
+            let centre = line(p(0., 0., 0.), p(1., 0., 0.));
+            let skin = CircularCrossSectionFsg {
+                approximate_arcs: false,
+                ..Default::default()
+            }
+            .create_surface_from_curves(
+                &k,
+                &mut Curve::from(centre.clone_exact()),
+                &mut a,
+                &mut b,
+                tolerance,
+                false,
+            )
+            .unwrap();
+            let turn = rail_normal_turn(&skin, &centre, [&a, &b], 0.5, tolerance)
+                .unwrap()
+                .unwrap();
+            let uv = Point2::new(0.5, skin.natural_uv_domain().max().y);
+            let d = skin.evaluate(uv, 1, 1, EvaluateFlags::default()).unwrap();
+            let dv = d.first().unwrap().get(1).unwrap().unitize().unwrap();
+            let circle = p(0., -0.28, 0.96);
+            let actual = dv.angle_between(circle).unwrap();
+            assert_eq!(actual > crate::geom::tol::ANG_TOL_RAD, gap > 0.);
+            assert!((actual - turn).abs() < 1e-8);
+        }
+    }
+
+    #[test]
+    fn normal_scan_omits_unequal_small_radii() {
+        use crate::nurbs::b_spline_surface::SurfParamType;
+        let rail = |y| line(p(0., y, 0.), p(1., y, 0.));
+        let (centre, a, b) = (rail(0.), rail(2e-5), rail(-1.5e-5));
+        let skin = BSplineSurface::create_ruled_surface(&a, &b, SurfParamType::V).unwrap();
+        // The chord exceeds the point tolerance, but the radius difference
+        // is smaller than that tolerance and larger than a tenth of either radius.
+        assert_eq!(
+            rail_normal_turn(&skin, &centre, [&a, &b], 0.5, 1e-5).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn opposed_radii_have_no_reference_plane_for_the_normal_scan() {
+        use crate::nurbs::b_spline_surface::SurfParamType;
+        let centre = line(p(0., 0., 0.), p(1., 0., 0.));
+        let a = line(p(0., 1., 0.), p(1., 1., 0.));
+        let b = line(p(0., -1., 0.), p(1., -1., 0.));
+        let skin = BSplineSurface::create_ruled_surface(&a, &b, SurfParamType::V).unwrap();
+        let err = rail_normal_turn(&skin, &centre, [&a, &b], 0.875, 1e-5).unwrap_err();
+        assert_eq!(
+            err,
+            SolidError::blend_solver(
+                "blend::fillet_standard_solver::p2::rail_normal_turn",
+                SolverFailure::SweepAngleNearHalfTurn { angle: PI }
+            )
+        );
     }
 
     #[test]
@@ -4870,7 +5315,7 @@ mod tests {
     }
 
     /// Downstream: the rails of `a_refit_preserves_the_last_constructible_section`
-    /// (half width 1e7) with a span 2e-8 long at 3/8, whose midpoint subtends
+    /// (half width 2.5e6) with a span 2e-8 long at 3/8, whose midpoint subtends
     /// 2.4e-6. Every round refines the other spans and leaves that one whole,
     /// so the caller's rails hold no knots the skin's fix-up would move.
     #[test]
@@ -4879,18 +5324,7 @@ mod tests {
         use crate::nurbs::nurbs_crv::knots_fixup_would_move;
         let (near, far) = (0.375, 0.375 + 2e-8);
         let k = Kernel::default();
-        let mut a = line(p(0., 0., 0.), p(1e4, -320., 0.));
-        let mut b = line(p(0., 0., 0.), p(1e4, 320., 0.));
-        let mut c = line(p(0., 0., 1e8), p(1e4, 0., 1e8));
-        for t in [0.25, near, far, 0.5, 0.75] {
-            a.insert_one_knot(t, 1).unwrap();
-            b.insert_one_knot(t, 1).unwrap();
-            c.insert_one_knot(t, 1).unwrap();
-        }
-        let form = crate::nurbs::b_spline_curve::ControlPointForm::EuclideanRational;
-        let z = 1e8 - (1e16_f64 - 1e14).sqrt();
-        a.set_control_point(form, 6, p(1e4, -1e7, z), 1.).unwrap();
-        b.set_control_point(form, 6, p(1e4, 1e7, z), 1.).unwrap();
+        let (mut c, mut a, mut b) = refit_curves(1., [0.25, near, far, 0.5, 0.75], 2.5e6);
         let before = a.knots(None).unwrap().0.len();
         let fsg = CircularCrossSectionFsg {
             approximate_arcs: false,
@@ -4965,18 +5399,8 @@ mod tests {
         let end = 1e8;
         let (near, far) = (0.375 * end, 0.375 * end + 1.5e-4);
         let k = Kernel::default();
-        let mut a = line_over(p(0., 0., 0.), p(1e4, -320., 0.), end);
-        let mut b = line_over(p(0., 0., 0.), p(1e4, 320., 0.), end);
-        let mut c = line_over(p(0., 0., 1e8), p(1e4, 0., 1e8), end);
-        for t in [0.25 * end, near, far, 0.5 * end, 0.75 * end] {
-            a.insert_one_knot(t, 1).unwrap();
-            b.insert_one_knot(t, 1).unwrap();
-            c.insert_one_knot(t, 1).unwrap();
-        }
-        let form = crate::nurbs::b_spline_curve::ControlPointForm::EuclideanRational;
-        let z = 1e8 - (1e16_f64 - 1e14).sqrt();
-        a.set_control_point(form, 6, p(1e4, -1e7, z), 1.).unwrap();
-        b.set_control_point(form, 6, p(1e4, 1e7, z), 1.).unwrap();
+        let (mut c, mut a, mut b) =
+            refit_curves(end, [0.25 * end, near, far, 0.5 * end, 0.75 * end], 2.5e6);
         let before = a.knots(None).unwrap().0;
         assert_eq!(before[2..4], [near, far]);
         let fsg = CircularCrossSectionFsg {
@@ -5041,7 +5465,7 @@ mod tests {
     }
 
     /// Downstream: the rails of `a_refit_preserves_the_last_constructible_section`
-    /// (half width 1e7) with a last span `[e, 1]` 1e-8 long, inserted into
+    /// (half width 2.5e6) with a last span `[e, 1]` 1e-8 long, inserted into
     /// the curves as they are. Both rails hold it alike, so the fit takes
     /// them as they are. Every round leaves that span whole and splits the
     /// one before it, so the caller's rails gain the middle of `[3/4, e]`
@@ -5050,18 +5474,7 @@ mod tests {
     fn a_refit_splits_beside_the_rails_short_end_span() {
         let e = 1. - 1e-8;
         let k = Kernel::default();
-        let mut a = line(p(0., 0., 0.), p(1e4, -320., 0.));
-        let mut b = line(p(0., 0., 0.), p(1e4, 320., 0.));
-        let mut c = line(p(0., 0., 1e8), p(1e4, 0., 1e8));
-        for t in [0.25, 0.5, 0.75] {
-            a.insert_one_knot(t, 1).unwrap();
-            b.insert_one_knot(t, 1).unwrap();
-            c.insert_one_knot(t, 1).unwrap();
-        }
-        let form = crate::nurbs::b_spline_curve::ControlPointForm::EuclideanRational;
-        let z = 1e8 - (1e16_f64 - 1e14).sqrt();
-        a.set_control_point(form, 4, p(1e4, -1e7, z), 1.).unwrap();
-        b.set_control_point(form, 4, p(1e4, 1e7, z), 1.).unwrap();
+        let (mut c, mut a, mut b) = refit_curves(1., [0.25, 0.5, 0.75], 2.5e6);
         for curve in [&mut a, &mut b, &mut c] {
             curve.insert_one_knot(e, 1).unwrap();
         }
@@ -5099,18 +5512,7 @@ mod tests {
         let mid = f64::midpoint(near, 1.);
         for (short, kept) in [(1e-9, false), (1e-8, true)] {
             let k = Kernel::default();
-            let mut a = line(p(0., 0., 0.), p(1e4, -320., 0.));
-            let mut b = line(p(0., 0., 0.), p(1e4, 320., 0.));
-            let mut c = line(p(0., 0., 1e8), p(1e4, 0., 1e8));
-            for t in [0.25, 0.5, 0.75] {
-                a.insert_one_knot(t, 1).unwrap();
-                b.insert_one_knot(t, 1).unwrap();
-                c.insert_one_knot(t, 1).unwrap();
-            }
-            let form = crate::nurbs::b_spline_curve::ControlPointForm::EuclideanRational;
-            let z = 1e8 - (1e16_f64 - 1e14).sqrt();
-            a.set_control_point(form, 4, p(1e4, -1e7, z), 1.).unwrap();
-            b.set_control_point(form, 4, p(1e4, 1e7, z), 1.).unwrap();
+            let (mut c, mut a, mut b) = refit_curves(1., [0.25, 0.5, 0.75], 2.5e6);
             for curve in [&mut a, &mut b, &mut c] {
                 curve.insert_one_knot(near - short, 1).unwrap();
                 curve.insert_one_knot(near, 1).unwrap();
@@ -5142,27 +5544,29 @@ mod tests {
         }
     }
 
-    /// A short pair above the span leaves its midpoint in place on the fitted
-    /// skin but moves it when the skin is copied. The wider pair is a control.
+    /// A short pair above the span can move the midpoint on the first
+    /// copy of the skin. With two such pairs it can take a second copy.
+    /// The wider spans leave the station in place.
     #[test]
     fn a_refit_holds_its_station_when_the_skin_is_copied() {
         use crate::nurbs::b_spline_surface::SurfParamType;
         let (lo, hi) = (0.5, 0.500_000_03);
         let mid = f64::midpoint(lo, hi);
-        for (next, kept) in [(0.500_000_031, false), (0.500_000_05, true)] {
+        for (extra, kept) in [
+            (&[0.500_000_031][..], false),
+            (&[0.500_000_05], true),
+            (&[0.500_000_038, 0.500_000_041], false),
+            (&[0.500_000_038, 0.500_000_07], true),
+        ] {
             let k = Kernel::default();
-            let mut a = line(p(0., 0., 0.), p(1e4, -320., 0.));
-            let mut b = line(p(0., 0., 0.), p(1e4, 320., 0.));
-            let mut c = line(p(0., 0., 1e8), p(1e4, 0., 1e8));
-            for curve in [&mut a, &mut b, &mut c] {
-                for t in [0.25, lo, hi, next, 0.75] {
-                    curve.insert_one_knot(t, 1).unwrap();
-                }
-            }
-            let form = crate::nurbs::b_spline_curve::ControlPointForm::EuclideanRational;
-            let z = 1e8 - (1e16_f64 - 1e10).sqrt();
-            a.set_control_point(form, 6, p(1e4, -1e5, z), 1.).unwrap();
-            b.set_control_point(form, 6, p(1e4, 1e5, z), 1.).unwrap();
+            let (mut c, mut a, mut b) = refit_curves(
+                1.,
+                [0.25, lo, hi]
+                    .into_iter()
+                    .chain(extra.iter().copied())
+                    .chain([0.75]),
+                2.5e4,
+            );
             let fsg = CircularCrossSectionFsg {
                 approximate_arcs: false,
                 ..Default::default()
@@ -5179,7 +5583,9 @@ mod tests {
                 .unwrap();
             let has_mid =
                 |s: &BSplineSurface| s.knots(SurfParamType::U, None).unwrap().0.contains(&mid);
-            assert_eq!(has_mid(&skin), has_mid(&skin.copy()));
+            let copy = skin.copy();
+            assert_eq!(has_mid(&copy), kept);
+            assert_eq!(has_mid(&copy.copy()), kept);
             assert_eq!(has_mid(&skin), kept);
             for rail in [&a, &b] {
                 assert_eq!(rail.knots(None).unwrap().0.contains(&mid), kept);
@@ -5190,8 +5596,10 @@ mod tests {
     /// The rails of `a_point_midpoint_still_checks_the_wider_shares`, the
     /// first rising to `top` below a level centre 0.5 up: at a `top` of 1 it
     /// meets the centre at 1/2. That wide midpoint has no radius on its side,
-    /// so it is no station, while the miss at 7/8 is still reported.
-    /// Control: a first rail below the centre there leaves it a station.
+    /// so it is no station. The original second rail has unequal radii
+    /// at all wider samples. A level rail gives a chord of 0.55 at the
+    /// midpoint and radii of 0.375 and 0.4 at 7/8, within the relative limit.
+    /// The generator skips unequal radii at 0.8. At 2.25 both radii are 0.625.
     #[test]
     fn a_midpoint_on_the_centre_proposes_no_station() {
         use crate::geom::tol::ANG_TOL_RAD;
@@ -5199,17 +5607,20 @@ mod tests {
         let centre = line(p(0., 0., 0.5), p(1., 0., 0.5));
         let b = line(p(0., 0., 0.), p(1., 0.75, 0.));
         let rail = |top: f64| line(p(0., 0., 0.), p(1., 0., top));
-        let turn = |a: &BSplineCurve| {
-            let skin = BSplineSurface::create_ruled_surface(a, &b, SurfParamType::V).unwrap();
-            span_turn(&skin, &centre, [a, &b], [0., 1.], 0.5).unwrap()
+        let turn = |a: &BSplineCurve, b: &BSplineCurve| {
+            let skin = BSplineSurface::create_ruled_surface(a, b, SurfParamType::V).unwrap();
+            span_turn(&skin, &centre, [a, b], [0., 1.], 0.5).unwrap()
         };
         let a = rail(1.);
         let gap = a.evaluate_point(0.5).unwrap() - centre.evaluate_point(0.5).unwrap();
         assert!(gap.length_squared() < EFF_ZERO_SQ, "{gap:?}");
-        let (split, worst) = turn(&a);
+        assert_eq!(turn(&a, &b), (None, 0.));
+        let level = line(p(0., 0.75, 0.5), p(1., 0.35, 0.5));
+        let (split, worst) = turn(&a, &level);
         assert_eq!(split, None);
         assert!(worst > ANG_TOL_RAD, "{worst}");
-        assert_eq!(turn(&rail(0.8)).0, Some(0.5));
+        assert_eq!(turn(&rail(0.8), &b).0, None);
+        assert_eq!(turn(&rail(2.25), &b).0, Some(0.5));
     }
 
     /// A round closing to a point at 0 whose first rail crosses its centre
@@ -5277,24 +5688,13 @@ mod tests {
     }
 
     /// Downstream of the refit's station insertion: the rails of
-    /// `a_refit_preserves_the_last_constructible_section` at half width 1e7
+    /// `a_refit_preserves_the_last_constructible_section` at half width 2.5e6
     /// refine through every round. Each station goes into both rails once,
     /// and the insertions leave both rails' points where they were given.
     #[test]
     fn a_refit_inserts_each_station_into_both_rails_in_place() {
         let k = Kernel::default();
-        let mut a = line(p(0., 0., 0.), p(1e4, -320., 0.));
-        let mut b = line(p(0., 0., 0.), p(1e4, 320., 0.));
-        let mut c = line(p(0., 0., 1e8), p(1e4, 0., 1e8));
-        for t in [0.25, 0.5, 0.75] {
-            a.insert_one_knot(t, 1).unwrap();
-            b.insert_one_knot(t, 1).unwrap();
-            c.insert_one_knot(t, 1).unwrap();
-        }
-        let form = crate::nurbs::b_spline_curve::ControlPointForm::EuclideanRational;
-        let z = 1e8 - (1e16_f64 - 1e14).sqrt();
-        a.set_control_point(form, 4, p(1e4, -1e7, z), 1.).unwrap();
-        b.set_control_point(form, 4, p(1e4, 1e7, z), 1.).unwrap();
+        let (mut c, mut a, mut b) = refit_curves(1., [0.25, 0.5, 0.75], 2.5e6);
         let given = [a.clone_exact(), b.clone_exact()];
         let fsg = CircularCrossSectionFsg {
             approximate_arcs: false,
@@ -5329,33 +5729,15 @@ mod tests {
         }
     }
 
-    /// The rails of `a_refit_preserves_the_last_constructible_section` at
-    /// half width 1e7 refit after their first fit. Its polls are the first
-    /// fit's, then one per span. A stop at the poll after the scan is seen
-    /// before any station goes in, directly and through
-    /// `create_radius_checked_skin`: the caller's rails keep the first fit's
-    /// knots. Controls: a stop at the last span's poll leaves the same rails;
-    /// uncancelled, both rails gain the same stations.
+    /// Stop during the scan, before trial insertion and when the trial
+    /// starts fitting. Neither call exposes unvalidated trial knots. The
+    /// radius-checked caller also keeps its inputs on a failed refit.
     #[test]
     fn a_refit_stopped_after_its_scan_inserts_no_station() {
         use crate::kernel::CancelToken;
         const OP: &str =
             "blend::fillet_standard_solver::p2::CircularCrossSectionFsg::create_surface";
-        let curves = || {
-            let mut a = line(p(0., 0., 0.), p(1e4, -320., 0.));
-            let mut b = line(p(0., 0., 0.), p(1e4, 320., 0.));
-            let mut c = line(p(0., 0., 1e8), p(1e4, 0., 1e8));
-            for t in [0.25, 0.5, 0.75] {
-                for curve in [&mut a, &mut b, &mut c] {
-                    curve.insert_one_knot(t, 1).unwrap();
-                }
-            }
-            let form = crate::nurbs::b_spline_curve::ControlPointForm::EuclideanRational;
-            let z = 1e8 - (1e16_f64 - 1e14).sqrt();
-            a.set_control_point(form, 4, p(1e4, -1e7, z), 1.).unwrap();
-            b.set_control_point(form, 4, p(1e4, 1e7, z), 1.).unwrap();
-            (c, a, b)
-        };
+        let curves = || refit_curves(1., [0.25, 0.5, 0.75], 2.5e6);
         let kernel = |token: CancelToken| {
             let mut k = Kernel::default();
             k.set_cancel_token(token);
@@ -5371,16 +5753,18 @@ mod tests {
         let (mut c, mut a, mut b) = curves();
         fsg.create_surface_of_sections(&k, 1e-5, false, &mut c, &mut a, &mut b)
             .unwrap();
+        let original = curves().1.knots(None).unwrap();
         let fitted = a.knots(None).unwrap();
         assert_eq!(fitted, b.knots(None).unwrap());
         let spans = u64::try_from(fitted.0.len() - 1).unwrap();
         let scanned = counter.polls().unwrap() + spans;
         for through_caller in [false, true] {
+            let expected = if through_caller { &original } else { &fitted };
             let run = |token: CancelToken| {
                 let k = kernel(token);
                 let (mut c, mut a, mut b) = curves();
                 let result = if through_caller {
-                    fsg.create_radius_checked_skin(&k, 1e-5, 1e8, &mut c, [&mut a, &mut b])
+                    fsg.create_radius_checked_skin(&k, 1e-5, REFIT_RADIUS, &mut c, [&mut a, &mut b])
                 } else {
                     let solver = FilletSolverType::ConstRadius;
                     fsg.create_surface(&k, 1e-5, solver, &mut c, &mut a, &mut b)
@@ -5388,18 +5772,26 @@ mod tests {
                 let knots = [a, b].map(|r| r.knots(None).unwrap());
                 (result.unwrap_err(), knots)
             };
-            for polls in [scanned, scanned + 1] {
+            for polls in [scanned, scanned + 1, scanned + 2] {
                 let (e, [a, b]) = run(CancelToken::after_polls(polls));
                 assert!(
                     matches!(e, SolidError::Cancelled { operation: OP }),
                     "{through_caller} {polls}: {e:?}"
                 );
-                assert_eq!([&a, &b], [&fitted, &fitted], "{through_caller} {polls}");
+                assert_eq!([&a, &b], [expected, expected], "{through_caller} {polls}");
             }
+            // The first poll inside the next fit occurs after inserting the trial stations.
+            let (e, [a, b]) = run(CancelToken::after_polls(scanned + 3));
+            assert!(matches!(e, SolidError::Cancelled { operation: "blend::fillet_standard_solver::p1::CircularCrossSectionFsg::create_surface_from_curves" }), "{e:?}");
+            assert_eq!([&a, &b], [expected, expected]);
             let (e, [a, b]) = run(CancelToken::new());
             assert_eq!(e.kind(), crate::error::ErrorKind::NotWithinTolerance);
             assert_eq!(a, b);
-            assert!(a.0.len() > fitted.0.len(), "{through_caller}: {:?}", a.0);
+            if through_caller {
+                assert_eq!(a, original);
+            } else {
+                assert!(a.0.len() > fitted.0.len());
+            }
         }
     }
 
@@ -5663,7 +6055,56 @@ mod tests {
     }
 
     #[test]
-    fn a_collapsed_round_keeps_the_original_fit_when_no_radius_bound_passes() {
+    fn a_checked_skin_cannot_skip_the_radius_bound() {
+        let k = Kernel::default();
+        for (approximate_arcs, mirror, complement) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (false, false, false),
+        ] {
+            let fsg = CircularCrossSectionFsg {
+                approximate_arcs,
+                mirror,
+                complement,
+                ..Default::default()
+            };
+            let mut c = line(p(0., 0., 0.), p(1., 0., 0.));
+            let mut a = line(p(0., 1., 0.), p(1., 1., 0.));
+            // A narrow sector keeps the approximate arc, or its reflection
+            // across the chord, inside the same radial band.
+            let t = if mirror {
+                0.0005
+            } else if approximate_arcs {
+                0.05
+            } else {
+                1.
+            };
+            let (y, z) = ((1. - t * t) / (1. + t * t), 2. * t / (1. + t * t));
+            let mut b = line(p(0., y, z), p(1., y, z));
+            a.insert_one_knot(0.25, 1).unwrap();
+            let snapshot =
+                |curves: [&BSplineCurve; 3]| curves.map(|c| c.nurb_ref().unwrap().clone());
+            let before = snapshot([&c, &a, &b]);
+            let result = fsg.create_radius_checked_skin(&k, 1e-5, 2., &mut c, [&mut a, &mut b]);
+            assert!(result.is_err_and(|e| e.is_not_certified()));
+            assert_eq!(snapshot([&c, &a, &b]), before);
+            fsg.create_radius_checked_skin(&k, 1e-5, 1., &mut c, [&mut a, &mut b])
+                .unwrap();
+            fsg.create_surface(
+                &k,
+                1e-5,
+                FilletSolverType::ConstRadius,
+                &mut c,
+                &mut a,
+                &mut b,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_collapsed_round_refuses_an_uncertified_radius() {
         let k = Kernel::default();
         let fsg = CircularCrossSectionFsg {
             approximate_arcs: false,
@@ -5694,10 +6135,17 @@ mod tests {
         )
         .unwrap());
 
-        let result = fsg
-            .create_radius_checked_skin(&k, tolerance, radius, &mut centre, [&mut left, &mut right])
-            .unwrap();
-        assert_eq!(result.gw_nurb().unwrap(), original.gw_nurb().unwrap());
+        let snapshot = |curves: [&BSplineCurve; 3]| curves.map(|c| c.nurb_ref().unwrap().clone());
+        let before = snapshot([&centre, &left, &right]);
+        let result = fsg.create_radius_checked_skin(
+            &k,
+            tolerance,
+            radius,
+            &mut centre,
+            [&mut left, &mut right],
+        );
+        assert!(result.is_err_and(|e| e.is_not_certified()));
+        assert_eq!(snapshot([&centre, &left, &right]), before);
     }
 
     /// A rolling-ball corner: z = 0 (normal +z, offset up) and y = 0 (normal -y,

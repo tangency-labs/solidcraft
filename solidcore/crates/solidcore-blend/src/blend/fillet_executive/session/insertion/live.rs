@@ -6,7 +6,7 @@ use super::super::{
     SessionObjects, SolidError, SolverObject,
 };
 use super::geometry::{
-    ContactQuery, InsertionBody, InsertionGeometry, InsertionNotifications, SurfaceBinding,
+    InsertionBody, InsertionGeometry, InsertionNotifications, RailGrid, SurfaceBinding,
 };
 use super::{
     begin_face_marker, edge_attribute_users, end_face_marker, has_edge_attribute, FaceMarker,
@@ -253,16 +253,14 @@ impl LiveGeometryInsertion<'_> {
             _ => None,
         })
     }
-    /// `grid` is the grid vertex the curve's contact with is held to a finer zone, and
-    /// that zone ([`ContactQuery`]). Every other contact, the shortest curve that is not a
-    /// point and the classifications the merge compares keep the tolerance of the edge
-    /// the curve becomes.
+    /// `rail_grid` is the grid of the merged rail’s round
+    /// ([`RailGrid`]), the only vertex the face query may repair the rail's span at.
     fn merge_actual_curve(
         &mut self,
         pseudo: &mut FilletBrep,
         target: &mut Brep,
         face: FaceId,
-        grid: Option<(VertexId, f64)>,
+        rail_grid: Option<RailGrid>,
         curve: FilletObject,
         uv: Option<FilletObject>,
         managed: EdgeId,
@@ -270,12 +268,7 @@ impl LiveGeometryInsertion<'_> {
     ) -> Result<()> {
         let own = self.intermediate.edge(managed)?.tolerance;
         self.with_geometry(pseudo, target, |k, ti, geometry| {
-            geometry.set_contact_query(grid.map(|(vertex, zone)| ContactQuery {
-                curve,
-                face,
-                vertex,
-                zone,
-            }));
+            geometry.set_rail_grid(rail_grid);
             let input = CurveOnSurfaces {
                 surface: geometry
                     .face_surface(FilletObject::Topology(
@@ -463,12 +456,14 @@ impl IntersectionTopologyContext for LiveGeometryInsertion<'_> {
         pseudo: &mut FilletBrep,
         target: &mut Brep,
         face: FaceId,
-        grid: Option<(VertexId, f64)>,
+        rail_grid: Option<VertexId>,
         edge: EdgeId,
         managed: EdgeId,
         deleted: &mut Vec<EdgeId>,
     ) -> Result<()> {
         let uv = self.face_uv_curve(pseudo, target, face, edge, managed)?;
+        let curve = FilletObject::Curve(FilletBody::Pseudo, edge);
+        let rail_grid = rail_grid.map(|vertex| RailGrid { curve, vertex });
         // A rail's isolated contact with a hole must be imprinted, even though it
         // does not cross the rim. MergeInterval splits the rim there; its first
         // span joins the two loops, and its next span cuts off the removed face.
@@ -487,16 +482,8 @@ impl IntersectionTopologyContext for LiveGeometryInsertion<'_> {
         if rail_on_holed_face {
             self.ti.ignore_tangency = false;
         }
-        let result = self.merge_actual_curve(
-            pseudo,
-            target,
-            face,
-            grid,
-            FilletObject::Curve(FilletBody::Pseudo, edge),
-            uv,
-            managed,
-            deleted,
-        );
+        let result =
+            self.merge_actual_curve(pseudo, target, face, rail_grid, curve, uv, managed, deleted);
         self.ti.ignore_tangency = ignore_tangency;
         result
     }
@@ -1147,284 +1134,76 @@ mod tests {
         ]
     }
 
-    /// Project the original straight rail onto its box face and offset it in the
-    /// plane by `gap`. The analytic round supplies no UV trim of its own.
-    fn rail_uv_line(
-        k: &Kernel,
-        pseudo: &FilletBrep,
-        rail: EdgeId,
-        target: &Brep,
-        face: FaceId,
-        gap: f64,
-    ) -> Result<crate::curve::curve::Curve> {
-        use crate::curve::curve::Curve;
-        use crate::nurbs::b_spline_curve::BSplineCurve;
-        use crate::surface::surface::SurfaceKind;
-        let surface = target.face(face)?.surface.as_ref().unwrap();
-        let SurfaceKind::Plane(plane) = surface.kind() else {
-            panic!("a box's faces are planes");
-        };
-        let curve = pseudo.brep().edge(rail)?.curve.as_ref().unwrap();
-        let span = curve.natural_interval();
-        let from = curve.evaluate_point(k, span.min())?;
-        let to = curve.evaluate_point(k, span.max())?;
-        // across the rail in the face, `gap` long
-        let across = plane.position().z_axis().cross(to - from);
-        let shift = across * (gap / across.length());
-        let end = |p: Point3| {
-            let uv = plane.project_point_to_uv_domain(p + shift);
-            Point3::new(uv.x, uv.y, 0.0)
-        };
-        Ok(Curve::from(BSplineCurve::create_line_segment(
-            2,
-            end(from),
-            end(to),
-        )?))
-    }
-
-    /// A rail's UV curve that its face puts half the managed edge's tolerance off the
-    /// rail is the face's, and the merge is given it as it stands, whatever zone the
-    /// rail's contacts are held to: the grid's contact zone, a quarter of that tolerance,
-    /// would drop it. The rail's own UV curve is the face's too, and one the face puts
-    /// twice the tolerance off is not: the merge is given none, and makes the face's own.
+    /// Downstream control: the grid of the rail's round, named to the merge, changes
+    /// nothing for a rail the face query does not split at that vertex. The whole rail
+    /// merges and leaves the target as the merge that names no grid.
     #[test]
-    fn a_rails_uv_curve_is_held_to_the_managed_tolerance_not_the_contact_zone() {
-        use crate::curve::curve::Curve;
-        use crate::intersect::point_class::ClassGeometry;
-        with_first_rail(|live, pseudo, target, (rail, face, managed)| {
-            let own = live.managed_edge_tolerance(managed)?;
-            assert!(own > 0.0);
-            let zone = FilletSolver::grid_contact_tol(own);
-            let primary = edgeuse::p1::primary_edgeuse(pseudo.brep(), rail)?.unwrap();
-            let mate = edgeuse::p1::mate(pseudo.brep(), primary)?.unwrap();
-            let handle = FilletObject::UvCurve(FilletBody::Pseudo, mate);
-            // The analytic fixture has not trimmed the rail yet. Install the
-            // whole curve as its trim before measuring distances on the edge.
-            let span = pseudo
-                .brep()
-                .edge(rail)?
-                .curve
-                .as_ref()
-                .unwrap()
-                .natural_interval();
-            assert!(span.is_defined() && span.is_bounded() && span.length() > 0.0);
-            crate::topology::edge::set_interval(pseudo.brep_mut(), rail, &span)?;
-            let [on, half, twice] = {
-                let k: &Kernel = live.k;
-                let on = rail_uv_line(k, pseudo, rail, target, face, 0.0)?;
-                let half = rail_uv_line(k, pseudo, rail, target, face, 0.5 * own)?;
-                let twice = rail_uv_line(k, pseudo, rail, target, face, 2.0 * own)?;
-                let within = |uv: &Curve, tol: f64| -> Result<bool> {
-                    uv_on_face(k, pseudo, rail, uv, target, face, tol)
-                };
-                // the fixture: the face puts the three curves on the rail, half the
-                // tolerance off it and twice the tolerance off it
-                assert!(within(&on, 0.01 * own)?);
-                assert!(within(&half, 0.505 * own)? && !within(&half, 0.495 * own)?);
-                assert!(within(&twice, 2.02 * own)? && !within(&twice, 1.98 * own)?);
-                // the managed tolerance keeps what the contact zone would drop
-                assert!(within(&on, zone)?);
-                assert!(within(&half, own)?);
-                assert!(!within(&half, zone)?);
-                assert!(!within(&twice, own)?);
-                [on, half, twice]
-            };
-            pseudo.brep_mut().edgeuse_mut(mate)?.uv_trim_curve = Some(on);
-            assert_eq!(
-                live.face_uv_curve(pseudo, target, face, rail, managed)?,
-                Some(handle)
-            );
-            pseudo.brep_mut().edgeuse_mut(mate)?.uv_trim_curve = Some(half);
-            assert_eq!(
-                live.face_uv_curve(pseudo, target, face, rail, managed)?,
-                Some(handle)
-            );
-            // downstream: the geometry a merge runs on resolves that handle to the curve
-            // installed, still half the tolerance off the rail
-            let given = live
-                .with_geometry(pseudo, target, |_, _, geometry| {
-                    Ok(ClassGeometry::curve(&*geometry, handle).cloned())
-                })?
-                .expect("the merge's geometry resolves the UV curve it is given");
-            assert!(uv_on_face(
-                live.k,
-                pseudo,
-                rail,
-                &given,
-                target,
-                face,
-                0.505 * own
-            )?);
-            assert!(!uv_on_face(
-                live.k,
-                pseudo,
-                rail,
-                &given,
-                target,
-                face,
-                0.495 * own
-            )?);
-            pseudo.brep_mut().edgeuse_mut(mate)?.uv_trim_curve = Some(twice);
-            assert_eq!(
-                live.face_uv_curve(pseudo, target, face, rail, managed)?,
-                None
-            );
-            // refused for this merge, not taken off the rail
-            assert!(pseudo.original_uv_curve(rail)?.is_some());
-            Ok(())
-        });
-    }
-
-    /// The shortest curve a merge takes for a curve is the managed edge's tolerance,
-    /// whatever zone its contacts are held to: a rail half that long is refused as a
-    /// point and the target is left as it was, where the grid's contact zone (a quarter
-    /// of the tolerance) would merge it as a curve. The whole rail merges under the same
-    /// contact zone.
-    #[test]
-    fn a_rail_shorter_than_the_managed_tolerance_is_a_point_under_a_refined_contact_zone() {
-        use crate::curve::curve::Curve;
-        use crate::error::boolean::BooleanFailure;
-        use crate::nurbs::b_spline_curve::BSplineCurve;
-        with_first_rail(|live, pseudo, target, (rail, face, managed)| {
-            let own = live.managed_edge_tolerance(managed)?;
-            let short = {
-                let curve = pseudo.brep().edge(rail)?.curve.as_ref().unwrap();
-                let span = curve.natural_interval();
-                let from = curve.evaluate_point(live.k, span.mid())?;
-                let end = curve.evaluate_point(live.k, span.max())?;
-                let to = from + (end - from) * (0.5 * own / from.distance(end));
-                assert!((from.distance(to) - 0.5 * own).abs() < 0.005 * own);
-                Curve::from(BSplineCurve::create_line_segment(3, from, to)?)
-            };
-            let span = short.natural_interval();
-            crate::blend::fillet_geom::p4::set_edge_curve(pseudo.brep_mut(), rail, Some(short))?;
-            crate::topology::edge::set_interval(pseudo.brep_mut(), rail, &span)?;
-            let grid = Some((
-                face_vertex(target, face),
-                FilletSolver::grid_contact_tol(own),
-            ));
-            let before = counts(target);
-            let mut deleted = Vec::new();
-            let refused = live
-                .merge_curve(pseudo, target, face, grid, rail, managed, &mut deleted)
-                .unwrap_err();
-            assert!(
-                matches!(
-                    refused.boolean_failure(),
-                    Some(BooleanFailure::DegenerateCurveOnEdges)
-                ),
-                "{refused:?}"
-            );
-            assert!(deleted.is_empty());
-            assert_eq!(counts(target), before);
-            Ok(())
-        });
-        with_first_rail(|live, pseudo, target, (rail, face, managed)| {
-            let zone = FilletSolver::grid_contact_tol(live.managed_edge_tolerance(managed)?);
-            let grid = Some((face_vertex(target, face), zone));
-            let before = counts(target);
-            live.merge_curve(pseudo, target, face, grid, rail, managed, &mut Vec::new())?;
-            let after = counts(target);
-            assert!(
-                after
-                    .iter()
-                    .zip(before)
-                    .all(|(after, before)| *after > before),
-                "{before:?} -> {after:?}"
-            );
-            Ok(())
-        });
-    }
-
-    /// Through the imprint, a rail held to the grid's contact zone leaves the grid vertex
-    /// it passes as it was. A chord crosses one edge of a corner of the rail's face, 5° off
-    /// square and leaning away from the corner's other edge, passes the corner past the
-    /// query's reach of it and within the curve's, and runs on across the face. Merged
-    /// under the query naming the corner, the crossing is a vertex of its own, the hit at
-    /// the other edge's end (the corner) is dropped and leaves that edge whole, and the
-    /// corner keeps its point and tolerance. Merged with no query, the corner takes the
-    /// chord's contact and is moved or grown.
-    #[test]
-    fn a_grid_query_keeps_the_grid_vertex_through_the_imprint_of_a_passing_rail() {
-        use crate::curve::curve::Curve;
-        use crate::nurbs::b_spline_curve::BSplineCurve;
-        for query in [true, false] {
+    fn naming_the_rounds_grid_leaves_an_unsplit_rail_merge_as_it_was() {
+        let merged = |named: bool| {
             with_first_rail(|live, pseudo, target, (rail, face, managed)| {
-                let own = live.managed_edge_tolerance(managed)?;
-                let held = FilletSolver::grid_contact_tol(own);
-                let grid = face_vertex(target, face);
-                let sides = crate::topology::vertex::edges(target, grid, Some(face))?;
-                assert_eq!(sides.len(), 2, "fixture: a corner of two edges");
-                let before = (target.vertex(grid)?.point, target.vertex(grid)?.tolerance);
-                let corner = before.0;
-                let mut edges_zone = 0.0_f64;
-                // each side's far vertex, the unit direction it leaves the corner along and
-                // its length
-                let mut far = Vec::new();
-                for &side in &sides {
-                    edges_zone = edges_zone.max(target.edge(side)?.tolerance);
-                    let (start, end) = crate::topology::edge::start_end_vertices(target, side)?;
-                    let v = if start == Some(grid) { end } else { start }.unwrap();
-                    let along = target.vertex(v)?.point - corner;
-                    far.push((v, along * (1.0 / along.length()), along.length()));
+                let grid = named.then(|| face_vertex(target, face));
+                let before = counts(target);
+                live.merge_curve(pseudo, target, face, grid, rail, managed, &mut Vec::new())?;
+                Ok((before, counts(target)))
+            })
+        };
+        let (before, plain) = merged(false);
+        assert!(
+            plain
+                .iter()
+                .zip(before)
+                .all(|(after, before)| *after > before),
+            "{before:?} -> {plain:?}"
+        );
+        assert_eq!(merged(true), (before, plain));
+    }
+
+    /// A merge can delete the grid vertex a round recorded: the squeeze of
+    /// `MergeCurveClasses` combines it, through the live intersector, into a coincident
+    /// vertex. The round's insertion then merges its rails and builds the same target as
+    /// with its grid live, where it stopped at the deleted vertex with `NotFound`.
+    #[test]
+    fn a_rounds_insertion_runs_on_after_a_merge_deleted_its_grid_vertex() {
+        use crate::boolean::topology_intersector::p2::IntersectorBrepP2;
+        let insert = |delete: bool| {
+            with_first_rail(|live, pseudo, target, (_, face, _)| {
+                let g = FilletGeomId(0);
+                let id = pseudo.geom(g)?.fillet_solver().unwrap();
+                let mut solver = live.solvers[id.0 as usize].as_ref().unwrap().base().clone();
+                // a vertex of the rail's face off the filleted edge, as a grid is
+                let ends = [solver.vertex(target, 0)?, solver.vertex(target, 1)?];
+                let grid = crate::topology::face::p4::vertices(target, face, None, false, None)?
+                    .into_iter()
+                    .find(|&v| !ends.contains(&Some(v)))
+                    .unwrap();
+                solver.grid_end = Some(grid);
+                if delete {
+                    let at = target.vertex(grid)?.point;
+                    let on_target =
+                        |v| FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(v));
+                    live.with_geometry(pseudo, target, |k, _, geometry| {
+                        let survivor = geometry
+                            .with_edit(InsertionBody::Target, |body, _| body.add_vertex(at))?;
+                        geometry.brep_combine_coincident_vertices(
+                            k,
+                            FilletObject::Body(FilletBody::Target),
+                            on_target(survivor),
+                            on_target(grid),
+                        )
+                    })?;
+                    assert!(target.vertices().get(grid).is_none());
                 }
-                let (passed_end, away, length) = (far[1].0, [far[0].1, far[1].1], far[1].2);
-                assert!(
-                    away[0].dot(away[1]).abs() < 1e-9,
-                    "fixture: a square corner"
-                );
-                let query_reach = held + before.1.max(edges_zone);
-                let curve_reach = own + before.1.min(edges_zone);
-                assert!(
-                    held < own && query_reach < curve_reach,
-                    "fixture: the query's reach of the corner is short of the curve's: \
-                     {own} {edges_zone}"
-                );
-                let nearest = 0.5 * (query_reach + curve_reach);
-                let (sin, cos) = crate::math::det::sin_cos(85.0_f64.to_radians());
-                let cross = corner + away[0] * (nearest / sin);
-                let lean = away[0] * cos + away[1] * sin;
-                // from outside the face past the corner, across the face and out past the
-                // edge opposite the crossed one
-                let chord = Curve::from(BSplineCurve::create_line_segment(
-                    3,
-                    cross - lean,
-                    cross + lean * (length / sin + 1.0),
-                )?);
-                let span = chord.natural_interval();
-                crate::blend::fillet_geom::p4::set_edge_curve(
-                    pseudo.brep_mut(),
-                    rail,
-                    Some(chord),
-                )?;
-                crate::topology::edge::set_interval(pseudo.brep_mut(), rail, &span)?;
-                let named = query.then_some((grid, held));
-                let mut deleted = Vec::new();
-                live.merge_curve(pseudo, target, face, named, rail, managed, &mut deleted)?;
-                let after = (target.vertex(grid)?.point, target.vertex(grid)?.tolerance);
-                if !query {
-                    // control: the corner takes the chord's contact
-                    assert_ne!(after, before);
-                    return Ok(());
-                }
-                // the probe: the corner as it was, the passed edge whole from it, and the
-                // crossing a vertex of its own
-                assert_eq!(after, before);
-                let (start, end) = crate::topology::edge::start_end_vertices(target, sides[1])?;
-                let ends = [start, end];
-                assert!(
-                    ends.contains(&Some(grid)) && ends.contains(&Some(passed_end)),
-                    "the passed edge was split: {ends:?}"
-                );
-                let mut at_crossing = 0;
-                for v in crate::topology::brep::p1::vertices(target, None)? {
-                    if v != grid && target.vertex(v)?.point.distance(cross) < own {
-                        at_crossing += 1;
-                    }
-                }
-                assert_eq!(at_crossing, 1, "the crossing is a vertex of its own");
-                Ok(())
-            });
-        }
+                let before = counts(target);
+                pseudo.insert_intersection_topology_with_context(g, &solver, target, live)?;
+                Ok((before, counts(target)))
+            })
+        };
+        // control: the grid live
+        let (live_before, live_after) = insert(false);
+        assert_ne!(live_after, live_before);
+        // failure: the grid deleted before the round's first rail
+        let (deleted_before, deleted_after) = insert(true);
+        assert_eq!(deleted_before, live_before);
+        assert_eq!(deleted_after, live_after);
     }
 }

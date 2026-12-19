@@ -1243,6 +1243,22 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
     state: &mut edge::NotifyState<'_>,
     curve_identity: CurveIdentity<'_>,
 ) -> Result<SplitEdgeOutput> {
+    split_at_contact(k, b, edge_id, parameter, state, curve_identity, None)
+}
+
+/// When a round cuts off a corner, the stub from that vertex to
+/// the solved contact goes with it. Snapping to that end would
+/// instead leave the retained seam untrimmed. Keep the curve's
+/// trim floor and the usual test at every surviving vertex.
+pub(crate) fn split_at_contact(
+    k: &mut Kernel,
+    b: &mut Brep,
+    edge_id: EdgeId,
+    parameter: f64,
+    state: &mut edge::NotifyState<'_>,
+    curve_identity: CurveIdentity<'_>,
+    cut_corner: Option<VertexId>,
+) -> Result<SplitEdgeOutput> {
     let out = SplitEdgeOutput::default();
     if !b.editing_enabled() {
         return Ok(out);
@@ -1298,13 +1314,15 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
             let param_near_start = parameter < interval.min() + scaled_zero;
             let param_near_end = parameter > interval.max() - scaled_zero;
             if (start_tol <= crate::math::EFF_ZERO && param_near_start)
-                || (dist_to_start < start_tol
+                || (cut_corner != Some(start)
+                    && dist_to_start < start_tol
                     && curve.approximate_length(k, &start_ivl, 10, false)?.0 < start_tol)
             {
                 near_start = true;
             }
             if (end_tol <= crate::math::EFF_ZERO && param_near_end)
-                || (dist_to_end < end_tol
+                || (cut_corner != Some(end)
+                    && dist_to_end < end_tol
                     && curve.approximate_length(k, &end_ivl, 10, false)?.0 < end_tol)
             {
                 near_end = true;
@@ -4819,6 +4837,64 @@ mod tests {
         assert_eq!(e.upstream_status(), Some(SM_ERR_NULL_POINTER));
         assert_eq!(e.operation(), OP);
         assert_eq!(counts(&b), before);
+    }
+
+    /// The other end of the edge still snaps, and no contact may
+    /// override the curve's trim floor even at the corner being cut off.
+    #[test]
+    fn a_cut_corner_only_affects_its_own_distance_snap() {
+        for reverse in [false, true] {
+            for floor in [false, true] {
+                let mut k = Kernel::default();
+                let mut b = crate::primitive::api_primitives::create_box(
+                    &mut k,
+                    Point3::ZERO,
+                    10.,
+                    10.,
+                    10.,
+                )
+                .unwrap();
+                b.set_editing_enabled(true);
+                let e = b.edge_list()[0];
+                let ivl = b.edge(e).unwrap().interval;
+                let (Some(a), Some(z)) = edge::start_end_vertices(&b, e).unwrap() else {
+                    panic!("box edge")
+                };
+                let (near, far, t, u) = if reverse {
+                    (z, a, ivl.max(), ivl.min())
+                } else {
+                    (a, z, ivl.min(), ivl.max())
+                };
+                let length = b
+                    .vertex(near)
+                    .unwrap()
+                    .point
+                    .distance(b.vertex(far).unwrap().point);
+                let fraction = b.vertex(near).unwrap().tolerance / (2. * length);
+                let parameter = if floor { t } else { t + (u - t) * fraction };
+                assert!(floor || parameter != t);
+                let mut records = crate::topology::topology::NotifyRecords::new();
+                let mut attributes = crate::geom::attribute::AttributeStore::default();
+                let mut env = edge::NotifyEnv {
+                    records: &mut records,
+                    attributes: &mut attributes,
+                    context: None,
+                    key_of: &crate::topology::loopuse::notify_ref,
+                };
+                let out = split_at_contact(
+                    &mut k,
+                    &mut b,
+                    e,
+                    parameter,
+                    &mut edge::NotifyState::from_env(&mut env),
+                    CurveIdentity::Actual(&issue_curve_identity),
+                    Some(if floor { near } else { far }),
+                )
+                .unwrap();
+                assert!(!out.split);
+                assert_eq!(out.vertex, Some(near));
+            }
+        }
     }
 
     /// A near-end split inside `BSplineCurve::trim`'s `EFF_ZERO` floor (`t = 5e-13`)

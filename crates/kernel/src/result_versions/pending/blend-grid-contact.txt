@@ -1,1 +1,0 @@
-blend: keep distinct seam crossings and the shared section at a tangent grid

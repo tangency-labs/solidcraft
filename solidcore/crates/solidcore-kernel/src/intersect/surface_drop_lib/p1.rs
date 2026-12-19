@@ -1086,6 +1086,7 @@ pub fn fix_boundary_curves(
     let v_ivl = uv_domain.v_interval();
 
     let bad = || SolidError::invalid_input(OP_FIX_CURVES, "control point index");
+    let traced = ctrl_poly.to_vec();
     let mut changed = false;
 
     // for every curve knot
@@ -1181,6 +1182,7 @@ pub fn fix_boundary_curves(
         }
     }
 
+    super::boundary_moves::check_flattenings(ctrl_poly, &traced, uv_domain, (uv_tol_x, uv_tol_y));
     Ok(changed)
 }
 

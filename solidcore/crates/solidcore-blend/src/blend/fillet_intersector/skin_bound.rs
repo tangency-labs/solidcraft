@@ -420,9 +420,59 @@ fn quotient_range(n: &Poly, d: &Poly, bi: &Binomials) -> Result<Option<(f64, f64
     Ok((lo.is_finite() && hi.is_finite()).then_some((lo, hi)))
 }
 
+/// Out-of-domain B-spline evaluation continues the first or last
+/// polynomial span. The corresponding half of a de Casteljau split
+/// outside [0,1] gives that same continuation in homogeneous form.
+/// Each step can amplify errors by |1-t| + |t|. Include the two
+/// differences and division forming t and the four operations per
+/// interpolation, also bounding the perturbation of both weights.
+fn continue_end(piece: &mut Piece, end: f64, left: bool, tolerance: f64) -> bool {
+    let [a, b, _, _] = piece.uv;
+    let t = (end - a) / (b - a);
+    if !t.is_finite() || !(b - a).is_normal() || !(end - a).is_normal() {
+        return false;
+    }
+    let degree = piece.h[0].degrees().0;
+    let scale = piece
+        .h
+        .iter()
+        .map(Bernstein2::max_abs_coefficient)
+        .fold(0.0, f64::max);
+    let growth = next_up(next_up((1.0 - t).abs()) + t.abs());
+    let mut error = next_up(piece.err + gamma(16 * (degree + 1)) * (scale + piece.err));
+    for _ in 0..degree {
+        error = next_up(error * growth);
+    }
+    if !error.is_finite() {
+        return false;
+    }
+    for p in &mut piece.h {
+        let (before, after) = p.split_u(t);
+        *p = if left { after } else { before };
+    }
+    piece.err = error;
+    if left {
+        piece.uv[0] = end;
+    } else {
+        piece.uv[1] = end;
+    }
+    // Even the numerator uncertainty alone must fit the positional
+    // budget after dividing by the smallest certified weight.
+    let weight = next_down(piece.h[3].min_coefficient() - error);
+    error < next_down(tolerance * weight)
+        && piece
+            .h
+            .iter()
+            .all(|p| p.coefficients().iter().all(|x| x.is_finite()))
+}
+
 /// Encloses the radius about the stored centre curve at the same longitudinal
 /// parameter over the skin's full natural domain. This checks the NURBS fit
 /// against the traced spine, including the portions used for trimming.
+///
+/// # Errors
+/// Returns a terminal certification failure when the centre cannot
+/// be continued with a bounded error. Propagates NURBS and kernel errors.
 pub(crate) fn round_within_radius(
     k: &Kernel,
     skin: &crate::nurbs::b_spline_surface::BSplineSurface,
@@ -430,7 +480,7 @@ pub(crate) fn round_within_radius(
     radius: f64,
     tolerance: f64,
 ) -> Result<bool> {
-    use crate::nurbs::b_spline_surface::BSplineSurface;
+    use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
     use crate::nurbs::srf_basic::Surface as Net;
     if !(tolerance > 0.0 && radius > tolerance && radius.is_finite()) {
         return Ok(false);
@@ -440,9 +490,6 @@ pub(crate) fn round_within_radius(
     };
     let extent = skin.natural_uv_domain();
     let span = centre.natural_interval();
-    if extent.min().x < span.min() || extent.max().x > span.max() {
-        return Ok(false);
-    }
     // A tensor net constant in v represents the centre in its original u
     // parameters, without fitting or reparameterising it.
     let net = Net::new(
@@ -458,14 +505,33 @@ pub(crate) fn round_within_radius(
         ],
     )?;
     let origin = centre.evaluate_point(span.min())?;
-    let (skin, _) = pieces_about(k, &Surface::from(skin.copy()), None, origin)?;
+    // Do not run knot repair on either net. Even a small parameter
+    // change on an end span changes the polynomial being continued.
     let (mut spine, _) = pieces_about(
         k,
-        &Surface::from(BSplineSurface::from_nurb(net, false)),
+        &Surface::from(BSplineSurface::from_nurb(net, true)),
         None,
         origin,
     )?;
     spine.sort_by(|a, b| a.uv[1].total_cmp(&b.uv[1]));
+    let extend = |piece: Option<&mut Piece>, end, left| {
+        centre.is_out_of_bounds_enabled()
+            && piece.is_some_and(|p| continue_end(p, end, left, tolerance))
+    };
+    let (lo, hi) = (extent.min().x, extent.max().x);
+    if (lo < span.min() && !extend(spine.first_mut(), lo, true))
+        || (hi > span.max() && !extend(spine.last_mut(), hi, false))
+    {
+        // Inserting rail knots cannot repair an undefined centre.
+        return Err(SolidError::blend(
+            "blend::fillet_intersector::skin_bound::round_within_radius",
+            crate::error::blend::BlendFailure::NotCertified {
+                halvings: 0,
+                stations: skin.knots(SurfParamType::U, None)?.0.len(),
+            },
+        ));
+    }
+    let (skin, _) = pieces_about(k, &Surface::from(skin.clone_exact()), None, origin)?;
     let lower = next_up(radius - tolerance);
     let upper = next_down(radius + tolerance);
     let limit_lo = next_up(lower * lower);
@@ -1148,6 +1214,67 @@ pub(super) mod tests {
             })
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn radius_fit_continues_the_end_spans_only_when_defined() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::surface::surface::SurfaceKind;
+        let k = Kernel::default();
+        let tube = bulged_tube(0.5, 0.0);
+        let SurfaceKind::BSpline(surface) = tube.kind() else {
+            panic!("the tube has a B-spline net");
+        };
+        let check = |axis: &BSplineCurve| round_within_radius(&k, surface, axis, 0.5, 4e-5);
+        // Continuing both ends of a quadratic with x=t recovers the tube axis.
+        // A bowed axis shares its two endpoints but cannot certify this tube.
+        for lift in [0., 0.01] {
+            let curve = Curve::new(
+                vec![
+                    CPoint::new(0.25, 0., 0., NOW),
+                    CPoint::new(0.5, lift, 0., NOW),
+                    CPoint::new(0.75, 0., 0., NOW),
+                ],
+                2,
+                vec![0.25, 0.25, 0.25, 0.75, 0.75, 0.75],
+            )
+            .unwrap();
+            let mut axis = BSplineCurve::from_gw_nurb(3, &curve);
+            axis.set_out_of_bounds_enabled(false);
+            assert!(check(&axis).is_err_and(|e| e.is_not_certified()));
+            axis.set_out_of_bounds_enabled(true);
+            assert_eq!(check(&axis).unwrap(), lift == 0.);
+        }
+        // A tiny last span amplifies the uncertainty past the radial
+        // budget. Further rail subdivision cannot change this.
+        let short = 0.5 - 1e-10;
+        let tiny = Curve::new(
+            vec![
+                CPoint::new(0., 0., 0., NOW),
+                CPoint::new(short, 0., 0., NOW),
+                CPoint::new(0.5, 0., 0., NOW),
+            ],
+            1,
+            vec![0., 0., short, 0.5, 0.5],
+        )
+        .unwrap();
+        let mut axis = BSplineCurve::from_nurb(tiny, 3, true);
+        axis.set_out_of_bounds_enabled(true);
+        assert!(
+            round_within_radius(&k, surface, &axis, 0.5, 1e-5).is_err_and(|e| e.is_not_certified())
+        );
+        // Positive weights on the stored span, but W vanishes at t=1.
+        let pole = Curve::new(
+            vec![CPoint::new(0., 0., 0., 1.), CPoint::new(0.25, 0., 0., 0.5)],
+            1,
+            vec![0., 0., 0.5, 0.5],
+        )
+        .unwrap();
+        let mut axis = BSplineCurve::from_gw_nurb(3, &pole);
+        axis.set_out_of_bounds_enabled(true);
+        assert!(check(&axis).is_err_and(|e| e.is_not_certified()));
     }
 
     #[test]

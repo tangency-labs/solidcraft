@@ -199,7 +199,7 @@ pub(super) const SKIN_ROUNDS: usize = 6;
 /// The most stations a curve's skin may take, as a multiple of the stations it starts
 /// with (#15256): each round at most doubles them, and the span equalisation after it
 /// at most triples them again.
-const SKIN_STATION_FACTOR: usize = 64;
+pub(super) const SKIN_STATION_FACTOR: usize = 64;
 
 /// A span the skin check splits (#15256): its index, the parameter of its new station and
 /// the solver's section there.

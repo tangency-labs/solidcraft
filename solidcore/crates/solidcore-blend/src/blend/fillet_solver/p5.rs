@@ -354,7 +354,7 @@ impl FilletSolver {
                         curve: Some(context.rail_curve(rail)),
                         interval: Some(interval),
                         uv_curve: context.rail_mate_uv_curve(fillets.brep(), mate),
-                        zone_tol_3d: solver.solver().trace_tol(),
+                        zone_tol_3d: solver.solver().approx_tol_3d,
                         ..ResetOptions::default()
                     },
                 )?;
@@ -367,10 +367,10 @@ impl FilletSolver {
                 fillets.with_rail_classification(rail, |pseudo, cc| {
                     context.classify(k, target, pseudo, face, cc)
                 })?;
-                if let Some(grid) = solver.solver().grid_end {
-                    resolve_grid_crossing(fillets, rail, grid)?;
+                match solver.solver().grid_end {
+                    Some(grid) => resolve_grid_crossings(k, target, fillets, rail, face, grid)?,
+                    None => join_intervals_on_face(fillets, rail)?,
                 }
-                join_intervals_on_face(fillets, rail)?;
                 finish_classification(
                     solver,
                     k,
@@ -502,9 +502,380 @@ impl FilletSolver {
     }
 }
 
-fn resolve_grid_crossing(
+/// The vertex at the end of a pending Join already names the face
+/// beyond the grid. Only its common boundary with the current support
+/// can carry the crossing. An ambiguous fan gives no such witness, and
+/// neither does a Join whose contact lies on that boundary itself: the
+/// rail starts on the current support's boundary there, not off it.
+fn grid_boundary(
+    target: &Brep,
+    face: crate::topology::FaceId,
+    grid: crate::topology::VertexId,
+    join: &crate::blend::fillet_geom::p1::FilletVertex,
+) -> Result<Option<EdgeId>> {
+    if !join.awaits_grid_rollover {
+        return Ok(None);
+    }
+    let Some(EntityRef::Edgeuse(to)) = join.point_class_object() else {
+        return Ok(None);
+    };
+    let Some(beyond) = eu::face(target, to)? else {
+        return Ok(None);
+    };
+    if face == beyond {
+        return Ok(None);
+    }
+    let mut common = None;
+    for side in crate::topology::vertex::edges(target, grid, None)? {
+        if edge::edgeuse_of_face(target, side, Some(face))?.is_none()
+            || edge::edgeuse_of_face(target, side, Some(beyond))?.is_none()
+        {
+            continue;
+        }
+        if common.is_some() {
+            return Ok(None);
+        }
+        common = Some(side);
+    }
+    if common.is_some() && eu::edge(target, to)? == common {
+        return Ok(None);
+    }
+    Ok(common)
+}
+
+/// A pending Join lies on the continuation beyond the grid. The
+/// contact, a vertex touch and part of the rail may all be in the
+/// seam's zone. Their classification order cannot locate the crossing.
+/// Intersect the actual rail with the unique shared seam, bounded by
+/// the first run inside this face. Leave hits in the vertex zone to
+/// the ordinary rollover checks.
+fn resolve_join_crossing(
+    k: &Kernel,
+    target: &Brep,
     fillets: &mut FilletBrep,
     rail: EdgeId,
+    face: crate::topology::FaceId,
+    grid: crate::topology::VertexId,
+) -> Result<()> {
+    use crate::blend::fillet_classification::FilletBody;
+    use crate::geom::extent1d::Extent1d;
+    use crate::intersect::curve_class::p1::CurveInterval;
+    use crate::topology::vertex;
+    for at_start in [true, false] {
+        let end = if at_start {
+            edge::start_vertex(fillets.brep(), rail)?
+        } else {
+            edge::end_vertex(fillets.brep(), rail)?
+        };
+        let Some(end) = end else { continue };
+        let Some(side) = grid_boundary(target, face, grid, fillets.fillet_vertex(end)?)? else {
+            continue;
+        };
+        let Some(seam) = edge::evaluation_curve(target, side)? else {
+            continue;
+        };
+        let seam_ivl = edge::interval(target, side)?;
+        let seam_at_grid = if edge::start_vertex(target, side)? == Some(grid) {
+            seam_ivl.min()
+        } else {
+            seam_ivl.max()
+        };
+        let intervals = fillets
+            .fillet_edge(rail)?
+            .curve_class()
+            .ok_or_else(|| SolidError::blend_null_defect(OP, JOIN_CLASSIFIED))?
+            .intervals();
+        // the rail's first stretch inside the face, seen from the Join
+        let inside_face =
+            |i: &CurveInterval<FilletClassObject>| i.mid.point_class() == PointClassType::Face;
+        let inside = if at_start {
+            intervals.iter().position(inside_face)
+        } else {
+            intervals.iter().rposition(inside_face)
+        };
+        let (Some(inside), Some(first), Some(last)) = (inside, intervals.first(), intervals.last())
+        else {
+            continue;
+        };
+        let Some(stretch) = intervals.get(inside) else {
+            continue;
+        };
+        let join = if at_start {
+            first.interval.min()
+        } else {
+            last.interval.max()
+        };
+        let search = if at_start {
+            Extent1d::from_min_max(join, stretch.interval.max())
+        } else {
+            Extent1d::from_min_max(stretch.interval.min(), join)
+        };
+        let curve = edge::curve(fillets.brep(), rail)?
+            .ok_or_else(|| SolidError::blend_null_defect(OP, "the classified rail has no curve"))?;
+        let Some(hit) = crate::curve::curve::p3::local_curve_intersect(
+            k,
+            curve,
+            &search,
+            &seam,
+            &seam_ivl,
+            target.tolerance(),
+            join,
+            seam_at_grid,
+        )?
+        else {
+            continue;
+        };
+        let p = vertex::point(target, grid)?;
+        let zone = vertex::tolerance(target, grid)?;
+        if hit.my_param <= search.min()
+            || hit.my_param >= search.max()
+            || hit.other_param <= seam_ivl.min()
+            || hit.other_param >= seam_ivl.max()
+        {
+            continue;
+        }
+        let on_seam = seam.evaluate_point(k, hit.other_param)?;
+        let on_rail = curve.evaluate_point(k, hit.my_param)?;
+        if on_seam.distance(p).min(on_rail.distance(p)) <= zone {
+            let at_join = curve.evaluate_point(k, join)?;
+            let separation = at_join.distance(on_seam).min(at_join.distance(on_rail));
+            if separation <= 2. * target.tolerance() + hit.deviation {
+                continue;
+            }
+        }
+        let at = hit.my_param;
+        // A genuine gap between the crossing and the face must
+        // survive. Only edge/vertex touches can join the face run.
+        if intervals.iter().any(|i| {
+            i.mid.point_class() == PointClassType::Unknown
+                && if at_start {
+                    i.interval.max() > at && i.interval.min() < stretch.interval.max()
+                } else {
+                    i.interval.min() < at && i.interval.max() > stretch.interval.min()
+                }
+        }) {
+            continue;
+        }
+        let mut touch = stretch.start;
+        let boundary = FilletClassObject::Topology(FilletBody::Target, EntityRef::Edge(side));
+        touch.set_class_object(PointClassType::Edge, Some(boundary));
+        touch.set_t_param(hit.other_param, false);
+        touch.set_pre_snap_param(hit.my_param);
+        touch.set_gap_3d(hit.deviation);
+
+        // Replace only the run from the Join through the first face
+        // interval. Splitting that whole run also handles an exact hit
+        // at a classifier break without making a zero-length interval.
+        let mut on = *stretch;
+        let mut off = *stretch;
+        off.mid.set_class_object(PointClassType::Unknown, None);
+        let mut rebuilt = Vec::new();
+        if at_start {
+            off.interval = Extent1d::from_min_max(join, at);
+            off.start = first.start;
+            off.start.set_class_object(PointClassType::Unknown, None);
+            off.end = touch;
+            on.interval = Extent1d::from_min_max(at, stretch.interval.max());
+            on.start = touch;
+            rebuilt.extend([off, on]);
+            rebuilt.extend(intervals.iter().skip(inside + 1).copied());
+        } else {
+            off.interval = Extent1d::from_min_max(at, join);
+            off.end = last.end;
+            off.end.set_class_object(PointClassType::Unknown, None);
+            off.start = touch;
+            on.interval = Extent1d::from_min_max(stretch.interval.min(), at);
+            on.end = touch;
+            rebuilt.extend(intervals.iter().take(inside).copied());
+            rebuilt.extend([on, off]);
+        }
+        let cc = fillets
+            .fillet_edge_mut(rail)?
+            .curve_class
+            .as_mut()
+            .ok_or_else(|| SolidError::blend_null_defect(OP, JOIN_CLASSIFIED))?;
+        cc.set_size(k, rebuilt.len())?;
+        for (index, interval) in rebuilt.into_iter().enumerate() {
+            *cc.at_mut(index)? = interval;
+        }
+    }
+    Ok(())
+}
+
+/// A rail can pass the grid obliquely, crossing one of the face's seams
+/// farther from the vertex than the rail's and the vertex's summed zones,
+/// yet nearer than them, along the rail, to its closest approach. The
+/// face query then squeezes the crossing into the vertex touch and leaves
+/// the rail nowhere on its face. The near-vertex snap measures the
+/// crossing from the vertex itself. Intersect the actual rail with the
+/// face's seams at the grid. Restore a single crossing that rule keeps
+/// apart: the run off the face ends there and the rest, up to the touch,
+/// lies on that seam as the query labels it where it keeps the crossing.
+/// The solve proves a contact at the crossing only, and the rail can bow
+/// away before the touch without crossing again. The rest is put on the
+/// seam only where an enclosure of it, rounding counted, lies in the
+/// seam's zone or the grid's ([`Curve::proved_near`]). Otherwise the query's
+/// classification stands.
+///
+/// [`Curve::proved_near`]: crate::curve::curve::Curve::proved_near
+fn restore_seam_crossing(
+    k: &Kernel,
+    target: &Brep,
+    fillets: &mut FilletBrep,
+    rail: EdgeId,
+    face: crate::topology::FaceId,
+    grid: crate::topology::VertexId,
+) -> Result<()> {
+    use crate::blend::fillet_classification::FilletBody;
+    use crate::geom::extent1d::Extent1d;
+    use crate::topology::vertex;
+    let &[a, b] = fillets
+        .fillet_edge(rail)?
+        .curve_class()
+        .ok_or_else(|| SolidError::blend_null_defect(OP, JOIN_CLASSIFIED))?
+        .intervals()
+    else {
+        return Ok(());
+    };
+    let at_grid = FilletClassObject::Topology(FilletBody::Target, EntityRef::Vertex(grid));
+    if a.mid.point_class() != PointClassType::Unknown
+        || b.mid.point_class() != PointClassType::Unknown
+        || a.end.point_class() != PointClassType::Vertex
+        || a.end.object() != Some(at_grid)
+        || b.start.object() != Some(at_grid)
+    {
+        return Ok(());
+    }
+    let curve = edge::curve(fillets.brep(), rail)?
+        .ok_or_else(|| SolidError::blend_null_defect(OP, "the classified rail has no curve"))?;
+    let p = vertex::point(target, grid)?;
+    let summed = crate::geom::tol::xsect_tol_3d_from_zones(
+        k,
+        a.end.src_zone_tol_3d(),
+        vertex::tolerance(target, grid)?,
+    );
+    let touch = a.interval.max();
+    let mut restored = None;
+    for side in vertex::edges(target, grid, Some(face))? {
+        let Some(seam) = edge::evaluation_curve(target, side)? else {
+            continue;
+        };
+        let seam_ivl = edge::interval(target, side)?;
+        let seam_at_grid = if edge::start_vertex(target, side)? == Some(grid) {
+            seam_ivl.min()
+        } else {
+            seam_ivl.max()
+        };
+        for (before, search) in [(true, a.interval), (false, b.interval)] {
+            let Some(hit) = crate::curve::curve::p3::local_curve_intersect(
+                k,
+                curve,
+                &search,
+                &seam,
+                &seam_ivl,
+                target.tolerance(),
+                touch,
+                seam_at_grid,
+            )?
+            else {
+                continue;
+            };
+            if hit.my_param <= search.min()
+                || hit.my_param >= search.max()
+                || hit.other_param <= seam_ivl.min()
+                || hit.other_param >= seam_ivl.max()
+            {
+                continue;
+            }
+            // Overlapping search zones alone do not place a solved
+            // intersection on this vertex. Even allowing for the full
+            // residual, both evaluations must clear the vertex itself.
+            let seam_distance = seam.evaluate_point(k, hit.other_param)?.distance(p);
+            let rail_distance = curve.evaluate_point(k, hit.my_param)?.distance(p);
+            let clearance = vertex::tolerance(target, grid)? + hit.deviation;
+            if !(seam_distance > clearance && rail_distance > clearance) {
+                continue;
+            }
+            // Two such crossings leave no single seam to restore.
+            if restored.replace((before, side, hit)).is_some() {
+                return Ok(());
+            }
+        }
+    }
+    let Some((before, side, hit)) = restored else {
+        return Ok(());
+    };
+    let Some(seam) = edge::evaluation_curve(target, side)? else {
+        return Ok(());
+    };
+    let span = if before {
+        Extent1d::from_min_max(hit.my_param, touch)
+    } else {
+        Extent1d::from_min_max(touch, hit.my_param)
+    };
+    let seam_zone = crate::geom::tol::xsect_tol_3d_from_zones(
+        k,
+        a.end.src_zone_tol_3d(),
+        edge::tolerance(target, side)?,
+    );
+    let in_search_zone = curve.evaluate_point(k, hit.my_param)?.distance(p) <= summed
+        || seam.evaluate_point(k, hit.other_param)?.distance(p) <= summed;
+    let ball = [(p, summed)];
+    if !curve.proved_near(
+        k,
+        &span,
+        &seam,
+        &edge::interval(target, side)?,
+        if in_search_zone {
+            target.tolerance()
+        } else {
+            seam_zone
+        },
+        if in_search_zone { &[] } else { &ball },
+    )? {
+        return Ok(());
+    }
+    let boundary = FilletClassObject::Topology(FilletBody::Target, EntityRef::Edge(side));
+    let mut crossing = a.end;
+    crossing.set_class_object(PointClassType::Edge, Some(boundary));
+    crossing.set_t_param(hit.other_param, false);
+    crossing.set_gap_3d(hit.deviation);
+    crossing.set_pre_snap_param(hit.my_param);
+    let (mut off, mut on) = if before { (a, a) } else { (b, b) };
+    on.mid
+        .set_class_object(PointClassType::Edge, Some(boundary));
+    // Both pieces are checked before the classification changes: a
+    // crossing that would make either negative is refused, never swapped.
+    let rebuilt = if before {
+        off.set_interval_max(hit.my_param)?;
+        off.end = crossing;
+        on.interval.set_min_max(hit.my_param, touch)?;
+        on.start = crossing;
+        [off, on, b]
+    } else {
+        on.interval.set_min_max(touch, hit.my_param)?;
+        on.end = crossing;
+        off.set_interval_min(hit.my_param)?;
+        off.start = crossing;
+        [a, on, off]
+    };
+    let cc = fillets
+        .fillet_edge_mut(rail)?
+        .curve_class
+        .as_mut()
+        .ok_or_else(|| SolidError::blend_null_defect(OP, JOIN_CLASSIFIED))?;
+    cc.set_size(k, rebuilt.len())?;
+    for (index, interval) in rebuilt.into_iter().enumerate() {
+        *cc.at_mut(index)? = interval;
+    }
+    Ok(())
+}
+
+fn resolve_grid_crossing(
+    target: &Brep,
+    fillets: &mut FilletBrep,
+    rail: EdgeId,
+    face: crate::topology::FaceId,
     grid: crate::topology::VertexId,
 ) -> Result<()> {
     // At a shallow crossing the classifier reports a vertex touch,
@@ -512,7 +883,12 @@ fn resolve_grid_crossing(
     // pending Join starts on the continuation. Keep the crossing,
     // not the earlier closest approach to the vertex. Only the three
     // intervals at the Join's end are read: the rail can leave its
-    // face again toward its other end.
+    // face again toward its other end. The classifier names any edge
+    // of the face, and the rollover walk reads tangency and convexity
+    // off the edge the crossing names: the stretch and the crossing
+    // must both be on the Join's boundary with its continuation
+    // ([`grid_boundary`]). A crossing of another edge at the grid is
+    // left as classified.
     for (index, v) in [
         edge::start_vertex(fillets.brep(), rail)?,
         edge::end_vertex(fillets.brep(), rail)?,
@@ -521,9 +897,10 @@ fn resolve_grid_crossing(
     .enumerate()
     {
         let Some(v) = v else { continue };
-        if !fillets.fillet_vertex(v)?.awaits_grid_rollover {
+        let Some(boundary) = grid_boundary(target, face, grid, fillets.fillet_vertex(v)?)? else {
             continue;
-        }
+        };
+        let boundary = Some(EntityRef::Edge(boundary));
         let cc = fillets
             .fillet_edge_mut(rail)?
             .curve_class
@@ -553,7 +930,18 @@ fn resolve_grid_crossing(
                 .transpose()?
                 == Some(EntityRef::Vertex(grid))
             && mid.mid.point_class() == PointClassType::Edge
+            && mid
+                .mid
+                .object()
+                .map(FilletClassObject::target_entity)
+                .transpose()?
+                == boundary
             && cross.point_class() == PointClassType::Edge
+            && cross
+                .object()
+                .map(FilletClassObject::target_entity)
+                .transpose()?
+                == boundary
             && cc.at(inner)?.mid.point_class() == PointClassType::Face
         {
             cc.connect_intervals(middle, side, false)?;
@@ -561,6 +949,28 @@ fn resolve_grid_crossing(
         }
     }
     Ok(())
+}
+
+/// At a grid end, the classification the rollover acts on: a single seam crossing the
+/// vertex touch hides restored ([`restore_seam_crossing`]), a touch that stands for the
+/// Join's crossing outside the vertex's zone solved for ([`resolve_join_crossing`]), a
+/// shallow crossing's touch of the grid vertex replaced by its crossing of the edge to the
+/// Join's continuation ([`resolve_grid_crossing`]; one of any other edge is left as
+/// classified), and the rail's intervals on its face joined ([`join_intervals_on_face`]).
+/// `TestRollOver` and the fit check both classify a grid round's rail through it, so the
+/// fit judges the crossing the rollover recovers, not the touch.
+fn resolve_grid_crossings(
+    k: &Kernel,
+    target: &Brep,
+    fillets: &mut FilletBrep,
+    rail: EdgeId,
+    face: crate::topology::FaceId,
+    grid: crate::topology::VertexId,
+) -> Result<()> {
+    restore_seam_crossing(k, target, fillets, rail, face, grid)?;
+    resolve_join_crossing(k, target, fillets, rail, face, grid)?;
+    resolve_grid_crossing(target, fillets, rail, face, grid)?;
+    join_intervals_on_face(fillets, rail)
 }
 
 /// WR-301 (#485): the rail leaves its face only where it runs outside it. Neighbouring
@@ -1153,13 +1563,7 @@ mod tests {
         );
         let p = |x: f64, y: f64| Vec3::new(x * tol, y * tol, 0.0);
         // the rail and its two intervals: the residue's two segments, the face's one
-        let residue = |bow: f64, at_end: bool| {
-            let mut points = [
-                p(0.0, 0.85),
-                p(0.1, bow),
-                p(0.2, 0.85),
-                Vec3::new(1.0, 0.85 * tol, 0.0),
-            ];
+        let residue = |mut points: [Vec3; 4], at_end: bool| {
             if at_end {
                 points.reverse();
             }
@@ -1191,7 +1595,15 @@ mod tests {
         for at_end in [false, true] {
             let j = usize::from(at_end);
             let exempt = |bow: f64| {
-                let (rail, intervals) = residue(bow, at_end);
+                let (rail, intervals) = residue(
+                    [
+                        p(0.0, 0.85),
+                        p(0.1, bow),
+                        p(0.2, 0.85),
+                        Vec3::new(1.0, 0.85 * tol, 0.0),
+                    ],
+                    at_end,
+                );
                 // the residue's ends are inside and it is short, whichever way it bows
                 let ivl = &intervals[j].interval;
                 for t in [ivl.min(), ivl.max()] {
@@ -1205,6 +1617,183 @@ mod tests {
             assert!(!exempt(1.2), "at_end {at_end}");
             // control: wholly inside the zone, exempt
             assert!(exempt(0.9), "at_end {at_end}");
+
+            // The chord already consumes the tolerance. A nonzero bend makes
+            // the two legs longer even if each rounds to half the tolerance.
+            let (rail, intervals) = residue(
+                [
+                    p(-0.5, 0.),
+                    p(0., crate::math::det::powi(2.0, -30)),
+                    p(0.5, 0.),
+                    p(2., 0.),
+                ],
+                at_end,
+            );
+            assert!(
+                !rails_fit::grid_end_residue(&k, &target, &rail, &intervals, j, grid).unwrap(),
+                "at_end {at_end}"
+            );
+        }
+    }
+
+    /// A rail crosses the seam along x of a unit box's bottom face (its face, the grid at
+    /// the origin) 50 units `u` from the grid and runs straight on to touch the grid 1 along
+    /// x and `lift` above the face. The zones: the rail's and the seam's 0.5, the grid's
+    /// 1.5, so 1 about the seam and 2 about the grid. Lifted 0.5, the run from the crossing
+    /// to the touch lies in the seam's zone: it is put on the seam and the rail is on its
+    /// face (control). Lifted 1.5, the crossing is on the seam and the touch 1.8 from the
+    /// grid, but the run between them leaves both zones (1.1 above the seam 13 from the
+    /// grid): the query's classification stands, the rail off its face. The rail runs
+    /// either way, its crossing before or after the touch.
+    #[test]
+    fn a_restored_seam_run_is_put_on_the_seam_only_where_proved_in_its_zone() {
+        use crate::blend::fillet_classification::FilletBody;
+        use crate::curve::curve::Curve;
+        use crate::intersect::curve_class::p1::CurveInterval;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::vertex;
+        let u = 1e-3;
+        let mut k = Kernel::default();
+        let mut target = create_box(&mut k, Vec3::ZERO, 1.0, 1.0, 1.0).unwrap();
+        let grid = target
+            .vertices()
+            .ids()
+            .find(|&v| vertex::point(&target, v).unwrap().length() < 1e-12)
+            .unwrap();
+        let toward = |end: Vec3| {
+            vertex::edges(&target, grid, None)
+                .unwrap()
+                .into_iter()
+                .find(|&e| {
+                    let far = edge::other_vertex(&target, e, Some(grid)).unwrap();
+                    vertex::point(&target, far.unwrap()).unwrap().distance(end) < 1e-12
+                })
+                .unwrap()
+        };
+        let (seam, side) = (toward(Vec3::X), toward(Vec3::Y));
+        let side_faces = edge::faces(&target, side, None).unwrap();
+        let face = edge::faces(&target, seam, None)
+            .unwrap()
+            .into_iter()
+            .find(|f| side_faces.contains(f))
+            .unwrap();
+        target.vertex_mut(grid).unwrap().tolerance = 1.5 * u;
+        target.edge_mut(seam).unwrap().tolerance = 0.5 * u;
+        let at_grid = FilletClassObject::Topology(FilletBody::Target, EntityRef::Vertex(grid));
+        let crossing = Vec3::new(50.0 * u, 0.0, 0.0);
+        // the rail, its touch's parameter, the query's classification, and the one
+        // `TestRollOver` goes on with: the restore, then the join on the face
+        let run = |lift: f64, at_end: bool| {
+            let touch = Vec3::new(u, 0.0, lift * u);
+            // straight through the crossing and the touch, a little past it, then away
+            let along = touch - crossing;
+            let mut points = [
+                crossing - along * (10.0 / 49.0),
+                touch + along * (0.5 / 49.0),
+                Vec3::new(-3.0 * u, 0.0, 3.0 * u),
+            ];
+            if at_end {
+                points.reverse();
+            }
+            let mut segments: Vec<BSplineCurve> = points
+                .windows(2)
+                .map(|w| BSplineCurve::create_line_segment(3, w[0], w[1]).unwrap())
+                .collect();
+            let (joined, breaks) =
+                BSplineCurve::create_by_joining_with_breaks(&mut segments, None).unwrap();
+            let curve = Curve::from(joined);
+            // the touch inside the straight segment, which the curve runs uniformly
+            let (from, to, piece) = if at_end {
+                (points[1], points[2], 1)
+            } else {
+                (points[0], points[1], 0)
+            };
+            let f = (touch - from).length() / (to - from).length();
+            let at_touch = breaks[piece] + f * (breaks[piece + 1] - breaks[piece]);
+            let mut cc = CurveClassification::<FilletClassObject>::new(&k);
+            cc.set_size(&k, 2).unwrap();
+            let pieces = [(breaks[0], at_touch), (at_touch, breaks[2])];
+            for (i, (lo, hi)) in pieces.into_iter().enumerate() {
+                let ivl = cc.at_mut(i).unwrap();
+                ivl.interval.set_min_max(lo, hi).unwrap();
+            }
+            let ivl = cc.at_mut(0).unwrap();
+            ivl.end
+                .set_class_object(PointClassType::Vertex, Some(at_grid));
+            ivl.end.set_src_zone_tol_3d(0.5 * u);
+            let ivl = cc.at_mut(1).unwrap();
+            ivl.start
+                .set_class_object(PointClassType::Vertex, Some(at_grid));
+            let classified = cc.intervals().to_vec();
+            let mut fb = FilletBrep::new();
+            let a = fb.brep_mut().add_vertex(points[0]).unwrap();
+            let b = fb.brep_mut().add_vertex(points[2]).unwrap();
+            let rail = fb.brep_mut().add_edge(a, b).unwrap();
+            fb.brep_mut().edge_mut(rail).unwrap().curve = Some(curve.clone());
+            fb.insert_fillet_edge(rail, FilletEdge::with_corner(None));
+            fb.fillet_edge_mut(rail).unwrap().set_curve_class(Some(cc));
+            restore_seam_crossing(&k, &target, &mut fb, rail, face, grid).unwrap();
+            join_intervals_on_face(&mut fb, rail).unwrap();
+            let fb_edge = fb.fillet_edge(rail).unwrap();
+            let restored = fb_edge.curve_class().unwrap().intervals().to_vec();
+            (curve, at_touch, classified, restored)
+        };
+        // as `rails_fit_their_faces` reads it: any interval not Unknown is on the face
+        let on_face = |intervals: &[CurveInterval<FilletClassObject>]| {
+            intervals
+                .iter()
+                .any(|i| i.mid.point_class() != PointClassType::Unknown)
+        };
+        let boundary = FilletClassObject::Topology(FilletBody::Target, EntityRef::Edge(seam));
+        let seam_curve = edge::evaluation_curve(&target, seam).unwrap().unwrap();
+        let seam_ivl = edge::interval(&target, seam).unwrap();
+        let seam_at_grid = if edge::start_vertex(&target, seam).unwrap() == Some(grid) {
+            seam_ivl.min()
+        } else {
+            seam_ivl.max()
+        };
+        for at_end in [false, true] {
+            // control: the run lies in the seam's zone and is put on the seam
+            let (curve, touch, classified, restored) = run(0.5, at_end);
+            assert!(!on_face(&classified), "at_end {at_end}");
+            assert_eq!(restored.len(), 3, "at_end {at_end}");
+            let on = restored[1];
+            assert_eq!(
+                on.mid.point_class(),
+                PointClassType::Edge,
+                "at_end {at_end}"
+            );
+            assert_eq!(on.mid.object(), Some(boundary), "at_end {at_end}");
+            let (cross, at) = if at_end {
+                (on.interval.max(), on.interval.min())
+            } else {
+                (on.interval.min(), on.interval.max())
+            };
+            assert_eq!(at, touch, "at_end {at_end}");
+            let cross = curve.evaluate_point(&k, cross).unwrap();
+            assert!(cross.distance(crossing) < 1e-9, "at_end {at_end}");
+            assert!(on_face(&restored), "at_end {at_end}");
+
+            // out of both zones between its ends: the crossing is found as before, but
+            // the run is not put on the seam
+            let (curve, touch, classified, restored) = run(1.5, at_end);
+            let hit = crate::curve::curve::p3::local_curve_intersect(
+                &k,
+                &curve,
+                &classified[usize::from(at_end)].interval,
+                &seam_curve,
+                &seam_ivl,
+                target.tolerance(),
+                touch,
+                seam_at_grid,
+            )
+            .unwrap()
+            .unwrap();
+            let hit = curve.evaluate_point(&k, hit.my_param).unwrap();
+            assert!(hit.distance(crossing) < 1e-9, "at_end {at_end}");
+            assert_eq!(restored, classified, "at_end {at_end}");
+            assert!(!on_face(&restored), "at_end {at_end}");
         }
     }
 

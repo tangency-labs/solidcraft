@@ -1087,6 +1087,12 @@ struct JoinCover {
 }
 
 impl Stitch<'_> {
+    /// Keep vertices joined by an edge longer than its tolerance distinct when
+    /// only their summed zones overlap. Applies when small edges are not squeezed.
+    pub fn preserve_joined_vertices(&mut self, keep: bool) {
+        self.keep_edge_ends = keep;
+    }
+
     /// The collected gap records, taking them out (`Ok(vec![])` when the caller did
     /// not ask for them).
     pub(crate) fn take_gaps(&mut self) -> Vec<ClosedGap> {

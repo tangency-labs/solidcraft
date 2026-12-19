@@ -612,6 +612,50 @@ fn require_grid_rollover(pseudo: &FilletBrep, vertices: &[VertexId]) -> Result<(
 }
 
 impl SessionObjects<'_> {
+    fn fit_rounds(&mut self, selected: impl Fn(usize) -> bool) -> bool {
+        // the band is for constant-radius rounds, every solver of the blend of circular
+        // section, the kind measured in it (#29989); any other keeps the refusal. A chamfer
+        // (a linear section, or one with a chamfer's definition) in this band has faces that
+        // are cones a few 1e-5 from their apex, whose NURBS form and analytic cone evaluate
+        // apart by about the level-2 check's own limit, more or less as the size moves, so
+        // whether its body checks is not something to build on
+        use crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
+        let round = |solver: &SolverObject| {
+            let base = solver.base();
+            matches!(solver, SolverObject::ConstantRadius(_))
+                && base.chamfer.is_none()
+                && base.fsg.as_ref().is_some_and(|fsg| {
+                    fsg.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Circular
+                })
+        };
+        if !self
+            .solvers
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| selected(*i))
+            .filter_map(|(_, slot)| slot.as_ref())
+            .all(round)
+        {
+            return false;
+        }
+        let tol = self.target.tolerance();
+        let mut coarser = false;
+        // every selected solver: a rail's ends are its neighbours' ends too, and a
+        // neighbour fitted coarser would merge them
+        for (i, slot) in self.solvers.iter_mut().enumerate() {
+            if !selected(i) {
+                continue;
+            }
+            let Some(solver) = slot else { continue };
+            let ops = ball_regular::ops_of(solver);
+            if ops.solver().approx_tol_3d > tol {
+                ops.solver_mut().approx_tol_3d = tol;
+                coarser = true;
+            }
+        }
+        coarser
+    }
+
     /// (not upstream, #21937) Whether the band of solver `from`, on `edge`, runs on past its
     /// end at `at` onto material it keeps: along the tangent chain of blended convex edges
     /// that go on smoothly from it there (one at each vertex; none where two do), the first
@@ -2116,7 +2160,6 @@ fn replay_corner_error(
 /// One actual executive and its live target, pseudo-B-rep, solvers and corners.
 #[derive(Debug)]
 pub struct FilletSession<'target> {
-    grid_zones: tangent_rollover::GridZones,
     executive: FilletExecutive<FilletObject>,
     objects: SessionObjects<'target>,
     /// The fork's `SmFilletExecutive::m_sGnScope` (b8ec238, smlib#109): the blend
@@ -2166,7 +2209,6 @@ impl Drop for FilletSession<'_> {
             let _ = self.objects.attributes.destroy(handle);
         }
         let objects = &mut self.objects;
-        self.grid_zones.restore(objects.target);
         let (target_before, second_before) = core::mem::take(&mut objects.attributes_before);
         // (a hand-back that fails puts the body's store from before the session back,
         // rather than leaving it empty)
@@ -2296,7 +2338,6 @@ impl<'target> FilletSession<'target> {
                 run_ons_along_rails: Vec::new(),
                 bands_meeting_at_free_ends: Vec::new(),
             },
-            grid_zones: tangent_rollover::GridZones::default(),
             _gn_scope: gn_scope,
         })
     }
@@ -2329,9 +2370,7 @@ impl<'target> FilletSession<'target> {
         &self.executive
     }
 
-    /// The real target (kept exclusively borrowed until the session is dropped), with
-    /// the zones the tangent-grid step refined until the drop gives them back or a
-    /// commit keeps them ([`Self::preview_fillet_surfaces`]).
+    /// The real target (kept exclusively borrowed until the session is dropped).
     #[must_use]
     pub fn target(&self) -> &Brep {
         self.objects.target
@@ -2846,19 +2885,8 @@ impl<'target> FilletSession<'target> {
     ///
     /// # Errors
     /// A missing pending entry, undefined native null-vertex access, a failed factory
-    /// query or exhausted corner identities. Earlier successful corners stay stored; the
-    /// zones the tangent-grid step refined on the target are given back (not upstream).
+    /// query or exhausted corner identities. Earlier successful corners stay stored.
     pub fn create_corners(
-        &mut self,
-        k: &Kernel,
-        error_info: Option<&mut ErrorInfo<FilletObject>>,
-    ) -> Result<()> {
-        let created = self.create_corners_keeping_zones(k, error_info);
-        self.grid_zones_back_on_error(created)
-    }
-
-    /// [`Self::create_corners`], the refined zones left as they are on a failure.
-    fn create_corners_keeping_zones(
         &mut self,
         k: &Kernel,
         error_info: Option<&mut ErrorInfo<FilletObject>>,
@@ -3602,7 +3630,12 @@ impl<'target> FilletSession<'target> {
         Ok(())
     }
 
-    /// Trim the actual solvers' rail curves after all corner geometry is complete.
+    /// Trim the actual solvers' rail curves to their processed vertices, after the initial
+    /// corner-edge pass ([`Self::calculate_corner_edges`]). That pass can leave a tangent grid
+    /// Join's edges waiting for its rollover: its vertex is processed where the grid placement
+    /// put it, so its rails are trimmed to it here. [`Self::classify_solver_rails`] then
+    /// refuses a Join its rollover never reached; one it released has its rolled pieces
+    /// trimmed again by that rollover and its edges built by the repair that follows.
     ///
     /// # Errors
     /// Actual solver/geometry lookup or native trimming failures.
@@ -3733,23 +3766,10 @@ impl<'target> FilletSession<'target> {
     /// copies: the session's geometries keep the originals, which upstream hands out
     /// (and never frees).
     ///
-    /// Not upstream: on success the zones the tangent-grid step refined on the target
-    /// stay refined while the session holds it ([`Self::target`] reads them), as the
-    /// corners and the solvers' fit made with them stay for the stages after; the drop
-    /// gives them back, as a preview builds no body, unless a later commit keeps them
-    /// ([`Self::do_filleting`]).
-    ///
     /// # Errors
     /// Those of [`Self::create_corners`] and the preview stages, retaining their
-    /// mutations but the zones the tangent-grid step refined on the target, which are
-    /// given back (not upstream).
+    /// mutations.
     pub fn preview_fillet_surfaces(&mut self, k: &mut Kernel) -> Result<Vec<Option<Surface>>> {
-        let preview = self.preview_surfaces_keeping_zones(k);
-        self.grid_zones_back_on_error(preview)
-    }
-
-    /// [`Self::preview_fillet_surfaces`], the refined zones left as they are on a failure.
-    fn preview_surfaces_keeping_zones(&mut self, k: &mut Kernel) -> Result<Vec<Option<Surface>>> {
         // NER(m_pTargetBrep) comes first upstream; a session always has its target
         self.create_corners(k, None)?;
         self.executive
@@ -6019,36 +6039,7 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
     }
 
     fn creation_fit_at_part_tolerance(&mut self) -> Result<bool> {
-        // the band is for constant-radius rounds, every solver of the blend of circular
-        // section, the kind measured in it (#29989); any other keeps the refusal. A chamfer
-        // (a linear section, or one with a chamfer's definition) in this band has faces that
-        // are cones a few 1e-5 from their apex, whose NURBS form and analytic cone evaluate
-        // apart by about the level-2 check's own limit, more or less as the size moves, so
-        // whether its body checks is not something to build on
-        use crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
-        let round = |solver: &SolverObject| {
-            let base = solver.base();
-            matches!(solver, SolverObject::ConstantRadius(_))
-                && base.chamfer.is_none()
-                && base.fsg.as_ref().is_some_and(|fsg| {
-                    fsg.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Circular
-                })
-        };
-        if !self.solvers.iter().flatten().all(round) {
-            return Ok(false);
-        }
-        let tol = self.target.tolerance();
-        let mut coarser = false;
-        // every solver of the blend: a rail's ends are its neighbours' ends too, and a
-        // neighbour fitted coarser would merge them
-        for solver in self.solvers.iter_mut().flatten() {
-            let ops = ball_regular::ops_of(solver);
-            if ops.solver().approx_tol_3d > tol {
-                ops.solver_mut().approx_tol_3d = tol;
-                coarser = true;
-            }
-        }
-        Ok(coarser)
+        Ok(self.fit_rounds(|_| true))
     }
 
     fn creation_circle_tops(
@@ -7285,6 +7276,18 @@ impl FaceConstructionAccess<FilletObject> for SessionObjects<'_> {
         };
         Ok(self.solver(id)?.base().approx_tol_3d)
     }
+    fn faces_use_local_fit(&self) -> bool {
+        // A body-wide raise also widens every vertex already made. A disjoint
+        // pick could then stitch the ends of a short grid rail to each other.
+        // Decide before the first face, so neither the pick order nor a prior
+        // build of this session determines the zones.
+        let part = self.target.tolerance();
+        let mut solvers = self.solvers.iter().flatten().map(SolverObject::base);
+        solvers
+            .clone()
+            .any(|s| s.grid_end.is_some() && s.approx_tol_3d <= part)
+            && solvers.any(|s| s.approx_tol_3d > part)
+    }
     fn faces_bevel_gap_tolerance_cap(
         &self,
         k: &Kernel,
@@ -7357,13 +7360,23 @@ impl FaceConstructionAccess<FilletObject> for SessionObjects<'_> {
         body: FilletObject,
         executive: &mut FilletExecutive<FilletObject>,
     ) -> Result<()> {
+        self.faces_make_face_with_fit(k, geom, body, executive, None)
+    }
+    fn faces_make_face_with_fit(
+        &mut self,
+        k: &mut Kernel,
+        geom: FilletObject,
+        body: FilletObject,
+        executive: &mut FilletExecutive<FilletObject>,
+        fit: Option<f64>,
+    ) -> Result<()> {
         let FilletObject::Geometry(id) = geom else {
             return Err(invalid("face geometry is not actually retained"));
         };
         if body != FilletObject::IntermediateBrep {
             return Err(invalid("face destination is not the intermediate body"));
         }
-        let made = self.make_solver_face(k, id);
+        let made = self.make_solver_face(k, id, fit);
         let error = match made {
             Err(e) if !e.is_unported_or_cancelled() => e,
             made => return made,
@@ -7439,6 +7452,7 @@ impl SessionObjects<'_> {
         &mut self,
         k: &mut Kernel,
         id: crate::blend::fillet_geom::p1::FilletGeomId,
+        fit: Option<f64>,
     ) -> Result<()> {
         let sid = self.pseudo.geom(id)?.fillet_solver().ok_or_else(|| {
             SolidError::blend_solver(
@@ -7461,7 +7475,13 @@ impl SessionObjects<'_> {
             .ok_or_else(|| invalid("intermediate body has no kernel identity"))?;
         let key_of = |entity| crate::topology::brep::p3::topology_ref(serial, entity);
         crate::topology::brep::p3::seed_records(&mut self.notification_records, body, &key_of);
-        crate::topology::brep::p3::with_lent_context(k, |k, context| {
+        // Set only the default for newly constructed entities. Existing faces
+        // and their edges and vertices retain the zones they were built with.
+        let shared = body.tolerance();
+        if let Some(fit) = fit {
+            body.set_tolerance(fit);
+        }
+        let result = crate::topology::brep::p3::with_lent_context(k, |k, context| {
             let mut env = crate::topology::edge::NotifyEnv {
                 records: &mut self.notification_records,
                 attributes: &mut self.attributes,
@@ -7470,7 +7490,11 @@ impl SessionObjects<'_> {
             };
             self.pseudo
                 .make_face_brep_with_solver(k, id, sid, solver, body, &mut env)
-        })?
+        });
+        if fit.is_some() {
+            body.set_tolerance(shared);
+        }
+        result?
     }
 }
 
@@ -9976,7 +10000,7 @@ impl SessionObjects<'_> {
         );
         // As for the constant-radius solver: reserve the identity first.
         self.solvers.push(None);
-        let solver = VariableRadiusFs::from_edgeuse(
+        let mut solver = VariableRadiusFs::from_edgeuse(
             k,
             self.target,
             &mut self.pseudo,
@@ -9989,6 +10013,8 @@ impl SessionObjects<'_> {
             law,
             reverse,
         )?;
+        // not upstream: the trace runs on past the edge no further than the round can use
+        solver.cap_run_on(k)?;
         *self
             .solvers
             .get_mut(id.0 as usize)
@@ -12393,6 +12419,147 @@ mod tests {
         }
     }
 
+    /// A classification cancelled where no rollover runs (a cliff overflow, or classification
+    /// off) passes the cancellation on before the pending-Join check: no Join is refused, the
+    /// error info is untouched and the Join stays pending. Control: not cancelled, the same
+    /// call refuses the Join, caused by `JoinBlendsRollOffSection`.
+    #[test]
+    fn a_cancelled_classification_does_not_refuse_a_pending_grid_join() {
+        let mut k = Kernel::default();
+        let mut target =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0)
+                .unwrap();
+        let edge = target.edges().ids().next().unwrap();
+        let mut session = FilletSession::new(&mut k, &mut target).unwrap();
+        session
+            .prepare_constant_radius_edges(&mut k, &[edge], 0.5, 1, 1, 1.0)
+            .unwrap();
+        session.create_corners(&k, None).unwrap();
+        session.process_smooth_edge_sequences(&mut k).unwrap();
+        session.create_corner_vertices(&mut k).unwrap();
+        session.adjust_corner_topology(&mut k).unwrap();
+        session.calculate_solver_geometry(&mut k).unwrap();
+        let corner = session
+            .executive()
+            .corners
+            .iter()
+            .find_map(|object| match object {
+                FilletObject::Corner(id) => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        let pending = session.corner(corner).unwrap().vertices[0];
+        session
+            .objects
+            .pseudo
+            .fillet_vertex_mut(pending)
+            .unwrap()
+            .awaits_grid_rollover = true;
+        session.calculate_corner_edges(&mut k).unwrap();
+        session.trim_solver_rails(&mut k).unwrap();
+        for (classification, cliff_overflow) in [(true, true), (false, false)] {
+            session.executive.options.classification = classification;
+            session.executive.cliff_overflow = cliff_overflow;
+            let before = session.error_info().clone();
+            let token = crate::kernel::CancelToken::new();
+            token.cancel();
+            k.set_cancel_token(token);
+            let err = session
+                .classify_solver_rails_with_adjusted(&mut k)
+                .unwrap_err();
+            k.clear_cancel_token();
+            assert!(matches!(err, SolidError::Cancelled { .. }), "{err:?}");
+            assert_eq!(session.error_info(), &before);
+            assert!(
+                session
+                    .pseudo_brep()
+                    .fillet_vertex(pending)
+                    .unwrap()
+                    .awaits_grid_rollover
+            );
+            // control: not cancelled, the Join is refused
+            let err = session
+                .classify_solver_rails_with_adjusted(&mut k)
+                .unwrap_err();
+            assert_eq!(
+                err.cause().and_then(SolidError::blend_failure),
+                Some(&crate::error::blend::BlendFailure::JoinBlendsRollOffSection),
+                "{err:?}"
+            );
+            assert_eq!(session.error_info().code, 3);
+        }
+    }
+
+    /// A fine grid chain beside a coarser round lends each solver's creation fit to the
+    /// shared intermediate body only while its face is made. A face failing after the fit
+    /// is lent (a geometry with no surface: a recorded failure, so the build goes on) leaves
+    /// the body's tolerance, which the next solver and the stitch read, as it was, and no
+    /// face. A later build of the same session decides again: without the mix, no local fit.
+    #[test]
+    fn a_local_face_fit_is_lent_per_face_and_decided_per_build() {
+        let mut k = Kernel::default();
+        let mut target =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0)
+                .unwrap();
+        // two edges with no common vertex: two rounds, no corner between them
+        let ends = |b: &Brep, e: EdgeId| {
+            [
+                crate::topology::edge::start_vertex(b, e).unwrap(),
+                crate::topology::edge::end_vertex(b, e).unwrap(),
+            ]
+        };
+        let first = target.edges().ids().next().unwrap();
+        let first_ends = ends(&target, first);
+        let second = target
+            .edges()
+            .ids()
+            .find(|&e| ends(&target, e).iter().all(|v| !first_ends.contains(v)))
+            .unwrap();
+        let grid = first_ends[0].unwrap();
+        let mut session = FilletSession::new(&mut k, &mut target).unwrap();
+        session
+            .prepare_constant_radius_edges(&mut k, &[first, second], 0.5, 1, 1, 1.0)
+            .unwrap();
+        assert_eq!(session.objects.solvers.iter().flatten().count(), 2);
+        let part = session.objects.target.tolerance();
+        let coarse = 10.0 * part;
+        let mix = |session: &mut FilletSession<'_>, grid_end: Option<VertexId>| {
+            let mut live = session.objects.solvers.iter_mut().flatten();
+            let fine = live.next().unwrap().base_mut();
+            fine.grid_end = grid_end;
+            fine.approx_tol_3d = part;
+            live.next().unwrap().base_mut().approx_tol_3d = coarse;
+        };
+        let body = FilletObject::IntermediateBrep;
+
+        mix(&mut session, Some(grid));
+        session.objects.faces_new_brep(&mut k).unwrap();
+        assert!(session.objects.faces_use_local_fit());
+        session
+            .objects
+            .faces_set_tolerance(&mut k, body, part)
+            .unwrap();
+        let shared = session.objects.faces_tolerance(&k, body).unwrap();
+
+        let coarser = session.objects.solvers.iter().flatten().nth(1).unwrap();
+        let geom = coarser.base().fillet_geoms[0];
+        let pseudo = &mut session.objects.pseudo;
+        pseudo.geom_mut(geom).unwrap().fillet_surface = None;
+        let failed = session.objects.make_solver_face(&mut k, geom, Some(coarse));
+        let err = failed.unwrap_err();
+        assert!(!err.is_unported_or_cancelled(), "{err:?}");
+        assert_eq!(session.objects.faces_tolerance(&k, body).unwrap(), shared);
+        let made = session.objects.intermediate.as_ref().unwrap();
+        let faces = crate::topology::brep::p1::faces(made, None).unwrap();
+        assert!(faces.is_empty());
+        assert_eq!(session.objects.target.tolerance(), part);
+
+        // a later build without a fine grid chain: the shared body is raised as before
+        mix(&mut session, None);
+        session.objects.faces_new_brep(&mut k).unwrap();
+        assert!(!session.objects.faces_use_local_fit());
+    }
+
     /// Recovery solves a pending grid Join's vertex again for one round alone, the round
     /// whose own face carries the side edge use the grid placement left there. Whichever
     /// of the vertex's two geometries that round is, its contact is put back on the side
@@ -12528,6 +12695,277 @@ mod tests {
                 on_edge.distance(contact) < 1e-6,
                 "order {order}: {on_edge:?} at {t}"
             );
+        }
+    }
+
+    /// Recovery's call at a pending grid Join holds the rolling round's solver alone. For a
+    /// rollover piece whose start is still a ball of both its offsets, the pending Join reads
+    /// the other round's ball there too: from that round's geometry, which owns copies of both
+    /// its solver's offsets, never from its solver. The call places the vertex as before and
+    /// leaves the other round's end as it was. Failure control: without those copies the
+    /// other solver is unresolved, and the call fails before changing the vertex; given both
+    /// solvers it places it. The unit box's 3x2 corner, as above.
+    #[test]
+    fn a_pending_rollover_join_reads_the_other_round_from_its_own_offsets() {
+        use crate::blend::fillet_geom::p1::FilletGeomType;
+        use crate::topology::edgeuse::p1 as eu1;
+        let contact = Point3::new(0.0, 0.0, 0.2);
+        let away = Point3::new(0.0, 0.0, 0.6);
+        // (the rolling round, the other owns its offsets, both solvers given)
+        for (order, owned, both) in [
+            (0, true, false),
+            (1, true, false),
+            (0, false, false),
+            (0, false, true),
+        ] {
+            let mut k = Kernel::default();
+            let mut body =
+                crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0)
+                    .unwrap();
+            let edges: Vec<EdgeId> = crate::topology::brep::p1::edges(&body, None)
+                .unwrap()
+                .into_iter()
+                .filter(|e| {
+                    let points: Vec<Point3> = crate::topology::edge::vertices(&body, *e, None)
+                        .unwrap()
+                        .iter()
+                        .flatten()
+                        .map(|v| crate::topology::vertex::point(&body, *v).unwrap())
+                        .collect();
+                    points.contains(&Point3::ZERO) && points.iter().all(|p| p.z == 0.0)
+                })
+                .collect();
+            let mut session = FilletSession::new(&mut k, &mut body).unwrap();
+            session
+                .prepare_constant_radius_edges(&mut k, &edges, 0.2, 1, 1, 1.0)
+                .unwrap();
+            session.create_corners(&k, None).unwrap();
+            session.process_smooth_edge_sequences(&mut k).unwrap();
+            session.create_corner_vertices(&mut k).unwrap();
+            session.adjust_corner_topology(&mut k).unwrap();
+            session.calculate_solver_geometry(&mut k).unwrap();
+            session.calculate_corner_edges(&mut k).unwrap();
+            let v = session
+                .objects
+                .corners
+                .iter()
+                .flat_map(|corner| corner.vertices.iter().copied())
+                .find(|&v| {
+                    let pseudo = session.pseudo_brep();
+                    matches!(
+                        pseudo.fillet_vertex(v).unwrap().fillet_vertex_type(),
+                        FilletVertexType::RailXEdgeuse
+                    ) && pseudo.vertex_fillet_geoms(v).unwrap().len() == 2
+                })
+                .unwrap();
+            let SessionObjects {
+                target,
+                pseudo,
+                solvers,
+                corners,
+                ..
+            } = &mut session.objects;
+            let geoms = pseudo.vertex_fillet_geoms(v).unwrap();
+            let (fg, other) = (geoms[order], geoms[1 - order]);
+            let id = pseudo.geom(fg).unwrap().fillet_solver().unwrap();
+            assert_ne!(pseudo.geom(other).unwrap().fillet_solver(), Some(id));
+            assert!(pseudo
+                .geom(other)
+                .unwrap()
+                .off_surfs
+                .iter()
+                .all(Option::is_some));
+            if !owned {
+                pseudo.geom_mut(other).unwrap().off_surfs = [None, None];
+            }
+            let other_vu = pseudo.vu_at_rail_end(v, Some(other), None, None).unwrap();
+            let other_vu = other_vu.unwrap();
+            let other_end = pseudo
+                .fillet_vertexuse(other_vu)
+                .unwrap()
+                .tsect_pnt()
+                .clone();
+            let Some(EntityRef::Edgeuse(side)) =
+                pseudo.fillet_vertex(v).unwrap().point_class_object()
+            else {
+                panic!("the side vertex is classified on no edge use");
+            };
+            let rail_faces: Vec<Option<FaceId>> = pseudo
+                .geom(fg)
+                .unwrap()
+                .rails
+                .into_iter()
+                .flatten()
+                .map(|rail| pseudo.fillet_edge(rail).unwrap().original_face())
+                .collect();
+            let radial = eu1::radial(target, side).unwrap().unwrap();
+            let own = [side, radial]
+                .into_iter()
+                .find(|&eu| rail_faces.contains(&eu1::face(target, eu).unwrap()))
+                .unwrap();
+
+            // a rollover piece, its offsets unchanged; the Join as the grid placement leaves it
+            pseudo
+                .geom_mut(fg)
+                .unwrap()
+                .set_fillet_geom_type(FilletGeomType::TangentRollover);
+            let record = pseudo.fillet_vertex_mut(v).unwrap();
+            record.set_point_class(
+                crate::intersect::point_class::PointClassType::Edgeuse,
+                Some(EntityRef::Edgeuse(own)),
+            );
+            record.set_original_t_param(-1.0);
+            record.set_status(FilStatus::Unprocessed);
+            record.awaits_grid_rollover = true;
+            pseudo.set_vertex_point(v, away).unwrap();
+
+            let corners = CornerLookup::table(corners.as_slice());
+            let result = if both {
+                let live = live_vertex_solvers(pseudo, solvers, v).unwrap();
+                pseudo.calc_rail_int_edgeuse_with_live_solvers(
+                    &k,
+                    v,
+                    Some(fg),
+                    corners,
+                    live,
+                    target,
+                )
+            } else {
+                let solver = live_solver_ops(solvers[id.0 as usize].as_mut().unwrap());
+                pseudo.calc_rail_int_edgeuse_with_solver_ops(
+                    &k,
+                    v,
+                    Some(fg),
+                    corners,
+                    id,
+                    solver,
+                    target,
+                )
+            };
+
+            let case = format!("order {order}, owned {owned}, both {both}");
+            let record = pseudo.fillet_vertex(v).unwrap();
+            let point = crate::topology::vertex::point(pseudo.brep(), v).unwrap();
+            if owned || both {
+                result.unwrap();
+                assert!(record.is_processed(), "{case}");
+                assert!(point.distance(contact) < 1e-6, "{case}: {point:?}");
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(SolidError::InvalidInput {
+                            reason: "unresolved adjacent fillet solver",
+                            ..
+                        })
+                    ),
+                    "{case}: {result:?}"
+                );
+                assert_eq!(record.status(), FilStatus::Unprocessed, "{case}");
+                assert_eq!(point, away, "{case}");
+            }
+            // pending for recovery to release, on the rolling round's own face
+            assert!(record.awaits_grid_rollover, "{case}");
+            assert_eq!(
+                record.point_class_object(),
+                Some(EntityRef::Edgeuse(own)),
+                "{case}"
+            );
+            let after = pseudo.fillet_vertexuse(other_vu).unwrap().tsect_pnt();
+            assert_eq!(after.uv_curve_pv, other_end.uv_curve_pv, "{case}");
+            assert_eq!(after.curve_parameter, other_end.curve_parameter, "{case}");
+        }
+    }
+
+    /// The trim between the corner-edge pass and classification runs with a grid Join still
+    /// pending: the Join's vertex is processed where the grid placement put it, so its rails
+    /// are trimmed to it as to any other end. The classification that refuses the Join, its
+    /// rollover never come, keeps every trim and the pending flag. Control: the same Join not
+    /// pending, classification passes, adjusts nothing and keeps the trims too.
+    #[test]
+    fn trims_made_with_a_pending_grid_join_are_kept_through_its_refusal() {
+        use crate::topology::edge;
+        for pending_join in [true, false] {
+            let mut k = Kernel::default();
+            let mut target = crate::primitive::api_primitives::create_box(
+                &mut k,
+                Point3::ZERO,
+                10.0,
+                20.0,
+                30.0,
+            )
+            .unwrap();
+            let filleted = target.edges().ids().next().unwrap();
+            let mut session = FilletSession::new(&mut k, &mut target).unwrap();
+            session
+                .prepare_constant_radius_edges(&mut k, &[filleted], 0.5, 1, 1, 1.0)
+                .unwrap();
+            session.create_corners(&k, None).unwrap();
+            session.process_smooth_edge_sequences(&mut k).unwrap();
+            session.create_corner_vertices(&mut k).unwrap();
+            session.adjust_corner_topology(&mut k).unwrap();
+            session.calculate_solver_geometry(&mut k).unwrap();
+            let trims = |session: &FilletSession<'_>| {
+                let brep = session.pseudo_brep().brep();
+                session
+                    .pseudo_brep()
+                    .geoms()
+                    .iter()
+                    .flat_map(|geom| geom.rails.into_iter().flatten())
+                    .map(|rail| (rail, edge::interval(brep, rail).unwrap()))
+                    .collect::<Vec<_>>()
+            };
+            let corner = session
+                .executive()
+                .corners
+                .iter()
+                .find_map(|object| match object {
+                    FilletObject::Corner(id) => Some(*id),
+                    _ => None,
+                })
+                .unwrap();
+            // a rail end of the corner: the Join's vertex
+            let rails = trims(&session);
+            let brep = session.pseudo_brep().brep();
+            let pending = session
+                .corner(corner)
+                .unwrap()
+                .vertices
+                .iter()
+                .copied()
+                .find(|&v| {
+                    rails.iter().any(|&(rail, _)| {
+                        let (start, end) = edge::start_end_vertices(brep, rail).unwrap();
+                        start == Some(v) || end == Some(v)
+                    })
+                })
+                .unwrap();
+            session
+                .objects
+                .pseudo
+                .fillet_vertex_mut(pending)
+                .unwrap()
+                .awaits_grid_rollover = pending_join;
+            session.calculate_corner_edges(&mut k).unwrap();
+            let processed = session.pseudo_brep().fillet_vertex(pending).unwrap();
+            assert!(processed.is_processed(), "pending {pending_join}");
+            session.trim_solver_rails(&mut k).unwrap();
+            let trimmed = trims(&session);
+
+            let classified = session.classify_solver_rails_with_adjusted(&mut k);
+            if pending_join {
+                let err = classified.unwrap_err();
+                assert_eq!(
+                    err.cause().and_then(SolidError::blend_failure),
+                    Some(&crate::error::blend::BlendFailure::JoinBlendsRollOffSection),
+                    "{err:?}"
+                );
+            } else {
+                assert!(classified.unwrap().is_empty());
+            }
+            assert_eq!(trims(&session), trimmed, "pending {pending_join}");
+            let record = session.pseudo_brep().fillet_vertex(pending).unwrap();
+            assert_eq!(record.awaits_grid_rollover, pending_join);
         }
     }
 

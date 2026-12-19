@@ -2782,6 +2782,11 @@ pub trait FaceConstructionAccess<O: ClassObject + SolutionObject + Ord>:
     /// # Errors
     /// Actual solver resolution errors.
     fn faces_solver_tolerance(&self, solver: O) -> Result<f64>;
+    /// Whether to lend each face its solver's fit without changing
+    /// the zones of existing geometry on the intermediate body.
+    fn faces_use_local_fit(&self) -> bool {
+        false
+    }
     /// Upper bound on the intermediate B-rep's tolerance derived from any concave
     /// bevel-gap patch's `OnEdge` length so its endpoint tolerance balls stay disjoint
     /// through stitching, target trimming, and validation.
@@ -2807,6 +2812,21 @@ pub trait FaceConstructionAccess<O: ClassObject + SolutionObject + Ord>:
         body: O,
         executive: &mut FilletExecutive<O>,
     ) -> Result<()>;
+    /// Build a face with its solver's capped fit when the adapter supports
+    /// local fits. Other adapters keep using the shared body's tolerance.
+    ///
+    /// # Errors
+    /// The same resolution or construction failures as [`Self::faces_make_face`].
+    fn faces_make_face_with_fit(
+        &mut self,
+        k: &mut Kernel,
+        geom: O,
+        body: O,
+        executive: &mut FilletExecutive<O>,
+        _fit: Option<f64>,
+    ) -> Result<()> {
+        self.faces_make_face(k, geom, body, executive)
+    }
     /// Bound open-ended native sheets before their first stitch. Abstract adapters
     /// have no live open-end geometry; the session supplies that construction.
     ///
@@ -4253,10 +4273,11 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
     /// failed, so no blend that builds is refused; a failure already refused with its own
     /// reason, a cancelled call, a blend with no such rail or with no size named keeps
     /// `failed`, and so does a failure noted elsewhere than on the edge of a blend whose
-    /// rail passes that far end only to within the tolerance ([`EndRun::clear`]).
+    /// rail passes that far end only to within the tolerance ([`EndRun::clear`]). A refusal
+    /// keeps `failed` as its cause.
     ///
     /// # Errors
-    /// The refusal, or `failed`; those of the sizing.
+    /// The refusal, caused by `failed`, or `failed`; those of the sizing.
     fn refuse_end_run_not_built(
         &mut self,
         k: &mut Kernel,
@@ -4331,7 +4352,8 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 self.error.location = Some(at);
                 self.error.no_room_without_site = false;
             }
-            return refused;
+            // the failure it replaces (a grid Join's refusal among them) is kept as its cause
+            return refused.map_err(|refusal| keeping_cause(refusal, failed));
         }
         Err(failed)
     }
@@ -4574,7 +4596,10 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         Ok(())
     }
 
-    /// Trim every solver's rails after all corner boundary geometry is complete.
+    /// Trim every solver's rails after the initial corner-edge pass
+    /// ([`Self::calculate_corner_edges`]). A grid Join that pass left waiting for its rollover
+    /// has its vertex processed, so its rails are trimmed to it here; its edges come from the
+    /// repair after [`Self::classify_solver_rails`], or the Join is refused there.
     ///
     /// # Errors
     /// Native trim failure metadata or genuine missing dependencies.
@@ -4667,13 +4692,15 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
     }
 
     /// Classify all retained solver rails, then repair adjusted corners in order.
-    /// Disabled classification performs no solver or corner operations.
+    /// Disabled classification (or a cliff overflow) skips the solvers' rollover and the
+    /// adjusted corners' repair, but not the check of every corner for a grid Join still
+    /// waiting for its rollover.
     ///
     /// # Errors
-    /// Genuine missing capabilities propagate; ordinary operation failures retain
-    /// the native solver/corner failure metadata and every completed mutation. A grid
-    /// Join whose rollover never came, whether or not the rollover ran, is the corner's
-    /// failure, caused by [`BlendFailure::JoinBlendsRollOffSection`].
+    /// Genuine missing capabilities and a cancellation propagate; ordinary operation
+    /// failures retain the native solver/corner failure metadata and every completed
+    /// mutation. A grid Join whose rollover never came, whether or not the rollover ran,
+    /// is the corner's failure, caused by [`BlendFailure::JoinBlendsRollOffSection`].
     pub fn classify_solver_rails(
         &mut self,
         k: &mut Kernel,
@@ -4720,6 +4747,9 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         // corners' pass and the faces, never built as if its rollover had come.
         let mut index = 0;
         while let Some(corner) = self.corners.get(index).copied() {
+            // with no rollover run, no solver's poll precedes this: a cancellation is not
+            // noted as the Join's refusal
+            k.check_cancelled(OP)?;
             index += 1;
             if access.rails_corner_awaits_rollover(corner)? {
                 self.corner_vertex_failure(
@@ -4795,6 +4825,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         }
         let target_tol = access.faces_tolerance(k, target)?;
         let gap_cap = access.faces_bevel_gap_tolerance_cap(k, &self.corners)?;
+        let local = access.faces_use_local_fit();
         let mut index = 0;
         while let Some(solver) = self.solvers.get(index).copied() {
             k.check_cancelled(OP)?;
@@ -4802,7 +4833,8 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             if let Some(cap) = gap_cap {
                 tolerance = tolerance.min(cap.max(target_tol));
             }
-            if access.faces_tolerance(k, fillet)? < tolerance
+            if !local
+                && access.faces_tolerance(k, fillet)? < tolerance
                 && access.faces_tolerance(k, fillet)? < tolerance
             {
                 // SM_USE_OLDTOL: repeated comparison and full SetTolerance defaults.
@@ -4810,9 +4842,12 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 let tolerance = zone_tol3d(k, tolerance);
                 ignore(access.faces_set_tolerance(k, fillet, tolerance))?;
             }
+            let fit = local.then(|| zone_tol3d(k, tolerance.max(target_tol)));
             let mut geom_index = 0;
             while let Some(geom) = access.faces_solver_geom(solver, geom_index)? {
-                if let Err(stage) = caught(access.faces_make_face(k, geom, fillet, self))? {
+                if let Err(stage) =
+                    caught(access.faces_make_face_with_fit(k, geom, fillet, self, fit))?
+                {
                     // an End refused as passing over its end face keeps that reason and
                     // its fit (noted by the face's blend's corner)
                     if self.error.no_room_reason() == Some(NoRoomReason::EndPassesOverEndFace) {

@@ -651,6 +651,11 @@ pub(crate) struct GridJoin {
     pub(crate) grid: VertexId,
     /// The two contacts are inside the same vertex zone.
     pub(crate) shared: bool,
+    /// The grid's vertex zone as `grid_sides` read it, where the vertex survives beside the
+    /// rail and each contact was proved on its own seam within that zone. A contact beyond
+    /// twice the part tolerance requires a short leg and a fit inside both seam zones. `None` for a vertex cut off, a Join shared only by a gap below `EFF_ZERO`, or
+    /// one not shared.
+    pub(crate) retained: Option<f64>,
     /// Side edge use on the original triangular support.
     pub(crate) from: EdgeuseId,
     /// Its continuation on the new support.
@@ -778,8 +783,6 @@ pub struct FilletSolver {
     /// Grid at a rail end. Also present on the adjoining round, and
     /// before the triangular support has been consumed.
     pub(crate) grid_end: Option<VertexId>,
-    /// The neighbouring round whose rail changes support inside the trace.
-    pub(crate) trace_across_grid: bool,
     /// The sharp edge each rail rolled onto, where its roll is onto an edge (`rolled_faces`
     /// then names the face beyond it).
     pub rolled_edges: [Option<RolledEdge>; 2],
@@ -958,7 +961,6 @@ impl FilletSolver {
             rolled_faces: [None, None],
             grid_join: None,
             grid_end: None,
-            trace_across_grid: false,
             rollover_proof: RolloverProof::AfterTrace,
             seam_domain: SeamDomain::Extended,
             rail_end_names: RailEndNames::TrimCurveSide,
@@ -1101,22 +1103,6 @@ impl FilletSolver {
     #[must_use]
     pub const fn this_approx_tol_3d(&self) -> f64 {
         self.approx_tol_3d
-    }
-
-    // Two independently traced rails meet their re-evaluated end
-    // sections at the split. Allocate a quarter of the error to each
-    // contact. Classify using the same budget as the trace, otherwise
-    // a close pass at the vertex can swallow the crossing of the edge.
-    pub(crate) fn grid_contact_tol(tol: f64) -> f64 {
-        tol * 0.25
-    }
-
-    pub(crate) fn trace_tol(&self) -> f64 {
-        if self.trace_across_grid {
-            Self::grid_contact_tol(self.approx_tol_3d)
-        } else {
-            self.approx_tol_3d
-        }
     }
 
     /// `GetThisAngTolRad`.
