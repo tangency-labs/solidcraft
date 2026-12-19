@@ -1382,6 +1382,7 @@ impl Worker {
                     status: Some(ToolStatus::InProgress),
                     input: c.arguments.as_ref().ok().filter(|a| a.is_object()).cloned(),
                     output: None,
+                    elapsed_ms: None,
                 });
                 let output = if self.cancel.load(Ordering::Relaxed) {
                     ToolOutput::plain("cancelled by the user".to_string(), true)
@@ -1406,6 +1407,7 @@ impl Worker {
                     status: Some(if output.failed { ToolStatus::Failed } else { ToolStatus::Completed }),
                     input: None,
                     output: Some(shown),
+                    elapsed_ms: None,
                 });
                 match self.cfg.protocol {
                     Protocol::OpenAi => self.history.push(openai_tool_message(&c.id, &output)),

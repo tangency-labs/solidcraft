@@ -96,7 +96,9 @@ pub enum Event {
         thought: bool,
         text: String,
     },
-    /// A new tool call, or news about one (`input`: its arguments, when the agent says).
+    /// A new tool call, or news about one (`input`: its arguments, when the agent says;
+    /// `elapsed_ms`: elapsed run time reported by an adapter heartbeat such as Claude Code's
+    /// `_meta.claudeCode.toolResponse.elapsedTimeSeconds`).
     Tool {
         id: String,
         title: Option<String>,
@@ -104,6 +106,7 @@ pub enum Event {
         status: Option<ToolStatus>,
         input: Option<Value>,
         output: Option<String>,
+        elapsed_ms: Option<f64>,
     },
     /// Its plan, replaced whole: each entry with its status.
     Plan(Vec<(String, String)>),

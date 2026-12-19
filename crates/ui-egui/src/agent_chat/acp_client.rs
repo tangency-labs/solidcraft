@@ -258,9 +258,9 @@ impl AcpBackend {
                 }
             }
             Incoming::Text { thought, text } => out.push(Event::Text { thought, text }),
-            Incoming::Tool { id, title, kind, status, input, output, claude_tool } => {
+            Incoming::Tool { id, title, kind, status, input, output, claude_tool, elapsed_ms } => {
                 let unasked = self.calls.update(&id, claude_tool.as_deref(), status);
-                out.push(Event::Tool { id, title, kind, status, input, output });
+                out.push(Event::Tool { id, title, kind, status, input, output, elapsed_ms });
                 if let Some(tool) = unasked {
                     out.push(Event::Unasked { tool });
                 }
