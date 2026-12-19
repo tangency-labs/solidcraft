@@ -367,3 +367,40 @@ fn a_point_on_a_curved_face_reads_the_net_of_its_own_body_not_of_a_nearer_mesh()
     run(&mut s, "inspect.control_net", json!({"faces": [[on.x, on.y, on.z]]}));
     assert_eq!(s.control_nets.iter().map(|k| k.body.as_str()).collect::<Vec<_>>(), ["Lens"]);
 }
+
+/// A point on a curved wall a hair from a planar cap is read as the wall again, as it was when the
+/// net was shown: the wall's display triangles lie off the surface by `sag`, so by mesh distance
+/// the nearby cap is the nearer face, but the exact wall holds the point. The shown net stayed in
+/// the reply and the overlay, and a second `add` of the same point kept the first pick.
+#[test]
+fn a_net_shown_on_a_curved_wall_near_a_cap_is_still_shown_when_read_again() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Lens sketch"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[60, 0], [70, 8], [80, 0], [70, -8]], "periodic": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Lens sketch", "distance": 20, "body_name": "Lens"}));
+    let on_wall = |z: f64, sag: Option<f64>| {
+        let world = s.model.state();
+        let b = world.body("Lens").unwrap();
+        let wall = solidcraft_doc::appearance::one_face_at(b, cad_values::Vec3::new(70.0, 8.0, 10.0)).unwrap();
+        let c = b.body.closest_to_point(&[wall], &[], [63.0, 6.0, sag.map_or(z, |sag| 20.0 - sag / 4.0)]).unwrap().unwrap();
+        let on = cad_values::Vec3::new(c.to[0], c.to[1], c.to[2]);
+        (on, solidcraft_doc::appearance::nearest_face(b, on).unwrap().0)
+    };
+    let (_, sag) = on_wall(10.0, None);
+    assert!(sag > 1e-5, "the wall's triangles lie off the surface: {sag}");
+    let (near, _) = on_wall(0.0, Some(sag));
+    {
+        let world = s.model.state();
+        let b = world.body("Lens").unwrap();
+        let by_mesh = solidcraft_doc::appearance::face_index_at(b, near);
+        let wall = solidcraft_doc::appearance::one_face_at(b, cad_values::Vec3::new(70.0, 8.0, 10.0));
+        assert_ne!(by_mesh, wall, "by mesh distance the cap is the nearer face to {near:?}");
+    }
+    let r = run(&mut s, "inspect.control_net", json!({"faces": [[near.x, near.y, near.z]]}));
+    assert_eq!(r["nets"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(s.control_net_overlay().len(), 1, "the net is drawn as it was picked");
+    let again = run(&mut s, "inspect.control_net", json!({"faces": [[near.x, near.y, near.z]], "add": true}));
+    assert_eq!(again["nets"].as_array().map(Vec::len), Some(1), "a face picked again is shown once: {again}");
+    assert_eq!(s.control_nets.len(), 1);
+}
