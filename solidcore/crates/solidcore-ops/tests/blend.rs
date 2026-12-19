@@ -16749,6 +16749,79 @@ fn delete_fillet_chain_takes_a_floor_chain_off_a_corner_cylinder_just_off_true()
     assert!(rel(v, want) < 1e-9, "{v} {want}");
 }
 
+/// A block's upright corner edge rounded 5, its foot closed by the floor and by a bottom
+/// round of 2 that runs along one of the two walls and ends on it: taking the upright round
+/// off gives the sharp upright edge back, down to the bottom round, which runs on along its
+/// wall to the other wall, with the floor. Both walls, so either rail is the one split.
+/// Resized to 3 and to 8 it is the body rounded so to begin with.
+#[test]
+fn delete_fillet_chain_takes_off_an_upright_round_whose_foot_a_bottom_round_splits() {
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    let (r, upright_radius) = (2.0, 5.0);
+    for along in [[20.0, 40.0, 0.0], [40.0, 20.0, 0.0]] {
+        let b = make_box([0.0; 3], [40.0, 40.0, 10.0]).unwrap();
+        let bottom = nearest_edge(&b, along);
+        blend(&b, Blend::Round, &[bottom], &[r], &[], Corners::Filled).unwrap();
+        let upright = nearest_edge(&b, [40.0, 40.0, 5.0]);
+        blend(
+            &b,
+            Blend::Round,
+            &[upright],
+            &[upright_radius],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        // the upright round's axis stands at (35, 35)
+        let (faces, order) = record_faces_where(&b, |s| match s {
+            S::Cylinder { frame, .. } | S::Cone { frame, .. } => {
+                (frame.origin[0] - 35.0).abs() < 1e-9 && (frame.origin[1] - 35.0).abs() < 1e-9
+            }
+            _ => false,
+        });
+        assert_eq!(faces.len(), 1, "{along:?} {faces:?}");
+        let removed = blend::delete_fillet_chain(&b, &order, &faces)
+            .unwrap_or_else(|e| panic!("{along:?}: {e}"))
+            .unwrap_or_else(|| panic!("{along:?}: a removable round"));
+        let (back, _) = Body::from_record(&removed.record, true).unwrap();
+        let report = back.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{along:?}: {}", report.text);
+        assert!(back.is_manifold_solid().unwrap());
+        assert_eq!(removed.record.faces.len(), 7, "{along:?}");
+        let want = 40.0 * 40.0 * 10.0 - (1.0 - PI / 4.0) * r * r * 40.0;
+        let v = back.volume(1e-10).unwrap();
+        assert!(rel(v, want) < 1e-9, "{along:?}: {v} {want}");
+        // resized: the same body as rounding the upright edge at that radius to begin with
+        for radius in [3.0, 8.0] {
+            let out = blend::resize_blend(&b, &order, &faces, radius)
+                .unwrap_or_else(|e| panic!("{along:?} {radius}: {e} {e:?}"));
+            let report = out.body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{along:?} {radius}: {}", report.text);
+            assert!(out.body.is_manifold_solid().unwrap());
+            let fresh = make_box([0.0; 3], [40.0, 40.0, 10.0]).unwrap();
+            let bottom = nearest_edge(&fresh, along);
+            blend(&fresh, Blend::Round, &[bottom], &[r], &[], Corners::Filled).unwrap();
+            let upright = nearest_edge(&fresh, [40.0, 40.0, 5.0]);
+            blend(
+                &fresh,
+                Blend::Round,
+                &[upright],
+                &[radius],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap();
+            let (v, want) = (
+                out.body.volume(1e-10).unwrap(),
+                fresh.volume(1e-10).unwrap(),
+            );
+            assert!(rel(v, want) < 1e-9, "{along:?} {radius}: {v} {want}");
+            assert_eq!(out.body.counts().unwrap(), fresh.counts().unwrap());
+        }
+    }
+}
+
 /// The record faces of `b` that `keep` takes, with the record and its order.
 fn record_faces_where(
     b: &Body,

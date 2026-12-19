@@ -43,9 +43,11 @@ pub(super) struct Section {
     pub(super) rail_orientation: OrientType,
 }
 
-/// One transverse edge, shared by two sections or meeting the end cap of an open strip.
+/// One transverse edge, shared by two sections or meeting the end cap of an open strip; or,
+/// with no edge, two vertices of one round's boundary that come together where one of its
+/// ends is split between two faces.
 pub(super) struct Junction {
-    pub(super) cross_edge: EdgeId,
+    pub(super) cross_edge: Option<EdgeId>,
     pub(super) vertices: [VertexId; 2],
     pub(super) point: Point3,
 }
@@ -92,13 +94,15 @@ fn retained_sides(
     let strip: BTreeSet<_> = sections
         .iter()
         .flat_map(|s| s.rails)
-        .chain(junctions.iter().map(|j| j.cross_edge))
+        .chain(junctions.iter().filter_map(|j| j.cross_edge))
         .collect();
     let mut joins = Vec::new();
     let mut sides = SideTargets::new();
     for j in junctions {
-        let incident = edge::faces(b, j.cross_edge, None)?;
-        let cap = incident.iter().any(|f| !faces.contains(f));
+        let cap = match j.cross_edge {
+            Some(e) => edge::faces(b, e, None)?.iter().any(|f| !faces.contains(f)),
+            None => false,
+        };
         let mut keeps_side = [false; 2];
         for (&v, keeps) in j.vertices.iter().zip(&mut keeps_side) {
             for e in vertex::edges(b, v, None)? {
@@ -134,7 +138,7 @@ fn retained_sides(
             (first, second)
         };
         joins.push(Join {
-            cap_edge: cap.then_some(j.cross_edge),
+            cap_edge: j.cross_edge.filter(|_| cap),
             keep,
             remove,
             point: j.point,
@@ -558,14 +562,16 @@ pub(super) fn remove_chain(
     for section in sections {
         open_supports(k, b, section, &mut domains)?;
     }
-    for section in sections {
+    // a round with a split end gives two sections of one face
+    let faces: BTreeSet<FaceId> = sections.iter().map(|s| s.face).collect();
+    for face in faces {
         with_kernel_callbacks(k, b, |k, b, env| {
             delete_face(
                 k,
                 b,
                 env,
                 &mut Marks::default(),
-                section.face,
+                face,
                 DeleteFaceOptions {
                     // Once the last incident face has gone, an internal cross edge is a wire.
                     delete_edges_vertices: true,
