@@ -1567,6 +1567,15 @@ fn outward(f: &Flat) -> OutwardPlane {
     OutwardPlane { point: array(f.plane.origin), outward: array(f.out) }
 }
 
+/// How far face `f`'s points lie from its plane's point (mm): the far corner of its outline's
+/// extent in the plane's own frame, or the body's size when the outline gives none. The kernel
+/// takes two faces' planes as parallel only when the lean between them moves the far end of this
+/// reach by no more than its zone tolerance (`facing_planes`), so a tall wall leaning a fraction
+/// of a degree is paired as the drafted wall it is.
+fn reach(f: &Flat, body: &Body, tol: f64) -> f64 {
+    extent(&f.region, tol).map_or(body.size(), |(x, y)| std::f64::consts::SQRT_2 * x[0].abs().max(x[1].abs()).max(y[0].abs()).max(y[1].abs()))
+}
+
 fn check(opts: &Options) -> Result<()> {
     let bad = |m: &str| DocError::Invalid(format!("midsurface: {m}"));
     if !(opts.min_thickness.is_finite()
@@ -1673,11 +1682,12 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
             // The kernel decides whether the two planes face each other across material, and
             // how far apart they are.
             // The message is made only on an error: this runs for every two flat faces.
-            let facing = facing_planes(&outward(a), &outward(b)).map_err(|e| ops_err(&format!("faces {f} and {g}"))(e))?;
+            let over = [reach(a, body, tol), reach(b, body, tol)];
+            let facing = facing_planes(&outward(a), &outward(b), over).map_err(|e| ops_err(&format!("faces {f} and {g}"))(e))?;
             let Some(facing) = facing else {
                 // Not parallel: a drafted wall when the kernel finds the two leaning apart, by less
                 // than a chamfer does.
-                let drafted = drafted_planes(&outward(a), &outward(b)).map_err(|e| ops_err(&format!("faces {f} and {g}"))(e))?;
+                let drafted = drafted_planes(&outward(a), &outward(b), over).map_err(|e| ops_err(&format!("faces {f} and {g}"))(e))?;
                 if let Some(d) = drafted.filter(|d| d.draft_degrees < STEEP_LOOK_DEGREES) {
                     // One candidate the exact test cannot settle (a region boolean refused, say
                     // past its segment budget on a face with many holes) is recorded against its
@@ -2399,7 +2409,9 @@ fn pair_of(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, gap: f64, mid: Ou
         // Only as far as the partner: a face past it (or a freeform one only past it) is not
         // asked. The partner stands where the kernel measures it from this point: faces parallel
         // within the angular tolerance stand off by more than `gap` far along the wall.
-        let here = facing_planes(&OutwardPlane { point: on_a, outward: array(a.out) }, &outward(b)).ok().flatten().map_or(gap, |f| f.thickness);
+        // (`on_a` is on `a`'s face: every point of it lies within twice its reach of `on_a`)
+        let over = [2.0 * reach(a, body, tol), reach(b, body, tol)];
+        let here = facing_planes(&OutwardPlane { point: on_a, outward: array(a.out) }, &outward(b), over).ok().flatten().map_or(gap, |f| f.thickness);
         // A face found before one the kernel could not test is still a blocker.
         // From `tol` out (or 1e-6, the face test's own reach, when that is nearer): every face
         // the filter below takes is asked for.
@@ -7677,7 +7689,7 @@ mod tests {
             Flat { plane, out, region: face_region(&body, &q, &plane, out, f, tol).unwrap() }
         };
         let (fa, fb) = (flat(faces[0]), flat(faces[1]));
-        let d = drafted_planes(&outward(&fa), &outward(&fb)).unwrap().unwrap();
+        let d = drafted_planes(&outward(&fa), &outward(&fb), [reach(&fa, &body, tol), reach(&fb, &body, tol)]).unwrap().unwrap();
         assert!(matches!(drafted_pair(&look, faces, &fa, &fb, &d), Ok(Drafted::NoWall)));
     }
 

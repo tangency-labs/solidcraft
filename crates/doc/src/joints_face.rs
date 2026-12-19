@@ -972,7 +972,9 @@ pub fn between_prism_ends(doc: &Document, st: &ModelState, component: u64, a: &F
         let out = body.body.face_normal_at(f.face, at.into()).ok()??;
         Some(solidcraft_kernel::midsurface::OutwardPlane { point: at, outward: [out.x, out.y, out.z] })
     };
-    solidcraft_kernel::midsurface::facing_planes(&outward(&fa)?, &outward(&fb)?).ok()??;
+    // Both points lie on the body: every point of either face is within its size of them.
+    let size = body.body.size();
+    solidcraft_kernel::midsurface::facing_planes(&outward(&fa)?, &outward(&fb)?, [size, size]).ok()??;
     Some(Snap::FaceCenter { pick: a.pick, face: Some(a.face.clone()), x: None })
 }
 

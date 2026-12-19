@@ -29,7 +29,7 @@
 //! | `edge_along` (private)                   | `kf_EdgeAlong`                           |
 //! | `creases` (private)                      | `kf_Creases`                             |
 //! | `pieces_in_face` (private)               | `kf_PiecesInFace`                        |
-//! | `upright` (private)                      | `kf_Upright`                             |
+//! | `lean` (private)                         | `kf_Upright`                             |
 //! | `Feature` (private)                      | `kf_Feature`                             |
 //!
 //! `kf_PlaneOf`, `kf_DistanceToSurface` and `kf_EdgeCurve` are the fork's repeats of the cliff
@@ -97,6 +97,7 @@ use crate::geom::attribute::ids;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::object::ObjectRef;
+use crate::geom::tol::leans_within;
 use crate::intersect::curve_class::p1::CurveClassification;
 use crate::intersect::curve_class::p2::ResetOptions;
 use crate::intersect::point_class::PointClassType;
@@ -348,14 +349,22 @@ fn rising(k: &Kernel, b: &mut Brep, rim: &[EdgeId], support: FaceId, normal: Vec
     ))
 }
 
-/// `kf_Upright`: whether every normal of the face at a 5 x 5 grid over its domain is square to
-/// `up`: a wall made of lines along `up` (a prism's side, a cylinder about `up`).
-fn upright(k: &Kernel, b: &Brep, f: FaceId, up: Vec3, ang_tol: f64) -> Result<bool> {
+/// `kf_Upright`'s grid: how far the face leans off upright to a plane square to `up`, the largest
+/// sine of the angle by which a normal of it at a 5 x 5 grid over its domain is off square to
+/// `up` (0 for a wall made of lines along `up`: a prism's side, a cylinder about `up`).
+///
+/// Not the fork's: the fork took the face as upright within the solvers' angular tolerance (half
+/// a degree), at any height. A boss's walls are continued straight down along `up` as far as the
+/// round lies below the footprint, so a wall leaning by `s` puts its continuation `depth s` off
+/// the wall's own: half a degree is 8.7 mm a metre down. Upright now means within the length
+/// tolerance over that depth ([`leans_within`]).
+fn lean(k: &Kernel, b: &Brep, f: FaceId, up: Vec3) -> Result<f64> {
     let surface =
         face::p2::surface(b, f)?.ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
     let domain = face::p2::uv_domain(b, f)?;
     let size = domain.size();
     let min = domain.min();
+    let mut most: f64 = 0.0;
     for i in 0..=4u32 {
         for j in 0..=4u32 {
             let uv = crate::math::Point2::new(
@@ -363,12 +372,11 @@ fn upright(k: &Kernel, b: &Brep, f: FaceId, up: Vec3, ang_tol: f64) -> Result<bo
                 min.y + size.y * f64::from(j) / 4.0,
             );
             let normal = surface.evaluate_normal(k, uv, Side::Right, Side::Right)?;
-            if normal.dot(up).abs() > ang_tol {
-                return Ok(false);
-            }
+            // (a normal that is no number is passed over, as the fork's test passes it)
+            most = most.max(normal.dot(up).abs());
         }
     }
-    Ok(true)
+    Ok(most)
 }
 
 /// `kf_Feature`: a feature on a face a round rolls on: its footprint (an inner loop of the
@@ -391,6 +399,12 @@ struct Feature {
     /// A boss whose walls are not upright: its own walls in the target, which the band
     /// reaches only where the round crosses one of them (nothing is continued from it).
     tilted_walls: Vec<FaceId>,
+    /// A boss whose walls lean past the length tolerance over the depth they are continued but
+    /// within the solvers' angular tolerance, the fork's test: where the band would refuse it as
+    /// leaning, its walls are continued straight down as the fork continues them (`depth` times
+    /// the lean off the walls' own continuation) rather than refused, until leaning walls are
+    /// continued along their own lean.
+    upright_by_angle: bool,
 }
 
 /// Not the fork's (#26006): the footprint of a boss on a curved face, whose walls are not
@@ -930,6 +944,7 @@ impl FilletSession<'_> {
                         walls,
                         creases: Vec::new(),
                         tilted_walls: Vec::new(),
+                        upright_by_angle: false,
                     });
                     continue;
                 }
@@ -938,13 +953,7 @@ impl FilletSession<'_> {
                 let support_surface = face::p2::surface(self.objects.target, support)?
                     .ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
                 let frame = plane_of(k, support_surface)?;
-                let mut is_upright = frame.is_some();
                 let (at, normal) = frame.map_or((Point3::ZERO, Vec3::ZERO), |p| (p.origin, p.z));
-                for &wall in &walls {
-                    if is_upright {
-                        is_upright = upright(k, self.objects.target, wall, normal, ang_tol)?;
-                    }
-                }
                 if frame.is_none() {
                     // no plane to continue the walls along: judged below, only if the band
                     // reaches it (its own walls kept to find whether the round crosses them)
@@ -956,18 +965,26 @@ impl FilletSession<'_> {
                         walls: Vec::new(),
                         creases: Vec::new(),
                         tilted_walls: walls,
+                        upright_by_angle: false,
                     });
                     continue;
                 }
                 let up = rising(k, self.objects.target, &rim, support, normal)?;
-                // leaning walls: the footprint is swept all the same, to find whether the band
-                // takes the ground under it; the walls themselves are judged after
-                let leaning = if is_upright { Vec::new() } else { walls };
                 let mut depth = 0.0;
                 for &corner in &corners {
                     depth = smos_max(depth, (at - corner).dot(up));
                 }
                 depth += sheet_size;
+                // upright: every wall's lean moves its continuation, `depth` long, by no more
+                // than the tolerance ([`lean`])
+                let mut most: f64 = 0.0;
+                for &wall in &walls {
+                    most = most.max(lean(k, self.objects.target, wall, normal)?);
+                }
+                let is_upright = leans_within(most, depth, tol);
+                // leaning walls: the footprint is swept all the same, to find whether the band
+                // takes the ground under it; the walls themselves are judged after
+                let leaning = if is_upright { Vec::new() } else { walls };
                 // Each rim curve swept in two halves: every continued wall a patch whose crease
                 // with the round runs from one of its sides to the other (a closed rim swept
                 // whole is a tube, which its crease would go round).
@@ -997,6 +1014,7 @@ impl FilletSession<'_> {
                     walls: swept,
                     creases: Vec::new(),
                     tilted_walls: leaning,
+                    upright_by_angle: most <= ang_tol,
                 });
             }
         }
@@ -1120,7 +1138,7 @@ impl FilletSession<'_> {
             // ground under its footprint (the walls continued straight down meet the round) it
             // is refused; clear of the band it is refused only if the round crosses one of its
             // own walls, a crease piece lying in both faces.
-            if !feature.tilted_walls.is_empty() {
+            if !feature.tilted_walls.is_empty() && !feature.upright_by_angle {
                 let on_curved_face = feature.on_curved_face;
                 let refuse = |this: &mut Self| {
                     if on_curved_face {
