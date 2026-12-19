@@ -278,7 +278,10 @@ pub(crate) fn rail_crossing_nearest(
 // zones even when both solved ends are outside. Merging its interior
 // with the grid vertex then leaves a dangling trim. Refine the query
 // only for separate ends on this face. Keep the actual edge and vertex
-// tolerances, and leave the common endpoint to the normal merge.
+// tolerances, and leave the common endpoint to the normal merge. The
+// result is the grid vertex and the zone of the rail's contact with it
+// alone (`IntersectionTopologyContext::merge_curve`); `None` where every
+// contact keeps the managed edge's tolerance.
 fn grid_merge_tolerance(
     k: &Kernel,
     target: &Brep,
@@ -286,25 +289,25 @@ fn grid_merge_tolerance(
     face: FaceId,
     curve: &Curve,
     tolerance: f64,
-) -> Result<f64> {
+) -> Result<Option<(VertexId, f64)>> {
     let Some(grid) = solver
         .grid_end
         .filter(|_| !solver.trace_across_grid && solver.grid_join.is_none())
     else {
-        return Ok(tolerance);
+        return Ok(None);
     };
     let zone = vertex::tolerance(target, grid)?;
     if zone > target.tolerance() || !vertex::faces(target, grid)?.contains(&face) {
-        return Ok(tolerance);
+        return Ok(None);
     }
     let at = vertex::point(target, grid)?;
     let ivl = curve.natural_interval();
     for t in [ivl.min(), ivl.max()] {
         if curve.evaluate_point(k, t)?.distance(at) <= zone + tolerance {
-            return Ok(tolerance);
+            return Ok(None);
         }
     }
-    Ok(FilletSolver::grid_contact_tol(tolerance))
+    Ok(Some((grid, FilletSolver::grid_contact_tol(tolerance))))
 }
 
 /// `SmPoint3d(SmPoint2d)`: `z = 0`.
@@ -720,6 +723,9 @@ pub trait IntersectionTopologyContext {
     /// The managed edge is no longer live or belongs to another body.
     fn managed_edge_tolerance(&self, edge: EdgeId) -> Result<f64>;
     /// Merge the actual curve into its target face and associated managed edge.
+    /// `grid` is the grid vertex the curve's contact with is held to a finer zone, and
+    /// that zone (`grid_merge_tolerance`); every other contact, the curve's length, its
+    /// UV curve and its merged intervals keep the managed edge's tolerance.
     /// # Errors
     /// The native merge fails or lacks a required capability. Deleted edges are
     /// appended even on ordinary failure; the existing list is never cleared.
@@ -729,7 +735,7 @@ pub trait IntersectionTopologyContext {
         pseudo: &mut FilletBrep,
         target: &mut Brep,
         face: FaceId,
-        tolerance: f64,
+        grid: Option<(VertexId, f64)>,
         pseudo_edge: EdgeId,
         managed_edge: EdgeId,
         deleted_edges: &mut Vec<EdgeId>,
@@ -2925,7 +2931,7 @@ impl FilletBrep {
                 if !context.has_attribute_edge(managed_edge)? {
                     continue;
                 }
-                let tolerance = grid_merge_tolerance(
+                let grid = grid_merge_tolerance(
                     context.kernel(),
                     target,
                     solver,
@@ -2943,7 +2949,7 @@ impl FilletBrep {
                                 self,
                                 target,
                                 face,
-                                tolerance,
+                                grid,
                                 rail,
                                 managed_edge,
                                 &mut deleted_edges,
@@ -2997,12 +3003,13 @@ impl FilletBrep {
                 face,
                 IntersectionFaceRole::Side,
                 |context, target, marker| {
-                    let tolerance = context.managed_edge_tolerance(managed_edge)?;
+                    // A side edge has no grid vertex: every contact keeps the managed
+                    // edge's tolerance.
                     context.merge_curve(
                         self,
                         target,
                         face,
-                        tolerance,
+                        None,
                         edge,
                         managed_edge,
                         &mut deleted_edges,
@@ -3790,5 +3797,62 @@ mod tests {
         );
         assert_eq!(e.kind(), ErrorKind::InvalidInput);
         assert!(!e.is_defect());
+    }
+
+    /// The grid refinement is the zone of a rail's contact query: a quarter of the
+    /// managed tolerance for a rail with both ends apart from the grid vertex on this
+    /// face (a short one whose middle passes inside the combined zones too), and the
+    /// managed tolerance where the rail ends at the vertex or no grid applies.
+    #[test]
+    fn grid_merge_refines_only_a_rail_with_separate_ends_on_the_grid_face() {
+        let mut k = kernel();
+        let target =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0)
+                .unwrap();
+        let face = target.face_list()[0];
+        let grid = target
+            .vertices()
+            .ids()
+            .find(|&v| vertex::faces(&target, v).unwrap().contains(&face))
+            .unwrap();
+        let apart = target
+            .face_list()
+            .iter()
+            .copied()
+            .find(|f| !vertex::faces(&target, grid).unwrap().contains(f))
+            .unwrap();
+        let at = vertex::point(&target, grid).unwrap();
+        let managed = 1e-3;
+        let reach = vertex::tolerance(&target, grid).unwrap() + managed;
+        // along x, half the combined zones beside the vertex
+        let rail = |from: f64, to: f64| {
+            let end = |x: f64| Point3::new(at.x + x, at.y + 0.5 * reach, at.z);
+            Curve::from(BSplineCurve::create_line_segment(3, end(from), end(to)).unwrap())
+        };
+        let passing = rail(-2.0 * reach, 2.0 * reach);
+        let ending = rail(0.0, 2.0 * reach);
+        let mut solver = FilletSolver::new(1e-6, 1e-3, 1e-3);
+        // the zone of the rail's contact with the grid vertex, the managed one where none
+        // is refined
+        let refined = |solver: &FilletSolver, face: FaceId, rail: &Curve| {
+            grid_merge_tolerance(&k, &target, solver, face, rail, managed).unwrap()
+        };
+        let zone = |solver: &FilletSolver, face: FaceId, rail: &Curve| {
+            refined(solver, face, rail).map_or(managed, |(_, zone)| zone)
+        };
+        assert_eq!(zone(&solver, face, &passing), managed);
+        solver.grid_end = Some(grid);
+        assert_eq!(
+            zone(&solver, face, &passing),
+            FilletSolver::grid_contact_tol(managed)
+        );
+        assert_eq!(
+            refined(&solver, face, &passing).map(|(vertex, _)| vertex),
+            Some(grid)
+        );
+        assert_eq!(zone(&solver, face, &ending), managed);
+        assert_eq!(zone(&solver, apart, &passing), managed);
+        solver.trace_across_grid = true;
+        assert_eq!(zone(&solver, face, &passing), managed);
     }
 }

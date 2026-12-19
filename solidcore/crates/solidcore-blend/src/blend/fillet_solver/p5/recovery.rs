@@ -645,6 +645,31 @@ impl Recovery<'_> {
             Solver::EdgeWithoutVertex { edge: rail },
         )
     }
+    /// Whether rail `which` of `geom` ends, at its end (`last`) or its start, on a grid
+    /// Join whose edges wait for the rollover.
+    ///
+    /// # Errors
+    /// A missing rail or vertex; those of the lookups.
+    fn awaits_grid_rollover_at(
+        &self,
+        geom: FilletGeomId,
+        which: usize,
+        last: bool,
+    ) -> Result<bool> {
+        let rail = caller(
+            self.fillets.geom(geom)?.rail(which),
+            Solver::FilletGeomWithoutRail {
+                fillet_geom: geom,
+                side: which,
+            },
+        )?;
+        let vertex = if last {
+            self.end(rail)?
+        } else {
+            self.start(rail)?
+        };
+        Ok(self.fillets.fillet_vertex(vertex)?.awaits_grid_rollover)
+    }
     /// Not upstream (#2406):
     /// whether geometry `geom`, a piece of the rollover that ends where a rail rolls over
     /// a tangent edge (`hits`) and is not the last, keeps its round. Its ball rolls on the
@@ -966,7 +991,10 @@ impl Recovery<'_> {
             Solver::FilletGeomWithoutSurface { fillet_geom: id },
         )?
         .copy(self.k)?;
-        let mut grid_start = false;
+        // Set when a grid crossing at the start splits the round: the round's centre line
+        // then (`None` where it has none), for the piece after the split, which keeps the
+        // round's trace (below). The split's new geometry has no centre line.
+        let mut grid_start: Option<Option<Curve>> = None;
         let mut processing_rollover = false;
         let mut corner_eu = None;
         let mut corner_vertex = None;
@@ -992,6 +1020,8 @@ impl Recovery<'_> {
             let mut geom_type = FilletGeomType::Default;
             let mut hits = [SideHit::default(); 2];
             let mut adjacent = [None; 2];
+            // a rail whose last interval meets no side edge: it ends on its face here
+            let mut ends_on_face = false;
             for (which, rail) in rails.iter_mut().enumerate() {
                 // Upstream resets side-edge slots each segment: pPrevSideEdge is
                 // therefore NULL, including on a final unclassified segment.
@@ -1023,7 +1053,7 @@ impl Recovery<'_> {
                 let Some(side) = hit.edge else {
                     if rail.index == rail.count - 1 {
                         get_mut(&mut hits, which)?.edge = previous_side;
-                        last = true;
+                        ends_on_face = true;
                     }
                     continue;
                 };
@@ -1084,6 +1114,14 @@ impl Recovery<'_> {
                         .set_fillet_geom_type(geom_type);
                 }
             }
+            // A rail that ends on its face makes this the last segment, unless the
+            // other rail meets a side edge before its own last interval: the walk
+            // splits there first and reaches the end in a later segment.
+            let interior_hit = rails
+                .iter()
+                .zip(&hits)
+                .any(|(r, h)| h.edge.is_some() && r.index + 1 < r.count);
+            last |= ends_on_face && !interior_hit;
             let mut params = [0.0; 2];
             for (param, rail) in params.iter_mut().zip(&rails) {
                 *param = required(
@@ -1318,20 +1356,22 @@ impl Recovery<'_> {
             // Not upstream (#2406): a piece before a tangent rollover whose ball keeps both
             // its supports keeps its round by its definition, not traced again
             let keeps_round = self.keeps_round(current_geom, geom_type, last, &hits, &saved)?;
-            // the Ends at smooth vertices the geometry traced again below ends on
             // The piece after a grid crossing at the start is still on the
             // original two offsets. Keep its exact trace and trim at the
             // split. Re-intersecting from the split loses a tangent far end
-            // where the two offsets have the same normal.
-            if std::mem::take(&mut grid_start)
+            // where the two offsets have the same normal. As for a piece that
+            // keeps its round, its surface and centre line stay whole:
+            // `TrimRailCurves` trims only the rails.
+            let grid_centre = grid_start.take();
+            if grid_centre.is_some()
                 && last
                 && geom_type == FilletGeomType::Default
                 && !self.offset_changed(&saved, 0)?
                 && !self.offset_changed(&saved, 1)?
             {
-                self.fillets
-                    .geom_mut(current_geom)?
-                    .set_fillet_surface(Some(original_surface.copy(self.k)?));
+                let kept = self.fillets.geom_mut(current_geom)?;
+                kept.set_fillet_surface(Some(original_surface.copy(self.k)?));
+                kept.center_line_curve = grid_centre.flatten();
                 for rail in &rails {
                     crate::blend::fillet_geom::p1::set_rail_curve(
                         self.fillets.brep_mut(),
@@ -1361,6 +1401,7 @@ impl Recovery<'_> {
                 ops.trim_rails(self, current_geom)?;
                 break;
             }
+            // the Ends at smooth vertices the geometry traced again below ends on
             let mut end_vertices = Vec::new();
             if !keeps_round && (hits.iter().any(|h| h.tangent) || last) {
                 for (at_end, ends_there) in [(false, first), (true, last)] {
@@ -1435,7 +1476,17 @@ impl Recovery<'_> {
                         ops.corner_vertex(self, vertex, current_geom)?;
                         if grid && self.fillets.fillet_vertex(vertex)?.is_processed() {
                             self.fillets.fillet_vertex_mut(vertex)?.awaits_grid_rollover = false;
-                            grid_start = first;
+                            // the piece before the split, traced again below, still holds
+                            // the round's centre line; copied only for a piece after it
+                            if first && !last && grid_start.is_none() {
+                                grid_start = Some(
+                                    self.fillets
+                                        .geom(current_geom)?
+                                        .center_line_geometry()
+                                        .map(|curve| curve.copy(self.k))
+                                        .transpose()?,
+                                );
+                            }
                         }
                         if self.fillets.fillet_vertex(vertex)?.status()
                             == FilStatus::SolverNotConverge
@@ -1457,6 +1508,12 @@ impl Recovery<'_> {
                         {
                             solved_corner = Some((corner, vertex));
                             solved_across_rolled_edge = across;
+                            continue;
+                        }
+                        // A grid Join at the other rail's end waits for this rollover
+                        // too. Stopping here leaves its edges deferred past the
+                        // adjusted pass, which then cannot build them.
+                        if which == 0 && self.awaits_grid_rollover_at(current_geom, 1, last)? {
                             continue;
                         }
                     }

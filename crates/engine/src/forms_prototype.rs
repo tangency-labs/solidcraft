@@ -1395,6 +1395,13 @@ impl Form {
     }
 }
 
+/// The CAD fit tolerance a Form is finished and checked at when neither the call, the staged Finish
+/// options nor the saved feature names one: the default of the app's Forms CAD tolerance
+/// preference (`forms_cad_tolerance`), so a script, an agent and the Finish button fit alike.
+pub const DEFAULT_FINISH_TOLERANCE_MM: f64 = 0.05;
+/// [`DEFAULT_FINISH_TOLERANCE_MM`] as the expression a saved Form keeps.
+pub(crate) const DEFAULT_FINISH_TOLERANCE: &str = "0.05 mm";
+
 fn validate_tolerance_text(text: &str) -> Result<&str> {
     if text.len() > 1024 || text.contains('\0') || text.trim().is_empty() {
         return Err(error("invalid Form CAD tolerance expression"));
