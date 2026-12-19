@@ -319,6 +319,39 @@ fn the_sheet_writes_a_frames_tolerance_in_the_drawings_units() {
     assert_ne!(drawn(0.127, "in"), drawn(0.127, "mm"), "not 0.127");
 }
 
+/// A view copied to a sheet brings its feature control frames, as it brings its dimensions, each on
+/// the copy and a frame on a size on the copy's dimension. A datum feature isn't copied: its letter
+/// names one feature on the drawing, and the copied frames still name it.
+#[test]
+fn a_view_copied_to_a_sheet_takes_its_feature_control_frames() {
+    let (mut s, view, top, hole) = fixture();
+    run(&mut s, DATUM_ADD, json!({"view": view, "controls": edge(top), "at": [0, 30]}));
+    let dimension = run(
+        &mut s,
+        "drawing.dimension.add",
+        json!({"view": view, "kind": {"radial": {"edge": {"body": "Box", "index": hole}}}, "text_to_mm": [30, 30]}),
+    )["dimension"]
+        .clone();
+    let frame = |controls: Value, characteristic: &str| json!({"view": view, "controls": controls, "at": [20, 20], "characteristic": characteristic, "tolerance_mm": 0.1, "datums": [{"letters": "A"}]});
+    run(&mut s, FRAME_ADD, frame(edge(top), "parallelism"));
+    run(&mut s, FRAME_ADD, frame(json!({"dimension": dimension}), "position"));
+    let sheet = run(&mut s, "drawing.sheet.add", json!({}))["sheet"].clone();
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let copy = run(&mut s, "drawing.view.copy_to_sheet", json!({"view": view, "sheet": sheet}))["view"].clone();
+
+    let d = s.drawing("test").unwrap().clone();
+    let copy = ids::decode(copy.as_str().unwrap()).unwrap();
+    let copied: Vec<_> = d.feature_frames.iter().filter(|f| f.view == copy).collect();
+    assert_eq!(copied.len(), 2, "both frames are on the copy");
+    let size = d.dimensions.iter().find(|x| x.view == copy).unwrap().id;
+    assert_eq!(copied.iter().filter_map(|f| f.controls.dimension()).collect::<Vec<_>>(), [size]);
+    assert_eq!(d.feature_frames.len(), 4, "the originals stay");
+    assert_eq!(d.datum_features.len(), 1, "a datum letter names one feature");
+    assert!(d.gdt_findings().is_empty(), "{:?}", d.gdt_findings());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
 /// The fixture's box and hole, with no drawing: model annotations (RFC 0025) need none.
 fn model_fixture() -> Session {
     let mut s = Session::default();

@@ -4,7 +4,7 @@ use crate::dialogs::tool_body::{ToolBody, render};
 use crate::{
     SolveApp,
     dialogs::Kind,
-    selection::{BODIES, ORIGIN, PROFILES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES},
+    selection::{BODY_OR_FEATURE, ORIGIN, PROFILES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES},
     tool_form::{Content, Field, Report},
 };
 use serde_json::{Map, Value, json};
@@ -85,7 +85,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             Kind::LivingHinge(new_hinge(&app.session.doc)),
             vec![
                 SelInput::new("ui.profiles", PROFILES, true),
-                SelInput::new("ui.living_hinge.plate", BODIES, true).tip("ui.living_hinge.plate_tip"),
+                SelInput::new("ui.living_hinge.plate", BODY_OR_FEATURE, true).tip("ui.living_hinge.plate_tip"),
                 SelInput::new("Anchor", ANCHOR_PICKS, false).tip("ui.living_hinge.anchor_tip"),
             ],
         )
@@ -282,9 +282,14 @@ pub fn commands(app: &SolveApp, h: &LivingHinge, inputs: &[SelInput], extra: &Ma
         "margin": h.margin,
     });
     if let Value::Object(args) = &mut args {
-        let plates = crate::selection::items(inputs, 1).body_names();
+        let plate_items = crate::selection::items(inputs, 1);
+        let plates = plate_items.body_names();
         if !plates.is_empty() {
             args.insert("targets".into(), json!(plates));
+        }
+        let plate_features = crate::dialogs::sel_feature_ids(plate_items);
+        if !plate_features.is_empty() {
+            args.insert("target_features".into(), json!(plate_features));
         }
         if let Some(Sel::Vertex { point, .. }) = crate::selection::items(inputs, 2).first() {
             args.insert("anchor".into(), crate::selection::point_value(*point));
@@ -308,7 +313,20 @@ fn axis_of(angle: &str) -> usize {
 /// The dialog of a saved Living Hinge, for Edit Feature: the stored values as typed, the sketch's
 /// profiles and the plate picked again, a typed anchor kept as it was.
 pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
-    let FeatureKind::LivingHinge { sketch, profiles, slot_length, bridge, row_spacing, slot_width, angle, anchor, clip, margin, targets } = kind
+    let FeatureKind::LivingHinge {
+        sketch,
+        profiles,
+        slot_length,
+        bridge,
+        row_spacing,
+        slot_width,
+        angle,
+        anchor,
+        clip,
+        margin,
+        targets,
+        target_features,
+    } = kind
     else {
         return None;
     };
@@ -337,7 +355,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
         input.items = indices.into_iter().map(|index| Sel::Profile { sketch: sketch.0, index }).collect();
     }
     if let Some(input) = inputs.get_mut(1) {
-        input.items = targets.iter().map(|name| Sel::Body { name: name.0.clone() }).collect();
+        input.items = crate::dialogs::body_and_feature_sels(targets, target_features);
     }
     let mut extra = Map::new();
     if let Some(anchor) = anchor {
