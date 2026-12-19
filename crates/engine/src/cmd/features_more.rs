@@ -159,6 +159,7 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
     let height = overall_height(s, p, cmd, profile_mode, height.clone(), pitch.as_ref())?.or(height);
     // The pitch or the revolutions from the height keep the units the lengths were given in.
     let unit = typed_length_unit(s);
+    let mut from_height = None;
     let (turns, pitch) = match (turns, height, pitch) {
         (Some(n), _, Some(pt)) => (n, pt),
         (Some(n), Some(h), None) => {
@@ -166,6 +167,7 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
             (n.clone(), format!("({h}) / ({})", solidcraft_doc::expr::without_formula_marker(&n)).into())
         }
         (None, Some(h), Some(pt)) => {
+            from_height = Some((h.clone(), pt.clone()));
             let [h, by] = length_operands(s, [(&h, &unit), (&pt, &unit)]);
             (format!("({h}) / ({by})").into(), pt)
         }
@@ -173,6 +175,9 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
     };
     check_expr(s, &turns, Kind::Unitless, cmd, "revolutions")?;
     check_expr(s, &pitch, Kind::Length, cmd, "pitch")?;
+    if let Some((h, pt)) = from_height {
+        coil_height_refusal(s, p, cmd, &turns, &h, &pt)?;
+    }
     let section_size = if profile_mode {
         None
     } else {
@@ -228,6 +233,26 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
             target_features,
         },
     )
+}
+
+/// A coil whose revolutions come from its height and pitch is refused when they work out to none:
+/// the cause is the height (or its sign against the pitch), not a count the user never gave.
+fn coil_height_refusal(s: &Session, p: &Value, cmd: &str, turns: &Expr, height: &Expr, pitch: &Expr) -> Result<()> {
+    let (Ok(n), Ok(h), Ok(pt)) = (s.doc.eval(turns, Kind::Unitless), built_length(s, height), built_length(s, pitch)) else { return Ok(()) };
+    if n > 0.0 {
+        return Ok(());
+    }
+    let overall = str_(p, "height_measure").is_some_and(|m| m.eq_ignore_ascii_case("overall"));
+    Err(bad(
+        cmd,
+        match (h > 0.0, overall) {
+            (false, false) => format!("the coil's height must be more than 0 mm (`height` is {h} mm)"),
+            (false, true) => format!(
+                "the coil's overall height must be more than its section size (the overall height less the section size, the height its turns climb, is {h} mm)"
+            ),
+            (true, _) => format!("`height` ({h} mm) and `pitch` ({pt} mm) must have the same sign: their quotient is the revolutions, here {n}"),
+        },
+    ))
 }
 
 /// A Coil's optional expression `k`: left out, null or blank text is none; any other value that is
