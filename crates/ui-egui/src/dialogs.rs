@@ -6850,7 +6850,7 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                     if let Some((face, name)) = hover.and_then(|i| group.faces.get(i))
                         && let Some(face) = refused_face_now(app, &list.body, *face, name)
                     {
-                        crate::refused_part::ring(app, &list.body, face);
+                        crate::refused_part::ring_listed(app, &list.body, face);
                     }
                 }
             }
