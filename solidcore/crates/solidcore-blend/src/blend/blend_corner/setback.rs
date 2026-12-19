@@ -2900,6 +2900,7 @@ fn pieces_hold<'a>(
         )
     };
     for (f, [from_p, from_q]) in springs {
+        k.check_cancelled(OP_FILL)?;
         let (Some(&face_id), Some(face)) = (planes.faces.get(f), planes.planes.get(f)) else {
             return Ok(Decision::Undecided);
         };
@@ -2947,7 +2948,9 @@ fn pieces_hold<'a>(
         }
         let mut others = Vec::new();
         let mut seen = Vec::new();
+        k.check_cancelled(OP_FILL)?;
         for e in face4::edges(target, face_id, None, false, None)? {
+            k.check_cancelled(OP_FILL)?;
             if seen.contains(&e) {
                 continue;
             }
