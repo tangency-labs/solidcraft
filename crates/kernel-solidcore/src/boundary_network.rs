@@ -559,7 +559,8 @@ fn input_gap(c: &BoundaryCurve, made: &Body, zone: f64, ring: bool) -> Result<Op
     let ends = if ring { Vec::new() } else { free_ends(&c.label, &curves)? };
     // An end ring is proved in pieces between the face's vertices on it: the seam vertex at its
     // end lies on it, and across the seam its nearest points on the face would jump from one
-    // end of the face's parameters to the other, which no bound over a piece encloses.
+    // end of the face's parameters to the other, which no bound over a piece encloses. That
+    // holds however near the seam is to the ring's own start ([`RING_PROOF_MARGIN`]).
     let vertices: Vec<Vec3> =
         if ring { made.record().vertices.iter().map(|v| Vec3::new(v.point[0], v.point[1], v.point[2])).collect() } else { Vec::new() };
     let mut gap = 0.0_f64;
@@ -567,7 +568,7 @@ fn input_gap(c: &BoundaryCurve, made: &Body, zone: f64, ring: bool) -> Result<Op
         let mut cuts = vec![interval[0]];
         if !vertices.is_empty() {
             let eval = ExactCurve::read(curve).map_err(|e| KernelError::Failed(format!("boundary surface: {e}")))?;
-            cuts.extend(cuts_on(&eval, *interval, &vertices).into_iter().map(|(t, _)| t));
+            cuts.extend(cuts_on(&eval, *interval, &vertices, RING_PROOF_MARGIN).into_iter().map(|(t, _)| t));
         }
         cuts.push(interval[1]);
         for w in cuts.windows(2) {
@@ -849,7 +850,7 @@ fn face_of(s: &NurbsSurface, corners: &[Vec3], inputs: &[(Option<[Vec3; 2]>, f64
         let tolerance = side_tolerance.get(k).copied().unwrap_or(base);
         let (curve, [t0, t1]) = spline_curve(&ctrl, knots)?;
         let eval = ExactCurve::read(&curve).map_err(|e| fail(&e.to_string()))?;
-        let cuts = cuts_on(&eval, [t0, t1], corners);
+        let cuts = cuts_on(&eval, [t0, t1], corners, SIDE_CUT_MARGIN);
         let mut breaks = vec![t0];
         breaks.extend(cuts.iter().map(|(t, _)| *t));
         breaks.push(t1);
@@ -887,11 +888,11 @@ fn face_of(s: &NurbsSurface, corners: &[Vec3], inputs: &[(Option<[Vec3; 2]>, f64
 }
 
 /// The points of `corners` on a side's curve (within [`CROSS_TOLERANCE`]) strictly between its
-/// ends, with their parameters, in order: each found from its nearest of 256 samples by
-/// golden-section search.
-fn cuts_on(c: &ExactCurve, [t0, t1]: [f64; 2], corners: &[Vec3]) -> Vec<(f64, Vec3)> {
+/// ends, more than `margin` of its interval from either, with their parameters, in order: each
+/// found from its nearest of 256 samples by golden-section search.
+fn cuts_on(c: &ExactCurve, [t0, t1]: [f64; 2], corners: &[Vec3], margin: f64) -> Vec<(f64, Vec3)> {
     const SAMPLES: usize = 256;
-    let margin = (t1 - t0) * 1e-6;
+    let margin = (t1 - t0) * margin;
     let mut cuts: Vec<(f64, Vec3)> = corners
         .iter()
         .filter_map(|p| {
@@ -916,6 +917,18 @@ fn cuts_on(c: &ExactCurve, [t0, t1]: [f64; 2], corners: &[Vec3]) -> Vec<(f64, Ve
     cuts.dedup_by(|x, y| (x.0 - y.0).abs() <= margin);
     cuts
 }
+
+/// How near an end of a side's curve (a fraction of its interval) a corner may be and not split
+/// the side: a piece of an edge that short is nothing a join could share.
+const SIDE_CUT_MARGIN: f64 = 1e-6;
+
+/// How near an end of a ring's curve (a fraction of its interval) the seam vertex may be and not
+/// cut the ring's proof there. A piece across the seam, however short, has no bound (#35147
+/// review: a seam 2.8e-7 of the ring from its start, inside [`SIDE_CUT_MARGIN`], left an edge
+/// tolerance over 1 mm); a seam within this of the start (a few 1e-11 mm round a ring of
+/// radius 10) is the ring's start to rounding, as where the first curve across meets the ring
+/// at its start, and the proof takes the ring whole.
+const RING_PROOF_MARGIN: f64 = 1e-12;
 
 fn index(i: usize) -> Result<u32> {
     u32::try_from(i).map_err(|_| KernelError::TooLarge("boundary surface: too many edges".into()))
@@ -1943,11 +1956,12 @@ mod tests {
 
     /// A seam a hair from the rings' starts: the first line at 1e-4° (1.7e-5 mm round the rings
     /// from their start at 0°, a parameter of 2.8e-7 of the circle), the others at 90°, 180° and
-    /// 270°. The seam vertex on each ring is closer to the ring's start than the margin within
-    /// which a corner is not cut ([`cuts_on`]: a millionth of the interval), so the ring is
-    /// proved as one piece that crosses the seam within that hair. It is the cylinder r = 10,
-    /// h = 20 to the fit, three edges on two vertices, the kernel's check passes it, and its
-    /// edges' tolerance stays below twice ten times the fit, as above (#35147 review).
+    /// 270°. The seam vertex on each ring is closer to the ring's start than a side's corner
+    /// may be and split it ([`SIDE_CUT_MARGIN`]), but the ring's proof is still cut there
+    /// ([`RING_PROOF_MARGIN`]): proved as one piece across the seam, its bound left an edge
+    /// tolerance over 1 mm, which SMLib refuses. It is the cylinder r = 10, h = 20 to the fit,
+    /// three edges on two vertices, the kernel's check passes it, and its edges' tolerance stays
+    /// below twice ten times the fit, as above (#35147 review).
     #[test]
     fn a_seam_a_hair_from_the_ring_starts_is_the_cylinder() {
         use std::f64::consts::PI;
