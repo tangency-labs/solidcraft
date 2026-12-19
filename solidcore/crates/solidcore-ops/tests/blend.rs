@@ -17413,6 +17413,65 @@ fn slotted_plate_and_top_edges() -> (Body, Vec<usize>) {
     (Body::from_record(&record, true).unwrap().0, picked)
 }
 
+/// At one slot mouth, the concave round runs over the convex round and fades to a point
+/// on the side of the slot. Its cross section is one circle, even between stations. The
+/// two equal arcs must meet smoothly all the way to the point. Checking the solid alone
+/// can miss the kink near the end, depending on which way the face is parameterised.
+#[test]
+fn a_round_fading_at_a_slot_mouth_keeps_one_tangent_across_its_arcs() {
+    use solidcore_record::brep::{Loop, Surface};
+
+    rig_fixes();
+    let (b, _) = slotted_plate_and_top_edges();
+    // The ellipse at the wall's foot and the straight rim that touches it.
+    let options = BlendOptions {
+        turn: Turn::MitreFirst,
+        ..BlendOptions::default()
+    };
+    let result = blend_with(
+        &b,
+        Blend::Round,
+        &[13, 407],
+        &[0.1],
+        &[],
+        Corners::Filled,
+        options,
+    )
+    .unwrap();
+    assert_eq!(result.dropped, [false, false]);
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let (record, _) = b.to_record().unwrap();
+    let mut tips = 0;
+    for face in &record.faces {
+        if !matches!(face.loops.as_slice(), [Loop::Edges { edges }] if edges.len() == 3) {
+            continue;
+        }
+        let Surface::RationalSpline { homogeneous, .. } = &face.surface else {
+            continue;
+        };
+        // On two quadratic spans of equal length the one-sided derivatives agree
+        // when the common point bisects its neighbours in homogeneous coordinates.
+        // Check the whole join on its coefficients, to rounding at part scale.
+        let check = |a: &[f64; 4], m: &[f64; 4], b: &[f64; 4]| {
+            for i in 0..4 {
+                assert!((a[i] + b[i] - 2.0 * m[i]).abs() < 1e-10);
+            }
+        };
+        if let [_, a, m, c, _] = homogeneous.as_slice() {
+            for ((x, y), z) in a.iter().zip(m).zip(c) {
+                check(x, y, z);
+            }
+        } else {
+            for row in homogeneous {
+                assert_eq!(row.len(), 5);
+                check(&row[1], &row[2], &row[3]);
+            }
+        }
+        tips += 1;
+    }
+    assert_eq!(tips, 1);
+}
+
 /// tangency-labs/solidcore#3750: every edge of a plate's top face rounded r 0.5. Two V-slots cut
 /// through the plate and the wall standing on the face's upper edge, whose slot edges are rounded
 /// r 0.5; at each slot mouth the slot's rim (convex) runs tangentially into the foot of the
