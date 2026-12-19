@@ -966,6 +966,13 @@ impl crate::FeatureKind {
                 };
             }
         });
+        // The CAD edges a Form pipe, extrusion or revolve is made of are kept by their names
+        // beside their picks, as a copy into a new component remaps them.
+        if let Self::Form { definition, .. } = self
+            && let Some(pipe) = &mut definition.pipe
+        {
+            pipe.source.remap_names(ids, bodies);
+        }
         result
     }
 }

@@ -451,21 +451,20 @@ a plane through the axis and on one side of it. The **Axis** is a straight
 line of the profile's sketch, a centerline or another construction line first,
 or the X, Y or Z axis; the command takes every axis a Revolve takes, and saves
 it the same way: also a line of another sketch, the sketch's own x or y axis,
-a construction axis, a straight CAD edge or the axis of a round face, and a
-point with a direction, whose point may follow parameters. The axis of a
-profile drawn in a sketch lies in the plane of that sketch, as a Revolve's
-does. A positive **Angle** turns such a profile towards the side the sketch
-normal points to, whichever way the axis points, exactly as a Revolve turns
-it. A profile of CAD edges or of curves of a 3D sketch has no such plane and
-turns right-handed about its axis: a stated direction as given, an edge as a
-Revolve reads it. 360 degrees closes the turn on itself. **Symmetric** splits
-the angle to both
-sides of the profile. **Along profile** sets the segments along the profile
-and **Around axis** those around the axis; the points are set on the profile
-as for Form Extrude and turned about the axis, and the cage is solved so that
-the Form's surface passes through them. A corner that turns by more than the
-**Corner angle** takes a point of its own and stays a sharp circle around the
-axis.
+a construction axis, a component's origin axis, a straight CAD edge or the
+axis of a round face, and a point with a direction, whose point may follow
+parameters. The axis of a profile drawn in a sketch lies in the plane of that
+sketch, as a Revolve's does. A positive **Angle** turns such a profile towards
+the side the sketch normal points to, whichever way the axis points, exactly
+as a Revolve turns it. A profile of CAD edges or of curves of a 3D sketch has
+no such plane and turns right-handed about its axis: a stated direction as
+given, an edge as a Revolve reads it. 360 degrees closes the turn on itself.
+**Symmetric** splits the angle to both sides of the profile. **Along profile**
+sets the segments along the profile and **Around axis** those around the axis;
+the points are set on the profile as for Form Extrude and turned about the
+axis, and the cage is solved so that the Form's surface passes through them. A
+corner that turns by more than the **Corner angle** takes a point of its own
+and stays a sharp circle around the axis.
 
 A profile may meet the axis at its ends. Each such end is a pole: the rings
 of quads stop short of it, and a grid of quads closes the Form over it, of
@@ -476,9 +475,7 @@ leaves the axis at more than the corner angle from square to it, the pole is a
 sharp tip, as on a cone; otherwise the surface is round there, as on a ball.
 Beside a sharp tip the cage takes a few short rings of quads, which count
 toward its faces: they keep the surface within 0.005 mm of the cone. A tip so
-blunt that it stays round, such as a cone of 76 degrees half angle at a corner
-angle of 30, can fail to finish with 48 or more segments around the axis; a
-smaller corner angle makes it a sharp tip, which finishes. A
+blunt that it stays round can fail to finish; see the limits below. A
 closed profile may lie along the axis with one whole side, which is then left
 out: a half disc on its diameter turns into a ball. The lines with which an
 open profile starts or ends on the axis are left out in the same way, and so
@@ -490,9 +487,11 @@ of their radius with 16 segments around the axis. A part of a turn runs out
 straight at its two ends, as every open edge of a Form does, and lies inside
 the circle beside them: by 0.05 % of the radius with 16 segments in 90
 degrees and by 0.19 % with 16 in 180 degrees; more segments around the axis
-bring it closer. Like a pipe, the cage follows its profile and
-its axis, with the sketch, edge, construction axis or parameters that give it,
-until it is sculpted, and regenerating replaces the sculpted cage.
+bring it closer. Like a pipe, the cage follows the sketch of its profile and
+what gives its axis until it is sculpted: a line of another sketch, also one in
+another component when either component moves, a construction axis, a CAD
+edge, the origin axis of a component where that component is placed, and the
+parameters of a stated point. Regenerating replaces the sculpted cage.
 
 Form Revolve refuses an axis that is not straight, a profile that branches or
 makes more than one run beside the axis, one that crosses the axis, lies out
@@ -509,6 +508,13 @@ that meets the axis at both ends takes at least 3 segments, a closed one at
 least 3, and a full turn at least 3 around the axis. Closed ends are refused
 for a profile that meets the axis; make a full turn, or clear **Close ends**.
 The limits on the source and the cage's 1875 faces are Form Extrude's.
+Form Revolve does not refuse a round tip that Finish cannot build, as no simple
+rule tells it in advance: the CAD kernel's own check refused the round tip of
+a cone of 76 degrees half angle, at a corner angle of 30 with 8 segments along
+the profile, with 48 and with 64 segments around the axis, and passed it with
+56. A corner angle below the angle at which the profile leaves square to the
+axis makes the tip sharp, which finishes: for that cone, whose side leaves at
+14 degrees, 13 and 10 finished with 64 segments around.
 
 Preferences on the Design page control greedy selection, mesh feedback while
 dragging, the interactive fit tolerance, adjacent-face matching and the

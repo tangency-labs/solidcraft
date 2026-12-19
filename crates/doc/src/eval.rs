@@ -9791,6 +9791,12 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                     crate::forms::PipeSource::Edges { body, .. } => reads.placed_body(st, body.as_ref()),
                     crate::forms::PipeSource::Sketch { sketch, .. } => reads.sketch(doc, sketch.0),
                 }
+                // An edge or face a Form Revolve turns about is found in the world, as a Coil's
+                // is: wherever its body is placed, by a move or a joint, and in any copy of it.
+                if let Some(AxisRef::Model { geo: crate::construct::GeoRef::Edge { .. } | crate::construct::GeoRef::Face { .. } }) = pipe.axis() {
+                    reads.all = true;
+                    reads.unlisted = true;
+                }
             }
         }
         // A surface extrude To Next runs into whichever body is in its way, respecting any pinned

@@ -207,8 +207,9 @@ impl Inputs {
     /// The axis chosen is `kept`, the one the open Form turns about, when the list has it. A
     /// Form that keeps another axis (a CAD edge, a line of another sketch, a sketch axis, a
     /// construction axis, a stated line) has none chosen, and the command then keeps the
-    /// Form's. Without a Form's axis the first of the list is taken, which is the Z axis where
-    /// the sketch has no line.
+    /// Form's. Without a Form's axis the first line of the list is taken. A sketch without a
+    /// line takes the first of X, Y and Z that lies in its plane, as a Revolve needs it: X on
+    /// the XY plane. CAD edges, and a sketch whose plane holds none of them, take Z.
     fn list_axes(&mut self, state: &ModelState, kept: Option<&AxisRef>) {
         let sketch = if self.source_kind == 0 { self.sketches.get(self.sketch).and_then(|(id, _)| state.sketch(*id)) } else { None };
         let Some(Generated::Revolve(r)) = &mut self.generated else { return };
@@ -222,14 +223,12 @@ impl Inputs {
         lines.sort_by_key(|(rank, _)| *rank);
         r.axes = lines.into_iter().map(|(_, id)| Axis::Line(id)).chain((0..3).map(Axis::World)).collect();
         let world = lines_first_world(&r.axes);
+        // The test a Revolve makes of a world axis: through the origin and along the plane, which
+        // then holds the axis's unit point too.
+        let in_plane = |plane: &solidcraft_kernel::api::Plane, d: Vec3| plane.height(Vec3::ZERO).abs() < 1e-9 && plane.height(d).abs() < 1e-9;
         r.axis = match kept {
-            None => {
-                if world == 0 {
-                    2
-                } else {
-                    0
-                }
-            }
+            None if world > 0 => 0,
+            None => sketch.and_then(|solved| [Vec3::X, Vec3::Y, Vec3::Z].into_iter().position(|d| in_plane(&solved.plane, d))).unwrap_or(2),
             // A line of the profile's sketch, whether the axis names that sketch or leaves it out.
             Some(AxisRef::SketchLine { curve, sketch: of }) if sketch.is_some_and(|solved| of.is_none_or(|of| of == solved.feature)) => {
                 r.axes.iter().position(|axis| *axis == Axis::Line(curve.clone())).unwrap_or(UNRESOLVED)

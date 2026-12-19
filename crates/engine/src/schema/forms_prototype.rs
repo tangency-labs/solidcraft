@@ -166,7 +166,11 @@ pub struct Revolve {
     /// sketch included. A profile drawn in a sketch takes an axis in the sketch's plane. A
     /// profile of CAD edges or 3D sketch curves has no such plane: it takes an edge or face, a
     /// construction axis, X, Y, Z, `{sketch, curve}` or `{origin, dir}`. Without an axis, the
-    /// open Form keeps the one it has.
+    /// open Form keeps the one it has. `{origin, dir}` and the point of `{edge|face}` are read in
+    /// the world, as a new feature's geometry is, and kept in the Form's component. The reply's
+    /// `pipe` gives the picks of edges and faces in the world, and a stated line in that
+    /// component, as the design saves it: in a component placed elsewhere, send no axis to keep
+    /// the Form's rather than sending that line back.
     pub axis: Option<super::types::RevolveAxis>,
     /// Degrees, 0.001..360 either way (360). A positive angle turns a profile drawn in a sketch
     /// out of the sketch plane towards the side the sketch's normal points, whichever way the
