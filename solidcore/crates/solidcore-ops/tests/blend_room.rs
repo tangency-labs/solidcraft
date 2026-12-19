@@ -2161,7 +2161,12 @@ fn rim_taken(rim: f64, h: f64, size: f64, round: bool, keep: bool, out: bool) ->
 /// in radius and `h` deep in the block's top, its rim. Refused before as running off the face
 /// into the material (rounds) or failing to sew (chamfers). Built as the straight edge's
 /// sections past a narrow side turned about the rim's axis: kept at the far edge, or rolled
-/// past it and trimmed by the floor. The volume taken is [`rim_taken`] to 1e-9.
+/// past it and trimmed by the floor. The volume taken is [`rim_taken`] to 1e-9. The short face
+/// is swallowed either way and the blend's face takes its place (8 faces). Kept at the far
+/// edge, the blend's two rims are the rail on the kept face and the far circle, which stays
+/// (16 edges, 11 vertices); rolled past, the blend meets the floor carried on in a circle of
+/// its own, and the far circle, where the floor and the swallowed face met, goes with that
+/// face (15 edges, 10 vertices).
 #[test]
 fn a_rim_blended_wider_than_a_short_face_beside_it_keeps_or_rolls_past_its_far_edge() {
     all_fixes();
@@ -2200,10 +2205,8 @@ fn a_rim_blended_wider_than_a_short_face_beside_it_keeps_or_rolls_past_its_far_e
                     assert!(report.is_valid(), "{label}: {report}");
                     let want = before - rim_taken(5.0, h, size, kind == Blend::Round, keep, out);
                     let got = b.volume(1e-12).unwrap();
-                    println!(
-                        "{label}: counts {:?} volume {got} vs {want}",
-                        b.counts().unwrap()
-                    );
+                    let counts = if keep { [8, 16, 11] } else { [8, 15, 10] };
+                    assert_eq!(b.counts().unwrap(), counts, "{label}");
                     assert!(
                         (got - want).abs() < 1e-9 * want,
                         "{label}: volume {got} vs {want}"
