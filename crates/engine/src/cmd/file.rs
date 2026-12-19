@@ -8587,6 +8587,9 @@ Shape { geometry Box { size 2 2 2 } }",
                 assert_ne!(changed["content_sha256"], cold["content_sha256"]);
             }
         }
+        // The last miss may still be writing on its own thread (after SMLib's check of the parts);
+        // a write landing after the overwrite below would leave a good entry behind.
+        cache.wait_for_writes();
         // Corruption is disposable; every open can recompute without losing the source.
         for entry in std::fs::read_dir(&cache_dir).unwrap() {
             std::fs::write(entry.unwrap().path(), b"damaged").unwrap();
@@ -8601,6 +8604,7 @@ Shape { geometry Box { size 2 2 2 } }",
         );
         assert_eq!(std::fs::read_dir(&cache_dir).unwrap().count(), 0, "disabled reuse never stores an import");
         assert_eq!(open_step(&path, &json!({}), Some(&cache), solidcraft_kernel::Validation::default()).unwrap().1["import_reused"], false);
+        cache.wait_for_writes();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -8625,6 +8629,7 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(open(true), (one.clone(), json!(false)), "a folder, fresh import");
         assert_eq!(open(true), (one, json!(true)), "a folder, reused import");
         assert_eq!(open(false), (vec![], json!(true)), "no folder, reused import");
+        cache.wait_for_writes();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -8653,6 +8658,7 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(open(true), (1, true, json!(false)), "PMI, fresh import");
         assert_eq!(open(true), (1, true, json!(true)), "PMI, reused import");
         assert_eq!(open(false), (0, false, json!(true)), "no PMI, reused import");
+        cache.wait_for_writes();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
