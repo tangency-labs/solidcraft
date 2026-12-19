@@ -88,10 +88,12 @@ fn rows_of_one_polynomial_each_keep_only_the_end_knots() {
     }
 }
 
-/// A row with a knot it needs: the cubic B-spline on `0⁴, 0.5, 1⁴` through the zigzag
-/// (0, 1), (1, 3), (2, 0), (3, 3), (4, 1) jumps in its third derivative at 0.5 (the knot is not
-/// removable: a single cubic would need the five points on one cubic's control polygon after
-/// insertion, and A5.8 finds them off it by far more than 1e-6), cut also at 0.2; beside it the
+/// A row with a knot it needs: the cubic B-spline on `0⁴, 0.5, 1⁴` with the points P0…P4 =
+/// (0, 1), (1, 3), (2, 0), (3, 3), (4, 1) (z = 1). A5.8 removes 0.5 (r = 4, s = 1, every α ½)
+/// from both ends, 2 P1 − P0 and 2 P3 − P4, and compares P2 with their midpoint: off by
+/// |P2 − P1 − P3 + (P0 + P4) / 2| = |0 − 3 − 3 + 1| = 5 in y (0 in x and z), so the curve is
+/// two cubics there, not one, however it is cut, and 0.5 stays at any tolerance below that.
+/// It is cut also at 0.2; beside it the
 /// cubic arc cut at 0.2, 0.4 and 0.8. The union's interior knots are 0.2, 0.4, 0.5, 0.8: 0.2 and
 /// 0.8 are kept, 0.4 lies inside a polynomial piece of both rows (removed), 0.5 is the
 /// B-spline's own (stays). So the rows come out on `0⁴, 0.2, 0.5, 0.8, 1⁴`, 7 points each.

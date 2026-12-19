@@ -2,7 +2,9 @@
 //! sections (curve `k` of every section) on one knot vector with no more knots than the
 //! kernel's approximation tolerance needs ([`common_knots_within`]), so the skin's own exact
 //! union of the sections' knots finds nothing left to add. Ops gathers the columns, converts and
-//! falls back; the maths and the bound are the kernel's.
+//! falls back; the maths and the bound are the kernel's. Whatever is built on the rows so put
+//! ([`with_common_knots`]) is built again on the rows as given when it fails for any reason but
+//! a stop, so nothing that built before is refused.
 //!
 //! The bound is the kernel's approximation tolerance ([`context_approx_tol_3d`]), half its zone
 //! tolerance: every row lies within it of the face, since the skin interpolates the rows'
@@ -16,22 +18,51 @@ use solidcore::nurbs::crv_basic::Curve as NurbCurve;
 use solidcore::nurbs::crv_common_knots::common_knots_within;
 use solidcore::nurbs::math::{CPoint, NOW};
 
-use super::{Curve, CURVE_MAX_DEGREE, CURVE_MAX_POINTS, MAX_CURVES};
+use super::{Curve, Out, CURVE_MAX_DEGREE, CURVE_MAX_POINTS, MAX_CURVES};
+use crate::Error;
+
+/// `attempt` on the curves of `rows` (section by section, flattened) with each column put on
+/// common knots ([`on_common_knots`]); where that changed a column and the attempt fails for
+/// any reason but a stop (cancellation, fuel), `attempt` again on `rows` as given: the loft as it
+/// was built before. Without a column changed, the one attempt on `rows` as given.
+///
+/// # Errors
+/// The attempt's, and the kernel's stops.
+pub(super) fn with_common_knots<T>(
+    k: &mut Kernel,
+    rows: &[Vec<Curve>],
+    mut attempt: impl FnMut(&mut Kernel, &[Curve]) -> solidcore::Result<Out<T>>,
+) -> solidcore::Result<Out<T>> {
+    let flat = |rows: &[Vec<Curve>]| -> Vec<Curve> { rows.iter().flatten().cloned().collect() };
+    let mut common = rows.to_vec();
+    if on_common_knots(k, &mut common)? {
+        match attempt(k, &flat(&common)) {
+            Ok(Ok(made)) => return Ok(Ok(made)),
+            Ok(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => return Ok(Err(e)),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            // (any other failure: the rows as given, below)
+            Ok(Err(_)) | Err(_) => {}
+        }
+    }
+    attempt(k, &flat(rows))
+}
 
 /// `rows` (the sections' curves, section by section, lines already NURBS lines) with each column
 /// of non-rational B-splines put on common knots where the kernel finds knots every curve of
 /// the column lets go of within the approximation tolerance. A column with an arc or a rational
 /// curve, a column where nothing goes or nothing is proved, and a column the kernel fails on
-/// keep their curves as given: the exact union the skin makes of them, as before. Cancellation
-/// and the other stops are passed on.
+/// keep their curves as given: the exact union the skin makes of them, as before, and so does a
+/// column whose result has more points than a curve may (its union did). Cancellation and the
+/// other stops are passed on. Whether a column changed.
 ///
 /// # Errors
 /// The kernel's stops ([`solidcore::SolidError::is_unported_or_cancelled`]).
-pub(super) fn on_common_knots(k: &Kernel, rows: &mut [Vec<Curve>]) -> solidcore::Result<()> {
+fn on_common_knots(k: &Kernel, rows: &mut [Vec<Curve>]) -> solidcore::Result<bool> {
     // (a list the parse refuses is left to it)
     if rows.iter().map(Vec::len).fold(0usize, usize::saturating_add) > MAX_CURVES {
-        return Ok(());
+        return Ok(false);
     }
+    let mut changed = false;
     let tol = context_approx_tol_3d(k, None, SmallTopoType::NormalSize);
     let columns = rows.first().map_or(0, Vec::len);
     for col in 0..columns {
@@ -43,8 +74,15 @@ pub(super) fn on_common_knots(k: &Kernel, rows: &mut [Vec<Curve>]) -> solidcore:
             continue;
         };
         let made = match common_knots_within(&given, tol) {
-            Ok(Some(made)) => made,
-            Ok(None) => continue,
+            Ok(Some(made))
+                if made
+                    .curves
+                    .iter()
+                    .all(|c| c.cpts().len() <= CURVE_MAX_POINTS) =>
+            {
+                made
+            }
+            Ok(Some(_) | None) => continue,
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Err(_) => continue,
         };
@@ -57,8 +95,9 @@ pub(super) fn on_common_knots(k: &Kernel, rows: &mut [Vec<Curve>]) -> solidcore:
                 };
             }
         }
+        changed = true;
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// The kernel's curve of a [`Curve::Nurbs`] whose weights are all 1 (non-rational), of a degree
