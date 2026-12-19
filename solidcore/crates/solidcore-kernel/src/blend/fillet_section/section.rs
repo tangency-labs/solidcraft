@@ -31,6 +31,7 @@ use super::form::{
     without_double,
 };
 use super::series::{Trunc, VSer};
+use super::shared_profile::SharedProfile;
 use super::station::{
     feet_on_knots, gn_solve_station_with, knot_line_turns, may_kink, smax, surface_partials, vec3,
     GnStation, Nurbs, StationOptions,
@@ -307,7 +308,7 @@ fn solve_top(
     let series = law_series(law, s, tr.s(), before)?;
     let opts = StationOptions {
         law: series.as_ref(),
-        equal_setback: law.and_then(GnLaw::equal_setback),
+        rule: law.and_then(GnLaw::rule),
         top: n,
         sides,
         pin: None,
@@ -318,16 +319,19 @@ fn solve_top(
         .map(|(st, _)| st)
 }
 
-/// The radius used by the point solve and by the enclosure of the same station.
+/// The radius, or how the station closes, as the point solve and the enclosure of the same
+/// station take it.
 pub(crate) fn section_law(
     curve: Option<&BSplineCurve>,
     chamfer: Option<ChamferDefinition>,
+    shared: Option<SharedProfile>,
 ) -> Result<Option<GnLaw<'_>>> {
     match curve {
         Some(curve) => Ok(Some(GnLaw::of(curve)?)),
         None => Ok(chamfer
-            .and_then(ChamferDefinition::constant_setback)
-            .map(GnLaw::EqualSetback)),
+            .and_then(ChamferDefinition::station_setbacks)
+            .map(GnLaw::EqualSetback)
+            .or_else(|| shared.map(GnLaw::SharedProfile))),
     }
 }
 
@@ -1651,8 +1655,6 @@ impl GnSectionFsg {
                 "a radius law is for the ball's circle",
             ));
         }
-        let gn_law = section_law(law_round.map(|l| l.law), chamfer)?;
-        let gn_law = gn_law.as_ref();
         let leader: &BSplineCurve = law_round.map_or(center, |l| l.leader);
         let n = self.order;
         let exact_circle = n == 1 && self.arcs.is_exact_circle();
@@ -1861,6 +1863,22 @@ impl GnSectionFsg {
             }
         }
 
+        // a ball of one radius on supports of one height profile closes on the profiles'
+        // parameters, so that its stations solve up to where its rails meet (with offsets
+        // read from the rails' standoff the two can differ, and then the heights do not agree)
+        let shared = if n == 1 && law_round.is_none() && r[0] == r[1] {
+            let mut feet = Vec::new();
+            for &s in &ss {
+                let (w0, w1) = (uvs[0].evaluate_point(s)?, uvs[1].evaluate_point(s)?);
+                feet.push([w0.x, w0.y, w1.x, w1.y]);
+            }
+            SharedProfile::of(k, faces, side, &feet, tol)?
+        } else {
+            None
+        };
+        let gn_law = section_law(law_round.map(|l| l.law), chamfer, shared)?;
+        let gn_law = gn_law.as_ref();
+
         // every station's feet and their series: values and s-derivatives (sigma order
         // 1), jets to order n (the ball's circle takes the rails and the centre only;
         // with a law the centre to one order more, for the touch circle's m')
@@ -1895,7 +1913,7 @@ impl GnSectionFsg {
             let series = law_series(gn_law, s, tr.s(), false)?;
             let opts = StationOptions {
                 law: series.as_ref(),
-                equal_setback: gn_law.and_then(GnLaw::equal_setback),
+                rule: gn_law.and_then(GnLaw::rule),
                 top: n,
                 sides: None,
                 pin: None,
@@ -2209,8 +2227,14 @@ impl GnSectionFsg {
         let mut blend = ProceduralBlend::create(k, &surface, &input, |order, w| {
             Self::is_valid(order as usize, w)
         })?;
-        // its bound sampled, not proved ("Certify geometry" off): marked so a reader proves it
-        if k.uncertified() {
+        // its bound sampled, not proved ("Certify geometry" off): marked so a reader proves it.
+        // A chamfer held at every station is proved either way (T-7073): its stations are
+        // solved from the feet's normals, which sampling the rails does not check
+        if k.uncertified()
+            && chamfer
+                .and_then(ChamferDefinition::station_setbacks)
+                .is_none()
+        {
             blend.mark_uncertified();
         }
         Ok(Some((Surface::from(blend), new_center)))
@@ -2240,7 +2264,9 @@ impl GnSectionFsg {
         net_law: bool,
     ) -> Result<(Vec<GnStation>, f64, usize, [usize; 2])> {
         // "Certify geometry" off: each span is decided by its sampled error, not proved
-        let uncertified = k.uncertified();
+        // "Certify geometry" off does not skip the proof of a chamfer held at every station
+        // (T-7073): sampled, its section can stand off its feet's setbacks unseen
+        let uncertified = k.uncertified() && !matches!(law, Some(GnLaw::EqualSetback(_)));
         let sampled_sys = StationSystem {
             faces,
             leader: center,
@@ -2645,6 +2671,20 @@ impl GnSectionFsg {
             };
             let mut ahead: BTreeMap<usize, Vec<(SpanAhead, Counted)>> = BTreeMap::new();
             let mut ahead_here = ahead_on;
+            // "Certify geometry" off: this round's sampled errors worked out ahead, beside
+            // each other ([`sampled_errors_ahead`])
+            let mut sampled_ahead = if uncertified {
+                sampled_errors_ahead(
+                    k,
+                    &sampled_sys,
+                    &sampled_form,
+                    &stations,
+                    &bounds,
+                    &sampled_before,
+                )
+            } else {
+                BTreeMap::new()
+            };
             for (j, (bj, lj)) in bounds.iter_mut().zip(levels.iter_mut()).enumerate() {
                 k.check_cancelled(OP_CERTIFY)?;
                 if *bj < 0.0 {
@@ -2659,14 +2699,22 @@ impl GnSectionFsg {
                         ));
                     };
                     if uncertified {
-                        *bj = sampled_span_error(
-                            k,
-                            &sampled_sys,
-                            &sampled_form,
-                            a,
-                            b,
-                            &mut sampled_before,
-                        )?;
+                        *bj = match sampled_ahead.remove(&j) {
+                            Some(made) => {
+                                k.work_counters.add_counted(&made.counted);
+                                add_counts(k, &made.counts);
+                                sampled_before.extend(made.before);
+                                made.error?
+                            }
+                            None => sampled_span_error(
+                                k,
+                                &sampled_sys,
+                                &sampled_form,
+                                a,
+                                b,
+                                &mut sampled_before,
+                            )?,
+                        };
                         *lj = None;
                         if let (Some(&parent), Some(count)) = (parents.get(j), stalled.get_mut(j)) {
                             let stalled_here = match parent {
@@ -2903,7 +2951,7 @@ impl GnSectionFsg {
         let tr = Trunc::new(0, n + 1)?;
         let opts = StationOptions {
             law: None,
-            equal_setback: None,
+            rule: None,
             top: n,
             sides: None,
             pin: None,
@@ -3042,7 +3090,9 @@ fn has_ahead(
 /// walk's rule ([`start_after`]) on the span before's latest certificate, or the guess
 /// before where it has none. Whether to go on working spans out ahead this round: not
 /// where the helper declined ([`crate::beside::work_beside`]), which leaves the spans to
-/// the walk.
+/// the walk. Each span's pieces are shared over the same workers once more, taken by those
+/// with no span left ([`crate::beside::work_beside_nesting`]): a round of a few long spans no
+/// longer certifies each one on a single thread.
 #[allow(clippy::too_many_arguments)]
 fn work_ahead(
     k: &Kernel,
@@ -3088,20 +3138,22 @@ fn work_ahead(
     if items.len() < 2 {
         return true;
     }
-    let Some(worked) = crate::beside::work_beside(k, items.len(), |wk, x| match items.get(x) {
-        Some((_, a, b, item)) => certify(wk, a, b, item),
-        None => SpanAhead {
-            start: 0,
-            bound: Err(SolidError::invalid_input(
-                OP_CERTIFY,
-                "a span worked out ahead past the round's",
-            )),
-            first: None,
-            kept: None,
-            vary: None,
-            counts: BlendCounts::default(),
-        },
-    }) else {
+    let Some(worked) =
+        crate::beside::work_beside_nesting(k, items.len(), |wk, x| match items.get(x) {
+            Some((_, a, b, item)) => certify(wk, a, b, item),
+            None => SpanAhead {
+                start: 0,
+                bound: Err(SolidError::invalid_input(
+                    OP_CERTIFY,
+                    "a span worked out ahead past the round's",
+                )),
+                first: None,
+                kept: None,
+                vary: None,
+                counts: BlendCounts::default(),
+            },
+        })
+    else {
         return false;
     };
     // the blend counts of every span worked out, taken or not: they count the work the
@@ -3112,6 +3164,85 @@ fn work_ahead(
         ahead.entry(*i).or_default().push(made);
     }
     true
+}
+
+/// A span's sampled error worked out ahead ([`sampled_errors_ahead`]): what
+/// [`sampled_span_error`] gave, the end station it solved for its memo, and the work it
+/// counted on its worker's kernel.
+struct SampledAhead {
+    /// The span's sampled error, or the cancel or empty fuel tank that stopped it.
+    error: Result<f64>,
+    /// The memo's entries the span added (its end station's series on the pieces before it).
+    before: std::collections::HashMap<u64, GnStation>,
+    /// The kernel's work counts the span made.
+    counted: Counted,
+    /// The blend counts the span made.
+    counts: BlendCounts,
+}
+
+/// "Certify geometry" off: the sampled errors ([`sampled_span_error`]) of a round's spans
+/// still to decide (`bounds` below 0), worked out ahead on threads beside each other
+/// ([`crate::beside::work_beside`]), by span. Not upstream. A span's error reads only its
+/// two stations, the station system (whose memos cannot change a result) and the memo of
+/// end stations solved before, which a worker is given its span's entry of: so each is the
+/// error the walk would make, bit for bit, and the walk takes them in span order, adding
+/// the work of exactly those it takes. Empty where the spans are not shared (fewer than
+/// two, or the helper declines): the walk then works them out itself.
+fn sampled_errors_ahead(
+    k: &Kernel,
+    sys: &StationSystem<'_>,
+    nf: &NetForm,
+    stations: &[GnStation],
+    bounds: &[f64],
+    memo: &std::collections::HashMap<u64, GnStation>,
+) -> BTreeMap<usize, SampledAhead> {
+    let todo: Vec<usize> = bounds
+        .iter()
+        .enumerate()
+        .filter(|&(_, &bj)| bj < 0.0)
+        .map(|(j, _)| j)
+        .collect();
+    if todo.len() < 2 {
+        return BTreeMap::new();
+    }
+    let worked = crate::beside::work_beside(k, todo.len(), |wk, x| {
+        let start = wk.blend_counts.get();
+        let mut before = std::collections::HashMap::new();
+        let ends = todo
+            .get(x)
+            .and_then(|&j| Some((stations.get(j)?, stations.get(j + 1)?)));
+        let error = match ends {
+            Some((a, b)) => {
+                let key = b.s.to_bits();
+                if let Some(&st) = memo.get(&key) {
+                    before.insert(key, st);
+                }
+                sampled_span_error(wk, sys, nf, a, b, &mut before)
+            }
+            None => Err(SolidError::invalid_input(
+                OP_CERTIFY,
+                "a span sampled ahead past the round's",
+            )),
+        };
+        (error, before, counts_since(start, wk.blend_counts.get()))
+    });
+    let Some(worked) = worked else {
+        return BTreeMap::new();
+    };
+    todo.into_iter()
+        .zip(worked)
+        .map(|(j, ((error, before, counts), counted))| {
+            (
+                j,
+                SampledAhead {
+                    error,
+                    before,
+                    counted,
+                    counts,
+                },
+            )
+        })
+        .collect()
 }
 
 /// The blend counts a worker's kernel added from `before` (its copy of the caller's, as
@@ -3702,6 +3833,78 @@ mod tests {
         let mut ahead = two();
         assert_eq!(bound(take_ahead(&mut ahead, 4, 0, false)), None);
         assert_eq!(ahead.len(), 1);
+    }
+
+    /// "Certify geometry" off: a round's sampled span errors worked out ahead, beside each
+    /// other ([`sampled_errors_ahead`]), build what the walk builds sampling them one after
+    /// another: the same stations (the surface), or the same refusal, the same largest error
+    /// to the bit, the same spans, samplings and halvings, for rounds that build after
+    /// halving their spans and for one the budget refuses (16 first spans at 1e-6). The walk
+    /// alone is a kernel whose cancel token counts its polls, for which the helper works
+    /// nothing out beside ([`crate::beside::declines`]).
+    #[test]
+    fn sampled_spans_worked_out_ahead_build_as_the_walk_does() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let mut alone = Kernel {
+                    certify_geometry: false,
+                    ..Kernel::default()
+                };
+                alone.set_cancel_token(crate::kernel::CancelToken::after_polls(u64::MAX));
+                assert!(crate::beside::declines(&alone) && alone.uncertified());
+                let beside = Kernel {
+                    certify_geometry: false,
+                    ..Kernel::default()
+                };
+                if solidcore_par::threads() >= 2 {
+                    assert!(!crate::beside::declines(&beside));
+                }
+                let mut built_halved = 0;
+                for (knots, tol) in [(16, 1e-6), (3, 1e-7), (16, 1e-5), (16, 1e-4)] {
+                    let walk = round_at_cylinder_root(
+                        &alone,
+                        knots,
+                        tol,
+                        1.0,
+                        GN_HALVING_BUDGET,
+                        &[0.0, 1.0],
+                    );
+                    let ahead = round_at_cylinder_root(
+                        &beside,
+                        knots,
+                        tol,
+                        1.0,
+                        GN_HALVING_BUDGET,
+                        &[0.0, 1.0],
+                    );
+                    let (sw, gw) = walk;
+                    let (sa, ga) = ahead;
+                    if sw.is_ok() && gw.halvings > 0 {
+                        built_halved += 1;
+                    }
+                    assert_eq!(
+                        (
+                            ga.halvings,
+                            ga.certifications,
+                            ga.certified_spans,
+                            ga.certified_bound.to_bits()
+                        ),
+                        (
+                            gw.halvings,
+                            gw.certifications,
+                            gw.certified_spans,
+                            gw.certified_bound.to_bits()
+                        ),
+                        "{knots} {tol}"
+                    );
+                    assert_eq!(format!("{sa:?}"), format!("{sw:?}"), "{knots} {tol}");
+                }
+                assert!(built_halved > 0, "no round built after halving its spans");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     /// A round's spans worked out ahead, beside each other ([`SpanAhead`]), build what the

@@ -529,6 +529,20 @@ mod tests {
     }
 
     #[test]
+    fn plastic_lip_on_a_shallow_rim_ignores_nearby_bottom_faces() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": 0.05}));
+        run(&mut s, "solid.shell", json!({"faces": [[40, 25, 0.05]], "thickness": 0.02}));
+        let before = volume(&mut s);
+        run(&mut s, "plastic.lip", json!({"face": [0.01, 25, 0.05], "width": 0.01, "height": 1}));
+        // Inner rectangle: (80 - 2*0.02) by (50 - 2*0.02).
+        // A 0.01 wide band adds (79.98*49.98 - 79.96*49.96)*1 = 2.5988 mm³.
+        // The former slice tolerance exceeds the entire 0.05 mm body height: it
+        // includes the bottom and side triangles, hiding the rim's boundary loops.
+        assert!(rel(volume(&mut s) - before, 2.5988) < 1e-6);
+    }
+
+    #[test]
     fn groove_on_bottom_rim_of_rounded_shell() {
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": cad_values::Plane::XY, "name": "Outline"}));
