@@ -10,6 +10,7 @@ use solidcore_record::{Vec3, brep};
 use crate::hash::BitsMap;
 use crate::mesher::{Planar, Purpose, Shape, Sides, plan_at};
 use crate::tolerance::ToleranceRules;
+use crate::vec::VecExt;
 use crate::{MeshTolerance, PlanStats, RefusedFace, Result, TessError, TessPlan};
 
 /// The smallest angle the mesh path aims for unless asked otherwise (degrees).
@@ -334,6 +335,11 @@ impl TessPlan {
     }
 }
 
+/// The height over the longest side of a triangle [`cancel_twins`] may take out: three nodes on
+/// one line to within rounding (the crescent's tip, #33085) are far flatter; a patch two faces
+/// share on purpose is not that flat.
+const TWIN_FLAT: f64 = 1e-3;
+
 /// Takes out each pair of triangles of two faces on the same three vertices run opposite ways.
 /// Three nodes of an edge two faces share can lie on one line to within the rounding of each
 /// face's (u, v) (three nodes 0.00001 mm apart at a thin crescent's tip, #33085): each face then
@@ -344,8 +350,23 @@ impl TessPlan {
 ///
 /// A pair is taken out only where each of its two faces keeps another triangle: a face whose
 /// only triangle is one of the pair stays as it is, so no face the plan evaluated leaves the
-/// mesh without a refusal naming it (#34285 review).
+/// mesh without a refusal naming it (#34285 review). And only a flat one, whose height is at most
+/// [`TWIN_FLAT`] of its longest side: two faces that really share a patch the other way round
+/// (a plan given two-sided, through [`TessPlan::from_data`]) keep both copies (#34285 review).
 pub(crate) fn cancel_twins(out: &mut WeldedMesh, rims: &[usize]) {
+    // flat: twice its area at most TWIN_FLAT times its longest side squared (height over side)
+    let flat = |t: [u32; 3]| {
+        let at = |i: u32| out.positions.get(i as usize).copied();
+        let (Some(a), Some(b), Some(c)) = (at(t[0]), at(t[1]), at(t[2])) else {
+            return false;
+        };
+        let longest = (b - a)
+            .dot(b - a)
+            .max((c - b).dot(c - b))
+            .max((a - c).dot(a - c));
+        let n = (b - a).cross(c - a);
+        n.dot(n) <= TWIN_FLAT * TWIN_FLAT * longest * longest
+    };
     // A triangle by its corners from the smallest, in its own turn.
     let turned = |t: [u32; 3]| {
         if t[0] <= t[1] && t[0] <= t[2] {
@@ -368,6 +389,9 @@ pub(crate) fn cancel_twins(out: &mut WeldedMesh, rims: &[usize]) {
         let (Some(&t), Some(&face)) = (out.triangles.get(i), out.tri_face.get(i)) else {
             continue;
         };
+        if !flat(t) {
+            continue;
+        }
         let key = turned(t);
         let twin = [key[0], key[2], key[1]];
         let spare = |f: u32| left.get(&f).is_some_and(|&n| n > 1);
@@ -376,9 +400,10 @@ pub(crate) fn cancel_twins(out: &mut WeldedMesh, rims: &[usize]) {
                 let at = open
                     .iter()
                     .position(|&j| out.tri_face.get(j).is_some_and(|&g| g != face && spare(g)))?;
-                let j = open.get(at).copied()?;
-                open.retain(|&x| x != j);
-                Some(j)
+                // taken out by its place, no second pass over the bucket (#34285 review): the
+                // slot is left as no triangle, which the search above passes over
+                let slot = open.get_mut(at)?;
+                Some(std::mem::replace(slot, usize::MAX))
             })
         } else {
             None

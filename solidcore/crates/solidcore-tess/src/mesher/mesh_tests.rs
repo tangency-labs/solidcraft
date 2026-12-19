@@ -1822,7 +1822,9 @@ fn an_interior_retraced_line_has_two_sides() {
 /// their twins: both stay, so neither face leaves the mesh unnamed.
 #[test]
 fn twin_slivers_go_only_where_both_faces_keep_a_triangle() {
-    let mesh = |tris: Vec<[u32; 3]>, faces: Vec<u32>| WeldedMesh { triangles: tris, tri_face: faces, ..WeldedMesh::default() };
+    // 0, 1 and 2 on one line (the crescent tip's sliver), 3 and 4 off it
+    let at = vec![P::new(0.0, 0.0, 0.0), P::new(1.0, 0.0, 0.0), P::new(2.0, 0.0, 0.0), P::new(1.0, 1.0, 0.0), P::new(1.0, -1.0, 0.0)];
+    let mesh = |tris: Vec<[u32; 3]>, faces: Vec<u32>| WeldedMesh { positions: at.clone(), triangles: tris, tri_face: faces, ..WeldedMesh::default() };
     let mut spare = mesh(vec![[0, 1, 2], [0, 2, 1], [2, 1, 3], [1, 2, 4]], vec![0, 1, 0, 1]);
     crate::spec::cancel_twins(&mut spare, &[0, 1, 2, 3]);
     assert_eq!(spare.triangles, vec![[2, 1, 3], [1, 2, 4]]);
@@ -1831,6 +1833,11 @@ fn twin_slivers_go_only_where_both_faces_keep_a_triangle() {
     crate::spec::cancel_twins(&mut alone, &[0, 1]);
     assert_eq!(alone.triangles, vec![[0, 1, 2], [0, 2, 1]], "a face's only triangle stays");
     assert_eq!(alone.tri_face, vec![2, 3]);
+    // a patch two faces share the other way round that is not flat (a two-sided plan) keeps both
+    // copies, though each face keeps another triangle (#34285 review)
+    let mut sided = mesh(vec![[0, 1, 3], [0, 3, 1], [2, 1, 3], [1, 2, 4]], vec![0, 1, 0, 1]);
+    crate::spec::cancel_twins(&mut sided, &[0, 1, 2, 3]);
+    assert_eq!(sided.triangles.len(), 4, "a twin pair that bounds an area stays");
 }
 
 
