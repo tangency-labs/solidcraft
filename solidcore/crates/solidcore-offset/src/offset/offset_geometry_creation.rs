@@ -13811,6 +13811,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.offset_failure(), Some(&OffsetFailure::LocalFaceNotListed));
         assert_eq!(e.upstream_status(), Some(SM_ERR));
-        assert_eq!(e.kind(), crate::error::ErrorKind::InvalidInput);
+        assert_eq!(e.kind(), crate::error::ErrorKind::StageFailed);
+        assert!(e.is_defect(), "{e}");
     }
 }

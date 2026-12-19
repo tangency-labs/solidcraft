@@ -326,7 +326,7 @@ impl RemovalStop {
             Self::SideEdgeDropStopped => ErrorKind::NotConverged,
             Self::SideExtensionNotFound => ErrorKind::NotFound,
             Self::TangentIntersectionNotFound => ErrorKind::NotFound,
-            Self::UvTrimNotMade => ErrorKind::Missing,
+            Self::UvTrimNotMade => ErrorKind::InvalidInput,
             Self::VertexNotGiven => ErrorKind::InvalidInput,
             Self::VertexNotOnEdge => ErrorKind::InvalidInput,
         }

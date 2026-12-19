@@ -587,6 +587,7 @@ impl BooleanFailure {
             Self::DegenerateCurveOnEdges
             | Self::EdgeListLimit { .. }
             | Self::FaceListLimit { .. }
+            | Self::CoincidentFacesNotSettled { .. }
             | Self::IntersectionCurveNotCopyable
             | Self::FaceLoopsTouch
             | Self::ScrewWallEdgeRun { .. } => ErrorKind::Unsupported,
@@ -599,9 +600,7 @@ impl BooleanFailure {
             | Self::TreeOperatorWithoutOperands
             | Self::UnknownTreeOperator { .. } => ErrorKind::InvalidInput,
             Self::EntityMissing { .. } => ErrorKind::Missing,
-            Self::VertexPairNotDropped { .. } | Self::CoincidentFacesNotSettled { .. } => {
-                ErrorKind::NotConverged
-            }
+            Self::VertexPairNotDropped { .. } => ErrorKind::NotConverged,
         }
     }
 }
@@ -995,7 +994,7 @@ mod tests {
             (
                 F::CoincidentFacesNotSettled { passes: 4 },
                 SM_ERR,
-                K::NotConverged,
+                K::Unsupported,
             ),
         ];
         for (failure, status, kind) in cases {
