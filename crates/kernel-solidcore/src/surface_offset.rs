@@ -85,6 +85,24 @@ mod tests {
         b.edge_count()
     }
 
+    /// A sheet of two planes 40 high meeting at 5e-4 rad (-50..0 along x, then 50 on at that
+    /// angle) offset face by face sews its two offsets along their shared edge again: 2 faces, 7
+    /// edges, as the sheet. The stitch's check runs on the result as the stitch made it; checked
+    /// after the export that proves its history (#28985), the edge's ends fell outside the face's
+    /// domain (SMLib's Test #70 to #72) and this valid offset was refused (#32959).
+    #[test]
+    fn a_sheet_kinked_a_hair_offsets_face_by_face() {
+        use solidcore_record::{Plane, Seg2, Vec2};
+        let psi: f64 = 5e-4;
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+        let pts = [(-50.0, 0.0), (0.0, 0.0), (50.0 * psi.det_cos(), 50.0 * psi.det_sin())];
+        let segs: Vec<Seg2> = pts.windows(2).map(|w| Seg2::Line { a: Vec2::new(w[0].0, w[0].1), b: Vec2::new(w[1].0, w[1].1) }).collect();
+        let near = crate::surfaces::extrude_sheet(&plane, &[segs], 0.0, 40.0).unwrap();
+        assert_eq!((near.face_count(), edges(&near)), (2, 7));
+        let out = offset_surface(&near, &[0, 1], 2.0, 0.01).unwrap();
+        assert_eq!((out.face_count(), edges(&out)), (2, 7));
+    }
+
     /// Planes move exactly: a box's top 5 up is a 10 × 10 square at z = 15. Two faces across a
     /// sharp edge come apart (8 edges, none shared); a zero distance copies.
     #[test]
@@ -299,18 +317,6 @@ mod tests {
     /// 5e-4 rad, under the tangency angle), take today's path: extended gives apart's body. So do
     /// several components none of which turns (the block's top and bottom; three faces apart),
     /// offset together as apart offsets them.
-    /// A sheet of two planes meeting at 5e-4 rad (`near` below) offset face by face sews its two
-    /// offsets along their shared edge again. The stitch's check runs on the result as the stitch
-    /// made it: checked after the export that proves its history, the edge's ends fall outside
-    /// the face's domain (SMLib's Test #70 to #72) and a valid offset was refused.
-    #[test]
-    fn a_sheet_kinked_a_hair_offsets_face_by_face() {
-        let psi: f64 = 5e-4;
-        let near = extruded(&[vec![(-50.0, 0.0), (0.0, 0.0), (50.0 * psi.det_cos(), 50.0 * psi.det_sin())]]);
-        let out = offset_surface(&near, &[0, 1], 2.0, 0.01).unwrap();
-        assert_eq!((out.face_count(), edges(&out)), (2, 7));
-    }
-
     #[test]
     fn extended_corners_leave_single_and_smooth_faces_as_they_were() {
         use solidcore_record::{Plane, Seg2, Vec2};
