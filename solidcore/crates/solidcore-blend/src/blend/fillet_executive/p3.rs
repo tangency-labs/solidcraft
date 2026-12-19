@@ -706,11 +706,15 @@ pub struct FilletExecutive<O> {
     /// rail runs off its face across convex rims is trimmed by the planar walls beyond them
     /// (`FilletSession::set_concave_overflow_trim`).
     pub concave_overflow_trim: bool,
-    /// A lone round bigger than a face beside its edge keeps that face's far edge, ending on
-    /// it, where it rolled past it on the face continued and swallowed it (#30466); off (the
-    /// default, so a session nobody asks rolls past, as designs saved before the option do):
-    /// rolls past (`FilletSession::set_keep_edges`).
+    /// A round bigger than a face beside its edge keeps that face's far edge, ending on it,
+    /// where it rolled past it on the face continued and swallowed it (#30466, of several
+    /// rounds #30568); off (the default, so a session nobody asks rolls past, as designs saved
+    /// before the option do): rolls past (`FilletSession::set_keep_edges`).
     pub keep_edges: bool,
+    /// Not upstream (`false` from the constructor): set where a round of the session ends on
+    /// the body's outline, keeping an edge past its face
+    /// (`FilletSession::kept_edges_on_outline`).
+    pub kept_edges_on_outline: bool,
     /// Not upstream (`false` from the constructor): set by `choose_cliff_overflow`
     /// when a blend's rails took the trim of [`Self::concave_overflow_trim`]
     /// (`FilletSession::took_concave_overflow_trim`).

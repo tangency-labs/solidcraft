@@ -967,12 +967,17 @@ leaned into a cone. Along a
 straight edge the round is still an exact cylinder of the asked radius, its axis `r` from the kept
 face and `r` from the rim.
 
-This is built for a lone round along a straight edge between planes, or along a circular edge
+This is built for a round along a straight edge between planes, or along a circular edge
 between a plane square to its axis and a coaxial cylinder, whose ends are cut by planes
-(`crate::blend::fillet_outline`). A round that passes the rim within the tolerance, or whose rail
-stays on its wall, a round wider than both its faces (no ball tangent to one face and through
-the other's rim), and every other configuration (a round of several, curved end faces) is trimmed
-at its crease as above. Tests: `round_past_its_wall_on_the_continued_wall.rs`.
+(`crate::blend::fillet_outline`), alone or with others (#30568): each round of a blend of several
+edges rolls on its own supports, and two that meet at a corner meet as their solvers then meet (a
+block's top edges rounded together meet in a mitre). A blend of several edges that keeps an edge
+and then fails is built again rolling past, as it was built before the choice, so keeping edges
+refuses nothing that built. A round that passes the rim within the tolerance, or whose rail stays
+on its wall, a round wider than both its faces (no ball tangent to one face and through the other's
+rim), and every other configuration (curved end faces) is trimmed at its crease as above. Tests:
+`round_past_its_wall_on_the_continued_wall.rs`, `blend.rs`
+`keep_edges_of_several_rounds`.
 
 A convex chamfer whose rail runs off its face into the body's material, past the top edge of a wall
 that hangs from the face, is built as if the face went on: the face is continued along its plane

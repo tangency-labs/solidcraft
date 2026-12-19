@@ -12523,10 +12523,10 @@ fn rolling_past_the_side_of_a_thin_tilted_disc_takes_the_side_off_whole() {
 }
 
 /// [`solidcore_ops::edges_kept`] counts each blend that takes [`EdgeOverflow::KeepEdges`]: a
-/// round of one of the block's top edges asked to keep edges (the default) takes it; the same
-/// round asked to roll past, and a round of two top edges asked to keep them, do not (a blend of
-/// several edges rolls past whatever is asked). A caller reads an unchanged count as the blends
-/// having run as rolling past runs them.
+/// round of one of the block's top edges asked to keep edges (the default) takes it, and so does
+/// a round of two top edges (rounds of several edges keep edges too, #30568); the same round
+/// asked to roll past does not. A caller reads an unchanged count as the blends having run as
+/// rolling past runs them.
 #[test]
 fn edges_kept_counts_the_blends_that_keep_edges() {
     rig_fixes();
@@ -12555,7 +12555,7 @@ fn edges_kept_counts_the_blends_that_keep_edges() {
     let back = [15.0, 20.0, 10.0];
     assert_eq!(rounded(&[front], BlendOptions::default()), 1);
     assert_eq!(rounded(&[front], rolling), 0);
-    assert_eq!(rounded(&[front, back], BlendOptions::default()), 0);
+    assert_eq!(rounded(&[front, back], BlendOptions::default()), 1);
 }
 
 /// A [`Turn::MitreFirst`] round refused where no session came to a Turn corner is not built again
@@ -30160,5 +30160,79 @@ fn a_cavity_walls_foot_rounded_past_a_pocket_touching_it_runs_on_across_the_pock
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
         let (got, want) = (volume(&b) - before, added(r));
         assert!(rel(got, want) < 1e-9, "r {r}: {got} vs {want}");
+    }
+}
+
+/// Rounds of several of a block's top edges keep the edges past the walls they are bigger than
+/// (tangency-labs/solidcraft#30568), as a lone round does (#30466): each ball stays tangent to
+/// the top and passes through its wall's bottom edge, and two such rounds meet in a mitre.
+mod keep_edges_of_several_rounds {
+    use super::*;
+
+    /// The block, 40 x 30 x 10.
+    const L: f64 = 40.0;
+    const W: f64 = 30.0;
+    const H: f64 = 10.0;
+
+    /// For a round of radius `r` on a top edge whose wall is `H` tall: the section it takes
+    /// off, per unit of the edge's length, and the material two such rounds meeting square at a
+    /// top corner take off both (their mitre).
+    ///
+    /// The ball is tangent to the top, so its centre is at height `H - r`, and passes through
+    /// the bottom edge, so its centre lies `dc = sqrt(r^2 - (r - H)^2)` in from the wall. At `d` in from the wall (`d < dc`) the
+    /// round stands `f(d) = r - sqrt(r^2 - (dc - d)^2)` below the top, so the section is
+    /// `A = integral of f over [0, dc] = r dc - I0`, `I0 = integral of sqrt(r^2 - u^2) over
+    /// [0, dc] = (dc/2)(r - H) + (r^2/2) asin(dc / r)`. Two rounds square at a corner take
+    /// `max(f(x), f(y))` there where each alone takes `f(x)` and `f(y)`, so the corner gives
+    /// back `C = integral over [0, dc]^2 of min(f(x), f(y)) = 2 integral of t f(t)`, `f`
+    /// falling: `C = 2 (dc (r dc - I0) - (r dc^2 / 2 - I1))`, `I1 = integral of
+    /// u sqrt(r^2 - u^2) = (r^3 - (r - H)^3) / 3`.
+    fn section_and_corner(r: f64) -> (f64, f64) {
+        let dc = (r * r - (r - H) * (r - H)).sqrt();
+        let i0 = dc / 2.0 * (r - H) + r * r / 2.0 * det::asin(dc / r);
+        let i1 = (r * r * r - (r - H) * (r - H) * (r - H)) / 3.0;
+        let a = r * dc - i0;
+        let c = 2.0 * (dc * (r * dc - i0) - (r * dc * dc / 2.0 - i1));
+        (a, c)
+    }
+
+    #[test]
+    fn rounds_of_several_top_edges_bigger_than_the_walls_keep_their_bottom_edges() {
+        rig_fixes();
+        let top = [
+            [L / 2.0, 0.0, H],
+            [L, W / 2.0, H],
+            [L / 2.0, W, H],
+            [0.0, W / 2.0, H],
+        ];
+        for r in [12.0, 15.0] {
+            let (a, c) = section_and_corner(r);
+            for (picks, want) in [
+                (vec![top[0], top[2]], L * W * H - 2.0 * L * a),
+                (vec![top[0], top[1]], L * W * H - (L + W) * a + c),
+                (top.to_vec(), L * W * H - 2.0 * (L + W) * a + 4.0 * c),
+            ] {
+                let b = make_box([0.0; 3], [L, W, H]).unwrap();
+                let picked: Vec<usize> = picks.iter().map(|&p| edge_at(&b, p)).collect();
+                let radii = vec![r; picked.len()];
+                blend(&b, Blend::Round, &picked, &radii, &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("r {r}, {} edges: {e:?}", picks.len()));
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+                let got = volume(&b);
+                assert!(
+                    rel(got, want) < 1e-9,
+                    "r {r}, {} edges: {got} vs {want}",
+                    picks.len()
+                );
+                // the bottom edges are kept: the bottom is the whole 40 x 30 rectangle
+                let (rec, _) = b.to_record().unwrap();
+                let bottom = rec
+                    .vertices
+                    .iter()
+                    .filter(|v| v.point[2].abs() < 1e-9)
+                    .count();
+                assert_eq!(bottom, 4, "r {r}, {} edges", picks.len());
+            }
+        }
     }
 }

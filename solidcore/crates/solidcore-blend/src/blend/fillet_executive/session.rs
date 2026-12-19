@@ -3881,6 +3881,15 @@ impl<'target> FilletSession<'target> {
         self.executive.concave_overflow_trim = on;
     }
 
+    /// Not upstream (#30568): whether a round of this session ended on the body's outline,
+    /// keeping an edge past a face it is bigger than (`Self::set_keep_edges` on, and a support
+    /// taken in its place): a caller whose blend of several edges then failed builds it again
+    /// rolling past, as it built before the choice.
+    #[must_use]
+    pub fn kept_edges_on_outline(&self) -> bool {
+        self.executive.kept_edges_on_outline
+    }
+
     /// Whether a lone round bigger than a face beside its edge keeps that face's far edge
     /// (`true`: the ball touches the edge and stays tangent to the other face,
     /// [`crate::blend::fillet_outline`]) or rolls past it on the face continued and is trimmed

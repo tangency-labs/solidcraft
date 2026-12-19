@@ -1053,7 +1053,7 @@
     "ui.fillet_drop_missing_edges": "Porzuć brakujące krawędzie i zastosuj",
     "ui.fillet_flip_sides": "Zamień strony",
     "ui.fillet_flip_sides_tip": "Zamienia, która ściana dostaje Odległość 1, a która Odległość 2. Odległość 1 zaczyna się na ścianie zwróconej bardziej ku górze.",
-    "ui.fillet_keep_edges_not_yet": "Jeszcze nie dla zaokrągleń zmiennych, o stałej cięciwie ani krzywiznowych, zmniejszonego lub zwężanego promienia, ani dla kilku krawędzi naraz: te na razie przechodzą poza krawędź.",
+    "ui.fillet_keep_edges_not_yet": "Jeszcze nie dla zaokrągleń zmiennych, o stałej cięciwie ani krzywiznowych, ani zmniejszonego lub zwężanego promienia: te na razie przechodzą poza krawędź.",
     "ui.fillet_keep_edges_tip": "Zaokrąglenie większe niż sąsiadująca ściana kończy się na dalszej krawędzi tej ściany, więc krawędź i ściana za nią zostają na miejscu. Wyłączone: zaokrąglenie przechodzi poza krawędź i ją pochłania, tak jak zaokrąglenia robione przed tą opcją.",
     "ui.fillet_missing_edge": "Brakująca krawędź w ({point})",
     "ui.fillet_missing_edges": "Zapisane krawędzie, które już nie istnieją: {count}. Są na czerwono na górze listy Krawędzie. Usuń je stamtąd albo porzuć wszystkie i zastosuj.",

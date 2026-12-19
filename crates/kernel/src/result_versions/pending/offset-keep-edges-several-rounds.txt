@@ -1,0 +1,1 @@
+offset: a put-back blend of several rounds bigger than a face beside them keeps that face's far edge (#30568)
