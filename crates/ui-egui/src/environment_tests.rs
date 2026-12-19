@@ -104,7 +104,8 @@ fn create_form_from_the_model_tab_makes_a_solid_and_from_the_surface_tab_a_surfa
         let (commands, _) = crate::workspace::layout(tab, panel, &specs).unwrap();
         assert!(commands.iter().any(|c| c.id == "form.prototype.create"), "Create Form is on {tab} > {panel}");
     }
-    for (tab, made) in [("MODEL", solidcraft_engine::doc::forms::FormResult::Solid), ("SURFACE", solidcraft_engine::doc::forms::FormResult::Surface)] {
+    for (tab, made) in [("MODEL", solidcraft_engine::doc::forms::FormResult::Solid), ("SURFACE", solidcraft_engine::doc::forms::FormResult::Surface)]
+    {
         let mut h = Harness::new();
         h.app.home.open = false;
         h.app.ui.tab = tab.into();

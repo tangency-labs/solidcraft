@@ -1591,7 +1591,8 @@ mod tests {
             let state = s.model.state();
             let body = state.bodies.iter().find(|b| b.feature == id).unwrap().body.clone();
             let crate::doc::FeatureKind::Form { definition, .. } = &s.doc.feature(id).unwrap().kind else { panic!() };
-            (s, id, body, definition.result)
+            let saved = definition.result;
+            (s, id, body, saved)
         };
         let (_, _, solid, saved) = finish("solid");
         assert_eq!(saved, Some(FormResult::Solid));
