@@ -2429,15 +2429,23 @@ impl FilletBrep {
         // faces are stitched (`squeeze_small_edges`): its two ends become one vertex and no
         // edge is left to match. It maps to none, as a degenerate one does above, where the
         // whole of it lies within that vertex's tolerance: the points whose hull holds the
-        // curve, each with its error bound, not samples of it.
-        if let Some(hull) = curve_3d.piece_hull_points(&ivl) {
-            for &v in fillet_brep.vertex_list() {
-                let vertex = fillet_brep.vertex(v)?;
-                if hull
-                    .iter()
-                    .all(|&(p, err)| p.distance(vertex.point) + err <= vertex.tolerance)
-                {
-                    return Ok(());
+        // curve, each with its error bound, not samples of it. Only for an edge whose ends lie
+        // more than the zone tolerance apart, the ones the face builder makes edges of their
+        // own (`make_face_with_curves`); a shorter one, such as a chamfer's rail collapsed onto
+        // an axis, still matches none and is refused as before.
+        let ends_apart = curve_3d
+            .evaluate_point(k, ivl.min())?
+            .distance(curve_3d.evaluate_point(k, ivl.max())?);
+        if ends_apart > fillet_brep.tolerance() {
+            if let Some(hull) = curve_3d.piece_hull_points(&ivl) {
+                for &v in fillet_brep.vertex_list() {
+                    let vertex = fillet_brep.vertex(v)?;
+                    if hull
+                        .iter()
+                        .all(|&(p, err)| p.distance(vertex.point) + err <= vertex.tolerance)
+                    {
+                        return Ok(());
+                    }
                 }
             }
         }
