@@ -7,6 +7,7 @@ use std::f64::consts::TAU;
 #[cfg(test)]
 use std::f64::consts::{FRAC_PI_2, PI};
 
+use crate::rational_piece::Homogeneous;
 use crate::sketch::{MIN_POSITIVE, bezier_controls as bez, casteljau};
 use cad_values::{Loop2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Region2, Seg2, Vec2};
 
@@ -1400,24 +1401,40 @@ pub(crate) struct PolylineBounds {
     pub capped: bool,
 }
 
-/// Bounds on a rational piece's length and area term from its polyline at `tol`
-/// ([`crate::sketch::rational_parts`]), which hold whether or not the polyline met the tolerance
-/// (#34064). Each chord's arc is the part of the curve between its ends, a rational piece of its
-/// own (de Casteljau on the homogeneous controls), of weights > 0, so each step of its subdivision
-/// moves every control point onto its leg of the control polygon (cuts a corner), and the curve is
-/// the limit of the polygons, inside the hull of their controls:
+/// Bounds on a rational piece's length and area term from its polyline at `tol`: the parts of
+/// [`crate::sketch::rational_parts`], each in its chords evenly in its own parameter. The bounds
+/// hold whether or not the polyline met the tolerance (#34064), and include their rounding.
+///
+/// Each chord's arc is the part of the curve between its ends, a rational piece of its own, of
+/// weights > 0, so each step of its subdivision moves every control point onto its leg of the
+/// control polygon (cuts a corner), and the curve is the limit of the polygons, inside the hull of
+/// their controls:
 /// - the arc is no shorter than its chord and no longer than its control polygon (corner cuts
 ///   never lengthen a polygon, and length can only drop in the limit), so the length lies between
 ///   the chords' sum and the sum of the arcs' control polygons;
-/// - the area term less the chord's `½ a × b` is `½ ∫ (C − a) × C′`. With `u` along the chord and
-///   `v` across it from `a` (`v` is 0 at both ends), that is `∫ u v′ = −∫ v u′` (by parts), at most
-///   `max |v| · ∫ |u′|` in size: `max |v|` is at most the farthest control's distance from the
-///   chord's line, and `∫ |u′|` (the swing of `u`) at most the swing `Σ |Δu|` of the controls' `u`
-///   (corner cuts never add to it), the chord's length when they run in order along it.
+/// - the area term less the chord's `½ a × b` is `½ ∫ (C − a) × C′`. With `u` along a unit `e` and
+///   `v` across it from `a`, that is `½ [u v] − ∫ v u′` (by parts; `u` is 0 at `a`), so at most
+///   `½ |u(z) v(z)| + max |v| · ∫ |u′|` in size. For `e` along the chord, `v(z)` is 0; `max |v|` is
+///   at most the farthest control's distance from the chord's line, and `∫ |u′|` (the swing of
+///   `u`) at most the swing `Σ |Δu|` of the controls' `u` (corner cuts never add to it), the
+///   chord's length when they run in order along it.
 ///
-/// Up to rounding (each arc's controls are a few de Casteljau steps from the piece's).
+/// Rounding. The piece is read about its first control `o` (its area term is `½ o × z` of its
+/// ends plus the area term about `o`), so `R`, the controls' largest distance from `o`, bounds
+/// every point the bounds read. Each arc's controls are blossom values: `n` de Casteljau steps on
+/// the homogeneous controls with the arc's end parameters, so the arcs of a part share their ends
+/// exactly and tile the part's exact curve. Every step is a mix of weights > 0 and rounds the
+/// homogeneous point by at most 3ε of its own size (a plane coordinate's error at most `3ε · R`
+/// times the weight). The parts come from at most 48 balanced halvings, each `n` steps at ½ plus a
+/// division, a product and a rescaling of the weights (each weight's relative error growing by at
+/// most `(n + 6)ε`, which moves the curve's points by at most that times `2R`). So each arc's
+/// control lies within `δ = 2 · (49 (2n + 6) + 3n + 4) · ε · R` of the exact arc's, ε being
+/// [`f64::EPSILON`] (twice the unit rounding, which covers the second-order terms). Moved by `δ`,
+/// a chord shrinks by at most `2δ` and a control polygon grows by at most `2nδ`; the shoelace term
+/// moves by at most `R δ` plus its products' rounding; `max |v|` grows by at most `3δ`, the swing by
+/// at most `3nδ`, and `v(z)` with `e` along the computed chord is at most `3δ`. The sums of `N`
+/// terms round by at most `N ε` of the sum of their sizes.
 pub(crate) fn polyline_bounds(seg: &Seg2, tol: f64) -> PolylineBounds {
-    use crate::rational_piece::{casteljau, homogeneous};
     let mut b = PolylineBounds {
         length: (0.0, 0.0),
         area: 0.0,
@@ -1427,36 +1444,47 @@ pub(crate) fn polyline_bounds(seg: &Seg2, tol: f64) -> PolylineBounds {
     let Seg2::Rational { n, ref p, ref w } = *seg else {
         return b;
     };
+    let degree = usize::from(n).clamp(1, MAX_BEZIER_DEGREE);
+    let (o, z) = (p.first().copied(), p.get(degree).copied());
+    let (Some(o), Some(z)) = (o, z) else {
+        return b;
+    };
+    let mut local = *p;
+    for q in local.iter_mut().take(degree + 1) {
+        *q = *q - o;
+    }
+    let r = local
+        .iter()
+        .take(degree + 1)
+        .map(|q| q.len())
+        .fold(0.0, f64::max);
+    let eps = f64::EPSILON;
+    let nf = degree as f64;
+    let delta = 2.0 * (49.0 * (2.0 * nf + 6.0) + 3.0 * nf + 4.0) * eps * r;
     let (parts, capped) =
-        crate::sketch::rational_parts(&crate::rational_piece::balanced(n, p, w), tol);
+        crate::sketch::rational_parts(&crate::rational_piece::balanced(n, &local, w), tol);
     b.capped = capped;
+    let (mut chords, mut polygons, mut shoelace, mut sizes, mut slack) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    let mut count = 0.0;
     for (piece, k) in parts {
         let Seg2::Rational { n, ref p, ref w } = piece else {
             continue;
         };
-        let h = homogeneous(n, p, w);
+        let h = crate::rational_piece::homogeneous(n, p, w);
         for i in 0..k {
             let (t0, t1) = (i as f64 / k as f64, (i + 1) as f64 / k as f64);
-            let upto = if i + 1 == k {
-                h.clone()
-            } else {
-                casteljau(&h, t1).1
-            };
-            let arc = if i == 0 {
-                upto
-            } else {
-                casteljau(&upto, t0 / t1).2
-            };
-            let q: Vec<Vec2> = arc
-                .iter()
-                .map(|[x, y, weight]| Vec2::new(x / weight, y / weight))
+            let q: Vec<Vec2> = (0..h.len())
+                .map(|j| {
+                    let [x, y, weight] = blossom(&h, t0, t1, j);
+                    Vec2::new(x / weight, y / weight)
+                })
                 .collect();
-            let (Some(&a), Some(&z)) = (q.first(), q.last()) else {
+            let (Some(&a), Some(&last)) = (q.first(), q.last()) else {
                 continue;
             };
-            let chord = a.dist(z);
+            let chord = a.dist(last);
             let e = if chord > 0.0 {
-                (z - a) * (1.0 / chord)
+                (last - a) * (1.0 / chord)
             } else {
                 Vec2::new(1.0, 0.0)
             };
@@ -1470,13 +1498,50 @@ pub(crate) fn polyline_bounds(seg: &Seg2, tol: f64) -> PolylineBounds {
             for x in &q {
                 across = across.max(e.cross(*x - a).abs());
             }
-            b.length.0 += chord;
-            b.length.1 += polygon;
-            b.area += 0.5 * a.cross(z);
-            b.area_slack += across * swing;
+            let term = 0.5 * a.cross(last);
+            chords += chord - 2.0 * delta;
+            polygons += polygon + 2.0 * nf * delta;
+            shoelace += term;
+            sizes += term.abs();
+            slack += (across + 3.0 * delta) * (swing + 3.0 * nf * delta)
+                + (chord + 3.0 * delta) * 2.0 * delta
+                + r * delta
+                + eps * (a.x * last.y).abs()
+                + eps * (a.y * last.x).abs();
+            count += 1.0;
         }
     }
+    let ends = 0.5 * o.cross(z);
+    let ends_rounding = eps * ((o.x * z.y).abs() + (o.y * z.x).abs());
+    b.length = (
+        chords.max(0.0) * (1.0 - (count + 3.0) * eps),
+        polygons * (1.0 + (count * nf + 3.0) * eps),
+    );
+    b.area = ends + shoelace;
+    b.area_slack = (slack + ends_rounding) * (1.0 + (count + 3.0) * eps)
+        + (count + 3.0) * eps * (sizes + b.area.abs());
     b
+}
+
+/// The blossom of the homogeneous controls `h` at `a` (`n − j` times) and `b` (`j` times): the
+/// `j`-th homogeneous control of the piece's part from `a` to `b`. De Casteljau's steps, at `a`
+/// first and then at `b`, so the part's first control (all at `a`) is the point at `a` exactly as
+/// the part before it ends there.
+fn blossom(h: &[Homogeneous], a: f64, b: f64, j: usize) -> Homogeneous {
+    let steps = h.len().saturating_sub(1);
+    let mut row = h.to_vec();
+    for step in 0..steps {
+        let t = if step + j < steps { a } else { b };
+        let u = 1.0 - t;
+        row = row
+            .windows(2)
+            .map(|x| match x {
+                [[x0, y0, w0], [x1, y1, w1]] => [x0 * u + x1 * t, y0 * u + y1 * t, w0 * u + w1 * t],
+                _ => [0.0; 3],
+            })
+            .collect();
+    }
+    row.first().copied().unwrap_or([0.0; 3])
 }
 
 /// How many 5-point rules [`integrate_pieces`] may spend on one piece: past it the integral is
@@ -1866,18 +1931,17 @@ pub(crate) mod tests {
     /// point less `c`, `C × C′ = c × D′ + D × D′`, and `D × D′ = 10²θ′` on the circle;
     /// `c × ((0, 10) − (10, 0)) = 3 · 10 − (−2)(−10) = 10`). With chords about 5π / 4096 long the
     /// bounds are tight: an arc's control polygon outruns it by `O(h³/R²)` and its area slack is
-    /// `O(h³/R)`, so both widths stay under 1e-5. The slack of 1e-12 is rounding.
+    /// `O(h³/R)`, so both widths stay under 1e-5. The bounds carry their own rounding. The spiked
+    /// piece is checked against its converged integral, which is good to about 1e-13 of its scale
+    /// (the slack of 1e-9).
     #[test]
     fn the_polyline_bounds_hold_where_the_chords_run_out() {
         let s = crowded_quarter_circle();
         let b = polyline_bounds(&s, 1e-9);
         assert!(b.capped, "{b:?}");
         let (length, area) = (5.0 * PI, 5.0 + 25.0 * PI);
-        assert!(
-            b.length.0 - 1e-12 <= length && length <= b.length.1 + 1e-12,
-            "{b:?}"
-        );
-        assert!((area - b.area).abs() <= b.area_slack + 1e-12, "{b:?}");
+        assert!(b.length.0 <= length && length <= b.length.1, "{b:?}");
+        assert!((area - b.area).abs() <= b.area_slack, "{b:?}");
         assert!(
             b.length.1 - b.length.0 < 1e-5 && b.area_slack < 1e-5,
             "{b:?}"
@@ -1900,6 +1964,37 @@ pub(crate) mod tests {
             b.length.1 - b.length.0 < 1e-3 && b.area_slack < 1e-2,
             "{b:?}"
         );
+    }
+
+    /// The review's straight cubic far from the origin: controls `(F + i, F + i + 1)` for `i` in
+    /// 0…3, weights 1, 2, 2, 1, `F = 1e8`, at a tolerance of 1000 (two chords). The curve is the
+    /// segment from `(F, F + 1)` to `(F + 3, F + 4)`, so its length is `3√2` and its area term
+    /// `½ a × b = ½ (F (F + 4) − (F + 1)(F + 3)) = −1.5` for every `F`. Read in absolute
+    /// coordinates, each product is about 1e16, where a double's step is 2, and the shoelace sum
+    /// came out −2 with no slack. About the first control, only `½ a × b` of the ends meets those
+    /// products, and its rounding is in the slack: both intervals hold the true values, and at
+    /// `F = 0` they are tight.
+    #[test]
+    fn the_polyline_bounds_hold_far_from_the_origin() {
+        for f in [1e8, 0.0] {
+            let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+            for (i, q) in p.iter_mut().take(4).enumerate() {
+                let i = i as f64;
+                *q = Vec2::new(f + i, f + i + 1.0);
+            }
+            w[..4].copy_from_slice(&[1.0, 2.0, 2.0, 1.0]);
+            let s = Seg2::Rational { n: 3, p, w };
+            let b = polyline_bounds(&s, 1000.0);
+            let length = 3.0 * 2f64.sqrt();
+            assert!(b.length.0 <= length && length <= b.length.1, "{f}: {b:?}");
+            assert!((b.area + 1.5).abs() <= b.area_slack, "{f}: {b:?}");
+            if f == 0.0 {
+                assert!(
+                    b.length.1 - b.length.0 < 1e-9 && b.area_slack < 1e-9,
+                    "{b:?}"
+                );
+            }
+        }
     }
 
     fn square(x: f64, y: f64, size: f64) -> Loop2 {
