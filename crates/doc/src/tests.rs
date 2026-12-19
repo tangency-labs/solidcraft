@@ -526,6 +526,7 @@ fn boundary_fill_classifies_cells_on_exact_surfaces() {
         .add_feature(
             FeatureKind::BoundaryFill {
                 tools: vec![BodyName(tool)],
+                tool_features: Vec::new(),
                 planes: Vec::new(),
                 cells: vec![Position(Vec3::new(0.0, 0.0, 5.0))],
                 operation: Operation::NewBody,
@@ -792,6 +793,7 @@ fn plate_doc() -> (Document, u64) {
     doc.add_feature(
         FeatureKind::Extrude {
             thin: None,
+            target_features: Vec::new(),
             sketch: crate::SketchId(s),
             profiles: ProfileSel::All,
             extent: Extent {
@@ -916,6 +918,7 @@ fn an_outline_closed_by_point_on_curve_tangent_joints_extrudes() {
     doc.add_feature(
         FeatureKind::Extrude {
             thin: None,
+            target_features: Vec::new(),
             sketch: crate::SketchId(s),
             profiles: ProfileSel::All,
             extent: Extent {
@@ -1681,6 +1684,7 @@ fn a_cut_that_takes_a_whole_body_away_says_so() {
         extent: serde_json::from_value(serde_json::json!({"distance": "4"})).unwrap(),
         operation: Operation::Cut,
         targets: vec![],
+        target_features: vec![],
     };
     let whole = doc.add_feature(extrude, Some("Whole")).unwrap();
     let part = doc
@@ -1798,6 +1802,7 @@ fn a_boundary_fill_removing_its_tools_does_not_say_the_cut_removes_them() {
         .add_feature(
             FeatureKind::BoundaryFill {
                 tools: vec![BodyName("Rod".into())],
+                tool_features: Vec::new(),
                 planes: Vec::new(),
                 cells: vec![Position(Vec3::new(0.0, 0.0, 5.0))],
                 operation: Operation::Cut,
@@ -2756,6 +2761,7 @@ fn a_coil_follows_its_sketch() {
             end_cut: Default::default(),
             operation: Operation::NewBody,
             targets: Vec::new(),
+            target_features: Vec::new(),
         },
         None,
     )
@@ -2846,6 +2852,7 @@ fn box_fillet_cut_timeline() {
     doc.add_feature(
         FeatureKind::Extrude {
             thin: None,
+            target_features: Vec::new(),
             sketch: crate::SketchId(s2),
             profiles: ProfileSel::Points { points: vec![Vec2::new(20.0, 15.0)] },
             extent: Extent {
@@ -2912,6 +2919,7 @@ fn errors_are_reported_not_fatal() {
             angle: "90 deg".into(),
             operation: Operation::NewBody,
             targets: vec![],
+            target_features: Vec::new(),
             angle2: None,
             symmetric: false,
             convention: Default::default(),
@@ -3358,6 +3366,7 @@ fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
         .add_feature(
             FeatureKind::Move {
                 bodies: vec!["Seed".into()],
+                body_features: Vec::new(),
                 translate: [Expr::from("0"), Expr::from("40"), Expr::from("0")],
                 rotate_axis: None,
                 rotate_about: None,
@@ -3471,6 +3480,7 @@ fn primitives_and_combine() {
         FeatureKind::Combine {
             target: "Body1".into(),
             tools: vec!["Body2".into()],
+            tool_features: Vec::new(),
             operation: Operation::Cut,
             keep_tools: false,
             offset: None,
@@ -3488,6 +3498,57 @@ fn primitives_and_combine() {
     let st = m.state();
     assert_eq!(st.bodies.len(), 1);
     assert!(rel(measure(&st.bodies[0].body).unwrap().volume, 1000.0 - std::f64::consts::PI * 40.0) < 1e-3);
+}
+
+/// A cut To a curved face the profile does not lie over ends where it first meets that face's
+/// body and says why it takes nothing from it (#25529), with or without a taper and a second
+/// side: a tapered cut with a second distance said nothing. A plate, z 0 to 10, carries a dome
+/// of radius 8 about its top's middle; a circle 15 mm from the middle, drawn 30 mm up, lies over
+/// the plate and beside the dome, and is cut down To the dome.
+#[test]
+fn a_cut_to_a_face_beside_its_profile_says_why_with_any_taper_and_sides() {
+    let mut doc = Document::new("domed plate");
+    add_in(
+        &mut doc,
+        0,
+        "Plate",
+        serde_json::json!({"type": "box", "corner": ["-20", "-20", "0"], "length": "40", "width": "40", "height": "10", "operation": "new_body"}),
+    );
+    for f in doc.features.iter_mut().filter(|f| f.name == "Plate") {
+        f.body_names = vec!["Plate".into()];
+    }
+    add_in(&mut doc, 0, "Dome", serde_json::json!({"type": "sphere", "center": ["0", "0", "10"], "radius": "8", "operation": "join"}));
+    let mut sk = Sketch::new();
+    sk.add_circle(Vec2::new(15.0, 0.0), 1.0, None, None).unwrap();
+    let above = doc
+        .add_feature(
+            FeatureKind::Sketch {
+                plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "30".into() },
+                sketch: sk,
+            },
+            Some("Above"),
+        )
+        .unwrap();
+    for (case, extra) in [
+        ("straight", serde_json::json!({})),
+        ("tapered", serde_json::json!({"taper": "1 deg"})),
+        ("straight, two sides", serde_json::json!({"distance2": "5"})),
+        ("tapered, two sides", serde_json::json!({"taper": "1 deg", "distance2": "5"})),
+    ] {
+        let mut doc = doc.clone();
+        let mut extent = serde_json::json!({"direction": "negative", "distance": "40", "to": [0.0, 0.0, 18.0]});
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            extent[k] = v.clone();
+        }
+        let cut = serde_json::json!({"type": "extrude", "sketch": above, "profiles": {"type": "all"}, "extent": extent, "operation": "cut"});
+        let id = doc.add_feature(serde_json::from_value(cut).unwrap(), Some("Bore")).unwrap();
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        let r = m.result(id).unwrap();
+        assert!(r.error.is_none(), "{case}: {:?}", r.error);
+        let said = r.warning.as_deref().unwrap_or_default();
+        assert!(said.contains("the To face does not lie over the whole profile, so the cut ends where it first meets `Plate`"), "{case}: {said:?}");
+    }
 }
 
 /// A Join that leaves its body in separate pieces says so, and so does a Mirror or a Pattern of
@@ -3616,6 +3677,7 @@ fn copies_of_a_join_that_lands_apart_say_the_body_is_in_pieces() {
                         FeatureKind::Combine {
                             target: "Body1".into(),
                             tools: vec!["Body2".into()],
+                            tool_features: Vec::new(),
                             operation: Operation::Join,
                             keep_tools: false,
                             offset: None,
@@ -4492,6 +4554,7 @@ fn a_combine_leaves_out_a_tool_whose_feature_is_suppressed() {
             FeatureKind::Combine {
                 target: "Body1".into(),
                 tools: vec!["Body2".into(), "Body3".into()],
+                tool_features: Vec::new(),
                 operation: Operation::Join,
                 keep_tools: false,
                 offset: None,
@@ -4533,7 +4596,7 @@ fn a_combine_leaves_out_a_tool_whose_feature_is_suppressed() {
 /// A body of two pieces joined apart, split by a plane through both pieces: the split gives the
 /// halves of every piece, not the halves of one of them (#6738).
 #[test]
-fn a_split_of_a_body_of_two_pieces_gives_the_halves_of_both() {
+fn split_body_plane_trim_selects_one_of_two_disconnected_pieces_on_the_same_side() {
     let mut doc = Document::new("split two pieces");
     // One sketch, two squares 20 mm across and 30 mm apart.
     let mut sk = Sketch::new();
@@ -4555,6 +4618,7 @@ fn a_split_of_a_body_of_two_pieces_gives_the_halves_of_both() {
     doc.add_feature(
         FeatureKind::Extrude {
             thin: None,
+            target_features: Vec::new(),
             sketch: crate::SketchId(s),
             profiles: ProfileSel::All,
             extent: Extent {
@@ -4600,6 +4664,7 @@ fn a_split_of_a_body_of_two_pieces_gives_the_halves_of_both() {
         FeatureKind::Combine {
             target: "Body1".into(),
             tools: vec!["Body2".into()],
+            tool_features: Vec::new(),
             operation: Operation::Join,
             keep_tools: false,
             offset: None,
@@ -4618,11 +4683,13 @@ fn a_split_of_a_body_of_two_pieces_gives_the_halves_of_both() {
                 body: "Body1".into(),
                 plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "5".into() },
                 keep_name_at: None,
+                plane_trim: None,
                 tool: None,
                 tool_plane: false,
                 tool_sheet: Default::default(),
                 tool_faces: Vec::new(),
                 tool_bodies: Vec::new(),
+                tool_body_features: Vec::new(),
                 sketch: None,
                 line: None,
                 curves: Vec::new(),
@@ -4644,6 +4711,42 @@ fn a_split_of_a_body_of_two_pieces_gives_the_halves_of_both() {
         assert!(rel(*volume, 4000.0) < 1e-6, "{name}: {bodies:?}");
         assert_eq!(*lumps, 2, "{name}: {bodies:?}");
     }
+
+    let FeatureKind::Split { plane, plane_trim, .. } = &mut doc.feature_mut(split).unwrap().kind else { panic!("split body") };
+    *plane_trim = Some(PlaneTrim { planes: vec![plane.clone()], keep_piece: None });
+    m.evaluate(&doc);
+    assert!(m.result(split).unwrap().error.is_none(), "{:?}", m.result(split).unwrap().error);
+    let preview = m.state();
+    let choices = &preview.plane_trim_pieces[&split];
+    assert_eq!(choices.len(), 4);
+    assert_eq!(choices.iter().filter(|(_, piece)| piece.sides == [true]).count(), 2);
+    let piece = choices
+        .iter()
+        .find(|(name, piece)| piece.sides == [true] && preview.body(name).unwrap().body.exact_bounds().unwrap().min.x > 40.0)
+        .unwrap()
+        .1
+        .clone();
+    assert!(piece.at.is_some());
+
+    let FeatureKind::Split { plane_trim: Some(trim), .. } = &mut doc.feature_mut(split).unwrap().kind else { panic!("plane trim") };
+    trim.keep_piece = Some(piece);
+    let mut doc = Document::from_json(&doc.to_json()).unwrap();
+    m.evaluate(&doc);
+    assert!(m.result(split).unwrap().error.is_none(), "{:?}", m.result(split).unwrap().error);
+    let kept = m.state();
+    assert_eq!(kept.bodies.len(), 1);
+    let kept = kept.body("Body1").unwrap();
+    let bounds = kept.body.exact_bounds().unwrap();
+    assert!((bounds.min.x - 50.0).abs() < 1e-6 && (bounds.min.z - 5.0).abs() < 1e-6, "{bounds:?}");
+    assert!(rel(measure(&kept.body).unwrap().volume, 2000.0) < 1e-6);
+
+    let FeatureKind::Split { plane_trim: Some(PlaneTrim { keep_piece: Some(piece), .. }), .. } = &mut doc.feature_mut(split).unwrap().kind else {
+        panic!("plane trim with a selected piece")
+    };
+    piece.at = None;
+    m.evaluate(&doc);
+    assert!(m.result(split).unwrap().error.is_some());
+    assert_eq!(m.state().bodies[0].body.lumps().unwrap().len(), 2);
 }
 
 /// A square ring joined with an arm touching its outer corner along an edge and a hub apart in
@@ -4661,6 +4764,7 @@ fn a_join_splits_off_only_what_touches_along_an_edge() {
             FeatureKind::Combine {
                 target: "Body1".into(),
                 tools: vec!["Body3".into(), "Body2".into()],
+                tool_features: Vec::new(),
                 operation: Operation::Join,
                 keep_tools: false,
                 offset: None,
@@ -5098,6 +5202,7 @@ fn feature_kind_key_and_type_name_mappings() {
     assert_eq!(FeatureKind::type_name_to_kind_key("EdgeFlangeFeature"), Some("sheet_flange"));
     assert_eq!(FeatureKind::type_name_to_kind_key("RectangularPatternFeature"), Some("pattern"));
     assert_eq!(FeatureKind::type_name_to_kind_key("PathPatternFeature"), Some("pattern"));
+    assert_eq!(FeatureKind::type_name_to_kind_key("PartingDraftFeature"), Some("parting_draft"));
     assert_eq!(FeatureKind::type_name_to_kind_key("CircularPatternFeature"), Some("pattern"));
     assert_eq!(FeatureKind::type_name_to_kind_key("ExtrudeFeature"), Some("extrude"));
     assert_eq!(FeatureKind::type_name_to_kind_key("SplitBodyFeature"), Some("split"));
@@ -5123,6 +5228,7 @@ fn feature_kind_key_and_type_name_mappings() {
 fn an_extruded_ellipse_or_spline_is_one_wall_named_by_its_curve() {
     let extrude = |sketch: u64| FeatureKind::Extrude {
         thin: None,
+        target_features: Vec::new(),
         sketch: crate::SketchId(sketch),
         profiles: ProfileSel::All,
         extent: Extent {
@@ -5252,6 +5358,7 @@ fn a_revolved_spline_is_one_face_named_by_its_curve() {
                     angle: "360 deg".into(),
                     operation: Operation::NewBody,
                     targets: vec![],
+                    target_features: vec![],
                     angle2: None,
                     symmetric: false,
                     convention: Default::default(),
@@ -5331,6 +5438,7 @@ fn a_spline_end_a_hair_past_the_axis_revolves_as_one_named_face() {
                     angle: "360 deg".into(),
                     operation: Operation::NewBody,
                     targets: vec![],
+                    target_features: vec![],
                     angle2: None,
                     symmetric: false,
                     convention: Default::default(),
@@ -6777,6 +6885,7 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
                     a: crate::construct::GeoRef::Point { p: Vec3::new(0.0, 0.0, 0.0) },
                     b: crate::construct::GeoRef::Point { p: Vec3::new(0.0, 10.0, 0.0) },
                 },
+                reverse: false,
             },
             Some("AxisA"),
         )
@@ -6850,6 +6959,7 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
                 def: crate::construct::AxisDef::ThroughFace {
                     face: crate::construct::GeoRef::Face { at: Vec3::new(15.0, 0.0, 5.0), name: Some(cyl_face_name.clone()), body: None },
                 },
+                reverse: false,
             },
             Some("AxNamed"),
         )
@@ -6864,6 +6974,7 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
                     a: crate::construct::GeoRef::ConstructPoint { feature: pt_a.into() },
                     b: crate::construct::GeoRef::Point { p: Vec3::new(0.0, 0.0, 20.0) },
                 },
+                reverse: false,
             },
             Some("AxForeign"),
         )
@@ -6902,6 +7013,7 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
     let move_about = doc
         .add_feature(
             FeatureKind::Move {
+                body_features: Vec::new(),
                 bodies: vec!["BodyB".into()],
                 translate: ["0".into(), "0".into(), "0".into()],
                 rotate_axis: Some(Dir(Vec3::Z)),
@@ -7223,6 +7335,7 @@ fn capture_position_moved_component_sketch_same_and_foreign_axis_links_match_col
                     a: crate::construct::GeoRef::Point { p: Vec3::new(5.0, 0.0, 0.0) },
                     b: crate::construct::GeoRef::Point { p: Vec3::new(5.0, 10.0, 0.0) },
                 },
+                reverse: false,
             },
             Some("AxB"),
         )
@@ -7461,6 +7574,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
     let ext_to = doc
         .add_feature(
             FeatureKind::Extrude {
+                target_features: Vec::new(),
                 sketch: sk_to.into(),
                 profiles: ProfileSel::All,
                 extent: Extent {
@@ -7826,6 +7940,7 @@ fn extrude_start_offset_caps_are_named_consistently_across_rotations() {
         let _ = doc
             .add_feature(
                 FeatureKind::Extrude {
+                    target_features: Vec::new(),
                     thin: None,
                     sketch: crate::SketchId(sketch_id),
                     profiles: ProfileSel::All,
@@ -9136,6 +9251,7 @@ pub(crate) mod copy_lineage {
     fn moved(bodies: Vec<BodyName>, copy: bool) -> FeatureKind {
         FeatureKind::Move {
             bodies,
+            body_features: Vec::new(),
             translate: ["0".into(), "0".into(), "0".into()],
             rotate_axis: None,
             rotate_about: None,
@@ -9786,4 +9902,115 @@ fn a_patterned_hole_that_cuts_every_body_keeps_its_run_on_clear() {
     let want = block - 2.0 * std::f64::consts::PI * 2.1 * 2.1 * 10.0;
     let got = built_volume(&doc, "Block");
     assert!((got - want).abs() < 1e-6 * want, "block {got}, want {want}: its roof is kept");
+}
+
+/// #851's part made as one box less the wall's cylinder (the rig's
+/// `fillets/851-chamfer-knife-edge-tip-2-box-less-cylinder`): a plate x 0..TIP, y -R..0, 10 high,
+/// less the cylinder of radius R about (TIP, -R), whose wall runs out tangent into the back face
+/// y = 0 at the tip, a knife edge; that edge chamfered `d`, measured as `measure` says.
+fn knife_chamfer_doc(d: f64, measure: crate::ChamferMeasure) -> Document {
+    const R: f64 = 21.0;
+    const TIP: f64 = 62.0 + 1.0 / 6.0;
+    let mut doc = Document::new("knife");
+    doc.add_feature(
+        FeatureKind::Box {
+            corner: point_expr(Vec3::new(0.0, -R, 0.0)),
+            length: format!("{TIP}").as_str().into(),
+            width: format!("{R}").as_str().into(),
+            height: "10".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        },
+        None,
+    )
+    .unwrap();
+    doc.add_feature(
+        FeatureKind::Cylinder {
+            base: point_expr(Vec3::new(TIP, -R, -1.0)),
+            axis: crate::dir_expr(Vec3::Z),
+            radius: format!("{R}").as_str().into(),
+            height: "12".into(),
+            operation: Operation::Cut,
+            references: Vec::new(),
+        },
+        None,
+    )
+    .unwrap();
+    doc.add_feature(
+        FeatureKind::Chamfer {
+            edges: vec![Position(Vec3::new(TIP, 0.0, 5.0))],
+            distance: format!("{d}").as_str().into(),
+            distance2: None,
+            angle: None,
+            flip: false,
+            body: None,
+            tangent_chain: true,
+            measure,
+        },
+        None,
+    )
+    .unwrap();
+    doc
+}
+
+/// A knife-edge chamfer saved before its distances were measured along its faces has no `measure`
+/// and rebuilds by the ball, the body it was saved with: #851's part chamfered 2, 5 and 100 (100
+/// is past the wall's end, `R sqrt 2 = 29.70` from the tip, where along the faces has no chamfer).
+/// By the ball the chamfer is the chord between the contacts of the ball of radius d: the plane
+/// contact `sqrt(4 R d)` back from the tip, the wall contact on the line from the wall's axis to
+/// the ball's centre; it takes the triangle plane contact, tip, wall contact (height
+/// `2 R d / (R + d)`) less the wall's segment `R^2 / 2 (b - sin b)`, `b = acos((R - d) / (R + d))`;
+/// past 46 its plane contact leaves the back face and what it keeps is the triangle at the far
+/// bottom corner, `(R TIP / s - R) (TIP - s) / 2`, `s = sqrt(R d)`, over the height
+/// (`chamfer_knife_edge_by_the_ball.rs` derives both). The same design saved with
+/// `measure: exact` takes the distances along the faces (2 and 5), and refuses 100.
+#[test]
+fn a_knife_chamfer_saved_before_rebuilds_by_the_ball() {
+    const R: f64 = 21.0;
+    const TIP: f64 = 62.0 + 1.0 / 6.0;
+    let before = 10.0 * (TIP * R - std::f64::consts::PI * R * R / 4.0);
+    let by_ball = |d: f64| {
+        if d > 46.0 {
+            let s = (R * d).sqrt();
+            return 0.5 * (R * TIP / s - R) * (TIP - s) * 10.0;
+        }
+        let b = ((R - d) / (R + d)).det_acos();
+        let triangle = 0.5 * (4.0 * R * d).sqrt() * (2.0 * R * d / (R + d));
+        before - (triangle - 0.5 * R * R * (b - b.det_sin())) * 10.0
+    };
+    let along = |d: f64| {
+        let phi = 2.0 * (d / (2.0 * R)).det_asin();
+        before - (d * d * d / (4.0 * R) - 0.5 * R * R * (phi - phi.det_sin())) * 10.0
+    };
+    for d in [2.0, 5.0, 100.0] {
+        // saved before: the same design's JSON without `measure`
+        let mut json: serde_json::Value = serde_json::from_str(&knife_chamfer_doc(d, crate::ChamferMeasure::AsBefore).to_json()).unwrap();
+        let chamfer = json["features"].as_array_mut().unwrap().iter_mut().find(|f| f.to_string().contains("\"chamfer\"")).unwrap();
+        let removed = chamfer
+            .as_object_mut()
+            .and_then(|f| f.values_mut().find_map(|v| v.as_object_mut().and_then(|k| k.remove("measure"))).or_else(|| f.remove("measure")));
+        assert!(removed.is_some(), "d {d}: no measure field saved: {chamfer}");
+        let saved = Document::from_json(&json.to_string()).unwrap();
+        assert!(
+            saved.features.iter().any(|f| matches!(f.kind, FeatureKind::Chamfer { measure: crate::ChamferMeasure::AsBefore, .. })),
+            "d {d}: a chamfer without `measure` reads as before"
+        );
+        let mut m = Model::new();
+        m.evaluate(&saved);
+        no_errors(&m);
+        let v = measure(&m.state().bodies[0].body).unwrap().volume;
+        let want = by_ball(d);
+        assert!(rel(v, want) < 1e-8, "d {d}: by the ball {v}, not {want}");
+        // a new chamfer measures along the faces
+        let mut m = Model::new();
+        m.evaluate(&knife_chamfer_doc(d, crate::ChamferMeasure::NEW));
+        if d < R * std::f64::consts::SQRT_2 {
+            no_errors(&m);
+            let v = measure(&m.state().bodies[0].body).unwrap().volume;
+            assert!(rel(v, along(d)) < 1e-8, "d {d}: along the faces {v}, not {}", along(d));
+        } else {
+            assert!(m.results[2].error.is_some(), "d {d}: along the faces built past the wall's end");
+        }
+    }
 }
