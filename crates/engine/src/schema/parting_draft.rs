@@ -66,6 +66,9 @@ pub struct PartingDraftFaces {
     pub kept: Vec<String>,
     /// Walls tilted by the angle.
     pub drafted: Vec<String>,
+    /// Full rounds remade to follow the walls drafted on both sides of them: a new round tangent
+    /// to both drafted walls, its tip where it was.
+    pub followed: Vec<String>,
     /// Faces that already had the angle's draft, kept as they were: tapered planes, cones
     /// drafted before, domes, and rounds riding drafted planes.
     pub kept_taper: Vec<String>,

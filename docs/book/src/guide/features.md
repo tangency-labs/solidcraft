@@ -492,6 +492,9 @@ sides, and the round sides of bosses and holes whose axis runs along the pull. T
 which face along the pull, are left alone, and so are rounds the parting plane cuts through their
 axis, which have natural draft. A hole whose axis lies in the parting plane has natural draft too,
 since each half is open at the parting line; a long or small one is often cored when cast.
+A full round between two walls, such as the round end of a slot or a barrel joined on top of a
+block between its sides, follows the walls when both are drafted: it becomes a new round
+tangent to both drafted walls, with its top where it was.
 Certain shapes are refused, including a face that leans back
 toward the parting plane (an undercut), a hole or inside round not square to the parting plane,
 and a round that can't follow the drafted walls. The refusal, shown in the dialog, names the faces
@@ -516,8 +519,8 @@ Scripts and MCP use `solid.parting_draft`, for example a block parted on XY at 1
 ```json
 {"command": "solid.parting_draft", "params": {"plane": "XY", "angle": 1}}
 ```
-The reply lists the body's faces by what was done with each: `kept`, `drafted`, `kept_taper`,
-`natural_draft` and `left_alone`.
+The reply lists the body's faces by what was done with each: `kept`, `drafted`, `followed`,
+`kept_taper`, `natural_draft` and `left_alone`.
 
 Feature references to faces and edges are stored by name, so an upstream edit that moves geometry
 keeps them on the right face (see [Persistent naming](../dev/naming.md)). When a reference can't

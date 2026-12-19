@@ -35,13 +35,14 @@ pub static COMMANDS: &[CommandSpec] =
             "body_names?: [name on the normal's side, name on the other side] (with split; default `<body> (pos)`, `<body> (neg)`); ",
             "body? (default: the only body). ",
             "Walls are planes along the plane's normal and cylinders and cones around it; tops and bottoms (planes facing along it), rounds cut through ",
-            "their axis by the plane (natural draft), and faces that already lean away by the angle (and rounds tangent to two of them) are left alone; faces that ",
+            "their axis by the plane (natural draft), and faces that already lean away by the angle (and rounds tangent to two of them) are left alone; a full round between two walls that are both drafted follows them ",
+            "(a new round tangent to both, its tip kept); faces that ",
             "lean back toward the plane by more than 0.01° (undercuts), holes and inside rounds not square to the plane, and faces with less than the angle ",
             "are refused, grouped by why and by the feature that made them, with what to do (a Fillet's rounds go after the draft). ",
             "Pieces of walls the plane cuts are named `<face>#[F<n>:split:pos]` and `…:split:neg`; with split, each side's ",
             "parting face is `F<n>:parting`. ",
             "exclude?: [face picks] (Keep undrafted: faces left exactly as drawn, such as a cored bore; a kept face tangent to a drafted wall is refused). ",
-            "Replies with `faces`: the faces of the body before it by name, as `kept`, `drafted`, `kept_taper`, ",
+            "Replies with `faces`: the faces of the body before it by name, as `kept`, `drafted`, `followed`, `kept_taper`, ",
             "`natural_draft` and `left_alone`."
         ))];
 
@@ -122,6 +123,7 @@ fn parting_draft(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|r| PartingDraftFaces {
             kept: r.kept,
             drafted: r.drafted,
+            followed: r.followed,
             kept_taper: r.kept_taper,
             natural_draft: r.natural_draft,
             left_alone: r.left_alone,
