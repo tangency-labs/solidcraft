@@ -1963,6 +1963,14 @@ pub fn body_distance_from_mesh(_a: &DistanceShape, _b: &DistanceShape, _m: solid
     refused("the distance between bodies")
 }
 
+/// Whether two pieces of a join's result touch, to `tol`.
+///
+/// # Errors
+/// Always, in the stub build: it measures no body.
+pub fn pieces_touch(_a: &DistanceShape, _b: &DistanceShape, _tol: f64) -> Result<bool> {
+    refused("whether pieces touch")
+}
+
 /// Contact tests ([`Body::meets`]) of many pairs among the same bodies, sharing their meshes. The
 /// stub build meshes nothing, so it keeps nothing and refuses every test.
 pub struct ContactMeshes<'a> {
