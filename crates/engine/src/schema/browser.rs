@@ -111,6 +111,10 @@ pub struct RepairDone {
     /// healed without growing tolerances, in a line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seam_healed: Option<String>,
+    /// Face loops that ran the wrong way or enclosed no area (`SmTrimmingTools::Test #3`, `#4`)
+    /// fixed without moving geometry, in a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_healed: Option<String>,
     /// That heal failed inside the kernel, and why: the repair went on from the part as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heal_failed: Option<String>,

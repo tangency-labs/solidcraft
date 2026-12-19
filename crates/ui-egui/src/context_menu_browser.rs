@@ -434,6 +434,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         // carry) goes to the status line: nothing else would show why the menu changed nothing.
         "component.link_mode" if item.params.is_some() => crate::linked_source::change_mode(app, p.clone()),
         "body.remove_history" => remove_history(app, p.clone()),
+        // Repair Part checks and heals the whole part: off the window thread when it takes a while.
+        crate::refused_part::REPAIR if item.params.is_some() => match p.get("body").and_then(Value::as_str) {
+            Some(body) => crate::refused_part::repair(app, body),
+            None => return false,
+        },
         _ => return false,
     }
     true
