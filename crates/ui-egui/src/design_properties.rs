@@ -811,7 +811,7 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
     let copy_label = tr!(app, "ui.properties.copy_matrix").to_string();
     let copy_hint = tr!(app, "ui.properties.copy_value").to_string();
     // Copy properties (#34347): every row at once, in the footer beside Close.
-    let properties = properties_text(&rows, first.as_ref().map(|f| (&first_label, f)), &together, &inertia);
+    let properties = properties_text(&rows, first.as_ref().map(|f| (first_label.as_str(), f)), &together, &inertia);
     let copy_all_label = tr!(app, "ui.properties.copy_all").to_string();
     let mut copied = false;
     let heading = window_title(&title, &v);
