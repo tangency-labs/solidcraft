@@ -4,7 +4,7 @@
 //! fans into the smaller one, so the edge nodes are used exactly as they are).
 
 /// Most grid points of one face.
-pub(crate) const MAX_FACE_GRID: usize = 150_000;
+pub(crate) const MAX_FACE_GRID: usize = 750_000;
 
 /// Keep at most `cap` grid points (`us` × `vs`) by taking evenly spaced lines in both
 /// directions, the ends kept.

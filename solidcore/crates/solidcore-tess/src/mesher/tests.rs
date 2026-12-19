@@ -1533,7 +1533,7 @@ fn issue_35050_forty_turn_helical_pipe_holds_volume_at_fine_chord() {
         end: std::f64::consts::TAU,
     };
     for turns in [3.0, 40.0] {
-        let pipe = screw_sweep(&[circle.clone()], [0.0; 3], [0.0, 0.0, 1.0], 5.0, turns, None, 5e-4).unwrap();
+        let pipe = screw_sweep(std::slice::from_ref(&circle), [0.0; 3], [0.0, 0.0, 1.0], 5.0, turns, None, 5e-4).unwrap();
         let exact_vol = pipe.volume(1e-6).unwrap();
         let (rec, _) = pipe.to_record().unwrap();
         let mut lo = [f64::MAX; 3];
@@ -1544,8 +1544,9 @@ fn issue_35050_forty_turn_helical_pipe_holds_volume_at_fine_chord() {
                 hi[k] = hi[k].max(v.point[k]);
             }
         }
-        let diag = ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt().max(200.0);
-        let tol = (diag * 5e-5).min(2.5e-4).max(1e-5);
+        let d = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+        let diag = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(200.0);
+        let tol = (diag * 5e-5).clamp(1e-5, 2.5e-4);
         let (p, stats) = plan(&rec, &crate::MeshTolerance::chord(tol), diag).unwrap();
         assert!(stats.unmeshed.is_empty(), "{turns} turns: unmeshed {:?}", stats.unmeshed);
         let (m, refused) = p.evaluate();
@@ -1580,8 +1581,8 @@ fn issue_35050_forty_turn_helical_pipe_holds_volume_at_fine_chord() {
             vol += (pa.x * (pb.y * pc.z - pb.z * pc.y) - pa.y * (pb.x * pc.z - pb.z * pc.x) + pa.z * (pb.x * pc.y - pb.y * pc.x)) / 6.0;
         }
         let open = uses.iter().filter(|&(&(i, j), &n)| n != 1 || uses.get(&(j, i)).copied() != Some(1)).count();
-        assert_eq!((open, degenerate), (0, 0), "{turns} turns: mesh not closed (open={open}, degenerate={degenerate})");
         let rel = (vol - exact_vol).abs() / exact_vol;
+        assert_eq!((open, degenerate), (0, 0), "{turns} turns: mesh not closed (open={open}, degenerate={degenerate})");
         assert!(rel <= 1e-3, "{turns} turns: mesh volume {vol:.2} vs exact {exact_vol:.2} (rel {rel:.4})");
         for edge in &stats.edges_capped {
             assert!(edge.sag <= 1e-2, "{turns} turns: capped edge {} sag {}", edge.edge, edge.sag);
