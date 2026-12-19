@@ -1021,7 +1021,7 @@ fn sort_group_features(doc: &mut solidcraft_doc::Document) {
     sort_folder_features(&doc.features, &mut doc.timeline_groups);
 }
 
-fn sort_folder_features(features: &[Feature], folders: &mut [solidcraft_doc::TimelineGroup]) {
+fn sort_folder_features(features: &solidcraft_doc::feature_list::FeatureSlice, folders: &mut [solidcraft_doc::TimelineGroup]) {
     let positions: std::collections::BTreeMap<u64, usize> = features.iter().enumerate().map(|(index, feature)| (feature.id, index)).collect();
     for group in folders {
         group.features.sort_by_key(|feature| positions.get(feature).copied().unwrap_or(usize::MAX));

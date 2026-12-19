@@ -484,7 +484,7 @@ fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodie
     drop(state);
     let d = next.doc_mut();
     for (id, faces, edges) in features {
-        if let Some(f) = d.features.iter_mut().find(|f| f.id == id) {
+        if let Some(f) = d.features.find_mut(|f| f.id == id) {
             f.face_names = faces;
             f.edge_names = edges;
         }
@@ -1205,7 +1205,7 @@ fn clear_history(s: &mut Session, sc: &Scope) {
     let d = s.doc_mut();
     // An inserted import owns its component tree. Detach imports on the extracted component
     // and those pulled in from outside so deleting their history keeps the components they own.
-    for f in d.features.iter_mut().filter(|f| f.made_component.is_some() && sc.inside.contains(&f.id)) {
+    for f in d.features.filter_mut(|f| f.made_component.is_some() && sc.inside.contains(&f.id)) {
         if f.component == sc.comp || sc.pulled.contains(&f.id) {
             f.made_component = None;
         }

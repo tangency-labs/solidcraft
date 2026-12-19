@@ -7363,8 +7363,8 @@ pub struct Document {
         deserialize_with = "crate::params::deserialize_user_parameter_groups"
     )]
     pub user_parameter_groups: crate::params::UserParameterGroups,
-    #[serde(deserialize_with = "crate::format::deserialize_features")]
-    pub features: Vec<Feature>,
+    #[serde(deserialize_with = "crate::feature_list::deserialize")]
+    pub features: crate::feature_list::FeatureList,
     /// Timeline marker: features at or after this index are rolled back (not evaluated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker: Option<usize>,
@@ -7859,8 +7859,8 @@ pub struct TimelineGroup {
 
 /// The first feature-history folder whose own and nested features do not form one
 /// uninterrupted run in the timeline.
-pub fn non_contiguous_timeline_group(features: &[Feature], groups: &[TimelineGroup]) -> Option<ObjectId> {
-    let positions: std::collections::BTreeMap<u64, usize> = features.iter().enumerate().map(|(index, feature)| (feature.id, index)).collect();
+pub fn non_contiguous_timeline_group<'a>(features: impl IntoIterator<Item = &'a Feature>, groups: &[TimelineGroup]) -> Option<ObjectId> {
+    let positions: std::collections::BTreeMap<u64, usize> = features.into_iter().enumerate().map(|(index, feature)| (feature.id, index)).collect();
     let mut stats = std::collections::BTreeMap::new();
     let mut children = std::collections::BTreeMap::new();
     for group in groups {
@@ -8045,7 +8045,7 @@ impl Document {
             params: Vec::new(),
             text_params: Vec::new(),
             user_parameter_groups: Default::default(),
-            features: Vec::new(),
+            features: crate::feature_list::FeatureList::new(),
             marker: None,
             next_id: 1,
             reserved_body_names: Default::default(),
@@ -8720,7 +8720,7 @@ impl Document {
     }
 
     /// The active timeline [`BodyCreators`] reads: the features before the marker.
-    fn lineage_features(&self) -> &[Feature] {
+    fn lineage_features(&self) -> &crate::feature_list::FeatureSlice {
         let limit = self.marker.unwrap_or(self.features.len()).min(self.features.len());
         &self.features[..limit]
     }
@@ -9310,7 +9310,7 @@ impl Document {
         self.features.iter().find(|f| f.id == id)
     }
     pub fn feature_mut(&mut self, id: u64) -> Option<&mut Feature> {
-        self.features.iter_mut().find(|f| f.id == id)
+        self.features.find_mut(|f| f.id == id)
     }
     pub fn feature_index(&self, id: u64) -> Option<usize> {
         self.features.iter().position(|f| f.id == id)
@@ -10607,7 +10607,7 @@ pub(crate) enum CopyMaterialSources<'a> {
 /// every body indexes it once instead ([`BodyCreators::indexed`]), as searching it for each
 /// body and each seed it was copied from grew with the bodies times the timeline.
 pub(crate) struct BodyCreators<'a> {
-    features: &'a [Feature],
+    features: &'a crate::feature_list::FeatureSlice,
     has_occurrences: bool,
     /// The index, built on the first lookup; `None` searches the timeline for each lookup.
     index: Option<std::cell::OnceCell<std::collections::HashMap<&'a str, (&'a Feature, usize)>>>,

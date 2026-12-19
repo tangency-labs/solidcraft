@@ -143,7 +143,7 @@ pub fn follow_document(doc: &mut Document, state: &ModelState) -> Vec<DocumentWe
 
 /// The features `features` leaves out of its model, by id: each with why (suppressed, or rolled
 /// back by the timeline `marker`).
-fn left_out(features: &[Feature], marker: Option<usize>) -> BTreeMap<u64, (&Feature, &'static str)> {
+fn left_out(features: &crate::feature_list::FeatureSlice, marker: Option<usize>) -> BTreeMap<u64, (&Feature, &'static str)> {
     let rolled_back = |i: usize| marker.is_some_and(|m| i >= m);
     features
         .iter()

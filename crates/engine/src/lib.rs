@@ -8530,7 +8530,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
 /// leave it, instead of failing on an unknown curve. A wall that would follow none keeps its
 /// curves, and its error names the one missing.
 pub(crate) fn follow_thin_copies(
-    features: &mut [solidcraft_doc::Feature],
+    features: &mut solidcraft_doc::feature_list::FeatureSlice,
     sketch: u64,
     before: &[solidcraft_sketch::SketchPattern],
     after: &solidcraft_sketch::Sketch,

@@ -85,9 +85,14 @@ fn model_parameter_name(taken: &mut BTreeSet<String>) -> Result<String> {
 
 /// Bring the complete expression dependency graph, including dimensions driven by another
 /// dimension. Use the source definitions' units, never a destination parameter with the same name.
-fn parameters(target: &mut Document, source: &Document, features: &[Feature], mapped: &mut BTreeMap<String, String>) -> Result<()> {
+fn parameters<'a>(
+    target: &mut Document,
+    source: &Document,
+    features: impl IntoIterator<Item = &'a Feature> + Copy,
+    mapped: &mut BTreeMap<String, String>,
+) -> Result<()> {
     let definitions: BTreeMap<_, _> = source.param_defs().into_iter().map(|p| (p.name.clone(), p)).collect();
-    let mut pending: Vec<String> = features.iter().flat_map(|f| f.kind.expressions()).flat_map(solidcraft_doc::expr::references).collect();
+    let mut pending: Vec<String> = features.into_iter().flat_map(|f| f.kind.expressions()).flat_map(solidcraft_doc::expr::references).collect();
     let mut texts = BTreeSet::new();
     for feature in features {
         if let FeatureKind::Sketch { sketch, .. } = &feature.kind {

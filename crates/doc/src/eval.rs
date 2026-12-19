@@ -5891,7 +5891,7 @@ fn construction_indices(doc: &Document) -> Vec<usize> {
 /// (its features and keys; the states are shared), so neither walks the whole design for it.
 #[derive(Clone)]
 struct Tail {
-    features: Vec<Feature>,
+    features: crate::feature_list::FeatureList,
     rest: DesignRest,
     context: u64,
     /// The parameter values the features were evaluated with: the context leaves them out, as
@@ -5937,14 +5937,18 @@ impl Tail {
         // ([`Model::pinned_prefix`]): only the rest are compared and given theirs.
         #[cfg(test)]
         cost_tests::count(|c| c.tail_repins += self.features.len().saturating_sub(keep));
-        for (kept, f) in self.features.iter_mut().zip(&doc.features).skip(keep) {
-            if kept != f {
+        for i in keep..doc.features.len() {
+            if !self.features.same_at(&doc.features, i) {
+                let (Some(kept), Some(f)) = (self.features.get(i), doc.features.get(i)) else {
+                    return false;
+                };
                 let mut pinned = kept.clone();
                 pinned.body_names.clone_from(&f.body_names);
                 if pinned != *f {
                     return false;
                 }
-                *kept = pinned;
+                // the same feature as the design's now: shared with it, not copied
+                self.features.share_at(&doc.features, i);
             }
         }
         for ((id, fp, _), r) in self.results.iter_mut().zip(results).skip(keep) {
@@ -5984,7 +5988,7 @@ impl Tail {
             && self.certify == certify
             && results.len() == n
             && doc.marker.is_none_or(|m| m >= doc.features.len())
-            && doc.features.get(..n).is_some_and(|start| start == self.features.as_slice())
+            && doc.features.starts_with(&self.features)
             && appended_alone(doc, n)
             && doc.features.iter().skip(n).all(|f| !self.ids_named.contains(&f.id) && !self.features_named.contains(&f.name))
             && (doc.text_params.is_empty() || (doc.features.len() == n && same_values(&self.vals, vals)))
@@ -11887,7 +11891,7 @@ impl Model {
                 && watched.hold_limit() >= t.features.len()
                 && t.fits(doc, (base_ctx, &base_vals, certify, imports_key), &self.results, self.preview == PreviewRigor::FastOnly)
         });
-        let mut tail_features = Vec::new();
+        let mut tail_features = crate::feature_list::FeatureList::new();
         let mut names_read = None;
         let mut named = None;
         // A tail shared with a copy of this model is copied: both resume after it.
@@ -13002,16 +13006,16 @@ impl Model {
             && out.iter().all(|r| r.error.is_none() && !r.stale && !r.unkept);
         self.tail = resumable.then(|| {
             // The features of the start resumed after are kept; only the ones after are copied.
-            let mut features = tail_features;
-            features.truncate(resumed_at);
+            // (the design's features, shared: equal to the start's where it was kept)
+            let kept = tail_features.len().min(resumed_at);
+            let features = doc.features.clone();
             let mut names_read = names_read.unwrap_or_default();
             let (mut ids_named, mut features_named) = named.unwrap_or_default();
-            for f in doc.features.iter().skip(features.len()) {
+            for f in doc.features.iter().skip(kept) {
                 names_read.extend(param_names(f));
                 ids_named.extend(f.kind.referenced_features());
                 features_named.extend(f.kind.referenced_feature_names());
             }
-            features.extend(doc.features.iter().skip(features.len()).cloned());
             Arc::new(Tail {
                 features,
                 names_read,

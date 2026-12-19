@@ -474,7 +474,7 @@ impl Document {
                 }
             }
         };
-        for f in self.features.iter_mut().filter(|f| moves(f.id)) {
+        for f in self.features.filter_mut(|f| moves(f.id)) {
             let mut targets = Vec::new();
             f.kind.walk_geometry_mut(&mut |g| match g {
                 Geo::Plane(p) => plane(p, 0, &mut targets),
