@@ -526,7 +526,7 @@ fn input_curves(c: &BoundaryCurve) -> Result<Option<Vec<(solidcore_record::brep:
             }
         }
         CurveSource::Edges { body, at } => {
-            let (chain, _) = edge_chain(body, at)?;
+            let chain = edge_chain(body, at)?;
             let r = body.record();
             for (e, _) in chain {
                 let Some(edge) = r.edges.get(e) else {
