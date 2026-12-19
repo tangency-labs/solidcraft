@@ -46,6 +46,36 @@ pub(crate) struct Auto {
     /// pick keeps its reference in whichever method's row takes it, so a component origin or a
     /// named vertex stays what it was rather than becoming the point under its chip.
     saved: Vec<(Sel, Value)>,
+    /// The values of each method the window was and left (owner, 2026-12-17: a mode switch
+    /// keeps what was typed): Offset -> Angle -> Offset finds the Offset distance typed.
+    kept: KeptMethods,
+}
+
+/// Each method's window values, by its command, as it was left for another.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct KeptMethods(Vec<(&'static str, Kind, serde_json::Map<String, Value>)>);
+
+impl KeptMethods {
+    fn get(&self, method: &str) -> Option<(&Kind, &serde_json::Map<String, Value>)> {
+        self.0.iter().find(|(id, ..)| *id == method).map(|(_, kind, extra)| (kind, extra))
+    }
+
+    /// `w`'s values, kept for its method when the window leaves it.
+    fn keep(&mut self, w: &Dialog) {
+        let Some(method) = w.command() else { return };
+        if !matches!(w.kind, Kind::ConstructAuto { .. }) {
+            self.0.retain(|(id, ..)| *id != method);
+            self.0.push((method, w.kind.clone(), w.extra.clone()));
+        }
+    }
+}
+
+/// Kept values are what the methods were left with; which methods have some tells two apart
+/// (the Kind itself has no equality).
+impl PartialEq for KeptMethods {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len() && self.0.iter().zip(&other.0).all(|(a, b)| a.0 == b.0 && a.2 == b.2)
+    }
 }
 
 impl Auto {
@@ -164,7 +194,7 @@ pub(super) fn for_edit(d: &mut Dialog) {
     }
     let picks = d.items();
     let saved = carried(d).1;
-    d.auto = Some(Auto { tool, placed: picks.clone(), picks, dirty: false, asked: Some(method), saved });
+    d.auto = Some(Auto { tool, placed: picks.clone(), picks, dirty: false, asked: Some(method), saved, kept: KeptMethods::default() });
 }
 
 /// What an Edit Feature form's rows carry to another method: each pick, and the saved references
@@ -297,11 +327,15 @@ fn place(s: &Session, d: &mut Dialog, picks: &[Sel], good: &dyn Fn(&Dialog) -> b
 fn for_method(app: &SolveApp, spec: &CommandSpec, picks: &[Sel], was: Option<&Dialog>, good: &dyn Fn(&Dialog) -> bool) -> Option<Dialog> {
     let mut d = Dialog::for_command(app, spec.id)?;
     if let Some(w) = was
-        && w.auto.is_some()
-        && w.command() == Some(spec.id)
+        && let Some(a) = &w.auto
     {
-        d.kind = w.kind.clone();
-        d.extra = w.extra.clone();
+        if w.command() == Some(spec.id) {
+            d.kind = w.kind.clone();
+            d.extra = w.extra.clone();
+        } else if let Some((kind, extra)) = a.kept.get(spec.id) {
+            d.kind = kind.clone();
+            d.extra = extra.clone();
+        }
     }
     for inp in &mut d.inputs {
         inp.items.clear();
@@ -368,6 +402,8 @@ fn choose(app: &SolveApp, tool: &'static str, picks: Vec<Sel>, was: Option<&Dial
         if let Some(name) = w.extra.get("feature_edit_name") {
             d.extra.insert("feature_edit_name".into(), name.clone());
         }
+        // Reverse stays ticked whichever method the picks or the Type row choose.
+        d.reverse = w.reverse;
     }
     // A method the window was not before: its rows that hold a saved pick send its reference.
     if was.is_some_and(|w| w.command() != d.command()) {
@@ -375,7 +411,11 @@ fn choose(app: &SolveApp, tool: &'static str, picks: Vec<Sel>, was: Option<&Dial
     }
     d.advance();
     d.focus = true;
-    d.auto = Some(Auto { tool, placed: d.items(), picks, dirty: false, asked, saved });
+    let mut kept = was.and_then(|w| w.auto.as_ref()).map(|a| a.kept.clone()).unwrap_or_default();
+    if let Some(w) = was.filter(|w| w.command() != d.command()) {
+        kept.keep(w);
+    }
+    d.auto = Some(Auto { tool, placed: d.items(), picks, dirty: false, asked, saved, kept });
     d
 }
 
