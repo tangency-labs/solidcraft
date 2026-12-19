@@ -155,7 +155,7 @@ fn cut_by_cone(
     // could make the volume up by coincidence)
     let only_the_chamfer = cone.takes_only_the_chamfer(within.volume(1e-9)?)
         && with_body("chamfer_to_apex", &within, |_, b| {
-            for &f in b.face_list().to_vec().iter() {
+            for &f in &b.face_list().to_vec() {
                 if !cone.bounds_the_chamfer(b, f)? {
                     return Ok(Ok::<_, Error>(false));
                 }
