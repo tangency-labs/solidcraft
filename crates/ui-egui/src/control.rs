@@ -308,6 +308,7 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
     }
     // Eligibility follows the same case-insensitive IDs as the engine.
     let fit_id = solidcraft_engine::find_command(id).map_or(id, |spec| spec.id);
+    check_code_draft(fit_id, pending_code(app))?;
     let fit_command = !matches!(
         fit_id,
         "view.fit"
@@ -379,7 +380,38 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
     }
     // After the first-body fit, so a camera the command asked for (`view.apply`) wins.
     app.follow_view_request(false);
+    if fit_id == "document.inspect" {
+        return r.map(|reply| with_code_status(&app.session, pending_code(app), reply));
+    }
     r
+}
+
+pub(crate) fn pending_code(_app: &SolveApp) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        _app.tsx.as_ref().is_some_and(|panel| panel.pending(_app.session.uid))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+}
+
+fn check_code_draft(id: &str, pending: bool) -> Result<(), String> {
+    if pending && matches!(id, "code.enable" | "code.apply" | "code.source") {
+        return Err("The Code editor has a pending draft. Wait for the user to resolve it, then read code.source again.".into());
+    }
+    Ok(())
+}
+
+fn with_code_status(_session: &solidcraft_engine::Session, _pending: bool, reply: Value) -> Value {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(code) = solidcraft_engine::solid_code::info(&_session.doc, _pending) {
+        let mut reply = reply;
+        reply["code"] = json!(code);
+        return reply;
+    }
+    reply
 }
 
 /// A batch step's command id.
@@ -1303,10 +1335,18 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         "ui.agent_cursor" => ui_agent_cursor(app, p),
         "engine.script" => script(app, p),
         "engine.commands" => wrap(execute(app, "engine.commands", json!({}))),
-        "document.inspect" => wrap(app.session.execute("document.inspect", p).map_err(|e| e.to_string())),
+        "document.inspect" => wrap(
+            app.session
+                .execute("document.inspect", p)
+                .map(|reply| with_code_status(&app.session, pending_code(app), reply))
+                .map_err(|e| e.to_string()),
+        ),
         "document.revision" => wrap(app.session.execute("document.revision", p).map_err(|e| e.to_string())),
         // What is selected, described for an agent (the MCP server adds it to every reply).
-        "document.selection" => ok(document_selection(app, in_chat_turn)),
+        "document.selection" => {
+            let reply = document_selection(app, in_chat_turn);
+            ok(with_code_status(&app.session, pending_code(app), reply))
+        }
         // A host that keeps the files itself (an editing embed, #8517).
         "document.export" => wrap(crate::documents::export(app)),
         "document.import" => wrap(crate::documents::import(app, p)),
@@ -2574,9 +2614,24 @@ pub(crate) struct BackgroundSavedEvent {
     pub(crate) disk: Option<Value>,
 }
 
+impl BackgroundContext<'_> {
+    pub(crate) fn pending_code(&self, _uid: u64) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.code_panel.is_some_and(|panel| panel.pending(_uid))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+}
+
 /// Window-wide read-only configuration and shared collectors passed to background-tab tool
 /// execution without borrowing the foreground tab's session, camera, or UI state.
 pub(crate) struct BackgroundContext<'a> {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) code_panel: Option<&'a crate::tsx_panel::Panel>,
     pub(crate) preferences: &'a crate::prefs::Prefs,
     pub(crate) policy: &'a crate::policy::Policy,
     pub(crate) keymap: &'a crate::keymap::Keymap,
@@ -2758,9 +2813,17 @@ fn dispatch_background(
                 json!({"diagnostics": diagnostics, "version": crate::help::VERSION, "commit": crate::help::commit(), "built": crate::help::build_date()}),
             )
         }),
-        "document.inspect" => wrap(session.execute("document.inspect", p).map_err(|e| e.to_string())),
+        "document.inspect" => wrap(
+            session
+                .execute("document.inspect", p)
+                .map(|reply| with_code_status(session, bg.pending_code(session.uid), reply))
+                .map_err(|e| e.to_string()),
+        ),
         "document.revision" => wrap(session.execute("document.revision", p).map_err(|e| e.to_string())),
-        "document.selection" => ok(json!({"selection": solidcraft_engine::selection_context::selection_reply(session)})),
+        "document.selection" => {
+            let reply = json!({"selection": solidcraft_engine::selection_context::selection_reply(session)});
+            ok(with_code_status(session, bg.pending_code(session.uid), reply))
+        }
         "engine.commands" => wrap(execute_background(session, cam, big_operation, sketch_last_views, bg, "engine.commands", json!({}))),
         "ui.render" => with(p, |q: params::Render| ui_render_background(session, cam, bg, q)),
         "ui.view" => with(p, |q: params::View| ui_view_background(session, cam, bg, q)),
@@ -2853,6 +2916,7 @@ fn execute_background(
 ) -> Result<Value, String> {
     let mut params = params;
     let id = solidcraft_engine::find_command(id).map_or(id, |spec| spec.id);
+    check_code_draft(id, bg.pending_code(session.uid))?;
     if let Some(why) = background_only_refusal(id) {
         return Err(why);
     }
@@ -2995,6 +3059,9 @@ fn execute_background(
         Err(e) => {
             session.echo(crate::friendly_error(id, e));
         }
+    }
+    if id == "document.inspect" {
+        return result.map(|reply| with_code_status(session, bg.pending_code(session.uid), reply));
     }
     result
 }

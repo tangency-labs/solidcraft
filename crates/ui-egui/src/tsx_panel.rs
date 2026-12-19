@@ -310,6 +310,48 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn attached_code_control_respects_the_open_editor_draft() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":36,"width":30,"height":10})).unwrap();
+        assert!(h.call("document.inspect", json!({}))["result"].get("code").is_none());
+        h.app.run("code.enable", json!({})).unwrap();
+        let read = crate::control::execute(&mut h.app, "code.source", json!({})).unwrap();
+        assert_eq!(h.call("document.selection", json!({}))["result"]["code"]["pending"], false);
+        let uid = h.app.session.uid;
+        let editor = crate::solid_code::Editor::draft_for_test(&h.app);
+        h.app.tsx.as_mut().unwrap().documents.insert(uid, editor);
+        for method in ["document.inspect", "document.selection"] {
+            assert_eq!(h.call(method, json!({}))["result"]["code"]["pending"], true);
+        }
+        for (id, params) in [("code.source", json!({})), ("CODE.APPLY", read.clone()), ("code.enable", json!({"replace":true}))] {
+            assert!(crate::control::execute(&mut h.app, id, params).unwrap_err().contains("pending draft"));
+        }
+        assert!(h.app.tsx.as_ref().unwrap().pending(uid));
+        assert_eq!(h.app.session.execute("code.source", &json!({})).unwrap(), read);
+
+        // MCP can stay pinned to a background document while the person switches tabs.
+        let target = h.app.session.document_id.clone();
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        let (reply, _) = h.call_queued("document.inspect", json!({}));
+        assert_eq!(reply["result"]["code"]["pending"], true, "{reply}");
+        crate::documents::new_tab(&mut h.app);
+        assert!(h.call("document.selection", json!({}))["result"].get("code").is_none());
+        for method in ["document.inspect", "document.selection"] {
+            let (reply, _) = h.call_queued(method, json!({"document":target}));
+            assert_eq!(reply["result"]["code"]["pending"], true, "{reply}");
+        }
+        let (reply, _) = h.call_queued("engine.execute", json!({"document":target, "command":"code.apply","params":read}));
+        assert!(reply["error"].as_str().is_some_and(|e| e.contains("pending draft")), "{reply}");
+        assert!(h.app.tsx.as_ref().unwrap().pending(uid));
+
+        crate::solid_code::new_design(&mut h.app).unwrap();
+        let reply = h.call("document.inspect", json!({"measure":false}));
+        assert_eq!(reply["result"]["code"]["kind"], "compact");
+        assert_eq!(reply["result"]["code"]["pending"], false);
+    }
+
+    #[test]
     fn fresh_history_requires_explicit_part_selection_and_checks_for_races() {
         use solidcraft_engine::{Session, solid_code};
         let mut h = crate::scenario::Harness::new();

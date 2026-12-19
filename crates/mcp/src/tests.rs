@@ -8541,6 +8541,45 @@ fn core_instructions_name_only_listed_tools() {
 /// `call_command` runs a command once its params fit the schema, refuses them naming the field
 /// otherwise (nothing runs), and works as a batch step; `find_commands` finds what it runs.
 #[test]
+fn attached_code_prefers_history_and_preserves_full_source_and_revision() {
+    for compact in [false, true] {
+        let mut s = server().with_options(crate::Options { compact, core_tools: compact, ..Default::default() });
+        let init = call(&mut s, 1, "initialize", json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}}));
+        let guidance = init["result"]["instructions"].as_str().unwrap();
+        for term in ["code.kind", "code.pending", "code.source", "code.apply", "revision", "compact", "ordinary"] {
+            assert!(guidance.contains(term), "{term}");
+        }
+        for id in ["code.source", "code.apply"] {
+            let found = tool(&mut s, "find_commands", json!({"query":id}));
+            assert_eq!(found["matches"][0]["id"], id, "{found}");
+        }
+        let inspect = json!({"measure":false,"sketches":false,"timeline":false,"bodies":false,"joints":false});
+        tool(&mut s, "call_command", json!({"id":"solid.box","params":{"length":40,"width":20,"height":10}}));
+        assert!(tool(&mut s, "inspect_design", inspect.clone()).get("code").is_none());
+        let enabled = raw_tool(&mut s, "call_command", json!({"id":"code.enable"}));
+        assert!(enabled["result"]["content"][1]["text"].as_str().unwrap().contains("Code: history"));
+        let read = json!({"id":"code.source","params":{}});
+        let original = tool(&mut s, "call_command", read.clone());
+        let source = original["source"].as_str().unwrap();
+        let status = tool(&mut s, "inspect_design", inspect.clone());
+        assert_eq!(status["code"], json!({"kind":"history","source_bytes":source.len(),"pending":false}));
+        assert!(!status.to_string().contains("<history"));
+        let draft = format!("/* {} */\n{}", "ø".repeat(40_000), source.replace("length=\"40\"", "length=\"42\""));
+        let apply = json!({"id":"code.apply","params":{"source":draft,"revision":original["revision"]}});
+        tool(&mut s, "call_command", apply.clone());
+        assert!((volume(&mut s) - 8400.0).abs() < 1e-5);
+        let stale = raw_tool(&mut s, "call_command", apply);
+        assert_eq!(stale["result"]["isError"], true);
+        assert_eq!(tool(&mut s, "call_command", read.clone())["source"], draft);
+        tool(&mut s, "call_command", json!({"id":"edit.undo"}));
+        assert_eq!(tool(&mut s, "call_command", read), original);
+        tool(&mut s, "new_design", json!({}));
+        assert!(tool(&mut s, "inspect_design", inspect).get("code").is_none());
+        assert!(!raw_tool(&mut s, "measure", json!({})).to_string().contains("Code: history"));
+    }
+}
+
+#[test]
 fn call_command_checks_params_then_runs() {
     let mut s = core_server();
     let found = tool(&mut s, "find_commands", json!({"query": "box", "limit": 3}));

@@ -52,6 +52,12 @@ pub fn source(doc: &Document) -> Option<&str> {
     g.get("source")?.as_str()
 }
 
+/// Discovery only. Reading and applying still require the verified source.
+pub fn info(doc: &Document, pending: bool) -> Option<crate::schema::inspect::CodeInfo> {
+    let source = source(doc)?;
+    Some(crate::schema::inspect::CodeInfo { kind: if is_history(source) { "history" } else { "compact" }, source_bytes: source.len(), pending })
+}
+
 fn model(doc: &Document) -> Result<Value, String> {
     let projected;
     let doc = if !doc.links.is_empty() || doc.features.iter().any(|f| matches!(f.kind, crate::doc::FeatureKind::Import { .. })) {

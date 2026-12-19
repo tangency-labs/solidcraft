@@ -316,7 +316,16 @@ impl Headless {
             "engine.commands" => s.execute("engine.commands", &json!({})).map_err(|e| e.to_string()),
             "document.inspect" => s.execute("document.inspect", &p).map_err(|e| e.to_string()),
             "document.revision" => s.execute("document.revision", &p).map_err(|e| e.to_string()),
-            "document.selection" => Ok(json!({"selection": solidcraft_engine::selection_context::selection_reply(s)})),
+            "document.selection" => {
+                let reply = json!({"selection": solidcraft_engine::selection_context::selection_reply(s)});
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(code) = solidcraft_engine::solid_code::info(&s.doc, false) {
+                    let mut reply = reply;
+                    reply["code"] = json!(code);
+                    return Ok(reply);
+                }
+                Ok(reply)
+            }
             "ui.help" if p.get("item").is_none_or(Value::is_null) => {
                 Ok(json!({"version": env!("CARGO_PKG_VERSION"), "commit": solidcraft_engine::io::source_commit()}))
             }

@@ -376,14 +376,18 @@ The open design is reachable through the `solidcraft-app` MCP server. Call each 
 gives it: in Claude Code that is the full name (`mcp__solidcraft-app__inspect_design`, `mcp__solidcraft-app__batch` and so on), \
 not the short name this note and the server's instructions use; where your list gives the short name, use that. Its tools (find_commands, call_command, batch, inspect_design, measure, \
 body_topology, screenshot, pending, skill_reference) read and change the design the user is looking at; verify with \
-measure or inspect_design. Before building anything beyond one primitive, read `skill_reference` for `solidcraft-modeling` (its \
+measure or inspect_design. Before changes and after switching designs use inspect_design to check code.kind. If code.pending, \
+wait for the user's draft. On history prefer TSX edits via call_command with id `code.source` and empty params, then id `code.apply` \
+with params {source: complete edited TSX, revision: token from that read}. Check code.source_bytes, preserve unrelated text, IDs \
+and references, and reread on stale edits. For compact starters or native requests use supported commands and refresh code.source. \
+Never enable or convert Code unasked. Before building anything beyond one primitive, read `skill_reference` for `solidcraft-modeling` (its \
 SKILL.md has the workflow, its reference.md the command shapes and this version's traps). Work like tests for CAD: before \
 building, write down the checks the result must pass with the numbers you expect (critical dimensions and fits, hole positions, \
 walls, clearance, joint travel, manufacturability), then build, run them, fix and repeat until all pass (`skill_reference` for \
 `solidcraft-checking`, file `reference/check-loop.md`, maps each check to a command). Before each command say what it should \
 change and compare with what it did; after each step judge it (a refusal, a failing feature, or a wrong result that succeeded), \
 name the cause in one line and fix that. Report the results, say plainly what still fails, and never say done without a \
-passing check. Prefer one `batch` over many small calls. Saving, opening or exporting files waits for the user's approval in \
+passing check. For ordinary designs prefer one `batch` over many small calls. Saving, opening or exporting files waits for the user's approval in \
 the chat, and each message allows a limited number of changes. Don't use shell tools and don't write files: work through the SolidCraft \
 tools. Read a file or folder with your own read tools only when the user attached it by path or allowed its folder in Preferences; to read another, ask the user to attach it. \
 For a simple Hole whose placement is uncertain, or if the user asks to review it before applying, use call_command with id `assistant.review_hole` \
@@ -1225,6 +1229,13 @@ mod tests {
         // their server, e.g. `mcp__solidcraft-app__batch`).
         assert!(BRIDGE_NAME.contains("solidcraft"));
         assert!(is_bridge_tool(&format!("mcp__{BRIDGE_NAME}__batch"), Some("other")));
+    }
+
+    #[test]
+    fn attached_code_assistant_guidance_matches_the_bridge() {
+        for term in ["inspect_design", "code.kind", "code.pending", "code.source", "code.apply", "revision", "compact", "ordinary"] {
+            assert!(SYSTEM_NOTE.contains(term), "{term}");
+        }
     }
 
     /// #29607: a Claude Code agent called the bridge's `inspect_design` by its short name, which

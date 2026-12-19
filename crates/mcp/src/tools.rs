@@ -907,7 +907,7 @@ fn inspect_design_tool(opts: Options) -> Value {
         return tool(
             "inspect_design",
             "Inspect the design",
-            "The whole design: user parameters (expression, value, errors), the timeline (features with type, suppressed, \
+            "Code-enabled designs include code.kind (history or compact), source_bytes and pending. On history prefer code.source then revision-checked code.apply via call_command. The whole design: user parameters (expression, value, errors), the timeline (features with type, suppressed, \
          rolled back, error, warning, timing), bodies (volume, area, centre of mass, bounding box, face/edge/vertex \
          counts), sketches (curves with ids and coordinates, points, constraints, profiles, degrees of freedom, solve \
          status), assembly joints (what each origin is attached to: occurrence, the feature, face, edge or sketch \
@@ -935,7 +935,7 @@ fn inspect_design_tool(opts: Options) -> Value {
     tool(
         "inspect_design",
         "Inspect the design",
-        "The whole design: user parameters (expression, value, errors), the timeline (features with type, suppressed, \
+        "Code-enabled designs include code.kind (history or compact), source_bytes and pending. On history prefer code.source then revision-checked code.apply via call_command. The whole design: user parameters (expression, value, errors), the timeline (features with type, suppressed, \
          rolled back, error, warning, timing), bodies (volume, area, centre of mass, bounding box, face/edge/vertex \
          counts), sketches, the active sketch, selection and undo depth. Sketches are summarised by default (id, name, \
          plane, counts of points, curves, constraints and profiles, degrees of freedom, solve status); their full contents \

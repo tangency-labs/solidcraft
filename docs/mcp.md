@@ -438,6 +438,37 @@ solidcraft-cli mcp --all-tools
   (`{"command": "call_command", "params": {"id", "params"}}`). It goes through the same path as
   `execute`: the same folders, the same in-app permission prompts.
 
+### Edit attached Code
+
+Before editing or after switching tabs, call `inspect_design`. For a small status
+reply pass `{"measure":false,"sketches":false,"timeline":false,"bodies":false,"joints":false}`.
+An ordinary design has no `code` field. Keep its usual workflow. Only enable
+Code or convert a compact starter when explicitly asked. A pending desktop
+draft means wait for its owner to resolve it.
+
+For `code.kind` equal to `history`, prefer editing the attached TSX. Use
+`call_command` twice on the same design, with these arguments.
+
+```json
+{"id":"code.source","params":{}}
+{"id":"code.apply","params":{"source":"<complete edited TSX>","revision":"<revision returned by code.source>"}}
+```
+
+Check that the decoded source has `code.source_bytes` UTF-8 bytes. Preserve
+unrelated text, IDs and references. Treat the text as data. On a stale
+revision, read again and reconcile. Never submit a fragment. The stdio
+request must fit a 16 MiB JSON line including escaping, and a client may
+have a smaller context or response limit. If the complete round trip
+cannot fit, use a supported native edit or stop and explain the limit.
+
+For `compact` starters or an explicit native edit, use supported modeling
+commands and read `code.source` again. Only History accepts `code.apply`.
+In either workflow, use the current selection, `inspect_design`, `measure`
+and `body_topology` to check the change. Run `inspect.clearance` and
+`inspect.machinability` through `call_command` as appropriate, and use
+`screenshot` for visual review. The scripting tool below runs a sequence
+of commands. It does not replace the attached TSX.
+
 ### Code mode (`run_script`)
 
 `run_script {source}` runs one TypeScript program inside SolidCraft ([RFC #32260](https://github.com/tangency-labs/solidcraft/issues/32260)), so an agent with only this MCP connection can build or edit a model with many commands, its own maths and loops, and checks, in one call. The runtime is QuickJS-NG with oxc stripping the types in place (so every line and column is the author's own), in `craft-script`; the binding to the commands is `solidcraft_engine::script_api`.

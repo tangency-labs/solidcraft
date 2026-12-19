@@ -153,6 +153,14 @@ impl Editor {
         self.base != self.draft
     }
 
+    #[cfg(test)]
+    pub(crate) fn draft_for_test(app: &SolveApp) -> Self {
+        let mut editor = Self::default();
+        editor.load(app, false);
+        editor.draft.push(' ');
+        editor
+    }
+
     fn load(&mut self, app: &SolveApp, force: bool) {
         let doc = &app.session.doc;
         let key = Arc::downgrade(doc);

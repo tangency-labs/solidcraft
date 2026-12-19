@@ -864,9 +864,23 @@ impl JsonSchema for BodiesDetail {
     }
 }
 
+/// Attached editable source, without sending its contents on inspection.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CodeInfo {
+    /// "history" for static History TSX, "compact" for a compact model.
+    pub kind: &'static str,
+    /// UTF-8 bytes in the applied source before JSON escaping.
+    pub source_bytes: usize,
+    /// The desktop has an unapplied editor draft.
+    pub pending: bool,
+}
+
 /// What `document.inspect` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct DocumentInspectResult {
+    /// Present only on Code-enabled designs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<CodeInfo>,
     /// The design's name.
     pub name: String,
     /// Its length unit.

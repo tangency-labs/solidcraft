@@ -1897,7 +1897,7 @@ impl SolveApp {
         }
         // The copy has no history and no file (#9624): an inspection reports the design's own.
         let s = &self.session;
-        let own = (id == "document.inspect").then(|| (s.undo.len(), s.redo.len(), s.path.clone()));
+        let own = (id == "document.inspect").then(|| (s.undo.len(), s.redo.len(), s.path.clone(), crate::control::pending_code(self)));
         let inspection = (id == "plugin.inspect").then(|| (self.session.uid, next_plugin_inspection()));
         #[cfg(test)]
         let gate = inspection.and(self.apply_gate.clone());
@@ -1908,7 +1908,10 @@ impl SolveApp {
             }
             let mut reply = match copy.execute(id, &params) {
                 Ok(mut v) => {
-                    if let (Some((undo, redo, path)), Some(o)) = (own, v.as_object_mut()) {
+                    if let (Some((undo, redo, path, pending)), Some(o)) = (own, v.as_object_mut()) {
+                        if let Some(code) = o.get_mut("code") {
+                            code["pending"] = json!(pending);
+                        }
                         o.insert("undo".into(), json!(undo));
                         o.insert("redo".into(), json!(redo));
                         o.insert("path".into(), json!(path));
@@ -2324,6 +2327,8 @@ impl SolveApp {
             let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, frame_watch, .. } = self;
             let mut shared_chat = preferences.agent_shared_session.then_some(agent_chat);
             let mut bg = crate::control::BackgroundContext {
+                #[cfg(not(target_arch = "wasm32"))]
+                code_panel: self.tsx.as_ref(),
                 preferences,
                 policy,
                 keymap,
@@ -2573,6 +2578,8 @@ impl SolveApp {
             let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, frame_watch, .. } = self;
             let mut shared_chat = preferences.agent_shared_session.then_some(agent_chat);
             let mut bg = crate::control::BackgroundContext {
+                #[cfg(not(target_arch = "wasm32"))]
+                code_panel: self.tsx.as_ref(),
                 preferences,
                 policy,
                 keymap,
@@ -2728,6 +2735,8 @@ impl SolveApp {
             }
             req.started.store(true, Ordering::Relaxed);
             let mut bg = crate::control::BackgroundContext {
+                #[cfg(not(target_arch = "wasm32"))]
+                code_panel: self.tsx.as_ref(),
                 preferences,
                 policy,
                 keymap,
@@ -2931,7 +2940,7 @@ fn answer_on_a_copy_for(
         copy.param_check = level;
     }
     let s = &slot.session;
-    let own = (id == "document.inspect").then(|| (s.undo.len(), s.redo.len(), s.path.clone()));
+    let own = (id == "document.inspect").then(|| (s.undo.len(), s.redo.len(), s.path.clone(), bg.pending_code(s.uid)));
     let inspection = (id == "plugin.inspect").then(|| (slot.session.uid, next_plugin_inspection()));
     #[cfg(test)]
     let gate = inspection.and(apply_gate.clone());
@@ -2942,7 +2951,10 @@ fn answer_on_a_copy_for(
         }
         let mut reply = match copy.execute(id, &params) {
             Ok(mut v) => {
-                if let (Some((undo, redo, path)), Some(o)) = (own, v.as_object_mut()) {
+                if let (Some((undo, redo, path, pending)), Some(o)) = (own, v.as_object_mut()) {
+                    if let Some(code) = o.get_mut("code") {
+                        code["pending"] = json!(pending);
+                    }
                     o.insert("undo".into(), json!(undo));
                     o.insert("redo".into(), json!(redo));
                     o.insert("path".into(), json!(path));

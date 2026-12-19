@@ -1010,6 +1010,10 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     typed_reply(
         "document.inspect",
         DocumentInspectResult {
+            #[cfg(not(target_arch = "wasm32"))]
+            code: crate::solid_code::info(&s.doc, false),
+            #[cfg(target_arch = "wasm32")]
+            code: None,
             name: s.doc.name.clone(),
             units: s.doc.units.clone(),
             metadata: s.doc.metadata.0.clone(),
