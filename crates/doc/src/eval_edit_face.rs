@@ -76,7 +76,7 @@ fn followed_face(body: &str, mb: &ModelBody, at: Vec3) -> Result<usize> {
 fn changed_face(why: &NetRefused) -> String {
     match why {
         NetRefused::NotSpline { kind } => {
-            format!("it is now a {kind} surface, not a spline (an analytic face is never converted to be edited)")
+            format!("it is now a {kind} surface, not a spline (editing an analytic face is not supported yet)")
         }
         NetRefused::Trimmed => "it is now trimmed: an upstream change cut or split it inside its surface".to_owned(),
         why => why.to_string(),
@@ -187,7 +187,7 @@ mod tests {
         let net = refused(NetEditRefused::NetChanged { face: 2 }, &base, NetCounts { u: 9, v: 7 });
         assert!(matches!(&net, DocError::Invalid(w) if w.contains("from 7 x 7 to 9 x 7") && w.contains("net_changed")), "{net:?}");
         let plane = refused(NetEditRefused::Net { face: 0, why: NetRefused::NotSpline { kind: "plane" } }, &base, base.count);
-        assert!(matches!(&plane, DocError::Invalid(w) if w.contains("now a plane surface") && w.contains("never converted")), "{plane:?}");
+        assert!(matches!(&plane, DocError::Invalid(w) if w.contains("now a plane surface") && w.contains("not supported yet")), "{plane:?}");
         let trimmed = refused(NetEditRefused::Net { face: 0, why: NetRefused::Trimmed }, &base, base.count);
         assert!(matches!(&trimmed, DocError::Invalid(w) if w.contains("now trimmed")), "{trimmed:?}");
         assert_eq!(

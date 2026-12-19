@@ -92,7 +92,7 @@ pub fn field_of_moves(
 ///
 /// # Errors
 /// [`Error::Argument`] for a face past the record's list or not on a B-spline surface of its own
-/// (an analytic face, which is never converted to be edited); [`Error::Unsupported`] for a trimmed
+/// (an analytic face: editing one is not supported yet); [`Error::Unsupported`] for a trimmed
 /// face, a rational surface, or a field that moves a side of a face whose net changed since the
 /// field was made; the kernel's refusal of the field (its net not matching its knots) as its
 /// status; as [`super::move_face_cvs`] for the faces that follow a moved side.

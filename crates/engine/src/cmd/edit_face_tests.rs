@@ -122,7 +122,7 @@ fn the_edit_follows_its_face_through_an_upstream_change() {
     }
 }
 
-/// An analytic face is refused in its own words, never converted; so are a point a lock holds, a
+/// An analytic face is refused in its own words (not supported yet); so are a point a lock holds, a
 /// point past the net, moves that move nothing, and hostile parameters. Nothing is changed.
 #[test]
 fn analytic_faces_locked_points_and_hostile_moves_are_refused() {

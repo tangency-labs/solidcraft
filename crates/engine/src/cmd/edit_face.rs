@@ -35,7 +35,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("surface.edit_face", "E
          Keeps the moves as an offset field over the face, added again whenever the design is evaluated, so the edit \
          follows the face through upstream changes, and fails naming what changed where it cannot (the face gone, \
          split, merged, reversed, trimmed, no longer a spline, or its net changed under a moved side: net_changed). \
-         Refuses an analytic face (not_spline; never converted), a trimmed or rational face (trimmed, rational), a move \
+         Refuses an analytic face (not_spline; not supported yet), a trimmed or rational face (trimmed, rational), a move \
          outside the net or held by a lock. → the feature's result, plus body, face, face_name, degree {u,v}, count {u,v} \
          and largest_move_mm",
     )];
