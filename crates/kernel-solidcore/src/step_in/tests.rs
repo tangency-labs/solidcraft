@@ -8920,6 +8920,65 @@ fn a_shaft_shoulder_cone_rounding_error_from_a_cylinder_imports_closed() {
     assert_closed_solid(&shaft(6.9e-13), 4, volume);
 }
 
+/// The same shoulder written as two faces instead of one band: each half wall is a face of one
+/// loop — the lower half circle, the ruling up at one split, the upper half circle back and the
+/// ruling down at the other — so the cone is two one-loop faces that wind nothing round the
+/// axis. Both read as the cylinders they are within the file's tolerance, and the shaft closes
+/// with its volume of revolution (#33823).
+#[test]
+fn a_shaft_shoulder_cone_split_in_two_imports_closed() {
+    let r = 6.0_f64;
+    let volume = std::f64::consts::PI * r * r * 20.0;
+    let shaft = |semi_angle: f64| {
+        // The top ring exactly on the cone as written: r plus 10 mm of tan(semi-angle).
+        let r_top = r + 10.0 * semi_angle.det_tan();
+        let mut w = Entities::default();
+        // The bottom ring, closed as one edge: the bottom face and the wall share it.
+        let v0 = w.vertex([r, 0.0, 0.0]);
+        let a0 = w.axis([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let ring0 = w.add(format!("CIRCLE('',#{a0},{r:?})"));
+        let c0 = w.add(format!("EDGE_CURVE('',#{v0},#{v0},#{ring0},.T.)"));
+        // The shoulder's two rings, each split at angles 0 and π into a half circle each way.
+        let split = |w: &mut Entities, r: f64, z: f64| {
+            let (ve, vw) = (w.vertex([r, 0.0, z]), w.vertex([-r, 0.0, z]));
+            let a = w.axis([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+            let c = w.add(format!("CIRCLE('',#{a},{r:?})"));
+            let (arc_e, arc_w) = (w.add(format!("EDGE_CURVE('',#{ve},#{vw},#{c},.T.)")), w.add(format!("EDGE_CURVE('',#{vw},#{ve},#{c},.T.)")));
+            ((ve, [r, 0.0, z]), (vw, [-r, 0.0, z]), arc_e, arc_w)
+        };
+        let ((e1, p1), (w1, q1), arc1_e, arc1_w) = split(&mut w, r, 10.0);
+        let ((e2, p2), (w2, q2), arc2_e, arc2_w) = split(&mut w, r_top, 20.0);
+        // The two rulings between the splits: straight lines on the cone at angles 0 and π.
+        let rule_e = step_line_edge(&mut w, (e1, p1), (e2, p2));
+        let rule_w = step_line_edge(&mut w, (w1, q1), (w2, q2));
+        let down = w.axis([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+        let bottom_plane = w.add(format!("PLANE('',#{down})"));
+        let a_wall = w.axis([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let cyl_out = w.add(format!("CYLINDRICAL_SURFACE('',#{a_wall},{r:?})"));
+        let cone = |w: &mut Entities| {
+            let a = w.axis([0.0, 0.0, 10.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+            w.add(format!("CONICAL_SURFACE('',#{a},{r:?},{semi_angle:?})"))
+        };
+        let (cone_a, cone_b) = (cone(&mut w), cone(&mut w));
+        let a_top = w.axis([0.0, 0.0, 20.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let top_plane = w.add(format!("PLANE('',#{a_top})"));
+        let faces = [
+            step_face_with_bounds(&mut w, &[&[(c0, false)]], bottom_plane, true),
+            // The wall: the closed bottom ring, then the shoulder's lower ring run backwards
+            // as one loop (its two halves in reverse, as the band's upper loop was).
+            step_face_with_bounds(&mut w, &[&[(c0, true)], &[(arc1_w, false), (arc1_e, false)]], cyl_out, true),
+            // Each shoulder half: one loop of the lower half circle, the ruling up, the upper
+            // half circle back and the ruling down.
+            step_face_with_bounds(&mut w, &[&[(arc1_e, true), (rule_w, true), (arc2_e, false), (rule_e, false)]], cone_a, true),
+            step_face_with_bounds(&mut w, &[&[(arc1_w, true), (rule_e, true), (arc2_w, false), (rule_w, false)]], cone_b, true),
+            step_face_with_bounds(&mut w, &[&[(arc2_e, true), (arc2_w, true)]], top_plane, true),
+        ];
+        with_file_tolerance(w.solid(&faces))
+    };
+    assert_closed_solid(&shaft(3.49e-14), 5, volume);
+    assert_closed_solid(&shaft(6.9e-13), 5, volume);
+}
+
 type P3 = [f64; 3];
 
 fn cross3(a: P3, b: P3) -> P3 {

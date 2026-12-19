@@ -5068,6 +5068,73 @@ fn a_cone_is_kept_when_its_boundary_curve_rises_past_its_samples() {
     assert!(matches!(record, BSurface::Cylinder { radius, .. } if radius == 5.0), "{data}: {record:?}");
 }
 
+/// #33823 review: a face of one loop is read as the cylinder only when its bound winds nothing
+/// round the axis. A loop winding once round bounds a cap running to the apex, where the
+/// deviation is the radius however small the angle: the cap's bare circle keeps the cone it is,
+/// every sample of it lying within tolerance, and so does the same circle with its seam out to
+/// the apex and back. A loop that winds nothing — the split shaft's half wall, two half circles
+/// and the two rulings between them — lies clear of the apex, within the boundary heights, and
+/// reads as the cylinder.
+#[test]
+fn a_one_loop_cone_face_reads_as_a_cylinder_only_when_its_bound_clears_the_apex() {
+    let data = "#10=CONICAL_SURFACE('',#4,5.,3.49e-14);";
+    let exch = parse(&format!(
+        "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);{data}\n"
+    ));
+    let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
+    let at = |a: f64, z: f64| Vec3::new(5.0 * det::cos(a), 5.0 * det::sin(a), z);
+    let quarter = std::f64::consts::PI / 4.0;
+    // The half wall's bound, walked as the reader walks a loop: the lower half circle from angle
+    // 0 to π, the ruling up at angle π, the upper half circle back from π to 0, and the ruling
+    // down at angle 0 — winding nothing round the axis, its heights within 0 to 10 mm.
+    let mut half_wall = Vec::new();
+    for k in 0..=4 {
+        half_wall.push(at(quarter * f64::from(k), 0.0));
+    }
+    for k in 1..=4 {
+        half_wall.push(Vec3::new(-5.0, 0.0, 2.5 * f64::from(k)));
+    }
+    for k in (0..=4).rev() {
+        half_wall.push(at(quarter * f64::from(k), 10.0));
+    }
+    for k in (1..=4).rev() {
+        half_wall.push(Vec3::new(5.0, 0.0, 10.0 - 2.5 * f64::from(k)));
+    }
+    half_wall.push(at(0.0, 0.0));
+    let ext = swept::Extent { points: half_wall.clone(), seam: Vec::new(), walks: vec![half_wall], curves: Vec::new() };
+    let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE).unwrap();
+    assert!(matches!(record, BSurface::Cylinder { radius: 5.0, .. }), "{data}: {record:?}");
+    // The cap's bare circle: every sample at height 0, the deviation nil — yet the loop winds
+    // once round the axis, so the face is the cap running to the apex and stays the cone.
+    let mut bare = Vec::new();
+    for k in 0..8 {
+        bare.push(at(quarter * f64::from(k), 0.0));
+    }
+    bare.push(at(0.0, 0.0));
+    let ext = swept::Extent { points: bare.clone(), seam: Vec::new(), walks: vec![bare], curves: Vec::new() };
+    let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE).unwrap();
+    assert!(matches!(record, BSurface::Cone { .. }), "{data}: {record:?}");
+    // The same circle with its seam out to the apex and back (as #5193's turned pin writes it):
+    // the seam reaches the apex, where the deviation is the radius, and the loop winds once.
+    let apex = -5.0 / 3.49e-14;
+    let mut seamed = Vec::new();
+    for k in 0..8 {
+        seamed.push(at(quarter * f64::from(k), 0.0));
+    }
+    for k in 1..=8 {
+        let t = f64::from(k) / 8.0;
+        seamed.push(Vec3::new(5.0 * (1.0 - t), 0.0, apex * t));
+    }
+    for k in (1..=8).rev() {
+        let t = f64::from(k) / 8.0;
+        seamed.push(Vec3::new(5.0 * (1.0 - t), 0.0, apex * t));
+    }
+    seamed.push(at(0.0, 0.0));
+    let ext = swept::Extent { points: seamed.clone(), seam: Vec::new(), walks: vec![seamed], curves: Vec::new() };
+    let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE).unwrap();
+    assert!(matches!(record, BSurface::Cone { .. }), "{data}: {record:?}");
+}
+
 /// An OFFSET_SURFACE of a B-spline (a lofted sheet thickened in MitCad, written by OpenCascade:
 /// #15527, whose two offset faces were left out and the part came in open) is read as the
 /// kernel's certified offset over the spline's own (u, v): at each of the file's parameters

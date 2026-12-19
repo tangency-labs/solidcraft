@@ -1078,22 +1078,38 @@ fn flat_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, t
 /// A cone written as the cylinder it is within the file's tolerance (a semi-angle a rounding
 /// error from zero, as a writer that rounds an axis-aligned face does) as that cylinder: the
 /// cylinder of the same frame and radius. The cone's radius at height `v` over the origin is
-/// `radius + v tan a`, so its radial deviation from that cylinder is `|v tan a|`. Over a band —
-/// a face of two or more loops, its region lying between the boundary heights — that deviation
-/// is largest at the boundary heights, which each boundary curve's support bounds between its
-/// samples. A face of one loop is a cap running to the apex, where the deviation is `radius`
-/// however small the angle, so a cap is kept as the cone it is (its pole seam needs the apex,
-/// which a cylinder has none of). `None` unless the deviation is within `tol`. STEP's normal
-/// there is `radius + v tan a` along the radial, the cylinder's along the same radial, so the
-/// record's is opposite STEP's where `radius + v tan a < 0`.
+/// `radius + v tan a`, so its radial deviation from that cylinder is `|v tan a|`. Over a face
+/// that lies clear of the cone's apex — a band of two or more loops, or one loop that does not
+/// wind round the axis — that deviation is largest at the boundary heights, which each boundary
+/// curve's support bounds between its samples. A face of one loop whose bound winds round the
+/// axis is a cap running to the apex, where the deviation is `radius` however small the angle,
+/// so such a cap is kept as the cone it is (its pole seam needs the apex, which a cylinder has
+/// none of). `None` unless the deviation is within `tol`. STEP's normal there is `radius + v tan a`
+/// along the radial, the cylinder's along the same radial, so the record's is opposite STEP's
+/// where `radius + v tan a < 0`.
 fn round_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, tol: f64, reversed: &mut bool) -> Option<BSurface> {
-    // One loop bounds a cap whose region reaches the apex, where the deviation is the radius;
-    // only a band of two or more loops stays within its boundary heights. (#33823)
-    if ext.walks.len() == 1 {
-        return None;
-    }
     let (o, k) = (v3(position.origin), v3(position.axis).normalized()?);
     let tan = det::tan(semi_angle);
+    // A loop winding round the axis bounds a cap whose region reaches the apex, however the
+    // file writes it (a bare circle, or a circle with its seam out to the apex and back); there
+    // the deviation is the radius, so the cap is kept as the cone it is. A loop that does not
+    // wind round the axis lies clear of the apex, its region within the boundary heights, and is
+    // tested like a band. (#33823)
+    if let [walk] = ext.walks.as_slice() {
+        let mut turn = 0.0;
+        let mut prev: Option<Vec3> = None;
+        for p in walk {
+            let d = *p - o;
+            let w = d - k * d.dot(k);
+            if let Some(q) = prev {
+                turn += det::atan2(q.cross(w).dot(k), q.dot(w));
+            }
+            prev = Some(w);
+        }
+        if turn.abs() >= PI {
+            return None;
+        }
+    }
     let mut deviation: f64 = 0.0;
     let mut widest: Option<(f64, f64)> = None;
     for p in &ext.points {
