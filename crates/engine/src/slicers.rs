@@ -1106,7 +1106,9 @@ impl Slicer {
     fn spawn(&self, args: Vec<String>) -> std::io::Result<()> {
         use std::process::{Command, Stdio};
         let program = self.command.first().ok_or_else(|| std::io::Error::other("no program to start"))?;
-        let mut child = Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+        let mut command = Command::new(program);
+        without_appimage_variables(command.args(args)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = command.spawn()?;
         // A launcher that hands the file to an open slicer exits at once: reap it so it never lingers as a
         // zombie. Only when the system gives a thread: the slicer is started either way, and an unreaped
         // launcher costs less than an app that crashed on a busy machine.
@@ -1209,6 +1211,21 @@ enum Bus {
     Slow,
     /// `busctl` is missing, failed, or this is not a system that has it: it can't be told.
     Unknown,
+}
+
+/// The variables the AppImage runtime sets for SolidCraft alone. A program started from here must not
+/// inherit them: a slicer installed on the system that keeps an inherited `APPDIR` looks for its own
+/// libraries under SolidCraft's mount, and exits at once (ticket T-7599).
+#[cfg(not(target_arch = "wasm32"))]
+const APPIMAGE_VARIABLES: [&str; 4] = ["APPDIR", "APPIMAGE", "ARGV0", "OWD"];
+
+/// Take the AppImage runtime's own variables out of the environment `command` starts with.
+#[cfg(not(target_arch = "wasm32"))]
+fn without_appimage_variables(command: &mut std::process::Command) -> &mut std::process::Command {
+    for name in APPIMAGE_VARIABLES {
+        command.env_remove(name);
+    }
+    command
 }
 
 /// The session bus's names, as `busctl --user --no-legend --no-pager list` (`program` is
@@ -1375,6 +1392,17 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_slicer_is_started_without_the_appimage_variables() {
+        let mut command = std::process::Command::new("slicer");
+        super::without_appimage_variables(&mut command);
+        let removed: Vec<String> =
+            command.get_envs().filter(|(_, value)| value.is_none()).map(|(name, _)| name.to_string_lossy().into_owned()).collect();
+        for name in ["APPDIR", "APPIMAGE", "ARGV0", "OWD"] {
+            assert!(removed.iter().any(|r| r == name), "{name} is passed on: {removed:?}");
+        }
+    }
     #[cfg(unix)]
     use super::test_support::fake_program;
     use super::*;
