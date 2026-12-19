@@ -90,7 +90,7 @@ use solidcraft_doc::drawing::flat_ref::{FlatFeatures, FlatKind, FlatRef, FlatSha
 use solidcraft_doc::drawing::note::{Anchor, Note};
 use solidcraft_doc::drawing::symbol::{PlacedSymbol, Symbol};
 use solidcraft_doc::drawing::view::{Cut, FlatOf, ResolvedView, View, ViewKind, ViewPlace};
-use solidcraft_doc::drawing::weld_symbol::{Reading, WeldSymbol, convention};
+use solidcraft_doc::drawing::weld_symbol::{Reading, WeldSymbol, convention, name_of};
 use solidcraft_doc::drawing::{Drawing, FillRegionStatus, ResolvedSketchFill, Sheet, SheetSketch, SketchFill, Updates};
 use solidcraft_doc::drawing_view::TangentEdges;
 use solidcraft_doc::{DocError, Document, ModelState, ThreadInfo, expr::ParamDef, ids};
@@ -2630,12 +2630,23 @@ pub(crate) fn weld_symbol_now(s: &Session, d: &Drawing, id: u64) -> Option<(Opti
     Some((drawn.tip_mm, drawn_tip, drawn.why))
 }
 
+/// A weld whose joint a view draws near a point: what the Weld tool's first click picks.
+pub struct WeldNear {
+    /// The weld's id in the design the view shows.
+    pub weld: u64,
+    /// Its name as that design has it: its own label, else `W<number>`.
+    pub name: String,
+    /// How far along its joint (0 to 1) the point is.
+    pub along: f64,
+    /// Why it can't have a symbol, when it says nothing a symbol can show.
+    pub why: Option<String>,
+}
+
 /// The welds of the design view `view` of the open drawing shows whose joint the view draws within
-/// `band_mm` of paper point `point` (from the view's centre), nearest first: each its id, how far
-/// along its joint (0 to 1) the point is, and why it can't have a symbol when it says nothing a
-/// symbol can show. What the Weld tool's first click picks: `drawing.weld.add` then decides whether
-/// the view shows the joint there.
-pub fn weld_joints_near(s: &Session, view: u64, point: Vec2, band_mm: f64) -> Vec<(u64, f64, Option<String>)> {
+/// `band_mm` of paper point `point` (from the view's centre), nearest first, read from that design
+/// (which need not be the open one). What the Weld tool's first click picks: `drawing.weld.add`
+/// then decides whether the view shows the joint there.
+pub fn weld_joints_near(s: &Session, view: u64, point: Vec2, band_mm: f64) -> Vec<WeldNear> {
     let Ok(d) = s.drawing("drawing.weld") else { return Vec::new() };
     let Some(frame) = view_shape_now(s, d, view).and_then(|now| now.frame) else { return Vec::new() };
     let all = |from: &Session, _: &Drawing, _: &[u64]| {
@@ -2645,21 +2656,21 @@ pub fn weld_joints_near(s: &Session, view: u64, point: Vec2, band_mm: f64) -> Ve
             reading @ Reading::NoSymbol { .. } => Some((doc.weld_joint(&state, weld)?, reading.why())),
             Reading::JointLost { .. } | Reading::NoWeld => None,
         };
-        Ok(vec![doc.welds.iter().filter_map(|weld| Some((weld.id, joint(weld.id)?))).collect::<Vec<_>>()])
+        Ok(vec![doc.welds.iter().filter_map(|weld| Some((weld.id, name_of(weld), joint(weld.id)?))).collect::<Vec<_>>()])
     };
     let read = ViewSessions::new(s).read_sessions_on(d, &[(view, view)], all).ok().and_then(|mut all| all.pop()).unwrap_or_default();
-    let mut near: Vec<(u64, f64, f64, Option<String>)> = read
+    let mut near: Vec<(f64, WeldNear)> = read
         .into_iter()
-        .filter_map(|(weld, (tie, why))| {
+        .filter_map(|(weld, name, (tie, why))| {
             let [a, b] = tie.run.map(|p| frame.to_paper(p.into()));
             let joint = Seg2::Line { a, b };
             let along = if a == b { 0.5 } else { joint.closest_param(point) };
             let distance = joint.distance_to(point);
-            (distance <= band_mm).then_some((weld, along, distance, why))
+            (distance <= band_mm).then_some((distance, WeldNear { weld, name, along, why }))
         })
         .collect();
-    near.sort_by(|x, y| x.2.total_cmp(&y.2));
-    near.into_iter().map(|(weld, along, _, why)| (weld, along, why)).collect()
+    near.sort_by(|x, y| x.0.total_cmp(&y.0));
+    near.into_iter().map(|(_, weld)| weld).collect()
 }
 
 /// Whether `d` still has the dimension, note, balloon or weld symbol `id`: what the sheet's cache of

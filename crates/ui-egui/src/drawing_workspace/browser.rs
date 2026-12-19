@@ -308,6 +308,7 @@ fn show_objects(app: &mut SolveApp, rows: &mut Rows<'_>, drawing: &Drawing, shee
         ("table", "drawing_edit_table", objects.tables),
         ("dimension", "dimension", objects.dimensions),
         ("balloon", "", objects.balloons),
+        ("weld_symbol", "", objects.weld_symbols),
         ("note", "", objects.notes),
         ("image", "", objects.images),
         ("revision_tag", "", objects.tags),
@@ -319,7 +320,9 @@ fn show_objects(app: &mut SolveApp, rows: &mut Rows<'_>, drawing: &Drawing, shee
                 Some(table::Kind::Revision) => tr!(app, "ui.drawing_browser_revision_table").to_string(),
                 None => solidcraft_ui_text::format(&format!("ui.drawing_browser_{kind}"), &[("number", &(index + 1).to_string())]),
             };
-            let editor = matches!(kind, "table" | "dimension" | "note" | "balloon" | "revision_tag").then(|| page_for(drawing, object)).flatten();
+            let editor = matches!(kind, "table" | "dimension" | "note" | "balloon" | "weld_symbol" | "revision_tag")
+                .then(|| page_for(drawing, object))
+                .flatten();
             let hit = row(
                 rows,
                 Node {

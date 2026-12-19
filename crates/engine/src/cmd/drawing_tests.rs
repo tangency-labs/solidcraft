@@ -1574,13 +1574,14 @@ fn inspect_lists_each_sheets_views_in_order() {
     let dimension = run(&mut s, "drawing.dimension.add", json!({"view": front_id, "kind": {"length": {"edge": [50, 0, 20]}}}));
     let (features, evaluations) = (s.doc.features.clone(), s.evaluations);
     let reply = run(&mut s, "drawing.inspect", json!({}));
-    let mut expected =
-        vec![json!({"id": front_id, "kind": "base", "label": "Front", "dimensions": [dimension["record"]["id"]], "balloons": [], "notes": []})];
-    let right_and_top = [
-        json!({"id": right_id, "kind": "projected", "parent": front_id, "side": "right", "label": "Right of Front", "dimensions": [], "balloons": [ids::encode(balloon)], "notes": []}),
-        json!({"id": top_id, "kind": "projected", "parent": right_id, "side": "above", "label": "Above Right of Front", "dimensions": [], "balloons": [], "notes": []}),
+    let mut expected = vec![
+        json!({"id": front_id, "kind": "base", "label": "Front", "dimensions": [dimension["record"]["id"]], "balloons": [], "notes": [], "weld_symbols": []}),
     ];
-    let left_entry = json!({"id": left_id, "kind": "projected", "parent": front_id, "side": "left", "label": "Left of Front", "dimensions": [], "balloons": [], "notes": []});
+    let right_and_top = [
+        json!({"id": right_id, "kind": "projected", "parent": front_id, "side": "right", "label": "Right of Front", "dimensions": [], "balloons": [ids::encode(balloon)], "notes": [], "weld_symbols": []}),
+        json!({"id": top_id, "kind": "projected", "parent": right_id, "side": "above", "label": "Above Right of Front", "dimensions": [], "balloons": [], "notes": [], "weld_symbols": []}),
+    ];
+    let left_entry = json!({"id": left_id, "kind": "projected", "parent": front_id, "side": "left", "label": "Left of Front", "dimensions": [], "balloons": [], "notes": [], "weld_symbols": []});
     // The front's two views in id order, each followed by what is projected from it.
     if right < left {
         expected.extend(right_and_top);

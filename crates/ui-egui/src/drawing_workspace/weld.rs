@@ -23,6 +23,8 @@ pub(super) struct Draft {
     revision: u64,
     view: u64,
     weld: u64,
+    /// The weld's name, as the design the view shows has it.
+    name: String,
     /// Where along its joint the arrow lands, 0 to 1.
     along: f64,
     /// The line clicked, shaded while the pick stands.
@@ -47,16 +49,10 @@ pub(crate) fn clear_picks(app: &mut SolveApp) -> bool {
     app.drawing_workspace.weld.take().is_some()
 }
 
-/// The weld's name as the design has it: its own label, else `W<number>`.
-fn weld_name(app: &SolveApp, weld: u64) -> Option<String> {
-    let record = app.session.doc.welds.iter().find(|record| record.id == weld)?;
-    Some(solidcraft_engine::doc::drawing::weld_symbol::name_of(record))
-}
-
 /// The tool's card: the weld picked, in the shared selector (its clear drops the pick, as the first
 /// Esc does), what the next click does, then Finish.
 pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context) {
-    let picked = app.drawing_workspace.weld.as_ref().map(|draft| draft.weld).and_then(|weld| weld_name(app, weld));
+    let picked = app.drawing_workspace.weld.as_ref().map(|draft| draft.name.clone());
     let step = if has_pick(app) { "ui.drawing_weld_tool.place" } else { "ui.drawing_weld_tool.pick" };
     let (clear, answer) = crate::drawing_weld_tool_panel::placing(app, ctx, picked.as_deref(), step);
     if clear {
@@ -105,16 +101,16 @@ fn pick(app: &mut SolveApp, sheet: u64, revision: u64, point: Vec2, band: f64) -
         }
     };
     let centre = app.session.drawing("drawing.inspect").ok().and_then(|drawing| drawing.view_centre(view).ok())?;
-    let Some((weld, along, why)) = drawing_scene::weld_joints_near(&app.session, view, point - centre, band).into_iter().next() else {
+    let Some(near) = drawing_scene::weld_joints_near(&app.session, view, point - centre, band).into_iter().next() else {
         app.set_status(tr!("ui.drawing_weld_tool.no_weld").to_owned(), true);
         return None;
     };
     // A weld that says nothing a symbol can show is named, not passed over.
-    if let Some(why) = why {
+    if let Some(why) = near.why {
         app.set_status(why, true);
         return None;
     }
-    Some(Draft { sheet, revision, view, weld, along, picked })
+    Some(Draft { sheet, revision, view, weld: near.weld, name: near.name, along: near.along, picked })
 }
 
 /// Adds the symbol `draft` picks, its elbow at paper point `point`. A refusal (a joint the view

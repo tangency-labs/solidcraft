@@ -21,7 +21,7 @@ pub(crate) fn placing(app: &mut SolveApp, ctx: &egui::Context, picked: Option<&s
     let title = tr!("ui.drawing_panel.weld");
     let answer = drawing_tool_panel::placing(app, ctx, CARD, COMMAND, title, None, |_, body| {
         let weld = Control::Pick {
-            label: "Weld",
+            label: tr!("ui.drawing_weld.weld"),
             text: picked.unwrap_or(tr!("dialog.select")),
             active: picked.is_none(),
             filled: picked.is_some(),

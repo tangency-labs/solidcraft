@@ -66,6 +66,7 @@ use solidcraft_doc::drawing::view::{
     Beside, DetailBoundary, Diagonal, ResolvedView, SetBy, Setting, View, ViewKind, ViewLabel, ViewPlace, check_hidden_bodies,
     check_occurrence_paths, check_overlays, check_pose, kept_turn, turn_sin_cos,
 };
+use solidcraft_doc::drawing::weld_symbol::WeldSymbol;
 use solidcraft_doc::drawing::{Owner, SheetSketch};
 use solidcraft_doc::drawing_view::{
     Exploded, HiddenBodies, HiddenBody, JointPose, Looking, MAX_OVERLAYS, MAX_POSE_JOINTS, OccurrencePaths, Pose, Shows, StudyStep, TangentEdges,
@@ -243,7 +244,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
             "sheet: id or name; ",
             "position_mm?: [x, y] for the copy's centre (default the sheet's centre); ",
             "with_linked?: the views lined up with it copied too, lined up with the copy (true), or not (false); ",
-            "needed when it has any → {view: the copy, sheet, views: [the copies, its first], outside?: [those whose boundary leaves the sheet's drawing space or lies over its title block]}. A copy follows none of the views it was copied from: a projected view copied alone becomes a base view, looking the way it did, with the settings it had. Each view's dimensions, balloons, notes, sketches, centre marks and centre lines are copied with it, with ids of their own. One undo step.",
+            "needed when it has any → {view: the copy, sheet, views: [the copies, its first], outside?: [those whose boundary leaves the sheet's drawing space or lies over its title block]}. A copy follows none of the views it was copied from: a projected view copied alone becomes a base view, looking the way it did, with the settings it had. Each view's dimensions, balloons, notes, sketches, centre marks, centre lines and weld symbols are copied with it, with ids of their own. One undo step.",
         )),
     CommandSpec::new(BASE, "Base View", crate::checked!("drawing.view.base", base)).begins_edit()
         .icon("new")
@@ -1133,10 +1134,10 @@ fn change(d: &mut Drawing, id: u64, set: &ViewSet, found: &Found) -> Result<Vec<
     Ok(d.view(id).map(|after| changed_fields(&before, after)).unwrap_or_default())
 }
 
-/// The notes, balloons, feature control frames, datum features and placed symbols on view `id` of
-/// `d`, turned `degrees` anticlockwise about its centre with it: their places (and a face's leader
-/// end) are paper offsets from that centre, so they stay where they were on its picture. A note or a
-/// symbol on the sheet stays.
+/// The notes, balloons, feature control frames, datum features, placed symbols and weld symbols on
+/// view `id` of `d`, turned `degrees` anticlockwise about its centre with it: their places (and a
+/// face's leader end) are paper offsets from that centre, so they stay where they were on its
+/// picture. A note or a symbol on the sheet stays.
 fn turn_placed_on(d: &mut Drawing, id: u64, degrees: f64) {
     if degrees == 0.0 {
         return;
@@ -1174,6 +1175,11 @@ fn turn_placed_on(d: &mut Drawing, id: u64, degrees: f64) {
     for placed in d.placed_symbols.iter_mut().filter(|placed| placed.anchor.view() == Some(id)) {
         let placed = Arc::make_mut(placed);
         placed.at = turned(placed.at);
+    }
+    // So is a weld symbol's elbow; its arrow lands on the joint wherever the view draws it.
+    for symbol in d.weld_symbols.iter_mut().filter(|symbol| symbol.view == id) {
+        let symbol = Arc::make_mut(symbol);
+        symbol.at = turned(symbol.at);
     }
 }
 
@@ -1594,8 +1600,8 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let originals: Vec<u64> = std::iter::once(id).chain(linked.into_iter().filter(|_| with_linked)).collect();
-    // Each view's dimensions, balloons, notes, centre marks, centre lines, sketches and placed symbols
-    // are part of what it shows, so they are copied with it.
+    // Each view's dimensions, balloons, notes, centre marks, centre lines, sketches, placed symbols and
+    // weld symbols are part of what it shows, so they are copied with it.
     let measured: Vec<u64> = record.dimensions.iter().filter(|d| originals.contains(&d.view)).map(|d| d.id).collect();
     let ballooned: Vec<u64> = record.balloons.iter().filter(|b| originals.contains(&b.view)).map(|b| b.id).collect();
     let marked: Vec<u64> = record.centre_marks.iter().filter(|m| originals.contains(&m.view)).map(|m| m.id).collect();
@@ -1604,6 +1610,7 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
     let noted: Vec<u64> = record.notes.iter().filter(|n| n.anchor.view().is_some_and(|v| originals.contains(&v))).map(|n| n.id).collect();
     let sketched: Vec<u64> = record.sketches.iter().filter(|k| k.owner.view().is_some_and(|v| originals.contains(&v))).map(|k| k.id).collect();
     let placed: Vec<u64> = record.placed_symbols.iter().filter(|p| p.anchor.view().is_some_and(|v| originals.contains(&v))).map(|p| p.id).collect();
+    let welded: Vec<u64> = record.weld_symbols.iter().filter(|w| originals.contains(&w.view)).map(|w| w.id).collect();
     let mut copies = (0..originals.len()
         + measured.len()
         + ballooned.len()
@@ -1612,7 +1619,8 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
         + circled.len()
         + noted.len()
         + sketched.len()
-        + placed.len())
+        + placed.len()
+        + welded.len())
         .map(|_| record.allocate_id(&mut s.ids))
         .collect::<solidcraft_doc::Result<Vec<u64>>>()
         .map_err(|e| bad(COPY, e.to_string()))?;
@@ -1623,7 +1631,8 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
     let mut circle_copies = line_copies.split_off(lined.len());
     let mut note_copies = circle_copies.split_off(circled.len());
     let mut sketch_copies = note_copies.split_off(noted.len());
-    let placed_copies = sketch_copies.split_off(sketched.len());
+    let mut placed_copies = sketch_copies.split_off(sketched.len());
+    let weld_copies = placed_copies.split_off(placed.len());
     let copy_of = |old: u64| originals.iter().position(|o| *o == old).and_then(|i| copies.get(i)).copied();
     let sheet = s.edit_drawing(COPY, |d| {
         let (sheet, middle) = sheet_named(d, &request.sheet, COPY)?;
@@ -1768,6 +1777,15 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect();
         d.placed_symbols.add(copied);
+        let copied: Vec<Arc<WeldSymbol>> = welded
+            .iter()
+            .zip(&weld_copies)
+            .filter_map(|(old, new)| {
+                let original = d.weld_symbols.by_id(*old)?;
+                Some(Arc::new(WeldSymbol { id: *new, view: copy_of(original.view)?, ..original.clone() }))
+            })
+            .collect();
+        d.weld_symbols.add(copied);
         Ok(sheet)
     })?;
     let first = copies.first().copied().unwrap_or_default();

@@ -233,3 +233,64 @@ fn a_joint_on_a_moved_part_is_found_where_the_part_stands() {
     let point: Vec<f64> = read["point"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
     assert!((point[0] - 4.0).abs() < 1e-6 && (point[2] - 8.0).abs() < 1e-6, "{read}");
 }
+
+/// A cutting line that runs through the joint keeps it: the arrow lands on the cut, and the symbol is
+/// drawn, whichever side the arrows look to.
+#[test]
+fn a_joint_on_a_section_s_cut_is_kept() {
+    let (mut s, weld, _, _) = fixture();
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let top = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [120, 60]}));
+    // Along the design's X at y 0, through the joint's middle (it runs along Y at x 4, y -20 to 20).
+    for (arrows, at) in [("left", [300.0, 60.0]), ("right", [300.0, 250.0])] {
+        let line = json!({"kind": "full", "points": [[-40, 0], [20, 0]], "arrows": arrows});
+        let section = run(&mut s, "drawing.view.section", json!({"parent": top["view"], "line": line, "place": {"at": at}}));
+        let symbol = add(&mut s, section["view"].as_str().unwrap(), weld, [40.0, 30.0]);
+        let read = run(&mut s, INSPECT, json!({"symbol": symbol}));
+        assert_eq!(read["status"], "ok", "{arrows}: {read}");
+    }
+}
+
+/// A symbol turns with its view, as a balloon does, and a copied view takes a copy of it, with an id
+/// of its own, on the same weld at the same place.
+#[test]
+fn a_symbol_turns_and_is_copied_with_its_view() {
+    let (mut s, weld, front, _) = fixture();
+    let symbol = ids::decode(&add(&mut s, &front, weld, [40.0, 30.0])).unwrap();
+    let at = |s: &Session, id: u64| s.drawing("test").unwrap().weld_symbols.by_id(id).unwrap().at;
+    for (rotation, want) in [(90, [-30.0, 40.0]), (0, [40.0, 30.0])] {
+        run(&mut s, "drawing.view.edit", json!({"view": front, "set": {"rotation": rotation}}));
+        let [x, y] = at(&s, symbol);
+        assert!((x - want[0]).abs() < 1e-9 && (y - want[1]).abs() < 1e-9, "{rotation}: {:?}", [x, y]);
+    }
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let copy = run(&mut s, "drawing.view.copy_to_sheet", json!({"view": front, "sheet": sheet, "position_mm": [120, 250]}))["view"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let copy = ids::decode(&copy).unwrap();
+    let copied: Vec<WeldSymbol> = s.drawing("test").unwrap().weld_symbols.iter().filter(|w| w.view == copy).map(|w| (**w).clone()).collect();
+    let [copied] = &copied[..] else { panic!("{copied:?}") };
+    assert_ne!(copied.id, symbol);
+    assert_eq!((copied.weld, copied.at, copied.along), (weld, [40.0, 30.0], None));
+    assert_eq!(run(&mut s, INSPECT, json!({"symbol": ids::encode(copied.id)}))["status"], "ok");
+}
+
+/// A sheet's symbols are listed under their view by `drawing.inspect`, selected by `select.all`, and
+/// named when a sheet that holds one is deleted without its contents.
+#[test]
+fn a_sheet_lists_selects_and_names_its_symbols() {
+    let (mut s, weld, front, _) = fixture();
+    let symbol = add(&mut s, &front, weld, [40.0, 30.0]);
+    let read = run(&mut s, "drawing.inspect", json!({}));
+    let views = read["sheets"][0]["views"].as_array().unwrap();
+    let listed = views.iter().find(|view| view["id"] == front.as_str()).unwrap();
+    assert_eq!(listed["weld_symbols"], json!([symbol]), "{read}");
+    assert!(views.iter().filter(|view| view["id"] != front.as_str()).all(|view| view["weld_symbols"] == json!([])), "{read}");
+    // Two views and the symbol.
+    assert_eq!(run(&mut s, "select.all", json!({}))["selected"], 3);
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    run(&mut s, "drawing.sheet.add", json!({}));
+    let why = refused(&mut s, "drawing.sheet.delete", json!({"sheet": sheet}));
+    assert!(why.contains(&format!("1 weld symbol (`{symbol}`)")), "{why}");
+}

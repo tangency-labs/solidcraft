@@ -10,7 +10,8 @@
     "ui.drawing_weld_tool.no_weld": "No weld's joint is there. Click where a weld's joint shows in the view.",
     "ui.drawing_weld.weld": "Weld",
     "ui.drawing_weld.status": "Status",
-    "ui.drawing_weld.drawn": "Drawn, its arrow on the joint"
+    "ui.drawing_weld.drawn": "Drawn, its arrow on the joint",
+    "ui.drawing_browser_weld_symbol": "Weld Symbol {number}"
   },
   "ar": {
     "cmd.drawing.weld.add": "إضافة رمز لحام",
@@ -23,7 +24,8 @@
     "ui.drawing_weld_tool.no_weld": "لا توجد وصلة لحام هناك. انقر حيث تظهر وصلة اللحام في المسقط.",
     "ui.drawing_weld.weld": "اللحام",
     "ui.drawing_weld.status": "الحالة",
-    "ui.drawing_weld.drawn": "مرسوم، وسهمه على الوصلة"
+    "ui.drawing_weld.drawn": "مرسوم، وسهمه على الوصلة",
+    "ui.drawing_browser_weld_symbol": "رمز اللحام {number}"
   },
   "de": {
     "cmd.drawing.weld.add": "Schweißsymbol hinzufügen",
@@ -36,7 +38,8 @@
     "ui.drawing_weld_tool.no_weld": "Dort liegt kein Stoß einer Schweißnaht. Klicken Sie dort, wo der Stoß in der Ansicht zu sehen ist.",
     "ui.drawing_weld.weld": "Schweißnaht",
     "ui.drawing_weld.status": "Status",
-    "ui.drawing_weld.drawn": "Gezeichnet, der Pfeil auf dem Stoß"
+    "ui.drawing_weld.drawn": "Gezeichnet, der Pfeil auf dem Stoß",
+    "ui.drawing_browser_weld_symbol": "Schweißsymbol {number}"
   },
   "he": {
     "cmd.drawing.weld.add": "הוספת סמל ריתוך",
@@ -49,7 +52,8 @@
     "ui.drawing_weld_tool.no_weld": "אין שם מפרק ריתוך. לחצו במקום שבו מפרק הריתוך נראה בתצוגה.",
     "ui.drawing_weld.weld": "ריתוך",
     "ui.drawing_weld.status": "מצב",
-    "ui.drawing_weld.drawn": "משורטט, החץ על המפרק"
+    "ui.drawing_weld.drawn": "משורטט, החץ על המפרק",
+    "ui.drawing_browser_weld_symbol": "סמל ריתוך {number}"
   },
   "ja": {
     "cmd.drawing.weld.add": "溶接記号を追加",
@@ -62,7 +66,8 @@
     "ui.drawing_weld_tool.no_weld": "そこには溶接の継手がありません。ビューで溶接の継手が見えている位置をクリックしてください。",
     "ui.drawing_weld.weld": "溶接",
     "ui.drawing_weld.status": "状態",
-    "ui.drawing_weld.drawn": "描画済み（矢印は継手上）"
+    "ui.drawing_weld.drawn": "描画済み（矢印は継手上）",
+    "ui.drawing_browser_weld_symbol": "溶接記号 {number}"
   },
   "ko": {
     "cmd.drawing.weld.add": "용접 기호 추가",
@@ -75,7 +80,8 @@
     "ui.drawing_weld_tool.no_weld": "그곳에는 용접 이음부가 없습니다. 뷰에서 용접 이음부가 보이는 곳을 클릭하세요.",
     "ui.drawing_weld.weld": "용접",
     "ui.drawing_weld.status": "상태",
-    "ui.drawing_weld.drawn": "그려짐, 화살표가 이음부에 있음"
+    "ui.drawing_weld.drawn": "그려짐, 화살표가 이음부에 있음",
+    "ui.drawing_browser_weld_symbol": "용접 기호 {number}"
   },
   "vi": {
     "cmd.drawing.weld.add": "Thêm ký hiệu hàn",
@@ -88,7 +94,8 @@
     "ui.drawing_weld_tool.no_weld": "Không có mối ghép hàn ở đó. Hãy bấm vào chỗ mối ghép hàn hiện trong hình chiếu.",
     "ui.drawing_weld.weld": "Mối hàn",
     "ui.drawing_weld.status": "Trạng thái",
-    "ui.drawing_weld.drawn": "Đã vẽ, mũi tên trên mối ghép"
+    "ui.drawing_weld.drawn": "Đã vẽ, mũi tên trên mối ghép",
+    "ui.drawing_browser_weld_symbol": "Ký hiệu hàn {number}"
   },
   "zh": {
     "cmd.drawing.weld.add": "添加焊接符号",
@@ -101,6 +108,7 @@
     "ui.drawing_weld_tool.no_weld": "那里没有焊缝接头。请点击视图中显示焊缝接头的位置。",
     "ui.drawing_weld.weld": "焊缝",
     "ui.drawing_weld.status": "状态",
-    "ui.drawing_weld.drawn": "已绘制，箭头指向接头"
+    "ui.drawing_weld.drawn": "已绘制，箭头指向接头",
+    "ui.drawing_browser_weld_symbol": "焊接符号 {number}"
   }
 }
