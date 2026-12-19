@@ -1406,7 +1406,9 @@ fn scene_key_base(app: &SolveApp) -> u64 {
     // Not the session revision: selection and view-only commands bump it without changing the
     // model. The document identity catches edits, including appearance-only ones (whose world
     // state may be the same Arc).
-    let doc = std::sync::Arc::as_ptr(preview_doc.as_ref().unwrap_or(&app.session.doc)) as usize;
+    // A drag drawn by moving its bodies draws the design the world shown was placed from.
+    let drawn = joint_motions::drawn_from(app).map(|(doc, _)| doc);
+    let doc = std::sync::Arc::as_ptr(preview_doc.as_ref().or(drawn.as_ref()).unwrap_or(&app.session.doc)) as usize;
     let world = crate::open_meshing::shown_world(app);
     scene_key_for(app, doc, std::sync::Arc::as_ptr(&world) as usize, base_scene_key(app, &world))
 }
@@ -10021,6 +10023,10 @@ fn highlight_key_with_projection_and_scene(app: &SolveApp, model_key: u64, route
     crate::plane_resize::live_key().hash(&mut h);
     // The faces a dragged part came flush with are lit.
     app.viewport.occurrence_drag.as_ref().and_then(|d| d.flush.as_ref()).map(|f| (&f.own, &f.target)).hash(&mut h);
+    // A free drag drawn by moving its bodies lights faces and edges where the design has them.
+    if joint_motions::applied_world(app).is_some() {
+        joint_motions::key(app).hash(&mut h);
+    }
     for p in preview_points(app) {
         [p.x, p.y, p.z].map(f64::to_bits).hash(&mut h);
     }
@@ -10219,7 +10225,14 @@ struct EdgeHighlights {
 impl EdgeHighlights {
     /// Add `b`'s edges in styles `a` and `b2` ([`crate::gpu::lit_line_style`]); `false` when the
     /// model does not draw its edges from shared edges (the caller copies them).
-    fn add(&mut self, app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, a: u32, b2: u32) -> bool {
+    fn add(
+        &mut self,
+        app: &SolveApp,
+        b: &solidcraft_engine::doc::ModelBody,
+        body_slots: &crate::scene_palette::PaletteArena,
+        a: u32,
+        b2: u32,
+    ) -> bool {
         if crate::render_workspace::active(app) || app.preview.effective_replaced().contains(&b.name) {
             return false;
         }
@@ -10241,9 +10254,10 @@ impl EdgeHighlights {
                 self.meshes.len() - 1
             }
         };
+        let slot = body_slots.slots(&b.name).map_or(crate::gpu::UNMOVED_SLOT, |s| s.motion);
         let rows = [0, 1, 2].map(|r| [m[0][r] as f32, m[1][r] as f32, m[2][r] as f32, m[3][r] as f32]);
         let Some(inst) = self.meshes.get_mut(at) else { return false };
-        inst.place_edged(rows, crate::gpu::PaletteIndex(0), crate::gpu::PaletteIndex(a), crate::gpu::PaletteIndex(b2));
+        inst.place_moved(rows, crate::gpu::PaletteIndex(0), crate::gpu::PaletteIndex(a), crate::gpu::PaletteIndex(b2), slot);
         true
     }
 }
@@ -10471,6 +10485,16 @@ fn patch_edges<'a>(m: &'a solidcraft_engine::geom::Mesh, patch: &'a [usize]) -> 
     m.edge_faces.iter().enumerate().filter(|(e, fs)| m.edge_pickable(*e) && fs.iter().any(|f| patch.contains(&(*f as usize)))).map(|(e, _)| e)
 }
 
+/// The body the model scene draws for `b` (by name, in `began`, a free drag's world drawn by
+/// moving its bodies), whose own triangles a whole lit body is drawn again from: `b` itself
+/// without one.
+fn drawn_body<'a>(
+    began: &std::collections::HashMap<&str, &'a solidcraft_engine::doc::ModelBody>,
+    b: &'a solidcraft_engine::doc::ModelBody,
+) -> &'a solidcraft_engine::doc::ModelBody {
+    began.get(b.name.as_str()).copied().unwrap_or(b)
+}
+
 /// The highlight scene: origin widget, construction planes, selection and hover.
 pub(crate) fn build_highlight(app: &SolveApp) -> GpuScene {
     build_highlight_with_projection(app, &shown_route_lines(app), || display_proj(app))
@@ -10488,7 +10512,14 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     let mut sc = GpuScene::with_palette(
         crate::gpu::Palette::with_stable(body_slots.entries()).with_materials(body_slots.materials()).with_motions(body_slots.motions()),
     );
-    let st = interaction_state(app);
+    // A free drag drawn by moving its bodies (#28543): what is built here is built where the design
+    // has the bodies, and whole bodies are lit from the model's own triangles, which the drag
+    // moves on the GPU from the world it is drawn from.
+    let drag_world = joint_motions::applied_world(app);
+    let st = if drag_world.is_some() { crate::open_meshing::session_world(&app.session) } else { interaction_state(app) };
+    let began_bodies: std::collections::HashMap<&str, &solidcraft_engine::doc::ModelBody> =
+        drag_world.as_deref().map(|w| w.bodies.iter().rev().map(|b| (b.name.as_str(), b)).collect()).unwrap_or_default();
+    let gpu_body = |b| drawn_body(&began_bodies, b);
     let s = &app.session;
     let active_bodies = active_body_names(app);
     // Whole bodies are lit by drawing the model's own triangles again, but a drag drawn as a layer
@@ -11066,7 +11097,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     } else {
                         let lit = WholeBody { selected: true, colour: c4(t.body_selected), alone: false };
                         if !lit_by_layer(name)
-                            && !(gpu_lit(b) && light_whole_body(app, b, &active_bodies, lit, &body_slots, &mut feedback, &mut selected_instances))
+                            && !(gpu_lit(b)
+                                && light_whole_body(app, gpu_body(b), &active_bodies, lit, &body_slots, &mut feedback, &mut selected_instances))
                         {
                             let m = shown(b);
                             let count = b.body.face_count();
@@ -11076,11 +11108,11 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                         if app.preferences.show_selected_hidden_edges && !replaced(name) {
                             let m = drawn_mesh(app, b);
                             let shared_style = crate::gpu::lit_line_style(selected_edge.hidden, (2.0f32 * 0.7).max(1.0), false);
-                            match gpu_lit(b).then(|| selected_hidden_edges(app, b, selected_edge, 2.0)).flatten() {
+                            match gpu_lit(b).then(|| selected_hidden_edges(app, gpu_body(b), selected_edge, 2.0)).flatten() {
                                 Some(hidden) if !m.display_only_edges => feedback.lit_edges.push(hidden),
                                 None if gpu_lit(b)
                                     && !m.display_only_edges
-                                    && shared_style.is_some_and(|style| lit_shared_hidden.add(app, b, style, 0)) => {}
+                                    && shared_style.is_some_and(|style| lit_shared_hidden.add(app, gpu_body(b), &body_slots, style, 0)) => {}
                                 _ => {
                                     for (_, e) in m.edges.iter().enumerate().filter(|(ei, _)| m.edge_pickable(*ei)) {
                                         hidden_edge_lines(&mut feedback, e, selected_edge, 2.0);
@@ -11389,7 +11421,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             // A whole body the model draws from a plan is lit by redrawing the plan's own
             // evaluated triangles, not by building every triangle again (see `highlight_plan`).
             let lit = WholeBody { selected: false, colour: hover_col, alone: hovered_whole.len() == 1 };
-            if whole && gpu_lit(b) && light_whole_body(app, b, &active_bodies, lit, &body_slots, &mut feedback, &mut hover_instances) {
+            if whole && gpu_lit(b) && light_whole_body(app, gpu_body(b), &active_bodies, lit, &body_slots, &mut feedback, &mut hover_instances) {
                 // Drawn again from what the model already has on the GPU.
             } else {
                 let lit = shown(b);
@@ -11406,12 +11438,12 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         // The few it can pick that the model does not draw (smooth edges in a shaded view) are
         // copied as before. A mesh's outlines are drawn but never lit: such a body is copied.
         let lit_here = whole && !use_outlines && !m.display_only_edges && gpu_lit(b);
-        let block_lit = lit_here.then(|| highlight_edges(app, b, hover_edge, 1.5)).flatten();
+        let block_lit = lit_here.then(|| highlight_edges(app, gpu_body(b), hover_edge, 1.5)).flatten();
         let shared_lit = block_lit.is_none()
             && lit_here
             && crate::gpu::lit_line_style(hover_edge.halo, 1.5 + 3.0, true)
                 .zip(crate::gpu::lit_line_style(hover_edge.core, 1.5, true))
-                .is_some_and(|(halo, core)| lit_shared.add(app, b, halo, core));
+                .is_some_and(|(halo, core)| lit_shared.add(app, gpu_body(b), &body_slots, halo, core));
         if block_lit.is_some() || shared_lit {
             if let Some(lit) = block_lit {
                 feedback.lit_edges.push(lit);
@@ -11485,6 +11517,13 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 // An imported mesh has one display face. Tint its existing instance using the
                 // face's palette slot so hovering can reuse its triangles.
                 let own = highlight_opaque(app, b, &active_bodies).then(|| body_slots.slots(&b.name)).flatten();
+                // Lit from where its palette entry draws it: from the world the drag is drawn from
+                // when the entry names the body's motion, else where the body stands (copies of a
+                // part share their face entries, which name none).
+                let lit_from = match own {
+                    Some(slots) if feedback.palette.motion(slots.face(*index)) != crate::gpu::UNMOVED_SLOT => gpu_body(b),
+                    _ => b,
+                };
                 let draw_fill = !(outlines && has_pickable_outline(&m));
                 let reused = draw_fill
                     && *index == 0
@@ -11492,9 +11531,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     && b.body.is_mesh()
                     && carry(b).is_none()
                     && gpu_lit(b)
-                    && own.is_some_and(|slots| hover_face_instances.add(app, b, slots.face(*index)));
+                    && own.is_some_and(|slots| hover_face_instances.add(app, lit_from, slots.face(*index)));
                 if draw_fill && !reused {
-                    let lit = shown(b);
+                    let lit = shown(lit_from);
                     // Otherwise it is lit in the colour the model draws it in: its own look, else the
                     // component's colour when colouring by component, else the body's.
                     let preview_doc = crate::dialogs_motion::preview_doc(app);
@@ -13587,6 +13626,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             } else if crate::occurrence_drag::active(app) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                 crate::occurrence_drag::to(app, &proj, p);
+                // The rest of the frame reads the bodies where this frame moved them.
+                joint_motions::follow(app);
             } else if crate::occurrence_rotate::active(app) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::AllScroll);
                 crate::occurrence_rotate::to(app, &proj, p);

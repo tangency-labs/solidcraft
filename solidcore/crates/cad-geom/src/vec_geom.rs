@@ -6,7 +6,7 @@
 use cad_values::{Vec2, Vec3};
 
 use crate::UnitVec3;
-use crate::det;
+use crate::det::{self, DetMath};
 
 /// What two lengths or coordinates may differ by and still be taken as equal: the least length
 /// [`Vec2Geom::normalized`] and [`Vec3Geom::normalized`] take a direction from.
@@ -249,6 +249,14 @@ pub fn line_point_distance(line_point: Vec3, line_dir: Vec3, point: Vec3) -> f64
     };
     let foot = line_point + line_dir * param;
     foot.distance(point)
+}
+
+/// The distance between two screen points, `(x, y)` in `f32` as a viewport gives them: the
+/// differences in `f32`, then [`DetMath::det_hypot`].
+#[must_use]
+#[inline]
+pub fn screen_distance(a: (f32, f32), b: (f32, f32)) -> f32 {
+    (a.0 - b.0).det_hypot(a.1 - b.1)
 }
 
 /// The point of the runs of points `lines` nearest `to`: each run is a line through its points
@@ -582,6 +590,19 @@ mod tests {
             reading_way(Vec2::new(1.0, 1.0), Vec2::new(1.0, 1.0)),
             None,
             "no length, no direction"
+        );
+    }
+
+    /// A screen distance is `det_hypot` of the `f32` differences: 5 for a 3-4-5 triangle, either
+    /// way round.
+    #[test]
+    fn a_screen_distance_is_the_hypot_of_the_differences() {
+        assert_eq!(screen_distance((3.0, 9.0), (0.0, 5.0)), 5.0);
+        assert_eq!(screen_distance((0.0, 5.0), (3.0, 9.0)), 5.0);
+        let (a, b) = ((512.3_f32, 380.7_f32), (498.06_f32, 391.2_f32));
+        assert_eq!(
+            screen_distance(a, b).to_bits(),
+            (a.0 - b.0).det_hypot(a.1 - b.1).to_bits()
         );
     }
 

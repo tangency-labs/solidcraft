@@ -846,3 +846,202 @@ fn align_on_the_mode_tab_puts_a_face_flush_on_another_parts_face() {
         "both faces on the part that moves: refused"
     );
 }
+
+/// What one drag of the free cube did at each pointer move, on a GPU viewport that blends
+/// see-through surfaces without sorting them (`oit`) or one that sorts them on the CPU.
+#[derive(Default)]
+struct DragFrames {
+    /// Every occurrence's transform, bit for bit, after each move.
+    poses: Vec<Vec<[u64; 16]>>,
+    /// What was under the pointer.
+    hovers: Vec<Option<crate::viewport::Hit>>,
+    /// Model scenes built.
+    scenes: Vec<u64>,
+    /// Bodies moved on the GPU.
+    moved: Vec<usize>,
+    /// The world shown is placed again.
+    placed: Vec<bool>,
+    /// The design once let go.
+    design: String,
+}
+
+fn drag_frames(oit: bool) -> DragFrames {
+    let (mut h, _, free) = two_parts();
+    h.app.viewport.gpu =
+        Some(crate::gpu::GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: true, oit, edges: true });
+    // Refinement follows the wall clock; held, so the scenes counted are the drag's.
+    h.app.viewport.suspend_refinement = true;
+    h.frames(3);
+    let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    h.frame_with(vec![egui::Event::PointerMoved(a)]);
+    h.frame_with(vec![egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+    let mut f = DragFrames::default();
+    for k in 1..=12 {
+        let (built, shown) = (h.app.viewport.scenes_built, crate::open_meshing::shown_world(&h.app));
+        h.frame_with(vec![egui::Event::PointerMoved(a + (b - a) * (k as f32 / 12.0))]);
+        f.scenes.push(h.app.viewport.scenes_built - built);
+        f.placed.push(!std::sync::Arc::ptr_eq(&shown, &crate::open_meshing::shown_world(&h.app)));
+        f.poses.push(h.app.session.doc.occurrences.iter().map(|o| std::array::from_fn(|i| o.transform[i / 4][i % 4].to_bits())).collect());
+        f.hovers.push(h.app.viewport.hover.clone());
+        let motions = crate::viewport::joint_motions::motions(&h.app);
+        f.moved.push(motions.len());
+        if !motions.is_empty() {
+            // Drawn moved, the bodies' boxes are where the design has them.
+            let drawn = crate::viewport::joint_motions::bodies_bounds(&h.app).expect("drawn moved");
+            let world = h.app.session.world_state().expect("placed");
+            let exact = world.bodies.iter().fold(solidcraft_engine::geom::Aabb3::EMPTY, |bb, b| bb.union(&b.mesh_bounds()));
+            assert!(drawn.min.dist(exact.min) < 1e-9 && drawn.max.dist(exact.max) < 1e-9, "frame {k}: {drawn:?} {exact:?}");
+        }
+    }
+    assert!(h.app.viewport.occurrence_drag.is_some(), "a free drag");
+    release(&mut h, b);
+    assert!(origin(&h, &[free]).dist(Vec3::new(0.0, 30.0, 0.0)) < 0.5, "{:?}", origin(&h, &[free]));
+    assert!(crate::viewport::joint_motions::motions(&h.app).is_empty(), "let go, nothing is moved on the GPU");
+    f.design = h.app.session.doc.to_json();
+    f
+}
+
+/// #28543: each frame of a free drag runs `occurrence.drag` on the design, and drawing it placed
+/// the moved bodies again and built and uploaded the whole model scene at every pointer move. On
+/// a device that blends see-through surfaces without sorting them (the dragged part is drawn
+/// see-through), the drag is drawn from the scene built once it began, its part moved on the GPU:
+/// no scene is built after the drag's first frames, and the world shown is not placed again. The
+/// design, the poses at every frame and what is under the pointer are those of the drag drawn
+/// from the world (a device that sorts see-through surfaces on the CPU still draws it so).
+#[test]
+fn a_free_drag_moves_its_part_on_the_gpu_and_builds_no_scene() {
+    let world = drag_frames(false);
+    let gpu = drag_frames(true);
+    assert!(world.moved.iter().all(|n| *n == 0), "sorted on the CPU, drawn from the world: {:?}", world.moved);
+    assert!(world.scenes.iter().sum::<u64>() >= 10, "a scene a frame: {:?}", world.scenes);
+    assert!(gpu.scenes.iter().skip(3).all(|n| *n == 0), "no scene after the first frames: {:?}", gpu.scenes);
+    assert!(gpu.placed.iter().skip(3).all(|p| !p), "the world shown is not placed again: {:?}", gpu.placed);
+    assert!(gpu.moved.iter().skip(3).all(|n| *n == 1), "the dragged cube moved on the GPU: {:?}", gpu.moved);
+    assert_eq!(gpu.poses, world.poses, "the same poses at every frame");
+    assert_eq!(gpu.hovers, world.hovers, "the same picks");
+    assert_eq!(gpu.design, world.design, "the same design once let go");
+}
+
+#[test]
+fn oit_free_drag_applies_motion_once_to_hovered_faces_and_shared_edge_highlights() {
+    fn assert_hovered_face_in_bounds(
+        h: &mut Harness,
+        motions: &solidcraft_viewport_gpu::view::Motions,
+        free_body: &solidcraft_engine::doc::ModelBody,
+    ) {
+        crate::selection_mode::set(&mut h.app, solidcraft_engine::PickMode::Faces);
+        h.app.viewport.hover_bodies.clear();
+        let exact = free_body.mesh_bounds();
+        h.app.viewport.hover = Some(crate::viewport::Hit::Face { body: free_body.name.clone(), index: 0, point: Vec3::ZERO });
+        let hl = crate::viewport::build_highlight(&h.app);
+        assert!(!hl.hover_faces.is_empty(), "hovered face vertices are emitted");
+        let color_at = solidcraft_viewport_gpu::view::TRI_COLOR_AT;
+        for v in hl.hover_faces.as_chunks::<{ crate::gpu::TRI_SIZE }>().0 {
+            let p = [0, 4, 8].map(|o| f32::from_le_bytes(v[o..o + 4].try_into().unwrap()));
+            let idx = u32::from_le_bytes(v[color_at..color_at + 4].try_into().unwrap());
+            let slot = hl.palette.motion(crate::gpu::PaletteIndex(idx));
+            let row = motions.of(slot);
+            let [wx, wy, wz] = row.map(|r| f64::from(r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3]));
+            assert!(
+                wx >= exact.min.x - 0.1
+                    && wx <= exact.max.x + 0.1
+                    && wy >= exact.min.y - 0.1
+                    && wy <= exact.max.y + 0.1
+                    && wz >= exact.min.z - 0.1
+                    && wz <= exact.max.z + 0.1,
+                "hovered face landed at ({wx:.2}, {wy:.2}, {wz:.2}) outside moved body bounds {exact:?} (slot={slot})"
+            );
+        }
+    }
+
+    // Part 1: hovering a face in Faces selection mode during an OIT free drag on a lone part.
+    {
+        let (mut h, _, _) = two_parts();
+        h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: None,
+            samples: 1,
+            tess: true,
+            oit: true,
+            edges: true,
+        });
+        h.app.viewport.suspend_refinement = true;
+        h.frames(3);
+        let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+        h.frame_with(vec![egui::Event::PointerMoved(a)]);
+        h.frame_with(vec![egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        for k in 1..=8 {
+            h.frame_with(vec![egui::Event::PointerMoved(a + (b - a) * (k as f32 / 12.0))]);
+        }
+        let motions = crate::viewport::joint_motions::motions(&h.app);
+        assert!(!motions.is_empty(), "free drag is moving the dragged part on the GPU");
+        let world = h.app.session.world_state().expect("world state");
+        let free_body = world.bodies.iter().find(|body| body.mesh_bounds().min.y > 10.0).expect("moved body");
+        assert_hovered_face_in_bounds(&mut h, &motions, free_body);
+        release(&mut h, b);
+    }
+
+    // Part 2: copied part placed away from origin (shared face entries with no motion) + shared-edge highlights.
+    {
+        let (mut h, _, free) = two_parts();
+        h.app.run("occurrence.move", json!({"occurrence": free, "translate": [2, 0, 0]})).unwrap();
+        h.app.run("occurrence.copy", json!({"occurrence": free, "in_place": true})).unwrap();
+        let copy = h.app.session.doc.occurrences.last().unwrap().id;
+        h.app.run("occurrence.move", json!({"occurrence": copy, "translate": [0, 120, 0]})).unwrap();
+        h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: None,
+            samples: 1,
+            tess: false,
+            oit: true,
+            edges: true,
+        });
+        h.app.viewport.suspend_refinement = true;
+        h.frames(3);
+        let (a, b) = (screen(&mut h, Vec3::new(27.0, 5.0, 10.0)), screen(&mut h, Vec3::new(27.0, 35.0, 10.0)));
+        h.frame_with(vec![egui::Event::PointerMoved(a)]);
+        h.frame_with(vec![egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        for k in 1..=8 {
+            h.frame_with(vec![egui::Event::PointerMoved(a + (b - a) * (k as f32 / 12.0))]);
+        }
+        let motions = crate::viewport::joint_motions::motions(&h.app);
+        assert!(!motions.is_empty(), "copied free drag is moving on the GPU");
+        let world = h.app.session.world_state().expect("world state");
+        let free_body = world.bodies.iter().find(|body| body.mesh_bounds().min.y > 10.0 && body.mesh_bounds().min.y < 100.0).expect("moved body");
+        assert_hovered_face_in_bounds(&mut h, &motions, free_body);
+
+        let slot_at = solidcraft_viewport_gpu::view::INSTANCE_SIZE - 4;
+        h.app.preferences.show_selected_hidden_edges = true;
+        h.app.session.selection = vec![Sel::Body { name: free_body.name.clone() }];
+        let sel_hl = crate::viewport::build_highlight(&h.app);
+        let hidden_slots: Vec<u32> = sel_hl
+            .lit_instanced_hidden
+            .iter()
+            .flat_map(|m| m.instances.as_chunks::<{ crate::gpu::INSTANCE_SIZE }>().0)
+            .map(|inst| u32::from_le_bytes(inst[slot_at..slot_at + 4].try_into().unwrap()))
+            .collect();
+        assert!(
+            !hidden_slots.is_empty()
+                && hidden_slots.iter().all(|&s| s != crate::gpu::UNMOVED_SLOT && motions.of(s) != solidcraft_viewport_gpu::view::UNMOVED),
+            "selected shared hidden edges must carry motion slot: {hidden_slots:?}"
+        );
+
+        h.app.session.selection.clear();
+        crate::selection_mode::set(&mut h.app, solidcraft_engine::PickMode::Bodies);
+        h.app.viewport.hover = None;
+        h.app.viewport.hover_bodies = vec![free_body.name.clone()];
+        let hover_hl = crate::viewport::build_highlight(&h.app);
+        let hover_slots: Vec<u32> = hover_hl
+            .lit_instanced_edges
+            .iter()
+            .flat_map(|m| m.instances.as_chunks::<{ crate::gpu::INSTANCE_SIZE }>().0)
+            .map(|inst| u32::from_le_bytes(inst[slot_at..slot_at + 4].try_into().unwrap()))
+            .collect();
+        assert!(
+            !hover_slots.is_empty()
+                && hover_slots.iter().all(|&s| s != crate::gpu::UNMOVED_SLOT && motions.of(s) != solidcraft_viewport_gpu::view::UNMOVED),
+            "hovered shared edges must carry motion slot: {hover_slots:?}"
+        );
+        release(&mut h, b);
+    }
+}
