@@ -600,7 +600,19 @@ fn record_part_with(
         let record_of = |k: usize| of_natural.get(k).and_then(|j| to_record.get(*j)).copied();
         let (back, from) = turn(&smlib, &|k| record_of(k).and_then(|f| reversed.get(f)).copied().unwrap_or(false)).map_err(failed)?;
         let of_record = from.iter().map(|k| record_of(*k)).collect::<Option<Vec<usize>>>().ok_or_else(renumbered)?;
-        (back.without_history(), of_record, split)
+        // Turning faces through `taken` builds a material region for any closed shell; preserve
+        // all-void closed surface bodies (#35269).
+        let all_void = r.regions.len() > 1 && r.regions.iter().skip(1).all(|reg| reg.void);
+        let back = if all_void && !back.is_surface() {
+            let mut rec = back.record().clone();
+            for reg in rec.regions.iter_mut().skip(1) {
+                reg.void = true;
+            }
+            Body::from_record(rec).map_err(failed)?
+        } else {
+            back.without_history()
+        };
+        (back, of_record, split)
     } else {
         let (body, of_record, split) = smlib_body(r, enclosing_first).map_err(|f| Failure { msg: name_record_face(&f.msg, face_origin), ..f })?;
         (body, of_record, split)

@@ -1167,4 +1167,41 @@ mod tests {
             assert!(matches!(try_with(edit), Err(KernelError::Invalid(_))), "{what}");
         }
     }
+
+    /// #35269: a closed all-void surface body exports to STEP as a `SHELL_BASED_SURFACE_MODEL`
+    /// over a `CLOSED_SHELL` (never `MANIFOLD_SOLID_BREP`), reads back as a closed surface body
+    /// with zero warnings (no false `OpenBody` defect), and exports to IGES as a top-level
+    /// closed shell (Type 514 Form 1) without Type 186.
+    #[test]
+    fn a_closed_surface_body_round_trips_through_step_and_writes_iges_closed_shell() {
+        let solid = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+        let mut rec = solid.record().clone();
+        for reg in rec.regions.iter_mut().skip(1) {
+            reg.void = true;
+        }
+        let surface = Body::from_record(rec).unwrap();
+        assert!(surface.is_surface(), "all-void closed shell must be a surface");
+
+        let step = step_export_bodies(&[ExportBody { name: "Hull".into(), body: &surface, color: None }], &StepHeader::default()).unwrap();
+        assert!(!step.contains("MANIFOLD_SOLID_BREP("), "closed surface must not write MANIFOLD_SOLID_BREP:\n{step}");
+        assert!(step.contains("SHELL_BASED_SURFACE_MODEL('Hull',"), "missing SHELL_BASED_SURFACE_MODEL:\n{step}");
+        assert!(step.contains("CLOSED_SHELL("), "missing CLOSED_SHELL:\n{step}");
+        assert!(step.contains("MANIFOLD_SURFACE_SHAPE_REPRESENTATION("), "missing MANIFOLD_SURFACE_SHAPE_REPRESENTATION:\n{step}");
+        assert!(!step.contains("OPEN_SHELL("), "closed surface must not write OPEN_SHELL:\n{step}");
+
+        let imp = crate::step_in::step_import(&step).unwrap();
+        assert!(imp.warnings.is_empty(), "closed surface round-trip must emit no OpenBody warning: {:?}", imp.warnings);
+        assert_eq!(imp.bodies.len(), 1);
+        let back = &imp.bodies[0];
+        assert!(!back.closed && back.body.is_surface(), "re-imported closed surface became a solid");
+        assert!(back.body.topology().open_face_shells().is_empty(), "re-imported closed surface must remain closed");
+        let area = crate::measure(&back.body).unwrap().area;
+        assert!((area - 3800.0).abs() < 1e-6, "area {area} vs 3800.0");
+
+        let iges =
+            crate::iges_out::iges_export_bodies(&[ExportBody { name: "Hull".into(), body: &surface, color: None }], &StepHeader::default()).unwrap();
+        assert!(!iges.contains("186,"), "closed surface must not write IGES 186 solid:\n{iges}");
+        assert!(iges.contains("514,"), "closed surface must write IGES 514 shell:\n{iges}");
+        assert!(iges.lines().any(|l| l.len() >= 73 && &l[72..73] == "D" && l.starts_with("     514")), "missing 514 directory entry");
+    }
 }

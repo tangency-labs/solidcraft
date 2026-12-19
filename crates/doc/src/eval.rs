@@ -647,6 +647,26 @@ impl ModelBody {
         !self.is_open() && !self.is_closed_sheet()
     }
 
+    /// The body as exchange formats (STEP, IGES) should write it: a closed surface body whose
+    /// kernel record still carries a material region (`self.sheet`, #21969) gets its bounded
+    /// regions marked void so exporters write a closed-shell surface instead of a solid (#35269).
+    /// Every other body is borrowed as it is.
+    pub fn exchange_body(&self) -> std::result::Result<std::borrow::Cow<'_, Body>, solidcraft_kernel::KernelError> {
+        if self.is_closed_sheet() && !self.body.is_surface() {
+            let mut record = self.body.try_record()?.clone();
+            for r in record.regions.iter_mut().skip(1) {
+                r.void = true;
+            }
+            let body = Body::from_record(record)?
+                .with_color(self.body.color())
+                .with_paint(self.body.paint().cloned())
+                .with_material(self.body.material().cloned());
+            Ok(std::borrow::Cow::Owned(body))
+        } else {
+            Ok(std::borrow::Cow::Borrowed(&self.body))
+        }
+    }
+
     fn is_open(&self) -> bool {
         let open = |b: &Body| {
             if b.is_mesh() {

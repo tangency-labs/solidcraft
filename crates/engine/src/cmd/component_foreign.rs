@@ -63,7 +63,8 @@ pub(super) fn paste_from_design(s: &mut Session, p: &Value) -> Result<Value> {
         let name = copy.names.get(i).unwrap_or(seen);
         let taken = |n: &str| state.body(n).is_some() || later.contains(n) || names.iter().any(|x| x == n);
         let new = if taken(name) { solidcraft_doc::copy_name(name, taken) } else { name.clone() };
-        shapes.push(solidcraft_kernel::transform_matrix(&body.body, into_target)?);
+        let base = body.exchange_body()?;
+        shapes.push(solidcraft_kernel::transform_matrix(&base, into_target)?);
         names.push(new);
     }
     drop(state);

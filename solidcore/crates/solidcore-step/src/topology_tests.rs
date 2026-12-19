@@ -3828,14 +3828,16 @@ fn a_surface_model_of_open_shells_is_a_sheet() {
     let once = s.brep.edges.iter().filter(|e| e.uses.len() == 1).count();
     assert_eq!(once, 4 + 4);
 
-    // A closed shell in a surface model encloses a region of its own.
+    // A closed shell in a surface model encloses a void region of its own and stays a surface
+    // body (ISO 10303-42 SHELL_BASED_SURFACE_MODEL is a surface model, not a solid, #35269).
     let mut w = W::default();
     let faces = box_faces(&mut w, [0.0; 3], [1.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
     let shell = closed_shell(&mut w, &faces);
     let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('',(#{shell}))"));
     let s = one_solid(&w.file(&[model]));
-    assert!(!s.sheet);
+    assert!(s.sheet);
     assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8]);
+    assert!(s.brep.regions[1].void);
 }
 
 /// A solid with a void read with a face of its outer shell left out ([`read_solid_without`],

@@ -1307,8 +1307,11 @@ impl Reader {
                             self.note(kind, Some(item), faces, format!("{label}: {f}"));
                         }
                         // A declared surface is open by definition; the note is for a solid or a
-                        // closed shell whose faces do not close.
-                        if !part.closed && part.refused.is_none() && !declared_open(&ex, item) {
+                        // closed shell whose faces do not close. A closed shell in a
+                        // SHELL_BASED_SURFACE_MODEL that closes is a closed surface body, not an
+                        // open body (#35269).
+                        if !part.closed && part.refused.is_none() && !declared_open(&ex, item) && !part.body.topology().open_face_shells().is_empty()
+                        {
                             self.note(IssueKind::OpenBody, Some(item), 0, format!("{label}: imported as an open body (the shell is not closed)"));
                         }
                     }

@@ -1,0 +1,1 @@
+exchange: read a closed-shell surface model as a closed surface body (#35269)

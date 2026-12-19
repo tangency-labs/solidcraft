@@ -711,7 +711,7 @@ fn item_shells(ex: &Exchange, item: u64) -> R<(Vec<u64>, Kind)> {
             }
             // Its closed shells, where it has open ones too, are items of their own ([`items`]).
             let (closed, open) = model_shells(ex, &ids);
-            Ok((if closed.is_empty() || open.is_empty() { ids } else { open }, Kind::Model))
+            Ok((if closed.is_empty() || open.is_empty() { ids } else { open }, Kind::Surface))
         }
         // A closed shell of a surface model that has open shells too ([`items`]), or a shell or
         // face no solid or model lists ([`roots`]): a model of that one shell, or of the one face.
