@@ -1187,9 +1187,7 @@ pub(crate) fn round_past_side(
                 best = Some((q, turn));
             }
         }
-        let Some((q, _)) = best else {
-            return None;
-        };
+        let (q, _) = best?;
         (centre, t0, q, t)
     };
     let start = angle(t0, centre);
