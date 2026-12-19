@@ -727,7 +727,7 @@ fn a_shell_over_a_cavity_saved_by_0_64_0_says_it_came_out_differently() {
 /// #20595: shells of a loft from a circle to a rounded rectangle whose neighbouring side faces
 /// are tangent only within the tangency tolerance (a few tenths of a degree apart along their
 /// long edges; `tests/step-regressions/shell_ruled_loft_circle_to_slot.step`). Every wall from 1
-/// to 4 mm must build one closed sound body whose volume lies within the wall times the
+/// to 4.5 mm must build one closed sound body whose volume lies within the wall times the
 /// outside it lines (the walls narrow inward, so a little less); 2.5 and 3 mm were refused
 /// (edge tolerance over the B-rep's), 3.8 and 4 mm as an ambiguous bridge because the surface
 /// intersector returned one section twice (#34749), and 2 mm must not break while they are
@@ -748,7 +748,7 @@ fn shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall() {
         Ok((s, outside))
     };
     let mut failures = Vec::new();
-    for t in [1.0, 2.0, 2.5, 3.0, 3.5, 3.8, 4.0] {
+    for t in [1.0, 2.0, 2.5, 3.0, 3.5, 3.8, 4.0, 4.5] {
         let (s, outside) = match shell(t) {
             Ok(done) => done,
             Err(e) => {

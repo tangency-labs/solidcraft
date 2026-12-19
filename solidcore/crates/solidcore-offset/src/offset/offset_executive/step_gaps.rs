@@ -120,6 +120,10 @@ fn point_at(k: &Kernel, b: &mut Brep, u: EdgeuseId, t: f64) -> Result<Point3> {
 /// included) must lie farther than `r` plus its own tolerance, and every edge of those faces
 /// not at `v` farther than `r` plus the edge's tolerance (a closest point solve over the edge).
 ///
+/// Pinned by `a_vertex_ball_that_reaches_another_vertex_is_not_clear`; with [`tolerance_gap`]
+/// it lets the dome of #34749 shell with its side face or small end open at 1 and 2 mm, which
+/// `main` refuses (#34749).
+///
 /// # Errors
 ///
 /// A cancellation; those of the topology reads and the solves.
@@ -1652,6 +1656,11 @@ impl OffsetExecutive {
 
     /// Whether `segment`, joined to the loop of face `f` at the gap of edge `e` and vertex `v`,
     /// crosses or overlaps any edge of that face away from the joints the topology gives it.
+    ///
+    /// Pinned by `an_overlap_that_leaves_its_joint_and_returns_is_not_exempt` and
+    /// `a_bridge_that_crosses_the_gaps_own_edge_away_from_their_joint_is_found`; a stricter
+    /// check must still let every wall of the engine's
+    /// `shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall` build (#34749).
     #[allow(clippy::too_many_arguments)]
     fn bridge_crosses_face(
         kernel: &Kernel,
@@ -3000,6 +3009,9 @@ fn straight_edge_ends(
 ///
 /// Returns `None` where any of these does not hold.
 ///
+/// Pinned by the engine's `shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall`:
+/// without it the loft's 2.5 and 3 mm walls, and the #20595 file's, are refused.
+///
 /// # Errors
 ///
 /// Those of the point solves, the evaluations and the iso-line's construction.
@@ -3348,6 +3360,8 @@ const TOLERANCE_GAP_FACTOR: f64 = 64.0;
 /// The longest loop gap closed by a vertex's tolerance: [`TOLERANCE_GAP_FACTOR`] times the
 /// body's tolerance (6.4e-4 mm at 1e-5), never the loop's own working tolerance, which is ten
 /// times its edges' or the approximation's and would let a vertex swallow millimetres (#34749).
+/// Pinned by the engine's `shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall`: by
+/// the loop's tolerance, the loft's 1, 3.8 and 4 mm walls were refused.
 fn tolerance_gap(b: &Brep) -> f64 {
     TOLERANCE_GAP_FACTOR * b.tolerance()
 }
@@ -5524,6 +5538,37 @@ mod tests {
             &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
         );
         assert!(same_piece(&kernel, &line, &cubic, 1e-3).unwrap());
+    }
+
+    /// (#34749) Two copies of one bridge need not share a parameterisation: a line from
+    /// (0, 0, 0) to (1, 0, 0), and a cubic 2e-5 beside it whose x runs `0.96 s + 0.12 s² −
+    /// 0.08 s³` (control points at x = 0, 0.32, 0.68, 1), are one piece within 1e-4. On the
+    /// quarters of the line alone the control points part by more than 1e-3, as the cubic's
+    /// parameter runs ahead of the line's; the pieces that bound is over 1e-4 are halved until it
+    /// is under, as #20595's 4 mm walls need. The bump of the test above still keeps its pieces
+    /// apart.
+    #[test]
+    fn copies_of_a_bridge_parametrised_differently_are_one_piece() {
+        let kernel = Kernel::default();
+        let line = spline(
+            &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            1,
+            &[0.0, 0.0, 1.0, 1.0],
+        );
+        let uneven = spline(
+            &[
+                [0.0, 2e-5, 0.0],
+                [0.32, 2e-5, 0.0],
+                [0.68, 2e-5, 0.0],
+                [1.0, 2e-5, 0.0],
+            ],
+            3,
+            &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        );
+        assert!(same_piece(&kernel, &line, &uneven, 1e-4).unwrap());
+        assert!(same_piece(&kernel, &uneven, &line, 1e-4).unwrap());
+        // 2e-5 apart: not one piece within 1e-5, however finely it is halved
+        assert!(!same_piece(&kernel, &line, &uneven, 1e-5).unwrap());
     }
 
     /// (#34749 review) A vertex's tolerance may grow over a sliver gap only where its ball

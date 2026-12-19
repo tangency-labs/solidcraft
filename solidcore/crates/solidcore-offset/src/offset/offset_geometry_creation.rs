@@ -3018,6 +3018,9 @@ fn remove_exact_joint_knot_together(joined: &mut [(BSplineCurve, f64); 3]) -> Re
 /// # Errors
 ///
 /// Those of the evaluations and of the drops.
+///
+/// Pinned by the engine's `shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall`: the
+/// loft's 3.8 and 4 mm walls were refused as an ambiguous bridge when one section came twice.
 fn drop_repeated_pieces(k: &Kernel, ssi: &mut SurfaceIntersection, tol: f64) -> Result<()> {
     const OP: &str = "offset_geometry_creation::drop_repeated_pieces";
     let mut later = 1;
@@ -3093,9 +3096,21 @@ fn repeats(k: &Kernel, ssi: &SurfaceIntersection, a: usize, b: usize, tol: f64) 
 /// distance at every `t`, where `φ` is the continuous, increasing map the pieces define. Every
 /// point of either curve then has a point of the other within that bound. The drops only choose
 /// `φ`: the bound holds for any such map, so a poor match can fail the proof but never pass a
-/// wrong one. Not proved (`false`, the caller keeps both pieces): a pair that is not two clamped,
-/// non-rational 3D B-splines, a drop that fails, matching parameters that do not increase, or a
-/// bound over `within`.
+/// wrong one. A pair of pieces whose bound is over `within` is halved at the middle of `a`'s
+/// piece, matched by a drop, and each half proved on its own, at most [`MAX_HALVINGS`] times in
+/// the whole proof: as the pieces shrink, their control points close on the curves and `φ` on
+/// the true match, so curves that are within `within` of each other prove where the quarters
+/// alone do not (#20595's loft shelled 4 mm thick: two copies of a bridge 9e-5 mm apart bounded
+/// 2.9e-4 on the quarters against 2e-4, and the wall was refused; #34749). Not proved (`false`,
+/// the caller keeps both pieces): a pair that is not two clamped, non-rational 3D B-splines, a
+/// drop that fails, matching parameters that do not increase, or a piece still over `within`
+/// when the halvings run out.
+///
+/// Pinned by `copies_of_a_bridge_parametrised_differently_are_one_piece` and
+/// `a_bump_between_the_sample_points_keeps_two_bridge_pieces_apart` (`step_gaps`) and by the
+/// engine's `shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall`: a one-pass proof
+/// refused the 4 mm walls, and samples instead of control points passed a bump, so a change
+/// here (fewer halvings, samples, a looser bound) runs all three first (#34749).
 ///
 /// # Errors
 ///
@@ -3171,49 +3186,105 @@ pub(crate) fn same_curve_within(
         from = Some(s);
         matched.push(s);
     }
-    let mut worst = 0.0_f64;
-    let mut size = 0.0_f64;
-    let mut ops = 0;
-    for (t, s) in cuts.windows(2).zip(matched.windows(2)) {
+    // the pairs of pieces still to prove, `a` on `[t0, t1]` with `b` on `[s0, s1]`, next last
+    let mut todo: Vec<[f64; 4]> = cuts
+        .windows(2)
+        .zip(matched.windows(2))
+        .rev()
+        .filter_map(|(t, s)| match (t, s) {
+            (&[t0, t1], &[s0, s1]) => Some([t0, t1, s0, s1]),
+            _ => None,
+        })
+        .collect();
+    let mut halvings = 0usize;
+    while let Some([t0, t1, s0, s1]) = todo.pop() {
         k.check_cancelled(OP)?;
-        let (&[t0, t1], &[s0, s1]) = (t, s) else {
-            continue;
-        };
         let rising = if reversed { s1 < s0 } else { s0 < s1 };
         if !(t0 < t1 && rising) {
             return Ok(false);
         }
-        let piece_a = a.extract_seg(t0, t1)?;
-        let piece_b = if reversed {
-            b.extract_seg(s1, s0)?.reversed()?
-        } else {
-            b.extract_seg(s0, s1)?
+        let Some(bound) = piece_bound(a, b, [t0, t1], [s0, s1], reversed)? else {
+            return Ok(false);
         };
-        let before = piece_a.cpts().len() + piece_b.cpts().len();
-        let mut pair = [piece_a, piece_b];
-        if crate::nurbs::crv_tool::p2::make_compatible_exact(&mut pair).is_err() {
+        if !bound.is_finite() {
             return Ok(false);
         }
-        let [pa, pb] = &pair;
-        if pa.cpts().len() != pb.cpts().len() {
+        if bound <= within {
+            continue;
+        }
+        if halvings >= MAX_HALVINGS {
             return Ok(false);
         }
-        // each control point the refinement adds is a convex combination of two others, a few
-        // roundings more on the points it moves (#34749 review)
-        let inserted = (2 * pa.cpts().len()).saturating_sub(before);
-        ops = ops.max(8 * pa.degree() + 16 + 4 * inserted);
-        for (p, q) in pa.cpts().iter().zip(pb.cpts()) {
-            let (dx, dy, dz) = (p.x - q.x, p.y - q.y, p.z - q.z);
-            worst = worst.max((dx * dx + dy * dy + dz * dz).sqrt());
-            size = [p.x, p.y, p.z, q.x, q.y, q.z]
-                .iter()
-                .fold(size, |m, x| m.max(x.abs()));
+        halvings += 1;
+        // the middle of `a`'s piece, dropped onto `b` from the middle of `b`'s, then over the
+        // whole curve; a match outside `b`'s piece fails the rising check of a half
+        let tm = t0 + 0.5 * (t1 - t0);
+        let p = ca.evaluate_point(k, tm)?;
+        let drop = |from| cb.drop_point(k, &ib, p, None, within, from, SolverOperation::Minimize);
+        let on = |d: &DroppedPoint| d.success && d.distance <= within;
+        let mut d = drop(Some(s0 + 0.5 * (s1 - s0)))?;
+        if !on(&d) {
+            d = drop(None)?;
         }
+        if !on(&d) {
+            return Ok(false);
+        }
+        todo.push([tm, t1, d.parameter, s1]);
+        todo.push([t0, tm, s0, d.parameter]);
     }
-    // the extraction's, the refinement's and the subtraction's rounding: `γ` of `8 p + 16`
-    // operations plus four per inserted control point, of the coordinates' size
-    let slack = gamma(ops) * size;
-    Ok(worst.is_finite() && worst + slack <= within)
+    Ok(true)
+}
+
+/// The most times [`same_curve_within`] halves a pair of pieces in one proof: each halving costs
+/// a drop and a refinement, and two curves that part by about `within` would halve forever.
+/// #20595's 4 mm walls prove with a few dozen; fewer refuse them again (#34749).
+const MAX_HALVINGS: usize = 256;
+
+/// [`same_curve_within`]'s bound on one pair of pieces: `a` on `t` against `b` on `s` (run the
+/// other way round when `reversed`), both brought to one basis ([`make_compatible_exact`]): the
+/// largest distance between paired control points plus the rounding of the extraction, the
+/// refinement and the subtraction (`γ` of `8 p + 16` operations plus four per inserted control
+/// point, of the coordinates' size). `None` where the two cannot be brought to one basis.
+///
+/// # Errors
+///
+/// Those of the extraction and the reversal.
+fn piece_bound(
+    a: &crate::nurbs::crv_basic::Curve,
+    b: &crate::nurbs::crv_basic::Curve,
+    [t0, t1]: [f64; 2],
+    [s0, s1]: [f64; 2],
+    reversed: bool,
+) -> Result<Option<f64>> {
+    let piece_a = a.extract_seg(t0, t1)?;
+    let piece_b = if reversed {
+        b.extract_seg(s1, s0)?.reversed()?
+    } else {
+        b.extract_seg(s0, s1)?
+    };
+    let before = piece_a.cpts().len() + piece_b.cpts().len();
+    let mut pair = [piece_a, piece_b];
+    if crate::nurbs::crv_tool::p2::make_compatible_exact(&mut pair).is_err() {
+        return Ok(None);
+    }
+    let [pa, pb] = &pair;
+    if pa.cpts().len() != pb.cpts().len() {
+        return Ok(None);
+    }
+    // each control point the refinement adds is a convex combination of two others, a few
+    // roundings more on the points it moves (#34749 review)
+    let inserted = (2 * pa.cpts().len()).saturating_sub(before);
+    let ops = 8 * pa.degree() + 16 + 4 * inserted;
+    let mut worst = 0.0_f64;
+    let mut size = 0.0_f64;
+    for (p, q) in pa.cpts().iter().zip(pb.cpts()) {
+        let (dx, dy, dz) = (p.x - q.x, p.y - q.y, p.z - q.z);
+        worst = worst.max((dx * dx + dy * dy + dz * dz).sqrt());
+        size = [p.x, p.y, p.z, q.x, q.y, q.z]
+            .iter()
+            .fold(size, |m, x| m.max(x.abs()));
+    }
+    Ok(Some(worst + gamma(ops) * size))
 }
 
 /// Removes the element at `index` when it exists; an out-of-range index leaves the list as is.

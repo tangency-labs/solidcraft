@@ -1386,24 +1386,6 @@ impl SurfaceIntersector<'_> {
         Ok(!pieces.is_empty())
     }
 
-    /// The tail of a boundary point solution (single value or small range): the
-    /// degenerate classification and the start point lists.
-    #[allow(clippy::too_many_arguments)]
-    /// The parameter along this surface's boundary of the point at `t` on the boundary
-    /// curve `curve`, where the surface at `uv_at(t)` is not that point; `None` where it is
-    /// (within a hundredth of the tolerance), or where no better parameter is found.
-    ///
-    /// Not upstream (#34749). A boundary curve that approximates its iso curve (an offset
-    /// surface's, `iso_boundary_curves`) lies within the tolerance of the boundary in space,
-    /// not in parameter: its `t` names a point of the boundary up to micrometres along it
-    /// from the one the curve is at (5.6 um on a 1 mm offset of the dome of #34749, where a
-    /// unit of `u` spans 171 mm). The start point then lies off the intersection, and its
-    /// trace stalls where it starts, a point curve in place of the section. An exact iso
-    /// curve (a B-spline's) is the boundary itself, so its points are kept as they are.
-    ///
-    /// Newton steps along the boundary on the surface itself, from `t`, bounded by the
-    /// curve's interval `ivl` and by eight steps; the answer is taken only where it is
-    /// nearer the curve's point than `uv_at(t)` is.
     /// (#34749) Whether surface `this`'s point at `moved` lies nearer surface `other`'s point
     /// at `other_uv` than its point at `was` does.
     ///
@@ -1444,6 +1426,24 @@ impl SurfaceIntersector<'_> {
         Ok((p - q).length() + Self::GAP_ROUNDINGS * EFF_ZERO * size)
     }
 
+    /// The parameter along this surface's boundary of the point at `t` on the boundary
+    /// curve `curve`, where the surface at `uv_at(t)` is not that point; `None` where it is
+    /// (within a hundredth of the tolerance), or where no better parameter is found.
+    ///
+    /// Not upstream (#34749). A boundary curve that approximates its iso curve (an offset
+    /// surface's, `iso_boundary_curves`) lies within the tolerance of the boundary in space,
+    /// not in parameter: its `t` names a point of the boundary up to micrometres along it
+    /// from the one the curve is at (5.6 um on a 1 mm offset of the dome of #34749, where a
+    /// unit of `u` spans 171 mm). The start point then lies off the intersection, and its
+    /// trace stalls where it starts, a point curve in place of the section. An exact iso
+    /// curve (a B-spline's) is the boundary itself, so its points are kept as they are.
+    ///
+    /// Newton steps along the boundary on the surface itself, from `t`, bounded by the
+    /// curve's interval `ivl` and by eight steps; the answer is taken only where it is
+    /// nearer the curve's point than `uv_at(t)` is.
+    ///
+    /// Pinned by `a_plane_meeting_an_offset_wall_on_its_boundary_traces_one_curve`, and by the
+    /// dome of #34749 shelled with its small end open at 0.5 and 1 mm, which `main` refuses.
     fn boundary_parameter(
         &self,
         k: &Kernel,
@@ -1507,6 +1507,9 @@ impl SurfaceIntersector<'_> {
         Ok((gap < start_gap).then_some(s))
     }
 
+    /// The tail of a boundary point solution (single value or small range): the
+    /// degenerate classification and the start point lists.
+    #[allow(clippy::too_many_arguments)]
     fn use_boundary_point(
         &mut self,
         k: &Kernel,
