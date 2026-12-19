@@ -563,7 +563,7 @@ fn local_replayed_features(
             if tc != f.component {
                 return false;
             }
-            let (op, targets, scope) = super::copy_targets(before, f, src);
+            let (op, targets, scope) = super::copy_targets(doc, before, f, src);
             if scope.component != f.component || !boolean_targets_local(doc, components, before, &scope, op, &targets) {
                 return false;
             }
