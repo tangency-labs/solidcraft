@@ -103,3 +103,24 @@ fn a_loft_between_sections_sharing_an_edge_on_their_planes_common_line_is_a_wedg
         Err(e) => assert!(!e.to_string().contains("status 1001"), "{e}"),
     }
 }
+
+/// `loft-walls-cross-0.67.1.sc` was saved by the SolidCraft 0.67.1 release CLI: #30969's loft
+/// through three rounded rectangles at x = 70, 120 and 200 (top 97.6, 182.6 and 357.6 mm, corner
+/// radii 43, 67 and 67), whose top wall passes through itself between the first two sections. That
+/// release built it, 4,631,961.9 mm³. Opened now, the user is told the loft came out differently,
+/// and the rebuilt loft is refused because its walls cross.
+#[test]
+fn a_loft_whose_walls_cross_saved_by_0_67_1_says_so_on_open() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-walls-cross-0.67.1.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Loft"), "the user is told about the loft on open: {said}");
+    let refused = |s: &Session| s.model.results.iter().filter_map(|r| r.error.as_deref()).any(|e| e.contains("loft walls cross"));
+    if !refused(&opened) {
+        // Kept as saved: Undo shows the rebuild.
+        run(&mut opened, "edit.undo", json!({}));
+    }
+    assert!(refused(&opened), "{:?}", opened.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>());
+}
