@@ -29847,15 +29847,16 @@ fn replay_planned(
                         // that continues the hole down its own axis) is found by going back, and
                         // starts on that floor. A copy whose spot lies inside an earlier bore of the
                         // hole (a pattern along the axis with a spacing under the depth) is also kept
-                        // on the floor: the re-probed start is taken only when it is not behind the
-                        // spot, that is, when the spot is at or above the hole's entry face.
+                        // on the floor: the re-probed start is taken only when the spot lies on a face
+                        // in the model before the hole, or the start was found by going on along the
+                        // drilling direction, that is, when the spot is on or above the hole's entry face.
                         let at = if reprobe_own_bore && (at - moved_spot).dot(d) > own_bore_eps && starts_on_own_bore(st, src, at, hole_scope(src)) {
                             inputs
                                 .before(sources, src)
-                                .map(|before| hole_on_surface_in(before, moved_spot, d, hole_scope(src), from_inside))
+                                .map(|before| hole_on_surface_hit(before, moved_spot, d, hole_scope(src), from_inside))
                                 .ok()
-                                .filter(|first| (*first - moved_spot).dot(d) > -own_bore_eps)
-                                .unwrap_or(at)
+                                .filter(|&(first, on_face)| on_face || (first - moved_spot).dot(d) > own_bore_eps)
+                                .map_or(at, |(first, _)| first)
                         } else {
                             at
                         };
