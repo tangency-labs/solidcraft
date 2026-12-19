@@ -75,7 +75,11 @@ fn rounded_box_top_moved(k: &mut Kernel, distance: f64) -> Brep {
     let mut ex = OffsetFacesExecutive::new();
     let r = ex.offset_faces(k, &mut b, &[t], distance);
     assert!(r.is_ok(), "{r:?}: {:?} {}", ex.refusal(), ex.reason());
-    assert_eq!(ex.followed_blends(), 0, "the stretch: the rounds move with the face as one piece, none taken off (#33987)");
+    assert_eq!(
+        ex.followed_blends(),
+        0,
+        "the stretch: the rounds move with the face as one piece, none taken off (#33987)"
+    );
     b
 }
 
