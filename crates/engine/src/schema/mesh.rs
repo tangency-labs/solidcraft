@@ -184,7 +184,7 @@ pub struct MeshReduceResult {
 #[schemars(deny_unknown_fields)]
 pub struct MeshImageReliefParams {
     /// The face: a point [x, y, z] on it, where the image's centre goes, or a face name from
-    /// `model.faces`.
+    /// `model.faces`, which puts the centre at the middle of the face where that lies on it.
     pub face: super::types::FaceRef,
     /// A PNG or JPEG file. It is kept in the design. Give it or `image_from`.
     #[serde(default)]

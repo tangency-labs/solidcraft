@@ -74,6 +74,43 @@ fn the_marker_moves_the_image_and_the_grip_turns_it() {
     assert!(["90 deg", "-90 deg", "270 deg"].contains(&angle(&h).as_str()), "turned a quarter: {}", angle(&h));
 }
 
+/// A click on a face puts the image at its middle, wherever the face was clicked: the top of an
+/// 80 × 50 plate has it at (40, 25). Another click on the same face moves the image there. So does a
+/// face selected before the tool starts. A ring's middle is in its hole, so the click places it.
+#[test]
+fn a_picked_face_takes_the_image_at_its_middle_and_a_second_click_moves_it() {
+    let mut h = plate();
+    h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+    let near = |h: &Harness, x: f64, y: f64, within: f64| centre(h).dist(Vec3::new(x, y, 10.0)) < within;
+    let click = |h: &mut Harness, at: [f64; 3]| {
+        h.step(&json!({"click": {"world": at}})).unwrap();
+        h.settle();
+    };
+    h.app.start("mesh.image_relief");
+    h.frames(3);
+    click(&mut h, [8.0, 40.0, 10.0]);
+    assert!(near(&h, 40.0, 25.0, 1e-6), "{:?}", centre(&h));
+    click(&mut h, [12.0, 12.0, 10.0]);
+    assert!(near(&h, 12.0, 12.0, 0.5), "{:?}", centre(&h));
+    h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+
+    let point = Vec3::new(5.0, 5.0, 10.0);
+    let index = crate::open_meshing::session_world(&h.app.session).body("Plate").unwrap().body.face_at_point(point).unwrap().unwrap();
+    h.app.session.selection = vec![Sel::Face { body: "Plate".into(), index, point }];
+    h.app.start("mesh.image_relief");
+    h.frames(3);
+    assert!(near(&h, 40.0, 25.0, 1e-6), "selected first: {:?}", centre(&h));
+    h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+
+    h.app.run("solid.cylinder", json!({"base": [40, 25, -1], "radius": 10, "height": 12, "operation": "cut"})).unwrap();
+    h.settle();
+    h.app.session.selection.clear();
+    h.app.start("mesh.image_relief");
+    h.frames(3);
+    click(&mut h, [10.0, 40.0, 10.0]);
+    assert!(near(&h, 10.0, 40.0, 0.5), "the middle is in the hole: {:?}", centre(&h));
+}
+
 /// A new relief hides its body on OK. Edited, its marker still drags across that body, which stays
 /// hidden in the design.
 #[test]
@@ -142,7 +179,7 @@ fn a_sketch_line_places_the_image_instead_of_the_handles() {
     };
     let line = |h: &Harness| h.app.dialog.as_ref().unwrap().inputs[1].items.clone();
     click(&mut h, [12.0, 15.0, 10.0]);
-    assert!(centre(&h).dist(Vec3::new(12.0, 15.0, 10.0)) < 0.5, "a face click places the image: {:?}", centre(&h));
+    assert!(centre(&h).dist(Vec3::new(40.0, 25.0, 10.0)) < 1e-6, "a face click centres the image: {:?}", centre(&h));
     assert_eq!(h.app.dialog.as_ref().unwrap().active, 0, "the line is optional, so Face stays the input picked into");
     assert!(h.at(&json!({"handle": "relief:position"})).is_ok());
     h.app.dialog.as_mut().unwrap().active = 1;

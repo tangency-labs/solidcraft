@@ -559,6 +559,13 @@ fn image_relief(s: &mut Session, p: &Value) -> Result<Value> {
         let name = s.doc.components.iter().find(|c| c.id == owner).map(|c| c.name.as_str()).unwrap_or(s.doc.name.as_str());
         return Err(bad(cmd, format!("activate component '{name}' first")));
     }
+    // A face given by its name says no place on it: the image's centre goes to its middle.
+    let named = matches!(super::face::face_ref_form(raw), Ok(super::face::FaceRefForm::Name(_)));
+    let face = named
+        .then(|| source.body.face_at_point(face).ok().flatten())
+        .flatten()
+        .and_then(|index| solidcraft_doc::face_anchor::face_middle(source, index))
+        .unwrap_or(face);
     let image = relief_image(s, p, cmd)?;
     let along = relief_line(s, p, cmd)?;
     let length = |key: &str, default: &str| -> Result<solidcraft_doc::expr::Expr> {

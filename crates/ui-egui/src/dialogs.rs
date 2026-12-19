@@ -2307,6 +2307,14 @@ impl Dialog {
                 }
             }
         }
+        if matches!(d.kind, Kind::ImageRelief { .. })
+            && let Some(face) = d.inputs.first_mut().and_then(|input| input.items.pop())
+        {
+            let face = relief_centre(s, &d.inputs, face);
+            if let Some(input) = d.inputs.first_mut() {
+                input.items.push(face);
+            }
+        }
         Self::take_component_bodies(app, &mut d);
         crate::sketch_modify_ui::take_drawn_points(app, &mut d, &preselection);
         // A primitive goes where a face or vertex is picked, standing on a planar face. The Box,
@@ -3552,6 +3560,7 @@ impl Dialog {
         }
         // Move/Copy moves one kind at a time (`dialogs_move::admit`).
         let Some(sel) = crate::dialogs_move::admit(s, &mut *self, sel) else { return };
+        let sel = if self.active == 0 && matches!(self.kind, Kind::ImageRelief { .. }) { relief_centre(s, &self.inputs, sel) } else { sel };
         // Endplate Connector's Member Ends take only ends that fit the type, and say why not.
         if let Kind::EndPlate(k) = &self.kind
             && self.active == 0
@@ -8924,6 +8933,22 @@ fn saved_rows_key(key: &str) -> String {
 fn saved_rows(d: &Dialog, key: &str) -> Vec<(Sel, Value)> {
     let list = |k: &str| d.extra.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
     list(&saved_rows_key(key)).into_iter().zip(list(key)).filter_map(|(shown, saved)| Some((serde_json::from_value(shown).ok()?, saved))).collect()
+}
+
+/// Where a face picked for an Image Relief puts the image's centre: the middle of the face (its area
+/// centroid), so that the image does not land wherever the face was clicked. A click on the face
+/// already picked moves the centre to the click, and so does one on a face whose middle is not on
+/// it (a ring, a whole cylinder) or that has none (a mesh body).
+fn relief_centre(s: &Session, inputs: &[SelInput], sel: Sel) -> Sel {
+    let Sel::Face { body, index, .. } = &sel else { return sel };
+    if inputs.first().is_some_and(|input| input.items.iter().any(|x| selection::same_item(x, &sel))) {
+        return sel;
+    }
+    let middle = crate::open_meshing::session_world(s).body(body).and_then(|on| solidcraft_engine::doc::face_anchor::face_middle(on, *index));
+    match middle {
+        Some(point) => Sel::Face { body: body.clone(), index: *index, point },
+        None => sel,
+    }
 }
 
 /// Whether input `index` still asks for a pick. A Construct input with no pick is filled by the

@@ -1878,6 +1878,22 @@ fn an_image_relief_raises_a_face_follows_its_body_and_reopens() {
     assert!(s.model.state().body(&name).is_none());
 }
 
+/// A face given by its name has the image at its middle: the top of a 20 × 30 box has it at
+/// (10, 15). A point puts it at that point.
+#[test]
+fn an_image_relief_on_a_named_face_is_centred_on_it() {
+    let mut s = Session::new(Document::default());
+    run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    let top = solidcraft_doc::naming::face_name_at_body(s.model.state().body("Block").unwrap(), Vec3::new(3.0, 4.0, 10.0)).unwrap();
+    let path = grey_png(8, 8, 255);
+    for (face, want) in [(json!(top), [10.0, 15.0, 10.0]), (json!([3, 4, 10]), [3.0, 4.0, 10.0])] {
+        let made = run(&mut s, "mesh.image_relief", json!({"face": face, "body": "Block", "path": path, "width": 4}));
+        let id = made["feature"].as_u64().unwrap();
+        let FeatureKind::ImageRelief { face: at, .. } = &s.doc.feature(id).unwrap().kind else { panic!("a relief") };
+        assert!(at.0.dist(Vec3::new(want[0], want[1], want[2])) < 1e-6, "{face}: {at:?}");
+    }
+}
+
 /// A photo's controls: a JPEG of one mid grey, 8 mm wide on a 20 mm top, raised 1 mm. Cut below
 /// its level it is white all over and stands 1 mm, cut above it nothing rises; spread from 25 to
 /// 75 % it stays in the middle, 0.5 mm up (an eight-bit step is 0.4 %, spread twice as wide). A
