@@ -4326,6 +4326,29 @@ fn ellipse_radii_dimensions() {
     assert!((a - std::f64::consts::PI * 60.0).abs() < 1e-6, "{a}");
 }
 
+/// A `minor` point and a `minor_radius` that name different ellipses are refused: the radius used to
+/// win and the point was dropped without a word. Two that agree are the same ellipse.
+#[test]
+fn an_ellipse_given_a_minor_point_and_a_minor_radius_that_disagree_is_refused() {
+    let mut s = new_sketch();
+    let err = s.execute("sketch.ellipse", &json!({"center": [0, 0], "major": [10, 0], "minor": [0, 3], "minor_radius": 4})).unwrap_err().to_string();
+    assert!(err.contains("`minor_radius` 4") && err.contains("minor radius 3"), "{err}");
+    assert!(profiles(&s).is_empty(), "nothing was drawn");
+    let err =
+        s.execute("sketch.ellipse", &json!({"center": [0, 0], "major": [10, 0], "minor": [0, 3], "minor_radius": "4 mm"})).unwrap_err().to_string();
+    assert!(err.contains("minor radius 3"), "{err}");
+    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [10, 0], "minor": [0, 4], "minor_radius": 4}));
+    let a = profiles(&s)[0];
+    assert!((a - std::f64::consts::PI * 40.0).abs() < 1e-6, "{a}");
+    // A point given to four decimals agrees: [0, 4.0001] with minor_radius 4 draws; 0.1 % off
+    // ([0, 4.01]) is refused.
+    run(&mut s, "sketch.ellipse", json!({"center": [30, 0], "major": [40, 0], "minor": [30, 4.0001], "minor_radius": 4}));
+    assert_eq!(profiles(&s).len(), 2);
+    let err =
+        s.execute("sketch.ellipse", &json!({"center": [60, 0], "major": [70, 0], "minor": [60, 4.01], "minor_radius": 4})).unwrap_err().to_string();
+    assert!(err.contains("minor radius 4.01"), "{err}");
+}
+
 /// An ellipse comes with its major and minor axes as construction lines through its centre.
 /// They add no freedom (the ellipse keeps 5 degrees), follow its size, and stay when the
 /// ellipse is deleted, as a Center Rectangle's construction diagonals stay with its edges gone.
