@@ -13,6 +13,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         "ui.mass_decimals",
         "prefs.parameter_list_rows",
         "prefs.origin_plane_names",
+        "prefs.origin_plane_layout",
         "prefs.origin_plane_size",
         "prefs.stand_up_unknown",
         "prefs.export_name",
@@ -550,6 +551,23 @@ fn origin_plane_names(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
                 ) && let Some(display) = OriginDisplay::ALL.get(selected)
                 {
                     app.preferences.hide_origin = *display;
+                }
+            });
+            ui_kit::settings_row_help(ui, tr!(app, "prefs.origin_plane_layout"), tr!(app, "prefs.origin_plane_layout_note"), |ui| {
+                let mut selected = OriginPlaneLayout::ALL.iter().position(|layout| *layout == app.preferences.origin_plane_layout).unwrap_or(0);
+                let options = OriginPlaneLayout::ALL.map(|layout| app.tr_by_id(layout.label_id()));
+                if ui_kit::segmented(
+                    ui,
+                    &mut selected,
+                    &options,
+                    ui_kit::Segments {
+                        intrinsic: true,
+                        targets: &["prefs:origin_plane_layout:corner", "prefs:origin_plane_layout:crossing"],
+                        ..Default::default()
+                    },
+                ) && let Some(layout) = OriginPlaneLayout::ALL.get(selected)
+                {
+                    app.preferences.origin_plane_layout = *layout;
                 }
             });
             // (#21191) how large the planes' squares are drawn, as a share of their default size

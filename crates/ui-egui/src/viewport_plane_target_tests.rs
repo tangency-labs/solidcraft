@@ -96,6 +96,87 @@ fn create_sketch_still_picks_a_face_beside_the_origin_planes() {
     assert!(matches!(plane, PlaneRef::Face { .. }), "sketched on the top face, not {plane:?}");
 }
 
+/// The crossing origin planes lie across the whole part (#31554), so the part is picked first inside
+/// them and a plane on its outline, or wherever no part is under the pointer. So are the axes, which
+/// run through the part: where a face hides one, the click is the face's.
+#[test]
+fn crossing_origin_planes_leave_the_part_to_be_picked() {
+    use crate::viewport::Hit;
+    let mut h = Harness::new();
+    h.call("ui.prefs", json!({"hide_origin":false,"origin_plane_layout":"crossing"}));
+    h.app.run("solid.box", json!({"corner":[-25,-25,-5],"length":50,"width":50,"height":10})).unwrap();
+    h.call("ui.view", json!({"view":"iso"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.settle();
+    let first = |h: &mut Harness, world: [f64; 3]| {
+        let at = h.at(&json!({ "world": world })).unwrap();
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        crate::viewport::pick(&h.app, &proj, egui::pos2(at[0] as f32, at[1] as f32))
+    };
+    for creating in [false, true] {
+        if creating {
+            h.step(&json!({"start":"sketch.create"})).unwrap();
+        }
+        // The upright planes stand in front of three quarters of the top face.
+        for world in [[12.0, 13.0, 5.0], [-12.0, 13.0, 5.0], [-12.0, -13.0, 5.0], [12.0, -13.0, 5.0]] {
+            let hits = first(&mut h, world);
+            assert!(matches!(hits.first(), Some(Hit::Face { .. })), "creating a sketch {creating}, {world:?}: {hits:?}");
+            assert!(hits.iter().any(|x| matches!(x, Hit::Plane { .. })), "the planes are listed after it: {hits:?}");
+        }
+        for plane in ["XY", "XZ", "YZ"] {
+            let at = h.at(&json!({ "plane": plane })).unwrap();
+            let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+            let hits = crate::viewport::pick(&h.app, &proj, egui::pos2(at[0] as f32, at[1] as f32));
+            assert!(matches!(hits.first(), Some(Hit::Plane { name, .. }) if name == plane), "{plane}: {hits:?}");
+        }
+    }
+    h.step(&json!({"key":"Escape"})).unwrap();
+    // The Z axis: in the part, then above it; its negative side below. At twice the size the planes
+    // reach 52.5, past the part's lowest corner on the screen, so the negative side shows under it.
+    h.call("ui.prefs", json!({"origin_plane_scale":2.0}));
+    let axis = |hits: &[Hit]| matches!(hits.first(), Some(Hit::Axis { name, .. }) if name == "Z");
+    assert!(!axis(&first(&mut h, [0.0, 0.0, 0.0])), "the part hides it");
+    for z in [40.0, -45.0] {
+        let hits = first(&mut h, [0.0, 0.0, z]);
+        assert!(axis(&hits), "the axis is picked where it shows, at {z}: {hits:?}");
+    }
+}
+
+/// The crossing origin planes are drawn in the theme's fill at a tenth, with the parts of their
+/// edges behind another plane fainter; the corner squares and construction planes keep theirs.
+#[test]
+fn crossing_origin_planes_are_lighter_and_their_hidden_edges_fainter() {
+    let mut h = Harness::new();
+    let t = solidcraft_theme::Tokens::get();
+    let count = |h: &Harness, colour: [u8; 4]| {
+        let s = crate::viewport::build_highlight(&h.app);
+        [&s.guide_trans, &s.guide_lines]
+            .into_iter()
+            .flat_map(|b| b.as_chunks::<32>().0.iter())
+            .filter_map(|r| s.palette.get(crate::gpu::PaletteIndex(u32::from_le_bytes(r.get(24..28)?.try_into().ok()?))))
+            .filter(|c| *c == colour)
+            .count()
+    };
+    let (fill, edge) = (t.origin_plane.to_srgba_unmultiplied(), t.origin_plane_edge.to_srgba_unmultiplied());
+    let faint = t.origin_plane_edge.gamma_multiply(0.45).to_srgba_unmultiplied();
+    // Two triangles a square, four edges a square.
+    assert_eq!((count(&h, fill), count(&h, edge), count(&h, faint)), (18, 12, 0), "the corner squares");
+    h.call("ui.prefs", json!({"origin_plane_layout":"crossing"}));
+    h.call("ui.view", json!({"view":"front"}));
+    h.settle();
+    assert_eq!((count(&h, fill), count(&h, faint)), (0, 2), "from the front the XZ plane hides the far edge of each of the others");
+    // A turned view, which keeps the highlight's palette, still finds both edge colours in it.
+    h.app.cam.yaw = -0.95;
+    h.app.cam.pitch = 0.5;
+    assert_eq!(count(&h, fill), 0, "no plane at the corner squares' strength");
+    assert!(count(&h, edge) > 12 && count(&h, faint) > 4, "edges in front and behind: {} and {}", count(&h, edge), count(&h, faint));
+    // From the top the upright planes are edge-on and hide nothing of the XY plane.
+    h.call("ui.view", json!({"view":"top"}));
+    h.settle();
+    h.app.session.visibility.hidden_origin = vec!["XZ".into(), "YZ".into()];
+    assert_eq!((count(&h, edge), count(&h, faint)), (4, 0), "one plane alone");
+}
+
 /// A construction plane through a part is drawn past the part's edges at any zoom, so the body
 /// cannot hide all of it; one clear of the part keeps the small square round its origin (#13318).
 #[test]

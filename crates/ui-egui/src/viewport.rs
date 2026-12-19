@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use crate::gpu::{Frame, GpuScene, GpuTarget, SceneSlot};
 use crate::navigation::{CameraInput, NavCaps, orbit_drag};
-use crate::selection::{BoxSel, origin_quads, origin_size, ray_quad};
+use crate::selection::{BoxSel, crossing_origin_quads, origin_quads, origin_size, ray_quad};
 use crate::{SolveApp, icons};
 use solidcraft_theme::Tokens;
 use solidcraft_viewport_egui::ViewportCallback;
@@ -973,6 +973,19 @@ pub(crate) fn scene_bounds(app: &SolveApp) -> solidcraft_engine::geom::Aabb3 {
     b
 }
 
+/// What the frame's depth range holds: the scene, and the crossing origin planes (#31554), which
+/// reach past a model that lies to one side of the origin, so the clip planes do not cut them.
+fn depth_bounds(app: &SolveApp) -> solidcraft_engine::geom::Aabb3 {
+    let mut b = scene_bounds(app);
+    if (app.origin_visible() || app.viewport.hover_origin.is_some())
+        && let Some(r) = crossing_reach(app)
+    {
+        b.add(Vec3::new(-r, -r, -r));
+        b.add(Vec3::new(r, r, r));
+    }
+    b
+}
+
 /// The scene without the route lines: the box picking tolerances and the zoom floor come
 /// from, at the scale of the drawn geometry. A route reaching far past the bodies must not
 /// loosen picking or keep the camera from closing in on them.
@@ -1064,7 +1077,7 @@ pub fn projection(app: &SolveApp, rect: Rect) -> Proj {
     let rect = crate::render_workspace::camera_rect(app, rect);
     let cam = drawn_camera(app);
     let aspect = rect.width() as f64 / rect.height().max(1.0) as f64;
-    let bounds = scene_bounds(app);
+    let bounds = depth_bounds(app);
     Proj { cam, vp: cam.view_proj_bounds(aspect, &solidcraft_engine::render::view_bounds(&bounds)), rect, bounds: Some(bounds) }
 }
 
@@ -1072,7 +1085,7 @@ pub fn projection(app: &SolveApp, rect: Rect) -> Proj {
 /// ground (#4214). The scene's radius is not the radius the picture frames, so the planes of the
 /// projection itself are the ones that count.
 fn picture_far(app: &SolveApp, cam: &Camera) -> f64 {
-    cam.clip_bounds(&solidcraft_engine::render::view_bounds(&scene_bounds(app))).1
+    cam.clip_bounds(&solidcraft_engine::render::view_bounds(&depth_bounds(app))).1
 }
 
 /// Sketches drawn in the viewport: the active one, and finished ones not yet used by a feature.
@@ -5703,7 +5716,7 @@ pub(crate) fn hovered_hidden_origin(app: &SolveApp) -> Option<(String, HoveredOr
                 HoveredOrigin::Axis { item, origin: Vec3::ZERO, dir }
             }
             "XY" | "XZ" | "YZ" if !origin_planes(app).iter().any(|(n, _, _)| *n == item) => {
-                HoveredOrigin::Plane(origin_quads(origin_plane_size(app)).into_iter().find(|(n, _, _)| *n == item)?.2)
+                HoveredOrigin::Plane(design_origin_quads(app).into_iter().find(|(n, _, _)| *n == item)?.2)
             }
             _ => return None,
         }
@@ -5750,6 +5763,76 @@ pub(crate) fn origin_axis_size_at(app: &SolveApp, at: Vec3) -> f64 {
     origin_size(app.cam.half_height() * if depth_scale.is_finite() && depth_scale > 0.0 { depth_scale } else { 1.0 })
 }
 
+/// How far past the model the crossing origin planes reach, as a factor of the model's reach from
+/// the origin.
+const CROSSING_MARGIN: f64 = 1.05;
+/// The crossing origin planes' reach in an empty design, in corner squares: 22.5 % of the view's
+/// height, so they show whole between the toolbar and the history.
+const CROSSING_EMPTY: f64 = 3.0;
+/// The most opaque fill of a crossing origin plane, 10 %: the planes cover the part, so they take
+/// the theme's fill at no more than this.
+const CROSSING_FILL: f32 = 0.1;
+/// How strong the edge of a crossing origin plane is behind another one, against the edge in front.
+const CROSSING_HIDDEN_EDGE: f32 = 0.45;
+/// How wide and how strong an axis's negative side is among the crossing origin planes, against its
+/// positive side.
+const CROSSING_NEGATIVE_AXIS: (f32, f32) = (0.65, 0.5);
+
+/// How far the design Origin's planes reach each way from the origin when Preferences › Design ›
+/// Origin › Origin planes is Crossing planes (#31554); `None` for the corner squares. A little past
+/// the model wherever it lies, so zooming leaves them as they are beside the part; a share of the
+/// view in an empty design, as the corner squares are. Origin plane size scales both. The model is
+/// [`model_bounds`]: hiding a body does not resize them, nor does a dialog's preview.
+pub(crate) fn crossing_reach(app: &SolveApp) -> Option<f64> {
+    if app.preferences.origin_plane_layout != crate::prefs::OriginPlaneLayout::Crossing {
+        return None;
+    }
+    let reach = match cad_geom::crossing_squares::reach_from_origin(&model_bounds(app)) {
+        Some(model) => model * CROSSING_MARGIN,
+        None => origin_axis_size_at(app, Vec3::ZERO) * CROSSING_EMPTY,
+    };
+    Some(reach * crate::prefs::origin_plane_scale(&app.preferences))
+}
+
+/// The design Origin's planes as the preference draws them, hidden ones too.
+fn design_origin_quads(app: &SolveApp) -> [(&'static str, Vec3, [Vec3; 4]); 3] {
+    match crossing_reach(app) {
+        Some(reach) => crossing_origin_quads(reach),
+        None => origin_quads(origin_plane_size(app)),
+    }
+}
+
+/// Where the design Origin's axes start and end along their directions, as they are drawn and
+/// picked: both ways to the edges of the crossing planes, else from the origin one way.
+fn origin_axis_ends(app: &SolveApp) -> (f64, f64) {
+    match crossing_reach(app) {
+        Some(reach) => (-reach, reach),
+        None => (0.0, origin_axis_size_at(app, Vec3::ZERO) * AXIS_LEN),
+    }
+}
+
+/// A point on the design Origin's axis along `dir` for a click: on its solid part, or between the
+/// model and the edge of the crossing planes.
+pub(crate) fn origin_axis_target(app: &SolveApp, dir: Vec3) -> Vec3 {
+    match crossing_reach(app) {
+        Some(reach) => dir * (reach * 0.975),
+        None => dir * (origin_axis_size_at(app, Vec3::ZERO) * 0.8),
+    }
+}
+
+/// Where the drawn view is seen from.
+fn viewer(app: &SolveApp) -> cad_geom::crossing_squares::Viewer {
+    use cad_geom::crossing_squares::Viewer;
+    let cam = drawn_camera(app);
+    if cam.fov > 0.0 { Viewer::Eye(cam.eye()) } else { Viewer::Toward(cam.back()) }
+}
+
+/// Whether `pos` is on the outline of `q`, as near as an axis is picked.
+fn on_outline(proj: &Proj, pos: Pos2, q: &[Vec3; 4]) -> bool {
+    let corners = q.map(|c| proj.to_screen(c));
+    (0..4).any(|i| matches!((corners[i], corners[(i + 1) % 4]), (Some(a), Some(b)) if seg_dist(pos, a, b) < 5.0))
+}
+
 /// Origin planes and axes currently shown, sized for the view: (name, normal, quad).
 pub fn origin_planes(app: &SolveApp) -> Vec<(&'static str, Vec3, [Vec3; 4])> {
     if !app.origin_visible() {
@@ -5762,10 +5845,7 @@ pub fn origin_planes(app: &SolveApp) -> Vec<(&'static str, Vec3, [Vec3; 4])> {
     if !app.origin_shown() && !reveal {
         return Vec::new();
     }
-    origin_quads(origin_plane_size(app))
-        .into_iter()
-        .filter(|(n, _, _)| reveal || !app.session.visibility.hidden_origin.iter().any(|h| h == n))
-        .collect()
+    design_origin_quads(app).into_iter().filter(|(n, _, _)| reveal || !app.session.visibility.hidden_origin.iter().any(|h| h == n)).collect()
 }
 
 /// The plane Create Sketch would put the sketch on: the origin or construction plane under the
@@ -5819,7 +5899,9 @@ pub fn origin_plane_target(app: &SolveApp, proj: &Proj, name: &str) -> Option<Ve
     let (_, _, q) = origin_planes(app).into_iter().find(|(n, _, _)| *n == name)?;
     let mid = (q[0] + q[1] + q[2] + q[3]) / 4.0;
     let picked = |w: &Vec3| proj.to_screen(*w).is_some_and(|p| matches!(pick(app, proj, p).first(), Some(Hit::Plane { name: n, .. }) if n == name));
-    Some(std::iter::once(mid).chain(q.iter().map(|c| (mid + *c) / 2.0)).find(picked).unwrap_or(mid))
+    // A part can cover the crossing planes' quarters: then beside a corner, past the part.
+    let corners = q.iter().filter(|_| crossing_reach(app).is_some()).map(|c| mid.lerp(*c, 0.99));
+    Some(std::iter::once(mid).chain(q.iter().map(|c| (mid + *c) / 2.0)).chain(corners).find(picked).unwrap_or(mid))
 }
 
 pub fn origin_axes(app: &SolveApp) -> Vec<(&'static str, Vec3)> {
@@ -7575,11 +7657,18 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     hits.extend(best_cloud.hits());
     hits.extend(beste.hits());
     // Origin axes, at the size they are drawn (`origin_axis_size_at`).
-    let size = origin_axis_size_at(app, Vec3::ZERO);
+    let crossing = crossing_reach(app).is_some();
+    let (start, end) = origin_axis_ends(app);
     let mut besta = Near::new(all).keeping(scope);
-    // The short axis from the origin is picked as it always was, ahead of the surfaces.
+    let axes_through = through || wireframe || app.picking_plane() || app.picking_axis() || app.preferences.reference_geometry_through_bodies;
+    let behind_face = |dir: Vec3| !axes_through && hidden_from.is_some_and(|t| (axis_point_nearest_ray(dir, o, d) - o).dot(d) > t + slack);
+    // The short axis from the origin is picked as it always was, ahead of the surfaces. Among the
+    // crossing planes the axes run through the part: where a face hides one, a click is the face's.
     for (name, dir) in origin_axes(app) {
-        if let (Some(a), Some(b)) = (proj.to_screen(Vec3::ZERO), proj.to_screen(dir * (size * AXIS_LEN))) {
+        if crossing && behind_face(dir) {
+            continue;
+        }
+        if let (Some(a), Some(b)) = (proj.to_screen(dir * start), proj.to_screen(dir * end)) {
             let dd = seg_dist(pos, a, b);
             if dd < 5.0 && besta.wants(dd) {
                 besta.offer(dd, Hit::Axis { name: name.into(), feature: None });
@@ -7594,10 +7683,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let mut far_axes = Near::new(all).keeping(scope);
     let axis_wanted = crate::sketch_view::active_sketch(app).is_some() || app.picking_axis();
     if app.preferences.origin_axes_across_view && axis_wanted {
-        let axes_through = through || wireframe || app.picking_plane() || app.picking_axis() || app.preferences.reference_geometry_through_bodies;
         for (name, dir) in origin_axes(app) {
             let Some((t0, t1)) = line_in_view(&proj.vp, Vec3::ZERO, dir) else { continue };
-            if !axes_through && hidden_from.is_some_and(|t| (axis_point_nearest_ray(dir, o, d) - o).dot(d) > t + slack) {
+            if behind_face(dir) {
                 continue;
             }
             if let (Some(a), Some(b)) = (proj.to_screen(dir * t0), proj.to_screen(dir * t1)) {
@@ -7694,11 +7782,24 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         surf.push(f);
     }
     let mut planes: Vec<(f64, Hit)> = Vec::new();
+    // The crossing planes (#31554) lie across the whole part, in front of half of it: taken by
+    // depth they would keep its faces and profiles from being picked. So the model's surfaces come
+    // first inside a plane, and the plane on its outline, where the outline shows.
+    let (nearest, farthest) = surf.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), (t, _)| (lo.min(*t), hi.max(*t)));
+    let mut crossing_planes: Vec<(f64, Hit)> = Vec::new();
     for (name, _, q) in origin_planes(app) {
         if let Some(t) = ray_quad(o, d, &q) {
-            planes.push((t, Hit::Plane { name: name.into(), point: o + d * t, feature: None }));
+            let hit = Hit::Plane { name: name.into(), point: o + d * t, feature: None };
+            if !crossing {
+                planes.push((t, hit));
+            } else if on_outline(proj, pos, &q) && (axes_through || front.is_none_or(|f| t <= f + slack)) {
+                crossing_planes.push((t.min(nearest) - slack, hit));
+            } else {
+                crossing_planes.push(((t + slack).max(farthest), hit));
+            }
         }
     }
+    crossing_planes.sort_by(|a, b| a.0.total_cmp(&b.0));
     for (name, feature, _, q) in construction_quads_in(&shown_session) {
         if let Some(t) = ray_quad(o, d, &q) {
             planes.push((t, Hit::Plane { name, point: o + d * t, feature }));
@@ -7715,6 +7816,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     };
     // The sort is stable, so planes moved ahead of the face keep their order.
     surf.extend(planes.into_iter().map(|(t, h)| (through.unwrap_or(t + slack), h)));
+    surf.extend(crossing_planes);
     surf.sort_by(|a, b| a.0.total_cmp(&b.0));
     // While a dialog waits for an axis the axes are drawn over the bodies (#28555), so one drawn
     // across a face is picked ahead of it, as planes drawn over the bodies are (#5431); elsewhere
@@ -9611,6 +9713,40 @@ pub(crate) fn lies_on_section(app: &SolveApp, origin: Vec3, normal: Vec3) -> boo
 /// a body stays visible and pickable; or the Preferences setting to show reference geometry
 /// through bodies), else it is depth-tested like the rest of the scene.
 fn quad(sc: &mut GpuScene, q: &[Vec3; 4], fill: Color32, edge: Color32, through: bool) {
+    quad_fill(sc, q, fill, through);
+    for i in 0..4 {
+        let (a, b) = (q[i].to_f32(), q[(i + 1) % 4].to_f32());
+        reference_line(sc, a, b, c4(edge), 1.2, through);
+    }
+}
+
+/// [`quad`] for one of the crossing origin planes (#31554): its edge is fainter where one of
+/// `others` comes between it and the viewer, so front tells from back.
+fn crossing_quad(sc: &mut GpuScene, app: &SolveApp, q: &[Vec3; 4], others: &[[Vec3; 4]], fill: Color32, edge: Color32, through: bool) {
+    quad_fill(sc, q, fill, through);
+    // Both edge colours whatever this view hides: a turned view reuses the block's palette, which
+    // has the colours in the order they were first asked for.
+    let hidden_edge = edge.gamma_multiply(CROSSING_HIDDEN_EDGE);
+    for col in [edge, hidden_edge] {
+        sc.color(c4(col));
+    }
+    let viewer = viewer(app);
+    for i in 0..4 {
+        for s in cad_geom::crossing_squares::stretches_behind(q[i], q[(i + 1) % 4], viewer, others) {
+            let col = if s.hidden { hidden_edge } else { edge };
+            reference_line(sc, s.from.to_f32(), s.to.to_f32(), c4(col), 1.2, through);
+        }
+    }
+}
+
+/// The theme's plane fill for a crossing origin plane: no more opaque than [`CROSSING_FILL`].
+fn crossing_fill(fill: Color32) -> Color32 {
+    let [r, g, b, a] = fill.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(r, g, b, a.min((255.0 * CROSSING_FILL).round() as u8))
+}
+
+/// The inside of a reference plane's square (see [`quad`]).
+fn quad_fill(sc: &mut GpuScene, q: &[Vec3; 4], fill: Color32, through: bool) {
     let col = sc.color(c4(fill));
     for i in [0, 1, 2, 0, 2, 3] {
         if let Some(p) = q.get(i) {
@@ -9620,10 +9756,6 @@ fn quad(sc: &mut GpuScene, q: &[Vec3; 4], fill: Color32, edge: Color32, through:
                 sc.guide_tri(p.to_f32(), col);
             }
         }
-    }
-    for i in 0..4 {
-        let (a, b) = (q[i].to_f32(), q[(i + 1) % 4].to_f32());
-        reference_line(sc, a, b, c4(edge), 1.2, through);
     }
 }
 
@@ -9829,6 +9961,8 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     // The hovered joint lights the geometry it uses (#27919).
     crate::joint_references::hovered_joint(app).hash(&mut h);
     app.preferences.browser_hover_shows_origin.hash(&mut h);
+    // The crossing origin planes take other colours, which the block's palette holds (#31554).
+    (app.preferences.origin_plane_layout == crate::prefs::OriginPlaneLayout::Crossing).hash(&mut h);
     if let Some((_, item)) = app.dialog.as_ref().and_then(|d| d.list_hover.as_ref()) {
         true.hash(&mut h);
         hash_sel(item, &mut h);
@@ -9961,6 +10095,24 @@ fn origin_sizes_key(app: &SolveApp, h: &mut std::collections::hash_map::DefaultH
     }
 }
 
+/// What the crossing origin planes drawn into the highlight block depend on (#31554): how far they
+/// reach, and where they are seen from, which says what parts of their edges are behind another one.
+fn crossing_origin_key(app: &SolveApp, h: &mut std::collections::hash_map::DefaultHasher) {
+    let Some(reach) = crossing_reach(app) else { return };
+    if !app.origin_visible() && hovered_hidden_origin(app).is_none() {
+        return;
+    }
+    reach.to_bits().hash(h);
+    if origin_planes(app).len() > 1 {
+        use cad_geom::crossing_squares::Viewer;
+        let (perspective, p) = match viewer(app) {
+            Viewer::Eye(p) => (true, p),
+            Viewer::Toward(p) => (false, p),
+        };
+        (perspective, [p.x, p.y, p.z].map(f64::to_bits)).hash(h);
+    }
+}
+
 fn highlight_key_with_projection(app: &SolveApp, projection: impl FnOnce() -> Proj) -> u64 {
     let routes = shown_route_lines(app);
     highlight_key_with_projection_and_scene(app, scene_key(app), &routes, projection)
@@ -9991,6 +10143,7 @@ fn highlight_key_with_projection_and_scene(app: &SolveApp, model_key: u64, route
     app.viewport.ink_move.as_ref().map(|m| (&m.strokes, m.transform.map(|col| col.map(f64::to_bits)))).hash(&mut h);
     app.cam.half_height().to_bits().hash(&mut h);
     origin_sizes_key(app, &mut h);
+    crossing_origin_key(app, &mut h);
     app.preferences.origin_axes_across_view.hash(&mut h);
     // The origin squares' size follows Preferences › Design › Origin › Plane size.
     crate::prefs::origin_plane_scale(&app.preferences).to_bits().hash(&mut h);
@@ -10585,7 +10738,11 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             (n, feature, q, if origin { t.origin_plane } else { t.construction_plane })
         }));
         let through = app.picking_plane() || app.preferences.reference_geometry_through_bodies;
-        for (name, feature, q, base) in &planes {
+        // The design Origin's crossing planes come first in the list (#31554).
+        let crossing = crossing_reach(app);
+        let crossing_quads: Vec<[Vec3; 4]> =
+            if crossing.is_some() { origin_planes(app).into_iter().map(|(_, _, q)| q).collect() } else { Vec::new() };
+        for (i, (name, feature, q, base)) in planes.iter().enumerate() {
             let (selected, hovered) = plane_state(name, *feature);
             let fill = if hovered {
                 t.origin_plane_hover
@@ -10594,7 +10751,15 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             } else {
                 *base
             };
-            quad(&mut sc, q, fill, if selected { t.sel_edge } else { t.origin_plane_edge }, through);
+            let edge = if selected { t.sel_edge } else { t.origin_plane_edge };
+            if i < crossing_quads.len() {
+                let lit = hovered || selected;
+                // A lit plane's outline is drawn whole.
+                let others: Vec<_> = crossing_quads.iter().enumerate().filter(|(j, _)| !lit && *j != i).map(|(_, q)| *q).collect();
+                crossing_quad(&mut sc, app, q, &others, if lit { fill } else { crossing_fill(fill) }, edge, through);
+            } else {
+                quad(&mut sc, q, fill, edge, through);
+            }
         }
         // The Origin item whose Browser row is under the pointer (#15658): a drawn one lights up
         // below; a hidden one is drawn lit for the hover only, and stays out of the pick lists.
@@ -10631,6 +10796,20 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 || matches!(hover, Some(Hit::Axis { name: n, .. }) if n == name)
                 || browser_lit == Some(name);
             let w = if on { 4.0 } else { 2.0 };
+            if let Some(reach) = crossing {
+                // Both ways along the crossings to the planes' edges, the negative side weaker;
+                // on from there to the edges of the view when the axes run across it.
+                let (width, strength) = CROSSING_NEGATIVE_AXIS;
+                let negative = if on { col } else { col.gamma_multiply(strength) };
+                let view = across.as_ref().and_then(|proj| line_in_view(&proj.vp, Vec3::ZERO, dir));
+                let (start, end) = view.map_or((-reach, reach), |(t0, t1)| (t0.min(0.0), t1));
+                reference_line(&mut sc, (dir * start).to_f32(), [0.0; 3], c4(negative), w * width, axes_through);
+                reference_line(&mut sc, [0.0; 3], (dir * reach).to_f32(), c4(col), w, axes_through);
+                if end > reach {
+                    reference_line(&mut sc, (dir * reach).to_f32(), (dir * end).to_f32(), c4(col), w * 0.75, axes_through);
+                }
+                continue;
+            }
             reference_line(&mut sc, [0.0; 3], (dir * size).to_f32(), c4(col), w, axes_through);
             if let Some(proj) = &across {
                 if let Some((t0, t1)) = line_in_view(&proj.vp, Vec3::ZERO, dir) {

@@ -419,6 +419,17 @@ pub fn origin_quads(size: f64) -> [(&'static str, Vec3, [Vec3; 4]); 3] {
     ]
 }
 
+/// The three origin planes as squares centred on the origin that cross there (Preferences › Design ›
+/// Origin › Origin planes, #31554): as [`origin_quads`], each reaching `reach` both ways.
+pub fn crossing_origin_quads(reach: f64) -> [(&'static str, Vec3, [Vec3; 4]); 3] {
+    let r = reach;
+    [
+        ("XY", Vec3::Z, [Vec3::new(-r, -r, 0.0), Vec3::new(r, -r, 0.0), Vec3::new(r, r, 0.0), Vec3::new(-r, r, 0.0)]),
+        ("XZ", Vec3::new(0.0, -1.0, 0.0), [Vec3::new(-r, 0.0, -r), Vec3::new(r, 0.0, -r), Vec3::new(r, 0.0, r), Vec3::new(-r, 0.0, r)]),
+        ("YZ", Vec3::X, [Vec3::new(0.0, -r, -r), Vec3::new(0.0, r, -r), Vec3::new(0.0, r, r), Vec3::new(0.0, -r, r)]),
+    ]
+}
+
 /// Ray parameter where the ray (o, d) hits the planar quad (corners in order), if it does.
 pub fn ray_quad(o: Vec3, d: Vec3, q: &[Vec3; 4]) -> Option<f64> {
     let [a, b, _, dd] = *q;
