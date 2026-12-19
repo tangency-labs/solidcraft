@@ -4336,11 +4336,152 @@ fn cover_raised_trims(k: &Kernel, b: &mut Brep, e: EdgeId, within: bool) -> Resu
     Ok(())
 }
 
+/// Not upstream: a bound on how far the UV trim `trim` of `eu` lies from its edge's curve,
+/// read off the control points, where the trim runs along a clamped boundary row of its
+/// face's B-spline net in the edge's own parameter (`trim(t) = (t, v0)` or `(u0, t)` over the
+/// edge's interval, a degree 1 B-spline from end to end) and the edge's curve has that row's
+/// degree, knots and weights: the trim's image is then the B-spline of the row's control
+/// points, and two B-splines alike but for their control points are at most the largest
+/// distance between corresponding points apart (each point the same convex combination of
+/// its control points). A screw sweep's wall and the wall beside it share such a row to
+/// rounding. `None` for any other trim.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; those of the canonical forms.
+fn boundary_row_trim_bound(b: &Brep, eu: EdgeuseId, trim: &Curve) -> Result<Option<f64>> {
+    use crate::surface::surface::SurfaceKind;
+    let (Some(e), Some(fu)) = (edge(b, eu)?, faceuse(b, eu)?) else {
+        return Ok(None);
+    };
+    let Some(f) = faceuse_face(b, fu)? else {
+        return Ok(None);
+    };
+    let Some(SurfaceKind::BSpline(net)) = b.face(f)?.surface.as_ref().map(Surface::kind) else {
+        return Ok(None);
+    };
+    let edge_rec = b.edge(e)?;
+    let ivl = edge_rec.interval;
+    let (Some(CurveKind::BSpline(curve)), CurveKind::BSpline(line)) =
+        (edge_rec.curve.as_ref().map(Curve::kind), trim.kind())
+    else {
+        return Ok(None);
+    };
+    let (c, t) = (curve.canonical()?, line.canonical()?);
+    let ([p0, p1], [2, 2]) = (
+        t.control_points.as_slice(),
+        t.knot_multiplicities.as_slice(),
+    ) else {
+        return Ok(None);
+    };
+    if t.degree != 1 || !t.weights.is_empty() || t.knots.as_slice() != [ivl.min(), ivl.max()] {
+        return Ok(None);
+    }
+    // the trim's fixed parameter, and whether it is v (the trim runs along u)
+    let (fixed, along_u) = if p0.x == ivl.min() && p1.x == ivl.max() && p0.y == p1.y {
+        (p0.y, true)
+    } else if p0.y == ivl.min() && p1.y == ivl.max() && p0.x == p1.x {
+        (p0.x, false)
+    } else {
+        return Ok(None);
+    };
+    let s = net.canonical()?;
+    let count = |mults: &[usize], degree: usize| {
+        mults
+            .iter()
+            .sum::<usize>()
+            .checked_sub(degree + 1)
+            .filter(|&n| n > 0)
+    };
+    let (Some(u_count), Some(v_count)) = (
+        count(&s.u_multiplicities, s.u_degree),
+        count(&s.v_multiplicities, s.v_degree),
+    ) else {
+        return Ok(None);
+    };
+    if u_count.checked_mul(v_count) != Some(s.control_points.len())
+        || !(s.weights.is_empty() || s.weights.len() == s.control_points.len())
+    {
+        return Ok(None);
+    }
+    // the row along the trim: its degree, knots and the index across it
+    let (degree, knots, mults, across_knots, across_mults, across_degree, across_count) = if along_u
+    {
+        let (d, k, m) = (s.u_degree, &s.u_knots, &s.u_multiplicities);
+        (
+            d,
+            k,
+            m,
+            &s.v_knots,
+            &s.v_multiplicities,
+            s.v_degree,
+            v_count,
+        )
+    } else {
+        let (d, k, m) = (s.v_degree, &s.v_knots, &s.v_multiplicities);
+        (
+            d,
+            k,
+            m,
+            &s.u_knots,
+            &s.u_multiplicities,
+            s.u_degree,
+            u_count,
+        )
+    };
+    let clamped = |at: Option<&f64>, mult: Option<&usize>| {
+        at == Some(&fixed) && mult == Some(&(across_degree + 1))
+    };
+    let across = if clamped(across_knots.first(), across_mults.first()) {
+        0
+    } else if clamped(across_knots.last(), across_mults.last()) {
+        across_count - 1
+    } else {
+        return Ok(None);
+    };
+    if c.degree != degree || &c.knots != knots || &c.knot_multiplicities != mults {
+        return Ok(None);
+    }
+    let along_count = if along_u { u_count } else { v_count };
+    let index = |i: usize| {
+        if along_u {
+            i * v_count + across
+        } else {
+            across * v_count + i
+        }
+    };
+    if c.control_points.len() != along_count || !(c.weights.is_empty() == s.weights.is_empty()) {
+        return Ok(None);
+    }
+    let mut gap = 0.0_f64;
+    for (i, q) in c.control_points.iter().enumerate() {
+        let at = index(i);
+        let (Some(p), weights_agree) = (
+            s.control_points.get(at),
+            s.weights.is_empty() || s.weights.get(at) == c.weights.get(i),
+        ) else {
+            return Ok(None);
+        };
+        if !weights_agree {
+            return Ok(None);
+        }
+        let d = p.distance(*q);
+        if !d.is_finite() {
+            return Ok(None);
+        }
+        gap = gap.max(d);
+    }
+    Ok(Some(gap * (1.0 + 4.0 * f64::EPSILON)))
+}
+
 /// The proved bound of the UV trim `trim` of `eu` ([`trim_deviation_bound`] at the fit `tol`,
 /// shown within `tol` where `within`; in full otherwise, except that a bound within `tol` that
 /// the trim's structure gives at once, whatever the fit, is taken as it is
 /// ([`structured_trim_deviation_bound`]: the trim is covered either way, and the bisection it
-/// spares is the cost #20373 removed), for [`cover_raised_trims`]. A UV line is bounded by
+/// spares is the cost #20373 removed), for [`cover_raised_trims`]. A trim along a boundary
+/// row of its face's net whose edge has that row's knots and weights is bounded first from
+/// the control points ([`boundary_row_trim_bound`]) where that bound is within `tol`: the
+/// trim is covered either way. A UV line is bounded by
 /// [`line_trim_bound`]. `None` where it is not enclosed (a UV line on another surface).
 ///
 /// # Errors
@@ -4356,6 +4497,11 @@ pub fn raised_trim_bound(
 ) -> Result<Option<f64>> {
     let reach = if within { tol } else { 0.0 };
     let over = [reach, f64::INFINITY];
+    if let Some(row) = boundary_row_trim_bound(b, eu, trim)? {
+        if row <= tol {
+            return Ok(Some(row));
+        }
+    }
     let CurveKind::Line(l) = trim.kind() else {
         if !within {
             if let Some(at_once) = structured_trim_deviation_bound(k, b, eu, trim)? {
