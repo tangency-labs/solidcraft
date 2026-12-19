@@ -2209,6 +2209,65 @@ fn dimension_tool_pairs_a_tilted_circle_by_its_centre_with_a_straight_edge() {
     assert_eq!(read["text"], format!("{:.2}", 50.0 / 2f64.sqrt()), "{read}");
 }
 
+/// #33120: two circles the view shows as ellipses, one straight above the other in the model, pair by
+/// their centres. Ø16 cylinders 10 tall stand on the same axis, one on the ground and one 30 up,
+/// in an isometric view that draws the model's vertical upright and foreshortened by sqrt(2/3). The
+/// lower one's top rim (z = 10) is drawn closed, the upper one's bottom rim (z = 30) as an arc, its
+/// far half hidden behind the body. The arc has no centre on paper that the tool reads, so the pair
+/// measures aligned, 20 sqrt(2/3) = 16.33 between the centres: a centre guessed from three points
+/// of the arc would send the pair horizontal and measure 0.00. A rim alone measures nothing, and
+/// the status bar asks for a second pick rather than the engine's refusal.
+#[test]
+fn dimension_tool_pairs_two_tilted_circles_by_their_centres() {
+    use crate::drawing_workspace::dimension::picked_shapes;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.cylinder", json!({"radius": 8, "height": 10, "base": [30, 20, 0], "axis": "Z", "body_name": "Low"})).unwrap();
+    let high = json!({"radius": 8, "height": 10, "base": [30, 20, 30], "axis": "Z", "body_name": "High", "operation": "new"});
+    h.app.run("solid.cylinder", high).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let view = json!({"sheet": "Sheet 1", "view": "iso", "scale": "1:1", "position_mm": [200, 150]});
+    let iso = h.app.run("drawing.view.base", view).unwrap()["view"].clone();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
+    let shown = solidcraft_engine::drawing_scene::as_shown(&mut h.app.session, &drawing, drawing.sheets[0].id).unwrap();
+    // Each stroke the view draws as an edge: a point in its middle, where it starts and ends.
+    let mut edges: Vec<(Vec2, Vec2, Vec2)> = Vec::new();
+    for item in shown.scene.groups.iter().flat_map(|g| &g.items) {
+        let Item::Stroke { path, .. } = item else { continue };
+        let (Some(first), Some(last)) = (path.first(), path.last()) else { continue };
+        let at = path[path.len() / 2].point_at(0.5);
+        let hit = h.app.run("drawing.scene.line", json!({"sheet": sheet, "point_mm": [at.x, at.y], "band_mm": 0.01})).unwrap();
+        if hit["line"]["view"] == iso && hit["line"]["source"]["kind"] == "edge" {
+            edges.push((at, first.point_at(0.0), last.point_at(1.0)));
+        }
+    }
+    // The lower body's top rim: the lowest stroke on paper that closes on itself.
+    let closed = edges.iter().filter(|(_, a, b)| a.dist(*b) < 1e-6);
+    let low_top = closed.min_by(|p, q| p.0.y.total_cmp(&q.0.y)).expect("the view draws a rim as a closed curve").0;
+    // The upper body's bottom rim: the highest arc, which is no line and does not close.
+    let arcs = edges.iter().filter(|(_, a, b)| a.dist(*b) > 1.0 && (a.x - b.x).abs() > 1e-6);
+    let high_bottom = arcs.max_by(|p, q| p.0.y.total_cmp(&q.0.y)).expect("the view draws a rim as an arc").0;
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    // One rim alone: taken, with a hint, and nothing is placed.
+    click_paper(&mut h, low_top.x as f32, low_top.y as f32);
+    assert!(matches!(picked_shapes(&h.app)[..], [crate::drawing_workspace::edge_pick::Shape::Ellipse(_)]), "{:?}", picked_shapes(&h.app));
+    click_paper(&mut h, 100.0, 150.0);
+    let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+    assert!(status.contains("Pick a second line"), "{status}");
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before.len(), "nothing is placed");
+    click_paper(&mut h, high_bottom.x as f32, high_bottom.y as f32);
+    assert_eq!(picked_shapes(&h.app).len(), 2, "the second rim is picked: {:?}", h.app.status);
+    click_paper(&mut h, 100.0, 150.0);
+    let read = added_dimension(&mut h, &before);
+    assert_eq!(read["text"], format!("{:.2}", 20.0 * (2.0f64 / 3.0).sqrt()), "{read}");
+}
+
 /// A Ø12 rod 100 long along X, seen side on in a 1:2 front view centred at (140, 180) on A3: on paper
 /// its two outline lines (silhouettes, not edges) run from x = 115 to 165 at y = 177 and 183, and its
 /// ends, circles seen edge on, are the edges x = 115 and x = 165. The Dimension tool is on.

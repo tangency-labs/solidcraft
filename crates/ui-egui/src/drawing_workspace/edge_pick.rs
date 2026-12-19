@@ -86,7 +86,11 @@ pub(crate) enum Shape {
     /// A circle or an arc about its centre: drawn as arcs, or as short lines that all lie on one
     /// circle.
     Round(Vec2),
-    /// Neither: a spline, or an ellipse a tilted circle makes.
+    /// An ellipse a tilted circle makes, picked for its centre in the model (#33120): it pairs with
+    /// a line or a circle by that centre but measures nothing alone. Its centre on paper is the
+    /// middle of its stroke when that closes; none for an arc of it, whose centre isn't read.
+    Ellipse(Option<Vec2>),
+    /// Neither: a spline, or an ellipse whose centre the engine doesn't find.
     Other,
 }
 
@@ -166,6 +170,7 @@ impl Picked {
         match self.shape {
             Shape::Straight(ends) => Shape::Straight(ends.map(|p| self.turn.back(p))),
             Shape::Round(centre) => Shape::Round(self.turn.back(centre)),
+            Shape::Ellipse(centre) => Shape::Ellipse(centre.map(|c| self.turn.back(c))),
             Shape::Other => Shape::Other,
         }
     }
