@@ -97,6 +97,8 @@ pub const TABLE: &[(&str, Class)] = &[
     // multibody dynamics (rigid bodies, joints, forces, time integration; geom only)
     ("dynamics", Class::Layer(1)),
     ("doc", Class::Layer(2)),
+    // Resolves direct input with the L1 kernel router and shared semantic UI types, without a document or renderer.
+    ("manipulation", Class::Layer(2)),
     ("io", Class::Layer(3)),
     // the stable snapshot analysis tools read designs through (reads designs with io)
     ("exchange", Class::Layer(3)),
@@ -222,8 +224,8 @@ fn intra_layer_allowed(from: &str, to: &str) -> bool {
 /// Entries ending in `*` are prefixes.
 pub const UI_CRATES: &[&str] = &["egui", "eframe", "egui-wgpu", "wgpu", "winit", "egui_kittest", "rfd", "bevy*"];
 
-/// Shared packages whose normal and build dependency trees must stay toolkit-free (D10).
-pub const TOOLKIT_FREE: &[&str] = &["color", "control", "panel-layout", "ui-intent", "ui-text", "viewport", "views"];
+/// Packages whose normal and build dependency trees must stay toolkit-free (D10).
+pub const TOOLKIT_FREE: &[&str] = &["color", "control", "manipulation", "panel-layout", "ui-intent", "ui-text", "viewport", "views"];
 
 /// First layer allowed to use UI crates.
 pub const UI_MIN_LAYER: u8 = 5;
@@ -448,7 +450,7 @@ fn cad_values_deps(manifest: &str) -> Vec<String> {
 }
 
 /// The workspace-only metadata used for layer ordering stops at external packages. Ask Cargo
-/// for the resolved trees of these seven roots, including optional and target-specific edges.
+/// for the resolved trees of these roots, including optional and target-specific edges.
 fn toolkit_free_check(root: &std::path::Path) -> Result<std::collections::BTreeSet<String>, String> {
     let mut cmd = crate::cargo();
     cmd.current_dir(root).args([

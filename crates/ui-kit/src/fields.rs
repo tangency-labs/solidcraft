@@ -3201,6 +3201,13 @@ fn add_length(ui: &mut Ui, drag: egui::DragValue<'_>, units: &str, decimals: u8,
     super::add_number(ui, drag.suffix(format!(" {unit}")), move |mm, _| host.length_number(mm, unit, decimals), parse)
 }
 
+pub(crate) fn canvas_value_width(ui: &Ui, value: &str) -> f32 {
+    let t = Tokens::get();
+    // Its frame's side margins are the theme's text-edit padding.
+    let margins = 2.0 * ui.spacing().button_padding.x;
+    grown_width(ui, value, &egui::TextStyle::Body.resolve(ui.style()), t.space_24 * 3.0, margins)
+}
+
 /// Small model-anchored value editor. Retains its focus ID and native hit height so it does
 /// not intercept nearby canvas picks; the owner keeps completion and selection handling.
 /// With `keep_tab` Tab stays with the field (the caller acts on it) instead of moving the
@@ -3208,9 +3215,7 @@ fn add_length(ui: &mut Ui, drag: egui::DragValue<'_>, units: &str, decimals: u8,
 /// (what stands in for a value there); `""` for none.
 pub fn canvas_value_field(ui: &mut Ui, id: egui::Id, value: &mut String, keep_tab: bool, hint: &str) -> Response {
     let t = Tokens::get();
-    // Its frame's side margins are the theme's text-edit padding.
-    let margins = 2.0 * ui.spacing().button_padding.x;
-    let width = grown_width(ui, value, &egui::TextStyle::Body.resolve(ui.style()), t.space_24 * 3.0, margins);
+    let width = canvas_value_width(ui, value);
     // At least that wide: in an area the space left is last frame's width, which can't grow.
     let mut edit = egui::TextEdit::singleline(value).id(id).desired_width(width).min_size(vec2(width, 0.0)).background_color(t.input_fill());
     if !hint.is_empty() {

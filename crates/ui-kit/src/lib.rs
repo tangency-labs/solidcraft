@@ -182,7 +182,7 @@ pub use grid_tsv::read_tsv;
 pub use grid_tsv::write_tsv;
 pub use history::*;
 pub use history_group::*;
-pub use intent::{PresentationState, present};
+pub use intent::{PresentationState, manipulations, present};
 pub use keyboard_focus::*;
 pub use layout::*;
 pub use look_chain::LookStep;

@@ -560,6 +560,7 @@ mod view_windows_tests;
 pub mod viewport;
 mod viewport_details;
 mod viewport_layout;
+pub mod viewport_manipulation;
 mod viewport_status;
 mod viewport_status_fixture;
 mod weld_figures;
