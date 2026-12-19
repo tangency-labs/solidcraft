@@ -36,6 +36,45 @@ fn a_two_distance_rim_chamfer_saved_by_0_67_0_says_it_came_out_differently() {
     assert!((volume(&mut opened) - now).abs() < 1e-6, "rebuilt as built here: {} vs {now}", volume(&mut opened));
 }
 
+/// The design of `variable-round-on-an-arc-0.67.1.sc`: a cylinder of radius 5 and height 6 cut
+/// by a box to the part with x >= 2.5, whose top rim is then an arc of 120 degrees (a rational
+/// curve, whose parameter does not run with its angle), rounded with a variable radius from 0.5
+/// at (2.5, -4.33, 6) to 0.8 at the other end.
+fn arc_rim_variable_round(s: &mut Session) {
+    let y = (25.0_f64 - 2.5 * 2.5).sqrt();
+    run(s, "solid.cylinder", json!({"radius": 5, "height": 6, "operation": "new"}));
+    run(s, "solid.box", json!({"corner": [-6, -6, -1], "length": 8.5, "width": 12, "height": 8, "operation": "cut"}));
+    run(s, "solid.fillet", json!({"edges": [[5, 0, 6]], "type": "variable", "start": [2.5, -y, 6], "radius": 0.5, "radius2": 0.8}));
+}
+
+/// T-5031: SolidCraft 0.67.1 saved `variable-round-on-an-arc-0.67.1.sc` from the design above,
+/// when a variable round's linear law ran linearly in the edge curve's parameter (the part's
+/// volume then was 91.38762101234768 mm3: away from the arc's ends and the curve's knots, the
+/// radius a share of the way along the parameter is not the radius that share of the way along
+/// the arc). This build runs the law along the edge's arc length
+/// (the blend family's pending result version, `blend-variable-round-arc-length.txt`), so the
+/// saved round is not this build's result: opened, it is shown as saved, the rebuild says the
+/// part came out differently and keeps it, and Undo shows it rebuilt, as the design built fresh
+/// here.
+#[test]
+fn a_variable_round_on_an_arc_saved_by_0_67_1_says_it_came_out_differently() {
+    let saved_volume = 91.38762101234768;
+    let mut fresh = Session::default();
+    arc_rim_variable_round(&mut fresh);
+    let now = volume(&mut fresh);
+    assert!((now - saved_volume).abs() > 1e-6, "run along the arc, the round differs: {now} vs {saved_volume}");
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/variable-round-on-an-arc-0.67.1.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-9, "shown as 0.67.1 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-9, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - now).abs() < 1e-9, "rebuilt as built here: {} vs {now}", volume(&mut opened));
+}
+
 /// The design of `chamfered-hole-cones-0.67.1.sc`: a 40 x 40 x 10 plate with an upright hole of
 /// radius 5, its top rim chamfered 1 (a cone), then the edge between that cone and the hole's
 /// wall chamfered 0.3 (a second cone).
