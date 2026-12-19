@@ -166,6 +166,13 @@ const NO_READ_BACK: &[&str] = &[];
 /// `cylinder_rim_two_edges_at_spline_seam.step`, `swept_tube_last_wall.step`) and the assembly
 /// are the bytes macOS wrote before, which glibc's rounding had made different on Linux.
 /// `elliptic_segment.step` (93f3d5f621) gets its pin.
+/// `4005-cylinder-written-as-near-zero-cone` (the input's `CONICAL_SURFACE` has a semi angle of
+/// 8e-12) is read since #33979 as the cylinder it is to rounding error, so its export writes
+/// `CYLINDRICAL_SURFACE('',#69,5.0)` on the file's own origin and +Z, with the reference
+/// direction (1, 0, -0), where it wrote `CONICAL_SURFACE('',#71,5.0,8.000000661922969E-12)` on
+/// a placement a few 1e-16 off those. Line by line that is three entities fewer (the placement's
+/// point and two directions) and one different (the surface); every other entity is the same text
+/// after the renumbering.
 #[rustfmt::skip]
 const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/closed-spline-cylinder.step", "2b7d457b87394f2c"),
@@ -190,7 +197,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/kernel-cases/import/3880-cylinder-seam-edge/input.step", "183935caa3bdda17"),
     ("tests/kernel-cases/import/3880-nurbs-hemisphere-dome/input.step", "6d3e604e3fe966e6"),
     ("tests/kernel-cases/import/3963-closed-spline-edge-vertex-past-start/input.step", "3bc30242fa9c3a3f"),
-    ("tests/kernel-cases/import/4005-cylinder-written-as-near-zero-cone/input.step", "6f13fdd4ff99c151"),
+    ("tests/kernel-cases/import/4005-cylinder-written-as-near-zero-cone/input.step", "ca163f057275220e"),
     ("tests/kernel-cases/import/4006-plane-written-as-cone-of-nearly-right-angle/input.step", "05c07f99a56d82c1"),
     ("tests/step-conformance/cone_point.step", "f8011a27d4b1fa9f"),
     ("tests/step-conformance/cone_point_vertex.step", "bc4c5fab88085533"),
