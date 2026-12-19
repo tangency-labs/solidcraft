@@ -75,6 +75,7 @@ pub mod design_tab_prefs;
 pub mod design_view_ui;
 mod dialog_descriptor;
 mod dialog_drag_undo;
+mod dialog_window;
 pub mod dialogs;
 pub mod dialogs_align;
 pub mod dialogs_appearance;
@@ -1081,6 +1082,8 @@ pub struct SolveApp {
     pub(crate) ink_diameter: f64,
     pub(crate) ink_sketches: std::collections::BTreeMap<u64, u64>,
     pub dialog: Option<dialogs::Dialog>,
+    /// The open dialog's own window (#12266), and where it stood, for the session.
+    pub(crate) dialog_window: dialog_window::DialogWindow,
     /// The joint dialogs' picked and hovered snaps ([`dialogs_assembly::picked_snap`]).
     pub(crate) snaps: dialogs_assembly::SnapMemo,
     /// Each command dialog's options and values as last applied (this session only).
@@ -1643,6 +1646,7 @@ impl SolveApp {
             ink_diameter: solidcraft_engine::sketch::DEFAULT_INK_DIAMETER,
             ink_sketches: Default::default(),
             dialog: None,
+            dialog_window: Default::default(),
             snaps: Default::default(),
             remembered_commands: Vec::new(),
             last_fillet_radius: String::new(),
@@ -3474,6 +3478,11 @@ impl SolveApp {
         // Dialog OK runs OK in the open dialog and starts nothing (#17416).
         if id == "ui.dialog_ok" {
             dialogs::confirm(self);
+            return;
+        }
+        // Pop Out Dialog moves the open dialog into its own window, or docks it back (#12266).
+        if id == "ui.dialog_pop_out" {
+            dialog_window::toggle(self);
             return;
         }
         // A tool or dialog started, for usage statistics (`usage_stats`), even if it is cancelled.
@@ -6104,6 +6113,14 @@ impl SolveApp {
             // A logic-only pass reads no UI input, yet clipboard text left by a menu or control
             // command still reaches the system clipboard.
             edit_clipboard::flush(self, ctx);
+        }
+        if fresh_input
+            && (self.embedded || self.issue_report.draft.is_some() || self.file_picker.is_some() || self.toolbar_custom.app_bar_customizing)
+        {
+            // The shortcuts did not run: an issue report, the file picker or the app bar's
+            // customizing holds the keyboard. A dialog window's key is dropped with them, not run
+            // once that owner closes.
+            dialog_window::drop_keys(self);
         }
         if let Some(delay) = recovery_ui::tick(self, ctx) {
             ctx.request_repaint_after(delay);

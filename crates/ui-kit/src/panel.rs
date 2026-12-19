@@ -148,6 +148,24 @@ impl DialogButtons {
 /// The header row of a feature panel whose actions sit at the top. It is laid out before the
 /// body, and its icon, title and buttons are drawn after it, once the compute status and whether
 /// OK is enabled are known. Same tokens as `header`, plus `HeaderActions`'.
+/// A dialog card's own-window button (#12266): its icon, its label's message id, and where a press
+/// is reported. The host decides what the press does (move the card into a window, or dock it).
+#[derive(Clone, Copy)]
+pub struct WindowToggle<'a> {
+    pub icon: &'a str,
+    pub label: &'a str,
+    pub pressed: &'a std::cell::Cell<bool>,
+}
+
+/// The own-window button inside `rect`, under the `dialog:window` handle.
+fn window_button(ui: &mut Ui, rect: egui::Rect, toggle: WindowToggle<'_>) {
+    let response = icon_button_at(ui, rect, toggle.icon, toggle.label);
+    solidcraft_ui_registry::publish_handle("dialog:window", response.rect.center());
+    if response.clicked() {
+        toggle.pressed.set(true);
+    }
+}
+
 pub struct TopHeader<'a> {
     icon: egui::Rect,
     title: egui::Rect,
@@ -155,7 +173,15 @@ pub struct TopHeader<'a> {
 }
 
 impl<'a> TopHeader<'a> {
-    pub fn new(ui: &mut Ui, ok: &'a str, apply: Option<&'a str>, cancel: &'a str, collapsed: Option<&mut bool>, close: &mut bool) -> Self {
+    pub fn new(
+        ui: &mut Ui,
+        ok: &'a str,
+        apply: Option<&'a str>,
+        cancel: &'a str,
+        collapsed: Option<&mut bool>,
+        window: Option<WindowToggle<'_>>,
+        close: &mut bool,
+    ) -> Self {
         let t = Tokens::get();
         let (band, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), header_height()), egui::Sense::hover());
         let icon = egui::Rect::from_center_size(
@@ -200,6 +226,11 @@ impl<'a> TopHeader<'a> {
                 *collapsed = !*collapsed;
             }
             right = fold.left();
+        }
+        if let Some(toggle) = window {
+            let target = target(right);
+            window_button(ui, target, toggle);
+            right = target.left();
         }
         // Text next to a text button keeps a gap; an icon target carries its own padding.
         if beside_buttons(right) {
@@ -318,6 +349,8 @@ pub struct Panel<'a> {
     pub reset_scroll: bool,
     pub joined: Option<super::DockEdges>,
     pub grow_key: Option<egui::Id>,
+    /// The card's own-window button in its header, beside fold and close (#12266).
+    pub window_toggle: Option<WindowToggle<'a>>,
 }
 
 pub struct WorkspaceOptions<'a> {
@@ -757,6 +790,7 @@ impl<'a> Panel<'a> {
             reset_scroll: false,
             joined: None,
             grow_key: None,
+            window_toggle: None,
         }
     }
 
@@ -764,6 +798,12 @@ impl<'a> Panel<'a> {
     /// in Compact, only its other corners round.
     pub fn joined(mut self, edges: super::DockEdges) -> Self {
         self.joined = Some(edges);
+        self
+    }
+
+    /// Offers the own-window button in the card's header (#12266).
+    pub fn window_toggle(mut self, toggle: WindowToggle<'a>) -> Self {
+        self.window_toggle = Some(toggle);
         self
     }
 
@@ -1033,13 +1073,17 @@ impl<'a> Panel<'a> {
             }
             let mut close = false;
             let top = if !pinned && left.is_none() && DialogButtons::current(ui.ctx()) == DialogButtons::Top {
-                Some(TopHeader::new(ui, self.ok, heading.apply_label, self.cancel, collapsed.as_deref_mut(), &mut close))
+                Some(TopHeader::new(ui, self.ok, heading.apply_label, self.cancel, collapsed.as_deref_mut(), self.window_toggle, &mut close))
             } else {
-                if let Some(collapsed) = collapsed.as_deref_mut() {
-                    collapsible_header(ui, heading.icon, heading.title, collapsed, || close = true);
-                } else {
-                    header(ui, heading.icon, heading.title, || close = true);
-                }
+                // The own-window button sits in the header's accessory slot, left of fold and close.
+                let toggle = self.window_toggle;
+                let mut button = |ui: &mut Ui| {
+                    if let Some(toggle) = toggle {
+                        window_button(ui, ui.max_rect(), toggle);
+                    }
+                };
+                let accessory = toggle.map(|_| (t.form_close_size, &mut button as &mut dyn FnMut(&mut Ui)));
+                header_actions(ui, (heading.icon, None), heading.title, collapsed.as_deref_mut(), true, || close = true, accessory, true);
                 None
             };
             let bottom = self.height_limit(ui.ctx())

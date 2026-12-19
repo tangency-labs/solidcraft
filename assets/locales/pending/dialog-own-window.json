@@ -1,0 +1,82 @@
+{
+  "en": {
+    "cmd.ui.dialog_pop_out": "Pop Out Dialog",
+    "ui.dialog_pop_out": "Move to its own window",
+    "ui.dialog_dock": "Dock in the main window",
+    "ui.dialog_pop_out_none": "No dialog is open to move to its own window.",
+    "ui.dialog_pop_out_stays": "This dialog stays over the main window.",
+    "ui.dialog_pop_out_unavailable": "Dialogs can't open in a window of their own here.",
+    "ui.dialog_pop_out_failed": "The dialog's window didn't open, so the dialog stays in the main window.",
+    "ui.dialog_window_keys_dropped": "The keys pressed in the dialog's window did nothing: its dialog belongs to another design tab."
+  },
+  "de": {
+    "cmd.ui.dialog_pop_out": "Dialog lösen",
+    "ui.dialog_pop_out": "In ein eigenes Fenster verschieben",
+    "ui.dialog_dock": "Im Hauptfenster andocken",
+    "ui.dialog_pop_out_none": "Kein Dialog ist geöffnet, der in ein eigenes Fenster verschoben werden kann.",
+    "ui.dialog_pop_out_stays": "Dieser Dialog bleibt über dem Hauptfenster.",
+    "ui.dialog_pop_out_unavailable": "Dialoge können sich hier nicht in einem eigenen Fenster öffnen.",
+    "ui.dialog_pop_out_failed": "Das Fenster des Dialogs wurde nicht geöffnet, daher bleibt der Dialog im Hauptfenster.",
+    "ui.dialog_window_keys_dropped": "Die im Fenster des Dialogs gedrückten Tasten haben nichts bewirkt: Der Dialog gehört zu einem anderen Konstruktions-Tab."
+  },
+  "ar": {
+    "cmd.ui.dialog_pop_out": "فصل مربع الحوار",
+    "ui.dialog_pop_out": "نقل إلى نافذة مستقلة",
+    "ui.dialog_dock": "إرساء في النافذة الرئيسية",
+    "ui.dialog_pop_out_none": "لا يوجد مربع حوار مفتوح لنقله إلى نافذة مستقلة.",
+    "ui.dialog_pop_out_stays": "يبقى مربع الحوار هذا فوق النافذة الرئيسية.",
+    "ui.dialog_pop_out_unavailable": "لا يمكن فتح مربعات الحوار في نافذة مستقلة هنا.",
+    "ui.dialog_pop_out_failed": "لم تُفتح نافذة مربع الحوار، لذا يبقى مربع الحوار في النافذة الرئيسية.",
+    "ui.dialog_window_keys_dropped": "لم يكن للمفاتيح المضغوطة في نافذة مربع الحوار أي أثر: مربع الحوار ينتمي إلى علامة تبويب تصميم أخرى."
+  },
+  "he": {
+    "cmd.ui.dialog_pop_out": "ניתוק תיבת דו-שיח",
+    "ui.dialog_pop_out": "העברה לחלון נפרד",
+    "ui.dialog_dock": "עגינה בחלון הראשי",
+    "ui.dialog_pop_out_none": "אין תיבת דו-שיח פתוחה להעברה לחלון נפרד.",
+    "ui.dialog_pop_out_stays": "תיבת דו-שיח זו נשארת מעל החלון הראשי.",
+    "ui.dialog_pop_out_unavailable": "כאן לא ניתן לפתוח תיבות דו-שיח בחלון נפרד.",
+    "ui.dialog_pop_out_failed": "החלון של תיבת הדו-שיח לא נפתח, ולכן תיבת הדו-שיח נשארת בחלון הראשי.",
+    "ui.dialog_window_keys_dropped": "המקשים שנלחצו בחלון של תיבת הדו-שיח לא עשו דבר: תיבת הדו-שיח שייכת ללשונית עיצוב אחרת."
+  },
+  "ja": {
+    "cmd.ui.dialog_pop_out": "ダイアログを切り離す",
+    "ui.dialog_pop_out": "別ウィンドウに移動",
+    "ui.dialog_dock": "メインウィンドウにドッキング",
+    "ui.dialog_pop_out_none": "別ウィンドウに移動できるダイアログが開いていません。",
+    "ui.dialog_pop_out_stays": "このダイアログはメインウィンドウの上に残ります。",
+    "ui.dialog_pop_out_unavailable": "ここではダイアログを別ウィンドウで開けません。",
+    "ui.dialog_pop_out_failed": "ダイアログのウィンドウを開けなかったため、ダイアログはメインウィンドウに残ります。",
+    "ui.dialog_window_keys_dropped": "ダイアログのウィンドウで押したキーは何もしませんでした。そのダイアログは別のデザインのタブに属しています。"
+  },
+  "ko": {
+    "cmd.ui.dialog_pop_out": "대화 상자 분리",
+    "ui.dialog_pop_out": "별도 창으로 이동",
+    "ui.dialog_dock": "기본 창에 도킹",
+    "ui.dialog_pop_out_none": "별도 창으로 옮길 대화 상자가 열려 있지 않습니다.",
+    "ui.dialog_pop_out_stays": "이 대화 상자는 기본 창 위에 남습니다.",
+    "ui.dialog_pop_out_unavailable": "여기서는 대화 상자를 별도 창으로 열 수 없습니다.",
+    "ui.dialog_pop_out_failed": "대화 상자의 창이 열리지 않아 대화 상자가 기본 창에 남아 있습니다.",
+    "ui.dialog_window_keys_dropped": "대화 상자 창에서 누른 키가 아무 작업도 하지 않았습니다. 이 대화 상자는 다른 디자인 탭에 속합니다."
+  },
+  "vi": {
+    "cmd.ui.dialog_pop_out": "Tách hộp thoại",
+    "ui.dialog_pop_out": "Chuyển sang cửa sổ riêng",
+    "ui.dialog_dock": "Gắn vào cửa sổ chính",
+    "ui.dialog_pop_out_none": "Không có hộp thoại nào đang mở để chuyển sang cửa sổ riêng.",
+    "ui.dialog_pop_out_stays": "Hộp thoại này ở lại trên cửa sổ chính.",
+    "ui.dialog_pop_out_unavailable": "Tại đây không thể mở hộp thoại trong cửa sổ riêng.",
+    "ui.dialog_pop_out_failed": "Cửa sổ của hộp thoại không mở được, nên hộp thoại vẫn ở trong cửa sổ chính.",
+    "ui.dialog_window_keys_dropped": "Các phím nhấn trong cửa sổ của hộp thoại không có tác dụng: hộp thoại thuộc về một tab thiết kế khác."
+  },
+  "zh": {
+    "cmd.ui.dialog_pop_out": "弹出对话框",
+    "ui.dialog_pop_out": "移到单独的窗口",
+    "ui.dialog_dock": "停靠到主窗口",
+    "ui.dialog_pop_out_none": "没有可移到单独窗口的打开对话框。",
+    "ui.dialog_pop_out_stays": "此对话框保留在主窗口上方。",
+    "ui.dialog_pop_out_unavailable": "此处无法在单独的窗口中打开对话框。",
+    "ui.dialog_pop_out_failed": "对话框的窗口未能打开，因此对话框仍留在主窗口中。",
+    "ui.dialog_window_keys_dropped": "在对话框窗口中按下的键没有起作用：该对话框属于另一个设计选项卡。"
+  }
+}

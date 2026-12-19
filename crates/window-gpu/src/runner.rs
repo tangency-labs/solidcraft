@@ -261,6 +261,9 @@ struct Viewport {
     show_after_paint: bool,
     /// The pointer its last UI pass asked for, kept through logic passes.
     pointer: Pointer,
+    /// A child window's pointer button that came after typing in one input batch, with the events
+    /// after it, held for the next pass ([`hold_click_after_typing`]).
+    held: Vec<egui::Event>,
 }
 
 /// The pointer a window's widgets asked for: an icon, or a picture of its own.
@@ -304,6 +307,7 @@ impl Viewport {
             repaint_at: Some(Instant::now()),
             show_after_paint: false,
             pointer: Pointer::default(),
+            held: Vec::new(),
         }
     }
 
@@ -355,6 +359,16 @@ impl Shared {
                 settings.clamp_position_to_monitors(zoom, event_loop);
                 viewport.builder = settings.initialize_viewport_builder(zoom, viewport.builder.clone());
                 self.restore = Some(settings);
+            } else if id != ViewportId::ROOT
+                && let Some(position) = viewport.builder.position
+                && !on_a_monitor(position, viewport.builder.inner_size, self.ctx.zoom_factor(), event_loop)
+            {
+                // A place remembered on a monitor since disconnected: the system places the
+                // window instead, so it does not open where nothing shows it. A move to that
+                // place queued before the window existed goes too; other commands stay.
+                let (size, zoom) = (viewport.builder.inner_size, self.ctx.zoom_factor());
+                viewport.builder.position = None;
+                viewport.deferred_commands.retain(|c| !matches!(c, ViewportCommand::OuterPosition(p) if !on_a_monitor(*p, size, zoom, event_loop)));
             } else if id == ViewportId::ROOT
                 && viewport.builder.clamp_size_to_monitor_size.unwrap_or(true)
                 && let Some(size) = viewport.builder.inner_size
@@ -498,6 +512,10 @@ impl Shared {
                 self.by_window.remove(&window.id());
             }
             viewport.state = None;
+            // Input held for the old window's next pass is not the new window's.
+            viewport.held.clear();
+            // Until the window is made again it has no scale, so no caller takes it for open.
+            viewport.info.native_pixels_per_point = None;
         }
         let kept: ViewportIdSet = self.viewports.keys().copied().filter(|id| !ids.contains(id)).collect();
         self.painter.gc_viewports(&kept);
@@ -511,6 +529,10 @@ impl Shared {
         egui_winit::update_viewport_info(&mut viewport.info, &self.ctx, &window, false);
         let state = viewport.state.as_mut()?;
         let mut input = state.take_egui_input(&window);
+        // The main window holds such a click in the app's own input hook, which runs for it alone.
+        if id != ViewportId::ROOT && hold_click_after_typing(&mut viewport.held, &mut input.events) {
+            self.ctx.request_repaint_of(id);
+        }
         input.viewports = infos;
         if let Some(info) = input.viewports.get_mut(&id) {
             *info = viewport.info.clone();
@@ -617,6 +639,10 @@ impl Shared {
                         self.by_window.remove(&window.id());
                     }
                     viewport.state = None;
+                    // Input held for the old window's next pass is not the new window's.
+                    viewport.held.clear();
+                    // No window, no scale: a stale one would read as an open window (#34244 review).
+                    viewport.info.native_pixels_per_point = None;
                     if let Err(error) = pollster::block_on(self.painter.set_window(ids.this, None)) {
                         log::warn!("The window of viewport {:?} could not be let go: {error}", ids.this);
                     }
@@ -631,6 +657,55 @@ impl Shared {
     }
 }
 
+/// Whether a window placed at `position` (its outer corner, in points) and `size` big shows enough
+/// on a connected monitor to be found and moved ([`usable`]).
+fn on_a_monitor(position: egui::Pos2, size: Option<egui::Vec2>, zoom: f32, event_loop: &ActiveEventLoop) -> bool {
+    let monitors: Vec<(egui::Rect, f32)> = event_loop
+        .available_monitors()
+        .map(|monitor| {
+            let (min, size) = (monitor.position(), monitor.size());
+            let rect = egui::Rect::from_min_size(egui::pos2(min.x as f32, min.y as f32), egui::vec2(size.width as f32, size.height as f32));
+            (rect, zoom * monitor.scale_factor() as f32)
+        })
+        .collect();
+    usable_at_every_scale(egui::Rect::from_min_size(position, size.unwrap_or(egui::vec2(GRAB, TITLE_BAR))), &monitors)
+}
+
+/// Whether `window` (in points) is [`usable`] on `monitors` (in pixels, each with its scale) at
+/// every scale among them: the system converts the place to pixels with one monitor's scale (the
+/// one under the pointer, or the main one), which may not be the scale of the monitor it lands on,
+/// so a place shown at one scale can lie off every monitor at another (a 2x laptop screen beside
+/// a 1x monitor).
+fn usable_at_every_scale(window: egui::Rect, monitors: &[(egui::Rect, f32)]) -> bool {
+    monitors.iter().all(|&(_, scale)| {
+        let at_scale: Vec<egui::Rect> = monitors
+            .iter()
+            .map(|&(rect, _)| egui::Rect::from_min_max((rect.min.to_vec2() / scale).to_pos2(), (rect.max.to_vec2() / scale).to_pos2()))
+            .collect();
+        usable(window, &at_scale)
+    })
+}
+
+/// The part of a window's top strip that must lie on a monitor, in points: enough to grab it.
+const GRAB: f32 = 48.0;
+/// The height of that strip: the title bar.
+const TITLE_BAR: f32 = 32.0;
+
+/// Whether `window` keeps a grabbable piece of its title bar on one of `monitors`: a window a
+/// little off an edge (an Assistant window at x = -10) keeps its place, one whose title bar lies
+/// on no monitor (a monitor since disconnected) does not. With no monitor reported every place
+/// counts, so a system that lists none keeps the place asked for.
+fn usable(window: egui::Rect, monitors: &[egui::Rect]) -> bool {
+    if monitors.is_empty() {
+        return true;
+    }
+    let bar = egui::Rect::from_min_size(window.min, egui::vec2(window.width(), TITLE_BAR.min(window.height())));
+    monitors.iter().any(|monitor| {
+        let shown = monitor.intersect(bar);
+        shown.width() >= GRAB.min(bar.width()) && shown.height() > 0.0
+    })
+}
+
 /// The largest monitor's size in points (16000 a side if there is none), as eframe clamps a
 /// restored window to.
 fn largest_monitor_points(zoom: f32, event_loop: &ActiveEventLoop) -> egui::Vec2 {
@@ -639,6 +714,35 @@ fn largest_monitor_points(zoom: f32, event_loop: &ActiveEventLoop) -> egui::Vec2
         largest.max(egui::vec2(size.width, size.height))
     });
     if largest == egui::Vec2::ZERO { egui::Vec2::splat(16000.0) } else { largest }
+}
+
+/// A child window's pointer button after typing in the same input batch (a slow frame) waits for
+/// the next pass, with the events after it, as the app holds one for the main window: egui 0.37
+/// drops a field's focus on a click elsewhere before the field reads the frame's typing, which
+/// lost what was typed (#34244 review). `held` is put back in front first. Returns whether a
+/// button is held now.
+fn hold_click_after_typing(held: &mut Vec<egui::Event>, events: &mut Vec<egui::Event>) -> bool {
+    if !held.is_empty() {
+        let mut queued = std::mem::take(held);
+        queued.append(events);
+        *events = queued;
+    }
+    let typing = |e: &egui::Event| {
+        matches!(
+            e,
+            egui::Event::Text(_) | egui::Event::Key { .. } | egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Ime(_)
+        )
+    };
+    // The first button after the first typing: a release before the typing does not hide a press
+    // after it (#34244 review).
+    let Some(typed) = events.iter().position(typing) else {
+        return false;
+    };
+    let Some(button) = events.iter().skip(typed).position(|e| matches!(e, egui::Event::PointerButton { .. })) else {
+        return false;
+    };
+    *held = events.split_off(typed.saturating_add(button));
+    true
 }
 
 /// An immediate viewport's pass, run inside its parent's: with its window, painted there;
@@ -1154,11 +1258,83 @@ fn commands_now(has_window: bool, commands: Vec<ViewportCommand>, deferred: &mut
 
 #[cfg(test)]
 mod tests {
+    /// A child window's click after typing in one batch waits a pass with what follows it, and is
+    /// put back in front next pass; a click with no typing before it, or typing after it, passes
+    /// (#34244 review). Fails without the hold: the click stays in the first pass.
+    #[test]
+    fn a_child_click_after_typing_waits_one_pass() {
+        let text = |t: &str| egui::Event::Text(t.to_owned());
+        let click = egui::Event::PointerButton {
+            pos: egui::pos2(5.0, 5.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut held = Vec::new();
+        let mut events = vec![text("7"), click.clone(), text("8")];
+        assert!(super::hold_click_after_typing(&mut held, &mut events));
+        assert_eq!(events, vec![text("7")]);
+        assert_eq!(held, vec![click.clone(), text("8")]);
+        let mut next = vec![text("9")];
+        assert!(!super::hold_click_after_typing(&mut held, &mut next));
+        assert_eq!(next, vec![click.clone(), text("8"), text("9")]);
+        assert!(held.is_empty());
+        let mut plain = vec![click.clone(), text("1")];
+        assert!(!super::hold_click_after_typing(&mut held, &mut plain));
+        assert_eq!(plain.len(), 2);
+        // A release before the typing does not hide the press after it.
+        let release = egui::Event::PointerButton {
+            pos: egui::pos2(5.0, 5.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut mixed = vec![release.clone(), text("7"), click.clone()];
+        assert!(super::hold_click_after_typing(&mut held, &mut mixed));
+        assert_eq!(mixed, vec![release, text("7")]);
+        assert_eq!(held, vec![click]);
+    }
+
     use std::time::Duration;
 
     use web_time::Instant;
 
     use super::{DueRepaint, NewSurface, due_repaint, new_surface, paints_without_redraw_request, throttled_repaint_at};
+
+    /// A remembered window place keeps when a grabbable piece of its title bar lies on a monitor,
+    /// even with its corner off the screen (an Assistant window saved at x = -10), and is dropped
+    /// only when the title bar lies on none (a monitor since disconnected) (#34244 review).
+    #[test]
+    fn a_window_place_keeps_while_its_title_bar_can_be_grabbed() {
+        let monitor = [egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0))];
+        let at = |x: f32, y: f32| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(400.0, 600.0));
+        assert!(super::usable(at(-10.0, 100.0), &monitor), "a corner a little off the left edge");
+        assert!(super::usable(at(1880.0 - 400.0 + 360.0, 500.0), &monitor), "80 points of title bar left on the right");
+        assert!(!super::usable(at(2500.0, 100.0), &monitor), "on a second monitor since disconnected");
+        assert!(!super::usable(at(1900.0, 100.0), &monitor), "20 points of title bar cannot be grabbed");
+        assert!(!super::usable(at(100.0, -200.0), &monitor), "title bar above the screen");
+        assert!(super::usable(at(2500.0, 100.0), &[]), "no monitor reported: the place keeps");
+    }
+
+    /// A 2x laptop screen (2880 x 1800 pixels) beside a 1x monitor (1920 x 1080 pixels at
+    /// x = 2880): the place (3000, 100) lies on the monitor when each screen is read at its own
+    /// scale, as the check did before, but the system may open the window at the laptop's scale,
+    /// at pixel x = 6000, on no screen. Only a place shown at every scale keeps (#34244 review).
+    #[test]
+    fn a_remembered_place_keeps_only_when_every_monitor_scale_shows_it() {
+        let at = |x: f32, y: f32| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(400.0, 300.0));
+        let laptop = (egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(2880.0, 1800.0)), 2.0);
+        let monitor = (egui::Rect::from_min_size(egui::pos2(2880.0, 0.0), egui::vec2(1920.0, 1080.0)), 1.0);
+        let own_scale: Vec<egui::Rect> = [laptop, monitor]
+            .iter()
+            .map(|&(r, s)| egui::Rect::from_min_max((r.min.to_vec2() / s).to_pos2(), (r.max.to_vec2() / s).to_pos2()))
+            .collect();
+        assert!(super::usable(at(3000.0, 100.0), &own_scale), "each screen at its own scale: the old check kept it");
+        assert!(!super::usable_at_every_scale(at(3000.0, 100.0), &[laptop, monitor]), "at the laptop's scale it is on no screen");
+        assert!(super::usable_at_every_scale(at(1000.0, 100.0), &[laptop, monitor]), "on the laptop at both scales");
+        assert!(super::usable_at_every_scale(at(2000.0, 100.0), &[laptop, monitor]), "on the monitor at 2x, the laptop at 1x");
+        assert!(super::usable_at_every_scale(at(3000.0, 100.0), &[]), "no monitor reported: the place keeps");
+    }
 
     /// #24651: a pop-out view window is shown deferred until its window exists, then immediate;
     /// egui still lists it as deferred, without a callback. It must stay immediate, drawn by the

@@ -190,6 +190,9 @@ pub struct Harness {
     /// The pixels per point of the screen the window is on, as the platform reports it for each
     /// screen (none: not reported, and egui takes 1).
     pub screen_scale: Option<f32>,
+    /// Viewports whose native window the platform reports as open (it gives each a scale), as
+    /// eframe does once the system has made one: the harness itself opens none.
+    pub os_windows: Vec<egui::ViewportId>,
     /// The window does not have the platform's focus, as when a script drives the app while
     /// another window is in front.
     pub window_unfocused: bool,
@@ -257,6 +260,7 @@ impl Harness {
             frame_seconds: 1.0 / 60.0,
             size: egui::vec2(1600.0, 1000.0),
             screen_scale: None,
+            os_windows: Vec::new(),
             window_unfocused: false,
             was_unfocused: false,
             cam_mark: None,
@@ -404,6 +408,9 @@ impl Harness {
         };
         if let Some(scale) = self.screen_scale {
             raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
+        }
+        for id in &self.os_windows {
+            raw.viewports.entry(*id).or_default().native_pixels_per_point = Some(1.0);
         }
         raw
     }

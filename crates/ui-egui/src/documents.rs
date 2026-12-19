@@ -700,6 +700,9 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
     keep_look(app);
     if !presenting {
         crate::select_other::close(app);
+        // Keys a dialog's window queued belong to the design they were pressed in. A passive
+        // swap to present another design's view window is no design switch.
+        crate::dialog_window::end_showing(&mut app.dialog_window);
     }
     let shared_chat = app.preferences.agent_shared_session;
     let reveals = crate::browser::take_reveals(app);

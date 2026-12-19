@@ -1140,6 +1140,23 @@ impl Container {
             || ctx.memory(|memory| memory.top_modal_layer().is_some())
     }
 
+    /// [`Self::modal_input_blocked`] for this window or the main one: a modal card of the main
+    /// window ("Save changes?") holds the keyboard of the whole app, also of a form drawn by a
+    /// secondary window, whose own modal layer does not hold it. The main window's boundary is
+    /// the one its latest pass wrote.
+    pub fn modal_input_blocked_here_or_root(ctx: &Context) -> bool {
+        let root = egui::ViewportId::ROOT;
+        if Self::modal_input_blocked(ctx) {
+            return true;
+        }
+        if ctx.viewport_id() == root {
+            return false;
+        }
+        let stamp = (ctx.cumulative_frame_nr_for(root), ctx.cumulative_pass_nr_for(root));
+        let key = Id::unique(("solidcraft_container_modal", root));
+        ctx.data(|data| data.get_temp::<ModalBoundary>(key).is_some_and(|boundary| boundary.stamp == stamp))
+    }
+
     pub fn reserve_host_escape(ctx: &Context) -> bool {
         if Self::modal_input_blocked(ctx) {
             return false;

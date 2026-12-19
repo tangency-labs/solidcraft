@@ -7952,7 +7952,28 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let fixed_width = manager && !chart_rule;
     let grow_key = egui::Id::unique(("sc_dialog_label_grow", raw_title));
     let label_grow = ctx.data(|data| data.get_temp::<f32>(grow_key)).unwrap_or(0.0).min((vp.width() - t.space_24 - card_width(&d)).max(0.0));
+    // In its own window (#12266) the card fills that window from its corner, held to the view's
+    // size as docked; the window wraps it, and is moved by the system's title bar, not the card's.
+    let window_ready = crate::dialog_window::ready(app, ctx, &d, &heading, placed_around.map(|r| r.size()));
+    let window_offer = crate::dialog_window::available(ctx) && crate::dialog_window::movable(&d.kind);
+    let own_window = window_offer && window_ready;
+    let window_pressed = std::cell::Cell::new(false);
+    let (anchor, card_room, side, frame) = if own_window {
+        let side = crate::frame::Side::Left;
+        let room =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(vp.width(), crate::dialog_window::room_height(&app.dialog_window, vp.height())));
+        (egui::Pos2::ZERO, room, side, crate::ui_kit::Panel::feature_frame(ctx, app.ui.layout, side))
+    } else {
+        (anchor, card_room, side, frame)
+    };
     let panel = crate::ui_kit::Panel::new(&heading, window_id, anchor, card_room, side, frame);
+    let panel = if own_window { panel.joined(crate::ui_kit::DockEdges::ALL) } else { panel };
+    let panel = if window_offer {
+        let (icon, label) = if own_window { ("panel_dock_right", "ui.dialog_dock") } else { ("panel_popout", "ui.dialog_pop_out") };
+        panel.window_toggle(crate::ui_kit::WindowToggle { icon, label, pressed: &window_pressed })
+    } else {
+        panel
+    };
     let max_width = (edge.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W);
     // The configuration table's card is resized by its edges, like the Parameters card (T-693).
     let sized = matches!(d.kind, Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. })).then_some(CONFIGURATIONS_SIZE);
@@ -7990,9 +8011,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let label = spec.as_ref().map_or(heading.as_str(), |s| tr(s.label));
     let label = if d.editing.is_some() { heading.as_str() } else { label };
     let header = ToolHeader { icon, title: label };
-    let host = ToolHost::new(panel, header, actions, drag_key, moved, docked);
-    let window = host.panel.window(ctx);
+    let host = ToolHost::new(panel, header, actions, if own_window { "" } else { drag_key }, moved, docked);
     let mut painted = false;
+    let mut window_keys = crate::dialog_window::Keys::default();
     let mut resize = crate::card_resize::Resize::None;
     if let Kind::ConfirmDelete { with, fail, .. } = &d.kind {
         let detail = with.join(" · ");
@@ -8013,100 +8034,248 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         cancel = closed || action == crate::ui_kit::Action::Cancel;
         app.viewport.dialog_rect = crate::scenario::rect_of("dialog:window").filter(|_| painted);
     } else {
-        let response = window.open(&mut keep).show(ctx, |ui| {
-            painted = ui.is_visible() && !ui.is_sizing_pass();
-            let mut collapsed = d.collapsed;
-            // A study/configuration owns Enter for its cells, including when folded.
-            let cell_enter = matches!(&d.kind, Kind::Motion(k) if k.wide()) || matches!(&d.kind, Kind::Material { editor, .. } if editor.editing());
-            if cell_enter && collapsed {
-                ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        // Taken out while the card is drawn: its body borrows the whole app.
+        let last_card = placed_around.map(|r| r.size());
+        // A pick still waiting to settle is settled first, so the window takes Undo or Redo only
+        // for a step that exists.
+        let chords = if own_window {
+            crate::dialog_drag_undo::settle(&mut d);
+            let mut chords = crate::dialog_drag_undo::chords(app, &d);
+            // A modal card such as "Save changes?" holds the keyboard of the whole app: the window's
+            // Undo and Redo then change no value, as the main window's shortcuts skip them.
+            if crate::ui_kit::Container::modal_input_blocked_here_or_root(ctx) {
+                chords.undo.clear();
+                chords.redo.clear();
+                chords.undo_after_click.clear();
+                chords.blocked = true;
             }
-            let mut symbol_clicked = false;
-            let mut body = |ui: &mut egui::Ui, d: &mut Dialog| {
-                d.sync_fillet_chain(&app.session);
-                d.sync_input_chains(&app.session);
-                let error = d.error.as_deref().or(app.preview.error.as_deref());
-                // Section Analysis saves numeric planes and slice widths. No expression
-                // survives for the command to turn into a parameter.
-                let unknown = match d.kind {
-                    Kind::Section { .. } => None,
-                    _ => crate::tool_form::unknown_variable(&app.session.doc, error),
+            chords
+        } else {
+            crate::dialog_window::Chords::default()
+        };
+        // egui's modal layer covers only the root window, so the form in its own window is drawn
+        // disabled while a modal card such as "Save changes?" waits for an answer.
+        // The form may belong to a secondary design view: the main window's modal counts too.
+        let under_modal = own_window && crate::ui_kit::Container::modal_input_blocked_here_or_root(ctx);
+        // The dialog's values before a click in its own window, for a pick that click makes.
+        let mut pick_before = None;
+        // The key name of a Tab that moved a pick in the window's pass, taken back from the
+        // window's queue once the window state is back in `app` (below).
+        let mut tab_taken = None;
+        let mut own = own_window.then(|| (std::mem::take(&mut app.dialog_window), std::mem::take(&mut app.blur)));
+        // Drawn once docked; in its own window once per pass of that window's frame.
+        let mut draw = |ctx: &egui::Context| {
+            // In the window's own pass its typing builds the completion catalog its fields read,
+            // as the root pass does for a docked card, and a click there keeps the values from
+            // before it for a pick it makes (#34244 review): the root pass sees neither.
+            if ctx.viewport_id() != egui::ViewportId::ROOT {
+                crate::params_dialog::publish_if_typing(app, ctx);
+                // Under a modal the form is disabled: a release there is no pick and must not
+                // clear the Undo steps either (#34244 review).
+                // Only the primary button, as the docked tracker starts on a primary press: a
+                // middle-button release picks nothing and changes nothing (#34244 review).
+                // A form docked in a secondary design view leaves its picks to the workspace
+                // tracker, which saw the press first (#34244 review).
+                if own_window && !under_modal && ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) {
+                    pick_before = Some(crate::dialog_drag_undo::before(&d));
+                }
+                // Tab and Shift+Tab with no field focused move between Sketch Mirror's picks, as
+                // the main window's pass does for a docked card (#34244 review).
+                // The window queued the press for the app's shortcuts before the form drew: a
+                // press that moved the pick is taken back from that queue, so a command bound to
+                // Tab does not run too (#34244 review). The queue is in the window state `show`
+                // holds while the form draws, so it is taken back once that state is restored.
+                if own_window
+                    && !under_modal
+                    && let Some(back) = crate::sketch_modify_ui::tab_between_picks_taken(&mut d, ctx)
+                {
+                    let mods = if back { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+                    tab_taken = Some(crate::keymap::key_name(egui::Key::Tab, mods));
+                }
+            }
+            // An Escape a popup or menu of the card takes closes that alone (#34244 review).
+            let popup_before = egui::Popup::is_any_open(ctx) || crate::ui_kit::Menu::any_open(ctx);
+            let response = host.panel.window(ctx).open(&mut keep).show(ctx, |ui| {
+                if under_modal {
+                    ui.disable();
+                }
+                painted = ui.is_visible() && !ui.is_sizing_pass();
+                let mut collapsed = d.collapsed;
+                // A study/configuration owns Enter for its cells, including when folded.
+                let cell_enter =
+                    matches!(&d.kind, Kind::Motion(k) if k.wide()) || matches!(&d.kind, Kind::Material { editor, .. } if editor.editing());
+                if cell_enter && collapsed {
+                    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                }
+                let mut symbol_clicked = false;
+                let mut body = |ui: &mut egui::Ui, d: &mut Dialog| {
+                    d.sync_fillet_chain(&app.session);
+                    d.sync_input_chains(&app.session);
+                    let error = d.error.as_deref().or(app.preview.error.as_deref());
+                    // Section Analysis saves numeric planes and slice widths. No expression
+                    // survives for the command to turn into a parameter.
+                    let unknown = match d.kind {
+                        Kind::Section { .. } => None,
+                        _ => crate::tool_form::unknown_variable(&app.session.doc, error),
+                    };
+                    let (accepted, fields) = crate::tool_form::value_fields(ctx, unknown, || dense::rows(app, ctx, d, ui));
+                    enter |= accepted;
+                    value_fields = fields;
+                    d.sync_fillet_chain(&app.session);
+                    d.sync_input_chains(&app.session);
+                    if cell_enter {
+                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                    }
+                    let text = app.applying.as_ref().map(|job| {
+                        let seconds = ((crate::now_ms() - job.started) / 1000.0).floor().max(0.0);
+                        tr!("dialog.computing", seconds = &format!("{seconds:.0}"))
+                    });
+                    crate::ui_kit::ComputeStatus { text, busy: app.applying.is_some() || app.preview.busy, applying: app.applying.is_some() }
                 };
-                let (accepted, fields) = crate::tool_form::value_fields(ctx, unknown, || dense::rows(app, ctx, d, ui));
-                enter |= accepted;
-                value_fields = fields;
-                d.sync_fillet_chain(&app.session);
-                d.sync_input_chains(&app.session);
-                if cell_enter {
-                    ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                let (closed, action) = if weld {
+                    let dialog = std::cell::RefCell::new(&mut d);
+                    host.with_diagram(
+                        ui,
+                        |ui| body(ui, &mut dialog.borrow_mut()),
+                        (crate::weld_panel::diagram_height(&t), |ui: &mut egui::Ui| {
+                            if let Kind::Weld(state) = &dialog.borrow().kind {
+                                symbol_clicked = crate::weld_panel::diagram(ui, &state.panel, &t);
+                            }
+                        }),
+                    )
+                } else {
+                    host.show(ui, manager.then_some(&mut collapsed), |ui| body(ui, &mut d))
+                };
+                if symbol_clicked {
+                    crate::dialogs_weld::event(app, &mut d, crate::weld_panel::WeldPanelEvent::DefineSymbol);
                 }
-                let text = app.applying.as_ref().map(|job| {
-                    let seconds = ((crate::now_ms() - job.started) / 1000.0).floor().max(0.0);
-                    tr!("dialog.computing", seconds = &format!("{seconds:.0}"))
-                });
-                crate::ui_kit::ComputeStatus { text, busy: app.applying.is_some() || app.preview.busy, applying: app.applying.is_some() }
-            };
-            let (closed, action) = if weld {
-                let dialog = std::cell::RefCell::new(&mut d);
-                host.with_diagram(
-                    ui,
-                    |ui| body(ui, &mut dialog.borrow_mut()),
-                    (crate::weld_panel::diagram_height(&t), |ui: &mut egui::Ui| {
-                        if let Kind::Weld(state) = &dialog.borrow().kind {
-                            symbol_clicked = crate::weld_panel::diagram(ui, &state.panel, &t);
+                if let Some(size) = &sized
+                    && !collapsed
+                {
+                    resize = size.edges(ui, side, host.panel.last_body_scrollbar(ui.ctx()));
+                }
+                d.reset_scroll = false;
+                d.collapsed = collapsed;
+                cancel |= closed;
+                if app.issue_report.draft.is_none() {
+                    match action {
+                        crate::ui_kit::Action::Ok => {
+                            ok = true;
+                            apply_again = false;
                         }
-                    }),
-                )
-            } else {
-                host.show(ui, manager.then_some(&mut collapsed), |ui| body(ui, &mut d))
-            };
-            if symbol_clicked {
-                crate::dialogs_weld::event(app, &mut d, crate::weld_panel::WeldPanelEvent::DefineSymbol);
+                        crate::ui_kit::Action::Cancel => {
+                            let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                            if !(escape && popup_before) && ((!app.esc_handled && escape_routed_here) || !escape) {
+                                cancel = true;
+                            }
+                        }
+                        crate::ui_kit::Action::Apply => {
+                            ok = true;
+                            apply_again = true;
+                            // The click leaves the Apply button holding the keyboard, and Enter only
+                            // runs OK with nothing focused: hand it back so the next Enter or Done
+                            // after Apply ends the run (#6940).
+                            if let Some(id) = ctx.memory(|m| m.focused()) {
+                                ctx.memory_mut(|m| m.surrender_focus(id));
+                            }
+                        }
+                        crate::ui_kit::Action::None => {}
+                    }
+                }
+            });
+            let card = response.as_ref().map(|r| r.response.rect);
+            (response, card)
+        };
+        let response = match own.as_mut() {
+            Some((state, blur)) => {
+                let (response, keys) = crate::dialog_window::show(state, blur, ctx, (&heading, last_card), &chords, draw);
+                window_keys = keys;
+                response
             }
-            if let Some(size) = &sized
-                && !collapsed
+            None => draw(ctx).0,
+        };
+        if let Some((mut state, blur)) = own {
+            if let Some(name) = tab_taken
+                && let Some(at) = state.keys_out.iter().rposition(|n| *n == name)
             {
-                resize = size.edges(ui, side, host.panel.last_body_scrollbar(ui.ctx()));
+                state.keys_out.remove(at);
             }
-            d.reset_scroll = false;
-            d.collapsed = collapsed;
-            cancel |= closed;
-            if app.issue_report.draft.is_none() {
-                match action {
-                    crate::ui_kit::Action::Ok => {
-                        ok = true;
-                        apply_again = false;
-                    }
-                    crate::ui_kit::Action::Cancel => {
-                        if (!app.esc_handled && escape_routed_here) || !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                            cancel = true;
-                        }
-                    }
-                    crate::ui_kit::Action::Apply => {
-                        ok = true;
-                        apply_again = true;
-                        // The click leaves the Apply button holding the keyboard, and Enter only
-                        // runs OK with nothing focused: hand it back so the next Enter or Done
-                        // after Apply ends the run (#6940).
-                        if let Some(id) = ctx.memory(|m| m.focused()) {
-                            ctx.memory_mut(|m| m.surrender_focus(id));
-                        }
-                    }
-                    crate::ui_kit::Action::None => {}
-                }
+            app.dialog_window = state;
+            app.blur = blur;
+        }
+        // A modal card such as "Save changes?" keeps the keyboard of the whole app: Enter, Escape and
+        // a step pressed in the dialog's window then do nothing to the dialog, as the main window's
+        // keys do nothing to the docked card behind the card.
+        // egui keeps a modal layer per window, so the modal does not block the window's own
+        // footer: its OK, Apply, Cancel and close wait for the answer too.
+        if crate::ui_kit::Container::modal_input_blocked_here_or_root(ctx) {
+            window_keys.enter = false;
+            window_keys.enter_shift = false;
+            window_keys.escape = false;
+            window_keys.step = None;
+            if own_window {
+                ok = false;
+                enter = false;
+                cancel = false;
+                // The window's own close waits for the answer too: without this, `cancel |= !keep`
+                // below would still cancel the dialog and drop its draft (#34244 review).
+                keep = true;
+                window_keys.typed = false;
             }
-        });
+        }
+        // A click in the dialog's window, or the window holding the system's keyboard focus (with a
+        // field focused or not: the OS switcher gives no press), takes the keyboard from the
+        // Assistant's transcript (#34244 review).
+        if window_keys.clicked {
+            crate::agent_chat::release_keyboard_on_press(app, ctx);
+        } else if window_keys.active {
+            crate::agent_chat::release_keyboard(app);
+        }
+        // A click in the window is judged on its release, as the docked tracker judges a click: one
+        // that picked (Apply to N in a detached Endplate Connector) goes back with Undo and keeps
+        // the steps before it. It is recorded before an Undo of the same input batch, which then
+        // steps that pick back (#34244 review).
+        let released = pick_before.take();
+        let clicked_out = released.is_some();
+        let picked = released.is_some_and(|before| crate::dialog_drag_undo::picked_in_window(&mut d, before));
+        // A key the dialog could not step after all goes on to the design's history, as the main
+        // window's shortcuts take it for a docked card: queued, so it runs once the dialog is back
+        // in the app and through the same input owners as the window's other keys. A Redo the
+        // window claimed for a step that a pick of the same input batch has just dropped goes
+        // nowhere: the new pick ended that redo, and the design's own Redo is not what was
+        // pressed for (#34244 review).
+        if let Some(back) = window_keys.step
+            && (back || !picked)
+            && !crate::dialog_drag_undo::step(&mut d, back)
+            && let Some(key) = (if back { chords.undo.first().or(chords.undo_after_click.first()) } else { chords.redo.first() })
+        {
+            app.dialog_window.keys_out.push(key.clone());
+        }
+        // A click that picked nothing forgets the drags, after the step above, and so does typing;
+        // Dock Dialog is no edit of the form and keeps them (#34244 review).
+        if window_keys.typed || (clicked_out && !picked && !window_pressed.get()) {
+            crate::dialog_drag_undo::forget(&mut d);
+        }
+        if window_pressed.get() {
+            // the header's press and release went to the workspace tracker as a click that
+            // picked nothing, which would clear the drags' Undo steps when it settles
+            crate::dialog_drag_undo::drop_click(&mut d);
+            crate::dialog_window::flip(&mut app.dialog_window, d.opened);
+        }
         if let Some(size) = &sized {
             size.apply(ctx, resize, host.panel.width, host.panel.last_body_height(ctx), vp);
         }
-        app.viewport.dialog_rect = response.filter(|_| painted).map(|r| r.response.rect);
+        // In its own window the card covers nothing in the view: picks and the corner's OK and
+        // Cancel there need not keep clear of it.
+        app.viewport.dialog_rect = response.filter(|_| painted && !own_window).map(|r| r.response.rect);
         settle_bar_docked(ctx, by_bar, moved, app.viewport.dialog_rect);
         if let (Some(by), Some(rect)) = (crate::frame::dock_dropped(ctx, drag_key), app.viewport.dialog_rect) {
             let offset = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
             bar_drop(app, ctx, (dock_key, drag_key), drag_bounds, rect.translate(by), offset, docked - edge);
         }
-        // OK and Cancel in the view's corner do what the dialog's own do (#6709).
-        if app.issue_report.draft.is_none() {
+        // OK and Cancel in the view's corner do what the dialog's own do (#6709), and wait for a
+        // modal card's answer as the detached form's do (#34244 review).
+        if app.issue_report.draft.is_none() && !(own_window && crate::ui_kit::Container::modal_input_blocked_here_or_root(ctx)) {
             match corner {
                 Some(crate::ui_kit::Action::Ok) if ok_enabled => {
                     ok = true;
@@ -8141,6 +8310,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if takes_full_height(&d.kind) && was != (app.viewport.dialog_rect, plate_window(&d)) {
         ctx.request_repaint();
     }
+    // The form's own fields come first: in its own window (#12266) only those are in that window.
+    let form_fields = value_fields.len();
     value_fields.extend(crate::ui_kit::canvas_value_fields(ctx));
     // Without value boxes in the view (#9479), the keyboard the window's opening or a pick gives
     // the box goes to the form's value field, once the form has drawn one.
@@ -8156,36 +8327,57 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // The editor loses the keyboard while the click is still being handled, possibly in a later
     // pass of the same frame, so give it back once the pointer is idle again.
     let pointer_busy = ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
+    // A field the dialog's own window is asked to focus, which it takes in its next pass.
+    let mut queued_focus = None;
     if d.restore_value_focus && !pointer_busy {
         d.restore_value_focus = false;
-        let target = value_fields.iter().find(|(id, _)| Some(*id) == d.value_focus).or_else(|| value_fields.first());
-        if let Some(&(id, length)) = target {
+        let target = value_fields.iter().position(|(id, _)| Some(*id) == d.value_focus).or((!value_fields.is_empty()).then_some(0));
+        if let Some((at, &(id, length))) = target.and_then(|at| Some((at, value_fields.get(at)?))) {
             d.focus = false;
-            ctx.memory_mut(|memory| memory.request_focus(id));
-            if let Some(mut state) = egui::text_edit::TextEditState::load(ctx, id) {
-                state
-                    .cursor
-                    .set_char_range(Some(egui::text_selection::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(length))));
-                state.store(ctx, id);
+            if own_window && at < form_fields && crate::dialog_window::shows(&app.dialog_window, &d) {
+                crate::dialog_window::focus_field(&mut app.dialog_window, id, length);
+                queued_focus = Some(id);
+                ctx.request_repaint();
+            } else {
+                crate::dialog_window::select_field(ctx, id, length);
             }
         }
     }
+    // The keyboard of the dialog's own window, where its form's fields are, else the main one's.
+    // The field focus of the window that has the keyboard: a field of the dialog's window keeps
+    // its focus id after the main window takes the keyboard back.
+    let main_focus = ctx.memory(|memory| memory.focused());
+    let focused = if window_keys.active { window_keys.focused } else { main_focus.or(window_keys.focused) };
     if d.restore_value_focus {
         ctx.request_repaint();
     } else {
-        d.value_focus = ctx.memory(|memory| memory.focused()).filter(|id| value_fields.iter().any(|(field, _)| field == id));
+        // a field the window still waits to focus (a modal card holds it back) stays the dialog's
+        // value focus until the window gives it the keyboard, so a chord in between reads it
+        let pending = if own_window { crate::dialog_window::pending_focus(&app.dialog_window) } else { None };
+        d.value_focus = queued_focus.or(pending).or(focused).filter(|id| value_fields.iter().any(|(field, _)| field == id));
         // A value field clicked into: the pick field no longer waits.
         if d.value_focus.is_some() {
             d.awaiting_pick = false;
             d.pick_refused = None;
         }
     }
-    d.had_keyboard_focus = ctx.memory(|m| m.focused()).is_some();
+    d.had_keyboard_focus = focused.is_some();
     // Each prompt draws only for its own dialog, so both run (`|`, not `||`).
     let preset_prompt = crate::hole_presets::name_prompt(ctx, &mut d, &mut app.preferences.hole_presets, &app.session.doc)
         | crate::personal_sheet_rules::name_prompt(ctx, &mut d, &mut app.preferences.personal_sheet_rules, &app.session.doc)
         | opacity_card;
     crate::sheet_rule_library::run_request(app, &mut d);
+    // The prompt of a dialog in its own window is drawn in the window that shows it (the main
+    // window or a design view's): the system's keyboard moves there once as it opens, or the name
+    // typed and its Escape would reach the dialog's window instead (#34244 review). The Custom
+    // Opacity card, drawn in the root window, takes the keyboard the same way.
+    let prompt_open = crate::hole_presets::name_prompt_open(Some(&d)) || crate::personal_sheet_rules::name_prompt_open(Some(&d)) || opacity_card;
+    if own_window && prompt_open && !app.dialog_window.prompt_focused {
+        // The card is always drawn in the root window; a name prompt in the one that shows it.
+        let to = if opacity_card { egui::ViewportId::ROOT } else { ctx.viewport_id() };
+        ctx.send_viewport_cmd_to(to, egui::ViewportCommand::Focus);
+    }
+    app.dialog_window.prompt_focused = own_window && prompt_open;
     if preset_prompt {
         enter = false;
         ok = false;
@@ -8197,8 +8389,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     // Keyboard: Enter applies (from a value field, or with nothing focused), Esc cancels.
-    let enter_free = ctx.input(|i| i.key_pressed(egui::Key::Enter));
-    let esc = escape_pressed && !crate::tool_form::filter_claimed_escape(ctx);
+    // Keys pressed in the dialog's own window count as the main window's do (#12266).
+    let enter_free = ctx.input(|i| i.key_pressed(egui::Key::Enter)) || window_keys.enter;
+    let esc = (escape_pressed || window_keys.escape) && !crate::tool_form::filter_claimed_escape(ctx);
     let nothing_focused = ctx.memory(|m| m.focused().is_none());
     let canvas_enter = enter_free
         && ctx
@@ -8207,26 +8400,27 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let report_active = app.issue_report.draft.is_some();
     let confirm = std::mem::take(&mut d.confirm);
     // A bare Enter in sketch Mirror goes on to the empty line field first (#24829).
-    let moved_on = enter_free
-        && nothing_focused
+    // An Enter in the dialog's own window is bare there, whatever the main window's keyboard holds.
+    let bare_enter = (enter_free && nothing_focused) || window_keys.enter;
+    let moved_on = bare_enter
         && !(enter || canvas_enter || confirm || preset_prompt || report_active)
         && app.applying.is_none()
         && crate::sketch_modify_ui::enter_moves_on(app, &mut d);
-    if !preset_prompt
-        && !report_active
-        && !moved_on
-        && enter_applies
-        && app.applying.is_none()
-        && (enter || canvas_enter || (enter_free && nothing_focused) || confirm)
-    {
+    if !preset_prompt && !report_active && !moved_on && enter_applies && app.applying.is_none() && (enter || canvas_enter || bare_enter || confirm) {
         ok = true;
         // Shift+Enter makes an Extrude a new body, whatever it would have joined or cut (#18455).
         // Only a key press does: the OK button and a rebound OK key keep the dialog's choice.
         // The Shift is the one the Enter press itself carried, not the keyboard's state when the
         // frame is read: Shift pressed or released in the same frame must not change the answer.
-        let enter_shift = ctx.input(|i| {
-            i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } if modifiers.shift))
-        });
+        // An Enter in the dialog's own window carries its own Shift, also one a field of the window
+        // took: a Shift+Enter in the main window in the same frame is another press (#34244 review).
+        let enter_shift = if window_keys.enter_pressed {
+            window_keys.enter_shift
+        } else {
+            ctx.input(|i| {
+                i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } if modifiers.shift))
+            })
+        };
         if (enter || canvas_enter || enter_free) && enter_shift && d.editing.is_none() {
             make_new_body(&mut d);
         }

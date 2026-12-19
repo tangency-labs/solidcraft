@@ -1581,16 +1581,30 @@ fn picked_point(session: &solidcraft_engine::Session, inputs: &[SelInput], i: us
 /// viewport without a click into the window. Runs before layout, so egui does not first hand the
 /// keyboard to the window's first button.
 pub(crate) fn tab_between_picks(app: &mut SolveApp, ctx: &egui::Context) {
-    let Some(d) = app.dialog.as_mut().filter(|d| matches!(d.kind, Kind::SketchModify(Mod::Mirror)) && d.inputs.len() > 1) else {
-        return;
-    };
+    if let Some(d) = app.dialog.as_mut() {
+        tab_between_picks_of(d, ctx);
+    }
+}
+
+/// [`tab_between_picks`] for a dialog taken out of the app: the dialog in its own window reads
+/// Tab from that window's input, which the main window's pass never sees (#34244 review).
+pub(crate) fn tab_between_picks_of(d: &mut Dialog, ctx: &egui::Context) {
+    let _ = tab_between_picks_taken(d, ctx);
+}
+
+/// [`tab_between_picks_of`], returning whether a press moved the pick: `Some(true)` for
+/// Shift+Tab, `Some(false)` for Tab, `None` where no press was taken.
+pub(crate) fn tab_between_picks_taken(d: &mut Dialog, ctx: &egui::Context) -> Option<bool> {
+    if !(matches!(d.kind, Kind::SketchModify(Mod::Mirror)) && d.inputs.len() > 1) {
+        return None;
+    }
     if ctx.memory(|m| m.focused().is_some()) || ctx.egui_wants_keyboard_input() {
-        return;
+        return None;
     }
     // Shift+Tab first: a plain Tab pattern also matches a press with Shift held.
     let back = ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab));
     if !back && !ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
-        return;
+        return None;
     }
     ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
     let last = d.inputs.len().saturating_sub(1);
@@ -1603,6 +1617,7 @@ pub(crate) fn tab_between_picks(app: &mut SolveApp, ctx: &egui::Context) {
         at.saturating_add(1)
     };
     activate_pick(d, to);
+    Some(back)
 }
 
 /// Enter in sketch Mirror with the curves picked and the line still empty goes on to the line

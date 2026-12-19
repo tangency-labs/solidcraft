@@ -3396,6 +3396,12 @@ pub fn shortcuts(app: &mut SolveApp, ctx: &egui::Context) {
     let sketch = (app.session.active_sketch, app.session.active_sheet_sketch.as_ref().map(|entry| (entry.drawing, entry.sketch)));
     let held = if !crate::workspace::tool_receives_input(app) { app.tool.take() } else { None };
     shortcuts_focused(app, ctx);
+    // A dialog window's key that an open menu, a modal or another input owner kept from running
+    // is dropped, not run once the owner closes. Only the main window's pass owns that queue: a
+    // view window presenting another design leaves it alone.
+    if ctx.viewport_id() == egui::ViewportId::ROOT {
+        crate::dialog_window::drop_keys(app);
+    }
     if let Some(tool) = held
         && (app.session.active_sketch, app.session.active_sheet_sketch.as_ref().map(|entry| (entry.drawing, entry.sketch))) == sketch
         && app.tool.is_none()
@@ -3556,6 +3562,19 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         app.escape_owner = Some(crate::EscapeOwner::Overlay);
         app.last_escape = None;
         return;
+    }
+    // Keys pressed in a dialog's own window meet the same input owners first as the main
+    // window's shortcuts (#34244); `shortcuts` drops what is left once this pass ends.
+    // The command palette keeps them too, as it keeps the main window's shortcuts below.
+    let palette_owner = crate::viewport_status::enabled(app) && app.ui.palette_open;
+    if ctx.viewport_id() == egui::ViewportId::ROOT
+        && !popup_owner
+        && !inline_editor
+        && !chat_owner
+        && !palette_owner
+        && ctx.memory(|m| m.top_modal_layer().is_none())
+    {
+        crate::dialog_window::run_keys(app, ctx);
     }
     // Undo and Redo take back an open dialog's last handle drag first, also with the keyboard
     // in that dialog's value box (#22838).

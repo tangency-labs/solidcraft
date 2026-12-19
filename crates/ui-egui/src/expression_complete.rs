@@ -43,14 +43,33 @@ struct Popup {
     typed: bool,
 }
 
-fn popup_id() -> egui::Id {
-    egui::Id::unique("expression_completion_keyboard")
+/// The completion state of the editor with the keyboard in `viewport`: one per window, since each
+/// window keeps its own focused editor (a dialog in its own window beside Parameters, #12266).
+fn popup_id(viewport: egui::ViewportId) -> egui::Id {
+    egui::Id::unique("expression_completion_keyboard").with(viewport)
+}
+
+/// The completion state of this window's focused editor. The id is worked out before the data
+/// lock is taken: a context call inside it would wait on that lock.
+fn stored(ctx: &egui::Context) -> Option<Popup> {
+    let id = popup_id(ctx.viewport_id());
+    ctx.data(|d| d.get_temp::<Popup>(id))
+}
+
+fn store(ctx: &egui::Context, popup: Popup) {
+    let id = popup_id(ctx.viewport_id());
+    ctx.data_mut(|d| d.insert_temp(id, popup));
+}
+
+fn forget(ctx: &egui::Context) {
+    let id = popup_id(ctx.viewport_id());
+    ctx.data_mut(|d| d.remove::<Popup>(id));
 }
 
 /// Run before any TextEdit or viewport shortcuts. Only the focused, recently drawn popup
 /// owns these keys. Raw events are removed too: several expression editors inspect raw Tab.
 pub(crate) fn begin_frame(ctx: &egui::Context) {
-    let Some(mut popup) = ctx.data(|d| d.get_temp::<Popup>(popup_id())) else { return };
+    let Some(mut popup) = stored(ctx) else { return };
     if ctx.memory(|m| m.has_focus(popup.editor))
         && popup.frame.saturating_add(1) >= ctx.cumulative_frame_nr()
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::Space))
@@ -61,7 +80,7 @@ pub(crate) fn begin_frame(ctx: &egui::Context) {
         popup.explicit = true;
         popup.dismissed = false;
         (popup.armed, popup.keyed) = (true, true);
-        ctx.data_mut(|d| d.insert_temp(popup_id(), popup.clone()));
+        store(ctx, popup.clone());
     }
     // Down arrow in an empty box opens every named parameter (#9246): one need not remember
     // a letter of the name. Once the list is open, Down moves through it as below.
@@ -76,14 +95,14 @@ pub(crate) fn begin_frame(ctx: &egui::Context) {
         });
         (popup.explicit, popup.every, popup.dismissed) = (true, true, false);
         (popup.armed, popup.keyed, popup.selected) = (true, true, 0);
-        ctx.data_mut(|d| d.insert_temp(popup_id(), popup.clone()));
+        store(ctx, popup.clone());
         return;
     }
     let escape_blurred = ctx.input(|i| i.key_pressed(Key::Escape)) && ctx.memory(|m| m.focused().is_none() && m.had_focus_last_frame(popup.editor));
     let focused = ctx.memory(|m| m.has_focus(popup.editor)) || escape_blurred;
     if popup.frame.saturating_add(1) < ctx.cumulative_frame_nr() || !focused || popup.dismissed || popup.count == 0 {
         if !focused || popup.frame.saturating_add(1) < ctx.cumulative_frame_nr() {
-            ctx.data_mut(|d| d.remove::<Popup>(popup_id()));
+            forget(ctx);
         }
         return;
     }
@@ -136,26 +155,23 @@ pub(crate) fn begin_frame(ctx: &egui::Context) {
             m.request_focus(popup.editor);
         });
     }
-    ctx.data_mut(|d| d.insert_temp(popup_id(), popup));
+    store(ctx, popup);
 }
 
 /// Whether [`begin_frame`] just asked the currently focused editor to open completions explicitly
 /// (`Ctrl+Space` or `ArrowDown` in an empty box), after consuming that key from raw input (#24011).
 pub(crate) fn explicit_open(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<Popup>(popup_id())).is_some_and(|p| ctx.memory(|m| m.has_focus(p.editor)) && (p.explicit || p.every) && !p.dismissed)
+    stored(ctx).is_some_and(|p| ctx.memory(|m| m.has_focus(p.editor)) && (p.explicit || p.every) && !p.dismissed)
 }
 
 /// Whether the focused editor currently has an open completion popup, and whether it is accepting
 /// the displayed selection on this frame (#24011).
 pub(crate) fn open_state(ctx: &egui::Context) -> (bool, bool) {
-    ctx.data(|d| d.get_temp::<Popup>(popup_id()))
-        .filter(|p| ctx.memory(|m| m.has_focus(p.editor)) && !p.dismissed)
-        .map_or((false, false), |p| (p.count > 0, p.accept))
+    stored(ctx).filter(|p| ctx.memory(|m| m.has_focus(p.editor)) && !p.dismissed).map_or((false, false), |p| (p.count > 0, p.accept))
 }
 
 fn visible_popup(ctx: &egui::Context, editor: egui::Id) -> Option<Popup> {
-    ctx.data(|d| d.get_temp::<Popup>(popup_id()))
-        .filter(|p| p.editor == editor && p.count > 0 && !p.dismissed && p.frame.saturating_add(1) >= ctx.cumulative_frame_nr())
+    stored(ctx).filter(|p| p.editor == editor && p.count > 0 && !p.dismissed && p.frame.saturating_add(1) >= ctx.cumulative_frame_nr())
 }
 
 /// A popup lies outside the draft row. Its click still belongs to the editor,
@@ -243,12 +259,12 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
     // In a box of words, words in quotes are text as typed, not names (`='p_S'`, #29737
     // review): nothing to list. In a number field `1'` is a foot.
     if quoted_is_text && in_quotes(text, start) {
-        if ctx.data(|d| d.get_temp::<Popup>(popup_id())).is_some_and(|p| p.editor == resp.id) {
-            ctx.data_mut(|d| d.remove::<Popup>(popup_id()));
+        if stored(&ctx).is_some_and(|p| p.editor == resp.id) {
+            forget(&ctx);
         }
         return false;
     }
-    let previous = ctx.data(|d| d.get_temp::<Popup>(popup_id())).filter(|p| p.editor == resp.id);
+    let previous = stored(&ctx).filter(|p| p.editor == resp.id);
     // Dismissed suggestions stay closed until this box is typed in: another control rewriting
     // its text (a slider dragged while the box keeps the focus) or a moved caret is no reason.
     let dismissed = previous.as_ref().is_some_and(|p| p.dismissed) && !resp.changed();
@@ -313,7 +329,7 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
         // never carry over to a later repaint with a different list.
         popup.accept = false;
         popup.rows.clear();
-        ctx.data_mut(|d| d.insert_temp(popup_id(), popup));
+        store(&ctx, popup);
         return false;
     }
     let mut pick = match pressed_row {
@@ -374,7 +390,7 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
         pick = list.get(index).map(|suggestion| suggestion.text.clone());
     }
     popup.rows = ctx.data(|d| d.get_temp::<Vec<egui::Rect>>(list_id.with("rows"))).unwrap_or_default();
-    ctx.data_mut(|d| d.insert_temp(popup_id(), popup));
+    store(&ctx, popup);
     let Some(pick) = pick else { return false };
     let chars: Vec<char> = text.chars().collect();
     let before: String = chars.get(..start).map(|s| s.iter().collect()).unwrap_or_default();
@@ -406,14 +422,14 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
         ctx.data_mut(|d| d.insert_temp(picked_by_press, true));
     }
     // Do not leave the accepted popup owning Enter on the next frame.
-    ctx.data_mut(|d| d.remove::<Popup>(popup_id()));
+    forget(&ctx);
     true
 }
 
 /// The open popup for tests: (number of rows, armed).
 #[cfg(test)]
 pub(crate) fn popup_state(ctx: &egui::Context) -> Option<(usize, bool)> {
-    ctx.data(|d| d.get_temp::<Popup>(popup_id())).filter(|p| p.count > 0 && !p.dismissed).map(|p| (p.count, p.armed))
+    stored(ctx).filter(|p| p.count > 0 && !p.dismissed).map(|p| (p.count, p.armed))
 }
 
 #[cfg(test)]
@@ -510,7 +526,7 @@ mod tests {
         }
 
         fn selected(&self) -> usize {
-            self.ctx.data(|d| d.get_temp::<Popup>(popup_id())).unwrap().selected
+            stored(&self.ctx).unwrap().selected
         }
 
         /// (rows, armed) of the open popup.
@@ -603,7 +619,7 @@ mod tests {
             ]))
             .unwrap();
             h.frames(4);
-            let pos = h.ctx.data(|d| d.get_temp::<Popup>(popup_id())).unwrap().rows[0].center();
+            let pos = stored(&h.ctx).unwrap().rows[0].center();
             h.app.synthetic.push(egui::Event::PointerMoved(pos));
             h.frame();
             for pressed in [true, false] {
@@ -642,7 +658,7 @@ mod tests {
         e.frames(3);
         assert!(navigating(&e.ctx, e.id));
         assert_eq!(suggestions(&e.ctx, "servo.").iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), ["servo.mounting.", "servo.width"]);
-        let at = e.ctx.data(|d| d.get_temp::<Popup>(popup_id())).unwrap().rows[0].center();
+        let at = stored(&e.ctx).unwrap().rows[0].center();
         e.frame(vec![egui::Event::PointerMoved(at)]);
         for pressed in [true, false] {
             e.frame(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
@@ -682,7 +698,7 @@ mod tests {
     fn clicking_a_suggestion_inserts_it() {
         let mut e = Editor::new("2 * wi");
         let list = suggestions(&e.ctx, "wi");
-        let rows = e.ctx.data(|d| d.get_temp::<Popup>(popup_id())).unwrap().rows;
+        let rows = stored(&e.ctx).unwrap().rows;
         assert_eq!(rows.len(), list.len());
         let at = rows[1].center();
         let button =
@@ -945,7 +961,7 @@ mod tests {
                 e.key(Key::Escape);
             }
             e.frame(vec![egui::Event::Key { key: Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL }]);
-            let popup = e.ctx.data(|d| d.get_temp::<Popup>(popup_id())).unwrap();
+            let popup = stored(&e.ctx).unwrap();
             assert!(popup.explicit && !popup.dismissed && popup.count > 0);
             assert_eq!(e.text, prefix, "Ctrl+Space does not add a space");
             e.key(Key::Tab);
@@ -975,7 +991,7 @@ mod tests {
         e.key(Key::ArrowUp);
         e.frames(2);
         assert_eq!(e.selected(), 19);
-        let rows = e.ctx.data(|d| d.get_temp::<Popup>(popup_id())).unwrap().rows;
+        let rows = stored(&e.ctx).unwrap().rows;
         assert!(rows.last().is_some_and(|r| r.area() > 0.0), "the chosen last row is scrolled into view");
         assert!(rows.first().is_some_and(|r| r.area() <= 0.0), "the first row has scrolled out: {:?}", rows.first());
         let last = params_dialog::every_parameter(&e.ctx).last().map(|s| s.text.clone()).unwrap();

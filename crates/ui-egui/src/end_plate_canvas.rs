@@ -546,10 +546,10 @@ fn commit(k: &mut EndPlate, params: Value, face: bool) {
 /// Undo (`back`) or Redo of the last sketch edit while the editor is open: false when there is
 /// none to take back or again (or a drag is under way), and the key then works as before.
 pub(crate) fn step(k: &mut EndPlate, back: bool) -> bool {
-    let c = &mut k.canvas;
-    if c.big.drag.is_some() || c.last.as_ref().is_none_or(|(p, f)| *p != k.params || *f != k.face) {
+    if !can_step(k, back) {
         return false;
     }
+    let c = &mut k.canvas;
     let Some((params, face)) = (if back { c.undo.pop() } else { c.redo.pop() }) else { return false };
     let now = (std::mem::replace(&mut k.params, params), std::mem::replace(&mut k.face, face));
     if back { &mut c.redo } else { &mut c.undo }.push(now);
@@ -557,6 +557,13 @@ pub(crate) fn step(k: &mut EndPlate, back: bool) -> bool {
     c.big.edit = None;
     c.sel = None;
     true
+}
+
+/// Whether [`step`] would take a sketch edit back (`back`) or redo one now.
+pub(crate) fn can_step(k: &EndPlate, back: bool) -> bool {
+    let c = &k.canvas;
+    let current = c.last.as_ref().is_some_and(|(p, f)| *p == k.params && *f == k.face);
+    c.big.drag.is_none() && current && !(if back { &c.undo } else { &c.redo }).is_empty()
 }
 
 /// Close the Edit Plate window, dropping its drag and typed value.

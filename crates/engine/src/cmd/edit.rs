@@ -80,6 +80,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&DIALOG_OK_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::edit::DialogOkResult>)
         .params("Runs OK in the feature dialog open in the app, as Enter does; bind it to a key in Preferences. Only the app has a dialog: called here it is refused, and changes nothing"),
+    CommandSpec::new("ui.dialog_pop_out", "Pop Out Dialog", crate::checked!("ui.dialog_pop_out", dialog_pop_out))
+        .icon("panel_popout")
+        .noundo()
+        .doc_only()
+        .contract(&DIALOG_POP_OUT_CONTRACT)
+        .output(crate::schema::output_schema_for::<crate::schema::edit::DialogPopOutResult>)
+        .params("Moves the feature dialog open in the app into a window of its own, which can go to another screen, or docks it back. Only the app has a dialog: called here it is refused, and changes nothing"),
     CommandSpec::new("edit.undo", "Undo", crate::checked!("edit.undo", undo))
         .any_part()
         .icon("undo")
@@ -504,6 +511,16 @@ const DIALOG_OK_CONTRACT: crate::schema::TypedContract<crate::schema::edit::Dial
 fn dialog_ok(_s: &mut Session, _p: &Value) -> Result<Value> {
     Err(EngineError::Other(
         "ui.dialog_ok runs OK in the dialog open in the app; a headless session has no dialog: run the dialog's command itself".into(),
+    ))
+}
+
+const DIALOG_POP_OUT_CONTRACT: crate::schema::TypedContract<crate::schema::edit::DialogPopOutParams> = crate::schema::TypedContract::new();
+
+/// Pop Out Dialog (#12266) moves the app's open dialog into its own window, which only the app
+/// has: it does so in `SolveApp::start` and never reaches this.
+fn dialog_pop_out(_s: &mut Session, _p: &Value) -> Result<Value> {
+    Err(EngineError::Other(
+        "ui.dialog_pop_out moves the dialog open in the app into its own window; a headless session has no dialog or window".into(),
     ))
 }
 

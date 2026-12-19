@@ -78,6 +78,7 @@ pub use panel::tip as panel_tip;
 pub use panel::toggle;
 pub use panel::toggle_shortcut;
 pub(crate) use panel::tool_space;
+pub(crate) use panel::{release_keyboard, release_keyboard_on_press};
 use solidcraft_ui_text::tr;
 
 /// Most entries kept in the conversation; older ones are dropped.
