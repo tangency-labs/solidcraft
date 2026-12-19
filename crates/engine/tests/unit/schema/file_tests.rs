@@ -45,7 +45,21 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(
         input_schema_for::<ExportSdfParams>(),
-        &["bodies", "chord", "expand_linked", "gravity", "kinematics", "model_uris", "name", "path", "pose", "quality", "static"],
+        &[
+            "bodies",
+            "chord",
+            "expand_linked",
+            "gravity",
+            "kinematics",
+            "mesh_uris",
+            "model_uris",
+            "name",
+            "path",
+            "pose",
+            "quality",
+            "simple_collisions",
+            "static",
+        ],
     );
     assert_keys(input_schema_for::<ExportMjcfParams>(), &["expand_linked", "path", "pose"]);
     assert_keys(
@@ -66,6 +80,7 @@ fn schemas_and_the_key_check_agree() {
             "kinematics",
             "lay_on_print_faces",
             "mesh_prefix",
+            "mesh_uris",
             "mimic",
             "model_threads",
             "model_uris",
@@ -80,6 +95,7 @@ fn schemas_and_the_key_check_agree() {
             "purpose",
             "quality",
             "render_setup",
+            "simple_collisions",
             "solids",
             "stamp",
             "static",
@@ -350,10 +366,22 @@ fn bad_calls_say_what_is_wrong_and_write_nothing() {
         .to_string();
     assert!(e.contains("whole assembly"), "{e}");
     let model = dir.join("Model").to_string_lossy().to_string();
-    for (key, value) in [("static", json!("yes")), ("model_uris", json!(1)), ("name", json!("a/b")), ("bodies", json!(["Nope"]))] {
+    let bad_values = [
+        ("static", json!("yes")),
+        ("model_uris", json!(1)),
+        ("mesh_uris", json!("ftp")),
+        ("simple_collisions", json!("yes")),
+        // Simple collision shapes are a kinematic model's links'.
+        ("simple_collisions", json!(true)),
+        ("name", json!("a/b")),
+        ("bodies", json!(["Nope"])),
+    ];
+    for (key, value) in bad_values {
         let e = s.execute("file.export_sdf", &json!({"path": model, key: value})).unwrap_err().to_string();
         assert!(e.contains(key) || e.contains("Nope") || e.contains("a/b"), "{key}: {e}");
     }
+    let e = s.execute("file.export_sdf", &json!({"path": model, "model_uris": true, "mesh_uris": "file"})).unwrap_err().to_string();
+    assert!(e.contains("disagree"), "{e}");
     assert_eq!(std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0), 0, "nothing written");
     let _ = std::fs::remove_dir_all(&dir);
 }
