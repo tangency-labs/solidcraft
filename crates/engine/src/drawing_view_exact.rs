@@ -835,7 +835,11 @@ fn prepare(
             Some(((!item.body.body.is_mesh()).then_some(&item.body.body), omit, left_out))
         })
         .collect();
-    let mut made = solidcraft_kernel::map_on_threads(&wanted, hlr_workers(), |(body, omit, left_out)| {
+    // The bodies with the most faces start first: one large body prepared last would keep the
+    // view waiting on it alone while the other workers have finished.
+    let order = mesh_lines::heaviest_first(wanted.iter().map(|(body, ..)| body.map_or(0, |b| b.face_count())));
+    let jobs: Vec<_> = order.iter().filter_map(|&k| wanted.get(k)).collect();
+    let in_order = solidcraft_kernel::map_on_threads(&jobs, hlr_workers(), |(body, omit, left_out)| {
         // A body not started by the time of a cancel is not prepared at all: the workers take
         // every queued body, and preparing one reads and copies it before the kernel looks.
         if cancel() {
@@ -847,8 +851,15 @@ fn prepare(
             done();
         }
         made
-    })
-    .into_iter();
+    });
+    // Back in the bodies' order.
+    let mut made: Vec<Option<Option<Made>>> = (0..wanted.len()).map(|_| None).collect();
+    for (k, result) in order.into_iter().zip(in_order) {
+        if let Some(slot) = made.get_mut(k) {
+            *slot = result;
+        }
+    }
+    let mut made = made.into_iter();
     let mut cancelled = false;
     let mut groups = Vec::with_capacity(firsts.len());
     // Groups are numbered in the order of their first bodies.

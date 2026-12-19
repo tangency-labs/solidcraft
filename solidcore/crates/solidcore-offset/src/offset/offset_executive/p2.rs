@@ -562,7 +562,9 @@ fn prove_offset_neither_collapses_nor_folds(
     offset: &crate::surface::offset_surface::OffsetSurface,
     operation: &'static str,
 ) -> Result<()> {
-    use crate::offset::construction::sheets::{check_reach, least_wall, singular_at, Regularity};
+    use crate::offset::construction::sheets::{
+        check_reach, least_wall_at, singular_at, Regularity,
+    };
     let Some(nurb) = crate::topology::brep::p3::with_nurb(kernel, offset.base_surface())? else {
         return Ok(());
     };
@@ -574,8 +576,9 @@ fn prove_offset_neither_collapses_nor_folds(
     let distance = offset.offset_distance();
     let resolution = original.tolerance();
     check_reach(distance, resolution)?;
-    let least = least_wall(base, distance, Some(uv_box))?;
-    if let Some(singular) = least.and_then(|radius| singular_at(radius, distance, resolution)) {
+    let least = least_wall_at(kernel, base, distance, Some(uv_box))?;
+    if let Some(singular) = least.and_then(|least| singular_at(least.radius, distance, resolution))
+    {
         if singular.collapses {
             return Err(Failure::new(
                 operation,
@@ -619,7 +622,7 @@ fn face_regularity(
     base: &crate::nurbs::srf_basic::Surface,
     distance: f64,
     uv_box: [f64; 4],
-    least: Option<f64>,
+    least: Option<crate::offset::construction::sheets::LeastWall>,
 ) -> Result<crate::offset::construction::sheets::Regularity> {
     use crate::offset::construction::sheets::{certify_regular_knowing, certify_regular_on};
     Ok(match TrimmedFace::of(kernel, original, face, uv_box)? {
@@ -641,7 +644,7 @@ fn face_fold(
     face: FaceId,
     offset: &crate::surface::offset_surface::OffsetSurface,
 ) -> Result<FaceFold> {
-    use crate::offset::construction::sheets::{least_wall, Regularity};
+    use crate::offset::construction::sheets::{least_wall_at, Regularity};
     let Some(nurb) = crate::topology::brep::p3::with_nurb(kernel, offset.base_surface())? else {
         return Ok(None);
     };
@@ -651,7 +654,7 @@ fn face_fold(
     let domain = crate::topology::face::p2::uv_domain(original, face)?;
     let uv_box = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
     let distance = offset.offset_distance();
-    let least = least_wall(base, distance, Some(uv_box))?;
+    let least = least_wall_at(kernel, base, distance, Some(uv_box))?;
     Ok(
         match face_regularity(kernel, original, face, base, distance, uv_box, least)? {
             Regularity::Folds { largest, at } => Some((largest, at)),
@@ -1411,10 +1414,14 @@ fn collapsed_face_radius(
         };
         let domain = crate::topology::face::p2::uv_domain(original, face)?;
         let uv_box = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
-        Ok(
-            proved_singular(base, displacement, Some(uv_box), original.tolerance())?
-                .map(|singular| singular.radius),
-        )
+        Ok(proved_singular(
+            kernel,
+            base,
+            displacement,
+            Some(uv_box),
+            original.tolerance(),
+        )?
+        .map(|singular| singular.radius))
     };
     proved().ok().flatten().unwrap_or_else(|| distance.abs())
 }
@@ -1721,6 +1728,12 @@ pub fn offset_brep(
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<Brep> {
     let mut executive = configured_executive(original, options);
+    // (not upstream) a runaway fit's offset is built to a coarser tolerance, which its result
+    // states ([`super::p1::runaway_fit_tolerance`]); any other keeps the body's
+    let runaway = super::p1::runaway_fit_tolerance(kernel, original, options.distance, &[])?;
+    if let Some(coarse) = runaway {
+        executive.set_approximation_tol_3d(coarse);
+    }
     // before `collapse_offset_status`, which would make the refusal a generic failure
     executive.check_resolvable(OP_OFFSET, original)?;
     // (not upstream) the source's own attributes go to the caller's stores, as
@@ -1765,6 +1778,15 @@ pub fn offset_brep(
             }
             return Err(Failure::new(OP_OFFSET, OffsetFailure::Unsound { what }).into_error());
         }
+    }
+    // (not upstream) a runaway fit's result states the coarser tolerance on the body and every
+    // face, also where its offset faces stay exact (a sheet's implicit offsets): such a face is
+    // fitted again when it is written to a record, to a quarter of its tolerance, and at the
+    // body's own that fit is the runaway one, and its net too finely split to prove tangent
+    // continuous at a joint
+    if let Some(coarse) = runaway.filter(|&coarse| result.tolerance() < coarse) {
+        result.set_tolerance(coarse);
+        crate::topology::face::p3::raise_faces_to_body_tolerance(&mut result)?;
     }
     // (not upstream) the attributes the notifications left on the result's objects
     attributes::finish_attributes(&mut result, original_key, notifications)?;
@@ -1945,10 +1967,12 @@ impl OffsetExecutive {
             if !brep_is_manifold_solid(&shell)? && !options.create_offset_solid {
                 return Ok(shell);
             }
+            // (a runaway fit's shell states its coarser tolerance: its nets are fitted to it)
+            let fit_tolerance = tolerance.max(shell.tolerance());
             OffsetExecutive::replace_implicit_offsets(
                 kernel,
                 &mut shell,
-                tolerance,
+                fit_tolerance,
                 &mut NotificationStores {
                     records: &mut *notifications.records,
                     attributes: &mut *notifications.attributes,
@@ -5513,6 +5537,13 @@ fn run_shell_offset(
     };
     let Some((mut source, open, triangles)) = regularized else {
         let mut executive = configured_shell_executive(original, options, faces);
+        // (not upstream) a runaway fit's offset is built to a coarser tolerance, which its
+        // result states ([`super::p1::runaway_fit_tolerance`]); any other keeps the body's
+        if let Some(coarse) =
+            super::p1::runaway_fit_tolerance(kernel, original, options.offset.distance, faces)?
+        {
+            executive.set_approximation_tol_3d(coarse);
+        }
         executive.use_creator_tangency_tol(kernel);
         return executive.do_solid_offset(
             kernel,

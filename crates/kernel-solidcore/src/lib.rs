@@ -60,7 +60,7 @@ pub use offset_backend::transform_face;
 /// first.
 pub use ops::boolean;
 pub use point_path::sweep_point_path_with;
-pub use polyhedron::{draft, offset_faces, shell};
+pub use polyhedron::{draft, draft_faces, offset_faces, shell};
 pub use prism::extrude_planar_regions;
 /// solidcore's splits and trims, made by solidcore: the router's (`crates/kernel`) ask a
 /// registered kernel first.
@@ -435,6 +435,7 @@ pub use distance::edges_closest;
 pub use distance::faces_closest;
 pub use distance::interiors_disjoint;
 pub use distance::overlap_witness;
+pub use distance::penetration_at;
 pub use distance::point_closest;
 pub use distance::segment_closest;
 pub use dome::dome;
@@ -486,7 +487,9 @@ pub use fill::patch_edges_with;
 pub use held::RecordReadSite;
 pub use held::RecordReads;
 pub use held::record_reads;
+pub use helix::HELIX_CURVE_MAX_TURNS;
 pub use helix::MAX_HELIX_TURNS;
+pub use helix::helix_curve;
 pub use helix::require_unfolded_screw_section;
 pub use helix::sweep_helix_mesh;
 pub use iges_in::MAX_IGES_BYTES;
@@ -656,6 +659,8 @@ pub use solidcraft_smlib::write_kernel_profiles;
 
 pub use kernel_case::traced_case;
 pub use rigor::with_rigor;
+pub use solidcraft_kernel_api::OffsetCorners;
+pub use solidcraft_kernel_api::OffsetKeptApart;
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
 /// (feature `solidcore-profile`).
 #[cfg(feature = "solidcore-profile")]
@@ -796,7 +801,7 @@ pub use surface_kind::sweep_face_count;
 pub use surface_kind::turns_about;
 pub use surface_kind::walls_draft_to;
 pub use surface_kind::weld_section_ends;
-pub use surface_offset::offset_surface;
+pub use surface_offset::{offset_surface, offset_surface_with};
 pub use surface_replace::replace_matched_face;
 pub use surface_ruled::Ruled;
 pub use surface_ruled::RuledCorners;
@@ -842,6 +847,7 @@ pub use surfaces::reverse_faces;
 pub use surfaces::revolve_sheet;
 pub use surfaces::revolve_sheet_legacy_sides;
 pub use surfaces::revolve_sheet_whole_curves;
+pub use surfaces::space_loft_section_closed;
 pub use surfaces::stitch;
 pub use surfaces::sweep_sheet;
 pub use surfaces::sweep_sheet_point_path_whole_curves;
@@ -932,7 +938,27 @@ pub(crate) fn call_error(error: &solidcraft_smlib::Error) -> solidcraft_kernel_a
         | SmError::RefusedWithDiagnostic { refusal: Ops::Status(s) | Ops::BlendFailed { status: s, .. }, .. } => Some(*s),
         _ => None,
     };
-    solidcraft_kernel_api::CallError { words: error.to_string(), status }
+    let offset = match error {
+        SmError::Refused(refusal) | SmError::RefusedWithDiagnostic { refusal, .. } => offset_cause(refusal),
+        _ => None,
+    };
+    solidcraft_kernel_api::CallError { words: error.to_string(), status, offset }
+}
+
+/// The interface's cause of solidcore's refusal to move faces, for those it names.
+fn offset_cause(refusal: &solidcore_ops::Error) -> Option<solidcraft_kernel_api::OffsetCause> {
+    use solidcore_ops::error::{OffsetRefusal as Why, Unsoundness};
+    use solidcraft_kernel_api::OffsetCause as Cause;
+    let solidcore_ops::Error::OffsetRefused { why, .. } = refusal else { return None };
+    Some(match why {
+        Why::FaceCloses { .. } => Cause::FaceCloses,
+        Why::EdgeVanishes => Cause::EdgeVanishes,
+        Why::LoopsCross { .. } => Cause::LoopsCross,
+        Why::LoopGapUncertified => Cause::LoopGap,
+        Why::Unsound { what: Unsoundness::Check { .. } } => Cause::FailsCheck,
+        Why::Unsound { what: Unsoundness::NotManifoldSolid } => Cause::NotManifold,
+        _ => return None,
+    })
 }
 
 /// Most guide rails a loft takes: kernel-api's, so every build names it.
