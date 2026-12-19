@@ -893,7 +893,9 @@ impl LoopOrientationSampler<'_> {
 
 /// The orientation of the closed UV loop of `uv_curves` (curve `i` taken backwards where
 /// `senses[i]` is false) from the sign of its certified signed area
-/// ([`loop_area_sign`]): `Same` above 0, `Opposite` below, `Unknown` where the enclosure
+/// ([`loop_area_sign`]; first from the control polygons of the curves' Bézier pieces where
+/// they decide it, [`crate::mass::loop_area::bezier_hull_area_sign`], the same sign without
+/// a Taylor model per span): `Same` above 0, `Opposite` below, `Unknown` where the enclosure
 /// holds 0 or a curve has no NURBS form. With `bounds`, it receives the samples of
 /// upstream's `ComputeProjectedLoopOrientation` walk, as before (the box only; its
 /// orientation is not used).
@@ -927,6 +929,14 @@ pub fn uv_loop_orientation(
         return Err(null("ComputeLoopOrientation: fewer senses than curves"));
     }
     let lp: Vec<(&NurbsCurve, bool)> = nurbs.iter().zip(senses.iter().copied()).collect();
+    // the control polygons first: a sign they decide is the area's, so the one certified
+    if let Some(positive) = crate::mass::loop_area::bezier_hull_area_sign(&lp) {
+        return Ok(if positive {
+            OrientType::Same
+        } else {
+            OrientType::Opposite
+        });
+    }
     Ok(match loop_area_sign(k, &lp)? {
         LoopAreaSign::Positive(_) => OrientType::Same,
         LoopAreaSign::Negative(_) => OrientType::Opposite,
