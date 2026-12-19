@@ -1513,9 +1513,8 @@ fn carried_rolled(
     sides: &Sides,
     rollovers: [Option<Rollover>; 2],
 ) -> Result<bool> {
-    // each rolled side's fan surface, its fan parameter's range, and whether it is swept about
-    // a curve that is neither a line nor a circle, for an edge the ball rolls onto
-    let mut fans: [Option<(Surface, FanParameter, f64, f64, bool)>; 2] = [None, None];
+    // each rolled side's fan, for an edge the ball rolls onto
+    let mut fans: [Option<RolledFan>; 2] = [None, None];
     let mut rollovers = rollovers;
     for (rail, rollover) in rollovers.iter_mut().enumerate() {
         let Some(rollover) = rollover else {
@@ -1683,6 +1682,11 @@ fn carried_rolled(
     }
     Ok(true)
 }
+
+/// A side rolled onto an edge, as [`carried_rolled`] tests its balls: the edge's support, the
+/// parameter that runs over its fan and that parameter's range, and whether the support is
+/// swept about a curve that is neither a line nor a circle ([`EdgeSupport::swept`]).
+type RolledFan = (Surface, FanParameter, f64, f64, bool);
 
 /// The most boxes [`nurb_offset_unfolded`] encloses for one face.
 const FOLD_BOXES: usize = 131_072;
