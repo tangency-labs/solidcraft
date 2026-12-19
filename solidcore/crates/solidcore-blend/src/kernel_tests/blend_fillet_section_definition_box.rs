@@ -772,6 +772,19 @@ fn a_g2_rounds_jets_hold_its_definition_over_a_box() {
     rows_hold_the_definition(&k, &def);
 }
 
+/// #13644: [`a_g2_rounds_jets_hold_its_definition_over_a_box`] at the equal-area
+/// thumbweight, the default of a curvature-continuous round, which the definition resolves at
+/// every station from the wedge there: on `wr698`'s root (a pipe 4 degrees off the plate) the
+/// wedge, and so the thumbweight, varies along the round. Its rows hold the partials its own
+/// station solve evaluates.
+#[test]
+fn an_equal_area_g2_rounds_jets_hold_its_definition_over_a_box() {
+    use crate::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
+    let (k, def) = wr698_root_with(2, GN_THUMBWEIGHT_EQUAL_AREA);
+    assert!(section_enclosable(&def) && !definition_enclosable(&def));
+    rows_hold_the_definition(&k, &def);
+}
+
 /// [`a_g2_rounds_jets_hold_its_definition_over_a_box`] at contact order 3 (the most
 /// `fillet_edges` builds) and thumbweight 0.7: four jets of each foot.
 #[test]
