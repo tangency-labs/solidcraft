@@ -6,10 +6,11 @@
 //! one surface bit for bit; this one takes the surfaces as numbers, as an application reads
 //! them from a record's labels or from a round's torus.
 //!
-//! | Rust             | Upstream |
-//! |------------------|----------|
-//! | [`same_surface`] | (none)   |
-//! | [`Analytic`]     | (none)   |
+//! | Rust                 | Upstream |
+//! |----------------------|----------|
+//! | [`same_surface`]     | (none)   |
+//! | [`any_same_surface`] | (none)   |
+//! | [`Analytic`]         | (none)   |
 //!
 //! **The comparison.** A cylinder is a cone of half-angle 0, and a torus with no hole (major
 //! radius within `tol` of 0) is the sphere of its minor radius, as
@@ -48,6 +49,26 @@
 //! faces (the foot of the world origin) is known there only to that. The cone, sphere and torus comparisons are the boolean's, which compare
 //! their computed values with `tol` as they come; their rounding is a few units in the last
 //! place of the coordinates and the box's diagonal.
+//!
+//! **Many surfaces.** An application asks whether a surface is one with any face of a body
+//! ([`any_same_surface`]): after a cut, of each new face against every face the body had. The
+//! answer is the scan of them all by [`same_surface`]; the comparison is asked only of the pairs
+//! a prefilter cannot rule out, and the prefilter rules a pair out only where [`same_surface`]
+//! surely does not answer yes. Identical surfaces are always left to it. Of two others:
+//! - two surfaces of two classes (`class`, the variant `kind` reads a surface as: a cylinder
+//!   a cone, a torus with no hole a ball) are ruled out: no arm of the comparison takes them as
+//!   one, and when the tolerance, the box or a number is refused the comparison answers no
+//!   either;
+//! - two planes are ruled out when the box's lowest or highest corner (the first and last the
+//!   plane test reads) fails that test, either way round, computed by the same code from the
+//!   same numbers as the comparison computes it there (`kind`'s point and unit normal,
+//!   `at_corner`, `corner_within`): the comparison then fails it too, a pair being one surface
+//!   only when every corner passes both ways. A number that is not finite fails it in both
+//!   alike.
+//!
+//! So a pair is skipped only when its answer is no, the first surface that is one is the same,
+//! and values that are not finite, a refused tolerance and an empty box give the same answer.
+//! Every other pair, and every two cones, balls or tori, is left to the comparison.
 //!
 //! Deviations: not upstream. No recursion.
 
@@ -201,20 +222,122 @@ pub fn same_surface(a: &Analytic, b: &Analytic, tol: f64, region: &Extent3d) -> 
     })
 }
 
+/// Whether any of `olds` is one surface with `candidate` by [`same_surface`], asked as
+/// `same_surface(old, candidate, ..)`, a pair it refuses counting as not one: the scan of every
+/// face of a body for one on a surface. Only the pairs a prefilter cannot rule out are compared;
+/// the answer is the scan's (module notes).
+pub fn any_same_surface(
+    olds: impl IntoIterator<Item = Analytic>,
+    candidate: &Analytic,
+    tol: f64,
+    region: &Extent3d,
+) -> bool {
+    any_same_surface_by(olds, candidate, tol, region, |old, candidate| {
+        matches!(same_surface(old, candidate, tol, region), Ok(true))
+    })
+}
+
+/// [`any_same_surface`], `same` answering for [`same_surface`]: it is asked only of the pairs
+/// the prefilter leaves (module notes).
+fn any_same_surface_by(
+    olds: impl IntoIterator<Item = Analytic>,
+    candidate: &Analytic,
+    tol: f64,
+    region: &Extent3d,
+    mut same: impl FnMut(&Analytic, &Analytic) -> bool,
+) -> bool {
+    // the box's lowest and highest corners, the first and last `planes_agree` reads
+    let [first, .., last] = region.corners();
+    // a plane's unit normal as `kind` gives it, with its numbers at those two corners
+    let plane = |s: &Analytic| match kind(s, tol) {
+        Ok(Kind::Plane { point, normal }) => {
+            Some((normal, [first, last].map(|c| at_corner(c, (point, normal)))))
+        }
+        _ => None,
+    };
+    let class_of_candidate = class(candidate, tol);
+    // read only for a plane, so no other surface is made into its kind twice
+    let plane_of_candidate = if class_of_candidate == Class::Plane {
+        plane(candidate)
+    } else {
+        None
+    };
+    olds.into_iter().any(|old| {
+        let may_be_one = old == *candidate
+            || (class(&old, tol) == class_of_candidate
+                && match (
+                    plane_of_candidate,
+                    plane_of_candidate.and_then(|_| plane(&old)),
+                ) {
+                    // `planes_agree((p, n), (q, m))` at the two corners: `within(a, b)` reads
+                    // `m·n`, `within(b, a)` reads `n·m`
+                    (Some((m, b)), Some((n, a))) => {
+                        let (k_ab, k_ba) = (m.dot(n), n.dot(m));
+                        a.iter().zip(&b).all(|(&a, &b)| {
+                            corner_within(a, b, k_ab, tol) && corner_within(b, a, k_ba, tol)
+                        })
+                    }
+                    _ => true,
+                });
+        may_be_one && same(&old, candidate)
+    })
+}
+
+/// What [`kind`] reads `s` as, from its variant alone (module notes): [`same_surface`] never
+/// takes two surfaces of two classes as one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Class {
+    Plane,
+    Cone,
+    Ball,
+    Torus,
+}
+
+/// The class of `s` ([`Class`]): a cylinder is a cone, a torus whose major radius is within
+/// `tol` of 0 a ball, as [`kind`] takes them.
+fn class(s: &Analytic, tol: f64) -> Class {
+    match *s {
+        Analytic::Plane { .. } => Class::Plane,
+        Analytic::Cylinder { .. } | Analytic::Cone { .. } => Class::Cone,
+        Analytic::Sphere { .. } => Class::Ball,
+        Analytic::Torus { major, .. } if major.abs() <= tol => Class::Ball,
+        Analytic::Torus { .. } => Class::Torus,
+    }
+}
+
+/// Corner `c`'s numbers for the plane through `p` with unit normal `n`: `(c - p)·n` and
+/// `|c - p|`.
+fn at_corner(c: Vec3, (p, n): (Vec3, Vec3)) -> (f64, f64) {
+    let to_p = c - p;
+    (to_p.dot(n), to_p.length())
+}
+
+/// Whether a corner of the box surely lies within `tol` of plane `A` once dropped onto plane
+/// `B`, given its numbers for `A` and for `B` ([`at_corner`]) and the normals' product `m·n`
+/// (module notes).
+fn corner_within(a: (f64, f64), b: (f64, f64), m_n: f64, tol: f64) -> bool {
+    let ((along_n, to_p), (along_m, to_q)) = (a, b);
+    let gap = (along_n - along_m * m_n).abs();
+    gap + gamma(27) * (to_p + to_q) <= tol
+}
+
 /// Whether every point of either plane inside `region` surely lies within `tol` of the other
 /// (module notes).
 fn planes_agree(a: (Vec3, Vec3), b: (Vec3, Vec3), tol: f64, region: &Extent3d) -> bool {
     // the farthest the points of `on` inside the box lie from `from`, with its rounding
     let within = |from: (Vec3, Vec3), on: (Vec3, Vec3)| {
-        let ((p, n), (q, m)) = (from, on);
-        region.corners().iter().all(|&c| {
-            let (to_p, to_q) = (c - p, c - q);
-            let gap = (to_p.dot(n) - to_q.dot(m) * m.dot(n)).abs();
-            gap + gamma(27) * (to_p.length() + to_q.length()) <= tol
-        })
+        let m_n = on.1.dot(from.1);
+        region
+            .corners()
+            .iter()
+            .all(|&c| corner_within(at_corner(c, from), at_corner(c, on), m_n, tol))
     };
     within(a, b) && within(b, a)
 }
+
+#[cfg(test)]
+#[path = "same_surface_any_tests.rs"]
+mod any_tests;
 
 /// What `s` is compared as, its numbers checked and its directions made unit.
 fn kind(s: &Analytic, tol: f64) -> Result<Kind> {

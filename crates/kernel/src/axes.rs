@@ -174,6 +174,18 @@ pub fn same_surface(a: &FaceSurface, b: &FaceSurface, tol: f64, region: &Aabb3) 
     }
 }
 
+/// Whether any of `olds` (`None` for a face with no analytic surface) is one surface with
+/// `candidate` by [`same_surface`], as scanning them all by it answers.
+#[must_use]
+pub fn any_same_surface(olds: &[Option<FaceSurface>], candidate: &FaceSurface, tol: f64, region: &Aabb3) -> bool {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.any_same_surface(olds, candidate, tol, region),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("any_same_surface", false),
+    }
+}
+
 /// Whether two faces' exact surfaces, of bodies any kernel holds, are one surface within `tol`.
 #[must_use]
 pub fn same_exact_surface(a: &FaceExact, b: &FaceExact, tol: f64) -> bool {

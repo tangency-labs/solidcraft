@@ -771,6 +771,7 @@ pub use surface_kind::FaceSurface;
 pub use surface_kind::FaceSurfaceKind;
 pub use surface_kind::RimCircle;
 pub use surface_kind::RoundFeature;
+pub use surface_kind::any_same_surface;
 pub use surface_kind::axial_face_section;
 pub use surface_kind::circle_edge_at;
 pub use surface_kind::common_axis;

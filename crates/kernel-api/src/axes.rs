@@ -114,6 +114,9 @@ pub trait SurfaceAxes: Backend {
     fn meeting_levels_on_axis(&self, surface: &FaceSurface, on: Vec3, dir: Vec3) -> Option<Vec<f64>>;
     /// Whether `a` and `b` are one surface within `tol` inside `region`.
     fn same_surface(&self, a: &FaceSurface, b: &FaceSurface, tol: f64, region: &Aabb3) -> bool;
+    /// Whether any of `olds` (`None` for a face with no analytic surface) is one surface with
+    /// `candidate` by [`SurfaceAxes::same_surface`], as scanning them all by it answers.
+    fn any_same_surface(&self, olds: &[Option<FaceSurface>], candidate: &FaceSurface, tol: f64, region: &Aabb3) -> bool;
     /// Whether two faces' exact surfaces are one surface within `tol`.
     fn same_exact_surface(&self, a: &FaceExact, b: &FaceExact, tol: f64) -> bool;
     /// Whether the record surface `surface` is one of revolution about the line through `origin`

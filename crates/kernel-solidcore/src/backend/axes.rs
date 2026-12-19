@@ -89,6 +89,10 @@ impl SurfaceAxes for Solidcore {
         sk::same_surface(a, b, tol, region)
     }
 
+    fn any_same_surface(&self, olds: &[Option<FaceSurface>], candidate: &FaceSurface, tol: f64, region: &Aabb3) -> bool {
+        sk::any_same_surface(olds, candidate, tol, region)
+    }
+
     fn same_exact_surface(&self, a: &FaceExact, b: &FaceExact, tol: f64) -> bool {
         sk::same_exact_surface(a, b, tol)
     }
