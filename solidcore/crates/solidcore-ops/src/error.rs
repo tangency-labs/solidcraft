@@ -87,11 +87,10 @@ pub enum Error {
     /// that leaves none is [`Error::WallLeavesNoRoom`].
     NoRoom,
     /// A shell's inward wall for which the kernel's room test shows no cavity, with its sizes
-    /// (solidcraft#27213): the wall; how far in from the faces it is offset from a point of the
-    /// body had to be shown to be (more than this: the wall and half the thinnest cavity kept,
-    /// five times the body's tolerance, so a cavity ten tolerances across); the deepest point the
-    /// test's search reached (by its closest-point solves, not a proof; `None` where it reached
-    /// none); and whether it reached one that deep but could not prove its distance. Its
+    /// (solidcraft#27213): the wall and the required depth from the offset faces. The depth is
+    /// the wall plus half the body's zone tolerance for a closed shell, or five times the
+    /// tolerance for an open shell. The error also gives the search's deepest point (`None`
+    /// if it reached none) and whether a point deep enough was found without a certificate. Its
     /// [`Error::name`] is [`Error::NoRoom`]'s: the same refusal, with sizes.
     WallLeavesNoRoom {
         /// The wall asked for (positive).
@@ -151,7 +150,8 @@ pub enum Error {
     WallFolds {
         /// The largest wall that works.
         largest: Option<f64>,
-        /// A point of the face where the fold is proved, when the kernel names one.
+        /// The point of the face where it curves with the radius `largest` (the offset folds
+        /// there), when the kernel names one.
         at: Option<[f64; 3]>,
     },
     /// The kernel cannot build this exactly yet (a variable radius that is zero inside its
@@ -2004,12 +2004,12 @@ impl std::fmt::Display for Error {
                 write!(f, "the setback at vertex {vertex} does not fit: below {largest} fits")
             }
             Error::ChamferAngleTooLarge {
-                edge,
-                angle,
-                largest,
+                angle, largest, ..
             } => write!(
                 f,
-                "the chamfer angle {angle} rad of edge {edge} runs past the other face: below {largest} rad fits"
+                "the chamfer angle {} runs past the other face: below {} fits",
+                degrees(*angle),
+                degrees_down(*largest)
             ),
             Error::OffsetRefused { face, why } => match face {
                 Some(face) => write!(f, "the offset is refused at face {face}: {why}"),
@@ -2140,6 +2140,25 @@ fn typed(e: SolidError) -> Error {
         ) =>
         {
             Error::ResultBoundsNoMaterial
+        }
+        // a Boolean whose result face's loops touch within the tolerance (#33627)
+        e if matches!(e.boolean_failure(), Some(BooleanFailure::FaceLoopsTouch)) => {
+            Error::Refused {
+                operation: e.operation(),
+                reason: BooleanFailure::FACE_LOOPS_TOUCH,
+            }
+        }
+        // a Boolean along an edge of a screw-swept wall longer than half a turn, which the merge
+        // was measured to classify wrong (`screw_edge_run`)
+        e if matches!(
+            e.boolean_failure(),
+            Some(BooleanFailure::ScrewWallEdgeRun { .. })
+        ) =>
+        {
+            Error::Refused {
+                operation: e.operation(),
+                reason: BooleanFailure::SCREW_WALL_EDGE_RUN,
+            }
         }
         // a Boolean whose intersection loop is left open across the cut, by its type
         e if matches!(
@@ -3583,5 +3602,60 @@ mod remedy_tests {
                 assert_eq!(e.remedy(), kind, "{e:?}");
             }
         }
+    }
+}
+
+/// An angle given in radians, as degrees to two decimals: `90°`, not `1.5707963267948966 rad`.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "message text: a unit conversion, not geometry (as `sweep::degrees`, ruled in #3145)"
+)]
+fn degrees(radians: f64) -> String {
+    format!(
+        "{}°",
+        (radians * 180.0 / std::f64::consts::PI * 100.0).round() / 100.0
+    )
+}
+
+/// A limit in radians, as degrees rounded down to two decimals: the limit says what fits, so a
+/// value just under it (89.996°) must not read as one that does not (90°). A sliver of float
+/// noise is allowed, so an exact 90° still reads `90°`.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "message text: a unit conversion, not geometry (as `sweep::degrees`, ruled in #3145)"
+)]
+fn degrees_down(radians: f64) -> String {
+    format!(
+        "{}°",
+        ((radians * 180.0 / std::f64::consts::PI + 1e-9) * 100.0).floor() / 100.0
+    )
+}
+
+#[cfg(test)]
+mod chamfer_angle_message_tests {
+    use super::Error;
+
+    #[test]
+    fn a_too_large_chamfer_angle_is_worded_in_degrees() {
+        let e = Error::ChamferAngleTooLarge {
+            edge: 1,
+            angle: 100.0 * std::f64::consts::PI / 180.0,
+            largest: std::f64::consts::FRAC_PI_2,
+        };
+        assert_eq!(
+            e.to_string(),
+            "the chamfer angle 100° runs past the other face: below 90° fits"
+        );
+    }
+
+    /// The limit is rounded down: 89.996° fits, and must not be shown as "below 90°".
+    #[test]
+    fn the_limit_is_rounded_down_not_to_the_nearest() {
+        let e = Error::ChamferAngleTooLarge {
+            edge: 1,
+            angle: 100.0 * std::f64::consts::PI / 180.0,
+            largest: 89.996 * std::f64::consts::PI / 180.0,
+        };
+        assert!(e.to_string().ends_with("below 89.99° fits"), "{e}");
     }
 }

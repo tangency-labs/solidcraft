@@ -842,6 +842,27 @@ impl SurfOfExtrusion {
         copy
     }
 
+    /// The generator's control points as its NURB stores them, homogeneous `[w x, w y, w z, w]`
+    /// (weight 1 for a polynomial one, `z` 0 for a planar one stored without it): the net
+    /// [`Self::make_nurb`] translates by the extrusion vector. `None` for a generator with no
+    /// NURB yet (a line before its first [`Self::make_nurb`]) or none at all. Not upstream
+    /// (#32916: whether the surface is square to its extrusion, read on the exact generator
+    /// rather than on the translated net, whose sums round).
+    pub(crate) fn generator_net(&self) -> Option<Vec<[f64; 4]>> {
+        use crate::nurbs::math::{NOW, NOZ};
+        let net = gen_base(self.gen().ok()?).ok()?.gw_nurb()?;
+        Some(
+            net.cpts()
+                .iter()
+                .map(|c| {
+                    let w = if c.w == NOW { 1.0 } else { c.w };
+                    let z = if c.z == NOZ { 0.0 } else { c.z };
+                    [c.x, c.y, z, w]
+                })
+                .collect(),
+        )
+    }
+
     fn gen(&self) -> Result<&Curve> {
         self.gen_curve
             .as_ref()
