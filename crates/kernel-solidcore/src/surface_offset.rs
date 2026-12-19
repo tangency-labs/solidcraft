@@ -299,6 +299,18 @@ mod tests {
     /// 5e-4 rad, under the tangency angle), take today's path: extended gives apart's body. So do
     /// several components none of which turns (the block's top and bottom; three faces apart),
     /// offset together as apart offsets them.
+    /// A sheet of two planes meeting at 5e-4 rad (`near` below) offset face by face sews its two
+    /// offsets along their shared edge again. The stitch's check runs on the result as the stitch
+    /// made it: checked after the export that proves its history, the edge's ends fall outside
+    /// the face's domain (SMLib's Test #70 to #72) and a valid offset was refused.
+    #[test]
+    fn a_sheet_kinked_a_hair_offsets_face_by_face() {
+        let psi: f64 = 5e-4;
+        let near = extruded(&[vec![(-50.0, 0.0), (0.0, 0.0), (50.0 * psi.det_cos(), 50.0 * psi.det_sin())]]);
+        let out = offset_surface(&near, &[0, 1], 2.0, 0.01).unwrap();
+        assert_eq!((out.face_count(), edges(&out)), (2, 7));
+    }
+
     #[test]
     fn extended_corners_leave_single_and_smooth_faces_as_they_were() {
         use solidcore_record::{Plane, Seg2, Vec2};
