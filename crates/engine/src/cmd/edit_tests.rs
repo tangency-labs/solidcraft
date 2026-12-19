@@ -1112,6 +1112,50 @@ fn automatic_folder_names_skip_names_in_use() {
     assert_eq!(name.as_deref(), Some("Folder4"));
 }
 
+/// #33072. The window can evaluate a timeline move on a copy before running it
+/// on the session. A large history can evict the rebuilt states between runs.
+#[test]
+fn timeline_moves_reuse_the_results_evaluated_ahead() {
+    for cmd in ["timeline.move_many", "timeline.reorder_many", "timeline.reorder"] {
+        let mut s = Session::default();
+        for (i, name) in ["First", "Second", "Third", "Fourth"].into_iter().enumerate() {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length":10,"width":10,"height":10,"corner":[i * 20,0,0],"operation":"new_body","name":name,"body_name":format!("{name}Body")}),
+            );
+        }
+        let args = match cmd {
+            "timeline.move_many" => {
+                let folder = run(&mut s, "timeline.group", json!({"name":"Parts","features":["First","Second","Third","Fourth"]}));
+                json!({"features":["First","Second"],"group":folder["group"],"position":4,"active":true})
+            }
+            "timeline.reorder_many" => json!({"features":["First","Second"],"position":4}),
+            _ => json!({"feature":"Third","position":0}),
+        };
+        let before = (*s.doc).clone();
+        *s.model.cache.lock().unwrap() = solidcraft_doc::EvalCache::with_budget(1);
+        let ahead = s.ahead();
+        let kept = ahead.kept();
+        let predicted = ahead.replies(&[(cmd.to_string(), args.clone())]);
+        assert!(predicted.iter().all(Result::is_ok), "{cmd}: {predicted:?}");
+        assert!(!kept.is_empty(), "{cmd} kept nothing from the move");
+        // Evict the shared cache so this replay can only use the retained results.
+        *s.model.cache.lock().unwrap() = solidcraft_doc::EvalCache::with_budget(1);
+        let builds = s.model.recomputed;
+        s.model.keep(Some(kept.clone()));
+        let actual = run(&mut s, cmd, args);
+        assert_eq!(&actual, predicted[0].as_ref().unwrap(), "{cmd}");
+        assert_eq!(s.model.recomputed, builds, "{cmd} built the move again");
+        assert!(s.model.kept().is_some_and(|k| std::sync::Arc::ptr_eq(&k, &kept)), "{cmd} lost the remaining batch's results");
+        s.model.keep(None);
+        assert_eq!(s.doc.features[0].name, "Third", "{cmd}");
+        assert_eq!(s.model.state().bodies.len(), 4);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(*s.doc, before, "{cmd}");
+    }
+}
+
 #[test]
 fn timeline_move_many_is_atomic_and_one_undo_step() {
     let mut s = Session::default();
