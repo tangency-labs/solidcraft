@@ -172,9 +172,11 @@ fn a_shell_that_opens_no_face_seals_its_void() {
 /// (21.96 mm³) with no error. The kernel does not build this hollow yet, so the shell is refused
 /// and the solid stays. When it builds, expect two shells and between 4 and 5.46 mm³: the outside
 /// is about 45.5 mm² (base 4π, top under π, side 3π√10) and the wall 0.12 mm. Since the offset's
-/// boundary starts lie on the surface (#34749) the offset reaches a whole hollow, which SMLib's
-/// check refuses for an edge tolerance past the B-rep's (tests #59 and #82) rather than the
-/// room test for no cavity: either refusal keeps the solid.
+/// boundary starts lie on the surface (#34749) the offset reaches a whole hollow. SMLib's check
+/// refuses it for an edge tolerance past the B-rep's (tests #59 and #82), or, once the stitch's
+/// wide seams are mated, the offset reaches the round's extension along its spine, which the
+/// kernel builds only on a whole section so far. Each of these refusals keeps the solid; a solid
+/// handed back unchanged, or an internal error, fails.
 #[test]
 fn a_closed_shell_of_a_cone_with_a_variable_rim_round_is_never_the_solid_unchanged() {
     let mut s = crate::session();
@@ -186,7 +188,13 @@ fn a_closed_shell_of_a_cone_with_a_variable_rim_round_is_never_the_solid_unchang
     );
     let solid = volume(&s);
     let error = s.execute("solid.shell", &json!({"faces": [], "thickness": 0.12, "body": "Part"})).unwrap_err().to_string();
-    assert!(error.contains("cavity") || error.contains("SmBrep::Test #59 "), "{error}");
+    assert!(
+        error.contains("cavity")
+            || error.contains("SmBrep::Test #59 ")
+            || error.contains("SmBrep::Test #82 ")
+            || error.contains("only on its whole section"),
+        "{error}"
+    );
     assert_eq!(volume(&s), solid, "the solid stays as it was");
 }
 
@@ -747,6 +755,28 @@ fn shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall() {
             .map_err(|e| e.to_string())?;
         Ok((s, outside))
     };
+    // One closed sound body whose volume lies within the wall times the outside it lines.
+    let judge = |t: f64, s: &Session, outside: f64, failures: &mut Vec<String>| {
+        let st = s.model.state();
+        if st.bodies.len() != 1 {
+            failures.push(format!("{t} mm: {} bodies", st.bodies.len()));
+            return;
+        }
+        let body = &st.bodies[0].body;
+        if body.shell_count() != 1 {
+            failures.push(format!("{t} mm: {} shells", body.shell_count()));
+        }
+        let invalid = body.validity();
+        if !invalid.is_empty() {
+            failures.push(format!("{t} mm: invalid: {invalid:?}"));
+        }
+        // The open face is the circle at y = 0; the walls line the rest of the outside.
+        let lined = outside - std::f64::consts::PI * 25.0 * 25.0;
+        let got = volume(s);
+        if !(got < t * lined && got > 0.85 * t * lined) {
+            failures.push(format!("{t} mm: volume {got}, want within 0.85 to 1 x {}", t * lined));
+        }
+    };
     let mut failures = Vec::new();
     for t in [1.0, 2.0, 2.5, 3.0, 3.5, 3.8, 4.0, 4.5] {
         let (s, outside) = match shell(t) {
@@ -761,34 +791,17 @@ fn shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall() {
                 continue;
             }
         };
-        let st = s.model.state();
-        if st.bodies.len() != 1 {
-            failures.push(format!("{t} mm: {} bodies", st.bodies.len()));
-            continue;
-        }
-        let body = &st.bodies[0].body;
-        if body.shell_count() != 1 {
-            failures.push(format!("{t} mm: {} shells", body.shell_count()));
-        }
-        let invalid = body.validity();
-        if !invalid.is_empty() {
-            failures.push(format!("{t} mm: invalid: {invalid:?}"));
-        }
-        // The open face is the circle at y = 0; the walls line the rest of the outside.
-        let lined = outside - std::f64::consts::PI * 25.0 * 25.0;
-        let got = volume(&s);
-        if !(got < t * lined && got > 0.85 * t * lined) {
-            failures.push(format!("{t} mm: volume {got}, want within 0.85 to 1 x {}", t * lined));
-        }
+        judge(t, &s, outside, &mut failures);
     }
     match shell(30.0) {
         Ok(_) => failures.push("30 mm: built, though the walls cannot fit".into()),
         Err(e) => match e.rsplit("a wall of ").next().and_then(|rest| rest.strip_suffix(" mm builds")).and_then(|w| w.parse::<f64>().ok()) {
-            Some(w) if w < 30.0 => {
-                if let Err(again) = shell(w) {
-                    failures.push(format!("30 mm: the refusal names {w} mm, which is refused too: {again}"));
-                }
-            }
+            // the wall the refusal names must build as every wall above does, not only be
+            // accepted (#34749 review)
+            Some(w) if w < 30.0 => match shell(w) {
+                Ok((s, outside)) => judge(w, &s, outside, &mut failures),
+                Err(again) => failures.push(format!("30 mm: the refusal names {w} mm, which is refused too: {again}")),
+            },
             _ if e.contains("too thick") => {}
             _ => failures.push(format!("30 mm: refused, but not as too thick: {e}")),
         },
