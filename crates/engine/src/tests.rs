@@ -1490,6 +1490,7 @@ mod chamfer_two_distance_saved;
 mod component_frames;
 mod curvature_radius;
 mod curved_seam_round;
+mod drafted_off_xy_saved;
 mod flush_join_loft;
 mod gltf_import;
 mod import_component;
