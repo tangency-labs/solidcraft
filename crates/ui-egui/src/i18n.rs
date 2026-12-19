@@ -699,6 +699,10 @@ pub fn tr_engine_error(error: &str) -> String {
         ("Boundary Fill cell points must be away from tool boundaries", "boundary_fill.error.boundary_point"),
         ("Boundary Fill needs closed solid tools; open surface and mesh tools are not supported", "boundary_fill.error.closed_tools"),
         ("Boundary Fill did not produce a closed solid cell", "boundary_fill.error.open_cell"),
+        (
+            "This geometry comes after the sketch in the timeline. Choose earlier geometry or use a later sketch.",
+            "sketch.error.geometry_later_in_timeline",
+        ),
     ] {
         if text == english {
             return tr_by_id(id).to_string();
@@ -1242,6 +1246,7 @@ mod tests {
     fn save_cache_warnings_read_in_the_interface_language() {
         install();
         let messages = [
+            "Model cache not saved: a sketch is being edited; opening this design will rebuild its model.",
             "Model cache not saved: there are no evaluated bodies to cache; opening this design will rebuild its model.",
             "Model cache not saved: feature Fillet {1} has an error; opening this design will rebuild its model.",
             "Model cache saved partially: feature Fillet {1} has an error and was left out of the cache; opening this design will re-evaluate only that feature.",
@@ -1258,6 +1263,8 @@ mod tests {
             }
         }
         let zh = Locale::for_language("zh").diagnostic(messages[0]);
+        assert!(zh.contains("正在编辑草图") && zh.contains("重新构建模型"), "{zh}");
+        let zh = Locale::for_language("zh").diagnostic(messages[1]);
         assert!(zh.contains("没有可缓存的已求值实体") && zh.contains("重新构建模型"), "{zh}");
         // Right-to-left catalogs hand out display order, where the first clause in reading
         // order sits on the right. The size/limit reason must be read before the "raise the
@@ -1267,7 +1274,7 @@ mod tests {
         // Joining two display-order clauses used to put the guidance on the right, i.e. first
         // in reading order.
         for language in ["ar", "he"] {
-            let translated = Locale::for_language(language).diagnostic(messages[4]);
+            let translated = Locale::for_language(language).diagnostic(messages[5]);
             let guidance = translated.find("max-file-size").unwrap_or_else(|| panic!("{language}: no guidance anchor: {translated}"));
             let size = translated.find("12").unwrap_or_else(|| panic!("{language}: no size anchor: {translated}"));
             assert!(guidance < size, "{language}: limit clause must precede guidance in reading order: {translated}");
@@ -1988,9 +1995,12 @@ mod tests {
         install();
         let english = ENGLISH.messages();
         let is_weld = |id: &str| id.starts_with("ui.weld.");
+        // The joint plate's words are read by id too (#21885), so they're no label's other entry,
+        // and a label one of them shares ("Edges", "Arc") must read as the label's own too.
+        let by_id = |id: &str| is_weld(id) || id.starts_with("ui.joint_plate") || id.starts_with("ui.joint_rules");
         let mut shared: std::collections::BTreeMap<&str, (&str, Vec<&str>)> = std::collections::BTreeMap::new();
-        for (id, text) in english.iter().filter(|(id, text)| is_weld(id) && !text.contains('{')) {
-            let others: Vec<&str> = english.iter().filter(|(other, t)| *t == text && !is_weld(other)).map(|(other, _)| other.as_str()).collect();
+        for (id, text) in english.iter().filter(|(id, text)| by_id(id) && !text.contains('{')) {
+            let others: Vec<&str> = english.iter().filter(|(other, t)| *t == text && !by_id(other)).map(|(other, _)| other.as_str()).collect();
             if !others.is_empty() {
                 shared.entry(text.as_str()).or_insert((id.as_str(), others));
             }
@@ -1998,13 +2008,9 @@ mod tests {
         assert!(shared.len() > 40, "{}", shared.len());
         for catalog in LOCALES {
             let locale = Locale::new(catalog);
-            for (text, (weld_id, others)) in &shared {
+            for (text, (read_id, others)) in &shared {
                 let label = locale.label(text);
-                assert!(
-                    others.iter().any(|other| locale.text(other) == label),
-                    "{}: {text:?} reads {label:?}, the weld panel's {weld_id}",
-                    catalog.id
-                );
+                assert!(others.iter().any(|other| locale.text(other) == label), "{}: {text:?} reads {label:?}, the panel's {read_id}", catalog.id);
             }
         }
         let japanese = Locale::for_language("ja");
