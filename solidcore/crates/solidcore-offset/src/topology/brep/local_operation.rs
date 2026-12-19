@@ -4421,6 +4421,11 @@ pub struct FaceMotion {
     translate: Vec3,
     angle: f64,
     placement: Axis2Placement,
+    /// The point the rotation axis passes through, and the axis as the unit vector the
+    /// placement turns about: what a fraction of the motion needs
+    /// ([`super::local_events`]).
+    origin: Vec3,
+    unit: Vec3,
 }
 
 impl FaceMotion {
@@ -4450,6 +4455,8 @@ impl FaceMotion {
             translate,
             angle,
             placement,
+            origin,
+            unit,
         })
     }
 
@@ -4457,6 +4464,12 @@ impl FaceMotion {
     #[must_use]
     pub fn translation(&self) -> Option<Vec3> {
         (self.angle == 0.0).then_some(self.translate)
+    }
+
+    /// The motion's parts as given and checked: the translation, the point the axis passes
+    /// through, the unit axis and the angle in radians. The rotation comes first.
+    pub(crate) const fn parts(&self) -> (Vec3, Vec3, Vec3, f64) {
+        (self.translate, self.origin, self.unit, self.angle)
     }
 }
 

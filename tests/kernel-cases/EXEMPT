@@ -316,6 +316,7 @@ form.prototype.make_symmetric    Forms symmetry: make_symmetric_about_a_tilted_p
 form.prototype.match             Forms matching: associative_match_preview_cancel_history_and_upstream_recompute in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.parameters        Forms primitives: changing_a_primitive_preserves_the_previous_sculpt_in_undo in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.project           Forms shaping: projection_targets_the_surface_and_undoes_atomically in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.pull              Forms shaping: an_offset_holds_over_the_whole_evaluated_form in crates/engine/src/cmd/forms_prototype/pull.rs
 form.prototype.quality           Forms display density in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.redo              Forms history: history_availability_tracks_real_edit_undo_redo_and_cancelled_tool_preview in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.refine            Forms topology: local_refinement_insertion_detail_and_drag_extrusion_are_atomic in crates/engine/src/cmd/forms_prototype.rs
@@ -922,6 +923,7 @@ sketch.arc3d                      sketch: a curve kind no case profiles yet
 sketch.auto_project               sketch from the model: curves the kernel computes from bodies
 sketch.conic                      sketch: a curve kind no case profiles yet
 sketch.fit_curves_to_section      sketch from the model: curves the kernel computes from bodies
+sketch.helix                      sketch: tested in the engine: crates/engine/tests/unit/cmd/sketch_helix_tests.rs (the curve in cad-geom helix.rs)
 sketch.include_3d                 sketch from the model: curves the kernel computes from bodies
 sketch.intersect                  sketch from the model: curves the kernel computes from bodies
 sketch.intersection_curve         sketch from the model: curves the kernel computes from bodies

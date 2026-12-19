@@ -3,6 +3,7 @@ use super::*;
 
 mod mirror_panel;
 mod pipe_panel;
+mod pull_panel;
 mod smooth_panel;
 
 /// What Match builds, Position (G0) to Curvature (G2), and Surface, Position (G0) or Tangent (G1),
@@ -20,6 +21,7 @@ pub(super) enum Mode {
     MakeSymmetric,
     Match,
     Pipe,
+    Pull,
     Smooth,
     Straighten,
     Surface,
@@ -38,6 +40,7 @@ impl Mode {
             Self::MakeSymmetric => "forms.symmetry.make_symmetric",
             Self::Match => "forms.prototype.match",
             Self::Pipe => "cmd.form.pipe",
+            Self::Pull => "forms.pull.pull",
             Self::Smooth => "forms.smooth.smooth",
             Self::Straighten => "forms.prototype.straighten",
             Self::Surface => "forms.prototype.surface",
@@ -79,6 +82,7 @@ pub(super) struct State {
     surface_mapping: usize,
     pipe: Option<pipe_panel::Inputs>,
     mirror: Option<mirror_panel::Inputs>,
+    pull: Option<pull_panel::Inputs>,
     smooth: Option<smooth_panel::Inputs>,
     surface_partition: bool,
     surface_segments: [String; 2],
@@ -113,10 +117,18 @@ pub(super) struct State {
     local_bridge: bool,
     desired: Option<serde_json::Value>,
     applied: Option<serde_json::Value>,
+    /// What the command replied about the applied preview, for the tools that show it.
+    report: Option<serde_json::Value>,
     failed: Option<(serde_json::Value, String)>,
     deadline: f64,
     pending: Option<Pending>,
     error: Option<String>,
+}
+/// Whether a CAD body of `faces` faces can be the support of `mode`'s tool. Match, Form Surface
+/// and Pipe list the faces to choose from, so they take at most 4096. Pull takes its faces by
+/// click, or all of them, and the command has no such limit: a larger body stays a target.
+fn takes_faces(mode: Mode, faces: usize) -> bool {
+    faces > 0 && (mode == Mode::Pull || faces <= 4096)
 }
 pub(super) fn active(app: &SolveApp) -> bool {
     app.forms_prototype.tool_panel.is_some() || app.session.forms_prototype.as_ref().is_some_and(|f| f.has_tool_preview())
@@ -154,7 +166,7 @@ fn form_state_unavailable(form: &solidcraft_engine::forms_prototype::Form, mode:
     if form.repair.is_some() && !reattachment {
         return Some("forms.prototype.reattach_before_tool");
     }
-    if form.profile.is_some() && !matches!(mode, Some(Mode::Surface | Mode::Flatten | Mode::Smooth | Mode::Straighten)) {
+    if form.profile.is_some() && !matches!(mode, Some(Mode::Surface | Mode::Flatten | Mode::Smooth | Mode::Straighten | Mode::Pull)) {
         return Some("forms.prototype.surface_fixed_grid");
     }
     if form.hierarchy.as_ref().is_some_and(|h| h.has_quad_cap()) && matches!(mode, Some(Mode::Bridge | Mode::Match)) {
@@ -241,7 +253,7 @@ pub(super) fn unavailable(app: &SolveApp, mode: Mode) -> Option<&'static str> {
             return Some("forms.symmetry.detach_match");
         }
     }
-    if matches!(mode, Mode::Flatten | Mode::Smooth | Mode::Straighten) && surface::cap_selected(app) {
+    if matches!(mode, Mode::Flatten | Mode::Smooth | Mode::Straighten | Mode::Pull) && surface::cap_selected(app) {
         return Some("forms.fill.cap_rim_editing");
     }
     if mode == Mode::Fill
@@ -367,7 +379,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
     let mut support = 0;
     let mut support_face = 0;
     let mut support_world = None;
-    if matches!(mode, Mode::Match | Mode::Surface | Mode::Pipe) {
+    if matches!(mode, Mode::Match | Mode::Surface | Mode::Pipe | Mode::Pull) {
         let before = form.editing_feature.map_or_else(|| app.session.model.state(), |id| app.session.model.state_before(id));
         let world = match solidcraft_engine::doc::world_state(&app.session.doc, &before) {
             Ok(world) => world,
@@ -379,17 +391,18 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         supports = world
             .bodies
             .iter()
-            .filter(|b| !b.body.is_mesh() && b.body.face_count() > 0 && b.body.face_count() <= 4096)
+            .filter(|b| !b.body.is_mesh() && takes_faces(mode, b.body.face_count()))
             .filter(|b| mode != Mode::Surface || !b.body.is_surface())
             .take(512)
             .map(|b| (b.name.clone(), b.body.face_count()))
             .collect();
         if (mode != Mode::Pipe && supports.is_empty()) || (mode == Mode::Match && first_openings.is_empty()) {
-            app.set_status(
-                (if mode == Mode::Surface { tr!(app, "forms.prototype.surface_required") } else { tr!(app, "forms.prototype.match_required") })
-                    .to_owned(),
-                true,
-            );
+            let reason = match mode {
+                Mode::Surface => "forms.prototype.surface_required",
+                Mode::Pull => "forms.pull.target_required",
+                _ => "forms.prototype.match_required",
+            };
+            app.set_status(app.tr_by_id(reason).to_owned(), true);
             return;
         }
         if mode == Mode::Surface
@@ -458,6 +471,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         surface_mapping: 0,
         pipe: (mode == Mode::Pipe).then(|| pipe_panel::Inputs::new(app)),
         mirror: (mode == Mode::MakeSymmetric).then(|| mirror_panel::Inputs::new(app)),
+        pull: (mode == Mode::Pull).then(pull_panel::Inputs::new),
         smooth,
         surface_partition: form.profile.as_ref().map_or(app.preferences.forms_surface_partition, |p| p.partition),
         surface_segments: form.profile.as_ref().map_or(["2".into(), "2".into()], |p| p.segments.map(|v| v.to_string())),
@@ -502,6 +516,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         local_bridge,
         desired: None,
         applied: None,
+        report: None,
         failed: None,
         deadline: 0.0,
         pending: None,
@@ -515,7 +530,12 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         }
     }
     if run(app, "form.prototype.tool.begin", json!({})) {
-        app.forms_prototype.matching_preview = matches!(mode, Mode::Match | Mode::Surface | Mode::Pipe);
+        // These tools pick faces of a support by its own face indices, so the context shows it
+        // whole: a Form Surface's source is else drawn without its replaced face, and a face
+        // clicked there has another index. Pull needs that only on a Form Surface: any other
+        // Form's context shows every body whole already, and is not built anew for it.
+        let on_surface = app.session.forms_prototype.as_ref().is_some_and(|f| f.profile.is_some());
+        app.forms_prototype.matching_preview = matches!(mode, Mode::Match | Mode::Surface | Mode::Pipe) || (mode == Mode::Pull && on_surface);
         app.forms_prototype.mirror_face_pick = false;
         app.forms_prototype.tools = Default::default();
         app.forms_prototype.elements.clear();
@@ -530,6 +550,9 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     }
     if state.mode == Mode::MakeSymmetric {
         return mirror_panel::params(app, state);
+    }
+    if state.mode == Mode::Pull {
+        return pull_panel::params(app, state);
     }
     if state.mode == Mode::Smooth {
         return smooth_panel::params(app, state);
@@ -715,6 +738,9 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     }
     if state.mode == Mode::Smooth {
         smooth_panel::show(app, ui, state);
+    }
+    if state.mode == Mode::Pull {
+        pull_panel::show(app, ui, state);
     }
     if matches!(state.mode, Mode::Match | Mode::Surface) {
         let bodies: Vec<_> = state.supports.iter().map(|(name, _)| name.as_str()).collect();
@@ -1003,6 +1029,11 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
         app.forms_prototype.tool_panel = Some(state);
         return;
     }
+    if state.mode == Mode::Pull {
+        pull_panel::pointer(app, ui, proj, input, &mut state);
+        app.forms_prototype.tool_panel = Some(state);
+        return;
+    }
     if state.mode == Mode::Pipe {
         pipe_panel::overlay(app, ui, proj, &state);
         if !pipe_panel::cad(&state) {
@@ -1198,7 +1229,8 @@ fn compute(app: &mut SolveApp, ctx: &egui::Context, state: &mut State, given: se
 #[cfg(any(target_arch = "wasm32", test))]
 fn compute_sync(app: &mut SolveApp, state: &mut State, given: serde_json::Value) {
     match app.session.execute("form.prototype.tool.preview", &given) {
-        Ok(_) => {
+        Ok(reply) => {
+            state.report = reply.get("pull").cloned();
             state.applied = Some(given);
             state.failed = None;
             state.error = None;
@@ -1230,6 +1262,7 @@ pub(super) fn tick(app: &mut SolveApp) {
     if current {
         match result.and_then(|prepared| app.session.accept_commands(prepared).map_err(|e| e.to_string())) {
             Ok(replies) => {
+                state.report = replies.iter().find_map(|(_, reply)| reply.get("pull").cloned());
                 state.applied = Some(given);
                 state.failed = None;
                 state.error = None;
@@ -1904,6 +1937,172 @@ mod tests {
         app.run("form.prototype.tool.cancel", json!({})).unwrap();
         app.run("form.prototype.make_symmetric", reopened).unwrap();
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().symmetry, symmetry);
+    }
+    #[test]
+    fn pull_panel_requests_target_faces_direction_offset_and_reach_and_applies_one_edit() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", json!({"primitive":"box","size":20,"levels":0})).unwrap();
+        // Without a CAD body there is nothing to pull onto.
+        start(&mut app, Mode::Pull);
+        assert!(app.forms_prototype.tool_panel.is_none());
+        app.run("solid.box", json!({"length":30,"width":30,"height":10,"corner":[-15,-15,20],"operation":"new","body_name":"Target"})).unwrap();
+        start(&mut app, Mode::Pull);
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        assert_eq!(params(&app, &state).unwrap(), json!({"pull":{"body":"Target","points":"surface","offset":0.0,"clearance":true}}));
+        state.controls = true;
+        let inputs = state.pull.as_mut().unwrap();
+        inputs.clearance = false;
+        inputs.direction = 4;
+        inputs.offset = "1 mm".into();
+        inputs.reach = "15".into();
+        inputs.faces.insert(2);
+        state.vertices = vec![4, 5];
+        assert_eq!(
+            params(&app, &state).unwrap(),
+            json!({"pull":{"body":"Target","points":"control","offset":1.0,"clearance":false,"vertices":[4,5],"faces":[2],"direction":[0.0,0.0,1.0],"max_distance":15.0}})
+        );
+        state.pull.as_mut().unwrap().direction = 1;
+        assert_eq!(params(&app, &state).unwrap()["pull"]["direction"], "normal");
+        for (offset, reach) in [("2000", ""), ("0", "-1"), ("0", "x")] {
+            let inputs = state.pull.as_mut().unwrap();
+            inputs.offset = offset.into();
+            inputs.reach = reach.into();
+            assert!(params(&app, &state).is_err(), "{offset} {reach}");
+        }
+        // The whole top of the box Form, straight up onto the target's bottom face, 1 mm short.
+        let top: Vec<usize> = {
+            let f = app.session.forms_prototype.as_ref().unwrap();
+            (0..f.cage.points.len()).filter(|&i| f.cage.points[i].z > 9.0).collect()
+        };
+        state.vertices = top.clone();
+        let inputs = state.pull.as_mut().unwrap();
+        inputs.faces.clear();
+        inputs.direction = 4;
+        inputs.offset = "1".into();
+        inputs.reach = String::new();
+        let given = params(&app, &state).unwrap();
+        update_request(&mut state, Ok(given.clone()), 0.0);
+        compute_sync(&mut app, &mut state, given);
+        assert!(can_apply(&state), "{:?}", state.error);
+        assert!(app.run("form.prototype.tool.apply", json!({})).is_ok());
+        let f = app.session.forms_prototype.as_ref().unwrap();
+        // The bottom face of the target is at z = 20 and faces down: 1 mm below it.
+        assert!(top.iter().all(|&i| (f.cage.points[i].z - 19.0).abs() < 1e-9));
+        assert_eq!(f.inspect()["undo"], 1);
+        // Pull control points is the Align points section's choice, as for Flatten and
+        // Straighten: checked there, the panel opens with it checked.
+        app.forms_prototype.controls.projection_controls = true;
+        start(&mut app, Mode::Pull);
+        let state = app.forms_prototype.tool_panel.take().unwrap();
+        assert_eq!(params(&app, &state).unwrap()["pull"]["points"], "control");
+    }
+    #[test]
+    fn pull_panel_tells_the_result_of_the_preview_on_screen() {
+        // A ball pulled 1 mm off a box inside it, points only: the Form between them comes nearer,
+        // and the panel says so, with the place to mark; raised, it is proved.
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("solid.box", json!({"length":20,"width":20,"height":20,"corner":[-10,-10,-10],"operation":"new","body_name":"Target"})).unwrap();
+        app.run("form.prototype.create", json!({"primitive":"quadball","size":40,"levels":2})).unwrap();
+        start(&mut app, Mode::Pull);
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        let mut told = |state: &mut State, clearance: bool, reach: &str| {
+            let inputs = state.pull.as_mut().unwrap();
+            inputs.offset = "1".into();
+            inputs.clearance = clearance;
+            inputs.reach = reach.into();
+            let given = params(&app, state).unwrap();
+            update_request(state, Ok(given.clone()), 0.0);
+            compute_sync(&mut app, state, given);
+            assert!(state.error.is_none(), "{:?}", state.error);
+            let report = pull_panel::shown(state).unwrap().clone();
+            (pull_panel::lines(&app, &report), pull_panel::marks(&report).len())
+        };
+        let (lines, marks) = told(&mut state, false, "");
+        assert!(lines[0].0.starts_with("Offset not kept") && !lines[0].1, "{lines:?}");
+        assert_eq!((lines.len(), marks), (1, 1), "{lines:?}");
+        let (lines, marks) = told(&mut state, true, "");
+        assert!(lines[0].0.starts_with("Offset kept") && lines[0].0.contains("0.005") && lines[0].1, "{lines:?}");
+        let raised = &pull_panel::shown(&state).unwrap()["clearance"]["raised"];
+        assert!(lines[1].0.starts_with(&format!("Points raised: {raised}, ")), "{raised}: {lines:?}");
+        assert_eq!(marks, 0);
+        // The six points over the middles of the box's faces are 6.5 mm off it, the others nearer.
+        let (lines, _) = told(&mut state, false, "5");
+        assert!(lines.last().unwrap().0.ends_with("6 (out of reach)."), "{lines:?}");
+        // With other inputs in the panel the result is not shown.
+        update_request(&mut state, Ok(json!({"pull":{}})), 1.0);
+        assert!(pull_panel::shown(&state).is_none());
+        // What the rest of the Form does is a line of its own, and every verdict has words.
+        for (verdict, reason, says) in
+            [("unproven", "work_limit", "not proved"), ("not_measured", "sheet", "surface body"), ("not_measured", "form_kind", "refinement")]
+        {
+            let report = json!({"clearance":{"verdict":verdict,"reason":reason,"minimum":1.0,"rest":{"verdict":"broken","minimum":0.25,"at":[1,2,3]},"tried":{}}});
+            let lines = pull_panel::lines(&app, &report);
+            assert!(lines[0].0.contains(says), "{lines:?}");
+            assert!(lines[1].0.contains("rest of the Form does not keep") && lines[1].0.contains("0.250"), "{lines:?}");
+            assert!(lines[2].0.contains("not raised"), "{lines:?}");
+            assert_eq!(pull_panel::marks(&report), [Vec3::new(1.0, 2.0, 3.0)]);
+        }
+        // Each reason a point stays for has its own words: the fixed rim of a Form Surface, and
+        // a place across a surface body (no place at the offset on the point's side).
+        let report = json!({"skipped_points":[{"vertex":0,"reason":"locked"},{"vertex":4,"reason":"across_sheet"},{"vertex":5,"reason":"touching"}]});
+        let lines = pull_panel::lines(&app, &report);
+        let last = &lines.last().unwrap().0;
+        assert!(last.contains("3 (") && last.contains("fixed rim of the Form Surface"), "{lines:?}");
+        assert!(last.contains("no place at that offset") && last.contains("not measurable there"), "{lines:?}");
+        // A point the mirror plane holds has no place at the offset either.
+        let report = json!({"skipped_points":[{"vertex":2,"reason":"mirror_plane"}]});
+        let lines = pull_panel::lines(&app, &report);
+        let last = &lines.last().unwrap().0;
+        assert!(last.contains("1 (") && last.contains("no place at that offset") && !last.contains("not measurable there"), "{lines:?}");
+        // A frozen point says so, and how to pull it.
+        let report = json!({"skipped_points":[{"vertex":3,"reason":"frozen"}]});
+        let lines = pull_panel::lines(&app, &report);
+        let last = &lines.last().unwrap().0;
+        assert!(last.contains("1 (frozen, unfreeze them to pull them)"), "{lines:?}");
+    }
+    /// Pull has no list of faces to choose from and its command no limit of them, so a body of
+    /// more than 4096 faces is a target; the tools that list faces take up to 4096.
+    #[test]
+    fn a_body_of_many_faces_is_a_pull_target_only() {
+        assert!(takes_faces(Mode::Pull, 4097));
+        assert!(takes_faces(Mode::Pull, 1));
+        assert!(!takes_faces(Mode::Pull, 0));
+        for mode in [Mode::Match, Mode::Surface, Mode::Pipe] {
+            assert!(takes_faces(mode, 4096));
+            assert!(!takes_faces(mode, 4097));
+            assert!(!takes_faces(mode, 0));
+        }
+    }
+    /// With a Form Surface open its source body is drawn without the face it replaces: five
+    /// faces of a box's six, whose indices are not the body's
+    /// (`surface_context_omits_its_source_face_but_keeps_it_pickable_in_source_settings`). Pull
+    /// picks faces by the body's own indices, so while it is open the context is the one that
+    /// shows the body whole, and a new one is built for it. Any other Form's context shows
+    /// every body whole already: Pull opens and closes on it without another being built.
+    #[test]
+    fn pull_shows_a_form_surfaces_support_whole_and_keeps_another_forms_context() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("solid.box", &json!({"length":10,"width":10,"height":2,"body_name":"Support","operation":"new"})).unwrap();
+        let body = app.session.model.state().bodies[0].body.clone();
+        let top = (0..body.face_count()).find(|&i| body.planar_face(i).is_some_and(|p| p.normal().z > 0.99)).unwrap();
+        app.session.execute("form.surface", &json!({"body":"Support","face":top})).unwrap();
+        assert!(!matching(&app));
+        let editing = context::key(&app);
+        start(&mut app, Mode::Pull);
+        assert!(app.forms_prototype.tool_panel.is_some(), "the support is a target");
+        assert!(matching(&app));
+        assert_ne!(context::key(&app), editing);
+        cancel(&mut app);
+        assert!(!matching(&app));
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("solid.box", &json!({"length":10,"width":10,"height":2,"body_name":"Target","operation":"new"})).unwrap();
+        app.session.execute("form.prototype.create", &json!({"primitive":"box","size":20,"levels":1})).unwrap();
+        let editing = context::key(&app);
+        start(&mut app, Mode::Pull);
+        assert!(app.forms_prototype.tool_panel.is_some(), "the box is a target");
+        assert!(!matching(&app));
+        assert_eq!(context::key(&app), editing);
+        cancel(&mut app);
     }
     /// A construction plane called "1" in a design whose feature 1 is a box: a command given that
     /// name finds the box, so the panel gives the plane's feature id.

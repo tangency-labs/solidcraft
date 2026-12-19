@@ -194,6 +194,238 @@ pub mod form_cage {
     pub fn ruled_strip(seam: &[[f64; 4]], delta: Vec3) -> Result<Vec<[f64; 4]>> {
         refused("Form ruled strip")
     }
+
+    /// Pull: Form points landed on a target body at an offset.
+    pub mod pull {
+        use super::super::{Result, refused};
+        use crate::stub::unanswered;
+        use cad_values::Vec3;
+
+        /// Largest offset from the target a pull accepts, in mm (solidcore's bound).
+        pub const MAX_OFFSET: f64 = 1_000.0;
+
+        /// Which side of the target's material a measured point lies on.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Side {
+            /// Outside the material (for an open target: off it).
+            Outside,
+            /// In the material.
+            Inside,
+            /// On the target, within its modelling tolerance.
+            On,
+        }
+
+        /// What the caller measured at a point against the target's exact geometry.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub struct Probe {
+            /// The target's point nearest the measured point.
+            pub foot: Vec3,
+            /// The side of the material the measured point lies on.
+            pub side: Side,
+            /// The target's outward normal at the foot, where the caller has it.
+            pub normal: Option<Vec3>,
+        }
+
+        /// The signed distance of a point from the target's material and where it grows fastest.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub struct Distance {
+            /// Distance from the material in mm, negative inside.
+            pub value: f64,
+            /// Unit direction in which the distance grows fastest.
+            pub gradient: Vec3,
+        }
+
+        /// How a point is walked to its offset.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub enum Aim {
+            /// Along the distance's gradient.
+            Nearest,
+            /// Along this line, either way.
+            Line(Vec3),
+        }
+
+        /// A point to land: where its walk starts and how it walks.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub struct Start {
+            /// Where the walk starts.
+            pub point: Vec3,
+            /// How it walks.
+            pub aim: Aim,
+        }
+
+        /// Where a point landed.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub enum Landing {
+            /// At this point, measured at the offset.
+            At(Vec3),
+            /// No place at the offset was found; the nearest the walk came is this distance.
+            Missed(f64),
+            /// The target could not be measured where the walk went.
+            Unmeasured,
+        }
+
+        /// Unanswered: nothing.
+        pub fn signed_distance(point: Vec3, probe: Probe) -> Option<Distance> {
+            unanswered("form_services::pull::signed_distance", None)
+        }
+
+        /// Unanswered: nothing.
+        pub fn side_probe(point: Vec3, foot: Vec3, on_target: f64) -> Option<Vec3> {
+            unanswered("form_services::pull::side_probe", None)
+        }
+
+        /// Refused: no kernel places a pulled point.
+        pub fn first_guess(point: Vec3, foot: Vec3, side: Side, normal: Option<Vec3>, offset: f64, on_target: f64) -> Result<Vec3> {
+            refused("Form pull")
+        }
+
+        /// Unanswered: nothing.
+        pub fn line_probes(crossing: Vec3, direction: Vec3, on_target: f64) -> Option<[Vec3; 2]> {
+            unanswered("form_services::pull::line_probes", None)
+        }
+
+        /// Unanswered: nothing.
+        pub fn line_start(crossing: Vec3, direction: Vec3, ahead: Side, behind: Side, offset: f64, on_target: f64) -> Option<Vec3> {
+            unanswered("form_services::pull::line_start", None)
+        }
+
+        /// Unanswered: nothing.
+        pub fn sheet_line_start(point: Vec3, crossing: Vec3, direction: Vec3, normal: Option<Vec3>, on_target: f64) -> Option<Vec3> {
+            unanswered("form_services::pull::sheet_line_start", None)
+        }
+
+        /// Refused: no kernel lands pulled points.
+        pub fn land<F>(starts: &[Start], offset: f64, tolerance: f64, measure: F) -> Result<Vec<Landing>>
+        where
+            F: FnMut(&[Vec3]) -> Vec<Option<Probe>>,
+        {
+            refused("Form pull")
+        }
+
+        /// Refused: no kernel tells a landed point's way on.
+        pub fn raise_ways<F>(landed: &[Start], offset: f64, measure: F) -> Result<Vec<Option<Vec3>>>
+        where
+            F: FnMut(&[Vec3]) -> Vec<Option<Probe>>,
+        {
+            refused("Form pull")
+        }
+
+        /// Refused: no kernel takes a cage's normals.
+        pub fn point_normals(points: &[Vec3], faces: &[Vec<usize>]) -> Result<Vec<Option<Vec3>>> {
+            refused("Form point normals")
+        }
+
+        /// Unanswered: nothing.
+        pub fn raised(landed: &[Vec3], ways: &[Vec3], raises: &[f64]) -> Vec<Vec3> {
+            unanswered("form_services::pull::raised", Vec::new())
+        }
+
+        /// Unanswered: NaN.
+        pub fn largest_move(from: &[Vec3], to: &[Vec3]) -> f64 {
+            unanswered("form_services::pull::largest_move", f64::NAN)
+        }
+
+        /// Unanswered: no way.
+        pub fn way_between(from: Vec3, to: Vec3) -> Option<Vec3> {
+            unanswered("form_services::pull::way_between", None)
+        }
+
+        /// Unanswered: false.
+        pub fn crosses_target(from: Vec3, to: Vec3, crossings: &[Vec3], on_target: f64) -> bool {
+            unanswered("form_services::pull::crosses_target", false)
+        }
+
+        /// Unanswered: nothing.
+        pub fn lever(rest: &[(usize, Vec3)], moved: &[(usize, Vec3)], inverse: Option<(&[usize], &[Vec<f64>])>) -> Vec<(usize, Vec3)> {
+            unanswered("form_services::pull::lever", Vec::new())
+        }
+    }
+}
+
+/// Whether a Form keeps an offset from a body over its whole evaluated surface.
+pub mod form_clearance {
+    use super::{Result, refused};
+    use cad_values::Vec3;
+
+    /// The looks to begin with for all answers about one edit (solidcore's bound).
+    pub const MAX_LOOKS: usize = 1 << 20;
+
+    /// Why nothing was proved.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Why {
+        /// The work allowed was used up.
+        WorkLimit,
+        /// A face of the body has no form whose control points enclose it.
+        TargetSurface,
+        /// The body's own tolerance is too coarse for the offset and tolerance asked.
+        TargetTolerance,
+        /// The side of the material a part of the surface lies on was not decided.
+        Side,
+        /// The body is a sheet: at an offset of nothing it has no side to keep to.
+        Sheet,
+    }
+
+    /// Proved kept, measured broken, or neither.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Answer {
+        /// Proved for the whole surface asked about.
+        Kept,
+        /// A point of the surface was measured that does not keep it.
+        Broken,
+        /// Neither.
+        Unproven(Why),
+    }
+
+    /// What is asked of the surface.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Want {
+        /// The distance to keep from the material; negative: how deep to stay in it.
+        pub offset: f64,
+        /// How much of it may be missing.
+        pub tolerance: f64,
+    }
+
+    /// How a Form stands against a body.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Clearance {
+        /// Proved kept, measured broken, or neither.
+        pub answer: Answer,
+        /// Of the places measured the one that keeps the offset least: its signed distance and where.
+        pub least: Option<(f64, Vec3)>,
+    }
+
+    /// The raises found.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Raises {
+        /// Each raise in mm, none negative.
+        pub raises: Vec<f64>,
+        /// Whether nothing too low was found with them.
+        pub enough: bool,
+        /// How often the whole surface was looked at.
+        pub rounds: usize,
+    }
+
+    /// A Form's control cage: the surface is its Catmull-Clark limit.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct FormCage {
+        /// Control points in millimetres, in the Form's own space.
+        pub points: Vec<Vec3>,
+        /// The Form's origin and axes in the body's space.
+        pub placement: (Vec3, [Vec3; 3]),
+        /// Faces as cycles of point indices, wound alike.
+        pub faces: Vec<Vec<usize>>,
+        /// Creased edges by their ends, with their sharpness.
+        pub edges: Vec<([usize; 2], f64)>,
+        /// Creased vertices with their sharpness.
+        pub vertices: Vec<(usize, f64)>,
+    }
+
+    impl FormCage {
+        /// Refused: no kernel tells which faces move with a point.
+        pub fn moved_faces(&self, points: &[usize]) -> Result<Vec<usize>> {
+            refused("Form clearance")
+        }
+    }
 }
 
 /// Catmull-Clark subdivision: stencils, limits, display normals and trim walls.
@@ -225,6 +457,11 @@ pub mod form_subdivision {
 
     /// Refused: no kernel subdivides.
     pub fn step_points(points: &[Vec3], faces: &[Vec<usize>], edges: &[StepEdge], incident: &[Vec<usize>], corners: &[f64]) -> Result<Vec<Vec3>> {
+        refused("Form subdivision")
+    }
+
+    /// Refused: no kernel makes a step's faces.
+    pub fn step_faces(faces: &[Vec<usize>], points: usize, edges: usize, edge: impl Fn(usize, usize) -> Option<usize>) -> Result<Vec<Vec<usize>>> {
         refused("Form subdivision")
     }
 
@@ -271,6 +508,17 @@ pub mod form_subdivision {
     /// Unanswered: a net of NaN.
     pub fn regular_bezier(net: [Vec3; 16]) -> [Vec3; 16] {
         unanswered("form_services::regular_bezier", [nan(); 16])
+    }
+
+    /// Unanswered: nothing.
+    pub fn regular_net(
+        faces: &[Vec<usize>],
+        edges: &[StepEdge],
+        incident: &[Vec<usize>],
+        sharp: impl Fn(usize) -> bool,
+        face: usize,
+    ) -> Option<[usize; 16]> {
+        unanswered("form_services::regular_net", None)
     }
 
     /// Refused: no kernel checks a trim wall.
