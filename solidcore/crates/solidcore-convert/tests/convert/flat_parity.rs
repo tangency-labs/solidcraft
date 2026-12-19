@@ -18,8 +18,7 @@
     clippy::print_stderr
 )] // test
 
-#[path = "../../solidcore/tests/support/solidcraft_fixes.rs"]
-mod solidcraft_fixes;
+use super::solidcraft_fixes;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
