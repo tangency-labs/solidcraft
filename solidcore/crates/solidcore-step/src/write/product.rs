@@ -407,7 +407,7 @@ pub fn products_with_face_names(
             if w.non_finite() != before {
                 return Err(ExportError::NotFinite { name: b.name.clone() });
             }
-            let items: Vec<u64> = written.solids.iter().copied().chain(written.sheets).collect();
+            let items: Vec<u64> = written.solids.iter().copied().chain(written.sheets).chain(written.closed_sheets).collect();
             if let Some(c) = &b.color {
                 for item in &items {
                     styled.push(style(&mut w, *item, c));
@@ -445,7 +445,8 @@ pub fn products_with_face_names(
             if !items.is_empty() {
                 materials.push((b, items.clone(), body_ctx));
             }
-            for (runs, items) in [(&mut solid_runs, written.solids), (&mut sheet_runs, written.sheets.into_iter().collect())] {
+            let surface_items: Vec<u64> = written.sheets.into_iter().chain(written.closed_sheets).collect();
+            for (runs, items) in [(&mut solid_runs, written.solids), (&mut sheet_runs, surface_items)] {
                 if items.is_empty() {
                     continue;
                 }
@@ -1473,5 +1474,29 @@ mod tests {
             read.brep.regions
         );
         assert_eq!(read.brep.faces.len(), record.faces.len());
+
+        // A body containing both a closed void shell and an open shell emits two separate
+        // SHELL_BASED_SURFACE_MODEL items (never mixing CLOSED_SHELL and OPEN_SHELL in one),
+        // so both read back as surfaces rather than splitting the closed shell into a solid.
+        let mut mixed = record.clone();
+        let open_face = match &mixed.shells[0] {
+            solidcore_record::brep::Shell::Faces { faces, .. } => faces[0],
+            _ => panic!("expected face shell"),
+        };
+        let open_shell_idx = mixed.shells.len() as u32;
+        mixed.shells.push(solidcore_record::brep::Shell::Faces { faces: vec![open_face], wires: Vec::new() });
+        mixed.regions[0].shells.push(open_shell_idx);
+        let mixed_text = bodies(vec![body("MixedSurface", &mixed)], &Header::default()).unwrap();
+        assert!(!mixed_text.contains("MANIFOLD_SOLID_BREP("), "{mixed_text}");
+        let mixed_ex = p21::parse(&mixed_text).unwrap();
+        let models: Vec<u64> = mixed_ex.entities.iter().filter(|(_, e)| e.name() == "SHELL_BASED_SURFACE_MODEL").map(|(id, _)| *id).collect();
+        assert_eq!(models.len(), 2, "open and closed shells must be separate surface models:\n{mixed_text}");
+        for m in models {
+            for item in crate::topology::items(&mixed_ex, m) {
+                let s = crate::topology::read_solid(&mixed_ex, item, context).unwrap();
+                assert!(s.sheet, "item #{item} of mixed surface model must remain a sheet");
+                assert!(s.brep.material_regions().is_empty(), "item #{item} must have no material region");
+            }
+        }
     }
 }

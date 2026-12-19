@@ -402,6 +402,9 @@ pub struct Written {
     pub solids: Vec<u64>,
     /// The SHELL_BASED_SURFACE_MODEL of the open shells, if there are any.
     pub sheets: Option<u64>,
+    /// The SHELL_BASED_SURFACE_MODEL of the standalone closed void shells, if there are any
+    /// (kept separate from open shells so readers never split mixed models into solids).
+    pub closed_sheets: Option<u64>,
     /// The ADVANCED_FACE of each record face, in the record's face order (0 for a face no shell
     /// lists, which a valid record has none of).
     pub faces: Vec<u64>,
@@ -580,15 +583,19 @@ fn named_brep(g: &mut GeomWriter<'_>, b: &Brep, name: &str, use_form: fn(&BSurfa
             w.g.w.add_distinct("BREP_WITH_VOIDS", &[item_name.clone(), r(shell), list(voids)])
         });
     }
-    let mut sheets = Vec::new();
+    let mut open_sheets = Vec::new();
     for &si in &layout.sheets {
-        sheets.push(r(w.shell(si, false)?));
+        open_sheets.push(r(w.shell(si, false)?));
     }
+    if !open_sheets.is_empty() {
+        out.sheets = Some(w.g.w.add_distinct("SHELL_BASED_SURFACE_MODEL", &[item_name.clone(), list(open_sheets)]));
+    }
+    let mut closed_sheets = Vec::new();
     for &si in &layout.closed_sheets {
-        sheets.push(r(w.shell(si, true)?));
+        closed_sheets.push(r(w.shell(si, true)?));
     }
-    if !sheets.is_empty() {
-        out.sheets = Some(w.g.w.add_distinct("SHELL_BASED_SURFACE_MODEL", &[item_name, list(sheets)]));
+    if !closed_sheets.is_empty() {
+        out.closed_sheets = Some(w.g.w.add_distinct("SHELL_BASED_SURFACE_MODEL", &[item_name, list(closed_sheets)]));
     }
     out.faces = w.faces.iter().map(|f| f.map_or(0, |(id, _)| id)).collect();
     out.edges = w.edges.iter().map(|e| e.unwrap_or(0)).collect();
