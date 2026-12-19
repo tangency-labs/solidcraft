@@ -950,3 +950,65 @@ fn the_tolerance_is_checked_and_stored() {
     });
     assert_eq!(stored, Some(Some("0.001 mm".to_string())));
 }
+
+/// Issue #34068: a 100 x 100 x 4 floor with two 3 x 20 ribs and R2 root fillets along all four
+/// rib-floor roots bridges the fillets to sharp T-joints, matching the sharp panel's 14,400 mm²
+/// in 1 joined shell of 5 faces, recognising both end faces as covered rims, reporting the four
+/// bridged fillet faces in `completeness.bridged` and the build warning, and keeping stored face
+/// picks valid across rebuild.
+#[test]
+fn root_fillets_between_ribs_and_floor_bridge_to_sharp_t_joints() {
+    let mut s = design(&[
+        ("solid.box", json!({"length": 100, "width": 100, "height": 4, "center": [50, 50, 2], "body_name": "Panel"})),
+        ("solid.box", json!({"length": 3, "width": 100, "height": 20, "center": [30, 50, 14], "operation": "join", "targets": ["Panel"]})),
+        ("solid.box", json!({"length": 3, "width": 100, "height": 20, "center": [70, 50, 14], "operation": "join", "targets": ["Panel"]})),
+        ("solid.fillet", json!({"body": "Panel", "radius": "2 mm", "edges": [[28.5, 50, 4], [31.5, 50, 4], [68.5, 50, 4], [71.5, 50, 4]]})),
+    ]);
+    let (pairs, a) = analysed(&mut s, "Panel", json!({}));
+    assert_eq!(pairs.len(), 5, "{a}");
+    assert!(pairs.iter().all(|p| p.get("confidence").and_then(Value::as_str) == Some("high")), "{a}");
+    assert_eq!(leftovers_with(&a, "root_fillet"), 4, "{a}");
+    assert_eq!(a.pointer("/completeness/bridged").and_then(Value::as_u64), Some(4), "{a}");
+    assert_eq!(a.pointer("/completeness/uncovered").and_then(Value::as_array).map(Vec::len), Some(0), "{a}");
+    let tees = joints_of(&a, "t");
+    assert_eq!(tees.len(), 2, "{a}");
+
+    let (area, warning) = midsurface_area(&mut s, "Panel", json!({}));
+    assert!((area - 14400.0).abs() < 1e-3, "{area} against 14400.0");
+    assert!(warning.contains("4 root fillet faces") && warning.contains("bridged"), "{warning}");
+    let m = s.execute("inspect.measure", &json!({"bodies": ["Mid"]})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(m.pointer("/bodies/0/kernel/faces").and_then(Value::as_u64), Some(5), "{m}");
+    assert_eq!(m.pointer("/bodies/0/kernel/shells").and_then(Value::as_u64), Some(1), "{m}");
+
+    // Stored pair picks must lie on real B-rep faces so a full rebuild succeeds identically.
+    let rebuilt = s.execute("timeline.compute_all", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(rebuilt.get("errors").and_then(Value::as_u64), Some(0), "{rebuilt}");
+    s.refresh();
+    let state = s.model.state();
+    let mid = state.body("Mid").unwrap_or_else(|| panic!("no Mid after refresh"));
+    let rebuilt_area = solidcraft_kernel::measure(&mid.body).unwrap_or_else(|e| panic!("{e}")).area;
+    assert!((rebuilt_area - 14400.0).abs() < 1e-3, "{rebuilt_area}");
+}
+
+/// A root fillet whose walls are both confident, but whose sheets do not meet (here because a
+/// semicircular notch on the horizontal leg gives it a curved outline that `join_flat` does not
+/// move), must not be counted in `completeness.bridged` by `surface.midsurface_analyze` or
+/// claimed as bridged to a sharp joint in the build warning.
+#[test]
+fn root_fillet_whose_sheets_do_not_meet_is_reported_not_bridged() {
+    let mut s = design(&[
+        ("solid.box", json!({"length": 40, "width": 4, "height": 20, "center": [20, 2, 10], "body_name": "Bracket"})),
+        ("solid.box", json!({"length": 4, "width": 30, "height": 20, "center": [2, 15, 10], "operation": "join", "targets": ["Bracket"]})),
+        ("solid.fillet", json!({"body": "Bracket", "radius": "2 mm", "edges": [[4, 4, 10]]})),
+        ("solid.cylinder", json!({"radius": 3, "height": 6, "center": [40, 2, 10], "axis": [0, 1, 0], "operation": "cut", "targets": ["Bracket"]})),
+    ]);
+    let (pairs, a) = analysed(&mut s, "Bracket", json!({"max_thickness": "6 mm"}));
+    assert_eq!(pairs.len(), 2, "{a}");
+    assert_eq!(leftovers_with(&a, "root_fillet"), 1, "{a}");
+    assert_eq!(a.pointer("/completeness/bridged").and_then(Value::as_u64), None, "{a}");
+    let uncovered = a.pointer("/completeness/uncovered").and_then(Value::as_array).expect("uncovered array");
+    assert!(uncovered.iter().any(|u| u.get("why").and_then(Value::as_str).is_some_and(|w| w.contains("did not meet at a sharp joint"))), "{a}");
+    let (_, warning) = midsurface_area(&mut s, "Bracket", json!({"max_thickness": "6 mm"}));
+    assert!(!warning.contains("were bridged to sharp wall joints"), "{warning}");
+    assert!(warning.contains("did not meet at a sharp joint"), "{warning}");
+}

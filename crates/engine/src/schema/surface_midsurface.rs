@@ -246,6 +246,9 @@ pub struct MidsurfaceLeftover {
     /// The face's index in the body.
     pub face: usize,
     /// `rim` (the thin end of a paired wall, of any surface kind: accounted for),
+    /// `root_fillet` (a concave cylindrical root fillet between flat or drafted walls whose sharp
+    /// root corner was reconstructed for joining: accounted for in `completeness.bridged` when both
+    /// walls are built and their sheets meet at the sharp joint),
     /// `not_plane_or_cylinder` (a face neither a plane nor a cylinder that no face looks back at
     /// across material within reach),
     /// `out_of_range` (a face looks back, `gap` mm away, past `max_thickness`), `too_thin` (a face
@@ -271,7 +274,7 @@ pub struct MidsurfaceLeftover {
     /// For `too_steep`: the angle between the two faces, degrees.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<f64>,
-    /// For `rim`: the pairs (indices into `pairs`) whose walls hold it.
+    /// For `rim` and `root_fillet`: the pairs (indices into `pairs`) whose walls hold or bridge it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pairs: Vec<usize>,
 }
@@ -382,6 +385,10 @@ pub struct MidsurfaceUncovered {
     pub why: String,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// Where each face goes when the confident pairs are built.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MidsurfaceCompleteness {
@@ -391,6 +398,9 @@ pub struct MidsurfaceCompleteness {
     pub paired: usize,
     /// Faces that are the thin ends of those walls.
     pub rims: usize,
+    /// Concave root fillet faces whose built walls meet at a sharp joint (omitted when 0).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bridged: usize,
     /// Every other face, with its reason: nothing is left out silently.
     pub uncovered: Vec<MidsurfaceUncovered>,
 }
