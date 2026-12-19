@@ -4632,6 +4632,27 @@ impl Body {
         }
     }
 
+    /// A point of face `face_index` near `near` that keeps clear of the face's edges, so a pick
+    /// there finds the face alone (the nearest such point past an edge or a square corner): at
+    /// least `reach` from every edge of it but its seams, or less on a face narrower than twice
+    /// that ([`solidcore_ops::Body::face_point_clear_of_edges`]),
+    /// decided exactly on the face's surface, trims and edges, no mesh. `None` for a mesh body, an
+    /// index out of range, a point or reach that is not usable, and a face with no point clear
+    /// of its edges; `Err` for the kernel's failure.
+    pub fn face_point_clear_of_edges(&self, face_index: usize, near: Vec3, reach: f64) -> Result<Option<Vec3>> {
+        let Some(form) = self.ops_body() else { return Ok(None) };
+        let (body, order) = &*form;
+        if face_index >= self.face_count() {
+            return Ok(None);
+        }
+        match body.face_point_clear_of_edges(order, face_index, [near.x, near.y, near.z], reach) {
+            Ok(found) => Ok(found.map(|p| Vec3::new(p[0], p[1], p[2]))),
+            Err(solidcore_ops::Error::Argument) => Ok(None),
+            Err(e) if ops_stopped(&e) => Err(ops_failure("face point clear of edges", e)),
+            Err(e) => Err(KernelError::Failed(format!("face point clear of edges: {e}"))),
+        }
+    }
+
     /// The points of face `face`'s exact surface nearest each of `points`, in order: on the
     /// surface as it runs over the face's parameter box, not held to its trims, each searched from
     /// the middle of that box ([`solidcore_ops::face_surface::FaceSurface::closest_point`]); `None`
@@ -6081,37 +6102,12 @@ impl Body {
         })
     }
 
-    /// Contact with several tools, reusing this unchanged body's fine mesh
-    /// at each required tolerance.
+    /// The same certified contact query for each tool, using the pair's own reach.
     pub fn meets_each(&self, others: &[Body]) -> Result<Vec<bool>> {
         if others.len() > 1024 {
             return Err(KernelError::Invalid("too many contact tools".into()));
         }
-        self.require_brep("contact test")?;
-        let size = self.size();
-        let mut meshes = std::collections::HashMap::new();
-        let mut contacts = Vec::with_capacity(others.len());
-        for other in others {
-            other.require_brep("contact test")?;
-            let tol = (size.max(other.size()) * 1e-4).max(1e-6);
-            let gap = 2.0 * tol;
-            // The two meshes can each deviate from their exact box by the chord.
-            if exact_boxes_separate(self, other, gap + 2.0 * tol) {
-                contacts.push(false);
-                continue;
-            }
-            let key = tol.to_bits();
-            if !meshes.contains_key(&key) {
-                // Bound retained meshes even when hostile inputs request many tolerances.
-                if meshes.len() == 16 {
-                    meshes.clear();
-                }
-                meshes.insert(key, self.mesh(&MeshTolerance::chord(tol))?);
-            }
-            let mesh = meshes.get(&key).ok_or_else(|| KernelError::Internal("contact mesh disappeared".into()))?;
-            contacts.push(shell_groups::meshes_meet(mesh, &other.mesh(&MeshTolerance::chord(tol))?, gap)?);
-        }
-        Ok(contacts)
+        others.iter().map(|other| self.meets(other)).collect()
     }
 }
 
