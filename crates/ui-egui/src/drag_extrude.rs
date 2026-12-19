@@ -13,9 +13,14 @@ use egui::Pos2;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 
-use crate::SolveApp;
 use crate::dialogs::{Kind, planar_face};
 use crate::viewport::{Hit, Proj};
+use crate::{SolveApp, extrude_fields as fields, extrude_session as session};
+use solidcraft_manipulation::{Resolver, Sample, Snap};
+use solidcraft_ui_intent::{
+    InstanceEpoch, NodeId, NodeKind,
+    manipulation::{Candidate, Capture, Edit, ManipulationSet},
+};
 
 /// Screen distance the pointer must travel before a press counts as a pull.
 const START_PX: f32 = 6.0;
@@ -50,13 +55,14 @@ fn step_index(base: usize, dx: f32) -> usize {
 /// A press on a surface that may turn into a pull.
 #[derive(Clone, Debug)]
 pub struct Gesture {
+    view: u64,
     press: Pos2,
     sel: Sel,
     /// A point on the surface where it was pressed, and its unit normal.
     base: Vec3,
     normal: Vec3,
-    /// Where along the normal the press was: the distance is measured from here.
-    grab: f64,
+    /// Hold the camera that admitted the press, even before crossing the threshold.
+    projection: Proj,
     /// Extrude has started (the window is open and follows the pointer).
     started: bool,
     /// The step at the start (a ladder position) and the pointer's x there: sideways moves
@@ -68,9 +74,15 @@ pub struct Gesture {
     at: Pos2,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct State {
     gesture: Option<Gesture>,
+    pull: Option<Pull>,
+    pub(crate) controls: Option<crate::canvas::extrude::Controls>,
+    pub(crate) draft_face: Option<crate::canvas::extrude::DraftFace>,
+    pub(crate) draft_wall: Option<crate::canvas::extrude::DraftWall>,
+    /// Surface Extrude has no smart-distance state to cache its profile limits.
+    pub(crate) surface_radii: Option<(Vec<cad_values::Region2>, (f64, f64))>,
     /// The step of the last pull, shown in the window until it closes.
     last_step: Option<f64>,
 }
@@ -80,9 +92,25 @@ pub fn started(app: &SolveApp) -> bool {
     app.viewport.drag_extrude.gesture.as_ref().is_some_and(|g| g.started)
 }
 
+fn view(app: &SolveApp) -> u64 {
+    app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id)
+}
+
+/// Unfocused tiles see neutral input before the focused tile sees Up.
+/// Only the capturing view can settle its pull on an ordinary release.
+pub(crate) fn release(app: &mut SolveApp, released: bool) {
+    if let Some(g) = &app.viewport.drag_extrude.gesture {
+        if g.view == view(app) {
+            end(app, released);
+        } else if app.docs.views.get(g.view).is_none() {
+            end(app, false);
+        }
+    }
+}
+
 /// Note a press at `at` when it is on a planar face or a profile.
 pub fn press(app: &mut SolveApp, proj: &Proj, at: Pos2) {
-    app.viewport.drag_extrude.gesture = None;
+    end(app, false);
     if !app.preferences.direct_interaction {
         return;
     }
@@ -103,13 +131,14 @@ pub fn press(app: &mut SolveApp, proj: &Proj, at: Pos2) {
         }
         _ => return,
     };
-    let Some(grab) = crate::canvas::along(proj, at, base, normal) else { return };
+    let Some(_) = crate::canvas::along(proj, at, base, normal) else { return };
     app.viewport.drag_extrude.gesture = Some(Gesture {
+        view: view(app),
         press: at,
         sel,
         base,
         normal,
-        grab,
+        projection: *proj,
         started: false,
         step0: nearest_step(crate::canvas::snap_step(app.cam.half_height()) / step_scale(&app.session.doc)),
         x0: at.x,
@@ -119,7 +148,8 @@ pub fn press(app: &mut SolveApp, proj: &Proj, at: Pos2) {
 }
 
 /// Whether the move from the press to `p` is a pull: upward, or along the normal on screen.
-fn pulls(proj: &Proj, g: &Gesture, p: Pos2) -> bool {
+fn pulls(g: &Gesture, p: Pos2) -> bool {
+    let proj = &g.projection;
     let delta = p - g.press;
     if delta.length() < START_PX {
         return false;
@@ -136,10 +166,10 @@ fn pulls(proj: &Proj, g: &Gesture, p: Pos2) -> bool {
 }
 
 /// The pointer is at `p` with the button down.
-pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
-    let Some(mut g) = app.viewport.drag_extrude.gesture.clone() else { return };
+pub fn to(app: &mut SolveApp, p: Pos2) {
+    let Some(mut g) = app.viewport.drag_extrude.gesture.as_ref().filter(|g| g.view == view(app)).cloned() else { return };
     if !g.started {
-        if app.dialog.is_some() || !pulls(proj, &g, p) {
+        if app.dialog.is_some() || !pulls(&g, p) {
             return;
         }
         crate::viewport::select(app, Some(g.sel.clone()), false, false);
@@ -148,34 +178,102 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
             app.viewport.drag_extrude.gesture = None;
             return;
         }
+        let Ok(pull) = Pull::begin(app, &g) else {
+            session::cancel(app);
+            app.viewport.drag_extrude.gesture = None;
+            return;
+        };
+        app.viewport.drag_extrude.pull = Some(pull);
         g = Gesture { started: true, x0: p.x, ..g };
     }
     g.at = p;
     g.step = STEPS[step_index(g.step0, p.x - g.x0)] * step_scale(&app.session.doc);
-    let Some(v) = crate::canvas::along(proj, p, g.base, g.normal) else {
-        app.viewport.drag_extrude.gesture = Some(g);
+    let step = (!crate::tool_modifiers::manipulator_free()).then_some(g.step);
+    let Some(mut pull) = app.viewport.drag_extrude.pull.take() else { return };
+    if pull.update(app, g.projection, p, step).is_err() {
+        session::cancel(app);
+        app.viewport.drag_extrude.gesture = None;
         return;
-    };
-    let free = crate::tool_modifiers::manipulator_free();
-    let travelled = v - g.grab;
-    let travelled = if free { travelled } else { (travelled / g.step).round() * g.step };
+    }
     app.viewport.drag_extrude.last_step = Some(g.step);
-    let step = g.step;
     app.viewport.drag_extrude.gesture = Some(g);
-    let Some(Kind::Extrude { distance, direction, .. }) = app.dialog.as_mut().map(|d| &mut d.kind) else { return };
-    // A reversed extrude measures its distance against the normal.
-    let sign = if matches!(*direction, 1 | crate::dialogs::TWO_SIDES_REVERSED) { -1.0 } else { 1.0 };
-    let mm = travelled * sign;
-    *distance = if free {
-        crate::canvas::format_len(&app.session.doc, mm)
-    } else {
-        crate::canvas::format_len_drag(&app.session.doc, mm, step, app.preferences.length_decimals)
-    };
+    app.viewport.drag_extrude.pull = Some(pull);
 }
 
-/// The button is up: the window stays open for the user to adjust and confirm.
-pub fn end(app: &mut SolveApp) {
+// A press on a face isn't a grip. Start the same transaction with a
+// zero-based span only after the viewport has classified it as a pull.
+struct Pull {
+    instance: InstanceEpoch,
+    canvas: NodeId,
+    capture: Capture,
+    resolver: Resolver,
+    sequence: u64,
+    last: Candidate,
+    step: Option<f64>,
+}
+
+fn ray(proj: Proj, at: Pos2) -> Sample {
+    let (o, d) = proj.ray(at);
+    Sample::Ray { origin: [o.x, o.y, o.z], direction: [d.x, d.y, d.z] }
+}
+
+impl Pull {
+    fn begin(app: &mut SolveApp, g: &Gesture) -> Result<Self, String> {
+        let d = app.dialog.as_ref().ok_or("missing extrude")?;
+        let Kind::Extrude { direction, .. } = &d.kind else { return Err("missing extrude".into()) };
+        if fields::Slot::Distance.source(d).is_none() {
+            return Err("direct pull needs an editable distance".into());
+        }
+        let n = if matches!(*direction, 1 | crate::dialogs::TWO_SIDES_REVERSED) { -g.normal } else { g.normal };
+        let revision = session::revision(app);
+        let datum = fields::datum([g.base.x, g.base.y, g.base.z])?;
+        let node = fields::direct(revision, datum, [n.x, n.y, n.z])?;
+        let NodeKind::Canvas { data, fallback, .. } = &node.kind else { return Err("missing pull canvas".into()) };
+        let set = ManipulationSet::decode_canvas(&node.id, data, fallback)?;
+        let operation = fields::Slot::Distance.operation()?;
+        let last = Candidate::Span(0.);
+        let resolver = Resolver::begin(&set, &operation, last, ray(g.projection, g.press)).map_err(|e| e.to_string())?;
+        let instance = session::open(app, &node)?;
+        let capture = Capture { id: instance.instance, revision };
+        let pull = Self { instance, canvas: node.id, capture, resolver, sequence: 0, last, step: None };
+        pull.send(app, Edit::Begin { operation, capture })?;
+        Ok(pull)
+    }
+
+    fn send(&self, app: &mut SolveApp, edit: Edit) -> Result<(), String> {
+        if session::instance(app).as_ref() != Some(&self.instance) {
+            return Err("pull expired".into());
+        }
+        session::sink(app).post(edit.intent(self.instance.clone(), self.canvas.clone())?).map_err(|e| e.to_string())?;
+        session::flush(app, self.step)
+    }
+
+    fn update(&mut self, app: &mut SolveApp, projection: Proj, p: Pos2, step: Option<f64>) -> Result<(), String> {
+        let value = match self.resolver.resolve(ray(projection, p), step.map_or(Snap::Free, Snap::Step)) {
+            Ok(value) => value,
+            // A perspective ray can miss the usable part of the axis.
+            // Keep the last accepted sample and its sequence for release.
+            Err(solidcraft_manipulation::ResolveError::Unavailable) => return Ok(()),
+            Err(error) => return Err(error.to_string()),
+        };
+        self.sequence = self.sequence.checked_add(1).ok_or("pull sequence overflow")?;
+        self.step = step;
+        self.last = value;
+        self.send(app, Edit::Update { capture: self.capture, sequence: self.sequence, value })
+    }
+}
+
+/// Release settles just the input. Only OK applies the feature.
+pub fn end(app: &mut SolveApp, released: bool) {
     app.viewport.drag_extrude.gesture = None;
+    let Some(pull) = app.viewport.drag_extrude.pull.take() else { return };
+    let edit = match pull.sequence.checked_add(1) {
+        Some(sequence) if released && pull.sequence != 0 => Edit::Commit { capture: pull.capture, sequence, value: pull.last },
+        _ => Edit::Cancel { capture: pull.capture },
+    };
+    if pull.send(app, edit).is_err() {
+        session::cancel(app);
+    }
 }
 
 /// Forget the last pull's step once the window is gone.
@@ -194,7 +292,7 @@ pub fn step_note(app: &SolveApp) -> Option<String> {
 /// The ladder of steps beside the pointer while pulling: the one in use between its neighbours.
 /// It sits below the pointer, clear of the distance box at the arrow tip.
 pub fn show(app: &SolveApp, painter: &egui::Painter) {
-    let Some(g) = app.viewport.drag_extrude.gesture.as_ref().filter(|g| g.started) else { return };
+    let Some(g) = app.viewport.drag_extrude.gesture.as_ref().filter(|g| g.started && g.view == view(app)) else { return };
     let t = solidcraft_theme::Tokens::get();
     let scale = step_scale(&app.session.doc);
     let now = nearest_step(g.step / scale);
@@ -224,6 +322,92 @@ pub fn show(app: &SolveApp, painter: &egui::Painter) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_pull_crosses_the_threshold_once_and_measures_from_the_press() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", serde_json::json!({"plane":"XY","name":"Base"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", serde_json::json!({"p0":[0,0],"p1":[10,10]})).unwrap();
+        h.app.run("sketch.finish", serde_json::json!({})).unwrap();
+        h.frames(4);
+        let sketch = h.app.session.doc.find_feature("Base").unwrap().id;
+        let mut camera = h.app.cam.looking_from(Vec3::new(0., -1., 1.));
+        camera.distance = 100.;
+        camera.fov = 0.;
+        h.app.cam = camera;
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let base = Vec3::new(5., 5., 0.);
+        let at = proj.to_screen(base).unwrap();
+        let normal = Vec3::new(0., 0., 1.);
+        h.app.viewport.drag_extrude.gesture = Some(Gesture {
+            view: view(&h.app),
+            press: at,
+            sel: Sel::Profile { sketch, index: 0 },
+            base,
+            normal,
+            projection: proj,
+            started: false,
+            step0: nearest_step(1.),
+            x0: at.x,
+            step: 0.,
+            at,
+        });
+        let depth = h.app.session.undo.len();
+        let press = h.app.viewport.drag_extrude.gesture.clone().unwrap();
+        to(&mut h.app, at - egui::vec2(0., START_PX - 1.));
+        assert!(h.app.dialog.is_none());
+        // The live camera now looks down the normal. A downward move
+        // qualifies only in the frame that saw the press.
+        h.app.cam = camera.looking_from(Vec3::Z);
+        let below = proj.to_screen(base - normal * 12.).unwrap();
+        assert!(below.y > at.y);
+        to(&mut h.app, below);
+        assert!(started(&h.app));
+        assert_eq!(fields::Slot::Distance.value(h.app.dialog.as_ref().unwrap(), &h.app).unwrap(), -12.);
+        // A ray parallel to the axis has no location, but the next
+        // resolvable sample must continue this very same pull.
+        let parallel = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        h.app.viewport.drag_extrude.gesture.as_mut().unwrap().projection = parallel;
+        let sequence = h.app.viewport.drag_extrude.pull.as_ref().unwrap().sequence;
+        to(&mut h.app, below);
+        assert!(started(&h.app));
+        assert_eq!(h.app.viewport.drag_extrude.pull.as_ref().unwrap().sequence, sequence);
+        assert_eq!(fields::Slot::Distance.value(h.app.dialog.as_ref().unwrap(), &h.app).unwrap(), -12.);
+        h.app.viewport.drag_extrude.gesture.as_mut().unwrap().projection = proj;
+        for mm in [12., 18.] {
+            to(&mut h.app, proj.to_screen(base + normal * mm).unwrap());
+            assert!(started(&h.app));
+            let d = h.app.dialog.as_ref().unwrap();
+            assert!(!session::can_apply(&h.app, d));
+            assert_eq!(fields::Slot::Distance.value(d, &h.app).unwrap(), mm);
+        }
+        let owner = view(&h.app);
+        h.app.viewport.compass_view = Some(owner.wrapping_add(1));
+        to(&mut h.app, below);
+        release(&mut h.app, false);
+        assert!(started(&h.app));
+        assert_eq!(fields::Slot::Distance.value(h.app.dialog.as_ref().unwrap(), &h.app).unwrap(), 18.);
+        h.app.viewport.compass_view = Some(owner);
+        release(&mut h.app, true);
+        assert!(!started(&h.app));
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(session::can_apply(&h.app, d));
+        assert_eq!(fields::Slot::Distance.value(d, &h.app).unwrap(), 18.);
+        assert_eq!(h.app.session.undo.len(), depth);
+        let Kind::Extrude { all, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!() };
+        *all = true;
+        assert!(Pull::begin(&mut h.app, &press).is_err());
+        let d = h.app.dialog.as_mut().unwrap();
+        let Kind::Extrude { all, .. } = &mut d.kind else { panic!() };
+        *all = false;
+        d.extra.insert("to_next".into(), serde_json::json!(true));
+        assert!(Pull::begin(&mut h.app, &press).is_err());
+        let d = h.app.dialog.as_mut().unwrap();
+        d.extra.remove("to_next");
+        crate::dialogs::set_to_object(&mut d.inputs, &mut d.active, true);
+        assert!(Pull::begin(&mut h.app, &press).is_err());
+    }
 
     #[test]
     fn drag_steps_follow_design_units() {

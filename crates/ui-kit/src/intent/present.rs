@@ -11,6 +11,9 @@ pub use solidcraft_ui_intent as ui_intent;
 pub fn present(ui: &mut Ui, described: &Described, state: &mut PresentationState, sink: &IntentSink) {
     let _labels = solidcraft_ui_text::resolved_labels();
     let (state, focus_request) = state.module(&described.module, described.instance.instance);
+    // Keep an active editor's original revision through Live and on
+    // removal. Idle fields read the revision from this presentation.
+    state.attempts.retain(|id, _| state.edits.get(id).is_some_and(|e| e.focused) || state.drags.contains_key(id));
     state.measured.clear();
     state.widgets.clear();
     state.visible_rows.clear();
@@ -153,7 +156,18 @@ impl Presenter<'_> {
                         crate::text(ui, &title, crate::Text::Hint(node.id.as_str()));
                     }
                 }
-                NodeKind::Canvas { fallback, .. } => self.node(ui, fallback),
+                NodeKind::Canvas { kind, fallback, .. } => {
+                    if *kind == CanvasKind::ManipulationSet
+                        && let NodeKind::Group { children, .. } = &fallback.kind
+                    {
+                        for child in children {
+                            if let NodeKind::Value(value) = &child.kind {
+                                self.state.attempts.entry(child.id.clone()).or_insert(value.revision);
+                            }
+                        }
+                    }
+                    self.node(ui, fallback);
+                }
             }
         });
         self.state.measured.insert(node.id.clone(), modal_rect.unwrap_or(drawn.response.rect));

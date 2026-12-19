@@ -88,12 +88,26 @@ pub fn boxes_for(cmd: &str, n: usize) -> Vec<DimBox> {
     }
 }
 
-/// A locked box's value (mm or radians).
 /// Whether a value box holds a typed expression rather than a cursor preview or an emptied field (#28157).
 pub(crate) fn is_typed(b: &DimBox) -> bool {
     b.locked && !b.value.trim().is_empty()
 }
 
+/// Keyboard focus belongs to one field. Committed expressions stay
+/// emphasized when Tab moves on. The cursor preview never gains a lock
+/// by being painted as the current field.
+fn emphasis(b: &DimBox, focused: bool) -> solidcraft_ui_intent::manipulation::selection::Emphasis {
+    use solidcraft_ui_intent::manipulation::selection::Emphasis;
+    if focused {
+        Emphasis::Chosen
+    } else if is_typed(b) {
+        Emphasis::Active
+    } else {
+        Emphasis::Passive
+    }
+}
+
+/// A locked box's value (mm or radians).
 fn locked(app: &SolveApp, t: &Tool, label: &str) -> Option<f64> {
     let b = t.dims.iter().chain(&t.dim_history).find(|b| b.label == label && is_typed(b))?;
     crate::length_input::eval_optional(&app.session.doc, definition(&b.value).map_or(b.value.as_str(), |(_, rhs)| rhs), b.kind)?
@@ -1264,7 +1278,12 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
         Container::new(ui.ctx(), Surface::Canvas).area(egui::Id::unique(("sc_dim_area", i))).fixed_pos(pos).order(egui::Order::Background).show(
             ui.ctx(),
             |ui| {
-                let fill = if is_typed(b) { tk.accent_soft } else { tk.panel };
+                use solidcraft_ui_intent::manipulation::selection::Emphasis;
+                let fill = match emphasis(b, has_focus || (focus && i == 0)) {
+                    Emphasis::Chosen if is_typed(b) => tk.accent_soft,
+                    Emphasis::Active => tk.panel.lerp_to_gamma(tk.accent_soft, 0.6),
+                    Emphasis::Chosen | Emphasis::Passive => tk.panel,
+                };
                 Container::show_backing(ui, field_frame.fill(fill), |ui| {
                     let r = crate::ui_kit::placement_field(ui, id, &mut text, b.label);
                     // A completion gets first use of forward Tab. Shift+Tab always moves back;

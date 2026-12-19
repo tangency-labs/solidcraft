@@ -1555,6 +1555,15 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(crate::timeline::naming_profile_sketch(app, profile, sketch));
         let values = sketch.is_some() || feature.is_some_and(|f| !crate::feature_dims::inputs(app, f).is_empty());
         v.push(act("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({ "sketch": sketch, "feature": feature })).on(values));
+        if app.viewport.edit_dimensions.is_some() || app.viewport.edit_feature.is_some() {
+            let screen = app.viewport.screen_dimensions;
+            v.push(
+                act("ui.alignDimensionText", tr!("ui.align_dimension_text"), "dimension")
+                    .checked(!screen && app.viewport.align_dimension_text)
+                    .off_because(screen.then(|| tr!("ui.dimension_alignment_screen_tip").to_owned())),
+            );
+            v.push(act("ui.screenDimensions", tr!("ui.screen_dimensions"), "dimension").checked(app.viewport.screen_dimensions));
+        }
         v.push(act("ui.lookAt", "Look At", "lookat").on(sel.iter().any(|s| planar(&s))));
         let marked = matches!(sel, [Sel::Face { body, index, .. }] if crate::print_face_ui::is_print_face(app, body, *index));
         v.push(cmd(app, "body.print_face", if marked { "Clear Print Face" } else { "Print Face" }).on(one_flat));
@@ -1601,8 +1610,9 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         }
         v.push(cmd(app, "select.boundary", "Select Boundary"));
         v.push(cmd(app, "inspect.measure", "Measure"));
-        // What cannot act on these faces is left out; Repeat stays, greyed (#28162).
-        v.retain(|i| i.enabled || i.is_sep() || i.id == "ui.repeat");
+        // Hide actions that cannot act on these faces. Keep Repeat (#28162) and the alignment
+        // option so its hint explains why screen projection temporarily disables it.
+        v.retain(|i| i.enabled || i.is_sep() || matches!(i.id.as_str(), "ui.repeat" | "ui.alignDimensionText"));
     } else if has(|s| matches!(s, Sel::Edge { .. })) {
         let body = sel.iter().find_map(|s| if let Sel::Edge { body, .. } = s { Some(body.clone()) } else { None }).unwrap_or_default();
         v.push(cmd(app, "solid.fillet", "Fillet"));

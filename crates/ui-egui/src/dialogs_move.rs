@@ -11,6 +11,7 @@
 //! angle starts over (`bake_turn`).
 
 use crate::dialogs::tool_body::{ToolBody, render};
+pub use crate::move_session::exact_pair;
 use crate::selection::SelectionExt as _;
 use crate::tool_form::Field;
 use cad_geom::det::DetMath;
@@ -1767,6 +1768,11 @@ pub fn handle_value_field(d: &Dialog, handle: crate::gizmo::Handle) -> Option<us
 }
 
 pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
+    apply_drag(app, d, g, false);
+}
+
+/// Exact pair entry shares drag constraints, but has no pixel snap step.
+pub(crate) fn apply_drag(app: &SolveApp, d: &mut Dialog, g: Drag, exact: bool) {
     let move_constraint = constraint(app, d);
     if !move_constraint.allows_values() {
         return;
@@ -1774,7 +1780,16 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
     show_handle_value(d, g.handle);
     let snapshot = |d: &mut Dialog| {
         let Kind::Move { x, y, z, rx, ry, rz, .. } = &d.kind else { return };
-        let v = [len(app, x), len(app, y), len(app, z), ang(app, rx), ang(app, ry), ang(app, rz)].map(|r| r.unwrap_or(0.0));
+        let mut v = [len(app, x), len(app, y), len(app, z), ang(app, rx), ang(app, ry), ang(app, rz)].map(|r| r.unwrap_or(0.0));
+        // A limited grip starts at the displayed stop. An inward drag
+        // must immediately move away from it even if the text exceeds it.
+        if let MoveConstraint::SingleJoint(j) = &move_constraint {
+            for (value, dof) in v.iter_mut().zip(j.free_translate.into_iter().chain(j.free_rotate)) {
+                if let Some(i) = dof {
+                    *value = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, i, *value);
+                }
+            }
+        }
         d.extra.insert("drag0".into(), json!(v));
         d.extra.insert("drag0_fields".into(), json!([x, y, z]));
     };
@@ -1799,7 +1814,9 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
     let v0: [f64; 6] = d.extra.get("drag0").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
     let f0: Option<[String; 3]> = d.extra.get("drag0_fields").and_then(|v| serde_json::from_value(v.clone()).ok());
     let fmt_drag = |mm: f64| {
-        if crate::tool_modifiers::manipulator_free() {
+        if exact {
+            crate::length_input::exact_model(&app.session.doc, mm)
+        } else if crate::tool_modifiers::manipulator_free() {
             crate::length_input::model(&app.session.doc, mm)
         } else {
             crate::canvas::format_len_triad_drag(
@@ -1813,10 +1830,9 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
     let Kind::Move { x, y, z, rx, ry, rz, .. } = &mut d.kind else { return };
     match (g.change, &move_constraint) {
         (Change::Translate(t), MoveConstraint::SingleJoint(j)) => {
-            let proj = |axis: Vec3| t.x * axis.x + t.y * axis.y + t.z * axis.z;
             for (i, (slot, free)) in [x, y, z].into_iter().zip(j.free_translate).enumerate() {
                 let Some(idx) = free else { continue };
-                let delta = proj(j.frame[i]);
+                let delta = cad_geom::vector::dot(t.into(), j.frame[i].into());
                 if !crate::canvas::handle_moves_axis(g.handle, i) || delta == 0.0 {
                     if let Some(orig) = f0.as_ref().map(|f| &f[i])
                         && slot != orig
@@ -1827,7 +1843,15 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
                 }
                 let requested = v0[i] + delta;
                 let clamped = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, requested);
-                *slot = if clamped != requested { crate::length_input::model(&app.session.doc, clamped) } else { fmt_drag(clamped) };
+                // The shared resolver may have reached the exact stop
+                // before this reducer sees the drag. Display rounding must
+                // not turn a non-grid limit back into an interior value.
+                let at_stop = j.limits.get(idx).copied().flatten().is_some_and(|(lo, hi)| {
+                    let base = j.base_values.get(idx).copied().unwrap_or_default();
+                    let delta = |stop: f64| if j.as_b { stop - base } else { base - stop };
+                    clamped == delta(lo) || clamped == delta(hi)
+                });
+                *slot = if at_stop || clamped != requested { crate::length_input::exact_model(&app.session.doc, clamped) } else { fmt_drag(clamped) };
             }
         }
         (Change::Rotate { axis, angle }, MoveConstraint::SingleJoint(j)) => {
@@ -1836,7 +1860,7 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
                 && let Some(slot) = [rx, ry, rz].into_iter().nth(i)
                 && turning
             {
-                let d_val = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, gizmo::within_turn(v0[3 + i] + angle));
+                let d_val = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, v0[3 + i] + angle);
                 *slot = deg(d_val);
             }
         }

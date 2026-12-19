@@ -1417,6 +1417,12 @@ impl Dialog {
         dense::command(&self.kind)
     }
 
+    /// Footer, keyboard and queued OK all consult the same draft owners.
+    /// Re-evaluate at dispatch because input can settle during this frame.
+    fn manipulations_ready(&self, app: &SolveApp) -> bool {
+        crate::extrude_session::can_apply(app, self) && crate::move_session::can_apply(app, self) && crate::joint_session::can_apply(app, self)
+    }
+
     /// The value box that has, or last had, the keyboard.
     pub(crate) fn value_focus(&self) -> Option<egui::Id> {
         self.value_focus
@@ -7774,6 +7780,18 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // Editors can consume Escape while dropping focus. Keep the press for the command's
     // late cancellation handler; escape_routed_here still gives overlays first refusal.
     let escape_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(ctx) && !crate::ui_kit::Menu::any_open(ctx);
+    if escape_routed_here
+        && escape_pressed
+        && !app.esc_handled
+        && (crate::canvas::extrude::cancel_gesture(app) || crate::joint_handles::offsets::cancel(app))
+    {
+        // Cancelling a detached draft must also revoke an earlier OK
+        // queued while the operation check was still pending.
+        if let Some(dialog) = &mut app.dialog {
+            dialog.op_auto.ok_waiting = None;
+        }
+        app.esc_handled = true;
+    }
     // A click in the view's corner is for the dialog open this frame, or for none.
     let corner = app.viewport.corner.take();
     app.viewport.corner_ok = false;
@@ -7925,7 +7943,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         accept: (!ok_label.is_empty()).then_some(ok_label),
         cancel: close_label,
         secondary: (if weld { Some("ui.weld.new_bead") } else { repeatable.then_some("Apply") }).map(SecondaryAction::ApplyAndContinue),
-        valid,
+        valid: valid && d.manipulations_ready(app),
         applying: app.applying.is_some(),
     };
     let ok_enabled = actions.can_accept();
@@ -8216,6 +8234,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         && !report_active
         && !moved_on
         && enter_applies
+        && d.manipulations_ready(app)
         && app.applying.is_none()
         && (enter || canvas_enter || (enter_free && nothing_focused) || confirm)
     {
@@ -8282,8 +8301,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         crate::preview::decide_mirror_operation(app, &mut d);
     }
     // A window still choosing its operation applies once its check is in (#6901).
-    let ok = crate::op_auto::hold_ok(&mut d, ok, &mut apply_again, cancel);
-    if ok && !cancel && app.applying.is_none() {
+    let ready = d.manipulations_ready(app);
+    let ok = crate::op_auto::hold_ok(&mut d, ok && ready, &mut apply_again, cancel, ready);
+    if ready && ok && !cancel && app.applying.is_none() {
         d.repeat_after_apply = apply_again;
         // Only components picked, not moved, and Capture All Positions unticked: nothing to do.
         let nothing_to_run = crate::dialogs_move::nothing_to_run(app, &d);
@@ -8941,7 +8961,7 @@ pub(crate) fn roll_marker(app: &mut SolveApp, marker: Option<usize>) -> Result<(
 pub(crate) const TO_OBJECT: &str = "To Object";
 /// `Dialog::extra` key: an edited Revolve's To Object shown as a point, and the `to` that keeps it.
 const REVOLVE_TO_FACE: &str = "revolve_to_face";
-const FROM_OBJECT: &str = "From Object";
+pub(crate) const FROM_OBJECT: &str = "From Object";
 /// The pick input the second side of Two Sides adds when its extent is To Object.
 pub(crate) const TO_OBJECT2: &str = "ui.extrude_to_object_2";
 
@@ -10793,7 +10813,7 @@ pub(crate) fn reversible(command: &str) -> bool {
 
 /// The commands (id, parameters) a dialog's OK runs. A window with Target Bodies sends what the
 /// box holds with each command that takes an operation ([`targets::put`]).
-fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, String> {
+pub(crate) fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, String> {
     dialog_commands_for(app, d, false)
 }
 

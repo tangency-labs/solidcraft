@@ -1383,7 +1383,12 @@ fn canvas_value_fields_grow_with_an_expression_up_to_three_times_their_width() {
                     ui.horizontal(|ui| {
                         let id = ui.scope_id().with(case);
                         rect = match case {
-                            "canvas" => canvas_value_field(ui, id, &mut value, false, "").rect,
+                            "canvas" => {
+                                let reserved = canvas_value_width(ui, &value);
+                                let field = canvas_value_field(ui, id, &mut value, false, "").rect;
+                                assert!((field.width() - reserved).abs() <= 1.0, "reserved {reserved}, rendered {field:?}");
+                                field
+                            }
                             _ => placement_field(ui, id, &mut value, "").rect,
                         };
                     });

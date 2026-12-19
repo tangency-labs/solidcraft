@@ -12,6 +12,7 @@ pub struct PresentationState {
 pub(super) struct ModuleState {
     epoch: u64,
     pub edits: HashMap<NodeId, Edit>,
+    pub attempts: HashMap<NodeId, u64>,
     pub widgets: HashMap<NodeId, egui::Id>,
     pub measured: HashMap<NodeId, egui::Rect>,
     pub open_menus: HashSet<NodeId>,
@@ -33,6 +34,8 @@ pub(super) struct Edit {
     pub revision: u64,
     pub buffer: String,
     pub original: Option<super::intent::ValueData>,
+    /// Live previews may advance the draft revision without ending the attempt.
+    pub live_attempt: bool,
     // egui keeps both the caret range and the active IME region in this object.
     pub editor: egui::text_edit::TextEditState,
     pub focused: bool,

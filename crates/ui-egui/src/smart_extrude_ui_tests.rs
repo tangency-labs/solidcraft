@@ -435,3 +435,66 @@ fn the_extrude_options_show_their_labels_whole() {
         }
     }
 }
+
+#[test]
+fn direct_pull_waits_for_real_input_after_blocked_release() {
+    let mut h = Harness::new();
+    h.app.preferences.direct_interaction = true;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+    h.settle();
+    let [a, b] = [10, 12].map(|z| h.at(&json!({"world":[10,10,z]})).unwrap()).map(|[x, y]| egui::pos2(x as f32, y as f32));
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.frame_with(vec![egui::Event::PointerMoved(a)]);
+    h.frame_with(vec![button(a, true)]);
+    h.frame_with(vec![egui::Event::PointerMoved(b)]);
+    h.frame_with(vec![egui::Event::PointerMoved(b)]);
+    assert!(crate::drag_extrude::started(&h.app));
+    let old = crate::ui_kit::input_blocked();
+    crate::ui_kit::set_input_blocked(true);
+    h.frame_with(vec![button(b, false)]);
+    let paused = crate::drag_extrude::started(&h.app);
+    crate::ui_kit::set_input_blocked(old);
+    assert!(paused);
+    h.frames(2);
+    assert!(!crate::drag_extrude::started(&h.app));
+    assert!(crate::extrude_session::can_apply(&h.app, h.app.dialog.as_ref().unwrap()));
+}
+
+/// The face pick and Press Pull use the desktop harness. Simulated input
+/// starts at the same zero-distance datum as the accepted direct pull.
+#[test]
+fn simulated_pilot_direct_pull_starts_at_zero_and_preserves_cancel() {
+    use crate::extrude_fields as fields;
+    use crate::extrude_session as edit;
+    use crate::test_support::replay;
+    use solidcraft_manipulation::SpanMap;
+    use solidcraft_ui_intent::manipulation::Candidate;
+
+    let mut h = box_with_top_extrude(true);
+    let history = h.app.session.undo.len();
+    let before = volume(&h);
+    let commands = replay::scalar(
+        &mut h.app,
+        fields::Slot::Distance.operation().unwrap(),
+        Candidate::Span(18.),
+        |app| {
+            let datum = fields::datum([10., 10., 10.]).unwrap();
+            let canvas = fields::direct(edit::revision(app), datum, [0., 0., 1.]).unwrap();
+            let instance = edit::open(app, &canvas).unwrap();
+            replay::Session { canvas, instance, sink: edit::sink(app), map: SpanMap::new(1., 0.).unwrap() }
+        },
+        |app| edit::flush(app, None),
+        edit::can_apply,
+    );
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(fields::Slot::Distance.value(d, &h.app).unwrap(), 18.);
+    assert_eq!(crate::dialogs::apply_commands(&h.app, d).unwrap(), commands);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.undo.len(), history + 1);
+    assert!((volume(&h) - before - 20. * 20. * 18.).abs() < 1e-6);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!((volume(&h) - before).abs() < 1e-6);
+}

@@ -32,8 +32,7 @@ pub struct Drag {
     /// The point grabbed, in the placement's own coordinates.
     local: Vec3,
     /// The plane the pointer moves the point in: through where it was grabbed, facing the view.
-    origin: Vec3,
-    normal: Vec3,
+    plane: crate::gizmo::ViewDrag,
     /// What Escape goes back to (`edit.checkpoint`).
     checkpoint: Option<u64>,
     /// The drag's undo step is on top of the history (it went in with the first frame that
@@ -190,9 +189,9 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     // In Assemble mode the grabbed face's points snap to the other parts' (`assemble_snap`).
     let snap = Some(Arc::new(crate::assemble_snap::gather(app, &path, &group, &body, face, at)));
     let ghost = Arc::new(moving_bodies(app, &path, &group));
+    let Some(plane) = crate::gizmo::ViewDrag::begin(proj, p, at) else { return false };
     let checkpoint = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|r| r["checkpoint"].as_u64());
-    app.viewport.occurrence_drag =
-        Some(Drag { path, local, origin: at, normal: proj.ray(p).1, checkpoint, step: None, snap, snapped: None, flush: None, ghost });
+    app.viewport.occurrence_drag = Some(Drag { path, local, plane, checkpoint, step: None, snap, snapped: None, flush: None, ghost });
     true
 }
 
@@ -236,12 +235,8 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
         end(app);
         return;
     }
-    let (o, dir) = proj.ray(p);
-    let facing = dir.dot(d.normal);
-    if facing.abs() < 1e-9 {
-        return;
-    }
-    let mut target = o + dir * ((d.origin - o).dot(d.normal) / facing);
+    let Some(mut target) = d.plane.target(proj, p) else { return };
+    let dir = proj.ray(p).1;
     let Ok(placement) = app.session.occurrence_placement(&d.path) else {
         end(app);
         return;
