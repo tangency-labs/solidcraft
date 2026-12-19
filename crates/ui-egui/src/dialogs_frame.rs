@@ -1195,7 +1195,7 @@ fn read_override(o: &Value) -> Option<frame::CornerOverride> {
 /// ([`set_corners`]). `frame`, `skip` and `labels` as [`corner_rows`] shows a row's type. True when Enter was pressed
 /// in the Gap.
 fn corners_together(
-    ui: &mut egui::Ui,
+    host: &mut impl ToolBody,
     m: &mut Member,
     picks: &[Sel],
     (frame, skip, labels): (usize, usize, &[&str]),
@@ -1217,16 +1217,12 @@ fn corners_together(
     let was = same(rows.iter().map(|o| o.coped.unwrap_or(frame_coped).to_string()).collect()).as_deref() == Some("true");
     let mut on = was;
     let can = frame != NONE && rows.iter().any(|o| override_flips(override_type(o.corner, frame)));
-    let enter = ui
-        .scope_builder(egui::UiBuilder::new().id_salt("frame_corners_together"), |ui| {
-            choice_row(ui, &title, "frame_corners_together", &mut chosen, &options);
-            let enter = hint_row(ui, "Gap", &mut gap, frame_gap);
-            form_row(ui, "Coped", |ui| {
-                ui.add_enabled_ui(can, |ui| check(ui, &mut on));
-            });
-            enter
-        })
-        .inner;
+    let fields = vec![
+        Field::choice("type", "Corner Type", &mut chosen, &options),
+        Field::expr("gap", "Gap", &mut gap, frame_gap),
+        Field::toggle("coped", "Coped", &mut on).enabled(can),
+    ];
+    let enter = render(host, [Field::reference_card("frame_corners_together", &title, "frame_member", true, fields)]);
     let corner = (chosen != before && chosen < labels.len()).then_some(chosen + skip);
     set_corners(m, picks, corner, (gap != typed).then_some(gap.as_str()), (on != was).then_some(on));
     enter
@@ -1279,7 +1275,7 @@ fn corner_rows(host: &mut impl ToolBody, d: &mut Dialog, lit: Option<usize>, cro
     // Two or more picked corners (not crossings, which have only Flip): one type, gap and Coped for them all.
     let together: Vec<Sel> = picks.iter().enumerate().filter(|(n, _)| !crossings.get(*n).copied().unwrap_or(false)).map(|(_, p)| p.clone()).collect();
     if together.len() >= 2 {
-        enter |= corners_together(ui, m, &together, (frame, skip, &labels), (frame_coped, &frame_gap));
+        enter |= corners_together(host, m, &together, (frame, skip, &labels), (frame_coped, &frame_gap));
     }
     let mut drop = None;
     for (n, pick) in picks.iter().enumerate() {

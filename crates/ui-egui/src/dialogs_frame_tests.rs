@@ -2028,8 +2028,7 @@ fn an_edit_shows_the_corner_settings_and_overrides() {
 /// default one the card scrolls, and its OK and Cancel lie over the last rows.
 fn tall_harness() -> crate::scenario::Harness {
     let mut h = crate::scenario::Harness::new();
-    // Tall enough for every row of a frame with corner overrides, Offset A and B included.
-    h.call("ui.resize", json!({"width": 1600, "height": 1800}));
+    h.call("ui.resize", json!({"width": 1600, "height": 1400}));
     h.app.home.open = false;
     h
 }
@@ -2829,7 +2828,7 @@ fn coped_is_a_tick_box_beside_fit_ends() {
     // Each override card offers its own Coped, under the card's header.
     let boxes = h.widgets("Coped");
     let [_, card] = h.widget("Corner 1").unwrap();
-    assert_eq!(boxes.len(), 3, "the frame's Coped and one per corner: {boxes:?}");
+    assert_eq!(boxes.len(), 4, "the frame's Coped, All 2 corners' and one per corner: {boxes:?}");
     assert!(boxes.iter().any(|&[bx, by]| by > card && [bx, by] != [x, y]), "Corner 1's own Coped under {card}: {boxes:?}");
     member(h.app.dialog.as_mut().unwrap()).corner = corner_type("none");
     h.frames(2);
