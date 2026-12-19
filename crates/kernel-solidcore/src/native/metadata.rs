@@ -40,6 +40,9 @@ fn segment(s: &Seg2) -> Result<w::Segment> {
             }
             w::Segment::Bezier { points: p.get(..count).ok_or_else(|| invalid("Bezier count"))?.iter().copied().map(point2).collect() }
         }
+        // The version-one record has no weighted piece above degree 2: the body is not cached
+        // (a cache miss, rebuilt from its history on load), never a failed save.
+        Seg2::Rational { .. } => return Err(invalid("a rational segment above degree 2 has no version-one record")),
     })
 }
 fn load_segment(s: w::Segment) -> Result<Seg2> {

@@ -549,39 +549,6 @@ fn rational_controls(aff: Aff, n: u8, p: &[[f64; 2]; 10], w: &[f64; 10]) -> (Vec
         .unzip()
 }
 
-/// `C(n, k)` for `n` at most 16: exact, each step an integer below `2^53`.
-fn binomial(n: usize, k: usize) -> f64 {
-    if k > n {
-        return 0.0;
-    }
-    (0..k.min(n - k)).fold(1.0, |v, i| v * (n - i) as f64 / (i + 1) as f64)
-}
-
-/// The numerator `N = A' W - A W'` of the derivative of `A / W` (degree `p`, both in Bernstein
-/// form), in Bernstein form of degree `2p - 2`. From `B_i' = B_i (i / t - (p - i) / (1 - t))`,
-/// `B_i' B_j - B_i B_j' = (i - j) B_i B_j / (t (1 - t))`, and `B_i B_j / (t (1 - t)) = C(p, i)
-/// C(p, j) / C(2p - 2, i + j - 1) B_(i+j-1)^(2p-2)` for `1 <= i + j <= 2p - 1`; pairing `(i, j)`
-/// with `(j, i)`, `N_k = Σ_(i > j, i + j = k + 1) (i - j) C(p, i) C(p, j) / C(2p - 2, k) (A_i
-/// W_j - A_j W_i)`. Its sign is the sign of the derivative wherever `W > 0`.
-fn rational_derivative_numerator(a: &[f64], w: &[f64]) -> Vec<f64> {
-    let p = a.len().min(w.len()).saturating_sub(1);
-    if p == 0 {
-        return Vec::new();
-    }
-    let m = 2 * p - 2;
-    (0..=m)
-        .map(|k| {
-            let sum: f64 = (0..=p)
-                .filter_map(|i| {
-                    let j = (k + 1).checked_sub(i).filter(|&j| j < i)?;
-                    let (ai, aj, wi, wj) = (a.get(i)?, a.get(j)?, w.get(i)?, w.get(j)?);
-                    Some((i - j) as f64 * binomial(p, i) * binomial(p, j) * (ai * wj - aj * wi))
-                })
-                .sum();
-            sum / binomial(m, k)
-        })
-        .collect()
-}
 
 fn eval_conic(sa: f64, sapex: f64, sb: f64, w: f64, t: f64) -> f64 {
     let u = 1.0 - t;
@@ -628,7 +595,7 @@ fn critical_times(seg: &ProfileSeg, aff: Aff) -> Vec<f64> {
         // positive weights: no pole, the extremes are the derivative numerator's roots
         ProfileSeg::Rational { n, p, w } => {
             let (a, k) = rational_controls(aff, n, &p, &w);
-            push_roots(&rational_derivative_numerator(&a, &k), &mut ts);
+            push_roots(&cad_geom::rational_piece::quotient_slope(&a, &k).0, &mut ts);
         }
     }
     ts.retain(|t| t.is_finite() && (0.0..=1.0).contains(t));

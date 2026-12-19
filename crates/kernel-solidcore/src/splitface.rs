@@ -486,6 +486,11 @@ fn beziers(s: &Seg2) -> Result<Vec<(Vec<Vec2>, Vec<f64>)>> {
             let w = vec![1.0; pts.len()];
             vec![(pts, w)]
         }
+        Seg2::Rational { n, p, w } => {
+            let k = usize::from(n);
+            let (pts, w) = p.get(..=k).zip(w.get(..=k)).ok_or_else(|| invalid("rational degree"))?;
+            vec![(pts.to_vec(), w.to_vec())]
+        }
     })
 }
 

@@ -770,6 +770,14 @@ fn pieces(rng: &mut Rng, n: usize, tol: f64) -> Vec<(Seg2, Vec<usize>)> {
                     }
                     Seg2::Bezier { n, p: q }
                 }
+                Seg2::Rational { n, p, w } => {
+                    let (mut q, mut v) = (p, w);
+                    for k in 0..=usize::from(n) {
+                        q[k] = near(rng, p[usize::from(n) - k]);
+                        v[k] = w[usize::from(n) - k];
+                    }
+                    Seg2::Rational { n, p: q, w: v }
+                }
             };
             out.push((back, vec![k + 1]));
         }

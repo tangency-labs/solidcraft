@@ -251,6 +251,12 @@ fn bezier_form(s: &Seg2) -> Result<Option<Vec<(Vec2, f64)>>> {
             }
             p.iter().take(usize::from(*n) + 1).map(|p| (*p, 1.)).collect()
         }
+        Seg2::Rational { n, p, w } => {
+            if usize::from(*n) > MAX_BEZIER_DEGREE {
+                return Err(invalid("gusset support edge's Bézier degree is past 9"));
+            }
+            p.iter().zip(w).take(usize::from(*n) + 1).map(|(p, w)| (*p, *w)).collect()
+        }
         Seg2::Line { .. } | Seg2::Arc { .. } => return Ok(None),
     };
     if control.iter().any(|(p, w)| !p.is_finite() || !w.is_finite() || *w <= 0.) {

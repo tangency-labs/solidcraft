@@ -154,6 +154,56 @@ pub fn chords(n: u8, p: &[Vec2; MAX_BEZIER_CTRL], w: &[f64; MAX_BEZIER_CTRL], to
     (d2 / (8.0 * tol)).sqrt()
 }
 
+/// The weights `w` (degree `n = w.len() - 1`, all positive) reparametrised so that both end
+/// weights are 1, the curve unchanged: `w_i' = w_i r^i / w_0` with `r = (w_0 / w_n)^(1/n)` (the
+/// rational Bézier's Möbius reparametrisation scales `w_i` by `r^i`, and a common factor
+/// changes nothing), so `w_0' = 1` and `w_n' = w_n (w_0 / w_n) / w_0 = 1`. `None` for fewer than
+/// two weights or one that is not positive and finite.
+pub fn end_weights_one(w: &[f64]) -> Option<Vec<f64>> {
+    let (&first, &last) = (w.first()?, w.last()?);
+    let n = w.len().checked_sub(1).filter(|n| *n > 0)?;
+    if !w.iter().all(|k| k.is_finite() && *k > 0.0) {
+        return None;
+    }
+    let r = (first / last).powf(1.0 / n as f64);
+    let out: Vec<f64> = w.iter().enumerate().map(|(i, k)| if i == 0 || i == n { 1.0 } else { k * r.powi(i as i32) / first }).collect();
+    out.iter().all(|k| k.is_finite() && *k > 0.0).then_some(out)
+}
+
+/// The numerator `N = A' W - A W'` of the derivative of the scalar quotient `A / W`, `A` and `W`
+/// given by their Bernstein coefficients of one degree `p` (`a` and `w`), as Bernstein
+/// coefficients of degree `2p - 2`; and the size of the terms each was summed from (for its
+/// rounding). Its sign is the quotient's slope's wherever `W > 0`, so its roots are where a
+/// coordinate of a rational piece (`a_i = w_i x_i`) turns. From `B_i' = B_i (i / t - (p - i) /
+/// (1 - t))`, `B_i' B_j - B_i B_j' = (i - j) B_i B_j / (t (1 - t))`, and `B_i B_j / (t (1 - t)) =
+/// C(p, i) C(p, j) / C(2p - 2, i + j - 1) B_(i+j-1)` for `1 <= i + j <= 2p - 1`; pairing `(i, j)`
+/// with `(j, i)`, `N_k = Σ_(i > j, i + j = k + 1) (i - j) C(p, i) C(p, j) / C(2p - 2, k) (a_i
+/// w_j - a_j w_i)`. Empty for a degree below 1 or lengths that differ.
+pub fn quotient_slope(a: &[f64], w: &[f64]) -> (Vec<f64>, f64) {
+    let p = a.len().saturating_sub(1);
+    if p == 0 || a.len() != w.len() {
+        return (Vec::new(), 0.0);
+    }
+    let m = 2 * p - 2;
+    let mut size = 0.0f64;
+    let coefficients = (0..=m)
+        .map(|k| {
+            let (mut sum, mut mag) = (0.0, 0.0);
+            for i in 0..=p {
+                let Some(j) = (k + 1).checked_sub(i).filter(|&j| j < i) else { continue };
+                let (Some(ai), Some(aj), Some(wi), Some(wj)) = (a.get(i), a.get(j), w.get(i), w.get(j)) else { continue };
+                let factor = (i - j) as f64 * binom(p, i) * binom(p, j);
+                sum += factor * (ai * wj - aj * wi);
+                mag += factor * ((ai * wj).abs() + (aj * wi).abs());
+            }
+            let c = binom(m, k);
+            size = size.max(mag / c);
+            sum / c
+        })
+        .collect();
+    (coefficients, size)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,5 +278,48 @@ mod tests {
         let area = std::f64::consts::FRAC_PI_4 * 100.0;
         // Green's term of the arc: the quarter disc's area (the chords from the origin add none).
         assert!((s.area_term() - area).abs() < 1e-9 * area, "{}", s.area_term());
+    }
+
+    /// A conic's slope numerator against its closed form: for `A = (a0, w a1, a2)` and `W = (1,
+    /// w, 1)` of degree 2, `N_0 = 2 w (a1 - a0)`, `N_1 = a2 - a0`, `N_2 = 2 w (a2 - a1)`; and the
+    /// quarter circle's x (raised to degree 3) turns nowhere inside (0, 1): its slope is 0 at the
+    /// start (the first leg is upright) and negative after, every inner coefficient negative.
+    #[test]
+    fn quotient_slope_has_the_conics_closed_form() {
+        let w = 0.5;
+        let (n, _) = quotient_slope(&[1.0, w * 4.0, 2.0], &[1.0, w, 1.0]);
+        let want = [2.0 * w * (4.0 - 1.0), 2.0 - 1.0, 2.0 * w * (2.0 - 4.0)];
+        assert_eq!(n.len(), 3);
+        for (got, want) in n.iter().zip(want) {
+            assert!((got - want).abs() < 1e-12, "{got} vs {want}");
+        }
+        let Seg2::Rational { n: degree, p, w: k } = quarter() else { panic!("a rational piece") };
+        let h = homogeneous(degree, &p, &k);
+        let (a, k): (Vec<f64>, Vec<f64>) = h.iter().map(|q| (q[0], q[2])).unzip();
+        let (n, size) = quotient_slope(&a, &k);
+        assert_eq!(n.len(), 5);
+        assert!(size > 0.0 && n.iter().skip(1).take(3).all(|c| *c < 0.0), "{n:?}");
+    }
+
+    /// End weights made 1 keep the curve: the raised quarter circle with its weights scaled by
+    /// 3 and by 2^i (a Möbius reparametrisation) comes back on its circle of radius 10, its end
+    /// weights 1, and its middle weights equal (the curve is symmetric).
+    #[test]
+    fn end_weights_one_keeps_the_curve() {
+        let Seg2::Rational { n, p, w } = quarter() else { panic!("a rational piece") };
+        let mut skewed = w;
+        for (i, k) in skewed.iter_mut().take(4).enumerate() {
+            *k *= 3.0 * 2f64.powi(i as i32);
+        }
+        let back = end_weights_one(&skewed[..4]).unwrap();
+        assert_eq!((back[0], back[3]), (1.0, 1.0));
+        assert!((back[1] - w[1]).abs() < 1e-14 && (back[2] - w[2]).abs() < 1e-14, "{back:?}");
+        let mut k = [0.0; MAX_BEZIER_CTRL];
+        k[..4].copy_from_slice(&back);
+        let s = Seg2::Rational { n, p, w: k };
+        for i in 0..=16 {
+            assert!((s.point_at(f64::from(i) / 16.0).len() - 10.0).abs() < 1e-12);
+        }
+        assert!(end_weights_one(&[1.0]).is_none() && end_weights_one(&[1.0, 0.0]).is_none());
     }
 }

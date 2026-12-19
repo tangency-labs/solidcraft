@@ -1329,6 +1329,7 @@ fn kind(s: &Seg2) -> String {
         Seg2::Cubic { .. } => "cubic".into(),
         Seg2::Conic { .. } => "conic".into(),
         Seg2::Bezier { n, .. } => format!("curve of degree {n}"),
+        Seg2::Rational { n, .. } => format!("weighted curve of degree {n}"),
     }
 }
 
@@ -1351,7 +1352,8 @@ pub(crate) fn extremes(s: &Seg2, ways: &[Vec2]) -> Vec<Vec2> {
         }
         Seg2::Cubic { p0, p1, p2, p3 } => vec![p0, p1, p2, p3],
         Seg2::Conic { a, apex, b, .. } => vec![a, apex, b],
-        Seg2::Bezier { n, p } => p.iter().take(usize::from(n) + 1).copied().collect(),
+        // a rational piece's weights are positive: its control points hold it too
+        Seg2::Bezier { n, p } | Seg2::Rational { n, p, .. } => p.iter().take(usize::from(n) + 1).copied().collect(),
     }
 }
 
@@ -1536,8 +1538,8 @@ fn power_basis(ctrl: &[f64]) -> Poly {
         .collect()
 }
 
-/// A Bézier or a conic as polynomials in its own parameter: its point is (x, y) / w, w being 1
-/// but for a conic. None for an arc.
+/// A Bézier, a conic or a rational piece as polynomials in its own parameter: its point is
+/// (x, y) / w, w being 1 but for a conic or a rational piece. None for an arc.
 fn rational(s: &Seg2) -> Option<[Poly; 3]> {
     let (pts, weights): (Vec<Vec2>, Vec<f64>) = match *s {
         Seg2::Line { a, b } => (vec![a, b], vec![1.0; 2]),
@@ -1547,6 +1549,10 @@ fn rational(s: &Seg2) -> Option<[Poly; 3]> {
             let pts: Vec<Vec2> = p.iter().take(usize::from(n) + 1).copied().collect();
             let k = pts.len();
             (pts, vec![1.0; k])
+        }
+        Seg2::Rational { n, p, w } => {
+            let k = usize::from(n) + 1;
+            (p.iter().take(k).copied().collect(), w.iter().take(k).copied().collect())
         }
         Seg2::Arc { .. } => return None,
     };

@@ -102,7 +102,8 @@ fn seg_box(s: &Seg2) -> Aabb2 {
         Seg2::Arc { center, radius, .. } => Aabb2 { min: center, max: center }.inflated(radius.abs()),
         Seg2::Cubic { p0, p1, p2, p3 } => hull(&[p0, p1, p2, p3]),
         Seg2::Conic { a, apex, b, .. } => hull(&[a, apex, b]),
-        Seg2::Bezier { n, p } => hull(p.get(..=usize::from(n)).unwrap_or(p.as_slice())),
+        // positive weights keep a rational piece in its controls' hull too
+        Seg2::Bezier { n, p } | Seg2::Rational { n, p, .. } => hull(p.get(..=usize::from(n)).unwrap_or(p.as_slice())),
     }
 }
 

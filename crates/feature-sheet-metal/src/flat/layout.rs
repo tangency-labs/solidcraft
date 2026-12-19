@@ -360,7 +360,8 @@ pub(crate) fn extremes(s: &Seg2, ways: &[Vec2]) -> Vec<Vec2> {
         }
         Seg2::Cubic { p0, p1, p2, p3 } => vec![p0, p1, p2, p3],
         Seg2::Conic { a, apex, b, .. } => vec![a, apex, b],
-        Seg2::Bezier { n, p } => p.iter().take(usize::from(n) + 1).copied().collect(),
+        // a rational piece's weights are positive: its control points hold it too
+        Seg2::Bezier { n, p } | Seg2::Rational { n, p, .. } => p.iter().take(usize::from(n) + 1).copied().collect(),
     }
 }
 
@@ -390,6 +391,15 @@ fn square_to(s: &Seg2, way: Vec2) -> Vec<f64> {
         Seg2::Bezier { n, p } => {
             let pts: Vec<Vec2> = p.iter().take(usize::from(n) + 1).copied().collect();
             roots(&steps(pts.as_slice()), size(pts.as_slice()))
+        }
+        // The slope's numerator A'W - AW' of A / W, A = Σ w_i (p_i - p_0)·way B_i, W = Σ w_i B_i
+        // (measured from p_0, which leaves the slope as it was).
+        Seg2::Rational { n, p, w } => {
+            let k = usize::from(n) + 1;
+            let first = p.first().copied().unwrap_or(Vec2::ZERO);
+            let a: Vec<f64> = p.iter().zip(&w).take(k).map(|(q, wi)| wi * (*q - first).dot(way)).collect();
+            let (c, terms) = cad_geom::rational_piece::quotient_slope(&a, w.get(..k).unwrap_or(&w));
+            roots(&c, 4.0 * terms.max(size(p.get(..k).unwrap_or(&p))))
         }
         Seg2::Conic { a, apex, b, w } => {
             // In powers of t, measured from `a` (which moves N by a constant times D, and leaves
@@ -477,6 +487,7 @@ fn check_joint(sheet: &Sheet, j: usize, joint: &Joint) -> Result<(), Refusal> {
                 Seg2::Cubic { p0, p1, p2, p3 } => p0.is_finite() && p1.is_finite() && p2.is_finite() && p3.is_finite(),
                 Seg2::Conic { a, apex, b, w } => a.is_finite() && apex.is_finite() && b.is_finite() && w.is_finite(),
                 Seg2::Bezier { n, p } => p.iter().take(usize::from(n) + 1).all(|q| q.is_finite()),
+                Seg2::Rational { n, p, w } => p.iter().zip(&w).take(usize::from(n) + 1).all(|(q, k)| q.is_finite() && k.is_finite()),
             };
             if !rip.edges.0.iter().chain(&rip.edges.1).all(|p| p.is_finite())
                 || !rip.turns.iter().all(|t| t.is_finite())
@@ -1953,6 +1964,15 @@ fn record_curve(s: &Seg2) -> Option<(Curve, [f64; 2])> {
             },
             [0.0, 1.0],
         ),
+        Seg2::Rational { n, p, w } => {
+            let n = usize::from(n);
+            let homogeneous: Vec<[f64; 4]> = p.iter().zip(&w).take(n + 1).map(|(q, k)| [q.x * k, q.y * k, 0.0, *k]).collect();
+            if homogeneous.len() != n + 1 {
+                return None;
+            }
+            let knots = (0..=n).map(|_| 0.0).chain((0..=n).map(|_| 1.0)).collect();
+            (Curve::RationalSpline { knots, homogeneous }, [0.0, 1.0])
+        }
     })
 }
 

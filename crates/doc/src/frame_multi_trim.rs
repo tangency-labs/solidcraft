@@ -120,7 +120,7 @@ pub fn box_corners(regions: &[Region2]) -> Vec<Vec2> {
                     Seg2::Line { a, b } => [a, b].into_iter().for_each(&mut add),
                     Seg2::Cubic { p0, p1, p2, p3 } => [p0, p1, p2, p3].into_iter().for_each(&mut add),
                     Seg2::Conic { a, apex, b, .. } => [a, apex, b].into_iter().for_each(&mut add),
-                    Seg2::Bezier { n, p } => p.iter().take(usize::from(n) + 1).copied().for_each(&mut add),
+                    Seg2::Bezier { n, p } | Seg2::Rational { n, p, .. } => p.iter().take(usize::from(n) + 1).copied().for_each(&mut add),
                 }
             }
             if lo.x > hi.x { Vec::new() } else { vec![lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)] }

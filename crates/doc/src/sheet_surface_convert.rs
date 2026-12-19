@@ -4636,7 +4636,7 @@ fn pushed(plane: &Plane, seg: &Seg2, id: &str, width: f64, flip: bool, (z0, z1):
                 ends: [at(v0), at(v1)],
             })
         }
-        Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => Err(free_form_contour(id)),
+        Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. } => Err(free_form_contour(id)),
     }
 }
 

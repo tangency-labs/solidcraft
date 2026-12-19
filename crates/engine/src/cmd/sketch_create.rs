@@ -1978,7 +1978,7 @@ mod blend_tests {
                 x.remove(0);
                 x.into_iter().enumerate().map(|(i, v)| v * factorial(i + 1)).collect()
             }
-            Seg2::Bezier { .. } => panic!("a test piece is not a high-degree Bézier"),
+            Seg2::Bezier { .. } | Seg2::Rational { .. } => panic!("a test piece is not a high-degree Bézier"),
         };
         d.truncate(order);
         d

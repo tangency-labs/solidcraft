@@ -273,6 +273,18 @@ fn add_pieces(sk: &mut Sketch, segs: &[Seg2], start: Option<usize>, end: Option<
                 pts.push(to);
                 CurveKind::Spline { pts, control: true, degree: n, periodic: false, nurbs: None, handles: Vec::new() }
             }
+            // A weighted span: its control points and weights over one clamped span.
+            Seg2::Rational { n, p, w } => {
+                let k = (n as usize).clamp(1, solidcraft_kernel::api::record::MAX_BEZIER_DEGREE);
+                let mut pts = vec![prev];
+                for q in p.iter().take(k).skip(1) {
+                    pts.push(sk.add_point(*q, None)?);
+                }
+                pts.push(to);
+                let knots = std::iter::repeat_n(0.0, k + 1).chain(std::iter::repeat_n(1.0, k + 1)).collect();
+                let nurbs = Nurbs { knots, weights: w.iter().take(k + 1).copied().collect() };
+                CurveKind::Spline { pts, control: true, degree: k as u8, periodic: false, nurbs: Some(nurbs), handles: Vec::new() }
+            }
             Seg2::Arc { .. } => return Err(bad("sketch.trim", "unexpected arc piece")),
         };
         let c = sk.add_curve(kind, None)?;
@@ -330,18 +342,30 @@ fn add_spline(sk: &mut Sketch, segs: &[Seg2], start: Option<usize>, end: Option<
     let mut knots = vec![0.0];
     let mut degree = 0;
     for (k, seg) in segs.iter().enumerate() {
-        let (inner, w): (Vec<Vec2>, f64) = match *seg {
-            Seg2::Line { .. } => (Vec::new(), 1.0),
-            Seg2::Conic { apex, w, .. } => (vec![apex], w),
-            Seg2::Cubic { p1, p2, .. } => (vec![p1, p2], 1.0),
-            Seg2::Bezier { n, ref p } => (p.get(1..usize::from(n)).ok_or_else(|| bad(cmd, "invalid spline degree"))?.to_vec(), 1.0),
+        let (inner, ws): (Vec<Vec2>, Vec<f64>) = match *seg {
+            Seg2::Line { .. } => (Vec::new(), Vec::new()),
+            Seg2::Conic { apex, w, .. } => (vec![apex], vec![w]),
+            Seg2::Cubic { p1, p2, .. } => (vec![p1, p2], vec![1.0; 2]),
+            Seg2::Bezier { n, ref p } => {
+                let inner = p.get(1..usize::from(n)).ok_or_else(|| bad(cmd, "invalid spline degree"))?.to_vec();
+                let k = inner.len();
+                (inner, vec![1.0; k])
+            }
+            // A weighted span, reparametrised so that its end weights are 1 like every span's
+            // here (the curve unchanged).
+            Seg2::Rational { n, ref p, ref w } => {
+                let k = usize::from(n);
+                let inner = p.get(1..k).ok_or_else(|| bad(cmd, "invalid spline degree"))?.to_vec();
+                let ones = w.get(..=k).and_then(cad_geom::rational_piece::end_weights_one).ok_or_else(|| bad(cmd, "invalid spline weights"))?;
+                (inner, ones.get(1..k).unwrap_or_default().to_vec())
+            }
             Seg2::Arc { .. } => return Err(bad(cmd, "unexpected arc in a spline")),
         };
         if k > 0 && degree != inner.len() + 1 {
             return Err(bad(cmd, "inconsistent spline degrees"));
         }
         degree = inner.len() + 1;
-        for q in inner {
+        for (q, w) in inner.into_iter().zip(ws) {
             at.push(q);
             weights.push(w);
         }

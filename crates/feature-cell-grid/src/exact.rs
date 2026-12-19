@@ -89,6 +89,7 @@ pub(crate) fn moved_seg(seg: &Seg2, turn: f64, shift: Vec2) -> Seg2 {
             }
             Seg2::Bezier { n, p: q }
         }
+        Seg2::Rational { n, p, w } => Seg2::Rational { n, p: p.map(f), w },
     }
 }
 

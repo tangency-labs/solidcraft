@@ -203,6 +203,12 @@ impl Labels {
                 }
                 Seg2::Bezier { n, p }
             }
+            (Labels::Roll, Seg2::Rational { n, mut p, w }) => {
+                for q in p.iter_mut().take(usize::from(n) + 1) {
+                    *q = swap(*q);
+                }
+                Seg2::Rational { n, p, w }
+            }
         }
     }
 }
