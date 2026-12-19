@@ -19657,8 +19657,19 @@ fn referenced_base_back(vals: &BTreeMap<String, Value>, st: &ModelState, src: &F
         return None;
     }
     let undo = crate::mat_inverse(carried)?;
-    let now = cylinder_base(vals, st, src, base, direction(vals, axis, "axis").ok()?).ok()?;
-    let shift = crate::apply_point(&undo, now) - now;
+    let axis = direction(vals, axis, "axis").ok()?;
+    // Where the copy is rebuilt now: its edges where the Moves took them, the origin and axes
+    // where they always are.
+    let now = cylinder_base(vals, st, src, base, axis).ok()?;
+    // Where the Moves took the base as drawn: with axes as well as edges, the axes carried with
+    // the body as its edges are (#34880 review); with edges alone, that is where it is rebuilt.
+    let carried_base = if references.iter().any(|r| r.datum.is_some()) {
+        with_references(vals, st, src, point(vals, base).ok()?, -axis, true, Some(carried)).ok()?
+    } else {
+        now
+    };
+    // the shift that takes the rebuilt base to the drawn one, so that the carry moves it once
+    let shift = crate::apply_point(&undo, carried_base) - now;
     let mut back = crate::IDENTITY;
     back[3] = [shift.x, shift.y, shift.z, 1.0];
     Some(back)
@@ -19731,6 +19742,13 @@ fn with_references(
     if references.is_empty() {
         return Ok(at);
     }
+    // A datum seed resolved as carried by the Moves after it (#34880 review): its point and drill
+    // are carried too, so the origin's lift, its offset axes and the axes' lines are all taken in
+    // the body's carried place, and the spot taken back by the caller is the drawn one.
+    let (at, dir) = match carry {
+        Some(m) if references.iter().any(|r| r.datum.is_some()) => (crate::apply_point(m, at), crate::apply_vector(m, dir)),
+        _ => (at, dir),
+    };
     // The origin and axes where a move into another component left them (#34880 review), then
     // carried by the Moves after the hole.
     let framed = references.iter().find_map(|r| r.datum_frame);

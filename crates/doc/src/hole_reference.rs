@@ -336,11 +336,21 @@ pub fn reference_edge_names(st: &ModelState, at: Vec3, edges: &[Vec3]) -> Vec<St
     }
 }
 
+/// The point `base` names, each coordinate read in `doc`'s length unit as the feature reads it
+/// (#34482): a base saved with its unit (an inch design writes one) is where it says, where a
+/// plain number parse found no number (#34880 review).
+pub fn base_point(doc: &crate::Document, base: &crate::PointExpr) -> Option<Vec3> {
+    let length = crate::expr::Kind::Length;
+    let vals = doc.evaluation_values();
+    let c = |e: &crate::Expr| crate::Document::eval_as_features(&vals, e.as_str(), length).ok();
+    let [x, y, z] = base;
+    Some(Vec3::new(c(x)?, c(y)?, c(z)?))
+}
+
 /// The persistent names of a cylinder's (#6380) or a cone's (#24230) reference edges, on the body
-/// it stands on at `base` (its coordinates are numbers when it has reference edges).
-pub fn cylinder_edge_names(st: &ModelState, base: &crate::PointExpr, references: &[crate::HoleReference]) -> Vec<String> {
-    let [x, y, z] = base.clone().map(|c| c.parse::<f64>().unwrap_or(0.0));
-    reference_names(st, Vec3::new(x, y, z), references)
+/// it stands on at `base` ([`base_point`]).
+pub fn cylinder_edge_names(doc: &crate::Document, st: &ModelState, base: &crate::PointExpr, references: &[crate::HoleReference]) -> Vec<String> {
+    reference_names(st, base_point(doc, base).unwrap_or(Vec3::ZERO), references)
 }
 
 /// The persistent names of a hole's (or a cylinder's) references, one per reference, on the body

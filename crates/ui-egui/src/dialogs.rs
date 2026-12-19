@@ -14119,14 +14119,19 @@ fn cylinder_references_now(s: &Session, id: u64) -> Option<Vec<Value>> {
     }
     let [x, y, z] = base.clone().map(|c| c.parse::<f64>().ok());
     // The design's origin and axes (#33236) are where they are: sent as saved, an edge beside
-    // them where its name finds it now (#34880 review).
+    // them where its name finds it now (#34880 review). The base is read in the design's unit
+    // and, as the axis, taken from the feature's component into the world the lookup reads.
     if references.iter().any(|r| r.datum.is_some()) {
-        let now = match (x, y, z) {
-            (Some(x), Some(y), Some(z)) => {
-                let dir = axis_now(s, &pt_expr(axis)).map(|a| -a);
-                crate::hole_refs::references_now(s, Vec3::new(x, y, z), dir, references, &f.edge_names)
+        let placed = (f.component != 0).then(|| feature_frame(s, f.component));
+        let world = |p: Vec3| placed.as_ref().map_or(p, |m| solidcraft_engine::doc::apply_point(m, p));
+        let turned = |v: Vec3| placed.as_ref().map_or(v, |m| solidcraft_engine::doc::apply_vector(m, v));
+        let now = match solidcraft_engine::doc::hole_reference::base_point(&s.doc, base) {
+            Some(at) => {
+                let dir = axis_now(s, &pt_expr(axis)).map(|a| turned(-a));
+                let frame = crate::hole_refs::datum_world(s, f.component, references);
+                crate::hole_refs::references_now(s, world(at), dir, references, &f.edge_names, frame.as_ref())
             }
-            _ => references.clone(),
+            None => references.clone(),
         };
         return Some(now.iter().map(crate::hole_refs::reference_param).collect());
     }

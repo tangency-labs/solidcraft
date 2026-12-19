@@ -2484,7 +2484,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(picks_past_marker(cmd, &f.name, "reference edges"));
             } else {
                 s.flush_deferred_edits();
-                nf.edge_names = solidcraft_doc::hole_reference::cylinder_edge_names(&s.model.state_before(id), base, a);
+                nf.edge_names = solidcraft_doc::hole_reference::cylinder_edge_names(&s.doc, &s.model.state_before(id), base, a);
             }
         }
     }
@@ -4163,12 +4163,13 @@ pub(super) fn matching_input_names(s: &Session, old: &Feature, new: &Feature) ->
                 let points: Vec<_> = edges.iter().map(|e| e.point.0).collect();
                 return solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state_before(old.id), body, f.component, &points);
             }
+            // the body found from the real edges alone, as the refreshed names find it, so a
+            // datum's point cannot pull it to another body (#34880 review)
             FeatureKind::Hole { references, position, .. } if missing(references) => {
-                let points: Vec<_> = references.iter().map(|reference| reference.edge.0).collect();
-                solidcraft_doc::hole_reference::reference_edge_names(&s.model.state_before(old.id), position.0, &points)
+                solidcraft_doc::hole_reference::reference_names(&s.model.state_before(old.id), position.0, references)
             }
             FeatureKind::Cylinder { references, base, .. } | FeatureKind::Cone { references, base, .. } if missing(references) => {
-                solidcraft_doc::hole_reference::cylinder_edge_names(&s.model.state_before(old.id), base, references)
+                solidcraft_doc::hole_reference::cylinder_edge_names(&s.doc, &s.model.state_before(old.id), base, references)
             }
             _ => return f.edge_names.clone(),
         };

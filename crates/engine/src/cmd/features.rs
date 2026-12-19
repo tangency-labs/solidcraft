@@ -1512,7 +1512,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         }
         // A cylinder's (#6380) or a cone's (#24230) reference edges are edges of the body it stands on.
         FeatureKind::Cylinder { base, references, .. } | FeatureKind::Cone { base, references, .. } if !references.is_empty() => {
-            (Vec::new(), solidcraft_doc::hole_reference::cylinder_edge_names(&s.model.state(), base, references))
+            (Vec::new(), solidcraft_doc::hole_reference::cylinder_edge_names(&s.doc, &s.model.state(), base, references))
         }
         // A conversion's bend edges are edges of the body it converts.
         FeatureKind::SheetConvert { body, bends, .. }
@@ -8439,7 +8439,7 @@ fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleR
             *v = built_length(s, &s.doc.with_design_unit(e, Kind::Length)).map_err(|e| bad(cmd, format!("`references`: {e}")))?;
         }
         let frame = if r.datum == Some(solidcraft_doc::HoleDatum::Origin) {
-            solidcraft_doc::hole_reference::origin_frame(&st, at, dir, None)
+            solidcraft_doc::hole_reference::origin_frame(&st, at, dir, r.datum_frame.as_ref())
         } else {
             solidcraft_doc::hole_reference::circle_frame(&st, at, dir, (r.edge.0, None), true)
         }
@@ -8450,7 +8450,9 @@ fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleR
     for r in references {
         distances.push(built_length(s, &s.doc.with_design_unit(&r.distance, Kind::Length)).map_err(|e| bad(cmd, format!("`references`: {e}")))?);
     }
-    let lines = solidcraft_doc::hole_reference::line_refs(references, &[], None);
+    // The frame a move into a placed component gave the datums, as evaluation takes it.
+    let framed = references.iter().find_map(|r| r.datum_frame.as_ref());
+    let lines = solidcraft_doc::hole_reference::line_refs(references, &[], framed);
     let frame = solidcraft_doc::hole_reference::reference_frame_with(&st, at, dir, &lines, true).map_err(|e| bad(cmd, e.to_string()))?;
     let centre = frame.place(at, &distances).map_err(|e| bad(cmd, e.to_string()))?;
     if !solidcraft_doc::hole_reference::on_reference_face(&st, &frame, centre) {

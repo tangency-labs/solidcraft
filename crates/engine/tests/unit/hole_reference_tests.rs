@@ -363,6 +363,107 @@ fn a_cylinder_on_the_axes_is_patterned_from_where_a_move_carried_it() {
     assert!(!solid_at(&s, Vec3::new(25.0, 0.0, 12.5)), "no peg at x = 25");
 }
 
+/// #34880 review: a cylinder placed from an edge and an axis moves with the body as a whole, so a
+/// pattern copies it from where the Move took it: 5 mm in from the right edge (x = 50) on the X
+/// axis is (45, 0); the plate moved 5 mm along +y puts it at (45, 5), and a pattern 20 mm along
+/// -x puts the copy at (25, 5). Taking the base back through the whole Move, while the axis had
+/// stayed where it was, put the copy at (25, 0).
+#[test]
+fn a_cylinder_on_an_edge_and_an_axis_is_patterned_from_where_a_move_carried_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 70, "width": 40, "height": 10, "corner": [-20, -20, 0], "body_name": "Plate"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [40, 2, 10], "axis": [0, 0, 1], "radius": 2, "height": 5, "operation": "join", "name": "Peg", "references": [{"edge": [50, 10, 10], "distance": 5}, {"axis": "x", "distance": 0}]}),
+    );
+    run(&mut s, "solid.move", json!({"bodies": ["Plate"], "translate": [0, 5, 0]}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Peg"], "dir1": [-1, 0, 0], "count1": 2, "spacing1": 20, "name": "P"}));
+    for f in &s.doc.features {
+        assert!(s.model.result(f.id).is_some_and(|r| r.error.is_none()), "{}: {:?}", f.name, s.model.result(f.id).map(|r| &r.error));
+    }
+    for x in [45.0, 25.0] {
+        assert!(solid_at(&s, Vec3::new(x, 5.0, 12.5)), "a peg at ({x}, 5)");
+    }
+    assert!(!solid_at(&s, Vec3::new(25.0, 0.0, 12.5)), "no peg at (25, 0)");
+}
+
+/// #34880 review: a hole placed from the origin, on a plate moved 5 mm up along its drill, is
+/// copied by a pattern from its moved place: the copy 20 mm along +x is a bore 4 mm down from the
+/// moved top face (z = 15). The origin's lift was taken from the hole's drawn point (z = 10)
+/// while the origin was carried up, so the copy started 5 mm too low, a void under the top.
+#[test]
+fn a_hole_on_the_origin_moved_along_its_drill_is_patterned_from_its_moved_place() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 70, "width": 40, "height": 10, "corner": [-20, -20, 0], "body_name": "Plate"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 8, 10], "diameter": 5, "depth": 4, "name": "H", "references": [{"origin": true, "offset": [5, -3]}]}),
+    );
+    run(&mut s, "solid.move", json!({"bodies": ["Plate"], "translate": [0, 0, 5]}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20, "name": "P"}));
+    for f in &s.doc.features {
+        assert!(s.model.result(f.id).is_some_and(|r| r.error.is_none()), "{}: {:?}", f.name, s.model.result(f.id).map(|r| &r.error));
+    }
+    bore_at(&s, 5.0, -3.0, 15.0);
+    bore_at(&s, 25.0, -3.0, 15.0);
+}
+
+/// #34880 review: a pattern replays a hole placed from the origin in the opening it has already
+/// drilled, where the point finds no face it enters: the copies are placed as the hole is, not
+/// refused as a drill along a face.
+#[test]
+fn a_hole_on_the_origin_replays_in_its_own_opening() {
+    let mut s = plate();
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 10, 10], "diameter": 5, "depth": 4, "name": "H", "references": [{"origin": true, "offset": [8, 6]}]}),
+    );
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 15, "name": "P"}));
+    for f in &s.doc.features {
+        assert!(s.model.result(f.id).is_some_and(|r| r.error.is_none()), "{}: {:?}", f.name, s.model.result(f.id).map(|r| &r.error));
+    }
+    for x in [8.0, 23.0, 38.0] {
+        bore_at(&s, x, 6.0, 10.0);
+    }
+}
+
+/// #34880 review: the distances from the X and Y axes keep their parameter names when the two
+/// references change places in an edit: both axes store the origin as their point, so keyed by
+/// that point the names went by position, and a parameter that read the X distance (5) read the
+/// Y one (8) after the swap.
+#[test]
+fn datum_distances_keep_their_names_when_the_axes_change_places() {
+    let x = json!({"axis": "x", "distance": "5"});
+    let y = json!({"axis": "y", "distance": "8"});
+    let mut s = plate();
+    run(&mut s, "solid.hole", referenced(json!([x, y])));
+    let names = |s: &Session| {
+        let f = s.doc.find_feature("H").unwrap();
+        f.kind
+            .inputs()
+            .into_iter()
+            .zip(&f.param_names)
+            .filter(|((label, _, _), _)| *label == "Reference distance")
+            .map(|(_, name)| name.clone())
+            .collect::<Vec<_>>()
+    };
+    let original = names(&s);
+    let [x_name, y_name] = original.as_slice() else { panic!("expected two distances: {original:?}") };
+    run(&mut s, "parameters.add", json!({"name": "x_gap", "expression": x_name}));
+    // the stored references, in the other order (an edit sets the feature's own form)
+    let stored = match &s.doc.find_feature("H").unwrap().kind {
+        FeatureKind::Hole { references, .. } => serde_json::to_value(references).unwrap(),
+        _ => panic!("H is a hole"),
+    };
+    let reversed: Vec<Value> = stored.as_array().unwrap().iter().rev().cloned().collect();
+    run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"references": reversed}}));
+    assert_eq!(names(&s), [y_name.clone(), x_name.clone()]);
+    assert_eq!(run(&mut s, "expr.evaluate", json!({"expression": "x_gap"}))["value"], 5.0);
+}
+
 #[test]
 fn a_datum_reference_that_cannot_place_a_hole_is_refused() {
     let mut s = plate();

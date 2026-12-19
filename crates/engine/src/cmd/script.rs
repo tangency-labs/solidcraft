@@ -294,7 +294,7 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
                 }
             }
             FeatureKind::Cylinder { base, references, .. } | FeatureKind::Cone { base, references, .. } if need_edge_names => {
-                let names = solidcraft_doc::hole_reference::cylinder_edge_names(&st, base, references);
+                let names = solidcraft_doc::hole_reference::cylinder_edge_names(&s.doc, &st, base, references);
                 if names.iter().any(|n| !n.is_empty()) {
                     f.edge_names = names;
                 }
