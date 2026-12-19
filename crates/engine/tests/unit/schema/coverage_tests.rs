@@ -295,9 +295,7 @@ fn a_parameter_the_command_bounds_publishes_the_bounds() {
         ("gear.edit", "clearance", 0.0, 0.6),
         ("gear.edit", "helix_angle", -45.0, 45.0),
         ("sketch.dimension_tolerance", "count", 2.0, 10000.0),
-        ("sketch.helix", "turns", f64::NEG_INFINITY, 124.0),
         ("inspect.zebra", "stripes", 1.0, 200.0),
-        ("inspect.continuity", "samples", 3.0, 257.0),
         ("form.prototype.smooth", "iterations", 1.0, 100.0),
     ];
     let mut wrong = Vec::new();
@@ -338,5 +336,31 @@ fn a_parameter_the_command_bounds_publishes_the_bounds() {
         let call = json!({"points": [[0, 0], [1, 1], [2, 0], [3, 1]], "degree": degree, "knots": [0, 0, 0, 0, 1, 1, 1, 1]});
         let e = s.execute("sketch.spline.control_knots", &call).unwrap_err().to_string();
         assert!(e.contains("`degree` must be a whole number from 1 to 9"), "degree {degree}: {e}");
+    }
+}
+
+/// A number that a mode of its command never reads has no bound in the schema, so a client that
+/// checks a call against the schema does not refuse a call the command takes. A helix wound by
+/// `pitch` ignores `turns` (while `input: turns` refuses more than 124), and a continuity call
+/// with `clear` clears the analysis before it reads `samples` (and `gap_tolerance_mm`).
+#[test]
+fn a_number_a_mode_ignores_is_not_bounded_in_the_schema() {
+    for (id, key, bounds) in [
+        ("sketch.helix", "turns", &["maximum"][..]),
+        ("inspect.continuity", "samples", &["minimum", "maximum"]),
+        ("inspect.continuity", "gap_tolerance_mm", &["maximum", "exclusiveMaximum"]),
+    ] {
+        let contract = command_specs().iter().find(|c| c.id == id).and_then(|c| c.contract).unwrap_or_else(|| panic!("`{id}` has no contract"));
+        let schema = contract.input_schema().to_value();
+        for bound in bounds {
+            assert!(schema["properties"][key].get(*bound).is_none(), "`{id}` `{key}` publishes `{bound}`: {}", schema["properties"][key]);
+        }
+    }
+    let mut s = crate::schema::tests::session_at(ParamCheck::Off);
+    s.execute("solid.cylinder", &json!({"radius": 5, "height": 20, "base": [0, 0, 0]})).unwrap();
+    s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+    s.execute("sketch.helix", &json!({"face": [5, 0, 10], "input": "pitch", "pitch": 2, "turns": 125})).unwrap();
+    for call in [json!({"clear": true, "samples": 2}), json!({"clear": true, "gap_tolerance_mm": 1e9})] {
+        s.execute("inspect.continuity", &call).unwrap_or_else(|e| panic!("{call}: {e}"));
     }
 }

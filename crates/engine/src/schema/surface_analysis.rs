@@ -197,7 +197,7 @@ pub struct ContinuityParams {
     pub edges: Option<Vec<EdgePick>>,
     /// Integer stations per edge, 3…257. Default 33.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "f64", range(min = 3.0, max = 257.0))]
+    #[schemars(with = "f64")]
     pub samples: Option<f64>,
     /// Positional tolerance in mm, 0…1e9 exclusive. Default .001.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
