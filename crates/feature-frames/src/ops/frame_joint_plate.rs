@@ -180,6 +180,14 @@ pub fn joint(face: &Plane, lines: &[(Vec3, Vec3)]) -> Result<Joint> {
     Ok(Joint { frame: j.frame.to_plane(), axes })
 }
 
+/// The joints in the picked face's plane: each a set of line indices, nearest `near` first.
+///
+/// # Errors
+/// The kernel's refusals ([`kj::find_joints`]) as [`Error::Refused`].
+pub fn find_joints(face: &Plane, lines: &[(Vec3, Vec3)], band: f64, near: Vec3) -> Result<Vec<Vec<usize>>> {
+    kj::find_joints(&kj::Frame::from_plane(face), lines, band, near).map_err(kernel)
+}
+
 /// The plates and packers at `joint` for its members `measured` (one per line, in line order).
 ///
 /// The near plate sits on the highest top h, from 0 to t on the joint frame moved to h; with

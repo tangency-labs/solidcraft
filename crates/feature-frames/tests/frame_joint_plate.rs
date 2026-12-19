@@ -9,7 +9,9 @@ use std::f64::consts::PI;
 use cad_values::{Loop2, Plane, Region2, Vec3};
 use solidcraft_feature_frames::frames_api::JointPlateFailure as Error;
 use solidcraft_feature_frames::joint_plate as kj;
-use solidcraft_feature_frames::ops::frame_joint_plate::{Edges, HoleSettings, Joint, Layout, Lines, Measured, Settings, Sides, Slab, joint, layout};
+use solidcraft_feature_frames::ops::frame_joint_plate::{
+    Edges, HoleSettings, Joint, Layout, Lines, Measured, Settings, Sides, Slab, find_joints, joint, layout,
+};
 use solidcraft_kernel::{BoolOp as BooleanOp, planar_regions_boolean};
 use solidcraft_math::prelude::*;
 
@@ -327,4 +329,15 @@ fn refusals_name_the_recipe() {
     assert!(refused(layout(&j, &measured((-100.0, 0.0)), &none).unwrap_err()));
     assert!(refused(layout(&j, &measured((f64::NAN, 0.0)), &PLAIN).unwrap_err()));
     assert!(refused(joint(&face(), &[(v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0))]).unwrap_err()));
+}
+
+#[test]
+fn find_joints_maps_the_k_joint() {
+    // The K joint's lines 50 below the face, and a top line joining the braces' far ends.
+    let low = |ax: f64, ay: f64, bx: f64, by: f64| (v(ax, ay, -50.0), v(bx, by, -50.0));
+    let lines = [low(-500.0, 0.0, 500.0, 0.0), low(0.0, 0.0, 300.0, 300.0), low(0.0, 0.0, -300.0, 300.0), low(-300.0, 300.0, 300.0, 300.0)];
+    let got = find_joints(&face(), &lines, 100.0, v(0.0, 0.0, 0.0)).unwrap();
+    assert_eq!(got, [vec![0, 1, 2], vec![1, 3], vec![2, 3]]);
+    let refused = |e: solidcraft_feature_frames::ops::frame_joint_plate::Error| matches!(e, Error::Refused(_));
+    assert!(refused(find_joints(&face(), &lines, f64::NAN, v(0.0, 0.0, 0.0)).unwrap_err()));
 }

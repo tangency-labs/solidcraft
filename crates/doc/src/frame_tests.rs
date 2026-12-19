@@ -1008,6 +1008,50 @@ fn a_joint_that_no_longer_meets_fails_by_name() {
     }
 }
 
+/// The K joint with a top member closing the triangle: its three joints, the K joint first for a
+/// pick near it, the corners at equal distance by their line indices.
+#[test]
+fn joints_in_plane_lists_the_k_joint_and_corners() {
+    let lines = vec![
+        ("chord", (-500.0, 0.0), (500.0, 0.0)),
+        ("b1", (0.0, 0.0), (300.0, 300.0)),
+        ("b2", (0.0, 0.0), (-300.0, 300.0)),
+        ("top", (-300.0, 300.0), (300.0, 300.0)),
+    ];
+    let (doc, model, id) = joint_design(&[(shs("SHS 100x100x5"), "XY", lines)], &["chord", "b1", "b2"], serde_json::json!({}));
+    let f = doc.feature(id).unwrap();
+    let crate::FeatureKind::FrameJointPlate { joints, .. } = &f.kind else { panic!("a joint plate") };
+    let crate::PlaneRef::Face { plane, name, anchor, .. } = joints[0].plane.clone() else { panic!("a face") };
+    let picked = crate::PlaneRef::Face { plane, at: Vec3::new(10.0, 0.0, 50.0), name, anchor, centred: false };
+    let found = crate::joint_plate::joints_in_plane(&doc, &doc.evaluation_values(), &model.state_before(id), f.component, &picked).unwrap();
+    let member = joints[0].members[0].member.feature;
+    let names: Vec<Vec<&str>> = found
+        .iter()
+        .map(|joint| {
+            assert!(joint.iter().all(|m| m.feature == member), "{found:?}");
+            joint.iter().map(|m| m.line.as_str()).collect()
+        })
+        .collect();
+    assert_eq!(names, [vec!["chord", "b1", "b2"], vec!["b1", "top"], vec!["b2", "top"]]);
+}
+
+/// A round brace at the K joint is no member the plate takes: no joint offered holds it, and the
+/// chord and the square brace are still a joint.
+#[test]
+fn joints_in_plane_leaves_out_members_the_plate_cant_take() {
+    let chs = serde_json::json!({"source": "library", "profile": {"size": "CHS 48.3x3.2"}});
+    let square = vec![("chord", (-500.0, 0.0), (500.0, 0.0)), ("b2", (0.0, 0.0), (-300.0, 300.0))];
+    let members = [(shs("SHS 100x100x5"), "XY", square), (chs, "XY", vec![("b1", (0.0, 0.0), (300.0, 300.0))])];
+    let (doc, model, id) = joint_design(&members, &["chord", "b2"], serde_json::json!({}));
+    let f = doc.feature(id).unwrap();
+    let crate::FeatureKind::FrameJointPlate { joints, .. } = &f.kind else { panic!("a joint plate") };
+    let crate::PlaneRef::Face { plane, name, anchor, .. } = joints[0].plane.clone() else { panic!("a face") };
+    let picked = crate::PlaneRef::Face { plane, at: Vec3::new(10.0, 0.0, 50.0), name, anchor, centred: false };
+    let found = crate::joint_plate::joints_in_plane(&doc, &doc.evaluation_values(), &model.state_before(id), f.component, &picked).unwrap();
+    let names: Vec<Vec<&str>> = found.iter().map(|j| j.iter().map(|m| m.line.as_str()).collect()).collect();
+    assert_eq!(names, [vec!["chord", "b2"]]);
+}
+
 /// The checks of the K joint with `extra` settings, as (level, text).
 fn k_joint_checks(extra: serde_json::Value) -> Vec<(crate::joint_plate::Level, String)> {
     let (doc, model, id) = k_joint(None, (0.0, 0.0), extra);
