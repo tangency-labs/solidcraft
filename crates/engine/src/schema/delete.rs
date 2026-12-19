@@ -102,6 +102,7 @@ impl JsonSchema for SelectionItems {
         let point = json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3});
         let text = json!({"type": "string"});
         let count = json!({"type": "integer", "minimum": 0});
+        let opt_count = json!({"type": ["integer", "null"], "minimum": 0});
         // One object per kind of item: `type` and the keys it needs.
         let item = |kind: &str, keys: &[(&str, &Value)], optional: &[(&str, &Value)]| {
             let mut properties = serde_json::Map::new();
@@ -131,7 +132,7 @@ impl JsonSchema for SelectionItems {
                 item("feature", &[("id", &count)], &[]),
                 item("drawing", &[("drawing", &id), ("object", &id)], &[]),
                 item("sketch_curve", &[("id", &text)], &[("sketch", &count)]),
-                item("sketch_point", &[("id", &text)], &[]),
+                item("sketch_point", &[("id", &text)], &[("sketch", &opt_count)]),
                 item("sketch_midpoint", &[("id", &text)], &[]),
                 item("external_sketch_curve", &[("sketch", &count), ("id", &text)], &[]),
                 item("external_sketch_point", &[("sketch", &count), ("id", &text)], &[]),
