@@ -6,6 +6,11 @@
 //! moved on the GPU by the drag's motion, and the rest of the model stays as it was, so a step
 //! meshes, builds and uploads no geometry. The model scene is whole again as soon as anything
 //! else changes: the move captured, the design edited, a section, an analysis or isocurves shown.
+//!
+//! A part dragged in Assemble mode is drawn the same way (#35177): its drag places the component
+//! in the design at every step (one undo step for the whole drag), so the design is that step's
+//! while the bodies are the ones the drag began with, moved by one rigid motion. On a 426-part
+//! imported assembly the whole scene built at each step held the drag to about 6 frames a second.
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -71,7 +76,9 @@ pub(super) fn follow(app: &mut SolveApp) -> bool {
 /// again.
 pub(super) fn holds_pointer(app: &SolveApp, layered: bool, manipulator_dragging: bool) -> bool {
     let move_layer = crate::dialogs_move::drawn_as_layer(app) && (manipulator_dragging || crate::dialogs_move::dragging(app));
-    ((layered && manipulator_dragging) || move_layer) && !app.preferences.move_drag_highlights
+    // a part dragged in Assemble mode drawn as the layer holds the pointer as the triad does (#35177)
+    let part_drag = layered && crate::occurrence_drag::active(app);
+    ((layered && manipulator_dragging) || part_drag || move_layer) && !app.preferences.move_drag_highlights
 }
 
 fn transform(delta: &Mat) -> [[f32; 4]; 4] {
@@ -82,7 +89,7 @@ fn transform(delta: &Mat) -> [[f32; 4]; 4] {
 /// being captured, and no section, analysis or isocurve is shown (their outlines, colours and
 /// curves follow the bodies' places).
 fn drawable(app: &SolveApp) -> bool {
-    app.viewport.gpu.is_some() && !app.session.pending_moves.is_empty() && plain(app)
+    app.viewport.gpu.is_some() && (!app.session.pending_moves.is_empty() || crate::occurrence_drag::owns_design(app)) && plain(app)
 }
 
 /// No section, analysis, isocurve or control net is shown (their outlines, colours and curves
@@ -110,7 +117,10 @@ pub(super) fn free_for_preview(app: &SolveApp) -> bool {
 fn next_layer(app: &SolveApp, layer: Option<DragLayer>) -> Option<DragLayer> {
     let now = crate::open_meshing::shown_world(app);
     let base = super::base_scene_key(app, &now);
-    let valid = |w: &SceneWorld| w.base == base && Arc::ptr_eq(&w.doc, &app.session.doc) && !Arc::ptr_eq(&w.world, &now);
+    // (an Assemble-mode drag places the component in the design at each step: the design is the
+    // drag's own step, and `moved_bodies` still checks the bodies are the layer's, moved rigidly)
+    let dragged = crate::occurrence_drag::owns_design(app);
+    let valid = |w: &SceneWorld| w.base == base && (dragged || Arc::ptr_eq(&w.doc, &app.session.doc)) && !Arc::ptr_eq(&w.world, &now);
     // The same step of the drag (a frame without a move) draws as it did.
     let layer = match layer {
         Some(l) if Arc::ptr_eq(&l.shown, &now) && valid(&l.from) => return Some(l),
