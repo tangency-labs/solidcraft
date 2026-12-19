@@ -197,7 +197,12 @@ fn a_peg_through_a_hole_it_clears_does_not_meet_the_plate() {
     let mut plate = boolean_difference(&mut k, plate, hole).unwrap();
     let mut peg = create_cylinder(&mut k, Point3::new(2.0, 2.0, -2.0), 0.75, 5.0).unwrap();
     verdict_is(&k, &mut plate, &mut peg, 0.1, Verdict::No);
-    holds(&k, &mut plate, &mut peg, 0.25);
+    // the wall runs round the peg at 0.25 all the way, nearest everywhere: the pieces close
+    // in on that gap only as they shrink each way, so a 1e-6 bracket lies past the pair
+    // limit; a coarse one does not
+    let c = boundary_distance(&k, &mut plate, &mut peg, 0.1).unwrap();
+    assert_eq!(c.verdict, Verdict::Yes, "{c:?}");
+    assert!(c.lower <= 0.25 && 0.25 <= c.upper, "{c:?}");
 }
 
 #[test]
