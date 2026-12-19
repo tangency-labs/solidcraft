@@ -504,7 +504,12 @@ pub fn plan(
     } else {
         return Ok(None);
     };
-    if n_cyl.dot(radial) >= 0.0 {
+    // (at the same point of the rim: the edge's middle)
+    let Some(curve) = edge::evaluation_curve(b, first_edge)? else {
+        return Ok(None);
+    };
+    let middle = curve.evaluate_point(k, t)? - centre;
+    if n_cyl.dot(middle - axis * middle.dot(axis)) >= 0.0 {
         return Ok(None);
     }
     // the sizes: down the bore its whole length, on the ball a chord
