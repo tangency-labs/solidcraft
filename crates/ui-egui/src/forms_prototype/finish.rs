@@ -164,6 +164,13 @@ pub(super) fn flush_for_test(app: &mut SolveApp) -> Result<(), String> {
     tick(app);
     Ok(())
 }
+#[cfg(all(test, not(target_arch = "wasm32")))]
+/// Tests: wait for the Form command on its worker (see [`super::wait_for_workers`]).
+pub(super) fn wait_for_worker(app: &mut SolveApp) {
+    if let Some(pending) = app.forms_prototype.pending.as_mut() {
+        super::wait_for_answer(&mut pending.done);
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

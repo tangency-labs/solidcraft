@@ -12,7 +12,7 @@ fn refused(s: &mut Session, p: Value) -> String {
 
 fn weld(s: &mut Session, id: u64, number: u32, settings: WeldSettings) {
     settings.validate().unwrap();
-    s.doc_mut().welds.push(WeldRecord { id, number, label: None, settings, symbol: None, symbol_place: None, suppressed: false });
+    s.doc_mut().welds.push(WeldRecord { id, number, label: None, settings, symbol: None, symbol_place: None });
 }
 
 /// A fillet on both sides of its joint, five 40 mm elements a side, with every manufacturing field
@@ -381,7 +381,8 @@ fn a_suppressed_weld_says_suppressed_in_the_default_export() {
     let mut s = Session::default();
     weld(&mut s, 1, 1, spot());
     weld(&mut s, 2, 2, spot());
-    s.doc_mut().welds[1].suppressed = true;
+    let second = s.doc.welds[1].id;
+    s.doc_mut().suppressed_welds.insert(second);
     let before = s.doc.clone();
 
     let plain = run(&mut s, json!({}));

@@ -2565,6 +2565,40 @@ fn an_older_designs_fold_gets_its_side_once_as_it_opens_and_keeps_it() {
     }
 }
 
+/// A fold saved before folds kept their side, with no fixed point, folds the side it folded then
+/// as the design opens (#10606): the larger side of the base itself (x < 60 here), though a tall
+/// flange on the other side holds more of the sheet, which a fold made now keeps.
+#[test]
+fn an_older_designs_fold_keeps_the_side_the_build_that_saved_it_kept() {
+    use solidcraft_doc::FoldSide::{Left, Right};
+    let as_before = |d: &solidcraft_doc::Document| {
+        d.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SheetFold { side_as_before: true, .. }))
+    };
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2.5]], "height": 50}));
+    fold_line_at(&mut s, 60.0);
+    run(&mut s, "sheet.fold", json!({"sketch": "FoldLine", "curve": "fl"}));
+    assert_eq!(fold_stays(&s), Some(Right));
+    let made = bbox(&mut s);
+    let volume_made = volume(&mut s);
+    // The file such a build saved: no side on the fold, and a format before this change's.
+    let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    strip_stays(&mut file);
+    file["format_pending"].as_array_mut().unwrap().retain(|n| n != "fold-side-as-before");
+    let older = solidcraft_doc::Document::from_json(&file.to_string()).unwrap();
+    assert!(as_before(&older));
+    let mut s = Session::new(older);
+    assert_eq!(fold_stays(&s), Some(Left), "converted as it opens");
+    assert!(!as_before(&s.doc), "the side is kept in `stays`, the mark dropped");
+    // The base's left end lies where it was; folded the other way, it stood up from x = 60.
+    let opened = bbox(&mut s);
+    let min_x = |b: &Value| b["min"][0].as_f64().unwrap_or(f64::NAN);
+    assert!(min_x(&opened).abs() < 1e-6, "{opened}");
+    assert!(min_x(&made) > 50.0, "{made}");
+    assert!((volume(&mut s) - volume_made).abs() < 1e-6 * volume_made);
+}
+
 #[test]
 fn fold_carries_flanges_on_the_moving_side() {
     let mut s = Session::default();
@@ -11652,6 +11686,48 @@ fn a_flange_on_part_of_a_stepped_outline_spans_that_part() {
     assert!(rel(flat_area(&flat(&mut s)), expected) < 1e-9, "{} vs {expected}", flat_area(&flat(&mut s)));
 }
 
+/// #17541: a flange on a segment that stands proud of the rest of its side by less than bend
+/// radius + thickness (T 2, R 1: 3) still spans only that segment. On a 54 x 135.6 base whose
+/// left side steps out between Y 31.8 and Y 103.8, a flange picked on the step has one bend,
+/// 72 long, from Y 31.8 to Y 103.8, for a step of 0.5, 1, 2 or 2.9 as for 3 (#11034's case). Before,
+/// below 3 it ran the base's whole side (135.6). Two such steps, one on each long side, picked
+/// in one flange, give a 72 bend on each; before, they were refused ("ambiguous edge contact").
+#[test]
+fn a_flange_on_a_segment_stepping_out_less_than_its_bend_needs_spans_that_segment() {
+    let base = |s: &mut Session, left: f64, right: f64| {
+        run(s, "sheet.manage_rules", json!({"name": "R", "thickness": "2", "k_factor": "0.33", "bend_radius": "1", "active": true}));
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Flat"}));
+        // Each side steps out by its own amount between Y 31.8 and 103.8, or runs straight.
+        let mut pts = vec![[0.0, 0.0], [54.0, 0.0]];
+        if right > 0.0 {
+            pts.extend([[54.0, 31.8], [54.0 + right, 31.8], [54.0 + right, 103.8], [54.0, 103.8]]);
+        }
+        pts.extend([[54.0, 135.6], [0.0, 135.6], [0.0, 103.8], [-left, 103.8], [-left, 31.8], [0.0, 31.8]]);
+        run(s, "sketch.line", json!({"points": pts, "closed": true}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "sheet.flange", json!({"sketch": "Flat", "name": "Base"}));
+    };
+    let on_the_step = |spans: &[(f64, f64, f64)]| {
+        spans.iter().all(|&(len, y0, y1)| (len - 72.0).abs() < 1e-9 && (y0 - 31.8).abs() < 1e-9 && (y1 - 103.8).abs() < 1e-9)
+    };
+    for step in [0.5, 1.0, 2.0, 2.9, 3.0] {
+        let mut s = Session::default();
+        base(&mut s, step, 0.0);
+        run(&mut s, "sheet.flange", json!({"edges": [[-step, 68, 2]], "height": 22.7, "name": "Back"}));
+        let spans = bend_spans(&mut s);
+        assert!(spans.len() == 1 && on_the_step(&spans), "step {step}: {spans:?}");
+    }
+    let mut s = Session::default();
+    base(&mut s, 1.0, 1.0);
+    run(&mut s, "sheet.flange", json!({"edges": [[-1, 68, 2], [55, 68, 2]], "height": 22.7, "name": "Back"}));
+    let spans = bend_spans(&mut s);
+    assert!(spans.len() == 2 && on_the_step(&spans), "{spans:?}");
+    // One on each side: the base is 54 wide, so one bend lies left of its middle and one right.
+    let mut xs: Vec<f64> = flat(&mut s)["bends"].as_array().unwrap().iter().map(|b| b["start"][0].as_f64().unwrap()).collect();
+    xs.sort_by(f64::total_cmp);
+    assert!(xs.len() == 2 && xs[0] < 27.0 && xs[1] > 27.0, "{xs:?}");
+}
+
 /// The corner of a 130 x 90 base (T 1.2, R 1.2, K 0.4, gap 0.8) with 40 high walls on its front
 /// (y = 0) and right (x = 130) edges, made by one flange so that they close the corner between
 /// them; with `notch`, the front wall cut away from x 95 to the side wall's inside face (x 128.8),
@@ -14458,6 +14534,96 @@ fn a_ninety_degree_flange_beside_a_shallow_one_is_not_run_out_into_a_wedge() {
     }
 }
 
+#[test]
+fn obsolete_sheet_face_attachment_reopens_only_on_its_unique_exact_plane() {
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    circle_sketch(&mut s, "Holes", json!({"face": [30, 20, 2.5]}), [30.0, 20.0], 4.0);
+    let id = s.doc.find_feature("Holes").unwrap().id;
+    let plane = s.model.state().sketch(id).unwrap().plane;
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let sketch = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == id).unwrap();
+    // Old sheet labels are panel/side labels, never indices in today's face array.
+    sketch["plane"].as_object_mut().unwrap().remove("anchor");
+    sketch["plane"]["name"] = json!("sheet:Body1:#0:bottom");
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(reopened.model.state().sketch(id).unwrap().plane, plane);
+    // Rectangular stock: 100 * 60 * 2.5 mm³. No geometric change on reopen.
+    assert!((volume(&mut reopened) - 15000.0).abs() < 1e-6);
+    cut_through(&mut reopened, "Holes");
+    // Through circle: pi * (4/2)^2 * 2.5 = 10 pi mm³ removed.
+    assert!((volume(&mut reopened) - (15000.0 - 10.0 * PI)).abs() < 1e-5);
+    let again = Session::new(solidcraft_doc::Document::from_json(&reopened.doc.to_json()).unwrap());
+    assert!(again.model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(again.model.state().sketch(id).unwrap().plane, plane);
+
+    // A pick on the stock must not recover a saved plane displaced from that face.
+    let mut displaced = saved.clone();
+    let sketch = displaced["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == id).unwrap();
+    sketch["plane"]["plane"]["origin"] = json!([plane.origin.x, plane.origin.y, plane.origin.z + 1.0]);
+    let rejected = Session::new(solidcraft_doc::Document::from_json(&displaced.to_string()).unwrap());
+    let error = rejected.model.results.iter().find(|r| r.name == "Holes").unwrap().error.as_ref().unwrap();
+    assert!(error.contains("sheet:Body1:#0:bottom"));
+
+    let sketch = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == id).unwrap();
+    sketch["plane"]["at"] = json!([300, 200, 2.5]);
+    let rejected = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let error = rejected.model.results.iter().find(|r| r.name == "Holes").unwrap().error.as_ref().unwrap();
+    assert!(error.contains("sheet:Body1:#0:bottom"));
+}
+
+#[test]
+fn obsolete_sheet_face_construction_plane_recovers_in_the_shown_component_frame() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "SheetPart", "grounded": false}));
+    base(&mut s, 100.0, 60.0);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let id =
+        run(&mut s, "construct.plane.offset", json!({"base": {"face": [30, 20, 2.5]}, "offset": 3, "name": "Above"}))["feature"].as_u64().unwrap();
+    let original_state = s.model.state();
+    let original = original_state.construct.iter().find(|c| c.feature == id).unwrap();
+    let solidcraft_doc::construct::ConstructGeom::Plane(original) = &original.geom else { panic!("plane") };
+    let original = *original;
+    let mut before: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let feature = before["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == id).unwrap();
+    let mut legacy = feature["plane"]["base"].clone();
+    legacy.as_object_mut().unwrap().remove("anchor");
+    legacy["name"] = json!("sheet:Body1:#0:bottom");
+
+    // Move after saving the attachment: the sheet's top is now at z = 22.5,
+    // while its component-local face remains at z = 2.5.
+    run(&mut s, "occurrence.move", json!({"occurrence": "SheetPart", "translate": [0, 0, 20]}));
+    run(&mut s, "component.capture_position", json!({}));
+    let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    for shown in [true, false] {
+        let mut design = saved.clone();
+        let feature = design["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == id).unwrap();
+        let mut picked = legacy.clone();
+        if shown {
+            let z = picked["plane"]["origin"][2].as_f64().unwrap();
+            picked["plane"]["origin"][2] = json!(z + 20.0);
+            picked["at"] = json!([30, 20, 22.5]);
+        }
+        feature["plane"]["base"] = picked;
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&design.to_string()).unwrap());
+        if shown {
+            assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results);
+            let recovered_state = reopened.model.state();
+            let recovered = recovered_state.construct.iter().find(|c| c.feature == id).unwrap();
+            let solidcraft_doc::construct::ConstructGeom::Plane(recovered) = &recovered.geom else { panic!("plane") };
+            // Translating the face translates the offset plane equally, preserving its axes.
+            let mut expected = original;
+            expected.origin.z += 20.0;
+            assert_eq!(*recovered, expected);
+        } else {
+            let error = reopened.model.result(id).unwrap().error.as_deref().unwrap();
+            assert!(error.contains("sheet:Body1:#0:bottom"), "{error}");
+            assert!(reopened.model.state().construct.iter().all(|c| c.feature != id));
+        }
+    }
+}
+
 /// #29606's model (T-5707): a contour flange makes a U of walls 400 high joined by R30 bends, on a
 /// rule of T 1.5 and R = T, with a hem (length 15, flipped) on `edges`.
 fn contour_u_with_hems(edges: &Value) -> Session {
@@ -14797,6 +14963,29 @@ fn old_single_flange_panel_attachment_reopens_only_on_its_verified_cap() {
     let lost = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
     assert!(lost.model.results.iter().any(|r| r.error.as_ref().is_some_and(|e| e.to_string().contains("lost face attachment"))));
     assert!(matches!(lost.doc.sketch_face_attachment(id, &lost.model), solidcraft_doc::FaceAttachmentStatus::Lost { .. }));
+    assert!(lost.model.state().sketch(id).is_none());
+    let solidcraft_doc::FaceAttachmentStatus::Lost { repair_plane: Some(guide), .. } = lost.doc.sketch_face_attachment(id, &lost.model) else {
+        panic!("an unresolved sheet attachment must retain its saved repair guide");
+    };
+    assert_eq!(guide, reopened.model.state().sketch(id).unwrap().plane);
+    // The guide follows the unique author occurrence even though no sketch solved.
+    let mut moved_lost = (*moved.doc).clone();
+    let solidcraft_doc::FeatureKind::Sketch { plane: solidcraft_doc::PlaneRef::Face { at, .. }, .. } = &mut moved_lost.feature_mut(id).unwrap().kind
+    else {
+        panic!("expected a face sketch");
+    };
+    *at = cad_values::Vec3::new(500.0, 500.0, 500.0);
+    let moved_lost = Session::new(moved_lost);
+    assert!(moved_lost.model.state().sketch(id).is_none());
+    let solidcraft_doc::FaceAttachmentStatus::Lost { repair_plane: Some(moved_guide), .. } =
+        moved_lost.doc.sketch_face_attachment(id, &moved_lost.model)
+    else {
+        panic!("the saved guide must follow its author occurrence");
+    };
+    // The occurrence's translation is +200 mm along X, with no rotation.
+    let mut expected_guide = guide;
+    expected_guide.origin.x += 200.0;
+    assert_eq!(moved_guide, expected_guide);
 }
 
 /// A Join operation does not bridge empty space between a tab and a sheet panel.
@@ -14898,4 +15087,96 @@ fn a_saved_scale_of_a_perforated_sheet_opens_with_its_holes_scaled() {
     let want = (160.0 - 2.0 * PI * 0.8) * 8.0;
     let got = volume(&mut s);
     assert!(rel(got, want) < 1e-9, "opened: {got}, not {want}");
+}
+
+/// tangency-labs/solidcore#3751: a 90 degree inside return on the top edge of an 80 mm outside
+/// upstand builds and unfolds when the base sheet's outline is skewed by 0.1 mm over 600 mm.
+#[test]
+fn a_return_flange_on_a_slightly_skewed_upstand_builds_and_unfolds() {
+    let build = |skew: f64| {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "Test", "thickness": 1.2, "bend_radius": 1.2, "k_factor": 0.5, "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[0.0, 0.0], [600.0, 0.0], [600.0, 2000.0], [0.0, 2000.0 + skew]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"type": "base", "body_name": "Panel"}));
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({
+                "type": "edge",
+                "edges": [[600.0, 1000.0, 1.2], [300.0, 2000.0 + 0.5 * skew, 1.2]],
+                "height": 80.0,
+                "position": "outside",
+                "body": "Panel"
+            }),
+        );
+        let pick = if skew == 0.0 { [300.0, 2002.4, 80.0] } else { [300.1694046214493, 2002.4499717992298, 79.99999999975348] };
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({
+                "type": "edge",
+                "edges": [pick],
+                "height": 13.0,
+                "position": "inside",
+                "body": "Panel",
+                "angle": "90 deg",
+                "flip": false
+            }),
+        );
+        let folded_measure = run(&mut s, "inspect.measure", json!({}));
+        let folded_vol = folded_measure["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+        let folded_bbox = folded_measure["bodies"][0]["bbox"].clone();
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "skew {skew}");
+        let body = &state.bodies[0].body;
+        assert!(body.validity().is_empty(), "skew {skew}: {:?}", body.validity());
+        let folded_topo = (body.face_count(), body.edge_count(), body.vertex_count(), body.shell_count());
+        let expected_topo = if skew == 0.0 { (32, 66, 36, 1) } else { (34, 72, 40, 1) };
+        assert_eq!(folded_topo, expected_topo, "folded skew {skew}");
+        // Verify the 13 mm return flange panel sits in one horizontal plane at the top of the
+        // 80 mm upstand, extends 13 mm from the upstand's inner face (y = 2001.2 at x = 600),
+        // and keeps its free edge parallel to the skewed upstand.
+        let sh = &state.surface_sheets[0];
+        assert_eq!(sh.sheet.panels.len(), 4, "skew {skew}");
+        assert_eq!(sh.bends.len(), 3, "skew {skew}");
+        let places = sh.folded_places().expect("the sheet folds");
+        let ret_place = places[3].expect("return flange panel is placed");
+        let ret_world: Vec<_> =
+            sh.sheet.panels[3].region.outer.segs.iter().map(|g| ret_place.point([g.start().x, g.start().y, 0.0].into())).collect();
+        let z_min = ret_world.iter().map(|p| p.z).fold(f64::INFINITY, f64::min);
+        let z_max = ret_world.iter().map(|p| p.z).fold(f64::NEG_INFINITY, f64::max);
+        assert!(z_max - z_min < 1e-6 && z_min > 78.0 && z_max <= 80.0 + 1e-6, "return flange Z: {z_min}..{z_max}");
+        let free_verts: Vec<_> = ret_world.iter().copied().filter(|p| p.y > 2010.0).collect();
+        assert!(free_verts.len() >= 2, "missing return free-edge vertices: {ret_world:?}");
+        let left_free = free_verts.iter().copied().min_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+        let right_free = free_verts.iter().copied().max_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+        assert!(right_free.x - left_free.x > 590.0, "free edge span too short: {left_free:?}..{right_free:?}");
+        for v in [left_free, right_free] {
+            let want_y = 2001.2 + 13.0 + skew * (1.0 - v.x / 600.0);
+            assert!((v.y - want_y).abs() < 1e-3, "skew {skew}: free vertex {v:?} vs want_y {want_y}");
+        }
+        run(&mut s, "sheet.unfold", json!({"body": "Panel"}));
+        let flat_vol = volume(&mut s);
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "unfolded skew {skew}");
+        let flat = &state.bodies[0].body;
+        assert!(flat.validity().is_empty(), "unfolded skew {skew}: {:?}", flat.validity());
+        assert_eq!((flat.face_count(), flat.edge_count(), flat.vertex_count(), flat.shell_count()), expected_topo, "unfolded skew {skew}");
+        // With K = 0.5 the neutral surface is the mid-surface, so bending preserves volume.
+        assert!(rel(folded_vol, flat_vol) < 1e-9, "skew {skew}: folded {folded_vol} vs flat {flat_vol}");
+        (folded_vol, folded_bbox)
+    };
+    let (rect_vol, rect_bbox) = build(0.0);
+    let (skew_vol, skew_bbox) = build(0.1);
+    assert!((skew_bbox["max"][2].as_f64().unwrap() - 80.0).abs() < 1e-6, "{skew_bbox}");
+    let rect_ymax = rect_bbox["max"][1].as_f64().unwrap();
+    let skew_ymax = skew_bbox["max"][1].as_f64().unwrap();
+    assert!((rect_ymax - 2014.2).abs() < 1e-5, "rect_ymax {rect_ymax}");
+    // The 0.1 mm skew shifts the x = 0 end of the 13 mm return by +0.1 mm along Y.
+    assert!((skew_ymax - rect_ymax - 0.1).abs() < 1e-4, "skew_ymax {skew_ymax} vs rect_ymax {rect_ymax}");
+    // The 0.1 mm skew increases the base trapezoid area by 30 mm^2 (+36 mm^3 volume) plus the
+    // small corner-mitre difference on the slightly longer skewed upstand/return.
+    assert!((skew_vol - rect_vol - 36.0).abs() < 1.0, "skew {skew_vol} vs rect {rect_vol}");
 }

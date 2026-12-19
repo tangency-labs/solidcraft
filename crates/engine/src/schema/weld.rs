@@ -298,7 +298,9 @@ mod tests {
     }
     /// W36: weld.suppress turns welds off and back on: a suppressed weld keeps its record and
     /// builds no bead, weld.status says so, it is saved and read back, undo turns it back; welds
-    /// already so add no undo step; an unknown, repeated or missing weld changes nothing.
+    /// already so add no undo step; an unknown, repeated or missing weld changes nothing. The
+    /// list is saved beside the records, so a reader that does not know it still reads every
+    /// weld; deleting a weld takes it off the list.
     #[test]
     fn weld_suppress_turns_welds_off_and_on() {
         let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
@@ -323,7 +325,7 @@ mod tests {
         assert!(conforms(&schema, &schema, &reply), "{reply}");
         assert_eq!(reply, json!({"ids":[id],"suppressed":true,"changed":1}));
         assert_eq!(s.undo.len(), undo + 1);
-        assert!(s.doc.welds[0].suppressed);
+        assert!(s.doc.suppressed_welds.contains(&id));
         assert_eq!(bodies(&s), 2, "a suppressed weld adds no bead");
         let status = s.execute("weld.status", &json!({})).unwrap();
         assert_eq!(status["welds"][0]["status"], "suppressed", "{status}");
@@ -332,11 +334,27 @@ mod tests {
         assert_eq!(s.execute("weld.suppress", &json!({"ids":[id],"suppressed":true})).unwrap()["changed"], 0);
         assert_eq!(s.undo.len(), undo + 1);
 
-        // saved and read back; a weld that is on writes nothing
+        // saved beside the records, which stay as the last release writes them, and read back
         let saved: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
-        assert_eq!(saved["welds"][0]["suppressed"], true, "{saved}");
+        assert_eq!(saved["suppressed_welds"], json!([id]), "{saved}");
+        assert!(saved["welds"][0].get("suppressed").is_none(), "{saved}");
         let read = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
-        assert!(read.welds[0].suppressed);
+        assert!(read.suppressed_welds.contains(&id));
+
+        // A reader that does not know the list (the last release: a newer file, the list an
+        // unknown top-level section) leaves out only the list: both welds are read, the one that
+        // was off and the one that was on, and both build.
+        let on = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
+        let mut older: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let list = older.as_object_mut().unwrap().remove("suppressed_welds").unwrap();
+        older["a_list_this_build_does_not_know"] = list;
+        older["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1));
+        let opened = solidcraft_doc::format::read(&older.to_string()).unwrap();
+        assert!(opened.newer_file.is_some(), "read as a newer file");
+        assert_eq!(opened.welds.iter().map(|w| w.id).collect::<Vec<_>>(), vec![id, on], "every weld is read");
+        assert!(opened.suppressed_welds.is_empty());
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.welds.len(), 1, "the second weld undone");
 
         let before = s.doc.clone();
         for bad in [
@@ -351,13 +369,18 @@ mod tests {
         }
 
         s.execute("edit.undo", &json!({})).unwrap();
-        assert!(!s.doc.welds[0].suppressed);
+        assert!(s.doc.suppressed_welds.is_empty());
         assert_eq!(bodies(&s), 3);
         s.execute("weld.suppress", &json!({"ids":[id],"suppressed":true})).unwrap();
         assert_eq!(s.execute("weld.suppress", &json!({"ids":[id],"suppressed":false})).unwrap()["changed"], 1);
         assert_eq!(bodies(&s), 3, "on again, it builds again");
         let saved: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
-        assert!(saved["welds"][0].get("suppressed").is_none(), "{saved}");
+        assert!(saved.get("suppressed_welds").is_none(), "{saved}");
+
+        // a deleted weld leaves the list
+        s.execute("weld.suppress", &json!({"ids":[id],"suppressed":true})).unwrap();
+        s.execute("weld.delete", &json!({"id":id})).unwrap();
+        assert!(s.doc.suppressed_welds.is_empty());
     }
     /// T80: weld.status follows each weld onto its parts as they are now and says where it stands,
     /// saving nothing: built on the parts, suppressed with the web's feature, built again when it
@@ -518,6 +541,53 @@ mod tests {
         for bad in [json!({"id":id,"along":1.5}), json!({"id":id,"offset":[1e7,0,0]}), json!({"id":id + 1000,"along":0.5}), json!({"id":id,"spin":1})]
         {
             assert!(s.execute("weld.symbol.place", &bad).is_err(), "{bad}");
+        }
+    }
+    /// W18: one weld's symbol is hidden and shown again on its own, one undo step each; asking for
+    /// what is already so adds none; hidden ids save in the design's visibility list only while it
+    /// is not empty; bad lists are refused.
+    #[test]
+    fn weld_symbol_visibility() {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        let weld = |s: &mut Session| {
+            s.execute("weld.create", &json!({"weld_type":"fillet","picks":{"line":[{"point":[1,2,3]}]}})).unwrap()["id"].as_u64().unwrap()
+        };
+        let (a, b) = (weld(&mut s), weld(&mut s));
+        let shown = |s: &Session| s.doc.welds.iter().map(|w| !s.visibility.hidden_weld_symbols.contains(&w.id)).collect::<Vec<_>>();
+        let saved = |s: &Session| crate::as_saved(&s.doc, &s.visibility, &s.dimension_values).to_json();
+        assert_eq!(shown(&s), [true, true], "a new weld's symbol shows");
+        let schema = serde_json::to_value(output_schema_for::<WeldSymbolVisibility>()).unwrap();
+        let reply = s.execute("weld.symbol.visibility", &json!({"ids":[b],"visible":false})).unwrap();
+        assert!(conforms(&schema, &schema, &reply), "{reply}");
+        assert_eq!(reply["changed"], json!([b]));
+        assert_eq!(shown(&s), [true, false], "only that weld's symbol hides");
+        assert!(saved(&s).contains("hidden_weld_symbols"), "a hidden symbol is saved");
+        let undo_depth = s.undo.len();
+        let again = s.execute("weld.symbol.visibility", &json!({"ids":[b],"visible":false})).unwrap();
+        assert_eq!(again["changed"], json!([]));
+        assert_eq!(s.undo.len(), undo_depth, "nothing changed: no undo step");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(shown(&s), [true, true], "one undo step");
+        s.execute("weld.symbol.visibility", &json!({"ids":[a, b],"visible":false})).unwrap();
+        s.execute("weld.symbol.visibility", &json!({"ids":[a, b],"visible":true})).unwrap();
+        assert_eq!(shown(&s), [true, true]);
+        assert_eq!(s.visibility.hidden_weld_symbols, Vec::<u64>::new(), "showing both leaves the list empty");
+        assert!(!saved(&s).contains("hidden_weld_symbols"), "a shown symbol saves nothing");
+        // Show all (the browser's) shows a weld symbol hidden by its row's eye too (CodeRabbit on
+        // #29397), counted among what it changed
+        s.execute("weld.symbol.visibility", &json!({"ids":[b],"visible":false})).unwrap();
+        let all = s.execute("browser.visibility", &json!({"folder":"all","visible":true})).unwrap();
+        assert_eq!(shown(&s), [true, true], "{all}");
+        assert_eq!(s.visibility.hidden_weld_symbols, Vec::<u64>::new());
+        assert!(all["changed"].as_u64().is_some_and(|n| n >= 1), "{all}");
+        for bad in [
+            json!({"ids":[],"visible":true}),
+            json!({"ids":[a, a],"visible":true}),
+            json!({"ids":[b + 1000],"visible":true}),
+            json!({"ids":[a]}),
+            json!({"ids":[a],"visible":true,"spin":1}),
+        ] {
+            assert!(s.execute("weld.symbol.visibility", &bad).is_err(), "{bad}");
         }
     }
 }
@@ -943,6 +1013,23 @@ pub struct WeldSymbolPlaced {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
+/// Show or hide welds' symbols in the 3D view, each on its own (#24180, W18).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldSymbolVisibilityParams {
+    /// Weld identities returned by weld.create: 1 to 10000, each once.
+    pub ids: Vec<u64>,
+    /// True shows their symbols, false hides them.
+    pub visible: bool,
+}
+/// The welds whose symbol changed; one already as asked is left out.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldSymbolVisibility {
+    pub changed: Vec<u64>,
+    pub visible: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
 /// Where the design's welds stand with their parts as they are now: each found again by its picks'
 /// names and built there. Read only: nothing is saved.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -986,9 +1073,17 @@ pub struct WeldStatusEntry {
     /// a hole, cope or notch, and is built in `stretches` stretches, `length` mm in all;
     /// hole_under_toe: a hole lies under a toe of joint `joint`'s bead in the part `part`, and the
     /// bead is built over it; concavity_past_standard: the concave face takes joint `joint`'s
-    /// throat to `throat` mm, under `size` mm, the throat of its legs, outside `source`).
+    /// throat to `throat` mm, under `size` mm, the throat of its legs, outside `source`;
+    /// stops_past_fillet_angle: round a tube on a tube joint `joint`'s bead stops where the faces
+    /// open past `degrees`, per `source`, and a groove weld is needed beyond;
+    /// stops_where_leg_leaves_face: round a tube on a tube joint `joint`'s bead stops where a leg
+    /// runs off its face, the faces meeting at `degrees`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<WeldStatusNote>,
+    /// For every status but built: true when its bead on show is its last good shape (drawn in the theme's error colour),
+    /// kept from when it last built in this session; left out when it shows none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub last_good_shape: bool,
 }
 /// A note on a built weld: its code, the numbers its words take, and its words, by name.
 #[derive(Debug, Serialize, JsonSchema)]

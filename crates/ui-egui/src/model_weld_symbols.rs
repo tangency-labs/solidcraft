@@ -10,7 +10,8 @@
 //!   arrow.
 //! - The symbol faces the screen and keeps its size at any zoom, as notes and frames do.
 //! - The Annotations folder's Weld Symbols kind (its menu, and the group's eye) shows or hides
-//!   them all; they stay out of the way while a sketch is edited.
+//!   them all, and each weld's row has its own eye (W18, the design's
+//!   `visibility.hidden_weld_symbols`); they stay out of the way while a sketch is edited.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -104,7 +105,7 @@ fn convention(record: &WeldRecord) -> weld::Convention {
     }
 }
 
-/// The welds with a symbol, each where it stands with the model now.
+/// The welds with a symbol, each where it stands with the model now; a suppressed weld has none.
 pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
     let doc = &app.session.doc;
     let state = app.session.model.state();
@@ -115,6 +116,8 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
     let shown: Vec<Shown> = doc
         .welds
         .iter()
+        // A suppressed weld calls for no bead, so it shows no symbol either (#24180 W36).
+        .filter(|record| !doc.suppressed_welds.contains(&record.id))
         .filter_map(|record| {
             let symbol = record.symbol.clone().or_else(|| record.settings.symbol().ok())?;
             // The parts its picks name, as they are placed now.
@@ -194,7 +197,10 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let height = f64::from(t.font_body).clamp(1.0, 20.0);
     let style = weld::Style { height_mm: height, width_mm: (height / 10.0).clamp(0.01, height / 4.0) };
     let ink = t.text;
-    for w in worked(app).iter() {
+    // Whether a symbol draws is read live: hiding one changes only the drawing, not the welds.
+    // The hidden ids go into a set once per frame, so the check stays flat for many hidden symbols.
+    let hidden: std::collections::HashSet<u64> = app.session.visibility.hidden_weld_symbols.iter().copied().collect();
+    for w in worked(app).iter().filter(|w| !hidden.contains(&w.id)) {
         let Some(place) = w.place else { continue };
         let Some(arrow) = proj.to_screen(Vec3::from(place.arrow)) else { continue };
         // The elbow where its saved place puts it, else up and to the right of the arrow.

@@ -270,7 +270,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             .doc
             .welds
             .iter()
-            .filter(|weld| weld.suppressed)
+            .filter(|weld| s.doc.suppressed_welds.contains(&weld.id))
             .map(|weld| WeldStatusEntry {
                 id: weld.id,
                 number: format!("W{}", weld.number),
@@ -281,6 +281,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
                 part: None,
                 faces: Vec::new(),
                 notes: Vec::new(),
+                last_good_shape: false,
             })
             .collect();
         Some(cheap)

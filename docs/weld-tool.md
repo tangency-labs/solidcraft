@@ -11,15 +11,22 @@ place it builds its bead after every feature, display only, for the Welds folder
 adds `(2)`, `(3)`…), in a bronze colour. A bead is not a body: it is not listed
 under Bodies, does not count in mass properties and is not exported. Most welds
 need no real body. Beads become bodies only through "Convert welds to bodies",
-which is not built yet. A weld that does not build (its part or face is gone, or the
-size does not fit) has no bead; `weld.status` says why. A weld is built again only
-when its settings or the parts its picks name change.
+which is not built yet. A weld that does not build when the design is opened, or
+that never built in this session, has no bead; `weld.status` says why. A weld that
+built earlier in the session and then stops building (its part or face is gone, or
+the size does not fit) keeps its last good shape: the bead it last built stays in
+the Welds folder, `weld.status` marks it `last_good_shape: true`, and the folder
+shows the bead in the theme's error colour, the app's one error red in both themes.
+The keeping lasts only for the session: nothing new is saved. A weld is built again
+only when its settings or the parts its picks name change.
 
 `weld.suppress {"ids": [...], "suppressed": true}` turns welds off: each keeps its record, number,
-label and symbol, but builds no bead and adds nothing to the model, and `weld.status` reports it
-`suppressed` ("W1 is suppressed"). `"suppressed": false` turns them back on, and they build
+label and symbol, but builds no bead, adds nothing to the model and shows no symbol on it, and
+`weld.status` reports it `suppressed` ("W1 is suppressed"). `"suppressed": false` turns them
+back on, and they build
 again. The welds named change together or not at all, in one undo step; welds already so add
-none. A suppressed weld saves `"suppressed": true` on its record.
+none. The design saves the suppressed welds as one list, `suppressed_welds`, beside
+the weld records; deleting a weld takes it off the list.
 
 A configuration can suppress welds too: `config.configure {"welds": [id, ...]}` (or
 `config.column {"weld": id}`) adds a column `suppress_weld:W1` (the weld's label when it has one),

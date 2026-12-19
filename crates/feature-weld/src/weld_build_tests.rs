@@ -28,7 +28,7 @@ fn saved(weld_type: &str, size: &[(&str, f64)], picks: Vec<(&str, Vec<WeldPick>)
         ..WeldSettings::default()
     };
     edit(&mut settings);
-    let record = WeldRecord { id: 1, number: 1, label: None, settings, symbol: None, symbol_place: None, suppressed: false };
+    let record = WeldRecord { id: 1, number: 1, label: None, settings, symbol: None, symbol_place: None };
     let back: WeldRecord = serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
     back.settings
 }
@@ -47,7 +47,7 @@ fn placed<const N: usize>(parts: [Body; N], there: bool) -> [Body; N] {
 /// and in its symbol, made from its settings, alike.
 fn marked(s: WeldSettings, parts: &[(&str, &Body)]) -> bool {
     let symbol = s.symbol().ok();
-    let mut record = WeldRecord { id: 1, number: 1, label: None, settings: s, symbol, symbol_place: None, suppressed: false };
+    let mut record = WeldRecord { id: 1, number: 1, label: None, settings: s, symbol, symbol_place: None };
     super::build_record(&mut record, parts).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(record.symbol.as_ref().map(|w| w.all_round), Some(record.settings.all_around), "the symbol and the settings agree");
     record.settings.all_around
@@ -998,7 +998,7 @@ fn an_intermittent_fillet_on_one_part_builds_and_its_lengths_stop_at_the_joint_s
 #[test]
 fn an_intermittent_fillet_saves_where_its_lengths_start_and_keeps_it_when_the_parts_move() {
     let spans = WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 25.0 };
-    let record = |settings: WeldSettings| WeldRecord { id: 1, number: 1, label: None, settings, symbol: None, symbol_place: None, suppressed: false };
+    let record = |settings: WeldSettings| WeldRecord { id: 1, number: 1, label: None, settings, symbol: None, symbol_place: None };
     let [web, base] = web_on_base(false);
     let mut here = record(intermittent(&web, &base, ["web", "base"], spans.clone(), false));
     let first = super::build_record(&mut here, &[("web", &web), ("base", &base)]).unwrap_or_else(|e| panic!("{e}"));
@@ -1043,20 +1043,66 @@ fn an_intermittent_fillet_s_lengths_start_at_the_end_its_saved_start_touches() {
     }
 }
 
-/// T345: intermittent lengths on a fillet along two edges (both sides of the web) are refused for
-/// now, naming the fix: weld each edge on its own.
+/// T345, #24180 W22: intermittent lengths on a fillet along two edges (both sides of the web) are
+/// refused unless the weld is on both sides, naming the fix. On both sides each joint gets its own
+/// row of 2 lengths of 10 at a pitch of 25 along the 40 foot, from the same end: chain, the
+/// lengths opposite each other (20 of each triangle of 12.5); staggered, the second side's half a
+/// pitch on, its second length cut at the joint's end (12.5 of it), with that side's notice.
 #[test]
-fn an_intermittent_fillet_along_two_edges_is_refused_for_now() {
+fn an_intermittent_fillet_on_both_sides_of_a_web_builds_chain_or_staggered() {
     let [web, base] = web_on_base(false);
     let (w1, w2, b1, b2) = ([-4.0, 0.0, 20.0], [4.0, 0.0, 20.0], [-15.0, 0.0, 8.0], [15.0, 0.0, 8.0]);
     let x = [1.0, 0.0, 0.0];
     let top = face_at(&base, UP, b1);
     let line = vec![face("web", face_at(&web, x, w1), w1), face("base", top, b1), face("web", face_at(&web, x, w2), w2), face("base", top, b2)];
-    let s = saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| {
-        (s.face, s.spans) = ("flat".into(), Some(WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 25.0 }));
-    });
-    let got = build_weld(&s, &[("web", &web), ("base", &base)]).map(|_| ());
+    let settings = |both: bool, staggered: bool| {
+        saved("fillet", &[("z", 5.0)], vec![("line", line.clone())], |s| {
+            (s.face, s.spans) = ("flat".into(), Some(WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 25.0 }));
+            (s.both_sides, s.staggered) = (both, staggered);
+        })
+    };
+    let got = build_weld(&settings(false, false), &[("web", &web), ("base", &base)]).map(|_| ());
     assert!(matches!(got, Err(WeldBuildRefusal::Fillet(crate::weld_fillet::FilletRefusal::RowOnSeveralEdges { edges: 2 }))), "{got:?}");
+    // each side's volume and the y its lengths reach from and to
+    let sides = |staggered: bool| {
+        let built =
+            build_weld(&settings(true, staggered), &[("web", &web), ("base", &base)]).unwrap_or_else(|e| panic!("staggered {staggered}: {e}"));
+        let reach: Vec<[f64; 3]> = built
+            .bodies
+            .iter()
+            .map(|b| {
+                let bounds = b.exact_bounds().unwrap();
+                [b.volume_at(1e-9).unwrap(), bounds.min.y, bounds.max.y]
+            })
+            .collect();
+        (reach, built.notices)
+    };
+    let (chain, notices) = sides(false);
+    assert!(notices.is_empty(), "{notices:?}");
+    let [one, two] = chain.as_slice() else { panic!("a body on each side: {chain:?}") };
+    for side in [one, two] {
+        assert!((side[0] - 12.5 * 20.0).abs() < 1e-6, "chain: {chain:?}");
+    }
+    assert!((one[1] - two[1]).abs() < 1e-6 && (one[2] - two[2]).abs() < 1e-6, "chain lengths opposite each other: {chain:?}");
+    assert!((one[2] - one[1] - 35.0).abs() < 1e-6, "chain from one end: {chain:?}");
+
+    let (staggered, notices) = sides(true);
+    let [one, two] = staggered.as_slice() else { panic!("a body on each side: {staggered:?}") };
+    assert!((one[0] - 12.5 * 20.0).abs() < 1e-6 && (two[0] - 12.5 * 12.5).abs() < 1e-6, "staggered: {staggered:?}");
+    // the second side runs from half a pitch past the first's start to the joint's far end
+    assert!((two[2] - two[1] - 27.5).abs() < 1e-6, "staggered half a pitch on: {staggered:?}");
+    assert!(
+        matches!(notices.as_slice(), [WeldNotice::Fillet(crate::weld_fillet::FilletNotice::RowPastJoint { joint: 2, built: 2, saved: 2, .. })]),
+        "{notices:?}"
+    );
+    // a pitch of 100 on the 40 foot: the staggered side's half pitch, 50, is past the joint's end;
+    // refused, never welded whole
+    let far = saved("fillet", &[("z", 5.0)], vec![("line", line.clone())], |s| {
+        (s.face, s.spans) = ("flat".into(), Some(WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 100.0 }));
+        (s.both_sides, s.staggered) = (true, true);
+    });
+    let got = build_weld(&far, &[("web", &web), ("base", &base)]).map(|b| b.bodies.len());
+    assert!(got.as_ref().is_err_and(|e| e.to_string().contains("past the joint's end")), "{got:?}");
 }
 
 /// The settings of a fillet with legs of 5 between the left face of `web` (x = -4) and the top of

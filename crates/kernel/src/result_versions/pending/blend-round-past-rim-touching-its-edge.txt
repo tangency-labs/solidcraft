@@ -1,1 +1,0 @@
-blend: a concave round or chamfer whose face narrows to a point where its edge touches the face's rim tangentially (a boss whose side touches its plate's rim) is built, trimmed by the rim's cylinder, cone or plane carried on, instead of refused (tangency-labs/solidcore#3466)

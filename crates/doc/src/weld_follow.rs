@@ -124,7 +124,7 @@ pub fn follow_document(doc: &mut Document, state: &ModelState) -> Vec<DocumentWe
     let mut followed = Vec::with_capacity(doc.welds.len());
     for record in &mut doc.welds {
         // A weld turned off is neither followed nor built (#24180 W36): it keeps what it saved.
-        if record.suppressed {
+        if doc.suppressed_welds.contains(&record.id) {
             let why = format!("{} is suppressed", record.label.clone().unwrap_or_else(|| format!("W{}", record.number)));
             followed.push(DocumentWeld { id: record.id, status: WeldStatus::Suppressed(why), built: None, saved: false });
             continue;

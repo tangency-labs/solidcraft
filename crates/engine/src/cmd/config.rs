@@ -3243,7 +3243,7 @@ mod tests {
         run(&mut s, "config.row", json!({"name": "Without W1", "values": {"suppress_weld:W1": true}}));
 
         run(&mut s, "config.activate", json!({"row": "Without W1"}));
-        let on = |s: &Session, id: u64| s.doc.welds.iter().find(|w| w.id == id).map(|w| w.suppressed);
+        let on = |s: &Session, id: u64| s.doc.welds.iter().any(|w| w.id == id).then(|| s.doc.suppressed_welds.contains(&id));
         assert_eq!((on(&s, w1), on(&s, w2)), (Some(true), Some(false)));
         assert!(s.doc.configuration_matches());
         run(&mut s, "weld.suppress", json!({"ids": [w2], "suppressed": true}));

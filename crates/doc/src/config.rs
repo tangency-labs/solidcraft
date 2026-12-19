@@ -375,7 +375,7 @@ impl Document {
             }),
             Column::Suppress(id) => self.feature(*id).map(|f| f.suppressed.to_string()),
             Column::SuppressJoint(id) => self.joint(*id).map(|j| j.suppressed.to_string()),
-            Column::SuppressWeld(id) => self.welds.iter().find(|w| w.id == *id).map(|w| w.suppressed.to_string()),
+            Column::SuppressWeld(id) => self.welds.iter().any(|w| w.id == *id).then(|| self.suppressed_welds.contains(id).to_string()),
             Column::Material(body) => Some(self.materials.get(body).cloned().unwrap_or_else(|| DEFAULT_MATERIAL.into())),
             Column::Appearance(body) => Some(self.appearances.bodies.get(body).and_then(|look| serde_json::to_string(look).ok()).unwrap_or_default()),
             Column::ComponentAppearance(id) => {
@@ -506,12 +506,14 @@ impl Document {
                 }
                 Column::SuppressWeld(id) => {
                     let on = suppression_cell(v)?;
-                    let w = next
-                        .welds
-                        .iter_mut()
-                        .find(|w| w.id == *id)
-                        .ok_or_else(|| DocError::Unknown(format!("configuration `{row}`: weld {id} is gone")))?;
-                    w.suppressed = on;
+                    if !next.welds.iter().any(|w| w.id == *id) {
+                        return Err(DocError::Unknown(format!("configuration `{row}`: weld {id} is gone")));
+                    }
+                    if on {
+                        next.suppressed_welds.insert(*id);
+                    } else {
+                        next.suppressed_welds.remove(id);
+                    }
                 }
                 Column::Material(body) => match self.material_cell(v)? {
                     Some(material) => {
@@ -836,7 +838,7 @@ impl Document {
                 None => suppression_cell(v).is_ok_and(|on| self.joint(*id).is_some_and(|j| j.suppressed == on)),
             },
             Column::SuppressWeld(id) => {
-                let weld = |d: &Document| d.welds.iter().find(|w| w.id == *id).map(|w| w.suppressed);
+                let weld = |d: &Document| d.welds.iter().any(|w| w.id == *id).then(|| d.suppressed_welds.contains(id));
                 match expected.as_ref() {
                     Some(expected) => weld(self).is_some_and(|on| weld(expected) == Some(on)),
                     None => suppression_cell(v).is_ok_and(|on| weld(self) == Some(on)),
@@ -845,7 +847,7 @@ impl Document {
             Column::SuppressFolder(id) => expected.as_ref().is_some_and(|expected| self.folder_matches(expected, *id)),
             Column::Param(name) if self.text_param(name).is_some() => self.text_param(name).is_some_and(|p| {
                 // Read as applying the row reads it: a text built from parameters, or a text as typed.
-                let built = crate::text_params::is_built(v);
+                let built = self.builds_text(v);
                 p.built == built && p.text == if built { v.trim().to_string() } else { crate::text_params::unquote(v) }
             }),
             Column::Param(name) => {
