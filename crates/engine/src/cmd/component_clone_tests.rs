@@ -2823,3 +2823,82 @@ fn namespace_component_copy_avoids_existing_text_names() {
     let reopened = solidcraft_doc::Document::from_json(&target.doc.to_json()).unwrap();
     assert!(reopened.load_warnings.is_empty(), "{:?}", reopened.load_warnings);
 }
+
+#[test]
+fn a_copy_of_an_assembly_follows_the_parameters_its_parts_were_moved_by() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "dy", "expression": "10 mm"}));
+    let knob = component(&mut s, "Knob");
+    let kid = run(&mut s, "component.create", json!({"name": "Kid", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length":1,"width":1,"height":1,"body_name":"KidBox"}));
+    run(&mut s, "component.activate", json!({"component": knob}));
+    run(&mut s, "occurrence.move", json!({"occurrence": kid["occurrence"], "translate": ["0 mm", "dy", 0]}));
+    let copied = copy(&mut s, knob);
+    let new = copied["component"].as_u64().unwrap();
+    let placement = |s: &Session, owner: u64| s.doc.occurrences.iter().find(|o| o.parent == owner).unwrap().clone();
+    let (source, made) = (placement(&s, knob), placement(&s, new));
+    assert_eq!(made.expressed_moves.len(), 1, "the copy's part keeps the move it was typed with");
+    assert_eq!(made.expressed_moves[0].translate, source.expressed_moves[0].translate);
+    run(&mut s, "parameters.change", json!({"name": "dy", "expression": "25 mm"}));
+    let (source_after, made_after) = (placement(&s, knob), placement(&s, new));
+    let shift =
+        |a: &solidcraft_doc::Mat, b: &solidcraft_doc::Mat| -> Vec<f64> { a.iter().flatten().zip(b.iter().flatten()).map(|(a, b)| b - a).collect() };
+    let moved = shift(&source.transform, &source_after.transform);
+    assert!(moved.iter().any(|d| d.abs() > 1e-9), "the source's part follows the parameter");
+    assert_eq!(shift(&made.transform, &made_after.transform), moved, "the copy's part follows it by as much");
+}
+
+#[test]
+fn a_part_pasted_from_another_design_follows_the_parameters_its_move_was_typed_with() {
+    let mut source = Session::default();
+    run(&mut source, "parameters.add", json!({"name": "dy", "expression": "10 mm"}));
+    let knob = component(&mut source, "Knob");
+    let kid = run(&mut source, "component.create", json!({"name": "Kid", "grounded": false}));
+    run(&mut source, "solid.box", json!({"length":1,"width":1,"height":1,"body_name":"KidBox"}));
+    run(&mut source, "component.activate", json!({"component": knob}));
+    run(&mut source, "occurrence.move", json!({"occurrence": kid["occurrence"], "translate": ["0 mm", "dy", 0]}));
+    let occ = source.doc.occurrence_of(knob).unwrap().id;
+    let mut target = Session {
+        foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occ]]).unwrap())),
+        ..Session::default()
+    };
+    run(&mut target, "parameters.add", json!({"name": "dy", "expression": "3 mm"}));
+    let pasted = run(&mut target, "component.paste_from_design", json!({"translate":[0,80,0]}));
+    let notices = pasted.to_string();
+    let first = pasted["paths"][0][0].as_u64().unwrap();
+    let comp = target.doc.occurrences.iter().find(|o| o.id == first).unwrap().component;
+    let placement = |s: &Session| s.doc.occurrences.iter().find(|o| o.parent == comp).unwrap().clone();
+    let made = placement(&target);
+    assert_eq!(made.expressed_moves.len(), 1, "the pasted part keeps its move: {notices}");
+    // The target's own `dy` is not the source's: the one that came is named apart, and holds the source's value.
+    let name = made.expressed_moves[0].translate[1].clone().unwrap();
+    assert_ne!(name, "dy", "{name}");
+    assert_eq!(target.doc.param("dy").unwrap().expr, "3 mm");
+    run(&mut target, "parameters.change", json!({"name": name, "expression": "25 mm"}));
+    let after = placement(&target);
+    let moved: Vec<f64> = after.transform.iter().flatten().zip(made.transform.iter().flatten()).map(|(a, b)| a - b).collect();
+    assert!(moved.iter().any(|d| (d.abs() - 15.0).abs() < 1e-6), "the pasted part follows the copied parameter by 15 mm: {moved:?}");
+}
+
+#[test]
+fn a_part_pasted_from_a_design_in_other_units_says_its_move_was_left_out() {
+    let mut source = Session::default();
+    run(&mut source, "document.units", json!({"units": "in"}));
+    run(&mut source, "parameters.add", json!({"name": "dy", "expression": "1 in"}));
+    let knob = component(&mut source, "Knob");
+    let kid = run(&mut source, "component.create", json!({"name": "Kid", "grounded": false}));
+    run(&mut source, "solid.box", json!({"length":1,"width":1,"height":1,"body_name":"KidBox"}));
+    run(&mut source, "component.activate", json!({"component": knob}));
+    run(&mut source, "occurrence.move", json!({"occurrence": kid["occurrence"], "translate": ["0 mm", "dy + 2", 0]}));
+    let occ = source.doc.occurrence_of(knob).unwrap().id;
+    let mut target = Session {
+        foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occ]]).unwrap())),
+        ..Session::default()
+    };
+    let pasted = run(&mut target, "component.paste_from_design", json!({"translate":[0,80,0]}));
+    let first = pasted["paths"][0][0].as_u64().unwrap();
+    let comp = target.doc.occurrences.iter().find(|o| o.id == first).unwrap().component;
+    let made = target.doc.occurrences.iter().find(|o| o.parent == comp).unwrap();
+    assert!(made.expressed_moves.is_empty(), "{:?}", made.expressed_moves);
+    assert!(pasted.to_string().contains("Kid keeps its place but not the move"), "{pasted}");
+}
