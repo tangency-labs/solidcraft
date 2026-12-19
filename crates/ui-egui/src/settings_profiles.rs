@@ -76,6 +76,7 @@ const PROFILE_KEYS: &[&str] = &[
     "keyboard_profile",
     "language",
     "layout",
+    "level_key",
     "line_drag_draws_one",
     "line_hover_tangent_arc",
     "live_panel_drag_preview",
