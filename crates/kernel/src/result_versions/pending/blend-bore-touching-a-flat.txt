@@ -1,0 +1,1 @@
+blend: a tangent chain through a point where a perpendicular bore touches a flat face can now round between the two three-face contacts

@@ -593,6 +593,75 @@ fn rounds_whose_rails_cross_past_their_edges_ends_on_a_sphere_are_mitred() {
     }
 }
 
+/// The two neighbouring rounds of [`sphere_trimmed_block`] at 2 cross, so they are built in
+/// turns on a copy of the part (#22798). A finish judge moves the part 100 mm in x on the first
+/// turn's result, the part with one round (11 faces; a blend of both has 12, so the part itself
+/// is never open then). The turns' result, built before the move, must not replace the moved
+/// part, and the moved part still takes both rounds, mitred (measured moved back).
+#[test]
+fn rounds_in_turns_keep_a_concurrent_move() {
+    use solidcore_ops::body::FinishJudge;
+    use std::sync::OnceLock;
+    const SHIFT: [[f64; 4]; 4] = [
+        [1., 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., 1., 0.],
+        [100., 0., 0., 1.],
+    ];
+    const BACK: [[f64; 4]; 4] = [
+        [1., 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., 1., 0.],
+        [-100., 0., 0., 1.],
+    ];
+    static SUBJECT: OnceLock<Body> = OnceLock::new();
+    static MOVED: OnceLock<()> = OnceLock::new();
+    // (the judge's signature; a panic in it is swallowed, so the test asserts what it stored)
+    #[allow(clippy::needless_pass_by_value)]
+    fn moves(result: Body) -> Option<bool> {
+        if MOVED.get().is_none() && result.counts().unwrap()[0] == 11 {
+            SUBJECT.get().unwrap().transform(&SHIFT).unwrap();
+            MOVED.set(()).unwrap();
+        }
+        None
+    }
+
+    let (part, top) = sphere_trimmed_block(1.0);
+    SUBJECT.set(part).unwrap();
+    let body = SUBJECT.get().unwrap();
+    let got = blend_with(
+        body,
+        Blend::Round,
+        &[top[0], top[3]],
+        &[2.0],
+        &[],
+        Corners::Filled,
+        BlendOptions {
+            judge: Some(FinishJudge(moves)),
+            ..BlendOptions::default()
+        },
+    );
+    assert!(MOVED.get().is_some(), "no turn was judged: {got:?}");
+    assert!(matches!(got, Err(Error::ChangedMeanwhile)), "{got:?}");
+    // the part as the move left it
+    assert_eq!(body.counts().unwrap(), [10, 26, 18]);
+    assert_eq!(
+        body.classify_point([100., 0., 12.5]).unwrap(),
+        PointClass::Inside
+    );
+    assert_eq!(
+        body.classify_point([0., 0., 12.5]).unwrap(),
+        PointClass::Outside
+    );
+    let moved = [[130., -10., 25.], [115., 20., 25.]].map(|p| edge_at(body, p));
+    let made = blend(body, Blend::Round, &moved, &[2.0], &[], Corners::Filled).unwrap();
+    assert_eq!(made.made.len(), 2);
+    assert_eq!(body.counts().unwrap(), [12, 32, 22]);
+    body.transform(&BACK).unwrap();
+    let want = mitred_sphere_block_volume(2.0, [true, false, true, false]);
+    assert!(rel(volume(body), want) < 1e-9, "{} vs {want}", volume(body));
+}
+
 /// SolidCraft #21417: a 230 x 96 x 18 slab with a slot cut down 13 mm from z = 18
 /// (`(55, 2) -> (55 + skew, 11) -> (225, 11) -> (225, 2)`) and a trench cut 20 mm toward -X from
 /// x = 54 (`y` in `[0.75, 12.25]`, `z` in `[11.25, 19]`), leaving a ~1 mm wide land between them on
