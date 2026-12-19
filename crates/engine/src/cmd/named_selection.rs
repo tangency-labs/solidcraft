@@ -210,6 +210,49 @@ fn found(state: &solidcraft_doc::ModelState, mut it: Value) -> Option<Value> {
     }
 }
 
+impl Session {
+    /// Selections that can name STEP faces. A mixed selection is never exported in part.
+    pub fn named_face_selections(&self) -> impl Iterator<Item = &solidcraft_doc::NamedSelection> {
+        self.doc
+            .named_selections
+            .iter()
+            .filter(|group| !group.items.is_empty() && group.items.iter().all(|item| item.get("type").and_then(Value::as_str) == Some("face")))
+    }
+}
+
+/// Resolve the same references as Apply, without changing the live selection. Read the
+/// current persistent name after resolution: a rebuild may have renumbered the faces.
+pub(super) fn step_face_names(s: &Session, bodies: &[String], names: &mut solidcraft_io::StepFaceNames) -> Result<()> {
+    let cmd = "file.export_step";
+    let state = s.world_state()?;
+    let mut any = false;
+    for group in s.named_face_selections() {
+        for item in &group.items {
+            let missing = || bad(cmd, format!("a face in named selection `{}` is missing or is not a solid face. Update the selection", group.name));
+            let body = item.get("body").and_then(Value::as_str).ok_or_else(missing)?;
+            if !bodies.is_empty() && !bodies.iter().any(|b| b == body) {
+                continue;
+            }
+            let placed = state.body(body).filter(|b| !b.body.is_mesh()).ok_or_else(missing)?;
+            let face = found(&state, item.clone()).ok_or_else(missing)?;
+            let index = face.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()).ok_or_else(missing)?;
+            let refs = solidcraft_doc::naming::face_names(placed);
+            let reference = refs.get(index).ok_or_else(missing)?;
+            let by_face = names.entry(body.to_owned()).or_default();
+            if let Some(other) = by_face.insert(reference.clone(), group.name.clone())
+                && other != group.name
+            {
+                return Err(bad(cmd, format!("face {reference} on {body} has two STEP names, `{other}` and `{}`. Choose one name", group.name)));
+            }
+            any = true;
+        }
+    }
+    if !any {
+        return Err(bad(cmd, "no named selection of faces on the bodies to export"));
+    }
+    Ok(())
+}
+
 /// What the items are, in words: "3 components, 2 bodies, 1 face".
 fn summary(s: &Session, items: &[Value]) -> String {
     // components, bodies, faces, edges, sketches, features, other

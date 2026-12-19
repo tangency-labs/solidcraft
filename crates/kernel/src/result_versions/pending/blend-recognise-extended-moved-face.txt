@@ -1,0 +1,1 @@
+blend: recognise extended moved faces in the fillet run-out fill's offset-faces executive when the sampled drop check misses an extended domain (#34110)
