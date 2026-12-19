@@ -119,6 +119,52 @@ fn parts_touching_at_the_start_stop_it_only_passing_into_each_other() {
     assert!(num(&r["stopped_at"]).abs() < 0.01, "{r}");
 }
 
+fn a_slider_touching_its_wall() -> Session {
+    let mut s = Session::default();
+    block(&mut s, "Wall", [0.0, 0.0, 0.0], [100.0, 100.0, 100.0]);
+    block(&mut s, "Slide", [100.0, 20.0, 20.0], [100.0, 100.0, 100.0]);
+    let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": [1, 0, 0]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Slide", "at": at, "name": "Rail"}));
+    s
+}
+
+/// How near two faces of the slider's 100 mm boxes count as touching: a millionth of their
+/// diagonal.
+const SLIDE_TOUCH: f64 = 100.0 * 1.732_050_807_568_877_2 * 1e-6;
+/// How far into the wall the slide can stop. A pose is kept clear only while the lower end of its
+/// depth bracket is within the start's upper end (a touch) and the margin (a touch), and the bracket
+/// is at most an eighth of the tolerance (a touch) wide; the exact intersection may count a layer that
+/// thin as touching.
+const SLIDE_STOP: f64 = 2.125 * SLIDE_TOUCH;
+
+#[test]
+fn a_midpoint_the_depth_bracket_leaves_open_is_decided_by_shared_volume() {
+    let mut s = a_slider_touching_its_wall();
+    // At the flush start the depth bracket is [0, touch]. The two boxes'
+    // depth equals their x overlap. At 3 * touch it definitely grew by more
+    // than touch. Between touch and twice it the bracket does not decide, and
+    // the boxes' shared volume does: the stop is where they meet, within `SLIDE_STOP`.
+    // A `refine` of 1e-6 is below the drive's placement noise, so the bracket of the
+    // last steps is reported as `bisections`, as on main.
+    let params = |refine| json!({"joint": "Rail", "from": 0, "to": -3.0 * SLIDE_TOUCH, "step": 0.001, "refine": refine});
+    let coarse = run(&mut s, "joint.sweep", params(0.001));
+    assert!(by_parts(&coarse["stopped_by"], "Wall:1", "Slide:1"), "{coarse}");
+
+    let fine = run(&mut s, "joint.sweep", params(1e-6));
+    assert!(by_parts(&fine["stopped_by"], "Wall:1", "Slide:1"), "{fine}");
+    let at = num(&fine["stopped_at"]);
+    assert!((-SLIDE_STOP..=0.0).contains(&at), "{fine}");
+}
+
+#[test]
+fn find_limits_stops_a_slider_at_the_wall_it_touches() {
+    let mut s = a_slider_touching_its_wall();
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Rail", "step": 10, "refine": 1e-6}));
+    let (min, _, min_by, _) = limits(&r);
+    assert!(by_parts(&min_by, "Wall:1", "Slide:1"), "{r}");
+    assert!((-SLIDE_STOP..=0.0).contains(&min), "{r}");
+}
+
 /// A limit stops the door well short of `to`: the samples are still as fine as the motion up to
 /// the limit needs, so a thin plate just inside the limit is met, not stepped over.
 #[test]
@@ -772,19 +818,21 @@ fn a_sweep_spends_no_intersection_on_parts_fixed_to_each_other() {
     assert!((num(&alone["stopped_at"]) - at).abs() < 1e-12 && alone["budget_ran_out"].is_null(), "the same stop as with the cap: {alone}");
 }
 
-/// Samples 0.0011 mm apart: the meshes find the slider in at 0.12 mm (the bump's 0.06 and their
-/// 0.06 allowance), after about 110 clear samples. The sweep keeps the earliest and the latest 32,
-/// and the step where it goes in (at 0.060135 mm, about the 55th) is among those let go. That
-/// pair's exact onset is then unknown, the meshes' stop past the bump stands, and the sweep says
-/// `samples` instead of passing it as checked.
+/// Samples 0.0011 mm apart, the step where the slider goes into the bump (at 0.060135 mm, about
+/// the 55th). Its meshes' allowance (0.06) kept main going to about 0.12 mm, past the 32 earliest
+/// and latest samples the exact onset search keeps, and left that onset unknown (`samples`). The
+/// depth bracket of the slider and the bump does not decide there, so their exact shared volume
+/// does, at the step it goes in: the onset is among the kept samples, and the stop is the last
+/// clear pose before the bump with no budget run out.
 #[test]
-fn a_sweep_reports_a_pair_touching_at_the_start_left_unchecked() {
+fn a_sweep_stops_a_pair_touching_at_the_start_at_the_bump_it_meets() {
     let mut s = slider_between_bumps(false);
     let r = swept_into_a_bump(&mut s, 0.0011, json!([]));
     assert_eq!(r["touching_at_start"].as_array().map(Vec::len), Some(1), "{r}");
-    assert!(by_parts(&r["stopped_by"], "Slider:1", "Base:1"), "the meshes' contact: {r}");
-    assert_eq!((r["budget_ran_out"].as_str(), &r["budget_exceeded"]), (Some("samples"), &json!(true)), "{r}");
-    assert!(num(&r["stopped_at"]) > 0.0602, "the meshes' stop, past the bump: {r}");
+    assert!(by_parts(&r["stopped_by"], "Slider:1", "Base:1"), "the proved contact: {r}");
+    assert_eq!((&r["budget_ran_out"], &r["budget_exceeded"]), (&Value::Null, &json!(false)), "{r}");
+    let stop = num(&r["stopped_at"]);
+    assert!((0.0589..=0.06).contains(&stop), "the last checked pose before the bump: {r}");
 }
 
 /// The four-bar's rocker swings between its toggles, where the loop can no longer close (|Q| =
