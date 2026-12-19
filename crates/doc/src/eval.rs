@@ -153,11 +153,6 @@ pub struct ModelBody {
     /// is worked out from, guard direct replacement, and the table of a replacing body takes
     /// the old one's place.
     running_on: Arc<std::sync::Mutex<Option<(Body, Arc<kernel::RunningOn>)>>>,
-    /// The body's edges as fine polylines ([`ModelBody::blend_edge_lines`]), worked out once:
-    /// a fillet or chamfer remembers where its picked edges sat from them, on every preview of
-    /// every pick and size (T-4536: over half a second each on a spline rim). Shared by
-    /// snapshots of this geometry; the body's shape guards direct replacement.
-    blend_edge_lines: Arc<OnceLock<(Body, Option<Arc<Vec<kernel::EdgeInfo>>>)>>,
     /// The body's exact box ([`ModelBody::exact_box`]), measured once. Shared by snapshots of this
     /// geometry; the body guards direct replacement. It holds a handle on the body (no geometry is
     /// copied) and a box: about 0.2 KB for each body. A body replaced in place keeps its old handle
@@ -538,7 +533,6 @@ impl ModelBody {
             cam_curves: Arc::new(OnceLock::new()),
             edge_lines: Arc::new(OnceLock::new()),
             running_on: Arc::new(std::sync::Mutex::new(None)),
-            blend_edge_lines: Arc::new(OnceLock::new()),
             exact: Arc::new(OnceLock::new()),
             mirrored_mesh: None,
             opposite_hand: Arc::new(OnceLock::new()),
@@ -872,18 +866,6 @@ impl ModelBody {
     pub(crate) fn exact_box(&self) -> Option<solidcraft_geom::Aabb3> {
         let (body, measured) = self.exact.get_or_init(|| (self.body.clone(), more::exact_box(&self.body)));
         if body.same(&self.body) { *measured } else { more::exact_box(&self.body) }
-    }
-
-    /// The body's edges as polylines with a chord of a thousandth of its size (at least 1 µm),
-    /// the ones [`edge_refs`] finds a blend's picked edges on; `None` when the kernel cannot draw
-    /// them. Worked out once and shared by the snapshots of this geometry.
-    pub fn blend_edge_lines(&self) -> Option<Arc<Vec<kernel::EdgeInfo>>> {
-        let work = || {
-            let size = self.body.size();
-            self.body.edges((size * 1e-3).max(1e-3)).ok().map(Arc::new)
-        };
-        let (body, lines) = self.blend_edge_lines.get_or_init(|| (self.body.clone(), work()));
-        if placed_mesh::same_triangles(body, &self.body) { lines.clone() } else { work() }
     }
 
     /// The display edges that are one edge to the user with display edge `edge`, sorted, `edge`
@@ -17109,24 +17091,40 @@ fn picked_bodies(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) 
     }
 }
 
-/// References for edges picked at `pts` on the bodies a blend would go on (the state before it).
+/// References for edges picked at `pts` on the bodies a blend would go on (the state before it):
+/// the body's exact box ([`kernel::Body::exact_bounds`]), and the direction of the edge a blend
+/// takes at each pick ([`kernel::blend_edges`], the edge [`edge_names_for`] names) when its curve
+/// is one straight line ([`kernel::datum::edge_line`], what the references are read back with),
+/// else zero. A pick the blend finds no edge for has no direction. Nothing is read off a display
+/// mesh, so a reference does not change with the tessellation. Empty when a body's box cannot be
+/// measured.
 pub fn edge_refs(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Vec<EdgeRef> {
     let Some(on) = picked_bodies(st, body, pts) else { return Vec::new() };
-    let mut seen: BTreeMap<usize, Option<(Arc<Vec<kernel::EdgeInfo>>, solidcraft_geom::Aabb3)>> = BTreeMap::new();
-    let mut out = Vec::with_capacity(pts.len());
-    for (p, ti) in pts.iter().zip(on) {
-        let found = seen.entry(ti).or_insert_with(|| {
-            let mb = st.bodies.get(ti)?;
-            Some((mb.blend_edge_lines()?, mb.mesh().bounds()))
-        });
-        let Some((edges, bb)) = found else { return Vec::new() };
-        let e = edges.iter().min_by(|x, y| {
-            let d = |e: &kernel::EdgeInfo| e.points.windows(2).map(|w| p.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
-            d(x).total_cmp(&d(y))
-        });
-        out.push(EdgeRef { dir: e.map(edge_dir).unwrap_or(Vec3::ZERO), min: bb.min, max: bb.max });
+    let mut out: Vec<Option<EdgeRef>> = vec![None; pts.len()];
+    let mut done: Vec<usize> = Vec::new();
+    for &ti in &on {
+        if done.contains(&ti) {
+            continue;
+        }
+        done.push(ti);
+        let Some(b) = st.bodies.get(ti) else { return Vec::new() };
+        let Ok(bb) = b.body.exact_bounds() else { return Vec::new() };
+        // The body's picks are resolved together, as the blend resolves them.
+        let idx: Vec<usize> = on.iter().enumerate().filter(|(_, t)| **t == ti).map(|(i, _)| i).collect();
+        let at: Vec<Vec3> = idx.iter().filter_map(|i| pts.get(*i).copied()).collect();
+        let edges: Vec<Option<usize>> = match kernel::blend_edges(&b.body, &at) {
+            Ok(edges) => edges.into_iter().map(Some).collect(),
+            // One pick with no edge refuses them all: each of the others still has its edge.
+            Err(_) => at.iter().map(|p| kernel::blend_edges(&b.body, std::slice::from_ref(p)).ok().and_then(|e| e.first().copied())).collect(),
+        };
+        for (i, e) in idx.into_iter().zip(edges) {
+            let dir = e.and_then(|e| kernel::datum::edge_line(&b.body, e).ok()).map_or(Vec3::ZERO, |(_, along)| along);
+            if let Some(slot) = out.get_mut(i) {
+                *slot = Some(EdgeRef { dir, min: bb.min, max: bb.max });
+            }
+        }
     }
-    out
+    out.into_iter().collect::<Option<Vec<_>>>().unwrap_or_default()
 }
 
 /// Persistent names of the edges picked at `pts`, each on the body it lies on (see
@@ -17786,11 +17784,11 @@ pub(crate) fn blend_edges_on(
             continue;
         };
         // The body changed since the pick: the pick may now sit at an end of the edge. `None`: no
-        // box was saved with the pick.
+        // box was saved with the pick. The box now is the exact one, as [`edge_refs`] saves it; a
+        // body whose box cannot be measured counts as moved.
         let moved_since = f.edge_refs.get(i).map(|r| {
-            let now = mb.mesh().bounds();
             let tight = (mb.body.size() * 2e-3).max(1e-3);
-            now.min.dist(r.min) > tight || now.max.dist(r.max) > tight
+            !mb.body.exact_bounds().is_ok_and(|now| now.min.dist(r.min) <= tight && now.max.dist(r.max) <= tight)
         });
         let named = trusted_edge_name(f, i, p);
         // On the body the pick was made on, a pick on an edge named alike but for its faces' tie
@@ -40090,7 +40088,7 @@ mod blend_reference_hardening_tests {
         let mut picks = vec![Vec3::new(f64::NAN, 0.0, 0.0), Vec3::new(f64::INFINITY, 1.0, 1.0)];
         for _ in 0..300 {
             let b = &st.bodies[(rnd() * st.bodies.len() as f64) as usize];
-            let lines = b.blend_edge_lines().unwrap();
+            let lines = b.body.edges((b.body.size() * 1e-3).max(1e-3)).unwrap();
             let line = &lines[(rnd() * lines.len() as f64) as usize].points;
             let on = line[(rnd() * line.len() as f64) as usize];
             let dir = Vec3::new(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5).normalized().unwrap_or(Vec3::X);
@@ -40131,6 +40129,58 @@ mod blend_reference_hardening_tests {
             assert!(edge_names_for(&st, &None, &picks).iter().all(|n| !n.is_empty()));
         });
         assert_eq!(counts.edge_searches, 4, "{counts:?}");
+    }
+
+    /// #34766: a pick's reference holds the body's exact box, not its display mesh's. A cylinder
+    /// tilted off the axes reaches its extremes between the mesh's vertices, so the mesh's box
+    /// is smaller than the body by up to the display chord. The curved rim has no direction; a
+    /// box's straight edge has its own.
+    #[test]
+    fn edge_refs_hold_the_exact_box_and_the_edge_direction() {
+        // Base at the origin, unit axis a = (1, 2, 2)/3, radius 10, height 40. Along axis e_i
+        // the body runs from its base to h·a_i, and each end disc (radius r, normal a) reaches
+        // r·√(1 − a_i²) past its centre either way.
+        let a = [1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0];
+        let (r, h) = (10.0, 40.0);
+        let solid = kernel::cylinder(Vec3::ZERO, Vec3::new(a[0], a[1], a[2]), r, h).unwrap();
+        let tol = solid.tolerance();
+        let mut st = ModelState::default();
+        st.bodies.push(ModelBody::new("Tilted".into(), solid, 1));
+        // On the top rim: h·a + r·u with u = (−2, −1, 2)/3, a unit vector normal to a.
+        let rim = Vec3::new(40.0 / 3.0 - 20.0 / 3.0, 80.0 / 3.0 - 10.0 / 3.0, 80.0 / 3.0 + 20.0 / 3.0);
+        let refs = edge_refs(&st, &None, &[rim]);
+        assert_eq!(refs.len(), 1);
+        let reach = |ai: f64| r * (1.0 - ai * ai).sqrt();
+        let want_min = Vec3::new(-reach(a[0]), -reach(a[1]), -reach(a[2]));
+        let want_max = Vec3::new(h * a[0] + reach(a[0]), h * a[1] + reach(a[1]), h * a[2] + reach(a[2]));
+        assert!(refs[0].min.dist(want_min) <= tol && refs[0].max.dist(want_max) <= tol, "{:?} against {want_min}..{want_max}", refs[0]);
+        assert_eq!(refs[0].dir, Vec3::ZERO);
+
+        let mut st = ModelState::default();
+        st.bodies.push(ModelBody::new("Box".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap(), 1));
+        // On the edge x = 40, z = 10, which runs along y.
+        let refs = edge_refs(&st, &None, &[Vec3::new(40.0, 15.0, 10.0)]);
+        assert_eq!(refs.len(), 1);
+        assert_eq!((refs[0].min, refs[0].max), (Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)));
+        assert_eq!((refs[0].dir.x, refs[0].dir.y.abs(), refs[0].dir.z), (0.0, 1.0, 0.0));
+    }
+
+    /// #34766: a pick where an upright cylinder's seam meets its top rim takes the rim, as the
+    /// blend takes it and [`edge_names_for`] names it, so its reference has no direction; a pick
+    /// halfway up the seam takes the seam, which runs along the axis.
+    #[test]
+    fn edge_refs_take_the_edge_the_blend_takes() {
+        let solid = kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 40.0).unwrap();
+        let seams: Vec<_> = (0..solid.edge_count()).filter_map(|e| solid.edge_line(e)).collect();
+        assert_eq!(seams.len(), 1, "an upright cylinder has one straight edge, its seam");
+        let seam = &seams[0];
+        let top = if seam.start.z > seam.end.z { seam.start } else { seam.end };
+        let mut st = ModelState::default();
+        st.bodies.push(ModelBody::new("Upright".into(), solid, 1));
+        let refs = edge_refs(&st, &None, &[top, (seam.start + seam.end) * 0.5]);
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].dir, Vec3::ZERO, "the rim at {top}");
+        assert_eq!((refs[1].dir.x, refs[1].dir.y, refs[1].dir.z.abs()), (0.0, 0.0, 1.0), "the seam");
     }
 }
 
