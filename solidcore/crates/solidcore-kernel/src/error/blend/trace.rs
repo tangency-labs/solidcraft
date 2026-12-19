@@ -85,6 +85,16 @@ pub enum TraceFailure {
         /// The piece's weight at the joint's end.
         piece: f64,
     },
+    /// The union of the knots of the circular cross section generator's rails and centre
+    /// line has two consecutive knots, `knots`, that the B-spline knot fix-up at the kernel's
+    /// zero for parameters would merge or spread: no knot vector a B-spline keeps holds every
+    /// curve's knots, and moving a knot moves its curve. Also the rails' knots with a station
+    /// refined toward an end where they meet. The caller's curves
+    /// ([`ErrorKind::InvalidInput`]); status `SM_ERR`.
+    KnotUnionTooClose {
+        /// The two consecutive knots of the union.
+        knots: [f64; 2],
+    },
     /// The law corners' classification was given no end parameter for the corner after
     /// piece `piece`: its `ends` hold fewer parameters than there are pieces. The
     /// caller's input ([`ErrorKind::InvalidInput`]); status `SM_ERR`.
@@ -209,6 +219,7 @@ impl TraceFailure {
             Self::CurveNotExtendable => ErrorKind::Unsupported,
             Self::EdgeFacesTangent { .. } => ErrorKind::InvalidInput,
             Self::JointWeightNotPositive { .. } => ErrorKind::Unsupported,
+            Self::KnotUnionTooClose { .. } => ErrorKind::InvalidInput,
             Self::LawCornerEndMissing { .. } => ErrorKind::InvalidInput,
             Self::NoSingleSurfaceFoot { .. } => ErrorKind::NotFound,
             Self::RailKnotsNotRefinable { .. } => ErrorKind::InvalidInput,
@@ -246,6 +257,7 @@ impl TraceFailure {
             Self::CurveNotExtendable => SM_ERR,
             Self::EdgeFacesTangent { .. } => SM_ERR,
             Self::JointWeightNotPositive { .. } => SM_ERR,
+            Self::KnotUnionTooClose { .. } => SM_ERR,
             Self::LawCornerEndMissing { .. } => SM_ERR,
             Self::NoSingleSurfaceFoot { .. } => SM_ERR,
             Self::RailKnotsNotRefinable { .. } => SM_ERR,
@@ -308,6 +320,11 @@ impl core::fmt::Display for TraceFailure {
                 f,
                 "the weights at a joint of the round's pieces, {joined} and {piece}, are not \
                  both positive with a finite ratio"
+            ),
+            Self::KnotUnionTooClose { knots: [a, b] } => write!(
+                f,
+                "the knot union of the rails and centre line has knots {a} and {b}, too close for \
+                 a B-spline to keep both"
             ),
             Self::LawCornerEndMissing { piece } => {
                 write!(f, "the law corner after piece {piece} has no end parameter")

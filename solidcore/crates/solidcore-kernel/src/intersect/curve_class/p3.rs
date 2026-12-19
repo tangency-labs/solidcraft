@@ -2233,20 +2233,25 @@ pub fn change_edge_point_class_to_near_vertex<O: ClassObject>(
     // We should not snap to vertices that are not within tolerances.
     let edge_zone_tol_3d = pc.obj_zone_tol_3d(k, geometry)?;
     let src_zone_tol_3d = pc.src_zone_tol_3d();
+    // Not upstream: the end moves onto the vertex the classification names
+    // (`CurveClassification::vertex_zone`) only within that vertex's own source zone, as
+    // its drop and an edge hit's snap to it do; onto every other within the point's
+    let src_zone1 = super::p5::vertex_contact_zone(cc, edge_vertex1, src_zone_tol_3d);
+    let src_zone2 = super::p5::vertex_contact_zone(cc, edge_vertex2, src_zone_tol_3d);
 
     let summed1 = xsect_tol_3d_from_zones(
         k,
-        src_zone_tol_3d,
+        src_zone1,
         object_zone_tol_3d(k, geometry, Some(edge_vertex1))?,
     );
     let summed2 = xsect_tol_3d_from_zones(
         k,
-        src_zone_tol_3d,
+        src_zone2,
         object_zone_tol_3d(k, geometry, Some(edge_vertex2))?,
     );
     // A pole vertex bounds no material: its tolerance adds nothing, so snap to it only
     // within the curve's own local reach there (docs/booleans.md, "Seams and poles").
-    let vertex_tol = |vertex: O, vpt: Point3, dist: f64, summed: f64| -> Result<f64> {
+    let vertex_tol = |vertex: O, vpt: Point3, dist: f64, summed: f64, zone: f64| -> Result<f64> {
         if dist >= summed || cc.face_known_seam_free() {
             return Ok(summed);
         }
@@ -2257,12 +2262,12 @@ pub fn change_edge_point_class_to_near_vertex<O: ClassObject>(
             return Ok(summed);
         };
         let reach = cc.source_reach_at_point(k, geometry, source, vpt)?;
-        Ok(reach.contact_tolerance(crate::geom::tol::xsect_tol3d(k, src_zone_tol_3d), summed))
+        Ok(reach.contact_tolerance(crate::geom::tol::xsect_tol3d(k, zone), summed))
     };
-    let xsect_tol_3d1 = vertex_tol(edge_vertex1, p1, dist1, summed1)?;
-    let xsect_tol_3d2 = vertex_tol(edge_vertex2, p2, dist2, summed2)?;
+    let xsect_tol_3d1 = vertex_tol(edge_vertex1, p1, dist1, summed1, src_zone1)?;
+    let xsect_tol_3d2 = vertex_tol(edge_vertex2, p2, dist2, summed2, src_zone2)?;
 
-    let accepts_native_vertex = |vertex| -> Result<bool> {
+    let accepts_native_vertex = |vertex, src_zone: f64| -> Result<bool> {
         if !cc.native_material_contacts() {
             return Ok(true);
         }
@@ -2279,16 +2284,10 @@ pub fn change_edge_point_class_to_near_vertex<O: ClassObject>(
             return Ok(true);
         };
         let zone = object_zone_tol_3d(k, geometry, Some(vertex))?.max(edge_zone_tol_3d);
-        Ok(!marker.excluded_by(
-            k,
-            &support,
-            src_zone_tol_3d,
-            zone,
-            cc.native_foreign_support(),
-        ))
+        Ok(!marker.excluded_by(k, &support, src_zone, zone, cc.native_foreign_support()))
     };
     // when target_point is closer to pEdgeVertex1 and within tolerance
-    if dist1 < dist2 && dist1 < xsect_tol_3d1 && accepts_native_vertex(edge_vertex1)? {
+    if dist1 < dist2 && dist1 < xsect_tol_3d1 && accepts_native_vertex(edge_vertex1, src_zone1)? {
         // inform the public that the classification was modified
         changed_to_vertex = true;
 
@@ -2303,7 +2302,10 @@ pub fn change_edge_point_class_to_near_vertex<O: ClassObject>(
         }
     }
     // when target_point is closer to pEdgeVertex2 and within tolerance
-    else if dist2 <= dist1 && dist2 < xsect_tol_3d2 && accepts_native_vertex(edge_vertex2)? {
+    else if dist2 <= dist1
+        && dist2 < xsect_tol_3d2
+        && accepts_native_vertex(edge_vertex2, src_zone2)?
+    {
         // inform the public that the classification was modified
         changed_to_vertex = true;
 
@@ -5628,6 +5630,167 @@ mod tests {
         );
         let edge = geo.handle(EntityRef::Edge(edge));
         (k, geo, cc, edge)
+    }
+
+    /// The fix-up's move of an edge end onto the edge's nearer vertex
+    /// ([`change_edge_point_class_to_near_vertex`], which `fixup_classification` runs) takes
+    /// the vertex a vertex zone names (`set_vertex_zone`) only within that vertex's own
+    /// source zone, as its drop and an edge hit's snap to it do. The classification and the
+    /// corner (1, 0, 1) have zone T; the line across the top edge along x crosses it square
+    /// `d` from the corner, from outside the face into it. At d = 1.5 T the end there moves
+    /// onto the corner within the curve's 2 T with no vertex zone and with T / 4 naming the
+    /// edge's other vertex, and stays on the edge with T / 4 naming the corner (1.25 T); at
+    /// d = T it moves onto the named corner. The classification keeps its zones, and both
+    /// intervals share the end.
+    #[test]
+    fn a_vertex_zone_bounds_the_fixups_move_of_an_edge_end_onto_the_vertex_it_names() {
+        const T: f64 = 1e-5;
+        let (k, mut geo, base, edge) = along_top_edge(Point3::new(0.0, 0.0, 1.0));
+        let top = base.face();
+        let corner_id = geo.vertex_at(Point3::new(1.0, 0.0, 1.0));
+        let corner = geo.handle(EntityRef::Vertex(corner_id));
+        let other = geo.handle(EntityRef::Vertex(geo.vertex_at(Point3::new(0.0, 0.0, 1.0))));
+        topo_vertex::set_tolerance(&mut geo.brep, corner_id, T, false, true).expect("tolerance");
+        assert_eq!(object_zone_tol_3d(&k, &geo, Some(corner)).expect("zone"), T);
+        let ends = edge_vertices(&geo, edge).expect("vertices");
+        assert!(
+            ends == (corner, other) || ends == (other, corner),
+            "fixture: {ends:?}"
+        );
+        let curve = H(geo.entities.len(), ClassObjectKind::Curve);
+        // the fix-up of the line across the edge at `d` from the corner, its end on the edge
+        // at parameter 0.5 between an interval out of the face and one in it
+        let fixed = |geo: &mut BoxGeo, named: Option<(H, f64)>, d: f64| {
+            geo.curves = vec![Curve::from(Line::from_points(
+                Point3::new(1.0 - d, -0.5, 1.0),
+                Point3::new(1.0 - d, 0.5, 1.0),
+                3,
+            ))];
+            let mut on_edge = PointClassification::new(T);
+            on_edge.set_class_object(PointClassType::Edge, Some(edge));
+            on_edge.set_src_zone_tol_3d(T);
+            let mut cc = CurveClassification::<H>::new(&k);
+            cc.set_curve(Some(curve), false);
+            cc.set_src_zone_tol_3d(T);
+            cc.set_face(top);
+            cc.set_size(&k, 2).expect("size");
+            let outside = cc.at_mut(0).expect("outside");
+            outside.interval = Extent1d::from_min_max(0.0, 0.5);
+            outside.end = on_edge;
+            let inside = cc.at_mut(1).expect("inside");
+            inside.interval = Extent1d::from_min_max(0.5, 1.0);
+            inside.start = on_edge;
+            inside.mid.set_class_object(PointClassType::Face, top);
+            cc.set_vertex_zone(named).expect("vertex zone");
+            cc.fixup_classification(&k, &*geo).expect("fixup");
+            assert_eq!(cc.src_zone_tol_3d(), T);
+            assert_eq!(cc.vertex_zone(), named);
+            assert_eq!(cc.size(), 2);
+            let end = cc.at(0).expect("outside").end;
+            let next = cc.at(1).expect("inside").start;
+            assert_eq!(
+                (end.point_class(), end.object()),
+                (next.point_class(), next.object())
+            );
+            end
+        };
+        let named = Some((corner, T / 4.0));
+        // the probe: T / 4 naming the corner holds the end 1.5 T from it on the edge
+        let held = fixed(&mut geo, named, 1.5 * T);
+        assert_eq!(held.point_class(), PointClassType::Edge);
+        assert_eq!(held.object(), Some(edge));
+        assert_eq!(held.src_zone_tol_3d(), T);
+        // controls: the curve's zone moves that end onto the corner, with no vertex zone and
+        // with one naming the edge's other vertex; the named zone does at T
+        for zone in [None, Some((other, T / 4.0))] {
+            let moved = fixed(&mut geo, zone, 1.5 * T);
+            assert_eq!(moved.point_class(), PointClassType::Vertex, "{zone:?}");
+            assert_eq!(moved.object(), Some(corner), "{zone:?}");
+        }
+        let moved = fixed(&mut geo, named, T);
+        assert_eq!(moved.point_class(), PointClassType::Vertex);
+        assert_eq!(moved.object(), Some(corner));
+    }
+
+    /// A vertex zone that is not finite or is negative is an invalid input
+    /// (`set_vertex_zone`), and the classification keeps the vertex zone it had. Stored
+    /// as infinite (or as minus infinity, `fabs`ed), it moved the end on the edge 3 T from
+    /// the corner onto the corner in the fixture above, past the curve's 2 T. Refused, it
+    /// leaves that end on the edge as no vertex zone does. `None`, zero and finite zones
+    /// are taken, and 4 T naming the corner (5 T) moves that end onto it.
+    #[test]
+    fn a_vertex_zone_that_is_not_finite_and_nonnegative_is_refused() {
+        const T: f64 = 1e-5;
+        let (k, mut geo, base, edge) = along_top_edge(Point3::new(0.0, 0.0, 1.0));
+        let top = base.face();
+        let corner_id = geo.vertex_at(Point3::new(1.0, 0.0, 1.0));
+        let corner = geo.handle(EntityRef::Vertex(corner_id));
+        topo_vertex::set_tolerance(&mut geo.brep, corner_id, T, false, true).expect("tolerance");
+        let curve = H(geo.entities.len(), ClassObjectKind::Curve);
+        // the line across the edge 3 T from the corner, its end on the edge at 0.5
+        geo.curves = vec![Curve::from(Line::from_points(
+            Point3::new(1.0 - 3.0 * T, -0.5, 1.0),
+            Point3::new(1.0 - 3.0 * T, 0.5, 1.0),
+            3,
+        ))];
+        let classification = |zone: Option<(H, f64)>| {
+            let mut on_edge = PointClassification::new(T);
+            on_edge.set_class_object(PointClassType::Edge, Some(edge));
+            on_edge.set_src_zone_tol_3d(T);
+            let mut cc = CurveClassification::<H>::new(&k);
+            cc.set_curve(Some(curve), false);
+            cc.set_src_zone_tol_3d(T);
+            cc.set_face(top);
+            cc.set_size(&k, 2).expect("size");
+            let outside = cc.at_mut(0).expect("outside");
+            outside.interval = Extent1d::from_min_max(0.0, 0.5);
+            outside.end = on_edge;
+            let inside = cc.at_mut(1).expect("inside");
+            inside.interval = Extent1d::from_min_max(0.5, 1.0);
+            inside.start = on_edge;
+            inside.mid.set_class_object(PointClassType::Face, top);
+            cc.set_vertex_zone(zone).expect("a finite nonnegative zone");
+            cc
+        };
+        // the fix-up's end on the edge, the classification keeping its zones
+        let fixed = |cc: &mut CurveClassification<H>| {
+            let kept = cc.vertex_zone();
+            cc.fixup_classification(&k, &geo).expect("fixup");
+            assert_eq!(cc.src_zone_tol_3d(), T);
+            assert_eq!(cc.vertex_zone(), kept);
+            assert_eq!(cc.size(), 2);
+            let end = cc.at(0).expect("outside").end;
+            let next = cc.at(1).expect("inside").start;
+            assert_eq!(
+                (end.point_class(), end.object()),
+                (next.point_class(), next.object())
+            );
+            (end.point_class(), end.object())
+        };
+        let on_edge = (PointClassType::Edge, Some(edge));
+        // control: with no vertex zone the end stays on the edge (2 T)
+        assert_eq!(fixed(&mut classification(None)), on_edge);
+        // the probe: each zone is refused over the zone set before, which stays
+        for earlier in [None, Some((corner, T / 4.0))] {
+            for zone in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -T] {
+                let mut cc = classification(earlier);
+                let refused = cc.set_vertex_zone(Some((corner, zone)));
+                assert!(
+                    matches!(refused, Err(SolidError::InvalidInput { .. })),
+                    "{zone}"
+                );
+                assert_eq!(cc.vertex_zone(), earlier, "{zone}");
+                assert_eq!(fixed(&mut cc), on_edge, "{zone} over {earlier:?}");
+            }
+        }
+        // controls: valid zones are taken, and a finite one wider than the curve's is used
+        for zone in [None, Some((corner, 0.0)), Some((corner, T / 4.0))] {
+            let mut cc = classification(None);
+            cc.set_vertex_zone(zone).expect("a valid zone");
+            assert_eq!(cc.vertex_zone(), zone);
+        }
+        let moved = fixed(&mut classification(Some((corner, 4.0 * T))));
+        assert_eq!(moved, (PointClassType::Vertex, Some(corner)));
     }
 
     /// A handle that is its entity (the vertices and edges a split makes have theirs), or

@@ -224,6 +224,24 @@ pub trait IntersectorBrepP3<O>: IntersectorBrepP2<O> + MergeIntervalBrep<O> {
     /// Those of `upward_loopuses`; [`SolidError::InvalidInput`] for a handle that is
     /// not a face of a known B-rep.
     fn face_upward_loopuses(&self, face: O) -> Result<Vec<O>>;
+    /// `rCrvClass.FixupClassification()` of `MergeCurveClasses`
+    /// ([`CurveClassification::fixup_classification`]) on a classification this owner's
+    /// face query made (`ProtoBrep::face_curve_on_classify_mut`). An owner that holds the
+    /// curve's contact with one vertex of that face to a zone of its own there
+    /// (`CurveClassification::set_vertex_zone`) holds the fix-up's move of an edge end onto
+    /// that vertex to the same zone, and gives the classification its earlier vertex zone
+    /// back on every return.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`CurveClassification::fixup_classification`].
+    fn fixup_curve_classification(&self, k: &Kernel, cc: &mut CurveClassification<O>) -> Result<()>
+    where
+        Self: Sized,
+        O: ClassObject,
+    {
+        cc.fixup_classification(k, self)
+    }
 }
 
 // ---- small helpers ----------------------------------------------------------------------------
@@ -574,12 +592,12 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         //   2. if endPoint separates a short interval from a long - remove the endPoint,
         //      merge the intervals
         or_sm_err(
-            crv_class1.fixup_classification(k, &*brep),
+            brep.fixup_curve_classification(k, crv_class1),
             OP_CLASSES,
             ClassificationStep::FixupFirst,
         )?;
         or_sm_err(
-            crv_class2.fixup_classification(k, &*brep),
+            brep.fixup_curve_classification(k, crv_class2),
             OP_CLASSES,
             ClassificationStep::FixupSecond,
         )?;

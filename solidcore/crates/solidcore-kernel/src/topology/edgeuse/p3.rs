@@ -4481,6 +4481,35 @@ fn cover_vertex_ends(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<()> {
     Ok(())
 }
 
+/// Whether every stored trim and every face without a trim is proved
+/// within `tol` over the edge interval. An absent bound is not a proof.
+///
+/// # Errors
+/// Topology lookup, curve evaluation or cancellation failures.
+pub fn edge_faces_within(k: &Kernel, b: &Brep, e: EdgeId, tol: f64) -> Result<bool> {
+    let mut checked = false;
+    for &eu in &b.edge(e)?.edgeuses {
+        let Some(trim) = b.edgeuse(eu)?.uv_trim_curve.as_ref() else {
+            continue;
+        };
+        let bound = match trim.kind() {
+            CurveKind::Line(line) => line_trim_bound(k, b, eu, line, tol, [tol; 2])?,
+            _ => trim_deviation_bound(k, b, eu, trim, tol, [tol; 2], None)?,
+        };
+        if !bound.is_some_and(|g| g <= tol) {
+            return Ok(false);
+        }
+        checked = true;
+    }
+    for f in trimless_faces(b, e)? {
+        if !edge_face_gap_bound(k, b, e, f, tol, [tol; 2])?.is_some_and(|g| g <= tol) {
+            return Ok(false);
+        }
+        checked = true;
+    }
+    Ok(checked)
+}
+
 /// The faces of `e` none of whose uses of `e` holds a UV trim, in the order of the edge's uses.
 ///
 /// # Errors

@@ -638,6 +638,16 @@ pub struct CurveClassification<O> {
     /// two edges share, be the contact they have at that vertex
     /// ([`super::shared_vertex_run`]).
     pub(super) own_edge: Option<O>,
+    /// Not upstream: one vertex whose contact with the classified curve, by its drop
+    /// ([`CurveClassification::intersect_vertices_mut`]), by an edge hit's snap to it
+    /// ([`super::p5::insert_solutions_mut`]) or by the fix-up's move of an edge end onto
+    /// it ([`super::p3::change_edge_point_class_to_near_vertex`]), takes this source zone
+    /// in place of the classification's, and the zone. Every other contact, and finding the
+    /// edge hit, keeps the classification's source zone; so does the point an accepted
+    /// contact stores, which the vertex merge covers. A fillet rail's merge holds its
+    /// contact with the grid vertex to the grid's contact budget this way, for one face
+    /// query and the merge's fix-up of its classification.
+    pub(super) vertex_zone: Option<(O, f64)>,
     /// Explicit ordinary face classification policy, retained with that face's result.
     pub(super) native_material_face: Option<O>,
     pub(super) native_foreign_support: Option<NativeForeignSupport<O>>,
@@ -795,6 +805,7 @@ impl<O: ClassObject> CurveClassification<O> {
             seam_hint: None,
             tangency_partner: None,
             own_edge: None,
+            vertex_zone: None,
             native_material_face: None,
             native_foreign_support: None,
             tgt_loops_only: false,
@@ -880,6 +891,10 @@ impl<O: ClassObject> CurveClassification<O> {
                 .transpose()?,
             tangency_partner: self.tangency_partner.map(&mut *f).transpose()?,
             own_edge: self.own_edge.map(&mut *f).transpose()?,
+            vertex_zone: self
+                .vertex_zone
+                .map(|(v, zone)| f(v).map(|v| (v, zone)))
+                .transpose()?,
             tgt_loops_only: self.tgt_loops_only,
             tgt_loops,
             other_classification: self.other_classification.map(&mut *f).transpose()?,
@@ -1221,6 +1236,32 @@ impl<O: ClassObject> CurveClassification<O> {
     /// classified here (see the field).
     pub fn set_own_edge(&mut self, edge: Option<O>) {
         self.own_edge = edge;
+    }
+
+    /// Not upstream: the vertex whose drop takes its own source zone, and the zone (see
+    /// the field).
+    #[must_use]
+    pub const fn vertex_zone(&self) -> Option<(O, f64)> {
+        self.vertex_zone
+    }
+
+    /// Not upstream: gives the drop of one vertex its own source zone, or none with
+    /// `None` (see the field).
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for a zone that is not finite or is negative (an
+    /// infinite zone would make every contact with the vertex its own); the
+    /// classification keeps the vertex zone it had.
+    pub fn set_vertex_zone(&mut self, zone: Option<(O, f64)>) -> Result<()> {
+        if zone.is_some_and(|(_, z)| !(z.is_finite() && z >= 0.0)) {
+            return Err(SolidError::invalid_input(
+                OP_CC,
+                "a vertex zone must be finite and nonnegative",
+            ));
+        }
+        self.vertex_zone = zone;
+        Ok(())
     }
 
     /// Not upstream: whether the classification's face is known to have no seam edge, so

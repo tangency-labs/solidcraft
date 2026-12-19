@@ -71,14 +71,14 @@ use crate::curve::crv_on_surf::CrvOnSurf;
 use crate::curve::curve::p2::{Curve, CurveKind};
 use crate::error::intersect::IntersectFailure;
 use crate::error::{ignore_status, ignored, Result, SolidError};
-use crate::geom::extent1d::Extent1d;
+use crate::geom::extent1d::{Extent1d, ExtentPointType};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::solution_array::{
     ObjectKind, Solution, SolutionArray, SolutionObject, SolutionType,
 };
 use crate::geom::tol::{
-    map_to_1d_on_curve, xsect_tol3d, xsect_tol_3d_from_zones, ANG_TOL_DEG, USE_DEFAULT,
+    map_to_1d_on_curve, xsect_tol3d, xsect_tol_3d_from_zones, ScaledZero, ANG_TOL_DEG, USE_DEFAULT,
 };
 use crate::intersect::point_class::{
     object_zone_tol_3d, periodic_trim_witness, ClassGeometry, ClassObject, ClassObjectKind,
@@ -922,12 +922,17 @@ impl<O: ClassObject> CurveClassification<O> {
         // again after the surf/surf/surf block may edit the curve; `None` until taken
         let mut reach: Option<Option<Extent3d>> = None;
         for &vertex in vertices {
+            // Not upstream: the vertex the caller names is dropped within its own source
+            // zone (`CurveClassification::vertex_zone`), every other within the curve's.
+            // That zone decides the contact alone: an accepted point keeps the curve's
+            // zone, which the vertex merge must cover.
+            let contact_zone = vertex_contact_zone(self, vertex, source_zone);
             let geometry = access.geometry();
             let vertex_zone = object_zone_tol_3d(k, geometry, Some(vertex))?;
             // Not upstream: a vertex the face surrounds on every side (a pole) bounds no
             // material, so its tolerance adds nothing; the curve meets it only within its
             // own reach (docs/booleans.md, "Seams and poles")
-            let summed = xsect_tol_3d_from_zones(k, source_zone, vertex_zone);
+            let summed = xsect_tol_3d_from_zones(k, contact_zone, vertex_zone);
             // whether a contact is held to the curve's region: at a pole, for every curve
             // but the face's own seam curve (checked as upstream does)
             let mut regional = false;
@@ -952,7 +957,7 @@ impl<O: ClassObject> CurveClassification<O> {
                 self.set_source_reach(curve_reach);
                 let reach = self.source_reach_at_point(k, geometry, working, point)?;
                 regional = reach.has_region();
-                reach.contact_tolerance(xsect_tol3d(k, source_zone), summed)
+                reach.contact_tolerance(xsect_tol3d(k, contact_zone), summed)
             } else {
                 summed
             };
@@ -1023,7 +1028,7 @@ impl<O: ClassObject> CurveClassification<O> {
                         marker.excluded_by(
                             k,
                             &source,
-                            source_zone,
+                            contact_zone,
                             vertex_zone,
                             self.native_foreign_support(),
                         )
@@ -1076,7 +1081,7 @@ impl<O: ClassObject> CurveClassification<O> {
                     vertex,
                     point,
                     tolerance,
-                    source_zone,
+                    contact_zone,
                     surface,
                 )?;
             }
@@ -1100,7 +1105,7 @@ impl<O: ClassObject> CurveClassification<O> {
                         curve,
                         solution.start.param(0)?,
                         point,
-                        xsect_tol3d(k, source_zone),
+                        xsect_tol3d(k, contact_zone),
                         tolerance,
                     )?
                 {
@@ -1135,7 +1140,7 @@ impl<O: ClassObject> CurveClassification<O> {
                         &domain,
                         SolverOperation::Minimize,
                         curve_point,
-                        source_zone,
+                        contact_zone,
                         None,
                         SolutionRequested::Single,
                     )?;
@@ -1991,7 +1996,12 @@ fn run_reaches_ends<O: ClassObject>(
 /// curve / vertex tolerance is inserted as a vertex classification (unless that would
 /// make a sub-tolerance interval with both ends at the vertex). A vertex tolerance below
 /// the edge's is raised to it first when the classification allows it. `true` when the
-/// solution is done with (inserted or skipped).
+/// solution is done with (inserted or skipped). Not upstream: the vertex the
+/// classification names (`CurveClassification::vertex_zone`) takes the hit only when the
+/// curve's own point of it is within that vertex's zone too, and a hit at the end of the
+/// edge's trimmed interval on that vertex (or past it, whose edge point is that end) which
+/// the curve passes farther off, or not measurably near, is skipped; a hit inside the edge
+/// is left to the caller's edge contact.
 fn edge_end_vertex_snap<O: ClassObject>(
     k: &Kernel,
     access: &mut impl Access<O>,
@@ -2015,6 +2025,10 @@ fn edge_end_vertex_snap<O: ClassObject>(
         && (param - edge_dom.min()).abs() < (param - edge_dom.max()).abs();
     let near_end = (param - edge_dom.max()).abs() < param_xsect_tol
         && (param - edge_dom.max()).abs() < (param - edge_dom.min()).abs();
+    // Not upstream: whether the hit's edge point is an end of the edge's trimmed interval
+    // (or past it), judged against both ends at once, whichever vertex is looked at
+    let on_edge_dom = edge_dom.classify_point(param, edge_dom.scaled_zero());
+    let at_trim = on_edge_dom != ExtentPointType::Inside;
 
     // if Param is near EdgeIvlStart (then EdgeIvlEnd) avoiding probs with closed curves
     for (near, at_end) in [(near_start, false), (near_end, true)] {
@@ -2032,6 +2046,14 @@ fn edge_end_vertex_snap<O: ClassObject>(
         let vtx = geometry
             .topology_handle_in(eb, EntityRef::Vertex(vertex))
             .ok_or(SolidError::invalid_input(OP, "vertex without handle"))?;
+        // Not upstream: the hit becomes the vertex the caller names only within that
+        // vertex's own source zone, as its drop does (`intersect_vertices_in`); the hit
+        // was found, and off that vertex stays an edge contact, within the curve's. That
+        // zone decides the snap alone: the snapped point keeps the curve's zone.
+        let held = classification
+            .vertex_zone
+            .is_some_and(|(named, _)| named == vtx);
+        let contact_zone = vertex_contact_zone(classification, vtx, source_zone);
         let mut vtx_zone = object_zone_tol_3d(k, geometry, Some(vtx))?;
 
         if vtx_zone < edge_zone {
@@ -2046,10 +2068,21 @@ fn edge_end_vertex_snap<O: ClassObject>(
         let source = classification.curve_geometry(geometry)?;
 
         // (GetXSectTol3d(src, vtx) at the start, (vtx, src) at the end: the same sum)
-        let summed = xsect_tol_3d_from_zones(k, source_zone, vtx_zone);
+        let summed = xsect_tol_3d_from_zones(k, contact_zone, vtx_zone);
 
+        // Not upstream: for the vertex the caller names, the hit's edge point is on the edge.
+        // A line/line hit within the tolerance of the edge's interval is reported where the
+        // lines cross, which may lie past this end (`Line::intersect_with_line`); the edge's
+        // point of such a hit is this end. Measured on the line beyond the edge (a straight
+        // edge split at the vertex, the curve crossing its other piece), the hit was kept
+        // as a contact of this edge off its interval, which the merge cannot split.
+        let on_edge = if held {
+            param.max(edge_dom.min()).min(edge_dom.max())
+        } else {
+            param
+        };
         // check the EdgeEnd/Vertex distance (EvaluatePoint's status is ignored)
-        let edge_end_pt = ignored(edge_curve.evaluate_point(k, param))?.unwrap_or(Point3::UNDEF);
+        let edge_end_pt = ignored(edge_curve.evaluate_point(k, on_edge))?.unwrap_or(Point3::UNDEF);
         let vertex_point = super::p3::vertex_point(geometry, vtx)?;
         let dist = edge_end_pt.distance(vertex_point);
 
@@ -2075,17 +2108,34 @@ fn edge_end_vertex_snap<O: ClassObject>(
         let cc_vtx_xsect_tol = if pole {
             let reach =
                 classification.source_reach_at_point(k, geometry, working_source, vertex_point)?;
-            reach.contact_tolerance(xsect_tol3d(k, source_zone), summed)
+            reach.contact_tolerance(xsect_tol3d(k, contact_zone), summed)
         } else {
             summed
         };
-        let snap_dist = if pole && working_source.dim() == 3 {
-            let src_pt = ignored(working_source.evaluate_point(k, sol.start.param(0)?))?
-                .unwrap_or(Point3::UNDEF);
-            dist.max(src_pt.distance(vertex_point))
+        // Not upstream: the vertex the caller names is met by the curve's own distance to
+        // it, as its drop measures it. A hit at the end of an edge the curve passes without
+        // crossing has its edge point on the vertex however far the curve passes: the edge
+        // end's distance alone took such a hit for the vertex's, past the vertex's zone.
+        // A curve point that is not measured (a failed evaluation, or a NaN distance that
+        // `max` would drop) proves no contact: it is beyond every budget, never the
+        // sentinel point by the origin.
+        let snap_dist = if (pole || held) && working_source.dim() == 3 {
+            let src_dist = ignored(working_source.evaluate_point(k, sol.start.param(0)?))?
+                .map(|src_pt| src_pt.distance(vertex_point))
+                .filter(|d| !d.is_nan())
+                .unwrap_or(f64::INFINITY);
+            dist.max(src_dist)
         } else {
             dist
         };
+        // Not upstream: a hit at the end of the edge's trimmed interval on the named vertex,
+        // the curve itself not proved within that vertex's zone, is the vertex's contact and
+        // no other. Its drop refused it, so it is no contact of the edge either: left as one,
+        // it would split the edge on the vertex. A hit inside the edge is the edge's contact,
+        // found within the curve's zone, and the caller inserts it.
+        if held && at_trim && dist < cc_vtx_xsect_tol && snap_dist >= cc_vtx_xsect_tol {
+            return Ok(true);
+        }
 
         // if EdgeEnd/Vertex distance < XSectTol3d(Vtx,ClassCurve) - snap to vertex
         if snap_dist < cc_vtx_xsect_tol {
@@ -2096,7 +2146,7 @@ fn edge_end_vertex_snap<O: ClassObject>(
                             marker.excluded_by(
                                 k,
                                 &support,
-                                source_zone,
+                                contact_zone,
                                 vtx_zone,
                                 classification.native_foreign_support(),
                             )
@@ -2135,6 +2185,22 @@ fn edge_end_vertex_snap<O: ClassObject>(
         }
     }
     Ok(false)
+}
+
+/// Not upstream: the source zone of `classification`'s contact with `vertex`, the zone
+/// `CurveClassification::vertex_zone` gives when it names `vertex`, else `source_zone`
+/// (the curve's). A vertex's drop, an edge hit's snap to it and the fix-up's move of an
+/// edge end onto it (`super::p3::change_edge_point_class_to_near_vertex`) decide by this
+/// zone.
+pub(super) fn vertex_contact_zone<O: ClassObject>(
+    classification: &CurveClassification<O>,
+    vertex: O,
+    source_zone: f64,
+) -> f64 {
+    match classification.vertex_zone {
+        Some((named, zone)) if named == vertex => zone,
+        _ => source_zone,
+    }
 }
 
 fn collapse_short_range<O: ClassObject>(
@@ -2359,6 +2425,749 @@ mod tests {
                 );
                 assert_eq!(cc.src_zone_tol_3d(), 4e-5);
             }
+        }
+    }
+
+    /// A vertex zone (`set_vertex_zone`) bounds the drop of the vertex it names alone: a
+    /// vertex 2e-5 off the curve is met within the curve's source zone 4e-5, with no
+    /// vertex zone or one naming another object, and not within its own zone of 1e-5.
+    /// The classification keeps its source zone and its vertex zone.
+    #[test]
+    fn a_vertex_zone_bounds_the_drop_of_the_vertex_it_names_alone() {
+        let k = Kernel::default();
+        let point = Vec3::new(0.5, 2e-5, 0.0);
+        let mut body = Brep::new();
+        body.set_tolerance(1e-5);
+        let vertex = body.add_vertex(point).unwrap();
+        let g = VertexGeometry {
+            curve: geometry().0,
+            point: Some(point),
+            gap_calls: core::cell::Cell::new(0),
+            body_vertex: Some((body, vertex)),
+        };
+        let surface = Surface::from(crate::surface::plane::Plane::from_normal(
+            Vec3::ZERO,
+            Vec3::new(0.0, 0.0, 1.0),
+        ));
+        let met = |named: Option<(VertexTestObject, f64)>| {
+            let mut cc = vertex_classification(&k);
+            cc.set_size(&k, 1).unwrap();
+            cc.at_mut(0)
+                .unwrap()
+                .set_interval(&Extent1d::from_min_max(0.0, 1.0));
+            cc.set_src_zone_tol_3d(4e-5);
+            cc.set_vertex_zone(named).unwrap();
+            cc.intersect_vertices(&k, &g, &[VertexTestObject::Vertex], &surface, false, true)
+                .unwrap();
+            assert_eq!(cc.src_zone_tol_3d(), 4e-5);
+            assert!(cc.vertex_zone() == named);
+            cc.intervals().iter().any(|i| {
+                i.start.object() == Some(VertexTestObject::Vertex)
+                    || i.end.object() == Some(VertexTestObject::Vertex)
+            })
+        };
+        assert!(met(None));
+        assert!(met(Some((VertexTestObject::Face, 1e-5))));
+        assert!(!met(Some((VertexTestObject::Vertex, 1e-5))));
+    }
+
+    /// One edge of a box, its vertices and the classification's line, every topology zone
+    /// `zone`.
+    struct BoxEdge<'a> {
+        b: &'a Brep,
+        curve: Curve,
+        zone: f64,
+    }
+    type BoxObject = crate::topology::brep_cache::CacheObject;
+    impl ClassGeometry<BoxObject> for BoxEdge<'_> {
+        fn curve(&self, o: BoxObject) -> Option<&Curve> {
+            matches!(o, BoxObject::Other(_)).then_some(&self.curve)
+        }
+        fn surface(&self, _: BoxObject) -> Option<&Surface> {
+            None
+        }
+        fn volume(&self, _: BoxObject) -> Option<&Volume> {
+            None
+        }
+        fn point(&self, _: BoxObject) -> Option<Point3> {
+            None
+        }
+        fn classification_vertex_point(&self, o: BoxObject) -> Option<Point3> {
+            match o {
+                BoxObject::Vertex(v) => Some(self.b.vertex(v).ok()?.point),
+                _ => None,
+            }
+        }
+        fn topology_zone_tol_3d(&self, _: BoxObject) -> Option<f64> {
+            Some(self.zone)
+        }
+        fn topology_entity(&self, o: BoxObject) -> Option<(&Brep, EntityRef)> {
+            match o {
+                BoxObject::Vertex(v) => Some((self.b, EntityRef::Vertex(v))),
+                BoxObject::Edge(e) => Some((self.b, EntityRef::Edge(e))),
+                _ => None,
+            }
+        }
+        fn topology_handle(&self, entity: EntityRef) -> Option<BoxObject> {
+            match entity {
+                EntityRef::Vertex(v) => Some(BoxObject::Vertex(v)),
+                EntityRef::Edge(e) => Some(BoxObject::Edge(e)),
+                _ => None,
+            }
+        }
+    }
+
+    /// A vertex zone bounds an edge hit's snap to the vertex it names as it bounds that
+    /// vertex's drop. A box edge, its vertices and the curve have zone T; the straight curve
+    /// crosses the edge square at `d` from the edge's start vertex, its nearest point to
+    /// that vertex, and the hit is found within the curve's 2 T. Naming the start vertex
+    /// with T / 4 (1.25 T), at d = 1.5 T its drop is refused and so is the snap: the face
+    /// query's two passes leave an edge contact at the crossing, in the curve's zone. With
+    /// no vertex zone or one naming the other vertex the hit snaps to the start vertex
+    /// (2 T), and at d = T it snaps to the named vertex. The classification keeps its zones.
+    #[test]
+    fn a_vertex_zone_bounds_an_edge_hit_snapping_to_the_vertex_it_names() {
+        use crate::topology::brep_cache::CacheObject;
+
+        const T: f64 = 1e-5;
+
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0)
+            .unwrap();
+        let e = b.edges().ids().next().unwrap();
+        let start = crate::topology::edge::start_vertex(&b, e).unwrap().unwrap();
+        let other = crate::topology::edge::end_vertex(&b, e).unwrap().unwrap();
+        let (edge, start_h, other_h) = (
+            CacheObject::Edge(e),
+            CacheObject::Vertex(start),
+            CacheObject::Vertex(other),
+        );
+        let dom = crate::topology::edge::interval(&b, e).unwrap();
+        let edge_curve = crate::topology::edge::curve(&b, e).unwrap().unwrap();
+        let p0 = edge_curve.evaluate_point(&k, dom.min()).unwrap();
+        let p1 = edge_curve.evaluate_point(&k, dom.max()).unwrap();
+        let vertex_point = b.vertex(start).unwrap().point;
+        assert!(p0.distance(vertex_point) < 1e-12);
+        // a unit vector square to the (axis-aligned) edge
+        let along = (p1 - p0) * (1.0 / p0.distance(p1));
+        let across = match along.cross(Vec3::new(0.0, 0.0, 1.0)) {
+            c if c.length() > 0.5 => c,
+            _ => along.cross(Vec3::new(1.0, 0.0, 0.0)),
+        };
+        let curve = CacheObject::Other(crate::geom::object::ObjectRef {
+            type_code: Line::TYPE,
+            key: crate::geom::attribute::ObjectKey(0),
+        });
+        let plane = Surface::from(crate::surface::plane::Plane::from_normal(
+            Vec3::ZERO,
+            Vec3::new(0.0, 0.0, 1.0),
+        ));
+        // the face query's passes (the vertex drops when `drops`, then the edge hit's
+        // insertion); the boundary the hit makes at the crossing, and the hit's edge parameter
+        let classify = |named: Option<(CacheObject, f64)>, d: f64, drops: bool| {
+            let s = dom.min() + d / p0.distance(p1) * dom.length();
+            let crossing = edge_curve.evaluate_point(&k, s).unwrap();
+            assert!((crossing.distance(vertex_point) - d).abs() < 1e-12);
+            let g = BoxEdge {
+                b: &b,
+                curve: Curve::from(Line::from_points(
+                    crossing - across * 0.5,
+                    crossing + across * 0.5,
+                    3,
+                )),
+                zone: T,
+            };
+            let ivl = Extent1d::from_min_max(0.0, 1.0);
+            let mut cc = CurveClassification::with_curve_interval(&k, curve, ivl, T);
+            cc.set_vertex_zone(named).unwrap();
+            if drops {
+                cc.intersect_vertices(&k, &g, &[start_h, other_h], &plane, false, true)
+                    .unwrap();
+            }
+            let mut sol = Solution::new();
+            sol.solution_type = SolutionType::SingleValue;
+            sol.objects[0] = Some(curve);
+            sol.objects[1] = Some(edge);
+            *sol.start.param_mut(0).unwrap() = 0.5;
+            *sol.start.param_mut(1).unwrap() = s;
+            let tol = xsect_tol_3d_from_zones(&k, T, T);
+            insert_solutions(&k, &g, &mut cc, &mut [sol], edge, Some(tol)).unwrap();
+            assert_eq!(cc.src_zone_tol_3d(), T);
+            assert_eq!(cc.vertex_zone(), named);
+            assert_eq!(cc.size(), 2);
+            let (end, next) = (cc.at(0).unwrap().end, cc.at(1).unwrap().start);
+            assert_eq!(end.point_class(), next.point_class());
+            assert_eq!(end.object(), next.object());
+            (end, s)
+        };
+
+        let named = Some((start_h, T / 4.0));
+        let (hit, s) = classify(named, 1.5 * T, true);
+        assert_eq!(hit.point_class(), PointClassType::Edge);
+        assert_eq!(hit.object(), Some(edge));
+        assert!((hit.t_param() - s).abs() < 1e-15);
+        assert_eq!(hit.src_zone_tol_3d(), T);
+        for zone in [None, Some((other_h, T / 4.0))] {
+            let (hit, _) = classify(zone, 1.5 * T, false);
+            assert_eq!(hit.vertex_object(), Some(start_h), "{zone:?}");
+        }
+        assert_eq!(classify(named, T, false).0.vertex_object(), Some(start_h));
+    }
+
+    /// A vertex zone bounds a hit on the vertex it names by the curve's own distance to that
+    /// vertex, as it bounds the vertex's drop. A box edge, its vertices and the curve have
+    /// zone T; the straight curve passes the edge's start vertex `d` beyond it, square to
+    /// the edge and without crossing it, and the hit is the edge's end there, found within
+    /// the curve's 2 T: its edge point is the vertex itself, whatever `d`. Naming the start
+    /// vertex with T / 4 (1.25 T), at d = 1.5 T the hit is no contact, of the vertex or of
+    /// the edge. With no vertex zone or one naming the other vertex it snaps to the start
+    /// vertex (2 T), and at d = T it snaps to the named vertex. The classification keeps its
+    /// zones.
+    #[test]
+    fn a_vertex_zone_bounds_a_hit_on_the_vertex_it_names_by_the_curves_own_distance() {
+        use crate::topology::brep_cache::CacheObject;
+
+        const T: f64 = 1e-5;
+
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0)
+            .unwrap();
+        let e = b.edges().ids().next().unwrap();
+        let start = crate::topology::edge::start_vertex(&b, e).unwrap().unwrap();
+        let other = crate::topology::edge::end_vertex(&b, e).unwrap().unwrap();
+        let (edge, start_h, other_h) = (
+            CacheObject::Edge(e),
+            CacheObject::Vertex(start),
+            CacheObject::Vertex(other),
+        );
+        let dom = crate::topology::edge::interval(&b, e).unwrap();
+        let edge_curve = crate::topology::edge::curve(&b, e).unwrap().unwrap();
+        let p0 = edge_curve.evaluate_point(&k, dom.min()).unwrap();
+        let p1 = edge_curve.evaluate_point(&k, dom.max()).unwrap();
+        let vertex_point = b.vertex(start).unwrap().point;
+        assert!(p0.distance(vertex_point) < 1e-12);
+        // a unit vector square to the (axis-aligned) edge
+        let along = (p1 - p0) * (1.0 / p0.distance(p1));
+        let across = match along.cross(Vec3::new(0.0, 0.0, 1.0)) {
+            c if c.length() > 0.5 => c,
+            _ => along.cross(Vec3::new(1.0, 0.0, 0.0)),
+        };
+        let curve = CacheObject::Other(crate::geom::object::ObjectRef {
+            type_code: Line::TYPE,
+            key: crate::geom::attribute::ObjectKey(0),
+        });
+        // the insertion of the hit at the edge's start for the curve passing `d` beyond the
+        // start vertex: the boundary it makes there, none when it is no contact
+        let pass = |named: Option<(CacheObject, f64)>, d: f64| {
+            let nearest = vertex_point - along * d;
+            let g = BoxEdge {
+                b: &b,
+                curve: Curve::from(Line::from_points(
+                    nearest - across * 0.5,
+                    nearest + across * 0.5,
+                    3,
+                )),
+                zone: T,
+            };
+            let passing = g.curve.evaluate_point(&k, 0.5).unwrap();
+            assert!(
+                (passing.distance(vertex_point) - d).abs() < 1e-12,
+                "fixture: the curve passes the vertex {d} from it, at its middle"
+            );
+            let ivl = Extent1d::from_min_max(0.0, 1.0);
+            let mut cc = CurveClassification::with_curve_interval(&k, curve, ivl, T);
+            cc.set_vertex_zone(named).unwrap();
+            let mut sol = Solution::new();
+            sol.solution_type = SolutionType::SingleValue;
+            sol.objects[0] = Some(curve);
+            sol.objects[1] = Some(edge);
+            *sol.start.param_mut(0).unwrap() = 0.5;
+            *sol.start.param_mut(1).unwrap() = dom.min();
+            sol.start.solution_value = d;
+            let tol = xsect_tol_3d_from_zones(&k, T, T);
+            insert_solutions(&k, &g, &mut cc, &mut [sol], edge, Some(tol)).unwrap();
+            assert_eq!(cc.src_zone_tol_3d(), T);
+            assert_eq!(cc.vertex_zone(), named);
+            if cc.size() == 1 {
+                let whole = cc.at(0).unwrap();
+                assert_eq!(whole.start.point_class(), PointClassType::Unknown);
+                assert_eq!(whole.end.point_class(), PointClassType::Unknown);
+                return None;
+            }
+            assert_eq!(cc.size(), 2);
+            let (end, next) = (cc.at(0).unwrap().end, cc.at(1).unwrap().start);
+            assert_eq!(end.point_class(), next.point_class());
+            assert_eq!(end.object(), next.object());
+            Some(end)
+        };
+
+        let named = Some((start_h, T / 4.0));
+        // the probe: the named vertex, passed 1.5 T from it, takes no contact through the
+        // end of its edge, and the edge none on the vertex
+        assert!(pass(named, 1.5 * T).is_none());
+        // controls: the curve's zone meets the vertex there, with no vertex zone and with
+        // one naming the edge's other vertex; the named zone does at T
+        for zone in [None, Some((other_h, T / 4.0))] {
+            let hit = pass(zone, 1.5 * T).expect("the curve's zone meets the vertex");
+            assert_eq!(hit.vertex_object(), Some(start_h), "{zone:?}");
+        }
+        let hit = pass(named, T).expect("the named zone meets the vertex");
+        assert_eq!(hit.vertex_object(), Some(start_h));
+    }
+
+    /// A vertex zone decides whether the vertex it names is met, not the zone the met point
+    /// keeps. The curve (zone 4e-5) passes through a vertex at its middle: named at 1e-5,
+    /// and not named (the control), the vertex is met there, the curve's point at the
+    /// boundary is the vertex's, both sides keep the curve's 4e-5, and merging the boundary
+    /// into the vertex (zone 1e-5) grows the vertex to 4e-5. The named zone still refuses a
+    /// vertex 2e-5 off the curve. The classification keeps its zones.
+    #[test]
+    fn a_met_named_vertex_keeps_the_curves_zone_for_its_merge() {
+        const CURVE: f64 = 4e-5;
+        const NAMED: f64 = 1e-5;
+
+        let mut k = Kernel::default();
+        let surface = Surface::from(crate::surface::plane::Plane::from_normal(
+            Vec3::ZERO,
+            Vec3::new(0.0, 0.0, 1.0),
+        ));
+        // the drops of the vertex `gap` off the curve's middle: the fixture, the result
+        let met = |k: &Kernel, named: Option<(VertexTestObject, f64)>, gap: f64| {
+            let point = Vec3::new(0.5, gap, 0.0);
+            let mut body = Brep::new();
+            body.set_tolerance(NAMED);
+            let vertex = body.add_vertex(point).unwrap();
+            let g = VertexGeometry {
+                curve: geometry().0,
+                point: Some(point),
+                gap_calls: core::cell::Cell::new(0),
+                body_vertex: Some((body, vertex)),
+            };
+            let mut cc = vertex_classification(k);
+            cc.set_size(k, 1).unwrap();
+            cc.at_mut(0)
+                .unwrap()
+                .set_interval(&Extent1d::from_min_max(0.0, 1.0));
+            cc.set_src_zone_tol_3d(CURVE);
+            cc.set_vertex_zone(named).unwrap();
+            cc.intersect_vertices(k, &g, &[VertexTestObject::Vertex], &surface, false, true)
+                .unwrap();
+            assert_eq!(cc.src_zone_tol_3d(), CURVE);
+            assert!(cc.vertex_zone() == named);
+            (g, cc)
+        };
+
+        let named = Some((VertexTestObject::Vertex, NAMED));
+        // the named zone selects: a vertex 2e-5 off is no contact
+        assert_eq!(met(&k, named, 2e-5).1.size(), 1);
+        for zone in [named, None] {
+            let label = if zone.is_some() { "named" } else { "control" };
+            let (mut g, cc) = met(&k, zone, 0.0);
+            assert_eq!(cc.size(), 2, "{label}");
+            let (end, next) = (cc.at(0).unwrap().end, cc.at(1).unwrap().start);
+            for pc in [end, next] {
+                assert_eq!(pc.point_class(), PointClassType::Vertex, "{label}");
+                assert!(pc.object() == Some(VertexTestObject::Vertex), "{label}");
+                assert_eq!(pc.src_zone_tol_3d(), CURVE, "{label}");
+            }
+            let at = g
+                .curve
+                .evaluate_point(&k, cc.at(0).unwrap().interval().max())
+                .unwrap();
+            let vertex_point = end.find_obj_point_3d(&k, &g).unwrap();
+            assert!(at.distance(vertex_point) < 1e-12, "{label}: {at:?}");
+
+            // downstream: the vertex merge covers the zone the boundary keeps
+            let (body, vertex) = g.body_vertex.as_mut().unwrap();
+            crate::topology::vertex::set_tolerance(body, *vertex, NAMED, false, true).unwrap();
+            let mut records = crate::topology::topology::NotifyRecords::new();
+            let mut attributes = crate::geom::attribute::AttributeStore::default();
+            let mut env = crate::topology::edge::NotifyEnv {
+                records: &mut records,
+                attributes: &mut attributes,
+                context: None,
+                key_of: &crate::topology::loopuse::notify_ref,
+            };
+            let mut merged = end;
+            merged
+                .merge_into_brep(
+                    &mut k,
+                    at,
+                    crate::intersect::point_class::BrepMerge {
+                        brep: &mut *body,
+                        target: EntityRef::Vertex(*vertex),
+                        handle: &|_| VertexTestObject::Vertex,
+                        notifications: &mut env,
+                        curve_ref: &|_, kind| crate::geom::object::ObjectRef {
+                            type_code: kind,
+                            key: crate::geom::attribute::ObjectKey(0),
+                        },
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                crate::topology::vertex::tolerance(body, *vertex).unwrap(),
+                CURVE,
+                "{label}"
+            );
+        }
+    }
+
+    /// An edge hit snapped to the vertex a vertex zone names keeps the curve's zone, as one
+    /// snapped with no vertex zone does. A box edge, its vertices and the curve have zone
+    /// T; the curve crosses the edge square at `d` from its start vertex. Named at T / 4
+    /// (1.25 T), and not named (the control), the hit at d = T snaps to the start vertex,
+    /// the curve's point at the boundary is T from it, and both sides keep T. Named, the hit
+    /// at d = 1.5 T stays an edge contact at the crossing. The classification keeps its
+    /// zones.
+    #[test]
+    fn an_edge_hit_snapped_to_the_named_vertex_keeps_the_curves_zone() {
+        use crate::topology::brep_cache::CacheObject;
+
+        const T: f64 = 1e-5;
+
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0)
+            .unwrap();
+        let e = b.edges().ids().next().unwrap();
+        let start = crate::topology::edge::start_vertex(&b, e).unwrap().unwrap();
+        let (edge, start_h) = (CacheObject::Edge(e), CacheObject::Vertex(start));
+        let dom = crate::topology::edge::interval(&b, e).unwrap();
+        let edge_curve = crate::topology::edge::curve(&b, e).unwrap().unwrap();
+        let p0 = edge_curve.evaluate_point(&k, dom.min()).unwrap();
+        let p1 = edge_curve.evaluate_point(&k, dom.max()).unwrap();
+        let along = (p1 - p0) * (1.0 / p0.distance(p1));
+        let across = match along.cross(Vec3::new(0.0, 0.0, 1.0)) {
+            c if c.length() > 0.5 => c,
+            _ => along.cross(Vec3::new(1.0, 0.0, 0.0)),
+        };
+        let curve = CacheObject::Other(crate::geom::object::ObjectRef {
+            type_code: Line::TYPE,
+            key: crate::geom::attribute::ObjectKey(0),
+        });
+        // the boundary the hit `d` from the start vertex makes, its object's point and the
+        // curve's point there
+        let hit = |named: Option<(CacheObject, f64)>, d: f64| {
+            let s = dom.min() + d / p0.distance(p1) * dom.length();
+            let crossing = edge_curve.evaluate_point(&k, s).unwrap();
+            let g = BoxEdge {
+                b: &b,
+                curve: Curve::from(Line::from_points(
+                    crossing - across * 0.5,
+                    crossing + across * 0.5,
+                    3,
+                )),
+                zone: T,
+            };
+            let ivl = Extent1d::from_min_max(0.0, 1.0);
+            let mut cc = CurveClassification::with_curve_interval(&k, curve, ivl, T);
+            cc.set_vertex_zone(named).unwrap();
+            let mut sol = Solution::new();
+            sol.solution_type = SolutionType::SingleValue;
+            sol.objects[0] = Some(curve);
+            sol.objects[1] = Some(edge);
+            *sol.start.param_mut(0).unwrap() = 0.5;
+            *sol.start.param_mut(1).unwrap() = s;
+            let tol = xsect_tol_3d_from_zones(&k, T, T);
+            insert_solutions(&k, &g, &mut cc, &mut [sol], edge, Some(tol)).unwrap();
+            assert_eq!(cc.src_zone_tol_3d(), T);
+            assert_eq!(cc.vertex_zone(), named);
+            assert_eq!(cc.size(), 2);
+            let (end, next) = (cc.at(0).unwrap().end, cc.at(1).unwrap().start);
+            assert_eq!(end.point_class(), next.point_class());
+            assert_eq!(end.object(), next.object());
+            assert_eq!(end.src_zone_tol_3d(), next.src_zone_tol_3d());
+            let at = g
+                .curve
+                .evaluate_point(&k, cc.at(0).unwrap().interval().max())
+                .unwrap();
+            assert!(at.distance(crossing) < 1e-12, "{at:?}");
+            (end, end.find_obj_point_3d(&k, &g).unwrap(), at)
+        };
+
+        let named = Some((start_h, T / 4.0));
+        for zone in [named, None] {
+            let (end, object_point, at) = hit(zone, T);
+            assert_eq!(end.vertex_object(), Some(start_h), "{zone:?}");
+            assert_eq!(end.src_zone_tol_3d(), T, "{zone:?}");
+            assert!((at.distance(object_point) - T).abs() < 1e-12, "{zone:?}");
+        }
+        let (end, object_point, at) = hit(named, 1.5 * T);
+        assert_eq!(end.point_class(), PointClassType::Edge);
+        assert_eq!(end.object(), Some(edge));
+        assert_eq!(end.src_zone_tol_3d(), T);
+        assert!(at.distance(object_point) < 1e-12);
+    }
+
+    /// The insertion of a hit on box edge `e` near its vertex at `at_end` (else its start),
+    /// every topology zone and the curve's T = 1e-5, within the curve's 2 T. The straight
+    /// curve, square to the edge and to the hit's gap, passes `a` along the edge from that
+    /// vertex and `g` off it; for `a <= 0` the hit is on the vertex, the end of the edge's
+    /// trimmed interval, and the curve `-a` beyond it. With `composite` the curve is a
+    /// composite of that line, which has no evaluation of its own. `named` is the vertex's
+    /// zone. The boundary the hit makes (none when it is no contact), the hit's edge
+    /// parameter and the vertex.
+    fn skew_hit(
+        k: &Kernel,
+        b: &Brep,
+        e: crate::topology::EdgeId,
+        at_end: bool,
+        named: Option<f64>,
+        (a, g): (f64, f64),
+        composite: bool,
+    ) -> (Option<PointClassification<BoxObject>>, f64, BoxObject) {
+        use crate::curve::composite_curve::p1::CompositeCurve;
+        use crate::topology::edge;
+
+        const T: f64 = 1e-5;
+        let dom = edge::interval(b, e).unwrap();
+        let edge_curve = edge::curve(b, e).unwrap().unwrap();
+        let p0 = edge_curve.evaluate_point(k, dom.min()).unwrap();
+        let p1 = edge_curve.evaluate_point(k, dom.max()).unwrap();
+        let length = p0.distance(p1);
+        let along = (p1 - p0) * (1.0 / length);
+        let across = match along.cross(Vec3::new(0.0, 0.0, 1.0)) {
+            c if c.length() > 0.5 => c,
+            _ => along.cross(Vec3::new(1.0, 0.0, 0.0)),
+        };
+        let vertex = if at_end {
+            edge::end_vertex(b, e)
+        } else {
+            edge::start_vertex(b, e)
+        };
+        let vertex = vertex.unwrap().unwrap();
+        let vertex_point = b.vertex(vertex).unwrap().point;
+        let step = a.max(0.0) / length * dom.length();
+        let (s, inward) = if at_end {
+            (dom.max() - step, along * -1.0)
+        } else {
+            (dom.min() + step, along)
+        };
+        let on_edge = edge_curve.evaluate_point(k, s).unwrap();
+        assert!(
+            (on_edge.distance(vertex_point) - a.max(0.0)).abs() < 1e-12,
+            "fixture: the hit's edge point is {a} along the edge from the vertex"
+        );
+        let passing = vertex_point + inward * a + across * g;
+        let skew = along.cross(across);
+        let line = Curve::from(Line::from_points(
+            passing - skew * 0.5,
+            passing + skew * 0.5,
+            3,
+        ));
+        let source = if composite {
+            let joined = CompositeCurve::with_curves(3, vec![line], false, None, None);
+            Curve::from(joined.unwrap())
+        } else {
+            line
+        };
+        let geo = BoxEdge {
+            b,
+            curve: source,
+            zone: T,
+        };
+        let curve = BoxObject::Other(crate::geom::object::ObjectRef {
+            type_code: Line::TYPE,
+            key: crate::geom::attribute::ObjectKey(0),
+        });
+        let (edge, vertex) = (BoxObject::Edge(e), BoxObject::Vertex(vertex));
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        let mut cc = CurveClassification::with_curve_interval(k, curve, ivl, T);
+        let named = named.map(|zone| (vertex, zone));
+        cc.set_vertex_zone(named).unwrap();
+        let mut sol = Solution::new();
+        sol.solution_type = SolutionType::SingleValue;
+        sol.objects[0] = Some(curve);
+        sol.objects[1] = Some(edge);
+        *sol.start.param_mut(0).unwrap() = 0.5;
+        *sol.start.param_mut(1).unwrap() = s;
+        sol.start.solution_value = passing.distance(on_edge);
+        let tol = xsect_tol_3d_from_zones(k, T, T);
+        insert_solutions(k, &geo, &mut cc, &mut [sol], edge, Some(tol)).unwrap();
+        assert_eq!(cc.src_zone_tol_3d(), T);
+        assert_eq!(cc.vertex_zone(), named);
+        if cc.size() == 1 {
+            let whole = cc.at(0).unwrap();
+            assert_eq!(whole.start.point_class(), PointClassType::Unknown);
+            assert_eq!(whole.end.point_class(), PointClassType::Unknown);
+            return (None, s, vertex);
+        }
+        assert_eq!(cc.size(), 2);
+        let (end, next) = (cc.at(0).unwrap().end, cc.at(1).unwrap().start);
+        assert_eq!(end.point_class(), next.point_class());
+        assert_eq!(end.object(), next.object());
+        (Some(end), s, vertex)
+    }
+
+    /// A hit inside an edge, in the band where the snap looks at the edge's vertex, is the
+    /// edge's contact when the vertex the classification names refuses the snap. Naming
+    /// the vertex at either end of a box edge with T / 4 (1.25 T, the curve's 2 T), the
+    /// curve passing 1.1 T along the edge from it and 0.8 T off it: the hit's edge point is
+    /// within 1.25 T of the vertex, the curve's about 1.36 T off it, and the hit was
+    /// dropped. It is the edge's contact at its own parameter, in the curve's zone.
+    /// Controls: with no vertex zone it snaps to the vertex (2 T); 0.5 T along (0.94 T) it
+    /// snaps to the named vertex; and on the vertex itself, the end of the edge's trimmed
+    /// interval, the curve 1.5 T beyond it, it is still no contact.
+    #[test]
+    fn a_hit_inside_the_edge_by_the_vertex_a_zone_names_is_the_edges_contact() {
+        const T: f64 = 1e-5;
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0)
+            .unwrap();
+        let e = b.edges().ids().next().unwrap();
+        let named = Some(T / 4.0);
+        for at_end in [false, true] {
+            let (hit, s, _) = skew_hit(&k, &b, e, at_end, named, (1.1 * T, 0.8 * T), false);
+            let hit = hit.expect("the edge's contact");
+            assert_eq!(hit.point_class(), PointClassType::Edge, "at_end {at_end}");
+            assert_eq!(hit.object(), Some(BoxObject::Edge(e)), "at_end {at_end}");
+            assert!((hit.t_param() - s).abs() < 1e-15, "at_end {at_end}");
+            assert_eq!(hit.src_zone_tol_3d(), T);
+            let (hit, _, vertex) = skew_hit(&k, &b, e, at_end, None, (1.1 * T, 0.8 * T), false);
+            let hit = hit.expect("the curve's zone meets the vertex");
+            assert_eq!(hit.vertex_object(), Some(vertex), "at_end {at_end}");
+            let (hit, _, vertex) = skew_hit(&k, &b, e, at_end, named, (0.5 * T, 0.8 * T), false);
+            let hit = hit.expect("the named zone meets the vertex");
+            assert_eq!(hit.vertex_object(), Some(vertex), "at_end {at_end}");
+            let (hit, _, _) = skew_hit(&k, &b, e, at_end, named, (-1.5 * T, 0.0), false);
+            assert!(hit.is_none(), "at_end {at_end}");
+        }
+    }
+
+    /// A point of the curve the snap cannot evaluate is no proof that the curve meets the
+    /// vertex the classification names. It was taken as the sentinel point by the origin,
+    /// so a hit on the box's corner there snapped to that corner however far off the curve
+    /// passed. A composite of the line (no evaluation of its own) passing T or 1.5 T beyond
+    /// the named corner, at the end of an edge there, is no contact; the line itself snaps
+    /// to the corner at T and is no contact at 1.5 T.
+    #[test]
+    fn an_unevaluated_curve_point_never_snaps_a_hit_to_the_vertex_a_zone_names() {
+        use crate::topology::edge::{end_vertex, start_vertex};
+
+        const T: f64 = 1e-5;
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0)
+            .unwrap();
+        let at_origin = |v: Option<crate::topology::VertexId>| {
+            b.vertex(v.unwrap()).unwrap().point.distance(Point3::ZERO) < 1e-12
+        };
+        let (e, at_end) = b
+            .edges()
+            .ids()
+            .find_map(|e| {
+                if at_origin(start_vertex(&b, e).unwrap()) {
+                    Some((e, false))
+                } else if at_origin(end_vertex(&b, e).unwrap()) {
+                    Some((e, true))
+                } else {
+                    None
+                }
+            })
+            .expect("fixture: an edge at the corner on the origin");
+        let named = Some(T / 4.0);
+        for d in [T, 1.5 * T] {
+            let (hit, _, _) = skew_hit(&k, &b, e, at_end, named, (-d, 0.0), true);
+            assert!(hit.is_none(), "composite, {d}");
+        }
+        let (hit, _, vertex) = skew_hit(&k, &b, e, at_end, named, (-T, 0.0), false);
+        let hit = hit.expect("the named zone meets the corner");
+        assert_eq!(hit.vertex_object(), Some(vertex));
+        let (hit, _, _) = skew_hit(&k, &b, e, at_end, named, (-1.5 * T, 0.0), false);
+        assert!(hit.is_none());
+    }
+
+    /// A vertex zone bounds a hit past the end of an edge at the vertex it names as it bounds
+    /// a hit at that end. A box edge, its vertices and the curve have zone T; the straight
+    /// curve crosses the edge's line square `d` beyond the vertex at either end, and the
+    /// line/line intersector reports the hit where the lines cross, past the edge's
+    /// interval. Naming that vertex with T / 4 (1.25 T), at d = 1.5 T the hit is no contact;
+    /// it was kept as a contact of the edge off its interval, which the merge cannot split.
+    /// With no vertex zone, or one naming the other vertex, it snaps to the vertex (2 T),
+    /// and at d = T to the named vertex. No boundary is an edge contact off the edge.
+    #[test]
+    fn a_vertex_zone_bounds_a_hit_past_the_end_of_an_edge_at_the_vertex_it_names() {
+        use crate::topology::edge;
+
+        const T: f64 = 1e-5;
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0)
+            .unwrap();
+        let e = b.edges().ids().next().unwrap();
+        let dom = edge::interval(&b, e).unwrap();
+        let edge_curve = edge::curve(&b, e).unwrap().unwrap();
+        let CurveKind::Line(edge_line) = edge_curve.kind() else {
+            panic!("fixture: a box edge is a line");
+        };
+        let ends = [edge::start_vertex(&b, e), edge::end_vertex(&b, e)]
+            .map(|v| BoxObject::Vertex(v.unwrap().unwrap()));
+        let p0 = edge_curve.evaluate_point(&k, dom.min()).unwrap();
+        let p1 = edge_curve.evaluate_point(&k, dom.max()).unwrap();
+        let along = (p1 - p0) * (1.0 / p0.distance(p1));
+        let across = match along.cross(Vec3::new(0.0, 0.0, 1.0)) {
+            c if c.length() > 0.5 => c,
+            _ => along.cross(Vec3::new(1.0, 0.0, 0.0)),
+        };
+        let curve = BoxObject::Other(crate::geom::object::ObjectRef {
+            type_code: Line::TYPE,
+            key: crate::geom::attribute::ObjectKey(0),
+        });
+        let (edge_h, ivl) = (BoxObject::Edge(e), Extent1d::from_min_max(0.0, 1.0));
+        let tol = xsect_tol_3d_from_zones(&k, T, T);
+        // the intersector's hit for the curve crossing the edge's line `d` beyond its end
+        // `end` (0 its start), inserted naming `named`: the boundary it makes, none when it
+        // is no contact
+        let cross = |end: usize, named: Option<BoxObject>, d: f64| {
+            let crossing = if end == 0 {
+                p0 - along * d
+            } else {
+                p1 + along * d
+            };
+            let line = Line::from_points(crossing - across * 0.5, crossing + across * 0.5, 3);
+            let mut hits = line
+                .intersect_with_line(&ivl, edge_line, &dom, tol, Some(curve), Some(edge_h))
+                .unwrap()
+                .solutions;
+            assert_eq!(hits.len(), 1, "fixture: the curve meets the edge's line");
+            let past = !dom.contains_value(hits[0].start.param(1).unwrap(), 0.0);
+            assert!(
+                past && hits[0].start.solution_value < 1e-12,
+                "fixture: the hit is where the lines cross, past the edge's end"
+            );
+            let g = BoxEdge {
+                b: &b,
+                curve: Curve::from(line),
+                zone: T,
+            };
+            let mut cc = CurveClassification::with_curve_interval(&k, curve, ivl, T);
+            cc.set_vertex_zone(named.map(|v| (v, T / 4.0))).unwrap();
+            insert_solutions(&k, &g, &mut cc, &mut hits, edge_h, Some(tol)).unwrap();
+            assert_eq!(cc.src_zone_tol_3d(), T);
+            if cc.size() == 1 {
+                return None;
+            }
+            assert_eq!(cc.size(), 2);
+            let hit = cc.at(0).unwrap().end;
+            // downstream: what the merge splits is on the edge
+            let on_edge = dom.contains_value(hit.t_param(), 0.0);
+            assert!(
+                hit.point_class() != PointClassType::Edge || on_edge,
+                "{end} {d}"
+            );
+            Some(hit)
+        };
+
+        for end in 0..2 {
+            let (vertex, other) = (ends[end], ends[1 - end]);
+            // the probe: past the named vertex's zone the hit is no contact
+            assert!(cross(end, Some(vertex), 1.5 * T).is_none(), "end {end}");
+            // controls: the curve's zone meets the vertex there, with no vertex zone and with
+            // one naming the edge's other vertex; the named zone does at T
+            for named in [None, Some(other)] {
+                let hit = cross(end, named, 1.5 * T).expect("the curve's zone meets the vertex");
+                assert_eq!(hit.vertex_object(), Some(vertex), "end {end}");
+            }
+            let hit = cross(end, Some(vertex), T).expect("the named zone meets the vertex");
+            assert_eq!(hit.vertex_object(), Some(vertex), "end {end}");
         }
     }
 

@@ -40,8 +40,9 @@
 //!    across it, upstream's move (both neighbours onto the knot's coordinate: an exact
 //!    isoline, collinear through the knot) is made when its bound fits what is left of the
 //!    budget of both spans — except where the knot lies strictly inside the domain and both
-//!    traced neighbours stay inside the domain strictly on opposite sides of the knot (an
-//!    oblique monotone crossing, which flattening would bend into an S-cusp);
+//!    neighbours, brought into the domain as step 5 brings them (in both coordinates, along
+//!    themselves), lie strictly on opposite sides of the knot (an oblique monotone crossing,
+//!    which flattening would bend into an S-cusp);
 //! 3. otherwise the polygon is made collinear through the knot again, C1 with the knots'
 //!    spacing (`(B - K) h_prev = (K - A) h_next` in that coordinate), by moving one
 //!    neighbour onto the line through the knot and the other neighbour: the one of the two
@@ -51,8 +52,11 @@
 //!    the knots' ratio, as a trim that took a short end span out of the 3D curve leaves
 //!    it, is G1 as it is, and spacing one coordinate by the knots bends it);
 //! 4. otherwise neither neighbour moves for the collinearity;
-//! 5. every control point still outside the domain is clamped into it, so the curve (in the
-//!    convex hull of its control points) lies in the domain, as upstream's moves left it;
+//! 5. every control point still outside the domain is brought into it, so the curve (in the
+//!    convex hull of its control points) lies in the domain, as upstream's moves left it: an
+//!    interior knot point's handle is shortened towards the knot point along itself, so the
+//!    tangent there keeps its direction (clamping one coordinate turns it, a corner), and any
+//!    other point is clamped;
 //! 6. the polygon's total move is bounded span by span against the polygon as traced; a
 //!    span that moved and whose bound is not proved or does not fit the budget (which is
 //!    negative where the trace accepted a short span over the tolerance; an unmoved span
@@ -97,6 +101,7 @@ use crate::blend::fillet_section::series::V3;
 use crate::blend::fillet_section::station::Nurbs;
 use crate::error::intersect::IntersectFailure;
 use crate::error::{Result, SolidError};
+use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector3d::Point3;
 use crate::kernel::Kernel;
@@ -825,24 +830,80 @@ impl MoveBound {
 
 /// One parameter axis of a UV point (`x` = u, `y` = v).
 #[derive(Clone, Copy)]
-enum Axis {
+pub(super) enum Axis {
     U,
     V,
 }
 
-fn coord(p: Point3, axis: Axis) -> f64 {
+pub(super) fn coord(p: Point3, axis: Axis) -> f64 {
     match axis {
         Axis::U => p.x,
         Axis::V => p.y,
     }
 }
 
-fn with_coord(mut p: Point3, axis: Axis, c: f64) -> Point3 {
+pub(super) fn with_coord(mut p: Point3, axis: Axis, c: f64) -> Point3 {
     match axis {
         Axis::U => p.x = c,
         Axis::V => p.y = c,
     }
     p
+}
+
+/// Both legs must travel at least as far along the boundary as across it.
+pub(super) fn runs_along([a, knot, b]: [Point3; 3], axis: Axis) -> bool {
+    let along = match axis {
+        Axis::U => Axis::V,
+        Axis::V => Axis::U,
+    };
+    [a, b].into_iter().all(|p| {
+        (coord(p, axis) - coord(knot, axis)).abs()
+            <= super::p1::RUNS_ALONG * (coord(p, along) - coord(knot, along)).abs()
+    })
+}
+
+/// An interior knot point's handle `p` brought within `[lo, hi]` across `axis`, the polygon's
+/// tangent at the knot point `k_pt` keeping its direction: a handle past a bound is shortened
+/// towards `k_pt` along itself until it is on that bound (moving its coordinate across alone
+/// turns the tangent, a corner where the curve was smooth). Its coordinate along stays between
+/// the knot point's and its own. A knot point on that bound leaves no shorter handle, and the
+/// handle is put on the bound, as an exact boundary contact is flattened. A handle within the
+/// bounds, or whose coordinate across is not a number, is returned as it is.
+pub(super) fn handle_into(p: Point3, k_pt: Point3, axis: Axis, (lo, hi): (f64, f64)) -> Point3 {
+    let c = coord(p, axis);
+    let bound = if c < lo {
+        lo
+    } else if c > hi {
+        hi
+    } else {
+        return p;
+    };
+    let kc = coord(k_pt, axis);
+    // the fraction of the handle kept: in (0, 1) for a knot point strictly inside
+    let s = (bound - kc) / (c - kc);
+    let on = with_coord(p, axis, bound);
+    if s > 0.0 && s < 1.0 {
+        let along = match axis {
+            Axis::U => Axis::V,
+            Axis::V => Axis::U,
+        };
+        let (ka, pa) = (coord(k_pt, along), coord(p, along));
+        let a = Extent1d::from_min_max(ka, pa).clamp_value(ka + s * (pa - ka));
+        with_coord(on, along, a)
+    } else {
+        on
+    }
+}
+
+/// An interior knot point's handle `p` brought into `dom` in both coordinates, its tangent at
+/// `k_pt` keeping its direction: [`handle_into`] across u, then across v from that handle (which
+/// stays inside u, between it and `k_pt`). A handle outside both is shortened by the smaller of
+/// the two fractions, onto the nearer bound; a knot point on a bound the handle is past puts it
+/// on that bound, as [`handle_into`] does.
+fn handle_into_domain(p: Point3, k_pt: Point3, dom: &Extent2d) -> Point3 {
+    let (lo, hi) = (dom.min(), dom.max());
+    let q = handle_into(p, k_pt, Axis::U, (lo.x, hi.x));
+    handle_into(q, k_pt, Axis::V, (lo.y, hi.y))
 }
 
 /// [`super::p1::fix_boundary_curves`] with every move bounded as the module docs say;
@@ -903,7 +964,7 @@ pub fn fix_boundary_curves_bounded(
     let (lo, hi) = (uv_domain.min(), uv_domain.max());
     let traced = ctrl_poly.to_vec();
 
-    // 0. upstream's fix-up, kept where every span it moved is proved within the budget, or
+    // 0. The shared boundary fix-up, kept where every span it moved is proved within the budget, or
     // proved at all where the trace already left the tolerance (a negative budget), and it
     // does not flatten a strictly monotone in-domain crossing at an interior knot into an
     // S-bend; the largest of those bounds is counted (module docs)
@@ -916,14 +977,12 @@ pub fn fix_boundary_curves_bounded(
     } else {
         bound.budget
     };
-    if !flattens_monotone_crossing(&traced, &upstream, uv_domain, (uv_tol_x, uv_tol_y)) {
-        if let Some(spent) = polygon_bound(k, bound, &traced, &upstream, uv_domain, limit)? {
-            for (p, q) in ctrl_poly.iter_mut().zip(upstream) {
-                *p = q;
-            }
-            bound.spent.set(bound.spent.get().max(spent));
-            return Ok(upstream_changed);
+    if let Some(spent) = polygon_bound(k, bound, &traced, &upstream, uv_domain, limit)? {
+        for (p, q) in ctrl_poly.iter_mut().zip(upstream) {
+            *p = q;
         }
+        bound.spent.set(bound.spent.get().max(spent));
+        return Ok(upstream_changed);
     }
 
     let mut changed = false;
@@ -983,7 +1042,20 @@ pub fn fix_boundary_curves_bounded(
         }
     }
 
-    // 5. every control point into the domain
+    // 5. every control point into the domain: an interior knot point's handles shortened
+    // towards it, so its tangent keeps its direction ([`handle_into_domain`]), then every point
+    // clamped
+    for ii in 1..num_spans {
+        let k_pt = *ctrl_poly.get(3 * ii).ok_or_else(bad)?;
+        for j in [3 * ii - 1, 3 * ii + 1] {
+            let p = ctrl_poly.get_mut(j).ok_or_else(bad)?;
+            let q = handle_into_domain(*p, k_pt, uv_domain);
+            if q != *p {
+                *p = q;
+                changed = true;
+            }
+        }
+    }
     for p in ctrl_poly.iter_mut() {
         let (x, y) = (
             uv_domain.u_interval().clamp_value(p.x),
@@ -1018,6 +1090,15 @@ fn polygon_bound(
     dom: &Extent2d,
     limit: f64,
 ) -> Result<Option<f64>> {
+    // A zero move proves no displacement, but the original polygon
+    // can already have an outside handle. Let the clamp pass fix it.
+    let (lo, hi) = (dom.min(), dom.max());
+    if !moved
+        .iter()
+        .all(|p| lo.x <= p.x && p.x <= hi.x && lo.y <= p.y && p.y <= hi.y)
+    {
+        return Ok(None);
+    }
     let mut spent = 0.0_f64;
     for s in 0..traced.len() / 3 {
         k.check_cancelled(OP)?;
@@ -1032,15 +1113,22 @@ fn polygon_bound(
     Ok(Some(spent))
 }
 
-/// Whether flattening both neighbours of interior knot `k_pt` (`prev_span = [_, _, a_pt, k_pt]`,
-/// `next_span = [k_pt, b_pt, _, _]`) onto `k_pt`'s coordinate along `axis` would bend a strictly
+/// Whether flattening the two neighbours of an interior knot
+/// onto `k_pt`'s coordinate along `axis` would bend a strictly
 /// monotone in-domain crossing into a cusp-scale curve.
 ///
-/// Moving `a_pt` onto `k_pt` across `axis` adds `6 * |kc - a|` to the previous cubic span's
-/// second derivative at the knot, inducing a curvature radius of `3 * da_along^2 / (2 * |kc - a|)`
-/// (and symmetrically `3 * db_along^2 / (2 * |b - kc|)` on the next span). A crossing whose
-/// induced radius falls below `1e-4` of the along-axis domain extent (Test #13's cusp scale)
-/// is kept from flattening; gentle isolines and sub-tolerance numerical drift are not.
+/// Keep the displacement estimate `3 d² / (2 |kc - a|)` for a handle at `a` moved across
+/// to the knot at `kc`. Also check the bend left at the knot. In a cubic `[_, p, a, k]`
+/// after flattening, the tangent runs along the boundary at speed `3 d`, and the second
+/// derivative across it is `6 (p - kc)`. The radius there is `3 d² / (2 |p - kc|)`, half
+/// the estimate on a straight crossing. Here `d` is the handle's length along the boundary.
+/// Compare both radii with the same fraction of the domain extent as before.
+///
+/// The neighbours are judged as they are kept where they are not flattened: brought into the
+/// domain in both coordinates along themselves ([`handle_into_domain`]). Judged as given, a
+/// neighbour outside the domain would fail the in-domain test and be flattened, its tangent
+/// lost (at a corner, one the other axis' pass shortened onto its own bound only is still
+/// outside this one).
 ///
 /// Test #13 measures that radius on the surface, not in (u, v): a move across of `c` is
 /// `L_across c` there and a step along of `d` is `L_along d` (`L` the parameter's speed), so
@@ -1057,13 +1145,13 @@ fn polygon_bound(
 /// not turn back either: that is the corner the drop puts on a C0 knot line of the surface,
 /// where the span leaving the line takes the other side's tangent. Only the crossing side can
 /// then induce the radius.
-fn flattening_would_cusp(
-    prev_span: [Point3; 4],
-    next_span: [Point3; 4],
+pub(super) fn flattening_would_cusp(
+    [prev, left, k_pt, right, next]: [Point3; 5],
     axis: Axis,
     dom: &Extent2d,
     (uv_tol_x, uv_tol_y): (f64, f64),
 ) -> bool {
+    let [a_pt, b_pt] = [left, right].map(|p| handle_into_domain(p, k_pt, dom));
     let (lo, hi) = (dom.min(), dom.max());
     let (l, h, along_axis, along_dom) = match axis {
         Axis::U => (lo.x, hi.x, Axis::V, hi.y - lo.y),
@@ -1072,8 +1160,6 @@ fn flattening_would_cusp(
     if !(along_dom.is_finite() && along_dom > 0.0) {
         return false;
     }
-    let [_, _, a_pt, k_pt] = prev_span;
-    let [_, b_pt, _, _] = next_span;
     let (a, kc, b) = (coord(a_pt, axis), coord(k_pt, axis), coord(b_pt, axis));
     let widen = match axis {
         Axis::U => uneven_widening(uv_tol_y, uv_tol_x),
@@ -1093,12 +1179,13 @@ fn flattening_would_cusp(
         return false;
     }
     let cusp_scale = along_dom * 1e-4 * widen.unwrap_or(1.0);
-    let da_along = (coord(k_pt, along_axis) - coord(a_pt, along_axis)).abs();
-    let db_along = (coord(b_pt, along_axis) - coord(k_pt, along_axis)).abs();
-    let a_move = (kc - a).abs();
-    let b_move = (b - kc).abs();
-    3.0 * da_along * da_along < 2.0 * a_move * cusp_scale
-        || 3.0 * db_along * db_along < 2.0 * b_move * cusp_scale
+    let along = |p| coord(k_pt, along_axis) - coord(p, along_axis);
+    let tight = |d: f64, c: f64| 3.0 * d * d < 2.0 * (kc - c).abs() * cusp_scale;
+    // The estimate compares with keeping the clipped handles. The proposed flat
+    // span uses the original along coordinate. Only judge ends that would move.
+    let bends =
+        |handle, other| coord(handle, axis) != kc && tight(along(handle), coord(other, axis));
+    tight(along(a_pt), a) || tight(along(b_pt), b) || bends(left, prev) || bends(right, next)
 }
 
 /// Least `uv_tol_along / uv_tol_across` at which the boundary fix-ups measure their cusp guard
@@ -1113,37 +1200,6 @@ pub(super) const UNEVEN_SURFACE_RATIO: f64 = 4.0;
 pub(super) fn uneven_widening(tol_along: f64, tol_across: f64) -> Option<f64> {
     let ratio = tol_along / tol_across;
     (ratio.is_finite() && ratio >= UNEVEN_SURFACE_RATIO).then_some(ratio)
-}
-
-/// Whether `moved` flattened at least one interior knot of `traced` where doing so would bend a
-/// strictly monotone in-domain crossing into a cusp-scale curve ([`flattening_would_cusp`]).
-fn flattens_monotone_crossing(
-    traced: &[Point3],
-    moved: &[Point3],
-    dom: &Extent2d,
-    uv_tol: (f64, f64),
-) -> bool {
-    let num_spans = traced.len() / 3;
-    for ii in 1..num_spans {
-        let idx = 3 * ii;
-        let (Some(prev_span), Some(next_span)) = (span_of(traced, ii - 1), span_of(traced, ii))
-        else {
-            continue;
-        };
-        let (Some(&ma), Some(&mk), Some(&mb)) =
-            (moved.get(idx - 1), moved.get(idx), moved.get(idx + 1))
-        else {
-            continue;
-        };
-        for axis in [Axis::U, Axis::V] {
-            if flattening_would_cusp(prev_span, next_span, axis, dom, uv_tol)
-                && (coord(ma, axis) == coord(mk, axis) || coord(mb, axis) == coord(mk, axis))
-            {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// The four control points of span `s`.
@@ -1195,8 +1251,8 @@ fn fix_interior(
     let (Some(old_prev), Some(old_next)) = (span_of(traced, ii - 1), span_of(traced, ii)) else {
         return Err(bad());
     };
-    let [_, _, a_pt, k_pt] = prev_span;
-    let [_, b_pt, _, _] = next_span;
+    let [_, p_prev, a_pt, k_pt] = prev_span;
+    let [_, b_pt, p_next, _] = next_span;
     let (kc, a, b) = (coord(k_pt, axis), coord(a_pt, axis), coord(b_pt, axis));
     let set = |poly: &mut [Point3], i: usize, c: f64| -> Result<()> {
         let p = poly.get_mut(i).ok_or_else(bad)?;
@@ -1220,7 +1276,10 @@ fn fix_interior(
 
     // 2. upstream's move: both neighbours onto the knot's coordinate, except where doing so
     // would bend a strictly monotone in-domain crossing into a cusp-scale curve
-    let cusp = flattening_would_cusp(prev_span, next_span, axis, dom, uv_tol);
+    let cusp = flattening_would_cusp([p_prev, a_pt, k_pt, b_pt, p_next], axis, dom, uv_tol);
+    if kc != l && kc != h && !runs_along([a_pt, k_pt, b_pt], axis) {
+        return Ok(());
+    }
     if !cusp {
         let flat_a = fits(old_prev, with(prev_span, 2, kc))?;
         let flat_b = fits(old_next, with(next_span, 1, kc))?;
@@ -1820,6 +1879,64 @@ mod tests {
         assert!(bounded(&mut p, &[0.0, 1.0], &DOM, &b).is_err());
     }
 
+    #[test]
+    fn an_unmoved_interior_handle_must_still_be_in_the_domain() {
+        // Both neighbouring knots are well inside. The shared boundary
+        // routine leaves the outside handle alone, spending nothing.
+        let original = poly(0, (0.4, -1e-5), (0.5, 0.2), (0.6, 0.3));
+        let mut p = original.clone();
+        let ample = plane(1., 1., 1e-3);
+        assert!(fix(&mut p, &[0., 1., 2.], &ample));
+        assert_eq!(p[2].y, 0.);
+        assert!(ample.spent() > 0.);
+        let small = plane(1., 1., 1e-8);
+        let mut p = original;
+        let err = bounded(&mut p, &[0., 1., 2.], &DOM, &small).unwrap_err();
+        assert_eq!(
+            err.intersect_failure(),
+            Some(&IntersectFailure::MoveNotProved {
+                budget: small.budget
+            }),
+        );
+    }
+
+    #[test]
+    fn snapping_one_axis_contains_the_crossing_on_the_other() {
+        let mut p = poly(0, (0.002, -0.001), (0., 1e-7), (0.003, 0.0010002));
+        assert!(fix_boundary_curves(&mut p, &DOM, 1e-6, 1e-6).unwrap());
+        assert_eq!((p[2].x, p[4].x), (0., 0.));
+        assert_eq!((p[2].y, p[4].y), (0., 0.0010002));
+    }
+
+    #[test]
+    fn an_unrelated_outside_handle_preserves_the_boundary_crossing() {
+        let mut p = poly(0, (0.502, 0.001), (0.5, 0.005), (0.502, 0.009));
+        p[1].x = -1e-5;
+        let b = plane(1., 1., 0.01);
+        fix_boundary_curves_bounded(
+            &Kernel::default(),
+            &mut p,
+            &[0., 1., 2.],
+            &DOM,
+            0.01,
+            0.01,
+            &b,
+        )
+        .unwrap();
+        assert_eq!(p[1].x, 0.);
+        assert_eq!((p[2].y, p[4].y), (0.001, 0.009));
+    }
+
+    #[test]
+    fn snapping_one_axis_preserves_the_tangent_on_the_other() {
+        let mut p = poly(0, (0.2, 0.004), (0., 0.005), (0.3, 0.006));
+        assert!(fix_boundary_curves(&mut p, &DOM, 0.01, 0.01).expect("corner"));
+        // The knot touches U exactly. After snapping U, flattening V too
+        // would collapse both handles onto the knot.
+        assert_eq!((p[2].x, p[4].x), (0., 0.));
+        assert_eq!((p[2].y, p[4].y), (0.004, 0.006));
+    }
+
     /// An interior knot strictly inside the domain whose traced neighbours stay inside the
     /// domain strictly on opposite sides (an oblique monotone departure or arrival within
     /// `uv_tol` of a boundary) is never flattened where doing so would induce a cusp-scale
@@ -1833,12 +1950,12 @@ mod tests {
             let b = plane(1.0, 1.0, 1e-2);
             let mut p = poly(side, (0.5 - 1e-6, 0.0), (0.5, 2e-7), (0.5 + 1e-6, 4e-7));
             let traced = p.clone();
-            let mut upstream = p.clone();
-            assert!(fix_boundary_curves(&mut upstream, &DOM, TOL, TOL).expect("upstream"));
-            assert_ne!(
-                upstream, traced,
-                "side {side}: upstream flattens the monotone crossing"
+            let mut unbounded = p.clone();
+            assert!(
+                !fix_boundary_curves(&mut unbounded, &DOM, TOL, TOL).expect("unbounded"),
+                "side {side}: the crossing must report no move"
             );
+            assert_eq!(unbounded, traced, "side {side}: unbounded crossing");
             let _ = fix(&mut p, &[0.0, 1.0, 2.0], &b);
             assert_eq!(
                 p, traced,
@@ -1913,6 +2030,13 @@ mod tests {
                 "side {side}: gentle monotone isoline still flattens"
             );
 
+            // At the boundary itself the crossing must stay on the face.
+            let mut contact = poly(side, (0.5 - 1e-6, -2e-7), (0.5, 0.0), (0.5 + 1e-6, 2e-7));
+            assert!(fix_boundary_curves(&mut contact, &DOM, TOL, TOL).expect("contact"));
+            for i in [2, 4] {
+                assert_eq!(unmap(side, contact[i]).1, 0.0, "side {side} point {i}");
+            }
+
             // Boundary turn (both neighbours on the same side of the knot): still flattened.
             let b_turn = plane(1.0, 1.0, 1e-2);
             let mut turn = poly(side, (0.45, 4e-7), (0.5, 2e-7), (0.55, 4e-7));
@@ -1923,6 +2047,203 @@ mod tests {
                 turn, turn_up,
                 "side {side}: non-monotone turn still flattens"
             );
+        }
+    }
+
+    /// The review's corner (`[0, 1]^2`, tolerances 0.01): `A = (-0.0003, -0.000199)` is
+    /// outside u = 0 and v = 0 at `K = (0.0001, 0.000001)`, `B = (0.0005, 0.000201)`, slope
+    /// 0.5 through K. The U pass shortened A onto u = 0 only, (0, -0.000049), and the V pass's
+    /// cusp guard, judging it outside v = 0, let flattening put both handles on K's v: slope
+    /// 0. Judged inside both coordinates, `K + 0.005 (A - K) = (0.000098, 0)` (a cusp-scale
+    /// crossing), A is kept there on its own direction and B as traced; so is the same crossing
+    /// moved along v = 0 to u = 0.5, A outside v only (the same guard, judging A as traced).
+    /// Controls: K on v = 0 exactly flattens both handles onto it; a gentle crossing (A
+    /// contained 0.001 along) flattens as upstream. Every row with U and V swapped or not,
+    /// mirrored to each corner, and the curve reversed or not: unbounded, bounded within an
+    /// ample budget (the same polygon, its bound counted), and refused past a small one.
+    #[test]
+    fn a_corner_handle_outside_both_coordinates_keeps_its_tangent() {
+        type Uv = (f64, f64);
+        fn run(p: &mut [Point3], b: &MoveBound) -> Result<bool> {
+            let k = Kernel::default();
+            fix_boundary_curves_bounded(&k, p, &[0.0, 1.0, 2.0], &DOM, 0.01, 0.01, b)
+        }
+        // (A, K, B, A kept, B kept, whether A keeps its direction), about the corner (0, 0)
+        let rows: [(Uv, Uv, Uv, Uv, Uv, bool); 4] = [
+            // the review's: A shortened into both coordinates along itself
+            (
+                (-0.0003, -0.000199),
+                (0.0001, 0.000001),
+                (0.0005, 0.000201),
+                (0.000098, 0.0),
+                (0.0005, 0.000201),
+                true,
+            ),
+            // the same on v = 0 alone, away from u = 0
+            (
+                (0.4996, -0.000199),
+                (0.5, 0.000001),
+                (0.5004, 0.000201),
+                (0.499998, 0.0),
+                (0.5004, 0.000201),
+                true,
+            ),
+            // control: an exact contact, both handles flattened onto v = 0
+            (
+                (-0.0003, -0.0002),
+                (0.0001, 0.0),
+                (0.0005, 0.0002),
+                (0.0, 0.0),
+                (0.0005, 0.0),
+                false,
+            ),
+            // control: a gentle crossing, flattened as upstream
+            (
+                (-0.095, -0.000099),
+                (0.005, 0.000001),
+                (0.105, 0.000101),
+                (0.0, 0.000001),
+                (0.105, 0.000001),
+                false,
+            ),
+        ];
+        // frame bits: 1 swaps u and v, 2 mirrors u, 4 mirrors v, 8 reverses the curve
+        let at = |f: u8, (x, y): Uv| {
+            let (x, y) = if f & 1 == 0 { (x, y) } else { (y, x) };
+            let x = if f & 2 == 0 { x } else { 1.0 - x };
+            let y = if f & 4 == 0 { y } else { 1.0 - y };
+            Point3::new(x, y, 0.0)
+        };
+        let inside = |c: f64| (0.0..=1.0).contains(&c);
+        for (row, &(a, k, b, a_kept, b_kept, keeps)) in rows.iter().enumerate() {
+            for f in 0..16_u8 {
+                let case = format!("row {row} frame {f:04b}");
+                let base = [(0.1, 0.3), (0.2, 0.2), a, k, b, (0.8, 0.2), (0.9, 0.3)];
+                let mut traced: Vec<Point3> = base.iter().map(|&p| at(f, p)).collect();
+                // where A and B are in the curve's order
+                let (ia, ib) = if f & 8 == 0 {
+                    (2, 4)
+                } else {
+                    traced.reverse();
+                    (4, 2)
+                };
+                let k_pt = traced[3];
+                if keeps {
+                    // the guard holds the traced handles, A outside the domain, on each axis
+                    for axis in [Axis::U, Axis::V] {
+                        let h = [traced[1], traced[2], k_pt, traced[4], traced[5]];
+                        assert!(flattening_would_cusp(h, axis, &DOM, (0.01, 0.01)), "{case}");
+                    }
+                }
+                let mut up = traced.clone();
+                let changed = fix_boundary_curves(&mut up, &DOM, 0.01, 0.01).expect("unbounded");
+                assert!(changed, "{case}");
+                for (i, kept) in [(ia, at(f, a_kept)), (ib, at(f, b_kept))] {
+                    let q = up[i];
+                    assert!(inside(q.x) && inside(q.y), "{case} {i}: {q:?}");
+                    // on the boundary exactly where the row puts it there
+                    for (got, want) in [(q.x, kept.x), (q.y, kept.y)] {
+                        if want == 0.0 || want == 1.0 {
+                            assert_eq!(got, want, "{case} {i}");
+                        }
+                    }
+                    // the whole leg through K: the stored tangent there, direction and length
+                    let (got, want) = (q - k_pt, kept - k_pt);
+                    assert!(
+                        (got - want).length() <= 1e-8 * want.length(),
+                        "{case} {i}: {q:?} against {kept:?}"
+                    );
+                }
+                let ample = plane(1.0, 1.0, 0.1);
+                let mut p = traced.clone();
+                assert!(run(&mut p, &ample).expect("bounded"), "{case}");
+                assert_eq!(p, up, "{case}");
+                assert!(!ample.refused(), "{case}");
+                // a kept A moves (0.000398, 0.000199) in both rows: a span bound of 4/9 0.000597
+                let spent = ample.spent();
+                let counted = if keeps {
+                    (2.65e-4..2.66e-4).contains(&spent)
+                } else {
+                    spent > 0.0 && spent <= 0.1
+                };
+                assert!(counted, "{case}: {spent}");
+                let small = plane(1.0, 1.0, 1e-4);
+                let mut p = traced;
+                let e = run(&mut p, &small).unwrap_err();
+                assert_eq!(
+                    e.intersect_failure(),
+                    Some(&IntersectFailure::MoveNotProved { budget: 1e-4 }),
+                    "{case}"
+                );
+                assert!(small.refused(), "{case}");
+            }
+        }
+    }
+
+    // The handle displacement is identical on each side. Only the other inner
+    // control point changes the radius from 6.75e-5 to 1.35e-4.
+    #[test]
+    fn a_flattening_is_judged_by_the_radius_it_leaves_at_the_knot() {
+        for side in 0..4 {
+            let axis = if side < 2 { Axis::V } else { Axis::U };
+            let ends = |far: f64| {
+                [
+                    (0.499_994, 9e-7 - far),
+                    (0.499_997, 8e-7),
+                    (0.5, 9e-7),
+                    (0.500_003, 1e-6),
+                    (0.500_006, 9e-7 + far),
+                ]
+                .map(|(x, y)| map(side, x, y))
+            };
+            let tol = (TOL, TOL);
+            let bends = |far: f64| flattening_would_cusp(ends(far), axis, &DOM, tol);
+            assert!(bends(2e-7), "side {side}");
+            assert!(!bends(1e-7), "side {side}");
+        }
+    }
+
+    /// The bounded rule's own pass judges a crossing as upstream's fix-up does. A knot at
+    /// v = 1e-7 that turns back (its neighbours 9e-6 and `prev_v` above v = 0) is flattened by
+    /// upstream's fix-up by more than the budget, 1e-6, so the rule replaces it and leaves that
+    /// knot as it is. The crossing after it (as above, through K = (0.5, 9e-7)) has, as the
+    /// previous span's other inner control point, that knot's neighbour: at 9e-6 it is 8.1e-6
+    /// across from K, flattening would leave a radius of 1.7e-6 at K, and the crossing is kept (a
+    /// check of the rule's guard: that span is tight at K as traced). Control: with it and the
+    /// next span's point 1e-7 across from K, the radius left is 1.35e-4 and both neighbours are
+    /// flattened onto K's v.
+    #[test]
+    fn the_bounded_rule_keeps_a_crossing_its_flattening_would_bend() {
+        let polygon = |prev_v: f64, next_v: f64| -> Vec<Point3> {
+            [
+                (0.3, 0.2),
+                (0.3, 0.1),
+                (0.35, 9e-6),
+                (0.4, 1e-7),
+                (0.45, prev_v),
+                (0.499_997, 8e-7),
+                (0.5, 9e-7),
+                (0.500_003, 1e-6),
+                (0.500_006, next_v),
+                (0.500_009, 1.2e-6),
+            ]
+            .iter()
+            .map(|&(u, v)| Point3::new(u, v, 0.0))
+            .collect()
+        };
+        for (prev_v, next_v, kept) in [(9e-6, 1.1e-6, true), (8e-7, 1e-6, false)] {
+            let traced = polygon(prev_v, next_v);
+            let b = plane(1.0, 1.0, 1e-6);
+            let mut p = traced.clone();
+            assert!(fix(&mut p, &[0.0, 1.0, 2.0, 3.0], &b), "{kept}");
+            assert!(!b.refused(), "{kept}");
+            // the knot that turns back is left as traced
+            assert_eq!(p[..5], traced[..5], "{kept}");
+            for i in [5, 7] {
+                let v = if kept { traced[i].y } else { 9e-7 };
+                assert!((p[i].y - v).abs() <= 1e-15, "{kept} {i}: {:?}", p[i]);
+                assert_eq!(p[i].x, traced[i].x, "{kept} {i}");
+            }
         }
     }
 }

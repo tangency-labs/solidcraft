@@ -693,6 +693,13 @@ pub struct FilletVertex {
     /// pieces, split by seams) the rail's search found no meeting on, where another End of the
     /// blend stands: the two Ends face each other along that edge. `None` otherwise.
     pub facing_end: Option<VertexId>,
+    /// The Join on this rail needs the neighbouring round's tangent
+    /// rollover before it has a common cross section.
+    pub(crate) awaits_grid_rollover: bool,
+    /// The last solve of this grid Join placed it at the grid: predicted shared, both
+    /// rounds' contacts solved in the grid's zone. The rail's departure proof takes the
+    /// body's tolerance at the grid from this, not from the prediction.
+    pub(crate) placed_at_grid: bool,
 }
 
 impl FilletVertex {
@@ -710,6 +717,8 @@ impl FilletVertex {
             tangent_end: false,
             end_face_run_on: None,
             facing_end: None,
+            awaits_grid_rollover: false,
+            placed_at_grid: false,
         }
     }
 
