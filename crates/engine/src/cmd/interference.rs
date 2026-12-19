@@ -189,6 +189,14 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
         },
     };
     let budget = std::time::Duration::from_secs_f64(budget_s);
+    let limit = match p.get("limit") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| bad(cmd, "`limit` must be a whole number of 0 or more (0 lists no overlap, for the totals)"))?,
+        ),
+    };
     let want = string_list(cmd, p, "bodies")?;
     // `against`, as in inspect.clearance: only pairs with one body in `bodies` and the other
     // here. Absent or `null`: every pair of `bodies`. An empty list pairs nothing. `"*"`: every
@@ -198,6 +206,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     let skip = super::clearance::read_skip_within(p, cmd)?;
     let use_envelopes = super::envelopes::use_envelopes(p, cmd)?;
     let ignore_engaged = super::thread_engagement::ignore_requested(p, cmd)?;
+    let from_drill = super::thread_engagement::from_drill_requested(p, cmd)?;
     let st = s.world_state()?;
     // A name that is no body is refused, as inspect.clearance refuses it. Dropped, a misspelled
     // body was never checked and the answer read as no interference (#9740).
@@ -513,6 +522,18 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     let mut thread_engagements = Vec::new();
     let thread_index = super::thread_engagement::ThreadIndex::new(&st);
     let hits = thread_index.sift(hits, |h| (h.overlap.a.as_str(), h.overlap.b.as_str()), ignore_engaged, &mut thread_engagements);
+    // With `thread_from_drill`, a screw in a plain hole at its thread's drill is told apart too, as a guess.
+    let mut assumed_thread_engagements = Vec::new();
+    let hits = if from_drill {
+        thread_index.assume_from_drill(
+            &st,
+            hits,
+            |h| (h.overlap.a.as_str(), h.overlap.b.as_str(), h.overlap.volume_mm3),
+            &mut assumed_thread_engagements,
+        )
+    } else {
+        hits
+    };
     let thread_hand_mismatches = thread_index.hand_mismatches(hits.iter().map(|h| (h.overlap.a.as_str(), h.overlap.b.as_str())));
     // Each overlap says whether it is meant to be there; the pairs declared here (with a reason)
     // count from now on, here and in each step's delta.
@@ -525,9 +546,32 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     s.declare_overlaps(declared);
+    // No pair at all must not read as "no interference": with fewer than two solid bodies, or
+    // nothing on one side of `against`, nothing was compared (as inspect.clearance says, #26389).
+    let subjects = roles.iter().filter(|r| r.0).count();
+    let others = if against.is_some() { roles.iter().filter(|r| r.1).count() } else { subjects };
+    let note = (bodies.len() < 2 || subjects == 0 || others == 0).then(|| {
+        "no pair of solid bodies was left to check, so nothing was checked for interference and `count: 0` does not mean the bodies are clear: name a second body in `bodies`, or give the others in `against` (\"*\": the rest of the design)"
+            .to_string()
+    });
+    // `limit` lists the largest overlaps only; the count and the volume they share together stay
+    // those of them all, with how many the list leaves out.
+    let count = hits.len();
+    let (total_volume_mm3, omitted) = match limit {
+        Some(n) => {
+            let total = hits.iter().map(|h| h.overlap.volume_mm3).sum::<f64>();
+            hits.sort_by(|x, y| y.overlap.volume_mm3.total_cmp(&x.overlap.volume_mm3));
+            hits.truncate(n);
+            (Some(total), Some(count - hits.len()))
+        }
+        None => (None, None),
+    };
     let reply = InterferenceResult {
-        count: hits.len(),
+        count,
+        total_volume_mm3,
+        omitted,
         thread_engagements,
+        assumed_thread_engagements,
         thread_hand_mismatches,
         interferences: hits,
         // With `against`, the bodies of `bodies` that were solid, as inspect.clearance counts.
@@ -548,6 +592,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
         tessellate_ms: round_ms(tessellate_ms),
         slowest,
         ms: round_ms(started.elapsed().as_secs_f64() * 1000.0),
+        note,
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
