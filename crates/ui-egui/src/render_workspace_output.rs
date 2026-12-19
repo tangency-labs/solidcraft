@@ -652,8 +652,6 @@ fn output_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
 }
 fn destination_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let label = tr!(app, "render.image_overwrite").to_string();
-    ui_kit::checkbox(ui, &label, &mut app.render_workspace.view.overwrite);
     ui.horizontal_wrapped(|ui| {
         for (id, label) in
             [("render.export", studio::export_label(app).to_string()), ("render.result.copy", tr!(app, "render.children.copy_image").to_string())]
