@@ -3378,7 +3378,11 @@ impl prefs_window::Host for SolveApp {
         Ok(())
     }
     fn confirm(&mut self) -> Result<(), String> {
-        crate::plugins::commit_resource_inputs(self).inspect_err(|error| self.set_status(error.clone(), true))
+        crate::plugins::commit_resource_inputs(self).inspect_err(|error| self.set_status(error.clone(), true))?;
+        if let Some(was_shared) = self.prefs_window.shell.snapshot().map(|s| s.prefs.agent_shared_session) {
+            crate::documents::apply_agent_shared_session_transition(self, was_shared);
+        }
+        Ok(())
     }
     fn keys_captured(&self) -> bool {
         crate::keymap::capturing(self)
@@ -5624,6 +5628,7 @@ fn apply_preferences(app: &mut SolveApp, new: Prefs, p: &serde_json::Value) -> R
     if (new.theme != app.preferences.theme || new.custom_themes != app.preferences.custom_themes) && new.theme != "system" {
         app.ui.dark = file.map_or(new.theme == "dark", |f| f.base.is_dark());
     }
+    let was_shared_session = app.preferences.agent_shared_session;
     let units_changed = new.default_units != app.preferences.default_units;
     let up_changed = new.up_axis != app.preferences.up_axis;
     let graphics_changed = new.msaa != app.preferences.msaa
@@ -5639,6 +5644,7 @@ fn apply_preferences(app: &mut SolveApp, new: Prefs, p: &serde_json::Value) -> R
         app.prefs_window.grants_revision += 1;
     }
     app.preferences = new;
+    crate::documents::apply_agent_shared_session_transition(app, was_shared_session);
     crate::plugins::sync_policy(app);
     sync_surface_analysis(app);
     crate::render_workspace::apply_memory_policy(app);
