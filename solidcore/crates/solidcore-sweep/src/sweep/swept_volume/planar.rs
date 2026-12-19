@@ -1,0 +1,609 @@
+//! The region a polygon sweeps in its own plane under [`Moves`] that keep it there (turns about
+//! axes square to the plane, slides along it), as the loops bounding it.
+//!
+//! Every point of the region's boundary lies on the polygon where it starts or ends, on a
+//! corner's path, or on an edge's envelope: over a stretch where an edge `a + s (b − a)`'s
+//! sweep `(s, t) ↦ M(t)(a + s (b − a))` folds, its Jacobian `e × v` (`e` the edge, `v` the
+//! velocity, linear in `s`) vanishes at one `s*(t)` on the edge, the point where the motion runs
+//! along it, whose path is the envelope of the edge's line. Those curves are put together into
+//! the region's loops by [`super::arrange`].
+//!
+//! The corners' paths and the envelopes are transcendental (trochoids), so they are fitted:
+//! cubic Hermite pieces through exact points with their tangents (by central differences,
+//! one-sided at a curve's ends), each piece halved until the exact point at its middle and
+//! quarters lies within the tolerance of it at the same time. The largest distance measured is
+//! returned.
+//!
+//! Upstream: none (not in SMLib).
+//!
+//! Deviations: no upstream counterpart.
+
+use super::moves::Moves;
+use super::{cross, dot, norm, sub, Motion, Refusal, V};
+
+/// The most turn, radians, one interval of the motion makes (summed over its turning steps):
+/// short enough that an edge's sweep over it is one-to-one away from its envelope.
+const TURN_PER_INTERVAL: f64 = core::f64::consts::PI / 12.0;
+/// The fewest intervals.
+const LEAST_INTERVALS: usize = 8;
+/// The most intervals.
+const MOST_INTERVALS: usize = 4096;
+/// Samples of an edge's `e × v` at its ends over one interval, before each sign change is
+/// bisected.
+const SIGN_SAMPLES: usize = 64;
+/// Bisections of a sign change, and the deepest a fitted piece is halved.
+const BISECTIONS: usize = 60;
+const DEEPEST: usize = 40;
+
+pub(super) type P2 = [f64; 2];
+
+/// A segment of a piece's loop in the plane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Seg {
+    /// From the first point to the second.
+    Line(P2, P2),
+    /// A cubic Bézier through its four control points.
+    Cubic([P2; 4]),
+}
+
+/// The plane the polygon lies in: its origin and two unit axes square to each other.
+#[derive(Clone, Copy, Debug)]
+pub struct Plane {
+    /// The origin.
+    pub origin: V,
+    /// The unit x axis.
+    pub x: V,
+    /// The unit y axis.
+    pub y: V,
+}
+
+impl Plane {
+    fn lift(&self, q: P2) -> V {
+        let mut p = self.origin;
+        for k in 0..3 {
+            if let (Some(pk), Some(xk), Some(yk)) = (p.get_mut(k), self.x.get(k), self.y.get(k)) {
+                *pk += q[0] * xk + q[1] * yk;
+            }
+        }
+        p
+    }
+    fn flat(&self, p: V) -> P2 {
+        let d = sub(p, self.origin);
+        [dot(d, self.x), dot(d, self.y)]
+    }
+    fn flat_vector(&self, v: V) -> P2 {
+        [dot(v, self.x), dot(v, self.y)]
+    }
+}
+
+fn cross2(a: P2, b: P2) -> f64 {
+    a[0] * b[1] - a[1] * b[0]
+}
+
+fn lerp2(a: P2, b: P2, s: f64) -> P2 {
+    [a[0] + (b[0] - a[0]) * s, a[1] + (b[1] - a[1]) * s]
+}
+
+fn dist2(a: P2, b: P2) -> f64 {
+    norm([a[0] - b[0], a[1] - b[1], 0.0])
+}
+
+/// Whether `moves` keeps the plane with normal `n` on itself: every turn about an axis along
+/// `n`, every slide square to it, and no screw rises.
+fn keeps_plane(moves: &Moves, n: V) -> bool {
+    let along = |a: V| norm(cross(a, n)) <= 1e-12 * norm(a);
+    moves.steps.iter().all(|m| match *m {
+        Motion::Slide { by } => dot(by, n).abs() <= 1e-12 * norm(by),
+        Motion::Turn { axis, .. } => along(axis),
+        Motion::Screw { axis, rise, .. } => along(axis) && rise == 0.0,
+    })
+}
+
+/// The motion as seen in the plane.
+pub(super) struct Flat<'a> {
+    moves: &'a Moves,
+    plane: Plane,
+}
+
+impl Flat<'_> {
+    /// `q` carried back by the motion's fraction `t`: the point it carries onto `q`.
+    pub(super) fn back(&self, q: P2, t: f64) -> P2 {
+        self.plane.flat(self.moves.back(self.plane.lift(q), t))
+    }
+    fn at(&self, q: P2, t: f64) -> P2 {
+        self.plane.flat(self.moves.at(self.plane.lift(q), t))
+    }
+    fn at_with_velocity(&self, q: P2, t: f64) -> (P2, P2) {
+        let (p, v) = self.moves.at_with_velocity(self.plane.lift(q), t);
+        (self.plane.flat(p), self.plane.flat_vector(v))
+    }
+    /// `e × v` at the edge's ends at `t`.
+    fn jacobians(&self, a: P2, b: P2, t: f64) -> [f64; 2] {
+        let (pa, va) = self.at_with_velocity(a, t);
+        let (pb, vb) = self.at_with_velocity(b, t);
+        let e = [pb[0] - pa[0], pb[1] - pa[1]];
+        [cross2(e, va), cross2(e, vb)]
+    }
+    /// The envelope's fraction along the edge at `t`, `None` off it.
+    fn envelope(&self, a: P2, b: P2, t: f64) -> Option<f64> {
+        let [ja, jb] = self.jacobians(a, b, t);
+        if (ja > 0.0) == (jb > 0.0) || ja == jb {
+            return None;
+        }
+        Some(ja / (ja - jb))
+    }
+}
+
+/// The curve `f` over `[t0, t1]` as cubic Hermite pieces through its exact points, their
+/// tangents by central differences, each halved until it lies within `tolerance` of `f` at its
+/// middle and quarters (at the same parameter). The pieces and the largest distance measured.
+fn fitted(f: &impl Fn(f64) -> P2, t0: f64, t1: f64, tolerance: f64) -> Option<(Vec<Seg>, f64)> {
+    // central differences inside the curve's interval; one-sided (second order) at its ends,
+    // where the curve may not run on
+    let derivative = |t: f64, span: f64| -> P2 {
+        let h = 1e-6 * span;
+        let d = |p: P2, q: P2, r: P2, k: f64| {
+            [
+                (p[0] - q[0] * 4.0 + r[0] * 3.0) * k,
+                (p[1] - q[1] * 4.0 + r[1] * 3.0) * k,
+            ]
+        };
+        if t - h < t0 {
+            // forward: (−3 f(t) + 4 f(t + h) − f(t + 2h)) / 2h
+            let (a, b, c) = (f(t + 2.0 * h), f(t + h), f(t));
+            return d(a, b, c, -1.0 / (2.0 * h));
+        }
+        if t + h > t1 {
+            // backward: (3 f(t) − 4 f(t − h) + f(t − 2h)) / 2h
+            let (a, b, c) = (f(t - 2.0 * h), f(t - h), f(t));
+            return d(a, b, c, 1.0 / (2.0 * h));
+        }
+        let (p, q) = (f(t + h), f(t - h));
+        [(p[0] - q[0]) / (2.0 * h), (p[1] - q[1]) / (2.0 * h)]
+    };
+    let mut out = Vec::new();
+    let mut worst = 0.0f64;
+    // spans to do, last first
+    let mut todo: Vec<(f64, f64, usize)> = (0..4_i32)
+        .rev()
+        .map(|k| {
+            let (a, b) = (f64::from(k) / 4.0, f64::from(k + 1) / 4.0);
+            (t0 + (t1 - t0) * a, t0 + (t1 - t0) * b, 0)
+        })
+        .collect();
+    while let Some((a, b, depth)) = todo.pop() {
+        let span = b - a;
+        let (p0, p3) = (f(a), f(b));
+        let (d0, d3) = (derivative(a, span), derivative(b, span));
+        let bez = [
+            p0,
+            [p0[0] + d0[0] * span / 3.0, p0[1] + d0[1] * span / 3.0],
+            [p3[0] - d3[0] * span / 3.0, p3[1] - d3[1] * span / 3.0],
+            p3,
+        ];
+        let mut far = 0.0f64;
+        for u in [0.25, 0.5, 0.75] {
+            far = far.max(dist2(bezier(&bez, u), f(a + span * u)));
+        }
+        if far > tolerance && depth < DEEPEST {
+            let m = 0.5 * (a + b);
+            todo.push((m, b, depth + 1));
+            todo.push((a, m, depth + 1));
+            continue;
+        }
+        if far > tolerance {
+            return None;
+        }
+        worst = worst.max(far);
+        out.push(Seg::Cubic(bez));
+    }
+    Some((out, worst))
+}
+
+fn bezier(b: &[P2; 4], u: f64) -> P2 {
+    let v = 1.0 - u;
+    let w = [v * v * v, 3.0 * v * v * u, 3.0 * v * u * u, u * u * u];
+    let mut p = [0.0; 2];
+    for (wk, bk) in w.iter().zip(b) {
+        p[0] += wk * bk[0];
+        p[1] += wk * bk[1];
+    }
+    p
+}
+
+/// The times in `(t0, t1)` where `g` changes sign, bisected, in order.
+fn sign_changes(g: &impl Fn(f64) -> f64, t0: f64, t1: f64) -> Vec<f64> {
+    let mut out = Vec::new();
+    #[allow(clippy::cast_precision_loss)]
+    let at = |k: usize| t0 + (t1 - t0) * k as f64 / SIGN_SAMPLES as f64;
+    let mut prev = g(t0);
+    for k in 1..=SIGN_SAMPLES {
+        let (a, b) = (at(k - 1), at(k));
+        let now = g(b);
+        if prev != 0.0 && now != 0.0 && (prev > 0.0) != (now > 0.0) {
+            let (mut lo, mut hi) = (a, b);
+            for _ in 0..BISECTIONS {
+                let m = 0.5 * (lo + hi);
+                if (g(m) > 0.0) == (prev > 0.0) {
+                    lo = m;
+                } else {
+                    hi = m;
+                }
+            }
+            out.push(0.5 * (lo + hi));
+        }
+        prev = now;
+    }
+    out
+}
+
+/// The loops bounding the region `polygon` sweeps in its plane under `moves` (outer loops
+/// counter-clockwise, holes clockwise), built directly from the curves its boundary can run
+/// along ([`super::arrange`]): the polygon where it starts and where it ends, each corner's
+/// path and each edge's envelope over the stretches it lies on the edge, fitted to
+/// `tolerance`, and the largest distance measured between a fitted curve and the exact path.
+///
+/// # Errors
+/// As [`region`]; [`Refusal::Motion`] where the pieces kept do not chain into loops.
+pub fn region_loops(
+    moves: &Moves,
+    plane: Plane,
+    polygon: &[P2],
+    tolerance: f64,
+) -> Result<(Vec<Vec<Seg>>, f64), Refusal> {
+    let moves = moves.checked()?;
+    let n = cross(plane.x, plane.y);
+    if polygon.len() < 3 {
+        return Err(Refusal::SurfaceKind);
+    }
+    if !keeps_plane(&moves, n) {
+        return Err(Refusal::Motion);
+    }
+    let flat = Flat {
+        moves: &moves,
+        plane,
+    };
+    let turning: f64 = moves
+        .steps
+        .iter()
+        .map(|m| match *m {
+            Motion::Turn { angle, .. } | Motion::Screw { angle, .. } => angle.abs(),
+            Motion::Slide { .. } => 0.0,
+        })
+        .sum();
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // bounded below
+    let count =
+        ((turning / TURN_PER_INTERVAL).ceil() as usize).clamp(LEAST_INTERVALS, MOST_INTERVALS);
+    #[allow(clippy::cast_precision_loss)]
+    let grid: Vec<f64> = (0..=count).map(|k| k as f64 / count as f64).collect();
+    let corners = polygon.len();
+    let mut error = 0.0f64;
+    let mut curves: Vec<Vec<Seg>> = Vec::new();
+    // each edge's cuts: where its envelope reaches either end
+    let mut edge_cuts: Vec<Vec<f64>> = Vec::with_capacity(corners);
+    for i in 0..corners {
+        let (a, b) = (
+            *polygon.get(i).ok_or(Refusal::SurfaceKind)?,
+            *polygon.get((i + 1) % corners).ok_or(Refusal::SurfaceKind)?,
+        );
+        let mut cuts = Vec::new();
+        for w in grid.windows(2) {
+            let (t0, t1) = (
+                *w.first().ok_or(Refusal::Motion)?,
+                *w.get(1).ok_or(Refusal::Motion)?,
+            );
+            for end in 0..2 {
+                let g = |t: f64| flat.jacobians(a, b, t).get(end).copied().unwrap_or(0.0);
+                cuts.extend(sign_changes(&g, t0, t1));
+            }
+        }
+        cuts.sort_by(f64::total_cmp);
+        edge_cuts.push(cuts);
+    }
+    // the polygon at both ends, each edge split where an envelope leaves it there
+    for i in 0..corners {
+        let (a, b) = (
+            *polygon.get(i).ok_or(Refusal::SurfaceKind)?,
+            *polygon.get((i + 1) % corners).ok_or(Refusal::SurfaceKind)?,
+        );
+        // a motion that ends where it starts (a planet's whole turn) leaves the polygon where it
+        // began: its end is its start, taken once
+        let back_home = polygon
+            .iter()
+            .all(|q| dist2(flat.at(*q, 1.0), flat.at(*q, 0.0)) <= tolerance);
+        let ends: &[f64] = if back_home { &[0.0] } else { &[0.0, 1.0] };
+        for &t in ends {
+            let (pa, pb) = (flat.at(a, t), flat.at(b, t));
+            // an edge where the polygon ends lying on one where it starts (a motion that brings
+            // it back onto itself, its corners changed round) is that edge, taken once
+            let on_start = |p: P2| {
+                (0..corners).any(|k| {
+                    let (Some(&c), Some(&d)) = (polygon.get(k), polygon.get((k + 1) % corners))
+                    else {
+                        return false;
+                    };
+                    let (c, d) = (flat.at(c, 0.0), flat.at(d, 0.0));
+                    let e = [d[0] - c[0], d[1] - c[1]];
+                    let l2 = e[0] * e[0] + e[1] * e[1];
+                    let s = (((p[0] - c[0]) * e[0] + (p[1] - c[1]) * e[1]) / l2).clamp(0.0, 1.0);
+                    dist2(p, lerp2(c, d, s)) <= tolerance
+                })
+            };
+            if t == 1.0 && on_start(pa) && on_start(pb) && on_start(lerp2(pa, pb, 0.5)) {
+                continue;
+            }
+            match flat.envelope(a, b, t) {
+                Some(s) if s > 0.0 && s < 1.0 => {
+                    let e = flat.at(lerp2(a, b, s), t);
+                    curves.push(vec![Seg::Line(pa, e), Seg::Line(e, pb)]);
+                }
+                _ => curves.push(vec![Seg::Line(pa, pb)]),
+            }
+        }
+    }
+    // each corner's path, broken at the grid and where an envelope reaches it
+    for v in 0..corners {
+        let q = *polygon.get(v).ok_or(Refusal::SurfaceKind)?;
+        let mut breaks: Vec<f64> = grid.clone();
+        breaks.extend(edge_cuts.get(v).into_iter().flatten().copied());
+        breaks.extend(
+            edge_cuts
+                .get((v + corners - 1) % corners)
+                .into_iter()
+                .flatten()
+                .copied(),
+        );
+        breaks.sort_by(f64::total_cmp);
+        breaks.dedup();
+        let path = |t: f64| flat.at(q, t);
+        let mut curve = Vec::new();
+        for w in breaks.windows(2) {
+            let (t0, t1) = (
+                *w.first().ok_or(Refusal::Motion)?,
+                *w.get(1).ok_or(Refusal::Motion)?,
+            );
+            if t1 - t0 <= 0.0 {
+                continue;
+            }
+            let (c, e) = fitted(&path, t0, t1, tolerance).ok_or(Refusal::Motion)?;
+            error = error.max(e);
+            curve.extend(c);
+        }
+        curves.push(curve);
+    }
+    // each edge's envelope over the stretches it lies on the edge
+    for (i, cuts) in edge_cuts.iter().enumerate() {
+        let (a, b) = (
+            *polygon.get(i).ok_or(Refusal::SurfaceKind)?,
+            *polygon.get((i + 1) % corners).ok_or(Refusal::SurfaceKind)?,
+        );
+        let mut stops = vec![0.0];
+        stops.extend(cuts.iter().copied());
+        stops.push(1.0);
+        let env = |t: f64| {
+            let [ja, jb] = flat.jacobians(a, b, t);
+            let s = if ja == jb {
+                0.5
+            } else {
+                (ja / (ja - jb)).clamp(0.0, 1.0)
+            };
+            flat.at(lerp2(a, b, s), t)
+        };
+        for w in stops.windows(2) {
+            let (t0, t1) = (
+                *w.first().ok_or(Refusal::Motion)?,
+                *w.get(1).ok_or(Refusal::Motion)?,
+            );
+            if t1 - t0 <= 0.0 || flat.envelope(a, b, 0.5 * (t0 + t1)).is_none() {
+                continue;
+            }
+            // fitted a grid interval at a time, so it breaks where the corners' paths do
+            let mut curve = Vec::new();
+            let mut marks: Vec<f64> = grid.iter().copied().filter(|&g| g > t0 && g < t1).collect();
+            marks.insert(0, t0);
+            marks.push(t1);
+            for m in marks.windows(2) {
+                let (s0, s1) = (
+                    *m.first().ok_or(Refusal::Motion)?,
+                    *m.get(1).ok_or(Refusal::Motion)?,
+                );
+                let (c, e) = fitted(&env, s0, s1, tolerance).ok_or(Refusal::Motion)?;
+                error = error.max(e);
+                curve.extend(c);
+            }
+            curves.push(curve);
+        }
+    }
+    let loops = super::arrange::loops(
+        &flat,
+        polygon,
+        &curves,
+        count,
+        100.0 * tolerance,
+        20.0 * tolerance,
+    )
+    .ok_or(Refusal::Motion)?;
+    Ok((loops, error))
+}
+
+/// The loops grouped into regions: each outer loop (counter-clockwise) with the holes
+/// (clockwise) that lie in it and in no smaller outer loop, as indices into `loops`.
+#[must_use]
+pub fn regions_of(loops: &[Vec<Seg>]) -> Vec<(usize, Vec<usize>)> {
+    let poly = |lp: &[Seg]| -> Vec<P2> {
+        lp.iter()
+            .flat_map(|s| {
+                let c = super::arrange::cubic(s);
+                [0.0, 0.25, 0.5, 0.75].map(|u| bezier(&c, u))
+            })
+            .collect()
+    };
+    let polys: Vec<Vec<P2>> = loops.iter().map(|lp| poly(lp)).collect();
+    let area = |p: &[P2]| -> f64 {
+        let mut a = 0.0;
+        for (i, q) in p.iter().enumerate() {
+            if let Some(r) = p.get((i + 1) % p.len()) {
+                a += cross2(*q, *r);
+            }
+        }
+        0.5 * a
+    };
+    let contains = |p: &[P2], q: P2| -> bool {
+        let mut inside = false;
+        for (i, a) in p.iter().enumerate() {
+            let Some(b) = p.get((i + 1) % p.len()) else {
+                continue;
+            };
+            if (a[1] > q[1]) != (b[1] > q[1]) {
+                let x = a[0] + (q[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]);
+                if x > q[0] {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
+    };
+    let areas: Vec<f64> = polys.iter().map(|p| area(p)).collect();
+    let mut out: Vec<(usize, Vec<usize>)> = areas
+        .iter()
+        .enumerate()
+        .filter(|(_, &a)| a > 0.0)
+        .map(|(i, _)| (i, Vec::new()))
+        .collect();
+    for (h, &a) in areas.iter().enumerate() {
+        if a >= 0.0 {
+            continue;
+        }
+        let Some(q) = polys.get(h).and_then(|p| p.first()).copied() else {
+            continue;
+        };
+        let best = out
+            .iter_mut()
+            .filter(|(o, _)| polys.get(*o).is_some_and(|p| contains(p, q)))
+            .min_by(|x, y| {
+                let ax = areas.get(x.0).copied().unwrap_or(0.0);
+                let ay = areas.get(y.0).copied().unwrap_or(0.0);
+                ax.total_cmp(&ay)
+            });
+        if let Some((_, holes)) = best {
+            holes.push(h);
+        }
+    }
+    out
+}
+
+/// How far the polygon's corners reach from `from`: its size, for the tolerance.
+#[must_use]
+pub fn reach(polygon: &[P2], from: P2) -> f64 {
+    polygon.iter().map(|p| dist2(*p, from)).fold(0.0, f64::max)
+}
+
+/// A prism's section: the plane of one of its two end faces, its corners there in order, and
+/// the heights along the plane's normal (`x × y`) its corners span. `faces` are the body's
+/// faces, each its surface and its outer loop's corners in order. `None` unless two faces are
+/// planes with one normal (the ends) and every other face is a plane along that normal (a
+/// side), so that every slice square to it is the same polygon, and `moves` keeps the ends'
+/// planes on themselves.
+#[must_use]
+pub fn prism_of(
+    faces: &[(crate::eval::geometry::Surface, Vec<V>)],
+    moves: &Moves,
+) -> Option<(Plane, Vec<P2>, [f64; 2])> {
+    use crate::eval::geometry::Surface;
+    let normal = |s: &Surface| -> Option<(V, V, V)> {
+        match s {
+            Surface::Plane {
+                origin,
+                u_axis,
+                v_axis,
+            } => {
+                let n = super::unit(cross(*u_axis, *v_axis))?;
+                Some((*origin, super::unit(*u_axis)?, n))
+            }
+            Surface::PlaneThrough {
+                origin,
+                u_point,
+                v_point,
+            } => {
+                let (u, v) = (sub(*u_point, *origin), sub(*v_point, *origin));
+                Some((*origin, super::unit(u)?, super::unit(cross(u, v))?))
+            }
+            _ => None,
+        }
+    };
+    let planes: Vec<(V, V, V)> = faces
+        .iter()
+        .map(|(s, _)| normal(s))
+        .collect::<Option<_>>()?;
+    // the ends: two faces whose normals are one line; every other face along it
+    let along = |a: V, b: V| norm(cross(a, b)) <= 1e-9;
+    let square = |a: V, b: V| dot(a, b).abs() <= 1e-9;
+    let (end, &(origin, x, n)) = planes.iter().enumerate().find(|&(i, &(_, _, n))| {
+        keeps_plane(moves, n)
+            && planes
+                .iter()
+                .enumerate()
+                .all(|(j, &(_, _, m))| j == i || along(m, n) || square(m, n))
+            && planes.iter().filter(|&&(_, _, m)| along(m, n)).count() == 2
+    })?;
+    let y = cross(n, x);
+    let plane = Plane { origin, x, y };
+    let (_, corners) = faces.get(end)?;
+    let polygon: Vec<P2> = corners.iter().map(|p| plane.flat(*p)).collect();
+    let mut heights = [f64::INFINITY, f64::NEG_INFINITY];
+    for (_, cs) in faces {
+        for p in cs {
+            let h = dot(sub(*p, origin), n);
+            heights = [heights[0].min(h), heights[1].max(h)];
+        }
+    }
+    (polygon.len() >= 3 && heights[0] < heights[1]).then_some((plane, polygon, heights))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn loops_area(loops: &[Vec<Seg>]) -> f64 {
+        let mut a = 0.0;
+        for lp in loops {
+            let pts: Vec<P2> = lp
+                .iter()
+                .flat_map(|s| {
+                    let c = super::super::arrange::cubic(s);
+                    (0..256).map(move |k| bezier(&c, f64::from(k) / 256.0))
+                })
+                .collect();
+            for (i, p) in pts.iter().enumerate() {
+                let q = pts[(i + 1) % pts.len()];
+                a += 0.5 * (p[0] * q[1] - p[1] * q[0]);
+            }
+        }
+        a
+    }
+
+    /// A square [4, 6] × [−1, 1] turned a quarter turn about the origin: its region's area by
+    /// an independent integral, `∫ r (2α(r) + π/2) dr` over `r` from 4 to √37 (α(r) the
+    /// square's half-angle at radius r, `asin(min(1, √(r² − 16)) / r)`), 20.6038625.
+    #[test]
+    fn a_turned_square_s_region() {
+        let moves = Moves {
+            steps: vec![Motion::Turn {
+                point: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                angle: core::f64::consts::FRAC_PI_2,
+            }],
+        };
+        let plane = Plane {
+            origin: [0.0; 3],
+            x: [1.0, 0.0, 0.0],
+            y: [0.0, 1.0, 0.0],
+        };
+        let square = [[4.0, -1.0], [6.0, -1.0], [6.0, 1.0], [4.0, 1.0]];
+        let (loops, error) = region_loops(&moves, plane, &square, 1e-7).unwrap();
+        assert_eq!(loops.len(), 1);
+        assert!(error <= 1e-7, "{error}");
+        let a = loops_area(&loops);
+        assert!((a - 20.603_862_5).abs() <= 1e-5, "{a}");
+    }
+}

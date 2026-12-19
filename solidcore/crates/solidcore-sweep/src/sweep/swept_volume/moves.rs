@@ -10,7 +10,7 @@
 //! Deviations: no upstream counterpart.
 
 use super::traced::{fit, nearest_on_span, parameters};
-use super::{finite, norm, sub, Motion, Refusal, V};
+use super::{add, cross, finite, mul, norm, sub, turn, unit, Motion, Refusal, V};
 use crate::eval::geometry::Curve;
 
 /// Steps of a [`Moves`] path's first fit.
@@ -59,13 +59,104 @@ impl Moves {
                 return Err(Refusal::Motion);
             }
         }
-        Ok(self.clone())
+        // the steps' axes made unit, as each step's own motion takes them
+        let steps = self
+            .steps
+            .iter()
+            .map(|m| match *m {
+                Motion::Slide { by } => Motion::Slide { by },
+                Motion::Turn { point, axis, angle } => Motion::Turn {
+                    point,
+                    axis: unit(axis).unwrap_or(axis),
+                    angle,
+                },
+                Motion::Screw {
+                    point,
+                    axis,
+                    angle,
+                    rise,
+                } => Motion::Screw {
+                    point,
+                    axis: unit(axis).unwrap_or(axis),
+                    angle,
+                    rise,
+                },
+            })
+            .collect();
+        Ok(Moves { steps })
     }
 
     /// `p` moved by the fraction `t` of the motion.
     #[must_use]
     pub fn at(&self, p: V, t: f64) -> V {
         self.steps.iter().fold(p, |q, m| m.at(q, t))
+    }
+
+    /// `p` carried back by the fraction `t` of the motion: the point it moves onto `p`, each
+    /// step undone in turn from the last.
+    #[must_use]
+    pub fn back(&self, p: V, t: f64) -> V {
+        self.steps.iter().rev().fold(p, |q, m| match *m {
+            Motion::Slide { by } => sub(q, mul(by, t)),
+            Motion::Turn { point, axis, angle } => match unit(axis) {
+                Some(a) => turn(point, a, -angle * t, q),
+                None => q,
+            },
+            Motion::Screw {
+                point,
+                axis,
+                angle,
+                rise,
+            } => match unit(axis) {
+                Some(a) => turn(point, a, -angle * t, sub(q, mul(a, rise * t))),
+                None => q,
+            },
+        })
+    }
+
+    /// `p` moved by the fraction `t` of the motion, and its velocity there (per unit `t`): each
+    /// step carries the velocity so far by its turn and adds its own.
+    #[must_use]
+    pub fn at_with_velocity(&self, p: V, t: f64) -> (V, V) {
+        let mut q = p;
+        let mut dq = [0.0; 3];
+        for m in &self.steps {
+            match *m {
+                Motion::Slide { by } => {
+                    q = add(q, mul(by, t));
+                    dq = add(dq, by);
+                }
+                Motion::Turn { point, axis, angle } => {
+                    let Some(a) = unit(axis) else {
+                        continue;
+                    };
+                    q = turn(point, a, angle * t, q);
+                    dq = add(
+                        turn([0.0; 3], a, angle * t, dq),
+                        mul(cross(a, sub(q, point)), angle),
+                    );
+                }
+                Motion::Screw {
+                    point,
+                    axis,
+                    angle,
+                    rise,
+                } => {
+                    let Some(a) = unit(axis) else {
+                        continue;
+                    };
+                    q = add(turn(point, a, angle * t, q), mul(a, rise * t));
+                    dq = add(
+                        add(
+                            turn([0.0; 3], a, angle * t, dq),
+                            mul(cross(a, sub(q, point)), angle),
+                        ),
+                        mul(a, rise),
+                    );
+                }
+            }
+        }
+        (q, dq)
     }
 }
 
