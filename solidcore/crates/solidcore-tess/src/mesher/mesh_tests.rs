@@ -1816,6 +1816,23 @@ fn an_interior_retraced_line_has_two_sides() {
         );
     }
 }
+/// #34285 review: twin slivers of two faces (the same three vertices, run opposite ways) are
+/// taken out only where each face keeps another triangle. Faces 0 and 1 each have a twin of
+/// (0, 1, 2) and one triangle more: both twins go, the other two stay. Faces 2 and 3 have only
+/// their twins: both stay, so neither face leaves the mesh unnamed.
+#[test]
+fn twin_slivers_go_only_where_both_faces_keep_a_triangle() {
+    let mesh = |tris: Vec<[u32; 3]>, faces: Vec<u32>| WeldedMesh { triangles: tris, tri_face: faces, ..WeldedMesh::default() };
+    let mut spare = mesh(vec![[0, 1, 2], [0, 2, 1], [2, 1, 3], [1, 2, 4]], vec![0, 1, 0, 1]);
+    crate::spec::cancel_twins(&mut spare, &[0, 1, 2, 3]);
+    assert_eq!(spare.triangles, vec![[2, 1, 3], [1, 2, 4]]);
+    assert_eq!(spare.tri_face, vec![0, 1]);
+    let mut alone = mesh(vec![[0, 1, 2], [0, 2, 1]], vec![2, 3]);
+    crate::spec::cancel_twins(&mut alone, &[0, 1]);
+    assert_eq!(alone.triangles, vec![[0, 1, 2], [0, 2, 1]], "a face's only triangle stays");
+    assert_eq!(alone.tri_face, vec![2, 3]);
+}
+
 
 /// #20804: shared builder for the 15-face thin planar crescent solid used across crescent
 /// tessellation regression tests.
