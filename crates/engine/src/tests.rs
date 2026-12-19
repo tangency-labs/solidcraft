@@ -15487,3 +15487,34 @@ fn a_tetrahedron_pocket_saved_by_0_67_1_grows_its_clearance_to_steiners_body() {
     assert!(rel(v, want_v) < 1e-9, "V {v} vs {want_v}");
     assert!(rel(a, want_a) < 1e-8, "A {a} vs {want_a}");
 }
+
+/// `tetrahedron-pocket-gap-0.03-0.67.1.sc`, saved by SolidCraft 0.67.1: the design of
+/// `tetrahedron-pocket-0.67.1.sc` (a 20 mm block, the regular tetrahedron of edge e = 6 sqrt 2
+/// cut from it by Pocket, a combine whose round clearance is the parameter `gap`) saved at
+/// gap 0.03 mm, which 0.67.1 built (its corner balls missed their far sides by 0.03 x 0.27,
+/// inside the tolerance that hid them). The block is 8000 less the tetrahedron grown by
+/// d = 0.03, Steiner's V = 72 + 72 sqrt 3 d + 3 e th d^2 + 4 pi d^3 / 3 (th = pi - acos(1/3)):
+/// shown as saved when opened, and the same after the recheck rebuilds it with the corner
+/// balls that hold their far sides, whatever the recheck says of it.
+#[test]
+fn a_tetrahedron_pocket_saved_by_0_67_1_at_a_small_gap_reopens_at_steiners_volume() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/tetrahedron-pocket-gap-0.03-0.67.1.sc");
+    let d = 0.03;
+    let e = 6.0 * 2f64.sqrt();
+    let th = std::f64::consts::PI - (1.0f64 / 3.0).det_acos();
+    let want = 8000.0 - (72.0 + 72.0 * 3f64.sqrt() * d + 3.0 * e * th * d * d + 4.0 * std::f64::consts::PI * d * d * d / 3.0);
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let saved = volume(&mut s);
+    assert!(rel(saved, want) < 1e-9, "as saved: {saved} vs {want}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{said}: {:?}", s.model.results);
+    let rechecked = volume(&mut s);
+    assert!(rel(rechecked, want) < 1e-9, "after the recheck ({said}): {rechecked} vs {want}");
+    if said.contains("came out differently") {
+        run(&mut s, "edit.undo", json!({}));
+        let rebuilt = volume(&mut s);
+        assert!(rel(rebuilt, want) < 1e-9, "rebuilt here: {rebuilt} vs {want}");
+    }
+}
