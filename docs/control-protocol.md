@@ -576,11 +576,12 @@ An ordinary request still runs after the client hangs up, and a change still app
 a timeout. `control.running` lists the request until the app answers it. Its reply is lost with
 the connection.
 
-`control.pending` answers only for its own connection, but both it and `control.running` add a
-`background` list while the app runs work no connection owns that holds others out: a plugin package
-job (`plugin.install`, `plugin.remove`) with its `command`, `subject` (the archive or plugin),
-`running_s` and `ends_by_itself_in_s`. Such a job is abandoned after five minutes and the next
-install or removal then runs. `control.running` answers for the whole
+`control.pending` answers for its own connection. When that has nothing running, it also lists the
+requests of other connections in `others`, as `control.running` shows them. Both it and
+`control.running` add a `background` list while the app runs work no connection owns that holds
+others out: a plugin package job (`plugin.install`, `plugin.remove`) with its `command`, `subject`
+(the archive or plugin), `running_s` and `ends_by_itself_in_s`. Such a job is abandoned after
+five minutes and the next install or removal then runs. `control.running` answers for the whole
 app, the same on every connection, at once (it never waits behind a running request, and a
 connection may ask it while it is `busy`): every request the app has been sent and has not
 answered yet, oldest first, from any connection, including one whose connection has since
@@ -656,9 +657,15 @@ reply without `param_check` as unchecked. The bridged MCP server asks once per c
 ### Cancelling a request
 
 `control.cancel {id?}` cancels the request the connection still waits for: the timed-out one
-`control.pending` reports (`id`, when given, must name it). A connection can only cancel its own
-requests; another id is refused with `nothing to cancel: request … is not running on this
-connection`. What happens depends on where the request is:
+`control.pending` reports (`id`, when given, must name it). Without `connection`, a connection
+cancels only its own requests; another id is refused with `nothing to cancel: request … is not
+running on this connection`. `control.cancel {connection, id?}` names a request another connection
+of the same app has running, as `control.running` lists it (`id` picks one when that connection has
+several; without it the oldest is taken): an agent that reconnected can stop what its old
+connection left running. It ends as the request's own connection would end it, as described next.
+The reply is `{"cancelled": id, "connection", "by", "method", "outcome", "note"}`, or `nothing to
+cancel: connection N has no such request running` when it is not there, and that connection reads
+the result with its own `control.pending`. What happens depends on where the request is:
 
 - **Waiting its turn** (behind a design change that computes, a file opening, the agent cursor):
   it is removed and never runs. `{"cancelled": <id>, "method": …, "outcome": "removed", "note":
