@@ -592,3 +592,91 @@ fn perturbed_slant_plane_near_seam_leaves_no_sliver() {
         }
     }
 }
+
+/// Shallow transverse cut (plane normal 10 degrees off the cylinder normal at the seam) and
+/// a short planar wall overlapping only part of a long cylinder's seam: both must relocate
+/// the grazing seam cleanly and produce exact, sliver-free solids.
+#[test]
+fn shallow_transverse_and_short_wall_grazing_seams_build_cleanly() {
+    use solidcore::topology::brep::p1 as bp1;
+
+    // 1. Vertical cylinder of radius 8, height 20, seam along (+8, 0, z), cut by a half-space
+    //    whose vertical plane has normal 10 degrees off +x and passes 5e-5 mm inside the seam
+    //    at (8 - 5e-5 / cos(10 deg), 0, z). The plane cuts off a circular segment of central
+    //    half-angle alpha = acos(d / R) where d = 8 * cos(10 deg) - 5e-5.
+    {
+        let mut k = Kernel::default();
+        k.fixes = UpstreamFixes::all();
+        let r = 8.0_f64;
+        let h = 20.0_f64;
+        let ang = 10.0_f64.to_radians();
+        let (sa, ca) = (det::sin(ang), det::cos(ang));
+        let n = Vec3::new(ca, sa, 0.0);
+        let d = r * ca - 5e-5;
+        let p_on = Point3::new(n.x * d, n.y * d, 0.0);
+        let cyl = api::create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), r, h).unwrap();
+        let mut cutter =
+            api::create_box(&mut k, Point3::new(0.0, -50.0, -5.0), 50.0, 100.0, 30.0).unwrap();
+        let pl = Axis2Placement::new(p_on, n, Vec3::new(-sa, ca, 0.0));
+        solidcore::topology::brep::p5::transform(&mut k, &mut cutter, &pl, None, false).unwrap();
+        let mut out = boolean_difference(&mut k, cyl, cutter).unwrap();
+        let (v, faces) = graded(&mut k, &mut out, "shallow 10-deg transverse cut");
+        // Two caps, flat cut face, and the cylindrical wall (1 face if seam was removed, or
+        // 2 large wall faces if the seam was relocated onto the surviving side away from the
+        // cut — never a 5e-5 mm sliver).
+        assert!(
+            (4..=5).contains(&faces),
+            "shallow cut unexpected face count: {faces}"
+        );
+        let alpha = det::acos(d / r);
+        let seg_area = r * r * (alpha - det::sin(alpha) * det::cos(alpha));
+        let want = (PI * r * r - seg_area) * h;
+        let rel = (v - want).abs() / want;
+        assert!(
+            rel <= VOLUME_REL_TOL,
+            "shallow cut volume {v} vs {want} (rel {rel:.2e})"
+        );
+        for f in bp1::faces(&out, None).unwrap() {
+            let area =
+                solidcore::mass::integrator::properties::face_area(&k, &mut out, f, 1e-7).unwrap();
+            assert!(
+                area > 1.0,
+                "shallow cut unexpected sliver face {f:?} area {area}"
+            );
+        }
+    }
+
+    // 2. Long vertical cylinder (r = 8, z = 0..100, seam at (8, 0, z)) cut by a short box
+    //    spanning z = 10..20 whose y = 5e-5 wall grazes the seam over z = 10..20 only.
+    {
+        let mut k = Kernel::default();
+        k.fixes = UpstreamFixes::all();
+        let r = 8.0_f64;
+        let h = 100.0_f64;
+        let y_wall = 5e-5_f64;
+        let cyl = api::create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), r, h).unwrap();
+        let notch =
+            api::create_box(&mut k, Point3::new(0.0, y_wall, 10.0), 20.0, 20.0, 10.0).unwrap();
+        let mut out = boolean_difference(&mut k, cyl, notch).unwrap();
+        let (v, faces) = graded(&mut k, &mut out, "short wall z=10..20 grazing long seam");
+        // Cut removes quarter-circle (minus strip of width y_wall) over height 10:
+        // area removed = int_{y_wall}^{r} sqrt(r^2 - y^2) dy
+        let removed_area = 0.25 * PI * r * r
+            - 0.5 * (y_wall * (r * r - y_wall * y_wall).sqrt() + r * r * det::asin(y_wall / r));
+        let want = PI * r * r * h - 10.0 * removed_area;
+        let rel = (v - want).abs() / want;
+        assert!(
+            rel <= VOLUME_REL_TOL,
+            "short wall volume {v} vs {want} (rel {rel:.2e})"
+        );
+        assert!(faces <= 8, "short wall unexpected extra faces: {faces}");
+        for f in bp1::faces(&out, None).unwrap() {
+            let area =
+                solidcore::mass::integrator::properties::face_area(&k, &mut out, f, 1e-7).unwrap();
+            assert!(
+                area > 1.0,
+                "short wall unexpected sliver face {f:?} area {area}"
+            );
+        }
+    }
+}

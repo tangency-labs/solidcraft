@@ -401,14 +401,22 @@ pub(crate) fn relocate_full_period_seam(
                           faces_to_trim: &[FaceId]|
      -> Result<()> {
         edit_brep(k, brep, |k, brep, scope| {
-            brep.vertex_mut(v_a)?.point = p_a;
-            brep.vertex_mut(v_b)?.point = p_b;
-            for (eid, mut curve) in [(e_a, c_a), (e_b, c_b), (seam, c_seam)] {
-                let rec = brep.edge_mut(eid)?;
-                let owner = rec.curve.as_ref().and_then(Curve::owner);
-                let _ = curve.set_owner(owner, None);
-                rec.interval = curve.natural_interval();
-                rec.curve = Some(curve);
+            for (vid, pt) in [(v_a, p_a), (v_b, p_b)] {
+                let vref = (scope.env.key_of)(EntityRef::Vertex(vid));
+                let uref = |vu: VertexuseId| (scope.env.key_of)(EntityRef::Vertexuse(vu));
+                vertex::set_point(
+                    brep,
+                    vid,
+                    pt,
+                    &mut *scope.env.records,
+                    &mut *scope.env.attributes,
+                    scope.env.context.as_deref_mut(),
+                    vref,
+                    &uref,
+                )?;
+            }
+            for (eid, curve) in [(e_a, c_a), (e_b, c_b), (seam, c_seam)] {
+                edge::replace_3d_curve(brep, eid, Some(curve), scope.env)?;
             }
             let this = (scope.env.key_of)(EntityRef::Face(face));
             k.with_held_trim_raise_ref(|k| {
