@@ -206,6 +206,9 @@ pub enum Contour {
     Flush,
     Convex,
     Concave,
+    /// Toes blended smoothly over a convex face (ISO 2553:2019 Table 3 No. 4): ISO's own sign.
+    /// AWS A2.4 has none (2012 Annex F, supplementary symbols table) and draws the convex mark.
+    ToesBlended,
 }
 
 /// Centre-to-centre pitch, never the clear gap between elements. Supports single-sided
@@ -401,6 +404,7 @@ impl Weld {
                         Contour::Flush => ", flat/flush face",
                         Contour::Convex => ", convex",
                         Contour::Concave => ", concave",
+                        Contour::ToesBlended => ", toes blended smoothly",
                     });
                 }
                 parts.push(text);
@@ -595,14 +599,26 @@ impl Weld {
                     } else {
                         (Vec2::new(x + w / 2.0, y + sign * height), Vec2::new(1.0, 0.0), Vec2::new(0.0, sign))
                     };
-                    let path = crate::symbol_mark::weld_contour_mark(face, tangent, outward, g, mark_contour(contour))
-                        .map_err(|_| Invalid("contour mark geometry is out of range"))?;
-                    stroke(&mut drawing.items, vec![path], false, d);
+                    let out_of_range = |_| Invalid("contour mark geometry is out of range");
+                    if contour == Contour::ToesBlended && !aws {
+                        // the cups as one stroke, the stem as another (a stroke is one polyline)
+                        let [left, right, stem] = crate::symbol_mark::toes_blended_mark(face, tangent, outward, g).map_err(out_of_range)?;
+                        stroke(&mut drawing.items, vec![left, right], false, d);
+                        stroke(&mut drawing.items, vec![stem], false, d);
+                    } else {
+                        let path = crate::symbol_mark::weld_contour_mark(face, tangent, outward, g, mark_contour(contour)).map_err(out_of_range)?;
+                        stroke(&mut drawing.items, vec![path], false, d);
+                    }
                 }
                 // the gap inside the sign, on one side of the line only (ISO 2553:2019 6.2); the
                 // included angle outside it, past the contour mark, on every side (6.3)
                 let gap = s.gap_mm.filter(|_| side == Side::Arrow || self.arrow_side.as_ref().is_none_or(|a| a.gap_mm.is_none()));
-                let beyond = height + if s.contour.is_some() { CONTOUR_ROOM * g } else { 0.0 };
+                let room = match s.contour {
+                    Some(Contour::ToesBlended) if !aws => TOES_ROOM,
+                    Some(_) => CONTOUR_ROOM,
+                    None => 0.0,
+                };
+                let beyond = height + g * room;
                 for (value, role, high, x_at, y_at, unit) in [
                     (gap, TextRole::Gap(side), GAP_HIGH * h, x + w * opening(s.kind), GAP_AT * height, ""),
                     (s.angle_deg, TextRole::Angle(side), ANGLE_HIGH * h, x + w / 2.0, beyond + (0.5 * ANGLE_HIGH + 0.2) * h, "°"),
@@ -728,6 +744,8 @@ fn mark_contour(contour: Contour) -> crate::symbol_mark::WeldContour {
         Contour::Flush => WeldContour::Flush,
         Contour::Convex => WeldContour::Convex,
         Contour::Concave => WeldContour::Concave,
+        // (AWS: no toes sign, the convex face's mark)
+        Contour::ToesBlended => WeldContour::Convex,
     }
 }
 
@@ -740,6 +758,9 @@ const GAP_AT: f64 = 0.8;
 /// What a contour mark takes outside the sign, as a part of the symbol's height: half off the
 /// face, and an arc's rise of 0.2 ([`crate::symbol_mark::weld_contour_mark`]).
 const CONTOUR_ROOM: f64 = 0.7;
+/// What the toes-blended sign takes outside the sign: its cups 0.2 off the face and 0.25 deep,
+/// its stem 0.7 past their centres ([`crate::symbol_mark::toes_blended_mark`]).
+const TOES_ROOM: f64 = 1.2;
 
 /// Where across a groove's sign, as a part of its width, the gap has the most room: the middle of
 /// a sign open both ways, nearer the upright of one that leans one way.

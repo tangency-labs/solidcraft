@@ -330,6 +330,31 @@ mod weld_tests {
         assert!(matches!(refused, Err(EngineError::BadParams { .. })), "{refused:?}");
         assert!(s.doc.weld_bodies.is_empty());
     }
+    /// F11 (19 Dec): a click on a curved edge lands on its drawn line, up to the display chord off
+    /// the exact edge (a fillet round a tube was refused "pick 1 … is not on edge"): taken onto
+    /// the edge and placed; a pick farther off is still refused, nothing saved.
+    #[test]
+    fn a_weld_picked_on_a_curved_edge_off_by_the_drawn_chord_is_placed() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":100,"width":100,"height":8,"corner":[-50,-50,-8],"operation":"new","body_name":"Plate"})).unwrap();
+        // a metre long, as Test_Frame's tubes: a chord of about 1 mm, 20 times what the builder takes as on it
+        s.execute("solid.cylinder", &json!({"base":[0,0,0],"radius":20,"height":1000,"operation":"new"})).unwrap();
+        let world = s.world_state().unwrap();
+        let rod = world.bodies.iter().find(|b| b.name != "Plate").expect("the rod");
+        let (name, chord) = (rod.name.clone(), rod.display_tol());
+        let (c, n) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+        let (rim, _) = rod.body.nearest_edge([20.0 * c, 20.0 * n, 0.0].into(), 1e-6).unwrap().unwrap();
+        let weld = |r: f64| json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":[{"body":name,"index":rim,"edge":[r * c, r * n, 0.0]}]}});
+        let before = s.doc.clone();
+        let refused = s.execute("weld.create", &weld(25.0)).unwrap_err().to_string();
+        assert!(refused.contains("is not on edge"), "{refused}");
+        assert_eq!(s.doc, before);
+        s.execute("weld.create", &weld(20.0 + solidcraft_doc::weld_build::TOUCH + chord / 2.0)).unwrap();
+        let pick = &s.doc.welds[0].settings.picks["line"][0];
+        let at = pick.edge.expect("an edge pick");
+        assert!(((at[0] * at[0] + at[1] * at[1]).sqrt() - 20.0).abs() < 1e-6 && at[2].abs() < 1e-6, "on the rim: {at:?}");
+        assert!(pick.name.as_deref().is_some_and(|n| !n.is_empty()), "saved named: {pick:?}");
+    }
     /// WS1 (weld test guide; Alexander 18 Dec): a weld on a sheet is hidden while the sheet is
     /// unfolded flat, says so (not "lost"), is not converted to a body then, and is back after the
     /// refold (weldflathidden).

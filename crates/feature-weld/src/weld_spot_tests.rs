@@ -648,12 +648,17 @@ fn a_sheet_missed_or_beyond_the_picked_face_is_refused() {
     assert_eq!(site(&[&lower, &upper, &below], 0, [0.0; 3]), Err(SpotRefusal::FaceNotOuter { sheet: 2 }));
 }
 
-/// A sheet the line crosses twice (two lumps, one above the other) is refused.
+/// A sheet the line crosses twice with open space between (two lumps one above the other, as a
+/// tube's two walls) is welded at its first wall only (SP30).
 #[test]
-fn a_sheet_crossed_twice_is_refused() {
+fn a_sheet_crossed_twice_apart_is_welded_at_its_first_wall() {
     let lower = sheet(0.0, 1.5);
     let twice = join_apart(&[sheet(1.5, 1.0), sheet(4.0, 1.0)]).unwrap().unwrap();
-    assert_eq!(site(&[&lower, &twice], 0, [0.0; 3]), Err(SpotRefusal::SheetCrossedAgain { sheet: 1 }));
+    let s = site(&[&lower, &twice], 0, [0.0; 3]).unwrap();
+    let got: Vec<(usize, f64)> = s.sheets.iter().map(|x| (x.sheet, x.thickness)).collect();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!((got[0].0, got[1].0), (0, 1));
+    assert!((got[0].1 - 1.5).abs() < 1e-9 && (got[1].1 - 1.0).abs() < 1e-9, "{got:?}");
 }
 
 /// A curved picked face is not flat; a sheet tilted 5° under the line is not square to it.

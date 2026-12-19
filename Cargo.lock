@@ -7757,7 +7757,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-weld-curved"
-version = "0.67.1"
+version = "0.68.0"
 dependencies = [
  "serde_json",
  "solidcraft-doc",

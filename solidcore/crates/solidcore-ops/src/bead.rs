@@ -1230,22 +1230,6 @@ pub fn meet_read(parts: &[(&Body, &Order)], meet: &Meet) -> Result<Option<MeetRe
             k.check_cancelled("meet_read")?;
             Ok((r, range))
         });
-        // each joint's range where it is read at every station; one that is not adds nothing
-        // (the build reads those places itself), the first joint's middle angle the range's
-        // least where none is read
-        let read = read.and_then(|r| {
-            let at_middle = AngleRange {
-                least: (r.0, r.1),
-                most: (r.0, r.1),
-            };
-            let range = found
-                .iter()
-                .filter_map(|(joint, _)| range_of(k, &refs, joint).ok())
-                .fold(at_middle, angle_range_and);
-            // a read cut short by a cancel is not a joint that is not read
-            k.check_cancelled("meet_read")?;
-            Ok((r, range))
-        });
         match read {
             Ok(((angle, middle, each, points, _), range)) => {
                 let Some(&JointRead { ends, length }) = each.first() else {

@@ -118,6 +118,7 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
         root: ROOTS.get(state.root).copied().unwrap_or("as_welded").into(),
         penetration: if state.partial_penetration && sized { "partial" } else { "full" }.into(),
         face: face_name(state.face).into(),
+        blend_toes: state.blend_toes && matches!(state.weld_type, WeldType::Butt | WeldType::Fillet),
         // halves of different shapes show no contour (W23)
         different_halves: state.different_halves,
         face2: Some(face_name(state.face2).into()),

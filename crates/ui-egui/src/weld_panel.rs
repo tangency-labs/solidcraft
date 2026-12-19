@@ -73,7 +73,7 @@ impl WeldType {
 /// The icon of a groove weld made with the groove at `groove` in the document's list
 /// (`solidcraft_engine::doc::weld::ALL_GROOVES`): that groove's elementary symbol.
 fn groove_icon(groove: usize) -> &'static str {
-    const ICONS: [&str; 13] = [
+    const ICONS: &[&str] = &[
         "weld_symbol_square",
         "weld_symbol_v",
         "weld_symbol_bevel",

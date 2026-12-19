@@ -97,6 +97,10 @@ struct Jobs {
     editor: Arc<OpenEditor>,
     /// Since when curved beads are being worked out, until the user is told that they are slow.
     since: Option<web_time::Instant>,
+    /// The preview building is of curved beads, which Done places before they are ready.
+    drafted: bool,
+    /// The user was told that Done waits for the preview building.
+    told_waiting: bool,
 }
 
 /// How long a weld may build before the user is told that it is slow.
@@ -586,7 +590,8 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
         }
     }
     if state.jobs.tell.is_some() || state.jobs.split.is_some() {
-        // the preview waits for the type, and for the welds the picks make
+        // the preview waits for the type, and for the welds the picks make; OK waits with it
+        d.op_auto.pending = true;
         return true;
     }
     let Ok(p) = request(d) else { return false };
@@ -655,6 +660,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
                     && settings.path.is_none()
                     && settings.extent.is_none()
                     && settings.spans.is_none();
+                state.jobs.drafted = slow;
                 if slow {
                     app.session.keep_weld_draft(settings.clone(), &world, Vec::new());
                     state.jobs.since = Some(web_time::Instant::now());
@@ -716,12 +722,14 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
         app.session.drop_weld_draft();
         show_preview(state, Err("the weld could not be built: change a setting to try again".into()));
     }
+    let landed = built.is_some();
     if let Some((key, built)) = built {
         state.jobs.build = None;
         state.jobs.stand_in = None;
         if key == state.previewed && built.beads.is_err() && !built.task.current() {
-            // (stopped for a change that was taken back since: asked for again)
+            // (stopped for a change that was taken back since: asked for again, OK waiting for it)
             state.previewed.clear();
+            d.op_auto.pending = true;
             return true;
         }
         if key == state.previewed {
@@ -740,7 +748,8 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             state.jobs.since = None;
             match &built.beads {
                 Ok(preview) => app.session.keep_weld_preview(built.from.0, &built.from.1, preview.beads.clone(), preview.notices.clone()),
-                Err(_) => app.session.drop_weld_draft(),
+                // Done on it is refused with these words, not built again to find them (F9)
+                Err(why) => app.session.keep_weld_refusal(built.from.0, &built.from.1, why.clone()),
             }
             // edges picked all round the plates close an edge weld's loop: all around as well
             let loop_closed = built.beads.as_ref().is_ok_and(|preview| {
@@ -794,7 +803,18 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             held.shown = None;
         }
     }
-    state.jobs.build.is_some() || waiting || state.jobs.ghosts.is_some()
+    // OK waits (op_auto's hold) for the preview built off the window thread and, when it was
+    // waiting, one frame after it lands (the panel may read it into its settings), so it places
+    // those beads instead of building them again on the window thread (F9); drafted curved beads
+    // never hold it (Done places them before they are ready)
+    let hold = waiting || ((state.jobs.build.is_some() || (landed && d.op_auto.ok_waiting.is_some())) && !state.jobs.drafted);
+    d.op_auto.pending |= hold;
+    let told = hold && d.op_auto.ok_waiting.is_some();
+    if told && !state.jobs.told_waiting {
+        app.set_status("Placing the weld once its bead is ready...", false);
+    }
+    state.jobs.told_waiting = told;
+    hold || state.jobs.build.is_some() || waiting || state.jobs.ghosts.is_some()
 }
 
 pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<crate::selection::SelInput>)> {

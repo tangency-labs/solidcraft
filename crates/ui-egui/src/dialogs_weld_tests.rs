@@ -712,6 +712,48 @@ fn weld_done_before_the_bead_is_ready_places_it_and_finishes_later() {
     assert_eq!(app.session.take_weld_news(), [WeldNews::Ready(name)]);
 }
 
+/// F9: Done on the weld the panel previewed places the preview's beads as they are, and one whose
+/// preview was refused is refused with the preview's words: neither is built again on the window
+/// thread (Done held the window 4-21 s).
+#[test]
+fn weld_done_on_the_previewed_weld_places_its_preview_or_says_its_refusal() {
+    let mut app = app();
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    d.inputs[0].items = tee(&mut app, 0);
+    let p = request(&d).unwrap();
+    let (settings, world) = app.session.weld_preview_plan(&p).unwrap().unwrap();
+    // (kept with no bead at all: one built again would be drawn)
+    app.session.keep_weld_preview(settings, &world, Vec::new(), Arc::from([]));
+    app.run("weld.create", p).unwrap();
+    assert_eq!(app.session.doc.welds.len(), 1);
+    assert!(app.session.weld_beads().is_empty(), "the previewed beads are placed, not built again");
+    d.inputs[0].items = tee(&mut app, 1);
+    let p = request(&d).unwrap();
+    let (settings, world) = app.session.weld_preview_plan(&p).unwrap().unwrap();
+    app.session.keep_weld_refusal(settings, &world, "kept refusal".into());
+    let why = app.run("weld.create", p).unwrap_err();
+    assert!(why.contains("kept refusal"), "{why}");
+    assert_eq!(app.session.doc.welds.len(), 1, "nothing placed");
+}
+
+/// F9: a preview made on another copy of the world, every part the very same shape (a world placed
+/// or evaluated again), is still the preview of the weld Done places: not built again.
+#[test]
+fn weld_done_places_the_preview_made_on_a_world_with_the_same_parts() {
+    let mut app = app();
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    d.inputs[0].items = tee(&mut app, 0);
+    let p = request(&d).unwrap();
+    let (settings, world) = app.session.weld_preview_plan(&p).unwrap().unwrap();
+    let copy = Arc::new((*world).clone());
+    assert!(!Arc::ptr_eq(&copy, &app.session.world_state().unwrap()));
+    // (kept with no bead at all: one built again would be drawn)
+    app.session.keep_weld_preview(settings, &copy, Vec::new(), Arc::from([]));
+    app.run("weld.create", p).unwrap();
+    assert_eq!(app.session.doc.welds.len(), 1);
+    assert!(app.session.weld_beads().is_empty(), "the previewed beads are placed, not built again");
+}
+
 #[test]
 fn weld_panel_type_ids_match_the_engine_contract() {
     let app = app();

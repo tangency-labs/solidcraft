@@ -101,6 +101,13 @@ fn parse(s: &Session, p: &Value) -> Result<(WeldSettings, Option<Symbol>, Option
     if settings.sharp_mitre && settings.corners.is_empty() && matches!(settings.weld_type.as_str(), "fillet" | "edge") {
         settings.corners = "mitred".into();
     }
+    // a pick's point lies on the drawn edge or faces, up to their chord off a curved one: put on
+    // the exact edge or face here, so preview and weld.create read the same settings (F11)
+    if settings.picks.values().flatten().any(|p| p.body.is_some())
+        && let Ok(state) = s.world_state()
+    {
+        solidcraft_doc::weld_follow::snap_picks(&mut settings, &state);
+    }
     Ok((settings, symbol, replace))
 }
 
@@ -266,6 +273,10 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
             placed = Some((state.clone(), beads, notices));
         } else if let Some(beads) = s.drafted_weld_beads(&settings, &state) {
             early = Some(beads);
+        } else if let Some(why) = s.refused_weld(&settings, &state) {
+            // the preview of exactly this weld on this model was refused: said again, not built
+            // again to find it out (F9)
+            return Err(bad(CMD, s.weld_text(&why)));
         } else {
             // the builder's words in the design's unit (item 18)
             let (beads, told, notices) = crate::weld_beads::build_saving_start(&mut settings, &state).map_err(|why| bad(CMD, s.weld_text(&why)))?;

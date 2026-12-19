@@ -18,7 +18,7 @@ mod stock;
 mod surf;
 
 use std::cell::{Cell, RefCell};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use solidcraft_geom::prelude::*;
@@ -198,11 +198,47 @@ impl Cover {
         self.place().hull
     }
 
-    /// The part with its hollow closed, or why it could not be closed.
+    /// The part with its hollow closed, or why it could not be closed: closed once for every
+    /// weld and joint of the model ([`SKINS`]).
     fn skin(&self) -> &Result<Body, String> {
-        self.skin.get_or_init(|| closed(&Part::new(&self.body),&self.place().surfs))
+        self.skin.get_or_init(|| {
+            let kept = SKINS.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((_, skin)) = kept.iter().find(|(part, _)| part.same_shape(&self.body)) {
+                // (as the closing marks it: a Delete Face is of the offset family)
+                solidcraft_kernel::result_versions::mark_family(solidcraft_kernel::result_versions::Family::Offset);
+                return skin.clone();
+            }
+            // (not held while the hollow is closed: other threads close other parts meanwhile)
+            drop(kept);
+            let skin = closed(&Part::new(&self.body), &self.place().surfs);
+            let mut kept = SKINS.lock().unwrap_or_else(PoisonError::into_inner);
+            if kept.len() >= SKINS_KEPT {
+                drop(kept.remove(0));
+            }
+            kept.push((self.body.clone(), skin.clone()));
+            skin
+        })
+    }
+
+    /// Whether the part's hollow was to be closed for a bead near it and could not be: what of the
+    /// bead lies in the hollow is then left there.
+    pub fn left_open(&self) -> bool {
+        matches!(self.skin.get(), Some(Err(_)))
     }
 }
+
+/// The parts' closed skins made so far, with the parts they were made from (held, so that no
+/// part's record is dropped and its address taken by another). Every weld and every joint of a
+/// model reads its own [`Cover`]s of the same parts, and each closed every tube's hollow again: a
+/// kernel Delete Face, slowest where it fails (F8, Test_Frame reopened since the 19 Dec merge).
+static SKINS: Mutex<Vec<(Body, Result<Body, String>)>> = Mutex::new(Vec::new());
+
+/// How many closed skins [`SKINS`] keeps: the parts of a large frame.
+const SKINS_KEPT: usize = 64;
+
+/// The start of a bead's notice where a part's hollow could not be closed ([`Cover::left_open`]):
+/// what of the bead lies in that hollow is left there.
+pub const HOLLOW_LEFT: &str = "not cut away in the hollow";
 
 /// The faces of a part that the whole part lies under, from its faces' surfaces and the points
 /// read along its edges: a tube's flats and round skin, its square or mitred ends. A point that
@@ -1290,11 +1326,12 @@ fn trimmed(mut bodies: Vec<Body>, others: &[&Cover], samples: &[Vec3], roots: &[
         near.sort_by(|a, b| b.0.total_cmp(&a.0));
         let near: Vec<Vec3> = near.into_iter().map(|(_, p)| p).collect();
         // The part with its hollow closed; where that cannot be made, the part as it is (its
-        // wall still cuts the bead, what lies in its hollow stays, and the notice says so).
+        // wall still cuts the bead, what lies in its hollow stays, and the notice says so; the
+        // kernel's own words are not told: `Cover::prepare` gives them to a probe).
         let skin = match cover.skin() {
             Ok(skin) => skin,
-            Err(why) => {
-                notices.push(format!("part {i}'s hollow could not be closed ({}): a bead under it is cut at its wall only", why.lines().next().unwrap_or("")));
+            Err(_) => {
+                notices.push(format!("{HOLLOW_LEFT} of part {i}"));
                 &cover.body
             }
         };

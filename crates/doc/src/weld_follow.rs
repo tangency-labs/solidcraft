@@ -490,6 +490,28 @@ pub fn saved_point_on(part: &ModelBody, pick: &WeldPick, index: usize) -> bool {
     pick.face.is_some_and(|at| part.body.point_lies_on_face(index, Vec3::from(at), TOUCH).ok().flatten().is_some())
 }
 
+/// Each point of `settings`' picks within the display mesh's chord of its edge or face (where a
+/// click on the drawn edge or faces lands, up to that far off a curved one, F11) moved onto the
+/// exact edge or face, so [`saved_point_on`] takes it as on it; one farther off is left as it is,
+/// for weld.create to refuse.
+pub fn snap_picks(settings: &mut WeldSettings, state: &ModelState) {
+    for pick in settings.picks.values_mut().flatten() {
+        let (Some(name), Some(index)) = (pick.body.as_deref(), pick.index) else { continue };
+        let Some(part) = state.body(name).filter(|b| !b.body.is_mesh()) else { continue };
+        let (reach, one) = (part.display_tol() + TOUCH, [index]);
+        let (at, members) = match (pick.edge, pick.face) {
+            (Some(at), _) => (at, solidcraft_kernel::Members::Edges(&one)),
+            (None, Some(at)) => (at, solidcraft_kernel::Members::Faces(&one)),
+            (None, None) => continue,
+        };
+        let Ok(Some(near)) = solidcraft_kernel::point_closest(Vec3::from(at), &part.body, members) else { continue };
+        if near.distance > TOUCH && near.distance <= reach {
+            let to = Some([near.to.x, near.to.y, near.to.z]);
+            if pick.edge.is_some() { pick.edge = to } else { pick.face = to }
+        }
+    }
+}
+
 /// The point of face `face` of `part` nearest `p`, on the exact face.
 fn nearest_on(part: &ModelBody, face: usize, p: Vec3) -> Option<Vec3> {
     match solidcraft_kernel::point_closest(p, &part.body, solidcraft_kernel::Members::Faces(&[face])) {

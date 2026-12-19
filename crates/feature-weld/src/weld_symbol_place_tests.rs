@@ -169,6 +169,58 @@ fn a_joint_no_longer_found_has_no_tie() {
     assert_eq!(weld_tie(&settings, &[("base", &base)]).unwrap(), None);
 }
 
+/// F10 (19 Dec): a groove picked on its two facing walls, as the weld tool takes it, is no flush
+/// joint's own two faces: its one symbol is tied to the seam between the plates on the arrow side
+/// (the upper sides, as the builder reads a square gap), in the middle of the gap, along the
+/// plates' whole 120 mm, so its arrow slides along the weld; the leader out of the open side.
+#[test]
+fn a_groove_picked_on_its_walls_has_a_tie() {
+    let (left, right) = (cuboid([-40.0, -8.0, 0.0], [-1.0, 0.0, 120.0]), cuboid([1.0, -8.0, 0.0], [40.0, 0.0, 120.0]));
+    let groove = vec![
+        pick(None, Some([-1.0, -4.0, 60.0]), Some("left"), Some(face(&left, [1.0, 0.0, 0.0]))),
+        pick(None, Some([1.0, -4.0, 60.0]), Some("right"), Some(face(&right, [-1.0, 0.0, 0.0]))),
+    ];
+    let butt = WeldSettings {
+        weld_type: "butt".into(),
+        groove: "square".into(),
+        picks: [("groove".to_owned(), groove)].into_iter().collect(),
+        ..Default::default()
+    };
+    let tie = weld_tie(&butt, &[("left", &left), ("right", &right)]).unwrap().expect("a symbol for the groove");
+    let [a, b] = tie.run;
+    for end in [a, b] {
+        assert!(end[0].abs() < 1e-6 && end[1].abs() < 1e-6, "on the seam, mid-gap, on the upper sides: {a:?} {b:?}");
+    }
+    assert!((a[2] - b[2]).abs() > 119.0, "along the plates, not a point: {a:?} {b:?}");
+    assert!(near(tie.side, [0.0, 1.0, 0.0]), "out of the groove's open side: {:?}", tie.side);
+    // The other side: the same seam, the leader from across it.
+    let other = WeldSettings { side: "other".into(), ..butt };
+    let across = weld_tie(&other, &[("left", &left), ("right", &right)]).unwrap().unwrap();
+    assert_eq!(across.run, tie.run);
+    assert!(near(across.side, [0.0, -1.0, 0.0]), "{:?}", across.side);
+}
+
+/// The same groove picked with one click on the left plate's wall: the other plate is the one
+/// across the gap, as the builder takes it, and the symbol is tied to the same seam, so its arrow
+/// slides along the weld rather than standing at the click.
+#[test]
+fn a_groove_picked_on_one_wall_has_the_same_tie() {
+    let (left, right) = (cuboid([-40.0, -8.0, 0.0], [-1.0, 0.0, 120.0]), cuboid([1.0, -8.0, 0.0], [40.0, 0.0, 120.0]));
+    let parts = [("left", &left), ("right", &right)];
+    let settings = |groove| WeldSettings {
+        weld_type: "butt".into(),
+        groove: "square".into(),
+        picks: [("groove".to_owned(), groove)].into_iter().collect(),
+        ..Default::default()
+    };
+    let wall = pick(None, Some([-1.0, -4.0, 60.0]), Some("left"), Some(face(&left, [1.0, 0.0, 0.0])));
+    let both = vec![wall.clone(), pick(None, Some([1.0, -4.0, 60.0]), Some("right"), Some(face(&right, [-1.0, 0.0, 0.0])))];
+    let two = weld_tie(&settings(both), &parts).unwrap().expect("a symbol for the groove");
+    let one = weld_tie(&settings(vec![wall]), &parts).unwrap().expect("a symbol for the one-click groove");
+    assert_eq!(one.run, two.run, "on the seam, not at the click");
+    assert!(near(one.side, two.side), "{:?} {:?}", one.side, two.side);
+}
+
 /// pg2, 14 Dec: a V butt on a backing strip may stand open up to 22 mm (AWS D1.1:2000 Figure 3.4,
 /// B-U2-S), past the usual 5 mm reach: 12 mm open, its symbol is still tied to the joint. With no
 /// strip (4 mm allowed, ISO 9692-1:2004 Table 1 ref. 1.3) the same joint has none.

@@ -122,6 +122,7 @@ pub(super) fn snapshot(parts: &[(&str, &Body)]) -> ModelSnapshot {
 
 /// A bead's corners and the middles of its edges: an edge can run through a part with both its
 /// ends on the part's boundary.
+#[cfg(test)]
 pub(crate) fn boundary_points(bead: &Body) -> impl Iterator<Item = Vec3> + '_ {
     let vertices = (0..bead.topology().vertex_count()).filter_map(move |i| bead.vertex_point(i));
     let middles = (0..bead.edge_count()).filter_map(move |i| {

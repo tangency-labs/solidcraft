@@ -333,41 +333,6 @@ pub enum FilletNotice {
     ConcavityPastStandard { joint: usize, throat: f64, size: f64, source: &'static str },
 }
 
-impl FilletNotice {
-    /// The number of the joint it is told for, to renumber a joint built on its own (W22).
-    pub fn joint_mut(&mut self) -> &mut usize {
-        match self {
-            Self::OtherSideIsAnotherEdge { joint }
-            | Self::ConvexityPastStandard { joint, .. }
-            | Self::AngleOutsideStandard { joint, .. }
-            | Self::AngleOutsidePreparation { joint, .. }
-            | Self::StopsAtPartEnd { joint, .. }
-            | Self::StopsAtGap { joint, .. }
-            | Self::HoleUnderToe { joint, .. }
-            | Self::RowPastJoint { joint, .. }
-            | Self::ThroatUnderMinimum { joint, .. }
-            | Self::LegUnderMinimum { joint, .. }
-            | Self::LegPastEdge { joint, .. }
-            | Self::ConcavityPastStandard { joint, .. }
-            | Self::BranchPastPrequalified { joint, .. }
-            | Self::StopsPastFilletAngle { joint, .. }
-            | Self::StopsWhereLegLeavesFace { joint, .. } => joint,
-        }
-    }
-}
-
-impl FilletRefusal {
-    /// The same refusal told for joint `joint` where it names one, for a joint built on its own (W22).
-    pub fn for_joint(self, joint: usize) -> Self {
-        match self {
-            Self::NoCorner { .. } => Self::NoCorner { joint },
-            Self::NoFace { .. } => Self::NoFace { joint },
-            Self::FacesApart { .. } => Self::FacesApart { joint },
-            other => other,
-        }
-    }
-}
-
 /// Why a fillet weld is refused.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum FilletRefusal {

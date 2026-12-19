@@ -58,6 +58,10 @@ pub struct WeldBeads {
     /// The weld the weld tool is still working out, and what can be shown of it so far
     /// ([`Session::keep_weld_draft`]).
     drafted: Kept,
+    /// The weld the weld tool last previewed that was refused, on that model, and why
+    /// ([`Session::keep_weld_refusal`]).
+    refused: Kept,
+    refused_why: String,
     /// Welds placed before their beads were worked out.
     early: BTreeSet<u64>,
     /// What the user is still to be told of those.
@@ -91,7 +95,12 @@ fn made_for(kept: &Kept, settings: &WeldSettings, world: &Arc<ModelState>) -> Op
         }
         built_from == *settings
     };
-    (same && built_on.upgrade().is_some_and(|w| Arc::ptr_eq(&w, world))).then(|| (beads.clone(), start))
+    // a world placed or evaluated again with every part the very same shape builds the same beads:
+    // taken by shape, not only by identity, or Done built them again on the window thread (F9)
+    let on_world = |w: Arc<ModelState>| {
+        Arc::ptr_eq(&w, world) || (changed(&w, world).is_empty() && solidcraft_doc::weld_path::same_float_path(settings, &w, world))
+    };
+    (same && built_on.upgrade().is_some_and(on_world)).then(|| (beads.clone(), start))
 }
 
 struct Built {
@@ -831,6 +840,7 @@ impl Session {
             held.previewed = Some((Arc::downgrade(world), settings, beads));
             held.previewed_notices = notices;
             held.drafted = None;
+            held.refused = None;
         }
     }
 
@@ -862,6 +872,22 @@ impl Session {
     /// What [`Session::keep_weld_draft`] kept, when it is for `settings` on `world`.
     pub(crate) fn drafted_weld_beads(&self, settings: &WeldSettings, world: &Arc<ModelState>) -> Option<Vec<Body>> {
         made_for(&self.weld_beads.lock().ok()?.drafted, settings, world).map(|(beads, _)| beads)
+    }
+
+    /// Keep why the preview of `settings` on `world` was refused: placing exactly that weld on
+    /// that model is refused with it, not built again on the window thread (F9: Done held the
+    /// window 6-21 s only to be refused).
+    pub fn keep_weld_refusal(&self, settings: WeldSettings, world: &Arc<ModelState>, why: String) {
+        if let Ok(mut held) = self.weld_beads.lock() {
+            (held.refused, held.refused_why) = (Some((Arc::downgrade(world), settings, Vec::new())), why);
+            (held.previewed, held.drafted) = (None, None);
+        }
+    }
+
+    /// Why [`Session::keep_weld_refusal`] kept the weld `settings` on `world` refused.
+    pub(crate) fn refused_weld(&self, settings: &WeldSettings, world: &Arc<ModelState>) -> Option<String> {
+        let held = self.weld_beads.lock().ok()?;
+        made_for(&held.refused, settings, world).map(|_| held.refused_why.clone())
     }
 
     /// Build the beads of the welds never built in this session (one with no view, the CLI, draws
@@ -1175,23 +1201,28 @@ impl Session {
     /// The welds that are bodies of the model now (`weld.to_bodies`, #24180 W78): a feature made
     /// from them builds, and its body was not deleted since. Their own beads are not drawn.
     pub fn converted_welds(&self) -> BTreeSet<u64> {
+        if self.doc.weld_bodies.is_empty() {
+            return BTreeSet::new();
+        }
+        let built = |id: u64| self.model.result(id).filter(|r| !r.skipped && r.error.is_none());
+        // read every time the view looks at the world, several times a frame: the features walked
+        // once (it was once per bead, each feature's result looked up again: the window crawled
+        // after a frame's welds were converted, 19 Dec). Where each feature is, and the bodies each
+        // Remove that builds deletes: deleting a body adds a Remove after the one that made it.
+        let mut at = std::collections::HashMap::new();
+        let mut removes: Vec<(usize, &str)> = Vec::new();
+        for (i, f) in self.doc.features.iter().enumerate() {
+            at.insert(f.id, i);
+            if let solidcraft_doc::FeatureKind::Remove { bodies, .. } = &f.kind
+                && built(f.id).is_some()
+            {
+                removes.extend(bodies.iter().map(|b| (i, b.0.as_str())));
+            }
+        }
         let stands = |feature: u64| {
-            let Some(made) = self.model.result(feature).filter(|r| !r.skipped && r.error.is_none()) else { return false };
-            // deleting a body adds a Remove feature after the one that made it
-            let removed: BTreeSet<&str> = self
-                .doc
-                .features
-                .iter()
-                .skip_while(|f| f.id != feature)
-                .filter(|f| self.model.result(f.id).is_some_and(|r| !r.skipped && r.error.is_none()))
-                .filter_map(|f| match &f.kind {
-                    solidcraft_doc::FeatureKind::Remove { bodies } => Some(bodies),
-                    _ => None,
-                })
-                .flatten()
-                .map(|b| b.0.as_str())
-                .collect();
-            made.state.bodies.iter().any(|b| b.feature == feature && !removed.contains(b.name.as_str()))
+            let Some(made) = built(feature) else { return false };
+            let from = at.get(&feature).copied().unwrap_or(usize::MAX);
+            made.state.bodies.iter().any(|b| b.feature == feature && !removes.iter().any(|&(i, name)| i > from && name == b.name))
         };
         self.doc.weld_bodies.iter().filter(|b| stands(b.feature)).map(|b| b.weld).collect()
     }

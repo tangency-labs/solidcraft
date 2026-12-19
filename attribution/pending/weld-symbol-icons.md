@@ -1,6 +1,6 @@
 | File | Author | Source | Licence |
 |---|---|---|---|
-| crates/look/icons/design/svg/flat/weld_contour_butt_blended.svg | SolidCraft contributors | Original; ISO 2553's contour mark on the weld's elementary symbol, drawn as analytic lines and arcs on the 64 grid | SolidCraft Brand Licence (LICENSE-BRAND) |
+| crates/look/icons/design/svg/flat/weld_contour_butt_blended.svg | SolidCraft contributors | Original; ISO 2553:2019 Table 3 No. 4 toes-blended sign on the weld's elementary symbol, drawn as analytic lines and arcs on the 64 grid | SolidCraft Brand Licence (LICENSE-BRAND) |
 | crates/look/icons/design/svg/flat/weld_contour_butt_concave.svg | SolidCraft contributors | Original; ISO 2553's contour mark on the weld's elementary symbol, drawn as analytic lines and arcs on the 64 grid | SolidCraft Brand Licence (LICENSE-BRAND) |
 | crates/look/icons/design/svg/flat/weld_contour_butt_convex.svg | SolidCraft contributors | Original; ISO 2553's contour mark on the weld's elementary symbol, drawn as analytic lines and arcs on the 64 grid | SolidCraft Brand Licence (LICENSE-BRAND) |
 | crates/look/icons/design/svg/flat/weld_contour_butt_flat.svg | SolidCraft contributors | Original; ISO 2553's contour mark on the weld's elementary symbol, drawn as analytic lines and arcs on the 64 grid | SolidCraft Brand Licence (LICENSE-BRAND) |
@@ -8,6 +8,7 @@
 | crates/look/icons/design/svg/flat/weld_contour_edge_convex.svg | SolidCraft contributors | Original; ISO 2553's contour mark on the weld's elementary symbol, drawn as analytic lines and arcs on the 64 grid | SolidCraft Brand Licence (LICENSE-BRAND) |
 | crates/look/icons/design/svg/flat/weld_contour_edge_flat.svg | SolidCraft contributors | Original; ISO 2553's contour mark on the weld's elementary symbol, drawn as analytic lines and arcs on the 64 grid | SolidCraft Brand Licence (LICENSE-BRAND) |
 | crates/look/icons/design/svg/flat/weld_contour_edge_none.svg | SolidCraft contributors | Original; ISO 2553's contour mark on the weld's elementary symbol, drawn as analytic lines and arcs on the 64 grid | SolidCraft Brand Licence (LICENSE-BRAND) |
+| crates/look/icons/design/svg/flat/weld_contour_fillet_blended.svg | SolidCraft contributors | Original; ISO 2553:2019 Table 3 No. 4 toes-blended sign on the weld's elementary symbol, drawn as analytic lines and arcs on the 64 grid | SolidCraft Brand Licence (LICENSE-BRAND) |
 | crates/look/icons/design/svg/flat/weld_contour_fillet_concave.svg | SolidCraft contributors | Original; ISO 2553's contour mark on the weld's elementary symbol, drawn as analytic lines and arcs on the 64 grid | SolidCraft Brand Licence (LICENSE-BRAND) |
 | crates/look/icons/design/svg/flat/weld_contour_fillet_convex.svg | SolidCraft contributors | Original; ISO 2553's contour mark on the weld's elementary symbol, drawn as analytic lines and arcs on the 64 grid | SolidCraft Brand Licence (LICENSE-BRAND) |
 | crates/look/icons/design/svg/flat/weld_contour_fillet_flat.svg | SolidCraft contributors | Original; ISO 2553's contour mark on the weld's elementary symbol, drawn as analytic lines and arcs on the 64 grid | SolidCraft Brand Licence (LICENSE-BRAND) |

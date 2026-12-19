@@ -826,6 +826,8 @@ impl WeldSettings {
             contour: match self.face.as_str() {
                 _ if !(kind == Kind::Fillet || butt || matches!(kind, Kind::Edge | Kind::Plug)) => None,
                 _ if self.halves_differ() => None,
+                // ISO 2553:2019 Table 3 No. 4, over a fillet's or a groove's face
+                _ if self.blend_toes && (kind == Kind::Fillet || butt) => Some(Contour::ToesBlended),
                 "standard" => None,
                 "flat" => Some(Contour::Flush),
                 "concave" => Some(Contour::Concave),

@@ -145,7 +145,7 @@ pub(super) fn other_side(host: &mut impl ToolBody, state: &mut WeldPanelState) {
 }
 
 /// The groove shapes by name, as [`solidcraft_engine::doc::weld::ALL_GROOVES`] lists them.
-pub(in crate::weld_panel) const GROOVE_NAMES: [&str; 13] = [
+pub(in crate::weld_panel) const GROOVE_NAMES: &[&str] = &[
     "Square",
     "V",
     "Bevel",

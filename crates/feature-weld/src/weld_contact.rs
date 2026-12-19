@@ -15,9 +15,7 @@
 //! so a leg over a rounded corner follows it round (Q2). Where two edges meet at a corner the
 //! section is the mitre: the point where the toe lines of both sides cross. Each leg is laid
 //! through points on its part, so it follows a part that curves rather than cutting through it,
-//! and is cut back where its part curves away so far that the face would run through it. The
-//! application path (`display_fillets`) sews the outside faces of each supported stretch with
-//! shared rails and no internal caps. A symmetric flush mitre uses a separate analytic runout.
+//! and is cut back where its part curves away so far that the face would run through it.
 //! The older loft and boolean builders remain available to the local comparison probes.
 
 use solidcraft_geom::Vec3Geom;
@@ -2178,24 +2176,12 @@ impl BraceWall {
             && self.radial(other.origin).len() <= ON_FACE
     }
 
-    fn from_run(parts: &[&Body], run: &[Line]) -> Option<Self> {
-        let first = run.first()?;
-        let body = *parts.get(first.rest)?;
-        let wall = Self::at_face(body, first.wall)?;
-        for line in run {
-            if line.rest != first.rest || line.at.iter().any(|&(p, _)|
-                (wall.radial(p.into()).len() - wall.radius).abs() > ON_FACE) { return None; }
-            let n = normal(body, line.wall, line.out.0)?;
-            if wall.radial(line.out.0.into()).dot(Vec3::from(n)) <= 0.0 { return None; }
-        }
-        Some(wall)
-    }
-
     fn radial(self, p: Vec3) -> Vec3 {
         let v = p-self.origin;
         v-self.axis*v.dot(self.axis)
     }
 
+    #[cfg(test)]
     fn outside(self, p: Vec3) -> Result<Vec3, Why> {
         let v = self.radial(p);
         let r = v.len();
@@ -2206,6 +2192,7 @@ impl BraceWall {
 
     // Minimize squared radial distance over the entire edge. Looking
     // only at the two ends misses the sagitta of every cylinder chord.
+    #[cfg(test)]
     fn penetration(self, a: Vec3, b: Vec3) -> f64 {
         let p = self.radial(a);
         let d = self.radial(b)-p;
@@ -2218,6 +2205,7 @@ impl BraceWall {
 // A planar wrap and the inscribed bore prism can be intersected without
 // asking the Boolean kernel to match two independently traced curves.
 // Each split edge has one vertex shared by its two faces and the cap.
+#[cfg(test)]
 struct BoreClip {
     points: Vec<Vec3>,
     faces: Vec<BoreFace>,
@@ -2225,11 +2213,13 @@ struct BoreClip {
 
 // Keep all loops from one plane together until the last cut. A hole
 // can open into a notch and an outline can separate into two islands.
+#[cfg(test)]
 struct BoreFace {
     normal: Vec3,
     loops: Vec<Vec<usize>>,
 }
 
+#[cfg(test)]
 impl BoreFace {
     // Drop the dominant normal coordinate for a nonsingular projection.
     // Each closed section is simple and disjoint from the other rings,
@@ -2297,6 +2287,7 @@ impl BoreFace {
     }
 }
 
+#[cfg(test)]
 impl BoreClip {
     fn area(points: &[Vec3], ring: &[usize]) -> Vec3 {
         let origin = points[ring[0]];
@@ -2433,12 +2424,14 @@ impl BoreClip {
 // end faces coincide with the two backs of the bead. Use only its two
 // cylindrical skins through the crossing. Never fill the bore, or infer
 // a tube from the rolled corner of a rectangular rail.
+#[cfg(test)]
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct CrossingTube {
     outer: BraceWall,
     inner: f64,
 }
 
+#[cfg(test)]
 impl CrossingTube {
     pub(crate) fn at_rim(stock: &Body, rim: &[Root]) -> Option<Self> {
         let first = rim.first()?;
@@ -2673,6 +2666,7 @@ impl CrossingTube {
 // The brace can simultaneously touch a post and several rail shoulders.
 // Correct a support only over its trimmed face. Extending an entire rail
 // cylinder would round off the adjacent flat or cross a mitre.
+#[cfg(test)]
 struct FlatSeat<'a> {
     body: &'a Body,
     face: usize,
@@ -2681,6 +2675,7 @@ struct FlatSeat<'a> {
     bounds: [Vec3; 2],
 }
 
+#[cfg(test)]
 impl<'a> FlatSeat<'a> {
     fn new(body: &'a Body, face: usize, point: Vec3, normal: Vec3) -> Option<Self> {
         let b = body.exact_bounds().ok()?;
@@ -2714,12 +2709,14 @@ pub(crate) fn contact_workers() -> usize {
     std::thread::available_parallelism().map_or(1, |n| (n.get()/2).clamp(1, 8))
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct Refinement {
     gaps: std::collections::HashMap<[[u64;3];2], f64>,
     midpoints: std::collections::HashMap<[[u64;3];2], Vec3>,
 }
 
+#[cfg(test)]
 impl Refinement {
     fn key(a: Vec3, b: Vec3) -> [[u64;3];2] {
         let mut key = [arr(a).map(f64::to_bits), arr(b).map(f64::to_bits)];
@@ -2728,87 +2725,15 @@ impl Refinement {
     }
 }
 
+#[cfg(test)]
 struct WrapStock<'a> {
     brace: Option<BraceWall>,
     supports: Vec<(BraceWall, &'a Body, usize)>,
     flats: Vec<FlatSeat<'a>>,
 }
 
+#[cfg(test)]
 impl<'a> WrapStock<'a> {
-    fn from_run(parts: &[&'a Body], run: &[Line]) -> Option<Self> {
-        let brace = BraceWall::from_run(parts, run);
-        let mut supports = Vec::new();
-        let mut flats = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        for line in run {
-            // A coped plate or web can change wall faces during a
-            // run. Constrain those individual faces by their trims.
-            if brace.is_none() && !seen.contains(&(line.rest,line.wall)) {
-                let owner = *parts.get(line.rest)?;
-                if let Some(solidcraft_kernel::FaceSurface::Plane { point, normal }) =
-                    solidcraft_kernel::face_surface(owner,line.wall) {
-                    flats.push(FlatSeat::new(owner,line.wall,point,normal.vec())?);
-                    seen.insert((line.rest,line.wall));
-                } else if let Some(wall) = BraceWall::at_face(owner,line.wall)
-                    && let Some(n) = normal(owner,line.wall,line.out.0)
-                    && wall.radial(line.out.0.into()).dot(Vec3::from(n)) > 0.0 {
-                    supports.push((wall,owner,line.wall));
-                    seen.insert((line.rest,line.wall));
-                }
-            }
-            let body = *parts.get(line.below)?;
-            for &(p, _) in &line.at {
-                let mut ids = vec![line.support_face];
-                if let Some((_, f)) = body.face_and_dist_at(p.into(), TOUCH) { ids.push(f); }
-                for face in ids {
-                    if seen.contains(&(line.below,face)) { continue; }
-                    let Some(surface) = solidcraft_kernel::face_surface(body,face) else { continue };
-                    if let solidcraft_kernel::FaceSurface::Plane { point, normal } = surface {
-                        if let Some(flat) = FlatSeat::new(body,face,point,normal.vec()) {
-                            seen.insert((line.below,face));
-                            flats.push(flat);
-                        }
-                        continue;
-                    }
-                    let Some(wall) = BraceWall::at_face(body,face) else { continue };
-                    let radial = wall.radial(p.into());
-                    if (radial.len()-wall.radius).abs() > TOUCH { continue; }
-                    if let Some(n) = normal(body,face,p)
-                        && radial.dot(Vec3::from(n)) > 0.0 && seen.insert((line.below,face)) {
-                        supports.push((wall,body,face));
-                    }
-                }
-            }
-        }
-        // A toe can cross the tangent edge before the root does. Include
-        // the adjacent trimmed sheet even when no root station is on it.
-        // Stop at sharp edges, and never grow the search around the tube.
-        let carriers: Vec<_> = seen.iter().copied().collect();
-        for (id, carrier) in carriers {
-            let body = parts[id];
-            let top = body.topology();
-            for (edge, _) in top.face_edge_loops(carrier).into_iter().flatten().flatten() {
-                let Some(pair) = top.edge_face_pair(edge as usize) else { continue };
-                let Some(face) = pair.into_iter().map(|f| f as usize).find(|&f| f != carrier) else { continue };
-                if seen.contains(&(id,face)) { continue; }
-                let Some(curve) = body.edge_curve(edge as usize) else { continue };
-                let [a,b] = curve.interval();
-                let Some(p) = curve.point((a+b)*0.5) else { continue };
-                let (Some(n), Some(m)) = (normal(body, carrier, arr(p)), normal(body, face, arr(p))) else { continue };
-                if dot(n,m) < SMOOTH_SEAM { continue; }
-                if let Some(wall) = BraceWall::at_face(body,face) {
-                    if wall.radial(p).dot(Vec3::from(m)) <= 0.0 { continue; }
-                    supports.push((wall,body,face));
-                } else if body.planar_face(face).is_some()
-                    && let Some(flat) = FlatSeat::new(body,face,p,m.into()) {
-                    flats.push(flat);
-                } else { continue; }
-                seen.insert((id,face));
-            }
-        }
-        (brace.is_some() || !supports.is_empty()).then_some(Self { brace, supports, flats })
-    }
-
     fn active(wall: BraceWall, body: &Body, face: usize, p: Vec3) -> Result<bool, Why> {
         let v = wall.radial(p);
         if v.len() <= ON_FACE || v.len() >= wall.radius { return Ok(false); }
@@ -2924,33 +2849,11 @@ impl<'a> WrapStock<'a> {
     }
 }
 
-/// Sew the actual perimeter of the deposit. Consecutive spans share their
-/// transverse edges, never a pair of coincident end faces. A ring has no caps.
-/// The sections from region() are CCW when viewed along the direction of travel
-/// towards the viewer. Keep the root and both toes at fixed column indices.
-fn deposit(stretch: &Stretch, wall: Option<WrapStock<'_>>, log: &mut Vec<String>) -> Result<Body, Why> {
-    if wall.is_some() {
-        return deposit_with_guides(stretch, true, wall)
-            .inspect(|_| log.push("stock-conforming contact wrap".into()));
-    }
-    deposit_with_guides(stretch, false, None).inspect(|_| log.push("cubic guides".into())).or_else(|original| {
-        // The boundary of a ruled patch is its guide by construction,
-        // yet inverse projection can fail on narrow, twisting patches.
-        // Rebuild both the 3D edges and surfaces from a common chord fit.
-        deposit_with_guides(stretch, true, None)
-            .inspect(|_| log.push("adaptive planar spans after cubic rejection".into()))
-            .map_err(|retry| format!("cubic guides: {}; chord guides: {}", compact_check(&original), compact_check(&retry)))
-    })
-}
-
-fn compact_check(message: &str) -> String {
-    message.lines().take(3).collect::<Vec<_>>().join(" ")
-}
-
 /// Sample a family of cubic rails at identical parameters. For a cubic
 /// the linear interpolation error on an interval of length h is at most
 /// h² max|C''| / 8. C'' is linear, so the two ends bound the entire span.
 /// The same bound applies to every ruling between two sampled guides.
+#[cfg(test)]
 fn chord_guides(rails: &mut [EdgeSpec]) -> Result<(), Why> {
     let mut rows: Vec<&[Vec3]> = Vec::new();
     for rail in rails.iter() {
@@ -3160,6 +3063,7 @@ fn fit_wrap_path(stretch: &mut Stretch, refit: &RefitEnd<'_>, made: &mut Contact
     Ok(())
 }
 
+#[cfg(test)]
 fn planar_strip([p, q, r, s]: [Vec3; 4], axis: Vec3) -> Option<[[Vec3; 3]; 2]> {
     let split = |a: Vec3, b: Vec3, c: Vec3, d: Vec3| {
         let u = (b-a).cross(c-a);
@@ -3188,6 +3092,7 @@ fn planar_strip([p, q, r, s]: [Vec3; 4], axis: Vec3) -> Option<[[Vec3; 3]; 2]> {
 // Bisect a complete interval together. Neighbouring strips must use
 // identical vertices on their common rail, including the closing seam.
 // Never pass a singular strip back to the spline builder.
+#[cfg(test)]
 fn planar_interval(start: &[Vec3], end: &[Vec3], depth: usize, faces: &mut Vec<FaceSpec>) -> Result<(), Why> {
     // Keep the projection that certified this strip. A child's own centre
     // normal can reject its other end even for a regular parent surface.
@@ -3199,6 +3104,7 @@ fn planar_interval(start: &[Vec3], end: &[Vec3], depth: usize, faces: &mut Vec<F
     split_interval(start, end, &axes, depth, faces)
 }
 
+#[cfg(test)]
 fn split_interval(start: &[Vec3], end: &[Vec3], axes: &[Vec3], depth: usize, faces: &mut Vec<FaceSpec>) -> Result<(), Why> {
     let mut pairs = Vec::with_capacity(start.len());
     for i in 0..start.len() {
@@ -3225,6 +3131,7 @@ fn split_interval(start: &[Vec3], end: &[Vec3], axes: &[Vec3], depth: usize, fac
     Ok(())
 }
 
+#[cfg(test)]
 fn regular_chords(rails: &[EdgeSpec]) -> bool {
     (0..rails.len()).all(|i| {
         let (EdgeSpec::Chain { ctrl: a, .. }, EdgeSpec::Chain { ctrl: b, .. }) =
@@ -3234,6 +3141,7 @@ fn regular_chords(rails: &[EdgeSpec]) -> bool {
     })
 }
 
+#[cfg(test)]
 fn chord_patches(rails: &[EdgeSpec], faces: &mut Vec<FaceSpec>) -> Result<(), Why> {
     let columns = rails.iter().map(|rail| match rail {
         EdgeSpec::Chain { degree: 1, ctrl } => Ok(ctrl.as_ref()),
@@ -3257,6 +3165,7 @@ fn chord_patches(rails: &[EdgeSpec], faces: &mut Vec<FaceSpec>) -> Result<(), Wh
 // combination of their control-point differences. The along vector is
 // a convex combination of derivative controls on the two rails. Testing
 // every product certifies the whole strip, not just its end sections.
+#[cfg(test)]
 fn regular_guides(rails: &[EdgeSpec]) -> bool {
     (0..rails.len()).all(|i| {
         let (EdgeSpec::Chain { degree: 3, ctrl: a }, EdgeSpec::Chain { degree: 3, ctrl: b }) =
@@ -3270,6 +3179,7 @@ fn regular_guides(rails: &[EdgeSpec]) -> bool {
     })
 }
 
+#[cfg(test)]
 fn post_slope(a: f64, b: f64, left: f64, right: f64) -> f64 {
     if a * b <= 0.0 { return 0.0; }
     // Differentiate the local parabola even when neighbouring spans
@@ -3280,6 +3190,7 @@ fn post_slope(a: f64, b: f64, left: f64, right: f64) -> f64 {
 
 // Use common azimuth on all columns. Limit width and height independently
 // so the guide cannot acquire a new extremum on an end ramp.
+#[cfg(test)]
 fn post_guide(points: &[Vec3], planes: &[(Plane, Region2)], up: Vec3, closed: bool, k: usize) -> Result<EdgeSpec, Why> {
     let n = points.len() - usize::from(closed);
     if n < 2 { return Err("short radial guide".into()); }
@@ -3354,6 +3265,7 @@ fn contact_row(plane: &Plane, section: &Region2, post: bool, pieces:i32) -> Resu
 // Triangulate before projecting the cap. A fan from the root loses
 // collinear leg vertices and can cross a concave face. Clip ears on
 // the original section plane, keeping every shared boundary edge.
+#[cfg(test)]
 fn contact_cap(row: &[Vec3], reverse: bool, faces: &mut Vec<FaceSpec>) -> Result<(),Why> {
     let mut ring = row.to_vec();
     if reverse { ring.reverse(); }
@@ -3388,6 +3300,7 @@ fn contact_cap(row: &[Vec3], reverse: bool, faces: &mut Vec<FaceSpec>) -> Result
     Ok(())
 }
 
+#[cfg(test)]
 fn deposit_with_guides(stretch: &Stretch, chords: bool, wall: Option<WrapStock<'_>>) -> Result<Body, Why> {
     let mut faces = Vec::new();
     let line = |a, b| EdgeSpec::Line { a, b };
@@ -3489,6 +3402,7 @@ fn deposit_with_guides(stretch: &Stretch, chords: bool, wall: Option<WrapStock<'
     checked_deposit(&faces)
 }
 
+#[cfg(test)]
 fn checked_deposit(faces: &[FaceSpec]) -> Result<Body, Why> {
     let (body, _) = sew_touching_traced(faces).map_err(|e| format!("contact boundary: {e}"))?;
     check_kept(&body).map_err(|e| format!("contact solid: {e}"))?;
@@ -3650,6 +3564,7 @@ fn lines_across(mesh: &solidcraft_geom::Mesh, smooth: &[bool]) -> Vec<bool> {
 // toe then stays on a generator of the cylinder, including at a skew
 // mitre. The sections are translations and uniform scalings of one
 // polygon, so their corresponding sides bound planar trapezoids.
+#[cfg(test)]
 fn rolled_profile(x: Vec3, y: Vec3, axis: Vec3, legs: [f64;2], face: FilletFace) -> Option<Vec<Vec3>> {
     let c = x.dot(y);
     let u = (x-y*c).normalized()?;
@@ -3694,6 +3609,7 @@ fn rolled_profile(x: Vec3, y: Vec3, axis: Vec3, legs: [f64;2], face: FilletFace)
 // intermediate chords outside both cylinders. For step d the tangent
 // polygon needs sec(d/2), while sec(d) would flatten the tip. Split
 // the radial rise between the unit circle and that limiting value.
+#[cfg(test)]
 fn roll_sampling(bound: f64) -> Option<(i32,f64)> {
     let mut count = 16;
     loop {
@@ -3708,131 +3624,9 @@ fn roll_sampling(bound: f64) -> Option<(i32,f64)> {
     }
 }
 
-fn rolled_mitre(parts: &[&Body], run: &[Line], legs: [f64;2], face: FilletFace) -> Option<Result<Body,Why>> {
-    let first = run.first()?;
-    if run.iter().any(|r| r.rest != first.rest || r.below != first.below) { return None; }
-    let wall = *parts.get(first.rest)?;
-    let base = *parts.get(first.below)?;
-    let (a,b,axis,x,y,arcs) = match run {
-        [lower,stem,upper] if matches!(wall.edge_curve(stem.edge)?.kind(), EdgeCurveKind::Line) => {
-            let [a,b] = stem.ends()?.map(Vec3::from);
-            let axis = (b-a).normalized()?;
-            let x = Vec3::from(normal(wall,stem.wall,stem.out.0)?);
-            let y = Vec3::from(normal(base,stem.support_face,stem.out.0)?);
-            (a,b,axis,x,y,vec![(lower,a,Vec3::from(lower.ends()?[0]),true),
-                                (upper,b,Vec3::from(upper.ends()?[1]),false)])
-        }
-        [arc] => {
-            let w = BraceWall::at_face(wall,arc.wall)?;
-            let s = BraceWall::at_face(base,arc.support_face)?;
-            let [mut a,mut tip] = arc.ends()?.map(Vec3::from);
-            let alignment = |p| w.radial(p).dot(s.radial(p));
-            if alignment(a) > alignment(tip) { std::mem::swap(&mut a,&mut tip); }
-            let axis = w.radial(tip).normalized()?;
-            let x = w.radial(a).normalized()?;
-            let y = s.radial(a).normalized()?;
-            (a,a,axis,x,y,vec![(arc,a,tip,false)])
-        }
-        _ => return None,
-    };
-    let c = x.dot(y);
-    if c.abs() >= 0.999 || x.dot(axis).abs() > 1e-6 || y.dot(axis).abs() > 1e-6 { return None; }
-    let u = (x-y*c).normalized()?;
-    let v = (y-x*c).normalized()?;
-    let offsets = rolled_profile(x,y,axis,legs,face)?;
-    let sides = offsets.len();
-    let line = |a,b| EdgeSpec::Line { a,b };
-    let mut faces = Vec::new();
-    let mut polygon = |mut points: Vec<Vec3>, reverse: bool| {
-        points.dedup();
-        if points.len()>1 && points.first()==points.last() { points.pop(); }
-        if points.len()<3 { return; }
-        if reverse { points.reverse(); }
-        let edges = (0..points.len()).map(|i| line(points[i],points[(i+1)%points.len()])).collect();
-        faces.push(FaceSpec { loops:vec![edges],surface:SurfSpec::Plane,probe:None });
-    };
-    let row = |root: Vec3, width: f64| offsets.iter().map(|&q| root+q*width).collect::<Vec<_>>();
-    if run.len()==3 {
-        let start = row(a,1.0);
-        let end = row(b,1.0);
-        for i in 0..sides {
-            let j = (i+1)%sides;
-            polygon(vec![start[i],start[j],end[j],end[i]],false);
-        }
-    }
-    for (arc,origin,tip,reverse) in arcs {
-        let along = if reverse { -axis } else { axis };
-        let radius = (tip-origin).dot(along);
-        let radial = (x+y)*(radius/(1.0+c));
-        if radius <= TOUCH || (origin-radial+along*radius).dist(tip)>ON_FACE { return None; }
-        for (body,f) in [(wall,arc.wall),(base,arc.support_face)] {
-            let cylinder = BraceWall::at_face(body,f)?;
-            let p = arc.out.0;
-            if (cylinder.radius-radius).abs()>ON_FACE ||
-                cylinder.radial(p.into()).dot(Vec3::from(normal(body,f,p)?))<=0.0 { return None; }
-        }
-        let bound = radial.len()+radius+offsets.iter().map(|v| v.len()).fold(0.0,f64::max);
-        let (count,rise) = roll_sampling(bound)?;
-        let mut previous = Vec::new();
-        for k in 0..=count {
-            let phi = std::f64::consts::FRAC_PI_2*f64::from(k)/f64::from(count);
-            let root = if k==count { tip } else { origin+radial*(phi.cos()-1.0)+along*(radius*phi.sin()) };
-            if wall.closest_to_point(&[],&[arc.edge],arr(root)).ok()??.distance > ON_FACE { return None; }
-            let fits = |scale: f64| {
-                base.point_lies_on_face(arc.support_face,root+u*(legs[0]*scale),ON_FACE).ok().flatten().is_some()
-                    && wall.point_lies_on_face(arc.wall,root+v*(legs[1]*scale),ON_FACE).ok().flatten().is_some()
-            };
-            let mut width = if k==count { 0.0 } else { phi.cos() };
-            if !fits(width) {
-                if !fits(0.0) || (k==0 && run.len()==3) { return None; }
-                let mut lo = 0.0;
-                for _ in 0..20 {
-                    let mid = (lo+width)*0.5;
-                    if fits(mid) { lo=mid; } else { width=mid; }
-                }
-                width = lo;
-                if k==0 && width*legs[0].min(legs[1]) <= 2.0*ON_FACE { width=0.0; }
-                if k>0 && k<count && width==0.0 { return None; }
-            }
-            // Test the actual trim above, then move the whole section
-            // together so its shape and the planar rulings are preserved.
-            let centre = if k==0 || k==count { root } else {
-                root + (radial*phi.cos()+along*(radius*phi.sin()))*rise
-            };
-            let current = row(centre,width);
-            if k==0 {
-                if run.len()==1 && width>0.0 { polygon(current.clone(),true); }
-            } else {
-                for i in 0..sides {
-                    let j = (i+1)%sides;
-                    polygon(vec![previous[i],previous[j],current[j],current[i]],reverse);
-                }
-            }
-            previous = current;
-        }
-    }
-    Some(checked_deposit(&faces))
-}
-
-fn flush_mitre(parts: &[&Body], run: &[Line], legs: [f64; 2], face: FilletFace, log: &mut Vec<String>) -> Option<Result<Body, Why>> {
-    let original = mitre_boundary(parts, run, legs, face, 1.0, log)?;
-    let mut reason = match original {
-        Ok(body) => return Some(Ok(body)),
-        Err(e) => e,
-    };
-    // Vary the length of the converging cap, never its endpoint.
-    for angle in [2.5, 0.5] {
-        match mitre_boundary(parts, run, legs, face, angle, log) {
-            Some(Ok(body)) => return Some(Ok(body)),
-            Some(Err(e)) => reason.push_str(&format!("; {angle} degree cap: {e}")),
-            None => continue,
-        }
-    }
-    Some(Err(reason))
-}
-
 // The whole cross-section, including the crown, scales with cos(phi).
 // That makes every longitudinal rail terminate at the same flush vertex.
+#[cfg(test)]
 fn mitre_profile(legs: [f64; 2], face: FilletFace) -> Result<Vec<Vec2>, Why> {
     let h = match face {
         FilletFace::Flat => 0.0,
@@ -3862,300 +3656,6 @@ fn mitre_profile(legs: [f64; 2], face: FilletFace) -> Result<Vec<Vec2>, Why> {
     }
     profile.push(b);
     Ok(profile)
-}
-
-fn mitre_boundary(parts: &[&Body], run: &[Line], legs: [f64; 2], face: FilletFace, cap_deg: f64, log: &mut Vec<String>) -> Option<Result<Body, Why>> {
-    let [lower, stem, upper] = run else { return None };
-    let wall = *parts.get(stem.rest)?;
-    let base = *parts.get(stem.below)?;
-    if !matches!(wall.edge_curve(stem.edge)?.kind(), EdgeCurveKind::Line)
-        || [lower, upper].iter().any(|l| (l.rest, l.below) != (stem.rest, stem.below))
-    { return None; }
-    let [a, b] = stem.ends()?.map(Vec3::from);
-    let axis = (b - a).normalized()?;
-    let x = Vec3::from(normal(wall, stem.wall, stem.out.0)?);
-    let y = Vec3::from(normal(base, stem.support_face, stem.out.0)?);
-    if x.dot(y).abs() > 1e-6 || axis.dot(x).abs() > 1e-6 || axis.dot(y).abs() > 1e-6 { return None; }
-    let profile = match mitre_profile(legs, face) {
-        Ok(p) => p,
-        Err(e) => return Some(Err(e)),
-    };
-    let mut offsets: Vec<Vec3> = profile.iter().map(|q| x * q.x + y * q.y).collect();
-    if x.cross(y).dot(axis) < 0.0 { offsets[1..].reverse(); }
-    let sides = offsets.len();
-    let mut faces = Vec::new();
-    let line = |a, b| EdgeSpec::Line { a, b };
-    for i in 0..sides {
-        let j = (i + 1) % sides;
-        let (p, q) = (a + offsets[i], a + offsets[j]);
-        let (r, s) = (b + offsets[i], b + offsets[j]);
-        faces.push(FaceSpec { loops: vec![vec![line(p, q), line(q, s), line(s, r), line(r, p)]], surface: SurfSpec::Plane, probe: None });
-    }
-    for (arc, origin, along, tip, reverse) in [
-        (lower, a, axis * -1.0, Vec3::from(lower.ends()?[0]), true),
-        (upper, b, axis, Vec3::from(upper.ends()?[1]), false),
-    ] {
-        let radius = (tip - origin).dot(along);
-        let center = origin - (x + y) * radius;
-        if radius <= TOUCH || (center + along * radius).dist(tip) > ON_FACE { return None; }
-        let radial = (x + y) * radius;
-        let point = |v: Vec3, phi: f64| center + (radial + v) * phi.cos() + along * (radius * phi.sin());
-        // Verify the actual trimmed walls, not just the endpoint dimensions.
-        for k in 0..=16 {
-            let phi = std::f64::consts::FRAC_PI_2 * f64::from(k) / 16.0;
-            let p = point(Vec3::ZERO, phi);
-            if wall.closest_to_point(&[], &[arc.edge], arr(p)).ok()??.distance > DIP { return None; }
-            base.point_lies_on_face(arc.support_face, point(x * legs[0], phi), DIP).ok()??;
-            wall.point_lies_on_face(arc.wall, point(y * legs[1], phi), DIP).ok()??;
-        }
-        // Finish with triangles sharing the exact tip. The final
-        // short chord avoids a zero-width edge and singular UV boundary.
-        let end = (90.0 - cap_deg).to_radians();
-        if (radial.len() + legs[0].max(legs[1])) * (1.0 - (cap_deg * 0.5).to_radians().cos()) > DIP { return None; }
-        let step = end / 8.0;
-        let h = 4.0 / 3.0 * (step / 4.0).tan();
-        let orient = |edges: Vec<EdgeSpec>| if reverse { edges.iter().rev().map(EdgeSpec::reversed).collect() } else { edges };
-        // Localise the narrowing tip to one patch. All neighbouring
-        // patches share a ruling, with the same analytic tangent on both sides.
-        let mut start: Vec<_> = offsets.iter().map(|&v| origin + v).collect();
-        for k in 0..8 {
-            let u = f64::from(k) * step;
-            let w = f64::from(k + 1) * step;
-            let finish: Vec<_> = offsets.iter().map(|&v| point(v, w)).collect();
-            let rails: Vec<_> = (0..sides).map(|i| {
-                let tangent = |phi: f64| along * (radius * phi.cos()) - (radial + offsets[i]) * phi.sin();
-                let ctrl = vec![start[i], start[i] + tangent(u) * h, finish[i] - tangent(w) * h, finish[i]];
-                EdgeSpec::Chain { degree: 3, ctrl: ctrl.into() }
-            }).collect();
-            for i in 0..sides {
-                let j = (i + 1) % sides;
-                let (left, right) = if reverse { (i, j) } else { (j, i) };
-                faces.push(FaceSpec {
-                    loops: vec![orient(vec![line(start[i], start[j]), rails[j].clone(), line(finish[j], finish[i]), rails[i].reversed()])],
-                    surface: SurfSpec::Ruled { a: rails[left].clone(), b: rails[right].clone() },
-                    probe: None,
-                });
-            }
-            start = finish;
-        }
-        for i in 0..sides {
-            let j = (i + 1) % sides;
-            let cap = FaceSpec {
-                loops: vec![orient(vec![line(start[i], start[j]), line(start[j], tip), line(tip, start[i])])],
-                surface: SurfSpec::Plane, probe: None,
-            };
-            faces.push(cap);
-        }
-    }
-    let direct = match checked_deposit(&faces) {
-        Ok(body) => {
-            log.push(format!("mitre cubic patches, {cap_deg} degree cap"));
-            return Some(Ok(body));
-        }
-        Err(e) => e,
-    };
-    // Rebuild in a right-handed joint frame. Use the same mapping for
-    // surface control points and loop edges so the rulings stay coincident.
-    let u = (x - y).normalized()?;
-    let v = axis.cross(u).normalized()?;
-    let point = |p: Vec3| {
-        let q = p - a;
-        Vec3::new(q.dot(u), q.dot(v), q.dot(axis))
-    };
-    let edge = |e: &EdgeSpec| match e {
-        EdgeSpec::Line { a, b } => EdgeSpec::Line { a: point(*a), b: point(*b) },
-        EdgeSpec::Arc { a, b, mid } => EdgeSpec::Arc { a: point(*a), b: point(*b), mid: point(*mid) },
-        EdgeSpec::Chain { degree, ctrl } => EdgeSpec::Chain {
-            degree: *degree, ctrl: ctrl.iter().copied().map(point).collect::<Vec<_>>().into(),
-        },
-    };
-    for f in &mut faces {
-        for e in f.loops.iter_mut().flatten() { *e = edge(e); }
-        if let SurfSpec::Ruled { a, b } = &mut f.surface {
-            *a = edge(a);
-            *b = edge(b);
-        }
-    }
-    let place = [[u.x, u.y, u.z, 0.0], [v.x, v.y, v.z, 0.0],
-        [axis.x, axis.y, axis.z, 0.0], [a.x, a.y, a.z, 1.0]];
-    let placed = checked_deposit(&faces).and_then(|local| {
-        let body = solidcraft_kernel::transform_matrix(&local, place).map_err(|e| e.to_string())?;
-        check_kept(&body).map_err(|e| format!("placed solid: {e}"))?;
-        if body.lumps().map_err(|e| e.to_string())?.len() != 1 ||
-            !body.volume_at(1e-6).is_some_and(|vol| vol.is_finite() && vol > 0.0) {
-            return Err("placed mitre is not one positive solid".into());
-        }
-        Ok(body)
-    });
-    Some(placed.inspect(|_| log.push(format!("joint-frame mitre, {cap_deg} degree cap")))
-        .map_err(|e| format!("mitre patches: {direct}; joint frame: {e}")))
-}
-
-/// Lay a single row along the connected run. Use a cumulative distance table
-/// on the exact edge curves, then evaluate each cut on its original curve.
-/// The row starts from the endpoint nearest the saved start on an open seam.
-fn interrupted(
-    parts: &[&Body], mut run: Vec<Line>, closed: bool, spans: &crate::weld::WeldSpans, anchor: Option<[f64; 3]>,
-) -> Result<(Vec<Vec<Line>>, bool), Why> {
-    spans.validate()?;
-    if spans.pitch_mm < spans.length_mm { return Err("the pitch is shorter than the weld length".into()); }
-    if !closed && let (Some(q), Some(a), Some(b)) = (anchor, run.first().and_then(Line::ends), run.last().and_then(Line::ends))
-        && length(sub(b[1], q)) < length(sub(a[0], q))
-    {
-        run = run.into_iter().rev().map(Line::reversed).collect();
-    }
-    let mut path = Vec::new();
-    let mut total = 0.0;
-    let mut start = (f64::INFINITY, 0.0);
-    for line in run {
-        let curve = parts.get(line.rest).and_then(|p| p.edge_curve(line.edge)).ok_or("missing seam curve")?;
-        let [mut a, mut b] = curve.interval();
-        let point = |u| curve.point(u).map(arr).ok_or("missing point on seam");
-        let &(head, t) = line.at.first().ok_or("empty seam")?;
-        let n = if matches!(curve.kind(), EdgeCurveKind::Line) { 1 } else { 256 };
-        if !close(point(a)?, head) || (close(point(b)?, head) && dot(t, sub(point(a + (b-a)/f64::from(n))?, head)) < 0.0) {
-            std::mem::swap(&mut a, &mut b);
-        }
-        let mut table = vec![(total, a)];
-        let mut prev = point(a)?;
-        for i in 1..=n {
-            let u = a + (b - a) * f64::from(i) / f64::from(n);
-            let p = point(u)?;
-            let delta = sub(p, prev);
-            let d = length(delta);
-            if closed && let Some(q) = anchor && d > 0.0 {
-                let f = (dot(sub(q, prev), delta) / (d * d)).clamp(0.0, 1.0);
-                let error = length(sub(add(prev, scale(delta, f)), q));
-                if error < start.0 { start = (error, total + d * f); }
-            }
-            total += d;
-            table.push((total, u));
-            prev = p;
-        }
-        path.push((line, curve, table));
-    }
-    let mut pieces = Vec::new();
-    let mut clipped = false;
-    for k in 0..spans.count {
-        let from = f64::from(k) * spans.pitch_mm;
-        let to = (from + spans.length_mm).min(total);
-        if from >= total { clipped = true; break; }
-        clipped |= to + ON_FACE < from + spans.length_mm;
-        let mut piece = Vec::new();
-        for lap in 0..=usize::from(closed) {
-            let shift = start.1 - lap as f64 * total;
-            for (line, curve, table) in &path {
-                let lo = (from + shift).max(table.first().ok_or("missing row start")?.0);
-                let hi = (to + shift).min(table.last().ok_or("missing row end")?.0);
-                if hi - lo <= ON_FACE { continue; }
-                let mut segment = line.clone();
-                segment.at.clear();
-                let steps = ((hi - lo) / MAX_GAP).ceil().clamp(1.0, CURVE_STEPS as f64).max((line.at.len() - 1) as f64) as usize;
-                for j in 0..=steps {
-                    let d = lo + (hi - lo) * j as f64 / steps as f64;
-                    let i = table.partition_point(|&(s, _)| s < d).clamp(1, table.len() - 1);
-                    let ((s, u), (e, v)) = (table[i - 1], table[i]);
-                    let parameter = u + (v - u) * ((d - s) / (e - s)).clamp(0.0, 1.0);
-                    let p = arr(curve.point(parameter).ok_or("missing span endpoint")?);
-                    let t = arr(curve.tangent(parameter).ok_or("missing span tangent")?);
-                    let along = sub(arr(curve.point(v).ok_or("missing seam end")?), arr(curve.point(u).ok_or("missing seam start")?));
-                    segment.at.push((p, if dot(t, along) < 0.0 { scale(t, -1.0) } else { t }));
-                }
-                piece.push(segment);
-            }
-        }
-        if !piece.is_empty() { pieces.push(piece); }
-    }
-    Ok((pieces, clipped))
-}
-
-/// The display bead follows the supported section paths without extending a
-/// cutting tool into thin walls. Never substitute an incomplete closed ring.
-pub(crate) fn display_fillets(
-    parts: &[&Body], edges: &[ContactEdge], size: FilletSize, face: FilletFace, standard: bool, outside_only: bool, end: End,
-    row: Option<(&crate::weld::WeldSpans, Option<[f64; 3]>)>,
-    exterior_run: bool,
-) -> Result<ContactBeads, Why> {
-    let mut made = ContactBeads { share: 1.0, ..ContactBeads::default() };
-    if !fillet_legs(size, face).iter().all(|z| z.is_finite() && *z > 0.0) {
-        return Err("a contact fillet needs finite positive legs".into());
-    }
-    if let Some((spans, anchor)) = row {
-        let (runs, supports, refused) = root_runs(parts, edges, outside_only);
-        made.left_out = refused;
-        for (run, closed) in runs {
-            let post = if outside_only && closed { upright(parts, &run) } else { None };
-            let limits = post.map(|up| rail_transfers(parts, &run, closed, up, fillet_legs(size, face)[0])).unwrap_or_default();
-            let datum = post.and_then(|up| post_datum(&run, up));
-            let (pieces, clipped) = interrupted(parts, run, closed, spans, anchor)?;
-            if clipped { made.left_out.push("row clipped at end of seam".into()); }
-            for piece in pieces {
-                let stretches = lay(parts, &supports, (&piece, false, outside_only && closed, post, &limits, datum), fillet_legs(size, face), face, standard, end, &mut made);
-                if stretches.is_empty() { return Err("no supported section in an intermittent length".into()); }
-                for s in stretches {
-                    made.beads.push(deposit(&s, None, &mut made.log)?);
-                    made.laid.push(s.lofts.iter().flat_map(|(_, tris)| corners(tris)).collect());
-                }
-            }
-        }
-        if made.beads.is_empty() { return Err("no supported lengths on this contact".into()); }
-        return Ok(made);
-    }
-    // Bore detection needs the complete footprint. Repeating it on just
-    // one exterior branch can mistake its concave trim for an inner wall.
-    let (all, supports, refused) = root_runs(parts, edges, outside_only && !exterior_run);
-    made.left_out = refused;
-    let mut runs = Vec::new();
-    for (run, closed) in all {
-        if exterior_run && !closed && matches!(end,End::Square)
-            && let Some(result) = rolled_mitre(parts,&run,fillet_legs(size,face),face) {
-            match result {
-                Ok(body) => {
-                    made.log.push("matched rolled rail surfaces".into());
-                    made.beads.push(body);
-                    made.laid.push(Vec::new());
-                    continue;
-                }
-                Err(why) => {
-                    if std::env::var_os("PG_FRAME_TRACE").is_some() { eprintln!("FRAME roll rejected {why}"); }
-                }
-            }
-        }
-        if !closed && matches!(end, End::Square)
-            && let Some(result) = flush_mitre(parts, &run, fillet_legs(size, face), face, &mut made.log)
-        {
-            made.beads.push(result?);
-            made.laid.push(Vec::new());
-        } else {
-            runs.push((run, closed));
-        }
-    }
-    let has_mitre = !made.beads.is_empty();
-    if runs.is_empty() && has_mitre { return Ok(made); }
-    let stretches = supported_stretches(parts, &runs, &supports, fillet_legs(size, face), face, standard, end, outside_only, true, &mut made);
-    let broken_ring = runs.iter().enumerate().any(|(i, (_, closed))| {
-        *closed && !stretches.iter().any(|(k, s)| *k == i && s.closed)
-    });
-    if broken_ring {
-        return Err(format!("incomplete exterior ring: {}", made.left_out.first().map_or("missing section", String::as_str)));
-    }
-    if stretches.is_empty() && made.beads.is_empty() {
-        return Err(made.left_out.first().cloned().unwrap_or_else(|| "no supported inside corner".into()));
-    }
-    for (run_id, stretch) in stretches {
-        // Residual fragments beside a completed mitre are subject to the
-        // same sliver rule as fragments beside a full ordinary stretch.
-        if has_mitre && !stretch.closed && stretch.long < MIN_RUN_LEGS * fillet_legs(size, face).into_iter().fold(0.0, f64::max) {
-            made.left_out.push(format!("short contact beside a complete mitre ({:.2} mm)", stretch.long));
-            continue;
-        }
-        let wall = if (stretch.closed || exterior_run) && stretch.post.is_none() {
-            WrapStock::from_run(parts, &runs[run_id].0)
-        } else { None };
-        made.beads.push(deposit(&stretch, wall, &mut made.log)?);
-        made.laid.push(stretch.lofts.iter().flat_map(|(_, tris)| corners(tris)).collect());
-    }
-    Ok(made)
 }
 
 /// The plain-profile construction uses one closed tool along an entire supported stretch. The
@@ -5101,84 +4601,6 @@ fn root_runs(parts: &[&Body], edges: &[ContactEdge], outside_only: bool) -> (Vec
         lines.retain(|_| !bore.next().unwrap_or(false));
     }
     (runs(lines), rested_on, left_out)
-}
-
-// A disposable strip for the editor. Its stations follow the selected
-// trims. Only the exact builder fits the legs to the stock and handles
-// intersections. Keep the samples across slider edits, never the mesh.
-#[derive(Default)]
-pub(crate) struct DraftPath(Vec<Vec<[Vec3;3]>>);
-
-impl DraftPath {
-    pub(crate) fn read(parts: &[&Body], edges: &[ContactEdge], around: bool) -> Self {
-        let groups: Vec<_> = edges.chunk_by(|a,b| a.part==b.part).collect();
-        let paths = solidcraft_kernel::map_on_threads(&groups, contact_workers(), |group| {
-            Self::read_group(parts,group,around)
-        });
-        let mut spans = Vec::new();
-        for (group,path) in groups.into_iter().zip(paths) {
-            spans.extend(path.unwrap_or_else(|| Self::read_group(parts,group,around)).0);
-        }
-        Self(spans)
-    }
-
-    fn read_group(parts: &[&Body], group: &[ContactEdge], around: bool) -> Self {
-        let mut spans = Vec::new();
-        let peak = std::cell::Cell::new(0.0);
-        let (runs,_,_) = root_runs(parts,group,around);
-            for (run,_) in runs {
-                for line in run {
-                    let mut span = Vec::new();
-                    for &(p,t) in &line.at {
-                        let found = normal(parts[line.below],line.support_face,p)
-                            .map(|n| (line.below,line.support_face,n));
-                        let station = node_on_seat(parts,&line,p,t,found,Some(&peak));
-                        if let Ok([a,b]) = station.legs {
-                            span.push([p.into(),a.into(),b.into()]);
-                        } else if !span.is_empty() {
-                            spans.push(std::mem::take(&mut span));
-                        }
-                    }
-                    if span.len()>=2 { spans.push(span); }
-                }
-            }
-        Self(spans)
-    }
-
-    pub(crate) fn mesh(&self, size: FilletSize, face: FilletFace) -> Option<Body> {
-        let [a,b] = fillet_legs(size,face);
-        if !a.is_finite() || !b.is_finite() || a<=0.0 || b<=0.0 { return None; }
-        let h = match face {
-            FilletFace::Flat => 0.0,
-            FilletFace::Concave { depth } => -depth,
-            FilletFace::Convex { height } => height,
-        };
-        let mut points = Vec::new();
-        let mut triangles = Vec::new();
-        for span in &self.0 {
-            if span.len()<2 { continue; }
-            let reverse = span[0][1].cross(span[0][2]).dot(span[1][0]-span[0][0])<0.0;
-            for (i,&[p,u,v]) in span.iter().enumerate() {
-                let left = u*a;
-                let right = v*b;
-                let chord = (right-left).normalized()?;
-                let foot = left-chord*left.dot(chord);
-                let rise = foot.normalized()?*h.clamp(-0.9*foot.len(),0.45*(right-left).len());
-                let index = u32::try_from(points.len()).ok()?;
-                points.extend([p,p+left,p+(left+right)*0.5+rise,p+right]);
-                if i==0 { continue; }
-                for k in 0..4 {
-                    let x = index+k;
-                    let y = index+(k+1)%4;
-                    let mut pair = [[x-4,y-4,y],[x-4,y,x]];
-                    if reverse { for tri in &mut pair { tri.swap(1,2); } }
-                    triangles.extend(pair);
-                }
-            }
-        }
-        if triangles.is_empty() { return None; }
-        solidcraft_kernel::mesh_body(&points,&triangles).ok()
-    }
 }
 
 /// A fillet's two legs: along the part below, then up the resting part's wall.

@@ -489,8 +489,8 @@ static FINISHES: [(Face, bool, &str, &str); 5] = [
 fn finish_icon(weld_type: WeldType, mark: &str) -> &'static str {
     match (weld_type, mark) {
         (WeldType::Fillet, "flat") => "weld_contour_fillet_flat",
-        // shortcut: blended toes on a fillet show the convex mark; upgrade with its own icon
-        (WeldType::Fillet, "convex" | "blended") => "weld_contour_fillet_convex",
+        (WeldType::Fillet, "convex") => "weld_contour_fillet_convex",
+        (WeldType::Fillet, "blended") => "weld_contour_fillet_blended",
         (WeldType::Fillet, "concave") => "weld_contour_fillet_concave",
         (WeldType::Fillet, _) => "weld_contour_fillet_none",
         (WeldType::Edge, "flat") => "weld_contour_edge_flat",

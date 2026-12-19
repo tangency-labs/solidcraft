@@ -180,9 +180,9 @@ impl Cut {
             Cut::Turn { .. } => {
                 let limit = limit.min(REACH);
                 let stride = self.step(0.25 * z).min(0.05);
-                let (mut lo, mut hi) = (0.0, 0.0);
+                let mut hi = 0.0;
                 while hi < limit {
-                    lo = hi;
+                    let mut lo = hi;
                     hi = (hi + stride).min(limit);
                     if past(hi) >= 0.0 {
                         for _ in 0..80 {

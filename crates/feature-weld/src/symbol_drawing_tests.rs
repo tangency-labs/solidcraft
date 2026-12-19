@@ -943,3 +943,30 @@ fn unequal_legs_and_plain_sizes_are_written_per_convention() {
         assert_eq!(depth.validate().is_ok(), kind.is_butt(), "{kind:?}");
     }
 }
+
+#[test]
+fn toes_blended_is_iso_s_sign_and_aws_s_convex_mark() {
+    let mut n = note();
+    n.arrow_side.as_mut().unwrap().contour = Some(Contour::ToesBlended);
+    let radii = |d: &Drawing| -> Vec<f64> {
+        d.items
+            .iter()
+            .flat_map(|i| match i {
+                Item::Stroke { path, .. } => path.as_slice(),
+                _ => &[],
+            })
+            .filter_map(|p| match p {
+                Seg2::Arc { radius, .. } => Some(*radius),
+                _ => None,
+            })
+            .collect()
+    };
+    let near = |got: Vec<f64>, want: &[f64]| got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9);
+    // ISO 2553:2019 Table 3 No. 4: two cups, a quarter of g = 3.5 round, and no convex arc
+    let iso = radii(&draw(&n, Convention::Iso2553_2019B));
+    assert!(near(iso.clone(), &[0.875, 0.875]), "{iso:?}");
+    // AWS A2.4 has no such sign: the convex face's mark, 1.5 g = 7.5 round
+    let aws = radii(&draw(&n, Convention::AwsA2_4_2020));
+    assert!(near(aws.clone(), &[7.5]), "{aws:?}");
+    assert!(n.text().unwrap().contains("toes blended smoothly"));
+}

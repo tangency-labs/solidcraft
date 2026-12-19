@@ -37,10 +37,15 @@
 //! the floor inside it. A gap between the parts is not filled: the weld stands on the top part's
 //! bottom face, and [`Plug::gap`] names the gap for a notice (Alexander, 26 Nov).
 //!
+//! Where nothing lies under the hole but the part below stands in it (a tab through its slot,
+//! reaching out past the bottom face), there is no floor: the fill is the clearance round the
+//! part, through the plate, flush or partly (Alexander, 19 Dec, F12).
+//!
 //! # Not covered
 //!
 //! A dome needs a top outline that is star-shaped about its centre ([`DomeRefusal::NotStar`]): an
-//! L-shaped slot is filled flush or partly, not convex or concave.
+//! L-shaped slot is filled flush or partly, not convex or concave. So is the ring round a part
+//! standing in the hole: a dome takes one outline ([`DomeRefusal::Holes`]).
 
 use std::f64::consts::FRAC_PI_2;
 
@@ -280,7 +285,8 @@ pub fn plug_weld(top: &Body, below: &Body, wall: usize, style: &PlugStyle) -> Re
     let tol = profiles::zone_tolerance()?;
 
     let hole = find_hole(top, below, wall, tol)?;
-    let gap = floor_under(top, below, &hole, tol)?;
+    // (a part standing in the hole is no floor: the fill goes through the plate round it)
+    let gap = if hole.standing { 0.0 } else { floor_under(top, below, &hole, tol)? };
 
     // the fill by the walls: the hole's faces and two caps, sewn
     let others: Vec<usize> = (0..top.face_count()).filter(|f| !hole.faces.contains(f)).collect();
@@ -291,7 +297,8 @@ pub fn plug_weld(top: &Body, below: &Body, wall: usize, style: &PlugStyle) -> Re
     if sewn.open_edge_count()? > 0 {
         return Err(PlugRefusal::NotClosed);
     }
-    let mut fill = sewn;
+    // the clearance round a part standing in the hole (F12 ruling, 19 Dec)
+    let mut fill = if hole.standing { solidcraft_kernel::boolean(&sewn, below, BoolOp::Cut)?.ok_or(PlugRefusal::NotClosed)? } else { sewn };
 
     let thickness = hole.thickness;
     let level = match style.fill {
@@ -314,7 +321,14 @@ pub fn plug_weld(top: &Body, below: &Body, wall: usize, style: &PlugStyle) -> Re
         PlugFace::Concave { depth, shape } => {
             // a prism of the weld's top outline, its lower face domed down, taken out of the fill
             let face = square_face_at(&fill, hole.up, hole.at, level)?.ok_or(PlugRefusal::NoTopFace)?;
-            let outline = face_loops(&fill, face).into_iter().next().ok_or(PlugRefusal::NoTopFace)?;
+            let loops = face_loops(&fill, face);
+            // shortcut: the ring round a part standing up through the face (F12) takes no dish, as
+            // the convex face's dome refuses it: a dish cut from the outer outline would dip
+            // lopsided, deepest at the part; upgrade with a crown swept round the ring
+            if loops.len() > 1 {
+                return Err(PlugRefusal::Dome(DomeRefusal::Holes));
+            }
+            let outline = loops.into_iter().next().ok_or(PlugRefusal::NoTopFace)?;
             let tool = profiles::extrude_curves(&curves(&fill, &outline)?, hole.up, thickness, true)?;
             let low = square_face_at(&tool, hole.up, hole.at, level)?.ok_or(PlugRefusal::NoTopFace)?;
             let dished = domed(&tool, low, depth, shape)?;
@@ -364,6 +378,9 @@ struct Hole {
     /// The way up, out of the part below, and a point of the bottom loop.
     up: [f64; 3],
     at: [f64; 3],
+    /// The part below stands in the hole (a tab in its slot) rather than under it: the fill is the
+    /// clearance round it, through the plate.
+    standing: bool,
 }
 
 /// The hole of the top part `t` that face `picked` belongs to, opening onto a face that faces the
@@ -404,7 +421,10 @@ fn holes_over(t: &Body, b: &Body, picked: Option<usize>, tol: f64) -> Result<Vec
                     break;
                 }
             }
-            let Some(at) = under else { continue };
+            // none: maybe a part stands in the hole (a tab in its slot, F12), checked once its top is
+            // found; until then a hole that fails is passed over, as before
+            let standing = under.is_none();
+            let Some(at) = under.or(bottom_loop.first().and_then(|&e| edge_middle(t, e).ok())) else { continue };
             // A flat face square to the weld with a hole in it is a stop: the top, or a step inside
             // the hole (a counterbore's). The part's outside is everything reached from the faces
             // round the bottom face without crossing a stop; the hole is everything reached from
@@ -456,18 +476,18 @@ fn holes_over(t: &Body, b: &Body, picked: Option<usize>, tol: f64) -> Result<Vec
             }
             if faces.iter().any(|f| outside.contains(f)) {
                 match picked {
-                    Some(face) => return Err(PlugRefusal::NotAHole { face }),
-                    None => continue,
+                    Some(face) if !standing => return Err(PlugRefusal::NotAHole { face }),
+                    _ => continue,
                 }
             }
             let [top] = stops[..] else {
-                if picked.is_some() {
+                if picked.is_some() && !standing {
                     return Err(PlugRefusal::NoTopFace);
                 }
                 continue;
             };
             let Some(thickness) = t.face_square_level(top, v3(up), v3(at))?.map(|l| l.level) else {
-                if picked.is_some() {
+                if picked.is_some() && !standing {
                     return Err(PlugRefusal::NoTopFace);
                 }
                 continue;
@@ -476,16 +496,40 @@ fn holes_over(t: &Body, b: &Body, picked: Option<usize>, tol: f64) -> Result<Vec
             if thickness <= tol {
                 continue;
             }
+            // (a kernel failure there reads as not standing, so it hides no other hole)
+            if standing && !stands_in(t, b, bottom_loop, up, at, thickness, tol).unwrap_or(false) {
+                continue;
+            }
             let top_loop = face_edges
                 .get(top)
                 .map_or(Vec::new(), |es| es.iter().copied().filter(|&e| edge_faces(t, e).iter().any(|g| faces.contains(g))).collect());
-            found.push(Hole { bottom, bottom_loop: bottom_loop.clone(), faces, top, top_loop, thickness, up, at });
+            found.push(Hole { bottom, bottom_loop: bottom_loop.clone(), faces, top, top_loop, thickness, up, at, standing });
             if picked.is_some() {
                 return Ok(found);
             }
         }
     }
     Ok(found)
+}
+
+/// Whether `b` stands in the hole whose bottom loop is `bottom_loop` (a tab in its slot, F12): it
+/// reaches out past the bottom face, down, and shares volume with the hole's prism up to the top
+/// face. shortcut: a failed intersection reads as no shared volume, like weld_build's shared
+/// volume; upgrade if a tab is ever missed so.
+fn stands_in(t: &Body, b: &Body, bottom_loop: &[usize], up: [f64; 3], at: [f64; 3], thickness: f64, tol: f64) -> Result<bool> {
+    let bounds = b.exact_bounds()?;
+    let (lo, hi): ([f64; 3], [f64; 3]) = (bounds.min.into(), bounds.max.into());
+    // the lowest and highest corners of the box round `b` along `up`, from the bottom face
+    let low: f64 = (0..3).map(|i| ((if up[i] > 0.0 { lo[i] } else { hi[i] }) - at[i]) * up[i]).sum();
+    let high: f64 = (0..3).map(|i| ((if up[i] > 0.0 { hi[i] } else { lo[i] }) - at[i]) * up[i]).sum();
+    // a tab proud of the top too is read from the side it reaches farther out of, so its slot is
+    // listed once (TS05)
+    if low >= -tol || high - thickness > -low {
+        return Ok(false);
+    }
+    let prism = profiles::extrude_curves(&curves(t, bottom_loop)?, up, thickness, true)?;
+    let common = solidcraft_kernel::boolean(&prism, b, BoolOp::Intersect).ok().flatten();
+    Ok(common.is_some_and(|c| c.volume_at(1e-9).unwrap_or(0.0) > tol))
 }
 
 /// The gap under the hole, once the floor is found flat, square and holding the whole bottom loop.

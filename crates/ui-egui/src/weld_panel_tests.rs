@@ -723,6 +723,10 @@ fn weld_symbol_full_penetration_keeps_contour_side_and_tail() {
     assert_eq!(side.contour, None);
     state.face = Face::Flat;
     assert_eq!(symbol::record(&state).unwrap().other_side.unwrap().contour, Some(Contour::Flush));
+    // blended toes: ISO 2553:2019 Table 3 No. 4's own sign over the groove's face
+    (state.face, state.blend_toes) = (Face::Convex, true);
+    assert_eq!(symbol::record(&state).unwrap().other_side.unwrap().contour, Some(Contour::ToesBlended));
+    state.blend_toes = false;
     assert_eq!(record.tail.as_deref(), Some("135"));
     state.pick_type(WeldType::Tack);
     // A tack weld is the ISO 2553 basic symbol: no elementary symbol on either side, "tack" in the tail.

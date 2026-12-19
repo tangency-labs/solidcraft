@@ -14,8 +14,11 @@
 //!
 //! Where the tie comes from:
 //! - Fillet, butt, edge and tack welds on a joint picked as two faces: the joint found again
-//!   between the two parts ([`joint_of`]), cut to the weld's stretch. None when it is no longer
-//!   found, or a part its picks name is gone.
+//!   between the two parts ([`joint_of`]), cut to the weld's stretch. A butt weld picked on its
+//!   groove's walls (no joint's own faces): the seam between the plates on the arrow side, in the
+//!   middle of the gap (`groove_seam`), one tie for the weld; no seam read, the saved point.
+//!   None when the parts are farther apart than the weld bridges, or a part its picks name is
+//!   gone.
 //! - Seam welds: their path on the sheet they are picked on, its middle piece where it turns
 //!   ([`seam_run`]), leader out of that sheet. A stake weld's path lies over its web's middle, not
 //!   where the sheet was clicked.
@@ -29,7 +32,7 @@ use solidcraft_kernel::{Body, Result};
 use crate::symbol_place as place;
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_build::seam_run;
-use crate::weld_joints::{DEFAULT_REACH_MM, joint_group, joint_of};
+use crate::weld_joints::{DEFAULT_REACH_MM, FoundJoint, JointKind, find_joints, joint_group, joint_of};
 
 /// The farthest an elbow may sit from its arrow, mm.
 pub const MAX_OFFSET_MM: f64 = 1.0e6;
@@ -230,16 +233,28 @@ fn joint_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Option<
     let Some((group, _)) = joint_group(&settings.weld_type) else {
         return Ok(saved());
     };
-    let two = settings.picks.get(group).and_then(|p| match p.as_slice() {
-        [a, b] if a.face.is_some() && b.face.is_some() => Some([a, b]),
-        _ => None,
-    });
-    let Some([a, b]) = two else {
-        return Ok(saved());
-    };
     let part = |pick: &WeldPick| pick.body.as_deref().and_then(|name| parts.iter().find(|(n, _)| *n == name).map(|(_, body)| *body));
-    let (Some(pa), Some(pb)) = (part(a), part(b)) else {
-        return Ok(None);
+    let (pa, pb, from, to) = match settings.picks.get(group).map_or(&[][..], Vec::as_slice) {
+        [a, b] if a.face.is_some() && b.face.is_some() => {
+            let (Some(pa), Some(pb)) = (part(a), part(b)) else {
+                return Ok(None);
+            };
+            (pa, pb, a.face, b.face)
+        }
+        // a groove picked on one plate's face (one click): the other plate as its builder takes
+        // it, the point of it nearest the click standing for its pick
+        [a] if settings.weld_type == "butt" && a.face.is_some() => {
+            let Some(pa) = part(a) else {
+                return Ok(None);
+            };
+            // (a pick its builder cannot read: the saved point, as for no plate found)
+            let other = crate::weld_build::groove_other_plate(settings, parts).ok().flatten().and_then(|(i, to)| parts.get(i).map(|&(_, pb)| (pb, to)));
+            let Some((pb, to)) = other else {
+                return Ok(saved());
+            };
+            (pa, pb, a.face, Some(to))
+        }
+        _ => return Ok(saved()),
     };
     // the usual reach first, then as far as the weld bridges (a V on a strip: 22 mm), as the weld
     // tool looks: searched that far at once, a thin plate's far edges read as joints too
@@ -248,18 +263,80 @@ fn joint_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Option<
     if joint.is_none() && wide > DEFAULT_REACH_MM {
         joint = joint_of(settings, [pa, pb], wide)?;
     }
-    let Some(joint) = joint else {
-        return Ok(None);
+    let joint = match joint {
+        Some(joint) => joint,
+        // parts farther apart than the weld bridges, as its builder reads them
+        None if crate::weld_build::within_gap(settings, [pa, pb], "a weld").is_err() => return Ok(None),
+        // picks that are not the joint's own two faces (a groove picked on its walls, as the weld
+        // tool takes them, F10): the seam between the plates, in the middle of the gap; else the
+        // saved point, as one face picked
+        None => {
+            let mut seam = groove_seam(settings, [pa, pb], DEFAULT_REACH_MM)?;
+            if seam.is_none() && wide > DEFAULT_REACH_MM {
+                seam = groove_seam(settings, [pa, pb], wide)?;
+            }
+            match (seam, from, to) {
+                (Some(seam), Some(from), Some(to)) => mid_gap(seam, from, to),
+                _ => return Ok(saved()),
+            }
+        }
     };
     let across = settings.side == "other" && !settings.both_sides;
     let side = if across { joint.air.map(|v| -v) } else { joint.air };
     Ok(Tie::new(joint.path, side))
 }
 
+/// Lengths and gaps this close count as the same, mm (as the builder tells a square gap's sides).
+const SAME_MM: f64 = 0.1;
+
+/// The seam a butt weld picked on its groove's walls runs along (F10): of the straight flush
+/// joints between `parts` within `reach`, the longest (the groove's length, not a plate's end
+/// across its thickness), then the widest open (a V opens widest on its arrow side), then the
+/// upper by Z, X, Y (a square gap's arrow side, as the builder reads it). None for another weld,
+/// one that saved which of several runs it is on (`contact`: never moved onto another), or no
+/// such joint.
+/// shortcut: one groove between the two parts; take the seam nearest the picks if two plates
+/// with two grooves between them show the symbol on the wrong one.
+fn groove_seam(settings: &WeldSettings, parts: [&Body; 2], reach: f64) -> Result<Option<FoundJoint>> {
+    if settings.weld_type != "butt" || settings.contact.is_some() {
+        return Ok(None);
+    }
+    let runs: Vec<FoundJoint> = find_joints(parts, reach)?.into_iter().filter(|j| j.arc.is_none() && j.kind == JointKind::Flush).collect();
+    let length = |j: &FoundJoint| place::length([0, 1, 2].map(|k| j.path[1][k] - j.path[0][k]));
+    let open = |j: &FoundJoint| (j.gap[0] + j.gap[1]) / 2.0;
+    let longest = runs.iter().map(length).fold(0.0, f64::max);
+    let long = |j: &FoundJoint| length(j) >= longest - SAME_MM;
+    let widest = runs.iter().filter(|&j| long(j)).map(open).fold(f64::NEG_INFINITY, f64::max);
+    let up = |j: &FoundJoint| [2, 0, 1].map(|k| j.air[k]);
+    Ok(runs.into_iter().filter(|j| long(j) && open(j) >= widest - SAME_MM).max_by(|x, y| {
+        let (u, v) = (up(x), up(y));
+        (0..3).find(|&k| (u[k] - v[k]).abs() > SAME_MM).map_or(std::cmp::Ordering::Equal, |k| u[k].total_cmp(&v[k]))
+    }))
+}
+
+/// Flush `joint`'s path moved from part 0's edge across to the middle of the gap at each end,
+/// toward `to` (the other wall's pick) from `from` (the first's). As found where no side tells.
+fn mid_gap(mut joint: FoundJoint, from: [f64; 3], to: [f64; 3]) -> FoundJoint {
+    let [a, b] = joint.path;
+    let (d, n) = ([0, 1, 2].map(|k| b[k] - a[k]), joint.air);
+    let c = [d[1] * n[2] - d[2] * n[1], d[2] * n[0] - d[0] * n[2], d[0] * n[1] - d[1] * n[0]];
+    let (l, toward) = (place::length(c), (0..3).map(|k| (to[k] - from[k]) * c[k]).sum::<f64>());
+    if !(l.is_finite() && l > 1e-9 && toward.is_finite() && toward.abs() > 1e-9) || joint.gap.iter().any(|g| !g.is_finite()) {
+        return joint;
+    }
+    let s = toward.signum() / l;
+    for (end, gap) in joint.path.iter_mut().zip(joint.gap) {
+        *end = std::array::from_fn(|k| end[k] + c[k] * s * gap / 2.0);
+    }
+    joint
+}
+
 /// Where the joint of a weld with `settings` is now, `parts` the model's parts as placed now (as
 /// for [`crate::weld_build::build_weld`]: a groove picked on one plate finds the other among
-/// them). None when the weld's joint is no longer found, a part its picks name is gone, or the
-/// weld saved no point at all.
+/// them). A groove picked on its walls is tied to the seam between its plates, mid-gap, so its
+/// arrow slides along the weld like any other; at its saved point only where no seam is read.
+/// None when its parts are farther apart than the weld bridges, a part its picks name is gone,
+/// or the weld saved no point at all.
 ///
 /// # Errors
 /// The kernel's failure reading a face or an edge while finding the joint.

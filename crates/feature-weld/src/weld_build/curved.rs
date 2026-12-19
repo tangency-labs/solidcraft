@@ -11,7 +11,7 @@ use solidcraft_geom::Vec3Geom as _;
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{Body, KernelError, PointClass, map_on_threads};
-use solidcraft_weld_curved::{Cover, Ends, Finish, Joint, Refusal, Sewn, Size, fillet_sewn_ended};
+use solidcraft_weld_curved::{Cover, Ends, Finish, HOLLOW_LEFT, Joint, Refusal, Sewn, Size, fillet_sewn_ended};
 
 use super::contact::{JointRun, ModelSnapshot, WeldTask, contact_edges, joint_runs, snapshot};
 use super::{BuiltWeld, Result, TOUCH, WeldNotice, fillet_face, fillet_runs_closed, fillet_size, picked, wants_passes};
@@ -312,6 +312,7 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<Joint
     beads.sort_by_key(|((i, ..), _)| *i);
 
     let (mut bodies, mut uncut): (Vec<Body>, Vec<String>) = (Vec::new(), Vec::new());
+    let mut left_in_hollow = false;
     for ((_, r, sewn), cut) in beads {
         let Some(bead) = cut.flatten() else {
             // the cut stopped: the bead as it was shown
@@ -319,9 +320,10 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<Joint
             bodies.extend(sewn.bead.bodies.iter().cloned());
             continue;
         };
-        if let Some(why) = bead.notices.iter().find(|n| n.starts_with("not cut at part") || n.contains("hollow could not be closed")) {
+        if let Some(why) = bead.notices.iter().find(|n| n.starts_with("not cut at part")) {
             uncut.push(format!("{} ({why})", r.name));
         }
+        left_in_hollow |= bead.notices.iter().any(|n| n.starts_with(HOLLOW_LEFT));
         bodies.extend(bead.bodies);
     }
     let joining = web_time::Instant::now();
@@ -345,7 +347,18 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<Joint
     if !uncut.is_empty() {
         notices.push(format!("Not cut off everywhere at the other parts: {}.", uncut.join(", ")));
     }
+    if left_in_hollow {
+        let open: Vec<&str> = joint.joint.covers.iter().zip(parts).filter(|(cover, _)| cover.left_open()).map(|(_, part)| part.0).collect();
+        notices.extend(hollow_notice(&open));
+    }
     Ok(BuiltWeld { bodies, notices: notices.into_iter().map(WeldNotice::Curved).collect() })
+}
+
+/// The one line told where beads run into the hollow of parts (`open`, by name) that could not be
+/// closed: what lies in it stays. The kernel's refusal is not told (F8: its whole Delete Face
+/// message was, once for every root of the joint).
+pub(super) fn hollow_notice(open: &[&str]) -> Option<String> {
+    (!open.is_empty()).then(|| format!("Beads are not cut away inside the hollow of {}.", open.join(", ")))
 }
 
 /// The beads as whole shapes: the ones that touch (one root's bead going on into the next round a
