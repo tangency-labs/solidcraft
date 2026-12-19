@@ -449,42 +449,60 @@ pub fn knots_fixup_would_move(knots: &[f64], tol2d: f64) -> Option<[f64; 2]> {
 /// pair, and one outside the knots' range falls in none.
 #[must_use]
 pub fn knot_insertion_fixup_would_move(knots: &[f64], t: f64, tol2d: f64) -> Option<[f64; 2]> {
-    let (Some(&u0), Some(&u1)) = (knots.first(), knots.last()) else {
-        return None;
-    };
-    let (tol2d, zero) = (tol2d.abs(), scaled_zero2(&u0, &u1));
-    let moves = |pair: &[f64; 2]| !knots_already_fixed(pair, tol2d, zero);
-    let at = knots.partition_point(|&u| u <= t);
-    let split = [
-        knots.get(at.checked_sub(1)?).copied()?,
-        knots.get(at).copied()?,
-    ];
-    let [a, b] = split;
-    if a.to_bits() == t.to_bits() {
-        return None;
-    }
-    if let Some(pair) = [[a, t], [t, b]].into_iter().find(moves) {
-        return Some(pair);
-    }
-    if knots_already_fixed(knots, tol2d, zero) {
-        return None;
-    }
-    // A short pair can push its lower neighbour down too late to affect the
-    // station until a later copy. Follow the actual fix-up to a fixed point.
-    // Bound the work on a rail that cannot settle. Exhausting the budget is
-    // not proof of stability: report the pair that still needs repair.
-    let mut with = knots.to_vec();
-    with.insert(at, t);
-    for _ in 0..with.len() {
-        if fixup_knot_vector_observed(&mut with, tol2d) {
+    knot_insertion_check(knots, tol2d)(t)
+}
+
+/// Check several proposed stations against one unchanged rail. A fixed
+/// knot vector needs only the two neighbours of each proposed station.
+/// Borrowing the slice keeps this result valid until the rail is edited.
+pub fn knot_insertion_check(knots: &[f64], tol2d: f64) -> impl Fn(f64) -> Option<[f64; 2]> + '_ {
+    let tol2d = tol2d.abs();
+    let zero = knots
+        .first()
+        .zip(knots.last())
+        .map(|(a, b)| scaled_zero2(a, b));
+    let fixed = zero.is_some_and(|z| knots_already_fixed(knots, tol2d, z));
+    move |t| {
+        let zero = zero?;
+        let moves = |pair: &[f64; 2]| !knots_already_fixed(pair, tol2d, zero);
+        let at = knots.partition_point(|&u| u <= t);
+        let split = [
+            knots.get(at.checked_sub(1)?).copied()?,
+            knots.get(at).copied()?,
+        ];
+        let [a, b] = split;
+        if a.to_bits() == t.to_bits() {
             return None;
         }
-        let moved = *with.get(at)?;
-        if moved.to_bits() != t.to_bits() {
-            return Some(if moved < t { [t, b] } else { [a, t] });
+        if let Some(pair) = [[a, t], [t, b]].into_iter().find(moves) {
+            return Some(pair);
         }
+        if fixed {
+            return None;
+        }
+        // A short pair can push its lower neighbour down too late to affect the
+        // station until a later copy. Follow the actual fix-up to a fixed point.
+        // Bound the work on a rail that cannot settle. Exhausting the budget is
+        // not proof of stability: report the pair that still needs repair.
+        let mut with = knots.to_vec();
+        with.insert(at, t);
+        for _ in 0..with.len() {
+            // Observe the pair at the instant of repair. A prior spread can
+            // change either neighbour during this very pass.
+            let mut cause = None;
+            if repair_knots(&mut with, tol2d, true, |a, b| {
+                if cause.is_none() && (a.to_bits() == t.to_bits() || b.to_bits() == t.to_bits()) {
+                    cause = Some([a, b]);
+                }
+            }) {
+                return None;
+            }
+            if with.get(at)?.to_bits() != t.to_bits() {
+                return cause;
+            }
+        }
+        knots_fixup_would_move(&with, tol2d)
     }
-    knots_fixup_would_move(&with, tol2d)
 }
 
 /// [`fixup_knot_vector`] on the knots of `c` (and, with `collect_source`, whether its
@@ -516,6 +534,15 @@ fn fixup_knot_vector_impl(knots: &mut [f64], tol2d: f64, collect_source: bool) -
 /// The fix-up itself, run on every knot vector ([`fixup_knot_vector_impl`] skips it
 /// where it would write nothing new).
 fn fixup_knot_vector_full(knots: &mut [f64], tol2d: f64, collect_source: bool) -> bool {
+    repair_knots(knots, tol2d, collect_source, |_, _| {})
+}
+
+fn repair_knots(
+    knots: &mut [f64],
+    tol2d: f64,
+    collect_source: bool,
+    mut observe: impl FnMut(f64, f64),
+) -> bool {
     let mut unchanged = true;
     let tol2d = tol2d.abs();
     let n_kts = knots.len();
@@ -538,6 +565,9 @@ fn fixup_knot_vector_full(knots: &mut [f64], tol2d: f64, collect_source: bool) -
         let delta = b - a; // no fabs(): non-decreasing
         if delta < scaled_zero {
             // Same (multiple) knot.
+            if a.to_bits() != b.to_bits() {
+                observe(a, b);
+            }
             mult += 1;
             if let Some(slot) = knots.get_mut(i + 1) {
                 if collect_source {
@@ -562,6 +592,7 @@ fn fixup_knot_vector_full(knots: &mut [f64], tol2d: f64, collect_source: bool) -
         };
         let delta = b - a;
         if delta < tol2d {
+            observe(a, b);
             // Not meant to be the same, but too close: spread away from the midpoint,
             // keeping the start and end knots.
             if i < 1 {
@@ -3013,7 +3044,11 @@ mod tests {
             let mut with = vec![0.0, 0.0, near - short, near, station, 1.0, 1.0];
             fixup_knot_vector(&mut with, tol);
             assert_eq!(with[4].to_bits() != station.to_bits(), moved, "{short}");
-            let named = moved.then_some([near, station]);
+            let pushed = f64::midpoint(near - short, near) + tol * 1.01 / 2.;
+            let named = moved.then_some([pushed, station]);
+            if moved {
+                assert!(station - pushed < tol);
+            }
             assert_eq!(knot_insertion_fixup_would_move(&held, station, tol), named);
         }
     }
@@ -3034,7 +3069,7 @@ mod tests {
             assert_eq!(with[3] < mid, moved);
             assert_eq!(
                 knot_insertion_fixup_would_move(&knots, mid, tol),
-                moved.then_some([mid, hi])
+                moved.then_some([mid, f64::midpoint(hi, next) - tol * 1.01 / 2.])
             );
         }
     }
@@ -3053,7 +3088,7 @@ mod tests {
         let pushed = 0.5 + 1.3e-8;
         assert_eq!(
             knot_insertion_fixup_would_move(&held, pushed, tol),
-            Some([0.5, pushed])
+            Some([f64::midpoint(0.5 - 1e-9, 0.5) + tol * 1.01 / 2., pushed])
         );
     }
 
