@@ -803,7 +803,7 @@ impl ContactGeometry {
     /// The diagonal of the box the bodies fill in `s`: past it, a part moving in a straight
     /// line meets nothing it has not met.
     pub(super) fn reach(&self, s: &Session) -> Result<f64> {
-        Ok(self.bounds(s)?.size().len())
+        Ok(self.bounds(&s.doc)?.size().len())
     }
 
     /// The frame placements and broad-phase pair checks at a motion sample.
@@ -814,10 +814,6 @@ impl ContactGeometry {
     /// How many pairs of set members are checked against each other.
     pub(super) fn pair_count(&self) -> usize {
         self.pairs.iter().map(|(_, _, a, b)| member_pair(&a.0, &b.0)).collect::<BTreeSet<_>>().len()
-    }
-
-    fn frame(body: &CachedBody, s: &Session) -> Result<Mat> {
-        Self::frame_in(body, &s.doc)
     }
 
     /// Where `body` stands in the world of `doc`: [`path_frame`] of its path and offset. It
@@ -841,10 +837,10 @@ impl ContactGeometry {
         p.iter().flatten().zip(q.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-9)
     }
 
-    fn bounds(&self, s: &Session) -> Result<Aabb3> {
+    fn bounds(&self, doc: &Document) -> Result<Aabb3> {
         let mut bounds = Aabb3::EMPTY;
         for body in &self.bodies {
-            let frame = Self::frame(body, s)?;
+            let frame = Self::frame_in(body, doc)?;
             for point in &body.mesh.positions {
                 bounds.add(apply_point(&frame, *point));
             }
@@ -856,12 +852,12 @@ impl ContactGeometry {
     /// through another between two, however far its joints carry it), and how many the sampling and
     /// transform budgets allow. A drive spaces its positions by how far the pairs really move
     /// ([`ContactGeometry::stretch_share`]), never closer than this.
-    pub(super) fn samples_within(&self, start: &Session, end: &Session) -> Result<(usize, usize)> {
+    pub(super) fn samples_within(&self, start: &Session, end: &Document) -> Result<(usize, usize)> {
         let start_doc = start.doc.active_assembly();
-        let end_doc = end.doc.active_assembly();
+        let end_doc = end.active_assembly();
         let a = joints::joint_values(&start_doc.assembly);
         let b = joints::joint_values(&end_doc.assembly);
-        let bounds = self.bounds(start)?.union(&self.bounds(end)?);
+        let bounds = self.bounds(&start.doc)?.union(&self.bounds(end)?);
         let state = start.model.state();
         let (mut linear, mut angular, mut radius) = (0.0, 0.0, 0.0_f64);
         for joint in start_doc.assembly.joints.iter().filter(|j| !j.suppressed) {
@@ -1139,7 +1135,12 @@ impl ContactGeometry {
 
     /// Where `s` places each body.
     pub(super) fn frames(&self, s: &Session) -> Result<Vec<Mat>> {
-        self.bodies.iter().map(|b| Self::frame(b, s)).collect()
+        self.frames_in(&s.doc)
+    }
+
+    /// Where the design `doc` places each body.
+    pub(super) fn frames_in(&self, doc: &Document) -> Result<Vec<Mat>> {
+        self.bodies.iter().map(|b| Self::frame_in(b, doc)).collect()
     }
 
     /// Body `i` placed by `frames`, made once per check.

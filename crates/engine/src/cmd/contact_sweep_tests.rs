@@ -1083,6 +1083,85 @@ fn a_level_part_carried_round_a_circle_into_its_base_between_two_samples() {
     }
 }
 
+/// A parallelogram linkage: two cranks 100 long hang from (0, 0, 100) and (0, 40, 100) on a grounded
+/// base and turn about x, carrying a coupler 20 x 60 x 20 level round a circle, 10 above the base's
+/// plate, toward a wall of the base across y at `wall`. The coupler and the base are a contact set.
+fn parallelogram_toward_a_wall(wall: f64) -> Session {
+    let mut s = Session::default();
+    part(
+        &mut s,
+        "Base",
+        &[block([-20.0, -100.0, -50.0], [20.0, 200.0, -30.0], "new"), block([-20.0, wall, -30.0], [20.0, wall + 10.0, 40.0], "join")],
+    );
+    part(&mut s, "Coupler", &[block([-10.0, -10.0, -20.0], [10.0, 50.0, 0.0], "new")]);
+    part(&mut s, "Crank", &[block([-1.0, -1.0, 20.0], [1.0, 1.0, 22.0], "new")]);
+    part(&mut s, "Rocker", &[block([-1.0, 39.0, 20.0], [1.0, 41.0, 22.0], "new")]);
+    let base = occurrence(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    for (name, a, b, p) in [
+        ("Joint", "Base", "Crank", [0.0, 0.0, 100.0]),
+        ("Crank pin", "Crank", "Coupler", [0.0, 0.0, 0.0]),
+        ("Rocker pin", "Coupler", "Rocker", [0.0, 40.0, 0.0]),
+        ("Rocker", "Base", "Rocker", [0.0, 40.0, 100.0]),
+    ] {
+        let at = |o: &str| json!({"occurrence": o, "point": p, "z": [1, 0, 0]});
+        let made = run(&mut s, "joint.create", json!({"type": "revolute", "a": at(a), "b": at(b), "flip": true, "name": name}));
+        assert_eq!(made["conflicts"].as_array().map(Vec::len), Some(0), "{made}");
+    }
+    run(&mut s, "contact.create", json!({"occurrences": ["Base", "Coupler"]}));
+    s
+}
+
+/// The design `joint.drive` of the parallelogram's crank to `value` leaves, as JSON, and the reply.
+fn driven(s: &mut Session, value: &str) -> (String, Value) {
+    let reply = run(s, "joint.drive", json!({"joint": "Joint", "value": value}));
+    (s.doc.to_json(), reply)
+}
+
+/// A drive with contact sets on finds where its joints end by placing the design there and putting it
+/// back: no copy of the session is made for it, and the design is copied once fewer.
+#[test]
+fn a_drive_finds_where_its_joints_end_without_a_copy_of_the_session() {
+    let mut s = parallelogram_toward_a_wall(150.0);
+    crate::tests::doc_copies::take();
+    let (_, reply) = driven(&mut s, "20 deg");
+    assert!(reply["stopped_by_contact"].is_null(), "{reply}");
+    // Placed at the start, then at the end and back (the design the end is kept in is shared, so it
+    // is copied for the way back): a copy of the session placed at the end made one more.
+    assert_eq!(crate::tests::doc_copies::take(), 2);
+}
+
+/// The end a drive finds is the one the design has when it is driven: the coupler, made 5 longer
+/// toward the wall between two drives, stops on it 5 sooner; and a drive that ends clear of the wall
+/// places the parallelogram as a drive with contact sets off does.
+#[test]
+fn a_drive_after_its_linkage_changes_ends_where_the_changed_linkage_does() {
+    let mut s = parallelogram_toward_a_wall(60.0);
+    let angle = |s: &Session| s.doc.assembly.joints.iter().find(|j| j.name == "Joint").unwrap().values[0];
+    // The coupler's end, 50 + `reach` along y, meets the wall at 60 where 100 sin a = 10 - reach.
+    for reach in [0.0, 5.0] {
+        if reach > 0.0 {
+            run(&mut s, "joint.drive", json!({"joint": "Joint", "value": "0 deg"}));
+            run(&mut s, "component.activate", json!({"component": "Coupler"}));
+            let (command, p) = block([-10.0, 50.0, -20.0], [10.0, 50.0 + reach, 0.0], "join");
+            run(&mut s, command, p);
+            run(&mut s, "component.activate", json!({"component": 0}));
+        }
+        let (_, reply) = driven(&mut s, "40 deg");
+        let hand = ((10.0 - reach) / 100.0_f64).det_asin();
+        assert!(reply["stopped_by_contact"].is_object(), "{reply}");
+        assert!(angle(&s) <= hand && hand - angle(&s) < 1e-5, "{reach}: {} by hand {}", angle(&s).to_degrees(), hand.to_degrees());
+    }
+    let mut off = s.scratch();
+    run(&mut off, "contact.enable_sets", json!({"enabled": false}));
+    for t in [&mut s, &mut off] {
+        driven(t, "-30 deg");
+    }
+    assert_eq!(angle(&s).to_bits(), angle(&off).to_bits());
+    let placed = |s: &Session| s.doc.occurrences.iter().map(|o| (o.id, format!("{:?}", o.transform))).collect::<Vec<_>>();
+    assert_eq!(placed(&s), placed(&off));
+}
+
 // ---- Pairs of bodies held still between two checks (#28207) ----
 // A cached answer must match a fresh measurement, including the work budget.
 
@@ -1095,7 +1174,7 @@ fn old_placed(g: &ContactGeometry, s: &Session) -> Result<Vec<Mesh>> {
     g.bodies
         .iter()
         .map(|body| {
-            let frame = ContactGeometry::frame(body, s)?;
+            let frame = ContactGeometry::frame_in(body, &s.doc)?;
             let positions = body.mesh.positions.iter().map(|p| apply_point(&frame, *p)).collect();
             Ok(Mesh { positions, triangles: body.mesh.triangles.clone(), ..Mesh::default() })
         })
@@ -1545,7 +1624,7 @@ fn checks_of(s: &mut Session, joint: &str, value: f64) -> (usize, usize, Value) 
     let mut end = s.scratch();
     run(&mut end, "contact.enable_sets", json!({"enabled": false}));
     run(&mut end, "joint.drive", json!({"joint": joint, "value": value}));
-    let (even, _) = super::ContactGeometry::new(s).unwrap().samples_within(s, &end).unwrap();
+    let (even, _) = super::ContactGeometry::new(s).unwrap().samples_within(s, &end.doc).unwrap();
     use crate::cmd::motion::contact_sweep::counts;
     counts::take_checked();
     let r = run(s, "joint.drive", json!({"joint": joint, "value": value}));
