@@ -9,6 +9,7 @@
 //! |----------------------------------|---------------------------------------------------|
 //! | [`Curve::length_bound`]          | a line, a circular arc, a B-spline (rational or not) |
 //! | [`Curve::proved_length_at_most`] | the enclosure above, settled rather than narrowed |
+//! | [`bspline_centroid_enclosure`]   | certified arc-length centroid box of a B-spline   |
 //!
 //! **Settling a limit.** [`Curve::proved_length_at_most`] asks the same enclosure whether the
 //! length is at most a limit, and it stops as soon as the pieces settle that: an enclosure whose
@@ -82,6 +83,7 @@
 
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::curve::CurveFailure;
+use crate::error::query::QueryFailure;
 use crate::error::{Failure, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::vector3d::Vec3;
@@ -91,6 +93,7 @@ use crate::math::PI;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
 use crate::surface::side::Bracket;
+use cad_geom::interval::{norm3_upper, round_up, Ivl};
 
 mod quadratic;
 
@@ -452,6 +455,8 @@ pub(crate) struct Span {
     /// The span's first control point `P_0`, Euclidean, which the difference form is taken
     /// from.
     origin: Vec3,
+    /// Per-component rounding of `origin` (`gamma_1 |origin_k|` when `w0 != 1`, zero otherwise).
+    origin_err: Vec3,
     /// The knots `t_(j-p+1) ..= t_(j+p)`.
     knots: Vec<f64>,
     /// The knot span `[t_j, t_(j+1)]`: a piece within it is blossomed to the rounding bound.
@@ -547,9 +552,23 @@ impl Span {
         if !(w_min.is_finite() && w_min > 0.0) {
             return Err(bad());
         }
+        let origin = Vec3::new(c0.x / w0, c0.y / w0, z(&c0) / w0);
+        if !(origin.x.is_finite() && origin.y.is_finite() && origin.z.is_finite()) {
+            return Err(SolidError::query(OP, QueryFailure::BoundOverflows));
+        }
+        let origin_err = if rational && w0 != 1.0 {
+            Vec3::new(
+                gamma(1) * origin.x.abs(),
+                gamma(1) * origin.y.abs(),
+                gamma(1) * origin.z.abs(),
+            )
+        } else {
+            Vec3::ZERO
+        };
         Ok(Self {
             p,
-            origin: Vec3::new(c0.x / w0, c0.y / w0, z(&c0) / w0),
+            origin,
+            origin_err,
             knots: local,
             start,
             end,
@@ -685,12 +704,23 @@ impl Span {
 
     /// The chord and tangent cone enclosure for the given homogeneous Bezier controls.
     fn cone_piece(&self, a: f64, b: f64, pts: &[H]) -> Piece {
-        let open = |lower: f64| Piece {
-            a,
-            b,
-            lower,
-            upper: f64::INFINITY,
-            geometric: f64::INFINITY,
+        self.cone_piece_with_phi(a, b, pts).0
+    }
+
+    /// [`Self::cone_piece`], also returning the certified upper bound `max_phi` (< pi/2) on the
+    /// angle between any tangent on the piece and its chord (`f64::INFINITY` when open).
+    fn cone_piece_with_phi(&self, a: f64, b: f64, pts: &[H]) -> (Piece, f64) {
+        let open = |lower: f64| {
+            (
+                Piece {
+                    a,
+                    b,
+                    lower,
+                    upper: f64::INFINITY,
+                    geometric: f64::INFINITY,
+                },
+                f64::INFINITY,
+            )
         };
         let (Some(&h0), Some(&h1)) = (pts.first(), pts.last()) else {
             return open(0.0);
@@ -745,6 +775,7 @@ impl Span {
         // the inputs' rounding carried into a coefficient
         let input = pf * ((2.0 * e * w_max + dh_max * ew) + (e * dw_max + h_max * 2.0 * ew));
         let mut cos_phi = f64::INFINITY;
+        let mut max_phi = 0.0_f64;
         for kk in 0..=n {
             let norm = binom(n, kk);
             let mut v = Vec3::ZERO;
@@ -789,17 +820,153 @@ impl Span {
                 return open(lower);
             }
             cos_phi = cos_phi.min(det::cos(phi));
+            max_phi = max_phi.max(phi);
         }
-        if !(cos_phi.is_finite() && cos_phi > 0.0) {
+        if !(cos_phi.is_finite() && cos_phi > 0.0 && max_phi.is_finite()) {
             return open(lower);
         }
-        Piece {
+        (
+            Piece {
+                a,
+                b,
+                lower,
+                upper: (c + slack) / cos_phi * (1.0 + gamma(8)),
+                geometric: c / cos_phi - c,
+            },
+            max_phi,
+        )
+    }
+
+    /// Certified length and first-moment intervals of `[a, b]` relative to `base` (with its
+    /// per-component rounding `base_err`).
+    ///
+    /// On an arc-length-parameterised piece `r: [0, L] -> R^3` with chord `d = B - A`, `c = |d|`,
+    /// unit chord `u = d / c`, and every tangent within angle `phi < pi/2` of `u`, let
+    /// `e(s) = (r(s) - A) - (s / L) d`. Then `e(0) = e(L) = 0` and
+    /// `|e'(s)| <= sqrt((1 - cos phi)^2 + sin^2 phi) = 2 sin(phi / 2) <= phi`.
+    /// Integrating from both ends gives `|(1 / L) int_0^L r(s) ds - (A + B) / 2| <= (L / 4) phi`,
+    /// shrinking quadratically with piece length (`O(h^2)` per piece, `O(h^3)` in moment).
+    fn centroid_piece(
+        &self,
+        a: f64,
+        b: f64,
+        base: Vec3,
+        base_err: Vec3,
+        same_origin: bool,
+    ) -> Result<CentroidPiece> {
+        let open = CentroidPiece {
             a,
             b,
-            lower,
-            upper: (c + slack) / cos_phi * (1.0 + gamma(8)),
-            geometric: c / cos_phi - c,
+            len: Ivl::whole(),
+            mom: [Ivl::whole(); 3],
+            key: f64::INFINITY,
+            narrowable: true,
+        };
+        let pts = self.piece_controls(a, b)?;
+        let (mut piece, max_phi) = self.cone_piece_with_phi(a, b, &pts);
+        if let Some((length, remainder_width)) =
+            quadratic::length(&pts, self.rounding, self.rounding_w)
+        {
+            let lower = piece.lower.max(length.lo);
+            let upper = piece.upper.min(length.hi);
+            if lower > upper {
+                return Err(Failure::new(
+                    OP,
+                    CurveFailure::LengthNotEnclosed {
+                        why: "the speed integral and tangent cone enclosures are disjoint",
+                    },
+                )
+                .into_error());
+            }
+            let geometric = if length.hi - length.lo < piece.upper - piece.lower {
+                remainder_width
+            } else {
+                piece.geometric
+            };
+            piece.lower = lower;
+            piece.upper = upper;
+            piece.geometric = geometric.min(upper - lower);
         }
+        if !(max_phi.is_finite() && piece.upper.is_finite()) {
+            return Ok(open);
+        }
+        let (Some(&h0), Some(&h1)) = (pts.first(), pts.last()) else {
+            return Ok(open);
+        };
+        let size = pts.iter().fold(0.0_f64, |m, h| m.max(h.x.length() / h.w));
+        let e_point = (self.rounding + size * self.rounding_w) / self.w_min + gamma(2) * size;
+        let (x0, x1) = (h0.x * (1.0 / h0.w), h1.x * (1.0 / h1.w));
+        let around = |v: f64, e: f64| {
+            if e == 0.0 {
+                Ivl::from(v)
+            } else {
+                Ivl::checked(v - e, v + e)
+            }
+        };
+        let coord = |orig: f64, orig_e: f64, b0: f64, b0_e: f64, p0: f64, p1: f64| {
+            let shift = if same_origin {
+                Ivl::from(0.0)
+            } else {
+                around(orig, orig_e) - around(b0, b0_e)
+            };
+            shift
+                + (Ivl::checked(p0 - e_point, p0 + e_point)
+                    + Ivl::checked(p1 - e_point, p1 + e_point))
+                .mul_f64(0.5)
+        };
+        let mid_x = coord(
+            self.origin.x,
+            self.origin_err.x,
+            base.x,
+            base_err.x,
+            x0.x,
+            x1.x,
+        );
+        let mid_y = coord(
+            self.origin.y,
+            self.origin_err.y,
+            base.y,
+            base_err.y,
+            x0.y,
+            x1.y,
+        );
+        let mid_z = coord(
+            self.origin.z,
+            self.origin_err.z,
+            base.z,
+            base_err.z,
+            x0.z,
+            x1.z,
+        );
+        // |(1 / L) int r ds - (A + B) / 2| <= (L / 2) sin(phi / 2) <= (L / 4) phi (sin x <= x)
+        let geom_rad = round_up(round_up(piece.upper * 0.25) * round_up(max_phi));
+        if !geom_rad.is_finite() {
+            return Ok(open);
+        }
+        let len = Ivl::checked(piece.lower, piece.upper);
+        let dev = Ivl::checked(-geom_rad, geom_rad);
+        let mom = [
+            (mid_x + dev) * len,
+            (mid_y + dev) * len,
+            (mid_z + dev) * len,
+        ];
+        let mid_norm = mid_x.mag().max(mid_y.mag()).max(mid_z.mag());
+        let raw_key = geom_rad * piece.upper + mid_norm * piece.geometric;
+        let key = if raw_key.is_finite() {
+            raw_key
+        } else {
+            f64::INFINITY
+        };
+        let narrowable =
+            geom_rad > e_point || piece.geometric > (piece.upper - piece.lower) - piece.geometric;
+        Ok(CentroidPiece {
+            a,
+            b,
+            len,
+            mom,
+            key,
+            narrowable,
+        })
     }
 }
 
@@ -1037,4 +1204,181 @@ fn at_floor(bracket: Bracket, asked: f64, pieces: usize) -> Reached {
         pieces,
     });
     Reached { bracket, refusal }
+}
+
+/// One piece `[a, b]` of a knot span for [`bspline_centroid_enclosure`].
+struct CentroidPiece {
+    a: f64,
+    b: f64,
+    len: Ivl,
+    mom: [Ivl; 3],
+    key: f64,
+    narrowable: bool,
+}
+
+/// A centroid piece in the priority queue, ordered by its narrowable moment error.
+struct QueuedCentroid(usize, CentroidPiece);
+
+impl PartialEq for QueuedCentroid {
+    fn eq(&self, other: &Self) -> bool {
+        self.1.key.total_cmp(&other.1.key).is_eq()
+    }
+}
+
+impl Eq for QueuedCentroid {}
+
+impl PartialOrd for QueuedCentroid {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for QueuedCentroid {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.1.key.total_cmp(&other.1.key)
+    }
+}
+
+/// Sums the length and moment intervals of `pieces` and divides in outward-rounded `Ivl`
+/// arithmetic, returning the relative centroid box and its Euclidean radius (in the curve's own
+/// frame), or `None` while any piece is still open or total length is not yet proved positive.
+fn enclose_centroid_rel<'p>(
+    pieces: impl Iterator<Item = &'p CentroidPiece>,
+) -> Option<([Ivl; 3], f64)> {
+    let mut len = Ivl::from(0.0);
+    let mut mom = [Ivl::from(0.0); 3];
+    let mut any = false;
+    for p in pieces {
+        any = true;
+        len = len + p.len;
+        let [mx, my, mz] = mom;
+        let [px, py, pz] = p.mom;
+        mom = [mx + px, my + py, mz + pz];
+    }
+    if !any || !len.is_positive() || !len.is_finite() {
+        return None;
+    }
+    let [mx, my, mz] = mom;
+    let rel = [mx / len, my / len, mz / len];
+    if !rel.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let rad = |v: Ivl| {
+        let m = v.mid();
+        round_up((v.hi - m).max(m - v.lo))
+    };
+    let [cx, cy, cz] = rel;
+    let r = norm3_upper([rad(cx), rad(cy), rad(cz)]);
+    r.is_finite().then_some((rel, r))
+}
+
+/// Certified 3D interval box enclosing the exact arc-length centroid
+/// `int C(t) |C'(t)| dt / int |C'(t)| dt` of B-spline `c` over its natural domain, narrowed in
+/// the curve's own frame until the Euclidean half-width is at most `target_radius` (or the piece
+/// budget [`MAX_PIECES`] or rounding floor stops it).
+///
+/// # Errors
+///
+/// `InvalidInput` for degree 0, non-finite `target_radius`, malformed curve, or zero-length
+/// curve; [`QueryFailure::BoundOverflows`] when finite inputs overflow the enclosure;
+/// cancellation via `k.check_cancelled`.
+pub(crate) fn bspline_centroid_enclosure(
+    k: &Kernel,
+    c: &BSplineCurve,
+    target_radius: f64,
+) -> Result<[Ivl; 3]> {
+    if !(target_radius.is_finite() && target_radius >= 0.0) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a centroid target radius not finite",
+        ));
+    }
+    if c.degree()? == 0 {
+        return Err(SolidError::invalid_input(OP, "a B-spline of degree 0"));
+    }
+    let domain = c.natural_interval();
+    let (a, b) = (domain.min(), domain.max());
+    if !(a.is_finite() && b.is_finite() && b > a) {
+        return Err(SolidError::invalid_input(OP, "a malformed B-spline"));
+    }
+    let mut spans: Vec<Span> = Vec::new();
+    let mut intervals: Vec<(f64, f64)> = Vec::new();
+    for w in breaks(c, a, b)?.windows(2) {
+        k.check_cancelled(OP)?;
+        let [lo, hi] = w else { continue };
+        if hi <= lo {
+            continue;
+        }
+        spans.push(Span::of(c, 0.5 * (lo + hi))?);
+        intervals.push((*lo, *hi));
+    }
+    let Some(first) = spans.first() else {
+        return Err(SolidError::invalid_input(OP, "a curve of no spans"));
+    };
+    let (base, base_err) = (first.origin, first.origin_err);
+    let mut queue = std::collections::BinaryHeap::new();
+    for (idx, (span, &(lo, hi))) in spans.iter().zip(&intervals).enumerate() {
+        k.check_cancelled(OP)?;
+        queue.push(QueuedCentroid(
+            idx,
+            span.centroid_piece(lo, hi, base, base_err, idx == 0)?,
+        ));
+    }
+    let mut done: Vec<CentroidPiece> = Vec::new();
+    let mut pieces = queue.len();
+    let mut halvings = 0usize;
+    while pieces < MAX_PIECES {
+        k.check_cancelled(OP)?;
+        if halvings.trailing_zeros() >= 4 {
+            let all = queue.iter().map(|q| &q.1).chain(done.iter());
+            if enclose_centroid_rel(all).is_some_and(|(_, r)| r <= target_radius) {
+                break;
+            }
+        }
+        let Some(QueuedCentroid(s, piece)) = queue.pop() else {
+            break;
+        };
+        if !piece.narrowable || piece.key.is_nan() || piece.key <= 0.0 {
+            done.push(piece);
+            break;
+        }
+        let Some(span) = spans.get(s) else {
+            return Err(SolidError::invalid_input(OP, "a piece without its span"));
+        };
+        let m = 0.5 * (piece.a + piece.b);
+        if !(m > piece.a && m < piece.b) {
+            done.push(piece);
+            continue;
+        }
+        queue.push(QueuedCentroid(
+            s,
+            span.centroid_piece(piece.a, m, base, base_err, s == 0)?,
+        ));
+        queue.push(QueuedCentroid(
+            s,
+            span.centroid_piece(m, piece.b, base, base_err, s == 0)?,
+        ));
+        pieces += 1;
+        halvings += 1;
+    }
+    done.extend(queue.into_iter().map(|q| q.1));
+    let Some(([cx, cy, cz], _)) = enclose_centroid_rel(done.iter()) else {
+        return Err(SolidError::query(OP, QueryFailure::BoundOverflows));
+    };
+    let around = |v: f64, e: f64| {
+        if e == 0.0 {
+            Ivl::from(v)
+        } else {
+            Ivl::checked(v - e, v + e)
+        }
+    };
+    let world = [
+        around(base.x, base_err.x) + cx,
+        around(base.y, base_err.y) + cy,
+        around(base.z, base_err.z) + cz,
+    ];
+    if !world.iter().all(|v| v.is_finite()) {
+        return Err(SolidError::query(OP, QueryFailure::BoundOverflows));
+    }
+    Ok(world)
 }
