@@ -4675,8 +4675,8 @@ mod tests {
             .expect("box")
     }
 
-    /// Two straight wire edges meet exactly at the origin. Extending the longer one along
-    /// the x axis misses the shorter one's far end (1, gap, 0) by at least `gap`. The
+    /// Two collinear straight wire edges meet at the origin while the shorter edge's far
+    /// vertex sits at `(1, gap, 0)`, off the joined line's far end `(1, 0, 0)` by `gap`. The
     /// middle vertex allows the join; the surviving edge and far vertex have their own
     /// budgets, respectively the gap and twice the gap.
     #[test]
@@ -4718,7 +4718,7 @@ mod tests {
             let survivor = create_wire_edge_from_curve(&mut k, &mut b, long, interval).unwrap();
             let middle = edge::end_vertex(&b, survivor).unwrap().unwrap();
             let far = Point3::new(1.0, gap, 0.0);
-            let short = line(Point3::ZERO, far);
+            let short = line(Point3::ZERO, Point3::new(1.0, 0.0, 0.0));
             let short_interval = short.natural_interval();
             let region = b.infinite_region().unwrap();
             let (other, end) = plain_edit(&mut k, &mut b, |k, b, env| {

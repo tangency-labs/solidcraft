@@ -18,18 +18,27 @@ fn run(s: &mut Session, script: Value) {
     }
 }
 
-/// The design's one body exports, and reads back closed with the same volume and area.
+/// The design's one body exports, and reads back closed with the same volume and area, with no
+/// notes.
 fn round_trips(s: &Session) {
+    let notes = round_trip_notes(s);
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+/// The design's one body exports, and reads back as one closed body with the same volume and
+/// area: the read-back's notes.
+fn round_trip_notes(s: &Session) -> Vec<String> {
     let st = s.model.state();
     assert_eq!(st.bodies.len(), 1);
     let body = &st.bodies[0].body;
     let text = step_export(&[body], "test").unwrap_or_else(|e| panic!("export: {e}"));
     let imp = step_import(&text).unwrap_or_else(|e| panic!("import: {e}"));
     assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
-    assert!(imp.bodies[0].closed && imp.warnings.is_empty(), "{:?}", imp.warnings);
+    assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
     let (a, b) = (measure(body).unwrap(), measure(&imp.bodies[0].body).unwrap());
     assert!((a.volume - b.volume).abs() < 1e-3 * a.volume, "volume {} -> {}", a.volume, b.volume);
     assert!((a.area - b.area).abs() < 1e-3 * a.area, "area {} -> {}", a.area, b.area);
+    imp.warnings
 }
 
 /// A cylinder of radius 10 and height 100 at x = 50, mirrored in the YZ plane, the source
@@ -87,7 +96,21 @@ fn shelled_revolve_with_a_sphere_cut_exports() {
             {"command":"solid.shell","params":{"faces":[[-2.7554552980815448e-15,-15.0,-2.5000000000000004]],"thickness":1.0}}
         ]),
     );
-    round_trips(&s);
+    // One edge of the shell lies 8.4e-5 mm off one of its faces (20 000 samples see 8.376e-5),
+    // past the 3.9e-5 mm the body states (#32903). The reader proves that gap and gives the edge
+    // twice the bound as its tolerance, and says so in one note: at least twice what the samples
+    // see, at most twice that plus the proof's floor (1 % of the edge's tolerance, under 4e-7),
+    // less the note's three digits. The note goes when #32903 fixes the shell.
+    let notes = round_trip_notes(&s);
+    let most = match notes.as_slice() {
+        [note] => note
+            .strip_prefix("solid 'Body1': 1 edges lie off their faces' surfaces by more than ")
+            .and_then(|rest| rest.rsplit_once("(up to "))
+            .and_then(|(_, v)| v.strip_suffix(" mm)"))
+            .and_then(|v| v.parse::<f64>().ok()),
+        _ => None,
+    };
+    assert!(most.is_some_and(|m| (1.675e-4..1.69e-4).contains(&m)), "{notes:?}");
 }
 
 /// Robustness seed 24, shrunk: a three-quarter turn of a rectangle, a chamfer of two edges, a
