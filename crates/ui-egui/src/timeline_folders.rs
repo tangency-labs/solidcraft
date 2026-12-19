@@ -331,6 +331,13 @@ fn counted(n: usize, thing: &str) -> String {
     if n == 1 { format!("1 {thing}") } else { format!("{n} {thing}s") }
 }
 
+/// The ids of the features a folder holds, subfolders included: what Select Features picks and
+/// Move to Component moves (#34341).
+pub(crate) fn folder_feature_ids(app: &SolveApp, view: &crate::timeline_fold::View, folder: &Folder) -> Vec<u64> {
+    let features = &app.session.doc.features;
+    view.indices(folder.start, folder.end).into_iter().filter_map(|i| features.get(i)).map(|f| f.id).collect()
+}
+
 fn folder_menu(app: &mut SolveApp, response: &egui::Response, folder: &Folder, view: &crate::timeline_fold::View, at: egui::Pos2) {
     if !crate::ui_kit::Menu::context_active(response) {
         return;
@@ -343,12 +350,10 @@ fn folder_menu(app: &mut SolveApp, response: &egui::Response, folder: &Folder, v
     items.extend(crate::timeline::edit_holes_item(app, folder.id));
     let mut ungroup = Item::action("ungroup", "Ungroup", "feature_group");
     ungroup.tip = Some("Keep its features and folders in the history".into());
-    items.extend([
-        ungroup,
-        Item::sep(),
-        Item::action("select", "Select Features", "select"),
-        Item::action("roll", "Roll History Marker Here", "rollback"),
-    ]);
+    items.push(ungroup);
+    // Move to Component ▸ (#34341): everything in the folder, subfolders included.
+    items.push(crate::timeline::move_to_component_item(app, &folder_feature_ids(app, view, folder)));
+    items.extend([Item::sep(), Item::action("select", "Select Features", "select"), Item::action("roll", "Roll History Marker Here", "rollback")]);
     if let Some(picked) = crate::ui_kit::Menu::context_items(response, &items) {
         match picked.id.as_str() {
             "fold" => set_open(app, folder.id, !folder.open),
@@ -358,13 +363,7 @@ fn folder_menu(app: &mut SolveApp, response: &egui::Response, folder: &Folder, v
                 let _ = app.run("timeline.ungroup", json!({"group":folder.id}));
             }
             "select" => {
-                let features = &app.session.doc.features;
-                let items: Vec<_> = view
-                    .indices(folder.start, folder.end)
-                    .into_iter()
-                    .filter_map(|i| features.get(i))
-                    .map(|f| json!({"type":"feature","id":f.id}))
-                    .collect();
+                let items: Vec<_> = folder_feature_ids(app, view, folder).into_iter().map(|id| json!({"type":"feature","id":id})).collect();
                 app.tree.picked_joints.clear();
                 app.tree.picked_timeline_groups.clear();
                 let _ = app.run("select.set", json!({"items":items}));
@@ -375,7 +374,13 @@ fn folder_menu(app: &mut SolveApp, response: &egui::Response, folder: &Folder, v
                 let _ = app.run_heavy("timeline.roll_to", position);
             }
             _ => {
-                crate::timeline::run_holes_item(app, &picked);
+                // Move to Component ▸ runs through the menus' shared dispatch, as a context menu's
+                // row would (#34341).
+                if picked.id == "component.move_features" {
+                    crate::context_menu::run_item(app, &picked, at);
+                } else {
+                    crate::timeline::run_holes_item(app, &picked);
+                }
             }
         }
     }

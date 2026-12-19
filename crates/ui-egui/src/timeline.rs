@@ -758,8 +758,37 @@ pub(crate) fn delete_after_marker_item(app: &SolveApp, id: u64, index: usize, ma
         .map(|(label, ids)| Item::action("ui.deleteAfterMarker", &label, "delete").with(json!({"features":ids})))
 }
 
-/// A History bar feature's menu (`Target::Timeline`): edit, rename, group, suppress, roll back,
-/// find, the clipboard and delete.
+/// Move to Component ▸ (#34341): one choice per destination — the design's top level and every
+/// component `targets` is not already in — each a `component.move_features` run, so the
+/// destination no longer has to be activated first. A component placed more than once cannot
+/// take part in the move (the engine refuses it), so its row is off saying so. Off as a whole
+/// when there is nowhere to move to.
+pub(crate) fn move_to_component_item(app: &SolveApp, targets: &[u64]) -> Item {
+    let mut item = Item::action("ui.moveToComponent", "Move to Component", "component");
+    let sources: std::collections::BTreeSet<u64> = targets.iter().filter_map(|id| app.session.doc.feature(*id).map(|f| f.component)).collect();
+    let placed = |component: u64| app.session.doc.occurrences.iter().filter(|o| o.component == component).count() > 1;
+    let choice = |label: &str, component: u64| {
+        let mut child = Item::action("component.move_features", label, "component").with(json!({ "features": targets, "component": component }));
+        if placed(component) {
+            child.tip = Some("A component placed more than once can't take part in this move".into());
+            child.enabled = false;
+        }
+        child
+    };
+    if !sources.contains(&0) {
+        item.children.push(choice("Top", 0));
+    }
+    for component in &app.session.doc.components {
+        if !sources.contains(&component.id) {
+            item.children.push(choice(&component.name, component.id));
+        }
+    }
+    let none = item.children.is_empty().then(|| "The features are already in every component".to_string());
+    item.off_because(none)
+}
+
+/// A History bar feature's menu (`Target::Timeline`): edit, rename, group, move to a component,
+/// suppress, roll back, find, the clipboard and delete.
 pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let doc = &app.session.doc;
     let (Some(feature), Some(index)) = (doc.feature(id), doc.feature_index(id)) else { return Vec::new() };
@@ -799,6 +828,8 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
             .with(json!({ "features": targets, "parent": parent }))
             .off_because(app.session.group_refusal(&targets, parent)),
     );
+    // Move to Component ▸ (#34341), acting on every selected feature like Group Features does.
+    v.push(move_to_component_item(app, &targets));
     // On several selected features the entry for them all takes this one's place. With the
     // rule off it is an extra entry, and this one still acts on this feature alone.
     if !rule.many {
