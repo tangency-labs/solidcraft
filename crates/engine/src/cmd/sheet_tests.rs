@@ -9357,6 +9357,30 @@ fn a_flange_on_a_wall_at_a_corner_join_keeps_the_joins_gap() {
     }
 }
 
+/// `sheet-stacked-flange-corner-join-0.66.0.sc`, saved by 0.66.0: the design of
+/// [`a_flange_on_a_wall_at_a_corner_join_keeps_the_joins_gap`], a full-overlap Corner Join of
+/// gap 3 and the flange on top of the covered wall, which 0.66.0 ended at 95.732. Opened as saved
+/// and with its results at this build's numbers (where only the salt rebuilds it; without it that
+/// copy kept 95.732 and said nothing), it shows the saved flange, and the rebuild once opened has
+/// its bend at 97.5 - 3, the join's gap, and says the body came out differently.
+#[test]
+fn a_flange_on_a_corner_join_saved_by_0_66_0_rebuilds_with_the_joins_gap() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-stacked-flange-corner-join-0.66.0.sc");
+    let dir = tempfile::tempdir().unwrap();
+    for file in [path.clone(), crate::tests::retagged(&path, dir.path())] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        let opened = bend_lengths(&mut s);
+        assert!(opened.len() == 3 && (opened[2] - 95.732_233).abs() < 1e-6, "{file:?}: as saved {opened:?}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Body1 came out differently"), "{file:?}: {said:?}");
+        let lengths = bend_lengths(&mut s);
+        assert!(no_errors_or_warnings(&s), "{file:?}: {:?}", s.model.results);
+        assert_eq!(lengths.len(), 3, "{file:?}: {lengths:?}");
+        assert!((lengths[2] - 94.5).abs() < 1e-6, "{file:?}: {lengths:?}");
+    }
+}
+
 /// An equilateral triangle tray, 120 on a side, made as [`tray_with_returns`] makes its tray (2 mm
 /// aluminium, R 1, K 0.5, gap 0.5, walls 20 high at 90° on its three edges in one feature) and,
 /// when `with_return`, a level return 12 high on the wall on y = 0 alone, picked on that wall's
