@@ -171,8 +171,11 @@ fn a_dimensions_length_format_is_saved_only_when_it_sets_one() {
     }
 }
 
+/// A broken view keeps its linear, length and angle dimensions (#34337: an angle on a broken view
+/// was refused whatever its edges), through a save and a read, and still refuses a kind the break
+/// can't lay out yet, a radius.
 #[test]
-fn broken_views_keep_linear_dimensions_and_refuse_unmapped_dimension_kinds() {
+fn broken_views_keep_linear_and_angle_dimensions_and_refuse_unmapped_dimension_kinds() {
     use crate::drawing::view::ViewBreaks;
     use solidcraft_geom::drawing_break::Band;
 
@@ -182,11 +185,14 @@ fn broken_views_keep_linear_dimensions_and_refuse_unmapped_dimension_kinds() {
         shortening_axis: [1.0, 0.0],
         bands: vec![Band { start: 40.0, end: 80.0, gap_mm: 6.0 }],
     });
-    assert!(drawing.validate().unwrap_err().to_string().contains("non-linear dimension"));
-    drawing.dimensions.retain(|dimension| matches!(dimension.kind, DimensionKind::Linear { .. } | DimensionKind::Length { .. }));
-    assert_eq!(drawing.dimensions.len(), 2);
     drawing.validate().unwrap();
+    assert_eq!(drawing.dimensions.len(), 3);
     assert_eq!(Drawing::from_json(&drawing.to_json().unwrap()).unwrap(), drawing);
+    let mut radial = drawing.clone();
+    let angle = radial.dimensions.iter().position(|dimension| matches!(dimension.kind, DimensionKind::Angle { .. })).unwrap();
+    Arc::make_mut(&mut radial.dimensions[angle]).kind = DimensionKind::Radial { edge: edge("F3:hole"), diameter: false };
+    let why = radial.validate().unwrap_err().to_string();
+    assert!(why.contains("a radial, sphere, cone, chain, baseline or ordinate dimension on a broken view"), "{why}");
 }
 
 /// A dimension saves what it measures by name, its offset, its text's place and its decimals, and

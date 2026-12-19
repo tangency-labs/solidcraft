@@ -3796,9 +3796,10 @@ fn batch_reply(r: &Value, len: usize, rollback: bool, verbose: bool, narrow: &dy
 
 /// `measure {summary: true}`: an `inspect.measure` reply cut down to what checks a stage against
 /// computed numbers: per body `name`, `volume_mm3`, `bbox`, `faces` and `closed` (a body that
-/// could not be measured keeps its `error`), `body_count` and the total volume. An `items`
+/// could not be measured keeps its `error`), `body_count` and the total volume, with the reply's
+/// `warnings` (bodies left out of the totals, #34440). An `items`
 /// reply is small already and goes through as it is.
-fn measure_summary(v: Value) -> Value {
+pub(crate) fn measure_summary(v: Value) -> Value {
     let Some(o) = v.as_object() else { return v };
     if !o.contains_key("bodies") {
         return v;
@@ -3822,7 +3823,7 @@ fn measure_summary(v: Value) -> Value {
         "bodies": bodies,
         "total": {"volume_mm3": o.get("total").and_then(|t| t.get("volume_mm3")).cloned().unwrap_or(Value::Null)},
     });
-    for key in ["offset", "truncated"] {
+    for key in ["offset", "truncated", "warnings"] {
         if let Some(val) = o.get(key) {
             out[key] = val.clone();
         }

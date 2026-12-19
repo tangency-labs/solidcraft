@@ -1703,6 +1703,11 @@ impl Drawing {
                 name(&mut along.body, old, new);
             }
         }
+        for c in self.centre_circles.iter_mut() {
+            for hole in &mut Arc::make_mut(c).holes {
+                name(&mut hole.body, old, new);
+            }
+        }
         for l in self.centre_lines.iter_mut() {
             match &mut Arc::make_mut(l).runs {
                 centre_line::LineEnds::Points { a, b } => {
