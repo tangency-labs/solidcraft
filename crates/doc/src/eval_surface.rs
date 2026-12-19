@@ -1267,13 +1267,15 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceOffset { faces, body, distance, chain, tolerance, stays_surface, shown_pick } => {
+        FeatureKind::SurfaceOffset { faces, body, distance, chain, tolerance, stays_surface, shown_pick, corners } => {
             let d = val(vals, distance, Kind::Length)?;
             let tol = match tolerance {
                 Some(t) => val(vals, t, Kind::Length)?,
                 None => 0.01,
             };
-            let made = from_shown(doc, st, f, *shown_pick, |st| {
+            // a design saved before `corners` moves each face on its own, as it always did (#32027)
+            let corners = corners.unwrap_or(kernel::OffsetCorners::Apart);
+            let (made, kept_apart) = from_shown(doc, st, f, *shown_pick, |st| {
                 let i = body_at(st, body, &crate::plain(faces))?;
                 let Some(mb) = st.bodies.get(i) else { return Err(DocError::Invalid("body".into())) };
                 let picks = if *chain { smooth_chain(mb, &crate::plain(faces)) } else { crate::plain(faces) };
@@ -1285,8 +1287,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         picked.push(fi);
                     }
                 }
-                Ok(Traced::step(kernel::offset_surface(&mb.body, &picked, d, tol)?, &[&mb.traced()]))
+                let (moved, kept_apart) = kernel::offset_surface_with(&mb.body, &picked, d, tol, corners)?;
+                Ok((Traced::step(moved, &[&mb.traced()]), kept_apart))
             })?;
+            // faces extended corners could not join move apart: never silently (#32027)
+            for note in kept_apart {
+                append_warning(warning, format!("Offset: {note}"));
+            }
             let name = new_name(st, f, 0);
             st.bodies.push(ModelBody::traced_new(name, made, f.id));
             stays_a_surface(st, *stays_surface);
