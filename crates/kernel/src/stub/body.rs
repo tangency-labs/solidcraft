@@ -39,6 +39,7 @@ pub use solidcraft_kernel_api::op_values::{DEFAULT_SETBACK_FACTOR, MAX_HELIX_TUR
 pub use solidcraft_kernel_api::op_values::{MAX_CHAIN_CURVES, MAX_EDGE_PICKS, MAX_ISO_COUNT, MAX_TANGENT_STRENGTH, MIN_TANGENT_STRENGTH};
 pub use solidcraft_kernel_api::{DisplayGuide, DisplayGuidePoint, GuidedMesh, Mesh, MeshTolerance};
 
+use super::form_services::form_clearance::{Clearance, FormCage, Raises, Want};
 use super::{NO_KERNEL, unanswered};
 use crate::{KernelError, Result};
 use solidcraft_kernel_api::continuity::{ContinuityReport, ContinuityTolerances, EdgePick};
@@ -919,6 +920,38 @@ impl Body {
         refused("closest to a point")
     }
 
+    /// The points of faces `faces` nearest each of `points`.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn closest_to_points(&self, _faces: &[usize], _points: &[[f64; 3]]) -> Result<Vec<Option<MembersClosest>>> {
+        refused("closest to points")
+    }
+
+    /// Whether the evaluated Form over `faces` of `cage` keeps an offset from this body.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn form_clearance(&self, _cage: &FormCage, _faces: &[usize], _want: Want, _looks: &mut usize) -> Result<Clearance> {
+        refused("Form clearance")
+    }
+
+    /// The smallest raises that bring the evaluated Form to an offset from this body.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn form_raises(
+        &self,
+        _cage: &FormCage,
+        _faces: &[usize],
+        _want: Want,
+        _raises: &[Vec<(usize, Vec3)>],
+        _cap: f64,
+        _looks: &mut usize,
+    ) -> Result<Raises> {
+        refused("Form raises")
+    }
+
     /// The points of faces `faces` and edges `edges` nearest edge `edge` of `other`.
     ///
     /// # Errors
@@ -954,6 +987,14 @@ impl Body {
     /// Always, in the stub build.
     pub fn point_lies_on_face(&self, _face_index: usize, _point: Vec3, _tolerance: f64) -> Result<Option<Vec3>> {
         refused("point on face")
+    }
+
+    /// The point of face `face_index` nearest `near` clear of the face's edges by `reach`.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn face_point_clear_of_edges(&self, _face_index: usize, _near: Vec3, _reach: f64) -> Result<Option<Vec3>> {
+        refused("a face's point clear of its edges")
     }
 
     /// How square face `face_index` stands to `direction` through `origin`.
@@ -1261,6 +1302,14 @@ impl Body {
     #[must_use]
     pub fn raycast_face(&self, _origin: Vec3, _dir: Vec3) -> Option<(f64, usize)> {
         unanswered("Body::raycast_face", None)
+    }
+
+    /// A point inside face `face`.
+    ///
+    /// # Errors
+    /// Always: the stub build numbers no faces.
+    pub fn point_inside_face(&self, _face: usize) -> Result<Vec3> {
+        refused("Body::point_inside_face")
     }
 
     /// The polylines of face `face`'s edges: none in the stub build.
@@ -2120,6 +2169,21 @@ pub fn offset_surface(_body: &Body, _faces: &[usize], _distance: f64, _tolerance
     refused("offset")
 }
 
+/// Faces `faces` of `body` offset by `distance`, their sharp edges as `corners` says, with the
+/// faces moved apart that could not be joined.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn offset_surface_with(
+    _body: &Body,
+    _faces: &[usize],
+    _distance: f64,
+    _tolerance: f64,
+    _corners: solidcraft_kernel_api::OffsetCorners,
+) -> Result<(Body, Vec<solidcraft_kernel_api::OffsetKeptApart>)> {
+    refused("offset")
+}
+
 /// The sheet `body` thickened.
 ///
 /// # Errors
@@ -2738,6 +2802,12 @@ mod tests {
         assert!(crate::half_space(&body, &plane, true).is_err());
         assert!(!crate::has_sweep_end_cap_at(&body, &plane, true));
         assert_eq!(crate::BUILD_PARAMETER_LIMIT, solidcraft_kernel_api::op_values::BUILD_PARAMETER_LIMIT);
+        assert_eq!(crate::SEAM_ANGLE, solidcraft_kernel_api::op_values::SEAM_ANGLE);
+        // A held body has no sweep for an Offset Face to lose, and no frame a thread starts on.
+        assert_eq!(crate::sweep_face_count(&body), 0);
+        let axis = cad_geom::vec_geom::Vec3Geom::unit(Vec3::new(0.0, 0.0, 1.0)).unwrap();
+        let bore = crate::CylinderFace { axis_point: o, axis, radius: 1.0, start: 0.0, end: 1.0, internal: true };
+        assert_eq!(crate::cylinder_start_at(&body, o, &bore, |_| Some(0.0)), None);
 
         let face = |loops| brep::Face {
             surface: brep::Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] },

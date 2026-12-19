@@ -230,3 +230,20 @@ pub fn faceted(mesh: &Mesh) -> solidcore::faceted_exchange::mesh::Mesh {
         mesh.triangles.clone(),
     )
 }
+
+/// A point well inside facet `facet` of `mesh` (its `tri_face` id), off the facet's boundary: the
+/// centroid of its largest triangle, so a pick there falls in the facet's own region (a profile
+/// drawn from a mesh body's face). In `mesh`'s own frame. `None` for a facet with no triangle.
+#[must_use]
+pub fn facet_inside(mesh: &Mesh, facet: u32) -> Option<Vec3> {
+    use cad_geom::prelude::*;
+    mesh.triangles
+        .iter()
+        .zip(&mesh.tri_face)
+        .filter(|(_, tf)| **tf == facet)
+        .filter_map(|(t, _)| mesh.tri(t))
+        .max_by(|[a, b, c], [x, y, z]| {
+            ((*b - *a).cross(*c - *a).len()).total_cmp(&((*y - *x).cross(*z - *x).len()))
+        })
+        .map(|[a, b, c]| (a + b + c) / 3.0)
+}

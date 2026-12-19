@@ -25,7 +25,7 @@ use std::sync::OnceLock;
 use serde_json::{Map, Value, json};
 
 use crate::expr;
-use crate::sheet::{AngleDisplay, ReliefShape, SheetRule, UnfoldMethod};
+use crate::sheet::{AngleDisplay, BendReliefShape, ReliefShape, SheetRule, UnfoldMethod};
 
 /// The `format` a JSON pack names.
 pub const FORMAT: &str = "solidcraft-sheet-rules";
@@ -64,6 +64,7 @@ const COLUMNS: &[&str] = &[
     "hem_gap",
     "gap",
     "angle_display",
+    "bend_relief_shape",
 ];
 
 /// Where a pack's values come from: a published table, a standard, a shop's own chart.
@@ -517,6 +518,10 @@ fn pack_rule(row: usize, fields: &[(&str, String)], skipped: &mut Skipped) -> Re
         rule.corner_relief_shape =
             ReliefShape::parse(shape).ok_or_else(|| fail("`corner_relief_shape` must be notch, round, rectangular or tear".into()))?.name().into();
     }
+    if let Some(shape) = get("bend_relief_shape") {
+        rule.bend_relief_shape =
+            BendReliefShape::parse(shape).ok_or_else(|| fail("`bend_relief_shape` must be rectangular, obround or tear".into()))?.name().into();
+    }
     if let Some(display) = get("angle_display") {
         rule.angle_display = AngleDisplay::parse(display).ok_or_else(|| fail("`angle_display` must be bend or included".into()))?.name().into();
     }
@@ -651,6 +656,9 @@ fn rule_json(r: &PackRule) -> Value {
     }
     row.insert("corner_relief_shape".into(), json!(rule.corner_relief_shape));
     row.insert("angle_display".into(), json!(rule.angle_display));
+    if BendReliefShape::parse(&rule.bend_relief_shape).is_some_and(|shape| shape != BendReliefShape::Rectangular) {
+        row.insert("bend_relief_shape".into(), json!(rule.bend_relief_shape));
+    }
     if !r.sources.is_empty() {
         row.insert("source".into(), json!(r.sources));
     }
@@ -710,6 +718,7 @@ pub fn write_csv(pack: &RulePack) -> String {
                 }
                 "corner_relief_shape" => &rule.corner_relief_shape,
                 "angle_display" => &rule.angle_display,
+                "bend_relief_shape" => &rule.bend_relief_shape,
                 key => rule.fields().into_iter().find(|(k, _, _)| *k == key).map_or("", |(_, text, _)| text.as_str()),
             }
         };
