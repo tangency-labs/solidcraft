@@ -3327,7 +3327,8 @@ fn refine_point_span(
             sub(n, offset + 1, OP_CIRC)?
         };
         let t = knot(knots, near, OP_CIRC)?;
-        let width = rail1.evaluate_point(t)?.distance(rail2.evaluate_point(t)?);
+        let (a, b) = (rail1.evaluate_point(t)?, rail2.evaluate_point(t)?);
+        let width = a.distance(b);
         if width < tol {
             if offset == n - 1 {
                 return Ok(());
@@ -3336,7 +3337,15 @@ fn refine_point_span(
             offset += 1;
             continue;
         }
-        if width <= chord {
+        // The chord bounds the first section used by the skin. A short
+        // station skipped for unequal radii cannot satisfy either bound.
+        let held_arc = if width <= position {
+            let center = center_line.evaluate_point(k, t)?;
+            usable_section(a - center, b - center)?
+        } else {
+            false
+        };
+        if held_arc && width <= chord {
             return Ok(());
         }
         let outer = skipped.unwrap_or(t);
@@ -3367,7 +3376,7 @@ fn refine_point_span(
         // A point midpoint does not rule out an angular arc farther
         // out. Only fall back there if every chord meeting the angular
         // bound would itself be classified as a point.
-        if width <= position && (unusable || (point && chord < tol)) {
+        if held_arc && (unusable || (point && chord < tol)) {
             return Ok(());
         }
         if exhausted || (unusable && !wider) {
@@ -3711,8 +3720,9 @@ impl CircularCrossSectionFsg {
 
     /// `SmCircularCrossSectionFSG::CreateSurfaceFromCurves`: a circular arc about the
     /// centre line from `rail1` to `rail2` at every unique knot of `rail1` (the rails
-    /// first get knots until they have four; all three curves are synchronised when
-    /// the rails' knot vectors or degrees differ): a point curve where the rails meet within
+    /// first get knots until they have four). Rails with different knots or degrees
+    /// are synchronised. A multi-span centre on their domain keeps its own knots
+    /// and is evaluated at the rail parameters. A point curve where the rails meet within
     /// `approx_tol_3d`, none where the two radii differ by more than a tenth, an arc
     /// patched onto the rails (end points moved, or an interpolating blend curve) where
     /// they differ slightly; approximated arcs get equal knot vectors in a second pass.
@@ -4436,6 +4446,41 @@ pub struct RailSurface<'a> {
 mod tests {
     use super::*;
     use crate::math::det;
+
+    /// The chord at 1/4 is short enough, but the centre at height
+    /// (1 - 4t)^2 + h leaves unequal radii there for h = 0.001.
+    /// The next retained station at 1/2 is too wide. For h = 0.02
+    /// the first arc survives and the rails must stay as supplied.
+    #[test]
+    fn point_span_checks_the_first_retained_section() {
+        let k = Kernel::default();
+        for (h, first) in [(0.001, 0.125), (0.02, 0.25)] {
+            let mut a = line(p(0., 0., 0.), p(1., 0., 0.));
+            let mut b = line(p(0., 0., 0.), p(1., 0.02, 0.));
+            for t in [0.25, 0.5, 0.75] {
+                a.insert_one_knot(t, 1).unwrap();
+                b.insert_one_knot(t, 1).unwrap();
+            }
+            let poles = vec![
+                CPoint::new(0., 0., 1. + h, NOW),
+                CPoint::new(0.5, 0., -3. + h, NOW),
+                CPoint::new(1., 0., 9. + h, NOW),
+            ];
+            let centre = BSplineCurve::from_nurb(
+                NurbCurve::new(poles, 2, vec![0., 0., 0., 1., 1., 1.]).unwrap(),
+                3,
+                false,
+            );
+            CircularCrossSectionFsg {
+                approximate_arcs: false,
+                ..Default::default()
+            }
+            .create_surface_from_curves(&k, &mut Curve::from(centre), &mut a, &mut b, 1e-5, false)
+            .unwrap();
+            assert_eq!(a.knots(None).unwrap(), b.knots(None).unwrap());
+            assert_eq!(a.knots(None).unwrap().0[1], first);
+        }
+    }
 
     #[test]
     fn point_span_uses_the_synchronized_first_interval() {
