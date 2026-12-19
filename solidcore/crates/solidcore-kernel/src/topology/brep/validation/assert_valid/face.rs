@@ -34,6 +34,7 @@ use std::collections::BTreeMap;
 use super::{base, class, geometry_key, seams, Cx};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{EntityRef, Result};
+use crate::geom::assert_array::AssertArray;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::{Extent2d, SS_NONE};
 use crate::geom::solution_array::SolutionType;
@@ -44,8 +45,10 @@ use crate::nurbs::b_spline_curve::BoundingBoxRequest;
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
 use crate::query::face::p2::{
-    face_vertices, point_classify_indexed, FaceVertexIndex, PointClassifyOptions,
+    classification_builds_tree, face_vertices, point_classify_indexed,
+    point_classify_indexed_prepared, FaceVertexIndex, PointClassifyOptions,
 };
+use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::p1::HealLoopHandle;
 use crate::topology::brep::validation::spatial::SpatialIndex;
 use crate::topology::face::p1::SeamProblem;
@@ -80,11 +83,211 @@ fn surface_face(b: &Brep, cx: &Cx<'_>, f: FaceId) -> Result<Option<FaceId>> {
         .find(|&x| (cx.keys)(EntityRef::Face(x)) == owner))
 }
 
+/// Results of the read-only geometric face tests (27, 28, 32, 33, 34), computed directly on
+/// `&Brep` by [`face_shape_readonly`] in either serial or parallel mode.
+#[allow(clippy::struct_excessive_bools)]
+pub(super) struct FaceShapeReadonly {
+    ok27: bool,
+    ok28: bool,
+    ok32: bool,
+    ok33: bool,
+    ok34: bool,
+    spline_checked_clean: bool,
+    /// Precomputed outcomes for Face Tests #12 and #13 (`(connections, test12_ok)` per face
+    /// vertex) when every vertex classified read-only on `&Brep` without creating trims.
+    vertex_classify: Option<Vec<(usize, Option<bool>)>>,
+}
+
+/// Test 27: the face's surface does not degenerate to a point over its domain.
+fn shape_test27(k: &Kernel, b: &Brep, f: FaceId, domain: &Extent2d, face_tol: f64) -> Result<bool> {
+    let surface = super::super::required(b.face(f)?.surface.as_ref())?;
+    Ok(!surface.is_degenerate_point(k, face_tol / 4.0, Some(domain))?)
+}
+
+/// Test 28: the face's surface does not degenerate to a curve over its domain.
+fn shape_test28(k: &Kernel, b: &Brep, f: FaceId, domain: &Extent2d, face_tol: f64) -> Result<bool> {
+    let surface = super::super::required(b.face(f)?.surface.as_ref())?;
+    Ok(!surface.is_degenerate_curve(k, EFF_ZERO_DEG, Some(domain), face_tol / 4.0)?)
+}
+
+/// Evaluates the pure `&Brep` geometric tests of [`face_shape`] (tests 27, 28, 32, 33, 34).
+fn face_shape_readonly(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    domain: &Extent2d,
+    face_tol: f64,
+    need: bool,
+    need2: bool,
+) -> Result<FaceShapeReadonly> {
+    let ok27 = !need || shape_test27(k, b, f, domain, face_tol)?;
+    let ok28 = !need || shape_test28(k, b, f, domain, face_tol)?;
+    let ok32 = !need2 || seams::assert_test_face32(k, b, f)?;
+    let ok33 = !need2 || seams::assert_test_face33(k, b, f)?;
+    let ok34 = !need2 || assert_test_face34(k, b, f)?;
+    Ok(FaceShapeReadonly {
+        ok27,
+        ok28,
+        ok32,
+        ok33,
+        ok34,
+        spline_checked_clean: false,
+        vertex_classify: None,
+    })
+}
+
+/// Evaluates Face Tests #12 and #13 (`point_classify_indexed`) read-only on `&Brep` for face `f`.
+/// Returns `None` if any vertex requires mutating `b` (missing trim, global point solve, or
+/// soft error falling back to 3D classification), leaving `face::face` to run its serial path.
+fn face_vertex_classify_readonly(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    face_zone_tol: f64,
+) -> Option<Vec<(usize, Option<bool>)>> {
+    // Skip faces whose trimmed surface cache needs a mutable tree build so we don't waste
+    // work before falling back to serial `point_classify_indexed`.
+    if classification_builds_tree(b, f).unwrap_or(true) {
+        return None;
+    }
+    let vertices = face_vertices(b, f, false, None).ok()?;
+    let vertex_index = FaceVertexIndex::new(b, f);
+    let mut out = Vec::with_capacity(vertices.len());
+    for v in vertices {
+        let mut connections = 0usize;
+        let mut ok12 = None;
+        for vu in tv::vertexuses(b, v).ok()? {
+            let Some(fu) = tvu::faceuse(b, vu).ok()? else {
+                continue;
+            };
+            if b.faceuse(fu).ok()?.face != Some(f) {
+                continue;
+            }
+            connections += 1;
+            let mut pc = PointClassification::new(face_zone_tol);
+            let on_side = tvu::uv_on_singular_side(k, b, vu).ok()?;
+            let uv = match on_side {
+                Some(uv) => uv,
+                None => tvu::compute_uv_point_read_only(k, b, vu, true).ok()??,
+            };
+            match point_classify_indexed_prepared(
+                k,
+                b,
+                f,
+                uv,
+                &mut pc,
+                PointClassifyOptions {
+                    src_zone_tol_3d: VERTEXUSE_ZONE_TOL_3D,
+                    do_boundary_intersections: true,
+                    use_uv_classification: true,
+                    ..PointClassifyOptions::default()
+                },
+                vertex_index.as_ref(),
+            ) {
+                Ok(()) => {}
+                Err(crate::SolidError::PreparationRequired { .. }) => return None,
+                Err(e) if e.is_unported_or_cancelled() => return None,
+                Err(e) => {
+                    if crate::error::ignored(Err::<(), _>(e)).is_err() {
+                        return None;
+                    }
+                }
+            }
+            ok12 = Some(pc.point_class() != PointClassType::Unknown);
+            break;
+        }
+        out.push((connections, ok12));
+    }
+    Some(out)
+}
+
+/// Only offset surfaces need the owning face's solve context. For a B-spline
+/// the same full check can run on its evaluation copy beside the shape tests.
+/// Leave any warning, failure or error to the regular walk, in report order.
+fn spline_checked_clean(k: &Kernel, b: &Brep, f: FaceId, level: u8) -> bool {
+    let Some(surface) = b.face(f).ok().and_then(|face| face.surface.as_ref()) else {
+        return false;
+    };
+    if !matches!(surface.kind(), SurfaceKind::BSpline(_)) {
+        return false;
+    }
+    let mut list = AssertArray::new();
+    let checked = surface.clone_for_evaluation().and_then(|copy| {
+        copy.assert_valid(k, Some(&mut list), level, geometry_key(20002, f.index()))
+    });
+    matches!(checked, Ok(true)) && list.is_empty()
+}
+
+/// Precomputes [`FaceShapeReadonly`] across dirty faces directly on `&Brep` via
+/// [`crate::beside::work_beside`] without cloning the body.
+pub(super) fn precompute_faces_readonly(
+    k: &mut Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    cx: &Cx<'_>,
+) -> Result<BTreeMap<FaceId, Result<FaceShapeReadonly>>> {
+    let (need, need2) = (cx.rep.need(0), cx.rep.need(2));
+    let gate = cx.rep.test_need(0);
+    let level = cx.bases().then_some(cx.rep.level);
+    if !(need || need2 || gate) || faces.len() < 4 || crate::beside::declines(k) {
+        return Ok(BTreeMap::new());
+    }
+    let mut work: Vec<(FaceId, Extent2d, f64)> = Vec::new();
+    for &f in faces {
+        if crate::geom::check_memo::face_clean(k, f) {
+            continue;
+        }
+        let Ok(face_tol) = fp2::tolerance(b, f) else {
+            continue;
+        };
+        let Ok(domain) = fp2::uv_domain(b, f) else {
+            continue;
+        };
+        work.push((f, domain, face_tol));
+    }
+    super::precompute(k, &work, |wk, &(f, domain, face_tol)| {
+        let mut shape = face_shape_readonly(wk, b, f, &domain, face_tol, need, need2);
+        if let Ok(result) = &mut shape {
+            if let Some(lv) = level {
+                result.spline_checked_clean = spline_checked_clean(wk, b, f, lv);
+            }
+            if gate {
+                result.vertex_classify = face_vertex_classify_readonly(wk, b, f, face_tol);
+            }
+        }
+        // Prewarm the shared 3D loop-walk orientation memo (`geom::check_memo`'s `LoopWalks`) in
+        // parallel for faces with multiple loops so `assert_test_face37` hits the cache serially
+        // without repeating walks.
+        if need {
+            if let Ok(loops) = fp2::loops(b, f, false, None) {
+                if loops.len() >= 2 {
+                    for l in loops {
+                        let _ = crate::topology::face::p3::compute_loop_orientation_3d(
+                            wk, b, f, l, None,
+                        );
+                    }
+                }
+            }
+        }
+        (f, shape)
+    })
+}
+
 /// `SmFace::AssertValid(SM_NO_WALK)`.
 #[allow(clippy::too_many_lines)]
-pub(super) fn face(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, f: FaceId) -> Result<bool> {
+pub(super) fn face(
+    k: &mut Kernel,
+    b: &mut Brep,
+    cx: &mut Cx<'_>,
+    f: FaceId,
+    pre: Option<Result<FaceShapeReadonly>>,
+) -> Result<bool> {
     let this = EntityRef::Face(f);
     let mut rtn = true;
+    let stamps_before = b.write_stamps();
+    // (a precomputed failure is the walk's to meet: it tests the face itself, so the failure
+    // comes where a walk on one thread meets it, after tests 27 and 28 have reported)
+    let mut pre = pre.filter(Result::is_ok);
 
     // call the base class AssertValid
     if cx.bases() {
@@ -180,71 +383,88 @@ pub(super) fn face(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, f: FaceId) -> 
 
     // vertices classify onto this face (tests 12-13)
     if gate {
-        let vertices = face_vertices(b, f, false, None)?;
-        // (#431) each classification below would list the face's vertices again
-        let vertex_index = FaceVertexIndex::new(b, f);
-        for v in vertices {
-            let mut connections = 0;
-            for vu in tv::vertexuses(b, v)? {
-                // look for those vertexuses which connect this vertex to the face
-                let Some(fu) = tvu::faceuse(b, vu)? else {
-                    continue;
-                };
-                if b.faceuse(fu)?.face != Some(f) {
-                    continue;
+        let pre_classified = if geo && b.write_stamps() == stamps_before {
+            match &mut pre {
+                Some(Ok(shape)) => shape.vertex_classify.take(),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(classified) = pre_classified {
+            for (connections, ok12) in classified {
+                if let Some(ok) = ok12 {
+                    rtn &= cx.rep.this_bool(b, C, this, 12, ok)?;
                 }
-                // count the number of times the vertex connects to this face
-                connections += 1;
-                if !geo {
+                rtn &= cx.rep.this_bool(b, C, this, 13, connections >= 1)?;
+            }
+        } else {
+            let vertices = face_vertices(b, f, false, None)?;
+            // (#431) each classification below would list the face's vertices again
+            let vertex_index = FaceVertexIndex::new(b, f);
+            for v in vertices {
+                let mut connections = 0;
+                for vu in tv::vertexuses(b, v)? {
+                    // look for those vertexuses which connect this vertex to the face
+                    let Some(fu) = tvu::faceuse(b, vu)? else {
+                        continue;
+                    };
+                    if b.faceuse(fu)?.face != Some(f) {
+                        continue;
+                    }
+                    // count the number of times the vertex connects to this face
+                    connections += 1;
+                    if !geo {
+                        break;
+                    }
+                    let mut pc = PointClassification::new(face_zone_tol);
+                    // Not upstream: a vertex use whose trims meet on a singular side of the surface
+                    // (a pole, an apex) is classified at its edge use's trim end, a point of the
+                    // face; its foot on the surface may lie outside the face's parameter range
+                    // there, where the face cannot classify it (`tvu::uv_on_singular_side`)
+                    let on_side = tvu::uv_on_singular_side(k, b, vu)?;
+                    // side effect: builds the UV trim curve
+                    match on_side.map_or_else(|| tvu::compute_uv_point(k, b, vu, true), Ok) {
+                        Ok(uv) => {
+                            crate::error::ignored(point_classify_indexed(
+                                k,
+                                b,
+                                f,
+                                uv,
+                                &mut pc,
+                                PointClassifyOptions {
+                                    src_zone_tol_3d: VERTEXUSE_ZONE_TOL_3D,
+                                    do_boundary_intersections: true,
+                                    use_uv_classification: true,
+                                    ..PointClassifyOptions::default()
+                                },
+                                vertex_index.as_ref(),
+                            ))?;
+                        }
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        Err(_) => {
+                            let point = b.vertex(v)?.point;
+                            crate::error::ignored(point_3d_classify(
+                                k,
+                                b,
+                                f,
+                                point,
+                                VERTEXUSE_ZONE_TOL_3D,
+                                true,
+                                &mut pc,
+                                Point3dClassifyOptions::default(),
+                            ))?;
+                        }
+                    }
+                    // Every face->Vertex must classify back to the face
+                    let ok = pc.point_class() != PointClassType::Unknown;
+                    rtn &= cx.rep.this_bool(b, C, this, 12, ok)?;
+                    // need to check only one VU of each Vertex that connects to this face
                     break;
                 }
-                let mut pc = PointClassification::new(face_zone_tol);
-                // Not upstream: a vertex use whose trims meet on a singular side of the surface
-                // (a pole, an apex) is classified at its edge use's trim end, a point of the
-                // face; its foot on the surface may lie outside the face's parameter range
-                // there, where the face cannot classify it (`tvu::uv_on_singular_side`)
-                let on_side = tvu::uv_on_singular_side(k, b, vu)?;
-                // side effect: builds the UV trim curve
-                match on_side.map_or_else(|| tvu::compute_uv_point(k, b, vu, true), Ok) {
-                    Ok(uv) => {
-                        crate::error::ignored(point_classify_indexed(
-                            k,
-                            b,
-                            f,
-                            uv,
-                            &mut pc,
-                            PointClassifyOptions {
-                                src_zone_tol_3d: VERTEXUSE_ZONE_TOL_3D,
-                                do_boundary_intersections: true,
-                                use_uv_classification: true,
-                                ..PointClassifyOptions::default()
-                            },
-                            vertex_index.as_ref(),
-                        ))?;
-                    }
-                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                    Err(_) => {
-                        let point = b.vertex(v)?.point;
-                        crate::error::ignored(point_3d_classify(
-                            k,
-                            b,
-                            f,
-                            point,
-                            VERTEXUSE_ZONE_TOL_3D,
-                            true,
-                            &mut pc,
-                            Point3dClassifyOptions::default(),
-                        ))?;
-                    }
-                }
-                // Every face->Vertex must classify back to the face
-                let ok = pc.point_class() != PointClassType::Unknown;
-                rtn &= cx.rep.this_bool(b, C, this, 12, ok)?;
-                // need to check only one VU of each Vertex that connects to this face
-                break;
+                // Every Face->Vertex must connect back to the face at least once
+                rtn &= cx.rep.this_bool(b, C, this, 13, connections >= 1)?;
             }
-            // Every Face->Vertex must connect back to the face at least once
-            rtn &= cx.rep.this_bool(b, C, this, 13, connections >= 1)?;
         }
     }
 
@@ -257,8 +477,9 @@ pub(super) fn face(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, f: FaceId) -> 
         rtn &= faceuse(b, cx, fu)?;
     }
 
+    let spline_checked_clean = matches!(&pre, Some(Ok(shape)) if shape.spline_checked_clean);
     if geo {
-        rtn &= face_shape(k, b, cx, f, &domain, has_surface)?;
+        rtn &= face_shape(k, b, cx, f, &domain, has_surface, pre)?;
     }
     // 39: no Vertex may be shared by two Face Loops
     let ok = !need || assert_test_face39(b, f)?;
@@ -267,7 +488,12 @@ pub(super) fn face(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, f: FaceId) -> 
     if geo || !crate::geom::check_memo::face_tolerances_clean(k, f) {
         rtn &= face_seams(k, b, cx, f)?;
     }
-    if geo && has_surface && cx.bases() {
+    if spline_checked_clean {
+        // A passing surface's final test clears the report array's last-add flag.
+        if let Some(list) = cx.rep.array.as_deref_mut() {
+            list.set_last_add(false);
+        }
+    } else if geo && has_surface && cx.bases() {
         let level = cx.rep.level;
         rtn &= seams::surface_assert_valid(
             k,
@@ -292,46 +518,64 @@ fn face_shape(
     f: FaceId,
     domain: &Extent2d,
     has_surface: bool,
+    pre: Option<Result<FaceShapeReadonly>>,
 ) -> Result<bool> {
     let this = EntityRef::Face(f);
     let mut rtn = true;
     let need = cx.rep.need(0);
+    let need2 = cx.rep.need(2);
     let face_tol = fp2::tolerance(b, f)?;
     let domain = *domain;
 
+    // Precomputed answers where the face has them; otherwise each test runs just before its
+    // report, so a failing test comes after the reports of the tests before it.
+    let ro = match pre {
+        Some(res) => Some(res?),
+        None => None,
+    };
+
     // 27: Zero Area Face degenerates to a point location
-    let ok = !need || {
-        let surface = super::super::required(b.face(f)?.surface.as_ref())?;
-        !surface.is_degenerate_point(k, face_tol / 4.0, Some(&domain))?
+    let ok = match &ro {
+        Some(ro) => ro.ok27,
+        None => !need || shape_test27(k, b, f, &domain, face_tol)?,
     };
     rtn &= cx
         .rep
         .this_value(b, C, this, 27, ok, face_tol / 4.0, || UNDEF_DOUBLE)?;
 
     // 28: Zero Area Face degenerates to a curve shape
-    let ok = !need || {
-        let surface = super::super::required(b.face(f)?.surface.as_ref())?;
-        !surface.is_degenerate_curve(k, EFF_ZERO_DEG, Some(&domain), face_tol / 4.0)?
+    let ok = match &ro {
+        Some(ro) => ro.ok28,
+        None => !need || shape_test28(k, b, f, &domain, face_tol)?,
     };
     rtn &= cx
         .rep
         .this_value(b, C, this, 28, ok, face_tol / 4.0, || UNDEF_DOUBLE)?;
 
     // 32: Face has Coincident Vertices
-    let ok = !cx.rep.need(2) || seams::assert_test_face32(k, b, f)?;
+    let ok = match &ro {
+        Some(ro) => ro.ok32,
+        None => !need2 || seams::assert_test_face32(k, b, f)?,
+    };
     rtn &= cx.rep.this_bool(b, C, this, 32, ok)?;
     // 33: Face has Coincident Edges
-    let ok = !cx.rep.need(2) || seams::assert_test_face33(k, b, f)?;
+    let ok = match &ro {
+        Some(ro) => ro.ok33,
+        None => !need2 || seams::assert_test_face33(k, b, f)?,
+    };
     rtn &= cx.rep.this_bool(b, C, this, 33, ok)?;
     // 34: Face has Coincident Edges
-    let ok = !cx.rep.need(2) || assert_test_face34(k, b, f)?;
+    let ok = match &ro {
+        Some(ro) => ro.ok34,
+        None => !need2 || assert_test_face34(k, b, f)?,
+    };
     rtn &= cx.rep.this_bool(b, C, this, 34, ok)?;
     // 37: Face InnerLoops must nest inside the OuterLoop and outside each other
     let ok = !need || seams::assert_test_face37(k, b, f)?;
     rtn &= cx.rep.this_bool(b, C, this, 37, ok)?;
     // 38: Face Loops must be disjoint in the Face UVSpace; a Face with no Surface has
     // no UVSpace to check - AssertTest 3 reports it
-    let ok = !cx.rep.need(2) || !has_surface || seams::assert_test_face38(k, b, f)?;
+    let ok = !need2 || !has_surface || seams::assert_test_face38(k, b, f)?;
     rtn &= cx.rep.this_bool(b, C, this, 38, ok)?;
     Ok(rtn)
 }
@@ -540,4 +784,102 @@ fn assert_test_face39(b: &Brep, f: FaceId) -> Result<bool> {
 
     // arrive here when no Vertex is shared by two Face Loops
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::Point3;
+    use crate::primitive::api_primitives::create_box;
+    use std::collections::BTreeSet;
+
+    /// [`face`] of face `f` on a copy of `b` at level 2 with `pre` precomputed: its result and
+    /// its reports, as text.
+    fn face_checked(
+        k: &mut Kernel,
+        b: &Brep,
+        f: FaceId,
+        pre: Option<Result<FaceShapeReadonly>>,
+    ) -> (String, Vec<String>) {
+        let mut b = b.clone_standing_for_self().unwrap();
+        let keys = |x: EntityRef| {
+            crate::topology::owner_identity_of(crate::topology::NamingScheme::Notify, None, x)
+        };
+        let index = base::Index::new(&b);
+        let given = BTreeSet::new();
+        let mut reports = AssertArray::new();
+        let got = {
+            let mut cx = Cx {
+                rep: super::super::Rep {
+                    array: Some(&mut reports),
+                    level: 2,
+                    stitched: false,
+                },
+                keys: &keys,
+                given: &given,
+                index: &index,
+                edge_sets: super::super::edge::EdgeSets::default(),
+                net_gaps: super::super::NetGapCache::default(),
+            };
+            format!("{:?}", face(k, &mut b, &mut cx, f, pre))
+        };
+        let lines = reports.reports().iter().map(|r| format!("{r:?}")).collect();
+        (got, lines)
+    }
+
+    /// With nothing precomputed each shape test runs just before its report, as a walk on one
+    /// thread always ran them: a face whose test 27 fails (a domain of one point) and whose test
+    /// 32 errors (a vertex use without its vertex) has test 27 reported when the error comes.
+    #[test]
+    fn a_shape_test_error_comes_after_the_reports_of_the_tests_before_it() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0).unwrap();
+        let f = b.face_list()[0];
+        let lu = crate::topology::face::p4::upward_loopuses(&b, f, false, None).unwrap()[0];
+        let vu = crate::topology::loopuse::vertexuses(&b, lu, None).unwrap()[0].unwrap();
+        b.vertexuse_mut(vu).unwrap().vertex = None;
+        let keys = |x: EntityRef| {
+            crate::topology::owner_identity_of(crate::topology::NamingScheme::Notify, None, x)
+        };
+        let index = base::Index::new(&b);
+        let given = BTreeSet::new();
+        let mut reports = AssertArray::new();
+        let point = Extent2d::from_bounds(0.0, 0.0, 0.0, 0.0);
+        let got = {
+            let mut cx = Cx {
+                rep: super::super::Rep {
+                    array: Some(&mut reports),
+                    level: 2,
+                    stitched: false,
+                },
+                keys: &keys,
+                given: &given,
+                index: &index,
+                edge_sets: super::super::edge::EdgeSets::default(),
+                net_gaps: super::super::NetGapCache::default(),
+            };
+            face_shape(&mut k, &mut b, &mut cx, f, &point, true, None)
+        };
+        assert!(got.is_err(), "test 32 errors: {got:?}");
+        let tests: Vec<u64> = reports.reports().iter().map(|r| r.test_index).collect();
+        assert!(
+            tests.contains(&27),
+            "test 27 reported before the error: {tests:?}"
+        );
+        assert!(!tests.iter().any(|&t| t >= 32), "{tests:?}");
+    }
+
+    /// A face whose precomputed shape tests failed is tested by the walk itself (F32): the same
+    /// result and reports as with nothing precomputed, tests 27 and 28 reported before any
+    /// failure of tests 32 to 34, as a walk on one thread reports them.
+    #[test]
+    fn a_precomputed_face_failure_is_left_to_the_walk() {
+        let mut k = Kernel::default();
+        let b = create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0).unwrap();
+        for &f in b.face_list() {
+            let want = face_checked(&mut k, &b, f, None);
+            let failed = Err(crate::SolidError::invalid_input("test", "test 33 failed"));
+            assert_eq!(face_checked(&mut k, &b, f, Some(failed)), want, "{f:?}");
+        }
+    }
 }

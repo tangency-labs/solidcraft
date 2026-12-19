@@ -2489,15 +2489,9 @@ impl OdeArea<'_> {
     ///
     /// Those of the curve evaluation and the inner integration evaluator.
     pub fn evaluate(&self, k: &Kernel, t: f64, dydx: &mut Vec<f64>) -> Result<()> {
-        let pv = self.uv_curve.evaluate(k, t, 1, true, true)?;
-        let p0 = pv
-            .first()
-            .copied()
-            .ok_or_else(|| null("OdeArea: no curve point"))?;
-        let p1 = pv
-            .get(1)
-            .copied()
-            .ok_or_else(|| null("OdeArea: no curve tangent"))?;
+        let mut pv = [Vec3::ZERO; 2];
+        self.uv_curve.evaluate_into(k, t, true, true, &mut pv)?;
+        let [p0, p1] = pv;
 
         let num_components = self.y_scale.len();
         if p1.x == 0.0 {
@@ -3975,9 +3969,17 @@ fn keep_trim_covered(
     // (an edit that left the trim as it was, its tolerance not lowered, uncovers nothing: the
     // trim covered before is the trim now; the corners of a body whose trims already meet
     // there are most of them, each a deep bisection of a trim just within its tolerance)
-    if tolerance >= before.tolerance
-        && format!("{:?}", held_curve(b, holder)?.kind()) == format!("{:?}", before.trim.kind())
-    {
+    let unchanged = tolerance >= before.tolerance && {
+        let now = held_curve(b, holder)?;
+        match (
+            crate::geom::content::content_id(now),
+            crate::geom::content::content_id(&before.trim),
+        ) {
+            (Some(a), Some(c)) => a == c,
+            _ => format!("{:?}", now.kind()) == format!("{:?}", before.trim.kind()),
+        }
+    };
+    if unchanged {
         return Ok(());
     }
     // "Certify geometry" off (`Kernel::uncertified`): an edited trim whose sampled distance from

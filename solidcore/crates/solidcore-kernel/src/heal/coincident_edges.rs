@@ -122,7 +122,7 @@ pub(crate) fn rebuild_degenerate_trims_on_valid_edges(
             continue;
         };
         let check_faces = affected_faces(b, &[e], &[])?;
-        let rebuilt = b.with_rollback(
+        let rebuilt = b.with_local_rollback(
             |b| {
                 let before_local = local_check(k, b, &check_faces, &[e])?;
                 let tol_before = edge::tolerance(b, e)?;
