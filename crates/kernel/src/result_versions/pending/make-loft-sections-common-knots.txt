@@ -1,0 +1,1 @@
+make: a surface loft skins each column of its sections on the knots they need within half the zone tolerance, not the exact union of their knots (#34057)

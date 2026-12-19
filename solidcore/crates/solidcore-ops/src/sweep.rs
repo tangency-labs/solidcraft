@@ -106,6 +106,7 @@ type Out<T> = std::result::Result<T, Error>;
 
 pub mod birail;
 pub mod centerline;
+mod common_knots;
 pub mod controlled;
 pub mod railed;
 mod record;
@@ -2884,10 +2885,16 @@ fn skinned_sheet(
     {
         return Err(Error::Argument);
     }
-    let all: Vec<Curve> = sections.iter().flatten().map(nurbs_line).collect();
+    let mut rows: Vec<Vec<Curve>> = sections
+        .iter()
+        .map(|s| s.iter().map(nurbs_line).collect())
+        .collect();
     let made = run(
         "loft_sheet",
         |k| -> solidcore::Result<Out<(Brep, Traced)>> {
+            // each column on the knots its curves need, not the exact union of theirs (#34057)
+            common_knots::on_common_knots(k, &mut rows)?;
+            let all: Vec<Curve> = rows.iter().flatten().cloned().collect();
             let mut made = parsed!(parse(k, &all));
             let unit = Extent1d::from_min_max(0.0, 1.0);
             for c in &mut made.curves {

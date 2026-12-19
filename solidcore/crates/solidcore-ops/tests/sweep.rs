@@ -2192,6 +2192,52 @@ fn a_loft_sheet_to_a_turned_square_is_a_band() {
     assert_eq!(all, (0..8).collect::<Vec<_>>());
 }
 
+/// `bezier` (a cubic's four points, on [0, 1]) with each of `cuts` inserted as a knot: the same
+/// cubic, cut into spans that are each one piece of it.
+fn cut_cubic(bezier: [[f64; 3]; 4], cuts: &[f64]) -> Curve {
+    use solidcore::nurbs::crv_basic::Curve as Nurb;
+    use solidcore::nurbs::math::{CPoint, NOW};
+    let pw = bezier.iter().map(|&[x, y, z]| CPoint::new(x, y, z, NOW)).collect();
+    let mut c = Nurb::new(pw, 3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).unwrap();
+    for &t in cuts {
+        c = c.insert_knot(t, 1).unwrap();
+    }
+    Curve::Nurbs {
+        degree: 3,
+        points: c.cpts().iter().map(|p| [p.x, p.y, p.z, 1.0]).collect(),
+        knots: c.knots().to_vec(),
+    }
+}
+
+/// tangency-labs/solidcraft#34057: a ruled sheet between two cubics, one cut at 0.25, 0.5 and
+/// 0.75 and the other at 0.3 and 0.6, is skinned on the knots its sections need, not the union
+/// of theirs. Each section is one cubic over [0, 1], so every knot of the union (0.25, 0.3, 0.5,
+/// 0.6, 0.75) goes with an error of rounding only, but the first and the last, which keep each
+/// section's ends and end tangents (the kernel's `common_knots_within`): the face's net is
+/// 2 × 6 on v knots 0⁴, 0.25, 0.75, 1⁴, where the exact union gave 2 × 9. The net's corners are
+/// the sections' ends, bit for bit.
+#[test]
+fn a_loft_sheet_between_sections_cut_apart_is_skinned_on_the_knots_they_need() {
+    let low = [[0.0, 0.0, 0.0], [1.0, 2.0, 0.0], [2.0, -2.0, 0.0], [3.0, 0.0, 0.0]];
+    let high = [[0.0, 0.0, 5.0], [1.0, -1.0, 5.0], [2.0, 3.0, 5.0], [3.0, 1.0, 5.0]];
+    let sections = [
+        vec![cut_cubic(low, &[0.25, 0.5, 0.75])],
+        vec![cut_cubic(high, &[0.3, 0.6])],
+    ];
+    let (b, _) = loft_sheet(&sections, 1).unwrap();
+    let (record, _) = b.to_record().unwrap();
+    let net = solidcore_ops::surface_cvs::face_net(&record, 0).unwrap();
+    assert_eq!([net.rows, net.cols], [2, 6]);
+    assert_eq!(net.knots[1], [0.0, 0.0, 0.0, 0.0, 0.25, 0.75, 1.0, 1.0, 1.0, 1.0]);
+    let corners = [net.points[0], net.points[5], net.points[6], net.points[11]];
+    let mut ends = vec![low[0], low[3], high[0], high[3]];
+    let mut got = corners.to_vec();
+    let key = |p: &[f64; 3]| (p[2].to_bits(), p[0].to_bits());
+    ends.sort_by_key(key);
+    got.sort_by_key(key);
+    assert_eq!(got, ends);
+}
+
 /// A loft at degree 1 between two 40 by 40 squares 20 apart, each with a circular hole of
 /// radius 5 on the axis, is the block less the straight bore: 32000 - 500 pi. A circle has no
 /// corner, so where each is drawn from (its reference direction) or which way round it runs
