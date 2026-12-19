@@ -3517,8 +3517,8 @@ mod tests {
     #[test]
     fn a_collapsed_boundary_reads_no_bending() {
         use crate::nurbs::b_spline_surface::BSplineSurface;
-        use crate::nurbs::math::{CPoint, NOW};
         use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+        use crate::nurbs::math::{CPoint, NOW};
         let k = Kernel::default();
         let noise = 1e-15;
         let row = |i: usize| -> Vec<CPoint> {
@@ -3528,7 +3528,12 @@ mod tests {
                     match i {
                         0 => CPoint::new(0.0, noise * jf, noise * jf * jf, NOW),
                         1 => CPoint::new(5.0, -5.0 + 5.0 * jf, if j == 1 { 3.0 } else { 1.0 }, NOW),
-                        _ => CPoint::new(10.0, -10.0 + 10.0 * jf, if j == 1 { 4.0 } else { 0.0 }, NOW),
+                        _ => CPoint::new(
+                            10.0,
+                            -10.0 + 10.0 * jf,
+                            if j == 1 { 4.0 } else { 0.0 },
+                            NOW,
+                        ),
                     }
                 })
                 .collect()
@@ -3558,7 +3563,10 @@ mod tests {
         assert!(sv.length() < 1e-13 && su.length() > 1.0, "{su:?} {sv:?}");
         assert!(su.cross(sv).length() > EFF_ZERO * su.length() * sv.length());
         for off in [1.0, -1.0] {
-            assert!(bending_toward_ball(&k, &s, at, off).unwrap().is_none(), "{off}");
+            assert!(
+                bending_toward_ball(&k, &s, at, off).unwrap().is_none(),
+                "{off}"
+            );
             let inside = bending_toward_ball(&k, &s, Point2::new(0.5, 0.5), off)
                 .unwrap()
                 .expect("the bending reads inside the patch");
