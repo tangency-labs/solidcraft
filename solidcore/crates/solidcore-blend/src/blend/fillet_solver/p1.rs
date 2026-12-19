@@ -523,6 +523,17 @@ impl FilletSurfaceGenerator {
                 ));
             }
         }
+        // (a round square to its edge: the circles in its stations' planes, about the
+        // centre line through both rails)
+        if let (Self::Circular(g), Some(ball), Some(center)) =
+            (&*self, ball, center_line.as_deref_mut())
+        {
+            if ball.square_to_edge() {
+                return g
+                    .create_surface_of_sections(k, approx_tol_3d, false, center, rail1, rail2)
+                    .map(|s| (Surface::from(s), None));
+            }
+        }
         let uv = [uv1, uv2];
         let [s1, s2] = surfaces;
         let [uv1, uv2] = uv;
@@ -723,6 +734,11 @@ pub struct FilletSolver {
     /// ([`crate::blend::fillet_executive::session::FilletSession::prepare_chamfers`]),
     /// which its surface by its definition keeps (solidcore's, #2486).
     pub chamfer: Option<crate::surface::procedural_blend::chamfer::ChamferDefinition>,
+    /// Not upstream: whether [`FilletSolver::chamfer`]'s offsets are the ones whose feet are its
+    /// sizes along the faces' curves on an exact section
+    /// ([`crate::blend::chamfer_section::offsets`]), not the straight section's. A two-distance
+    /// round's exact conic between faces that bend in the section is built only from those.
+    pub chamfer_on_curves: bool,
     /// Not upstream (T-7073): where the chamfer holds two different setbacks at every station
     /// ([`FilletSolver::station_setbacks`]), rail 1's offset over rail 0's at the station last
     /// solved or read; the solver's radius is rail 0's offset and [`FilletSolver::set_offsets`]
@@ -924,6 +940,7 @@ impl FilletSolver {
             rail_end_names: RailEndNames::TrimCurveSide,
             end_plans: [None, None],
             chamfer: None,
+            chamfer_on_curves: false,
             station_ratio: 1.0,
             law_corner_pieces: Vec::new(),
         }
@@ -2681,6 +2698,13 @@ pub trait FilletSolverOps: AsFilletSolverOps {
     /// is a [`VariableRadiusFs`].
     fn variable_radius_mut(&mut self) -> Option<&mut VariableRadiusFs> {
         None
+    }
+
+    /// Not upstream: the round a variable-radius solver's law builds
+    /// ([`crate::blend::fillet_law::RoundSection`]); the rolling ball for every other
+    /// solver.
+    fn round_section(&self) -> crate::blend::fillet_law::RoundSection {
+        crate::blend::fillet_law::RoundSection::RollingBall
     }
 
     /// `GetRadiusCornerParameters` (virtual, the fork's 6eecf04): the parameters on the

@@ -1038,6 +1038,67 @@ fn split_pieces_keep_their_numbers_across_evaluations() {
     }
 }
 
+/// #32314: two sizes changed in one `parameters.change` left a slot arc's end within the sketch
+/// solver's tolerance of its circle (1e-9 mm), 1.2e-10 rad from where the profile's segment ends.
+/// The cut's walls on that arc were then not matched to it, got names from geometry, and the next
+/// sketch on the flange's face was refused: "this face's history is not exact".
+#[test]
+fn hole_walls_keep_their_curves_names_when_two_sizes_change_at_once() {
+    let script: Value = serde_json::from_str(include_str!("../../../../examples/regressions/face_sketch_after_two_sizes_change.json")).unwrap();
+    let mut s = crate::session();
+    s.run_script(&script).unwrap();
+    let failed: Vec<(String, String)> = s.doc.features.iter().filter_map(|f| Some((f.name.clone(), s.model.result(f.id)?.error.clone()?))).collect();
+    assert!(failed.is_empty(), "{failed:?}");
+    let body = s.model.state().bodies.first().map(|b| b.name.clone()).expect("a body");
+    let names: Vec<String> = listed(&mut s, &body).into_iter().map(|(name, ..)| name).collect();
+    for wall in ["F5:side:a2#1", "F5:side:a2#2", "F7:side:c1#1", "F7:side:c2#2"] {
+        assert!(names.iter().any(|n| n == wall), "{wall} in {names:?}");
+    }
+}
+
+/// A design saved before #32314's fix can hold a reference to a hole wall under the name the wall
+/// had while its arc was not matched to its sketch curve: a name from geometry, here the slot
+/// wall's edge as `F3:bottom…|F3:top…#[F3:bottom…]#1`. The wall is named after its curve now
+/// (`F5:side:a2#1`), as it was on the next rebuild that solved the arc closely before the fix
+/// too. The geometric name says nothing of the curve, so the reference is not guessed at: the
+/// chamfer asks for its edge again, naming the reference, and nothing else in the design fails
+/// or moves. Picked again, it builds on the wall as a chamfer made today does.
+#[test]
+fn a_hole_wall_reference_saved_under_its_geometric_name_asks_for_the_edge_again() {
+    let script: Value = serde_json::from_str(include_str!("../../../../examples/regressions/face_sketch_after_two_sizes_change.json")).unwrap();
+    // The part with its slot cut and both sizes changed at once, without the mid holes.
+    let steps = script["commands"].as_array().unwrap();
+    let mut s = crate::session();
+    let commands: Vec<Value> = [&steps[..48], &steps[65..]].concat();
+    s.run_script(&json!({"commands": commands})).unwrap();
+    let pick = json!([-524.3354297693334, -1384.4868972701925, -12.491060009458746]);
+    run(&mut s, "solid.chamfer", json!({"edges": [pick], "distance": 0.3, "name": "WallChamfer"}));
+    let chamfer = id(&s, "WallChamfer");
+    let exact = vec!["F3:bottom:F2:side:l2|F5:side:a2#1".to_string()];
+    assert_eq!(s.doc.feature(chamfer).unwrap().edge_names, exact);
+    assert_eq!(error(&s, "WallChamfer"), None);
+    let built = volume_of(&s, "Body1");
+
+    // The name main stored for this edge after the same one-step change.
+    let stored = "F3:bottom:F2:side:l2|F3:top:F2:side:l2#[F3:bottom:F2:side:l2]#1".to_string();
+    s.doc_mut().feature_mut(chamfer).unwrap().edge_names = vec![stored.clone()];
+    s.refresh();
+    assert_eq!(reselect(&s, "WallChamfer"), Some(stored), "{:?}", error(&s, "WallChamfer"));
+    let failed: Vec<String> =
+        s.doc.features.iter().filter(|f| s.model.result(f.id).is_some_and(|r| r.error.is_some())).map(|f| f.name.clone()).collect();
+    assert_eq!(failed, ["WallChamfer"], "only the chamfer asks");
+    // No chamfer was built on another edge: the part is the one without it.
+    let without = volume_of(&s, "Body1");
+    assert!(without > built + 1e-3, "{without} vs {built}");
+
+    // Picked again it is the chamfer on the wall.
+    s.doc_mut().feature_mut(chamfer).unwrap().edge_names = exact;
+    s.refresh();
+    assert_eq!(error(&s, "WallChamfer"), None);
+    let again = volume_of(&s, "Body1");
+    assert!((again - built).abs() < 1e-9, "{again} vs {built}");
+}
+
 /// #3902: a design saved before the pieces of a face were numbered by place opens with its
 /// features marked `kernel_piece_order`, and evaluates: its pieces are named alike every time it
 /// is evaluated. (Which numbers they get is not promised to be the ones it was saved with.)
@@ -2832,6 +2893,228 @@ fn saved_symmetric_thicken_skin_names_nested_copy() {
             assert!(solidcraft_kernel::measure(&built.body).unwrap().volume > 0.0);
         }
     }
+}
+
+#[test]
+fn numbered_face_projection_recovers_one_of_two_edges_between_whole_faces() {
+    for pick in [Vec3::new(0., -10., 4.), Vec3::new(0., 10., 4.)] {
+        let mut s = crate::session();
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 8, "body_name": "Half"}));
+        run(&mut s, "solid.box", json!({"corner": [0, -20, -1], "length": 20, "width": 40, "height": 10, "operation": "cut"}));
+        let original = {
+            let state = s.model.state();
+            let body = state.body("Half").unwrap();
+            let names = solidcraft_doc::naming::edge_names(body);
+            let mut edges = (0..body.body.topology().edge_count())
+                .filter(|&edge| solidcraft_kernel::edge_distance(&body.body, edge, pick).unwrap().is_some_and(|distance| distance < 1e-8));
+            let edge = edges.next().unwrap();
+            assert!(edges.next().is_none());
+            names[edge].clone()
+        };
+        assert!(original.contains('~'), "{original}");
+        let whole = original.rsplit_once('~').unwrap().0;
+        let (left, right) = whole.split_once('|').unwrap();
+        let legacy = format!("{left}#1|{right}");
+        let profile = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Projection"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.project", json!({"refs": [{"body": "Half", "edge": [pick.x, pick.y, pick.z]}]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut doc = solidcraft_doc::Document::clone(&s.doc);
+        let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(profile).unwrap().kind else { panic!("sketch") };
+        sketch.links[0].edge_name = Some(legacy.clone());
+        let mut cold = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
+        cold.model.no_cache = true;
+        cold.refresh();
+        assert_eq!(error(&cold, "Projection"), None);
+        let state = cold.model.state();
+        let projected = &state.sketch(profile).unwrap().sketch;
+        assert!(!projected.links[0].lost);
+        assert_eq!(projected.links[0].edge_name.as_deref(), Some(legacy.as_str()));
+        let hit = solidcraft_doc::naming::locate_edge(state.body("Half").unwrap(), &original, pick).unwrap();
+        assert!(hit.on_point);
+        assert_eq!(
+            serde_json::to_value(&projected.curves).unwrap(),
+            serde_json::to_value(&s.model.state().sketch(profile).unwrap().sketch.curves).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&projected.points).unwrap(),
+            serde_json::to_value(&s.model.state().sketch(profile).unwrap().sketch.points).unwrap()
+        );
+        // A radius-10 half-disc extruded 8 mm: (pi * 10² / 2) * 8.
+        assert!(has_volume(&cold, "Half", 400. * std::f64::consts::PI));
+
+        let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(profile).unwrap().kind else { panic!("sketch") };
+        sketch.links[0].source = solidcraft_sketch::LinkSource::Edge { body: "Half".into(), at: Vec3::new(0., 0., 4.) };
+        let mut missing = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
+        missing.refresh();
+        assert!(error(&missing, "Projection").is_some(), "a point inside the planar face identifies neither rim");
+    }
+}
+
+/// The two cross-bore rims share whole faces; an edit must retain the exact pick.
+#[test]
+fn numbered_cross_bore_projection_survives_edit_and_reopen() {
+    for sign in [-1., 1.] {
+        let mut s = crate::session();
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 30, "body_name": "Bar"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 40, "base": [-20, 0, 15], "axis": "X", "operation": "cut", "targets": ["Bar"]}));
+        // x² + y² = 100 and y² + (z - 15)² = 25: y = 3, z = 19,
+        // x = ±sqrt(91). Each sign belongs to a different closed intersection curve.
+        let pick = Vec3::new(sign * 91_f64.sqrt(), 3., 19.);
+        let original = {
+            let state = s.model.state();
+            let body = state.body("Bar").unwrap();
+            let names = solidcraft_doc::naming::edge_names(body);
+            let mut edges = (0..body.body.topology().edge_count())
+                .filter(|&edge| solidcraft_kernel::edge_distance(&body.body, edge, pick).unwrap().is_some_and(|d| d <= body.body.tolerance()));
+            let edge = edges.next().unwrap();
+            assert!(edges.next().is_none());
+            names[edge].clone()
+        };
+        let (whole, _) = original.rsplit_once('~').expect("two rims between the same faces");
+        let (left, right) = whole.split_once('|').unwrap();
+        let legacy = format!("{left}#1|{right}");
+        let profile = run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Projection"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.project", json!({"refs": [{"body": "Bar", "edge": [pick.x, pick.y, pick.z]}]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut doc = solidcraft_doc::Document::clone(&s.doc);
+        let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(profile).unwrap().kind else { panic!("sketch") };
+        sketch.links[0].edge_name = Some(legacy.clone());
+        // Emulate the exact pick stored by the older design, away from a tessellation vertex.
+        sketch.links[0].source = solidcraft_sketch::LinkSource::Edge { body: "Bar".into(), at: pick };
+        let saved_source = sketch.links[0].source.clone();
+        let mut cold = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
+        cold.model.no_cache = true;
+        cold.refresh();
+        assert_eq!(error(&cold, "Projection"), None);
+        let expected = cold.model.state().sketch(profile).unwrap().sketch.clone();
+        assert!(!expected.links[0].lost);
+        run(&mut cold, "sketch.edit", json!({"sketch": "Projection"}));
+        run(&mut cold, "sketch.line", json!({"points": [[20, 20], [21, 20]]}));
+        run(&mut cold, "sketch.finish", json!({}));
+        let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&cold.doc.to_json()).unwrap());
+        reopened.model.no_cache = true;
+        reopened.refresh();
+        assert_eq!(error(&reopened, "Projection"), None);
+        let state = reopened.model.state();
+        let actual = &state.sketch(profile).unwrap().sketch;
+        assert!(!actual.links[0].lost);
+        assert_eq!(actual.links[0].edge_name.as_deref(), Some(legacy.as_str()));
+        assert_eq!(actual.links[0].source, saved_source);
+        // Compare only the projected curves: the edit also added an unrelated line.
+        for index in expected.link_curves(&expected.links[0].id) {
+            assert_eq!(actual.curves[index], expected.curves[index]);
+            assert_eq!(actual.curve_link_geom(index), expected.curve_link_geom(index));
+        }
+        let body = state.body("Bar").unwrap();
+        let hit = solidcraft_doc::naming::locate_edge(body, &original, pick).unwrap();
+        assert!(hit.on_point);
+        assert!(solidcraft_kernel::edge_distance(&body.body, hit.edge, Vec3::new(-pick.x, pick.y, pick.z)).unwrap().unwrap() > 1.);
+    }
+}
+
+#[test]
+fn saved_center_on_numbered_whole_cylinder_edge_reopens() {
+    let mut s = crate::session_new(solidcraft_doc::Document::default());
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20, "name": "Cylinder"}));
+    run(&mut s, "construct.point.center", json!({"of": {"edge": [10, 0, 20]}, "name": "Center"}));
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let features = saved["features"].as_array_mut().unwrap();
+    let center = features.iter_mut().find(|f| f["name"] == "Center").unwrap();
+    let canonical = center["def"]["of"]["name"].as_str().unwrap().to_string();
+    assert!(canonical.contains(":side:c1"), "{canonical}");
+    let old = canonical.replace(":side:c1", ":side:c1#2");
+    center["def"]["of"]["name"] = json!(old);
+    let mut cold = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    cold.model.no_cache = true;
+    cold.refresh();
+    assert_eq!(error(&cold, "Center"), None);
+    let state = cold.model.state();
+    let body = state.body("Body1").unwrap();
+    let at = Vec3::new(10.0, 0.0, 20.0);
+    assert!(solidcraft_doc::naming::locate_edge(body, &canonical, at).is_ok());
+    // Only the construction reference may recover the supporting circle.
+    assert!(solidcraft_doc::naming::locate_edge(body, &old, at).is_err());
+    // Cylinder: pi r² h = 2000 pi mm³; the construction point adds no material.
+    assert!((volume_of(&cold, "Body1") - 2000.0 * std::f64::consts::PI).abs() < 1e-7);
+    assert!(solidcraft_doc::naming::locate_edge(body, &old, Vec3::new(10.0, 0.0, 10.0)).is_err());
+}
+
+#[test]
+fn saved_fillet_on_numbered_cylinder_rim_reopens() {
+    let mut s = crate::session_new(solidcraft_doc::Document::default());
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20, "name": "Cylinder"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 0, 20]], "radius": 1, "name": "Round"}));
+    assert_eq!(error(&s, "Round"), None);
+    let expected_volume = volume_of(&s, "Body1");
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let round = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Round").unwrap();
+    let canonical = round["edge_names"][0].as_str().unwrap();
+    assert!(canonical.contains(":side:c1") && canonical.contains(":top"), "{canonical}");
+    // A numbered face piece recovers the unique rim between today's whole faces.
+    let old = canonical.replace(":side:c1", ":side:c1#2");
+    round["edge_names"] = json!([old]);
+    let mut cold = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    cold.model.no_cache = true;
+    cold.refresh();
+    assert_eq!(error(&cold, "Round"), None);
+    assert_eq!(reselect(&cold, "Round"), None);
+    // Renaming the same rim must preserve the fillet's material result.
+    assert!((volume_of(&cold, "Body1") - expected_volume).abs() < 1e-7);
+}
+
+#[test]
+fn numbered_round_wall_pattern_axis_reopens_on_the_same_rim() {
+    let mut s = crate::session_new(solidcraft_doc::Document::default());
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5, "name": "Cylinder"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 5}));
+    run(&mut s, "sketch.circle.center", json!({"center": [5, 0], "radius": 1}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 2, "operation": "join", "name": "Boss"}));
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Boss"], "axis": {"edge": [0, 10, 5]}, "count": 4, "name": "Ring"}));
+    let check = |s: &Session| {
+        assert_eq!(error(s, "Ring"), None);
+        assert_eq!(reselect(s, "Ring"), None);
+        // Cylinder pi*10²*5 plus four bosses pi*1²*2 = 508*pi mm³.
+        assert!(has_volume(s, "Body1", 508.0 * std::f64::consts::PI), "{:?}", volumes(s));
+        for at in [[5.0, 0.0, 6.0], [0.0, 5.0, 6.0], [-5.0, 0.0, 6.0], [0.0, -5.0, 6.0]] {
+            assert!(solid_at(s, at), "missing boss at {at:?}");
+        }
+        assert!(!solid_at(s, [0.0, 0.0, 6.0]));
+    };
+    check(&s);
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let ring = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Ring").unwrap();
+    let axis = &mut ring["pattern"]["axis_ref"];
+    let canonical = axis["name"].as_str().unwrap().to_string();
+    assert!(canonical.contains(":side:c1") && canonical.contains(":top"), "{canonical}");
+    let old = canonical.replace(":side:c1", ":side:c1#2");
+    axis["name"] = json!(old);
+    let reopen = |saved: &Value| {
+        let mut cold = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+        cold.model.no_cache = true;
+        cold.refresh();
+        cold
+    };
+    let cold = reopen(&saved);
+    check(&cold);
+    let state = cold.model.state();
+    let body = state.body("Body1").unwrap();
+    assert!(solidcraft_doc::naming::locate_edge(body, &canonical, Vec3::new(0.0, 10.0, 5.0)).is_ok());
+    assert!(solidcraft_doc::naming::locate_edge(body, &old, Vec3::new(0.0, 10.0, 5.0)).is_err());
+    // Same saved name, but a pick halfway down the wall cannot recover the rim axis.
+    let ring = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Ring").unwrap();
+    ring["pattern"]["axis_ref"]["at"] = json!([10, 0, 2.5]);
+    let refused = reopen(&saved);
+    assert_eq!(reselect(&refused, "Ring").as_deref(), Some(old.as_str()));
 }
 
 /// A former half of a shelled cylinder still defines the same supporting axis (#5553).
