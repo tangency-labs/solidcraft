@@ -3267,6 +3267,31 @@ fn motion_study_easings_and_step_t_curve_formulas_drive_and_round_trip() {
 }
 
 #[test]
+fn shortening_a_study_below_its_configuration_or_parameter_keys_is_refused() {
+    let mut s = slider_and_hinge_with_params();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "parameters.add", json!({"name": "len", "expression": "10 mm"}));
+    run(&mut s, "config.configure", json!({"params": ["stroke", "len"]}));
+    run(&mut s, "config.row", json!({"name": "Compact", "values": {"param:stroke": "12 mm", "param:len": "10 mm"}}));
+    run(&mut s, "config.row", json!({"name": "Extended", "values": {"param:stroke": "40 mm", "param:len": "20 mm"}}));
+    run(
+        &mut s,
+        "motion.study",
+        json!({"name": "Modes", "steps": 10, "configs": [{"step": 0, "config": "Compact"}, {"step": 6, "config": "Extended"}],
+            "params": [{"step": 8, "name": "len", "value": "30 mm"}]}),
+    );
+    // A new study may not key a step past its end; neither may a shorter one keep such a key.
+    let e = s.execute("motion.study", &json!({"study": "Modes", "steps": 7})).unwrap_err().to_string();
+    assert!(e.contains("parameter key step 8 exceeds study steps (7)"), "{e}");
+    let e = s.execute("motion.study", &json!({"study": "Modes", "steps": 4})).unwrap_err().to_string();
+    assert!(e.contains("exceeds study steps (4)"), "{e}");
+    assert_eq!(s.doc.assembly.studies[0].steps, 10);
+    // Dropping the keys together with the new length is fine.
+    run(&mut s, "motion.study", json!({"study": "Modes", "steps": 4, "configs": [{"step": 0, "config": "Compact"}], "params": []}));
+    assert_eq!(s.doc.assembly.studies[0].steps, 4);
+}
+
+#[test]
 fn motion_study_config_and_param_keys_drive_models_export_and_preserve_doc() {
     let mut s = slider_and_hinge_with_params();
     run(&mut s, "component.activate", json!({"component": "root"}));
@@ -5632,6 +5657,42 @@ fn solved_interference_reports_the_pose_the_motion_actually_reached() {
     let samples = clear["solved_interference"]["samples"].as_array().unwrap();
     assert_eq!(clear["solved_interference"]["decided"].as_u64(), Some(2), "{clear}");
     assert!(samples.iter().all(|s| s["parts"][0]["result"] == "no_overlap" && s["parts"][0].get("volume_mm3").is_none()), "{clear}");
+}
+
+/// A part that gains small bodies is still checked whole. The reserved block shares its part
+/// with 42 screw-sized cubes inside the quarter circle, where the cable's box covers them but
+/// the cable itself stays more than 4 mm off: 43 bodies at 13 poses, past the 32 bodies the
+/// check once refused and past the 512 kernel queries it once stopped at (each cube needs its
+/// own, since no box clears it). Every pair is decided, and the block still overlaps.
+#[test]
+fn solved_interference_checks_a_part_that_gained_many_small_bodies() {
+    let mut s = r20_hinge(0.0);
+    run(&mut s, "component.activate", json!({"component": "Reserved block"}));
+    for i in 0..7 {
+        for j in 0..6 {
+            let center = [-9.0 + 1.2 * f64::from(i), 22.0 + 1.2 * f64::from(j), 12.0];
+            run(&mut s, "solid.box", json!({"center": center, "length": 0.5, "width": 0.5, "height": 0.5, "body_name": format!("Screw {i}-{j}")}));
+        }
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hinge cable", "od": 2, "solved_against": ["Reserved block:1"], "joint": "Turn", "from": 0, "to": -12, "samples": 13}),
+    );
+    let si = &checked["solved_interference"];
+    let samples = si["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 13, "{checked}");
+    assert_eq!(si["decided"].as_u64(), Some(13 * 43), "{checked}");
+    assert_eq!(si["undecided"].as_u64(), Some(0), "{checked}");
+    for sample in samples {
+        let parts = sample["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 43, "{checked}");
+        for part in parts {
+            let expected = if part["body"] == "Reserved block" { "overlap" } else { "no_overlap" };
+            assert_eq!(part["result"], expected, "{part}");
+        }
+    }
 }
 
 /// A budget that runs out leaves the pairs it did not reach unchecked, with the reason: the
