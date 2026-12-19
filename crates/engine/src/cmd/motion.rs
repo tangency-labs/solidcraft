@@ -561,13 +561,17 @@ fn collide_set(
 }
 
 /// The exact volume `a` and `b` share where their frames place them, or `None` when it was not
-/// worked out: the intersection failed, its result is not finite, or `intersections_left` ran out.
-/// The pair is first placed relative to `fa`'s translation, as the depth query places it, so a
-/// distant common translation does not round away their overlap.
-fn shared_volume(a: &Body, fa: &Mat, b: &Body, fb: &Mat, _tol: f64, intersections_left: &mut usize) -> Option<f64> {
-    let ([fa, fb], _) = cad_geom::affine::recenter_pair(fa, fb).ok()?;
+/// worked out: the intersection failed, its result is not a finite volume, or `intersections_left`
+/// ran out. The pair is first placed relative to `fa`'s translation, as the depth query places it,
+/// so a distant common translation does not round away their overlap. Where rounding the relative
+/// translation may move a body by more than `tol`, the volume would not decide the pair either way.
+fn shared_volume(a: &Body, fa: &Mat, b: &Body, fb: &Mat, tol: f64, intersections_left: &mut usize) -> Option<f64> {
+    let ([fa, fb], rounding) = cad_geom::affine::recenter_pair(fa, fb).ok()?;
+    if !(rounding <= tol) {
+        return None;
+    }
     *intersections_left = intersections_left.checked_sub(1)?;
-    contact_sweep::intersection_volume((a, fa), (b, fb)).ok().filter(|volume| volume.is_finite())
+    contact_sweep::intersection_volume((a, fa), (b, fb)).ok().filter(|volume| volume.is_finite() && *volume >= 0.0)
 }
 
 /// The fixed skew direction of [`inside`]'s ray.
