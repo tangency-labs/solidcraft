@@ -1461,6 +1461,7 @@ impl SavedModel {
                 frame_bodies: Default::default(),
                 fingerprint_texts: Default::default(),
                 dogbones: Default::default(),
+                parting_drafts: Default::default(),
                 // Older saved models have none: no release made a Rebuild Surface.
                 net_edits: match s.get("net_edits") {
                     Some(v) => {
@@ -1568,6 +1569,8 @@ impl SavedModel {
                 // legacy split's picks (`lineage::legacy_picks_digest`) finds no pieces in them
                 // and takes them as the design's evaluation they were saved as.
                 legacy_picks: BTreeMap::new(),
+                // Nor the pieces a cut named by size: a saved model's pieces carry no lineage to choose them again.
+                name_kept_by: BTreeMap::new(),
                 // What a cut was drawn as is read by the evaluation that made it.
                 cut_extents: BTreeMap::new(),
                 // Fold replay falls back to `sources` (pre-fold state) when opened from cache.
