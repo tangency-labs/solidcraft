@@ -347,6 +347,10 @@ pub enum Sel {
     Body {
         name: String,
     },
+    /// A named origin made by joint.origin, distinct from a joint with the same name.
+    JointOrigin {
+        name: String,
+    },
     /// An edge, identified by a point on it.
     Edge {
         body: String,
@@ -4267,6 +4271,16 @@ impl Session {
         self.last_capture_state = Some((resolved_occs, resolved_joints));
     }
 
+    /// A removed occurrence can take its named origins with it. Their names may be reused.
+    fn prune_joint_origin_state(&mut self) {
+        if self.visibility.hidden_joint_origins.is_empty() && !self.selection.iter().any(|item| matches!(item, Sel::JointOrigin { .. })) {
+            return;
+        }
+        let names: std::collections::HashSet<&str> = self.doc.assembly.origins.iter().map(|origin| origin.name.as_str()).collect();
+        self.visibility.hidden_joint_origins.retain(|name| names.contains(name.as_str()));
+        self.selection.retain(|item| !matches!(item, Sel::JointOrigin { name } if !names.contains(name.as_str())));
+    }
+
     /// Refresh normally, retaining the last joint solve for commands that report its outcome.
     fn refresh_with_joint_report(&mut self, want_joint_report: bool) -> Option<solidcraft_doc::joints::Solution> {
         let mut solved = None;
@@ -4295,6 +4309,7 @@ impl Session {
         }
         self.revision += 1;
         self.prune_occurrence_state();
+        self.prune_joint_origin_state();
         // A Thickness analysis's limits given as expressions follow the parameters they name.
         self.follow_thickness_limits();
         // Looked at only when what the groups can name has changed, not on every refresh.
@@ -7564,6 +7579,7 @@ impl Session {
             rebase_hidden(&mut before.visibility.hidden_occurrences, &live.hidden_occurrences, &start.hidden_occurrences);
             rebase_hidden(&mut before.visibility.disabled_occurrences, &live.disabled_occurrences, &start.disabled_occurrences);
             rebase_hidden(&mut before.visibility.hidden_folders, &live.hidden_folders, &start.hidden_folders);
+            rebase_hidden(&mut before.visibility.hidden_joint_origins, &live.hidden_joint_origins, &start.hidden_joint_origins);
         }
         // The rest of what is shown, in the copy's names, before the remap below takes this
         // session's hidden bodies into it.
@@ -7592,6 +7608,7 @@ impl Session {
         merge_hidden(&mut self.visibility.hidden_occurrences, &start.hidden_occurrences, &computed.visibility.hidden_occurrences);
         merge_hidden(&mut self.visibility.disabled_occurrences, &start.disabled_occurrences, &computed.visibility.disabled_occurrences);
         merge_hidden(&mut self.visibility.hidden_folders, &start.hidden_folders, &computed.visibility.hidden_folders);
+        merge_hidden(&mut self.visibility.hidden_joint_origins, &start.hidden_joint_origins, &computed.visibility.hidden_joint_origins);
         self.body_renames = computed.body_renames;
         self.body_name_change = computed.body_name_change;
         // Only committed source reads cross back from the worker. A no-op read must not
@@ -7733,6 +7750,8 @@ impl Session {
             self.selection = computed.selection;
             self.selection_all_bodies = computed.selection_all_bodies;
         }
+        // An origin deleted on the worker may have been hidden in the live view meanwhile.
+        self.prune_joint_origin_state();
         // These counters describe the same computed history. Adopt them as a pair
         // before accounting for the view jump past the live tab's last revision.
         self.revision = computed.revision;
