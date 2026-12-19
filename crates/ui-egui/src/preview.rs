@@ -1243,9 +1243,12 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     app.preview.retain_joint_pose = app.dialog.as_ref().is_some_and(|d| d.preview_enabled && crate::dialogs_assembly::alignment_dialog(d));
     // A Mirror's operation follows whether a copy meets the body it was made from: Join when one
     // overlaps or touches its body, New Body when none does. It is set once for each pick of
-    // bodies and plane, so an operation picked by hand afterwards stays until they change.
+    // bodies and plane, so an operation picked by hand afterwards stays until they change. The
+    // check shown stays until the preview of new picks comes in: only one made for the current
+    // picks sets the row, so a leftover for earlier picks never replaces a hand pick (#34433).
     if let Some((key, meets)) = app.preview.mirror_meets
         && app.preview.mirror_decided != Some(key)
+        && app.dialog.as_ref().and_then(|d| dialog_mirror(app, d)).is_some_and(|p| mirror_key(&p) == key)
         && let Some(d) = app.dialog.as_mut().filter(|d| matches!(d.kind, crate::dialogs::Kind::Mirror))
     {
         d.extra.insert("combine".into(), Value::Bool(meets));
@@ -4270,6 +4273,35 @@ mod tests {
         assert_eq!(operation(&mut h), Some(false), "apart: New Body");
         pick(&mut h, "Face");
         assert_eq!(operation(&mut h), Some(true), "about its face again: Join");
+
+        // #34433: the check shown for the earlier picks (about its face: Join) stays until the
+        // preview of new picks comes in. New Body picked by hand for the new plane in between is
+        // not replaced by it, nor by the current check once it is in.
+        pick(&mut h, "Far");
+        let d = h.app.dialog.as_mut().unwrap();
+        d.extra.insert("combine".into(), json!(false));
+        let d = h.app.dialog.take().unwrap();
+        mirror_operation_picked(&mut h.app, &d);
+        h.app.dialog = Some(d);
+        assert_eq!(h.app.preview.mirror_meets.map(|(_, meets)| meets), Some(true), "the check shown is still the face's");
+        h.frame();
+        let combine = |h: &Harness| h.app.dialog.as_ref().and_then(|d| d.extra.get("combine")).and_then(Value::as_bool);
+        assert_eq!(combine(&h), Some(false), "a check for the earlier plane does not replace New Body picked by hand");
+        let current = |h: &Harness| h.app.dialog.as_ref().and_then(|d| dialog_mirror(&h.app, d)).map(|p| mirror_key(&p));
+        let began = std::time::Instant::now();
+        while h.app.preview.busy || h.app.preview.mirror_meets.map(|(key, _)| key) != current(&h) {
+            assert!(began.elapsed() < std::time::Duration::from_secs(60), "the preview did not finish");
+            h.frame();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        h.frames(2);
+        assert_eq!(combine(&h), Some(false), "the current check keeps the hand pick");
+        // Back to the face with nothing picked by hand: the check for the plane before (apart)
+        // does not set the row, the current one (touching) does.
+        pick(&mut h, "Face");
+        h.frame();
+        assert_eq!(combine(&h), Some(false), "nothing set yet from the far plane's check");
+        assert_eq!(operation(&mut h), Some(true), "the current check sets Join");
     }
 
     /// #17377: OK on a Mirror before its preview has set the operation sets it on the spot, so a
