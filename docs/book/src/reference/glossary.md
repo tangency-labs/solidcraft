@@ -526,6 +526,22 @@ Extrude, which makes an exact solid from a profile; a Form Extrude makes a cage 
 - **Elsewhere:** extrude in a freeform or subdivision workspace.
 - **For translators:** not Extrude, and not the drag that extrudes faces or edges of a Form's cage.
 
+### Form Revolve
+
+A command that starts a Form from one profile by turning the profile about an axis in its plane.
+
+The profile is open or closed and lies on one side of the axis. Where it meets the axis the Form
+has a *pole*. The Form's cage follows the profile and the axis until it is sculpted, as a Form
+Pipe follows its path. Compare Revolve, which makes an exact solid from a profile; a Form Revolve
+makes a cage to sculpt.
+
+- **In SolidCraft:** `form.revolve` with an axis (`axis_curve`, `axis_edge` or `axis_direction`),
+  `angle`, `symmetric`, `segments`, `around`, `corner_angle` and `caps`; a Form's saved `pipe`
+  record carries `generator: {revolve: …}` beside its source.
+- **Don't use:** Form lathe, Form spin, cage revolve (for this command).
+- **Elsewhere:** revolve in a freeform or subdivision workspace.
+- **For translators:** not Revolve and not Surface Revolve.
+
 ### frozen point
 
 A Form control point that edits of the Form's shape leave where it is.
@@ -985,6 +1001,20 @@ design, which then keeps a copy of its own. It is an app setting, not part of a 
 - **Don't use:** preset, template, library rule.
 - **Elsewhere:** rule library, sheet metal style library.
 - **For translators:** "personal" as in the user's own, not private or confidential.
+
+### pole (of a Form Revolve)
+
+A point where the profile of a Form Revolve meets its axis.
+
+The rings of quads around the axis stop short of a pole, and a grid of quads closes the Form over
+it. The Form is round there, as on a ball, or has a sharp tip, as on a cone, when the profile
+leaves the axis at more than the corner angle from square to it.
+
+- **In SolidCraft:** the ends of the profile of `form.revolve` that lie on the axis; `around` is
+  raised to a multiple of 8 for a full turn with a pole.
+- **Don't use:** apex, singularity, cap (a cap closes the end of a part of a turn).
+- **Elsewhere:** pole, apex.
+- **For translators:** not a magnetic pole and not a pole of a spline's control net.
 
 ### pose (of a flexible occurrence)
 

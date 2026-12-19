@@ -14,6 +14,7 @@ mod extrude;
 mod freeze_tests;
 mod pipe;
 mod refined_weld;
+mod revolve;
 mod weld_references;
 
 const CREATE: TypedContract<params::Create> = TypedContract::new();
@@ -45,6 +46,7 @@ const MATCH: TypedContract<params::Match> = TypedContract::new();
 const SURFACE: TypedContract<params::Surface> = TypedContract::new();
 const PIPE: TypedContract<params::Pipe> = TypedContract::new();
 const EXTRUDE: TypedContract<params::Extrude> = TypedContract::new();
+const REVOLVE: TypedContract<params::Revolve> = TypedContract::new();
 const BLEND_IMPORT: TypedContract<params::BlendImport> = TypedContract::new();
 const BLEND_EXPORT: TypedContract<params::BlendExport> = TypedContract::new();
 
@@ -71,6 +73,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("form.extrude","Form Extrude",crate::checked!("form.extrude",extrude::create)).begins_edit().icon("edit").at("SURFACE","FORMS")
         .noundo().doc_only().contract(&EXTRUDE).output(output_schema_for::<params::Reply>)
         .params("sketch and optional curves, or body and optional edges: one closed, flat profile of at most 128 curves that does not cross itself; distance?: mm along the normal of the profile's plane, either way (20); symmetric?: false; segments?: 3..256 around the profile (16); layers?: 1..64 along the distance (2), at most 1875 cage faces in all; corner_angle?: degrees, 1..180 (30), a sharper turn of the profile stays a sharp edge; caps?: true, close both ends. regenerate?: false, required to replace a sculpted cage."),
+    CommandSpec::new("form.revolve","Form Revolve",crate::checked!("form.revolve",revolve::create)).begins_edit().icon("edit").at("SURFACE","FORMS")
+        .noundo().doc_only().contract(&REVOLVE).output(output_schema_for::<params::Reply>)
+        .params("sketch and optional curves, or body and optional edges: one open or closed profile of at most 128 curves in one half-plane beside the axis; axis: axis_curve (+ axis_sketch), a straight sketch line, or axis_edge (+ axis_body), a straight edge, or axis_direction (+ axis_origin), world mm; angle?: degrees, 0.001..360 either way (360); symmetric?: false; segments?: 1..256 along the profile (16); around?: 1..256 around the axis (16), raised to a multiple of 8 where the profile meets the axis, at most 1875 cage faces in all; corner_angle?: degrees, 1..180 (30), a sharper turn of the profile stays a sharp edge and a profile that leaves the axis at more makes a pointed tip; caps?: true, close a partial turn of a closed profile. regenerate?: false, required to replace a sculpted cage."),
     CommandSpec::new("form.surface","Form Surface",crate::checked!("form.surface",surface)).begins_edit().icon("edit").at("SURFACE","FORMS")
         .noundo().doc_only().contract(&SURFACE).output(output_schema_for::<params::Reply>)
         .params("body, face: existing CAD source; segments?: [U,V] (2,2); continuity?:0|1. Edit interior guide points while retaining the source rim; Finish replaces that face in its solid. A retained-repair tool preview requires reattach:{swap,reverse_u,reverse_v} and unchanged guide counts."),
@@ -251,8 +256,9 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
     let mut scratch = s.scratch();
     scratch.forms_prototype = Some(Box::new(source.as_ref().clone()));
     type Preview = (&'static str, bool, fn(&mut Session, &Value) -> Result<Value>);
-    let operations: [Preview; 9] = [
+    let operations: [Preview; 10] = [
         ("extrude", args.extrude.is_some(), extrude::create),
+        ("revolve", args.revolve.is_some(), revolve::create),
         ("pipe", args.pipe.is_some(), pipe::create),
         ("surface", args.surface.is_some(), if repairing_surface { surface_repair } else { surface }),
         ("matching", args.matching.is_some(), if repairing_match { matching_repair } else { matching }),
@@ -837,7 +843,7 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
             profile.transform_picks(&inverse);
         }
         if let Some(pipe) = &mut definition.pipe {
-            pipe.source.transform_picks(&inverse);
+            pipe.transform_picks(&inverse);
         }
     }
     let previous = form.editing_feature.and_then(|id| s.doc.feature(id)).and_then(|f| match &f.kind {
@@ -1301,7 +1307,7 @@ fn edit_with_mode(s: &mut Session, p: &Value, retained: bool) -> Result<Value> {
         profile.transform_picks(&frame);
     }
     if let Some(pipe) = &mut definition.pipe {
-        pipe.source.transform_picks(&frame);
+        pipe.transform_picks(&frame);
     }
     let mut form = crate::forms_prototype::Form::from_definition(definition, levels, Some(feature.id))?;
     form.repair = repair_error.clone();
@@ -4024,6 +4030,28 @@ mod tests {
         assert_eq!(s.doc.to_json(), welded);
         // The source still finishes as it was opened.
         s.execute("form.prototype.commit", &json!({})).unwrap();
+        assert_eq!(s.doc.to_json(), welded);
+    }
+
+    #[test]
+    fn form_revolve_refuses_to_replace_the_source_of_a_refined_weld_before_it_edits() {
+        let (mut s, [a, b]) = refined_weld_fixture(0.0);
+        // A profile before both Forms on the timeline, where the edited Form may follow it:
+        // a rectangle beside the world Y axis.
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY","name":"Profile"})).unwrap()["sketch"].as_u64().unwrap();
+        s.execute("sketch.rectangle.two_point", &json!({"p0":[10,0],"p1":[40,30]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("timeline.reorder", &json!({"feature":sketch,"position":0})).unwrap();
+        s.execute("form.refined_weld", &json!({"features":[a,b]})).unwrap();
+        let welded = s.doc.to_json();
+        s.execute("form.edit", &json!({"feature":a})).unwrap();
+        let source = s.forms_prototype.as_ref().unwrap().definition();
+        for request in [json!({"sketch":sketch,"axis_direction":[0,1,0]}), json!({})] {
+            let error = s.execute("form.revolve", &request).unwrap_err().to_string();
+            assert!(error.contains("remove the refined Weld before replacing its Form source"), "{request}: {error}");
+            let form = s.forms_prototype.as_ref().unwrap();
+            assert_eq!((form.definition(), form.editing_feature, form.inspect()["undo"].as_u64()), (source.clone(), Some(a), Some(0)));
+        }
         assert_eq!(s.doc.to_json(), welded);
     }
 

@@ -30,7 +30,7 @@ pub(super) fn recompute(s: &Session, definition: &mut Definition, component: u64
     let (state, frame) = state(s, component, editing)?;
     let inverse = crate::kernel::affine::inverse(&frame).map_err(|_| error("the pipe author frame is not invertible"))?;
     let mut local = pipe.as_ref().clone();
-    local.source.transform_picks(&inverse);
+    local.transform_picks(&inverse);
     definition.cage = local.recompute(&definition.cage, &state)?;
     Ok(())
 }
@@ -139,7 +139,7 @@ pub(super) fn install(
     built: solidcraft_feature_forms::pipe_network::BuiltPipe,
     size: f64,
 ) -> Result<Value> {
-    pipe.source.transform_picks(frame);
+    pipe.transform_picks(frame);
     let current = s.forms_prototype.as_ref();
     let placement = if current.is_some_and(|f| f.pipe.is_some()) {
         current.map(|f| f.placement.clone()).ok_or_else(|| error("the pipe edit session ended"))?
@@ -174,6 +174,7 @@ pub(super) fn install(
 pub(super) fn sculpted(pipe: &Pipe) -> EngineError {
     error(match pipe.generator {
         Some(Generator::Extrude(_)) => "changing a sculpted extrusion requires explicit regeneration from its profile",
+        Some(Generator::Revolve(_)) => "changing a sculpted revolve requires explicit regeneration from its profile",
         None => "changing a sculpted pipe requires explicit regeneration from its path",
     })
 }

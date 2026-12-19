@@ -109,6 +109,7 @@ pub const DOCUMENTED: &[&str] = &[
     "form.prototype.weld",
     "form.refined_weld",
     "form.repair",
+    "form.revolve",
     "form.surface",
     "frame.end_cap",
     "frame.end_plate",

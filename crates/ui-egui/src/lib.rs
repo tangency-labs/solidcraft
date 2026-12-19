@@ -2659,7 +2659,14 @@ impl SolveApp {
             forms_prototype::command_completed(self, id);
             if matches!(
                 id,
-                "form.prototype.create" | "form.edit" | "form.repair" | "form.surface" | "form.pipe" | "form.extrude" | "form.blend.import"
+                "form.prototype.create"
+                    | "form.edit"
+                    | "form.repair"
+                    | "form.surface"
+                    | "form.pipe"
+                    | "form.extrude"
+                    | "form.revolve"
+                    | "form.blend.import"
             ) {
                 forms_prototype::opened(self);
             }
@@ -4233,7 +4240,7 @@ impl SolveApp {
         {
             self.last_command = Some((spec.id.to_string(), spec.label.to_string()));
         }
-        if matches!(id, "form.pipe" | "form.extrude" | "form.surface") {
+        if matches!(id, "form.pipe" | "form.extrude" | "form.revolve" | "form.surface") {
             forms_prototype::start_source(self, id);
             return;
         }
@@ -4468,7 +4475,7 @@ impl SolveApp {
 
     /// Does starting `id` open a tool or a dialog?
     pub(crate) fn interactive(&self, id: &str) -> bool {
-        matches!(id, "form.prototype.create" | "form.pipe" | "form.extrude" | "form.surface")
+        matches!(id, "form.prototype.create" | "form.pipe" | "form.extrude" | "form.revolve" | "form.surface")
             || tools::Tool::for_command(id).is_some()
             || dialogs::Dialog::for_command(self, id).is_some()
     }

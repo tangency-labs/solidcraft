@@ -1,0 +1,896 @@
+//! Expected controls, counts and points on the surface are worked out by hand in each test.
+use super::revolve::settled;
+use super::tests::{open_edges, volume};
+use super::*;
+use std::collections::BTreeSet;
+
+/// The point at radius `r` and height `z` in the half-plane of +X beside the Z axis.
+fn m(r: f64, z: f64) -> Vec3 {
+    Vec3::new(r, 0.0, z)
+}
+
+fn near(a: Vec3, b: Vec3) -> bool {
+    a.dist(b) < 1e-9
+}
+
+/// `point` turned right-handed about the Z axis by `degrees`.
+fn turned(point: Vec3, degrees: f64) -> Vec3 {
+    let (sin, cos) = det::sin_cos(degrees.to_radians());
+    Vec3::new(
+        point.x * cos - point.y * sin,
+        point.x * sin + point.y * cos,
+        point.z,
+    )
+}
+
+/// Each of `paths` as a polyline the chain runs along forward, or backward.
+fn polylines(paths: &[Vec<Vec3>], forward: bool) -> Vec<Path<'_>> {
+    let polyline = |points| Path {
+        points,
+        pieces: &[],
+        tolerance: 0.0,
+        forward,
+    };
+    paths.iter().map(|path| polyline(path)).collect()
+}
+
+/// The sides of the polygon through `corners`, one path each.
+fn sides(corners: &[Vec3]) -> Vec<Vec<Vec3>> {
+    Ring::new(corners.to_vec())
+        .edges()
+        .map(|(a, b)| vec![*a, *b])
+        .collect()
+}
+
+/// A turn about the Z axis with corners above 30 degrees and closed ends.
+fn about_z(angle: f64, segments: usize, around: usize) -> Turn {
+    Turn {
+        origin: Vec3::ZERO,
+        direction: Vec3::Z,
+        angle,
+        symmetric: false,
+        segments,
+        around,
+        corner_angle: 30.0,
+        caps: true,
+    }
+}
+
+fn turn(paths: &[Vec<Vec3>], turn: &Turn) -> Result<Revolved, Refused> {
+    revolved(&polylines(paths, true), turn)
+}
+
+/// The point on the surface of every vertex of `cage`.
+fn limit_points(cage: &ProfileCage) -> Vec<Vec3> {
+    let count = cage.points.len();
+    let stencils = limit::stencils(count, &cage.faces, &cage.creases, &cage.corners);
+    limit::limits(&cage.points, &stencils.unwrap())
+}
+
+/// How many edges meet at each vertex.
+fn valences(cage: &ProfileCage) -> Vec<usize> {
+    let mut edges = BTreeSet::new();
+    for face in &cage.faces {
+        for (a, b) in Ring::new(face.clone()).edges() {
+            edges.insert([*a.min(b), *a.max(b)]);
+        }
+    }
+    let mut valences = vec![0; cage.points.len()];
+    for end in edges.into_iter().flatten() {
+        valences[end] += 1;
+    }
+    valences
+}
+
+/// A 10 by 20 rectangle from radius 10 to 20 and height 0 to 20, anticlockwise seen with the
+/// axis pointing up on the left.
+fn rectangle() -> Vec<Vec<Vec3>> {
+    sides(&[m(10.0, 0.0), m(20.0, 0.0), m(20.0, 20.0), m(10.0, 20.0)])
+}
+
+/// The stations of [`rectangle`] in twelve segments: 60 mm of outline in steps of 5 mm from its
+/// first corner, 2, 4, 2 and 4 to a side.
+fn rectangle_stations() -> [Vec3; 12] {
+    [
+        (10.0, 0.0),
+        (15.0, 0.0),
+        (20.0, 0.0),
+        (20.0, 5.0),
+        (20.0, 10.0),
+        (20.0, 15.0),
+        (20.0, 20.0),
+        (15.0, 20.0),
+        (10.0, 20.0),
+        (10.0, 15.0),
+        (10.0, 10.0),
+        (10.0, 5.0),
+    ]
+    .map(|(r, z)| m(r, z))
+}
+
+/// The point of the half circle of radius 10 about (0, 0, 10) at `degrees` from its lower end
+/// on the axis.
+fn on_half_circle(degrees: f64) -> Vec3 {
+    let (sin, cos) = det::sin_cos(degrees.to_radians());
+    m(10.0 * sin, 10.0 - 10.0 * cos)
+}
+
+/// That half circle from (0, 0, 0) up to (0, 0, 20) as `chords` equal chords.
+fn half_circle(chords: u32) -> Vec<Vec3> {
+    (0..=chords)
+        .map(|step| on_half_circle(180.0 * f64::from(step) / f64::from(chords)))
+        .collect()
+}
+
+#[test]
+fn a_closed_profile_turned_once_round_is_a_ring_whose_circles_pass_through_its_stations() {
+    let paths = rectangle();
+    let built = turn(&paths, &about_z(360.0, 12, 16)).unwrap();
+    assert_eq!((built.around, built.poles), (16, 0));
+    let cage = &built.cage;
+    // Sixteen rings of twelve controls and a quad between any two neighbours; the last ring
+    // joins the first, so nothing is open.
+    assert_eq!(
+        (cage.points.len(), cage.faces.len(), cage.around),
+        (192, 192, 12)
+    );
+    assert_eq!(open_edges(cage), 0);
+    // The straight sides keep their controls on the outline. Around the axis the two
+    // neighbours of a control add up to 2 cos 22.5 degrees of it, so the circle through a
+    // station of radius r has its controls at r * 6 / (4 + 2 cos 22.5 degrees) = 1.026034 r.
+    let k = 3.0 / (2.0 + det::cos(22.5_f64.to_radians()));
+    assert!((k - 1.026_034).abs() < 1e-6);
+    let stations = rectangle_stations();
+    let surface = limit_points(cage);
+    for ring in 0..16 {
+        let degrees = 22.5 * ring as f64;
+        for (column, station) in stations.iter().enumerate() {
+            let control = turned(m(station.x * k, station.z), degrees);
+            assert!(
+                near(cage.points[ring * 12 + column], control),
+                "{ring} {column}"
+            );
+            // The surface passes through the station turned to this step.
+            assert!(near(surface[ring * 12 + column], turned(*station, degrees)));
+        }
+    }
+    // The four corners of the rectangle are four sharp circles of sixteen edges, the last of
+    // each from the last ring back to the first; nothing else is sharp, and no control is fixed.
+    assert_eq!(cage.creases.len(), 4 * 16);
+    for crease in [[0, 12], [2, 14], [6, 18], [8, 20], [180, 0], [186, 6]] {
+        assert!(cage.creases.contains(&crease), "{crease:?}");
+    }
+    assert!(!cage.creases.contains(&[1, 13]));
+    assert!(cage.corners.is_empty());
+    // The cage is a prism 20 high over the ring between two regular 16-gons whose corners lie
+    // at 10 k and 20 k: 8 sin 22.5 degrees (400 - 100) k^2 of area. Its faces point outward.
+    let prism = 20.0 * 8.0 * det::sin(22.5_f64.to_radians()) * 300.0 * k * k;
+    assert!((volume(cage) - prism).abs() < 1e-8, "{}", volume(cage));
+    // Drawn the other way round, and turned the other way, it is the same ring facing outward.
+    let mut backward = paths.clone();
+    backward.reverse();
+    let other = revolved(&polylines(&backward, false), &about_z(360.0, 12, 16)).unwrap();
+    assert!((volume(&other.cage) - prism).abs() < 1e-8);
+    let left = turn(&paths, &about_z(-360.0, 12, 16)).unwrap();
+    assert!((volume(&left.cage) - prism).abs() < 1e-8);
+    assert!(near(left.cage.points[12], turned(m(10.0 * k, 0.0), -22.5)));
+}
+
+#[test]
+fn a_half_circle_on_the_axis_closes_at_two_poles_with_a_square_grid_at_each() {
+    // 512 chords of 0.35 degrees each: no corner, and sixteen segments end on every 32nd
+    // point, 11.25 degrees apart. Both ends lie on the axis.
+    let paths = [half_circle(512)];
+    let (built, rounds) = settled(&polylines(&paths, true), &about_z(360.0, 16, 16)).unwrap();
+    assert_eq!((built.around, built.poles), (16, 2));
+    let cage = &built.cage;
+    // Four wedges of 2 by 2 quads at each pole reach two stations along the profile, so the
+    // rings run from station 2 to station 14: sixteen rings of 13 controls, and at each pole
+    // the pole, a node on each of four spokes and one inside each of four wedges.
+    assert_eq!(cage.around, 13);
+    assert_eq!(cage.points.len(), 16 * 13 + 2 * 9);
+    assert_eq!(cage.faces.len(), 16 * 12 + 2 * 16);
+    assert_eq!(open_edges(cage), 0);
+    assert!(cage.creases.is_empty() && cage.corners.is_empty());
+    // A closed surface of quads has twice as many edges as faces, 448: 226 - 448 + 224 = 2, a
+    // sphere. Three quads meet at the four corners of the wedges on each rim, and four at every
+    // other vertex, the poles among them.
+    let valences = valences(cage);
+    assert_eq!(valences.iter().sum::<usize>(), 2 * 448);
+    assert_eq!(valences.iter().filter(|valence| **valence == 3).count(), 8);
+    assert_eq!(
+        valences.iter().filter(|valence| **valence == 4).count(),
+        218
+    );
+    assert_eq!((valences[208], valences[217]), (4, 4));
+    // The corners of the wedges are the rim's controls at 45, 135, 225 and 315 degrees.
+    for ring in [2, 6, 10, 14] {
+        assert_eq!((valences[ring * 13], valences[ring * 13 + 12]), (3, 3));
+    }
+    // The surface passes through every station turned to every step,
+    let surface = limit_points(cage);
+    for ring in 0..16 {
+        for column in 0..13 {
+            let station = on_half_circle(11.25 * (column + 2) as f64);
+            let expected = turned(station, 22.5 * ring as f64);
+            assert!(
+                near(surface[ring * 13 + column], expected),
+                "{ring} {column}"
+            );
+        }
+    }
+    // through both poles,
+    assert!(near(surface[208], m(0.0, 0.0)) && near(surface[217], m(0.0, 20.0)));
+    // and through the points the nodes of the grids were put on. The node on the first spoke
+    // lies on the profile half way to the rim, 11.25 degrees from the pole, at
+    // (10 sin 11.25, 0, 10 - 10 cos 11.25) = (1.950903, 0, 0.192147).
+    assert!(surface[209].dist(Vec3::new(1.950_903, 0.0, 0.192_147)) < 1e-6);
+    assert!(near(surface[209], on_half_circle(11.25)));
+    assert!(near(surface[211], turned(on_half_circle(11.25), 90.0)));
+    // The node inside the first wedge lies sqrt(1/4 + 1/4 - 1/16) = 0.661438 of the way to the
+    // rim, 14.88 degrees from the pole, turned by 45 degrees. Between two of the profile's
+    // points it is on a chord, at most 10 (1 - cos(180 / 1024 degrees)) = 0.00005 inside.
+    let inside = turned(on_half_circle(22.5 * 0.4375_f64.sqrt()), 45.0);
+    assert!(surface[210].dist(inside) < 1e-4, "{:?}", surface[210]);
+    for (vertex, point) in surface.iter().enumerate() {
+        let off = point.dist(m(0.0, 10.0)) - 10.0;
+        assert!((-1e-4..1e-9).contains(&off), "{vertex} {off}");
+    }
+    assert!((1..=250).contains(&rounds), "{rounds}");
+    // Faces point outward, whichever way the half circle is drawn and turned.
+    let ball = volume(cage);
+    assert!(ball > 4000.0, "{ball}");
+    let down = revolved(&polylines(&paths, false), &about_z(360.0, 16, 16)).unwrap();
+    assert!((volume(&down.cage) - ball).abs() < 1e-6);
+    let left = turn(&paths, &about_z(-360.0, 16, 16)).unwrap();
+    assert!((volume(&left.cage) - ball).abs() < 1e-6);
+    // Segments around the axis are raised to a multiple of eight, so that the wedges divide
+    // the rim evenly.
+    assert_eq!(turn(&paths, &about_z(360.0, 16, 10)).unwrap().around, 16);
+}
+
+#[test]
+fn a_closed_profile_with_a_side_on_the_axis_turns_like_the_rest_of_it() {
+    // The half disc: the half circle and its diameter on the axis, which is left out.
+    let arc = half_circle(512);
+    let disc = [arc.clone(), vec![m(0.0, 20.0), m(0.0, 0.0)]];
+    let closed = turn(&disc, &about_z(360.0, 16, 16)).unwrap();
+    let open = turn(std::slice::from_ref(&arc), &about_z(360.0, 16, 16)).unwrap();
+    let same = |cage: &ProfileCage| {
+        let points = cage.points.iter().zip(&open.cage.points);
+        cage.points.len() == open.cage.points.len()
+            && cage.faces == open.cage.faces
+            && points.into_iter().all(|(a, b)| a.dist(*b) < 1e-12)
+    };
+    assert_eq!(closed.poles, 2);
+    assert!(same(&closed.cage));
+    // So does an open profile that runs along the axis before it leaves it: the half circle
+    // after a line up the axis from 5 below its lower end.
+    let stem = [vec![m(0.0, -5.0), m(0.0, 0.0)], arc];
+    assert!(same(&turn(&stem, &about_z(360.0, 16, 16)).unwrap().cage));
+    // A partial turn of the half disc has no ends to close: its two ends meet on the axis.
+    assert_eq!(
+        turn(&disc, &about_z(90.0, 16, 16)).map(|built| built.poles),
+        Err(Refused::PoleCaps)
+    );
+    let mut sheet = about_z(90.0, 16, 16);
+    sheet.caps = false;
+    assert_eq!(turn(&disc, &sheet).map(|built| built.poles), Ok(2));
+}
+
+#[test]
+fn a_partial_turn_of_a_closed_profile_keeps_its_end_rings_in_their_planes_and_closes_them() {
+    let paths = rectangle();
+    let mut quarter = about_z(90.0, 12, 4);
+    quarter.symmetric = true;
+    let built = turn(&paths, &quarter).unwrap();
+    assert_eq!((built.around, built.poles), (4, 0));
+    let cage = &built.cage;
+    // Five rings of twelve at -45, -22.5, 0, 22.5 and 45 degrees. Each end is the grid of an
+    // extrusion's end on the rectangle's ring of 2, 4, 2 and 4 segments: 2 by 4 quads with
+    // three controls inside.
+    assert_eq!(cage.points.len(), 5 * 12 + 2 * 3);
+    assert_eq!(cage.faces.len(), 4 * 12 + 2 * 8);
+    assert_eq!(open_edges(cage), 0);
+    // Four sharp columns over four steps and two rims of twelve edges.
+    assert_eq!(cage.creases.len(), 4 * 4 + 2 * 12);
+    assert!(cage.creases.contains(&[0, 1]) && cage.creases.contains(&[59, 48]));
+    assert!(cage.corners.is_empty());
+    // The first and the last ring are the profile's own controls, which on straight sides are
+    // its stations, turned into the two end planes. The far corner (20, 0, 20) at 45 degrees
+    // is (14.142136, 14.142136, 20).
+    let stations = rectangle_stations();
+    let surface = limit_points(cage);
+    for (column, station) in stations.iter().enumerate() {
+        assert!(near(cage.points[column], turned(*station, -45.0)));
+        assert!(near(cage.points[48 + column], turned(*station, 45.0)));
+        for ring in 0..5 {
+            let expected = turned(*station, -45.0 + 22.5 * ring as f64);
+            assert!(
+                near(surface[ring * 12 + column], expected),
+                "{ring} {column}"
+            );
+        }
+    }
+    assert!(cage.points[54].dist(Vec3::new(14.142_136, 14.142_136, 20.0)) < 1e-6);
+    // The controls inside each end lie in its plane, on the middle line of the rectangle.
+    for (first, degrees) in [(60, -45.0), (63, 45.0)] {
+        for z in [5.0, 10.0, 15.0] {
+            let inside = turned(m(15.0, z), degrees);
+            assert!(
+                cage.points[first..first + 3]
+                    .iter()
+                    .any(|point| near(*point, inside))
+            );
+        }
+    }
+    // Seen along the axis the cage is the ring between two rows of five controls, c0 to c4
+    // times 10 and times 20, where c is the row through the unit circle at the five steps with
+    // its ends on it. By symmetry c2 = (a, 0) and c1, c3 = (b, -e), (b, e), and the three
+    // stations between the ends give
+    //   cos 45 + 4 b + a = 6 cos 22.5,  2 b + 4 a = 6,  4 e + sin 45 = 6 sin 22.5,
+    // so a = (12 + cos 45 - 6 cos 22.5) / 7 = 1.023404, b = 3 - 2 a and e = 0.397248. The area
+    // between the rows is (400 - 100) / 2 times the sum of c[j] x c[j + 1], which is
+    // 2 (sin 45 (b - e) + a e) = 1.599314, and the cage is 20 high: 4797.941.
+    let (sin, cos) = det::sin_cos(22.5_f64.to_radians());
+    let half = 0.5_f64.sqrt();
+    let a = (12.0 + half - 6.0 * cos) / 7.0;
+    let (b, e) = (3.0 - 2.0 * a, (6.0 * sin - half) / 4.0);
+    let prism = 20.0 * 150.0 * 2.0 * (half * (b - e) + a * e);
+    assert!((prism - 4797.941).abs() < 1e-3, "{prism}");
+    assert!((volume(cage) - prism).abs() < 1e-8, "{}", volume(cage));
+    assert!(near(cage.points[24], m(10.0 * a, 0.0)));
+    // Turned the other way, the same solid faces outward as well.
+    quarter.angle = -90.0;
+    let left = turn(&paths, &quarter).unwrap();
+    assert!((volume(&left.cage) - prism).abs() < 1e-8);
+    assert_eq!(open_edges(&left.cage), 0);
+    // An odd number of segments is raised by one for closed ends, and kept without them.
+    quarter.segments = 11;
+    assert_eq!(turn(&paths, &quarter).unwrap().cage.around, 12);
+    quarter.caps = false;
+    let open = turn(&paths, &quarter).unwrap();
+    assert_eq!((open.cage.around, open_edges(&open.cage)), (11, 2 * 11));
+}
+
+#[test]
+fn a_partial_turn_of_an_open_profile_is_a_sheet_with_fixed_corners() {
+    // A line of 20 at radius 10 in two segments, half way round in four steps: five rings of
+    // three controls and eight quads.
+    let paths = [vec![m(10.0, 0.0), m(10.0, 20.0)]];
+    let built = turn(&paths, &about_z(180.0, 2, 4)).unwrap();
+    assert_eq!((built.around, built.poles), (4, 0));
+    let cage = &built.cage;
+    assert_eq!(
+        (cage.points.len(), cage.faces.len(), cage.around),
+        (15, 8, 3)
+    );
+    // Its four corners stay where they are: the ends of the first and of the last ring.
+    let corners: BTreeSet<usize> = cage.corners.iter().copied().collect();
+    assert_eq!(corners, BTreeSet::from([0, 2, 12, 14]));
+    assert!(cage.creases.is_empty());
+    // Two edges along each end ring and four along each end of the profile are open.
+    assert_eq!(open_edges(cage), 2 * 2 + 2 * 4);
+    // The end rings are the line itself and the line half way round,
+    for (column, z) in [0.0, 10.0, 20.0].into_iter().enumerate() {
+        assert!(near(cage.points[column], m(10.0, z)));
+        assert!(near(cage.points[12 + column], Vec3::new(-10.0, 0.0, z)));
+    }
+    // and the surface passes through the line at every step of 45 degrees, its edges included.
+    let surface = limit_points(cage);
+    for ring in 0..5 {
+        for (column, z) in [0.0, 10.0, 20.0].into_iter().enumerate() {
+            let expected = turned(m(10.0, z), 45.0 * ring as f64);
+            assert!(
+                near(surface[ring * 3 + column], expected),
+                "{ring} {column}"
+            );
+        }
+    }
+    // Faces point away from the axis, whichever way the line is drawn and turned.
+    let faces_out = |cage: &ProfileCage| {
+        cage.faces.iter().all(|face| {
+            let at: Vec<Vec3> = face.iter().map(|&index| cage.points[index]).collect();
+            let centre = (at[0] + at[1] + at[2] + at[3]) * 0.25;
+            let away = Vec3::new(centre.x, centre.y, 0.0);
+            (at[2] - at[0]).cross(at[3] - at[1]).dot(away) > 0.0
+        })
+    };
+    assert!(faces_out(cage));
+    let down = revolved(&polylines(&paths, false), &about_z(180.0, 2, 4)).unwrap();
+    assert!(faces_out(&down.cage));
+    assert!(faces_out(
+        &turn(&paths, &about_z(-180.0, 2, 4)).unwrap().cage
+    ));
+    // Once round, the sheet has no corners, and its two ends are open circles.
+    let sleeve = turn(&paths, &about_z(360.0, 2, 16)).unwrap();
+    assert!(sleeve.cage.corners.is_empty());
+    assert_eq!(open_edges(&sleeve.cage), 2 * 16);
+}
+
+#[test]
+fn a_pointed_tip_stays_where_it_is_and_takes_short_cells_and_rings_that_grow() {
+    // A cone of radius 10 and height 20: the triangle (0, 20), (10, 0), (0, 0), whose side on
+    // the axis is left out. The rest runs anticlockwise with the axis from the foot (0, 0)
+    // along the base to the corner (10, 0) and up the slant to the tip.
+    let triangle = sides(&[m(0.0, 20.0), m(10.0, 0.0), m(0.0, 0.0)]);
+    let built = turn(&triangle, &about_z(360.0, 16, 16)).unwrap();
+    assert_eq!((built.around, built.poles), (16, 2));
+    let cage = &built.cage;
+    // Sixteen segments on a base of 10 and a slant of sqrt 500 = 22.3607 are 5 of 2 and 11 of
+    // 2.032789. The slant meets the axis at atan(10 / 20) = 26.57 degrees, so it and its mirror
+    // image turn at the tip by 180 - 2 x 26.57 = 126.9 degrees: a pointed tip. At the foot the
+    // profile is square to the axis and turns by nothing.
+    //
+    // The grid at the tip is two cells deep, and a cell may be 0.005 / 0.085 = 0.0588 long. The
+    // way from the tip to the next station is as long as 2, 4, 8, 16, 32 and 64 cells with
+    // none to five rings whose spacing doubles: 2.032789 / 32 = 0.0635 is too long a cell and
+    // 2.032789 / 64 = 0.0317623 the first short enough. Stations are added at 1, 2, 4, 8, 16
+    // and 32 cells from the tip; the next station is at 64.
+    let slant = 500.0_f64.sqrt();
+    let cell = slant / 11.0 / 64.0;
+    assert!((cell - 0.031_762_3).abs() < 1e-7);
+    // 17 + 6 stations. The foot's rim is station 2 and the tip's is station 20, two cells from
+    // the tip: 16 rings of 19 controls and a grid of nine controls at each pole.
+    assert_eq!(cage.around, 19);
+    assert_eq!(cage.points.len(), 16 * 19 + 2 * 9);
+    assert_eq!(cage.faces.len(), 16 * 18 + 2 * 16);
+    assert_eq!(open_edges(cage), 0);
+    // The corner of the triangle, station 5, is a sharp circle; the tip is fixed, the foot not.
+    assert_eq!(cage.creases.len(), 16);
+    assert!(cage.creases.contains(&[3, 22]));
+    let (foot, tip) = (16 * 19, 16 * 19 + 9);
+    assert_eq!(cage.corners, [tip]);
+    assert!(near(cage.points[tip], m(0.0, 20.0)));
+    // The surface passes through the stations: on the slant at 64, 32, 16, 8, 4 and 2 cells
+    // from the tip (stations 15 to 20, the last the rim), and through the node of the grid at
+    // one cell.
+    let surface = limit_points(cage);
+    let from_tip = |cells: f64| {
+        let out = cells * cell / slant;
+        m(10.0 * out, 20.0 - 20.0 * out)
+    };
+    for (column, cells) in [
+        (13, 64.0),
+        (14, 32.0),
+        (15, 16.0),
+        (16, 8.0),
+        (17, 4.0),
+        (18, 2.0),
+    ] {
+        assert!(near(surface[column], from_tip(cells)), "{column}");
+    }
+    assert!(near(surface[tip + 1], from_tip(1.0)));
+    assert!(near(surface[tip], m(0.0, 20.0)) && near(surface[foot], m(0.0, 0.0)));
+    // On the base: stations 2, 3 and 4 at radius 4, 6 and 8, and the corner.
+    for (column, r) in [(0, 4.0), (1, 6.0), (2, 8.0), (3, 10.0)] {
+        assert!(near(surface[column], m(r, 0.0)), "{column}");
+    }
+    assert!(near(surface[foot + 1], m(2.0, 0.0)));
+    // A cone of 100 pi 20 / 3 = 2094.4: the cage faces outward.
+    assert!(volume(cage) > 2000.0);
+    // With 32 segments around the axis the grid at the tip is four cells deep, the deepest
+    // whose cells may be 0.0588 long. The way to the next station is as long as 4, 6, 10, 18,
+    // 34 and 66 cells with none to five rings: 2.032789 / 34 = 0.0598 is too long a cell and
+    // 2.032789 / 66 = 0.0308 the first short enough. Three stations inside the grid and five
+    // rings are added, 17 + 8 = 25 stations. The foot's grid ends at station 4 and the tip's
+    // four cells from the tip at station 20: 32 rings of 17 controls and two grids of 9 x 9 -
+    // 32 = 49 controls.
+    let four = turn(&triangle, &about_z(360.0, 16, 32)).unwrap().cage;
+    assert_eq!((four.around, four.points.len()), (17, 32 * 17 + 2 * 49));
+    let surface = limit_points(&four);
+    let from_tip = |cells: f64| {
+        let out = cells * (slant / 11.0 / 66.0) / slant;
+        m(10.0 * out, 20.0 - 20.0 * out)
+    };
+    // The rim at 4 cells is the last control of a ring, the first ring at 6 the one before.
+    assert!(near(surface[16], from_tip(4.0)) && near(surface[15], from_tip(6.0)));
+    // With 64 segments around the axis the grid at the tip is eight cells deep, and a cell of
+    // so deep a grid may be 0.0025 long. The way to the next station is as long as 8, 10, 14,
+    // 22, 38, 70, 134, 262, 518 and 1030 cells with none to nine rings: 2.032789 / 518 =
+    // 0.0039 is too long a cell and 2.032789 / 1030 = 0.0019736 the first short enough. Seven
+    // stations inside the grid and nine rings are added, 17 + 16 = 33 stations. The foot's
+    // grid ends at the corner, station 5, and the tip's eight cells from the tip at station
+    // 24: 64 rings of 20 controls and two grids of 17 x 17 - 64 = 225 controls.
+    let deep = turn(&triangle, &about_z(360.0, 16, 64)).unwrap().cage;
+    assert_eq!((deep.around, deep.points.len()), (20, 64 * 20 + 2 * 225));
+    let surface = limit_points(&deep);
+    let from_tip = |cells: f64| {
+        let out = cells * (slant / 11.0 / 1030.0) / slant;
+        m(10.0 * out, 20.0 - 20.0 * out)
+    };
+    // The rim at 8 cells is the last control of a ring, the first ring at 10 the one before.
+    assert!(near(surface[19], from_tip(8.0)) && near(surface[18], from_tip(10.0)));
+    // With the corner angle above 126.9 degrees the tip is round, and the corner of 116.6
+    // degrees at the base is none: no station is added, nothing is sharp and no control fixed.
+    let mut round = about_z(360.0, 16, 16);
+    round.corner_angle = 130.0;
+    let cage = turn(&triangle, &round).unwrap().cage;
+    assert_eq!((cage.around, cage.creases.len()), (13, 0));
+    assert!(cage.corners.is_empty());
+    // Between the two the tip is pointed and the corner is none.
+    round.corner_angle = 120.0;
+    let cage = turn(&triangle, &round).unwrap().cage;
+    assert_eq!((cage.creases.len(), cage.corners.len()), (0, 1));
+}
+
+#[test]
+fn a_profile_on_the_axis_takes_wedges_of_a_quarter_turn_and_an_even_number_of_segments_each() {
+    let counts = |angle: f64, around: usize| about_z(angle, 16, around).wedges();
+    // Once round: four wedges, and the next multiple of eight.
+    assert_eq!(counts(360.0, 16), (4, 16, 2));
+    assert_eq!(counts(-360.0, 10), (4, 16, 2));
+    assert_eq!(counts(360.0, 3), (4, 8, 1));
+    assert_eq!(counts(360.0, 255), (4, 256, 32));
+    // A wedge for each quarter turn or part of one, and two segments to a wedge at the least.
+    assert_eq!(counts(90.0, 1), (1, 2, 1));
+    assert_eq!(counts(90.0, 7), (1, 8, 4));
+    assert_eq!(counts(90.5, 7), (2, 8, 2));
+    assert_eq!(counts(180.0, 5), (2, 8, 2));
+    assert_eq!(counts(-200.0, 5), (3, 6, 1));
+    assert_eq!(counts(271.0, 16), (4, 16, 2));
+    // The next multiple of six above 255 is 258, beyond the most there are: the one before.
+    assert_eq!(counts(270.0, 255), (3, 252, 42));
+    // Parts of a sphere, with two segments to a wedge: a ring more than segments around the
+    // axis, each of 13 controls between the rims, and at each pole the pole, a node on each
+    // spoke, of which there is one more than wedges, and a node inside each wedge.
+    let paths = [half_circle(512)];
+    for (angle, wedges) in [(90.0, 1), (180.0, 2), (270.0, 3), (-180.0, 2)] {
+        let around = 2 * wedges * 2;
+        let request = about_z(angle, 16, around - 1);
+        let (built, rounds) = settled(&polylines(&paths, true), &request).unwrap();
+        assert_eq!((built.around, built.poles), (around, 2), "{angle}");
+        let cage = &built.cage;
+        let (first, grid) = ((around + 1) * 13, 1 + (wedges + 1) + wedges);
+        assert_eq!(cage.points.len(), first + 2 * grid);
+        assert_eq!(cage.faces.len(), around * 12 + 2 * wedges * 4);
+        // The two ends of the turn are open from pole to pole: twelve edges between the rims
+        // and two along a spoke at each pole.
+        assert_eq!(open_edges(cage), 2 * (12 + 2 * 2), "{angle}");
+        // Both poles lie on the edge of the sheet and stay where they are.
+        assert_eq!(cage.corners, [first, first + grid]);
+        assert!(near(cage.points[first], m(0.0, 0.0)));
+        assert!(near(cage.points[first + grid], m(0.0, 20.0)));
+        // Every vertex has its point of the surface on the sphere, or on a chord of the half
+        // circle within 0.00005 of it.
+        for point in limit_points(cage) {
+            let off = point.dist(m(0.0, 10.0)) - 10.0;
+            assert!((-1e-4..1e-9).contains(&off), "{angle} {off}");
+        }
+        assert!((1..=250).contains(&rounds), "{angle} {rounds}");
+    }
+}
+
+#[test]
+fn a_profile_square_to_the_axis_from_a_pole_is_a_disc_of_one_grid() {
+    // A line from the axis out to radius 10 in two segments: the grid of the pole reaches its
+    // free end, so the only ring is the rim, and there are no quads but the grid's sixteen.
+    let paths = [vec![m(0.0, 0.0), m(10.0, 0.0)]];
+    let built = turn(&paths, &about_z(360.0, 2, 16)).unwrap();
+    assert_eq!((built.around, built.poles), (16, 1));
+    let cage = &built.cage;
+    assert_eq!(
+        (cage.around, cage.points.len(), cage.faces.len()),
+        (1, 16 + 9, 16)
+    );
+    assert_eq!(open_edges(cage), 16);
+    assert!(cage.points.iter().all(|point| point.z.abs() < 1e-12));
+    // The edge of the disc passes through the end of the line at every step, and the node on a
+    // spoke lies half way out.
+    let surface = limit_points(cage);
+    for (ring, edge) in surface.iter().enumerate().take(16) {
+        assert!(near(*edge, turned(m(10.0, 0.0), 22.5 * ring as f64)));
+    }
+    assert!(near(surface[17], m(5.0, 0.0)));
+    // Drawn outward and turned right-handed it faces against the axis; drawn inward, along it.
+    let faces = |cage: &ProfileCage| {
+        let at: Vec<Vec3> = cage.faces[0]
+            .iter()
+            .map(|&index| cage.points[index])
+            .collect();
+        (at[2] - at[0]).cross(at[3] - at[1]).z
+    };
+    assert!(faces(cage) < 0.0);
+    let inward = revolved(&polylines(&paths, false), &about_z(360.0, 2, 16)).unwrap();
+    assert!(faces(&inward.cage) > 0.0);
+    assert_eq!(open_edges(&inward.cage), 16);
+}
+
+#[test]
+fn a_turn_is_refused_for_what_is_wrong_with_the_settings_the_axis_or_the_profile() {
+    let refused = |paths: &[Vec<Vec3>], turn: &Turn| {
+        revolved(&polylines(paths, true), turn).map(|built| built.poles)
+    };
+    let line = [vec![m(10.0, 0.0), m(10.0, 20.0)]];
+    let with = |change: &dyn Fn(&mut Turn)| {
+        let mut turn = about_z(360.0, 4, 8);
+        change(&mut turn);
+        refused(&line, &turn)
+    };
+    assert_eq!(with(&|_| ()), Ok(0));
+    let out_of_range: [&dyn Fn(&mut Turn); 11] = [
+        &|t| t.angle = 0.0,
+        &|t| t.angle = 0.0005,
+        &|t| t.angle = -360.5,
+        &|t| t.angle = f64::NAN,
+        &|t| t.segments = 0,
+        &|t| t.segments = MAX_SEGMENTS + 1,
+        &|t| t.around = 0,
+        &|t| t.around = MAX_AROUND + 1,
+        // Once round takes three steps at the least; half way round takes one.
+        &|t| t.around = 2,
+        &|t| t.corner_angle = 0.5,
+        &|t| t.corner_angle = 181.0,
+    ];
+    for change in out_of_range {
+        assert_eq!(with(change), Err(Refused::Settings));
+    }
+    assert_eq!(with(&|t| (t.angle, t.around) = (180.0, 1)), Ok(0));
+    assert_eq!(with(&|t| t.angle = -0.001), Ok(0));
+    // A closed profile takes three segments at the least.
+    assert_eq!(
+        refused(&rectangle(), &about_z(360.0, 2, 8)),
+        Err(Refused::Settings)
+    );
+    let no_axis: [&dyn Fn(&mut Turn); 4] = [
+        &|t| t.direction = Vec3::ZERO,
+        &|t| t.direction = Vec3::new(f64::NAN, 0.0, 1.0),
+        &|t| t.origin = Vec3::new(0.0, f64::INFINITY, 0.0),
+        &|t| t.origin = Vec3::new(0.0, 0.0, 100_001.0),
+    ];
+    for change in no_axis {
+        assert_eq!(with(change), Err(Refused::Axis));
+    }
+    // An axis of any length through any point of it is the same axis.
+    assert_eq!(
+        with(&|t| (t.origin, t.direction) = (m(0.0, -7.0), Vec3::Z * -3.0)),
+        Ok(0)
+    );
+    let turn = about_z(360.0, 4, 8);
+    assert_eq!(refused(&[], &turn), Err(Refused::Source));
+    assert_eq!(refused(&[vec![m(10.0, 0.0)]], &turn), Err(Refused::Source));
+    let far = [vec![m(10.0, 0.0), m(1e6, 0.0)]];
+    assert_eq!(refused(&far, &turn), Err(Refused::Source));
+    // Two lines of which the second starts 1 mm from the end of the first.
+    let apart = [
+        vec![m(10.0, 0.0), m(10.0, 20.0)],
+        vec![m(10.0, 21.0), m(15.0, 30.0)],
+    ];
+    assert_eq!(refused(&apart, &turn), Err(Refused::Gap));
+    // Out along a line and back: a closed profile round no area.
+    let flat = [
+        vec![m(10.0, 0.0), m(10.0, 20.0)],
+        vec![m(10.0, 20.0), m(10.0, 0.0)],
+    ];
+    assert_eq!(refused(&flat, &turn), Err(Refused::NotFlat));
+    // On the axis, across it, and out of its plane.
+    assert_eq!(
+        refused(&[vec![m(0.0, 0.0), m(0.0, 20.0)]], &turn),
+        Err(Refused::OnAxis)
+    );
+    let across = [vec![m(-5.0, 0.0), m(10.0, 20.0)]];
+    assert_eq!(refused(&across, &turn), Err(Refused::OffPlane));
+    let lifted = [vec![m(10.0, 0.0), Vec3::new(5.0, 1.0, 10.0), m(10.0, 20.0)]];
+    assert_eq!(refused(&lifted, &turn), Err(Refused::OffPlane));
+    // An end within a thousandth of the widest radius of the axis, but not on it, would leave
+    // a pinhole: 0.005 of 10. Within a millionth, 0.000001 of 10, it is on the axis.
+    let hair = [vec![m(0.005, 5.0), m(10.0, 0.0)]];
+    assert_eq!(refused(&hair, &turn), Err(Refused::NearAxis));
+    let on = [vec![m(1e-6, 5.0), m(10.0, 0.0)]];
+    assert_eq!(refused(&on, &turn), Ok(1));
+    assert_eq!(refused(&[vec![m(0.02, 5.0), m(10.0, 0.0)]], &turn), Ok(0));
+    let ring = sides(&[m(0.005, 0.0), m(10.0, 0.0), m(10.0, 5.0), m(0.005, 5.0)]);
+    assert_eq!(refused(&ring, &turn), Err(Refused::NearAxis));
+    // The axis may be met at the ends only, or along one whole side of a closed profile.
+    let dips = [vec![m(10.0, 0.0), m(0.0, 5.0), m(10.0, 10.0)]];
+    assert_eq!(refused(&dips, &turn), Err(Refused::Touches));
+    let point = sides(&[m(0.0, 0.0), m(10.0, 0.0), m(10.0, 5.0)]);
+    assert_eq!(refused(&point, &turn), Err(Refused::Touches));
+    let twice = sides(&[
+        m(0.0, 0.0),
+        m(0.0, 2.0),
+        m(5.0, 3.0),
+        m(0.0, 4.0),
+        m(0.0, 6.0),
+        m(9.0, 3.0),
+    ]);
+    assert_eq!(refused(&twice, &turn), Err(Refused::Touches));
+    // Two poles take a segment between their rims and one to each grid.
+    let arc = [half_circle(64)];
+    assert_eq!(refused(&arc, &about_z(360.0, 2, 8)), Err(Refused::TwoPoles));
+    assert_eq!(refused(&arc, &about_z(360.0, 3, 8)), Ok(2));
+    // A closed profile that crosses itself beside the axis: a bow tie.
+    let bow = sides(&[m(10.0, 0.0), m(20.0, 0.0), m(10.0, 10.0), m(20.0, 10.0)]);
+    assert_eq!(refused(&bow, &turn), Err(Refused::MeetsItself));
+    // One corner divides an open profile into two parts, each of which takes a segment.
+    let bent = [vec![m(10.0, 0.0), m(20.0, 0.0), m(20.0, 10.0)]];
+    assert_eq!(
+        refused(&bent, &about_z(360.0, 1, 8)),
+        Err(Refused::Corners(2))
+    );
+    assert_eq!(refused(&bent, &about_z(360.0, 2, 8)), Ok(0));
+    // Closed ends as an extrusion's: an L has a sharp corner that turns inward.
+    let l_shape = sides(&[
+        m(10.0, 0.0),
+        m(50.0, 0.0),
+        m(50.0, 10.0),
+        m(20.0, 10.0),
+        m(20.0, 30.0),
+        m(10.0, 30.0),
+    ]);
+    assert_eq!(
+        refused(&l_shape, &about_z(90.0, 16, 8)),
+        Err(Refused::InwardCorner)
+    );
+    assert_eq!(refused(&l_shape, &about_z(360.0, 16, 8)), Ok(0));
+    // Stations closer together than two points may be.
+    let short = [vec![m(10.0, 0.0), m(10.0, 1e-6)]];
+    assert_eq!(
+        refused(&short, &about_z(360.0, 16, 8)),
+        Err(Refused::Crowded)
+    );
+}
+
+#[test]
+fn the_point_on_the_surface_is_weighed_as_the_form_weighs_it() {
+    // A square of 3 by 3 quads: vertices 0 to 15 row by row, 5 the first one inside.
+    let quad = |row: usize, column: usize| {
+        let first = row * 4 + column;
+        vec![first, first + 1, first + 5, first + 4]
+    };
+    let faces: Vec<Vec<usize>> = (0..3)
+        .flat_map(|row| (0..3).map(move |column| quad(row, column)))
+        .collect();
+    // With one control at (1, 0, 0) and the others at the origin, the x of a vertex's point on
+    // the surface is the weight of that control.
+    let weight = |creases: &[[usize; 2]], corners: &[usize], vertex: usize, control: usize| {
+        let stencils = limit::stencils(16, &faces, creases, corners).unwrap();
+        let mut points = vec![Vec3::ZERO; 16];
+        points[control] = Vec3::X;
+        limit::limits(&points, &stencils)[vertex].x
+    };
+    let is = |weight: f64, expected: f64| (weight - expected).abs() < 1e-15;
+    // Inside, where four quads meet: 16 of the vertex, 4 of each neighbour along an edge and 1
+    // of each across a quad, over 4 x 9 = 36.
+    assert!(is(weight(&[], &[], 5, 5), 16.0 / 36.0));
+    for neighbour in [1, 4, 6, 9] {
+        assert!(is(weight(&[], &[], 5, neighbour), 4.0 / 36.0));
+    }
+    for across in [0, 2, 8, 10] {
+        assert!(is(weight(&[], &[], 5, across), 1.0 / 36.0));
+    }
+    assert!(is(weight(&[], &[], 5, 3), 0.0));
+    // On the open edge: four sixths of the vertex and a sixth of each neighbour along the
+    // edge, and nothing of the one inside.
+    assert!(is(weight(&[], &[], 1, 1), 4.0 / 6.0));
+    assert!(is(weight(&[], &[], 1, 0), 1.0 / 6.0) && is(weight(&[], &[], 1, 2), 1.0 / 6.0));
+    assert!(is(weight(&[], &[], 1, 5), 0.0));
+    // A corner of the sheet is rounded off between its two edges unless it is fixed.
+    assert!(is(weight(&[], &[], 0, 0), 4.0 / 6.0) && is(weight(&[], &[], 0, 4), 1.0 / 6.0));
+    assert!(is(weight(&[], &[0], 0, 0), 1.0) && is(weight(&[], &[0], 0, 4), 0.0));
+    // Along two sharp edges inside, as along the open edge; where one ends, as without it;
+    // where one meets the open edge, three sharp edges meet and the vertex is its own point.
+    let crease = [[4, 5], [5, 6]];
+    assert!(is(weight(&crease, &[], 5, 5), 4.0 / 6.0));
+    assert!(is(weight(&crease, &[], 5, 4), 1.0 / 6.0) && is(weight(&crease, &[], 5, 1), 0.0));
+    assert!(is(weight(&crease, &[], 6, 6), 16.0 / 36.0));
+    assert!(is(weight(&crease, &[], 4, 4), 1.0) && is(weight(&crease, &[], 4, 0), 0.0));
+    // Where three quads meet, as at a corner of a cube: 9 of the vertex, 4 of each neighbour
+    // and 1 of each across a quad, over 3 x 8 = 24.
+    let cube = [
+        vec![0, 1, 2, 3],
+        vec![4, 7, 6, 5],
+        vec![0, 4, 5, 1],
+        vec![1, 5, 6, 2],
+        vec![2, 6, 7, 3],
+        vec![3, 7, 4, 0],
+    ];
+    let stencils = limit::stencils(8, &cube, &[], &[]).unwrap();
+    let at = |control: usize| {
+        let mut points = vec![Vec3::ZERO; 8];
+        points[control] = Vec3::X;
+        limit::limits(&points, &stencils)[0].x
+    };
+    assert!(is(at(0), 9.0 / 24.0));
+    assert!(
+        [1, 3, 4]
+            .into_iter()
+            .all(|neighbour| is(at(neighbour), 4.0 / 24.0))
+    );
+    assert!(
+        [2, 5, 7]
+            .into_iter()
+            .all(|across| is(at(across), 1.0 / 24.0))
+    );
+    assert!(is(at(6), 0.0));
+    // The controls of the cube whose surface passes through its own corners: by symmetry each
+    // is its corner times one factor f. The three neighbours of the corner (1, 1, 1) add up to
+    // (1, 1, 1) and the three across its quads to (-1, -1, -1), so its point on the surface is
+    // f (9 + 4 - 1) / 24 = f / 2 of the corner, and f = 2.
+    let corner = |index: usize| {
+        let sign = |bit: usize| if index & bit == 0 { -1.0 } else { 1.0 };
+        Vec3::new(sign(1), sign(2), sign(4))
+    };
+    // The cube's corners in the order of its faces above: 0 to 3 round the bottom, 4 to 7 above
+    // them.
+    let order = [0, 1, 3, 2, 4, 5, 7, 6];
+    let targets: Vec<Vec3> = order.into_iter().map(corner).collect();
+    let mut points = targets.clone();
+    let rounds = limit::interpolate(&mut points, &cube, &[], &[], &targets, 2.0).unwrap();
+    for (point, target) in points.iter().zip(&targets) {
+        assert!(point.dist(*target * 2.0) < 1e-11, "{point:?}");
+    }
+    // Each round halves what is lacking: from sqrt 3 / 2 to 3e-12 in some forty rounds.
+    assert!((30..50).contains(&rounds), "{rounds}");
+    // A face that is no quad, a vertex beyond the controls and a missing target are refused.
+    let triangle = [vec![0, 1, 2]];
+    assert_eq!(
+        limit::interpolate(&mut points, &triangle, &[], &[], &targets, 2.0),
+        Err(Refused::Settle)
+    );
+    let beyond = [vec![0, 1, 2, 8]];
+    assert_eq!(
+        limit::interpolate(&mut points, &beyond, &[], &[], &targets, 2.0),
+        Err(Refused::Settle)
+    );
+    assert_eq!(
+        limit::interpolate(&mut points, &cube, &[], &[], &targets[..7], 2.0),
+        Err(Refused::Settle)
+    );
+    // Controls that are no numbers do not settle.
+    let mut wrong = targets.clone();
+    wrong[3].x = f64::NAN;
+    assert_eq!(
+        limit::interpolate(&mut wrong, &cube, &[], &[], &targets, 2.0),
+        Err(Refused::Settle)
+    );
+}
+
+#[test]
+fn an_axis_is_a_straight_curve_and_a_curve_on_it_is_no_profile() {
+    // The first point and the unit direction to the last, with every point between on the line.
+    let line = [m(0.0, 2.0), m(0.0, 5.0), m(0.0, 30.0)];
+    assert_eq!(straight_axis(&line), Some((m(0.0, 2.0), Vec3::Z)));
+    let slanted = [Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 6.0, 3.0)];
+    assert_eq!(
+        straight_axis(&slanted),
+        Some((Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.6, 0.8, 0.0)))
+    );
+    // A point 0.00001 off the line bends it; within a millionth it does not.
+    let bent = [m(0.0, 2.0), m(1e-5, 5.0), m(0.0, 30.0)];
+    assert_eq!(straight_axis(&bent), None);
+    let nearly = [m(0.0, 2.0), m(5e-7, 5.0), m(0.0, 30.0)];
+    assert!(straight_axis(&nearly).is_some());
+    assert_eq!(straight_axis(&[m(0.0, 2.0), m(0.0, 2.0)]), None);
+    assert_eq!(straight_axis(&[m(0.0, 2.0)]), None);
+    assert_eq!(straight_axis(&[]), None);
+    assert_eq!(straight_axis(&[m(0.0, 2.0), m(f64::NAN, 5.0)]), None);
+    // A curve is on the axis when every point of it is: within 0.0000001, or a millionth of
+    // its own length of 28, 0.000028.
+    assert!(on_axis(&line, Vec3::ZERO, Vec3::Z * 2.0));
+    assert!(on_axis(&[m(2e-5, 2.0), m(0.0, 30.0)], Vec3::ZERO, Vec3::Z));
+    assert!(!on_axis(&[m(4e-5, 2.0), m(0.0, 30.0)], Vec3::ZERO, Vec3::Z));
+    assert!(!on_axis(&line, Vec3::ZERO, Vec3::X));
+    assert!(!on_axis(&line, Vec3::X, Vec3::Z));
+    assert!(!on_axis(&line, Vec3::ZERO, Vec3::ZERO));
+    assert!(!on_axis(&[], Vec3::ZERO, Vec3::Z));
+    // A stated axis is its point and the unit direction: (0, 6, 8) is 10 long.
+    let stated = stated_axis(Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.0, 6.0, 8.0));
+    let (origin, unit) = stated.unwrap();
+    assert_eq!(origin, Vec3::new(1.0, 2.0, 3.0));
+    assert!(near(unit, Vec3::new(0.0, 0.6, 0.8)));
+    assert_eq!(stated_axis(Vec3::ZERO, Vec3::ZERO), None);
+    assert_eq!(stated_axis(Vec3::new(f64::NAN, 0.0, 0.0), Vec3::Z), None);
+    assert_eq!(
+        stated_axis(Vec3::ZERO, Vec3::new(0.0, f64::INFINITY, 0.0)),
+        None
+    );
+    // How far points reach from an axis: (3, 4, 7) lies 5 from the Z axis and (1, 0, -2) lies
+    // 1 from it; from the line along Z through (3, 4, 0) the second lies sqrt(4 + 16) = 4.472136.
+    let points = [Vec3::new(3.0, 4.0, 7.0), Vec3::new(1.0, 0.0, -2.0)];
+    assert!((reach_from_axis(&points, Vec3::ZERO, Vec3::Z * 2.0) - 5.0).abs() < 1e-12);
+    let beside = reach_from_axis(&points, Vec3::new(3.0, 4.0, 0.0), -Vec3::Z);
+    assert!((beside - 4.472_136).abs() < 1e-6);
+    assert!(reach_from_axis(&[], Vec3::ZERO, Vec3::Z).abs() < 1e-300);
+    assert!(reach_from_axis(&points, Vec3::ZERO, Vec3::ZERO).abs() < 1e-300);
+}

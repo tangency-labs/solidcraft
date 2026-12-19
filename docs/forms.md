@@ -12,6 +12,7 @@ with other workbenches or of general downstream kernel robustness.
 
 In the **Surface** tab, choose **Forms** to create a primitive, **Form Pipe**
 for a sketch/edge path, **Form Extrude** for a closed sketch or edge profile,
+**Form Revolve** for a sketch or edge profile turned about an axis,
 or **Form Surface** for an existing CAD face. The
 primitive selector offers Box, Cylinder, Quadball, Sphere, Pipe, Plane, Torus
 and Tube.
@@ -366,6 +367,59 @@ sides whose corners cannot all be corners of the grid, such as a triangle, one
 lies on a side; Finish is then slower and can ask for a larger CAD fit
 tolerance.
 
+Form Revolve starts a Form from one profile of sketch curves or CAD edges and
+turns it about an axis. The profile is one chain of curves, open or closed, in
+a plane through the axis and on one side of it. The **Axis** is a straight
+line of the profile's sketch, a centerline or another construction line first,
+or the world X, Y or Z axis; the command also takes a line of another sketch,
+a straight CAD edge, or a point with a direction. A positive **Angle** turns
+right-handed about the axis, a sketch line from its start to its end, and 360
+degrees closes the turn on itself. **Symmetric** splits the angle to both
+sides of the profile. **Along profile** sets the segments along the profile
+and **Around axis** those around the axis; the points are set on the profile
+as for Form Extrude and turned about the axis, and the cage is solved so that
+the Form's surface passes through them. A corner that turns by more than the
+**Corner angle** takes a point of its own and stays a sharp circle around the
+axis.
+
+A profile may meet the axis at its ends. Each such end is a pole: the rings
+of quads stop short of it, and a grid of quads closes the Form over it, of
+four quarters for a full turn and one for each started quarter of a part of a
+turn. The segments around the axis are then raised to a multiple of 8 for a
+full turn, and of two for each quarter of a part of one. Where the profile
+leaves the axis at more than the corner angle from square to it, the pole is a
+sharp tip, as on a cone; otherwise the surface is round there, as on a ball.
+Beside a sharp tip the cage takes a few short rings of quads, which count
+toward its faces: they keep the surface within 0.005 mm of the cone. A tip so
+blunt that it stays round, such as a cone of 76 degrees half angle at a corner
+angle of 30, can fail to finish with 48 or more segments around the axis; a
+smaller corner angle makes it a sharp tip, which finishes. A
+closed profile may lie along the axis with one whole side, which is then left
+out: a half disc on its diameter turns into a ball. The lines with which an
+open profile starts or ends on the axis are left out in the same way, and so
+is a line drawn on the axis apart from the profile, so the centerline of a
+sketch may be part of the selection. A closed profile off the axis makes a ring, and for a
+part of a turn **Close ends** fills both ends as Form Extrude does, so that
+the Form finishes to a solid. A full turn keeps to its circles within 0.007 %
+of their radius with 16 segments around the axis. A part of a turn runs out
+straight at its two ends, as every open edge of a Form does, and lies inside
+the circle beside them: by 0.05 % of the radius with 16 segments in 90
+degrees and by 0.19 % with 16 in 180 degrees; more segments around the axis
+bring it closer. Like a pipe, the cage follows its profile and
+the sketch line or edge of its axis until it is sculpted, and regenerating
+replaces the sculpted cage.
+
+Form Revolve refuses an axis that is not straight, a profile that branches or
+makes more than one run beside the axis, one that crosses the axis, lies out
+of a plane through it, or touches it anywhere but at its ends or along one
+whole side, and one that crosses or touches itself. An end or a closed profile
+that lies just off the axis, nearer than a thousandth of the profile's widest
+radius, is refused as well: put it on the axis or move it clearly away. A profile
+that meets the axis at both ends takes at least 3 segments, a closed one at
+least 3, and a full turn at least 3 around the axis. Closed ends are refused
+for a profile that meets the axis; make a full turn, or clear **Close ends**.
+The limits on the source and the cage's 1875 faces are Form Extrude's.
+
 Preferences on the Design page control greedy selection, mesh feedback while
 dragging, the interactive fit tolerance, adjacent-face matching and the
 editable Surface face grid. Saved features retain their own source data.
@@ -396,7 +450,7 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.match` | Associate an opening with CAD support |
 | `form.prototype.symmetry`, `form.prototype.make_symmetric` | Mirror about the Form's planes, or make a cage symmetric about any plane |
 | `form.prototype.freeze` | Freeze or unfreeze points so that edits leave them where they are |
-| `form.surface`, `form.pipe`, `form.extrude` | Start source-driven Forms |
+| `form.surface`, `form.pipe`, `form.extrude`, `form.revolve` | Start source-driven Forms |
 | `form.prototype.commit`, `form.prototype.close` | Finish or discard editing |
 | `form.prototype.finish_options` | Stage the CAD tolerance and output operation |
 | `form.edit` | Reopen a saved Form feature |

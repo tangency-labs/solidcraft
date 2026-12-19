@@ -1,13 +1,15 @@
 //! Persistent curve references for a generated Form: a parametric pipe along them, or their
-//! closed profile extruded. The sculpted cage remains editable.
+//! profile extruded or revolved. The sculpted cage remains editable.
 use super::{NamedEdge, SupportRef, pipe_network::Network};
 use crate::{BodyName, DocError, ModelBody, ModelState, Result, SketchId, SolvedSketch, kernel};
-use cad_geom::cage_profile::{MAX_SOURCE_POINTS, Piece, Sampled, ends_meeting, out_of_reach};
+use cad_geom::cage_profile::{MAX_SOURCE_POINTS, Piece, REACH, Sampled, ends_meeting, out_of_reach, stated_axis, straight_axis};
+use kernel::api::Vec3;
 use serde::{Deserialize, Serialize};
 use solidcraft_feature_forms::{
     Cage,
     pipe_network::{BuiltPipe, PathEdge, PipeSettings},
     profile_extrusion::ExtrudeSettings,
+    profile_revolution::RevolveSettings,
 };
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,13 +32,40 @@ pub enum PipeSource {
     Edges { body: BodyName, edges: Vec<NamedEdge> },
 }
 /// What a Form's source curves make when they are not the path of a round pipe. The source is
-/// then one closed profile.
+/// then one profile.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Generator {
-    /// The profile extruded along the normal of its plane (Form Extrude).
+    /// The closed profile extruded along the normal of its plane (Form Extrude).
     Extrude(ExtrudeSettings),
+    /// The open or closed profile turned about an axis in its plane (Form Revolve).
+    Revolve(Revolve),
 }
+/// A turn of the profile and the axis it turns about.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Revolve {
+    pub axis: RevolveAxis,
+    pub settings: RevolveSettings,
+}
+/// The axis of a Form Revolve.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum RevolveAxis {
+    /// One straight sketch line or CAD edge, from its start toward its end. The turn follows it
+    /// as it follows the profile.
+    Curve(PipeSource),
+    /// A stated line, saved in world coordinates as the picks of edges are.
+    Line { origin: Vec3, direction: Vec3 },
+}
+/// The words a tool has for the profile it reads.
+struct ProfileWords {
+    tool: &'static str,
+    /// What its profile is.
+    one: &'static str,
+}
+const EXTRUDED: ProfileWords = ProfileWords { tool: "Form Extrude", one: "one closed loop" };
+const REVOLVED: ProfileWords = ProfileWords { tool: "Form Revolve", one: "one chain of curves" };
 /// The source of a Form generated from sketch curves or CAD edges. Saved by hand (its
 /// `Serialize`): a Form with a generator saves no pipe settings. Read through `PipeRecord`.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -98,6 +127,10 @@ impl Pipe {
         self.source.validate()?;
         match &self.generator {
             Some(Generator::Extrude(settings)) => settings.validate().map_err(|e| invalid(e.to_string())),
+            Some(Generator::Revolve(revolve)) => {
+                revolve.axis.validate()?;
+                revolve.settings.validate().map_err(|e| invalid(e.to_string()))
+            }
             None => self.settings.validate().map_err(|e| invalid(e.to_string())),
         }
     }
@@ -110,7 +143,44 @@ impl Pipe {
                 let cage = settings.build(network.edges(), network.chains(), &pieces, tolerance, toward).map_err(|e| invalid(e.to_string()))?;
                 Ok(BuiltPipe { cage, segments: Vec::new() })
             }
+            Some(Generator::Revolve(Revolve { axis, settings })) => {
+                let (origin, direction) = axis.line(state)?;
+                let (network, pieces, tolerance) = self.source.profile_as(state, &REVOLVED)?;
+                let cage =
+                    settings.build(network.edges(), network.chains(), &pieces, tolerance, origin, direction).map_err(|e| invalid(e.to_string()))?;
+                Ok(BuiltPipe { cage, segments: Vec::new() })
+            }
             None => self.source.network(state)?.build(&self.settings).map_err(|e| invalid(e.to_string())),
+        }
+    }
+    /// The Form's source and every further source its generator follows: a revolve's axis, when
+    /// that is a sketch line or an edge.
+    pub fn sources(&self) -> impl Iterator<Item = &PipeSource> {
+        let axis = match &self.generator {
+            Some(Generator::Revolve(Revolve { axis: RevolveAxis::Curve(axis), .. })) => Some(axis),
+            _ => None,
+        };
+        std::iter::once(&self.source).chain(axis)
+    }
+    /// [`Self::sources`], to change.
+    pub fn sources_mut(&mut self) -> impl Iterator<Item = &mut PipeSource> {
+        let axis = match &mut self.generator {
+            Some(Generator::Revolve(Revolve { axis: RevolveAxis::Curve(axis), .. })) => Some(axis),
+            _ => None,
+        };
+        std::iter::once(&mut self.source).chain(axis)
+    }
+    /// Carries what the record has in coordinates through `matrix`: the picks of every source's
+    /// edges and a stated axis.
+    pub fn transform_picks(&mut self, matrix: &crate::Mat) {
+        self.source.transform_picks(matrix);
+        if let Some(Generator::Revolve(revolve)) = &mut self.generator {
+            revolve.axis.transform_picks(matrix);
+        }
+    }
+    pub(crate) fn remap_names(&mut self, features: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) {
+        for source in self.sources_mut() {
+            source.remap_names(features, bodies);
         }
     }
     pub fn recompute(&self, cage: &Cage, state: &ModelState) -> Result<Cage> {
@@ -120,6 +190,61 @@ impl Pipe {
         } else {
             cage.validate().map_err(|e| invalid(e.to_string()))?;
             Ok(cage.clone())
+        }
+    }
+}
+impl RevolveAxis {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Curve(source) => {
+                source.validate()?;
+                let one = match source {
+                    PipeSource::Sketch { curves, .. } => curves.len() == 1,
+                    PipeSource::Edges { edges, .. } => edges.len() == 1,
+                };
+                if one { Ok(()) } else { Err(invalid("a revolve axis is one sketch line or one straight edge")) }
+            }
+            Self::Line { origin, direction } => {
+                let long = direction.len();
+                let stated = origin.is_finite() && origin.len() <= REACH && direction.is_finite() && (1e-9..=1e9).contains(&long);
+                if stated { Ok(()) } else { Err(invalid("a revolve axis needs a finite point and a direction")) }
+            }
+        }
+    }
+    /// A point of the axis and its unit direction in `state`, which is in the Form author's
+    /// component frame.
+    pub fn line(&self, state: &ModelState) -> Result<(Vec3, Vec3)> {
+        self.validate()?;
+        match self {
+            Self::Curve(source) => {
+                let network = source.network(state).map_err(|error| match error {
+                    DocError::Invalid(message) => invalid(format!("the revolve axis: {message}")),
+                    other => other,
+                })?;
+                let [edge] = network.edges() else {
+                    return Err(invalid("a revolve axis is one sketch line or one straight edge"));
+                };
+                straight_axis(&edge.points).ok_or_else(|| invalid("the revolve axis must be a straight line or edge"))
+            }
+            Self::Line { origin, direction } => {
+                stated_axis(*origin, *direction).ok_or_else(|| invalid("a revolve axis needs a finite point and a direction"))
+            }
+        }
+    }
+    /// Whether both name the same axis, wherever the pick of its edge is.
+    pub fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Curve(a), Self::Curve(b)) => a.same(b),
+            _ => self == other,
+        }
+    }
+    pub fn transform_picks(&mut self, matrix: &crate::Mat) {
+        match self {
+            Self::Curve(source) => source.transform_picks(matrix),
+            Self::Line { origin, direction } => {
+                *origin = crate::apply_point(matrix, *origin);
+                *direction = crate::apply_vector(matrix, *direction);
+            }
         }
     }
 }
@@ -252,6 +377,11 @@ impl PipeSource {
     /// meet. A curve without an exact form here is refused by name. `state` is in the Form
     /// author's component frame.
     pub fn profile(&self, state: &ModelState) -> Result<(Network, BTreeMap<String, Vec<Piece>>, f64)> {
+        self.profile_as(state, &EXTRUDED)
+    }
+    /// [`Self::profile`] in the words of the tool that reads it.
+    fn profile_as(&self, state: &ModelState, words: &ProfileWords) -> Result<(Network, BTreeMap<String, Vec<Piece>>, f64)> {
+        let ProfileWords { tool, one } = *words;
         self.validate()?;
         let mut read = Vec::<(String, Sampled)>::new();
         // The points the curves read so far leave of the most a source has.
@@ -260,7 +390,7 @@ impl PipeSource {
         let mut take = |room: &mut usize, key: String, name: &str, sampled: Option<Sampled>| {
             let sampled = sampled.filter(|sampled| sampled.points.len() <= *room).ok_or_else(too_fine)?;
             if out_of_reach(sampled.points.iter().copied()) {
-                return Err(too_far(name));
+                return Err(too_far(name, tool));
             }
             if sampled.is_short() {
                 return Err(invalid(format!("the profile's curve `{name}` has no length")));
@@ -279,23 +409,23 @@ impl PipeSource {
                         let segs = if freeform { solved.sketch.exact_segs(ci) } else { Some(solved.sketch.segs(ci)) };
                         let segs = segs.ok_or_else(|| {
                             invalid(format!(
-                                "Form Extrude has no exact form of the profile's curve `{id}` to follow: \
+                                "{tool} has no exact form of the profile's curve `{id}` to follow: \
                                  draw it as a spline through points, or as a control point spline of at most degree 9 without weights"
                             ))
                         })?;
                         if out_of_reach(segs.iter().flat_map(|seg| [seg.point_at(0.0), seg.point_at(1.0)]).map(|point| solved.plane.to_world(point)))
                         {
-                            return Err(too_far(id));
+                            return Err(too_far(id, tool));
                         }
                         Sampled::on_plane(&segs, &solved.plane, SAMPLE_TOLERANCE, room)
                     } else if let Some(wire) = solved.sketch.wire_index(id).and_then(|wi| solved.sketch.wires.get(wi)) {
                         match crate::eval::wire_path(wire)? {
-                            Some(spans) => along(id, &spans, room)?,
+                            Some(spans) => along(id, &spans, room, tool)?,
                             // Two points are the line between them.
                             None if wire.pts.len() <= 2 => Some(Sampled { points: wire.pts.clone(), ..Sampled::default() }),
                             None => {
                                 return Err(invalid(format!(
-                                    "Form Extrude has no exact form of the 3D sketch curve `{id}`, which is known only as its points: \
+                                    "{tool} has no exact form of the 3D sketch curve `{id}`, which is known only as its points: \
                                      draw the profile, or select the edges of a body"
                                 )));
                             }
@@ -315,17 +445,17 @@ impl PipeSource {
                         return Err(invalid("two of the profile's edges resolve to the same edge of the body"));
                     }
                     let spans = kernel::edge_path(&body.body, hit.edge)
-                        .map_err(|e| invalid(format!("Form Extrude has no exact curve of an edge of the profile to follow: {e}")))?;
-                    let sampled = along(&named.name, &spans, room)?;
+                        .map_err(|e| invalid(format!("{tool} has no exact curve of an edge of the profile to follow: {e}")))?;
+                    let sampled = along(&named.name, &spans, room, tool)?;
                     take(&mut room, named.name.clone(), &named.name, sampled)?;
                 }
             }
         }
-        // A profile is one loop: two ends of its curves meet in a point, and no more.
+        // A profile is one loop, or one chain: two ends of its curves meet in a point, and no more.
         let meeting = ends_meeting(read.iter().map(|(_, sampled)| sampled));
         if meeting > 2 {
             return Err(invalid(format!(
-                "a Form Extrude profile is one closed loop, and {meeting} ends of these curves meet in one point: select the curves of one outline"
+                "a {tool} profile is {one}, and {meeting} ends of these curves meet in one point: select the curves of one outline"
             )));
         }
         let tolerance = read.iter().map(|(_, sampled)| sampled.tolerance).fold(0.0, f64::max);
@@ -347,14 +477,15 @@ impl PipeSource {
     }
 }
 /// The curve `name` of `spans` sampled into at most `room` points, when its spans end in reach.
-fn along(name: &str, spans: &[kernel::PathSeg], room: usize) -> Result<Option<Sampled>> {
+/// `tool` reads it.
+fn along(name: &str, spans: &[kernel::PathSeg], room: usize, tool: &str) -> Result<Option<Sampled>> {
     if out_of_reach(spans.iter().flat_map(|span| [span.start(), span.end()])) {
-        return Err(too_far(name));
+        return Err(too_far(name, tool));
     }
     Ok(Sampled::along(spans, SAMPLE_TOLERANCE, room))
 }
-fn too_far(name: &str) -> DocError {
-    invalid(format!("the profile's curve `{name}` lies further than 100000 mm from the origin, and Form Extrude takes curves within that"))
+fn too_far(name: &str, tool: &str) -> DocError {
+    invalid(format!("the profile's curve `{name}` lies further than 100000 mm from the origin, and {tool} takes curves within that"))
 }
 /// A profile that takes more points than a source has to stay within the tolerance.
 fn too_fine() -> DocError {
@@ -385,6 +516,40 @@ impl crate::walk::Walk for PipeSource {
             for edge in edges {
                 f(crate::walk::Geo::Pos(&mut edge.pick));
             }
+        }
+    }
+}
+/// A pipe record names what every one of its sources names, and has their coordinates and those
+/// of a stated axis.
+impl crate::walk::Walk for Pipe {
+    fn walk_refs<'a>(&'a self, f: &mut dyn FnMut(crate::walk::RefItem<'a>)) {
+        for source in self.sources() {
+            source.walk_refs(f);
+        }
+    }
+    fn walk_refs_mut<'a>(&'a mut self, f: &mut dyn FnMut(crate::walk::RefItemMut<'a>)) {
+        for source in self.sources_mut() {
+            source.walk_refs_mut(f);
+        }
+    }
+    fn walk_geometry<'a>(&'a self, f: &mut dyn FnMut(crate::walk::GeoItem<'a>)) {
+        for source in self.sources() {
+            source.walk_geometry(f);
+        }
+        if let Some(Generator::Revolve(Revolve { axis: RevolveAxis::Line { origin, direction }, .. })) = &self.generator {
+            f(crate::walk::Geo::Pos(origin));
+            f(crate::walk::Geo::Dir(direction));
+        }
+    }
+    fn walk_geometry_mut<'a>(&'a mut self, f: &mut dyn FnMut(crate::walk::GeoItemMut<'a>)) {
+        self.source.walk_geometry_mut(f);
+        match &mut self.generator {
+            Some(Generator::Revolve(Revolve { axis: RevolveAxis::Curve(axis), .. })) => axis.walk_geometry_mut(f),
+            Some(Generator::Revolve(Revolve { axis: RevolveAxis::Line { origin, direction }, .. })) => {
+                f(crate::walk::Geo::Pos(origin));
+                f(crate::walk::Geo::Dir(direction));
+            }
+            Some(Generator::Extrude(_)) | None => {}
         }
     }
 }

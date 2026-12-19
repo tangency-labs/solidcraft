@@ -9675,8 +9675,9 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
             {
                 reads.placed_body(st, support.body().as_ref());
             }
-            if let Some(pipe) = definition.pipe.as_ref().filter(|pipe| pipe.follow_path) {
-                match &pipe.source {
+            // A following Form reads its source and what its generator follows beside it.
+            for source in definition.pipe.iter().filter(|pipe| pipe.follow_path).flat_map(|pipe| pipe.sources()) {
+                match source {
                     crate::forms::PipeSource::Edges { body, .. } => reads.placed_body(st, body.as_ref()),
                     crate::forms::PipeSource::Sketch { sketch, .. } => reads.sketch(doc, sketch.0),
                 }

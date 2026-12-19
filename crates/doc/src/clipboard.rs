@@ -714,7 +714,7 @@ impl crate::Feature {
         match &mut self.kind {
             K::Form { definition, .. } => {
                 if let Some(pipe) = &mut definition.pipe {
-                    pipe.source.remap_names(ids, bodies);
+                    pipe.remap_names(ids, bodies);
                 }
                 if let Some(profile) = &mut definition.profile {
                     profile.remap_names(ids, bodies);

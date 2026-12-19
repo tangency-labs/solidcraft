@@ -1,9 +1,10 @@
 //! Pipe and profile source selection and bounded expression fields for the shared modal preview.
 use super::*;
 use solidcraft_engine::doc::ModelState;
-use solidcraft_engine::doc::forms::{Generator, PipeSource};
+use solidcraft_engine::doc::forms::{Generator, PipeSource, RevolveAxis};
 use solidcraft_feature_forms::pipe_network::PipeSettings;
 use solidcraft_feature_forms::profile_extrusion::ExtrudeSettings;
+use solidcraft_feature_forms::profile_revolution::RevolveSettings;
 
 // An out-of-range selection leaves the kit dropdown blank until the user chooses a source.
 const UNRESOLVED: usize = usize::MAX;
@@ -23,8 +24,39 @@ struct Extrude {
     /// The loop that is the profile: [`UNRESOLVED`] until one of several is chosen.
     chosen_loop: usize,
 }
+/// Form Revolve's fields. The source rows above them are the pipe's.
+struct Revolve {
+    /// The axes the axis row offers ([`Inputs::list_axes`]).
+    axes: Vec<Axis>,
+    /// The one chosen: [`UNRESOLVED`] while the Form keeps an axis that the row does not offer.
+    axis: usize,
+    angle: String,
+    /// The Form's own angle in degrees, as `opened_corner` is its corner angle: each kept to its
+    /// last digit while its field still reads it.
+    opened_angle: f64,
+    symmetric: bool,
+    segments: String,
+    around: String,
+    corner_angle: String,
+    opened_corner: f64,
+    caps: bool,
+}
+/// An axis the panel offers for a Form Revolve.
+#[derive(Clone, Debug, PartialEq)]
+enum Axis {
+    /// A straight line of the profile's sketch, by its id.
+    Line(String),
+    /// The world X, Y or Z axis through the origin: 0, 1 or 2.
+    World(usize),
+}
+const WORLD_AXES: [&str; 3] = ["forms.revolve.axis_x", "forms.revolve.axis_y", "forms.revolve.axis_z"];
+/// The fields of the tool that makes something else of the source curves than a pipe.
+enum Generated {
+    Extrude(Extrude),
+    Revolve(Revolve),
+}
 pub(super) struct Inputs {
-    extrude: Option<Extrude>,
+    generated: Option<Generated>,
     source_kind: usize,
     sketches: Vec<(u64, String)>,
     sketch: usize,
@@ -41,7 +73,7 @@ pub(super) struct Inputs {
     source_changed: bool,
 }
 impl Inputs {
-    pub(super) fn new(app: &SolveApp, extrude: bool) -> Self {
+    pub(super) fn new(app: &SolveApp, mode: Mode) -> Self {
         let form = app.session.forms_prototype.as_ref();
         let before = source_state(app);
         let sketches: Vec<_> = before
@@ -72,22 +104,47 @@ impl Inputs {
                 PipeSource::Edges { .. } => source_kind = 1,
             }
         }
-        let extrude = extrude.then(|| {
-            let settings = pipe.and_then(|p| p.generator.as_ref()).map(|Generator::Extrude(settings)| settings.clone()).unwrap_or_default();
-            Extrude {
-                distance: settings.distance.to_string(),
-                symmetric: settings.symmetric,
-                segments: settings.segments.to_string(),
-                layers: settings.layers.to_string(),
-                corner_angle: settings.corner_angle.to_string(),
-                opened_angle: settings.corner_angle,
-                caps: settings.caps,
-                loops: Vec::new(),
-                chosen_loop: UNRESOLVED,
+        let generator = pipe.and_then(|p| p.generator.as_ref());
+        let generated = match mode {
+            Mode::Extrude => {
+                let settings = match generator {
+                    Some(Generator::Extrude(settings)) => settings.clone(),
+                    _ => ExtrudeSettings::default(),
+                };
+                Some(Generated::Extrude(Extrude {
+                    distance: settings.distance.to_string(),
+                    symmetric: settings.symmetric,
+                    segments: settings.segments.to_string(),
+                    layers: settings.layers.to_string(),
+                    corner_angle: settings.corner_angle.to_string(),
+                    opened_angle: settings.corner_angle,
+                    caps: settings.caps,
+                    loops: Vec::new(),
+                    chosen_loop: UNRESOLVED,
+                }))
             }
-        });
+            Mode::Revolve => {
+                let settings = match generator {
+                    Some(Generator::Revolve(revolve)) => revolve.settings.clone(),
+                    _ => RevolveSettings::default(),
+                };
+                Some(Generated::Revolve(Revolve {
+                    axes: Vec::new(),
+                    axis: UNRESOLVED,
+                    angle: settings.angle.to_string(),
+                    opened_angle: settings.angle,
+                    symmetric: settings.symmetric,
+                    segments: settings.segments.to_string(),
+                    around: settings.around.to_string(),
+                    corner_angle: settings.corner_angle.to_string(),
+                    opened_corner: settings.corner_angle,
+                    caps: settings.caps,
+                }))
+            }
+            _ => None,
+        };
         let mut inputs = Self {
-            extrude,
+            generated,
             source_kind,
             sketches,
             sketch,
@@ -108,13 +165,81 @@ impl Inputs {
             source_changed: false,
         };
         inputs.list_loops(&before);
+        let kept = match generator {
+            Some(Generator::Revolve(revolve)) => Some(&revolve.axis),
+            _ => None,
+        };
+        inputs.list_axes(&before, kept);
         inputs
+    }
+    fn extrude(&self) -> Option<&Extrude> {
+        match &self.generated {
+            Some(Generated::Extrude(e)) => Some(e),
+            _ => None,
+        }
+    }
+    fn extrude_mut(&mut self) -> Option<&mut Extrude> {
+        match &mut self.generated {
+            Some(Generated::Extrude(e)) => Some(e),
+            _ => None,
+        }
+    }
+    fn revolve(&self) -> Option<&Revolve> {
+        match &self.generated {
+            Some(Generated::Revolve(r)) => Some(r),
+            _ => None,
+        }
+    }
+    fn revolve_mut(&mut self) -> Option<&mut Revolve> {
+        match &mut self.generated {
+            Some(Generated::Revolve(r)) => Some(r),
+            _ => None,
+        }
+    }
+    /// Form Revolve: lists the axes for the chosen source from `state` and chooses one. A sketch
+    /// offers its straight lines, those drawn as centerlines first, then its other construction
+    /// lines, then the rest; every source offers the world axes. The axis chosen is `kept`, the
+    /// one the open Form turns about, when the list has it. A Form that keeps another axis (a
+    /// CAD edge, a line of another sketch, a stated line that is no world axis) has none chosen,
+    /// and the command then keeps the Form's. Without a Form's axis the first of the list is
+    /// taken, which is the Z axis where the sketch has no line.
+    fn list_axes(&mut self, state: &ModelState, kept: Option<&RevolveAxis>) {
+        let sketch = if self.source_kind == 0 { self.sketches.get(self.sketch).and_then(|(id, _)| state.sketch(*id)) } else { None };
+        let Some(Generated::Revolve(r)) = &mut self.generated else { return };
+        let mut lines: Vec<_> = sketch
+            .iter()
+            .flat_map(|solved| &solved.sketch.curves)
+            .filter(|curve| matches!(curve.kind, solidcraft_engine::sketch::CurveKind::Line { .. }))
+            .map(|curve| (if curve.centerline { 0 } else { 1 + usize::from(!curve.construction) }, curve.id.clone()))
+            .take(256)
+            .collect();
+        lines.sort_by_key(|(rank, _)| *rank);
+        r.axes = lines.into_iter().map(|(_, id)| Axis::Line(id)).chain((0..3).map(Axis::World)).collect();
+        let world = lines_first_world(&r.axes);
+        r.axis = match kept {
+            None => {
+                if world == 0 {
+                    2
+                } else {
+                    0
+                }
+            }
+            Some(RevolveAxis::Curve(PipeSource::Sketch { sketch: of, curves })) if sketch.is_some_and(|solved| solved.feature == of.0) => {
+                curves.first().and_then(|id| r.axes.iter().position(|axis| *axis == Axis::Line(id.clone()))).unwrap_or(UNRESOLVED)
+            }
+            // Only the line that choosing a world axis sends: a sculpted Form is asked for the
+            // axis it has, to the last digit.
+            Some(RevolveAxis::Line { origin, direction }) if *origin == Vec3::ZERO => {
+                [Vec3::X, Vec3::Y, Vec3::Z].iter().position(|unit| direction == unit).map_or(UNRESOLVED, |index| world + index)
+            }
+            Some(_) => UNRESOLVED,
+        };
     }
     /// Form Extrude: reads the closed loops of the chosen sketch from `state`. The profile is the
     /// loop its curves go around; with no curves chosen yet, the only loop of a sketch is taken,
     /// and one of several waits for a choice.
     fn list_loops(&mut self, state: &ModelState) {
-        let Some(e) = &mut self.extrude else { return };
+        let Some(Generated::Extrude(e)) = &mut self.generated else { return };
         e.loops = self.sketches.get(self.sketch).map_or_else(Vec::new, |(id, _)| closed_loops(state, *id));
         if self.curves.is_empty() && e.loops.len() == 1 {
             self.curves = e.loops[0].clone();
@@ -124,11 +249,15 @@ impl Inputs {
     }
     /// Form Extrude: makes loop `index` of the chosen sketch the profile.
     fn choose_loop(&mut self, index: usize) {
-        let Some(e) = &mut self.extrude else { return };
+        let Some(Generated::Extrude(e)) = &mut self.generated else { return };
         e.chosen_loop = index;
         self.curves = e.loops.get(index).cloned().unwrap_or_default();
         self.source_changed = true;
     }
+}
+/// Where the world axes begin in `axes`, after the sketch's lines.
+fn lines_first_world(axes: &[Axis]) -> usize {
+    axes.iter().position(|axis| matches!(axis, Axis::World(_))).unwrap_or(axes.len())
 }
 /// The model state a Form's source is read from: before the Form when it is a saved feature.
 fn source_state(app: &SolveApp) -> std::sync::Arc<ModelState> {
@@ -193,18 +322,18 @@ pub(super) fn set_regenerate_for_test(state: &mut State) {
 }
 #[cfg(test)]
 pub(super) fn set_extrude_distance_for_test(state: &mut State, distance: &str) {
-    state.pipe.as_mut().unwrap().extrude.as_mut().unwrap().distance = distance.into();
+    state.pipe.as_mut().unwrap().extrude_mut().unwrap().distance = distance.into();
 }
 /// The loops the panel offers for the chosen sketch, and the index of the one chosen.
 #[cfg(test)]
 pub(super) fn extrude_loops_for_test(state: &State) -> (Vec<Vec<String>>, usize) {
-    let e = state.pipe.as_ref().unwrap().extrude.as_ref().unwrap();
+    let e = state.pipe.as_ref().unwrap().extrude().unwrap();
     (e.loops.clone(), e.chosen_loop)
 }
 /// Whether the panel shows the loop row.
 #[cfg(test)]
 pub(super) fn extrude_asks_for_loop_for_test(state: &State) -> bool {
-    asks_for_loop(state.pipe.as_ref().unwrap().extrude.as_ref().unwrap())
+    asks_for_loop(state.pipe.as_ref().unwrap().extrude().unwrap())
 }
 /// Chooses loop `index` as the loop row does.
 #[cfg(test)]
@@ -213,7 +342,45 @@ pub(super) fn choose_extrude_loop_for_test(state: &mut State, index: usize) {
 }
 #[cfg(test)]
 pub(super) fn set_extrude_corner_angle_for_test(state: &mut State, corner_angle: &str) {
-    state.pipe.as_mut().unwrap().extrude.as_mut().unwrap().corner_angle = corner_angle.into();
+    state.pipe.as_mut().unwrap().extrude_mut().unwrap().corner_angle = corner_angle.into();
+}
+/// The axes the axis row offers, as the ids of sketch lines and `X`, `Y` or `Z`, and the index
+/// of the one chosen.
+#[cfg(test)]
+pub(super) fn revolve_axes_for_test(state: &State) -> (Vec<String>, usize) {
+    let r = state.pipe.as_ref().unwrap().revolve().unwrap();
+    let name = |axis: &Axis| match axis {
+        Axis::Line(id) => id.clone(),
+        Axis::World(index) => ["X", "Y", "Z"][*index].to_owned(),
+    };
+    (r.axes.iter().map(name).collect(), r.axis)
+}
+/// Chooses axis `index` as the axis row does.
+#[cfg(test)]
+pub(super) fn choose_revolve_axis_for_test(state: &mut State, index: usize) {
+    state.pipe.as_mut().unwrap().revolve_mut().unwrap().axis = index;
+}
+/// Types `text` into the field `field` of Form Revolve: `angle`, `segments`, `around` or `corner_angle`.
+#[cfg(test)]
+pub(super) fn set_revolve_field_for_test(state: &mut State, field: &str, text: &str) {
+    let r = state.pipe.as_mut().unwrap().revolve_mut().unwrap();
+    let target = match field {
+        "angle" => &mut r.angle,
+        "segments" => &mut r.segments,
+        "around" => &mut r.around,
+        "corner_angle" => &mut r.corner_angle,
+        other => panic!("no field {other}"),
+    };
+    *target = text.into();
+}
+/// The degrees an angle field reads. An angle field reads radians and the commands take degrees:
+/// rounded, so that 30 stays 30. A field left as it opened is the Form's own angle `opened`,
+/// which may have more digits.
+fn degrees(app: &SolveApp, text: &str, opened: f64) -> Result<f64, String> {
+    if text == opened.to_string() {
+        return Ok(opened);
+    }
+    Ok((number(app, text, solidcraft_engine::doc::expr::Kind::Angle)?.to_degrees() * 1e9).round() / 1e9)
 }
 fn number(app: &SolveApp, text: &str, kind: solidcraft_engine::doc::expr::Kind) -> Result<f64, String> {
     controls::number(app, text, kind).ok_or_else(|| tr!(app, "forms.prototype.invalid_number").to_owned())
@@ -228,19 +395,38 @@ fn integer(app: &SolveApp, text: &str, min: usize, max: usize) -> Result<usize, 
 pub(super) fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     use solidcraft_engine::doc::expr::Kind;
     let p = state.pipe.as_ref().ok_or_else(|| tr!(app, "forms.prototype.pipe_source_required").to_owned())?;
-    if let Some(e) = &p.extrude {
+    if let Some(r) = p.revolve() {
+        let settings = RevolveSettings {
+            angle: degrees(app, &r.angle, r.opened_angle)?,
+            symmetric: r.symmetric,
+            segments: integer(app, &r.segments, 1, 256)?,
+            around: integer(app, &r.around, 1, 256)?,
+            corner_angle: degrees(app, &r.corner_angle, r.opened_corner)?,
+            caps: r.caps,
+        };
+        settings.validate().map_err(|_| tr!(app, "forms.prototype.invalid_number").to_owned())?;
+        let mut given = serde_json::to_value(&settings).map_err(|e| e.to_string())?;
+        given["regenerate"] = json!(p.regenerate);
+        source(app, state, p, &mut given)?;
+        // With no axis chosen the command keeps the one the Form has.
+        match r.axes.get(r.axis) {
+            Some(Axis::Line(id)) => {
+                let (sketch, _) = p.sketches.get(p.sketch).ok_or_else(|| tr!(app, "forms.prototype.pipe_source_required").to_owned())?;
+                given["axis_sketch"] = json!(sketch);
+                given["axis_curve"] = json!(id);
+            }
+            Some(Axis::World(index)) => given["axis_direction"] = json!([0, 1, 2].map(|axis| u8::from(axis == *index))),
+            None => {}
+        }
+        return Ok(json!({"revolve":given}));
+    }
+    if let Some(e) = p.extrude() {
         let settings = ExtrudeSettings {
             distance: number(app, &e.distance, Kind::Length)?,
             symmetric: e.symmetric,
             segments: integer(app, &e.segments, 3, 256)?,
             layers: integer(app, &e.layers, 1, 64)?,
-            // An angle field reads radians and the command takes degrees: rounded, so that 30 stays 30.
-            // A field left as it opened is the Form's own angle, which may have more digits.
-            corner_angle: if e.corner_angle == e.opened_angle.to_string() {
-                e.opened_angle
-            } else {
-                (number(app, &e.corner_angle, Kind::Angle)?.to_degrees() * 1e9).round() / 1e9
-            },
+            corner_angle: degrees(app, &e.corner_angle, e.opened_angle)?,
             caps: e.caps,
         };
         settings.validate().map_err(|_| tr!(app, "forms.prototype.invalid_number").to_owned())?;
@@ -278,7 +464,7 @@ fn source(app: &SolveApp, state: &State, p: &Inputs, given: &mut serde_json::Val
             given["sketch"] = json!(id);
             if !p.curves.is_empty() {
                 given["curves"] = json!(p.curves);
-            } else if p.extrude.as_ref().is_some_and(|e| e.loops.len() > 1) {
+            } else if p.extrude().is_some_and(|e| e.loops.len() > 1) {
                 return Err(tr!(app, "forms.extrude.loop_required").to_owned());
             }
         } else {
@@ -299,10 +485,10 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
         return;
     };
     if p.was_sculpted {
-        let (label, help) = if p.extrude.is_some() {
-            (tr!(app, "forms.extrude.regenerate"), tr!(app, "forms.extrude.sculpted_help"))
-        } else {
-            (tr!(app, "forms.prototype.pipe_regenerate"), tr!(app, "forms.prototype.pipe_sculpted_help"))
+        let (label, help) = match &p.generated {
+            Some(Generated::Extrude(_)) => (tr!(app, "forms.extrude.regenerate"), tr!(app, "forms.extrude.sculpted_help")),
+            Some(Generated::Revolve(_)) => (tr!(app, "forms.revolve.regenerate"), tr!(app, "forms.revolve.sculpted_help")),
+            None => (tr!(app, "forms.prototype.pipe_regenerate"), tr!(app, "forms.prototype.pipe_sculpted_help")),
         };
         let r = crate::ui_kit::checkbox(ui, label, &mut p.regenerate);
         crate::scenario::publish_handle("forms_pipe_regenerate", r.rect.center());
@@ -321,6 +507,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
             p.missing_edges = false;
             state.support_edges.clear();
             state.picking_support = false;
+            p.list_axes(&source_state(app), None);
         }
         if p.source_kind == 0 {
             let labels: Vec<_> = p.sketches.iter().map(|(_, name)| name.as_str()).collect();
@@ -339,8 +526,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
                     p.source_changed = true;
                     p.branch = 0;
                     p.list_loops(&source_state(app));
+                    p.list_axes(&source_state(app), None);
                 }
-                if let Some(e) = &p.extrude
+                if let Some(e) = p.extrude()
                     && asks_for_loop(e)
                 {
                     let labels: Vec<_> = (1..=e.loops.len()).map(|i| tr!("forms.extrude.loop_index", index = &i.to_string())).collect();
@@ -403,7 +591,27 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
                 }
             }
         }
-        if let Some(e) = &mut p.extrude {
+        if let Some(r) = p.revolve_mut() {
+            let labels: Vec<_> = r
+                .axes
+                .iter()
+                .map(|axis| match axis {
+                    Axis::Line(id) => id.as_str(),
+                    Axis::World(index) => app.tr_by_id(WORLD_AXES[*index]),
+                })
+                .collect();
+            let chosen = crate::ui_kit::choice_row(ui, tr!(app, "ui.axis"), "forms_revolve_axis", &mut r.axis, &labels);
+            crate::scenario::publish_handle("forms_revolve_axis", chosen.rect.center());
+            crate::ui_kit::expr_row(ui, tr!(app, "ui.angle"), &mut r.angle);
+            let symmetric = crate::ui_kit::checkbox(ui, tr!(app, "ui.symmetric"), &mut r.symmetric);
+            crate::scenario::publish_handle("forms_revolve_symmetric", symmetric.rect.center());
+            ui.label(tr!(app, "forms.prototype.segments"));
+            crate::ui_kit::expr_row(ui, tr!(app, "forms.revolve.segments"), &mut r.segments);
+            crate::ui_kit::expr_row(ui, tr!(app, "forms.revolve.around"), &mut r.around);
+            crate::ui_kit::expr_row(ui, tr!(app, "forms.extrude.corner_angle"), &mut r.corner_angle);
+            let caps = crate::ui_kit::checkbox(ui, tr!(app, "forms.extrude.caps"), &mut r.caps);
+            crate::scenario::publish_handle("forms_revolve_caps", caps.rect.center());
+        } else if let Some(e) = p.extrude_mut() {
             crate::ui_kit::expr_row(ui, tr!(app, "ui.distance"), &mut e.distance);
             let r = crate::ui_kit::checkbox(ui, tr!(app, "ui.symmetric"), &mut e.symmetric);
             crate::scenario::publish_handle("forms_extrude_symmetric", r.rect.center());
@@ -422,7 +630,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
                 crate::ui_kit::expr_row(ui, app.tr_by_id(key), value);
             }
         }
-        if p.extrude.is_none()
+        if p.generated.is_none()
             && let Some(form) = &app.session.forms_prototype
             && !form.pipe_segments.is_empty()
         {
@@ -446,7 +654,11 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
             ui.add(egui::Label::new(tr!(app, "forms.prototype.pipe_inherit")).wrap());
         }
     });
-    let help = if p.extrude.is_some() { tr!(app, "forms.extrude.help") } else { tr!(app, "forms.prototype.pipe_help") };
+    let help = match &p.generated {
+        Some(Generated::Extrude(_)) => tr!(app, "forms.extrude.help"),
+        Some(Generated::Revolve(_)) => tr!(app, "forms.revolve.help"),
+        None => tr!(app, "forms.prototype.pipe_help"),
+    };
     ui.add(egui::Label::new(help).wrap());
     state.pipe = Some(p);
 }
@@ -454,11 +666,15 @@ pub(super) fn overlay(app: &SolveApp, ui: &egui::Ui, proj: &Proj, state: &State)
     let Some(p) = &state.pipe else {
         return;
     };
-    if let Some(e) = &p.extrude {
-        if p.source_kind == 0 && e.loops.len() > 1 {
-            chosen_loop(app, ui, proj, p);
+    match &p.generated {
+        Some(Generated::Extrude(e)) => {
+            if p.source_kind == 0 && e.loops.len() > 1 {
+                chosen_loop(app, ui, proj, p);
+            }
+            return;
         }
-        return;
+        Some(Generated::Revolve(_)) => return,
+        None => {}
     }
     let Some(form) = &app.session.forms_prototype else {
         return;

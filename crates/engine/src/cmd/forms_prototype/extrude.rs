@@ -13,7 +13,10 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let current = s.forms_prototype.as_ref();
     let existing = current.and_then(|f| f.pipe.as_deref());
     let source = pick_source(&authoring, &WORDING, args.sketch, args.curves, args.body, args.edges)?;
-    let old = existing.and_then(|pipe| pipe.generator.as_ref()).map(|Generator::Extrude(settings)| settings);
+    let old = existing.and_then(|pipe| match &pipe.generator {
+        Some(Generator::Extrude(settings)) => Some(settings),
+        _ => None,
+    });
     let mut settings = old.cloned().unwrap_or_default();
     settings.distance = args.distance.unwrap_or(settings.distance);
     settings.symmetric = args.symmetric.unwrap_or(settings.symmetric);

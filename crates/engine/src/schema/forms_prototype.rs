@@ -151,6 +151,52 @@ pub struct Extrude {
     #[serde(default)]
     pub regenerate: bool,
 }
+/// One profile of sketch curves or CAD edges, open or closed, turned about an axis in its plane.
+/// At most 128 curves or edges in one half-plane beside the axis. The profile may meet the axis
+/// at its ends, or along one whole side when it is closed; a curve that lies on the axis is the
+/// axis drawn beside the profile and is left out. The axis is one of: a straight sketch line
+/// (`axis_curve`), a straight CAD edge (`axis_edge`), or a line through a point
+/// (`axis_direction`). Without any, the open Form keeps the axis it has.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Revolve {
+    pub sketch: Option<u64>,
+    pub curves: Option<Vec<String>>,
+    pub body: Option<String>,
+    pub edges: Option<Vec<usize>>,
+    /// The sketch of the axis line. Without it, `axis_curve` is a curve of the profile's sketch.
+    pub axis_sketch: Option<u64>,
+    /// One straight sketch line, a construction line included: the axis runs from its start to
+    /// its end.
+    pub axis_curve: Option<String>,
+    /// The body of the axis edge. Without it, `axis_edge` is an edge of the profile's body.
+    pub axis_body: Option<String>,
+    /// One straight edge, by its index.
+    pub axis_edge: Option<usize>,
+    /// A point of a stated axis in world mm (the origin).
+    pub axis_origin: Option<[f64; 3]>,
+    /// The direction of a stated axis in world coordinates, of any length.
+    pub axis_direction: Option<[f64; 3]>,
+    /// Degrees, 0.001..360 either way (360). A positive angle turns right-handed about the axis;
+    /// 360 closes on itself.
+    pub angle: Option<f64>,
+    /// Half of the angle to each side of the profile (false).
+    pub symmetric: Option<bool>,
+    /// Segments along the profile, 1..256 (16), and at least 3 for a closed profile and for one
+    /// that meets the axis at both ends. Closed ends raise an odd number by one.
+    pub segments: Option<usize>,
+    /// Segments around the axis, 1..256 (16), and at least 3 for a full turn. A profile that
+    /// meets the axis takes the next multiple of 8 for a full turn, and of two for each quarter
+    /// of a partial one. The cage has at most 1875 faces.
+    pub around: Option<usize>,
+    /// The change of direction in degrees above which the profile has a sharp corner, and above
+    /// which a profile that leaves the axis makes a pointed tip, 1..180 (30).
+    pub corner_angle: Option<f64>,
+    /// Close both ends of a partial turn of a closed profile (true).
+    pub caps: Option<bool>,
+    #[serde(default)]
+    pub regenerate: bool,
+}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PipeOverride {
@@ -355,6 +401,7 @@ fn half() -> f64 {
 #[serde(deny_unknown_fields)]
 pub struct ToolPreview {
     pub extrude: Option<Extrude>,
+    pub revolve: Option<Revolve>,
     pub pipe: Option<Pipe>,
     pub surface: Option<Surface>,
     pub matching: Option<Match>,
