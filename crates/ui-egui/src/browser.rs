@@ -1498,6 +1498,9 @@ fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) {
 }
 
 fn sel_of_key(k: &str) -> Option<Sel> {
+    if let Some(name) = k.strip_prefix("joint-origin:") {
+        return Some(Sel::JointOrigin { name: name.to_string() });
+    }
     if let Some((_, id)) = k.rsplit_once("/s:").or_else(|| k.rsplit_once("/f:")) {
         return id.parse().ok().map(|id| Sel::Feature { id });
     }
@@ -1798,7 +1801,7 @@ impl Lit {
                     }
                     continue;
                 }
-                Sel::Occurrence { .. } | Sel::Drawing { .. } | Sel::PointCloudPoint { .. } => continue,
+                Sel::Occurrence { .. } | Sel::Drawing { .. } | Sel::PointCloudPoint { .. } | Sel::JointOrigin { .. } => continue,
             };
             selected.insert(thing);
         }
@@ -3150,6 +3153,49 @@ fn origin_rows_at(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &
             } else {
                 click_select(app, r.how.as_ref(), sel);
             }
+        }
+    }
+}
+
+/// A named joint origin is selected by name, independently of any body or joint of the same name.
+pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, names: Vec<String>, hidden: Option<&str>) {
+    for name in names {
+        let key = format!("joint-origin:{name}");
+        app.tree.remember(&key);
+        let visible = app.session.joint_origin_visible(&name);
+        let sel = Sel::JointOrigin { name: name.clone() };
+        let selected = app.session.selection.contains(&sel);
+        let r = node_row(
+            rows,
+            Spec { key: &key, item: true, ..Default::default() },
+            Row {
+                depth,
+                eye: Some(visible),
+                icon: "joint_origin",
+                label: &name,
+                name: true,
+                selected,
+                dim: !visible || hidden.is_some(),
+                eye_note: hidden.filter(|_| visible),
+                emphasis: app.tree.search.hits().and_then(|h| h.span(&name)),
+                ..Default::default()
+            },
+        );
+        if r.eye {
+            let _ = app.run("browser.visibility", json!({"joints":[{"origin":name}], "visible":!visible}));
+        } else if r.clicked || (r.secondary.is_some() && !selected) {
+            if !matches!(r.how, Some(How::Toggle | How::RangeAdd(_))) {
+                app.tree.picked_canvases.clear();
+                app.tree.picked_joints.clear();
+                app.tree.picked_links.clear();
+                app.tree.picked_components.clear();
+                app.tree.picked_timeline_groups.clear();
+                app.tree.timeline_anchor = None;
+            }
+            click_select(app, r.how.as_ref(), Some(sel));
+        }
+        if let Some(at) = r.secondary {
+            crate::context_menu::open_for(app, at, Target::JointOrigin { name });
         }
     }
 }

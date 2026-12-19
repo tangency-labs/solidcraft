@@ -2010,17 +2010,22 @@ pub(crate) fn joint_id(s: &Session, v: Option<&Value>, cmd: &str) -> Result<u64>
         Some(Value::String(x)) => x.clone(),
         _ => return Err(bad(cmd, "`joint` must be an id or a name")),
     };
-    let joint = if let Some(Value::Number(number)) = v {
-        number.as_u64().and_then(|id| s.doc.assembly.joints.iter().find(|joint| joint.id == id))
+    let id = if let Some(Value::Number(number)) = v {
+        number.as_u64().filter(|id| s.doc.assembly.joints.iter().any(|joint| joint.id == *id))
     } else {
-        unique_reference(
-            cmd,
-            "joint",
-            &key,
-            s.doc.assembly.joints.iter().filter(|joint| joint.id.to_string() == key || joint.name == key).map(|joint| (joint.id, joint)),
-        )?
+        joint_id_by_text(s, &key, cmd)?
     };
-    joint.map(|joint| joint.id).ok_or_else(|| bad(cmd, format!("no joint `{key}`")))
+    id.ok_or_else(|| bad(cmd, format!("no joint `{key}`")))
+}
+
+/// Only a missing joint lets the Browser try a joint origin of the same name. An ambiguous reference stays an error.
+pub(super) fn joint_id_by_text(s: &Session, key: &str, cmd: &str) -> Result<Option<u64>> {
+    unique_reference(
+        cmd,
+        "joint",
+        key,
+        s.doc.assembly.joints.iter().filter(|joint| joint.id.to_string() == key || joint.name == key).map(|joint| (joint.id, joint.id)),
+    )
 }
 
 /// A joint value: numbers are degrees for angles and mm for distances; text is an expression.
@@ -2433,6 +2438,8 @@ fn joint_origin(s: &mut Session, p: &Value) -> Result<Value> {
     if s.doc.assembly.origins.iter().any(|o| o.name == name) {
         return Err(bad(cmd, format!("there is already a joint origin `{name}`")));
     }
+    // An earlier placement may have taken its origin with it, leaving the name free again.
+    s.visibility.hidden_joint_origins.retain(|hidden| *hidden != name);
     s.doc_mut().assembly.origins.push(NamedOrigin { name: name.clone(), origin, export_frame });
     reply(cmd, MakeJointOriginResult { origin: name, param_warnings: Vec::new() })
 }
@@ -4657,18 +4664,31 @@ pub(super) fn delete_joints(doc: &mut solidcraft_doc::Document, ids: &[u64]) {
     doc.remove_configuration_joints(ids);
 }
 
+/// Delete named origins together. A joint keeps the snap it took from an origin when it was made.
+pub(super) fn delete_origins(s: &mut Session, names: &BTreeSet<&str>, cmd: &str) -> Result<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let mut missing = names.clone();
+    for origin in &s.doc.assembly.origins {
+        missing.remove(origin.name.as_str());
+    }
+    if let Some(name) = missing.first() {
+        return Err(bad(cmd, format!("no joint origin `{name}`")));
+    }
+    s.doc_mut().assembly.origins.retain(|o| !names.contains(o.name.as_str()));
+    s.visibility.hidden_joint_origins.retain(|hidden| !names.contains(hidden.as_str()));
+    s.selection.retain(|item| !matches!(item, crate::Sel::JointOrigin { name } if names.contains(name.as_str())));
+    Ok(())
+}
+
 /// `joint.delete`: deletes a joint with the motion links on it, or with `origin` a named joint
 /// origin, or with `link` one motion link.
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "joint.delete";
     if let Some(name) = str_(p, "origin") {
         let used = s.doc.assembly.joints.len();
-        let doc = s.doc_mut();
-        let before = doc.assembly.origins.len();
-        doc.assembly.origins.retain(|o| o.name != name);
-        if doc.assembly.origins.len() == before {
-            return Err(bad(cmd, format!("no joint origin `{name}`")));
-        }
+        delete_origins(s, &BTreeSet::from([name]), cmd)?;
         return reply(
             cmd,
             DeleteJointResult { deleted: JointDeleted::Origin { deleted_origin: name.to_string(), joints: used }, param_warnings: Vec::new() },
