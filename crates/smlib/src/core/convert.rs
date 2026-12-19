@@ -2109,7 +2109,7 @@ fn analytic_of_nurbs(k: &Kernel, nurbs: &BSplineSurface, ty: i64, tol: f64) -> R
 /// Where the cone built on the form is the found one in everything but the generator's heights
 /// (read again off the form's ends, so only to rounding), the found cone keeps its own numbers
 /// and heights and takes the written form as its NURB, where it evaluates as that form
-/// (`solidcore::surface::implicit::found_cone_on_form`). Kept with a NURB made again from its
+/// (`solidcore_ops::face_surface::found_cone_on_form`). Kept with a NURB made again from its
 /// numbers instead, it wrote another form and came back a few units in the last place away on
 /// every read (a chamfer's cone: its semi-angle 44.99999999999995, ...87, ...82 degrees on
 /// three round trips), so a body read back after every feature met its cones as new ones and
@@ -2118,7 +2118,7 @@ fn cone_on_its_form(k: &Kernel, nurbs: &BSplineSurface, found: Surface) -> Resul
     match solidcore_ops::face_surface::analytic_on_written_form(k, nurbs.copy(), &found) {
         Ok(Some(on_form)) if same_cone(&found, &on_form) => Ok((on_form, true)),
         Err(e) if e.is_unported_or_cancelled() => Err(sc("AnalyticSupport::build")(e)),
-        Ok(Some(on_form)) if same_cone_but_heights(&found, &on_form) => match solidcore::surface::implicit::found_cone_on_form(k, &found, nurbs) {
+        Ok(Some(on_form)) if same_cone_but_heights(&found, &on_form) => match solidcore_ops::face_surface::found_cone_on_form(k, &found, nurbs) {
             Ok(Some(kept)) => Ok((kept, true)),
             Err(e) if e.is_unported_or_cancelled() => Err(sc("found_cone_on_form")(e)),
             Ok(None) | Err(_) => Ok((found, true)),
