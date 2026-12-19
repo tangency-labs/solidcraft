@@ -416,18 +416,32 @@ impl JointForm {
         }
     }
 
-    fn select_kind(&mut self, kind: usize) {
+    fn select_kind(&mut self, kind: usize, doc: &solidcraft_engine::doc::Document) {
         if self.kind == kind {
             return;
         }
         (self.search, self.found_note, self.searched) = (None, None, None);
         self.found.clear();
+        let (old, old_index) = (self.joint_kind(), self.kind);
         let draft = JointValueDraft { limits: std::mem::take(&mut self.limits), dynamics: std::mem::take(&mut self.dynamics) };
-        self.value_drafts.insert(self.kind, draft);
         let saved = self.value_drafts.remove(&kind).unwrap_or_default();
         self.limits = saved.limits;
         self.dynamics = saved.dynamics;
         self.kind = kind;
+        self.fit_limits(doc);
+        // A value both types have under the same name (a Revolute's and a Cylindrical's angle, a
+        // Slider's and a Cylindrical's distance) means the same thing in both: the limits and
+        // dynamics typed for it stay (owner, 2026-12-17). An angle never becomes a length.
+        for (i, name) in self.joint_kind().dofs().iter().enumerate() {
+            let Some(from) = old.dofs().iter().position(|n| n == name) else { continue };
+            if let Some(row) = draft.limits.get(from).filter(|row| row.0) {
+                self.limits[i] = row.clone();
+            }
+            if let Some(row) = draft.dynamics.get(from).filter(|row| row.iter().any(|v| !v.trim().is_empty())) {
+                self.dynamics[i] = row.clone();
+            }
+        }
+        self.value_drafts.insert(old_index, draft);
     }
 
     pub(crate) fn length_fields(&mut self) -> Vec<&mut String> {
@@ -2160,7 +2174,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
             let mut selected = f.kind;
             host.show([Field::choice("jt_type", "Type", &mut selected, &TYPE_LABELS)]);
             kind_icons(host, &mut selected);
-            f.select_kind(selected);
+            f.select_kind(selected, &app.session.doc);
             let hint = default_joint_name(&app.session.doc, f.joint_kind());
             enter |= host.show([Field::text("name", "Name", &mut f.name, &hint)]);
             f.fit_limits(&app.session.doc);
