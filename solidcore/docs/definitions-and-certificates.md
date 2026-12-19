@@ -147,7 +147,9 @@ itself be a blend, at most `BLEND_MAX_DEPTH` (3) deep.
 S is evaluated by solving one station per point (Newton from the seeds; the stop is
 `station::STATION_STEP` = 1e-12 relative in each foot parameter) and the section in closed form
 along it; derivatives come order by order from the implicit function theorem
-(`ProceduralBlend::evaluate_definition`). B is built span by span: along s, the cubic Hermite
+(`ProceduralBlend::evaluate_definition`). For a ball of one radius with no law between two supports
+that are not blends and share one height profile over a plane, the station closes on the profiles' parameters instead of the heights, which keeps it regular where the
+rails meet ([generic-blend.md](generic-blend.md) §2.3). B is built span by span: along s, the cubic Hermite
 interpolant of the section's rows at two stations; across, the section's exact rational form.
 Stations stand at the rails' and leader's knots and wherever a foot crosses a support's knot line
 (`blend/fillet_section/section.rs`). Knots are inserted until each span's bound is at most a tenth
@@ -608,11 +610,15 @@ A reviewer checks each of these on a change that touches a definition, a net or 
    proof: an identity for ε = 0, an enclosure otherwise. No net is stored with an estimated bound.
 2. **S answers final questions.** Intersection points, projections, the model check and continuity
    grading read S, or B only inside a `NetScope` that asks for at least ε.
-   The volume enclosure reads a round of one radius between NURBS faces on its S, by the rows
-   of its arc, or for a Gⁿ section of a fixed thumbweight by its feet's jets, which one
-   rational form in t takes to the section (`definition_box::section_enclosable`), where its map takes the net onto the leader's knots, its feet stay on its
-   supports' domains and its trims lie on the net's domain along s, and on its net B where S
-   is not enclosed at a point or along a trim. The sign of a body's volume (the solid test and
+   The volume enclosure reads round definitions between NURBS faces
+   (`definition_box::section_enclosable`). It uses the arc rows for a circular section with a
+   constant radius or one linear radius span. The linear law requires an exact NURBS form for
+   both supports and proof on the support pieces its feet reach. The law defines the span
+   outside its ends only when continuation is enabled. For a constant-radius Gⁿ section with a
+   fixed thumbweight, one rational form in t takes the feet's jets to the section. The net's
+   longitudinal domain must map onto the leader, and the feet and trims must stay in the
+   supported domains. A round whose definition cannot be enclosed at a point or along a trim
+   is read on B. The sign of a body's volume (the solid test and
    the local operation's gate) reads every face on its net B first, so it decides on the body
    as stored, and reads those rounds on S only where the nets leave the sign undecided; until
    the enclosure widens the other certified faces by their ε, it reads them on B.

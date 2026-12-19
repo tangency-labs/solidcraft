@@ -172,3 +172,81 @@ fn an_open_form_finishes_as_a_surface() {
     let body = state.bodies.iter().find(|b| !b.body.is_mesh()).expect("Finish made a body");
     assert!(body.body.is_surface(), "an open cage finishes as a surface");
 }
+
+/// Open the Form `form` from body `body`'s face at its least x (the Form's far side, which the
+/// 30 mm box at the origin never reaches), as a double-click on that face does, and wait for its
+/// context and ghosts.
+fn open_from_far_face(h: &mut Harness, body: &str, form: u64) -> serde_json::Value {
+    let state = h.app.session.model.state();
+    let mesh = state.bodies.iter().find(|b| b.name == body).unwrap().mesh();
+    let (triangle, point) = mesh
+        .triangle_indices()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| mesh.positions.get(t[0] as usize).map(|p| (i, *p)))
+        .min_by(|a, b| a.1.x.total_cmp(&b.1.x))
+        .unwrap();
+    assert!(point.x < -5.0, "a point on the Form's own surface: {point:?}");
+    let face = mesh.tri_face[triangle] as usize;
+    assert!(h.app.edit_feature_of_face(body, face, point), "the face opens an editor");
+    h.frames(3);
+    assert_eq!(h.app.session.forms_prototype.as_ref().and_then(|f| f.editing_feature), Some(form), "the original Form is open");
+    assert_eq!(open(&h.app).map(|env| env.tab()), Some(FORM_TAB));
+    for _ in 0..600 {
+        let context = &crate::forms_prototype::inspect(&h.app)["context"];
+        if context["ready"] == true && context["ghosts"].as_u64().unwrap_or(0) > 0 {
+            break;
+        }
+        h.frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    crate::forms_prototype::inspect(&h.app)["context"].clone()
+}
+
+/// The ghost is the finished part, not the Form's own result: it reaches the far side of the
+/// 30 mm box joined to the Form (the bare 20 mm Form stops near x = 10).
+fn assert_ghost_is_the_finished_part(context: &serde_json::Value) {
+    assert_eq!(context["ready"], true, "{context}");
+    assert_eq!(context["ghosts"], 1, "{context}");
+    let max_x = context["ghost_bounds"][1][0].as_f64().unwrap_or(f64::NAN);
+    assert!(max_x > 29.0, "the ghost reaches the joined box: {context}");
+}
+
+/// A double-click on a face a Form made, after a join and a fillet changed its body, opens Form
+/// mode on that original Form feature, with what the later features made of it shown as ghosts.
+#[test]
+fn a_form_face_after_a_join_and_a_fillet_opens_the_original_form() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("form.prototype.create", json!({"primitive":"box","dimensions":[20,20,20],"segments":[1,1,1],"levels":0})).unwrap();
+    let form = h.app.run("form.prototype.commit", json!({"tolerance":0.02})).unwrap()["feature"].as_u64().unwrap();
+    let name = h.app.session.model.state().bodies.iter().find(|b| b.feature == form).map(|b| b.name.clone()).unwrap();
+    h.app.run("solid.box", json!({"length":30,"width":30,"height":30,"corner":[0,0,0],"operation":"join","targets":[name]})).unwrap();
+    h.app.run("solid.fillet", json!({"edges":[[30,15,30]],"radius":2})).unwrap();
+    h.frames(2);
+    assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()));
+    let context = open_from_far_face(&mut h, &name, form);
+    assert_ghost_is_the_finished_part(&context);
+    crate::test_support::click(&mut h, "button:form.prototype.close");
+    assert!(h.app.session.forms_prototype.is_none());
+}
+
+/// A Form joined as a TOOL into another body: the result keeps the other body's name, and the
+/// Form's face still leads back to it, with the joined body as its ghost.
+#[test]
+fn a_form_combined_as_a_tool_into_another_body_is_ghosted() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("form.prototype.create", json!({"primitive":"box","dimensions":[20,20,20],"segments":[1,1,1],"levels":0})).unwrap();
+    let form = h.app.run("form.prototype.commit", json!({"tolerance":0.02})).unwrap()["feature"].as_u64().unwrap();
+    let tool = h.app.session.model.state().bodies.iter().find(|b| b.feature == form).map(|b| b.name.clone()).unwrap();
+    h.app.run("solid.box", json!({"length":30,"width":30,"height":30,"corner":[0,0,0],"operation":"new","body_name":"Tab"})).unwrap();
+    h.app.run("solid.combine", json!({"target":"Tab","tools":[tool],"operation":"join"})).unwrap();
+    h.frames(2);
+    let state = h.app.session.model.state();
+    assert!(state.bodies.iter().all(|b| b.name != tool), "the Form's body was joined into Tab");
+    assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()));
+    let context = open_from_far_face(&mut h, "Tab", form);
+    assert_ghost_is_the_finished_part(&context);
+    crate::test_support::click(&mut h, "button:form.prototype.close");
+}
