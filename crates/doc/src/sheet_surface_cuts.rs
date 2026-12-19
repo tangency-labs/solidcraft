@@ -2870,7 +2870,7 @@ mod tests {
         let (mut num, mut den) = (Vec2::ZERO, 0.0);
         for i in 0..=9 {
             let b = choose(i) * t.det_powi(i as i32) * (1.0 - t).det_powi(9 - i as i32) * w[i];
-            num = num + p[i] * b;
+            num += p[i] * b;
             den += b;
         }
         let want = num * (1.0 / den);
