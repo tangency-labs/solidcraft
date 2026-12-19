@@ -71,6 +71,7 @@ use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::V3;
 use crate::blend::fillet_section::station::Nurbs;
 use crate::error::{Result, SolidError};
+use crate::geom::certified::{next_down, next_up};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::Vec3;
@@ -3805,8 +3806,9 @@ pub enum Regularity {
 /// knot (a face's box padded by the reader) holds a sliver of the next span, and a net
 /// restricted to it is as wide as a few ulps of its coordinates allow, so its second
 /// derivatives are rounding, and the radius and the regularity read from them are noise.
-/// The wall search samples the span inside `within`, and the proof restricts the span's
-/// forms there, with that rounding counted ([`Bounded::restrict`]).
+/// The wall search samples the span on the box's part of it exactly (`sampled`), and the proof
+/// restricts the span's forms to that part widened by a few ulps (`within`), with the
+/// restriction's rounding counted ([`Bounded::restrict`]).
 #[derive(Debug, Clone)]
 struct Piece {
     /// The Bezier span whole.
@@ -3814,9 +3816,43 @@ struct Piece {
     /// The part of the box in the span, `[u0, u1, v0, v1]` in the surface's domain.
     range: [f64; 4],
     /// `range` in the span's own parameters `[s0, s1, t0, t1]`, widened by a few ulps so
-    /// that the rounding of the map and of the restriction's split points stays inside it;
-    /// `None` where the box holds the span whole.
+    /// that the rounding of the map and of the restriction's split points stays inside it:
+    /// the proof's forms are restricted to it. `None` where the box holds the span whole.
     within: Option<[f64; 4]>,
+    /// `range` in the span's own parameters as [`local`] maps it, not widened: where the wall
+    /// search samples, which proves nothing and must not read a radius off the box. `None`
+    /// where the box holds the span whole.
+    sampled: Option<[f64; 4]>,
+}
+
+impl Piece {
+    /// How far past `range` (in the surface's parameters, u then v) the proof's forms may
+    /// reach: their domain, `within`, and every part split off it end within `WITHIN_SLACK`
+    /// plus the map's few ulps of the box's, in the span's parameters, so twice
+    /// `WITHIN_SLACK` of the span's sides. Nothing where the forms are the span's own.
+    fn slack(&self) -> [f64; 2] {
+        let [a, b, c, e] = self.span.range;
+        match self.within {
+            Some(_) => [2.0 * WITHIN_SLACK * (b - a), 2.0 * WITHIN_SLACK * (e - c)],
+            None => [0.0, 0.0],
+        }
+    }
+}
+
+/// `range` widened by `slack` (u then v), rounded outwards: the parameter box an entry of
+/// [`certify_regular_counted`] is placed against the face with, so that it holds its forms'
+/// domain ([`Piece::slack`]).
+fn placed(range: [f64; 4], [su, sv]: [f64; 2]) -> [f64; 4] {
+    if su == 0.0 && sv == 0.0 {
+        return range;
+    }
+    let [u0, u1, v0, v1] = range;
+    [
+        next_down(u0 - su),
+        next_up(u1 + su),
+        next_down(v0 - sv),
+        next_up(v1 + sv),
+    ]
 }
 
 /// `c` on `[s0, s1] x [t0, t1]` of its square ([`Bounded::restrict`]).
@@ -3842,9 +3878,12 @@ fn patches_in(s: &Nurb, uv_box: Option<[f64; 4]>) -> Result<Vec<Piece>> {
             continue;
         }
         let whole = lo_u <= a && hi_u >= b && lo_v <= c && hi_v >= e;
-        let within = (!whole).then(|| {
+        let sampled = (!whole).then(|| {
             let (s0, t0) = local(patch.range, lo_u, lo_v);
             let (s1, t1) = local(patch.range, hi_u, hi_v);
+            [s0, s1, t0, t1]
+        });
+        let within = sampled.map(|[s0, s1, t0, t1]| {
             [
                 (s0 - WITHIN_SLACK).max(0.0),
                 (s1 + WITHIN_SLACK).min(1.0),
@@ -3856,6 +3895,7 @@ fn patches_in(s: &Nurb, uv_box: Option<[f64; 4]>) -> Result<Vec<Piece>> {
             span: patch,
             range: [lo_u, hi_u, lo_v, hi_v],
             within,
+            sampled,
         });
     }
     Ok(out)
@@ -3939,8 +3979,9 @@ impl FaceRegion for WholeBox {
 
 /// A patch waiting in [`certify_regular_on`]: `Q` at its middle, its forms, local net (for
 /// rebuilding forms when carried rounding drowns a sub-patch), geometry, parameter box,
-/// whether it lies on the face whole, its forms' larger parameter side, and the narrow patch
-/// it is a half of (its count of splits in [`certify_regular_counted`]), if any.
+/// whether it lies on the face whole, its forms' larger parameter side, the narrow patch it is
+/// a half of (its count of splits in [`certify_regular_counted`]), if any, and how far its
+/// forms may reach past its box ([`Piece::slack`]).
 type RegularityEntry = (
     f64,
     RegularityForms,
@@ -3950,6 +3991,7 @@ type RegularityEntry = (
     bool,
     f64,
     Option<usize>,
+    [f64; 2],
 );
 
 /// `patches` in runs of [`REGULARITY_RUN`], in order (the last one shorter), each an item of
@@ -4090,7 +4132,15 @@ fn certify_regular_counted(
     {
         let [u0, u1, v0, v1] = piece.span.range;
         let scale = (u1 - u0).max(v1 - v0);
-        let inside = match face.place(piece.range, &reach(&forms, &geometry, scale)) {
+        // Placed with the box widened to hold the forms' domain: the forms are restricted to
+        // `within`, a few ulps wider than the box, and each split halves the forms' domain and
+        // the box apart, so a part's box and its forms' domain differ at an end by up to that
+        // margin ([`Piece::slack`]). A part is dropped only where its widened box, and so its
+        // forms' domain, holds no point of the face; the forms' domains tile `within`, so every
+        // point of the face in the box lies in the domain of forms that are kept and proved.
+        let slack = piece.slack();
+        let inside = match face.place(placed(piece.range, slack), &reach(&forms, &geometry, scale))
+        {
             Place::Outside => continue,
             Place::Inside => true,
             Place::Unknown => false,
@@ -4105,6 +4155,7 @@ fn certify_regular_counted(
                 inside,
                 scale,
                 None,
+                slack,
             ),
             Some(certified),
         ));
@@ -4123,8 +4174,10 @@ fn certify_regular_counted(
     let mut unsplittable = false;
     // each narrow patch's count of splits, its halves naming it by index
     let mut narrow_splits: Vec<usize> = Vec::new();
-    while let Some(((middle, forms, local_net, geometry, range, inside, scale, patch), certified)) =
-        stack.pop()
+    while let Some((
+        (middle, forms, local_net, geometry, range, inside, scale, patch, slack),
+        certified,
+    )) = stack.pop()
     {
         k.check_cancelled(OP)?;
         *examined += 1;
@@ -4254,7 +4307,7 @@ fn certify_regular_counted(
             let place = if inside {
                 Place::Inside
             } else {
-                face.place(r, &reach(&q, &g, child_scale))
+                face.place(placed(r, slack), &reach(&q, &g, child_scale))
             };
             if place != Place::Outside {
                 quarters.push((
@@ -4266,6 +4319,7 @@ fn certify_regular_counted(
                     place == Place::Inside,
                     child_scale,
                     patch,
+                    slack,
                 ));
             }
         }
@@ -4504,8 +4558,8 @@ pub fn singular_at(radius: f64, d: f64, resolution: f64) -> Option<Singular> {
 /// A patch's derivative nets up to second order, built once and evaluated at many
 /// `(s, t)`: the wall search samples each patch at 81 points, and one at up to 240 more.
 struct Derivatives {
-    /// Where the piece lies in the span ([`Piece::within`]).
-    within: Option<[f64; 4]>,
+    /// Where the piece lies in the span, not widened ([`Piece::sampled`]).
+    sampled: Option<[f64; 4]>,
     p: Bernstein3,
     pu: Bernstein3,
     pv: Bernstein3,
@@ -4528,7 +4582,7 @@ impl Derivatives {
         let pu = deriv_u3(&p);
         let pv = deriv_v3(&p);
         Self {
-            within: piece.within,
+            sampled: piece.sampled,
             p,
             puu: deriv_u3(&pu),
             puv: deriv_v3(&pu),
@@ -4593,7 +4647,7 @@ impl Derivatives {
     /// distance) at the piece's point `(a, b)` of its unit square; infinite where it bends
     /// away or the normal vanishes.
     fn wall(&self, side: f64, a: f64, b: f64) -> f64 {
-        let (s, t) = match self.within {
+        let (s, t) = match self.sampled {
             Some([s0, s1, t0, t1]) => (s0 + a * (s1 - s0), t0 + b * (t1 - t0)),
             None => (a, b),
         };
@@ -5550,6 +5604,70 @@ mod tests {
                 Regularity::Regular,
                 "at {ox}"
             );
+        }
+    }
+
+    /// The wall search reads the box, not the few ulps past it that the proof's forms reach. On
+    /// `S(u, v) = (u / h, u^2 / (2 h^2), v)` with `h = 2^-52` the radius of curvature is
+    /// `(1 + (u / h)^2)^(3/2)`: 1 at u = 0 and `2^(3/2)` at u = h, the least over the box
+    /// `[h, 2h]`. The proof's forms reach 16 ulps of the span past the box, down to u = 0,
+    /// where a search over them read the radius 1 and named it at u = h.
+    #[test]
+    fn a_narrow_box_reads_its_least_radius_on_itself_not_past_it() {
+        let h = f64::EPSILON;
+        let net = [(0.0, 0.0), (0.5 / h, 0.0), (1.0 / h, 0.5 / (h * h))]
+            .iter()
+            .map(|&(x, y)| vec![CPoint::new(x, y, 0.0, NOW), CPoint::new(x, y, 1.0, NOW)])
+            .collect();
+        let s = Nurb::new(
+            net,
+            2,
+            1,
+            vec![0., 0., 0., 1., 1., 1.],
+            vec![0., 0., 1., 1.],
+        )
+        .unwrap();
+        let k = Kernel::default();
+        let want = det::powf(2.0f64, 1.5);
+        let least = least_wall_at(&k, &s, -0.5, Some([h, 2.0 * h, 0.0, 1.0]))
+            .unwrap()
+            .unwrap();
+        assert!((least.radius - want).abs() < 1e-9, "{least:?}");
+        assert!(least.at[0] >= h && least.at[0] <= 2.0 * h, "{least:?}");
+    }
+
+    /// The proof's forms are restricted a few ulps past the box, and each split halves the
+    /// forms' domain and the box apart: every part's box, placed with [`Piece::slack`], holds
+    /// its forms' whole domain, so a part dropped off the face drops no forms that hold a point
+    /// of it. Boxes inside the span and at its end (where `within` is clipped to it), every
+    /// part down to eight splits.
+    #[test]
+    fn every_part_of_a_boxed_span_is_placed_with_its_forms_domain() {
+        let s = parabola(false);
+        for uv_box in [
+            [0.25, 0.75, 0.0, 1.0],
+            [0.0, 0.3, 0.0, 1.0],
+            [0.1, 0.1 + 1e-6, 0.0, 1.0],
+        ] {
+            let pieces = patches_in(&s, Some(uv_box)).unwrap();
+            let [piece] = pieces.as_slice() else {
+                panic!("one span");
+            };
+            let within = piece.within.unwrap();
+            let slack = piece.slack();
+            // (the part's box, its forms' domain), the span being [0, 1] in both
+            let mut parts = vec![([piece.range[0], piece.range[1]], [within[0], within[1]])];
+            for _ in 0..8 {
+                let mut next = Vec::new();
+                for ([u0, u1], [s0, s1]) in parts {
+                    let p = placed([u0, u1, 0.0, 1.0], slack);
+                    assert!(p[0] <= s0 && s1 <= p[1], "{u0} {u1} {s0} {s1} {p:?}");
+                    let (um, sm) = (0.5 * (u0 + u1), 0.5 * (s0 + s1));
+                    next.push(([u0, um], [s0, sm]));
+                    next.push(([um, u1], [sm, s1]));
+                }
+                parts = next;
+            }
         }
     }
 
