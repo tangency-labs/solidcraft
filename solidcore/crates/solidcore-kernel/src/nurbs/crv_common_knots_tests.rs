@@ -167,7 +167,7 @@ fn no_result_where_nothing_goes_and_refusals() {
 }
 
 /// A knot vector that is not its curve's is refused before the reparameterisation, which sets
-/// the end knots and would make it one: CodeRabbit's example on #35144, a cubic of seven points
+/// the end knots and would make it one: `CodeRabbit`'s example on #35144, a cubic of seven points
 /// on `0³, 0.125, 0.5, 1, 1.5, 2⁴` (three zeros, not four), comes out of `reparam_to_interval`
 /// as the clamped `0⁴, 0.25, 0.5, 0.75, 1⁴` of a cubic cut at 0.25, 0.5 and 0.75, a different
 /// curve. So do a vector one knot short, one that decreases and one over a span of no length.

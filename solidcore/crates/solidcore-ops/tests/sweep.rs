@@ -2254,7 +2254,7 @@ fn a_loft_sheet_between_sections_cut_apart_is_skinned_on_the_knots_they_need() {
     assert_eq!(got, ends);
 }
 
-/// A section whose knot vector is not its curve's is refused as before #34057 (CodeRabbit on
+/// A section whose knot vector is not its curve's is refused as before #34057 (`CodeRabbit` on
 /// #35144): a cubic of seven points on `0³, 0.125, 0.5, 1, 1.5, 2⁴` (three zeros, not four) is
 /// not clamped. Moved onto [0, 1] it would read as the clamped `0⁴, 0.25, 0.5, 0.75, 1⁴` of a
 /// cubic cut at 0.25, 0.5 and 0.75, a different curve, so the common knots leave its column to

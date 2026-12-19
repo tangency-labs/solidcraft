@@ -205,7 +205,7 @@ mod tests {
         }
     }
 
-    /// A kernel stop that is not a cancellation or fuel (CodeRabbit on #35144: unported work, a
+    /// A kernel stop that is not a cancellation or fuel (`CodeRabbit` on #35144: unported work, a
     /// certificate given up, a work limit) comes back from an attempt as the kernel's error
     /// ([`refused`]), and [`with_common_knots`] passes it on with no second attempt on the rows
     /// as given; any other failure is typed and tried again on them once.
@@ -240,7 +240,7 @@ mod tests {
         assert_eq!(given[1], rows.concat());
     }
 
-    /// A cancelled kernel stops before the first column (CodeRabbit on #35144): no column is
+    /// A cancelled kernel stops before the first column (`CodeRabbit` on #35144): no column is
     /// changed, and the cancellation is the answer.
     #[test]
     fn a_cancelled_kernel_reduces_no_column() {
@@ -254,7 +254,7 @@ mod tests {
         assert_eq!(rows, cut_apart());
     }
 
-    /// Rows past the parse's budget are left to it before any work (CodeRabbit on #35144): the
+    /// Rows past the parse's budget are left to it before any work (`CodeRabbit` on #35144): the
     /// budget counts curves and the parse's reals ([`flat_len`]: 6 for a line, 12 for an arc,
     /// five a point and one a knot for a NURBS curve). The cut-apart rows hold 2 curves and
     /// 7 × 5 + 11 + 6 × 5 + 10 = 86 reals.
@@ -271,7 +271,7 @@ mod tests {
         assert_eq!(flat_len(&line), 6);
     }
 
-    /// A curve the parse refuses is no column's (CodeRabbit on #35144): a cubic of seven points
+    /// A curve the parse refuses is no column's (`CodeRabbit` on #35144): a cubic of seven points
     /// on `0³, 0.125, 0.5, 1, 1.5, 2⁴` (three zeros) is not clamped, so it is left to the parse,
     /// which refuses it, and the reparameterisation never makes it a clamped curve.
     #[test]
