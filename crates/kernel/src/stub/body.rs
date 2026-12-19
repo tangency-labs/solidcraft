@@ -1304,6 +1304,14 @@ impl Body {
         unanswered("Body::raycast_face", None)
     }
 
+    /// A point inside face `face`.
+    ///
+    /// # Errors
+    /// Always: the stub build numbers no faces.
+    pub fn point_inside_face(&self, _face: usize) -> Result<Vec3> {
+        refused("Body::point_inside_face")
+    }
+
     /// The polylines of face `face`'s edges: none in the stub build.
     #[must_use]
     pub fn face_edge_polylines(&self, _face: usize) -> Vec<Vec<Vec3>> {
@@ -2158,6 +2166,21 @@ pub fn transform_matrix(_body: &Body, _m: [[f64; 4]; 4]) -> Result<Body> {
 /// # Errors
 /// Always, in the stub build.
 pub fn offset_surface(_body: &Body, _faces: &[usize], _distance: f64, _tolerance: f64) -> Result<Body> {
+    refused("offset")
+}
+
+/// Faces `faces` of `body` offset by `distance`, their sharp edges as `corners` says, with the
+/// faces moved apart that could not be joined.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn offset_surface_with(
+    _body: &Body,
+    _faces: &[usize],
+    _distance: f64,
+    _tolerance: f64,
+    _corners: solidcraft_kernel_api::OffsetCorners,
+) -> Result<(Body, Vec<solidcraft_kernel_api::OffsetKeptApart>)> {
     refused("offset")
 }
 

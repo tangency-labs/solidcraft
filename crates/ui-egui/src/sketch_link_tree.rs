@@ -100,6 +100,13 @@ fn source_label(app: &SolveApp, src: &LinkSource) -> String {
                 tr!(app, "ui.sketch_link_source.iso", body = &name(body))
             }
         }
+        LinkSource::Helix { body, .. } => {
+            if body.is_empty() {
+                tr!(app, "ui.sketch_link_source.helix_named").to_string()
+            } else {
+                tr!(app, "ui.sketch_link_source.helix", body = &name(body))
+            }
+        }
         LinkSource::FaceOffset { body, distance, .. } => {
             let distance = format!("{distance}");
             if body.is_empty() {
