@@ -35937,7 +35937,9 @@ fn eval_feature_kind(
                 if *repair || source.body.is_closed_mesh() {
                     return error;
                 }
-                const HINT: &str = "; turn on Repair mesh first (under Options), which fills holes and drops repeated facets, then convert again";
+                // The repair is shown to close the mesh (`repair_closes`); whether the closed mesh then
+                // converts is not promised, so the hint names only what the repair does.
+                const HINT: &str = "; Repair mesh first (under Options) closes this mesh, filling its holes and dropping repeated facets: turn it on and convert again";
                 let about_edges = |why: &str| why.contains("must be closed") || why.contains("is not closed") || why.contains("is not manifold");
                 let closes = || repair_closes(positions, triangles);
                 match error {

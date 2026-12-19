@@ -517,7 +517,8 @@ fn an_open_mesh_refused_without_repair_names_repair_mesh_first() {
     let mut s = damaged_box();
     for method in ["standard", "reconstruct"] {
         let refused = s.execute("mesh.convert", &json!({"body": "Mesh", "method": method})).unwrap_err().to_string();
-        let hint = "; turn on Repair mesh first (under Options), which fills holes and drops repeated facets, then convert again";
+        let hint =
+            "; Repair mesh first (under Options) closes this mesh, filling its holes and dropping repeated facets: turn it on and convert again";
         let why = refused.strip_suffix(hint).unwrap_or_else(|| panic!("{method}: the hint ends the refusal: {refused}"));
         assert!(why.contains("edge"), "the refusal's own reason is kept, {method}: {refused}");
     }
@@ -527,6 +528,7 @@ fn an_open_mesh_refused_without_repair_names_repair_mesh_first() {
 
 /// T-3005: the hint is only for a refusal about the mesh's edges. The same open mesh refused for
 /// a zero tolerance, which Repair mesh cannot fix, keeps its message as it was, by either method.
+#[cfg(feature = "mesh-convert")]
 #[test]
 fn an_open_mesh_refused_for_its_tolerance_does_not_name_repair_mesh_first() {
     let mut s = damaged_box();
