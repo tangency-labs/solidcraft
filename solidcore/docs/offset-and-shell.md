@@ -283,6 +283,13 @@ a point inside the solid certified farther from every offset face than the wall 
 required cavity width. For a sealed shell the width is the body's zone tolerance, the separation
 used for distinct vertices. The meeting-wall check uses the same width for a closed shell.
 The constructed cavity is still checked by the shell operation.
+A cavity two zone tolerances thick has side faces that thin. When the implicit offsets are
+replaced, every surface is shrunk to its face (`topology/brep/p4.rs`, `shrink_geometry`); a
+plane trimmed that thin would have its two opposite boundary lines within their intersection
+tolerance, which `SmSurface` test #6 refuses as a closure without a seam. Where the untrimmed
+plane passes that test, the plane keeps its own bounds in that direction
+(`keep_plane_strip_boundaries_apart`), so the cavity does not depend on whether the trimmed width
+rounds to just over or just under the tolerance at the block's placement.
 An open shell, face offset, or inward thickening of a closed sheet uses ten zone tolerances.
 The search starts from 5 × 5 samples per face. It first steps inward by the wall plus the
 required width. Then it climbs away from the nearest offset face, halving a step that fails to
@@ -551,6 +558,12 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   edge that starts on the tangent edge counting as a side of the strip by its other end.
   A dome cut off or split below the crossing is bridged. The case is decided before any
   edge is built.
+- **The cancellation** (`offset_executive/cancel.rs`, `coincident_opposites`) comes just before
+  the merge: where two insets lie on one plane and face opposite ways, they enclose no cavity,
+  and their common part is taken off both. The copy of an open face takes no part. It keeps its
+  own side, out of the cavity, so it reads as opposite to an inset that closes the cavity on
+  the same plane from the same side (the top of a boss as high as the wall is thick); the merge
+  keeps one sheet where the two overlap.
 - **The merge** joins the offset faces into one body. Two offsets mated along an edge are not
   intersected again, with one exception: an open face and a face beside it on another kind of
   surface whose offset has vertices on both sides of the open face's plane. That offset ends
