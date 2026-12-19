@@ -4610,6 +4610,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // the target's modelled place rather than where it is shown (#31347): they rebuild once.
         "extend-up-to-shown-31347".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::SurfaceExtend { picks_on_bodies: false, .. }) && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) {
+        // Saved extensions in a design with placed components read their points, kept in the
+        // feature's component frame, on a sheet in another component where it is modelled
+        // (#32918): they now take them into the sheet's frame first, and rebuild once.
+        "extend-picks-read-where-saved-32918".hash(&mut h);
+    }
     if matches!(&f.kind, FeatureKind::Thicken { operation, .. } if *operation != Operation::NewBody)
         && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
     {
@@ -9682,6 +9688,38 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
             reads.placed_body(st, &from.body);
             reads.placed_body(st, &to.body);
         }
+        // An extension keeps its points on the bodies they lie on (#32918) and reads a body or
+        // face it extends up to where it is shown from the sheet: moving the sheet's part or the
+        // target's extends it again. One saved before it keeps its points in the frame of its
+        // component, and a plane the design names is found there: each is taken into the frame of
+        // its body, so moving a body that lies outside that component, relative to it, extends it
+        // again (one in it is read in its own frame, wherever the component goes).
+        FeatureKind::SurfaceExtend { body, up_to, picks_on_bodies, .. } => {
+            let target = match up_to {
+                Some(crate::ExtendTo::Body(t) | crate::ExtendTo::Face(crate::FaceAt { body: t, .. })) => Some(t),
+                _ => None,
+            };
+            let named_plane = matches!(up_to, Some(crate::ExtendTo::Plane(p)) if p.found_in_component());
+            if !*picks_on_bodies || named_plane {
+                // A body outside the feature's component (or moved into it with an offset), or
+                // not found: its placement relative to the feature's frame is read.
+                let outside = |name: &str| match st.and_then(|st| st.body(name)) {
+                    Some(b) => {
+                        doc.model_body_component_with(b, |id| components.component(doc, id)) != f.component || doc.model_body_offset(b).is_some()
+                    }
+                    None => true,
+                };
+                for name in std::iter::once(&**body).chain(target.map(|t| &**t)) {
+                    if outside(name) {
+                        reads.placed_body(st, name);
+                    }
+                }
+            } else if let Some(target) = target {
+                frame = st.and_then(|st| st.body(body)).map(|b| body_world(doc, b));
+                reads.placed_body(st, body);
+                reads.placed_body(st, target);
+            }
+        }
         // A mutual trim, and a fillet or chamfer of two surfaces, cut the second body where it is
         // shown from the first.
         FeatureKind::SurfaceTrim { body, with: Some(with), .. } => {
@@ -9712,9 +9750,10 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                 }
             }
         }
-        // A plane taken from a face, or tool faces used as they are (#9305), is moved from the
-        // tool's frame into the body's.
-        FeatureKind::Split { body, tool, tool_plane, tool_sheet, tool_bodies, plane_trim, .. } => {
+        // A plane taken from a face, tool faces used as they are (#9305), and a tool face
+        // extended (#33019), are moved from the tool's frame into the body's; so are the bodies
+        // of the features a body-wide Split names as its tools.
+        FeatureKind::Split { body, tool, tool_sheet, tool_bodies, tool_body_features, plane_trim, .. } => {
             let offset = st.and_then(|st| st.body(body)).and_then(|body| doc.model_body_offset(body)).filter(|m| !crate::is_identity(m));
             if let Some(offset) = offset {
                 // New pieces take the source's saved offset into their geometry.
@@ -9726,15 +9765,23 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                 reads.placed_body(st, body);
                 reads.all |= trim.planes.iter().any(plane_reads_geometry);
             }
-            if let Some(tool) = tool
-                && (*tool_plane || !tool_sheet.is_extended())
-            {
+            let feature_body_tools = !tool_body_features.is_empty() && *tool_sheet == crate::SplitSheet::Body;
+            if tool.is_some() || feature_body_tools {
                 frame = st.and_then(|st| st.body(body)).map(|b| body_world(doc, b));
                 reads.placed_body(st, body);
-                reads.placed_body(st, &tool.body);
+                if let Some(tool) = tool {
+                    reads.placed_body(st, &tool.body);
+                }
                 // So are the other surface bodies that cut with it (#13303).
                 for b in tool_bodies {
                     reads.placed_body(st, b);
+                }
+                if let Some(st) = st {
+                    for id in tool_body_features {
+                        for name in st.feature_body_names(id.0) {
+                            reads.placed_body(Some(st), name);
+                        }
+                    }
                 }
             }
         }
@@ -34166,11 +34213,12 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::LivingHinge { targets, .. } => {
-            let (tools, report) = living_hinge::tools(doc, vals, f, st, warning)?;
+        FeatureKind::LivingHinge { targets, target_features, .. } => {
+            let resolved_targets = resolve_target_inputs(doc, st, f, targets, target_features, warning)?;
+            let (tools, report) = living_hinge::tools(doc, vals, f, st, &resolved_targets, warning)?;
             // An area beside the plate's material changes nothing: say so, as a cut does.
             let before: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
-            apply_traced(doc, st, f, tools, Operation::Cut, &crate::plain(targets))?;
+            apply_traced(doc, st, f, tools, Operation::Cut, &resolved_targets)?;
             st.living_hinges.insert(f.id, report);
             if cut_left_bodies_unchanged(&before, st) {
                 append_warning(warning, "the cut removes no material; check where its profile lies, the direction and the depth".into());
@@ -34834,6 +34882,7 @@ fn eval_feature_kind(
             tool_sheet,
             tool_faces,
             tool_bodies,
+            tool_body_features,
             sketch,
             line,
             curves,
@@ -34863,6 +34912,71 @@ fn eval_feature_kind(
                 return Ok(());
             }
             let input = mb.traced();
+            let sheet_in_body_frame = |tb: &ModelBody| -> Result<kernel::Body> {
+                let source = body_world(doc, tb);
+                let target = body_world(doc, &mb);
+                if source == target {
+                    return Ok(tb.body.clone());
+                }
+                let inverse = crate::mat_inverse(&target)
+                    .ok_or_else(|| DocError::Invalid(format!("the component holding `{body}` has a singular placement")))?;
+                Ok(kernel::transform_matrix(&tb.body, crate::mat_mul(&inverse, &source))?)
+            };
+            let split_with_surface_bodies = |names: &[crate::BodyName], first_side: Option<usize>| -> Result<Vec<Traced>> {
+                // A further placement's body (`Sheet (Part:2)`) is not in the model,
+                // which holds a component's first placement only: it is placed where
+                // its occurrence puts it, in the body's frame, as a combine's tool
+                // is (#20040).
+                let missing: Vec<&str> = names.iter().map(|n| n.0.as_str()).filter(|n| st.body(n).is_none()).collect();
+                let placed = if missing.is_empty() {
+                    ModelState::default()
+                } else {
+                    with_placed_copies(doc, st, std::borrow::Cow::Owned(ModelState::default()), &body_world(doc, &mb), &missing).into_owned()
+                };
+                let mut pieces = vec![input.clone()];
+                for (k, name) in names.iter().enumerate() {
+                    if names.get(..k).is_some_and(|before| before.contains(name)) {
+                        return Err(DocError::Invalid(format!("`{name}` is a splitting tool twice")));
+                    }
+                    if name == body {
+                        return Err(DocError::Invalid(format!("`{body}` cannot split itself")));
+                    }
+                    let (tool, in_frame) = match st.body(name) {
+                        Some(b) => (b, false),
+                        None => (placed.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?, true),
+                    };
+                    if !tool.body.is_surface() {
+                        return Err(DocError::Invalid(format!("`{name}` is not a surface body, so it cannot split as a whole")));
+                    }
+                    let side = if k == 0 { first_side.unwrap_or(0) } else { 0 };
+                    let tool = if in_frame { tool.body.clone() } else { sheet_in_body_frame(tool)? };
+                    let mut next = Vec::with_capacity(pieces.len() + 1);
+                    let mut cut = false;
+                    for piece in pieces {
+                        // Every piece of a surface body is one too; a closed
+                        // sheet's shells close, so the body's kind decides.
+                        let parts = if mb.is_surface() {
+                            kernel::split_sheet_where_it_cuts(&piece.body, &tool)?
+                        } else {
+                            kernel::split_body_by_sheet_where_it_cuts(&piece.body, &tool, side)?
+                        };
+                        match parts {
+                            Some(parts) => {
+                                cut = true;
+                                for part in parts {
+                                    next.push(piece.then(part.with_preserved_planar_sources(&piece.body)?));
+                                }
+                            }
+                            None => next.push(piece),
+                        }
+                    }
+                    if !cut {
+                        return Err(DocError::Invalid(format!("`{name}` does not cut `{body}` through")));
+                    }
+                    pieces = next;
+                }
+                Ok(pieces)
+            };
             let parts = match tool {
                 // Sketch curves: one straight line is the plane through it along the sketch's
                 // normal, as it always was; any other curve or chain is swept along the normal
@@ -34924,19 +35038,6 @@ fn eval_feature_kind(
                         };
                         split_body_by_plane(&input, &plane, "the plane of the tool face", body)?
                     } else {
-                        // Faces used as they are cut where they are shown: a tool placed
-                        // differently from the body is moved into the body's frame (#9305).
-                        // Moving keeps the face numbers, so `face` still names the same face.
-                        let sheet = |tb: &ModelBody| -> Result<kernel::Body> {
-                            let source = body_world(doc, tb);
-                            let target = body_world(doc, &mb);
-                            if source == target {
-                                return Ok(tb.body.clone());
-                            }
-                            let inverse = crate::mat_inverse(&target)
-                                .ok_or_else(|| DocError::Invalid(format!("the component holding `{body}` has a singular placement")))?;
-                            Ok(kernel::transform_matrix(&tb.body, crate::mat_mul(&inverse, &source))?)
-                        };
                         // The pieces keep the planar roles of the faces they share with the body (#565).
                         let traced = |parts: Vec<kernel::Body>| {
                             parts
@@ -34945,7 +35046,11 @@ fn eval_feature_kind(
                                 .collect::<Result<Vec<_>>>()
                         };
                         match tool_sheet {
-                            crate::SplitSheet::Extended => traced(kernel::split_body(&mb.body, &kernel::SplitTool::Face { body: &tb.body, face })?)?,
+                            // The face extended is the face where it is shown too (#33019).
+                            crate::SplitSheet::Extended => {
+                                let shown = sheet_in_body_frame(tb)?;
+                                traced(kernel::split_body(&mb.body, &kernel::SplitTool::Face { body: &shown, face })?)?
+                            }
                             // The picked faces as they are, never extended (#9305).
                             crate::SplitSheet::Faces => {
                                 let faces = tool_faces
@@ -34955,17 +35060,17 @@ fn eval_feature_kind(
                                             .ok_or_else(|| DocError::Invalid(format!("no face of `{}` at a tool point", t.body)))
                                     })
                                     .collect::<Result<Vec<_>>>()?;
-                                traced(kernel::split_body_by_faces(&mb.body, &sheet(tb)?, face, &faces)?)?
+                                traced(kernel::split_body_by_faces(&mb.body, &sheet_in_body_frame(tb)?, face, &faces)?)?
                             }
                             // Every face of a surface body as it is (#9305). A surface body to
                             // split, a closed one too, takes the arm below, which splits a sheet
                             // as well (#22525).
-                            crate::SplitSheet::Body if tool_bodies.is_empty() && !mb.is_surface() => {
+                            crate::SplitSheet::Body if tool_bodies.is_empty() && tool_body_features.is_empty() && !mb.is_surface() => {
                                 if !tb.body.is_surface() {
                                     return Err(DocError::Invalid(format!("`{}` is not a surface body, so it cannot split as a whole", t.body)));
                                 }
                                 let faces: Vec<usize> = (0..tb.body.face_count()).collect();
-                                traced(kernel::split_body_by_faces(&mb.body, &sheet(tb)?, face, &faces)?)?
+                                traced(kernel::split_body_by_faces(&mb.body, &sheet_in_body_frame(tb)?, face, &faces)?)?
                             }
                             // Several surface bodies, each whole and as it is (#13303): each in turn
                             // cuts the pieces it crosses into closed solids and leaves the others,
@@ -34974,64 +35079,26 @@ fn eval_feature_kind(
                             // into its connected regions instead, each its own surface body
                             // (#22525): a sheet has no sides to keep.
                             crate::SplitSheet::Body => {
-                                let names: Vec<&crate::BodyName> = std::iter::once(&t.body).chain(tool_bodies).collect();
-                                // A further placement's body (`Sheet (Part:2)`) is not in the model,
-                                // which holds a component's first placement only: it is placed where
-                                // its occurrence puts it, in the body's frame, as a combine's tool
-                                // is (#20040).
-                                let missing: Vec<&str> = names.iter().map(|n| n.0.as_str()).filter(|n| st.body(n).is_none()).collect();
-                                let placed = if missing.is_empty() {
-                                    ModelState::default()
-                                } else {
-                                    with_placed_copies(doc, st, std::borrow::Cow::Owned(ModelState::default()), &body_world(doc, &mb), &missing)
-                                        .into_owned()
-                                };
-                                let mut pieces = vec![input.clone()];
-                                for (k, name) in names.iter().enumerate() {
-                                    if names.get(..k).is_some_and(|before| before.contains(name)) {
+                                let explicit: Vec<crate::BodyName> = std::iter::once(t.body.clone()).chain(tool_bodies.iter().cloned()).collect();
+                                for (k, name) in explicit.iter().enumerate() {
+                                    if explicit.get(..k).is_some_and(|before| before.contains(name)) {
                                         return Err(DocError::Invalid(format!("`{name}` is a splitting tool twice")));
                                     }
-                                    if *name == body {
-                                        return Err(DocError::Invalid(format!("`{body}` cannot split itself")));
-                                    }
-                                    let (tool, in_frame) = match st.body(name) {
-                                        Some(b) => (b, false),
-                                        None => (placed.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?, true),
-                                    };
-                                    if !tool.body.is_surface() {
-                                        return Err(DocError::Invalid(format!("`{name}` is not a surface body, so it cannot split as a whole")));
-                                    }
-                                    let side = if k == 0 { face } else { 0 };
-                                    let tool = if in_frame { tool.body.clone() } else { sheet(tool)? };
-                                    let mut next = Vec::with_capacity(pieces.len() + 1);
-                                    let mut cut = false;
-                                    for piece in pieces {
-                                        // Every piece of a surface body is one too; a closed
-                                        // sheet's shells close, so the body's kind decides.
-                                        let parts = if mb.is_surface() {
-                                            kernel::split_sheet_where_it_cuts(&piece.body, &tool)?
-                                        } else {
-                                            kernel::split_body_by_sheet_where_it_cuts(&piece.body, &tool, side)?
-                                        };
-                                        match parts {
-                                            Some(parts) => {
-                                                cut = true;
-                                                for part in parts {
-                                                    next.push(piece.then(part.with_preserved_planar_sources(&piece.body)?));
-                                                }
-                                            }
-                                            None => next.push(piece),
-                                        }
-                                    }
-                                    if !cut {
-                                        return Err(DocError::Invalid(format!("`{name}` does not cut `{body}` through")));
-                                    }
-                                    pieces = next;
                                 }
-                                pieces
+                                let names = resolve_body_inputs(doc, st, f, &explicit, tool_body_features, warning)?;
+                                split_with_surface_bodies(&names, Some(face))?
                             }
                         }
                     }
+                }
+                None if *tool_sheet == crate::SplitSheet::Body && (!tool_bodies.is_empty() || !tool_body_features.is_empty()) => {
+                    for (k, name) in tool_bodies.iter().enumerate() {
+                        if tool_bodies.get(..k).is_some_and(|before| before.contains(name)) {
+                            return Err(DocError::Invalid(format!("`{name}` is a splitting tool twice")));
+                        }
+                    }
+                    let names = resolve_body_inputs(doc, st, f, tool_bodies, tool_body_features, warning)?;
+                    split_with_surface_bodies(&names, None)?
                 }
                 None => {
                     let pl = doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?;

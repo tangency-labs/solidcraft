@@ -5947,8 +5947,8 @@ fn a_cable_body_needs_a_diameter_and_reports_a_cable_too_short_to_reach() {
     let failed: f64 = unbuilt["steps"].as_array().unwrap().iter().map(|r| r[1].as_f64().unwrap() - r[0].as_f64().unwrap() + 1.0).sum();
     assert!(failed >= 1.0, "{checked}");
     assert_eq!(checked["samples"].as_f64(), Some(5.0 - failed), "{checked}");
-    // A check its work budget stops at the last sample, where the cable fails, counts the
-    // samples it reached with the cable built, not the one it stopped at: the same as in full.
+    // At the last work-limited sample the cable already fails to build. The
+    // reported checked range ends at the last sample with the cable built.
     assert_eq!(unbuilt["steps"].as_array().and_then(|r| r.last()).map(|r| r[1].clone()), Some(json!(4.0)), "{checked}");
     let p = json!({"study": "Close"});
     let mut cut = |budget| super::analysis::interference_within(&mut s, &p, budget, None);
@@ -5960,7 +5960,8 @@ fn a_cable_body_needs_a_diameter_and_reports_a_cable_too_short_to_reach() {
     }
     let stopped = cut(short).unwrap();
     assert_eq!(stopped["truncated"], json!(true), "{stopped}");
-    assert_eq!(stopped["checked_to"], json!(3.0), "{stopped}");
+    let before_unbuilt = unbuilt["first_step"].as_f64().map(|step| step - 1.0);
+    assert_eq!(stopped["checked_to"].as_f64(), before_unbuilt, "{stopped}");
     assert_eq!(stopped["samples"], checked["samples"], "{stopped}");
 }
 
@@ -5989,6 +5990,170 @@ fn a_cable_body_without_lengths_rounds_its_corners_and_refuses_a_sharp_one() {
     let tube = std::f64::consts::PI * 1.5 * 1.5 * length;
     let (volume, _) = cable_measure(&s);
     assert!((volume - tube).abs() < 1e-3 * tube, "volume {volume} against {tube}");
+}
+
+/// A flat cable along the base plate's top: 30 mm in X, an R8 corner, 30 mm in Y. Its face
+/// looks along `first` at the first anchor and along `corner` round the corner (flat on the bend
+/// where that is `null`).
+fn ribbon_route(s: &mut Session, name: &str, first: Value, corner: Value) -> Value {
+    let anchors = json!([
+        {"occurrence": "Base", "point": [-20, -50, -6], "normal": first},
+        {"occurrence": "Base", "point": [10, -50, -6], "round": true, "radius": 8, "normal": corner},
+        {"occurrence": "Base", "point": [10, -20, -6]}
+    ]);
+    run(s, "route.create", json!({"name": name, "anchors": anchors, "section": {"kind": "ribbon", "width": 16, "thickness": 0.1}}))
+}
+
+#[test]
+fn a_ribbon_bends_flat_round_a_corner_and_the_same_bend_edgewise_is_reported() {
+    let mut s = lid();
+    // The corner turns in XY: a face looking along Y bends the ribbon over its face, its 16 mm
+    // width standing along Z.
+    ribbon_route(&mut s, "Flat", json!([0, 1, 0]), Value::Null);
+    let checked = run(&mut s, "route.check", json!({"route": "Flat", "joint": "Hinge", "from": 0, "to": 90, "samples": 3}));
+    let ribbon = &checked["ribbon"];
+    assert_eq!(ribbon["edgewise"], json!(false), "{checked}");
+    assert_eq!(ribbon["bends"][0]["anchor"], json!(1), "{checked}");
+    assert!(ribbon["bends"][0]["edgewise_deg"].as_f64().is_some_and(|d| d < 1e-6), "{checked}");
+    assert_eq!(ribbon["bends"][0]["folds"], json!(false), "{checked}");
+    assert!(ribbon["max_deg_per_mm"].as_f64().is_some_and(|d| d < 1e-9), "{checked}");
+    assert_eq!(ribbon["unlaid"], json!([]), "{checked}");
+    // Its body: 16 × 0.1 along two 22 mm straights and an R8 quarter circle.
+    run(&mut s, "route.body", json!({"route": "Flat", "body_name": "Cable"}));
+    let length = 44.0 + 4.0 * std::f64::consts::PI;
+    let (volume, _) = cable_measure(&s);
+    assert!((volume - 1.6 * length).abs() < 1e-3 * 1.6 * length, "volume {volume} against {}", 1.6 * length);
+    // Standing on its edge round the same corner, its face along Z: the bend is in its own plane.
+    ribbon_route(&mut s, "On edge", json!([0, 0, 1]), json!([0, 0, 1]));
+    let checked = run(&mut s, "route.check", json!({"route": "On edge", "joint": "Hinge", "from": 0, "to": 90, "samples": 3}));
+    let ribbon = &checked["ribbon"];
+    assert_eq!(ribbon["edgewise"], json!(true), "{checked}");
+    assert_eq!(ribbon["bends"][0]["edgewise"], json!(true), "{checked}");
+    assert!(ribbon["bends"][0]["edgewise_deg"].as_f64().is_some_and(|d| (d - 90.0).abs() < 1e-6), "{checked}");
+    // Face along Z at the start and flat round the corner: it twists a quarter turn over the
+    // 22 mm before the bend, and takes the bend flat.
+    ribbon_route(&mut s, "Twisted in", json!([0, 0, 1]), Value::Null);
+    let checked = run(&mut s, "route.check", json!({"route": "Twisted in", "joint": "Hinge", "from": 0, "to": 90, "samples": 3}));
+    let ribbon = &checked["ribbon"];
+    assert_eq!(ribbon["edgewise"], json!(false), "{checked}");
+    let twist = &ribbon["twists"][0];
+    assert_eq!((twist["from_anchor"].clone(), twist["to_anchor"].clone()), (json!(0), json!(1)), "{checked}");
+    assert!(twist["twist_deg"].as_f64().is_some_and(|d| (d.abs() - 90.0).abs() < 1e-6), "{checked}");
+    assert!(twist["length_mm"].as_f64().is_some_and(|l| (l - 22.0).abs() < 1e-6), "{checked}");
+    assert!(ribbon["max_deg_per_mm"].as_f64().is_some_and(|r| (r - 90.0 / 22.0).abs() < 1e-6), "{checked}");
+}
+
+#[test]
+fn a_ribbons_twist_between_two_held_faces_is_spread_evenly() {
+    let mut s = lid();
+    // 40 mm along X on the base, its face along Z at one end and along Y at the other.
+    let anchors = json!([
+        {"occurrence": "Base", "point": [-20, -50, -6], "normal": [0, 0, 1]},
+        {"occurrence": "Base", "point": [20, -50, -6], "normal": [0, 1, 0]}
+    ]);
+    let made =
+        run(&mut s, "route.create", json!({"name": "Ribbon", "anchors": anchors, "section": {"kind": "ribbon", "width": 16, "thickness": 0.1}}));
+    let id = made["route"].as_u64().unwrap();
+    let checked = run(&mut s, "route.check", json!({"route": id, "joint": "Hinge", "from": 0, "to": 90, "samples": 2}));
+    let twist = &checked["ribbon"]["twists"][0];
+    assert!(twist["twist_deg"].as_f64().is_some_and(|d| (d.abs() - 90.0).abs() < 1e-6), "{checked}");
+    assert!(twist["deg_per_mm"].as_f64().is_some_and(|r| (r - 2.25).abs() < 1e-9), "{checked}");
+    // Its body twists along the 40 mm: still 16 × 0.1 × 40 = 64 mm³, and halfway along (within
+    // 2.5 mm of x = 0, where the face has turned 45° ± 5.6°) its edges reach 8 cos 45° ≈ 5.7 mm
+    // out in Y and in Z, not 8 in one and none in the other.
+    run(&mut s, "route.body", json!({"route": id, "body_name": "Cable"}));
+    let m = crate::kernel::measure(&s.model.state().body("Cable").unwrap().body).unwrap();
+    assert!((m.volume - 64.0).abs() < 0.01 * 64.0, "volume {}", m.volume);
+    let mesh = s.model.state().body("Cable").unwrap().mesh();
+    let middle: Vec<Vec3> = mesh.positions.iter().copied().filter(|p| p.x.abs() < 2.5).collect();
+    let reach_y = middle.iter().map(|p| (p.y + 50.0).abs()).fold(0.0, f64::max);
+    let reach_z = middle.iter().map(|p| (p.z + 6.0).abs()).fold(0.0, f64::max);
+    assert!((5.0..6.5).contains(&reach_y) && (5.0..6.5).contains(&reach_z), "{reach_y} {reach_z} from {} points", middle.len());
+    // Saved and opened again, the section and the normals stay.
+    let listed = run(&mut s, "route.list", json!({}));
+    assert_eq!(listed["routes"][0]["section"], json!({"kind": "ribbon", "width": 16.0, "thickness": 0.1}), "{listed}");
+    assert_eq!(listed["routes"][0]["anchors"][1]["normal"], json!([0.0, 1.0, 0.0]), "{listed}");
+    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(reopened.cable_routes, s.doc.cable_routes);
+}
+
+#[test]
+fn a_ribbon_route_refuses_what_a_flat_cable_does_not_have() {
+    let mut s = lid();
+    let anchors = json!([
+        {"occurrence": "Base", "point": [-20, -50, -6], "normal": [0, 0, 1]},
+        {"occurrence": "Base", "point": [20, -50, -6]}
+    ]);
+    let ribbon = json!({"kind": "ribbon", "width": 16, "thickness": 0.1});
+    let refused = |s: &mut Session, cmd: &str, p: Value| s.execute(cmd, &p).unwrap_err().to_string();
+    let e = refused(&mut s, "route.create", json!({"anchors": anchors, "section": ribbon, "od": 1}));
+    assert!(e.contains("leave `od` out"), "{e}");
+    let e = refused(&mut s, "route.create", json!({"anchors": anchors, "section": ribbon, "cut_length": 50}));
+    assert!(e.contains("not solved yet"), "{e}");
+    let e = refused(&mut s, "route.create", json!({"anchors": anchors, "od": 1}));
+    assert!(e.contains("ribbon `section`"), "{e}");
+    let e = refused(&mut s, "route.create", json!({"anchors": anchors, "section": {"kind": "ribbon", "width": 0.1, "thickness": 16}}));
+    assert!(e.contains("at least its `thickness`"), "{e}");
+    let e = refused(&mut s, "route.check", json!({"anchors": anchors, "joint": "Hinge", "from": 0, "to": 90}));
+    assert!(e.contains("saved route with a ribbon"), "{e}");
+    // A normal along the route holds no face: the body says which anchor.
+    let along = json!([
+        {"occurrence": "Base", "point": [-20, -50, -6], "normal": [1, 0, 0]},
+        {"occurrence": "Base", "point": [20, -50, -6]}
+    ]);
+    run(&mut s, "route.create", json!({"name": "Along", "anchors": along, "section": ribbon}));
+    let error = match s.execute("route.body", &json!({"route": "Along", "body_name": "Along"})) {
+        Err(e) => e.to_string(),
+        Ok(_) => s.doc.features.last().and_then(|f| s.model.result(f.id)).and_then(|r| r.error.as_ref().map(ToString::to_string)).unwrap_or_default(),
+    };
+    assert!(error.contains("anchor 1") && error.contains("along the route"), "{error}");
+    // Clearing the section makes the route round again; its normals are then not read.
+    let made = run(&mut s, "route.create", json!({"name": "Was flat", "anchors": anchors, "section": ribbon}));
+    run(&mut s, "route.edit", json!({"route": made["route"], "section": null, "od": 2}));
+    let listed = run(&mut s, "route.list", json!({}));
+    assert_eq!(listed["routes"][1]["section"], Value::Null, "{listed}");
+    assert_eq!(listed["routes"][1]["od"], json!(2.0), "{listed}");
+    // ...and its listing gives no normal back, so the listed anchors make a round route again.
+    assert_eq!(listed["routes"][1]["anchors"][0]["normal"], Value::Null, "{listed}");
+    let again: Vec<Value> = listed["routes"][1]["anchors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| json!({"occurrence": a["path"], "point": a["at"], "normal": a["normal"]}))
+        .collect();
+    run(&mut s, "route.edit", json!({"route": made["route"], "anchors": again}));
+    // The clearance checks sweep a round cable: a ribbon's width would go unchecked.
+    for key in ["against", "solved_against"] {
+        let mut p = json!({"route": "Along", "od": 1, "joint": "Hinge", "from": 0, "to": 90});
+        p[key] = json!(["Lid"]);
+        let e = refused(&mut s, "route.check", p);
+        assert!(e.contains(&format!("`{key}` checks a round cable")), "{e}");
+    }
+}
+
+/// A ribbon held flat for 100 mm, turned 5° over the next 1 mm and held so for 100 mm more: its
+/// body lofts through sections, and the first stretch keeps its 4 × 1 section, not bent towards
+/// the twist beside it.
+#[test]
+fn a_ribbons_held_stretch_keeps_its_section_beside_a_short_twist() {
+    let mut s = lid();
+    let turned = [0.0, -(5f64.to_radians().det_sin()), 5f64.to_radians().det_cos()];
+    let anchors = json!([
+        {"occurrence": "root", "point": [0, 0, 0], "normal": [0, 0, 1]},
+        {"occurrence": "root", "point": [100, 0, 0], "normal": [0, 0, 1]},
+        {"occurrence": "root", "point": [101, 0, 0], "normal": turned},
+        {"occurrence": "root", "point": [201, 0, 0], "normal": turned}
+    ]);
+    run(&mut s, "route.create", json!({"name": "Held", "anchors": anchors, "section": {"kind": "ribbon", "width": 4, "thickness": 1}}));
+    run(&mut s, "route.body", json!({"route": "Held", "body_name": "Cable"}));
+    let m = crate::kernel::measure(&s.model.state().body("Cable").unwrap().body).unwrap();
+    assert!((m.volume - 804.0).abs() < 0.005 * 804.0, "volume {}", m.volume);
+    // Around x = 50 the section is 4 wide in Y and 1 thick in Z, centred on the axis.
+    let mesh = s.model.state().body("Cable").unwrap().mesh();
+    let middle: Vec<Vec3> = mesh.positions.iter().copied().filter(|p| (p.x - 50.0).abs() < 25.0).collect();
+    let reach_y = middle.iter().map(|p| p.y.abs()).fold(0.0, f64::max);
+    let reach_z = middle.iter().map(|p| p.z.abs()).fold(0.0, f64::max);
+    assert!(!middle.is_empty() && (reach_y - 2.0).abs() < 0.02 && (reach_z - 0.5).abs() < 0.02, "{reach_y} {reach_z}");
 }
 
 #[test]
