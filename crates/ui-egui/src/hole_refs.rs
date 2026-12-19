@@ -71,6 +71,10 @@ pub struct Refs {
     /// The design's revision when `kept_at` was found: under a later one (a parameter of an
     /// offset changed) an unmoved placement goes where `kept` put the hole now (#34880 review).
     kept_revision: u64,
+    /// The saved edge names of `kept`, as the restore resolved them: a marker measured again
+    /// finds each edge by its name, not by the point saved for it, which a parameter change may
+    /// have moved off the edge (#34880 review).
+    kept_names: Vec<String>,
 }
 
 /// The circle frame found for Reference 1 (none when it is not a circle), and what it was found
@@ -698,6 +702,11 @@ fn datum_place(
 /// the hole: the origin's offset, or each axis's and edge's distance, as numbers. Unmoved, they
 /// keep their expressions, and once the design changed (a parameter they name) the placement
 /// goes where they put the hole now, which is where OK puts it (#34880 review).
+/// The names saved with the kept references, one per reference (empty where none is known).
+fn kept_names(refs: &Refs, n: usize) -> Vec<String> {
+    if refs.kept_names.len() == n { refs.kept_names.clone() } else { vec![String::new(); n] }
+}
+
 fn keep_up(s: &Session, d: &mut Dialog) {
     let Some(p) = place(d) else { return };
     let Some(refs) = refs(d) else { return };
@@ -711,7 +720,7 @@ fn keep_up(s: &Session, d: &mut Dialog) {
     let Some(dir) = direction(s, d, p) else { return };
     if unmoved {
         let kept = refs.kept.clone();
-        let names = vec![String::new(); kept.len()];
+        let names = kept_names(refs, kept.len());
         let now = datum_place(s, p, dir, &kept, &names, datum_world(s, component_of(s, d), &kept).as_ref());
         if let Some(q) = now {
             set_place(d, q);
@@ -724,7 +733,7 @@ fn keep_up(s: &Session, d: &mut Dialog) {
     }
     let st = crate::open_meshing::session_world(s);
     let mut kept = refs.kept.clone();
-    let names = vec![String::new(); kept.len()];
+    let names = kept_names(refs, kept.len());
     let frame = datum_world(s, component_of(s, d), &kept);
     if let [r] = kept.as_mut_slice()
         && r.datum == Some(solidcraft_engine::doc::HoleDatum::Origin)
@@ -804,6 +813,7 @@ pub(crate) fn restore(s: &Session, d: &mut Dialog, component: u64, references: &
             refs.kept = kept;
             refs.kept_at = now.or(at);
             refs.kept_revision = s.revision;
+            refs.kept_names = names.to_vec();
         }
         return;
     }

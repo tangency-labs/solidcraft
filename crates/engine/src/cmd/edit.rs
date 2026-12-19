@@ -2574,6 +2574,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     // Hole edits refuse out-of-range drill tip angles and through-all counterbore / head-clearance
     // depths that reach the far exit face (#9088), matching `solid.hole` while leaving saved
     // designs untouched when evaluated directly.
+    // The datum frames first, so the checks below place a moved hole where it is, not at the
+    // design origin (#34880 review); kept again below for every other edit.
+    keep_datum_frames(&f.kind, &mut nf.kind);
     if matches!(nf.kind, FeatureKind::Hole { .. }) && (nf.kind != f.kind || nf.participants != f.participants) {
         super::features::check_hole_tip_angle_on(s, &nf.kind, cmd)?;
         if !unbuilt_before && super::features::hole_needs_through_recess_check(&nf.kind) {
