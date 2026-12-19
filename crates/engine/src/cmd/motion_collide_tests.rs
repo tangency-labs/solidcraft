@@ -58,8 +58,16 @@ fn contact_set_uses_the_contact_tolerance() {
     // Measuring from x = 0 makes the overlap exactly that tolerance in the stored coordinates.
     let a_small = cube(-0.25, 0.0, 0.0, 0.25);
     let b_small = cube(-1e-4, 0.0, 0.0, 0.25);
-    let (pairs, _) = collide_set(&[(1, &a_small), (2, &b_small)]).unwrap();
+    let (pairs, unchecked) = collide_set(&[(1, &a_small), (2, &b_small)]).unwrap();
     assert!(pairs.is_empty(), "contact tolerance itself: {pairs:?}");
+    // A bracket around a depth at the tolerance may straddle it: then the pair is named instead.
+    let at_tolerance = [(0, NotChecked::Overlap), (1, NotChecked::Overlap)];
+    assert!(unchecked.is_empty() || unchecked == at_tolerance, "{unchecked:?}");
+    // The 10 mm cubes `tol` into each other, as main tested: the stored overlap is `tol` up to
+    // the rounding of 10 - tol, and it is not a collision either.
+    let (pairs, unchecked) = collide_set(&[(1, &a), (2, &cube(10.0 - tol, 0.0, 0.0, 10.0))]).unwrap();
+    assert!(pairs.is_empty(), "10 mm cubes at the tolerance: {pairs:?}");
+    assert!(unchecked.is_empty() || unchecked == at_tolerance, "{unchecked:?}");
 
     // Coincident boundaries have no point strictly inside either body.
     assert_eq!(collide_set(&[(1, &a), (2, &a)]).unwrap(), (Vec::new(), Vec::new()));
@@ -84,6 +92,34 @@ fn exhausted_depth_work_decides_the_near_pair_by_its_shared_volume() {
     let (pairs, unchecked) = collide_counted_set(&tagged, &mut work_left, &mut intersections_left).unwrap();
     assert!(pairs.is_empty(), "{pairs:?}");
     assert_eq!(unchecked, [(0, NotChecked::Overlap), (1, NotChecked::Overlap)]);
+}
+
+/// Flat, inverted and non-finite boxes, and a cube 1e300 mm wide, among ordinary cubes: whatever the
+/// kernel builds is checked without a panic, and each pair is clear, a collision with a finite depth,
+/// or named as not measured.
+#[test]
+fn degenerate_and_non_finite_bodies_are_checked_or_named() {
+    let (nan, inf) = (f64::NAN, f64::INFINITY);
+    let mut bodies: Vec<Body> = (0..4).map(|k| cube(8.0 * k as f64, 0.0, 0.0, 10.0)).collect();
+    for (lo, hi) in [
+        ([0.0, 0.0, 0.0], [10.0, 10.0, 0.0]),
+        ([5.0, 5.0, 5.0], [0.0, 0.0, 0.0]),
+        ([nan, 0.0, 0.0], [1.0, 1.0, 1.0]),
+        ([0.0, 0.0, 0.0], [inf, 1.0, 1.0]),
+        ([0.0, 0.0, 0.0], [1e300, 1e300, 1e300]),
+    ] {
+        bodies.extend(box_solid(Vec3::new(lo[0], lo[1], lo[2]), Vec3::new(hi[0], hi[1], hi[2])).ok());
+    }
+    let tagged: Vec<_> = (0..).zip(&bodies).collect();
+    let (pairs, unchecked) = collide_set(&tagged).unwrap();
+    for &(a, b, depth) in &pairs {
+        assert!(a < b && (b as usize) < bodies.len() && depth.is_finite() && depth >= 0.0, "{pairs:?}");
+    }
+    assert!(unchecked.iter().all(|&(i, why)| i < bodies.len() && why == NotChecked::Overlap), "{unchecked:?}");
+    // The ordinary cubes overlap their neighbours by 2 mm, and those pairs are measured.
+    for k in 0..3 {
+        assert!(pairs.iter().any(|&(a, b, depth)| (a, b) == (k, k + 1) && (depth - 2.0).abs() <= 1e-4 * bodies[0].size()), "{pairs:?}");
+    }
 }
 
 /// #29794: exact boxes keep distant pairs out of the depth query.
