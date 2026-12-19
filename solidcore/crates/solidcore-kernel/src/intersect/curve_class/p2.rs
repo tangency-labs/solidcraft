@@ -240,7 +240,11 @@ impl<O: ClassObject> CurveClassification<O> {
         self.doing_fillets = other.doing_fillets;
         self.ok_to_set_tolerance = other.ok_to_set_tolerance;
         self.source_reach = other.source_reach;
+        self.source_edge_zone = other.source_edge_zone;
         self.seam_hint = other.seam_hint;
+        self.tangency_partner = other.tangency_partner;
+        self.own_edge = other.own_edge;
+        self.vertex_zone = other.vertex_zone;
         if copied_curve && self.curve == other.curve {
             self.native_material_face = other.native_material_face;
             self.native_foreign_support = other.native_foreign_support;
@@ -408,7 +412,9 @@ impl<O: ClassObject> CurveClassification<O> {
     /// become one unclassified interval over `options.interval`; without, only the
     /// curve-current flag changes and an allocated interval array becomes one
     /// unclassified interval over the current interval. The point classifications of
-    /// that interval take `options.zone_tol_3d`.
+    /// that interval take `options.zone_tol_3d`. The vertex zone
+    /// ([`CurveClassification::set_vertex_zone`]) is cleared with a new curve, as the
+    /// constructor leaves it, and kept without one.
     ///
     /// # Errors
     ///
@@ -444,6 +450,7 @@ impl<O: ClassObject> CurveClassification<O> {
             self.curve = options.curve;
             self.native_material_face = None;
             self.native_foreign_support = None;
+            self.vertex_zone = None;
             self.src_zone_tol_3d = if zone_tol_3d > 0.0 {
                 zone_tol_3d
             } else {
@@ -2272,6 +2279,72 @@ mod tests {
         src.set_curve(Some(line_h), true);
         d.assign_from(&k, &g, &src).unwrap();
         assert_eq!(d.curve(), Some(line_h));
+    }
+
+    /// `assign_from` copies every member (`operator=`), solidcore's own too: it dropped
+    /// the vertex zone, source edge zone, tangency partner and own edge, so the copy kept
+    /// the destination's (none, or a stale override).
+    #[test]
+    fn assign_copies_the_vertex_zone_and_other_own_members() {
+        let k = Kernel::default();
+        let g = line();
+        let named = Some((H(7, ClassObjectKind::Vertex), 1e-6));
+        let partner = Some(H(8, ClassObjectKind::Face));
+        let edge = Some(H(9, ClassObjectKind::Edge));
+        let mut src = cc(&k, &[0.0, 0.5, 1.0]);
+        src.set_vertex_zone(named).unwrap();
+        src.set_source_edge_zone(Some(2e-5));
+        src.set_tangency_partner(partner);
+        src.set_own_edge(edge);
+        let kept = src.clone();
+        // a set override reaches a destination without one
+        let mut d = CurveClassification::new(&k);
+        d.assign_from(&k, &g, &src).unwrap();
+        assert_eq!(d.vertex_zone(), named);
+        assert_eq!(d.source_edge_zone, Some(2e-5));
+        assert_eq!((d.tangency_partner(), d.own_edge()), (partner, edge));
+        assert_eq!(d, src);
+        assert_eq!(src, kept);
+        // a source without one clears the destination's
+        let plain = cc(&k, &[0.0, 1.0]);
+        d.assign_from(&k, &g, &plain).unwrap();
+        assert_eq!(d.vertex_zone(), None);
+        assert_eq!(d.source_edge_zone, None);
+        assert_eq!((d.tangency_partner(), d.own_edge()), (None, None));
+        assert_eq!(d, plain);
+    }
+
+    /// A reset with a new curve leaves the classification as the constructor does: it kept
+    /// the vertex zone the old curve's query named. A reset of the same curve keeps it (a
+    /// face query resets its intervals under its own contact policy), and a refused reset
+    /// changes nothing.
+    #[test]
+    fn new_curve_reset_clears_the_vertex_zone_same_curve_keeps_it() {
+        let k = Kernel::default();
+        let named = Some((H(7, ClassObjectKind::Vertex), 1e-6));
+        let mut c = cc(&k, &[0.0, 0.5, 1.0]);
+        c.set_vertex_zone(named).unwrap();
+        // the same curve: intervals reset, the override kept
+        c.reset(&k, &ResetOptions::default()).unwrap();
+        assert_eq!((c.size(), c.vertex_zone()), (1, named));
+        assert_eq!(c.curve(), Some(H(0, ClassObjectKind::Curve)));
+        // a new curve without its interval is refused before any change
+        let new_curve = ResetOptions {
+            curve: Some(H(1, ClassObjectKind::Curve)),
+            ..ResetOptions::default()
+        };
+        let before = c.clone();
+        assert!(c.reset(&k, &new_curve).is_err());
+        assert_eq!(c, before);
+        // a new curve starts without a vertex zone
+        let new_curve = ResetOptions {
+            interval: Some(Extent1d::from_min_max(0.0, 2.0)),
+            ..new_curve
+        };
+        c.reset(&k, &new_curve).unwrap();
+        assert_eq!(c.curve(), Some(H(1, ClassObjectKind::Curve)));
+        assert_eq!((c.size(), c.interval().max()), (1, 2.0));
+        assert_eq!(c.vertex_zone(), None);
     }
 
     #[test]

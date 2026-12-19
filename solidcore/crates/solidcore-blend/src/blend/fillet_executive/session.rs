@@ -2377,7 +2377,9 @@ impl<'target> FilletSession<'target> {
         &self.executive
     }
 
-    /// The real target (kept exclusively borrowed until the session is dropped).
+    /// The real target (kept exclusively borrowed until the session is dropped), with
+    /// the zones the tangent-grid step refined until the drop gives them back or a
+    /// commit keeps them ([`Self::preview_fillet_surfaces`]).
     #[must_use]
     pub fn target(&self) -> &Brep {
         self.objects.target
@@ -3778,6 +3780,12 @@ impl<'target> FilletSession<'target> {
     /// geometry without one (upstream adds the null pointer). The surfaces are exact
     /// copies: the session's geometries keep the originals, which upstream hands out
     /// (and never frees).
+    ///
+    /// Not upstream: on success the zones the tangent-grid step refined on the target
+    /// stay refined while the session holds it ([`Self::target`] reads them), as the
+    /// corners and the solvers' fit made with them stay for the stages after; the drop
+    /// gives them back, as a preview builds no body, unless a later commit keeps them
+    /// ([`Self::do_filleting`]).
     ///
     /// # Errors
     /// Those of [`Self::create_corners`] and the preview stages, retaining their
@@ -12429,6 +12437,77 @@ mod tests {
                 .unwrap()
                 .is_empty());
             set_pending(&mut session, true);
+        }
+    }
+
+    /// A classification cancelled where no rollover runs (a cliff overflow, or classification
+    /// off) passes the cancellation on before the pending-Join check: no Join is refused, the
+    /// error info is untouched and the Join stays pending. Control: not cancelled, the same
+    /// call refuses the Join, caused by `JoinBlendsRollOffSection`.
+    #[test]
+    fn a_cancelled_classification_does_not_refuse_a_pending_grid_join() {
+        let mut k = Kernel::default();
+        let mut target =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0)
+                .unwrap();
+        let edge = target.edges().ids().next().unwrap();
+        let mut session = FilletSession::new(&mut k, &mut target).unwrap();
+        session
+            .prepare_constant_radius_edges(&mut k, &[edge], 0.5, 1, 1, 1.0)
+            .unwrap();
+        session.create_corners(&k, None).unwrap();
+        session.process_smooth_edge_sequences(&mut k).unwrap();
+        session.create_corner_vertices(&mut k).unwrap();
+        session.adjust_corner_topology(&mut k).unwrap();
+        session.calculate_solver_geometry(&mut k).unwrap();
+        let corner = session
+            .executive()
+            .corners
+            .iter()
+            .find_map(|object| match object {
+                FilletObject::Corner(id) => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        let pending = session.corner(corner).unwrap().vertices[0];
+        session
+            .objects
+            .pseudo
+            .fillet_vertex_mut(pending)
+            .unwrap()
+            .awaits_grid_rollover = true;
+        session.calculate_corner_edges(&mut k).unwrap();
+        session.trim_solver_rails(&mut k).unwrap();
+        for (classification, cliff_overflow) in [(true, true), (false, false)] {
+            session.executive.options.classification = classification;
+            session.executive.cliff_overflow = cliff_overflow;
+            let before = session.error_info().clone();
+            let token = crate::kernel::CancelToken::new();
+            token.cancel();
+            k.set_cancel_token(token);
+            let err = session
+                .classify_solver_rails_with_adjusted(&mut k)
+                .unwrap_err();
+            k.clear_cancel_token();
+            assert!(matches!(err, SolidError::Cancelled { .. }), "{err:?}");
+            assert_eq!(session.error_info(), &before);
+            assert!(
+                session
+                    .pseudo_brep()
+                    .fillet_vertex(pending)
+                    .unwrap()
+                    .awaits_grid_rollover
+            );
+            // control: not cancelled, the Join is refused
+            let err = session
+                .classify_solver_rails_with_adjusted(&mut k)
+                .unwrap_err();
+            assert_eq!(
+                err.cause().and_then(SolidError::blend_failure),
+                Some(&crate::error::blend::BlendFailure::JoinBlendsRollOffSection),
+                "{err:?}"
+            );
+            assert_eq!(session.error_info().code, 3);
         }
     }
 

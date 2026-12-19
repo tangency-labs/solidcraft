@@ -1799,6 +1799,48 @@ mod tests {
         assert_eq!(shape(&body), before);
     }
 
+    /// A rail merged into a surface/surface fillet's second base B-rep is given no grid
+    /// contact query: the query is taken against the target before the second base takes
+    /// its place, and names the solver's grid end, which only the tangent-grid step of the
+    /// edge rounds' corners sets. A surface/surface solver has no edge, and its session
+    /// runs no such step, so none has a grid end. Each base, split by its own rail, stays
+    /// valid.
+    #[test]
+    fn a_surface_surface_fillet_into_a_second_base_names_no_grid_vertex() {
+        let mut k = Kernel::default();
+        let first = bilinear_surface(&FIRST_SURFACE);
+        let second = bilinear_surface(&SECOND_SURFACE);
+        let (mut body1, faces1) = sheet(&mut k, &[&first]);
+        let (mut body2, faces2) = sheet(&mut k, &[&second]);
+        let options = SurfaceFilletOptions {
+            xsect_type: 0,
+            xsect_accuracy: 0.1,
+            trim_type: BoundaryTrimmingType::Maximal,
+            base_trim_type: 0,
+            mirror: false,
+            complement: false,
+        };
+        let grid_ends = {
+            let mut session =
+                FilletSession::with_second_base(&mut k, &mut body1, Some(&mut body2)).unwrap();
+            let made = session
+                .surface_surface_fillet(&mut k, [faces1[0], faces2[0]], 2.0, 2.0, 0.01, &options)
+                .unwrap();
+            assert!(made, "fixture: the offsets of the two planes meet");
+            (0..)
+                .map_while(|i| session.solver(FilletSolverId(i)).ok())
+                .map(|solver| solver.base().grid_end)
+                .collect::<Vec<_>>()
+        };
+        assert!(!grid_ends.is_empty(), "fixture: a surface/surface solver");
+        assert!(grid_ends.iter().all(Option::is_none), "{grid_ends:?}");
+        for body in [&mut body1, &mut body2] {
+            body.refresh_cached_topology();
+            crate::topology::integrity::check(body).unwrap();
+            assert_eq!(p1::faces(body, None).unwrap().len(), 2);
+        }
+    }
+
     #[test]
     fn a_failed_variable_radius_fillet_keeps_its_error_and_a_current_body() {
         let mut k = Kernel::default();
