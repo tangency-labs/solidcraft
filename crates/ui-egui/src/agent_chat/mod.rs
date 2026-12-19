@@ -629,6 +629,9 @@ pub struct AgentChat {
     pub(crate) link_hover: entity_links::LinkViewportHover,
     /// Cached index of linkable entities in the active design and open tabs.
     entity_index_cache: entity_links::EntityIndexCache,
+    /// Per-block layout heights, off-screen focus/selection tracking, and scroll targets (#chatscroll).
+    #[cfg(not(target_arch = "wasm32"))]
+    transcript_cache: panel::TranscriptLayoutCache,
     /// What was lit last, and for which entries in which design (a hash): the pointer resting on a
     /// pill asks every frame.
     lit_cache: Option<(u64, Vec<solidcraft_engine::Sel>)>,
@@ -3304,6 +3307,8 @@ pub fn new_chat(app: &mut SolveApp) {
     chat.ended = None;
     chat.seen = None;
     chat.seen_design = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    chat.transcript_cache.clear();
     chat.discard_end |= running;
     chat.model_revert = None;
     #[cfg(not(target_arch = "wasm32"))]

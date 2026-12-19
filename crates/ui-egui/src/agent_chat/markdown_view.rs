@@ -22,6 +22,7 @@ use solidcraft_theme::Tokens;
 pub(super) struct LinkInteraction {
     pub hovered: Option<EntityRef>,
     pub clicked: Option<EntityRef>,
+    pub focused: bool,
 }
 
 impl LinkInteraction {
@@ -32,6 +33,7 @@ impl LinkInteraction {
         if self.clicked.is_none() {
             self.clicked = other.clicked;
         }
+        self.focused |= other.focused;
     }
 }
 
@@ -249,7 +251,7 @@ fn spans_in(
     }
     let (pos, galley, response) =
         selectable_galley(ui, egui::Label::new(text).wrap_mode(if wrap { egui::TextWrapMode::Wrap } else { egui::TextWrapMode::Extend }), selected);
-    let mut out = LinkInteraction::default();
+    let mut out = LinkInteraction { focused: response.has_focus(), ..Default::default() };
     if !matches.is_empty() {
         let hovered = if response.hovered()
             && let Some(pointer) = ui.input(|i| i.pointer.hover_pos())
@@ -319,7 +321,10 @@ fn spans_in(
             for (label, url) in links {
                 // The text above already shows the label; the button says where it goes.
                 let to = format!("↗ {}", host(url));
-                ui.hyperlink_to(RichText::new(to).size(size - (t.font_button - t.font_body)), url).backing_on_hover_text(format!("{label}: {url}"));
+                let link = ui
+                    .hyperlink_to(RichText::new(to).size(size - (t.font_button - t.font_body)), url)
+                    .backing_on_hover_text(format!("{label}: {url}"));
+                out.focused |= link.has_focus();
             }
         });
     }
