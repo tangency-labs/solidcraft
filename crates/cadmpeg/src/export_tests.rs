@@ -84,7 +84,15 @@ const NEEDLE_AT: [u64; 2] = [11, 12];
 fn galvanometer(frame: &solidcraft_kernel::Body, needle: &solidcraft_kernel::Body, hidden: &[usize], hidden_in: usize) -> ExportModel {
     let paths: Vec<Vec<u64>> = NEEDLE_AT.iter().map(|n| vec![FRAME_AT, *n]).collect();
     let shown_needles: Vec<Vec<u64>> = paths.iter().enumerate().filter(|(k, _)| !hidden.contains(k)).map(|(_, p)| p.clone()).collect();
-    let part = |b: ExportBody, component, hidden_in| Part { body: b, frame_error: None, component, hidden_in, mass: None };
+    let part = |b: ExportBody, component, hidden_in| Part {
+        body: b,
+        frame_error: None,
+        component,
+        hidden_in,
+        mass: None,
+        collision: Default::default(),
+        contact: None,
+    };
     let structure = Structure {
         components: vec![Component { id: FRAME, name: "Frame".into() }, Component { id: NEEDLE, name: "Needle".into() }],
         placements: vec![
@@ -189,7 +197,15 @@ fn placements_are_written_as_deep_as_the_design_walks_them() {
     let structure = Structure {
         components: (1..=levels).map(|k| Component { id: k, name: format!("Level {}", k - 1) }).collect(),
         placements: (1..=levels).map(|k| placement(k, k, k - 1, &format!("Level {}:1", k - 1))).collect(),
-        parts: vec![Part { body: body("Body1", &one), frame_error: None, component: 0, hidden_in: 0, mass: None }],
+        parts: vec![Part {
+            body: body("Body1", &one),
+            frame_error: None,
+            component: 0,
+            hidden_in: 0,
+            mass: None,
+            collision: Default::default(),
+            contact: None,
+        }],
         walked: walked.clone(),
         complete: false,
         shown: HashMap::new(),
@@ -286,7 +302,7 @@ fn physics_grounds_every_placement_and_makes_each_placement_a_rigid_body() {
     structure.walked.insert(vec![second_frame_at]);
     let mass = BodyMass { mass: 1.0, centre: Vec3::ZERO, inertia: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] };
     structure.parts.iter_mut().for_each(|p| p.mass = Some(Ok(Some(mass))));
-    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new() });
+    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new(), base_frame: None });
     let options = ExportOptions { physics: true, ..options("design.usda") };
     let built = export_build::design_for(&model, &options, &[], &[], "design", Writes::USD).unwrap();
     let grounded = built.ir.design.features.iter().filter(|j| j.name.as_deref().is_some_and(|r| r.ends_with(" grounded"))).count();
@@ -623,7 +639,7 @@ fn a_grounded_part_is_fixed_where_it_is_placed() {
     }
     let mass = BodyMass { mass: 1.0, centre: Vec3::ZERO, inertia: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] };
     structure.parts.iter_mut().for_each(|p| p.mass = Some(Ok(Some(mass))));
-    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new() });
+    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new(), base_frame: None });
     let options = ExportOptions { physics: true, ..options("design.usda") };
     let built = export_build::design_for(&model, &options, &[], &[], "design", Writes::USD).unwrap();
     let joint = built.ir.design.features.iter().find(|j| j.name.as_deref().is_some_and(|r| r.ends_with(" grounded"))).unwrap();

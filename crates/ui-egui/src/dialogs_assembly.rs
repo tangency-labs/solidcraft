@@ -4091,6 +4091,16 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                             p[key] = json!(x);
                         }
                     }
+                    // The armature and the drive have no fields here: what the joint saves is kept.
+                    if let Some(Some(d)) = saved.get(i) {
+                        if let Some(a) = d.armature {
+                            p["armature"] = json!(a);
+                        }
+                        if let Some(drive) = d.drive {
+                            (p["drive_stiffness"], p["drive_damping"], p["drive_target"]) =
+                                (json!(drive.stiffness), json!(drive.damping), json!(drive.target));
+                        }
+                    }
                     out.push(("joint.dynamics".into(), p));
                 }
                 return Ok(out);

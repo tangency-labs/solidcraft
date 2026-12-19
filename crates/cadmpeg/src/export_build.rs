@@ -144,7 +144,7 @@ pub(crate) fn design_for(
     writes: Writes,
 ) -> Result<Built, BuildError> {
     let _span = solidcraft_profile::span("cadmpeg", "export_build.design");
-    let root = clean(&model.name).or_else(|| clean(name)).unwrap_or_else(|| "Design".into());
+    let root = options.root_name.as_deref().and_then(clean).or_else(|| clean(&model.name)).or_else(|| clean(name)).unwrap_or_else(|| "Design".into());
     let mut b = Builder::new(model, options, writes);
     let structure = model.structure.as_ref();
     if structure.is_some() && !writes.products {
@@ -254,6 +254,13 @@ struct Builder<'a> {
     optics: &'a [crate::OpticsPlan],
     /// Each body as its mesh alone ([`crate::ExportOptions::meshes_only`]).
     meshes_only: bool,
+    /// How the physics is written ([`crate::ExportOptions::simulation`]).
+    simulation: crate::Simulation,
+    /// Each placement of a component placed once named after the component
+    /// ([`crate::ExportOptions::component_names`]).
+    component_names: bool,
+    /// The physics material written for each design material, by the material's name.
+    physics_materials: HashMap<String, cadmpeg_ir::ids::PhysicalMaterialId>,
     /// The appearances with optics made, by plain appearance (`None`: a body's colour) and
     /// optics.
     optical: HashMap<(Option<AppearanceId>, String), AppearanceId>,
@@ -295,6 +302,9 @@ impl<'a> Builder<'a> {
             decal_count: 0,
             optics: &[],
             meshes_only: options.meshes_only,
+            simulation: options.simulation.clone(),
+            component_names: options.component_names,
+            physics_materials: HashMap::new(),
             optical: HashMap::new(),
             texture_assets: crate::export_textures::Assets::default(),
             textured: HashMap::new(),
@@ -386,6 +396,62 @@ impl<'a> Builder<'a> {
     }
 
     /// The mass of a body in its component's frame, independent of export mesh quality.
+    /// The collider of body `body` (`b` in the design), as its collision shape asks: its mesh's
+    /// convex hull (`auto` and `mesh`: a moving body collides convex), its bounding box or sphere,
+    /// or none. A cylinder is written as the hull, with a warning.
+    fn add_collider(
+        &mut self,
+        b: &ExportBody,
+        body: &BodyId,
+        shape: solidcraft_doc::CollisionShape,
+        contact: Option<&(String, solidcraft_doc::ContactProperties)>,
+    ) -> Result<(), String> {
+        use cadmpeg_ir::physics::{Collider, ColliderShape, PhysicsTarget};
+        use solidcraft_doc::CollisionShape as Shape;
+        let shape = match shape {
+            Shape::None => return Ok(()),
+            Shape::Auto | Shape::Mesh => ColliderShape::ConvexHull,
+            Shape::Box => ColliderShape::BoundingBox,
+            Shape::Sphere => ColliderShape::BoundingSphere,
+            Shape::Cylinder => {
+                self.warnings.push(format!(
+                    "{}: OpenUSD has no cylinder fitted to a mesh: it collides as its convex hull",
+                    clean(&b.name).unwrap_or_else(|| "a body".into())
+                ));
+                ColliderShape::ConvexHull
+            }
+        };
+        let collider = Collider {
+            id: id::<cadmpeg_ir::ids::ColliderId>("collider", self.ir.model.colliders.len())?,
+            target: cadmpeg_ir::references::InstanceTarget::new(PhysicsTarget::Body { body: body.clone() }),
+            shape,
+            enabled: true,
+            material: contact.map(|(name, c)| self.physics_material(name, c)).transpose()?,
+        };
+        self.ir.model.colliders.push(collider);
+        Ok(())
+    }
+
+    /// The physics material of material `name` with contact properties `c`, made the first time.
+    fn physics_material(&mut self, name: &str, c: &solidcraft_doc::ContactProperties) -> Result<cadmpeg_ir::ids::PhysicalMaterialId, String> {
+        use cadmpeg_ir::scalar::NonNegativeReal;
+        // By the design's own name: two names that clean to the same text are two materials.
+        if let Some(id) = self.physics_materials.get(name) {
+            return Ok(id.clone());
+        }
+        let id: cadmpeg_ir::ids::PhysicalMaterialId = id("physics-material", self.ir.model.physical_materials.len())?;
+        self.physics_materials.insert(name.to_string(), id.clone());
+        self.ir.model.physical_materials.push(cadmpeg_ir::physics::PhysicalMaterial {
+            id: id.clone(),
+            name: clean(name),
+            density: None,
+            static_friction: NonNegativeReal::new(c.static_friction),
+            dynamic_friction: NonNegativeReal::new(c.dynamic_friction),
+            restitution: NonNegativeReal::new(c.restitution),
+        });
+        Ok(id)
+    }
+
     fn add_mass(&mut self, b: &ExportBody, mass: &Option<Result<Option<BodyMass>, String>>, component: u64) {
         match mass {
             Some(Ok(Some(mp))) => self.masses.entry(component).or_default().push(*mp),
@@ -717,10 +783,11 @@ impl<'a> Builder<'a> {
                         paths.len()
                     ));
                 }
-                list.push(id);
                 if self.physics {
                     self.add_mass(b, &part.mass, owner);
+                    self.add_collider(b, &id, part.collision, part.contact.as_ref())?;
                 }
+                list.push(id);
             }
         }
         for d in self.decals {
@@ -783,7 +850,30 @@ impl<'a> Builder<'a> {
                     return Err(format!("{}: its placement is not a finite number", o.name));
                 };
                 let nested = children.get(&o.component).is_some_and(|c| !c.is_empty());
-                let target = if nested && paths.get(&o.component).copied().unwrap_or(0) > 1 {
+                // The base frame: the placement's link sits at the point, its part placed back from
+                // it inside a definition of its own, so nothing moves in the world.
+                let shift = self
+                    .model
+                    .physics
+                    .as_ref()
+                    .and_then(|p| p.base_frame.as_ref())
+                    .filter(|(path, _)| self.physics && *path == placed)
+                    .map(|(_, at)| *at);
+                if shift.is_some() && nested {
+                    self.warnings
+                        .push(format!("{}: `base_frame` moves the frame of a part with no parts inside it: written at its own frame", o.name));
+                }
+                let shift = shift.filter(|_| !nested);
+                let target = if let Some([x, y, z]) = shift {
+                    let name = keys.get(&o.component).and_then(|k| names.get(*k)).cloned().unwrap_or_default();
+                    let wrapper = self.definition(names.len() + wrappers, &name, Vec::new(), false)?;
+                    wrappers += 1;
+                    let back = Transform::affine([[1.0, 0.0, 0.0, -x], [0.0, 1.0, 0.0, -y], [0.0, 0.0, 1.0, -z]])
+                        .ok_or_else(|| format!("{}: its base frame is not a finite point", o.name))?;
+                    self.occurrence(made, definition, &wrapper, back, None)?;
+                    made += 1;
+                    wrapper
+                } else if nested && paths.get(&o.component).copied().unwrap_or(0) > 1 {
                     let name = keys.get(&o.component).and_then(|k| names.get(*k)).cloned().unwrap_or_default();
                     let wrapper = self.definition(names.len() + wrappers, &name, Vec::new(), false)?;
                     wrappers += 1;
@@ -795,7 +885,18 @@ impl<'a> Builder<'a> {
                 } else {
                     definition.clone()
                 };
-                let id = self.occurrence(made, &target, &owner, placement, clean(&o.name))?;
+                // A component placed once may give its placement its own name.
+                let name = match keys.get(&o.component).and_then(|k| names.get(*k)) {
+                    Some(component) if self.component_names && paths.get(&o.component).copied().unwrap_or(0) == 1 => Some(component.clone()),
+                    _ => clean(&o.name),
+                };
+                let placement = match shift {
+                    Some([x, y, z]) => placement
+                        .compose(Transform::affine([[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, y], [0.0, 0.0, 1.0, z]]).unwrap_or_else(Transform::identity))
+                        .map_err(|e| format!("{}: {e:?}", o.name))?,
+                    None => placement,
+                };
+                let id = self.occurrence(made, &target, &owner, placement, name)?;
                 made += 1;
                 if structure.hidden_placements.contains(&placed)
                     && let Some(occurrence) = self.ir.model.occurrences.last_mut()
@@ -805,7 +906,12 @@ impl<'a> Builder<'a> {
                 // The occurrences along the path, outermost first, and where the path puts its part.
                 let mut ids = placed_ids.get(&path).map(|(ids, _)| ids.clone()).unwrap_or_default();
                 ids.push(id);
-                let at = solidcraft_doc::mat_mul(&world, &o.transform);
+                let mut at = solidcraft_doc::mat_mul(&world, &o.transform);
+                if let Some([x, y, z]) = shift {
+                    let mut t = solidcraft_doc::IDENTITY;
+                    t[3] = [x, y, z, 1.0];
+                    at = solidcraft_doc::mat_mul(&at, &t);
+                }
                 placed_ids.insert(placed.clone(), (ids, at));
                 stack.push((o.component, placed, target, at));
             }
@@ -821,13 +927,14 @@ impl<'a> Builder<'a> {
         if self.physics
             && let Some(design_physics) = &self.model.physics
         {
-            let physics = crate::export_physics::build(design_physics, &structure.placements, &placed_ids, &design, &self.masses)?;
+            let physics = crate::export_physics::build(design_physics, &structure.placements, &placed_ids, &design, &self.masses, &self.simulation)?;
             self.warnings.extend(physics.warnings);
             self.joints(&design, physics.joints)?;
             self.ir.model.mass_properties.extend(physics.masses);
             self.ir.model.rigid_bodies.extend(physics.rigid_bodies);
             self.ir.model.articulations.extend(physics.articulations);
             self.ir.model.physics_scenes.extend(physics.scenes);
+            self.ir.model.solver_settings.extend(physics.settings);
         }
         Ok(())
     }
