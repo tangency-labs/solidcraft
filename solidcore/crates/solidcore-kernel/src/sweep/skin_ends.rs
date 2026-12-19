@@ -347,7 +347,7 @@ fn curve_plane_and_size(
     k: &Kernel,
     curve: &BSplineCurve,
     tol: f64,
-) -> Result<Option<(crate::curve::plane_of::PlaneOf, f64)>> {
+) -> Result<Option<(crate::curve::plane_of::PlaneOf, Vec3, f64)>> {
     const OP_PLANE: &str = "sweep::skin_ends::curve_section_plane";
     let nurb = curve.nurb_ref()?;
     let cpts = nurb.cpts();
@@ -373,6 +373,7 @@ fn curve_plane_and_size(
     let Some(plane) = crate::curve::plane_of::plane_of_points(&points, tol)? else {
         return Ok(None);
     };
+    let origin_err = points.first().map_or(Vec3::ZERO, |&(_, e)| e);
     let size = points.iter().fold(0.0_f64, |m, &(p, _)| {
         let d = (p - plane.origin).length();
         if d.is_finite() {
@@ -381,7 +382,7 @@ fn curve_plane_and_size(
             m
         }
     });
-    Ok(Some((plane, size)))
+    Ok(Some((plane, origin_err, size)))
 }
 
 /// Certified plane and arc-length centroid interval box of a B-spline section curve, narrowed to
@@ -394,7 +395,7 @@ fn curve_section_plane_box(
     tol: f64,
     target_radius: f64,
 ) -> Result<Option<([Ivl; 3], Vec3)>> {
-    let Some((plane, _)) = curve_plane_and_size(k, curve, tol)? else {
+    let Some((plane, _, _)) = curve_plane_and_size(k, curve, tol)? else {
         return Ok(None);
     };
     let centre_box =
@@ -408,10 +409,10 @@ fn curve_section_plane_box(
 ///
 /// Each active end section and its neighbour must lie in a unique certified plane
 /// ([`crate::curve::plane_of::plane_of_points`]). The leaving side is decided by a certified
-/// interval enclosure of the arc-length centroids' signed height over the end section's plane
-/// ([`crate::curve::length_bound::bspline_centroid_enclosure`]): first at coarse width
-/// `1e-4` of each curve's size, refined to `0.05 * tol` only when the enclosure straddles
-/// `±tol`. A side not proved past `±tol` is refused, never guessed.
+/// interval enclosure of the neighbour's arc-length centroid height over the end section's
+/// certified plane origin ([`crate::curve::length_bound::bspline_centroid_enclosure`]): first at
+/// coarse width `1e-4` of the neighbour's size, refined to `0.05 * tol` only when the enclosure
+/// straddles `±tol`. A side not proved past `±tol` is refused, never guessed.
 ///
 /// # Errors
 ///
@@ -425,13 +426,13 @@ pub(crate) fn open_end_tangents(
 ) -> Result<[Option<EndTangent>; 2]> {
     const OP_END: &str = "sweep::skin_ends::end_tangents_of";
     const COARSE_SHARE: f64 = 1e-4;
-    type CachedPlane = (
-        usize,
-        crate::curve::plane_of::PlaneOf,
-        f64,
-        crate::curve::length_bound::CentroidEnclosure,
-        bool,
-    );
+    struct CachedSection {
+        idx: usize,
+        plane: crate::curve::plane_of::PlaneOf,
+        origin_err: Vec3,
+        size: f64,
+        centroid: Option<(crate::curve::length_bound::CentroidEnclosure, bool)>,
+    }
     let bad = |reason: &'static str| SolidError::invalid_input(OP_END, reason);
     let needs_plane = |e: SkinEnd| matches!(e, SkinEnd::Square { .. } | SkinEnd::Drafted { .. });
     let [start_end, end_end] = ends;
@@ -440,32 +441,62 @@ pub(crate) fn open_end_tangents(
     }
     let last = profiles.len().checked_sub(1);
     let before_last = last.and_then(|l| l.checked_sub(1));
-    // Cache certified plane, size, and centroid box per needed profile index (at most 4).
-    let mut cache: Vec<CachedPlane> = Vec::new();
-    let get_or_init = |cache: &mut Vec<CachedPlane>, idx: Option<usize>| -> Result<usize> {
+    // Cache certified plane, origin rounding, size, and optional neighbour centroid (at most 4).
+    let mut cache: Vec<CachedSection> = Vec::new();
+    let get_plane = |cache: &mut Vec<CachedSection>, idx: Option<usize>| -> Result<usize> {
         let Some(idx) = idx else {
             return Err(bad("an end square to its section needs planar sections"));
         };
-        if let Some(pos) = cache.iter().position(|entry| entry.0 == idx) {
+        if let Some(pos) = cache.iter().position(|entry| entry.idx == idx) {
             return Ok(pos);
         }
         let Some(profile) = profiles.get(idx) else {
             return Err(bad("an end square to its section needs planar sections"));
         };
-        let Some((plane, size)) = curve_plane_and_size(k, profile, tol)? else {
+        let Some((plane, origin_err, size)) = curve_plane_and_size(k, profile, tol)? else {
             return Err(bad("an end square to its section needs planar sections"));
         };
-        let coarse = (COARSE_SHARE * size).max(0.05 * tol);
-        let box3 = crate::curve::length_bound::bspline_centroid_enclosure(k, profile, coarse)?;
         let pos = cache.len();
-        cache.push((idx, plane, size, box3, coarse <= 0.05 * tol));
+        cache.push(CachedSection {
+            idx,
+            plane,
+            origin_err,
+            size,
+            centroid: None,
+        });
         Ok(pos)
     };
-    let signed_height = |at_c: crate::curve::length_bound::CentroidEnclosure,
-                         other_c: crate::curve::length_bound::CentroidEnclosure,
+    let ensure_centroid = |cache: &mut Vec<CachedSection>,
+                           pos: usize,
+                           fine_needed: bool|
+     -> Result<crate::curve::length_bound::CentroidEnclosure> {
+        let Some(entry) = cache.get_mut(pos) else {
+            return Err(bad("an end square to its section needs planar sections"));
+        };
+        let fine = 0.05 * tol;
+        if let Some((enc, is_fine)) = entry.centroid {
+            if !fine_needed || is_fine {
+                return Ok(enc);
+            }
+        }
+        let Some(profile) = profiles.get(entry.idx) else {
+            return Err(bad("an end square to its section needs planar sections"));
+        };
+        let target = if fine_needed {
+            fine
+        } else {
+            (COARSE_SHARE * entry.size).max(fine)
+        };
+        let enc = crate::curve::length_bound::bspline_centroid_enclosure(k, profile, target)?;
+        entry.centroid = Some((enc, fine_needed || target <= fine));
+        Ok(enc)
+    };
+    let signed_height = |plane_origin: Point3,
+                         plane_origin_err: Vec3,
                          normal: Vec3,
+                         other_c: crate::curve::length_bound::CentroidEnclosure,
                          arriving: bool| {
-        let axis_diff = |bo: f64, be: f64, ao: f64, ae: f64, bl: Ivl, al: Ivl| {
+        let axis_diff = |bo: f64, be: f64, ao: f64, ae: f64, bl: Ivl| {
             let mut d = Ivl::from(bo) - Ivl::from(ao);
             let err = round_up(be + ae);
             if !err.is_finite() {
@@ -474,19 +505,36 @@ pub(crate) fn open_end_tangents(
             if err > 0.0 {
                 d = d + Ivl::checked(-err, err);
             }
-            d + (bl - al)
+            d + bl
         };
-        let (a, b) = if arriving {
-            (other_c, at_c)
+        let [bx, by, bz] = other_c.rel;
+        let dx = axis_diff(
+            other_c.origin.x,
+            other_c.origin_err.x,
+            plane_origin.x,
+            plane_origin_err.x,
+            bx,
+        );
+        let dy = axis_diff(
+            other_c.origin.y,
+            other_c.origin_err.y,
+            plane_origin.y,
+            plane_origin_err.y,
+            by,
+        );
+        let dz = axis_diff(
+            other_c.origin.z,
+            other_c.origin_err.z,
+            plane_origin.z,
+            plane_origin_err.z,
+            bz,
+        );
+        let h = dx.mul_f64(normal.x) + dy.mul_f64(normal.y) + dz.mul_f64(normal.z);
+        if arriving {
+            h.mul_f64(-1.0)
         } else {
-            (at_c, other_c)
-        };
-        let [ax, ay, az] = a.rel;
-        let [bx, by, bz] = b.rel;
-        let dx = axis_diff(b.origin.x, b.origin_err.x, a.origin.x, a.origin_err.x, bx, ax);
-        let dy = axis_diff(b.origin.y, b.origin_err.y, a.origin.y, a.origin_err.y, by, ay);
-        let dz = axis_diff(b.origin.z, b.origin_err.z, a.origin.z, a.origin_err.z, bz, az);
-        dx.mul_f64(normal.x) + dy.mul_f64(normal.y) + dz.mul_f64(normal.z)
+            h
+        }
     };
     let mut one = |end: SkinEnd, at: Option<usize>, beside: Option<usize>, arriving: bool| {
         let (weight, order, angle) = match end {
@@ -498,32 +546,31 @@ pub(crate) fn open_end_tangents(
             } => (weight, order, angle),
             SkinEnd::Free | SkinEnd::Leave(_) => return Ok(None),
         };
-        let p_at = get_or_init(&mut cache, at)?;
-        let p_beside = get_or_init(&mut cache, beside)?;
-        let (Some(entry_at), Some(entry_beside)) = (cache.get(p_at), cache.get(p_beside)) else {
-            return Err(bad("an end square to its section needs planar sections"));
+        let p_at = get_plane(&mut cache, at)?;
+        let p_beside = get_plane(&mut cache, beside)?;
+        let (plane_origin, plane_origin_err, normal) = {
+            let Some(entry_at) = cache.get(p_at) else {
+                return Err(bad("an end square to its section needs planar sections"));
+            };
+            (
+                entry_at.plane.origin,
+                entry_at.origin_err,
+                entry_at.plane.normal,
+            )
         };
-        let normal = entry_at.1.normal;
-        let mut side = signed_height(entry_at.3, entry_beside.3, normal, arriving);
-        // If the coarse enclosure straddles ±tol, refine both sections before deciding.
+        let beside_c = ensure_centroid(&mut cache, p_beside, false)?;
+        let mut side = signed_height(plane_origin, plane_origin_err, normal, beside_c, arriving);
+        // If the coarse enclosure straddles ±tol, refine the neighbour centroid before deciding.
         let straddles = !(side.lo > tol || side.hi < -tol || (side.lo >= -tol && side.hi <= tol));
         if straddles {
-            let fine = 0.05 * tol;
-            for slot_pos in [p_at, p_beside] {
-                if let Some(entry) = cache.get_mut(slot_pos) {
-                    if !entry.4 {
-                        if let Some(profile) = profiles.get(entry.0) {
-                            entry.3 = crate::curve::length_bound::bspline_centroid_enclosure(
-                                k, profile, fine,
-                            )?;
-                            entry.4 = true;
-                        }
-                    }
-                }
-            }
-            if let (Some(entry_at), Some(entry_beside)) = (cache.get(p_at), cache.get(p_beside)) {
-                side = signed_height(entry_at.3, entry_beside.3, normal, arriving);
-            }
+            let beside_fine = ensure_centroid(&mut cache, p_beside, true)?;
+            side = signed_height(
+                plane_origin,
+                plane_origin_err,
+                normal,
+                beside_fine,
+                arriving,
+            );
         }
         let direction = if side.lo > tol {
             normal
@@ -2662,6 +2709,49 @@ mod tests {
             SkinEnd::Free,
         ];
         let [a, b] = open_end_tangents(&k, &[l_profile(z0), l_profile(z0 + dz)], sq, 1e-5).unwrap();
+        assert_eq!(a.map(|t| t.direction), Some(UP));
+        assert_eq!(b, None);
+    }
+
+    #[test]
+    fn open_end_tangents_measures_height_from_plane_origin_not_end_centroid() {
+        let k = Kernel::default();
+        let tol = 1e-4;
+        // End curve certified planar within tol with plane origin (0,0,0) and normal +Z, while
+        // its last control point sits at z = -0.9*tol so its centroid sits strictly below z = 0.
+        let tilted_end = BSplineCurve::from_nurb(
+            Curve::new(
+                vec![
+                    CPoint::from_point(Vec3::new(0.0, 0.0, 0.0)),
+                    CPoint::from_point(Vec3::new(4.0, 0.0, 0.0)),
+                    CPoint::from_point(Vec3::new(0.0, 3.0, 0.0)),
+                    CPoint::from_point(Vec3::new(2.0, 1.0, -0.9 * tol)),
+                ],
+                3,
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            3,
+            false,
+        );
+        let sq = [
+            SkinEnd::Square {
+                weight: 1.0,
+                order: 1,
+            },
+            SkinEnd::Free,
+        ];
+        // A neighbour at z = 0.99 * tol is within tol of the end section's plane origin and must
+        // be refused, matching end_tangents_of.
+        let near = BSplineCurve::from_nurb(quarter(0.99 * tol, 5.0), 3, false);
+        let err = open_end_tangents(&k, &[tilted_end.clone(), near], sq, tol).unwrap_err();
+        assert!(
+            err.to_string().contains("no side to leave to"),
+            "expected refusal within tol of plane origin, got: {err}"
+        );
+        // Past tol (z = 1.5 * tol) proves +UP.
+        let clear = BSplineCurve::from_nurb(quarter(1.5 * tol, 5.0), 3, false);
+        let [a, b] = open_end_tangents(&k, &[tilted_end, clear], sq, tol).unwrap();
         assert_eq!(a.map(|t| t.direction), Some(UP));
         assert_eq!(b, None);
     }

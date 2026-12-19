@@ -499,7 +499,7 @@ impl Span {
             .rposition(|&t| t <= mid)
             .ok_or_else(bad)?
             .min(last);
-        Self::from_window(p, &cpts, &knots, j)
+        Self::from_window(p, cpts, &knots, j)
     }
 
     /// Construct a span from its local window around knot span index `j` (`[t_j, t_(j+1)]`)
@@ -1033,8 +1033,8 @@ impl Span {
             } else {
                 f64::INFINITY
             };
-            let narrowable =
-                geom_rad > e_point || piece.geometric > (piece.upper - piece.lower) - piece.geometric;
+            let narrowable = geom_rad > e_point
+                || piece.geometric > (piece.upper - piece.lower) - piece.geometric;
             return Ok(CentroidPiece {
                 a,
                 b,
@@ -1515,7 +1515,7 @@ pub(crate) fn bspline_centroid_enclosure(
     let mut intervals: Vec<(f64, f64)> = Vec::new();
     for &(j, s_lo, s_hi) in &span_entries {
         k.check_cancelled(OP)?;
-        spans.push(Span::from_window(p, &cpts, &knots, j)?);
+        spans.push(Span::from_window(p, cpts, &knots, j)?);
         intervals.push((s_lo, s_hi));
     }
     let Some(first) = spans.first() else {
@@ -1581,7 +1581,7 @@ pub(crate) fn bspline_centroid_enclosure(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nurbs::curve::Curve as NurbCurve;
+    use crate::nurbs::crv_basic::Curve as NurbCurve;
 
     #[test]
     fn bspline_centroid_enclosure_encloses_cubic_with_zero_start_derivative() {
@@ -1608,16 +1608,30 @@ mod tests {
         // Exact closed form via u = 10t - 8, |C'(t)| = 3t sqrt(10t^2 - 16t + 8), a = 4:
         // antiderivatives of u^k sqrt(u^2 + a^2) over [-8, 2].
         let a = 4.0_f64;
-        let i0 = |u: f64| 0.5 * (u * (u * u + a * a).sqrt() + a * a * (u / a).asinh());
-        let i1 = |u: f64| (u * u + a * a).powf(1.5) / 3.0;
-        let i2 = |u: f64| {
-            (u * (2.0 * u * u + a * a) * (u * u + a * a).sqrt() - a.powi(4) * (u / a).asinh()) / 8.0
+        let a2 = a * a;
+        let a4 = a2 * a2;
+        let a6 = a4 * a2;
+        let i0 = |u: f64| {
+            let r = (u * u + a2).sqrt();
+            0.5 * (u * r + a2 * det::asinh(u / a))
         };
-        let i3 = |u: f64| (u * u + a * a).powf(2.5) / 5.0 - a * a * (u * u + a * a).powf(1.5) / 3.0;
+        let i1 = |u: f64| {
+            let s = u * u + a2;
+            s * s.sqrt() / 3.0
+        };
+        let i2 = |u: f64| {
+            let r = (u * u + a2).sqrt();
+            (u * (2.0 * u * u + a2) * r - a4 * det::asinh(u / a)) / 8.0
+        };
+        let i3 = |u: f64| {
+            let s = u * u + a2;
+            let r = s.sqrt();
+            s * s * r / 5.0 - a2 * s * r / 3.0
+        };
         let i4 = |u: f64| {
-            let r = (u * u + a * a).sqrt();
-            (u * (8.0 * u.powi(4) + 2.0 * a * a * u * u - 3.0 * a.powi(4)) * r
-                + 3.0 * a.powi(6) * (u / a).asinh())
+            let u2 = u * u;
+            let r = (u2 + a2).sqrt();
+            (u * (8.0 * u2 * u2 + 2.0 * a2 * u2 - 3.0 * a4) * r + 3.0 * a6 * det::asinh(u / a))
                 / 48.0
         };
         let eval = |c: [f64; 5]| {
@@ -1671,7 +1685,10 @@ mod tests {
             matches!(
                 err,
                 SolidError::Failed(ref f)
-                    if matches!(f.detail, crate::error::FailureDetail::Curve(CurveFailure::LengthPastPieceCap { .. }))
+                    if matches!(
+                        f.reason,
+                        crate::error::Reason::Curve(CurveFailure::LengthPastPieceCap { .. })
+                    )
             ),
             "expected LengthPastPieceCap, got {err:?}"
         );
