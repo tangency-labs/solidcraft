@@ -23670,7 +23670,14 @@ fn centerline_segments(doc: &Document, st: &ModelState, line: &crate::SweepRail,
             (sketch, _) => Err(DocError::Invalid(format!("a loft's centerline is one sketch's curves, not sketch {sketch}'s"))),
         })
         .collect::<Result<Vec<String>>>()?;
-    let mut segs = path_segments(mapped.as_ref(), &ids, start)?;
+    let curves = curves_in(mapped.as_ref(), &ids);
+    let mut segs = path_segments_with(&curves, start, None, true)?;
+    // The loft takes lines and arcs only. A spline of a 3D sketch is followed as the lines between
+    // its display points, as it was before 3D paths followed their curves: such a loft is then
+    // refused or built as it was, not refused for the spline.
+    if segs.iter().any(|seg| matches!(seg, kernel::PathSeg::Bezier { .. } | kernel::PathSeg::Curve { .. })) {
+        segs = path_segments_with(&curves, start, None, false)?;
+    }
     // A chain of several curves comes in the order its curves are listed: it is turned round
     // when that runs from its far end, so the loft meets its sections in their order.
     if let (Some(first), Some(last)) = (segs.first(), segs.last())
@@ -24202,17 +24209,50 @@ fn closest_on_curve(c: &solidcraft_kernel::api::record::brep::Curve, [t0, t1]: [
     Some((t, eval.point(t)?))
 }
 
+/// A path through 3D sketch curves as segments: each curve held exactly as its own spans, one
+/// known only as points (a projected or iso curve) as the lines between them. Its display points
+/// are not the curve: a copy standing on their chords turns short of it.
+fn point_path_segments(path: kernel::PointPath) -> Result<Vec<kernel::PathSeg>> {
+    let mut segs: Vec<kernel::PathSeg> = Vec::new();
+    for piece in path.pieces {
+        if let Some(spans) = kernel::piece_spans(&piece)? {
+            segs.extend(spans);
+            continue;
+        }
+        let points = kernel::point_path_points(&kernel::PointPath { pieces: vec![piece] });
+        // The curves meet within the sketches' tolerance: each starts where the last ended.
+        let mut from = segs.last().map(kernel::PathSeg::end).or_else(|| points.first().copied());
+        for &to in points.iter().skip(1) {
+            if let Some(a) = from.filter(|a| a.dist(to) > solidcraft_geom::EPS) {
+                segs.push(kernel::PathSeg::Line { a, b: to });
+                from = Some(to);
+            }
+        }
+    }
+    Ok(segs)
+}
+
 /// [`path_segments`] for a profile in `profile`: a closed path is followed from where the
 /// profile's plane crosses it nearest `start`, the curve there split in two, when that is not
 /// already where the chain starts (#3345). Swept from anywhere else, the profile would stand
 /// off the path by the distance between the two.
 pub(crate) fn path_segments_at(curves: &[PathCurve], start: Vec3, profile: Option<&Plane>) -> Result<Vec<kernel::PathSeg>> {
+    path_segments_with(curves, start, profile, true)
+}
+
+/// [`path_segments_at`], with a path through 3D sketch curves given as the lines between the
+/// curves' display points when `exact_3d` is false. A loft's centreline with a spline in it is
+/// followed that way: the loft takes lines and arcs only.
+fn path_segments_with(curves: &[PathCurve], start: Vec3, profile: Option<&Plane>, exact_3d: bool) -> Result<Vec<kernel::PathSeg>> {
     if curves.is_empty() || curves.len() > 1000 {
         return Err(DocError::Invalid("the path needs 1…1000 curves".into()));
     }
-    // A path through 3D sketch curves is followed as a 3D polyline.
+    // A path through 3D sketch curves: its curves as they are, or as lines between their points.
     if let Some(path) = path_points(curves, start)? {
-        return Ok(kernel::point_path_points(&path).windows(2).map(|w| kernel::PathSeg::Line { a: w[0], b: w[1] }).collect());
+        if !exact_3d {
+            return Ok(kernel::point_path_points(&path).windows(2).map(|w| kernel::PathSeg::Line { a: w[0], b: w[1] }).collect());
+        }
+        return point_path_segments(path);
     }
     // Each curve as its exact pieces (Béziers, conics) where it has them, on the plane of the
     // sketch it is in: the path may join curves of several sketches, whose planes differ
