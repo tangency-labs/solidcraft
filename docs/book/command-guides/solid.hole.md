@@ -4,6 +4,7 @@ Put a hole in a solid body: a simple hole, a counterbore, a countersink or a tap
 
 - You need a solid body with a face to drill into. The hole goes straight into the face. A single hole can go on a flat or curved face; locating it from edges needs a flat face.
 - Locate the hole from edges of that face, the same way a print dimensions a hole from two edges. Pick an edge as Reference 1 and type its distance, then do the same for Reference 2. Both edges must be straight and must not be parallel to each other: pick one side edge and one front or back edge, not two opposite sides.
+- With Single placement on a flat face, a click near a sketch point or a circle's centre puts the hole on that point, and the hole follows the point when the sketch changes. The point can be in a sketch on another plane, such as one above the part or on its far side: the hole goes where the point lands on the face, straight along the face's normal. To place the hole exactly where you clicked instead, use Select Other and pick the face.
 - To drill several holes at once, sketch a point for each hole on the face first. Then open Hole, set Placement to Multiple and select the points you want. Only the points you select get a hole.
 
 #### Options
