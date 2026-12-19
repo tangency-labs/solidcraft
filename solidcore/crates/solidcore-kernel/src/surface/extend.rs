@@ -2081,10 +2081,10 @@ impl Local {
             // are smaller. Taking the leg's rounding at its terms' size instead held a side of
             // a short rational arc far from the origin (a 1e-4 round at 17000, ruled 3000:
             // `p e / h` about 4e7) to `gamma_6` of the part's size times that, a bound of
-            // 4.9e-3 against the distance's 3e-3 allowance; its own rounding bounds it by
-            // 2.4e-4 (#30027). The rounding of rho itself (`rho_off`) is carried out the same
-            // way, on both bounds (the terms' `gamma_6` counts the leg's, `t`'s and the
-            // point's roundings, not the division that made rho).
+            // 4.9e-3 against the distance's 3e-3 allowance; its own rounding (and rho's)
+            // bounds it by 5.0e-4 (#30027). The rounding of rho itself (`rho_off`) is carried
+            // out the same way, on both bounds (the terms' `gamma_6` counts the leg's, `t`'s
+            // and the point's roundings, not the division that made rho).
             let coordinate = |((pj, p1j), lj): ((&f64, &f64), &f64)| {
                 let terms = gamma(6) * (pj.abs() + c * pf * (rho.abs() * pj.abs() + p1j.abs()))
                     + c * pf * rho_off * pj.abs() * (1.0 + gamma(3));
