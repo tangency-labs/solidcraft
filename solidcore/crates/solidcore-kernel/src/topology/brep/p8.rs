@@ -1975,6 +1975,51 @@ mod tests {
         });
     }
 
+    /// A face made on a surface's parameter rectangle keeps the rectangle's natural
+    /// iso-line pcurves as its edge uses' trims (WR-722): every side carries one, and it
+    /// runs from one corner of the rectangle to the next along that side. Upstream drops
+    /// them and leaves each trim to a later projection of the edge's curve, a fit.
+    #[test]
+    fn a_face_on_a_parameter_rectangle_keeps_its_iso_line_trims() {
+        let (made, b) = with_brep(|k, b, fenv| {
+            create_face_in_region_from_surface(k, b, None, Some(plane()), &unit_box(), fenv)
+        });
+        let face = made.unwrap().face;
+        let k = Kernel::default();
+        let edges = crate::topology::topology_traverser::face_edges(&b, face).unwrap();
+        assert_eq!(edges.len(), 4);
+        let corner = |p: Point3| {
+            let on = |x: f64| x.abs() <= 1e-12 || (x - 1.0).abs() <= 1e-12;
+            on(p.x) && on(p.y)
+        };
+        let mut sides = Vec::new();
+        for e in edges {
+            let mut trims = 0;
+            for eu in crate::topology::edge::edgeuses(&b, e, None, None).unwrap() {
+                let Some(trim) =
+                    crate::topology::edgeuse::p1::uv_trim_curve_pointer(&b, eu).unwrap()
+                else {
+                    continue;
+                };
+                let t = trim.natural_interval();
+                let s = trim.evaluate_point(&k, t.min()).unwrap();
+                let f = trim.evaluate_point(&k, t.max()).unwrap();
+                assert!(corner(s) && corner(f), "trim {s:?} -> {f:?}");
+                // one side of the rectangle: the ends differ in exactly one parameter
+                let du = (f.x - s.x).abs();
+                let dv = (f.y - s.y).abs();
+                assert!((du - 1.0).abs() + dv <= 1e-12 || du + (dv - 1.0).abs() <= 1e-12);
+                sides.push(((s.x + f.x) / 2.0, (s.y + f.y) / 2.0));
+                trims += 1;
+            }
+            assert!(trims >= 1, "edge {e:?} has no UV trim");
+        }
+        // the four sides, each once
+        sides.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        sides.dedup_by(|a, b| (a.0 - b.0).abs() <= 1e-12 && (a.1 - b.1).abs() <= 1e-12);
+        assert_eq!(sides.len(), 4, "{sides:?}");
+    }
+
     #[test]
     fn null_surfaces_and_curves_are_null_pointer_statuses() {
         let (r, _) = with_brep(|k, b, fenv| {
