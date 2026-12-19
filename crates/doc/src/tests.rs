@@ -2849,19 +2849,19 @@ fn a_low_walls_round_that_cannot_keep_its_edges_keeps_the_walls_top_edge() {
         no_errors(&m);
         let warning = m.result(last).and_then(|r| r.warning.clone());
         let body = m.state().bodies.first().map(|b| b.body.clone()).unwrap();
-        (warning, measure(&body).unwrap().volume, body.record().clone())
+        (warning, measure(&body).unwrap().volume, body)
     };
-    let (kept_warning, kept, kept_record) = fillet("roll_past_keep_wall_edges");
+    let (kept_warning, kept, kept_body) = fillet("roll_past_keep_wall_edges");
     assert_eq!(kept_warning, None);
     assert!((kept - 5172.0883).abs() < 1e-4, "{kept}");
     let (_, carried, _) = fillet("roll_past");
     assert!((carried - 5178.5191).abs() < 1e-4, "{carried}");
     crate::eval::KEEP_EDGES_FAIL.with(|f| f.set(true));
-    let (fell_back_warning, fell_back, fell_back_record) = fillet("keep_edges");
+    let (fell_back_warning, fell_back, fell_back_body) = fillet("keep_edges");
     crate::eval::KEEP_EDGES_FAIL.with(|f| f.set(false));
     assert_eq!(fell_back_warning.as_deref(), Some(crate::eval::KEEP_EDGES_ROLLED_PAST));
     assert_eq!(fell_back.to_bits(), kept.to_bits());
-    assert_eq!(fell_back_record, kept_record, "the fallback is the roll_past_keep_wall_edges body");
+    assert!(fell_back_body.same_content(&kept_body), "the fallback is the roll_past_keep_wall_edges body");
 }
 
 #[test]

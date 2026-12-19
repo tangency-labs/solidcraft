@@ -10263,6 +10263,7 @@ mod corner_tests {
         assert!(rolled.doc.to_json().contains("\"overflow\": \"roll_past_keep_wall_edges\""), "{}", rolled.doc.to_json());
     }
 
+    #[cfg(feature = "solidcore")]
     /// `solid.fillet overflow` on a concave round past a low wall (#27370): a 40 x 30 x 10 box with
     /// a step 1 high on its top (y from 0 to 15), the step's foot (y = 15, z = 10) rounded r 2,
     /// taller than the step. In the section (y, z), with c = sqrt(r² - (r - 1)²):

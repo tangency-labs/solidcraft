@@ -183,6 +183,15 @@ pub fn fillet_removing(_body: &Body, _edges: &[Vec3], _radius: f64, _turn: Fille
     refused("fillet removing")
 }
 
+/// `fillet_removing` with the picks whose rounds end on the top edge of a wall lower than their
+/// contact line, where carrying the wall on does not build.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_removing_rolled(_body: &Body, _edges: &[Vec3], _radius: f64, _turn: FilletTurn) -> Result<(Body, Vec<Vec3>, Vec<Vec3>)> {
+    refused("fillet removing")
+}
+
 /// Constant-radius rounds set back from the corners at the vertices nearest each point by its
 /// distance, with a patch between the rounds there.
 ///
