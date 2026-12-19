@@ -14,7 +14,7 @@ use web_time::Instant;
 use super::{Proj, span_control_points_within_drag_bounds};
 
 const CURSOR_TOLERANCE: f64 = 0.25;
-const FRAME_BUDGET: Duration = Duration::from_millis(4);
+pub(super) const FRAME_BUDGET: Duration = Duration::from_millis(4);
 const POINTER_SETTLE: Duration = Duration::from_millis(75);
 const LIVE_REFINEMENTS: usize = 5;
 const FINAL_REFINEMENTS: usize = 26;
@@ -98,7 +98,7 @@ impl IntervalSearch {
         Some(Self { geometry, original, projection, plane, span, start, min, max, collinear, coarse, original_lengths, trials, cursor: None })
     }
 
-    pub fn advance(&mut self, pointer: Pos2, local: Vec2, current: f64, finishing: bool) -> SearchUpdate {
+    pub(super) fn advance(&mut self, pointer: Pos2, local: Vec2, current: f64, finishing: bool, budget: Duration) -> SearchUpdate {
         let mut cursor = match self.cursor.take() {
             Some(cursor) if cursor.pointer == pointer => cursor,
             _ => {
@@ -142,7 +142,7 @@ impl IntervalSearch {
             }
         }
 
-        let deadline = Instant::now() + FRAME_BUDGET;
+        let deadline = Instant::now() + budget;
         let mut more = true;
         while Instant::now() < deadline {
             if self.straight_trial(&cursor) == Some(self.min.to_bits()) {
@@ -252,6 +252,11 @@ impl IntervalSearch {
             cursor.hits.remove(&key);
             cursor.near_hits.remove(&key);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn cursor_state(&self) -> Option<(Pos2, bool)> {
+        self.cursor.as_ref().map(|cursor| (cursor.pointer, cursor.finishing))
     }
 
     fn sample(&mut self, interval: f64) {

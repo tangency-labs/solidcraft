@@ -655,6 +655,8 @@ pub struct ViewportState {
     /// An Alt drag that edits a fit spline while holding its fit points fixed.
     alt_spline_drag: Option<AltSplineDrag>,
     spline_interval_frame: Option<u64>,
+    /// A released interval drag whose bounded final-position search still has work to do.
+    spline_interval_finish: Option<SplineIntervalFinish>,
     /// Checkpoint and source for a cancellable whole-text drag.
     pub(crate) text_drag: Option<(u64, String)>,
     /// A part that joints place, being dragged.
@@ -5474,6 +5476,15 @@ enum AltSplineDrag {
     Circle { curve: String, fit_point: usize, acceleration: String, interval: f64, depth: usize },
 }
 
+struct SplineIntervalFinish {
+    drag: AltSplineDrag,
+    pointer: Pos2,
+    local: Vec2,
+    session: u64,
+    revision: u64,
+    sketch: u64,
+}
+
 enum AltSplineTarget {
     Tangent { curve: String, fit_point: usize, mirrored: bool, rotate_arm: bool },
     Derivative { curve: String, fit_point: usize, order: usize, rotate_arm: bool },
@@ -5513,17 +5524,35 @@ fn alt_spline_drag_depth(drag: &AltSplineDrag) -> usize {
     }
 }
 
-fn should_update_alt_spline_drag(drag: &AltSplineDrag, released: bool) -> bool {
-    !(released && matches!(drag, AltSplineDrag::Curve { .. }))
-}
-
-/// Finish the live spline edit and discard any remaining interval-search work. Releasing accepts
-/// the curve already shown; refining to the pointer-up position after release could change it
-/// without another user gesture.
-fn finish_alt_spline_drag(app: &mut SolveApp, drag: AltSplineDrag) {
-    let depth = alt_spline_drag_depth(&drag);
+/// Finish the live spline edit. A curve drag may keep refining its released position in bounded
+/// slices; the first final-search result is applied before this transaction is closed.
+fn finish_alt_spline_drag(app: &mut SolveApp, drag: &AltSplineDrag) {
+    let depth = alt_spline_drag_depth(drag);
     let _ = app.session.execute("sketch.drag_end", &json!({}));
     app.session.undo.truncate(depth + 1);
+}
+
+fn queue_spline_interval_finish(app: &mut SolveApp, drag: AltSplineDrag, pointer: Pos2, local: Vec2) {
+    let Some(sketch) = app.session.active_sketch else { return };
+    app.viewport.spline_interval_finish =
+        Some(SplineIntervalFinish { drag, pointer, local, session: app.session.uid, revision: app.session.revision, sketch });
+}
+
+fn advance_spline_interval_finish(app: &mut SolveApp, repaint: &egui::Context) {
+    advance_spline_interval_finish_with_budget(app, repaint, spline_interval_drag::FRAME_BUDGET);
+}
+
+fn advance_spline_interval_finish_with_budget(app: &mut SolveApp, repaint: &egui::Context, budget: std::time::Duration) {
+    let Some(mut finish) = app.viewport.spline_interval_finish.take() else { return };
+    // A result from another document, sketch, or revision must never overwrite newer work. The
+    // first final-position result was already accepted before this bounded refinement was queued.
+    if finish.session != app.session.uid || finish.revision != app.session.revision || Some(finish.sketch) != app.session.active_sketch {
+        return;
+    }
+    if advance_spline_interval(app, finish.pointer, finish.local, &mut finish.drag, repaint, true, budget) {
+        finish.revision = app.session.revision;
+        app.viewport.spline_interval_finish = Some(finish);
+    }
 }
 
 /// A press on a selected spline's preview tangent or an Alt derivative handle.
@@ -6081,7 +6110,15 @@ fn span_control_points_within_drag_bounds(
     })
 }
 
-fn advance_spline_interval(app: &mut SolveApp, pointer: Pos2, local: Vec2, drag: &mut AltSplineDrag, repaint: &egui::Context) -> bool {
+fn advance_spline_interval(
+    app: &mut SolveApp,
+    pointer: Pos2,
+    local: Vec2,
+    drag: &mut AltSplineDrag,
+    repaint: &egui::Context,
+    finishing: bool,
+    budget: std::time::Duration,
+) -> bool {
     let AltSplineDrag::Curve { curve, span, search, depth } = drag else { return false };
     // Egui has already collected pointer events for this frame. Take one work slice for the
     // latest position even if it asks the viewport to run another layout pass.
@@ -6099,9 +6136,9 @@ fn advance_spline_interval(app: &mut SolveApp, pointer: Pos2, local: Vec2, drag:
         Some(parameters.get(*span + 1)? - parameters.get(*span)?)
     })();
     let Some(current) = current.filter(|h| *h > 0.0 && h.is_finite()) else { return false };
-    // Only search while the pointer drag is active. On release the current live curve is
-    // accepted, and dropping the drag discards any unfinished search for a later pointer target.
-    let update = search.advance(pointer, local, current, false);
+    // A release starts the final search at the pointer-up position. It continues in bounded
+    // slices after the drag ends, while each admissible best interval is applied immediately.
+    let update = search.advance(pointer, local, current, finishing, budget);
     if let Some(interval) = update.interval
         && (current - interval).abs() > current.max(interval) * 1e-9
     {
@@ -6117,6 +6154,21 @@ fn advance_spline_interval(app: &mut SolveApp, pointer: Pos2, local: Vec2, drag:
         repaint.request_repaint();
     }
     update.more
+}
+
+fn release_alt_spline_curve_drag(
+    app: &mut SolveApp,
+    mut drag: AltSplineDrag,
+    pointer: Pos2,
+    local: Vec2,
+    repaint: &egui::Context,
+    budget: std::time::Duration,
+) {
+    let more = advance_spline_interval(app, pointer, local, &mut drag, repaint, true, budget);
+    finish_alt_spline_drag(app, &drag);
+    if more {
+        queue_spline_interval_finish(app, drag, pointer, local);
+    }
 }
 
 fn update_alt_spline_drag(app: &mut SolveApp, proj: &Proj, pointer: Pos2, drag: &mut AltSplineDrag, repaint: &egui::Context) {
@@ -6197,7 +6249,7 @@ fn update_alt_spline_drag(app: &mut SolveApp, proj: &Proj, pointer: Pos2, drag: 
             let _ = drag_spline_point(app, handle, target, fixed, *depth, repaint);
         }
         AltSplineDrag::Curve { .. } => {
-            advance_spline_interval(app, pointer, at, drag, repaint);
+            advance_spline_interval(app, pointer, at, drag, repaint, false, spline_interval_drag::FRAME_BUDGET);
         }
         AltSplineDrag::Circle { curve, fit_point, acceleration, interval, depth } => {
             let sid = match crate::sketch_view::active_sketch(app) {
@@ -12787,6 +12839,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
 }
 
 fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
+    // A released spline interval may still need bounded refinement. Advance it before processing
+    // this frame's keyboard or pointer events, so a new gesture cannot take its queued result.
+    advance_spline_interval_finish(app, ui.ctx());
     #[cfg(test)]
     crate::dialogs::another_window_sets_quality();
     let scene_slot = app.viewport.scene_slot();
@@ -14124,10 +14179,15 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && let Some(pointer) = spline_drag_pointer
             && let Some(mut drag) = app.viewport.alt_spline_drag.take()
         {
-            if should_update_alt_spline_drag(&drag, resp.drag_stopped()) {
+            let released = resp.drag_stopped();
+            let release_curve_local =
+                if released && matches!(&drag, AltSplineDrag::Curve { .. }) { pointer_sketch_local(app, &proj, pointer) } else { None };
+            if let Some(local) = release_curve_local {
+                release_alt_spline_curve_drag(app, drag, pointer, local, ui.ctx(), spline_interval_drag::FRAME_BUDGET);
+            } else {
                 update_alt_spline_drag(app, &proj, pointer, &mut drag, ui.ctx());
+                app.viewport.alt_spline_drag = Some(drag);
             }
-            app.viewport.alt_spline_drag = Some(drag);
         }
         // A point or a curve of the sketch being edited follows a drag that starts on it.
         if let Some((a, hit)) = grabbed
@@ -14274,7 +14334,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         if resp.drag_stopped() {
             crate::sketch_text_handles::drag_end(app);
             if let Some(drag) = app.viewport.alt_spline_drag.take() {
-                finish_alt_spline_drag(app, drag);
+                finish_alt_spline_drag(app, &drag);
             }
             if let Some((_, depth, _, _)) = app.viewport.point_drag.clone() {
                 // Letting go on a point, midpoint or curve adds the matching constraint, then the
@@ -14335,7 +14395,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !ui.input(|i| i.pointer.primary_down())
         && let Some(drag) = app.viewport.alt_spline_drag.take()
     {
-        finish_alt_spline_drag(app, drag);
+        finish_alt_spline_drag(app, &drag);
     }
     if crate::sketch_text_handles::dragging(app) && !crate::ui_kit::input_blocked() && !ui.input(|i| i.pointer.primary_down()) {
         crate::sketch_text_handles::drag_end(app);
@@ -19054,7 +19114,7 @@ mod tests {
     }
 
     #[test]
-    fn releasing_a_curve_drag_accepts_the_last_live_interval_as_one_undo_step() {
+    fn released_curve_drag_keeps_searching_from_its_final_pointer_during_new_input() {
         let mut session = solidcraft_engine::Session::default();
         session.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
         let drawn = session.execute("sketch.spline.fit_point", &json!({"points": [[0., 0.], [10., 12.], [20., -4.], [30., 8.]]})).unwrap();
@@ -19068,44 +19128,54 @@ mod tests {
         app.session.selection = vec![Sel::SketchCurve { id: curve.clone(), sketch: None }];
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
         let proj = projection(&app, rect);
-        let (pointer, initial_interval) = {
+        let (pointer, release_pointer, initial_interval) = {
             let sketch = app.session.doc.sketch(sketch_id).unwrap();
             let curve_index = sketch.curve_index(&curve).unwrap();
             let interval = sketch.fit_point_parameters(curve_index).unwrap()[1] - sketch.fit_point_parameters(curve_index).unwrap()[0];
-            let point = sketch.exact_segs(curve_index).unwrap()[0].point_at(0.5);
-            (proj.to_screen(Vec3::new(point.x, point.y, 0.0)).unwrap(), interval)
+            let span = sketch.exact_segs(curve_index).unwrap()[0];
+            let point = span.point_at(0.5);
+            let release = span.point_at(0.75);
+            (proj.to_screen(Vec3::new(point.x, point.y, 0.0)).unwrap(), proj.to_screen(Vec3::new(release.x, release.y, 0.0)).unwrap(), interval)
         };
         let depth = app.session.undo.len();
         let drag = begin_alt_spline_drag(&mut app, &proj, pointer, depth).expect("the selected C1 spline span can be dragged");
         assert!(matches!(&drag, AltSplineDrag::Curve { .. }));
-        assert!(!should_update_alt_spline_drag(&drag, true), "release accepts the curve already displayed");
-        assert!(should_update_alt_spline_drag(&drag, false), "live cursor movement still advances the search");
-
-        // Model the last accepted live result before release. The remaining search is intentionally
-        // discarded by finish_alt_spline_drag, so releasing cannot change the curve after it was shown.
         let live_interval = initial_interval * 1.25;
-        app.session.execute("sketch.spline.parameter_interval", &json!({"curve": curve, "span": 0, "interval": live_interval})).unwrap();
-        finish_alt_spline_drag(&mut app, drag);
+        app.session.execute("sketch.spline.parameter_interval", &json!({"curve": curve.clone(), "span": 0, "interval": live_interval})).unwrap();
+        let local = pointer_sketch_local(&app, &proj, release_pointer).expect("release pointer lies on the sketch plane");
+        let ctx = crate::fonts::test_context();
+        // A zero budget leaves deterministic search work queued; production gets one 4 ms slice.
+        release_alt_spline_curve_drag(&mut app, drag, release_pointer, local, &ctx, std::time::Duration::ZERO);
+        let pending = app.viewport.spline_interval_finish.as_ref().expect("unfinished release search remains queued");
+        assert_eq!(pending.pointer, release_pointer, "the pending search retains the pointer-up position");
+        assert_eq!(pending.local, local);
+        assert_eq!(pending.session, app.session.uid);
+        assert_eq!(pending.revision, app.session.revision);
+        assert_eq!(pending.sketch, sketch_id);
+        assert!(matches!(&pending.drag, AltSplineDrag::Curve { search, .. } if search.cursor_state() == Some((release_pointer, true))));
 
-        let sketch = app.session.doc.sketch(sketch_id).unwrap();
-        let parameters = sketch.fit_point_parameters(sketch.curve_index(&curve).unwrap()).unwrap();
-        assert!((parameters[1] - parameters[0] - live_interval).abs() < 1e-12, "release keeps the last displayed interval");
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::F12,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::default(),
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                assert!(ui.input(|input| input.key_pressed(egui::Key::F12)));
+                advance_spline_interval_finish_with_budget(&mut app, ui.ctx(), std::time::Duration::ZERO);
+            },
+        );
+        let pending = app.viewport.spline_interval_finish.as_ref().expect("a new key press does not discard the release search");
+        assert_eq!(pending.pointer, release_pointer);
+        assert!(matches!(&pending.drag, AltSplineDrag::Curve { search, .. } if search.cursor_state() == Some((release_pointer, true))));
+        assert_eq!(pending.revision, app.session.revision);
         assert_eq!(app.session.undo.len(), depth + 1, "the whole drag remains one undo step");
-    }
-
-    #[test]
-    fn releasing_a_handle_drag_still_applies_its_final_pointer_position() {
-        let drag = AltSplineDrag::Tangent {
-            curve: "spline".into(),
-            handle: "handle".into(),
-            fit: Vec2::ZERO,
-            start_pointer: Vec2::ZERO,
-            start_handle: Vec2::X,
-            mirrored: false,
-            rotate_arm: false,
-            depth: 0,
-        };
-        assert!(should_update_alt_spline_drag(&drag, true));
     }
 
     #[test]
