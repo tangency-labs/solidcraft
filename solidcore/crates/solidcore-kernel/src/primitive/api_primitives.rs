@@ -1116,13 +1116,15 @@ pub fn create_offset_profile(
 ///
 /// # Errors
 ///
-/// [`SolidError::InvalidInput`] for a non-finite coordinate; those of B-rep and vertex-shell
-/// creation.
+/// [`PrimitiveFailure::PointNotFinite`] for a non-finite coordinate; those of B-rep and
+/// vertex-shell creation.
 pub fn create_point(k: &mut Kernel, point: Point3) -> Result<Brep> {
+    use crate::error::primitive::PrimitiveFailure;
+
     if !(is_valid_double(point.x) && is_valid_double(point.y) && is_valid_double(point.z)) {
-        return Err(SolidError::invalid_input(
+        return Err(SolidError::primitive(
             OP_POINT,
-            "point coordinate is not finite",
+            PrimitiveFailure::PointNotFinite,
         ));
     }
     let mut brep = new_brep(k)?;
@@ -1138,22 +1140,25 @@ pub fn create_point(k: &mut Kernel, point: Point3) -> Result<Brep> {
 /// A standalone wire-shell B-rep built from one connected chain of `curves`, open or closed
 /// (not upstream, #30918).
 ///
-/// Consecutive curves must meet end-to-start within the B-rep tolerance. If the last curve's
-/// end meets the first curve's start within that tolerance (including a single closed curve),
-/// the wire closes on the starting vertex.
+/// Every curve must be longer than the B-rep tolerance (`SmEdge::Test #7`) and consecutive
+/// curves must meet end-to-start within that tolerance. If the last curve's end meets the
+/// first curve's start within that tolerance (including a single closed curve), the wire
+/// closes on the starting vertex.
 ///
 /// # Errors
 ///
-/// [`SolidError::InvalidInput`] for an empty curve list, a curve with non-finite endpoints, or
-/// curves that do not form a connected chain; those of curve copying and wire construction.
+/// [`PrimitiveFailure::WireHasNoCurves`], [`PrimitiveFailure::WireCurveEndpointNotFinite`],
+/// [`PrimitiveFailure::WireCurveTooShort`], or [`PrimitiveFailure::WireNotConnected`] for
+/// invalid input; those of curve copying, length evaluation, and wire construction.
 pub fn create_wire(k: &mut Kernel, curves: &[Curve]) -> Result<Brep> {
+    use crate::error::primitive::PrimitiveFailure;
     use crate::nurbs::b_spline_surface_n_lib::OrientType;
-    use crate::topology::brep::{p3 as bp3, p5 as bp5, p9 as bp9};
+    use crate::topology::brep::{p3 as bp3, p9 as bp9};
 
     if curves.is_empty() {
-        return Err(SolidError::invalid_input(
+        return Err(SolidError::primitive(
             OP_WIRE,
-            "a wire requires at least one curve",
+            PrimitiveFailure::WireHasNoCurves,
         ));
     }
     let mut brep = new_brep(k)?;
@@ -1170,9 +1175,16 @@ pub fn create_wire(k: &mut Kernel, curves: &[Curve]) -> Result<Brep> {
             && is_valid_double(end.y)
             && is_valid_double(end.z))
         {
-            return Err(SolidError::invalid_input(
+            return Err(SolidError::primitive(
                 OP_WIRE,
-                "wire curve endpoint is not finite",
+                PrimitiveFailure::WireCurveEndpointNotFinite,
+            ));
+        }
+        let arc_len = curve.approximate_length(k, &ivl, 5, false)?.0;
+        if !(arc_len.is_finite() && arc_len > tol) {
+            return Err(SolidError::primitive(
+                OP_WIRE,
+                PrimitiveFailure::WireCurveTooShort,
             ));
         }
         pieces.push((curve.copy(k)?, ivl, start, end));
@@ -1180,28 +1192,20 @@ pub fn create_wire(k: &mut Kernel, curves: &[Curve]) -> Result<Brep> {
     for pair in pieces.windows(2) {
         if let [(_, _, _, prev_end), (_, _, next_start, _)] = pair {
             if prev_end.distance(*next_start) > tol {
-                return Err(SolidError::invalid_input(
+                return Err(SolidError::primitive(
                     OP_WIRE,
-                    "wire curves do not form a connected chain",
+                    PrimitiveFailure::WireNotConnected,
                 ));
             }
         }
     }
-    if pieces.len() == 1 {
-        if let Some((curve, ivl, _, _)) = pieces.into_iter().next() {
-            bp5::create_wire_edge_from_curve(k, &mut brep, curve, ivl)?;
-        }
-        brep.refresh_cached_topology();
-        return Ok(brep);
-    }
 
-    let first_start = pieces
-        .first()
-        .map(|(_, _, s, _)| *s)
-        .ok_or_else(|| SolidError::invalid_input(OP_WIRE, "a wire requires at least one curve"))?;
-    let closes = pieces
-        .last()
-        .is_some_and(|(_, _, _, last_end)| last_end.distance(first_start) <= tol);
+    let first_start = pieces.first().map(|(_, _, s, _)| *s);
+    let last_end = pieces.last().map(|(_, _, _, e)| *e);
+    let (Some(first_start), Some(last_end)) = (first_start, last_end) else {
+        return Ok(brep);
+    };
+    let closes = last_end.distance(first_start) <= tol;
     let last_idx = pieces.len() - 1;
     let region = brep.infinite_region();
 
