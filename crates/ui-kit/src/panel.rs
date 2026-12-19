@@ -307,6 +307,7 @@ pub struct Panel<'a> {
     pub id: egui::Id,
     pub anchor: egui::Pos2,
     pub viewport: egui::Rect,
+    pub height_bottom: Option<f32>,
     pub side: crate::frame::Side,
     pub frame: egui::Frame,
     pub width: f32,
@@ -745,6 +746,7 @@ impl<'a> Panel<'a> {
             id,
             anchor,
             viewport,
+            height_bottom: None,
             side,
             frame,
             width: Tokens::get().form_card_width,
@@ -763,6 +765,17 @@ impl<'a> Panel<'a> {
     pub fn joined(mut self, edges: super::DockEdges) -> Self {
         self.joined = Some(edges);
         self
+    }
+
+    /// The card's height ends here, if that leaves room for its header and footer.
+    pub fn height_bottom(mut self, bottom: Option<f32>) -> Self {
+        self.height_bottom = bottom.filter(|b| b.is_finite());
+        self
+    }
+
+    fn height_limit(&self, ctx: &egui::Context) -> f32 {
+        let bottom = self.viewport.bottom();
+        self.height_bottom.filter(|b| b - self.bounded_anchor(ctx).y >= self.chrome(ctx)).map_or(bottom, |b| b.min(bottom))
     }
 
     /// A newly opened manager starts at its first section. Later frames retain user scrolling.
@@ -856,9 +869,14 @@ impl<'a> Panel<'a> {
             ),
             crate::frame::Side::Left => within(self.anchor.x, viewport.left(), viewport.right() - width),
         };
-        let t = Tokens::get();
-        let chrome = t.form_header_height + t.form_footer_height + t.form_gap_y * 2.0 + self.frame.total_margin().sum().y + gap;
+        let chrome = self.chrome(ctx);
         egui::pos2(x, self.anchor.y.clamp(viewport.top(), (viewport.bottom() - chrome).max(viewport.top())))
+    }
+
+    fn chrome(&self, ctx: &egui::Context) -> f32 {
+        let t = Tokens::get();
+        let gap = super::Container::new(ctx, super::Surface::Feature).gap();
+        t.form_header_height + t.form_footer_height + t.form_gap_y * 2.0 + self.frame.total_margin().sum().y + gap
     }
 
     /// One positioned frame supplies both the outer surface and its footer corners.
@@ -892,7 +910,7 @@ impl<'a> Panel<'a> {
         let margin = frame.total_margin();
         let width = self.width.min(viewport.width().max(0.0));
         let inner_width = (width - margin.sum().x).max(0.0);
-        let height = (viewport.bottom() - anchor.y - gap).max(0.0);
+        let height = (self.height_limit(ctx) - anchor.y - gap).max(0.0);
         // Place the card by its left edge, worked out from the outer width the window is held to.
         // Pivoting on the right edge subtracts the size egui measured last frame, and at a
         // fractional display scale rounding the left edge to a physical pixel changes the next
@@ -1024,7 +1042,7 @@ impl<'a> Panel<'a> {
                 }
                 None
             };
-            let bottom = self.viewport.bottom()
+            let bottom = self.height_limit(ui.ctx())
                 - super::Container::new(ui.ctx(), super::Surface::Feature).gap()
                 - self.frame.inner_margin.bottomf()
                 - self.frame.stroke.width;
@@ -1263,6 +1281,7 @@ pub struct Window<'a> {
     left_slot: bool,
     wrap_actions: bool,
     page_header_in_titlebar: bool,
+    takes_keyboard: bool,
 }
 
 impl<'a> Window<'a> {
@@ -1289,7 +1308,15 @@ impl<'a> Window<'a> {
             left_slot: false,
             wrap_actions: false,
             page_header_in_titlebar: false,
+            takes_keyboard: true,
         }
+    }
+
+    /// A window that appears on its own (an offer after a file opens, a status card) leaves the
+    /// view its keys when it opens; a press on it still takes them (#33290).
+    pub fn leave_keys_to_view(mut self) -> Self {
+        self.takes_keyboard = false;
+        self
     }
 
     /// Pin the card at `align` of the screen, `offset` away (it then no longer moves).
@@ -1390,7 +1417,7 @@ impl<'a> Window<'a> {
         // No footer handles either key, so leave both in the shared input queue.
         self.enter_submits = true;
         self.escape_closes = true;
-        self.actions("", "", None).show(ctx, true, body);
+        self.leave_keys_to_view().actions("", "", None).show(ctx, true, body);
     }
 
     /// Draw shared header, content and optional footer, retaining the caller's IDs.
@@ -1622,20 +1649,68 @@ impl<'a> Window<'a> {
         });
         if let Some(shown) = &shown {
             solidcraft_ui_registry::publish_rect("dialog:window", shown.response.rect);
-            if let Some(before) = before.filter(|state| state.pivot_pos.is_some() && state.size.is_some()) {
-                // `Area::end` re-derived the response around the old centre with the new size;
-                // the card itself drew from the top-left it had, and that is the corner to keep.
-                let rect = shown.response.rect;
-                let top_left = if before.size == Some(rect.size()) { rect.min } else { before.left_top_pos() };
-                if let Some(mut state) = egui::containers::AreaState::load(ctx, self.id) {
-                    state.set_left_top_pos(top_left);
-                    let layer = shown.response.layer_id;
-                    ctx.memory_mut(|mem| mem.areas_mut().set_state(layer, state));
-                }
+            self.track_keyboard(ctx, shown.response.layer_id);
+            if let Some(before) = before.filter(|state| state.pivot_pos.is_some() && state.size.is_some())
+                && let Some(mut state) = egui::containers::AreaState::load(ctx, self.id)
+            {
+                // Area::begin constrained the window and snapped its corner to a pixel.
+                // Area::end kept that pivot but replaced the size. Recover the painted
+                // corner with the previous size so a resize keeps the snap (#33158).
+                let drawn = egui::containers::AreaState { size: before.size, ..state };
+                state.set_left_top_pos(drawn.left_top_pos());
+                let layer = shown.response.layer_id;
+                ctx.memory_mut(|mem| mem.areas_mut().set_state(layer, state));
             }
         }
         shown.and_then(|r| r.inner).unwrap_or((false, super::Action::None))
     }
+
+    /// Whether a system window has the keyboard (#33290): one that just opened or was clicked
+    /// last, shown this frame or the one before (the view's keys may run before it draws).
+    pub fn holds_keyboard(ctx: &egui::Context) -> bool {
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data(|d| d.get_temp::<KeyboardOwner>(keyboard_owner_key())).is_some_and(|owner| owner.frame + 1 >= frame)
+    }
+
+    /// A window takes the keyboard when it opens or is pressed; a press on a panel or the view
+    /// behind it (egui's background layers) gives the keys back.
+    fn track_keyboard(&self, ctx: &egui::Context, layer: egui::LayerId) {
+        let frame = ctx.cumulative_frame_nr();
+        let seen = self.id.with("sc_keyboard_seen");
+        let opened = ctx.data(|d| d.get_temp::<u64>(seen)).is_none_or(|last| last + 1 < frame);
+        // egui forgets `press_origin` when the release comes in the same frame (a quick tap), so
+        // the press event's own position is the one to read.
+        let pressed = ctx.input(|i| {
+            i.events.iter().find_map(|event| match event {
+                egui::Event::PointerButton { pos, pressed: true, .. } => Some(*pos),
+                _ => None,
+            })
+        });
+        let pressed_layer = pressed.and_then(|at| ctx.layer_id_at(at));
+        let key = keyboard_owner_key();
+        ctx.data_mut(|d| {
+            d.insert_temp(seen, frame);
+            let mine = d.get_temp::<KeyboardOwner>(key).is_some_and(|owner| owner.id == self.id);
+            if (opened && self.takes_keyboard) || pressed_layer == Some(layer) {
+                d.insert_temp(key, KeyboardOwner { id: self.id, frame });
+            } else if mine && pressed.is_some() && pressed_layer.is_none_or(|l| l.order == egui::Order::Background) {
+                d.remove::<KeyboardOwner>(key);
+            } else if mine {
+                d.insert_temp(key, KeyboardOwner { id: self.id, frame });
+            }
+        });
+    }
+}
+
+/// The system window that has the keyboard, and the last frame it was shown.
+#[derive(Clone, Copy)]
+struct KeyboardOwner {
+    id: egui::Id,
+    frame: u64,
+}
+
+fn keyboard_owner_key() -> egui::Id {
+    egui::Id::unique("sc_window_keyboard_owner")
 }
 
 /// A page's icon, translated label key, stable handle and draw callback.
