@@ -2475,8 +2475,9 @@ fn nurb_part_mut(c: &mut Curve) -> Result<Option<&mut BSplineCurve>> {
 /// and moves knots within it, with no bound on the change (a rail's corner there is cut
 /// off). A union with knots the B-spline knot fix-up would merge or spread
 /// ([`knots_fixup_would_move`] at `EFF_ZERO_PARAM`) cannot hold every curve's knots, so it
-/// is refused: any merge of them moves a knot under its curve, by as much as that changes
-/// the curve. The curves are replaced only once all three are made and accepted.
+/// is refused ([`TraceFailure::KnotUnionTooClose`], with the two knots): any merge of them
+/// moves a knot under its curve, by as much as that changes the curve. The curves are
+/// replaced only once all three are made and accepted.
 fn synchronize_section_curves(curves: [&mut BSplineCurve; 3]) -> Result<()> {
     let mut nurbs = curves
         .iter()
@@ -2484,11 +2485,9 @@ fn synchronize_section_curves(curves: [&mut BSplineCurve; 3]) -> Result<()> {
         .collect::<Result<Vec<NurbCurve>>>()?;
     make_compatible_exact(&mut nurbs)?;
     for n in &nurbs {
-        if knots_fixup_would_move(n.knots(), EFF_ZERO_PARAM).is_some() {
-            return Err(SolidError::invalid_input(
-                OP_CIRC,
-                "the rails' knot union has knots closer than the kernel's zero for parameters",
-            ));
+        if let Some(knots) = knots_fixup_would_move(n.knots(), EFF_ZERO_PARAM) {
+            let cause = TraceFailure::KnotUnionTooClose { knots };
+            return Err(SolidError::blend_trace(OP_CIRC, cause));
         }
     }
     for (c, n) in curves.into_iter().zip(&nurbs) {
@@ -3564,8 +3563,10 @@ impl CircularCrossSectionFsg {
     ///
     /// # Errors
     ///
-    /// `SM_ERR` for a zero radius, a zero or straight arc angle, too few sections, or
-    /// a knot insertion that adds no knot; `SM_ERR_INVALID_INPUT` from `Unitize`; those
+    /// `SM_ERR` for a zero radius, a zero or straight arc angle, too few sections, a
+    /// knot insertion that adds no knot, or curves whose knot union has knots too close
+    /// for a B-spline to keep ([`TraceFailure::KnotUnionTooClose`], before any curve is
+    /// edited); `SM_ERR_INVALID_INPUT` from `Unitize`; those
     /// of the curve and surface constructions; [`SolidError::InvalidInput`] where
     /// upstream indexes past its cross sections (a second pass for a ruled or revolved
     /// surface), and for an `approx_tol_3d` that is not finite (before either rail is
@@ -4511,8 +4512,9 @@ mod tests {
 
     /// Rails cornered at knots 0.75 and 0.75 + 1e-9, closer than `EFF_ZERO_PARAM`: no
     /// knot vector a B-spline keeps holds both, and merging them would move a corner knot
-    /// under its rail. The synchronisation is refused, and both rails and the centre line
-    /// stay as they were. (Control: `section_sync_keeps_rail_corners_at_close_end_knots`,
+    /// under its rail. The synchronisation is refused with the typed cause naming both
+    /// knots and the generator's status `SM_ERR`, and both rails and the centre line stay
+    /// as they were. (Control: `section_sync_keeps_rail_corners_at_close_end_knots`,
     /// corners 1e-7 apart, are both kept.)
     #[test]
     fn section_sync_refuses_corner_knots_closer_than_the_parameter_zero() {
@@ -4525,10 +4527,47 @@ mod tests {
         let err = CircularCrossSectionFsg::default()
             .create_surface_from_curves(&k, &mut center, &mut a, &mut b, 1e-4, false)
             .unwrap_err();
-        let reason = "the rails' knot union has knots closer than the kernel's zero for parameters";
-        assert_eq!(err, SolidError::invalid_input(OP_CIRC, reason));
+        let cause = TraceFailure::KnotUnionTooClose {
+            knots: [0.75, 0.75 + 1e-9],
+        };
+        assert_eq!(err, SolidError::blend_trace(OP_CIRC, cause));
+        assert_eq!(
+            err.blend_failure(),
+            Some(&crate::error::blend::BlendFailure::Trace(cause))
+        );
+        assert_eq!(err.kind(), crate::error::ErrorKind::InvalidInput);
+        assert_eq!(err.sm_status(), Some(crate::error::SM_ERR));
         assert_eq!([&a, &b].map(|r| r.nurb_ref().unwrap().clone()), before);
         let centre = nurb_part_mut(&mut center).unwrap().unwrap();
+        assert_eq!(centre.nurb_ref().unwrap(), &centre_before);
+    }
+
+    /// The solver's entry to the generator (`create_surface`, through
+    /// `create_surface_of_sections`) passes the refused knot union on as its typed cause,
+    /// unwrapped, and hands back the solver's rails and centre line as they were.
+    #[test]
+    fn section_sync_refusal_reaches_the_solver_typed_with_its_curves_kept() {
+        let k = Kernel::default();
+        let (mut a, mut b) = (cornered_rail(0.75, 0.), cornered_rail(0.75 + 1e-9, 1.));
+        let before = [&a, &b].map(|r| r.nurb_ref().unwrap().clone());
+        let mut centre = line(p(0., 0., 0.), p(1., 0.5, 0.5));
+        let centre_before = centre.nurb_ref().unwrap().clone();
+        let err = CircularCrossSectionFsg::default()
+            .create_surface(
+                &k,
+                1e-4,
+                FilletSolverType::ConstRadius,
+                &mut centre,
+                &mut a,
+                &mut b,
+            )
+            .unwrap_err();
+        let cause = TraceFailure::KnotUnionTooClose {
+            knots: [0.75, 0.75 + 1e-9],
+        };
+        assert_eq!(err, SolidError::blend_trace(OP_CIRC, cause));
+        assert_eq!(err.sm_status(), Some(crate::error::SM_ERR));
+        assert_eq!([&a, &b].map(|r| r.nurb_ref().unwrap().clone()), before);
         assert_eq!(centre.nurb_ref().unwrap(), &centre_before);
     }
 
