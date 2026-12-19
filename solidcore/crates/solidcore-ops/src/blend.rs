@@ -8513,6 +8513,55 @@ fn fillet_variable_impl(
             radii.first().copied().unwrap_or(0.0),
             radii.last().copied().unwrap_or(0.0),
         );
+        // a law linear along a straight edge between planes, built in closed form as its cone
+        // ([`exact_round::cone`]); anything it does not cover, or a result that does not
+        // finish, goes to the fillet session as before
+        if solidcore::blend::exact_round::law_is_linear(degree, knots, radii) {
+            let edge = b.edge(e)?;
+            if let Some(curve) = edge.curve.as_ref() {
+                let lo = curve.evaluate_point(k, edge.interval.min())?;
+                let hi = curve.evaluate_point(k, edge.interval.max())?;
+                let at = |p: solidcore::Point3| [p.x, p.y, p.z];
+                let ends = if reversed {
+                    [(at(lo), r1), (at(hi), r0)]
+                } else {
+                    [(at(lo), r0), (at(hi), r1)]
+                };
+                let tried = crate::attempts::begin("ops.variable.exact_cone");
+                let exact = exact_round::cone_on(k, b, e, ends);
+                let tried = match &exact {
+                    Ok(Some(_)) => Some(tried),
+                    other => {
+                        tried.end_opt(other);
+                        None
+                    }
+                };
+                if let Some((rounded, made)) = exact? {
+                    let finished = finish_under(k, rounded, expect, contract);
+                    if let Some(tried) = tried {
+                        match &finished {
+                            Ok(Ok(_)) => tried.built(),
+                            Ok(Err(e)) => tried.failed(&("finish", e)),
+                            Err(e) => tried.failed(e),
+                        }
+                    }
+                    if let Ok((r, _)) = finished? {
+                        *b = r;
+                        if let Some(log) = k.blend_face_log.as_mut() {
+                            log.sessions.push(
+                                made.into_iter()
+                                    .map(|face| MadeBlendFace {
+                                        face,
+                                        kind: BlendFaceKind::ExactRound,
+                                    })
+                                    .collect(),
+                            );
+                        }
+                        return Ok(Ok(()));
+                    }
+                }
+            }
+        }
         let p = Pass {
             edges: &[e],
             section: Section::Variable(if r0 > r1 { r0 } else { r1 }),

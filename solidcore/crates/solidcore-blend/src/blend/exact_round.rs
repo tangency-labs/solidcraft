@@ -168,6 +168,11 @@ pub struct Round {
     /// The axis's point and the contacts on the start's section, from `a`.
     centre: V3,
     contact: [V3; 2],
+    /// How fast the radius grows along `d` ([`Round::linear`]); 0 for a constant round.
+    slope: f64,
+    /// The axis's point and the contacts on a section of a ball of radius 1, from the edge's
+    /// point there: each section's are these times its radius.
+    unit: [V3; 3],
 }
 
 /// Where a round ends: its section's centre on the axis and its contact on each side.
@@ -225,6 +230,12 @@ impl Round {
         if !(dot(contact[0], m0) > 1e-9 * radius && dot(contact[1], m1) > 1e-9 * radius) {
             return None;
         }
+        let unit_centre = scale(add(n0, n1), -s / (1.0 + cos));
+        let unit = [
+            unit_centre,
+            add(unit_centre, scale(n0, s)),
+            add(unit_centre, scale(n1, s)),
+        ];
         Some(Round {
             radius,
             a,
@@ -233,7 +244,81 @@ impl Round {
             s,
             centre,
             contact,
+            slope: 0.0,
+            unit,
         })
+    }
+
+    /// The round on the straight edge from `a` to `b` between the planes `sides` whose radius
+    /// runs linearly from `radii[0]` at `a` to `radii[1]` at `b` (a variable round of a linear
+    /// law), `None` as for [`Round::new`], where either radius is not a size, and where an
+    /// end's radius is under [`LEAST_END_SHARE`] of the edge's length: such an end is nearly
+    /// the cone's apex, and the fillet session closes it as before (the app's ladder case 007,
+    /// 5 to 0.001 along 60, keeps its 15 edges and 10 vertices so). Equal radii are
+    /// [`Round::new`]'s round.
+    ///
+    /// The ball of radius r(x) on the axis's point over the edge's point x touches each plane at
+    /// the foot of its centre, so the contacts run along straight lines, the rails, as a
+    /// constant round's do; the balls' centres lie on a straight line and their radius grows in
+    /// proportion to the distance along it from the point where it would be 0, the apex. Their
+    /// envelope, the rolling ball's round, is the right circular cone about that line through
+    /// the apex whose half angle α has sin α = dr/ds (s the length along the centres' line),
+    /// and the planes touch it along its lines through the rails ([`cone_face`]).
+    #[must_use]
+    pub fn linear(a: V3, b: V3, sides: [Side<'_>; 2], radii: [f64; 2]) -> Option<Round> {
+        let [r0, r1] = radii;
+        if !(r1 > 0.0 && r1.is_finite()) {
+            return None;
+        }
+        let length = norm(sub(b, a));
+        if r0.min(r1) < LEAST_END_SHARE * length {
+            return None;
+        }
+        let mut round = Round::new(a, b, sides, r0)?;
+        if r0 != r1 {
+            round.slope = (r1 - r0) / length;
+            if !round.slope.is_finite() {
+                return None;
+            }
+        }
+        Some(round)
+    }
+
+    /// The radius over the edge's point nearest `p`.
+    #[must_use]
+    pub fn radius_at(&self, p: V3) -> f64 {
+        if self.slope == 0.0 {
+            return self.radius;
+        }
+        self.radius + self.slope * dot(sub(p, self.a), self.d)
+    }
+
+    /// Whether the radius runs linearly along the edge ([`Round::linear`]), not constant.
+    #[must_use]
+    pub fn varies(&self) -> bool {
+        self.slope != 0.0
+    }
+
+    /// The radius's greatest value between the edge's start and `b`, its end.
+    #[must_use]
+    pub fn greatest_radius(&self, b: V3) -> f64 {
+        self.radius.max(self.radius_at(b))
+    }
+
+    /// The section of the ball over the edge's point `v`: its centre and contacts.
+    fn section_at(&self, v: V3) -> End {
+        if self.slope == 0.0 {
+            return End {
+                centre: add(v, self.centre),
+                contacts: [add(v, self.contact[0]), add(v, self.contact[1])],
+            };
+        }
+        let r = self.radius_at(v);
+        let [c, p0, p1] = self.unit;
+        End {
+            centre: add(v, scale(c, r)),
+            contacts: [add(v, scale(p0, r)), add(v, scale(p1, r))],
+        }
     }
 
     /// Whether the edge is convex (the round takes material away).
@@ -256,16 +341,17 @@ impl Round {
         if !at_most(1.0 - dot(nf, self.d).abs(), SQUARE) {
             return None;
         }
-        Some(End {
-            centre: add(v, self.centre),
-            contacts: [add(v, self.contact[0]), add(v, self.contact[1])],
-        })
+        Some(self.section_at(v))
     }
 
     /// The round's end at a corner's ball centred at `ball`, `None` where the ball's centre is
     /// not on the round's axis.
     #[must_use]
     pub fn corner_end(&self, ball: V3) -> Option<End> {
+        // a corner's ball is one radius: a round whose radius varies ends square only
+        if self.varies() {
+            return None;
+        }
         let off = sub(ball, add(self.a, self.centre));
         let across = sub(off, scale(self.d, dot(off, self.d)));
         if norm(across) > 1e-9 * self.radius.max(1.0) {
@@ -302,8 +388,9 @@ impl Round {
     pub fn reach_points(&self, b: V3) -> Vec<V3> {
         let mut points = vec![self.a, b];
         for at in [self.a, b] {
-            points.push(add(at, self.centre));
-            points.extend(self.contact.iter().map(|c| add(at, *c)));
+            let section = self.section_at(at);
+            points.push(section.centre);
+            points.extend(section.contacts);
         }
         points
     }
@@ -645,6 +732,173 @@ pub fn arc(centre: V3, radius: f64, p0: V3, p1: V3) -> Option<(Curve, Curve)> {
     ))
 }
 
+/// A round of a radius that varies ([`Round::linear`]) as its cone: its apex (the edge's point
+/// where the radius would be 0), its axis (the balls' centres' line, unit, toward the larger
+/// radius) and the cosine squared of its half angle.
+#[derive(Clone, Copy, Debug)]
+struct ConeOf {
+    apex: V3,
+    axis: V3,
+    cos2: f64,
+}
+
+impl Round {
+    /// The cone of a round whose radius varies, `None` for a constant one or where the balls
+    /// grow as fast as their centres move apart (no envelope: each ball holds the next).
+    fn cone(&self) -> Option<ConeOf> {
+        if !self.varies() {
+            return None;
+        }
+        let [c, _, _] = self.unit;
+        // the centres' line: a + d x + c r(x); along it r grows by `slope` per x
+        let along = add(self.d, scale(c, self.slope));
+        let speed = norm(along);
+        let sin = self.slope / speed;
+        let cos2 = 1.0 - sin * sin;
+        if !(exceeds(cos2, 1e-12) && cos2.is_finite()) {
+            return None;
+        }
+        let axis = scale(along, self.slope.signum() / speed);
+        let apex = add(self.a, scale(self.d, -self.radius / self.slope));
+        Some(ConeOf { apex, axis, cos2 })
+    }
+
+    /// The section of the round by the plane through `end`'s contacts `p0` and `p1` square to
+    /// the edge, from `p0` to `p1`: its curve (a circle's arc for a constant round, an
+    /// ellipse's for a cone) and its rational quadratic form over [0, 1] ([`arc`]).
+    ///
+    /// The cone's section is the ellipse that touches each plane's line in the end plane at its
+    /// contact (the cone touches the plane along the line through it), so its one rational
+    /// quadratic span has the edge's point there, where those lines cross, for its middle
+    /// control point; its weight is `s / (1 - s)`, `s` how far from the chord's middle toward
+    /// that point the curve's middle (its shoulder) lies, found on the cone (Piegl & Tiller,
+    /// §7.3: the shoulder of a conic of weight w is that share w / (1 + w) of the way).
+    #[must_use]
+    pub fn section(&self, end: &End, p0: V3, p1: V3) -> Option<(Curve, Curve)> {
+        let Some(cone) = self.cone() else {
+            return arc(end.centre, self.radius, p0, p1);
+        };
+        let v = add(self.a, scale(self.d, dot(sub(end.centre, self.a), self.d)));
+        let w = cone.shoulder_weight(p0, p1, v)?;
+        let ellipse = cone.ellipse(v, self.d, [p0, p1])?;
+        let h = |p: V3, w: f64| [p[0] * w, p[1] * w, p[2] * w, w];
+        Some((
+            ellipse,
+            Curve::RationalSpline {
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                homogeneous: vec![h(p0, 1.0), h(v, w), h(p1, 1.0)],
+            },
+        ))
+    }
+}
+
+impl ConeOf {
+    /// `((x - apex) . axis)^2 - cos^2 |x - apex|^2`, as a quadratic in t along `p + t q`
+    /// (`p` from the apex): its coefficients of t^2, t and 1. Positive inside the cone.
+    fn along(&self, p: V3, q: V3) -> [f64; 3] {
+        let (pu, qu) = (dot(p, self.axis), dot(q, self.axis));
+        [
+            qu * qu - self.cos2 * dot(q, q),
+            2.0 * (pu * qu - self.cos2 * dot(p, q)),
+            pu * pu - self.cos2 * dot(p, p),
+        ]
+    }
+
+    /// The weight of the section's rational quadratic from `p0` to `p1` with its middle
+    /// control point at `v`: where the cone crosses the segment from the chord's middle to
+    /// `v`, the share `s` of the way, gives `s / (1 - s)`. `None` where it does not cross it
+    /// once.
+    fn shoulder_weight(&self, p0: V3, p1: V3, v: V3) -> Option<f64> {
+        let m = scale(add(p0, p1), 0.5);
+        let [a, b, c] = self.along(sub(m, self.apex), sub(v, m));
+        // the chord's middle inside the cone, the edge's point outside it
+        if !(exceeds(c, 0.0) && exceeds(0.0, a + b + c)) {
+            return None;
+        }
+        let disc = b * b - 4.0 * a * c;
+        if !exceeds(disc, 0.0) {
+            return None;
+        }
+        // the root in (0, 1): the one where the sign changes from c's
+        let q = -0.5 * (b + b.signum() * disc.sqrt());
+        let roots = [q / a, c / q];
+        let s = roots
+            .into_iter()
+            .find(|t| exceeds(*t, 0.0) && exceeds(1.0, *t))?;
+        let w = s / (1.0 - s);
+        (w.is_finite() && exceeds(w, 0.0)).then_some(w)
+    }
+
+    /// The ellipse the cone cuts from the plane through `v` square to `d`: its centre, its
+    /// axes and radii, worked out from the cone's quadratic in two axes of the plane, its
+    /// frame turned so that the arc from `arc[0]` to `arc[1]` (less than a half turn) runs
+    /// anticlockwise about `x × y`, as a conic's NURBS form runs round it.
+    fn ellipse(&self, v: V3, d: V3, arc: [V3; 2]) -> Option<Curve> {
+        // two axes of the plane
+        let seed = if d[0].abs() < 0.9 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let e1 = unit(sub(seed, scale(d, dot(seed, d))))?;
+        let e2 = cross(d, e1);
+        // x = v + x1 e1 + x2 e2: Q(x) = x^T M x + 2 g . x + k, negative inside the cone
+        let w = sub(v, self.apex);
+        let (wu, u1, u2) = (dot(w, self.axis), dot(e1, self.axis), dot(e2, self.axis));
+        let c2 = self.cos2;
+        let m = [[c2 - u1 * u1, -u1 * u2], [-u1 * u2, c2 - u2 * u2]];
+        let g = [c2 * dot(w, e1) - wu * u1, c2 * dot(w, e2) - wu * u2];
+        let k = c2 * dot(w, w) - wu * wu;
+        let det = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+        if !exceeds(det, 0.0) || !exceeds(m[0][0], 0.0) {
+            return None;
+        }
+        let x0 = [
+            -(m[1][1] * g[0] - m[0][1] * g[1]) / det,
+            -(m[0][0] * g[1] - m[1][0] * g[0]) / det,
+        ];
+        let k0 = k + g[0] * x0[0] + g[1] * x0[1];
+        if !exceeds(0.0, k0) {
+            return None;
+        }
+        // the eigenvalues of M, the larger one's direction first: (x - x0)^T M (x - x0) = -k0
+        let half_trace = 0.5 * (m[0][0] + m[1][1]);
+        let gap = det::hypot(0.5 * (m[0][0] - m[1][1]), m[0][1]);
+        let (big, small) = (half_trace + gap, half_trace - gap);
+        if !exceeds(small, 0.0) {
+            return None;
+        }
+        let dir = if m[0][1].abs() > 1e-300 {
+            [big - m[1][1], m[0][1]]
+        } else if m[0][0] >= m[1][1] {
+            [1.0, 0.0]
+        } else {
+            [0.0, 1.0]
+        };
+        // the minor axis along the larger eigenvalue's direction: the major axis is square to it
+        let minor = unit(add(scale(e1, dir[0]), scale(e2, dir[1])))?;
+        let major = cross(d, minor);
+        let centre = add(v, add(scale(e1, x0[0]), scale(e2, x0[1])));
+        let [p0, p1] = arc;
+        let turn = dot(cross(sub(p0, centre), sub(p1, centre)), cross(major, minor));
+        let minor = if exceeds(turn, 0.0) {
+            minor
+        } else if exceeds(0.0, turn) {
+            scale(minor, -1.0)
+        } else {
+            return None;
+        };
+        Some(Curve::Ellipse {
+            frame: Frame {
+                origin: centre,
+                x_axis: major,
+                y_axis: minor,
+            },
+            radii: [(-k0 / small).sqrt(), (-k0 / big).sqrt()],
+        })
+    }
+}
+
 /// A round's face: its cylinder and the net it is parameterised on (u along the section's arc,
 /// v along the edge in its contact lines' parameter), its domain, its contact lines and the
 /// pcurves of its loop.
@@ -675,6 +929,9 @@ pub struct RoundFace {
 /// of them are open ends (on a plane square to the edge, [`Round::open_end`]).
 #[must_use]
 pub fn round_face(round: &Round, ends: [&End; 2], open: [bool; 2]) -> Option<RoundFace> {
+    if round.varies() {
+        return cone_face(round, ends, open);
+    }
     let [e0, e1] = ends;
     let [p0, p1] = e0.contacts;
     let c0 = e0.centre;
@@ -743,6 +1000,299 @@ pub fn round_face(round: &Round, ends: [&End; 2], open: [bool; 2]) -> Option<Rou
             line2([t0, t1], [ua, t0], [ua, t1]),
             line2([t0, t1], [ub, t0], [ub, t1]),
         ],
+    })
+}
+
+/// The face of a round whose radius varies ([`Round::linear`]) between its open ends `ends`
+/// (square on a plane, at the edge's start and end): a piece of its cone, as [`round_face`]'s
+/// is of its cylinder. `None` unless both ends are open.
+///
+/// The net is in the cone's own parametrisation, so that the cone label proves on it: u along
+/// its circles square to its axis, as a circle's rational quadratic arc (end weights 1, the
+/// middle the cosine of half its turn), between the two contact lines, which are lines of the
+/// cone through its apex (each ball touches a face along one); v along those lines, in
+/// proportion to the height along the axis, from the lowest to the highest point of the
+/// face's two end arcs. Each row is the start's end arc seen from the apex (a central
+/// projection takes a conic's rational quadratic arc to one with weights `w eta`, `eta` each
+/// control point's height), its weights made symmetric by a change of its parameter
+/// `s -> u = s / (lambda (1 - s) + s)`, `lambda = sqrt(a0 / a2)` for weights `a`.
+///
+/// The ends are plane sections of the cone (ellipse arcs, [`Round::section`]), so the face is
+/// trimmed by them: each end arc's pcurve, at the arc's own parameter `s`, is that change of
+/// parameter for u and its height for v, the rational cubic `[u W D, v W D, W D]` (`W` the
+/// arc's weight, `D = mu0 (1 - s) + mu1 s` the change's denominator). Each contact line's
+/// pcurve is a line of constant u.
+fn cone_face(round: &Round, ends: [&End; 2], open: [bool; 2]) -> Option<RoundFace> {
+    if open != [true, true] {
+        return None;
+    }
+    let cone = round.cone()?;
+    let [e0, e1] = ends;
+    let [p0, p1] = e0.contacts;
+    let c0 = e0.centre;
+    let length = dot(sub(e1.centre, c0), round.d);
+    if !exceeds(length, 0.0) {
+        return None;
+    }
+    // the contact lines' parameter: the edge between the ends, run on half its length past
+    // each end, as [`round_face`]'s are
+    let (t0, t1) = (0.25, 0.75);
+    let line = |a: V3, b: V3| {
+        let step = scale(sub(b, a), 1.0 / (t1 - t0));
+        Curve::Line {
+            start: sub(a, scale(step, t0)),
+            end: add(b, scale(step, 1.0 - t1)),
+        }
+    };
+    let lines = [
+        line(e0.contacts[0], e1.contacts[0]),
+        line(e0.contacts[1], e1.contacts[1]),
+    ];
+    // v runs along the edge (up the cone's axis, toward the larger radius, where `sense` is
+    // 1; down it where the radius falls along the edge, -1); u runs from the side where the
+    // natural normal, du x dv, points away from the axis
+    let sense = if exceeds(dot(cone.axis, round.d), 0.0) {
+        1.0
+    } else {
+        -1.0
+    };
+    let along = scale(cone.axis, sense);
+    let toward1 = sub(p1, p0);
+    let u0_side = usize::from(!exceeds(dot(cross(toward1, along), sub(p0, c0)), 0.0));
+    let u_of_side = |side: usize| if side == u0_side { 0.0 } else { 1.0 };
+    let height = |p: V3| dot(sub(p, cone.apex), cone.axis);
+    // the cone's circles about its axis: at height h, centre apex + h axis; the frame (e1, e2)
+    // in their plane from side u0_side's contact toward the other's, the turn between them
+    let off = |p: V3| {
+        let h = height(p);
+        sub(p, add(cone.apex, scale(cone.axis, h)))
+    };
+    let first = off(*e0.contacts.get(u0_side)?);
+    let second = off(*e0.contacts.get(1 - u0_side)?);
+    let ax1 = unit(first)?;
+    let ax2 = unit(sub(second, scale(ax1, dot(second, ax1))))?;
+    let turn = det::atan2(dot(second, ax2), dot(second, ax1));
+    if !(exceeds(turn, 0.0) && exceeds(core::f64::consts::PI, turn)) {
+        return None;
+    }
+    // the kernel's spans of a circle's arc: one under 91 degrees, two under 181
+    let spans: usize = if turn.to_degrees() < 91.0 { 1 } else { 2 };
+    let slope = norm(first) / height(*e0.contacts.get(u0_side)?);
+    let angle_of = |p: V3| {
+        let o = off(p);
+        det::atan2(dot(o, ax2), dot(o, ax1))
+    };
+    // each end's arc as the face's loop runs it (the start's the way u does, the end's back),
+    // as homogeneous control points [w p, w]
+    let arc_of = |end: &End, side: usize| -> Option<[[f64; 4]; 3]> {
+        let (a, b) = (*end.contacts.get(side)?, *end.contacts.get(1 - side)?);
+        let Curve::RationalSpline { homogeneous, .. } = round.section(end, a, b)?.1 else {
+            return None;
+        };
+        let [h0, h1, h2] = homogeneous.as_slice() else {
+            return None;
+        };
+        Some([*h0, *h1, *h2])
+    };
+    let other = 1 - u0_side;
+    let arcs3 = [arc_of(e0, u0_side)?, arc_of(e1, other)?];
+    let point = |h: &[f64; 4]| -> Option<V3> {
+        exceeds(h[3], 0.0).then(|| [h[0] / h[3], h[1] / h[3], h[2] / h[3]])
+    };
+    // the net's reach along the edge: the end arcs' control points' (the arcs lie in their
+    // hulls), as signed heights `sense h`
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for arc in &arcs3 {
+        for h in arc {
+            let z = height(point(h)?);
+            if !exceeds(z, 0.0) {
+                return None;
+            }
+            lo = lo.min(sense * z);
+            hi = hi.max(sense * z);
+        }
+    }
+    if !exceeds(hi - lo, 0.0) {
+        return None;
+    }
+    let v_of = |h: f64| (sense * h - lo) / (hi - lo);
+    // the rows: the circle's arc at heights lo and hi in `spans` equal spans, each a circle's
+    // rational quadratic (end weights 1, the middle the cosine of half its turn)
+    let step = turn / spans as f64;
+    let middle = det::cos(0.5 * step);
+    let at = |h: f64, angle: f64, reach: f64| -> V3 {
+        let r = slope * h * reach;
+        add(
+            add(cone.apex, scale(cone.axis, h)),
+            add(
+                scale(ax1, r * det::cos(angle)),
+                scale(ax2, r * det::sin(angle)),
+            ),
+        )
+    };
+    let mut homogeneous: Vec<Vec<[f64; 4]>> = Vec::new();
+    for i in 0..=2 * spans {
+        let angle = step * 0.5 * i as f64;
+        let (reach, w) = if i % 2 == 1 {
+            (1.0 / middle, middle)
+        } else {
+            (1.0, 1.0)
+        };
+        homogeneous.push(
+            [lo, hi]
+                .iter()
+                .map(|&m| {
+                    let p = at(sense * m, angle, reach);
+                    [p[0] * w, p[1] * w, p[2] * w, w]
+                })
+                .collect(),
+        );
+    }
+    let mut u_knots = vec![0.0, 0.0, 0.0];
+    for i in 1..spans {
+        let k = i as f64 / spans as f64;
+        u_knots.extend([k, k]);
+    }
+    u_knots.extend([1.0, 1.0, 1.0]);
+    let net = Surface::RationalSpline {
+        u_knots,
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        homogeneous,
+    };
+    // each end arc's pcurve: the arc cut where it crosses the rows' span ends (seen from the
+    // apex), each piece taken to its span's parameter by a change of its own parameter (linear
+    // [D] times its quadratic weight [W], in Bernstein form), v its height
+    let times = |l: [f64; 2], q: [f64; 3]| -> [f64; 4] {
+        [
+            l[0] * q[0],
+            (2.0 * l[0] * q[1] + l[1] * q[0]) / 3.0,
+            (l[0] * q[2] + 2.0 * l[1] * q[1]) / 3.0,
+            l[1] * q[2],
+        ]
+    };
+    let mix = |a: [f64; 4], b: [f64; 4], t: f64| -> [f64; 4] {
+        [
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+            a[3] + (b[3] - a[3]) * t,
+        ]
+    };
+    let eval = |h: &[[f64; 4]; 3], t: f64| -> Option<V3> {
+        let a = mix(h[0], h[1], t);
+        let b = mix(h[1], h[2], t);
+        point(&mix(a, b, t))
+    };
+    let pcurve = |h: &[[f64; 4]; 3], u_start: f64| -> Option<Curve2> {
+        // the arc's parameters where it crosses a span's end, in its order
+        let backward = u_start > 0.5;
+        let mut cuts = vec![0.0];
+        for i in 1..spans {
+            let target = step * i as f64;
+            let (mut a, mut b) = (0.0, 1.0);
+            for _ in 0..80 {
+                let m = 0.5 * (a + b);
+                let past = angle_of(eval(h, m)?) > target;
+                if past == backward {
+                    a = m;
+                } else {
+                    b = m;
+                }
+            }
+            cuts.push(0.5 * (a + b));
+        }
+        cuts.push(1.0);
+        // its pieces, cut in turn
+        let mut rest = *h;
+        let mut done = 0.0;
+        let mut knots = vec![0.0; 4];
+        let mut points: Vec<[f64; 3]> = Vec::new();
+        for (k, pair) in cuts.windows(2).enumerate() {
+            let [_, b] = *pair else {
+                return None;
+            };
+            let tau = (b - done) / (1.0 - done);
+            let piece = if k + 1 == spans {
+                rest
+            } else {
+                let a01 = mix(rest[0], rest[1], tau);
+                let a12 = mix(rest[1], rest[2], tau);
+                let mid = mix(a01, a12, tau);
+                let left = [rest[0], a01, mid];
+                rest = [mid, a12, rest[2]];
+                left
+            };
+            done = b;
+            let w = [piece[0][3], piece[1][3], piece[2][3]];
+            let q = [point(&piece[0])?, point(&piece[1])?, point(&piece[2])?];
+            let a0 = w[0] * height(q[0]);
+            let a2 = w[2] * height(q[2]);
+            let mu0 = (a0 / a2).sqrt();
+            if !(mu0.is_finite() && exceeds(mu0, 0.0)) {
+                return None;
+            }
+            let span = if backward { spans - 1 - k } else { k };
+            let (u_lo, u_hi) = (span as f64 / spans as f64, (span + 1) as f64 / spans as f64);
+            let (ua, ub) = if backward { (u_hi, u_lo) } else { (u_lo, u_hi) };
+            let vw = [
+                w[0] * v_of(height(q[0])),
+                w[1] * v_of(height(q[1])),
+                w[2] * v_of(height(q[2])),
+            ];
+            let weight = times([mu0, 1.0], w);
+            let u = times([ua * mu0, ub], w);
+            let v = times([mu0, 1.0], vw);
+            let start = usize::from(k > 0);
+            for ((uc, vc), wc) in u.iter().zip(&v).zip(&weight).skip(start) {
+                points.push([*uc, *vc, *wc]);
+            }
+            knots.extend([b, b, b]);
+        }
+        // (the last knot's multiplicity is 4)
+        knots.push(1.0);
+        Some(Curve2::RationalSpline {
+            knots,
+            homogeneous: points,
+        })
+    };
+    let arcs = [pcurve(&arcs3[0], 0.0)?, pcurve(&arcs3[1], 1.0)?];
+    let contact = |side: usize| -> Option<Curve2> {
+        Some(Curve2::Spline {
+            knots: vec![t0, t0, t1, t1],
+            points: vec![
+                [u_of_side(side), v_of(height(*e0.contacts.get(side)?))],
+                [u_of_side(side), v_of(height(*e1.contacts.get(side)?))],
+            ],
+        })
+    };
+    // the label: its axis z along the edge (as v runs), its origin the start's ball's centre,
+    // x toward u = 0 (u runs anticlockwise about z)
+    let z = along;
+    let q0 = *e0.contacts.get(u0_side)?;
+    let offset = sub(q0, c0);
+    let x = unit(sub(offset, scale(z, dot(offset, z))))?;
+    let y = cross(z, x);
+    let r_start = norm(sub(p0, c0));
+    let cos = cone.cos2.sqrt();
+    // the radius grows along z where the cone's axis runs along it
+    let sin = (1.0 - cone.cos2).sqrt() * sense;
+    Some(RoundFace {
+        label: Surface::Cone {
+            frame: Frame {
+                origin: c0,
+                x_axis: x,
+                y_axis: y,
+            },
+            radius_at_origin: r_start / cos,
+            half_angle: det::atan2(sin, cos),
+        },
+        net,
+        domain: [[0.0, 1.0], [0.0, 1.0]],
+        u0_side,
+        lines,
+        interval: [t0, t1],
+        arcs,
+        contacts: [contact(0)?, contact(1)?],
     })
 }
 
@@ -1170,7 +1720,12 @@ pub fn plane_pcurve(
                 vec![a, b],
             ))
         }
-        (Curve::Circle { .. }, Some(Curve::RationalSpline { knots, homogeneous })) => {
+        // an arc's or (a cone's end) an ellipse's rational form in the plane: its homogeneous
+        // control points in the plane's (u, v), the same curve
+        (
+            Curve::Circle { .. } | Curve::Ellipse { .. },
+            Some(Curve::RationalSpline { knots, homogeneous }),
+        ) => {
             let mut h = Vec::new();
             let mut pts = Vec::new();
             for c in homogeneous {
@@ -1255,9 +1810,10 @@ pub fn plane_loops_hold(
                     plane.uv(add(*start, scale(dir, hi)))?,
                 ])
             }
-            (Curve::Circle { .. }, Some(Curve::RationalSpline { knots, homogeneous }))
-                if e.changed && e.interval == [0.0, 1.0] =>
-            {
+            (
+                Curve::Circle { .. } | Curve::Ellipse { .. },
+                Some(Curve::RationalSpline { knots, homogeneous }),
+            ) if e.changed && e.interval == [0.0, 1.0] => {
                 let mut path = Vec::new();
                 for i in 0..=32 {
                     path.push(plane.uv(arc_point(knots, homogeneous, f64::from(i) / 32.0)?)?);
@@ -1452,6 +2008,40 @@ pub fn bounds(points: &[V3]) -> Option<Bounds> {
         }
     }
     lo.iter().all(|x| x.is_finite()).then_some([lo, hi])
+}
+
+/// The least end radius of a linear round's cone ([`Round::linear`]), as a share of its
+/// edge's length.
+pub const LEAST_END_SHARE: f64 = 1.0e-3;
+
+/// The largest extent of `points`' box along an axis, at least 1 (a size for tolerances that
+/// scale with a part); 1 for no points or a point not finite.
+#[must_use]
+pub fn size_of(points: &[V3]) -> f64 {
+    bounds(points).map_or(1.0, |[lo, hi]| {
+        lo.iter().zip(hi).map(|(l, h)| h - l).fold(1.0, f64::max)
+    })
+}
+
+/// Whether the clamped B-spline radius law of `degree`, `knots` and control radii `radii`
+/// runs linearly from its first radius to its last: each control radius on that line at its
+/// Greville abscissa, where a B-spline reproduces a linear function (its linear precision),
+/// to `1e-12` of the largest radius.
+#[must_use]
+pub fn law_is_linear(degree: usize, knots: &[f64], radii: &[f64]) -> bool {
+    let (Some(&first), Some(&last)) = (radii.first(), radii.last()) else {
+        return false;
+    };
+    if degree == 0 || knots.len() != radii.len() + degree + 1 {
+        return false;
+    }
+    let size = radii.iter().fold(0.0f64, |m, r| m.max(r.abs()));
+    radii.iter().enumerate().all(|(i, &r)| {
+        let g = knots
+            .get(i + 1..=i + degree)
+            .map_or(f64::NAN, |k| k.iter().sum::<f64>() / degree as f64);
+        (r - (first + (last - first) * g)).abs() <= 1e-12 * size
+    })
 }
 
 /// Whether two boxes come within `margin` of each other.

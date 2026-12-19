@@ -4453,10 +4453,12 @@ fn a_variable_round_runs_from_its_start() {
 /// The round takes no less than the constant round of its smallest radius and no more than that
 /// of its largest on the same edge: between two planes the region a ball of radius r cuts off
 /// at the edge grows with r. The body has the upright boss's faces, edges and vertices; the round
-/// is one face, which carries the round's definition as the upright boss's round does: a law
-/// that runs out to nothing past the edge's foot (the plate's cases, and 2 to 0 alone) leaves
-/// the upright round a skin held to the tolerance (#15256) without its definition too (that is
-/// tangency-labs/solidcraft#15657), while 2 to 1 alone stays positive and keeps it.
+/// is one face, which carries the round's definition where the law stays positive: a law that
+/// runs out to nothing past the edge's foot (the plate's cases, and 2 to 0 alone) leaves the
+/// round a skin held to the tolerance (#15256) without its definition (that is
+/// tangency-labs/solidcraft#15657), while 2 to 1 alone stays positive and keeps it. (The upright
+/// boss's own round compared to this before; a linear round between planes is now its cone
+/// where the cone covers it, T-5031, so the rule is stated for the drafted one.)
 #[test]
 fn a_variable_round_on_a_drafted_boss_s_upright_edge_builds() {
     use solidcore_ops::{boolean::boolean, BooleanOp};
@@ -4555,9 +4557,13 @@ fn a_variable_round_on_a_drafted_boss_s_upright_edge_builds() {
             removed > least && removed < most,
             "{case}: removed {removed}, not between {least} and {most}"
         );
-        let (_, upright, upright_counts) = round(0.0, plate, end);
+        let (_, _, upright_counts) = round(0.0, plate, end);
         assert_eq!(defined.len(), 1, "{case}: the round's faces");
-        assert_eq!(defined, upright, "{case}: the round's definition");
+        // the drafted round carries its definition where its law stays positive past the
+        // edge's foot (2 to 1 alone), as the upright one did before a linear round between
+        // planes was built as its cone (which the upright one now is where it is covered)
+        let keeps = !plate && end > 0.0;
+        assert_eq!(defined, vec![keeps], "{case}: the round's definition");
         assert_eq!(counts, upright_counts, "{case}: faces, edges, vertices");
     }
 }
@@ -4570,7 +4576,9 @@ fn a_variable_round_on_a_drafted_boss_s_upright_edge_builds() {
 /// 10 s at opt 3), its net 23 inner knots along the round; now 3 and 66 (0.6 s), and 1.
 /// The net is the balls' envelope within its certified bound wherever sampled (its distance
 /// from the law's balls, measured without the certificate: 1.6e-14, the bound 3.2e-6), and
-/// the body is sound.
+/// the body is sound. (T-5031: a linear law between planes is now built as its cone, with no
+/// net; the law here is two linear pieces, 2 to 4 to 5, so the round is two nets, each its
+/// side's balls' envelope, 1.6e-14 and 1.7e-14 off them against bounds 1.0e-8 and 2.4e-10.)
 #[test]
 fn a_variable_round_s_net_is_certified_on_wide_pieces() {
     all_fixes();
@@ -4578,7 +4586,17 @@ fn a_variable_round_s_net_is_certified_on_wide_pieces() {
     let (from, middle) = ([10.0, 0.0, 30.0], [10.0, 10.0, 30.0]);
     let e = edge_at(&b, middle);
     let start = vertex_at(&b, from);
-    fillet_variable(&b, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 5.0]).unwrap();
+    // a law of two linear pieces, 2 to 4 to 5 (r = 2 + 4 y, then 3 + 2 y): a linear one
+    // between planes is built as its cone, which leaves no procedural net
+    fillet_variable(
+        &b,
+        e,
+        start,
+        1,
+        &[0.0, 0.0, 0.5, 1.0, 1.0],
+        &[2.0, 4.0, 5.0],
+    )
+    .unwrap();
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
     let (_, made) = kernel_copy(&b);
     // the ball of radius 2 at the start touches the faces x = 10 and z = 30
@@ -4615,7 +4633,13 @@ fn a_variable_round_s_net_is_certified_on_wide_pieces() {
                     d.min().y + c * (d.max().y - d.min().y),
                 );
                 let p = net.evaluate_point(uv).unwrap();
-                worst = worst.max(balls.off(p, |y| 2.0 + 3.0 * y));
+                // each piece is the envelope of its own side's balls, its law carried on past
+                // the corner (where the round's trim cuts it), so a point of either piece's net
+                // is on one side's envelope
+                let off = balls
+                    .off(p, |y| 2.0 + 4.0 * y)
+                    .min(balls.off(p, |y| 3.0 + 2.0 * y));
+                worst = worst.max(off);
             }
         }
         eprintln!(
@@ -4625,7 +4649,8 @@ fn a_variable_round_s_net_is_certified_on_wide_pieces() {
         assert!(inner.len() <= 2, "{} inner knots", inner.len());
         assert!(worst <= bound, "{worst} over {bound}");
     }
-    assert_eq!(rounds, 1);
+    // the law's corner splits the round in two pieces
+    assert_eq!(rounds, 2);
 }
 
 /// tangency-labs/solidcraft#18324: a kernel a boolean copies for its workers shares the
@@ -4640,7 +4665,17 @@ fn a_kernel_sharing_a_recertify_memo_certifies_nothing_the_parent_did() {
     let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
     let e = edge_at(&b, [10.0, 10.0, 30.0]);
     let start = vertex_at(&b, [10.0, 0.0, 30.0]);
-    fillet_variable(&b, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 5.0]).unwrap();
+    // a law of two linear pieces, 2 to 4 to 5: a linear one between planes is built as its
+    // cone, which leaves no procedural face
+    fillet_variable(
+        &b,
+        e,
+        start,
+        1,
+        &[0.0, 0.0, 0.5, 1.0, 1.0],
+        &[2.0, 4.0, 5.0],
+    )
+    .unwrap();
     let (record, _) = b.to_record().unwrap();
     let blends = record
         .faces
@@ -4699,7 +4734,17 @@ fn a_records_procedural_blend_is_certified_once_on_a_kernel() {
     let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
     let e = edge_at(&b, [10.0, 10.0, 30.0]);
     let start = vertex_at(&b, [10.0, 0.0, 30.0]);
-    fillet_variable(&b, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 5.0]).unwrap();
+    // a law of two linear pieces, 2 to 4 to 5: a linear one between planes is built as its
+    // cone, which leaves no procedural face
+    fillet_variable(
+        &b,
+        e,
+        start,
+        1,
+        &[0.0, 0.0, 0.5, 1.0, 1.0],
+        &[2.0, 4.0, 5.0],
+    )
+    .unwrap();
     let (record, _) = b.to_record().unwrap();
     let blends = record
         .faces
@@ -4788,7 +4833,17 @@ fn a_record_a_kernel_wrote_is_read_back_without_certifying_its_blends_again() {
     let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
     let e = edge_at(&b, [10.0, 10.0, 30.0]);
     let start = vertex_at(&b, [10.0, 0.0, 30.0]);
-    fillet_variable(&b, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 5.0]).unwrap();
+    // a law of two linear pieces, 2 to 4 to 5: a linear one between planes is built as its
+    // cone, which leaves no procedural face
+    fillet_variable(
+        &b,
+        e,
+        start,
+        1,
+        &[0.0, 0.0, 0.5, 1.0, 1.0],
+        &[2.0, 4.0, 5.0],
+    )
+    .unwrap();
     let (record, _) = b.to_record().unwrap();
     let blends = record
         .faces
@@ -4848,7 +4903,17 @@ fn a_records_blend_faces_keep_their_uv_trims_on_read() {
     let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
     let e = edge_at(&b, [10.0, 10.0, 30.0]);
     let start = vertex_at(&b, [10.0, 0.0, 30.0]);
-    fillet_variable(&b, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 5.0]).unwrap();
+    // a law of two linear pieces, 2 to 4 to 5: a linear one between planes is built as its
+    // cone, which leaves no procedural face
+    fillet_variable(
+        &b,
+        e,
+        start,
+        1,
+        &[0.0, 0.0, 0.5, 1.0, 1.0],
+        &[2.0, 4.0, 5.0],
+    )
+    .unwrap();
     let (record, _) = b.to_record().unwrap();
     let mut k = Kernel {
         fixes: solidcore::kernel::UpstreamFixes::all(),
@@ -4894,7 +4959,17 @@ fn a_records_unchecked_blend_faces_keep_their_uv_trims_on_read() {
     let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
     let e = edge_at(&b, [10.0, 10.0, 30.0]);
     let start = vertex_at(&b, [10.0, 0.0, 30.0]);
-    fillet_variable(&b, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 5.0]).unwrap();
+    // a law of two linear pieces, 2 to 4 to 5: a linear one between planes is built as its
+    // cone, which leaves no procedural face
+    fillet_variable(
+        &b,
+        e,
+        start,
+        1,
+        &[0.0, 0.0, 0.5, 1.0, 1.0],
+        &[2.0, 4.0, 5.0],
+    )
+    .unwrap();
     let (record, _) = b.to_record().unwrap();
     let unchecked: Vec<usize> = record
         .faces
@@ -7893,12 +7968,21 @@ fn a_sloped_rib_rolls_over_beside_a_round_built_unproved() {
     let b2 = nearest_edge(&bare, [-5.0, 1.0, 0.0]);
     blend(&bare, Blend::Round, &[b1, b2], &[r], &[], Corners::Filled).unwrap();
     let rolled = 2216.0 - bare.volume(1e-12).unwrap();
-    // the block's far bottom edge x = -20, z = -5, rounded 2 to 1 with the setting off
+    // the block's far bottom edge x = -20, z = -5, rounded 2 to 1 through 1.8 with the setting
+    // off (a quadratic law: a linear one between planes is built as its cone, with no
+    // procedural face)
     let b = sloped_rib(1.0);
     let far = nearest_edge(&b, [-20.0, 0.0, -5.0]);
     let start = vertex_at(&b, [-20.0, -10.0, -5.0]);
     solidcore_ops::session::certifying(false, || {
-        fillet_variable(&b, far, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0])
+        fillet_variable(
+            &b,
+            far,
+            start,
+            2,
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            &[2.0, 1.8, 1.0],
+        )
     })
     .unwrap();
     let (mut record, _) = b.to_record().unwrap();
@@ -30160,5 +30244,336 @@ fn a_cavity_walls_foot_rounded_past_a_pocket_touching_it_runs_on_across_the_pock
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
         let (got, want) = (volume(&b) - before, added(r));
         assert!(rel(got, want) < 1e-9, "r {r}: {got} vs {want}");
+    }
+}
+
+/// The volume a rolling-ball round of a radius running linearly from `r0` to `r1` takes away
+/// (convex) or adds (concave) along the straight edge from `a` in the unit direction `d`,
+/// `length` long, between the planes with outward normals `n0` and `n1` (both square to `d`),
+/// ending square on planes at its ends. Derived from the balls alone: the ball over the edge's
+/// point x has radius r(x) = r0 + k x and its centre r(x) / r0 times the start's offset from the
+/// edge, and a point p of the section at z is inside their union where
+/// `min_x |p - c(x)|^2 - r(x)^2 <= 0`; that minimum is a quadratic form in p (the minimiser
+/// is linear in p), so the union's section is a conic, touching each face's line where that
+/// line meets it in a double root. The material the round takes away (or adds) in the section
+/// is the triangle of the edge's point and the two touch points less the conic's segment cut
+/// off by their chord, ab (theta - sin theta) / 2 for the ellipse of semi-axes a and b and the
+/// chord's angle theta on its affine circle. Every section is the one at the start scaled about
+/// the edge's point where r = 0, so the area is quadratic in z and a 4-point Gauss rule over
+/// the edge is exact.
+fn rolling_ball_cut(
+    a: [f64; 3],
+    d: [f64; 3],
+    length: f64,
+    normals: [[f64; 3]; 2],
+    convex: bool,
+    radii: [f64; 2],
+) -> f64 {
+    let dot = |p: [f64; 3], q: [f64; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    let add = |p: [f64; 3], q: [f64; 3]| [p[0] + q[0], p[1] + q[1], p[2] + q[2]];
+    let scale = |p: [f64; 3], s: f64| [p[0] * s, p[1] * s, p[2] * s];
+    let [n0, n1] = normals;
+    let s = if convex { 1.0 } else { -1.0 };
+    // the ball's centre per unit radius, from the edge's point: n_i . y = -s for both planes
+    let uc = scale(add(n0, n1), -s / (1.0 + dot(n0, n1)));
+    let [r0, r1] = radii;
+    let k = (r1 - r0) / length;
+    let q = dot(uc, uc) - 1.0;
+    // the in-face directions away from the edge: in each plane, square to d, away from the other
+    let inward = |n: [f64; 3], other: [f64; 3]| {
+        let w = [
+            d[1] * n[2] - d[2] * n[1],
+            d[2] * n[0] - d[0] * n[2],
+            d[0] * n[1] - d[1] * n[0],
+        ];
+        if dot(w, other) < 0.0 {
+            w
+        } else {
+            scale(w, -1.0)
+        }
+    };
+    let w = [inward(n0, n1), inward(n1, n0)];
+    let e1 = w[0];
+    let e2 = [
+        d[1] * e1[2] - d[2] * e1[1],
+        d[2] * e1[0] - d[0] * e1[2],
+        d[0] * e1[1] - d[1] * e1[0],
+    ];
+    let area = |z: f64| -> f64 {
+        // g(p, x) = (z - x)^2 + |p|^2 - 2 r(x) p.uc + q r(x)^2; its minimiser over x
+        // x*(1 + k^2 q) = z - k q r0 + k p.uc, then F(p) = g(p, x*(p)), a quadratic in p
+        let f = |p: [f64; 2]| -> f64 {
+            let pv = add(scale(e1, p[0]), scale(e2, p[1]));
+            let pu = dot(pv, uc);
+            let x = (z - k * q * r0 + k * pu) / (1.0 + k * k * q);
+            let r = r0 + k * x;
+            (z - x) * (z - x) + dot(pv, pv) - 2.0 * r * pu + q * r * r
+        };
+        // F's quadratic form from its values: F(p) = p^T M p + 2 h.p + c
+        let c = f([0.0, 0.0]);
+        let (fx, fmx) = (f([1.0, 0.0]), f([-1.0, 0.0]));
+        let (fy, fmy) = (f([0.0, 1.0]), f([0.0, -1.0]));
+        let m00 = 0.5 * (fx + fmx) - c;
+        let m11 = 0.5 * (fy + fmy) - c;
+        let h = [0.25 * (fx - fmx), 0.25 * (fy - fmy)];
+        let m01 = 0.5 * (f([1.0, 1.0]) - c - m00 - m11 - 2.0 * (h[0] + h[1]));
+        let in2 = |v: [f64; 3]| [dot(v, e1), dot(v, e2)];
+        // each touch point: the double root of F along its face's line from the edge's point
+        let touch = |dir: [f64; 2]| {
+            let qq = m00 * dir[0] * dir[0] + 2.0 * m01 * dir[0] * dir[1] + m11 * dir[1] * dir[1];
+            let t = -(h[0] * dir[0] + h[1] * dir[1]) / qq;
+            [t * dir[0], t * dir[1]]
+        };
+        let (p0, p1) = (touch(in2(w[0])), touch(in2(w[1])));
+        let triangle = 0.5 * (p0[0] * p1[1] - p0[1] * p1[0]).abs();
+        // the ellipse's centre and the map to its unit circle
+        let det = m00 * m11 - m01 * m01;
+        let x0 = [
+            -(m11 * h[0] - m01 * h[1]) / det,
+            -(m00 * h[1] - m01 * h[0]) / det,
+        ];
+        let k0 = -(c + h[0] * x0[0] + h[1] * x0[1]);
+        // (p - x0)^T (M / k0) (p - x0) = 1; its area pi / sqrt(det (M / k0))
+        let ab = k0 / det.sqrt();
+        let quad = |p: [f64; 2], o: [f64; 2]| {
+            let (u, v) = (p[0] - x0[0], p[1] - x0[1]);
+            let (s, t) = (o[0] - x0[0], o[1] - x0[1]);
+            (m00 * u * s + m01 * (u * t + v * s) + m11 * v * t) / k0
+        };
+        let theta = quad(p0, p1).clamp(-1.0, 1.0).acos();
+        triangle - 0.5 * ab * (theta - theta.sin())
+    };
+    // 4-point Gauss-Legendre over [0, length]
+    let nodes = [
+        (-0.861_136_311_594_052_6, 0.347_854_845_137_453_86),
+        (-0.339_981_043_584_856_3, 0.652_145_154_862_546_1),
+        (0.339_981_043_584_856_3, 0.652_145_154_862_546_1),
+        (0.861_136_311_594_052_6, 0.347_854_845_137_453_86),
+    ];
+    let _ = a;
+    nodes
+        .iter()
+        .map(|&(x, wgt)| wgt * area(0.5 * length * (x + 1.0)))
+        .sum::<f64>()
+        * 0.5
+        * length
+}
+
+/// A variable round of a linear law on a straight edge between planes is its rolling ball's
+/// envelope, a right circular cone about the balls' centres' line, built in closed form
+/// (`exact_round::cone`): on brep-bench's cube edge (1 to 2, and the same from the edge's other
+/// end), hexagonal prism edge (1 to 4, the faces at 120 degrees) and L block's inside edge (1
+/// to 3, concave, its arc of 92 degrees two of the kernel's circle spans) its face is a cone, the
+/// body valid, its volume the derived rolling-ball volume ([`rolling_ball_cut`]) to 1e-9, and
+/// its normal along each rail the face's beside it (G1, 0 degrees).
+#[test]
+fn a_linear_variable_round_between_planes_is_its_cone() {
+    use solidcore_ops::face_surface::FaceSurface;
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    let s3 = 3.0_f64.sqrt();
+    let hexagon: Vec<Curve> = (0..6)
+        .map(|i| {
+            let at = |j: usize| {
+                let t = PI / 3.0 * j as f64;
+                [6.0 * t.cos(), 6.0 * t.sin(), 0.0]
+            };
+            Curve::Line {
+                start: at(i),
+                end: at((i + 1) % 6),
+            }
+        })
+        .collect();
+    let ell = [
+        [0.0, 0.0, 0.0],
+        [20.0, 0.0, 0.0],
+        [20.0, 0.0, 4.0],
+        [6.0, 0.0, 4.0],
+        [6.0, 0.0, 12.0],
+        [0.0, 0.0, 12.0],
+    ];
+    let ell: Vec<Curve> = (0..6)
+        .map(|i| Curve::Line {
+            start: ell[i],
+            end: ell[(i + 1) % 6],
+        })
+        .collect();
+    let half = [0.5, -s3 / 2.0, 0.0];
+    #[allow(clippy::items_after_statements)] // the cases' shape, beside them
+    struct Case {
+        name: &'static str,
+        body: Box<dyn Fn() -> Body>,
+        whole: f64,
+        at: [f64; 3],
+        start: [f64; 3],
+        d: [f64; 3],
+        normals: [[f64; 3]; 2],
+        convex: bool,
+        radii: [f64; 2],
+    }
+    let cases = [
+        Case {
+            name: "cube edge",
+            body: Box::new(|| make_box([0.0; 3], [10.0; 3]).unwrap()),
+            whole: 1000.0,
+            at: [10.0, 10.0, 5.0],
+            start: [10.0, 10.0, 0.0],
+            d: [0.0, 0.0, 1.0],
+            normals: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            convex: true,
+            radii: [1.0, 2.0],
+        },
+        // the same edge run from its top: the law falls along the edge's own direction
+        Case {
+            name: "cube edge from its top",
+            body: Box::new(|| make_box([0.0; 3], [10.0; 3]).unwrap()),
+            whole: 1000.0,
+            at: [10.0, 10.0, 5.0],
+            start: [10.0, 10.0, 10.0],
+            d: [0.0, 0.0, -1.0],
+            normals: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            convex: true,
+            radii: [1.0, 2.0],
+        },
+        Case {
+            name: "hexagonal prism edge",
+            body: Box::new(move || {
+                extrude(
+                    &hexagon,
+                    [0.0, 0.0, 1.0],
+                    10.0,
+                    0.0,
+                    DraftCorner::default(),
+                    true,
+                )
+                .unwrap()
+            }),
+            whole: 540.0 * s3,
+            at: [6.0, 0.0, 5.0],
+            start: [6.0, 0.0, 0.0],
+            d: [0.0, 0.0, 1.0],
+            normals: [[s3 / 2.0, 0.5, 0.0], [s3 / 2.0, -0.5, 0.0]],
+            convex: true,
+            radii: [1.0, 4.0],
+        },
+        Case {
+            name: "L block's inside edge",
+            body: Box::new(move || {
+                extrude(
+                    &ell,
+                    [0.0, 1.0, 0.0],
+                    10.0,
+                    0.0,
+                    DraftCorner::default(),
+                    true,
+                )
+                .unwrap()
+            }),
+            whole: 1280.0,
+            at: [6.0, 5.0, 4.0],
+            start: [6.0, 0.0, 4.0],
+            d: [0.0, 1.0, 0.0],
+            normals: [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0]],
+            convex: false,
+            radii: [1.0, 3.0],
+        },
+    ];
+    let _ = half;
+    for case in &cases {
+        let b = &(case.body)();
+        let e = edge_at(b, case.at);
+        let t = std::time::Instant::now();
+        fillet_variable_from(b, e, case.start, 1, &[0.0, 0.0, 1.0, 1.0], &case.radii).unwrap();
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{}",
+            case.name
+        );
+        let cut = rolling_ball_cut(
+            case.start,
+            case.d,
+            10.0,
+            case.normals,
+            case.convex,
+            case.radii,
+        );
+        let expect = if case.convex {
+            case.whole - cut
+        } else {
+            case.whole + cut
+        };
+        let v = volume(b);
+        eprintln!(
+            "{}: volume {v:.13} expected {expect:.13} ({:.2e}), {ms:.2} ms",
+            case.name,
+            (v - expect) / expect
+        );
+        assert!(
+            ((v - expect) / expect).abs() < 1e-9,
+            "{}: {v} {expect}",
+            case.name
+        );
+        let (record, _) = b.to_record().unwrap();
+        let cones: Vec<usize> = (0..record.faces.len())
+            .filter(|&i| matches!(record.faces[i].surface, S::Cone { .. }))
+            .collect();
+        assert_eq!(
+            cones.len(),
+            1,
+            "{}: {:?}",
+            case.name,
+            record.faces.iter().map(|f| &f.surface).collect::<Vec<_>>()
+        );
+        assert!(
+            !record
+                .faces
+                .iter()
+                .any(|f| matches!(f.surface, S::Blend { .. })),
+            "{}: a procedural face is left",
+            case.name
+        );
+        // G1 along both rails: the cone's normal there is a face's beside it
+        let cone = FaceSurface::of(&record, cones[0]).unwrap();
+        let [[u0, u1], [v0, v1]] = cone.domain();
+        let mut worst = 0.0f64;
+        for u in [u0, u1] {
+            for i in 0..=8 {
+                let v = v0 + (v1 - v0) * f64::from(i) / 8.0;
+                let n = cone.normal([u, v]).unwrap();
+                let off = case
+                    .normals
+                    .iter()
+                    .map(|m| {
+                        let c = [
+                            n[1] * m[2] - n[2] * m[1],
+                            n[2] * m[0] - n[0] * m[2],
+                            n[0] * m[1] - n[1] * m[0],
+                        ];
+                        (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt()
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                worst = worst.max(off);
+            }
+        }
+        eprintln!("{}: worst rail angle {worst:.2e} rad", case.name);
+        assert!(worst < 1e-9, "{}: {worst}", case.name);
+        // a constant round on the same edge, for its time
+        let c = (case.body)();
+        let t = std::time::Instant::now();
+        blend(
+            &c,
+            Blend::Round,
+            &[e],
+            &[case.radii[0]],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        eprintln!(
+            "{}: the constant round {:.2} ms",
+            case.name,
+            t.elapsed().as_secs_f64() * 1e3
+        );
     }
 }

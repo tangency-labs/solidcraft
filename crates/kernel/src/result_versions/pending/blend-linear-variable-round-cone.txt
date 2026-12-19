@@ -1,0 +1,1 @@
+blend: a variable round whose law is linear along a straight edge between planes is built in closed form as its rolling ball's cone (an analytic cone face) (T-5031)
