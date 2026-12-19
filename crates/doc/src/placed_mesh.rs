@@ -267,8 +267,8 @@ impl ModelBody {
 }
 
 /// A set of display cells kept together, held apart from the body that fills them: a body's own
-/// cells (its reference mesh, its display plans and their meshes at each quality, its edge
-/// polylines), or the definition cells a placed or mirrored copy shares with the other copies of
+/// cells (its reference mesh, its display plans and their meshes at each quality), its edge
+/// polylines, or the definition cells a placed or mirrored copy shares with the other copies of
 /// its definition. A result the evaluation cache keeps pays for the units of its bodies once they
 /// are filled and no state of the design holds them ([`super::EvalCache`]): they are filled
 /// after the result is kept, when a view or a check (Clearance, Interference) meshes the body,
@@ -279,17 +279,20 @@ pub(super) enum DisplayUnit {
         mesh: Arc<OnceLock<Arc<Mesh>>>,
         plan: Arc<[OnceLock<Option<Arc<TessPlan>>>; 4]>,
         plan_mesh: Arc<[OnceLock<Option<Arc<Mesh>>>; 4]>,
-        edge_lines: Arc<OnceLock<kernel::EdgeLines>>,
     },
+    /// A body's edge polylines: their own unit, since a body that keeps another's meshes
+    /// ([`ModelBody::keep_meshes_of`]) draws its edges again.
+    Lines(Arc<OnceLock<kernel::EdgeLines>>),
     Placed(Arc<PlacedMesh>),
 }
 
 impl DisplayUnit {
     /// What tells this unit apart while it lives: the address of its reference mesh cell, which
-    /// every holder of the unit shares.
+    /// every holder of the unit shares, or of its edge polylines' cell.
     pub(super) fn id(&self) -> usize {
         match self {
             DisplayUnit::Own { mesh, .. } => Arc::as_ptr(mesh) as usize,
+            DisplayUnit::Lines(lines) => Arc::as_ptr(lines) as usize,
             DisplayUnit::Placed(placed) => Arc::as_ptr(&placed.mesh) as usize,
         }
     }
@@ -297,20 +300,41 @@ impl DisplayUnit {
     /// The bytes its filled cells hold.
     pub(super) fn filled_bytes(&self) -> usize {
         match self {
-            DisplayUnit::Own { mesh, plan, plan_mesh, edge_lines } => filled_bytes(mesh, plan, plan_mesh, Some(edge_lines)),
-            DisplayUnit::Placed(placed) => filled_bytes(&placed.mesh, &placed.plans, &placed.plan_meshes, None),
+            DisplayUnit::Own { mesh, plan, plan_mesh } => filled_bytes(mesh, plan, plan_mesh),
+            DisplayUnit::Lines(lines) => lines.get().map_or(0, kernel::EdgeLines::heap_bytes),
+            DisplayUnit::Placed(placed) => filled_bytes(&placed.mesh, &placed.plans, &placed.plan_meshes),
+        }
+    }
+}
+
+/// A [`DisplayUnit`] borrowed from the body that holds it.
+enum UnitOf<'a> {
+    Own(&'a ModelBody),
+    Lines(&'a Arc<OnceLock<kernel::EdgeLines>>),
+    Placed(&'a Arc<PlacedMesh>),
+}
+
+impl UnitOf<'_> {
+    fn id(&self) -> usize {
+        match self {
+            UnitOf::Own(b) => b.mesh_cell_id(),
+            UnitOf::Lines(lines) => Arc::as_ptr(lines) as usize,
+            UnitOf::Placed(placed) => Arc::as_ptr(&placed.mesh) as usize,
+        }
+    }
+
+    fn held(&self) -> DisplayUnit {
+        match self {
+            UnitOf::Own(b) => DisplayUnit::Own { mesh: b.mesh.clone(), plan: b.plan.clone(), plan_mesh: b.plan_mesh.clone() },
+            UnitOf::Lines(lines) => DisplayUnit::Lines(Arc::clone(lines)),
+            UnitOf::Placed(placed) => DisplayUnit::Placed(Arc::clone(placed)),
         }
     }
 }
 
 /// The bytes the filled cells of one unit hold: a plan mesh that is the reference mesh itself
 /// (Normal quality's) holds none of its own.
-fn filled_bytes(
-    mesh: &OnceLock<Arc<Mesh>>,
-    plans: &[OnceLock<Option<Arc<TessPlan>>>; 4],
-    plan_meshes: &[OnceLock<Option<Arc<Mesh>>>; 4],
-    edge_lines: Option<&OnceLock<kernel::EdgeLines>>,
-) -> usize {
+fn filled_bytes(mesh: &OnceLock<Arc<Mesh>>, plans: &[OnceLock<Option<Arc<TessPlan>>>; 4], plan_meshes: &[OnceLock<Option<Arc<Mesh>>>; 4]) -> usize {
     let reference = mesh.get();
     let mut bytes = reference.map_or(0, |m| m.heap_bytes());
     for cell in plans {
@@ -325,31 +349,40 @@ fn filled_bytes(
             bytes = bytes.saturating_add(m.heap_bytes());
         }
     }
-    if let Some(lines) = edge_lines.and_then(OnceLock::get) {
-        bytes = bytes.saturating_add(lines.heap_bytes());
-    }
     bytes
 }
 
 impl ModelBody {
-    /// This body's display units: its own cells, and its definition's when it is a placed or
-    /// mirrored copy ([`DisplayUnit`]).
+    /// Calls `f` with each of this body's display units: its own cells and edge polylines, its
+    /// definition's cells when it is a placed or mirrored copy, and those of the definitions its
+    /// opposite hands keep for its mirrored copies ([`OppositeHand`]), which stay alive with it
+    /// once those copies are gone. A cell not filled yet is only looked at, never filled.
+    fn each_display_unit<'a>(&'a self, f: &mut impl FnMut(UnitOf<'a>)) {
+        f(UnitOf::Own(self));
+        f(UnitOf::Lines(&self.edge_lines));
+        let placed = [&self.mesh_placement, &self.mirrored_mesh].into_iter().flatten();
+        for p in placed.clone() {
+            f(UnitOf::Placed(p));
+        }
+        for cell in std::iter::once(&self.opposite_hand).chain(placed.map(|p| &p.opposite_hand)) {
+            // A definition's own opposite hand is that of the copies mirrored from its copies.
+            let mut hand = cell.get();
+            while let Some(h) = hand {
+                f(UnitOf::Own(&h.definition));
+                f(UnitOf::Lines(&h.definition.edge_lines));
+                hand = h.definition.opposite_hand.get();
+            }
+        }
+    }
+
+    /// This body's display units ([`DisplayUnit`], [`ModelBody::each_display_unit`]).
     pub(super) fn display_units(&self, out: &mut Vec<DisplayUnit>) {
-        out.push(DisplayUnit::Own {
-            mesh: self.mesh.clone(),
-            plan: self.plan.clone(),
-            plan_mesh: self.plan_mesh.clone(),
-            edge_lines: self.edge_lines.clone(),
-        });
-        out.extend([&self.mesh_placement, &self.mirrored_mesh].into_iter().flatten().cloned().map(DisplayUnit::Placed));
+        self.each_display_unit(&mut |unit| out.push(unit.held()));
     }
 
     /// The [`DisplayUnit::id`] of each of this body's display units, without holding them.
     pub(super) fn display_unit_ids(&self, mut out: impl FnMut(usize)) {
-        out(self.mesh_cell_id());
-        for placed in [&self.mesh_placement, &self.mirrored_mesh].into_iter().flatten() {
-            out(Arc::as_ptr(&placed.mesh) as usize);
-        }
+        self.each_display_unit(&mut |unit| out(unit.id()));
     }
 }
 

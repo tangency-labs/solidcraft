@@ -2596,8 +2596,9 @@ pub struct EvalCache {
     /// The digest of each state a feature's cache key started from, worked out once per state.
     digests: StateDigests,
     /// The display units the session's model held when the kept results were last charged for
-    /// them ([`Model::charge_display`]), by [`placed_mesh::DisplayUnit::id`].
-    display_live: std::collections::HashSet<usize>,
+    /// them ([`Model::charge_display`]), counted per state. `None` while a charge reads the
+    /// states that joined the model.
+    display_held: Option<release::HeldDisplay>,
 }
 
 impl Default for EvalCache {
@@ -2612,7 +2613,7 @@ impl Default for EvalCache {
             release_passes: 0,
             ancestry: ancestry::Ancestry::default(),
             digests: StateDigests::default(),
-            display_live: std::collections::HashSet::new(),
+            display_held: Some(release::HeldDisplay::default()),
         }
     }
 }
@@ -2805,13 +2806,13 @@ impl EvalCache {
 
     /// Charges the whole-model results and the changes kept for the display units they hold
     /// that are filled and that no state of the design holds ([`Store::charge_display`]), and
-    /// drops what no longer fits. `live` holds the units the design's states hold now: the
-    /// units that left it or joined it since the last call are the ones to charge again.
-    fn charge_display(&mut self, live: std::collections::HashSet<usize>) {
-        let moved: Vec<usize> = self.display_live.symmetric_difference(&live).copied().collect();
-        self.states.charge_display(&live, moved.iter().copied());
-        self.changes.charge_display(&live, moved);
-        self.display_live = live;
+    /// drops what no longer fits. `held` counts the units the design's states hold now, and
+    /// `moved` are those that left it or joined it since the last call: the ones to charge again.
+    fn charge_display(&mut self, held: release::HeldDisplay, moved: Vec<usize>) {
+        let live = |id| held.holds(id);
+        self.states.charge_display(live, moved.iter().copied());
+        self.changes.charge_display(live, moved);
+        self.display_held = Some(held);
     }
 
     /// The byte budget of whole-model results.
@@ -3462,8 +3463,11 @@ impl<V: Clone> Store<V> {
     fn put_with_display(&mut self, key: u64, value: V, bytes: usize, ms: f64, display: &[placed_mesh::DisplayUnit]) {
         self.remove(key);
         let worth = self.worth(ms, bytes);
+        // The copies of a pattern share their definition's unit: the value holds it once.
+        let mut seen = std::collections::HashSet::new();
         let units = display
             .iter()
+            .filter(|unit| seen.insert(unit.id()))
             .map(|unit| {
                 let id = unit.id();
                 let held = self.units.entry(id).or_insert_with(|| HeldUnit { unit: unit.clone(), holders: Vec::new(), payer: None, bytes: 0 });
@@ -3511,7 +3515,7 @@ impl<V: Clone> Store<V> {
     /// Only the units that changed are looked at, so an edit or an undo costs what it moved,
     /// not what the store holds. A unit filled while no state of the design holds it is charged
     /// once it changes again.
-    fn charge_display(&mut self, live: &std::collections::HashSet<usize>, moved: impl IntoIterator<Item = usize>) {
+    fn charge_display(&mut self, live: impl Fn(usize) -> bool, moved: impl IntoIterator<Item = usize>) {
         for id in moved {
             if self.units.contains_key(&id) {
                 self.dirty.insert(id);
@@ -3522,7 +3526,7 @@ impl<V: Clone> Store<V> {
             let mut owed: std::collections::HashMap<u64, (usize, usize)> = std::collections::HashMap::new();
             for id in std::mem::take(&mut self.dirty) {
                 let Some(h) = self.units.get_mut(&id) else { continue };
-                let bytes = if live.contains(&id) { 0 } else { h.unit.filled_bytes() };
+                let bytes = if live(id) { 0 } else { h.unit.filled_bytes() };
                 let payer = (bytes > 0).then(|| h.payer.filter(|k| h.holders.contains(k)).or_else(|| h.holders.first().copied())).flatten();
                 if (payer, bytes) == (h.payer, h.bytes) {
                     continue;
@@ -3611,8 +3615,6 @@ struct CacheEntry {
     feature: u64,
     whole: CachedEval<Arc<ModelState>>,
     bytes: usize,
-    /// The display units of the bodies the whole result adds ([`ModelState::display_added`]).
-    display: Vec<placed_mesh::DisplayUnit>,
     /// A replay is already cached as its change; only an ahead-run result needs the whole state.
     cache_whole: bool,
     change: Option<(u64, CachedEval<Change>)>,
@@ -3737,6 +3739,9 @@ impl CacheEntry {
             return;
         }
         let whole = self.whole.with(detach_state_for_cache(&self.whole.state));
+        // The whole result holds every body of its state, those earlier features made too: it
+        // pays for one once no other kept result that holds it does.
+        let display = whole.state.display_units();
         if let Ok(mut m) = cache.lock() {
             let ms = whole.ms;
             let pinned_bytes = m.ancestry.pinned(&whole.state);
@@ -3754,7 +3759,7 @@ impl CacheEntry {
             // `Store::put` keeps at least one entry, which would otherwise retain an entire
             // superseded timeline through `NamingOrigin::before`.
             if pinned_bytes == 0 || total_bytes <= m.states.budget {
-                m.states.put_with_display(self.key, whole, total_bytes, ms, &self.display);
+                m.states.put_with_display(self.key, whole, total_bytes, ms, &display);
             }
         }
     }
@@ -4016,18 +4021,6 @@ impl ModelState {
             + self.modelled_threads.values().map(Vec::len).sum::<usize>() * 192
             + self.construct.len() * 192
             + self.net_edits_bytes()
-    }
-
-    /// The display units of the bodies this state holds that `before` does not, told apart by
-    /// their mesh cell: the ones a kept copy of it pays for once they are filled, as
-    /// [`ModelState::added_bytes`] charges it for those bodies.
-    fn display_added(&self, before: &ModelState) -> Vec<placed_mesh::DisplayUnit> {
-        let kept: std::collections::HashSet<usize> = before.bodies.iter().map(ModelBody::mesh_cell_id).collect();
-        let mut units = Vec::new();
-        for b in self.bodies.iter().filter(|b| !kept.contains(&b.mesh_cell_id())) {
-            b.display_units(&mut units);
-        }
-        units
     }
 
     /// The display units of every body this state holds: what a kept copy charged for the whole
@@ -11867,15 +11860,8 @@ impl Model {
                                 results: r.results,
                             };
                             // Held while a check before it, or its own, runs.
-                            let entry = CacheEntry {
-                                key: key.whole,
-                                feature: f.id,
-                                bytes: next.added_bytes(&state),
-                                display: next.display_added(&state),
-                                cache_whole: true,
-                                whole,
-                                change: None,
-                            };
+                            let entry =
+                                CacheEntry { key: key.whole, feature: f.id, bytes: next.added_bytes(&state), cache_whole: true, whole, change: None };
                             checks.store(i, entry, &self.cache, &self.kept);
                         }
                         restored += 1;
@@ -12406,15 +12392,8 @@ impl Model {
                         reads.zip(change).map(|((k, _), change)| (relative.unwrap_or(*k), CachedEval { unchecked: None, ..whole.with(change) }));
                     // Replay costs no whole-model store. An ahead run still keeps its result and
                     // charges the bodies it adds against that run's separate memory budget.
-                    let entry = CacheEntry {
-                        key: key.whole,
-                        feature: f.id,
-                        bytes: state.added_bytes(&before),
-                        display: state.display_added(&before),
-                        cache_whole: !replayed,
-                        whole,
-                        change,
-                    };
+                    let entry =
+                        CacheEntry { key: key.whole, feature: f.id, bytes: state.added_bytes(&before), cache_whole: !replayed, whole, change };
                     // Held while a check before it, or its own, runs.
                     checks.store(i, entry, &self.cache, &self.kept);
                 }
@@ -39578,6 +39557,85 @@ mod cache_retention_tests {
         assert!(c.states.bytes <= c.states.budget && c.changes.bytes <= c.changes.budget);
     }
 
+    /// #34467: a whole result holds every body of its state, the ones earlier features made as
+    /// well as its own. Once a value moves the design off two results that share a body, and
+    /// the result that made that body goes, the result that carried it on keeps its mesh alive
+    /// and pays for it.
+    #[test]
+    fn a_whole_result_pays_for_the_meshes_it_carries_once_the_result_that_made_them_goes() {
+        let mut doc = hoop(1.0);
+        let first = doc.features[0].id;
+        doc.add_feature(
+            FeatureKind::Torus {
+                center: crate::point_expr(Vec3::new(40.0, 0.0, 0.0)),
+                major: "12".into(),
+                minor: "1".into(),
+                operation: Operation::NewBody,
+            },
+            Some("Other"),
+        )
+        .unwrap();
+        let mut model = Model::new();
+        let shown = |model: &mut Model, doc: &Document| {
+            model.evaluate(doc);
+            assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+            for b in &model.state().bodies {
+                let _ = b.mesh();
+            }
+            model.release_left();
+        };
+        shown(&mut model, &doc);
+        let hoop_mesh = model.state().bodies[0].mesh_cell_id();
+        let FeatureKind::Torus { minor, .. } = &mut doc.feature_mut(first).unwrap().kind else { panic!("torus") };
+        *minor = "1.5".into();
+        shown(&mut model, &doc);
+        let live: std::collections::HashSet<usize> = model.results.iter().flat_map(|r| r.state.bodies.iter().map(ModelBody::mesh_cell_id)).collect();
+        assert!(!live.contains(&hoop_mesh), "the first hoop left the design");
+        {
+            let mut c = model.cache.lock().unwrap();
+            let holders: Vec<(u64, usize)> = c
+                .states
+                .map
+                .iter()
+                .filter(|(_, s)| s.value.state.bodies.iter().any(|b| b.mesh_cell_id() == hoop_mesh))
+                .map(|(k, s)| (*k, s.value.state.bodies.len()))
+                .collect();
+            assert_eq!(holders.len(), 2, "the hoop's result and the next one carrying it are kept whole: {holders:?}");
+            // The result that made the hoop goes (the store's budget would drop it first).
+            let Some(&(made, _)) = holders.iter().find(|(_, n)| *n == 1) else { panic!("{holders:?}") };
+            c.states.remove(made);
+        }
+        model.release_left();
+        let c = model.cache.lock().unwrap();
+        let unit = c.states.units.get(&hoop_mesh);
+        assert!(
+            unit.is_some_and(|u| u.payer.is_some() && u.bytes > 0),
+            "the result left holding the hoop's mesh pays for it: {:?}",
+            unit.map(|u| (u.payer, u.bytes))
+        );
+        assert_eq!(c.states.map.values().map(|e| e.bytes).sum::<usize>(), c.states.bytes);
+    }
+
+    /// A mirrored copy is drawn from a definition its source's opposite hand keeps. Once the copy
+    /// is gone the source still keeps that definition's mesh, so the source's units include it.
+    #[test]
+    fn a_body_holds_the_mesh_of_its_opposite_hand() {
+        let block = ModelBody::new("Block".into(), kernel::box_solid(Vec3::new(5.0, 0.0, 0.0), Vec3::new(15.0, 20.0, 30.0)).unwrap(), 1);
+        let mirror: crate::Mat = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let copy = kernel::transform_matrix(&block.body, mirror).unwrap();
+        let mut mirrored = ModelBody::new("Mirrored".into(), copy.clone(), 2);
+        mirrored.mirrored_mesh = placed_mesh::PlacedMesh::mirrored(&block, &copy, &mirror).map(Arc::new);
+        let drawn = mirrored.mirrored_mesh.clone().expect("a mirrored copy is drawn from its source's opposite hand");
+        let hand = drawn.definition_id();
+        let _ = drawn.source_mesh();
+        drop((drawn, mirrored));
+        let mut ids = Vec::new();
+        block.display_unit_ids(|id| ids.push(id));
+        assert!(ids.contains(&hand), "the opposite hand's definition is one of the source's units");
+        let held = units_of(&block).into_iter().find(|u| u.id() == hand).unwrap();
+        assert!(held.filled_bytes() > 0, "the copy's triangles stay with the source");
+    }
+
     /// The display units of `body`.
     fn units_of(body: &ModelBody) -> Vec<placed_mesh::DisplayUnit> {
         let mut units = Vec::new();
@@ -39596,21 +39654,21 @@ mod cache_retention_tests {
         store.put_with_display(1, 1, 100, 1.0, &units_of(&body));
         store.put_with_display(2, 2, 100, 1.0, &units_of(&body));
         let mut live = std::collections::HashSet::new();
-        store.charge_display(&live, []);
+        store.charge_display(|id| live.contains(&id), []);
         assert_eq!(store.bytes, 200, "a body not meshed costs only its record");
         let mesh = body.mesh();
         assert!(mesh.heap_bytes() > 0);
-        store.charge_display(&live, [id]);
+        store.charge_display(|id| live.contains(&id), [id]);
         assert_eq!(store.bytes, 200 + mesh.heap_bytes(), "a mesh two results share is charged once");
         assert_eq!(store.map.values().map(|e| e.bytes).sum::<usize>(), store.bytes);
         live.insert(id);
-        store.charge_display(&live, [id]);
+        store.charge_display(|id| live.contains(&id), [id]);
         assert_eq!(store.bytes, 200, "a mesh the design holds is not charged: dropping the results would not free it");
         live.clear();
-        store.charge_display(&live, [id]);
+        store.charge_display(|id| live.contains(&id), [id]);
         let payer = store.units[&id].payer.unwrap();
         store.retain(|v| u64::from(*v) != payer);
-        store.charge_display(&live, []);
+        store.charge_display(|id| live.contains(&id), []);
         assert_eq!(store.bytes, 100 + mesh.heap_bytes(), "the result left pays once the one charged goes");
     }
 
@@ -39622,13 +39680,12 @@ mod cache_retention_tests {
         let id = body.mesh_cell_id();
         let mut store: Store<u32> = Store::new(usize::MAX);
         store.put_with_display(1, 1, 100, 1.0, &units_of(&body));
-        let live = std::collections::HashSet::from([id]);
-        store.charge_display(&live, [id]);
+        let live = |unit| unit == id;
+        store.charge_display(live, [id]);
         let mesh = body.mesh().heap_bytes();
-        store.charge_display(&live, []);
+        store.charge_display(live, []);
         assert_eq!(store.bytes, 100, "the design holds the body: nothing to charge");
-        let none = std::collections::HashSet::new();
-        store.charge_display(&none, [id]);
+        store.charge_display(|_| false, [id]);
         assert_eq!(store.bytes, 100 + mesh, "the body left the design: its mesh is the cache's");
         assert!(store.dirty.is_empty());
     }
@@ -39645,10 +39702,33 @@ mod cache_retention_tests {
         store.put_with_display(1, 1, 1000, 5.0, &units_of(&plain));
         store.put_with_display(2, 2, 1000, 5.0, &units_of(&meshed));
         store.budget = 2000 + mesh - 1;
-        store.charge_display(&std::collections::HashSet::new(), []);
+        store.charge_display(|_| false, []);
         assert!(store.map.contains_key(&1) && !store.map.contains_key(&2), "the meshed result goes, the other stays");
         assert_eq!(store.bytes, 1000);
-        assert!(store.units.len() == 1 && store.units.contains_key(&plain.mesh_cell_id()), "a unit no value holds is let go");
+        let plain_units: std::collections::HashSet<usize> = units_of(&plain).iter().map(placed_mesh::DisplayUnit::id).collect();
+        assert!(store.units.keys().all(|id| plain_units.contains(id)), "a unit no value holds is let go");
+    }
+
+    /// A body that keeps another's meshes ([`ModelBody::keep_meshes_of`]) draws its own edge
+    /// polylines: each is charged, the shared mesh once. Each unit is held once per value, however
+    /// many of its bodies share it.
+    #[test]
+    fn edge_polylines_are_charged_apart_from_a_shared_mesh() {
+        let solid = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let old = ModelBody::new("Block".into(), solid.clone(), 1);
+        let mut again = ModelBody::new("Block".into(), solid, 1);
+        again.keep_meshes_of(&old);
+        assert_eq!(again.mesh_cell_id(), old.mesh_cell_id());
+        let mesh = old.mesh().heap_bytes();
+        let lines = old.edge_lines().heap_bytes() + again.edge_lines().heap_bytes();
+        assert!(lines > 0);
+        let mut store: Store<u32> = Store::new(usize::MAX);
+        let twice: Vec<_> = units_of(&old).into_iter().chain(units_of(&old)).collect();
+        store.put_with_display(1, 1, 100, 1.0, &twice);
+        store.put_with_display(2, 2, 100, 1.0, &units_of(&again));
+        assert_eq!(store.map[&1].units.len(), 2, "each unit once: {:?}", store.map[&1].units);
+        store.charge_display(|_| false, []);
+        assert_eq!(store.bytes, 200 + mesh + lines, "the mesh once, both bodies' edge polylines");
     }
 }
 
