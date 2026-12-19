@@ -1357,8 +1357,10 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
     // check there, with its operands: the carried-fault verdict (`check_kept`) needs them, as a
     // sweep's or a boolean's does. The other modes check here.
     let (body, h) = if crate::validation::step() == crate::validation::Step::Defer {
-        let (body, h) = imp::stitched_deferred(&c.brep, tol)?;
-        (body.left_unchecked("SMLib stitch", bodies), h)
+        // A result the stitch's check passes as made is kept checked; only one it refuses is left
+        // to the feature's end, where the carried-fault verdict judges it with its operands.
+        let (body, h, valid) = imp::stitched_deferred(&c.brep, tol)?;
+        (if valid { body } else { body.left_unchecked("SMLib stitch", bodies) }, h)
     } else {
         imp::stitched(&c.brep, tol)?
     };
@@ -3323,18 +3325,53 @@ mod imp {
         sewn.to_native().map_err(|e| failed(format!("SMLib {what}: {e}")))
     }
 
-    /// The record `r` sewn by SMLib at `tol` with no check of the result: the evaluation's check
-    /// of the body the stitch keeps runs at the feature's end instead, with the stitch's operands
-    /// ([`crate::validation::check_kept`]).
-    pub(super) fn stitched_deferred(r: &Brep, tol: f64) -> Result<(Body, Option<History>)> {
-        stitched_with(r, tol, true, |_, _, _| Ok(()))
+    /// The record `r` sewn by SMLib at `tol`, its check (`Brep::check_stitched`, on the result as
+    /// the stitch made it) run here: a result it passes is kept as checked
+    /// ([`kept_as_checked`]); one it refuses is left to the evaluation's check of the body the
+    /// stitch keeps at the feature's end, with the stitch's operands
+    /// ([`crate::validation::check_kept`], the carried-fault verdict): the second value says it
+    /// passed.
+    pub(super) fn stitched_deferred(r: &Brep, tol: f64) -> Result<(Body, Option<History>, bool)> {
+        let mut passed = None;
+        let (body, h) = stitched_with(r, tol, true, |_, made, _| {
+            let check = made.check_stitched(CheckLevel::All).map_err(sm("stitch"))?;
+            passed = check.is_valid().then_some(check);
+            Ok(())
+        })?;
+        let valid = passed.is_some();
+        Ok((kept_as_checked(body, passed), h, valid))
     }
 
     /// The record `r` sewn by SMLib at `tol` (`smlib_stitch`), with its history over `[r]` (faces
     /// and edges by their index in `r`); none where SMLib's import of `r` does not number it as
-    /// `r` does.
+    /// `r` does. A result its check passes as the stitch made it is kept as checked
+    /// ([`kept_as_checked`]).
     pub(super) fn stitched(r: &Brep, tol: f64) -> Result<(Body, Option<History>)> {
-        stitched_with(r, tol, true, |input, sewn, h| checked_stitched(input, sewn, "stitch", h).map(|_| ()))
+        let mut passed = None;
+        let (body, h) = stitched_with(r, tol, true, |input, sewn, h| {
+            let check = sewn.check_stitched(CheckLevel::All).map_err(sm("stitch"))?;
+            if check.is_valid() {
+                passed = Some(check);
+                return Ok(());
+            }
+            checked_stitched(input, sewn, "stitch", h).map(|_| ())
+        })?;
+        Ok((kept_as_checked(body, passed), h))
+    }
+
+    /// `body`, a stitch's result, marked as passed by the stitch's own check of it (`check`, at
+    /// the stitch's scope, on the body as the stitch made it: [`crate::validation::Known::stitch_passed`]),
+    /// so the check of the body kept at a feature's end ([`crate::validation::check_kept`]) takes
+    /// the stitch's verdict rather than checking the exported record again: that record's gaps
+    /// are held to the body's own tolerance, not to the zones the stitch sewed within, and the
+    /// export rewrites what it exports (a sheet kinked a hair, #32959, then fails `Bad Gap` there
+    /// though the stitch passed it). The mark is not the record's own check: a later operation that
+    /// asks it (a blend taking its input as checked) still checks the record.
+    fn kept_as_checked(body: Body, check: Option<solidcraft_smlib::CheckReport>) -> Body {
+        if check.is_some() {
+            crate::validation::know(&body, |k| k.stitch_passed = true);
+        }
+        body
     }
 
     /// [`stitched`] for Surface Offset's faces, not checked when the evaluation's validation mode
