@@ -1886,7 +1886,9 @@ fn facing_across(body: &Body, faces: &[usize], q: [f64; 3], reach: f64) -> Optio
 fn build_parts(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&WeldTask>, curved: bool) -> Result<(BuiltWeld, Option<WeldPick>)> {
     let s = settings;
     // chosen up front from the picks: never the current builder first and then this one
-    if (curved || curved::chosen(s, parts)) && let Some(joint) = curved::joint(s, parts, task) {
+    if (curved || curved::chosen(s, parts))
+        && let Some(joint) = curved::joint(s, parts, task)
+    {
         return Ok((curved::build(s, parts, &joint, task)?, None));
     }
     let level = level(s);

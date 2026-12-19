@@ -39,7 +39,8 @@ pub fn by_picks(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
     let Ok(line) = picked(s, "line", parts) else { return false };
     let kind = |p: &Picked| parts.get(p.part).map(|(_, body)| body.edge_curve_kind(p.index));
     let edges: Vec<&Picked> = line.iter().filter(|p| p.edge).collect();
-    let curved_edge = edges.iter().any(|&p| kind(p).is_some_and(|k| !matches!(k, EdgeCurveKind::Line | EdgeCurveKind::Polyline | EdgeCurveKind::Circle { .. })));
+    let curved_edge =
+        edges.iter().any(|&p| kind(p).is_some_and(|k| !matches!(k, EdgeCurveKind::Line | EdgeCurveKind::Polyline | EdgeCurveKind::Circle { .. })));
     let arcs_only = !edges.is_empty() && edges.iter().all(|&p| kind(p).is_some_and(|k| matches!(k, EdgeCurveKind::Circle { .. })));
     let curved_face = line.iter().any(|p| !p.edge && parts.get(p.part).is_some_and(|(_, body)| body.planar_face(p.index).is_none()));
     curved_edge || arcs_only || curved_face
