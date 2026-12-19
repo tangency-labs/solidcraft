@@ -1,7 +1,7 @@
 use super::{Group, Page};
 use solidcraft_ui_intent::{Act, Described, HostInstance, Intent, IntentQueue, Node, NodeId, NodeKind, Phase, Row, SelectMode};
 use solidcraft_ui_kit::{self as kit, PresentationState};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 pub const PAGE: Page = Page {
     id: "described-ui",
@@ -20,7 +20,7 @@ pub(crate) struct Example {
     state: PresentationState,
     queue: IntentQueue,
     log: VecDeque<String>,
-    collapsed_children: Vec<Row>,
+    collapsed_children: BTreeMap<NodeId, Vec<Row>>,
     preview: Option<Node>,
 }
 
@@ -32,7 +32,7 @@ impl Default for Example {
             let index = children.iter().position(|node| node.id.as_str() == "demo/modal")?;
             Some(children.remove(index))
         });
-        Self { snapshot, preview, state: Default::default(), queue: Default::default(), log: Default::default(), collapsed_children: Vec::new() }
+        Self { snapshot, preview, state: Default::default(), queue: Default::default(), log: Default::default(), collapsed_children: BTreeMap::new() }
     }
 }
 
@@ -76,7 +76,7 @@ impl Example {
 }
 
 // This example owns the data. The presenter sees only the snapshot at the start of the frame.
-pub(crate) fn apply(child: &mut Node, intent: &Intent, collapsed_children: &mut Vec<Row>) {
+pub(crate) fn apply(child: &mut Node, intent: &Intent, collapsed_children: &mut BTreeMap<NodeId, Vec<Row>>) {
     match (&mut child.kind, &intent.act) {
         (NodeKind::Group { children, .. }, _) => {
             for n in children {
@@ -95,8 +95,10 @@ pub(crate) fn apply(child: &mut Node, intent: &Intent, collapsed_children: &mut 
             v.revision = v.revision.saturating_add(1);
         }
         (NodeKind::Collection(c), Act::Select { ids, mode }) if c.window.rows.iter().any(|r| r.id == intent.node) => {
-            if *mode == SelectMode::Replace {
-                for row in collapsed_children.iter_mut() {
+            if *mode == SelectMode::Replace
+                && let Some(rows) = collapsed_children.get_mut(&child.id)
+            {
+                for row in rows {
                     row.selected = ids.contains(&row.id);
                 }
             }
@@ -114,9 +116,11 @@ pub(crate) fn apply(child: &mut Node, intent: &Intent, collapsed_children: &mut 
             if let Some(body) = c.window.rows.first_mut().filter(|row| row.id == intent.node && row.expanded != Some(*open)) {
                 body.expanded = Some(*open);
                 if *open {
-                    c.window.rows.append(collapsed_children);
+                    if let Some(mut rows) = collapsed_children.remove(&child.id) {
+                        c.window.rows.append(&mut rows);
+                    }
                 } else {
-                    *collapsed_children = c.window.rows.split_off(1);
+                    collapsed_children.insert(child.id.clone(), c.window.rows.split_off(1));
                 }
                 c.total_rows = c.window.rows.len() as u32;
             }

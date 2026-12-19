@@ -210,7 +210,7 @@ fn an_edited_colour_carries_the_tokens_that_share_it() {
 fn described_replace_clears_the_collapsed_sketch_selection() {
     use solidcraft_ui_intent::{Act, Described, Intent, NodeKind, Phase, SelectMode};
     let mut d: Described = serde_json::from_str(include_str!("pages/described.json")).unwrap();
-    let mut hidden = Vec::new();
+    let mut hidden = std::collections::BTreeMap::new();
     fn tree(node: &mut solidcraft_ui_intent::Node) -> Option<&mut solidcraft_ui_intent::Node> {
         if matches!(&node.kind, NodeKind::Collection(c) if c.shape == solidcraft_ui_intent::CollectionShape::Tree) {
             return Some(node);
@@ -232,4 +232,52 @@ fn described_replace_clears_the_collapsed_sketch_selection() {
     }
     let NodeKind::Collection(c) = &tree_node.kind else { unreachable!() };
     assert!(c.window.rows[0].selected && !c.window.rows[1].selected);
+}
+
+#[test]
+fn described_parts_selection_preserves_the_collapsed_tree_selection() {
+    use solidcraft_ui_intent::{Act, Collection, Described, Intent, Node, NodeKind, Phase, SelectMode};
+
+    fn collection<'a>(node: &'a Node, id: &str) -> Option<&'a Collection> {
+        if node.id.as_str() == id
+            && let NodeKind::Collection(c) = &node.kind
+        {
+            return Some(c);
+        }
+        let NodeKind::Group { children, .. } = &node.kind else { return None };
+        children.iter().find_map(|child| collection(child, id))
+    }
+
+    let mut d: Described = serde_json::from_str(include_str!("pages/described.json")).unwrap();
+    let mut hidden = std::collections::BTreeMap::new();
+    let tree = collection(&d.root, "demo/features").unwrap();
+    let body = tree.window.rows[0].id.clone();
+    let sketch = tree.window.rows[1].id.clone();
+    let parts = collection(&d.root, "demo/parts").unwrap();
+    let first_part = parts.window.rows[0].id.clone();
+    let second_part = parts.window.rows[1].id.clone();
+    for (target, act) in [
+        (&first_part, Act::Select { ids: vec![first_part.clone()], mode: SelectMode::Replace }),
+        (&sketch, Act::Select { ids: vec![sketch.clone()], mode: SelectMode::Replace }),
+        (&body, Act::Expand(false)),
+    ] {
+        pages::described::apply(&mut d.root, &Intent { node: target.clone(), act, instance: d.instance.clone(), phase: Phase::Commit }, &mut hidden);
+    }
+    assert_eq!(collection(&d.root, "demo/features").unwrap().window.rows.len(), 1);
+    assert_eq!(hidden.len(), 1);
+    let hidden_rows = hidden.values().next().unwrap();
+    assert_eq!(hidden_rows.len(), 1);
+    assert!(hidden_rows[0].selected, "collapsing the tree preserves its selected sketch");
+
+    for (target, act) in [(&second_part, Act::Select { ids: vec![second_part.clone()], mode: SelectMode::Replace }), (&body, Act::Expand(true))] {
+        // The live gallery dispatches through the root, which contains both collections.
+        pages::described::apply(&mut d.root, &Intent { node: target.clone(), act, instance: d.instance.clone(), phase: Phase::Commit }, &mut hidden);
+    }
+    let parts = collection(&d.root, "demo/parts").unwrap();
+    assert!(!parts.window.rows[0].selected && parts.window.rows[1].selected, "Replace still replaces the parts-list selection");
+    let tree = collection(&d.root, "demo/features").unwrap();
+    assert_eq!(tree.window.rows.len(), 2);
+    assert!(!tree.window.rows[0].selected, "selecting a part does not select the tree's body");
+    assert!(tree.window.rows[1].selected, "selecting a part must not clear the collapsed tree's selected sketch");
+    assert!(hidden.is_empty(), "expanding restores the sketch to its collection");
 }
