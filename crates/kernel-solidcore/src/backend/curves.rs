@@ -139,9 +139,9 @@ impl Curves for Solidcore {
         })
     }
 
-    fn curve_derivatives(&self, curve: &Curve, t: f64, order: usize) -> Result<Option<Vec<Vec3>>, CurveRefused> {
+    fn curve_derivatives(&self, curve: &Curve, t: f64, order: usize, below: bool) -> Result<Option<Vec<Vec3>>, CurveRefused> {
         let eval = ExactCurve::read(curve).map_err(|e| CurveRefused(e.to_string()))?;
-        Ok(eval.derivatives(t, order))
+        Ok(eval.derivatives(t, order, below))
     }
 
     fn fit_spline_bounds(&self, pieces: &[[[f64; 3]; 4]], near: &[(usize, [f64; 3])]) -> Result<FitSplineBounds, CurveRefused> {

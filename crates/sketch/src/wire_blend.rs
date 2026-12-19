@@ -197,7 +197,8 @@ impl Sketch {
     /// so follows its curves. Returns the new curve's id.
     pub fn blend_wire_ends_to(&mut self, a: (&str, WireEnd), b: (&str, WireEnd), order: usize) -> Result<String> {
         let (control, space) = self.blend_control_points_to(a, b, order)?;
-        let degree = u8::try_from(control.len().saturating_sub(1)).map_err(|_| SketchError::Invalid("the blend has too many control points".into()))?;
+        let degree =
+            u8::try_from(control.len().saturating_sub(1)).map_err(|_| SketchError::Invalid("the blend has too many control points".into()))?;
         let order = u8::try_from(order).map_err(|_| SketchError::Invalid("continuity out of range".into()))?;
         let id = self.add_drawn_control_in(&control, degree, space)?;
         if let Some(w) = self.wires.iter_mut().find(|w| w.id == id) {
@@ -224,10 +225,12 @@ impl Sketch {
         let [pa, _, _, pb] = g1;
         let read = |(id, end): (&str, WireEnd)| -> Result<(Vec<Vec3>, bool)> {
             let w = self.wires.iter().find(|w| w.id == id).ok_or_else(|| SketchError::Unknown(id.to_string()))?;
-            let (curve, t, rising) = w.end_piece(end).ok_or_else(|| {
-                SketchError::Invalid(format!("`{id}` is known only as its points: it has no curvature for a blend above G1"))
-            })?;
-            let d = curves::curve_derivatives(&curve, t, order)
+            let (curve, t, rising) = w
+                .end_piece(end)
+                .ok_or_else(|| SketchError::Invalid(format!("`{id}` is known only as its points: it has no curvature for a blend above G1")))?;
+            // The curve lies below `t` where its parameter rises to its end: the span that ends
+            // there is the curve's, at a knot of a spline it is a piece of.
+            let d = curves::curve_derivatives(&curve, t, order, rising)
                 .map_err(|e| SketchError::Invalid(format!("`{id}`: {}", e.0)))?
                 .ok_or_else(|| SketchError::Invalid(format!("`{id}` has no derivatives up to order {order} at that end")))?;
             Ok((d.into_iter().skip(1).collect(), rising))
@@ -311,7 +314,7 @@ impl Sketch {
                 _ => false,
             }
         };
-        let free = !self.wire_constraints.iter().any(|c| holds_blend(&c.kind, &w.id, w.fit.len()));
+        let free = !self.wire_constraints.iter().any(|c| !c.driven && holds_blend(&c.kind, &w.id, w.fit.len()));
         let order = usize::from(link.order);
         w.link.is_none()
             && (1..=MAX_BLEND_ORDER).contains(&order)

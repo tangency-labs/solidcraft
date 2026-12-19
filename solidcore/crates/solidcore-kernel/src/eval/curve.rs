@@ -228,9 +228,11 @@ impl CurveEval {
     /// spline's from its basis functions ([`EvalCurve::derivatives`], weights divided out); a
     /// polyline's segment, straight (zeros past the first). A traced intersection gives its
     /// first derivative only, so `None` past order 1. `None` too above
-    /// [`super::spline::MAX_PARTIAL_ORDER`] or where a value is not finite.
+    /// [`super::spline::MAX_PARTIAL_ORDER`] or where a value is not finite. Where `t` is a
+    /// spline's knot, `below` takes the span that ends there (the curve arriving at `t`, for a
+    /// piece of it that ends there), else the one that starts there.
     #[must_use]
-    pub fn derivatives(&self, t: f64, order: usize) -> Option<Vec<Vec3>> {
+    pub fn derivatives(&self, t: f64, order: usize, below: bool) -> Option<Vec<Vec3>> {
         if !t.is_finite() || order > super::spline::MAX_PARTIAL_ORDER {
             return None;
         }
@@ -241,9 +243,7 @@ impl CurveEval {
                 .collect()
         };
         let d = match self {
-            CurveEval::Line { start, end } => {
-                padded([*start + (*end - *start) * t, *end - *start])
-            }
+            CurveEval::Line { start, end } => padded([*start + (*end - *start) * t, *end - *start]),
             CurveEval::Conic { axes: a, radii } => {
                 let (s, c) = det::sin_cos(t);
                 let mut out = Vec::new();
@@ -259,13 +259,17 @@ impl CurveEval {
                 let (p, d) = self.leader(t)?;
                 padded([p, d])
             }
-            CurveEval::Spline(c) => c.derivatives(t, order)?,
+            CurveEval::Spline(c) => c.derivatives_from(t, order, below)?,
             CurveEval::Intersection(x) => {
-                if order > 1 {
-                    return None;
+                // The point alone is the traced point, which needs no tangent.
+                match order {
+                    0 => vec![self.point(t)?],
+                    1 => {
+                        let (p, d) = x.parameter_derivs(t)?;
+                        padded([p, d])
+                    }
+                    _ => return None,
                 }
-                let (p, d) = x.parameter_derivs(t)?;
-                padded([p, d])
             }
         };
         (d.len() == order + 1 && d.iter().all(|x| x.is_finite())).then_some(d)

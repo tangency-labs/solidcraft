@@ -655,6 +655,9 @@ impl Sketch {
         }
         let mut n = 0;
         let mut changes = Vec::new();
+        // Blends that follow their curves whose points as moved make no curve on their own:
+        // they are made again from their curves below, and judged then.
+        let mut deferred: Vec<(usize, SketchError)> = Vec::new();
         for (index, w) in self.wires.iter().enumerate().filter(|(_, w)| !w.fit.is_empty() && w.link.is_none()) {
             let mut fit = w.fit.clone();
             let mut changed = false;
@@ -678,11 +681,19 @@ impl Sketch {
                             .ok_or_else(|| SketchError::Invalid("a 3D arc's points must differ and not be collinear".into()))?;
                         (Some(arc), arc_polyline(&arc, ARC_TOL))
                     }
-                    None => (None, w.samples_of(&fit)?),
+                    None => match w.samples_of(&fit) {
+                        Ok(pts) => (None, pts),
+                        Err(e) if self.is_following_blend(&w.id) => {
+                            deferred.push((index, e));
+                            (None, w.pts.clone())
+                        }
+                        Err(e) => return Err(e),
+                    },
                 };
                 changes.push((index, fit, arc, pts));
             }
         }
+        let saved = self.wires_before(changes.iter().map(|c| c.0), !deferred.is_empty());
         for (index, fit, arc, pts) in changes {
             if let Some(w) = self.wires.get_mut(index) {
                 w.fit = fit;
@@ -692,7 +703,36 @@ impl Sketch {
         }
         // A blend on a curve that moved follows it, solved or not.
         self.follow_blends();
+        if let Some(e) = self.first_unmade(deferred) {
+            self.restore_wires(saved);
+            return Err(e);
+        }
         Ok(n)
+    }
+
+    /// The wires at `indices` as they are, to put back with [`Sketch::restore_wires`]; none
+    /// unless `keep`.
+    pub(crate) fn wires_before(&self, indices: impl Iterator<Item = usize>, keep: bool) -> Vec<(usize, Wire)> {
+        if !keep {
+            return Vec::new();
+        }
+        indices.filter_map(|i| self.wires.get(i).cloned().map(|w| (i, w))).collect()
+    }
+
+    /// Put back the wires [`Sketch::wires_before`] kept, and the blends that follow them.
+    pub(crate) fn restore_wires(&mut self, saved: Vec<(usize, Wire)>) {
+        for (i, w) in saved {
+            if let Some(slot) = self.wires.get_mut(i) {
+                *slot = w;
+            }
+        }
+        self.follow_blends();
+    }
+
+    /// Of the `deferred` blends (a wire's index, with why its points did not make a curve), the
+    /// first whose points still make none now that the blends have followed their curves.
+    pub(crate) fn first_unmade<E>(&self, deferred: Vec<(usize, E)>) -> Option<E> {
+        deferred.into_iter().find(|(i, _)| self.wires.get(*i).is_none_or(|w| w.samples_of(&w.fit).is_err())).map(|(_, e)| e)
     }
 
     /// Remove wires by id.

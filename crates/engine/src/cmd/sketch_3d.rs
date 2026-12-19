@@ -1704,7 +1704,7 @@ fn edit_drawn(
                 .filter(|w| !w.fit.is_empty() && w.link.is_none())
                 .ok_or_else(|| bad(cmd, format!("`{wire}` is not an editable drawn 3D curve")))?;
             let which: Vec<usize> = match index {
-                Some(i) if *i > 0 && *i + 1 < drawn.fit.len() && sk.is_following_blend(wire) => {
+                Some(i) if *i > 0 && *i < drawn.fit.len().saturating_sub(1) && sk.is_following_blend(wire) => {
                     return Err(bad(cmd, format!("`{wire}` is a blend that follows its curves: its inner control points move with them")));
                 }
                 Some(i) if *i < drawn.fit.len() => vec![*i],

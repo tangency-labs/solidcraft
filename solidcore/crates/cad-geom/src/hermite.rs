@@ -17,7 +17,9 @@ use crate::profile::{MAX_DERIVATIVE_ORDER, binom};
 use crate::vec_geom::{Vec2Geom, Vec3Geom};
 
 /// A vector the blend maths works on: a point or direction in the plane or in space.
-pub trait JetVector: Copy + Add<Output = Self> + Sub<Output = Self> + Mul<f64, Output = Self> {
+pub trait JetVector:
+    Copy + Add<Output = Self> + Sub<Output = Self> + Mul<f64, Output = Self>
+{
     /// The zero vector.
     const ZERO: Self;
     /// The dot product.
@@ -63,7 +65,12 @@ fn odd_sign(m: usize) -> f64 {
 #[must_use]
 pub fn hermite_bezier<V: JetVector>(p0: V, p1: V, d0: &[V], d1: &[V]) -> Option<Vec<V>> {
     let k = d0.len();
-    if k != d1.len() || k > MAX_DERIVATIVE_ORDER || !p0.finite() || !p1.finite() || d0.iter().chain(d1).any(|d| !d.finite()) {
+    if k != d1.len()
+        || k > MAX_DERIVATIVE_ORDER
+        || !p0.finite()
+        || !p1.finite()
+        || d0.iter().chain(d1).any(|d| !d.finite())
+    {
         return None;
     }
     let n = 2 * k + 1;
@@ -73,7 +80,9 @@ pub fn hermite_bezier<V: JetVector>(p0: V, p1: V, d0: &[V], d1: &[V]) -> Option<
     for (j, d) in (1..=k).zip(d0) {
         // `Δʲp₀ = P⁽ʲ⁾(0)·(n − j)!/n!`, and solving it for `pⱼ` puts `(−1)^(j − i + 1)` on every
         // control already known.
-        let value = head.iter().enumerate().fold(*d * scale(j), |acc, (i, p)| acc + *p * (odd_sign(j - i) * binom(j, i)));
+        let value = head.iter().enumerate().fold(*d * scale(j), |acc, (i, p)| {
+            acc + *p * (odd_sign(j - i) * binom(j, i))
+        });
         head.push(value);
     }
     // The same at the far end, reading the controls backwards: `Σᵢ(−1)ⁱ·C(j,i)·pₙ₋ᵢ` is
@@ -81,7 +90,12 @@ pub fn hermite_bezier<V: JetVector>(p0: V, p1: V, d0: &[V], d1: &[V]) -> Option<
     // already known. `tail` holds the controls from the last one backwards.
     let mut tail: Vec<V> = vec![p1];
     for (j, d) in (1..=k).zip(d1) {
-        let value = tail.iter().enumerate().fold(*d * (scale(j) * odd_sign(j + 1)), |acc, (i, p)| acc + *p * (odd_sign(j + i) * binom(j, i)));
+        let value = tail
+            .iter()
+            .enumerate()
+            .fold(*d * (scale(j) * odd_sign(j + 1)), |acc, (i, p)| {
+                acc + *p * (odd_sign(j + i) * binom(j, i))
+            });
         tail.push(value);
     }
     head.extend(tail.into_iter().rev());
@@ -94,7 +108,12 @@ fn divided<V: JetVector>(f: &[V], sigma: &[f64]) -> Option<Vec<V>> {
     let s0 = *sigma.first()?;
     let mut q: Vec<V> = Vec::new();
     for (m, fm) in f.iter().enumerate() {
-        let lower = q.iter().rev().zip(sigma.iter().skip(1)).take(m).fold(V::ZERO, |acc, (qi, si)| acc + *qi * *si);
+        let lower = q
+            .iter()
+            .rev()
+            .zip(sigma.iter().skip(1))
+            .take(m)
+            .fold(V::ZERO, |acc, (qi, si)| acc + *qi * *si);
         q.push((*fm - lower) * (1.0 / s0));
     }
     Some(q)
@@ -127,7 +146,15 @@ pub fn unit_speed_derivatives<V: JetVector>(d: &[V]) -> Option<Vec<V>> {
     }
     // The speed squared, `q = v·v`, and its square root `σ`: `σ_0 = √q_0`,
     // `σ_m = (q_m − Σ_{i=1..m−1} σ_i σ_{m−i}) / (2σ_0)`.
-    let q: Vec<f64> = (0..k).map(|m| v.iter().take(m + 1).zip(v.iter().take(m + 1).rev()).map(|(a, b)| a.inner(*b)).sum()).collect();
+    let q: Vec<f64> = (0..k)
+        .map(|m| {
+            v.iter()
+                .take(m + 1)
+                .zip(v.iter().take(m + 1).rev())
+                .map(|(a, b)| a.inner(*b))
+                .sum()
+        })
+        .collect();
     let s0 = q.first()?.sqrt();
     if !(s0 > 0.0 && s0.is_finite()) {
         return None;
@@ -135,14 +162,25 @@ pub fn unit_speed_derivatives<V: JetVector>(d: &[V]) -> Option<Vec<V>> {
     let mut sigma: Vec<f64> = vec![s0];
     for qm in q.iter().skip(1) {
         let m = sigma.len();
-        let cross: f64 = sigma.iter().skip(1).zip(sigma.iter().skip(1).rev()).take(m - 1).map(|(a, b)| a * b).sum();
+        let cross: f64 = sigma
+            .iter()
+            .skip(1)
+            .zip(sigma.iter().skip(1).rev())
+            .take(m - 1)
+            .map(|(a, b)| a * b)
+            .sum();
         sigma.push((qm - cross) / (2.0 * s0));
     }
     let mut out = Vec::new();
     let mut e = divided(&v, &sigma)?;
     out.push(*e.first()?);
     for _ in 1..k {
-        let de: Vec<V> = e.iter().enumerate().skip(1).map(|(m, x)| *x * m as f64).collect();
+        let de: Vec<V> = e
+            .iter()
+            .enumerate()
+            .skip(1)
+            .map(|(m, x)| *x * m as f64)
+            .collect();
         e = divided(&de, &sigma)?;
         out.push(*e.first()?);
     }
@@ -181,13 +219,34 @@ fn joint<V: JetVector>(d: &[V], reach: f64, flip: bool) -> Option<Vec<V>> {
 /// blend runs. `None` where the ends are at one place, either curve has no tangent at its end,
 /// the orders differ, or a value is not finite.
 #[must_use]
-pub fn blend_bezier<V: JetVector>(p0: V, d0: &[V], flip0: bool, p1: V, d1: &[V], flip1: bool) -> Option<Vec<V>> {
+pub fn blend_bezier<V: JetVector>(
+    p0: V,
+    d0: &[V],
+    flip0: bool,
+    p1: V,
+    d1: &[V],
+    flip1: bool,
+) -> Option<Vec<V>> {
     let chord = p1 - p0;
     let reach = chord.inner(chord).sqrt();
     if !(reach > 0.0 && reach.is_finite()) || d0.len() != d1.len() {
         return None;
     }
-    hermite_bezier(p0, p1, &joint(d0, reach, flip0)?, &joint(d1, reach, flip1)?)
+    let (d0, d1) = (joint(d0, reach, flip0)?, joint(d1, reach, flip1)?);
+    // Each half of the control points is made about its own end, so the binomial sums cancel
+    // over the chord and not over where the curve is: far from the origin the end derivatives
+    // keep their digits. The first half hangs on `p0`, the second on `p1`, both exactly.
+    let start = hermite_bezier(V::ZERO, chord, &d0, &d1)?;
+    let end = hermite_bezier(V::ZERO - chord, V::ZERO, &d0, &d1)?;
+    let half = start.len() / 2;
+    Some(
+        start
+            .iter()
+            .take(half)
+            .map(|q| *q + p0)
+            .chain(end.iter().skip(half).map(|q| *q + p1))
+            .collect(),
+    )
 }
 
 #[cfg(test)]

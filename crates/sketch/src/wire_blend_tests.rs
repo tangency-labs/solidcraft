@@ -178,7 +178,7 @@ fn line_and_arc(sk: &mut Sketch) -> (String, String) {
 /// The derivatives along its arc length of `curve` at `t`, read with its parameter (`rising`) or
 /// against it, as far as `order`.
 fn arc_length_jet(curve: &solidcraft_kernel::api::record::brep::Curve, t: f64, rising: bool, order: usize) -> Vec<Vec3> {
-    let d: Vec<Vec3> = curves::curve_derivatives(curve, t, order).unwrap().unwrap().into_iter().skip(1).collect();
+    let d: Vec<Vec3> = curves::curve_derivatives(curve, t, order, rising).unwrap().unwrap().into_iter().skip(1).collect();
     let mut e = cad_geom::hermite::unit_speed_derivatives(&d).unwrap();
     if !rising {
         for (i, x) in e.iter_mut().enumerate() {
@@ -262,7 +262,11 @@ fn a_blend_meets_every_kind_of_curve_end_to_g3() {
     let mut sk = Sketch::new();
     let fit = sk.add_drawn_wire_in(&[v(0.0, 0.0, 0.0), v(3.0, 4.0, 0.0), v(10.0, 4.0, 6.0), v(12.0, -2.0, 9.0)], WireSpace::Component).unwrap();
     let control = sk
-        .add_drawn_control_in(&[v(30.0, 0.0, 0.0), v(30.0, 0.0, 4.0), v(35.0, 3.0, 8.0), v(39.0, 0.0, 8.0), v(42.0, -5.0, 1.0)], 3, WireSpace::Component)
+        .add_drawn_control_in(
+            &[v(30.0, 0.0, 0.0), v(30.0, 0.0, 4.0), v(35.0, 3.0, 8.0), v(39.0, 0.0, 8.0), v(42.0, -5.0, 1.0)],
+            3,
+            WireSpace::Component,
+        )
         .unwrap();
     let arc = sk.add_drawn_arc_in(&[v(-10.0, 0.0, 0.0), v(-10.0, 7.0, 7.0), v(-10.0, 14.0, 0.0)], WireSpace::Component).unwrap();
     let edge = included(&mut sk, &bend_shown(), Some(bend(false)));
@@ -357,7 +361,7 @@ fn a_blend_keeps_its_shape_where_it_does_not_follow() {
     // A blend on a curve that is deleted forgets it.
     let follows = sk.blend_wire_ends_to((&line, WireEnd::Start), (&arc, WireEnd::End), 3).unwrap();
     assert!(sk.is_following_blend(&follows));
-    sk.remove_wires(&[arc.clone()]);
+    sk.remove_wires(std::slice::from_ref(&arc));
     assert_eq!(wire(&sk, &follows).blend, None);
 }
 
@@ -407,4 +411,39 @@ fn a_g1_blend_follows_a_turned_line_and_a_broken_one() {
     sk.solve_wires(None);
     let h = reach / 2.0_f64.sqrt();
     assert!(near(wire(&sk, &id).fit[1], v(10.0 + h, h, 0.0)), "{:?}", wire(&sk, &id).fit);
+}
+
+/// Lines along X over [−1, 0] and [3, 4] with a following G1 blend between them: its control
+/// points are 0, 1, 2, 3 along X. Moving the first line's end to x = 1 moves the blend's end
+/// with it, so for a moment its points are 1, 1, 2, 3, which make no curve; made again from the
+/// lines they are 1, 5/3, 7/3, 3 (a third of the chord of 2 along each tangent), and the move
+/// stands. The same when the 3D solve moves the end (a Fix at x = 1 on the joined ends). A
+/// driven dimension to an inner control point only measures: the blend still follows.
+#[test]
+fn a_blend_is_judged_after_it_follows_its_curves() {
+    let make = |sk: &mut Sketch| {
+        let a = sk.add_drawn_wire_in(&[v(-1.0, 0.0, 0.0), v(0.0, 0.0, 0.0)], WireSpace::Component).unwrap();
+        let b = sk.add_drawn_wire_in(&[v(3.0, 0.0, 0.0), v(4.0, 0.0, 0.0)], WireSpace::Component).unwrap();
+        let id = sk.blend_wire_ends_to((&a, WireEnd::End), (&b, WireEnd::Start), 1).unwrap();
+        (a, id)
+    };
+    let want = [v(1.0, 0.0, 0.0), v(5.0 / 3.0, 0.0, 0.0), v(7.0 / 3.0, 0.0, 0.0), v(3.0, 0.0, 0.0)];
+    let matches = |fit: &[Vec3]| fit.len() == 4 && fit.iter().zip(&want).all(|(g, w)| near(*g, *w));
+
+    let mut sk = Sketch::new();
+    let (a, id) = make(&mut sk);
+    sk.move_drawn_point(&a, 1, v(1.0, 0.0, 0.0)).unwrap();
+    assert!(matches(&wire(&sk, &id).fit), "{:?}", wire(&sk, &id).fit);
+
+    let mut sk = Sketch::new();
+    let (a, id) = make(&mut sk);
+    let point = |wire: &str, index: usize| crate::wire_solve::WirePoint { wire: wire.into(), index };
+    sk.add_wire_constraint(WireConstraintKind::Coincident { a: point(&a, 1), b: point(&id, 0) }).unwrap();
+    sk.add_wire_dimension(WireConstraintKind::Distance { a: point(&id, 1), b: point(&id, 3), value: 2.0 }, None, true).unwrap();
+    sk.add_wire_constraint(WireConstraintKind::Fix { p: point(&a, 1), at: v(1.0, 0.0, 0.0), exprs: None }).unwrap();
+    assert!(sk.is_following_blend(&id), "a driven dimension leaves it to follow");
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok && rep.blends_kept.is_empty(), "{rep:?}");
+    assert!(matches(&wire(&sk, &id).fit), "{:?}", wire(&sk, &id).fit);
+    assert!(sk.is_following_blend(&id));
 }
