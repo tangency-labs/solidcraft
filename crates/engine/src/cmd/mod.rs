@@ -86,6 +86,7 @@ mod drawing_template_import;
 mod drawing_ui;
 mod drawing_view;
 mod edit;
+mod edit_face;
 mod envelopes;
 mod export_stamp;
 mod extrude_component;
@@ -932,6 +933,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(construct_auto::COMMANDS.iter());
     v.extend(control_net::COMMANDS.iter());
     v.extend(net_edits::COMMANDS.iter());
+    v.extend(edit_face::COMMANDS.iter());
     v.extend(plugin::COMMANDS.iter());
     v.extend(plugin_storage::COMMANDS.iter());
     v.extend(construct::COMMANDS.iter());
