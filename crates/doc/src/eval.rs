@@ -3650,9 +3650,9 @@ impl Change {
 }
 
 impl<S> CachedEval<S> {
-    /// Whether its error or warning holds `name`.
+    /// Whether its error or warning holds `name`, or its refused-faces list names a feature by it.
     fn quotes(&self, name: &str) -> bool {
-        self.error.iter().chain(&self.warning).any(|m| m.contains(name))
+        self.error.iter().chain(&self.warning).any(|m| m.contains(name)) || self.refused_faces.as_deref().is_some_and(|l| lists_by(l, name))
     }
 
     /// The same evaluation, with `state` for its result.
@@ -10519,6 +10519,20 @@ fn feature_failure_code(error: &DocError) -> Option<kernel::ErrorCode> {
     }
 }
 
+/// Whether a refused-faces list names a face by the feature called `name` that made it.
+fn lists_by(list: &crate::RefusedFaces, name: &str) -> bool {
+    list.groups.iter().flat_map(|g| &g.faces).any(|f| f.feature.as_deref() == Some(name))
+}
+
+/// Whether the fast run's refusal that listed faces is the result in place of the certified run's
+/// outcome `certified`: only for a failure that says less, with no list of its own (`listed`).
+/// A certified success stands, as do a panic the kernel caught, a run the kernel stopped before
+/// it answered (`stopped`: cancelled, or out of fuel) and a cancelled job (`cancelled`): each is
+/// the reason the certified run gave no refusal, not a refusal that says less.
+fn fast_refusal_stands<T>(certified: &std::result::Result<T, kernel::KernelError>, listed: bool, stopped: bool, cancelled: bool) -> bool {
+    !listed && !stopped && !cancelled && matches!(certified, Err(e) if !matches!(e, kernel::KernelError::Internal(_)))
+}
+
 /// How a live preview runs features when "Certify geometry" is off.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum PreviewRigor {
@@ -12259,6 +12273,9 @@ impl Model {
                             let retried = kernel::rigor::CertifiedRetry::follows(retry.is_some());
                             // The run failed in a way its certified run gives again word for word.
                             let mut settled = false;
+                            // The kernel stopped the run before it answered (`Stopped`: cancelled,
+                            // or out of fuel), which the error below no longer says.
+                            let mut stopped = false;
                             let r = kernel::with_rigor(at, || {
                                 kernel::guard(&f.name, || {
                                     let _val_guard = EvalValidationGuard::new(validation);
@@ -12297,6 +12314,7 @@ impl Model {
                                         // A panic the kernel caught stays one.
                                         crate::DocError::Kernel(kernel::KernelError::Internal(m)) => kernel::KernelError::Internal(m),
                                         e => {
+                                            stopped = matches!(e, crate::DocError::Kernel(kernel::KernelError::Stopped(_)));
                                             kernel_error_code = feature_failure_code(&e);
                                             settled = proofs_cannot_change(&f.kind, &e)
                                                 || kernel_error_code.as_ref().is_some_and(kernel::failure::corner_edges_not_computed);
@@ -12349,11 +12367,11 @@ impl Model {
                                     // A certified run that fails without listing faces says less
                                     // than the fast run's refusal that listed them (a facts query
                                     // the proofs can't finish, C30): that refusal is the result.
-                                    // A panic the kernel caught and a cancel stay as they are.
-                                    let says_less = refused_faces.is_none()
-                                        && matches!(&r, Err(e) if !matches!(e, kernel::KernelError::Internal(_)))
-                                        && !kernel::watch::cancelled()
-                                        && !crate::progress::cancelled();
+                                    // A panic the kernel caught, a stop and a cancel stay as they are.
+                                    let cancelled = kernel::stop_token().is_some_and(|t| t.is_cancelled())
+                                        || kernel::watch::cancelled()
+                                        || crate::progress::cancelled();
+                                    let says_less = fast_refusal_stands(&r, refused_faces.is_some(), stopped, cancelled);
                                     if let Some((fast, faces, code)) = fast_refusal.take().filter(|_| says_less) {
                                         (refused_faces, kernel_error_code) = (Some(faces), code);
                                         break fast;
@@ -13265,11 +13283,14 @@ impl Model {
     /// False, leaving the model as it was, when the rename can't be followed that way and the
     /// design must be evaluated: the model isn't the design's, a body of that name comes and goes
     /// or isn't the same body throughout, a later body's name is worked out from a body later
-    /// features change, a message quotes it, or it is sheet metal or named in a later feature's
-    /// face references. The threads on it, cosmetic and modelled, take its new name.
+    /// features change, a message or a refused-faces list (the body its faces are on) quotes it,
+    /// or it is sheet metal or named in a later feature's face references. The threads on it,
+    /// cosmetic and modelled, take its new name.
     pub fn rename_body(&mut self, doc: &Document, old: &str, new: &str) -> bool {
         let Some(at) = self.body_rename_start(doc, old, new) else { return false };
-        let quoted = self.results.iter().skip(at).any(|r| [&r.error, &r.warning].into_iter().flatten().any(|m| m.contains(old)));
+        let quoted = self.results.iter().skip(at).any(|r| {
+            [&r.error, &r.warning].into_iter().flatten().any(|m| m.contains(old)) || r.refused_faces.as_deref().is_some_and(|l| l.body == old)
+        });
         if quoted || self.results.iter().any(|r| r.state.surface_sheets.iter().any(|x| x.body == old)) {
             return false;
         }
@@ -13360,8 +13381,8 @@ impl Model {
     /// Follow a rename of feature `id` to `doc`'s name for it without evaluating anything: a
     /// feature's name labels it (its result, its sketch, its construction geometry) but builds
     /// nothing. False, leaving the model as it was, when the model isn't the design's, the
-    /// feature failed, or an error, a warning or a sheet metal body's flat pattern quotes its old
-    /// name: evaluate then.
+    /// feature failed, or an error, a warning, a sheet metal body's flat pattern or a refused-faces
+    /// list (the feature that made a face) quotes its old name: evaluate then.
     pub fn rename_feature(&mut self, doc: &Document, id: u64) -> bool {
         // A cached result is found by what its feature reads, not by names. One quoting the old
         // name in its error or warning, or holding a sketch or construction entry under it, must
@@ -13385,6 +13406,11 @@ impl Model {
         // reordered ahead of the sketch it needs.
         let old = self.results.get(at).map(|r| r.name.clone()).unwrap_or_default();
         if self.results.iter().any(|r| r.error.as_deref().is_some_and(|e| r.id == id || e.contains(&old))) {
+            return false;
+        }
+        // So may a refused-faces list, which names the feature that made each face ("Box1 · wall")
+        // where its error doesn't.
+        if self.results.iter().any(|r| r.refused_faces.as_deref().is_some_and(|l| lists_by(l, &old))) {
             return false;
         }
         // So may a warning (a mirror of it while it is suppressed: "`{name}` suppressed and not
