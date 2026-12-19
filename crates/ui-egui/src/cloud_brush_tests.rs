@@ -1,10 +1,11 @@
 use serde_json::{Value, json};
 
 use crate::scenario::Harness;
+use solidcraft_engine::doc::ids::ObjectId;
 
 /// A 21×21 grid a millimetre apart at z = 0 (samples 0..441) over the same grid at z = -20
 /// (samples 441..882), seen from the top with the card's brush on.
-fn scan(name: &str) -> (Harness, u64, std::path::PathBuf) {
+fn scan(name: &str) -> (Harness, ObjectId, std::path::PathBuf) {
     let mut h = Harness::new();
     h.app.home.open = false;
     let dir = std::env::temp_dir().join(format!("solidcraft-cloud-brush-{name}-{}", std::process::id()));
@@ -19,7 +20,7 @@ fn scan(name: &str) -> (Harness, u64, std::path::PathBuf) {
         }
     }
     std::fs::write(&path, text).unwrap();
-    let id = h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"].as_u64().unwrap();
+    let id = ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"]).unwrap();
     h.call("ui.view", json!({"view": "top"}));
     h.app.tree.cloud_panel = Some(crate::browser::CloudPanel::new(&h.app, id));
     if let Some(p) = h.app.tree.cloud_panel.as_mut() {
@@ -57,7 +58,7 @@ fn a_stroke_takes_the_front_layer_and_a_subtract_stroke_and_clear_take_it_back()
     assert_eq!(selection(&mut h, json!({}))["count"], json!(0));
     let centre = screen(&mut h, [0.0, 0.0, 0.0]);
     let r = selection(&mut h, json!({"action": "stroke", "cloud": id, "pixels": [centre], "radius": 30}));
-    assert_eq!((r["cloud"].as_u64(), r["sample_count"].as_u64()), (Some(id), Some(882)));
+    assert_eq!((ObjectId::from_json(&r["cloud"]), r["sample_count"].as_u64()), (Some(id), Some(882)));
     let taken = all_indices(&mut h);
     assert_eq!(taken.len() as u64, r["count"].as_u64().unwrap());
     assert!(taken.len() > 4, "the brush covers several samples: {taken:?}");
@@ -227,7 +228,7 @@ fn the_highlight_shows_only_selected_samples_the_view_shows() {
 }
 
 /// How many selected samples the highlight draws in the view as it is now.
-fn highlighted(h: &Harness, id: u64) -> usize {
+fn highlighted(h: &Harness, id: ObjectId) -> usize {
     let ctx = egui::Context::default();
     let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
     let raw = h.app.session.doc.point_clouds.iter().find(|c| c.id == id).unwrap();

@@ -1315,7 +1315,8 @@ fn build_scene(
     // A route can join independently moving occurrences and change shape between frames.
     // Do not freeze the line in the first scene of an animation that only updates motion slots.
     let track_motions = tracked_out.is_some() && s.doc.cable_routes.is_empty();
-    let st = s.world_state()?;
+    // The welds' beads are drawn after the bodies, display only (`Session::drawn_world_state`).
+    let st = s.drawn_world_state()?;
     let section: Vec<SectionPlane> =
         section.iter().filter(|c| c.origin.is_finite() && c.normal.is_finite() && c.normal.len() > 1e-9).take(MAX_SECTION_PLANES).copied().collect();
     let mut sc = Scene {
@@ -1492,8 +1493,16 @@ fn build_scene(
             if opacity * shown >= solidcraft_viewport::SEE_THROUGH { look.flatten() } else { None }
         };
         let cut_solid = !section.is_empty() && body.is_closed() && opacity * shown >= solidcraft_viewport::SEE_THROUGH;
+        let thickness = matches!(s.analysis, Some(crate::SurfaceAnalysis::Thickness { .. }))
+            .then(|| s.thickness_map(body))
+            .flatten()
+            .filter(|m| m.skipped.is_none() && std::ptr::eq(m.source_mesh.as_ptr(), Arc::as_ptr(&mesh)));
+        let (drawn_mesh, values) = match thickness {
+            Some(m) => (Arc::clone(&m.mesh), Some(m.values.clone())),
+            None => (Arc::clone(&mesh), None),
+        };
         sc.meshes.push(SceneMesh {
-            mesh: Arc::clone(&mesh),
+            mesh: drawn_mesh,
             color,
             face_colors,
             finish,
@@ -1501,12 +1510,7 @@ fn build_scene(
             shown,
             closed: body.is_closed(),
             hatch: Default::default(),
-            // A Thickness analysis's values, measured at this mesh's positions.
-            values: matches!(s.analysis, Some(crate::SurfaceAnalysis::Thickness { .. }))
-                .then(|| s.thickness_map(body))
-                .flatten()
-                .filter(|m| m.skipped.is_none() && Arc::ptr_eq(&m.mesh, &mesh))
-                .map(|m| m.values.clone()),
+            values,
             motion_slot,
         });
         let at = sc.meshes.len() - 1;
@@ -1903,13 +1907,24 @@ pub fn sketch_shown_at(s: &Session, id: u64, path: &[u64]) -> bool {
     sketch_shown_in(s, id, Some(path))
 }
 
+/// Is this sketch open for editing?
+fn sketch_open(s: &Session, id: u64) -> bool {
+    s.active_sketch == Some(id) || s.feature_edit_sketch == Some(id)
+}
+
+/// Is this sketch open and drawn at the placement `path` whatever is hidden? The open sketch is
+/// drawn where it is edited; its copies at other placements follow their own folders.
+pub fn open_sketch_drawn_at(s: &Session, id: u64, path: &[u64]) -> bool {
+    sketch_open(s, id) && s.feature_path(s.doc.feature(id).map_or(0, |f| f.component)) == path
+}
+
 fn sketch_shown_in(s: &Session, id: u64, path: Option<&[u64]>) -> bool {
     let v = &s.visibility;
     let placement_hidden = match path {
         None => !s.feature_placement_visible(id) || s.feature_folder_hidden(id, "sketches"),
         Some(path) => !s.occurrence_visible(path) || s.feature_folder_hidden_at(id, path, "sketches"),
     };
-    if s.active_sketch == Some(id) || s.feature_edit_sketch == Some(id) {
+    if sketch_open(s, id) {
         // The open sketch is drawn where it is edited, its copies where their parts are shown.
         return path.is_none() || !placement_hidden;
     }
@@ -1961,6 +1976,7 @@ fn consumed_sketches(doc: &solidcraft_doc::Document) -> impl Iterator<Item = u64
         FeatureKind::Extrude { sketch, .. }
         | FeatureKind::Revolve { sketch, .. }
         | FeatureKind::CellGrid { sketch, .. }
+        | FeatureKind::LivingHinge { sketch, .. }
         | FeatureKind::SheetBase { sketch, .. }
         | FeatureKind::SheetContour { sketch, .. }
         | FeatureKind::SheetTab { sketch, .. }
@@ -2325,7 +2341,10 @@ mod tests {
         // negated, which the picture colours by.
         s.execute("inspect.thickness", &json!({"min": 25})).unwrap();
         let sc = scene(&s, &cam).unwrap();
-        assert_eq!(sc.analysis.unwrap().mode, solidcraft_viewport::AnalysisMode::Values { low: -50.0, high: -25.0 });
+        assert_eq!(
+            sc.analysis.unwrap().mode,
+            solidcraft_viewport::AnalysisMode::Thickness { low: -50.0, high: -25.0, clip_low: false, focus: false }
+        );
         let m = &sc.meshes[0];
         let values = m.values.as_ref().expect("thickness values");
         assert_eq!(values.len(), m.mesh.positions.len());

@@ -10,7 +10,7 @@ use crate::SectionPlane;
 fn cloud(points: &[[f32; 3]], transform: solidcraft_doc::Mat) -> PointCloud {
     let flat: Vec<f32> = points.iter().flatten().copied().collect();
     PointCloud {
-        id: 7,
+        id: solidcraft_doc::ids::ObjectId::numbered(7),
         name: "Scan".into(),
         file: "scan.ply".into(),
         origin: Vec3::new(0.0, 0.0, 0.0),
@@ -172,7 +172,7 @@ fn a_reload_or_another_cloud_does_not_fit_and_the_old_arrays_do() {
     reloaded.points = Points::new(reversed.iter().flatten().copied().collect::<Vec<f32>>().into());
     assert!(!sel.fits(&reloaded), "same count, reordered: other samples under the same indices");
     let mut other = c.clone();
-    other.id = 8;
+    other.id = solidcraft_doc::ids::ObjectId::numbered(8);
     assert!(!sel.fits(&other));
     // Undo back to the arrays the selection was made on (the document holds the same Arc).
     let undone = c.clone();

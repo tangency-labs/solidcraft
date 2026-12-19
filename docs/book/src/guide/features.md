@@ -437,20 +437,25 @@ Fillets and chamfers handle straight edges between planar faces, whole smooth lo
 neighbouring edges with mitred or spherical corners, and closed chains of curved edges (a rolling
 ball). See the roadmap's [known limitations](https://github.com/tangency-labs/solidcraft/blob/main/docs/roadmap-detail.md#known-limitations) for the rest.
 
-**Continuity** in the Fillet dialog chooses how a constant round meets its faces: **Tangent (G1)**,
-the circular round (the default), or **Curvature (G2)**, which blends straight edges between two
-planar faces with a G2 section instead of a circular arc. The tangent plane and curvature match
-each side face: curvature goes to zero at both contact rails, unlike a circular G1 fillet. The
-section's fullness gives it the same area as the circular section, so with perpendicular ends a
-G2 round changes the volume as much as a G1 round of that radius (removing material on a convex
-edge, adding it on a concave one) although its shape differs. With sloped ends the two volumes
-can differ. Each end
-must meet one planar face; perpendicular and sloped planar ends are supported. Curved
-edges/faces, multi-face ends, and intersecting corner blends are not supported; they return
-an error, not a G1 fallback.
-**Equivalent Radius** sets the same contact setback as a circular fillet (for a right angle,
-setback equals the entered value); it is not a constant curvature radius. Reduce/Taper to Fit
-are unavailable for this type.
+**Continuity** in the Fillet dialog controls how the round meets the adjacent faces.
+**Tangent (G1)**, the default, uses a circular section. **Curvature (G2)** matches both
+the tangent plane and the curvature of each face along the join. Where the round meets
+a plane, its curvature goes to zero.
+
+You can use **Curvature (G2)** on straight edges and on curved edges. For example,
+round the edge between two spline faces of a loft, or the closed rim of an extruded
+periodic spline. A closed rim has no end faces. To check the joins, run
+`inspect.continuity` on the body and look for the two seams along the fillet.
+
+**Equivalent Radius** sets the same contact setback as a circular fillet. Where two
+planes meet at a right angle, the setback equals the entered value. On a curved
+face, the setback can differ even at a right angle. Curvature varies across the round.
+Reduce and Taper to Fit are unavailable for this type.
+
+On a straight edge between planes, the G2 section has the same area as the circular
+section. With perpendicular ends, both rounds therefore remove the same volume at a
+convex edge or add the same volume at a concave edge. With sloped ends the volumes
+can differ.
 
 Scripts and MCP use the same command, for example on a 20 mm box:
 ```json
@@ -517,9 +522,9 @@ clicked, carried on past its edges) and **Picked faces** (that face and any you 
 an axis. Use it to sketch on a slope, for example the angled flange of a bracket.
 
 1. Choose **Construct › Plane at Angle**.
-2. For **Plane**, click the plane or flat face to turn from.
+2. For **Plane**, click the plane or flat face to turn from, or leave it empty for the shortcuts below.
 3. For **Axis**, click the line to turn about: a straight edge, a sketch line or a construction
-   axis. A round edge or a cylinder face gives its own axis.
+   axis, or choose a world X, Y or Z axis. A round edge or a cylinder face gives its own axis.
 4. Type the **Angle** (it starts at 45 deg). A negative angle turns the plane the other way. When
    **Plane** is an origin or construction plane and the option below is **Default**, you can also
    drag the handle in the view.
@@ -533,16 +538,47 @@ The **Axis** option under the angle says how the axis is used:
 | Through the axis | The picked plane is first brought onto the axis, so the new plane contains the whole axis. |
 | Use axis direction only | Only the direction of the axis counts. The plane turns about a line in that direction through **Pivot** (a vertex, sketch point or construction point) projected onto the picked plane, or through the plane's origin if you pick none. |
 
-You can leave **Plane** empty and pick only a straight edge or a sketch line as the **Axis**. The
-new plane goes through it. At 0° it lies on a flat face along the edge, or stands square to the
-line's sketch. So the edge needs a flat face along it, and the line must belong to a 2D sketch,
-not a 3D one. **Use axis direction only** needs a **Plane**.
+Leave **Plane** empty to make the plane pass through the selected **Axis**. The 0° reference depends on the pick:
+
+- **Origin or construction axis:** XY aligned to the axis. XZ is used instead only when the length
+  of the unit XY normal projected perpendicular to the current axis is at most `1e-6`.
+  This length is the sine of the angle between the axis and vertical: even an axis 1° off
+  vertical uses XY.
+- **Straight edge with an adjacent flat face along it:** that face supplies the reference.
+  A straight edge without such a face cannot be used alone.
+- **2D sketch line:** a plane perpendicular to the sketch. A 3D sketch line cannot be used alone.
+
+This reference is calculated anew from the current axis or supporting geometry at each rebuild;
+it is not a stored base plane. Explicitly picked planes are unchanged by this automatic choice.
+
+**Use axis direction only** needs a **Plane**; it is unavailable when using the axis alone.
 
 From a script, the command is `construct.plane.at_angle`:
 
 ```json
 [{"command": "construct.plane.at_angle", "params": {"base": "XY", "axis": "Y", "angle": "30 deg"}}]
 ```
+
+Omit `base` to use the axis alone, including an explicit `{"origin": [0, 0, 10], "dir": [1, 0, 0]}`.
+
+## Turning a construction plane or axis around
+
+A construction plane faces one way, and a construction axis points one way. Sketches and features
+built on them follow that way. If a plane faces the wrong way, a sketch on it faces the wrong way
+too, and an offset plane from it goes to the wrong side.
+
+To turn one around, edit it (double-click it, or **Edit Feature**) and tick **Reverse normal** for a
+plane, or **Reverse direction** for an axis, under **Options**. The same option is in the window
+when you make one. An arrow in the view shows which way the plane faces or the axis points.
+
+- A plane stays where it is, and its normal points the other way. Sketches on it turn over, and
+  offset planes from it go to the other side.
+- An axis stays where it is, and points the other way. A plane at an angle about it, and a
+  circular pattern of less than a full turn about it, turn the other way. A revolve about it
+  stays as it is: it turns the way its own direction option says.
+
+The plane or axis stays the same feature, so you don't need to fix what is built on it one by
+one. From a script, give `reverse: true` to any `construct.plane.*` or `construct.axis.*` command.
 
 ## Cell Grid
 
@@ -745,6 +781,11 @@ still be added through `set`. The fields of the common features:
 | Mirror | `plane`, `features`, `bodies`, `combine` |
 
 For any other feature, `timeline.inspect` shows the fields.
+
+A hole placed by length expressions keeps them in `at`, and one placed at a single sketch point
+follows that point; its `position` stays the point it was given when it was made. For such a hole
+`timeline.inspect` also returns `position_now`: where the expressions or the point place it now,
+after a parameter or the sketch changed.
 
 Where a command takes a face as a point (`face.delete`, `solid.shell`, `solid.draft`,
 `solid.offset_face`, `solid.transform_face`, `solid.split_face`, the `faces` of `solid.replace_face`, and the `face` of

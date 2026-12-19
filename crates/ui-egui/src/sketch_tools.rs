@@ -959,7 +959,8 @@ pub fn refine_snap(
     for h in hits.iter().cloned() {
         if let Hit::Vertex { point, body } = h {
             use solidcraft_engine::snap::SnapKind;
-            let vertex = Some(format!("vertex:{},{},{}", point.x, point.y, point.z));
+            // A later vertex can guide a click, but cannot become a linked sketch point.
+            let vertex = app.session.can_link_sketch_vertex(&body, point).then(|| format!("vertex:{},{},{}", point.x, point.y, point.z));
             let (label, arg) = match crate::snap_wake::woken_at(app, point).map(|p| p.kind) {
                 Some(SnapKind::Centre | SnapKind::FaceCentre) => ("Ctr", None),
                 Some(SnapKind::Middle) => ("Mid", None),
@@ -2131,7 +2132,7 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                 IMAGE.with(|i| *i.borrow_mut() = None);
                 app.tool = None;
                 // A framed image is placed and sized by its rectangle's constraints, not the card.
-                if let Some(id) = v["canvas"].as_u64().filter(|_| v.get("frame").is_none()) {
+                if let Some(id) = v.get("canvas").and_then(solidcraft_engine::doc::ids::ObjectId::from_json).filter(|_| v.get("frame").is_none()) {
                     app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(app, id, false));
                 }
             }
@@ -2487,7 +2488,7 @@ pub(crate) fn drop_gone_picks(app: &SolveApp, t: &mut Tool) -> bool {
     // A dimension also picks a line's middle as `mid:<line>`, which stands while its line does.
     let stands = |id: &str| {
         ss.sketch.curve_index(id).is_some()
-            || (ss.sketch.is_drawn_line(id) && crate::tools::takes_drawn_3d_line(t.cmd))
+            || crate::tools::takes_drawn_3d_curve(t.cmd, Some(&ss.sketch), id)
             // A node of a drawn 3D curve, `<wire>.<index>`, for the tools that take one (#29210).
             || (ss.sketch.wire_point(id).is_some() && crate::tools::takes_drawn_3d_point(t.cmd))
             // A corner added with Include 3D Geometry, a one-point linked wire (#29215, #30208).
@@ -2495,6 +2496,11 @@ pub(crate) fn drop_gone_picks(app: &SolveApp, t: &mut Tool) -> bool {
             || ss.sketch.resolve_point(id).is_some()
             || id.strip_prefix("mid:").is_some_and(|line| ss.sketch.curve_index(line).is_some())
             || matches!(id, "x" | "y")
+            || (crate::tools::takes_plane_pick(t.cmd)
+                && (solidcraft_engine::sketch::OriginPlane::from_name(id).is_some()
+                    || app.session.doc.features.iter().any(|f| {
+                        matches!(f.kind, solidcraft_engine::doc::FeatureKind::ConstructionPlane { .. }) && f.name == id
+                    })))
             || id.starts_with('{')
     };
     // Horizontal and Vertical keep their first point, a point's id or a line's middle, until
@@ -3441,6 +3447,19 @@ fn constraint_entities(k: &solidcraft_engine::sketch::ConstraintKind) -> (Vec<us
 pub(crate) enum Fixed {
     Curve(usize),
     Point(usize),
+}
+
+/// Whether `rect` is clear of the constraint and Fix glyphs drawn this frame.
+pub(crate) fn clear_of_glyphs(rect: egui::Rect) -> bool {
+    let side = GLYPH_PX.with(Cell::get);
+    let covers = |(_, c): &(String, Pos2)| egui::Rect::from_center_size(*c, egui::vec2(side, side)).intersects(rect);
+    !GLYPHS.with(|g| g.borrow().iter().any(covers)) && !FIXED_GLYPHS.with(|f| f.borrow().iter().any(covers))
+}
+
+/// The middle of curve `ci`: where a one-curve constraint's glyph goes, and where a constraint
+/// tool numbers the curve as a pick (#28169).
+pub(crate) fn curve_middle(sk: &solidcraft_engine::sketch::Sketch, ci: usize) -> Option<Vec2> {
+    glyph_anchors(sk, &solidcraft_engine::sketch::ConstraintKind::Horizontal { l: ci }).first().map(|&(at, _)| at)
 }
 
 /// Where the Fix glyphs of geometry fixed by its own flag go: every fixed curve (a line, arc,

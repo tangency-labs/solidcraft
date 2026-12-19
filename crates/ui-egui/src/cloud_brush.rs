@@ -15,6 +15,7 @@ use cad_geom::vec_geom::{clip_segment, steps_along, within_radius};
 use egui::{Event, PointerButton, Pos2, Stroke};
 use serde_json::{Value, json};
 use solidcraft_engine::SectionPlane;
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::point_cloud::{Filter, PointCloud};
 use solidcraft_engine::point_cloud_pick::section_keeps;
 use solidcraft_engine::point_cloud_select::{BrushReach, Cover, SampleSelection, samples_under_brush};
@@ -133,7 +134,7 @@ struct Preview {
 /// the selection is as it was (its edit mark, which no other selection shares).
 struct Highlight {
     eligible: Eligible,
-    cloud: u64,
+    cloud: ObjectId,
     edits: u64,
     count: usize,
     dots: Vec<Pos2>,
@@ -147,7 +148,7 @@ fn xy(p: Pos2) -> [f64; 2] {
     [f64::from(p.x), f64::from(p.y)]
 }
 
-fn shown(session: &solidcraft_engine::Session, id: u64) -> Option<&PointCloud> {
+fn shown(session: &solidcraft_engine::Session, id: ObjectId) -> Option<&PointCloud> {
     solidcraft_engine::view::shown_point_clouds(session).find(|c| c.id == id)
 }
 
@@ -219,7 +220,7 @@ fn cloud_index_pending(app: &SolveApp, c: &PointCloud, feedback: Option<&egui::C
 /// The samples of shown cloud `id` a brush of `radius` points at `at` covers that the view
 /// shows, ascending; `None` when the cloud is not shown. While the cloud's or a body's pick index
 /// is being built there is no answer yet (with `feedback`, the view is drawn again to ask).
-fn under(app: &SolveApp, proj: &Proj, id: u64, at: Pos2, radius: f32, feedback: Option<&egui::Context>) -> Option<Under> {
+fn under(app: &SolveApp, proj: &Proj, id: ObjectId, at: Pos2, radius: f32, feedback: Option<&egui::Context>) -> Option<Under> {
     let raw = shown(&app.session, id)?;
     if cloud_index_pending(app, raw, feedback) {
         return Some(Under::Waiting);
@@ -248,7 +249,7 @@ fn under(app: &SolveApp, proj: &Proj, id: u64, at: Pos2, radius: f32, feedback: 
 /// `Some(false)` while an index it needs is being built (nothing changed); `None` when the cloud
 /// is not shown.
 #[allow(clippy::too_many_arguments)]
-fn dab(app: &mut SolveApp, proj: &Proj, id: u64, at: Pos2, radius: f32, subtract: bool, feedback: Option<&egui::Context>) -> Option<bool> {
+fn dab(app: &mut SolveApp, proj: &Proj, id: ObjectId, at: Pos2, radius: f32, subtract: bool, feedback: Option<&egui::Context>) -> Option<bool> {
     let Under::Samples(samples) = under(app, proj, id, at, radius, feedback)? else { return Some(false) };
     let raw = shown(&app.session, id)?;
     let mut sel = app.tree.cloud_selection.take().filter(|s| s.fits(raw)).unwrap_or_else(|| SampleSelection::new(raw));
@@ -270,7 +271,7 @@ fn dab(app: &mut SolveApp, proj: &Proj, id: u64, at: Pos2, radius: f32, subtract
 fn paint_to(
     app: &mut SolveApp,
     proj: &Proj,
-    id: u64,
+    id: ObjectId,
     from: Option<Pos2>,
     to: Pos2,
     radius: f32,
@@ -298,7 +299,7 @@ fn paint_to(
 fn paint_waiting(
     app: &mut SolveApp,
     proj: &Proj,
-    id: u64,
+    id: ObjectId,
     mut waiting: Waiting,
     radius: f32,
     subtract: bool,
@@ -498,7 +499,7 @@ fn status(app: &SolveApp) -> Value {
 }
 
 fn stroke(app: &mut SolveApp, p: &Value) -> Result<(), String> {
-    let id = p.get("cloud").and_then(Value::as_u64).ok_or("ui.cloudSelection: a stroke needs `cloud`, a point cloud's id")?;
+    let id = p.get("cloud").and_then(ObjectId::from_json).ok_or("ui.cloudSelection: a stroke needs `cloud`, a point cloud's id")?;
     if shown(&app.session, id).is_none() {
         return Err(format!("ui.cloudSelection: point cloud {id} is not shown"));
     }

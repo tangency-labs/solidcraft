@@ -36,7 +36,7 @@ fn next_edit() -> u64 {
 /// A set of samples of one cloud, by index into the samples the cloud held when it was made.
 #[derive(Clone, Debug)]
 pub struct SampleSelection {
-    cloud: u64,
+    cloud: solidcraft_doc::ids::ObjectId,
     /// The samples the indices refer to ([`Points::samples`]). Weak: a selection never keeps
     /// samples alive, and while it exists the token's address can't be reused for other samples.
     samples: Weak<()>,
@@ -63,7 +63,7 @@ impl SampleSelection {
     }
 
     /// The id of the cloud the selection belongs to.
-    pub fn cloud(&self) -> u64 {
+    pub fn cloud(&self) -> solidcraft_doc::ids::ObjectId {
         self.cloud
     }
 

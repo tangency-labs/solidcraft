@@ -13,6 +13,8 @@ dogbone
   face points: [0, 0, 0]
 frame_gusset
   moves: supports[0].plane.axis_dir[0], supports[0].plane.axis_dir[1], supports[0].plane.axis_origin[0], supports[0].plane.axis_origin[1], supports[0].plane.axis_origin[2], supports[1].plane.axis_dir[0], supports[1].plane.axis_dir[1], supports[1].plane.axis_origin[0], supports[1].plane.axis_origin[1], supports[1].plane.axis_origin[2]
+frame_joint_plate
+  moves: joints[0].plane.axis_dir[0], joints[0].plane.axis_dir[1], joints[0].plane.axis_origin[0], joints[0].plane.axis_origin[1], joints[0].plane.axis_origin[2]
 body_transfer
 sketch
   moves: plane.axis_dir[0], plane.axis_dir[1], plane.axis_origin[0], plane.axis_origin[1], plane.axis_origin[2]
@@ -181,6 +183,10 @@ cell_grid
   moves: anchor[0], anchor[1], anchor[2]
   profiles: 1 indices
   placement: cell_grid.x, cell_grid.y, cell_grid.z
+living_hinge
+  moves: anchor[0], anchor[1], anchor[2]
+  profiles: 1 indices
+  placement: living_hinge.x, living_hinge.y, living_hinge.z
 tab_slot
   moves: tab_plates[0].near[0], tab_plates[0].near[1], tab_plates[0].near[2]
 sheet_base
@@ -265,6 +271,9 @@ surface_match
   moves: edges[0][0], edges[0][1], edges[0][2], faces[0][0], faces[0][1], faces[0][2]
   face points: [0, 0, 0]
 surface_fair
+  moves: faces[0][0], faces[0][1], faces[0][2]
+  face points: [0, 0, 0]
+surface_rebuild
   moves: faces[0][0], faces[0][1], faces[0][2]
   face points: [0, 0, 0]
 surface_morph
