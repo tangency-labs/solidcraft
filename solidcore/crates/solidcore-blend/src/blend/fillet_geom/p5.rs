@@ -1013,6 +1013,19 @@ impl FilletBrep {
         Ok((rail, own))
     }
 
+    /// The side cut at this split end starts where a rail crosses a smooth seam.
+    fn split_at_tangent_seam(&self, v: VertexId) -> Result<bool> {
+        for side in vertex::edges(self.brep(), v, None)? {
+            if self.fillet_edge(side)?.fillet_edge_type() == FilletEdgeType::FilletXSideFace {
+                let (a, b) = self.edge_ends(side, OP_INT_FILLET)?;
+                return Ok(self
+                    .fillet_vertex(if a == v { b } else { a })?
+                    .is_tangent_end());
+            }
+        }
+        Ok(false)
+    }
+
     /// The curved face a split end of a side edge sits on: the face the side curve
     /// must stay on (#23831). None where no end is classified on a curved face (the
     /// plane through the corner then holds the curve).
@@ -1104,8 +1117,13 @@ impl FilletBrep {
         let tol = smin(fs1.approx_tol_3d, fs2.approx_tol_3d);
         let angle_tol = smin(fs1.ang_tol_rad, fs2.ang_tol_rad);
         let mut points = [self.vertex_point(start)?, self.vertex_point(end)?];
+        let mut section_on_second = None;
         for (v, point) in [start, end].into_iter().zip(points.iter_mut()) {
             let (rail, own) = self.split_end_rail(v, target)?;
+            if self.split_at_tangent_seam(v)? {
+                // Use the sections of the round cut by the face across the seam.
+                section_on_second = Some(own == g1);
+            }
             let opposite = if own == g1 {
                 &s2
             } else if own == g2 {
@@ -1141,21 +1159,25 @@ impl FilletBrep {
         let [p, q] = points;
         set_vertex_point(self.brep_mut(), start, p)?;
         set_vertex_point(self.brep_mut(), end, q)?;
-        let mut direction = q - p;
-        let curves = srf_srf_intersection(
-            k,
-            self,
-            Some(start),
-            Some(end),
-            Some(&mut direction),
-            None,
-            &s1,
-            &s2,
-            tol,
-            angle_tol,
-            true,
-            None,
-        )?;
+        let curves = if let Some(second) = section_on_second {
+            super::tangent_end_rib::split_mitre(k, [&s1, &s2], points, second, tol)?
+        } else {
+            let mut direction = q - p;
+            srf_srf_intersection(
+                k,
+                self,
+                Some(start),
+                Some(end),
+                Some(&mut direction),
+                None,
+                &s1,
+                &s2,
+                tol,
+                angle_tol,
+                true,
+                None,
+            )?
+        };
         let curve = curves
             .curve_3d
             .ok_or_else(|| broken_link(OP_INT_FILLET, SSI_NO_CURVE))?;

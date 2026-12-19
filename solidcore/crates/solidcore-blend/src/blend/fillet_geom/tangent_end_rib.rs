@@ -430,6 +430,105 @@ fn settled_point(
     })
 }
 
+/// A split bevel ending across a smooth seam. At a near touch a trace can run
+/// out on the continuation of the rail beyond its face. Instead hold the two
+/// rail crossings and solve across the round that runs on past the seam.
+/// Prove the resulting crease over its whole length against both rounds.
+pub(super) fn split_mitre(
+    k: &Kernel,
+    [a, b]: [&Surface; 2],
+    [p, q]: [Point3; 2],
+    second: bool,
+    tol: f64,
+) -> Result<super::p4::SrfSrfCurves> {
+    use crate::blend::blend_corner::proved_trim::{held_in_domain, proved_trim_gap};
+    use crate::surface::procedural_blend::NetScope;
+    use crate::surface::surface::p4::NoObject;
+
+    let refused = |reason| SolidError::Unsupported {
+        operation: "blend::fillet_geom::tangent_end_rib::split_mitre",
+        reason,
+    };
+    let _scope = NetScope::exact(k);
+    let (f, e) = if second { (b, a) } else { (a, b) };
+    let foot = |s: &Surface, x| {
+        let d = s.drop_point::<NoObject>(
+            k,
+            x,
+            &s.natural_uv_domain_with_nurb(k)?,
+            &DropPointOptions::default(),
+        )?;
+        if d.success && d.gap <= tol {
+            Ok(d.result_uv)
+        } else {
+            Err(refused("the split mitre's end is off its round"))
+        }
+    };
+    let (u0, u1) = (foot(f, p)?, foot(f, q)?);
+    let (v0, v1) = (foot(e, p)?, foot(e, q)?);
+    let xyz = |uv: Point2| Point3::new(uv.x, uv.y, 0.0);
+    // As in section_mitre_curve, double the intervals up to the mitre's work limit.
+    // The fillet runs along u. Fix v across it, solving for u and both
+    // parameters of the other round from the chord between the known ends.
+    let mut spans = 8;
+    while spans <= 256 {
+        k.check_cancelled(OP_RIB)?;
+        let mut ts = vec![0.0];
+        let mut xs = vec![p];
+        let mut us = vec![xyz(u0)];
+        let mut vs = vec![xyz(v0)];
+        for i in 1..spans {
+            let t = f64::from(i) / f64::from(spans);
+            let u = u0 + (u1 - u0) * t;
+            let v = v0 + (v1 - v0) * t;
+            let (alpha, uv, x) = tangent_end_rib_point(k, f, e, 1, u.y, u.x, v, None)?
+                .ok_or_else(|| refused("the split mitre has no crossing at a section"))?;
+            ts.push(t);
+            xs.push(x);
+            us.push(Point3::new(alpha, u.y, 0.0));
+            vs.push(xyz(uv));
+        }
+        ts.push(1.0);
+        xs.push(q);
+        us.push(xyz(u1));
+        vs.push(xyz(v1));
+        let fit = |points: &[Point3], dim| {
+            BSplineCurve::create_interpolating_curve_with_params(
+                ParamMethod::Uniform,
+                dim,
+                3,
+                points,
+                &[],
+                None,
+                false,
+                Some(&ts),
+            )
+        };
+        let curve = Curve::from(fit(&xs, 3)?);
+        let mut trims = Vec::new();
+        for (s, pts) in [(f, us), (e, vs)] {
+            let mut trim = fit(&pts, 2)?;
+            held_in_domain(&mut trim, &s.natural_uv_domain_with_nurb(k)?)?;
+            let trim = Curve::from(trim);
+            let proof = proved_trim_gap(k, s, &trim, &curve, curve.natural_interval(), tol)?;
+            if proof.is_none() {
+                break;
+            }
+            trims.push(trim);
+        }
+        if let Ok([u, v]) = <[Curve; 2]>::try_from(trims) {
+            let (u, v) = if second { (v, u) } else { (u, v) };
+            return Ok(super::p4::SrfSrfCurves {
+                curve_3d: Some(curve),
+                uv_curve1: Some(u),
+                uv_curve2: Some(v),
+            });
+        }
+        spans *= 2;
+    }
+    Err(refused("the split mitre is not proved on both rounds"))
+}
+
 /// The curves of [`tangent_end_rib`].
 #[derive(Debug, Clone)]
 pub struct TangentEndRib {
