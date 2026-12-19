@@ -440,6 +440,25 @@ fn on_rail(b: &Brep, e: EdgeId, at: Point3, axis: Vec3, tol: f64) -> Result<bool
         && off_line(vertex::point(b, end)?, at, axis) <= tol)
 }
 
+/// One end of a circular rail, measured from the centre of its circle.
+fn on_half_circle(
+    d: Vec3,
+    toward_contact: Vec3,
+    normal: Vec3,
+    radius: f64,
+    tol: f64,
+) -> Result<bool> {
+    if ![d.x, d.y, d.z].into_iter().all(f64::is_finite) {
+        return Err(crate::error::SolidError::invalid_input(
+            "blend::touching_faces::round_face",
+            "non-finite circular rail endpoint",
+        ));
+    }
+    Ok(d.dot(toward_contact) >= -tol
+        && d.dot(normal).abs() <= tol
+        && (d.length() - radius).abs() <= tol)
+}
+
 /// On `b`, the body cut by the sweep: its round face and its two end edges, the
 /// edges the chain runs on through. The face is the one between the two rails (the
 /// edges along the section's tangent points); `None` unless there is exactly one such face,
@@ -455,7 +474,7 @@ fn on_rail(b: &Brep, e: EdgeId, at: Point3, axis: Vec3, tol: f64) -> Result<bool
 /// on the opposite side of the bore.
 ///
 /// # Errors
-/// Failures reading the B-rep.
+/// Failures reading the B-rep or a non-finite circular rail endpoint.
 pub fn round_face(
     k: &Kernel,
     b: &Brep,
@@ -480,10 +499,7 @@ pub fn round_face(
         let toward_contact = (round.at - origin).unitize()?;
         for v in [start, end] {
             let d = vertex::point(b, v)? - centre;
-            if d.dot(toward_contact) < -tol
-                || d.dot(round.reference).abs() > tol
-                || (d.length() - radius).abs() > tol
-            {
+            if !on_half_circle(d, toward_contact, round.reference, radius, tol)? {
                 return Ok(false);
             }
         }
@@ -542,4 +558,22 @@ pub fn round_face(
         found = Some((face, [first, second]));
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn circular_rail_end_requires_finite_coordinates() {
+        let tol = 1. / 1024.;
+        let on = |d| on_half_circle(d, Vec3::Y, Vec3::Z, 1., tol);
+        assert!(on(Vec3::Y * (1. + tol)).unwrap());
+        assert!(!on(-Vec3::Y).unwrap());
+        for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(matches!(
+                on(Vec3::new(x, 1., 0.)),
+                Err(crate::error::SolidError::InvalidInput { .. })
+            ));
+        }
+    }
 }
