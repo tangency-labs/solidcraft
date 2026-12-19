@@ -631,6 +631,56 @@ pub fn tangent_end_rib(
     )
 }
 
+/// Not upstream (#14073): the other end of the fillet surface's section through
+/// `tangent_end`, a point of one of its rails: the `other_end` that orients a rib run to a
+/// stop (the split end of a bevel at a tangent seam, where the smaller round's rail crosses
+/// this round). The rails bound the fillet surface across its sections, so the point is the
+/// surface at the far side of the section parameter's interval.
+///
+/// # Errors
+///
+/// [`BlendFailure::RibPointNotDropped`] when `tangent_end` does not drop onto the fillet
+/// surface; a [`BlendFailure::Defect`] when it lies off the surface, or on no rail (on no
+/// side of either parameter's interval, or on a side of both); those of the evaluation.
+pub(super) fn section_other_rail_end(
+    k: &Kernel,
+    fillet: &Surface,
+    tangent_end: Point3,
+    approx_tol: f64,
+) -> Result<Point3> {
+    let dom = fillet.natural_uv_domain_with_nurb(k)?;
+    let d = fillet.drop_point::<crate::surface::surface::p4::NoObject>(
+        k,
+        tangent_end,
+        &dom,
+        &DropPointOptions::default(),
+    )?;
+    if !d.success {
+        return Err(not_dropped(RibPoint::TangentEnd, false, approx_tol));
+    }
+    if d.gap > approx_tol {
+        return Err(defect(OP_RIB, END_OFF_FILLET));
+    }
+    let uv = d.result_uv;
+    // the far side of `ivl` where `x` is on one of its sides, as the rib's own test reads it
+    let far = |x: f64, ivl: crate::geom::extent1d::Extent1d| {
+        let tol = EFF_ZERO_SQRT * smax(1.0, ivl.length());
+        if (x - ivl.min()).abs() <= tol {
+            Some(ivl.max())
+        } else if (x - ivl.max()).abs() <= tol {
+            Some(ivl.min())
+        } else {
+            None
+        }
+    };
+    let across = match (far(uv.x, dom.u_interval()), far(uv.y, dom.v_interval())) {
+        (Some(u), None) => Point2::new(u, uv.y),
+        (None, Some(v)) => Point2::new(uv.x, v),
+        _ => return Err(defect(OP_RIB, TANGENT_END_OFF_ONE_RAIL)),
+    };
+    fillet.evaluate_point(k, across)
+}
+
 /// [`tangent_end_rib`] at a tangent end on a continued seam. The rail's point is on its
 /// own support and proved within the seam's tolerance of the end face, so the seam is a
 /// touch. Where that point stands off the end surface ([`standoff_at`]: not zero, within
@@ -1430,6 +1480,10 @@ const GENERATOR_WITHOUT_ORDER: &str = "the fillet's surface generator is neither
 /// Why the tangent end is on no rail ([`gn_section_contact_order`]).
 const TANGENT_END_ON_NO_RAIL: &str = "the tangent end does not drop onto either rail of the \
      G^n fillet within its tolerance, though the corner placed it at a rail's end";
+/// Why the tangent end is not on exactly one rail ([`section_other_rail_end`]).
+const TANGENT_END_OFF_ONE_RAIL: &str = "the tangent end lies on neither rail of the fillet \
+     surface or at a corner of its domain, though the corner placed it where one rail crosses \
+     the side edge";
 /// Why a contact order does not fit 32 bits ([`gn_section_contact_order`]).
 const ORDER_PAST_U32: &str = "the G^n section's contact order does not fit 32 bits, though it \
      is its order of continuity plus one or two";

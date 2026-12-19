@@ -494,7 +494,7 @@ fn tangent_sides_same_convexity(
 /// the cylinder of its round end), not one surface split by a tangent edge; nor is it
 /// the filleted edge's G1 continuation across the vertex, which the rail runs alongside.
 /// Any failed evaluation answers `false`, as the fork's.
-fn is_tangent_seam_at_vertex(
+pub(crate) fn is_tangent_seam_at_vertex(
     k: &Kernel,
     target: &mut Brep,
     filleted: EdgeuseId,

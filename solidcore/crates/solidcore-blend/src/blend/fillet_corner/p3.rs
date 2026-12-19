@@ -89,7 +89,7 @@ use crate::blend::blend_corner::{BlendCornerEvent, BlendEnd};
 use crate::blend::fillet_corner::p1;
 use crate::blend::fillet_corner::p2::find_concave_edgeuses;
 use crate::blend::fillet_corner::topology::{
-    corner_input, no_original_face, set_up, shape_not_built,
+    corner_input, is_tangent_seam_at_vertex, no_original_face, set_up, shape_not_built,
 };
 use crate::blend::fillet_executive::p3::ErrorInfo;
 use crate::blend::fillet_geom::p1::{
@@ -348,6 +348,11 @@ pub struct FilletCorner {
     /// has no length. Each side may be one face or several the blends' faces run on into
     /// smoothly (a periodic face's seam, one surface split in pieces). Set at classification.
     pub(crate) pinch: bool,
+    /// Not upstream (#14073): the angle (degrees) within which this two-blend corner's
+    /// classification took a side edge's faces as tangent at the vertex (`classify`'s
+    /// `join_tol_deg`: their sections stand within the B-rep's intersection tolerance).
+    /// 0 where no two-blend classification ran: no side edge is tangent then.
+    pub(crate) join_tol_deg: f64,
 }
 
 /// Not upstream (#10876): an Nx1 End whose rib and cap span the end face and the wall across
@@ -726,6 +731,7 @@ impl FilletCorner {
             end_face: None,
             end_face_mitre: None,
             pinch: false,
+            join_tol_deg: 0.0,
         }
     }
 
@@ -1468,6 +1474,7 @@ impl FilletCorner {
                                 }
                                 let mut c = make(FilletCornerKind::NByTwo);
                                 c.blend = Some(blend);
+                                c.join_tol_deg = join_deg;
                                 Some(c)
                             }
                         }
@@ -2648,6 +2655,31 @@ impl FilletCorner {
             pseudo
                 .fillet_vertex_mut(adjust_vert)?
                 .set_status(FilStatus::Processed);
+
+            // Not upstream (#14073): where the side edge is a tangent seam (a drafted wall
+            // running on smoothly into its upright round), its faces tangent at the vertex
+            // within the angle the classification took a Join's side edges by, the larger
+            // round's rail crosses it onto a face that touches the round there, so the
+            // round's cut by that face leaves the kept point as a tangent end
+            // (`docs/generic-blend.md` §3.1): the rib is built from it outward
+            // (`tangent_end_rib`), never intersected into the touch.
+            if let (Some(vertex), Some(&filleted), true) = (
+                self.vertex,
+                self.solver_eus.as_ref().and_then(|eus| eus.first()),
+                self.join_tol_deg > 0.0,
+            ) {
+                let tangent = is_tangent_seam_at_vertex(
+                    k,
+                    target,
+                    filleted,
+                    side_eu1,
+                    vertex,
+                    self.join_tol_deg,
+                )?;
+                pseudo
+                    .fillet_vertex_mut(adjust_vert)?
+                    .set_tangent_end(tangent);
+            }
 
             let vert_on_side_edge = adjust_vert;
 

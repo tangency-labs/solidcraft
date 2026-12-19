@@ -2121,9 +2121,28 @@ impl FilletBrep {
                 // cliff's tangent seam runs from the tangent end to S, between the rails; the
                 // other rail's end (the corner's rail end on the wall's rim) orients it
                 let other_fv = if start_tangent { end_fv } else { start_fv };
+                // Not upstream (#14073): a bevel's kept end on a tangent seam is a tangent
+                // end (`FilletCorner::adjust_topology_nx2_with`); its rib runs from there to
+                // the split end on the side face, where the smaller round's rail crosses this
+                // round, between this round's rails: that is the stop, and the section's
+                // other rail end orients it
+                let bevel_split = the_corner.is_bevel_corner()
+                    && matches!(
+                        self.fillet_vertex(other_fv)?.point_class_object(),
+                        Some(EntityRef::Face(_))
+                    );
                 let (other_end, stop) = match the_corner.seam_cap {
                     Some(cap) if cap.split_vertex == other_fv => (
                         self.vertex_point(cap.rail_vertex)?,
+                        Some(self.vertex_point(other_fv)?),
+                    ),
+                    _ if bevel_split => (
+                        super::tangent_end_rib::section_other_rail_end(
+                            k,
+                            &fillet_surface1,
+                            if start_tangent { start_pnt } else { end_pnt },
+                            approx_tol,
+                        )?,
                         Some(self.vertex_point(other_fv)?),
                     ),
                     _ => (if start_tangent { end_pnt } else { start_pnt }, None),
