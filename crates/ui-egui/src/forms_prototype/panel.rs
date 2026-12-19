@@ -82,24 +82,20 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     });
                 }
                 header_status(app, ui);
-                if !compact || !modal {
+                if !modal {
                     diagnostics::show_status(app, ui);
                 }
-                if !compact {
+                if !compact && !modal {
                     diagnostics::show_legacy_details(app, ui);
                 }
                 ui.separator();
                 ui.add_enabled_ui(!busy, |ui| {
-                    let scroll = match (compact, modal) {
-                        (true, true) => "forms_active_tool_scroll",
-                        (true, false) => "forms_compact_panel_scroll",
-                        _ => "forms_panel_scroll",
-                    };
+                    if modal {
+                        tool_panel::show(app, ui);
+                        return;
+                    }
+                    let scroll = if compact { "forms_compact_panel_scroll" } else { "forms_panel_scroll" };
                     egui::ScrollArea::vertical().id_salt(scroll).auto_shrink([false, false]).show(ui, |ui| {
-                        if tool_panel::active(app) {
-                            tool_panel::show(app, ui);
-                            return;
-                        }
                         if app.session.forms_prototype.as_ref().is_some_and(|f| f.repair.is_some()) {
                             repair_settings(app, ui);
                             return;
