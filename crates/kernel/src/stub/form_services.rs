@@ -72,6 +72,26 @@ pub mod form_cage {
         Plane,
     }
 
+    /// Smooth, or Even out along the cage.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum Smoothing {
+        /// Toward the neighbours' average.
+        Smooth,
+        /// The part of that step along the cage.
+        EvenOut,
+    }
+
+    /// One level of a cage and the points that move in it.
+    #[derive(Clone, Copy)]
+    pub struct SmoothLevel<'a> {
+        /// The corners of each face.
+        pub faces: &'a [Vec<usize>],
+        /// Edges with a crease.
+        pub creased_edges: &'a [[usize; 2]],
+        /// Points that may move, with their weights.
+        pub moving: &'a [(usize, f64)],
+    }
+
     /// What an extrusion moves: face slots onto the cap, or a strip on true free edges.
     #[derive(Clone, Copy, Debug)]
     pub enum ExtrusionSelection<'a> {
@@ -123,6 +143,17 @@ pub mod form_cage {
     /// Refused: no kernel projects controls.
     pub fn project(points: &[Vec3], projection: Projection, direction: Option<Vec3>, origin: Option<Vec3>) -> Result<Vec<Vec3>> {
         refused("Form projection")
+    }
+
+    /// Refused: no kernel smooths controls.
+    pub fn smooth_points(
+        points: &[Vec3],
+        levels: &[SmoothLevel<'_>],
+        mode: Smoothing,
+        strength: f64,
+        iterations: usize,
+    ) -> Result<Vec<(usize, Vec3)>> {
+        refused("Form smoothing")
     }
 
     /// Refused: no kernel checks a primitive.
