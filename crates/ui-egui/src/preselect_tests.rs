@@ -4638,6 +4638,30 @@ fn the_patch_tool_takes_a_3d_spline() {
 }
 
 #[test]
+fn the_patch_tool_takes_a_3d_loop_that_lies_in_no_plane() {
+    // #34059: the saddle of four 3D lines (corners rising and falling 4 mm in turn) is in no
+    // plane, so it is listed after the planar loops, here as index 0. Picking one of its lines
+    // fills the Patch with that loop.
+    let mut app = app_with(json!([
+        {"command": "sketch.create3d", "params": {"name": "A"}},
+        {"command": "sketch.line3d", "params": {"points": [[0, 0, 0], [20, 0, 4], [20, 20, 0], [0, 20, 4], [0, 0, 0]]}},
+        {"command": "sketch.finish", "params": {}}
+    ]));
+    let sk = app.session.doc.features.last().unwrap().id;
+    let st = app.session.model.state();
+    let ss = st.sketch(sk).unwrap();
+    assert!(ss.profiles_3d.is_empty(), "no planar loop");
+    let line = ss.sketch.wires[1].id.clone();
+    let mut d = start(&mut app, vec![], "surface.patch");
+    d.inputs[0].items = vec![Sel::SketchCurve { id: line, sketch: Some(sk) }];
+    let cmds = apply_commands(&app, &d).unwrap();
+    assert_eq!(cmds[0].1, json!({"sketch": sk, "profiles_3d": [0]}), "the loop the line bounds");
+    app.session.execute(&cmds[0].0, &cmds[0].1).unwrap();
+    let st = app.session.model.state();
+    assert!(st.bodies.len() == 1 && st.bodies[0].body.face_count() == 1);
+}
+
+#[test]
 fn split_body_by_a_planar_face_follows_edits_and_reopens_on_the_saved_body() {
     for surface in [false, true] {
         for moved in [false, true] {

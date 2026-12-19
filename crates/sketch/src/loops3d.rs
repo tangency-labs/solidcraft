@@ -140,6 +140,7 @@ pub fn find_spatial_3d_loops(sk: &Sketch, plane: Plane, planar: &[Profile3D]) ->
     let kept_at = |n: usize| at.get(n).map(|l| l.iter().copied().filter(|&i| kept.get(i) == Some(&true)).collect::<Vec<usize>>()).unwrap_or_default();
     let mut out = Vec::new();
     let mut seen = vec![false; links.len()];
+    let mut expanded = vec![false; count];
     for start in 0..links.len() {
         if kept.get(start) != Some(&true) || seen.get(start) == Some(&true) {
             continue;
@@ -154,6 +155,11 @@ pub fn find_spatial_3d_loops(sk: &Sketch, plane: Plane, planar: &[Profile3D]) ->
             piece.push(i);
             let Some(l) = links.get(i) else { continue };
             for n in [l.a, l.b] {
+                // Each node's curves are read once, however many curves meet there.
+                match expanded.get_mut(n) {
+                    Some(done) if !*done => *done = true,
+                    _ => continue,
+                }
                 for j in kept_at(n) {
                     if let Some(s) = seen.get_mut(j).filter(|s| !**s) {
                         *s = true;

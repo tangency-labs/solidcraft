@@ -1177,13 +1177,17 @@ fn patch_3d_loops(app: &SolveApp, picks: &[Sel]) -> Result<Option<(u64, Vec<usiz
     let sk = crate::dialogs::picks_sketch(app, picks, None).ok_or("the curves must be in one sketch")?;
     let st = crate::open_meshing::session_world(&app.session);
     let Some(ss) = st.sketch(sk) else { return Err("the curves are not in a sketch any more".into()) };
-    let loops: Vec<usize> = ss
+    let mut loops: Vec<usize> = ss
         .profiles_3d
         .iter()
         .enumerate()
         .filter(|(_, p)| ids.iter().any(|id| p.outer_curves.contains(id) || p.hole_curves.iter().any(|h| h.contains(id))))
         .map(|(i, _)| i)
         .collect();
+    // Then the loops that lie in no plane, listed after the planar ones (#34059).
+    let spatial = solidcraft_doc::sketch::find_spatial_3d_loops(&ss.sketch, ss.plane, &ss.profiles_3d);
+    let planar = ss.profiles_3d.len();
+    loops.extend(spatial.iter().enumerate().filter(|(_, l)| ids.iter().any(|id| l.curves.contains(id))).map(|(k, _)| planar + k));
     if loops.is_empty() {
         return Err("the curve must bound a loop of 3D curves".into());
     }
@@ -2149,9 +2153,15 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                     } else {
                         // A patch on 3D loops shows the curves of those loops (#16186): the loops
                         // are what it took, and the sketch's own profiles took no part in it.
+                        // Past the planar loops, the loops that lie in no plane (#34059).
+                        let spatial = solidcraft_doc::sketch::find_spatial_3d_loops(&ss.sketch, ss.plane, &ss.profiles_3d);
                         for &i in profiles_3d {
-                            if let Some(p) = ss.profiles_3d.get(i) {
-                                sels.extend(p.outer_curves.iter().map(|id| crate::selection::curve_pick(id, sk.0, s.active_sketch)));
+                            let curves = match ss.profiles_3d.get(i) {
+                                Some(p) => Some(&p.outer_curves),
+                                None => i.checked_sub(ss.profiles_3d.len()).and_then(|k| spatial.get(k)).map(|l| &l.curves),
+                            };
+                            for id in curves.into_iter().flatten() {
+                                sels.push(crate::selection::curve_pick(id, sk.0, s.active_sketch));
                             }
                         }
                     }
