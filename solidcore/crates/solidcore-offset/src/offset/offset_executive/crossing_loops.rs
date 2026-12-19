@@ -1039,7 +1039,11 @@ pub(super) fn curves_cross(
                 continue;
             }
             let p = curve_a.evaluate_point(kernel, solution.start.param(0)?)?;
-            if !b_ends.iter().any(|q| p.distance(*q) <= near) {
+            // at the other edge's own end, to within the two curves' tolerances, not merely
+            // near it: a crossing inside the other edge a few tolerances from its end is a
+            // crossing (#34749 review)
+            let at_end = tol.max(tol_a) + tol_b;
+            if !b_ends.iter().any(|q| p.distance(*q) <= at_end) {
                 continue;
             }
             for ((end, slot), d_best) in exempt.iter().zip(own.iter_mut()).zip(best.iter_mut()) {
@@ -3938,6 +3942,41 @@ mod tests {
         assert!(
             crosses(&along, &[p0, p1]),
             "an edge along the whole bridge overlaps it"
+        );
+    }
+
+    /// #34749 review: a contact a few tolerances from the other edge's end, inside both curves,
+    /// is a crossing, not the joint. With the tolerance 0.0001, the bridge (0, 0) to (10, 0) and
+    /// an edge from (0.0005, -0.0005) to (0.0005, 5) cross at (0.0005, 0), 0.0005 from that
+    /// edge's end: within the old ten-tolerance margin, so the old check took it for the joint at
+    /// (0, 0) and passed the bridge; the end must now lie within the curves' tolerances.
+    #[test]
+    fn a_crossing_a_few_tolerances_from_another_edge_end_is_not_its_joint() {
+        let kernel = Kernel::default();
+        let line =
+            |a: Point3, b: Point3| Curve::from(BSplineCurve::create_line_segment(3, a, b).unwrap());
+        let (p0, p1) = (Point3::new(0.0, 0.0, 0.0), Point3::new(10.0, 0.0, 0.0));
+        let bridge = line(p0, p1);
+        let bi = bridge.natural_interval();
+        let tol = 1e-4;
+        let near_end = line(
+            Point3::new(0.0005, -0.0005, 0.0),
+            Point3::new(0.0005, 5.0, 0.0),
+        );
+        let oi = near_end.natural_interval();
+        let crosses = curves_cross(
+            &kernel,
+            (&bridge, &bi, tol),
+            (&near_end, &oi, tol),
+            &[p0, p1],
+            tol,
+            0.01,
+            true,
+        )
+        .unwrap();
+        assert!(
+            crosses,
+            "a crossing 0.0005 from the other edge's end refuses the bridge"
         );
     }
 

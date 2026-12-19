@@ -708,6 +708,12 @@ impl OffsetExecutive {
                             continue;
                         }
                         let sv = b.vertex(v)?.point;
+                        // both ends within the vertex's tolerance: the joint is covered, as a gap
+                        // of a few tolerances is closed in `close_loop_gap` (#34749)
+                        let vt = b.vertex(v)?.tolerance.min(tolerance_gap(b));
+                        if end.distance(sv) <= vt && start.distance(sv) <= vt {
+                            continue;
+                        }
                         // the original vertex the gap is the offset of: where the
                         // original edge use of `next` starts (the end of its mate's)
                         let vertex = match self.edgeuse_to_edgeuses.firsts(next).as_slice() {
@@ -1297,7 +1303,9 @@ impl OffsetExecutive {
                                 None => true,
                             };
                             if !far_meets
-                                || Self::bridge_crosses_face(kernel, b, g, e, &curve, tol)?
+                                || Self::bridge_crosses_face(
+                                    kernel, b, g, e, v, &curve, tol, false,
+                                )?
                             {
                                 on_every_face = false;
                                 break;
@@ -1366,6 +1374,17 @@ impl OffsetExecutive {
             return Ok(None);
         }
 
+        // (#34749) A gap of a few tolerances (0.00012 to 0.00023 mm against 0.00001 at the
+        // open wall of the #25995 dome, the rounding of two intersections) is closed by the
+        // vertex's tolerance, as a moved vertex covers the ends of its edges above: a bridge
+        // that short would be a sliver edge, whose vertex the merge cannot grow over one end
+        // without swallowing the other (`certified_vertex_gaps`), so it refused the shell.
+        let gap_length = vertex_point.distance(gap_end);
+        if gap_length <= tolerance_gap(b) {
+            crate::topology::vertex::set_tolerance(b, v, gap_length + b.tolerance(), true, false)?;
+            return Ok(None);
+        }
+
         // The straight segment must lie on the face's surface (as extended for the offset:
         // the face's own surface ends at its old boundary). Its far end is no farther past
         // the face than its length.
@@ -1422,7 +1441,7 @@ impl OffsetExecutive {
         };
         // (#34749 review) A bridge chosen by samples joins the right ends on the face, but it
         // could still cross another edge of the face between them; one that does is refused.
-        if bridge.is_some() && Self::bridge_crosses_face(kernel, b, f, e, &segment, tol)? {
+        if bridge.is_some() && Self::bridge_crosses_face(kernel, b, f, e, v, &segment, tol, true)? {
             return Err(self.loop_gap_uncertified(original, f));
         }
         curve.join_with(kernel, !at_curve_start, &mut segment, true, Some(tol))?;
@@ -1566,13 +1585,18 @@ impl OffsetExecutive {
         Ok(true)
     }
 
+    /// Whether `segment`, joined to the loop of face `f` at the gap of edge `e` and vertex `v`,
+    /// crosses or overlaps any edge of that face away from the joints the topology gives it.
+    #[allow(clippy::too_many_arguments)]
     fn bridge_crosses_face(
         kernel: &Kernel,
         b: &Brep,
         f: FaceId,
         e: EdgeId,
+        v: VertexId,
         segment: &BSplineCurve,
         tol: f64,
+        check_own: bool,
     ) -> Result<bool> {
         let sine = det::sin(crate::geom::tol::ANG_TOL_DEG.to_radians());
         let bridge = Curve::from(segment.clone());
@@ -1582,13 +1606,27 @@ impl OffsetExecutive {
             bridge.evaluate_point(kernel, bridge_ivl.max())?,
         ];
         let fu = face2::upward_faceuse(b, f)?.ok_or_else(|| null("face without face use"))?;
-        let mut seen: Vec<EdgeId> = vec![e];
+        // The bridge's two joints, by the topology: the gap's edge `e` meets it at the gap's
+        // end (the bridge's end nearest that edge's ends), the edges at vertex `v` at the
+        // vertex (its end nearest the vertex). The gap's own edge is checked too where
+        // `check_own` (a separate bridge may cross it away from their joint, #34749 review);
+        // not where `segment` is that edge's own edited curve.
+        let v_point = b.vertex(v)?.point;
+        let at_v = crate::topology::vertex::edges(b, v, None)?;
+        let nearest_end = |p: Point3| {
+            if bridge_ends[0].distance(p) <= bridge_ends[1].distance(p) {
+                bridge_ends[0]
+            } else {
+                bridge_ends[1]
+            }
+        };
+        let mut seen: Vec<EdgeId> = Vec::new();
         for lu in b.faceuse(fu)?.loopuses.clone() {
             for other in eu::loopuse_edgeuses(b, lu)? {
                 let Some(o) = eu::edge(b, other)? else {
                     continue;
                 };
-                if seen.contains(&o) {
+                if seen.contains(&o) || (o == e && !check_own) {
                     continue;
                 }
                 seen.push(o);
@@ -1596,18 +1634,30 @@ impl OffsetExecutive {
                     continue;
                 };
                 let ivl = b.edge(o)?.interval;
-                // a contact is exempt only at a joint this edge meets the bridge at (its own end
-                // there): a hit near a joint on an edge that does not end there is a crossing
-                let reach = 10.0 * max2(tol, b.edge(o)?.tolerance);
+                // a contact is exempt only at a joint this edge meets the bridge at in the
+                // topology (#34749 review): an edge that merely ends near a joint has none
                 let o_ends = [
                     curve.evaluate_point(kernel, ivl.min())?,
                     curve.evaluate_point(kernel, ivl.max())?,
                 ];
-                let joints: Vec<Point3> = bridge_ends
-                    .iter()
-                    .copied()
-                    .filter(|j| o_ends.iter().any(|p| p.distance(*j) <= reach))
-                    .collect();
+                let mut joints: Vec<Point3> = Vec::new();
+                if o == e {
+                    let j = if o_ends[0]
+                        .distance(bridge_ends[0])
+                        .min(o_ends[1].distance(bridge_ends[0]))
+                        <= o_ends[0]
+                            .distance(bridge_ends[1])
+                            .min(o_ends[1].distance(bridge_ends[1]))
+                    {
+                        bridge_ends[0]
+                    } else {
+                        bridge_ends[1]
+                    };
+                    joints.push(j);
+                }
+                if at_v.contains(&o) {
+                    joints.push(nearest_end(v_point));
+                }
                 if super::crossing_loops::curves_cross(
                     kernel,
                     (&bridge, &bridge_ivl, tol),
@@ -3210,6 +3260,19 @@ fn reversed(curve: Option<BSplineCurve>) -> Result<Option<BSplineCurve>> {
     let ivl = c.natural_interval();
     c.reverse_parameterization(&ivl)?;
     Ok(Some(c))
+}
+
+/// The longest loop gap, in multiples of the body's tolerance, that [`OffsetExecutive::close_loop_gap`]
+/// closes by the vertex's tolerance instead of a bridge edge (#34749): a gap this short is the
+/// rounding of the two intersections that end there, and an edge that short is a sliver the
+/// merge refuses. 64 tolerances is 0.00064 mm at the B-rep's usual 0.00001 mm.
+const TOLERANCE_GAP_FACTOR: f64 = 64.0;
+
+/// The longest loop gap closed by a vertex's tolerance: [`TOLERANCE_GAP_FACTOR`] times the
+/// body's tolerance (6.4e-4 mm at 1e-5), never the loop's own working tolerance, which is ten
+/// times its edges' or the approximation's and would let a vertex swallow millimetres (#34749).
+fn tolerance_gap(b: &Brep) -> f64 {
+    TOLERANCE_GAP_FACTOR * b.tolerance()
 }
 
 /// One gap of an offset face's loop at vertex `v` (at `vertex_point`), as
@@ -4950,7 +5013,7 @@ impl OffsetExecutive {
 }
 
 /// `pEdge->SetCurve(pCurve, TRUE); pCurve->SetOwner(pEdge)` on the offset B-rep.
-fn set_edge_curve(
+pub(super) fn set_edge_curve(
     kernel: &mut Kernel,
     b: &mut Brep,
     e: EdgeId,
@@ -5345,6 +5408,76 @@ mod tests {
         )
         .unwrap();
         Surface::from(BSplineSurface::from_nurb(nurb, false))
+    }
+
+    /// A separate bridge is checked against the gap's own edge too (#34749 review): on a 10 mm
+    /// box, the edge from (0, 0, 10) to (10, 0, 10) is the gap's edge, its joint the vertex at
+    /// (0, 0, 10), and a bridge on the top face from (1, -1, 10) to (5, 1, 10) crosses that edge
+    /// at (3, 0, 10), 3 mm from the joint, and the face's other edges not at all. With the gap's
+    /// own edge checked the crossing is found; passed over, as before, it was not. A bridge that
+    /// meets the edge only at the joint, (0, 0, 10) to (5, 5, 10), crosses nothing.
+    #[test]
+    fn a_bridge_that_crosses_the_gaps_own_edge_away_from_their_joint_is_found() {
+        use crate::primitive::api_primitives::create_box;
+
+        let mut kernel = Kernel::default();
+        let b = create_box(&mut kernel, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let at = |v: VertexId| b.vertex(v).unwrap().point;
+        let (e, v) = bp1::edges(&b, None)
+            .unwrap()
+            .into_iter()
+            .find_map(|e| {
+                let s = edge::start_vertex(&b, e).unwrap()?;
+                let t = edge::end_vertex(&b, e).unwrap()?;
+                let ends = [at(s), at(t)];
+                let near =
+                    |p: Point3, q: [f64; 3]| p.distance(Point3::new(q[0], q[1], q[2])) < 1e-9;
+                let on = |q: [f64; 3]| ends.iter().any(|&p| near(p, q));
+                (on([0.0, 0.0, 10.0]) && on([10.0, 0.0, 10.0])).then_some((
+                    e,
+                    if near(ends[0], [0.0, 0.0, 10.0]) {
+                        s
+                    } else {
+                        t
+                    },
+                ))
+            })
+            .unwrap();
+        // the top face (z = 10), on which the bridges lie
+        let f = edge::faces(&b, e, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                let surface = b.face(f).unwrap().surface.clone().unwrap();
+                let at = crate::query::api_queries::surface_closest_point(
+                    &kernel,
+                    &surface,
+                    Point3::new(5.0, 5.0, 10.0),
+                );
+                at.unwrap()
+                    .closest
+                    .point
+                    .distance(Point3::new(5.0, 5.0, 10.0))
+                    < 1e-9
+            })
+            .unwrap();
+        let crosses = |from: [f64; 3], to: [f64; 3], check_own: bool| {
+            let segment = spline(&[from, to], 1, &[0.0, 0.0, 1.0, 1.0]);
+            OffsetExecutive::bridge_crosses_face(&kernel, &b, f, e, v, &segment, 1e-6, check_own)
+                .unwrap()
+        };
+        assert!(
+            crosses([1.0, -1.0, 10.0], [5.0, 1.0, 10.0], true),
+            "the crossing of the gap's own edge is found"
+        );
+        assert!(
+            !crosses([1.0, -1.0, 10.0], [5.0, 1.0, 10.0], false),
+            "no other edge of the face is crossed"
+        );
+        assert!(
+            !crosses([0.0, 0.0, 10.0], [5.0, 5.0, 10.0], true),
+            "a contact at the joint is the bridge's own"
+        );
     }
 
     /// Review r4674266684: the straight bridge along `z = 0` from `x = 0` to `x = 1` meets
