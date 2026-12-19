@@ -2090,6 +2090,7 @@ impl SolveApp {
     }
 
     fn prefs_with_panel_layout(&self, panel_layout: Option<Value>) -> String {
+        let (browser_collapsed, browser_expanded) = browser::saved_folds(self);
         let mut v = json!({
             "dark": self.ui.dark,
             "grid": self.ui.show_grid,
@@ -2101,8 +2102,8 @@ impl SolveApp {
             "auto_project": self.session.auto_project,
             "project_construction": self.session.project_construction,
             "visual_style": self.ui.visual_style,
-            "browser_collapsed": self.tree.collapsed,
-            "browser_expanded": self.tree.expanded,
+            "browser_collapsed": browser_collapsed,
+            "browser_expanded": browser_expanded,
             "history_folds": history_folds::prefs(self),
             "recent": self.home.recent,
             "recent_opened_at": self.home.opened_at,
@@ -2191,14 +2192,13 @@ impl SolveApp {
             self.ui.visual_style = u8::try_from(s.min(3)).unwrap_or(0);
         }
         // Browser folders the user opened or closed.
+        (self.tree.collapsed, self.tree.expanded) = browser::folds_from_prefs(&v);
         let keys = |k: &str| -> std::collections::BTreeSet<String> {
             v.get(k)
                 .and_then(Value::as_array)
                 .map(|a| a.iter().take(10_000).filter_map(|x| x.as_str().map(str::to_string)).collect())
                 .unwrap_or_default()
         };
-        self.tree.collapsed = keys("browser_collapsed");
-        self.tree.expanded = keys("browser_expanded");
         history_folds::load_prefs(self, &v);
         self.home.recent = v
             .get("recent")
@@ -2919,12 +2919,9 @@ impl SolveApp {
                 self.ui.layout = layout;
             }
             if matches!(id, "browser.expand_all" | "browser.collapse_all") {
-                let strings = |key: &str| -> Vec<String> {
-                    v.get(key)
-                        .and_then(Value::as_array)
-                        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).take(10_000).collect())
-                        .unwrap_or_default()
-                };
+                // The engine bounds the two lists together. Borrow every key in the
+                // accepted reply so neither list is copied or silently cut short.
+                let strings = |key: &str| v.get(key).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();
                 browser::apply_fold(
                     self,
                     v.get("open").and_then(Value::as_bool).unwrap_or(id == "browser.expand_all"),
