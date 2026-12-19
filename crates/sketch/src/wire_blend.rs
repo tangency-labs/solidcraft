@@ -89,6 +89,17 @@ fn exact_leaving(piece: &WireCurve, at: Vec3, natural: WireEnd) -> Option<Vec3> 
     Some(if here >= other { tangent } else { tangent * -1.0 })
 }
 
+/// Whether the 3D constraint `kind` holds the blend `id` of `count` control points: names an
+/// inner control point of it, or names it as a curve (a tangency, say). One on its two ends
+/// only (a Coincident, a Fix, a distance) leaves it to follow: its ends sit on its curves'.
+fn holds_blend(kind: &WireConstraintKind, id: &str, count: usize) -> bool {
+    let last = count.saturating_sub(1);
+    let points = kind.points();
+    let ends = points.iter().filter(|p| p.wire == id && (p.index == 0 || p.index == last)).count();
+    let inner = points.iter().any(|p| p.wire == id && p.index != 0 && p.index != last);
+    inner || kind.wires().iter().filter(|w| **w == id).count() > ends
+}
+
 /// A point as the record keeps it.
 fn coordinates(p: &Vec3) -> [f64; 3] {
     [p.x, p.y, p.z]
@@ -176,7 +187,8 @@ impl Sketch {
     /// [`Sketch::blend_control_points`], in the curves' own coordinates. Returns the new curve's
     /// id. Refused, with the sketch as it was, where there are no such control points.
     pub fn blend_wire_ends(&mut self, a: (&str, WireEnd), b: (&str, WireEnd)) -> Result<String> {
-        self.blend_wire_ends_to(a, b, 1)
+        let (control, space) = self.blend_control_points(a, b)?;
+        self.add_drawn_control_in(&control, BLEND_DEGREE, space)
     }
 
     /// [`Sketch::blend_wire_ends`] with continuity `order` (1 to [`MAX_BLEND_ORDER`], G1 to G4):
@@ -231,11 +243,11 @@ impl Sketch {
     /// Make every blend that follows its curves ([`Wire::blend`]) again from them as they are now,
     /// in the order the curves are kept (a blend made on another blend follows it after it has
     /// moved). A blend follows while both its curves are there, its ends still sit on theirs, and
-    /// no 3D constraint names it but a Coincident on one of its two ends; otherwise, or where it
-    /// cannot be built, it stays as it is. Returns how many inner control points the blends that
-    /// follow have: each is set by the curves, not free.
-    pub fn follow_blends(&mut self) -> usize {
-        let mut inner = 0usize;
+    /// no 3D constraint holds an inner control point of it or it as a curve; otherwise it stays as
+    /// it is. Returns the blends that follow but could not be made again (a curve's end with no
+    /// tangent now, say): they keep the shape they had.
+    pub fn follow_blends(&mut self) -> Vec<String> {
+        let mut kept = Vec::new();
         for i in 0..self.wires.len() {
             let Some(w) = self.wires.get(i) else { continue };
             let Some(link) = w.blend.clone() else { continue };
@@ -243,19 +255,45 @@ impl Sketch {
                 continue;
             }
             let (a, b) = ((link.a.as_str(), link.a_end), (link.b.as_str(), link.b_end));
-            let Ok((control, _)) = self.blend_control_points_to(a, b, usize::from(link.order)) else { continue };
-            let degree = w.control.map_or(BLEND_DEGREE, |c| c.degree);
-            if control.len() != w.fit.len() {
+            let degree = w.control.map_or(0, |c| c.degree);
+            let made = self
+                .blend_control_points_to(a, b, usize::from(link.order))
+                .ok()
+                .filter(|(control, _)| control.len() == w.fit.len())
+                .and_then(|(control, _)| drawn_control(&control, degree).ok().map(|pts| (control, pts)));
+            let Some((control, pts)) = made else {
+                kept.push(w.id.clone());
                 continue;
-            }
-            let Ok(pts) = drawn_control(&control, degree) else { continue };
-            inner = inner.saturating_add(control.len().saturating_sub(2));
+            };
             if let Some(w) = self.wires.get_mut(i) {
                 w.fit = control;
                 w.pts = pts;
             }
         }
-        inner
+        kept
+    }
+
+    /// Stop the blends that `kind`, a 3D constraint being added, holds from following their
+    /// curves ([`Sketch::follow_blends`]): those it names at an inner control point or as a curve.
+    pub(crate) fn release_blends_held_by(&mut self, kind: &WireConstraintKind) {
+        let held: Vec<String> =
+            self.wires.iter().filter(|w| w.blend.is_some() && holds_blend(kind, &w.id, w.fit.len())).map(|w| w.id.clone()).collect();
+        for w in self.wires.iter_mut().filter(|w| held.contains(&w.id)) {
+            w.blend = None;
+        }
+    }
+
+    /// The blends that follow end `end` of curve `from` follow the same end of curve `to` from
+    /// now on: `from` was cut and that end is `to`'s now.
+    pub(crate) fn move_blend_ends(&mut self, from: &str, end: WireEnd, to: &str) {
+        for link in self.wires.iter_mut().filter_map(|w| w.blend.as_mut()) {
+            if link.a == from && link.a_end == end {
+                link.a = to.to_string();
+            }
+            if link.b == from && link.b_end == end {
+                link.b = to.to_string();
+            }
+        }
     }
 
     /// Whether the 3D curve `id` is a blend that follows its curves now
@@ -266,7 +304,6 @@ impl Sketch {
 
     /// Whether blend `w` follows the curves `link` names now (see [`Sketch::follow_blends`]).
     fn blend_follows(&self, w: &Wire, link: &WireBlend) -> bool {
-        let last = w.fit.len().saturating_sub(1);
         let on = |(id, end): (&str, WireEnd), at: Option<&Vec3>| {
             let curve = self.wires.iter().find(|c| c.id == id && c.id != w.id);
             match (curve.and_then(|c| c.end_leaving(end)), at) {
@@ -274,14 +311,12 @@ impl Sketch {
                 _ => false,
             }
         };
-        let own_end = |p: &crate::wire_solve::WirePoint| p.wire != w.id || p.index == 0 || p.index == last;
-        let free = self.wire_constraints.iter().all(|c| match &c.kind {
-            WireConstraintKind::Coincident { a, b } => own_end(a) && own_end(b),
-            kind => !kind.wires().contains(&w.id.as_str()),
-        });
+        let free = !self.wire_constraints.iter().any(|c| holds_blend(&c.kind, &w.id, w.fit.len()));
+        let order = usize::from(link.order);
         w.link.is_none()
-            && w.control.is_some()
-            && (1..=MAX_BLEND_ORDER).contains(&usize::from(link.order))
+            && (1..=MAX_BLEND_ORDER).contains(&order)
+            && w.control.is_some_and(|c| usize::from(c.degree) == 2 * order + 1)
+            && w.fit.len() == 2 * order + 2
             && free
             && on((link.a.as_str(), link.a_end), w.fit.first())
             && on((link.b.as_str(), link.b_end), w.fit.last())

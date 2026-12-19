@@ -289,15 +289,13 @@ fn a_blend_meets_every_kind_of_curve_end_to_g3() {
 
 /// A blend follows its curves: moving the line's far end turns it, and moving the arc's
 /// middle point bends the arc; after each the blend is the one made on the curves as they are,
-/// and it still meets both to G2. Its inner control points are not free: the sketch's freedoms
-/// drop by 3 for each of them.
+/// and it still meets both to G2.
 #[test]
 fn a_blend_follows_its_curves_when_they_move_or_turn() {
     let mut sk = Sketch::new();
     let (line, arc) = line_and_arc(&mut sk);
-    let free = sk.clone().solve_wires(None).dof;
     let id = sk.blend_wire_ends_to((&line, WireEnd::End), (&arc, WireEnd::Start), 2).unwrap();
-    // The blend's ends are joined to the curves' ends.
+    // The blend's ends are joined to the curves' ends; joints leave it to follow.
     let join = |sk: &mut Sketch, a: &str, ai: usize, b: &str, bi: usize| {
         sk.add_wire_constraint(WireConstraintKind::Coincident {
             a: crate::wire_solve::WirePoint { wire: a.into(), index: ai },
@@ -307,8 +305,6 @@ fn a_blend_follows_its_curves_when_they_move_or_turn() {
     };
     join(&mut sk, &id, 0, &line, 1);
     join(&mut sk, &id, 5, &arc, 0);
-    // 6 points of 3 freedoms, two of them joined to the curves and four set by them.
-    assert_eq!(sk.solve_wires(None).dof, free);
     assert!(sk.is_following_blend(&id));
     sk.move_drawn_point(&line, 0, v(0.0, -4.0, 3.0)).unwrap();
     sk.solve_wires(None);
@@ -345,6 +341,7 @@ fn a_blend_keeps_its_shape_where_it_does_not_follow() {
     sk.wires.iter_mut().find(|w| w.id == old).unwrap().blend = None;
     let at = wire(&sk, &held).fit[2];
     sk.add_wire_constraint(WireConstraintKind::Fix { p: crate::wire_solve::WirePoint { wire: held.clone(), index: 2 }, at, exprs: None }).unwrap();
+    assert_eq!(wire(&sk, &held).blend, None, "a constraint on an inner point takes the blend over for good");
     // `pulled`'s start leaves the line's end; it no longer sits on it.
     let mut fit = wire(&sk, &pulled).fit.clone();
     fit[0] = v(10.0, 0.0, 1.0);
@@ -376,4 +373,38 @@ fn a_blend_above_g1_needs_an_exact_curve() {
     assert!(e.contains("known only as its points"), "{e}");
     assert_eq!(sk.wires, before.wires);
     sk.blend_wire_ends_to((&line, WireEnd::End), (&points_only, WireEnd::Start), 1).unwrap();
+}
+
+/// A G1 blend that follows its curves stays main's cubic as they move: the line from (0, 0, 0)
+/// to (10, 0, 0) turned to start at (10, −10, 0) runs on past its end along +Y, so after the
+/// move the inner control point next to it is a third of the chord on along +Y. A Fix on the
+/// blend's end leaves it to follow. Breaking the line at (10, −5, 0) hands its end to the second
+/// piece, and the blend follows that piece.
+#[test]
+fn a_g1_blend_follows_a_turned_line_and_a_broken_one() {
+    let mut sk = Sketch::new();
+    let (line, arc) = line_and_arc(&mut sk);
+    let id = sk.blend_wire_ends_to((&line, WireEnd::End), (&arc, WireEnd::Start), 1).unwrap();
+    sk.add_wire_constraint(WireConstraintKind::Fix {
+        p: crate::wire_solve::WirePoint { wire: id.clone(), index: 0 },
+        at: v(10.0, 0.0, 0.0),
+        exprs: None,
+    })
+    .unwrap();
+    assert!(sk.is_following_blend(&id), "a Fix on its end leaves it to follow");
+    sk.move_drawn_point(&line, 0, v(10.0, -10.0, 0.0)).unwrap();
+    sk.solve_wires(None);
+    // The chord from (10, 0, 0) to (20, 5, 5) is √150 long.
+    let reach = 150.0_f64.sqrt() / 3.0;
+    let fit = &wire(&sk, &id).fit;
+    assert!(near(fit[1], v(10.0, reach, 0.0)), "{fit:?}");
+    let pieces = sk.break_drawn_wire(&line, &[v(10.0, -5.0, 0.0)]).unwrap();
+    assert_eq!(pieces.len(), 2);
+    assert_eq!(wire(&sk, &id).blend.as_ref().map(|b| b.a.clone()), Some(pieces[1].clone()));
+    assert!(sk.is_following_blend(&id));
+    // The second piece turns: from (10, −5, 0) it now starts at (5, −5, 0), arriving along (1, 1, 0)/√2.
+    sk.move_drawn_point(&pieces[1], 0, v(5.0, -5.0, 0.0)).unwrap();
+    sk.solve_wires(None);
+    let h = reach / 2.0_f64.sqrt();
+    assert!(near(wire(&sk, &id).fit[1], v(10.0 + h, h, 0.0)), "{:?}", wire(&sk, &id).fit);
 }

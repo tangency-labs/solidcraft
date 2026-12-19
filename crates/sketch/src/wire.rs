@@ -916,6 +916,8 @@ impl Sketch {
         }
         self.wires.splice(wi..=wi, new_wires);
         self.wire_constraints = constraints;
+        // A blend on the curve's end follows the last piece, which has that end now.
+        self.move_blend_ends(id, crate::wire_blend::WireEnd::End, &last);
         self.validate_wire_constraints()?;
         Ok(ids)
     }

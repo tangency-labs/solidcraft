@@ -2953,6 +2953,7 @@ fn blend_curve3d_joins_two_drawn_ends_with_the_tangent_cubic() {
     assert_eq!(blend.control.map(|c| c.degree), Some(3), "kept as a cubic control point spline");
     assert_eq!(blend.pts, solidcraft_sketch::control_polyline(&blend.fit, 3));
     assert_eq!(blend.space, WireSpace::Component);
+    assert_eq!(blend.blend, None, "with no continuity named it keeps its shape, as before");
     // Joined to both ends: the blend follows an end that moves.
     assert_eq!(r["constraints"].as_array().map(Vec::len), Some(2), "{r}");
     run(&mut s, "sketch.move3d", json!({"wire": a, "index": 1, "by": [0, 0, 2]}));
@@ -3015,6 +3016,10 @@ fn blend_curve3d_g2_meets_the_curvature_of_the_issues_line_and_arc_and_follows_t
     let restored = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
     assert_eq!(restored.sketch(sketch).unwrap().wires, s.doc.sketch(sketch).unwrap().wires);
     assert!(stored_wire(&s, sketch, &id).blend.is_some());
+    // A dimension to an inner control point takes the blend over: it removes a freedom, so it is
+    // placed, and the blend keeps its shape from then on.
+    run(&mut s, "sketch.dimension", json!({"entities": [format!("{id}.2"), format!("{arc}.end")], "value": 12}));
+    assert_eq!(stored_wire(&s, sketch, &id).blend, None);
 }
 
 /// A box 40 × 20 × h (h = 10) with its top front edge, from (0, 0, h) to (40, 0, h), included in

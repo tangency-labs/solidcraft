@@ -789,6 +789,10 @@ pub struct WireReport {
     /// The freedom count ran out of work: `dof` counts some groups as if unconstrained.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub uncounted: bool,
+    /// The 3D blends that follow their curves but could not be made again from them as they are
+    /// now ([`Sketch::follow_blends`]): each keeps the shape it had.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blends_kept: Vec<String>,
 }
 
 impl WireReport {
@@ -1245,6 +1249,9 @@ impl Sketch {
         }
         let id = self.fresh("k")?;
         let param = if driven || !kind.is_dimension() { None } else { param };
+        // A constraint on a blend's inner control point, or on the blend as a curve, takes it
+        // over for good: it no longer follows its curves.
+        self.release_blends_held_by(&kind);
         self.wire_constraints.push(WireConstraint { id: id.clone(), kind, param, driven, driven_param: None });
         Ok(id)
     }
@@ -1755,11 +1762,12 @@ impl Sketch {
     /// With `count`, the freedoms left are counted (a rank pass the frames of a drag skip).
     /// Planar geometry is never touched. A failed solve leaves every point where it was. The
     /// blends that follow their curves are then made again from them
-    /// ([`Sketch::follow_blends`]), and their inner control points are not counted free.
+    /// ([`Sketch::follow_blends`]); their inner control points still count as free, as any
+    /// drawn point no constraint names, so a constraint that takes a blend over removes the
+    /// freedoms it says.
     pub fn solve_wires_with(&mut self, hold: Option<&WirePoint>, count: bool) -> WireReport {
         let mut rep = self.solve_wire_constraints(hold, count);
-        let set = self.follow_blends();
-        rep.dof = rep.dof.saturating_sub(set.saturating_mul(3));
+        rep.blends_kept = self.follow_blends();
         rep
     }
 
