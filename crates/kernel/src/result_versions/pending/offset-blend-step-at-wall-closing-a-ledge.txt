@@ -1,1 +1,0 @@
-offset: a Move or Offset Faces put-back that reblends a blend of a rim where a cavity wall's foot closes the flat face beside it to a point at both ends builds it as a step at the wall, as a fillet does (#18424)
