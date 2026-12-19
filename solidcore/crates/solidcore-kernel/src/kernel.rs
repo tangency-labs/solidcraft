@@ -1941,7 +1941,7 @@ impl Default for KernelOptions {
 #[inline(never)]
 fn stopped_error(token: &CancelToken, operation: &'static str) -> SolidError {
     match token.out_of_fuel() {
-        Some((spent, limit)) if !token.flagged() => SolidError::OutOfFuel {
+        Some((spent, limit)) if !token.is_explicitly_cancelled() => SolidError::OutOfFuel {
             operation,
             spent,
             limit,
@@ -2146,7 +2146,7 @@ impl CancelToken {
             }
             if !work.charge(Some(1)) {
                 // Real stop signals remain observable after optional analysis stops.
-                return Some(if current.flagged() {
+                return Some(if current.is_explicitly_cancelled() {
                     SolidError::Cancelled { operation }
                 } else {
                     work.stopped(operation)
@@ -2175,10 +2175,15 @@ impl CancelToken {
         }
     }
 
-    /// Whether [`Self::cancel`] was called on this token or one it was joined with, without
-    /// polling (spending) anything.
-    fn flagged(&self) -> bool {
-        self.flag.load(Ordering::Relaxed) || self.also.as_deref().is_some_and(CancelToken::flagged)
+    /// Whether [`Self::cancel`] was signalled on this token or one it was joined with.
+    /// Reading the flag does not spend fuel or advance a poll count.
+    #[must_use]
+    pub fn is_explicitly_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Relaxed)
+            || self
+                .also
+                .as_deref()
+                .is_some_and(CancelToken::is_explicitly_cancelled)
     }
 
     /// Whether [`Self::cancel`] has been called since construction or the last
@@ -2817,7 +2822,11 @@ impl Kernel {
     /// # Errors
     /// [`SolidError::Cancelled`] when a real cancellation flag has been set.
     pub(crate) fn check_real_cancelled(&self, operation: &'static str) -> crate::Result<()> {
-        if self.cancel.as_ref().is_some_and(CancelToken::flagged) {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(CancelToken::is_explicitly_cancelled)
+        {
             return Err(SolidError::Cancelled { operation });
         }
         Ok(())
