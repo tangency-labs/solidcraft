@@ -12,8 +12,9 @@
 //! `new_edge_vertex_tolerance_covers_gap` cleared) the body's level-2 check reports
 //! "Edge/Vertex gap across Edgeuse start larger than tol (offset=5.3682556e-06, tolerance=
 //! 5e-06)" and the vertex keeps 1e-5 (MEASURED). With it the vertex's tolerance is twice that
-//! gap, 1.07365e-5, and the check is clean; no other vertex moves (MEASURED: the other 17
-//! tolerances are the same bits with and without the step).
+//! gap plus its rounding (16 ulp of the vertex's size, the check's own measure of the gap may
+//! differ by that), 1.07365e-5, and the check is clean; no other vertex moves (MEASURED: the
+//! other 17 tolerances are the same bits with and without the step).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -137,7 +138,7 @@ const VERTICES: [(f64, f64, f64, f64); 18] = [
         2.511523290570555,
         0.008471199218126113,
         6.615215094454005,
-        1.0736511129039172e-5,
+        1.073651118314853e-5,
     ),
     (
         2.252231146648178,
@@ -267,12 +268,14 @@ fn the_projected_arcs_end_vertex_covers_its_gap() {
     // without the step the vertex keeps 1e-5, under twice the gap: AssertValid's half
     // tolerance (5e-6) is short of the gap
     assert!(gap > STEPPED_WITHOUT / 2.0, "gap {gap:e}");
-    // with it the tolerance is twice the gap (the step's own value; it only grows one).
-    // Allowance relative 1e-12: the gap is one distance, which rounding moves by a few ulp
-    // (about 1e-16 relative), and doubling is exact; without the step the tolerance is
-    // 1e-5, 7.4e-7 (7%) under twice the gap
+    // with it the tolerance is twice the gap plus its rounding, 16 ulp of the vertex's
+    // largest coordinate (the step's own value; it only grows one). Allowance relative
+    // 1e-12: the gap is one distance, which rounding moves by a few ulp (about 1e-16
+    // relative), and doubling is exact; without the step the tolerance is 1e-5, 7.4e-7 (7%)
+    // under twice the gap
+    let rounding = 16.0 * f64::EPSILON * (1.0 + x.abs().max(y.abs()).max(z.abs()));
     assert!(
-        (tolerance - 2.0 * gap).abs() <= 1e-12 * tolerance,
+        (tolerance - 2.0 * (gap + rounding)).abs() <= 1e-12 * tolerance,
         "gap {gap:e}"
     );
 

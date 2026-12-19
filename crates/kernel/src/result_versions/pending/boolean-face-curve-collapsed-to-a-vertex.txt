@@ -1,0 +1,1 @@
+boolean: a face made from a loop of curves no longer makes an edge from a vertex to itself of an open curve whose ends lie between the zone tolerance and twice it apart: its end is matched by the vertices' own tolerances and is a vertex of its own where none is that near; and a merged edge's vertices grow to twice their gap plus its rounding
