@@ -382,6 +382,55 @@ fn a_local_check_names_the_edge_of_an_edge_use_owner() {
     }
 }
 
+/// The check of a body it takes ([`Body::check_scoped_taken`]), run on that body with no copy of
+/// it, reports what [`Body::check`] of the same body reports, on a valid body and on one that
+/// fails, its lines naming the same edges.
+#[test]
+fn a_taken_check_reports_what_the_check_on_a_copy_reports() {
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::geom::vector3d::{Point3, Vec3};
+    all_fixes();
+    let valid = make_box([0.0; 3], [10.0; 3]).unwrap();
+    for level in [CheckLevel::Basic, CheckLevel::Geometry, CheckLevel::All] {
+        let taken = valid
+            .copy()
+            .unwrap()
+            .check_scoped_taken(level, crate::check::ValidityScope::Body)
+            .unwrap();
+        assert!(taken.is_valid(), "{level:?}: {taken}");
+    }
+    let b = make_box([0.0; 3], [10.0; 3]).unwrap();
+    let order = b.to_record().unwrap().1;
+    let moved = crate::order::edge(&order, 0).unwrap();
+    with_body("move an edge", &b, |k, br| {
+        let shift = Axis2Placement::from_stored(
+            Point3::new(0.01, 0.01, 0.01),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        br.edge_mut(moved)?
+            .curve
+            .as_mut()
+            .expect("a box edge has its curve")
+            .transform(k, &shift, None)?;
+        Ok(())
+    })
+    .unwrap();
+    for level in [CheckLevel::Basic, CheckLevel::Geometry, CheckLevel::All] {
+        // two copies of the body, numbered alike: one checked as `check` checks (on a copy of
+        // it), the other taken
+        let copied = b.copy().unwrap().check(level).unwrap();
+        let taken = b
+            .copy()
+            .unwrap()
+            .check_scoped_taken(level, crate::check::ValidityScope::Body)
+            .unwrap();
+        assert!(!copied.is_valid(), "{level:?}: {copied}");
+        assert_eq!(taken, copied, "{level:?}");
+        assert!(taken.text.contains("[edge "), "{level:?}: {taken}");
+    }
+}
+
 /// A vertex whose tolerance is below the body's fails the check with its numbered line; a
 /// vertex pointing at no vertexuse fails `ValidatePointers`, and `AssertValid` is then skipped.
 #[test]

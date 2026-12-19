@@ -125,14 +125,69 @@ fn got(v: &Value) -> String {
     format!("{kind} {shown}")
 }
 
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0; b.len() + 1];
+    for (i, ac) in a.chars().enumerate() {
+        curr[0] = i + 1;
+        for (j, &bc) in b.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+fn closest_tool<'a>(defs: &'a [Value], name: &str) -> Option<&'a str> {
+    if name.len() > 64 {
+        return None;
+    }
+    defs.iter()
+        .filter_map(|d| d["name"].as_str())
+        .filter_map(|t| {
+            let d = edit_distance(name, t);
+            (d <= 2).then_some((d, t))
+        })
+        .min_by_key(|&(d, _)| d)
+        .map(|(_, t)| t)
+}
+
 /// Check `args` against tool `name`'s input schema as `defs` list it (top level): unknown tool,
 /// missing required arguments, unknown arguments, type and enum mismatches.
 pub fn check_arguments(defs: &[Value], name: &str, args: &Value) -> Result<(), String> {
-    let def = defs.iter().find(|d| d["name"] == name).ok_or_else(|| format!("unknown tool `{name}`"))?;
+    let def = defs.iter().find(|d| d["name"] == name).ok_or_else(|| {
+        if !name.contains('.') && !name.contains(':')
+            && let Some(closest) = closest_tool(defs, name)
+        {
+            return format!("unknown tool `{name}` (did you mean `{closest}`?)");
+        }
+        if name.contains('.') || name.contains(':') || name.contains('_') {
+            let dotted = if name.contains('.') {
+                name.to_string()
+            } else if name.contains(':') {
+                name.replace(':', ".")
+            } else {
+                name.replacen('_', ".", 1)
+            };
+            format!(
+                "unknown tool `{name}`: engine commands are not MCP tools — call `execute` with {{\"command\": \"{dotted}\", \"params\": {{...}}}} (or `call_command` with {{\"id\": \"{dotted}\", \"params\": {{...}}}})"
+            )
+        } else {
+            format!("unknown tool `{name}`")
+        }
+    })?;
     let schema = &def["inputSchema"];
     let Some(a) = args.as_object() else { return Err(format!("{name}: arguments must be an object")) };
     for r in schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         if a.get(r).is_none_or(Value::is_null) {
+            if r == "id" && a.get("command").is_some_and(|v| !v.is_null()) {
+                return Err(format!("{name}: missing required argument `id` (pass `id`, not `command`)"));
+            }
+            if r == "command" && a.get("id").is_some_and(|v| !v.is_null()) {
+                return Err(format!("{name}: missing required argument `command` (pass `command`, not `id`)"));
+            }
             return Err(format!("{name}: missing required argument `{r}`"));
         }
     }
@@ -146,8 +201,18 @@ pub fn check_arguments(defs: &[Value], name: &str, args: &Value) -> Result<(), S
             }
             let valid: Vec<&str> = props.map(|p| p.keys().map(String::as_str).collect()).unwrap_or_default();
             let valid = if valid.is_empty() { "none".to_string() } else { valid.join(", ") };
-            let k: String = k.chars().take(64).collect();
-            return Err(format!("{name}: unknown argument `{k}`; its arguments are: {valid}"));
+            let k_shown: String = k.chars().take(64).collect();
+            if name == "measure" && k == "bodies" {
+                return Err(format!(
+                    "measure: unknown argument `bodies`; omit it to measure all bodies (`measure {{}}`) or pass `body: \"<name>\"` for one body; its arguments are: {valid}"
+                ));
+            }
+            if name == "inspect_design" && k == "include" {
+                return Err(format!(
+                    "inspect_design: unknown argument `include`; toggle sections with booleans (`bodies`, `timeline`, `sketches`, `joints`, `measure`); its arguments are: {valid}"
+                ));
+            }
+            return Err(format!("{name}: unknown argument `{k_shown}`; its arguments are: {valid}"));
         };
         if v.is_null() {
             continue;
