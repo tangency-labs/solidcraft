@@ -1136,6 +1136,13 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
     let cur_study = existing.and_then(|i| s.doc.assembly.studies.get(i));
     let eff_configs = configs.as_deref().unwrap_or_else(|| cur_study.map_or(&[], |m| m.configs.as_slice())).to_vec();
     let eff_params = param_keys.as_deref().unwrap_or_else(|| cur_study.map_or(&[], |m| m.params.as_slice())).to_vec();
+    // Keys kept from the saved study must still fall inside a shortened one (the sent ones were checked above).
+    if let Some(c) = eff_configs.iter().find(|c| c.step > total_steps) {
+        return Err(bad(cmd, format!("configuration key step {} exceeds study steps ({total_steps})", c.step)));
+    }
+    if let Some(k) = eff_params.iter().find(|k| k.step > total_steps) {
+        return Err(bad(cmd, format!("parameter key step {} exceeds study steps ({total_steps})", k.step)));
+    }
     let eff_keys = if p.get("keys").is_some() { keys.clone() } else { cur_study.map_or_else(Vec::new, |m| m.keys.clone()) };
     let preview_study = MotionStudy {
         id: 0,
