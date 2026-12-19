@@ -97,7 +97,7 @@ mod browser {
         pub const MAX_REPLY: usize = 8 * 1024 * 1024;
 
         pub(super) fn capture(session: &Session, params: serde_json::Value) -> Result<Vec<u8>, String> {
-            let spec = solidcraft_engine_app::find_command("form.prototype.commit").ok_or("Form commit is not registered")?;
+            let spec = solidcraft_engine::find_command("form.prototype.commit").ok_or("Form commit is not registered")?;
             session.check_command(spec, &params).map_err(|error| error.to_string())?;
             if !independent_form(session) || !independent_design(&session.doc) || !session.pending_moves.is_empty() || !session.exploded.is_empty() {
                 return Err(SOURCE_LIMIT.into());
