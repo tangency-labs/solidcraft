@@ -4924,8 +4924,9 @@ mod tests {
         assert!(out.validity().is_empty(), "{:?}", out.validity());
     }
 
-    /// #2784: a disc 10 across and 1 high, both rims rounded (as `solid.fillet` rounds them, its
-    /// turn left to the kernel) or chamfered past half its height. Each rim's blend takes off what
+    /// #2784: a disc 10 across and 1 high, both rims rounded (as `solid.fillet` rounds them, each
+    /// turn mitred first, and as a fillet saved with the kernel's own choice) or chamfered past
+    /// half its height. Each rim's blend takes off what
     /// it takes alone: the side face goes and the two blends meet in a ridge; past the height,
     /// each rim's blend alone runs on over the other rim. The body is the disc less, at `u` in
     /// from the blend's foot on the side (`5 - d`), what both keep (the bottom blend keeps `z`
@@ -4951,11 +4952,14 @@ mod tests {
         let rims = [Vec3::new(-5.0, 0.0, 0.0), Vec3::new(-5.0, 0.0, 1.0)];
         for d in [0.75, 1.0, 1.5, 4.0] {
             let disc = crate::build::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 1.0).unwrap();
-            let (rounded, gone) = fillet_removing(&disc, &rims, d, FilletTurn::Auto).unwrap();
-            assert!(gone.is_empty(), "round {d}: {gone:?}");
-            assert!(rounded.validity().is_empty(), "round {d}: {:?}", rounded.validity());
-            let (got, want) = (crate::measure(&rounded).unwrap().volume, round_volume(d));
-            assert!((got - want).abs() < 1e-6 * want, "round {d}: {got} vs {want}");
+            for turn in [FilletTurn::MitreFirst, FilletTurn::Auto] {
+                let at = format!("round {d}, {turn:?}");
+                let (rounded, gone) = fillet_removing(&disc, &rims, d, turn).unwrap_or_else(|e| panic!("{at}: {e}"));
+                assert!(gone.is_empty(), "{at}: {gone:?}");
+                assert!(rounded.validity().is_empty(), "{at}: {:?}", rounded.validity());
+                let (got, want) = (crate::measure(&rounded).unwrap().volume, round_volume(d));
+                assert!((got - want).abs() < 1e-6 * want, "{at}: {got} vs {want}");
+            }
             let chamfered = chamfer(&disc, &rims, d).unwrap();
             assert!(chamfered.validity().is_empty(), "chamfer {d}: {:?}", chamfered.validity());
             let want = pi * (5.0 - d) * (5.0 - d) + 2.0 * pi * (0.25 * (5.0 - d) + 1.0 / 24.0);

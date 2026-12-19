@@ -5499,8 +5499,8 @@ fn vertex_groups(b: &Brep, picked: &[EdgeId]) -> solidcore::Result<Vec<usize>> {
 
 /// Not upstream (#2784): whether a pass of `picked` asks the session for the bands-meet event
 /// ([`Stopped::ask_apart`]): a plain constant blend (no setback, filled corners, mitred
-/// corners, turns mitred or left to the kernel: groups that share no vertex have no turn between
-/// them) of edges in at least two groups that share no vertex ([`vertex_groups`]). The
+/// corners, turns mitred, mitred first (a pass reads it as the mitre) or left to the kernel:
+/// groups that share no vertex have no turn between them) of edges in at least two groups that share no vertex ([`vertex_groups`]). The
 /// topology alone decides it, before anything is built.
 ///
 /// # Errors
@@ -5516,7 +5516,7 @@ fn asks_apart(
     if picked.len() < 2
         || !back.is_empty()
         || corners != Corners::Filled
-        || !matches!(turn, Turn::Mitre | Turn::Auto)
+        || !matches!(turn, Turn::Mitre | Turn::MitreFirst | Turn::Auto)
         || options.chamfer_corner != ChamferCorner::Mitre
     {
         return Ok(false);

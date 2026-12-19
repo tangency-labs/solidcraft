@@ -956,8 +956,8 @@ fn both_rims_of_a_disc_past_half_its_height_build_what_each_takes_alone() {
         }
         std::f64::consts::PI * (5.0 - d) * (5.0 - d) + s * h / 3.0
     };
-    // the turns the fillet and chamfer commands give (`Auto` without one asked) and `Mitre`
-    for turn in [Turn::Auto, Turn::Mitre] {
+    // every turn but a swept one: a new fillet's (`MitreFirst`), and those a saved one can have
+    for turn in [Turn::MitreFirst, Turn::Auto, Turn::Mitre] {
         for kind in [Blend::Round, Blend::Chamfer] {
             for d in [0.75, 1.0, 1.5, 4.0] {
                 let disc = built(|k| create_cylinder(k, Vec3::new(0.0, 0.0, 0.0), 5.0, 1.0));
