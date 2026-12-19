@@ -6,7 +6,7 @@ use solidcraft_derive::json;
 use super::{
     BoundingSolidParams, BoxParams, ChamferParams, CombineParams, CombineResult, ConeParams, CylinderParams, DraftParams, ExtrudeParams,
     FeatureResult, FilletParams, FilletResult, MirrorParams, MoveParams, MoveResult, OffsetPlaneParams, PipeParams, PlaneAtAngleParams,
-    PressPullParams, PressPullResult, RevolveParams, ScaleParams, ShellParams, SphereParams, TorusParams,
+    PressPullParams, PressPullResult, ResizeParams, ResizeResult, RevolveParams, ScaleParams, ShellParams, SphereParams, TorusParams,
 };
 use super::{PatternCircularParams, PatternPathParams, PatternRectangularParams, PatternResult};
 use super::{SurfaceSweepParams, SweepParams};
@@ -2064,6 +2064,19 @@ fn press_pull_contract_and_replies() {
         assert_eq!(r.get("edited").is_some(), edited, "{r}");
         assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
     }
+}
+
+/// Resize describes its keys, and its reply fits its output schema.
+#[test]
+fn resize_contract_and_reply() {
+    assert_keys(input_schema_for::<ResizeParams>(), &["body", "face", "value", "what"]);
+    let schema = output_schema_for::<ResizeResult>();
+    let schema = schema.as_value();
+    let root2 = 2f64.sqrt();
+    // Half way round the 2 mm fillet on the top front edge.
+    let p = json!({"face": [20, 2.0 - root2, 18.0 + root2], "value": 3});
+    let r = press_pull_block(ParamCheck::Strict, true).execute("solid.resize", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+    assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
 }
 
 /// With its contract, Press Pull refuses an unknown key in strict.

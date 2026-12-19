@@ -191,6 +191,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::RotateMember { .. }
         | Kind::FrameTrim { .. }
         | Kind::Gusset { .. }
+        | Kind::Resize { .. }
         | Kind::FramePlate { .. }
         | Kind::CapturePosition { .. }
         | Kind::Appearance { .. }

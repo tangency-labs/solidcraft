@@ -3965,16 +3965,10 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
     // A fillet's or chamfer's face: its size changes by the distance (the feature is edited). A
     // chamfer's face is flat, so this is asked before whether the face is planar (#4986).
     if let Some(fp) = vec3(face) {
-        let name = {
-            let st = s.model.state();
-            match target_body {
-                Some(body) => st.body(body).and_then(|b| solidcraft_doc::naming::face_name_at_body(b, fp)).unwrap_or_default(),
-                None => solidcraft_doc::naming::face_names_at(&st, &[fp]).into_iter().next().unwrap_or_default(),
-            }
-        };
-        let fid = solidcraft_doc::persistent_name::made_by(&name);
-        if solidcraft_doc::persistent_name::is_blend(&name) {
-            let f = fid.and_then(|id| s.doc.feature(id)).cloned().ok_or_else(|| bad(cmd, "the blend's feature is gone"))?;
+        let behind = super::face_feature(s, fp, target_body)?.filter(|f| solidcraft_doc::persistent_name::is_blend(&f.name));
+        if let Some(behind) = behind {
+            let name = behind.name;
+            let f = s.doc.feature(behind.feature).cloned().ok_or_else(|| bad(cmd, "the blend's feature is gone"))?;
             let (key, old) = match &f.kind {
                 FeatureKind::Fillet { radius, .. } => ("radius", radius.clone()),
                 FeatureKind::Chamfer { distance, .. } | FeatureKind::VertexChamfer { distance, .. } => ("distance", distance.clone()),
@@ -3998,14 +3992,7 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
             let new = match &f.kind {
                 FeatureKind::Fillet { edge_radii, .. } if !edge_radii.is_empty() => {
                     let mut radii = edge_radii.clone();
-                    let pressed = {
-                        let st = s.model.state();
-                        st.bodies
-                            .iter()
-                            .filter(|b| target_body.is_none_or(|t| b.name == t))
-                            .filter(|b| solidcraft_doc::naming::face_name_at_body(b, fp).as_deref() == Some(name.as_str()))
-                            .find_map(|b| solidcraft_doc::naming::blend_face_pick(b, fp, &f.edge_names))
-                    };
+                    let pressed = super::picked_round(s, fp, target_body, &name, &f.edge_names);
                     let Some((i, radius)) = pressed.and_then(|i| Some((i, radii.get_mut(i)?))) else {
                         return Err(bad(cmd, "which edge's round this is cannot be told: change the fillet's radii in the fillet itself"));
                     };

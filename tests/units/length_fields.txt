@@ -1474,6 +1474,8 @@ solid.replace_face .target<Plane>.origin<PointExpr3>.y LengthExpr
 solid.replace_face .target<Plane>.origin<PointExpr3>.z LengthExpr
 solid.replace_face .target<Plane>.origin<PointExpr3>[] LengthExpr
 solid.replace_face .target_face Point3
+solid.resize .face Point3
+solid.resize .value SizeExpr
 solid.revolve .axis<RevolveAxis>.edge Point3
 solid.revolve .axis<RevolveAxis>.face Point3
 solid.revolve .axis<RevolveAxis>.origin PointExpr3

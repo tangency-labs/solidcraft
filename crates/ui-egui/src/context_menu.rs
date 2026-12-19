@@ -1556,6 +1556,12 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
             None => json!({ "feature": feature }),
         };
         v.push(act("ui.editFeature", "Edit Feature", "edit").with(edit).on(feature.is_some()));
+        // A fillet's, chamfer's, hole's or pattern's face: its size can be set from here.
+        if let [Sel::Face { body, point, .. }] = sel
+            && !solidcraft_engine::resize_sizes(&app.session, *point, Some(body)).is_empty()
+        {
+            v.push(cmd(app, "solid.resize", "Resize"));
+        }
         let profile = act("ui.editSketch", "Edit Profile Sketch", "sketch").with(json!({ "sketch": sketch })).on(sketch.is_some());
         v.push(crate::timeline::naming_profile_sketch(app, profile, sketch));
         let values = sketch.is_some() || feature.is_some_and(|f| !crate::feature_dims::inputs(app, f).is_empty());

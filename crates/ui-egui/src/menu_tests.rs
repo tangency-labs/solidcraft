@@ -4733,3 +4733,21 @@ fn show_hide_on_a_plane_row_tells_a_selected_namesake_apart() {
     act(&mut app, &Target::Plane { id: mids[0] }, "Show/Hide");
     assert!(!app.session.visibility.hidden_origin.iter().any(|n| n == "Upper"), "{:?}", app.session.visibility.hidden_origin);
 }
+
+/// A right-click on a round offers Resize; on a box's side, which has no size Resize sets, it
+/// does not.
+#[test]
+fn face_menu_offers_resize_on_a_round_only() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"})).unwrap();
+    app.run("solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 1, "tangent_chain": false})).unwrap();
+    let off = 1.0 - std::f64::consts::FRAC_1_SQRT_2;
+    let offers = |app: &mut SolveApp, point: Vec3| {
+        let world = crate::open_meshing::session_world(&app.session);
+        let index = world.body("Block").unwrap().body.face_at_point(point).unwrap().unwrap();
+        app.session.selection = vec![solidcraft_engine::Sel::Face { body: "Block".into(), index, point }];
+        context_menu::items(app, &Target::Viewport).iter().any(|i| i.id == "solid.resize")
+    };
+    assert!(offers(&mut app, Vec3::new(20.0, off, 10.0 - off)), "the round");
+    assert!(!offers(&mut app, Vec3::new(20.0, 30.0, 5.0)), "the box's side");
+}
