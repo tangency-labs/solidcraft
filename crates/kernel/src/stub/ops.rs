@@ -66,6 +66,35 @@ pub fn chamfer(_body: &Body, _edges: &[Vec3], _distance: f64) -> Result<Body> {
     refused("chamfer")
 }
 
+/// Shape and extent of a variable chamfer.
+#[derive(Clone, Debug, Default)]
+pub struct VariableChamferOptions {
+    /// Smooth interpolation through interior profile points.
+    pub smooth: bool,
+    /// Exchange the supporting faces assigned to the two distances.
+    pub flip: bool,
+    /// Unmodified length from the end nearest the start pick, in millimetres.
+    pub start_offset: f64,
+    /// Unmodified length from the opposite end, in millimetres.
+    pub end_offset: f64,
+    /// Reserved; explicit transitions are unsupported.
+    pub transition_length: Option<f64>,
+}
+
+/// A chamfer with independently varying setbacks on both supporting faces.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn chamfer_variable_two_distances(
+    _body: &Body,
+    _edge: Vec3,
+    _start: Vec3,
+    _points: &[(f64, f64, f64)],
+    _options: &VariableChamferOptions,
+) -> Result<Body> {
+    refused("variable chamfer")
+}
+
 /// `chamfer`, and where a single concave chamfer runs off the flat face it rolls on, that face
 /// carried on.
 ///
