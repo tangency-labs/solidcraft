@@ -283,6 +283,7 @@ export const nativeFields = {
   "solid.mirror": "as bodies body_name body_names combine components features follow name participants placements !plane symmetry touching",
   "solid.move": "about angle axis bodies body_features body_name body_names carry copy leave matrix name occurrences origin participants tolerance translate",
   "solid.offset_face": "body body_name body_names !distance !faces name participants",
+  "solid.parting_draft": "!angle body body_name body_names exclude method name participants !plane split",
   "solid.pattern.circular": "alignment angle !axis bodies body_name body_name_start body_name_template body_names components !count features join name occurrences participants reversed skip skip_members",
   "solid.pattern.path": "bodies body_name body_name_start body_name_template body_names components !count distance features flip name occurrences orientation participants path path_body path_edges path_sketch sketch skip skip_members spacing spacing_measured start start_fraction",
   "solid.pattern.rectangular": "alignment alignment2 bodies body_name body_name_start body_name_template body_names components copy_at_end1 copy_at_end2 count1 count2 !dir1 dir2 distance1 distance2 extent1 extent2 features join name occurrences offset1 offset2 participants reference1 reference2 reversed reversed2 skip skip_members spacing1 spacing2 spacing_list1 spacing_list2",
