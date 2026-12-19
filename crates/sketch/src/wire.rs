@@ -32,9 +32,14 @@ impl WireSpace {
     pub fn from_legacy_link(link: &Link) -> Self {
         match (&link.kind, &link.source) {
             (LinkKind::Include, _)
-            | (_, LinkSource::OnSurface { .. } | LinkSource::Intersection { .. } | LinkSource::Iso { .. } | LinkSource::FaceOffset { .. }) => {
-                Self::Component
-            }
+            | (
+                _,
+                LinkSource::OnSurface { .. }
+                | LinkSource::Intersection { .. }
+                | LinkSource::Iso { .. }
+                | LinkSource::Helix { .. }
+                | LinkSource::FaceOffset { .. },
+            ) => Self::Component,
             _ => Self::World,
         }
     }

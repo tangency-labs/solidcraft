@@ -28,6 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         event_loop_builder: None,
         window_settings: None,
         surface_host: None,
+        memory: None,
     };
     run(options, |_| Box::new(Demo { clicks: 0 }))?;
     Ok(())
