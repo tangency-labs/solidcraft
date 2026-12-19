@@ -160,7 +160,8 @@ pub struct FoundLimits {
 pub struct Overlap {
     pub a: String,
     pub b: String,
-    /// How deep (mm).
+    /// How deep (mm): the certified lower bound, 0 for a part with no depth bound (such as an
+    /// offset face) that shares volume with the other.
     pub depth_mm: f64,
 }
 
@@ -1182,6 +1183,8 @@ pub struct ExplodeShown {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ExplodeViews {
     pub views: Vec<ExplodedViewInfo>,
+    /// The view shown now (`explode.show`), by id; `null` when the assembled placement is shown.
+    pub shown: Option<u64>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

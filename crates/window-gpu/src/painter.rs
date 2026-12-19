@@ -139,6 +139,9 @@ pub struct Painter {
     screen_capture_state: Option<CaptureState>,
 
     instance: wgpu::Instance,
+    // Keep the normal configuration while an explicit software fallback is in use.
+    normal_config: Option<WgpuConfiguration>,
+    retry_hardware: bool,
     render_state: Option<RenderState>,
     /// egui's textures as the device has them, to give a new one after a loss
     /// ([`Self::reset_device`]).
@@ -150,6 +153,7 @@ pub struct Painter {
     depth_texture_view: ViewportIdMap<wgpu::TextureView>,
     msaa_texture_view: ViewportIdMap<wgpu::TextureView>,
     surfaces: ViewportIdMap<SurfaceState>,
+    surface_host: Option<Arc<dyn crate::SurfaceHost>>,
 }
 
 impl Painter {
@@ -176,6 +180,8 @@ impl Painter {
             screen_capture_state: None,
 
             instance,
+            normal_config: None,
+            retry_hardware: false,
             render_state: None,
             shadow: Default::default(),
             restore_textures: false,
@@ -183,7 +189,50 @@ impl Painter {
             depth_texture_view: Default::default(),
             surfaces: Default::default(),
             msaa_texture_view: Default::default(),
+            surface_host: None,
         }
+    }
+
+    /// Attach a platform-provided [`crate::SurfaceHost`] for creating and sizing window surfaces.
+    pub fn with_surface_host(mut self, host: Option<Arc<dyn crate::SurfaceHost>>) -> Self {
+        self.surface_host = host;
+        self
+    }
+
+    fn create_surface_with_host(
+        &self,
+        host: &dyn crate::SurfaceHost,
+        viewport_id: ViewportId,
+        window: &Arc<winit::window::Window>,
+        backend: wgpu::Backend,
+    ) -> Result<(wgpu::Surface<'static>, bool), wgpu::CreateSurfaceError> {
+        if let Some(target) = host.create_target(viewport_id, window, backend) {
+            match self.instance.create_surface(target) {
+                Ok(surface) => return Ok((surface, false)),
+                Err(error) => {
+                    log::warn!("Hosted surface creation failed ({error}); falling back to window surface");
+                    host.release(viewport_id);
+                }
+            }
+        }
+        let chrome_changed = host.on_direct_fallback(viewport_id, window, backend);
+        Ok((self.instance.create_surface(Arc::clone(window))?, chrome_changed))
+    }
+
+    fn create_surface_for(
+        &self,
+        viewport_id: ViewportId,
+        window: &Arc<winit::window::Window>,
+        backend: Option<wgpu::Backend>,
+    ) -> Result<wgpu::Surface<'static>, wgpu::CreateSurfaceError> {
+        if let (Some(host), Some(backend)) = (&self.surface_host, backend) {
+            let (surface, chrome_changed) = self.create_surface_with_host(host.as_ref(), viewport_id, window, backend)?;
+            if chrome_changed {
+                self.context.request_repaint_of(viewport_id);
+            }
+            return Ok(surface);
+        }
+        self.instance.create_surface(Arc::clone(window))
     }
 
     /// Get the [`RenderState`].
@@ -204,6 +253,11 @@ impl Painter {
     ///
     /// This is cheap to call every frame.
     pub fn set_surface_config(&mut self, surface_config: SurfaceConfig) {
+        // A runtime choice applies after leaving the fallback too, even when it
+        // happens to match the fallback's current surface settings.
+        if let Some(normal) = &mut self.normal_config {
+            normal.surface = surface_config;
+        }
         if self.config.surface == surface_config {
             return;
         }
@@ -267,9 +321,23 @@ impl Painter {
         let Some(old_state) = self.surfaces.remove(&viewport_id) else {
             return Ok(());
         };
+        let (requested_w, requested_h, resizing) = (old_state.requested.0, old_state.requested.1, old_state.resizing);
 
-        let surface = self.instance.create_surface(Arc::clone(window))?;
-        self.install_surface(surface, viewport_id, old_state.requested.0, old_state.requested.1, old_state.resizing);
+        let surface = if let Some(host) = &self.surface_host
+            && let Some(backend) = self.render_state.as_ref().map(|rs| rs.adapter.get_info().backend)
+        {
+            if host.has_targets() {
+                drop(old_state);
+            }
+            let (surface, chrome_changed) = self.create_surface_with_host(host.as_ref(), viewport_id, window, backend)?;
+            if chrome_changed {
+                self.context.request_repaint_of(viewport_id);
+            }
+            surface
+        } else {
+            self.instance.create_surface(Arc::clone(window))?
+        };
+        self.install_surface(surface, viewport_id, requested_w, requested_h, resizing);
         Ok(())
     }
 
@@ -299,24 +367,67 @@ impl Painter {
         if let Some(window) = window {
             let size = window.inner_size();
             if !self.surfaces.contains_key(&viewport_id) {
-                let surface = self.instance.create_surface(window).map_err(WgpuError::from)?;
-                self.add_surface(surface, viewport_id, size).await?;
+                let backend = self.render_state.as_ref().map(|rs| rs.adapter.get_info().backend);
+                let surface = self.create_surface_for(viewport_id, &window, backend).map_err(WgpuError::from)?;
+                self.add_surface(surface, viewport_id, &window, size).await?;
             }
         } else {
             log::warn!("No window - clearing all surfaces");
             self.surfaces.clear();
+            if let Some(host) = &self.surface_host {
+                host.release_all(true);
+            }
         }
         Ok(())
     }
 
     async fn add_surface(
         &mut self,
-        surface: wgpu::Surface<'static>,
+        mut surface: wgpu::Surface<'static>,
         viewport_id: ViewportId,
+        window: &Arc<winit::window::Window>,
         size: winit::dpi::PhysicalSize<u32>,
     ) -> Result<(), OpenError> {
         if self.render_state.is_none() {
-            self.render_state = Some(open_render_state(&self.config, &self.instance, Some(&surface), self.options).await?);
+            let config = &self.config;
+            let open = async |instance: wgpu::Instance, surface: wgpu::Surface<'static>| {
+                let state = open_render_state(config, &instance, Some(&surface), self.options).await?;
+                Ok::<_, OpenError>((instance, surface, state))
+            };
+            let first = open(self.instance.clone(), surface).await;
+            let (instance, opened, render_state) =
+                crate::recovery::prefer_hardware(self.retry_hardware, first, |(_, _, state)| state.adapter.get_info().device_type, async {
+                    // A fresh instance needs a surface of its own: the first belongs to the old one.
+                    let instance = config.wgpu_setup.new_instance().await;
+                    let surface = instance.create_surface(Arc::clone(window)).map_err(WgpuError::from)?;
+                    open(instance, surface).await
+                })
+                .await?;
+            self.instance = instance;
+            surface = opened;
+            let backend = render_state.adapter.get_info().backend;
+            self.render_state = Some(render_state);
+            // Once the adapter's backend is known, let the platform surface host replace the
+            // initial unconfigured surface with a hosted target (e.g. a borderless child HWND
+            // for Windows OpenGL).
+            if let Some(host) = &self.surface_host {
+                if let Some(target) = host.create_target(viewport_id, window, backend) {
+                    drop(surface);
+                    match self.instance.create_surface(target) {
+                        Ok(hosted) => surface = hosted,
+                        Err(error) => {
+                            log::warn!("Hosted surface creation failed ({error}); falling back to window surface");
+                            host.release(viewport_id);
+                            if host.on_direct_fallback(viewport_id, window, backend) {
+                                self.context.request_repaint_of(viewport_id);
+                            }
+                            surface = self.instance.create_surface(Arc::clone(window)).map_err(WgpuError::from)?;
+                        }
+                    }
+                } else if host.on_direct_fallback(viewport_id, window, backend) {
+                    self.context.request_repaint_of(viewport_id);
+                }
+            }
         }
         self.install_surface(surface, viewport_id, size.width, size.height, false);
         Ok(())
@@ -415,6 +526,9 @@ impl Painter {
         surface_state.requested = requested;
         surface_state.scale = scale;
 
+        if let Some(host) = &self.surface_host {
+            host.resize(viewport_id, requested.0, requested.1);
+        }
         Self::configure_surface(surface_state, render_state, &self.config.surface);
 
         if let Some(depth_format) = self.options.depth_stencil_format {
@@ -822,9 +936,15 @@ impl Painter {
     }
 
     pub fn gc_viewports(&mut self, active_viewports: &ViewportIdSet) {
+        let dropped: Vec<ViewportId> = self.surfaces.keys().copied().filter(|id| !active_viewports.contains(id)).collect();
         self.surfaces.retain(|id, _| active_viewports.contains(id));
         self.depth_texture_view.retain(|id, _| active_viewports.contains(id));
         self.msaa_texture_view.retain(|id, _| active_viewports.contains(id));
+        if let Some(host) = &self.surface_host {
+            for id in dropped {
+                host.release(id);
+            }
+        }
     }
 
     /// The device was lost: forget it and every window's surface, so the next
@@ -845,6 +965,11 @@ impl Painter {
         let views = (std::mem::take(&mut self.depth_texture_view), std::mem::take(&mut self.msaa_texture_view));
         let capture = self.screen_capture_state.take();
         let render_state = self.render_state.take();
+        // A reset can briefly leave only the software adapter visible (#32896). Retry only
+        // when replacing hardware in the normal configuration, never a requested fallback.
+        self.retry_hardware = config.is_none()
+            && matches!(self.config.wgpu_setup, WgpuSetup::CreateNew(_))
+            && render_state.as_ref().is_some_and(|rs| rs.adapter.get_info().device_type != wgpu::DeviceType::Cpu);
         let resources = render_state.as_ref().map(|rs| std::mem::take(&mut rs.renderer.write().callback_resources));
         let (done, finished) = std::sync::mpsc::channel();
         // The crash hook knows this thread by its name: a lost device's poll that panics on it is
@@ -865,7 +990,14 @@ impl Painter {
             let _ = done.send(());
         });
         let released = spawned.is_ok() && finished.recv_timeout(crate::recovery::SURFACE_RELEASE).is_ok();
-        if let Some(config) = config {
+        if let Some(host) = &self.surface_host {
+            host.release_all(released);
+        }
+        // A fallback may use different backends. Restore the launch setup on a normal request.
+        if config.is_some() && self.normal_config.is_none() {
+            self.normal_config = Some(self.config.clone());
+        }
+        if let Some(config) = config.or_else(|| self.normal_config.take()) {
             let instance = pollster::block_on(config.wgpu_setup.new_instance());
             std::mem::forget(std::mem::replace(&mut self.instance, instance));
             self.config = config;
@@ -875,7 +1007,12 @@ impl Painter {
     }
 
     pub fn destroy(&mut self) {
-        // TODO(emilk): something here?
+        if let Some(host) = &self.surface_host
+            && host.has_targets()
+        {
+            self.surfaces.clear();
+            host.release_all(true);
+        }
     }
 }
 
