@@ -1843,6 +1843,32 @@ fn a_revolved_arcs_round_reads_its_radius_on_a_side_view() {
     assert_eq!(round["record"]["kind"]["torus"]["face"]["body"], "Turned", "{round}");
 }
 
+/// #34092: a barrel turned from a profile whose side is an arc of radius 50 through (20, 0) and
+/// (17.69696, ±15), its centre 30 past the axis: the side is a lemon-shaped piece of a torus whose
+/// tube is wider than its ring. The front view reads its widest diameter, 40 at z = 0, as its
+/// overall width and between the side's tangents picked on either side, saved against the side
+/// face by name; its height still reads 30 between its flat ends. A view that leans to the axis
+/// isn't square to the torus, so its tangents there aren't asked.
+#[test]
+fn a_barrels_widest_diameter_reads_between_its_curved_sides_tangents() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -15], [17.69696, -15]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [17.69696, -15], "through": [20, 0], "end": [17.69696, 15]}));
+    run(&mut s, "sketch.line", json!({"points": [[17.69696, 15], [0, 15], [0, -15]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": "Barrel"}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let width = add(&mut s, view, json!({"overall": {"body": "Barrel"}}));
+    reads(&width, 40.0, "40.00");
+    let saved = &width["record"]["kind"]["faces"];
+    assert!(saved["a"]["body"] == "Barrel" && saved["a"]["name"] == saved["b"]["name"] && saved["direction"] == "horizontal", "{saved}");
+    let picked = add(&mut s, view, json!({"faces": {"a": [-20, 0, 0], "b": [20, 0, 0], "direction": "horizontal"}}));
+    reads(&picked, 40.0, "40.00");
+    assert_eq!(picked["record"]["kind"], width["record"]["kind"]);
+    reads(&add(&mut s, view, json!({"overall": {"body": "Barrel", "direction": "vertical"}})), 30.0, "30.00");
+}
+
 /// A round cut away on one side: the Ø40 disc with its top rim rounded 2.5, then everything left
 /// of its axis above the round's start (z 7.5) cut off. The tube's circle on the left has no
 /// torus on it any more, though its middle still lies on the body, at the disc's side: the
