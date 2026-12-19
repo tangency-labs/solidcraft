@@ -31018,7 +31018,7 @@ fn variable_round_respects_explicit_tangent_propagation() {
                 &b,
                 e,
                 [0.0, 0.0, 2.0],
-                1,
+                2,
                 &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
                 &[0.0, 0.25, 0.0],
             )
