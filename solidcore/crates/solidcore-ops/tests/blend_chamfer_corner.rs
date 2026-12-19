@@ -1731,3 +1731,72 @@ fn chamfers_of_a_notch_through_a_rounded_straight_rim_take_the_closed_form() {
         assert!((removed - want).abs() <= 1e-7, "{removed} vs {want}");
     }
 }
+
+/// brep-bench `chamfer/octahedron-all-edges-mitered`: the octahedron |x| + |y| + |z| <= 10, its 12
+/// edges chamfered one at a time, sqrt 6 back along both faces. Each chamfer between two of the
+/// octahedron's planes (normals (1, 1, 1) / sqrt 3 and its kin) takes the half-space beyond the
+/// plane its contact lines span: for the edge from (10, 0, 0) to (0, 10, 0) the plane x + y = 8
+/// (the contact lines lie sqrt 6 in along each face, at a depth of 2 / sqrt 2 = sqrt 2 along the
+/// normal (1, 1, 0) / sqrt 2 from the edge at x + y = 10). Where an edge's ends already lie on
+/// earlier chamfers, its plane runs on into them, trimming them: the executives refused that
+/// (the rail leaves its face and the blend ends on more than one face), and it is cut as the
+/// half-space ([`solidcore_ops::chamfer_sides`]'s run-out cut). After all twelve the solid is the
+/// octahedron cut by |x| + |y| <= 8, |y| + |z| <= 8 and |z| + |x| <= 8. At height z its section
+/// is the diamond |x| + |y| <= m, m = min(10 - |z|, 8), within the square |x|, |y| <= k = 8 - |z|:
+/// `128 - 4 z^2` for |z| <= 2 (the diamond's four tips, (m - k)^2 each, cut off),
+/// `2 (10 - |z|)^2 - 16` for 2 <= |z| <= 6, and the square `4 k^2` for 6 <= |z| <= 8.
+/// Integrated: `2 (256 - 32/3 + 704/3 + 32/3) = 2944 / 3`. Its faces are the octahedron's 8,
+/// trimmed to triangles (64 sqrt 3 in all), and the 12 cuts' rectangles (288 sqrt 2): 20.
+#[test]
+fn an_octahedron_s_edges_chamfered_one_at_a_time_cut_their_half_spaces() {
+    all_fixes();
+    let a = 10.0_f64;
+    let waist = [[a, 0.0, 0.0], [0.0, a, 0.0], [-a, 0.0, 0.0], [0.0, -a, 0.0]];
+    let section: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: waist[i],
+            end: waist[(i + 1) % 4],
+        })
+        .collect();
+    let upper = loft_to_point(&section, [0.0, 0.0, a]).unwrap();
+    let lower = loft_to_point(&section, [0.0, 0.0, -a]).unwrap();
+    let mut body = solidcore_ops::boolean::boolean(upper, lower, solidcore_ops::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let middles = [
+        [5.0, 5.0, 0.0],
+        [-5.0, 5.0, 0.0],
+        [-5.0, -5.0, 0.0],
+        [5.0, -5.0, 0.0],
+        [5.0, 0.0, 5.0],
+        [0.0, 5.0, 5.0],
+        [-5.0, 0.0, 5.0],
+        [0.0, -5.0, 5.0],
+        [5.0, 0.0, -5.0],
+        [0.0, 5.0, -5.0],
+        [-5.0, 0.0, -5.0],
+        [0.0, -5.0, -5.0],
+    ];
+    let d = 6.0_f64.sqrt();
+    for (i, p) in middles.iter().enumerate() {
+        let (record, _) = body.to_record().unwrap();
+        let (b, _) = Body::from_record(&record, true).unwrap();
+        let e = edge_at(&b, *p);
+        let [(face, _), _] = solidcore_ops::edge_faces_along(&b, e, [0.0, 0.0, 1.0]).unwrap();
+        solidcore_ops::chamfer_sides(&b, &[e], &[face], d, ChamferSecond::Distance(d))
+            .unwrap_or_else(|e| panic!("step {i} at {p:?}: {e:?}"));
+        body = b;
+    }
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    assert_eq!(body.counts().unwrap()[0], 20);
+    let v = body.volume(1e-12).unwrap();
+    let want = 2944.0 / 3.0;
+    assert!((v - want).abs() < 1e-9 * want, "volume {v} vs {want}");
+    let area = body.area(1e-12).unwrap();
+    let want_area = 64.0 * det::sqrt(3.0) + 288.0 * det::sqrt(2.0);
+    assert!(
+        (area - want_area).abs() < 1e-9 * want_area,
+        "area {area} vs {want_area}"
+    );
+}

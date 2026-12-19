@@ -3823,6 +3823,41 @@ fn blend_impl_in(
                 }
                 Ok(None) | Err(_) => {}
             }
+            // (not upstream) an equal chamfer refused between flat faces whose ends are flat:
+            // the half-space it takes, cut as its prism ([`RunOutPlan::ChamferCut`])
+            if kind == Blend::Chamfer && in_turn == InTurn::No && !any_swept(turn, edge_turns) {
+                let note = crate::session::note();
+                let code = crate::session::code_now();
+                match crate::attempts::run_opt("ops.blend.chamfer_cut", || {
+                    blend_running_out(
+                        body,
+                        order,
+                        kind,
+                        edges,
+                        &each,
+                        options.contract,
+                        options.judge,
+                        RunOutPlan::ChamferCut,
+                    )
+                }) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => {
+                        return Err(e);
+                    }
+                    Ok(None) | Err(_) => {
+                        crate::session::note_back(note);
+                        crate::session::code_back(code);
+                    }
+                }
+            }
             // (not upstream) a convex blend whose bands swallow a face with two or more of its
             // edges: the blend of the part with that face taken out and its neighbours extended
             // to meet, where that lies within the part ([`consume::blend_consuming_faces`])
@@ -7105,7 +7140,8 @@ fn blend_running_out(
     which: RunOutPlan,
 ) -> Result<Option<Vec<usize>>> {
     use solidcore::blend::run_out::{
-        plan, plan_past_narrow_ends, plan_past_narrow_side, plan_past_swallowed_edges, RunOutKind,
+        plan, plan_chamfer_cut, plan_past_narrow_ends, plan_past_narrow_side,
+        plan_past_swallowed_edges, RunOutKind,
     };
     let kind = match kind {
         Blend::Chamfer => RunOutKind::Chamfer,
@@ -7137,6 +7173,10 @@ fn blend_running_out(
             RunOutPlan::PastNarrowEnds => plan_past_narrow_ends(k, b, &picked, kind, each)?,
             RunOutPlan::PastSwallowedEdges => plan_past_swallowed_edges(k, b, &picked, kind, each)?,
             RunOutPlan::Refused => plan(k, b, &picked, kind, each)?,
+            RunOutPlan::ChamferCut => match kind {
+                RunOutKind::Chamfer => plan_chamfer_cut(k, b, &picked, each)?,
+                RunOutKind::Round => None,
+            },
             RunOutPlan::PastNarrowSide { keep_edges } => {
                 plan_past_narrow_side(k, b, &picked, kind, each, keep_edges)?
             }
@@ -7240,6 +7280,9 @@ enum RunOutPlan {
         /// The round keeps the far edge ([`EdgeOverflow::KeepEdges`]).
         keep_edges: bool,
     },
+    /// After the executives refused: equal chamfers between flat faces whose ends are flat, cut
+    /// as the half-space they take ([`solidcore::blend::run_out::plan_chamfer_cut`]).
+    ChamferCut,
 }
 
 /// A run-out's section carried along its edge's line, as the record's planar region.
@@ -7937,6 +7980,55 @@ enum Along<'a> {
 /// [`sides_turned_over_in_turns`].
 #[allow(clippy::too_many_arguments)]
 fn chamfer_sides_impl(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    along: Along<'_>,
+    distance: f64,
+    second: ChamferSecond,
+    contract: Contract,
+    in_turn: InTurn,
+) -> Result<()> {
+    let refused = match chamfer_sides_by_executives(
+        body, order, edges, along, distance, second, contract, in_turn,
+    ) {
+        Err(e @ (Error::NoRoom | Error::TooLarge { .. } | Error::BlendFailed { .. })) => e,
+        other => return other,
+    };
+    // (not upstream) an equal chamfer the executives refuse, between flat faces whose ends are
+    // flat: the half-space it takes, cut as its prism ([`RunOutPlan::ChamferCut`])
+    let equal = matches!(second, ChamferSecond::Distance(d) if d == distance);
+    if !equal || in_turn != InTurn::No {
+        return Err(refused);
+    }
+    let note = crate::session::note();
+    let code = crate::session::code_now();
+    let each = vec![distance; edges.len()];
+    match crate::attempts::run_opt("ops.chamfer_sides.cut", || {
+        blend_running_out(
+            body,
+            order,
+            Blend::Chamfer,
+            edges,
+            &each,
+            contract,
+            None,
+            RunOutPlan::ChamferCut,
+        )
+    }) {
+        Ok(Some(_)) => Ok(()),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Ok(None) | Err(_) => {
+            crate::session::note_back(note);
+            crate::session::code_back(code);
+            Err(refused)
+        }
+    }
+}
+
+/// [`chamfer_sides_impl`] as the executives build it.
+#[allow(clippy::too_many_arguments)]
+fn chamfer_sides_by_executives(
     body: &Body,
     order: Option<&crate::Order>,
     edges: &[usize],
