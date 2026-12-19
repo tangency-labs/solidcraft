@@ -2277,11 +2277,12 @@ fn an_edit_face_widens_a_cylinder_s_top_and_the_cap_follows() {
     // the top rim on radius k r at its height, every vertex of it
     for v in &after.vertices {
         let [x, y, z] = v.point;
-        let radius = (x * x + y * y).sqrt();
+        // squared radii: ops computes no roots
+        let r2 = x * x + y * y;
         if (z - h).abs() < 1e-9 {
-            assert!((radius - k * r).abs() < 1e-9, "{:?}", v.point);
+            assert!((r2 - k * k * r * r).abs() < 1e-8, "{:?}", v.point);
         } else {
-            assert!(z.abs() < 1e-9 && (radius - r).abs() < 1e-9, "{:?}", v.point);
+            assert!(z.abs() < 1e-9 && (r2 - r * r).abs() < 1e-8, "{:?}", v.point);
         }
     }
     let big = k * r;
