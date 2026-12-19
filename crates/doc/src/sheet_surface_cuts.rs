@@ -1465,6 +1465,9 @@ fn line_near(a: Vec2, b: Vec2, s: &Seg2, near: f64) -> bool {
             let half = (radius * radius - across * across).sqrt();
             [along - half, along + half].iter().any(|f| (0.0..=length).contains(f) && on_arc(a + u * *f - center, start, sweep))
         }
+        // Read in its Bernstein form, each half from its own end: weights far apart in size cancel
+        // in the power basis (#34064).
+        Seg2::Rational { n, p: ref controls, ref w } => cad_geom::rational_piece::comes_near(n, controls, w, a, b, near),
         _ => rational(s).is_some_and(|curve| curve_line_near(a, b, s, &curve, near)),
     }
 }
@@ -2854,7 +2857,7 @@ mod tests {
     use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
     use solidcraft_geom::prelude::*;
 
-    use super::{Left, curve_at, holds, left, loop_box_in, pick_largest, rational, ray_crossings, reaches, seg_box};
+    use super::{Left, curve_at, holds, left, line_near, loop_box_in, pick_largest, rational, ray_crossings, reaches, seg_box};
 
     /// #34064: the review's degree-9 piece, controls (i, i² mod 7) and weights 10⁶ then 10⁻⁶ for
     /// the rest, is read at t = 0.99 where its Bernstein sum Σ B_i w_i p_i / Σ B_i w_i puts it
@@ -2893,6 +2896,23 @@ mod tests {
         w[0] = 1e6;
         let s = Seg2::Rational { n: 9, p, w };
         assert_eq!(ray_crossings(&s, p[9], Vec2::new(8.9, 3.7)), 0);
+    }
+
+    /// #34064: the review's degree-9 piece passes (8.909991, 3.737196) at t = 0.99 (its Bernstein
+    /// sum, the test above), so a vertical segment through that point, 1 either side, comes within
+    /// 1e-6 of it; one moved 0.01 to the right of the piece's furthest x (9, its last control, in
+    /// whose hull it lies) does not.
+    #[test]
+    fn a_rational_piece_comes_near_a_segment_through_its_point() {
+        let (mut p, mut w) = ([Vec2::ZERO; cad_values::MAX_BEZIER_CTRL], [1e-6; cad_values::MAX_BEZIER_CTRL]);
+        for (i, q) in p.iter_mut().enumerate() {
+            *q = Vec2::new(i as f64, ((i * i) % 7) as f64);
+        }
+        w[0] = 1e6;
+        let s = Seg2::Rational { n: 9, p, w };
+        let on = s.point_at(0.99);
+        assert!(line_near(on - Vec2::new(0.0, 1.0), on + Vec2::new(0.0, 1.0), &s, 1e-6));
+        assert!(!line_near(Vec2::new(9.01, 0.0), Vec2::new(9.01, 6.0), &s, 1e-6));
     }
 
     /// How near points are one, as a body reads them.

@@ -772,17 +772,7 @@ impl Seg2Geom for Seg2 {
             Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => {
                 integrate(self, |s, t| s.derivative(t).len())
             }
-            Seg2::Rational { .. } => {
-                integrate_pieces(self, reach(self), INTEGRAL_BUDGET, |s, t| {
-                    s.derivative(t).len()
-                })
-                .unwrap_or_else(|| {
-                    self.polyline(1e-9 * reach(self))
-                        .windows(2)
-                        .map(|x| if let [a, b] = x { a.dist(*b) } else { 0.0 })
-                        .sum()
-                })
-            }
+            Seg2::Rational { .. } => rational_integral(self, false, INTEGRAL_BUDGET),
         }
     }
     const MIN_SPLIT: f64 = 1e-9;
@@ -1025,24 +1015,7 @@ impl Seg2Geom for Seg2 {
             Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => {
                 integrate(self, |s, t| 0.5 * s.point_at(t).cross(s.derivative(t)))
             }
-            Seg2::Rational { .. } => {
-                let r = reach(self);
-                integrate_pieces(self, r * r, INTEGRAL_BUDGET, |s, t| {
-                    0.5 * s.point_at(t).cross(s.derivative(t))
-                })
-                .unwrap_or_else(|| {
-                    self.polyline(1e-9 * r)
-                        .windows(2)
-                        .map(|x| {
-                            if let [a, b] = x {
-                                0.5 * a.cross(*b)
-                            } else {
-                                0.0
-                            }
-                        })
-                        .sum()
-                })
-            }
+            Seg2::Rational { .. } => rational_integral(self, true, INTEGRAL_BUDGET),
         }
     }
     fn chords(&self, tol: f64) -> f64 {
@@ -1389,6 +1362,31 @@ fn reach(seg: &Seg2) -> f64 {
     }
 }
 
+/// A rational piece's length, or with `area` its area term, by [`integrate_pieces`] within
+/// `budget`; where that sum is not trusted, from its polyline at a millionth of its reach (the
+/// chords' length, or their shoelace sum): a polyline inscribed in the curve, so never longer
+/// than it, each chord within the tolerance unless the polyline's 4096 chords run out.
+fn rational_integral(seg: &Seg2, area: bool, budget: usize) -> f64 {
+    let r = reach(seg);
+    let sum = if area {
+        integrate_pieces(seg, r * r, budget, |s, t| {
+            0.5 * s.point_at(t).cross(s.derivative(t))
+        })
+    } else {
+        integrate_pieces(seg, r, budget, |s, t| s.derivative(t).len())
+    };
+    sum.unwrap_or_else(|| {
+        seg.polyline(1e-6 * r)
+            .windows(2)
+            .map(|x| match x {
+                [a, b] if area => 0.5 * a.cross(*b),
+                [a, b] => a.dist(*b),
+                _ => 0.0,
+            })
+            .sum()
+    })
+}
+
 /// How many 5-point rules [`integrate_pieces`] may spend on one piece: past it the integral is
 /// not trusted. Weights anywhere in the range a profile allows (1e-12 to 1e12, degree 3 to 9)
 /// have needed under a thousand (the test `the_piece_integral_converges_across_the_weight_range`).
@@ -1717,6 +1715,30 @@ pub(crate) mod tests {
         });
         assert_eq!(counted, None);
         assert!(calls.get() <= 8 * GL5.len(), "{}", calls.get());
+    }
+
+    /// Where the integral is not trusted (a budget of 8 rules, which the spiked piece outruns),
+    /// the length and area term come from the polyline at a millionth of the reach (3.6e-5 here,
+    /// under 4096 chords): the length lies between the chord from end to end and the control
+    /// polygon's (positive weights cut its corners, which only shortens it), at most the
+    /// integral's and within 1e-4 of it; the area term within ⅔ · 3.6e-5 · 50.2 (1.2e-3) of it.
+    #[test]
+    fn an_untrusted_integral_falls_back_to_the_polyline() {
+        let s = spiked();
+        let (length, area) = (s.length(), s.area_term());
+        let fallback = rational_integral(&s, false, 8);
+        let polygon = 200f64.sqrt() + 10.0 + 1000f64.sqrt();
+        assert!(
+            (s.start().dist(s.end())..=polygon).contains(&fallback),
+            "{fallback}"
+        );
+        assert!(
+            (0.0..1e-4).contains(&(length - fallback)),
+            "{length} {fallback}"
+        );
+        let fallback = rational_integral(&s, true, 8);
+        assert!((area - fallback).abs() < 1.2e-3, "{area} {fallback}");
+        assert!(s.polyline(1e-6 * reach(&s)).len() < 4096);
     }
 
     fn square(x: f64, y: f64, size: f64) -> Loop2 {

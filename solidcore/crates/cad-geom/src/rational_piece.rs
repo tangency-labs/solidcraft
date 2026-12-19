@@ -601,6 +601,117 @@ fn half_crossings(h: &[Homogeneous], first: Vec2, last: Vec2, q: Vec2) -> usize 
         .count()
 }
 
+/// The Bernstein coefficients of the product of the polynomials with Bernstein coefficients `a`
+/// and `b` (degrees `m` and `k`): `Bᵐᵢ Bᵏⱼ = C(m, i) C(k, j) / C(m + k, i + j) Bᵐ⁺ᵏᵢ₊ⱼ`. Empty when
+/// either is.
+fn bernstein_product(a: &[f64], b: &[f64]) -> Vec<f64> {
+    let (Some(m), Some(k)) = (a.len().checked_sub(1), b.len().checked_sub(1)) else {
+        return Vec::new();
+    };
+    let mut out = vec![0.0; m + k + 1];
+    for (i, x) in a.iter().enumerate() {
+        for (j, y) in b.iter().enumerate() {
+            if let Some(slot) = out.get_mut(i + j) {
+                *slot += binom(m, i) * binom(k, j) / binom(m + k, i + j) * x * y;
+            }
+        }
+    }
+    out
+}
+
+/// Whether the rational piece of degree `n` over `p` with weights `w` comes within `near` of the
+/// segment from `a` to `b`. As for any curve, it is read at its ends; where its distance from
+/// either end of the segment turns; and where it crosses the segment's line, or its distance from
+/// that line turns, within the segment. Each half of the piece is read from its own end (as in
+/// [`ray_crossings`]), and every polynomial in the Bernstein form (#34064): the distance from a
+/// point `c` turns where `(C − c) · C′` changes sign, whose sign is that of `M · (M′W − MW′)`
+/// with `M = Σ wᵢ (pᵢ − c) Bᵢ` ([`quotient_slope`] of each coordinate, and
+/// [`bernstein_product`]); the line is crossed where `Σ wᵢ ((pᵢ − a) · ν) Bᵢ` changes sign (`ν`
+/// its normal), and the distance from it turns where [`slope_along`] `ν` does.
+pub fn comes_near(
+    n: u8,
+    p: &[Vec2; MAX_BEZIER_CTRL],
+    w: &[f64; MAX_BEZIER_CTRL],
+    a: Vec2,
+    b: Vec2,
+    near: f64,
+) -> bool {
+    let (_, left, mut right) = casteljau(&homogeneous(n, p, w), 0.5);
+    right.reverse();
+    [left, right]
+        .iter()
+        .filter_map(|h| from_homogeneous(h))
+        .any(|half| half_near(&half, a, b, near))
+}
+
+/// [`comes_near`] for one rational piece read in its own parameter.
+fn half_near(s: &Seg2, a: Vec2, b: Vec2, near: f64) -> bool {
+    let Seg2::Rational {
+        n,
+        p: ref all_p,
+        w: ref all_w,
+    } = *s
+    else {
+        return false;
+    };
+    let k = degree(n) + 1;
+    let (p, w) = (
+        all_p.get(..k).unwrap_or(all_p),
+        all_w.get(..k).unwrap_or(all_w),
+    );
+    let at = |t: f64| match t {
+        t if t <= 0.0 => p.first().copied().unwrap_or(a),
+        t if t >= 1.0 => p.last().copied().unwrap_or(a),
+        t => crate::profile::Seg2Geom::point_at(s, t),
+    };
+    let d = b - a;
+    let to_segment = |q: Vec2| {
+        let t = if d.dot(d) > 0.0 {
+            ((q - a).dot(d) / d.dot(d)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        q.dist(a + d * t)
+    };
+    if [0.0, 1.0].iter().any(|t| to_segment(at(*t)) <= near) {
+        return true;
+    }
+    for c in [a, b] {
+        let mx: Vec<f64> = p.iter().zip(w).map(|(q, k)| k * (q.x - c.x)).collect();
+        let my: Vec<f64> = p.iter().zip(w).map(|(q, k)| k * (q.y - c.y)).collect();
+        let (sx, sy) = (quotient_slope(&mx, w).0, quotient_slope(&my, w).0);
+        let turns: Vec<f64> = bernstein_product(&mx, &sx)
+            .iter()
+            .zip(bernstein_product(&my, &sy))
+            .map(|(x, y)| x + y)
+            .collect();
+        if bernstein_roots(&turns)
+            .into_iter()
+            .any(|t| at(t).dist(c) <= near)
+        {
+            return true;
+        }
+    }
+    let length = d.len();
+    if !(length > 0.0 && length.is_finite()) {
+        return false;
+    }
+    let (u, normal) = (d * (1.0 / length), Vec2::new(-d.y, d.x) * (1.0 / length));
+    let h: Vec<f64> = p
+        .iter()
+        .zip(w)
+        .map(|(q, k)| k * (*q - a).dot(normal))
+        .collect();
+    let turns = slope_along(n, all_p, all_w, normal).0;
+    bernstein_roots(&h)
+        .into_iter()
+        .chain(bernstein_roots(&turns))
+        .any(|t| {
+            let q = at(t);
+            (0.0..=length).contains(&(q - a).dot(u)) && (q - a).dot(normal).abs() <= near
+        })
+}
+
 /// The signed curvature (left turns positive) of the rational piece `s` at its start, from its
 /// exact first and second derivatives there: `d1 × d2 / |d1|³`. 0 for a piece whose derivatives
 /// are not finite or that is not rational.
@@ -1013,5 +1124,66 @@ mod tests {
         w[..4].copy_from_slice(&[1.0, 1.0, 1.0, 1e-12]);
         assert_eq!(ray_crossings(3, &p, &w, p[3], Vec2::new(2.50001, 0.5)), 0);
         assert_eq!(ray_crossings(3, &p, &w, p[3], Vec2::new(2.49, 0.5)), 1);
+    }
+
+    /// Whether a piece comes within `near` of a segment, read in the Bernstein form, matches the
+    /// least distance of 240 000 points of it (denser at its ends) from the segment, wherever that
+    /// distance is clear of `near` by more than the points' spacing could hide (the largest gap
+    /// between neighbours): the review's degree-9 piece, its piece through (8.909991, 3.737196) at
+    /// t = 0.99 (a vertical segment there, 1 either side), and [`dipped`], each against segments
+    /// across, along and beside them.
+    #[test]
+    fn comes_near_matches_dense_sampling() {
+        let mut nine = ([Vec2::ZERO; MAX_BEZIER_CTRL], [1e-6; MAX_BEZIER_CTRL]);
+        for (i, q) in nine.0.iter_mut().enumerate() {
+            *q = Vec2::new(i as f64, ((i * i) % 7) as f64);
+        }
+        nine.1[0] = 1e6;
+        let on = point_at(9, &nine.0, &nine.1, 0.99);
+        assert!((on - Vec2::new(8.909991, 3.737196)).len() < 1e-6, "{on:?}");
+        assert!(comes_near(
+            9,
+            &nine.0,
+            &nine.1,
+            on - Vec2::new(0.0, 1.0),
+            on + Vec2::new(0.0, 1.0),
+            1e-6
+        ));
+        let segments = [
+            (Vec2::new(8.0, -1.0), Vec2::new(8.0, 6.0)),
+            (Vec2::new(0.5, 0.3), Vec2::new(3.0, 0.3)),
+            (Vec2::new(9.2, 0.0), Vec2::new(9.2, 6.0)),
+            (Vec2::new(1.0, 1.0), Vec2::new(2.0, 1.2)),
+            (Vec2::new(-1.0, 2.0), Vec2::new(10.0, 2.0)),
+        ];
+        for (n, (p, w)) in [(9u8, nine), (4, dipped())] {
+            let mut ts: Vec<f64> = (0..=200_000).map(|i| f64::from(i) / 200_000.0).collect();
+            ts.extend((1..20_000).map(|i| f64::from(i) / 2e6));
+            ts.extend((1..20_000).map(|i| 1.0 - f64::from(i) / 2e6));
+            let pts: Vec<Vec2> = ts.iter().map(|t| point_at(n, &p, &w, *t)).collect();
+            let mut sorted = ts.clone();
+            sorted.sort_by(f64::total_cmp);
+            let gap = sorted
+                .windows(2)
+                .map(|x| point_at(n, &p, &w, x[0]).dist(point_at(n, &p, &w, x[1])))
+                .fold(0.0, f64::max);
+            for (a, b) in segments {
+                let d = b - a;
+                let least = pts
+                    .iter()
+                    .map(|q| {
+                        let t = ((*q - a).dot(d) / d.dot(d)).clamp(0.0, 1.0);
+                        q.dist(a + d * t)
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                for near in [1e-3, 0.05, 0.3, 1.0] {
+                    if least <= near {
+                        assert!(comes_near(n, &p, &w, a, b, near), "{n} {a:?} {b:?} {near}");
+                    } else if least > near + gap {
+                        assert!(!comes_near(n, &p, &w, a, b, near), "{n} {a:?} {b:?} {near}");
+                    }
+                }
+            }
+        }
     }
 }
