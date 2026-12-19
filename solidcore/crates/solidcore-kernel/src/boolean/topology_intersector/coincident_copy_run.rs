@@ -47,12 +47,19 @@
 //! them. Such a curve is read as a chain: consecutive intervals on F whose ends all lie on E
 //! or its vertices, each a run along E or a detour (its middle inside F, or left unknown as
 //! the #33918 wall's is; any other class ends the chain). At least one is a detour, or a run
-//! along E that T's classification reads inside T rather than on T's edge along E: the far
-//! side of the same rib, where the curve stays in E's band (E's tolerance 2.58e-4) all along
-//! but strays past the band of T's edge (1e-5) in the middle, so its middle piece would be
-//! a second edge inside T beside the copy. A run along E is E within E's tolerance wherever
-//! T reads it (its middle is classified to E on F), so it is the copy too. The whole chain
-//! is dropped from both faces when:
+//! along E whose middle T's classification reads inside T or leaves unknown rather than on
+//! T's edge G along E ([`mark`]): the far side of the same rib, where the curve stays in E's
+//! band all along but strays past G's band (1e-5) in the middle, so its middle piece would
+//! be a second edge inside T beside the copy. (E's band is the cross-section tolerance from
+//! both zones, `xsect_tol_3d_from_zones`, up to twice E's tolerance: 5.16e-4 against
+//! 2.58e-4 here.) A chain of runs alone is dropped on three facts together: each run's
+//! middle is classified to E on F; the coincident pair (B, T) copies E whole; B and T are one
+//! plane within tolerance over E's box. They put the dropped piece within about E's band plus
+//! G's band of G, so it is the copy. If F is not tangent but crosses T's plane next to E, the
+//! drop only moves T's split from the run to G, across a strip of T no wider than E's band.
+//! This is an argument at E's tolerance, like the detour's; it does not need the run rule's
+//! tie (the run's middle on T reading as the copy's does). The whole chain is dropped from
+//! both faces when:
 //! - no interval of it is vertex/edge/vertex on T;
 //! - no other interval of the intersection ends on E strictly inside the chain's stretch of
 //!   E (between its outer ends): that end would be left with nothing to meet;
@@ -402,6 +409,14 @@ fn chain_edge<'g, O: ClassObject>(
         .and_then(|end| edge_ends(g, end.object()?))
 }
 
+/// A link to E ([`chain_link`]) marked when the chain rule must take it: a detour on F, or a
+/// run along E whose middle `t_mid` T reads inside T or leaves unknown (off T's edges, so the
+/// run rule, which needs it read as the copy's, does not take it). An unlinked interval stays
+/// unlinked.
+fn mark(link: Option<bool>, t_mid: PointClassType) -> Option<bool> {
+    link.map(|detour| detour || detour_class(t_mid))
+}
+
 /// Whether a middle classified `class` on F may be a detour's: inside the face (`Face`), or
 /// left undecided (`Unknown`, as the classification leaves a piece it finds neither on the
 /// edge nor clearly inside: the #33918 wall's detour); the certificate decides it. Any other
@@ -747,13 +762,10 @@ pub(super) fn drop_runs_along_coincident_copies<O: ClassObject + SolutionObject 
                     }
                 }
                 for ends in edges {
-                    // (each link marked when the chain rule must take it: a detour, or a
-                    // run that T reads off its edges, inside T)
                     let mut links = Vec::new();
                     for l in 0..n {
                         let link = chain_link(g, ccs.0.at(l)?, ends);
-                        let off_t_edges = detour_class(ccs.1.at(l)?.mid.point_class());
-                        links.push(link.map(|detour| detour || off_t_edges));
+                        links.push(mark(link, ccs.1.at(l)?.mid.point_class()));
                     }
                     for chain in chains(&links) {
                         if tangent_chain_copied(
@@ -808,6 +820,28 @@ mod tests {
         assert_eq!(chains(&[run, detour, run, None, run]), vec![[0, 2]]);
         assert!(chains(&[run, run, None, run]).is_empty());
         assert!(chains(&[]).is_empty());
+    }
+
+    /// A run along E is marked when T reads its middle inside T or leaves it unknown, not
+    /// when T reads it on an edge; a detour stays marked and an unlinked interval unlinked;
+    /// a marked run makes its linked neighbours one chain.
+    #[test]
+    fn a_run_that_t_reads_inside_t_marks_a_chain() {
+        let (run, detour) = (Some(false), Some(true));
+        assert_eq!(mark(run, PointClassType::Face), Some(true));
+        assert_eq!(mark(run, PointClassType::Unknown), Some(true));
+        assert_eq!(mark(run, PointClassType::Edge), Some(false));
+        assert_eq!(mark(None, PointClassType::Face), None);
+        for t_mid in [
+            PointClassType::Face,
+            PointClassType::Unknown,
+            PointClassType::Edge,
+            PointClassType::Vertex,
+        ] {
+            assert_eq!(mark(detour, t_mid), Some(true));
+        }
+        let marked_run = mark(run, PointClassType::Face);
+        assert_eq!(chains(&[run, marked_run, run]), vec![[0, 2]]);
     }
 
     /// Only a middle inside the face or left unknown can be a detour's; a region, nothing,

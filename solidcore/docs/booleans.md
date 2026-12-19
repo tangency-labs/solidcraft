@@ -425,11 +425,18 @@ The rule above then reads the curve as a chain: consecutive intervals of the cur
 ends all lie on E (on E or at its vertices), each running along E (its middle classified to E)
 or leaving E and coming back to it (a detour: its middle inside F, or left unknown by the
 classification; any other class ends the chain). At least one is a detour, or a run along E
-that T's classification reads inside T rather than on T's edge along E: on the far side of
-the same rib the curve stays in E's band (E's tolerance 2.58e-4) all along but strays past
-the band of T's edge (1e-5) in the middle, which made the same second edge inside T. A run
-along E is E within E's tolerance wherever T reads it, so it is the copy too. The whole
-chain is dropped from the pair, on both faces, when:
+whose middle T's classification reads inside T or leaves unknown rather than on T's edge G
+along E: on the far side of the same rib the curve stays in E's band all along but strays
+past G's band (1e-5) in the middle, which made the same second edge inside T. E's band is
+the cross-section tolerance from both zones (`xsect_tol_3d_from_zones`), up to twice E's
+tolerance (5.16e-4 against 2.58e-4 there). A chain of runs alone is dropped on three facts
+together: each run's middle is classified to E on F; the coincident pair (B, T) copies E
+whole; B and T are one plane within tolerance over E's box. Together they put the dropped
+piece within about E's band plus G's band of G, so it is the copy. If F is not tangent but
+crosses T's plane next to E, the drop only moves T's split from the run to G, across a strip
+of T no wider than E's band. This is an argument at E's tolerance, like the detour's, and it
+does not need the run rule's tie (the run's middle on T reading as the copy's does). The
+whole chain is dropped from the pair, on both faces, when:
 - B and T are proved one surface over E's box, one plane by the plane test of
   `query::same_surface` (its rounding counted) or by `same_analytic_surface`;
 - the coincident pair (B, T) has a curve that is E whole on B (it imprints E's copy on T);
