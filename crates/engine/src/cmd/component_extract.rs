@@ -202,12 +202,10 @@ fn take_part_properties(source: &Document, comp: u64, metadata: &mut Metadata) {
     }
     // A design holds no free properties of its own: they go where an imported part's are kept,
     // which a design that links or inserts this one reads.
-    if c.properties.is_empty() {
-        metadata.0.remove("step.properties");
-    } else {
-        let properties: serde_json::Map<String, Value> = c.properties.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
-        metadata.0.insert("step.properties".to_string(), Value::Object(properties));
-    }
+    // Also when there are none: a missing mirror lets a link fall back to the first
+    // subcomponent's properties, as for an imported STEP file.
+    let properties: serde_json::Map<String, Value> = c.properties.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
+    metadata.0.insert("step.properties".to_string(), Value::Object(properties));
 }
 
 /// Remove the parameters nothing in `doc` uses any more, directly or through other parameters.
@@ -4550,5 +4548,29 @@ mod tests {
         let bom = run(&mut other, "assembly.bom", json!({}));
         let row = &bom["rows"][0];
         assert_eq!((&row["part_number"], &row["description"], &row["properties"]["vendor"]), (&json!("UNIT-7"), &json!(""), &json!("Acme")), "{bom}");
+    }
+
+    /// A component with no free properties of its own gives its link none: the link does not take
+    /// them from the first subcomponent of the new design.
+    #[test]
+    fn a_component_without_free_properties_links_with_none_not_its_subcomponents() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-extract-no-properties-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        let unit = run(&mut s, "component.create", json!({"name": "Unit"}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        let pin = run(&mut s, "component.create", json!({"name": "Pin", "parent": unit}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [20, 0, 0]}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.metadata.set", json!({"component": pin, "properties": {"vendor": "Acme"}}));
+        let path = dir.join("unit.solidcraft");
+        run(&mut s, "component.extract", json!({"component": unit, "path": path}));
+
+        let mut other = Session::default();
+        run(&mut other, "component.insert_design", json!({"path": path, "name": "Unit"}));
+        let bom = run(&mut other, "assembly.bom", json!({}));
+        let vendors: Vec<_> = bom["rows"].as_array().unwrap().iter().map(|r| r["properties"]["vendor"].clone()).collect();
+        assert!(vendors.iter().all(Value::is_null), "the Unit has no vendor, only its Pin does: {bom}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
