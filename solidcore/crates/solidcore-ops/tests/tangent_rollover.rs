@@ -5170,7 +5170,8 @@ fn the_arch_fill_oracle_is_the_level_wall_s_closed_form() {
 /// being made about such a curve. The wall's inner face is consumed and the round takes its place
 /// between the floor and the edge, which stays sharp: one face for one, and the faces, edges and
 /// vertices as many as before (the edge's two ends at the floor move out to the rail's, the wall
-/// face's two upright edges become the round's ends on the end faces). Valid at every level, one
+/// face's two upright edges become the round's ends on the end faces), and the arch's edge
+/// stays an edge, between the arch and the round. Valid at every level, one
 /// solid, the arch and the round its only faces not on a plane, its volume the L's plus
 /// [`arch_fill`] within the fit's bound (the solver's 1e-5 over the round's face of about
 /// 20 x 12).
@@ -5180,29 +5181,40 @@ fn a_round_wider_than_an_arched_wall_rolls_on_its_curved_top_edge() {
     let (z0, bump, r) = (9.0, 1.125, 9.0);
     let b = arched_l(z0, bump);
     let before = b.volume(1e-10).unwrap();
-    let counts = b.counts().unwrap();
+    // the L: 8 faces (the bottom, the floor's top, its sides at x = 20, y = 0 and y = 20, the
+    // wall's two sides x = 0 and x = 2 and its arched top; the floor's side at x = 0 lies in the
+    // wall's), 12 vertices (the bottom's 4, the floor top's 4, the arch's 4 ends) and so
+    // 8 + 12 - 2 = 18 edges
+    assert_eq!(b.counts().unwrap(), [8, 18, 12]);
     let e = edge_at(&b, [2.0, 10.0, 2.0]);
     blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
         .unwrap_or_else(|err| panic!("{err:?}"));
     let report = b.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{report}");
     assert_eq!(b.solid_count().unwrap(), 1);
-    assert_eq!(b.counts().unwrap(), counts);
+    assert_eq!(b.counts().unwrap(), [8, 18, 12]);
     let (k, brep) = common::kernel_copy(&b);
-    // two faces not on a plane: the arch and the round (a round rolled on an edge is kept as
-    // its net, as on a level wall: its support on that side is the edge's pipe, not a face)
-    let curved = brep
+    // two faces not on a plane, the arch and the round (a round rolled on an edge is kept as
+    // its net, as on a level wall: its support on that side is the edge's pipe, not a face),
+    // and the arch's edge stays sharp between them: an edge of the result has those two faces
+    let curved: Vec<_> = brep
         .face_list()
         .iter()
-        .filter(|&&f| {
+        .copied()
+        .filter(|&f| {
             let surface = brep.face(f).unwrap().surface.as_ref().unwrap();
             !matches!(
                 surface.kind(),
                 solidcore::surface::surface::SurfaceKind::Plane(_)
             )
         })
-        .count();
-    assert_eq!(curved, 2, "the arch and the round");
+        .collect();
+    assert_eq!(curved.len(), 2, "the arch and the round");
+    let shared = brep.edge_list().iter().any(|&e| {
+        let faces = solidcore::topology::edge::faces(&brep, e, None).unwrap();
+        curved.iter().all(|f| faces.contains(f))
+    });
+    assert!(shared, "the arch and the round meet along the arch's edge");
     // no face is left on the wall's inner plane x = 2 below the edge
     let wall_left = brep.face_list().iter().any(|&f| {
         let bounds = solidcore::query::api_queries::face_bounding_box(&k, &brep, f, true).unwrap();
