@@ -13,7 +13,7 @@ use solidcraft_geom::{Aabb3, ArcMap, Ring};
 
 pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
     match &f.kind {
-        FeatureKind::Emboss { sketch, profiles, depth, deboss, targets, face, offset_x, offset_y, angle } => {
+        FeatureKind::Emboss { sketch, profiles, depth, deboss, targets, target_features, face, offset_x, offset_y, angle } => {
             let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
             // The profiles are placed before anything is built from them (#20386), so the wrap, the
             // projection and the plain emboss all get the offsets and the angle the same way.
@@ -25,7 +25,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 return Err(DocError::Invalid("the emboss depth must be positive".into()));
             }
             if let Some(face) = face {
-                if !targets.is_empty() && (targets.len() != 1 || targets.first() != Some(&face.body)) {
+                let resolved = resolve_target_inputs(doc, st, f, targets, target_features, warning)?;
+                if !resolved.is_empty() && (resolved.len() != 1 || resolved.first().map(String::as_str) != Some(face.body.0.as_str())) {
                     return Err(DocError::Invalid("cylinder emboss must keep its selected target body".into()));
                 }
                 let i =
@@ -74,6 +75,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
                 return Ok(());
             }
+            let resolved_targets = resolve_target_inputs(doc, st, f, targets, target_features, warning)?;
             let (a, b) = if *deboss { (-d, 0.0) } else { (0.0, d) };
             let tools = kernel::extrude(&ss.plane, &regions, a, b)?;
             if st.bodies.is_empty() {
@@ -83,7 +85,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // side of the material, a depth that stops short) used to report success and change
             // nothing. Say so: the body is compared before and after, as the command's reply does.
             let before: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
-            apply_op(doc, st, f, tools, if *deboss { Operation::Cut } else { Operation::Join }, &crate::plain(targets))?;
+            apply_op(doc, st, f, tools, if *deboss { Operation::Cut } else { Operation::Join }, &resolved_targets)?;
             let unchanged = st.bodies.len() == before.len() && st.bodies.iter().zip(&before).all(|(b, old)| old.same(&b.body));
             if unchanged {
                 let what = if *deboss { "deboss" } else { "emboss" };
@@ -131,12 +133,16 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::Align { bodies, .. } => {
+        FeatureKind::Align { bodies, body_features, .. } => {
+            let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
             let m = align_motion(doc, vals, &f.kind, f.component, st)?;
-            if bodies.is_empty() {
+            if resolved_bodies.is_empty() {
                 return Err(DocError::Invalid("no bodies to align".into()));
             }
-            for n in bodies {
+            if !body_features.is_empty() && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) && resolved_bodies.len() > 1 {
+                super::check_same_body_frame(doc, st, &resolved_bodies, "aligned")?;
+            }
+            for n in &resolved_bodies {
                 let i = st.bodies.iter().position(|b| &b.name == n).ok_or_else(|| DocError::Unknown(format!("body `{n}`")))?;
                 if let Some(mb) = st.bodies.get_mut(i) {
                     let nb = kernel::transform_matrix(&mb.body, m)?;
@@ -148,16 +154,17 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::Remove { bodies } => {
-            if bodies.is_empty() {
+        FeatureKind::Remove { bodies, body_features } => {
+            let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
+            if resolved_bodies.is_empty() {
                 return Err(DocError::Invalid("no bodies to remove".into()));
             }
-            for n in bodies {
+            for n in &resolved_bodies {
                 if st.body(n).is_none() {
                     return Err(DocError::Unknown(format!("body `{n}`")));
                 }
             }
-            st.bodies.retain(|b| !bodies.iter().any(|t| *t == b.name));
+            st.bodies.retain(|b| !resolved_bodies.iter().any(|t| *t == b.name));
             Ok(())
         }
         _ => Err(DocError::Invalid(format!("{} is not evaluated here", f.name))),
@@ -1195,15 +1202,20 @@ fn surface_edge_pick(st: &ModelState, sk: &crate::SurfaceSheet, name: Option<&St
 /// said. The middle is read only where the body's edge of that index passes through the point the
 /// name found (the mesh's edges are the B-rep's, in its order).
 fn named_free_edge(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: Vec3) -> Option<crate::sheet_surface_features::FreeEdge> {
+    let (mid, at) = named_edge_at(st, sk, name, near)?;
+    mid.and_then(|mid| sk.free_edge_at(mid).ok().flatten()).or_else(|| sk.free_edge_at(at).ok().flatten())
+}
+
+/// Where the model's edge name `name` finds the edge of sheet `sk`'s body nearest `near` (see
+/// [`named_free_edge`]): the edge's middle, where the body's edge of that index passes through
+/// the point the name found, and that point.
+fn named_edge_at(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: Vec3) -> Option<(Option<Vec3>, Vec3)> {
     let body = st.body(&sk.body)?;
     let hit = crate::naming::locate_edge(body, name, near).ok()?;
     let reach = crate::name_lookup::pick_reach(body);
     let on_it = solidcraft_kernel::edge_distance(&body.body, hit.edge, hit.point).ok().flatten().is_some_and(|d| d <= reach);
-    on_it
-        .then(|| solidcraft_kernel::edge_middle(&body.body, hit.edge).ok().flatten())
-        .flatten()
-        .and_then(|mid| sk.free_edge_at(mid).ok().flatten())
-        .or_else(|| sk.free_edge_at(hit.point).ok().flatten())
+    let mid = on_it.then(|| solidcraft_kernel::edge_middle(&body.body, hit.edge).ok().flatten()).flatten();
+    Some((mid, hit.point))
 }
 
 /// Rebuild a sheet body's solid from its model.
@@ -1415,13 +1427,58 @@ fn surface_sheet_at(
         .or_else(|| st.surface_sheets.iter().position(|s| within(s) && !matches!(s.free_edge_at(p), Ok(None))))
 }
 
+/// The salt an edge flange on a sheet with a cut across a joint adds to its fingerprint (see
+/// `edge_flange_on_cut_sheet`; a saved model's old fingerprint is the new one XOR this, and a
+/// test of a saved design reads it).
+#[doc(hidden)]
+pub fn edge_flange_cut_salt() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash("edge-flange-cut-across-joint-25042", &mut h);
+    std::hash::Hasher::finish(&h)
+}
+
+/// Whether `f` is an edge flange (a Flange on picked edges) and a sheet of the model as it stands
+/// before it, `st`, holds a cut across a joint ([`crate::develop::Cut`]). Such a flange takes an
+/// edge that cut left inside a panel (#25042), where a pick near that edge's end took the panel's
+/// outline before, so its fingerprint is salted ([`edge_flange_cut_salt`]) and a saved one
+/// rebuilds once. Every edge flange on such a model is salted (over-salting only costs one
+/// rebuild); one on a model without keeps the key it had.
+pub(super) fn edge_flange_on_cut_sheet(f: &Feature, st: &ModelState) -> bool {
+    matches!(&f.kind, FeatureKind::SheetFlange { edges, .. } if !edges.is_empty()) && st.surface_sheets.iter().any(|s| !s.sheet.cuts.is_empty())
+}
+
+/// The sheet made from surfaces an edge flange `f` takes its first edge, at `pick`, on: the one
+/// [`surface_sheet_at`] finds, else the one [`cut_edge_sheet_at`] finds.
+fn flange_sheet_at(doc: &Document, st: &ModelState, body: &Option<crate::BodyName>, f: &Feature, pick: Option<Vec3>) -> Option<usize> {
+    surface_sheet_at(doc, st, body, f.edge_names.first().map(String::as_str), pick, f.component)
+        .or_else(|| cut_edge_sheet_at(doc, st, body, pick, f.component))
+}
+
+/// The sheet made from surfaces an edge flange takes the edge at `pick` on where no free edge of
+/// any sheet's outlines lies there (see [`surface_sheet_at`]): the one with an edge there that a
+/// cut across a joint left inside a panel, which the flange makes one of the panel's outline
+/// first (see [`crate::SurfaceSheet::take_cuts_into_panel_at`], #25042). Owned by `owner` as
+/// `surface_sheet_at` reads it.
+fn cut_edge_sheet_at(doc: &Document, st: &ModelState, body: &Option<crate::BodyName>, pick: Option<Vec3>, owner: u64) -> Option<usize> {
+    if body.is_some() {
+        return None;
+    }
+    let p = pick?;
+    let at = |s: &crate::SurfaceSheet| s.clone().take_cuts_into_panel_at(p).is_some();
+    st.surface_sheets
+        .iter()
+        .position(|s| sheet_in_exact_component(doc, st, s, owner) && at(s))
+        .or_else(|| st.surface_sheets.iter().position(|s| sheet_within_component(doc, st, s, owner) && at(s)))
+}
+
 /// The sheet made from surfaces an edge flange on `edges` works on: the one [`surface_sheet_at`]
-/// finds at its first pick; else, where no body is named and the first edge is split into
-/// segments, the one with a curved edge at that pick, so that the split is refused for what it
-/// is (a curved edge is no free edge, by which `surface_sheet_at` finds a sheet).
+/// finds at its first pick, or [`cut_edge_sheet_at`]; else, where no body is named and the first
+/// edge is split into segments, the one with a curved edge at that pick, so that the split is
+/// refused for what it is (a curved edge is no free edge, by which `surface_sheet_at` finds a
+/// sheet).
 fn surface_flange_sheet(doc: &Document, st: &ModelState, body: &Option<crate::BodyName>, f: &Feature, edges: &[crate::FlangeEdge]) -> Option<usize> {
     let first = edges.first();
-    surface_sheet_at(doc, st, body, f.edge_names.first().map(String::as_str), first.map(|e| e.point.0), f.component).or_else(|| {
+    flange_sheet_at(doc, st, body, f, first.map(|e| e.point.0)).or_else(|| {
         let p = first.filter(|e| body.is_none() && !e.segments.is_empty())?.point.0;
         st.surface_sheets
             .iter()
@@ -1741,7 +1798,8 @@ impl Document {
     /// `component`. `None` where the build finds no sheet either (it says why).
     pub fn flange_sheet_rule(&self, st: &ModelState, body: Option<&str>, edges: &[crate::FlangeEdge], component: u64) -> Option<String> {
         let body = body.map(|b| crate::BodyName(b.to_owned()));
-        let at = surface_sheet_at(self, st, &body, None, edges.first().map(|e| e.point.0), component)?;
+        let pick = edges.first().map(|e| e.point.0);
+        let at = surface_sheet_at(self, st, &body, None, pick, component).or_else(|| cut_edge_sheet_at(self, st, &body, pick, component))?;
         st.surface_sheets.get(at).map(|sheet| sheet.rule.clone())
     }
 
@@ -2082,7 +2140,7 @@ pub(super) fn sheet_eval(
             // The sheet with a free edge at the first pick; else, for an edge split into
             // segments, the one with a curved edge there, where the split is refused for what it
             // is (see `surface_flange_sheet`).
-            let at_free = surface_sheet_at(doc, st, body, f.edge_names.first().map(String::as_str), edges.first().map(|e| e.point.0), f.component);
+            let at_free = flange_sheet_at(doc, st, body, f, edges.first().map(|e| e.point.0));
             let i = at_free.or_else(|| surface_flange_sheet(doc, st, body, f, edges)).ok_or_else(|| DocError::Invalid("sheet".into()))?;
             let (h, a) = (val(vals, height, Kind::Length)?, val(vals, angle, Kind::Angle)?);
             let sk = st.surface_sheets.get(i).ok_or_else(|| DocError::Invalid("sheet".into()))?;
@@ -2130,8 +2188,15 @@ pub(super) fn sheet_eval(
                 };
                 runs_of.push(segment_runs(k, e, vals, (height, angle, *flip), &least)?);
             }
-            // Every edge is found on the sheet as it was before any of them.
+            // Every edge is found on the sheet as it was before any of them. An edge that a cut
+            // across a joint left inside a panel is first made one of the panel's outline (#25042),
+            // where its name finds it now, as `surface_edge_pick` reads it.
             let mut sk = sk.clone();
+            let mut took = Vec::new();
+            for (k, e) in edges.iter().enumerate() {
+                let named = f.edge_names.get(k).filter(|n| !n.is_empty()).and_then(|n| named_edge_at(st, &sk, n, e.point.0));
+                took.extend(sk.take_cuts_into_panel_at(named.map_or(e.point.0, |(mid, at)| mid.unwrap_or(at))));
+            }
             let before = sk.clone();
             let mut picks = Vec::with_capacity(edges.len());
             for (k, (e, runs)) in edges.iter().zip(runs_of).enumerate() {
@@ -2313,6 +2378,8 @@ pub(super) fn sheet_eval(
             }
             let made: Vec<usize> = made.into_iter().flatten().collect();
             sk.clear_of_neighbours(&made)?;
+            // The cuts those edges were left by don't take the flanges on them.
+            sk.give_back_cuts(&before, &took)?;
             tag_panels(&mut sk, Some(&before), n0, f.id, PanelsBy::Bends(&[], offset.abs()));
             // The profile's holes are its panel's: their walls are named after the profile's
             // curves, as a cut's are (see `SurfaceSheet::name_hole`), under the flange and the key

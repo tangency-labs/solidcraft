@@ -6,40 +6,10 @@
 
 use solidcore_ops::cone_gap::GapCone;
 use solidcore_record::Vec3;
-use solidcore_record::brep::{Curve, Curve2};
-use solidcraft_geom::prelude::*;
-use solidcraft_kernel_services::brep::eval::SurfaceEval;
+use solidcore_record::brep::Curve;
 
 fn arr(p: Vec3) -> [f64; 3] {
     [p.x, p.y, p.z]
-}
-
-/// The pcurve of the edge `curve` over `interval` (in the curve's direction) on the surface
-/// `on` (a stretched cone's NURBS form), within `tol` of it. The parameters along a circle's form
-/// or a conic on a cone's form are no polynomial in the edge's, so this is a C1 cubic through the
-/// exact parameters and their rates at `SPANS` + 1 points: within 1e-9 mm of the edge on a
-/// countersink's size.
-pub(super) fn fitted_pcurve(on: &SurfaceEval, curve: &Curve, [t0, t1]: [f64; 2], tol: f64) -> Option<Curve2> {
-    const SPANS: u32 = 64;
-    let ev = solidcraft_kernel_services::brep::eval::CurveEval::new(curve).ok()?;
-    let h = (t1 - t0) / f64::from(SPANS);
-    if h.is_nan() || h <= 0.0 {
-        return None;
-    }
-    let mut samples = Vec::new();
-    let mut near: Option<[f64; 2]> = None;
-    for i in 0..=SPANS {
-        let t = if i == SPANS { t1 } else { t0 + h * f64::from(i) };
-        let (p, dp) = ev.derivs(t)?;
-        let uv = on.project(p, near, tol)?;
-        let (at, su, sv) = on.derivs(uv[0], uv[1])?;
-        if at.dist(p) > tol {
-            return None;
-        }
-        samples.push((uv, arr(su), arr(sv), arr(dp)));
-        near = Some(uv);
-    }
-    solidcore_ops::cone_gap::hermite_pcurve(&samples, t0, t1)
 }
 
 /// The corners of `corners` a corner at `p` of a stretching cone can move to: those ahead of it
