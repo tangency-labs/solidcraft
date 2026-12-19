@@ -3112,7 +3112,19 @@ fn weld_extent_arrows(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
     }
     let base = a + n * length_of(&p.extent_start).unwrap_or(0.0).max(0.0);
     if let (Some(length), Some(ls)) = (length_of(&p.extent_length), proj.to_screen(base)) {
-        let line = ArrowLine { base, bs: ls, n, l: length, signed: false, clear_px: 0.0, look: ArrowLook::Plain, max: None, head_on_value: false, give_way: None, base_dot: false };
+        let line = ArrowLine {
+            base,
+            bs: ls,
+            n,
+            l: length,
+            signed: false,
+            clear_px: 0.0,
+            look: ArrowLook::Plain,
+            max: None,
+            head_on_value: false,
+            give_way: None,
+            base_dot: false,
+        };
         let id = egui::Id::unique("sc_weld_extent_length");
         drag_arrow_to(doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, &mut p.extent_length, second_inks());
     }
@@ -3422,7 +3434,18 @@ fn weld_sections_view(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
     let mut start = format_len(doc, span.start);
     let shown = start.clone();
     let id = egui::Id::unique("sc_weld_section_start");
-    drag_arrow_looked(doc, ui, painter, proj, (a, bs, n), (span.start, true, 0.0, true), id, (half_height, decimals, grid_ctx), ArrowLook::Plain, &mut start);
+    drag_arrow_looked(
+        doc,
+        ui,
+        painter,
+        proj,
+        (a, bs, n),
+        (span.start, true, 0.0, true),
+        id,
+        (half_height, decimals, grid_ctx),
+        ArrowLook::Plain,
+        &mut start,
+    );
     if start != shown
         && let Some(v) = length_of(&start)
     {
@@ -3447,7 +3470,20 @@ fn weld_sections_view(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
         give_way: None,
         base_dot: false,
     };
-    drag_arrow_to(doc, ui, painter, proj, line, egui::Id::unique("sc_weld_section_length"), half_height, grid_ctx, &[], decimals, &mut length, second_inks());
+    drag_arrow_to(
+        doc,
+        ui,
+        painter,
+        proj,
+        line,
+        egui::Id::unique("sc_weld_section_length"),
+        half_height,
+        grid_ctx,
+        &[],
+        decimals,
+        &mut length,
+        second_inks(),
+    );
     if length != shown
         && let Some(v) = length_of(&length)
     {

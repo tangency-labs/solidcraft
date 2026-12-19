@@ -155,7 +155,8 @@ fn touched(settings: &WeldSettings, model: &ModelState, beads: &Result<Vec<Model
                 continue;
             }
             let meets = |p: &Vec3| {
-                part.body.face_and_dist_at(*p, reach).is_some() || part.body.classify_point(*p).is_ok_and(|c| c == solidcraft_kernel::PointClass::Inside)
+                part.body.face_and_dist_at(*p, reach).is_some()
+                    || part.body.classify_point(*p).is_ok_and(|c| c == solidcraft_kernel::PointClass::Inside)
             };
             if points.iter().any(meets) {
                 out.insert(part.name.clone());
@@ -712,7 +713,12 @@ struct Stale {
 
 /// Keep `beads`, built for `weld` on the model `model`. The beads the weld was placed with stay
 /// when they cannot be rebuilt.
-fn keep_rebuilt(held: &mut WeldBeads, weld: Stale, (mut beads, mut notices): (Result<Vec<ModelBody>, String>, Arc<[WeldNotice]>), model: &Arc<ModelState>) {
+fn keep_rebuilt(
+    held: &mut WeldBeads,
+    weld: Stale,
+    (mut beads, mut notices): (Result<Vec<ModelBody>, String>, Arc<[WeldNotice]>),
+    model: &Arc<ModelState>,
+) {
     let mut failed = None;
     let early = held.early.remove(&weld.id);
     if early {
@@ -738,8 +744,10 @@ fn keep_rebuilt(held: &mut WeldBeads, weld: Stale, (mut beads, mut notices): (Re
     let region = region(&weld.settings, model, &beads);
     let course = course(&weld.settings, model);
     let touches = touched(&weld.settings, model, &beads);
-    held.built
-        .insert(weld.id, Built { model: model.clone(), settings: weld.settings, name: weld.name, beads, notices, course, region, failed, seen: Vec::new(), touches });
+    held.built.insert(
+        weld.id,
+        Built { model: model.clone(), settings: weld.settings, name: weld.name, beads, notices, course, region, failed, seen: Vec::new(), touches },
+    );
 }
 
 /// Says the build off the window thread is over when its thread ends, however it ends.
@@ -795,7 +803,10 @@ impl Session {
             if held.standard.is_some() {
                 paint(&mut beads, &weld.settings, held.standard);
             }
-            held.built.insert(id, Built { model, settings: weld.settings.clone(), name, beads, notices, course, region, failed: None, seen: Vec::new(), touches });
+            held.built.insert(
+                id,
+                Built { model, settings: weld.settings.clone(), name, beads, notices, course, region, failed: None, seen: Vec::new(), touches },
+            );
             held.shown = None;
         }
     }
@@ -930,7 +941,21 @@ impl Session {
             let model = Arc::new(ModelState::default());
             let touches = BTreeSet::new();
             let notices = Arc::from([]);
-            held.built.insert(id, Built { model, settings: weld.settings.clone(), name, beads, notices, course: None, region: None, failed: None, seen: Vec::new(), touches });
+            held.built.insert(
+                id,
+                Built {
+                    model,
+                    settings: weld.settings.clone(),
+                    name,
+                    beads,
+                    notices,
+                    course: None,
+                    region: None,
+                    failed: None,
+                    seen: Vec::new(),
+                    touches,
+                },
+            );
             held.shown = None;
         }
     }

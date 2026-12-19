@@ -873,7 +873,9 @@ pub(crate) fn tell_news(app: &mut SolveApp) {
         match news {
             WeldNews::Placed(weld) => app.set_localized_status(format!("{weld} is still being calculated. It finishes in the background."), false),
             WeldNews::Ready(weld) => app.set_localized_status(format!("{weld} is ready."), false),
-            WeldNews::Failed(weld, why) => app.set_localized_status_sticky(format!("{weld} has no bead: {why}. Edit it or delete it in the Welds folder.")),
+            WeldNews::Failed(weld, why) => {
+                app.set_localized_status_sticky(format!("{weld} has no bead: {why}. Edit it or delete it in the Welds folder."))
+            }
         }
     }
 }
@@ -1733,7 +1735,8 @@ fn size_up_to(app: &mut SolveApp, d: &mut Dialog) {
     let Kind::Weld(state) = &mut d.kind else { return };
     state.panel.size_target_active = false;
     let armed = state.size_from.take();
-    let target = d.inputs.first_mut().and_then(|input| if armed.is_some_and(|n| input.items.len() > n.max(1)) { take_last_pick(input) } else { None });
+    let target =
+        d.inputs.first_mut().and_then(|input| if armed.is_some_and(|n| input.items.len() > n.max(1)) { take_last_pick(input) } else { None });
     let Some(target) = target else { return };
     let key = match &d.kind {
         Kind::Weld(state) if state.panel.legs_unequal() || state.panel.unequal_legs => "z1",

@@ -42,14 +42,21 @@ pub struct Style {
 
 /// Whether `e` lies between two highlighted faces that meet smoothly along it: the triangles of
 /// the two faces nearest the edge's middle face the same way within `style.smooth_highlight`.
-fn smooth(e: &EdgeInfo, mesh: &Mesh, triangles_of: &HashMap<usize, Vec<usize>>, style: &Style) -> bool {
+fn smooth(
+    e: &EdgeInfo,
+    mesh: &Mesh,
+    triangles_of: &HashMap<usize, Vec<usize>>,
+    style: &Style,
+) -> bool {
     let [first, second] = e.faces.as_slice() else {
         return false;
     };
     let Some(&middle) = e.points.get(e.points.len() / 2) else {
         return false;
     };
-    let apart = |p: &[f64; 3]| (p[0] - middle[0]).powi(2) + (p[1] - middle[1]).powi(2) + (p[2] - middle[2]).powi(2);
+    let apart = |p: &[f64; 3]| {
+        (p[0] - middle[0]).powi(2) + (p[1] - middle[1]).powi(2) + (p[2] - middle[2]).powi(2)
+    };
     // The unit normal of the face's triangle with a corner nearest the edge's middle.
     let normal = |face: &usize| -> Option<[f64; 3]> {
         let mut best: Option<(f64, [f64; 3])> = None;
@@ -57,8 +64,15 @@ fn smooth(e: &EdgeInfo, mesh: &Mesh, triangles_of: &HashMap<usize, Vec<usize>>, 
             let tri = mesh.triangles.get(t)?;
             let corner = |i: u32| mesh.positions.get(i as usize);
             let (a, b, c) = (corner(tri[0])?, corner(tri[1])?, corner(tri[2])?);
-            let (u, v) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
-            let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            let (u, v) = (
+                [b[0] - a[0], b[1] - a[1], b[2] - a[2]],
+                [c[0] - a[0], c[1] - a[1], c[2] - a[2]],
+            );
+            let n = [
+                u[1] * v[2] - u[2] * v[1],
+                u[2] * v[0] - u[0] * v[2],
+                u[0] * v[1] - u[1] * v[0],
+            ];
             let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
             let near = apart(a).min(apart(b)).min(apart(c));
             if len > 0.0 && !best.is_some_and(|(d, _)| near >= d) {
@@ -70,7 +84,8 @@ fn smooth(e: &EdgeInfo, mesh: &Mesh, triangles_of: &HashMap<usize, Vec<usize>>, 
     let (Some(n), Some(m)) = (normal(first), normal(second)) else {
         return false;
     };
-    first != second && n[0] * m[0] + n[1] * m[1] + n[2] * m[2] >= style.smooth_highlight.to_radians().cos()
+    first != second
+        && n[0] * m[0] + n[1] * m[1] + n[2] * m[2] >= style.smooth_highlight.to_radians().cos()
 }
 
 /// An RGB picture, rows top to bottom.

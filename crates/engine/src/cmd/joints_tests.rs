@@ -5711,7 +5711,8 @@ fn welded_parts_drag_as_one_and_a_joint_pulling_them_apart_is_refused() {
     // creation or at its drive
     let probe = Vec3::new(0.0, 0.0, 20.0);
     let stood = place(&s, "Stem", probe);
-    let slider = json!({"type": "slider", "name": "Lift", "a": {"occurrence": "Plate", "face": [0, -20, 0]}, "b": {"occurrence": "Stem", "face": [0, 0, 0]}});
+    let slider =
+        json!({"type": "slider", "name": "Lift", "a": {"occurrence": "Plate", "face": [0, -20, 0]}, "b": {"occurrence": "Stem", "face": [0, 0, 0]}});
     let told = match s.execute("joint.create", &slider) {
         Err(e) => e.to_string(),
         Ok(created) => match s.execute("joint.drive", &json!({"joint": "Lift", "value": 25})) {
@@ -5741,7 +5742,9 @@ fn a_spot_picked_on_its_top_sheet_only_ties_the_sheet_under_it() {
     let world = s.world_state().unwrap();
     let top = &world.body("Top").unwrap().body;
     let p = [0.0, 0.0, 1.0];
-    let index = (0..top.face_count()).find(|&f| top.face_square_level(f, [0.0, 0.0, 1.0].into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9)).unwrap();
+    let index = (0..top.face_count())
+        .find(|&f| top.face_square_level(f, [0.0, 0.0, 1.0].into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+        .unwrap();
     run(&mut s, "weld.create", json!({"weld_type": "spot", "size": {"d": 5}, "picks": {"point": [{"face": p, "body": "Top", "index": index}]}}));
     // no view builds the beads here (as in the CLI): a command that solves parts builds them first
     run(&mut s, "joint.solve", json!({}));

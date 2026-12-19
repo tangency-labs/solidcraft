@@ -68,11 +68,11 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
         }
     }
     let spans = if state.spans && sized {
-        state
-            .span_count_value()
-            .zip(state.mm(&state.span_length))
-            .zip(state.span_pitch_value())
-            .map(|((count, length_mm), pitch_mm)| WeldSpans { count, length_mm, pitch_mm })
+        state.span_count_value().zip(state.mm(&state.span_length)).zip(state.span_pitch_value()).map(|((count, length_mm), pitch_mm)| WeldSpans {
+            count,
+            length_mm,
+            pitch_mm,
+        })
     } else {
         None
     };

@@ -336,7 +336,11 @@ impl Drawing<'_> {
         let origin = pos2(centre.x - galley.size().x * anchor, centre.y - galley.size().y / 2.0);
         let bounds = Rect::from_min_size(origin, galley.size());
         if self.state.highlight == Some(letter) {
-            self.painter.rect_filled(bounds.expand2(vec2(self.tokens.space_3, self.tokens.space_2 / 2.0)), self.tokens.radius_sm, self.tokens.selected_bg);
+            self.painter.rect_filled(
+                bounds.expand2(vec2(self.tokens.space_3, self.tokens.space_2 / 2.0)),
+                self.tokens.radius_sm,
+                self.tokens.selected_bg,
+            );
         }
         self.labels.borrow_mut().push((letter, bounds));
         self.painter.galley(origin, galley, self.tokens.text);

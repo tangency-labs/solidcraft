@@ -297,7 +297,15 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
                 clearable: count > 0,
                 expanded: None,
                 chain: sketch_chain.filter(|_| role == 0),
-                listed: (count > 0).then_some(solidcraft_ui_intent::form::PickList { count, label: &item_label, detail: None, tone: None, missing: 0, lit: None, turn: None }),
+                listed: (count > 0).then_some(solidcraft_ui_intent::form::PickList {
+                    count,
+                    label: &item_label,
+                    detail: None,
+                    tone: None,
+                    missing: 0,
+                    lit: None,
+                    turn: None,
+                }),
                 colour: Some(crate::weld_panel::pick_colour(role).to_array()),
             };
             let mut outcome = solidcraft_ui_intent::form::PickOutcome::default();
@@ -639,7 +647,10 @@ fn length(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             // and the whole path again it is none
             let covered = state.covered_length(path);
             let mut length = covered / k;
-            render(sink, [Field::numeric("path_length", Numeric::Number("Path length", &mut length, path.min(0.1) / k..=path / k, 1.0 / k.max(1.0), &suffix))]);
+            render(
+                sink,
+                [Field::numeric("path_length", Numeric::Number("Path length", &mut length, path.min(0.1) / k..=path / k, 1.0 / k.max(1.0), &suffix))],
+            );
             if (length * k - covered).abs() > 1e-9 {
                 state.cover_length(path, length * k);
             }
@@ -768,7 +779,10 @@ fn section_rows(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
                     },
                 ),
                 Field::numeric("section_start", Numeric::Number("Start", &mut start, low..=(high - span.length / k).max(low), step, &suffix)),
-                Field::numeric("section_length", Numeric::Number("Length", &mut length, shortest..=(high - span.start / k).max(shortest), step, &suffix)),
+                Field::numeric(
+                    "section_length",
+                    Numeric::Number("Length", &mut length, shortest..=(high - span.start / k).max(shortest), step, &suffix),
+                ),
                 Field::choice("section_ends", "Start end", &mut ends, &shapes),
                 Field::choice("section_last_end", "Last end", &mut last_end, &shapes),
                 Field::action("section_back", "Back to the row", true, &mut back),
@@ -985,7 +999,15 @@ fn second_half(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     // the halves' heights in the design's unit (item 18)
     let unit = if state.unit.0 == "mm" { tr!("ui.weld.mm").to_owned() } else { state.unit.0.clone() };
     let half_height = state.shown(HALF_HEIGHT.parse::<f64>().unwrap_or(0.0));
-    height(sink, "h1", tr!("ui.weld.h1"), &mut state.size.h1, if state.unit.0 == "mm" { HALF_HEIGHT } else { &half_height }, curved(state.face), &unit);
+    height(
+        sink,
+        "h1",
+        tr!("ui.weld.h1"),
+        &mut state.size.h1,
+        if state.unit.0 == "mm" { HALF_HEIGHT } else { &half_height },
+        curved(state.face),
+        &unit,
+    );
     let faces = [Face::Flat, Face::Convex, Face::Concave];
     // the standard face is not listed: it is built flat, the first one here
     let before = faces.iter().position(|face| *face == state.face2).unwrap_or(0);
@@ -1019,11 +1041,8 @@ fn second_half(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
 fn height(sink: &mut FieldsSink<'_>, key: &str, label: &str, value: &mut String, placeholder: &str, enabled: bool, unit: &str) {
     render(
         sink,
-        [Field::accessory(
-            key,
-            crate::tool_form::Accessory::Dimension { label: Some(label), value, placeholder, unit, focus: false },
-        )
-        .enabled(enabled)],
+        [Field::accessory(key, crate::tool_form::Accessory::Dimension { label: Some(label), value, placeholder, unit, focus: false })
+            .enabled(enabled)],
     );
 }
 

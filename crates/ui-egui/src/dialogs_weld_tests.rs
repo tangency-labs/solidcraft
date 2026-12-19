@@ -275,8 +275,11 @@ fn weld_size_up_to_clicked_in_the_live_panel_measures_and_lets_go() {
         Sel::Face { body: name.into(), index, point: cad_values::Vec3::new(p[0], p[1], p[2]) }
     };
     // what the weld reaches: the web's top, 30 above the base
-    let (base, web, reach) =
-        (face("Base", [0.0, 0.0, 1.0], [15.0, 0.0, 0.0]), face("Web", [1.0, 0.0, 0.0], [4.0, 0.0, 15.0]), face("Web", [0.0, 0.0, 1.0], [0.0, 0.0, 30.0]));
+    let (base, web, reach) = (
+        face("Base", [0.0, 0.0, 1.0], [15.0, 0.0, 0.0]),
+        face("Web", [1.0, 0.0, 0.0], [4.0, 0.0, 15.0]),
+        face("Web", [0.0, 0.0, 1.0], [0.0, 0.0, 30.0]),
+    );
     h.app.start("weld.create");
     h.frames(2);
     let click_in_view = |h: &mut crate::scenario::Harness, sel: Sel| {

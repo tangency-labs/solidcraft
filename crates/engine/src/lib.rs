@@ -5678,7 +5678,9 @@ impl Session {
         // moves or solves parts, also with no view to build the beads (the CLI)
         // shortcut: by command name; a solve another command starts (a parameter edit) uses the
         // ties the last of these left
-        if ["joint.", "occurrence.", "assembly.", "motion."].iter().any(|p| spec.id.starts_with(p)) || ["solid.move", "solid.align"].contains(&spec.id) {
+        if ["joint.", "occurrence.", "assembly.", "motion."].iter().any(|p| spec.id.starts_with(p))
+            || ["solid.move", "solid.align"].contains(&spec.id)
+        {
             self.tie_unbuilt_welds();
         }
         // Before an open edit is finished for it: a refused sheet sketch leaves the model's open.

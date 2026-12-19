@@ -830,7 +830,11 @@ fn run_out(
                 let d = run * (1.0 / run.length());
                 let t = toe + d * o;
                 let normal = left_normal(d);
-                let out = if normal.dot(other - toe) >= 0.0 { normal } else { -normal };
+                let out = if normal.dot(other - toe) >= 0.0 {
+                    normal
+                } else {
+                    -normal
+                };
                 Some((Seg2::Line { a: toe, b: t }, t, out))
             }
             Seg2::Arc {
@@ -851,7 +855,11 @@ fn run_out(
                 };
                 let t = piece.end();
                 let radial = (t - center) * (1.0 / radius);
-                let out = if (toe - center).dot(other - toe) >= 0.0 { radial } else { -radial };
+                let out = if (toe - center).dot(other - toe) >= 0.0 {
+                    radial
+                } else {
+                    -radial
+                };
                 Some((piece, t, out))
             }
             _ => None,
@@ -907,7 +915,10 @@ fn run_out(
     };
     let middle = match face {
         [Seg2::Arc { center, sweep, .. }] => arc_about(*center, q_left, q_right, *sweep > 0.0)?,
-        _ => Seg2::Line { a: q_left, b: q_right },
+        _ => Seg2::Line {
+            a: q_left,
+            b: q_right,
+        },
     };
     Some(vec![
         left_piece,

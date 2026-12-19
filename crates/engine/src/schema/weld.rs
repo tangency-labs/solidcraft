@@ -67,7 +67,8 @@ mod tests {
         // the other side's own weld: its sizes evaluated, or its type's basic ones
         let both = saved(json!({"weld_type":"fillet","both_sides":true,"other_side":{"weld_type":"fillet","size":{"a":"0.5 cm"}}})).unwrap();
         assert_eq!(both.other_side.as_ref().unwrap().size.get("a"), Some(&5.));
-        let other = saved(json!({"weld_type":"fillet","both_sides":true,"other_side":{"weld_type":"butt","groove":"bevel"}})).unwrap().other_side.unwrap();
+        let other =
+            saved(json!({"weld_type":"fillet","both_sides":true,"other_side":{"weld_type":"butt","groove":"bevel"}})).unwrap().other_side.unwrap();
         assert_eq!((other.size.get("h"), other.face.as_str()), (Some(&1.), "flat"));
         assert!(saved(json!({"weld_type":"fillet","both_sides":true,"other_side":{"weld_type":"butt","groove":"w"}})).is_err());
         assert_eq!(saved(json!({"weld_type":"fillet","extent":["5 mm","2 cm"]})).unwrap().extent, Some([5., 20.]));
@@ -91,7 +92,10 @@ mod tests {
     fn weld_create_saves_a_face_on_each_half_of_a_fillet() {
         let s = Session::default();
         let settings = |p: serde_json::Value| crate::cmd::weld::settings_of(&s, &p);
-        let saved = settings(json!({"weld_type":"fillet","different_halves":true,"face":"convex","face2":"flat","size":{"z":6,"h":1,"h2":0.5},"size_by_leg":true})).unwrap();
+        let saved = settings(
+            json!({"weld_type":"fillet","different_halves":true,"face":"convex","face2":"flat","size":{"z":6,"h":1,"h2":0.5},"size_by_leg":true}),
+        )
+        .unwrap();
         assert_eq!((saved.different_halves, saved.face2.as_deref(), saved.size.get("h2")), (true, Some("flat"), Some(&0.5)));
         for invalid in [
             json!({"weld_type":"fillet","different_halves":true,"face2":"unknown"}),
@@ -395,7 +399,12 @@ mod tests {
         let spot = |s: &mut Session, name: &str, x: f64| {
             let body = &state.body(name).unwrap().body;
             let hit = body.face_hits_by_ray([x, 0.0, 50.0], [0.0, 0.0, -1.0]).unwrap()[0];
-            let created = s.execute("weld.create", &json!({"weld_type":"spot","size":{"d":5},"picks":{"point":[{"face":hit.point,"body":name,"index":hit.face}]}})).unwrap();
+            let created = s
+                .execute(
+                    "weld.create",
+                    &json!({"weld_type":"spot","size":{"d":5},"picks":{"point":[{"face":hit.point,"body":name,"index":hit.face}]}}),
+                )
+                .unwrap();
             s.execute("weld.status", &json!({"id":created["id"]})).unwrap()["welds"][0].clone()
         };
         let joined = spot(&mut s, "Top", 0.0);
@@ -827,6 +836,9 @@ mod tests {
         for (pick, chain, want) in [(1, true, whole), (0, true, whole), (1, false, quarter)] {
             let got = volume(pick, chain);
             assert!((got - want).abs() <= 1e-6 * want, "curve {pick} chain {chain}: {got} against {want}");
+        }
+    }
+
     /// W18: one weld's symbol is hidden and shown again on its own, one undo step each; asking for
     /// what is already so adds none; hidden ids save in the design's visibility list only while it
     /// is not empty; bad lists are refused.
@@ -1559,6 +1571,9 @@ pub struct WeldSymbolLooked {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<SymbolLookSchema>")]
     pub look: Option<solidcraft_doc::weld_symbol_place::Look>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
 /// Show or hide welds' symbols in the 3D view, each on its own (#24180, W18).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]

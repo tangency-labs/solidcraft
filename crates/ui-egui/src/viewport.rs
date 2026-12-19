@@ -3285,11 +3285,10 @@ impl BodyDraw {
         // (most do). A body drawn from its own mesh simplifies its own: nothing would share them.
         let shared = (edges && !self.edges_shared && self.edge_tol > 0.0 && self.place.as_ref().is_some_and(keeps_distances))
             .then(|| self.simplified.of(m, self.edge_tol));
-        let bead_lines = (shaded && edges && self.shaded_bead && !self.edges_shared)
-            .then(|| solidcraft_engine::doc::weld_contact::shaded_bead_edges(m));
+        let bead_lines =
+            (shaded && edges && self.shaded_bead && !self.edges_shared).then(|| solidcraft_engine::doc::weld_contact::shaded_bead_edges(m));
         for (ei, e) in m.edges.iter().enumerate().filter(|_| edges && !self.edges_shared) {
-            if !m.edge_visible(ei) || (shaded && !m.shaded_edge_visible(ei))
-                || bead_lines.as_ref().is_some_and(|visible| !visible[ei]) {
+            if !m.edge_visible(ei) || (shaded && !m.shaded_edge_visible(ei)) || bead_lines.as_ref().is_some_and(|visible| !visible[ei]) {
                 continue;
             }
             let mut emit = |a: [f32; 3], b: [f32; 3]| {
@@ -13295,7 +13294,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                                     // A click on a face shows the dimensions that made it, one on a
                                     // finished sketch that sketch's dimensions (#6642).
                                     let sketch = picked.as_ref().and_then(|(hit, _)| match hit {
-                                        Hit::SketchCurve { sketch, .. } | Hit::SketchPoint { sketch, .. } | Hit::Profile { sketch, .. } => Some(*sketch),
+                                        Hit::SketchCurve { sketch, .. } | Hit::SketchPoint { sketch, .. } | Hit::Profile { sketch, .. } => {
+                                            Some(*sketch)
+                                        }
                                         _ => None,
                                     });
                                     crate::feature_dims::clicked(app, sel.as_ref(), sketch);
@@ -18802,7 +18803,9 @@ mod tests {
                 let Some(at) = proj.to_screen((*p + *q) * 0.5) else { continue };
                 for hit in pick(&app, &proj, at) {
                     match hit {
-                        Hit::Edge { body, .. } | Hit::Vertex { body, .. } => assert!(app.session.weld_of_body(&body).is_none(), "a line of {body} was picked"),
+                        Hit::Edge { body, .. } | Hit::Vertex { body, .. } => {
+                            assert!(app.session.weld_of_body(&body).is_none(), "a line of {body} was picked")
+                        }
                         Hit::Face { body, .. } if app.session.weld_of_body(&body).is_some() => faces += 1,
                         _ => {}
                     }

@@ -2336,7 +2336,10 @@ fn a_two_level_fit_the_blends_cannot_take_is_not_offered() {
 /// A fillet's corner: the root at the origin, the legs `z` up the left wall (x = 0) and along
 /// the right one (y = 0), the face outside up and to the right.
 fn fillet_corner(z: f64) -> Case {
-    channel(vec![line(p(0.0, z), p(0.0, 0.0))], vec![line(p(z, 0.0), p(0.0, 0.0))])
+    channel(
+        vec![line(p(0.0, z), p(0.0, 0.0))],
+        vec![line(p(z, 0.0), p(0.0, 0.0))],
+    )
 }
 
 #[test]
@@ -2374,7 +2377,10 @@ fn a_run_out_blends_a_fillet_s_flat_face_into_both_legs() {
 #[test]
 fn a_run_out_blends_a_convex_or_concave_fillet_face_and_grows_it() {
     let z = 6.0;
-    for face in [Contour::Convex { height: 1.0 }, Contour::Concave { depth: 1.0 }] {
+    for face in [
+        Contour::Convex { height: 1.0 },
+        Contour::Concave { depth: 1.0 },
+    ] {
         let sharp = area(&Case {
             face,
             ..fillet_corner(z)

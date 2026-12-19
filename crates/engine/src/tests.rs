@@ -405,8 +405,13 @@ mod weld_tests {
     /// edge, as weld.create takes it.
     fn stem_on_plate_welded() -> Session {
         let mut s = Session::default();
-        s.execute("solid.box", &json!({"length":200,"width":60,"height":8,"corner":[-100,-30,-8],"operation":"new","name":"plate","body_name":"Plate"})).unwrap();
-        s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","name":"stem","body_name":"Stem"})).unwrap();
+        s.execute(
+            "solid.box",
+            &json!({"length":200,"width":60,"height":8,"corner":[-100,-30,-8],"operation":"new","name":"plate","body_name":"Plate"}),
+        )
+        .unwrap();
+        s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","name":"stem","body_name":"Stem"}))
+            .unwrap();
         let stem = s.world_state().unwrap().body("Stem").unwrap().body.clone();
         let (edge, _) = stem.nearest_edge([0.0, -4.0, 0.0].into(), 1e-6).unwrap().unwrap();
         s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":[{"body":"Stem","index":edge,"edge":[0,-4,0]}]}}))
@@ -460,7 +465,8 @@ mod weld_tests {
         let r = s.execute("weld.status", &json!({})).unwrap();
         assert_eq!(r["welds"][0]["status"], "built", "{r}");
         // a V named by hand on the same plates keeps the V's limit
-        let refused = s.execute("weld.create", &json!({"weld_type":"butt","groove":"v","picks":{"groove":[{"body":"PlateA","index":end,"face":[-3,0,3]}]}}));
+        let refused =
+            s.execute("weld.create", &json!({"weld_type":"butt","groove":"v","picks":{"groove":[{"body":"PlateA","index":end,"face":[-3,0,3]}]}}));
         assert!(refused.is_err_and(|e| e.to_string().contains("at most 4.0 mm")), "a V on 6 mm gap is refused at 4 mm");
     }
     /// WW1 (weld test guide, workflows): one fillet along two stems' feet; one stem deleted, the
@@ -474,7 +480,8 @@ mod weld_tests {
         s.execute("solid.box", &json!({"length":40,"width":8,"height":40,"corner":[40,-4,0],"operation":"new","body_name":"Right"})).unwrap();
         let world = s.world_state().unwrap();
         let edge = |name: &str, x: f64| world.body(name).unwrap().body.nearest_edge([x, -4.0, 0.0].into(), 1e-6).unwrap().unwrap().0;
-        let picks = json!([{"body":"Left","index":edge("Left", -60.0),"edge":[-60,-4,0]},{"body":"Right","index":edge("Right", 60.0),"edge":[60,-4,0]}]);
+        let picks =
+            json!([{"body":"Left","index":edge("Left", -60.0),"edge":[-60,-4,0]},{"body":"Right","index":edge("Right", 60.0),"edge":[60,-4,0]}]);
         s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":picks}})).unwrap();
         s.execute("selection.delete", &json!({"items":[{"type":"body","name":"Right"}]})).unwrap();
         let r = s.execute("weld.status", &json!({})).unwrap();
@@ -914,7 +921,10 @@ mod weld_tests {
         let mut s = Session::default();
         s.doc_mut().units = "in".into();
         let settings = |s: &Session, p: Value| crate::cmd::weld::settings_of(s, &p).unwrap();
-        let fillet = settings(&s, json!({"weld_type":"fillet","size":{"a":0.125,"s":"2 mm"},"overlap":"0.1","spans":{"count":2,"length_mm":50,"pitch_mm":"100"}}));
+        let fillet = settings(
+            &s,
+            json!({"weld_type":"fillet","size":{"a":0.125,"s":"2 mm"},"overlap":"0.1","spans":{"count":2,"length_mm":50,"pitch_mm":"100"}}),
+        );
         assert!((fillet.size["a"] - 3.175).abs() < 1e-9 && (fillet.size["s"] - 2.0).abs() < 1e-9, "{:?}", fillet.size);
         assert!(fillet.overlap.is_some_and(|o| (o - 2.54).abs() < 1e-9), "{:?}", fillet.overlap);
         let spans = fillet.spans.unwrap();

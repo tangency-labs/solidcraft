@@ -1799,6 +1799,8 @@ fn weld_symbols_on_the_model_take_their_own_look_over_the_designs() {
     }
     h.frames(2);
     assert!(height(own) > 1.8 * own_before, "the panel's size shows before Done: {own_before} -> {}", height(own));
+}
+
 /// #24180 W18: each weld's row under Weld Symbols has its own eye. It hides that weld's symbol
 /// only, one undo step, and the row stays (faded) so the symbol comes back from it.
 #[test]

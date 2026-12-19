@@ -1,15 +1,14 @@
 //! Welds: saved and undoable, with no timeline feature. Each weld that builds has its beads drawn,
 //! display only ([`crate::weld_beads`]): they are not bodies.
 use super::CommandSpec;
+use super::remove_history::{FrozenPayload, try_freeze_native};
 use crate::params::{bad, req_expr};
 use crate::schema::weld::{
-    WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldEditParams, WeldEdited, WeldExecutionClass, WeldExecutionClassParams,
-    WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind, WeldStatusNote, WeldStatusParams, WeldStatuses, WeldSuppressParams,
-    WeldSuppressed, WeldSymbolDeleteParams, WeldSymbolDeleted, WeldSymbolLookParams, WeldSymbolLooked, WeldSymbolPlaceParams, WeldSymbolPlaced,
-    WeldSymbolVisibility, WeldSymbolVisibilityParams,
-    WeldBodyMade, WeldNotConverted, WeldToBodiesParams, WeldsToBodies,
+    WeldBodyMade, WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldEditParams, WeldEdited, WeldExecutionClass,
+    WeldExecutionClassParams, WeldNotConverted, WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind, WeldStatusNote,
+    WeldStatusParams, WeldStatuses, WeldSuppressParams, WeldSuppressed, WeldSymbolDeleteParams, WeldSymbolDeleted, WeldSymbolLookParams,
+    WeldSymbolLooked, WeldSymbolPlaceParams, WeldSymbolPlaced, WeldSymbolVisibility, WeldSymbolVisibilityParams, WeldToBodiesParams, WeldsToBodies,
 };
-use super::remove_history::{FrozenPayload, try_freeze_native};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 use serde_json::Value;
@@ -129,7 +128,9 @@ pub(crate) fn not_built(settings: &WeldSettings) -> Option<String> {
     {
         return Some(match kind {
             "butt" => format!("`{key}`: a butt weld keeps its full throat out to its ends (BS EN 1090-2:2008 7.5.9.1), so its ends are square"),
-            "surfacing" => format!("`{key}`: a surfacing layer is given by its thickness over the area it covers (AWS A2.4:2012 clause 15), so its ends are square"),
+            "surfacing" => format!(
+                "`{key}`: a surfacing layer is given by its thickness over the area it covers (AWS A2.4:2012 clause 15), so its ends are square"
+            ),
             _ => format!("`{key}`: only fillet and edge welds have tapered or rounded ends"),
         });
     }
@@ -138,7 +139,10 @@ pub(crate) fn not_built(settings: &WeldSettings) -> Option<String> {
     }
     if settings.root != "as_welded" && kind != "butt" {
         return Some(if matches!(kind, "spot" | "seam") {
-            format!("`root` {}: a spot or seam weld is sized where the sheets meet (ISO 2553:2019 5.8, 5.9); melt-through is for a weld made from one side through the joint (AWS A2.4:2012 6.13)", settings.root)
+            format!(
+                "`root` {}: a spot or seam weld is sized where the sheets meet (ISO 2553:2019 5.8, 5.9); melt-through is for a weld made from one side through the joint (AWS A2.4:2012 6.13)",
+                settings.root
+            )
         } else {
             format!("`root` {}: a root finish belongs to a butt weld", settings.root)
         });
@@ -160,7 +164,9 @@ pub(crate) fn not_built(settings: &WeldSettings) -> Option<String> {
     // edge weld (ruling 3 of 18 Dec)
     let deep = kind == "butt" || (matches!(kind, "fillet" | "edge") && settings.size.contains_key("s"));
     if settings.penetration_shown && !deep {
-        return Some(format!("`penetration_shown`: a {kind} weld's penetration is drawn with its bead where its depth s is given (fillet, edge) or on a butt weld"));
+        return Some(format!(
+            "`penetration_shown`: a {kind} weld's penetration is drawn with its bead where its depth s is given (fillet, edge) or on a butt weld"
+        ));
     }
     if settings.sharp_mitre && !matches!(kind, "fillet" | "edge") {
         return Some("`sharp_mitre`: corners are turned by fillet and edge welds".into());
@@ -242,7 +248,10 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
                     // refused here, never saved to go "lost" at once
                     let what = if pick.edge.is_some() { "edge" } else { "face" };
                     if (pick.edge.is_some() || pick.face.is_some()) && !solidcraft_doc::weld_follow::saved_point_on(body, pick, index) {
-                        return Err(bad(CMD, format!("pick {} in `{group}` is not on {what} {index} of part `{name}`: pick on the {what} itself", n + 1)));
+                        return Err(bad(
+                            CMD,
+                            format!("pick {} in `{group}` is not on {what} {index} of part `{name}`: pick on the {what} itself", n + 1),
+                        ));
                     }
                 }
             }
@@ -383,7 +392,8 @@ pub(crate) fn statuses_of(s: &Session, doc: solidcraft_doc::Document, cmd: &str)
     let converted = s.converted_welds();
     // a weld whose beads this session holds, built from its settings on this world, is read from
     // them; only the others are followed and built (item 20: 156 welds, 44 s every status)
-    let held: Vec<Option<std::sync::Arc<[solidcraft_doc::weld_build::WeldNotice]>>> = doc.welds.iter().map(|w| s.weld_built_on(w.id, &state)).collect();
+    let held: Vec<Option<std::sync::Arc<[solidcraft_doc::weld_build::WeldNotice]>>> =
+        doc.welds.iter().map(|w| s.weld_built_on(w.id, &state)).collect();
     let saved: Vec<(u64, solidcraft_doc::weld::WeldSettings)> =
         doc.welds.iter().zip(&held).filter(|(_, h)| h.is_none()).map(|(w, _)| (w.id, w.settings.clone())).collect();
     let mut rest = doc.clone();

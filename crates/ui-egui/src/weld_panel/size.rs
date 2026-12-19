@@ -244,10 +244,7 @@ fn groove_sizes(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
         let (angle, face) = (own(|d| d.angle), own(|d| d.root_face));
         render(
             sink,
-            [
-                Field::text("float_angle", label, &mut state.float_angle, &angle),
-                Field::text("root_face", &face_label, &mut state.root_face, &face),
-            ],
+            [Field::text("float_angle", label, &mut state.float_angle, &angle), Field::text("root_face", &face_label, &mut state.root_face, &face)],
         );
     }
     if matches!(state.groove_name(), "u" | "j" | "uu" | "jj") {
@@ -351,7 +348,8 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
                 let mut outcome = solidcraft_ui_intent::form::PickOutcome::default();
                 render(
                     sink,
-                    [Field::accessory("size_up_to", crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome)).target("dialog:action:size_up_to")],
+                    [Field::accessory("size_up_to", crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome))
+                        .target("dialog:action:size_up_to")],
                 );
                 if outcome.activate {
                     *event = crate::weld_panel::WeldPanelEvent::SizeUpTo;

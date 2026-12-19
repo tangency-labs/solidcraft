@@ -629,7 +629,11 @@ fn faces_tell_their_holes_from_bosses_and_ends() {
     let bore = create_cylinder(&mut k, Point3::new(50.0, 50.0, -1.0), 3.0, 12.0).unwrap();
     let mut bored = boolean_difference(&mut k, base, bore).unwrap();
     let top = top_of(&k, &bored);
-    assert_eq!(hole_loops(&k, &mut bored, top).unwrap().len(), 1, "a round hole");
+    assert_eq!(
+        hole_loops(&k, &mut bored, top).unwrap().len(),
+        1,
+        "a round hole"
+    );
     let base = block(&mut k, [0.0; 3], [100.0, 100.0, 10.0]);
     let stud = create_cylinder(&mut k, Point3::new(50.0, 50.0, 10.0), 3.0, 5.0).unwrap();
     let mut studded = boolean_union(&mut k, base, stud).unwrap();
