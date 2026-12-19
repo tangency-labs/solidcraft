@@ -2,7 +2,7 @@
 //! `cmd/surface_analysis.rs`; the handlers validate domain ranges.
 use super::types::LengthExpr;
 use super::{AxisDir, Point3, present};
-use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -186,11 +186,6 @@ pub enum EdgePick {
     Index { index: usize },
     Point(Point3),
 }
-/// A number from 0 up to, not including, 1e9: what `gap_tolerance_mm` takes.
-fn tolerance_below_1e9(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({"type": "number", "minimum": 0, "exclusiveMaximum": 1000000000.0})
-}
-
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ContinuityParams {
@@ -202,11 +197,11 @@ pub struct ContinuityParams {
     pub edges: Option<Vec<EdgePick>>,
     /// Integer stations per edge, 3…257. Default 33.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "f64", range(min = 3.0, max = 257.0))]
+    #[schemars(with = "f64")]
     pub samples: Option<f64>,
     /// Positional tolerance in mm, 0…1e9 exclusive. Default .001.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "tolerance_below_1e9")]
+    #[schemars(with = "f64")]
     pub gap_tolerance_mm: Option<f64>,
     /// Normal angle tolerance in degrees. Default 1.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
