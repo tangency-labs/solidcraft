@@ -15877,6 +15877,7 @@ fn a_form_resting_on_a_box_joins_with_trims_that_run_straight_into_its_corner_po
     let (back, _) = Body::from_record(&record, true).unwrap();
     let report = back.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{}", report.text);
+}
 
 /// tangency-labs/solidcraft#17597 and #33918: Press Pull +2.5 mm (a join) on the side face of a
 /// rib of an imported part (`CADGenBench` task 249, `input.step`, ODC-BY 1.0, `HuggingAI4Engineering`;
