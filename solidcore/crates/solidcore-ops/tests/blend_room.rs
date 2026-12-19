@@ -2000,10 +2000,6 @@ fn a_corner_of_rounds_swallows_a_small_cut_of_its_upright_edge() {
         let taken = 3.0 * (1.0 - pi / 4.0) * r * r * (l - r) + r * r * r * (1.0 - pi / 6.0)
             - 0.5 * c * c * l;
         let want = before - taken;
-        println!(
-            "{label}: counts {:?} volume {got} vs {want}",
-            b.counts().unwrap()
-        );
         assert_eq!(b.counts().unwrap(), [10, 21, 13], "{label}");
         assert!(
             (got - want).abs() < 1e-9 * want,
