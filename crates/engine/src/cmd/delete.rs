@@ -995,6 +995,23 @@ mod tests {
         assert_eq!(s.visibility, before, "undo gives the placement its state back");
     }
 
+    /// Delete as the window runs it, on a copy of the session taken in with `accept_computed`: the
+    /// removed body's see-through setting goes too, so a body of that name later starts opaque.
+    #[test]
+    fn a_removed_bodys_see_through_setting_is_forgotten_when_the_delete_runs_on_a_copy() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "body_name": "B"}));
+        run(&mut s, "browser.opacity", json!({"percent": 30, "bodies": ["A"]}));
+        run(&mut s, "browser.opacity", json!({"percent": 60, "bodies": ["B"]}));
+        let mut copy = s.scratch();
+        run(&mut copy, "selection.delete", json!({"items": [{"type": "body", "name": "A"}]}));
+        s.accept_computed(copy).unwrap();
+        assert_eq!(s.visibility.opacity.bodies().keys().collect::<Vec<_>>(), ["B"], "{:?}", s.visibility.opacity.bodies());
+        run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [40, 0, 0], "body_name": "A"}));
+        assert!(s.visibility.opacity.bodies().get("A").is_none());
+    }
+
     #[test]
     fn mixed_selection_is_one_undo_step() {
         let (mut s, _) = part();
