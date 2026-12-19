@@ -811,7 +811,7 @@ impl Document {
             Column::SuppressFolder(id) => expected.as_ref().is_some_and(|expected| self.folder_matches(expected, *id)),
             Column::Param(name) if self.text_param(name).is_some() => self.text_param(name).is_some_and(|p| {
                 // Read as applying the row reads it: a text built from parameters, or a text as typed.
-                let built = crate::text_params::is_built(v);
+                let built = self.builds_text(v);
                 p.built == built && p.text == if built { v.trim().to_string() } else { crate::text_params::unquote(v) }
             }),
             Column::Param(name) => {
