@@ -211,7 +211,8 @@ pub fn extend_surface(body: &Body, at: &[Vec3], opts: &adapter::ExtendOptions<'_
 /// [`extend_surface`], with what the caller may want to say about the extension
 /// ([`adapter::extend_surface_noted`]: an extension by a distance met at the side's middle only,
 /// where it could not be met all along the edge; a tangent extension that follows the surface,
-/// bending, where it could not run off flat).
+/// bending, where it could not run off flat; one that could not be checked for running back
+/// through the face it extends).
 ///
 /// # Errors
 /// Those of [`extend_surface`].
