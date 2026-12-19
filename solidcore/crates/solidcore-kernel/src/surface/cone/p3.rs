@@ -2924,7 +2924,19 @@ mod tests {
         assert!(point.is_degenerate(&k, EFF_ZERO, None).unwrap());
         let ivl = point.natural_interval();
         let p = point.evaluate_point(&k, ivl.mid()).unwrap();
-        assert!(p.distance(touch) < 1e-9, "{p:?}");
+        // A graze is a double root: the trim's tolerance (`EFF_ZERO_SQRT`, no approximation
+        // tolerance given) holds the point within it of the side, and so along the side
+        // within `sqrt(2 R tol)` of the tangent point, `R = (sh^2 + ch^2)^(3/2)` the radius
+        // of curvature there. On the hyperbola: `x = 1`, `(1 + z)^2 - y^2 = 1`.
+        let tol = EFF_ZERO_SQRT;
+        let radius = n * n * n;
+        assert!((p - touch).dot(toward).abs() <= tol, "{p:?}");
+        assert!(p.distance(touch) <= sqrt(2.0 * radius * tol), "{p:?}");
+        assert!((p.x - 1.0).abs() < 1e-12, "{p:?}");
+        assert!(
+            ((1.0 + p.z) * (1.0 + p.z) - p.y * p.y - 1.0).abs() < 1e-9,
+            "{p:?}"
+        );
 
         // the patch across the tangent: the hyperbola's arc through it, a crossing
         let out = section(Extent2d::from_bounds(-1.0, -1.0, 1.0, 0.1));
