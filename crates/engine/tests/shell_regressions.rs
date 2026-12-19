@@ -171,7 +171,10 @@ fn a_shell_that_opens_no_face_seals_its_void() {
 /// top rim, shelled 0.12 mm with no face opened. The shell came back as the solid it started from
 /// (21.96 mm³) with no error. The kernel does not build this hollow yet, so the shell is refused
 /// and the solid stays. When it builds, expect two shells and between 4 and 5.46 mm³: the outside
-/// is about 45.5 mm² (base 4π, top under π, side 3π√10) and the wall 0.12 mm.
+/// is about 45.5 mm² (base 4π, top under π, side 3π√10) and the wall 0.12 mm. Since the offset's
+/// boundary starts lie on the surface (#34749) the offset reaches a whole hollow, which SMLib's
+/// check refuses for an edge tolerance past the B-rep's (tests #59 and #82) rather than the
+/// room test for no cavity: either refusal keeps the solid.
 #[test]
 fn a_closed_shell_of_a_cone_with_a_variable_rim_round_is_never_the_solid_unchanged() {
     let mut s = crate::session();
@@ -183,7 +186,7 @@ fn a_closed_shell_of_a_cone_with_a_variable_rim_round_is_never_the_solid_unchang
     );
     let solid = volume(&s);
     let error = s.execute("solid.shell", &json!({"faces": [], "thickness": 0.12, "body": "Part"})).unwrap_err().to_string();
-    assert!(error.contains("cavity"), "{error}");
+    assert!(error.contains("cavity") || error.contains("SmBrep::Test #59 "), "{error}");
     assert_eq!(volume(&s), solid, "the solid stays as it was");
 }
 
@@ -719,4 +722,80 @@ fn a_shell_over_a_cavity_saved_by_0_64_0_says_it_came_out_differently() {
     assert_eq!(opened.model.state().bodies.len(), 2, "outer wall and disconnected cavity skin");
     let rebuilt = volume(&opened);
     assert!(near(rebuilt, 9296.0), "{rebuilt}");
+}
+
+/// #20595: shells of a loft from a circle to a rounded rectangle whose neighbouring side faces
+/// are tangent only within the tangency tolerance (a few tenths of a degree apart along their
+/// long edges; `tests/step-regressions/shell_ruled_loft_circle_to_slot.step`). Every wall from 1
+/// to 3.5 mm must build one closed sound body whose volume lies within the wall times the
+/// outside it lines (the walls narrow inward, so a little less); 2.5 and 3 mm were refused
+/// (edge tolerance over the B-rep's) and 2 mm must not break while they are fixed. A wall too
+/// thick to fit is refused naming a thinner wall, and that wall must build. No wall is refused
+/// for an edge or vertex tolerance past the B-rep's (SMLib's tests #59 and #82), which the
+/// second try with mated tangent edges is for. Every case is run and every failure listed
+/// together, so one run shows the whole state.
+#[test]
+fn shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall() {
+    const FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-regressions/shell_ruled_loft_circle_to_slot.step");
+    let shell = |t: f64| -> Result<(Session, f64), String> {
+        let mut s = crate::session();
+        s.execute("file.insert_step", &json!({"path": FILE})).map_err(|e| format!("insert: {e}"))?;
+        let outside = volume_and_area(&s).1;
+        s.execute("solid.shell", &json!({"body": "ruled loft", "faces": [[0, 0, 30]], "thickness": format!("{t} mm"), "direction": "inside"}))
+            .map_err(|e| e.to_string())?;
+        Ok((s, outside))
+    };
+    let mut failures = Vec::new();
+    for t in [1.0, 2.0, 2.5, 3.0, 3.5] {
+        let (s, outside) = match shell(t) {
+            Ok(done) => done,
+            Err(e) => {
+                // edges left wider than the B-rep allows are what the second try with mated
+                // tangent edges is for: a refusal still naming them is that try not reached
+                if e.contains("SmBrep::Test #59 ") || e.contains("SmBrep::Test #82 ") {
+                    failures.push(format!("{t} mm: refused for edge or vertex tolerance (tests #59/#82)"));
+                }
+                failures.push(format!("{t} mm: refused: {e}"));
+                continue;
+            }
+        };
+        let st = s.model.state();
+        if st.bodies.len() != 1 {
+            failures.push(format!("{t} mm: {} bodies", st.bodies.len()));
+            continue;
+        }
+        let body = &st.bodies[0].body;
+        if body.shell_count() != 1 {
+            failures.push(format!("{t} mm: {} shells", body.shell_count()));
+        }
+        let invalid = body.validity();
+        if !invalid.is_empty() {
+            failures.push(format!("{t} mm: invalid: {invalid:?}"));
+        }
+        // The open face is the circle at y = 0; the walls line the rest of the outside.
+        let lined = outside - std::f64::consts::PI * 25.0 * 25.0;
+        let got = volume(&s);
+        if !(got < t * lined && got > 0.85 * t * lined) {
+            failures.push(format!("{t} mm: volume {got}, want within 0.85 to 1 x {}", t * lined));
+        }
+    }
+    match shell(4.0) {
+        Ok(_) => failures.push("4 mm: built, though the walls cannot fit".into()),
+        Err(e) => match e.rsplit("a wall of ").next().and_then(|rest| rest.strip_suffix(" mm builds")).and_then(|w| w.parse::<f64>().ok()) {
+            Some(w) if w < 4.0 => {
+                if let Err(again) = shell(w) {
+                    failures.push(format!("4 mm: the refusal names {w} mm, which is refused too: {again}"));
+                }
+            }
+            _ => failures.push(format!("4 mm: the refusal names no thinner wall that builds: {e}")),
+        },
+    }
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// The volume and outside area of the one body.
+fn volume_and_area(s: &Session) -> (f64, f64) {
+    let st = s.model.state();
+    let m = solidcraft_kernel::measure(&st.bodies[0].body).unwrap();
+    (m.volume, m.area)
 }

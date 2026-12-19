@@ -2245,6 +2245,13 @@ pub struct Kernel {
     pub certify_geometry: bool,
     /// Opt-in fixes of upstream defects (all off: upstream behaviour).
     pub fixes: UpstreamFixes,
+    /// Not upstream (#34749): an offset mates a tangent edge whose two offset copies part by
+    /// more than half the B-rep's tolerance (faces tangent only within the tangency tolerance)
+    /// as an edge whose faces meet at an angle, instead of extending and trimming the copies
+    /// apart for the stitch to bridge. `false` by default: upstream's construction. A caller
+    /// sets it per call, for a second try of a result whose edges the stitch left wider than
+    /// the B-rep allows; the kernel never changes it.
+    pub mate_parted_tangent_edges: bool,
     /// Optional cooperative cancellation token polled at outer solver, trace, cache,
     /// stitch, heal, integration, fillet, and boolean loops (`None` by default).
     ///
@@ -2505,6 +2512,7 @@ impl Kernel {
             memoize_curve_caches: k.memoize_curve_caches,
             certify_geometry: k.certify_geometry,
             fixes: k.fixes,
+            mate_parted_tangent_edges: k.mate_parted_tangent_edges,
             cancel: k.cancel.clone(),
             notify_records: crate::topology::topology::NotifyRecords::new(),
             blend_net_tolerance: Cell::new(k.blend_net_tolerance.get()),
@@ -2640,6 +2648,7 @@ impl Kernel {
             memoize_curve_caches: true,
             certify_geometry: true,
             fixes: UpstreamFixes::default(),
+            mate_parted_tangent_edges: false,
             cancel: None,
             notify_records: crate::topology::topology::NotifyRecords::new(),
             blend_net_tolerance: Cell::new(0.0),

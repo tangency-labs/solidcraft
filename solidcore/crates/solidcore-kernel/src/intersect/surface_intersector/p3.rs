@@ -959,8 +959,10 @@ impl SurfaceIntersector<'_> {
                             )
                             // a surface that cannot be evaluated there (a collapsed pole)
                             // keeps the curve's parameter, as before, and reaches the
-                            // singular-start check below
-                            .ok()
+                            // singular-start check below; a cancelled or unported
+                            // evaluation stops the solve
+                            ;
+                        let this_t = ignored(this_t)?
                             .flatten()
                             .unwrap_or_else(|| par(&sol.start, 0));
                         let mut uvs = [Point2::new(0.0, 0.0); 2];

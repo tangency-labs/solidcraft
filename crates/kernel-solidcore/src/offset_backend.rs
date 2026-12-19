@@ -229,6 +229,13 @@ fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Re
     Ok((body, history))
 }
 
+/// (#34749) Whether SMLib's check refused a result for an edge or vertex tolerance past what the
+/// B-rep allows (`SmBrep` tests #59 and #82), what a stitch across parted tangent copies leaves.
+fn edges_too_wide(e: &KernelError) -> bool {
+    let text = e.to_string();
+    text.contains("SmBrep::Test #59 ") || text.contains("SmBrep::Test #82 ")
+}
+
 /// The faces picked at `at`, in `b`'s own order (`input`, for the operation's history) and in
 /// SMLib's (`smlib`, what the operation is given).
 struct PickedFaces {
@@ -295,19 +302,41 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
     let opened = picked_faces("shell", b, &sb, order.as_ref(), open, true)?.smlib;
     let tagged = sb.tagged(0).map_err(|e| failed("shell", "tag", e))?;
     let seen = std::cell::RefCell::new(None);
+    let own = std::cell::RefCell::new(None);
     // Each wall tried is checked as it is built, whatever the evaluation checks: a wall that
     // builds is one SMLib's check accepts, so the first wall stands or falls by it and a thinner
     // wall the refusal names does build. The kernel's shell gives its result by the topology test
     // alone (the plain call's contract), so this check is the one the result gets.
-    let attempt = |t: f64| {
+    let run = |t: f64| {
+        // (what this wall's own offset said, not an earlier wall's: `seen` keeps the last one
+        // said, as the refusal's words read it)
+        *own.borrow_mut() = None;
         crate::validation::validating(crate::Validation::EachStep, || {
             let result = tagged.shell_faces(&opened, -t).map_err(|e| {
+                *own.borrow_mut() = Some(e.clone());
                 *seen.borrow_mut() = Some(e.clone());
                 refused("shell", Some(t), e)
             })?;
             finish_run("shell", b, &sb, order.clone(), result)
         })
         .0
+    };
+    // (#34749) A wall whose edges the stitch left wider than the B-rep allows (SMLib's tests #59
+    // and #82), or whose offset walls do not close into a solid (copies parted too far for the
+    // stitch to join), is tried once more with the offset mating the tangent edges whose copies
+    // part ([`solidcore_ops::session::mating_parted_tangent_edges`]); a wall that builds or is
+    // refused for anything else stands as upstream's construction makes it. A body with no
+    // such edge offsets the same way twice, only where the first wall was refused.
+    let attempt = |t: f64| match run(t) {
+        Err(e) if edges_too_wide(&e) || own.borrow().as_ref().is_some_and(|f| shell_refusal_cause(f) == NOT_SOLID) => {
+            // a second refusal leaves the first one's word, and its SMLib error, as they were
+            let first = seen.borrow().clone();
+            solidcore_ops::session::mating_parted_tangent_edges(true, || run(t)).map_err(|_| {
+                *seen.borrow_mut() = first;
+                e
+            })
+        }
+        made => made,
     };
     let (r, h) = match attempt(thickness) {
         Ok(done) => done,
@@ -403,6 +432,9 @@ pub(crate) fn thinner_shell_hint(thickness: f64, failure: &SmError, first: Kerne
     }
 }
 
+/// The refusal of a shell whose walls do not close into a solid ([`shell_refusal_cause`]).
+const NOT_SOLID: &str = "the walls offset from this body do not close into a solid";
+
 /// Why the kernel refused a shell's wall, in the words of the cause it gives (#18284, #18239):
 /// a fold only where it says the wall folds, an edge of the offset that closes to nothing
 /// where it says so (a thin crest), and a result that is not a solid only where its check
@@ -410,7 +442,6 @@ pub(crate) fn thinner_shell_hint(thickness: f64, failure: &SmError, first: Kerne
 /// it, never a cause it did not give.
 fn shell_refusal_cause(failure: &SmError) -> String {
     use solidcore_ops::{Error as Ops, OffsetRefusal as Why, Unsoundness};
-    const NOT_SOLID: &str = "the walls offset from this body do not close into a solid";
     let refusal = match failure {
         SmError::WallFolds { .. } => return "a face curves tighter than the wall is thick, so its offset would fold".into(),
         SmError::NotSolid => return NOT_SOLID.into(),
