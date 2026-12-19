@@ -397,13 +397,6 @@ fn body_key(body: &Body) -> usize {
 /// on a body another call changed meanwhile, as its picks, indices into the body's lists, may
 /// name other entities there. Where it was changed, that change is not kept and the call
 /// answers [`Error::ChangedMeanwhile`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "its first caller, the chamfer retry, comes with #34846"
-    )
-)]
 pub(crate) fn expecting_unchanged<T>(body: &Body, edits: u64, f: impl FnOnce() -> T) -> T {
     struct Restore(Option<(usize, u64)>);
     impl Drop for Restore {
@@ -436,13 +429,6 @@ pub(crate) fn expected_change_kept(body: &Body) {
 
 impl Body {
     /// How many times this body's B-rep has been open to change ([`Held::edits`]).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "its first caller, the chamfer retry, comes with #34846"
-        )
-    )]
     pub(crate) fn edits_now(&self) -> u64 {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).edits
     }
