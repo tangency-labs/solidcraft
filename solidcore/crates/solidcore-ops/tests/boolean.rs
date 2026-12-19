@@ -16210,7 +16210,7 @@ fn issue_35134_thin_loft_and_adjacent_loft_sharing_section_join() {
     let s2 = make_sec(-30.45, K0278);
 
     let a = loft(&[s0, s1.clone()], 1, true).expect("loft A builds");
-    let b = loft(&[s1, s2], 1, true).expect("loft B builds");
+    let b = loft(&[s1.clone(), s2], 1, true).expect("loft B builds");
 
     let rep_a = a.check(CheckLevel::All).unwrap();
     let rep_b = b.check(CheckLevel::All).unwrap();
@@ -16220,20 +16220,64 @@ fn issue_35134_thin_loft_and_adjacent_loft_sharing_section_join() {
     let va = a.volume(1e-9).unwrap();
     let vb = b.volume(1e-9).unwrap();
 
-    let joined = boolean(a, b, BooleanOp::Union)
-        .expect("union A + B must not fail")
-        .expect("union A + B must be non-empty");
-    let rep = joined.check(CheckLevel::All).unwrap();
-    assert!(rep.is_valid(), "joined A + B invalid: {}", rep.text);
-    assert_eq!(
-        joined.solid_count().unwrap(),
-        1,
-        "joined must be one closed solid"
-    );
-    let vj = joined.volume(1e-9).unwrap();
-    assert!(
-        (vj - (va + vb)).abs() <= 1e-4 * (va + vb),
-        "joined volume {vj} != va ({va}) + vb ({vb}) = {}",
-        va + vb
-    );
+    // Both operand orders must produce one valid closed solid with volume va + vb.
+    for (label, lhs, rhs) in [
+        ("A + B", a.copy().unwrap(), b.copy().unwrap()),
+        ("B + A", b.copy().unwrap(), a.copy().unwrap()),
+    ] {
+        let joined = boolean(lhs, rhs, BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("union {label} must not fail: {e}"))
+            .unwrap_or_else(|| panic!("union {label} must be non-empty"));
+        let rep = joined.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "joined {label} invalid: {}", rep.text);
+        assert_eq!(
+            joined.solid_count().unwrap(),
+            1,
+            "joined {label} must be one closed solid"
+        );
+        let vj = joined.volume(1e-9).unwrap();
+        assert!(
+            (vj - (va + vb)).abs() <= 1e-4 * (va + vb),
+            "joined {label} volume {vj} != va ({va}) + vb ({vb}) = {}",
+            va + vb
+        );
+    }
+
+    // Sweep thickness across the plane-simplification threshold (dx = 0.004..0.07 mm).
+    for x0 in [-30.54, -30.55, -30.6] {
+        let at = loft(&[make_sec(x0, K0276), s1.clone()], 1, true).unwrap();
+        let vat = at.volume(1e-9).unwrap();
+        let joined = boolean(at, b.copy().unwrap(), BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("union at x0={x0} must not fail: {e}"))
+            .expect("union must be non-empty");
+        let rep = joined.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "joined at x0={x0} invalid: {}", rep.text);
+        assert_eq!(joined.solid_count().unwrap(), 1);
+        let vj = joined.volume(1e-9).unwrap();
+        assert!((vj - (vat + vb)).abs() <= 1e-4 * (vat + vb));
+    }
+
+    // Minimal 4-point reproduction isolating wall 45->46 (both orders).
+    let idxs = [0usize, 1, 45, 46];
+    let pick = |pts: &[[f64; 2]]| -> Vec<[f64; 2]> { idxs.iter().map(|&i| pts[i]).collect() };
+    let ms0 = make_sec(-30.5344, &pick(K0276));
+    let ms1 = make_sec(-30.5304, &pick(K0277));
+    let ms2 = make_sec(-30.45, &pick(K0278));
+    let ma = loft(&[ms0, ms1.clone()], 1, true).unwrap();
+    let mb = loft(&[ms1, ms2], 1, true).unwrap();
+    let vma = ma.volume(1e-9).unwrap();
+    let vmb = mb.volume(1e-9).unwrap();
+    for (label, lhs, rhs) in [
+        ("mini A + B", ma.copy().unwrap(), mb.copy().unwrap()),
+        ("mini B + A", mb, ma),
+    ] {
+        let joined = boolean(lhs, rhs, BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("union {label} must not fail: {e}"))
+            .expect("union must be non-empty");
+        let rep = joined.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "joined {label} invalid: {}", rep.text);
+        assert_eq!(joined.solid_count().unwrap(), 1);
+        let vj = joined.volume(1e-9).unwrap();
+        assert!((vj - (vma + vmb)).abs() <= 1e-4 * (vma + vmb));
+    }
 }
