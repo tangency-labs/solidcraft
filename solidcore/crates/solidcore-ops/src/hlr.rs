@@ -379,8 +379,33 @@ pub fn hidden_lines_on(
     cancel: &(dyn Fn() -> bool + Sync),
     workers: &dyn Workers,
 ) -> Result<Drawing, HlrError> {
+    hidden_lines_of_on(defs, scene, &[], view, opts, cancel, workers)
+}
+
+/// [`hidden_lines_on`] drawing the lines of only the placements `lines_of` marks, the others
+/// only hiding what lies behind them ([`k::hidden_lines_of_on`]).
+///
+/// # Errors
+/// As [`hidden_lines`], and a `lines_of` that is neither empty nor one flag per placement.
+pub fn hidden_lines_of_on(
+    defs: &[Prepared],
+    scene: &[Placement],
+    lines_of: &[bool],
+    view: &View,
+    opts: &Options,
+    cancel: &(dyn Fn() -> bool + Sync),
+    workers: &dyn Workers,
+) -> Result<Drawing, HlrError> {
     let scene: Vec<k::Placement> = scene.iter().map(kernel_placement).collect();
-    let d = k::hidden_lines_on(defs, &scene, &kernel_view(view), opts, cancel, workers)?;
+    let d = k::hidden_lines_of_on(
+        defs,
+        &scene,
+        lines_of,
+        &kernel_view(view),
+        opts,
+        cancel,
+        workers,
+    )?;
     Ok(Drawing {
         lines: d
             .lines
