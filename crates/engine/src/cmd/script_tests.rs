@@ -1528,3 +1528,28 @@ fn rule_lengths_keep_their_size_through_a_script_export_after_a_units_switch() {
     assert_eq!(t.doc.plastic.rules[0].draft, s.doc.plastic.rules[0].draft, "an angle is left as stored");
     assert_eq!(sheet.k_factor, s.doc.sheet.rules[0].k_factor, "a unitless field is left as stored");
 }
+
+#[test]
+fn script_export_omits_tags_for_text_params_and_restores_reordered_sibling_namespaces() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Sub"}));
+    let a = run(&mut s, "parameters.group.create", json!({"name": "alpha", "namespace": true}))["group"]["id"].as_u64().unwrap();
+    let b = run(&mut s, "parameters.group.create", json!({"name": "beta", "namespace": true}))["group"]["id"].as_u64().unwrap();
+    run(&mut s, "parameters.add", json!({"name": "alpha.w", "expression": "10 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "beta.w", "expression": "20 mm"}));
+    run(&mut s, "parameters.group.reorder", json!({"group": b, "before": a}));
+    run(&mut s, "parameters.tags.set", json!({"name": "alpha.w", "tags": ["Critical"]}));
+    // Add a tagged text parameter (which script export does not recreate).
+    run(&mut s, "parameters.add", json!({"name": "part_label", "expression": "REV-A", "unit": "text"}));
+    run(&mut s, "parameters.tags.set", json!({"name": "part_label", "tags": ["Printable"]}));
+
+    let res = run(&mut s, "timeline.export_script", json!({}));
+    let omitted = res["omitted"].to_string();
+    assert!(omitted.contains("part_label"), "omitted must report skipped text parameter tags: {res}");
+
+    let replayed = replay(&res["script"]);
+    assert_eq!(replayed.doc.parameter_tags.get("alpha.w"), &["Critical"]);
+    assert!(replayed.doc.parameter_tags.get("part_label").is_empty());
+    let roots: Vec<&str> = replayed.doc.user_parameter_groups.groups().iter().filter(|g| g.parent.is_none()).map(|g| g.name.as_str()).collect();
+    assert_eq!(roots, vec!["beta", "alpha"], "sibling namespace order must survive interleaved replay");
+}

@@ -6455,6 +6455,21 @@ impl Session {
         self.checkpoints.retain(|c| c.id != id);
     }
 
+    /// Drop checkpoint `id` and collapse all undo snapshots pushed since `id` into one single
+    /// undo step restoring the pre-checkpoint state, even when history was already at its cap.
+    pub fn collapse_undo_to_checkpoint(&mut self, id: u64) {
+        let Some(pos) = self.checkpoints.iter().position(|c| c.id == id) else {
+            return;
+        };
+        let c = self.checkpoints.remove(pos);
+        if let Some(first_after) = self.undo.iter().rposition(|step| Arc::ptr_eq(&step.doc, &c.doc)) {
+            let entry = self.undo.swap_remove(first_after);
+            self.undo = c.undo;
+            self.undo.push(entry);
+            self.trim_undo_history();
+        }
+    }
+
     /// A scratch copy of the session (same design and model, no history or log) to try
     /// commands on without touching this one. An active command can be named in a crash report.
     pub fn scratch(&self) -> Session {

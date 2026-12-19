@@ -428,4 +428,39 @@ mod tests {
         assert!(reopened.parameter_tags.get("ghost_param").is_empty());
         assert!(reopened.load_warnings.iter().any(|w| w.contains("Parameter tags:")));
     }
+
+    #[test]
+    fn driven_dimension_tags_sync_on_rename_clear_and_sketch_delete() {
+        let mut doc = Document::new("driven-tags");
+        let mut sk = solidcraft_sketch::Sketch::new();
+        let a = cad_values::Vec2::new(0.0, 0.0);
+        let b = cad_values::Vec2::new(10.0, 0.0);
+        let p0 = sk.add_point(a, None).unwrap();
+        let p1 = sk.add_point(b, None).unwrap();
+        let line = sk.add_line(a, b, Some(p0), Some(p1), None).unwrap();
+        let cid = sk.add_constraint(solidcraft_sketch::ConstraintKind::Length { l: line, value: 10.0 }, None).unwrap();
+        let c = sk.constraints.iter_mut().find(|c| c.id == cid).unwrap();
+        c.driven = true;
+        c.driven_param = Some("diag".into());
+        let sk_id = doc.add_feature(crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        doc.set_param_tags("diag", &["Critical".into()]).unwrap();
+        assert_eq!(doc.parameter_tags.get("diag"), &["Critical"]);
+
+        // OD-01: Replacing driven param name rekeys its tags atomically.
+        doc.set_driven_dimension_param(sk_id, &cid, Some("measured")).unwrap();
+        assert!(doc.parameter_tags.get("diag").is_empty());
+        assert_eq!(doc.parameter_tags.get("measured"), &["Critical"]);
+
+        // OD-01: Clearing driven param name removes its tags so reuse cannot inherit them.
+        doc.set_driven_dimension_param(sk_id, &cid, None).unwrap();
+        assert!(doc.parameter_tags.get("measured").is_empty());
+
+        // M-01: Deleting the sketch removes tags for its named driven dimensions.
+        doc.set_driven_dimension_param(sk_id, &cid, Some("span_ref")).unwrap();
+        doc.set_param_tags("span_ref", &["Reference".into()]).unwrap();
+        doc.delete_feature(sk_id).unwrap();
+        assert!(doc.parameter_tags.get("span_ref").is_empty());
+        doc.add_user_param("span_ref", "5 mm", Some("mm"), None).unwrap();
+        assert!(doc.parameter_tags.get("span_ref").is_empty());
+    }
 }

@@ -1253,10 +1253,6 @@ fn build_to(
         if let Some(comment) = source.param_comments.get(old) {
             scratch.doc_mut().param_comments.insert(new.clone(), comment.clone());
         }
-        let tags = source.parameter_tags.get(old);
-        if !tags.is_empty() {
-            let _ = scratch.doc_mut().set_param_tags(new, tags);
-        }
         if let Some(p) = source_parameters.get(old.as_str())
             && p.model
         {
@@ -1474,6 +1470,13 @@ fn build_to(
         }
         if let Some(slot) = scratch.doc_mut().feature_mut(f.id) {
             *slot = f;
+        }
+    }
+    // Copy parameter tags after remapped sketches (including renamed driven dimensions) are installed.
+    for (old, new) in &parameters {
+        let tags = source.parameter_tags.get(old);
+        if !tags.is_empty() {
+            scratch.doc_mut().set_param_tags(new, tags).map_err(|e| bad(CMD, e.to_string()))?;
         }
     }
     // A cloned Endplate Connector is a type of its own: a mark another has goes to the next free one.

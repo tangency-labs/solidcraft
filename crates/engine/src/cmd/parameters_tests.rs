@@ -2791,3 +2791,79 @@ fn parameter_group_reordering_and_tags_keep_geometry_untouched() {
     let reopened = solidcraft_io::read_design(&bytes).unwrap();
     assert_eq!(reopened.parameter_tags, s.doc.parameter_tags);
 }
+
+#[test]
+fn driven_dimension_tags_survive_clone_extract_and_delete_and_tag_limit_propagates() {
+    let mut s = Session::default();
+    let comp_id = run(&mut s, "component.create", json!({"name": "Bracket"}))["id"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": comp_id}));
+    let sk_id = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"x1": 0, "y1": 0, "x2": 20, "y2": 0}));
+    run(&mut s, "sketch.dimension", json!({"curve": "l1", "value": 20, "driven": true, "param": "measured"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.tags.set", json!({"name": "measured", "tags": ["Critical"]}));
+    assert_eq!(s.doc.parameter_tags.get("measured"), &["Critical"]);
+
+    // M-04: Same-document component clone installs remapped sketches before copying tags (`measured_2`).
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let (cloned_session, _, _) =
+        crate::cmd::component_clone::build_into(&s, &crate::cmd::component_clone::Source::of(&s), comp_id, 0, Vec::new()).unwrap();
+    assert_eq!(cloned_session.doc.parameter_tags.get("measured_2"), &["Critical"]);
+
+    // M-02: Extracting component preserves surviving driven-dimension tags.
+    let extract_path = std::env::temp_dir().join(format!("sc_gen3_extract_driven_tags_{}.solidcraft", std::process::id()));
+    let _ = std::fs::remove_file(&extract_path);
+    run(&mut s, "component.extract", json!({"component": comp_id, "path": extract_path.to_string_lossy()}));
+    let extracted_bytes = std::fs::read(&extract_path).unwrap();
+    let _ = std::fs::remove_file(&extract_path);
+    let extracted_doc = solidcraft_io::read_design(&extracted_bytes).unwrap();
+    assert_eq!(extracted_doc.parameter_tags.get("measured"), &["Critical"]);
+
+    // M-01: timeline.delete removes deleted sketch's driven-dimension tags.
+    run(&mut s, "timeline.delete", json!({"features": [sk_id]}));
+    assert!(s.doc.parameter_tags.get("measured").is_empty());
+
+    // M-03: Filling target to MAX_TAGS_PER_DOC causes clone/copy tag propagation to error cleanly instead of dropping tags.
+    let mut capped = Session::default();
+    let src_comp = run(&mut capped, "component.create", json!({"name": "Src"}))["id"].as_u64().unwrap();
+    run(&mut capped, "component.activate", json!({"component": src_comp}));
+    run(&mut capped, "sketch.create", json!({"plane": "XY"}));
+    run(&mut capped, "sketch.line", json!({"x1": 0, "y1": 0, "x2": 10, "y2": 0}));
+    run(&mut capped, "sketch.dimension", json!({"curve": "l1", "value": 10, "driven": true, "param": "m_tag"}));
+    run(&mut capped, "sketch.finish", json!({}));
+    run(&mut capped, "parameters.tags.set", json!({"name": "m_tag", "tags": ["Tag0"]}));
+    run(&mut capped, "component.activate", json!({"component": 0}));
+    // Fill remaining 255 distinct tags on target user parameters (256 total) and verify cloning with a 257th fails.
+    for i in 1..256 {
+        let pname = format!("p_{i}");
+        run(&mut capped, "parameters.add", json!({"name": pname, "expression": "1 mm"}));
+        run(&mut capped, "parameters.tags.set", json!({"name": pname, "tags": [format!("Tag{i}")]}));
+    }
+    // Foreign paste of a parameter carrying TagOverflow must fail instead of silently losing the tag.
+    let mut foreign = Session::default();
+    let fc = run(&mut foreign, "component.create", json!({"name": "Foreign"}))["id"].as_u64().unwrap();
+    run(&mut foreign, "component.activate", json!({"component": fc}));
+    run(&mut foreign, "parameters.add", json!({"name": "fw", "expression": "5 mm", "tags": ["TagOverflow"]}));
+    run(&mut foreign, "solid.box", json!({"length": "fw", "width": 5, "height": 5}));
+    let clone_res = crate::cmd::component_clone::build_into(&capped, &crate::cmd::component_clone::Source::other_design(&foreign), fc, 0, Vec::new());
+    assert!(clone_res.is_err(), "exceeding 256 document tags during foreign copy must return Err rather than silently dropping tags");
+}
+
+#[test]
+fn collapse_undo_to_checkpoint_consolidates_into_one_step_at_history_cap() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "base", "expression": "1 mm"}));
+    for i in 2..=205 {
+        run(&mut s, "parameters.change", json!({"name": "base", "expression": format!("{i} mm")}));
+    }
+    assert_eq!(s.undo.len(), 200, "history should be at its 200-entry cap");
+    let cp = s.checkpoint();
+    run(&mut s, "parameters.add", json!({"name": "derived", "expression": "10 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "base", "expression": "derived"}));
+    s.collapse_undo_to_checkpoint(cp);
+    assert_eq!(s.undo.len(), 200);
+    // One single Undo reverses BOTH `parameters.change` and `parameters.add`!
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.param("derived").is_none(), "single undo must remove newly added parameter even at history cap");
+    assert_eq!(s.doc.param("base").unwrap().expr, "205 mm");
+}

@@ -793,6 +793,7 @@ fn timeline_steps(
     };
     let mut sim_next = 1u64;
     let mut created_ns: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut created_order: Vec<u64> = Vec::new();
     let mut ready_ns: BTreeMap<u64, u64> = BTreeMap::new();
     let mut deferred_parent: BTreeSet<u64> = BTreeSet::new();
     let mut used_ns_ids: BTreeSet<u64> = BTreeSet::new();
@@ -801,6 +802,7 @@ fn timeline_steps(
                           emitted_name: &str,
                           sim_next: &mut u64,
                           created_ns: &mut BTreeMap<u64, u64>,
+                          created_order: &mut Vec<u64>,
                           used_ns_ids: &mut BTreeSet<u64>,
                           out: &mut Vec<Value>|
      -> u64 {
@@ -842,6 +844,7 @@ fn timeline_steps(
         };
         out.push(step("parameters.group.create", params));
         created_ns.insert(g.id, replay_id);
+        created_order.push(g.id);
         used_ns_ids.insert(replay_id);
         replay_id
     };
@@ -871,13 +874,23 @@ fn timeline_steps(
                 if !created_ns.contains_key(&g.id) && (earliest_needed.get(&g.id).copied() == Some(idx) || g.id < *event_id) {
                     match g.parent {
                         None => {
-                            let replay_id = emit_namespace(g, None, &g.name, &mut sim_next, &mut created_ns, &mut used_ns_ids, &mut out);
+                            let replay_id =
+                                emit_namespace(g, None, &g.name, &mut sim_next, &mut created_ns, &mut created_order, &mut used_ns_ids, &mut out);
                             ready_ns.insert(g.id, replay_id);
                             reparent_ready(&created_ns, &mut ready_ns, &mut deferred_parent, &mut out);
                         }
                         Some(p) if ready_ns.contains_key(&p) => {
                             let parent_replay = ready_ns.get(&p).copied();
-                            let replay_id = emit_namespace(g, parent_replay, &g.name, &mut sim_next, &mut created_ns, &mut used_ns_ids, &mut out);
+                            let replay_id = emit_namespace(
+                                g,
+                                parent_replay,
+                                &g.name,
+                                &mut sim_next,
+                                &mut created_ns,
+                                &mut created_order,
+                                &mut used_ns_ids,
+                                &mut out,
+                            );
                             ready_ns.insert(g.id, replay_id);
                             reparent_ready(&created_ns, &mut ready_ns, &mut deferred_parent, &mut out);
                         }
@@ -885,7 +898,7 @@ fn timeline_steps(
                             // A child moved beneath a newer parent keeps its earlier slot by
                             // creating a temporary root namespace, then reparenting once the parent exists.
                             let temp = next_temp_ns();
-                            emit_namespace(g, None, &temp, &mut sim_next, &mut created_ns, &mut used_ns_ids, &mut out);
+                            emit_namespace(g, None, &temp, &mut sim_next, &mut created_ns, &mut created_order, &mut used_ns_ids, &mut out);
                             deferred_parent.insert(g.id);
                         }
                     }
@@ -899,7 +912,8 @@ fn timeline_steps(
                     && g.parent.is_none_or(|p| ready_ns.contains_key(&p))
                 {
                     let parent_replay = g.parent.and_then(|p| ready_ns.get(&p).copied());
-                    let replay_id = emit_namespace(g, parent_replay, &g.name, &mut sim_next, &mut created_ns, &mut used_ns_ids, &mut out);
+                    let replay_id =
+                        emit_namespace(g, parent_replay, &g.name, &mut sim_next, &mut created_ns, &mut created_order, &mut used_ns_ids, &mut out);
                     ready_ns.insert(g.id, replay_id);
                 }
             }
@@ -1081,19 +1095,21 @@ fn timeline_steps(
             if !created_ns.contains_key(&g.id) {
                 match g.parent {
                     None => {
-                        let replay_id = emit_namespace(g, None, &g.name, &mut sim_next, &mut created_ns, &mut used_ns_ids, &mut out);
+                        let replay_id =
+                            emit_namespace(g, None, &g.name, &mut sim_next, &mut created_ns, &mut created_order, &mut used_ns_ids, &mut out);
                         ready_ns.insert(g.id, replay_id);
                         reparent_ready(&created_ns, &mut ready_ns, &mut deferred_parent, &mut out);
                     }
                     Some(p) if ready_ns.contains_key(&p) => {
                         let parent_replay = ready_ns.get(&p).copied();
-                        let replay_id = emit_namespace(g, parent_replay, &g.name, &mut sim_next, &mut created_ns, &mut used_ns_ids, &mut out);
+                        let replay_id =
+                            emit_namespace(g, parent_replay, &g.name, &mut sim_next, &mut created_ns, &mut created_order, &mut used_ns_ids, &mut out);
                         ready_ns.insert(g.id, replay_id);
                         reparent_ready(&created_ns, &mut ready_ns, &mut deferred_parent, &mut out);
                     }
                     Some(_) => {
                         let temp = next_temp_ns();
-                        emit_namespace(g, None, &temp, &mut sim_next, &mut created_ns, &mut used_ns_ids, &mut out);
+                        emit_namespace(g, None, &temp, &mut sim_next, &mut created_ns, &mut created_order, &mut used_ns_ids, &mut out);
                         deferred_parent.insert(g.id);
                     }
                 }
@@ -1103,8 +1119,45 @@ fn timeline_steps(
     } else {
         for g in &req_tree {
             let parent_replay = g.parent.and_then(|p| ready_ns.get(&p).copied());
-            let replay_id = emit_namespace(g, parent_replay, &g.name, &mut sim_next, &mut created_ns, &mut used_ns_ids, &mut out);
+            let replay_id = emit_namespace(g, parent_replay, &g.name, &mut sim_next, &mut created_ns, &mut created_order, &mut used_ns_ids, &mut out);
             ready_ns.insert(g.id, replay_id);
+        }
+    }
+    // Restore declared sibling order per parent after ID-ordered creation/reparenting.
+    let mut parents: Vec<Option<u64>> = Vec::new();
+    for g in &req_tree {
+        if !parents.contains(&g.parent) {
+            parents.push(g.parent);
+        }
+    }
+    let parent_of: BTreeMap<u64, Option<u64>> = req_tree.iter().map(|g| (g.id, g.parent)).collect();
+    for parent in parents {
+        let desired: Vec<u64> = req_tree.iter().filter(|g| g.parent == parent).map(|g| g.id).collect();
+        let mut sim: Vec<u64> = created_order.iter().copied().filter(|id| parent_of.get(id).copied() == Some(parent)).collect();
+        if desired.len() < 2 || desired == sim {
+            continue;
+        }
+        if let (Some(&first_want), Some(&first_have)) = (desired.first(), sim.first())
+            && first_want != first_have
+            && let (Some(&g_rep), Some(&t_rep)) = (ready_ns.get(&first_want), ready_ns.get(&first_have))
+        {
+            out.push(step("parameters.group.reorder", json!({"group": g_rep, "before": t_rep})));
+            sim.retain(|&x| x != first_want);
+            sim.insert(0, first_want);
+        }
+        for pair in desired.windows(2) {
+            let (prev, next) = (pair[0], pair[1]);
+            let pos_prev = sim.iter().position(|&x| x == prev);
+            let pos_next = sim.iter().position(|&x| x == next);
+            if pos_next != pos_prev.map(|i| i + 1)
+                && let (Some(&g_rep), Some(&p_rep)) = (ready_ns.get(&next), ready_ns.get(&prev))
+            {
+                out.push(step("parameters.group.reorder", json!({"group": g_rep, "after": p_rep})));
+                sim.retain(|&x| x != next);
+                if let Some(pp) = sim.iter().position(|&x| x == prev) {
+                    sim.insert(pp + 1, next);
+                }
+            }
         }
     }
     flush(&mut pending, &mut known, &ready_ns, &mut out);
@@ -1297,8 +1350,18 @@ fn timeline_steps(
     for name in doc.favorites.iter().filter(|n| !users.contains(n.as_str())) {
         out.push(step("parameters.favorite", json!({"name": name, "favorite": true})));
     }
+    let mut created_params: BTreeSet<String> = doc.all_param_exprs().into_iter().map(|(n, _, _)| n).collect();
+    created_params.extend(doc.driven_params().into_iter().map(|d| d.name));
+    let mut omitted_tag_params = Vec::new();
     for (name, tags) in doc.parameter_tags.entries() {
-        out.push(step("parameters.tags.set", json!({"name": name, "tags": tags})));
+        if created_params.contains(name) {
+            out.push(step("parameters.tags.set", json!({"name": name, "tags": tags})));
+        } else {
+            omitted_tag_params.push(name.as_str());
+        }
+    }
+    if !omitted_tag_params.is_empty() {
+        omitted.push(format!("parameter tags for omitted parameters ({})", omitted_tag_params.join(", ")));
     }
 
     // Materials and plastic rules of bodies, once the bodies exist. The

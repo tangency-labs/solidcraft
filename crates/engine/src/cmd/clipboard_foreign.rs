@@ -177,7 +177,7 @@ fn parameters(target: &mut Document, source: &Document, features: &[Feature], ma
         }
         let tags = source.parameter_tags.get(old);
         if !tags.is_empty() {
-            let _ = target.set_param_tags(new, tags);
+            target.set_param_tags(new, tags).map_err(|e| bad(CMD, e.to_string()))?;
         }
     }
     Ok(())

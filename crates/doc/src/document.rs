@@ -9669,6 +9669,17 @@ impl Document {
         // How many of them come before the rollback marker: it keeps its place among the rest.
         let before_marker = self.marker.map(|m| self.features.iter().take(m).filter(|f| gone.contains(&f.id)).count());
         let gone_params: Vec<String> = self.features.iter().filter(|f| gone.contains(&f.id)).flat_map(|f| f.param_names.clone()).collect();
+        let gone_driven: Vec<String> = self
+            .features
+            .iter()
+            .filter(|f| gone.contains(&f.id))
+            .filter_map(|f| match &f.kind {
+                FeatureKind::Sketch { sketch, .. } => Some(sketch.driven_dimension_params()),
+                _ => None,
+            })
+            .flatten()
+            .cloned()
+            .collect();
         // A Pattern of components takes the occurrences it made with it (#12116).
         let patterned: std::collections::BTreeSet<u64> = self
             .features
@@ -9723,8 +9734,11 @@ impl Document {
         if let (Some(m), Some(n)) = (self.marker, before_marker) {
             self.marker = Some(m.saturating_sub(n));
         }
-        // Drop model parameters nobody references any more.
+        // Drop model parameters nobody references any more, and prune deleted driven-dimension marks.
         self.prune_model_params();
+        if !gone_driven.is_empty() {
+            self.forget_input_marks(&gone_driven);
+        }
         Ok(gone)
     }
 

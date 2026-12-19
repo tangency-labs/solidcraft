@@ -17,6 +17,9 @@ use crate::{DocError, Document, MAX_PARAMS, Result};
 /// Schema identifier written on Generation 3 structured parameter JSON exports.
 pub const STRUCTURED_SCHEMA_V3: &str = "solidcraft.parameters/v3";
 
+/// Maximum nested parameter group depth allowed by SolidCraft (matches `MAX_GROUP_DEPTH` in `params.rs`).
+const MAX_GROUP_DEPTH: usize = 8;
+
 /// Wire-format origin of a parsed parameter import.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InterchangeSourceKind {
@@ -115,7 +118,13 @@ pub struct CanonicalParamRow {
     pub comment: Option<String>,
     pub favorite: Option<bool>,
     pub group: Option<Vec<String>>,
+    /// Whether the source format explicitly carries organizational group assignment (so `group: None`
+    /// clears an existing flat parameter's group instead of leaving it unchanged).
+    pub group_present: bool,
     pub tags: Vec<String>,
+    /// Whether the source format explicitly carries tags (so empty `tags` clears existing tags
+    /// instead of leaving them unchanged).
+    pub tags_present: bool,
 }
 
 /// Canonical in-memory representation produced from any supported import format.
@@ -215,7 +224,9 @@ impl ParameterInterchange {
                         comment: r.comment,
                         favorite: r.favorite,
                         group: None,
+                        group_present: false,
                         tags: Vec::new(),
+                        tags_present: false,
                     })
                     .collect();
                 Ok(CanonicalParameterImport { source_kind: InterchangeSourceKind::LegacyFlatJson, explicit_groups: Vec::new(), parameters })
@@ -230,18 +241,37 @@ impl ParameterInterchange {
                 if payload.parameters.len() > MAX_PARAMS {
                     return Err(DocError::Invalid("too many parameters".into()));
                 }
-                let parameters = payload
-                    .parameters
-                    .into_iter()
-                    .map(|p| {
-                        let expression = p.expression.or_else(|| p.value.as_ref().and_then(value_as_string_or_number)).unwrap_or_default();
-                        let group = p.group.and_then(|path| {
+                for g in &payload.groups {
+                    if g.parent_path.len() >= MAX_GROUP_DEPTH {
+                        return Err(DocError::Invalid("a parameter path allows eight groups and 64 bytes including the parameter".into()));
+                    }
+                }
+                let mut parameters = Vec::with_capacity(payload.parameters.len());
+                for p in payload.parameters {
+                    let expression = p.expression.or_else(|| p.value.as_ref().and_then(value_as_string_or_number)).unwrap_or_default();
+                    let group = p
+                        .group
+                        .map(|path| {
                             let cleaned: Vec<String> = path.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-                            (!cleaned.is_empty()).then_some(cleaned)
-                        });
-                        CanonicalParamRow { name: p.name, expression, unit: p.unit, comment: p.comment, favorite: p.favorite, group, tags: p.tags }
-                    })
-                    .collect();
+                            if cleaned.len() > MAX_GROUP_DEPTH {
+                                return Err(DocError::Invalid("a parameter path allows eight groups and 64 bytes including the parameter".into()));
+                            }
+                            Ok((!cleaned.is_empty()).then_some(cleaned))
+                        })
+                        .transpose()?
+                        .flatten();
+                    parameters.push(CanonicalParamRow {
+                        name: p.name,
+                        expression,
+                        unit: p.unit,
+                        comment: p.comment,
+                        favorite: p.favorite,
+                        group,
+                        group_present: true,
+                        tags: p.tags,
+                        tags_present: true,
+                    });
+                }
                 Ok(CanonicalParameterImport { source_kind: InterchangeSourceKind::StructuredV3Json, explicit_groups: payload.groups, parameters })
             }
         }
@@ -259,6 +289,88 @@ pub fn parse_import(text: &str) -> Result<CanonicalParameterImport> {
     parse_csv_import(stripped)
 }
 
+fn escape_csv_item(item: &str, sep: char) -> String {
+    let mut out = String::with_capacity(item.len());
+    for ch in item.chars() {
+        if ch == '\\' || ch == sep {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn encode_csv_list(items: &[String], sep: char, spaced: bool) -> String {
+    let joiner = if spaced { format!(" {sep} ") } else { sep.to_string() };
+    items.iter().map(|item| escape_csv_item(item, sep)).collect::<Vec<_>>().join(&joiner)
+}
+
+fn decode_csv_list(raw: &str, sep: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.peek().copied() {
+                Some(next) if next == '\\' || next == sep => {
+                    cur.push(next);
+                    chars.next();
+                }
+                _ => cur.push('\\'),
+            }
+        } else if ch == sep {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_string());
+    }
+    out
+}
+
+/// Decode a separator-delimited group path cell while rejecting excessive depth BEFORE allocating
+/// prefixes or intermediate structures.
+fn decode_csv_group_path(raw: &str, max_segments: usize) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = raw.chars().peekable();
+    let push_seg = |cur: &mut String, out: &mut Vec<String>| -> Result<()> {
+        let trimmed = cur.trim();
+        if !trimmed.is_empty() {
+            if out.len() >= max_segments {
+                return Err(DocError::Invalid("a parameter path allows eight groups and 64 bytes including the parameter".into()));
+            }
+            out.push(trimmed.to_string());
+        }
+        cur.clear();
+        Ok(())
+    };
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.peek().copied() {
+                Some(next) if next == '\\' || next == '/' => {
+                    cur.push(next);
+                    chars.next();
+                }
+                _ => cur.push('\\'),
+            }
+        } else if ch == '/' {
+            push_seg(&mut cur, &mut out)?;
+        } else {
+            cur.push(ch);
+        }
+    }
+    push_seg(&mut cur, &mut out)?;
+    Ok(out)
+}
+
 fn parse_csv_import(text: &str) -> Result<CanonicalParameterImport> {
     let mut records = crate::params::split_csv(text, '\n');
     let header = crate::params::csv_fields(records.next().unwrap_or_default())?;
@@ -266,13 +378,38 @@ fn parse_csv_import(text: &str) -> Result<CanonicalParameterImport> {
     let (Some(ni), Some(ei)) = (col("name"), col("expression").or_else(|| col("value"))) else {
         return Err(DocError::Invalid("the CSV needs `name` and `expression` columns".into()));
     };
-    let (ui, ci, fi, gi, ti) = (col("unit"), col("comment"), col("favorite"), col("group"), col("tags"));
+    let (ui, ci, fi, gi, ti, ki, nsi) = (col("unit"), col("comment"), col("favorite"), col("group"), col("tags"), col("kind"), col("namespace"));
     let mut parameters = Vec::new();
     let mut explicit_groups = Vec::new();
-    let mut seen_org_groups = BTreeSet::<Vec<String>>::new();
-    for record in records.filter(|r| !r.trim().is_empty()).take(MAX_PARAMS + 1) {
+    let mut seen_groups = BTreeSet::<Vec<String>>::new();
+    for record in records.filter(|r| !r.trim().is_empty()).take(MAX_PARAMS * 2 + 1) {
         let c = crate::params::csv_fields(record)?;
         let get = |i: Option<usize>| i.and_then(|idx| c.get(idx)).map(|s| s.trim().to_string());
+        let kind = get(ki).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+        if kind == "group" {
+            let name = get(Some(ni)).unwrap_or_default();
+            let parent_path = match gi.and_then(|idx| c.get(idx)) {
+                Some(raw) if !raw.trim().is_empty() => decode_csv_group_path(raw, MAX_GROUP_DEPTH - 1)?,
+                _ => Vec::new(),
+            };
+            let namespace = match nsi.and_then(|idx| c.get(idx)).map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+                Some("true") => true,
+                Some("false") | Some("") | None => false,
+                Some(other) => return Err(DocError::Invalid(format!("invalid CSV group `namespace` value `{other}`"))),
+            };
+            let mut full = parent_path.clone();
+            full.push(name.clone());
+            if seen_groups.insert(full) {
+                explicit_groups.push(InterchangeGroup { name, parent_path, namespace });
+                if explicit_groups.len() > MAX_PARAMS {
+                    return Err(DocError::Invalid("too many parameter groups".into()));
+                }
+            }
+            continue;
+        }
+        if !kind.is_empty() && kind != "param" {
+            return Err(DocError::Invalid(format!("unknown CSV row kind `{kind}`")));
+        }
         let name = get(Some(ni)).unwrap_or_default();
         let expression = get(Some(ei)).unwrap_or_default();
         let unit = get(ui);
@@ -282,34 +419,43 @@ fn parse_csv_import(text: &str) -> Result<CanonicalParameterImport> {
             "false" => Some(false),
             _ => None,
         });
-        let group = gi.and_then(|idx| c.get(idx)).and_then(|raw| {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return None;
+        let group = match gi.and_then(|idx| c.get(idx)) {
+            Some(raw) if !raw.trim().is_empty() => {
+                let segs = decode_csv_group_path(raw, MAX_GROUP_DEPTH)?;
+                (!segs.is_empty()).then_some(segs)
             }
-            let segs: Vec<String> = trimmed.split(" / ").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-            (!segs.is_empty()).then_some(segs)
-        });
+            _ => None,
+        };
         if let Some(path) = &group
             && !name.contains('.')
         {
             for depth in 1..=path.len() {
                 let prefix = path[..depth].to_vec();
-                if seen_org_groups.insert(prefix.clone())
+                if seen_groups.insert(prefix.clone())
                     && let Some((last, parent)) = prefix.split_last()
                 {
                     explicit_groups.push(InterchangeGroup { name: last.clone(), parent_path: parent.to_vec(), namespace: false });
+                    if explicit_groups.len() > MAX_PARAMS {
+                        return Err(DocError::Invalid("too many parameter groups".into()));
+                    }
                 }
             }
         }
-        let tags = ti
-            .and_then(|idx| c.get(idx))
-            .map(|raw| raw.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>())
-            .unwrap_or_default();
-        parameters.push(CanonicalParamRow { name, expression, unit, comment, favorite, group, tags });
-    }
-    if parameters.len() > MAX_PARAMS {
-        return Err(DocError::Invalid("too many parameters".into()));
+        let tags = ti.and_then(|idx| c.get(idx)).map(|raw| decode_csv_list(raw, ';')).unwrap_or_default();
+        parameters.push(CanonicalParamRow {
+            name,
+            expression,
+            unit,
+            comment,
+            favorite,
+            group,
+            group_present: gi.is_some(),
+            tags,
+            tags_present: ti.is_some(),
+        });
+        if parameters.len() > MAX_PARAMS {
+            return Err(DocError::Invalid("too many parameters".into()));
+        }
     }
     Ok(CanonicalParameterImport { source_kind: InterchangeSourceKind::Csv, explicit_groups, parameters })
 }
@@ -405,7 +551,14 @@ pub fn inspect_import(doc: &Document, text: &str) -> Result<ImportPreview> {
     validate_path_collisions(doc, &canonical, infer)?;
     let mut missing_namespace_paths = Vec::new();
     if infer {
-        let existing_ns = doc.user_parameter_groups.namespaces()?;
+        let mut declared_ns: BTreeSet<String> = doc.user_parameter_groups.namespaces()?.into_keys().collect();
+        for g in &canonical.explicit_groups {
+            if g.namespace {
+                let mut full = g.parent_path.clone();
+                full.push(g.name.trim().to_string());
+                declared_ns.insert(full.join("."));
+            }
+        }
         let mut seen = BTreeSet::new();
         for row in &canonical.parameters {
             if !row.name.contains('.') {
@@ -413,7 +566,7 @@ pub fn inspect_import(doc: &Document, text: &str) -> Result<ImportPreview> {
             }
             for chain in dotted_namespace_chains(&row.name)? {
                 let path = chain.join(".");
-                if !existing_ns.contains_key(&path) && seen.insert(path.clone()) {
+                if !declared_ns.contains(&path) && seen.insert(path.clone()) {
                     missing_namespace_paths.push(path);
                 }
             }
@@ -484,6 +637,40 @@ fn group_segment_path(doc: &Document, id: u64) -> Option<Vec<String>> {
     (!segs.is_empty()).then_some(segs)
 }
 
+/// Restore sibling order declared in `explicit_groups` for any existing or newly hydrated groups
+/// sharing the same parent.
+fn apply_explicit_group_order(doc: &mut Document, groups: &[InterchangeGroup]) -> Result<()> {
+    let mut by_parent: BTreeMap<Option<u64>, Vec<u64>> = BTreeMap::new();
+    for g in groups {
+        let mut full = g.parent_path.clone();
+        full.push(g.name.trim().to_string());
+        if let Some(id) = find_group_by_path(doc, &full) {
+            let parent_id = if g.parent_path.is_empty() { None } else { find_group_by_path(doc, &g.parent_path) };
+            let list = by_parent.entry(parent_id).or_default();
+            if !list.contains(&id) {
+                list.push(id);
+            }
+        }
+    }
+    for (parent_id, desired) in by_parent {
+        if desired.len() < 2 {
+            continue;
+        }
+        for pair in desired.windows(2) {
+            let (prev, next) = (pair[0], pair[1]);
+            let siblings: Vec<u64> = doc.user_parameter_groups.groups().iter().filter(|g| g.parent == parent_id).map(|g| g.id).collect();
+            let pos_prev = siblings.iter().position(|&x| x == prev);
+            let pos_next = siblings.iter().position(|&x| x == next);
+            if let (Some(pp), Some(pn)) = (pos_prev, pos_next)
+                && pn != pp + 1
+            {
+                doc.reorder_user_parameter_group(next, prev, true)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Document {
     /// Import user parameters (CSV, legacy flat JSON array, or Generation 3 structured JSON)
     /// atomically under `options`. Any validation, group, expression, or timeline error leaves
@@ -500,10 +687,12 @@ impl Document {
         let mut preexisting_orphans = next.orphaned_qualified_parameters();
         let mut created_groups = Vec::new();
 
-        // 1. Hydrate explicit groups declared by StructuredV3 or CSV `group` column.
+        // 1. Hydrate explicit groups declared by StructuredV3 or structured CSV, then restore
+        // declared sibling order.
         for g in &canonical.explicit_groups {
             ensure_group(&mut next, &g.parent_path, &g.name, g.namespace, &mut created_groups)?;
         }
+        apply_explicit_group_order(&mut next, &canonical.explicit_groups)?;
 
         // 2. When explicitly opted in, hydrate missing namespace chains inferred from dotted names.
         if infer_dotted {
@@ -582,15 +771,12 @@ impl Document {
                         find_group_by_path(&next, path).ok_or_else(|| DocError::Unknown(format!("parameter group `{}`", path.join(" / "))))?;
                     next.assign_user_parameter_group(&row.name, Some(target_id))?;
                 }
-            } else if canonical.source_kind == InterchangeSourceKind::StructuredV3Json
-                && !row.name.contains('.')
-                && next.is_groupable_parameter(&row.name)
-            {
+            } else if row.group_present && !row.name.contains('.') && next.is_groupable_parameter(&row.name) {
                 next.assign_user_parameter_group(&row.name, None)?;
             }
             if !row.tags.is_empty() {
                 next.set_param_tags(&row.name, &row.tags)?;
-            } else if canonical.source_kind == InterchangeSourceKind::StructuredV3Json {
+            } else if row.tags_present {
                 next.set_param_tags(&row.name, &[])?;
             }
         }
@@ -642,8 +828,8 @@ impl Document {
                 expression: Some(expression),
                 value,
                 unit: Some(r.unit),
-                comment: (!r.comment.is_empty()).then_some(r.comment),
-                favorite: r.favorite.then_some(true),
+                comment: Some(r.comment),
+                favorite: Some(r.favorite),
                 group,
                 tags,
             });
@@ -652,11 +838,22 @@ impl Document {
         serde_json::to_string_pretty(&payload).map_err(|e| DocError::Invalid(format!("parameters JSON: {e}")))
     }
 
-    /// Export user parameters as CSV including `group` and `tags` columns while preserving full
-    /// formula-injection safety via [`crate::csv::field`].
+    /// Export user parameters as lossless structured CSV carrying explicit group records
+    /// (preserving empty groups, `namespace` flags, and sibling order), reversible list encoding
+    /// for `group` paths and `tags`, and full formula-injection safety via [`crate::csv::field`].
     pub fn export_params_structured_csv(&self) -> String {
         let q = crate::csv::field;
-        let mut out = String::from("name,unit,expression,value,comment,favorite,group,tags\n");
+        let mut out = String::from("name,unit,expression,value,comment,favorite,group,tags,kind,namespace\n");
+        let tree = self.user_parameter_groups.tree().unwrap_or_default();
+        let mut paths_by_id: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+        for (group, _, _) in tree {
+            let parent_path = group.parent.and_then(|pid| paths_by_id.get(&pid).cloned()).unwrap_or_default();
+            let mut full = parent_path.clone();
+            full.push(group.name.clone());
+            paths_by_id.insert(group.id, full);
+            let encoded_parent = encode_csv_list(&parent_path, '/', true);
+            out += &format!("{},,,,,,{},,group,{}\n", q(&group.name), q(&encoded_parent), group.namespace);
+        }
         for r in self.param_rows().into_iter().filter(|r| r.source == "user") {
             let expression = self.text_param(&r.name).map_or_else(|| r.expression.clone(), |p| crate::text_params::exported(&p.text, p.built));
             let group = if r.name.contains('.') {
@@ -665,12 +862,12 @@ impl Document {
                 self.user_parameter_groups
                     .membership(&r.name)
                     .and_then(|gid| group_segment_path(self, gid))
-                    .map(|segs| segs.join(" / "))
+                    .map(|segs| encode_csv_list(&segs, '/', true))
                     .unwrap_or_default()
             };
-            let tags = self.parameter_tags.get(&r.name).join(";");
+            let tags = encode_csv_list(self.parameter_tags.get(&r.name), ';', false);
             out += &format!(
-                "{},{},{},{},{},{},{},{}\n",
+                "{},{},{},{},{},{},{},{},param,\n",
                 q(&r.name),
                 q(&r.unit),
                 q(&expression),
@@ -860,25 +1057,92 @@ mod tests {
     }
 
     #[test]
-    fn structured_csv_round_trip_preserves_organizational_groups_and_favorites() {
+    fn structured_csv_round_trip_preserves_groups_namespaces_order_empty_groups_and_special_chars() {
         let mut doc = Document::new("csv");
-        let enc = doc.create_parameter_group("Enclosure", None, false).unwrap().id;
-        let sub = doc.create_parameter_group("Fasteners", Some(enc), false).unwrap().id;
+        let enc = doc.create_parameter_group("Enclosure / Case", None, false).unwrap().id;
+        let sub = doc.create_parameter_group("Fasteners\\M3", Some(enc), false).unwrap().id;
+        let servo = doc.create_parameter_group("servo", None, true).unwrap().id;
+        let _mount = doc.create_parameter_group("mounting", Some(servo), true).unwrap().id;
+        let empty = doc.create_parameter_group("Thermal", None, false).unwrap().id;
+        // Reorder root siblings to [Thermal, servo, Enclosure / Case] to verify sibling order survives CSV round-trip.
+        doc.reorder_user_parameter_group(empty, enc, false).unwrap();
+        doc.reorder_user_parameter_group(servo, empty, true).unwrap();
         doc.add_user_param("bolt", "3 mm", Some("mm"), Some("M3")).unwrap();
         doc.assign_user_parameter_group("bolt", Some(sub)).unwrap();
         doc.set_favorite("bolt", true).unwrap();
-        doc.set_param_tags("bolt", &["Critical".into(), "Mechanical".into()]).unwrap();
+        doc.set_param_tags("bolt", &["Safety;Critical".into(), "Mechanical".into(), "A\\B".into()]).unwrap();
+        doc.add_user_param("servo.width", "25 mm", Some("mm"), None).unwrap();
+        doc.add_user_param("servo.mounting.hole", "3.8 mm", Some("mm"), None).unwrap();
 
         let csv = doc.export_params_structured_csv();
-        assert!(csv.starts_with("name,unit,expression,value,comment,favorite,group,tags\n"));
+        assert!(csv.starts_with("name,unit,expression,value,comment,favorite,group,tags,kind,namespace\n"));
 
         let mut fresh = Document::new("csv");
+        let preview = inspect_import(&fresh, &csv).unwrap();
+        assert!(preview.missing_namespace_paths.is_empty(), "structured CSV declares namespaces explicitly");
         let out = fresh.import_params_with_options(&csv, ImportOptions::default()).unwrap();
-        assert_eq!(out.created_groups, vec!["Enclosure", "Enclosure / Fasteners"]);
+        assert_eq!(out.created_groups.len(), 5);
         assert!(fresh.favorites.contains("bolt"));
-        assert_eq!(fresh.parameter_tags.get("bolt"), &["Critical", "Mechanical"]);
+        assert_eq!(fresh.parameter_tags.get("bolt"), &["A\\B", "Mechanical", "Safety;Critical"]);
+        let roots: Vec<&str> = fresh.user_parameter_groups.groups().iter().filter(|g| g.parent.is_none()).map(|g| g.name.as_str()).collect();
+        assert_eq!(roots, vec!["Thermal", "servo", "Enclosure / Case"]);
         let gid = fresh.user_parameter_groups.membership("bolt").unwrap();
-        assert_eq!(fresh.user_parameter_groups.group(gid).unwrap().name, "Fasteners");
+        assert_eq!(fresh.user_parameter_groups.group(gid).unwrap().name, "Fasteners\\M3");
+        let parent_id = fresh.user_parameter_groups.group(gid).unwrap().parent.unwrap();
+        assert_eq!(fresh.user_parameter_groups.group(parent_id).unwrap().name, "Enclosure / Case");
         assert_eq!(fresh.export_params_structured_csv(), csv);
+    }
+
+    #[test]
+    fn csv_rejects_excessive_group_depth_and_honors_explicitly_empty_group_and_tags_cells() {
+        let mut doc = Document::new("csv-guards");
+        let deep = vec!["A"; 2000].join(" / ");
+        let hostile = format!("name,expression,group\nw,10 mm,\"{deep}\"\n");
+        let err = inspect_import(&doc, &hostile).unwrap_err().to_string();
+        assert!(err.contains("eight groups"), "{err}");
+
+        let enc = doc.create_parameter_group("Enclosure", None, false).unwrap().id;
+        doc.add_user_param("w", "10 mm", Some("mm"), Some("old comment")).unwrap();
+        doc.assign_user_parameter_group("w", Some(enc)).unwrap();
+        doc.set_favorite("w", true).unwrap();
+        doc.set_param_tags("w", &["Critical".into()]).unwrap();
+
+        // Legacy CSV omitting group & tags columns preserves existing assignments.
+        let legacy_csv = "name,expression\nw,12 mm\n";
+        doc.import_params_with_options(legacy_csv, ImportOptions::default()).unwrap();
+        assert_eq!(doc.user_parameter_groups.membership("w"), Some(enc));
+        assert_eq!(doc.parameter_tags.get("w"), &["Critical"]);
+
+        // Structured CSV with explicitly empty group & tags cells clears both.
+        let clear_csv = "name,expression,group,tags\nw,14 mm,,\n";
+        doc.import_params_with_options(clear_csv, ImportOptions::default()).unwrap();
+        assert_eq!(doc.user_parameter_groups.membership("w"), None);
+        assert!(doc.parameter_tags.get("w").is_empty());
+    }
+
+    #[test]
+    fn structured_json_writes_empty_comment_and_false_favorite_to_clear_on_reimport() {
+        let mut src = Document::new("src");
+        src.add_user_param("w", "10 mm", Some("mm"), None).unwrap();
+        let exported = src.export_params_structured_json().unwrap();
+
+        let mut dst = Document::new("dst");
+        dst.add_user_param("w", "20 mm", Some("mm"), Some("stale comment")).unwrap();
+        dst.set_favorite("w", true).unwrap();
+        dst.import_params_with_options(&exported, ImportOptions::default()).unwrap();
+        assert_eq!(dst.param("w").unwrap().comment, "");
+        assert!(!dst.favorites.contains("w"));
+
+        // Externally authored partial JSON omitting comment/favorite still preserves existing metadata.
+        dst.change_param("w", "20 mm", None, Some("keep me")).unwrap();
+        dst.set_favorite("w", true).unwrap();
+        let partial = json!({
+            "schema": STRUCTURED_SCHEMA_V3,
+            "parameters": [{"name": "w", "expression": "22 mm"}]
+        })
+        .to_string();
+        dst.import_params_with_options(&partial, ImportOptions::default()).unwrap();
+        assert_eq!(dst.param("w").unwrap().comment, "keep me");
+        assert!(dst.favorites.contains("w"));
     }
 }

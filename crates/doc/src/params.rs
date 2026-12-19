@@ -261,21 +261,31 @@ impl Document {
         let mut next = self.clone();
         let sk = next.sketch_mut(sketch_id)?;
         let mut found = false;
+        let mut old_name = None;
         if let Some(c) = sk.constraints.iter_mut().find(|c| c.id == constraint_id) {
             if !c.driven || !c.kind.is_dimension() {
                 return Err(DocError::Invalid(format!("`{constraint_id}` is not a driven dimension")));
             }
+            old_name = c.driven_param.clone();
             c.driven_param = name.map(str::to_string);
             found = true;
         } else if let Some(c) = sk.wire_constraints.iter_mut().find(|c| c.id == constraint_id) {
             if !c.driven || !c.kind.is_dimension() {
                 return Err(DocError::Invalid(format!("`{constraint_id}` is not a driven dimension")));
             }
+            old_name = c.driven_param.clone();
             c.driven_param = name.map(str::to_string);
             found = true;
         }
         if !found {
             return Err(DocError::Unknown(format!("constraint `{constraint_id}`")));
+        }
+        if let Some(old) = old_name.as_deref() {
+            match name {
+                Some(new) if new != old => next.parameter_tags.rekey_params(&|k| (k == old).then_some(new)),
+                None => next.parameter_tags.remove_param(old),
+                _ => {}
+            }
         }
         next.check_driven_timeline()?;
         *self = next;

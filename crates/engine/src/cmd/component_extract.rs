@@ -239,6 +239,7 @@ fn prune_params(doc: &mut Document) {
         .map(|p| p.name.clone())
         .chain(doc.text_params.iter().map(|p| p.name.clone()))
         .chain(doc.features.iter().flat_map(|f| f.param_names.clone()))
+        .chain(doc.driven_params().into_iter().map(|d| d.name))
         .collect();
     doc.user_parameter_groups.retain_members(&names);
     doc.parameter_tags.retain_params(&names);
