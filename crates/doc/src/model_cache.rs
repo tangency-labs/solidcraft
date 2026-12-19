@@ -20,12 +20,6 @@ pub struct SavedModel {
     pub bodies: Vec<Body>,
 }
 
-/// Old Press Pull records can hold a joined solid with an obsolete flat.
-/// Restrict migration to joins from projected faces that actually warned.
-fn warned_face_join(kind: &FeatureKind) -> bool {
-    matches!(kind, FeatureKind::Extrude { operation: Operation::Join, profiles: ProfileSel::LinkedFaces { .. }, thin: None, .. })
-}
-
 /// Records refer to these at most.
 const MAX_ITEMS: usize = 1_000_000;
 /// Bodies, sketches, surface sheets, sketch keys, named face points and pattern slots all states
@@ -1035,10 +1029,6 @@ impl Model {
                 }
                 if let Some(w) = &r.warning {
                     f["warning"] = json!(w);
-                    // Unsupported joins can still warn. Do not retry those on every open.
-                    if warned_face_join(&feature.kind) {
-                        f["sheet_rim_joins"] = json!(true);
-                    }
                 }
                 if let Some(report) = &r.import_report {
                     f["import_report"] = serde_json::to_value(report.as_ref()).map_err(|e| kernel::KernelError::Invalid(e.to_string()))?;
@@ -2131,7 +2121,6 @@ impl Model {
         let feature_components = super::FeatureComponents::new(doc);
         let component_digests = super::ComponentDigests::of(doc);
         let mut pass1_component_keys = HashMap::new();
-        let mut replay_sheet_join = false;
         let mut any_errored = false;
         let mut skipped_matches_doc = true;
         for (i, (f, r)) in doc.features.iter().zip(features).enumerate() {
@@ -2215,22 +2204,6 @@ impl Model {
             {
                 sync_adopted_feature_bodies(f, &before, &mut known_feature_bodies, st);
             }
-            // Keep the prefix, including the linked sketch. Recompute from the
-            // old join so later cached states cannot put the stale sheet back.
-            // A thinned record may have no intermediate state to inspect.
-            // On a cross-build open the window compares the new evaluation
-            // with the saved bodies. Preserve that baseline until Recheck.
-            if fingerprints_match
-                && !replay_sheet_join
-                && !errored
-                && r.get("warning").is_some()
-                && warned_face_join(&f.kind)
-                && r.get("sheet_rim_joins").and_then(Json::as_bool) != Some(true)
-                && state.as_ref().is_none_or(|st| st.surface_sheets.iter().any(|s| s.altered_by.as_deref() == Some(f.name.as_str())))
-            {
-                replay_sheet_join = true;
-            }
-            let state = state.filter(|_| !replay_sheet_join);
             if exact
                 && pose_only(f)
                 && let Some(pose) = r.get("pose").map(unhex).transpose()?

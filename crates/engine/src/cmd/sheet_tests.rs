@@ -10180,37 +10180,39 @@ fn press_pull_extends_the_blank_and_the_dxf() {
     assert!((area - grown_area).abs() < 1e-5 && (solid - grown_solid).abs() < 1e-5);
 }
 
-/// Simulate the old saved state of a rim Join, including its refusal to
-/// export. Only the join needs to run again. The resaved state opens directly.
+/// A saved rim Join used to keep the unextended sheet and refuse export.
+/// The old key triggers the usual rebuild. The resaved state opens directly.
 #[test]
 fn press_pull_replays_a_stale_flat_from_the_warned_join() {
     use solidcraft_doc::Model;
     let mut s = Session::default();
     base(&mut s, 100.0, 60.0);
+    let mut old = serde_json::to_value(&s.model.state().surface_sheets[0]).unwrap();
     run(&mut s, "solid.press_pull", json!({"body":"Body1","face":[0,30,1.25],"distance":8}));
+    old["altered_by"] = json!(s.doc.features.last().unwrap().name);
     let mut cache = s.model.saved(&s.doc).unwrap();
     let last = cache.records["features"].as_array_mut().unwrap().last_mut().unwrap();
     let state = last["state"].as_u64().unwrap() as usize;
     last["warning"] = json!("obsolete sheet");
-    last.as_object_mut().unwrap().remove("sheet_rim_joins");
     let sheet = cache.records["states"][state]["surface_sheets"][0].as_u64().unwrap() as usize;
-    cache.records["surface_sheets"][sheet]["altered_by"] = json!(s.doc.features.last().unwrap().name);
+    cache.records["surface_sheets"][sheet] = old;
+    // A warning alone never invalidates a result. Simulate the old key.
+    assert_eq!(Model::adopt(&s.doc, &cache).unwrap().last_recomputed, 0);
+    cache.records["features"].as_array_mut().unwrap().last_mut().unwrap()["fingerprint"] = json!("0000000000000000");
+    assert!(Model::adopt(&s.doc, &cache).is_err());
     // The saved model from another build remains available for comparison.
     let shown = Model::adopt_from_another_build(&s.doc, &cache).unwrap();
     assert_eq!(shown.last_recomputed, 0);
     assert!(shown.state().surface_sheets[0].flat_matches_body().is_err());
-    let restored = Model::adopt(&s.doc, &cache).unwrap();
-    assert_eq!(restored.last_recomputed, 1);
-    let state = restored.state();
-    let sheet = state.surface_sheets.first().unwrap();
-    sheet.flat_matches_body().unwrap();
-    assert!((sheet.regions.iter().map(|r| r.area()).sum::<f64>() - 108.0 * 60.0).abs() < 1e-6);
-    let resaved = restored.saved(&s.doc).unwrap();
-    assert_eq!(Model::adopt(&s.doc, &resaved).unwrap().last_recomputed, 0);
+    let mut restored = Session::opened((*s.doc).clone(), Some(&cache));
+    assert!((flat_area(&flat(&mut restored)) - 108.0 * 60.0).abs() < 1e-6);
+    run(&mut restored, "sheet.export_dxf", json!({}));
+    let resaved = restored.model.saved(&restored.doc).unwrap();
+    assert_eq!(Model::adopt(&restored.doc, &resaved).unwrap().last_recomputed, 0);
 }
 
-/// Thickening a broad skin is still unsupported. Another sheet can be
-/// worked on independently without clearing the first sheet's export guard.
+/// Thickening a broad skin is still unsupported. A rim join on a second
+/// sheet extends its flat without clearing the first sheet's export guard.
 #[test]
 fn press_pull_on_a_skin_keeps_the_refusal_local_to_its_sheet() {
     let mut s = Session::default();
@@ -10218,7 +10220,10 @@ fn press_pull_on_a_skin_keeps_the_refusal_local_to_its_sheet() {
     rectangle_tool(&mut s, "Other", [160.0, 0.0], [260.0, 60.0]);
     run(&mut s, "sheet.flange", json!({"sketch":"Other"}));
     run(&mut s, "solid.press_pull", json!({"body":"Body1","face":[50,30,2.5],"distance":1}));
-    run(&mut s, "sheet.flange", json!({"body":"Body2","edges":[[210,0,2.5]],"height":20}));
+    assert!(s.execute("sheet.export_dxf", &json!({"body":"Body1"})).is_err());
+    run(&mut s, "solid.press_pull", json!({"body":"Body2","face":[260,30,1.25],"distance":8}));
+    let other = run(&mut s, "sheet.flat_pattern", json!({"body":"Body2"}));
+    assert!((flat_area(&other) - 108.0 * 60.0).abs() < 1e-6);
     assert!(s.execute("sheet.export_dxf", &json!({"body":"Body1"})).is_err());
     assert!(s.execute("sheet.export_dxf", &json!({"body":"Body2"})).is_ok());
     let cache = s.model.saved(&s.doc).unwrap();

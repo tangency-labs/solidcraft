@@ -3406,12 +3406,13 @@ pub(super) fn surface_sheet_join(
         let Some(mb) = st.body(&sk.body).filter(|mb| takes_part(f, targets, mb)) else { continue };
         // An in-place Move or Align remakes the solid without carrying the
         // sheet's panel frames. Its outline can still match while a hole has
-        // moved. Keep the ordinary solid join in that case.
-        if rim_candidate && mb.sketch_frames.is_none() {
+        // moved. A scaled sheet or one marked by an earlier unsupported
+        // edit would also lose that change if rebuilt from its outline.
+        if rim_candidate && (mb.sketch_frames.is_none() || sk.altered_by.is_some() || sk.scaled.is_some()) {
             continue;
         }
         let Some((panels, _)) = sk.pieces_in_space() else { continue };
-        if rim_candidate && sk.altered_by.is_none() && sk.scaled.is_none() {
+        if rim_candidate {
             let local = match tool_frame(&sk.body) {
                 Some(m) => placed_plane(&m, &plane)?,
                 None => plane,

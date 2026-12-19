@@ -4771,6 +4771,15 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // These paths can save SMLib bodies without a kernel result-family tag.
         "smlib-plane-record-21927".hash(&mut h);
     }
+    if let FeatureKind::Extrude { operation: Operation::Join, profiles: ProfileSel::LinkedFaces { links }, thin: None, extent, .. } = &f.kind
+        && !links.is_empty()
+        && extent.taper.is_none()
+        && extent.taper2.is_none()
+    {
+        // A saved Press Pull on a sheet rim could extend only the solid. Rebuild linked face
+        // joins once so the panel outline and its flat grow with the solid (#4713).
+        "sheet-rim-join-4713".hash(&mut h);
+    }
     if let FeatureKind::Extrude { thin: Some(_), extent, .. } = &f.kind
         && extent.taper.is_some()
     {
@@ -14428,13 +14437,11 @@ fn track_altered_sheets(before: &ModelState, after: &mut ModelState, f: &Feature
     // Every feature comes here: a sheet is changed (copied, when another state shares it) only
     // when its mark is cleared.
     for i in 0..after.surface_sheets.len() {
-        let Some(sk) = after.surface_sheets.get(i).filter(|s| s.altered_by.is_some()) else { continue };
+        let Some(sk) = after.surface_sheets.get(i) else { continue };
         let Some(old) = before.surface_sheets.iter().find(|s| s.body == sk.body) else { continue };
-        // An unrelated sheet feature (or a mark alone) cannot have restored
-        // this body's missing flat. Keep the guard until the body is rebuilt.
         if old.altered_by.is_some()
             && (f.kind.is_sheet() || old.sheet != sk.sheet)
-            && before.body(&sk.body).zip(after.body(&sk.body)).is_some_and(|(a, b)| !a.body.same_shape(&b.body))
+            && sk.altered_by.is_some()
             && let Some(sk) = after.surface_sheets.get_mut(i)
             && let Some(lost) = sk.altered_by.take()
         {
@@ -39621,6 +39628,39 @@ mod fingerprint_tests {
         1i8.hash(&mut h);
         0i8.hash(&mut h);
         assert_eq!(fingerprint(&doc, 0, &f, &length, false, &steps), h.finish());
+    }
+
+    #[test]
+    fn press_pull_only_changes_the_key_of_untapered_linked_face_joins() {
+        let changed = |operation, profiles, taper| {
+            let mut doc = Document::new("face extrude");
+            let mut extent: crate::Extent = serde_json::from_value(serde_json::json!({"distance": "8"})).unwrap();
+            extent.taper = taper;
+            let kind = FeatureKind::Extrude {
+                sketch: crate::SketchId(1),
+                profiles,
+                extent,
+                operation,
+                thin: None,
+                targets: Vec::new(),
+                target_features: Vec::new(),
+            };
+            let id = doc.add_feature(kind, None).unwrap();
+            let f = doc.feature(id).unwrap();
+            let steps = ImportDigests::default();
+            // Before #4713 an extrude with literal inputs ended its hash at the feature text.
+            let mut old = std::collections::hash_map::DefaultHasher::new();
+            0u64.hash(&mut old);
+            false.hash(&mut old);
+            None::<u64>.hash(&mut old);
+            feature_json(f, &steps).hash(&mut old);
+            fingerprint(&doc, 0, f, &BTreeMap::new(), false, &steps) != old.finish()
+        };
+        let linked = || ProfileSel::LinkedFaces { links: vec!["rim".into()] };
+        assert!(changed(Operation::Join, linked(), None));
+        assert!(!changed(Operation::Join, linked(), Some("5".into())));
+        assert!(!changed(Operation::Cut, linked(), None));
+        assert!(!changed(Operation::Join, ProfileSel::All, None));
     }
 
     /// An evaluator's fingerprint texts are shared with its copies and go with them; the texts of
