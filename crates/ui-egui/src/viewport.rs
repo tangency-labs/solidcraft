@@ -116,6 +116,7 @@ pub(crate) struct ViewScenes {
     hl_slot: SceneSlot,
     hl_key: u64,
     hl_blocks: std::sync::Mutex<std::collections::HashSet<u64>>,
+    hl_made: u64,
     hover_body: Option<String>,
     scene_target: Option<u64>,
     drag: Option<drag_layer::DragLayer>,
@@ -180,6 +181,7 @@ impl ViewScenes {
         std::mem::swap(&mut self.wireframe, &mut vp.wireframe);
         std::mem::swap(&mut self.hl_slot, &mut vp.hl_slot);
         std::mem::swap(&mut self.hl_blocks, &mut vp.hl_blocks);
+        std::mem::swap(&mut self.hl_made, &mut vp.hl_made);
         std::mem::swap(&mut self.hl_key, &mut vp.hl_key);
         std::mem::swap(&mut self.hover_body, &mut vp.hover_body);
         std::mem::swap(&mut self.scene_target, &mut vp.scene_target);
@@ -438,9 +440,13 @@ pub struct ViewportState {
     failed_sketches: std::sync::Mutex<FailedSketches>,
     pub(crate) hl_slot: SceneSlot,
     pub(crate) hl_key: u64,
-    /// The model blocks the highlight drew whole bodies from, by key: one of them rebuilt
-    /// ([`patch_blocks`]) builds the highlight again.
+    /// The model blocks the highlight drew whole bodies from, by key ([`lit_blocks`]): one of them
+    /// rebuilt ([`patch_blocks`]) builds the highlight again.
     hl_blocks: std::sync::Mutex<std::collections::HashSet<u64>>,
+    /// How many times [`patch_blocks`] rebuilt a block the highlight drew from. The scene's key is
+    /// the same for every slice of one camera move, so this is what gives the highlight built again
+    /// a key the renderer does not hold yet.
+    hl_made: u64,
     /// Browser/timeline body feedback, independent of the camera and reference widget scale.
     hover_block: std::sync::Mutex<Option<HoverBlock>>,
     /// A component's Move triad drag drawn as a layer of its own (`viewport_drag_layer.rs`),
@@ -2197,8 +2203,9 @@ pub(crate) fn ao_settled(app: &SolveApp, ctx: &egui::Context) -> bool {
         && !coarse_motion_scale(app)
         && (!crate::safe_graphics::ambient_occlusion(app) || app.ui.visual_style == 2)
         && !draws_instanced_edges(app);
-    // Sketches kept from an earlier view while the camera moved are drawn for this one first.
-    !sketch_scene_held(app) && (fine_already || ctx.input(|i| i.time) - app.viewport.ss_view.1 >= SS_SETTLE)
+    // Sketches kept from an earlier view while the camera moved are drawn for this one first, and so
+    // are the model's blocks: those left to rebuild still have the edges of the view before.
+    !sketch_scene_held(app) && !patch_pending(app) && (fine_already || ctx.input(|i| i.time) - app.viewport.ss_view.1 >= SS_SETTLE)
 }
 
 /// Whether the visual style draws placements' edges from their shared edges, whose level
@@ -4024,6 +4031,7 @@ fn patch_blocks(app: &mut SolveApp, published: &mut PublishedBlocks, key: u64) -
     // The highlight drew a rebuilt block's old key: it is built again, its cached feedback too.
     if lit {
         app.viewport.hl_key = 0;
+        app.viewport.hl_made += 1;
         if let Ok(mut cached) = app.viewport.hover_block.lock() {
             *cached = None;
         }
@@ -10095,10 +10103,40 @@ fn shown_route_lines(app: &SolveApp) -> std::borrow::Cow<'_, [(String, Vec<Vec3>
     std::borrow::Cow::Owned(app.session.shown_routes())
 }
 
+/// The model scene's blocks the highlight `hl` draws whole bodies from, by key: the runs it tints,
+/// the vertices it draws again in its own palette (see-through bodies) and the edges it lights. The
+/// renderer draws none of them from a block that has been replaced.
+fn lit_blocks(hl: &GpuScene) -> std::collections::HashSet<u64> {
+    let tris = hl.hover_blocks.iter().chain(&hl.selected_blocks).chain(&hl.recoloured).map(|t| t.block);
+    tris.chain(hl.lit_edges.iter().map(|e| e.block)).collect()
+}
+
+/// Build the highlight over the model scene keyed `model_key` and hand it to the renderer, when it
+/// is not the one it has.
+fn refresh_highlight(app: &mut SolveApp, model_key: u64, proj: Proj) {
+    let routes = shown_route_lines(app);
+    let key = highlight_key_with_projection_and_scene(app, model_key, &routes, || proj);
+    if key == app.viewport.hl_key {
+        return;
+    }
+    let hl = build_highlight_with_projection(app, &routes, || proj);
+    drop(routes);
+    // Rebuilding one of these blocks builds it again.
+    if let Ok(mut lit) = app.viewport.hl_blocks.lock() {
+        *lit = lit_blocks(&hl);
+    }
+    app.viewport.hover_body = hl.hover_body.clone();
+    if let Ok(mut slot) = app.viewport.hl_slot.lock() {
+        *slot = Some(hl);
+    }
+    app.viewport.hl_key = key;
+}
+
 fn highlight_key_with_projection_and_scene(app: &SolveApp, model_key: u64, routes: &[(String, Vec<Vec3>)], projection: impl FnOnce() -> Proj) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let selected = highlighted_cow(app);
     highlight_geometry_key_with(app, model_key, &selected).hash(&mut h);
+    app.viewport.hl_made.hash(&mut h);
     app.viewport.ink_move.as_ref().map(|m| (&m.strokes, m.transform.map(|col| col.map(f64::to_bits)))).hash(&mut h);
     app.cam.half_height().to_bits().hash(&mut h);
     origin_sizes_key(app, &mut h);
@@ -12377,21 +12415,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         if app.viewport.wireframe.busy() {
             ui.ctx().request_repaint();
         }
-        let routes = shown_route_lines(app);
-        let hk = highlight_key_with_projection_and_scene(app, key, &routes, || proj);
-        if hk != app.viewport.hl_key {
-            let hl = build_highlight_with_projection(app, &routes, || proj);
-            // The model blocks it draws whole bodies from: rebuilding one builds it again.
-            if let Ok(mut lit) = app.viewport.hl_blocks.lock() {
-                let edges = hl.lit_edges.iter().map(|e| e.block);
-                *lit = hl.hover_blocks.iter().chain(&hl.selected_blocks).map(|t| t.block).chain(edges).collect();
-            }
-            app.viewport.hover_body = hl.hover_body.clone();
-            if let Ok(mut slot) = app.viewport.hl_slot.lock() {
-                *slot = Some(hl);
-            }
-            app.viewport.hl_key = hk;
-        }
+        refresh_highlight(app, key, proj);
         crate::frame_watch::step(app, "highlight scene");
         let ssaa = supersampling(app, ui.ctx(), paint_vp.to_f32(), size_px);
         let ao_samples = ao_samples(app, ui.ctx(), paint_vp.to_f32(), size_px);
@@ -23487,6 +23511,72 @@ mod tests {
         assert_eq!(app.viewport.key, after);
         let done = blocks(&app);
         assert!(before.iter().zip(&done).any(|(a, b)| a.0 != b.0), "the blocks were rebuilt under new keys");
+    }
+
+    /// A selected body keeps its light while a camera move's blocks are rebuilt a few a frame, its
+    /// own block in a later frame than the first: each time that block is replaced the highlight is
+    /// built again over the new one and handed over under another key, or the renderer would keep
+    /// the old one, which draws nothing from a replaced block. The same for a see-through body, which
+    /// the highlight draws again in its own palette.
+    #[test]
+    fn a_selected_body_stays_lit_while_its_block_is_patched_in_a_later_frame() {
+        for opacity in [1.0, 0.4] {
+            let mut app = row_of_cylinders(200);
+            let names: Vec<String> = app.session.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+            app.run("appearance.assign", json!({"bodies": names, "color": "#3366cc", "opacity": opacity})).unwrap();
+            app.session.selection = vec![Sel::Body { name: names.last().unwrap().clone() }];
+            let after = every_edge_step_changed(&mut app);
+            let proj = display_proj(&app);
+            // What the renderer is handed: the highlight's key and the blocks it draws from.
+            let handed = |app: &SolveApp| (app.viewport.hl_key, app.viewport.hl_slot.lock().unwrap().as_ref().map(lit_blocks).unwrap());
+            let in_scene = |app: &SolveApp| -> std::collections::HashSet<u64> {
+                app.viewport.last_scene.lock().unwrap().as_ref().unwrap().blocks.iter().map(|b| b.key).collect()
+            };
+            refresh_highlight(&mut app, after, proj);
+            let mut last = handed(&app);
+            assert!(!last.1.is_empty(), "opacity {opacity}: the selected body is lit from the model's block");
+            app.viewport.patch_budget_ms = Some(0.0);
+            let (mut frames, mut relit) = (0, Vec::new());
+            while app.viewport.key != after && frames < 100 {
+                assert!(patch_edge_steps(&mut app, after), "patched, not built");
+                refresh_highlight(&mut app, after, proj);
+                let now = handed(&app);
+                assert!(now.1.is_subset(&in_scene(&app)), "opacity {opacity}, frame {frames}: the highlight draws from a replaced block");
+                if now.1 != last.1 {
+                    assert_ne!(now.0, last.0, "opacity {opacity}, frame {frames}: the renderer keeps the highlight it has");
+                    relit.push(frames);
+                }
+                last = now;
+                frames += 1;
+            }
+            assert_eq!(app.viewport.key, after);
+            assert!(frames >= 3 && relit.iter().any(|frame| *frame > 0), "opacity {opacity}: relit after frames {relit:?} of {frames}");
+        }
+    }
+
+    /// A screenshot waits for the blocks a camera move left to rebuild: until then the picture has
+    /// the edges of two zoom levels.
+    #[test]
+    fn a_screenshot_waits_for_the_blocks_left_to_patch() {
+        let mut app = row_of_cylinders(200);
+        // Nothing else to wait for.
+        app.preferences.ambient_occlusion = false;
+        app.ui.visual_style = 1;
+        let ctx = egui::Context::default();
+        let settled = |app: &SolveApp| {
+            let mut settled = false;
+            ctx.run_ui(egui::RawInput { time: Some(100.0), ..Default::default() }, |ui| settled = ao_settled(app, ui.ctx())).textures_delta.clear();
+            settled
+        };
+        let after = every_edge_step_changed(&mut app);
+        assert!(settled(&app));
+        app.viewport.patch_budget_ms = Some(0.0);
+        assert!(patch_edge_steps(&mut app, after));
+        assert!(patch_pending(&app) && !settled(&app), "blocks are left");
+        while patch_pending(&app) {
+            assert!(patch_edge_steps(&mut app, after));
+        }
+        assert!(settled(&app));
     }
 
     /// A model edit while a camera move's blocks are being rebuilt drops the blocks left: the scene
