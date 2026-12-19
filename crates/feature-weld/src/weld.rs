@@ -293,6 +293,12 @@ pub struct WeldSettings {
     /// it read as before.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub tolerances: BTreeMap<String, f64>,
+    /// The expressions fields were given that name a parameter (#24180 W35), by field: `size.<key>`,
+    /// `spans.length_mm`, `spans.pitch_mm`, `density`, `overlap` or `root_gap`. The field holds
+    /// what its expression came to when last evaluated, and follows the parameters it names
+    /// ([`WeldSettings::followed`]). Left out of the file when empty.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub expressions: BTreeMap<String, String>,
     /// ISO 6947 position, one of [`POSITIONS`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<String>,
@@ -334,6 +340,36 @@ pub struct WeldSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub contact: Option<[usize; 2]>,
 }
+/// The fields of [`WeldSettings`] other than sizes that keep an expression (#24180 W35); a size
+/// keeps one as `size.<key>`.
+pub const EXPRESSED: [&str; 6] = ["size.<key>", "spans.length_mm", "spans.pitch_mm", "density", "overlap", "root_gap"];
+/// The longest expression a weld keeps, in bytes.
+pub const MAX_EXPRESSION_LEN: usize = 1000;
+
+/// What an expressed field's expression must evaluate to (#24180 W35); the design's expression
+/// evaluator maps it onto its own kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpressedKind {
+    /// A length in millimetres.
+    Length,
+    /// A plain number: a count or a density.
+    Number,
+}
+
+/// What an expressed field's expression evaluates to: a count or a density are plain numbers,
+/// everything else a length. `None` for a field that keeps no expression.
+fn expressed_kind(field: &str) -> Option<ExpressedKind> {
+    use ExpressedKind::{Length, Number};
+    match field.split_once('.') {
+        Some(("size", "n")) => Some(Number),
+        Some(("size", key)) => SIZE_KEYS.contains(&key).then_some(Length),
+        Some(("spans", "length_mm" | "pitch_mm")) => Some(Length),
+        None if field == "density" => Some(Number),
+        None if matches!(field, "overlap" | "root_gap") => Some(Length),
+        _ => None,
+    }
+}
+
 impl Default for WeldSettings {
     fn default() -> Self {
         Self {
@@ -375,6 +411,7 @@ impl Default for WeldSettings {
             density: None,
             overlap: None,
             tolerances: BTreeMap::new(),
+            expressions: BTreeMap::new(),
             position: None,
             quality: None,
             wps: None,
@@ -610,7 +647,35 @@ impl WeldSettings {
         {
             return Err("tolerances need known deviation keys and finite values between 0 and 100000".into());
         }
+        if self.expressions.iter().any(|(field, text)| expressed_kind(field).is_none() || text.trim().is_empty() || text.len() > MAX_EXPRESSION_LEN) {
+            return Err(format!("expressions need known fields ({}) and text of 1 to {MAX_EXPRESSION_LEN} bytes", EXPRESSED.join(", ")));
+        }
         Ok(())
+    }
+
+    /// These settings with each expressed field ([`WeldSettings::expressions`]) set to what `eval`
+    /// makes of its expression now (#24180 W35). `None` when nothing changes, or when an
+    /// expression does not evaluate, names a field the weld does not have, or the new values are
+    /// not valid settings: the weld then keeps the numbers it has.
+    pub fn followed(&self, eval: impl Fn(&str, ExpressedKind) -> Option<f64>) -> Option<WeldSettings> {
+        if self.expressions.is_empty() {
+            return None;
+        }
+        let mut next = self.clone();
+        for (field, text) in &self.expressions {
+            let value = eval(text, expressed_kind(field)?)?;
+            let slot = match field.split_once('.') {
+                Some(("size", key)) => next.size.get_mut(key)?,
+                Some(("spans", "length_mm")) => &mut next.spans.as_mut()?.length_mm,
+                Some(("spans", "pitch_mm")) => &mut next.spans.as_mut()?.pitch_mm,
+                None if field == "density" => next.density.as_mut()?,
+                None if field == "overlap" => next.overlap.as_mut()?,
+                None if field == "root_gap" => next.root_gap.as_mut()?,
+                _ => return None,
+            };
+            *slot = value;
+        }
+        (next != *self && next.validate().is_ok()).then_some(next)
     }
 
     /// The tolerance band for `deviation` at a `joint` of these `sizes` in this weld's standard
