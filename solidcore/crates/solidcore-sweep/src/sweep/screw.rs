@@ -1033,11 +1033,11 @@ fn joined_knots(pieces: &[Stations]) -> (Vec<f64>, Vec<usize>) {
 /// Stitches and orients the B-rep under the identities its faces were made with.
 fn stitch(k: &mut Kernel, b: &mut Brep) -> Result<()> {
     use crate::query::brep::BrepIdentity;
-    use crate::topology::brep::p5::{stitch_and_orient_with_identity, StitchAndOrientOptions};
+    use crate::topology::brep::p5::{stitch_and_orient_on_near_curves, StitchAndOrientOptions};
     let key_of: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef =
         &crate::topology::loopuse::notify_ref;
     let keys = |object| crate::topology::brep::p2::caller_cache_key(key_of, object);
-    stitch_and_orient_with_identity(
+    stitch_and_orient_on_near_curves(
         k,
         b,
         &StitchAndOrientOptions::default(),
