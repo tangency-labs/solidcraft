@@ -417,6 +417,25 @@ fn a_reference_carried_to_another_method_keeps_what_it_refers_to() {
     assert!(at(&h).dist(Vec3::new(30.0, 15.0, 25.0)) < 1e-6, "it follows the edge: {:?}", at(&h));
 }
 
+/// Owner, 2026-12-17: a mode switch keeps what was typed. A method left and asked for again
+/// finds the values typed in it: Plane at Angle -> Plane Along Path -> Plane at Angle keeps the
+/// angle, and the Along Path position comes back too.
+#[test]
+fn a_method_asked_for_again_keeps_the_values_typed_in_it() {
+    let (mut h, _) = plane_window_on_one_line();
+    let mut d = h.app.dialog.take().unwrap();
+    set_method(&h.app, &mut d, "construct.plane.at_angle");
+    let Kind::AnglePlane { angle, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    *angle = "37 deg".into();
+    set_method(&h.app, &mut d, "construct.plane.along_path");
+    let Kind::PathPlane { t, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    *t = "0.25".into();
+    set_method(&h.app, &mut d, "construct.plane.at_angle");
+    assert!(matches!(&d.kind, Kind::AnglePlane { angle, .. } if angle == "37 deg"), "{:?}", d.kind);
+    set_method(&h.app, &mut d, "construct.plane.along_path");
+    assert!(matches!(&d.kind, Kind::PathPlane { t, .. } if t == "0.25"), "{:?}", d.kind);
+}
+
 /// Waits for the open window's live preview to be built.
 fn previewed(h: &mut crate::scenario::Harness) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
