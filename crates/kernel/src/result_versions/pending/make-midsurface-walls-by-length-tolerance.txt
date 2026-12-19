@@ -1,0 +1,1 @@
+make: Midsurface pairs two planar faces as a flat wall only when their lean over the faces' reach is within the length tolerance, not within half a degree, so a tall slightly drafted wall gets its exact bisector (#35154)
