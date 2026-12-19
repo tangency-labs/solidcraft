@@ -6613,6 +6613,44 @@ mod tests {
         assert!(built.is_empty(), "{built:?}");
     }
 
+    /// #35119, the issue's script: #34464's quarter cylinder with a flat strip beside it (a line
+    /// from (10, 0) to (20, 0) extruded with the arc), one sheet of two faces, 5π · 20 + 10 · 20.
+    /// The quarter cylinder's free edge at (0, 10) extended in Tangent mode grows that face alone,
+    /// so its extension is the one-face one, curling back through the quarter cylinder from
+    /// about 25.7 mm on (the generator at 26.9°) and running on at y > 0, clear of the flat face.
+    /// The test of a grown face against the sheet's other faces found nothing, and the one-face
+    /// test was not made, so 26, 30 and 40 mm built a sheet through itself with no warning (0.67.1:
+    /// area 1034.159 at 26 mm, the far edge at (9.24, 4.65)). 15 mm on it ends inside the
+    /// cylinder and builds: two faces, 814.159; the others are refused as on one face.
+    #[test]
+    fn a_tangent_extension_curling_back_through_its_own_face_on_a_sheet_of_two_faces_is_refused() {
+        let base = 5.0 * std::f64::consts::PI * 20.0 + 200.0;
+        for (distance, refused) in [(15.0, false), (26.0, true), (30.0, true), (40.0, true)] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10]}))["created"]["curves"][0]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let line = run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 0]]}))["created"]["curves"][0].as_str().unwrap().to_string();
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": [arc, line], "distance": 20, "body_name": "QC"}));
+            assert_eq!(s.world_state().unwrap().body("QC").unwrap().body.face_count(), 2);
+            let before = s.doc.features.len();
+            let got = s.execute("surface.extend", &json!({"body": "QC", "edges": [[0, 10, 10]], "mode": "tangent", "distance": distance}));
+            if refused {
+                let e = got.map(|_| format!("built, area {}", area(&s, "QC"))).unwrap_or_else(|e| e.to_string());
+                assert!(e.contains("run back through the face it extends"), "{distance}: {e}");
+                assert_eq!(s.doc.features.len(), before);
+            } else {
+                got.unwrap_or_else(|e| panic!("{distance}: {e}"));
+                assert_eq!(s.world_state().unwrap().body("QC").unwrap().body.face_count(), 2);
+                let want = base + distance * 20.0;
+                assert!((area(&s, "QC") - want).abs() < want * 1e-6, "{distance}: {}", area(&s, "QC"));
+            }
+        }
+    }
+
     /// A design saved by a SolidCraft release (its `solidcraft-cli run --save`; 0.62.0's first),
     /// opened in a window as the rebuild beside the window sees it.
     fn opened_0_62_0(name: &str) -> Session {
@@ -6664,32 +6702,57 @@ mod tests {
     /// made) and said: the user sees the saved sheet, the note and the extension's error.
     #[test]
     fn a_tangent_extension_through_its_own_face_saved_by_0_67_1_is_refused_when_opened() {
-        let pi = std::f64::consts::PI;
-        let quarter = 5.0 * pi * 20.0;
+        let quarter = 5.0 * std::f64::consts::PI * 20.0;
         for (name, distance, refused) in [("surface-extend-tangent-15-0.67.1.sc", 15.0, false), ("surface-extend-tangent-26-0.67.1.sc", 26.0, true)] {
-            let saved = quarter + distance * 20.0;
-            let mut s = opened_0_62_0(name);
-            assert!((area(&s, "QC") - saved).abs() < saved * 1e-6, "{name}: shown as saved: {}", area(&s, "QC"));
-            let grow = s.doc.find_feature("Extend1").unwrap().id;
-            let error = |s: &Session| s.model.results.iter().find(|r| r.id == grow).and_then(|r| r.error.clone());
-            assert_eq!(error(&s), None, "{name}: 0.67.1 built it");
-            let said = s.settle_recheck(true);
-            assert!(s.model.recomputed > 0, "{name}: the rebuild evaluates the design again");
-            if refused {
-                let e = error(&s).unwrap_or_default();
-                assert!(e.contains("run back through the face it extends"), "{name}: {e:?}; said {said:?}");
-                let said = said.join(" ");
-                assert!(said.contains("QC came out differently") && said.contains("The body as it was saved is kept"), "{name}: {said}");
-                assert!(s.doc.find_feature("QC Saved Model").is_some(), "{name}: {said}");
-                assert!((area(&s, "QC") - saved).abs() < saved * 1e-6, "{name}: kept as saved: {}", area(&s, "QC"));
-            } else {
-                assert!(said.is_empty(), "{name}: {said:?}");
-                assert_eq!(error(&s), None, "{name}");
-                let tag = s.model.results.iter().find(|r| r.id == grow).and_then(|r| r.result_tag()).unwrap_or_default();
-                assert!(tag.iter().any(|(family, _)| *family == "offset"), "{name}: {tag:?}");
-                assert!((area(&s, "QC") - saved).abs() < saved * 1e-6, "{name}: {}", area(&s, "QC"));
-                assert_eq!(s.world_state().unwrap().body("QC").unwrap().body.face_count(), 1, "{name}");
-            }
+            reopened_tangent_extension(name, quarter + distance * 20.0, 1, refused);
+        }
+    }
+
+    /// #35119's script saved by the 0.67.1 release CLI (`solidcraft-cli run --save`): the sheet of
+    /// two faces of [`a_tangent_extension_curling_back_through_its_own_face_on_a_sheet_of_two_faces_is_refused`]
+    /// (5π · 20 + 10 · 20), its quarter cylinder's edge at (0, 10) extended in Tangent mode. 0.67.1
+    /// built both with no warning, two faces each: 15 mm on, area 814.15926518619; 26 mm on,
+    /// 1034.1592650413027, a sheet through itself. The offset family's result version went up
+    /// with the refusal, so each opens shown as saved and rebuilds once beside the window, as the
+    /// one-face designs do: the 15 mm one the same with nothing said, the 26 mm one refused on the
+    /// rebuild and kept as saved, said.
+    #[test]
+    fn a_tangent_extension_through_its_own_face_on_two_faces_saved_by_0_67_1_is_refused_when_opened() {
+        let base = 5.0 * std::f64::consts::PI * 20.0 + 200.0;
+        for (name, distance, refused) in
+            [("surface-extend-tangent-two-faces-15-0.67.1.sc", 15.0, false), ("surface-extend-tangent-two-faces-26-0.67.1.sc", 26.0, true)]
+        {
+            reopened_tangent_extension(name, base + distance * 20.0, 2, refused);
+        }
+    }
+
+    /// Opens the release's saved design `name` (sheet `QC` of `faces` faces, `saved` its area, its
+    /// Tangent extension `Extend1` built by that release) and settles the rebuild beside the
+    /// window: `refused`, the extension fails with the refusal and the body is kept as saved and
+    /// said; otherwise it comes out the same, nothing said, its result tagged with the offset
+    /// family.
+    fn reopened_tangent_extension(name: &str, saved: f64, faces: usize, refused: bool) {
+        let mut s = opened_0_62_0(name);
+        assert!((area(&s, "QC") - saved).abs() < saved * 1e-6, "{name}: shown as saved: {}", area(&s, "QC"));
+        let grow = s.doc.find_feature("Extend1").unwrap().id;
+        let error = |s: &Session| s.model.results.iter().find(|r| r.id == grow).and_then(|r| r.error.clone());
+        assert_eq!(error(&s), None, "{name}: 0.67.1 built it");
+        let said = s.settle_recheck(true);
+        assert!(s.model.recomputed > 0, "{name}: the rebuild evaluates the design again");
+        if refused {
+            let e = error(&s).unwrap_or_default();
+            assert!(e.contains("run back through the face it extends"), "{name}: {e:?}; said {said:?}");
+            let said = said.join(" ");
+            assert!(said.contains("QC came out differently") && said.contains("The body as it was saved is kept"), "{name}: {said}");
+            assert!(s.doc.find_feature("QC Saved Model").is_some(), "{name}: {said}");
+            assert!((area(&s, "QC") - saved).abs() < saved * 1e-6, "{name}: kept as saved: {}", area(&s, "QC"));
+        } else {
+            assert!(said.is_empty(), "{name}: {said:?}");
+            assert_eq!(error(&s), None, "{name}");
+            let tag = s.model.results.iter().find(|r| r.id == grow).and_then(|r| r.result_tag()).unwrap_or_default();
+            assert!(tag.iter().any(|(family, _)| *family == "offset"), "{name}: {tag:?}");
+            assert!((area(&s, "QC") - saved).abs() < saved * 1e-6, "{name}: {}", area(&s, "QC"));
+            assert_eq!(s.world_state().unwrap().body("QC").unwrap().body.face_count(), faces, "{name}");
         }
     }
 

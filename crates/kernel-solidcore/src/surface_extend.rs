@@ -224,10 +224,14 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
             back_to_bounds(body, &faces.into_iter().collect::<Vec<_>>()).map(alone)
         }
         ExtendLimit::Distance(d) => {
-            let (out, _, free, said) = continued(body, at, &picked, d, opts.mode, true)?;
+            let (out, _, free, said, grew) = continued(body, at, &picked, d, opts.mode, true)?;
             crosses_nothing_now(&out, &free)?;
             if body.face_count() == 1 {
                 runs_back_through_nothing(body, &out, &picked, opts.mode)?;
+            }
+            // each face of a body of several, against itself as it was (#35119)
+            for g in &grew {
+                runs_back_through_nothing(&g.was, &g.now, &g.picked, opts.mode)?;
             }
             notes.extend(said);
             Ok(alone(out))
@@ -322,6 +326,11 @@ fn picked_edges(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<(usiz
 /// one new edge. Those faces (of `body`) come third: the caller checks them, as it keeps them
 /// ([`crosses_nothing_now`]). A side run along a face's edge and another run on free past a
 /// corner in one extension are not supported yet.
+///
+/// Fifth, for an extension by its own distance (`exact`) of a body of several faces, each face
+/// grown, alone, as it was and as it is now ([`Grew`]): the caller tests each against itself
+/// ([`runs_back_through_nothing`]), as it does a one-face body (#35119). None for one face, nor
+/// for one built long to be trimmed back (what is kept of it is not known yet).
 fn continued(
     body: &Body,
     at: &[Vec3],
@@ -329,13 +338,13 @@ fn continued(
     distance: f64,
     mode: ExtendMode,
     exact: bool,
-) -> Result<(Body, Vec<usize>, BTreeSet<usize>, Vec<ExtendNote>)> {
+) -> Result<(Body, Vec<usize>, BTreeSet<usize>, Vec<ExtendNote>, Vec<Grew>)> {
     if body.face_count() == 1 {
         // one built long to be trimmed back to a target is measured at the middle, as before:
         // the target, not the length, sets where it ends
         let measure = if exact { Measure::AllAlong } else { Measure::AtMiddle };
         let (out, notes) = one_face(body, at, distance, mode, measure)?;
-        return Ok((out, vec![0], BTreeSet::new(), notes));
+        return Ok((out, vec![0], BTreeSet::new(), notes, Vec::new()));
     }
     let r = body.record();
     let Grown { faces: grow, along, crease: mut first, free } = grown(body, r, picked)?;
@@ -368,6 +377,7 @@ fn continued(
     // Each grown face may add edges of its own (a neighbour kept and a piece carried on beside
     // it); every edge the body had stays one edge, each side two faces shared shared again.
     let mut added = 0usize;
+    let mut grew = Vec::new();
     for (faces, kept) in groups.iter().zip(rests) {
         let mut pieces = Vec::new();
         for (&f, edges) in grow.iter().filter(|(f, _)| faces.contains(f)) {
@@ -378,6 +388,12 @@ fn continued(
             let (longer, _) = one_face(&alone, &points, distances.get(&f).copied().unwrap_or(distance), mode, Measure::AtMiddle)?;
             added = added.saturating_add(longer.edge_count().saturating_sub(alone.edge_count()));
             pieces.push((longer.record().clone(), vec![record::from_face(0, f, Change::Modified)]));
+            // The face's own edges it grew past, picked on it alone as `one_face` picked them. The
+            // sewing below moves no face, so `longer` is the face as the result keeps it. Where
+            // they cannot be picked the face is not tested: no proof of a crossing.
+            if exact && let Ok(picked) = picked_edges(alone.record(), alone.size(), &points) {
+                grew.push(Grew { was: alone, now: longer, picked });
+            }
         }
         pieces.extend(kept);
         shells.push(pieces);
@@ -402,7 +418,7 @@ fn continued(
         if (out.face_count(), out.edge_count()) != (body.face_count(), body.edge_count() + added + free.len()) {
             return Err(parted());
         }
-        return Ok((out, grow.into_keys().collect(), free.iter().map(|(f, _, _)| *f).collect(), Vec::new()));
+        return Ok((out, grow.into_keys().collect(), free.iter().map(|(f, _, _)| *f).collect(), Vec::new(), grew));
     }
     if along.is_empty() {
         let out = if shells.len() == 1 {
@@ -421,7 +437,7 @@ fn continued(
         if (out.face_count(), out.edge_count()) != (body.face_count(), body.edge_count() + added) {
             return Err(parted());
         }
-        return Ok((out, grow.into_keys().collect(), BTreeSet::new(), Vec::new()));
+        return Ok((out, grow.into_keys().collect(), BTreeSet::new(), Vec::new(), grew));
     }
     let (out, splits) = if shells.len() == 1 {
         crate::surfaces::sheet_of_split(shells.into_iter().flatten().collect(), &[body])?
@@ -439,7 +455,16 @@ fn continued(
         (crate::surfaces::sheet_of(joined, false, &[body])?, splits)
     };
     sewn_along(body, &out, &along, &grow, &splits)?;
-    Ok((out, grow.into_keys().collect(), BTreeSet::new(), Vec::new()))
+    Ok((out, grow.into_keys().collect(), BTreeSet::new(), Vec::new(), grew))
+}
+
+/// A face of a body of several, extended alone by [`continued`]: `was`, the face as it was (a
+/// body of that one face), `now`, it extended (one face, as the result keeps it), and `picked`,
+/// the edges of `was` it grew past with its face (0), as [`picked_edges`] gives them.
+struct Grew {
+    was: Body,
+    now: Body,
+    picked: Vec<(usize, usize)>,
 }
 
 /// Whether two faces `grow` names meet at a corner: a side one grows along at the end of its
@@ -1003,7 +1028,9 @@ fn crosses_nothing_now(out: &Body, free: &BTreeSet<usize>) -> Result<()> {
 
 /// Refuses `out` (`body`, one face, continued past its edges `picked` as `mode` says) where the
 /// extension runs back through the face it continues (#34464). The result is still one face, so
-/// [`crosses_nothing_now`] has no other face to test it against, yet a continuation that curls
+/// [`crosses_nothing_now`] has no other face to test it against; on a body of several faces it
+/// tests a face against the others only, so each face grown is tested here too, alone as it was
+/// against itself extended ([`Grew`], #35119). Yet a continuation that curls
 /// (Tangent's on a weighted surface, #34307) can pass through the face as it was. The extended
 /// face is split along the picked edges as they were ([`extension_pieces`]); each piece of the
 /// extension is tested against `body`'s face off the picked edges, along which it continues the
@@ -1426,7 +1453,7 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
     let mut shortened = false;
     let attempt = |length: f64| -> Result<Option<(Body, BTreeSet<usize>)>> {
         // built long to be cut back to the target: no distance to say anything about
-        let (long, grown, free, _) = match continued(body, at, picked, length, mode, false) {
+        let (long, grown, free, _, _) = match continued(body, at, picked, length, mode, false) {
             Ok(made) => made,
             Err(e) => {
                 shortened |= too_long(&e);
@@ -1621,7 +1648,7 @@ fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body
     // stop it
     let mut longest: Option<(f64, Body, BTreeSet<usize>, KernelError)> = None;
     let attempt = |length: f64| -> Result<Option<((Body, Vec<usize>), BTreeSet<usize>)>> {
-        let (long, _, free, _) = match continued(body, at, picked, length, mode, false) {
+        let (long, _, free, _, _) = match continued(body, at, picked, length, mode, false) {
             Ok(made) => made,
             Err(e) => {
                 shortened |= too_long(&e);
@@ -2845,6 +2872,45 @@ mod tests {
         let tall = crate::extrude_sheet(&Plane::XY, &[arc], 0.0, 10_000.0).unwrap();
         let tangent = with(ExtendMode::Tangent, ExtendLimit::Distance(26.0), true);
         let e = extend_surface(&tall, &[Vec3::new(0.0, 10.0, 5_000.0)], &tangent).unwrap_err().to_string();
+        assert!(e.contains("run back through the face it extends"), "{e}");
+    }
+
+    /// #35119: the strip of [`a_tangent_extension_curling_back_through_its_own_face_is_refused`]
+    /// and a flat one (y = 0, x from 10 to 20) beside it, one sheet of two faces sharing the
+    /// generator at (10, 0). The quarter cylinder's straight edge at (0, 10), a free edge, grows in
+    /// Tangent mode alone: its extension is the one-face strip's, curling back through the
+    /// quarter cylinder as it was from about 25.7 mm on (along the generator at 26.9°), and never
+    /// reaching the flat face (it runs on at y > 0), so the test against the other face found
+    /// nothing and every distance built. 15 mm builds (two faces, 5π · 20 + 10 · 20 + 15 · 20);
+    /// 26, 30 and 40 mm are refused as the one-face strip is. Natural, the extension stays on the
+    /// cylinder (90° to 239°, clear of the flat face): built, 26 · 20 more, with no test made.
+    /// Both far edges picked, the flat face's at (20, 0) too: a plane's continuation never
+    /// crosses itself, so the pair is refused at 26 mm for the curl alone and built at 15 mm, 15 ·
+    /// 20 more on each face.
+    #[test]
+    fn a_tangent_extension_curling_back_through_its_own_face_on_a_sheet_of_two_faces_is_refused() {
+        let quarter = vec![
+            Seg2::Line { a: Vec2::new(20.0, 0.0), b: Vec2::new(10.0, 0.0) },
+            Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: FRAC_PI_2 },
+        ];
+        let c = crate::extrude_sheet(&Plane::XY, &[quarter], 0.0, 20.0).unwrap();
+        assert_eq!(c.face_count(), 2);
+        let base = 5.0 * std::f64::consts::PI * 20.0 + 200.0;
+        let (side, far) = (Vec3::new(0.0, 10.0, 10.0), Vec3::new(20.0, 0.0, 10.0));
+        let tangent = |d: f64| with(ExtendMode::Tangent, ExtendLimit::Distance(d), true);
+        let short = extend_surface(&c, &[side], &tangent(15.0)).unwrap();
+        assert_eq!(short.face_count(), 2);
+        assert!(rel(area(&short), base + 300.0) < 1e-3, "{}", area(&short)); // (measured on meshes)
+        for d in [26.0, 30.0, 40.0] {
+            let e = extend_surface(&c, &[side], &tangent(d)).unwrap_err().to_string();
+            assert!(e.contains("run back through the face it extends"), "{d}: {e}");
+        }
+        let round = extend_surface(&c, &[side], &natural(26.0)).unwrap();
+        assert_eq!(round.face_count(), 2);
+        assert!(rel(area(&round), base + 520.0) < 1e-3, "{}", area(&round)); // (measured on meshes)
+        let both = extend_surface(&c, &[side, far], &tangent(15.0)).unwrap();
+        assert!(rel(area(&both), base + 600.0) < 1e-3, "{}", area(&both)); // (measured on meshes)
+        let e = extend_surface(&c, &[side, far], &tangent(26.0)).unwrap_err().to_string();
         assert!(e.contains("run back through the face it extends"), "{e}");
     }
 
