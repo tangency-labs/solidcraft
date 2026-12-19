@@ -973,6 +973,9 @@ fn each_beside<T: Send>(
 }
 
 /// A rational patch's weight and its two first derivatives.
+/// A point and unit normal at each point of an `N` by `N` grid.
+type PointsAndNormals<const N: usize> = [[(Vec3, Vec3); N]; N];
+
 type WeightDerivs = (Bernstein2, Bernstein2, Bernstein2);
 
 /// What [`PatchEval::point_and_normal`] evaluates on one patch, made once per patch: the
@@ -1046,7 +1049,7 @@ impl PatchEval {
         &self,
         us: &[f64; N],
         vs: &[f64; N],
-    ) -> Option<Result<[[(Vec3, Vec3); N]; N]>> {
+    ) -> Option<Result<PointsAndNormals<N>>> {
         let Ok(PatchForm::Plain { p, pu, pv, w }) = self.form.as_ref() else {
             return None;
         };
