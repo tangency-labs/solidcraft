@@ -69,6 +69,13 @@ impl TextSnap {
         dimension_snap::side(self.unit, self.reach, moved) != dimension_snap::side(self.unit, self.reach, on_line)
     }
 
+    /// Whether these snaps were asked with the line on what it measures (no extension lines, so no
+    /// reach and no part offset) and the pointer at `paper` has taken the line off it: then they are
+    /// asked again there, once, as the line now has its extension lines.
+    pub(crate) fn left_its_line(&self, paper: Vec2) -> bool {
+        self.reach.is_none() && !self.lines.is_empty() && dimension_snap::line_moved_by(self.unit, paper - self.press) != Vec2::ZERO
+    }
+
     /// `fresh`, asked again partway through a drag, kept on the pointer: the text it starts from
     /// moved with the pointer since this was asked, so the press it is measured from moves as much.
     pub(crate) fn asked_again(&self, fresh: TextSnap) -> TextSnap {
@@ -93,10 +100,10 @@ impl TextSnap {
     /// The lines drawn dashed, on paper: while the text sits on a snap across, its dimension line
     /// and its extension lines where they stand now; none otherwise.
     fn dashed(&self) -> Vec<[Vec2; 2]> {
-        let (Some(across), Some([on_line, _])) = (self.now.filter(|now| now.across.is_some()), self.lines.first()) else { return Vec::new() };
+        let (Some(across), Some(_)) = (self.now.filter(|now| now.across.is_some()), self.lines.first()) else { return Vec::new() };
         let shift = dimension_snap::line_moved_by(self.unit, across.at - self.text);
         let lines = self.lines.iter().map(|[a, b]| [*a + shift, *b + shift]);
-        let extensions = self.extensions.iter().map(|e| dimension_snap::extension_moved(*e, *on_line, self.unit, shift));
+        let extensions = self.extensions.iter().map(|e| dimension_snap::extension_moved(*e, shift));
         lines.chain(extensions).collect()
     }
 
@@ -140,7 +147,7 @@ mod tests {
             "across": [{"kind": "part_offset", "at_mm": 15.0}],
             "along": [],
             "lines_mm": [[[30.0, 10.0], [70.0, 10.0]]],
-            "extensions_mm": [[[30.0, 2.0], [30.0, 12.0]], [[70.0, 12.0], [70.0, 2.0]]],
+            "extensions_mm": [[[30.0, 2.0], [30.0, 12.0]], [[70.0, 2.0], [70.0, 12.0]]],
         });
         TextSnap::of_reply(&read, Vec2::new(50.0, 10.0)).unwrap()
     }
@@ -153,7 +160,7 @@ mod tests {
         let mut snap = snap();
         assert_eq!(snap.pointer(Vec2::new(52.0, 14.0), at, false), Vec2::new(52.0, 15.0));
         let p = Vec2::new;
-        assert_eq!(snap.dashed(), vec![[p(30.0, 15.0), p(70.0, 15.0)], [p(30.0, 2.0), p(30.0, 17.0)], [p(70.0, 17.0), p(70.0, 2.0)]]);
+        assert_eq!(snap.dashed(), vec![[p(30.0, 15.0), p(70.0, 15.0)], [p(30.0, 2.0), p(30.0, 17.0)], [p(70.0, 2.0), p(70.0, 17.0)]]);
         snap.pointer(Vec2::new(52.0, 14.0), at, true);
         assert!(snap.dashed().is_empty());
     }

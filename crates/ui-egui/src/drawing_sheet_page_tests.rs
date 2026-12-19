@@ -3429,6 +3429,36 @@ fn a_dimension_text_let_go_on_the_middle_is_centred_in_one_undo_step() {
     assert!(read["record"]["text"].get("at").is_some() && (back - aside).len() < 1e-6, "undo puts it back: {read}");
 }
 
+/// A command run while the button is held keeps its own undo step: the move and the centring fold
+/// into one step above it, found by the steps' designs rather than the depth at pickup.
+#[test]
+fn a_centred_release_keeps_a_command_run_during_the_drag_as_its_own_undo_step() {
+    let (mut h, _) = plate_sheet();
+    let id = h.app.session.drawing("drawing.inspect").unwrap().dimensions[0].id;
+    let (middle, _) = text_of(&mut h, id);
+    let aside = middle + Vec2::new(20.0, 6.0);
+    h.step(&json!({"drag": [on_screen(middle.x, middle.y), on_screen(aside.x, aside.y)], "steps": 6})).unwrap();
+    h.frames(2);
+    let (aside, _) = text_of(&mut h, id);
+    let (undo, notes) = (h.app.session.undo.len(), h.app.session.drawing("drawing.inspect").unwrap().notes.len());
+    let near = Vec2::new(middle.x + 1.0, aside.y);
+    let [fx, fy] = on_screen(aside.x, aside.y);
+    let [tx, ty] = on_screen(near.x, near.y);
+    drag_in_frames(&mut h, pos2(fx, fy), pos2(tx, ty) - pos2(fx, fy), 6);
+    h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [300, 230], "content": "DEBURR"})).unwrap();
+    assert!(crate::dim_view::dragged().is_some(), "the drag is still held");
+    release(&mut h, pos2(tx, ty));
+    let (_, read) = text_of(&mut h, id);
+    assert_eq!(read["record"]["text"], "centred", "{read}");
+    assert_eq!(h.app.session.undo.len(), undo + 2, "the note's step, then the drag's one step");
+    h.app.run("edit.undo", json!({})).unwrap();
+    let (back, read) = text_of(&mut h, id);
+    assert!((back - aside).len() < 1e-6, "one undo takes the move and the centring back: {read}");
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().notes.len(), notes + 1, "and keeps the note");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().notes.len(), notes, "the next undo takes the note");
+}
+
 /// A note drags by the same drag: it follows the pointer, a sheet's note and a view's alike, and
 /// the whole drag is one undo step.
 #[test]

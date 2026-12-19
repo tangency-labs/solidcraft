@@ -137,7 +137,7 @@ pub struct ViewShape<'a> {
 }
 
 /// Whether a dimension of `kind` is laid out from its view's lines ([`ViewShape::lines`]): an ordinate
-/// set's leaders keep clear of them, and a linear, length, chain or baseline dimension's extension
+/// set's leaders keep clear of them, and a linear, length, flat length, chain or baseline dimension's extension
 /// lines start past a visible edge in line with them ([`Edges`]). What a dimension laid out alone reads
 /// its view for, so it is laid out as its sheet lays it out.
 pub(crate) fn reads_view_lines(kind: &DimensionKind) -> bool {
@@ -146,6 +146,7 @@ pub(crate) fn reads_view_lines(kind: &DimensionKind) -> bool {
         DimensionKind::Ordinate { .. }
             | DimensionKind::Linear { .. }
             | DimensionKind::Length { .. }
+            | DimensionKind::FlatLength { .. }
             | DimensionKind::Chain { .. }
             | DimensionKind::Baseline { .. }
     )

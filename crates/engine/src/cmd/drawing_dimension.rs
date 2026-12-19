@@ -136,7 +136,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              of the slot's kind passes back as it stands → what drawing.dimension.inspect answers for it. Saved by name; its id, \
              view, place and settings stay, and one the view can't measure is refused. One undo step; no model is evaluated.",
         ),
-    CommandSpec::new(ATTACH, "Attach Drawing Dimension", crate::checked!("drawing.dimension.attach", attach)).begins_edit()
+    CommandSpec::new(ATTACH, "Attach Drawing Dimension", crate::checked!("drawing.dimension.attach", attach)).begins_edit_when(crate::edit_start::not_a_dry_run)
         .icon("dimension")
         .in_drawing()
         .doc_only()
@@ -186,6 +186,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(SNAPS, "Drawing Dimension Snaps", crate::checked!("drawing.dimension.snaps", snaps))
         .icon("dimension")
         .in_drawing()
+        .read_only()
         .noundo()
         .doc_only()
         .contract(&SNAPS_CONTRACT)
@@ -1575,6 +1576,7 @@ fn snaps(s: &mut Session, p: &Value) -> Result<Value> {
     // as `drawing.object.move` places it, on a copy made only then (once a crossing; never at pick-up).
     let moved = match request.by_mm.filter(|&way| way != [0.0, 0.0]) {
         Some([x, y]) => {
+            super::drawing_object::check_way(SNAPS, [x, y])?;
             let (offset_mm, text) = DimensionDrag::of(s, &open, id, SNAPS)?.place(Vec2::new(x, y))?;
             let mut copy = (*open).clone();
             if let Some(there) = copy.dimensions.iter_mut().find(|o| o.id == id).map(Arc::make_mut) {
@@ -1665,6 +1667,8 @@ fn snaps_on_sheet(s: &Session, d: &Drawing, dimension: &Dimension) -> Result<Opt
             d.dimension_ends(one),
             direction,
             &fonts,
+            // Laid out without its view's lines: its extension lines start at the points it measures,
+            // which its reach is read from; the outline below gives the part's clearance.
             Default::default(),
             text_height_mm,
         ) else {

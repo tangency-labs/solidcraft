@@ -1722,12 +1722,30 @@ impl Drag {
     fn on_top(&self, app: &SolveApp) -> bool {
         self.owned == undo_top(app)
     }
+
+    /// Where the steps this drag adds next fold to ([`fold_above`]): into its own step while that is
+    /// still on top, else into the first new step, above whatever ran since.
+    fn fold_point(&self, app: &SolveApp) -> (usize, usize) {
+        if self.stepped && self.on_top(app) { (self.owned.1, 0) } else { (undo_top(app).1, 1) }
+    }
 }
 
 /// The undo depth, and which step is on top (by the design it keeps).
 fn undo_top(app: &SolveApp) -> (usize, usize) {
     let undo = &app.session.undo;
     (undo.len(), undo.last().map_or(0, |step| Arc::as_ptr(&step.doc) as usize))
+}
+
+/// Drops the undo steps above the one that keeps `design` (an [`undo_top`]'s second; 0: the
+/// history was empty), all but the first `keep` of them. Steps are found by the design they keep,
+/// not by depth: a command run in between stays below them, and a full history, which drops its
+/// oldest step for each new one, folds as well. A design no longer in the history leaves it alone.
+fn fold_above(app: &mut SolveApp, design: usize, keep: usize) {
+    let undo = &mut app.session.undo;
+    let from = if design == 0 { Some(0) } else { undo.iter().rposition(|step| Arc::as_ptr(&step.doc) as usize == design).map(|at| at + 1) };
+    if let Some(from) = from {
+        undo.truncate(from + keep);
+    }
 }
 
 /// Frames a sheet drag's pointer rests before what the drag shows moves there, when the drag rests
@@ -1897,12 +1915,17 @@ pub fn drag_end() {
 /// undo step: a preview's move lands first, so the command sees the dimension where it was let go.
 pub(crate) fn finish_drag_with(app: &mut SolveApp, command: &str, params: &serde_json::Value) -> Result<(), String> {
     let Some(mut drag) = DRAG.with(|g| g.borrow_mut().take()) else { return Ok(()) };
+    // Taken before the move lands: the move and the command fold together, above what ran meanwhile.
+    let fold = drag.preview.then(|| drag.fold_point(app));
     if drag.preview && drag.moved != drag.applied {
         let to = drag.moved;
         move_sheet_items(app, &mut drag, to, true);
     }
     let done = app.session.execute(command, params).map(|_| ()).map_err(|e| e.to_string());
-    app.session.undo.truncate(drag.depth + 1);
+    match fold {
+        Some((design, keep)) => fold_above(app, design, keep),
+        None => app.session.undo.truncate(drag.depth + 1),
+    }
     done
 }
 
@@ -1942,8 +1965,9 @@ pub(crate) fn drag_finish(app: &mut SolveApp) {
 /// step, that step is no longer on top: this move is a step of its own, and the other command's
 /// stays.
 fn move_sheet_items(app: &mut SolveApp, drag: &mut Drag, to: Vec2, report: bool) -> bool {
-    // The undo depth this move's steps fold back to, keeping one step for the drag.
-    let base = if drag.on_top(app) && drag.stepped { drag.owned.0.saturating_sub(1) } else { app.session.undo.len() };
+    // Where this move's steps fold to, keeping one step for the drag.
+    let before = undo_top(app);
+    let (design, keep) = drag.fold_point(app);
     let encode = solidcraft_engine::doc::ids::encode;
     let run = |app: &mut SolveApp, id: &str, params: serde_json::Value| match app.run(id, params) {
         Ok(_) => true,
@@ -1972,8 +1996,8 @@ fn move_sheet_items(app: &mut SolveApp, drag: &mut Drag, to: Vec2, report: bool)
         moved &= run(app, "drawing.object.move", json!({"objects": objects, "labels": labels, "by_mm": [step.x, step.y]}));
     }
     // Each move keeps the design as it was before the drag: one undo step for the whole drag.
-    app.session.undo.truncate(base + 1);
-    drag.stepped |= app.session.undo.len() > base;
+    fold_above(app, design, keep);
+    drag.stepped |= undo_top(app) != before;
     drag.owned = undo_top(app);
     moved
 }

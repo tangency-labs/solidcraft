@@ -223,6 +223,20 @@ fn hostile_numbers_snap_nothing_and_never_panic() {
     }
 }
 
+/// A line past the nearest the snaps come from still keeps a snap off itself: with its line at 30 and
+/// lines at every whole number from 40 to 72, the line at 65 gives 72 (65 + 7), where a line stands.
+#[test]
+fn no_snap_lands_on_any_line_beside_it_however_far() {
+    let beside: Vec<f64> = (40..=72).map(f64::from).collect();
+    assert!(beside.len() > MAX_NEIGHBOURS);
+    let snaps = across_snaps(None, 1.0, 30.0, &beside, DISTANCES);
+    let on_a_line: Vec<&Snap> = snaps
+        .iter()
+        .filter(|s| beside.iter().any(|line| (s.at - line).abs() <= 1e-9))
+        .collect();
+    assert!(on_a_line.is_empty(), "{on_a_line:?}");
+}
+
 #[test]
 fn a_crowded_sheet_gives_at_most_its_nearest_neighbours_snaps() {
     let crowd: Vec<[Vec2; 2]> = (0..500).map(|i| beside(40.0 + f64::from(i))).collect();
@@ -236,23 +250,20 @@ fn a_crowded_sheet_gives_at_most_its_nearest_neighbours_snaps() {
     );
 }
 
-/// An extension line's end at the dimension line follows it; its end by the part stays, whichever
-/// way round its ends come.
+/// An extension line's end at the dimension line follows it; its end by the part, its first, stays.
+/// Also a short one, measured at y = 0 with its line at y = 2: it runs from y = 1 to y = 4, so its
+/// end by the part is the nearer to the line.
 #[test]
 fn an_extension_line_stretches_with_its_dimension_line() {
-    let (on_line, flat, shift) = (
-        Vec2::new(30.0, 10.0),
-        Vec2::new(1.0, 0.0),
-        Vec2::new(0.0, 5.0),
-    );
     let (near, far) = (Vec2::new(30.0, 2.0), Vec2::new(30.0, 12.0));
     assert_eq!(
-        extension_moved([near, far], on_line, flat, shift),
+        extension_moved([near, far], Vec2::new(0.0, 5.0)),
         [near, Vec2::new(30.0, 17.0)]
     );
+    let (by_part, past_line) = (Vec2::new(30.0, 1.0), Vec2::new(30.0, 4.0));
     assert_eq!(
-        extension_moved([far, near], on_line, flat, shift),
-        [Vec2::new(30.0, 17.0), near]
+        extension_moved([by_part, past_line], Vec2::new(0.0, 1.0)),
+        [by_part, Vec2::new(30.0, 5.0)]
     );
 }
 

@@ -1812,15 +1812,10 @@ impl Marks {
         except: &[u64],
     ) {
         let Some(mut kept) = (!self.pictured(None)).then(|| self.ink.lock().ok()).flatten() else {
-            if except.is_empty() {
-                self.paint_some(painter, at, visible, colours, ppp, pictures, &[], None, false);
-            } else {
-                // Every other object's marks; no objects, so no view gets a box it has without them.
-                let mut owners: Vec<u64> = self.groups.iter().map(|group| group.owner).filter(|owner| !except.contains(owner)).collect();
-                owners.sort_unstable();
-                owners.dedup();
-                self.paint_some(painter, at, visible, colours, ppp, pictures, &[], Some(Only { owners: &owners, labels: &[] }), false);
-            }
+            // Every other object's marks, `except` tested on each group: a drag's few live dimensions cost
+            // a comparison or two a group, not a scan of every other owner. No objects, so no view gets a
+            // box it has without them.
+            self.paint_some_except(painter, at, visible, colours, ppp, pictures, &[], None, false, except);
             return;
         };
         // The ink kept for these marks, or else made from ink kept with others left out: a drag's
@@ -2033,6 +2028,7 @@ impl Marks {
                     continue;
                 }
                 let within = last_kept && runs.last().and_then(|run| run.marks.last()).is_some_and(|last| *last >= (g, index));
+                let mut split = false;
                 let joins = !last_kept
                     && runs.last().is_some_and(|run| {
                         let both = run.area.union(area);
@@ -2041,9 +2037,22 @@ impl Marks {
                 match runs.last_mut() {
                     Some(run) if within => {
                         if let Err(i) = run.marks.binary_search(&(g, index)) {
-                            run.marks.insert(i, (g, index));
-                            run.area = run.area.union(area);
+                            let both = run.area.union(area);
                             run.made = None;
+                            if run.marks.len() < RUN_MARKS && both.width() <= RUN_POINTS && both.height() <= RUN_POINTS {
+                                run.marks.insert(i, (g, index));
+                                run.area = both;
+                            } else {
+                                // Past the run's limits: it ends before this mark and is made again, and
+                                // this mark and the run's later ones go on as new runs under the limits.
+                                run.marks.truncate(i);
+                                let areas =
+                                    run.marks.iter().filter_map(|&(g, k)| self.groups.get(g)?.marks.get(k)).filter_map(|m| ink_area(m, at, ppp));
+                                if let Some(left) = areas.reduce(|a, b| a.union(b)) {
+                                    run.area = left;
+                                }
+                                split = true;
+                            }
                         }
                     }
                     Some(run) if joins => {
@@ -2054,6 +2063,13 @@ impl Marks {
                         runs.push(InkRun { marks: vec![(g, index)], area, made: None });
                         last_kept = false;
                     }
+                }
+                if split {
+                    if runs.last().is_some_and(|run| run.marks.is_empty()) {
+                        runs.pop();
+                    }
+                    runs.push(InkRun { marks: vec![(g, index)], area, made: None });
+                    last_kept = false;
                 }
             }
         }
@@ -2206,11 +2222,32 @@ impl Marks {
         only: Option<Only<'_>>,
         skip_callouts: bool,
     ) {
+        self.paint_some_except(painter, at, visible, colours, ppp, pictures, objects, only, skip_callouts, &[]);
+    }
+
+    /// [`Marks::paint_some`] less the marks of the objects in `except`.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_some_except(
+        &self,
+        painter: &egui::Painter,
+        at: &OnScreen,
+        visible: Aabb2,
+        colours: [Color32; 5],
+        ppp: f32,
+        pictures: &PictureTextures,
+        objects: &[SheetObject],
+        only: Option<Only<'_>>,
+        skip_callouts: bool,
+        except: &[u64],
+    ) {
         let hair = 1.0 / ppp.max(0.1);
         let mut shapes = Vec::new();
         let mut mesh = egui::Mesh::default();
         let mut dash_budget = MAX_POINTS;
-        let visible_groups = self.groups.iter().filter(|group| !(skip_callouts && group.callout) && only.is_none_or(|only| only.keeps(group)));
+        let visible_groups = self
+            .groups
+            .iter()
+            .filter(|group| !(skip_callouts && group.callout) && only.is_none_or(|only| only.keeps(group)) && !except.contains(&group.owner));
         for (mark, ink) in visible_groups.flat_map(|group| group.inked(colours)) {
             match mark {
                 Mark::Line { .. } | Mark::Dashed { .. } | Mark::Fill { .. } => {

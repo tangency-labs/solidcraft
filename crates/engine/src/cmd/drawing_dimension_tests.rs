@@ -5890,6 +5890,24 @@ fn a_dimension_asked_with_its_way_so_far_snaps_where_the_move_puts_it() {
     assert_eq!(still, snaps_of(&mut s, &id), "[0, 0] is where it is");
 }
 
+/// A way past what a move takes is refused when snaps are asked for it, in the words the move
+/// refuses it in: snaps never answer for a move that can't be made. Nothing moves either way.
+#[test]
+fn a_snaps_ask_past_the_moves_limit_is_refused_as_the_move_is() {
+    let (mut s, view) = front_view();
+    let id = top_edge(&mut s, view, 23.0);
+    let before = s.drawing(SNAPS).unwrap().clone();
+    for way in [[100_001.0, 0.0], [0.0, -2.0e5], [1.0e300, 1.0e300]] {
+        let asked = s.execute(SNAPS, &json!({"dimension": id, "by_mm": way}));
+        let moved = s.execute("drawing.object.move", &json!({"objects": [id], "by_mm": way}));
+        let (Err(asked), Err(moved)) = (asked, moved) else { panic!("by {way:?}: both are refused") };
+        let (asked, moved) = (asked.to_string(), moved.to_string());
+        assert!(asked.contains("`by_mm` is a finite way on paper"), "by {way:?}: {asked}");
+        assert_eq!(asked.replace(SNAPS, "drawing.object.move"), moved, "by {way:?}: in the same words");
+    }
+    assert!(s.drawing(SNAPS).unwrap() == &before, "nothing moved");
+}
+
 /// A dimension being placed snaps where it will once placed, beside the same neighbours; asking
 /// adds nothing and takes no undo step.
 #[test]

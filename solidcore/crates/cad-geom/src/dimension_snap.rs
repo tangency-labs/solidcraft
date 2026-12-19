@@ -184,18 +184,12 @@ fn snaps_working(
         return None;
     }
     // The outermost point measured on the line's side: each extension line starts a gap past its
-    // point, on the end farther from the line.
+    // point, at its first end (the end by the part, as [`Drawn::extensions`] gives it). Not the end
+    // farther from the line: a short one's end past the line is the farther.
     let feet: Vec<f64> = dragged
         .extensions
         .iter()
-        .map(|e| e.map(across))
-        .map(|[s, t]| {
-            if (s - own).abs() >= (t - own).abs() {
-                s
-            } else {
-                t
-            }
-        })
+        .map(|&[start, _]| across(start))
         .collect();
     let reach = feet
         .iter()
@@ -289,8 +283,16 @@ pub fn across_snaps(
             });
         }
     }
-    // One per place, the first kind kept, and none where a line beside it already stands.
-    out.retain(|s| s.at.is_finite() && !near.iter().any(|line| (s.at - line).abs() <= SAME_MM));
+    // One per place, the first kind kept, and none where a line beside it already stands: any line
+    // beside it, not only the nearest ones the snaps came from.
+    let mut taken: Vec<f64> = beside.iter().copied().filter(|x| x.is_finite()).collect();
+    taken.sort_by(f64::total_cmp);
+    let stands_at = |at: f64| {
+        taken
+            .get(taken.partition_point(|&line| line < at - SAME_MM))
+            .is_some_and(|&line| line <= at + SAME_MM)
+    };
+    out.retain(|s| s.at.is_finite() && !stands_at(s.at));
     out.sort_by(|x, y| x.at.total_cmp(&y.at).then(x.kind.cmp(&y.kind)));
     out.dedup_by(|later, kept| (later.at - kept.at).abs() <= SAME_MM);
     out
@@ -354,18 +356,12 @@ pub fn line_moved_by(unit: Vec2, by: Vec2) -> Vec2 {
     normal * by.dot(normal)
 }
 
-/// Extension line `extension` as it stands once its dimension line, through `on_line` along `unit`,
-/// has moved by `shift` across it: the end at the dimension line moves with it, the end by the
-/// part stays.
-pub fn extension_moved(extension: [Vec2; 2], on_line: Vec2, unit: Vec2, shift: Vec2) -> [Vec2; 2] {
-    let normal = unit.perp();
-    let from_line = |p: Vec2| (p - on_line).dot(normal).abs();
-    let [a, b] = extension;
-    if from_line(a) < from_line(b) {
-        [a + shift, b]
-    } else {
-        [a, b + shift]
-    }
+/// Extension line `extension`, from its end by the part as [`Drawn::extensions`] gives it, as it
+/// stands once its dimension line has moved by `shift` across it: the end at the dimension line
+/// moves with it, the end by the part stays.
+pub fn extension_moved(extension: [Vec2; 2], shift: Vec2) -> [Vec2; 2] {
+    let [by_part, at_line] = extension;
+    [by_part, at_line + shift]
 }
 
 /// `p` moved onto the nearest snap within `zone` across the line along `unit`, and the nearest

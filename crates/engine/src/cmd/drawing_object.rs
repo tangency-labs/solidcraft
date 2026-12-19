@@ -62,12 +62,19 @@ fn shifted(at: [f64; 2], by: Vec2) -> [f64; 2] {
     [at[0] + by.x, at[1] + by.y]
 }
 
+/// `by_mm` as a way a move takes, for `cmd`: finite, and at most [`FURTHEST_MM`] either way.
+/// `drawing.dimension.snaps` asks it too, so it never answers for a move this refuses.
+pub(crate) fn check_way(cmd: &str, by_mm: [f64; 2]) -> Result<()> {
+    if !by_mm.iter().all(|v| v.is_finite() && v.abs() <= FURTHEST_MM) {
+        return Err(bad(cmd, format!("`by_mm` is a finite way on paper, at most {FURTHEST_MM} mm either way")));
+    }
+    Ok(())
+}
+
 fn move_objects(s: &mut Session, p: &Value) -> Result<Value> {
     let request: MoveParams = crate::schema::read(MOVE, p)?;
+    check_way(MOVE, request.by_mm)?;
     let by = Vec2::new(request.by_mm[0], request.by_mm[1]);
-    if !by.is_finite() || by.x.abs() > FURTHEST_MM || by.y.abs() > FURTHEST_MM {
-        return Err(bad(MOVE, format!("`by_mm` is a finite way on paper, at most {FURTHEST_MM} mm either way")));
-    }
     if request.objects.len() + request.labels.len() > MOST_OBJECTS {
         return Err(bad(MOVE, format!("at most {MOST_OBJECTS} things a call")));
     }
