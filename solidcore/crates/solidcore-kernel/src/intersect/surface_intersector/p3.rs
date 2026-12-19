@@ -543,10 +543,14 @@ pub(crate) fn push_touching_curve(
     let c1 = BSplineCurve::create_degenerate_curve(2, Vec3::from(tsp.uv_pos(SrfIndex::Second)))?;
     out.uv_curves[1].push(Curve::from(c1));
 
-    // deviation and type
-    let dist = tsp
-        .srf_pos(SrfIndex::First)
-        .distance(tsp.srf_pos(SrfIndex::Second));
+    // deviation and type: the two surfaces' points apart, and (#34749 review) at least the
+    // emitted point's distance from each of them, so it lies within its deviation of both
+    // surfaces wherever the caller put it (a degenerate contact emits a midpoint)
+    let (first, second) = (tsp.srf_pos(SrfIndex::First), tsp.srf_pos(SrfIndex::Second));
+    let dist = first
+        .distance(second)
+        .max(point.distance(first))
+        .max(point.distance(second));
     out.deviations.push(dist);
     out.curve_types.push(TsectCurveType::Touching);
     Ok(())
@@ -1169,6 +1173,14 @@ impl SurfaceIntersector<'_> {
                             if ignored(self.compute_point_values(k, uvs, &mut tsp, None, None))?
                                 .is_some()
                             {
+                                // (#34749 review) the gap between the two surfaces at the UVs
+                                // kept, as the single-value branch measures it: the deviation
+                                // then bounds that gap, not only the midpoint's distance; a gap
+                                // that cannot be measured keeps the values computed above
+                                if let Some(gap) = ignored(self.gap_at(k, [this, other], uvs))? {
+                                    tsp.deviation = tsp.deviation.max(gap);
+                                    tsp.start_gap = tsp.deviation;
+                                }
                                 self.use_boundary_point(
                                     k,
                                     tgt,

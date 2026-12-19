@@ -1228,6 +1228,45 @@ impl OffsetExecutive {
                         self.create_offset_solid(),
                     )?
                     .is_some_and(|g| g <= max2(tol, value));
+                    // (#34749 review) and on every other face of the edge alike: the edit moves
+                    // the curve every one of its faces holds, and the tolerance it raises is the
+                    // edge's on each of them
+                    let mut on_others = on_face;
+                    if on_face {
+                        for g in edge::faces(b, e, None)? {
+                            if g == f {
+                                continue;
+                            }
+                            let Some(surface_g) = b.face(g)?.surface.clone() else {
+                                on_others = false;
+                                break;
+                            };
+                            let key_g = (notifications.result_key_of)(EntityRef::Face(g)).key.0;
+                            let margin_g = self
+                                .offset_extension_margin(g)
+                                .max(vertex_point.distance(gap_end));
+                            let ext_g = self
+                                .get_create_extended_surface(kernel, key_g, &surface_g, margin_g)?
+                                .clone();
+                            let domain_g = ext_g.natural_uv_domain_with_nurb(kernel)?;
+                            let held =
+                                crate::query::curve_surface_gap::curve_surface_gap_bound_within(
+                                    kernel,
+                                    &ext_g,
+                                    &domain_g,
+                                    &curve,
+                                    [joined.min(), joined.max()],
+                                    CHORD_BOUND_FLOOR * tol,
+                                    [max2(tol, value), max2(tol, value)],
+                                    self.create_offset_solid(),
+                                )?
+                                .is_some_and(|d| d <= max2(tol, value));
+                            if !held {
+                                on_others = false;
+                                break;
+                            }
+                        }
+                    }
                     // the tolerance it is given stays one the B-rep's check accepts (test #59),
                     // or the edit would leave a body refused for that edge (#34749 review)
                     let allowed = value < crate::geom::tol::LARGE_SMALL_SIZE_RATIO * b.tolerance();
@@ -1252,7 +1291,7 @@ impl OffsetExecutive {
                     // the edited curve stays inside the face: it crosses none of its other
                     // edges, a hole's included (#34749 review)
                     let clear = ends_there
-                        && on_face
+                        && on_others
                         && allowed
                         && far_meets
                         && !Self::bridge_crosses_face(kernel, b, f, e, &curve, tol)?;
@@ -1486,26 +1525,31 @@ impl OffsetExecutive {
                 if o == e {
                     continue;
                 }
-                let at = if edge::start_vertex(b, o)? == Some(w) {
-                    true
-                } else if edge::end_vertex(b, o)? == Some(w) {
-                    false
-                } else {
+                let (starts, ends) = (
+                    edge::start_vertex(b, o)? == Some(w),
+                    edge::end_vertex(b, o)? == Some(w),
+                );
+                if !starts && !ends {
                     continue;
-                };
+                }
                 let Some(curve) = b.edge(o)?.curve.as_ref() else {
                     continue;
                 };
                 let ivl = b.edge(o)?.interval;
-                let p = curve.evaluate_point(kernel, if at { ivl.min() } else { ivl.max() })?;
-                // each joint as the scan judges it, with this pair's own tolerances: a gap
-                // the scan sees now and would skip after the raise is hidden (#34749 review)
-                let gap = p.distance(far_end);
+                // each end of it at `w` (both for a closed neighbour, #34749 review)
+                let at_w = [(starts, ivl.min()), (ends, ivl.max())]
+                    .into_iter()
+                    .filter_map(|(at, t)| at.then_some(t));
                 let o_tol = b.edge(o)?.tolerance;
                 let before = 10.0 * max2(max2(own_tol, o_tol), approx_tol);
                 let after = 10.0 * max2(max2(value, o_tol), approx_tol);
-                if gap > before && gap <= after {
-                    return Ok(false);
+                for t in at_w {
+                    // each joint as the scan judges it, with this pair's own tolerances: a gap
+                    // the scan sees now and would skip after the raise is hidden (#34749 review)
+                    let gap = curve.evaluate_point(kernel, t)?.distance(far_end);
+                    if gap > before && gap <= after {
+                        return Ok(false);
+                    }
                 }
             }
         }
