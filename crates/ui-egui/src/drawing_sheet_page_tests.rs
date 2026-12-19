@@ -2427,28 +2427,76 @@ fn dimension_tool_refuses_an_outline_and_an_edge_saying_why() {
     assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before + 1, "the outline alone still places its Ø");
 }
 
-/// A Ø between a cylinder's outline lines goes past one of its ends: with both picked and the
-/// pointer inside the rod's length, the tool says so before the click, in the engine's words
-/// without the command's name, rather than showing nothing (#20181). One line alone gives its
-/// length there (#23177).
+/// A Ø between a cylinder's outline lines can go between the rod's ends (#24363): with both picked
+/// and the pointer inside the rod's length, the tool shows no refusal, and a click there adds the
+/// Ø with its line across the rod. One line alone gives its length there (#23177).
 #[test]
-fn dimension_tool_says_why_it_cannot_place_before_the_click() {
+fn dimension_tool_places_a_cylinders_diameter_between_its_ends() {
     use crate::drawing_workspace::dimension::refusal;
     let mut h = rod_dimensioning();
-    let before = h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
     click_paper(&mut h, 140.0, 183.0);
     click_paper(&mut h, 140.0, 177.0);
     let paper = crate::scenario::rect_of("sheet:paper").unwrap();
     h.step(&json!({"move": [paper.left() + paper.width() * 140.0 / 420.0, paper.bottom() - paper.height() * 190.0 / 297.0]})).unwrap();
     h.frames(2);
-    let why = refusal(&h.app).map(str::to_owned).unwrap_or_default();
-    assert!(why.contains("Place it past an end") && !why.contains("drawing.dimension.add"), "{why:?}");
-    // Past the left end it places, and the reason is gone.
-    h.step(&json!({"move": [paper.left() + paper.width() * 100.0 / 420.0, paper.bottom() - paper.height() * 180.0 / 297.0]})).unwrap();
+    assert_eq!(refusal(&h.app), None, "no reason: it places there");
+    click_paper(&mut h, 140.0, 190.0);
+    let read = added_dimension(&mut h, &before);
+    assert!(read["record"]["kind"]["cylinder"].is_object(), "{read}");
+    assert_eq!(read["text"], "Ø12.00", "{read}");
+    assert!(read["record"]["between_mm"].is_number(), "its line lies across the rod: {read}");
+}
+
+/// Half a cone, cut along its axis with its upper outline left: the engine refuses to dimension it
+/// ("isn't a whole cone in this view"), whatever the pointer is over. The outline is at y = 180.75.
+fn half_cone_dimensioning() -> Harness {
+    let cone =
+        ("solid.cone", json!({"radius": 6, "top_radius": 3, "height": 100, "base": [0, 0, 0], "axis": "X", "body_name": "Cone", "operation": "new"}));
+    let cut = ("solid.box", json!({"corner": [-5, -10, -10], "length": 110, "width": 20, "height": 10, "operation": "cut"}));
+    side_on_dimensioning(&[cone, cut], &[(140.0, 180.75)])
+}
+
+/// A placement the engine refuses is said before the click, in the engine's words without the
+/// command's name, rather than showing nothing (#20181): the half cone's outline picked, the pointer
+/// over the view, and a click adds nothing.
+#[test]
+fn dimension_tool_says_why_it_cannot_place_before_the_click() {
+    use crate::drawing_workspace::dimension::refusal;
+    let mut h = half_cone_dimensioning();
+    let before = h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
+    click_paper(&mut h, 140.0, 180.75);
+    h.step(&json!({"move": on_screen(100.0, 190.0)})).unwrap();
     h.frames(2);
-    assert_eq!(refusal(&h.app), None);
-    click_paper(&mut h, 100.0, 180.0);
-    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before + 1);
+    let why = refusal(&h.app).map(str::to_owned).unwrap_or_default();
+    assert!(why.contains("isn't a whole cone in this view") && !why.contains("drawing.dimension.add"), "{why:?}");
+    click_paper(&mut h, 100.0, 190.0);
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before, "nothing is placed");
+}
+
+/// Where the engine won't place the dimension, Enter does what a click does: it adds nothing, keeps
+/// the picks and says why in the engine's words (#20181). The half cone's outline, the pointer
+/// over the view.
+#[test]
+fn dimension_tool_enter_where_it_cannot_place_adds_nothing_and_says_why() {
+    use crate::drawing_workspace::dimension::{picked_shapes, refusal};
+    let mut h = half_cone_dimensioning();
+    let before = h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
+    click_paper(&mut h, 140.0, 180.75);
+    h.step(&json!({"move": on_screen(100.0, 190.0)})).unwrap();
+    h.frames(2);
+    assert!(refusal(&h.app).is_some(), "the panel already says why");
+    // The status bar is cleared first, so the reason below is the one Enter gives.
+    h.app.status = None;
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before, "nothing is placed");
+    assert_eq!(picked_shapes(&h.app).len(), 1, "the pick stays");
+    let status = h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
+    assert!(status.contains("isn't a whole cone in this view"), "{status}");
+    // The message log holds the reason once: `run` reports it, and nothing writes it again.
+    let logged: u32 = h.app.messages.iter().filter(|m| m.text.contains("isn't a whole cone in this view")).map(|m| m.count).sum();
+    assert_eq!(logged, 1, "the reason is logged once");
 }
 
 /// Esc drops the tool's picks first and keeps the tool, as in a sketch; the next Esc leaves it.
@@ -3279,30 +3327,24 @@ fn dimension_tool_enter_places_the_dimension_where_its_preview_is() {
     assert_eq!(record_of(&by_enter), record_of(&by_click), "Enter places what a click there places");
 }
 
-/// Where the engine won't place the dimension, Enter does what a click does: it adds nothing, keeps
-/// the picks and says why in the engine's words (#20181). The rod's two outlines, with the pointer
-/// inside the rod's length.
+/// Enter places a cylinder's Ø between the rod's ends where its preview is, as a click there does
+/// (#24363): the rod's two outlines, with the pointer inside the rod's length. The picks are gone and
+/// the tool is still in hand.
 #[test]
-fn dimension_tool_enter_where_it_cannot_place_adds_nothing_and_says_why() {
-    use crate::drawing_workspace::dimension::{picked_shapes, refusal};
+fn dimension_tool_enter_places_a_cylinders_diameter_between_its_ends() {
+    use crate::drawing_workspace::dimension::picked_shapes;
     let mut h = rod_dimensioning();
-    let before = h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
     click_paper(&mut h, 140.0, 183.0);
     click_paper(&mut h, 140.0, 177.0);
     h.step(&json!({"move": on_screen(140.0, 190.0)})).unwrap();
     h.frames(2);
-    assert!(refusal(&h.app).is_some(), "the panel already says why");
-    // The status bar is cleared first, so the reason below is the one Enter gives.
-    h.app.status = None;
     h.step(&json!({"key": "Enter"})).unwrap();
     h.frames(2);
-    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before, "nothing is placed");
-    assert_eq!(picked_shapes(&h.app).len(), 2, "the picks stay");
-    let status = h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
-    assert!(status.contains("Place it past an end"), "{status}");
-    // The message log holds the reason once: `run` reports it, and nothing writes it again.
-    let logged: u32 = h.app.messages.iter().filter(|m| m.text.contains("Place it past an end")).map(|m| m.count).sum();
-    assert_eq!(logged, 1, "the reason is logged once");
+    let read = added_dimension(&mut h, &before);
+    assert!(read["record"]["between_mm"].is_number(), "{read}");
+    assert!(picked_shapes(&h.app).is_empty(), "the tool starts again");
+    assert!(crate::drawing_workspace::placing_dimension(&h.app), "the tool is still in hand");
 }
 
 /// Enter places nothing without a pick, and leaves a focused button its own Enter: the tool takes

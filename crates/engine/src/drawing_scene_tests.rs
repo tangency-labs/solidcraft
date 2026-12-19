@@ -4065,6 +4065,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 tolerance: None,
                 last_good: None,
                 from_model: None,
+                between_mm: None,
                 first_end: None,
                 second_end: None,
                 text_height: None,
