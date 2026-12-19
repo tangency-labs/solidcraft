@@ -1681,6 +1681,7 @@ surface.trim .keep Point3
 surface.trim .keep[] Point3
 surface.trim .keep_with Point3
 surface.trim .keep_with[] Point3
+surface.trim .keep_with[][] Point3
 surface.trim .plane<Plane>.origin PointExpr3
 surface.trim .plane<Plane>.origin<PointExpr3>.x LengthExpr
 surface.trim .plane<Plane>.origin<PointExpr3>.y LengthExpr
