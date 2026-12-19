@@ -525,6 +525,14 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     s.declare_overlaps(declared);
+    // No pair at all must not read as "no interference": with fewer than two solid bodies, or
+    // nothing on one side of `against`, nothing was compared (as inspect.clearance says, #26389).
+    let subjects = roles.iter().filter(|r| r.0).count();
+    let others = if against.is_some() { roles.iter().filter(|r| r.1).count() } else { subjects };
+    let note = (bodies.len() < 2 || subjects == 0 || others == 0).then(|| {
+        "no pair of solid bodies was left to check, so nothing was checked for interference and `count: 0` does not mean the bodies are clear: name a second body in `bodies`, or give the others in `against` (\"*\": the rest of the design)"
+            .to_string()
+    });
     let reply = InterferenceResult {
         count: hits.len(),
         thread_engagements,
@@ -548,6 +556,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
         tessellate_ms: round_ms(tessellate_ms),
         slowest,
         ms: round_ms(started.elapsed().as_secs_f64() * 1000.0),
+        note,
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
