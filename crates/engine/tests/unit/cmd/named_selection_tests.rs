@@ -318,3 +318,19 @@ fn a_deleted_feature_is_skipped_not_selected() {
     let applied = run(&mut s, "named_selection.apply", json!({"selection": "Both"}));
     assert_eq!((applied["selected"].as_u64(), applied["skipped"].as_u64()), (Some(0), Some(2)), "{applied} {:?}", s.selection);
 }
+
+/// Applying a selection whose items are all gone leaves nothing selected, also after Select All:
+/// the whole-body scope that command sets does not stay in force behind a reply of 0 selected.
+#[test]
+fn applying_a_selection_of_gone_items_ends_the_select_all_scope() {
+    let mut s = crate::session();
+    parts(&mut s);
+    let made_by = s.world_state().unwrap().body("Board").unwrap().feature;
+    run(&mut s, "named_selection.save", json!({"name": "Gone soon", "items": [{"type": "feature", "id": made_by}]}));
+    run(&mut s, "timeline.delete", json!({"feature": made_by.to_string()}));
+    run(&mut s, "select.all", json!({}));
+    assert!(s.all_bodies_selected());
+    let applied = run(&mut s, "named_selection.apply", json!({"selection": "Gone soon"}));
+    assert_eq!((applied["selected"].as_u64(), applied["skipped"].as_u64()), (Some(0), Some(1)), "{applied}");
+    assert!(!s.all_bodies_selected() && !s.has_selection());
+}
