@@ -1434,6 +1434,23 @@ pub fn draft_with(
         // effort: a check that fails itself leaves the kernel's own refusal, and never refuses
         // a draft the kernel builds
         let through = drafted_through(k, b, &picked, &surfaces).ok().flatten();
+        // the full rounds between drafted walls follow them (tangency-labs/solidcore#3754): each
+        // given its new cylinder by the kernel and moved with the walls in the same call
+        let (picked, surfaces) = {
+            let (mut picked, mut surfaces) = (picked, surfaces);
+            match solidcore::offset::draft::full_round_followers(
+                k, b, &picked, &surfaces, &the_draft,
+            ) {
+                Ok(more) => {
+                    for (f, s) in more {
+                        picked.push(f);
+                        surfaces.push(s);
+                    }
+                }
+                Err(e) => return Ok(Err(status(e, &in_order(order)))),
+            }
+            (picked, surfaces)
+        };
         mark_moved(b, &picked)?;
         // the tangent blends on the drafted faces follow them: taken off, the faces drafted,
         // put back (the kernel's face move whose blends follow; with none, the local operation)
