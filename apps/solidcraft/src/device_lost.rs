@@ -14,6 +14,21 @@ use crate::startup;
 /// Set on the start after a lost device: when the device was lost (seconds since 1970).
 pub const LOST_ENV: &str = "SOLIDCRAFT_DEVICE_LOST";
 
+#[cfg(target_os = "macos")]
+const PREVIOUS_PID: &str = "SOLIDCRAFT_DEVICE_LOST_PID";
+
+/// A lost-device restart can be launched before process exit releases a late writer's
+/// lock. Finish the handoff before the new window does its one recovery scan.
+#[cfg(target_os = "macos")]
+pub fn wait_for_recovery(dir: &std::path::Path) {
+    if let Some(pid) = std::env::var(PREVIOUS_PID).ok().and_then(|s| s.parse::<u32>().ok())
+        && pid != std::process::id()
+        && !solidcraft_engine::recovery::wait_for_writers(dir, pid, END_GRACE)
+    {
+        log::warn!("recovery: previous process {pid} still owns an autosave");
+    }
+}
+
 /// Set on the start after a lost device: why it was lost, as wgpu said it. The old process's
 /// session journal, which recorded it, is gone by then.
 pub const REASON_ENV: &str = "SOLIDCRAFT_DEVICE_LOST_REASON";
@@ -159,6 +174,8 @@ pub fn restart(software: bool, lost_at: u64, reason: &str, unkept: &[String]) {
     let Ok(exe) = std::env::current_exe() else { return };
     let exe = executable(exe, std::env::var("APPIMAGE").ok().as_deref(), std::env::var("APPDIR").ok().as_deref(), std::path::Path::is_file);
     let mut command = command(exe, std::env::args_os().skip(1), software, lost_at, reason, unkept);
+    #[cfg(target_os = "macos")]
+    command.env(PREVIOUS_PID, std::process::id().to_string());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
