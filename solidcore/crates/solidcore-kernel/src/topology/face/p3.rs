@@ -912,6 +912,414 @@ impl LoopOrientationSampler<'_> {
 }
 
 /// The orientation of the closed UV loop of `uv_curves` (curve `i` taken backwards where
+/// Not upstream: certified Green's-theorem signed area orientation for a closed UV loop
+/// whose trims are clamped degree-1 non-rational B-spline polylines (`w == NOW` or `1.0`)
+/// and/or clamped degree-2 positive-weight piecewise rational Bezier B-splines (interior
+/// knots strictly increasing with multiplicity 2, e.g. NURBS circles, arcs, ellipses).
+///
+/// For any rational quadratic Bezier span `(P_0, P_1, P_2)` with positive weights
+/// `w_0, w_1, w_2 > 0`, the signed lobe area between chord `P_0 -> P_2` and the arc is
+/// `A_lobe = T * I(w_0, w_1, w_2)` where `T = 0.5 * ((P_1 - P_0) x (P_2 - P_0))` and
+/// `I = int_0^inf 2 w_1 w_2 s^2 / D(s)^2 ds`. Since `h(s) = w_2 s^2 / D(s)` has
+/// `h'(s) = (2 w_0 w_2 s + 2 w_1 w_2 s^2) / D(s)^2 > integrand > 0` on `(0, inf)` with
+/// `h(0) = 0, h(inf) = 1`, we have strictly `0 < I < 1`, so `A_lobe` lies strictly inside
+/// `[min(0, T), max(0, T)]`. Computed in outward-rounded interval arithmetic (`Ivl`)
+/// without cloning `NurbsCurve`s or running polynomial quadrature; returns `None` when any
+/// curve falls outside this form or the enclosure contains 0 (caller falls back to
+/// `loop_area_sign`).
+fn certified_low_degree_orientation(uv_curves: &[&Curve], senses: &[bool]) -> Option<OrientType> {
+    use crate::blend::fillet_section::interval::Ivl;
+    use crate::nurbs::math::{CPoint, NOW};
+
+    if uv_curves.is_empty() || senses.len() < uv_curves.len() {
+        return None;
+    }
+    for &c in uv_curves {
+        let bs = c.b_spline_base()?;
+        let nurb = bs.nurb.as_ref()?;
+        let cpts = nurb.cpts();
+        let knots = nurb.knots();
+        let is_rat = nurb.is_rational();
+        match nurb.degree() {
+            1 => {
+                if cpts.len() < 2 || knots.len() != cpts.len().checked_add(2)? {
+                    return None;
+                }
+                let km2 = knots.len().checked_sub(2).and_then(|i| knots.get(i))?;
+                let interior = knots.get(1..knots.len().saturating_sub(1))?;
+                let (Some(&k0), Some(&k1), Some(&km1)) =
+                    (knots.first(), knots.get(1), knots.last())
+                else {
+                    return None;
+                };
+                if !(k0 == k1
+                    && *km2 == km1
+                    && k0 < km1
+                    && k0.is_finite()
+                    && km1.is_finite()
+                    && interior
+                        .windows(2)
+                        .all(|w| matches!(w, [a, b] if a.is_finite() && b.is_finite() && a < b)))
+                {
+                    return None;
+                }
+                if !cpts.iter().all(|cp| {
+                    (cp.w != NOW) == is_rat
+                        && (cp.w == NOW || cp.w == 1.0)
+                        && cp.x.is_finite()
+                        && cp.y.is_finite()
+                }) {
+                    return None;
+                }
+            }
+            2 => {
+                let n = cpts.len();
+                if n < 3 || (n - 1) % 2 != 0 || knots.len() != n.checked_add(3)? {
+                    return None;
+                }
+                let spans = (n - 1) / 2;
+                let m = knots.len().checked_sub(1)?;
+                let (Some(&k0), Some(&k1), Some(&k2)) = (knots.first(), knots.get(1), knots.get(2))
+                else {
+                    return None;
+                };
+                let (Some(&km2), Some(&km1), Some(&km0)) = (
+                    knots.get(m.checked_sub(2)?),
+                    knots.get(m.checked_sub(1)?),
+                    knots.get(m),
+                ) else {
+                    return None;
+                };
+                if !(k0.is_finite()
+                    && km0.is_finite()
+                    && k0 == k1
+                    && k1 == k2
+                    && km2 == km1
+                    && km1 == km0
+                    && k0 < km0)
+                {
+                    return None;
+                }
+                for s in 0..spans {
+                    let i_start = 2usize.checked_add(s.checked_mul(2)?)?;
+                    let (&ks, &ke) = (knots.get(i_start)?, knots.get(i_start.checked_add(1)?)?);
+                    if !(ks.is_finite() && ke.is_finite() && ks < ke) {
+                        return None;
+                    }
+                    if s > 0 {
+                        let &kp = knots.get(i_start.checked_sub(1)?)?;
+                        if kp != ks {
+                            return None;
+                        }
+                    }
+                }
+                if !cpts.iter().all(|cp| {
+                    (cp.w != NOW) == is_rat
+                        && (cp.w == NOW || (cp.w.is_finite() && cp.w > 0.0))
+                        && cp.x.is_finite()
+                        && cp.y.is_finite()
+                }) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    let euclid_ivl = |cp: &CPoint| -> Option<(Ivl, Ivl)> {
+        if cp.w == NOW || cp.w == 1.0 {
+            Some((Ivl::from(cp.x), Ivl::from(cp.y)))
+        } else if cp.w.is_finite() && cp.w > 0.0 {
+            let w = Ivl::from(cp.w);
+            let x = Ivl::from(cp.x) / w;
+            let y = Ivl::from(cp.y) / w;
+            (x.lo.is_finite() && x.hi.is_finite() && y.lo.is_finite() && y.hi.is_finite())
+                .then_some((x, y))
+        } else {
+            None
+        }
+    };
+
+    let half = Ivl::from(0.5);
+    let add_seg = |sum: Ivl, x0: Ivl, a: (Ivl, Ivl), b: (Ivl, Ivl)| -> Ivl {
+        sum + ((a.0 - x0) + (b.0 - x0)) * (b.1 - a.1) * half
+    };
+
+    let mut first_pt: Option<(Ivl, Ivl)> = None;
+    let mut prev_pt: Option<(Ivl, Ivl)> = None;
+    let mut x0 = Ivl::from(0.0);
+    let mut sum = Ivl::from(0.0);
+
+    for (&c, &forwards) in uv_curves.iter().zip(senses.iter()) {
+        let nurb = c.b_spline_base()?.nurb.as_ref()?;
+        let cpts = nurb.cpts();
+        match nurb.degree() {
+            1 => {
+                if forwards {
+                    for cp in cpts {
+                        let pt = euclid_ivl(cp)?;
+                        if let Some(prev) = prev_pt {
+                            sum = add_seg(sum, x0, prev, pt);
+                        } else {
+                            first_pt = Some(pt);
+                            x0 = Ivl::from(pt.0.lo);
+                        }
+                        prev_pt = Some(pt);
+                    }
+                } else {
+                    for cp in cpts.iter().rev() {
+                        let pt = euclid_ivl(cp)?;
+                        if let Some(prev) = prev_pt {
+                            sum = add_seg(sum, x0, prev, pt);
+                        } else {
+                            first_pt = Some(pt);
+                            x0 = Ivl::from(pt.0.lo);
+                        }
+                        prev_pt = Some(pt);
+                    }
+                }
+            }
+            2 => {
+                let spans = (cpts.len() - 1) / 2;
+                let mut emit_span =
+                    |p0: (Ivl, Ivl), p1: (Ivl, Ivl), p2: (Ivl, Ivl)| -> Option<()> {
+                        if let Some(prev) = prev_pt {
+                            sum = add_seg(sum, x0, prev, p0);
+                        } else {
+                            first_pt = Some(p0);
+                            x0 = Ivl::from(p0.0.lo);
+                        }
+                        sum = add_seg(sum, x0, p0, p2);
+                        let tri =
+                            ((p1.0 - p0.0) * (p2.1 - p0.1) - (p1.1 - p0.1) * (p2.0 - p0.0)) * half;
+                        if !(tri.lo.is_finite() && tri.hi.is_finite()) {
+                            return None;
+                        }
+                        sum = sum + Ivl::new(tri.lo.min(0.0), tri.hi.max(0.0));
+                        prev_pt = Some(p2);
+                        Some(())
+                    };
+                if forwards {
+                    for s in 0..spans {
+                        let base = s.checked_mul(2)?;
+                        let p0 = euclid_ivl(cpts.get(base)?)?;
+                        let p1 = euclid_ivl(cpts.get(base.checked_add(1)?)?)?;
+                        let p2 = euclid_ivl(cpts.get(base.checked_add(2)?)?)?;
+                        emit_span(p0, p1, p2)?;
+                    }
+                } else {
+                    for s in (0..spans).rev() {
+                        let base = s.checked_mul(2)?;
+                        let p0 = euclid_ivl(cpts.get(base.checked_add(2)?)?)?;
+                        let p1 = euclid_ivl(cpts.get(base.checked_add(1)?)?)?;
+                        let p2 = euclid_ivl(cpts.get(base)?)?;
+                        emit_span(p0, p1, p2)?;
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    if let (Some(prev), Some(first)) = (prev_pt, first_pt) {
+        sum = add_seg(sum, x0, prev, first);
+    }
+    if !(sum.lo.is_finite() && sum.hi.is_finite()) {
+        return None;
+    }
+    if sum.lo > 0.0 {
+        Some(OrientType::Same)
+    } else if sum.hi < 0.0 {
+        Some(OrientType::Opposite)
+    } else {
+        None
+    }
+}
+
+/// Borrowed variant of [`uv_loop_orientation`] (no `bounds`, avoids cloning every trim
+/// curve when all trims are already present on `b`).
+fn uv_loop_orientation_refs(
+    k: &Kernel,
+    uv_curves: &[&Curve],
+    senses: &[bool],
+) -> Result<OrientType> {
+    if let Some(orient) = certified_low_degree_orientation(uv_curves, senses) {
+        return Ok(orient);
+    }
+    let mut nurbs = Vec::new();
+    for &c in uv_curves {
+        let Some(bs) = c.b_spline_base() else {
+            return Ok(OrientType::Unknown);
+        };
+        nurbs.push(NurbsCurve::of(bs)?);
+    }
+    if senses.len() < nurbs.len() {
+        return Err(null("ComputeLoopOrientation: fewer senses than curves"));
+    }
+    let lp: Vec<(&NurbsCurve, bool)> = nurbs.iter().zip(senses.iter().copied()).collect();
+    // the control polygons first: a sign they decide is the area's, so the one certified
+    if let Some(positive) = crate::mass::loop_area::bezier_hull_area_sign(&lp) {
+        return Ok(if positive {
+            OrientType::Same
+        } else {
+            OrientType::Opposite
+        });
+    }
+    Ok(match loop_area_sign(k, &lp)? {
+        LoopAreaSign::Positive(_) => OrientType::Same,
+        LoopAreaSign::Negative(_) => OrientType::Opposite,
+        LoopAreaSign::Undecided(_) => OrientType::Unknown,
+    })
+}
+
+/// Whether `eu` has a UV trim that is a `Line` or clamped non-rational degree-1 `BSpline`
+/// covering its edge's finite interval (so `normalized_evaluate` at its ends is infallible).
+fn has_infallible_linear_trim(b: &Brep, eu: EdgeuseId) -> Result<bool> {
+    let Some(trim) = eu1::uv_trim_curve(b, eu)?.0 else {
+        return Ok(false);
+    };
+    let Some(e) = eu1::edge(b, eu)? else {
+        return Ok(false);
+    };
+    let edge_ivl = b.edge(e)?.interval;
+    if !(edge_ivl.min().is_finite()
+        && edge_ivl.max().is_finite()
+        && edge_ivl.min() <= edge_ivl.max())
+    {
+        return Ok(false);
+    }
+    let nat = trim.natural_interval();
+    if !(nat.min().is_finite()
+        && nat.max().is_finite()
+        && edge_ivl.min() >= nat.min() - EFF_ZERO
+        && edge_ivl.max() <= nat.max() + EFF_ZERO)
+    {
+        return Ok(false);
+    }
+    match trim.kind() {
+        CurveKind::Line(_) => Ok(true),
+        CurveKind::BSpline(bs) => {
+            let Some(nurb) = bs.nurb.as_ref() else {
+                return Ok(false);
+            };
+            let cpts = nurb.cpts();
+            let knots = nurb.knots();
+            let valid = nurb.degree() == 1
+                && cpts.len() >= 2
+                && knots.len() == cpts.len() + 2
+                && knots.first() == knots.get(1)
+                && knots.len().checked_sub(2).and_then(|i| knots.get(i)) == knots.last()
+                && knots
+                    .windows(2)
+                    .all(|w| matches!(w, [a, b] if a.is_finite() && b.is_finite() && a <= b))
+                && cpts.iter().all(|cp| {
+                    (cp.w == crate::nurbs::math::NOW || cp.w == 1.0)
+                        && cp.x.is_finite()
+                        && cp.y.is_finite()
+                });
+            Ok(valid)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Not upstream (under `Kernel::memoize_curve_caches`): proves `face2::are_connected(prev, eu)`
+/// returns `true` on a planar face without calling `compute_uv_point` (`local_point_solve`)
+/// twice when `mate(prev)` and `eu` meet at the same vertex `v`, `v`'s orthogonal planar
+/// projection lies inside the face domain well within `v.tolerance + face.tolerance`, and
+/// all four corner trims are infallible linear trims (so both `compute_uv_point` calls
+/// converge to the identical planar projection). Returns `Ok(None)` to fall back to
+/// `face2::are_connected`.
+fn planar_corner_connected(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    prev: EdgeuseId,
+    eu: EdgeuseId,
+) -> Result<Option<bool>> {
+    use crate::surface::surface::SurfaceKind;
+    use crate::topology::VertexuseOwner;
+
+    if !k.memoize_curve_caches {
+        return Ok(None);
+    }
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let SurfaceKind::Plane(plane) = surface.kind() else {
+        return Ok(None);
+    };
+    let Some(mate) = eu1::mate(b, prev)? else {
+        return Ok(None);
+    };
+    let (Some(vu1), Some(vu2)) = (eu1::vertexuse(b, mate)?, eu1::vertexuse(b, eu)?) else {
+        return Ok(None);
+    };
+    let (Some(v1), Some(v2)) = (vu1::vertex(b, vu1)?, vu1::vertex(b, vu2)?) else {
+        return Ok(None);
+    };
+    if v1 != v2 {
+        return Ok(None);
+    }
+    let (VertexuseOwner::Edgeuse(Some(eu_a)), VertexuseOwner::Edgeuse(Some(eu_b))) =
+        (b.vertexuse(vu1)?.owner, b.vertexuse(vu2)?.owner)
+    else {
+        return Ok(None);
+    };
+    if eu1::face(b, eu_a)? != Some(f) || eu1::face(b, eu_b)? != Some(f) {
+        return Ok(None);
+    }
+    let (Some(cw_a), Some(cw_b)) = (b.edgeuse(eu_a)?.cw, b.edgeuse(eu_b)?.cw) else {
+        return Ok(None);
+    };
+    if !(has_infallible_linear_trim(b, eu_a)?
+        && has_infallible_linear_trim(b, cw_a)?
+        && has_infallible_linear_trim(b, eu_b)?
+        && has_infallible_linear_trim(b, cw_b)?)
+    {
+        return Ok(None);
+    }
+    let domain = face2::uv_domain(b, f)?;
+    if !(domain.min().x.is_finite()
+        && domain.min().y.is_finite()
+        && domain.max().x.is_finite()
+        && domain.max().y.is_finite()
+        && domain.min().x <= domain.max().x
+        && domain.min().y <= domain.max().y)
+    {
+        return Ok(None);
+    }
+    let vert = b.vertex(v1)?;
+    let (v_pt, v_tol) = (vert.point, vert.tolerance);
+    let f_tol = b.face(f)?.tolerance;
+    if !(v_pt.x.is_finite()
+        && v_pt.y.is_finite()
+        && v_pt.z.is_finite()
+        && v_tol.is_finite()
+        && v_tol > 0.0
+        && f_tol.is_finite()
+        && f_tol >= 0.0)
+    {
+        return Ok(None);
+    }
+    let uv_raw = plane.project_point_to_uv_domain(v_pt);
+    if !(uv_raw.x.is_finite() && uv_raw.y.is_finite() && domain.contains_point(uv_raw, 0.0)) {
+        return Ok(None);
+    }
+    let surf_pt = plane.evaluate_point_fast(uv_raw);
+    if !(surf_pt.x.is_finite() && surf_pt.y.is_finite() && surf_pt.z.is_finite()) {
+        return Ok(None);
+    }
+    if v_pt.distance(surf_pt) > (v_tol + f_tol) * 0.5 {
+        return Ok(None);
+    }
+    let uv_tol = map_to_2d(k, v_tol, uv_raw, surface)?;
+    if !(uv_tol.is_finite() && uv_tol > 1e-10) {
+        return Ok(None);
+    }
+    Ok(Some(true))
+}
+
+/// The orientation of the closed UV loop of `uv_curves` (curve `i` taken backwards where
 /// `senses[i]` is false) from the sign of its certified signed area
 /// ([`loop_area_sign`]; first from the control polygons of the curves' Bézier pieces where
 /// they decide it, [`crate::mass::loop_area::bezier_hull_area_sign`], the same sign without
@@ -938,30 +1346,8 @@ pub fn uv_loop_orientation(
             _ => {}
         }
     }
-    let mut nurbs = Vec::new();
-    for c in uv_curves {
-        let Some(bs) = c.b_spline_base() else {
-            return Ok(OrientType::Unknown);
-        };
-        nurbs.push(NurbsCurve::of(bs)?);
-    }
-    if senses.len() < nurbs.len() {
-        return Err(null("ComputeLoopOrientation: fewer senses than curves"));
-    }
-    let lp: Vec<(&NurbsCurve, bool)> = nurbs.iter().zip(senses.iter().copied()).collect();
-    // the control polygons first: a sign they decide is the area's, so the one certified
-    if let Some(positive) = crate::mass::loop_area::bezier_hull_area_sign(&lp) {
-        return Ok(if positive {
-            OrientType::Same
-        } else {
-            OrientType::Opposite
-        });
-    }
-    Ok(match loop_area_sign(k, &lp)? {
-        LoopAreaSign::Positive(_) => OrientType::Same,
-        LoopAreaSign::Negative(_) => OrientType::Opposite,
-        LoopAreaSign::Undecided(_) => OrientType::Unknown,
-    })
+    let refs: Vec<&Curve> = uv_curves.iter().collect();
+    uv_loop_orientation_refs(k, &refs, senses)
 }
 
 /// `ComputeLoopOrientation`: the orientation of loop `l` on the face: `Same` (counter-
@@ -1013,7 +1399,6 @@ pub fn compute_loop_orientation(
     // Integrate UVArea within the loop by walking the UVTrimCurves to determine its
     // orientation. The normal path can use or create derived trims. An explicit 3D
     // request skips this path even when cached trims are present.
-    let mut uv_curves: Vec<Curve> = Vec::new();
     let mut senses: Vec<bool> = Vec::new();
     let mut uv_curves_ok = !do_3d_loop_computation;
 
@@ -1022,17 +1407,20 @@ pub fn compute_loop_orientation(
         if !uv_curves_ok {
             break;
         }
-        let ok = get_or_create_uv_trim_curve(k, b, eu, false)?.0.is_ok();
-        let uv_curve = eu1::uv_trim_curve(b, eu)?.0.cloned();
+        let ok = if eu1::uv_trim_curve(b, eu)?.0.is_some() {
+            true
+        } else {
+            get_or_create_uv_trim_curve(k, b, eu, false)?.0.is_ok()
+        };
+        let has_uv_curve = ok && eu1::uv_trim_curve(b, eu)?.0.is_some();
 
         // no work - UVTrimCurve is missing - go try the 3d algorithm
-        let Some(uv_curve) = uv_curve.filter(|_| ok) else {
+        if !has_uv_curve {
             uv_curves_ok = false; // If a problem with any uv curve, force 3d computation.
             break;
-        };
+        }
 
-        // build UVTrimCurve data arrays
-        uv_curves.push(uv_curve);
+        // build UVTrimCurve sense array
         senses.push(eu1::orientation(b, eu)? == OrientType::Same);
 
         // Check if UVTrimCurves are connected in UV space (not always near
@@ -1042,7 +1430,11 @@ pub fn compute_loop_orientation(
                 .get(ii - 1)
                 .copied()
                 .ok_or_else(|| null("ComputeLoopOrientation: no previous edge use"))?;
-            if !face2::are_connected(k, b, prev, eu, true, false)?.connected {
+            let connected = match planar_corner_connected(k, b, f, prev, eu)? {
+                Some(c) => c,
+                None => face2::are_connected(k, b, prev, eu, true, false)?.connected,
+            };
+            if !connected {
                 uv_curves_ok = false;
                 break;
             }
@@ -1054,7 +1446,11 @@ pub fn compute_loop_orientation(
         let (Some(&last), Some(&first)) = (edgeuses.last(), edgeuses.first()) else {
             return Err(null("ComputeLoopOrientation: loop use without edge uses"));
         };
-        if !face2::are_connected(k, b, last, first, true, false)?.connected {
+        let connected = match planar_corner_connected(k, b, f, last, first)? {
+            Some(c) => c,
+            None => face2::are_connected(k, b, last, first, true, false)?.connected,
+        };
+        if !connected {
             uv_curves_ok = false;
         }
     }
@@ -1064,7 +1460,24 @@ pub fn compute_loop_orientation(
         // Not upstream (#15107): the sign of the loop's certified signed area, not a
         // sampled polygon's area against its box (a thin loop far from the origin has an
         // area far below its box's and came out zero area).
-        match uv_loop_orientation(k, &uv_curves, &senses, uv_bounds.as_deref_mut()) {
+        let uv_orient = if let Some(bounds) = uv_bounds.as_deref_mut() {
+            let mut uv_curves: Vec<Curve> = Vec::new();
+            for &eu in &edgeuses {
+                if let Some(c) = eu1::uv_trim_curve(b, eu)?.0 {
+                    uv_curves.push(c.clone());
+                }
+            }
+            uv_loop_orientation(k, &uv_curves, &senses, Some(bounds))
+        } else {
+            let mut uv_refs: Vec<&Curve> = Vec::new();
+            for &eu in &edgeuses {
+                if let Some(c) = eu1::uv_trim_curve(b, eu)?.0 {
+                    uv_refs.push(c);
+                }
+            }
+            uv_loop_orientation_refs(k, &uv_refs, &senses)
+        };
+        match uv_orient {
             Ok(o) if o != OrientType::Unknown => return Ok(o),
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             // a failure or an undecided sign falls through to the 3D walk
@@ -3910,5 +4323,156 @@ mod tests {
         };
         // the hole's four corners, once, as it goes back on
         assert_eq!([2, 16].map(notices), [4, 4]);
+    }
+
+    #[test]
+    fn certified_low_degree_orientation_handles_rational_quadratics_and_fallbacks() {
+        use super::{certified_low_degree_orientation, uv_loop_orientation_refs, OrientType};
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as RawNurbs;
+        use crate::nurbs::math::{CPoint, NOZ};
+
+        let make_curve = |deg: usize, knots: Vec<f64>, cpts: Vec<CPoint>| -> Curve {
+            let mut bs = BSplineCurve::new(2);
+            bs.nurb = Some(RawNurbs::new(cpts, deg, knots).unwrap());
+            Curve::from(bs)
+        };
+        let hp = |x: f64, y: f64, w: f64| CPoint::new(x * w, y * w, NOZ, w);
+
+        // 1. Standard 4-span rational quadratic circle (radius 3, centered at (5, -2)):
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let (cx, cy, r) = (5.0, -2.0, 3.0);
+        let circle = make_curve(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0],
+            vec![
+                hp(cx + r, cy, 1.0),
+                hp(cx + r, cy + r, w),
+                hp(cx, cy + r, 1.0),
+                hp(cx - r, cy + r, w),
+                hp(cx - r, cy, 1.0),
+                hp(cx - r, cy - r, w),
+                hp(cx, cy - r, 1.0),
+                hp(cx + r, cy - r, w),
+                hp(cx + r, cy, 1.0),
+            ],
+        );
+        let k = Kernel::default();
+        assert_eq!(
+            certified_low_degree_orientation(&[&circle], &[true]),
+            Some(OrientType::Same)
+        );
+        assert_eq!(
+            certified_low_degree_orientation(&[&circle], &[false]),
+            Some(OrientType::Opposite)
+        );
+        assert_eq!(
+            uv_loop_orientation_refs(&k, &[&circle], &[true]).unwrap(),
+            OrientType::Same
+        );
+        assert_eq!(
+            uv_loop_orientation_refs(&k, &[&circle], &[false]).unwrap(),
+            OrientType::Opposite
+        );
+
+        // 2. Mixed degree-1 line segments + concave degree-2 arc inside a CCW rectangle.
+        let line = |a: (f64, f64), b: (f64, f64)| {
+            make_curve(
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![
+                    CPoint::new(a.0, a.1, NOZ, 1.0),
+                    CPoint::new(b.0, b.1, NOZ, 1.0),
+                ],
+            )
+        };
+        let concave_arc = make_curve(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![hp(4.0, 0.0, 1.0), hp(3.5, 2.0, 0.8), hp(4.0, 4.0, 1.0)],
+        );
+        let bot = line((0.0, 0.0), (4.0, 0.0));
+        let top = line((4.0, 4.0), (0.0, 4.0));
+        let left = line((0.0, 4.0), (0.0, 0.0));
+        assert_eq!(
+            certified_low_degree_orientation(
+                &[&bot, &concave_arc, &top, &left],
+                &[true, true, true, true]
+            ),
+            Some(OrientType::Same)
+        );
+        assert_eq!(
+            certified_low_degree_orientation(
+                &[&left, &top, &concave_arc, &bot],
+                &[false, false, false, false]
+            ),
+            Some(OrientType::Opposite)
+        );
+
+        // 3. Thin crescent whose lobe-bound enclosure straddles 0 -> returns None and
+        //    falls back cleanly to exact `loop_area_sign`.
+        let outer_arc = make_curve(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![hp(0.0, 0.0, 1.0), hp(1.0, 2.0, 1.0), hp(2.0, 0.0, 1.0)],
+        );
+        let inner_arc = make_curve(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![hp(2.0, 0.0, 1.0), hp(1.0, 1.8, 1.0), hp(0.0, 0.0, 1.0)],
+        );
+        assert_eq!(
+            certified_low_degree_orientation(&[&outer_arc, &inner_arc], &[true, true]),
+            None
+        );
+        assert_eq!(
+            uv_loop_orientation_refs(&k, &[&outer_arc, &inner_arc], &[true, true]).unwrap(),
+            OrientType::Opposite
+        );
+
+        // 4. Non-positive weight -> must reject and fall back (never falsely certify).
+        let bad_weight = make_curve(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![
+                CPoint::new(0.0, 0.0, NOZ, 1.0),
+                CPoint::new(1.0, 1.0, NOZ, -0.5),
+                CPoint::new(2.0, 0.0, NOZ, 1.0),
+            ],
+        );
+        assert_eq!(
+            certified_low_degree_orientation(&[&bad_weight], &[true]),
+            None
+        );
+
+        // 5. Non-multiplicity-2 interior knot (C1 quadratic B-spline, not piecewise Bezier)
+        //    -> must reject and fall back.
+        let c1_quad = make_curve(
+            2,
+            vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+            vec![
+                hp(0.0, 0.0, 1.0),
+                hp(1.0, 0.0, 1.0),
+                hp(1.0, 1.0, 1.0),
+                hp(0.0, 0.0, 1.0),
+            ],
+        );
+        assert_eq!(certified_low_degree_orientation(&[&c1_quad], &[true]), None);
+
+        // 6. Mixed NOW and explicit finite weight -> must reject so `euclid_ivl` stays
+        //    consistent with `nurb.is_rational()`.
+        let mixed_weight = make_curve(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![
+                CPoint::new(0.0, 0.0, NOZ, crate::nurbs::math::NOW),
+                CPoint::new(1.0, 1.0, NOZ, 1.0),
+                CPoint::new(2.0, 0.0, NOZ, crate::nurbs::math::NOW),
+            ],
+        );
+        assert_eq!(
+            certified_low_degree_orientation(&[&mixed_weight], &[true]),
+            None
+        );
     }
 }

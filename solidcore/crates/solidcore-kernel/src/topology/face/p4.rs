@@ -1667,9 +1667,7 @@ pub fn find_vertex_sector(
         };
         let has_uv_trim_curve = eu1::uv_trim_curve(b, eu1)?.0.is_some();
         let mut on_singularity = false;
-        let on_seam;
-        let mut missing_seam_u = false;
-        let mut missing_seam_v = false;
+        let mut missing_seam: Option<vertexuse::MissingSeam> = None;
         let mut sing_dir = SurfParamType::Unknown;
         let mut dist_uv = 0.0;
         let mut eu1_uv = Point2::new(0.0, 0.0);
@@ -1713,11 +1711,11 @@ pub fn find_vertex_sector(
                 out.problem = ClassifyProblem::VertexOnSingularity;
             }
 
-            // look for broken Brep condition - sector includes a missing Seam
-            let m = vertexuse::is_sector_missing_seam(k, b, vu, uv_space_okay)?;
-            on_seam = m.missing;
-            missing_seam_u = m.u;
-            missing_seam_v = m.v;
+            // look for broken Brep condition - sector includes a missing Seam; defer when
+            // side-effect-free so non-seam/in-tolerance sectors avoid `compute_uv_sector`.
+            if !can_defer_missing_seam(b, eu1, e1, uv_space_okay) {
+                missing_seam = Some(vertexuse::is_sector_missing_seam(k, b, vu, uv_space_okay)?);
+            }
         } else {
             // just find bIsOnSingularity and bIsOnSeam with 3d checks
             let mut min_pole_dist_sq = BIG_DOUBLE;
@@ -1774,8 +1772,7 @@ pub fn find_vertex_sector(
             if c.closed_v {
                 dist_v = seam_distance(k, c.seam_v.as_ref(), vertex_point, xsect_tol_3d, dist_v)?;
             }
-            on_seam =
-                (c.closed_u && dist_u < xsect_tol_3d) || (c.closed_v && dist_v < xsect_tol_3d);
+            let _ = (dist_u, dist_v);
         } // end find bIsOnSingularity with 3d checks
 
         // get this loop's Edgeuse->neighbor and its param for this vertex
@@ -1814,9 +1811,14 @@ pub fn find_vertex_sector(
                         && (vertex_uv.x - eu1_uv.x).abs() > 100.0 * EFF_ZERO_SQRT)
                     || (sing_dir == SurfParamType::U
                         && (vertex_uv.y - eu1_uv.y).abs() > 100.0 * EFF_ZERO_SQRT))
-                && (!on_seam || (!missing_seam_u && !missing_seam_v))
             {
-                continue;
+                let m = match missing_seam {
+                    Some(m) => m,
+                    None => vertexuse::is_sector_missing_seam(k, b, vu, uv_space_okay)?,
+                };
+                if !m.missing || (!m.u && !m.v) {
+                    continue;
+                }
             }
         } else if test_vu.len() > 1 {
             // skip vertex uses whose edgeuse normalXbinormal planes do not contain the
@@ -1905,6 +1907,46 @@ pub fn find_vertex_sector(
 
     // If make it to here no valid sector found.
     Ok(out)
+}
+
+/// Whether `vertexuse::is_sector_missing_seam` in [`find_vertex_sector`] can be deferred
+/// until its result is actually read at the boundary-skip guard without omitting any error
+/// or lazy UV trim creation.
+fn can_defer_missing_seam(b: &Brep, eu1: EdgeuseId, e1: EdgeId, uv_space_okay: bool) -> bool {
+    let Ok(eu1_rec) = b.edgeuse(eu1) else {
+        return false;
+    };
+    let Some(eu_cw) = eu1_rec.cw else {
+        return false;
+    };
+    let Ok(cw_rec) = b.edgeuse(eu_cw) else {
+        return false;
+    };
+    let Some(e_cw) = cw_rec.edge else {
+        return false;
+    };
+    if b.edge(e1).ok().and_then(|e| e.curve.as_ref()).is_none()
+        || b.edge(e_cw).ok().and_then(|e| e.curve.as_ref()).is_none()
+    {
+        return false;
+    }
+    let Ok(Some(cw_mate)) = eu1::mate(b, eu_cw) else {
+        return false;
+    };
+    let Ok(cw_mate_rec) = b.edgeuse(cw_mate) else {
+        return false;
+    };
+    if cw_mate_rec.vertexuse.is_none() {
+        return false;
+    }
+    if !uv_space_okay {
+        return true;
+    }
+    let cw_has_trim = eu1::uv_trim_curve(b, eu_cw).is_ok_and(|(c, _)| c.is_some());
+    let mate_cw_has_trim = cw_mate_rec
+        .cw
+        .is_some_and(|m_cw| eu1::uv_trim_curve(b, m_cw).is_ok_and(|(c, _)| c.is_some()));
+    cw_has_trim && mate_cw_has_trim
 }
 
 // ---- seam check ------------------------------------------------------------------------
