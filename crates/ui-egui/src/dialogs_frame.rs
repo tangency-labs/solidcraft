@@ -1325,8 +1325,9 @@ fn corner_rows(host: &mut impl ToolBody, d: &mut Dialog, lit: Option<usize>, cro
         if enabled {
             *flip = shown_flip;
         }
+        // Ticked back to the frame's own Coped, the row follows the frame again.
         if can_cope && shown_coped != coped_before {
-            *coped = Some(shown_coped);
+            *coped = (shown_coped != frame_coped).then_some(shown_coped);
         }
     }
     if let Some(pick) = drop
@@ -1939,8 +1940,9 @@ fn flat_commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<St
             if let Some(gap) = o.map(|o| o.gap.trim()).filter(|g| !g.is_empty()) {
                 entry["gap"] = json!(gap);
             }
-            // Its own Coped, saved only where it differs from the frame's.
-            if let Some(c) = o.and_then(|o| o.coped).filter(|c| *c != m.coped) {
+            // Its own Coped, where it has one: an override's Coped that equals the frame's stays its own, so a
+            // later change to the frame's Coped leaves this corner as it is.
+            if let Some(c) = o.and_then(|o| o.coped) {
                 entry["coped"] = json!(c);
             }
             corners.push(entry);

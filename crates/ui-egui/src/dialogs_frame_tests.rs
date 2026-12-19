@@ -2461,8 +2461,9 @@ fn an_override_row_sends_its_gap_and_kind() {
     assert!(gaps_under(&h, y).is_empty(), "the overlap row has no Gap");
 }
 
-/// A Corner Overrides row's Coped copes that one butt: it is sent only where it differs from the frame's Coped (a
-/// row left alone follows the frame), and Edit Feature shows it again.
+/// A Corner Overrides row's Coped copes that one butt: a row with a Coped of its own sends it, even one equal to
+/// the frame's (a design saved so keeps that corner as it is when the frame's Coped changes), a row left alone sends
+/// nothing and follows the frame, and Edit Feature shows each again.
 #[test]
 fn an_override_row_copes_its_own_butt() {
     let (mut h, _) = overrides_dialog("butt");
@@ -2472,14 +2473,41 @@ fn an_override_row_copes_its_own_butt() {
     m.overrides[1].coped = Some(false);
     let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(c[0].1["corners"][0]["coped"], json!(true), "{}", c[0].1);
-    assert!(c[0].1["corners"][1].get("coped").is_none(), "the frame's own: {}", c[0].1);
+    assert_eq!(c[0].1["corners"][1]["coped"], json!(false), "its own, though the frame's too: {}", c[0].1);
     h.app.dialog = None;
     run_all(&mut h.app, c);
     let f = h.app.session.doc.features.last().unwrap().id;
     let FeatureKind::FrameMember { corners, .. } = &h.app.session.doc.feature(f).unwrap().kind else { panic!() };
-    assert_eq!(corners.iter().map(|c| c.coped).collect::<Vec<_>>(), [Some(true), None]);
+    assert_eq!(corners.iter().map(|c| c.coped).collect::<Vec<_>>(), [Some(true), Some(false)]);
     let mut e = edit_dialog(&h.app, f, None).unwrap();
-    assert_eq!(member(&mut e).overrides.iter().map(|o| o.coped).collect::<Vec<_>>(), [Some(true), None]);
+    assert_eq!(member(&mut e).overrides.iter().map(|o| o.coped).collect::<Vec<_>>(), [Some(true), Some(false)]);
+}
+
+/// A corner's Coped ticked on a frame that isn't coped is its own; ticked off again it is the frame's once more, so
+/// it follows the frame when the frame's Coped is ticked, and OK sends no Coped for it.
+#[test]
+fn a_corner_ticked_back_to_the_frames_coped_follows_the_frame() {
+    let (mut h, _) = overrides_dialog("butt");
+    let ([x, y], _) = frame_coped(&h);
+    let corner = |h: &crate::scenario::Harness| {
+        let [_, card] = h.widget("Corner 1").unwrap();
+        let mut boxes: Vec<[f64; 2]> = h.widgets("Coped").into_iter().filter(|&[bx, by]| by > card && [bx, by] != [x, y]).collect();
+        boxes.sort_by(|a, b| a[1].total_cmp(&b[1]));
+        *boxes.first().unwrap_or_else(|| panic!("no Coped under Corner 1"))
+    };
+    let click = |h: &mut crate::scenario::Harness, [cx, cy]: [f64; 2]| {
+        h.call("ui.click", json!({"x": cx, "y": cy}));
+        h.frames(2);
+    };
+    let at = corner(&h);
+    click(&mut h, at);
+    assert_eq!(member(h.app.dialog.as_mut().unwrap()).overrides[0].coped, Some(true), "ticked: its own");
+    let at = corner(&h);
+    click(&mut h, at);
+    assert_eq!(member(h.app.dialog.as_mut().unwrap()).overrides[0].coped, None, "ticked off: the frame's again");
+    member(h.app.dialog.as_mut().unwrap()).coped = true;
+    let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(c[0].1["corners"][0].get("coped").is_none(), "{}", c[0].1);
 }
 
 /// The Butt frame on the rectangle with an override at (0, 0) saved in today's order and one at (600, 400) saved
