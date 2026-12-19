@@ -744,6 +744,13 @@ A Box cut, or a Cylinder cut whose axis is the sheet's normal, machines the shee
 extrude of its footprint: through the sheet it is a cut-out (a cylinder a round one), and
 part way it is a pocket. A primitive cut at any other angle, or across a folded bend, is refused.
 
+A cut through the unfolded sheet may run across a bend zone: it takes the material from every
+panel and bend it reaches, and the part keeps it when it is refolded. An edge flange can stand on
+a straight edge such a cut leaves on a flat panel, where the cuts leave that panel in one piece.
+The cut does not take the new flange's material: the flange lies flat where the cut took the
+panel's material. A flange that would lie flat over what the cut took from another panel or bend
+is refused; make it lower. Hem and Path Flange don't take such edges yet.
+
 Hole machines the sheet the same way from a flat face of any panel, on either side, folded or
 unfolded: square to that panel, a through hole (plain, countersunk or tapped) is a round cut-out
 of the flat pattern and a `CIRCLE` in the DXF, a countersink keeps its conical bevel on the sheet
