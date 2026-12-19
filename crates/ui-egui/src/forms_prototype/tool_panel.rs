@@ -1247,8 +1247,13 @@ pub(super) fn wait_for_worker(app: &mut SolveApp) {
     }
 }
 #[cfg(all(test, not(target_arch = "wasm32")))]
+/// A preview is in flight from the moment its request changes: while it waits out the typing pause or
+/// for the command worker (`desired` ahead of `applied`, not refused) as well as once it runs.
 pub(super) fn in_flight(app: &SolveApp) -> bool {
-    app.forms_prototype.tool_panel.as_ref().is_some_and(|state| state.pending.is_some())
+    app.forms_prototype.tool_panel.as_ref().is_some_and(|state| {
+        let refused = state.failed.as_ref().is_some_and(|(given, _)| state.desired.as_ref() == Some(given));
+        state.pending.is_some() || (state.desired.is_some() && state.desired != state.applied && !refused)
+    })
 }
 #[cfg(test)]
 mod tests {
