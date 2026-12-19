@@ -26,7 +26,7 @@ use super::{
 };
 use crate::body::{Body, Expect};
 use crate::boolean::{boolean_with, BooleanOp};
-use crate::session::{read_body, with_body};
+use crate::session::with_body;
 use crate::sweep::{extrude, Curve, DraftCorner};
 use crate::{Error, FitKind, Result, RoomReason};
 
@@ -236,6 +236,7 @@ fn refusal(plan: &WallCarriedDown, size: f64) -> Error {
 /// where another call changed `body` since the copy.
 pub(super) fn round_ending_under_a_wall(
     body: &Body,
+    selected: &super::Content,
     asked: Asked<'_>,
     options: BlendOptions,
 ) -> Result<Option<Blended>> {
@@ -251,7 +252,10 @@ pub(super) fn round_ending_under_a_wall(
     if rest.iter().any(|&s| s != size) {
         return Ok(None);
     }
-    let may = read_body(CALL, body, |k, b| {
+    let may = crate::session::read_held(CALL, body, |k, b| {
+        if b.content() != *selected {
+            return Ok(Err(Error::ChangedMeanwhile));
+        }
         let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
         let Some(picked) = picked(b, &edge_order, edges) else {
             return Ok(Ok(false));
@@ -263,13 +267,7 @@ pub(super) fn round_ending_under_a_wall(
     }
     // the plan, the kernel's, on a copy of the body taken once, before anything is tried: the
     // body takes the result only if nothing changed it since
-    let (snapshot, copied_order, seen) = if let Some(o) = order {
-        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
-        (copy, Some(mapped), seen)
-    } else {
-        let (copy, seen) = body.copy_counted()?;
-        (copy, None, seen)
-    };
+    let (snapshot, copied_order, seen) = super::copy_for_picks(body, selected, order)?;
     let planned = with_body(CALL, &snapshot, |k, b| {
         let edge_order = copied_order
             .as_ref()

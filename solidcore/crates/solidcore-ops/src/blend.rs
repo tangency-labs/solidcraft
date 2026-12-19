@@ -3149,7 +3149,7 @@ fn blend_impl_tried(
         input_checked: false,
         ..options
     };
-    let made = held_or_one_offset(body, || {
+    let made = held_or_one_offset("blend", body, || {
         blend_impl_in(
             body,
             order,
@@ -3467,6 +3467,8 @@ fn blend_impl_in(
             "a chamfer's corners are bevelled: they take no setback",
         ));
     }
+    // The picks refer to this body through every refusal and fallback.
+    let mut selected = body.content();
     let each: Vec<f64> = (0..edges.len())
         .map(|i| {
             sizes
@@ -3485,7 +3487,7 @@ fn blend_impl_in(
             edge_turns,
         };
         if let Some(made) = crate::attempts::run_opt("ops.blend.turned_over_in_turns", || {
-            turned_over_in_turns(body, asked, options)
+            turned_over_in_turns(body, &selected, asked, options)
         })? {
             return Ok(made);
         }
@@ -3496,7 +3498,7 @@ fn blend_impl_in(
         // else is tried; on any other edge the plan does not apply and the blend goes on as
         // before
         if let Some(made) = crate::attempts::run_opt("ops.blend.chamfer_by_cone", || {
-            rim_cone::chamfer_by_cone(body, order, edges, &each, options.contract)
+            rim_cone::chamfer_by_cone(body, &selected, order, edges, &each, options.contract)
         })? {
             return Ok(Blended {
                 dropped: vec![false; edges.len()],
@@ -3520,7 +3522,7 @@ fn blend_impl_in(
             edge_turns,
         };
         if let Some(made) = crate::attempts::run_opt("ops.blend.touching_faces_first", || {
-            touching_faces_first(body, asked, options)
+            touching_faces_first(body, &selected, asked, options)
         })? {
             return Ok(made);
         }
@@ -3533,7 +3535,7 @@ fn blend_impl_in(
         // local models, and nothing else is tried; on any other edges the plan does not apply
         // and the blend goes on as before
         if let Some(made) = crate::attempts::run_opt("ops.blend.round_ending_under_a_wall", || {
-            wall_carried_down::round_ending_under_a_wall(body, asked, options)
+            wall_carried_down::round_ending_under_a_wall(body, &selected, asked, options)
         })? {
             return Ok(made);
         }
@@ -3545,6 +3547,7 @@ fn blend_impl_in(
         match crate::attempts::run_opt("ops.blend.running_out_narrow", || {
             blend_running_out(
                 body,
+                &selected,
                 order,
                 kind,
                 edges,
@@ -3580,6 +3583,7 @@ fn blend_impl_in(
         match crate::attempts::run_opt("ops.blend.running_out_swallowed", || {
             blend_running_out(
                 body,
+                &selected,
                 order,
                 kind,
                 edges,
@@ -3612,6 +3616,7 @@ fn blend_impl_in(
     let first = crate::attempts::run("ops.blend.session", || {
         blend_session(
             body,
+            &selected,
             order,
             kind,
             edges,
@@ -3640,13 +3645,17 @@ fn blend_impl_in(
             if kind == Blend::Round
                 && any_mitre_first(turn, edge_turns)
                 && met_a_turn.get()
-                && !matches!(mitred, Error::Cancelled | Error::OutOfFuel { .. }) =>
+                && !matches!(
+                    mitred,
+                    Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+                ) =>
         {
             let (auto, auto_edges) = mitre_first_as(turn, edge_turns, Turn::Auto);
             let mitre_crossing = std::mem::take(&mut crossing);
             match crate::attempts::run("ops.blend.mitre_first_to_auto", || {
                 blend_session(
                     body,
+                    &selected,
                     order,
                     kind,
                     edges,
@@ -3664,7 +3673,9 @@ fn blend_impl_in(
                 )
             }) {
                 Ok(made) => Ok(made),
-                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    Err(e)
+                }
                 Err(swept) => {
                     crossing = mitre_crossing;
                     Err(larger_fit(mitred, swept))
@@ -3684,7 +3695,10 @@ fn blend_impl_in(
         Err(e)
             if any_auto(turn, edge_turns)
                 && auto_turn_asked.get()
-                && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
+                && !matches!(
+                    e,
+                    Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+                ) =>
         {
             // Step down Auto -> Mitre from newest chronological group to oldest so a failing
             // later Auto corner never silently rewrites an untouched earlier Auto corner to Mitre
@@ -3732,6 +3746,7 @@ fn blend_impl_in(
                 tried.note("cutoff", &format_args!("{cutoff:?}"));
                 let session = blend_session(
                     body,
+                    &selected,
                     order,
                     kind,
                     edges,
@@ -3750,7 +3765,9 @@ fn blend_impl_in(
                         last = ok;
                         break;
                     }
-                    err @ Err(Error::Cancelled | Error::OutOfFuel { .. }) => {
+                    err @ Err(
+                        Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile,
+                    ) => {
                         last = err;
                         break;
                     }
@@ -3781,7 +3798,7 @@ fn blend_impl_in(
                 edge_turns,
             };
             match crate::attempts::run_opt("ops.blend.pinched_wall_in_turns", || {
-                pinched_wall_in_turns(body, asked, options)
+                pinched_wall_in_turns(body, &selected, asked, options)
             }) {
                 Ok(Some(made)) => return made,
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
@@ -3820,6 +3837,7 @@ fn blend_impl_in(
             let leaning_only = matches!(refused, Error::NoRoom);
             match round_into_wall::blend_into_walls(
                 body,
+                &selected,
                 order,
                 kind,
                 edges,
@@ -3864,6 +3882,7 @@ fn blend_impl_in(
             match crate::attempts::run_opt("ops.blend.running_out", || {
                 blend_running_out(
                     body,
+                    &selected,
                     order,
                     kind,
                     edges,
@@ -3900,7 +3919,7 @@ fn blend_impl_in(
                     edge_turns,
                 };
                 match crate::attempts::run_opt("ops.blend.crossing_in_turns", || {
-                    crossing_in_turns(body, asked, kind, options, &crossing)
+                    crossing_in_turns(body, &mut selected, asked, kind, options, &crossing)
                 }) {
                     Ok(Some(made)) => return Ok(made),
                     Err(
@@ -3936,7 +3955,7 @@ fn blend_impl_in(
                 // stands, with that note
                 let note = crate::session::note();
                 match crate::attempts::run_opt("ops.blend.round_past_opening", || {
-                    past_opening::round_past_opening(body, order, edges, &each, options)
+                    past_opening::round_past_opening(body, &selected, order, edges, &each, options)
                 }) {
                     Ok(Some(made)) => {
                         return Ok(Blended {
@@ -3970,7 +3989,9 @@ fn blend_impl_in(
                     edge_turns,
                 };
                 match crate::attempts::run_opt("ops.blend.full_round_in_turns", || {
-                    full_round_in_turns(body, asked, options)
+                    #[cfg(test)]
+                    turns_edit(TurnsEditAt::BeforePlan, body);
+                    full_round_in_turns(body, &mut selected, asked, options)
                 }) {
                     Ok(Some(made)) => return Ok(made),
                     Err(
@@ -4004,7 +4025,7 @@ fn blend_impl_in(
                 edge_turns,
             };
             match crate::attempts::run_opt("ops.blend.curved_rim_in_passes", || {
-                curved_rim_in_passes(body, asked, options)
+                curved_rim_in_passes(body, &selected, asked, options)
             }) {
                 Ok(Some(made)) => Ok(made),
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
@@ -4065,6 +4086,7 @@ impl AttributeHandlers for TurnMade {}
 /// `body` after the asked edges' places were read off it ([`Turned::selected`]).
 fn crossing_in_turns(
     body: &Body,
+    selected: &mut Content,
     asked: Asked<'_>,
     kind: Blend,
     options: BlendOptions,
@@ -4077,14 +4099,13 @@ fn crossing_in_turns(
         edge_turns,
     } = asked;
     // the body the places are read off, which the turns' copy must be of
-    let mut selected = body.content();
-    let Some(places) = native_places(body, order, edges)? else {
+    let Some(places) = native_places(body, selected, order, edges)? else {
         return Ok(None);
     };
     // (#19967) a chamfer's tangent chain is one turn: an edge of it alone cannot end its
     // chamfer where the chain runs on
     let chain_of = if kind == Blend::Chamfer {
-        read_selection("blend_in_turns", body, &mut selected, |k, b| {
+        read_selection("blend_in_turns", body, selected, |k, b| {
             let native = b.edge_list().to_vec();
             let at: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
             let Some(at) = at else {
@@ -4142,7 +4163,7 @@ fn crossing_in_turns(
     let backward: Vec<usize> = (0..turns).rev().collect();
     for sequence in [forward, backward] {
         let turned = Turned {
-            selected: &selected,
+            selected,
             places: &places,
             turn_of: &turn_of,
             build: TurnBuild::Blend {
@@ -4155,7 +4176,7 @@ fn crossing_in_turns(
             whole: kind == Blend::Chamfer,
         };
         if let Some((out, made)) = in_turns(body, turned, &sequence)? {
-            if !body.take_from_same(&out, &selected) {
+            if !body.take_from_same(&out, selected) {
                 return Err(Error::ChangedMeanwhile);
             }
             return Ok(Some(Blended {
@@ -4208,6 +4229,7 @@ fn crossing_in_turns(
 /// installing the result. The newer edit stays in the body.
 fn touching_faces_first(
     body: &Body,
+    selected: &Content,
     asked: Asked<'_>,
     options: BlendOptions,
 ) -> Result<Option<Blended>> {
@@ -4219,8 +4241,7 @@ fn touching_faces_first(
     } = asked;
     // Picks and the touching plan read the body separately. A copy keeps native edge
     // positions, but they name the planned edges only while the B-rep is unchanged.
-    let before = body.content();
-    let Some(places) = native_places(body, order, edges)? else {
+    let Some(places) = native_places(body, selected, order, edges)? else {
         return Ok(None);
     };
     // the copy keeps the order: an edge's place in it is its place in the body
@@ -4238,7 +4259,7 @@ fn touching_faces_first(
     let Some(first_round) = rounds.first() else {
         return Ok(None);
     };
-    let mut out = body.copy_selected(&before)?;
+    let mut out = body.copy_selected(selected)?;
     with_body("blend_touching_faces", &out, |_, b| {
         let native = b.edge_list().to_vec();
         for (i, place) in places.iter().enumerate() {
@@ -4425,7 +4446,7 @@ fn touching_faces_first(
         made.sort_unstable();
         Ok(Ok::<_, Error>(made))
     })??;
-    if !body.take_from_same(&out, &before) {
+    if !body.take_from_same(&out, selected) {
         return Err(Error::ChangedMeanwhile);
     }
     // an asked edge is dropped where a larger round took all that the cut left of it
@@ -4494,6 +4515,7 @@ fn touching_cut_left(at: Vec3, cut: Result<Option<Body>>) -> Result<Body> {
 /// changed `body` after the asked edges' places were read off it ([`Turned::selected`]).
 fn pinched_wall_in_turns(
     body: &Body,
+    selected: &Content,
     asked: Asked<'_>,
     options: BlendOptions,
 ) -> Result<Option<Result<Blended>>> {
@@ -4504,8 +4526,7 @@ fn pinched_wall_in_turns(
         edge_turns,
     } = asked;
     // the body the places are read off, which the turns' copy must be of
-    let selected = body.content();
-    let Some(places) = native_places(body, order, edges)? else {
+    let Some(places) = native_places(body, selected, order, edges)? else {
         return Ok(None);
     };
     // the copy keeps the order: an edge's place in it is its place in the body
@@ -4526,7 +4547,7 @@ fn pinched_wall_in_turns(
     let turn_of: Vec<Option<usize>> = turn_of.into_iter().map(Some).collect();
     for sequence in [[0, 1], [1, 0]] {
         let turned = Turned {
-            selected: &selected,
+            selected,
             places: &places,
             turn_of: &turn_of,
             build: TurnBuild::Blend {
@@ -4539,7 +4560,7 @@ fn pinched_wall_in_turns(
             whole: false,
         };
         if let Some((out, made)) = in_turns(body, turned, &sequence)? {
-            if !body.take_from_same(&out, &selected) {
+            if !body.take_from_same(&out, selected) {
                 return Err(Error::ChangedMeanwhile);
             }
             return Ok(Some(Ok(Blended {
@@ -4583,7 +4604,9 @@ fn pinched_wall_in_turns(
             options,
             InTurn::Yes,
         ) {
-            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e)
+            }
             Err(e @ Error::TooLarge { size, .. }) => {
                 // a refusal that names no size (0) is past any that names one
                 let named = if size > 0.0 { size } else { f64::INFINITY };
@@ -4620,10 +4643,14 @@ fn pinched_wall_in_turns(
 /// The kernel's, from reading the body.
 fn native_places(
     body: &Body,
+    selected: &Content,
     order: Option<&crate::Order>,
     edges: &[usize],
 ) -> Result<Option<Vec<usize>>> {
-    read_body("blend_in_turns", body, |_, b| {
+    crate::session::read_held("blend_in_turns", body, |_, b| {
+        if b.content() != *selected {
+            return Ok(Err(Error::ChangedMeanwhile));
+        }
         let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
         let native = b.edge_list();
         let places: Option<Vec<usize>> = edges
@@ -4635,6 +4662,43 @@ fn native_places(
             .collect();
         Ok(Ok::<_, Error>(places))
     })?
+}
+
+/// Execute a construction only on the content the original picks refer to.
+/// Both the comparison and the construction run under the body's lock.
+fn with_picks<T>(
+    call: &'static str,
+    body: &Body,
+    selected: &Content,
+    f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<Result<T>>,
+) -> Result<Result<T>> {
+    with_body_content(
+        call,
+        body,
+        Some((selected, Err(Error::ChangedMeanwhile))),
+        f,
+    )
+    .map(|(answer, _)| answer)
+}
+
+/// Keep the same picks across alternate constructions. Check the content after
+/// copying, before using any mapped picks. The edit count guards installation.
+fn copy_for_picks(
+    body: &Body,
+    selected: &Content,
+    order: Option<&crate::Order>,
+) -> Result<(Body, Option<crate::Order>, u64)> {
+    let (snapshot, copied_order, seen) = if let Some(o) = order {
+        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
+        (copy, Some(mapped), seen)
+    } else {
+        let (copy, seen) = body.copy_counted()?;
+        (copy, None, seen)
+    };
+    if body.content() != *selected {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok((snapshot, copied_order, seen))
 }
 
 /// `f`, a read of `body` an [`in_turns`] caller decides its turns or its places by, made only
@@ -4698,6 +4762,7 @@ const TURN_OVER_FOLDED: f64 = 3.106_686_068_549_906_5;
 /// asked edges' places were read off it ([`Turned::selected`]).
 fn turned_over_in_turns(
     body: &Body,
+    selected: &Content,
     asked: Asked<'_>,
     options: BlendOptions,
 ) -> Result<Option<Blended>> {
@@ -4709,18 +4774,19 @@ fn turned_over_in_turns(
     } = asked;
     // the body the turns and the places are read off (on copies, and by a read that writes
     // nothing), which the turns' copy must be of
-    let selected = body.content();
     let Some(second) = turned_over_second(body, order, edges)? else {
         return Ok(None);
     };
-    let places = match native_places(body, order, edges) {
+    let places = match native_places(body, selected, order, edges) {
         Ok(Some(places)) => places,
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e)
+        }
         Ok(None) | Err(_) => return Ok(None),
     };
     let turn_of: Vec<Option<usize>> = second.iter().map(|&s| Some(usize::from(s))).collect();
     let turned = Turned {
-        selected: &selected,
+        selected,
         places: &places,
         turn_of: &turn_of,
         build: TurnBuild::Blend {
@@ -4795,6 +4861,7 @@ fn turned_over_second(
 /// asked edges' places or their first faces were read off it ([`Turned::selected`]).
 fn sides_turned_over_in_turns(
     body: &Body,
+    selected: &mut Content,
     order: Option<&crate::Order>,
     edges: &[usize],
     along: Along<'_>,
@@ -4803,18 +4870,19 @@ fn sides_turned_over_in_turns(
     let (distance, second, contract) = sides;
     // the body the turns, the places and the first faces are read off, which the turns' copy
     // must be of
-    let mut selected = body.content();
     let Some(turn) = turned_over_second(body, order, edges)? else {
         return Ok(false);
     };
-    let places = match native_places(body, order, edges) {
+    let places = match native_places(body, selected, order, edges) {
         Ok(Some(places)) => places,
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e)
+        }
         Ok(None) | Err(_) => return Ok(false),
     };
     // each edge's first face, as the one-step chamfer takes it ([`first_faces`]), by its place
     // in the body's native face list (a copy keeps it); its measures may build trims
-    let faces = read_selection("chamfer_sides_turns", body, &mut selected, |k, b| {
+    let faces = read_selection("chamfer_sides_turns", body, selected, |k, b| {
         let native = b.edge_list().to_vec();
         let picked: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
         let Some(picked) = picked else {
@@ -4838,7 +4906,7 @@ fn sides_turned_over_in_turns(
     };
     let turn_of: Vec<Option<usize>> = turn.iter().map(|&s| Some(usize::from(s))).collect();
     let turned = Turned {
-        selected: &selected,
+        selected,
         places: &places,
         turn_of: &turn_of,
         build: TurnBuild::Sides {
@@ -4870,6 +4938,8 @@ fn chamfer_turns(body: &Body, turned: Turned<'_>) -> Result<Option<Vec<usize>>> 
             if body.content() != *turned.selected {
                 return Err(Error::ChangedMeanwhile);
             }
+            #[cfg(test)]
+            turns_edit(TurnsEditAt::AfterDecline, body);
             Ok(None)
         }
     }
@@ -5174,6 +5244,8 @@ fn in_turns(
 pub(crate) enum TurnsEditAt {
     /// Once its caller has read the places off the body, before the turns' copy.
     BeforeCopy,
+    BeforePlan,
+    AfterDecline,
     /// A chamfer turn refused, before another construction can use its picks.
     Refused,
     /// Once the turns are built on the copy, before its caller installs them.
@@ -5256,6 +5328,7 @@ fn sharp_edge_of_made(k: &Kernel, b: &mut Brep, e: EdgeId) -> solidcore::Result<
 /// and the asked edges' places were read off it ([`Turned::selected`]).
 fn full_round_in_turns(
     body: &Body,
+    selected: &mut Content,
     asked: Asked<'_>,
     options: BlendOptions,
 ) -> Result<Option<Blended>> {
@@ -5273,8 +5346,7 @@ fn full_round_in_turns(
     }
     // the body the short edges and the places are read off (by reads that write nothing), which
     // the turns' copy must be of
-    let selected = body.content();
-    let shorts = with_body("full_round_in_turns", body, |k, b| {
+    let shorts = read_selection("full_round_in_turns", body, selected, |k, b| {
         let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
         let Ok(picked) = each_once(&edge_order, edges) else {
             return Ok(Ok::<_, Error>(None));
@@ -5288,19 +5360,23 @@ fn full_round_in_turns(
     });
     let shorts = match shorts.and_then(|found| found) {
         Ok(Some(shorts)) => shorts,
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e)
+        }
         Ok(None) | Err(_) => return Ok(None),
     };
-    let places = match native_places(body, order, edges) {
+    let places = match native_places(body, selected, order, edges) {
         Ok(Some(places)) => places,
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e)
+        }
         Ok(None) | Err(_) => return Ok(None),
     };
     let turn_of: Vec<Option<usize>> = (0..edges.len())
         .map(|i| Some(usize::from(!shorts.contains(&i))))
         .collect();
     let turned = Turned {
-        selected: &selected,
+        selected,
         places: &places,
         turn_of: &turn_of,
         build: TurnBuild::Blend {
@@ -5314,7 +5390,7 @@ fn full_round_in_turns(
     };
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, made))) => {
-            if !body.take_from_same(&out, &selected) {
+            if !body.take_from_same(&out, selected) {
                 return Err(Error::ChangedMeanwhile);
             }
             Ok(Some(Blended {
@@ -5332,6 +5408,7 @@ fn full_round_in_turns(
 #[allow(clippy::too_many_arguments)]
 fn blend_session(
     body: &Body,
+    selected: &Content,
     order: Option<&crate::Order>,
     kind: Blend,
     edges: &[usize],
@@ -5345,7 +5422,7 @@ fn blend_session(
     met_a_turn: &std::cell::Cell<bool>,
 ) -> Result<Blended> {
     let run = |crossing: &mut Vec<[usize; 2]>, trim: &ConcaveTrim| {
-        let ran = with_body("blend", body, |k, b| {
+        let ran = with_picks("blend", body, selected, |k, b| {
             blend_session_on(
                 k, b, order, kind, edges, each, edge_turns, setbacks, corners, options, crossing,
                 trim,
@@ -5379,7 +5456,13 @@ fn blend_session(
         // overflow, as a session reported taking it) that then failed: the blend without that
         // trim on the untouched `body`, so it is refused as before the trim, never worse (a
         // named size, not a bare failure).
-        Err(e) if trim.taken.get() && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) => {
+        Err(e)
+            if trim.taken.get()
+                && !matches!(
+                    e,
+                    Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+                ) =>
+        {
             crossing.clear();
             crate::attempts::run("ops.session.untrimmed_retry", || {
                 run(crossing, &ConcaveTrim::with(false).overflowing(overflow))
@@ -5469,6 +5552,7 @@ fn asked_edges_on(b: &Brep, order: Option<&crate::Order>, edges: &[usize]) -> Op
 /// A pass's cancellation, the session running out of fuel, or the body changing meanwhile.
 fn curved_rim_in_passes(
     body: &Body,
+    selected: &Content,
     asked: Asked<'_>,
     options: BlendOptions,
 ) -> Result<Option<Blended>> {
@@ -5498,7 +5582,7 @@ fn curved_rim_in_passes(
             return Ok(None);
         }
     }
-    let ran = with_body("blend", body, |k, b| {
+    let ran = with_picks("blend", body, selected, |k, b| {
         with_made_faces(k, b, |k, b| {
             let Some(picked) = asked_edges_on(b, order, edges) else {
                 return Ok(Err(Error::Argument));
@@ -7388,6 +7472,7 @@ pub fn rolled_off_other_face(
 /// another call changed `body` while the run-out was built.
 fn blend_running_out(
     body: &Body,
+    selected: &Content,
     order: Option<&crate::Order>,
     kind: Blend,
     edges: &[usize],
@@ -7407,13 +7492,7 @@ fn blend_running_out(
     // one copy, and how often `body` had been opened to change when it was taken: the plan and
     // the build read only the copy, the picks through `order` mapped onto the copy's own edges
     // (a copy numbers its entities afresh); unordered, the copy's lists are in the body's order
-    let (snapshot, copied_order, seen) = if let Some(o) = order {
-        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
-        (copy, Some(mapped), seen)
-    } else {
-        let (copy, seen) = body.copy_counted()?;
-        (copy, None, seen)
-    };
+    let (snapshot, copied_order, seen) = copy_for_picks(body, selected, order)?;
     let planned = with_body("blend_running_out", &snapshot, |k, b| {
         let edge_order = copied_order
             .as_ref()
@@ -8211,7 +8290,7 @@ fn chamfer_sides_impl(
         )
     };
     match in_turn {
-        InTurn::No => held_or_one_offset(body, once),
+        InTurn::No => held_or_one_offset("chamfer_sides", body, once),
         InTurn::Yes => once(),
     }
 }
@@ -8225,7 +8304,11 @@ fn chamfer_sides_impl(
 /// past its limit as the radius varies (`fillets/chamfer-slot-back-wall-across-a-rounded-groove-0-4`).
 /// There the chamfer keeps main's offset, its setback varying with the wedge, rather than being
 /// refused. A cancellation, a fuel limit or a body changed meanwhile ends it at once.
-fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result<T> {
+fn held_or_one_offset<T>(
+    call: &'static str,
+    body: &Body,
+    attempt: impl Fn() -> Result<T>,
+) -> Result<T> {
     use solidcore::blend::fillet_executive::session::{
         open_chains_held_stationwise, with_open_chains_one_offset,
     };
@@ -8237,7 +8320,7 @@ fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result
     let again =
         || crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(&attempt));
     let made = attempt();
-    match made {
+    let result = match made {
         Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile) | Ok(_) => made,
         Err(_) if open_chains_held_stationwise() == before => made,
         // a refusal as too large for its faces (the room checks of a chamfer held at every
@@ -8252,7 +8335,12 @@ fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result
             Err(_) => made,
         },
         Err(_) => again(),
+    };
+    // The last refusal belongs to this operation, not a discarded construction.
+    if matches!(result, Err(Error::ChangedMeanwhile)) {
+        crate::session::failure_back((Some(Error::ChangedMeanwhile.failure_code(call)), None));
     }
+    result
 }
 
 /// [`chamfer_sides_impl`]'s one attempt.
@@ -8281,9 +8369,17 @@ fn chamfer_sides_once(
     }
     // (#24691) convex and concave edges that meet tangentially, folding back: in two turns, as
     // the chamfers of one distance
+    let mut selected = body.content();
     if in_turn == InTurn::No
         && crate::attempts::run("ops.chamfer_sides.turned_over_in_turns", || {
-            sides_turned_over_in_turns(body, order, edges, along, (distance, second, contract))
+            sides_turned_over_in_turns(
+                body,
+                &mut selected,
+                order,
+                edges,
+                along,
+                (distance, second, contract),
+            )
         })?
     {
         return Ok(());
@@ -8294,7 +8390,9 @@ fn chamfer_sides_once(
     // any other failure of it leaves the chamfer to the executives, as on main (the body
     // untouched); a cancel, a spent budget or a change meanwhile stands
     match crate::attempts::run_opt("ops.chamfer_sides.through_bore", || {
-        bore_cone::chamfer_through_bore(body, order, edges, along, distance, second, contract)
+        bore_cone::chamfer_through_bore(
+            body, &selected, order, edges, along, distance, second, contract,
+        )
     }) {
         Ok(Some(_)) => return Ok(()),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
@@ -8307,7 +8405,7 @@ fn chamfer_sides_once(
         ChamferSecond::Angle(angle) => ChamferSize::DistanceAngle { distance, angle },
     };
     ConcaveTrim::run_or_retry(|trim| {
-        with_body("chamfer_sides", body, |k, b| {
+        with_picks("chamfer_sides", body, &selected, |k, b| {
             let edge_order = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
             let picked = match each_once(edge_order, edges) {
                 Ok(p) => p,

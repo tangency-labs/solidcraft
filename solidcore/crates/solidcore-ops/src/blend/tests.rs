@@ -795,7 +795,11 @@ fn a_full_round_stands_past_sessions_put_back_or_kept_untouched() {
         (plate, got)
     };
     let want = 4896.0 + 558.0 * std::f64::consts::PI;
-    for at in [TurnsEditAt::BeforeCopy, TurnsEditAt::AfterTurns] {
+    for at in [
+        TurnsEditAt::BeforeCopy,
+        TurnsEditAt::AfterTurns,
+        TurnsEditAt::BeforePlan,
+    ] {
         let (plate, got) = round(at, left_as_it_was);
         assert_eq!(got, Ok(()), "{at:?}");
         assert_eq!(plate.counts().unwrap(), [18, 32, 16], "{at:?}");
@@ -806,6 +810,11 @@ fn a_full_round_stands_past_sessions_put_back_or_kept_untouched() {
 
         let (plate, got) = round(at, left_then_moved);
         assert_eq!(got, Err(Error::ChangedMeanwhile), "{at:?}: the move");
+        assert_eq!(
+            crate::session::failed_so_far(),
+            (Some(Error::ChangedMeanwhile.failure_code("blend")), None),
+            "{at:?}"
+        );
         assert_eq!(plate.counts().unwrap(), [6, 12, 8], "{at:?}");
         let moved_to = plate.classify_point([120.0, 15.0, 3.0]).unwrap();
         assert_eq!(moved_to, crate::PointClass::Inside, "{at:?}");
@@ -915,11 +924,14 @@ fn a_selection_cannot_return_with_a_swapped_back_brep() {
 fn a_refused_chamfer_does_not_retry_the_picks_on_a_moved_slot() {
     crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
         .unwrap();
-    for sides in [false, true] {
+    for (sides, at) in [false, true]
+        .into_iter()
+        .flat_map(|s| [TurnsEditAt::Refused, TurnsEditAt::AfterDecline].map(|a| (s, a)))
+    {
         let slot = slot_and_post();
         let edges = slot_edges(&slot, 0.0);
         let counts = slot.counts().unwrap();
-        TURNS_EDIT.with(|e| e.set(Some((TurnsEditAt::Refused, moved))));
+        TURNS_EDIT.with(|e| e.set(Some((at, moved))));
         // The chamfer is larger than the slot, so a turn refuses on the copy.
         let result = if sides {
             chamfer_sides_facing(
@@ -951,4 +963,24 @@ fn a_refused_chamfer_does_not_retry_the_picks_on_a_moved_slot() {
             crate::PointClass::Inside
         );
     }
+}
+
+#[test]
+fn the_first_refusal_does_not_authorize_a_round_on_a_new_plate() {
+    crate::session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    let plate = crate::make_box([0.0; 3], [40.0, 30.0, 6.0]).unwrap();
+    TURNS_EDIT.with(|e| e.set(Some((TurnsEditAt::BeforePlan, moved))));
+    let got = blend(
+        &plate,
+        Blend::Round,
+        &(0..12).collect::<Vec<_>>(),
+        &[3.0],
+        &[],
+        Corners::Filled,
+    )
+    .map(|_| ());
+    assert!(TURNS_EDIT.with(std::cell::Cell::take).is_none());
+    assert_eq!(got, Err(Error::ChangedMeanwhile));
+    assert_eq!(plate.counts().unwrap(), [6, 12, 8]);
 }

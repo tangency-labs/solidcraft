@@ -93,8 +93,10 @@ fn swept(profile: &[Curve], up: Vec3, distance: f64) -> Result<Body> {
 /// # Errors
 /// The blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
 /// where `body` changed while this was built.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn blend_into_walls(
     body: &Body,
+    selected: &super::Content,
     order: Option<&crate::Order>,
     kind: Blend,
     edges: &[usize],
@@ -108,13 +110,7 @@ pub(super) fn blend_into_walls(
     if each.iter().any(|&r| r != size) || !matches!(kind, Blend::Round | Blend::Chamfer) {
         return Ok(None);
     }
-    let (snapshot, copied_order, seen) = if let Some(o) = order {
-        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
-        (copy, Some(mapped), seen)
-    } else {
-        let (copy, seen) = body.copy_counted()?;
-        (copy, None, seen)
-    };
+    let (snapshot, copied_order, seen) = super::copy_for_picks(body, selected, order)?;
     let planned = with_body("blend_into_walls", &snapshot, |k, b| {
         let edge_order = copied_order
             .as_ref()
