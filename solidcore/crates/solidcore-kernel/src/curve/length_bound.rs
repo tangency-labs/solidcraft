@@ -837,6 +837,92 @@ impl Span {
         )
     }
 
+    /// Certified finite upper bound on the arc length of a piece with homogeneous Bezier controls
+    /// `pts`, from the Bernstein coefficients of the hodograph numerator `N = A' W - A W'`
+    /// divided by `w_min^2` (rounding included). Holds even where the tangent cone stays open
+    /// (for example at a zero-derivative endpoint or a sharp turn); returns `f64::INFINITY` only
+    /// on overflow or empty input.
+    fn hodograph_length_upper(&self, pts: &[H]) -> f64 {
+        let p = self.p;
+        if p == 0 || pts.len() < 2 {
+            return f64::INFINITY;
+        }
+        let (e, ew) = (self.rounding, self.rounding_w);
+        let pf = p as f64;
+        let n = 2 * p - 1;
+        let binom = |nn: usize, kk: usize| -> f64 {
+            let mut v = 1.0_f64;
+            for i in 0..kk.min(nn - kk) {
+                v *= (nn - i) as f64;
+                v /= (i + 1) as f64;
+            }
+            v
+        };
+        let dh: Vec<Vec3> = pts
+            .windows(2)
+            .map(|w| match w {
+                [x, y] => (y.x - x.x) * pf,
+                _ => Vec3::ZERO,
+            })
+            .collect();
+        let dw: Vec<f64> = pts
+            .windows(2)
+            .map(|w| match w {
+                [x, y] => (y.w - x.w) * pf,
+                _ => 0.0,
+            })
+            .collect();
+        let dh_max = dh.iter().fold(0.0_f64, |m, v| m.max(v.length()));
+        let dw_max = dw.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        let h_max = pts.iter().fold(0.0_f64, |m, h| m.max(h.x.length()));
+        let w_max = pts.iter().fold(0.0_f64, |m, h| m.max(h.w));
+        let input = pf * ((2.0 * e * w_max + dh_max * ew) + (e * dw_max + h_max * 2.0 * ew));
+        let mut max_n = 0.0_f64;
+        for kk in 0..=n {
+            let norm = binom(n, kk);
+            let mut v = Vec3::ZERO;
+            let mut terms = 0.0_f64;
+            for i in 0..p {
+                let Some(jj) = kk.checked_sub(i).filter(|&jj| jj <= p) else {
+                    continue;
+                };
+                let (Some(d), Some(h)) = (dh.get(i), pts.get(jj)) else {
+                    continue;
+                };
+                let lam = binom(p - 1, i) * binom(p, jj) / norm;
+                v += *d * (lam * h.w);
+                terms += lam * d.length() * h.w;
+            }
+            for i in 0..=p {
+                let Some(jj) = kk.checked_sub(i).filter(|&jj| jj < p) else {
+                    continue;
+                };
+                let (Some(h), Some(dwj)) = (pts.get(i), dw.get(jj)) else {
+                    continue;
+                };
+                let mu = binom(p, i) * binom(p - 1, jj) / norm;
+                v -= h.x * (mu * dwj);
+                terms += mu * h.x.length() * dwj.abs();
+            }
+            let err = input + gamma(4 * p + 8) * terms;
+            let bound = round_up(v.length() * (1.0 + gamma(4)) + err);
+            if !bound.is_finite() {
+                return f64::INFINITY;
+            }
+            max_n = max_n.max(bound);
+        }
+        let denom = Ivl::from(self.w_min) * Ivl::from(self.w_min);
+        if !denom.is_positive() {
+            return f64::INFINITY;
+        }
+        let upper = (Ivl::from(max_n) / denom).hi;
+        if upper.is_finite() {
+            upper
+        } else {
+            f64::INFINITY
+        }
+    }
+
     /// Certified length and first-moment intervals of `[a, b]` relative to `base` (with its
     /// per-component rounding `base_err`).
     ///
@@ -887,15 +973,11 @@ impl Span {
             piece.upper = upper;
             piece.geometric = geometric.min(upper - lower);
         }
-        if !(max_phi.is_finite() && piece.upper.is_finite()) {
-            return Ok(open);
-        }
-        let (Some(&h0), Some(&h1)) = (pts.first(), pts.last()) else {
-            return Ok(open);
-        };
         let size = pts.iter().fold(0.0_f64, |m, h| m.max(h.x.length() / h.w));
         let e_point = (self.rounding + size * self.rounding_w) / self.w_min + gamma(2) * size;
-        let (x0, x1) = (h0.x * (1.0 / h0.w), h1.x * (1.0 / h1.w));
+        if !(e_point.is_finite() && e_point >= 0.0) {
+            return Ok(open);
+        }
         let around = |v: f64, e: f64| {
             if e == 0.0 {
                 Ivl::from(v)
@@ -903,62 +985,101 @@ impl Span {
                 Ivl::checked(v - e, v + e)
             }
         };
-        let coord = |orig: f64, orig_e: f64, b0: f64, b0_e: f64, p0: f64, p1: f64| {
-            let shift = if same_origin {
+        let shift_axis = |orig: f64, orig_e: f64, b0: f64, b0_e: f64| {
+            if same_origin {
                 Ivl::from(0.0)
             } else {
                 around(orig, orig_e) - around(b0, b0_e)
-            };
-            shift
-                + (Ivl::checked(p0 - e_point, p0 + e_point)
-                    + Ivl::checked(p1 - e_point, p1 + e_point))
-                .mul_f64(0.5)
+            }
         };
-        let mid_x = coord(
-            self.origin.x,
-            self.origin_err.x,
-            base.x,
-            base_err.x,
-            x0.x,
-            x1.x,
-        );
-        let mid_y = coord(
-            self.origin.y,
-            self.origin_err.y,
-            base.y,
-            base_err.y,
-            x0.y,
-            x1.y,
-        );
-        let mid_z = coord(
-            self.origin.z,
-            self.origin_err.z,
-            base.z,
-            base_err.z,
-            x0.z,
-            x1.z,
-        );
-        // |(1 / L) int r ds - (A + B) / 2| <= (L / 2) sin(phi / 2) <= (L / 4) phi (sin x <= x)
-        let geom_rad = round_up(round_up(piece.upper * 0.25) * round_up(max_phi));
-        if !geom_rad.is_finite() {
+        let sx = shift_axis(self.origin.x, self.origin_err.x, base.x, base_err.x);
+        let sy = shift_axis(self.origin.y, self.origin_err.y, base.y, base_err.y);
+        let sz = shift_axis(self.origin.z, self.origin_err.z, base.z, base_err.z);
+        if max_phi.is_finite() && piece.upper.is_finite() {
+            let (Some(&h0), Some(&h1)) = (pts.first(), pts.last()) else {
+                return Ok(open);
+            };
+            let (x0, x1) = (h0.x * (1.0 / h0.w), h1.x * (1.0 / h1.w));
+            let ep = Ivl::checked(-e_point, e_point);
+            let mid = |shift: Ivl, p0: f64, p1: f64| {
+                shift + (Ivl::from(p0) + ep + Ivl::from(p1) + ep).mul_f64(0.5)
+            };
+            let mid_x = mid(sx, x0.x, x1.x);
+            let mid_y = mid(sy, x0.y, x1.y);
+            let mid_z = mid(sz, x0.z, x1.z);
+            // |(1 / L) int r ds - (A + B) / 2| <= (L / 2) sin(phi / 2) <= (L / 4) phi (sin x <= x)
+            let geom_rad = round_up(round_up(piece.upper * 0.25) * round_up(max_phi));
+            if !geom_rad.is_finite() {
+                return Ok(open);
+            }
+            let len = Ivl::checked(piece.lower, piece.upper);
+            let dev = Ivl::checked(-geom_rad, geom_rad);
+            let mom = [
+                (mid_x + dev) * len,
+                (mid_y + dev) * len,
+                (mid_z + dev) * len,
+            ];
+            let mid_norm = mid_x.mag().max(mid_y.mag()).max(mid_z.mag());
+            let raw_key = geom_rad * piece.upper + mid_norm * piece.geometric;
+            let key = if raw_key.is_finite() {
+                raw_key
+            } else {
+                f64::INFINITY
+            };
+            let narrowable =
+                geom_rad > e_point || piece.geometric > (piece.upper - piece.lower) - piece.geometric;
+            return Ok(CentroidPiece {
+                a,
+                b,
+                len,
+                mom,
+                key,
+                narrowable,
+            });
+        }
+        // Open tangent cone (e.g. zero derivative at an endpoint or wide bend): enclose position by
+        // the Euclidean control-point convex hull and arc length by the hodograph numerator bound.
+        let len_hi = piece.upper.min(self.hodograph_length_upper(&pts));
+        if !(len_hi.is_finite() && len_hi >= piece.lower) {
             return Ok(open);
         }
-        let len = Ivl::checked(piece.lower, piece.upper);
-        let dev = Ivl::checked(-geom_rad, geom_rad);
-        let mom = [
-            (mid_x + dev) * len,
-            (mid_y + dev) * len,
-            (mid_z + dev) * len,
-        ];
-        let mid_norm = mid_x.mag().max(mid_y.mag()).max(mid_z.mag());
-        let raw_key = geom_rad * piece.upper + mid_norm * piece.geometric;
+        let (mut lo_x, mut hi_x) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut lo_y, mut hi_y) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut lo_z, mut hi_z) = (f64::INFINITY, f64::NEG_INFINITY);
+        for h in &pts {
+            let q = h.x * (1.0 / h.w);
+            if !(q.x.is_finite() && q.y.is_finite() && q.z.is_finite()) {
+                return Ok(open);
+            }
+            lo_x = lo_x.min(q.x);
+            hi_x = hi_x.max(q.x);
+            lo_y = lo_y.min(q.y);
+            hi_y = hi_y.max(q.y);
+            lo_z = lo_z.min(q.z);
+            hi_z = hi_z.max(q.z);
+        }
+        if !(lo_x <= hi_x && lo_y <= hi_y && lo_z <= hi_z) {
+            return Ok(open);
+        }
+        let ep = Ivl::checked(-e_point, e_point);
+        let hull_x = sx + Ivl::checked(lo_x, hi_x) + ep;
+        let hull_y = sy + Ivl::checked(lo_y, hi_y) + ep;
+        let hull_z = sz + Ivl::checked(lo_z, hi_z) + ep;
+        let len = Ivl::checked(piece.lower, len_hi);
+        let mom = [hull_x * len, hull_y * len, hull_z * len];
+        let hull_rad = 0.5
+            * (hull_x.hi - hull_x.lo)
+                .max(hull_y.hi - hull_y.lo)
+                .max(hull_z.hi - hull_z.lo);
+        let hull_mag = hull_x.mag().max(hull_y.mag()).max(hull_z.mag());
+        let len_width = len_hi - piece.lower;
+        let raw_key = hull_rad * len_hi + hull_mag * len_width;
         let key = if raw_key.is_finite() {
             raw_key
         } else {
             f64::INFINITY
         };
-        let narrowable =
-            geom_rad > e_point || piece.geometric > (piece.upper - piece.lower) - piece.geometric;
+        let narrowable = len_hi > 0.0 && (hull_rad > e_point || len_width > 2.0 * e_point);
         Ok(CentroidPiece {
             a,
             b,
@@ -1381,4 +1502,73 @@ pub(crate) fn bspline_centroid_enclosure(
         return Err(SolidError::query(OP, QueryFailure::BoundOverflows));
     }
     Ok(world)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nurbs::curve::Curve as NurbCurve;
+
+    #[test]
+    fn bspline_centroid_enclosure_encloses_cubic_with_zero_start_derivative() {
+        // Planar cubic (0,0,0), (0,0,0), (1,1,0), (2,0,0): zero derivative at t = 0 keeps the
+        // tangent cone open at the start, so the control-hull + hodograph bound must enclose it.
+        let k = Kernel::default();
+        let nurb = NurbCurve::new(
+            vec![
+                CPoint::from_point(Vec3::new(0.0, 0.0, 0.0)),
+                CPoint::from_point(Vec3::new(0.0, 0.0, 0.0)),
+                CPoint::from_point(Vec3::new(1.0, 1.0, 0.0)),
+                CPoint::from_point(Vec3::new(2.0, 0.0, 0.0)),
+            ],
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let curve = BSplineCurve::from_nurb(nurb, 3, false);
+        let [bx, by, bz] = bspline_centroid_enclosure(&k, &curve, 1e-7).unwrap();
+
+        // Exact closed form via u = 10t - 8, |C'(t)| = 3t sqrt(10t^2 - 16t + 8), a = 4:
+        // antiderivatives of u^k sqrt(u^2 + a^2) over [-8, 2].
+        let a = 4.0_f64;
+        let i0 = |u: f64| 0.5 * (u * (u * u + a * a).sqrt() + a * a * (u / a).asinh());
+        let i1 = |u: f64| (u * u + a * a).powf(1.5) / 3.0;
+        let i2 = |u: f64| {
+            (u * (2.0 * u * u + a * a) * (u * u + a * a).sqrt() - a.powi(4) * (u / a).asinh()) / 8.0
+        };
+        let i3 = |u: f64| (u * u + a * a).powf(2.5) / 5.0 - a * a * (u * u + a * a).powf(1.5) / 3.0;
+        let i4 = |u: f64| {
+            let r = (u * u + a * a).sqrt();
+            (u * (8.0 * u.powi(4) + 2.0 * a * a * u * u - 3.0 * a.powi(4)) * r
+                + 3.0 * a.powi(6) * (u / a).asinh())
+                / 48.0
+        };
+        let eval = |c: [f64; 5]| {
+            c[0] * (i0(2.0) - i0(-8.0))
+                + c[1] * (i1(2.0) - i1(-8.0))
+                + c[2] * (i2(2.0) - i2(-8.0))
+                + c[3] * (i3(2.0) - i3(-8.0))
+                + c[4] * (i4(2.0) - i4(-8.0))
+        };
+        let l_raw = eval([8.0, 1.0, 0.0, 0.0, 0.0]);
+        let exact_x = eval([11264.0, 3712.0, 336.0, -2.0, -1.0]) / (1000.0 * l_raw);
+        let exact_y = 3.0 * eval([1024.0, -128.0, -144.0, -22.0, -1.0]) / (1000.0 * l_raw);
+
+        assert!(
+            bx.lo <= exact_x && exact_x <= bx.hi,
+            "x box [{}, {}] must contain exact {exact_x}",
+            bx.lo,
+            bx.hi
+        );
+        assert!(
+            by.lo <= exact_y && exact_y <= by.hi,
+            "y box [{}, {}] must contain exact {exact_y}",
+            by.lo,
+            by.hi
+        );
+        assert_eq!(bz.lo, 0.0);
+        assert_eq!(bz.hi, 0.0);
+        assert!(bx.hi - bx.lo <= 2e-7, "x width {}", bx.hi - bx.lo);
+        assert!(by.hi - by.lo <= 2e-7, "y width {}", by.hi - by.lo);
+    }
 }
