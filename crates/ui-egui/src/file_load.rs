@@ -62,10 +62,11 @@ pub enum Kind {
     ExportMesh,
     /// Export a sheet of the open drawing to a file or a control-channel reply.
     ExportSheet,
-    /// File › Export and a body's right-click Export… (`file.export`, `file_load::export`). With
+    /// File › Export and a body's right-click Export… (`file.export`, or `file.export_step`
+    /// when writing saved selections as face names). With
     /// `status_error`, a failure is said again on the status line after the command's own
     /// message, as File › Export always said it; the right-click one leaves the command's.
-    Export { status_error: bool },
+    Export { command: &'static str, status_error: bool },
     /// Read the active design's linked designs again (`component.update_links`, with the
     /// request's options: `component` or `components` reads only those links).
     UpdateLinks,
@@ -272,7 +273,7 @@ impl Request {
             // Printing writes the whole drawing's PDF that asks for actual size.
             Kind::ExportSheet if self.print => ("drawing.print", Value::Object(self.options.clone())),
             Kind::ExportSheet => ("drawing.export", Value::Object(self.options.clone())),
-            Kind::Export { .. } => ("file.export", self.params()),
+            Kind::Export { command, .. } => (command, self.params()),
             Kind::UpdateLinks => ("component.update_links", Value::Object(self.options.clone())),
             Kind::ReloadCloud => ("pointcloud.reload", Value::Object(self.options.clone())),
         }
@@ -1146,8 +1147,12 @@ fn report_export(app: &mut SolveApp, request: &Request, result: &Value) {
 /// was: with a save under way, a file operation holding the design ("Wait for files to open"), or
 /// a tab showing its saved model while it rebuilds, it goes through `run`.
 pub(crate) fn export(app: &mut SolveApp, path: &str, params: Value, status_error: bool) {
+    export_command(app, path, "file.export", params, status_error);
+}
+
+pub(crate) fn export_command(app: &mut SolveApp, path: &str, command: &'static str, params: Value, status_error: bool) {
     let Value::Object(options) = params else { return };
-    let mut request = Request::new(path, Kind::Export { status_error });
+    let mut request = Request::new(path, Kind::Export { command, status_error });
     request.options = options;
     if app.saving.is_some() || crate::edit_in_place::saving_finish_host(app) || app.file_load_holds() || app.session.provisional {
         let (command, params) = request.command();
@@ -1164,10 +1169,10 @@ pub(crate) fn export(app: &mut SolveApp, path: &str, params: Value, status_error
     let _ = begin_request(app, request);
 }
 
-/// What File › Export and the right-click Export… say once `file.export` has run: where the file
+/// What File › Export and the right-click Export… say once the export has run: where the file
 /// went with its warnings ([`crate::toolbar::exported`]), and for File › Export a failure again.
 fn say_export(app: &mut SolveApp, request: &Request, r: &Result<Value, String>) {
-    let Kind::Export { status_error } = request.kind else { return };
+    let Kind::Export { status_error, .. } = request.kind else { return };
     match r {
         Ok(result) => crate::toolbar::exported(app, &request.path, result),
         Err(e) if status_error => app.set_status(e.clone(), true),

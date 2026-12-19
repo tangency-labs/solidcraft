@@ -1498,6 +1498,9 @@ fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) {
 }
 
 fn sel_of_key(k: &str) -> Option<Sel> {
+    if let Some(name) = k.strip_prefix("joint-origin:") {
+        return Some(Sel::JointOrigin { name: name.to_string() });
+    }
     if let Some((_, id)) = k.rsplit_once("/s:").or_else(|| k.rsplit_once("/f:")) {
         return id.parse().ok().map(|id| Sel::Feature { id });
     }
@@ -1798,7 +1801,7 @@ impl Lit {
                     }
                     continue;
                 }
-                Sel::Occurrence { .. } | Sel::Drawing { .. } | Sel::PointCloudPoint { .. } => continue,
+                Sel::Occurrence { .. } | Sel::Drawing { .. } | Sel::PointCloudPoint { .. } | Sel::JointOrigin { .. } => continue,
             };
             selected.insert(thing);
         }
@@ -2676,12 +2679,18 @@ fn occurrence_rows_inner(
             || crate::dialogs_move::picked(app, &Sel::Occurrence { path: path.to_vec() }));
     let faded = crate::viewport::outside_work(app, crate::viewport::WorkItem::Placement(path));
     let link = app.tree.links.get(placement.component).cloned();
-    // A placement a linked design made is locked where that design has it.
-    let badges: &[&str] = match (placement.grounded, placement.kept) {
-        (true, true) => &["pin", "lock"],
-        (true, false) => &["pin"],
-        (false, true) => &["lock"],
-        (false, false) => &[],
+    // A placement a linked design made is locked where that design has it. A top-level placement
+    // that can still move shows the free badge where a grounded one shows its pin (#33827).
+    let free =
+        if path.len() == 1 && on_screen { crate::joint_symbols::free_placements(&app.session).get(&placement.occurrence).copied() } else { None };
+    // A kept placement doesn't move on its own either, so it shows only its lock.
+    let free = free.filter(|_| !placement.kept);
+    let badges: &[&str] = match (placement.grounded, placement.kept, free.is_some()) {
+        (true, true, _) => &["pin", "lock"],
+        (true, false, _) => &["pin"],
+        (false, true, _) => &["lock"],
+        (false, false, true) => &["free"],
+        (false, false, false) => &[],
     };
     let emphasis = app.tree.search.hits().filter(|_| matches).and_then(|h| h.span(&placement.label));
     app.tree.remember(key);
@@ -2775,6 +2784,9 @@ fn occurrence_rows_inner(
             ui.label(&placement.tooltip);
             if let Some(link) = &link {
                 ui.label(link.tooltip());
+            }
+            if let Some(left) = free {
+                ui.label(tr!("browser.placement_free", count = &left.to_string()));
             }
             if !inherited.is_empty() {
                 ui.label(inherited.trim_start());
@@ -3141,6 +3153,49 @@ fn origin_rows_at(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &
             } else {
                 click_select(app, r.how.as_ref(), sel);
             }
+        }
+    }
+}
+
+/// A named joint origin is selected by name, independently of any body or joint of the same name.
+pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, names: Vec<String>, hidden: Option<&str>) {
+    for name in names {
+        let key = format!("joint-origin:{name}");
+        app.tree.remember(&key);
+        let visible = app.session.joint_origin_visible(&name);
+        let sel = Sel::JointOrigin { name: name.clone() };
+        let selected = app.session.selection.contains(&sel);
+        let r = node_row(
+            rows,
+            Spec { key: &key, item: true, ..Default::default() },
+            Row {
+                depth,
+                eye: Some(visible),
+                icon: "joint_origin",
+                label: &name,
+                name: true,
+                selected,
+                dim: !visible || hidden.is_some(),
+                eye_note: hidden.filter(|_| visible),
+                emphasis: app.tree.search.hits().and_then(|h| h.span(&name)),
+                ..Default::default()
+            },
+        );
+        if r.eye {
+            let _ = app.run("browser.visibility", json!({"joints":[{"origin":name}], "visible":!visible}));
+        } else if r.clicked || (r.secondary.is_some() && !selected) {
+            if !matches!(r.how, Some(How::Toggle | How::RangeAdd(_))) {
+                app.tree.picked_canvases.clear();
+                app.tree.picked_joints.clear();
+                app.tree.picked_links.clear();
+                app.tree.picked_components.clear();
+                app.tree.picked_timeline_groups.clear();
+                app.tree.timeline_anchor = None;
+            }
+            click_select(app, r.how.as_ref(), Some(sel));
+        }
+        if let Some(at) = r.secondary {
+            crate::context_menu::open_for(app, at, Target::JointOrigin { name });
         }
     }
 }
@@ -3795,6 +3850,29 @@ pub fn canvas_items(app: &SolveApp, id: ObjectId) -> Vec<Item> {
 /// the image and their true distance) or straightening it (two points along an edge of the
 /// image and the direction that edge should have, #11989). Live edits of one opening are one
 /// undo step. Tracing a region (#20798) takes one click on the image and a colour tolerance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CanvasGripKind {
+    Move,
+    Scale,
+    Rotate,
+    Opacity,
+    FlipH,
+    FlipV,
+    StretchX,
+    StretchY,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CanvasEditDrag {
+    pub(crate) kind: CanvasGripKind,
+    pub(crate) depth: usize,
+    pub(crate) pointer: [f64; 2],
+    pub(crate) center: [f64; 2],
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+    pub(crate) angle: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct CanvasPanel {
     pub canvas: ObjectId,
@@ -3821,6 +3899,10 @@ pub struct CanvasPanel {
     pub angle: f64,
     /// Next viewport click sets Point A (`0`) or Point B (`1`) (#9108).
     pub next: u8,
+    /// Calibration marker currently dragged with the primary pointer.
+    pub(crate) dragging: Option<u8>,
+    /// Direct manipulation active while Edit Canvas is open.
+    pub(crate) edit_drag: Option<CanvasEditDrag>,
     /// A click on the image has set Point B: Straighten's hint then asks for the direction and
     /// the Straighten button rather than for Point A again (#11989).
     pub picked_both: bool,
@@ -3852,6 +3934,8 @@ impl CanvasPanel {
             direction: 0,
             angle: 0.0,
             next: 0,
+            dragging: None,
+            edit_drag: None,
             picked_both: false,
         }
     }
@@ -4629,7 +4713,10 @@ fn entry_row(
     let built_key = built_key.filter(|_| !built.is_empty());
     let (selected, mark) = acts.lit.row(app, e);
     let visible = e.is_visible(app);
-    let eye_note = (visible && parent_hidden && (comp == 0 || path.is_some()))
+    // The open sketch is drawn even in a hidden folder.
+    let drawn_open =
+        folder == "sketches" && e.key.parse().is_ok_and(|id| solidcraft_engine::view::open_sketch_drawn_at(&app.session, id, path.unwrap_or(&[])));
+    let eye_note = (visible && parent_hidden && !drawn_open && (comp == 0 || path.is_some()))
         .then(|| app.session.item_hiding_folder(&solidcraft_engine::Session::folder_scope(path.unwrap_or(&[])), comp, folder, &e.key))
         .flatten()
         .map(|key| hidden_by_folder(app, &key));

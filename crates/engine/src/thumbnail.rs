@@ -269,7 +269,7 @@ fn warm_meshes(bodies: &[(&solidcraft_doc::ModelBody, f32)], began: Instant) {
 
 /// The shown sketches' curves, for a design with no body to show.
 fn sketch_lines(s: &Session) -> Option<Vec<SceneLine>> {
-    let guides = crate::view::Guides { grid: false, axes: false };
+    let guides = crate::view::Guides { grid: false, axes: false, viewport_height_px: 0, ladder: crate::view::GridLadder::DEFAULT };
     let mut lines = crate::view::scene_with_guides(s, &Camera::default(), &[], guides).ok()?.lines;
     for line in &mut lines {
         line.width = SKETCH_WIDTH;

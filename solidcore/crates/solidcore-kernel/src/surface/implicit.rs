@@ -79,6 +79,15 @@ impl Implicit {
     /// (`offset_faces::on_target`).
     #[must_use]
     pub fn distance(&self, x: Vec3) -> f64 {
+        self.signed_distance(x).abs()
+    }
+
+    /// How far `x` is from this surface, signed: positive on the side the normal of the
+    /// equation's data points to (a plane's `normal`; away from a cone's or torus's axis or
+    /// circle, out of a sphere), negative on the other, zero on it. Its size is
+    /// [`Self::distance`].
+    #[must_use]
+    pub fn signed_distance(&self, x: Vec3) -> f64 {
         // the axial and radial parts of `x` about an axis through `o`
         let about = |o: Vec3, axis: Vec3| {
             let v = x - o;
@@ -86,7 +95,7 @@ impl Implicit {
             (h, (v - axis * h).length())
         };
         match *self {
-            Self::Plane { origin, normal } => (x - origin).dot(normal).abs(),
+            Self::Plane { origin, normal } => (x - origin).dot(normal),
             Self::Cone {
                 origin,
                 axis,
@@ -94,9 +103,9 @@ impl Implicit {
                 tan_angle,
             } => {
                 let (h, rho) = about(origin, axis);
-                (rho - (radius + tan_angle * h)).abs() / (1.0 + tan_angle * tan_angle).sqrt()
+                (rho - (radius + tan_angle * h)) / (1.0 + tan_angle * tan_angle).sqrt()
             }
-            Self::Sphere { centre, radius } => ((x - centre).length() - radius).abs(),
+            Self::Sphere { centre, radius } => (x - centre).length() - radius,
             Self::Torus {
                 centre,
                 axis,
@@ -105,7 +114,7 @@ impl Implicit {
             } => {
                 let (h, rho) = about(centre, axis);
                 let (a, b) = (rho - major, h);
-                ((a * a + b * b).sqrt() - minor).abs()
+                (a * a + b * b).sqrt() - minor
             }
         }
     }
@@ -4635,6 +4644,38 @@ fn recognise(k: &Kernel, kind: SupportKind, form: &BSplineSurface) -> Result<Opt
 /// Those of the parameter conversion and the evaluations and of the form's knots.
 fn evaluates_as(k: &Kernel, surface: &Surface, form: &BSplineSurface) -> Result<bool> {
     Ok(evaluation_margin(k, surface, form)?.is_some_and(|m| m <= 1.0))
+}
+
+/// Not upstream (#22596 follow-up): the cone `found` that a reader recognised in `form`, with
+/// its own placement, radius, semi-angle, sweep and generator heights, carrying `form` itself
+/// as its NURB, where it evaluates as `form` at the form's own parameters ([`evaluates_as`]).
+/// `None` for a surface that is not a cone, or that does not so evaluate.
+///
+/// [`AnalyticSupport::build`] on the same form keeps those numbers too, but reads the
+/// generator's heights again off the form's ends, which gives them back only to rounding
+/// (`1.0` for a recognised `1.0000000000000018`, `-2.8e-45` for `0`, #20931). A reader that
+/// keeps the recognised cone where the two differ in nothing else then wrote the cone's own
+/// NURB, made again from its numbers, and read a cone a few units in the last place away the
+/// next time: a body that went through the record after every feature met all its cones as
+/// new ones and checked them again (each chamfer of a circular pattern re-checked every
+/// earlier copy's cones). Carried on the written form, the cone writes that form again, so
+/// the next read recognises the same cone.
+///
+/// # Errors
+///
+/// Those of the form's knots and of [`evaluates_as`].
+pub fn found_cone_on_form(
+    k: &Kernel,
+    found: &Surface,
+    form: &BSplineSurface,
+) -> Result<Option<Surface>> {
+    let mut kept = found.clone();
+    let SurfaceKind::Cone(c) = kept.kind_mut() else {
+        return Ok(None);
+    };
+    c.rev.base = form.copy();
+    exact_form_converter(c, form, false)?;
+    Ok(evaluates_as(k, &kept, form)?.then_some(kept))
 }
 
 /// [`evaluates_as`]'s ratio of distance to bound between the analytic surface's STEP point

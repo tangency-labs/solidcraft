@@ -2744,6 +2744,10 @@ fn tool_unknown_commands_suggest_equivalent_verbs() {
         ("parameters.create", "parameters.add"),
         ("render.lights.create", "render.lights.add"),
         ("render.lights.delete", "render.lights.remove"),
+        // The design file's namespaces: `doc.open` and `file.save` are both real.
+        ("doc.save", "file.save"),
+        ("doc.export", "file.export"),
+        ("file.open", "doc.open"),
     ] {
         for name in ["describe_command", "execute", "batch"] {
             let step = json!({"command": id, "params": {}});
@@ -2993,9 +2997,11 @@ fn list_commands_filter_by_a_command_id_matches_ids() {
 #[test]
 fn list_commands_narrows_by_prefix_panel_fields_and_page() {
     let mut s = server();
-    let all = tool(&mut s, "list_commands", json!({}));
+    let all = tool(&mut s, "list_commands", json!({"compact": false}));
     let all = all.as_array().unwrap();
     assert!(all.len() > 100 && all[0].get("params").is_some(), "the whole catalog, every key");
+    let compact_default = tool(&mut s, "list_commands", json!({}));
+    assert!(compact_default.as_array().is_some_and(|a| a.len() == all.len() && a[0].get("id").is_some() && a[0].get("params").is_none()));
     let ids = |v: &Value| v.as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
     let sketch = tool(&mut s, "list_commands", json!({"prefix": "SKETCH."}));
     assert!(!ids(&sketch).is_empty() && ids(&sketch).iter().all(|id| id.starts_with("sketch.")), "{:?}", ids(&sketch));
@@ -3623,6 +3629,27 @@ fn screenshot_renders_a_saved_named_view() {
     assert_eq!(shot(&mut s, "iso"), iso);
 }
 
+/// `fit: true` frames the whole model from where a camera looks: from far away and from close by
+/// in the same direction, the fitted pictures are the same; without it the far one stays far.
+#[test]
+fn screenshot_fit_frames_the_model_from_the_cameras_direction() {
+    if !renders() {
+        return;
+    }
+    let mut s = server();
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 40, "width": 20, "height": 10}}));
+    let shot = |s: &mut Server, distance: f64, fit: bool| {
+        let camera = json!({"target": [20, 10, 5], "yaw": 0.5, "pitch": -0.6, "distance": distance});
+        let img = tool(s, "screenshot", json!({"camera": camera, "fit": fit, "width": 96, "height": 64}));
+        img["data"].as_str().unwrap_or_default().to_string()
+    };
+    let far = shot(&mut s, 5000.0, false);
+    let far_fitted = shot(&mut s, 5000.0, true);
+    assert!(far_fitted.starts_with("iVBORw0KGgo"), "not a PNG");
+    assert_ne!(far_fitted, far, "fit left the far camera where it was");
+    assert_eq!(shot(&mut s, 60.0, true), far_fitted, "fit depends on how far the camera was");
+}
+
 /// The ground grid lies on Z 0 and cuts through a part that straddles it: `grid: false` and
 /// `axes: false` leave it and the origin's axes out of the render. An axis hidden with
 /// `browser.visibility` stays out whatever `axes` says.
@@ -3815,6 +3842,43 @@ fn bridged_screenshot_checks_for_labels_before_moving_the_view_or_writing() {
             assert_eq!(std::fs::read(&path).unwrap(), b"existing picture");
             assert!(reply["content"][0]["text"].as_str().unwrap().contains("does not advertise body labels"), "{reply}");
         }
+    }
+}
+
+/// `fit: true` asks the app for one fit after the view it turns to: also after `home`, which keeps
+/// a saved home camera as it is, never twice after a standard view, which already fits.
+#[test]
+fn bridged_screenshot_fit_fits_once_after_the_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shot.png");
+    let views = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = views.clone();
+    let (addr, _) = scripted_app(move |req| match req["method"].as_str() {
+        Some("ui.view") => {
+            log.lock().unwrap().push(req["params"]["view"].as_str().unwrap_or_default().to_string());
+            json!({"ok": true, "result": {}})
+        }
+        Some("ui.render") => {
+            std::fs::write(req["params"]["path"].as_str().unwrap(), b"\x89PNG").unwrap();
+            json!({"ok": true, "result": {}})
+        }
+        _ => json!({"ok": true, "result": {}}),
+    });
+    let mut remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    for (args, want) in [
+        (json!({"view": "home", "fit": true}), &["home", "fit"][..]),
+        (json!({"view": "home"}), &["home"][..]),
+        (json!({"view": "top", "fit": true}), &["top", "fit"][..]),
+        (json!({"fit": true}), &["fit"][..]),
+        (json!({"fit": false}), &[][..]),
+    ] {
+        views.lock().unwrap().clear();
+        let mut args = args;
+        args["source"] = json!("model");
+        args["path"] = json!(path);
+        let reply = crate::tools::call_tool(&mut remote, "screenshot", &args);
+        assert_ne!(reply["isError"], true, "{args}: {reply}");
+        assert_eq!(*views.lock().unwrap(), want, "{args}");
     }
 }
 
@@ -5931,7 +5995,9 @@ fn unknown_arguments_list_the_real_ones() {
 #[test]
 fn describe_command_and_strict_parameter_checking() {
     let mut s = server();
-    let d = tool(&mut s, "describe_command", json!({"id": "solid.box"}));
+    let d_compact = tool(&mut s, "describe_command", json!({"id": "solid.box"}));
+    assert!(d_compact["input"].is_string(), "{d_compact}");
+    let d = tool(&mut s, "describe_command", json!({"id": "solid.box", "schemas": true}));
     assert!(d["input"]["properties"].get("operation").is_some(), "{d}");
     assert!(d["output"]["properties"].get("created_bodies").is_some(), "{d}");
 
@@ -6844,7 +6910,8 @@ fn execute_forwards_a_screw_head_to_a_hole_and_describes_it() {
     let d = tool(&mut s, "describe_command", json!({"id": "solid.hole"}));
     let params = d["params"].as_str().unwrap();
     assert!(params.contains("head?: \"ISO 4762\"") && params.contains("head_gap?"), "{params}");
-    assert!(d["input"]["properties"]["head"].is_object() && d["input"]["properties"]["head_gap"].is_object(), "{d}");
+    let full = tool(&mut s, "describe_command", json!({"id": "solid.hole", "schemas": true}));
+    assert!(full["input"]["properties"]["head"].is_object() && full["input"]["properties"]["head_gap"].is_object(), "{full}");
     tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 80, "width": 30, "height": 10, "body_name": "Plate"}}));
     // ISO 4762 M4 (dk 7, k 4) with the default 0.5 mm gap: a Ø4.5 bore under a Ø8 × 4.5 recess.
     let want = 24000.0 - PI * 2.25 * 2.25 * (10.0 - 4.5) - PI * 4.0 * 4.0 * 4.5;
@@ -10283,4 +10350,65 @@ fn run_script_guide_examples_run_as_documented() {
     let r = tool(&mut server(), "run_script", json!({"source": blocks[2]}));
     assert_eq!(r["value"], 6, "{r}");
     assert_eq!(r["steps"].as_array().map(Vec::len), Some(7), "{r}");
+}
+
+#[test]
+fn strict_mcp_suggestions_guide_common_agent_mistakes_without_fuzzing() {
+    let mut s = server();
+    let err_text = |s: &mut Server, tool: &str, args: Value| -> String {
+        let r = raw_tool(s, tool, args);
+        assert_eq!(r["result"]["isError"], true, "{tool}: {r}");
+        r["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string()
+    };
+
+    // Unknown command ranking: dot-prefix, namespace primary verb, CAD synonyms, solidcraft. prefix, describe parity.
+    assert!(err_text(&mut s, "execute", json!({"command": "sketch.line.two_point", "params": {}})).contains("closest: `sketch.line`"));
+    assert!(err_text(&mut s, "execute", json!({"command": "body.appearance", "params": {}})).contains("closest: `appearance.assign`"));
+    assert!(err_text(&mut s, "execute", json!({"command": "solid.fuse", "params": {}})).contains("closest: `solid.combine`"));
+    assert!(err_text(&mut s, "execute", json!({"command": "feature.update", "params": {}})).contains("closest: `timeline.edit`"));
+    assert!(err_text(&mut s, "execute", json!({"command": "solidcraft.skill_reference", "params": {}})).contains("is an MCP tool"));
+    assert!(err_text(&mut s, "describe_command", json!({"id": "timeline.update"})).contains("did you mean `timeline.edit`"));
+    assert!(err_text(&mut s, "describe_command", json!({"id": "body.set_appearance"})).contains("did you mean `appearance.assign`"));
+
+    // Dotted feature.field on set_parameter (direct and batch) errors with timeline.inspect / timeline.edit hint,
+    // while valid namespaced user parameters (e.g. `servo.width`) succeed in both.
+    let e = err_text(&mut s, "set_parameter", json!({"name": "Cylinder1.diameter", "value": "14"}));
+    assert!(e.contains("timeline.inspect") && e.contains("timeline.edit"), "{e}");
+    let e = err_text(&mut s, "batch", json!({"commands": [{"command": "set_parameter", "params": {"name": "Cylinder1.diameter", "value": "14"}}]}));
+    assert!(e.contains("timeline.inspect") && e.contains("timeline.edit"), "{e}");
+
+    tool(&mut s, "execute", json!({"command": "parameters.group.create", "params": {"name": "servo", "namespace": true}}));
+    tool(&mut s, "execute", json!({"command": "parameters.add", "params": {"name": "servo.width", "expression": "25 mm"}}));
+    let r = tool(&mut s, "set_parameter", json!({"name": "servo.width", "value": "30 mm"}));
+    assert_eq!(r["name"], "servo.width", "{r}");
+    assert_eq!(r["value"], 30.0, "{r}");
+    let r = tool(&mut s, "batch", json!({"commands": [{"command": "set_parameter", "params": {"name": "servo.width", "value": "35 mm"}}]}));
+    assert_eq!(r["ok"], true, "{r}");
+    let listed = tool(&mut s, "execute", json!({"command": "parameters.list", "params": {}}));
+    let servo_width = listed["parameters"].as_array().and_then(|ps| ps.iter().find(|p| p["name"] == "servo.width"));
+    assert_eq!(servo_width.and_then(|p| p["value"].as_f64()), Some(35.0), "{listed}");
+
+    // Batch preflight enriches strict parameter rejections without fuzzing.
+    let e = err_text(
+        &mut s,
+        "batch",
+        json!({"commands": [{"command": "solid.cylinder", "params": {"diameter": 10, "height": 20, "center": [0, 0, 10]}}]}),
+    );
+    assert!(e.contains("unknown key `center`") && e.contains("base: [x, y, z]"), "{e}");
+
+    let e = err_text(&mut s, "batch", json!({"commands": [{"command": "solid.box", "params": {"center": [0, 0, 5], "size": [40, 30, 10]}}]}));
+    assert!(e.contains("unknown key `size`") && e.contains("length") && e.contains("width") && e.contains("height"), "{e}");
+
+    // Appearance object under `appearance` is strictly rejected instead of silently clearing to null.
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}));
+    let e = err_text(&mut s, "execute", json!({"command": "appearance.assign", "params": {"bodies": ["Body1"], "appearance": {"color": "#2f353d"}}}));
+    assert!(e.contains("preset name string") && e.contains("top-level keys"), "{e}");
+
+    // Missing body in body_topology lists existing bodies.
+    let e = err_text(&mut s, "body_topology", json!({"body": "Cube"}));
+    assert!(e.contains("no body `Cube`") && e.contains("existing bodies: `Body1`"), "{e}");
+
+    // Degree-valued FOV on screenshot is rejected with a radians hint.
+    let e = err_text(&mut s, "screenshot", json!({"camera": {"target": [0, 0, 0], "yaw": 0.5, "pitch": 0.5, "distance": 50, "fov": 32}}));
+    assert!(e.contains("radians") && e.contains("0.56"), "{e}");
 }
