@@ -145,36 +145,31 @@ fn common_face(input: &Input<'_>, edges: &[u32]) -> Option<u32> {
     })
 }
 
-/// `edges` and the edges of `cap` that run on from them tangentially at their chain's ends: a
-/// round's tangent chain along the cap.
+/// `edges` as a round's tangent chain along the cap, or `None` where an edge of `cap` they
+/// were not asked with runs on from them tangentially.
 fn tangent_chain_on(input: &Input<'_>, cap: u32, edges: &[u32]) -> Option<Vec<u32>> {
-    let mut set: Vec<u32> = edges.to_vec();
-    loop {
-        let mut grew = false;
-        for i in 0..set.len() {
-            let e = *set.get(i)?;
-            for v in input.rec.edges.get(e as usize)?.vertices {
-                let p = input.point(v)?;
-                for &g in input.at_vertex.get(v as usize)? {
-                    if set.contains(&g) || !input.faces_of(g).is_some_and(|fs| fs.contains(&cap)) {
-                        continue;
-                    }
-                    let (Some(Some(ce)), Some(Some(cg))) =
-                        (input.curves.get(e as usize), input.curves.get(g as usize))
-                    else {
-                        continue;
-                    };
-                    if chain::run_on(ce, cg, p) {
-                        set.push(g);
-                        grew = true;
-                    }
+    // exactly the edges asked: an edge of the cap that runs on smoothly from one of them and
+    // was not asked (a round's arc running on into a sharp upright edge) would be rounded too,
+    // so such a chain goes the general way, which ends the round there
+    for &e in edges {
+        for v in input.rec.edges.get(e as usize)?.vertices {
+            let p = input.point(v)?;
+            for &g in input.at_vertex.get(v as usize)? {
+                if edges.contains(&g) || !input.faces_of(g).is_some_and(|fs| fs.contains(&cap)) {
+                    continue;
+                }
+                let (Some(Some(ce)), Some(Some(cg))) =
+                    (input.curves.get(e as usize), input.curves.get(g as usize))
+                else {
+                    continue;
+                };
+                if chain::run_on(ce, cg, p) {
+                    return None;
                 }
             }
         }
-        if !grew || set.len() > input.rec.edges.len() {
-            return Some(set);
-        }
     }
+    Some(edges.to_vec())
 }
 
 /// One link as the chain runs it.
