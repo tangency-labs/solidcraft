@@ -3958,6 +3958,80 @@ mod tests {
         }
     }
 
+    /// #33610: a unit sphere at the origin against the plane z = 0 bounded to x in [1, 5],
+    /// y in [-5, 5]. The sphere's section is the unit circle in z = 0, which meets the
+    /// bounded plane only where it touches the side x = 1, at (1, 0, 0): one touch point,
+    /// in either order and for the sphere's analytic and NURB forms.
+    #[test]
+    fn sphere_grazing_a_bounded_plane_side_keeps_the_touch_point() {
+        let k = Kernel::default();
+        let sphere = Sphere::new(
+            &k,
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Extent2d::from_bounds(0.0, -90.0, 360.0, 90.0),
+            1.0,
+            SphereOptions::default(),
+        )
+        .expect("sphere");
+        let analytic = Surface::from(sphere.copy());
+        let nurb = match analytic.kind_with_nurb(&k).expect("made nurb") {
+            SurfaceKind::Sphere(s) => {
+                BSplineSurface::from_gw_nurb(s.base().base().gw_nurb().expect("nurb"))
+            }
+            _ => panic!("not a sphere"),
+        };
+        let plane_domain = Extent2d::from_bounds(1.0, -5.0, 5.0, 5.0);
+        let plane = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            crate::geom::vector2d::Vec2::new(1.0, 1.0),
+            &plane_domain,
+        ));
+        let want = Point3::new(1.0, 0.0, 0.0);
+        let tol = 1e-6;
+        let mut wrong = Vec::new();
+        for (form, sphere) in [("analytic", analytic), ("nurb", Surface::from(nurb))] {
+            let sphere_domain = sphere.natural_uv_domain_with_nurb(&k).expect("domain");
+            for swapped in [false, true] {
+                let (a, da, b, db) = if swapped {
+                    (&plane, &plane_domain, &sphere, &sphere_domain)
+                } else {
+                    (&sphere, &sphere_domain, &plane, &plane_domain)
+                };
+                let (x, status) = a.global_surface_intersect_with_partial(
+                    &k,
+                    da,
+                    b,
+                    db,
+                    [true, true],
+                    Some(crate::geom::tol::approx_tol3d(&k, tol)),
+                    None,
+                );
+                let what = format!("{form} swapped {swapped}");
+                if let Err(e) = status {
+                    wrong.push(format!("{what}: {e:?}"));
+                    continue;
+                }
+                if x.curves_3d.len() != 1 {
+                    wrong.push(format!("{what}: {} curves", x.curves_3d.len()));
+                }
+                for curve in &x.curves_3d {
+                    let ivl = curve.natural_interval();
+                    for t in [ivl.min(), ivl.mid(), ivl.max()] {
+                        let p = curve.evaluate_point(&k, t).expect("point");
+                        if p.distance(want) >= 10.0 * tol {
+                            wrong.push(format!("{what}: a curve through {p:?}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// A sphere far from the origin, offset there and then moved, keeps its STEP V interval
     /// and its generator circle's the same, and passes `SmSurfOfRevolution::Test #2` and
     /// `SmSphere::Test #1` (#32859). The move recomputes the generator's interval from its
