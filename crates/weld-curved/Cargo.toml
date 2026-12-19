@@ -17,6 +17,7 @@ solidcore = ["solidcraft-kernel/solidcore"]
 kernel-times = ["solidcraft-profile/enabled"]
 
 [dependencies]
+cad-geom = { workspace = true }
 solidcraft-geom = { workspace = true }
 solidcraft-kernel = { workspace = true }
 solidcraft-profile = { workspace = true }

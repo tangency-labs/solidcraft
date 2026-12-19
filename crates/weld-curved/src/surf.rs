@@ -2,6 +2,7 @@
 //! curve a section plane cuts on it: a straight line, or on a cylinder a piece of an ellipse
 //! read by its angle about the axis. No kernel call is made here.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::Vec3;
 
@@ -114,7 +115,7 @@ impl Cut {
         match *self {
             Cut::Line { from, dir } => from + dir * s,
             Cut::Turn { origin, axis, e1, e2, radius, k0, a1, a2, c, sign } => {
-                let (sin, cos) = (sign * s).sin_cos();
+                let (sin, cos) = (sign * s).det_sin_cos();
                 let h = -(k0 + radius * (a1 * cos + a2 * sin)) / c;
                 origin + axis * h + (e1 * cos + e2 * sin) * radius
             }
@@ -126,7 +127,7 @@ impl Cut {
         match *self {
             Cut::Line { dir, .. } => dir,
             Cut::Turn { axis, e1, e2, radius, a1, a2, c, sign, .. } => {
-                let (sin, cos) = (sign * s).sin_cos();
+                let (sin, cos) = (sign * s).det_sin_cos();
                 let dh = radius * (a1 * sin - a2 * cos) / c;
                 (axis * dh + (e2 * cos - e1 * sin) * radius) * sign
             }
@@ -144,7 +145,7 @@ impl Cut {
             }
             Cut::Turn { origin, e1, e2, sign, .. } => {
                 let v = x - origin;
-                Some(v.dot(e2).atan2(v.dot(e1)) * sign)
+                Some(v.dot(e2).det_atan2(v.dot(e1)) * sign)
             }
         }
     }

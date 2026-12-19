@@ -17,6 +17,7 @@ mod shell;
 mod stock;
 mod surf;
 
+use cad_geom::det::DetMath;
 use std::cell::{Cell, RefCell};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
@@ -746,9 +747,8 @@ fn save_slow_cut(bead: &Body, tool: &Body, ms: f64) {
     for (body, which) in [(bead, "bead"), (tool, "tool")] {
         let path = std::path::Path::new(&dir).join(format!("cut-{ms:05.0}ms-{n:02}-{which}.smb"));
         let written = body.smlib().map_err(|e| e.to_string()).and_then(|b| b.write(&path, false).map_err(|e| e.to_string()));
-        if let Err(e) = written {
-            eprintln!("{} was not written: {e}", path.display());
-        }
+        // a case that cannot be written is left out: these are kept for the kernel's people only
+        let _ = written;
     }
 }
 
@@ -766,7 +766,7 @@ fn strips(size: &Size) -> usize {
         return 1;
     }
     let rho = (0.25 * long * long + sag * sag) / (2.0 * sag);
-    strips_for(2.0 * (0.5 * long / rho).min(1.0).asin())
+    strips_for(2.0 * (0.5 * long / rho).min(1.0).det_asin())
 }
 
 /// How many strips a face that turns by `turn` (radians) from toe to toe is ruled in, for its
@@ -996,14 +996,14 @@ fn build(tracer: &Tracer<'_>, span: Vec<Section>, ring: bool, eps: f64, tol: f64
             Some(Surf::Cylinder { origin, axis, .. }) => {
                 let radial = |p: Vec3| (p - origin) - axis * (p - origin).dot(axis);
                 match (radial(here.r).normalized(), radial(next.r).normalized()) {
-                    (Some(u), Some(v)) => u.dot(v).clamp(-1.0, 1.0).acos(),
+                    (Some(u), Some(v)) => u.dot(v).clamp(-1.0, 1.0).det_acos(),
                     _ => 0.0,
                 }
             }
             _ => 0.0,
         };
         turned +=
-            here.tan.dot(next.tan).clamp(-1.0, 1.0).acos().max(swing(&tracer.wall, tracer.wall_face)).max(swing(&tracer.seat, tracer.seat_face));
+            here.tan.dot(next.tan).clamp(-1.0, 1.0).det_acos().max(swing(&tracer.wall, tracer.wall_face)).max(swing(&tracer.seat, tracer.seat_face));
         if turned > MOST_TURN {
             segments.push(Segment { first, last: next.clone(), turn: turned });
             (first, turned) = (next.clone(), 0.0);
@@ -1270,7 +1270,7 @@ fn fit_segment(tracer: &Tracer<'_>, segment: &Segment, eps: f64, tol: f64) -> Re
                     let &[a, b, c] = w else { return None };
                     let (u, v) = (b - a, c - b);
                     (u.len() > 1e-9 && v.len() > 1e-9 && u.dot(v) < 0.0)
-                        .then(|| (j, b, u.len(), v.len(), (u.dot(v) / (u.len() * v.len())).clamp(-1.0, 1.0).acos().to_degrees()))
+                        .then(|| (j, b, u.len(), v.len(), (u.dot(v) / (u.len() * v.len())).clamp(-1.0, 1.0).det_acos().to_degrees()))
                 });
                 if let Some((j, at, before, after, turn)) = back
                     && notes.len() < MOST_NOTES
@@ -1317,7 +1317,7 @@ fn fit_segment(tracer: &Tracer<'_>, segment: &Segment, eps: f64, tol: f64) -> Re
         // that law asks for and a tenth more, never more than twice as many. (Up to round 10 the
         // pieces were doubled each time: a curve that needed 33 got 64, and the kernel's sewing
         // takes 0.09 ms for every piece of every curve, two thirds of its time.)
-        n = ((n as f64 * (worst / tol).powf(0.25) * 1.1).ceil() as usize).clamp(n + 1, (2 * n).min(MOST_PIECES));
+        n = ((n as f64 * (worst / tol).det_powf(0.25) * 1.1).ceil() as usize).clamp(n + 1, (2 * n).min(MOST_PIECES));
     }
 }
 

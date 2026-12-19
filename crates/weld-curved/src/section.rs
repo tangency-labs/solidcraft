@@ -3,6 +3,7 @@
 //! bead's face between the toes. A leg that crosses onto the next face of its part is in pieces,
 //! one to a face; at a sharp edge of its part it ends.
 
+use cad_geom::det::DetMath;
 use std::cell::{Cell, RefCell};
 
 use solidcraft_geom::prelude::*;
@@ -86,7 +87,7 @@ const FLUSH_STOP: f64 = 0.5;
 /// [`NARROWS`], leaving that with no kink, and evenly down to none at flush.
 pub(crate) fn open_share(open: f64) -> f64 {
     let left = (std::f64::consts::PI - open) / (std::f64::consts::PI - NARROWS);
-    (left.clamp(0.0, 1.0) * std::f64::consts::FRAC_PI_2).sin()
+    (left.clamp(0.0, 1.0) * std::f64::consts::FRAC_PI_2).det_sin()
 }
 
 /// The share of its legs a shaped end keeps at `u` of the way in from its tip (0 there, 1 where
@@ -95,7 +96,7 @@ pub(crate) fn open_share(open: f64) -> f64 {
 fn end_share(end: End, u: f64, floor: f64) -> f64 {
     let u = u.clamp(0.0, 1.0);
     match end {
-        End::Taper => floor + (1.0 - floor) * (u * std::f64::consts::FRAC_PI_2).sin(),
+        End::Taper => floor + (1.0 - floor) * (u * std::f64::consts::FRAC_PI_2).det_sin(),
         End::Round => {
             // from where the ellipse is `floor` high
             let tip = 1.0 - (1.0 - floor * floor).sqrt();
@@ -326,7 +327,7 @@ pub(crate) fn profile(w: Vec3, s: Vec3, m: Vec3, sag: f64, strips: usize) -> Vec
     let rho = (0.25 * long * long + sag * sag) / (2.0 * sag.abs());
     let apex = m * sag.signum();
     let centre = (w + s) * 0.5 + m * (sag - sag.signum() * rho);
-    let alpha = (0.5 * long / rho).min(1.0).asin();
+    let alpha = (0.5 * long / rho).min(1.0).det_asin();
     (0..=n)
         .map(|k| {
             if k == 0 {
@@ -335,7 +336,7 @@ pub(crate) fn profile(w: Vec3, s: Vec3, m: Vec3, sag: f64, strips: usize) -> Vec
                 s
             } else {
                 let b = alpha * (2.0 * k as f64 / n as f64 - 1.0);
-                centre + (apex * b.cos() + c * b.sin()) * rho
+                centre + (apex * b.det_cos() + c * b.det_sin()) * rho
             }
         })
         .collect()
@@ -349,7 +350,7 @@ pub(crate) fn turn(face: &[Vec3]) -> f64 {
         return 0.0;
     }
     let way = |k: usize| (*face.get(k + 1)? - *face.get(k)?).normalized();
-    let between = way(0).zip(way(n - 1)).map_or(0.0, |(a, b)| a.dot(b).clamp(-1.0, 1.0).acos());
+    let between = way(0).zip(way(n - 1)).map_or(0.0, |(a, b)| a.dot(b).clamp(-1.0, 1.0).det_acos());
     between * n as f64 / (n - 1) as f64
 }
 
@@ -615,7 +616,7 @@ impl<'a> Tracer<'a> {
         let opens: Vec<Option<f64>> = (0..2).filter(|&k| flush.get(k) == Some(&true)).map(whole).collect();
         if !opens.is_empty() && opens.iter().all(|open| open.is_some_and(|open| open <= NARROWS)) {
             let widest = opens.into_iter().flatten().fold(std::f64::consts::FRAC_PI_2, f64::max);
-            self.widest = Some((0.5 * widest).sin());
+            self.widest = Some((0.5 * widest).det_sin());
         }
         let mut stretch = [a, b];
         for (which, (out, limit)) in flush.into_iter().zip(limits).enumerate() {
@@ -646,7 +647,7 @@ impl<'a> Tracer<'a> {
 
     /// The share of its legs the bead keeps where the joint opens to `open`, its ends aside.
     fn whole_share(&self, open: f64) -> f64 {
-        self.widest.map_or_else(|| open_share(open), |widest| (widest / (0.5 * open).sin().max(1e-9)).min(1.0))
+        self.widest.map_or_else(|| open_share(open), |widest| (widest / (0.5 * open).det_sin().max(1e-9)).min(1.0))
     }
 
     /// The root's parameter halfway along its length.
@@ -719,7 +720,7 @@ impl<'a> Tracer<'a> {
         let open = self.opening(from + (limit - from) * 0.01)?;
         // The tip's throat stays over THIN, however wide the joint opens; at a flush end, where it
         // has none, the face stands proud.
-        let least = if flush { FLUSH_TIP } else { TIP.max(1.2 * THIN / (0.5 * open).cos()) };
+        let least = if flush { FLUSH_TIP } else { TIP.max(1.2 * THIN / (0.5 * open).det_cos()) };
         let leg = self.legs[0].min(self.legs[1]) * self.whole_share(open);
         Some(EndShape { end, tip, until, reach, floor: (least / leg).clamp(if flush { 0.0 } else { END_FLOOR }, 1.0) })
     }
@@ -728,7 +729,7 @@ impl<'a> Tracer<'a> {
     fn opening(&self, t: f64) -> Option<f64> {
         let (r, tan, _) = self.guide(t)?;
         let (_, _, dw, ds) = sides(&self.wall.face(self.wall_face).surf?, &self.seat.face(self.seat_face).surf?, r, tan)?;
-        Some(dw.dot(ds).clamp(-1.0, 1.0).acos())
+        Some(dw.dot(ds).clamp(-1.0, 1.0).det_acos())
     }
 
     /// The root's parameters at `n` steps from `t0` to `t1`, a stretch in the shaped end `shaped` or
@@ -742,7 +743,7 @@ impl<'a> Tracer<'a> {
             let shape = round?;
             let nose = 1.0 - (1.0 - shape.floor * shape.floor).max(0.0).sqrt();
             let u = ((self.curve.point(t)? - shape.tip).len() / shape.reach).min(1.0);
-            Some((1.0 - nose - (1.0 - nose) * u).clamp(-1.0, 1.0).acos())
+            Some((1.0 - nose - (1.0 - nose) * u).clamp(-1.0, 1.0).det_acos())
         };
         let turn = angle(t0).zip(angle(t1));
         (0..=n)
@@ -771,7 +772,14 @@ impl<'a> Tracer<'a> {
             let within = if which == 0 { t <= shape.until } else { t >= shape.until };
             if within {
                 let u = ((at - shape.tip).len() / shape.reach).min(1.0);
-                let dome = if shape.end == End::Round { 1.0 + DOME * (u * std::f64::consts::FRAC_PI_2).cos().powi(2) } else { 1.0 };
+                let dome = if shape.end == End::Round {
+                    1.0 + DOME * {
+                        let c = (u * std::f64::consts::FRAC_PI_2).det_cos();
+                        c * c
+                    }
+                } else {
+                    1.0
+                };
                 return (whole * end_share(shape.end, u, shape.floor), dome, Some(which));
             }
         }
@@ -822,7 +830,7 @@ impl<'a> Tracer<'a> {
         }
         let sides = |r: Vec3| sides(&wall_surf, &seat_surf, r, tan);
         let (nw, ns, dw, ds) = sides(at).ok_or(Flaw::NoPoint)?;
-        let open = dw.dot(ds).clamp(-1.0, 1.0).acos();
+        let open = dw.dot(ds).clamp(-1.0, 1.0).det_acos();
         if dw.dot(ns) < SIDE || ds.dot(nw) < SIDE {
             return Err(Flaw::Flat(open.to_degrees()));
         }

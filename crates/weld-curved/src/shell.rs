@@ -1,6 +1,7 @@
 //! The bead's faces as the sewing takes them: a leg's piece on its part's own plane or cylinder,
 //! a strip of the bead's face ruled between two of its curves, and a flat end.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::{EdgeSpec, FaceSpec, SurfSpec};
@@ -48,13 +49,13 @@ pub(crate) fn stock_face(surf: &Surf, edges: Vec<EdgeSpec>, inside: Vec3) -> Opt
             let (mut lo, mut hi) = (0.0_f64, 0.0_f64);
             for q in edges.iter().flat_map(points_of) {
                 let w = q - origin;
-                let angle = w.dot(e2).atan2(w.dot(e1));
+                let angle = w.dot(e2).det_atan2(w.dot(e1));
                 lo = lo.min(angle);
                 hi = hi.max(angle);
             }
             // The surface starts on a ruling a little before the face, as the sewing's own
             // cylinder faces start on their first edge.
-            let (sin, cos) = (lo - MARGIN).sin_cos();
+            let (sin, cos) = (lo - MARGIN).det_sin_cos();
             let a = origin + axis * h + (e1 * cos + e2 * sin) * radius;
             let surface = SurfSpec::Revolved { a, b: a + axis * radius.max(10.0), axis_origin: origin, axis, angle: hi - lo + 2.0 * MARGIN };
             Some(FaceSpec { loops: vec![edges], surface, probe: Some((p, outward)) })

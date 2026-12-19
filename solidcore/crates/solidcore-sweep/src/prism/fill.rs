@@ -868,19 +868,16 @@ fn run_out(
     // the circle tangent to the side at `t` and to the face: its centre and where it meets the face
     let blend = |t: Point2, out: Vec2| -> Option<(Point2, Point2)> {
         let w = t - top;
-        let (r, meet) = match big {
-            Some(b) => {
-                let (r, at) = two_level_blend(w, n, out, b)?;
-                (r, top + at)
+        let (r, meet) = if let Some(b) = big {
+            let (r, at) = two_level_blend(w, n, out, b)?;
+            (r, top + at)
+        } else {
+            let tilt = out - n;
+            let r = 2.0 * n.dot(w) / tilt.dot(tilt);
+            if !(r.is_finite() && r > 0.0) {
+                return None;
             }
-            None => {
-                let tilt = out - n;
-                let r = 2.0 * n.dot(w) / tilt.dot(tilt);
-                if !(r.is_finite() && r > 0.0) {
-                    return None;
-                }
-                (r, top + w + tilt * r)
-            }
+            (r, top + w + tilt * r)
         };
         Some((t + out * r, meet))
     };

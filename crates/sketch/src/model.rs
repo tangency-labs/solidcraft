@@ -1751,7 +1751,7 @@ impl Sketch {
                 let carries_on = |(c, curve): (usize, &Curve)| -> Option<(usize, usize)> {
                     let (p, q) = curve.kind.ends().filter(|_| !curve.construction && !chain.contains(&c))?;
                     let [joint, far] = if self.same_place(p, end) { [p, q] } else { [q, p] };
-                    (self.same_place(joint, end) && out.dot(-way_out(c, joint)?) >= tolerance.cos()).then_some((c, far))
+                    (self.same_place(joint, end) && out.dot(-way_out(c, joint)?) >= tolerance.det_cos()).then_some((c, far))
                 };
                 let next: Vec<(usize, usize)> = self.curves.iter().enumerate().filter_map(carries_on).collect();
                 let [(c, far)] = next[..] else { break };

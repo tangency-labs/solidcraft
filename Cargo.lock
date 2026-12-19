@@ -7759,6 +7759,7 @@ dependencies = [
 name = "solidcraft-weld-curved"
 version = "0.68.0"
 dependencies = [
+ "cad-geom",
  "serde_json",
  "solidcraft-doc",
  "solidcraft-geom",
