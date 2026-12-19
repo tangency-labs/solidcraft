@@ -1816,7 +1816,7 @@ pub(crate) fn projection_policy(app: &SolveApp, command: &str, params: &mut Valu
 
 /// Put the placement actually displayed by the viewport into projection requests that take
 /// the strict occurrence policy. Model bodies carry a world instance name; sketches are displayed at their first placement
-/// (`world_state`), so a repeated sketch pick must name that path rather than become ambiguous.
+/// that is placed now (`world_state`), so a repeated sketch pick must name that path rather than become ambiguous.
 pub(crate) fn projection_paths(app: &SolveApp, params: &mut Value) {
     let doc = &app.session.doc;
     let state = app.session.model.state();
@@ -1830,7 +1830,7 @@ pub(crate) fn projection_paths(app: &SolveApp, params: &mut Value) {
             bodies.iter().find(|(world, ..)| world == body).map(|(_, _, _, path, _)| path.clone())
         } else if let Some(sketch) = reference.get("sketch") {
             let key = sketch.as_str().map(str::to_string).or_else(|| sketch.as_u64().map(|id| id.to_string()));
-            key.and_then(|key| doc.find_feature(&key)).map(|feature| doc.first_path(feature.component))
+            key.and_then(|key| doc.find_feature(&key)).map(|feature| doc.first_placed_path(feature.component))
         } else {
             None
         };
