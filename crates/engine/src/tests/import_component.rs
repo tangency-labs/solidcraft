@@ -2054,7 +2054,8 @@ fn bracket_step(dir: &std::path::Path, header: StepHeader) -> String {
 fn patch_product(path: &str, product: &str, definition: &str, formation: &str, properties: &str) {
     let text = std::fs::read_to_string(path).unwrap();
     let text = text
-        .replace("PRODUCT('Bracket','Bracket','',", &format!("PRODUCT('{definition}','{product}','',"))
+        // With no part number, the export leaves PRODUCT.id empty (it no longer repeats the name).
+        .replace("PRODUCT('','Bracket','',", &format!("PRODUCT('{definition}','{product}','',"))
         .replace("PRODUCT_DEFINITION_FORMATION('','',", &format!("PRODUCT_DEFINITION_FORMATION('{formation}','',"))
         .replace("PRODUCT_DEFINITION('design','',", &format!("PRODUCT_DEFINITION('{definition}','Wspornik',"));
     let pds = text
