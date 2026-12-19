@@ -318,7 +318,7 @@ fn member_axes_follow_the_up_axis() {
         close(y.dist(up.up()), 0.0, "square to up: y up");
     }
     // Spelled as a design saves it.
-    let names: Vec<String> = [UpAxis::X, UpAxis::NegX, UpAxis::Y, UpAxis::NegY, UpAxis::Z, UpAxis::NegZ]
+    let names: Vec<String> = [UpAxis::Automatic, UpAxis::X, UpAxis::NegX, UpAxis::Y, UpAxis::NegY, UpAxis::Z, UpAxis::NegZ]
         .iter()
         .map(|u| serde_json::to_value(u).unwrap().as_str().unwrap().to_string())
         .collect();
