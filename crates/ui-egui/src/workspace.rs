@@ -851,7 +851,7 @@ pub const SECTIONS: &[Section] = &[
         tab: "SURFACE",
         panel: "MESH",
         promoted: 2,
-        ids: &["mesh.reduce", "mesh.convert", "mesh.section_stack", "file.insert_mesh", "file.save_mesh"],
+        ids: &["mesh.reduce", "mesh.convert", "mesh.section_stack", "mesh.image_relief", "file.insert_mesh", "file.save_mesh"],
     },
     // Assemble mode (#28099): Start opens its own tab, as Create Sketch opens SKETCH.
     Section { tab: "ASSEMBLE", panel: "ASSEMBLE MODE", promoted: 1, ids: &["assemble.begin"] },
@@ -1140,8 +1140,12 @@ pub const SECTIONS: &[Section] = &[
 
 const LEGACY_SURFACE_CREATE: Section =
     Section { tab: "SURFACE", panel: "CREATE", promoted: 4, ids: &["surface.extrude", "surface.revolve", "surface.sweep", "surface.loft"] };
-const LEGACY_SURFACE_CONVERT: Section =
-    Section { tab: "SURFACE", panel: "CONVERT", promoted: 2, ids: &["surface.thicken", "mesh.convert", "mesh.reduce", "mesh.section_stack"] };
+const LEGACY_SURFACE_CONVERT: Section = Section {
+    tab: "SURFACE",
+    panel: "CONVERT",
+    promoted: 2,
+    ids: &["surface.thicken", "mesh.convert", "mesh.reduce", "mesh.section_stack", "mesh.image_relief"],
+};
 
 // Migration data only: Render commands remain registered, but have no live ribbon sections.
 const LEGACY_RENDER_SECTIONS: &[Section] = &[

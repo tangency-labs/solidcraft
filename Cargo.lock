@@ -6851,6 +6851,7 @@ dependencies = [
  "solidcraft-feature-forms",
  "solidcraft-feature-frames",
  "solidcraft-feature-holes",
+ "solidcraft-feature-image-relief",
  "solidcraft-feature-mesh-fit",
  "solidcraft-feature-plastic",
  "solidcraft-feature-route",
@@ -7083,6 +7084,18 @@ dependencies = [
  "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-math",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-feature-image-relief"
+version = "0.68.0"
+dependencies = [
+ "cad-geom",
+ "cad-values",
+ "image",
+ "solidcraft-geom",
+ "solidcraft-kernel",
  "thiserror 2.0.21",
 ]
 

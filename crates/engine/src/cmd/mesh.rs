@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 use solidcraft_doc::expr::Kind;
-use solidcraft_doc::{FeatureKind, MeshConvertMethod};
+use solidcraft_doc::{FacePick, FeatureKind, MeshConvertMethod, ReliefMapping};
 use solidcraft_geom::PlaneGeom;
 
 use super::{
@@ -12,7 +12,9 @@ use super::{
     not_in_sketch,
 };
 use crate::schema::features::FeatureResult;
-use crate::schema::mesh::{MeshConvertParams, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult, SkippedSection};
+use crate::schema::mesh::{
+    MeshConvertParams, MeshImageReliefParams, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult, SkippedSection,
+};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{
     EngineError, Result, Sel, Session,
@@ -22,6 +24,7 @@ use crate::{
 const MESH_CONVERT_CONTRACT: TypedContract<MeshConvertParams> = TypedContract::new();
 const MESH_REDUCE_CONTRACT: TypedContract<MeshReduceParams> = TypedContract::new();
 const SECTION_STACK_CONTRACT: TypedContract<MeshSectionStackParams> = TypedContract::new();
+const IMAGE_RELIEF_CONTRACT: TypedContract<MeshImageReliefParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("mesh.convert", "Convert Mesh", crate::checked!("mesh.convert", convert)).begins_edit()
@@ -34,6 +37,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&MESH_REDUCE_CONTRACT)
         .output(output_schema_for::<MeshReduceResult>)
         .params("body?: mesh body name (default: selected body); exactly one of triangle_count: positive integer or percentage: retained percent strictly between 0 and 100; name?: feature name. Creates a separate mesh in the source component, preserving the original. Reports actual triangle count and warns when the target cannot be reached."),
+    CommandSpec::new("mesh.image_relief", "Image Relief", crate::checked!("mesh.image_relief", image_relief)).begins_edit()
+        .icon("image_relief")
+        .enabled(not_in_sketch)
+        .contract(&IMAGE_RELIEF_CONTRACT)
+        .output(output_schema_for::<FeatureResult>)
+        .from_selection(super::model_selection::body_faces)
+        .params("face: [x,y,z] on a face of a solid or on a mesh body (an earlier relief's too: the image lies on its triangles round the point, as projected), the image's centre; or a face name from model.faces; path: a PNG or JPEG file (kept in the design; at most 4096 × 4096 pixels), or image_from: an Image Relief feature whose image to take; sketch?, line?: a sketch and the id of a straight line in it that place the image, so it moves, turns and scales with the sketch (its middle, taken along the sketch's normal onto the face, is the centre, its length the width, and its start to its end the image's left to right; face still says which face); width?: length expr (default 30 mm; the image's height follows its shape; not used with line); angle?: angle expr (default 0, counter-clockwise seen from outside; with line, from the way the line runs); height?: length expr (default 1 mm: how far white stands from black); resolution?: length expr (default 0.4 mm: the longest triangle side where the image has a slope); mapping?: wrap (default: along the face, keeping lengths) or project (along the normal at the centre, on the side facing it); engrave?: bool (sink instead of raise); invert?: bool (dark is high); base?: length expr (default 0: moves the whole image first, its dark parts as well, out of the face or, below 0, into it; not with tile); blur?: length expr (default 0: the radius on the model the image is blurred by first); black?, white?: percent (default 0 and 100: the levels that count as black and white, those between spread evenly); threshold?: percent (instead of black and white: cuts the image in two there); tile?: bool (the image repeated over the whole face; on a whole cylinder with the image square to it, scaled a little so a whole number goes round); hide_body?: bool (hide a solid once its relief is made, so an engraved relief shows); body? (the face's body when the point alone does not say); name?. On a solid, adds a copy of it as a mesh body, \"<body> Relief\", in its component, and keeps the solid; on a mesh body (a relief's own among them), changes that body, so reliefs on it stand in one body; refused when the relief would fold into itself (naming the height that fits) or need more than 400,000 triangles (on a mesh body, besides its own)"),
     CommandSpec::new("mesh.section_stack", "Section Stack", crate::checked!("mesh.section_stack", section_stack))
         .icon("fit_section")
         .enabled(not_in_sketch)
@@ -520,6 +530,161 @@ fn reduce(s: &mut Session, p: &Value) -> Result<Value> {
     result["target_triangles"] = target.into();
     result["achieved_triangles"] = achieved.into();
     Ok(result)
+}
+
+/// `mesh.image_relief` (#26741): a grayscale image raised from (or sunk into) one face of a solid,
+/// as a copy of it as a mesh body in its own component; or from a mesh body's triangles round a
+/// point, changing that body.
+fn image_relief(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "mesh.image_relief";
+    let raw = p.get("face").ok_or_else(|| bad(cmd, "`face` must be a point [x, y, z] on the face or a face name"))?;
+    let face = super::face::face_ref(s, raw, str_(p, "body"), cmd)?;
+    let picked = super::face::faces_body(s, p, std::slice::from_ref(raw), &[face]);
+    let body = match picked.body.clone() {
+        Some(name) => name,
+        None => {
+            let mut on = super::face::bodies_on_boundary(&s.model.state(), face);
+            match on.len() {
+                1 => on.remove(0),
+                0 => return Err(bad(cmd, "the face point is not on a body; pick a face of a solid or a mesh body")),
+                _ => return Err(bad(cmd, format!("the face point is on {}; give `body`", on.join(", ")))),
+            }
+        }
+    };
+    let body = s.own_body_name(&body).ok_or_else(|| bad(cmd, format!("no body `{body}`")))?;
+    let state = s.model.state();
+    let source = state.body(&body).ok_or_else(|| bad(cmd, format!("no body `{body}`")))?;
+    let owner = s.doc.model_body_component(source);
+    if !s.doc.component_within(owner, s.active_component) {
+        let name = s.doc.components.iter().find(|c| c.id == owner).map(|c| c.name.as_str()).unwrap_or(s.doc.name.as_str());
+        return Err(bad(cmd, format!("activate component '{name}' first")));
+    }
+    let image = relief_image(s, p, cmd)?;
+    let along = relief_line(s, p, cmd)?;
+    let length = |key: &str, default: &str| -> Result<solidcraft_doc::expr::Expr> {
+        let e = expr(p, key).unwrap_or_else(|| default.into());
+        check_expr(s, &e, Kind::Length, cmd, key)?;
+        Ok(e)
+    };
+    let (width, height, resolution) = (length("width", "30 mm")?, length("height", "1 mm")?, length("resolution", "0.4 mm")?);
+    let angle = expr(p, "angle").unwrap_or_else(|| "0 deg".into());
+    check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
+    // On a mesh body the image's centre is the point of its triangles nearest the one given, and
+    // is kept as that, with the way the image faces there: a later change of the body finds it
+    // again by them.
+    let (face, facing) = if source.body.is_mesh() {
+        let mapping = solidcraft_doc::image_relief::Mapping::Wrap;
+        let wide = s.doc.eval(&width, Kind::Length).unwrap_or(0.0);
+        crate::kernel::guard("image relief centre", || {
+            Ok(solidcraft_doc::image_relief::image_frame(&source.body, 0, face, 0.0, mapping, wide, None).ok())
+        })
+        .ok()
+        .flatten()
+        .map_or((face, None), |f| (f.centre, Some(solidcraft_doc::Dir(f.normal))))
+    } else {
+        (face, None)
+    };
+    // What reads the image otherwise or moves all of it, left out where it changes nothing.
+    let optional = |key: &str, kind: Kind, nothing: f64| -> Result<Option<solidcraft_doc::expr::Expr>> {
+        let Some(e) = expr(p, key) else { return Ok(None) };
+        check_expr(s, &e, kind, cmd, key)?;
+        let same = solidcraft_doc::expr::is_literal(&e) && s.doc.eval(&e, kind).is_ok_and(|v| v == nothing);
+        Ok((!same).then_some(e))
+    };
+    let (base, blur) = (optional("base", Kind::Length, 0.0)?, optional("blur", Kind::Length, 0.0)?);
+    let (black, white) = (optional("black", Kind::Unitless, 0.0)?, optional("white", Kind::Unitless, 100.0)?);
+    let threshold = optional("threshold", Kind::Unitless, f64::NAN)?;
+    if threshold.is_some() && (black.is_some() || white.is_some()) {
+        return Err(bad(cmd, "give `threshold`, or `black` and `white`, not both"));
+    }
+    let mapping = match str_(p, "mapping").map(str::to_ascii_lowercase).as_deref() {
+        None | Some("wrap") => ReliefMapping::Wrap,
+        Some("project") => ReliefMapping::Project,
+        Some(m) => return Err(bad(cmd, format!("unknown mapping `{m}` (wrap or project)"))),
+    };
+    let hide_body = bool_(p, "hide_body").unwrap_or(false);
+    let on_mesh = s.model.state().body(&body).is_some_and(|b| b.body.is_mesh());
+    let kind = FeatureKind::ImageRelief {
+        body: body.clone().into(),
+        face: FacePick(face),
+        facing,
+        along,
+        image,
+        width,
+        angle,
+        height,
+        resolution,
+        base,
+        blur,
+        black,
+        white,
+        threshold,
+        mapping,
+        engrave: bool_(p, "engrave").unwrap_or(false),
+        invert: bool_(p, "invert").unwrap_or(false),
+        tile: bool_(p, "tile").unwrap_or(false),
+    };
+    let active_component = std::mem::replace(&mut s.active_component, owner);
+    let active_occurrence_path = s.active_occurrence_path.take();
+    let result = add_feature(s, p, kind);
+    s.active_component = active_component;
+    s.active_occurrence_path = active_occurrence_path;
+    // The relief stands where the body is, and an engraved one inside it: hidden, the body no
+    // longer covers it. A mesh body takes the relief itself, and stays shown.
+    // Each placement of the body's component has both, so it is hidden in each.
+    if hide_body && !on_mesh && result.is_ok() {
+        let shown: Vec<String> = s.body_frames().iter().filter(|(_, own, _)| *own == body).map(|(world, ..)| world.clone()).collect();
+        let shown: Vec<String> = shown.into_iter().filter(|b| !s.visibility.hidden_bodies.contains(b)).collect();
+        if !shown.is_empty() {
+            s.visibility.hidden_bodies.extend(shown);
+            s.refresh_display();
+        }
+    }
+    result.map(|out| picked.warn(out))
+}
+
+/// The sketch line an image relief is placed by, when one is given: `sketch` and `line` together.
+fn relief_line(s: &Session, p: &Value, cmd: &str) -> Result<Option<solidcraft_doc::ReliefLine>> {
+    let given = |key: &str| p.get(key).filter(|v| !v.is_null());
+    let (sketch, line) = match (given("sketch"), given("line")) {
+        (None, None) => return Ok(None),
+        (Some(_), Some(line)) => {
+            let line = line.as_str().ok_or_else(|| bad(cmd, "`line` must name a line of the sketch"))?;
+            (super::features::sketch_id(s, given("sketch"), cmd, "sketch")?, line)
+        }
+        _ => return Err(bad(cmd, "give `sketch` and `line` together")),
+    };
+    let state = s.model.state();
+    let solved = state.sketch(sketch).ok_or_else(|| bad(cmd, format!("no sketch {sketch}")))?;
+    let curve = solved.sketch.curve_index(line).and_then(|i| solved.sketch.curves.get(i));
+    match curve.map(|c| &c.kind) {
+        None => Err(bad(cmd, format!("no line `{line}` in sketch {sketch}"))),
+        Some(solidcraft_sketch::CurveKind::Line { .. }) => {
+            Ok(Some(solidcraft_doc::ReliefLine { sketch: solidcraft_doc::SketchId(sketch), line: line.into() }))
+        }
+        Some(_) => Err(bad(cmd, format!("`{line}` is not a straight line; pick a line of the sketch"))),
+    }
+}
+
+/// The image an image relief is given: the PNG or JPEG file at `path`, or the image of the Image Relief
+/// feature `image_from` names (an edit that picks no new file keeps the image it had).
+fn relief_image(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::ReliefImage> {
+    let path = str_(p, "path").filter(|x| !x.trim().is_empty());
+    match (path, p.get("image_from").filter(|v| !v.is_null())) {
+        (Some(_), Some(_)) => Err(bad(cmd, "give `path` or `image_from`, not both")),
+        (Some(_), None) => {
+            let bytes = super::sketch_canvas::image_bytes(p, cmd)?;
+            solidcraft_doc::ReliefImage::new(bytes).map_err(|e| bad(cmd, e.to_string()))
+        }
+        (None, Some(from)) => {
+            let id = super::edit::feature_id(s, Some(from), cmd)?;
+            match s.doc.feature(id).map(|f| &f.kind) {
+                Some(FeatureKind::ImageRelief { image, .. }) => Ok(image.clone()),
+                _ => Err(bad(cmd, "`image_from` must name an Image Relief feature")),
+            }
+        }
+        (None, None) => Err(bad(cmd, "give the image file as `path`")),
+    }
 }
 
 /// The facet of the mesh body `b` nearest `p` and its distance: a mesh body has no exact faces, its

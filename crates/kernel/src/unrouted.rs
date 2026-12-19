@@ -374,6 +374,13 @@ pub fn mesh_body(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<Body> {
     solidcraft_kernel_solidcore::mesh_body(positions, triangles)
 }
 
+/// [`solidcraft_kernel_solidcore::mesh_body_with_normals`], marking the Exchange operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn mesh_body_with_normals(positions: &[Vec3], triangles: &[[u32; 3]], normals: &[[Vec3; 3]]) -> Result<Body> {
+    let _ = which(OpKind::Exchange);
+    solidcraft_kernel_solidcore::mesh_body_with_normals(positions, triangles, normals)
+}
+
 /// [`solidcraft_kernel_solidcore::reduce_mesh`], marking the Exchange operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn reduce_mesh(body: &Body, target: usize) -> Result<(Body, usize)> {

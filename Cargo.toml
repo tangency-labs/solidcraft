@@ -34,6 +34,7 @@ solidcraft-feature-cell-grid = { path = "crates/feature-cell-grid", default-feat
 # solidcore): solidcraft-doc's `mesh-convert` turns it on, and the app roots turn that on.
 solidcraft-feature-mesh-fit = { path = "crates/feature-mesh-fit", default-features = false, features = ["parallel"] }
 solidcraft-feature-fabrication = { path = "crates/feature-fabrication", default-features = false }
+solidcraft-feature-image-relief = { path = "crates/feature-image-relief", default-features = false }
 solidcraft-feature-shaft-spline = { path = "crates/feature-shaft-spline", default-features = false }
 solidcraft-feature-weld = { path = "crates/feature-weld", default-features = false }
 solidcraft-feature-plastic = { path = "crates/feature-plastic", default-features = false }
@@ -435,6 +436,8 @@ opt-level = 3
 [profile.web-release.package.solidcraft-feature-frames]
 opt-level = 3
 [profile.web-release.package.solidcraft-feature-holes]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-image-relief]
 opt-level = 3
 [profile.web-release.package.solidcraft-feature-plastic]
 opt-level = 3

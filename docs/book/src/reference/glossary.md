@@ -550,6 +550,24 @@ features are computed.
 - **For translators:** not a rigid group (a joint), not a fixed browser *folder* and not a
   *sketch group*.
 
+### image relief
+
+A grayscale picture raised from, or sunk into, a face of a solid or a mesh body, each point's
+height following how light the picture is there. A sketch line can place it, so it moves and
+scales with the sketch.
+
+- **In SolidCraft:** `mesh.image_relief` and its `face`, `path`, `image_from`, `width`, `angle`,
+  `height`, `resolution`, `mapping` (`wrap`, `project`), `engrave`, `invert`, `tile`, `base`,
+  `blur`, `black`, `white`, `threshold`, `body` and `hide_body` keys; the
+  `ImageReliefFeature` design-file type, whose picture is kept in its `image_blob` part. On a solid
+  the result is a mesh body named "<body> Relief" and the solid is kept; on a mesh body, that body
+  itself changes.
+- **Don't use:** lithophane (a relief made to be lit from behind), displacement map, heightmap
+  (for the feature).
+- **Elsewhere:** image emboss, displacement, heightmap relief, lithophane.
+- **For translators:** a relief made from a picture; not *Emboss* (raised sketch profiles) and
+  not a *decal* (a picture shown on a face, with no height).
+
 ### interleaved grooves
 
 The count of separate helical grooves a thread has wound side by side at an even spacing, each turn

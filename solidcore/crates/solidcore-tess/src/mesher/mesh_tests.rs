@@ -16,7 +16,7 @@ use solidcore::Vec3;
 
 use crate::vec::VecExt as _;
 
-use super::{Lenient, Planar, Planned, PoleCap, Purpose, Shape, Sides, SplitSide, cap_fan, cap_ring, edges, on_edges, plan_face, poles, ring_off_boundary, seam, size, uv};
+use super::{Lenient, Planar, Planned, PoleCap, Purpose, Shape, Sides, SplitSide, cap_fan, cap_ring, dearest, edges, on_edges, plan_face, poles, ring_off_boundary, seam, size, uv};
 use solidcore::math::det;
 
 fn record(body: &solidcore_ops::Body) -> brep::Brep {
@@ -670,6 +670,73 @@ fn a_size_function_gives_shorter_sides_where_it_asks() {
     assert_closed(&w, "box with a size function");
 }
 
+/// A size function graded as an image relief's is, on the top of a 20 x 20 x 10 mm block: 0.5 mm
+/// 4.5 mm outside the top's edges, 0.25 mm longer for each millimetre inward, nothing asked on the
+/// other faces. The face is seeded on lattices as fine as asked, so a triangle's longest side is
+/// about the side asked at its middle: seeds stand at least 0.8 of the side asked apart (so no
+/// triangle's longest side is shorter, where the side asked changes little across it), and
+/// refinement splits a side longer than 1.5 times it. The median of longest side over side asked
+/// lies between. Seeded at the face's own side and split down instead, it came to 0.65.
+#[test]
+fn a_graded_size_function_is_seeded_at_the_side_it_asks() {
+    let b = record(&make_box([0.0; 3], [20.0, 20.0, 10.0]).expect("block"));
+    let size = (2.0 * det::powi(20f64, 2) + det::powi(10f64, 2)).sqrt();
+    let spec = MeshSpec { chord: 0.025, size: None, min_angle: 25.0 };
+    let top = |p: P| (p.z - 10.0).abs() < 0.5;
+    // 0.5 mm 4.5 mm outside the top's edges, 0.25 mm longer each millimetre inward.
+    let asked_at = |p: P| {
+        let inside = p.x.min(20.0 - p.x).min(p.y).min(20.0 - p.y).max(0.0);
+        0.5 + 0.25 * (4.5 + inside)
+    };
+    let graded = move |p: P| if top(p) { asked_at(p) } else { f64::NAN };
+    let (plan, stats) = meshed(&b, &spec, size, Some(&graded));
+    assert!(stats.over_tolerance.is_empty(), "{:?}", stats.over_tolerance);
+    let m = plan.evaluate().0;
+    let mut ratios: Vec<f64> = m
+        .triangles
+        .iter()
+        .filter_map(|t| {
+            let c = corners(&m, t);
+            let middle = (c[0] + c[1] + c[2]) * (1.0 / 3.0);
+            let longest = (0..3).map(|k| length(sub(c[k], c[(k + 1) % 3]))).fold(0.0, f64::max);
+            (middle.z > 10.0 - 1e-9).then(|| longest / asked_at(middle))
+        })
+        .collect();
+    ratios.sort_by(f64::total_cmp);
+    let median = ratios.get(ratios.len() / 2).copied().unwrap_or(f64::NAN);
+    assert!((0.8..=1.5).contains(&median), "the median longest side is {median} of the side asked ({} triangles)", ratios.len());
+    let (w, _) = plan.welded().unwrap();
+    assert_closed(&w, "block with a graded size function");
+}
+
+/// A size function that asks for more points than a face without one may have: 0.2 mm sides over
+/// the top of a 100 x 100 x 1 mm plate, whose even triangles would be 100 x 100 / (0.2 x 0.2 x sqrt(3) / 4),
+/// about 577,000, on half as many points. No limit is named, and no side is longer than the 1.5
+/// times the side asked at which refinement splits it. Stopped at `MAX_MESH_REFINE` points, the
+/// top was left with sides several times that.
+#[test]
+fn a_size_function_gets_the_points_it_asks_for_past_the_plain_limit() {
+    let b = record(&make_box([0.0; 3], [100.0, 100.0, 1.0]).expect("plate"));
+    let size = (2.0 * det::powi(100f64, 2) + 1.0).sqrt();
+    let spec = MeshSpec { chord: 0.01, size: None, min_angle: 25.0 };
+    let fine = |p: P| if p.z > 0.999 { 0.2 } else { f64::NAN };
+    let (plan, stats) = meshed(&b, &spec, size, Some(&fine));
+    let short = [crate::ShapeLimit::Points, crate::ShapeLimit::Seeds];
+    assert!(stats.unshaped.iter().all(|u| !short.iter().any(|l| u.limits.contains(l))), "{:?}", stats.unshaped);
+    let m = plan.evaluate().0;
+    let mut tops = 0usize;
+    for t in &m.triangles {
+        let c = corners(&m, t);
+        if c.iter().any(|p| p.z < 1.0 - 1e-9) {
+            continue;
+        }
+        tops += 1;
+        let longest = (0..3).map(|k| length(sub(c[k], c[(k + 1) % 3]))).fold(0.0, f64::max);
+        assert!(longest <= 1.5 * 0.2 + 1e-9, "a side of {longest} at {:?}", c[0]);
+    }
+    assert!(tops > 2 * super::MAX_MESH_REFINE, "{tops} triangles");
+}
+
 /// Faces are planned on as many threads as there are: one thread and eight give the same plan
 /// bit for bit (a plate with four holes, enough curved faces for the pool).
 #[cfg(not(target_arch = "wasm32"))]
@@ -978,7 +1045,7 @@ fn a_cusp_at_a_pole_is_fanned_on_the_mesh_path() {
         let plan = plan_face(0, "rational spline", &face, std::slice::from_ref(&l), &rules, (h, speed), 3.6e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
         let fp = match plan {
             Ok(Planned::Face(fp)) => fp,
-            Ok(Planned::Split(_)) => panic!("before {before}, after {after}: sides split though they are kept"),
+            Ok(Planned::Split(..)) => panic!("before {before}, after {after}: sides split though they are kept"),
             Err(why) => panic!("before {before}, after {after}: {why:?}"),
         };
         assert!(!fp.triangles.is_empty());
@@ -1026,7 +1093,7 @@ fn a_sliver_narrower_than_the_reach_is_meshed_by_its_boundary_nodes() {
     let plan = plan_face(7, "spline", &face, std::slice::from_ref(&sliver), &rules, (h, speed), 1e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
     let fp = match plan {
         Ok(Planned::Face(fp)) => fp,
-        Ok(Planned::Split(sides)) => panic!("the sliver asked for {} sides split", sides.len()),
+        Ok(Planned::Split(sides, _)) => panic!("the sliver asked for {} sides split", sides.len()),
         Err(why) => panic!("the sliver is meshed, not refused: {why:?}"),
     };
     assert_eq!(fp.face, 7);
@@ -1193,6 +1260,23 @@ fn a_pole_ring_is_moved_only_off_a_boundary_it_meets() {
     assert_eq!(ring_hits(&below, &[[-0.1, 0.2], [1.1, 0.2], [0.5, -0.1]], [0.5, 1.0]).len(), 2, "a hole reaching over the ring");
     assert!(ring_hits(&[[0.5, 0.0]], &[], [0.5, f64::NAN]).is_empty(), "no pole side: no split");
     assert!(ring_hits(&[[0.5, 0.0]], &[], [0.5, 0.0]).is_empty(), "the pole on the ring line: no split");
+}
+
+/// A face of many triangles waits while faces of far fewer split their sides, and is planned
+/// once they settle; faces of a like cost, or all of a few triangles, never wait, and the
+/// cheapest face is always planned. Costs are triangles: a face of 140 000 beside the four
+/// sides of a thin plate (2 000 and 300) is past the first step up of more than 8 times
+/// (140 000 > 8 · max(2 000, 4 096) = 32 768); 30 000 beside 5 000 is not (30 000 ≤ 40 000).
+#[test]
+fn a_far_dearer_face_waits_while_the_rest_split() {
+    let cost = [140_000, 2_000, 300, 2_000, 300, 30_000, 5_000];
+    assert_eq!(dearest(&[0, 1, 2, 3, 4], &cost, true), vec![0]);
+    assert_eq!(dearest(&[0], &cost, true), Vec::<usize>::new(), "alone it is planned");
+    assert_eq!(dearest(&[5, 6], &cost, true), Vec::<usize>::new(), "a like cost never waits");
+    assert_eq!(dearest(&[1, 2, 4], &cost, true), Vec::<usize>::new(), "few triangles never wait");
+    assert_eq!(dearest(&[0, 1, 6], &cost, true), vec![0], "only the faces past the step up wait");
+    assert_eq!(dearest(&[], &cost, true), Vec::<usize>::new());
+    assert_eq!(dearest(&[0, 1, 2, 3, 4], &cost, false), Vec::<usize>::new(), "without a size function none waits");
 }
 
 /// SolidCraft #26953: a rod Ø16 × 3000 meshed at a chord of its diameter or more. Its wall's

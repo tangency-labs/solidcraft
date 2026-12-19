@@ -348,6 +348,7 @@ pub use body::ShapeLimit;
 pub use body::SketchPlane;
 pub use body::SurfaceKind;
 pub use body::Unshaped;
+pub use body::WeldedMesh;
 pub use body::colour_name;
 pub use body::display_tolerance;
 pub use body::open_stretches_among;

@@ -104,6 +104,9 @@ pub use stub::import::{
     step_import, step_import_selection_shared, step_import_shared, step_import_shared_with_workers, step_import_unchecked, step_read_pmi,
     step_with_memory_to_spare, wait_for_kept_imports, with_import_store,
 };
+/// The stub build's mesh with its faces joined, under the solidcore build's name, refused.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::mesh::WeldedMesh;
 /// The stub build's analytic surfaces of a record's faces, as `solidcraft_kernel::offset`.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::offset;
@@ -132,8 +135,8 @@ pub use unrouted::{
     behind_planes, boundary_join, boundary_patch, boundary_surface, draft_corners, extrude_sheet_tapered, extrude_to_next, face_split_extended,
     face_split_if_on_face, faceted_boolean, fair_faces, half_space, half_space_body_sized, intersect_prism, loft_along_centerline, loft_blend,
     loft_regions_shaped, loft_sheet_planar_g1, loft_sheet_shaped, loft_sheet_space_with_rails_joined, loft_sheet_space_with_rails_legacy_sides,
-    loft_sheet_square_ends, loft_with_rails_shaped, match_surface, mesh_body, offset_loop, offset_on_face, offset_tool, patch_region,
-    planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face, ruled_surface_with, sew_touching_traced,
+    loft_sheet_square_ends, loft_with_rails_shaped, match_surface, mesh_body, mesh_body_with_normals, offset_loop, offset_on_face, offset_tool,
+    patch_region, planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face, ruled_surface_with, sew_touching_traced,
     split_sheet_where_it_cuts, stitch_split, stop_at_bodies, sweep_helix_mesh, thicken_opposite_sides, trim_sheet_keep, untrim,
 };
 

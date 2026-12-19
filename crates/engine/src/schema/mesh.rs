@@ -176,3 +176,88 @@ pub struct MeshReduceResult {
     pub target_triangles: usize,
     pub achieved_triangles: usize,
 }
+
+/// Raise a grayscale image from a face of a solid, or sink it in (#26741): a copy of the body as a
+/// mesh body, the face moved along its normal by the image's grey levels, light high. The body
+/// itself is kept. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct MeshImageReliefParams {
+    /// The face: a point [x, y, z] on it, where the image's centre goes, or a face name from
+    /// `model.faces`.
+    pub face: super::types::FaceRef,
+    /// A PNG or JPEG file. It is kept in the design. Give it or `image_from`.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// An Image Relief feature (its name or id) whose image to take instead of a file.
+    #[serde(default)]
+    pub image_from: Option<super::types::IdOrName>,
+    /// A sketch (its name or id) with a straight `line` the image is placed by, so it moves, turns
+    /// and scales with the sketch: the line's middle, taken along the sketch's normal onto the face,
+    /// is the image's centre, its length the width, and from its start to its end is the image's
+    /// left to right. `face` still says which face.
+    #[serde(default)]
+    pub sketch: Option<super::types::IdOrName>,
+    /// The id of the line in `sketch`.
+    #[serde(default)]
+    pub line: Option<String>,
+    /// The image's width on the face; its height follows the picture's shape. Not used with `line`.
+    /// Default: 30 mm.
+    #[serde(default)]
+    pub width: Option<LengthExpr>,
+    /// The image turned counter-clockwise, seen from outside the face; with `line`, from the way the
+    /// line runs. Default: 0.
+    #[serde(default)]
+    pub angle: Option<super::types::AngleExpr>,
+    /// How far white stands from black. Default: 1 mm.
+    #[serde(default)]
+    pub height: Option<LengthExpr>,
+    /// The longest triangle side where the image has a slope: smaller is finer and slower.
+    /// Default: 0.4 mm.
+    #[serde(default)]
+    pub resolution: Option<LengthExpr>,
+    /// Move the whole image first, its dark parts as well: out of the face, or into it when below
+    /// 0 (a picture rising from a recess). Not with `tile`. Default: 0.
+    #[serde(default)]
+    pub base: Option<LengthExpr>,
+    /// Blur the image first, by this radius on the model: takes away grain and specks about as
+    /// small. Default: 0.
+    #[serde(default)]
+    pub blur: Option<LengthExpr>,
+    /// The grey level, in percent from black (0) to white (100), that becomes black with all
+    /// darker ones; the levels between it and `white` are spread evenly. Default: 0.
+    #[serde(default)]
+    pub black: Option<super::types::NumberExpr>,
+    /// The grey level, in percent, that becomes white with all lighter ones. Default: 100.
+    #[serde(default)]
+    pub white: Option<super::types::NumberExpr>,
+    /// Cut the image in two at this grey level, in percent: white from it up, black below. Give it
+    /// or `black` and `white`. Default: none, the greys stay.
+    #[serde(default)]
+    pub threshold: Option<super::types::NumberExpr>,
+    #[serde(default)]
+    pub mapping: Option<super::types::ReliefMappingParam>,
+    /// Sink the image into the face instead of raising it. Default: false.
+    #[serde(default)]
+    pub engrave: Option<bool>,
+    /// Dark is high instead of light. Default: false.
+    #[serde(default)]
+    pub invert: Option<bool>,
+    /// The image repeated over the whole face; on a whole cylinder with the image square to it,
+    /// scaled a little so a whole number of tiles goes round. Default: false.
+    #[serde(default)]
+    pub tile: Option<bool>,
+    /// Hide the body once the relief is made: the relief stands where it is, and an engraved one
+    /// inside it. Default: false.
+    #[serde(default)]
+    pub hide_body: Option<bool>,
+    /// The body the face is on. Default: found from the face.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Timeline feature name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Existing participating bodies.
+    #[serde(default)]
+    pub participants: Option<StringList>,
+}

@@ -5,7 +5,76 @@ use solidcraft_ui_intent::form::Quantity;
 
 pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
     let through_point = offset_through_point(d).is_some();
+    let editing = d.editing.is_some();
+    // An Image Relief's sketch line gives the image's place and width.
+    let by_line = matches!(d.kind, Kind::ImageRelief { .. }) && d.inputs.get(1).is_some_and(|line| !line.items.is_empty());
     Some(match &mut d.kind {
+        Kind::ImageRelief {
+            image,
+            choose,
+            width,
+            height,
+            angle,
+            project,
+            tile,
+            engrave,
+            invert,
+            resolution,
+            base,
+            blur,
+            two_tones,
+            black,
+            white,
+            threshold,
+        } => {
+            let image: &String = image;
+            // The file's name; an edit that picks none keeps the image saved in the feature.
+            let file = match image.rsplit(['/', '\\']).next().filter(|name| !name.trim().is_empty()) {
+                Some(name) => name,
+                None if editing => tr!("ui.image_relief.saved_image"),
+                None => tr!("ui.image_relief.no_image"),
+            };
+            let cut = *two_tones;
+            let mut adjust = vec![
+                Field::binary("tones", "ui.image_relief.tones", two_tones, ["ui.image_relief.grays", "ui.image_relief.two_tones"])
+                    .with_help(tr!("ui.image_relief.tones_help")),
+            ];
+            if cut {
+                adjust.push(Field::expr("threshold", "ui.image_relief.threshold", threshold, "").with_quantity(Quantity::Unitless));
+            } else {
+                adjust.push(Field::expr("black", "ui.image_relief.black", black, "").with_quantity(Quantity::Unitless));
+                adjust.push(Field::expr("white", "ui.image_relief.white", white, "").with_quantity(Quantity::Unitless));
+            }
+            adjust.push(
+                Field::expr("blur", "ui.image_relief.blur", blur, "").with_quantity(Quantity::Length).with_help(tr!("ui.image_relief.blur_help")),
+            );
+            let tiled = *tile;
+            vec![
+                Field::value("image", "Image", file),
+                Field::action("image_choose", "ui.image_relief.choose", true, choose),
+                Field::positive("width", "Width", width, "").with_quantity(Quantity::Length).enabled(!by_line),
+                Field::positive("height", "Height", height, "").with_quantity(Quantity::Length),
+                Field::expr("angle", "ui.angle", angle, "").with_quantity(Quantity::Angle),
+                Field::binary("mapping", "ui.image_relief.mapping", project, ["ui.image_relief.wrap", "ui.image_relief.project"]),
+                Field::toggle("tile", "ui.image_relief.tile", tile),
+                Field::section(
+                    "feature_options",
+                    "Options",
+                    true,
+                    vec![
+                        Field::toggle("engrave", "ui.image_relief.engrave", engrave),
+                        Field::toggle("invert", "Invert", invert),
+                        Field::expr("base", "ui.image_relief.base", base, "")
+                            .with_quantity(Quantity::Length)
+                            .with_help(tr!("ui.image_relief.base_help"))
+                            .enabled(!tiled),
+                        Field::positive("resolution", "ui.image_relief.resolution", resolution, "").with_quantity(Quantity::Length),
+                    ],
+                ),
+                Field::section("image_adjust", "ui.image_relief.adjust", true, adjust),
+                Field::hint("image_relief_note", if by_line { tr!("ui.image_relief.line_note") } else { tr!("ui.image_relief.note") }),
+            ]
+        }
         Kind::Dome { height, spherical, reverse } => vec![
             Field::positive("height", "Height", height, "").with_quantity(Quantity::Length),
             Field::binary("shape", "Shape", spherical, ["ui.dome_elliptical", "ui.dome_spherical"]),

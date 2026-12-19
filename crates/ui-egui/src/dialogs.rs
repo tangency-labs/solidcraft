@@ -262,6 +262,29 @@ crate::dialog_descriptor::dialog_descriptors! {
             spherical: bool = false => *shape == DomeShape::Spherical,
             reverse: bool = false => *reverse,
         } => json!({"height": height, "shape": if *spherical { "spherical" } else { "elliptical" }, "reverse": reverse});
+        // A grayscale image raised from a face of a solid as a mesh body (#26741). The image is a
+        // file picked in the dialog; an edit that picks none keeps the one saved in the feature. A
+        // sketch line picked as well places the image on the face, and gives its width.
+        ImageRelief("mesh.image_relief", "IMAGE RELIEF", [("Face", FACES, false), ("ui.image_relief.line", selection::SKETCH_LINES, false)],
+            FeatureKind::ImageRelief { width, angle, height, resolution, base, blur, black, white, threshold, mapping, engrave, invert, tile, .. }) {
+            image: String = String::new() => String::new(),
+            choose: bool = false => false,
+            width: String = "30 mm".into() => shown_expr(width, ValueKind::Length),
+            height: String = "1 mm".into() => shown_expr(height, ValueKind::Length),
+            angle: String = "0 deg".into() => shown_expr(angle, ValueKind::Angle),
+            project: bool = false => !mapping.is_wrap(),
+            tile: bool = false => *tile,
+            engrave: bool = false => *engrave,
+            invert: bool = false => *invert,
+            resolution: String = "0.4 mm".into() => shown_expr(resolution, ValueKind::Length),
+            base: String = "0 mm".into() => base.as_deref().map_or("0 mm".into(), |e| shown_expr(e, ValueKind::Length)),
+            blur: String = "0 mm".into() => blur.as_deref().map_or("0 mm".into(), |e| shown_expr(e, ValueKind::Length)),
+            two_tones: bool = false => threshold.is_some(),
+            black: String = "0".into() => black.as_deref().unwrap_or("0").into(),
+            white: String = "100".into() => white.as_deref().unwrap_or("100").into(),
+            threshold: String = "50".into() => threshold.as_deref().unwrap_or("50").into(),
+        } => json!({"width": width, "height": height, "angle": angle, "resolution": resolution, "blur": blur,
+            "mapping": if *project { "project" } else { "wrap" }, "tile": tile, "engrave": engrave, "invert": invert});
         Draft("solid.draft", "DRAFT", [("Faces", FACES, true), ("Neutral plane", PLANES | PLANAR_FACES, false)],
             FeatureKind::Draft { angle, .. }) {
             angle: String = "5 deg".into() => shown_expr(angle, ValueKind::Angle),
@@ -955,8 +978,9 @@ pub struct Dialog {
     pub error: Option<String>,
     /// Editing an existing feature (its id, and the timeline marker to restore afterwards).
     pub editing: Option<(u64, Option<usize>)>,
-    /// Hidden face-profile sources shown only for this editor's lifetime. Visibility itself is
-    /// unchanged, so OK, Cancel, failed apply and replacing the dialog cannot leak an override.
+    /// Hidden face-profile sources, and the body an edited image relief stands on, shown only for
+    /// this editor's lifetime. Visibility itself is unchanged, so OK, Cancel, failed apply and
+    /// replacing the dialog cannot leak an override.
     pub(crate) edit_source_bodies: Vec<String>,
     /// Values at the start of a face manipulator gesture, discarded when the drag ends.
     face_drag: Option<std::sync::Arc<transform_face::DragStart>>,
@@ -2003,6 +2027,11 @@ impl Dialog {
             }
         };
         recall(app, &mut d);
+        if matches!(d.kind, Kind::ImageRelief { .. })
+            && let Some(line) = d.inputs.get_mut(1)
+        {
+            line.tip = Some("ui.image_relief.line_help");
+        }
         if matches!(d.kind, Kind::Extrude { thin: true, .. }) {
             set_thin(&mut d.inputs, true);
         }
@@ -2509,7 +2538,8 @@ impl Dialog {
     /// Cylinder's Reference 2 is hidden while Reference 1 is a circle, so another face click
     /// moves the place again; a Hole's optional Target Bodies (#25466) is not visited then
     /// either, so the Face pick stays active. Align's Bodies is optional too (what the From pick
-    /// is on moves): it is not visited. A Joint side's snap between two faces is optional
+    /// is on moves): it is not visited. Nor is an Image Relief's sketch line, so another face click
+    /// moves the image. A Joint side's snap between two faces is optional
     /// too, so a face pick goes on to the next face, not to the snap (#29708).
     fn advance(&mut self) {
         let count = self.visible_input_count();
@@ -2517,6 +2547,7 @@ impl Dialog {
         let optional = |index: usize| {
             (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }))
                 || (index == 0 && matches!(self.kind, Kind::Align { .. }))
+                || (index == 1 && matches!(self.kind, Kind::ImageRelief { .. }))
                 || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
                 || crate::hole_refs::hidden_input(self, index)
                 || (circled && matches!(self.kind, Kind::Hole { .. }) && self.inputs[index].label == targets::TARGETS)
@@ -2571,6 +2602,8 @@ impl Dialog {
             // A spline of many teeth takes seconds too: its preview is for the desktop, where it is worked out
             // on a thread of its own.
             Kind::ShaftSpline(_) => return !cfg!(target_arch = "wasm32"),
+            // So can a relief of a large image.
+            Kind::ImageRelief { .. } => return !cfg!(target_arch = "wasm32"),
             _ => {}
         }
         matches!(
@@ -3147,6 +3180,10 @@ impl Dialog {
         {
             let sel = Sel::ExternalSketchCurve { sketch: *sketch, id: id.clone() };
             return crate::dialogs_assembly::alignment_accepts(s, self, &sel).then_some(sel);
+        }
+        // An image is placed by a straight line: a click on another curve picks nothing.
+        if matches!(self.kind, Kind::ImageRelief { .. }) && matches!(h, Hit::SketchCurve { straight: false, .. }) {
+            return None;
         }
         // Only construction tools and Move/Copy's point inputs resolve wire-node references. In
         // particular, Hole must not silently freeze a wire node into a face position or accept an
@@ -8894,7 +8931,8 @@ fn saved_rows(d: &Dialog, key: &str) -> Vec<(Sel, Value)> {
 /// input's key), so a reference that no selection chip can show does not ask for one (#28024).
 fn input_needs_pick(d: &Dialog, index: usize) -> bool {
     let Some(input) = d.inputs.get(index) else { return false };
-    if !input.items.is_empty() {
+    // An Image Relief's sketch line is optional: the picked point places the image without one.
+    if !input.items.is_empty() || (index == 1 && matches!(d.kind, Kind::ImageRelief { .. })) {
         return false;
     }
     // A list parameter takes everything picked: `feature_commands` never falls back for it.
@@ -11239,6 +11277,46 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             let [Sel::Face { body, .. }] = sels(d, 0) else { return Err("pick one planar face".into()) };
             let Some(point) = face_points(0).into_iter().next() else { return Err("pick one planar face".into()) };
             ("solid.dome", json!({"body": body, "face": point}))
+        }
+        Kind::ImageRelief { image, width, tile, base, two_tones, black, white, threshold, .. } => {
+            need(0, "the face")?;
+            let [Sel::Face { body, .. }] = sels(d, 0) else { return Err("pick one face of a solid or a mesh body".into()) };
+            let Some(point) = face_points(0).into_iter().next() else { return Err("pick one face of a solid or a mesh body".into()) };
+            // A new relief hides its body on OK, as the preview did: an engraved one is inside it.
+            let mut p = json!({"body": body, "face": point});
+            if d.editing.is_none() {
+                p["hide_body"] = json!(true);
+            }
+            match sels(d, 1) {
+                [] => {}
+                [Sel::ExternalSketchCurve { sketch, id } | Sel::SketchCurve { sketch: Some(sketch), id }] => {
+                    p["sketch"] = json!(sketch);
+                    p["line"] = json!(id);
+                    // The line gives the width, so one typed wrong in the field it turns off is
+                    // no reason to refuse the relief: the command's own stands in for it.
+                    if !s.doc.eval(width, ValueKind::Length).is_ok_and(|w| w > 0.0) {
+                        p["width"] = json!("30 mm");
+                    }
+                }
+                _ => return Err(tr!("ui.image_relief.line_pick").to_string()),
+            }
+            // The controls shown: a tiled image has no base offset, and the greys are spread
+            // between two levels or cut at one.
+            if !*tile {
+                p["base"] = json!(base);
+            }
+            if *two_tones {
+                p["threshold"] = json!(threshold);
+            } else {
+                p["black"] = json!(black);
+                p["white"] = json!(white);
+            }
+            if !image.trim().is_empty() {
+                p["path"] = json!(image);
+            } else if d.editing.is_none() {
+                return Err(tr!("ui.image_relief.choose_first").to_string());
+            }
+            ("mesh.image_relief", p)
         }
         Kind::VertexChamfer { distance2, distance3, .. } => {
             let (mut body, mut vertices) = (None, Vec::new());
@@ -14640,6 +14718,40 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
+        FeatureKind::ImageRelief { face, facing, along, .. } => {
+            let mut d = start("mesh.image_relief")?;
+            // On a mesh body that has changed since, the centre is where the relief finds it now.
+            let face = facing
+                .and_then(|way| {
+                    use solidcraft_engine::doc::image_relief::{Mapping, image_frame};
+                    let st = s.model.state();
+                    let on = &st.body(f.kind.face_body()?)?.body;
+                    let found = || Ok(image_frame(on, 0, face.0, 0.0, Mapping::Wrap, 0.0, Some(way.0)).ok());
+                    solidcraft_engine::kernel::guard("image relief centre", found).ok().flatten().filter(|_| on.is_mesh())
+                })
+                .map_or(*face, |found| found.centre.into());
+            d.kind = Kind::simple_restore(&f.kind)?;
+            if let Some(inp) = d.inputs.get_mut(0) {
+                // On its own body only: a relief stacked on another's mesh body has its centre
+                // where that body may still touch the solid under it (the plaque's flat top), and
+                // the face name saved with it may be that solid's.
+                let body = f.kind.face_body();
+                inp.items = f
+                    .face_names
+                    .first()
+                    .and_then(|name| match body {
+                        Some(b) => named_refill_on_body(s, b, name, face.0),
+                        None => named_refill(s, None, name, face.0, false),
+                    })
+                    .or_else(|| face_sel_on(s, body, face.0))
+                    .into_iter()
+                    .collect();
+            }
+            if let Some(inp) = d.inputs.get_mut(1) {
+                inp.items = along.iter().map(|l| Sel::ExternalSketchCurve { sketch: l.sketch.0, id: l.line.clone() }).collect();
+            }
+            d
+        }
         FeatureKind::PartingDraft { plane, angle, method, split, body, exclude, .. } => {
             let mut d = start("solid.parting_draft")?;
             d.kind = Kind::PartingDraft {
@@ -16133,6 +16245,14 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 _ => break,
             }
         }
+    }
+    // A relief hid the body it stands on (OK does, for a new one): its marker is dragged across
+    // that body, so it can be picked while the preview stands in for it.
+    if matches!(f.kind, FeatureKind::ImageRelief { .. })
+        && let Some(Sel::Face { body, .. }) = d.inputs.first().and_then(|i| i.items.first()).cloned()
+        && (!s.body_visible(&body) || s.display_opacity(&body) <= 0.0)
+    {
+        d.edit_source_bodies.push(body);
     }
     d.legacy_closed_sheet = legacy_closed_sheet(app, &f);
     // The name the feature gave its body, if it gave one: shown in Body Name, kept on OK. A cut

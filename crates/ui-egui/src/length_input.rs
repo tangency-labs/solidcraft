@@ -50,11 +50,17 @@ fn round_default(value: f64) -> f64 {
 /// Apply the design unit to numeric defaults from declarative dialog descriptors.
 /// Called only for new dialogs; stored expressions keep their original units.
 pub(crate) fn defaults(doc: &Document, mut kind: crate::dialogs::Kind) -> crate::dialogs::Kind {
+    // An image relief's sizes belong together and to a part's size: 30 in wide and 1 in high is no
+    // relief. It opens at the size it ships with, in the design's unit.
+    let shipped = matches!(kind, crate::dialogs::Kind::ImageRelief { .. });
     for value in fields(doc, &mut kind) {
         if let Some(number) = value.strip_suffix(" mm")
             && solidcraft_engine::doc::expr::is_literal(number)
         {
-            *value = in_design_unit(doc, number);
+            *value = match number.trim().parse() {
+                Ok(mm) if shipped => shown(doc, mm),
+                _ => in_design_unit(doc, number),
+            };
         }
     }
     kind
@@ -295,6 +301,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
         }
         D::TransformFace { translate, origin, .. } => translate.iter_mut().chain(origin).collect(),
         D::MeshConvert { tolerance, .. } => vec![tolerance],
+        D::ImageRelief { width, height, resolution, base, blur, .. } => vec![width, height, resolution, base, blur],
         D::MeshSectionStack { from, to, spacing, .. } => vec![spacing, from, to],
         D::Thread { length, options, .. } => {
             // An offset or a clearance not typed (or emptied) stays so: the command leaves it out.

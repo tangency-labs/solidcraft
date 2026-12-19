@@ -587,6 +587,13 @@ joint.edit .translate_world Point3
 markup.add .at Point3
 markup.edit .at Point3
 mesh.convert .tolerance LengthExpr
+mesh.image_relief .base LengthExpr
+mesh.image_relief .blur LengthExpr
+mesh.image_relief .face<FaceRef> Point3
+mesh.image_relief .face<FaceRef>.point Point3
+mesh.image_relief .height LengthExpr
+mesh.image_relief .resolution LengthExpr
+mesh.image_relief .width LengthExpr
 mesh.section_stack .from LengthExpr
 mesh.section_stack .plane<SketchPlane>.face Point3
 mesh.section_stack .plane<SketchPlane>.origin PointExpr3

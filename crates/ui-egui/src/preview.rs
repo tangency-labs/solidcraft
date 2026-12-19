@@ -282,6 +282,11 @@ pub struct Layer {
 
 type Job = Result<Built, String>;
 
+/// How many times coarser than asked an image relief's first preview is: about ten times as fast
+/// to make.
+#[cfg(not(target_arch = "wasm32"))]
+const COARSER: u32 = 4;
+
 /// What the preview worker sends back: the built scene or error, and whether a refusal came from
 /// a fast preview pass that was not retried certified (`EngineError::is_unretried`, #29568).
 pub(crate) struct WorkerResult {
@@ -379,6 +384,11 @@ pub struct PreviewState {
     detached: Vec<Receiver<WorkerResult>>,
     /// The running job builds a tool alone (for a join, cut or intersect).
     running_tool: bool,
+    /// Where the running job sends a coarse result to show while it computes the one asked
+    /// ([`coarse`]), if its feature has one.
+    coarse: Option<Receiver<Built>>,
+    /// The running job has sent its coarse result: once obsolete it is stopped, not waited for.
+    coarse_sent: bool,
     /// Inputs of a joint or distance preview, excluding only its driven values.
     running_stream_key: Option<u64>,
     /// The setup ([`stream_key`]) of the inputs last polled: what [`PreviewState::largest_fit`]
@@ -970,8 +980,20 @@ impl PreviewState {
                 Err(TryRecvError::Empty) => None,
                 Err(TryRecvError::Disconnected) => Some(WorkerResult::settled(Err("the preview failed".into()))),
             };
+            // A coarse result shows until the one asked is done, also when the inputs have moved
+            // on within the setup. It answers for no inputs: theirs is still to come.
+            if outcome.is_none()
+                && let Some(built) = self.coarse.as_ref().and_then(|rx| rx.try_recv().ok())
+            {
+                self.coarse_sent = true;
+                if k == key || stream_key.is_some() && self.running_stream_key == stream_key {
+                    self.apply(k, Ok(built));
+                    self.shown_key = None;
+                }
+            }
             if let Some(outcome) = outcome {
                 self.running = None;
+                self.coarse = None;
                 let was_certified = self.running_certified;
                 self.note_fit(self.running_stream_key, &outcome.job);
                 let good = matches!(&outcome.job, Ok(b) if b.error.is_none());
@@ -1024,7 +1046,7 @@ impl PreviewState {
         // A plugin preview or certified retry for inputs since changed: its result would only be
         // dropped, so cancel it at once (#22297, #29568).
         if self.running.as_ref().is_some_and(|(k, _)| *k != key)
-            && (other_setup || stale_motion || typed_over || self.running_plugin || self.running_certified)
+            && (other_setup || stale_motion || typed_over || self.running_plugin || self.coarse_sent || self.running_certified)
             && self.detached.len() < DETACHED
         {
             self.detach();
@@ -1041,6 +1063,7 @@ impl PreviewState {
         if let Some((_, rx)) = self.running.take() {
             self.detached.push(rx);
         }
+        self.coarse = None;
         self.running_tool = false;
         self.running_stream_key = None;
         self.running_motion = false;
@@ -1161,6 +1184,9 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             // A connector or an end arrow dragged (#16528): each loft shows while the next
             // computes.
             "solid.loft" | "surface.loft" => &["connectors", "leave"],
+            // The image moved, turned or sized: each shows, coarse at first, while the next
+            // computes.
+            "mesh.image_relief" => &["face", "width", "angle", "height", "resolution", "base", "blur", "black", "white", "threshold"],
             // Edit Feature adds a rename after the redefine when the name changed. The name is
             // part of the setup (another name is another setup), and the values still stream. A
             // rename on its own has nothing to stream.
@@ -1544,14 +1570,52 @@ fn lit_bodies(app: &SolveApp) -> Vec<String> {
     names
 }
 
-/// What tells one preview computation from another: its commands, the document revision they
-/// run on and the colours.
+/// What tells one preview computation from another: its commands, the files they read as they are
+/// now, the document revision they run on and the colours.
 fn job_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     serde_json::to_string(cmds).unwrap_or_default().hash(&mut h);
+    for (_, params) in cmds {
+        hash_files(params, &mut h);
+    }
     revision.hash(&mut h);
     format!("{colors:?}").hash(&mut h);
     h.finish()
+}
+
+/// Hashes when the file each `path` in `params` names was last changed, and its size: another image
+/// saved under the same name is another preview.
+fn hash_files(params: &Value, h: &mut impl Hasher) {
+    for (key, value) in params.as_object().into_iter().flatten() {
+        match value {
+            Value::String(path) if key == "path" && !path.trim().is_empty() => solidcraft_engine::io::vfs::stamp(path).hash(h),
+            Value::Object(_) => hash_files(value, h),
+            _ => {}
+        }
+    }
+}
+
+/// The commands for a quick, coarse preview of `cmds`, shown until theirs is computed: an image
+/// relief at [`COARSER`] times its resolution. `None` for commands that have none.
+#[cfg(not(target_arch = "wasm32"))]
+fn coarse(cmds: &[(String, Value)]) -> Option<Vec<(String, Value)>> {
+    let mut coarse = cmds.to_vec();
+    let mut found = false;
+    for (command, params) in &mut coarse {
+        let params = match command.as_str() {
+            "mesh.image_relief" => params,
+            "timeline.redefine" if params.get("command").and_then(Value::as_str) == Some("mesh.image_relief") => params.get_mut("params")?,
+            _ => continue,
+        };
+        let resolution = params.get_mut("resolution")?;
+        *resolution = match &*resolution {
+            Value::String(asked) => Value::String(format!("({asked}) * {COARSER}")),
+            Value::Number(asked) => Value::from(asked.as_f64()? * f64::from(COARSER)),
+            _ => return None,
+        };
+        found = true;
+    }
+    found.then_some(coarse)
 }
 
 /// Start computing the preview of `cmds`: for a tool feature (`tool`), only its tool.
@@ -1559,11 +1623,16 @@ fn job_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> u64 {
 fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, Value)>, colors: Colors, tool: bool, work: PreviewWork) {
     let PreviewWork { progress, revision, fallback, joined, certify } = work;
     let (tx, rx) = std::sync::mpsc::channel();
+    let (coarse_tx, coarse_rx) = std::sync::mpsc::channel();
     // Watched by `progress`, so a job left behind for other inputs skips its remaining features.
     let watched = progress.clone();
     let spawned = std::thread::Builder::new().name("preview".into()).spawn(move || {
         let outcome = scratch.stop_token().within(|| {
             solidcraft_engine::doc::progress::watch(watched, || {
+                // A coarse result that fails says nothing of the one asked: it is left out.
+                if let Some(Ok(built)) = coarse(&cmds).map(|c| compute(&scratch, &c, colors)) {
+                    let _ = coarse_tx.send(built);
+                }
                 compute_candidate(&scratch, &cmds, colors, tool, joined.as_deref(), fallback.as_deref())
             })
         });
@@ -1572,6 +1641,8 @@ fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, V
     match spawned {
         Ok(_) => {
             pv.running = Some((key, rx));
+            pv.coarse = Some(coarse_rx);
+            pv.coarse_sent = false;
             pv.running_progress = Some(progress);
             pv.running_tool = tool;
             pv.running_certified = certify;
@@ -1768,10 +1839,20 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     let _ = lit;
     let looks = HashMap::new();
     let kept = kept_template(cmds);
+    let relief_source = relief_source(cmds);
     let mut b = match guard(&|| {
         let mut b = build_as(&p.before, &p.after, colors, combine.as_ref(), &looks);
         if let Some(name) = &kept {
             ghost_kept(&mut b, &p.before, &p.after, name, colors);
+        }
+        // An image relief stands where its body is, an engraved one inside it: the body is
+        // hidden while the relief is shown, from the first preview that shows it. A mesh body
+        // takes the relief itself: one the relief leaves as it was (a black image) stays shown.
+        if let Some(name) = &relief_source
+            && p.after.body(name).is_some_and(|b| !b.body.is_mesh())
+            && !b.replaced.contains(name)
+        {
+            b.replaced.push(name.clone());
         }
         b
     }) {
@@ -2322,6 +2403,18 @@ fn kept_template(cmds: &[(String, Value)]) -> Option<String> {
     })
 }
 
+/// The body an image relief the commands make or redefine is raised from.
+fn relief_source(cmds: &[(String, Value)]) -> Option<String> {
+    cmds.iter().find_map(|(command, p)| {
+        let p = match command.as_str() {
+            "mesh.image_relief" => p,
+            "timeline.redefine" if p.get("command").and_then(Value::as_str) == Some("mesh.image_relief") => p.get("params")?,
+            _ => return None,
+        };
+        p.get("body").and_then(Value::as_str).map(str::to_string)
+    })
+}
+
 /// Draws the body a conversion keeps as a see-through ghost in the body colour, with its edges,
 /// standing in for it while the dialog is open: the sheet made from it lies inside it, so drawn
 /// as itself the body hid the preview.
@@ -2793,9 +2886,10 @@ impl Frames<'_> {
 }
 
 /// Does the triangle lie on the surface `index` holds: its corners, the middles of its sides
-/// and its centroid all on it?
+/// and its centroid all on it? One of the surface's own triangles is, with nothing to measure:
+/// nearly all of a dense mesh body where a feature changed a part of it.
 fn on_surface(index: &SurfaceIndex, [a, b, c]: [Vec3; 3]) -> bool {
-    [a, b, c, (a + b) / 2.0, (b + c) / 2.0, (c + a) / 2.0, (a + b + c) / 3.0].into_iter().all(|p| index.contains(p))
+    index.has([a, b, c]) || [a, b, c, (a + b) / 2.0, (b + c) / 2.0, (c + a) / 2.0, (a + b + c) / 3.0].into_iter().all(|p| index.contains(p))
 }
 
 /// Points of one face the vote in [`new_faces`] asks about: every centroid of a face with no
@@ -2916,6 +3010,16 @@ struct SurfaceIndex {
     cell: [f64; 3],
     res: usize,
     cells: Vec<Vec<u32>>,
+    /// The triangles by their corners ([`corners_key`]), once asked for.
+    own: std::cell::OnceCell<std::collections::HashSet<[[u64; 3]; 3]>>,
+}
+
+/// A triangle by its corners alone, whichever of them it starts from.
+fn corners_key(t: &[Vec3; 3]) -> [[u64; 3]; 3] {
+    // Adding zero makes a -0 the 0 it equals.
+    let mut key = t.map(|p| [p.x, p.y, p.z].map(|v| (v + 0.0).to_bits()));
+    key.sort_unstable();
+    key
 }
 
 impl SurfaceIndex {
@@ -2935,7 +3039,7 @@ impl SurfaceIndex {
         let mut res = ((tris.len() as f64).det_cbrt().round() as usize).clamp(1, 48);
         loop {
             let cell = [ext[0] / res as f64, ext[1] / res as f64, ext[2] / res as f64];
-            let mut index = SurfaceIndex { tris: Vec::new(), tol, lo, cell, res, cells: vec![Vec::new(); res * res * res] };
+            let mut index = SurfaceIndex { tris: Vec::new(), tol, lo, cell, res, cells: vec![Vec::new(); res * res * res], own: Default::default() };
             let mut entries = 0usize;
             'fill: for (i, t) in tris.iter().enumerate() {
                 let (a, b) = index.range(t);
@@ -2979,6 +3083,11 @@ impl SurfaceIndex {
         (a, b)
     }
 
+    /// Is the triangle one of the surface's own?
+    fn has(&self, corners: [Vec3; 3]) -> bool {
+        self.own.get_or_init(|| self.tris.iter().map(corners_key).collect()).contains(&corners_key(&corners))
+    }
+
     /// Does `p` lie on the surface?
     fn contains(&self, p: Vec3) -> bool {
         let (x, y, z) = (self.cell_of(p.x, 0), self.cell_of(p.y, 1), self.cell_of(p.z, 2));
@@ -2986,7 +3095,10 @@ impl SurfaceIndex {
         cell.iter().filter_map(|i| self.tris.get(*i as usize)).any(|[a, b, c]| {
             #[cfg(test)]
             TRIANGLES_MEASURED.with(|n| n.set(n.get() + 1));
-            point_triangle_dist(p, *a, *b, *c) < self.tol
+            // Farther than the tolerance from the triangle's box is farther from the triangle: most of
+            // a dense mesh's in the cell, told without measuring them.
+            let off = (a.min(*b).min(*c) - p).max(p - a.max(*b).max(*c));
+            off.x < self.tol && off.y < self.tol && off.z < self.tol && point_triangle_dist(p, *a, *b, *c) < self.tol
         })
     }
 }
@@ -4446,6 +4558,19 @@ mod tests {
             assert_eq!(index.contains(p), brute_force_on_surface(&m, p), "{p:?}");
         }
         assert!(SurfaceIndex::new(&Mesh::default()).is_none());
+    }
+
+    /// A surface's own triangle is on it with nothing measured, whichever corner it starts from; a
+    /// triangle lifted off it is not on it.
+    #[test]
+    fn a_surfaces_own_triangles_are_on_it_unmeasured() {
+        let m = sheet(40, 0.0);
+        let index = SurfaceIndex::new(&m).unwrap();
+        let before = TRIANGLES_MEASURED.with(std::cell::Cell::get);
+        assert!(m.triangles.iter().filter_map(|t| m.tri(t)).all(|[a, b, c]| on_surface(&index, [b, c, a])));
+        assert_eq!(TRIANGLES_MEASURED.with(std::cell::Cell::get), before);
+        let lifted = m.tri(&m.triangles[0]).unwrap().map(|p| p + Vec3::Z);
+        assert!(!on_surface(&index, lifted));
     }
 
     /// How many triangles classifying the faces of a sheet of `n × n` squares, against an old

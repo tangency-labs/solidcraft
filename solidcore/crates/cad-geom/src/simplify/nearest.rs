@@ -1,6 +1,6 @@
-//! How far a point lies from a triangle mesh, for measuring a level's error: a box hierarchy over
-//! the original triangles and the closest point of a triangle. Display only and private to
-//! [`super`]: a level's error says how coarse it is drawn, never anything a model depends on.
+//! How far a point lies from a triangle mesh: a box hierarchy over triangles (or any items with
+//! boxes) and the closest point of a triangle. [`super`] measures a level's error with it, and
+//! [`crate::relief`] the nearest point of a mesh and of a border.
 
 use std::cmp::Ordering;
 
@@ -12,20 +12,20 @@ const LEAF: usize = 4;
 
 /// An axis-aligned box.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Aabb3 {
-    pub(super) min: Vec3,
-    pub(super) max: Vec3,
+pub(crate) struct Aabb3 {
+    pub(crate) min: Vec3,
+    pub(crate) max: Vec3,
 }
 
 impl Aabb3 {
-    pub(super) const EMPTY: Aabb3 = Aabb3 {
+    pub(crate) const EMPTY: Aabb3 = Aabb3 {
         min: Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
         max: Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
     };
     fn is_empty(&self) -> bool {
         !(self.min.x <= self.max.x && self.min.y <= self.max.y && self.min.z <= self.max.z)
     }
-    pub(super) fn add(&mut self, p: Vec3) {
+    pub(crate) fn add(&mut self, p: Vec3) {
         if p.is_finite() {
             self.min = self.min.min(p);
             self.max = self.max.max(p);
@@ -70,14 +70,14 @@ struct Node {
 
 /// A hierarchy over boxes; items are the boxes' indices.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Bvh {
+pub(crate) struct Bvh {
     nodes: Vec<Node>,
     order: Vec<u32>,
 }
 
 impl Bvh {
     /// The hierarchy over `boxes` (empty boxes are left out).
-    pub(super) fn new(boxes: &[Aabb3]) -> Bvh {
+    pub(crate) fn new(boxes: &[Aabb3]) -> Bvh {
         let mut order: Vec<u32> = (0..boxes.len().min(u32::MAX as usize))
             .filter(|&i| boxes.get(i).is_some_and(|b| !b.is_empty() && finite(b)))
             // Proven: i < u32::MAX, the range being cut there.
@@ -158,7 +158,7 @@ impl Bvh {
     }
 
     /// Calls `item` with every item in a leaf whose box, and every box above it, `enter` accepts.
-    pub(super) fn visit(&self, mut enter: impl FnMut(&Aabb3) -> bool, mut item: impl FnMut(u32)) {
+    pub(crate) fn visit(&self, mut enter: impl FnMut(&Aabb3) -> bool, mut item: impl FnMut(u32)) {
         let mut stack = vec![0usize];
         while let Some(n) = stack.pop() {
             let Some(node) = self.nodes.get(n) else {
@@ -190,7 +190,7 @@ fn finite(b: &Aabb3) -> bool {
 }
 
 /// The point of triangle `abc` nearest `p` (Ericson, Real-Time Collision Detection, 5.1.5).
-pub(super) fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+pub(crate) fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     let (ab, ac, ap) = (b - a, c - a, p - a);
     let (d1, d2) = (ab.dot(ap), ac.dot(ap));
     if d1 <= 0.0 && d2 <= 0.0 {

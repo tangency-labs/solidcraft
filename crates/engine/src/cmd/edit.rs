@@ -1916,6 +1916,7 @@ fn heavy_fields(kind: &FeatureKind) -> &'static [(&'static str, &'static str)] {
             ("records", "the imported B-rep records (a linked design's bodies)"),
         ],
         FeatureKind::MeshImport { .. } => &[("meshes", "the imported meshes")],
+        FeatureKind::ImageRelief { .. } => &[("image", "the image (give another as `path` with timeline.redefine)")],
         _ => &[],
     }
 }
@@ -2130,6 +2131,11 @@ fn keeps_source(old: &FeatureKind, new: &FeatureKind, cmd: &str) -> Result<()> {
         (FeatureKind::Import { body_index: before, .. }, FeatureKind::Import { body_index: after, .. }) if before != after => {
             Err(bad(cmd, "An Import keeps its `body_index`. Import the STEP file again to choose another body"))
         }
+        (FeatureKind::ImageRelief { image: before, .. }, FeatureKind::ImageRelief { image: after, .. })
+            if before != after && cmd == "timeline.edit" =>
+        {
+            Err(bad(cmd, "timeline.edit keeps an Image Relief's image. Give another as `path` with timeline.redefine"))
+        }
         _ => Ok(()),
     }
 }
@@ -2221,6 +2227,15 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     resolve_feature_names(&mut v, &s.doc, f.component, cmd)?;
     let mut nf: Feature = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("invalid feature: {e}")))?;
     nf.id = f.id;
+    nf.keep_binary_data(&f);
+    // An image relief centred elsewhere on a mesh body, or put on another body, no longer faces as it
+    // did where it was.
+    if let (FeatureKind::ImageRelief { body: was_on, face: old, .. }, FeatureKind::ImageRelief { body, face, facing, .. }) = (&f.kind, &mut nf.kind)
+        && (old != face || was_on != body)
+        && set.get("facing").is_none()
+    {
+        *facing = None;
+    }
     // The default pick stays with the features whose default it is, also across an edit that
     // turns an extrude thin (#33362).
     super::features::check_drawn_material(&nf.kind, cmd)?;
@@ -4513,6 +4528,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
                 | "frame.cope"
                 | "frame.plate"
                 | "component.capture_position"
+                | "mesh.image_relief"
         );
     if !constructor {
         return Err(bad(cmd, format!("`{cid}` does not make a feature")));
@@ -4794,6 +4810,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("stays_surface").or_insert_with(|| json!(stays));
+    }
+    // An Image Relief edit that picks no new file keeps the image saved in the feature.
+    if matches!(old.kind, FeatureKind::ImageRelief { .. })
+        && cid == "mesh.image_relief"
+        && let Some(parameters) = params.as_object_mut()
+        && parameters.get("path").and_then(Value::as_str).is_none_or(|path| path.trim().is_empty())
+        && parameters.get("image_from").is_none_or(Value::is_null)
+    {
+        parameters.remove("path");
+        parameters.insert("image_from".into(), json!(id));
     }
     // The Extend window has no box for growing the target (#31077): an edit that names none keeps
     // it while the extension still goes up to a whole body (a face, a plane or a distance can't
@@ -5164,6 +5190,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // of also building a temporary copy that is thrown away (the round built twice per edit).
     let blend = matches!(spec.id, "solid.fillet" | "solid.chamfer");
     trial.construct_only = blend;
+    let hidden_before = trial.visibility.hidden_bodies.clone();
     let r = {
         // Offset Plane and Trim have no parameter mapping in `frames::map_local`: their constructors
         // map a world plane themselves, or capture a face directly in the authoring frame.
@@ -5173,6 +5200,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             .then(crate::frames::world_geometry);
         spec.run_nested_continuing(&mut trial, &params)
     };
+    // The bodies the constructor hides (`hide_body`), hidden here once the edit stands.
+    let hides: Vec<String> = trial.visibility.hidden_bodies.iter().filter(|b| !hidden_before.contains(*b)).cloned().collect();
     trial.construct_only = false;
     trial.redefining = None;
     let r = r?;
@@ -5658,6 +5687,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     s.model.keep(kept);
     if let Some(e) = s.model.result(id).and_then(|r| r.error.clone()) {
         return Err(EngineError::Other(e));
+    }
+    if !hides.is_empty() {
+        s.visibility.hidden_bodies.extend(hides);
+        s.refresh_display();
     }
     // A feature behind the history marker is not built, so the edit changes nothing in the model
     // yet: the reply says so, or the edit would look as if it had silently failed (#8100). Its

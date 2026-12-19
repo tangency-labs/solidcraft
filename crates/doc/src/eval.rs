@@ -9578,6 +9578,18 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
             // fold in here, each relative to the reading component, as `reads.paths` does.
             return mirror_placements_digest(doc, f, st, plane, placements, bodies) ^ datum_paths_digest(doc, f, &datums, components);
         }
+        FeatureKind::ImageRelief { body, along, .. } => {
+            reads.placed_body(st, body);
+            if let Some(along) = along {
+                read_mapped_sketch(&mut reads, along.sketch.0);
+            }
+            if let Some(st) = st {
+                let name = copy_body_name(st, f, 0, &format!("{body} Relief"));
+                serde_json::to_string(&doc.body_offsets.get(&name)).unwrap_or_default().hash(&mut h);
+            } else {
+                reads.all = true;
+            }
+        }
         FeatureKind::MeshReduce { body, .. } => {
             reads.placed_body(st, body);
             if let Some(st) = st {
@@ -18536,6 +18548,29 @@ pub(crate) fn sketch_line_world(ss: &SolvedSketch, curve: &str) -> Result<(Vec3,
         }
         _ => Err(DocError::Invalid(format!("`{curve}` is not a line"))),
     }
+}
+
+/// The sketch line `along` an image relief `f` on `source` is placed by, in the frame the body's
+/// geometry is in, with `near` picked on the face.
+fn relief_line(
+    doc: &Document,
+    st: &ModelState,
+    f: &Feature,
+    source: &ModelBody,
+    along: &crate::ReliefLine,
+    near: Vec3,
+) -> Result<solidcraft_feature_image_relief::PlaceLine> {
+    let solved = require_sketch(doc, st, along.sketch.0, "sketch")?;
+    let ss = sketch_in_feature_frame(doc, solved, f.component)?;
+    let (from, d) = sketch_line_world(&ss, &along.line)?;
+    let (mut from, mut to, mut normal) = (from, from + d, ss.plane.normal());
+    if let Some(offset) = doc.model_body_offset(source) {
+        let back = crate::mat_inverse(offset).ok_or_else(|| DocError::Invalid("the body's placement is singular".into()))?;
+        let tip = crate::assembly::apply_point(&back, from + normal);
+        (from, to) = (crate::assembly::apply_point(&back, from), crate::assembly::apply_point(&back, to));
+        normal = tip - from;
+    }
+    Ok(solidcraft_feature_image_relief::PlaceLine { from, to, normal, near })
 }
 
 /// The model a revolve axis is found in: what construction geometry of component `comp` is built
@@ -36191,6 +36226,119 @@ fn eval_feature_kind(
             st.bodies.push(ModelBody::new(name, result, f.id));
             Ok(())
         }
+        FeatureKind::ImageRelief {
+            body,
+            face,
+            facing,
+            along,
+            image,
+            width,
+            angle,
+            height,
+            resolution,
+            base,
+            blur,
+            black,
+            white,
+            threshold,
+            mapping,
+            engrave,
+            invert,
+            tile,
+        } => {
+            let (width, angle) = (val(vals, width, Kind::Length)?, val(vals, angle, Kind::Angle)?);
+            let (height, resolution) = (val(vals, height, Kind::Length)?, val(vals, resolution, Kind::Length)?);
+            let length = |e: &Option<crate::Expr>| e.as_ref().map_or(Ok(0.0), |e| val(vals, e, Kind::Length));
+            let level = |e: &Option<crate::Expr>, or: f64| e.as_ref().map_or(Ok(or), |e| Ok::<f64, DocError>(val(vals, e, Kind::Unitless)? / 100.0));
+            let (black, white) = match threshold {
+                Some(_) => {
+                    let at = level(threshold, 0.5)?;
+                    (at, at)
+                }
+                None => {
+                    let (black, white) = (level(black, 0.0)?, level(white, 1.0)?);
+                    // Two equal levels would cut the image in two, as a threshold does.
+                    if black == white {
+                        return Err(DocError::Invalid("the image relief's black level must be below its white level".into()));
+                    }
+                    (black, white)
+                }
+            };
+            let tones = solidcraft_feature_image_relief::Tones { blur: length(blur)?, black, white };
+            let base = length(base)?;
+            let source = st.body(body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+            if doc.model_body_component(source) != f.component {
+                return Err(DocError::Invalid("activate the body's component before adding an image relief to it".into()));
+            }
+            // A mesh body (an earlier relief's among them) has no faces: the image lies on its
+            // triangles round the centre.
+            let index = if source.body.is_mesh() {
+                0
+            } else {
+                crate::appearance::face_index_at(source, face.0)
+                    .ok_or_else(|| DocError::Invalid("the image relief's face is not on the body".into()))?
+            };
+            if image.data.is_empty() {
+                return Err(DocError::Invalid("the image relief has no image".into()));
+            }
+            let mapping = match mapping {
+                crate::ReliefMapping::Wrap => solidcraft_feature_image_relief::Mapping::Wrap,
+                crate::ReliefMapping::Project => solidcraft_feature_image_relief::Mapping::Project,
+            };
+            let facing = facing.map(|d| d.0).filter(|_| source.body.is_mesh());
+            let (anchor, width, angle) = match along {
+                None => (face.0, width, angle),
+                Some(along) => {
+                    let line = relief_line(doc, st, f, source, along, face.0)?;
+                    let (anchor, width, turn) = solidcraft_feature_image_relief::place_on_line(&source.body, index, &line, mapping, facing)
+                        .map_err(|e| DocError::Invalid(e.to_string()))?;
+                    (anchor, width, turn + angle)
+                }
+            };
+            let relief = solidcraft_feature_image_relief::Relief {
+                face: index,
+                anchor,
+                facing,
+                width,
+                angle,
+                height,
+                base,
+                tones,
+                engrave: *engrave,
+                invert: *invert,
+                mapping,
+                tile: *tile,
+                resolution,
+                max_triangles: solidcraft_feature_image_relief::DEFAULT_MAX_TRIANGLES,
+            };
+            let result = KEPT_RELIEF.get(&source.body, (image.data.len(), image.hash.clone(), relief), || {
+                use solidcraft_feature_image_relief::{Grey, as_body, lay, raise};
+                let invalid = |e: solidcraft_feature_image_relief::ReliefError| DocError::Invalid(e.to_string());
+                let laid = KEPT_LAID.get(&source.body, (image.data.len(), image.hash.clone(), relief.laid_for()), || {
+                    let grey = Grey::decode(image.data.as_bytes()).map_err(invalid)?;
+                    lay(&source.body, &grey, &relief).map(std::sync::Arc::new).map_err(invalid)
+                })?;
+                as_body(&raise(&laid, &relief).map_err(invalid)?).map_err(invalid)
+            })?;
+            // On a mesh body (an earlier relief's among them) the relief changes that body, so
+            // reliefs on it stand in one body, as it is placed and coloured.
+            if source.body.is_mesh() {
+                let (name, feature, color) = (source.name.clone(), source.feature, source.body.color());
+                let slot = st.bodies.iter_mut().find(|b| b.name == name).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+                *slot = ModelBody::new(name, result.with_color(color), feature);
+                return Ok(());
+            }
+            let source_offset = doc.model_body_offset(source).copied();
+            let name = copy_body_name(st, f, 0, &format!("{body} Relief"));
+            // As Reduce Mesh: a stored placement for the new body takes precedence; otherwise the
+            // source's offset is put in its geometry.
+            let result = match source_offset.filter(|_| !doc.body_offsets.contains_key(&name)) {
+                Some(offset) => kernel::transform_matrix(&result, offset)?,
+                None => result,
+            };
+            st.bodies.push(ModelBody::new(name, result, f.id));
+            Ok(())
+        }
         FeatureKind::Repair { body, gap, patch_holes } => {
             let gap = val(vals, gap, Kind::Length)?;
             let index = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -37267,7 +37415,8 @@ fn slot_face_name(kind: &FeatureKind, slot: usize, st: &ModelState, p: Vec3) -> 
 /// own coordinates there, where a part inserted twice has a face at the same point in each.
 /// A feature that names the body whose faces it picks ([`FeatureKind::face_body`]) names each
 /// point on that body first: another body with a face a hair from the pick (#16871) would
-/// otherwise take the name, and evaluation would move the pick onto that body's face.
+/// otherwise take the name, and evaluation would move the pick onto that body's face. Where that
+/// body is a mesh, its points have no names.
 /// A Shaft Spline names each pick on the body whose round face of the pick's own kind lies there
 /// (the outside of a shaft, the inside of a bore): a hub that sits on its shaft with no play has
 /// its bore on the shaft's own surface, and the bore's pick would otherwise take the shaft's name.
@@ -37342,6 +37491,11 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
     if !matches!(kind, FeatureKind::Extrude { .. } | FeatureKind::Revolve { .. }) {
         let named =
             kind.face_body().map(|n| ModelState { bodies: st.bodies.iter().filter(|b| b.name == n).cloned().collect(), ..ModelState::default() });
+        // A mesh body has no named faces: a point picked on it has no name, and never that of a
+        // solid that happens to lie there too.
+        if named.as_ref().and_then(|one| one.bodies.first()).is_some_and(|b| b.body.is_mesh()) {
+            return Ok(vec![String::new(); pts.len()]);
+        }
         let on_named: Vec<String> = match &named {
             Some(one) if !one.bodies.is_empty() => crate::naming::face_names_at(one, &pts),
             _ => vec![String::new(); pts.len()],
@@ -40494,3 +40648,55 @@ mod blend_failing_edge_diagnostic_tests {
         assert!(split_g0.is_empty(), "{split_g0:?}");
     }
 }
+
+/// What was made last of some bodies: each the body it was made of, all else it was made from (its
+/// key) and what that gave, the latest last.
+struct MadeLast<K, V>(std::sync::Mutex<Vec<(kernel::Body, K, V)>>);
+
+/// How many reliefs, and how many laid images, are kept: a preview makes one coarsely, then as
+/// asked.
+const KEPT_MOST: usize = 2;
+
+impl<K: PartialEq, V: Clone> MadeLast<K, V> {
+    const fn new() -> Self {
+        MadeLast(std::sync::Mutex::new(Vec::new()))
+    }
+
+    /// What `make` gives of `body` for `key`, or what it gave when last asked with the very same
+    /// body and key. Of those kept, the [`KEPT_MOST`] asked for last stay.
+    fn get(&self, body: &kernel::Body, key: K, make: impl FnOnce() -> Result<V>) -> Result<V> {
+        let take = || {
+            let mut kept = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let at = kept.iter().position(|(b, k, _)| *k == key && b.same_shape(body))?;
+            Some(kept.remove(at).2)
+        };
+        // Not locked while it is made: another preview's may go on meanwhile.
+        let value = match take() {
+            Some(found) => found,
+            None => {
+                let made = make()?;
+                take();
+                made
+            }
+        };
+        let mut kept = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.push((body.clone(), key, value.clone()));
+        let over = kept.len().saturating_sub(KEPT_MOST);
+        kept.drain(..over);
+        Ok(value)
+    }
+}
+
+/// What a relief is made from besides its body: its image (the file's length and hash) and numbers.
+type ReliefKey = (usize, String, solidcraft_feature_image_relief::Relief);
+
+/// The reliefs made last. An edit through the History builds a feature twice with the same numbers
+/// (once to try them, once for real, under another feature id, so the evaluation cache does not
+/// find the first): the second time the very same body takes the very same relief, and it is not
+/// made again.
+static KEPT_RELIEF: MadeLast<ReliefKey, kernel::Body> = MadeLast::new();
+
+/// The images laid last, by the image and the relief each was laid for ([`laid_for`](solidcraft_feature_image_relief::Relief::laid_for)): an edit that only turns
+/// a relief from raised to sunk, or changes its height a little,
+/// raises it from the one kept instead of meshing the body again.
+static KEPT_LAID: MadeLast<ReliefKey, std::sync::Arc<solidcraft_feature_image_relief::Laid>> = MadeLast::new();

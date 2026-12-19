@@ -455,6 +455,28 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("import", json!({"type": "import", "file": "a.step", "step": ""})),
         ("mesh_convert", json!({"type": "mesh_convert", "body": "B", "tolerance": "mesh_convert.tolerance"})),
         ("mesh_reduce", json!({"type": "mesh_reduce", "body": "B", "triangle_count": 10})),
+        (
+            "image_relief",
+            json!({
+                "type": "image_relief",
+                "body": "B",
+                "face": [0.0, 0.0, 0.0],
+                "facing": [0.0, 0.0, 1.0],
+                "image": {"format": "png", "pixels": [1, 1], "hash": "0"},
+                "width": "image_relief.width",
+                "angle": "image_relief.angle",
+                "height": "image_relief.height",
+                "resolution": "image_relief.resolution",
+                "base": "image_relief.base",
+                "blur": "image_relief.blur",
+                "black": "image_relief.black",
+                "white": "image_relief.white",
+                "threshold": "image_relief.threshold",
+                "mapping": "project",
+                "engrave": true,
+                "invert": true
+            }),
+        ),
         ("mesh_import", json!({"type": "mesh_import", "file": "a.stl", "meshes": []})),
         ("repair", json!({"type": "repair", "body": "B", "gap": "repair.gap", "patch_holes": true})),
     ]

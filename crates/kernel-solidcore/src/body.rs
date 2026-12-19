@@ -773,6 +773,8 @@ pub use solidcraft_kernel_api::look::{COLOUR_NAME_MAX, FacePaint, Paint, colour_
 /// names it too.
 pub use solidcraft_kernel_api::body_values::PhysicalMaterial;
 
+/// The body meshed with its faces joined, as [`Body::welded_mesh`] returns it.
+pub use solidcore_tess::WeldedMesh;
 /// How closely [`Body::mesh`] follows the exact surfaces, and the facet angle a viewport draws
 /// at: the mesher's own (solidcore-tess).
 pub use solidcore_tess::{DISPLAY_ANGLE, MeshTolerance};
@@ -3866,6 +3868,28 @@ impl Body {
                 .map_err(crate::tess_error)
             })?;
             let (mesh, refused) = plan.evaluate();
+            match refused.first() {
+                Some(f) => Err(KernelError::Failed(format!("mesh: face {}: {}", f.face, f.reason))),
+                None => Ok((mesh, crate::mesh_export::plan_stats(stats))),
+            }
+        })
+    }
+
+    /// The body meshed on the mesh path to `spec` with its faces joined ([`WeldedMesh`]): one
+    /// vertex for each point faces share, the B-rep face of each triangle and each edge's nodes.
+    /// `size_at` asks for a shorter side at a point (a value that is not finite and positive asks
+    /// nothing there), as solidcore-tess's `mesh` takes it: a fine mesh where a feature needs one
+    /// and the body's own elsewhere. Strict, as [`Body::export_mesh`]: a face it cannot mesh or
+    /// evaluate is an error naming it. A mesh body has no faces to mesh and is refused.
+    pub fn welded_mesh(&self, spec: &MeshSpec, size_at: Option<&(dyn Fn(Vec3) -> f64 + Sync)>) -> Result<(WeldedMesh, PlanStats)> {
+        crate::profile::timed(crate::profile::Kind::Tessellate, "welded_mesh", || {
+            if self.mesh.is_some() {
+                return Err(KernelError::Failed("mesh: a mesh body has no faces to mesh".into()));
+            }
+            let (plan, stats) = guard("welded mesh", || {
+                solidcore_tess::mesh(&self.record, &crate::mesh_export::tess_spec(spec), self.size(), size_at).map_err(crate::tess_error)
+            })?;
+            let (mesh, refused) = guard("welded mesh", || plan.welded().map_err(crate::tess_error))?;
             match refused.first() {
                 Some(f) => Err(KernelError::Failed(format!("mesh: face {}: {}", f.face, f.reason))),
                 None => Ok((mesh, crate::mesh_export::plan_stats(stats))),

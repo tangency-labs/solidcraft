@@ -502,13 +502,23 @@ fn write_container(
                 }
                 fields([("meshes", Value::Array(metadata))])
             }
+            // An image relief's image: a part of its own, as a canvas's; the record keeps its
+            // format, size and hash.
+            FeatureKind::ImageRelief { image, .. } => {
+                let bytes = image.data.as_bytes();
+                if !is_relief_image(image, bytes) {
+                    return Err(invalid("invalid image relief image"));
+                }
+                fields([("image_blob", writer.blob(bytes, &image.format, false)?)])
+            }
             _ => Map::new(),
         };
         // Extra reference fields are added after serializing existing fields.
         let step_blob = replacements.get("step_blob").cloned();
         let records_blob = replacements.get("records_blob").cloned();
+        let image_blob = replacements.get("image_blob").cloned();
         let mut value = replace(feature, replacements).map_err(invalid)?;
-        for (key, blob) in [("step_blob", step_blob), ("records_blob", records_blob)] {
+        for (key, blob) in [("step_blob", step_blob), ("records_blob", records_blob), ("image_blob", image_blob)] {
             if let Some(blob) = blob {
                 value.as_object_mut().ok_or_else(|| invalid("feature metadata"))?.insert(key.into(), blob);
             }
@@ -731,6 +741,12 @@ fn encode_mesh(mesh: &MeshData) -> Result<Vec<u8>> {
         bytes.extend_from_slice(&value.to_le_bytes());
     }
     Ok(bytes)
+}
+
+/// Whether `bytes` are the image an image relief's record names, of a size a design may hold: asked
+/// alike when it is written and when it is read.
+fn is_relief_image(image: &solidcraft_doc::ReliefImage, bytes: &[u8]) -> bool {
+    image.known_format() && !bytes.is_empty() && bytes.len() <= solidcraft_doc::canvas::MAX_CANVAS_BYTES && image.holds(bytes)
 }
 
 fn decode_mesh(bytes: &[u8], mesh: &mut MeshData) -> Result<()> {
@@ -1969,6 +1985,13 @@ fn hydrate_newer<R: Read + Seek>(
                     None => Ok(()),
                 }
             }),
+            FeatureKind::ImageRelief { image, .. } => reader.blob(value, "image_blob", &image.format).map_err(IoError::from).and_then(|bytes| {
+                if image.data.is_empty() && is_relief_image(image, bytes) {
+                    Ok(())
+                } else {
+                    Err(invalid("an image relief's image does not match its record"))
+                }
+            }),
             FeatureKind::MeshImport { meshes, .. } => {
                 let mut check = meshes.clone();
                 check.iter_mut().enumerate().try_for_each(|(i, mesh)| {
@@ -2195,6 +2218,14 @@ fn read_known_document<R: Read + Seek>(
                     *records = Some(solidcraft_kernel::SharedRecords::from(records_parts.get_named(reader, rec_name)?));
                 }
             }
+            FeatureKind::ImageRelief { image, .. } => {
+                let name = fref.and_then(|r| r.image_blob.as_deref()).ok_or_else(|| invalid("missing `image_blob` reference"))?;
+                let bytes = reader.blob_named(name, &image.format)?;
+                if !image.data.is_empty() || !is_relief_image(image, bytes) {
+                    return Err(invalid("an image relief's image does not match its record"));
+                }
+                image.data = bytes.to_vec().into();
+            }
             FeatureKind::MeshImport { meshes, .. } => {
                 for (mi, mesh) in meshes.iter_mut().enumerate() {
                     check_empty_mesh(mesh)?;
@@ -2304,6 +2335,13 @@ fn read_newer_document<R: Read + Seek>(
                     *records = Some(solidcraft_kernel::SharedRecords::from(records_parts.get(reader, value)?));
                 }
             }
+            FeatureKind::ImageRelief { image, .. } => {
+                let bytes = reader.blob(value, "image_blob", &image.format)?;
+                if !image.data.is_empty() || !is_relief_image(image, bytes) {
+                    return Err(invalid("an image relief's image does not match its record"));
+                }
+                image.data = bytes.to_vec().into();
+            }
             FeatureKind::MeshImport { meshes, .. } => {
                 for (index, mesh) in meshes.iter_mut().enumerate() {
                     check_empty_mesh(mesh)?;
@@ -2347,11 +2385,12 @@ struct FeatureBlobRefs {
     step_blob: Option<String>,
     records_blob: BlobField,
     meshes: BTreeMap<usize, String>,
+    image_blob: Option<String>,
 }
 
 impl FeatureBlobRefs {
     fn is_empty(&self) -> bool {
-        self.step_blob.is_none() && matches!(self.records_blob, BlobField::Absent) && self.meshes.is_empty()
+        self.step_blob.is_none() && matches!(self.records_blob, BlobField::Absent) && self.meshes.is_empty() && self.image_blob.is_none()
     }
 }
 
@@ -2573,6 +2612,7 @@ fn extract_container_refs(bytes: &[u8]) -> Result<ContainerRefs> {
                             "step_blob" => refs.step_blob = map.next_value_seed(OptStringSeed)?,
                             "records_blob" => refs.records_blob = BlobField::Present(map.next_value_seed(OptStringSeed)?),
                             "meshes" => refs.meshes = map.next_value_seed(MeshesSeed)?,
+                            "image_blob" => refs.image_blob = map.next_value_seed(OptStringSeed)?,
                             _ => {
                                 map.next_value::<IgnoredAny>()?;
                             }
@@ -6247,6 +6287,78 @@ mod tests {
         older["canvases"] = json!([canvas]);
         let damaged = Document::from_json(&older.to_string()).unwrap();
         assert!(damaged.canvases[0].bytes().is_empty(), "a damaged image reads as none; the design still opens");
+    }
+
+    /// An image relief's image is its bytes in a part of their own (#26741), as a canvas's: the
+    /// feature's record keeps the format, size and hash and names the part; the design reopens with
+    /// the bytes, a plain JSON design refuses to save it, and a part that is not the image its
+    /// record names does not open as it.
+    #[test]
+    fn an_image_reliefs_image_is_a_part_that_matches_its_record() {
+        const PNG: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0, 58, 126, 155, 85, 0, 0, 0, 10, 73,
+            68, 65, 84, 120, 156, 99, 248, 15, 0, 1, 1, 1, 0, 177, 56, 246, 20, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        let image = solidcraft_doc::ReliefImage::new(PNG.to_vec()).unwrap();
+        assert_eq!((image.format.as_str(), image.pixels), ("png", [1, 1]));
+        let mut doc = Document::new("Relief");
+        let kind = FeatureKind::ImageRelief {
+            body: "B".into(),
+            face: Default::default(),
+            facing: None,
+            along: None,
+            image,
+            width: "10".into(),
+            angle: "0".into(),
+            height: "1".into(),
+            resolution: "0.5".into(),
+            base: None,
+            blur: None,
+            black: None,
+            white: None,
+            threshold: Some("40".into()),
+            mapping: Default::default(),
+            engrave: false,
+            invert: false,
+            tile: false,
+        };
+        let _ = doc.add_feature(kind, None);
+        assert_eq!(doc.features.len(), 1);
+        let entries = parts(&write_design_container(&doc).unwrap());
+        let metadata: Value = serde_json::from_slice(&entries["document.json"]).unwrap();
+        let name = metadata["features"][0]["image_blob"].as_str().unwrap().to_string();
+        assert_eq!(entries[&name], PNG);
+        assert_eq!(crate::read_design(&package(&entries)).unwrap(), doc);
+        let refused = crate::write_design(&doc).unwrap_err().to_string();
+        assert!(refused.contains("image relief images"), "{refused}");
+        // Another image of the same size, in a part under its own hash, is whole as a part: the
+        // record refuses it.
+        let mut dark = doc.clone();
+        const BLACK: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0, 58, 126, 155, 85, 0, 0, 0, 10, 73,
+            68, 65, 84, 120, 156, 99, 96, 0, 0, 0, 2, 0, 1, 72, 175, 164, 113, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        let FeatureKind::ImageRelief { image, .. } = &mut dark.features[0].kind else { panic!("{:?}", dark.features[0].kind) };
+        *image = solidcraft_doc::ReliefImage::new(BLACK.to_vec()).unwrap();
+        let dark = parts(&write_design_container(&dark).unwrap());
+        let dark_metadata: Value = serde_json::from_slice(&dark["document.json"]).unwrap();
+        let dark_name = dark_metadata["features"][0]["image_blob"].as_str().unwrap();
+        assert_ne!(dark_name, name);
+        let mut other = entries.clone();
+        other.insert(dark_name.to_string(), dark[dark_name].clone());
+        let mut metadata = metadata;
+        metadata["features"][0]["image_blob"] = dark_name.into();
+        other.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+        let refused = crate::read_design(&package(&other)).unwrap_err().to_string();
+        assert!(refused.contains("image does not match its record"), "{refused}");
+        // One larger than a design may hold, or empty, is none either, though its hash matches.
+        let of = |size: usize| {
+            let bytes = vec![0; size];
+            let image = solidcraft_doc::ReliefImage { format: "png".into(), hash: solidcraft_doc::relief_image_hash(&bytes), ..Default::default() };
+            is_relief_image(&image, &bytes)
+        };
+        let most = solidcraft_doc::canvas::MAX_CANVAS_BYTES;
+        assert_eq!([0, 1, most, most + 1].map(of), [false, true, true, false]);
     }
 
     /// A newer build's point cloud with numbers, an edge and a face (#14572): a field this build

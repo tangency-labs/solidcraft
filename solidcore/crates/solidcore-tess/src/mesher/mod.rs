@@ -128,6 +128,11 @@ const MAX_REFINE: usize = 20_000;
 /// beyond its seeds ([`Purpose::Mesh`]; as many as its lattice may have): past it the face is
 /// named in [`PlanStats::unshaped`] ([`crate::ShapeLimit::Points`]).
 const MAX_MESH_REFINE: usize = 200_000;
+/// [`MAX_MESH_REFINE`], and most points of each of its lattices ([`graded_lattices`]), for a face
+/// with a size function: it asks for fine triangles where they are needed, so the points are those
+/// the caller wants, and stopped at the plain limit the face came out several times coarser than
+/// asked. About 3.2 million triangles.
+const MAX_SIZED_REFINE: usize = 1_600_000;
 
 /// What a plan is for: the display's planner ([`plan`]), which takes the cheapest layout that
 /// suits each face, or the mesh path ([`crate::mesh()`]), which sends every face to constrained
@@ -189,10 +194,47 @@ pub(crate) enum Sides {
 /// planning the faces of those edges again.
 const MAX_SPLIT_ROUNDS: usize = 16;
 
-/// A face planned: its plan, or on the mesh path the boundary sides its shaping split.
+/// How many times dearer to plan than every face planned before it a face is, by the triangles
+/// of its last mesh, to wait while those faces still split sides ([`dearest`]).
+const DEARER: usize = 8;
+
+/// Fewer triangles than any face is counted as having, so that only a face of many more than
+/// this waits ([`dearest`]).
+const FEW_TRIANGLES: usize = 4096;
+
+/// The faces of `todo` (sorted) that wait this round, sorted: the mesh path plans a face again
+/// whenever an edge of it takes nodes, and a face of many triangles beside narrow ones that split
+/// their sides round after round (the sides of a thin plate under a relief) would be meshed again
+/// each round, for a split that soon moves again. By the triangles of their last meshes (`cost`),
+/// the faces past the first step up of more than [`DEARER`] times (counting a face of fewer than
+/// [`FEW_TRIANGLES`] as that many) wait; the cheapest face never does, so each round plans one.
+/// Only on a body with a size function (`sized`): the order faces split their shared sides in
+/// decides where the nodes go, so a body without one is planned in the order it always was, and
+/// its export keeps its triangles.
+fn dearest(todo: &[usize], cost: &[usize], sized: bool) -> Vec<usize> {
+    if !sized {
+        return Vec::new();
+    }
+    let of = |fi: &usize| cost.get(*fi).copied().unwrap_or(0);
+    let mut by: Vec<usize> = todo.to_vec();
+    by.sort_by_key(of);
+    let cut = by
+        .windows(2)
+        .position(|w| match w {
+            [a, b] => of(b) > DEARER.saturating_mul(of(a).max(FEW_TRIANGLES)),
+            _ => false,
+        })
+        .map_or(by.len(), |i| i + 1);
+    let mut out = by.split_off(cut);
+    out.sort_unstable();
+    out
+}
+
+/// A face planned: its plan, or on the mesh path the boundary sides its shaping split and the
+/// triangles of the mesh it split them on (none where it split them before meshing).
 pub(crate) enum Planned {
     Face(FacePlan),
-    Split(Vec<SplitSide>),
+    Split(Vec<SplitSide>, usize),
 }
 
 /// A boundary side the mesh path's shaping split: its two end points (the shared edge nodes, in
@@ -402,7 +444,9 @@ fn plan_with_stations(
     };
     // Every face once; on the mesh path, the boundary sides a face's shaping splits are put on
     // their edges as nodes, and every face of those edges is planned again, until none splits
-    // one (or the rounds run out, when the faces left keep their sides whole and are named).
+    // one (or the rounds run out, when the faces left keep their sides whole and are named). A
+    // face far dearer to mesh than the rest waits while they split, where a size function asks
+    // for fine triangles ([`dearest`]).
     let shape = match purpose {
         Purpose::Mesh(shape) => Some(shape),
         Purpose::Display => None,
@@ -413,8 +457,20 @@ fn plan_with_stations(
     let mut kept = vec![false; faces.len()];
     let mut capped = vec![false; faces.len()];
     let mut todo: Vec<usize> = (0..faces.len()).collect();
+    // The triangles of each face's last mesh: what planning it again costs.
+    let mut cost = vec![0usize; faces.len()];
+    let sized = shape.is_some_and(|s| s.size_at.is_some());
+    // The faces far dearer to plan again than the rest, waiting while the rest still split sides.
+    let mut waiting: Vec<usize> = Vec::new();
     for round in 0..=MAX_SPLIT_ROUNDS {
         let last = round == MAX_SPLIT_ROUNDS;
+        todo.append(&mut waiting);
+        todo.sort_unstable();
+        todo.dedup();
+        if !last {
+            waiting = dearest(&todo, &cost, sized);
+            todo.retain(|fi| waiting.binary_search(fi).is_err());
+        }
         let done = crate::par::map(
             "face tessellation",
             &todo,
@@ -443,9 +499,19 @@ fn plan_with_stations(
             std::collections::BTreeMap::new();
         let mut again: Vec<usize> = Vec::new();
         for (&fi, r) in todo.iter().zip(done) {
+            let made = match &r {
+                Ok((Planned::Face(fp), _)) => fp.triangles.len(),
+                Ok((Planned::Split(_, made), _)) => *made,
+                Err(_) => 0,
+            };
+            if let Some(c) = cost.get_mut(fi)
+                && made > 0
+            {
+                *c = made;
+            }
             let r = match r {
                 Ok((Planned::Face(fp), s)) => Ok((fp, s)),
-                Ok((Planned::Split(sides), _)) => {
+                Ok((Planned::Split(sides, _), _)) => {
                     let on = faces
                         .get(fi)
                         .map_or_else(Vec::new, |f| on_edges(f, &nodes, &sides));
@@ -615,9 +681,10 @@ fn plan_with_stations(
         lost.sort_unstable();
         lost.dedup();
         again.retain(|fi| lost.binary_search(fi).is_err());
+        waiting.retain(|fi| lost.binary_search(fi).is_err());
         again.sort_unstable();
         again.dedup();
-        if again.is_empty() {
+        if again.is_empty() && waiting.is_empty() {
             break;
         }
         todo = again;
@@ -749,7 +816,7 @@ fn plan_with_stations(
             for (&fi, r) in affected.iter().zip(redone) {
                 let updated = match r {
                     Ok((Planned::Face(fp), s)) => Ok((fp, s)),
-                    Ok((Planned::Split(_), _)) => {
+                    Ok((Planned::Split(..), _)) => {
                         Err(unsupported(format!("face {fi}: unexpected boundary split")))
                     }
                     Err(e) => Err(e),
@@ -3791,6 +3858,12 @@ const SEED_GAP: f64 = 0.8;
 /// the surface runs slower than its fastest (towards a sphere's pole, round a torus's inside)
 /// the lattice crowds in 3D, and the seeds are thinned to the side. Whether the lattice was
 /// looked through ([`cdt::lattice_scanned`]).
+///
+/// Where `size_at` asks for less than `h`, finer lattices are laid first, each over the part of
+/// the face that asks for its side or less ([`graded_lattices`]): the seeds then stand about as
+/// far apart as asked, and refinement only finishes them. Laid at `h` alone, a face asked for
+/// fine triangles was filled by splitting the lattice's long sides, which overshoots the asked
+/// side about two and a half times (six times the triangles).
 fn mesh_seeds(
     s: &EvalSurface,
     bbox: [(f64, f64); 2],
@@ -3800,39 +3873,174 @@ fn mesh_seeds(
     fixed: &[Vec3],
     size_at: Option<size::SizeAt<'_>>,
 ) -> (Vec<[f64; 2]>, bool) {
-    let (lattice, whole) = cdt::lattice_scanned(bbox, [h / fast[0], h / fast[1]], polys, fast);
+    let (lattice, whole) = cdt::lattice_scanned(bbox, [h / fast[0], h / fast[1]], polys, fast, cdt::MAX_SEEDS);
     if !(h.is_finite() && h > 0.0) {
         return (lattice, whole);
     }
-    // The points taken so far, by cell of a grid a side wide: every point nearer than the gap
-    // is in the cell of the seed or a neighbour.
-    let cell = |p: Vec3| [p.x, p.y, p.z].map(|x| (x / h).floor() as i64);
-    let mut taken: crate::hash::BitsMap<[i64; 3], Vec<Vec3>> = crate::hash::BitsMap::default();
+    let graded = size_at.map(|f| graded_lattices(s, bbox, h, polys, fast, fixed, f));
+    let (finer, floor) = graded.map_or((Vec::new(), None), |g| (g.lattices, Some(g.floor)));
+    let step = finer.first().map_or(h, |(side, _)| *side);
+    // The points taken so far, by cell of grids of sides `step`, 2 `step`, 4 `step`... up to
+    // `h`: every point nearer than a gap is in the cell of the seed or a neighbour, on the level
+    // whose side is at least the gap.
+    let levels = (det::log2(h / step).ceil().max(0.0) as usize).min(30) + 1;
+    let side = |l: usize| step * det::powi(2.0, i32::try_from(l).unwrap_or(30));
+    let cell = |p: Vec3, l: usize| [p.x, p.y, p.z].map(|x| (x / side(l)).floor() as i64);
+    let level = |gap: f64| (0..levels).find(|&l| side(l) >= gap).unwrap_or(levels - 1);
+    let mut taken: Vec<crate::hash::BitsMap<[i64; 3], Vec<Vec3>>> =
+        (0..levels).map(|_| crate::hash::BitsMap::default()).collect();
+    let put = |taken: &mut Vec<crate::hash::BitsMap<[i64; 3], Vec<Vec3>>>, p: Vec3| {
+        for (l, map) in taken.iter_mut().enumerate() {
+            map.entry(cell(p, l)).or_default().push(p);
+        }
+    };
+    let near = |taken: &[crate::hash::BitsMap<[i64; 3], Vec<Vec3>>], p: Vec3, gap: f64| {
+        let l = level(gap);
+        let [x, y, z] = cell(p, l);
+        taken.get(l).is_some_and(|map| {
+            (-1..=1).any(|i| {
+                (-1..=1).any(|j| {
+                    (-1..=1).any(|k| {
+                        map.get(&[x + i, y + j, z + k])
+                            .is_some_and(|ps| ps.iter().any(|o| o.dist(p) < gap))
+                    })
+                })
+            })
+        })
+    };
     for p in fixed {
-        taken.entry(cell(*p)).or_default().push(*p);
+        put(&mut taken, *p);
     }
     let mut seeds = Vec::new();
-    for q in lattice {
+    for q in finer.into_iter().flat_map(|(_, l)| l).chain(lattice) {
         let Some((p, _, _)) = s.derivs(q[0], q[1]).map(crate::vec::k3) else {
             continue;
         };
+        // A seed nearer than the least side asked round `p` is nearer than the side asked at
+        // `p`: no need to ask.
+        if let Some(least) = floor.as_ref().and_then(|f| f.least(p))
+            && near(&taken, p, SEED_GAP * least)
+        {
+            continue;
+        }
         let gap = SEED_GAP * size::local(h, size_at, p);
-        let [x, y, z] = cell(p);
-        let crowded = (-1..=1).any(|i| {
-            (-1..=1).any(|j| {
-                (-1..=1).any(|k| {
-                    taken
-                        .get(&[x + i, y + j, z + k])
-                        .is_some_and(|ps| ps.iter().any(|o| o.dist(p) < gap))
-                })
-            })
-        });
-        if !crowded {
-            taken.entry([x, y, z]).or_default().push(p);
+        if !near(&taken, p, gap) {
+            put(&mut taken, p);
             seeds.push(q);
         }
     }
     (seeds, whole)
+}
+
+/// How finely [`graded_lattices`] looks at a face's sizes: lattice sides of `h` over this, or
+/// of [`MOST_SIZE_PROBES`] points over the face's box, whichever is coarser.
+const SIZE_PROBES: f64 = 16.0;
+
+/// The most points [`graded_lattices`] looks at a face's sizes at, about.
+const MOST_SIZE_PROBES: f64 = 4096.0;
+
+/// The finer lattices of a face whose size function asks for less than its side `h` somewhere,
+/// finest first: the face is looked at on a lattice of side `h /` [`SIZE_PROBES`] or coarser
+/// ([`MOST_SIZE_PROBES`]), and at its boundary nodes, and for each side from the least asked, doubled while it is less than `h`,
+/// a lattice of that side is laid over the part of the face (a box in (u, v)) that asks for no
+/// more than twice it. A lattice of more than [`MAX_SIZED_REFINE`] points is left out: the next coarser one
+/// and refinement fill its part. With the least side asked round each looked-at point.
+fn graded_lattices(
+    s: &EvalSurface,
+    bbox: [(f64, f64); 2],
+    h: f64,
+    polys: &[&[[f64; 2]]],
+    fast: [f64; 2],
+    fixed: &[Vec3],
+    size_at: size::SizeAt<'_>,
+) -> Graded {
+    let area = (bbox[0].1 - bbox[0].0).abs() * fast[0] * (bbox[1].1 - bbox[1].0).abs() * fast[1];
+    let probe_side = (h / SIZE_PROBES).max((area / MOST_SIZE_PROBES).sqrt());
+    let mut floor = Floor { side: probe_side, cells: crate::hash::BitsMap::default() };
+    let mut probes: Vec<([f64; 2], f64)> = Vec::new();
+    for q in cdt::lattice(bbox, [probe_side / fast[0], probe_side / fast[1]], polys, fast) {
+        if let Some((p, _, _)) = s.derivs(q[0], q[1]).map(crate::vec::k3) {
+            let asked = size::local(h, Some(size_at), p);
+            floor.note(p, asked);
+            probes.push((q, asked));
+        }
+    }
+    let mut least = probes.iter().map(|(_, a)| *a).fold(h, f64::min);
+    for p in fixed {
+        let asked = size::local(h, Some(size_at), *p);
+        floor.note(*p, asked);
+        least = least.min(asked);
+    }
+    let mut lattices = Vec::new();
+    let mut side = least;
+    while side < h && side > 0.0 && side.is_finite() {
+        // The part of the face asking for at most twice this side, a probe's side wider all round.
+        let mut part: Option<[(f64, f64); 2]> = None;
+        for (q, asked) in &probes {
+            if *asked <= 2.0 * side {
+                let b = part.get_or_insert([(q[0], q[0]), (q[1], q[1])]);
+                b[0] = (b[0].0.min(q[0]), b[0].1.max(q[0]));
+                b[1] = (b[1].0.min(q[1]), b[1].1.max(q[1]));
+            }
+        }
+        let grow = [probe_side / fast[0], probe_side / fast[1]];
+        let part = part.map(|b| {
+            [
+                ((b[0].0 - grow[0]).max(bbox[0].0), (b[0].1 + grow[0]).min(bbox[0].1)),
+                ((b[1].0 - grow[1]).max(bbox[1].0), (b[1].1 + grow[1]).min(bbox[1].1)),
+            ]
+        });
+        // A side asked only at the boundary nodes: the whole face.
+        let part = part.unwrap_or(bbox);
+        let (lattice, whole) = cdt::lattice_scanned(part, [side / fast[0], side / fast[1]], polys, fast, MAX_SIZED_REFINE);
+        if whole {
+            lattices.push((side, lattice));
+        }
+        side *= 2.0;
+    }
+    Graded { lattices, floor }
+}
+
+/// A face's finer lattices, finest first, each with its side ([`graded_lattices`]), and the
+/// least side asked round each point.
+struct Graded {
+    lattices: Vec<(f64, Vec<[f64; 2]>)>,
+    floor: Floor,
+}
+
+/// The least side asked in each cell of a grid in 3D, of the sides asked at the points looked at.
+struct Floor {
+    side: f64,
+    cells: crate::hash::BitsMap<[i64; 3], f64>,
+}
+
+impl Floor {
+    fn cell(&self, p: Vec3) -> [i64; 3] {
+        [p.x, p.y, p.z].map(|x| (x / self.side).floor() as i64)
+    }
+
+    fn note(&mut self, p: Vec3, asked: f64) {
+        let c = self.cell(p);
+        let least = self.cells.entry(c).or_insert(asked);
+        *least = least.min(asked);
+    }
+
+    /// The least side asked at the points looked at in the cells round `p`: `None` where none
+    /// was looked at.
+    fn least(&self, p: Vec3) -> Option<f64> {
+        let [x, y, z] = self.cell(p);
+        let mut least: Option<f64> = None;
+        for i in -1..=1 {
+            for j in -1..=1 {
+                for k in -1..=1 {
+                    if let Some(&a) = self.cells.get(&[x + i, y + j, z + k]) {
+                        least = Some(least.map_or(a, |l| l.min(a)));
+                    }
+                }
+            }
+        }
+        least
+    }
 }
 
 /// One face: boundary loops in 3D (shared edge nodes) to parameters and triangles.
@@ -3996,7 +4204,7 @@ fn plan_face(
                 .flatten()
                 .collect();
             if !far.is_empty() {
-                return Ok(Planned::Split(far));
+                return Ok(Planned::Split(far, 0));
             }
         }
         let (mut nodes, mut pos): (Vec<[f64; 2]>, Vec<Vec3>) = (uvs.clone(), fixed.clone());
@@ -4078,7 +4286,8 @@ fn plan_face(
             turn: rules.turn,
             scale: fast,
         };
-        let meshed = cdt::mesh(&muv, &mranges, &seeds, &sag, shape.size_at, MAX_MESH_REFINE)
+        let most = if shape.size_at.is_some() { MAX_SIZED_REFINE } else { MAX_MESH_REFINE };
+        let meshed = cdt::mesh(&muv, &mranges, &seeds, &sag, shape.size_at, most)
             .ok_or_else(|| fail("boundary crosses itself"))?;
         let mut limits: Vec<crate::ShapeLimit> = Vec::new();
         if !whole {
@@ -4152,7 +4361,7 @@ fn plan_face(
             tol,
             h,
             size_at: shape.size_at,
-            budget: MAX_MESH_REFINE.saturating_sub(meshed.extra.len()),
+            budget: most.saturating_sub(meshed.extra.len()),
             whole: whole_sides,
             project: &project,
         };
@@ -4179,7 +4388,7 @@ fn plan_face(
                         })
                     })
                     .collect();
-                return Ok(Planned::Split(sides));
+                return Ok(Planned::Split(sides, tris.len()));
             }
             shape::Shaped::Done(more) => {
                 for l in more {

@@ -6643,6 +6643,118 @@ fn dome_desktop_panel_exposes_its_height_editor() {
     }
 }
 
+/// Image Relief (#26741): the dialog asks for a PNG before OK, takes one from Choose Image…, makes
+/// "<body> Relief" on the picked face, and an edit that picks no new file keeps the saved image.
+/// A relief on that relief's mesh body changes it, and is edited on it.
+#[test]
+fn image_relief_dialog_chooses_its_image_and_an_edit_keeps_it() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0],"body_name":"Block"})).unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(8, 8, image::Luma([255u8]))).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let path = crate::scenario::image_file(png.get_ref());
+    let asked: std::rc::Rc<std::cell::RefCell<Vec<Vec<String>>>> = Default::default();
+    let (log, answer) = (asked.clone(), path.clone());
+    h.app.services.pick_open = Some(Box::new(move |extensions| {
+        log.borrow_mut().push(extensions.iter().flat_map(|f| f.extensions.clone()).collect());
+        Box::pin(std::future::ready(Some(answer.clone())))
+    }));
+    h.app.start("mesh.image_relief");
+    h.frames(4);
+    let point = Vec3::new(10.0, 10.0, 10.0);
+    let index = crate::open_meshing::session_world(&h.app.session).body("Block").unwrap().body.face_at_point(point).unwrap().unwrap();
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Face { body: "Block".into(), index, point }];
+    let refused = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert!(refused.contains("PNG"), "{refused}");
+    h.frames(3);
+    assert!(!h.app.preview.effective_replaced().iter().any(|b| b == "Block"), "no relief shown yet: the body shows");
+    h.step(&json!({"click":{"handle":"dialog:action:image_choose"}})).unwrap();
+    h.frames(3);
+    assert_eq!(*asked.borrow(), vec![["png", "jpg", "jpeg"].map(String::from).to_vec()], "the picker asks for a PNG or JPEG");
+    let [(command, params)]: [(String, Value); 1] = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().try_into().unwrap();
+    assert_eq!(command, "mesh.image_relief");
+    assert_eq!((&params["path"], &params["mapping"], &params["width"]), (&json!(path), &json!("wrap"), &json!("30 mm")));
+    // The body is hidden from the first preview that shows the relief (an engraved one is
+    // inside it), and on OK; before that (no image yet, nothing to preview) it shows.
+    for _ in 0..20 {
+        h.app.preview.wait_for_worker();
+        h.frames(2);
+        if h.app.preview.active {
+            break;
+        }
+    }
+    assert!(h.app.preview.effective_replaced().iter().any(|b| b == "Block"), "the preview hides the body");
+    assert_eq!(params["hide_body"], json!(true));
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.frames(10);
+    assert!(h.app.dialog.is_none());
+    assert!(h.app.session.model.state().body("Block Relief").is_some_and(|b| b.body.is_mesh()));
+    assert!(h.app.session.visibility.hidden_bodies.iter().any(|b| b == "Block"), "OK hides the body");
+    let relief =
+        |h: &Harness| match h.app.session.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::ImageRelief { .. })).map(|f| (f.id, &f.kind)) {
+            Some((id, FeatureKind::ImageRelief { image, height, .. })) => (id, image.hash.clone(), height.to_string()),
+            _ => panic!("no Image Relief"),
+        };
+    let (id, hash, height) = relief(&h);
+    assert_eq!(height, "1 mm");
+    h.app.edit_feature(id);
+    h.frames(4);
+    let d = h.app.dialog.as_mut().unwrap();
+    assert!(d.editing.is_some());
+    let Kind::ImageRelief { image, height, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    assert!(image.is_empty(), "an edit starts with the saved image");
+    *height = "2 mm".into();
+    // Only the controls shown are sent: two levels or the threshold, and no base offset for tiles.
+    let sent = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"].clone();
+    let p = sent(&h);
+    assert_eq!((&p["black"], &p["white"], &p["base"], p.get("threshold")), (&json!("0"), &json!("100"), &json!("0 mm"), None));
+    if let Kind::ImageRelief { two_tones, tile, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        (*two_tones, *tile) = (true, true);
+    }
+    let p = sent(&h);
+    assert_eq!((&p["threshold"], p.get("black"), p.get("white"), p.get("base")), (&json!("50"), None, None, None));
+    if let Kind::ImageRelief { tile, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        *tile = false;
+    }
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.frames(10);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(relief(&h), (id, hash, "2 mm".to_string()), "the edit keeps its image");
+    h.app.edit_feature(id);
+    h.frames(4);
+    assert!(
+        matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::ImageRelief { two_tones: true, threshold, .. } if threshold == "50"),
+        "the threshold is shown again"
+    );
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(3);
+    // Cancel shows the body again: the relief made before hid it, and the edit leaves it so.
+    h.app.run("browser.visibility", json!({"items":["Block"],"visible":true})).unwrap();
+    h.app.edit_feature(id);
+    h.frames(4);
+    for _ in 0..20 {
+        h.app.preview.wait_for_worker();
+        h.frames(2);
+        if h.app.preview.active {
+            break;
+        }
+    }
+    assert!(h.app.preview.effective_replaced().iter().any(|b| b == "Block"), "the edit's preview hides the body");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(3);
+    assert!(h.app.dialog.is_none());
+    assert!(!h.app.preview.effective_replaced().iter().any(|b| b == "Block"), "Cancel shows the body");
+    assert!(!h.app.session.visibility.hidden_bodies.iter().any(|b| b == "Block"));
+    // A relief on the relief's own mesh body, centred on a side that body shares with the box,
+    // changes that body: an edit finds the centre on it, not on the box.
+    let made = h.app.run("mesh.image_relief", json!({"face":[20,10,5],"body":"Block Relief","path":path,"width":4,"resolution":0.5})).unwrap();
+    h.app.edit_feature(made["feature"].as_u64().unwrap());
+    h.frames(4);
+    let items = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+    assert!(matches!(items.as_slice(), [Sel::Face { body, .. }] if body == "Block Relief"), "{items:?}");
+}
+
 #[test]
 fn escape_cancels_blend_dialogs_while_typing_without_applying() {
     for (command, field) in [("solid.fillet", "Radius"), ("solid.chamfer", "Distance")] {
