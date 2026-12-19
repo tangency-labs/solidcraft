@@ -2850,6 +2850,39 @@ fn a_small_arc_far_from_the_origin_extends_ruled_along_its_generator() {
     }
 }
 
+/// Ruled's bound holds against the construction with the rows' largest end weight ratio
+/// itself, not only with that ratio as one division rounds it. Two straight rational rows,
+/// homogeneous `x` from -1 to 0 and weights 0.15 to 0.14, continued Ruled by `e / h = 1e8`: with
+/// the exact ratio 15 / 14 the weight stays 0.14 and each row ends at `x = 1e8 / 0.14`. The
+/// ratio's rounding leaves a weight leg of 2.8e-17, which `1e8` carries to 2.8e-9 of the
+/// weight and 14.16 of `x`; the bound with that rounding counted is 14.161009, without it 6.3.
+#[test]
+fn ruled_bounds_the_rounding_of_its_weight_ratio() {
+    let s = spline(
+        &[
+            vec![[-1.0, 0.0, 0.0, 0.15], [-1.0, 0.0, 0.15, 0.15]],
+            vec![[0.0, 0.0, 0.0, 0.14], [0.0, 0.0, 0.14, 0.14]],
+        ],
+        1,
+        1,
+        &[0.0, 0.0, 1.0, 1.0],
+        &[0.0, 0.0, 1.0, 1.0],
+        true,
+    );
+    let SurfaceKind::BSpline(b) = s.kind() else {
+        panic!()
+    };
+    let net = b.gw_nurb().unwrap().clone();
+    let grown = Local::of(&net, BoxSide::UMax).unwrap().ruled(1e8).unwrap();
+    let bound = grown.bound();
+    for (row, z) in grown.rows.iter().zip([0.0, 1.0]) {
+        let h = row.last().unwrap();
+        let at = Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+        let off = (at - Vec3::new(1e8 / 0.14, 0.0, z)).length();
+        assert!(off > 1.0 && off <= bound, "{off} {bound}");
+    }
+}
+
 /// No knot of `s` repeated past its degree plus one, in either direction (the knot fixup
 /// merges a span shorter than the ends' scaled zero onto its neighbour).
 fn knots_well_formed(s: &BSplineSurface) -> bool {
