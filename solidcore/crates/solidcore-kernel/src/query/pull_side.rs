@@ -119,7 +119,7 @@ pub enum Shape {
 }
 
 /// What keeps a face from pulling free along the pull, where [`faces_on_side`] looks: a plane
-/// square to the pull, and a cylinder whose axis is square to it.
+/// square to the pull, and a cylinder whose axis is square to it or at a slant to it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Catch {
     /// Nothing found.
@@ -131,8 +131,8 @@ pub enum Catch {
     /// from the face's point nearest its plane's recorded point: a face only partly over
     /// material can be missed.
     Overhang,
-    /// A cylinder whose axis is square to the pull, with the material outside it: a hole or an
-    /// inside round across the pull.
+    /// A cylinder whose axis is square to the pull or at a slant to it, with the material
+    /// outside it: a hole or an inside round not square to the parting plane.
     Hole,
     /// An outside cylinder whose axis is square to the pull (a boss, a lug) with part of it
     /// facing straight back at the plane: the point of its surface whose normal is against the
@@ -171,7 +171,8 @@ pub struct FaceFacts {
     /// `None` for any other surface, and when the kernel gives no box for the body.
     pub plane: Option<usize>,
     /// A cylinder tangent to two parallel planes on opposite sides of it that it meets along
-    /// edges: a full-round end, not a corner round between two faces at an angle.
+    /// edges, itself or with the other pieces of its surface (a round split at its seam): a
+    /// full-round end, not a corner round between two faces at an angle.
     pub full_round: bool,
 }
 
@@ -706,6 +707,30 @@ fn across_the_pull(
     )
 }
 
+/// For face `f` on the cylinder (`origin`, `axis`) whose axis runs at a slant to the pull (neither
+/// along nor square to it): a hole or an inside round ([`Catch::Hole`], the material outside it),
+/// else nothing found.
+fn slanted_hole(
+    k: &mut Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    (origin, axis): (Point3, Vec3),
+) -> Result<Catch> {
+    let Some(axis) = unit(axis) else {
+        return Ok(Catch::Free);
+    };
+    let Some((at, normal)) = normal_near(k, b, f, origin)? else {
+        return Ok(Catch::Free);
+    };
+    let off = at - origin;
+    let out = off - axis * off.dot(axis);
+    Ok(if normal.dot(out) < 0.0 {
+        Catch::Hole
+    } else {
+        Catch::Free
+    })
+}
+
 /// The facts about each face of `faces` (the body's faces in the record's order) against
 /// `pull`, in that order ([`FaceFacts`]).
 ///
@@ -759,6 +784,9 @@ pub fn faces_on_side(
                 axis,
                 radius,
             }) if across(axis, p) => across_the_pull(k, b, face.face, (origin, axis, radius), p)?,
+            Some(&Analytic::Cylinder { origin, axis, .. }) if !along(axis, p) => {
+                slanted_hole(k, b, face.face, (origin, axis))?
+            }
             _ => Catch::Free,
         };
         let mut tangents = Vec::new();
@@ -790,7 +818,63 @@ pub fn faces_on_side(
             full_round,
         });
     }
+    // A round the kernel keeps in pieces (a cylinder split at its seam) meets each of its ends
+    // with another piece: whether it is a full round is read over all of them.
+    if let Some(region) = region.as_ref() {
+        let tangents: Vec<Vec<Tangent>> = out.iter().map(|f| f.tangent.clone()).collect();
+        for (i, facts) in out.iter_mut().enumerate() {
+            k.check_cancelled(OP)?;
+            let Some(Some(a @ Analytic::Cylinder { .. })) = surfaces.get(i) else {
+                continue;
+            };
+            if facts.full_round {
+                continue;
+            }
+            // the other faces on its cylinder that it meets along an edge (its seam); a
+            // surface `same_surface` refuses (a number not finite, a zero axis) is no piece of it
+            let mut pieces = Vec::new();
+            for (j, other) in surfaces.iter().enumerate() {
+                let same = j != i
+                    && matches!(other, Some(b @ Analytic::Cylinder { .. }) if matches!(same_surface(a, b, plane_tol, region), Ok(true)));
+                if let (true, Some(fi), Some(fj)) = (same, faces.get(i), faces.get(j)) {
+                    if share_an_edge(b, fi.face, fj.face)? {
+                        pieces.push(j);
+                    }
+                }
+            }
+            if !pieces.is_empty() {
+                facts.full_round = full_round_in_pieces(&surfaces, i, &pieces, &tangents);
+            }
+        }
+    }
     Ok(out)
+}
+
+/// Whether face `k` of `surfaces` is a full-round end ([`full_round`]) with its round taken
+/// whole: over the planes face `k` or another piece of its surface (`pieces`, the other faces
+/// on the same cylinder, as the kernel keeps a round split at its seam) meets along an edge,
+/// each face's tangents read from `tangents`.
+fn full_round_in_pieces(
+    surfaces: &[Option<Analytic>],
+    k: usize,
+    pieces: &[usize],
+    tangents: &[Vec<Tangent>],
+) -> bool {
+    let mut kept: Vec<Option<Analytic>> = vec![None; surfaces.len()];
+    for &p in pieces.iter().chain(std::iter::once(&k)) {
+        let Some(t) = tangents.get(p) else {
+            continue;
+        };
+        for (slot, met) in kept.iter_mut().zip(met(surfaces, p, t)) {
+            if met.is_some() {
+                *slot = met;
+            }
+        }
+    }
+    if let (Some(slot), Some(own)) = (kept.get_mut(k), surfaces.get(k)) {
+        *slot = *own;
+    }
+    full_round(&kept, k)
 }
 
 #[cfg(test)]
@@ -1078,6 +1162,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(groups, vec![None, Some(1), None]);
+    }
+
+    /// A round kept in two pieces (split at its seam), each meeting one of two opposite planes:
+    /// neither piece alone is a full round, both are with the other piece's plane.
+    #[test]
+    fn a_round_in_two_pieces_is_a_full_round_over_both() {
+        let surfaces = vec![
+            Some(cylinder([0.0, 0.0, 10.0], [0.0, 1.0, 0.0], 20.0)),
+            Some(cylinder([0.0, 0.0, 10.0], [0.0, 1.0, 0.0], 20.0)),
+            Some(plane([1.0, 0.0, 0.0], [20.0, 0.0, 0.0])),
+            Some(plane([-1.0, 0.0, 0.0], [-20.0, 0.0, 0.0])),
+        ];
+        let meets = |face| {
+            vec![Tangent {
+                face,
+                shares_edge: true,
+            }]
+        };
+        let tangents = vec![meets(2), meets(3), Vec::new(), Vec::new()];
+        assert!(!full_round(&met(&surfaces, 0, &tangents[0]), 0));
+        assert!(!full_round(&met(&surfaces, 1, &tangents[1]), 1));
+        assert!(full_round_in_pieces(&surfaces, 0, &[1], &tangents));
+        assert!(full_round_in_pieces(&surfaces, 1, &[0], &tangents));
+        // a piece meeting no plane adds none
+        let lone = vec![meets(2), Vec::new(), Vec::new(), Vec::new()];
+        assert!(!full_round_in_pieces(&surfaces, 0, &[1], &lone));
     }
 
     /// A full-round end only between planes it meets along an edge: a quarter round between

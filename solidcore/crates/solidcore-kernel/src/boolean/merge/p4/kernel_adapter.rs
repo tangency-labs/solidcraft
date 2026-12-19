@@ -1291,6 +1291,10 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         Ok(self.merge.intersector.vertices.mapped_primary())
     }
 
+    fn approx_tol_3d(&self) -> f64 {
+        self.intersector.this_approx_tol_3d()
+    }
+
     fn common_edges(&self, primary: &Brep, _other: &Brep) -> Result<(Vec<EdgeId>, Vec<EdgeId>)> {
         Ok(self
             .merge
