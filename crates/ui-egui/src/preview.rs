@@ -4456,6 +4456,55 @@ mod tests {
         assert_eq!(bodies(&h), 2, "the box and its copy, apart");
     }
 
+    /// #34433: the note OK leaves under the Mirror's Operation row is read whole in the smallest
+    /// window the app allows (960 × 600) and in a smaller one, with floating and with compact
+    /// panels. There the form is taller than the room the card has, so it scrolls, and the note
+    /// came in under the fold with its last line cut off by the footer's OK and Cancel. It now
+    /// scrolls into view as it appears, as a refusal does (#8454).
+    #[test]
+    fn a_mirror_ok_note_is_in_view_in_the_smallest_window() {
+        use crate::scenario::{Harness, count_of, rect_of};
+        use solidcraft_engine::Sel;
+        let mut scrolled = 0;
+        for layout in ["floating", "compact"] {
+            for (width, height) in [(960.0_f32, 600.0_f32), (800.0, 520.0)] {
+                let case = format!("{layout} {width}x{height}");
+                let mut h = Harness::new();
+                h.call("ui.set", json!({"layout": layout}));
+                h.call("ui.resize", json!({"width": width, "height": height}));
+                h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+                let face = crate::dialogs::face_sel(&h.app.session, Vec3::new(10.0, 5.0, 5.0)).unwrap();
+                let Sel::Face { body, .. } = &face else { panic!("{case}: the box's side face: {face:?}") };
+                let body = body.clone();
+                h.app.start("solid.mirror");
+                h.frames(2);
+                // The box and its own face picked and OK pressed before the preview came in: OK
+                // sets the row to Join and keeps the window open with the note.
+                let mut d = h.app.dialog.take().unwrap();
+                d.inputs[0].items = vec![Sel::Body { name: body }];
+                d.inputs[1].items = vec![face];
+                d.confirm = true;
+                h.app.dialog = Some(d);
+                h.frame();
+                // The form's scroll runs over a few frames.
+                h.frames(30);
+                let note = h.app.dialog.as_ref().and_then(|d| mirror_ok_note(&h.app, d));
+                assert_eq!(note, Some(tr!("ui.mirror_ok_joins")), "{case}: the window stays open and says why");
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+                let card = h.app.viewport.dialog_rect.unwrap_or_else(|| panic!("{case}: the dialog is drawn"));
+                assert!(screen.expand(1.0).contains_rect(card), "{case}: the card {card:?} is in the window");
+                let view = rect_of("dialog:body:viewport").unwrap_or_else(|| panic!("{case}: the form's viewport"));
+                let shown = rect_of("dialog:mirror_operation_set").unwrap_or_else(|| panic!("{case}: the note is drawn"));
+                assert!(view.expand(0.5).contains_rect(shown), "{case}: the whole note {shown:?} is in the form's view {view:?}, above its footer");
+                let content = count_of("dialog:body:content_height").unwrap_or(0.0);
+                if content > f64::from(view.height()) + 0.5 {
+                    scrolled += 1;
+                }
+            }
+        }
+        assert!(scrolled > 0, "in at least one of these windows the form is taller than its room and scrolls");
+    }
+
     /// #17154: the preview of a point along a path in a moved component marks where the point
     /// lands in the view, not where it lies in the component's own frame.
     #[test]

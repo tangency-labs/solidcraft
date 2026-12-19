@@ -2122,9 +2122,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                     d.extra.insert("combine".into(), json!(selected == 1));
                     crate::preview::mirror_operation_picked(app, d);
                 }
-                // OK set the operation the row now shows (#34433): say why before the next OK.
+                // OK set the operation the row now shows (#34433): say why before the next OK, in
+                // view even when the form scrolls in a short window.
                 if let Some(note) = crate::preview::mirror_ok_note(app, d) {
-                    render(host, [Field::hint("mirror_operation_set", note)]);
+                    host.note([Field::hint("mirror_operation_set", note).target("dialog:mirror_operation_set")]);
                 }
             }
         }

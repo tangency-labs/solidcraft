@@ -53,6 +53,11 @@ impl ToolBody for DesktopToolBody<'_> {
         }
     }
 
+    fn note<'a>(&mut self, fields: impl IntoIterator<Item = Field<'a>>) {
+        let rect = crate::tool_form::render_region(self.ui, fields);
+        reveal_new_note(self.ui, rect);
+    }
+
     fn hold_picks(&mut self, picks: PickSlots) -> Option<PickSlots> {
         self.picks = Some(picks);
         None
@@ -195,6 +200,22 @@ fn paint_highlight<R>(ui: &mut egui::Ui, label: &str, show: impl FnOnce(&mut egu
     ui.painter().set(background, egui::Shape::rect_filled(rect, t.radius_sm, t.hover));
     solidcraft_ui_registry::publish_rect(&format!("dialog:lit:{label}"), rect);
     result
+}
+
+/// Where the pass a form last drew its note ([`ToolBody::note`]) is kept.
+pub(crate) const NOTE_SHOWN: &str = "sc_dialog_note_shown";
+
+/// A note at `rect` that was not drawn on the pass before is new: the form scrolls it into view
+/// once, as it does a refusal or a pick field's note (#10428). Drawn on every pass after, it stays
+/// where the user scrolls it.
+fn reveal_new_note(ui: &mut egui::Ui, rect: egui::Rect) {
+    let id = egui::Id::unique(NOTE_SHOWN);
+    let pass = ui.ctx().cumulative_pass_nr();
+    let shown_before = ui.data(|m| m.get_temp::<u64>(id)).is_some_and(|last| last.saturating_add(1) >= pass);
+    if !shown_before {
+        ui.scroll_to_rect(rect, None);
+    }
+    ui.data_mut(|m| m.insert_temp(id, pass));
 }
 
 pub(crate) fn desktop_fields<R>(ui: &mut egui::Ui, show: impl FnOnce(&mut DesktopToolBody<'_>) -> R) -> R {
