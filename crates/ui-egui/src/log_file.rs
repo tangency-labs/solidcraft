@@ -240,7 +240,9 @@ pub fn rotate(dir: &Path) {
     moved.reverse();
     for (k, ((from, temp), moved)) in survivors.iter().zip(&temps).zip(&moved).enumerate() {
         let to = dir.join(previous_name(k + 2));
-        if *moved && (to.exists() || fs::rename(temp, &to).is_err()) {
+        // Not placed: back to its own place, unless a newer one took it. It then waits under its
+        // temporary name for the next start (`rescue_interrupted`).
+        if *moved && (to.exists() || fs::rename(temp, &to).is_err()) && !from.exists() {
             let _ = fs::rename(temp, from);
         }
     }
