@@ -5229,6 +5229,183 @@ fn a_round_wider_than_an_arched_wall_rolls_on_its_curved_top_edge() {
     );
 }
 
+/// The centre of the ball of radius `r` at the foot of [`arched_l`] whose wall contact or edge
+/// contact is at the arch's parameter `s`: where the arch is at least `2 + r` high there, the
+/// ball touches the wall's inner face x = 2 below it, its centre `(2 + r, Y(s), 2 + r)`; where it
+/// is lower, the ball rides the arch's edge instead ([`arch_ball`]). The two agree where the arch
+/// is `2 + r` high.
+fn dip_ball(z0: f64, bump: f64, r: f64, s: f64) -> [f64; 3] {
+    let (y, z, _, _) = arch(z0, bump, s);
+    if z >= 2.0 + r {
+        [2.0 + r, y, 2.0 + r]
+    } else {
+        arch_ball(z0, bump, r, s)
+    }
+}
+
+/// The arch's parameters in (0, 1) where [`arch`] is `h` high, below and above its middle, for
+/// an arch that dips below `h` there (`bump < 0`, `z0 > h > z0 + bump`): bisection of the
+/// height, which falls from `z0` at 0 to `z0 + bump` at the middle.
+fn arch_crossings(z0: f64, bump: f64, h: f64) -> [f64; 2] {
+    let (mut lo, mut hi) = (0.0_f64, 0.5_f64);
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if arch(z0, bump, mid).1 > h {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let s = 0.5 * (lo + hi);
+    [s, 1.0 - s]
+}
+
+/// What the round of radius `r` at the foot of [`arched_l`] adds where the arch dips below the
+/// round's rail on the wall (`2 + r` high) in its middle: over the floor between the wall and
+/// the ball's contact line, the height of the balls' lower envelope above the floor,
+/// `min_s zc - sqrt(r^2 - |(x, y) - (xc, yc)(s)|^2)` over the balls of [`dip_ball`], integrated
+/// by Gauss-Legendre (48 nodes in y on each of the three stretches between the end faces and
+/// the two points where the arch is `2 + r` high, 32 in x). Across the floor x runs as
+/// `xf - r sin t` from the contact line `xf` (where the ball over y touches the floor) to the
+/// wall, so the integrand stays smooth where a ball touches the wall. The minimum is found on a
+/// scan of the balls refined by golden sections.
+fn dip_fill(z0: f64, bump: f64, r: f64) -> f64 {
+    let ball = |s: f64| dip_ball(z0, bump, r, s);
+    // the ball whose centre is over y (yc falls from 20 to 0 as s runs from 0 to 1)
+    let over = |y: f64| {
+        let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            if ball(mid)[1] > y {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+    let height = |x: f64, y: f64| {
+        let low = |s: f64| {
+            let c = ball(s);
+            let d = r * r - (x - c[0]) * (x - c[0]) - (y - c[1]) * (y - c[1]);
+            if d < 0.0 {
+                f64::INFINITY
+            } else {
+                c[2] - d.sqrt()
+            }
+        };
+        let n = 2000_u32;
+        let step = 1.0 / f64::from(n);
+        let best = (0..=n)
+            .map(|i| f64::from(i) * step)
+            .min_by(|a, b| low(*a).total_cmp(&low(*b)))
+            .unwrap();
+        let (mut a, mut b) = ((best - step).max(0.0), (best + step).min(1.0));
+        let g = 0.5 * (5.0_f64.sqrt() - 1.0);
+        for _ in 0..80 {
+            let (c, d) = (b - g * (b - a), a + g * (b - a));
+            if low(c) < low(d) {
+                b = d;
+            } else {
+                a = c;
+            }
+        }
+        low(0.5 * (a + b)) - 2.0
+    };
+    let [s1, s2] = arch_crossings(z0, bump, 2.0 + r);
+    let (y1, y2) = (arch(z0, bump, s2).0, arch(z0, bump, s1).0);
+    let (y_nodes, t_nodes) = (gauss_legendre(48), gauss_legendre(32));
+    let mut total = 0.0;
+    for (a, b) in [(0.0, y1), (y1, y2), (y2, 20.0)] {
+        let (ym, yh) = (0.5 * (a + b), 0.5 * (b - a));
+        for &(ty, wy) in &y_nodes {
+            let y = ym + yh * ty;
+            let xf = ball(over(y))[0];
+            let t_max = ((xf - 2.0) / r).min(1.0).asin();
+            let th = 0.5 * t_max;
+            let mut row = 0.0;
+            for &(tt, wt) in &t_nodes {
+                let t = th * (1.0 + tt);
+                let x = xf - r * t.sin();
+                row += wt * height(x, y) * r * t.cos();
+            }
+            total += wy * yh * th * row;
+        }
+    }
+    total
+}
+
+/// The oracle itself: where the arch stays above the rail (12 high at its ends, 11.5 at its
+/// middle, the rail 11), the round touches the wall all along, and what it adds is the closed
+/// form of a round in a square corner, `r^2 (1 - pi / 4)` times the 20 along y.
+#[test]
+fn the_dip_fill_oracle_is_the_square_corner_s_closed_form() {
+    let r = 9.0;
+    let closed = 20.0 * r * r * (1.0 - PI / 4.0);
+    let fill = dip_fill(12.0, -0.5, r);
+    assert!((fill - closed).abs() < 1e-9 * closed, "{fill} vs {closed}");
+}
+
+/// #16948 (part): a concave round whose rail leaves its face only partway, over a sharp convex
+/// edge whose other face does not carry on as a plane, cylinder or cone (so no wall carried on
+/// trims the round there), rolls on that edge between the two points where the rail reaches
+/// it, as a round wider than its face does all along
+/// (`a_round_wider_than_an_arched_wall_rolls_on_its_curved_top_edge`). The wall of
+/// [`arched_l`] is 12 high at its ends and dips to 10 at its middle ([`arch`] with `bump` -2);
+/// rounded R9 at its foot, the rail on the wall runs 11 high, so it leaves the wall where the
+/// arch is lower than that, between y = 4.59 and 15.41. It was refused (the rail leaves the face
+/// it rolls on). Now the ball touches the wall from each end face to where the arch is 11 high,
+/// and rides the arch's edge between, which stays sharp: an edge between the arch and the round.
+///
+/// The round is built in three pieces, each a face, split at the ball's sections at T1 and T2
+/// (where the arch is 11 high): on the wall from y = 0 to T1, on the edge from T1 to T2, on the
+/// wall from T2 to y = 20. The wall's inner face keeps what lies above the rail where the arch is
+/// higher, two faces, one at each end. So 12 faces: the L's 8, the wall's second piece and the
+/// round's three. 18 vertices: the L's 12 less the foot edge's two ends, the round's end
+/// sections' four ends (11 up the wall, 11 out on the floor), T1 and T2 on the arch's edge, and
+/// the two sections' ends on the floor. 28 edges: the L's 18 less the foot edge, the two end
+/// sections, the rail on the wall in two (each end face to T1 or T2), the rail on the floor in
+/// three, the arch's edge in three (split at T1 and T2) and the two sections: 18 - 28 + 12 = 2.
+///
+/// Valid at every level, one solid, the volume the L's plus [`dip_fill`] within the fit's bound
+/// (the solver's 1e-5 over the round's face of about 20 x 14).
+#[test]
+fn a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there() {
+    fixes();
+    let (z0, bump, r) = (12.0, -2.0, 9.0);
+    let b = arched_l(z0, bump);
+    let before = b.volume(1e-10).unwrap();
+    // the L of `a_round_wider_than_an_arched_wall_rolls_on_its_curved_top_edge`
+    assert_eq!(b.counts().unwrap(), [8, 18, 12]);
+    let e = edge_at(&b, [2.0, 10.0, 2.0]);
+    blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+        .unwrap_or_else(|err| panic!("{err:?}"));
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    assert_eq!(b.solid_count().unwrap(), 1);
+    assert_eq!(b.counts().unwrap(), [12, 28, 18]);
+    // the arch's edge stays an edge at its middle, between the arch and the round: neither of
+    // its faces is a plane
+    let (_, brep) = common::kernel_copy(&b);
+    let (y_mid, z_mid, _, _) = arch(z0, bump, 0.5);
+    let middle = edge_at(&b, [2.0, y_mid, z_mid]);
+    let faces = solidcore::topology::edge::faces(&brep, brep.edge_list()[middle], None).unwrap();
+    assert_eq!(faces.len(), 2, "the arch's edge is an edge of two faces");
+    assert!(
+        faces.iter().all(|&f| !matches!(
+            brep.face(f).unwrap().surface.as_ref().unwrap().kind(),
+            solidcore::surface::surface::SurfaceKind::Plane(_)
+        )),
+        "the arch's edge lies between the arch and the round"
+    );
+    let fill = dip_fill(z0, bump, r);
+    let v = b.volume(1e-10).unwrap();
+    assert!(
+        (v - before - fill).abs() < 20.0 * 14.0 * 1e-5,
+        "volume {v}, the L's {before} and the fill {fill}"
+    );
+}
+
 fn edge_contact_section(r: f64, h: f64) -> f64 {
     let c = (r * r - (r - h) * (r - h)).sqrt();
     r * c - (c * (r - h) + r * r * (c / r).asin()) / 2.0
