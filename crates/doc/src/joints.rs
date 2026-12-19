@@ -2620,6 +2620,7 @@ pub fn flip_of(j: &Joint) -> Mat {
 
 /// Component-space frames stay fixed throughout one solve. Cache their inverses without
 /// regrouping products: reversed joints still invert the value-dependent link as before.
+#[derive(Clone)]
 struct JointFrames {
     a: Mat,
     b: Mat,
@@ -3276,7 +3277,7 @@ fn nearby_pose(tree: &Tree, groups: &[Group], asm: &Assembly, linked: &BTreeSet<
 /// actuator in line with the path of its tip pin) a part's motion vanishes to first order, so the
 /// pose alone counts 0. The tree's count stands where a loop group is over the solver's caps or
 /// the work runs out.
-fn loop_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, dof: &mut BTreeMap<u64, usize>) -> BTreeSet<u64> {
+fn loop_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, dof: &mut BTreeMap<u64, usize>, copies: &[(u64, u64)]) -> BTreeSet<u64> {
     let mut recomputed = BTreeSet::new();
     if closing.len() > MAX_CLOSING {
         return recomputed;
@@ -3318,6 +3319,7 @@ fn loop_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, dof: &m
     }
     let linked_joints: BTreeSet<u64> = asm.links.iter().flat_map(|l| [l.a, l.b]).collect();
     let mut single_loops_cache: Option<Vec<SingleLoop>> = None;
+    let mut locked_cache: Option<BTreeSet<u64>> = None;
     let (mut spent, mut counted) = (0usize, 0usize);
     // A pose nearby, when one differs.
     let near = (!candidates.is_empty()).then(|| nearby_pose(tree, &groups, asm, &linked, vals)).filter(|n| n != vals);
@@ -3360,6 +3362,20 @@ fn loop_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, dof: &m
         let need_fallback =
             full.as_ref().is_none_or(|r| r.values.len() > MAX_LOOP_VALUES) || !incident.is_empty() || path.iter().any(|k| relevant.contains(k));
         if !need_fallback {
+            continue;
+        }
+        // Parts the joints of pair after pair hold to the fixed ones don't move, however large
+        // the loop group they are in.
+        let locked = locked_cache.get_or_insert_with(|| {
+            let locked = locked_occurrences(tree, asm, vals, near.as_ref(), &mut spent, &linked, copies);
+            let followers = copies.iter().map(|&(copy, _)| copy);
+            for held in tree.parent.keys().copied().chain(followers).filter(|o| locked.contains(o)) {
+                dof.insert(held, 0);
+                recomputed.insert(held);
+            }
+            locked
+        });
+        if locked.contains(occ) {
             continue;
         }
         counted += 1;
@@ -3407,6 +3423,91 @@ fn loop_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, dof: &m
         }
     }
     recomputed
+}
+
+/// The occurrences proven unable to move, walking out once from the fixed ones: each next one is
+/// locked when the joints between it and a locked one, alone, leave it no motion (the rank check
+/// of [`free_motion`] on just the two). Pairs with a motion link, joints that disagree, or more
+/// values than a count takes on prove nothing. A component pattern's copy (`copies`: copy, seed)
+/// is held in the tree for placement only: it moves as its seed does, and is locked only with it.
+fn locked_occurrences(
+    tree: &Tree,
+    asm: &Assembly,
+    vals: &Values,
+    near: Option<&Values>,
+    spent: &mut usize,
+    linked: &BTreeSet<(u64, usize)>,
+    copies: &[(u64, u64)],
+) -> BTreeSet<u64> {
+    let mut pairs: BTreeMap<(u64, u64), Vec<u64>> = BTreeMap::new();
+    for (&id, j) in &tree.joints {
+        let (a, b) = (j.a.occurrence, j.b.occurrence);
+        if a != b && tree.frames.contains_key(&id) {
+            // Both ways round, so each side finds the other.
+            pairs.entry((a, b)).or_default().push(id);
+            pairs.entry((b, a)).or_default().push(id);
+        }
+    }
+    let linked_joints: BTreeSet<u64> = asm.links.iter().flat_map(|l| [l.a, l.b]).collect();
+    let mut of_seed: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for &(copy, seed) in copies {
+        of_seed.entry(seed).or_default().push(copy);
+    }
+    let copied: BTreeSet<u64> = copies.iter().map(|&(copy, _)| copy).collect();
+    let mut locked: BTreeSet<u64> = tree.fixed.keys().copied().filter(|o| !copied.contains(o)).collect();
+    let mut queue: Vec<u64> = locked.iter().copied().collect();
+    // Placed once: walking up the tree for each pair grows with the square of a long chain.
+    let placed = tree.place(vals);
+    // A pair has no linked joint, so its counts need none of the design's links.
+    let unlinked = Assembly::default();
+    while let Some(from) = queue.pop() {
+        for &copy in of_seed.get(&from).map(Vec::as_slice).unwrap_or_default() {
+            if locked.insert(copy) {
+                queue.push(copy);
+            }
+        }
+        for (&(_, to), ids) in pairs.range((from, 0)..=(from, u64::MAX)) {
+            if *spent > MAX_LOOP_WORK {
+                return locked;
+            }
+            if locked.contains(&to) || copied.contains(&to) || ids.len() > MAX_LOOPS || ids.iter().any(|id| linked_joints.contains(id)) {
+                continue;
+            }
+            let Some((&first, closers)) = ids.split_first() else { continue };
+            let (Some(joint), Some(&at)) = (tree.joints.get(&first), placed.get(&from)) else { continue };
+            // A pair with nothing to move costs no residual, so each pair counts as one.
+            *spent += 1;
+            // The pair's own values only: the count copies them for every pose.
+            let own = |all: &Values| -> Values { ids.iter().filter_map(|id| Some((*id, all.get(id)?.clone()))).collect() };
+            let (vals, near) = (own(vals), near.map(own));
+            let pair = Tree {
+                joints: ids.iter().filter_map(|id| Some((*id, *tree.joints.get(id)?))).collect(),
+                frames: ids.iter().filter_map(|id| Some((*id, tree.frames.get(id)?.clone()))).collect(),
+                fixed: BTreeMap::from([(from, at)]),
+                parent: BTreeMap::from([(to, (from, first, joint.a.occurrence == from))]),
+                order: vec![to],
+            };
+            let around: BTreeSet<u64> = ids.iter().copied().collect();
+            let values = unknowns(&pair, &around, &unlinked, linked, &Held::new());
+            if values.len() > MAX_LOOP_VALUES {
+                continue;
+            }
+            let scale = loop_scale(&pair, &around, &vals);
+            let mut gaps = Vec::with_capacity(closers.len() * 9);
+            if closure_gaps(&mut PlacementWorkspace::new(&pair), closers, &vals, scale, &mut gaps).is_none() || largest(&gaps) > loose_gap(scale) {
+                continue;
+            }
+            let reach = LoopReach { values, closers: closers.to_vec(), around };
+            // Nothing to move (a rigid joint): where the gaps close, it is held.
+            if reach.values.is_empty()
+                || free_motion(&pair, &unlinked, &vals, near.as_ref(), spent, &reach, scale, Watched::Occurrence(to)) == Some(0)
+            {
+                locked.insert(to);
+                queue.push(to);
+            }
+        }
+    }
+    locked
 }
 
 /// One closing joint's single loop: `(closing_joint, joints_around, unknown_values)`.
@@ -4341,7 +4442,7 @@ fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, 
     }
     if analysis != Analysis::Placement {
         if !closing.is_empty() {
-            let recomputed = loop_dof(&tree, &closing, asm, &vals, &mut dof);
+            let recomputed = loop_dof(&tree, &closing, asm, &vals, &mut dof, &pattern_placed);
             if !pattern_placed.is_empty() {
                 // Reconcile pattern copies and propagate deltas to unrecomputed descendants to a
                 // fixed point so chained copies inherit their seed's final DOF without
@@ -5577,6 +5678,30 @@ mod tests {
             parent: BTreeMap::from([(1, (0, 1, true)), (2, (1, 2, false)), (3, (2, 3, true)), (4, (1, 4, true)), (99, (0, 5, true))]),
             order: vec![1, 2, 3, 4, 99],
         }
+    }
+
+    /// Proving a long rigid chain fixed places each part a bounded number of times and counts
+    /// each pair against the work budget.
+    #[test]
+    fn locking_a_long_rigid_chain_is_linear_and_charged() {
+        let n = 2_000;
+        let mut asm = chain(n, 0.0);
+        // `chain` couples its first joint, and a coupled pair is left to the loop counts.
+        asm.links.clear();
+        for j in &mut asm.joints {
+            (j.kind, j.values, j.limits) = (JointKind::Rigid, Vec::new(), Vec::new());
+            (j.a.occurrence, j.b.occurrence) = (j.id - 1, j.id);
+        }
+        let mut tree = placement_tree(&asm);
+        tree.parent = (1..=n).map(|id| (id, (id - 1, id, true))).collect();
+        tree.order = (1..=n).collect();
+        let mut spent = 0;
+        PLACEMENT_STEPS.with(|steps| steps.set(0));
+        let locked = locked_occurrences(&tree, &asm, &joint_values(&asm), None, &mut spent, &BTreeSet::new(), &[]);
+        assert_eq!(locked.len(), n as usize + 1);
+        let steps = PLACEMENT_STEPS.with(|steps| steps.get());
+        assert!(steps <= 20 * n as usize, "{steps} placement steps");
+        assert!(spent >= n as usize, "{spent}");
     }
 
     /// Shared ancestors are evaluated once, without visiting an unrelated assembly branch.
