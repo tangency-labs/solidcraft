@@ -225,18 +225,20 @@ fn ascii_to_text(bytes: &[u8]) -> String {
 /// Only the first section is looked at: the header is the file's first section, and a file
 /// without one stops at the end of its first.
 fn declared_code_page(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
+    // A group code reads as the ASCII reader reads it: `009` is 9.
+    let group = |code: &[u8]| std::str::from_utf8(code).ok().and_then(|c| c.parse::<i32>().ok());
     let mut lines = bytes.split(|b| *b == b'\n').map(<[u8]>::trim_ascii);
     let (mut page, mut utf8_version) = (None, false);
     while let (Some(code), Some(value)) = (lines.next(), lines.next()) {
-        match (code, value) {
-            (b"0", b"ENDSEC") => break,
-            (b"9", b"$DWGCODEPAGE") => {
-                if let (Some(b"3"), Some(name)) = (lines.next(), lines.next()) {
+        match (group(code), value) {
+            (Some(0), b"ENDSEC") => break,
+            (Some(9), b"$DWGCODEPAGE") => {
+                if let (Some(3), Some(name)) = (lines.next().and_then(group), lines.next()) {
                     page = std::str::from_utf8(name).ok().and_then(code_page);
                 }
             }
-            (b"9", b"$ACADVER") => {
-                if let (Some(b"1"), Some(version)) = (lines.next(), lines.next()) {
+            (Some(9), b"$ACADVER") => {
+                if let (Some(1), Some(version)) = (lines.next().and_then(group), lines.next()) {
                     utf8_version = std::str::from_utf8(version).is_ok_and(strings_are_utf8);
                 }
             }
@@ -424,6 +426,10 @@ pub(crate) mod tests {
         assert!(drawing(&page("AC1015", "DOS437"), b"M\xfcller").contains("M\u{fffd}ller"));
         assert!(drawing("", b"M\xfcller").contains("M\u{fffd}ller"));
         assert!(drawing(&page("AC1015", "ANSI_1252"), "Müller".as_bytes()).contains("Müller"), "UTF-8 stays UTF-8");
+        // Group codes the ASCII reader takes as the same number (`009`, `003`, `001`) read the same here.
+        let padded = |version: &str, page: &str| format!("009\r\n$ACADVER\r\n001\r\n{version}\r\n009\r\n$DWGCODEPAGE\r\n003\r\n{page}\r\n");
+        assert!(drawing(&padded("AC1015", "ANSI_1252"), b"M\xfcller").contains("Müller"), "padded codes, old version");
+        assert!(drawing(&padded("AC1021", "ANSI_1252"), b"M\xfcller").contains("M\u{fffd}ller"), "padded codes, UTF-8 version");
     }
 
     #[test]
