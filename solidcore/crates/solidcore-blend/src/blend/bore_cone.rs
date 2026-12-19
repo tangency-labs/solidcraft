@@ -411,10 +411,37 @@ pub fn plan(
     let Some(loops) = loops_of(b, cyl)? else {
         return Ok(None);
     };
+    // the bore's face may be split along its generators (a seam, or the cut of a bore into
+    // halves): an edge between faces all on the bore's cylinder is no rim
+    let on_bore = |f: FaceId| -> Result<bool> {
+        Ok(
+            match crate::topology::face::p2::surface(b, f)?
+                .and_then(AnalyticSupport::of)
+                .map(|a| a.implicit())
+            {
+                Some(Implicit::Cone {
+                    origin: o,
+                    axis: a,
+                    radius,
+                    tan_angle,
+                }) => {
+                    tan_angle == 0.0
+                        && a.cross(axis).length() <= SAME_AXIS
+                        && (o - origin).cross(axis).length() <= zone
+                        && (radius.abs() - bore).abs() <= zone
+                }
+                _ => false,
+            },
+        )
+    };
     let mut bounding = Vec::new();
     for e in loops.into_iter().flatten() {
         let on = faces_of(b, e)?;
-        if on.len() == 1 && on.contains(&cyl) {
+        let mut all_bore = true;
+        for &f in &on {
+            all_bore &= on_bore(f)?;
+        }
+        if all_bore {
             continue;
         }
         if !bounding.contains(&e) {
