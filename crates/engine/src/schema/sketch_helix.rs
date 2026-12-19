@@ -99,6 +99,10 @@ fn required(schema: &mut Schema) {
                 p.insert("exclusiveMinimum".into(), Value::from(0.0));
             }
         }
+        // The most turns a helix curve has (`solidcraft_kernel::HELIX_CURVE_MAX_TURNS`); the handler refuses more.
+        if let Some(p) = props.get_mut("turns").and_then(Value::as_object_mut) {
+            p.insert("maximum".into(), Value::from(124.0));
+        }
     }
 }
 

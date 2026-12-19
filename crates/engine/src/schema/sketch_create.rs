@@ -1334,6 +1334,7 @@ pub struct ControlKnotsSplineParams {
     #[schemars(with = "SplinePoints")]
     pub points: Option<SplinePoints>,
     /// The degree: 1 to 9.
+    #[schemars(range(min = 1, max = 9))]
     pub degree: u8,
     /// The clamped knot vector: points + degree + 1 non-decreasing numbers, the first and last
     /// degree + 1 equal to the domain's ends, no interior knot repeated more than degree times.

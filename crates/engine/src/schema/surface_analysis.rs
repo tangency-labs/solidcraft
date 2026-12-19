@@ -36,6 +36,7 @@ pub struct AnalysisState {
 #[schemars(deny_unknown_fields)]
 pub struct ZebraParams {
     /// Stripe frequency across the view, including fractional values. Default 12; 1…200.
+    #[schemars(range(min = 1.0, max = 200.0))]
     pub stripes: Option<f64>,
     pub clear: Option<bool>,
 }
@@ -196,7 +197,7 @@ pub struct ContinuityParams {
     pub edges: Option<Vec<EdgePick>>,
     /// Integer stations per edge, 3…257. Default 33.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "f64")]
+    #[schemars(with = "f64", range(min = 3.0, max = 257.0))]
     pub samples: Option<f64>,
     /// Positional tolerance in mm, 0…1e9 exclusive. Default .001.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]

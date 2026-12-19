@@ -276,3 +276,67 @@ fn describes_property(schema: &Value, key: &str, depth: usize) -> bool {
     object.get("properties").and_then(Value::as_object).is_some_and(|p| p.contains_key(key))
         || object.values().any(|v| describes_property(v, key, depth + 1))
 }
+
+/// A number a command refuses outside a range publishes that range in its input schema, so a
+/// client that checks a call against the schema (or an agent that reads it) stops before the
+/// command does. Each row is a parameter whose handler refuses everything outside `min..=max`
+/// (the probes below send one step beyond each end); the schema had left it open (a type's whole
+/// range, or `0` with no top).
+#[test]
+fn a_parameter_the_command_bounds_publishes_the_bounds() {
+    const BOUNDED: &[(&str, &str, f64, f64)] = &[
+        ("sketch.spline.control_knots", "degree", 1.0, 9.0),
+        ("gear.insert", "teeth", 6.0, 1000.0),
+        ("gear.insert", "flank_points", 2.0, 64.0),
+        ("gear.insert", "clearance", 0.0, 0.6),
+        ("gear.insert", "helix_angle", -45.0, 45.0),
+        ("gear.edit", "teeth", 6.0, 1000.0),
+        ("gear.edit", "flank_points", 2.0, 64.0),
+        ("gear.edit", "clearance", 0.0, 0.6),
+        ("gear.edit", "helix_angle", -45.0, 45.0),
+        ("sketch.dimension_tolerance", "count", 2.0, 10000.0),
+        ("sketch.helix", "turns", f64::NEG_INFINITY, 124.0),
+        ("inspect.zebra", "stripes", 1.0, 200.0),
+        ("inspect.continuity", "samples", 3.0, 257.0),
+        ("form.prototype.smooth", "iterations", 1.0, 100.0),
+    ];
+    let mut wrong = Vec::new();
+    for &(id, key, min, max) in BOUNDED {
+        let Some(contract) = command_specs().iter().find(|c| c.id == id).and_then(|c| c.contract) else {
+            wrong.push(format!("`{id}` has no contract"));
+            continue;
+        };
+        let schema = contract.input_schema().to_value();
+        let property = &schema["properties"][key];
+        let got = (property["minimum"].as_f64(), property["maximum"].as_f64());
+        let want = (min.is_finite().then_some(min), Some(max));
+        if got != want {
+            wrong.push(format!("`{id}` `{key}` publishes {got:?}, its handler takes {want:?}: {property}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // The handlers refuse one step beyond either end, whatever the check level says.
+    let mut s = crate::schema::tests::session_at(ParamCheck::Off);
+    for (key, value, why) in [
+        ("teeth", json!(5), "tooth count"),
+        ("teeth", json!(1001), "tooth count"),
+        ("flank_points", json!(1), "flank"),
+        ("flank_points", json!(65), "flank"),
+        ("clearance", json!(-0.01), "clearance"),
+        ("clearance", json!(0.61), "clearance"),
+        ("helix_angle", json!(-46), "helix_angle"),
+        ("helix_angle", json!(46), "helix_angle"),
+    ] {
+        let mut call = json!({"module": 1, "teeth": 12});
+        call[key] = value.clone();
+        let e = s.execute("gear.insert", &call).unwrap_err().to_string();
+        assert!(e.contains(why), "gear.insert {key} {value}: {e}");
+    }
+    s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+    for degree in [0, 10] {
+        let call = json!({"points": [[0, 0], [1, 1], [2, 0], [3, 1]], "degree": degree, "knots": [0, 0, 0, 0, 1, 1, 1, 1]});
+        let e = s.execute("sketch.spline.control_knots", &call).unwrap_err().to_string();
+        assert!(e.contains("`degree` must be a whole number from 1 to 9"), "degree {degree}: {e}");
+    }
+}
