@@ -2,41 +2,41 @@
   "en": {
     "cmd.design_notes.record": "Save Notes",
     "ui.agent_chat_save_notes": "Save notes",
-    "ui.agent_chat_save_notes_tip": "Save the design choices from this conversation in the design, with the time and the parts they changed."
+    "ui.agent_chat_save_notes_tip": "Keep a note in the design each time the Assistant changes it: the time, your request, and the features and parameters it changed."
   },
   "ar": {
     "cmd.design_notes.record": "حفظ الملاحظات",
     "ui.agent_chat_save_notes": "حفظ الملاحظات",
-    "ui.agent_chat_save_notes_tip": "احفظ خيارات التصميم من هذه المحادثة في التصميم، مع الوقت والأجزاء التي غيّرتها."
+    "ui.agent_chat_save_notes_tip": "احتفظ بملاحظة في التصميم كلما غيّره المساعد: الوقت وطلبك والميزات والمعاملات التي غيّرها."
   },
   "de": {
     "cmd.design_notes.record": "Notizen speichern",
     "ui.agent_chat_save_notes": "Notizen speichern",
-    "ui.agent_chat_save_notes_tip": "Die Konstruktionsentscheidungen aus dieser Unterhaltung im Entwurf speichern, mit der Uhrzeit und den Teilen, die sie geändert haben."
+    "ui.agent_chat_save_notes_tip": "Bei jeder Änderung durch den Assistenten eine Notiz im Entwurf speichern: die Uhrzeit, Ihre Anfrage und die geänderten Merkmale und Parameter."
   },
   "he": {
     "cmd.design_notes.record": "שמירת הערות",
     "ui.agent_chat_save_notes": "שמירת הערות",
-    "ui.agent_chat_save_notes_tip": "שמירת החלטות התכנון מהשיחה הזו בתכן, עם השעה והחלקים שהן שינו."
+    "ui.agent_chat_save_notes_tip": "שמירת הערה בתכן בכל פעם שהעוזר משנה אותו: השעה, הבקשה שלך והפיצ'רים והפרמטרים ששונו."
   },
   "ja": {
     "cmd.design_notes.record": "メモを保存",
     "ui.agent_chat_save_notes": "メモを保存",
-    "ui.agent_chat_save_notes_tip": "この会話での設計上の判断を、日時と変更した部分とともにデザインに保存します。"
+    "ui.agent_chat_save_notes_tip": "アシスタントがデザインを変更するたびに、日時、依頼内容、変更したフィーチャーとパラメータをメモとしてデザインに保存します。"
   },
   "ko": {
     "cmd.design_notes.record": "메모 저장",
     "ui.agent_chat_save_notes": "메모 저장",
-    "ui.agent_chat_save_notes_tip": "이 대화에서 내린 설계 결정을 시간과 변경된 부분과 함께 디자인에 저장합니다."
+    "ui.agent_chat_save_notes_tip": "어시스턴트가 디자인을 바꿀 때마다 시간, 요청 내용, 바뀐 피처와 매개변수를 메모로 디자인에 저장합니다."
   },
   "vi": {
     "cmd.design_notes.record": "Lưu ghi chú",
     "ui.agent_chat_save_notes": "Lưu ghi chú",
-    "ui.agent_chat_save_notes_tip": "Lưu các lựa chọn thiết kế từ cuộc trò chuyện này vào bản thiết kế, kèm thời gian và các phần đã thay đổi."
+    "ui.agent_chat_save_notes_tip": "Lưu một ghi chú vào bản thiết kế mỗi khi Trợ lý thay đổi nó: thời gian, yêu cầu của bạn, cùng các tính năng và tham số đã thay đổi."
   },
   "zh": {
     "cmd.design_notes.record": "保存笔记",
     "ui.agent_chat_save_notes": "保存笔记",
-    "ui.agent_chat_save_notes_tip": "将此对话中的设计决定保存到设计中，并附上时间和它们更改的部分。"
+    "ui.agent_chat_save_notes_tip": "每当助手更改设计时，在设计中保存一条笔记：时间、你的请求，以及它更改的特征和参数。"
   }
 }
