@@ -620,18 +620,22 @@ fn bitten_candidates(
                     all_cavity_cylinders = false;
                     break;
                 }
-                let Some(pts) = hull(k, b, g, 1)? else {
-                    all_cavity_cylinders = false;
-                    break;
-                };
-                let goes_below = pts.iter().any(|pt| {
-                    if pt.w != NOW && !(pt.w > 0.0 && pt.w.is_finite()) {
-                        return false;
+                // Witness from the biting cylinder's own trimmed boundary vertices (not only its
+                // surface control hull) that the face extends strictly below the shoulder plane.
+                let mut goes_below = false;
+                for e in face4::edges(b, g, None, false, None)? {
+                    for v in edge::vertices(b, e, None)?.into_iter().flatten() {
+                        let r = b.vertex(v)?;
+                        let z = n.dot(r.point - shoulder.origin);
+                        if z.is_finite() && z <= -(tol + r.tolerance) {
+                            goes_below = true;
+                            break;
+                        }
                     }
-                    let q = pt.to_euclid();
-                    let z = n.dot(q - shoulder.origin);
-                    z.is_finite() && z <= -tol
-                });
+                    if goes_below {
+                        break;
+                    }
+                }
                 if !goes_below {
                     all_cavity_cylinders = false;
                     break;

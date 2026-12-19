@@ -400,7 +400,7 @@ fn prismatic_rail_point(
     u_axis: Vec3,
     v_axis: Vec3,
 ) -> Result<Option<(f64, f64)>> {
-    let Some([(p0, err0), (p1, err1)]) = line_trim(b, e)? else {
+    let Some([(p0, _), (p1, _)]) = line_trim(b, e)? else {
         return Ok(None);
     };
     let tolerance = b.tolerance();
@@ -409,8 +409,10 @@ fn prismatic_rail_point(
     if !len.is_finite() || len <= tolerance {
         return Ok(None);
     }
+    // Gate off-axis drift on body tolerance alone so both endpoints project to the same 2D
+    // section point within `tolerance`.
     let off = (span - axis * span.dot(axis)).length();
-    if !off.is_finite() || off > tolerance + err0 + err1 {
+    if !off.is_finite() || off > tolerance {
         return Ok(None);
     }
     let d0 = p0 - origin;
