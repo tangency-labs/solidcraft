@@ -334,13 +334,16 @@ fn ellipse_back(e: mj::Ellipse) -> Ellipse {
 }
 
 /// The two faces as parallel planes facing each other across material; `None` when they are not.
+/// `reach` is how far each face's points lie from its own plane's point (`a`'s, then `b`'s): the
+/// kernel takes the planes as parallel only when their lean moves the far end of that reach by
+/// no more than its zone tolerance.
 ///
 /// # Errors
 /// [`MidRefused`]: the kernel refuses the faces; always in the stub build.
-pub fn facing_planes(a: &OutwardPlane, b: &OutwardPlane) -> Result<Option<FacingPlanes>> {
+pub fn facing_planes(a: &OutwardPlane, b: &OutwardPlane, reach: [f64; 2]) -> Result<Option<FacingPlanes>> {
     match which(OpKind::Query) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => fp::facing_planes(&plane(a), &plane(b))
+        Which::Solidcore => fp::facing_planes(&plane(a), &plane(b), reach)
             .map(|f| f.map(|f| FacingPlanes { thickness: f.thickness, mid_point: f.mid_point, toward_first: f.toward_first }))
             .map_err(refused),
         #[cfg(not(feature = "solidcore"))]
@@ -349,13 +352,14 @@ pub fn facing_planes(a: &OutwardPlane, b: &OutwardPlane) -> Result<Option<Facing
 }
 
 /// The two faces as drafted planes facing each other across material; `None` when they are not.
+/// `reach` as [`facing_planes`] takes it.
 ///
 /// # Errors
 /// [`MidRefused`]: the kernel refuses the faces; always in the stub build.
-pub fn drafted_planes(a: &OutwardPlane, b: &OutwardPlane) -> Result<Option<DraftedPlanes>> {
+pub fn drafted_planes(a: &OutwardPlane, b: &OutwardPlane, reach: [f64; 2]) -> Result<Option<DraftedPlanes>> {
     match which(OpKind::Query) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => fp::drafted_planes(&plane(a), &plane(b))
+        Which::Solidcore => fp::drafted_planes(&plane(a), &plane(b), reach)
             .map(|d| d.map(|d| DraftedPlanes { draft_degrees: d.draft_degrees, bisector: plane_back(d.bisector), x: d.x, y: d.y }))
             .map_err(refused),
         #[cfg(not(feature = "solidcore"))]
@@ -754,7 +758,7 @@ mod tests {
     fn the_shipped_kernel_answers_the_midsurface_geometry() {
         let bottom = OutwardPlane { point: [0.0; 3], outward: [0.0, 0.0, -1.0] };
         let top = OutwardPlane { point: [0.0, 0.0, 2.0], outward: Z };
-        let facing = facing_planes(&top, &bottom);
+        let facing = facing_planes(&top, &bottom, [10.0; 2]);
         assert!(facing.as_ref().is_ok_and(|f| f.is_some_and(|f| (f.thickness - 2.0).abs() < 1e-12)), "{facing:?}");
         assert_eq!(inset(&top, 0.5), Ok(OutwardPlane { point: [0.0, 0.0, 1.5], outward: Z }));
         assert_eq!(onto_plane(&top, [3.0, 4.0, 9.0]), Ok([3.0, 4.0, 2.0]));
@@ -807,8 +811,8 @@ mod tests {
         let c = CylinderFace { axis_point: [0.0; 3], axis: Z, radius: 1.0, material_toward_axis: true };
         let f = Frame { origin: [0.0; 3], x: X, y: Y };
         let said = |r: Result<()>| r.err().is_some_and(|e| e.words.contains(NO_KERNEL) && !e.stopped);
-        assert!(said(facing_planes(&p, &p).map(drop)));
-        assert!(said(drafted_planes(&p, &p).map(drop)));
+        assert!(said(facing_planes(&p, &p, [1.0; 2]).map(drop)));
+        assert!(said(drafted_planes(&p, &p, [1.0; 2]).map(drop)));
         assert!(said(drafted_thickness(&p, &p, &[]).map(drop)));
         assert!(said(drafted_thickness_gradient(&p, &p).map(drop)));
         assert!(said(drafted_contact_offset(1.0, 1.0).map(drop)));

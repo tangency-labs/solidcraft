@@ -54,8 +54,8 @@ pub const MAX_FACES: usize = 20_000;
 /// wall's sides are drafted a few degrees, and a wall whose sides lean further apart is a taper
 /// or a wedge a shell of one thickness models poorly. Two faces facing each other across material
 /// within the thickness limits but tilted further apart are left unpaired, as
-/// [`Reason::Steep`]. Faces parallel within the kernel's angular tolerance (half a degree) are a
-/// flat wall.
+/// [`Reason::Steep`]. Faces whose lean apart moves the far end of their reach by no more than the
+/// kernel's zone tolerance are a flat wall; any more, however small the angle, is drafted.
 pub const MAX_DRAFT_DEGREES: f64 = 10.0;
 
 /// How far past [`MAX_DRAFT_DEGREES`] a draft read from two faces' normals may come out and still
@@ -1567,6 +1567,15 @@ fn outward(f: &Flat) -> OutwardPlane {
     OutwardPlane { point: array(f.plane.origin), outward: array(f.out) }
 }
 
+/// How far face `f`'s points lie from its plane's point (mm): the far corner of its outline's
+/// extent in the plane's own frame, or the body's size when the outline gives none. The kernel
+/// takes two faces' planes as parallel only when the lean between them moves the far end of this
+/// reach by no more than its zone tolerance (`facing_planes`), so a tall wall leaning a fraction
+/// of a degree is paired as the drafted wall it is.
+fn reach(f: &Flat, body: &Body, tol: f64) -> f64 {
+    extent(&f.region, tol).map_or(body.size(), |(x, y)| std::f64::consts::SQRT_2 * x[0].abs().max(x[1].abs()).max(y[0].abs()).max(y[1].abs()))
+}
+
 fn check(opts: &Options) -> Result<()> {
     let bad = |m: &str| DocError::Invalid(format!("midsurface: {m}"));
     if !(opts.min_thickness.is_finite()
@@ -1673,11 +1682,12 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
             // The kernel decides whether the two planes face each other across material, and
             // how far apart they are.
             // The message is made only on an error: this runs for every two flat faces.
-            let facing = facing_planes(&outward(a), &outward(b)).map_err(|e| ops_err(&format!("faces {f} and {g}"))(e))?;
+            let over = [reach(a, body, tol), reach(b, body, tol)];
+            let facing = facing_planes(&outward(a), &outward(b), over).map_err(|e| ops_err(&format!("faces {f} and {g}"))(e))?;
             let Some(facing) = facing else {
                 // Not parallel: a drafted wall when the kernel finds the two leaning apart, by less
                 // than a chamfer does.
-                let drafted = drafted_planes(&outward(a), &outward(b)).map_err(|e| ops_err(&format!("faces {f} and {g}"))(e))?;
+                let drafted = drafted_planes(&outward(a), &outward(b), over).map_err(|e| ops_err(&format!("faces {f} and {g}"))(e))?;
                 if let Some(d) = drafted.filter(|d| d.draft_degrees < STEEP_LOOK_DEGREES) {
                     // One candidate the exact test cannot settle (a region boolean refused, say
                     // past its segment budget on a face with many holes) is recorded against its
@@ -2397,9 +2407,11 @@ fn pair_of(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, gap: f64, mid: Ou
     let between = |p: Vec2, skip: &[usize]| -> std::result::Result<Option<(f64, usize)>, usize> {
         let Ok(on_a) = ms::from_frame(&frame_of(&a.plane), [p.x, p.y]) else { return Ok(None) };
         // Only as far as the partner: a face past it (or a freeform one only past it) is not
-        // asked. The partner stands where the kernel measures it from this point: faces parallel
-        // within the angular tolerance stand off by more than `gap` far along the wall.
-        let here = facing_planes(&OutwardPlane { point: on_a, outward: array(a.out) }, &outward(b)).ok().flatten().map_or(gap, |f| f.thickness);
+        // asked. The partner stands where the kernel measures it from this point: faces paired as
+        // parallel stand off from each other by up to the zone tolerance far along the wall.
+        // (`on_a` is on `a`'s face: every point of it lies within twice its reach of `on_a`)
+        let over = [2.0 * reach(a, body, tol), reach(b, body, tol)];
+        let here = facing_planes(&OutwardPlane { point: on_a, outward: array(a.out) }, &outward(b), over).ok().flatten().map_or(gap, |f| f.thickness);
         // A face found before one the kernel could not test is still a blocker.
         // From `tol` out (or 1e-6, the face test's own reach, when that is nearer): every face
         // the filter below takes is asked for.
@@ -7677,7 +7689,7 @@ mod tests {
             Flat { plane, out, region: face_region(&body, &q, &plane, out, f, tol).unwrap() }
         };
         let (fa, fb) = (flat(faces[0]), flat(faces[1]));
-        let d = drafted_planes(&outward(&fa), &outward(&fb)).unwrap().unwrap();
+        let d = drafted_planes(&outward(&fa), &outward(&fb), [reach(&fa, &body, tol), reach(&fb, &body, tol)]).unwrap().unwrap();
         assert!(matches!(drafted_pair(&look, faces, &fa, &fb, &d), Ok(Drafted::NoWall)));
     }
 
@@ -7706,8 +7718,8 @@ mod tests {
 
     #[test]
     fn a_probe_far_along_a_nearly_parallel_wall_reaches_the_partner_where_it_stands() {
-        // Faces 0.4 degrees apart (inside the half-degree tolerance: a flat wall), 500 long: 2
-        // thick at x = 0 and 2 + 500 tan 0.4 = 5.49 at x = 500, so 3.75 at the probe in the middle
+        // Faces 0.4 degrees apart, 500 long: 2 thick at x = 0 and 2 + 500 tan 0.4 = 5.49 at
+        // x = 500, so 3.75 at the probe in the middle
         // (x = 250, z = 20). A ring-shaped void there (a torus, which the kernel cannot meet
         // exactly), more than 2 from one face: past the wall's thickness where it was measured,
         // inside it where the probe is. Near the bottom, then near the top, so one of the two lies
@@ -7717,7 +7729,14 @@ mod tests {
             let body = solidcraft_kernel::boolean(&wedge(500.0, 0.4), &ring, BoolOp::Cut).unwrap().unwrap();
             let a = analyze(&body, &opts(10.0)).unwrap();
             let wall = a.pairs.iter().find(|p| p.faces.contains(&face_at(&body, [250.0, 0.0, 10.0]).unwrap())).unwrap();
-            assert!(wall.draft == 0.0 && wall.thickness < 3.0, "{wall:?}");
+            // Test change: this was `draft == 0.0 && thickness < 3.0`, a flat wall 2 thick, as the
+            // kernel's old half-degree window paired the faces; their lean moves the far end 3.49
+            // off parallel over the wall's 500, so they are the drafted wall they are now: draft
+            // 0.4, 2 to 2 + 500 tan 0.4 thick, 2 + 250 tan 0.4 at the middle.
+            let tan = 0.4_f64.to_radians().det_tan();
+            assert!((wall.draft - 0.4).abs() < 1e-9, "{wall:?}");
+            assert!((wall.thinnest - 2.0).abs() < 1e-3 && (wall.thickest - (2.0 + 500.0 * tan)).abs() < 1e-3, "{wall:?}");
+            assert!((wall.thickness - (2.0 + 250.0 * tan)).abs() < 1e-3, "{wall:?}");
             assert!(wall.notes.iter().any(|n| n.starts_with("unchecked") || n.starts_with("blocked")), "{ring_y}: {:?}", wall.notes);
         }
     }
