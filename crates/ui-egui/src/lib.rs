@@ -66,6 +66,7 @@ mod control_joint_drive;
 mod control_joint_pose;
 mod control_params;
 pub mod control_switch;
+pub mod copy_links_dialog;
 pub mod crash_ui;
 pub mod deferred;
 pub mod delete;
@@ -1277,6 +1278,10 @@ pub struct SolveApp {
     pub(crate) quick_measure: quick_measure::QuickMeasure,
     /// An STL or OBJ file waiting for the unit its coordinates are in (`mesh_units`).
     pub mesh_units: Option<mesh_units::Ask>,
+    /// Copy Design with Links' window, while it is open.
+    pub copy_links: Option<copy_links_dialog::CopyLinks>,
+    /// The list or copy running beside the window for Copy Design with Links.
+    pub copy_links_job: Option<copy_links_dialog::Job>,
     /// A STEP, IGES, FreeCAD, Rhino or glTF file waiting for its import options (`import_options`).
     /// Add Drawing Revision's window, while it is open.
     pub revision_dialog: Option<revision_dialog::AddRevision>,
@@ -1737,6 +1742,8 @@ impl SolveApp {
             recovery_discard_all: false,
             quick_measure: Default::default(),
             mesh_units: None,
+            copy_links: None,
+            copy_links_job: None,
             revision_dialog: None,
             import_options: None,
             import_options_waiting: Default::default(),
@@ -3484,6 +3491,12 @@ impl SolveApp {
         }
         if id == "browser.opacity" {
             opacity_menu::ask_for_selection(self);
+            return;
+        }
+        // Copy Design with Links needs its picks and a folder: started from anywhere (the command
+        // search, a key, `ui.start`) it opens its window, as the File menu does.
+        if id == "file.copy_with_links" {
+            copy_links_dialog::open(self);
             return;
         }
         // Started by its key or from command search, it shows the hidden body under the cursor
@@ -6580,6 +6593,7 @@ impl SolveApp {
         file_load::show(self, ui.ctx());
         // A file's import options are asked on Home too, where Open and Import start.
         import_options::show(self, ui.ctx());
+        copy_links_dialog::show(self, ui.ctx());
         insert_design_options::show(self, ui.ctx());
         revision_dialog::show(self, ui.ctx());
         parts_gallery::show(self, ui.ctx());

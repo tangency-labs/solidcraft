@@ -7689,6 +7689,8 @@ fn batch_dry_run_refuses_disk_writing_and_external_steps_without_touching_disk_o
     let step_path = dir.path().join("dry.step");
     let stl_path = dir.path().join("dry.stl");
     let csv_path = dir.path().join("dry.csv");
+    let copies = dir.path().join("copies");
+    std::fs::create_dir_all(&copies).unwrap();
     let extra_box = json!({"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0]}});
 
     for (step, expected_cmd) in [
@@ -7704,6 +7706,10 @@ fn batch_dry_run_refuses_disk_writing_and_external_steps_without_touching_disk_o
         (json!({"command": "parameters.export", "params": {"path": csv_path.to_string_lossy()}}), "parameters.export"),
         (json!({"command": "assembly.bom", "params": {"path": csv_path.to_string_lossy()}}), "assembly.bom"),
         (json!({"command": "panel.open", "params": {}}), "panel.open"),
+        (
+            json!({"command": "file.copy_with_links", "params": {"path": sc_path.to_string_lossy(), "folder": copies.to_string_lossy(), "copy": [{"path": sc_path.to_string_lossy(), "name": "dry-2.sc"}]}}),
+            "file.copy_with_links",
+        ),
     ] {
         let r = raw_tool(&mut s, "batch", json!({"dry_run": true, "commands": [extra_box.clone(), step.clone()]}));
         assert_eq!(r["result"]["isError"], true, "{step}: {r}");
@@ -7720,6 +7726,7 @@ fn batch_dry_run_refuses_disk_writing_and_external_steps_without_touching_disk_o
     for path in [&sc_path, &step_path, &stl_path, &csv_path] {
         assert!(!path.exists(), "dry_run must never write {}", path.display());
     }
+    assert_eq!(std::fs::read_dir(&copies).unwrap().count(), 0, "a dry run copies no design with its links");
 
     // `dry_run: true` cannot be combined with `rollback: false`.
     let conflict = raw_tool(&mut s, "batch", json!({"dry_run": true, "rollback": false, "commands": [extra_box]}));
