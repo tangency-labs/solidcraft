@@ -1082,6 +1082,7 @@ fn body_pattern_measure_isolates_edits_nesting_placements_saved_and_nonrigid_cop
             copy_frames: Vec::new(),
             carry: Vec::new(),
             leave: Vec::new(),
+            body_features: Vec::new(),
         };
         doc.add_feature(move_copy, None).unwrap();
         let cut_copy: FeatureKind = serde_json::from_value(serde_json::json!({
