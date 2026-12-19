@@ -157,14 +157,15 @@ pub fn plan_past_narrow_side(
             None => return Ok(None),
         }
     }
-    // the directions into each face from the rim, square to it, as a straight convex edge's
+    // the directions into each face from the rim, square to it, as a straight convex edge's:
+    // each face lies against the other's outward normal
     let into_of = |n: Vec3, other: Vec3| -> Option<Vec3> {
         let (_, across) = n.cross(along).length_and_unit()?;
         let lean = across.dot(other);
         if lean.abs() < 1e-6 {
             return None;
         }
-        Some(if lean < 0.0 { across * -1.0 } else { across })
+        Some(if lean < 0.0 { across } else { across * -1.0 })
     };
     let (Some(i0), Some(i1)) = (into_of(n0, n1), into_of(n1, n0)) else {
         return Ok(None);

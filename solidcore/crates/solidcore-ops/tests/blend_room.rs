@@ -2134,7 +2134,8 @@ fn rim_taken(rim: f64, h: f64, size: f64, round: bool, keep: bool, out: bool) ->
                 / 2.0
         } else {
             (rim * rim * h
-                - ((rim - d + h) * (rim - d + h) * (rim - d + h) - (rim - d) * (rim - d) * (rim - d))
+                - ((rim - d + h) * (rim - d + h) * (rim - d + h)
+                    - (rim - d) * (rim - d) * (rim - d))
                     / 3.0)
                 / 2.0
         };
@@ -2189,16 +2190,24 @@ fn a_rim_blended_wider_than_a_short_face_beside_it_keeps_or_rolls_past_its_far_e
                     };
                     let before = b.volume(1e-12).unwrap();
                     let e = edge_at(&b, pick);
-                    let label =
-                        format!("{kind:?} {size} h {h} {overflow:?} {}", if out { "counterbore" } else { "boss" });
+                    let label = format!(
+                        "{kind:?} {size} h {h} {overflow:?} {}",
+                        if out { "counterbore" } else { "boss" }
+                    );
                     blend_with(&b, kind, &[e], &[size], &[], Corners::Filled, options)
                         .unwrap_or_else(|e| panic!("{label}: {e:?}"));
                     let report = b.check(CheckLevel::All).unwrap();
                     assert!(report.is_valid(), "{label}: {report}");
                     let want = before - rim_taken(5.0, h, size, kind == Blend::Round, keep, out);
                     let got = b.volume(1e-12).unwrap();
-                    println!("{label}: counts {:?} volume {got} vs {want}", b.counts().unwrap());
-                    assert!((got - want).abs() < 1e-9 * want, "{label}: volume {got} vs {want}");
+                    println!(
+                        "{label}: counts {:?} volume {got} vs {want}",
+                        b.counts().unwrap()
+                    );
+                    assert!(
+                        (got - want).abs() < 1e-9 * want,
+                        "{label}: volume {got} vs {want}"
+                    );
                 }
             }
         }
