@@ -159,6 +159,21 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
     let height = overall_height(s, p, cmd, profile_mode, height.clone(), pitch.as_ref())?.or(height);
     // The pitch or the revolutions from the height keep the units the lengths were given in.
     let unit = typed_length_unit(s);
+    // All three given: the turns and the pitch build the coil, so a height that is not their
+    // product would be dropped without a word. Refused when the numbers can be read now.
+    if let (Some(n), Some(h), Some(pt)) = (&turns, &height, &pitch)
+        && p.get("height_measure").and_then(Value::as_str).is_none_or(|m| matches!(m, "center_line" | "centre_line"))
+        && let (Ok(n), Ok(h), Ok(pt)) = (s.doc.eval(n, Kind::Unitless), built_length(s, h), built_length(s, pt))
+        && (n * pt - h).abs() > 1e-6 * h.abs().max((n * pt).abs()).max(1e-9)
+    {
+        return Err(bad(
+            cmd,
+            format!(
+                "`revolutions` {n} times `pitch` {pt} mm is {} mm, not the `height` {h} mm: give two of `revolutions`, `height` and `pitch`",
+                n * pt
+            ),
+        ));
+    }
     let (turns, pitch) = match (turns, height, pitch) {
         (Some(n), _, Some(pt)) => (n, pt),
         (Some(n), Some(h), None) => {

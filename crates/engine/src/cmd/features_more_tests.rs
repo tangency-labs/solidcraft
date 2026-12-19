@@ -3298,6 +3298,19 @@ fn a_coil_of_no_pitch_or_too_few_turns_is_refused_saying_so() {
     run(&mut s, "solid.coil", json!({"diameter": 40, "revolutions": 0.001, "pitch": 8, "section_size": 4}));
 }
 
+/// Revolutions, height and pitch all given: the height must be their product. It used to be
+/// dropped, so a coil asked to be 30 mm tall came out 20 mm.
+#[test]
+fn a_coil_given_all_three_of_turns_height_and_pitch_must_agree() {
+    let mut s = Session::default();
+    let coil = |height: &str| json!({"diameter": 20, "revolutions": 4, "pitch": 5, "height": height, "section_size": 2});
+    let e = s.execute("solid.coil", &coil("30")).unwrap_err().to_string();
+    assert!(e.contains("20 mm") && e.contains("30 mm") && e.contains("height"), "{e}");
+    assert!(s.doc.features.is_empty());
+    run(&mut s, "solid.coil", coil("20"));
+    run(&mut s, "solid.coil", coil("20 mm"));
+}
+
 /// A 3 mm shelled basin (100 x 60 x 30, open top) with a fall lofted from its whole outline
 /// 10 up down to a drain pad (`pad`: corners, 1 up), in either section order. The loft's top
 /// edges lie on the outer walls; the cut used to fail for one order of the sections (an
