@@ -1,0 +1,1 @@
+blend: an edge the intersection makes on a cylinder or torus keeps the intersector's UV trim instead of a second drop of its curve
