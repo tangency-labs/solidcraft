@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
+use solidcraft_doc::drawing::sheet_object::SheetKind;
 use solidcraft_doc::{FeatureKind, ids};
 
 use super::{CommandSpec, sketch_store};
@@ -153,35 +154,30 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         if *drawing != open.id {
             return Err(bad(cmd, format!("{} isn't the drawing open", ids::encode(*drawing))));
         }
-        if open.view(*object).is_some() {
-            views.insert(*object);
-        } else if open.dimension(*object).is_some() {
-            dimensions.push(*object);
-        } else if open.balloons.by_id(*object).is_some() {
-            balloons.push(*object);
-        } else if let Some(note) = open.notes.by_id(*object) {
-            super::drawing_note::refuse_format(note, cmd)?;
-            notes.push(*object);
-        } else if open.centre_mark(*object).is_some() {
-            centre_marks.push(*object);
-        } else if open.centre_line(*object).is_some() {
-            centre_lines.push(*object);
-        } else if open.centre_circle(*object).is_some() {
-            centre_circles.push(*object);
-        } else if open.revision_tag(*object).is_some() {
-            tags.push(*object);
-        } else if open.placed_symbols.by_id(*object).is_some() {
-            placed.push(*object);
-        } else if open.sheet_images.by_id(*object).is_some() {
-            images.push(*object);
-        } else if open.feature_frame(*object).is_some() {
-            frames.push(*object);
-        } else if open.datum_feature(*object).is_some() {
-            datums.push(*object);
-        } else if open.tables.by_id(*object).is_some() {
-            tables.push(*object);
-        } else {
+        let Some(kind) = open.kind_of(*object) else {
             return Err(bad(cmd, format!("the drawing open has no selectable object {}", ids::encode(*object))));
+        };
+        match kind {
+            SheetKind::View => {
+                views.insert(*object);
+            }
+            SheetKind::Dimension => dimensions.push(*object),
+            SheetKind::Balloon => balloons.push(*object),
+            SheetKind::Note => {
+                if let Some(note) = open.notes.by_id(*object) {
+                    super::drawing_note::refuse_format(note, cmd)?;
+                }
+                notes.push(*object);
+            }
+            SheetKind::CentreMark => centre_marks.push(*object),
+            SheetKind::CentreLine => centre_lines.push(*object),
+            SheetKind::CentreCircle => centre_circles.push(*object),
+            SheetKind::RevisionTag => tags.push(*object),
+            SheetKind::PlacedSymbol => placed.push(*object),
+            SheetKind::SheetImage => images.push(*object),
+            SheetKind::FeatureFrame => frames.push(*object),
+            SheetKind::DatumFeature => datums.push(*object),
+            SheetKind::Table => tables.push(*object),
         }
     }
     if views.is_empty()
@@ -1045,6 +1041,76 @@ mod tests {
         assert!(after.view(front).is_some() && after.dimension(dimension).is_some(), "the rest of the sheet stays");
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.drawing("test").unwrap(), &before);
+    }
+
+    /// One object of each kind on the sheet: each id is its own kind and no other, every kind is
+    /// there once, and the sheet's own id is no object on it (#34584).
+    #[test]
+    fn each_sheet_object_is_its_own_kind_and_no_other() {
+        use solidcraft_doc::drawing::sheet_object::SheetKind;
+        use solidcraft_geom::Vec3Geom;
+        let (mut s, [front, ..], dimension, balloon, _) = sheet_objects();
+        // Three holes through the block, for a centre mark and a pitch circle.
+        let holes = [[20.0, 6.0], [30.0, 14.0], [40.0, 6.0]];
+        for (i, [x, z]) in holes.iter().enumerate() {
+            let hole = json!({"radius": 3, "height": 52, "base": [x, -1, z], "axis": "Y", "operation": "cut", "targets": ["Block"], "name": format!("Hole {}", i + 1)});
+            run(&mut s, "solid.cylinder", hole);
+        }
+        let state = s.model.state();
+        let mesh = state.body("Block").unwrap().mesh();
+        let rims: Vec<Value> = holes
+            .iter()
+            .map(|[x, z]| {
+                let centre = cad_values::Vec3::new(*x, 0.0, *z);
+                let index = mesh.edges.iter().position(|line| line.iter().all(|p| (p.dist(centre) - 3.0).abs() < 1e-6)).unwrap();
+                json!({"body": "Block", "index": index})
+            })
+            .collect();
+        let top = mesh.edges.iter().position(|line| line.len() >= 2 && line.iter().all(|p| p.y.abs() < 1e-9 && (p.z - 20.0).abs() < 1e-9)).unwrap();
+        let (view, edge) = (ids::encode(front), json!({"edge": {"body": "Block", "index": top}}));
+        let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+        let folder = crate::tests::Folder::new("sheet-kinds");
+        let file = folder.path("red-blue.png");
+        std::fs::write(&file, crate::drawing_pictures::tests::red_blue()).unwrap();
+        let mark = json!({"name": "Mark", "pieces": [{"stroke": {"path": [{"type": "line", "a": [0, 0], "b": [8, 0]}], "line": "visible"}}]});
+        let mark = run(&mut s, "drawing.symbol.define", mark)["symbol"].clone();
+        let row = run(&mut s, "drawing.revision.add", json!({}))["row"].clone();
+        let mut add = |command: &str, p: Value, key: &str| ids::decode(run(&mut s, command, p)[key].as_str().unwrap()).unwrap();
+        let placed = [
+            (front, SheetKind::View),
+            (dimension, SheetKind::Dimension),
+            (balloon, SheetKind::Balloon),
+            (add("drawing.note.add", json!({"anchor": {"sheet": sheet}, "at": [20, 40], "content": "General"}), "note"), SheetKind::Note),
+            (add("drawing.center_mark.add", json!({"view": view, "edge": rims[0], "overshoot_mm": 2.0}), "mark"), SheetKind::CentreMark),
+            (
+                add("drawing.center_line.add", json!({"view": view, "a": [0, 0, 0], "b": [100, 0, 0], "overshoot_mm": 2.0}), "line"),
+                SheetKind::CentreLine,
+            ),
+            (add("drawing.center_circle.add", json!({"view": view, "holes": rims, "overshoot_mm": 2.0}), "circle"), SheetKind::CentreCircle),
+            (add("drawing.revision.tag.add", json!({"row": row, "sheet": sheet, "at": [200.0, 40.0]}), "tag"), SheetKind::RevisionTag),
+            (add("drawing.symbol.place", json!({"symbol": mark, "anchor": {"sheet": sheet}, "at": [20, 20]}), "placement"), SheetKind::PlacedSymbol),
+            (add("drawing.image.add", json!({"sheet": sheet, "file": file, "rect_mm": [10, 20, 35, 33]}), "image"), SheetKind::SheetImage),
+            (
+                add(
+                    "drawing.gdt.frame.add",
+                    json!({"view": view, "controls": edge, "at": [10, 40], "characteristic": "flatness", "tolerance_mm": 0.05}),
+                    "frame",
+                ),
+                SheetKind::FeatureFrame,
+            ),
+            (add("drawing.gdt.datum.add", json!({"view": view, "controls": edge, "at": [0, 30]}), "datum"), SheetKind::DatumFeature),
+            (add("drawing.table.add", json!({"sheet": sheet, "kind": "parts_list"}), "table"), SheetKind::Table),
+        ];
+        let d = s.drawing("test").unwrap().clone();
+        for (id, kind) in placed {
+            let holding: Vec<SheetKind> = SheetKind::ALL.into_iter().filter(|one| d.holds(*one, id)).collect();
+            assert_eq!(holding, [kind], "{}", ids::encode(id));
+            assert_eq!(d.kind_of(id), Some(kind));
+            assert!(d.has_object(id));
+        }
+        assert_eq!(placed.map(|(_, kind)| kind), SheetKind::ALL, "one of each kind");
+        let sheet = d.sheets[0].id;
+        assert_eq!((d.kind_of(sheet), d.has_object(sheet)), (None, false), "a sheet is no object on itself");
     }
     /// Tables are drawing objects even on a sheet with no views. Select All stays on the requested
     /// sheet, and selecting either table kind changes neither the document nor its history.
