@@ -812,6 +812,22 @@ impl Writer {
             "tapered": serde_json::to_value(&st.tapered).ok()?,
             "pattern_left_out": serde_json::to_value(&st.pattern_left_out).ok()?,
         });
+        // Only record `feature_bodies` entries that are not already implied by `b.feature == fid`
+        // (i.e. modifying features like Combine/Shell/Fillet/Move, or features whose bodies were
+        // later consumed), keeping pure body-creating states compact.
+        let extra_feature_bodies: BTreeMap<u64, &Vec<String>> = st
+            .feature_bodies
+            .iter()
+            .filter(|(fid, names)| {
+                let mut created = st.bodies.iter().filter(|b| b.feature == **fid && !b.envelope).map(|b| b.name.as_str());
+                let same = names.iter().all(|n| created.next() == Some(n.as_str())) && created.next().is_none();
+                !same
+            })
+            .map(|(fid, names)| (*fid, names))
+            .collect();
+        if !extra_feature_bodies.is_empty() {
+            r["feature_bodies"] = serde_json::to_value(&extra_feature_bodies).ok()?;
+        }
         if !st.pattern_body_layouts.is_empty() {
             r["pattern_body_layouts"] = serde_json::to_value(&st.pattern_body_layouts).ok()?;
         }
@@ -1445,6 +1461,7 @@ impl SavedModel {
                 frame_bodies: Default::default(),
                 fingerprint_texts: Default::default(),
                 dogbones: Default::default(),
+                parting_drafts: Default::default(),
                 // Older saved models have none: no release made a Rebuild Surface.
                 net_edits: match s.get("net_edits") {
                     Some(v) => {
@@ -1499,6 +1516,10 @@ impl SavedModel {
                 },
                 sketch_keys,
                 blend_edges: decode(field("blend_edges")?).map_err(invalid)?,
+                feature_bodies: match s.get("feature_bodies") {
+                    Some(v) => serde_json::from_value(v.clone()).map_err(invalid)?,
+                    None => BTreeMap::new(),
+                },
                 fitted: decode(field("fitted")?).map_err(invalid)?,
                 tapered: decode(field("tapered")?).map_err(invalid)?,
                 // Older saved models have none. A design whose feature copies read them is not
@@ -1548,6 +1569,8 @@ impl SavedModel {
                 // legacy split's picks (`lineage::legacy_picks_digest`) finds no pieces in them
                 // and takes them as the design's evaluation they were saved as.
                 legacy_picks: BTreeMap::new(),
+                // Nor the pieces a cut named by size: a saved model's pieces carry no lineage to choose them again.
+                name_kept_by: BTreeMap::new(),
                 // What a cut was drawn as is read by the evaluation that made it.
                 cut_extents: BTreeMap::new(),
                 // Fold replay falls back to `sources` (pre-fold state) when opened from cache.
@@ -2083,6 +2106,7 @@ impl Model {
         let mut results = Vec::with_capacity(features.len());
         let mut construction = HashMap::new();
         let mut prepared_states = std::collections::HashSet::new();
+        let mut known_feature_bodies: BTreeMap<u64, Vec<String>> = BTreeMap::new();
         // The pose-only features saved at the pose `doc` gives them: their results stand.
         let mut poses = HashMap::new();
         let mut stepper = super::CaptureStepper::new(doc, &vals);
@@ -2142,9 +2166,12 @@ impl Model {
             if errored && !failed {
                 state = None;
             }
+            let skipped = r.get("skipped").and_then(Json::as_bool).ok_or_else(|| bad("saved model: skipped"))?;
+            let mut prepared_now = false;
             if let Some(at) = state
                 && prepared_states.insert(at)
             {
+                prepared_now = true;
                 let original = matches!(
                     &f.kind,
                     FeatureKind::Box { operation: Operation::NewBody, .. } | FeatureKind::Extrude { operation: Operation::NewBody, .. }
@@ -2159,6 +2186,9 @@ impl Model {
                     }
                     body.names.cached_construction = construction.get(&key).copied();
                 }
+                if !skipped && !errored && exact {
+                    sync_adopted_feature_bodies(f, &before, &mut known_feature_bodies, current);
+                }
             }
             // A state saved before its feature's kind named its family (`required_family`) is not
             // known to be this build's result: never taken as this build's own. Another build's
@@ -2166,7 +2196,15 @@ impl Model {
             if fingerprints_match && state.is_some() && lacks_required_family(r, required_family(&f.kind)) {
                 return Err(bad("saved model: results saved before their family was numbered need reevaluation"));
             }
-            let state = state.map(|at| states.get(at).cloned().ok_or_else(|| bad("saved model: state"))).transpose()?;
+            let mut state = state.map(|at| states.get(at).cloned().ok_or_else(|| bad("saved model: state"))).transpose()?;
+            if !prepared_now
+                && !skipped
+                && !errored
+                && exact
+                && let Some(st) = state.as_mut()
+            {
+                sync_adopted_feature_bodies(f, &before, &mut known_feature_bodies, st);
+            }
             if exact
                 && pose_only(f)
                 && let Some(pose) = r.get("pose").map(unhex).transpose()?
@@ -2192,7 +2230,7 @@ impl Model {
                     None => None,
                 },
                 ms,
-                skipped: r.get("skipped").and_then(Json::as_bool).ok_or_else(|| bad("saved model: skipped"))?,
+                skipped,
                 stale: false,
                 fingerprint: prev,
                 results: saved_results(r, required_family(&f.kind)),
@@ -2320,6 +2358,20 @@ impl Model {
             // The features whose state the file did not keep, each evaluated again from the state
             // before it: nothing else in the model is missing then.
             model.evaluate(doc);
+            // Backfill `feature_bodies` on any reused saved states that followed an omitted state
+            // in a thinned file written before `feature_bodies` was saved.
+            {
+                let mut before = model.empty.clone();
+                let mut known = BTreeMap::new();
+                for (f, r) in doc.features.iter().zip(&mut model.results) {
+                    if !r.skipped {
+                        if r.error.is_none() {
+                            sync_adopted_feature_bodies(f, &before, &mut known, &mut r.state);
+                        }
+                        before = r.state.clone();
+                    }
+                }
+            }
             log::info!(
                 "the saved model kept the states of {} of {} features: {} evaluated again",
                 model.results.len().saturating_sub(unkept),
@@ -2371,6 +2423,29 @@ impl Model {
             model.component_keys = pass1_component_keys;
         }
         Ok(model)
+    }
+}
+
+/// Fill missing `feature_bodies` entries on an adopted saved state from `before` -> `state` so
+/// designs saved before `feature_bodies` existed resolve modifying features (Combine, Fillet,
+/// Shell, Move, etc.) immediately without waiting for an upstream rebuild.
+fn sync_adopted_feature_bodies(f: &Feature, before: &ModelState, known: &mut BTreeMap<u64, Vec<String>>, state: &mut Arc<ModelState>) {
+    if let Some(saved) = state.feature_bodies.get(&f.id) {
+        known.insert(f.id, saved.clone());
+    } else {
+        let touched = super::derive_feature_bodies(f, before, state);
+        if touched.is_empty() {
+            known.remove(&f.id);
+        } else {
+            known.insert(f.id, touched);
+        }
+    }
+    let needs_update = known.keys().any(|fid| !state.feature_bodies.contains_key(fid));
+    if needs_update {
+        let st = Arc::make_mut(state);
+        for (fid, names) in known.iter() {
+            st.feature_bodies.entry(*fid).or_insert_with(|| names.clone());
+        }
     }
 }
 
@@ -3049,6 +3124,7 @@ mod tests {
                 extent: serde_json::from_value(json!({"distance": "10"})).unwrap(),
                 operation: Operation::NewBody,
                 targets: Vec::new(),
+                target_features: Vec::new(),
             },
             None,
         )
@@ -3504,6 +3580,7 @@ mod tests {
                     extent: serde_json::from_value(json!({"distance": "20", "taper": "0.3"})).unwrap(),
                     operation: Operation::NewBody,
                     targets: Vec::new(),
+                    target_features: Vec::new(),
                 },
                 None,
             )

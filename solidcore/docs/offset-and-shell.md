@@ -870,6 +870,24 @@ stitch:
    offset minus the input, by the manifold boolean configured with the input's tolerance and 20°
    (`configure_operands`).
 
+**An inside round below the fillet limit.** In an open inward shell, a convex
+round of radius r between two walls inset by t leaves an inside radius r − t. When this
+is positive but below the fillet builder's minimum (`is_radius_supported`, eight body
+tolerances), `sharpen_inside_rounds` in `offset/offset_faces.rs` can meet the walls at a
+sharp edge. This changes the inside shape. The outer round keeps its original radius.
+
+The radius comes from a cylinder or an exact round with a line or circle spine. Both
+tangent supports must move and give straight lines in section. A line spine needs
+planes. A circle spine can also use coaxial cylinders or cones. For a turn a, the contact on either
+wall lies (r − t) tan(a / 2) from the sharp edge. Enclose the cosine of the turn from
+the cylinder's angular domain or the circular generator's quadratic Bézier weights.
+The bound 2r cos(a) ≥ −tol limits the extension to the residual radius plus the
+body's tolerance. The faces
+around the selected rounds must admit exact extension (`grows_exactly`). Before the
+offset, `delete_fillet_faces` removes adjoining sections together on a private copy
+for the cavity. Every selected opening must survive. The ordinary offset collapse
+test still handles r ≤ t.
+
 When a sealed planar inset has a short edge within the combined tolerances of the edge and its
 ends, the piecewise merge can identify two corners on opposite sides of the cavity.
 `piecewise_merge` stitches the inset directly if it has one planar patch per original face. It
