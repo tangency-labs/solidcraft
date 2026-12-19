@@ -902,7 +902,11 @@ pub struct WeldStatusEntry {
     /// a hole, cope or notch, and is built in `stretches` stretches, `length` mm in all;
     /// hole_under_toe: a hole lies under a toe of joint `joint`'s bead in the part `part`, and the
     /// bead is built over it; concavity_past_standard: the concave face takes joint `joint`'s
-    /// throat to `throat` mm, under `size` mm, the throat of its legs, outside `source`).
+    /// throat to `throat` mm, under `size` mm, the throat of its legs, outside `source`;
+    /// stops_past_fillet_angle: round a tube on a tube joint `joint`'s bead stops where the faces
+    /// open past `degrees`, per `source`, and a groove weld is needed beyond;
+    /// stops_where_leg_leaves_face: round a tube on a tube joint `joint`'s bead stops where a leg
+    /// runs off its face, the faces meeting at `degrees`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<WeldStatusNote>,
 }
