@@ -1466,92 +1466,70 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                 // A message waits for files still being read.
                 let reading = !chat.loading.is_empty();
                 let min_row_h = Tokens::get().control_height + Tokens::get().space_2;
-                let gap = ui.spacing().item_spacing.x;
-                let avail_w = ui.available_width().max(0.0);
-                let right_w_id = egui::Id::unique("sc_agent_chat_composer_right_w");
-                let right_w = if busy || compact_setup {
-                    ui.ctx().data(|d| d.get_temp::<f32>(right_w_id)).unwrap_or(min_row_h).max(min_row_h)
-                } else {
-                    min_row_h
-                };
-                let text_w = (avail_w - min_row_h - right_w - 2.0 * gap).max(40.0);
-                let row_top = ui.cursor().min;
-                let text_rect = egui::Rect::from_min_size(egui::pos2(row_top.x + min_row_h + gap, row_top.y), vec2(text_w, edit_max));
-                let text_child = ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect).layout(Layout::top_down(Align::LEFT)), |ui| {
-                    let r = ui
-                        .add_enabled_ui(input_enabled, |ui| {
-                            egui::ScrollArea::vertical()
-                                .id_salt("sc_agent_chat_input_scroll")
-                                .max_height(edit_max)
-                                .min_scrolled_height(0.0)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    pill_input(
-                                        chat,
-                                        view,
-                                        ui,
-                                        focused && input_enabled,
-                                        tr_by_id(if busy { "ui.agent_chat_placeholder_busy" } else { "ui.agent_chat_placeholder" }),
-                                    )
-                                })
-                                .inner
-                        })
-                        .inner;
-                    solidcraft_ui_registry::publish_rect("agent_chat:input", r.rect);
-                    chat.report.focus.push(r.clone());
-                    // macOS shows a window's cursors only while it is the active window: over the text box of a
-                    // chat window that isn't, the pointer stays an arrow. Coming from the main window, the chat
-                    // window becomes active, so the text cursor shows and the first click places the caret.
-                    let (chat_active, main_active) =
-                        (ui.ctx().input(|i| i.viewport().focused), ui.ctx().input_for(egui::ViewportId::ROOT, |i| i.viewport().focused));
-                    if input_enabled && take_focus_for_text(prefs.popped, r.hovered(), chat_active, main_active) {
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
-                    }
-                    enter = input_enabled && r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
-                });
-                let row_h = text_child.response.rect.height().clamp(min_row_h, edit_max);
-                // Centered on a single line (row_h == min_row_h) and anchored to the bottom row
-                // as the input grows upward so `+` and send stay fixed in place.
-                let btn_y = row_top.y + (row_h - min_row_h);
-                let left_rect = egui::Rect::from_min_size(egui::pos2(row_top.x, btn_y), vec2(min_row_h, min_row_h));
-                ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect).layout(Layout::left_to_right(Align::Center)), |ui| {
-                    ui.add_enabled_ui(input_enabled, |ui| add_menu(chat, view, ui));
-                });
-                let right_rect =
-                    egui::Rect::from_min_max(egui::pos2(row_top.x + min_row_h + gap, btn_y), egui::pos2(row_top.x + avail_w, btn_y + min_row_h));
-                let right_child = ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect).layout(Layout::right_to_left(Align::Center)), |ui| {
-                    let action = ui_kit::assistant_send(
-                        ui,
-                        busy || (!reading && !no_agent && input_enabled),
-                        busy,
-                        tr_by_id(if busy { "ui.agent_chat_stop_turn_tip" } else { "ui.agent_chat_send" }),
-                    );
-                    if busy {
-                        solidcraft_ui_registry::publish_handle("agent_chat:stopturn", action.rect.center());
-                        stop_clicked = action.clicked();
-                        let queued = ui_kit::button(ui, tr!("ui.agent_chat_queue"), ui_kit::Button::Enabled(input_enabled && !reading));
-                        solidcraft_ui_registry::publish_rect("agent_chat:send", queued.rect);
-                        solidcraft_ui_registry::publish_handle("agent_chat:send", queued.rect.center());
-                        send_clicked = input_enabled && queued.clicked();
-                    } else {
-                        solidcraft_ui_registry::publish_rect("agent_chat:send", action.rect);
-                        solidcraft_ui_registry::publish_handle("agent_chat:send", action.rect.center());
-                        send_clicked = input_enabled && action.clicked();
-                    }
-                    if compact_setup {
-                        let setup = ui_kit::button(ui, tr!("ui.ai_add_agent"), ui_kit::Button::Small)
-                            .backing_on_hover_text(tr!("ui.agent_chat_setup_to_send"));
-                        solidcraft_ui_registry::publish_rect("agent_chat:setup_hint", setup.rect);
-                        solidcraft_ui_registry::publish_handle("agent_chat:setup", setup.rect.center());
-                        if setup.clicked() {
-                            chat.actions.push(PanelAction::AddAgent);
-                        }
-                    }
-                });
-                if busy || compact_setup {
-                    ui.ctx().data_mut(|d| d.insert_temp(right_w_id, right_child.response.rect.width().max(min_row_h)));
+                let r = ui
+                    .add_enabled_ui(input_enabled, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("sc_agent_chat_input_scroll")
+                            .max_height(edit_max)
+                            .min_scrolled_height(0.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                pill_input(
+                                    chat,
+                                    view,
+                                    ui,
+                                    focused && input_enabled,
+                                    tr_by_id(if busy { "ui.agent_chat_placeholder_busy" } else { "ui.agent_chat_placeholder" }),
+                                )
+                            })
+                            .inner
+                    })
+                    .inner;
+                solidcraft_ui_registry::publish_rect("agent_chat:input", r.rect);
+                chat.report.focus.push(r.clone());
+                // macOS shows a window's cursors only while it is the active window: over the text box of a
+                // chat window that isn't, the pointer stays an arrow. Coming from the main window, the chat
+                // window becomes active, so the text cursor shows and the first click places the caret.
+                let (chat_active, main_active) =
+                    (ui.ctx().input(|i| i.viewport().focused), ui.ctx().input_for(egui::ViewportId::ROOT, |i| i.viewport().focused));
+                if input_enabled && take_focus_for_text(prefs.popped, r.hovered(), chat_active, main_active) {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
-                ui.advance_cursor_after_rect(egui::Rect::from_min_size(row_top, vec2(avail_w, row_h)));
+                enter = input_enabled && r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+                let has_draft = !chat.input.trim().is_empty() || !chat.attachments.is_empty();
+                let show_stop = busy && !has_draft;
+                ui.horizontal(|ui| {
+                    ui.set_min_height(min_row_h);
+                    ui.add_enabled_ui(input_enabled, |ui| add_menu(chat, view, ui));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let action_tip = if show_stop {
+                            tr!("ui.agent_chat_stop_turn_tip")
+                        } else if busy {
+                            tr!("ui.agent_chat_queue_send_tip")
+                        } else {
+                            tr!("ui.agent_chat_send")
+                        };
+                        let action = ui_kit::assistant_send(ui, show_stop || (!reading && !no_agent && input_enabled), show_stop, action_tip);
+                        if show_stop {
+                            solidcraft_ui_registry::publish_handle("agent_chat:stopturn", action.rect.center());
+                            stop_clicked = action.clicked();
+                        } else {
+                            solidcraft_ui_registry::publish_rect("agent_chat:send", action.rect);
+                            solidcraft_ui_registry::publish_handle("agent_chat:send", action.rect.center());
+                            send_clicked = input_enabled && action.clicked();
+                        }
+                        composer_permissions_button(chat, view, ui);
+                        if compact_setup {
+                            let setup = ui_kit::button(ui, tr!("ui.ai_add_agent"), ui_kit::Button::Small)
+                                .backing_on_hover_text(tr!("ui.agent_chat_setup_to_send"));
+                            solidcraft_ui_registry::publish_rect("agent_chat:setup_hint", setup.rect);
+                            solidcraft_ui_registry::publish_handle("agent_chat:setup", setup.rect.center());
+                            if setup.clicked() {
+                                chat.actions.push(PanelAction::AddAgent);
+                            }
+                        }
+                    });
+                });
                 if no_agent && !compact_setup {
                     ui.horizontal_wrapped(|ui| {
                         let hint = ui_kit::text(ui, tr!("ui.agent_chat_setup_to_send"), ui_kit::Text::Hint("setup_to_send"));
@@ -1596,30 +1574,6 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                         .backing_on_hover_text(tr!("ui.agent_chat_pick_context_tip"));
                     solidcraft_ui_registry::publish_handle("agent_chat:pick_context", picker.rect.center());
                     pick_clicked = input_enabled && picker.clicked();
-                    let mode = view.permission;
-                    let permissions = ui
-                        .allocate_ui(vec2(Tokens::get().space_24 * 4.0, Tokens::get().control_height), |ui| {
-                            ui_kit::dropdown_menu(
-                                ui,
-                                "sc_agent_permissions",
-                                tr_by_id(match mode {
-                                    agents::Mode::Ask => "ui.agent_chat_mode_ask",
-                                    agents::Mode::Edits => "ui.agent_chat_mode_edits",
-                                    agents::Mode::All => "ui.agent_chat_mode_all",
-                                }),
-                                |ui| {
-                                    for choice in agents::Mode::ALL {
-                                        if ui_kit::list_picker(ui, choice.id(), choice.label(), mode == choice).clicked() {
-                                            chat.actions.push(PanelAction::SetPermission { agent: view.permission_agent.clone(), mode: choice });
-                                        }
-                                    }
-                                },
-                            )
-                        })
-                        .inner;
-                    let permissions = permissions.backing_on_hover_text(mode.label());
-                    solidcraft_ui_registry::publish_rect("agent_chat:permissions", permissions.rect);
-                    solidcraft_ui_registry::publish_handle("agent_chat:permissions", permissions.rect.center());
                     if let Some(turn) = &chat.turn {
                         let n = turn.changes.to_string();
                         let count = match view.turn_limit {
@@ -1648,6 +1602,55 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
         chat.actions.push(PanelAction::StartPick { at: caret(ui.ctx()) });
     }
     ComposerOutcome { height: composer.inner, send_clicked, stop_clicked, enter, steer, esc, no_agent, locked: !input_enabled }
+}
+
+/// Short label for the inline permissions trigger in the composer action row.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn composer_permission_label(mode: agents::Mode) -> &'static str {
+    tr_by_id(match mode {
+        agents::Mode::Ask => "ui.agent_chat_mode_ask",
+        agents::Mode::Edits => "ui.agent_chat_mode_edits",
+        agents::Mode::All => "ui.ai_mode_all",
+    })
+}
+
+/// Declarative menu items for the inline composer permission selector.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn composer_permission_menu_items(current: agents::Mode) -> Vec<ui_kit::Item> {
+    let mut items = vec![ui_kit::Item::heading(tr!("ui.ai_permissions"))];
+    for choice in agents::Mode::ALL {
+        let note_key = match choice {
+            agents::Mode::Ask => "ui.ai_mode_ask_note",
+            agents::Mode::Edits => "ui.ai_mode_edits_note",
+            agents::Mode::All => "ui.ai_mode_all_note",
+        };
+        let mut item = ui_kit::Item::action(&format!("composer_perm:{}", choice.id()), choice.label(), "")
+            .checked(current == choice)
+            .with(serde_json::json!({ "mode": choice.id() }))
+            .alias(&format!("agent_chat:permissions:{}", choice.id()));
+        item.tip = Some(tr_by_id(note_key).to_string());
+        items.push(item);
+    }
+    items
+}
+
+/// Inline permission trigger placed immediately to the left of the Send/Stop button inside the composer.
+/// Backed by the shared `ui_kit::icon_label_button` ("shield") and `ui_kit::Menu::button_items_output` popup.
+#[cfg(not(target_arch = "wasm32"))]
+fn composer_permissions_button(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
+    let mode = view.permission;
+    let label = composer_permission_label(mode);
+    let response = ui_kit::icon_label_button(ui, label, "shield", true, false).backing_on_hover_text(mode.label());
+    solidcraft_ui_registry::publish_rect("agent_chat:permissions", response.rect);
+    solidcraft_ui_registry::publish_handle("agent_chat:permissions", response.rect.center());
+    let items = composer_permission_menu_items(mode);
+    let output = ui_kit::Menu::button_items_output(&response, &items);
+    if let Some(picked) = output.picked
+        && let Some(id) = picked.params.as_ref().and_then(|p| p.get("mode")).and_then(Value::as_str)
+        && let Some(choice) = agents::Mode::parse(id)
+    {
+        chat.actions.push(PanelAction::SetPermission { agent: view.permission_agent.clone(), mode: choice });
+    }
 }
 
 /// Compact human-readable token count (`850`, `12.4k`, `200k`, `1.2M`).

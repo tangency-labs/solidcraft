@@ -12468,3 +12468,57 @@ fn format_usage_reflects_claude_auto_compact_window_and_keeps_model_window_in_to
     assert_eq!(short, "100k / 200k (50%)");
     assert!(tip.contains("Context window: 200000"), "{tip}");
 }
+
+#[test]
+fn composer_inline_permissions_sits_in_box_and_builds_menu_items() {
+    use solidcraft_ui_registry::rect_of;
+    for current in agents::Mode::ALL {
+        let items = panel::composer_permission_menu_items(current);
+        assert_eq!(items.len(), 1 + agents::Mode::ALL.len(), "heading + 3 permission modes");
+        assert!(items[0].id.starts_with('#'), "first entry is a section heading");
+        for (item, mode) in items[1..].iter().zip(agents::Mode::ALL) {
+            assert_eq!(item.checked, Some(mode == current), "checked state for {:?}", mode);
+            assert_eq!(item.params.as_ref().and_then(|p| p.get("mode")).and_then(|v| v.as_str()), Some(mode.id()));
+            assert!(item.tip.as_deref().is_some_and(|t| !t.is_empty()), "tooltip note for {:?}", mode);
+        }
+    }
+
+    let mut h = narrow_chat();
+    h.call("ui.resize", json!({"width": 1600, "height": 1000}));
+    h.app.agent_chat.state = Some(State::Ready);
+    h.frames(3);
+    let boxed = rect_of("agent_chat:composer_box").expect("composer box");
+    let perms = rect_of("agent_chat:permissions").expect("inline permissions button");
+    let send = rect_of("agent_chat:send").expect("send button");
+    assert!(boxed.contains_rect(perms), "permissions trigger sits inside composer box ({perms:?} in {boxed:?})");
+    assert!(perms.right() <= send.left() + 1.0, "permissions trigger sits to the left of send ({perms:?} vs {send:?})");
+}
+
+#[test]
+fn composer_unifies_stop_and_queue_on_primary_action_button() {
+    use solidcraft_ui_registry::{handle_at, rect_of};
+    let mut h = narrow_chat();
+    h.call("ui.resize", json!({"width": 1600, "height": 1000}));
+    let script = Script::default();
+    h.app.agent_chat.backend = Some(Box::new(script.clone()));
+    h.app.agent_chat.running_id = "claude".into();
+    h.app.agent_chat.state = Some(State::Busy);
+
+    // Busy with empty draft: far-right circular button is Stop, no separate Queue button.
+    h.frames(2);
+    assert!(handle_at("agent_chat:stopturn").is_some(), "busy + empty draft shows Stop button");
+    assert!(rect_of("agent_chat:send").is_none(), "no separate Queue button when draft is empty");
+
+    // Busy with draft text: the same circular button switches to Send/Queue.
+    h.app.agent_chat.input = "follow up after this turn".into();
+    h.frames(2);
+    assert!(rect_of("agent_chat:send").is_some(), "busy + draft shows unified Send/Queue button");
+    assert!(handle_at("agent_chat:stopturn").is_none(), "Stop yields to Send/Queue while draft is present");
+
+    // Clicking the unified button queues the draft and returns the button to Stop once cleared.
+    h.step(&json!({"click": {"handle": "agent_chat:send"}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.agent_chat.pending.len(), 1, "clicking unified button while busy queues draft");
+    assert!(h.app.agent_chat.input.is_empty(), "draft cleared after queueing");
+    assert!(handle_at("agent_chat:stopturn").is_some(), "button returns to Stop once draft is empty");
+}
