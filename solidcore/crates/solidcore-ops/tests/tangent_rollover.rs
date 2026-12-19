@@ -5367,12 +5367,23 @@ fn the_dip_fill_oracle_is_the_square_corner_s_closed_form() {
 /// sections, the rail on the wall in two (each end face to T1 or T2), the rail on the floor in
 /// three, the arch's edge in three (split at T1 and T2) and the two sections: 18 - 28 + 12 = 2.
 ///
+/// The two pieces on the wall carry their definition, a procedural blend; the piece on the
+/// edge's pipe is kept as its net, as a round rolled on an edge all along is.
+///
 /// Valid at every level, one solid, the volume the L's plus [`dip_fill`] within the fit's bound
-/// (the solver's 1e-5 over the round's face of about 20 x 14).
+/// (the solver's 1e-5 over the round's face of about 20 x 14). At R9 and at R8.5 (rail 10.5
+/// high, off the wall between y = 6.34 and 13.66).
 #[test]
 fn a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there() {
     fixes();
-    let (z0, bump, r) = (12.0, -2.0, 9.0);
+    for r in [9.0, 8.5] {
+        dipping_arch_round(r);
+    }
+}
+
+/// [`a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there`] at radius `r`.
+fn dipping_arch_round(r: f64) {
+    let (z0, bump) = (12.0, -2.0);
     let b = arched_l(z0, bump);
     let before = b.volume(1e-10).unwrap();
     // the L of `a_round_wider_than_an_arched_wall_rolls_on_its_curved_top_edge`
@@ -5383,13 +5394,30 @@ fn a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there() {
     let report = b.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{report}");
     assert_eq!(b.solid_count().unwrap(), 1);
-    assert_eq!(b.counts().unwrap(), [12, 28, 18]);
+    assert_eq!(b.counts().unwrap(), [12, 28, 18], "R{r}");
+    let (k, brep) = common::kernel_copy(&b);
+    let defined = brep
+        .face_list()
+        .iter()
+        .filter(|&&f| {
+            brep.face(f)
+                .unwrap()
+                .surface
+                .as_ref()
+                .unwrap()
+                .procedural_blend()
+                .is_some()
+        })
+        .count();
+    assert_eq!(
+        defined, 2,
+        "R{r}: the two pieces on the wall carry their definition"
+    );
     // the arch's edge stays an edge at its middle, between the arch and the round: neither of
     // its faces is a plane. The edge there is the rail the round's piece on the edge's pipe was
     // traced to, so it lies on the arch's edge within the solver's fit (1e-5) and twice the
     // edge's own tolerance, the bound a rail rolled onto an edge is accepted on (the roll-over's
     // `rail_on_edge`), not exactly
-    let (k, brep) = common::kernel_copy(&b);
     let (y_mid, z_mid, _, _) = arch(z0, bump, 0.5);
     let q = solidcore::Vec3::new(2.0, y_mid, z_mid);
     let (middle, gap) = brep
