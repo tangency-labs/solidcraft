@@ -66,6 +66,9 @@ pub struct CuttingLine {
     kind: SectionKind,
     points: Vec<Vec2>,
     arrows: ArrowSide,
+    excluded_occurrences: Vec<Vec<u64>>,
+    profiles_only: bool,
+    depth_mm: Option<f64>,
 }
 
 /// A cutting line as it is saved, before its checks.
@@ -75,19 +78,35 @@ struct Stored {
     kind: SectionKind,
     points: Vec<Vec2>,
     arrows: ArrowSide,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    excluded_occurrences: Vec<Vec<u64>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    profiles_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    depth_mm: Option<f64>,
 }
 
 impl TryFrom<Stored> for CuttingLine {
     type Error = DocError;
 
     fn try_from(s: Stored) -> Result<CuttingLine> {
-        CuttingLine::new(s.kind, s.points, s.arrows)
+        let mut line = CuttingLine::new(s.kind, s.points, s.arrows)?;
+        line.set_excluded_occurrences(s.excluded_occurrences)?;
+        line.set_depth(s.profiles_only, s.depth_mm)?;
+        Ok(line)
     }
 }
 
 impl From<CuttingLine> for Stored {
     fn from(line: CuttingLine) -> Stored {
-        Stored { kind: line.kind, points: line.points, arrows: line.arrows }
+        Stored {
+            kind: line.kind,
+            points: line.points,
+            arrows: line.arrows,
+            excluded_occurrences: line.excluded_occurrences,
+            profiles_only: line.profiles_only,
+            depth_mm: line.depth_mm,
+        }
     }
 }
 
@@ -108,11 +127,86 @@ impl SectionKind {
     }
 }
 
+#[cfg(test)]
+mod occurrence_exclusion_tests {
+    use super::*;
+
+    #[test]
+    fn exclusion_follows_the_occurrence_subtree_and_survives_save() {
+        let line = CuttingLine::new(SectionKind::Full, vec![Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0)], ArrowSide::Left).unwrap();
+        let mut saved = serde_json::to_value(line).unwrap();
+        assert!(saved.get("excluded_occurrences").is_none());
+        assert!(saved.get("profiles_only").is_none());
+        assert!(saved.get("depth_mm").is_none());
+        saved["excluded_occurrences"] = serde_json::json!([[3, 7]]);
+        saved["profiles_only"] = serde_json::json!(true);
+        let loaded: CuttingLine = serde_json::from_value(saved.clone()).unwrap();
+        assert!(loaded.excludes_occurrence(&[3, 7, 1]));
+        assert!(loaded.excludes_occurrence(&[3, 7]));
+        assert!(!loaded.excludes_occurrence(&[4, 7]));
+        assert!(!loaded.excludes_occurrence(&[3]));
+        assert!(loaded.profiles_only());
+        assert_eq!(serde_json::to_value(loaded).unwrap(), saved);
+    }
+
+    #[test]
+    fn finite_depth_round_trips_and_rejects_invalid_values() {
+        let mut line = CuttingLine::new(SectionKind::Full, vec![Vec2::ZERO, Vec2::new(5.0, 0.0)], ArrowSide::Left).unwrap();
+        for depth in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e13] {
+            assert!(line.set_depth(false, Some(depth)).is_err());
+        }
+        assert!(line.set_depth(true, Some(10.0)).is_err());
+        line.set_depth(false, Some(10.0)).unwrap();
+        let saved = serde_json::to_value(&line).unwrap();
+        assert_eq!(saved["depth_mm"], 10.0);
+        assert_eq!(serde_json::from_value::<CuttingLine>(saved).unwrap(), line);
+    }
+}
+
 impl ArrowSide {
     pub const ALL: [ArrowSide; 2] = [ArrowSide::Left, ArrowSide::Right];
 }
 
 impl CuttingLine {
+    pub fn profiles_only(&self) -> bool {
+        self.profiles_only
+    }
+
+    /// A finite depth, in model millimetres behind the cutting plane.
+    pub fn depth_mm(&self) -> Option<f64> {
+        self.depth_mm
+    }
+
+    pub fn set_depth(&mut self, profiles_only: bool, depth_mm: Option<f64>) -> Result<()> {
+        require(!(profiles_only || depth_mm.is_some()) || self.kind == SectionKind::Full, || {
+            "section depth requires a straight full section".into()
+        })?;
+        require(!(profiles_only && depth_mm.is_some()), || "profiles only and finite depth are mutually exclusive".into())?;
+        require(depth_mm.is_none_or(|depth| depth.is_finite() && depth > 0.0 && depth <= MAX_NUMBER), || {
+            "section depth must be positive, finite and within 1e12 mm".into()
+        })?;
+        self.profiles_only = profiles_only;
+        self.depth_mm = depth_mm;
+        Ok(())
+    }
+
+    pub fn excluded_occurrences(&self) -> &[Vec<u64>] {
+        &self.excluded_occurrences
+    }
+
+    pub fn set_excluded_occurrences(&mut self, paths: Vec<Vec<u64>>) -> Result<()> {
+        require(paths.is_empty() || self.kind == SectionKind::Full, || "occurrence exclusions require a straight full section".into())?;
+        require(paths.iter().all(|path| !path.is_empty()), || "excluded occurrences require a nonempty path".into())?;
+        super::view::check_occurrence_paths(&[], &paths)?;
+        self.excluded_occurrences = paths;
+        Ok(())
+    }
+
+    /// Whether this occurrence or one of its parents was excluded from the cut.
+    pub fn excludes_occurrence(&self, path: &[u64]) -> bool {
+        self.excluded_occurrences.iter().any(|excluded| path.starts_with(excluded))
+    }
+
     /// The line through `points` of shape `kind`, its arrows to `arrows`. Every point is finite and
     /// within 1e12 mm, there are 2 to [`MAX_POINTS`] of them, and each segment is at least
     /// [`MIN_LENGTH`] long. A square turn and parallel legs are within [`PARALLEL`] (the cosine or
@@ -153,7 +247,7 @@ impl CuttingLine {
                 })?;
             }
         }
-        Ok(CuttingLine { kind, points, arrows })
+        Ok(CuttingLine { kind, points, arrows, excluded_occurrences: Vec::new(), profiles_only: false, depth_mm: None })
     }
 
     pub fn kind(&self) -> SectionKind {

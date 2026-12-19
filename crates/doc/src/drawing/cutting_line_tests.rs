@@ -285,7 +285,14 @@ fn a_line_round_trips_and_a_bad_one_is_refused_on_reading() {
     let text = serde_json::to_string(&cut).unwrap();
     assert!(text.starts_with(r#"{"kind":"half","points":"#) && text.ends_with(r#","arrows":"right"}"#), "{text}");
     assert_eq!(serde_json::from_str::<CuttingLine>(&text).unwrap(), cut);
-    let bent = Stored { kind: SectionKind::Half, points: vec![Vec2::ZERO, Vec2::X, Vec2::new(2.0, 0.5)], arrows: ArrowSide::Right };
+    let bent = Stored {
+        kind: SectionKind::Half,
+        points: vec![Vec2::ZERO, Vec2::X, Vec2::new(2.0, 0.5)],
+        arrows: ArrowSide::Right,
+        excluded_occurrences: Vec::new(),
+        profiles_only: false,
+        depth_mm: None,
+    };
     let bent = serde_json::to_string(&bent).unwrap();
     assert!(serde_json::from_str::<CuttingLine>(&bent).unwrap_err().to_string().contains("turns a square corner"));
     let mut extra = serde_json::to_value(&cut).unwrap();
