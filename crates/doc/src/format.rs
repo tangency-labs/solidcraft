@@ -1164,6 +1164,10 @@ fn finish_decode(
         d.features.iter().map(|f| f.id).chain(d.components.iter().map(|c| c.id)).chain(d.occurrences.iter().map(|o| o.id)).max().unwrap_or(0);
     let floor = largest.checked_add(1).ok_or_else(|| DocError::Invalid("damaged design: the id space is exhausted".into()))?;
     d.next_id = d.next_id.max(floor).max(1);
+    // Repair saved user parameter groups before they contribute to `next_item_id`, so bogus or
+    // exhausted group ids (such as `u64::MAX` / `u64::MAX - 1`) are dropped with a warning while
+    // valid group ids still raise the shared counter floor before `normalise` allocates new ids.
+    d.validate_user_parameter_groups();
     // These lists used to allocate independently. Keep their existing identities, but never
     // let a later deletion make them available again after loading an older design.
     d.next_id = d.next_item_id()?;
@@ -2094,6 +2098,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn namespace_legacy_unit_rename_keeps_limit_sized_expressions_readable() {
+        let mut file: Value = serde_json::from_str(&Document::new("Old").to_json()).unwrap();
+        file["format"] = Value::from("solidcraft/69");
+        file.as_object_mut().unwrap().remove("format_pending");
+        file["params"] = serde_json::json!([
+            {"name":"g","expr":"2","unit":""},
+            {"name":"total","expr":format!("g{} + 1"," ".repeat(4091)), "unit":""}
+        ]);
+        let opened = read(&file.to_string()).unwrap();
+        assert_eq!(opened.param("total").unwrap().expr, "g_param + 1");
+        assert_eq!(opened.param_values().0["total"].v, 3.0);
+        assert_eq!(read(&opened.to_json()).unwrap(), opened);
+    }
+
     /// An older design whose parameters, feature inputs and dimensions are named after what are
     /// now units (#4811) opens with them renamed, and everything that uses them reads them as the
     /// build that saved it did: the same values, nothing failing, comments that say why, and the
@@ -2161,6 +2180,7 @@ mod tests {
             plane: crate::PlaneRef::Offset { base: Box::new(crate::PlaneRef::Origin { name: "XY".into() }), distance: "qqlb * 2".into() },
             center: cad_values::Vec2::ZERO,
             width: 40.0,
+            height: None,
             angle: 0.0,
             opacity: 0.5,
             flip: false,
@@ -2583,6 +2603,7 @@ mod tests {
             .add_feature(
                 FeatureKind::Extrude {
                     thin: None,
+                    target_features: Vec::new(),
                     sketch: crate::SketchId(sketch),
                     profiles: ProfileSel::All,
                     extent: Extent {
@@ -3920,6 +3941,7 @@ mod tests {
                     "plane": {"type": "origin", "name": "XY"}, "center": [0, 0], "width": 10,
                     "angle": 0, "opacity": 0.5, "flip": false, "visible": true}),
             ),
+            ("point_clouds", json!({"id": 100, "name": "Scan", "origin": [0, 0, 0], "points": ""})),
             ("joints", json!({"id": 100, "name": "Joint", "kind": "rigid", "a": origin, "b": origin})),
             ("contact_sets", json!({"id": 100, "name": "Contact", "occurrences": []})),
             ("studies", json!({"id": 100, "name": "Study", "steps": 10, "keys": []})),
@@ -3929,7 +3951,7 @@ mod tests {
         for (field, item) in cases {
             let json = edited(&Document::new("Legacy IDs"), |v| {
                 v.as_object_mut().unwrap().remove("next_id");
-                if matches!(field, "browser_groups" | "timeline_groups" | "canvases") {
+                if matches!(field, "browser_groups" | "timeline_groups" | "canvases" | "point_clouds") {
                     v[field] = json!([item]);
                 } else if field == "configs" {
                     v[field] = item;
@@ -3939,17 +3961,19 @@ mod tests {
             });
             let mut back = read(&json).unwrap_or_else(|e| panic!("{field}: {e}"));
             assert_eq!(back.next_id, 101, "{field}");
-            if field == "canvases" {
-                // A canvas's id saves as the number it loaded as (#1017), and a text id does not load.
+            if matches!(field, "canvases" | "point_clouds") {
+                // A canvas's or point cloud's id saves as the number it loaded as (#1017), and a
+                // text id does not load.
                 let saved: Value = serde_json::from_str(&back.to_json()).unwrap();
-                assert_eq!(saved["canvases"][0]["id"], json!(100));
+                assert_eq!(saved[field][0]["id"], json!(100), "{field}");
                 let text = json.replace("\"id\":100", "\"id\":\"00000000000000000000000034\"");
-                assert_ne!(text, json, "the canvas's id is in the file");
-                assert!(read(&text).is_err(), "a canvas's text id is refused");
+                assert_ne!(text, json, "{field}: the id is in the file");
+                assert!(read(&text).is_err(), "{field}: a text id is refused");
             }
             back.browser_groups.clear();
             back.timeline_groups.clear();
             back.canvases.clear();
+            back.point_clouds.clear();
             back.assembly = Default::default();
             back.configs = Default::default();
             let mut reopened = read(&back.to_json()).unwrap();
