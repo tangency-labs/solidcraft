@@ -6253,6 +6253,11 @@ mod tests {
         let why = s.execute("view.save", &unusable).unwrap_err().to_string();
         assert!(why.contains("`fov` is -1,"), "{why}");
         assert!(s.doc.named_views.is_empty(), "nothing was saved");
+        // The upper limit is named too: 3.5 is not below 0, yet the camera cannot go there.
+        let too_wide = json!({"name": "Wide", "camera": {"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 100, "fov": 3.5}});
+        let why = s.execute("view.save", &too_wide).unwrap_err().to_string();
+        assert!(why.contains("`fov` is 3.5,") && why.contains("not including, π"), "{why}");
+        assert!(s.doc.named_views.is_empty(), "nothing was saved");
         let ok = json!({"name": "Good", "camera": {"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 100, "fov": 0.5}});
         run(&mut s, "view.save", ok);
         let applied = run(&mut s, "view.apply", json!({"view": "Good"}));
