@@ -1382,7 +1382,11 @@ impl RotationalSweepGeometry {
 
         let mut flip_orients = false;
         if let Some(to_trim) = &surf_to_trim {
-            let start_param = to_trim.natural_uv_domain_with_nurb(k)?.min();
+            // A radial edge can start on the axis. Its surface of revolution has a
+            // collapsed parameter boundary there, so its corner has no regular normal.
+            // This branch is planar: the interior normal has the same orientation
+            // everywhere and supplies the sign without evaluating the collapsed rim.
+            let start_param = to_trim.natural_uv_domain_with_nurb(k)?.mid();
             let plane_normal = to_trim.evaluate_normal(k, start_param, Side::Left, Side::Left)?;
             let dot = normal.dot(plane_normal);
             if dot.abs() < 0.8 {
@@ -1998,6 +2002,21 @@ mod tests {
         let s = g.edge_sweep_higher(&k, &b, e).unwrap();
         assert!(s.surface.is_none());
         assert_eq!(s.face_tol, -1.0);
+    }
+
+    /// A radial line starting at the axis sweeps a regular quarter-disc, despite
+    /// its B-spline surface having a collapsed boundary. Reversing the line must
+    /// still build the sector and its three non-degenerate boundary curves.
+    #[test]
+    fn a_radial_edge_at_the_axis_sweeps_a_partial_disc() {
+        let k = Kernel::default();
+        for (a, b) in [(Vec3::ZERO, Vec3::X * 2.0), (Vec3::X * 2.0, Vec3::ZERO)] {
+            let (body, edge) = wire(a, b);
+            let sector = z_sweep(90.0).edge_sweep_higher(&k, &body, edge).unwrap();
+            assert!(sector.surface.is_some());
+            assert!(sector.normal.is_some());
+            assert_eq!(sector.trim_curves.len(), 3);
+        }
     }
 
     /// A line whose end lies within `eps` of the axis is revolved from that end moved

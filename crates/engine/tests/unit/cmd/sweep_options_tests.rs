@@ -969,3 +969,32 @@ fn an_edge_picked_on_a_swept_spline_wall_survives_a_change_of_the_spline() {
     assert!(ok(&s), "the fillet still finds its edge");
     assert_eq!(s.world_state().unwrap().body("Swept").unwrap().body.face_count(), before, "the same faces, one of them the round");
 }
+
+/// The issue's command path: a one-sided square reaches the radius-2 fillet's axis.
+#[test]
+fn sweep_profile_touching_round_centre_cuts() {
+    let mut s = crate::session();
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 100, "width": 100, "height": 20,
+        "corner": [0, 0, 0], "operation": "new", "body_name": "Base"}),
+    );
+    run(&mut s, "solid.fillet", json!({"edges": [[100, 0, 10]], "radius": 2, "body": "Base"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 18], "p1": [2, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.sweep",
+        json!({"sketch": 3, "profiles": [0], "operation": "cut",
+        "path_body": "Base", "path_edges": [[50, 0, 20], [99.414, 0.586, 20], [100, 50, 20]],
+        "exact_regions": true, "all_bodies_touched": true}),
+    );
+    // Filleted base: 100*100*20 - (2*2 - pi*2*2/4)*20.
+    // Removed: two disjoint 98*2*2 straight prisms, plus a quarter disk of radius 2
+    // and height 2: 784 + 2*pi. Remaining volume: 199136 + 18*pi mm³.
+    let want = 199_136.0 + 18.0 * PI;
+    let got = only_volume(&s);
+    assert!((got - want).abs() < 1e-5, "volume {got}, expected {want}");
+}
