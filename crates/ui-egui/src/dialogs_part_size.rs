@@ -516,6 +516,12 @@ mod tests {
             assert!(app.messages.iter().all(|m| !m.text.contains("must be an id or a name")));
         }
         app.session.selection.clear();
+        // Standard Parts looks the library over first, and Insert Part opens on the part picked
+        // there (`parts_gallery`).
+        app.start("parts.library");
+        assert!(app.parts_gallery.open, "the gallery, not the dialog, comes first");
+        app.parts_gallery.open = false;
+        app.parts_pick = Some(crate::parts_gallery::Pick { family: "hex_nut".into(), size: None, grade: None });
         app.start("parts.library");
         assert!(matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Part(_))));
 
