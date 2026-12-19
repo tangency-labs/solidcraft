@@ -3772,7 +3772,8 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         shown_pick: bool,
     },
-    /// Surface bodies sewn along shared edges into the first one (a solid when they close).
+    /// Surface bodies sewn along shared edges into the first one (a solid when they close, unless
+    /// `stays_surface`).
     Stitch {
         bodies: Vec<BodyName>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3783,6 +3784,11 @@ pub enum FeatureKind {
         /// Whether an open sheet is the intended result; does not change what gets sewn.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         allow_open: bool,
+        /// A result whose shells close stays a closed surface body, to be trimmed and matched
+        /// further, until a Stitch without it makes it a solid. Unset (and in designs saved before
+        /// it), a result that closes is a solid.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stays_surface: bool,
         /// Source-scoped refined Form seam. Ordinary Stitch has no seam record.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         form_seam: Option<Box<crate::forms::RefinedWeldSeam>>,

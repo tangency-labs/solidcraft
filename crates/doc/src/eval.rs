@@ -30569,7 +30569,7 @@ fn replay_planned(
         // As a Combine's copies change its target, the copies sew into the same body, or into this
         // pattern's copy of it for the same instance where the pattern copies that body too. A
         // refined weld of two Forms is still refused.
-        if let FeatureKind::Stitch { bodies, body_features, tolerance, allow_open, form_seam: None } = &src.kind {
+        if let FeatureKind::Stitch { bodies, body_features, tolerance, allow_open, stays_surface, form_seam: None } = &src.kind {
             if let Some(batch) = pending.take() {
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
             }
@@ -30621,8 +30621,9 @@ fn replay_planned(
                 let onto = mb.traced();
                 let operands: Vec<&Traced> = std::iter::once(&onto).chain(&copies).collect();
                 let mut out = mb.remade(Traced::step(made, &operands));
-                // Sewn closed, a surface body is a solid, as the Stitch's own result is.
-                out.sheet = false;
+                // Sewn closed, a surface body is a solid, or stays a surface body, as the Stitch's own
+                // result does.
+                out.sheet = *stays_surface;
                 if let Some(slot) = st.bodies.get_mut(i) {
                     *slot = out;
                 }
