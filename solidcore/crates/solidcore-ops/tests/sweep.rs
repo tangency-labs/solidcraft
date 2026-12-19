@@ -2197,7 +2197,10 @@ fn a_loft_sheet_to_a_turned_square_is_a_band() {
 fn cut_cubic(bezier: [[f64; 3]; 4], cuts: &[f64]) -> Curve {
     use solidcore::nurbs::crv_basic::Curve as Nurb;
     use solidcore::nurbs::math::{CPoint, NOW};
-    let pw = bezier.iter().map(|&[x, y, z]| CPoint::new(x, y, z, NOW)).collect();
+    let pw = bezier
+        .iter()
+        .map(|&[x, y, z]| CPoint::new(x, y, z, NOW))
+        .collect();
     let mut c = Nurb::new(pw, 3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).unwrap();
     for &t in cuts {
         c = c.insert_knot(t, 1).unwrap();
@@ -2218,8 +2221,18 @@ fn cut_cubic(bezier: [[f64; 3]; 4], cuts: &[f64]) -> Curve {
 /// the sections' ends, bit for bit.
 #[test]
 fn a_loft_sheet_between_sections_cut_apart_is_skinned_on_the_knots_they_need() {
-    let low = [[0.0, 0.0, 0.0], [1.0, 2.0, 0.0], [2.0, -2.0, 0.0], [3.0, 0.0, 0.0]];
-    let high = [[0.0, 0.0, 5.0], [1.0, -1.0, 5.0], [2.0, 3.0, 5.0], [3.0, 1.0, 5.0]];
+    let low = [
+        [0.0, 0.0, 0.0],
+        [1.0, 2.0, 0.0],
+        [2.0, -2.0, 0.0],
+        [3.0, 0.0, 0.0],
+    ];
+    let high = [
+        [0.0, 0.0, 5.0],
+        [1.0, -1.0, 5.0],
+        [2.0, 3.0, 5.0],
+        [3.0, 1.0, 5.0],
+    ];
     let sections = [
         vec![cut_cubic(low, &[0.25, 0.5, 0.75])],
         vec![cut_cubic(high, &[0.3, 0.6])],
@@ -2228,7 +2241,10 @@ fn a_loft_sheet_between_sections_cut_apart_is_skinned_on_the_knots_they_need() {
     let (record, _) = b.to_record().unwrap();
     let net = solidcore_ops::surface_cvs::face_net(&record, 0).unwrap();
     assert_eq!([net.rows, net.cols], [2, 6]);
-    assert_eq!(net.knots[1], [0.0, 0.0, 0.0, 0.0, 0.25, 0.75, 1.0, 1.0, 1.0, 1.0]);
+    assert_eq!(
+        net.knots[1],
+        [0.0, 0.0, 0.0, 0.0, 0.25, 0.75, 1.0, 1.0, 1.0, 1.0]
+    );
     let corners = [net.points[0], net.points[5], net.points[6], net.points[11]];
     let mut ends = vec![low[0], low[3], high[0], high[3]];
     let mut got = corners.to_vec();
@@ -2236,6 +2252,46 @@ fn a_loft_sheet_between_sections_cut_apart_is_skinned_on_the_knots_they_need() {
     ends.sort_by_key(key);
     got.sort_by_key(key);
     assert_eq!(got, ends);
+}
+
+/// A section whose knot vector is not its curve's is refused as before #34057 (CodeRabbit on
+/// #35144): a cubic of seven points on `0³, 0.125, 0.5, 1, 1.5, 2⁴` (three zeros, not four) is
+/// not clamped. Moved onto [0, 1] it would read as the clamped `0⁴, 0.25, 0.5, 0.75, 1⁴` of a
+/// cubic cut at 0.25, 0.5 and 0.75, a different curve, so the common knots leave its column to
+/// the parse, which refuses it; the same points on that clamped vector loft.
+#[test]
+fn a_loft_sheet_section_whose_knots_are_not_its_curves_is_refused() {
+    let low = [
+        [0.0, 0.0, 0.0],
+        [1.0, 2.0, 0.0],
+        [2.0, -2.0, 0.0],
+        [3.0, 0.0, 0.0],
+    ];
+    let high = [
+        [0.0, 0.0, 5.0],
+        [1.0, -1.0, 5.0],
+        [2.0, 3.0, 5.0],
+        [3.0, 1.0, 5.0],
+    ];
+    let Curve::Nurbs { points, knots, .. } = cut_cubic(low, &[0.25, 0.5, 0.75]) else {
+        panic!("a NURBS curve")
+    };
+    let bad = Curve::Nurbs {
+        degree: 3,
+        points: points.clone(),
+        knots: vec![0.0, 0.0, 0.0, 0.125, 0.5, 1.0, 1.5, 2.0, 2.0, 2.0, 2.0],
+    };
+    let good = Curve::Nurbs {
+        degree: 3,
+        points,
+        knots,
+    };
+    let high = cut_cubic(high, &[0.3, 0.6]);
+    assert!(matches!(
+        loft_sheet(&[vec![bad], vec![high.clone()]], 1),
+        Err(Error::Argument)
+    ));
+    assert!(loft_sheet(&[vec![good], vec![high]], 1).is_ok());
 }
 
 /// A loft at degree 1 between two 40 by 40 squares 20 apart, each with a circular hole of

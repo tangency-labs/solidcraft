@@ -16,7 +16,9 @@ fn curve(points: &[[f64; 3]], degree: usize, knots: &[f64]) -> Curve {
 
 /// `c` with each of `knots` inserted once: the same curve, one control point more for each.
 fn inserted(c: &Curve, knots: &[f64]) -> Curve {
-    knots.iter().fold(c.clone(), |c, &t| c.insert_knot(t, 1).unwrap())
+    knots
+        .iter()
+        .fold(c.clone(), |c, &t| c.insert_knot(t, 1).unwrap())
 }
 
 const BEZIER: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
@@ -24,7 +26,12 @@ const BEZIER: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
 /// One cubic arc, on `[0, 1]`.
 fn arc() -> Curve {
     curve(
-        &[[0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [2.0, -1.0, 0.0], [3.0, 0.0, 0.0]],
+        &[
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [2.0, -1.0, 0.0],
+            [3.0, 0.0, 0.0],
+        ],
         3,
         &BEZIER,
     )
@@ -58,7 +65,12 @@ fn union_ends(curves: &[Curve]) -> Vec<Vec<CPoint>> {
 fn rows_of_one_polynomial_each_keep_only_the_end_knots() {
     let a = inserted(
         &curve(
-            &[[0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [2.0, -1.0, 0.0], [3.0, 0.0, 0.0]],
+            &[
+                [0.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [2.0, -1.0, 0.0],
+                [3.0, 0.0, 0.0],
+            ],
             3,
             &[0.0, 0.0, 0.0, 0.0, 2.0, 2.0, 2.0, 2.0],
         ),
@@ -66,19 +78,31 @@ fn rows_of_one_polynomial_each_keep_only_the_end_knots() {
     );
     let b = inserted(
         &curve(
-            &[[0.0, 0.0, 5.0], [1.0, 3.0, 5.0], [2.0, -2.0, 5.0], [3.0, 1.0, 5.0]],
+            &[
+                [0.0, 0.0, 5.0],
+                [1.0, 3.0, 5.0],
+                [2.0, -2.0, 5.0],
+                [3.0, 1.0, 5.0],
+            ],
             3,
             &BEZIER,
         ),
         &[0.25, 0.5, 0.75],
     );
-    let line = curve(&[[0.0, 0.0, 10.0], [3.0, 0.0, 10.0]], 1, &[0.0, 0.0, 1.0, 1.0]);
+    let line = curve(
+        &[[0.0, 0.0, 10.0], [3.0, 0.0, 10.0]],
+        1,
+        &[0.0, 0.0, 1.0, 1.0],
+    );
     let given = [a, b, line];
     let made = common_knots_within(&given, 1e-9).unwrap().unwrap();
     assert_eq!(made.curves.len(), 3);
     for c in &made.curves {
         assert_eq!(c.degree(), 3);
-        assert_eq!(c.knots(), [0.0, 0.0, 0.0, 0.0, 0.25, 0.75, 1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(
+            c.knots(),
+            [0.0, 0.0, 0.0, 0.0, 0.25, 0.75, 1.0, 1.0, 1.0, 1.0]
+        );
         assert_eq!(c.cpts().len(), 6);
     }
     assert!(made.bound <= 1e-9, "{}", made.bound);
@@ -101,7 +125,13 @@ fn rows_of_one_polynomial_each_keep_only_the_end_knots() {
 fn a_knot_one_row_needs_stays_for_every_row() {
     let spline = inserted(
         &curve(
-            &[[0.0, 1.0, 1.0], [1.0, 3.0, 1.0], [2.0, 0.0, 1.0], [3.0, 3.0, 1.0], [4.0, 1.0, 1.0]],
+            &[
+                [0.0, 1.0, 1.0],
+                [1.0, 3.0, 1.0],
+                [2.0, 0.0, 1.0],
+                [3.0, 3.0, 1.0],
+                [4.0, 1.0, 1.0],
+            ],
             3,
             &[0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0],
         ),
@@ -110,7 +140,10 @@ fn a_knot_one_row_needs_stays_for_every_row() {
     let given = [inserted(&arc(), &[0.2, 0.4, 0.8]), spline];
     let made = common_knots_within(&given, 1e-6).unwrap().unwrap();
     for c in &made.curves {
-        assert_eq!(c.knots(), [0.0, 0.0, 0.0, 0.0, 0.2, 0.5, 0.8, 1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(
+            c.knots(),
+            [0.0, 0.0, 0.0, 0.0, 0.2, 0.5, 0.8, 1.0, 1.0, 1.0, 1.0]
+        );
         assert_eq!(c.cpts().len(), 7);
     }
     assert!(made.bound <= 1e-6, "{}", made.bound);
@@ -131,4 +164,37 @@ fn no_result_where_nothing_goes_and_refusals() {
     for tol in [0.0, -1.0, f64::NAN, f64::INFINITY] {
         assert!(common_knots_within(&two, tol).is_err(), "{tol}");
     }
+}
+
+/// A knot vector that is not its curve's is refused before the reparameterisation, which sets
+/// the end knots and would make it one: CodeRabbit's example on #35144, a cubic of seven points
+/// on `0³, 0.125, 0.5, 1, 1.5, 2⁴` (three zeros, not four), comes out of `reparam_to_interval`
+/// as the clamped `0⁴, 0.25, 0.5, 0.75, 1⁴` of a cubic cut at 0.25, 0.5 and 0.75, a different
+/// curve. So do a vector one knot short, one that decreases and one over a span of no length.
+#[test]
+fn a_knot_vector_not_the_curves_is_refused_before_it_is_moved() {
+    let cut = inserted(&arc(), &[0.25, 0.5, 0.75]);
+    let good = inserted(&arc(), &[0.3, 0.6]);
+    let with = |knots: &[f64]| Curve::new(cut.cpts().to_vec(), 3, knots.to_vec()).unwrap();
+    for knots in [
+        &[0.0, 0.0, 0.0, 0.125, 0.5, 1.0, 1.5, 2.0, 2.0, 2.0, 2.0][..],
+        &[0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0][..],
+        &[0.0, 0.0, 0.0, 0.0, 0.5, 0.25, 0.75, 1.0, 1.0, 1.0, 1.0][..],
+        &[1.0; 11][..],
+    ] {
+        let bad = with(knots);
+        assert!(
+            common_knots_within(&[good.clone(), bad.clone()], 1e-6).is_err(),
+            "{knots:?}"
+        );
+        assert!(
+            common_knots_within(&[bad, good.clone()], 1e-6).is_err(),
+            "{knots:?}"
+        );
+    }
+    // the same points on their own clamped vector are taken
+    let clamped = with(&[0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0]);
+    assert!(common_knots_within(&[good, clamped], 1e-6)
+        .unwrap()
+        .is_some());
 }

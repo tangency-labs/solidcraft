@@ -43,6 +43,7 @@ use crate::nurbs::crv_deviation::certified_distance;
 use crate::nurbs::crv_tool::p2::make_compatible_exact;
 use crate::nurbs::geom::Interval;
 use crate::nurbs::math::{CPoint, NOW, NOZ};
+use crate::nurbs::nurbs_crv::is_clamped;
 use crate::nurbs::srf_basic::{Direction, Surface};
 use crate::nurbs::srf_tool::p4::remove_knots_constrained;
 
@@ -72,9 +73,10 @@ pub struct CommonKnots {
 ///
 /// # Errors
 ///
-/// `InvalidInput` for fewer than two curves or a `tol` that is not a positive number; those of
-/// the reparameterisation, of [`make_compatible_exact`], of the removal and of the certificate
-/// (knots not clamped, numbers not finite).
+/// `InvalidInput` for fewer than two curves, a `tol` that is not a positive number, or a knot
+/// vector that is not a clamped one of the curve's size (checked before anything uses it);
+/// those of the reparameterisation, of [`make_compatible_exact`], of the removal and of the
+/// certificate (numbers not finite).
 pub fn common_knots_within(curves: &[Curve], tol: f64) -> Result<Option<CommonKnots>> {
     if curves.len() < 2 {
         return Err(SolidError::invalid_input(OP, "fewer than two curves"));
@@ -83,6 +85,14 @@ pub fn common_knots_within(curves: &[Curve], tol: f64) -> Result<Option<CommonKn
         return Err(SolidError::invalid_input(
             OP,
             "a tolerance that is not a positive number",
+        ));
+    }
+    // the reparameterisation below sets the end knots: a knot vector that is not one of the
+    // curve's (its length, its order, its clamped ends) would come out as another curve's
+    if curves.iter().any(|c| !knots_of(c)) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a knot vector that is not a clamped one of its curve's size",
         ));
     }
     if curves
@@ -151,6 +161,18 @@ pub fn common_knots_within(curves: &[Curve], tol: f64) -> Result<Option<CommonKn
         curves: made,
         bound,
     }))
+}
+
+/// Whether `c`'s knots are a clamped, non-decreasing vector of `points + degree + 1` finite
+/// numbers over a span of positive length.
+fn knots_of(c: &Curve) -> bool {
+    let (u, p) = (c.knots(), c.degree());
+    let size = c.cpts().len().checked_add(p).and_then(|n| n.checked_add(1));
+    Some(u.len()) == size
+        && u.iter().all(|x| x.is_finite())
+        && u.windows(2).all(|w| matches!(w, [a, b] if a <= b))
+        && is_clamped(u, p)
+        && matches!((u.first(), u.last()), (Some(a), Some(b)) if a < b)
 }
 
 /// Whether `after` starts with the first two points of `before` and ends with its last two.

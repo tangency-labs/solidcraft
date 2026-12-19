@@ -521,7 +521,7 @@ fn parse(k: &Kernel, curves: &[Curve]) -> Out<Made> {
     for c in curves {
         let piece = match c {
             Curve::Line { start, end } => {
-                reals += 6;
+                reals = reals.saturating_add(flat_len(c));
                 PathPiece::of_curve(line(*start, *end)?)
             }
             Curve::Arc {
@@ -532,7 +532,7 @@ fn parse(k: &Kernel, curves: &[Curve]) -> Out<Made> {
                 start,
                 end,
             } => {
-                reals += 12;
+                reals = reals.saturating_add(flat_len(c));
                 if ![*radius, *start, *end].iter().all(|x| x.is_finite()) {
                     return Err(Error::Argument);
                 }
@@ -547,9 +547,7 @@ fn parse(k: &Kernel, curves: &[Curve]) -> Out<Made> {
                 knots,
             } => {
                 // (the degree, the counts and the knots are checked by `nurbs`)
-                reals = reals
-                    .saturating_add(points.len().saturating_mul(5))
-                    .saturating_add(knots.len());
+                reals = reals.saturating_add(flat_len(c));
                 if reals > FLAT_MAX_LEN {
                     return Err(Error::Argument);
                 }
@@ -563,6 +561,18 @@ fn parse(k: &Kernel, curves: &[Curve]) -> Out<Made> {
         made.pieces.push(piece);
     }
     Ok(made)
+}
+
+/// The reals [`parse`] counts for `c` against [`FLAT_MAX_LEN`]: a line's two points, an arc's
+/// twelve numbers, a NURBS curve's points (four numbers each, and one more) and knots.
+fn flat_len(c: &Curve) -> usize {
+    match c {
+        Curve::Line { .. } => 6,
+        Curve::Arc { .. } => 12,
+        Curve::Nurbs { points, knots, .. } => {
+            points.len().saturating_mul(5).saturating_add(knots.len())
+        }
+    }
 }
 
 /// The kernel's curves of a curve list, as [`parse`] makes them, for the families outside this
@@ -2900,32 +2910,36 @@ fn skinned_sheet(
             k,
             &rows,
             |k, all| -> solidcore::Result<Out<(Brep, Traced)>> {
-            let mut made = parsed!(parse(k, all));
-            let unit = Extent1d::from_min_max(0.0, 1.0);
-            for c in &mut made.curves {
-                if matches!(c.kind(), CurveKind::BSpline(_)) {
-                    c.edit_parameterization(k, &unit)?;
+                let mut made = parsed!(parse(k, all));
+                let unit = Extent1d::from_min_max(0.0, 1.0);
+                for c in &mut made.curves {
+                    if matches!(c.kind(), CurveKind::BSpline(_)) {
+                        c.edit_parameterization(k, &unit)?;
+                    }
                 }
-            }
-            let counts = vec![n; sections.len()];
-            let (skin, sources) = match create_skin_primitive_with_sources_and_ends(
-                k,
-                &counts,
-                &made.refs(),
-                degree as usize,
-                false,
-                ends,
-                starts,
-            ) {
-                Ok(r) => r,
-                Err(e) => return Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
-            };
-            let traced = match sources {
-                SkinSources::Traced(faces) => Some(faces),
-                SkinSources::NotTraced { .. } => None,
-            };
-            Ok(finish_closed(k, skin.brep, Expect::FACES)?.map(|b| (b, traced)))
-        },
+                let counts = vec![n; sections.len()];
+                let (skin, sources) = match create_skin_primitive_with_sources_and_ends(
+                    k,
+                    &counts,
+                    &made.refs(),
+                    degree as usize,
+                    false,
+                    ends,
+                    starts,
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return common_knots::refused(e, |e| {
+                            leave_refused(&e).unwrap_or_else(|| status(e))
+                        })
+                    }
+                };
+                let traced = match sources {
+                    SkinSources::Traced(faces) => Some(faces),
+                    SkinSources::NotTraced { .. } => None,
+                };
+                Ok(finish_closed(k, skin.brep, Expect::FACES)?.map(|b| (b, traced)))
+            },
         )
     })?;
     let (brep, traced) = made?;
@@ -3079,7 +3093,7 @@ fn end_frames(
         });
         match frames(k, &counts, &made.refs(), degree as usize, cap, at) {
             Ok(f) => Ok(Ok(f.map(LoftEndFrame::of))),
-            Err(e) => Ok(Err(argument_or_status(e))),
+            Err(e) => common_knots::refused(e, argument_or_status),
         }
     };
     run(name, |k| {

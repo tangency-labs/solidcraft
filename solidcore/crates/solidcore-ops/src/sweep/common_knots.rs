@@ -17,9 +17,12 @@ use solidcore::kernel::Kernel;
 use solidcore::nurbs::crv_basic::Curve as NurbCurve;
 use solidcore::nurbs::crv_common_knots::common_knots_within;
 use solidcore::nurbs::math::{CPoint, NOW};
+use solidcore::SolidError;
 
-use super::{Curve, Out, CURVE_MAX_DEGREE, CURVE_MAX_POINTS, MAX_CURVES};
+use super::{flat_len, nurbs, Curve, Out, CURVE_MAX_POINTS, FLAT_MAX_LEN, MAX_CURVES};
 use crate::Error;
+
+const OP: &str = "solidcore_ops::sweep::common_knots";
 
 /// `attempt` on the curves of `rows` (section by section, flattened) with each column put on
 /// common knots ([`on_common_knots`]); where that changed a column and the attempt fails for
@@ -39,6 +42,7 @@ pub(super) fn with_common_knots<T>(
         match attempt(k, &flat(&common)) {
             Ok(Ok(made)) => return Ok(Ok(made)),
             Ok(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => return Ok(Err(e)),
+            // (the kernel's other stops come back as kernel errors: [`refused`])
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             // (any other failure: the rows as given, below)
             Ok(Err(_)) | Err(_) => {}
@@ -47,25 +51,51 @@ pub(super) fn with_common_knots<T>(
     attempt(k, &flat(rows))
 }
 
+/// A kernel failure of an attempt ([`with_common_knots`]): the kernel's stops
+/// ([`SolidError::is_unported_or_cancelled`]: cancellation, fuel, unported work, a certificate
+/// or a work limit given up) as they are, so that they are passed on rather than tried again on
+/// the rows as given, and any other failure as `typed` types it.
+///
+/// # Errors
+/// The stop.
+pub(super) fn refused<T>(
+    e: SolidError,
+    typed: impl FnOnce(SolidError) -> Error,
+) -> solidcore::Result<Out<T>> {
+    if e.is_unported_or_cancelled() {
+        return Err(e);
+    }
+    Ok(Err(typed(e)))
+}
+
+/// Whether the parse ([`super::parse`]) takes as many curves as `rows` hold, and their reals:
+/// at most `curves` curves and `reals` reals in all ([`MAX_CURVES`], [`FLAT_MAX_LEN`]).
+fn within_parse_budget(rows: &[Vec<Curve>], curves: usize, reals: usize) -> bool {
+    let all = || rows.iter().flatten();
+    all().count() <= curves && all().map(flat_len).fold(0usize, usize::saturating_add) <= reals
+}
+
 /// `rows` (the sections' curves, section by section, lines already NURBS lines) with each column
 /// of non-rational B-splines put on common knots where the kernel finds knots every curve of
 /// the column lets go of within the approximation tolerance. A column with an arc or a rational
 /// curve, a column where nothing goes or nothing is proved, and a column the kernel fails on
 /// keep their curves as given: the exact union the skin makes of them, as before, and so does a
-/// column whose result has more points than a curve may (its union did). Cancellation and the
-/// other stops are passed on. Whether a column changed.
+/// column whose result has more points than a curve may (its union did). Rows the parse would
+/// refuse for their size, and a curve it would refuse, are left to it. Cancellation (polled
+/// before each column) and the other stops are passed on. Whether a column changed.
 ///
 /// # Errors
 /// The kernel's stops ([`solidcore::SolidError::is_unported_or_cancelled`]).
 fn on_common_knots(k: &Kernel, rows: &mut [Vec<Curve>]) -> solidcore::Result<bool> {
-    // (a list the parse refuses is left to it)
-    if rows.iter().map(Vec::len).fold(0usize, usize::saturating_add) > MAX_CURVES {
+    // (a list the parse refuses is left to it, before any work on it)
+    if !within_parse_budget(rows, MAX_CURVES, FLAT_MAX_LEN) {
         return Ok(false);
     }
     let mut changed = false;
     let tol = context_approx_tol_3d(k, None, SmallTopoType::NormalSize);
     let columns = rows.first().map_or(0, Vec::len);
     for col in 0..columns {
+        k.check_cancelled(OP)?;
         let Some(given) = rows
             .iter()
             .map(|r| r.get(col).and_then(nurb_of))
@@ -100,8 +130,8 @@ fn on_common_knots(k: &Kernel, rows: &mut [Vec<Curve>]) -> solidcore::Result<boo
     Ok(changed)
 }
 
-/// The kernel's curve of a [`Curve::Nurbs`] whose weights are all 1 (non-rational), of a degree
-/// and a size the parse takes; `None` for another curve.
+/// The kernel's curve of a [`Curve::Nurbs`] the parse takes ([`nurbs`]: its degree, size,
+/// numbers and knots) whose weights are all 1 (non-rational); `None` for another curve.
 fn nurb_of(c: &Curve) -> Option<NurbCurve> {
     let Curve::Nurbs {
         degree,
@@ -111,10 +141,7 @@ fn nurb_of(c: &Curve) -> Option<NurbCurve> {
     else {
         return None;
     };
-    if !(1..=CURVE_MAX_DEGREE).contains(degree)
-        || points.len() > CURVE_MAX_POINTS
-        || points.iter().any(|p| p[3] != 1.0)
-    {
+    if points.iter().any(|p| p[3] != 1.0) || nurbs(*degree, points, knots).is_err() {
         return None;
     }
     let pw = points
@@ -122,4 +149,150 @@ fn nurb_of(c: &Curve) -> Option<NurbCurve> {
         .map(|&[x, y, z, _]| CPoint::new(x, y, z, NOW))
         .collect();
     NurbCurve::new(pw, *degree, knots.clone()).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcore::{CancelToken, Kernel};
+
+    /// One cubic over `[0, 1]` (the Bézier of `bezier`) with each of `cuts` inserted once: the
+    /// same polynomial, one point more for each cut.
+    fn cut_cubic(bezier: [[f64; 3]; 4], cuts: &[f64]) -> Curve {
+        let pw = bezier
+            .iter()
+            .map(|&[x, y, z]| CPoint::new(x, y, z, NOW))
+            .collect();
+        let mut c = NurbCurve::new(pw, 3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).unwrap();
+        for &t in cuts {
+            c = c.insert_knot(t, 1).unwrap();
+        }
+        Curve::Nurbs {
+            degree: 3,
+            points: c.cpts().iter().map(|p| [p.x, p.y, p.z, 1.0]).collect(),
+            knots: c.knots().to_vec(),
+        }
+    }
+
+    /// Two sections whose one column the kernel reduces: each one cubic, cut apart (the ops
+    /// test `a_loft_sheet_between_sections_cut_apart_is_skinned_on_the_knots_they_need`).
+    fn cut_apart() -> Vec<Vec<Curve>> {
+        vec![
+            vec![cut_cubic(
+                [
+                    [0.0, 0.0, 0.0],
+                    [1.0, 2.0, 0.0],
+                    [2.0, -2.0, 0.0],
+                    [3.0, 0.0, 0.0],
+                ],
+                &[0.25, 0.5, 0.75],
+            )],
+            vec![cut_cubic(
+                [
+                    [0.0, 0.0, 5.0],
+                    [1.0, -1.0, 5.0],
+                    [2.0, 3.0, 5.0],
+                    [3.0, 1.0, 5.0],
+                ],
+                &[0.3, 0.6],
+            )],
+        ]
+    }
+
+    fn unported() -> SolidError {
+        SolidError::Unported {
+            upstream: "test",
+            unit: "test",
+        }
+    }
+
+    /// A kernel stop that is not a cancellation or fuel (CodeRabbit on #35144: unported work, a
+    /// certificate given up, a work limit) comes back from an attempt as the kernel's error
+    /// ([`refused`]), and [`with_common_knots`] passes it on with no second attempt on the rows
+    /// as given; any other failure is typed and tried again on them once.
+    #[test]
+    fn a_kernel_stop_is_passed_on_and_not_tried_again() {
+        let mut k = Kernel::default();
+        assert!(matches!(
+            refused::<()>(unported(), |_| Error::Argument),
+            Err(SolidError::Unported { .. })
+        ));
+        assert!(matches!(
+            refused::<()>(SolidError::invalid_input("t", "t"), |_| Error::Argument),
+            Ok(Err(Error::Argument))
+        ));
+        let rows = cut_apart();
+        let mut calls = 0;
+        let r = with_common_knots(&mut k, &rows, |_, _| -> solidcore::Result<Out<()>> {
+            calls += 1;
+            refused(unported(), |_| Error::Argument)
+        });
+        assert!(matches!(r, Err(SolidError::Unported { .. })));
+        assert_eq!(calls, 1);
+        let mut given = Vec::new();
+        let r = with_common_knots(&mut k, &rows, |_, all| -> solidcore::Result<Out<()>> {
+            given.push(all.to_vec());
+            refused(SolidError::invalid_input("t", "t"), |_| Error::Argument)
+        });
+        assert!(matches!(r, Ok(Err(Error::Argument))));
+        // the common-knot rows first, then the rows as given
+        assert_eq!(given.len(), 2);
+        assert_ne!(given[0], given[1]);
+        assert_eq!(given[1], rows.concat());
+    }
+
+    /// A cancelled kernel stops before the first column (CodeRabbit on #35144): no column is
+    /// changed, and the cancellation is the answer.
+    #[test]
+    fn a_cancelled_kernel_reduces_no_column() {
+        let mut k = Kernel::default();
+        let token = CancelToken::new();
+        token.cancel();
+        k.cancel = Some(token);
+        let mut rows = cut_apart();
+        let r = on_common_knots(&k, &mut rows);
+        assert!(matches!(r, Err(SolidError::Cancelled { .. })), "{r:?}");
+        assert_eq!(rows, cut_apart());
+    }
+
+    /// Rows past the parse's budget are left to it before any work (CodeRabbit on #35144): the
+    /// budget counts curves and the parse's reals ([`flat_len`]: 6 for a line, 12 for an arc,
+    /// five a point and one a knot for a NURBS curve). The cut-apart rows hold 2 curves and
+    /// 7 × 5 + 11 + 6 × 5 + 10 = 86 reals.
+    #[test]
+    fn rows_past_the_parse_budget_are_left_to_it() {
+        let rows = cut_apart();
+        assert!(within_parse_budget(&rows, 2, 86));
+        assert!(!within_parse_budget(&rows, 1, 86));
+        assert!(!within_parse_budget(&rows, 2, 85));
+        let line = Curve::Line {
+            start: [0.0; 3],
+            end: [1.0, 0.0, 0.0],
+        };
+        assert_eq!(flat_len(&line), 6);
+    }
+
+    /// A curve the parse refuses is no column's (CodeRabbit on #35144): a cubic of seven points
+    /// on `0³, 0.125, 0.5, 1, 1.5, 2⁴` (three zeros) is not clamped, so it is left to the parse,
+    /// which refuses it, and the reparameterisation never makes it a clamped curve.
+    #[test]
+    fn a_curve_the_parse_refuses_is_left_to_it() {
+        let points = match &cut_apart()[0][0] {
+            Curve::Nurbs { points, .. } => points.clone(),
+            _ => Vec::new(),
+        };
+        let bad = Curve::Nurbs {
+            degree: 3,
+            points,
+            knots: vec![0.0, 0.0, 0.0, 0.125, 0.5, 1.0, 1.5, 2.0, 2.0, 2.0, 2.0],
+        };
+        assert!(nurb_of(&bad).is_none());
+        assert!(nurb_of(&cut_apart()[0][0]).is_some());
+        let k = Kernel::default();
+        let mut rows = cut_apart();
+        rows[0][0] = bad;
+        let before = rows.clone();
+        assert!(!on_common_knots(&k, &mut rows).unwrap());
+        assert_eq!(rows, before);
+    }
 }
