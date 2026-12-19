@@ -1183,6 +1183,29 @@ impl Form {
             .collect::<Result<Vec<_>>>()?;
         self.set_local(indices, &points, checkpoint)
     }
+    /// The evaluated points of the last surface edit, and how much of each one's own move their
+    /// controls take (a row a control); `None` where the points cannot move one by one.
+    pub(crate) fn surface_inverse(&self) -> Option<(&[usize], Vec<Vec<f64>>)> {
+        let response = self.response.as_deref().filter(|r| r.space == ResponseSpace::BaseSurface && r.levels == self.levels)?;
+        let n = response.vertices.len();
+        let mut inverse = vec![Vec::with_capacity(n + 2); n];
+        // Three points at a time, one along each axis.
+        for first in (0..n).step_by(3) {
+            let one = |i: usize, axis: usize| f64::from(u8::from(i == first + axis));
+            let alone = (0..n).map(|i| Vec3::new(one(i, 0), one(i, 1), one(i, 2))).collect();
+            for (row, taken) in inverse.iter_mut().zip(solve_response(&response.matrix, alone).ok()?) {
+                row.extend([taken.x, taken.y, taken.z]);
+            }
+        }
+        Some((&response.vertices, inverse))
+    }
+    /// Takes over the response of another state of the same Form, so that placing the same points
+    /// again need not make it again. An edit of other points makes its own.
+    pub(crate) fn share_surface_response(&mut self, other: &Self) {
+        if self.levels == other.levels && self.cage.faces == other.cage.faces {
+            self.response.clone_from(&other.response);
+        }
+    }
     fn set_hierarchical(&mut self, indices: &[usize], positions: &[[f64; 3]], checkpoint: bool, surface: bool) -> Result<()> {
         if indices.len() != positions.len() || indices.is_empty() || indices.len() > 256 {
             return Err(error("select at most256 matching hierarchical targets"));

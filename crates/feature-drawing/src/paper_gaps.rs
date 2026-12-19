@@ -62,15 +62,18 @@ pub fn centre_cross_ends(centre: [f64; 2], radius: f64, overshoot: [f64; 4]) -> 
         return None;
     }
     let [px, py, nx, ny] = overshoot.map(|o| radius + o);
-    // Each stroke must fit by its longer arm.
-    if [px, py, nx, ny].iter().any(|half| *half <= EPS) || centre[0].abs() + px.max(nx) > LIMIT || centre[1].abs() + py.max(ny) > LIMIT {
+    if [px, py, nx, ny].iter().any(|half| *half <= EPS) {
         return None;
     }
     let centre = Vec2::from(centre);
-    Some([
-        [(centre - Vec2::new(nx, 0.0)).into(), (centre + Vec2::new(px, 0.0)).into()],
-        [(centre - Vec2::new(0.0, ny)).into(), (centre + Vec2::new(0.0, py)).into()],
-    ])
+    let ends: [[f64; 2]; 4] =
+        [centre - Vec2::new(nx, 0.0), centre + Vec2::new(px, 0.0), centre - Vec2::new(0.0, ny), centre + Vec2::new(0.0, py)].map(Into::into);
+    // Each end must lie on the permitted paper, whichever way the longer arm points.
+    if !ends.into_iter().all(valid) {
+        return None;
+    }
+    let [nx, px, ny, py] = ends;
+    Some([[nx, px], [ny, py]])
 }
 
 pub(super) fn line_edge(p: [f64; 2], q: [f64; 2]) -> Result<(Vec2, Vec2, Vec2)> {
@@ -361,6 +364,18 @@ mod tests {
         let [a, b] = cross[0];
         assert!((straight_length(a, b) - 10.0).abs() < EPS);
         assert!(centre_cross([LIMIT, 0.0], 3.0, 2.0).is_none());
+    }
+
+    /// Each arm's end is checked where it lies (#32423): near the paper's edge, a long arm that
+    /// points inward fits, and the same arm pointing outward doesn't.
+    #[test]
+    fn centre_cross_ends_fit_by_where_each_end_lies() {
+        let inward = centre_cross_ends([99_000.0, 0.0], 500.0, [0.0, 0.0, 2_000.0, 0.0]).unwrap();
+        assert_eq!(inward, [[[96_500.0, 0.0], [99_500.0, 0.0]], [[99_000.0, -500.0], [99_000.0, 500.0]]]);
+        assert!(centre_cross_ends([99_000.0, 0.0], 500.0, [2_000.0, 0.0, 0.0, 0.0]).is_none());
+        assert!(centre_cross_ends([0.0, -99_000.0], 500.0, [0.0, 2_000.0, 0.0, 0.0]).is_some());
+        assert!(centre_cross_ends([0.0, -99_000.0], 500.0, [0.0, 0.0, 0.0, 2_000.0]).is_none());
+        assert!(centre_cross_ends([0.0, 0.0], f64::MAX, [0.0; 4]).is_none());
     }
 
     #[test]

@@ -28,6 +28,7 @@ fn schemas_and_the_key_check_agree() {
             "sketch",
             "tool",
             "tool_bodies",
+            "tool_body_features",
             "tool_faces",
             "tool_plane",
             "tool_sheet",
@@ -542,7 +543,7 @@ fn split_body_by_several_surface_bodies_refuses_what_cannot_cut() {
     s.execute("solid.box", &json!({"corner": [30, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Block"})).unwrap();
     let tool = json!({"body": "AtX3", "point": [3, 2, 10]});
     for (p, says) in [
-        (json!({"body": "Cube", "tool": tool, "tool_bodies": ["AtX8"]}), "needs `tool_sheet` \"body\""),
+        (json!({"body": "Cube", "tool": tool, "tool_bodies": ["AtX8"]}), "`tool_bodies` and `tool_body_features` need `tool_sheet` \"body\""),
         (json!({"body": "Cube", "plane": "XY", "tool_bodies": ["AtX8"]}), "needs a face `tool`"),
         (json!({"body": "Cube", "tool": tool, "tool_sheet": "body", "tool_bodies": ["Nope"]}), "no body `Nope`"),
         (json!({"body": "Cube", "tool": tool, "tool_sheet": "body", "tool_bodies": ["Block"]}), "not a surface body"),
