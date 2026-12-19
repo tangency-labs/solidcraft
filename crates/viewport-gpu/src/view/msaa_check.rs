@@ -133,6 +133,7 @@ impl Renderer {
             selection_all: false,
             hover_body: None,
             selection_tint: [0.0; 3],
+            selection_xray: false,
             hatch: Default::default(),
             moving: None,
             motions: Default::default(),

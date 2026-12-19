@@ -1565,6 +1565,7 @@ fn viewport_frame(app: &SolveApp, proj: &Proj, ppp: f32, key: u64) -> Frame {
         ssaa: 1.0,
         hover_tint: [0.0; 3],
         selection_tint: [0.0; 3],
+        selection_xray: false,
         selection_all: false,
         occlusion: false,
         hatch: Default::default(),

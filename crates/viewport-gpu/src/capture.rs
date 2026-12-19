@@ -804,6 +804,7 @@ fn frame_with_slot(
         selection_all: false,
         hover_body: None,
         selection_tint: [0.0; 3],
+        selection_xray: false,
         hatch: scene.part_hatch.map_or_else(Default::default, |c| c.map(|Rgb(r, g, b)| [r, g, b].map(|x| f32::from(x) / 255.0))),
         moving: None,
         motions: Default::default(),
