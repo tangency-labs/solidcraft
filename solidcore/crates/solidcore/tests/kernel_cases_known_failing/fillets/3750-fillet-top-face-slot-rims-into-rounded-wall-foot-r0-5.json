@@ -1,5 +1,5 @@
 {
   "issue": "tangency-labs/solidcore#3750",
-  "reason": "the Roll-over at the four slot-mouth cusps does not build: the wall foot's concave edges go in the first pass, and the slot rims' rounds run into the wall past the rounded foot",
+  "reason": "at r 0.5 the slot rims' rounds run past the rounded foot into the wall. Each end needs a cut across the cylinder and the wall beyond it. The wall foot's round also reaches the openings in the wall",
   "fails": "call 1 (blend_dropping) refused: not supported yet: a corner of this kind is not supported yet by SMLib's blends at (-2.568, -142.075, 64.326)"
 }

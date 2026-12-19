@@ -17472,18 +17472,6 @@ fn a_round_fading_at_a_slot_mouth_keeps_one_tangent_across_its_arcs() {
     assert_eq!(tips, 1);
 }
 
-/// tangency-labs/solidcore#3750: every edge of a plate's top face rounded r 0.5. Two V-slots cut
-/// through the plate and the wall standing on the face's upper edge, whose slot edges are rounded
-/// r 0.5; at each slot mouth the slot's rim (convex) runs tangentially into the foot of the
-/// rounded slot edge (concave), so the top face narrows to zero width at four cusps. Refused at
-/// the first cusp, (-2.568, -142.075, 64.326), as a corner not built; the rounds are one closed,
-/// valid solid, with no face a Mixed corner's Coons fill, that takes material off (the slot rims
-/// and the 25 square holes' rims, convex, far outweigh the wall foot).
-#[test]
-fn a_plate_top_rounded_through_its_slot_mouth_cusps_builds() {
-    check_slotted_plate(0.5);
-}
-
 /// At r 0.1 each rim round ends on the rounded foot itself. The wall foot
 /// continues past the slots to the sides of the plate. Rounding those sides
 /// before the foot folds the balls at the far ends of the wall.
