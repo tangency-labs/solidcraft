@@ -557,13 +557,13 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, doc: &Document, inputs:
     let families = host.font_families();
     let mut fonts = vec![("", builtin.as_str(), Some("dialog:Font built-in"))];
     // Keep the parameter distinct from an installed family of the same name.
-    let parameters: Vec<_> =
-        doc.text_params.iter().map(|p| format!("{FORMULA}{}", p.name)).filter(|name| Document::font_parameter(name).is_some()).collect();
+    let parameters: Vec<_> = doc.text_params.iter().map(|p| format!("{FORMULA}{}", p.name)).collect();
     fonts.extend(parameters.iter().map(|name| (name.as_str(), name.as_str(), Some(name.as_str()))));
     if let Some(list) = &families {
         fonts.extend(list.iter().map(|name| (name.as_str(), name.as_str(), None)));
     }
-    let custom = is_font_file(&k.font_filter).then(|| tr!("sketch_text.use_font_file", path = k.font_filter.trim()));
+    let custom = (is_font_file(&k.font_filter) && Document::font_parameter(&k.font_filter).is_none())
+        .then(|| tr!("sketch_text.use_font_file", path = k.font_filter.trim()));
     let mut chosen_font = None;
     let parameter = Document::font_parameter(&k.font);
     let resolved = parameter.and_then(|name| doc.text_font(name, &doc.param_values().0).ok());

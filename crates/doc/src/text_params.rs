@@ -409,11 +409,11 @@ impl Document {
         self.text_params.iter().find(|p| p.name == name)
     }
 
-    /// The parameter in an explicit font reference (`=LabelFont`). A file such as
-    /// `=label.ttf` stays a file even though its name resembles a parameter path.
+    /// An explicit font reference can include a namespace (`=Fonts.ttf`).
+    /// A literal file with that name is written as `./=Fonts.ttf`.
     pub fn font_parameter(font: &str) -> Option<&str> {
         let name = font.trim_start().strip_prefix('=')?.trim();
-        (crate::expr::parameter_path(name) && solidcraft_sketch::check_family(name).is_ok()).then_some(name)
+        crate::expr::parameter_path(name).then_some(name)
     }
 
     /// Resolve a sketch text's font family. Only literal font choices can name files.

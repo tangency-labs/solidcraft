@@ -286,7 +286,8 @@ an installed font family such as `Liberation Sans`. Choose `=LabelFont` in **Edi
 **Font** for each label, or use `"font": "=LabelFont"` in `sketch.text` or `sketch.edit_text`.
 Changing the parameter updates the linked labels and keeps their individual sizes and styles.
 A missing family or a file path in the parameter gives an error. Choose a font directly to
-stop following the parameter.
+stop following the parameter. A name such as `=Fonts.ttf` refers to a parameter in the `Fonts`
+group. Use `./=Fonts.ttf` for a file with that name.
 
 Right-click a letter's filled interior or outline and choose **Edit Text**. You can also
 start **Edit Text** first and click the letter. All outlines belonging to that text are
