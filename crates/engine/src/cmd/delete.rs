@@ -145,10 +145,8 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
     }
     let with_projected = super::drawing_sheet::contents_delete(cmd, p, "a view goes with the views projected or cut from it")?;
     let open = s.drawing(cmd)?.clone();
-    let (mut views, mut dimensions, mut balloons, mut notes, mut centre_marks, mut centre_lines, mut centre_circles, mut tags, mut placed) =
-        (BTreeSet::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let (mut images, mut frames, mut datums) = (Vec::new(), Vec::new(), Vec::new());
-    let mut tables = Vec::new();
+    // The views asked for, and every other object asked for with its kind.
+    let (mut views, mut asked) = (BTreeSet::new(), Vec::new());
     for item in items {
         let Sel::Drawing { drawing, object } = item else { return Err(model()) };
         if *drawing != open.id {
@@ -161,39 +159,16 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
             SheetKind::View => {
                 views.insert(*object);
             }
-            SheetKind::Dimension => dimensions.push(*object),
-            SheetKind::Balloon => balloons.push(*object),
             SheetKind::Note => {
                 if let Some(note) = open.notes.by_id(*object) {
                     super::drawing_note::refuse_format(note, cmd)?;
                 }
-                notes.push(*object);
+                asked.push((kind, *object));
             }
-            SheetKind::CentreMark => centre_marks.push(*object),
-            SheetKind::CentreLine => centre_lines.push(*object),
-            SheetKind::CentreCircle => centre_circles.push(*object),
-            SheetKind::RevisionTag => tags.push(*object),
-            SheetKind::PlacedSymbol => placed.push(*object),
-            SheetKind::SheetImage => images.push(*object),
-            SheetKind::FeatureFrame => frames.push(*object),
-            SheetKind::DatumFeature => datums.push(*object),
-            SheetKind::Table => tables.push(*object),
+            _ => asked.push((kind, *object)),
         }
     }
-    if views.is_empty()
-        && dimensions.is_empty()
-        && balloons.is_empty()
-        && notes.is_empty()
-        && centre_marks.is_empty()
-        && centre_lines.is_empty()
-        && centre_circles.is_empty()
-        && tags.is_empty()
-        && placed.is_empty()
-        && images.is_empty()
-        && frames.is_empty()
-        && datums.is_empty()
-        && tables.is_empty()
-    {
+    if views.is_empty() && asked.is_empty() {
         return Err(bad(cmd, "nothing to delete"));
     }
     let all = open.with_projected(&views);
@@ -217,47 +192,16 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         ));
     }
     let mut gone = open.with_contents(all.into_iter().collect());
-    gone.dimensions.extend(dimensions);
-    gone.dimensions.sort_unstable();
-    gone.dimensions.dedup();
-    gone.balloons.extend(balloons);
-    gone.balloons.sort_unstable();
-    gone.balloons.dedup();
-    gone.notes.extend(notes);
-    gone.notes.sort_unstable();
-    gone.notes.dedup();
-    gone.centre_marks.extend(centre_marks);
-    gone.centre_marks.sort_unstable();
-    gone.centre_marks.dedup();
-    gone.centre_lines.extend(centre_lines);
-    gone.centre_lines.sort_unstable();
-    gone.centre_lines.dedup();
-    gone.centre_circles.extend(centre_circles);
-    gone.centre_circles.sort_unstable();
-    gone.centre_circles.dedup();
-    // A tag sits on its sheet, never in a view, so none goes with a view: only those asked for.
-    gone.tags.extend(tags);
-    gone.tags.sort_unstable();
-    gone.tags.dedup();
-    gone.placed_symbols.extend(placed);
-    gone.placed_symbols.sort_unstable();
-    gone.placed_symbols.dedup();
-    gone.images.extend(images);
-    gone.images.sort_unstable();
-    gone.images.dedup();
+    for kind in SheetKind::ALL.into_iter().filter(|kind| *kind != SheetKind::View) {
+        // A tag sits on its sheet, never in a view, so none goes with a view: only those asked for.
+        gone.add(kind, asked.iter().filter(|(one, _)| *one == kind).map(|(_, id)| *id));
+    }
     // A frame or datum on a deleted dimension goes with it.
     let on_gone = |c: &solidcraft_doc::drawing::gdt::Controls| c.dimension().is_some_and(|d| gone.dimensions.binary_search(&d).is_ok());
-    frames.extend(open.feature_frames.iter().filter(|f| on_gone(&f.controls)).map(|f| f.id));
-    datums.extend(open.datum_features.iter().filter(|x| on_gone(&x.controls)).map(|x| x.id));
-    gone.feature_frames.extend(frames);
-    gone.feature_frames.sort_unstable();
-    gone.feature_frames.dedup();
-    gone.datum_features.extend(datums);
-    gone.datum_features.sort_unstable();
-    gone.datum_features.dedup();
-    gone.tables.extend(tables);
-    gone.tables.sort_unstable();
-    gone.tables.dedup();
+    let frames: Vec<u64> = open.feature_frames.iter().filter(|f| on_gone(&f.controls)).map(|f| f.id).collect();
+    let datums: Vec<u64> = open.datum_features.iter().filter(|x| on_gone(&x.controls)).map(|x| x.id).collect();
+    gone.add(SheetKind::FeatureFrame, frames);
+    gone.add(SheetKind::DatumFeature, datums);
     if s.active_sheet_sketch.as_ref().is_some_and(|entry| entry.goes_with(open.id, &gone)) {
         return Err(bad(cmd, "finish or cancel the sketch being edited before deleting its view"));
     }
