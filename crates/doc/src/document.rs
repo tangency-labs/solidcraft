@@ -2278,6 +2278,10 @@ pub enum FeatureKind {
         /// the tool's body (#13303). Each cuts the pieces it crosses.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_bodies: Vec<BodyName>,
+        /// With `tool_sheet` `body`: upstream features whose live surface bodies cut alongside
+        /// `tool` and `tool_bodies`, each whole and as it is.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tool_body_features: Vec<FeatureId>,
         /// Curves of this sketch as the tool (#1552), which follow the sketch: one straight line
         /// splits as the plane through it along the sketch's normal; any other curve, or the
         /// chain `line` and `curves` join into, is swept along the normal through the body, its
@@ -2972,6 +2976,9 @@ pub enum FeatureKind {
         /// The plate, as resolved when the feature was made.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         targets: Vec<BodyName>,
+        /// Upstream features whose live created bodies are targeted dynamically alongside `targets`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        target_features: Vec<FeatureId>,
     },
     /// Tab and Slot (#17422): tabs on the tab plates' edges where they meet the slot plates, and
     /// matching slots cut through the slot plates, planned by solidcore
@@ -4170,6 +4177,12 @@ pub enum FeatureKind {
         /// (#31077). Saved only when set; designs saved before it leave the target as it is.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extend_target: bool,
+        /// Where its points are kept (#32918): set, each in the frame of the body it lies on (the
+        /// edges and a plane in the sheet's, a face's point in the target's); unset, as designs
+        /// saved before it keep them, all in the frame of the feature's component, from where the
+        /// extension reads them into those frames.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        picks_on_bodies: bool,
     },
     /// A blend surface bridging two picked edge chains of two bodies (`surface.blend`): each end
     /// repeats the surface it leaves up to its requested continuity, with the fullness `bulge`.
@@ -6467,6 +6480,7 @@ impl FeatureKind {
     pub fn has_feature_body_inputs(&self) -> bool {
         match self {
             FeatureKind::Combine { tool_features, .. } | FeatureKind::BoundaryFill { tool_features, .. } => !tool_features.is_empty(),
+            FeatureKind::Split { tool_body_features, .. } => !tool_body_features.is_empty(),
             FeatureKind::Move { body_features, .. }
             | FeatureKind::Scale { body_features, .. }
             | FeatureKind::Remove { body_features, .. }
@@ -6481,7 +6495,8 @@ impl FeatureKind {
             | FeatureKind::Pipe { target_features, .. }
             | FeatureKind::Emboss { target_features, .. }
             | FeatureKind::Coil { target_features, .. }
-            | FeatureKind::CellGrid { target_features, .. } => !target_features.is_empty(),
+            | FeatureKind::CellGrid { target_features, .. }
+            | FeatureKind::LivingHinge { target_features, .. } => !target_features.is_empty(),
             _ => false,
         }
     }
@@ -6498,6 +6513,7 @@ impl FeatureKind {
             | FeatureKind::Emboss { target_features, .. }
             | FeatureKind::Coil { target_features, .. }
             | FeatureKind::CellGrid { target_features, .. }
+            | FeatureKind::LivingHinge { target_features, .. }
             | FeatureKind::Thicken { target_features, .. } => target_features,
             _ => &[],
         }
@@ -6508,6 +6524,7 @@ impl FeatureKind {
     pub fn feature_body_ids(&self) -> Vec<FeatureId> {
         match self {
             FeatureKind::Combine { tool_features, .. } | FeatureKind::BoundaryFill { tool_features, .. } => tool_features.clone(),
+            FeatureKind::Split { tool_body_features, .. } => tool_body_features.clone(),
             FeatureKind::Move { body_features, .. }
             | FeatureKind::Scale { body_features, .. }
             | FeatureKind::Remove { body_features, .. }
@@ -6530,7 +6547,8 @@ impl FeatureKind {
             | FeatureKind::Pipe { target_features, .. }
             | FeatureKind::Emboss { target_features, .. }
             | FeatureKind::Coil { target_features, .. }
-            | FeatureKind::CellGrid { target_features, .. } => target_features.clone(),
+            | FeatureKind::CellGrid { target_features, .. }
+            | FeatureKind::LivingHinge { target_features, .. } => target_features.clone(),
             _ => Vec::new(),
         }
     }
@@ -6689,7 +6707,7 @@ define_default_feature_kinds!(
     Match => ("Match", "feature_name.Match", Some("cmd.surface_match")),
     Fair => ("Fair", "feature_name.Fair", Some("cmd.surface_fair")),
     Rebuild => ("Rebuild", "feature_name.Rebuild", Some("cmd.surface_rebuild")),
-    EditFace => ("Edit Face", "feature_name.EditFace", Some("cmd.surface_edit_face")),
+    EditFace => ("EditFace", "feature_name.EditFace", Some("cmd.surface_edit_face")),
     Morph => ("Morph", "feature_name.Morph", Some("cmd.surface.morph")),
     Stitch => ("Stitch", "feature_name.Stitch", Some("cmd.surface_stitch")),
     Thicken => ("Thicken", "feature_name.Thicken", Some("cmd.surface_thicken")),

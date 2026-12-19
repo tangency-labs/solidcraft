@@ -45,6 +45,66 @@ impl SurfaceDirection {
     }
 }
 
+/// What a [`LinkSource::Helix`] is given besides where it starts and ends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HelixInput {
+    /// The turns: the helix runs the face's height (or to its end point), the pitch follows.
+    #[default]
+    Turns,
+    /// The pitch: the helix runs the face's height (or to its end point), the turns follow.
+    Pitch,
+    /// Both: the height is the turns times the pitch; the helix ends at an angle.
+    TurnsAndPitch,
+}
+
+/// Where a [`LinkSource::Helix`] starts or ends: at an angle about the face's axis (degrees), or
+/// at a point (in the frame of the link's `at`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HelixEnd {
+    Angle(f64),
+    Point(Vec3),
+}
+
+impl Default for HelixEnd {
+    fn default() -> Self {
+        HelixEnd::Angle(0.0)
+    }
+}
+
+/// Which way a [`LinkSource::Helix`] winds, seen from its start looking along the face's axis
+/// toward its end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HelixDirection {
+    /// Clockwise: a right-hand helix.
+    #[default]
+    Clockwise,
+    /// Counter-clockwise: a left-hand helix.
+    Counterclockwise,
+}
+
+/// What a [`LinkSource::Helix`] asks of its helix. `turns` is read with [`HelixInput::Turns`]
+/// and [`HelixInput::TurnsAndPitch`], `pitch` (mm per turn) with [`HelixInput::Pitch`] and
+/// [`HelixInput::TurnsAndPitch`]. The turns are a target: the helix makes the nearest number of
+/// turns that ends at its end angle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HelixSpec {
+    #[serde(default)]
+    pub input: HelixInput,
+    #[serde(default)]
+    pub turns: f64,
+    #[serde(default)]
+    pub pitch: f64,
+    #[serde(default)]
+    pub start: HelixEnd,
+    #[serde(default)]
+    pub end: HelixEnd,
+    #[serde(default)]
+    pub direction: HelixDirection,
+}
+
 /// How the geometry was brought in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -118,6 +178,9 @@ pub enum LinkSource {
     /// An isoparametric curve of the face through `at`: `dir` is `u` (around a curved face),
     /// `v` (along it) or an explicit direction `[x, y, z]` (as text).
     Iso { body: String, at: Vec3, dir: String },
+    /// A helix wound on the cylinder or cone face through `at`, about its axis: where it starts
+    /// and ends, its turns or pitch and which way it winds are `helix`'s. A 3D curve.
+    Helix { body: String, at: Vec3, helix: Box<HelixSpec> },
     /// The curve on the face through `at` lying `distance` mm from `from` measured along the face,
     /// on the side of `from` that `at` is on: `from` is an `Edge` of that face or a `SketchCurve`
     /// lying on it. Fitted within `tolerance` mm (none: [`FACE_OFFSET_TOLERANCE`]). 3D curves.
@@ -237,6 +300,7 @@ impl LinkSource {
             LinkSource::Intersection { a, b } => format!("intersection of {} and {}", a.describe_with(feature), b.describe_with(feature)),
             LinkSource::Spun { body, .. } => of_body("spun profile", body),
             LinkSource::Iso { body, .. } => of_body("isoparametric curve", body),
+            LinkSource::Helix { body, .. } => of_body("helix", body),
             LinkSource::FaceOffset { body, distance, .. } => of_body(&format!("offset curve {distance} mm along a face"), body),
             LinkSource::Text { text, .. } => format!("text \"{}\"", text.chars().take(20).collect::<String>()),
         }
@@ -251,6 +315,7 @@ impl LinkSource {
             | LinkSource::Vertex { body, .. }
             | LinkSource::OnSurface { body, .. }
             | LinkSource::Iso { body, .. }
+            | LinkSource::Helix { body, .. }
             | LinkSource::Spun { body, .. }
             | LinkSource::ViewEdge { body, .. } => vec![body.as_str()],
             LinkSource::Intersection { a, b } => {
