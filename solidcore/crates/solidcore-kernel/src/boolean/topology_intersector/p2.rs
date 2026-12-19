@@ -136,10 +136,7 @@
 //!   a second definition of the proto vertex gives the vertex another image in the other
 //!   B-rep, within the tolerance and with no edge between the two images, the second image
 //!   is combined into the first (`combine_images_of_one_vertex`). Upstream's `Relate` failed
-//!   there and its status was dropped, leaving the second image without a mate. Not upstream
-//!   (#33918): two edges the combination leaves between one pair of vertices, imprints of one
-//!   edge of the other B-rep proved within the combined vertex's reach, are glued into one
-//!   (`merge_imprints_of_one_edge`).
+//!   there and its status was dropped, leaving the second image without a mate.
 //! - **Recursion.** None.
 
 use crate::curve::curve::p2::{Curve, CurveKind};
@@ -2498,9 +2495,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
     /// the edge lies within the largest of the three tolerances of `v1`'s point: near a
     /// tangent touch, an edge's crossing and a seam's definition of one proto vertex imprint
     /// two vertices that far apart on that edge. Otherwise nothing changes and `Relate`
-    /// refuses the pair as before. Two edges the combination leaves between one pair of
-    /// vertices, one from each image to one far vertex along one edge of the other operand,
-    /// are glued into one ([`TopologyIntersector::merge_imprints_of_one_edge`], #33918).
+    /// refuses the pair as before.
     ///
     /// # Errors
     ///
@@ -2689,13 +2684,6 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 }
             }
         }
-        // the edges at each image other than those they share, for the imprints of one edge
-        // the combination may leave between one pair of vertices (below)
-        let not_common = |edges: Vec<O>| -> Vec<O> {
-            edges.into_iter().filter(|e| !common.contains(e)).collect()
-        };
-        let moved = not_common(brep.vertex_edges(deleted)?);
-        let staying = not_common(brep.vertex_edges(survivor)?);
         let deleted_edge = brep.brep_combine_coincident_vertices(k, body, survivor, deleted)?;
         replaced_vertices.push((deleted, survivor));
         if let Some(e) = deleted_edge {
@@ -2721,17 +2709,6 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 deleted_edges.push(partner);
             }
         }
-        self.merge_imprints_of_one_edge(
-            k,
-            brep,
-            body,
-            survivor,
-            (&moved, &staying),
-            reach,
-            is_other_body,
-            edge_pairs,
-            deleted_edges,
-        )?;
 
         // the survivor's relation again: both vertices get the larger tolerance
         if is_other_body {
@@ -2740,132 +2717,6 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             self.relate(k, brep, Some(survivor), Some(shared))?;
         }
         Ok(true)
-    }
-
-    /// Not upstream (#33918): after the vertex `deleted` was combined into `survivor`
-    /// ([`TopologyIntersector::combine_images_of_one_vertex`]), glues each edge that was at
-    /// `deleted` into an edge that was at `survivor` when the combination left the two
-    /// between the same two vertices as two imprints of one edge of the other operand.
-    ///
-    /// Where one operand is thinner than the tolerance, a vertex of the other is imprinted
-    /// twice, once on each face, and an edge of the other operand ending at that vertex is
-    /// imprinted from each image to its far end, which both share. Combining the images makes
-    /// the two imprints two edges between one pair of vertices, apart by the images' distance
-    /// at the combined end; the second could never be related to the one edge both stand for,
-    /// and `Relate` refused it. The two are one edge when all of these hold:
-    /// - one edge of `moved` (those at `deleted` before the combination) and one of `staying`
-    ///   (those at `survivor`), less any the images shared, now join the same two vertices
-    ///   and have a partner in `edge_pairs` in common: they were defined against the same
-    ///   edge of the other operand ([`imprints_of_one_edge`]);
-    /// - [`coincidence_bound`] proves them within `reach` of each other over their whole
-    ///   lengths, the distance at which the two images were taken for one point.
-    ///
-    /// The moved edge is glued into the staying one (`GlueEdgesGeneral`, the orientation from
-    /// their start vertices, the edge gap the proved bound `d`), and the staying edge takes
-    /// the tolerance `d + max(t1, t2)` of the two tolerances (only larger, cascading to its
-    /// vertices; the glue alone widens it only past a tenth of its own): every point of the moved edge's
-    /// curve lies within `d` of the staying curve, and the true edge within its tolerance of
-    /// that curve, so the band about the staying curve holds both bands as they were. The
-    /// moved edge is listed in `deleted_edges`, so the edge-pair loop of
-    /// [`TopologyIntersector::set_relationships`] skips its definition; any mate it had is
-    /// removed first. A glue that fails is passed on, as the imprint's glues are, so a
-    /// half-glued operand never goes on to the merge. Nothing changes for a pair that fails
-    /// any condition.
-    ///
-    /// [`coincidence_bound`]: crate::boolean::api_brep::coincidence_bound
-    ///
-    /// # Errors
-    ///
-    /// Those of the topology walks, of `GlueEdgesGeneral` and of the mate-map edits;
-    /// [`SolidError::InvalidInput`] for an unknown edge handle.
-    #[allow(clippy::too_many_arguments)]
-    fn merge_imprints_of_one_edge(
-        &mut self,
-        k: &mut Kernel,
-        brep: &mut impl IntersectorBrepP2<O>,
-        body: O,
-        survivor: O,
-        (moved, staying): (&[O], &[O]),
-        reach: f64,
-        is_other_body: bool,
-        edge_pairs: &[(Option<O>, Option<O>)],
-        deleted_edges: &mut Vec<O>,
-    ) -> Result<()> {
-        if moved.is_empty() || staying.is_empty() {
-            return Ok(());
-        }
-        // each edge with the vertex at its other end from the combined vertex (a closed edge
-        // has none and is not an imprint pair)
-        let far_ends = |edges: &[O]| -> Result<Vec<(O, O)>> {
-            let mut out = Vec::new();
-            for &e in edges {
-                if deleted_edges.contains(&e) {
-                    continue;
-                }
-                let far = brep.edge_other_vertex(e, Some(survivor))?;
-                if let Some(far) = far.filter(|&f| f != survivor) {
-                    out.push((e, far));
-                }
-            }
-            Ok(out)
-        };
-        let moved = far_ends(moved)?;
-        let staying = far_ends(staying)?;
-        for (keep, glue) in imprints_of_one_edge(&moved, &staying, edge_pairs, is_other_body) {
-            let curve_of_edge = |e: O| -> Result<(&Curve, crate::geom::extent1d::Extent1d)> {
-                let curve = brep
-                    .edge_curve(e)
-                    .ok_or(invalid(OP_SET_RELS, "edge handle is unknown"))?;
-                let interval = brep
-                    .edge_interval(e)
-                    .ok_or(invalid(OP_SET_RELS, "edge handle is unknown"))?;
-                Ok((curve_of(brep, curve)?, interval))
-            };
-            let (curve_k, interval_k) = curve_of_edge(keep)?;
-            let (curve_g, interval_g) = curve_of_edge(glue)?;
-            // written so that a NaN bound or reach refuses
-            let Some(gap) = crate::boolean::api_brep::coincidence_bound(
-                curve_k,
-                &interval_k,
-                curve_g,
-                &interval_g,
-            )
-            .filter(|&d| d <= reach) else {
-                continue;
-            };
-            let orientation = if brep.edge_start_vertex(keep)? == brep.edge_start_vertex(glue)? {
-                OrientType::Same
-            } else {
-                OrientType::Opposite
-            };
-            // (rounded up: the band must hold both bands; a NaN refuses)
-            let merged = (gap + max2(tol_of(brep, keep)?, tol_of(brep, glue)?)) * (1.0 + gamma(1));
-            if !merged.is_finite() {
-                continue;
-            }
-            if let Some(m) = self.other_mate(Some(glue)) {
-                self.remove_relationship(Some(glue), Some(m))?;
-            }
-            if let Some(m) = self.brep_mate(Some(glue)) {
-                self.remove_relationship(Some(m), Some(glue))?;
-            }
-            // (region nesting on, the merge's default: the moved edge uses are placed in
-            // their radial sectors about the staying edge)
-            brep.brep_glue_edges_general(
-                k,
-                body,
-                Some(keep),
-                orientation,
-                gap,
-                true,
-                Some(glue),
-                None,
-            )?;
-            deleted_edges.push(glue);
-            // the glue widens only past a tenth of the kept tolerance: the whole sum is set
-            brep.set_topology_tolerance(k, keep, merged, true, true)?;
-        }
-        Ok(())
     }
 
     // ---- the classification-pair fix-ups ------------------------------------------------
@@ -3528,40 +3379,6 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
 
         Ok(out)
     }
-}
-
-/// Not upstream (#33918): the pairs `(keep, glue)` of
-/// [`TopologyIntersector::merge_imprints_of_one_edge`]: an edge `glue` of `moved` and an edge
-/// `keep` of `staying` (each given with the vertex at its far end from the combined vertex)
-/// that end at the same far vertex and have a partner in common in `edge_pairs` (the edge of
-/// the other operand both were defined against: the pair's first handle when the edges are of
-/// the other B-rep, its second otherwise). Each moved edge is paired at most once, with the
-/// first such staying edge; the geometry is not read here.
-fn imprints_of_one_edge<O: Copy + PartialEq>(
-    moved: &[(O, O)],
-    staying: &[(O, O)],
-    edge_pairs: &[(Option<O>, Option<O>)],
-    is_other_body: bool,
-) -> Vec<(O, O)> {
-    let partners = |e: O| {
-        edge_pairs.iter().filter_map(move |&(pe1, pe2)| {
-            if is_other_body {
-                pe2.filter(|&x| x == e).and(pe1)
-            } else {
-                pe1.filter(|&x| x == e).and(pe2)
-            }
-        })
-    };
-    let mut out = Vec::new();
-    for &(glue, far) in moved {
-        let keep = staying.iter().find(|&&(keep, keep_far)| {
-            keep != glue && keep_far == far && partners(glue).any(|p| partners(keep).any(|q| q == p))
-        });
-        if let Some(&(keep, _)) = keep {
-            out.push((keep, glue));
-        }
-    }
-    out
 }
 
 /// The failure of [`TopologyIntersector::edge_face_coincidence`] where the glue of a new
@@ -4229,40 +4046,6 @@ mod tests {
             ti.forget_deleted_edge_relationships(deleted_primary, deleted_other)
                 .unwrap();
         }
-    }
-
-    /// #33918: two images of one vertex combined leave the edges 10 (from the moved image) and
-    /// 20 (from the staying one) between the combined vertex and the far vertex 7. They are one
-    /// edge only when both were defined against the same edge of the other operand (1 here),
-    /// read from the side of `edge_pairs` their B-rep is on; an edge to another far vertex, or
-    /// one defined against another edge, stays.
-    #[test]
-    fn two_imprints_of_one_edge_between_one_pair_of_vertices_are_paired() {
-        // (this B-rep's edge, the other B-rep's edge)
-        let pairs = [
-            (Some(10_u8), Some(1_u8)),
-            (Some(20), Some(1)),
-            (Some(30), Some(2)),
-            (Some(40), Some(1)),
-        ];
-        let staying = [(20_u8, 7_u8), (30, 7)];
-        assert_eq!(
-            imprints_of_one_edge(&[(10, 7)], &staying, &pairs, false),
-            vec![(20, 10)]
-        );
-        // another far vertex: not between one pair of vertices
-        assert!(imprints_of_one_edge(&[(10, 8)], &staying, &pairs, false).is_empty());
-        // the same ends, defined against another edge of the other operand (2 against 1)
-        assert!(imprints_of_one_edge(&[(10, 7)], &[(30, 7)], &pairs, false).is_empty());
-        // no definition at all
-        assert!(imprints_of_one_edge(&[(50, 7)], &staying, &pairs, false).is_empty());
-        // the edges on the other B-rep: their partners are the pairs' first handles
-        let flipped: Vec<_> = pairs.iter().map(|&(a, b)| (b, a)).collect();
-        assert_eq!(
-            imprints_of_one_edge(&[(10, 7)], &staying, &flipped, true),
-            vec![(20, 10)]
-        );
-        assert!(imprints_of_one_edge(&[(10, 7)], &staying, &flipped, false).is_empty());
     }
 
     /// The glue failure of an edge-face coincidence is reported as its named cause (same

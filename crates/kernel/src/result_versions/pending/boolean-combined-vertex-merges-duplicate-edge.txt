@@ -1,1 +1,0 @@
-boolean: two edges of one operand imprinted from one edge of the other and joined by combining two images of one vertex become one edge, not refused (#33918)

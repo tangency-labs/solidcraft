@@ -15313,7 +15313,23 @@ fn a_slab_pressed_onto_an_imported_rib_side_joins_the_part() {
     let (vp, vs) = (volume(&part), volume(&slab));
     let joined = union_copies(&part, &slab).unwrap().unwrap();
     assert_eq!(joined.solid_count().unwrap(), 1);
-    assert!(joined.check(CheckLevel::Geometry).unwrap().is_valid());
+    // The imported part alone fails nine geometry tests far from the slab (a cylinder's
+    // midpoint, two B-spline control nets that double back, curve warnings on two edges):
+    // the union is held to adding none, each line of its report one of the part's.
+    let findings = |b: &Body| {
+        let mut lines: Vec<String> = b
+            .check(CheckLevel::Geometry)
+            .unwrap()
+            .text
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        lines.sort();
+        lines
+    };
+    let (of_part, of_union) = (findings(&part), findings(&joined));
+    assert_eq!(of_part.len(), 9, "{of_part:#?}");
+    assert_eq!(of_union, of_part, "the union adds or changes a finding");
     let v = volume(&joined);
     assert!(
         v >= vp.max(vs) * (1.0 - 1e-7) && v <= (vp + vs) * (1.0 + 1e-7),
@@ -15323,8 +15339,8 @@ fn a_slab_pressed_onto_an_imported_rib_side_joins_the_part() {
     // they share, which the kernel's intersection measures (none: 0). Every face of the result
     // lies within its tolerance of the operand face it comes from, and only the slab's faces
     // and the part's faces under it are cut, so the two volumes differ at most by a band of
-    // the largest tolerance at stake here (the combined vertices', about 1e-3; 2e-3 taken)
-    // over the slab's surface.
+    // the largest tolerance at stake here (the part edge's 2.58e-4 along the slab, the
+    // vertices beside it within 1e-3; 2e-3 taken) over the slab's surface.
     let vi = solidcore_ops::boolean::intersect_copies(&part, &slab)
         .unwrap()
         .map_or(0.0, |common| volume(&common));
@@ -15332,4 +15348,59 @@ fn a_slab_pressed_onto_an_imported_rib_side_joins_the_part() {
     let expected = vp + vs - vi;
     println!("#33918: union {v}, part {vp}, slab {vs}, common {vi}, band {band}");
     assert!((v - expected).abs() <= band, "{v} vs {expected} within {band}");
+}
+
+/// tangency-labs/solidcraft#33918, built: a block whose bottom face y = 0 (x from 0 to 10, z
+/// from 0 to 10) runs on at x = 10 into a spline wall that leaves the plane tangentially
+/// (the cubic (10, 0), (13, 0), (16, 0), (20, 5) on XY, extruded 10 along z: it rises as the
+/// cube of the distance from the edge, within 5e-6 of the plane up to about 0.09 from it),
+/// joined with a 2.5 mm slab pressed onto the bottom face (the face itself, swept down). The
+/// slab's top lies on the bottom face's plane and its edge at x = 10 along the tangent edge,
+/// so the wall meets the slab's top along that edge, where the intersection is fixed only to
+/// the flat band beside it. The two share no volume: the union is one valid solid holding
+/// both.
+#[test]
+fn a_slab_on_a_face_a_spline_wall_leaves_tangentially_joins_the_block() {
+    all_fixes();
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], a[1], 0.0],
+        end: [b[0], b[1], 0.0],
+    };
+    let wall = Curve::Nurbs {
+        degree: 3,
+        points: vec![
+            [10.0, 0.0, 0.0, 1.0],
+            [13.0, 0.0, 0.0, 1.0],
+            [16.0, 0.0, 0.0, 1.0],
+            [20.0, 5.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let profile = [
+        line([0.0, 0.0], [10.0, 0.0]),
+        wall,
+        line([20.0, 5.0], [20.0, 8.0]),
+        line([20.0, 8.0], [0.0, 8.0]),
+        line([0.0, 8.0], [0.0, 0.0]),
+    ];
+    let block = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        10.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let slab = make_box([0.0, -2.5, 0.0], [10.0, 2.5, 10.0]).unwrap();
+    let (vb, vs) = (volume(&block), volume(&slab));
+    let joined = union_copies(&block, &slab).unwrap().unwrap();
+    let v = volume(&joined);
+    println!("#33918 built: union {v}, block {vb}, slab {vs}");
+    assert_eq!(joined.solid_count().unwrap(), 1);
+    assert!(joined.check(CheckLevel::Geometry).unwrap().is_valid());
+    assert!(
+        (v - (vb + vs)).abs() <= 1e-7 * (vb + vs),
+        "{v} vs {vb} + {vs}"
+    );
 }

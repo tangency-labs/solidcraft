@@ -862,6 +862,164 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
     }
 }
 
+/// Not upstream (#33918): whether the interval `ivl` of `curve` (its UV curve `uv` on face
+/// `fa`), as `fa`'s classification reads it, leaves an edge E of `fa` and comes back to it
+/// over a strip of `fa` within `tol` of face `fb`'s surface: both ends of the interval lie
+/// on one edge E of `fa` (classified to E, or to an end of E that is not also its other
+/// end), and the strip between the interval and E's trim on `fa` between those two points
+/// is enclosed by the certificate of the module docs, with E's trim piece and the
+/// interval's UV curve as its only two sides (the two junctions where they meet closed by
+/// boxes): `fb`'s surface a plane or a cone, `fa`'s a net ([`net_of`]), the boxes of both
+/// pieces' certified hulls inside the net's domain, the net's sub-patch over every slab
+/// within `tol` of `fb`'s surface by [`off_surface_bound`], and the curve within `tol` of
+/// `fa`'s surface at its UV curve over the whole interval ([`curve_uv_gap_bound`]). Every
+/// point of `fa` between the interval and E then lies within `tol` of `fb`'s surface: the
+/// interval is where the two meet only to within that strip, and E bounds the strip as
+/// well as the interval does. Nothing is made on the B-rep.
+///
+/// What it does not decide: whether E is imprinted on `fb` by a coincident pair, which
+/// the caller checks (`coincident_copy_run`).
+///
+/// # Errors
+///
+/// Those of the evaluations, the topology walks and the enclosure; cancellation.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn detour_within<O: ClassObject + SolutionObject + Ord>(
+    k: &Kernel,
+    brep: &impl IntersectorBrepP2<O>,
+    (fa, fb): (O, O),
+    ivl: &CurveInterval<O>,
+    curve: &Curve,
+    uv: &Curve,
+    tol: f64,
+) -> Result<bool> {
+    let Some(implicit) = brep
+        .face_surface(fb)
+        .flatten()
+        .and_then(|s| ClassGeometry::surface(brep, s))
+        .and_then(AnalyticSupport::of)
+        .map(|s| s.implicit())
+    else {
+        return Ok(false);
+    };
+    if !matches!(implicit, Implicit::Plane { .. } | Implicit::Cone { .. }) {
+        return Ok(false);
+    }
+    let Some((b, EntityRef::Face(fa))) = ClassGeometry::topology_entity(brep, fa) else {
+        return Ok(false);
+    };
+    let Some(surface) = b.face(fa)?.surface.as_ref() else {
+        return Ok(false);
+    };
+    let Some((net, net_bound)) = net_of(surface) else {
+        return Ok(false);
+    };
+    let a = FaceA {
+        b,
+        fa,
+        surface,
+        net,
+        net_bound,
+    };
+    // E, and its parameter at each end of the interval: an end classified to E at the
+    // classification's parameter on it, or to an end vertex of E at E's end there
+    let edge_at = |end: &PointClassification<O>| -> Option<EdgeId> {
+        (end.point_class() == PointClassType::Edge)
+            .then(|| end.object().and_then(|o| edge_of(brep, b, o)))
+            .flatten()
+    };
+    let Some(e) = edge_at(&ivl.start).or_else(|| edge_at(&ivl.end)) else {
+        return Ok(false);
+    };
+    let e_ivl = b.edge(e)?.interval;
+    let (e_start, e_end) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?);
+    let param_on_e = |end: &PointClassification<O>| -> Option<f64> {
+        match end.point_class() {
+            PointClassType::Edge => (edge_at(end) == Some(e)).then(|| end.t_param()),
+            PointClassType::Vertex => {
+                let v = end.object().and_then(|o| vertex_of(brep, b, o))?;
+                end_at(e_start, e_end, v).map(|at_start| {
+                    if at_start {
+                        e_ivl.min()
+                    } else {
+                        e_ivl.max()
+                    }
+                })
+            }
+            _ => None,
+        }
+    };
+    let (Some(e_from), Some(e_to)) = (param_on_e(&ivl.start), param_on_e(&ivl.end)) else {
+        return Ok(false);
+    };
+    let (c_from, c_to) = (ivl.interval.min(), ivl.interval.max());
+    if !(e_from != e_to
+        && c_from < c_to
+        && [e_from, e_to]
+            .iter()
+            .all(|&t| e_ivl.min() <= t && t <= e_ivl.max()))
+    {
+        return Ok(false);
+    }
+    let domain = a.net.natural_uv_domain();
+
+    // the curve's UV curve over the interval (its ends checked first: a cheap filter, the
+    // gap below is the certificate)
+    for t in [c_from, c_to] {
+        let p = curve.evaluate_point(k, t)?;
+        if !uv_meets(k, a.surface, uv, t, p, tol)? {
+            return Ok(false);
+        }
+    }
+    let Some(c_boxes) = piece_boxes(uv, Extent1d::from_min_max(c_from, c_to), &domain)? else {
+        return Ok(false);
+    };
+    let (c_at_from, c_at_to) = ends(&c_boxes, true);
+
+    // E's trim on A between the interval's two ends (A's own boundary there), checked at
+    // both ends against E's curve or vertex
+    let Some(e_trim) = trim_on(b, e, a.fa)? else {
+        return Ok(false);
+    };
+    for t in [e_from, e_to] {
+        if !trim_meets(k, b, e, a.surface, e_trim, t, tol)? {
+            return Ok(false);
+        }
+    }
+    let piece = Extent1d::from_min_max(e_from.min(e_to), e_from.max(e_to));
+    let Some(e_boxes) = piece_boxes(e_trim, piece, &domain)? else {
+        return Ok(false);
+    };
+    let (e_at_from, e_at_to) = ends(&e_boxes, e_from <= e_to);
+
+    // the two junctions, the interval's start with E at `e_from` and its end at `e_to`
+    let (Some(j_from), Some(j_to)) = (
+        junction(
+            c_at_from,
+            e_at_from,
+            uv_at(k, uv, c_from)?,
+            uv_at(k, e_trim, e_from)?,
+            &domain,
+        ),
+        junction(
+            c_at_to,
+            e_at_to,
+            uv_at(k, uv, c_to)?,
+            uv_at(k, e_trim, e_to)?,
+            &domain,
+        ),
+    ) else {
+        return Ok(false);
+    };
+    let mut boxes = vec![j_from, j_to];
+    boxes.extend(c_boxes);
+    boxes.extend(e_boxes);
+    if !strip_within(k, &a.net, a.net_bound, &boxes, &implicit, tol)? {
+        return Ok(false);
+    }
+    gap_within(k, &a, curve, uv, [c_from, c_to], tol, 0.01 * tol)
+}
+
 /// Where an interval's end lies on A's B-rep: on an edge at its parameter, at a vertex,
 /// or elsewhere (another B-rep, a face, nothing).
 #[derive(Clone, Copy, Debug)]

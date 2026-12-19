@@ -413,6 +413,48 @@ an edge or vertex of T is also an end the coincident pair places there
 (`topology_intersector/coincident_copy_run.rs`, `drop_runs_along_coincident_copies`; test
 `boolean_api.rs` `a_bore_recut_coaxially_at_its_own_radius_keeps_the_block`).
 
+**Tangent along the copied edge.** When F is tangent to B along E (a slanted wall that leaves
+a flat side face smoothly, a spline round on a plane), F also touches T tangentially along E, and the
+curve of (F, T) is fixed only to the strip beside E where F stays within the intersection
+tolerance of T: the marching finds it anywhere there. It then runs along E near E's ends and
+leaves E's band in between (an imported wall within 1.1e-6 of the plane 1.4 mm from E: the
+curve 6.96e-4 off E, beyond E's band of 5.16e-4), and each piece off the band ends at points
+inside T that no other curve reaches, beside the split points the coincident pair's copy of E
+makes on T's edge along E: two vertices and two edges of T for one, which `Relate` refuses.
+The rule above then reads the curve as a chain: consecutive intervals of the curve on F whose
+ends all lie on E (on E or at its vertices), each running along E (its middle classified to E)
+or leaving E and coming back to it (a detour, at least one). The whole chain is dropped from
+the pair, on both faces, when:
+- B and T are proved one surface over E's box, one plane by the plane test of
+  `query::same_surface` (its rounding counted) or by `same_analytic_surface`;
+- the coincident pair (B, T) has a curve that is E whole on B (it imprints E's copy on T);
+- no interval of the chain is vertex/edge/vertex on T, and the chain's two outer ends, where
+  T's classification puts them on an edge or vertex of T, are ends the coincident pair
+  places there (as for a run);
+- every detour is certified tangent: the strip of F between the detour and E's trim between
+  its two ends lies within the intersection tolerance of T's surface (a plane or a cone),
+  by the certificate of a curve over a strip of a curved face within the tolerance of a
+  coincident pair's face (`topology_intersector/curved_strip.rs`, `detour_within`): the boxes
+  of both pieces' certified hulls and of their two junctions bound the strip in F's parameter
+  plane, F's net over every slab of them is enclosed against T's implicit equation
+  (`off_surface_bound`, every rounding counted, plus the net's certified distance from F's
+  definition), and the detour is tied to its UV curve by `curve_uv_gap_bound`.
+
+Then every point of F between the detour and E is within the tolerance of T, so at that
+tolerance F meets T along the whole strip and E bounds it as well as the detour does; and the
+pieces along E are E within its band. The copy of E that the coincident pair imprints is the
+chain's one edge. A detour that is a real crossing is never dropped: F crossing T at an angle
+θ leaves the tolerance band within tol / sin θ of the crossing, so the strip's bound exceeds
+the tolerance unless the whole detour lies within that distance of E, where the crossing is
+itself undetermined; F leaving the plane between E and the detour by more than the tolerance
+fails the enclosure too. A curved coincident pair is covered where `same_analytic_surface`
+proves B and T one cone or cylinder (the strip is enclosed against a cone); spheres and tori
+are not (the enclosure takes planes and cones only). F must be a B-spline face or a procedural
+blend, whose net is certified (`net_of`); an analytic F meets a plane or a cone in a curve
+computed from the two definitions, which does not stray, and any other F is intersected as
+before. A curve that never leaves E's band is the run rule's, above (test `boolean.rs`
+`a_slab_pressed_onto_an_imported_rib_side_joins_the_part`).
+
 **One point per proto vertex.** Each body classifies a curve end within its own band, so a point
 1.4e-5 from a vertex of each body classifies onto both even when the two vertices are 2.8e-5 apart,
 beyond the 2e-5 they may differ by. `find_or_create_proto_vertex_pcs` (`proto_topology/p3.rs`)
@@ -500,15 +542,7 @@ an edge's crossing and the seam's definition of the one proto vertex imprint two
 on that edge, and only when the whole of the edge (a bounding box of its curve) lies within the
 largest of the three vertices' tolerances of the shared vertex: it is then a piece of the one point,
 as a proto edge between two combined proto vertices is a self-loop dropped within its ends' reach.
-Any other shared edge keeps the two images apart and `Relate` refuses. An edge of the other
-operand that ends at the vertex is imprinted from each image to its far end, so combining the images
-leaves two edges of the thin operand between one pair of vertices, apart by the images' distance at
-the combined end, and only one of them can be related to the edge both stand for. The two are glued
-into one (`merge_imprints_of_one_edge`) when both were defined against the same edge of the other
-operand and `coincidence_bound` proves them within the combined vertex's reach over their whole
-lengths; the edge kept takes the tolerance `d + max(t1, t2)` of the proved distance `d` and their
-two tolerances, whose band about its curve holds both edges' bands as they were (validity §8). Two
-edges that fail either test stay apart and `Relate` refuses them. A face of the other operand
+Any other shared edge keeps the two images apart and `Relate` refuses. A face of the other operand
 lying in that stretch can then be coincident,
 within the tolerance, with a face of the thin operand that was already classified at another edge,
 or that the coincidence repair (`FixFoundFaceCoincidence`) will not pair with it. When the two
