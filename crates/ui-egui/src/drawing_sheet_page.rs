@@ -916,8 +916,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         let clicks = crate::drawing_workspace::dimension::Clicks::of_frame(response.clicked(), response.double_clicked());
         crate::drawing_workspace::dimension::on_sheet(app, &placement_painter, at, sheet, point, HOVER_BAND / at.scale, clicks);
     }
-    if owns_tools
-        && let Some(kind) = crate::drawing_workspace::placing_dimension_set(app)
+    let placing_set = owns_tools.then(|| crate::drawing_workspace::placing_dimension_set(app)).flatten();
+    if let Some(kind) = placing_set
         && !view_tools::dragging_dimension()
         && let Some(point) = on_paper
     {
@@ -968,6 +968,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         || placing_note
         || placing_parts_list
         || placing_dimension
+        || placing_set.is_some()
         || placing_balloon
         || placing_image
         || placing_centre_mark
