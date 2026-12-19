@@ -715,9 +715,9 @@ measured as `inspect.measure` measures a body. When the cut cannot be made, the 
 and centre are not measured (`measured_by: "not measured"`, null values, `not_measured` gives the
 cut's error), and never estimated; its deviation, area, faces and box are still given, and the
 side's total is null. `identical` is true when no region is found, and `verdict` says it in one
-line. `warnings` lists what makes the result less certain: a body whose surface does not enclose
-the volume it measures (open, or with faces that failed to import), and a cut that could not be
-made. With `color`, the faces that hold a region turn
+line. `warnings` lists what makes the result less certain: a body with faces that do not mesh
+(the comparison reads its surface without them), and a cut that could not be made. With
+`color`, the faces that hold a region turn
 red where only `a` has material and green where only `b` has, on both bodies: the faces mostly
 beyond the tolerance (a small change on a large face leaves the face alone), or, for a region
 with none, the face with the largest share.
