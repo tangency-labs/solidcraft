@@ -311,11 +311,12 @@ pub struct BodyThickness {
     pub thinnest: Option<ThicknessPlace>,
     /// The thickest of the points measured.
     pub thickest: Option<ThicknessPlace>,
-    /// How many of the points measured are thinner than `min`.
-    pub below_min: usize,
-    /// How many of the points measured are thicker than `max`, when there is one.
+    /// How many of the points measured are thinner than `min`, or `null` when none were measured.
+    pub below_min: Option<usize>,
+    /// How many of the points measured are thicker than `max`, when there is one, or `null` when
+    /// `max` is set and none were measured.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub above_max: Option<usize>,
+    pub above_max: Option<Option<usize>>,
 }
 /// What `inspect.thickness` returns.
 #[derive(Serialize, JsonSchema)]
