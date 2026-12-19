@@ -103,7 +103,8 @@ fn bodies_required(schema: &mut Schema) {
     schema.insert("anyOf".into(), json!([{"required": ["bodies"]}, {"required": ["body_features"]}]));
 }
 
-/// Sew surface bodies into the first one along the edges they share; a solid when they close.
+/// Sew surface bodies into the first one along the edges they share; a solid when they close,
+/// unless `stays_surface`.
 /// Keeps the first body's name unless `body_name` is given. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = bodies_required)]
@@ -122,6 +123,10 @@ pub struct StitchParams {
     /// Suppress the open-boundary warning when an open sheet is intended. Default: false.
     #[serde(default)]
     pub allow_open: bool,
+    /// A result whose shells close stays a closed surface body (no volume), until a Stitch
+    /// without it makes it a solid. Default: false, a result that closes is a solid.
+    #[serde(default)]
+    pub stays_surface: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
