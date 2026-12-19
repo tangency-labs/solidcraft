@@ -84,6 +84,18 @@ pub fn kernel_copy(b: &Body) -> (Kernel, Brep) {
     (k, brep)
 }
 
+/// `b`'s B-rep copied in memory, not through `.smb` bytes, as an operation's trial copy (the
+/// same ids and order, each face's definition kept; `b` untouched), with a kernel with
+/// every fix on.
+pub fn kernel_clone(b: &Body) -> (Kernel, Brep) {
+    let k = Kernel {
+        fixes: UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let brep = b.lock().clone_for_trial_keeping_definitions().unwrap();
+    (k, brep)
+}
+
 /// The index of the edge of `b` through `p`: the first within 1e-9, else the nearest within
 /// 1e-6. An edge's curve may be an intersection curve fitted within the edge's tolerance:
 /// #26813's flat touching the cone's rim (`cone_with_a_flat_touching_its_rim`) is 7.5e-7 off

@@ -141,6 +141,8 @@ pub struct State {
     feedback: Option<transform_feedback::Feedback>,
     other_preview: Option<u64>,
     matching_preview: bool,
+    /// Make Symmetric is picking its mirror face: an isolated Form shows the design meanwhile.
+    mirror_face_pick: bool,
     selected: BTreeSet<usize>,
     elements: BTreeSet<Element>,
     selection: selection::State,
@@ -199,6 +201,7 @@ impl Default for State {
             feedback: None,
             other_preview: None,
             matching_preview: false,
+            mirror_face_pick: false,
             selected: BTreeSet::new(),
             elements: BTreeSet::new(),
             selection: Default::default(),
@@ -410,14 +413,22 @@ fn run(app: &mut SolveApp, id: &str, p: serde_json::Value) -> bool {
     }
 }
 pub(crate) fn command_completed(app: &mut SolveApp, id: &str) {
-    if id == "form.prototype.finish_options" {
+    if matches!(id, "form.prototype.finish_options" | "form.prototype.detach_surface") {
         controls::load(app);
+    }
+    if matches!(id, "form.prototype.undo" | "form.prototype.redo") {
+        // Undo and Redo of Make Independent Form bring back the Finish operation of that state.
+        controls::load_operation(app);
     }
     if matches!(id, "form.prototype.close" | "form.prototype.commit") {
         *app.forms_prototype = State::default();
         app.viewport.invalidate_view_uploads();
     }
-    if matches!(id, "form.prototype.parameters" | "form.prototype.undo" | "form.prototype.redo") {
+    if matches!(id, "form.prototype.undo" | "form.prototype.redo") && app.session.forms_prototype.as_ref().is_some_and(|f| f.profile.is_some()) {
+        // An insertion tool selected on the free grid has no controls on the attached surface.
+        app.forms_prototype.tools = Default::default();
+    }
+    if matches!(id, "form.prototype.parameters" | "form.prototype.detach_surface" | "form.prototype.undo" | "form.prototype.redo") {
         controls::sync(app);
         panel::sync(app);
     }
@@ -433,6 +444,7 @@ pub(crate) fn command_completed(app: &mut SolveApp, id: &str) {
             | "form.prototype.undo"
             | "form.prototype.redo"
             | "form.prototype.parameters"
+            | "form.prototype.detach_surface"
             | "form.surface"
             | "form.pipe"
             | "form.blend.import"
@@ -606,6 +618,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     if app.session.forms_prototype.is_none() {
         app.forms_prototype.tool_panel = None;
         app.forms_prototype.matching_preview = false;
+        app.forms_prototype.mirror_face_pick = false;
         ui.ctx().request_repaint();
         return;
     }
@@ -615,7 +628,6 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         curves::tick(app, ui.ctx());
         combine_preview::tick(app, ui.ctx());
     }
-    context::tick(app, ui.ctx());
     // The Form panel at the right, below the ribbon and above the timeline, as a sketch's panel;
     // the view is the rest of the main view, the browser and timeline drawn over it as usual.
     let domain = ui.available_rect_before_wrap();
@@ -629,6 +641,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui.ctx().request_repaint();
         return;
     }
+    context::tick(app, ui.ctx());
     let busy = app.forms_prototype.pending.is_some()
         || app.forms_prototype.interchange.is_some()
         || extrusion::released(app)
@@ -4417,6 +4430,8 @@ mod tests {
     #[test]
     fn new_form_tolerance_is_a_preference_and_saved_forms_keep_theirs() {
         let mut app = SolveApp::new(Default::default(), Default::default());
+        // A Form a script or an agent finishes without a tolerance fits as the Finish button does.
+        assert_eq!(app.preferences.forms_cad_tolerance, solidcraft_engine::forms_prototype::DEFAULT_FINISH_TOLERANCE_MM);
         for invalid in [0.0, -0.01, 1.01] {
             assert!(crate::prefs::control(&mut app, &json!({"forms_cad_tolerance":invalid})).is_err());
             assert_eq!(app.preferences.forms_cad_tolerance, 0.05);

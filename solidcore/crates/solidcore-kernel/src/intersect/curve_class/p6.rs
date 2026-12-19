@@ -664,8 +664,10 @@ impl<O: ClassObject> CurveClassification<O> {
         // A fillet end at its solved surface/surface/surface point is a
         // vertex of the edge only inside that vertex's own zone, the rule
         // the edge's split applies (`split_at_contact`). The near-vertex
-        // snap sums the curve's zone with the vertex's.
-        let solved_apart = self.doing_fillets()
+        // snap sums the curve's zone with the vertex's. Only an open end
+        // can take that snap, so only there are the edge's vertices read.
+        let solved_apart = open
+            && self.doing_fillets()
             && pc.sss_point_flag()
             && pc.sss_point().distance(point) <= point.scaled_zero()
             && outside_end_vertices(k, geometry, &pc, point)?;
@@ -2644,6 +2646,71 @@ mod tests {
             Err(SolidError::InvalidInput { .. })
         ));
     }
+    /// An edge classification object that no adapter resolves to topology.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    struct Ed;
+    impl ClassObject for Ed {
+        fn class_kind(&self) -> ClassObjectKind {
+            ClassObjectKind::Edge
+        }
+    }
+    struct Ge(Curve);
+    impl ClassGeometry<Ed> for Ge {
+        fn curve(&self, _: Ed) -> Option<&Curve> {
+            Some(&self.0)
+        }
+        fn surface(&self, _: Ed) -> Option<&Surface> {
+            None
+        }
+        fn volume(&self, _: Ed) -> Option<&Volume> {
+            None
+        }
+        fn point(&self, _: Ed) -> Option<Point3> {
+            None
+        }
+    }
+
+    /// A fillet end at its solved surface/surface/surface point, beside an interval that
+    /// runs along an edge, is not open: the near-vertex snap never applies there, so the
+    /// end's own edge is not asked for its vertices. Its edge resolves to no topology
+    /// here, so reading them would fail the repair, as it did before the end's own-zone
+    /// rule was limited to open ends.
+    #[test]
+    fn a_solved_fillet_end_beside_an_edge_run_reads_no_vertices() {
+        let k = Kernel::default();
+        let range = Extent1d::from_min_max(0.0, 1.0);
+        let g = Ge(Curve::from(Line::bounded(
+            Vec3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            &range,
+            &BoundedLineOptions::default(),
+        )));
+        let mut cc = CurveClassification::new(&k);
+        cc.set_curve(Some(Ed), false);
+        cc.set_fillet_data(None, true);
+        cc.set_size(&k, 2).unwrap();
+        cc.at_mut(0)
+            .unwrap()
+            .set_interval(&Extent1d::from_min_max(0.0, 0.5));
+        cc.at_mut(1)
+            .unwrap()
+            .set_interval(&Extent1d::from_min_max(0.5, 1.0));
+        cc.at_mut(0)
+            .unwrap()
+            .mid
+            .set_class_object(Pc::Edge, Some(Ed));
+        let point = Vec3::new(0.5, 0.0, 0.0);
+        let end = &mut cc.at_mut(1).unwrap().start;
+        end.set_class_object(Pc::Edge, Some(Ed));
+        end.set_sss_point(point);
+        assert!(cc.doing_fillets());
+        let fixed = cc.fix_end_point_class(&k, &g, 1, point);
+        assert!(matches!(fixed, Ok(false)));
+        // the classification is as it was
+        assert_eq!(cc.size(), 2);
+        assert_eq!(cc.at(1).unwrap().start.point_class(), Pc::Edge);
+    }
+
     /// A face classification object, for the WR-647 split of an F-F-F input.
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum Fc {

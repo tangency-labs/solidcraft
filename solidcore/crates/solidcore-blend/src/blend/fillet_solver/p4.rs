@@ -1816,10 +1816,10 @@ fn c2_trace_to_edge_ends(
     if vertices[0] == vertices[1] {
         return Ok(());
     }
-    // On a continuous opposite support the two rail ends are mates.
-    // The common section belongs to the exit seam, so the entry solver
-    // has no opposite section to carry its trace to the edge end. Trace
-    // that far for the partial rollover, without extending the exit blend.
+    // The common section of a two-seam Join belongs to the exit seam, so
+    // the entry solver has no section of its own to carry its trace to
+    // the edge end. Trace that far for the partial rollover, without
+    // extending the exit blend ([`runs_on_to_seam_pair`]).
     let mut extended = [ops.solver().extend_before, ops.solver().extend_after];
     if let GeometrySolvers::Live(context) = &cx.solvers {
         let points = [st.tsect_pnts.first(), st.tsect_pnts.last()];
@@ -1831,20 +1831,14 @@ fn c2_trace_to_edge_ends(
                 continue;
             };
             let end = cx.fillets.fillet_vertex(v)?;
-            if !end.awaits_grid_rollover || end.mate(0).is_none() {
+            if !end.awaits_grid_rollover {
                 continue;
             }
             let Some(id) = end.fillet_corner() else {
                 continue;
             };
-            let Some(pair) = context.corners().corner(id)?.seam_pair else {
-                continue;
-            };
-            // A single through point is both first and last. Only run
-            // the trace on towards the corner the point belongs to.
-            if vertex == Some(pair.passage.grid)
-                && !ops.solver().edgeuses.contains(&Some(pair.exit_blend))
-            {
+            let pair = context.corners().corner(id)?.seam_pair;
+            if runs_on_to_seam_pair(end, pair, vertex, &ops.solver().edgeuses) {
                 *flag = true;
             }
         }
@@ -1898,6 +1892,27 @@ fn c2_trace_to_edge_ends(
         }
     }
     Ok(())
+}
+
+/// Whether a trace runs on to its edge's end `vertex` for a two-seam Join's partial rollover
+/// ([`c2_trace_to_edge_ends`]): its rail end `end` there awaits the rollover, the corner's
+/// classified seam pair `pair` passes at `vertex`, and the solver (its edge uses `edgeuses`)
+/// is the entry round's, not the exit round's, whose section the common one is. A single
+/// through point is both first and last: only the end at the pair's vertex runs on.
+///
+/// The opposite side does not decide it. On a continuous opposite support (four edges) the
+/// end has a mate there; across one opposite edge (five) the rails end where they cross that
+/// edge and it has none, and its entry trace still has no section of its own at the vertex.
+fn runs_on_to_seam_pair(
+    end: &crate::blend::fillet_geom::p1::FilletVertex,
+    pair: Option<crate::blend::fillet_corner::topology::join::SeamPair>,
+    vertex: Option<crate::topology::VertexId>,
+    edgeuses: &[Option<EdgeuseId>; 2],
+) -> bool {
+    end.awaits_grid_rollover
+        && pair.is_some_and(|pair| {
+            vertex == Some(pair.passage.grid) && !edgeuses.contains(&Some(pair.exit_blend))
+        })
 }
 
 /// The edge's section at its start (`end` 0) or end (1), as the G1 knots' through points
@@ -2281,6 +2296,62 @@ mod tests_c2 {
         st.tsect_pnts = refs.clone();
         c2_clean_ends(&mut fs, &mut cx, &mut st).unwrap();
         assert_eq!(st.tsect_pnts, refs);
+    }
+
+    /// A two-seam Join's entry trace runs on to the Join's vertex whatever stands opposite:
+    /// across one opposite edge (five edges) its end there has no mate, on a continuous
+    /// opposite support (four) it has one. The exit round, another vertex, a corner without
+    /// a seam pair and an end awaiting no rollover never run on.
+    #[test]
+    fn a_two_seam_join_runs_the_entry_trace_on_with_or_without_a_mate() {
+        use crate::blend::fillet_corner::topology::join::SeamPair;
+        use crate::blend::fillet_geom::p1::FilletVertex;
+        use crate::blend::fillet_solver::p1::GridJoin;
+        use crate::topology::VertexId;
+
+        let k = Kernel::default();
+        let id = EdgeuseId::from_index;
+        let (grid, far, mate) = (
+            VertexId::from_index(3),
+            VertexId::from_index(4),
+            VertexId::from_index(9),
+        );
+        let pair = SeamPair {
+            exit_blend: id(20),
+            passage: GridJoin {
+                grid,
+                shared: false,
+                retained: None,
+                from: id(11),
+                to: id(21),
+            },
+        };
+        let entry = [Some(id(10)), Some(id(12))];
+        let exit = [Some(id(20)), Some(id(22))];
+        let mut end = FilletVertex::new(&k, None);
+        end.awaits_grid_rollover = true;
+
+        // five edges: no mate, the case the run-on skipped
+        assert!(runs_on_to_seam_pair(&end, Some(pair), Some(grid), &entry));
+        // four edges (control): the mate on the continuous opposite support
+        end.mates[0] = Some(mate);
+        assert!(runs_on_to_seam_pair(&end, Some(pair), Some(grid), &entry));
+        for opposite in [None, Some(mate)] {
+            end.mates[0] = opposite;
+            // the exit round's section is the common one: never run on
+            assert!(!runs_on_to_seam_pair(&end, Some(pair), Some(grid), &exit));
+            // only the end at the pair's vertex
+            assert!(!runs_on_to_seam_pair(&end, Some(pair), Some(far), &entry));
+            assert!(!runs_on_to_seam_pair(&end, Some(pair), None, &entry));
+            // a grid Join's corner, without a seam pair
+            assert!(!runs_on_to_seam_pair(&end, None, Some(grid), &entry));
+        }
+        // an end that awaits no rollover (or has rolled over already)
+        end.awaits_grid_rollover = false;
+        for opposite in [None, Some(mate)] {
+            end.mates[0] = opposite;
+            assert!(!runs_on_to_seam_pair(&end, Some(pair), Some(grid), &entry));
+        }
     }
 }
 
@@ -5669,7 +5740,11 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
             Some(crate::blend::fillet_solver::p1::FilletSurfaceGenerator::Circular(g))
                 if !g.approximate_arcs && !g.mirror
         );
-        Ok(exact_circles && self.ops.solver_type()?.ball_radius_varies())
+        // (a round square to its edge is the circles in the stations' planes: no ball's
+        // touch circle to hold the skin to)
+        Ok(exact_circles
+            && self.ops.solver_type()?.ball_radius_varies()
+            && self.ops.round_section() == crate::blend::fillet_law::RoundSection::RollingBall)
     }
 
     fn set_fillet_surface(

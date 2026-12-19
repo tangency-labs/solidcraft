@@ -253,6 +253,14 @@ pub(super) fn classify(
         return Err(invalid("handle is not a Face"));
     };
     geometry.body(role).face(face)?;
+    // A merge may hold this curve's contact with this face's grid vertex to a zone finer
+    // than the curve's own ([`super::ContactQuery`]): that vertex's contact alone, for this
+    // query and the merge's fix-up of it ([`fixup`]) alone. The classification's earlier
+    // vertex zone is back on every return.
+    let earlier = cc.vertex_zone();
+    if let Some(zone) = contact_zone(geometry, role, face, cc) {
+        cc.set_vertex_zone(Some(zone));
+    }
     let mut objects = FaceObjectsMut { geometry, role };
     let modified = curve_on_classify_mut(
         k,
@@ -263,7 +271,9 @@ pub(super) fn classify(
         false,
         false,
         true,
-    )?;
+    );
+    cc.set_vertex_zone(earlier);
+    let modified = modified?;
     if role == InsertionBody::Target && cc.doing_fillets() {
         resolve_rail_span(geometry, k, face, cc)?;
         span_beside_corner(geometry, k, face, cc)?;
@@ -848,6 +858,7 @@ fn corner_side(
     (seam_param, param): (f64, f64),
     at_start: bool,
 ) -> Result<Option<bool>> {
+    use super::super::super::tangent_rollover::derivatives_ahead;
     use crate::geom::tol::ScaledZero;
     use crate::nurbs::math::gamma;
     use crate::topology::{edge, vertex};
@@ -862,10 +873,13 @@ fn corner_side(
         (Some(from), Some(to)) if to == grid && from != grid => 1.0,
         _ => return Ok(None),
     };
-    // The rail's start runs into the rail, its end back into it.
-    let (into, from_left) = if at_start { (1.0, false) } else { (-1.0, true) };
-    let at_seam = seam.evaluate(k, seam_param, 1, true, false)?;
-    let at_rail = curve.evaluate(k, param, 1, from_left, false)?;
+    // The rail's start runs into the rail, its end back into it. Where a
+    // contact is a knot its curve is not smooth across, the seam is read
+    // on its piece toward the corner and the rail on its piece inside
+    // the span (`derivatives_ahead`).
+    let into = if at_start { 1.0 } else { -1.0 };
+    let at_seam = derivatives_ahead(k, &seam, seam_param, 1, toward)?;
+    let at_rail = derivatives_ahead(k, curve, param, 1, into)?;
     let (Some(&contact), Some(&along_seam), Some(&along_rail)) =
         (at_seam.first(), at_seam.get(1), at_rail.get(1))
     else {
@@ -899,6 +913,43 @@ fn corner_side(
         side = Some(product > 0.);
     }
     Ok(side)
+}
+
+/// The merge's fix-up of a classification [`classify`] made
+/// (`IntersectorBrepP3::fixup_curve_classification`): an edge end moves onto the grid
+/// vertex of the merge's contact query only within the query's zone, as the face query
+/// met that vertex; every other end keeps the curve's own zone. The classification's
+/// earlier vertex zone is back on every return.
+pub(super) fn fixup(
+    geometry: &InsertionGeometry<'_>,
+    k: &crate::Kernel,
+    cc: &mut CurveClassification<FilletObject>,
+) -> Result<()> {
+    let earlier = cc.vertex_zone();
+    if let Some((role, EntityRef::Face(face))) = cc.face().and_then(InsertionGeometry::topology) {
+        if let Some(zone) = contact_zone(geometry, role, face, cc) {
+            cc.set_vertex_zone(Some(zone));
+        }
+    }
+    let fixed = cc.fixup_classification(k, geometry);
+    cc.set_vertex_zone(earlier);
+    fixed
+}
+
+/// The vertex zone the merge's contact query ([`super::ContactQuery`]) gives `cc` on
+/// `face` of `role`: the grid vertex and the query's zone when the query is for that
+/// target face and `cc`'s curve, else none.
+fn contact_zone(
+    geometry: &InsertionGeometry<'_>,
+    role: InsertionBody,
+    face: FaceId,
+    cc: &CurveClassification<FilletObject>,
+) -> Option<(FilletObject, f64)> {
+    let query = geometry.contact_query.filter(|query| {
+        role == InsertionBody::Target && query.face == face && cc.curve() == Some(query.curve)
+    })?;
+    let grid = InsertionGeometry::handle(role, EntityRef::Vertex(query.vertex));
+    Some((grid, query.zone))
 }
 
 /// Legacy const query entry; owning native paths call `classify` instead.

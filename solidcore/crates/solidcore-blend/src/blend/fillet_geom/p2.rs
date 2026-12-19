@@ -784,6 +784,63 @@ fn rolls_anywhere(fb: &FilletBrep, solvers: &RailSolvers<'_>, g: FilletGeomId) -
     Ok(solver.rolled_faces.iter().any(Option::is_some))
 }
 
+/// Not upstream: the Join transition a round carries at the side edge `side_edge` its corner's
+/// section end lies on. At a corner with a classified seam pair (`seam_pair`), the pair's
+/// passage, carried by its exit round (its solver's edge uses `edgeuses`); elsewhere the
+/// round's own grid Join (`grid_join`). `None` where it carries none, or where the transition
+/// leaves from another edge (`edge_of` its edge use `from`).
+///
+/// A seam pair is the corner's topology, not a round's rollover. Its exit round places the
+/// common section on the exit seam, and its entry round's rail ends on its own side of the
+/// entry seam, whatever either round rolled onto the whole length: an entry rail rolled off its
+/// face has its end looked for as any rolled rail's is, and one that meets the side edge
+/// nowhere fails as such ([`BlendFailure::RailEndMissesSideEdge`]). Neither round has a rail on
+/// the intervening face's side of the entry seam, so neither end is solved there. A grid Join,
+/// made by the round's own rollover, is not carried where the Join's other round rolled the
+/// whole length too (`other_rolls`, asked only then).
+///
+/// # Errors
+/// Those of `edge_of` and `other_rolls`.
+fn carried_transition(
+    seam_pair: Option<crate::blend::fillet_corner::topology::join::SeamPair>,
+    edgeuses: &[Option<EdgeuseId>; 2],
+    grid_join: Option<crate::blend::fillet_solver::p1::GridJoin>,
+    side_edge: EdgeId,
+    edge_of: impl Fn(EdgeuseId) -> Result<Option<EdgeId>>,
+    other_rolls: impl FnOnce() -> Result<bool>,
+) -> Result<Option<crate::blend::fillet_solver::p1::GridJoin>> {
+    let transition = match seam_pair {
+        Some(pair) => edgeuses
+            .contains(&Some(pair.exit_blend))
+            .then_some(pair.passage),
+        None => grid_join,
+    };
+    let Some(join) = transition else {
+        return Ok(None);
+    };
+    if edge_of(join.from)? != Some(side_edge) || (seam_pair.is_none() && other_rolls()?) {
+        return Ok(None);
+    }
+    Ok(Some(join))
+}
+
+/// The side edge uses a Join's second round's end is indexed by and solved on, `radial` the
+/// first round's side edge use seen across its edge: across a transition (`grid_side`) it is
+/// solved on the continuation `to`, and indexed by it too at a seam pair (`seam_pair`), where
+/// `radial` lies on the intervening face, on neither round. A moved grid Join still indexes by
+/// `radial`, its original face. Without a transition both are `radial`.
+fn second_side_uses(
+    seam_pair: bool,
+    grid_side: Option<crate::blend::fillet_solver::p1::GridJoin>,
+    radial: EdgeuseId,
+) -> (EdgeuseId, EdgeuseId) {
+    let index_use = match (seam_pair, grid_side) {
+        (true, Some(join)) => join.to,
+        _ => radial,
+    };
+    (index_use, grid_side.map_or(radial, |join| join.to))
+}
+
 /// Not upstream: the start of geometry `g`'s solve at vertex `v` taken from the ball of `other`,
 /// the other blend at the same Join vertex, where `start` (`g`'s rail end there) is no ball of
 /// `g`'s own offsets and `other`'s is one of both blends'. A rollover partway along `g`'s rail
@@ -1440,6 +1497,53 @@ fn rail_edgeuse_intersect(
     result
 }
 
+/// The default guesses on a side edge over `ivl`: `guess_param`, then fixed fractions of
+/// `ivl` running from its start (`from_start`) or its end. All are parameters of the edge
+/// being searched.
+fn side_edge_guesses(ivl: &Extent1d, from_start: bool, guess_param: f64) -> [f64; 9] {
+    let fracs: [f64; 8] = if from_start {
+        [0.05, 0.1, 0.23, 0.5, 0.77, 0.9, 0.95, 0.99]
+    } else {
+        [0.95, 0.9, 0.77, 0.5, 0.23, 0.1, 0.05, 0.01]
+    };
+    let mut guesses = [guess_param; 9];
+    for (slot, f) in guesses.iter_mut().skip(1).zip(fracs) {
+        *slot = ivl.evaluate(f);
+    }
+
+    guesses
+}
+
+/// Whether the grid vertex `grid` of a grid Join starts its continuation edge `e` (else it
+/// ends it). A continuation that does not end at the grid is the caller's set-up.
+fn starts_at_grid(target: &Brep, e: EdgeId, grid: VertexId) -> Result<bool> {
+    match edge::start_end_vertices(target, e)? {
+        (Some(start), _) if start == grid => Ok(true),
+        (_, Some(end)) if end == grid => Ok(false),
+        _ => Err(missing_set_up(OP_RAIL_EU, FilletSetUp::RadialEdgeUse)),
+    }
+}
+
+/// The guesses on a grid Join's continuation edge `e`: [`side_edge_guesses`] over `e`'s own
+/// interval from its end at the grid vertex `grid`, that end first. The round's contact
+/// crosses onto the continuation at the grid, so the Join's contact is the first crossing from
+/// there. A fixed fraction of `e` scales with `e`'s length, not with that contact's distance
+/// from the grid, which can be far shorter, so a search started there can find a later
+/// crossing. Only `e`'s trim and its end at the grid set the guesses, so they are the same
+/// points of `e` under any shift, scale or reversal of its parameter. The side edge's guesses
+/// are parameters of another curve: they bunch at one end of a continuation whose interval
+/// holds them, and miss one whose interval does not.
+fn continuation_guesses(target: &Brep, e: EdgeId, grid: VertexId) -> Result<[f64; 9]> {
+    let interval = edge::interval(target, e)?;
+    let from_grid = starts_at_grid(target, e, grid)?;
+    let at_grid = if from_grid {
+        interval.min()
+    } else {
+        interval.max()
+    };
+    Ok(side_edge_guesses(&interval, from_grid, at_grid))
+}
+
 /// The side edge parameters the search for a rail's end tries, in order. `defaults` are the
 /// radius-based guess and then the fixed fractions of the side edge; `corner_guess` is where the
 /// corner's section touches the side edge ([`corner_section_on_side_edge`]), tried first. At the
@@ -1455,6 +1559,14 @@ fn rail_end_guesses(
     corner_guess
         .into_iter()
         .chain(defaults.iter().skip(skip).copied())
+}
+
+/// Whether both rail ends at a Join moved across a tangent grid lie in the zone `tol` of the
+/// grid vertex at `grid`: the first rail's on the original side edge and the second's on the
+/// continuation. Only then do they meet at that one vertex. A missing end is not there.
+fn ends_in_grid_zone(grid: Point3, ends: [Option<Point3>; 2], tol: f64) -> bool {
+    ends.into_iter()
+        .all(|end| end.is_some_and(|p| p.distance(grid) <= tol))
 }
 
 /// Where the rolling ball in the normal section at the vertex touches one support.
@@ -4075,7 +4187,28 @@ impl FilletBrep {
         };
 
         // get this filletVertex->filletEdgeuse[type == SM_FE_RAIL]->FilletGeom(s)
-        let geoms = self.vertex_fillet_geoms(v)?;
+        let mut geoms = self.vertex_fillet_geoms(v)?;
+
+        // Not upstream: the grid placement below leaves a pending Join's side edge use on
+        // the face the rolling round rolls onto, in either vertex-use order. Solved again
+        // for that round alone, the round is the first geometry, as upstream's side edge
+        // use is the first geometry's: its rail is solved on that use and its contact
+        // places the vertex.
+        if let (Some(fg), &[_, second]) = (opt_fg, geoms.as_slice()) {
+            let record = self.fillet_vertex(v)?;
+            let side_face = match as_edgeuse(record.point_class_object(), OP)? {
+                Some(eu) if record.awaits_grid_rollover && second == fg => eu1::face(target, eu)?,
+                _ => None,
+            };
+            if side_face.is_some() {
+                for rail in self.geom(fg)?.rails.into_iter().flatten() {
+                    if self.fillet_edge(rail)?.original_face() == side_face {
+                        geoms.reverse();
+                        break;
+                    }
+                }
+            }
+        }
 
         // check state - at least 1 railEdge must be connected to this vertex
         let total_geoms = geoms.len();
@@ -4131,15 +4264,7 @@ impl FilletBrep {
             }
         }
 
-        let fracs: [f64; 8] = if from_start {
-            [0.05, 0.1, 0.23, 0.5, 0.77, 0.9, 0.95, 0.99]
-        } else {
-            [0.95, 0.9, 0.77, 0.5, 0.23, 0.1, 0.05, 0.01]
-        };
-        let mut guess_edge_parameters = [guess_param; 9];
-        for (slot, f) in guess_edge_parameters.iter_mut().skip(1).zip(fracs) {
-            *slot = ivl.evaluate(f);
-        }
+        let guess_edge_parameters = side_edge_guesses(&ivl, from_start, guess_param);
 
         // Not upstream (solidcore-native, [`crate::blend::fillet_tangent_rollover`]): at a Join
         // whose mate lies on the face the second blend's rail rolled onto, the whole length
@@ -4199,6 +4324,8 @@ impl FilletBrep {
         // A Join that moved across a tangent grid has two different side
         // edges until the partial rollover. Solve the original side first,
         // then let the round already on the continuation place the section.
+        // A seam pair's passage holds whatever either round rolled onto
+        // ([`carried_transition`]).
         let seam_pair = corners.corner(corner)?.seam_pair;
         let mut grid_side = None;
         if let (None, Some(g1), Some(g2)) = (opt_fg, fillet_geom1, fillet_geom2) {
@@ -4206,21 +4333,17 @@ impl FilletBrep {
                 for (g, other) in [(g1, g2), (g2, g1)] {
                     let si = RailSolvers::geom_solver(self, g)?;
                     let solver = solvers.solver(si)?;
-                    let transition = match seam_pair {
-                        Some(pair) => solver
-                            .edgeuses
-                            .contains(&Some(pair.exit_blend))
-                            .then_some(pair.passage),
-                        None => solver.grid_join,
-                    };
-                    let Some(join) = transition else {
+                    let Some(join) = carried_transition(
+                        seam_pair,
+                        &solver.edgeuses,
+                        solver.grid_join,
+                        side_edge,
+                        |eu| eu1::edge(&*target, eu),
+                        || rolls_anywhere(&*self, &*solvers, other),
+                    )?
+                    else {
                         continue;
                     };
-                    if eu1::edge(target, join.from)? != Some(side_edge)
-                        || rolls_anywhere(self, solvers, other)?
-                    {
-                        continue;
-                    }
                     side_eu1 = eu1::radial(target, join.from)?
                         .ok_or_else(|| missing_set_up(OP, FilletSetUp::RadialEdgeUse))?;
                     fillet_geom1 = Some(other);
@@ -4247,6 +4370,8 @@ impl FilletBrep {
         // Not upstream (#29741): where the first geometry's rail met the side edge, as a
         // parameter of that edge's curve (shared by both its uses)
         let mut first_end: Option<(EdgeId, f64)> = None;
+        // and that rail's solved contact, which a shared grid vertex must hold too
+        let mut first_contact: Option<Point3> = None;
 
         // For FilletGeom1: find the rail/sideEdge intersection, place it on the
         // sideEdge curve, save it and update any mates
@@ -4634,6 +4759,7 @@ impl FilletBrep {
             )?;
             edgeuse_parameter = solution.start.param(0)?;
             first_end = Some((side_e, edgeuse_parameter));
+            first_contact = Some(pnt);
 
             // set outputs: the point and the classification's curve parameter
             set_vertex_point(self.brep_mut(), v, pnt)?;
@@ -4661,26 +4787,30 @@ impl FilletBrep {
                 self.fillet_vertexuse_mut(vu1)?.set_tsect_pnt(&tsect1);
             }
 
-            // Calculate FilletVertex->Mates if needed (at most two)
-            for j in 0..2 {
-                let Some(mate) = self.fillet_vertex(v)?.mate(j) else {
-                    continue;
-                };
-                if self.vu_at_rail_end(mate, Some(g1), None, None)?.is_none() {
-                    continue;
+            // At a grid Join the adjacent round's contact on the continuation, solved below,
+            // places the section, and it can still fail. Neither the vertex nor its mate is
+            // finished here, so a retry solves the whole Join again.
+            if grid_side.is_none() {
+                // Calculate FilletVertex->Mates if needed (at most two)
+                for j in 0..2 {
+                    let Some(mate) = self.fillet_vertex(v)?.mate(j) else {
+                        continue;
+                    };
+                    if self.vu_at_rail_end(mate, Some(g1), None, None)?.is_none() {
+                        continue;
+                    }
+                    let face = as_face(self.fillet_vertex(mate)?.point_class_object(), OP)?
+                        .ok_or_else(|| missing_set_up(OP, FilletSetUp::PointClassFace))?;
+                    let other_index = other_srf(rail_index, OP)?;
+                    let uv1 = tsect1.uv_pos(other_index);
+                    let pnt1 =
+                        mate_point(self, k, solvers, target, g1, other_index.index(), face, uv1)?;
+                    self.set_processed(mate, uv1, pnt1)?;
+                    break;
                 }
-                let face = as_face(self.fillet_vertex(mate)?.point_class_object(), OP)?
-                    .ok_or_else(|| missing_set_up(OP, FilletSetUp::PointClassFace))?;
-                let other_index = other_srf(rail_index, OP)?;
-                let uv1 = tsect1.uv_pos(other_index);
-                let pnt1 =
-                    mate_point(self, k, solvers, target, g1, other_index.index(), face, uv1)?;
-                self.set_processed(mate, uv1, pnt1)?;
-                break;
-            }
 
-            // done with this FilletVertex
-            self.fillet_vertex_mut(v)?.set_status(FilStatus::Processed);
+                self.fillet_vertex_mut(v)?.set_status(FilStatus::Processed);
+            }
         }
 
         // Process intersection for adjacent solver if presented
@@ -4693,16 +4823,12 @@ impl FilletBrep {
             // At a two-seam corner the near radial is on the intervening
             // face, never on this solver. A moved grid still indexes by
             // its original face, before following the continuation.
-            let index_use = match (seam_pair, grid_side) {
-                (Some(_), Some(join)) => join.to,
-                _ => side_eu2,
-            };
+            let (index_use, side_eu2) = second_side_uses(seam_pair.is_some(), grid_side, side_eu2);
             let other_rail_index =
                 self.rail_index_of_side_eu_resolved(g2, index_use, target, &|id| {
                     solvers.solver(id)
                 })?;
 
-            let side_eu2 = grid_side.map_or(side_eu2, |join| join.to);
             let (vu2, mut tsect2) = self.rail_end_tsect(v, Some(g2), vu1, OP)?;
             let mut found = false;
             let mut edgeuse_parameter2 = 0.0;
@@ -4721,7 +4847,14 @@ impl FilletBrep {
                 found = true;
                 edgeuse_parameter2 = t;
             }
-            for &guess in &guess_edge_parameters {
+            let side_edge2 = eu1::edge(target, side_eu2)?;
+            let guesses = if let Some(join) = grid_side.filter(|_| !found) {
+                let e = side_edge2.ok_or_else(|| edge_use_without_edge(OP, side_eu2))?;
+                continuation_guesses(target, e, join.grid)?
+            } else {
+                guess_edge_parameters
+            };
+            for guess in guesses {
                 if found {
                     break;
                 }
@@ -4767,7 +4900,6 @@ impl FilletBrep {
             // the side edge (where a face cuts a cylinder at a shallow angle, the ball that
             // touches the cylinder's surface past the edge that cut it away), which the solve
             // then finds. Ends that agree are left as found, to the last bit.
-            let side_edge2 = eu1::edge(target, side_eu2)?;
             if let Some((e, t1)) = first_end.filter(|&(e, _)| found && Some(e) == side_edge2) {
                 let zone = k.tolerances.zone_tol_3d;
                 let on_edge = |target: &Brep, t: f64| -> Result<Point3> {
@@ -4842,21 +4974,27 @@ impl FilletBrep {
                 // At the shared vertex the two rail ends already meet.
                 // There is no interval on the continuation to roll over.
                 let at_grid = join.shared
-                    && contact.distance(vertex::point(target, join.grid)?) <= target.tolerance();
+                    && ends_in_grid_zone(
+                        vertex::point(target, join.grid)?,
+                        [first_contact, Some(contact)],
+                        target.tolerance(),
+                    );
                 if at_grid {
-                    let (a, b) = edge::start_end_vertices(target, e)?;
-                    if a == Some(join.grid) {
-                        edgeuse_parameter2 = ivl.min();
-                    } else if b == Some(join.grid) {
-                        edgeuse_parameter2 = ivl.max();
+                    edgeuse_parameter2 = if starts_at_grid(target, e, join.grid)? {
+                        ivl.min()
                     } else {
-                        return Err(missing_set_up(OP, FilletSetUp::RadialEdgeUse));
-                    }
+                        ivl.max()
+                    };
                 }
                 if !ivl.contains_value(edgeuse_parameter2, 0.) {
-                    self.fillet_vertex_mut(v)?
-                        .set_status(FilStatus::SolverNotConverge);
-                    return Ok(());
+                    return Err(Failure::new(
+                        OP,
+                        BlendFailure::OutsideDomain(
+                            "grid contact lies beyond the continuation edge",
+                        ),
+                    )
+                    .at(EntityRef::Edge(e))
+                    .into_error());
                 }
                 set_vertex_point(self.brep_mut(), v, contact)?;
                 let on_neighbour = eu1::radial(target, side_eu2)?
@@ -4874,6 +5012,7 @@ impl FilletBrep {
                 let Some(mate) = self.fillet_vertex(v)?.mate(jj) else {
                     continue;
                 };
+                // at a grid Join the section is this contact's, whatever placed the mate before
                 if grid_side.is_none() && self.fillet_vertex(mate)?.is_processed() {
                     continue;
                 }
@@ -6382,6 +6521,27 @@ mod tests {
     use crate::nurbs::b_spline_curve::BSplineCurve;
     use crate::surface::cone::Cone;
 
+    /// A Join moved across a tangent grid hands over at the shared vertex only where both
+    /// rails' solved ends lie in its zone. At a shallow crossing the first rail, on the
+    /// original side edge, can end outside it while the continuation's end is inside: the
+    /// second end alone used to accept that handoff. Each order is checked, with the pair
+    /// in the zone as the control.
+    #[test]
+    fn a_grid_handoff_needs_both_rail_ends_in_the_vertex_zone() {
+        let grid = Point3::new(4.0, 25.0, 9.0);
+        let tol = 1e-5;
+        let inside = grid + Vec3::new(0.0, 0.5 * tol, 0.0);
+        let across = grid + Vec3::new(0.0, -0.9 * tol, 0.0);
+        let outside = grid + Vec3::new(0.0, 0.0, 1.5 * tol);
+        // control: both in the zone, even 1.4 tol apart
+        assert!(ends_in_grid_zone(grid, [Some(inside), Some(across)], tol));
+        // the first rail's end outside, the continuation's inside: no handoff
+        assert!(!ends_in_grid_zone(grid, [Some(outside), Some(inside)], tol));
+        assert!(!ends_in_grid_zone(grid, [Some(inside), Some(outside)], tol));
+        // a first rail that was never solved holds no end there
+        assert!(!ends_in_grid_zone(grid, [None, Some(inside)], tol));
+    }
+
     /// A Join's shared ball is taken as a rollover piece's end only where its contact lies on
     /// the side edge within the ordinary end search's tolerance (the solver's approximation
     /// tolerance and the side edge's, 4e-5 + 1e-5 here): a contact half that far off is taken,
@@ -6419,6 +6579,64 @@ mod tests {
         assert!(foot_within(&k, &seam, &ivl, off(1.5 * tol), widened)
             .unwrap()
             .is_some());
+    }
+
+    /// A seam pair's passage holds whatever the entry round rolled onto the whole length: the
+    /// exit round carries it from the entry seam, and is indexed by and solved on the exit
+    /// seam (`to`). Dropped where the entry round rolled anywhere, it left both on the entry
+    /// seam's use on the intervening face (`from`), on neither round. The entry round, and the
+    /// exit round at another side edge, carry nothing; a grid Join is still not carried where
+    /// the other round rolled, and is still indexed by its original face.
+    #[test]
+    fn a_seam_pair_passage_holds_after_the_entry_round_rolled() {
+        use crate::blend::fillet_corner::topology::join::SeamPair;
+        use crate::blend::fillet_solver::p1::GridJoin;
+
+        let id = EdgeuseId::from_index;
+        let (entry_seam, exit_seam) = (EdgeId::from_index(1), EdgeId::from_index(2));
+        // the entry seam's use on the intervening face; the exit seam's on the exit support
+        let (from, to) = (id(11), id(21));
+        let edge_of = |eu: EdgeuseId| -> Result<Option<EdgeId>> {
+            Ok(Some(if eu == from { entry_seam } else { exit_seam }))
+        };
+        let passage = GridJoin {
+            grid: VertexId::from_index(3),
+            shared: false,
+            retained: None,
+            from,
+            to,
+        };
+        let pair = Some(SeamPair {
+            exit_blend: id(20),
+            passage,
+        });
+        let entry = [Some(id(10)), Some(id(12))];
+        let exit = [Some(id(20)), Some(id(22))];
+        let carried = |pair, eus: &[Option<EdgeuseId>; 2], grid, side, rolls: bool| {
+            let found = carried_transition(pair, eus, grid, side, edge_of, move || Ok(rolls));
+            found.unwrap()
+        };
+        // rolled: the case the passage was dropped in; not rolled: the control
+        for rolls in [true, false] {
+            let join = carried(pair, &exit, None, entry_seam, rolls).unwrap();
+            assert_eq!((join.from, join.to), (from, to));
+            // the caller indexes and solves the exit round's end on the exit seam
+            assert_eq!(second_side_uses(true, Some(join), from), (to, to));
+            assert!(carried(pair, &entry, None, entry_seam, rolls).is_none());
+            assert!(carried(pair, &exit, None, exit_seam, rolls).is_none());
+        }
+        // the passage dropped: both on the intervening face's use
+        assert_eq!(second_side_uses(true, None, from), (from, from));
+        // a seam pair never asks whether the other round rolled
+        let asked = || Err(defect(OP_RAIL_EU, "asked whether the entry round rolled"));
+        let unasked = carried_transition(pair, &exit, None, entry_seam, edge_of, asked);
+        assert!(matches!(unasked, Ok(Some(_))));
+        // a grid Join (control): not carried where the other round rolled
+        let grid = Some(passage);
+        assert!(carried(None, &entry, grid, entry_seam, true).is_none());
+        let join = carried(None, &entry, grid, entry_seam, false).unwrap();
+        // indexed by its original face, solved on the continuation
+        assert_eq!(second_side_uses(false, Some(join), from), (from, to));
     }
 
     /// Two straight rails in the plane z = 0 beside a vertex at the origin. Rail 0's edge
@@ -7093,6 +7311,598 @@ mod tests {
             "{a:?} {b:?}"
         );
         assert!(got.uv_curve1.is_some() && got.uv_curve2.is_some());
+    }
+
+    #[test]
+    fn continuation_guesses_start_at_the_grid_in_either_direction() {
+        let span = Extent1d::from_min_max(10., 11.);
+        for from_start in [true, false] {
+            let near = if from_start { 10.01 } else { 10.99 };
+            let guesses = side_edge_guesses(&span, from_start, near);
+            assert!(guesses.iter().all(|&t| span.contains_value(t, 0.)));
+            assert!(guesses
+                .windows(2)
+                .all(|pair| (pair[0] < pair[1]) == from_start));
+        }
+    }
+
+    /// A grid Join's continuation guesses are its own parameters, from its end at the grid, at
+    /// either end of it and wherever its interval lies. The side edge's guesses (the reported
+    /// interval, 0.0084 long) bunch in the first 1 % of a continuation over [0, 1] and miss
+    /// one over [5, 6]. A continuation not at the grid is the caller's set-up.
+    #[test]
+    fn continuation_guesses_span_the_continuation_from_either_end() {
+        let mut k = Kernel::default();
+        let mut target =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 60.0, 40.0, 20.0)
+                .unwrap();
+        let side = Extent1d::from_min_max(0.0, 0.0084);
+        let reported = side_edge_guesses(&side, true, side.evaluate(0.01));
+        let edges = crate::topology::brep::p1::edges(&target, None).unwrap();
+        for (n, &e) in edges.iter().enumerate() {
+            let low = if n % 2 == 0 { 0.0 } else { 5.0 };
+            let span = Extent1d::from_min_max(low, low + 1.0);
+            edge::set_interval(&mut target, e, &span).unwrap();
+            if low == 0.0 {
+                assert!(reported
+                    .iter()
+                    .all(|&t| span.contains_value(t, 0.0) && t < 0.01));
+            } else {
+                assert!(reported.iter().all(|&t| !span.contains_value(t, 0.0)));
+            }
+            let (start, end) = edge::start_end_vertices(&target, e).unwrap();
+            for (grid, from_start) in [(start.unwrap(), true), (end.unwrap(), false)] {
+                let got = continuation_guesses(&target, e, grid).unwrap();
+                let at_grid = if from_start { span.min() } else { span.max() };
+                assert!(got.iter().all(|&t| span.contains_value(t, 0.0)), "{got:?}");
+                assert!((got[0] - at_grid).abs() <= 0.01 * span.length() + 1e-12);
+                assert!(
+                    got.windows(2).all(|p| (p[0] < p[1]) == from_start),
+                    "{got:?}"
+                );
+                assert!((got[8] - got[0]).abs() >= 0.98 * span.length() - 1e-12);
+            }
+        }
+        let (a, b) = edge::start_end_vertices(&target, edges[0]).unwrap();
+        let off = edges
+            .iter()
+            .flat_map(|&e| {
+                let (s, t) = edge::start_end_vertices(&target, e).unwrap();
+                [s, t]
+            })
+            .flatten()
+            .find(|&v| Some(v) != a && Some(v) != b)
+            .unwrap();
+        let err = continuation_guesses(&target, edges[0], off).unwrap_err();
+        assert_eq!(
+            err.blend_failure(),
+            Some(&BlendFailure::FilletSetUpInvalid(
+                FilletSetUp::RadialEdgeUse
+            ))
+        );
+    }
+
+    /// A rail end search stub: on the continuation `to` it answers `continuation` (`None`: no
+    /// end), elsewhere the guess it is given. It records each search's edge use and guess.
+    struct ContinuationStub {
+        base: FilletSolver,
+        to: EdgeuseId,
+        continuation: Option<f64>,
+        searched: Vec<(EdgeuseId, f64)>,
+    }
+
+    impl FilletSolverOps for ContinuationStub {
+        fn solver(&self) -> &FilletSolver {
+            &self.base
+        }
+        fn solver_mut(&mut self) -> &mut FilletSolver {
+            &mut self.base
+        }
+        fn rail_edgeuse_intersect_on_geometry(
+            &mut self,
+            _: &Kernel,
+            _: &mut super::super::p1::FilletGeom,
+            _: &mut Brep,
+            _: usize,
+            edgeuse: EdgeuseId,
+            guess: f64,
+            tsect: &mut TsectPnt,
+        ) -> Result<Option<f64>> {
+            self.searched.push((edgeuse, guess));
+            for srf in [SrfIndex::First, SrfIndex::Second] {
+                *tsect.uv_pos_mut(srf) = Point2::new(0.25, 0.5);
+            }
+            tsect.point_type = IntersectionPointType::Crossing;
+            Ok(if edgeuse == self.to {
+                self.continuation
+            } else {
+                Some(guess)
+            })
+        }
+    }
+
+    /// A grid Join at a corner of a box: vertex `v`, on the side edge of use `join.from`, ends
+    /// a rail of geometry 0 (on the other use's face) and of geometry 1 (on `from`'s face);
+    /// its mate on the box's third face there ends their other rails. Geometry 1's solver
+    /// crosses the grid vertex onto `continuation`, the edge of `join.to`.
+    struct GridJoinCase {
+        k: Kernel,
+        target: Brep,
+        fb: FilletBrep,
+        corners: Vec<FilletCorner>,
+        v: VertexId,
+        mate: VertexId,
+        join: crate::blend::fillet_solver::p1::GridJoin,
+        continuation: EdgeId,
+        stubs: [ContinuationStub; 2],
+    }
+
+    impl GridJoinCase {
+        fn new() -> Self {
+            use super::super::p1::{
+                FilletEdge, FilletEdgeuse, FilletGeom, FilletGeomType, FilletVertex,
+                FilletVertexuse,
+            };
+            use crate::blend::fillet_custom_solver::{OffsetSurface, SurfaceId};
+            use crate::blend::fillet_solver::p1::{GridJoin, OffsetSurfaceSlot};
+            use crate::intersect::point_class::PointClassType;
+            use crate::topology::{Edgeuse, Vertexuse, VertexuseOwner};
+
+            let mut k = Kernel::default();
+            let target = crate::primitive::api_primitives::create_box(
+                &mut k,
+                Point3::ZERO,
+                60.0,
+                40.0,
+                20.0,
+            )
+            .unwrap();
+            let edges = crate::topology::brep::p1::edges(&target, None).unwrap();
+            let side = edges[0];
+            let grid = edge::end_vertex(&target, side).unwrap().unwrap();
+            let continuation = edges
+                .iter()
+                .copied()
+                .find(|&e| {
+                    let (a, b) = edge::start_end_vertices(&target, e).unwrap();
+                    e != side && (a == Some(grid) || b == Some(grid))
+                })
+                .unwrap();
+            let face = |eu: EdgeuseId| eu1::face(&target, eu).unwrap().unwrap();
+            let from = edge::edgeuses(&target, side, None, None).unwrap()[0];
+            let (on_from, on_other) = (
+                face(from),
+                face(eu1::radial(&target, from).unwrap().unwrap()),
+            );
+            let third = vertex::faces(&target, grid)
+                .unwrap()
+                .into_iter()
+                .find(|&f| f != on_from && f != on_other)
+                .unwrap();
+            let uses = edge::edgeuses(&target, continuation, None, None).unwrap();
+            let on_third = uses.iter().copied().find(|&eu| face(eu) == third).unwrap();
+            let join = GridJoin {
+                grid,
+                shared: false,
+                retained: None,
+                from,
+                to: uses[0],
+            };
+
+            let mut fb = FilletBrep::new();
+            let corner = Some(FilletCornerId(0));
+            let point = |fb: &mut FilletBrep,
+                         kind: FilletVertexType,
+                         class: Option<(PointClassType, EntityRef)>| {
+                let v = fb.brep_mut().add_vertex(Point3::ZERO).unwrap();
+                let mut rec = FilletVertex::new(&k, corner);
+                rec.set_fillet_vertex_type(kind);
+                if let Some((class, object)) = class {
+                    rec.set_point_class(class, Some(object));
+                }
+                fb.insert_fillet_vertex(v, rec);
+                v
+            };
+            let v = point(
+                &mut fb,
+                FilletVertexType::RailXEdgeuse,
+                Some((PointClassType::Edgeuse, EntityRef::Edgeuse(from))),
+            );
+            let mate = point(
+                &mut fb,
+                FilletVertexType::Mate,
+                Some((PointClassType::Face, EntityRef::Face(third))),
+            );
+            fb.fillet_vertex_mut(v).unwrap().set_mate(0, Some(mate));
+            fb.fillet_vertex_mut(mate).unwrap().set_mate(0, Some(v));
+            for (n, rail_face) in [on_other, on_from].into_iter().enumerate() {
+                let mut geom = FilletGeom::new(&k, None, FilletGeomType::Default).unwrap();
+                geom.solver = Some(FilletSolverId(n as u32));
+                let g = fb.add_geom(geom);
+                for (which, end, on) in [(0, v, rail_face), (1, mate, third)] {
+                    let start = point(&mut fb, FilletVertexType::RailEnd, None);
+                    let e = fb.brep_mut().add_edge(start, end).unwrap();
+                    let mut rail_uses = Vec::new();
+                    for (at, orientation) in
+                        [(start, OrientType::Same), (end, OrientType::Opposite)]
+                    {
+                        let vu = fb
+                            .brep_mut()
+                            .add_vertexuse_record(Vertexuse {
+                                vertex: Some(at),
+                                ..Vertexuse::default()
+                            })
+                            .unwrap();
+                        fb.brep_mut().vertex_mut(at).unwrap().vertexuses.push(vu);
+                        let eu = fb
+                            .brep_mut()
+                            .add_edgeuse_record(Edgeuse {
+                                edge: Some(e),
+                                vertexuse: Some(vu),
+                                orientation,
+                                ..Edgeuse::default()
+                            })
+                            .unwrap();
+                        fb.brep_mut().vertexuse_mut(vu).unwrap().owner =
+                            VertexuseOwner::Edgeuse(Some(eu));
+                        fb.insert_fillet_edgeuse(eu, FilletEdgeuse::default());
+                        fb.insert_fillet_vertexuse(vu, FilletVertexuse::new());
+                        rail_uses.push(eu);
+                    }
+                    fb.brep_mut().edge_mut(e).unwrap().edgeuses = rail_uses.clone();
+                    let mut rec = FilletEdge::with_corner(None);
+                    rec.set_original_face(Some(on));
+                    fb.insert_fillet_edge(e, rec);
+                    fb.fillet_edge_mut(e)
+                        .unwrap()
+                        .set_fillet_edge_type(FilletEdgeType::Rail);
+                    for eu in rail_uses {
+                        fb.set_edgeuse_fillet_geom(eu, Some(g)).unwrap();
+                    }
+                    fb.geom_mut(g).unwrap().set_rail(which, Some(e));
+                }
+            }
+            let stub = |n: u32| {
+                let mut base = FilletSolver::new(1e-5, 1e-3, 0.01);
+                for (which, slot) in base.surfaces.iter_mut().enumerate() {
+                    let id = 2 * n + which as u32;
+                    *slot = Some(OffsetSurfaceSlot {
+                        key: u64::from(id),
+                        surface: OffsetSurface::new(
+                            &k,
+                            1.0,
+                            bilinear(0.0),
+                            SurfaceId::Free(id),
+                            crate::surface::offset_surface::SS_UNKNOWN,
+                        )
+                        .unwrap(),
+                    });
+                }
+                base.edgeuses[1] = Some(on_third);
+                ContinuationStub {
+                    base,
+                    to: join.to,
+                    continuation: None,
+                    searched: Vec::new(),
+                }
+            };
+            let mut stubs = [stub(0), stub(1)];
+            stubs[1].base.grid_join = Some(join);
+            let corners = vec![FilletCorner::new(
+                crate::blend::fillet_corner::p3::FilletCornerKind::FourByThree,
+                None,
+                None,
+                None,
+                1e-6,
+                1e-3,
+            )];
+            Self {
+                k,
+                target,
+                fb,
+                corners,
+                v,
+                mate,
+                join,
+                continuation,
+                stubs,
+            }
+        }
+
+        /// `CalcRailIntEdgeuse` of the Join's vertex, both rounds' solvers live.
+        fn solve(&mut self) -> Result<()> {
+            let [first, second] = &mut self.stubs;
+            let live = vec![
+                (FilletSolverId(0), first as &mut dyn FilletSolverOps),
+                (FilletSolverId(1), second as &mut dyn FilletSolverOps),
+            ];
+            self.fb.calc_rail_int_edgeuse_with_live_solvers(
+                &self.k,
+                self.v,
+                None,
+                CornerLookup::table(&self.corners),
+                live,
+                &mut self.target,
+            )
+        }
+
+        /// The Join's corner, its vertex and then its mate, through the corner dispatcher the
+        /// session runs (`FilletCorner::calc_corner_vert_geom_with`), each unprocessed vertex
+        /// solved as [`Self::solve`] solves it. Returns the dispatch's result and the vertices it
+        /// calculated, in order.
+        fn dispatch(&mut self) -> (Result<()>, Vec<VertexId>) {
+            let Self {
+                k,
+                target,
+                fb,
+                corners,
+                v,
+                mate,
+                stubs,
+                ..
+            } = self;
+            corners[0].vertices = vec![*v, *mate];
+            let (k, corners) = (&*k, &*corners);
+            let mut context = (fb, stubs, target, Vec::<VertexId>::new());
+            let result = corners[0].calc_corner_vert_geom_with(
+                &mut context,
+                |(fb, _, _, _), fv| Ok(fb.fillet_vertex(fv)?.is_processed()),
+                |(fb, stubs, target, visited), fv| {
+                    visited.push(fv);
+                    if fb.fillet_vertex(fv)?.is_processed() {
+                        return Ok(());
+                    }
+                    let [first, second] = &mut **stubs;
+                    let live = vec![
+                        (FilletSolverId(0), first as &mut dyn FilletSolverOps),
+                        (FilletSolverId(1), second as &mut dyn FilletSolverOps),
+                    ];
+                    fb.calc_rail_int_edgeuse_with_live_solvers(
+                        k,
+                        fv,
+                        None,
+                        CornerLookup::table(corners),
+                        live,
+                        target,
+                    )
+                },
+                |_, _, _| Ok(()),
+            );
+            (result, context.3)
+        }
+
+        /// Neither the vertex nor its mate is finished, and the vertex is still on the side
+        /// edge: a dispatcher (`calc_corner_vert_geom`, the session's) solves it again.
+        fn assert_unfinished(&self) {
+            for v in [self.v, self.mate] {
+                let rec = self.fb.fillet_vertex(v).unwrap();
+                assert!(!rec.is_processed() && !rec.awaits_grid_rollover, "{rec:?}");
+            }
+            assert_eq!(
+                self.fb.fillet_vertex(self.v).unwrap().point_class_object(),
+                Some(EntityRef::Edgeuse(self.join.from))
+            );
+        }
+    }
+
+    /// A grid Join through its caller. The first round's end is found on the side edge; the
+    /// adjacent round's contact is searched on the continuation from its own guesses. A contact
+    /// never found, or past the continuation, leaves the vertex and its mate unfinished, so a
+    /// retry solves the whole Join again and fails again, until the contact lies on the
+    /// continuation: only then are both finished, the vertex on the continuation waiting for
+    /// the rollover.
+    #[test]
+    fn a_grid_join_is_finished_only_by_a_contact_on_its_continuation() {
+        let mut case = GridJoinCase::new();
+        let ivl = edge::interval(&case.target, case.continuation).unwrap();
+
+        case.solve().unwrap();
+        assert_eq!(
+            case.fb.fillet_vertex(case.v).unwrap().status(),
+            FilStatus::SolverNotConverge
+        );
+        case.assert_unfinished();
+        let tried: Vec<f64> = case.stubs[1]
+            .searched
+            .iter()
+            .filter(|&&(eu, _)| eu == case.join.to)
+            .map(|&(_, t)| t)
+            .collect();
+        let expected = continuation_guesses(&case.target, case.continuation, case.join.grid);
+        assert_eq!(tried, expected.unwrap());
+        assert!(tried.iter().all(|&t| ivl.contains_value(t, 0.0)));
+
+        case.stubs[1].continuation = Some(ivl.max() + 0.5 * ivl.length());
+        for _ in 0..2 {
+            let err = case.solve().unwrap_err();
+            assert!(
+                matches!(err.blend_failure(), Some(BlendFailure::OutsideDomain(_))),
+                "{err:?}"
+            );
+            case.assert_unfinished();
+        }
+
+        let t = ivl.evaluate(0.3);
+        case.stubs[1].continuation = Some(t);
+        case.solve().unwrap();
+        let v = case.fb.fillet_vertex(case.v).unwrap();
+        assert!(v.is_processed() && v.awaits_grid_rollover);
+        assert_eq!(v.original_t_param(), t);
+        let neighbour = eu1::radial(&case.target, case.join.to).unwrap();
+        assert_eq!(v.point_class_object(), neighbour.map(EntityRef::Edgeuse));
+        assert!(case.fb.fillet_vertex(case.mate).unwrap().is_processed());
+    }
+
+    /// A grid Join's continuation guesses are the same points of the continuation under any
+    /// shift, scale or reversal (the grid at its other end) of its parameter. The first is the
+    /// end at the grid, exactly. Each other one lies the same fraction of the trim from it.
+    /// Among the trims are the reported short side edge's, [0, 0.0084] and [0.9916, 1], and
+    /// its continuation's, [0, 1].
+    #[test]
+    fn grid_continuation_guesses_are_the_same_points_under_affine_reparameterisation() {
+        let mut k = Kernel::default();
+        let mut target =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 60.0, 40.0, 20.0)
+                .unwrap();
+        let e = crate::topology::brep::p1::edges(&target, None).unwrap()[0];
+        let (start, end) = edge::start_end_vertices(&target, e).unwrap();
+        let from_grid = [0.0, 0.05, 0.1, 0.23, 0.5, 0.77, 0.9, 0.95, 0.99];
+        for (low, high) in [
+            (0.0, 1.0),
+            (0.0, 0.008_418_376_202_803_416),
+            (0.991_581_623_797_196_4, 1.0),
+            (10.0, 11.0),
+            (-3.0, 5.0),
+            (1e3, 1e3 + 0.5),
+        ] {
+            let span = Extent1d::from_min_max(low, high);
+            edge::set_interval(&mut target, e, &span).unwrap();
+            for (grid, at_grid) in [(start.unwrap(), span.min()), (end.unwrap(), span.max())] {
+                let got = continuation_guesses(&target, e, grid).unwrap();
+                assert_eq!(got[0], at_grid, "{span:?}");
+                for (t, f) in got.into_iter().zip(from_grid) {
+                    assert!(span.contains_value(t, 0.0), "{span:?}: {got:?}");
+                    let along = (t - at_grid).abs() / span.length();
+                    assert!((along - f).abs() <= 1e-9, "{span:?}: {got:?}");
+                }
+            }
+        }
+    }
+
+    /// A grid Join through its caller. The continuation's trim is set to the side edge's, so
+    /// every side edge guess is a parameter inside it, then half over it, then past it. Each
+    /// time the continuation is searched only at its own guesses, from its end at the grid,
+    /// not first at the side edge parameter the other round's end was found from. A miss
+    /// leaves the Join unfinished. Control: a contact inside the shared trim finishes it, the
+    /// vertex on the continuation waiting for the rollover.
+    #[test]
+    fn a_grid_join_searches_its_continuation_only_at_its_own_guesses() {
+        let mut case = GridJoinCase::new();
+        let side = eu1::edge(&case.target, case.join.from).unwrap().unwrap();
+        let source = edge::interval(&case.target, side).unwrap();
+        let len = source.length();
+        let from_grid = starts_at_grid(&case.target, case.continuation, case.join.grid).unwrap();
+        for span in [
+            source,
+            Extent1d::from_min_max(source.min() + 0.5 * len, source.max() + 0.5 * len),
+            Extent1d::from_min_max(source.max() + len, source.max() + 2.0 * len),
+        ] {
+            edge::set_interval(&mut case.target, case.continuation, &span).unwrap();
+            for stub in &mut case.stubs {
+                stub.searched.clear();
+            }
+            case.solve().unwrap();
+            assert_eq!(
+                case.fb.fillet_vertex(case.v).unwrap().status(),
+                FilStatus::SolverNotConverge
+            );
+            case.assert_unfinished();
+            let (side_eu, on_side) = case.stubs[0].searched[0];
+            assert_eq!(eu1::edge(&case.target, side_eu).unwrap(), Some(side));
+            if span == source {
+                assert!(span.contains_value(on_side, 0.0));
+            }
+            let tried: Vec<f64> = case.stubs[1]
+                .searched
+                .iter()
+                .filter(|&&(eu, _)| eu == case.join.to)
+                .map(|&(_, t)| t)
+                .collect();
+            let expected = continuation_guesses(&case.target, case.continuation, case.join.grid);
+            assert_eq!(tried, expected.unwrap());
+            assert_eq!(tried[0], if from_grid { span.min() } else { span.max() });
+            assert_ne!(tried[0], on_side);
+            assert!(
+                tried.iter().all(|&t| span.contains_value(t, 0.0)),
+                "{tried:?}"
+            );
+        }
+
+        edge::set_interval(&mut case.target, case.continuation, &source).unwrap();
+        let t = source.evaluate(0.3);
+        case.stubs[1].continuation = Some(t);
+        case.solve().unwrap();
+        let v = case.fb.fillet_vertex(case.v).unwrap();
+        assert!(v.is_processed() && v.awaits_grid_rollover);
+        assert_eq!(v.original_t_param(), t);
+        let neighbour = eu1::radial(&case.target, case.join.to).unwrap();
+        assert_eq!(v.point_class_object(), neighbour.map(EntityRef::Edgeuse));
+        assert!(case.fb.fillet_vertex(case.mate).unwrap().is_processed());
+    }
+
+    /// Control: the same Join without a grid crossing. Both rounds' ends are searched on the
+    /// side edge, from the same first guess of its own, and the continuation never is. The
+    /// vertex stays on the side edge, finished, with no rollover to wait for.
+    #[test]
+    fn a_join_without_a_grid_searches_only_its_side_edge() {
+        let mut case = GridJoinCase::new();
+        case.stubs[1].base.grid_join = None;
+        case.solve().unwrap();
+        let side = eu1::edge(&case.target, case.join.from).unwrap().unwrap();
+        let on_side = |eu: EdgeuseId| eu1::edge(&case.target, eu).unwrap() == Some(side);
+        for stub in &case.stubs {
+            assert!(stub.searched.iter().all(|&(eu, _)| on_side(eu)));
+        }
+        assert_eq!(case.stubs[0].searched[0].1, case.stubs[1].searched[0].1);
+        let v = case.fb.fillet_vertex(case.v).unwrap();
+        assert!(v.is_processed() && !v.awaits_grid_rollover);
+        assert_eq!(
+            v.point_class_object(),
+            Some(EntityRef::Edgeuse(case.join.from))
+        );
+        assert!(case.fb.fillet_vertex(case.mate).unwrap().is_processed());
+    }
+
+    /// A grid Join whose mate is not placed once its contact on the continuation is found (the
+    /// mate classified on no face). The failure is the corner's: the session's dispatcher stops
+    /// at the vertex, calculated once, and never reaches the mate, so nothing solves the Join
+    /// again from the state the failed placement left. Control: with the mate on its face both
+    /// are finished, the vertex on the continuation waiting for the rollover.
+    #[test]
+    fn a_grid_join_whose_mate_is_not_placed_ends_its_corner_dispatch() {
+        use crate::error::blend::CornerPatchMiss;
+        use crate::intersect::point_class::PointClassType;
+
+        let on_continuation = |case: &mut GridJoinCase| {
+            let ivl = edge::interval(&case.target, case.continuation).unwrap();
+            case.stubs[1].continuation = Some(ivl.evaluate(0.3));
+        };
+
+        let mut case = GridJoinCase::new();
+        on_continuation(&mut case);
+        case.fb
+            .fillet_vertex_mut(case.mate)
+            .unwrap()
+            .set_point_class(PointClassType::Face, None);
+        let (result, visited) = case.dispatch();
+        let err = result.unwrap_err();
+        assert_eq!(
+            err.blend_failure(),
+            Some(&BlendFailure::CornerPatchNotMade(
+                CornerPatchMiss::VertexGeometryNotCalculated
+            )),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.cause().and_then(SolidError::blend_failure),
+            Some(&BlendFailure::FilletSetUpInvalid(
+                FilletSetUp::PointClassFace
+            )),
+            "{err:?}"
+        );
+        assert_eq!(visited, [case.v]);
+        for v in [case.v, case.mate] {
+            assert!(!case.fb.fillet_vertex(v).unwrap().is_processed());
+        }
+
+        let mut case = GridJoinCase::new();
+        on_continuation(&mut case);
+        let (result, visited) = case.dispatch();
+        result.unwrap();
+        assert_eq!(visited, [case.v, case.mate]);
+        let v = case.fb.fillet_vertex(case.v).unwrap();
+        assert!(v.is_processed() && v.awaits_grid_rollover);
+        assert!(case.fb.fillet_vertex(case.mate).unwrap().is_processed());
     }
 
     #[test]
