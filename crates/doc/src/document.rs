@@ -4722,7 +4722,8 @@ pub enum ExtendMode {
     /// The surface itself, continued.
     #[default]
     Natural,
-    /// A ruled run-off in the surface's tangent plane (G1).
+    /// A flat ruled run-off in the surface's tangent plane (G1): straight along the surface's
+    /// tangent across the edge, never bending.
     Tangent,
     /// A run-off that keeps the surface's curvature across the edge (G2).
     ///

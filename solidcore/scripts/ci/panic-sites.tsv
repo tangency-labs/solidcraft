@@ -1045,6 +1045,7 @@ crates/solidcore-kernel/src/surface/procedural_sweep/path.rs	Spline::derivative	
 crates/solidcore-kernel/src/surface/procedural_sweep/path.rs	Spline::new	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/surface/procedural_sweep/path.rs	classify	with_capacity	1	proven	Vec::with_capacity(12)	constant capacity
 crates/solidcore-kernel/src/surface/procedural_sweep/path.rs	spans_of	windows	1	proven	windows(2)	constant non-zero size
+crates/solidcore-kernel/src/surface/ruled_strip.rs	ruling_angle	f64::clamp	1	proven	clamp(-ANGLE_LIMIT, ANGLE_LIMIT)	ANGLE_LIMIT is the positive constant FRAC_PI_2, so -ANGLE_LIMIT <= ANGLE_LIMIT and neither bound is NaN
 crates/solidcore-kernel/src/surface/srf_in_volume.rs	SrfInVolume::evaluate	chunks	1	proven	chunks(ovs)	ovs = hv + 1 >= 1, with hv <= MAX_DERIVS checked above
 crates/solidcore-kernel/src/surface/step_window.rs	Bezier::pieces	f64::clamp	1	proven	clamp(1.0, 8.0)	constant bounds, min <= max
 crates/solidcore-kernel/src/surface/step_window.rs	derivative	windows	1	proven	windows(2)	constant non-zero size

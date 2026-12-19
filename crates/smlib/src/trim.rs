@@ -18,6 +18,9 @@ pub enum Continuation {
     Tangent,
     /// A run-off that also keeps the surface's curvature across the side (G2).
     Curvature,
+    /// A flat run-off tangent to the surface across the side (G1): straight along the surface's
+    /// tangent there, not bending.
+    Ruled,
 }
 
 /// The inner loops [`Brep::untrim_face`] takes away.
@@ -107,6 +110,7 @@ impl Brep {
                 Continuation::Natural => "natural",
                 Continuation::Tangent => "tangent",
                 Continuation::Curvature => "curvature",
+                Continuation::Ruled => "ruled",
             };
             let edge = trace::picks(self, trace::PickKind::NearestEdge, &[point], tolerance);
             match measure {
