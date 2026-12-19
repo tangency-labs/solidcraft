@@ -103,7 +103,11 @@ pub(super) fn mate_wide_seams(
         )?;
         if let Some(faces) = mated {
             extended.extend(faces);
-            ends.extend(b.edge(e)?.vertices);
+            // the ends through the edge's uses: the stitch rewires only those, so the edge's
+            // cached pair can name a vertex it merged away (#34749 review)
+            let (start, end) = edge::start_end_vertices(b, e)?;
+            ends.extend(start);
+            ends.extend(end);
         }
     }
     for v in ends {
@@ -302,13 +306,14 @@ fn recentre_vertex(
         };
         let p0 = curve.evaluate_point(k, interval.min())?;
         let p1 = curve.evaluate_point(k, interval.max())?;
-        let [a, z] = b.edge(e)?.vertices;
-        let ends: Vec<Point3> = if a == z {
-            vec![p0, p1]
-        } else if (p0 - at).length() <= (p1 - at).length() {
-            vec![p0]
-        } else {
-            vec![p1]
+        // the end the edge uses at `v`, read through its uses (the curve's start is the start
+        // vertex): on a short edge the far end can lie nearer `v`'s old place (#34749 review)
+        let (a, z) = edge::start_end_vertices(b, e)?;
+        let ends: Vec<Point3> = match (a == Some(v), z == Some(v)) {
+            (true, true) => vec![p0, p1],
+            (true, false) => vec![p0],
+            (false, true) => vec![p1],
+            (false, false) => continue,
         };
         for p in ends {
             lo = Some(lo.map_or(p, |l| componentwise(l, p, f64::min)));
