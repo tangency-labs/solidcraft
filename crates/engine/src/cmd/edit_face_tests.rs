@@ -122,15 +122,77 @@ fn the_edit_follows_its_face_through_an_upstream_change() {
     }
 }
 
-/// An analytic face is refused in its own words, never converted; so are a point a lock holds, a
-/// point past the net, moves that move nothing, and hostile parameters. Nothing is changed.
-#[test]
-fn analytic_faces_locked_points_and_hostile_moves_are_refused() {
-    let mut boxed = Session::default();
-    run(&mut boxed, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
-    let plane = refused(&mut boxed, json!({"face": [5, 5, 10], "moves": [{"at": [0, 0], "by": [0, 0, 1]}]}));
-    assert!(plane.contains("not_spline") && plane.contains("plane"), "{plane}");
+/// The points of `body`'s face at `at` that Edit Face moves, analytic faces on their exact NURBS
+/// form (`model.control_net` with `edit`), each with its `[i, j]` index.
+fn edit_points(s: &mut Session, body: &str, at: [f64; 3]) -> Vec<([usize; 2], [f64; 3])> {
+    let r = run(s, "model.control_net", json!({"body": body, "face": at, "edit": true}));
+    let rows: Vec<Vec<[f64; 3]>> = serde_json::from_value(r["control_points"].clone()).unwrap_or_else(|e| panic!("{e}: {r}"));
+    rows.iter().enumerate().flat_map(|(i, row)| row.iter().enumerate().map(move |(j, p)| ([i, j], *p))).collect()
+}
 
+fn volume(s: &Session, name: &str) -> f64 {
+    solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().volume
+}
+
+/// Edit Face on a cylinder, asked for: its side (radius 10, height 20) on its exact rational
+/// form, every point of its top row moved out from the axis by half the radius. The side is a
+/// cone's frustum to radius 15 and the top cap follows it in its plane: the volume is
+/// pi h (r^2 + r R + R^2) / 3. The plain net read still refuses the analytic face, and undo
+/// takes the edit back.
+#[test]
+fn a_cylinder_widened_at_its_top_is_a_frustum_with_its_cap_following() {
+    use std::f64::consts::PI;
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "Z", "body_name": "Can"}));
+    let side = [10.0, 0.0, 10.0];
+    let plain = s.execute("model.control_net", &json!({"body": "Can", "face": side}));
+    assert!(plain.is_err(), "the plain read keeps refusing an analytic face");
+    let moves: Vec<Value> = edit_points(&mut s, "Can", side)
+        .into_iter()
+        .filter(|(_, p)| (p[2] - 20.0).abs() < 1e-9)
+        .map(|(at, p)| json!({"at": at, "by": [0.5 * p[0], 0.5 * p[1], 0.0]}))
+        .collect();
+    assert!(moves.len() >= 3, "{moves:?}");
+    let before = volume(&s, "Can");
+    assert!((before - PI * 100.0 * 20.0).abs() < 1e-6 * before);
+    run(&mut s, "surface.edit_face", json!({"face": side, "body": "Can", "moves": moves}));
+    let frustum = PI * 20.0 * (100.0 + 150.0 + 225.0) / 3.0;
+    let v = volume(&s, "Can");
+    assert!((v - frustum).abs() <= 1e-6 * frustum, "{v} {frustum}");
+    assert_eq!(s.world_state().unwrap().body("Can").unwrap().body.face_count(), 3, "the same three faces");
+    run(&mut s, "edit.undo", json!({}));
+    assert!((volume(&s, "Can") - before).abs() < 1e-9 * before);
+}
+
+/// A box's flat top on its exact form, all its points raised by 2: the walls follow the top's
+/// edges up in their own planes, and the box is 2 taller. The same top row of a cylinder lifted
+/// off its flat cap is refused naming the plane that can't follow.
+#[test]
+fn a_box_top_raised_takes_its_walls_along_and_a_lifted_rim_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+    let top = [5.0, 5.0, 10.0];
+    let moves: Vec<Value> = edit_points(&mut s, "Box", top).into_iter().map(|(at, _)| json!({"at": at, "by": [0, 0, 2]})).collect();
+    run(&mut s, "surface.edit_face", json!({"face": top, "body": "Box", "moves": moves}));
+    let v = volume(&s, "Box");
+    assert!((v - 1200.0).abs() <= 1e-6 * 1200.0, "{v}");
+
+    let mut can = Session::default();
+    run(&mut can, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "Z", "body_name": "Can"}));
+    let side = [10.0, 0.0, 10.0];
+    let moves: Vec<Value> = edit_points(&mut can, "Can", side)
+        .into_iter()
+        .filter(|(_, p)| (p[2] - 20.0).abs() < 1e-9 && p[1] > 5.0)
+        .map(|(at, _)| json!({"at": at, "by": [0, 0, 3]}))
+        .collect();
+    let lifted = refused(&mut can, json!({"face": side, "body": "Can", "moves": moves}));
+    assert!(lifted.contains("plane"), "{lifted}");
+}
+
+/// A point a lock holds, a point past the net, moves that move nothing, and hostile parameters
+/// are refused. Nothing is changed.
+#[test]
+fn locked_points_and_hostile_moves_are_refused() {
     let mut s = Session::default();
     panel(&mut s);
     let (_, before) = net(&mut s);

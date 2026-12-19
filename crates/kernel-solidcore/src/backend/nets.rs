@@ -7,7 +7,7 @@ use solidcore_ops::continuity::ContinuityTolerances as OpsTolerances;
 use solidcore_ops::surface_cvs::{
     CreaseRun as OpsRun, Direction, EdgeKind, EditLimits as OpsLimits, EditRefusal, EditReport, FaceNet as OpsNet, FaceRebuild, FieldLock as OpsLock,
     FieldLocks as OpsLocks, GapTrend as OpsTrend, KnotCheck as OpsKnots, KnotSkip as OpsSkip, NetCheck as OpsCheck, NetRefusal, NetShape as OpsShape,
-    RemovedKnot as OpsRemoved, edit_faces, face_net_check, face_surface_net, field_face as ops_field_face, field_of_moves, offset_field,
+    RemovedKnot as OpsRemoved, edit_faces, face_edit_net, face_net_check, face_surface_net, field_face as ops_field_face, field_of_moves, offset_field,
 };
 use solidcraft_kernel_api::nets::{
     Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, FaceField, FieldLock, FieldLocks, GapLaw, GapOutlier, GapTrend,
@@ -284,11 +284,13 @@ fn field_body(body: &Body, face: usize, field: &FaceField) -> Result<Body, NetEd
     result.with_history(history, &[body]).map_err(failed)
 }
 
-/// solidcore's refusal of a field edit as the interface's: the face's own kind for an analytic
-/// face, a trimmed or rational face by name.
+/// solidcore's refusal of a field edit as the interface's: the face's own kind for a face with no
+/// net to edit, a trimmed face by name, a field carried onto another net as a changed net.
 fn field_refused(body: &Body, face: usize) -> impl Fn(solidcore_ops::Error) -> NetEditRefused + '_ {
     move |e| match e {
-        solidcore_ops::Error::Argument => match face_surface_net(body.record(), face, usize::MAX) {
+        // a rational net (an analytic face's exact form) takes a field only on its own net
+        e if e.to_string().contains("net it was made on") => NetEditRefused::NetChanged { face },
+        solidcore_ops::Error::Argument => match face_edit_net(body.record(), face, usize::MAX) {
             Err(why) => NetEditRefused::Net { face, why: refused(why) },
             Ok(_) => NetEditRefused::Argument("the field does not fit the face's net"),
         },
@@ -351,6 +353,14 @@ impl ControlNets for Solidcore {
         // A panic in the kernel's reading is its internal error, logged by the guard: the face
         // reads as unreadable.
         let read = crate::guard("control net", || Ok(face_surface_net(body.record(), face, max_points))).map_err(|_| NetRefused::Unreadable)?;
+        read.map(face_net).map_err(refused)
+    }
+
+    fn edit_net(&self, body: &Body, face: usize, max_points: usize) -> Result<FaceNet, NetRefused> {
+        if body.is_mesh() {
+            return Err(NetRefused::NoRecord);
+        }
+        let read = crate::guard("edit net", || Ok(face_edit_net(body.record(), face, max_points))).map_err(|_| NetRefused::Unreadable)?;
         read.map(face_net).map_err(refused)
     }
 
