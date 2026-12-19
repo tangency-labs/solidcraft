@@ -1527,10 +1527,12 @@ impl FilletCorner {
 
             let prev_geom = prev_solver.first_fillet_geom()?;
             let curr_geom = curr_solver.first_fillet_geom()?;
-            if self.pinch {
+            if self.pinch && !is_set_back {
                 // Not upstream (#35160): a pinch's rails on this face meet at the vertex
                 // (`FilletCorner::create`); the corner is then degenerate
-                // (`check_and_fix_degeneracy`)
+                // (`check_and_fix_degeneracy`). A setback asked for the corner (set after the
+                // corner was classified, `set_corner_setback`) builds the setback corner, as
+                // before: its edge loop below needs each vertex on the face it sets.
                 let vertex = self
                     .vertex
                     .ok_or_else(|| invalid("corner without vertex"))?;
