@@ -364,6 +364,33 @@ mod imp {
         Ok(if step == Step::Defer { body.left_unchecked(&format!("SMLib {what}"), &[]) } else { body })
     }
 
+    /// [`body_of`] for a result valid by construction ([`crate::validation::step_certified`]):
+    /// checked only where the evaluation checks every step, and never left for the feature's end.
+    /// Its SMLib form is made now, from its record, as the check at the feature's end made it
+    /// (and kept it for the operations after): only the check is skipped, not the form. A record
+    /// SMLib's import refuses is not taken as proved: it goes to the check as [`body_of`]'s does.
+    fn body_of_certified(brep: Brep, what: &str) -> Result<Body> {
+        use crate::validation::Step;
+        let body = crate::native::body_from_smlib(&brep)?;
+        drop(brep);
+        if body.smlib().is_err() {
+            let step = crate::validation::step();
+            if step == Step::Check
+                && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), body.record())?
+            {
+                return Err(failed(what, format!("SMLib's check refuses the result: {detail}")));
+            }
+            return Ok(if step == Step::Defer { body.left_unchecked(&format!("SMLib {what}"), &[]) } else { body });
+        }
+        let step = crate::validation::step_certified();
+        if step == Step::Check
+            && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), body.record())?
+        {
+            return Err(failed(what, format!("SMLib's check refuses the result: {detail}")));
+        }
+        Ok(body)
+    }
+
     /// The body (a solid or a sheet) a schema 4 record describes, taken by SMLib as a
     /// modeller's own record (no healing) and checked there.
     pub(crate) fn body_from_record(record: &solidcore_record::brep::Brep, what: &str) -> Result<Body> {
@@ -639,15 +666,20 @@ mod imp {
                 }
                 _ => Some(64),
             };
-            base.push((i, curve, e.interval, [a, b], samples, reach, bounds.inflated(reach)));
+            // Each knot span lies in the box of the control points it uses (the convex-hull
+            // property, rational ones with positive weights too): a point farther than `reach`
+            // from every span's box and from both ends is farther from the curve than any match
+            // ([`super::spans_near`]).
+            let spans = super::span_boxes(e.parameters()).map(|boxes| boxes.into_iter().map(|b| b.inflated(reach)).collect::<Vec<_>>());
+            base.push((i, curve, e.interval, [a, b], samples, reach, bounds.inflated(reach), spans));
         }
         // Each seed's nearest edges, and the faces on them.
         let mut matched: Vec<(usize, usize)> = Vec::new();
         for s in edges {
             let ds: Vec<(usize, f64, f64)> = base
                 .iter()
-                .filter(|(.., bounds)| bounds.contains(s.at))
-                .map(|(i, curve, interval, [a, b], samples, reach, _)| {
+                .filter(|(_, _, _, ends, _, reach, bounds, spans)| bounds.contains(s.at) && super::spans_near(spans.as_deref(), *ends, *reach, s.at))
+                .map(|(i, curve, interval, [a, b], samples, reach, ..)| {
                     let Some(samples) = samples else { return (*i, s.at.dist_to_segment(*a, *b), *reach) };
                     let along = crate::surfaces::nearest_parameter_in(curve, *interval, s.at, *samples).map_or(f64::INFINITY, |(_, d)| d);
                     (*i, along.min(s.at.dist(*a)).min(s.at.dist(*b)), *reach)
@@ -842,7 +874,9 @@ mod imp {
         let lean = draft.map_or(0.0, |d| -d.taper);
         let rule = draft.map_or(DraftCorner::default(), |d| corner(d.corner));
         let brep = Brep::extrude(&c, p(dir), distance, lean, rule, true).map_err(|e| failed("extrude", e))?;
-        let body = body_of(brep, "extrude")?;
+        // A straight prism over a region proven simple is a valid solid by construction.
+        let certified = draft.is_none() && region.is_some_and(|r| cad_geom::simple_region::prism_proven(r, distance));
+        let body = if certified { body_of_certified(brep, "extrude")? } else { body_of(brep, "extrude")? };
         named_extrusion(body, plane, pieces, region, &base, &top, &edges, draft.is_none() && sign > 0.0)
     }
 
@@ -2172,7 +2206,7 @@ mod imp {
     /// as the exact cylinder: a profile of such circles alone is swept untwisted, and such holes
     /// in another outer loop are cut from the sweep of the rest. Other loops are skinned, and an
     /// arc centred on the line within a loop of other curves still is.
-    pub(crate) fn sweep_controlled(plane: &Plane, region: &NumberedRegion, path: &[crate::PathSeg], ctl: &crate::SweepControl) -> Result<Body> {
+    pub(crate) fn sweep_controlled(plane: &Plane, region: &NumberedRegion, path: &[crate::PathSeg], ctl: &crate::SweepOptions) -> Result<Body> {
         let pieces = pieces(region.loops());
         // A profile drawn away from the path's start is carried there as it is: it is the start
         // section, and the twist and the scale run from there.
@@ -2246,7 +2280,7 @@ mod imp {
     /// and its length, when the sweep's laws only turn the profile about that line through the
     /// path's start (no end scale, no rails): each station is then the profile turned about the
     /// axis and moved along it.
-    fn straight_axis(plane: &Plane, path: &[crate::PathSeg], ctl: &crate::SweepControl, start: Vec3) -> Option<(Vec3, f64)> {
+    fn straight_axis(plane: &Plane, path: &[crate::PathSeg], ctl: &crate::SweepOptions, start: Vec3) -> Option<(Vec3, f64)> {
         if ctl.scale != 1.0 || !ctl.rails.is_empty() {
             return None;
         }
@@ -2300,7 +2334,7 @@ mod imp {
         plane: &Plane,
         region: &NumberedRegion,
         path: &[crate::PathSeg],
-        ctl: &crate::SweepControl,
+        ctl: &crate::SweepOptions,
         start: Vec3,
         bores: &[(Vec3, f64)],
         straight: Option<(Vec3, f64)>,
@@ -2400,7 +2434,7 @@ mod imp {
         region: &NumberedRegion,
         path: &[crate::PathSeg],
         runs: &[std::ops::Range<usize>],
-        ctl: &crate::SweepControl,
+        ctl: &crate::SweepOptions,
     ) -> Result<Body> {
         let translate = ctl.orientation == crate::SweepOrientation::Parallel;
         let pieces = pieces(region.loops());
@@ -2459,7 +2493,7 @@ mod imp {
                 crate::SweepOrientation::Direction(_) if ri > 0 => direction_offset(plane, start, first_t, a0, t0, u0, ctl, &at_start)?,
                 _ => 0.0,
             };
-            let run_ctl = crate::SweepControl {
+            let run_ctl = crate::SweepOptions {
                 orientation: ctl.orientation,
                 twist: ctl.twist * (u1 - u0) - back,
                 scale: law(u1) / law(u0),
@@ -2565,10 +2599,10 @@ mod imp {
         a0: Vec3,
         t0: Vec3,
         u0: f64,
-        ctl: &crate::SweepControl,
+        ctl: &crate::SweepOptions,
         at_start: &Affine,
     ) -> Result<f64> {
-        let law = crate::SweepControl { twist: ctl.twist * u0, scale: 1.0 + (ctl.scale - 1.0) * u0, rails: Vec::new(), ..ctl.clone() };
+        let law = crate::SweepOptions { twist: ctl.twist * u0, scale: 1.0 + (ctl.scale - 1.0) * u0, rails: Vec::new(), ..ctl.clone() };
         // A two-station path from the start to here with the two directions: the law's section here.
         let st = crate::sweep_path::controlled_stations(plane, &[start, a0], &[first_t, t0], &[], &law)?;
         let want = st.last().map(|s| s.apply(plane.x)).ok_or_else(|| KernelError::Invalid("sweep path".into()))?;
@@ -3177,9 +3211,107 @@ mod imp {
     }
 }
 
+/// The box of each knot span of a spline, from the control points that span uses (degree `p`
+/// span `[u_k, u_k+1)` uses `P_(k-p) ..= P_k`), for the seed match of an extrusion's history
+/// (T-7072: every seed was searched along every spline edge whose whole box held it, eight
+/// samples a span). `None` for a curve that is not a spline, or a rational one with a weight
+/// that is not positive, whose spans need not lie in their points' boxes.
+fn span_boxes(c: &solidcore_record::brep::Curve) -> Option<Vec<solidcraft_geom::Aabb3>> {
+    use solidcore_record::brep::Curve as RecordCurve;
+    let (knots, points): (&[f64], Vec<Vec3>) = match c {
+        RecordCurve::Spline { knots, points } => (knots, points.iter().map(|q| crate::body::v3(*q)).collect()),
+        RecordCurve::RationalSpline { knots, homogeneous } if homogeneous.iter().all(|h| h[3] > 0.0) => {
+            (knots, homogeneous.iter().map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])).collect())
+        }
+        _ => return None,
+    };
+    let p = knots.len().checked_sub(points.len() + 1)?;
+    let mut boxes = Vec::new();
+    for k in p..points.len() {
+        let (Some(&lo), Some(&hi)) = (knots.get(k), knots.get(k + 1)) else { return None };
+        if hi <= lo {
+            continue;
+        }
+        let mut b = solidcraft_geom::Aabb3::EMPTY;
+        for q in points.get(k - p..=k)? {
+            b.add(*q);
+        }
+        boxes.push(b);
+    }
+    Some(boxes)
+}
+
+/// Whether `at` may lie within `reach` of an edge with ends `ends` whose spans' boxes, each
+/// grown by `reach`, are `spans` (`None`: not known, so it may). A point outside every grown box
+/// and farther than `reach` from both ends is farther from every point of the edge than
+/// `reach`, so no search along it can find it close enough to match: skipping it changes no
+/// match.
+fn spans_near(spans: Option<&[solidcraft_geom::Aabb3]>, [a, b]: [Vec3; 2], reach: f64, at: Vec3) -> bool {
+    let Some(spans) = spans else { return true };
+    at.dist(a) <= reach || at.dist(b) <= reach || spans.iter().any(|s| s.contains(at))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
+    /// The seed match's pre-filter skips only edges no search could find a point within reach
+    /// on: for points around a 30-span spline (rational and not), wherever the span boxes say
+    /// "not near", every point of the curve, sampled densely, is farther than `reach`, and so is
+    /// the nearest-parameter search's answer; the curve's own points are always near.
+    #[test]
+    fn the_span_box_prefilter_skips_only_edges_out_of_reach() {
+        use solidcore_ops::eval_curve::ExactCurve;
+        use solidcore_record::Vec3;
+        use solidcore_record::brep::Curve as RecordCurve;
+        use solidcraft_geom::prelude::*;
+        let spans = 30;
+        let count = spans + 3;
+        let mut knots = vec![0.0; 4];
+        knots.extend((1..spans).map(|i| i as f64 / spans as f64));
+        knots.extend([1.0; 4]);
+        let points: Vec<[f64; 3]> = (0..count).map(|i| [i as f64, ((i * 7) % 5) as f64 - 2.0, (i % 3) as f64]).collect();
+        let homogeneous: Vec<[f64; 4]> = points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let w = 1.0 + (i % 4) as f64 * 0.25;
+                [p[0] * w, p[1] * w, p[2] * w, w]
+            })
+            .collect();
+        for c in
+            [RecordCurve::Spline { knots: knots.clone(), points: points.clone() }, RecordCurve::RationalSpline { knots: knots.clone(), homogeneous }]
+        {
+            let exact = ExactCurve::read(&c).unwrap();
+            let boxes = super::span_boxes(&c).expect("a spline's span boxes");
+            assert_eq!(boxes.len(), spans);
+            let ends = [exact.point(0.0).unwrap(), exact.point(1.0).unwrap()];
+            let curve_points: Vec<Vec3> = (0..=6000).map(|k| exact.point(k as f64 / 6000.0).unwrap()).collect();
+            for reach in [0.05, 0.4, 1.5] {
+                let grown: Vec<_> = boxes.iter().map(|b| b.inflated(reach)).collect();
+                let mut skipped = 0;
+                for x in 0..70 {
+                    for y in 0..14 {
+                        for z in 0..6 {
+                            let at = Vec3::new(-2.0 + x as f64 * 0.53, -4.0 + y as f64 * 0.61, -1.5 + z as f64 * 0.83);
+                            if super::spans_near(Some(&grown), ends, reach, at) {
+                                continue;
+                            }
+                            skipped += 1;
+                            let closest = curve_points.iter().map(|q| q.dist(at)).fold(f64::INFINITY, f64::min);
+                            assert!(closest > reach, "{at:?} skipped at reach {reach} but {closest} from the curve");
+                            let searched = crate::surfaces::nearest_parameter_in(&exact, [0.0, 1.0], at, 8 * spans).map_or(f64::INFINITY, |(_, d)| d);
+                            assert!(searched > reach, "{at:?}: the search found {searched}");
+                        }
+                    }
+                }
+                assert!(skipped > 0, "reach {reach}: nothing skipped, the filter is not exercised");
+                for q in curve_points.iter().step_by(97) {
+                    assert!(super::spans_near(Some(&grown), ends, reach, *q), "a point of the curve was skipped");
+                }
+            }
+        }
+    }
+
     /// The corner pieces of a sweep along a path are joined in a balanced tree (#14451): every join
     /// is of two neighbouring stretches, left first, and for 180 runs (a 181-point polyline) the
     /// joins take in 180 · 8 = 1440 pieces' worth of operands at most, where joining each piece onto

@@ -1112,11 +1112,17 @@ impl FilletSession<'_> {
         let stopped = |r: &Result<()>| r.as_ref().is_err_and(SolidError::is_cancelled);
         let status = match self.executive.rail_retry.take() {
             Some(held) if !stopped(&status) && !stopped(&split) => {
+                // the held rail's refit, its check timed: `built` where it stands
+                let tried = solidcore_kernel::attempts::begin("blend.rail_refit_check");
                 let valid = if status.is_ok() && split.is_ok() {
                     self.stitched_copy_is_valid(k)
                 } else {
                     Ok(false)
                 };
+                match &valid {
+                    Ok(true) => tried.built(),
+                    other => tried.failed(other),
+                }
                 match valid {
                     Ok(true) => status,
                     Ok(false) => {

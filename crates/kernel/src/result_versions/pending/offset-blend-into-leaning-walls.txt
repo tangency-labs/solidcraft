@@ -1,0 +1,1 @@
+offset: a Move or Offset Faces put-back that reblends a blend running into a wall leaning over its face, or into walls whose feet close no loop, builds it cut off by those walls as a fillet does (T-7242)
