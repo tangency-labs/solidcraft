@@ -1441,6 +1441,8 @@ pub fn non_manifold_rotational_sweep(
     }
     // The geometry builder requires a positive angle. Reversing the axis preserves
     // the requested motion while keeping its arc and surface orientation consistent.
+    // A zero axis falls back to +Z first, so the fallback turn is the requested one.
+    let axis = axis.unitize_or_z();
     let (axis, angle_deg) = if angle_deg < 0.0 {
         (-axis, -angle_deg)
     } else {
@@ -1633,6 +1635,41 @@ mod tests {
             let want = 1000.0 + 800.0 * radians;
             assert!((volume - want).abs() < 1e-5, "{volume} vs {want}");
         }
+    }
+
+    /// A zero axis falls back to +Z, and a negative angle then turns the other way about
+    /// it: the vertex (10, 0, 0) of the box `[0,10]^3` turned -90 degrees about the origin
+    /// ends at (0, -10, 0), not at the box's own corner (0, 10, 0).
+    #[test]
+    fn issue_33727_negative_turn_about_a_zero_axis_keeps_its_direction() {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let at = |b: &Brep, p: Point3| {
+            b.vertex_list()
+                .iter()
+                .copied()
+                .find(|&v| b.vertex(v).unwrap().point.distance(p) < 1e-6)
+        };
+        let v = at(&b, Point3::new(10.0, 0.0, 0.0)).unwrap();
+        assert!(at(&b, Point3::new(0.0, -10.0, 0.0)).is_none());
+        let vertices = [Some(v)];
+        non_manifold_rotational_sweep(
+            &mut k,
+            &mut b,
+            None,
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            -90.0,
+            true,
+            false,
+            SweepSelection {
+                vertices: Some(&vertices),
+                ..SweepSelection::default()
+            },
+        )
+        .unwrap();
+        assert!(at(&b, Point3::new(0.0, -10.0, 0.0)).is_some());
     }
 
     fn circle() -> Curve {
