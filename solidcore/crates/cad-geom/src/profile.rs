@@ -1626,8 +1626,9 @@ pub(crate) mod tests {
     /// parameter at each end, so it runs from (0, 10) to about (10, 0) and on to (30, 30): its
     /// length is past √200 + √1300 = 50.1976… less a hair, where halving the parameter ran out of
     /// budget at 36.06. Checked against the length and the shoelace sum of its polyline at 1e-5
-    /// (under 4096 chords, each within 1e-5 of the curve: a chord is no longer than its arc, and
-    /// the area between them is at most ⅔ · 1e-5 times the chord's length, 3.4e-4 in all).
+    /// (under 4096 chords, each within 1e-5 of the curve: a chord is no longer than its arc, to
+    /// rounding, and the area between them is at most ⅔ · 1e-5 times the chord's length, 3.4e-4
+    /// in all).
     pub(crate) fn spiked() -> Seg2 {
         let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
         p[..4].copy_from_slice(&[
@@ -1655,7 +1656,7 @@ pub(crate) mod tests {
         let chordal: f64 = pts.windows(2).map(|x| x[0].dist(x[1])).sum();
         let shoelace: f64 = pts.windows(2).map(|x| 0.5 * x[0].cross(x[1])).sum();
         assert!(
-            (0.0..1e-4).contains(&(s.length() - chordal)),
+            (-1e-9..1e-4).contains(&(s.length() - chordal)),
             "{} {chordal}",
             s.length()
         );
@@ -1733,7 +1734,7 @@ pub(crate) mod tests {
             "{fallback}"
         );
         assert!(
-            (0.0..1e-4).contains(&(length - fallback)),
+            (-1e-9..1e-4).contains(&(length - fallback)),
             "{length} {fallback}"
         );
         let fallback = rational_integral(&s, true, 8);
