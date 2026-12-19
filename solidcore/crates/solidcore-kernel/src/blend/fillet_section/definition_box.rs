@@ -46,7 +46,7 @@
 use super::certificate::{
     every_crossing_face_held, feet_cross_a_knot, gn_enclose_on_held_pieces, gn_enclose_over_using,
     is_foot_past_domain_end, knot_cuts, no_part_of_the_box, onto_leader_ends, partials_hull,
-    Enclosure, EndContinuation, NurbsCurve, SpanAt,
+    Enclosure, EndContinuation, GnLaw, NurbsCurve, SpanAt,
 };
 use super::definition::{t2_pow, tv_dot, T2Of, TvOf};
 use super::feet_tm::Ft;
@@ -54,7 +54,9 @@ use super::form::{gn_form, GnSectionForm};
 use super::interval::{cmax, cmin, Ivl};
 use super::section::{GN_MAX_ORDER, GN_THUMBWEIGHT_EQUAL_AREA};
 use super::series::{Trunc, MAX_S, V3};
-use super::station::{as_b_spline, gn_solve_station, knot, smax, Nurbs, Partials};
+use super::station::{
+    as_b_spline, gn_solve_station_with, knot, smax, Nurbs, Partials, StationOptions,
+};
 use crate::error::blend::{BlendFailure, SectionLimit, SectionProof};
 use crate::error::{Failure, Result, SolidError};
 use crate::kernel::Kernel;
@@ -109,6 +111,9 @@ pub struct GnDefFace<'a> {
     /// `adR`, `adSide`.
     pub r: [f64; 2],
     side: [f64; 2],
+    /// Not the fork's: how its stations close on supports of one height profile
+    /// ([`super::shared_profile`]); `None` for the offsets of fixed lengths.
+    closes: Option<GnLaw<'static>>,
     /// `adA`, `adB`, `bSwapped`: its `(s, t) = (A + B p, ...)`
     /// ([`ProceduralBlend::definition_map`]).
     pub a: [f64; 2],
@@ -166,10 +171,10 @@ pub fn definition_enclosable_chord_or_arc(surface: &Surface) -> bool {
 }
 
 /// A chamfer whose setback holds in the local wedge at every station
-/// (`ChamferDefinition::constant_setback`): the offsets of its definition change along it.
+/// (`ChamferDefinition::station_setbacks`): the offsets of its definition change along it.
 fn follows_the_local_wedge(surface: &Surface) -> bool {
     matches!(surface.kind(), SurfaceKind::ProceduralBlend(d)
-        if d.chamfer().is_some_and(|c| c.constant_setback().is_some()))
+        if d.chamfer().is_some_and(|c| c.station_setbacks().is_some()))
 }
 
 /// A blend by its definition of an order `takes` accepts, no law, between two NURBS faces.
@@ -326,6 +331,7 @@ fn def_face<'a>(k: &Kernel, def: &'a ProceduralBlend) -> Result<GnDefFace<'a>> {
             def.side(0).unwrap_or(f64::NAN),
             def.side(1).unwrap_or(f64::NAN),
         ],
+        closes: def.definition().shared.map(GnLaw::SharedProfile),
         a,
         b,
         swapped,
@@ -479,8 +485,12 @@ fn solve_piece(
         .into_error();
         Box::new((e, later))
     })?;
-    match gn_solve_station(k, d.sup, def.leader(), s, seed, d.r, d.side, tr, tol) {
-        Ok(st) => {
+    let opts = StationOptions {
+        rule: d.closes.as_ref().and_then(GnLaw::rule),
+        ..StationOptions::default()
+    };
+    match gn_solve_station_with(k, d.sup, def.leader(), s, seed, d.r, d.side, tr, tol, opts).0 {
+        Ok((st, _)) => {
             let mut ax = [[0.0_f64; 4]; 3];
             for (i, row) in ax.iter_mut().enumerate() {
                 for (q, x) in row.iter_mut().enumerate() {
@@ -822,7 +832,7 @@ fn partials_on(
         d.side,
         d.n,
         lk,
-        None,
+        d.closes.as_ref(),
         None,
         d.ends,
         use_lk,
@@ -1104,7 +1114,7 @@ fn reseeded(
         d.side,
         d.n,
         lk,
-        None,
+        d.closes.as_ref(),
         None,
         d.ends,
         use_lk,
@@ -1187,6 +1197,7 @@ fn on_the_held_pieces(
         d.side,
         d.n,
         lk,
+        d.closes.as_ref(),
         d.ends,
         [[u0, v0], [u1, v1]],
     )

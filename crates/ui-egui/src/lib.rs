@@ -92,6 +92,7 @@ pub mod dialogs_frame_plate;
 pub mod dialogs_gear;
 pub mod dialogs_generator;
 pub mod dialogs_gusset;
+pub mod dialogs_helix;
 mod dialogs_hole;
 pub mod dialogs_insert_airfoil;
 pub mod dialogs_insert_design;
@@ -137,8 +138,10 @@ pub mod edit_clipboard;
 pub mod edit_in_place;
 pub mod end_plate_canvas;
 mod end_plate_geom;
+mod environment;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod export_held_tests;
+pub(crate) mod feature_dims;
 mod feature_edit;
 mod finish_field;
 #[cfg(test)]
@@ -332,6 +335,8 @@ mod joint_drive_ahead_tests;
 mod module_host;
 mod modules;
 pub mod mouse_gesture;
+#[cfg(test)]
+mod split_face_dialog_tests;
 use solidcraft_ui_kit::nav_bar;
 pub(crate) mod navigation;
 pub use solidcraft_ui_kit::navigation_bar;
@@ -351,6 +356,7 @@ pub(crate) mod open_meshing;
 pub mod operations;
 pub mod panel_runtime;
 pub mod params_dialog;
+pub mod parts_gallery;
 pub mod parts_library;
 pub(crate) mod pattern_components;
 mod pattern_skip;
@@ -411,6 +417,7 @@ mod render_ui;
 pub mod render_workspace;
 pub mod resume_ui;
 mod review_pins;
+pub mod revision_dialog;
 #[cfg(test)]
 mod revolve_edit_tests;
 #[cfg(test)]
@@ -468,6 +475,7 @@ mod sketch_link_tree;
 pub mod sketch_modify_ui;
 #[cfg(test)]
 mod sketch_modify_ui_tests;
+mod sketch_move_ui;
 #[cfg(test)]
 mod sketch_moving_click_tests;
 mod sketch_notice;
@@ -853,6 +861,14 @@ impl Services {
     }
 }
 
+/// How a person opens an existing sketch. The 3D brush keeps the current camera.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SketchOpen {
+    Edit,
+    InPlace,
+    KeepView,
+}
+
 /// The view before a sketch opened and the view that faced the sketch then (#7038).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PreSketchView {
@@ -976,6 +992,10 @@ pub struct SolveApp {
     pub(crate) forms_prototype: Box<forms_prototype::State>,
     #[cfg(target_arch = "wasm32")]
     pub(crate) browser_form_check: Option<std::rc::Rc<dyn forms_prototype::BrowserCheckHost>>,
+    /// The web app's worker that evaluates history commands ahead of the page
+    /// ([`deferred::BrowserAheadHost`]); the desktop uses a thread.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) browser_ahead: Option<std::rc::Rc<dyn deferred::BrowserAheadHost>>,
     /// Compact browser embed: retain model panels and joint controls without application chrome.
     pub embedded: bool,
     /// Editing embed (#8517): the host page owns the files and the window's chrome. No
@@ -1259,6 +1279,8 @@ pub struct SolveApp {
     /// An STL or OBJ file waiting for the unit its coordinates are in (`mesh_units`).
     pub mesh_units: Option<mesh_units::Ask>,
     /// A STEP, IGES, FreeCAD, Rhino or glTF file waiting for its import options (`import_options`).
+    /// Add Drawing Revision's window, while it is open.
+    pub revision_dialog: Option<revision_dialog::AddRevision>,
     pub import_options: Option<import_options::Ask>,
     /// Files waiting for the current import dialog, in the order they were received.
     pub(crate) import_options_waiting: std::collections::VecDeque<import_options::Prompt>,
@@ -1374,6 +1396,8 @@ pub struct SolveApp {
     /// A pen tip has touched since the app started: the pen does the tools' work, so fingers move
     /// the view during a tool or a dialog too (`navigation::handle`).
     pub(crate) pen_seen: bool,
+    /// The desktop app reads a pen as a pen here (the X11 reader runs); the web app always does.
+    pub desktop_pen_reader: bool,
     held_pen_release: Option<egui::Pos2>,
     held_pen_line_press: Option<egui::Pos2>,
     /// The pen contact whose bare tip press goes on from the last frame (`Pointers::bare_tip_press`).
@@ -1440,6 +1464,10 @@ pub struct SolveApp {
     pub home: home::HomeState,
     /// The parts library panel's folder listing and pictures.
     pub parts_library: parts_library::LibraryState,
+    /// The Insert Part gallery: the library as cards, and the search over it (`parts_gallery`).
+    pub parts_gallery: parts_gallery::Gallery,
+    /// What the gallery picked, for the Insert Part dialog to open on (`parts_gallery`).
+    pub parts_pick: Option<parts_gallery::Pick>,
     /// The 3D mouse: which device, its reading, and the calibration window.
     pub space_mouse: space_mouse::Input,
     /// The first-pen offer of Pencil mode, for this run (`pen_offer`).
@@ -1570,6 +1598,8 @@ impl SolveApp {
             forms_prototype: Default::default(),
             #[cfg(target_arch = "wasm32")]
             browser_form_check: None,
+            #[cfg(target_arch = "wasm32")]
+            browser_ahead: None,
             session,
             ui: UiState::default(),
             shell: Default::default(),
@@ -1708,6 +1738,7 @@ impl SolveApp {
             recovery_discard_all: false,
             quick_measure: Default::default(),
             mesh_units: None,
+            revision_dialog: None,
             import_options: None,
             import_options_waiting: Default::default(),
             insert_design_options: None,
@@ -1766,6 +1797,7 @@ impl SolveApp {
             pen_release: None,
             touch_nav_seen: None,
             pen_seen: false,
+            desktop_pen_reader: false,
             held_pen_release: None,
             held_pen_line_press: None,
             synthetic_press: false,
@@ -1799,6 +1831,8 @@ impl SolveApp {
             embed_editor: false,
             home: home::HomeState::default(),
             parts_library: parts_library::LibraryState::default(),
+            parts_gallery: parts_gallery::Gallery::default(),
+            parts_pick: None,
             space_mouse: Default::default(),
             pen_offer: Default::default(),
             wheel_hint: Default::default(),
@@ -1817,7 +1851,6 @@ impl SolveApp {
             applied_system_fonts: false,
         };
         easyprint_ui::install(&mut app);
-        forms_prototype::startup(&mut app);
         app
     }
 
@@ -2232,7 +2265,7 @@ impl SolveApp {
         // Before a file given at start is read: whether its parts are healed (#17689).
         prefs::apply_tolerance_heal(&self.preferences);
         // Saved before the theme was a preference: the Dark/Light flag says which.
-        if v.get("preferences").and_then(|p| p.get("theme")).is_none() {
+        if v.get("preferences").and_then(|p| p.get("theme")).is_none() && v.get("theme_default").and_then(Value::as_bool) != Some(true) {
             self.preferences.theme = if self.ui.dark { "dark" } else { "light" }.into();
         }
         if let Some(g) = flag("ground_shadow") {
@@ -2251,6 +2284,7 @@ impl SolveApp {
         // Loaded preferences are the person's own; the organization's policy still sets its
         // settings. A load without preferences leaves the kept choices as they were.
         if replaced {
+            policy::load_choices(self, &v);
             policy::enforce_loaded(self);
         } else {
             policy::enforce(self);
@@ -2280,24 +2314,39 @@ impl SolveApp {
     /// they were, and one Undo takes the whole paste or fill back, however many steps it had: the
     /// undo history's length (`MAX_UNDO`) plays no part.
     pub(crate) fn run_as_one(&mut self, steps: &[(&str, Value)]) -> Result<(), String> {
-        let [(first, params), rest @ ..] = steps else { return Ok(()) };
+        self.run_as_one_with_replies(steps).map(drop)
+    }
+
+    /// [`Self::run_as_one`], answering each step's reply in order: what a tool that keeps the ids
+    /// it made needs.
+    pub(crate) fn run_as_one_with_replies(&mut self, steps: &[(&str, Value)]) -> Result<Vec<Value>, String> {
+        let [(first, params), rest @ ..] = steps else { return Ok(Vec::new()) };
         if rest.is_empty() {
-            return self.run(first, params.clone()).map(|_| ());
+            return self.run(first, params.clone()).map(|reply| vec![reply]);
         }
         // The steps go to one drawing or the model: the view that takes the first takes them all.
         workspace::command_receiver(self, first, params)?;
         let commands: Vec<(String, Value)> = steps.iter().map(|(id, params)| ((*id).to_string(), params.clone())).collect();
         let mut prepared = self.session.scratch().compute_commands(&commands, None).map_err(|e| e.to_string())?;
         prepared.coalesce_undo(solidcraft_engine::find_command(first).map_or(*first, |spec| spec.label));
+        let mut replies = Vec::with_capacity(steps.len());
         for (id, reply) in self.session.accept_commands(prepared).map_err(|e| e.to_string())? {
-            self.command_completed(&id, Ok(reply))?;
+            self.command_completed(&id, Ok(reply.clone()))?;
+            replies.push(reply);
         }
-        Ok(())
+        Ok(replies)
     }
 
     #[cfg(target_arch = "wasm32")]
     pub fn with_browser_form_check(mut self, host: std::rc::Rc<dyn forms_prototype::BrowserCheckHost>) -> Self {
         self.browser_form_check = Some(host);
+        self
+    }
+
+    /// The web app's worker for history commands ([`deferred::BrowserAheadHost`]).
+    #[cfg(target_arch = "wasm32")]
+    pub fn with_browser_ahead(mut self, host: std::rc::Rc<dyn deferred::BrowserAheadHost>) -> Self {
+        self.browser_ahead = Some(host);
         self
     }
 
@@ -2807,6 +2856,10 @@ impl SolveApp {
                     }
                 }
                 "view.toolbar_reset_all" => toolbar_custom::reset_all(self),
+                "select.dimensions_on_click" => {
+                    let on = v.get("on").and_then(Value::as_bool).unwrap_or(!self.preferences.dimensions_on_face_click);
+                    self.preferences.dimensions_on_face_click = on;
+                }
                 "view.ribbon_tabs_only" => {
                     let on = v.get("on").and_then(Value::as_bool).unwrap_or(!self.preferences.ribbon_tabs_only);
                     self.preferences.ribbon_tabs_only = on;
@@ -3404,7 +3457,14 @@ impl SolveApp {
         if id == brush_3d::COMMAND && brush_3d::select_mode(self, brush_3d::Mode::Draw) {
             return;
         }
+        // Form mode's header buttons start the Form panel's own tools.
+        if forms_prototype::start_from_header(self, id) {
+            return;
+        }
         self.viewport.edit_dimensions = None;
+        self.viewport.edit_feature = None;
+        // A held drag of a feature value is given up, so its release changes nothing (#6642).
+        feature_dims::cancel();
         let id = if id == "solid.scale" && brush_3d::has_stroke_selection(self) { brush_3d::SCALE } else { id };
         if solidcraft_engine::panels::commands::is_command(id) {
             if let Err(why) = self.run(id, json!({})) {
@@ -3722,6 +3782,7 @@ impl SolveApp {
             id,
             "view.fit"
                 | "view.home"
+                | "select.dimensions_on_click"
                 | "view.tool.zoom"
                 | "view.pan_mode"
                 | "view.orbit_mode"
@@ -4036,6 +4097,11 @@ impl SolveApp {
             }
             return;
         }
+        // Form mode: a tool that would change the design waits until the Form is finished.
+        if forms_prototype::waits_for_form(self, id) {
+            self.restore_command_tab();
+            return;
+        }
         if id == "sketch.inspect" {
             sketch_report::open(self);
             return;
@@ -4344,10 +4410,28 @@ impl SolveApp {
             self.set_tool_hint(tools::hint(id));
             return;
         }
-        if let Some(mut d) = dialogs::Dialog::for_command(self, id) {
+        // Insert Fastener and Standard Parts open the parts gallery first: a part is picked there,
+        // by looking at it or by searching for it, and the Insert Part dialog then opens on it.
+        // `parts.insert` keeps opening the dialog straight away, for a script, the control channel
+        // and MCP, which pick the parameters themselves.
+        if matches!(id, "parts.fastener" | "parts.library") && self.parts_pick.is_none() {
+            // A dialog that is already open would keep the gallery from opening at all: it closes
+            // first, as Esc would, and the gallery takes its place.
+            if self.dialog.is_some() {
+                dialogs::cancel(self);
+            }
+            parts_gallery::open(self);
+            return;
+        }
+        let dialog = dialogs::Dialog::for_command(self, id);
+        // The gallery's choice is spent opening the dialog; the next one starts there again.
+        self.parts_pick = None;
+        if let Some(mut d) = dialog {
             if let Some(sketch) = finished_sketch {
                 d.take_sketch_profile(&self.session, sketch);
+                d.name_finished_sketch(&self.session, sketch);
             }
+            d.take_centreline_axis(&self.session, finished_sketch);
             // Not in `for_command`, which also builds the dialog an edit fills in.
             hole_presets::recall_last(self, &mut d);
             d.take_preselection(&mut self.session);
@@ -4535,6 +4619,11 @@ impl SolveApp {
         // A non-finite point (over the control channel) keeps the first edge.
         self.edit_anchor_hint = at.filter(|p| p.is_finite()).map(|p| (id, p));
         dialogs::cancel(self);
+        // A feature edited in a contextual environment (a sketch, a Form) opens it there.
+        if let Some(env) = self.session.doc.feature(id).and_then(|f| environment::for_feature(&f.kind)) {
+            env.enter_feature(self, id);
+            return;
+        }
         let Some(f) = self.session.doc.feature(id) else { return };
         if matches!(f.kind, FeatureKind::Form { .. }) {
             forms_prototype::enter(self, id);
@@ -4642,10 +4731,23 @@ impl SolveApp {
     }
 
     pub(crate) fn edit_sketch_at_view(&mut self, id: u64, placement: Option<(u64, &[u64])>, view: Option<u64>) {
-        self.open_sketch(id, placement, view, true);
+        self.open_sketch(id, placement, view, SketchOpen::Edit);
     }
 
-    pub(crate) fn open_sketch(&mut self, id: u64, placement: Option<(u64, &[u64])>, view: Option<u64>, turn: bool) {
+    /// A sketch past the marker or suppressed has no geometry to edit without moving the marker.
+    /// Finishing a rolled-back sketch or feature edit would restore its temporary marker.
+    pub(crate) fn can_edit_sketch_in_place(&self, id: u64) -> bool {
+        self.session.active_sketch != Some(id)
+            && self.session.sketch_restore_marker().is_none()
+            && self.pending_feature_edit.is_none()
+            && self.dialog.as_ref().is_none_or(|dialog| dialog.editing.is_none())
+            && self.session.model.state().sketch(id).is_some()
+    }
+
+    pub(crate) fn open_sketch(&mut self, id: u64, placement: Option<(u64, &[u64])>, view: Option<u64>, how: SketchOpen) {
+        if how == SketchOpen::InPlace && !self.can_edit_sketch_in_place(id) {
+            return;
+        }
         let activate = |app: &mut Self| {
             if let Some((component, path)) = placement {
                 let _ = app.run("component.activate", json!({"component": component, "occurrence": path.last(), "path": path}));
@@ -4665,7 +4767,7 @@ impl SolveApp {
         if self.session.doc.feature_index(id).is_none() {
             return;
         }
-        let marker = self.finish_sketch_for_edit();
+        let marker = if how == SketchOpen::InPlace { json!(false) } else { json!(self.finish_sketch_for_edit()) };
         if let Err(error) = crate::sketch_view::prepare_edit(self, "sketch.edit", &json!({"sketch":id})) {
             self.set_status(error, true);
             return;
@@ -4685,7 +4787,12 @@ impl SolveApp {
         let moved = (opened_in, &self.session.active_occurrence_path) != (context.0, &context.1);
         self.pre_sketch_component = moved.then_some(PreSketchComponent { sketch: id, component: context.0, path: context.1, opened_in });
         self.session.mark_sketch_entered_by_person();
-        if turn {
+        // Rolling to a sketch clears the pick in the engine. Leave the in-place editor with
+        // the same empty selection so Delete cannot act on the row that opened it.
+        if how == SketchOpen::InPlace && !self.session.selection.is_empty() {
+            let _ = self.run("select.clear", json!({}));
+        }
+        if how != SketchOpen::KeepView {
             self.open_sketch_camera(before, true);
         }
     }
@@ -5314,7 +5421,14 @@ impl SolveApp {
     pub fn pick_open_file(&mut self) {
         self.pick_open(|app, path| {
             if let Some(path) = path {
-                app.open_chosen_file(&path);
+                if cfg!(not(target_arch = "wasm32"))
+                    && app.preferences.ask_import_options
+                    && solidcraft_engine::cmd::drawing_import_command(&path) == Some("sketch.insert_svg")
+                {
+                    dialogs_insert_drawing::start_open(app, path);
+                } else {
+                    app.open_chosen_file(&path);
+                }
             } else {
                 app.file_load.home_at_start = false;
             }
@@ -6078,7 +6192,7 @@ impl SolveApp {
 
     /// Process a frame with the platform's raw pointer events (`input_sources`): the taps Pencil
     /// mode and pen clicks need are read from them, and they stay readable in [`Self::pointers`]
-    /// for navigation and tools. The web app calls this before each frame.
+    /// for navigation and tools. The web and desktop apps call this before each frame.
     pub fn raw_input_hook_with_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
         if input.lost {
             select_other::cancel_area_chip_touch(self, raw);
@@ -6113,23 +6227,6 @@ impl SolveApp {
         }
         pen_buttons::apply(self, raw);
         self.raw_input_hook_with_taps(ctx, raw, taps);
-    }
-
-    /// Take in the platform's raw pointer events without Pencil mode's filtering, which is for the
-    /// web app only; then the usual hook. The desktop app calls this before each frame.
-    pub fn raw_input_hook_with_pointers(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
-        if input.lost {
-            select_other::cancel_area_chip_touch(self, raw);
-        } else {
-            select_other::area_chip_input(self, raw);
-        }
-        pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
-        // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
-        self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
-        let taps = self.pointers.begin_frame(input, &raw.events);
-        pencil::pen_hold_menu(self, ctx, raw);
-        self.raw_input_hook_with_pen_press(raw, taps.pen_release, taps.pen_press.filter(|_| !taps.lost), taps.lost);
-        self.pen_line_input(&taps);
     }
 
     /// Process a frame with what the platform says about its taps (a pen tip lifted, a finger
@@ -6485,6 +6582,8 @@ impl SolveApp {
         // A file's import options are asked on Home too, where Open and Import start.
         import_options::show(self, ui.ctx());
         insert_design_options::show(self, ui.ctx());
+        revision_dialog::show(self, ui.ctx());
+        parts_gallery::show(self, ui.ctx());
         open_meshing::show(self, ui.ctx());
         documents::prompt(self, ui.ctx());
         open_elsewhere::show(self, ui.ctx());
@@ -6496,15 +6595,6 @@ impl SolveApp {
         // Settings › AI's Add agent dialog: Settings opens over Home too (#3483).
         if agent_chat::shown(self) {
             agent_chat::settings::dialog(self, ui.ctx());
-        }
-        if self.session.forms_prototype.is_some() {
-            panel_runtime::hide_app_host(self);
-            dim_view::set_model_drawn(Vec::new());
-            ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Viewport).central().show(ui, |ui| forms_prototype::show(self, ui));
-            messages::show(self, ui.ctx());
-            prefs::show(self, ui.ctx());
-            shortcut_box::show(self, ui.ctx());
-            return;
         }
         if self.home.open {
             let workspace = ui.available_rect_before_wrap();
@@ -6646,6 +6736,11 @@ impl SolveApp {
             // The model view is not drawn, so no shown dimension can be double-clicked.
             dim_view::set_model_drawn(Vec::new());
             render_workspace::show(self, ui);
+        } else if self.session.forms_prototype.is_some() {
+            // Form mode draws the cage with the design around it in the main view, with the
+            // ribbon, browser and timeline as they are in a sketch.
+            dim_view::set_model_drawn(Vec::new());
+            forms_prototype::show(self, ui);
         } else {
             viewport::show(self, ui);
         }
