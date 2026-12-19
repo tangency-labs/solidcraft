@@ -121,10 +121,8 @@ impl FilletLaw {
             let Some(&e) = edges.get(i) else {
                 return Ok(None);
             };
-            let curve =
-                b.edge(e)?.curve.as_ref().ok_or_else(|| {
-                    SolidError::invalid_input(OP_CHAIN, "an edge without a curve")
-                })?;
+            let curve = topo_edge::evaluation_curve(b, e)?
+                .ok_or_else(|| SolidError::invalid_input(OP_CHAIN, "an edge without a curve"))?;
             let interval = topo_edge::interval(b, e)?;
             let length = curve.length(k, &interval, EFF_ZERO)?;
             if !(length.is_finite() && length > k.tolerances.zone_tol_3d) {

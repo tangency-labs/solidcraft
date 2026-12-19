@@ -13450,6 +13450,61 @@ fn variable_fillet_runs_its_radius_along_a_rounded_corner_chain() {
 }
 
 #[test]
+fn issue_32976_variable_fillet_on_crossing_cylinders_knife_edge() {
+    let make_wedge = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 8, "width": 10, "height": 8, "corner": [2, 10, 2]}));
+        run(&mut s, "solid.cylinder", json!({"radius": 18, "height": 20, "base": [0, 0, 0], "axis": "Z", "operation": "intersect"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 18, "height": 20, "base": [0, 0, 0], "axis": "X", "operation": "cut"}));
+        s
+    };
+
+    // High-ratio linear (6:1, 10:1) and smooth multi-station variable fillets on the knife edge.
+    for params in [
+        json!({"edges": [[6.09, 16.94, 6.09]], "type": "variable", "radius": 0.3, "radius2": 0.05, "start": [10, 15, 10]}),
+        json!({"edges": [[6.09, 16.94, 6.09]], "type": "variable", "radius": 1.0, "radius2": 0.1, "start": [10, 15, 10]}),
+        json!({"edges": [[6.09, 16.94, 6.09]], "type": "variable", "radius": 1.0, "radius2": 0.1, "mid": [[0.5, 0.3]], "smooth": true, "start": [10, 15, 10]}),
+    ] {
+        let mut s = make_wedge();
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", params);
+        let after = volume(&mut s);
+        assert!(after < before, "expected fillet to remove material: before={before} after={after}");
+    }
+
+    // Equal-radius variable chain into an earlier 0.5 mm top-rim round builds as one chain
+    // without warning that an edge was left sharp.
+    {
+        let mut s = make_wedge();
+        run(&mut s, "solid.fillet", json!({"edges": [[6.0, 14.9666, 10.0]], "radius": 0.5}));
+        let before = volume(&mut s);
+        let out = run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[5.6911, 17.0766, 5.6911], [9.1290, 15.5132, 9.8457]], "type": "variable", "radius": 0.1, "radius2": 0.1, "start": [10, 15, 10]}),
+        );
+        let w = out["feature"].as_u64().and_then(|id| s.model.result(id)).and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert!(w.is_empty(), "expected no warning on full-chain equal-radius variable fillet, got: {w}");
+        assert!(volume(&mut s) < before);
+    }
+
+    // When both edges of the tangent chain are explicitly picked and the varying chain cannot be
+    // built, never fall back to a single edge and claim the other picked edge is "not blended".
+    {
+        let mut s = make_wedge();
+        run(&mut s, "solid.fillet", json!({"edges": [[6.0, 14.9666, 10.0]], "radius": 0.5}));
+        let res = s.execute(
+            "solid.fillet",
+            &json!({"edges": [[5.6911, 17.0766, 5.6911], [9.1290, 15.5132, 9.8457]], "type": "variable", "radius": 0.2, "radius2": 0.05, "start": [10, 15, 10]}),
+        );
+        if let Err(err) = res {
+            let msg = err.to_string();
+            assert!(!msg.contains("not blended with it"), "picked chain must not fall back to single-edge 'not blended' error: {msg}");
+        }
+    }
+}
+
+#[test]
 fn spline_fillet_takes_over_a_taper() {
     // A tapered fillet keeps each edge's radius spline; given back as a `spline` fillet it makes
     // the same part, and its control radii are then the user's to change.

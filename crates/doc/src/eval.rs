@@ -1620,20 +1620,31 @@ fn law_by_law(
     }
     let mut b = input;
     let mut from = None;
-    for (p, along, chain, picked) in picks {
+    for (idx, (p, along, chain, picked)) in picks.iter().enumerate() {
         if picked.iter().any(|e| taken.contains(e)) {
             continue;
         }
         let chained =
-            if along { Some(kernel::fillet_variable_spline_chain(&b.body, &kernel::tangent_chain(&b.body, &[p])?, start, law)) } else { None };
+            if *along { Some(kernel::fillet_variable_spline_chain(&b.body, &kernel::tangent_chain(&b.body, &[*p])?, start, law)) } else { None };
         let made = match chained {
             Some(Ok(made)) => {
-                taken.extend(chain);
+                taken.extend(chain.iter().copied());
                 made
             }
             Some(Err(e @ kernel::KernelError::Internal(_))) => return Err(e.into()),
             Some(Err(e)) => {
-                let made = kernel::fillet_variable_spline(&b.body, p, start, law)?;
+                // Only fall back to rounding the single picked edge when the user did not
+                // also pick other edges of this chain; if that fallback also fails, report
+                // the chain's own error rather than a single-edge "not blended" note.
+                let picks_more_of_chain = picks.iter().skip(idx + 1).any(|(_, _, _, other)| other.iter().any(|edge| chain.contains(edge)));
+                if picks_more_of_chain {
+                    return Err(e.into());
+                }
+                let made = match kernel::fillet_variable_spline(&b.body, *p, start, law) {
+                    Ok(made) => made,
+                    Err(f @ kernel::KernelError::Internal(_)) => return Err(f.into()),
+                    Err(_) => return Err(e.into()),
+                };
                 append_warning(
                     warning,
                     format!(
@@ -1643,9 +1654,9 @@ fn law_by_law(
                 );
                 made
             }
-            None => kernel::fillet_variable_spline(&b.body, p, start, law)?,
+            None => kernel::fillet_variable_spline(&b.body, *p, start, law)?,
         };
-        taken.extend(picked);
+        taken.extend(picked.iter().copied());
         let next = Traced::step(made, &[&b]);
         from = Some(std::mem::replace(&mut b, next));
     }

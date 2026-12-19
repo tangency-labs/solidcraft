@@ -5388,6 +5388,17 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
         self.ops.offset_radii_can_change()
     }
 
+    fn offset_radius_at(&mut self, point: &TsectPnt) -> Result<Option<f64>> {
+        if !self.ops.offset_radii_can_change()? {
+            return Ok(None);
+        }
+        self.pre()?;
+        let mut radius = 0.0;
+        let r = self.ops.setup_offset_values(point, Some(&mut radius));
+        self.synced(r)?;
+        Ok(Some(radius))
+    }
+
     /// The solver's virtual `GetRadiusCornerParameters` (the fork's 6eecf04).
     fn radius_corner_parameters(&mut self) -> Result<Vec<f64>> {
         self.ops.radius_corner_parameters()
