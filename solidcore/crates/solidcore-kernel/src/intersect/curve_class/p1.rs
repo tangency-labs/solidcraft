@@ -162,7 +162,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
 use crate::nurbs::math::gamma;
 use crate::surface::implicit::AnalyticSupport;
 use crate::surface::normal_cone::intersection_reach;
-use crate::surface::surface::p1::{make_surface_cache, map_to_2d_on_curve};
+use crate::surface::surface::p1::{cache_tolerances, make_surface_cache, map_to_2d_on_curve};
 use crate::surface::surface::Surface;
 use crate::surface::surface_point_solve::p2::with_out_of_bounds_enabled;
 use crate::EntityRef;
@@ -2315,8 +2315,14 @@ pub fn get_cci_surface_gaps<S: Copy>(
             let guess = ignored(uv_curve.evaluate_point(k, t_param))?.unwrap_or(Vec3::UNDEF);
             surface_local_point_solve(k, surface, point, Point2::new(guess.x, guess.y))?
         } else {
-            // get classCurvePoint/surf dist without checking trim boundaries
-            let _cache = make_surface_cache::<()>(k, surface, None)?;
+            // get classCurvePoint/surf dist without checking trim boundaries;
+            // during a Boolean operation match the deferred tree build instead of
+            // building and discarding a subdivision tree before the point solve
+            if k.context.doing_boolean() {
+                cache_tolerances(k, surface)?;
+            } else {
+                let _cache = make_surface_cache::<()>(k, surface, None)?;
+            }
             let size = surface_approximate_size(k, surface)?;
             match surface_global_point_solve(k, surface, size, point)? {
                 Some(s) => Some(s),

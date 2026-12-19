@@ -1507,7 +1507,7 @@ impl Surface {
             // offsets. It does not read the standalone subdivision tree. Check
             // the same surface evaluations used to set up that tree and let the
             // global point solver build the search data it actually uses.
-            if surface.is_unowned_normal_offset_screw() {
+            if surface.is_unowned_normal_offset_screw() || kernel.context.doing_boolean() {
                 super::p1::cache_tolerances(kernel, surface)?;
             } else {
                 make_surface_cache(kernel, surface, None::<NoObject>)?;
