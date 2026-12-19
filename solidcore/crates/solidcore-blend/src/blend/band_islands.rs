@@ -10,7 +10,7 @@ use crate::blend::chamfer_side::wedge_at_middle;
 use crate::error::Result;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
-use crate::query::api_queries::{edge_closest_point, face_internal_point};
+use crate::query::api_queries::{edge_closest_point, face_internal_point, face_normal_at_point};
 use crate::topology::{edge, Brep, EdgeId, FaceId};
 
 /// How much wider than the band at the edge's middle a feature's rim may lie and still be
@@ -184,12 +184,16 @@ pub struct BandIsland {
     pub probe: Point3,
 }
 
-/// How far from its far face, toward its rim, an island's probe lies: a twentieth of the way.
+/// How far from its far face an island's probe lies: a twentieth of the far face's height
+/// below (a hole) or above (a boss) the rim's middle, along the face's normal.
 const PROBE_STEP: f64 = 0.05;
 
 /// The middle of `rim` and the island's probe: from the interior point of the island's face
-/// farthest from the rim's middle (a hole's floor, a boss's top) a [`PROBE_STEP`] of the way
-/// back to the rim's middle. `None` when the island has no face to read it from.
+/// farthest from the rim's middle (a hole's floor, a boss's top), along that face's own normal
+/// to the side the rim is on, a [`PROBE_STEP`] of the rim's height over the face. Along the
+/// face's normal, not toward the rim's middle: a groove round a pillar has its rim's middle on
+/// the pillar's axis, and a step toward it from the groove's floor would land in the pillar.
+/// `None` when the island has no face to read it from, or its far face has no normal there.
 fn probe(
     k: &Kernel,
     b: &mut Brep,
@@ -214,20 +218,31 @@ fn probe(
         return Ok(None);
     }
     let middle = sum * (1.0 / n);
-    let mut far: Option<(f64, Point3)> = None;
+    let mut far: Option<(f64, Point3, FaceId)> = None;
     for &f in &faces {
         let Ok(p) = face_internal_point(k, b, f) else {
             continue;
         };
         let d = p.distance(middle);
-        if far.is_none_or(|(best, _)| d > best) {
-            far = Some((d, p));
+        if far.is_none_or(|(best, _, _)| d > best) {
+            far = Some((d, p, f));
         }
     }
-    let Some((_, p)) = far else {
+    let Some((_, p, f)) = far else {
         return Ok(None);
     };
-    let q = p + (middle - p) * PROBE_STEP;
+    let Some(fu) = crate::topology::face::p2::outer_faceuse(b, f)? else {
+        return Ok(None);
+    };
+    let Ok(Some(normal)) = face_normal_at_point(k, b, f, p, b.tolerance(), fu) else {
+        return Ok(None);
+    };
+    // the rim's height over the far face, along its normal: the step is toward the rim
+    let height = (middle - p).dot(normal.value);
+    if !height.is_finite() || height == 0.0 {
+        return Ok(None);
+    }
+    let q = p + normal.value * (height * PROBE_STEP);
     Ok(Some(BandIsland {
         faces,
         at: middle,
