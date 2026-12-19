@@ -518,6 +518,11 @@ fn a_box_or_scale_given_two_ways_that_disagree_is_refused() {
     run(&mut s, "solid.box", box_at(json!({"corner": [-2, -2, -2], "center": [0.0001, 0, -0.0001]})));
     let e = s.execute("solid.box", &box_at(json!({"corner": [-2, -2, -2], "center": [0.01, 0, 0]}))).unwrap_err().to_string();
     assert!(e.contains("corner") && e.contains("center"), "{e}");
+    // The tolerance is the box's size along each axis, not its longest: a centre a whole thin side
+    // away from the box at `corner` is a different box however long the box is.
+    let long = |center: [f64; 3]| box_at(json!({"length": 100000, "width": 1, "height": 1, "corner": [0, 0, 0], "center": center}));
+    let e = s.execute("solid.box", &long([50000.0, 1.5, 0.5])).unwrap_err().to_string();
+    assert!(e.contains("corner") && e.contains("center"), "{e}");
     let before = s.doc.features.len();
     run(&mut s, "solid.scale", json!({"bodies": ["Body1"], "factor": 2, "factors": [2.0001, 2, 2]}));
     assert_eq!(s.doc.features.len(), before + 1);
