@@ -1205,6 +1205,16 @@ pub fn design_path_stat(path: &str, design: Option<&str>) -> Option<Result<FileS
 /// A font read may also use the installed-font folders. This grant applies
 /// only to font reads, never to general file access or writes.
 fn check_font_path(path: &str, dirs: Vec<std::path::PathBuf>) -> Result<()> {
+    // Judged apart from this thread's count of refused paths: a font an installed-font folder
+    // holds is no refusal, though the agent's scope alone refuses it, and a refused font is one.
+    let judged = counting_into(&Arc::default(), || judge_font_path(path, dirs));
+    if judged.as_ref().is_err_and(|e| e.kind() == ErrorKind::PermissionDenied) && SCOPE.with(|s| s.borrow().is_some()) {
+        note_refused_path();
+    }
+    judged
+}
+
+fn judge_font_path(path: &str, dirs: Vec<std::path::PathBuf>) -> Result<()> {
     if let Some(why) = design_path_refusal(path, None) {
         return Err(design_path_error(path, &why));
     }
