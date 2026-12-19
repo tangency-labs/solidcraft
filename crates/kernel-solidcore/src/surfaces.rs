@@ -820,16 +820,19 @@ pub fn copy_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
     taken(body, r, &chosen.into_iter().map(|f| (f, false)).collect::<Vec<_>>())
 }
 
-/// A body's faces as a surface body: the same faces, edges and vertices in the same order, no
-/// shell bounding a region. A closed solid becomes a closed surface, which
-/// [`Body::is_surface`] reads by its regions; a surface body comes back as it is. Its history
-/// is over `[body]`: each face and edge the body's, kept.
+/// A body's faces as a surface body: the same faces, edges, vertices, shells and regions in the
+/// same order, every bounded region empty space (void) instead of material. A closed solid
+/// becomes a closed surface, which [`Body::is_surface`] reads by its regions (no material
+/// region); a surface body comes back as it is. Its history is over `[body]`: each face and edge
+/// the body's, kept.
 pub fn as_surface(body: &Body) -> Result<Body> {
     body.require_brep("as surface")?;
     let r = body.record();
     let mut out = r.clone();
-    let shells = u32::try_from(out.shells.len()).map_err(|_| invalid("too many shells"))?;
-    out.regions = vec![b::Region { shells: (0..shells).collect(), void: false }];
+    // A closed shell bounds a region on each side, so the regions stay; the one inside is empty.
+    for region in out.regions.iter_mut().skip(1) {
+        region.void = true;
+    }
     let faces = (0..out.faces.len()).map(|f| record::from_face(0, f, Change::Kept)).collect();
     let h = record_history(&out, 1, faces, |e, _, _| vec![EdgeOrigin::Edge { operand: 0, edge: e }]);
     let (result, same) = record_body(&out)?;
