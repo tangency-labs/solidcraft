@@ -2772,3 +2772,27 @@ fn a_mate_conflict_warning_gives_the_gap_in_the_designs_unit_and_undo_is_unchang
     assert!(redone.get("warnings").is_none(), "{redone}");
     assert_eq!(expr_of(&mut s, "G"), "0.3 in");
 }
+
+#[test]
+fn a_parameter_import_that_leaves_a_mate_in_conflict_says_which_and_by_how_much() {
+    let mut s = Session::default();
+    plate_and_block(&mut s, "5 mm");
+    second_mate(&mut s, "10 mm - G");
+    // Rows that keep every mate (G as it is, and a new parameter): nothing to say.
+    let quiet = run(&mut s, "parameters.import", json!({"text": "name,expression\nG,5 mm\nextra,1 mm\n"}));
+    assert!(quiet.get("warnings").is_none(), "{quiet}");
+    assert_eq!(quiet["imported"], json!(["G", "extra"]), "{quiet}");
+    // D1 wants the block 8 mm off the plate, D2 wants 2: they disagree by 6 mm.
+    let imported = run(&mut s, "parameters.import", json!({"text": "name,expression\nG,8 mm\n"}));
+    let warnings = imported["warnings"].as_array().unwrap_or_else(|| panic!("no warnings in {imported}"));
+    assert_eq!(warnings.len(), 1, "{imported}");
+    let line = warnings[0].as_str().unwrap_or_default();
+    for part in ["D2", "Plate", "Block", "6.0000 mm"] {
+        assert!(line.contains(part), "`{part}` missing from: {line}");
+    }
+    // The import itself stays, as it always has.
+    assert_eq!(expr_of(&mut s, "G"), "8 mm");
+    // Importing the value back puts the mates right, and the reply is silent again.
+    let back = run(&mut s, "parameters.import", json!({"text": "name,expression\nG,5 mm\n"}));
+    assert!(back.get("warnings").is_none(), "{back}");
+}
