@@ -8028,6 +8028,7 @@ fn hinged_to_root(n: u64, joints: u64) -> Session {
                 grounded: false,
                 bom_type: None,
                 expressed_moves: Vec::new(),
+                metadata: solidcraft_doc::MetadataMap::default(),
             }
         })
         .collect();
@@ -8141,6 +8142,7 @@ fn a_body_move_holds_the_most_joints_with_one_look_at_the_design() {
                 grounded: false,
                 bom_type: None,
                 expressed_moves: Vec::new(),
+                metadata: solidcraft_doc::MetadataMap::default(),
             }
         })
         .collect();
@@ -8523,6 +8525,7 @@ fn a_solve_of_the_most_conflicts_names_their_parts_from_one_look() {
                 grounded: true,
                 bom_type: None,
                 expressed_moves: Vec::new(),
+                metadata: solidcraft_doc::MetadataMap::default(),
             }
         })
         .collect();
@@ -8585,6 +8588,7 @@ fn listing_the_most_joints_looks_their_parts_up_once() {
                 grounded: id == 1,
                 bom_type: None,
                 expressed_moves: Vec::new(),
+                metadata: solidcraft_doc::MetadataMap::default(),
             }
         })
         .collect();

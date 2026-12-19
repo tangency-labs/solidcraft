@@ -1056,6 +1056,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     keep_component_looks(&mut part, &sc.owners, &BTreeSet::from([comp]));
     part.materials.retain(|b, _| property_bodies.contains(b));
     part.collision_shapes.retain(|b, _| property_bodies.contains(b));
+    part.body_metadata.retain(|b, _| property_bodies.contains(b));
     part.appearances.bodies.retain(|b, _| property_bodies.contains(b));
     part.appearances.faces.retain(|f| property_bodies.contains(&f.body));
     // A later body can reuse the name and have its own look. Discard that override before
@@ -1688,6 +1689,7 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
         d.appearances.components.remove(&t);
         d.materials.retain(|b, _| !sc.bodies.contains(b));
         d.collision_shapes.retain(|b, _| !sc.bodies.contains(b));
+        d.body_metadata.retain(|b, _| !sc.bodies.contains(b));
         // What else was set on its bodies by name: a later body given one of those names must
         // not take it up.
         d.edgeless_bodies.retain(|b| !sc.bodies.contains(b));

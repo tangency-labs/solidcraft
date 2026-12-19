@@ -358,6 +358,7 @@ mod tests {
                 grounded: false,
                 bom_type: None,
                 expressed_moves: Vec::new(),
+                metadata: solidcraft_doc::MetadataMap::default(),
             }),
         );
 

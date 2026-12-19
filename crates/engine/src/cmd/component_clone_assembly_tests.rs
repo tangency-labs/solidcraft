@@ -61,6 +61,7 @@ fn occurrence(id: u64) -> Occurrence {
         grounded: false,
         expressed_moves: Vec::new(),
         bom_type: None,
+        metadata: Default::default(),
     }
 }
 

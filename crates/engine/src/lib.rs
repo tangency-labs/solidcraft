@@ -8407,7 +8407,18 @@ fn restored_editor_document(original: &Arc<Document>, step: &Arc<Document>) -> A
 fn joint_solve_moved(before: &[solidcraft_doc::Occurrence], after: &[solidcraft_doc::Occurrence]) -> bool {
     before.len() != after.len()
         || before.iter().zip(after).any(|(a, b)| {
-            let solidcraft_doc::Occurrence { id, component, parent, name, transform: _, base_transform, grounded, bom_type, expressed_moves } = a;
+            let solidcraft_doc::Occurrence {
+                id,
+                component,
+                parent,
+                name,
+                transform: _,
+                base_transform,
+                grounded,
+                bom_type,
+                expressed_moves,
+                metadata,
+            } = a;
             *id != b.id
                 || *component != b.component
                 || *parent != b.parent
@@ -8416,6 +8427,7 @@ fn joint_solve_moved(before: &[solidcraft_doc::Occurrence], after: &[solidcraft_
                 || *grounded != b.grounded
                 || *bom_type != b.bom_type
                 || *expressed_moves != b.expressed_moves
+                || *metadata != b.metadata
                 || solidcraft_doc::joints::placement_moved(&a.transform, &b.transform)
         })
 }
@@ -8460,6 +8472,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         print_faces,
         plugin_screens,
         collision_shapes,
+        body_metadata,
         edgeless_bodies,
         triangle_edge_bodies,
         user_materials,
@@ -8531,6 +8544,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *print_faces == b.print_faces
         && *plugin_screens == b.plugin_screens
         && *collision_shapes == b.collision_shapes
+        && *body_metadata == b.body_metadata
         && *edgeless_bodies == b.edgeless_bodies
         && *triangle_edge_bodies == b.triangle_edge_bodies
         && *user_materials == b.user_materials

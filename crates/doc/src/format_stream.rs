@@ -3911,6 +3911,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         touching: crate::document::Touching,
         #[serde(default)]
         profile_frame: Option<crate::Mat>,
+        #[serde(default)]
+        metadata: crate::MetadataMap,
         plane: crate::PlaneRef,
         sketch: solidcraft_sketch::Sketch,
     }
@@ -3946,6 +3948,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 requested_kept_names: Vec::new(),
                 split_names: Vec::new(),
                 profile_frame: w.profile_frame,
+                metadata: w.metadata,
                 kind: crate::FeatureKind::Sketch { plane: w.plane, sketch: w.sketch },
             }
         }
@@ -3997,6 +4000,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         touching: crate::document::Touching,
         #[serde(default)]
         profile_frame: Option<crate::Mat>,
+        #[serde(default)]
+        metadata: crate::MetadataMap,
         file: String,
         step: std::sync::Arc<str>,
         #[serde(default)]
@@ -4040,6 +4045,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 requested_kept_names: Vec::new(),
                 split_names: Vec::new(),
                 profile_frame: w.profile_frame,
+                metadata: w.metadata,
                 kind: crate::FeatureKind::Import {
                     file: w.file,
                     step: w.step,
@@ -4098,6 +4104,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         touching: crate::document::Touching,
         #[serde(default)]
         profile_frame: Option<crate::Mat>,
+        #[serde(default)]
+        metadata: crate::MetadataMap,
         file: String,
         meshes: Vec<crate::MeshData>,
     }
@@ -4133,6 +4141,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 requested_kept_names: Vec::new(),
                 split_names: Vec::new(),
                 profile_frame: w.profile_frame,
+                metadata: w.metadata,
                 kind: crate::FeatureKind::MeshImport { file: w.file, meshes: w.meshes },
             }
         }

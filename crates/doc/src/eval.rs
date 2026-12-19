@@ -5508,6 +5508,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         split_names,
         profile_frame,
         plate_face_history,
+        metadata,
         kind,
     } = a;
     let (
@@ -5544,6 +5545,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *split_names == b.split_names
         && *profile_frame == b.profile_frame
         && *plate_face_history == b.plate_face_history
+        && *metadata == b.metadata
         && file == file_b
         && components == components_b
         && skip == skip_b
