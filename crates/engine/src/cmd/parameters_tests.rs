@@ -2677,3 +2677,98 @@ fn namespace_dimensions_define_qualified_users_and_reserve_roots_for_driven_name
     let opened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
     assert_eq!(opened.user_parameter_groups.membership("servo.width"), Some(group));
 }
+
+fn occ_of(s: &Session, component: &str) -> u64 {
+    let c = s.doc.find_component(component).unwrap_or(0);
+    s.doc.occurrence_of(c).map(|o| o.id).unwrap_or(0)
+}
+
+/// A grounded 100 mm plate with a 20 mm block above it, held by one distance mate, `G` apart.
+fn plate_and_block(s: &mut Session, mate_offset: &str) {
+    for (name, corner, size, height) in [("Plate", [0, 0, 0], 100, 10), ("Block", [30, 40, 50], 20, 20)] {
+        run(s, "component.create", json!({"name": name}));
+        run(s, "solid.box", json!({"length": size, "width": size, "height": height, "corner": corner}));
+        run(s, "component.activate", json!({"component": "root"}));
+    }
+    let plate = occ_of(s, "Plate");
+    run(s, "occurrence.ground", json!({"occurrence": plate, "grounded": true}));
+    run(s, "parameters.add", json!({"name": "G", "expression": mate_offset}));
+    let made = run(
+        s,
+        "assembly.constraint.create",
+        json!({"type": "distance", "offset": "G", "a": {"occurrence": "Plate", "face": [5, 5, 10]}, "b": {"occurrence": "Block", "face": [31, 41, 50]}, "name": "D1"}),
+    );
+    assert_eq!(made["conflicts"], json!([]), "{made}");
+}
+
+/// A second distance mate on the same faces, `offset` apart, with the block's face given where
+/// the first mate put it.
+fn second_mate(s: &mut Session, offset: &str) {
+    let at = solidcraft_doc::joints::occurrence_world(&s.doc, occ_of(s, "Block"))[3];
+    let made = run(
+        s,
+        "assembly.constraint.create",
+        json!({
+            "type": "distance", "offset": offset, "name": "D2",
+            "a": {"occurrence": "Plate", "face": [5, 5, 10]},
+            "b": {"occurrence": "Block", "face": [31.0 + at[0], 41.0 + at[1], 50.0 + at[2]]},
+        }),
+    );
+    assert_eq!(made["conflicts"], json!([]), "{made}");
+}
+
+#[test]
+fn a_parameter_change_that_leaves_a_mate_in_conflict_says_which_and_by_how_much() {
+    let mut s = Session::default();
+    plate_and_block(&mut s, "5 mm");
+    second_mate(&mut s, "10 mm - G");
+    // D1 wants the block 8 mm off the plate, D2 wants 2: they disagree by 6 mm.
+    let changed = run(&mut s, "parameters.change", json!({"name": "G", "expression": "8 mm"}));
+    let warnings = changed["warnings"].as_array().unwrap_or_else(|| panic!("no warnings in {changed}"));
+    assert_eq!(warnings.len(), 1, "{changed}");
+    let line = warnings[0].as_str().unwrap_or_default();
+    for part in ["D2", "Plate", "Block", "6.0000 mm"] {
+        assert!(line.contains(part), "`{part}` missing from: {line}");
+    }
+    // The change itself stays, as it always has.
+    assert_eq!(expr_of(&mut s, "G"), "8 mm");
+    // Setting it back puts the mates right, and the reply is silent again.
+    let back = run(&mut s, "parameters.change", json!({"name": "G", "expression": "5 mm"}));
+    assert!(back.get("warnings").is_none(), "{back}");
+    // The same through `changes`.
+    let many = run(&mut s, "parameters.change", json!({"changes": {"G": "8 mm"}}));
+    assert_eq!(many["warnings"].as_array().map(Vec::len), Some(1), "{many}");
+}
+
+#[test]
+fn a_parameter_change_that_keeps_every_mate_is_silent() {
+    let mut s = Session::default();
+    plate_and_block(&mut s, "5 mm");
+    for expression in ["7 mm", "3 mm"] {
+        let changed = run(&mut s, "parameters.change", json!({"name": "G", "expression": expression}));
+        assert!(changed.get("warnings").is_none(), "{changed}");
+    }
+    run(&mut s, "parameters.add", json!({"name": "unused", "expression": "1 mm"}));
+    let changed = run(&mut s, "parameters.change", json!({"name": "unused", "expression": "2 mm"}));
+    assert!(changed.get("warnings").is_none(), "{changed}");
+}
+
+#[test]
+fn a_mate_conflict_warning_gives_the_gap_in_the_designs_unit_and_undo_is_unchanged() {
+    let mut s = Session::default();
+    plate_and_block(&mut s, "5 mm");
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.change", json!({"name": "G", "expression": "0.2 in"}));
+    second_mate(&mut s, "0.4 in - G");
+    let before = s.doc.occurrences.iter().map(|o| o.transform).collect::<Vec<_>>();
+    // 0.3 in against 0.1 in: 0.2 in apart.
+    let changed = run(&mut s, "parameters.change", json!({"name": "G", "expression": "0.3 in"}));
+    let line = changed["warnings"][0].as_str().unwrap_or_default().to_string();
+    assert!(line.contains("D2") && line.contains("0.2000 in"), "{changed}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(expr_of(&mut s, "G"), "0.2 in");
+    assert_eq!(s.doc.occurrences.iter().map(|o| o.transform).collect::<Vec<_>>(), before);
+    let redone = run(&mut s, "edit.redo", json!({}));
+    assert!(redone.get("warnings").is_none(), "{redone}");
+    assert_eq!(expr_of(&mut s, "G"), "0.3 in");
+}
