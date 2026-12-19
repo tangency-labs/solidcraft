@@ -483,15 +483,51 @@ pub fn tolerance(brep: &Brep, eu: EdgeuseId) -> Result<f64> {
 
 // ---- mate and radial ------------------------------------------------------------------------
 
-/// The primary edge use's orientation for [`mate`] / [`radial`] of a loop edge use.
-fn primary_orientation(brep: &Brep, eu: EdgeuseId) -> Result<OrientType> {
-    let e = brep
-        .edgeuse(eu)?
-        .edge
-        .ok_or_else(|| null("GetMate/GetRadial: edge use without edge"))?;
-    let prim = primary_edgeuse(brep, e)?
-        .ok_or_else(|| null("GetMate/GetRadial: edge without primary edge use"))?;
-    Ok(brep.edgeuse(prim)?.orientation)
+/// Shared implementation of [`mate`] (`is_mate = true`) and [`radial`] (`is_mate = false`)
+/// with a single `edgeuse(eu)` and `edge(e)` lookup and branchless ring wrap-around.
+fn mate_or_radial(brep: &Brep, eu: EdgeuseId, is_mate: bool) -> Result<Option<EdgeuseId>> {
+    let eu_rec = brep.edgeuse(eu)?;
+    let is_shell = matches!(eu_rec.owner, EdgeuseOwner::Shell(_));
+    let Some(e) = eu_rec.edge else {
+        return if is_shell {
+            Ok(None)
+        } else {
+            Err(null("GetMate/GetRadial: edge use without edge"))
+        };
+    };
+    let list = brep.edge(e)?.edgeuses.as_slice();
+    let Some(&prim) = list.first() else {
+        return if is_shell {
+            Ok(None)
+        } else {
+            Err(null("GetMate/GetRadial: edge without primary edge use"))
+        };
+    };
+    let forward = if is_shell {
+        true
+    } else {
+        let prim_orient = if prim == eu {
+            eu_rec.orientation
+        } else {
+            brep.edgeuse(prim)?.orientation
+        };
+        (prim_orient == eu_rec.orientation) == is_mate
+    };
+    let Some(i) = list.iter().position(|&x| x == eu) else {
+        return Ok(None);
+    };
+    let next_i = if forward {
+        if i + 1 == list.len() {
+            0
+        } else {
+            i + 1
+        }
+    } else if i == 0 {
+        list.len() - 1
+    } else {
+        i - 1
+    };
+    Ok(list.get(next_i).copied())
 }
 
 /// `GetMate`: the oppositely oriented edge use on the face's other side; the next
@@ -502,14 +538,7 @@ fn primary_orientation(brep: &Brep, eu: EdgeuseId) -> Result<OrientType> {
 /// [`SolidError::NotFound`] for a dangling id; [`SolidError::InvalidInput`] for a
 /// non-wire edge use without edge or primary edge use.
 pub fn mate(brep: &Brep, eu: EdgeuseId) -> Result<Option<EdgeuseId>> {
-    if is_shell_edgeuse(brep, eu)? {
-        return edgeuse_next(brep, eu);
-    }
-    if primary_orientation(brep, eu)? == brep.edgeuse(eu)?.orientation {
-        edgeuse_next(brep, eu)
-    } else {
-        edgeuse_last(brep, eu)
-    }
+    mate_or_radial(brep, eu, true)
 }
 
 /// `GetRadial`: the oppositely oriented edge use on the adjacent face; the next
@@ -519,14 +548,7 @@ pub fn mate(brep: &Brep, eu: EdgeuseId) -> Result<Option<EdgeuseId>> {
 ///
 /// As [`mate`].
 pub fn radial(brep: &Brep, eu: EdgeuseId) -> Result<Option<EdgeuseId>> {
-    if is_shell_edgeuse(brep, eu)? {
-        return edgeuse_next(brep, eu);
-    }
-    if primary_orientation(brep, eu)? == brep.edgeuse(eu)?.orientation {
-        edgeuse_last(brep, eu)
-    } else {
-        edgeuse_next(brep, eu)
-    }
+    mate_or_radial(brep, eu, false)
 }
 
 /// `IsStrut`: a loop edge use whose radial partner is its clockwise neighbour (the
@@ -2565,5 +2587,183 @@ mod tests {
         assert!(e.evaluate(&[0.0], &mut f, None).is_err());
         let mut small = Matrix::new(1, 1);
         assert!(e.evaluate(&[0.0, 0.0], &mut f, Some(&mut small)).is_err());
+    }
+
+    #[test]
+    fn mate_and_radial_match_reference_across_wire_lamina_manifold_and_errors() {
+        let reference = |b: &Brep, eu: EdgeuseId, is_mate: bool| -> Result<Option<EdgeuseId>> {
+            let rec = b.edgeuse(eu)?;
+            let is_shell = matches!(rec.owner, EdgeuseOwner::Shell(_));
+            let Some(e) = rec.edge else {
+                return if is_shell {
+                    Ok(None)
+                } else {
+                    Err(null("no edge"))
+                };
+            };
+            let list = b.edge(e)?.edgeuses.as_slice();
+            let Some(&prim) = list.first() else {
+                return if is_shell {
+                    Ok(None)
+                } else {
+                    Err(null("no primary"))
+                };
+            };
+            let forward = if is_shell {
+                true
+            } else {
+                let same_as_prim = b.edgeuse(prim)?.orientation == rec.orientation;
+                if is_mate {
+                    same_as_prim
+                } else {
+                    !same_as_prim
+                }
+            };
+            let Some(i) = list.iter().position(|&x| x == eu) else {
+                return Ok(None);
+            };
+            let n = list.len();
+            let next_i = if forward {
+                (i + 1) % n
+            } else {
+                (i + n - 1) % n
+            };
+            Ok(Some(list[next_i]))
+        };
+
+        // 1. Lamina (2 uses), manifold (4 uses), and non-manifold (6 uses) with both primary orientations.
+        for n_uses in [2usize, 4, 6] {
+            for prim_orient in [OrientType::Same, OrientType::Opposite] {
+                let mut b = Brep::new();
+                let v0 = b.add_vertex(Vec3::ZERO).unwrap();
+                let v1 = b.add_vertex(Vec3::X).unwrap();
+                let e = b
+                    .add_edge_record(Edge {
+                        vertices: [v0, v1],
+                        edgeuses: Vec::new(),
+                        interval: Extent1d::from_min_max(0.0, 1.0),
+                        tolerance: 1e-4,
+                        curve: None,
+                    })
+                    .unwrap();
+                let mut uses = Vec::new();
+                for idx in 0..n_uses {
+                    let orient = if idx % 2 == 0 {
+                        prim_orient
+                    } else if prim_orient == OrientType::Same {
+                        OrientType::Opposite
+                    } else {
+                        OrientType::Same
+                    };
+                    let eu = b
+                        .add_edgeuse_record(Edgeuse {
+                            edge: Some(e),
+                            owner: EdgeuseOwner::Loopuse(Some(LoopuseId::from_index(0))),
+                            orientation: orient,
+                            ..Edgeuse::default()
+                        })
+                        .unwrap();
+                    uses.push(eu);
+                }
+                b.edge_mut(e).unwrap().edgeuses = uses.clone();
+                for &eu in &uses {
+                    assert_eq!(
+                        mate(&b, eu).unwrap(),
+                        reference(&b, eu, true).unwrap(),
+                        "mate n={n_uses} prim={prim_orient:?} eu={eu:?}"
+                    );
+                    assert_eq!(
+                        radial(&b, eu).unwrap(),
+                        reference(&b, eu, false).unwrap(),
+                        "radial n={n_uses} prim={prim_orient:?} eu={eu:?}"
+                    );
+                }
+                // Detached non-wire eu pointing at `e` but not in `e.edgeuses` returns Ok(None).
+                let detached = b
+                    .add_edgeuse_record(Edgeuse {
+                        edge: Some(e),
+                        owner: EdgeuseOwner::Loopuse(Some(LoopuseId::from_index(0))),
+                        orientation: OrientType::Same,
+                        ..Edgeuse::default()
+                    })
+                    .unwrap();
+                assert_eq!(mate(&b, detached).unwrap(), None);
+                assert_eq!(radial(&b, detached).unwrap(), None);
+            }
+        }
+
+        // 2. Wire edge uses (Shell owner): both mate and radial step forward, and missing edge/primary returns Ok(None).
+        let mut b = Brep::new();
+        let v0 = b.add_vertex(Vec3::ZERO).unwrap();
+        let v1 = b.add_vertex(Vec3::X).unwrap();
+        let e = b
+            .add_edge_record(Edge {
+                vertices: [v0, v1],
+                edgeuses: Vec::new(),
+                interval: Extent1d::from_min_max(0.0, 1.0),
+                tolerance: 1e-4,
+                curve: None,
+            })
+            .unwrap();
+        let w0 = b
+            .add_edgeuse_record(Edgeuse {
+                edge: Some(e),
+                owner: EdgeuseOwner::Shell(Some(ShellId::from_index(0))),
+                orientation: OrientType::Same,
+                ..Edgeuse::default()
+            })
+            .unwrap();
+        let w1 = b
+            .add_edgeuse_record(Edgeuse {
+                edge: Some(e),
+                owner: EdgeuseOwner::Shell(Some(ShellId::from_index(0))),
+                orientation: OrientType::Opposite,
+                ..Edgeuse::default()
+            })
+            .unwrap();
+        b.edge_mut(e).unwrap().edgeuses = vec![w0, w1];
+        assert_eq!(mate(&b, w0).unwrap(), Some(w1));
+        assert_eq!(radial(&b, w0).unwrap(), Some(w1));
+        assert_eq!(mate(&b, w1).unwrap(), Some(w0));
+        assert_eq!(radial(&b, w1).unwrap(), Some(w0));
+
+        b.edge_mut(e).unwrap().edgeuses.clear();
+        assert_eq!(mate(&b, w0).unwrap(), None);
+        assert_eq!(radial(&b, w0).unwrap(), None);
+
+        b.edgeuse_mut(w0).unwrap().edge = None;
+        assert_eq!(mate(&b, w0).unwrap(), None);
+        assert_eq!(radial(&b, w0).unwrap(), None);
+
+        // 3. Non-wire missing edge / missing primary errors + dangling NotFound.
+        let bad_loop_eu = b
+            .add_edgeuse_record(Edgeuse {
+                edge: None,
+                owner: EdgeuseOwner::Loopuse(Some(LoopuseId::from_index(0))),
+                orientation: OrientType::Same,
+                ..Edgeuse::default()
+            })
+            .unwrap();
+        assert!(matches!(
+            mate(&b, bad_loop_eu),
+            Err(SolidError::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            radial(&b, bad_loop_eu),
+            Err(SolidError::InvalidInput { .. })
+        ));
+        b.edgeuse_mut(bad_loop_eu).unwrap().edge = Some(e);
+        assert!(matches!(
+            mate(&b, bad_loop_eu),
+            Err(SolidError::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            radial(&b, bad_loop_eu),
+            Err(SolidError::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            radial(&b, EdgeuseId::from_index(999)),
+            Err(SolidError::NotFound { .. })
+        ));
     }
 }

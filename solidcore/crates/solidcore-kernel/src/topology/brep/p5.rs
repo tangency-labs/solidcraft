@@ -2111,7 +2111,8 @@ fn glue_with_notification_identity(
         use_.vertex_face_gap.reset();
     }
     remove_owned_vertex(b, deleted);
-    destroy_topology_record(b, crate::error::EntityRef::Vertex(deleted))?;
+    // `deleted` was just removed from `b.vertex_list` above, so avoid a redundant O(V) rescan.
+    b.remove_vertex_record_unlisted(deleted)?;
     if let Some(first) = first.filter(|&first| first != last) {
         if let Some(vu) = shell_vertexuse(b, last)? {
             let vertex = b

@@ -906,7 +906,18 @@ pub fn make_vertex_loop(
         None,
         None,
     )?;
-    face_notify(b, face, env, NotifyOperation::PostEdit)?;
+    let listened = env
+        .context
+        .as_deref()
+        .is_some_and(crate::geom::context::Context::has_notify_observers);
+    if listened {
+        face_notify(b, face, env, NotifyOperation::PostEdit)?;
+    } else {
+        // Not upstream (mirrors #12063): adding an isolated vertex loop does not touch
+        // any other loop's vertices, curves or surface, so with no notify callback only
+        // the new loop's vertex use needs the post-edit notice.
+        face_notify_loops(b, face, env, NotifyOperation::PostEdit, &[loop_])?;
+    }
     if face_loops_synced {
         // The new vertex loop already carries `face` and empty `edges`; no prior loop changed.
         b.face_mut(face)?.loops.push(loop_);
@@ -1011,6 +1022,29 @@ fn face_notify(
         None,
     ];
     ignore_status(face_notify_call(b, face, env, operation, data))
+}
+
+fn face_notify_loops(
+    b: &mut Brep,
+    face: FaceId,
+    env: &mut edge::NotifyEnv<'_>,
+    operation: NotifyOperation,
+    loops: &[LoopId],
+) -> Result<()> {
+    let data = [
+        Some((env.key_of)(EntityRef::Face(face))),
+        Some(brep_ref(b)),
+        None,
+    ];
+    ignore_status(crate::topology::face::p3::notify_loops(
+        b,
+        face,
+        env,
+        None,
+        operation,
+        data,
+        Some(loops),
+    ))
 }
 
 fn face_notify_call(
