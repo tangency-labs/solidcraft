@@ -4290,6 +4290,87 @@ fn a_through_hole_made_larger_is_cut_by_one_ring() {
     assert_eq!(rings, 1, "the ring's difference");
 }
 
+/// Two through holes of radius 3, 10 apart in a 40 x 30 x 8 plate, both walls moved 3 into the
+/// plate at once: radius 6, so the holes overlap and merge into one opening. The general move
+/// left the two walls crossing uncut and refused ("the results are not merged"); the two rings
+/// cut together give the plate less the union of the two discs. With `a = acos(5/6)` the discs
+/// overlap in `72 a - 10 sqrt 11`, so the union is `U = 72 (pi - a) + 10 sqrt 11` and the
+/// opening's outline `24 (pi - a)` long: `V = 8 (1200 - U)`, `A = 2 (1200 - U) + 1120 +
+/// 8 * 24 (pi - a)`. Moved 1 instead (radius 4, rings 2 apart), the rings stay apart and the
+/// walls move the general way, as before: two holes of radius 4. Moved back in (radius 2) the
+/// rings never meet either.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form's angle and root, not ops geometry
+fn two_holes_grown_until_they_merge_are_cut_by_their_rings_together() {
+    use solidcore::kernel::WorkCounters;
+    all_fixes();
+    let plate = || {
+        let mut b = make_box([0.0; 3], [40.0, 30.0, 8.0]).unwrap();
+        for x in [15.0, 25.0] {
+            let hole = make_cylinder([x, 15.0, -1.0], 3.0, 10.0).unwrap();
+            b = crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        }
+        b
+    };
+    let walls = |b: &Body, o: &Order| {
+        [
+            through(b, o, [15.0, 18.0, 4.0]),
+            through(b, o, [25.0, 18.0, 4.0]),
+        ]
+    };
+
+    // the general move alone is refused here (its walls cross uncut), so what follows is the
+    // rings' retry, made from the body as it was before that move
+    let b = plate();
+    let o = order(&b);
+    let picked: Vec<_> = walls(&b, &o).iter().map(|&i| o.faces[i]).collect();
+    let general = session::with_body("probe", &b, |k, kb| {
+        let mut exec = solidcore::offset::offset_faces::OffsetFacesExecutive::new();
+        Ok(exec.offset_faces(k, kb, &picked, -3.0).is_err())
+    })
+    .unwrap();
+    assert!(general, "the general move of the two walls is refused");
+    let b = plate();
+    let o = order(&b);
+    let (moved, rings) = session::counted(WorkCounters::cylinder_rings, || {
+        offset_faces(&b, &o, &walls(&b, &o), -3.0)
+    });
+    moved.unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(rings, 2, "both rings cut");
+    let a = det::acos(5.0 / 6.0);
+    let union = 72.0 * (PI - a) + 10.0 * 11f64.sqrt();
+    let want_v = 8.0 * (1200.0 - union);
+    let want_a = 2.0 * (1200.0 - union) + 1120.0 + 8.0 * 24.0 * (PI - a);
+    assert!(
+        rel(volume(&b), want_v) < 1e-9,
+        "V {} vs {want_v}",
+        volume(&b)
+    );
+    let area = b.area(1e-10).unwrap();
+    assert!(rel(area, want_a) < 1e-9, "A {area} vs {want_a}");
+    assert_eq!(b.solid_count().unwrap(), 1);
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+
+    for (d, r) in [(-1.0, 4.0), (1.0, 2.0)] {
+        let b = plate();
+        let o = order(&b);
+        let (moved, rings) = session::counted(WorkCounters::cylinder_rings, || {
+            offset_faces(&b, &o, &walls(&b, &o), d)
+        });
+        moved.unwrap_or_else(|e| panic!("{d}: {e:?}"));
+        assert_eq!(rings, 0, "{d}: rings apart, the general move");
+        let want = 8.0 * (1200.0 - 2.0 * PI * r * r);
+        assert!(
+            rel(volume(&b), want) < 1e-9,
+            "{d}: V {} vs {want}",
+            volume(&b)
+        );
+    }
+}
+
 /// A blind hole, its floor a plane square to its axis: the ring runs from the floor to the top,
 /// and the floor shrinks with the wall. A boss, its outward normal away from its axis, turned
 /// from a block 20 high (so its top is the block's own plane): moved out it grows by a ring
@@ -7360,49 +7441,102 @@ fn bent_sheet() -> Body {
     .unwrap()
 }
 
+/// [`bent_sheet`]'s floor, bend and wall made from the floor's free end on, the bend about -y
+/// from straight below its axis: the faces' normals point into the bend, towards its axis.
+fn bent_sheet_facing_its_axis() -> Body {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    extrude(
+        &[
+            Curve::Line {
+                start: [-10.0, 0.0, 0.0],
+                end: [0.0, 0.0, 0.0],
+            },
+            Curve::Arc {
+                center: [0.0, 0.0, 2.0],
+                axis: [0.0, -1.0, 0.0],
+                reference: [0.0, 0.0, -1.0],
+                radius: 2.0,
+                start: 0.0,
+                end: PI / 2.0,
+            },
+            Curve::Line {
+                start: [2.0, 0.0, 2.0],
+                end: [2.0, 0.0, 12.0],
+            },
+        ],
+        [0.0, 1.0, 0.0],
+        8.0,
+        0.0,
+        DraftCorner::default(),
+        false,
+    )
+    .unwrap()
+}
+
 /// The sign of the thickness that thickens [`bent_sheet`] towards its bend's axis.
 const BENT_INSIDE: f64 = -1.0;
 
-/// #13704: [`bent_sheet`] thickened towards its bend's axis by the bend's radius or more. The
-/// bend's offset is then the cylinder's axis or the cylinder turned inside out, no face of
-/// the solid, and its two arcs have no offset to rule a side wall to, so the thickened sheet
-/// was left open there and refused only as `NotSolid`. It is refused for its cause: the
-/// bend, the distance and the bend's radius, 2, which is the size to stay under.
+/// #13704: [`bent_sheet`] thickened towards its bend's axis by the bend's radius R = 2 or
+/// more. The bend's offset is then the cylinder's axis or the cylinder turned inside out,
+/// no face of the solid: the floor's and the wall's offsets meet in a concave edge at
+/// (2 - t, y, t), and the side walls at the bend's two arcs close on that edge's ends.
+/// Those arcs were left open (refused, naming the radius); they now build.
 ///
-/// Thinner than the radius it builds, and away from the axis it builds at any thickness: the
-/// section is the two 10 long strips `t` wide and the quarter ring between the radii 2 and
-/// 2 -+ t, so the volume is 8 (20 t + pi (4 - (2 - t)^2) / 4) inside and
+/// The section in each plane y = const is every point p + s n for p on the profile, n its
+/// normal into the bend and 0 <= s <= t: the floor's strip (10 long, t wide) and the
+/// wall's (10 long, t wide), which overlap in the square of side t - R behind the bend
+/// (x from 2 - t to 0, z from 2 to t), and the quarter disc of radius R about the bend's
+/// axis, outside both strips. The inside-out part of the bend's offset lies in that
+/// overlap. So the volume is 8 (2 l t - (t - R)^2 + pi R^2 / 4), l = 10, and the area is
+/// the two sections and 8 times the section's perimeter: the profile (2 l + pi R / 2), the
+/// floor's offset from x = -10 to 2 - t and the wall's from z = t to 12 (l + R - t each),
+/// and the two ends (t each), 4 l + 2 R + pi R / 2 in all.
+///
+/// Thinner than the radius it builds as before, and away from the axis it builds at any
+/// thickness: the section is the two 10 long strips `t` wide and the quarter ring between
+/// the radii 2 and 2 -+ t, so the volume is 8 (20 t + pi (4 - (2 - t)^2) / 4) inside and
 /// 8 (20 t + pi ((2 + t)^2 - 4) / 4) outside.
 #[test]
-fn a_bent_sheet_thickened_past_its_bend_is_refused_naming_the_radius() {
+fn a_bent_sheet_thickened_past_its_bend_builds_its_strips_meeting_behind_the_bend() {
     all_fixes();
-    let sheet = bent_sheet();
-    let o = order(&sheet);
-    // the bend alone spans x from 0 to 2 and z from 0 to 2
-    let bend = face(&sheet, &o, |bx| {
-        bx.min().x.abs() < 1e-9
-            && (bx.max().x - 2.0).abs() < 1e-9
-            && (bx.max().z - 2.0).abs() < 1e-9
-    });
+    let (l, r, w) = (10.0, 2.0, 8.0);
     for t in [2.0, 2.5, 3.0] {
         let sheet = bent_sheet();
-        let before = sheet.to_smb(false).unwrap();
-        match thicken(&sheet, BENT_INSIDE * t, false) {
-            Err(Error::OffsetRefused {
-                face: Some(f),
-                why: crate::OffsetRefusal::Collapses { distance, radius },
-            }) => {
-                assert_eq!(f, bend, "by {t}");
-                assert_eq!(
-                    distance,
-                    BENT_INSIDE * t,
-                    "by {t}: the distance as asked for"
-                );
-                assert!((radius - 2.0).abs() < 1e-9, "by {t}: {radius}");
-            }
-            other => panic!("by {t}: {other:?}"),
-        }
-        assert_eq!(sheet.to_smb(false).unwrap(), before, "by {t}");
+        thicken(&sheet, BENT_INSIDE * t, false).unwrap_or_else(|e| panic!("by {t}: {e:?}"));
+        let section = 2.0 * l * t - (t - r) * (t - r) + PI * r * r / 4.0;
+        let v = w * section;
+        // the section's perimeter: the profile, the floor's top (from x = -10 to 2 - t),
+        // the wall's inner side (from z = t to 12), and the two ends (t each)
+        let perimeter = (2.0 * l + PI * r / 2.0) + (l + 2.0 - t) + (l + 2.0 - t) + 2.0 * t;
+        let a = 2.0 * section + w * perimeter;
+        assert!(
+            rel(volume(&sheet), v) < 1e-9,
+            "by {t}: volume {} against {v}",
+            volume(&sheet)
+        );
+        let area = sheet.area(1e-8).unwrap();
+        assert!(rel(area, a) < 1e-9, "by {t}: area {area} against {a}");
+        let report = sheet.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "by {t}: {}", report.text);
+    }
+    // the same sheet made the other way round, its normals into the bend: thickened along
+    // them it is the same solid (the outward move does not mate across a collapsed face, so
+    // the sheet is thickened turned over)
+    for t in [2.0, 3.0] {
+        let sheet = bent_sheet_facing_its_axis();
+        thicken(&sheet, t, false).unwrap_or_else(|e| panic!("facing its axis, by {t}: {e:?}"));
+        let v = w * (2.0 * l * t - (t - r) * (t - r) + PI * r * r / 4.0);
+        assert!(
+            rel(volume(&sheet), v) < 1e-9,
+            "facing its axis, by {t}: {} against {v}",
+            volume(&sheet)
+        );
+        let report = sheet.check(crate::CheckLevel::All).unwrap();
+        assert!(
+            report.is_valid(),
+            "facing its axis, by {t}: {}",
+            report.text
+        );
     }
     for (t, v) in [
         (BENT_INSIDE, 8.0 * (20.0 + 0.75 * PI)),
@@ -7445,23 +7579,41 @@ fn half_sphere_sheet() -> Body {
 /// The sign of the thickness that thickens [`half_sphere_sheet`] towards its centre.
 const HALF_SPHERE_INSIDE: f64 = -1.0;
 
-/// #13704: [`half_sphere_sheet`] thickened to its centre. The face's offset is the centre, a
-/// point, so the equator has no offset to rule a side wall to: refused as the collapse it
-/// is, naming the sphere's radius, 5, where it was `NotSolid`. Thickened 1 towards the
-/// centre it is the half shell between the radii 4 and 5, 2 pi (125 - 64) / 3.
+/// #13704: [`half_sphere_sheet`] thickened to its centre. The face's offset is the centre,
+/// a point, so the equator's side wall is the disc it sweeps closing on the centre: the
+/// half ball, 2 pi R^3 / 3, bounded by the half sphere (2 pi R^2) and the disc (pi R^2),
+/// R = 5. It was refused, naming the radius. Past the centre the half sphere's offset is
+/// the sphere turned inside out, part of the solid's boundary, which no disc closes: that
+/// is still refused, naming the radius. Thickened 1 towards the centre it is the half
+/// shell between the radii 4 and 5, 2 pi (125 - 64) / 3.
 #[test]
-fn a_hemisphere_thickened_to_its_centre_is_refused_naming_the_radius() {
+fn a_hemisphere_thickened_to_its_centre_is_its_half_ball() {
     all_fixes();
+    let r: f64 = 5.0;
+    let sheet = half_sphere_sheet();
+    thicken(&sheet, HALF_SPHERE_INSIDE * r, false).unwrap();
+    let v = 2.0 * PI * r * r * r / 3.0;
+    let a = 3.0 * PI * r * r;
+    assert!(
+        rel(volume(&sheet), v) < 1e-9,
+        "volume {} against {v}",
+        volume(&sheet)
+    );
+    let area = sheet.area(1e-8).unwrap();
+    assert!(rel(area, a) < 1e-9, "area {area} against {a}");
+    let report = sheet.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+
     let sheet = half_sphere_sheet();
     let before = sheet.to_smb(false).unwrap();
-    match thicken(&sheet, HALF_SPHERE_INSIDE * 5.0, false) {
+    match thicken(&sheet, HALF_SPHERE_INSIDE * 6.0, false) {
         Err(Error::OffsetRefused {
             face: Some(0),
             why: crate::OffsetRefusal::Collapses { distance, radius },
         }) => {
             assert_eq!(
                 distance,
-                HALF_SPHERE_INSIDE * 5.0,
+                HALF_SPHERE_INSIDE * 6.0,
                 "the distance as asked for"
             );
             assert!((radius - 5.0).abs() < 1e-9, "{radius}");
@@ -7469,6 +7621,7 @@ fn a_hemisphere_thickened_to_its_centre_is_refused_naming_the_radius() {
         other => panic!("{other:?}"),
     }
     assert_eq!(sheet.to_smb(false).unwrap(), before);
+
     let sheet = half_sphere_sheet();
     thicken(&sheet, HALF_SPHERE_INSIDE, false).unwrap();
     let v = 2.0 * PI * (125.0 - 64.0) / 3.0;

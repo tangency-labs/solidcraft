@@ -1766,7 +1766,7 @@ pub fn handle_value_field(d: &Dialog, handle: crate::gizmo::Handle) -> Option<us
     fields(d).contains(&field).then_some(field)
 }
 
-pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
+pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag, grid_ctx: solidcraft_engine::view::GridDrawContext) {
     let move_constraint = constraint(app, d);
     if !move_constraint.allows_values() {
         return;
@@ -1805,7 +1805,7 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
             crate::canvas::format_len_triad_drag(
                 &app.session.doc,
                 mm,
-                crate::canvas::snap_step(app.cam.half_height()),
+                crate::canvas::snap_step(app.cam.half_height(), grid_ctx),
                 app.preferences.length_decimals,
             )
         }
