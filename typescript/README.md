@@ -95,6 +95,10 @@ Open **Home → Experiments → New code-based design**. The starter needs no la
 flags or external reader. Use **{}** next to Assistant on the app bar to toggle **Code** for this
 document. Ordinary designs keep their usual New Design workflow.
 
+Press Ctrl+Space inside a tag, field or parameter reference for suggestions.
+The [History guide](HISTORY.md) explains the keyboard controls, edge selection
+and how to build a linked assembly with explicitly selected parts.
+
 1. In Parameters, change `pitch` from 24 mm to 18 mm. Check both row spacings and
    the new default in the TSX. Select the hole in History to highlight its tag in
    the editor. Right-click the code for **Select source** to jump there again.
