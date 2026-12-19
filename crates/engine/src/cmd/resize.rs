@@ -22,7 +22,7 @@ const CONTRACT: TypedContract<ResizeParams> = TypedContract::new();
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("solid.resize", "Resize", crate::checked!("solid.resize", resize))
     .begins_edit()
     .at("SOLID", "MODIFY")
-    .icon("presspull")
+    .icon("resize")
     .contract(&CONTRACT)
     .output(output_schema_for::<ResizeResult>)
     .params(concat!(
@@ -75,6 +75,73 @@ pub(crate) fn picked_round(s: &Session, point: Vec3, body: Option<&str>, name: &
         .find_map(|b| solidcraft_doc::naming::blend_face_pick(b, point, edge_names))
 }
 
+/// The face at `point`, and the feature whose size Resize sets from it with the pattern that
+/// copied the face there. A pattern rounds its copies of a fillet or chamfer itself (#27889):
+/// their rounds are named by the pattern, so the round they copy is the pattern's one fillet or
+/// chamfer. The error says why there is none.
+fn resized_feature(s: &Session, point: Vec3, body: Option<&str>) -> std::result::Result<(FaceFeature, Feature, Option<u64>), String> {
+    let behind = face_feature(s, point, body).ok().flatten().ok_or("no face there, or no feature made it")?;
+    let made = s.doc.feature(behind.feature).cloned().ok_or("the feature that made the face is gone")?;
+    match &made.kind {
+        FeatureKind::Pattern { features, .. } if solidcraft_doc::persistent_name::is_blend(&behind.name) => {
+            let blends: Vec<&Feature> = features
+                .iter()
+                .filter_map(|id| s.doc.feature(id.0))
+                .filter(|f| matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } | FeatureKind::VertexChamfer { .. }))
+                .collect();
+            let [one] = blends.as_slice() else {
+                return Err(format!("this round is a copy {} made of one of its rounds: resize the round it copies", made.name));
+            };
+            let one = (*one).clone();
+            Ok((behind, one, Some(made.id)))
+        }
+        _ => {
+            let copied_by = behind.copied_by;
+            Ok((behind, made, copied_by))
+        }
+    }
+}
+
+/// The pattern that copied the face (`copied_by`), or else the first that copies `f`.
+fn copying_pattern(s: &Session, f: &Feature, copied_by: Option<u64>) -> Option<Feature> {
+    copied_by
+        .and_then(|id| s.doc.feature(id))
+        .or_else(|| s.doc.features.iter().find(|p| matches!(&p.kind, FeatureKind::Pattern { features, .. } if features.iter().any(|id| id.0 == f.id))))
+        .cloned()
+}
+
+/// The sizes Resize can set from the face at `point` (on `body`, when given), each a `what` with
+/// its expression as it is now: the face's own feature's size first, then its pattern's counts.
+/// Empty for a face with none.
+pub fn resize_sizes(s: &Session, point: Vec3, body: Option<&str>) -> Vec<(String, String)> {
+    let Ok((behind, f, copied_by)) = resized_feature(s, point, body) else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut own = |what: &str, e: &Expr| out.push((what.to_string(), e.to_string()));
+    match &f.kind {
+        FeatureKind::Fillet { edge_radii, .. } if !edge_radii.is_empty() => {
+            if let Some(r) = picked_round(s, point, body, &behind.name, &f.edge_names).and_then(|i| edge_radii.get(i)) {
+                own("radius", r);
+            }
+        }
+        FeatureKind::Fillet { radius, .. } => own("radius", radius),
+        FeatureKind::Chamfer { distance, .. } | FeatureKind::VertexChamfer { distance, .. } => own("distance", distance),
+        FeatureKind::Hole { thread: None, diameter, .. } => own("diameter", diameter),
+        _ => {}
+    }
+    if let Some(Feature { kind: FeatureKind::Pattern { pattern, .. }, .. }) = copying_pattern(s, &f, copied_by) {
+        match pattern {
+            PatternKind::Rectangular { count1, count2, .. } => {
+                out.push(("count1".into(), count1.to_string()));
+                if let Some(count2) = count2 {
+                    out.push(("count2".into(), count2.to_string()));
+                }
+            }
+            PatternKind::Circular { count, .. } | PatternKind::Path { count, .. } => out.push(("count".into(), count.to_string())),
+        }
+    }
+    out
+}
+
 /// A length typed for a feature, written so the feature reads it as typed: a bare number is in
 /// the design's units, and a feature reads a bare number it stores as millimetres.
 fn stored_length(s: &Session, typed: &Expr) -> String {
@@ -91,33 +158,10 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let face = p.get("face").and_then(vec3).ok_or_else(|| bad(cmd, "needs `face`: a point on the face to resize"))?;
     let body = p.get("body").and_then(Value::as_str);
     let value = req_expr(cmd, p, "value")?;
-    let behind = face_feature(s, face, body)?.ok_or_else(|| bad(cmd, "no face there, or no feature made it"))?;
-    let made = s.doc.feature(behind.feature).cloned().ok_or_else(|| bad(cmd, "the feature that made the face is gone"))?;
-    // A pattern rounds its copies of a fillet or chamfer itself (#27889): their rounds are named
-    // by the pattern, so the round they copy is the pattern's one fillet or chamfer.
-    let (f, copied_by) = match &made.kind {
-        FeatureKind::Pattern { features, .. } if solidcraft_doc::persistent_name::is_blend(&behind.name) => {
-            let blends: Vec<&Feature> = features
-                .iter()
-                .filter_map(|id| s.doc.feature(id.0))
-                .filter(|f| matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } | FeatureKind::VertexChamfer { .. }))
-                .collect();
-            let [one] = blends.as_slice() else {
-                return Err(bad(cmd, format!("this round is a copy {} made of one of its rounds: resize the round it copies", made.name)));
-            };
-            ((*one).clone(), Some(made.id))
-        }
-        _ => (made, behind.copied_by),
-    };
+    let (behind, f, copied_by) = resized_feature(s, face, body).map_err(|e| bad(cmd, e))?;
     if let Some(what @ ("count" | "count1" | "count2")) = p.get("what").and_then(Value::as_str) {
-        // The pattern that copied the face, or else the first that copies its feature.
-        let pattern = copied_by
-            .and_then(|id| s.doc.feature(id))
-            .or_else(|| {
-                s.doc.features.iter().find(|p| matches!(&p.kind, FeatureKind::Pattern { features, .. } if features.iter().any(|id| id.0 == f.id)))
-            })
-            .cloned()
-            .ok_or_else(|| bad(cmd, format!("no pattern copies that face of {}, so it has no count", f.name)))?;
+        let pattern =
+            copying_pattern(s, &f, copied_by).ok_or_else(|| bad(cmd, format!("no pattern copies that face of {}, so it has no count", f.name)))?;
         return set_count(s, cmd, &pattern, what, &value);
     }
     let field = match &f.kind {

@@ -5093,6 +5093,20 @@ fn resize_sets_a_circular_patterns_count() {
     assert!(rel(v4 - volume(&mut s), 2.0 * PI * 4.0 * 10.0) < 1e-6, "{}", v4 - volume(&mut s));
 }
 
+/// The sizes the Resize window offers for a face, each with its expression as it is now: a
+/// copied bore has its hole's diameter and its pattern's count; a round its radius; a box's side
+/// none.
+#[test]
+fn resize_sizes_lists_what_a_face_can_resize() {
+    let s = row_of_holes();
+    let at = |p: [f64; 3]| crate::resize_sizes(&s, cad_values::Vec3::new(p[0], p[1], p[2]), None);
+    let owned = |v: Vec<(String, String)>| v;
+    assert_eq!(owned(at([32.0, 15.0, 10.0])), [("diameter".to_string(), "4".to_string()), ("count1".into(), "3".into())]);
+    assert_eq!(at([30.0, 0.0, 10.0]), Vec::<(String, String)>::new(), "the block's side");
+    let s = rounded_box();
+    assert_eq!(crate::resize_sizes(&s, cad_values::Vec3::new(20.0, 0.29289321881345254, 9.707106781186548), None), [("radius".to_string(), "1".to_string())]);
+}
+
 /// Resize refuses `face` with `what`, the error holding each of `says`, and leaves the design as it was.
 fn resize_refused(s: &mut Session, p: Value, says: &[&str]) {
     let before = s.doc.to_json();

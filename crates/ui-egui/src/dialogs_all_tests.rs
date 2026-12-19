@@ -6461,6 +6461,46 @@ fn dome_desktop_panel_exposes_its_height_editor() {
     }
 }
 
+/// Resize from a round: the window shows the round's radius, OK sets the typed one, one undo takes
+/// it back, and Esc leaves a second Resize without changing the design.
+#[test]
+fn resize_window_sets_a_rounds_radius_and_undoes_and_cancels_like_other_tools() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"})).unwrap();
+    h.app.run("solid.fillet", json!({"edges":[[20,0,10]],"radius":1,"tangent_chain":false,"name":"Round"})).unwrap();
+    let off = 1.0 - std::f64::consts::FRAC_1_SQRT_2;
+    let point = Vec3::new(20.0, off, 10.0 - off);
+    let radius = |h: &Harness| match &h.app.session.doc.find_feature("Round").unwrap().kind {
+        FeatureKind::Fillet { radius, .. } => radius.to_string(),
+        _ => panic!("a fillet"),
+    };
+    let select = |h: &mut Harness| {
+        let world = crate::open_meshing::session_world(&h.app.session);
+        let index = world.body("Block").unwrap().body.face_at_point(point).unwrap().unwrap();
+        h.app.session.selection = vec![Sel::Face { body: "Block".into(), index, point }];
+    };
+    select(&mut h);
+    h.app.start("solid.resize");
+    h.frames(4);
+    assert!(scenario::handle_at("dialog:Radius").is_some(), "the round's radius is in the form");
+    let Some(Kind::Resize(r)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the Resize window") };
+    assert_eq!(r.sizes, [("radius".to_string(), "1".to_string())]);
+    r.value = "3 mm".into();
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "error={:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert_eq!(radius(&h), "3 mm");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(radius(&h), "1");
+    select(&mut h);
+    h.app.start("solid.resize");
+    h.frames(4);
+    let authored = h.app.session.doc.to_json();
+    h.step(&json!({"key":"Escape"})).unwrap();
+    assert!(h.app.dialog.is_none(), "Esc leaves Resize");
+    assert_eq!(h.app.session.doc.to_json(), authored, "Esc changes nothing");
+}
+
 #[test]
 fn escape_cancels_blend_dialogs_while_typing_without_applying() {
     for (command, field) in [("solid.fillet", "Radius"), ("solid.chamfer", "Distance")] {
