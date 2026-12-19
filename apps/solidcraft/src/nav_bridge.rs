@@ -351,12 +351,24 @@ fn unavailable_line(commands: &[&str]) -> String {
 }
 
 /// Sends one connection's state lines as the egui thread leaves them, until the connection ends
-/// (its wake sender is dropped). A write that fails, or waits past [`WRITE_WAIT`] for a device app
-/// that does not read, shuts the connection, so the reader ends it as it does a failed read.
+/// (its wake sender is dropped). Sends are at least [`STATE_EVERY`] apart, so each kind of line goes
+/// at most ten times a second however late the lines were left; lines left meanwhile replace the
+/// waiting ones, so the newest goes. A write that fails, or waits past [`WRITE_WAIT`] for a device
+/// app that does not read, shuts the connection, so the reader ends it as it does a failed read.
 fn write_state(mut stream: TcpStream, wake: Receiver<()>, shared: &Mutex<Shared>) {
     let _ = stream.set_write_timeout(Some(WRITE_WAIT));
+    let mut sent: Option<Instant> = None;
     while wake.recv().is_ok() {
+        if let Some(since) = sent.map(|at| at.elapsed())
+            && since < STATE_EVERY
+        {
+            std::thread::sleep(STATE_EVERY - since);
+        }
         let lines = lock(shared).map(|mut shared| shared.outbox.take()).unwrap_or_default();
+        if lines.is_empty() {
+            continue;
+        }
+        sent = Some(Instant::now());
         for line in lines {
             if let Err(error) = stream.write_all(line.as_bytes()) {
                 log::info!("navigation bridge: the device app did not take the state: {error}");
@@ -573,7 +585,11 @@ impl NavBridge {
     /// [`STATE_EVERY`]. A frame sooner than that asks for one when it is up, so the last state
     /// always goes. A new connection is told both, even when nothing is unavailable.
     fn report_state(&mut self, app: &SolveApp, ctx: &Context, now: Instant) {
-        let Some((wanted, generation)) = lock(&self.shared).map(|shared| (shared.state && shared.wake.is_some(), shared.generation)) else { return };
+        let Some((wanted, generation)) =
+            lock(&self.shared).map(|shared| (shared.state && shared.wake.is_some() && shared.wanted.is_some(), shared.generation))
+        else {
+            return;
+        };
         if !wanted {
             self.reported = Reported::default();
             return;
@@ -603,18 +619,30 @@ impl NavBridge {
         if context.is_none() && unavailable.is_none() {
             return;
         }
-        let Some(mut shared) = lock(&self.shared) else { return };
-        if context.is_some() {
-            shared.outbox.context = context;
+        if let Some(mut shared) = lock(&self.shared) {
+            leave_state(&mut shared, generation, context, unavailable);
         }
-        if unavailable.is_some() {
-            shared.outbox.unavailable = unavailable;
-        }
-        if let Some(wake) = &shared.wake
-            && let Err(TrySendError::Disconnected(())) = wake.try_send(())
-        {
-            shared.wake = None;
-        }
+    }
+}
+
+/// Leaves state lines worked out for connection `generation` for its writer, and wakes it. The lock
+/// was let go while the lines were worked out: in that time the connection may have ended, a new one
+/// that did not ask may have taken its place, or the bridge may have been switched off. So the lines
+/// are left only for the same connection, while it asks for them and the bridge is on.
+fn leave_state(shared: &mut Shared, generation: u32, context: Option<String>, unavailable: Option<String>) {
+    if !(shared.state && shared.generation == generation && shared.wanted.is_some()) {
+        return;
+    }
+    if context.is_some() {
+        shared.outbox.context = context;
+    }
+    if unavailable.is_some() {
+        shared.outbox.unavailable = unavailable;
+    }
+    if let Some(wake) = &shared.wake
+        && let Err(TrySendError::Disconnected(())) = wake.try_send(())
+    {
+        shared.wake = None;
     }
 }
 
@@ -1134,6 +1162,75 @@ mod tests {
         assert_eq!(left(&bridge).len(), 2);
     }
 
+    /// Lines worked out for one connection are left only for it: not for a connection that took its
+    /// place meanwhile (it did not ask), not after the app took the request back, and not once the
+    /// bridge is switched off.
+    #[test]
+    fn state_worked_out_for_one_connection_is_left_only_for_it_while_the_bridge_is_on() {
+        let (bridge, woken) = asking_bridge();
+        let line = || Some(context_line(&["model".into()]));
+        let mut shared = bridge.shared.lock().unwrap();
+        shared.wanted = Some(17_017);
+        let generation = shared.generation;
+        // A new connection took the place of the one the lines were worked out for.
+        shared.generation = generation.wrapping_add(1);
+        leave_state(&mut shared, generation, line(), line());
+        assert!(shared.outbox.context.is_none() && shared.outbox.unavailable.is_none());
+        assert!(woken.try_recv().is_err(), "its writer is not woken");
+        // The same connection, but the bridge was switched off.
+        shared.generation = generation;
+        shared.wanted = None;
+        leave_state(&mut shared, generation, line(), None);
+        assert!(shared.outbox.context.is_none());
+        // The same connection, the bridge on, but the app took its request back.
+        shared.wanted = Some(17_017);
+        shared.state = false;
+        leave_state(&mut shared, generation, line(), None);
+        assert!(shared.outbox.context.is_none());
+        // The connection that asked, with the bridge on: the lines are left and its writer woken.
+        shared.state = true;
+        leave_state(&mut shared, generation, line(), None);
+        assert!(shared.outbox.context.is_some());
+        assert!(woken.try_recv().is_ok());
+    }
+
+    /// The writer sends at least [`STATE_EVERY`] apart, also when lines are left faster or late, and
+    /// the newest lines go.
+    #[test]
+    fn the_writer_sends_at_most_ten_times_a_second_and_the_newest_goes() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let out = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (app_side, _) = listener.accept().unwrap();
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let (wake, woken) = std::sync::mpsc::sync_channel(1);
+        let writer = {
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || write_state(out, woken, &shared))
+        };
+        // Lines left every 20 ms for about 600 ms (longer on a busy machine: measured).
+        let start = Instant::now();
+        for n in 0..30_u32 {
+            shared.lock().unwrap().outbox.context = Some(context_line(&[format!("tab{n}")]));
+            let _ = wake.try_send(());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let leaving = start.elapsed();
+        std::thread::sleep(STATE_EVERY * 2);
+        drop(wake);
+        writer.join().unwrap();
+        app_side.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut ids = Vec::new();
+        for line in BufReader::new(app_side).lines() {
+            let Ok(line) = line else { break };
+            ids.push(serde_json::from_str::<Value>(&line).unwrap()["ids"][0].as_str().unwrap().to_string());
+        }
+        // Sends 100 ms apart while lines were left, plus the one after: with 600 ms of leaving, at
+        // most 7 (at 0, 100, … 600 ms), not 30. And the last line left goes.
+        let most = (leaving.as_millis() / STATE_EVERY.as_millis()) as usize + 2;
+        assert!(ids.len() >= 2 && ids.len() <= most && ids.len() < 30, "{} sends in {leaving:?}: {ids:?}", ids.len());
+        assert_eq!(ids.last().map(String::as_str), Some("tab29"), "{ids:?}");
+    }
+
     #[test]
     fn without_state_1_in_its_hello_a_device_app_hears_nothing_more() {
         let (mut bridge, _woken) = asking_bridge();
@@ -1211,6 +1308,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let shared = Arc::new(Mutex::new(Shared { wanted: Some(port), ..Default::default() }));
         let client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let mut filler = client.try_clone().unwrap();
         // The device app stays connected and never reads.
         let (_server, _) = listener.accept().unwrap();
         let worker = {
@@ -1218,6 +1316,13 @@ mod tests {
             std::thread::spawn(move || serve(client, port, &Context::default(), &shared))
         };
         wait_for("the connection", || shared.lock().is_ok_and(|s| s.wake.is_some()));
+        // Fill what the system buffers for the app, as state lines would over time: the writer sends
+        // at most ten times a second, and loopback buffers can take minutes of that. The filler stops
+        // at the first write that waits too long or fails.
+        std::thread::spawn(move || {
+            let chunk = [b' '; 65_536];
+            while filler.write_all(&chunk).is_ok() {}
+        });
         let many: Vec<String> = (0..600).map(|n| format!("family.command.{n:03}")).collect();
         let line = unavailable_line(&many.iter().map(String::as_str).collect::<Vec<_>>());
         let deadline = Instant::now() + WRITE_WAIT * 5;

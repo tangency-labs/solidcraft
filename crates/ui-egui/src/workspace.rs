@@ -94,9 +94,11 @@ pub fn current_workspace(app: &crate::SolveApp) -> &str {
 /// (a device app on the navigation bridge): `SKETCH` while a sketch is being edited, then the
 /// ribbon tab shown (in a plugin workspace, the tab of its own ribbon), then the tab a contextual
 /// tab such as SKETCH goes back to, then the workspace ([`current_workspace`]). Each name once,
-/// as the app keeps it: ribbon tabs by their registry names ("SHEET METAL").
+/// as the app keeps it: ribbon tabs by their registry names ("SHEET METAL"). A sketch suspended
+/// because another view has the focus (the workspace follows the view) is not where the user is:
+/// [`focused_sketch`] decides, as it does for the ribbon.
 pub fn where_now(app: &crate::SolveApp) -> Vec<&str> {
-    let sketching = app.session.active_sketch.is_some() || app.session.sheet_sketching();
+    let sketching = (app.session.active_sketch.is_some() || app.session.sheet_sketching()) && focused_sketch(app).is_some();
     let tab = crate::plugin_workspaces::ribbon_tab(app).unwrap_or(&app.ui.tab);
     let places = [sketching.then_some("SKETCH"), Some(tab), app.ui.mode_return_tab.as_deref(), Some(current_workspace(app))];
     let mut names: Vec<&str> = Vec::new();
@@ -1862,6 +1864,29 @@ mod tests {
         enter(&mut h.app, "plugin:manufacture/cam").unwrap();
         assert_eq!(current_workspace(&h.app), "plugin:manufacture/cam");
         assert_eq!(where_now(&h.app), ["Machining", "plugin:manufacture/cam"]);
+    }
+
+    /// With the workspace following the view, a sketch suspended in another view is not where the
+    /// user is: the focused view's place is; back in the sketch's own view, the sketch is again.
+    /// Without that preference the sketch stays where the user is in every view.
+    #[test]
+    fn where_now_names_a_sketch_only_in_the_view_that_edits_it() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        assert!(h.app.preferences.workspace_follows_view);
+        let owner = h.app.docs.views.active().id;
+        let other = crate::documents::view_duplicate(&mut h.app, owner).unwrap();
+        crate::documents::focus_view(&mut h.app, owner);
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        assert_eq!(where_now(&h.app).first(), Some(&"SKETCH"));
+        crate::documents::focus_view(&mut h.app, other);
+        assert!(h.app.session.active_sketch.is_some(), "the sketch is suspended, not finished");
+        assert!(!where_now(&h.app).contains(&"SKETCH"), "{:?}", where_now(&h.app));
+        crate::documents::focus_view(&mut h.app, owner);
+        assert_eq!(where_now(&h.app).first(), Some(&"SKETCH"));
+        h.app.preferences.workspace_follows_view = false;
+        crate::documents::focus_view(&mut h.app, other);
+        assert_eq!(where_now(&h.app).first(), Some(&"SKETCH"), "without the preference the sketch is global");
     }
 
     #[test]
