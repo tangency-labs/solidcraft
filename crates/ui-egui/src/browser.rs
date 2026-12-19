@@ -987,7 +987,8 @@ pub fn folder_items(app: &SolveApp, component: u64, folder: &str, scope: &str) -
         contents.tip = Some(tr!("browser.sketches_all_tip").into());
         v.push(contents);
     }
-    v.push(Item::action("ui.showAll", "Show All", "eye"));
+    v.push(Item::action("ui.showAll", "Show All", "eye").key(&crate::keymap::display_for(app, "browser.show_all").unwrap_or_default()));
+    v.push(crate::context_menu::cmd(app, "browser.swap_visibility", "Swap Shown and Hidden"));
     if matches!(folder, "bodies" | "sketches" | "construction") {
         let fold_params =
             if path.is_empty() { json!({ "component": component, "folder": folder }) } else { json!({ "path": path, "folder": folder }) };

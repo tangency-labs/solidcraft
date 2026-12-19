@@ -3478,6 +3478,14 @@ impl SolveApp {
             opacity_menu::ask_for_selection(self);
             return;
         }
+        // Swap Shown and Hidden judges the Origin by what the view shows, which the Origin
+        // preference decides while the design keeps no choice of its own.
+        if id == "browser.swap_visibility" {
+            if let Err(why) = self.run(id, json!({"origin_shown": self.origin_shown()})) {
+                self.set_status(why, true);
+            }
+            return;
+        }
         // Started by its key or from command search, it shows the hidden body under the cursor
         // (#24208): the ray the view casts there.
         if id == "browser.show_hidden_at" {
