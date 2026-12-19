@@ -369,9 +369,11 @@ fn the_installed_folders_are_walked_at_most_once_a_second() {
         let Kind::Generator(g) = &mut d.kind else { panic!("wrong dialog") };
         let ctx = egui::Context::default();
         let frame = |g: &mut Gen| {
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
                 rows(&app, ui, g);
-            });
+            })
+            .textures_delta
+            .clear();
         };
         let unwalked = vec![(PathBuf::from("not walked"), None)];
         g.fingerprint = Some(unwalked.clone());
