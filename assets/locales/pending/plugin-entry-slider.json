@@ -1,0 +1,20 @@
+{
+  "ar": {
+    "ui.plugin_slider_bounds": "{field}: يحتاج شريط التمرير إلى حدّين أدنى وأعلى محدودين؛ سيُستخدم حقل رقمي."
+  },
+  "en": {
+    "ui.plugin_slider_bounds": "{field}: a slider requires finite minimum and maximum bounds; using a number box."
+  },
+  "he": {
+    "ui.plugin_slider_bounds": "{field}: מחוון דורש ערכי מינימום ומקסימום סופיים; ייעשה שימוש בתיבת מספר."
+  },
+  "ja": {
+    "ui.plugin_slider_bounds": "{field}: スライダーには有限の最小値と最大値が必要です。数値ボックスを使います。"
+  },
+  "vi": {
+    "ui.plugin_slider_bounds": "{field}: thanh trượt cần giá trị nhỏ nhất và lớn nhất hữu hạn; dùng ô nhập số."
+  },
+  "zh": {
+    "ui.plugin_slider_bounds": "{field}：滑块需要有限的最小值和最大值；改用数字框。"
+  }
+}

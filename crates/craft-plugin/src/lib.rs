@@ -12,6 +12,52 @@ use serde_json::{Map, Value};
 // The WIT package declaration is the sole source of the API identifier.
 include!(concat!(env!("OUT_DIR"), "/api.rs"));
 pub const WIT: &str = include_str!("../wit/plugin.wit");
+/// Optional presentation hint for bounded number fields.
+pub const WIDGET_KEY: &str = "x-solidcraft-widget";
+
+/// A slider requires explicit finite inclusive bounds; other constraints still validate normally.
+pub fn slider_bounds(property: &Value) -> Option<(f64, f64)> {
+    if property.get(WIDGET_KEY)?.as_str()? != "slider" || property.get("type")?.as_str()? != "number" {
+        return None;
+    }
+    let mut lo = property.get("minimum")?.as_f64()?;
+    let mut hi = property.get("maximum")?.as_f64()?;
+    if let Some(step) = property.get("multipleOf").and_then(Value::as_f64).filter(|s| s.is_finite() && *s > 0.0) {
+        // JSON Schema measures multiples from zero, rather than from the lower bound. A bound
+        // that is already a multiple (to rounding: 0.3 / 0.1 is just under 3) stays as written,
+        // so the slider still reaches it and never passes it by a rounding step.
+        let on_grid = |v: f64| {
+            let k = v / step;
+            (k - k.round()).abs() <= 1e-9 * k.abs().max(1.0)
+        };
+        if !on_grid(lo) {
+            lo = (lo / step).ceil() * step;
+        }
+        if !on_grid(hi) {
+            hi = (hi / step).floor() * step;
+        }
+    }
+    (lo.is_finite() && hi.is_finite() && lo <= hi).then_some((lo, hi))
+}
+
+/// Invalid optional widgets never prevent an entry from working.
+pub fn widget_warnings(entries: &[Entry]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for entry in entries {
+        if let Some(properties) = entry.input_schema.get("properties").and_then(Value::as_object) {
+            for (name, property) in properties {
+                if property.get(WIDGET_KEY).is_some() && slider_bounds(property).is_none() {
+                    warnings.push(format!(
+                        "{WIDGET_KEY}: {}.{name}: slider requires a number with finite minimum and maximum in order; using the number box",
+                        entry.name
+                    ));
+                }
+            }
+        }
+    }
+    warnings
+}
+
 pub const MAX_MANIFEST_BYTES: usize = 128 * 1024;
 pub const MAX_COMPONENT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_JSON_BYTES: usize = 1024 * 1024;
