@@ -104,11 +104,11 @@ fn item(parent: &Node, node: &Node) -> Option<Item> {
         NodeKind::Value(ValueNode {
             label: Some(label),
             value: ValueData::Number(value),
-            ty: ValueType::Number { min: Some(min), max: Some(max), .. },
+            ty: ValueType::Number { min: Some(min), max: Some(max), step, .. },
             ..
         }) => {
             let mut item = Item::action(id, &resolve(label), "");
-            item.number = Some(MenuNumber { value: *value, min: *min, max: *max, speed: 1.0, suffix: " %".into() });
+            item.number = Some(MenuNumber { value: *value, min: *min, max: *max, speed: step.unwrap_or(1.0), suffix: " %".into() });
             item.keep_open = true;
             item
         }
