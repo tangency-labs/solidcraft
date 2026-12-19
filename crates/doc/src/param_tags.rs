@@ -173,9 +173,9 @@ impl Document {
         for raw in tags {
             let cleaned = normalize_tag(raw)?;
             let key = tag_key(&cleaned);
-            if !dedup.contains_key(&key) {
-                let display = existing_cases.get(&key).cloned().unwrap_or(cleaned);
-                dedup.insert(key, display);
+            if let std::collections::btree_map::Entry::Vacant(slot) = dedup.entry(key) {
+                let display = existing_cases.get(slot.key()).cloned().unwrap_or(cleaned);
+                slot.insert(display);
             }
         }
         if dedup.len() > MAX_TAGS_PER_PARAM {

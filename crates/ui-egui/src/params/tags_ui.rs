@@ -81,7 +81,7 @@ pub(in crate::params_dialog) fn active_filter_strip(ui: &mut egui::Ui, d: &mut P
         }
         let _names = solidcraft_ui_text::resolved_labels();
         for (lower, display) in active {
-            let pill = ui_kit::button(ui, &format!("{display} ×"), ui_kit::Button::Normal);
+            let pill = ui_kit::button(ui, format!("{display} ×"), ui_kit::Button::Normal);
             crate::scenario::publish_target(&format!("params:tags:active:{lower}"), pill.rect);
             if pill.clicked() {
                 d.workbench.tag_filters.remove(&lower);
@@ -105,7 +105,7 @@ pub(in crate::params_dialog) fn inspector_section(app: &mut SolveApp, ui: &mut e
             ui.spacing_mut().item_spacing.y = t.space_2;
             let _names = solidcraft_ui_text::resolved_labels();
             for tag in &row.tags {
-                let chip = ui_kit::button(ui, &format!("{tag} ×"), ui_kit::Button::Normal);
+                let chip = ui_kit::button(ui, format!("{tag} ×"), ui_kit::Button::Normal);
                 crate::scenario::publish_target(&format!("params:tag:remove:{}:{tag}", row.name), chip.rect);
                 if chip.clicked() {
                     remove_tag = Some(tag.clone());

@@ -332,7 +332,7 @@ pub(in crate::params_dialog) fn body(app: &mut SolveApp, ui: &mut egui::Ui, d: &
                 let path = d.group_paths.get(&id).map_or("", String::as_str);
                 let _names = solidcraft_ui_text::resolved_labels();
                 let crumb =
-                    ui_kit::button(ui, &format!("{path}. ×"), ui_kit::Button::Normal).backing_on_hover_text(tr!("parameters.tree.clear_focus"));
+                    ui_kit::button(ui, format!("{path}. ×"), ui_kit::Button::Normal).backing_on_hover_text(tr!("parameters.tree.clear_focus"));
                 crate::scenario::publish_target("params:tree:focus_clear", crumb.rect);
                 if crumb.clicked() {
                     actions::select_scope(d, Scope::All);

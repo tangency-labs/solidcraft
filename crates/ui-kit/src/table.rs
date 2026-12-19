@@ -869,7 +869,8 @@ impl<'a> Table<'a> {
         job.wrap.max_rows = 1;
         let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
         let label_width = galley.size().x;
-        painter.galley(egui::pos2(left, rect.center().y - galley.size().y * 0.5), galley, t.form_ink);
+        let label_half = galley.size().y * 0.5;
+        painter.galley(egui::pos2(left, rect.center().y - label_half), galley, t.form_ink);
         let pill = egui::Rect::from_min_size(egui::pos2(left + label_width + t.space_8, rect.center().y - t.space_8), vec2(count_width, t.space_16));
         if pill.right() <= trail_left {
             painter.rect_filled(pill, (t.space_16 * 0.5).round() as u8, t.selected_bg);

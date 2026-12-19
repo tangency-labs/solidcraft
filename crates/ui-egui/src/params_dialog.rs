@@ -6115,10 +6115,10 @@ mod tests {
                 "cancel" => {
                     h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
                 }
-                "close" => {
+                _ => {
+                    assert_eq!(how, "close");
                     h.step(&json!({"click": {"handle": "dialog:close"}})).unwrap();
                 }
-                _ => unreachable!(),
             }
             h.frames(2);
 

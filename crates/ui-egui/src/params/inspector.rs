@@ -100,10 +100,10 @@ pub(in crate::params_dialog) fn show(
 
     if let Some(target) = navigate_target {
         actions::navigate_to_parameter(d, all, &target);
-    } else if let Some(feature_name) = select_feature_name {
-        if let Some(id) = app.session.doc.features.iter().find(|f| f.name == feature_name).map(|f| f.id) {
-            let _ = app.run("select.set", json!({"items": [{"type": "feature", "id": id}]}));
-        }
+    } else if let Some(feature_name) = select_feature_name
+        && let Some(id) = app.session.doc.features.iter().find(|f| f.name == feature_name).map(|f| f.id)
+    {
+        let _ = app.run("select.set", json!({"items": [{"type": "feature", "id": id}]}));
     }
 }
 
