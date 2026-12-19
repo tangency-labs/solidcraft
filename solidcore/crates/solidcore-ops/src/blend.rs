@@ -55,8 +55,8 @@ use solidcore::blend::blend_corner::separate_ends::{
 };
 use solidcore::blend::blend_corner::{BlendCornerEvent, TurnChoice};
 use solidcore::blend::blend_refusal::{
-    chain_continuation, chains_among, law_corner_where_it_closes, BlendRefusal, NotBlendable,
-    SetbackTooShortWhy,
+    chain_continuation, chains_among, law_corner_where_it_closes, swallowed_tangent_bridges,
+    BlendRefusal, NotBlendable, SetbackTooShortWhy,
 };
 use solidcore::blend::chain_seams::{
     seam_turns_for_open_round, seam_turns_off_chain, seams_back, sphere_seam_turns_off_chain,
@@ -1318,10 +1318,11 @@ struct Pass<'a> {
 }
 
 /// A blend's concave-overflow trim (owner 2026-12-06: overflow builds, never a new refusal):
-/// whether its sessions trim a concave round whose rail runs off its face across convex rims
-/// by the planar walls beyond them ([`FilletSession::set_concave_overflow_trim`]), and whether
+/// whether its sessions trim a concave blend whose rail runs off its face across convex rims
+/// by the continued walls beyond them ([`FilletSession::set_concave_overflow_trim`]), and whether
 /// a session took that trim ([`FilletSession::took_concave_overflow_trim`]), as each session
-/// reports it. [`blend_session`] builds a blend that took it and failed again with it off.
+/// reports it. Both [`blend_session`] and single-pass blends ([`ConcaveTrim::run_or_retry`])
+/// build a blend that took it and failed again with it off on the untouched body.
 /// Its sessions also report here whether an Auto turn was built other than as the Mitre
 /// ([`FilletSession::auto_turn_asked`]).
 struct ConcaveTrim {
@@ -1359,6 +1360,22 @@ impl ConcaveTrim {
     fn overflowing(mut self, overflow: EdgeOverflow) -> Self {
         self.keep_edges = overflow == EdgeOverflow::KeepEdges;
         self
+    }
+
+    /// Runs `f` with the concave-overflow trim on; if a session took that trim and then failed
+    /// (other than cancellation or fuel exhaustion), runs `f` again with the trim off on the
+    /// untouched body so the caller gets the pre-trim refusal (a named size, not a bare corner
+    /// failure).
+    fn run_or_retry<T>(f: impl Fn(&Self) -> Result<T>) -> Result<T> {
+        let trim = Self::on();
+        match f(&trim) {
+            Err(e)
+                if trim.taken.get() && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
+            {
+                f(&Self::with(false))
+            }
+            other => other,
+        }
     }
 }
 
@@ -5729,15 +5746,36 @@ fn blend_on_body_inner(
     };
     // the input's edge order, for the asked edges' places in a copy of it
     let input_order = b.edge_list().to_vec();
-    let pass_edge_turns: Vec<(EdgeId, EdgeEndTurns)> = picked
+    // #33398: classify geometrically swallowed tangent bridges (prior corner-blend arcs whose
+    // entire control polygon lies within both arriving equal-radius round bands) before building
+    // so the selected edge set is built once with no failure-driven retry.
+    let mut pass_edges = picked.clone();
+    let mut pass_sizes = each.to_vec();
+    let mut pass_edge_turns: Vec<(EdgeId, EdgeEndTurns)> = picked
         .iter()
         .copied()
         .zip(edge_turns.iter().copied())
         .collect();
+    if kind == Blend::Round && corners == Corners::Filled && back.is_empty() && picked.len() > 1 {
+        let bridges = swallowed_tangent_bridges(k, b, &picked, each, BAND_CHAIN_TANGENCY)?;
+        if !bridges.is_empty() {
+            let group = edge_turns
+                .iter()
+                .map(|t| t.max_turn().group)
+                .max()
+                .unwrap_or(0);
+            let bridge_turn = EdgeEndTurns::uniform(EdgeTurn { turn, group });
+            for (be, br) in bridges {
+                pass_edges.push(be);
+                pass_sizes.push(br);
+                pass_edge_turns.push((be, bridge_turn));
+            }
+        }
+    }
     let mut stopped = Stopped::default();
     let p = Pass {
-        edges: &picked,
-        section: section(each),
+        edges: &pass_edges,
+        section: section(&pass_sizes),
         laws: Vec::new(),
         setbacks: &back,
         earlier: &[],
@@ -7927,26 +7965,28 @@ pub fn fillet_two_distances(
     let [a, b] = distances;
     let sizes = [ChamferSize::Distances(if flip { [b, a] } else { [a, b] })];
     let contract = Contract::Closed;
-    with_body("fillet_two_distances", body, |k, b| {
-        let picked = match each_once(b.edge_list(), edges) {
-            Ok(picked) => picked,
-            Err(e) => return Ok(Err(e)),
-        };
-        let Some(along) = first_faces(k, b, None, &picked, Along::Facing([0.0, 0.0, 1.0]))? else {
-            return Ok(Err(Error::Argument));
-        };
-        let expect = blend_expect(k, b, contract)?;
-        let section = Section::Conic {
-            sizes: &sizes,
-            along: &along,
-        };
-        let trim = ConcaveTrim::on();
-        let pass = together(&picked, section, Turn::Mitre, &[], &[], contract, &trim);
-        if let Err(e) = pass_or_refuse(k, b, pass)? {
-            return Ok(Err(e));
-        }
-        done(k, b, expect, contract)
-    })?
+    ConcaveTrim::run_or_retry(|trim| {
+        with_body("fillet_two_distances", body, |k, b| {
+            let picked = match each_once(b.edge_list(), edges) {
+                Ok(picked) => picked,
+                Err(e) => return Ok(Err(e)),
+            };
+            let Some(along) = first_faces(k, b, None, &picked, Along::Facing([0.0, 0.0, 1.0]))?
+            else {
+                return Ok(Err(Error::Argument));
+            };
+            let expect = blend_expect(k, b, contract)?;
+            let section = Section::Conic {
+                sizes: &sizes,
+                along: &along,
+            };
+            let pass = together(&picked, section, Turn::Mitre, &[], &[], contract, trim);
+            if let Err(e) = pass_or_refuse(k, b, pass)? {
+                return Ok(Err(e));
+            }
+            done(k, b, expect, contract)
+        })?
+    })
 }
 
 /// The face each of `picked` has its first distance along, as `along` names it: by index
@@ -8106,116 +8146,117 @@ fn chamfer_sides_once(
         ChamferSecond::Distance(d) => ChamferSize::Distances([distance, d]),
         ChamferSecond::Angle(angle) => ChamferSize::DistanceAngle { distance, angle },
     };
-    with_body("chamfer_sides", body, |k, b| {
-        let edge_order = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
-        let picked = match each_once(edge_order, edges) {
-            Ok(p) => p,
-            Err(e) => return Ok(Err(e)),
-        };
-        if picked.iter().any(|e| !b.edge_list().contains(e)) {
-            return Ok(Err(Error::Argument));
-        }
-        let Some(faces) = first_faces(k, b, order, &picked, along)? else {
-            return Ok(Err(Error::Argument));
-        };
-        let expect = blend_expect(k, b, contract)?;
-        // a piece of the chain a closed face's seam cuts off shorter than the chamfer reaches:
-        // the seam moved off the chain first, the pieces joined (#19691)
-        let reach = size.right_wedge_reach();
-        // each edge's face across from the one the chamfer runs along, for a face a seam
-        // split's join takes out (#23833); a face not of its edge is refused by the pass, on
-        // the body as it is
-        let mut across = Vec::new();
-        for (&e, &f) in picked.iter().zip(&faces) {
-            let on = edge::faces(b, e, None)?;
-            across.push(on.contains(&f).then(|| on.into_iter().find(|&x| x != f)));
-        }
-        // pieces chamfered along different sides stay apart: joined, one edge runs along one
-        // face
-        let off = if across.iter().all(Option::is_some) {
-            chain_off_short_seam_pieces(k, b, &picked, std::slice::from_ref(&reach), &faces)
-        } else {
-            Ok(None)
-        };
-        let (picked, faces) = match off? {
-            Some(kept) => {
-                let mut along = Vec::new();
-                for &(i, e) in &kept {
-                    let Some(&f) = faces.get(i) else {
-                        continue;
-                    };
-                    if b.face(f).is_ok() {
-                        along.push(f);
-                        continue;
-                    }
-                    // the face joined across the seam took its place on the edge
-                    let other = across.get(i).copied().flatten().flatten();
-                    let Some(joined) = edge::faces(b, e, None)?
-                        .into_iter()
-                        .find(|&x| Some(x) != other)
-                    else {
-                        return Err(SolidError::Unsupported {
-                            operation: "chamfer_sides",
-                            reason: "no face took the place of one a seam's join took out",
-                        });
-                    };
-                    along.push(joined);
-                }
-                (kept.iter().map(|&(_, e)| e).collect(), along)
+    ConcaveTrim::run_or_retry(|trim| {
+        with_body("chamfer_sides", body, |k, b| {
+            let edge_order = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
+            let picked = match each_once(edge_order, edges) {
+                Ok(p) => p,
+                Err(e) => return Ok(Err(e)),
+            };
+            if picked.iter().any(|e| !b.edge_list().contains(e)) {
+                return Ok(Err(Error::Argument));
             }
-            None => (picked, faces),
-        };
-        let p = Pass {
-            edges: &picked,
-            section: Section::Chamfer {
-                sizes: std::slice::from_ref(&size),
-                along: &faces,
-            },
-            laws: Vec::new(),
-            setbacks: &[],
-            earlier: &[],
-            patches: false,
-            overflow: None,
-            // a swept turn is a round's: these are chamfers
-            turn: Turn::Mitre,
-            edge_turns: &[],
-            chamfer_corner: ChamferCorner::Mitre,
-            roll_over: RollOverStep::No,
-            contract,
-            // not a [`blend_session`]: no retry, the trim on
-            trim: &ConcaveTrim::on(),
-        };
-        if let Err(e) = pass_or_refuse(k, b, p)? {
-            // A fixed angle scales both setbacks with the first distance. Explicit
-            // two-distance input keeps its common scale, since neither distance is primary.
-            let e = match (second, e) {
-                (
-                    ChamferSecond::Angle(_),
-                    Error::TooLarge {
-                        size,
-                        kind: FitKind::Scale,
+            let Some(faces) = first_faces(k, b, order, &picked, along)? else {
+                return Ok(Err(Error::Argument));
+            };
+            let expect = blend_expect(k, b, contract)?;
+            // a piece of the chain a closed face's seam cuts off shorter than the chamfer reaches:
+            // the seam moved off the chain first, the pieces joined (#19691)
+            let reach = size.right_wedge_reach();
+            // each edge's face across from the one the chamfer runs along, for a face a seam
+            // split's join takes out (#23833); a face not of its edge is refused by the pass, on
+            // the body as it is
+            let mut across = Vec::new();
+            for (&e, &f) in picked.iter().zip(&faces) {
+                let on = edge::faces(b, e, None)?;
+                across.push(on.contains(&f).then(|| on.into_iter().find(|&x| x != f)));
+            }
+            // pieces chamfered along different sides stay apart: joined, one edge runs along one
+            // face
+            let off = if across.iter().all(Option::is_some) {
+                chain_off_short_seam_pieces(k, b, &picked, std::slice::from_ref(&reach), &faces)
+            } else {
+                Ok(None)
+            };
+            let (picked, faces) = match off? {
+                Some(kept) => {
+                    let mut along = Vec::new();
+                    for &(i, e) in &kept {
+                        let Some(&f) = faces.get(i) else {
+                            continue;
+                        };
+                        if b.face(f).is_ok() {
+                            along.push(f);
+                            continue;
+                        }
+                        // the face joined across the seam took its place on the edge
+                        let other = across.get(i).copied().flatten().flatten();
+                        let Some(joined) = edge::faces(b, e, None)?
+                            .into_iter()
+                            .find(|&x| Some(x) != other)
+                        else {
+                            return Err(SolidError::Unsupported {
+                                operation: "chamfer_sides",
+                                reason: "no face took the place of one a seam's join took out",
+                            });
+                        };
+                        along.push(joined);
+                    }
+                    (kept.iter().map(|&(_, e)| e).collect(), along)
+                }
+                None => (picked, faces),
+            };
+            let p = Pass {
+                edges: &picked,
+                section: Section::Chamfer {
+                    sizes: std::slice::from_ref(&size),
+                    along: &faces,
+                },
+                laws: Vec::new(),
+                setbacks: &[],
+                earlier: &[],
+                patches: false,
+                overflow: None,
+                // a swept turn is a round's: these are chamfers
+                turn: Turn::Mitre,
+                edge_turns: &[],
+                chamfer_corner: ChamferCorner::Mitre,
+                roll_over: RollOverStep::No,
+                contract,
+                trim,
+            };
+            if let Err(e) = pass_or_refuse(k, b, p)? {
+                // A fixed angle scales both setbacks with the first distance. Explicit
+                // two-distance input keeps its common scale, since neither distance is primary.
+                let e = match (second, e) {
+                    (
+                        ChamferSecond::Angle(_),
+                        Error::TooLarge {
+                            size,
+                            kind: FitKind::Scale,
+                            at,
+                            face,
+                            why,
+                            builds,
+                            // (the scale's bound, not the distance's: not carried)
+                            below: _,
+                        },
+                    ) => Error::TooLarge {
+                        size: solidcore::prism::transform::scale_value(distance, size),
+                        kind: FitKind::Distance,
                         at,
                         face,
                         why,
                         builds,
-                        // (the scale's bound, not the distance's: not carried)
-                        below: _,
+                        below: None,
                     },
-                ) => Error::TooLarge {
-                    size: solidcore::prism::transform::scale_value(distance, size),
-                    kind: FitKind::Distance,
-                    at,
-                    face,
-                    why,
-                    builds,
-                    below: None,
-                },
-                (_, e) => e,
-            };
-            return Ok(Err(e));
-        }
-        done(k, b, expect, contract)
-    })?
+                    (_, e) => e,
+                };
+                return Ok(Err(e));
+            }
+            done(k, b, expect, contract)
+        })?
+    })
 }
 
 /// A radius law's data checked: a clamped B-spline of `degree` 1 to 3 from 0 to 1, 2 to
@@ -8521,57 +8562,58 @@ pub fn fillet_variable_chain_from_section(
     if start.iter().any(|x| !x.is_finite()) {
         return Err(Error::Argument);
     }
-    with_body("fillet_variable_chain", body, |k, b| {
-        let list = b.edge_list();
-        let mut ids = Vec::new();
-        for &i in edges {
-            let Some(&e) = list.get(i) else {
-                return Ok(Err(Error::Argument));
-            };
-            if ids.contains(&e) {
-                return Ok(Err(Error::Argument));
+    ConcaveTrim::run_or_retry(|trim| {
+        with_body("fillet_variable_chain", body, |k, b| {
+            let list = b.edge_list();
+            let mut ids = Vec::new();
+            for &i in edges {
+                let Some(&e) = list.get(i) else {
+                    return Ok(Err(Error::Argument));
+                };
+                if ids.contains(&e) {
+                    return Ok(Err(Error::Argument));
+                }
+                ids.push(e);
             }
-            ids.push(e);
-        }
-        let [x, y, z] = start;
-        let Some(laws) =
-            FilletLaw::chain_of_radii(k, b, &ids, Vec3::new(x, y, z), degree, knots, radii)?
-        else {
-            return Ok(Err(Error::Unsupported(
-                "a radius law along edges that are not one open tangent chain",
-            )));
-        };
-        let laws = laws
-            .into_iter()
-            .map(|law| law.with_section(section))
-            .collect();
-        let expect = blend_expect(k, b, contract)?;
-        let (r0, r1) = (
-            radii.first().copied().unwrap_or(0.0),
-            radii.last().copied().unwrap_or(0.0),
-        );
-        let p = Pass {
-            edges: &ids,
-            section: Section::Variable(if r0 > r1 { r0 } else { r1 }),
-            laws,
-            setbacks: &[],
-            earlier: &[],
-            patches: false,
-            overflow: None,
-            // one chain: its rounds run on into each other, none turns at a side edge
-            turn: Turn::Mitre,
-            edge_turns: &[],
-            chamfer_corner: ChamferCorner::Mitre,
-            roll_over: RollOverStep::No,
-            contract,
-            // not a [`blend_session`]: no retry, the trim on
-            trim: &ConcaveTrim::on(),
-        };
-        if let Err(e) = pass_or_refuse(k, b, p)? {
-            return Ok(Err(e));
-        }
-        done(k, b, expect, contract)
-    })?
+            let [x, y, z] = start;
+            let Some(laws) =
+                FilletLaw::chain_of_radii(k, b, &ids, Vec3::new(x, y, z), degree, knots, radii)?
+            else {
+                return Ok(Err(Error::Unsupported(
+                    "a radius law along edges that are not one open tangent chain",
+                )));
+            };
+            let laws = laws
+                .into_iter()
+                .map(|law| law.with_section(section))
+                .collect();
+            let expect = blend_expect(k, b, contract)?;
+            let (r0, r1) = (
+                radii.first().copied().unwrap_or(0.0),
+                radii.last().copied().unwrap_or(0.0),
+            );
+            let p = Pass {
+                edges: &ids,
+                section: Section::Variable(if r0 > r1 { r0 } else { r1 }),
+                laws,
+                setbacks: &[],
+                earlier: &[],
+                patches: false,
+                overflow: None,
+                // one chain: its rounds run on into each other, none turns at a side edge
+                turn: Turn::Mitre,
+                edge_turns: &[],
+                chamfer_corner: ChamferCorner::Mitre,
+                roll_over: RollOverStep::No,
+                contract,
+                trim,
+            };
+            if let Err(e) = pass_or_refuse(k, b, p)? {
+                return Ok(Err(e));
+            }
+            done(k, b, expect, contract)
+        })?
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -8603,87 +8645,89 @@ fn fillet_variable_impl(
     if matches!(start, VariableStart::Point(p) if p.iter().any(|x| !x.is_finite())) {
         return Err(Error::Argument);
     }
-    with_body("fillet_variable", body, |k, b| {
-        let edges = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
-        let Some(&e) = edges.get(edge) else {
-            return Ok(Err(Error::Argument));
-        };
-        if order.is_some() && !b.edge_list().contains(&e) {
-            return Ok(Err(Error::Argument));
-        }
-        let reversed = match start {
-            VariableStart::Vertex(start) => {
-                let Some(&v) = b.vertex_list().get(start) else {
-                    return Ok(Err(Error::Argument));
-                };
-                let Some(reversed) = room::runs_back(b, e, v)? else {
-                    return Ok(Err(Error::Argument));
-                };
-                reversed
+    ConcaveTrim::run_or_retry(|trim| {
+        with_body("fillet_variable", body, |k, b| {
+            let edges = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
+            let Some(&e) = edges.get(edge) else {
+                return Ok(Err(Error::Argument));
+            };
+            if order.is_some() && !b.edge_list().contains(&e) {
+                return Ok(Err(Error::Argument));
             }
-            VariableStart::Point([x, y, z]) => {
-                let edge = b.edge(e)?;
-                let Some(curve) = edge.curve.as_ref() else {
-                    return Ok(Err(Error::Argument));
-                };
-                let lo = curve.evaluate_point(k, edge.interval.min())?;
-                let hi = curve.evaluate_point(k, edge.interval.max())?;
-                let point = Vec3::new(x, y, z);
-                point_distance(hi, point)?.value < point_distance(lo, point)?.value
-            }
-        };
-        // a law wider than its band's room is no refusal of its own: the round overflows
-        // across the cliff there (docs/generic-blend.md §3.4), and the construction's own
-        // checks refuse what does not build (§3.3 to §3.5)
-        let law = FilletLaw::of_radii(degree, knots, radii, reversed)?.with_section(section);
-        // (#24765) a closed edge whose law has a corner where the edge closes: the round's two
-        // ends there are two circles of one ball, which the closed round joins only where they
-        // nearly coincide. Where the round then fails with no reason of its own (a generic
-        // failure, or a result that is not a solid), the failure is given as that corner, the
-        // failure kept as its cause; a typed refusal is passed on as it is
-        let corner = law_corner_where_it_closes(k, b, e, &law)?.and_then(|_| Names::of(b).edge(e));
-        let named = |error: Error| match corner {
-            Some(edge)
-                if error.is_generic_kernel_failure()
-                    || matches!(
-                        error,
-                        Error::BlendFailed { .. } | Error::NotSolid | Error::NotSolidBecause(_)
-                    ) =>
-            {
-                Error::LawCornerWhereItCloses {
-                    edge,
-                    cause: Box::new(error),
+            let reversed = match start {
+                VariableStart::Vertex(start) => {
+                    let Some(&v) = b.vertex_list().get(start) else {
+                        return Ok(Err(Error::Argument));
+                    };
+                    let Some(reversed) = room::runs_back(b, e, v)? else {
+                        return Ok(Err(Error::Argument));
+                    };
+                    reversed
                 }
+                VariableStart::Point([x, y, z]) => {
+                    let edge = b.edge(e)?;
+                    let Some(curve) = edge.curve.as_ref() else {
+                        return Ok(Err(Error::Argument));
+                    };
+                    let lo = curve.evaluate_point(k, edge.interval.min())?;
+                    let hi = curve.evaluate_point(k, edge.interval.max())?;
+                    let point = Vec3::new(x, y, z);
+                    point_distance(hi, point)?.value < point_distance(lo, point)?.value
+                }
+            };
+            // a law wider than its band's room is no refusal of its own: the round overflows
+            // across the cliff there (docs/generic-blend.md §3.4), and the construction's own
+            // checks refuse what does not build (§3.3 to §3.5)
+            let law = FilletLaw::of_radii(degree, knots, radii, reversed)?.with_section(section);
+            // (#24765) a closed edge whose law has a corner where the edge closes: the round's two
+            // ends there are two circles of one ball, which the closed round joins only where they
+            // nearly coincide. Where the round then fails with no reason of its own (a generic
+            // failure, or a result that is not a solid), the failure is given as that corner, the
+            // failure kept as its cause; a typed refusal is passed on as it is
+            let corner =
+                law_corner_where_it_closes(k, b, e, &law)?.and_then(|_| Names::of(b).edge(e));
+            let named = |error: Error| match corner {
+                Some(edge)
+                    if error.is_generic_kernel_failure()
+                        || matches!(
+                            error,
+                            Error::BlendFailed { .. } | Error::NotSolid | Error::NotSolidBecause(_)
+                        ) =>
+                {
+                    Error::LawCornerWhereItCloses {
+                        edge,
+                        cause: Box::new(error),
+                    }
+                }
+                _ => error,
+            };
+            let expect = blend_expect(k, b, contract)?;
+            let (r0, r1) = (
+                radii.first().copied().unwrap_or(0.0),
+                radii.last().copied().unwrap_or(0.0),
+            );
+            let p = Pass {
+                edges: &[e],
+                section: Section::Variable(if r0 > r1 { r0 } else { r1 }),
+                laws: vec![law],
+                setbacks: &[],
+                earlier: &[],
+                patches: false,
+                overflow: None,
+                // one edge: no two rounds meet to turn
+                turn: Turn::Mitre,
+                edge_turns: &[],
+                chamfer_corner: ChamferCorner::Mitre,
+                roll_over: RollOverStep::No,
+                contract,
+                trim,
+            };
+            if let Err(e) = pass_or_refuse(k, b, p)? {
+                return Ok(Err(named(e)));
             }
-            _ => error,
-        };
-        let expect = blend_expect(k, b, contract)?;
-        let (r0, r1) = (
-            radii.first().copied().unwrap_or(0.0),
-            radii.last().copied().unwrap_or(0.0),
-        );
-        let p = Pass {
-            edges: &[e],
-            section: Section::Variable(if r0 > r1 { r0 } else { r1 }),
-            laws: vec![law],
-            setbacks: &[],
-            earlier: &[],
-            patches: false,
-            overflow: None,
-            // one edge: no two rounds meet to turn
-            turn: Turn::Mitre,
-            edge_turns: &[],
-            chamfer_corner: ChamferCorner::Mitre,
-            roll_over: RollOverStep::No,
-            contract,
-            // not a [`blend_session`]: no retry, the trim on
-            trim: &ConcaveTrim::on(),
-        };
-        if let Err(e) = pass_or_refuse(k, b, p)? {
-            return Ok(Err(named(e)));
-        }
-        Ok(done(k, b, expect, contract)?.map_err(named))
-    })?
+            Ok(done(k, b, expect, contract)?.map_err(named))
+        })?
+    })
 }
 
 #[cfg(test)]
