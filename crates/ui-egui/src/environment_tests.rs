@@ -281,3 +281,28 @@ fn form_mode_panel_is_slim_like_a_sketch() {
     assert!(shown("button:form.prototype.validate").is_some() && shown("button:form.surface").is_some());
     crate::test_support::click(&mut h, "button:form.prototype.close");
 }
+
+/// The FORM tab's Check runs the same CAD check the card's old Check button ran, on the
+/// background worker, and its report reaches `ui.inspect` (the browser smoke test clicks it).
+#[test]
+fn form_tab_check_runs_the_cad_check() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("form.prototype.create", json!({"primitive":"face","segments":[1,1,1],"levels":0})).unwrap();
+    crate::forms_prototype::opened(&mut h.app);
+    h.frames(3);
+    crate::test_support::click(&mut h, "button:form.prototype.validate");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let diagnostics = loop {
+        h.frames(1);
+        let diagnostics = crate::forms_prototype::inspect(&h.app)["diagnostics"].clone();
+        if !diagnostics["pending"].as_bool().unwrap() && (!diagnostics["report"].is_null() || !diagnostics["error"].is_null()) {
+            break diagnostics;
+        }
+        assert!(std::time::Instant::now() < deadline, "the CAD check did not settle: {diagnostics}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(diagnostics["error"].is_null(), "{diagnostics}");
+    assert_eq!(diagnostics["report"]["stage"], "complete", "{diagnostics}");
+    crate::test_support::click(&mut h, "button:form.prototype.close");
+}
