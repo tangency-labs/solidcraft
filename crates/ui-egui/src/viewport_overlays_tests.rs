@@ -377,6 +377,42 @@ fn section_details_offset_steps_with_the_wheel_when_value_stepping_is_on() {
 }
 
 #[test]
+fn section_details_offset_hover_steps_without_focus_when_value_stepping_is_on() {
+    let offset = |h: &Harness| match h.app.session.status_items()[0].setting {
+        solidcraft_engine::status_items::StatusSetting::Section { origin_mm, .. } => origin_mm[2],
+        _ => panic!("a section setting"),
+    };
+    for on in [false, true] {
+        let mut h = Harness::new();
+        h.app.preferences.step_values = on;
+        h.app.run("inspect.section", json!({"plane":"XY","at":4})).unwrap();
+        h.frames(3);
+        let owner = crate::viewport_status::identity(&h.app.session.status_items()[0]);
+        h.step(&json!({"click":{"handle":format!("viewport_status:{owner}:setting")}})).unwrap();
+        h.frames(3);
+        // Surrender focus from the Offset field so we test unfocused hover-scrolling.
+        if let Some(focused) = h.ctx.memory(|m| m.focused()) {
+            h.ctx.memory_mut(|m| m.surrender_focus(focused));
+        }
+        h.frames(2);
+        let rect = crate::scenario::rect_of("details:field:offset").unwrap();
+        let (x, y) = (rect.center().x, rect.center().y);
+        let cam = h.app.cam;
+        h.call("ui.scroll", json!({"x": x, "y": y, "delta": 40.0}));
+        h.frames(3);
+        if on {
+            assert!((offset(&h) - 4.5).abs() < 1e-6, "hover notch up steps unfocused Offset by 0.5, got {}", offset(&h));
+            h.call("ui.scroll", json!({"x": x, "y": y, "delta": -80.0}));
+            h.frames(3);
+            assert!((offset(&h) - 3.5).abs() < 1e-6, "two hover notches down step by 1.0, got {}", offset(&h));
+            assert_eq!(h.app.cam, cam, "the view did not zoom");
+        } else {
+            assert_eq!(offset(&h), 4.0, "stepping off leaves unfocused Offset unchanged");
+        }
+    }
+}
+
+#[test]
 fn details_owned_dropdown_suspends_without_leaking_above_preferences_or_mode_changes() {
     let mut h = Harness::new();
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();

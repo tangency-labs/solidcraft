@@ -4,8 +4,8 @@
     "parameters.export.only_dimensions_many": "No user parameters to export. This design has {count} dimension parameters (feature or sketch), which export does not write; add user parameters in the Parameters window to export them."
   },
   "ar": {
-    "parameters.export.only_dimensions_one": "لا توجد معاملات مستخدم لتصديرها. يحتوي هذا التصميم على معامل بُعد واحد (ميزة أو رسم تخطيطي) لا يكتبه التصدير؛ أضف معاملات مستخدم في نافذة المعاملات لتصديرها.",
-    "parameters.export.only_dimensions_many": "لا توجد معاملات مستخدم لتصديرها. يحتوي هذا التصميم على {count} من معاملات الأبعاد (ميزة أو رسم تخطيطي) لا يكتبها التصدير؛ أضف معاملات مستخدم في نافذة المعاملات لتصديرها."
+    "parameters.export.only_dimensions_one": "لا توجد معاملات مستخدم لتصديرها. يحتوي هذا التصميم على معامل بُعد واحد (ميزة أو رسم) لا يكتبه التصدير؛ أضف معاملات مستخدم في نافذة المعاملات لتصديرها.",
+    "parameters.export.only_dimensions_many": "لا توجد معاملات مستخدم لتصديرها. يحتوي هذا التصميم على {count} من معاملات الأبعاد (ميزة أو رسم) لا يكتبها التصدير؛ أضف معاملات مستخدم في نافذة المعاملات لتصديرها."
   },
   "he": {
     "parameters.export.only_dimensions_one": "אין פרמטרים של משתמש לייצוא. בתכן הזה יש פרמטר מידה אחד (של מאפיין או סקיצה), שהייצוא אינו כותב; הוסיפו פרמטרים של משתמש בחלון הפרמטרים כדי לייצא אותם.",
