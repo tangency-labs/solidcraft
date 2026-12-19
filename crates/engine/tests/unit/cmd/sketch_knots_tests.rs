@@ -185,7 +185,6 @@ fn a_spline_with_knots_is_saved_and_read_back_bit_identically() {
 fn spline_knots_that_do_not_fit_the_points_are_refused_and_the_sketch_is_unchanged() {
     let p3 = [[0.0, 0.0], [1.0, 2.0], [2.0, 2.0], [3.0, 0.0]];
     let clamped4 = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
-    let weights_ok = json!([1, 2, 1, 2]);
     let cases: Vec<(&str, Value)> = vec![
         ("degree 0", json!({"points": p3, "degree": 0, "knots": clamped4})),
         ("degree 10", json!({"points": p3, "degree": 10, "knots": clamped4})),
@@ -208,7 +207,7 @@ fn spline_knots_that_do_not_fit_the_points_are_refused_and_the_sketch_is_unchang
             json!({"points": [[2, 0], [2, 2], [0, 2]], "degree": 2, "knots": [0, 0, 0, 1, 1, 1], "weights": [1, 0, 1]}),
         ),
         ("one weight too few", json!({"points": [[2, 0], [2, 2], [0, 2]], "degree": 2, "knots": [0, 0, 0, 1, 1, 1], "weights": [1, 2]})),
-        ("weights on a cubic", json!({"points": p3, "degree": 3, "knots": clamped4, "weights": weights_ok})),
+        ("a weight that is not positive on a cubic", json!({"points": p3, "degree": 3, "knots": clamped4, "weights": [1, 2, 0, 2]})),
     ];
     for (what, params) in cases {
         let mut s = new_sketch();
@@ -249,4 +248,49 @@ fn a_control_point_of_a_spline_with_its_own_knots_cannot_be_removed() {
     let err = s.execute("sketch.spline.remove_point", &json!({"curve": sk.curves[ci].id, "point": inner})).expect_err("refused");
     assert!(matches!(err, EngineError::BadParams { .. }), "{err:?}");
     assert_eq!(s.doc.to_json(), before);
+}
+
+/// The issue's rational cubic (#34064): control points (0, 0), (10, 10), (20, 10), (30, 0) with
+/// weights 1, 2, 2, 1 on one clamped span. Its profile is one rational piece whose middle is
+/// `Σ C(3, i) w_i p_i / Σ C(3, i) w_i = ((0, 0) + 6 (10, 10) + 6 (20, 10) + (30, 0)) / 14 =
+/// (15, 60/7)`; extruded 10 along z it is a rational spline face of degree 3 along the curve and
+/// 1 across, its weights along the curve proportional to 1, 2, 2, 1 and its control points the
+/// curve's at z = 0 and z = 10.
+#[test]
+fn a_weighted_cubic_extrudes_to_a_rational_face_with_its_weights() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let points = [[0.0, 0.0], [10.0, 10.0], [20.0, 10.0], [30.0, 0.0]];
+    run(&mut s, KNOTS_CMD, json!({"points": points, "degree": 3, "knots": [0, 0, 0, 0, 1, 1, 1, 1], "weights": [1, 2, 2, 1]}));
+    let sk = sketch(&s);
+    let ci = spline_index(&sk);
+    let pieces = sk.exact_pieces(ci);
+    let [piece @ solidcraft_kernel::api::record::Seg2::Rational { n: 3, .. }] = pieces[..] else { panic!("one rational cubic: {pieces:?}") };
+    assert!(piece.point_at(0.5).dist(Vec2::new(15.0, 60.0 / 7.0)) < 1e-12, "{:?}", piece.point_at(0.5));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["s1"], "distance": 10, "body_name": "W"}));
+    let net = run(&mut s, "model.control_net", json!({"face": {"index": 0}, "body": "W"}));
+    assert_eq!(net["surface"], "rational_spline", "{net}");
+    let (du, dv) = (net["degree"]["u"].as_u64().unwrap(), net["degree"]["v"].as_u64().unwrap());
+    let along_u = du == 3;
+    assert!((du, dv) == (3, 1) || (du, dv) == (1, 3), "degrees {du}, {dv}");
+    let grid = |key: &str| -> Vec<Vec<Value>> { net[key].as_array().unwrap().iter().map(|r| r.as_array().unwrap().clone()).collect() };
+    let (cps, ws) = (grid("control_points"), grid("weights"));
+    // The curve's run of points and weights at each of the two ends across it.
+    for side in 0..2 {
+        let run_of = |g: &Vec<Vec<Value>>| -> Vec<Value> { if along_u { g.iter().map(|r| r[side].clone()).collect() } else { g[side].clone() } };
+        let (pts, wts) = (run_of(&cps), run_of(&ws));
+        assert_eq!(pts.len(), 4);
+        let w: Vec<f64> = wts.iter().map(|v| v.as_f64().unwrap()).collect();
+        for (got, want) in w.iter().zip([1.0, 2.0, 2.0, 1.0]) {
+            assert!((got / w[0] - want).abs() < 1e-12, "weights {w:?}");
+        }
+        let xyz: Vec<[f64; 3]> = pts.iter().map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap(), p[2].as_f64().unwrap()]).collect();
+        let forward = xyz[0][0] < xyz[3][0];
+        for (i, q) in xyz.iter().enumerate() {
+            let want = points[if forward { i } else { 3 - i }];
+            assert!((q[0] - want[0]).abs() < 1e-9 && (q[1] - want[1]).abs() < 1e-9, "{xyz:?}");
+            assert!((q[2] - xyz[0][2]).abs() < 1e-9 && (q[2].abs() < 1e-9 || (q[2] - 10.0).abs() < 1e-9), "{xyz:?}");
+        }
+    }
 }

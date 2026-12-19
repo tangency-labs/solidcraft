@@ -1,0 +1,1 @@
+make: a weighted control spline above degree 2 extrudes, revolves and sweeps as exact rational faces from its rational pieces instead of 24 chords a span (#34064)
