@@ -97,6 +97,8 @@ pub struct Pt {
     pub size: usize,
     /// Index into the family's lengths (none: the default length).
     pub length: Option<usize>,
+    /// The length typed in, used when `length` is the entry after the family's lengths (#33242).
+    pub typed_length: String,
     pub name: String,
     /// The library, read once.
     pub lib: Option<Vec<Family>>,
@@ -130,6 +132,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         family: 0,
         size: 0,
         length: None,
+        typed_length: String::new(),
         name: String::new(),
         lib: None,
         flip: false,
@@ -190,9 +193,13 @@ fn hole_size(app: &SolveApp, family: &str, sel: &Sel) -> Option<(f64, Option<Str
 }
 
 /// The insert command's parameters for the hole picks: one part seated in each.
-pub fn insert_params(lib: &[Family], k: &Pt, holes: &[Sel]) -> Result<Value, String> {
+/// `scale` is the design's length unit per millimetre, for a length typed without a unit.
+pub fn insert_params(lib: &[Family], k: &Pt, holes: &[Sel], scale: f64) -> Result<Value, String> {
     let f = lib.get(k.family).ok_or("the parts library is empty")?;
-    let mut p = part_recipe(f, k.size, k.length).ok_or("pick a size")?;
+    if chosen_length(f, k.length, &k.typed_length, scale).is_err() {
+        return Err(tr!("parts.length_unread").to_string());
+    }
+    let mut p = part_recipe(f, k.size, k.length, &k.typed_length, scale).ok_or("pick a size")?;
     if f.threaded && k.modeled {
         p["thread"] = json!("modeled");
     }
@@ -242,15 +249,45 @@ fn default_size(f: &Family) -> usize {
     f.sizes.iter().position(|(_, row)| row.get("default_size") == Some(&Value::Bool(true))).unwrap_or(0)
 }
 
+/// The Length list's entry in use: a listed length, or the entry after them, for a typed length
+/// (#33242). With none chosen, the size's default.
 fn selected_length(f: &Family, size: usize, selected: Option<usize>) -> Option<usize> {
-    f.lengths.as_ref().map(|ls| selected.filter(|i| *i < ls.len()).unwrap_or_else(|| default_length(f, size, ls)))
+    f.lengths.as_ref().map(|ls| selected.filter(|i| *i <= ls.len()).unwrap_or_else(|| default_length(f, size, ls)))
 }
 
-/// The catalog selection shared by the insert command and its preview.
-fn part_recipe(f: &Family, size: usize, length: Option<usize>) -> Option<Value> {
+/// Whether the Length list stands on its last entry, the one for a typed length.
+fn current_length_is_typed(f: &Family, size: usize, selected: Option<usize>) -> bool {
+    f.lengths.as_ref().is_some_and(|ls| selected_length(f, size, selected) == Some(ls.len()))
+}
+
+/// The longest length `parts.insert` builds (mm).
+const MAX_TYPED_LENGTH: f64 = 2000.0;
+
+/// A length typed into the dialog, in millimetres. A bare number is in the family's unit: inches
+/// for an inch family, else the design's unit (`scale` of them per millimetre). A unit written
+/// with it is honoured ("150 mm", "6 in"). None when it does not read as a length the command
+/// builds.
+fn typed_length_mm(f: &Family, text: &str, scale: f64) -> Option<f64> {
+    let scale = if f.system == "inch" { 1.0 / 25.4 } else { scale };
+    crate::prefs::parse_length_mm(text, scale).filter(|mm| *mm > 0.0 && *mm <= MAX_TYPED_LENGTH)
+}
+
+/// The length chosen: `Ok(None)` for a family without lengths, the listed length, or the typed
+/// one. `Err` when the typed entry is chosen and its text is not a length.
+fn chosen_length(f: &Family, length: Option<usize>, typed: &str, scale: f64) -> Result<Option<f64>, ()> {
+    let (Some(ls), Some(i)) = (f.lengths.as_ref(), length) else { return Ok(None) };
+    match ls.get(i) {
+        Some(mm) => Ok(Some(*mm)),
+        None => typed_length_mm(f, typed, scale).map(Some).ok_or(()),
+    }
+}
+
+/// The catalog selection shared by the insert command and its preview. None when there is no
+/// such size, or the length typed in is not one.
+fn part_recipe(f: &Family, size: usize, length: Option<usize>, typed: &str, scale: f64) -> Option<Value> {
     let (size, _) = f.sizes.get(size)?;
     let mut params = json!({"family": f.id, "size": size});
-    if let Some(mm) = length.and_then(|i| f.lengths.as_ref()?.get(i)) {
+    if let Some(mm) = chosen_length(f, length, typed, scale).ok()? {
         params["length"] = json!(mm);
     }
     Some(params)
@@ -264,7 +301,7 @@ fn preview_resource(params: &Value) -> String {
 /// the gallery's cards show. `None` for a family the library has no sizes for.
 pub(crate) fn picture_recipe(f: &Family) -> Option<Value> {
     let size = default_size(f);
-    let mut recipe = part_recipe(f, size, selected_length(f, size, None))?;
+    let mut recipe = part_recipe(f, size, selected_length(f, size, None), "", 1.0)?;
     if let Value::Object(params) = &mut recipe {
         params.insert("point".into(), json!([0.0, 0.0, 0.0]));
         params.insert("direction".into(), json!([0.0, 0.0, 1.0]));
@@ -273,23 +310,25 @@ pub(crate) fn picture_recipe(f: &Family) -> Option<Value> {
 }
 
 /// The resource string of the picture a dialog's part has: what [`prepare_preview`] registers and
-/// what the dialog's model view reads. Empty for a family with no part to draw.
-pub(crate) fn preview_resource_of(f: &Family, k: &Pt) -> String {
-    part_recipe(f, k.size, selected_length(f, k.size, k.length)).as_ref().map(preview_resource).unwrap_or_default()
+/// what the dialog's model view reads. Empty for a family with no part to draw. `scale` is the
+/// design's unit scale, which a typed length is read in.
+pub(crate) fn preview_resource_of(f: &Family, k: &Pt, scale: f64) -> String {
+    part_recipe(f, k.size, selected_length(f, k.size, k.length), &k.typed_length, scale).as_ref().map(preview_resource).unwrap_or_default()
 }
 
 /// [`preview_resource_of`] for a family's own picture: its default size at its default length,
 /// which is what the gallery draws on the family's card.
 pub(crate) fn family_picture_resource(f: &Family) -> String {
     let size = default_size(f);
-    part_recipe(f, size, selected_length(f, size, None)).as_ref().map(preview_resource).unwrap_or_default()
+    part_recipe(f, size, selected_length(f, size, None), "", 1.0).as_ref().map(preview_resource).unwrap_or_default()
 }
 
 /// Keep just the current catalog picture in the desktop host across changes and dialog reopenings.
 pub(crate) fn prepare_preview(ctx: &egui::Context, app: &mut SolveApp, k: &mut Pt) {
     let lib = k.lib.get_or_insert_with(|| library_read(app));
     let Some(f) = lib.get(k.family) else { return };
-    let Some(mut recipe) = part_recipe(f, k.size, selected_length(f, k.size, k.length)) else { return };
+    let scale = crate::prefs::unit_scale(&app.session.doc.units).0;
+    let Some(mut recipe) = part_recipe(f, k.size, selected_length(f, k.size, k.length), &k.typed_length, scale) else { return };
     let resource = preview_resource(&recipe);
     let slot = egui::Id::unique("sc_part_picture");
     let previous = ctx.data(|d| d.get_temp::<String>(slot));
@@ -356,8 +395,14 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
     let sizes: Vec<_> = f.sizes.iter().map(|(size, _)| size.as_str()).collect();
     let mut size = k.size;
     let lengths: Vec<_> = f.lengths.iter().flatten().map(|mm| length_label(app, &f.id, *mm)).collect();
-    let length_names: Vec<_> = lengths.iter().map(String::as_str).collect();
+    // After the listed lengths comes one more entry, for a length typed in (#33242).
+    let length_names: Vec<_> = lengths.iter().map(String::as_str).chain(std::iter::once(tr!("parts.length_other"))).collect();
+    let scale = crate::prefs::unit_scale(&app.session.doc.units).0;
+    let typed = current_length_is_typed(f, k.size, k.length);
+    let unread = typed && !k.typed_length.trim().is_empty() && typed_length_mm(f, &k.typed_length, scale).is_none();
+    let typed_hint = if f.system == "inch" { "10 in" } else { "150 mm" };
     let current_length = selected_length(f, k.size, k.length);
+    let resource = part_recipe(f, k.size, current_length, &k.typed_length, scale).as_ref().map(preview_resource).unwrap_or_default();
     let mut length = current_length.unwrap_or(0);
     let systems = SYSTEMS.map(|s| s.1);
     // Picked in the gallery, the family is chosen already: its Type and Unit system lists would be
@@ -374,6 +419,12 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
     if current_length.is_some() {
         fields.push(Field::choice("pt_len", "Length", &mut length, &length_names));
     }
+    if typed {
+        fields.push(Field::text("pt_len_typed", tr!("parts.length_typed"), &mut k.typed_length, typed_hint));
+        if unread {
+            fields.push(Field::error_status("pt_len_unread", tr!("parts.length_unread")));
+        }
+    }
     // What it is made of, for a family that comes in materials: a bearing is bought as a unit.
     let materials: Vec<&str> = f.materials.iter().map(String::as_str).collect();
     let mut grade = k.grade.unwrap_or(0).min(materials.len().saturating_sub(1));
@@ -383,7 +434,6 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
     fields.extend(thread_fields(f, &mut k.modeled));
     fields.push(Field::toggle("pt_flip", "Flip", &mut k.flip).target("sketch_palette:toggle:pt_flip"));
     fields.push(Field::text("name", "Name", &mut k.name, tr!("parts.automatic_name")));
-    let resource = part_recipe(f, k.size, current_length).as_ref().map(preview_resource).unwrap_or_default();
     fields.push(
         Field::accessory(
             "parts_picture",
@@ -449,7 +499,7 @@ pub fn commands(app: &SolveApp, k: &Pt, inputs: &[SelInput]) -> Result<Vec<(Stri
         Some(l) => l.clone(),
         None => app.session.scratch().execute("parts.library", &json!({})).map(|v| families(&v)).unwrap_or_default(),
     };
-    let p = insert_params(&lib, k, inputs.first().map_or(&[][..], |i| &i.items))?;
+    let p = insert_params(&lib, k, inputs.first().map_or(&[][..], |i| &i.items), crate::prefs::unit_scale(&app.session.doc.units).0)?;
     // The toolbar's command when the engine has it (same parameters).
     let id = if solidcraft_engine::find_command("parts.fastener").is_some() { "parts.fastener" } else { "parts.insert" };
     Ok(vec![(id.into(), p)])
@@ -717,6 +767,7 @@ mod tests {
             family: 0,
             size: 0,
             length: None,
+            typed_length: String::new(),
             name: String::new(),
             lib: None,
             flip: false,
@@ -727,11 +778,11 @@ mod tests {
             grade: None,
             sized: false,
         };
-        assert_eq!(insert_params(&l, &k, &[]).unwrap()["grade"], json!("8.8"), "the list's first is the default");
+        assert_eq!(insert_params(&l, &k, &[], 1.0).unwrap()["grade"], json!("8.8"), "the list's first is the default");
         k.grade = Some(3);
-        assert_eq!(insert_params(&l, &k, &[]).unwrap()["grade"], json!("A2"));
+        assert_eq!(insert_params(&l, &k, &[], 1.0).unwrap()["grade"], json!("A2"));
         k.family = 1;
-        assert!(insert_params(&l, &k, &[]).unwrap().get("grade").is_none());
+        assert!(insert_params(&l, &k, &[], 1.0).unwrap().get("grade").is_none());
     }
 
     /// A hole pick seats the part (`picks`, preserving the picked face or edge), several picks
@@ -743,6 +794,7 @@ mod tests {
             family: 0,
             size: 1,
             length: Some(2),
+            typed_length: String::new(),
             name: String::new(),
             lib: None,
             flip: false,
@@ -754,13 +806,13 @@ mod tests {
             sized: false,
         };
         let hole = Sel::Face { body: "Body1".into(), index: 3, point: Vec3::new(5.0, 0.0, 10.0) };
-        let p = insert_params(&l, &k, std::slice::from_ref(&hole)).unwrap();
+        let p = insert_params(&l, &k, std::slice::from_ref(&hole), 1.0).unwrap();
         assert_eq!(
             p,
             json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20.0, "picks": [{"type": "face", "body": "Body1", "index": 3, "point": [5.0, 0.0, 10.0]}]})
         );
         let rim = Sel::Edge { body: "Body1".into(), index: 7, point: Vec3::new(25.0, 0.0, 10.0) };
-        let p = insert_params(&l, &k, &[hole, rim]).unwrap();
+        let p = insert_params(&l, &k, &[hole, rim], 1.0).unwrap();
         assert_eq!(
             p["picks"],
             json!([
@@ -773,6 +825,7 @@ mod tests {
             family: 1,
             size: 0,
             length: None,
+            typed_length: String::new(),
             name: "Front bearing".into(),
             lib: None,
             flip: false,
@@ -783,11 +836,53 @@ mod tests {
             grade: None,
             sized: false,
         };
-        let p = insert_params(&l, &k, &[]).unwrap();
+        let p = insert_params(&l, &k, &[], 1.0).unwrap();
         assert_eq!(p["point"], json!([0.0, 0.0, 0.0]));
         assert_eq!(p["name"], "Front bearing");
         assert!(p.get("length").is_none());
-        assert!(insert_params(&[], &k, &[]).is_err());
+        assert!(insert_params(&[], &k, &[], 1.0).is_err());
+    }
+
+    /// #33242: the Length list ends with an entry for a typed length. A bare number is in the
+    /// design's unit, or in inches for an inch family; a unit written with it is honoured; text
+    /// that is no length the command builds stops OK with a message, and a listed length is
+    /// untouched by what was typed.
+    #[test]
+    fn a_typed_length_is_inserted() {
+        let mut l = lib();
+        let other = l[0].lengths.as_ref().map_or(0, Vec::len);
+        let pt = |typed: &str, length: usize| Pt {
+            family: 0,
+            size: 1,
+            length: Some(length),
+            typed_length: typed.into(),
+            name: String::new(),
+            lib: None,
+            flip: false,
+            modeled: false,
+            from_gallery: false,
+            hole: None,
+            looked: false,
+            grade: None,
+            sized: false,
+        };
+        assert_eq!(selected_length(&l[0], 1, Some(other)), Some(other));
+        assert!(current_length_is_typed(&l[0], 1, Some(other)) && !current_length_is_typed(&l[0], 1, Some(2)));
+        let length = |l: &[Family], typed: &str, scale: f64| insert_params(l, &pt(typed, other), &[], scale).map(|p| p["length"].as_f64());
+        assert_eq!(length(&l, "150", 1.0), Ok(Some(150.0)));
+        assert_eq!(length(&l, " 15 cm ", 1.0), Ok(Some(150.0)));
+        // A design in inches: a bare number is inches, millimetres can still be written.
+        assert_eq!(length(&l, "2", 1.0 / 25.4), Ok(Some(50.8)));
+        assert_eq!(length(&l, "150 mm", 1.0 / 25.4), Ok(Some(150.0)));
+        for unread in ["", "long", "0", "-5", "2001", "45 deg"] {
+            assert!(length(&l, unread, 1.0).is_err(), "{unread}");
+            assert!(part_recipe(&l[0], 1, Some(other), unread, 1.0).is_none(), "{unread}");
+        }
+        assert_eq!(insert_params(&l, &pt("150", 2), &[], 1.0).map(|p| p["length"].as_f64()), Ok(Some(20.0)));
+        // An inch family in a millimetre design: a bare number is inches.
+        l[0].system = "inch".into();
+        assert_eq!(length(&l, "10", 1.0), Ok(Some(254.0)));
+        assert_eq!(length(&l, "1/2", 1.0), Ok(Some(12.7)));
     }
 
     /// #16688: Flip turns the part over where it sits, in a hole picked and at the origin.
@@ -800,6 +895,7 @@ mod tests {
             family: 0,
             size: 1,
             length: Some(2),
+            typed_length: String::new(),
             name: String::new(),
             lib: None,
             flip: true,
@@ -810,14 +906,14 @@ mod tests {
             grade: None,
             sized: false,
         };
-        let p = insert_params(&l, &k, std::slice::from_ref(&hole)).unwrap();
+        let p = insert_params(&l, &k, std::slice::from_ref(&hole), 1.0).unwrap();
         assert_eq!(
             p,
             json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20.0, "picks": [{"type": "face", "body": "Body1", "index": 3, "point": [5.0, 0.0, 10.0]}], "flip": true})
         );
-        let p = insert_params(&l, &k, &[]).unwrap();
+        let p = insert_params(&l, &k, &[], 1.0).unwrap();
         assert_eq!(p["flip"], true, "{p}");
-        let p = insert_params(&l, &Pt { flip: false, ..k }, std::slice::from_ref(&hole)).unwrap();
+        let p = insert_params(&l, &Pt { flip: false, ..k }, std::slice::from_ref(&hole), 1.0).unwrap();
         assert!(p.get("flip").is_none(), "{p}");
     }
 
@@ -864,6 +960,7 @@ mod tests {
             family: washer,
             size: 0,
             length: None,
+            typed_length: String::new(),
             name: String::new(),
             lib: None,
             flip: false,
@@ -874,7 +971,7 @@ mod tests {
             grade: None,
             sized: false,
         };
-        assert!(insert_params(&l, &k, &[]).unwrap().get("thread").is_none());
+        assert!(insert_params(&l, &k, &[], 1.0).unwrap().get("thread").is_none());
     }
 
     /// A size picked in the list is the person's choice even when it is the one already shown: the
