@@ -61,6 +61,10 @@ const STALL_RESIDUAL: f64 = 1e-4;
 pub(crate) const MEET: f64 = 1e-9;
 /// Chord-height tolerance (mm) of a re-sampled arc, as when it was drawn.
 const ARC_TOL: f64 = 1e-3;
+/// The least movement, in model units, that counts as a constrained move reaching towards its
+/// target ([`Sketch::move_drawn_points_towards`]): well above the solver's rounding, well below any
+/// move a person asks for.
+const PROGRESS: f64 = 1e-6;
 
 /// One fit point of a drawn 3D curve: `index` into its wire's `fit`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -1803,9 +1807,10 @@ impl Sketch {
                 let point = WirePoint { wire: wire.clone(), index: *index };
                 Some((dual::of(self.wire_point_at(&point)?), dual::of(candidate.wire_point_at(&point)?), dual::of(*target)))
             }),
-            // Constraint acceptance is not a minimum move distance. Any movement
-            // that reduces target error counts, including an exact small move.
-            0.0,
+            // A move that reduces target error counts, however small, but not the solver's
+            // own rounding: a selection its constraints hold still (a turn of a line held
+            // along an axis) only shifts by that much, and is refused.
+            PROGRESS,
         );
         if requested && !progress {
             return Err(SketchError::Invalid(
