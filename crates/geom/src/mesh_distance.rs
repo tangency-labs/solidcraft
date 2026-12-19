@@ -17,15 +17,9 @@ pub struct TriangleSet {
     bounds: Aabb3,
 }
 
-/// The nearest points of two triangle sets, and the triangles they lie on.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MeshClosest {
-    pub distance: f64,
-    pub a: Vec3,
-    pub b: Vec3,
-    pub tri_a: u32,
-    pub tri_b: u32,
-}
+/// The nearest points of two triangle sets, and the triangles they lie on: kernel-api's value, which
+/// a kernel's distance shape answers too.
+pub use solidcraft_kernel_api::body_values::MeshClosest;
 
 impl TriangleSet {
     /// The set of `mesh`'s triangles (ones with a vertex that is not finite are left out).

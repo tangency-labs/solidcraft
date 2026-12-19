@@ -406,7 +406,7 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
                 // A face the exact reading refuses keeps its mesh reading, so one face never ends
                 // the listing; the mesh is read only for such a face, once per body.
                 let mut mesh = None;
-                for f in 0..b.body.record().faces.len().min(100_000) {
+                for f in 0..b.body.face_count().min(100_000) {
                     let found =
                         exact_or_mesh(crate::kernel::face_min_radius(&b.body, f), || mesh_face_radius(mesh.get_or_insert_with(|| b.mesh()), f));
                     items.push((format!("{}:face{f}", b.name), found));
@@ -448,7 +448,9 @@ fn face_within<'a>(s: &Session, st: &'a solidcraft_doc::ModelState, at: Vec3, fl
         .iter()
         .filter(|b| s.body_visible(&b.name))
         .filter_map(|b| {
-            let (d, f) = solidcraft_doc::appearance::nearest_face(b, at)?;
+            // A B-rep body's face is found by exact distance: a curved face's display mesh lies
+            // inside its surface, so another body's mesh can lie nearer a point on the face.
+            let (d, f) = if b.body.is_mesh() { solidcraft_doc::appearance::nearest_face(b, at)? } else { b.body.nearest_face(at)? };
             (d <= solidcraft_doc::appearance::pick_tolerance(b).max(floor)).then_some((d, b, f))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))

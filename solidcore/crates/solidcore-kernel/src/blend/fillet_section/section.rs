@@ -31,6 +31,7 @@ use super::form::{
     without_double,
 };
 use super::series::{Trunc, VSer};
+use super::shared_profile::SharedProfile;
 use super::station::{
     feet_on_knots, gn_solve_station_with, knot_line_turns, may_kink, smax, surface_partials, vec3,
     GnStation, Nurbs, StationOptions,
@@ -307,7 +308,7 @@ fn solve_top(
     let series = law_series(law, s, tr.s(), before)?;
     let opts = StationOptions {
         law: series.as_ref(),
-        equal_setback: law.and_then(GnLaw::equal_setback),
+        rule: law.and_then(GnLaw::rule),
         top: n,
         sides,
         pin: None,
@@ -318,16 +319,19 @@ fn solve_top(
         .map(|(st, _)| st)
 }
 
-/// The radius used by the point solve and by the enclosure of the same station.
+/// The radius, or how the station closes, as the point solve and the enclosure of the same
+/// station take it.
 pub(crate) fn section_law(
     curve: Option<&BSplineCurve>,
     chamfer: Option<ChamferDefinition>,
+    shared: Option<SharedProfile>,
 ) -> Result<Option<GnLaw<'_>>> {
     match curve {
         Some(curve) => Ok(Some(GnLaw::of(curve)?)),
         None => Ok(chamfer
-            .and_then(ChamferDefinition::constant_setback)
-            .map(GnLaw::EqualSetback)),
+            .and_then(ChamferDefinition::station_setbacks)
+            .map(GnLaw::EqualSetback)
+            .or_else(|| shared.map(GnLaw::SharedProfile))),
     }
 }
 
@@ -1651,8 +1655,6 @@ impl GnSectionFsg {
                 "a radius law is for the ball's circle",
             ));
         }
-        let gn_law = section_law(law_round.map(|l| l.law), chamfer)?;
-        let gn_law = gn_law.as_ref();
         let leader: &BSplineCurve = law_round.map_or(center, |l| l.leader);
         let n = self.order;
         let exact_circle = n == 1 && self.arcs.is_exact_circle();
@@ -1861,6 +1863,22 @@ impl GnSectionFsg {
             }
         }
 
+        // a ball of one radius on supports of one height profile closes on the profiles'
+        // parameters, so that its stations solve up to where its rails meet (with offsets
+        // read from the rails' standoff the two can differ, and then the heights do not agree)
+        let shared = if n == 1 && law_round.is_none() && r[0] == r[1] {
+            let mut feet = Vec::new();
+            for &s in &ss {
+                let (w0, w1) = (uvs[0].evaluate_point(s)?, uvs[1].evaluate_point(s)?);
+                feet.push([w0.x, w0.y, w1.x, w1.y]);
+            }
+            SharedProfile::of(k, faces, side, &feet, tol)?
+        } else {
+            None
+        };
+        let gn_law = section_law(law_round.map(|l| l.law), chamfer, shared)?;
+        let gn_law = gn_law.as_ref();
+
         // every station's feet and their series: values and s-derivatives (sigma order
         // 1), jets to order n (the ball's circle takes the rails and the centre only;
         // with a law the centre to one order more, for the touch circle's m')
@@ -1895,7 +1913,7 @@ impl GnSectionFsg {
             let series = law_series(gn_law, s, tr.s(), false)?;
             let opts = StationOptions {
                 law: series.as_ref(),
-                equal_setback: gn_law.and_then(GnLaw::equal_setback),
+                rule: gn_law.and_then(GnLaw::rule),
                 top: n,
                 sides: None,
                 pin: None,
@@ -2209,8 +2227,14 @@ impl GnSectionFsg {
         let mut blend = ProceduralBlend::create(k, &surface, &input, |order, w| {
             Self::is_valid(order as usize, w)
         })?;
-        // its bound sampled, not proved ("Certify geometry" off): marked so a reader proves it
-        if k.uncertified() {
+        // its bound sampled, not proved ("Certify geometry" off): marked so a reader proves it.
+        // A chamfer held at every station is proved either way (T-7073): its stations are
+        // solved from the feet's normals, which sampling the rails does not check
+        if k.uncertified()
+            && chamfer
+                .and_then(ChamferDefinition::station_setbacks)
+                .is_none()
+        {
             blend.mark_uncertified();
         }
         Ok(Some((Surface::from(blend), new_center)))
@@ -2240,7 +2264,9 @@ impl GnSectionFsg {
         net_law: bool,
     ) -> Result<(Vec<GnStation>, f64, usize, [usize; 2])> {
         // "Certify geometry" off: each span is decided by its sampled error, not proved
-        let uncertified = k.uncertified();
+        // "Certify geometry" off does not skip the proof of a chamfer held at every station
+        // (T-7073): sampled, its section can stand off its feet's setbacks unseen
+        let uncertified = k.uncertified() && !matches!(law, Some(GnLaw::EqualSetback(_)));
         let sampled_sys = StationSystem {
             faces,
             leader: center,
@@ -2925,7 +2951,7 @@ impl GnSectionFsg {
         let tr = Trunc::new(0, n + 1)?;
         let opts = StationOptions {
             law: None,
-            equal_setback: None,
+            rule: None,
             top: n,
             sides: None,
             pin: None,

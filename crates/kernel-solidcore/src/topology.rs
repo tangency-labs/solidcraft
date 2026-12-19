@@ -467,7 +467,7 @@ mod tests {
                 let want = crate::surface_kind::face_surface(&body, f);
                 assert_eq!(crate::surface_kind::face_surface(&held, f), want, "{what}: face {f}");
                 assert_eq!(crate::surface_kind::face_surface_kind(&held, f), crate::face_surface_kind(&body, f), "{what}: face {f}");
-                assert_eq!(crate::FaceSurfaceKind::of_found(&held, f, want), crate::face_surface_kind(&body, f), "{what}: face {f}");
+                assert_eq!(crate::face_surface_kind_of_found(&held, f, want), crate::face_surface_kind(&body, f), "{what}: face {f}");
                 assert_eq!(held.planar_face(f), body.planar_face(f), "{what}: face {f}");
                 assert_eq!(crate::face_label(&held, f), crate::face_label(&body, f), "{what}: face {f}");
             }

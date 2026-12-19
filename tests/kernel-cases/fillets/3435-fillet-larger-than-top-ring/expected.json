@@ -1,11 +1,15 @@
 {
  "sources": [
   "tangency-labs/solidcraft#3435",
-  "tangency-labs/solidcraft#3441"
+  "tangency-labs/solidcraft#3441",
+  "tangency-labs/solidcore#3466"
  ],
- "what": "a fillet of radius 6.9 on a cylinder rim whose flat top ring (round the joined boss) is only 4.3 mm wide must be refused, not grow the part",
- "source": "invariants",
- "method": "cylinder radius 7, boss radius 2.7 flush on its top face: the flat ring round the boss is 7 - 2.7 = 4.3 mm wide, and a rolling-ball round of radius 6.9 needs 6.9 mm of top face (for a convex rim the round consumes r of each neighbouring face). No such round exists, so the right answer is a clean refusal; accepting it produced a body larger than before the fillet (a round only removes material).",
- "outcome": "refused",
- "refusal": "larger than the faces beside its edges allow"
+ "what": "a fillet of radius 6.9 on a cylinder rim whose flat top ring (round the joined boss) is only 4.3 mm wide: the round's rail on the top runs into the boss. It keeps its radius and the boss's wall, carried on down into the cylinder, cuts it off (tangency-labs/solidcore#3466); it was refused, and before that (#3435) a wrong body grew the part. A round only removes material: the body is the cylinder and boss less the round outside the boss's column.",
+ "source": "analytic",
+ "method": "cylinder radius 7, height 48.2, and boss radius 2.7, height 2, flush on its top: V0 = pi 49 48.2 + pi 2.7^2 2 = 7465.617950. The R6.9 round of the 90-degree rim takes off, at the distance rho from the axis, the depth h = 6.9 - sqrt(6.9^2 - (rho - 0.1)^2) below the top (the ball's centre circle is at rho = 0.1, 6.9 down); within the boss's column (rho < 2.7) nothing is taken. Removed = 2 pi integral over rho in [2.7, 7] of rho h (midpoint, 400000 points) = 344.829013, so V = 7120.788937.",
+ "body_count": 1,
+ "volume_mm3": 7120.788937,
+ "tolerance": {
+  "rel": 1e-06
+ }
 }
