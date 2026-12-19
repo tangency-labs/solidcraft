@@ -55,16 +55,18 @@ pub(super) fn chamfer_to_apex(
 ) -> Result<Option<Vec<usize>>> {
     // a cheap read first: the picks are a planar face's one loop, so a chamfer of any other
     // edges costs no copy
-    let candidate = read_held("chamfer_to_apex", body, |_, b| {
-        if b.content() != *selected {
-            return Ok(Err(Error::ChangedMeanwhile));
-        }
-        let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
-        let Some(picked) = picked(b, &edge_order, edges) else {
-            return Ok(Ok(false));
-        };
-        Ok(Ok::<_, Error>(flat_face(b, &picked)?.is_some()))
-    })??;
+    let candidate = read_held(
+        "chamfer_to_apex",
+        body,
+        Some((selected, Err(Error::ChangedMeanwhile))),
+        |_, b| {
+            let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+            let Some(picked) = picked(b, &edge_order, edges) else {
+                return Ok(Ok(false));
+            };
+            Ok(Ok::<_, Error>(flat_face(b, &picked)?.is_some()))
+        },
+    )??;
     if !candidate {
         return Ok(None);
     }

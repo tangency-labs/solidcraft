@@ -253,16 +253,18 @@ pub(super) fn round_ending_under_a_wall(
     if rest.iter().any(|&s| s != size) {
         return Ok(None);
     }
-    let may = crate::session::read_held(CALL, body, |k, b| {
-        if b.content() != *selected {
-            return Ok(Err(Error::ChangedMeanwhile));
-        }
-        let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
-        let Some(picked) = picked(b, &edge_order, edges) else {
-            return Ok(Ok(false));
-        };
-        Ok(Ok::<_, Error>(may_apply(k, b, &picked)?))
-    })??;
+    let may = crate::session::read_held(
+        CALL,
+        body,
+        Some((selected, Err(Error::ChangedMeanwhile))),
+        |k, b| {
+            let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+            let Some(picked) = picked(b, &edge_order, edges) else {
+                return Ok(Ok(false));
+            };
+            Ok(Ok::<_, Error>(may_apply(k, b, &picked)?))
+        },
+    )??;
     if !may {
         return Ok(None);
     }

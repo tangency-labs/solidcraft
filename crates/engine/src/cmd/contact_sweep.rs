@@ -385,7 +385,12 @@ fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: Bod
                 return Err(setup.mesh_refused(&body.name));
             }
             if bodies.len() >= MAX_BODIES {
-                return Err(setup.refused("too many bodies for a contact sweep", "too many bodies for a route check"));
+                return Err(setup.refused(
+                    "too many bodies for a contact sweep",
+                    &format!(
+                        "the parts listed hold more than {MAX_BODIES} bodies, everything under them counted; a route check measures at most {MAX_BODIES}: list the parts near the cable, not the assemblies holding them"
+                    ),
+                ));
             }
             let (mesh, chord, outlines) = if let Some(cached) = meshes.get(&body.name) {
                 cached.clone()

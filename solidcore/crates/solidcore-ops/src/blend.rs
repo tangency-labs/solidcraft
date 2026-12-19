@@ -3153,10 +3153,10 @@ fn blend_impl_tried(
     };
     // Keep the selection through retries and the diagnostics of the refusal.
     let mut selected = body.content();
-    let made = held_or_one_offset(body, || {
+    let made = held_or_one_offset(body, &mut selected, |selected| {
         blend_impl_in(
             body,
-            &mut selected,
+            selected,
             order,
             kind,
             edges,
@@ -3283,11 +3283,19 @@ fn blend_impl_tried(
             InTurn::No,
         );
         tried.end(&verified);
-        match verified {
-            Ok(_) => return Err(too_large(size, true)),
-            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-            // not built at this size: the next, or no size
-            Err(_) => {}
+        #[cfg(test)]
+        turns_edit(TurnsEditAt::AfterFit, body);
+        if let Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) = verified {
+            return Err(e);
+        }
+        // The fit describes the original only if its selection survived the probe.
+        if crate::session::read_locked(body, |held| {
+            body.is_poisoned() || held.content() != selected
+        }) {
+            return Err(Error::ChangedMeanwhile);
+        }
+        if verified.is_ok() {
+            return Err(too_large(size, true));
         }
     }
     // the estimate does not build: the refusal keeps where and why, and names no size (0)
@@ -4674,21 +4682,29 @@ fn native_places(
     order: Option<&crate::Order>,
     edges: &[usize],
 ) -> Result<Option<Vec<usize>>> {
-    crate::session::read_held("blend_in_turns", body, |_, b| {
-        if b.content() != *selected {
-            return Ok(Err(Error::ChangedMeanwhile));
-        }
-        let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
-        let native = b.edge_list();
-        let places: Option<Vec<usize>> = edges
-            .iter()
-            .map(|&i| {
-                let e = edge_order.get(i)?;
-                native.iter().position(|n| n == e)
-            })
-            .collect();
-        Ok(Ok::<_, Error>(places))
-    })?
+    crate::session::read_held(
+        "blend_in_turns",
+        body,
+        Some((selected, Err(Error::ChangedMeanwhile))),
+        |_, b| {
+            let native = b.edge_list();
+            let places: Option<Vec<usize>> = if let Some(order) = order {
+                edges
+                    .iter()
+                    .map(|&i| {
+                        let e = order.edges.get(i)?;
+                        native.iter().position(|n| n == e)
+                    })
+                    .collect()
+            } else {
+                edges
+                    .iter()
+                    .all(|&i| i < native.len())
+                    .then(|| edges.to_vec())
+            };
+            Ok(Ok::<_, Error>(places))
+        },
+    )?
 }
 
 /// Execute a construction only on the content the original picks refer to.
@@ -5274,6 +5290,7 @@ pub(crate) enum TurnsEditAt {
     BeforeCopy,
     BeforePlan,
     BeforeFit,
+    AfterFit,
     AfterDecline,
     /// A chamfer turn refused, before another construction can use its picks.
     Refused,
@@ -8312,18 +8329,19 @@ fn chamfer_sides_impl(
     contract: Contract,
     in_turn: InTurn,
 ) -> Result<()> {
-    let once = || {
+    let mut selected = body.content();
+    let once = |selection: &mut Content| {
         chamfer_sides_once(
-            body, order, edges, along, distance, second, contract, in_turn,
+            body, selection, order, edges, along, distance, second, contract, in_turn,
         )
     };
     match in_turn {
         InTurn::No => {
-            let result = held_or_one_offset(body, once);
+            let result = held_or_one_offset(body, &mut selected, once);
             report_selection_change("chamfer_sides", &result);
             result
         }
-        InTurn::Yes => once(),
+        InTurn::Yes => once(&mut selected),
     }
 }
 
@@ -8336,18 +8354,15 @@ fn chamfer_sides_impl(
 /// past its limit as the radius varies (`fillets/chamfer-slot-back-wall-across-a-rounded-groove-0-4`).
 /// There the chamfer keeps main's offset, its setback varying with the wedge, rather than being
 /// refused. A cancellation, a fuel limit or a body changed meanwhile ends it at once.
-fn held_or_one_offset<T>(body: &Body, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
-    use solidcore::blend::fillet_executive::session::{
-        open_chains_held_stationwise, with_open_chains_one_offset,
-    };
+fn held_or_one_offset<T>(
+    body: &Body,
+    selected: &mut Content,
+    mut attempt: impl FnMut(&mut Content) -> Result<T>,
+) -> Result<T> {
+    use solidcore::blend::fillet_executive::session::open_chains_held_stationwise;
     let before = open_chains_held_stationwise();
-    // the body as the attempt finds it: a failed attempt leaves it so, and the retry keeps a
-    // result only on the body still so (another call may change it between the two, and the
-    // picks are indices into its lists)
-    let edits = body.edits_now();
-    let made = attempt();
-    let again =
-        || crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(attempt));
+    let made = attempt(selected);
+    let again = || retry_offset(body, selected, attempt);
     match made {
         Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile) | Ok(_) => made,
         Err(_) if open_chains_held_stationwise() == before => made,
@@ -8366,6 +8381,29 @@ fn held_or_one_offset<T>(body: &Body, mut attempt: impl FnMut() -> Result<T>) ->
     }
 }
 
+/// A first-face measure can keep its own lazy trim even when the chamfer
+/// declines. Use the edit count belonging to that selection, under the
+/// same lock. A different edit between attempts still invalidates the picks.
+fn retry_offset<T>(
+    body: &Body,
+    selected: &mut Content,
+    attempt: impl FnOnce(&mut Content) -> Result<T>,
+) -> Result<T> {
+    use solidcore::blend::fillet_executive::session::with_open_chains_one_offset;
+    let edits = crate::session::read_locked(body, |b| {
+        if crate::cancel::is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if body.is_poisoned() || b.content() != *selected {
+            return Err(Error::ChangedMeanwhile);
+        }
+        Ok(b.edits())
+    })?;
+    crate::body::expecting_unchanged(body, edits, || {
+        with_open_chains_one_offset(|| attempt(selected))
+    })
+}
+
 /// The last refusal belongs to the public operation, including when
 /// a diagnostic after the last attempt detected the change.
 fn report_selection_change<T>(call: &'static str, result: &Result<T>) {
@@ -8378,6 +8416,7 @@ fn report_selection_change<T>(call: &'static str, result: &Result<T>) {
 #[allow(clippy::too_many_arguments)]
 fn chamfer_sides_once(
     body: &Body,
+    selected: &mut Content,
     order: Option<&crate::Order>,
     edges: &[usize],
     along: Along<'_>,
@@ -8400,12 +8439,11 @@ fn chamfer_sides_once(
     }
     // (#24691) convex and concave edges that meet tangentially, folding back: in two turns, as
     // the chamfers of one distance
-    let mut selected = body.content();
     if in_turn == InTurn::No
         && crate::attempts::run("ops.chamfer_sides.turned_over_in_turns", || {
             sides_turned_over_in_turns(
                 body,
-                &mut selected,
+                selected,
                 order,
                 edges,
                 along,
@@ -8420,7 +8458,7 @@ fn chamfer_sides_once(
     // centre, which the executives refuse ([`apex_cone::chamfer_to_apex`])
     if apex_cone::chamfer_to_apex(
         body,
-        &selected,
+        selected,
         order,
         edges,
         apex_cone::Sizes::Sides {
@@ -8441,7 +8479,7 @@ fn chamfer_sides_once(
     // untouched); a cancel, a spent budget or a change meanwhile stands
     match crate::attempts::run_opt("ops.chamfer_sides.through_bore", || {
         bore_cone::chamfer_through_bore(
-            body, &selected, order, edges, along, distance, second, contract,
+            body, selected, order, edges, along, distance, second, contract,
         )
     }) {
         Ok(Some(_)) => return Ok(()),
@@ -8455,7 +8493,7 @@ fn chamfer_sides_once(
         ChamferSecond::Angle(angle) => ChamferSize::DistanceAngle { distance, angle },
     };
     ConcaveTrim::run_or_retry(|trim| {
-        with_picks("chamfer_sides", body, &selected, |k, b| {
+        with_picks("chamfer_sides", body, selected, |k, b| {
             let edge_order = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
             let picked = match each_once(edge_order, edges) {
                 Ok(p) => p,

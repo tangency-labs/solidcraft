@@ -1224,7 +1224,7 @@ pub(crate) fn with_body_content<T: Answer>(
     selection: Option<(&crate::body::Content, T)>,
     f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
 ) -> Result<(T, crate::body::Content)> {
-    if body.is_poisoned() {
+    if selection.is_none() && body.is_poisoned() {
         return Err(unfinished(call));
     }
     let mut stale = false;
@@ -1473,23 +1473,36 @@ pub(crate) fn read_body<T: Answer>(
     body: &Body,
     f: impl FnOnce(&mut Kernel, &Brep) -> solidcore::Result<T>,
 ) -> Result<T> {
-    read_held(call, body, |k, held| f(k, held))
+    read_held(call, body, None, |k, held| f(k, held))
 }
 
 /// [`read_body`] for a call that also reads what the body holds beside its B-rep (its proof,
 /// its template), under the one lock: `f` is given the body's guard.
 ///
+/// Like [`with_body_content`], refuse a stale selection under the same lock as
+/// the read. A panic since selection also invalidates the picks.
+///
 /// # Errors
-/// As [`read_body`].
+/// As [`read_body`]. A selected body left unfinished gives [`Error::ChangedMeanwhile`].
 pub(crate) fn read_held<T: Answer>(
     call: &'static str,
     body: &Body,
+    selection: Option<(&crate::body::Content, T)>,
     f: impl FnOnce(&mut Kernel, &crate::body::BodyGuard<'_>) -> solidcore::Result<T>,
 ) -> Result<T> {
-    if body.is_poisoned() {
+    if selection.is_none() && body.is_poisoned() {
         return Err(unfinished(call));
     }
-    run_on(call, &[("brep", body)], |k| read_locked(body, |b| f(k, b)))
+    run_on(call, &[("brep", body)], |k| {
+        read_locked(body, |b| {
+            if let Some((wanted, refusal)) = selection {
+                if body.is_poisoned() || b.content() != *wanted {
+                    return Ok(refusal);
+                }
+            }
+            f(k, b)
+        })
+    })
 }
 
 /// Reads a body within a running kernel call. Release the unchanged body before sending

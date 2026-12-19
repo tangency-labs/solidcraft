@@ -906,6 +906,34 @@ fn a_rejected_selection_leaves_the_newer_body_available_for_install() {
 }
 
 #[test]
+fn an_offset_retry_follows_only_its_own_selection_read() {
+    for concurrent in [false, true] {
+        let plate = crate::make_box([0.; 3], [40., 30., 6.]).unwrap();
+        let mut selected = plate.content();
+        // A first-face measure may build a trim before the chamfer declines.
+        read_selection("initial measure", &plate, &mut selected, |_, b| {
+            b.set_tolerance(b.tolerance());
+            Ok(())
+        })
+        .unwrap();
+        if concurrent {
+            moved(&plate);
+        }
+        let result = retry_offset(&plate, &mut selected, |selection| {
+            read_selection("retry", &plate, selection, |_, _| Ok(()))
+        });
+        assert_eq!(
+            result,
+            if concurrent {
+                Err(Error::ChangedMeanwhile)
+            } else {
+                Ok(())
+            }
+        );
+    }
+}
+
+#[test]
 fn an_ordered_copy_checks_the_selection_before_mapping_the_faces() {
     let plate = crate::make_box([0.0; 3], [40.0, 30.0, 6.0]).unwrap();
     let selected = plate.content();
@@ -957,44 +985,57 @@ fn a_selection_cannot_return_with_a_swapped_back_brep() {
 fn a_refused_chamfer_does_not_retry_the_picks_on_a_moved_slot() {
     crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
         .unwrap();
-    for (sides, at) in [false, true]
-        .into_iter()
-        .flat_map(|s| [TurnsEditAt::Refused, TurnsEditAt::AfterDecline].map(|a| (s, a)))
-    {
-        let slot = slot_and_post();
-        let edges = slot_edges(&slot, 0.0);
-        let counts = slot.counts().unwrap();
-        TURNS_EDIT.with(|e| e.set(Some((at, moved))));
-        // The chamfer is larger than the slot, so a turn refuses on the copy.
-        let result = if sides {
-            chamfer_sides_facing(
-                &slot,
-                &edges,
-                100.0,
-                ChamferSecond::Distance(100.0),
-                [0.0, 0.0, 1.0],
-            )
-        } else {
-            blend(
-                &slot,
-                Blend::Chamfer,
-                &edges,
-                &[100.0],
-                &[],
-                Corners::Filled,
-            )
-            .map(|_| ())
-        };
-        assert!(
-            TURNS_EDIT.with(std::cell::Cell::take).is_none(),
-            "{sides}: {result:?}"
-        );
-        assert_eq!(result, Err(Error::ChangedMeanwhile));
-        assert_eq!(slot.counts().unwrap(), counts);
-        assert_eq!(
-            slot.classify_point([70.0, 0.0, 5.0]).unwrap(),
-            crate::PointClass::Inside
-        );
+    for sides in [false, true] {
+        for at in [
+            None,
+            Some(TurnsEditAt::Refused),
+            Some(TurnsEditAt::AfterDecline),
+        ] {
+            let slot = slot_and_post();
+            let edges = slot_edges(&slot, 0.);
+            let counts = slot.counts().unwrap();
+            if let Some(at) = at {
+                TURNS_EDIT.with(|e| e.set(Some((at, moved))));
+            }
+            // The chamfer is larger than the slot, so a turn refuses on the copy.
+            let result = if sides {
+                chamfer_sides_facing(
+                    &slot,
+                    &edges,
+                    100.0,
+                    ChamferSecond::Distance(100.0),
+                    [0.0, 0.0, 1.0],
+                )
+            } else {
+                blend(
+                    &slot,
+                    Blend::Chamfer,
+                    &edges,
+                    &[100.0],
+                    &[],
+                    Corners::Filled,
+                )
+                .map(|_| ())
+            };
+            assert!(
+                TURNS_EDIT.with(std::cell::Cell::take).is_none(),
+                "{sides}: {result:?}"
+            );
+            if at.is_none() {
+                assert!(
+                    result.is_err() && result != Err(Error::ChangedMeanwhile),
+                    "{sides} {result:?}"
+                );
+                assert_eq!(slot.counts().unwrap(), counts);
+                continue;
+            }
+            assert_eq!(result, Err(Error::ChangedMeanwhile));
+            assert_eq!(slot.counts().unwrap(), counts);
+            assert_eq!(
+                slot.classify_point([70.0, 0.0, 5.0]).unwrap(),
+                crate::PointClass::Inside
+            );
+        }
     }
 }
 
@@ -1023,17 +1064,21 @@ fn the_fit_belongs_to_the_plate_that_refused_the_round() {
     crate::session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
         .unwrap();
     let all: Vec<_> = (0..12).collect();
-    let plate = crate::make_box([0.; 3], [40., 30., 6.]).unwrap();
-    let ask = || blend(&plate, Blend::Round, &all, &[3.01], &[], Corners::Filled);
-    assert!(matches!(ask(),Err(Error::TooLarge{size,builds:true,..}) if (size-2.999).abs()<1e-9));
-    TURNS_EDIT.with(|e| e.set(Some((TurnsEditAt::BeforeFit, moved))));
-    let got = ask();
-    assert!(TURNS_EDIT.with(std::cell::Cell::take).is_none());
-    assert!(matches!(got, Err(Error::ChangedMeanwhile)), "{got:?}");
-    assert_eq!(
-        crate::session::failed_so_far(),
-        (Some(Error::ChangedMeanwhile.failure_code("blend")), None)
-    );
+    for step in [TurnsEditAt::BeforeFit, TurnsEditAt::AfterFit] {
+        let plate = crate::make_box([0.; 3], [40., 30., 6.]).unwrap();
+        let ask = || blend(&plate, Blend::Round, &all, &[3.01], &[], Corners::Filled);
+        assert!(
+            matches!(ask(),Err(Error::TooLarge{size,builds:true,..}) if (size-2.999).abs()<1e-9)
+        );
+        TURNS_EDIT.with(|e| e.set(Some((step, moved))));
+        let got = ask();
+        assert!(TURNS_EDIT.with(std::cell::Cell::take).is_none());
+        assert!(matches!(got, Err(Error::ChangedMeanwhile)), "{got:?}");
+        assert_eq!(
+            crate::session::failed_so_far(),
+            (Some(Error::ChangedMeanwhile.failure_code("blend")), None)
+        );
+    }
 }
 
 #[test]
@@ -1105,4 +1150,52 @@ fn a_cancelled_install_keeps_a_concurrent_move() {
         );
     });
     assert_eq!(plate.content(), at);
+}
+
+#[test]
+fn a_poisoned_selection_refuses_both_copy_orders() {
+    let plate = crate::make_box([0.; 3], [40., 30., 6.]).unwrap();
+    let selected = plate.content();
+    let order = plate.own_order();
+    assert_eq!(
+        native_places(&plate, &selected, None, &[3, 0, 3]).unwrap(),
+        Some(vec![3, 0, 3])
+    );
+    assert_eq!(
+        native_places(&plate, &selected, None, &[order.edges.len()]).unwrap(),
+        None
+    );
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = plate.lock();
+        panic!("lost the editor");
+    }));
+    assert!(panic.is_err() && plate.is_poisoned());
+    let mut at = selected.clone();
+    assert_eq!(
+        read_selection("poisoned", &plate, &mut at, |_, _| Ok(())),
+        Err(Error::ChangedMeanwhile)
+    );
+    let token = crate::cancel::CancelToken::new();
+    token.cancel();
+    crate::cancel::within(&token, || {
+        assert_eq!(
+            read_selection("cancelled", &plate, &mut at, |_, _| Ok(())),
+            Err(Error::Cancelled)
+        );
+        assert!(matches!(
+            copy_for_picks(&plate, &selected, None),
+            Err(Error::Cancelled)
+        ));
+    });
+    assert!(matches!(plate.copy(), Err(Error::Internal(_))));
+    assert_eq!(
+        native_places(&plate, &selected, None, &[0]),
+        Err(Error::ChangedMeanwhile)
+    );
+    for picks in [None, Some(&order)] {
+        assert!(matches!(
+            copy_for_picks(&plate, &selected, picks),
+            Err(Error::ChangedMeanwhile)
+        ));
+    }
 }

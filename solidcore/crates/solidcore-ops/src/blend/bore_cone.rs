@@ -44,16 +44,18 @@ pub(super) fn chamfer_through_bore(
     };
     // a cheap read first: the first pick between a cylinder and a sphere, so a chamfer of any
     // other edges costs no copy
-    let candidate = crate::session::read_held("chamfer_through_bore", body, |_, b| {
-        if b.content() != *selected {
-            return Ok(Err(Error::ChangedMeanwhile));
-        }
-        let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
-        let Some(picked) = picked(b, &edge_order, edges) else {
-            return Ok(Ok(false));
-        };
-        Ok(Ok::<_, Error>(between_a_bore_and_a_ball(b, &picked)?))
-    })??;
+    let candidate = crate::session::read_held(
+        "chamfer_through_bore",
+        body,
+        Some((selected, Err(Error::ChangedMeanwhile))),
+        |_, b| {
+            let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+            let Some(picked) = picked(b, &edge_order, edges) else {
+                return Ok(Ok(false));
+            };
+            Ok(Ok::<_, Error>(between_a_bore_and_a_ball(b, &picked)?))
+        },
+    )??;
     if !candidate {
         return Ok(None);
     }

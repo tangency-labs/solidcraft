@@ -465,6 +465,7 @@ pub(crate) fn expected_change_kept(body: &Body) {
     });
 }
 
+#[cfg(test)]
 impl Body {
     /// How many times this body's B-rep has been open to change ([`Held::edits`]).
     pub(crate) fn edits_now(&self) -> u64 {
@@ -840,11 +841,11 @@ impl Body {
     }
 
     pub(crate) fn copy_matching(&self, selected: Option<&Content>) -> Result<(Body, u64)> {
-        let (brep, outward, primitive, trusted_record, edits) =
-            read_held("SmApiBrepCopy", self, |k, held| {
-                if self.is_poisoned() || selected.is_some_and(|s| held.content() != *s) {
-                    return Ok(Err(Error::ChangedMeanwhile));
-                }
+        let (brep, outward, primitive, trusted_record, edits) = read_held(
+            "SmApiBrepCopy",
+            self,
+            selected.map(|s| (s, Err(Error::ChangedMeanwhile))),
+            |k, held| {
                 Ok(Ok((
                     brep_copy(k, held)?,
                     held.0.outward.clone(),
@@ -852,7 +853,8 @@ impl Body {
                     held.0.trusted_record,
                     held.0.edits,
                 )))
-            })??;
+            },
+        )??;
         let copy = Body(Mutex::new(Held {
             brep,
             outward,
@@ -902,47 +904,51 @@ impl Body {
         order: &Order,
         selected: Option<&Content>,
     ) -> Result<(Body, Order, u64)> {
-        let (copy, order, edits) = read_held("SmApiBrepCopy", self, |k, held| {
-            if selected.is_some_and(|s| self.is_poisoned() || held.content() != *s) {
-                return Ok(Err(Error::ChangedMeanwhile));
-            }
-            let b: &Brep = held;
-            let (copy, map) = brep_copy_mapped(k, b)?;
-            let Some(faces) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
-                EntityRef::Face(f) => Some(f),
-                _ => None,
-            }) else {
-                return Ok(Err(Error::Record(
-                    "copy record order names a face without a copy".to_owned(),
-                )));
-            };
-            let Some(edges) = copies_of(&map, &order.edges, EntityRef::Edge, |e| match e {
-                EntityRef::Edge(x) => Some(x),
-                _ => None,
-            }) else {
-                return Ok(Err(Error::Record(
-                    "copy record order names an edge without a copy".to_owned(),
-                )));
-            };
-            let Some(vertices) = copies_of(&map, &order.vertices, EntityRef::Vertex, |e| match e {
-                EntityRef::Vertex(v) => Some(v),
-                _ => None,
-            }) else {
-                return Ok(Err(Error::Record(
-                    "copy record order names a vertex without a copy".to_owned(),
-                )));
-            };
-            Ok(Ok((
-                copy,
-                Order {
-                    split_edges: 0,
-                    faces,
-                    edges,
-                    vertices,
-                },
-                held.0.edits,
-            )))
-        })??;
+        let (copy, order, edits) = read_held(
+            "SmApiBrepCopy",
+            self,
+            selected.map(|s| (s, Err(Error::ChangedMeanwhile))),
+            |k, held| {
+                let b: &Brep = held;
+                let (copy, map) = brep_copy_mapped(k, b)?;
+                let Some(faces) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
+                    EntityRef::Face(f) => Some(f),
+                    _ => None,
+                }) else {
+                    return Ok(Err(Error::Record(
+                        "copy record order names a face without a copy".to_owned(),
+                    )));
+                };
+                let Some(edges) = copies_of(&map, &order.edges, EntityRef::Edge, |e| match e {
+                    EntityRef::Edge(x) => Some(x),
+                    _ => None,
+                }) else {
+                    return Ok(Err(Error::Record(
+                        "copy record order names an edge without a copy".to_owned(),
+                    )));
+                };
+                let Some(vertices) =
+                    copies_of(&map, &order.vertices, EntityRef::Vertex, |e| match e {
+                        EntityRef::Vertex(v) => Some(v),
+                        _ => None,
+                    })
+                else {
+                    return Ok(Err(Error::Record(
+                        "copy record order names a vertex without a copy".to_owned(),
+                    )));
+                };
+                Ok(Ok((
+                    copy,
+                    Order {
+                        split_edges: 0,
+                        faces,
+                        edges,
+                        vertices,
+                    },
+                    held.0.edits,
+                )))
+            },
+        )??;
         Ok((Body::new(copy), order, edits))
     }
 

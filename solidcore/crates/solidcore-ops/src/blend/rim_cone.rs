@@ -60,25 +60,27 @@ pub(super) fn chamfer_by_cone(
     }
     // the picks on the rim: a tangent chain from it runs on along the thread's crest, whose
     // edges the rim's chamfer trims whichever are picked
-    let threaded = crate::session::read_held("chamfer_by_cone", body, |_, b| {
-        if b.content() != *selected {
-            return Ok(Err(Error::ChangedMeanwhile));
-        }
-        let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
-        let Some(picked) = picked(b, &edge_order, edges) else {
-            return Ok(Ok(None));
-        };
-        let Some(rim) = threaded_rim(b, &picked)? else {
-            return Ok(Ok(None));
-        };
-        let on_rim: Vec<usize> = edges
-            .iter()
-            .zip(&picked)
-            .filter(|(_, e)| rim.contains(e))
-            .map(|(&i, _)| i)
-            .collect();
-        Ok(Ok::<_, Error>(Some(on_rim)))
-    })??;
+    let threaded = crate::session::read_held(
+        "chamfer_by_cone",
+        body,
+        Some((selected, Err(Error::ChangedMeanwhile))),
+        |_, b| {
+            let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+            let Some(picked) = picked(b, &edge_order, edges) else {
+                return Ok(Ok(None));
+            };
+            let Some(rim) = threaded_rim(b, &picked)? else {
+                return Ok(Ok(None));
+            };
+            let on_rim: Vec<usize> = edges
+                .iter()
+                .zip(&picked)
+                .filter(|(_, e)| rim.contains(e))
+                .map(|(&i, _)| i)
+                .collect();
+            Ok(Ok::<_, Error>(Some(on_rim)))
+        },
+    )??;
     let Some(edges) = threaded else {
         return Ok(None);
     };
