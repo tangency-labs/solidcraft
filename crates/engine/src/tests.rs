@@ -15162,3 +15162,23 @@ fn a_face_look_given_again_wins_over_a_later_one_on_the_same_face() {
     run(&mut s, "appearance.assign", json!({"faces": [[5, 5, 10]], "color": "#00ff00"}));
     assert_eq!(shown(&s), shown(&green));
 }
+
+/// Undoing a command that gave out ids leaves the design with an older id counter, and the next
+/// edit raises it again (#28014). A setting repeated then still changes nothing: no undo step, and
+/// what was undone can still be redone.
+#[test]
+fn repeating_a_setting_after_undoing_a_box_adds_no_undo_step_and_keeps_redo() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let set = json!({"component": "Part", "color": "#ff0000"});
+    run(&mut s, "component.set_color", set.clone());
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut s, "edit.undo", json!({}));
+    let (undo, redo) = (s.undo.len(), s.redo.len());
+    assert!(redo > 0, "the box can be redone");
+    run(&mut s, "component.set_color", set);
+    assert_eq!((s.undo.len(), s.redo.len()), (undo, redo), "the repeated colour changed nothing");
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.model.state().body("Block").is_some());
+}
