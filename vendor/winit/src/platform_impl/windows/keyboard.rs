@@ -1341,7 +1341,9 @@ mod alt_numpad_tests {
     #[test]
     fn an_ascii_composition_clears_its_egui_key_with_the_release() {
         // Alt+0065 gives `A`: the press carries its text, the release names the same key with
-        // no text, so egui-winit pushes a pressed and then a released `Event::Key`.
+        // no text. egui-winit's `on_keyboard_input` only pushes a pressed `Event::Key` when the
+        // logical key maps to one, and pushes the released `Event::Key` likewise, so a release
+        // naming any other key would leave the press's key in egui's `keys_down` forever.
         let events = KeyEventBuilder::alt_numpad_char_events('A' as usize).unwrap();
         assert_eq!(events[0].event.text.as_deref(), Some("A"));
         assert_eq!(events[0].event.logical_key, Key::Character("A".into()));
