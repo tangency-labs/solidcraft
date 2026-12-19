@@ -1034,7 +1034,7 @@ pub fn stack_look(stack: &[f64]) -> Result<(f64, [Point2; 2])> {
 /// it. At 1 a curve that passes mostly across the boundary is
 /// kept. Even a shallow crossing can form a cusp on a short span, so also
 /// check the induced radius before moving the handles.
-const RUNS_ALONG: f64 = 1.0;
+pub(super) const RUNS_ALONG: f64 = 1.0;
 
 /// Keeps the piecewise cubic Bezier UV curve of `ctrl_poly` (knot points at every
 /// third point) inside `uv_domain` (`sm_FixBoundaryCurves`): knot points outside are
@@ -1054,7 +1054,7 @@ pub fn fix_boundary_curves(
     uv_tol_x: f64,
     uv_tol_y: f64,
 ) -> Result<bool> {
-    use super::boundary_moves::{flattening_would_cusp, Axis};
+    use super::boundary_moves::{coord, flattening_would_cusp, runs_along, with_coord, Axis};
 
     let num_pts = ctrl_poly.len();
 
@@ -1108,37 +1108,32 @@ pub fn fix_boundary_curves(
         // it would turn the curve back on itself in a cusp.
         if ii > 0 && ii < num_spans {
             let (prev, next) = (this_pt - 1, this_pt + 1);
-            let (p, n) = (
-                *ctrl_poly.get(prev).ok_or_else(bad)?,
-                *ctrl_poly.get(next).ok_or_else(bad)?,
-            );
-            // How far a neighbour lies across the boundary compared with along it.
-            let slope = |across: f64, along: f64| across.abs() <= RUNS_ALONG * along.abs();
-            let along_u = slope(p.x - knot.x, p.y - knot.y) && slope(n.x - knot.x, n.y - knot.y);
-            // Only a knot inside the tolerance band is considered, as upstream: with a
-            // zero or negative tolerance nothing is moved.
-            if (knot.x < u0 + uv_tol_x || knot.x > u1 - uv_tol_x)
-                && ((knot.x == u0 || knot.x == u1) || along_u)
-                && !flattening_would_cusp([p, knot, n], Axis::U, uv_domain, (uv_tol_x, uv_tol_y))
-            {
-                ctrl_poly.get_mut(prev).ok_or_else(bad)?.x = knot.x;
-                ctrl_poly.get_mut(next).ok_or_else(bad)?.x = knot.x;
-                changed = true;
-            }
-            // Snapping U can change both slopes and the distance available
-            // for the V bend. Judge V on the polygon we will actually move.
-            let (p, n) = (
-                *ctrl_poly.get(prev).ok_or_else(bad)?,
-                *ctrl_poly.get(next).ok_or_else(bad)?,
-            );
-            let along_v = slope(p.y - knot.y, p.x - knot.x) && slope(n.y - knot.y, n.x - knot.x);
-            if (knot.y < v0 + uv_tol_y || knot.y > v1 - uv_tol_y)
-                && ((knot.y == v0 || knot.y == v1) || along_v)
-                && !flattening_would_cusp([p, knot, n], Axis::V, uv_domain, (uv_tol_x, uv_tol_y))
-            {
-                ctrl_poly.get_mut(prev).ok_or_else(bad)?.y = knot.y;
-                ctrl_poly.get_mut(next).ok_or_else(bad)?.y = knot.y;
-                changed = true;
+            for (axis, interval, tol) in [(Axis::U, u_ivl, uv_tol_x), (Axis::V, v_ivl, uv_tol_y)] {
+                let c = coord(knot, axis);
+                if !(c < interval.min() + tol || c > interval.max() - tol) {
+                    continue;
+                }
+                // The first snap can change the slope on the other axis.
+                let handles = [
+                    *ctrl_poly.get(prev).ok_or_else(bad)?,
+                    knot,
+                    *ctrl_poly.get(next).ok_or_else(bad)?,
+                ];
+                let flatten =
+                    (c == interval.min() || c == interval.max() || runs_along(handles, axis))
+                        && !flattening_would_cusp(handles, axis, uv_domain, (uv_tol_x, uv_tol_y));
+                for i in [prev, next] {
+                    let p = ctrl_poly.get_mut(i).ok_or_else(bad)?;
+                    let old = coord(*p, axis);
+                    // A crossing keeps its tangent unless its handle lies outside.
+                    let new = if flatten {
+                        c
+                    } else {
+                        interval.clamp_value(old)
+                    };
+                    *p = with_coord(*p, axis, new);
+                    changed |= flatten || new != old;
+                }
             }
         }
 

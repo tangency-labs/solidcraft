@@ -1870,6 +1870,50 @@ mod tests {
         assert!(!v[0].knots().contains(&0.9999));
     }
 
+    /// The exact compatibility keeps every curve: two degree-1 polylines with a
+    /// corner at their close last knots 0.9999995 and 0.9999996, and a rational
+    /// quadratic (two quarter circles, a double knot at 0.5), get one degree and one
+    /// knot vector holding both close knots, and every point stays where it was.
+    #[test]
+    fn resolved_compatibility_keeps_close_knots_corners_and_weights() {
+        let corner = |last: f64| {
+            let pw = vec![
+                pt(0.0, 0.0, 0.0),
+                pt(0.5, 0.0, 0.0),
+                pt(1.0, 0.0, 0.0),
+                pt(1.0, 0.5, 0.0),
+            ];
+            Curve::new(pw, 1, vec![0.0, 0.0, 0.5, last, 1.0, 1.0]).unwrap()
+        };
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let arcs = Curve::new(
+            vec![
+                CPoint::new(1.0, 0.0, 0.0, 1.0),
+                CPoint::new(w, w, 0.0, w),
+                CPoint::new(0.0, 1.0, 0.0, 1.0),
+                CPoint::new(-w, w, 0.0, w),
+                CPoint::new(-1.0, 0.0, 0.0, 1.0),
+            ],
+            2,
+            vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let before = vec![corner(0.9999995), corner(0.9999996), arcs];
+        let mut v = before.clone();
+        make_compatible_exact(&mut v).unwrap();
+        let (a, b) = (0.9999995, 0.9999996);
+        let union = [0.0, 0.0, 0.0, 0.5, 0.5, a, a, b, b, 1.0, 1.0, 1.0];
+        for (c, was) in v.iter().zip(&before) {
+            assert_eq!((c.degree(), c.is_rational()), (2, true));
+            assert_eq!(c.knots().to_vec(), union);
+            for t in [0.25, 0.5, 0.75, a, 0.99999955, b, 0.99999999] {
+                let at = |c: &Curve| c.eval(t, Side::Left).unwrap();
+                let gap = (at(c) - at(was)).length();
+                assert!(gap < 1e-12, "{t}: {gap:e}");
+            }
+        }
+    }
+
     #[test]
     fn remove_degen_segs_single_segment_is_noop() {
         let c = Curve::new(

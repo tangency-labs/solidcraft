@@ -15661,18 +15661,147 @@ fn open_sloped_boss_end_refusals_name_the_interior_peak_that_fits() {
             blend(&ch, Blend::Chamfer, &e, &[1.0], &[], Corners::Filled).unwrap();
             assert!(ch.check(CheckLevel::All).unwrap().is_valid());
         } else {
-            assert_open_end_refusal_and_fit(
+            // T-7073: a chamfer's setback is held at every station, in the faces' tangent
+            // planes. On the top its rail reaches the top's edge along the slot (x = s0) where
+            // the ball touching the top on that edge and the cylinder holds a setback of `d`
+            // (`boss_slot_edge_setback`, solved here apart from the kernel). Along that edge
+            // the setback rises from 0 at the rim's ends to a peak of 1.06069 near y = 0
+            // (more than the in-plane 3 - s0 = 1.0). So sizes up to the peak build, the
+            // rail landing on the slot's edge where the bound puts it, and a size past it is
+            // refused naming a fit just under the peak (main refused from 0.832).
+            let (peak, _) = boss_slot_edge_peak(s0);
+            assert!(
+                (peak - 1.060_69).abs() < 1e-5,
+                "{label}: bound's peak {peak}"
+            );
+            // sizes main builds with its one offset (its fit 0.8325) still build
+            for d in [0.5, 0.8, 0.8325] {
+                let ch = base.copy().unwrap();
+                let e = solidcore_ops::pick::edges(&ch, &[p], 0.05)
+                    .unwrap()
+                    .expect("pick");
+                blend(&ch, Blend::Chamfer, &e, &[d], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{label} chamfer {d}, built on main: {e:?}"));
+                assert!(ch.check(CheckLevel::All).unwrap().is_valid(), "{label} {d}");
+            }
+            for d in [1.0, 1.03, 1.05] {
+                let ch = base.copy().unwrap();
+                let e = solidcore_ops::pick::edges(&ch, &[p], 0.05)
+                    .unwrap()
+                    .expect("pick");
+                blend(&ch, Blend::Chamfer, &e, &[d], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{label} chamfer {d}: {e:?}"));
+                assert!(ch.check(CheckLevel::All).unwrap().is_valid(), "{label} {d}");
+                // the picked edge is the rim from the slot at y < 0 round to (0, 3), where the
+                // rim's other edge (left sharp) goes on to the slot at y > 0: what is left of the
+                // top's edge along the slot's wall x = s0 runs from the rail's landing, the
+                // bound's lower root, to that sharp end at y = sqrt(9 - s0^2)
+                let order = ch.own_order();
+                let samples = ch.edge_samples(&order, &[0.0, 1.0]).unwrap();
+                let tan = 30_f64.to_radians().tan();
+                let mut inner: Vec<f64> = samples
+                    .iter()
+                    .filter(|e| {
+                        e.iter().all(|q| {
+                            (q[0] - s0).abs() < 1e-6 && (q[2] - 8.0 - q[1] * tan).abs() < 1e-6
+                        })
+                    })
+                    .flat_map(|e| [e[0][1], e[1][1]])
+                    .collect();
+                inner.sort_by(f64::total_cmp);
+                let want = [boss_slot_edge_landings(s0, d)[0], (9.0 - s0 * s0).sqrt()];
+                eprintln!("{label} {d}: slot edge left {inner:?}, bound {want:?}");
+                assert_eq!(inner.len(), 2, "{label} {d}: slot edge left {inner:?}");
+                for (got, want) in inner.iter().zip(want) {
+                    assert!((got - want).abs() < 1e-6, "{label} {d}: y {got} vs {want}");
+                }
+            }
+            let fit = assert_open_end_refusal_and_fit(
                 &label,
                 &base,
                 p,
                 Blend::Chamfer,
-                1.0,
+                1.2,
                 FitKind::Distance,
                 None,
                 true,
             );
+            eprintln!("{label}: fit {fit}, peak {peak}");
+            // the peak less the fit margin (a thousand of the rim's tolerances, 0.01 here),
+            // the peak found from 48 samples along the slot edge
+            assert!(
+                (peak - 0.01 - fit).abs() < 5e-4,
+                "{label}: fit {fit}, peak {peak}"
+            );
         }
     }
+}
+
+/// T-7073, apart from the kernel: on the sloped boss of
+/// [`open_sloped_boss_end_refusals_name_the_interior_peak_that_fits`] (cylinder r = 3 about z,
+/// top plane through (0, 0, 8) tilted 30 degrees about x, slot wall x = `s0`), the ball inside
+/// the boss touching the top at (s0, y) and the cylinder from inside: its radius `rho` by
+/// bisection on `|C_xy| = 3 - rho`, and the setback it holds in the tangent planes,
+/// `rho tan(phi / 2)`, `phi` the angle between its two feet's normals.
+fn boss_slot_edge_setback(s0: f64, y: f64) -> f64 {
+    let a = 30_f64.to_radians();
+    let n = [0.0, -a.sin(), a.cos()];
+    let p = [s0, y, 8.0 + y * a.tan()];
+    let centre = |rho: f64| [p[0] - rho * n[0], p[1] - rho * n[1], p[2] - rho * n[2]];
+    let gap = |rho: f64| {
+        let c = centre(rho);
+        c[0].hypot(c[1]) - (3.0 - rho)
+    };
+    let (mut lo, mut hi) = (1e-12, 3.0);
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if (gap(mid) > 0.0) == (gap(lo) > 0.0) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let rho = 0.5 * (lo + hi);
+    let c = centre(rho);
+    let h = c[0].hypot(c[1]);
+    let phi = (n[0] * c[0] / h + n[1] * c[1] / h).acos();
+    rho * (phi / 2.0).tan()
+}
+
+/// The peak of [`boss_slot_edge_setback`] along the slot edge (golden section) and where it is.
+fn boss_slot_edge_peak(s0: f64) -> (f64, f64) {
+    let end = (9.0 - s0 * s0).sqrt() - 1e-9;
+    let (mut lo, mut hi) = (-end, end);
+    let g = (5_f64.sqrt() - 1.0) / 2.0;
+    for _ in 0..200 {
+        let (c, d) = (hi - g * (hi - lo), lo + g * (hi - lo));
+        if boss_slot_edge_setback(s0, c) > boss_slot_edge_setback(s0, d) {
+            hi = d;
+        } else {
+            lo = c;
+        }
+    }
+    let y = 0.5 * (lo + hi);
+    (boss_slot_edge_setback(s0, y), y)
+}
+
+/// Where a chamfer of setback `d` (under the peak) lands on the slot edge: the y on each side
+/// of the peak where [`boss_slot_edge_setback`] is `d`, low first.
+fn boss_slot_edge_landings(s0: f64, d: f64) -> [f64; 2] {
+    let (_, top) = boss_slot_edge_peak(s0);
+    let end = (9.0 - s0 * s0).sqrt() - 1e-12;
+    [(-end, top), (top, end)].map(|(mut lo, mut hi)| {
+        let f = |y: f64| boss_slot_edge_setback(s0, y) - d;
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            if (f(mid) > 0.0) == (f(lo) > 0.0) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    })
 }
 
 /// SolidCraft #21938: frustum (r=6 to r=1, height 10) with a 25° sloped top at z = 9 and slot
@@ -30110,59 +30239,6 @@ fn a_pocket_rim_tangent_to_a_cavity_wall_is_blended_up_to_the_wall() {
     }
 }
 
-/// T-7369 (public test case): the body of T-7366 (a cavity's floor at z = 15, a pocket R12.5
-/// cut into it about (48.98, 82.5), its rim touching the foot of the cavity's wall y = 95 at
-/// (48.98, 95, 15)), and the wall's foot rounded: its two edges either side of the touch, a
-/// concave round. The two rounds' Join at the touch was refused (`RingEdgesShareNoFace`): the
-/// pocket's rim meets the chain there, and its floor touches itself.
-///
-/// Built as the part is drawn, the round runs along the wall as on the floor before the pocket
-/// was cut, and the pocket is cut through it: at depth s = 95 - y from the wall the round
-/// adds h(s) = r - sqrt(r^2 - (r - s)^2) of height along the foot's 90, less the pocket's chord
-/// 2 sqrt(R^2 - (y - 82.5)^2) there, integrated with s = r t^2 taking off the root at 0.
-#[test]
-fn a_cavity_walls_foot_rounded_past_a_pocket_touching_it_runs_on_across_the_pocket() {
-    all_fixes();
-    let text = include_str!("data/t7366_box_pocket_tangent_to_wall.json");
-    let record: Record = serde_json::from_str(text).unwrap();
-    let (rim, centre_y, run) = (12.5_f64, 82.5_f64, 90.0_f64);
-    let added = |r: f64| {
-        let n = 20_000;
-        let dt = 1.0 / f64::from(n);
-        let mut sum = 0.0;
-        for i in 0..=n {
-            let t = f64::from(i) * dt;
-            let s = r * t * t;
-            let weight = if i == 0 || i == n {
-                1.0
-            } else if i % 2 == 1 {
-                4.0
-            } else {
-                2.0
-            };
-            let h = r - (r * r - (r - s).powi(2)).max(0.0).sqrt();
-            let y = 95.0 - s;
-            let chord = 2.0 * (rim * rim - (y - centre_y).powi(2)).max(0.0).sqrt();
-            sum += weight * h * (run - chord) * 2.0 * r * t;
-        }
-        sum * dt / 3.0
-    };
-    for r in [0.5, 1.0, 1.5, 2.0] {
-        let (b, _) = Body::from_record(&record, true).unwrap();
-        let before = volume(&b);
-        let edges = [
-            nearest_edge(&b, [26.99221888018235, 95.0, 15.0]),
-            nearest_edge(&b, [71.99221888018235, 95.0, 15.0]),
-        ];
-        let made = blend(&b, Blend::Round, &edges, &[r, r], &[], Corners::Filled)
-            .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
-        assert_eq!(made.dropped, [false, false], "r {r}");
-        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
-        let (got, want) = (volume(&b) - before, added(r));
-        assert!(rel(got, want) < 1e-9, "r {r}: {got} vs {want}");
-    }
-}
-
 fn round_slot_floor(r: f64, reverse: bool) -> Body {
     round_slot_floor_selection(r, |_, edges| {
         if reverse {
@@ -30181,6 +30257,17 @@ fn round_slot_at(
     r: f64,
     select: impl FnOnce(&Body, &mut Vec<usize>),
 ) -> Body {
+    let (cut, mut edges) = slot_floor_chain(floor, nose_radius);
+    select(&cut, &mut edges);
+    let made = blend(&cut, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+    assert_eq!(made.dropped, vec![false; edges.len()]);
+    assert!(cut.check(CheckLevel::All).unwrap().is_valid());
+    cut
+}
+
+/// The slot cut through a rounded floor, and the six edges of its
+/// floor's tangent chain, in chain order.
+fn slot_floor_chain(floor: f64, nose_radius: f64) -> (Body, Vec<usize>) {
     use solidcore_ops::{boolean::boolean, BooleanOp};
     let block = make_box([-20., 10., 0.], [40., 20., 11.]).unwrap();
     let pocket = make_box([-21., 9., 5.], [42., 16., 12.]).unwrap();
@@ -30221,26 +30308,38 @@ fn round_slot_at(
     let rise = 0.2 * nose_radius;
     let y = 25. - floor + (floor.powi(2) - (floor - rise).powi(2)).sqrt();
     let picks = [-0.6 * nose_radius, 0.6 * nose_radius].map(|x| edge_at(&cut, [x, y, 5. + rise]));
-    let mut edges = tangent_chain(&cut, None, &picks, &[], PI / 360.)
+    let edges = tangent_chain(&cut, None, &picks, &[], PI / 360.)
         .unwrap()
         .members;
     assert_eq!(edges.len(), 6);
-    select(&cut, &mut edges);
-    let made = blend(&cut, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
-    assert_eq!(made.dropped, vec![false; edges.len()]);
-    assert!(cut.check(CheckLevel::All).unwrap().is_valid());
-    cut
+    (cut, edges)
 }
+
+/// Where along each edge [`assert_same_slot_trims`] samples it.
+const SLOT_TRIM_STATIONS: [f64; 5] = [0., 0.25, 0.5, 0.75, 1.];
 
 fn assert_same_slot_trims(r: f64, first: Body, second: Body) {
     let samples = |body: Body| {
         let (_, order) = body.to_record().unwrap();
-        body.edge_samples(&order, &[0., 0.25, 0.5, 0.75, 1.])
-            .unwrap()
+        body.edge_samples(&order, &SLOT_TRIM_STATIONS).unwrap()
     };
-    let expected = samples(first);
-    let mut actual = samples(second);
-    assert_eq!(actual.len(), expected.len());
+    let (expected, actual) = (samples(first), samples(second));
+    match_slot_trims(&expected, &actual).unwrap_or_else(|why| panic!("R{r}: {why}"));
+}
+
+/// Pairs each expected edge with a distinct actual one through the same
+/// points at every station, either way round. An edge without a sample
+/// at every station (`edge_samples` leaves an unmeasured edge empty, and
+/// an empty list zips with anything) fails, never matches.
+fn match_slot_trims(expected: &[Vec<[f64; 3]>], actual: &[Vec<[f64; 3]>]) -> Result<(), String> {
+    let stations = SLOT_TRIM_STATIONS.len();
+    if let Some(curve) = expected.iter().chain(actual).find(|c| c.len() != stations) {
+        return Err(format!("incomplete edge samples {curve:?}"));
+    }
+    if actual.len() != expected.len() {
+        return Err(format!("{} edges, not {}", actual.len(), expected.len()));
+    }
+    let mut actual = actual.to_vec();
     for curve in expected {
         let matches = |a: &[f64; 3], b: &[f64; 3]| Vec3::from(*a).distance(Vec3::from(*b)) < 1e-8;
         let index = actual
@@ -30249,8 +30348,206 @@ fn assert_same_slot_trims(r: f64, first: Body, second: Body) {
                 curve.iter().zip(other).all(|(a, b)| matches(a, b))
                     || curve.iter().rev().zip(other).all(|(a, b)| matches(a, b))
             })
-            .unwrap_or_else(|| panic!("R{r}: missing edge through {curve:?}"));
+            .ok_or_else(|| format!("missing edge through {curve:?}"))?;
         actual.swap_remove(index);
+    }
+    Ok(())
+}
+
+/// #47: an unmeasured edge (an empty sample list) matched any trim, since
+/// an empty list zips with anything. Any list without five samples now
+/// fails. Control: complete samples match forward and reversed.
+#[test]
+fn the_slot_trim_matcher_needs_every_station() {
+    let line = |y: f64| -> Vec<[f64; 3]> { SLOT_TRIM_STATIONS.map(|t| [t, y, 0.]).to_vec() };
+    let (a, b) = (line(0.), line(1.));
+    let reversed: Vec<_> = b.iter().rev().copied().collect();
+    let complete = match_slot_trims(&[a.clone(), b.clone()], &[reversed, a.clone()]);
+    assert_eq!(complete, Ok(()));
+    assert!(match_slot_trims(&[a.clone()], &[b.clone()]).is_err());
+    let unmeasured = match_slot_trims(&[a.clone(), vec![]], &[vec![], b.clone()]);
+    assert!(unmeasured.is_err());
+    for n in [0, 1, 4, 6] {
+        let short: Vec<_> = a.iter().copied().cycle().take(n).collect();
+        let alone = match_slot_trims(&[short.clone()], &[short.clone()]);
+        let against = match_slot_trims(&[a.clone()], &[short]);
+        assert!(alone.is_err() && against.is_err(), "{n}");
+    }
+}
+
+/// The cross-section of a pick of [`blend_per_edge`].
+type Section = solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
+
+/// `cut` with its edges `picks` (by index) blended in one call of the
+/// kernel's per-edge entry on its in-memory copy ([`kernel_clone`]), each
+/// at its size and section, read back.
+fn blend_per_edge(cut: &Body, picks: &[(usize, f64, Section)]) -> Body {
+    use solidcore::blend::fillet_executive::api::fillet_edges_per_edge;
+    let (mut k, mut b) = kernel_clone(cut);
+    let edges: Vec<EdgeId> = picks.iter().map(|&(i, ..)| b.edge_list()[i]).collect();
+    let sizes: Vec<f64> = picks.iter().map(|p| p.1).collect();
+    let sections: Vec<_> = picks.iter().map(|p| p.2).collect();
+    fillet_edges_per_edge(&mut k, &mut b, &edges, &sizes, &sections, 1, 1.0).unwrap();
+    let store = AttributeStore::default();
+    let records = NotifyRecords::new();
+    let env = FromBrepEnv {
+        attributes: &store,
+        key_of: &loopuse::notify_ref,
+        records: &records,
+        curve_key: &|_: EdgeId| ObjectKey(0),
+        uv_curve_key: &|_: EdgeuseId| ObjectKey(0),
+        surface_key: &|_: FaceId| ObjectKey(0),
+    };
+    Body::from_smb(
+        write_brep_to_file(&k, Some(&b), &env, false).unwrap(),
+        false,
+    )
+    .unwrap()
+}
+
+/// #42: a disjoint linear chamfer in the same per-edge call leaves the
+/// floor chain's trace order canonical. The chain picked shuffled, with
+/// the chamfer first, has the trims of the chain picked in order with the
+/// chamfer last (`fillet_edges_per_edge`, as SolidCraft's mixed picks).
+#[test]
+fn a_tangent_grid_round_keeps_its_trims_beside_a_disjoint_chamfer() {
+    all_fixes();
+    let (cut, chain) = slot_floor_chain(5., 4.);
+    // The front bottom edge, far from the slot and its floor.
+    let chamfer = (edge_at(&cut, [0., 10., 0.]), 1., Section::Linear);
+    for r in [0.010, 0.099005, 0.0991] {
+        let rounds = |order: [usize; 6]| order.map(|i| (chain[i], r, Section::Circular));
+        let ordered = [rounds([0, 1, 2, 3, 4, 5]).as_slice(), &[chamfer]].concat();
+        let shuffled = [&[chamfer][..], &rounds([5, 3, 1, 0, 4, 2])].concat();
+        let first = blend_per_edge(&cut, &ordered);
+        let second = blend_per_edge(&cut, &shuffled);
+        for body in [&first, &second] {
+            assert!(body.check(CheckLevel::All).unwrap().is_valid(), "R{r}");
+        }
+        assert_same_slot_trims(r, first, second);
+    }
+}
+
+/// The two halves of [`a_tangent_grid_round_keeps_its_trims_beside_a_disjoint_chamfer`],
+/// each alone through the same per-edge entry: the chamfer of the front bottom edge (a
+/// valid pick of its own, far from the slot), and the floor chain with its sections listed
+/// per edge (one generator each, as beside the chamfer) in order and shuffled. Each builds
+/// a valid body, and the chain's trims do not depend on its pick order, so a failure of the
+/// mixed call is neither pick's own nor the entry's.
+#[test]
+fn a_disjoint_chamfer_and_the_grid_chain_each_build_alone_per_edge() {
+    all_fixes();
+    let (cut, chain) = slot_floor_chain(5., 4.);
+    let chamfer = blend_per_edge(&cut, &[(edge_at(&cut, [0., 10., 0.]), 1., Section::Linear)]);
+    assert!(chamfer.check(CheckLevel::All).unwrap().is_valid());
+    for r in [0.010, 0.099005, 0.0991] {
+        let rounds = |order: [usize; 6]| order.map(|i| (chain[i], r, Section::Circular));
+        let first = blend_per_edge(&cut, &rounds([0, 1, 2, 3, 4, 5]));
+        let second = blend_per_edge(&cut, &rounds([5, 3, 1, 0, 4, 2]));
+        for body in [&first, &second] {
+            assert!(body.check(CheckLevel::All).unwrap().is_valid(), "R{r}");
+        }
+        assert_same_slot_trims(r, first, second);
+    }
+}
+
+/// #42's mixed call against its two halves alone on the same cut, at R0.099005: two pick
+/// orders of the mixed call agree when both lose a cut, this does not. Each cut takes out
+/// its witness wherever it is made and nowhere else: 0.01 off both faces of the slot nose's
+/// edge on the wall (the round's surface passes 0.041 from it), 0.1 off both faces of the
+/// front bottom edge (the chamfer's plane, set back 1, passes 0.71). Controls past both
+/// reaches stay. Each region's edges in the mixed call are its own operation's alone, and
+/// the other operation leaves them as cut (the control that the two share no face), so the
+/// faces, edges, vertices and volume each takes add up.
+#[test]
+fn a_disjoint_chamfer_and_the_grid_round_both_survive_their_mixed_call() {
+    use solidcore_ops::PointClass::{Inside, Outside};
+    type Samples = [Vec<[f64; 3]>];
+    // Where each cut is, by an edge's middle sample: by the front bottom edge, or in the slot.
+    fn by_chamfer(p: &[f64; 3]) -> bool {
+        p[1] < 12. && p[2] < 2.
+    }
+    fn by_slot(p: &[f64; 3]) -> bool {
+        p[0].abs() < 6. && p[1] > 15. && p[2] > 4.
+    }
+    // An edge without every sample is in every region, so the match refuses it.
+    fn region(edges: &Samples, near: fn(&[f64; 3]) -> bool) -> Vec<Vec<[f64; 3]>> {
+        let stations = SLOT_TRIM_STATIONS.len();
+        edges
+            .iter()
+            .filter(|e| e.len() != stations || near(&e[2]))
+            .cloned()
+            .collect()
+    }
+    all_fixes();
+    let r = 0.099005;
+    let (cut, chain) = slot_floor_chain(5., 4.);
+    let chamfer = (edge_at(&cut, [0., 10., 0.]), 1., Section::Linear);
+    let rounds: Vec<_> = chain.iter().map(|&e| (e, r, Section::Circular)).collect();
+    let mixed = blend_per_edge(&cut, &[rounds.as_slice(), &[chamfer]].concat());
+    let chamfered = blend_per_edge(&cut, &[chamfer]);
+    let rounded = blend_per_edge(&cut, &rounds);
+    for body in [&chamfered, &rounded, &mixed] {
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    }
+    let bodies = [&cut, &chamfered, &rounded, &mixed];
+    let samples = |body: &Body| {
+        let (_, order) = body.to_record().unwrap();
+        body.edge_samples(&order, &SLOT_TRIM_STATIONS).unwrap()
+    };
+    let [at_cut, at_chamfered, at_rounded, at_mixed] = bodies.map(samples);
+    let made_alone = |name: &str, near: fn(&[f64; 3]) -> bool, alone: &Samples, other: &Samples| {
+        let made = region(&at_mixed, near);
+        match_slot_trims(&region(alone, near), &made)
+            .unwrap_or_else(|why| panic!("{name}, mixed against alone: {why}"));
+        let unmade = region(&at_cut, near);
+        assert!(match_slot_trims(&unmade, &made).is_err(), "{name}: as cut");
+        match_slot_trims(&unmade, &region(other, near))
+            .unwrap_or_else(|why| panic!("{name}, moved by the other alone: {why}"));
+    };
+    made_alone("chamfer", by_chamfer, &at_chamfered, &at_rounded);
+    made_alone("slot", by_slot, &at_rounded, &at_chamfered);
+    let [cut_n, chamfered_n, rounded_n, mixed_n] = bodies.map(|b| b.counts().unwrap());
+    assert!(
+        (0..3).all(|i| mixed_n[i] + cut_n[i] == chamfered_n[i] + rounded_n[i]),
+        "{cut_n:?} {chamfered_n:?} {rounded_n:?} {mixed_n:?}"
+    );
+    let [v_cut, v_chamfered, v_rounded, v_mixed] = bodies.map(volume);
+    // four volumes, each at a relative 1e-8
+    let noise = 1e-7 * v_cut;
+    let (chamfer_takes, round_takes) = (v_cut - v_chamfered, v_cut - v_rounded);
+    assert!(
+        chamfer_takes > 4. * noise && round_takes > 4. * noise,
+        "{chamfer_takes} {round_takes}"
+    );
+    let both = v_cut - v_mixed;
+    assert!(
+        (both - chamfer_takes - round_takes).abs() < noise,
+        "{both} vs {chamfer_takes} + {round_takes}"
+    );
+    // Classified last: a classification may add trim curves to the body it reads.
+    let chamfer_witness = [0., 10.1, 0.1];
+    let round_witnesses = [[-4.01, 25.01, 10.5], [4.01, 25.01, 10.5]];
+    let controls = [[0., 10.2, 2.], [-4.2, 25.2, 10.5], [4.2, 25.2, 10.5]];
+    for (name, body, has_chamfer, has_round) in [
+        ("cut", &cut, false, false),
+        ("chamfered", &chamfered, true, false),
+        ("rounded", &rounded, false, true),
+        ("mixed", &mixed, true, true),
+    ] {
+        let taken = |made: bool| if made { Outside } else { Inside };
+        let class = |p: [f64; 3]| body.classify_point(p).unwrap();
+        assert_eq!(
+            class(chamfer_witness),
+            taken(has_chamfer),
+            "{name}: chamfer witness"
+        );
+        for p in round_witnesses {
+            assert_eq!(class(p), taken(has_round), "{name}: round witness {p:?}");
+        }
+        for p in controls {
+            assert_eq!(class(p), Inside, "{name}: control {p:?}");
+        }
     }
 }
 
@@ -30511,5 +30808,191 @@ fn a_tangent_grid_round_crosses_the_edge_after_passing_the_vertex() {
         assert!(read.check(CheckLevel::All).unwrap().is_valid());
         let reversed = round_slot_at(floor, nose, r, |_, edges| edges.reverse());
         assert_same_slot_trims(r, body, reversed);
+    }
+}
+
+/// T-7369 (public test case): the body of T-7366 (a cavity's floor at z = 15, a pocket R12.5
+/// cut into it about (48.98, 82.5), its rim touching the foot of the cavity's wall y = 95 at
+/// (48.98, 95, 15)), and the wall's foot rounded: its two edges either side of the touch, a
+/// concave round. The two rounds' Join at the touch was refused (`RingEdgesShareNoFace`): the
+/// pocket's rim meets the chain there, and its floor touches itself.
+///
+/// Built as the part is drawn, the round runs along the wall as on the floor before the pocket
+/// was cut, and the pocket is cut through it: at depth s = 95 - y from the wall the round
+/// adds h(s) = r - sqrt(r^2 - (r - s)^2) of height along the foot's 90, less the pocket's chord
+/// 2 sqrt(R^2 - (y - 82.5)^2) there, integrated with s = r t^2 taking off the root at 0.
+#[test]
+fn a_cavity_walls_foot_rounded_past_a_pocket_touching_it_runs_on_across_the_pocket() {
+    all_fixes();
+    let text = include_str!("data/t7366_box_pocket_tangent_to_wall.json");
+    let record: Record = serde_json::from_str(text).unwrap();
+    let (rim, centre_y, run) = (12.5_f64, 82.5_f64, 90.0_f64);
+    let added = |r: f64| {
+        let n = 20_000;
+        let dt = 1.0 / f64::from(n);
+        let mut sum = 0.0;
+        for i in 0..=n {
+            let t = f64::from(i) * dt;
+            let s = r * t * t;
+            let weight = if i == 0 || i == n {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            let h = r - (r * r - (r - s).powi(2)).max(0.0).sqrt();
+            let y = 95.0 - s;
+            let chord = 2.0 * (rim * rim - (y - centre_y).powi(2)).max(0.0).sqrt();
+            sum += weight * h * (run - chord) * 2.0 * r * t;
+        }
+        sum * dt / 3.0
+    };
+    for r in [0.5, 1.0, 1.5, 2.0] {
+        let (b, _) = Body::from_record(&record, true).unwrap();
+        let before = volume(&b);
+        let edges = [
+            nearest_edge(&b, [26.99221888018235, 95.0, 15.0]),
+            nearest_edge(&b, [71.99221888018235, 95.0, 15.0]),
+        ];
+        let made = blend(&b, Blend::Round, &edges, &[r, r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        assert_eq!(made.dropped, [false, false], "r {r}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        let (got, want) = (volume(&b) - before, added(r));
+        assert!(rel(got, want) < 1e-9, "r {r}: {got} vs {want}");
+    }
+}
+
+/// T-7073: the block of [`an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere`],
+/// its rim chamfered by `chamfer`, and the setbacks measured from 19 stations along the rim
+/// (clear of its ends) to the contact lines: `(low, high)` on the top, then on the cylinder.
+fn leaning_rim_setbacks(chamfer: impl Fn(&Body, usize)) -> ([f64; 2], [f64; 2]) {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    let block = make_box([-20.0, -20.0, -10.0], [40.0, 40.0, 10.0]).unwrap();
+    let cutter = make_cylinder([0.0, 20.0, -30.0], 8.0, 60.0).unwrap();
+    cutter.transform(&turn_about(1, 30.0)).unwrap();
+    let body = boolean(block, cutter, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let rim = edge_at(&body, [0.0, 12.0, 0.0]);
+    // the rim before the chamfer: stations along it, clear of its ends
+    let (k0, before) = kernel_copy(&body);
+    let rim_id = before.edge_list()[rim];
+    let curve = edge::evaluation_curve(&before, rim_id).unwrap().unwrap();
+    let ivl = before.edge(rim_id).unwrap().interval;
+    let stations: Vec<Vec3> = (1..20)
+        .map(|i| {
+            curve
+                .evaluate_point(&k0, ivl.evaluate(f64::from(i) / 20.0))
+                .unwrap()
+        })
+        .collect();
+    chamfer(&body, rim);
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    let (k, after) = kernel_copy(&body);
+    let order = body.own_order();
+    let samples = body.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+    // the cylinder's axis: through (0, 20, 0) along (sin 30, 0, cos 30)
+    let axis = Vec3::new(0.5, 0.0, 3f64.sqrt() / 2.0);
+    let off_axis = |p: [f64; 3]| {
+        let v = Vec3::new(p[0], p[1] - 20.0, p[2]);
+        (v - axis * v.dot(axis)).length()
+    };
+    // the contact lines: edges on the top (z = 0) and on the cylinder below it, not on the
+    // block's side face y = 20
+    let on_top: Vec<usize> = (0..samples.len())
+        .filter(|&i| {
+            samples[i].iter().all(|p| p[2].abs() < 1e-7)
+                && samples[i][1][1] < 19.9
+                && samples[i][1][0].abs() < 19.9
+                && samples[i][1][1] > -19.9
+        })
+        .collect();
+    let on_wall: Vec<usize> = (0..samples.len())
+        .filter(|&i| {
+            // on the cylinder to its tolerance (a rail is fitted within it)
+            samples[i].iter().all(|p| (off_axis(*p) - 8.0).abs() < 1e-6)
+                && samples[i][1][2] < -1e-3
+                && samples[i][1][2] > -9.0
+        })
+        .collect();
+    let nearest = |ids: &[usize], p: Vec3| -> f64 {
+        ids.iter()
+            .map(|&i| {
+                edge_closest_point(&k, &after, after.edge_list()[i], p)
+                    .unwrap()
+                    .closest
+                    .distance
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    let mut top = [f64::INFINITY, f64::NEG_INFINITY];
+    let mut wall = [f64::INFINITY, f64::NEG_INFINITY];
+    for &p in &stations {
+        let t = nearest(&on_top, p);
+        let w = nearest(&on_wall, p);
+        top = [top[0].min(t), top[1].max(t)];
+        wall = [wall[0].min(w), wall[1].max(w)];
+    }
+    (top, wall)
+}
+
+/// T-7073: an equal chamfer on an open edge whose wedge varies holds its setback at every
+/// station, not one offset measured at the edge's middle. A 40 mm block, its top at z = 0, cut
+/// by a cylinder of radius 8 whose axis passes through (0, 20, 0) on the block's side face and
+/// leans 30 degrees about y: the top's rim is half an ellipse, open, from (-9.24, 20) to (9.24,
+/// 20) on the side face, and the wedge between the top and the cylinder's wall runs from 60 to
+/// 120 degrees along it. Chamfered 1, the contact lines on the top and on the cylinder lie 1 from
+/// the rim all along it, to within the cylinder's second-order bend in the section. With one
+/// offset for the edge, the setback ran with the wedge (0.58 to 1.72 on the top).
+#[test]
+fn an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere() {
+    let (top, wall) = leaning_rim_setbacks(|body, rim| {
+        blend(body, Blend::Chamfer, &[rim], &[1.0], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("the chamfer does not build: {e:?}"));
+    });
+    // The station solve holds the setback in the faces' tangent planes at the feet; where the
+    // cylinder bends in the section that is off the chord by second order, at most `d^2 / 2R` =
+    // 1/16.
+    let bend = 1.0 / (2.0 * 8.0);
+    for (what, [low, high]) in [("top", top), ("wall", wall)] {
+        assert!(
+            (low - 1.0).abs() < bend && (high - 1.0).abs() < bend,
+            "setback on the {what} {low} to {high}"
+        );
+    }
+}
+
+/// T-7073: as [`an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere`], with
+/// the chamfer by two distances, 1 on the top (the face facing up) and 0.75 on the cylinder: each
+/// contact line keeps its own setback all along the rim, to within the cylinder's second-order
+/// bend over the wall's setback (`0.75^2 / (2 * 8)`). The wedge stays above 60
+/// degrees, where both offsets are positive (`0.75 > cos 60`).
+#[test]
+fn an_open_edge_whose_wedge_varies_keeps_both_its_chamfer_setbacks_everywhere() {
+    let (top, wall) = leaning_rim_setbacks(|body, rim| {
+        chamfer_sides_facing(
+            body,
+            &[rim],
+            1.0,
+            ChamferSecond::Distance(0.75),
+            [0.0, 0.0, 1.0],
+        )
+        .unwrap_or_else(|e| panic!("the chamfer does not build: {e:?}"));
+    });
+    // The station solve holds both setbacks in the faces' tangent planes at the feet; the
+    // cylinder's tangent plane at its foot leaves its section by second order over the wall's
+    // setback, at most `0.75^2 / 2R`, and the edge those tangent planes meet in moves by as
+    // much, so both contact lines are within it of their setbacks from the rim.
+    let bend = 0.75 * 0.75 / (2.0 * 8.0);
+    for (what, [low, high], want) in [("top", top, 1.0), ("wall", wall, 0.75)] {
+        assert!(
+            (low - want).abs() < bend && (high - want).abs() < bend,
+            "setback on the {what} {low} to {high}, {want} asked"
+        );
     }
 }
