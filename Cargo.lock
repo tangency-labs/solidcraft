@@ -7283,6 +7283,7 @@ dependencies = [
  "trash",
  "unicode-normalization",
  "unicode-properties",
+ "web-time",
  "zip",
 ]
 
