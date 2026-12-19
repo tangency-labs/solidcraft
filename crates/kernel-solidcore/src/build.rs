@@ -42,8 +42,11 @@ pub(crate) fn oriented_outer(r: &Region2) -> Result<Loop2> {
     Ok(oriented(r)?.map_loops(|l| l.merged_lines(continues_straight)).outer.lp)
 }
 
+/// A profile the kernel can build on: an area above the square of the kernel's zone tolerance (a
+/// square no wider than the tolerance has none it can tell from a point), and finite numbers.
 pub(crate) fn region_ok(r: &Region2) -> Result<()> {
-    if r.area().abs() < 1e-9 {
+    let tol = solidcore_ops::sweep::zone_tolerance().map_err(|e| KernelError::Failed(format!("profile area: zone tolerance: {e}")))?;
+    if r.area().abs() <= tol * tol {
         return Err(KernelError::Invalid("profile has no area".into()));
     }
     if !std::iter::once(&r.outer).chain(&r.holes).flat_map(|l| &l.segs).all(seg_ok) {
