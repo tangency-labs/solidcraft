@@ -3794,13 +3794,11 @@ impl CacheEntry {
         if let Some(k) = &kept.0 {
             k.put(self.key, &self.whole, self.bytes);
         }
-        if !self.cache_whole {
-            return;
-        }
-        let whole = self.whole.with(detach_state_for_cache(&self.whole.state));
+        // Every feature's change is kept, also between a resumed pass's whole states: an edit
+        // that restores an earlier model takes it back instead of building the feature again.
+        let whole = self.cache_whole.then(|| self.whole.with(detach_state_for_cache(&self.whole.state)));
         if let Ok(mut m) = cache.lock() {
-            let ms = whole.ms;
-            let pinned_bytes = m.ancestry.pinned(&whole.state);
+            let ms = self.whole.ms;
             if let Some((k, change)) = self.change {
                 let bytes = change.state.retained_bytes();
                 if matches!(change.state, Change::Import(_)) && change.error.is_none() {
@@ -3809,6 +3807,10 @@ impl CacheEntry {
                     m.changes.put(k, change, bytes, ms);
                 }
             }
+            let Some(whole) = whole else {
+                return;
+            };
+            let pinned_bytes = m.ancestry.pinned(&whole.state);
             let total_bytes = self.bytes.saturating_add(pinned_bytes);
             // Never pin an un-detached multi-state ancestor chain past the cache budget:
             // `Store::put` keeps at least one entry, which would otherwise retain an entire
@@ -11919,12 +11921,17 @@ impl Model {
             }
         }
         let resumed_at = start;
+        // A resumed pass charges each whole state it caches for what that state holds beyond
+        // the last whole state retained (the tail's, then each checkpoint's), not beyond the
+        // feature before it: the features between two checkpoints cache no state of their own.
+        let mut charged_base = state.clone();
         let mut walked = 0;
         'pass: loop {
             if let Some(refused) = back.take() {
                 let s = refused.saved;
                 start = refused.index;
                 state = s.state;
+                charged_base = state.clone();
                 reserved = s.reserved;
                 out.truncate(s.out_len);
                 reuse = s.reuse;
@@ -12892,7 +12899,16 @@ impl Model {
                     // walk from an earlier state builds at most that many features again, instead
                     // of every command copying and measuring every body for the cache.
                     let cache_whole = !replayed && (resumed_at == 0 || i % RESUMED_CHECKPOINT == RESUMED_CHECKPOINT - 1);
-                    let bytes = if cache_whole || self.kept.0.is_some() { state.added_bytes(&before) } else { 0 };
+                    let bytes = if cache_whole && resumed_at > 0 {
+                        state.added_bytes(&charged_base)
+                    } else if cache_whole || self.kept.0.is_some() {
+                        state.added_bytes(&before)
+                    } else {
+                        0
+                    };
+                    if cache_whole {
+                        charged_base = state.clone();
+                    }
                     let entry = CacheEntry { key: key.whole, feature: f.id, bytes, cache_whole, whole, change };
                     // Held while a check before it, or its own, runs.
                     checks.store(i, entry, &self.cache, &self.kept);

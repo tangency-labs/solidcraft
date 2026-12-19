@@ -19628,6 +19628,27 @@ fn features_added_one_by_one_keep_a_whole_model_once_per_checkpoint() {
     }
 }
 
+/// #27041 review: a resumed pass keeps every feature's change, also between its whole models, so
+/// an edit that brings an earlier design back takes each box from the cache instead of building
+/// it again. 40 boxes added one by one keep 40 changes; the old store kept only the one at the
+/// checkpoint, as it returned before storing a change wherever it cached no whole model.
+#[test]
+fn features_added_one_by_one_keep_each_change_between_checkpoints() {
+    let mut doc = boxes("changes", 6, 5.0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let first = model.cache.lock().unwrap().changes.map.len();
+    for k in 6..46 {
+        let x = 20.0 * k as f64;
+        let b = serde_json::json!({"type": "box", "corner": [x, 0.0, 0.0], "length": "10", "width": "10", "height": "5", "operation": "new_body"});
+        doc.add_feature(serde_json::from_value(b).unwrap(), None).unwrap();
+        model.evaluate(&doc);
+        assert_eq!(model.last_walked, 1, "box {k}: only the new feature is walked");
+    }
+    let kept = model.cache.lock().unwrap().changes.map.len();
+    assert!(kept >= first + 40, "40 added boxes keep {} changes beyond the first evaluation's {first}", kept - first.min(kept));
+}
+
 /// #27041: what can change an earlier result is never skipped by resuming after it. A Through
 /// All cut whose distance names `later` before it exists keeps the positive side; once `later`
 /// is defined as -5 mm the cut takes the negative side, as a fresh evaluation does, so the
