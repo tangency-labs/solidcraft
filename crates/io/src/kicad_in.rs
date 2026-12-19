@@ -13,6 +13,7 @@
 use cad_geom::annotation;
 use cad_geom::det;
 use cad_geom::det::DetMath;
+use cad_geom::rigid::Rigid2;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1245,9 +1246,9 @@ fn parse_graphic(kind: &str, expr: &Expr<'_>, warnings: &mut Vec<String>) -> Opt
             (Some(a), Some(b)) => vec![a, [b[0], a[1]], b, [a[0], b[1]]],
             _ => return None,
         },
-        "gr_arc" => match (point_of(expr, "start"), point_of(expr, "mid"), point_of(expr, "end")) {
-            (Some(a), Some(m), Some(b)) => arc_points(a, m, b),
-            _ => return None,
+        "gr_arc" => match arc_through(expr, warnings) {
+            Some([a, m, b]) => arc_points(a, m, b),
+            None => return None,
         },
         "gr_circle" => match (point_of(expr, "center"), point_of(expr, "end")) {
             (Some(c), Some(e)) => circle_points(c, distance2(c, e)),
@@ -1267,10 +1268,32 @@ fn parse_graphic(kind: &str, expr: &Expr<'_>, warnings: &mut Vec<String>) -> Opt
     let closed = matches!(kind, "gr_circle" | "gr_poly" | "gr_rect" | "bezier") || filled;
     let circular = match kind {
         "gr_circle" => Some(vec![point_of(expr, "center")?, point_of(expr, "end")?]),
-        "gr_arc" => Some(vec![point_of(expr, "start")?, point_of(expr, "mid")?, point_of(expr, "end")?]),
+        "gr_arc" => arc_through(expr, warnings).map(|three| three.to_vec()),
         _ => None,
     };
     Some(KicadStroke { circular, layer, points, closed, filled, width })
+}
+
+/// An arc's start, middle and end points. KiCad 6 and later write `(start) (mid) (end)`. KiCad 5
+/// wrote `(start centre) (end first-point) (angle degrees)`: the arc runs from the point `end`
+/// names, round the centre `start` names, through `angle` degrees, which are clockwise as the
+/// board is drawn (so, in the file's Y-down numbers, the usual rotation by `angle`).
+fn arc_through(expr: &Expr<'_>, warnings: &mut Vec<String>) -> Option<[[f64; 2]; 3]> {
+    if let (Some(a), Some(m), Some(b)) = (point_of(expr, "start"), point_of(expr, "mid"), point_of(expr, "end")) {
+        return Some([a, m, b]);
+    }
+    let (centre, first) = (point_of(expr, "start")?, point_of(expr, "end")?);
+    let angle = field(expr, "angle").and_then(|e| numbers(e, 1).ok()).and_then(|n| n.first().copied())?;
+    if !(angle.is_finite() && angle.abs() > 1e-9 && angle.abs() < 360.0) {
+        warnings.push("skipped an arc whose angle is not between 0 and 360 degrees".into());
+        return None;
+    }
+    let (centre_at, first_at) = (Vec2::new(centre[0], centre[1]), Vec2::new(first[0], first[1]));
+    let turned = |degrees: f64| {
+        let at = centre_at + Rigid2::turn(degrees.to_radians()).vector(first_at - centre_at);
+        [at.x, at.y]
+    };
+    Some([first, turned(angle / 2.0), turned(angle)])
 }
 
 fn point_of(expr: &Expr<'_>, name: &str) -> Option<[f64; 2]> {
