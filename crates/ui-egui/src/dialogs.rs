@@ -13865,7 +13865,7 @@ fn cylinder_references_now(s: &Session, id: u64) -> Option<Vec<Value>> {
             }
             _ => None,
         };
-        let now = found.and_then(|c| Some(crate::selection::polyline_mid(st.body(&c.body)?.mesh().edges.get(c.edge)?)));
+        let now = found.and_then(|c| Some(crate::selection::polyline_mid(st.body(&c.body)?.mesh().edges.get(c.edge?)?)));
         return Some(vec![json!({"circle": pt3(now.unwrap_or(r.edge.0)), "offset": [o.x.to_string(), o.y.to_string()]})]);
     }
     let edges: Vec<(Vec3, Option<&str>)> = references.iter().enumerate().map(|(k, r)| (r.edge.0, f.edge_names.get(k).map(String::as_str))).collect();

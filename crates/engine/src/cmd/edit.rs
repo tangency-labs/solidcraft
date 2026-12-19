@@ -2458,7 +2458,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // New reference edges for a hole (#37), or reference edges re-sent: the names of the edges there now.
     if let (FeatureKind::Hole { references: a, position, .. }, FeatureKind::Hole { references: b, .. }) = (&nf.kind, &f.kind) {
-        let edges = |r: &[solidcraft_doc::HoleReference]| r.iter().map(|x| x.edge.0).collect::<Vec<_>>();
+        // An edge swapped for a datum of the design at the same point is a new reference too.
+        let edges = |r: &[solidcraft_doc::HoleReference]| r.iter().map(|x| (x.edge.0, x.datum)).collect::<Vec<_>>();
         if edges(a) != edges(b) || sets_path(set, "references") {
             if a.is_empty() {
                 nf.edge_names.clear();
@@ -2466,7 +2467,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(picks_past_marker(cmd, &f.name, "reference edges"));
             } else {
                 s.flush_deferred_edits();
-                nf.edge_names = solidcraft_doc::hole_reference::reference_edge_names(&s.model.state_before(id), position.0, &edges(a));
+                nf.edge_names = solidcraft_doc::hole_reference::reference_names(&s.model.state_before(id), position.0, a);
             }
         }
     }
@@ -2475,7 +2476,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if let (FeatureKind::Cylinder { references: a, base, .. }, FeatureKind::Cylinder { references: b, .. })
     | (FeatureKind::Cone { references: a, base, .. }, FeatureKind::Cone { references: b, .. }) = (&nf.kind, &f.kind)
     {
-        let edges = |r: &[solidcraft_doc::HoleReference]| r.iter().map(|x| x.edge.0).collect::<Vec<_>>();
+        let edges = |r: &[solidcraft_doc::HoleReference]| r.iter().map(|x| (x.edge.0, x.datum)).collect::<Vec<_>>();
         if edges(a) != edges(b) || sets_path(set, "references") {
             if a.is_empty() {
                 nf.edge_names.clear();

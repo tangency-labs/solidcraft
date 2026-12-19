@@ -5408,7 +5408,8 @@ pub struct Hardware {
 /// A Single hole's reference edge (#37): a point on a straight edge of the hole's face, and the
 /// distance of the hole's centre from that edge's line, in the face's plane. With `circle`, the
 /// edge is a circle or an arc instead (#18047): the centre goes on the circle's centre, moved by
-/// the offset, and `distance` is not used.
+/// the offset, and `distance` is not used. With `datum`, the reference is the design's origin or
+/// one of its axes instead of an edge (#33236), and `edge` holds the origin.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct HoleReference {
     pub edge: Position,
@@ -5416,6 +5417,34 @@ pub struct HoleReference {
     pub distance: Expr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub circle: Option<CircleOffset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datum: Option<HoleDatum>,
+}
+
+/// The design's own datums a hole (or a cylinder's base) can be placed from instead of an edge
+/// (#33236), so a part can be laid out about its origin without any geometry to measure from.
+/// The origin places the centre on it, as a reference circle does, moved by the reference's
+/// offset (with `circle`). An axis places it at the reference's distance from the axis's line,
+/// as a straight edge does. Both are taken onto the plane of the face the hole goes into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HoleDatum {
+    Origin,
+    X,
+    Y,
+    Z,
+}
+
+impl HoleDatum {
+    /// The axis's direction, `None` for the origin.
+    pub fn axis(self) -> Option<cad_values::Vec3> {
+        match self {
+            HoleDatum::Origin => None,
+            HoleDatum::X => Some(cad_values::Vec3::X),
+            HoleDatum::Y => Some(cad_values::Vec3::Y),
+            HoleDatum::Z => Some(cad_values::Vec3::Z),
+        }
+    }
 }
 
 /// How far a hole's centre (or a cylinder's base centre) sits from the centre of its reference

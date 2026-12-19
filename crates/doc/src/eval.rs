@@ -19604,18 +19604,22 @@ fn with_references(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature,
         && let Some(o) = &r.circle
     {
         let offset = [val(vals, &o.x, Kind::Length)?, val(vals, &o.y, Kind::Length)?];
+        // The design's origin (#33236) is placed from as a circle's centre is.
+        if r.datum == Some(crate::HoleDatum::Origin) {
+            return crate::hole_reference::origin_frame(st, at, dir)?.place(offset);
+        }
         let name = f.edge_names.first().map(String::as_str);
         return crate::hole_reference::circle_frame(st, at, dir, (r.edge.0, name), false)?.place(offset);
     }
-    if references.iter().any(|r| r.circle.is_some()) {
-        return Err(DocError::Invalid("a reference circle is the only reference".into()));
+    if references.iter().any(|r| r.circle.is_some() || r.datum == Some(crate::HoleDatum::Origin)) {
+        return Err(DocError::Invalid("a reference circle or the origin is the only reference".into()));
     }
     let mut distances = Vec::with_capacity(references.len());
     for r in references {
         distances.push(val(vals, &r.distance, Kind::Length)?);
     }
-    let edges: Vec<(Vec3, Option<&str>)> = references.iter().enumerate().map(|(i, r)| (r.edge.0, f.edge_names.get(i).map(String::as_str))).collect();
-    let frame = crate::hole_reference::reference_frame(st, at, dir, &edges, false)?;
+    let lines = crate::hole_reference::line_refs(references, &f.edge_names);
+    let frame = crate::hole_reference::reference_frame_with(st, at, dir, &lines, false)?;
     let centre = frame.place(at, &distances)?;
     if on_face && !crate::hole_reference::on_reference_face(st, &frame, centre) {
         return Err(DocError::Invalid("the reference distances put the hole's centre off its face".into()));

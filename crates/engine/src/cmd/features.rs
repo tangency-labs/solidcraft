@@ -181,7 +181,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "radius | diameter, height: expr; ",
             "base?: [x,y,z] (centre of the bottom: numbers in mm or length expressions; default: the origin); ",
             "axis?: X|Y|Z|[x,y,z] (default Z); ",
-            "references?: [{edge: [x,y,z] on a straight edge of the face it stands on, distance: expr}] (at most two, as solid.hole's: the base centre goes that far from each edge's line, in the face's plane, and follows the edges; with a numeric base only), or [{circle: [x,y,z], offset?: [x,y]}] (as solid.hole's: on the centre of a circle or arc edge square to the axis); ",
+            "references?: [{edge: [x,y,z] on a straight edge of the face it stands on, distance: expr}] (at most two, as solid.hole's: the base centre goes that far from each edge's line, in the face's plane, and follows the edges; with a numeric base only), or [{circle: [x,y,z], offset?: [x,y]}] (as solid.hole's: on the centre of a circle or arc edge square to the axis); the design's origin or axes stand in for edges as in solid.hole's; ",
             "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets?: [body], name?, body_name?",
         )),
     CommandSpec::new("solid.sphere", "Sphere", crate::checked!("solid.sphere", prim_sphere)).begins_edit()
@@ -378,7 +378,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "head_gap?: length (default 0.5 mm; an expression with parameters is kept, so the recess follows them); ",
             "depth? (default through all; measured from the snapped entry face by default, not from `position`: the face it enters, or for a sketch point inside a body the sketch plane; with measure_from: \"position\", from `position` itself along the hole's axis) | to?: [x,y,z] (To Object: drill to that face or point), or a plane or point the hole follows when it moves: {plane: XY|name} or a plane's name (drills to where the hole's axis meets it; a plane the hole runs along is refused), {construct_point: name} or a sketch point {sketch, point} (drills level with it, along the axis); ",
             "measure_from?: \"entry_face\" (default) | \"position\" (where `depth`, `cb_depth` start: the face the hole enters, or the explicit `position` along the axis, which may then lie above the face (the depths reach that much less far into the material) or inside the body (that much further), with `direction` given for a position off every face; a depth that would end at or above the entry face is refused; `thread_depth` still counts from the wall's entry; with `to` the hole ends at the To Object and cb_depth is still measured from position; among several bodies the entry is the nearest face the axis meets from the position; not with `references`); ",
-            "references?: [{edge: [x,y,z] on a straight edge of the face, distance: expr}] (at most two; the centre goes that far from each edge's line, in the face's plane, and follows the edges; with a numeric position only), or [{circle: [x,y,z] on a circle or arc edge, offset?: [x,y] lengths}] (the only reference: the centre goes on the circle's centre, put on the hole's face (the circle may lie at another height), moved X and Y square to its axis (X along world X projected, else world Y), and follows the edge); ",
+            "references?: [{edge: [x,y,z] on a straight edge of the face, distance: expr}] (at most two; the centre goes that far from each edge's line, in the face's plane, and follows the edges; with a numeric position only), or [{circle: [x,y,z] on a circle or arc edge, offset?: [x,y] lengths}] (the only reference: the centre goes on the circle's centre, put on the hole's face (the circle may lie at another height), moved X and Y square to its axis (X along world X projected, else world Y), and follows the edge); the design's origin and axes stand in for edges (#33236): {axis: \"x\"|\"y\"|\"z\", distance: expr} as a straight edge (the axis taken onto the face's plane; the distance grows toward the side of it the hole is on; not an axis square to the face), and [{origin: true, offset?: [x,y]}] as a circle centred on the origin (the only reference); ",
             "type?: simple|drilled|counterbore|countersink; ",
             "tip_angle?; ",
             "cb_diameter?, cb_depth? (measured from the same place as depth: the snapped entry face by default, `position` with measure_from), bridge?: length (counterbore: two 3D-printing bridge layers this thick below its floor, a slot along X then a square; e.g. 0.2 mm); ",
@@ -1507,8 +1507,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         ),
         // A hole's reference edges (#37) are edges of the body it is drilled into.
         FeatureKind::Hole { position, references, .. } if !references.is_empty() => {
-            let edges: Vec<Vec3> = references.iter().map(|r| r.edge.0).collect();
-            (Vec::new(), solidcraft_doc::hole_reference::reference_edge_names(&s.model.state(), position.0, &edges))
+            (Vec::new(), solidcraft_doc::hole_reference::reference_names(&s.model.state(), position.0, references))
         }
         // A cylinder's (#6380) or a cone's (#24230) reference edges are edges of the body it stands on.
         FeatureKind::Cylinder { base, references, .. } | FeatureKind::Cone { base, references, .. } if !references.is_empty() => {
@@ -8374,15 +8373,20 @@ fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleR
         for (v, e) in offset.iter_mut().zip([&o.x, &o.y]) {
             *v = built_length(s, e).map_err(|e| bad(cmd, format!("`references`: {e}")))?;
         }
-        let frame = solidcraft_doc::hole_reference::circle_frame(&st, at, dir, (r.edge.0, None), true).map_err(|e| bad(cmd, e.to_string()))?;
+        let frame = if r.datum == Some(solidcraft_doc::HoleDatum::Origin) {
+            solidcraft_doc::hole_reference::origin_frame(&st, at, dir)
+        } else {
+            solidcraft_doc::hole_reference::circle_frame(&st, at, dir, (r.edge.0, None), true)
+        }
+        .map_err(|e| bad(cmd, e.to_string()))?;
         return frame.place(offset).map_err(|e| bad(cmd, e.to_string()));
     }
     let mut distances = Vec::with_capacity(references.len());
     for r in references {
         distances.push(built_length(s, &r.distance).map_err(|e| bad(cmd, format!("`references`: {e}")))?);
     }
-    let edges: Vec<(Vec3, Option<&str>)> = references.iter().map(|r| (r.edge.0, None)).collect();
-    let frame = solidcraft_doc::hole_reference::reference_frame(&st, at, dir, &edges, true).map_err(|e| bad(cmd, e.to_string()))?;
+    let lines = solidcraft_doc::hole_reference::line_refs(references, &[]);
+    let frame = solidcraft_doc::hole_reference::reference_frame_with(&st, at, dir, &lines, true).map_err(|e| bad(cmd, e.to_string()))?;
     let centre = frame.place(at, &distances).map_err(|e| bad(cmd, e.to_string()))?;
     if !solidcraft_doc::hole_reference::on_reference_face(&st, &frame, centre) {
         let what = match cmd {
@@ -8406,11 +8410,39 @@ fn hole_reference_params(s: &Session, p: &Value, cmd: &str) -> Result<Vec<solidc
     }
     let mut out = Vec::with_capacity(list.len());
     for (i, r) in list.iter().enumerate() {
+        // The design's origin (#33236), `{origin: true, offset?: [x, y]}`, is taken as a circle
+        // centred on it; an axis, `{axis: "x"|"y"|"z", distance}`, as a straight edge. Both store
+        // the origin as their point.
+        let origin = match r.get("origin") {
+            None | Some(Value::Bool(false)) => false,
+            Some(Value::Bool(true)) => true,
+            Some(_) => return Err(bad(cmd, format!("`references[{i}].origin` must be true"))),
+        };
+        let datum = match r.get("axis") {
+            None => origin.then_some(solidcraft_doc::HoleDatum::Origin),
+            Some(_) if origin => return Err(bad(cmd, format!("`references[{i}]` gives both `origin` and `axis`: give one"))),
+            Some(v) => Some(match v.as_str().map(str::to_ascii_lowercase).as_deref() {
+                Some("x") => solidcraft_doc::HoleDatum::X,
+                Some("y") => solidcraft_doc::HoleDatum::Y,
+                Some("z") => solidcraft_doc::HoleDatum::Z,
+                _ => return Err(bad(cmd, format!("`references[{i}].axis` must be \"x\", \"y\" or \"z\""))),
+            }),
+        };
+        if datum.is_some() && (r.get("edge").is_some() || r.get("circle").is_some()) {
+            return Err(bad(cmd, format!("`references[{i}]` is the origin or an axis, so it takes no `edge` or `circle`")));
+        }
+        if datum.is_some_and(|d| d.axis().is_some()) && r.get("offset").is_some() {
+            return Err(bad(cmd, format!("`references[{i}]` is an axis: give its `distance`, not an `offset`")));
+        }
+        if origin && r.get("distance").is_some() {
+            return Err(bad(cmd, format!("`references[{i}]` is the origin: give its `offset`, not a `distance`")));
+        }
         // A reference circle (#18047): `{circle: [x, y, z], offset?: [x, y]}`, the only one.
-        if let Some(c) = r.get("circle") {
-            let edge = vec3(c).ok_or_else(|| bad(cmd, format!("`references[{i}].circle` must be a point [x, y, z] on a circle or arc edge")))?;
+        if let Some(edge) = if origin { Some(Some(Vec3::ZERO)) } else { r.get("circle").map(vec3) } {
+            let edge = edge.ok_or_else(|| bad(cmd, format!("`references[{i}].circle` must be a point [x, y, z] on a circle or arc edge")))?;
             if list.len() > 1 {
-                return Err(bad(cmd, "a reference circle is the only reference: give no other `references` with it"));
+                let what = if origin { "the origin" } else { "a reference circle" };
+                return Err(bad(cmd, format!("{what} is the only reference: give no other `references` with it")));
             }
             let zero = || Value::from(0);
             let offset = match r.get("offset") {
@@ -8432,16 +8464,20 @@ fn hole_reference_params(s: &Session, p: &Value, cmd: &str) -> Result<Vec<solidc
                 edge: Position(edge),
                 distance: "0".into(),
                 circle: Some(solidcraft_doc::CircleOffset { x, y }),
+                datum,
             });
             continue;
         }
-        let edge = r
-            .get("edge")
-            .and_then(vec3)
-            .ok_or_else(|| bad(cmd, format!("`references[{i}].edge` must be a point [x, y, z] on a straight edge of the face")))?;
+        let edge = match datum {
+            Some(_) => Vec3::ZERO,
+            None => r
+                .get("edge")
+                .and_then(vec3)
+                .ok_or_else(|| bad(cmd, format!("`references[{i}].edge` must be a point [x, y, z] on a straight edge of the face")))?,
+        };
         let distance = expr(r, "distance").ok_or_else(|| bad(cmd, format!("`references[{i}].distance` {}", expr_problem(r.get("distance")))))?;
         check_expr(s, &distance, Kind::Length, cmd, "references")?;
-        out.push(solidcraft_doc::HoleReference { edge: Position(edge), distance, circle: None });
+        out.push(solidcraft_doc::HoleReference { edge: Position(edge), distance, circle: None, datum });
     }
     Ok(out)
 }

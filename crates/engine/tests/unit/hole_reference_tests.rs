@@ -223,6 +223,76 @@ fn a_referenced_hole_is_copied_after_a_later_fillet_rounds_its_reference_edge() 
     }
 }
 
+/// #33236: a hole placed from the design's origin and axes, with no edge to measure from. The
+/// plate is not centred on the origin's foot, and grows toward +x with `len`, so a hole that
+/// followed an edge would move; these must stay where the origin and the axes put them.
+/// - the origin, offset (5, -3): the centre is at (5, -3) on the top, X along world X;
+/// - the Y and X axes at 12 and 7: at (12, 7) when picked on their +x, +y side, and at (-12, -7)
+///   when picked on the other side (the distance grows toward the side the hole is on);
+/// - an edge and an axis together: 5 mm from the plate's right edge, on the X axis.
+///
+/// Each reference's stored name is empty for a datum (found by what it is), and a saved design
+/// reopens with the same references and the same bore.
+#[test]
+fn a_hole_is_placed_from_the_designs_origin_and_axes() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "len", "expression": "50 mm"}));
+    run(&mut s, "solid.box", json!({"length": "len", "width": 40, "height": 10, "corner": [-20, -20, 0]}));
+    let at = |x: f64, y: f64, references: Value| json!({"position": [x, y, 10], "diameter": 5, "depth": 4, "references": references});
+    run(&mut s, "solid.hole", at(10.0, 8.0, json!([{"origin": true, "offset": [5, -3]}])));
+    let (position, refs) = hole(&s);
+    assert!(position.dist(Vec3::new(5.0, -3.0, 10.0)) < 1e-6, "on the origin moved by (5, -3), not {position:?}");
+    assert_eq!(refs[0].datum, Some(solidcraft_doc::HoleDatum::Origin));
+    bore_at(&s, 5.0, -3.0, 10.0);
+    run(&mut s, "solid.hole", at(10.0, 8.0, json!([{"axis": "y", "distance": 12}, {"axis": "x", "distance": "7 mm"}])));
+    assert!(hole(&s).0.dist(Vec3::new(12.0, 7.0, 10.0)) < 1e-6, "12 from the Y axis and 7 from the X axis: {:?}", hole(&s).0);
+    bore_at(&s, 12.0, 7.0, 10.0);
+    run(&mut s, "solid.hole", at(-10.0, -8.0, json!([{"axis": "y", "distance": 12}, {"axis": "x", "distance": 7}])));
+    assert!(hole(&s).0.dist(Vec3::new(-12.0, -7.0, 10.0)) < 1e-6, "on the side it was picked: {:?}", hole(&s).0);
+    bore_at(&s, -12.0, -7.0, 10.0);
+    // The right edge is at x = 30: 5 mm in from it, on the X axis.
+    run(&mut s, "solid.hole", at(10.0, 8.0, json!([{"edge": [30, 10, 10], "distance": 5}, {"axis": "X", "distance": 0}])));
+    assert!(hole(&s).0.dist(Vec3::new(25.0, 0.0, 10.0)) < 1e-6, "5 from the right edge, on the X axis: {:?}", hole(&s).0);
+    let last = s.doc.features.last().unwrap();
+    assert_eq!(last.edge_names.len(), 2);
+    assert!(!last.edge_names[0].is_empty() && last.edge_names[1].is_empty(), "the edge keeps its name, the axis has none: {:?}", last.edge_names);
+    // The plate grows toward +x: the datum holes stay, the edge's moves with the edge.
+    run(&mut s, "parameters.change", json!({"name": "len", "expression": "60 mm"}));
+    for f in &s.doc.features {
+        assert!(s.model.result(f.id).is_some_and(|r| r.error.is_none()), "{}: {:?}", f.name, s.model.result(f.id).map(|r| &r.error));
+    }
+    bore_at(&s, 5.0, -3.0, 10.0);
+    bore_at(&s, 12.0, 7.0, 10.0);
+    bore_at(&s, -12.0, -7.0, 10.0);
+    bore_at(&s, 35.0, 0.0, 10.0);
+    // Saved and reopened: the same references and bores.
+    let mut t = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    t.refresh();
+    assert_eq!(hole(&t).1, hole(&s).1);
+    bore_at(&t, 5.0, -3.0, 10.0);
+    bore_at(&t, 35.0, 0.0, 10.0);
+}
+
+/// #33236: what a datum reference cannot be. An axis square to the face (Z on the top) has no
+/// line on it; the origin is the only reference, as a circle is; an axis takes a distance and
+/// the origin an offset; a datum takes no edge; an unknown axis is named.
+#[test]
+fn a_datum_reference_that_cannot_place_a_hole_is_refused() {
+    let mut s = plate();
+    let refused = |s: &mut Session, references: Value, words: &str| match s.execute("solid.hole", &referenced(references.clone())) {
+        Err(e) => assert!(e.to_string().contains(words), "{references}: {e}"),
+        Ok(_) => panic!("{references} is refused"),
+    };
+    refused(&mut s, json!([{"axis": "z", "distance": 5}]), "square to the face");
+    refused(&mut s, json!([{"origin": true}, {"axis": "x", "distance": 5}]), "the origin is the only reference");
+    refused(&mut s, json!([{"axis": "x", "offset": [1, 2]}]), "give its `distance`");
+    refused(&mut s, json!([{"origin": true, "distance": 3}]), "give its `offset`");
+    refused(&mut s, json!([{"axis": "x", "edge": [0, 20, 10], "distance": 3}]), "takes no `edge`");
+    refused(&mut s, json!([{"axis": "w", "distance": 3}]), "must be \"x\", \"y\" or \"z\"");
+    refused(&mut s, json!([{"origin": true, "axis": "x"}]), "give one");
+    assert!(s.doc.features.iter().all(|f| !matches!(f.kind, FeatureKind::Hole { .. })), "nothing was added");
+}
+
 #[test]
 fn a_bad_reference_is_refused() {
     let mut s = plate();

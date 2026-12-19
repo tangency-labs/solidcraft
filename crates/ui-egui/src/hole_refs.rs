@@ -664,8 +664,9 @@ fn restore_circle(s: &Session, d: &mut Dialog, edge: Vec3, offset: &solidcraft_e
     let found = direction(s, d, at).and_then(|dir| circle_frame(&st, at, dir, (edge, name), false).ok());
     let sel = found.as_ref().and_then(|c| {
         let m = st.body(&c.body)?.mesh();
-        let point = crate::selection::polyline_mid(m.edges.get(c.edge)?);
-        Some(Sel::Edge { body: c.body.clone(), index: c.edge, point })
+        let index = c.edge?;
+        let point = crate::selection::polyline_mid(m.edges.get(index)?);
+        Some(Sel::Edge { body: c.body.clone(), index, point })
     });
     let sel = sel.or_else(|| nearest_edge(s, at, edge));
     let picked = match &sel {

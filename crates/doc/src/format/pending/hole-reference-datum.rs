@@ -1,0 +1,6 @@
+//! A hole's, cylinder's or cone's reference can be the design's origin or one of its axes
+//! (#33236): the reference saves `datum: "origin" | "x" | "y" | "z"` beside its point, which is
+//! then the origin. Older designs have no such reference and read as before. The last release
+//! warns about the newer format number; it reads such a reference as an edge at the origin, so a
+//! hole placed from an axis or the origin fails to place there, or follows an edge that happens
+//! to run through the origin.
