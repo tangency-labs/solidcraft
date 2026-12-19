@@ -7286,12 +7286,6 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if s.model.state().body(&body).is_none() {
         return Err(bad(cmd, format!("no body `{body}`")));
     }
-    // Preserve the saved geometry before evaluating an edit. A stored
-    // keep_name_at pick can lie in the clearance a new square split leaves.
-    let square_sheet_edges = match s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind) {
-        Some(FeatureKind::Split { body: previous, square_sheet_edges, .. }) if &body == previous => *square_sheet_edges,
-        _ => s.model.state().surface_sheets.iter().any(|sheet| sheet.body == body),
-    };
     let keep_name_at = opt_vec3(cmd, p, "keep_name_at")?.map(Position);
     let trim_piece = p.get("trim_piece").filter(|piece| !piece.is_null());
     if let Some(planes) = p.get("trim_planes").filter(|planes| !planes.is_null()) {
@@ -7343,7 +7337,6 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
             FeatureKind::Split {
                 body: BodyName(body),
                 plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
-                square_sheet_edges,
                 keep_name_at,
                 plane_trim: Some(solidcraft_doc::PlaneTrim { planes, keep_piece }),
                 tool: None,
@@ -7422,7 +7415,6 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
             FeatureKind::Split {
                 body: BodyName(body),
                 plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
-                square_sheet_edges,
                 keep_name_at,
                 plane_trim: None,
                 tool: None,
@@ -7526,7 +7518,6 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
             FeatureKind::Split {
                 body: BodyName(body),
                 plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
-                square_sheet_edges,
                 keep_name_at,
                 plane_trim: None,
                 tool: Some(solidcraft_doc::FaceAt { body: BodyName(tb), point: Position(point) }),
@@ -7549,7 +7540,6 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
         FeatureKind::Split {
             body: BodyName(body),
             plane,
-            square_sheet_edges,
             keep_name_at,
             plane_trim: None,
             tool: None,

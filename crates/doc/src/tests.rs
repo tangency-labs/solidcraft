@@ -4682,7 +4682,6 @@ fn split_body_plane_trim_selects_one_of_two_disconnected_pieces_on_the_same_side
             FeatureKind::Split {
                 body: "Body1".into(),
                 plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "5".into() },
-                square_sheet_edges: false,
                 keep_name_at: None,
                 plane_trim: None,
                 tool: None,

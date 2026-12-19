@@ -929,7 +929,6 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         FeatureKind::Split {
             body,
             plane,
-            square_sheet_edges: _,
             keep_name_at: _,
             plane_trim,
             tool,

@@ -2207,10 +2207,6 @@ pub enum FeatureKind {
     Split {
         body: BodyName,
         plane: PlaneRef,
-        /// A new plane split of sheet metal squares both pieces to the stock.
-        /// Older splits keep their original bevel, section faces and name picks.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        square_sheet_edges: bool,
         /// A point in the target body's own frame. The piece at the point keeps the body's name.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         keep_name_at: Option<Position>,

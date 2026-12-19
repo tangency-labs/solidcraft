@@ -5153,37 +5153,67 @@ fn split_body_sheet_keep_name_preserves_the_hole_on_reopen() {
     }
 }
 
-/// The original solid split keeps the section through both skins. Its saved
-/// point is inside the left-hand bevel and outside both new square blanks.
+/// Plane Trim still cuts through the solid, producing the bevel and the saved
+/// name a sheet split used to have. Pair that stale model with the original
+/// one-plane Split definition, which has no option for the edge treatment.
 #[test]
-fn split_body_sheet_legacy_bevel_and_name_pick_survive_open_and_redefine() {
+fn split_body_sheet_saved_bevel_rebuilds_square_and_keeps_the_named_blank() {
+    use solidcraft_doc::{Document, Model};
+
     let mut s = Session::default();
     base(&mut s, 100., 40.);
     let plane = |x| json!({"origin":[x,0,0],"normal":[1,0,1]});
-    let id = run(&mut s, "solid.split_body", json!({"body":"Body1","plane":plane(50)}))["feature"].as_u64().unwrap();
+    let trim = json!({"body":"Body1","trim_planes":[plane(50)],"keep_name_at":[5,20,1]});
+    let id = run(&mut s, "solid.split_body", trim)["feature"].as_u64().unwrap();
+    let left = s.model.state().body("Body1").unwrap().body.volume_at(0.02).unwrap();
+    assert!((left - 48.75 * 40. * 2.5).abs() < 1e-5);
+    let cache = s.model.saved(&s.doc).unwrap();
     let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     let feature = old["features"].as_array_mut().unwrap().last_mut().unwrap();
-    assert_eq!(feature.as_object_mut().unwrap().remove("square_sheet_edges"), Some(json!(true)));
-    feature["keep_name_at"] = json!(Vec3::new(49., 20., 0.25));
+    let trim = feature.as_object_mut().unwrap().remove("plane_trim").unwrap();
+    feature["plane"] = trim["planes"][0].clone();
+    let doc = Document::from_json(&old.to_string()).unwrap();
+    assert!(Model::adopt(&doc, &cache).is_err());
+    let mut rebuilt = Session::opened(doc, Some(&cache));
 
-    let mut legacy = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
     let check = |s: &Session, x: f64| {
         let state = s.model.state();
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        assert!(last_warning(s).contains("2.5 mm gap"), "{}", last_warning(s));
         assert_eq!(state.bodies.len(), 2);
-        let named = &state.body("Body1").unwrap().body;
-        let other = &state.body("Body1 (1)").unwrap().body;
-        // The left blank is x wide at z=0 and x - 2.5 wide at z=2.5.
-        let left = named.volume_at(0.02).unwrap();
-        assert!((left - (x - 1.25) * 40. * 2.5).abs() < 1e-5);
-        assert!((left + other.volume_at(0.02).unwrap() - 10_000.).abs() < 1e-5);
-        assert!(!last_warning(s).contains("mm gap"));
+        assert_eq!(state.surface_sheets.len(), 2);
+        for (name, width) in [("Body1", x - 2.5), ("Body1 (1)", 100. - x)] {
+            let volume = state.body(name).unwrap().body.volume_at(0.02).unwrap();
+            assert!((volume - width * 40. * 2.5).abs() < 1e-5, "{name}");
+            let sheet = state.surface_sheets.iter().find(|sh| sh.body == name).unwrap();
+            sheet.flat_matches_body().unwrap();
+            assert!((sheet.regions[0].area() - width * 40.).abs() < 1e-6);
+        }
     };
-    check(&legacy, 50.);
-    run(&mut legacy, "timeline.redefine", json!({"feature":id,"command":"solid.split_body","params":{"body":"Body1","plane":plane(51)}}));
-    check(&legacy, 51.);
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&legacy.doc.to_json()).unwrap());
+    check(&rebuilt, 50.);
+    let params = json!({"body":"Body1","plane":plane(51),"keep_name_at":[5,20,1]});
+    run(&mut rebuilt, "timeline.redefine", json!({"feature":id,"command":"solid.split_body","params":params}));
+    check(&rebuilt, 51.);
+    let saved = rebuilt.model.saved(&rebuilt.doc).unwrap();
+    let reopened = Session::opened(Document::from_json(&rebuilt.doc.to_json()).unwrap(), Some(&saved));
+    assert_eq!(reopened.model.last_recomputed, 0);
     check(&reopened, 51.);
+}
+
+/// A pick inside the old bevel can fall in the new clearance. Report it
+/// for correction instead of transferring the body name to the other side.
+#[test]
+fn split_body_sheet_saved_name_point_lost_to_clearance_needs_a_new_pick() {
+    let mut s = Session::default();
+    base(&mut s, 100., 40.);
+    run(&mut s, "solid.split_body", json!({"body":"Body1","plane":{"origin":[50,0,0],"normal":[1,0,1]}}));
+    let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let feature = old["features"].as_array_mut().unwrap().last_mut().unwrap();
+    feature["keep_name_at"] = json!(Vec3::new(49., 20., 0.25));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    let error = reopened.model.results.last().unwrap().error.as_deref().unwrap();
+    assert!(error.contains("outside every split piece"), "{error}");
+    assert_eq!(reopened.model.state().bodies.len(), 1);
 }
 
 /// A new split keeps both blanks when the normal points in the other direction.
