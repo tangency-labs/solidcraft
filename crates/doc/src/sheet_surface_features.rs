@@ -3849,6 +3849,8 @@ impl SurfaceSheet {
     /// is the one there.
     /// Where the cuts can't be read in the flat, nothing is taken: the edge is looked for in the
     /// outline as it is.
+    /// A stopgap: it goes when cuts across a tangent line move onto the panels' outlines (#34174,
+    /// step 2), so don't build anything new on it.
     pub fn take_cuts_into_panel_at(&mut self, p: Vec3) -> Option<usize> {
         if self.sheet.cuts.is_empty() {
             return None;
@@ -3923,6 +3925,9 @@ impl SurfaceSheet {
     /// when it was made, not what is added on its edge later, as a tab over it fills it (see
     /// `tab_on`). Refused where what it would give back lies on the flat of a panel or a bend
     /// that `before` has: that material would come back too.
+    /// A stopgap: it rewrites `Sheet.cuts` from the built flat, and it goes when cuts across a
+    /// tangent line move onto the panels' outlines (#34174, step 2), so don't build anything new
+    /// on it.
     pub fn give_back_cuts(&mut self, before: &SurfaceSheet, panels: &[usize]) -> Result<()> {
         if self.sheet.cuts.is_empty() || panels.is_empty() {
             return Ok(());
