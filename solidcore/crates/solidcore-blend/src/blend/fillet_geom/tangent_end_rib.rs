@@ -1039,21 +1039,41 @@ fn tangent_end_rib_with(
     // the exact rib point at t, from a guess; on the other end's side of the tangent end;
     // settled where both faces are enclosed (#17744, [`settled_point`]), upstream's point
     // where a face is not
+    // (`<= 0.0` fails the point; a NaN product keeps it, as upstream's test)
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    let on_other_ends_side = |a: f64| !((a - alpha0) * (alpha1 - alpha0) <= 0.0);
     let exact = |t: f64, alpha: f64, uv: Point2| -> Result<Option<(f64, Point2, Point3)>> {
         let sigma = sigma_at(t);
         let shift = standoff.map(|s| s.shift(t));
-        let Some(point) = tangent_end_rib_point(k, fillet, end, section, sigma, alpha, uv, shift)?
+        let Some(mut point) =
+            tangent_end_rib_point(k, fillet, end, section, sigma, alpha, uv, shift)?
         else {
             return Ok(None);
         };
+        // Not upstream (T-6526): near a tangent end the fillet surface and the end surface
+        // cross in two branches through it, one each side, and from a guess close to the end
+        // the solve can take the branch on the tangent end's far side. That point mirrored
+        // through the tangent end (in alpha and the end surface's uv) is the guess for the
+        // branch towards the other end.
+        if !on_other_ends_side(point.0) {
+            let (a, e, _) = point;
+            let mirrored = (
+                2.0 * alpha0 - a,
+                Point2::new(2.0 * end0.x - e.x, 2.0 * end0.y - e.y),
+            );
+            match tangent_end_rib_point(
+                k, fillet, end, section, sigma, mirrored.0, mirrored.1, shift,
+            )? {
+                Some(again) if on_other_ends_side(again.0) => point = again,
+                _ => return Ok(None),
+            }
+        }
         let found = if certified {
             settled_point(k, fillet, end, section, sigma, point, shift)?
         } else {
             point
         };
-        // (`<= 0.0` fails the point; a NaN product keeps it, as upstream's test)
-        #[allow(clippy::neg_cmp_op_on_partial_ord)]
-        Ok(Some(found).filter(|&(a, _, _)| !((a - alpha0) * (alpha1 - alpha0) <= 0.0)))
+        Ok(Some(found).filter(|&(a, _, _)| on_other_ends_side(a)))
     };
     let solve = |t: f64, alpha: f64, uv: Point2| solve_with(&exact, t, alpha, uv);
     let rib_newton = |t: f64, y: [f64; 3]| -> Result<Option<[f64; 3]>> {

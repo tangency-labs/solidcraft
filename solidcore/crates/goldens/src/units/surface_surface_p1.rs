@@ -1624,12 +1624,14 @@ mod tests {
     }
 
     /// The join of `find_uv_curve_ivl_in_domain` takes a neighbouring piece only where it lies
-    /// inside the domain by the same rule as the domain test, within `scaled_zero` (1.1e-11 for
-    /// the domain [0, 10]^2). The curve runs (5, 5), (10, 5), (10 + d, 9) over [0, 2], with the
-    /// split at the vertex x = 10 (t = 1) and the point asked for at t = 0.5: the neighbour
-    /// [1, 2] ends d outside. For d = 0 and d = `scaled_zero` it is inside, so the interval is
-    /// joined to [0, 2]; for d = 2 `scaled_zero` and d = 1e-9 its end is outside the domain by
-    /// more than the tolerance (d - `scaled_zero` > 0), so the piece stays alone, [0, 1].
+    /// inside the domain within the kernel's UV point tolerance, `EFF_ZERO_SQRT * (1 + |uv|)`,
+    /// the one its offset caller accepts the same curve with (#33275). The curve runs (5, 5),
+    /// (10, 5), (10 + d, 9) over [0, 2], with the split at the vertex x = 10 (t = 1) and the
+    /// point asked for at t = 0.5: the neighbour [1, 2] ends d outside, at |uv| = 10 + d, where
+    /// the tolerance is 1e-6 * (11 + d), just over 1.1e-5. For d up to 1e-6 (the domain's
+    /// `scaled_zero`, twice it, the 1e-9 that a trim's fitting noise reaches) it is inside, so
+    /// the interval is joined to [0, 2]; for d = 1e-4 and d = 1 its end is outside the domain
+    /// by more than the tolerance, so the piece stays alone, [0, 1].
     #[test]
     fn find_ivl_joins_a_neighbour_only_inside_the_domain_tolerance() {
         use solidcore::geom::extent2d::Extent2d;
@@ -1637,13 +1639,59 @@ mod tests {
         let dom = Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0);
         let sz = dom.scaled_zero();
         let k = Kernel::default();
-        for (d, joined) in [(0.0, true), (sz, true), (2.0 * sz, false), (1e-9, false)] {
+        for (d, joined) in
+            [(0.0, true), (sz, true), (2.0 * sz, true), (1e-9, true), (1e-6, true), (1e-4, false), (1.0, false)]
+        {
             let cpts = vec![[5.0, 5.0, 0.0, 1.0], [10.0, 5.0, 0.0, 1.0], [10.0 + d, 9.0, 0.0, 1.0]];
             let c = SmCurve::from(curve_of(&CrvIn { dim: 2, cpts, p: 1, u: vec![0.0, 0.0, 1.0, 2.0, 2.0] }).expect("curve"));
             let got = find_uv_curve_ivl_in_domain::<Handle>(&k, &c, &Extent1d::from_min_max(0.0, 2.0), 0.5, &dom)
                 .expect("interval");
             let want = if joined { 2.0 } else { 1.0 };
             assert_eq!((got.min(), got.max()), (0.0, want), "end {d} outside");
+        }
+    }
+
+    /// A trim that runs along a side of its face's domain keeps its whole length when it
+    /// strays outside by fitting noise (#33275). The trim runs along v = 1 of [0, 1]^2 through
+    /// (0, 1), (0.25, 1 + d), (0.5, 1), (0.75, 1 - d), (1, 1), over [0, 1], and is extended
+    /// to [-10, 11] as the offset extends its trims (G1G2, both ends). Its first half strays
+    /// d outside between the touches at t = 0 and t = 0.5, and the point asked for is the
+    /// midpoint, t = 0.5. For d = 1.5e-10, a fitted trim's wiggle, the first half lies inside
+    /// within the UV tolerance (1e-6 * (1 + |uv|), about 2e-6 here), so the interval is the
+    /// whole trim, [0, 1]: the extensions leave through u = 0 and u = 1 and are cut. It was
+    /// [0.5, 1], half the edge, and the offset then found a 15 mm gap at its corner. For
+    /// d = 1e-4 the first half leaves the domain, and the interval stays [0.5, 1].
+    #[test]
+    fn find_ivl_keeps_a_trim_along_a_side_that_strays_by_fitting_noise() {
+        use solidcore::geom::extent2d::Extent2d;
+        let dom = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let k = Kernel::default();
+        for (d, from) in [(1.5e-10, 0.0), (1e-4, 0.5)] {
+            let cpts = vec![
+                [0.0, 1.0, 0.0, 1.0],
+                [0.25, 1.0 + d, 0.0, 1.0],
+                [0.5, 1.0, 0.0, 1.0],
+                [0.75, 1.0 - d, 0.0, 1.0],
+                [1.0, 1.0, 0.0, 1.0],
+            ];
+            let trim = curve_of(&CrvIn { dim: 2, cpts, p: 1, u: vec![0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0] })
+                .expect("curve");
+            let ext = trim
+                .create_extended_curve(-10.0, ContinuityType::G1G2, true)
+                .expect("extension")
+                .expect("extended curve")
+                .create_extended_curve(11.0, ContinuityType::G1G2, true)
+                .expect("extension")
+                .expect("extended curve");
+            let ivl = ext.natural_interval();
+            let got = find_uv_curve_ivl_in_domain::<Handle>(&k, &SmCurve::from(ext), &ivl, 0.5, &dom)
+                .expect("interval");
+            assert!(
+                (got.min() - from).abs() < 1e-9 && (got.max() - 1.0).abs() < 1e-9,
+                "stray {d}: [{}, {}], want [{from}, 1]",
+                got.min(),
+                got.max()
+            );
         }
     }
 }
