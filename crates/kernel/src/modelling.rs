@@ -1055,6 +1055,25 @@ pub fn loft_to_point(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Body> {
     loft_to_point_with_rails(plane, lp, apex, &[], RailFit::Scale)
 }
 
+/// A loft through two or more closed planar `sections`, in order, closing at `apex` past the
+/// last (#15860): the sections matched as [`loft`] matches them, each wall through its piece of
+/// every section on to the apex.
+///
+/// # Errors
+/// As [`loft`] and [`loft_to_point`]: sections it cannot pair, an apex on the first section's
+/// plane, sections and the apex not apart from one another.
+pub fn loft_sections_to_point(sections: &[(Plane, Loop2)], apex: Vec3) -> Result<Body> {
+    let op = OpKind::Loft;
+    // the route's kernel is asked first, as for every loft, so a strict route refuses solidcore's
+    // answer and a fallback is counted (#34991 review)
+    if let Some(made) = crate::held_kernel::ask(op.name(), |k| k.loft_sections_to_point(sections, apex)) {
+        return made.and_then(adopt::made_from_nothing);
+    }
+    match which(op) {
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || solidcraft_kernel_solidcore::loft_sections_to_point(sections, apex)),
+    }
+}
+
 /// [`loft_to_point`] with a tangent tip: the solid closes in a dome instead of a point, its walls
 /// reaching the apex tangent to the plane through it parallel to `plane`.
 ///

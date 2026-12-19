@@ -258,6 +258,27 @@ pub(crate) fn loft_to_point_plan(plane: &Plane, lp: &Loop2, apex: Vec3) -> Resul
     Ok(crate::smlib_sweeps::pieces([&base]))
 }
 
+/// (#15860) A loft through the closed planar `sections`, in order, closing at `apex` past the
+/// last (a point section after them): the sections are matched as a plain loft matches them,
+/// and each wall runs through its piece of every section to the apex. The first section is the
+/// base, wound so its normal points away from the apex; the walls are named after its pieces.
+pub fn loft_sections_to_point(sections: &[(Plane, Loop2)], apex: Vec3) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "loft_sections_to_point");
+    let Some((plane, _)) = sections.first() else {
+        return Err(KernelError::Invalid("loft to a point: no section".into()));
+    };
+    if !apex.is_finite() || sections.iter().any(|(_, lp)| lp.segs.is_empty() || lp.segs.len() > 10_000) {
+        return Err(KernelError::Invalid("loft to a point: bad section or apex".into()));
+    }
+    apex_above(plane, apex)?;
+    let (mut pieces, first) = crate::build::loft_plan(sections)?;
+    if first != 0 {
+        // the plan runs from the section given last: back to the order given
+        pieces.reverse();
+    }
+    crate::smlib_sweeps::loft_sections_to_point(&pieces, apex)
+}
+
 /// [`loft_to_point`] following 1…[`crate::MAX_LOFT_RAILS`] guide `rails` (polylines from the loop
 /// to the apex), `fit` saying how one or two reshape the section on the way (#20985); three or more
 /// warp it onto them. Without rails, the plain loft to a point.
