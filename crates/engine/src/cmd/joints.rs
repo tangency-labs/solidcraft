@@ -325,13 +325,28 @@ fn reexpress(s: &mut Session) {
 fn reexpress_studies(s: &mut Session) {
     let changed = reexpressed_studies(&s.doc);
     if !changed.is_empty() {
-        let doc = s.doc_mut();
-        for (si, ki, points) in changed {
-            if let Some(key) = doc.assembly.studies.get_mut(si).and_then(|m| m.keys.get_mut(ki)) {
-                key.points = points;
-            }
+        set_reexpressed_studies(s.doc_mut(), changed);
+    }
+}
+
+/// Store the key points [`reexpressed_studies`] worked out.
+fn set_reexpressed_studies(doc: &mut Document, changed: Vec<(usize, usize, Vec<(f64, f64)>)>) {
+    for (si, ki, points) in changed {
+        if let Some(key) = doc.assembly.studies.get_mut(si).and_then(|m| m.keys.get_mut(ki)) {
+            key.points = points;
         }
     }
+}
+
+/// [`reexpress`] and then [`recouple`], done to `doc` itself, a design no session holds: each
+/// stores what the session's would.
+fn reexpress_and_recouple(doc: &mut Document, st: &ModelState) {
+    let changed = reexpressed(doc, st);
+    set_reexpressed(doc, changed);
+    let changed = reexpressed_studies(doc);
+    set_reexpressed_studies(doc, changed);
+    let changed = recoupled(doc, st);
+    set_recoupled(doc, changed);
 }
 
 fn reexpressed_studies(doc: &Document) -> Vec<(usize, usize, Vec<(f64, f64)>)> {
@@ -3449,8 +3464,8 @@ fn reach_on_past_a_contact(
     // Where every copy of the two is, with all that is inside it: a set may hold a subassembly, and a
     // joint inside it moves part of what touches.
     let touching: BTreeSet<u64> = s.doc.occurrences.iter().filter(|o| o.name == stop.a || o.name == stop.b).map(|o| o.id).collect();
-    let stands = |s: &Session| -> Vec<solidcraft_doc::Mat> {
-        s.doc.placements().into_iter().filter(|(_, path, _)| path.iter().any(|id| touching.contains(id))).map(|(_, _, at)| at).collect()
+    let stands = |doc: &Document| -> Vec<solidcraft_doc::Mat> {
+        doc.placements().into_iter().filter(|(_, path, _)| path.iter().any(|id| touching.contains(id))).map(|(_, _, at)| at).collect()
     };
     let reach = |s: &Session, joints: BTreeSet<u64>, frame: bool| {
         let r = joints::Reach {
@@ -3474,7 +3489,7 @@ fn reach_on_past_a_contact(
     // Where nothing has written to the design since, neither that solve nor what follows, the
     // design is the one it solved: solved again, it gives that solve and writes nothing.
     let unchanged = move |s: &Session| (s.doc_revision() == revision && std::ptr::eq(std::sync::Arc::as_ptr(&s.doc), design)).then_some(placed);
-    let before = stands(s);
+    let before = stands(&s.doc);
     let (mut free, mut tried) = (BTreeSet::new(), BTreeSet::new());
     for joint in reached.values.keys().copied() {
         // (One that followed another's move, in a closed loop, moves what that one does.)
@@ -3483,10 +3498,7 @@ fn reach_on_past_a_contact(
         }
         let alone = reach(s, BTreeSet::from([joint]), true);
         tried.extend(alone.keys().copied());
-        let mut there = s.scratch();
-        set_values(&mut there, &alone);
-        resolve_uncaptured(&mut there, joints::Analysis::Placement);
-        let after = stands(&there);
+        let after = stands(&placed_with_values(s, &alone));
         let still = before.len() == after.len()
             && before.iter().flatten().flatten().zip(after.iter().flatten().flatten()).all(|(x, y)| (x - y).abs() <= 1e-9);
         if still && !alone.is_empty() {
@@ -3513,13 +3525,31 @@ fn reach_on_past_a_contact(
     (want.into_iter().map(|(joint, _)| joint).collect(), ran, None)
 }
 
-/// Stores `values` in the joints they are of, unsolved.
-fn set_values(s: &mut Session, values: &BTreeMap<u64, Vec<f64>>) {
-    for j in &mut s.doc_mut().assembly.joints {
+/// The design of `s` with `values` stored in the joints they are of, unsolved, then placed by the
+/// solve [`resolve_uncaptured`] makes, worked out on one copy of the design alone. A copy of the
+/// session copied its design once to store the values and again to write the solve's placements,
+/// and only its design was read after: the expressions, couplings, solve and writes here are the
+/// same steps on the same design and model, and what the session's own do besides (its revision,
+/// the parts moved, shown views) moves no part.
+fn placed_with_values(s: &Session, values: &BTreeMap<u64, Vec<f64>>) -> Document {
+    let st = s.model.state();
+    let mut doc = (*s.doc).clone();
+    #[cfg(test)]
+    crate::tests::doc_copies::record();
+    for j in &mut doc.assembly.joints {
         if let Some(q) = values.get(&j.id) {
             j.values.clone_from(q);
         }
     }
+    reexpress_and_recouple(&mut doc, &st);
+    #[cfg(test)]
+    solve_counts::record(joints::Analysis::Placement);
+    let sol = joints::solve_holding_with_analysis(&doc, &st, &joints::Held::new(), joints::Analysis::Placement);
+    // As `apply_solution`, which writes nothing for a solve that places nothing.
+    if !sol.world.is_empty() || !sol.placed.is_empty() {
+        doc.apply_joint_solution(&sol);
+    }
+    doc
 }
 
 /// One of `joint.reach`'s `from`: a joint and the values it starts from (joint.list's units),
