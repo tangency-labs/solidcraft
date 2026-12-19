@@ -4681,24 +4681,20 @@ fn with_picks<T>(
     .map(|(answer, _)| answer)
 }
 
-/// Keep the same picks across alternate constructions. Check the content after
-/// copying, before using any mapped picks. The edit count guards installation.
+/// Check the selection under the lock supplying the copy, before mapping
+/// any picks. The edit count guards installation after the lock is released.
 fn copy_for_picks(
     body: &Body,
     selected: &Content,
     order: Option<&crate::Order>,
 ) -> Result<(Body, Option<crate::Order>, u64)> {
-    let (snapshot, copied_order, seen) = if let Some(o) = order {
-        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
-        (copy, Some(mapped), seen)
+    if let Some(o) = order {
+        let (copy, mapped, seen) = body.copy_counted_with_order(o, Some(selected))?;
+        Ok((copy, Some(mapped), seen))
     } else {
-        let (copy, seen) = body.copy_counted()?;
-        (copy, None, seen)
-    };
-    if body.content() != *selected {
-        return Err(Error::ChangedMeanwhile);
+        let (copy, seen) = body.copy_matching(Some(selected))?;
+        Ok((copy, None, seen))
     }
-    Ok((snapshot, copied_order, seen))
 }
 
 /// `f`, a read of `body` an [`in_turns`] caller decides its turns or its places by, made only
@@ -8574,7 +8570,9 @@ fn law_pinches(degree: usize, knots: &[f64], radii: &[f64]) -> bool {
 
 /// The edge of `body` at native edge-list index `edge` rounded with the radius law of `degree`, `knots`
 /// and control radii `radii` (a clamped B-spline from 0 to 1), running from the edge's end at
-/// its vertex of native vertex-list index `start`. A closed manifold body gives one. A law with a corner gives the
+/// its vertex of native vertex-list index `start`. The law's 0 to 1 runs along the edge's arc
+/// length, whatever the edge curve's parametrisation: a law of degree 1 is linear in the
+/// distance along the edge. A closed manifold body gives one. A law with a corner gives the
 /// union of its balls, the round's faces split there (the kernel's law corners).
 ///
 /// # Errors

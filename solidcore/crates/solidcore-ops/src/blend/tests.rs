@@ -906,6 +906,25 @@ fn a_rejected_selection_leaves_the_newer_body_available_for_install() {
 }
 
 #[test]
+fn an_ordered_copy_checks_the_selection_before_mapping_the_faces() {
+    let plate = crate::make_box([0.0; 3], [40.0, 30.0, 6.0]).unwrap();
+    let selected = plate.content();
+    let order = plate.own_order();
+    assert!(copy_for_picks(&plate, &selected, Some(&order)).is_ok());
+    *plate.lock() = Brep::new();
+    for picks in [Some(&order), None] {
+        assert!(matches!(
+            copy_for_picks(&plate, &selected, picks),
+            Err(Error::ChangedMeanwhile)
+        ));
+    }
+    assert!(matches!(
+        copy_for_picks(&plate, &plate.content(), Some(&order)),
+        Err(Error::Record(_))
+    ));
+}
+
+#[test]
 fn a_selection_cannot_return_with_a_swapped_back_brep() {
     let plate = crate::make_box([0.0; 3], [40.0, 30.0, 6.0]).unwrap();
     let other = crate::make_box([0.0; 3], [4.0, 3.0, 1.0]).unwrap();

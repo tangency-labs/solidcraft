@@ -826,7 +826,7 @@ impl Body {
         self.copy_matching(Some(selected)).map(|(copy, _)| copy)
     }
 
-    fn copy_matching(&self, selected: Option<&Content>) -> Result<(Body, u64)> {
+    pub(crate) fn copy_matching(&self, selected: Option<&Content>) -> Result<(Body, u64)> {
         let (brep, outward, primitive, trusted_record, edits) =
             read_held("SmApiBrepCopy", self, |k, held| {
                 if self.is_poisoned() || selected.is_some_and(|s| held.content() != *s) {
@@ -874,7 +874,7 @@ impl Body {
     /// # Errors
     /// Those of [`Self::copy`]; [`Error::Record`] when an entity in `order` has no copy.
     pub fn copy_with_order(&self, order: &Order) -> Result<(Body, Order)> {
-        self.copy_counted_with_order(order)
+        self.copy_counted_with_order(order, None)
             .map(|(copy, order, _)| (copy, order))
     }
 
@@ -882,9 +882,17 @@ impl Body {
     /// when the copy was made, read under the same lock ([`Body::copy_counted`]).
     ///
     /// # Errors
-    /// Those of [`Body::copy_with_order`].
-    pub(crate) fn copy_counted_with_order(&self, order: &Order) -> Result<(Body, Order, u64)> {
+    /// [`Error::ChangedMeanwhile`] for a stale selection, checked before mapping its
+    /// order under the same lock. Otherwise those of [`Body::copy_with_order`].
+    pub(crate) fn copy_counted_with_order(
+        &self,
+        order: &Order,
+        selected: Option<&Content>,
+    ) -> Result<(Body, Order, u64)> {
         let (copy, order, edits) = read_held("SmApiBrepCopy", self, |k, held| {
+            if selected.is_some_and(|s| self.is_poisoned() || held.content() != *s) {
+                return Ok(Err(Error::ChangedMeanwhile));
+            }
             let b: &Brep = held;
             let (copy, map) = brep_copy_mapped(k, b)?;
             let Some(faces) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
