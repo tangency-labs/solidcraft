@@ -418,6 +418,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.body_names = copied_names;
             nf.face_names = face_names;
             nf.plain_face_names = false;
+            nf.piece_face_names = false;
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             nf.plate_face_history = f.plate_face_history;
             // A copied Frame Member names its faces as its original does (by line), so a face
