@@ -32,6 +32,7 @@ use crate::blend::straight_wedge::StraightWedge;
 use crate::error::Result;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
+use crate::query::api_queries::edge_closest_point;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::topology_traverser::face_edges;
@@ -239,7 +240,10 @@ pub fn plan_past_narrow_side(
         Some((w, _)) => w,
         // a disc: no other circle, the contact circle's radius above zero
         None if plane_disc(b, kept_face, e)? => rim.radius,
-        None => return Ok(None),
+        None => match room_outward(k, b, kept_face, e, &rim, radial, kept_into)? {
+            Some(w) => w,
+            None => return Ok(None),
+        },
     };
     if contact >= room - tolerance {
         return Ok(None);
@@ -257,6 +261,36 @@ pub fn plan_past_narrow_side(
         return Ok(None);
     }
     Ok(Some(planned))
+}
+
+/// How far out from the rim a plane `face` that runs outward from it (`into` along the
+/// rim's `radial`) reaches before any other edge of it: the least distance from the rim's
+/// centre of its other edges (a seam left out), less the rim's radius. `None` where the face
+/// runs inward or an edge lies within the rim's circle.
+fn room_outward(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    rim_edge: EdgeId,
+    rim: &Circle,
+    radial: Vec3,
+    into: Vec3,
+) -> Result<Option<f64>> {
+    if into.dot(radial) <= 0.0 || !matches!(support_of(b, face)?, Some(Support::Plane(..))) {
+        return Ok(None);
+    }
+    let mut least = f64::INFINITY;
+    for o in face_edges(b, face)? {
+        if o == rim_edge || edge::faces(b, o, None)? == vec![face] {
+            continue;
+        }
+        let near = edge_closest_point(k, b, o, rim.centre)?.closest.point;
+        least = least.min((near - rim.centre).length());
+    }
+    if least <= rim.radius || !least.is_finite() {
+        return Ok(None);
+    }
+    Ok(Some(least - rim.radius))
 }
 
 /// Whether `face` is a plane disc bounded by `rim` alone.
