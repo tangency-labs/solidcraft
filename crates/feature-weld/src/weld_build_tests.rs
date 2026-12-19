@@ -652,6 +652,53 @@ fn a_butt_weld_on_a_rolled_tube_s_seam_is_not_taken_for_a_notched_corner() {
     }
 }
 
+/// SM40: a round rolled tube's seam, as the sheet metal guide's (2 mm wall, r 32 outside, its ends
+/// 1.066 apart outside and 1.0 inside, its outline's arcs meeting opposite the seam): the cut
+/// through the middle of the seam lies on the arcs' meeting edge there, and still a butt weld on
+/// the seam's outer edges fills the slit all along.
+#[test]
+fn a_butt_weld_on_a_round_rolled_tube_s_seam_fills_the_slit() {
+    use std::f64::consts::PI;
+    // the slit at +x; outside counter-clockwise about z, inside clockwise (a point at t is
+    // centre + r (cos t, -sin t)); both split at -x, on the plane y 0 through the slit's middle
+    let (ao, ai) = ((0.533f64 / 32.0).det_asin(), (0.5f64 / 30.0).det_asin());
+    let arc = |radius: f64, inside: bool, start: f64, end: f64| Curve::Arc {
+        center: [0.0, 0.0, 0.0],
+        axis: [0.0, 0.0, if inside { -1.0 } else { 1.0 }],
+        reference: [1.0, 0.0, 0.0],
+        radius,
+        start,
+        end,
+    };
+    let (xo, xi) = (32.0 * ao.det_cos(), 30.0 * ai.det_cos());
+    let outline = vec![
+        arc(32.0, false, ao, PI),
+        arc(32.0, false, PI, TAU - ao),
+        Curve::Line { start: [xo, -0.533, 0.0], end: [xi, -0.5, 0.0] },
+        arc(30.0, true, ai, PI),
+        arc(30.0, true, PI, TAU - ai),
+        Curve::Line { start: [xi, 0.5, 0.0], end: [xo, 0.533, 0.0] },
+    ];
+    let tube = profiles::extrude_curves(&outline, [0.0, 0.0, 1.0], 150.0, true).unwrap();
+    let on_edge = |p: [f64; 3]| edge_pick("tube", tube.nearest_edge(p.into(), 1e-3).unwrap().unwrap().0, p);
+    let s = saved("butt", &[("h", 0.5)], vec![("groove", vec![on_edge([xo, -0.533, 75.0]), on_edge([xo, 0.533, 75.0])])], |_| {});
+    match build_weld(&s, &[("tube", &tube)]) {
+        Err(e) => {
+            // what refused the halves, or that the part was not cut in two
+            let halves = super::one_part_halves(&s, &[("tube", &tube)]).map(|(_, halves, split)| {
+                let parts: Vec<(&str, &Body)> = halves.iter().map(|(n, b)| (n.as_str(), b)).collect();
+                build_weld(&split, &parts).map(|b| b.bodies.len())
+            });
+            panic!("refused: {e}; on the halves: {halves:?}")
+        }
+        Ok(built) => {
+            let [bead] = built.bodies.as_slice() else { panic!("one bead: {}", built.bodies.len()) };
+            let r = bead.exact_bounds().unwrap();
+            assert!(r.min.x > 28.0 && r.max.x < 35.0 && r.min.y > -3.0 && r.max.y < 3.0 && r.max.z - r.min.z > 149.0, "at the slit, all along: {r:?}");
+        }
+    }
+}
+
 /// A channel of 2 mm sheet as the sheet metal guide's (SM34, SM35): its floor 60 wide across x
 /// on y 0..2, its walls up to their lips at y 40, bends of 2 inside and 4 outside, along z from
 /// `z0`, `length` long. `turned`: half a turn about the line x 30, y 40.1, lips down at y 40.2

@@ -575,7 +575,135 @@ fn build_with(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&We
             return Ok((built, start));
         }
     }
+    // the same seam where its ends' outer faces are curved (a round rolled tube: SM40)
+    if s.weld_type == "butt"
+        && let Some(built) = slit_fill(s, parts)
+    {
+        return Ok((built?, None));
+    }
     whole
+}
+
+/// A butt weld on a straight seam of one part, its two ends' flat faces facing each other across
+/// a slit (a round rolled tube's seam, SM40), whose outer faces are curved, so the groove reader
+/// (plane outer faces only) refuses it: the slit filled as asked (its face and depth, the butt
+/// gap band as [`notch_pair`]'s) and carried along the seam where both ends stand. Each pick is an
+/// end's flat face or an edge of it; a picked edge along the seam names the arrow side, else the
+/// arrow side is the one farther from the part's middle. `None` where the picks are not two of
+/// one part bounding such a slit.
+/// shortcut: whole and straight (no root bead, backing, passes, lengths, From/To or end shapes);
+/// upgrade when a rolled seam is asked for with them.
+fn slit_fill(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Result<BuiltWeld>> {
+    let groove = picked(s, "groove", parts).ok()?;
+    let [a, b] = groove[..] else { return None };
+    let (pa, pb) = (a.at?, b.at?);
+    if a.part != b.part {
+        return None;
+    }
+    let body = parts[a.part].1;
+    let edges = body.edge_faces_and_points();
+    let normal = |f: usize| body.face_plane_normal(f).ok().flatten().map(|n| n.value);
+    // each end's flat face: the one picked, or of the picked edge's flat faces the one facing the other pick
+    let end_face = |p: &Picked, towards: [f64; 3]| -> Option<usize> {
+        if !p.edge {
+            return normal(p.index).map(|_| p.index);
+        }
+        let facing = |f: &usize| normal(*f).map_or(f64::NEG_INFINITY, |n| dot(n, towards));
+        edges.get(p.index)?.0.iter().map(|&f| f as usize).filter(|&f| normal(f).is_some()).max_by(|x, y| facing(x).total_cmp(&facing(y)))
+    };
+    let ab = vunit(vsub(pb, pa))?;
+    let (fa, fb) = (end_face(&a, ab)?, end_face(&b, vscale(ab, -1.0))?);
+    let (na, nb) = (normal(fa)?, normal(fb)?);
+    // (ends facing each other within 20°, as notch_pair's butt seam; cos 20°)
+    if dot(na, nb) > -0.939_692_620_785_908_4 {
+        return None;
+    }
+    // each end face's straight edges, as (edge, first point, last point)
+    let lines = |f: usize| -> Vec<(usize, [f64; 3], [f64; 3])> {
+        edges
+            .iter()
+            .enumerate()
+            .filter(|(_, (fs, ps))| fs.contains(&(f as u32)) && ps.len() > 1)
+            .filter_map(|(e, (_, ps))| {
+                let (p, q) = (ps.first()?, ps.last()?);
+                let (p, q) = ([p.x, p.y, p.z], [q.x, q.y, q.z]);
+                let u = vunit(vsub(q, p))?;
+                let straight = ps.iter().all(|v| {
+                    let w = vsub([v.x, v.y, v.z], p);
+                    let off = vsub(w, vscale(u, dot(w, u)));
+                    dot(off, off) < 1e-10
+                });
+                straight.then_some((e, p, q))
+            })
+            .collect()
+    };
+    let (la, lb) = (lines(fa), lines(fb));
+    let long = |l: &(usize, [f64; 3], [f64; 3])| dot(vsub(l.2, l.1), vsub(l.2, l.1));
+    let d = la.iter().max_by(|x, y| long(x).total_cmp(&long(y))).and_then(|l| vunit(vsub(l.2, l.1)))?;
+    let flat = |p: [f64; 3]| vsub(p, vscale(d, dot(p, d)));
+    let middle = body.exact_bounds().ok().map(|r| flat([(r.min.x + r.max.x) / 2.0, (r.min.y + r.max.y) / 2.0, (r.min.z + r.max.z) / 2.0]))?;
+    // each end's toe and root: its two lines along the seam, the toe the picked edge, else the
+    // line farther from the part's middle; and the stretch along the seam both lines span
+    let ends = |l: &[(usize, [f64; 3], [f64; 3])], p: &Picked| -> Option<([f64; 3], [f64; 3], [f64; 2])> {
+        let along: Vec<_> = l.iter().filter(|(_, u0, u1)| vunit(vsub(*u1, *u0)).is_some_and(|u| dot(u, d).abs() > 1.0 - 1e-6)).collect();
+        let [x, y] = along[..] else { return None };
+        let far = |t: &(usize, [f64; 3], [f64; 3])| dot(vsub(flat(t.1), middle), vsub(flat(t.1), middle));
+        let picked_toe = |t: &(usize, [f64; 3], [f64; 3])| p.edge && t.0 == p.index;
+        let (toe, root) = if picked_toe(y) || (!picked_toe(x) && far(y) > far(x)) { (y, x) } else { (x, y) };
+        let span = |t: &(usize, [f64; 3], [f64; 3])| [dot(t.1, d).min(dot(t.2, d)), dot(t.1, d).max(dot(t.2, d))];
+        let (st, sr) = (span(toe), span(root));
+        Some((flat(toe.1), flat(root.1), [st[0].max(sr[0]), st[1].min(sr[1])]))
+    };
+    let ((ta, ra, sa), (tb, rb, sb)) = (ends(&la, &a)?, ends(&lb, &b)?);
+    let (t0, t1) = (sa[0].max(sb[0]), sa[1].min(sb[1]));
+    if t1 - t0 < 1e-6 {
+        return None;
+    }
+    let len = |v: [f64; 3]| dot(v, v).sqrt();
+    let sheet = len(vsub(ta, ra)).min(len(vsub(tb, rb)));
+    let gap = len(vsub(tb, ta)).max(len(vsub(rb, ra)));
+    if let Some(band) = s.tolerance(Joint::Butt, Deviation::Gap, Sizes { t: sheet, reach: Some(sheet), ..Sizes::default() }, level(s))
+        && let Some(past) = band.refused_past
+        && gap > past + GAP_SLACK
+    {
+        return Some(Err(WeldBuildRefusal::TooFarApart { gap, max: past, what: "a butt weld", standard: band.source }));
+    }
+    // the section square to the seam: x across from a's end to b's, y out of the part
+    let mid = vscale(vadd(ta, tb), 0.5);
+    let x = vunit(vsub(tb, ta))?;
+    let mut y = vunit(cross(d, x))?;
+    if dot(y, vsub(ta, ra)) < 0.0 {
+        y = vscale(y, -1.0);
+    }
+    let v = |p: [f64; 3]| Vec2::new(dot(vsub(p, mid), x), dot(vsub(p, mid), y));
+    let face = if s.blend_toes {
+        Contour::ConvexBlended { height: s.size.get("h").copied().unwrap_or(FACE_HEIGHT), overlap: s.overlap.unwrap_or(BLEND_OVERLAP) }
+    } else {
+        contour(s)
+    };
+    let depth = if s.penetration == "partial" {
+        match size(s, "s") {
+            Ok(depth) => Some(depth),
+            Err(e) => return Some(Err(e)),
+        }
+    } else {
+        None
+    };
+    let options = FillOptions { face, second_face: None, depth };
+    let fill = match fill_channel(&[Seg2::Line { a: v(ta), b: v(ra) }], &[Seg2::Line { a: v(tb), b: v(rb) }], Some(Vec2::new(0.0, 1.0)), &options) {
+        Ok(Ok(fill)) => fill,
+        Ok(Err(r)) => return Some(Err(GrooveRefusal::Fill { why: r.why, fit: r.fit }.into())),
+        Err(e) => return Some(Err(e.into())),
+    };
+    let frame = Plane { origin: Vec3::from(vadd(mid, vscale(d, t0))), x: Vec3::from(x), y: Vec3::from(y) };
+    // the frame's normal (x × y) runs along d or against it
+    let (start, end) = if dot(cross(x, y), d) > 0.0 { (0.0, t1 - t0) } else { (t0 - t1, 0.0) };
+    let body = match extrude_planar_regions(&frame, &[fill.region], start, end) {
+        Ok(body) => body,
+        Err(e) => return Some(Err(e.into())),
+    };
+    let notices = if wants_passes(s) { vec![WeldNotice::PassesNotShown] } else { Vec::new() };
+    Some(Ok(BuiltWeld { bodies: vec![body], notices }))
 }
 
 /// A fillet in the inside corner of the planes of the two flat faces picked in `line`, where
@@ -967,13 +1095,15 @@ fn notch_pair(s: &WeldSettings, parts: &[(&str, &Body)], a: Picked, b: Picked) -
         .flat_map(|(fs, _)| fs.iter().copied().filter(|f| !end_faces.contains(f)).collect::<Vec<_>>())
         .collect();
     let out = past + (thi - tlo) + 10.0;
-    // a face beside a wall's end at the far end of the seam, facing on along it: a rim
-    let far_rim = |f: u32| -> bool {
+    // a face beside a wall's end at the seam's upper end (along d) or its lower end, facing on
+    // along it: a rim
+    let rim_at = |f: u32, upper: bool| -> bool {
         let Some(m) = normal(f as usize) else { return false };
         let (lo, hi) = range(&points(f as usize), d);
         let k = dot(m, d);
-        (k > 0.3 && hi > thi - 1e-6) || (k < -0.3 && lo < tlo + 1e-6)
+        if upper { k > 0.3 && hi > thi - 1e-6 } else { k < -0.3 && lo < tlo + 1e-6 }
     };
+    let far_rim = |f: u32| rim_at(f, true) || rim_at(f, false);
     // what of the fill stands beyond the plane through `origin` square to `m`, cut off; `None`
     // where the kernel refuses the cut
     let cut_beyond = |fill: Body, origin: [f64; 3], m: [f64; 3]| -> Option<Body> {
@@ -1009,16 +1139,18 @@ fn notch_pair(s: &WeldSettings, parts: &[(&str, &Body)], a: Picked, b: Picked) -
     // (SM11, walls leaning out 30°: the ends stand 0.141 past the other wall's inner face, the tip
     // 0.08 over the box's highest point). It is kept under the plane through both rims' inner
     // edges, where neither rim stands over that plane (walls level or leaning out)
-    // each wall's rim and its edge on the wall's inner face (the sheet face beside its end that
-    // looks away from the other wall's end, `other`): that edge's point, direction and the rim
-    let inner_edge = |ends: &[(usize, Vec<[f64; 3]>)], other: [f64; 3]| -> Option<([f64; 3], [f64; 3], u32)> {
+    // each wall's rim at the seam's `upper` or lower end and its edge on the wall's inner face (the
+    // sheet face beside its end that looks away from the other wall's end, `other`): that edge's
+    // point, direction and the rim. Each end on its own: a flange's foot past its bend faces down
+    // the seam too, and taken for the rim it left the tip at the top uncut (SM11 in the guide's box)
+    let inner_edge = |ends: &[(usize, Vec<[f64; 3]>)], other: [f64; 3], upper: bool| -> Option<([f64; 3], [f64; 3], u32)> {
         let own: std::collections::BTreeSet<u32> = ends.iter().map(|(f, _)| *f as u32).collect();
         let beside: std::collections::BTreeSet<u32> = edges
             .iter()
             .filter(|(fs, _)| fs.iter().any(|f| own.contains(f)))
             .flat_map(|(fs, _)| fs.iter().copied().filter(|f| !end_faces.contains(f)).collect::<Vec<_>>())
             .collect();
-        let rim = beside.iter().copied().find(|&f| far_rim(f))?;
+        let rim = beside.iter().copied().find(|&f| rim_at(f, upper))?;
         let inner = beside
             .iter()
             .copied()
@@ -1030,15 +1162,17 @@ fn notch_pair(s: &WeldSettings, parts: &[(&str, &Body)], a: Picked, b: Picked) -
         let (a, b) = (ps.first()?, ps.last()?);
         Some(([a.x, a.y, a.z], vunit([b.x - a.x, b.y - a.y, b.z - a.z])?, rim))
     };
-    if let (Some((pa, ea, rim_a)), Some((pb, eb, rim_b))) = (inner_edge(&ends_a, nb), inner_edge(&ends_b, na))
-        && let (Some(c), Some(m)) = (vunit(cross(ea, eb)), normal(rim_a as usize))
-    {
-        // out past the rims
-        let c = if dot(c, m) < 0.0 { vscale(c, -1.0) } else { c };
-        let origin = if dot(pa, c) <= dot(pb, c) { pa } else { pb };
-        let level = dot(origin, c);
-        if points(rim_a as usize).iter().chain(&points(rim_b as usize)).all(|p| dot(*p, c) <= level + 1e-6) {
-            fill = cut_beyond(fill, origin, c)?;
+    for upper in [true, false] {
+        if let (Some((pa, ea, rim_a)), Some((pb, eb, rim_b))) = (inner_edge(&ends_a, nb, upper), inner_edge(&ends_b, na, upper))
+            && let (Some(c), Some(m)) = (vunit(cross(ea, eb)), normal(rim_a as usize))
+        {
+            // out past the rims
+            let c = if dot(c, m) < 0.0 { vscale(c, -1.0) } else { c };
+            let origin = if dot(pa, c) <= dot(pb, c) { pa } else { pb };
+            let level = dot(origin, c);
+            if points(rim_a as usize).iter().chain(&points(rim_b as usize)).all(|p| dot(*p, c) <= level + 1e-6) {
+                fill = cut_beyond(fill, origin, c)?;
+            }
         }
     }
     let length = stretches.iter().map(|[t0, t1]| t1 - t0).sum();
