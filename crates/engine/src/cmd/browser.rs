@@ -6229,7 +6229,7 @@ mod tests {
                 let camera = json!({"target": [0, 0, 0], "yaw": 0.5, "pitch": 0.2, "distance": 100, "fov": fov});
                 for (id, p) in [("view.save", json!({"name": "A", "camera": camera})), ("view.set_home", json!({"camera": camera})), ("view.apply", json!({"camera": camera}))] {
                     let e = s.execute(id, &p).unwrap_err().to_string();
-                    assert!(e.contains(&format!("`fov` is {fov},")) && e.contains(fov_limit), "{id} {fov}: {e}");
+                    assert!(e.contains(&format!("`fov` is {},", fov.as_f64().unwrap_or(f64::NAN))) && e.contains(fov_limit), "{id} {fov}: {e}");
                 }
             }
             assert!(s.doc.named_views.is_empty() && s.doc.home_view.is_none());
