@@ -18,8 +18,9 @@ controls.
 ## Set it up
 
 1. Start your server and load or download the model you want to use.
-2. In SolidCraft, open **Preferences > AI > Add agent…** and choose the
-   **OpenAI-compatible API**. Choose Ollama, LM Studio, Rapid-MLX, or a custom URL.
+2. In SolidCraft, open **Preferences > AI > Add agent…** and choose **API endpoint**.
+   Choose Ollama, LM Studio, Rapid-MLX, or a custom URL. With Ollama, LM Studio or a
+   custom URL, keep **OpenAI Chat Completions** as the API protocol.
 3. Enter the server's base URL, such as `http://localhost:11434/v1` for Ollama,
    and the model name. Use **Test**, then add the endpoint.
 4. Open the **Assistant** and select your endpoint. Choose the model in the model

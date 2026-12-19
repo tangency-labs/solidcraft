@@ -5528,7 +5528,7 @@ pub fn control(app: &mut SolveApp, ctx: &egui::Context, p: &Value) -> Result<Val
             .preferences
             .agents
             .iter()
-            .any(|old| old.id == c.id && ((old.allow_insecure_http && !c.allow_insecure_http) || old.openai_responses != c.openai_responses))
+            .any(|old| old.id == c.id && ((old.allow_insecure_http && !c.allow_insecure_http) || old.api_protocol() != c.api_protocol()))
         {
             disconnect_endpoint(app, &c.id);
         }
@@ -5545,15 +5545,15 @@ pub fn control(app: &mut SolveApp, ctx: &egui::Context, p: &Value) -> Result<Val
         }
     }
     // The Add agent dialog: open on a kind (`installed`, `custom`, `api`, `anthropic`), or `false`
-    // to close. `anthropic` is an API endpoint on the Anthropic-compatible protocol.
+    // to close. `api` opens on Ollama and `anthropic` on the Anthropic provider.
     if let Some(d) = p.get("add_dialog") {
         match d.as_str() {
             Some(k) => {
-                let (kind, protocol) = match k {
+                let (kind, provider) = match k {
                     "installed" => (settings::AddKind::Installed, None),
                     "custom" => (settings::AddKind::Custom, None),
-                    "api" => (settings::AddKind::Api, Some(agents::Protocol::OpenAi)),
-                    "anthropic" => (settings::AddKind::Api, Some(agents::Protocol::Anthropic)),
+                    "api" => (settings::AddKind::Api, Some(0)),
+                    "anthropic" => (settings::AddKind::Api, agents::provider_index("Anthropic")),
                     _ => return Err("add_dialog must be installed, custom, api, anthropic or false".into()),
                 };
                 settings::open_add(app);
@@ -5562,8 +5562,8 @@ pub fn control(app: &mut SolveApp, ctx: &egui::Context, p: &Value) -> Result<Val
                     if kind != settings::AddKind::Api {
                         a.name.clear();
                     }
-                    if let Some(protocol) = protocol {
-                        settings::choose_preset(a, protocol, 0);
+                    if let Some(provider) = provider {
+                        settings::choose_provider(a, provider);
                     }
                 }
             }
