@@ -27,9 +27,12 @@
 //! most [`DEPTH`] times, at most [`PAIRS`] pairs per curve and piece list.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 
+use crate::blend::blend_setback::SpringCurve;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::Result;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::vector3d::sqrt;
 use crate::kernel::Kernel;
 use crate::math::Vec3;
@@ -409,6 +412,100 @@ pub fn clear_of(k: &Kernel, curve: &[Hom], pieces: &[Vec<Hom>], gap: f64) -> Res
         }
     }
     Ok(Clearance::Clear)
+}
+
+/// Choose the chord's cylindrical spring, or a lift in a certified interval if the chord
+/// runs into a trim. The midpoint must stay in the face's proved box, so projecting that
+/// box onto the cylinder axis bounds every possible lift. At fixed curve parameter the
+/// displacement is linear in lift. Its norm per unit lift is at most `(3/8)/min W`,
+/// because the only changing Bernstein term is `6s²(1-s)²/W(s)`. Certifying the
+/// middle curve with that extra gap proves clearance for the entire lift interval.
+///
+/// The caller checks the rest of the removed piece on the chosen curve. An exhausted
+/// subdivision budget means clearance could not be proved.
+///
+/// # Errors
+/// Cancellation or an error from the bounding or clearance query.
+pub fn fit_cylindrical_spring(
+    k: &Kernel,
+    spring: &SpringCurve,
+    axis: Vec3,
+    face_box: impl FnOnce() -> Result<Option<Extent3d>>,
+    mut clear: impl FnMut(&SpringCurve, f64) -> Result<bool>,
+) -> Result<Option<(SpringCurve, f64)>> {
+    let chord = spring.chord_lift;
+    let lifted = |lift| spring.clone().axially_lifted(axis, lift);
+    if !chord.is_finite() {
+        return Ok(None);
+    }
+    let preferred = lifted(chord);
+    if clear(&preferred, 0.0)? {
+        return Ok(Some((preferred, chord)));
+    }
+
+    let Some(bounds) = face_box()? else {
+        return Ok(None);
+    };
+    let Some(&[x, y, z, w]) = spring.from_p.curve.last() else {
+        return Ok(None);
+    };
+    let middle = Vec3::new(x, y, z) / w;
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for corner in bounds.corners() {
+        let dz = (corner - middle).dot(axis);
+        // Two homogeneous divisions (midpoint and lift scale), difference, dot
+        // product and outward endpoint, counted at the coordinates' scale.
+        let err = gamma(12) * (corner.length() + middle.length() + dz.abs());
+        if !(dz.is_finite() && err.is_finite()) {
+            return Ok(None);
+        }
+        lo = lo.min((dz - err) * (w / 0.375));
+        hi = hi.max((dz + err) * (w / 0.375));
+    }
+    let min_w = spring
+        .from_p
+        .curve
+        .iter()
+        .chain(&spring.from_q.curve)
+        .fold(f64::INFINITY, |m, p| m.min(p[3]));
+    let drift = (0.375 / min_w) * (1.0 + gamma(8));
+    if !(lo.is_finite() && hi.is_finite() && lo < hi && drift.is_finite() && drift > 0.0) {
+        return Ok(None);
+    }
+    let pivot = chord.clamp(lo, hi);
+    let mut cells = VecDeque::from([(pivot, hi), (lo, pivot)]);
+    // Two cells at the root and up to six rounds of binary subdivision.
+    for _ in 0..254 {
+        k.check_cancelled(OP)?;
+        let Some((a, b)) = cells.pop_front() else {
+            break;
+        };
+        let m = a.midpoint(b);
+        if !(a < m && m < b) {
+            continue;
+        }
+        let candidate = lifted(m);
+        let radius = (m - a).max(b - m);
+        if clear(&candidate, drift * radius)? {
+            // Refine toward the chord, keeping a proved interval around each new
+            // choice. Use one eighth of each step for that interval's radius so
+            // the clearance demand shrinks as the bracket narrows.
+            let mut good = m;
+            let mut near = pivot;
+            for _ in 0..8 {
+                let next = near.midpoint(good);
+                if clear(&lifted(next), drift * (good - next).abs() * 0.125)? {
+                    good = next;
+                } else {
+                    near = next;
+                }
+            }
+            return Ok(Some((lifted(good), good)));
+        }
+        cells.extend([(a, m), (m, b)]);
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

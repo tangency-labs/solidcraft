@@ -1032,6 +1032,9 @@ pub struct SetbackCornerRecord {
     /// records saved before the field: their fills were not certified.
     #[serde(default)]
     pub certified: bool,
+    /// The axial changes to the cylinder springs, one per face. Older records have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spring_lifts: Vec<f64>,
     /// The patch's index: setback patches first, then the interior parts.
     pub patch: u32,
     /// The net, the patch.
