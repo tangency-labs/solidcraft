@@ -3448,10 +3448,11 @@ enum Slack {
     Attained,
     /// Within a sixteenth of the value attained, or the tolerance where that is more: for a
     /// moved torus's move, its meeting with a plane, and any torus's meeting with a curved
-    /// surface beside it, proved piece by piece on its quartic. Those bounds too are only
-    /// lengths to extend by, and a ring's edge is as far from its moved surfaces all along
-    /// it, so halving on to the tolerance halves every piece down to [`MAX_INTERVALS`] as
-    /// well.
+    /// surface beside it, proved piece by piece on its quartic; and a moved quadric's meeting
+    /// with a kept net (a thread's crest or root beside its flank, #34959). Those bounds too
+    /// are only lengths to extend by, and a ring's edge, as a thread's helix, is as far from
+    /// its moved surfaces all along it, so halving on to the tolerance halves every piece down
+    /// to [`MAX_INTERVALS`] as well.
     Part,
 }
 
@@ -4631,6 +4632,7 @@ pub fn local_extension_reach_across(
                     let guess = std::cell::Cell::new(None);
                     let boundary_sides = std::cell::Cell::new(None);
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
+                        k.work_counters.add_reach_net_section();
                         quadric_net_piece(over, mid, dt, q, n, &guess, &boundary_sides)
                     };
                     // recorded under the quadric's bits and the net's ([`net::Net::bits`]),
@@ -4641,9 +4643,20 @@ pub fn local_extension_reach_across(
                         b.extend(n.bits());
                         b
                     });
-                    // a moved net's reach to within the move ([`Slack::Attained`])
+                    // a moved net's reach to within the move ([`Slack::Attained`]); a moved
+                    // quadric's beside a kept net to within a part of it ([`Slack::Part`]), as a
+                    // moved torus's: a thread's crest or root is as far from its flank's helix
+                    // all along it, so halving on to the tolerance ran every piece down to
+                    // [`MAX_INTERVALS`], each a section proof against the net (#34959)
+                    let quadric_moved = if matches!(own, Exact::Quadric(_)) {
+                        own_moved
+                    } else {
+                        other_moved
+                    };
                     let slack = if net_moved {
                         Slack::Attained
+                    } else if quadric_moved {
+                        Slack::Part
                     } else {
                         Slack::Tolerance
                     };

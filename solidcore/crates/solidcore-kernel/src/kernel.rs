@@ -256,7 +256,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 84;
+const COUNTERS: usize = 85;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -360,6 +360,7 @@ pub struct WorkCounters {
     boundary_solve_cache_copies: Cell<u64>,
     derived_cache_tree_builds: Cell<u64>,
     face_trim_domains: Cell<u64>,
+    reach_net_sections: Cell<u64>,
 }
 
 impl WorkCounters {
@@ -1060,6 +1061,14 @@ impl WorkCounters {
         self.face_trim_domains.get()
     }
 
+    /// Edge pieces a local operation's reach proof bounded where a quadric meets a net
+    /// (`offset_executive::reach::quadric_net_piece`): each one a section proof against the
+    /// net, so a test can check how finely such an edge was halved (#34959). Not the fork's.
+    #[must_use]
+    pub fn reach_net_sections(&self) -> u64 {
+        self.reach_net_sections.get()
+    }
+
     /// Zeroes every count (`SmWorkCounters::Reset`).
     pub fn reset(&self) {
         self.face_pairs.set(0);
@@ -1146,6 +1155,7 @@ impl WorkCounters {
         self.boundary_solve_cache_copies.set(0);
         self.derived_cache_tree_builds.set(0);
         self.face_trim_domains.set(0);
+        self.reach_net_sections.set(0);
     }
 
     /// Counts one solve of an edge curve's tight box.
@@ -1466,6 +1476,12 @@ impl WorkCounters {
             .set(self.face_trim_domains.get().saturating_add(1));
     }
 
+    /// Counts one edge piece of a local operation's reach proved where a quadric meets a net.
+    pub fn add_reach_net_section(&self) {
+        self.reach_net_sections
+            .set(self.reach_net_sections.get().saturating_add(1));
+    }
+
     /// Counts one evaluation of a mass-property iso-curve integrand.
     pub(crate) fn add_mass_iso_evaluation(&self) {
         self.mass_iso_evaluations
@@ -1572,6 +1588,7 @@ impl WorkCounters {
             boundary_solve_cache_copies,
             derived_cache_tree_builds,
             face_trim_domains,
+            reach_net_sections,
         } = self;
         [
             face_pairs,
@@ -1658,6 +1675,7 @@ impl WorkCounters {
             boundary_solve_cache_copies,
             derived_cache_tree_builds,
             face_trim_domains,
+            reach_net_sections,
         ]
     }
 
