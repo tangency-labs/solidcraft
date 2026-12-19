@@ -51,6 +51,7 @@ fn schemas_and_the_key_check_agree() {
             "name",
             "old_surface_start",
             "participants",
+            "point_features",
             "points",
             "position",
             "references",

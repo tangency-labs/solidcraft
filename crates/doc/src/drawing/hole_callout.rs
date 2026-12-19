@@ -513,7 +513,7 @@ fn measure(
         return Err(DocError::Invalid(format!("a hole needs 1…{MAX_HOLES} points")));
     }
     let spot = holes.get(index).ok_or_else(|| DocError::Invalid("the hole's point is not drilled".into()))?;
-    let (at, bore) = (spot.at, bore_prefix(f.id, spot.point));
+    let (at, bore) = (spot.at, bore_prefix(f.id, spot.point.as_deref()));
     let spots: Vec<Vec3> = holes.iter().map(|spot| spot.at).collect();
     if !(at.is_finite() && dir.is_finite()) {
         return Err(DocError::Invalid("the hole's place is out of range".into()));

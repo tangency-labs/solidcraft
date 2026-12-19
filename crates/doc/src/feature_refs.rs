@@ -152,7 +152,9 @@ impl FeatureKind {
     pub fn input_sketches(&self) -> Vec<u64> {
         let mut v = Vec::new();
         self.walk_refs(&mut |r| {
-            if let Ref::Sketch(id) = r {
+            if let Ref::Sketch(id) = r
+                && id.0 != 0
+            {
                 v.push(id.0);
             }
         });
