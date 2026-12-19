@@ -942,6 +942,60 @@ fn rib_symmetric_grows_to_both_sides_of_its_curves() {
     }
 }
 
+/// A floor and a wall, and a slanted line above them run on to both (#32930). The line's other
+/// side faces no body, so a symmetric rib grows toward the floor and the wall alone: it is the
+/// one-sided rib, face for face. It had a point of its outline for every sample along the line
+/// instead of the line, and the wall's free side came out as 152 sliver faces (162 faces, 480
+/// edges).
+fn rib_over_a_floor_and_a_wall(symmetric: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "YZ"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 3], [0, 3]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "40", "operation": "new", "sketch": 1, "profiles": [0]}));
+    run(&mut s, "solid.box", json!({"length": 3, "width": 40, "height": 35, "corner": [0, 0, 0], "operation": "join"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 20, "name": "R"}));
+    run(&mut s, "sketch.line", json!({"points": [[5, -25], [30, -5]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.rib", json!({"sketch": "R", "curves": ["l1"], "thickness": "1", "extend": true, "symmetric": symmetric}));
+    s
+}
+
+/// The one body's kernel face and edge counts.
+fn kernel_counts(s: &mut Session) -> (u64, u64) {
+    let m = measure(s);
+    let kernel = &m["bodies"][0]["kernel"];
+    (kernel["faces"].as_u64().unwrap(), kernel["edges"].as_u64().unwrap())
+}
+
+#[test]
+fn rib_symmetric_with_one_open_side_is_the_one_sided_wall() {
+    let mut one = rib_over_a_floor_and_a_wall(false);
+    let mut both = rib_over_a_floor_and_a_wall(true);
+    assert_eq!(kernel_counts(&mut one), (11, 27));
+    assert_eq!(kernel_counts(&mut both), (11, 27));
+    assert!(rel(volume(&mut both), volume(&mut one)) < 1e-12, "{} against {}", volume(&mut both), volume(&mut one));
+    // The option is saved and the reloaded rib is the same.
+    let mut again = Session::new(solidcraft_doc::Document::from_json(&both.doc.to_json()).unwrap());
+    assert_eq!(kernel_counts(&mut again), (11, 27));
+}
+
+/// `rib-symmetric-open-side-0.64.0.sc` was saved by the SolidCraft 0.64.0 release CLI from the
+/// symmetric rib above, its wall's free side 152 sliver faces (#32930). Opened now, the rebuild
+/// says the body came out differently and keeps it as saved; Undo shows it rebuilt, one wall.
+#[test]
+fn a_symmetric_rib_saved_by_0_64_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rib-symmetric-open-side-0.64.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Default::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(kernel_counts(&mut opened), (162, 480), "shown as 0.64.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert_eq!(kernel_counts(&mut opened), (162, 480), "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(kernel_counts(&mut opened), (11, 27));
+}
+
 #[test]
 fn rib_along_the_sketch_normal_reaches_the_body() {
     // A 20 x 20 x 10 box; a line along X on a sketch 10 in front of it (y = -10), whose plane
