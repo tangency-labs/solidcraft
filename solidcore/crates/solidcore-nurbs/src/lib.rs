@@ -48,6 +48,13 @@ pub mod parameter_line;
 #[rustfmt::skip]
 pub mod plan;
 pub mod rim_coincidence;
+// solidcraft-geom's spline types and value grid, moved here unchanged (geom re-exports them);
+// rustfmt skips them, as their app-workspace width and style came with them.
+#[rustfmt::skip]
+pub mod grid;
+pub use grid::Grid;
+#[rustfmt::skip]
+pub mod spline;
 pub mod spline_space;
 pub mod tensor;
 pub mod tspline;
