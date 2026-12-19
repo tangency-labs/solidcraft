@@ -2045,8 +2045,8 @@ impl Local {
                     // (the residual is exact only past underflow: below the floor, one
                     // division's relative rounding instead)
                     let off = ((-rho).mul_add(pn[3], pn1[3]) / pn[3]).abs() * (1.0 + gamma(2));
-                    let exact = pn[3].abs() >= EXACT_PRODUCT_FLOOR
-                        && pn1[3].abs() >= EXACT_PRODUCT_FLOOR;
+                    let exact =
+                        pn[3].abs() >= EXACT_PRODUCT_FLOOR && pn1[3].abs() >= EXACT_PRODUCT_FLOOR;
                     if exact && off.is_finite() {
                         off
                     } else {
@@ -2091,8 +2091,7 @@ impl Local {
                 leg_rounding(rho, *pj, *p1j, *lj).map_or(terms, |r| {
                     let leg = r + rho_off * pj.abs();
                     terms.min(
-                        c * pf * leg * (1.0 + gamma(3))
-                            + gamma(6) * (pj.abs() + c * pf * lj.abs()),
+                        c * pf * leg * (1.0 + gamma(3)) + gamma(6) * (pj.abs() + c * pf * lj.abs()),
                     )
                 })
             };
