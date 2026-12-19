@@ -29343,6 +29343,10 @@ mod pinched_floor {
         };
 
         let reference = run(0.0);
+        assert!(
+            (reference - 16230.653924441).abs() < 1e-4,
+            "angle=0: volume {reference:.9} differs from expected 16230.653924441"
+        );
         for angle in [90.0, 180.0, -90.0] {
             let got = run(angle);
             assert!(

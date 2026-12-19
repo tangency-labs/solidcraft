@@ -44,3 +44,32 @@ fn a_rounds_edge_on_a_spline_rim_is_skipped_beside_a_notchs_edges() {
     let took = before - volume(&mut s);
     assert!((took - want).abs() < 1e-4, "took {took}, expected {want}");
 }
+
+/// `chamfer-post-seam-0.67.1.sc` was saved by the SolidCraft 0.67.1 release CLI: the rounded bar
+/// (`-25..25 × -10..10 × 0..10` with R10 end cylinders) joined to a height-20 R10 post extruded
+/// from a sketch circle and turned −90° about z so its cylinder seam lies on the `y = −10` cusp,
+/// chamfered 1 mm on the four top edges (`tangent_chain: false`), when the seam wrapped the
+/// tangent end rib the long way (#33623): 16234.139541423 mm³ (15 faces). Opened now, the rebuild
+/// says the post came out differently and keeps it as saved; Undo shows it rebuilt at
+/// 16230.653924441 mm³ (11 faces).
+#[test]
+fn a_chamfer_at_a_post_seam_saved_by_0_67_1_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-post-seam-0.67.1.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let measure = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({"bodies": ["Post"]}));
+        let b = &m["bodies"][0];
+        (b["volume_mm3"].as_f64().expect("volume"), b["faces"].as_u64().expect("faces"))
+    };
+    let (saved_vol, saved_faces) = measure(&mut opened);
+    assert!((saved_vol - 16234.139541423).abs() < 1e-3 && saved_faces == 15, "shown as 0.67.1 saved it: {saved_vol} ({saved_faces} faces)");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Post came out differently"), "{said}");
+    let (kept_vol, kept_faces) = measure(&mut opened);
+    assert!((kept_vol - 16234.139541423).abs() < 1e-3 && kept_faces == 15, "kept as saved: {kept_vol} ({kept_faces} faces)");
+    run(&mut opened, "edit.undo", json!({}));
+    let (rebuilt_vol, rebuilt_faces) = measure(&mut opened);
+    assert!((rebuilt_vol - 16230.653924441).abs() < 1e-3 && rebuilt_faces == 11, "rebuilt: {rebuilt_vol} ({rebuilt_faces} faces)");
+}
