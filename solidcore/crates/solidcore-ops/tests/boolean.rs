@@ -15405,3 +15405,146 @@ fn a_wedge_a_hair_steep_is_cut_or_empty_never_refused() {
         }
     }
 }
+
+/// #35092: two valid U-shaped planar extrusions (0.233 mm thick), each trimmed at both ends by
+/// two rotated boxes, overlap cleanly (`V_a = V_b = 24.413442 mm^3`, overlap `5.185570 mm^3`,
+/// union `43.641314 mm^3`). Both `Union` (failed in `make_faceuse`: "no radial sector lies
+/// between the faces") and `Intersect` (failed with "the intersection loop is left open across
+/// the cut") must succeed and pass `CheckLevel::All`.
+#[test]
+fn issue_35092_thin_trimmed_extrusions_join_and_intersect() {
+    all_fixes();
+
+    let profile: [[f64; 2]; 12] = [
+        [-13.2, 18.6],
+        [-13.2, 4.0],
+        [-9.2, 0.0],
+        [9.2, 0.0],
+        [13.2, 4.0],
+        [13.2, 18.6],
+        [11.2, 18.6],
+        [11.2, 4.828_427_124_746_191],
+        [8.371_572_875_253_808, 2.0],
+        [-8.371_572_875_253_81, 2.0],
+        [-11.2, 4.828_427_124_746_192],
+        [-11.200_000_000_000_003, 18.6],
+    ];
+    let cube_side = 19.813_132_008_847_063_f64;
+
+    let make_trimmed = |origin: [f64; 3],
+                        x_dir: [f64; 3],
+                        y_dir: [f64; 3],
+                        dist: f64,
+                        cuts: [(f64, [f64; 3]); 2]|
+     -> Body {
+        let to_world = |p: [f64; 2]| -> [f64; 3] {
+            [
+                origin[0] + p[0] * x_dir[0] + p[1] * y_dir[0],
+                origin[1] + p[0] * x_dir[1] + p[1] * y_dir[1],
+                origin[2] + p[0] * x_dir[2] + p[1] * y_dir[2],
+            ]
+        };
+        let curves: Vec<Curve> = (0..profile.len())
+            .map(|i| Curve::Line {
+                start: to_world(profile[i]),
+                end: to_world(profile[(i + 1) % profile.len()]),
+            })
+            .collect();
+        let normal = [
+            x_dir[1] * y_dir[2] - x_dir[2] * y_dir[1],
+            x_dir[2] * y_dir[0] - x_dir[0] * y_dir[2],
+            x_dir[0] * y_dir[1] - x_dir[1] * y_dir[0],
+        ];
+        let mut body = extrude(&curves, normal, dist, 0.0, DraftCorner::default(), true).unwrap();
+        for (angle, translate) in cuts {
+            let half = 0.5 * cube_side;
+            let cutter = make_box([-half, -half, -half], [cube_side; 3]).unwrap();
+            cutter
+                .transform(
+                    &solidcore_ops::affine::rotation([0.0; 3], [0.0, 0.0, -1.0], angle).unwrap(),
+                )
+                .unwrap();
+            cutter
+                .transform(&[
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [translate[0], translate[1], translate[2], 1.0],
+                ])
+                .unwrap();
+            body = boolean(body, cutter, BooleanOp::Subtract)
+                .unwrap()
+                .expect("trimmed extrusion");
+        }
+        body
+    };
+
+    let build_pair = || {
+        let a = make_trimmed(
+            [11.342_410_245_686_645, -0.131_359_661_209_200_87, 0.0],
+            [0.149_457_783_188_911, -0.988_768_107_821_169_8, 0.0],
+            [0.0, 0.0, 1.0],
+            0.232_969_015_696_771_95,
+            [
+                (
+                    1.411_951_754_422_377_2,
+                    [1.320_320_909_105_238, -1.734_668_430_748_084_4, 0.0],
+                ),
+                (
+                    1.429_601_151_352_659_9,
+                    [21.160_278_843_757_503, 1.264_251_243_156_476_3, 0.0],
+                ),
+            ],
+        );
+        let b = make_trimmed(
+            [12.268_885_740_641_496, -0.032_880_868_009_918_64, 0.0],
+            [0.079_338_814_550_011_21, -0.996_847_707_779_778_6, 0.0],
+            [0.0, 0.0, 1.0],
+            0.232_969_015_696_772,
+            [
+                (
+                    1.482_549_342_143_499_9,
+                    [2.158_665_444_907_626_4, -0.925_248_086_496_785_8, 0.0],
+                ),
+                (
+                    1.500_198_739_073_780_8,
+                    [22.160_743_215_383_512, 0.666_711_373_771_533_1, 0.0],
+                ),
+            ],
+        );
+        (a, b)
+    };
+
+    let (a, b) = build_pair();
+    let va = a.volume(1e-8).unwrap();
+    let vb = b.volume(1e-8).unwrap();
+    assert!((va - 24.413_442).abs() < 1e-3, "body A volume {va}");
+    assert!((vb - 24.413_442).abs() < 1e-3, "body B volume {vb}");
+
+    let joined = boolean(a, b, BooleanOp::Union)
+        .expect("union of overlapping thin extrusions must succeed")
+        .expect("union non-empty");
+    let chk = joined.check(CheckLevel::All).unwrap();
+    assert_eq!(chk.failures, 0, "union check failed:\n{}", chk.text);
+    let vj = joined.volume(1e-8).unwrap();
+    assert!(
+        (vj - 43.641_314).abs() < 1e-3,
+        "union volume {vj:.6} != 43.641314"
+    );
+
+    let (a2, b2) = build_pair();
+    let inter = boolean(a2, b2, BooleanOp::Intersect)
+        .expect("intersect of overlapping thin extrusions must succeed")
+        .expect("intersect non-empty");
+    let chk_i = inter.check(CheckLevel::All).unwrap();
+    assert_eq!(chk_i.failures, 0, "intersect check failed:\n{}", chk_i.text);
+    let vi = inter.volume(1e-8).unwrap();
+    assert!(
+        (vi - 5.185_570).abs() < 1e-3,
+        "intersect volume {vi:.6} != 5.185570"
+    );
+    assert!(
+        ((va + vb - vi) - vj).abs() < 1e-4,
+        "inclusion-exclusion mismatch: va={va} vb={vb} vi={vi} vj={vj}"
+    );
+}
