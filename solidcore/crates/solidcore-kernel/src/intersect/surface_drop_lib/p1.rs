@@ -1054,14 +1054,15 @@ pub(super) const RUNS_ALONG: f64 = 1.0;
 ///
 /// [`SolidError::InvalidInput`] for `3k` points (`k >= 2`), which upstream reads past
 /// (see the module notes). [`IntersectFailure::UvPolygonNotInDomain`] if neither
-/// curve is proved inside. The polygon is then left as given.
+/// curve is proved inside with the original nonzero legs preserved.
+/// The polygon is then left as given.
 pub fn fix_boundary_curves(
     ctrl_poly: &mut [Point3],
     uv_domain: &Extent2d,
     uv_tol_x: f64,
     uv_tol_y: f64,
 ) -> Result<bool> {
-    use super::boundary_moves::polygon_inside;
+    use super::boundary_moves::{keeps_legs, polygon_inside};
     if ctrl_poly.len() < 4 {
         return Ok(false);
     }
@@ -1069,7 +1070,7 @@ pub fn fix_boundary_curves(
     let changed = propose_boundary_curves(ctrl_poly, &traced, uv_domain, uv_tol_x, uv_tol_y)?;
     // A projected tangent constrains only one handle of each span.
     // Certify the complete result before committing any edits.
-    if !polygon_inside(None, ctrl_poly, uv_domain)? {
+    if !keeps_legs(&traced, ctrl_poly) || !polygon_inside(None, ctrl_poly, uv_domain)? {
         ctrl_poly.copy_from_slice(&traced);
         if polygon_inside(None, &traced, uv_domain)? {
             return Ok(false);

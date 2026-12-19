@@ -64,7 +64,7 @@
 //!    span that moved and whose bound is not proved or does not fit the budget (which is
 //!    negative where the trace accepted a short span over the tolerance; an unmoved span
 //!    needs nothing proved) refuses the curve. There is one fallback when the
-//!    proposed boundary edit itself loses containment. If all the original spans
+//!    proposed edit would leave the domain or erase a derivative. If all the original spans
 //!    are proved inside, keep them without charging for the rejected edit.
 //!    A contained proposal still has to meet the budget. The largest accepted span
 //!    bound is reported ([`MoveBound::spent`]) for the drop to add to the deviation it
@@ -1005,7 +1005,8 @@ pub fn fix_boundary_curves_bounded(
         return Ok(upstream_changed);
     }
 
-    let proposal_inside = polygon_inside(Some(k), &upstream, uv_domain)?;
+    let proposal_valid =
+        keeps_legs(&traced, &upstream) && polygon_inside(Some(k), &upstream, uv_domain)?;
 
     // Reuse the rejected proposal's storage. No partial edits may escape
     // on refusal or cancellation, even when the caller retries in place.
@@ -1099,9 +1100,9 @@ pub fn fix_boundary_curves_bounded(
 
     // 6. the total move of every span, against the traced polygon
     let Some(spent) = polygon_bound(k, bound, &traced, ctrl_poly, uv_domain, bound.budget)? else {
-        // A proposal can leave the domain on the other axis. Preserve
+        // Clipping can erase a tangent or miss the other axis. Preserve
         // a certified original only if the bounded repair also failed.
-        if !proposal_inside && polygon_inside(Some(k), &traced, uv_domain)? {
+        if !proposal_valid && polygon_inside(Some(k), &traced, uv_domain)? {
             return Ok(false);
         }
         // a measured refusal: the move does not fit what is left of the tolerance
@@ -1114,44 +1115,25 @@ pub fn fix_boundary_curves_bounded(
     Ok(changed)
 }
 
-/// A cubic can stay inside the domain with a handle outside. Subdivide only
-/// ambiguous hulls, with outward rounding. An endpoint outside the proof
-/// interval cannot be improved by further splitting. The budget limits total
-/// work even at a tangency to a domain boundary.
+/// The hull usually decides. A curve can also touch the boundary
+/// between knots with both inner controls outside the domain.
 fn coordinate_inside(points: [f64; 4], lo: f64, hi: f64) -> bool {
-    let mut splits = f64::MANTISSA_DIGITS;
-    let mut pending = Vec::new();
-    let mut span = points.map(|v| Ivl::new(v, v));
-    let inside = |x: Ivl| lo <= x.lo && x.hi <= hi;
-    loop {
-        let [a, b, c, d] = span;
-        if !inside(a) || !inside(d) {
-            return false;
-        }
-        if inside(b) && inside(c) {
-            let Some(next) = pending.pop() else {
-                return true;
-            };
-            span = next;
-            continue;
-        }
-        if splits == 0 {
-            return false;
-        }
-        splits -= 1;
-        let half = |x: Ivl, y: Ivl| {
-            if x.lo == y.lo && x.hi == y.hi {
-                x
-            } else {
-                (x + y).mul_f64(0.5)
-            }
-        };
-        let (ab, bc, cd) = (half(a, b), half(b, c), half(c, d));
-        let (abc, bcd) = (half(ab, bc), half(bc, cd));
-        let mid = half(abc, bcd);
-        pending.push([mid, bcd, cd, d]);
-        span = [a, ab, abc, mid];
-    }
+    use crate::surface::bspline_coincide::cubic_at_least;
+    points.iter().all(|v| v.is_finite())
+        && cubic_at_least(points, lo)
+        && cubic_at_least(points.map(|v| -v), -hi)
+}
+
+/// Each outer pair of a cubic defines one endpoint derivative. A
+/// proposal may shorten a nonzero leg but must not erase it. An
+/// originally stationary endpoint remains legal.
+pub(super) fn keeps_legs(before: &[Point3], after: &[Point3]) -> bool {
+    let stationary = |leg: &[Point3]| matches!(leg,[a,b] if (a.x,a.y)==(b.x,b.y));
+    before
+        .windows(2)
+        .zip(after.windows(2))
+        .enumerate()
+        .all(|(i, (old, new))| i % 3 == 1 || !stationary(new) || stationary(old))
 }
 
 /// Prove the curve is inside, even if its control polygon is not.
@@ -1195,7 +1177,7 @@ fn polygon_bound(
         let (Some(old), Some(new)) = (span_of(traced, s), span_of(moved, s)) else {
             return Err(SolidError::invalid_input(OP, "control point index"));
         };
-        if !span_inside(new, dom) {
+        if !keeps_legs(&old, &new) || !span_inside(new, dom) {
             return Ok(None);
         }
         match bound.span_bound(old, new, dom) {
@@ -2103,6 +2085,67 @@ mod tests {
     }
 
     #[test]
+    fn clipping_cannot_erase_a_nonzero_tangent() {
+        for side in 0..4 {
+            let original = poly(side, (0.5, -0.125), (0.5, 0.), (0.75, 0.125));
+            let mut curve = original.clone();
+            assert!(fix_boundary_curves(&mut curve, &DOM, TOL, TOL).is_err());
+            assert_eq!(curve, original);
+            let budget = plane(1., 1., 1.);
+            assert!(bounded(&mut curve, &[0., 1., 2.], &DOM, &budget).is_err());
+            assert_eq!(curve, original);
+            assert!(budget.refused());
+            assert_eq!(budget.spent(), 0.);
+        }
+    }
+
+    #[test]
+    fn an_end_clamp_must_not_create_a_stationary_endpoint() {
+        let start = Point3::new(0.5, 0., 0.);
+        for y in [-0.125, 0.] {
+            let original = [
+                start,
+                Point3::new(0.5, y, 0.),
+                Point3::new(0.75, 0.5, 0.),
+                Point3::new(1., 0.75, 0.),
+            ];
+            let mut curve = original;
+            let lost = y != 0.;
+            assert_eq!(
+                fix_boundary_curves(&mut curve, &DOM, TOL, TOL).is_err(),
+                lost
+            );
+            assert_eq!(curve, original);
+            assert_eq!(
+                bounded(&mut curve, &[0., 1.], &DOM, &plane(1., 1., 1.)).is_err(),
+                lost
+            );
+            assert_eq!(curve, original);
+        }
+    }
+
+    #[test]
+    fn a_cubic_touching_the_boundary_at_one_third_is_inside() {
+        // (3t-1)^2 (1+t)/9. The represented coefficients satisfy
+        // 2a = -3b, c = 2b and d = 8a exactly.
+        let y = [1. / 9., -2. / 27., -4. / 27., 8. / 9.];
+        assert!(coordinate_inside(y, 0., 1.));
+        let original = [0.1, 0.3, 0.5, 0.7]
+            .into_iter()
+            .zip(y)
+            .map(|(x, y)| Point3::new(x, y, 0.))
+            .collect::<Vec<_>>();
+        let mut curve = original.clone();
+        assert!(!fix_boundary_curves(&mut curve, &DOM, TOL, TOL).unwrap());
+        assert!(!bounded(&mut curve, &[0., 1.], &DOM, &plane(1., 1., 0.)).unwrap());
+        assert_eq!(curve, original);
+        let mut outside = y;
+        outside[1] = f64::from_bits(y[1].to_bits() + 1);
+        assert!(!coordinate_inside(outside, 0., 1.));
+        assert!(coordinate_inside(y.map(|v| -v), -1., 0.));
+    }
+
+    #[test]
     fn an_outside_handle_need_not_move_a_proved_interior_curve() {
         let original = poly(0, (0.4, -1e-5), (0.5, 0.2), (0.6, 0.3));
         let mut p = original.clone();
@@ -2113,7 +2156,7 @@ mod tests {
     }
 
     #[test]
-    fn a_second_subdivision_proves_an_interior_curve_without_a_move() {
+    fn a_cubic_with_an_exterior_control_is_proved_inside_without_a_move() {
         let original =
             [(0.2, 0.9), (0.4, 1.12), (0.6, 0.5), (0.8, 0.25)].map(|(x, y)| Point3::new(x, y, 0.));
         let mut p = original;
