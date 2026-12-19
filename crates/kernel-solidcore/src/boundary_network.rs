@@ -924,7 +924,7 @@ const SIDE_CUT_MARGIN: f64 = 1e-6;
 
 /// How near an end of a ring's curve (a fraction of its interval) the seam vertex may be and not
 /// cut the ring's proof there. A piece across the seam, however short, has no bound (#35147
-/// review: a seam 2.8e-7 of the ring from its start, inside [`SIDE_CUT_MARGIN`], left an edge
+/// review: a seam about 3e-7 of the ring from its start, inside [`SIDE_CUT_MARGIN`], left an edge
 /// tolerance over 1 mm); a seam within this of the start (a few 1e-11 mm round a ring of
 /// radius 10) is the ring's start to rounding, as where the first curve across meets the ring
 /// at its start, and the proof takes the ring whole.
@@ -1955,7 +1955,7 @@ mod tests {
     }
 
     /// A seam a hair from the rings' starts: the first line at 1e-4° (1.7e-5 mm round the rings
-    /// from their start at 0°, a parameter of 2.8e-7 of the circle), the others at 90°, 180° and
+    /// from their start at 0°, about 3e-7 of the circle's parameter), the others at 90°, 180° and
     /// 270°. The seam vertex on each ring is closer to the ring's start than a side's corner
     /// may be and split it ([`SIDE_CUT_MARGIN`]), but the ring's proof is still cut there
     /// ([`RING_PROOF_MARGIN`]): proved as one piece across the seam, its bound left an edge
