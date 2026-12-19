@@ -5240,7 +5240,11 @@ fn resize_sets_the_count_from_a_round_of_a_pattern_with_two_rounds() {
     run(&mut s, "solid.hole", json!({"position": [10, 15, 20], "diameter": 4, "name": "H"}));
     run(&mut s, "solid.fillet", json!({"edges": [[12, 15, 20]], "radius": 0.5, "name": "Rim"}));
     run(&mut s, "solid.chamfer", json!({"edges": [[12, 15, 0]], "distance": 0.5, "name": "Under"}));
-    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H", "Rim", "Under"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10, "name": "Row"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["H", "Rim", "Under"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10, "name": "Row"}),
+    );
     let off = 0.5 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
     let copied_rim = cad_values::Vec3::new(32.0 + off, 15.0, 20.0 - off);
     assert_eq!(crate::resize_sizes(&s, copied_rim, None), [("count1".to_string(), "3".to_string())]);

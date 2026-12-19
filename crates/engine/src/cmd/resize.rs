@@ -123,7 +123,8 @@ fn face_surface_named(s: &Session, point: Vec3, body: Option<&str>, name: &str) 
     st.bodies.iter().filter(|b| body.is_none_or(|t| b.name == t)).find_map(|b| {
         let tolerance = (b.body.size() * 1e-3).max(1e-3);
         let index = b.body.face_at(point, tolerance)?;
-        (solidcraft_doc::naming::face_names(b).get(index).map(String::as_str) == Some(name)).then(|| solidcraft_kernel::face_surface(&b.body, index))?
+        (solidcraft_doc::naming::face_names(b).get(index).map(String::as_str) == Some(name))
+            .then(|| solidcraft_kernel::face_surface(&b.body, index))?
     })
 }
 
@@ -187,9 +188,9 @@ fn own_size(s: &Session, r: &Resized, point: Vec3, body: Option<&str>) -> std::r
             };
             Err(format!("that face of {n} is {part}: Resize sets the drill's diameter from the drill's wall, so change the rest in the hole"))
         }
-        FeatureKind::Import { .. } | FeatureKind::MeshImport { .. } => Err(format!(
-            "that face is a face of the base feature {n}, which has no sizes: Press Pull, Offset Face or Transform Face changes it"
-        )),
+        FeatureKind::Import { .. } | FeatureKind::MeshImport { .. } => {
+            Err(format!("that face is a face of the base feature {n}, which has no sizes: Press Pull, Offset Face or Transform Face changes it"))
+        }
         _ => Err(format!("that face is a face of {n}, which has no size Resize sets: Press Pull or Offset Face moves the face")),
     }
 }
