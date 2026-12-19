@@ -19418,6 +19418,93 @@ fn a_capture_step_looks_for_a_missing_face_once_per_model_state() {
     assert!(solved.errors.iter().any(|(id, _, _)| *id == 102), "{:?}", solved.errors);
 }
 
+/// `parts` parts inserted as their own components, each a STEP file of a bracket with two bores
+/// and a round pin, placed turned away from the origin (as inserted parts are), and a component
+/// holding an 80 x 80 x 20 plate under none of them. The document and the plate's component.
+fn parts_beside_a_plate(parts: usize) -> (Document, u64) {
+    let mut doc = Document::new("hole beside parts");
+    let mut bracket = kernel::box_solid(Vec3::ZERO, Vec3::new(20.0, 10.0, 10.0)).unwrap();
+    for x in [5.0, 15.0] {
+        let bore = kernel::cylinder(Vec3::new(x, 5.0, -1.0), Vec3::Z, 2.0, 12.0).unwrap();
+        bracket = kernel::boolean(&bracket, &bore, kernel::BoolOp::Cut).unwrap().unwrap();
+    }
+    let pin = kernel::cylinder(Vec3::new(5.0, 20.0, 0.0), Vec3::Z, 3.0, 15.0).unwrap();
+    for i in 0..parts {
+        let along = rigid(Vec3::new(30.0 * i as f64, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+        let (a, b) = (kernel::transform_matrix(&bracket, along).unwrap(), kernel::transform_matrix(&pin, along).unwrap());
+        let step: Arc<str> = kernel::step_export(&[&a, &b], "test").unwrap().into();
+        let comp = doc.add_component(Some(&format!("Part {i}")), 0).unwrap();
+        let o = doc.occurrences.iter_mut().find(|o| o.component == comp).unwrap();
+        o.transform = rigid(Vec3::new(0.0, 0.0, 5.0 * i as f64), Vec3::ZERO, Vec3::Z, 0.05 * i as f64);
+        let kind =
+            FeatureKind::Import { file: format!("part{i}.step"), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
+        let id = doc.add_feature(kind, Some(&format!("Part {i}"))).unwrap();
+        doc.feature_mut(id).unwrap().component = comp;
+    }
+    let plate_part = doc.add_component(Some("Plate part"), 0).unwrap();
+    block(&mut doc, "Plate", Vec3::new(-100.0, -100.0, -40.0), [80.0, 80.0, 20.0]);
+    let id = doc.features.last().unwrap().id;
+    doc.feature_mut(id).unwrap().component = plate_part;
+    (doc, plate_part)
+}
+
+/// A 4.2 mm hole 15 mm deep into the top of the plate of [`parts_beside_a_plate`], in its component.
+fn hole_into_the_plate(doc: &mut Document, comp: u64) -> u64 {
+    let kind: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "hole", "position": [-60, -60, -20], "direction": [0, 0, -1], "diameter": "4.2", "depth": "15",
+    }))
+    .unwrap();
+    let id = doc.add_feature(kind, Some("Hole")).unwrap();
+    doc.feature_mut(id).unwrap().component = comp;
+    doc.feature_mut(id).unwrap().participants = vec!["Plate".into()];
+    id
+}
+
+/// What drilling [`hole_into_the_plate`] beside `parts` parts costs and makes: the bodies beside
+/// the plate whose exact box the hole measured first (no other step of the design had), the
+/// bodies beside the plate, and the drilled plate's measure as bits.
+fn drill_beside_parts(parts: usize) -> (usize, usize, [u64; 11]) {
+    let (mut doc, comp) = parts_beside_a_plate(parts);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let before: Vec<kernel::Body> = model.state().bodies.iter().filter(|b| b.name != "Plate").map(|b| b.body.clone()).collect();
+    let unmeasured: Vec<&kernel::Body> = before.iter().filter(|b| !b.has_cached_exact_bounds()).collect();
+    hole_into_the_plate(&mut doc, comp);
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let read = unmeasured.iter().filter(|b| b.has_cached_exact_bounds()).count();
+    let m = kernel::measure(&model.state().body("Plate").unwrap().body).unwrap();
+    let bits = [
+        m.volume.to_bits(),
+        m.area.to_bits(),
+        m.centroid.x.to_bits(),
+        m.centroid.y.to_bits(),
+        m.centroid.z.to_bits(),
+        m.bbox.min.x.to_bits(),
+        m.bbox.min.y.to_bits(),
+        m.bbox.min.z.to_bits(),
+        m.bbox.max.x.to_bits(),
+        m.bbox.max.y.to_bits(),
+        m.faces as u64,
+    ];
+    (read, before.len(), bits)
+}
+
+/// A hole into a plate beside parts inserted as components drills the plate as it does alone, and
+/// measures the exact box of none of those parts, all clear of its axis: a part read from a file
+/// builds its kernel form to be measured, most of a hole's time in an assembly of hundreds of
+/// parts. A box that holds each part's, known without measuring it, shows it clear.
+#[test]
+fn a_hole_beside_inserted_parts_measures_none_of_them() {
+    let (read, beside, bits) = drill_beside_parts(6);
+    assert_eq!(beside, 12, "a bracket and a pin in each part");
+    let (_, alone, by_itself) = drill_beside_parts(0);
+    assert_eq!(alone, 0);
+    assert_eq!(bits, by_itself, "the plate is drilled as it is alone");
+    assert_eq!(read, 0, "no part beside the plate is measured");
+}
+
 #[test]
 fn cam_profile_uses_retained_curves() {
     use crate::joints::cam::CamProfile;

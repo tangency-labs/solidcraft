@@ -3318,12 +3318,12 @@ impl Body {
 
     /// Two boxes, one of which holds every point [`Body::edges`] and [`Body::edge_polylines`]
     /// give, up to the rounding of evaluating them, read from the record's curves without
-    /// sampling them or moving the record (#28212; `record_edge_bounds` says why a record's box
+    /// sampling them or moving the record (#28212; `record_bounds::edge_bounds` says why a record's box
     /// holds them). The same box twice, but for a body placed lazily and not moved yet: its edges
     /// are then its part's moved by the placement (a circle's frame made orthonormal again, which
     /// the part's box allows for), in the part's box moved by it, or the part's own, in the
     /// part's box, should the move fail; the record is not moved for either. `None` where no box
-    /// is proved: a mesh body, a body another kernel holds, and the curves `record_edge_bounds`
+    /// is proved: a mesh body, a body another kernel holds, and the curves `record_bounds::edge_bounds`
     /// refuses. A body with no edge has empty boxes.
     pub fn edge_point_bounds(&self) -> Option<[Aabb3; 2]> {
         if self.mesh.is_some() {
@@ -3332,7 +3332,7 @@ impl Body {
         match &self.record {
             RecordCell::Held(_) => None,
             RecordCell::Moved(lazy) if lazy.made.get().is_none() => {
-                let part = record_edge_bounds(lazy.source())?;
+                let part = solidcore_ops::record_bounds::edge_bounds(lazy.source())?;
                 if part.is_empty() {
                     return Some([part, part]);
                 }
@@ -3341,7 +3341,36 @@ impl Body {
                         .ok()?;
                 Some([Aabb3 { min: v3(lo), max: v3(hi) }, part])
             }
-            RecordCell::Ready(_) | RecordCell::Moved(_) => record_edge_bounds(self.record()).map(|b| [b, b]),
+            RecordCell::Ready(_) | RecordCell::Moved(_) => solidcore_ops::record_bounds::edge_bounds(self.record()).map(|b| [b, b]),
+        }
+    }
+
+    /// A box that holds the body's exact box ([`Body::exact_bounds`]), known without measuring
+    /// it: the exact box itself when it is known (measured, a mesh body's, another kernel's), else
+    /// one proved from the record without building its kernel form
+    /// ([`solidcore_ops::record_bounds::enclosing_bounds`]). For a body placed lazily and not moved yet, its part's box (measured or proved) moved by the
+    /// placement; the record is not moved (this does not cover [`LazyMove::record`]'s last resort
+    /// of keeping the unmoved source record when both `moved` and `mapped` fail, as
+    /// [`Body::outline_bounds`] assumes too). `None` where no box is proved. A query about a point
+    /// or a line far from the body can pass it over with this box, where the exact box of a part
+    /// read from a file first builds its kernel form.
+    pub fn enclosing_bounds(&self) -> Option<Aabb3> {
+        if let Some(held) = self.held_bounds() {
+            return Some(held);
+        }
+        if self.is_mesh() {
+            return self.exact_bounds().ok();
+        }
+        if let Some(b) = self.cached_bounds() {
+            return Some(b);
+        }
+        match &self.record {
+            RecordCell::Held(_) => None,
+            RecordCell::Moved(lazy) if lazy.made.get().is_none() => {
+                let measured = lazy.source_bounds().lock().ok().and_then(|g| *g);
+                solidcore_ops::record_bounds::placed_enclosing_bounds(lazy.source(), measured, &lazy.matrix)
+            }
+            RecordCell::Ready(_) | RecordCell::Moved(_) => solidcore_ops::record_bounds::enclosing_bounds(self.record()),
         }
     }
 
@@ -6450,94 +6479,6 @@ fn record_outline(record: &Brep) -> Aabb3 {
     b
 }
 
-/// The box of every point [`edge_points`] samples a record's edges at ([`Body::edge_point_bounds`]):
-/// each edge's curve (`parameters()`, as it samples it) at parameters within its interval,
-/// evaluated by `CurveEval::point`. `None` when an edge's curve gives no such box, or a number in
-/// it is not finite.
-///
-/// Why it holds them, in exact arithmetic (the rounding of the evaluation is the caller's margin):
-/// - a line, `start + (end - start) t`: each coordinate runs between its values at the
-///   interval's ends;
-/// - a circle or an ellipse, `origin + r0 cos t x + r1 sin t y`: coordinate `i` is within
-///   `|x_i| |r0| + |y_i| |r1|` of the origin's, and within `max(|r0|, |r1|)` once its axes are
-///   orthonormal (a rigid move makes them so: [`crate::placement::moved`]); the box takes the
-///   larger of the two;
-/// - a polyline: on a segment between two of its points, or its first or last point;
-/// - a spline: with the interval within its domain `[knots[p], knots[n]]` (degree `p` at least
-///   1, `n` points, knots finite and not decreasing) the basis functions there are at least zero
-///   and sum to one, and with every weight above zero each point is a convex combination of the
-///   control points (their homogeneous coordinates divided by their weights). An interval past
-///   the domain (where it continues as its end span's polynomial) or a weight that is not above
-///   zero gives no box;
-/// - an intersection curve is solved off its leader, by any amount: no box.
-fn record_edge_bounds(record: &Brep) -> Option<Aabb3> {
-    let mut b = Aabb3::EMPTY;
-    for e in &record.edges {
-        edge_curve_bounds(e.parameters(), e.interval, &mut b)?;
-    }
-    Some(b)
-}
-
-/// Grows `b` by a box holding `c` at parameters within `interval` ([`record_edge_bounds`]).
-fn edge_curve_bounds(c: &Curve, [t0, t1]: [f64; 2], b: &mut Aabb3) -> Option<()> {
-    if !(t0.is_finite() && t1.is_finite()) {
-        return None;
-    }
-    let (lo, hi) = (t0.min(t1), t0.max(t1));
-    match c {
-        Curve::Line { start, end } => {
-            let (s, d) = (v3(*start), v3(*end) - v3(*start));
-            hold_point(b, s + d * lo)?;
-            hold_point(b, s + d * hi)
-        }
-        Curve::Circle { frame, radius } => hold_conic(b, frame, [*radius, *radius]),
-        Curve::Ellipse { frame, radii } => hold_conic(b, frame, *radii),
-        Curve::Polyline { points } => points.iter().try_for_each(|p| hold_point(b, v3(*p))),
-        Curve::Spline { knots, points } => {
-            within_knots(knots, points.len(), lo, hi)?;
-            points.iter().try_for_each(|p| hold_point(b, v3(*p)))
-        }
-        Curve::RationalSpline { knots, homogeneous } => {
-            within_knots(knots, homogeneous.len(), lo, hi)?;
-            homogeneous.iter().try_for_each(|h| {
-                let w = h[3];
-                if !(w > 0.0) {
-                    return None;
-                }
-                hold_point(b, Vec3::new(h[0] / w, h[1] / w, h[2] / w))
-            })
-        }
-        Curve::SurfaceIntersection { .. } => None,
-    }
-}
-
-/// Grows `b` by `p`; `None` for a point that is not finite.
-fn hold_point(b: &mut Aabb3, p: Vec3) -> Option<()> {
-    if !p.is_finite() {
-        return None;
-    }
-    b.add(p);
-    Some(())
-}
-
-/// Grows `b` by the box of a conic on `frame` with radii `r0` and `r1` ([`record_edge_bounds`]).
-fn hold_conic(b: &mut Aabb3, frame: &brep::Frame, [r0, r1]: [f64; 2]) -> Option<()> {
-    let ([x0, x1, x2], [y0, y1, y2]) = (frame.x_axis, frame.y_axis);
-    let round = r0.abs().max(r1.abs());
-    let half = |x: f64, y: f64| (x.abs() * r0.abs() + y.abs() * r1.abs()).max(round);
-    let reach = Vec3::new(half(x0, y0), half(x1, y1), half(x2, y2));
-    hold_point(b, v3(frame.origin) - reach)?;
-    hold_point(b, v3(frame.origin) + reach)
-}
-
-/// `Some` when `[lo, hi]` lies within the domain `[knots[p], knots[n]]` of a spline with `n`
-/// points, its degree `p` at least 1 and its knots finite and not decreasing.
-fn within_knots(knots: &[f64], n: usize, lo: f64, hi: f64) -> Option<()> {
-    let p = knots.len().checked_sub(n + 1).filter(|&p| p >= 1)?;
-    let rising = knots.iter().all(|k| k.is_finite()) && knots.windows(2).all(|w| matches!(w, [a, b] if a <= b));
-    (rising && *knots.get(p)? <= lo && hi <= *knots.get(n)?).then_some(())
-}
-
 /// solidcore-ops' error of a query: an argument it refuses is the caller's input, anything else
 /// the kernel's failure.
 /// The direction faces `faces` (each a body and a record face index of it; several bodies may
@@ -6718,3 +6659,7 @@ mod section_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "enclosing_bounds_tests.rs"]
+mod enclosing_bounds_tests;

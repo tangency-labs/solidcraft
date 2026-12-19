@@ -317,6 +317,13 @@ impl Body {
         }
     }
 
+    /// A box holding its exact box, known without measuring it: the box its kernel gives, or
+    /// `None` where it gives none.
+    #[must_use]
+    pub fn enclosing_bounds(&self) -> Option<cad_geom::Aabb3> {
+        self.exact_bounds().ok()
+    }
+
     /// The box its kernel gives, to frame a view; empty (counted) where it gives none.
     #[must_use]
     pub fn outline_bounds(&self) -> cad_geom::Aabb3 {

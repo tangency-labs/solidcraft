@@ -30,6 +30,7 @@ pub mod drawing_break;
 pub mod eigen;
 pub mod ellipse_distance;
 pub mod emboss_patch;
+pub mod enclosure;
 pub mod endpoint_incidence;
 pub mod exact;
 pub mod extrude;

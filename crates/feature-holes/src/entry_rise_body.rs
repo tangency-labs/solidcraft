@@ -188,6 +188,11 @@ pub fn body_entry_rise(body: &Body, position: Vec3, normal: Vec3, reach: f64, to
     if body.is_mesh() || !(reach > 0.0 && reach.is_finite()) {
         return 0.0;
     }
+    // A body whose box known without measuring it ([`Body::enclosing_bounds`]) does not hold the
+    // point does not hold it either: a part far from the hole is passed over unmeasured.
+    if body.enclosing_bounds().is_some_and(|b| !k::box_contains(arr(b.min), arr(b.max), arr(position), tol)) {
+        return 0.0;
+    }
     let bb = body.exact_bounds().ok().map(|b| (arr(b.min), arr(b.max)));
     if let Some((min, max)) = bb
         && !k::box_contains(min, max, arr(position), tol)
