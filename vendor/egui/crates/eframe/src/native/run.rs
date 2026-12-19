@@ -357,13 +357,43 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         profiling::function_scope!(match &event {
             UserEvent::RequestRepaint { .. } => "UserEvent::RequestRepaint",
+            #[cfg(target_os = "ios")]
+            UserEvent::RequestRepaintForWindow { .. } => "UserEvent::RequestRepaintForWindow",
             UserEvent::RunLogicNow { .. } => "UserEvent::RunLogicNow",
+            #[cfg(target_os = "ios")]
+            UserEvent::RunLogicNowForWindow { .. } => "UserEvent::RunLogicNowForWindow",
             #[cfg(feature = "accesskit")]
             UserEvent::AccessKitActionRequest(_) => "UserEvent::AccessKitActionRequest",
         });
 
         event_loop_context::with_event_loop_context(event_loop, move || {
             let event_result = match event {
+                #[cfg(target_os = "ios")]
+                UserEvent::RequestRepaintForWindow {
+                    window_id,
+                    viewport_id,
+                    when,
+                    cumulative_pass_nr,
+                } => {
+                    let current = self
+                        .winit_app
+                        .egui_ctx_for_window(window_id)
+                        .map(|ctx| ctx.cumulative_pass_nr_for(viewport_id));
+                    if current.is_some_and(|pass| {
+                        pass == cumulative_pass_nr || pass == cumulative_pass_nr.saturating_add(1)
+                    }) {
+                        if let Some(window) = self
+                            .winit_app
+                            .window_id_from_viewport_in_window(window_id, viewport_id)
+                        {
+                            Ok(EventResult::RepaintAt(window, when))
+                        } else {
+                            Ok(EventResult::Wait)
+                        }
+                    } else {
+                        Ok(EventResult::Wait)
+                    }
+                }
                 UserEvent::RequestRepaint {
                     when,
                     cumulative_pass_nr,
@@ -372,10 +402,10 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
                     let current_pass_nr = self
                         .winit_app
                         .egui_ctx()
-                        .map_or(0, |ctx| ctx.cumulative_pass_nr_for(viewport_id));
-                    if current_pass_nr == cumulative_pass_nr
-                        || current_pass_nr == cumulative_pass_nr + 1
-                    {
+                        .map(|ctx| ctx.cumulative_pass_nr_for(viewport_id));
+                    if current_pass_nr.is_some_and(|pass| {
+                        pass == cumulative_pass_nr || pass == cumulative_pass_nr + 1
+                    }) {
                         log::trace!("UserEvent::RequestRepaint scheduling repaint at {when:?}");
                         if let Some(window_id) =
                             self.winit_app.window_id_from_viewport_id(viewport_id)
@@ -409,9 +439,34 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
                     if let Some(window_id) = self.winit_app.window_id_from_viewport_id(viewport_id)
                     {
                         log::trace!("UserEvent::RunLogicNow running pass for {window_id:?}");
-                        let event_result = self
-                            .winit_app
-                            .run_ui_and_paint(event_loop, window_id, PassMode::LogicOnly);
+                        let event_result = self.winit_app.run_ui_and_paint(
+                            event_loop,
+                            window_id,
+                            PassMode::LogicOnly,
+                        );
+                        self.handle_event_result(event_loop, event_result);
+                        Ok(EventResult::Wait)
+                    } else {
+                        Ok(EventResult::Wait)
+                    }
+                }
+                #[cfg(target_os = "ios")]
+                UserEvent::RunLogicNowForWindow {
+                    window_id,
+                    viewport_id,
+                } => {
+                    if let Some(target_window) = self
+                        .winit_app
+                        .window_id_from_viewport_in_window(window_id, viewport_id)
+                    {
+                        log::trace!(
+                            "UserEvent::RunLogicNowForWindow running pass for {target_window:?}"
+                        );
+                        let event_result = self.winit_app.run_ui_and_paint(
+                            event_loop,
+                            target_window,
+                            PassMode::LogicOnly,
+                        );
                         self.handle_event_result(event_loop, event_result);
                         Ok(EventResult::Wait)
                     } else {
@@ -541,6 +596,28 @@ pub fn run_wgpu(
         })?;
     }
 
+    #[cfg(target_os = "ios")]
+    if let Some(factory) = native_options.ios_scene_app_creator.take() {
+        if egui_ctx.is_some() {
+            return Err(crate::Error::AppCreation(Box::from(
+                "`run_native_ext` with a custom `egui_ctx` is not supported with `ios_scene_app_creator`; configure each scene's context in `IosSceneAppCreator`",
+            )));
+        }
+        if native_options.window_builder.is_some() {
+            return Err(crate::Error::AppCreation(Box::from(
+                "`NativeOptions::window_builder` cannot be cloned across iOS scenes; configure `NativeOptions::viewport` instead",
+            )));
+        }
+        winit::platform::ios::enable_scene_windows();
+        let event_loop = create_event_loop(&mut native_options)?;
+        let scene_apps = super::wgpu_integration::IosSceneApps::new(
+            &event_loop,
+            app_name,
+            native_options,
+            factory,
+        );
+        return run_and_exit(event_loop, scene_apps);
+    }
     let event_loop = create_event_loop(&mut native_options)?;
     let wgpu_eframe =
         WgpuWinitApp::new(&event_loop, app_name, native_options, egui_ctx, app_creator);

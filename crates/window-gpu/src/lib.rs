@@ -13,6 +13,24 @@ pub use egui_wgpu::wgpu;
 #[cfg(not(target_arch = "wasm32"))]
 pub use egui_winit;
 
+/// Non-reading presence check for UIKit's system pasteboard text on iOS (`hasStrings`).
+#[cfg(target_os = "ios")]
+pub fn ios_clipboard_has_text() -> bool {
+    egui_winit::winit::platform::ios::clipboard::has_text()
+}
+
+/// Explicit user-initiated read of UIKit's system pasteboard text on iOS.
+#[cfg(target_os = "ios")]
+pub fn ios_clipboard_text() -> Option<String> {
+    egui_winit::winit::platform::ios::clipboard::text()
+}
+
+/// Explicit user-initiated read of UIKit's system pasteboard image (as PNG bytes) on iOS.
+#[cfg(target_os = "ios")]
+pub fn ios_clipboard_image_png() -> Option<Vec<u8>> {
+    egui_winit::winit::platform::ios::clipboard::image_png()
+}
+
 pub mod painter;
 pub mod recovery;
 #[cfg(not(target_arch = "wasm32"))]
