@@ -7044,6 +7044,14 @@ fn a_spline_face_imported_with_coarse_distance_accuracy_keeps_its_boundary() {
         assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8]);
         assert_eq!(s.brep.tolerance, uncertainty, "source tolerance is retained for accepting data");
         assert!(trims.0.load(std::sync::atomic::Ordering::Relaxed) >= 2, "the horizontal boundaries need quadratic pcurves");
+        // The parameter warp changes only the coordinates on the top plane, not the
+        // unit cube it bounds: its closed body's volume is 1 * 1 * 1 mm³.
+        // Check before healing, which could otherwise conceal an import defect.
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+        let check = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "accuracy {uncertainty}: {check}");
+        let volume = body.mass_properties(1e-9).unwrap().volume;
+        assert!((volume - 1.0).abs() < 1e-9, "accuracy {uncertainty}: {volume} mm³");
         let f = s.brep.faces.iter().find(|f| matches!(f.surface, BSurface::Spline { .. })).unwrap();
         let surface = SurfaceEval::new(f.parameters()).unwrap();
         for l in &f.loops {
