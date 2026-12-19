@@ -4205,6 +4205,82 @@ pub(crate) fn close_corners_on(
         // leans backward out of either panel: exact-anchor corners (e.g. a leaning converted wall)
         // still close as before, while unstretched inside-bend parent panels stay open.
         let band = if !across && side_q < 0.0 && open_in.is_none() && (parts(mf, &on_f, e1) || parts(mw, &on_w, e2)) { 0.0 } else { t };
+        let (cf, cw) = (on_f.origin + on_f.dir * s1, on_w.origin + on_w.dir * s2);
+        // The rip runs with the new flange's material on its left. `into_f` and `into_w` are the
+        // way a lap cuts each panel back from that edge, square to it.
+        let up = mf.perp().dot(if e1 == 0.0 { on_f.dir } else { -on_f.dir }) > 0.0;
+        let (edge_f, edge_w) = (if up { mf } else { -mf }, if up { mw } else { -mw });
+        let (into_f, into_w) = (edge_f.perp(), -edge_w.perp());
+        // One flange meets the corner square to its own bend and the other is far off square.
+        // A mitre would cut both back from the same line, and the square end would open a slot
+        // on the face the slanted flange already covers. The slanted flange keeps the square end
+        // it was drawn with. The square one stops the rule's gap past that flange's inner face.
+        // A milder difference still mitres: see [`BUTT_SLANT_SIN`].
+        let (lean_f, lean_w) = (meeting_lean(mf, on_f.dir), meeting_lean(mw, on_w.dir));
+        let square = |lean: Option<f64>| lean.is_some_and(|s| s >= BUTT_SQUARE_SIN);
+        let slant = |lean: Option<f64>| lean.is_some_and(|s| s < BUTT_SLANT_SIN);
+        let (square_f, square_w) = (square(lean_f) && slant(lean_w), square(lean_w) && slant(lean_f));
+        if square_f || square_w {
+            let square_is_f = square_f;
+            let (region, origins_sq, an, side, end, at, m, corner, place_sq, place_sl, into, span) = if square_is_f {
+                (&rf, of.clone(), &on_f, -1.0, e1, s1, mf, cf, pf, pw, into_f, nb.length)
+            } else {
+                (&rw, ow.clone(), &on_w, side_w, e2, s2, mw, cw, pw, pf, into_w, ob.length)
+            };
+            if let (Some(moved), Some(cut)) =
+                (to_line(region, origins_sq, an, side, end, at, m, band)?, gap_behind(place_sq, place_sl, corner, into, span, t, gap))
+                && moved.rise > 1e-9
+            {
+                let h = moved.rise;
+                let panel = if square_is_f { f } else { w };
+                if let Some(x) = sheet.panels.get_mut(panel) {
+                    x.region = moved.region;
+                }
+                if let Some(origin) = origins.get_mut(panel) {
+                    *origin = moved.origins;
+                }
+                if open_in.is_some()
+                    && let Some(x) = sheet.panels.get_mut(p)
+                {
+                    let source = origins.get(p).map(|source| copied_origins(source, &mut history_work)).unwrap_or_default();
+                    let (region, source) = fill_bites(&x.region, source, c1, reach);
+                    x.region = region;
+                    if let Some(origin) = origins.get_mut(p) {
+                        *origin = source;
+                    }
+                }
+                if let Some(Joint { a, b, kind: JointKind::Bend(bend) }) = sheet.joints.get_mut(j) {
+                    to_corner(a, b, bend, s1, e1);
+                }
+                if let Some(Joint { a, b, kind: JointKind::Bend(bend) }) = sheet.joints.get_mut(k) {
+                    to_corner(a, b, bend, s2, e2);
+                }
+                if let Some((m, at, end)) = bridged
+                    && let Some(Joint { a, b, kind: JointKind::Bend(bend) }) = sheet.joints.get_mut(m)
+                {
+                    to_corner(a, b, bend, at, end);
+                }
+                let (cut_f, cut_w) = if square_is_f { (cut, 0.0) } else { (0.0, cut) };
+                let ends = |x: Vec2, m: Vec2| if up { [x, x + m * h] } else { [x + m * h, x] };
+                let (ef, ew) = (ends(cf, mf), ends(cw, mw));
+                let [f0, f1] = ef;
+                let [w0, w1] = ew;
+                let (df, dw) = ((f1 - f0) * (1.0 / h), (w1 - w0) * (1.0 / h));
+                let (y, into_turn) = (pf.z, (-pw.z).cross(if up { line } else { -line }));
+                let turn = into_turn.dot(y).det_atan2(into_turn.dot((if up { line } else { -line }).cross(y)));
+                sheet.joints.push(Joint {
+                    a: Anchor { panel: f, origin: f0, dir: df },
+                    b: Anchor { panel: w, origin: w0, dir: dw },
+                    kind: JointKind::Rip(Rip {
+                        edges: (vec![f0, f1], vec![w0, w1]),
+                        curves: (vec![Seg2::Line { a: f0, b: f1 }], vec![Seg2::Line { a: w0, b: w1 }]),
+                        turns: vec![turn, turn],
+                        lap: Lap::Cut(cut_f, cut_w),
+                    }),
+                });
+                continue;
+            }
+        }
         let (Some(moved_f), Some(moved_w)) = (to_line(&rf, of, &on_f, -1.0, e1, s1, mf, band)?, to_line(&rw, ow, &on_w, side_w, e2, s2, mw, band)?)
         else {
             continue;
@@ -4214,9 +4290,6 @@ pub(crate) fn close_corners_on(
         if !(h > 1e-9) {
             continue;
         }
-        let (cf, cw) = (on_f.origin + on_f.dir * s1, on_w.origin + on_w.dir * s2);
-        // The rip runs with the new flange's material on its left.
-        let up = mf.perp().dot(if e1 == 0.0 { on_f.dir } else { -on_f.dir }) > 0.0;
         let way = if up { line } else { -line };
         let ends = |x: Vec2, m: Vec2| if up { [x, x + m * h] } else { [x + m * h, x] };
         let (ef, ew) = (ends(cf, mf), ends(cw, mw));
@@ -4326,6 +4399,50 @@ pub(crate) fn close_corners_on(
 /// The least sine of the angle a mitre line may make with a flange's bend, 15 degrees: leaner, and
 /// the mitre would run the flange's end out `height / tan(angle)`, more than 3.7 times its height.
 const MITRE_MIN_SIN: f64 = 0.258_819_045_102_520_74;
+
+/// Sine of the angle between a meeting line and a bend when that line is within 15° of square
+/// to the bend (`cos 15°`).
+const BUTT_SQUARE_SIN: f64 = 0.965_925_826_289_068_3;
+
+/// Sine of that angle when the line is 41° off square (`cos 41°`). A corner is a butt only when
+/// one line is within 15° of square and the other is at least this far off. A 45° flange beside
+/// a 90° wall is past it: the line in the wall is 45° off square. A 60° or 120° flange beside a
+/// 90° wall is not (30° off), so that corner, and the 75°/90°/105°/120° tray, still mitre.
+const BUTT_SLANT_SIN: f64 = 0.754_709_580_222_772;
+
+/// Sine of the angle between the meeting line `m` and the bend `dir`, in this panel's chart.
+fn meeting_lean(m: Vec2, dir: Vec2) -> Option<f64> {
+    m.normalized().map(|u| u.cross(dir).abs())
+}
+
+/// How far to cut the point `corner` back along `into` so the end lies the rule's `gap` past the
+/// inner face of the covering wall `cover`. The probe a step `reach` along `into` says which face
+/// of `cover` the flange stands on. None when that step still lies in the wall, or the end would
+/// not move into the flange.
+fn gap_behind(flange: &Rigid3, cover: &Rigid3, corner: Vec2, into: Vec2, reach: f64, t: f64, gap: f64) -> Option<f64> {
+    let into = into.normalized()?;
+    if !(gap.is_finite() && gap >= 0.0 && t > 0.0 && reach > t) {
+        return None;
+    }
+    let step = (reach * 0.5).max(t * 4.0);
+    let probe = flange.point((corner + into * step).extend(t * 0.5));
+    let depth = (probe - cover.shift).dot(cover.z);
+    let tol = 1e-6;
+    let (origin, normal) = if depth > t - tol {
+        (cover.shift + cover.z * (t + gap), cover.z)
+    } else if depth < tol {
+        (cover.shift - cover.z * gap, -cover.z)
+    } else {
+        return None;
+    };
+    let at = flange.point(corner.extend(0.0));
+    let rate = normal.dot(flange.vector(into.extend(0.0)));
+    if !(rate.abs() > 1e-8) {
+        return None;
+    }
+    let u = normal.dot(origin - at) / rate;
+    (u.is_finite() && u > 1e-6 && u < reach - 1e-4).then_some(u)
+}
 
 /// The warning of a hem whose edge runs into a bend at an end: it stops where the bend starts
 /// (#29606).
@@ -6471,6 +6588,85 @@ mod tests {
         assert_eq!(source.outer, (0..4).map(tag).collect::<Vec<_>>());
         assert_eq!(filled.outer.segs[0].start(), Vec2::ZERO);
         assert_eq!(filled.outer.segs[3].end(), Vec2::ZERO);
+    }
+
+    /// #34869: a 45° flange and a 90° wall at one corner. The 90° wall keeps the square end it
+    /// was drawn with, so that end covers the corner. The 45° flange is cut back by the thickness
+    /// plus the rule's gap from the wall's outer face, and the flat pattern takes that cut. Two
+    /// 90° walls at a corner still meet in a mitre.
+    #[test]
+    fn a_45_degree_flange_stops_the_gap_behind_a_90_degree_wall() {
+        let thickness = 2.5;
+        let gap = 0.2;
+        let rule = crate::ConvertRule {
+            thickness,
+            k_factor: 0.44,
+            bend_radius: thickness,
+            gap,
+            corner_relief: crate::sheet::ReliefShape::Round,
+            corner_relief_size: 8.0,
+            relief_width: thickness,
+            relief_depth: thickness,
+            bend_relief: crate::sheet::BendReliefShape::Rectangular,
+        };
+        let closed = |angle_along_y: f64, angle_along_x: f64| {
+            let pts = [Vec2::new(0.0, 0.0), Vec2::new(80.0, 0.0), Vec2::new(80.0, 60.0), Vec2::new(0.0, 60.0)];
+            let plate = Region2 { outer: Loop2::polygon(&pts).ccw(), holes: Vec::new() };
+            let (mut sheet, _) = crate::SurfaceSheet::base("Body1", "R1", &rule, cad_values::Plane::XY, plate, &[], 1).unwrap();
+            let along_y = sheet.free_edge_at(Vec3::new(40.0, 0.0, thickness)).unwrap().unwrap();
+            let along_x = sheet.free_edge_at(Vec3::new(0.0, 30.0, thickness)).unwrap().unwrap();
+            let (first, square) = sheet.flange_on(along_y, 42.43, angle_along_y, thickness, "inside", super::HeightFrom::Outer, true).unwrap();
+            sheet.close_flange_corners(&[first]).unwrap();
+            sheet.slant_open_sides(&square).unwrap();
+            sheet.clear_of_neighbours(&[first]).unwrap();
+            let (second, square) = sheet.flange_on(along_x, 30.0, angle_along_x, thickness, "inside", super::HeightFrom::Outer, true).unwrap();
+            let wall = sheet.sheet.joints[second].b.panel;
+            let drawn = sheet.sheet.panels[wall].region.clone();
+            sheet.close_flange_corners(&[second]).unwrap();
+            sheet.slant_open_sides(&square).unwrap();
+            sheet.clear_of_neighbours(&[second]).unwrap();
+            (sheet, first, second, wall, drawn)
+        };
+        let (mut sheet, first, _second, wall, drawn) = closed(45.0_f64.to_radians(), std::f64::consts::FRAC_PI_2);
+        assert_eq!(sheet.sheet.panels[wall].region, drawn, "the 90° wall keeps the square end it was drawn with");
+        let slanted = sheet.sheet.joints[first].b.panel;
+        let joint = sheet
+            .sheet
+            .joints
+            .iter()
+            .find(|joint| {
+                let pair = [joint.a.panel, joint.b.panel];
+                matches!(joint.kind, JointKind::Rip(_)) && (pair == [slanted, wall] || pair == [wall, slanted])
+            })
+            .unwrap_or_else(|| panic!("the corner has a rip"));
+        let JointKind::Rip(rip) = &joint.kind else { unreachable!("the joint was a rip") };
+        let Lap::Cut(cut_a, cut_b) = rip.lap else { panic!("the corner is a butt, not {:?}", rip.lap) };
+        let (cut_45, cut_90) = if joint.a.panel == slanted { (cut_a, cut_b) } else { (cut_b, cut_a) };
+        assert!(cut_90.abs() < 1e-9, "the 90° wall is not cut back, cut {cut_90}");
+        assert!((cut_45 - (thickness + gap)).abs() < 1e-9, "the 45° flange stops {cut_45} back, the thickness plus the gap is {}", thickness + gap);
+        sheet.develop().unwrap();
+        let solid = sheet.build().unwrap();
+        assert_eq!(solid.validity(), Vec::<String>::new(), "the folded sheet is a valid solid");
+
+        let (sheet, first, second, _, _) = closed(std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2);
+        let (left, right) = (sheet.sheet.joints[first].b.panel, sheet.sheet.joints[second].b.panel);
+        let joint = sheet.sheet.joints.iter().find(|joint| {
+            let pair = [joint.a.panel, joint.b.panel];
+            matches!(joint.kind, JointKind::Rip(_)) && (pair == [left, right] || pair == [right, left])
+        });
+        let Some(JointKind::Rip(rip)) = joint.map(|joint| &joint.kind) else { panic!("two 90° walls did not close") };
+        assert!(matches!(rip.lap, Lap::Miter { gap: g } if (g - gap).abs() < 1e-12), "two equal walls still mitre, lap {:?}", rip.lap);
+
+        // 90° beside 120° is 30° off square in the upright wall, inside the mitre. The butt
+        // starts only once that line is more than about 40° off square, as the 45° case is.
+        let (sheet, first, second, _, _) = closed(120.0_f64.to_radians(), std::f64::consts::FRAC_PI_2);
+        let (left, right) = (sheet.sheet.joints[first].b.panel, sheet.sheet.joints[second].b.panel);
+        let joint = sheet.sheet.joints.iter().find(|joint| {
+            let pair = [joint.a.panel, joint.b.panel];
+            matches!(joint.kind, JointKind::Rip(_)) && (pair == [left, right] || pair == [right, left])
+        });
+        let Some(JointKind::Rip(rip)) = joint.map(|joint| &joint.kind) else { panic!("a 120° flange and a 90° wall did not close") };
+        assert!(matches!(rip.lap, Lap::Miter { gap: g } if (g - gap).abs() < 1e-12), "90° beside 120° still mitres, lap {:?}", rip.lap);
     }
 
     #[test]

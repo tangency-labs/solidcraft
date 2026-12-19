@@ -327,7 +327,11 @@ to the sheet, on a line in the flat chosen so that the edges nearest each other 
 faces) run parallel, the rule's **gap** apart, either side of the plane halfway between the
 flanges. Flanges at 72° get slanted
 ends in the flat; corners that aren't square close the same way, and at 90° it is the corner
-the rule always gave. A corner that can't be closed (a gap under 0.01 mm, flanges bending
+the rule always gave. When one flange meets the corner square to its own bend and the other is more than about
+40° off square, the corner is a butt instead. The slanted flange keeps the square end it
+was drawn with, and the other stops the rule's gap past that flange's inner face, so the
+square end has no slot. A milder difference, such as 90° beside 60°, 75° or 120°, still
+meets as a mitre. A corner that can't be closed (a gap under 0.01 mm, flanges bending
 opposite ways, ends that would overlap in the flat pattern) stays open, and the flange feature
 reports a warning saying where. A flange added by a later feature closes the corner with the
 flange already there in the same way: the earlier flange runs on to meet it. To keep a flange
@@ -342,7 +346,9 @@ so parameters work, and each is a feature input of its own (`Edge angle`, `Edge 
 `Height` and `Angle`. The corners between such flanges close like those between equal ones:
 the ends run toward each other the rule's gap apart, either side of the plane halfway between
 the two flanges, and a taller flange's end keeps that line up to its own tip. Flanges at
-different angles made by separate features close their corner the same way. In the Flange
+different angles made by separate features close their corner the same way, unless one meets
+the corner square to its bend and the other is more than about 40° off square: that corner
+is the butt described above. In the Flange
 dialog, picking more than one edge shows a row per edge with an angle and a height box; an
 empty box takes the value above.
 
