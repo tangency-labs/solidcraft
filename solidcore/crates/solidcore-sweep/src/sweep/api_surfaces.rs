@@ -388,6 +388,9 @@ fn skin_primitive(
     // Not upstream: the flat side walls are their planes (WR-782).
     let mut brep = brep;
     crate::sweep::skin_flat_walls::flat_walls_as_planes(k, &mut brep, &side_faces)?;
+    for &face in &side_faces {
+        crate::sweep::skin_flat_walls::check_skin_face_unfolded(k, &brep, face)?;
+    }
     Ok(SkinPrimitive {
         brep,
         start_faces,

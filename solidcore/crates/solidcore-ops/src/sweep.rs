@@ -2469,6 +2469,7 @@ fn leave_refused(e: &SolidError) -> Option<Error> {
         SweepFailure::LoftEndFolds { .. } => {
             "the loft's walls may fold with the angle and strength at the last section: lower the strength or the angle"
         }
+        SweepFailure::LoftWallsFold { .. } => "the loft's walls fold",
         _ => return None,
     };
     Some(Error::Refused {

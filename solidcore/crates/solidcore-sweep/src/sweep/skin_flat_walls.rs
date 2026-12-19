@@ -149,6 +149,197 @@ pub fn flat_spline_plane_within(k: &Kernel, surface: &Surface, tol_3d: f64) -> O
     )))
 }
 
+const OP_UNFOLDED: &str = "sweep::skin_flat_walls::check_skin_face_unfolded";
+
+/// Checks whether any two distinct boundary edges of a planar face intersect away from
+/// their shared vertices (a self-crossing boundary loop such as a planar bowtie).
+fn planar_face_edges_cross(k: &Kernel, b: &Brep, face: FaceId) -> Result<bool> {
+    use solidcore_kernel::curve::curve::p8::CurveIntersectOptions;
+    use solidcore_kernel::geom::solution_array::SolutionType;
+    use solidcore_kernel::topology::{edge as tedge, ObjectHandle};
+
+    let mut edges = Vec::new();
+    let mut prev_loop_edges = Vec::new();
+    for &l in &b.face(face)?.loops {
+        let loop_edges = &b.loop_(l)?.edges;
+        let n = loop_edges.len();
+        for (idx, le) in loop_edges.iter().enumerate() {
+            if prev_loop_edges.contains(&le.edge) {
+                return Ok(true);
+            }
+            let next = loop_edges.get((idx + 1) % n.max(1));
+            if next.is_some_and(|nx| nx.edge == le.edge) {
+                // Consecutive traversal of the same edge is a zero-area spike/fin
+                // (e.g. a folded lobe collapsed onto one edge by stitching).
+                return Ok(true);
+            }
+            if edges.contains(&le.edge) {
+                // Allow a legitimate seam/bridge edge traversed once in each direction
+                // inside a single loop (e.g. a closed planar annulus from Ends::Joined),
+                // separating non-trivial outer and inner boundary chains; reject any
+                // same-sense duplicate or >2 uses.
+                let mut same_loop_fwd = 0_usize;
+                let mut same_loop_rev = 0_usize;
+                for other in loop_edges {
+                    if other.edge == le.edge {
+                        if other.forward {
+                            same_loop_fwd += 1;
+                        } else {
+                            same_loop_rev += 1;
+                        }
+                    }
+                }
+                if same_loop_fwd != 1 || same_loop_rev != 1 {
+                    return Ok(true);
+                }
+                continue;
+            }
+            edges.push(le.edge);
+        }
+        for le in loop_edges {
+            if !prev_loop_edges.contains(&le.edge) {
+                prev_loop_edges.push(le.edge);
+            }
+        }
+    }
+    let body_tol = b.tolerance();
+    for (ii, &e1) in edges.iter().enumerate() {
+        k.check_cancelled(OP_UNFOLDED)?;
+        let ed1 = b.edge(e1)?;
+        let Some(c1) = ed1.curve.as_ref() else {
+            continue;
+        };
+        let i1 = ed1.interval;
+        let t1 = ed1.tolerance;
+        let v1s = tedge::start_vertex(b, e1)?;
+        let v1e = tedge::end_vertex(b, e1)?;
+        for &e2 in edges.get(ii.saturating_add(1)..).unwrap_or(&[]) {
+            k.check_cancelled(OP_UNFOLDED)?;
+            let ed2 = b.edge(e2)?;
+            let Some(c2) = ed2.curve.as_ref() else {
+                continue;
+            };
+            let i2 = ed2.interval;
+            let t2 = ed2.tolerance;
+            let tol = t1.max(t2).max(body_tol);
+            let v2s = tedge::start_vertex(b, e2)?;
+            let v2e = tedge::end_vertex(b, e2)?;
+            let mut shared = Vec::new();
+            for v in [v1s, v1e].into_iter().flatten() {
+                if (v2s == Some(v) || v2e == Some(v)) && !shared.contains(&v) {
+                    shared.push(v);
+                }
+            }
+            let Some(found) =
+                solidcore_kernel::error::ignored(c1.global_curve_intersect::<ObjectHandle>(
+                    k,
+                    &i1,
+                    c2,
+                    &i2,
+                    tol,
+                    &CurveIntersectOptions::default(),
+                ))?
+            else {
+                continue;
+            };
+            for sol in found.as_slice() {
+                if sol.solution_type == SolutionType::RangeOfValues {
+                    let s1 = sol.start.param(0)?;
+                    let e1_p = sol.end.param(0)?;
+                    let Some(p_start) = solidcore_kernel::error::ignored(c1.evaluate_point(k, s1))?
+                    else {
+                        continue;
+                    };
+                    let Some(p_end) = solidcore_kernel::error::ignored(c1.evaluate_point(k, e1_p))?
+                    else {
+                        continue;
+                    };
+                    if p_start.distance(p_end) > 2.0 * tol {
+                        return Ok(true);
+                    }
+                    continue;
+                }
+                let s1 = sol.start.param(0)?;
+                let s2 = sol.start.param(1)?;
+                let Some(p1) = solidcore_kernel::error::ignored(c1.evaluate_point(k, s1))? else {
+                    continue;
+                };
+                let Some(p2) = solidcore_kernel::error::ignored(c2.evaluate_point(k, s2))? else {
+                    continue;
+                };
+                if p1.distance(p2) > 2.0 * tol {
+                    continue;
+                }
+                let at_shared_vertex = shared.iter().any(|&v| {
+                    b.vertex(v).is_ok_and(|vert| {
+                        let vtol = vert.tolerance.max(tol);
+                        p1.distance(vert.point) <= 2.0 * (vtol + tol)
+                    })
+                });
+                if !at_shared_vertex {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Refuses a skinned side face that is proved to fold or cross itself (a self-crossing
+/// planar boundary loop after flattening, or a B-spline face whose normal reverses over its
+/// parameter box) with [`solidcore_kernel::error::sweep::SweepFailure::LoftWallsFold`].
+///
+/// # Errors
+///
+/// [`solidcore_kernel::error::sweep::SweepFailure::LoftWallsFold`] when a fold or
+/// self-crossing is proved; cancellation or topology/surface query errors.
+pub fn check_skin_face_unfolded(k: &Kernel, b: &Brep, face: FaceId) -> Result<()> {
+    use solidcore_kernel::error::sweep::SweepFailure;
+    use solidcore_kernel::error::SolidError;
+    use solidcore_kernel::offset::construction::sheets::surface_folds;
+
+    let Ok(f) = b.face(face) else {
+        return Ok(());
+    };
+    let Some(surface) = f.surface.as_ref() else {
+        return Ok(());
+    };
+    match surface.kind() {
+        SurfaceKind::Plane(_) => {
+            if planar_face_edges_cross(k, b, face)? {
+                return Err(SolidError::sweep(
+                    OP_UNFOLDED,
+                    SweepFailure::LoftWallsFold { section: 0 },
+                ));
+            }
+        }
+        SurfaceKind::BSpline(bs) => {
+            let Some(nurb) = bs.gw_nurb() else {
+                return Ok(());
+            };
+            let dom = solidcore_kernel::topology::face::p2::uv_domain(b, face)?;
+            let (u0, u1, v0, v1) = (dom.u_min(), dom.u_max(), dom.v_min(), dom.v_max());
+            let (du, dv) = (u1 - u0, v1 - v0);
+            if !(du.is_finite() && dv.is_finite() && du > 0.0 && dv > 0.0) {
+                return Ok(());
+            }
+            let plane_normal = surface
+                .is_planar(k, b.tolerance())
+                .ok()
+                .filter(|p| p.is_planar)
+                .and_then(|p| p.normal.unitize().ok());
+            if surface_folds(k, nurb, Some([u0, u1, v0, v1]), plane_normal)? {
+                return Err(SolidError::sweep(
+                    OP_UNFOLDED,
+                    SweepFailure::LoftWallsFold { section: 0 },
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::axes;
