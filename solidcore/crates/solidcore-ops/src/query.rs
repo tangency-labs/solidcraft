@@ -59,6 +59,20 @@ pub fn kernel_record(record: &Brep) -> k::Record {
         .iter()
         .zip(forward)
         .map(|(f, forward)| k::Face {
+            deviation: match &f.surface {
+                solidcore_record::brep::Surface::Blend { definition } => {
+                    use solidcore_record::brep::blend::BlendDefinition;
+                    match definition.as_ref() {
+                        BlendDefinition::Procedural(d) => Some(d.bound),
+                        BlendDefinition::ExactRound(_) => Some(0.0),
+                        BlendDefinition::Offset(d) => Some(d.bound),
+                        // net_bound compares against the offset of B, not of S.
+                        BlendDefinition::BlendOffset(_) => None,
+                    }
+                }
+                solidcore_record::brep::Surface::Sweep { definition } => Some(definition.bound),
+                _ => Some(0.0),
+            },
             parameters: solidcore_convert::surface(f.parameters()).ok(),
             surface: solidcore_convert::surface(&f.surface).ok(),
             domain: f.domain,
