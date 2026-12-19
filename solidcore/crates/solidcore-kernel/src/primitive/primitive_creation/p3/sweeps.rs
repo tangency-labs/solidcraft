@@ -54,9 +54,9 @@ use crate::geom::geom_utility::{
     p1::{line_closest_point, line_point_distance},
     p2::ContinuityType,
 };
-use crate::geom::tol::scaled_zero2;
+use crate::geom::tol::{scaled_zero2, xsect_tol_3d_from_zones};
 use crate::kernel::Kernel;
-use crate::math::{max4, Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT, PI};
+use crate::math::{det, max4, Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
 use crate::nurbs::crv_basic::CONIC_ANGLE_TOL_DEG;
 use crate::nurbs::math::{NOW, NOZ};
@@ -106,6 +106,62 @@ fn refuse_vanishing_turn(angle_deg: f64) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Not upstream (#32255): a partial plain revolve of `angle_deg` degrees that brings a straight
+/// profile edge back within the intersection tolerance of where it started, along its whole
+/// length, is refused with [`PrimitiveFailure::TurnClosesInsideTolerance`]. The edge's side face
+/// would have its start and end boundaries within that tolerance from end to end, which the
+/// surface check refuses as coincident at the seam (`assert_test_surface6`), whatever its edges
+/// do. A point `d` from the axis comes back `2 d |sin(angle / 2)|` away. Along a straight edge in
+/// the profile's plane the distance from the axis is largest at an end, so the edge comes back
+/// within the tolerance where its farther end does. The tolerance is the check's own: the two
+/// boundaries' zone tolerances summed, each the body's `tolerance`. An edge within `tolerance` of
+/// the axis at both ends lies on it and makes no side face. Curved edges are not judged here.
+fn refuse_turn_closing_inside_tolerance(
+    k: &Kernel,
+    curves: &[Option<Curve>],
+    axis_base: Point3,
+    axis: Vec3,
+    angle_deg: f64,
+    tolerance: f64,
+) -> Result<()> {
+    let x_tol = xsect_tol_3d_from_zones(k, tolerance, tolerance);
+    let mut nearest = f64::INFINITY;
+    for curve in curves.iter().flatten() {
+        if !matches!(curve.kind(), CurveKind::Line(_)) {
+            continue;
+        }
+        let ends = curve.ends(k)?;
+        let (start, _) = line_point_distance(axis_base, axis, ends.start);
+        let (end, _) = line_point_distance(axis_base, axis, ends.end);
+        let farther = start.max(end);
+        if farther >= tolerance {
+            nearest = nearest.min(farther);
+        }
+    }
+    let gap = 2.0 * nearest * det::sin(0.5 * angle_deg.to_radians()).abs();
+    if gap.is_nan() || gap > x_tol {
+        return Ok(());
+    }
+    // the turn's distance from none (or from a whole turn) at which that end comes back the
+    // tolerance away, rounded outward to six decimals so that the named angle builds
+    let delta = 2.0 * det::asin((0.5 * x_tol / nearest).min(1.0)).to_degrees();
+    let builds = if angle_deg.abs() % 360.0 > 180.0 {
+        ((360.0 - delta) * 1e6).floor() / 1e6
+    } else {
+        (delta * 1e6).ceil() / 1e6
+    };
+    Err(SolidError::primitive(
+        OP,
+        PrimitiveFailure::TurnClosesInsideTolerance {
+            angle: angle_deg,
+            distance: nearest,
+            gap,
+            tolerance: x_tol,
+            builds: builds.copysign(angle_deg),
+        },
+    ))
 }
 
 /// Flags shared by the repeated linear and partial rotational sweeps.
@@ -920,6 +976,20 @@ impl PrimitiveCreation {
             }
             if angle_deg >= 359.99999 {
                 return self.create_rotational_sweep(a, brep, curves, axis_base, axis);
+            }
+            // Not upstream (#32255): a turn that brings a straight profile edge back within the
+            // tolerance along its whole length has no valid solid. Path-sweep corner arcs
+            // (`corner_scale`) are not judged here.
+            if corner_scale.is_none() {
+                let tolerance = a.brep(brep)?.tolerance();
+                refuse_turn_closing_inside_tolerance(
+                    a.kernel(brep)?,
+                    curves,
+                    axis_base,
+                    axis,
+                    angle_deg,
+                    tolerance,
+                )?;
             }
             if options.cap_ends && options.repetitions != 1 {
                 return Err(SolidError::primitive(
