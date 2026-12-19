@@ -1060,12 +1060,19 @@ impl FilletBrep {
     /// fillet/fillet edge. Each new end still lies on its own rail: intersect that rail
     /// with the opposite fillet, then intersect the fillets between those two ends.
     /// This is the rail's end event, independent of the other end's processing order.
+    ///
+    /// Not upstream (#14073): the end is the crossing on its own face (the side face it is
+    /// classified to), the one nearest its rail's crossing of the side edge. Across a
+    /// tangent seam onto a face curving away (a drafted wall running into its upright
+    /// round), the rail run on past the seam meets the opposite fillet a second time,
+    /// about as far the other side of the seam, on the continuation of its face's surface
+    /// over the wall: no end of this rail.
     fn calc_rail_limited_fillet_pair(
         &mut self,
         k: &Kernel,
         e: EdgeId,
         context: &impl FilletEdgeContext,
-        target: &Brep,
+        target: &mut Brep,
     ) -> Result<()> {
         let (start, end) = self.edge_ends(e, OP_INT_FILLET)?;
         let (prim, mate) = self.p5_prim_mate(e, OP_INT_FILLET)?;
@@ -1108,14 +1115,27 @@ impl FilletBrep {
             };
             let curve = edge::curve(self.brep(), rail)?
                 .ok_or_else(|| broken_link(OP_INT_FILLET, RAIL_NO_CURVE))?;
-            // an empty search: the rail may not reach the opposite fillet surface
-            let (_, crossing) = super::p4::rail_crossing_nearest(k, curve, opposite, *point, tol)?
-                .ok_or_else(|| {
-                    SolidError::blend(
-                        OP_INT_FILLET,
-                        BlendFailure::SplitEndRailMissesFillet { tolerance: tol },
-                    )
-                })?;
+            let Some(EntityRef::Face(face)) = self.fillet_vertex(v)?.point_class_object() else {
+                return Err(broken_link(OP_INT_FILLET, SPLIT_END_OFF_FACE));
+            };
+            // an empty search: the rail may not reach the opposite fillet surface on its face
+            let mut nearest: Option<(f64, Point3)> = None;
+            for (_, crossing) in super::p4::rail_crossings(k, curve, opposite, tol)? {
+                let gap = crossing.distance(*point);
+                if nearest.is_some_and(|(best, _)| best <= gap)
+                    || crate::query::face::p1::point_on_face(k, target, face, crossing, tol)?
+                        .is_none()
+                {
+                    continue;
+                }
+                nearest = Some((gap, crossing));
+            }
+            let (_, crossing) = nearest.ok_or_else(|| {
+                SolidError::blend(
+                    OP_INT_FILLET,
+                    BlendFailure::SplitEndRailMissesFillet { tolerance: tol },
+                )
+            })?;
             *point = crossing;
         }
         let [p, q] = points;
@@ -1174,7 +1194,7 @@ impl FilletBrep {
         v: VertexId,
         corners: CornerLookup<'_>,
         solvers: &[FilletSolver],
-        target: &Brep,
+        target: &mut Brep,
     ) -> Result<()> {
         self.calc_fillet_int_fillet_with_context(
             k,
@@ -1201,7 +1221,7 @@ impl FilletBrep {
         v: VertexId,
         corners: CornerLookup<'_>,
         context: &impl FilletEdgeContext,
-        target: &Brep,
+        target: &mut Brep,
     ) -> Result<()> {
         // check state
         let corner = self
@@ -4603,7 +4623,7 @@ mod tests {
         let k = kernel();
         let (mut fb, v) = fb_with_points(&k, &[Point3::ZERO]);
         let e = fb
-            .calc_fillet_int_fillet(&k, v[0], CornerLookup::default(), &[], &Brep::new())
+            .calc_fillet_int_fillet(&k, v[0], CornerLookup::default(), &[], &mut Brep::new())
             .unwrap_err();
         assert_eq!(
             failure(&e),
@@ -4625,7 +4645,7 @@ mod tests {
             .set_fillet_corner(Some(FilletCornerId(0)));
         // without a corner store: an empty table
         let e = fb
-            .calc_fillet_int_fillet(&k, v[0], CornerLookup::default(), &[], &Brep::new())
+            .calc_fillet_int_fillet(&k, v[0], CornerLookup::default(), &[], &mut Brep::new())
             .unwrap_err();
         // a typed blend failure keeps the status of the bare `Upstream` (#13790)
         assert_eq!(e.upstream_status(), Some(SM_ERR_NULL_POINTER));
@@ -4639,7 +4659,13 @@ mod tests {
             1e-3,
         )];
         let e = fb
-            .calc_fillet_int_fillet(&k, v[0], CornerLookup::table(&corners), &[], &Brep::new())
+            .calc_fillet_int_fillet(
+                &k,
+                v[0],
+                CornerLookup::table(&corners),
+                &[],
+                &mut Brep::new(),
+            )
             .unwrap_err();
         assert_eq!(
             failure(&e),
