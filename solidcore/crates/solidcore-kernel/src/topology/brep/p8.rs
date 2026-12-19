@@ -25,9 +25,10 @@
 //! - **Notifications.** The Euler operators notify through the caller's [`NotifyEnv`];
 //!   the new face's surface owner is named by the caller's `this_face`, as in
 //!   [`p7::make_face_with_curves`].
-//! - **Exact natural trims (WR-722, opt-in `keep_exact_pcurves`).** Faces made on a
-//!   surface's parameter rectangle keep its given iso-line pcurves. Reprojecting a
-//!   closed section at a collapsed horn rail can choose a different singular parameter.
+//! - **Exact natural trims (WR-722).** Faces made on a surface's parameter rectangle
+//!   keep its given iso-line pcurves as their trims; upstream drops them and projects
+//!   each edge's curve again, a fit. Reprojecting a closed section at a collapsed horn
+//!   rail can choose a different singular parameter.
 //! - **Pole partitions.** After continuity splitting, a B-spline patch is also split
 //!   at interior knot iso curves whose positive-weight control points coincide within
 //!   the B-rep tolerance. A horn sweep's collapsed rail then lies on face boundaries,
@@ -304,7 +305,10 @@ fn create_face_in_region_from_surface_impl(
             orientations: natural.orients,
             loop_points: Vec::new(),
         };
-        let keep = k.fixes.keep_exact_pcurves.then_some(true);
+        // Not upstream (WR-722): the natural iso-line pcurves are the edge uses' trims
+        // (`pbOptCrvOnSurf` set), where upstream drops them and projects each edge's
+        // curve again later, a fit that can choose another singular parameter.
+        let keep = Some(true);
         let made = if strict_vertex_tol {
             p7::make_face_with_curves_strict(
                 k,
@@ -1934,7 +1938,6 @@ mod tests {
         use crate::surface::procedural_sweep::ProceduralSweep;
 
         with_brep(|k, b, fenv| {
-            k.fixes.keep_exact_pcurves = true;
             let circle = |frame: Axis2Placement, start, end| {
                 BSplineCurve::create_circle_segment(
                     3,
