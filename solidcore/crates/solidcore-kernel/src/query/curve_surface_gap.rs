@@ -6339,6 +6339,22 @@ pub(crate) enum PieceTarget<'a> {
     Curve(&'a Curve, [f64; 2]),
 }
 
+/// The degree-1, two-point NURBS of `l` over `[lo, hi]`, together with each computed end's
+/// per-coordinate rounding bound from [`Line::segment_over`].
+fn line_segment_nurbs(l: &Line, [lo, hi]: [f64; 2]) -> Option<(NurbsCurve, [f64; 2])> {
+    let [(p0, e0), (p1, e1)] =
+        l.segment_over(&crate::geom::extent1d::Extent1d::from_min_max(lo, hi))?;
+    Some((
+        NurbsCurve {
+            p: 1,
+            n: 2,
+            u: vec![lo, lo, hi, hi],
+            pw: vec![p0.x, p0.y, p0.z, 1.0, p1.x, p1.y, p1.z, 1.0],
+        },
+        [e0, e1],
+    ))
+}
+
 /// The NURBS data a curve evaluates over `[lo, hi]`, with the error bound of its points
 /// against the curve's own: the B-spline a B-spline, ellipse, circle, hyperbola or parabola
 /// evaluates (no error: it is that B-spline), and for a line the segment between its two
@@ -6350,18 +6366,8 @@ fn piece_nurbs(curve: &Curve, [lo, hi]: [f64; 2]) -> Option<(NurbsCurve, f64)> {
     use crate::curve::curve::p2::CurveKind;
     let (cn, err) = match curve.kind() {
         CurveKind::Line(l) => {
-            let [(p0, e0), (p1, e1)] =
-                l.segment_over(&crate::geom::extent1d::Extent1d::from_min_max(lo, hi))?;
-            let err = 2.0 * e0.max(e1);
-            (
-                NurbsCurve {
-                    p: 1,
-                    n: 2,
-                    u: vec![lo, lo, hi, hi],
-                    pw: vec![p0.x, p0.y, p0.z, 1.0, p1.x, p1.y, p1.z, 1.0],
-                },
-                err,
-            )
+            let (cn, [e0, e1]) = line_segment_nurbs(l, [lo, hi])?;
+            (cn, 2.0 * e0.max(e1))
         }
         CurveKind::BSpline(_)
         | CurveKind::Ellipse(_)
@@ -6716,6 +6722,44 @@ fn exact_curve_data(c: &Curve, is_2d: bool) -> Result<Option<(NurbsCurve, f64)>>
         return Ok(Some((cn, 0.0)));
     };
     Ok(line_nurb_slack(l, &cn, is_2d).map(|slack| (cn, slack)))
+}
+
+/// Like [`exact_curve_data`], except that for a 3D [`Line`] it builds the two-point degree-1
+/// NURBS directly over `range` (`[lo, hi]`) after checking that `range` lies within the line's
+/// own NURB domain. An unbounded `Line` (`Line::create_canonical`) holds its NURB over
+/// `[-INFINITE_PARAMETER, INFINITE_PARAMETER]`, whose endpoints sit millions of units away when
+/// its vector scale is large (solidcore#3586); restricting to `range` keeps both the line's
+/// evaluation slack ([`line_nurb_slack`]) and its rigid-move rounding room local to the edge.
+fn exact_curve_data_over(
+    c: &Curve,
+    [lo, hi]: [f64; 2],
+    is_2d: bool,
+) -> Result<Option<(NurbsCurve, f64)>> {
+    use crate::curve::curve::CurveKind;
+    use crate::surface::surface::exact_pieces::exact_nurbs_curve_data;
+
+    if !(lo.is_finite() && hi.is_finite() && lo < hi) {
+        return Ok(None);
+    }
+    if !is_2d {
+        if let CurveKind::Line(l) = c.kind() {
+            let line_base = l.base_with_nurb()?;
+            let Ok((full, _, _, _, _)) = exact_nurbs_curve_data(&line_base, false) else {
+                return Ok(None);
+            };
+            let (Some(&d0), Some(&d1)) = (full.u.get(full.p), full.u.get(full.n)) else {
+                return Ok(None);
+            };
+            if !(d0 <= lo && hi <= d1) {
+                return Ok(None);
+            }
+            let Some((cn, _)) = line_segment_nurbs(l, [lo, hi]) else {
+                return Ok(None);
+            };
+            return Ok(line_nurb_slack(l, &cn, false).map(|slack| (cn, slack)));
+        }
+    }
+    exact_curve_data(c, is_2d)
 }
 
 /// A bound `L` with `|S(p) - S(q)| <= L d` for the plane `s` and UV points `p`, `q` within `d`
@@ -7402,9 +7446,10 @@ impl TrimPair {
             return Ok(None);
         }
         k.check_cancelled(OP)?;
-        let (Some((cn, c_slack)), Some((wn, w_slack))) =
-            (exact_curve_data(curve, false)?, exact_curve_data(uv, true)?)
-        else {
+        let (Some((cn, c_slack)), Some((wn, w_slack))) = (
+            exact_curve_data_over(curve, [lo, hi], false)?,
+            exact_curve_data(uv, true)?,
+        ) else {
             return Ok(None);
         };
         // A trim's own rounding (a line's) moves its parameters, not a point: no bound follows from
@@ -9141,9 +9186,10 @@ pub fn clamped_trim_gap_bound(
     if bs.is_out_of_bounds_enabled() {
         return Ok(None);
     }
-    let (Some((cn, c_slack)), Some((wn, _))) =
-        (exact_curve_data(curve, false)?, exact_curve_data(uv, true)?)
-    else {
+    let (Some((cn, c_slack)), Some((wn, _))) = (
+        exact_curve_data_over(curve, [lo, hi], false)?,
+        exact_curve_data(uv, true)?,
+    ) else {
         return Ok(None);
     };
     let (Some(&c0), Some(&c1), Some(&d0), Some(&d1)) = (
@@ -16029,5 +16075,247 @@ mod tests {
             )
         });
         assert_eq!(stopped.unwrap(), None);
+    }
+
+    /// solidcore#3586: an infinite line (`Line::create_canonical`) whose direction vector has
+    /// magnitude 1000 (as STEP files with large `VECTOR` lengths produce) used to build its
+    /// exact NURB over `[-INFINITE_PARAMETER, INFINITE_PARAMETER]`, putting control points
+    /// ~1.23e9 mm away. Restricting the line's NURB to the edge's own `[lo, hi]` range keeps
+    /// both its evaluation slack and its rigid-move rounding room local to the edge (< 1e-10 mm
+    /// instead of ~3.7e-6), so repeated placements of a part with 5e-6 edge tolerance reuse
+    /// the pre-move trim memo.
+    #[test]
+    fn an_infinite_line_with_large_vector_scale_keeps_its_slack_and_move_room_local() {
+        use crate::curve::line::Line;
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::math::{Point3, Vec3};
+
+        let k = Kernel {
+            memoize_curve_caches: true,
+            ..Kernel::default()
+        };
+        let t = Top::new();
+        let (a, b) = ([0.2, 0.3], [0.7, 0.6]);
+        let (pa, pb) = (t.point(a, 0.0), t.point(b, 0.0));
+        let edge_vec = pb - pa;
+        let edge_len = edge_vec.length();
+        let unit_dir = edge_vec / edge_len;
+        let scale = 1000.0;
+        let hi = edge_len / scale;
+        let range = [0.0, hi];
+
+        let line = Line::create_canonical(pa, unit_dir * scale);
+        let curve = Curve::from(line);
+        // Quadratic UV trim along the same segment with a slight off-centre middle control
+        // point so the fitted-correspondence bisection actually runs on placement 0 (> 0 pieces)
+        // and placement 1 must hit the pre-move memo (0 pieces) rather than a 0-piece fast path.
+        let mid_uv = [0.35 * a[0] + 0.65 * b[0], 0.35 * a[1] + 0.65 * b[1]];
+        let trim = Top::curve(
+            &[t.uv(a), t.uv(mid_uv), t.uv(b)],
+            2,
+            vec![0.0, 0.0, 0.0, hi, hi, hi],
+            true,
+        );
+
+        let tol = 5.0e-6;
+        let floor = 1.0e-9;
+        let step = tol - 1.0e-3 * tol; // first pre_move_cutoff step below tol
+
+        let make_placement = |angle: f64, shift: Vec3| {
+            let mut p = Axis2Placement::default();
+            p.rotate_about_axis_at_point(
+                angle,
+                Point3::new(1.0, 2.0, 3.0),
+                Vec3::new(0.3, -0.5, 0.81),
+            );
+            p.translate(shift);
+            p
+        };
+        let moves = [
+            make_placement(0.47, Vec3::new(100.0, -40.0, 25.0)),
+            make_placement(0.84, Vec3::new(200.0, -80.0, 50.0)),
+        ];
+
+        for (idx, tf) in moves.iter().enumerate() {
+            let mut moved_surface = t.surface.clone();
+            moved_surface.transform(&k, tf, None).unwrap();
+            let mut moved_curve = curve.clone();
+            moved_curve.transform(&k, tf, None).unwrap();
+
+            let moved = moved_pair_data(
+                &k,
+                (&t.surface, &curve, &trim),
+                (&moved_surface, &moved_curve, &trim),
+                range,
+                tf.matrix(),
+            )
+            .unwrap()
+            .expect("infinite line pair is enclosed");
+
+            assert!(
+                moved.before.c_slack < 1.0e-10,
+                "placement {idx}: line slack {:e} scaled with INFINITE_PARAMETER",
+                moved.before.c_slack
+            );
+            assert!(
+                moved.room() < 1.0e-10,
+                "placement {idx}: move room {:e} leaves no margin under tol {tol:e}",
+                moved.room()
+            );
+            let covered = tol - moved.room();
+            assert!(
+                step <= covered,
+                "placement {idx}: step {step:e} above covered {covered:e}"
+            );
+
+            let pieces_before = k.work_counters.trim_bisection_pieces();
+            let outcome = moved
+                .bound_before(
+                    &k,
+                    &t.surface,
+                    &curve,
+                    &trim,
+                    floor,
+                    [step, tol],
+                    Some(128),
+                    true,
+                )
+                .unwrap();
+            let pieces_used = k.work_counters.trim_bisection_pieces() - pieces_before;
+            assert!(
+                matches!(outcome, TrimBoundOutcome::Proved(b0) if b0 <= covered),
+                "placement {idx}: unexpected outcome {outcome:?}"
+            );
+            if idx == 0 {
+                assert!(
+                    pieces_used > 0,
+                    "first placement did not exercise bisection; memo reuse would be vacuous"
+                );
+            } else {
+                assert_eq!(
+                    pieces_used, 0,
+                    "second placement did not reuse the pre-move trim memo"
+                );
+            }
+        }
+    }
+
+    /// solidcore#3586: bounded and reversed (`inside_out`) lines keep their endpoints in
+    /// increasing NURB parameter order over `[lo, hi]`, and reject equal, reversed, or
+    /// out-of-domain ranges through both `TrimPair::of` and `clamped_trim_gap_bound`.
+    #[test]
+    fn bounded_and_reversed_lines_keep_their_domain_and_endpoint_orientation() {
+        use crate::curve::line::{BoundedLineOptions, Line};
+        use crate::geom::extent1d::Extent1d;
+
+        let t = Top::new();
+        let (a, b) = ([0.2, 0.3], [0.7, 0.6]);
+        let (pa, pb) = (t.point(a, 0.0), t.point(b, 0.0));
+        let dir = pb - pa;
+        let len = dir.length();
+
+        let bounded = Line::from_points(pa, pb, 3);
+        let reversed = Line::bounded(
+            pa,
+            dir / len,
+            &Extent1d::from_min_max(0.0, 1.0),
+            &BoundedLineOptions {
+                dim: 3,
+                scale: len,
+                inside_out: true,
+                ..BoundedLineOptions::default()
+            },
+        );
+
+        for (label, line, sub) in [
+            ("bounded", bounded, [0.25, 0.75]),
+            ("reversed", reversed, [0.25, 0.75]),
+        ] {
+            let curve = Curve::from(line.clone());
+            let [lo, hi] = sub;
+            let trim_ok = Top::curve(&[t.uv(a), t.uv(b)], 1, vec![lo, lo, hi, hi], true);
+            let pair = TrimPair::of(&t.k, &t.surface, &curve, &trim_ok, sub)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{label}: expected TrimPair::of to succeed"));
+            assert_eq!(pair.cn.u, vec![lo, lo, hi, hi], "{label}: knot vector");
+            let e_lo = line.evaluate_point(lo);
+            let e_hi = line.evaluate_point(hi);
+            assert_eq!(
+                &pair.cn.pw[..4],
+                &[e_lo.x, e_lo.y, e_lo.z, 1.0],
+                "{label}: start endpoint mismatch"
+            );
+            assert_eq!(
+                &pair.cn.pw[4..8],
+                &[e_hi.x, e_hi.y, e_hi.z, 1.0],
+                "{label}: end endpoint mismatch"
+            );
+
+            // Wide UV trim covering [-0.5, 1.5] so out-of-domain checks on TrimPair::of isolate
+            // the line's original [0, 1] domain rather than the UV trim's domain.
+            let wide_trim = Top::curve(&[t.uv(a), t.uv(b)], 1, vec![-0.5, -0.5, 1.5, 1.5], true);
+            let inner_trim = Top::curve(&[t.uv(a), t.uv(b)], 1, vec![0.3, 0.3, 0.7, 0.7], true);
+            for bad in [[0.5, 0.5], [0.75, 0.25], [-0.1, 0.5], [0.5, 1.1]] {
+                assert!(
+                    TrimPair::of(&t.k, &t.surface, &curve, &wide_trim, bad)
+                        .unwrap()
+                        .is_none(),
+                    "{label}: TrimPair::of accepted bad range {bad:?}"
+                );
+                assert!(
+                    clamped_trim_gap_bound(&t.k, &t.surface, &curve, &inner_trim, bad, 1e-9)
+                        .unwrap()
+                        .is_none(),
+                    "{label}: clamped_trim_gap_bound accepted bad range {bad:?}"
+                );
+            }
+        }
+    }
+
+    /// solidcore#3586: a large-scale infinite line (`|V| = 1000`) shifted off a plane by an
+    /// analytically known height smaller than the old `~1.8e-6` slack is tightly enclosed by
+    /// both fitted correspondence (`trim_image_gap_bound`) and `clamped_trim_gap_bound`.
+    #[test]
+    fn fitted_and_clamped_bounds_enclose_a_shifted_large_scale_infinite_line() {
+        use crate::curve::line::Line;
+
+        let t = Top::new();
+        let lift = 1.0e-6;
+        let (a, b) = ([0.2, 0.3], [0.7, 0.6]);
+        let mid = [0.325, 0.375];
+        let (pa, pb) = (t.point(a, lift), t.point(b, lift));
+        let edge_vec = pb - pa;
+        let edge_len = edge_vec.length();
+        let scale = 1000.0;
+        let hi = edge_len / scale;
+
+        let curve = Curve::from(Line::create_canonical(pa, (edge_vec / edge_len) * scale));
+        let full_trim = Top::curve(&[t.uv(a), t.uv(b)], 1, vec![0.0, 0.0, hi, hi], true);
+        let g = trim_image_gap_bound(&t.k, &t.surface, &curve, &full_trim, [0.0, hi], 1.0e-9)
+            .unwrap()
+            .expect("fitted bound succeeds");
+        assert!(g >= lift, "fitted bound {g:e} below exact lift {lift:e}");
+        assert!(
+            g <= lift * (1.0 + 2.0 * CLOSE_RELATIVE),
+            "fitted bound {g:e} inflated past lift {lift:e}"
+        );
+
+        let partial_trim = Top::curve(
+            &[t.uv(mid), t.uv(b)],
+            1,
+            vec![0.25 * hi, 0.25 * hi, hi, hi],
+            true,
+        );
+        let cg = clamped_trim_gap_bound(&t.k, &t.surface, &curve, &partial_trim, [0.0, hi], 1.0e-9)
+            .unwrap()
+            .expect("clamped bound succeeds");
+        let quarter = 0.25 * edge_len;
+        let truth = (quarter * quarter + lift * lift).sqrt();
+        assert!(cg >= truth, "clamped bound {cg:e} below exact {truth:e}");
+        assert!(
+            cg <= (lift + quarter) * (1.0 + 2.0 * CLOSE_RELATIVE),
+            "clamped bound {cg:e} inflated past {:e}",
+            lift + quarter
+        );
     }
 }
