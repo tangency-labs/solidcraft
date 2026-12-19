@@ -1233,14 +1233,23 @@ mod tests {
         let (request, _reply) = crate::control::ControlRequest::new("ui.click", json!({"x": x, "y": y}));
         crate::control::handle(&mut h.app, &h.ctx, &request);
         let mut copied = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..12 {
             h.frame();
             copied.extend(h.output.commands.iter().filter_map(|c| match c {
                 egui::OutputCommand::CopyText(text) => Some(text.clone()),
                 _ => None,
             }));
+            if !copied.is_empty() {
+                break;
+            }
         }
-        let text = copied.last().expect("Copy properties puts the rows on the clipboard");
+        assert!(
+            !copied.is_empty(),
+            "Copy properties puts the rows on the clipboard: status={:?}, commands={}",
+            h.app.status.as_ref().map(|(text, ..)| text.as_str()),
+            h.output.commands.len(),
+        );
+        let text = copied.last().expect("a copied text");
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines.iter().any(|l| l.starts_with("Area: ")), "{text}");
         assert!(lines.iter().any(|l| l.starts_with("Moment of inertia: ")), "{text}");
