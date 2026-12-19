@@ -702,6 +702,11 @@ pub struct FilletExecutive<O> {
     /// ([`crate::blend::blend_corner::rollover`]): its concave overflow across the cliff is
     /// accepted (`choose_cliff_overflow`) and built as a cliff overflow.
     pub roll_over_pass: bool,
+    /// Not upstream (`false` from the constructor): the session builds the pieces of edges
+    /// split where their ball's contact crosses a tangent seam
+    /// ([`crate::blend::contact_crossings`]; `FilletSession::set_seam_split`): its solvers are
+    /// marked so ([`crate::blend::fillet_solver::p1::FilletSolver::seam_split`]).
+    pub seam_split: bool,
     /// Not upstream (owner 2026-12-06; `true` from the constructor): a concave blend whose
     /// rail runs off its face across convex rims is trimmed by the planar walls beyond them
     /// (`FilletSession::set_concave_overflow_trim`).

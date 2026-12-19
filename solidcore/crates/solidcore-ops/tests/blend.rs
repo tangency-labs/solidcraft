@@ -2694,6 +2694,252 @@ fn a_rim_round_runs_through_a_near_tangent_corner() {
     }
 }
 
+/// A block 20 x 20 x 10 whose top is the plane z = 10 running on tangentially into a cylinder of
+/// radius 20 that curves down to the bottom: their seam is the line through (`x0`, 0, 10) turned
+/// 30 degrees about z off the y axis, toward -x along +y, so the top's front edge (y = 0) meets
+/// the seam at x = `x0`. Made of a box and one extruded cut.
+fn block_with_a_slanted_tangent_seam(x0: f64) -> Body {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let (s, c) = det::sin_cos((-30.0_f64).to_radians());
+    let radius = 20.0;
+    // (u, along, z): u across the seam on the top, toward the cylinder; along the seam
+    let at = |u: f64, along: f64, z: f64| [x0 + u * c + along * s, -u * s + along * c, z];
+    let from = -40.0;
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: at(a[0], from, a[1]),
+        end: at(b[0], from, b[1]),
+    };
+    // the cut: what lies above the cylinder beyond the seam
+    let zc = 10.0 - radius;
+    let profile = vec![
+        line([0.0, 10.0], [0.0, 20.0]),
+        line([0.0, 20.0], [30.0, 20.0]),
+        line([30.0, 20.0], [30.0, zc]),
+        line([30.0, zc], [radius, zc]),
+        Curve::Arc {
+            center: at(0.0, from, zc),
+            axis: [-s, -c, 0.0],
+            reference: [c, -s, 0.0],
+            radius,
+            start: 0.0,
+            end: PI / 2.0,
+        },
+    ];
+    let cut = extrude(
+        &profile,
+        [s, c, 0.0],
+        80.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let block = make_box([0.0; 3], [20.0, 20.0, 10.0]).unwrap();
+    boolean(block, cut, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// A round's edge split where its ball's contact crosses a tangent seam
+/// ([`solidcore::blend::contact_crossings`]). On [`block_with_a_slanted_tangent_seam`], the top's
+/// front edge runs from x 0 to x0, where the seam meets it. Rounded r, its ball's contact on the
+/// top runs along y = r and crosses the seam, from the plane onto the cylinder, at
+/// x = x0 - r tan 30 degrees: strictly inside the edge. The crossing is found there, or past it
+/// by no more than the B-rep's tolerance across the seam (the contact still counts as on the
+/// plane within it), and the edge is split there into two pieces, the lower one ending at it. A part from the app
+/// showed the need first (a round along a sliver beside a tunnel, refused); that part is not
+/// included, and the code-built shapes tried did not reproduce its refusal, so this checks the
+/// split the fix rests on.
+#[test]
+fn a_round_s_edge_is_split_where_its_ball_crosses_a_tangent_seam() {
+    use solidcore::blend::contact_crossings::{contact_crossings, split_at_contact_crossings};
+    all_fixes();
+    let x0 = 12.0;
+    for r in [0.5, 1.0, 2.0] {
+        let b = block_with_a_slanted_tangent_seam(x0);
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        let front = edge_at(&b, [x0 / 2.0, 0.0, 10.0]);
+        let (mut k, mut brep) = kernel_copy(&b);
+        let e = brep.edge_list()[front];
+        let want = x0 - r * det::tan(PI / 6.0);
+        // the contact counts as on the plane until it is the B-rep's tolerance past the seam:
+        // along the edge, that tolerance over cos 30 degrees beyond the closed form
+        let band = brep.tolerance() / det::cos(PI / 6.0) + 1e-9;
+        let within = |x: f64| x - want >= -1e-9 && x - want <= band;
+        let point = |k: &Kernel, brep: &solidcore::topology::Brep, e: EdgeId, t: f64| {
+            let curve = edge::evaluation_curve(brep, e).unwrap().unwrap();
+            curve.evaluate(k, t, 0, true, false).unwrap()[0]
+        };
+        let ts = contact_crossings(&k, &mut brep, e, r)
+            .unwrap()
+            .unwrap_or_else(|| panic!("r {r}: no ball along the edge"));
+        assert_eq!(ts.len(), 1, "r {r}: crossings {ts:?}");
+        let p = point(&k, &brep, e, ts[0]);
+        assert!(
+            within(p.x) && p.y.abs() <= 1e-9 && (p.z - 10.0).abs() <= 1e-9,
+            "r {r}: crossing at {p:?}, want x {want} (+ {band})"
+        );
+        let pieces = split_at_contact_crossings(&mut k, &mut brep, &[e], &[r])
+            .unwrap()
+            .unwrap_or_else(|| panic!("r {r}: the edge is not split"));
+        assert_eq!(pieces.len(), 1, "r {r}: {pieces:?}");
+        assert_eq!(pieces[0].len(), 2, "r {r}: pieces {pieces:?}");
+        let low = pieces[0][0];
+        let end = edge::interval(&brep, low).unwrap().max();
+        let q = point(&k, &brep, low, end);
+        assert!(
+            within(q.x),
+            "r {r}: split at {q:?}, want x {want} (+ {band})"
+        );
+    }
+}
+
+/// A tunnel along x cut into a block 3.5 x 4.2 x 5 (x -2..1.5, y -2.2..2, z 0..5), its side the
+/// plane y = 0 from the floor to the spring line z = 1.2, then an arch of radius 3 about
+/// (y, z) = (-3, 1.2) running on tangentially from it. Behind x = 0 the tunnel runs along x; ahead
+/// of it the same section is sheared `ahead` degrees upward along x, so there the arch's seam with
+/// the side climbs as z = 1.2 + x tan(`ahead`), and the two arches meet at x = 0 `ahead` degrees
+/// apart. The block is cut off by a wall tilted 3 degrees about z, x = -(y + 1) tan 3: it crosses
+/// x = 0 on the arch at y = -1, so the wall's rim runs up the side and the first metre of the arch
+/// on a sliver behind x = 0 (at most 0.052 wide) and on along the arch ahead. Made of a box, two
+/// extrusions of one profile (one sheared) and a box turned about z.
+fn tunnel_through_a_tilted_wall(ahead: f64) -> Body {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let (big, spring) = (3.0, 1.2);
+    let at = |y: f64, z: f64| [0.0, y, z];
+    let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+    let profile = vec![
+        line(at(0.0, -1.0), at(0.0, spring)),
+        Curve::Arc {
+            center: at(-big, spring),
+            axis: [1.0, 0.0, 0.0],
+            reference: [0.0, 1.0, 0.0],
+            radius: big,
+            start: 0.0,
+            end: PI / 2.0,
+        },
+        line(at(-big, spring + big), at(-6.0, spring + big)),
+        line(at(-6.0, spring + big), at(-6.0, -1.0)),
+        line(at(-6.0, -1.0), at(0.0, -1.0)),
+    ];
+    let tunnel = |along: f64, shear: f64| {
+        let b = extrude(
+            &profile,
+            [along, 0.0, 0.0],
+            3.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        // x goes to (1, 0, tan shear): the section at x = 0 stays where it is
+        b.transform(&[
+            [1.0, 0.0, det::tan(shear.to_radians()), 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        b
+    };
+    let block = make_box([-2.0, -2.2, 0.0], [3.5, 4.2, 5.0]).unwrap();
+    let b = boolean(block, tunnel(1.0, ahead), BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let b = boolean(b, tunnel(-1.0, 0.0), BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    // what lies behind the wall: x < 0 of a box turned 3 degrees about z, moved to y = -1
+    let (s, c) = det::sin_cos(3.0_f64.to_radians());
+    let behind = make_box([-20.0, -20.0, -20.0], [20.0, 40.0, 40.0]).unwrap();
+    behind
+        .transform(&[
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0, 1.0],
+        ])
+        .unwrap();
+    boolean(b, behind, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// The wall's rim of [`tunnel_through_a_tilted_wall`] rounded r: up the side, up the sliver arch
+/// behind x = 0 and on along the arch ahead to the block's end. Along the sliver the ball's
+/// contact on the tunnel lies about r ahead of the rim, past x = 0, on the faces ahead: on the side
+/// near the spring line, where their seam has climbed, and on the arch above. So it crosses that
+/// seam partway along the sliver's rim edge, and neither rolling over onto the side nor onto the
+/// arch for the whole edge holds; the round was refused (`NoRoom`). Now the edge is split where
+/// the contact crosses the seam and each piece rolls over whole: the round builds, a valid body,
+/// nothing dropped. (A part from the app showed this first; it is not included.)
+///
+/// The volume it takes is bounded by its sections. The wall's normal is (cos 3, sin 3, 0) up to
+/// sign; the tunnel's faces behind x = 0 are parallel to x and those ahead to (1, 0, tan `ahead`),
+/// so the cosine of the angle between the wall and the tunnel anywhere along the rim is at most
+/// m = sin `ahead` + sin 3, the angle a between acos m and 180 - acos m. A round of radius r in
+/// a wedge of angle a takes the section r^2 (cot(a/2) - (pi - a)/2), less as a grows; along the
+/// rim's length L it takes between L times the section at the widest angle and L times that at
+/// the narrowest, give or take, at each end, where the round is cut off by the floor or the
+/// block's side at a slant, at most r times the larger section.
+#[test]
+fn a_round_along_a_tunnel_side_sliver_builds_where_its_ball_crosses_a_climbing_seam() {
+    all_fixes();
+    let ahead = 13.0_f64;
+    let t = det::tan(3.0_f64.to_radians());
+    let wall = |y: f64| -(y + 1.0) * t;
+    // the rim, by a point on each edge: the side, the sliver arch, the arch ahead
+    let arch = |y: f64| 1.2 + det::sqrt(9.0 - (y + 3.0) * (y + 3.0));
+    let on_rim = |y: f64, z: f64| {
+        let x = wall(y);
+        [x, y, z + x.max(0.0) * det::tan(ahead.to_radians())]
+    };
+    let picks = [
+        on_rim(0.0, 0.6),
+        on_rim(-0.5, arch(-0.5)),
+        on_rim(-1.3, arch(-1.3)),
+    ];
+    let rim_length = |b: &Body, edges: &[usize]| {
+        let (k, brep) = kernel_copy(b);
+        let mut length = 0.0;
+        for &e in edges {
+            let e = brep.edge_list()[e];
+            let curve = edge::evaluation_curve(&brep, e).unwrap().unwrap();
+            let span = edge::interval(&brep, e).unwrap();
+            let point = |i: usize| {
+                let u = span.min() + (span.max() - span.min()) * i as f64 / 2000.0;
+                curve.evaluate(&k, u, 0, true, false).unwrap()[0]
+            };
+            for i in 0..2000 {
+                let (p, q) = (point(i), point(i + 1));
+                length +=
+                    det::sqrt((q.x - p.x).powi(2) + (q.y - p.y).powi(2) + (q.z - p.z).powi(2));
+            }
+        }
+        length
+    };
+    let m = det::sin(ahead.to_radians()) + det::sin(3.0_f64.to_radians());
+    let section = |r: f64, a: f64| r * r * (1.0 / det::tan(a / 2.0) - (PI - a) / 2.0);
+    let (narrow, wide) = (det::acos(m), PI - det::acos(m));
+    for r in [0.1, 0.2, 0.3] {
+        let b = tunnel_through_a_tilted_wall(ahead);
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        let edges: Vec<usize> = picks.iter().map(|&p| nearest_edge(&b, p)).collect();
+        let length = rim_length(&b, &edges);
+        let before = volume(&b);
+        let made = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        assert!(made.dropped.iter().all(|d| !d), "r {r}: {:?}", made.dropped);
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        let taken = before - volume(&b);
+        let ends = 2.0 * r * section(r, narrow);
+        let (low, high) = (
+            length * section(r, wide) - ends,
+            length * section(r, narrow) + ends,
+        );
+        assert!(
+            low < taken && taken < high,
+            "r {r}: {low} < {taken} < {high} (rim {length})"
+        );
+    }
+}
+
 /// The plate of [`a_window_rim_round_runs_through_its_near_tangent_joins`]: 240 x 10 x 160
 /// (y 0..10), a window cut through it along y whose outline, in (x, z), is two cubic splines
 /// of nine control points each on clamped uniform knots, meeting at x = 0 at z = 60 and
