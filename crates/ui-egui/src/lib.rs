@@ -1092,7 +1092,7 @@ pub struct SolveApp {
     /// The Sketch report window (`sketch.inspect` from the ribbon), when open.
     pub sketch_report: Option<sketch_report::SketchReport>,
     /// The findings returned when Check Drawing was opened.
-    pub(crate) drawing_check_report: Option<Value>,
+    pub(crate) drawing_check_report: Option<drawing_workspace::CheckReport>,
     /// The Inspect Design window, when it is open (#20662).
     pub design_report: Option<design_report::DesignReport>,
     /// The Bill of Materials window, when open.

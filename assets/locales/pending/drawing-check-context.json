@@ -1,0 +1,7 @@
+{
+  "en": {
+    "ui.drawing_check.cell": "{context} · Cell: {cell}",
+    "ui.drawing_check.item": "{context} · Item: {item}",
+    "ui.drawing_check.location": "Sheet: {sheet} · Object: {object}"
+  }
+}

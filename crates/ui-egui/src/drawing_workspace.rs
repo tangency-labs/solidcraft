@@ -192,6 +192,7 @@ pub(crate) fn open_drawing(app: &mut SolveApp, id: u64) {
     close_panel(app);
     match app.run("drawing.open", serde_json::json!({"drawing": solidcraft_engine::doc::ids::encode(id)})) {
         Ok(_) => {
+            app.drawing_check_report = None;
             // Kept until the open succeeds: a failed Back leaves the setup page and its Back.
             app.drawing_workspace.return_to = None;
             app.session.selection.retain(|item| !matches!(item, solidcraft_engine::Sel::Drawing { drawing, .. } if *drawing != id));
@@ -371,6 +372,7 @@ pub fn reset_document(app: &mut SolveApp) {
         app.ui.tab = "MODEL".into();
     }
     app.drawing_workspace = State::default();
+    app.drawing_check_report = None;
 }
 
 pub(crate) fn placing_view(app: &SolveApp) -> bool {
@@ -510,32 +512,72 @@ fn run_for_the_sheet(app: &mut SolveApp, id: &str) {
                 n => app.tr("ui.drawing_ribbon.check_found").replace("{count}", &n.to_string()),
             };
             app.set_status(text, false);
-            app.drawing_check_report = Some(answer);
+            app.drawing_check_report = Some(CheckReport { owner: (app.session.uid, app.session.open_drawing), result: answer });
         }
         Ok(_) => {}
     }
 }
 
+/// A report belongs to the session and drawing that were checked.
+pub(crate) struct CheckReport {
+    owner: (u64, Option<u64>),
+    result: Value,
+}
+
+fn check_finding_context(app: &SolveApp, finding: &Value) -> String {
+    use solidcraft_engine::doc::ids::decode;
+    let sheet_id = finding["sheet"].as_str().unwrap_or_default();
+    let object_id = finding["object"]["id"].as_str().unwrap_or_default();
+    let drawing = app.session.drawing("drawing.inspect").ok();
+    let sheet = drawing.as_ref().and_then(|d| d.sheets.iter().find(|s| Some(s.id) == decode(sheet_id)));
+    let name = drawing.as_ref().and_then(|d| {
+        let id = decode(object_id)?;
+        d.view(id)
+            .map(|v| v.name.as_str())
+            .or_else(|| d.sketches.iter().find(|s| s.id == id).map(|s| s.name.as_str()))
+            .or_else(|| {
+                let placed = d.placed_symbols.iter().find(|s| s.id == id)?;
+                d.symbols.iter().find(|s| s.id == placed.symbol).map(|s| s.name.as_str())
+            })
+    });
+    let sheet_name = sheet.map_or(sheet_id, |s| s.name.as_str());
+    let object_name = name.filter(|name| !name.is_empty()).unwrap_or(object_id);
+    let mut context = tr!(app, "ui.drawing_check.location", sheet = sheet_name, object = object_name).to_string();
+    if let Some(cell) = finding["cell"].as_str() {
+        context = tr!(app, "ui.drawing_check.cell", context = &context, cell = cell).to_string();
+    }
+    if let Some(item) = finding.get("item").filter(|item| !item.is_null()) {
+        let item = item.as_str().map_or_else(|| item.to_string(), str::to_owned);
+        context = tr!(app, "ui.drawing_check.item", context = &context, item = &item).to_string();
+    }
+    context
+}
+
 /// Command search and the ribbon both retain the command's findings for the report.
 pub(crate) fn open_check_report(app: &mut SolveApp) {
     if let Ok(answer) = app.run("drawing.check", serde_json::json!({})) {
-        app.drawing_check_report = Some(answer);
+        app.drawing_check_report = Some(CheckReport { owner: (app.session.uid, app.session.open_drawing), result: answer });
     }
 }
 
 /// Present every finding, rather than discarding the list after counting it.
 pub(crate) fn show_check_report(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(result) = app.drawing_check_report.take() else { return };
+    if result.owner != (app.session.uid, app.session.open_drawing) {
+        return;
+    }
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_drawing_check"), "inspect", tr!("cmd.drawing_check"))
         .fields()
         .actions("", tr!("ui.close"), None)
         .show(ctx, true, |ui| {
-            let findings = result["findings"].as_array();
+            let findings = result.result["findings"].as_array();
             if findings.is_none_or(Vec::is_empty) {
                 ui_kit::text(ui, tr!("ui.drawing_ribbon.check_clean"), ui_kit::Text::Note("drawing_check_clean"));
             }
             for (index, finding) in findings.into_iter().flatten().enumerate() {
                 ui.push_id(index, |ui| {
+                    let context = check_finding_context(app, finding);
+                    ui_kit::text(ui, &context, ui_kit::Text::Note("drawing_check_context"));
                     let why = crate::i18n::tr_diagnostic(finding["why"].as_str().unwrap_or_default());
                     ui_kit::text(ui, &why, ui_kit::Text::Report("drawing_check_finding", false));
                 });
@@ -5104,6 +5146,26 @@ mod tests {
         assert_eq!(h.app.session.doc.features.len(), features);
         assert_eq!(h.app.session.open_drawing, drawing);
     }
+    #[test]
+    fn check_drawing_report_clears_on_document_and_drawing_change() {
+        use serde_json::json;
+        let mut h = drawing_open(json!({"name": "First"}));
+        open_check_report(&mut h.app);
+        assert!(h.app.drawing_check_report.is_some());
+        h.app.run("drawing.create", json!({"name": "Second"})).unwrap();
+        h.frames(2);
+        assert!(h.app.drawing_check_report.is_none());
+        open_check_report(&mut h.app);
+        assert!(h.app.drawing_check_report.is_some());
+        h.app.run("file.new", json!({})).unwrap();
+        h.frames(2);
+        assert!(h.app.drawing_check_report.is_none());
+        // Document reset also clears a report before a replacement session is rendered.
+        h.app.drawing_check_report = Some(CheckReport { owner: (h.app.session.uid, None), result: json!({}) });
+        reset_document(&mut h.app);
+        assert!(h.app.drawing_check_report.is_none());
+    }
+
     #[test]
     fn check_drawing_lists_both_title_block_findings() {
         use serde_json::json;
