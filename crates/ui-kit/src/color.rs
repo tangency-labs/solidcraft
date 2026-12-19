@@ -465,8 +465,13 @@ fn spin_channel(ui: &mut Ui, name: &str, tip: Option<&str>, value: &mut f64, spi
             ui.spacing_mut().item_spacing.x = t.space_2;
             let width = dimension(ui.available_width() - t.space_14 - t.space_2);
             let response = ui.add_sized(vec2(width, t.control_height), |ui: &mut Ui| {
+                let step_changed = super::step_f64(ui, value, Some(0.0..=max), step);
                 let drag = egui::DragValue::new(&mut *value).range(0.0..=max).speed(speed);
-                super::add_number(ui, drag, move |v, _| format!("{v:.decimals$}"), super::parse_number)
+                let mut resp = super::add_number(ui, drag, move |v, _| format!("{v:.decimals$}"), super::parse_number);
+                if step_changed {
+                    resp.mark_changed();
+                }
+                resp
             });
             response.widget_info(|| {
                 let mut info = egui::WidgetInfo::drag_value(ui.is_enabled(), *value);

@@ -92,6 +92,7 @@ pub mod dialogs_frame_plate;
 pub mod dialogs_gear;
 pub mod dialogs_generator;
 pub mod dialogs_gusset;
+pub mod dialogs_helix;
 mod dialogs_hole;
 pub mod dialogs_insert_airfoil;
 pub mod dialogs_insert_design;
@@ -334,6 +335,8 @@ mod joint_drive_ahead_tests;
 mod module_host;
 mod modules;
 pub mod mouse_gesture;
+#[cfg(test)]
+mod split_face_dialog_tests;
 use solidcraft_ui_kit::nav_bar;
 pub(crate) mod navigation;
 pub use solidcraft_ui_kit::navigation_bar;
@@ -858,6 +861,14 @@ impl Services {
     }
 }
 
+/// How a person opens an existing sketch. The 3D brush keeps the current camera.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SketchOpen {
+    Edit,
+    InPlace,
+    KeepView,
+}
+
 /// The view before a sketch opened and the view that faced the sketch then (#7038).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PreSketchView {
@@ -981,6 +992,10 @@ pub struct SolveApp {
     pub(crate) forms_prototype: Box<forms_prototype::State>,
     #[cfg(target_arch = "wasm32")]
     pub(crate) browser_form_check: Option<std::rc::Rc<dyn forms_prototype::BrowserCheckHost>>,
+    /// The web app's worker that evaluates history commands ahead of the page
+    /// ([`deferred::BrowserAheadHost`]); the desktop uses a thread.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) browser_ahead: Option<std::rc::Rc<dyn deferred::BrowserAheadHost>>,
     /// Compact browser embed: retain model panels and joint controls without application chrome.
     pub embedded: bool,
     /// Editing embed (#8517): the host page owns the files and the window's chrome. No
@@ -1381,6 +1396,8 @@ pub struct SolveApp {
     /// A pen tip has touched since the app started: the pen does the tools' work, so fingers move
     /// the view during a tool or a dialog too (`navigation::handle`).
     pub(crate) pen_seen: bool,
+    /// The desktop app reads a pen as a pen here (the X11 reader runs); the web app always does.
+    pub desktop_pen_reader: bool,
     held_pen_release: Option<egui::Pos2>,
     held_pen_line_press: Option<egui::Pos2>,
     /// The pen contact whose bare tip press goes on from the last frame (`Pointers::bare_tip_press`).
@@ -1581,6 +1598,8 @@ impl SolveApp {
             forms_prototype: Default::default(),
             #[cfg(target_arch = "wasm32")]
             browser_form_check: None,
+            #[cfg(target_arch = "wasm32")]
+            browser_ahead: None,
             session,
             ui: UiState::default(),
             shell: Default::default(),
@@ -1778,6 +1797,7 @@ impl SolveApp {
             pen_release: None,
             touch_nav_seen: None,
             pen_seen: false,
+            desktop_pen_reader: false,
             held_pen_release: None,
             held_pen_line_press: None,
             synthetic_press: false,
@@ -2294,24 +2314,39 @@ impl SolveApp {
     /// they were, and one Undo takes the whole paste or fill back, however many steps it had: the
     /// undo history's length (`MAX_UNDO`) plays no part.
     pub(crate) fn run_as_one(&mut self, steps: &[(&str, Value)]) -> Result<(), String> {
-        let [(first, params), rest @ ..] = steps else { return Ok(()) };
+        self.run_as_one_with_replies(steps).map(drop)
+    }
+
+    /// [`Self::run_as_one`], answering each step's reply in order: what a tool that keeps the ids
+    /// it made needs.
+    pub(crate) fn run_as_one_with_replies(&mut self, steps: &[(&str, Value)]) -> Result<Vec<Value>, String> {
+        let [(first, params), rest @ ..] = steps else { return Ok(Vec::new()) };
         if rest.is_empty() {
-            return self.run(first, params.clone()).map(|_| ());
+            return self.run(first, params.clone()).map(|reply| vec![reply]);
         }
         // The steps go to one drawing or the model: the view that takes the first takes them all.
         workspace::command_receiver(self, first, params)?;
         let commands: Vec<(String, Value)> = steps.iter().map(|(id, params)| ((*id).to_string(), params.clone())).collect();
         let mut prepared = self.session.scratch().compute_commands(&commands, None).map_err(|e| e.to_string())?;
         prepared.coalesce_undo(solidcraft_engine::find_command(first).map_or(*first, |spec| spec.label));
+        let mut replies = Vec::with_capacity(steps.len());
         for (id, reply) in self.session.accept_commands(prepared).map_err(|e| e.to_string())? {
-            self.command_completed(&id, Ok(reply))?;
+            self.command_completed(&id, Ok(reply.clone()))?;
+            replies.push(reply);
         }
-        Ok(())
+        Ok(replies)
     }
 
     #[cfg(target_arch = "wasm32")]
     pub fn with_browser_form_check(mut self, host: std::rc::Rc<dyn forms_prototype::BrowserCheckHost>) -> Self {
         self.browser_form_check = Some(host);
+        self
+    }
+
+    /// The web app's worker for history commands ([`deferred::BrowserAheadHost`]).
+    #[cfg(target_arch = "wasm32")]
+    pub fn with_browser_ahead(mut self, host: std::rc::Rc<dyn deferred::BrowserAheadHost>) -> Self {
+        self.browser_ahead = Some(host);
         self
     }
 
@@ -4394,6 +4429,7 @@ impl SolveApp {
         if let Some(mut d) = dialog {
             if let Some(sketch) = finished_sketch {
                 d.take_sketch_profile(&self.session, sketch);
+                d.name_finished_sketch(&self.session, sketch);
             }
             d.take_centreline_axis(&self.session, finished_sketch);
             // Not in `for_command`, which also builds the dialog an edit fills in.
@@ -4695,10 +4731,23 @@ impl SolveApp {
     }
 
     pub(crate) fn edit_sketch_at_view(&mut self, id: u64, placement: Option<(u64, &[u64])>, view: Option<u64>) {
-        self.open_sketch(id, placement, view, true);
+        self.open_sketch(id, placement, view, SketchOpen::Edit);
     }
 
-    pub(crate) fn open_sketch(&mut self, id: u64, placement: Option<(u64, &[u64])>, view: Option<u64>, turn: bool) {
+    /// A sketch past the marker or suppressed has no geometry to edit without moving the marker.
+    /// Finishing a rolled-back sketch or feature edit would restore its temporary marker.
+    pub(crate) fn can_edit_sketch_in_place(&self, id: u64) -> bool {
+        self.session.active_sketch != Some(id)
+            && self.session.sketch_restore_marker().is_none()
+            && self.pending_feature_edit.is_none()
+            && self.dialog.as_ref().is_none_or(|dialog| dialog.editing.is_none())
+            && self.session.model.state().sketch(id).is_some()
+    }
+
+    pub(crate) fn open_sketch(&mut self, id: u64, placement: Option<(u64, &[u64])>, view: Option<u64>, how: SketchOpen) {
+        if how == SketchOpen::InPlace && !self.can_edit_sketch_in_place(id) {
+            return;
+        }
         let activate = |app: &mut Self| {
             if let Some((component, path)) = placement {
                 let _ = app.run("component.activate", json!({"component": component, "occurrence": path.last(), "path": path}));
@@ -4718,7 +4767,7 @@ impl SolveApp {
         if self.session.doc.feature_index(id).is_none() {
             return;
         }
-        let marker = self.finish_sketch_for_edit();
+        let marker = if how == SketchOpen::InPlace { json!(false) } else { json!(self.finish_sketch_for_edit()) };
         if let Err(error) = crate::sketch_view::prepare_edit(self, "sketch.edit", &json!({"sketch":id})) {
             self.set_status(error, true);
             return;
@@ -4738,7 +4787,12 @@ impl SolveApp {
         let moved = (opened_in, &self.session.active_occurrence_path) != (context.0, &context.1);
         self.pre_sketch_component = moved.then_some(PreSketchComponent { sketch: id, component: context.0, path: context.1, opened_in });
         self.session.mark_sketch_entered_by_person();
-        if turn {
+        // Rolling to a sketch clears the pick in the engine. Leave the in-place editor with
+        // the same empty selection so Delete cannot act on the row that opened it.
+        if how == SketchOpen::InPlace && !self.session.selection.is_empty() {
+            let _ = self.run("select.clear", json!({}));
+        }
+        if how != SketchOpen::KeepView {
             self.open_sketch_camera(before, true);
         }
     }
@@ -6138,7 +6192,7 @@ impl SolveApp {
 
     /// Process a frame with the platform's raw pointer events (`input_sources`): the taps Pencil
     /// mode and pen clicks need are read from them, and they stay readable in [`Self::pointers`]
-    /// for navigation and tools. The web app calls this before each frame.
+    /// for navigation and tools. The web and desktop apps call this before each frame.
     pub fn raw_input_hook_with_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
         if input.lost {
             select_other::cancel_area_chip_touch(self, raw);
@@ -6173,23 +6227,6 @@ impl SolveApp {
         }
         pen_buttons::apply(self, raw);
         self.raw_input_hook_with_taps(ctx, raw, taps);
-    }
-
-    /// Take in the platform's raw pointer events without Pencil mode's filtering, which is for the
-    /// web app only; then the usual hook. The desktop app calls this before each frame.
-    pub fn raw_input_hook_with_pointers(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, input: input_sources::PointerFrame) {
-        if input.lost {
-            select_other::cancel_area_chip_touch(self, raw);
-        } else {
-            select_other::area_chip_input(self, raw);
-        }
-        pencil::pen_turns_on_touch(&mut self.preferences, &mut self.touch_nav_seen, &input);
-        // A pen tip that touched does the tools' work from then on; a pen hovering nearby doesn't.
-        self.pen_seen |= input.events.iter().any(|e| e.is_pen() && e.phase == input_sources::Phase::Down);
-        let taps = self.pointers.begin_frame(input, &raw.events);
-        pencil::pen_hold_menu(self, ctx, raw);
-        self.raw_input_hook_with_pen_press(raw, taps.pen_release, taps.pen_press.filter(|_| !taps.lost), taps.lost);
-        self.pen_line_input(&taps);
     }
 
     /// Process a frame with what the platform says about its taps (a pen tip lifted, a finger
