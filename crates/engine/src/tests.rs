@@ -3250,6 +3250,18 @@ fn step_insert_matrix_translation_follows_its_parameters() {
     }
 }
 
+/// A refused placement option leaves an open sketch as it was: the refusal comes before the session
+/// finishes the open edit for the command (T-5949).
+#[test]
+fn step_insert_refused_for_translate_leaves_the_open_sketch_open() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Open"}));
+    assert!(s.active_sketch.is_some());
+    let e = s.execute("file.insert_step", &json!({"path": "part.step", "translate": [50, 0, 0]})).unwrap_err().to_string();
+    assert!(e.contains("`translate` places a file an importer plugin reads"), "{e}");
+    assert!(s.active_sketch.is_some(), "the refusal finished the open sketch");
+}
+
 /// Shell an imported body; insert STEP into an existing design; extension case; bad files.
 #[test]
 fn step_insert_shell_and_errors() {

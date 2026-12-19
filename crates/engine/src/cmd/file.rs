@@ -1588,6 +1588,27 @@ fn mesh_origin(p: &Value, cmd: &str) -> Result<bool> {
     }
 }
 
+/// The refusal of `translate`, `axis`, `angle` and `origin` on a file the built-in readers take: they
+/// place a file an importer plugin reads, and a built-in file is placed with `matrix`, so they are
+/// refused rather than ignored (T-5949). Asked before the session finishes an open edit for the
+/// command ([`Session::execute`]), so a refused call leaves an open sketch as it was.
+pub(crate) fn refuse_step_placement(s: &Session, spec: &CommandSpec, p: &Value) -> Result<()> {
+    if spec.id != "file.insert_step" {
+        return Ok(());
+    }
+    let Some(key) = ["translate", "axis", "angle", "origin"].into_iter().find(|key| p.get(key).is_some_and(|v| !v.is_null())) else {
+        return Ok(());
+    };
+    // An importer plugin's file takes them; no plugin for the file, or one that cannot be asked, is the handler's to say.
+    if str_(p, "path").is_some_and(|path| matches!(crate::plugin::importer_for(s, path, str_(p, "format")), Ok(None))) {
+        return Err(bad(
+            spec.id,
+            format!("`{key}` places a file an importer plugin reads; place this file with `matrix`, such as [1, 0, 0, x, 0, 1, 0, y, 0, 0, 1, z]"),
+        ));
+    }
+    Ok(())
+}
+
 fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.insert_step";
     let path = path_arg(p, cmd)?;
@@ -1628,18 +1649,6 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             },
         ));
-    }
-    // `translate`, `axis`, `angle` and `origin` place a file an importer plugin reads; a built-in
-    // file takes its placement from `matrix`, so these are refused rather than ignored (T-5949).
-    for key in ["translate", "axis", "angle", "origin"] {
-        if p.get(key).is_some_and(|v| !v.is_null()) {
-            return Err(bad(
-                cmd,
-                format!(
-                    "`{key}` places a file an importer plugin reads; place this file with `matrix`, such as [1, 0, 0, x, 0, 1, 0, y, 0, 0, 1, z]"
-                ),
-            ));
-        }
     }
     let mut options = step_options(p, cmd)?;
     check_step_body_index(path, &options, cmd)?;
