@@ -616,7 +616,9 @@ pub fn pieces_about(
     if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
         return Err(SolidError::invalid_input(OP, "point not finite"));
     }
-    BezierPatches::of(k, surf)?.pieces_about(uv_box, p)
+    let poll = || k.check_cancelled(OP);
+    poll()?;
+    BezierPatches::of_with_poll(k, surf, poll)?.pieces_about_with_poll(uv_box, p, poll)
 }
 
 /// A surface's NURBS form decomposed into its Bézier patches once, with what every piece made

@@ -519,8 +519,8 @@ fn continue_end(piece: &mut Piece, end: f64, left: bool, tolerance: f64) -> bool
 /// against the traced spine, including the portions used for trimming.
 ///
 /// # Errors
-/// Returns a terminal certification failure when the centre cannot
-/// be continued with a bounded error. Propagates NURBS and kernel errors.
+/// Returns a terminal certification failure when the coefficient enclosure or
+/// centre continuation is unsupported. Propagates other NURBS and kernel errors.
 pub(crate) fn round_within_radius(
     k: &Kernel,
     skin: &crate::nurbs::b_spline_surface::BSplineSurface,
@@ -559,6 +559,7 @@ fn constant_in_v(
 ) -> Result<Option<Vec<Piece>>> {
     use crate::nurbs::b_spline_surface::BSplineSurface;
     use crate::nurbs::srf_basic::Surface as Net;
+    k.check_cancelled(OP)?;
     let Some(nurb) = curve.gw_nurb() else {
         return Ok(None);
     };
@@ -571,7 +572,13 @@ fn constant_in_v(
         return Ok(None);
     }
     let net = Net::new(
-        nurb.cpts().iter().map(|&p| vec![p, p]).collect(),
+        nurb.cpts()
+            .iter()
+            .map(|&p| {
+                k.check_cancelled(OP)?;
+                Ok(vec![p, p])
+            })
+            .collect::<Result<Vec<_>>>()?,
         nurb.degree(),
         1,
         nurb.knots().to_vec(),
@@ -606,8 +613,8 @@ fn radius_about(
     };
     let extent = skin.natural_uv_domain();
     let span = centre.natural_interval();
-    let not_certified = || -> Result<bool> {
-        Err(SolidError::blend(
+    let uncertified = || -> Result<SolidError> {
+        Ok(SolidError::blend(
             "blend::fillet_intersector::skin_bound::round_within_radius",
             crate::error::blend::BlendFailure::NotCertified {
                 halvings: 0,
@@ -617,36 +624,44 @@ fn radius_about(
     };
     let (lo, hi) = (extent.min().x, extent.max().x);
     if !centre.is_out_of_bounds_enabled() && (lo < span.min() || hi > span.max()) {
-        return not_certified();
+        return Err(uncertified()?);
     }
     let v_range = [extent.min().y, extent.max().y];
     let origin = centre.evaluate_point(span.min())?;
-    let Some(mut spine) = constant_in_v(k, centre, v_range, origin)? else {
+    // Refining the skin cannot improve an enclosure of the fixed
+    // centre or either rail. Keep cancellation and kernel errors intact.
+    let enclose = |curve| match constant_in_v(k, curve, v_range, origin) {
+        Err(SolidError::Unsupported { .. }) => Err(uncertified()?),
+        answer => answer,
+    };
+    let Some(mut spine) = enclose(centre)? else {
         return Ok(false);
     };
     if lo < span.min() {
         let Some(piece) = extension(&spine, curve, span.min(), lo, tolerance)? else {
-            return not_certified();
+            return Err(uncertified()?);
         };
         spine.insert(0, piece);
     }
     if hi > span.max() {
         let Some(piece) = extension(&spine, curve, span.max(), hi, tolerance)? else {
-            return not_certified();
+            return Err(uncertified()?);
         };
         spine.push(piece);
     }
     let rails = match rails {
         None => None,
-        Some([first, second]) => match (
-            constant_in_v(k, first, v_range, origin)?,
-            constant_in_v(k, second, v_range, origin)?,
-        ) {
+        Some([first, second]) => match (enclose(first)?, enclose(second)?) {
             (Some(first), Some(second)) => Some([first, second]),
             _ => return Ok(false),
         },
     };
-    let (skin, _) = pieces_about(k, &Surface::from(skin.clone_exact()), None, origin)?;
+    k.check_cancelled(OP)?;
+    let skin = match pieces_about(k, &Surface::from(skin.clone_exact()), None, origin) {
+        Ok((pieces, _)) => pieces,
+        Err(SolidError::Unsupported { .. }) => return Err(uncertified()?),
+        Err(e) => return Err(e),
+    };
     let lower = next_up(radius - tolerance);
     let upper = next_down(radius + tolerance);
     let band = (next_up(lower * lower), next_down(upper * upper));
@@ -738,6 +753,18 @@ fn reflected_in_band(
         let to = hi.min(p1.uv[1]).min(p2.uv[1]);
         *pairs += 1;
         if *pairs > crate::query::distance_bound::MAX_PATCHES {
+            return Ok(false);
+        }
+        // The reflected denominator is aw*cw*|b*aw-a*bw|².
+        // The final comparison squares its product with the skin weight.
+        // A degree beyond the polynomial budget cannot certify the band.
+        let [w, c, a, b] = [patch, centre, p1, p2].map(|p| p.h[3].degrees());
+        if [(w.0, c.0, a.0, b.0), (w.1, c.1, a.1, b.1)]
+            .into_iter()
+            .any(|(w, c, a, b)| {
+                2 * (w + a + c + 2 * (a + b)) > crate::offset::construction::bernstein::MAX_DEGREE
+            })
+        {
             return Ok(false);
         }
         let axis = reflected(
@@ -1507,6 +1534,27 @@ pub(super) mod tests {
         let mut axis = BSplineCurve::from_gw_nurb(3, &pole);
         axis.set_out_of_bounds_enabled(true);
         assert!(check(&axis).is_err_and(|e| e.is_not_certified()));
+        // The coefficient enclosure alone can be inconclusive before
+        // extension starts. Refining the skin cannot improve the axis.
+        let x = 18_014_398_509_481_984.;
+        for end in [0.5, 1.0] {
+            let shifted = Curve::new(
+                vec![
+                    CPoint::new(x, 0., 0., 1.),
+                    CPoint::new(x * 0.5, 0., 0., 0.5),
+                ],
+                1,
+                vec![0., 0., end, end],
+            )
+            .unwrap();
+            let mut axis = BSplineCurve::from_gw_nurb(3, &shifted);
+            axis.set_out_of_bounds_enabled(true);
+            assert!(matches!(
+                constant_in_v(&k, &axis, [0., 1.], Point3::new(x, 0., 0.)),
+                Err(SolidError::Unsupported { .. })
+            ));
+            assert!(check(&axis).is_err_and(|e| e.is_not_certified()));
+        }
     }
 
     #[test]
@@ -1655,6 +1703,77 @@ pub(super) mod tests {
         }
         let [x, _, _, w] = reflected(&centre, &first, &first, &bi).unwrap();
         assert!(quotient_range(&x, &w, &bi).unwrap().is_none());
+    }
+
+    #[test]
+    fn cancelled_rail_stops_before_bezier_preparation() {
+        use crate::nurbs::{
+            b_spline_curve::BSplineCurve,
+            crv_basic::Curve,
+            math::{CPoint, NOW},
+        };
+        let net = Curve::new(
+            vec![CPoint::new(0., 0., 0., NOW), CPoint::new(1., 0., 0., NOW)],
+            1,
+            vec![0., 0., 1., 1.],
+        )
+        .unwrap();
+        let rail = BSplineCurve::from_gw_nurb(3, &net);
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        let mut k = Kernel::default();
+        k.set_cancel_token(token);
+        assert!(constant_in_v(&k, &rail, [0., 1.], Point3::new(0., 0., 0.))
+            .is_err_and(|e| e.is_cancelled()));
+        // The entry poll succeeds. Scanning the patch net must
+        // still notice a later cancellation.
+        k.set_cancel_token(crate::kernel::CancelToken::after_polls(2));
+        assert!(
+            pieces_about(&k, &bulged_tube(0.5, 0.), None, Point3::new(0., 0., 0.))
+                .is_err_and(|e| e.is_cancelled())
+        );
+    }
+
+    #[test]
+    fn a_mirrored_product_past_the_degree_budget_stays_unproved() {
+        use crate::nurbs::{
+            b_spline_curve::BSplineCurve,
+            crv_basic::Curve,
+            math::{CPoint, NOW},
+        };
+        use crate::surface::surface::SurfaceKind;
+        let tube = bulged_tube(0.5, 0.);
+        let SurfaceKind::BSpline(surface) = tube.kind() else {
+            panic!("fixture")
+        };
+        // A cubic skin and three degree-d lines require degree
+        // 2(3 + 6d). The same quarter tube straddles the degree limit.
+        for (degree, expected) in [(10_u16, true), (11, false)] {
+            let line = |y, z| {
+                let net = Curve::new(
+                    (0..=degree)
+                        .map(|i| CPoint::new(f64::from(i) / f64::from(degree), y, z, NOW))
+                        .collect(),
+                    usize::from(degree),
+                    [
+                        vec![0.; usize::from(degree) + 1],
+                        vec![1.; usize::from(degree) + 1],
+                    ]
+                    .concat(),
+                )
+                .unwrap();
+                BSplineCurve::from_gw_nurb(3, &net)
+            };
+            let verified = mirrored_round_within_radius(
+                &Kernel::default(),
+                surface,
+                &line(0.5, 0.5),
+                [&line(0., 0.5), &line(0.5, 0.)],
+                0.5,
+                4e-5,
+            );
+            assert_eq!(verified.unwrap(), expected);
+        }
     }
 
     #[test]

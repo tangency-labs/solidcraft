@@ -2470,7 +2470,7 @@ fn nurb_part_mut(c: &mut Curve) -> Result<Option<&mut BSplineCurve>> {
 /// Synchronize the rails by degree elevation and an exact knot union
 /// ([`make_compatible_exact`]). When their domains differ the curves are
 /// mapped to `[0, 1]` together. When the rails already share a domain,
-/// a centre on a different interval keeps its parameters. It must cover
+/// a centre on a different interval or with interior knots keeps its parameters. It must cover
 /// both rails or explicitly support evaluation beyond its ends.
 /// Not upstream's `SyncronizeKnotsOfCurves` (`N_CrvsMakeCompatibleAdjKnots` at
 /// `SM_EFF_ZERO_SQRT`), which removes a last interior knot within that tolerance of the end
@@ -2495,7 +2495,17 @@ fn synchronize_section_curves(
     // Rails already sharing a domain use the centre at their parameters.
     // Reparameterising a longer or shorter centre changes even sections
     // inside the common interval. Keep its original evaluation law.
-    let keep_centre = domain == rail2.natural_interval() && span != domain;
+    // A multi-span centre is evaluated at the rail stations. Inserting
+    // its internal breaks into their union can merge distinct stations.
+    // A single span contributes no internal knots and can still be
+    // refined onto the common knot vector as before.
+    let keep_centre = domain == rail2.natural_interval()
+        && (span != domain
+            || axis
+                .nurb_ref()?
+                .knots()
+                .iter()
+                .any(|&t| t > span.min() && t < span.max()));
     if keep_centre
         && (span.min() > domain.min() || span.max() < domain.max())
         // A line extrapolates analytically even when its backing NURB clamps.
@@ -5153,6 +5163,34 @@ mod tests {
         let knots = a.knots(None).unwrap();
         assert_eq!(knots, b.knots(None).unwrap());
         assert_eq!(knots.0, [0., 0.0625, 0.125, 0.25, 0.5, 1.]);
+    }
+
+    #[test]
+    fn section_sync_does_not_import_an_unrelated_centre_knot() {
+        let k = Kernel::default();
+        let mut a = line(p(0., 1., 0.), p(1., 1., 0.));
+        let mut b = line(p(0., 0., 1.), p(1., 0., 1.));
+        let mut axis = line(p(0., 0., 0.), p(1., 0., 0.));
+        for knot in [0.25, 0.5] {
+            a.insert_one_knot(knot, 1).unwrap();
+        }
+        for knot in [0.5, 0.75] {
+            b.insert_one_knot(knot, 1).unwrap();
+        }
+        axis.insert_one_knot(1e-9, 1).unwrap();
+        let knots = axis.knots(None).unwrap();
+        let mut centre = Curve::from(axis);
+        CircularCrossSectionFsg {
+            approximate_arcs: false,
+            ..Default::default()
+        }
+        .create_surface_from_curves(&k, &mut centre, &mut a, &mut b, 1e-4, false)
+        .unwrap();
+        assert_eq!(a.knots(None).unwrap(), b.knots(None).unwrap());
+        assert_eq!(
+            bspline_part(&centre).unwrap().unwrap().knots(None).unwrap(),
+            knots
+        );
     }
 
     /// Equal knots with different multiplicities are different knot vectors.
