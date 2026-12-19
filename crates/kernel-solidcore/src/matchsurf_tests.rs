@@ -218,3 +218,68 @@ fn a_target_that_jumps_in_curvature_supplies_only_g1() {
     let (target, plain_picks) = cylinder_and_picks();
     assert!(match_surface(&sheet, &pick, &target, &plain_picks, Continuity::G3).is_ok());
 }
+
+/// Regression test for #34799: a target edge parallel to Y crossing over a 20x20 XY plate must
+/// move the aligned X side (`x = 20` when `x = 12`, `x = 0` when `x = 6`) rather than a
+/// perpendicular Y side that happens to cross under the target, and must refuse when the target
+/// sits midway between the two opposite sides (`x = 10`).
+#[test]
+fn target_edge_crossing_plate_moves_aligned_side_and_refuses_ambiguous_midpoint() {
+    let planar_sheet = |p00: Vec3, p10: Vec3, p01: Vec3, p11: Vec3| -> Body {
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        for i in 0..5 {
+            let t = i as f64 / 4.0;
+            let pa = p00 + (p01 - p00) * t;
+            let pb = p10 + (p11 - p10) * t;
+            let dir = (pb - pa).normalized().unwrap();
+            a.push(Frame { p: pa, leave: dir, bend: Vec3::ZERO, bend_change: Vec3::ZERO });
+            b.push(Frame { p: pb, leave: dir * -1.0, bend: Vec3::ZERO, bend_change: Vec3::ZERO });
+        }
+        bridge::bridge(&a, &b, [Continuity::G1, Continuity::G1], [0.0, 0.0]).unwrap()
+    };
+
+    let plate = planar_sheet(
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(20.0, 0.0, 0.0),
+        Vec3::new(0.0, 20.0, 0.0),
+        Vec3::new(20.0, 20.0, 0.0),
+    );
+    let target_at = |x: f64| {
+        planar_sheet(
+            Vec3::new(x, -5.0, 3.0),
+            Vec3::new(x, -5.0, 13.0),
+            Vec3::new(x, 25.0, 3.0),
+            Vec3::new(x, 25.0, 13.0),
+        )
+    };
+
+    // x = 14, 12 -> side x = 20 moves, side x = 0 stays fixed; x = 6 -> side x = 0 moves, side x = 20 stays fixed.
+    for (x, kept_x) in [(14.0, 0.0), (12.0, 0.0), (6.0, 20.0)] {
+        let tgt = target_at(x);
+        let made = match_surface(&plate, &[Vec3::new(10.0, 10.0, 0.0)], &tgt, &[Vec3::new(x, 10.0, 3.0)], Continuity::G1)
+            .unwrap_or_else(|e| panic!("x={x}: expected match to succeed, got {e}"));
+        let drift = far_drift(&made, &plate, Vec3::new(kept_x, 10.0, 0.0));
+        assert!(drift < 1e-6, "x={x}: kept side x={kept_x} must not move (drift={drift})");
+        let (gap, deg, order) = seam_continuity(&made, &tgt, &[Vec3::new(x, 10.0, 3.0)]).unwrap();
+        assert!(gap < 1e-5 && deg < 0.05 && order.conditions() >= Continuity::G1.conditions(), "x={x}: gap={gap} deg={deg} order={order:?}");
+        let patch = Patch::of(made.record(), 0).unwrap();
+        let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+        for i in 0..=8 {
+            let u = patch.ranges[0].0 + (patch.ranges[0].1 - patch.ranges[0].0) * i as f64 / 8.0;
+            for j in 0..=8 {
+                let v = patch.ranges[1].0 + (patch.ranges[1].1 - patch.ranges[1].0) * j as f64 / 8.0;
+                let p = patch.surface.point([u, v]).unwrap();
+                min_y = min_y.min(p.y);
+                max_y = max_y.max(p.y);
+            }
+        }
+        assert!(min_y >= -5.05 && max_y <= 25.05, "x={x}: y bounds must not overshoot/twist: [{min_y}, {max_y}]");
+    }
+
+    // x = 10 sits midway between x = 0 and x = 20: refuse instead of guessing or twisting a perpendicular side.
+    let tgt_mid = target_at(10.0);
+    let err = match_surface(&plate, &[Vec3::new(10.0, 10.0, 0.0)], &tgt_mid, &[Vec3::new(10.0, 10.0, 3.0)], Continuity::G1)
+        .expect_err("target midway between opposite sides must be refused");
+    assert!(matches!(err, KernelError::Invalid(_)), "expected Invalid refusal, got {err:?}");
+}
