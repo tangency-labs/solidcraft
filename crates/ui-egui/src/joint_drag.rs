@@ -734,7 +734,9 @@ pub fn end(app: &mut SolveApp) {
 /// Let go of a drag with contact sets on: the design its frames reached on the copy becomes the
 /// design, in one undo step, as the command's own on the design would. A design changed from
 /// elsewhere meanwhile (undo) keeps that change; a result that no longer fits the session (the
-/// selection or what is shown changed under it) is not taken, and the status line says so.
+/// selection, the sketch, drawing or component being edited, or moves not captured changed under
+/// it) is not taken, and the status line says so. One where only what is shown changed is taken,
+/// and its undo step keeps what is shown now.
 fn accept(app: &mut SolveApp, ch: Checked) {
     if !Arc::ptr_eq(&ch.design, &app.session.doc) || !ch.frames.changes_document() {
         return;
