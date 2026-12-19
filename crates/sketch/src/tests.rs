@@ -3071,7 +3071,8 @@ fn a_rational_cubic_raised_from_conics_is_its_conics() {
 #[test]
 fn weights_at_any_degree_give_rational_pieces_and_weight_one_changes_nothing() {
     for degree in 3u8..=5 {
-        let n = usize::from(degree) + 2;
+        // three spans (inner knots 1 and 2) need the degree plus three control points
+        let n = usize::from(degree) + 3;
         let ctrl: Vec<Vec2> = (0..n).map(|i| v(i as f64 * 10.0, if i % 2 == 0 { 0.0 } else { 7.0 })).collect();
         let mut knots = vec![0.0; usize::from(degree) + 1];
         knots.extend([1.0, 2.0]);
