@@ -1377,6 +1377,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // Weld graphics do not feed feature evaluation.
         welds: _,
         weld_execution_class: _,
+        suppressed_welds: _,
         bend_notes: _,
         // The names of deleted features only label error messages.
         deleted_feature_names: _,

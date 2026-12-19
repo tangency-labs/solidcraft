@@ -298,7 +298,9 @@ mod tests {
     }
     /// W36: weld.suppress turns welds off and back on: a suppressed weld keeps its record and
     /// builds no bead, weld.status says so, it is saved and read back, undo turns it back; welds
-    /// already so add no undo step; an unknown, repeated or missing weld changes nothing.
+    /// already so add no undo step; an unknown, repeated or missing weld changes nothing. The
+    /// list is saved beside the records, so a reader that does not know it still reads every
+    /// weld; deleting a weld takes it off the list.
     #[test]
     fn weld_suppress_turns_welds_off_and_on() {
         let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
@@ -323,7 +325,7 @@ mod tests {
         assert!(conforms(&schema, &schema, &reply), "{reply}");
         assert_eq!(reply, json!({"ids":[id],"suppressed":true,"changed":1}));
         assert_eq!(s.undo.len(), undo + 1);
-        assert!(s.doc.welds[0].suppressed);
+        assert!(s.doc.suppressed_welds.contains(&id));
         assert_eq!(bodies(&s), 2, "a suppressed weld adds no bead");
         let status = s.execute("weld.status", &json!({})).unwrap();
         assert_eq!(status["welds"][0]["status"], "suppressed", "{status}");
@@ -332,11 +334,27 @@ mod tests {
         assert_eq!(s.execute("weld.suppress", &json!({"ids":[id],"suppressed":true})).unwrap()["changed"], 0);
         assert_eq!(s.undo.len(), undo + 1);
 
-        // saved and read back; a weld that is on writes nothing
+        // saved beside the records, which stay as the last release writes them, and read back
         let saved: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
-        assert_eq!(saved["welds"][0]["suppressed"], true, "{saved}");
+        assert_eq!(saved["suppressed_welds"], json!([id]), "{saved}");
+        assert!(saved["welds"][0].get("suppressed").is_none(), "{saved}");
         let read = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
-        assert!(read.welds[0].suppressed);
+        assert!(read.suppressed_welds.contains(&id));
+
+        // A reader that does not know the list (the last release: a newer file, the list an
+        // unknown top-level section) leaves out only the list: both welds are read, the one that
+        // was off and the one that was on, and both build.
+        let on = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
+        let mut older: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let list = older.as_object_mut().unwrap().remove("suppressed_welds").unwrap();
+        older["a_list_this_build_does_not_know"] = list;
+        older["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1));
+        let opened = solidcraft_doc::format::read(&older.to_string()).unwrap();
+        assert!(opened.newer_file.is_some(), "read as a newer file");
+        assert_eq!(opened.welds.iter().map(|w| w.id).collect::<Vec<_>>(), vec![id, on], "every weld is read");
+        assert!(opened.suppressed_welds.is_empty());
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.welds.len(), 1, "the second weld undone");
 
         let before = s.doc.clone();
         for bad in [
@@ -351,13 +369,18 @@ mod tests {
         }
 
         s.execute("edit.undo", &json!({})).unwrap();
-        assert!(!s.doc.welds[0].suppressed);
+        assert!(s.doc.suppressed_welds.is_empty());
         assert_eq!(bodies(&s), 3);
         s.execute("weld.suppress", &json!({"ids":[id],"suppressed":true})).unwrap();
         assert_eq!(s.execute("weld.suppress", &json!({"ids":[id],"suppressed":false})).unwrap()["changed"], 1);
         assert_eq!(bodies(&s), 3, "on again, it builds again");
         let saved: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
-        assert!(saved["welds"][0].get("suppressed").is_none(), "{saved}");
+        assert!(saved.get("suppressed_welds").is_none(), "{saved}");
+
+        // a deleted weld leaves the list
+        s.execute("weld.suppress", &json!({"ids":[id],"suppressed":true})).unwrap();
+        s.execute("weld.delete", &json!({"id":id})).unwrap();
+        assert!(s.doc.suppressed_welds.is_empty());
     }
     /// T80: weld.status follows each weld onto its parts as they are now and says where it stands,
     /// saving nothing: built on the parts, suppressed with the web's feature, built again when it

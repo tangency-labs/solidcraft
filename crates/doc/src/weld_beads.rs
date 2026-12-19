@@ -51,6 +51,7 @@ pub(crate) struct Beads {
 struct Laid {
     base: Arc<ModelState>,
     welds: Vec<WeldRecord>,
+    suppressed: BTreeSet<u64>,
     beads: Arc<[ModelBody]>,
     /// `base` with the beads after its bodies, for drawing only; `base` itself when there are none.
     drawn: Arc<ModelState>,
@@ -100,7 +101,7 @@ impl Beads {
             *self = Beads::default();
             return;
         }
-        if self.laid.as_ref().is_some_and(|l| Arc::ptr_eq(&l.base, base) && l.welds == doc.welds) {
+        if self.laid.as_ref().is_some_and(|l| Arc::ptr_eq(&l.base, base) && l.welds == doc.welds && l.suppressed == doc.suppressed_welds) {
             return;
         }
         let _span = solidcraft_profile::span("doc", "weld beads");
@@ -109,7 +110,7 @@ impl Beads {
         let mut shown = Vec::new();
         let mut built = BTreeMap::new();
         // A suppressed weld adds no bead (#24180 W36).
-        for record in doc.welds.iter().filter(|w| !w.suppressed) {
+        for record in doc.welds.iter().filter(|w| !doc.suppressed_welds.contains(&w.id)) {
             let read = parts_read(record, base);
             // a notice naming a part the weld found itself (a spot's upper sheet) is kept only
             // while that part keeps its name (CodeRabbit on #29090)
@@ -154,7 +155,7 @@ impl Beads {
         } else {
             Arc::new(base.with_bodies(base.bodies.iter().cloned().chain(shown.iter().cloned()).collect()))
         };
-        self.laid = Some(Laid { base: base.clone(), welds: doc.welds.clone(), beads: shown.into(), drawn });
+        self.laid = Some(Laid { base: base.clone(), welds: doc.welds.clone(), suppressed: doc.suppressed_welds.clone(), beads: shown.into(), drawn });
     }
 }
 

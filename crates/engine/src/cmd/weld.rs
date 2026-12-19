@@ -295,6 +295,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let record = s.doc_mut().welds.remove(index);
     // The deleted weld's id leaves the hidden list, as a deleted joint's does.
     s.visibility.hidden_weld_symbols.retain(|h| *h != record.id);
+    s.doc_mut().suppressed_welds.remove(&record.id);
     serde_json::to_value(WeldDeleted { deleted: record.id, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
 /// Turns welds off or back on (#24180 W36), all of them or none: an unknown weld or one named
@@ -309,19 +310,22 @@ fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, format!("`ids` names at most {MAX_WELDS} welds")));
     }
     let mut seen = std::collections::BTreeSet::new();
-    let mut indices = Vec::with_capacity(params.ids.len());
     for id in &params.ids {
         if !seen.insert(*id) {
             return Err(bad(CMD, format!("weld {id} is named twice")));
         }
-        indices.push(s.doc.welds.iter().position(|w| w.id == *id).ok_or_else(|| bad(CMD, format!("weld {id} does not exist")))?);
+        if !s.doc.welds.iter().any(|w| w.id == *id) {
+            return Err(bad(CMD, format!("weld {id} does not exist")));
+        }
     }
-    let changing: Vec<usize> = indices.into_iter().filter(|&i| s.doc.welds.get(i).is_some_and(|w| w.suppressed != params.suppressed)).collect();
+    let changing: Vec<u64> = params.ids.iter().copied().filter(|id| s.doc.suppressed_welds.contains(id) != params.suppressed).collect();
     if !changing.is_empty() {
-        let welds = &mut s.doc_mut().welds;
-        for i in &changing {
-            if let Some(weld) = welds.get_mut(*i) {
-                weld.suppressed = params.suppressed;
+        let off = &mut s.doc_mut().suppressed_welds;
+        for id in &changing {
+            if params.suppressed {
+                off.insert(*id);
+            } else {
+                off.remove(id);
             }
         }
     }

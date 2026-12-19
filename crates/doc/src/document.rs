@@ -7609,6 +7609,12 @@ pub struct Document {
     /// The design's execution class to EN 1090-2 (#24180 W43), for its welds as one weldment.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::weld::deserialize_execution_class")]
     pub weld_execution_class: Option<crate::weld::ExecutionClass>,
+    /// The welds turned off (#24180 W36), by id: each keeps its record, number and symbol, but
+    /// builds no bead and adds nothing to the model until it is turned back on (`weld.suppress`).
+    /// Kept beside the records, not on them, so a release that does not know it leaves out only
+    /// this list and still reads every weld. Left out of the file when empty.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub suppressed_welds: std::collections::BTreeSet<u64>,
     /// Bend notes (RFC 0025, §4.6): where each shows a sheet-metal bend's note, whose text is
     /// read from the bend. Off until asked for (`sheet.bend_notes.add`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -8182,6 +8188,7 @@ impl Document {
             annotations: Default::default(),
             welds: Vec::new(),
             weld_execution_class: None,
+            suppressed_welds: std::collections::BTreeSet::new(),
             bend_notes: Vec::new(),
             visibility: Visibility::default(),
             drawings: Vec::new(),
@@ -8561,6 +8568,7 @@ impl Document {
             annotations,
             welds,
             weld_execution_class,
+            suppressed_welds,
             bend_notes,
             visibility,
             drawings,
@@ -8589,6 +8597,7 @@ impl Document {
             && *annotations == other.annotations
             && *welds == other.welds
             && *weld_execution_class == other.weld_execution_class
+            && *suppressed_welds == other.suppressed_welds
             && *bend_notes == other.bend_notes
             && *timeline_groups == other.timeline_groups
             && *marker == other.marker
