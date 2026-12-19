@@ -539,6 +539,7 @@ fn classify_on_faces(
 /// `SetXSectCurveThroughPoint` edits the merged 3D curve. The handles are those of
 /// [`IntersectObjects`] over one B-rep (side `false`).
 struct SelfMergeObjects<'a, 'e> {
+    fold_preimages: bool,
     b: &'a mut Brep,
     curves_3d: &'a mut [Curve],
     uv1: &'a [Option<Curve>],
@@ -650,6 +651,9 @@ impl qf2::CurveOnClassifyBrep<IntersectObject> for SelfMergeObjects<'_, '_> {
 }
 
 impl MergeIntervalBrep<IntersectObject> for SelfMergeObjects<'_, '_> {
+    fn has_fold_preimages(&self) -> bool {
+        self.fold_preimages
+    }
     fn growth_is_bounded(&self) -> bool {
         // The merge glues the two edges one self-intersection curve's two UV preimages
         // make on the face; their distance is the construction's (the offset surface's)
@@ -3008,6 +3012,34 @@ pub fn merge_self_intersection_curves(
     env: &mut ed::NotifyEnv<'_>,
     curve_ref: &dyn Fn(EdgeId, i64) -> ObjectRef,
 ) -> Result<Vec<EdgeId>> {
+    merge_self_intersection_curves_in(k, b, face, tol_3d, curves, env, curve_ref, false)
+}
+
+/// Imprint certified fold preimages, retaining their branch parameters and trims.
+/// # Errors
+/// The same classification and topology errors as the ordinary self merger.
+pub fn merge_fold_intersection_curves(
+    k: &mut Kernel,
+    b: &mut Brep,
+    face: Option<FaceId>,
+    tol_3d: f64,
+    curves: &[SelfIntersectionCurve],
+    env: &mut ed::NotifyEnv<'_>,
+    curve_ref: &dyn Fn(EdgeId, i64) -> ObjectRef,
+) -> Result<Vec<EdgeId>> {
+    merge_self_intersection_curves_in(k, b, face, tol_3d, curves, env, curve_ref, true)
+}
+
+fn merge_self_intersection_curves_in(
+    k: &mut Kernel,
+    b: &mut Brep,
+    face: Option<FaceId>,
+    tol_3d: f64,
+    curves: &[SelfIntersectionCurve],
+    env: &mut ed::NotifyEnv<'_>,
+    curve_ref: &dyn Fn(EdgeId, i64) -> ObjectRef,
+    fold_preimages: bool,
+) -> Result<Vec<EdgeId>> {
     let mut new_edges = Vec::new();
     let mut all_faces: Vec<FaceId> = face.into_iter().collect();
     let face = match face {
@@ -3024,6 +3056,7 @@ pub fn merge_self_intersection_curves(
         let tol = tol_3d;
         let curve_3d = IntersectObject::Curve(i);
         let mut merge_objects = SelfMergeObjects {
+            fold_preimages,
             b: &mut *b,
             curves_3d: &mut curves_3d,
             uv1: &uv1,
@@ -3051,6 +3084,7 @@ pub fn merge_self_intersection_curves(
             }
             let e1 = mid_edge(ivl)?;
             let mut merge_objects = SelfMergeObjects {
+                fold_preimages,
                 b: &mut *b,
                 curves_3d: &mut curves_3d,
                 uv1: &uv1,
@@ -3098,6 +3132,21 @@ pub fn merge_self_intersection_curves(
                 glue_vertices(k, b, v(end1)?, v(end2)?, env)?;
             }
             if e1 != e2 {
+                // A self-intersection has two parameter preimages on the same
+                // surface. General gluing may drop the deleted edge's pcurve when
+                // its geometry identity differs; a later projection can then pick
+                // the other branch. Preserve the explicit SSI preimage on every
+                // moved use instead of solving that ambiguous inverse again.
+                let first_uses = if fold_preimages {
+                    ed::edgeuses(b, e1, None, None)?
+                } else {
+                    Vec::new()
+                };
+                let second_uses = if fold_preimages {
+                    ed::edgeuses(b, e2, None, None)?
+                } else {
+                    Vec::new()
+                };
                 glue_edges_general(
                     k,
                     b,
@@ -3109,11 +3158,37 @@ pub fn merge_self_intersection_curves(
                     None,
                     env,
                 )?;
+                for (uses, preimage) in [(first_uses, &c.uv_curve_1), (second_uses, &c.uv_curve_2)]
+                {
+                    for use_id in uses {
+                        if b.edgeuse(use_id).is_ok() {
+                            let trim = clipped_preimage(k, preimage, ed::interval(b, e1)?)?;
+                            let _ = eu1::set_uv_trim_curve(
+                                b,
+                                use_id,
+                                eu1::UvTrimCurveArg::New(Box::new(trim)),
+                                tol,
+                                true,
+                                None,
+                            )?;
+                        }
+                    }
+                }
             }
             new_edges.push(e1);
         }
     }
     Ok(new_edges)
+}
+
+fn clipped_preimage(k: &Kernel, preimage: &Curve, mut interval: Extent1d) -> Result<Curve> {
+    let mut trim = preimage.clone();
+    trim.trim(
+        k,
+        &mut interval,
+        crate::nurbs::b_spline_curve_n_lib::TrimMode::Notify,
+    )?;
+    Ok(trim)
 }
 
 #[cfg(test)]
@@ -3124,6 +3199,27 @@ mod tests {
     use crate::math::Vec3;
     use crate::surface::plane::Plane;
     use crate::topology::Region;
+
+    #[test]
+    fn clipped_seam_preimage_ends_match_the_surviving_interval() {
+        let k = Kernel::default();
+        let preimage = Curve::from(crate::curve::line::Line::from_points(
+            Vec3::ZERO,
+            Vec3::new(1.0, 2.0, 0.0),
+            3,
+        ));
+        let interval = Extent1d::from_min_max(0.25, 0.625);
+        let trim = clipped_preimage(&k, &preimage, interval).unwrap();
+        assert_eq!(trim.natural_interval(), interval);
+        for t in [0.25, 0.625] {
+            assert!(
+                trim.evaluate_point(&k, t)
+                    .unwrap()
+                    .distance(preimage.evaluate_point(&k, t).unwrap())
+                    < 1e-12
+            );
+        }
+    }
 
     fn key_of(_e: EntityRef) -> ObjectRef {
         ObjectRef {

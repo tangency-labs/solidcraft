@@ -705,6 +705,30 @@ impl OffsetExecutive {
                             continue;
                         }
                         let sv = b.vertex(v)?.point;
+                        // A fold seam introduces a vertex inside an original edge. The
+                        // original corner's neighbours cannot trim the two new edges at
+                        // that vertex. Reconcile their unique crossing before the gap
+                        // search, which requires one end already fixed at the vertex.
+                        if end.distance(sv) > tol
+                            && start.distance(sv) > tol
+                            && self.operation() != OffsetOperation::LocalOperation
+                            && (self.original_edge(original, b, this)?.is_none()
+                                || self.original_edge(original, b, next)?.is_none())
+                            && self.trim_new_corner(
+                                kernel,
+                                original,
+                                b,
+                                f,
+                                [this, next],
+                                v,
+                                tol,
+                                notifications,
+                                closed_edges,
+                            )?
+                        {
+                            closed = true;
+                            break 'loops;
+                        }
                         // the original vertex the gap is the offset of: where the
                         // original edge use of `next` starts (the end of its mate's)
                         let vertex = match self.edgeuse_to_edgeuses.firsts(next).as_slice() {
@@ -1340,6 +1364,82 @@ impl OffsetExecutive {
             return Ok(false);
         };
         Ok(face2::upward_faceuse(original, face)? != Some(fu))
+    }
+
+    /// Trim the two edges of a new corner at their unique intersection. Coincident
+    /// ranges and multiple crossings are left to the ordinary gap refusal. No bridge
+    /// or increased tolerance is introduced.
+    #[allow(clippy::too_many_arguments)]
+    fn trim_new_corner(
+        &mut self,
+        kernel: &mut Kernel,
+        original: &Brep,
+        b: &mut Brep,
+        face: FaceId,
+        uses: [EdgeuseId; 2],
+        vertex: VertexId,
+        tol: f64,
+        notifications: &mut OffsetNotifications<'_>,
+        closed_edges: &mut Vec<(FaceId, Option<(EdgeId, FaceId)>)>,
+    ) -> Result<bool> {
+        use crate::curve::curve::p8::CurveIntersectOptions;
+        use crate::geom::solution_array::SolutionType;
+        let [a, c] = uses;
+        let ea = eu::edge(b, a)?.ok_or_else(|| null("edge use without edge"))?;
+        let ec = eu::edge(b, c)?.ok_or_else(|| null("edge use without edge"))?;
+        let Some(ca) = edge::create_trimmed_nurbs_curve(kernel, b, ea)? else {
+            return Ok(false);
+        };
+        let Some(cc) = edge::create_trimmed_nurbs_curve(kernel, b, ec)? else {
+            return Ok(false);
+        };
+        let tolerance = b.edge(ea)?.tolerance.min(b.edge(ec)?.tolerance);
+        let roots = ca.global_curve_intersect(
+            kernel,
+            &ca.natural_interval(),
+            &cc,
+            &cc.natural_interval(),
+            tolerance,
+            &CurveIntersectOptions::<NoObject>::default(),
+        )?;
+        let [root] = roots.as_slice() else {
+            return Ok(false);
+        };
+        if root.solution_type != SolutionType::SingleValue {
+            return Ok(false);
+        }
+        let point = ca.evaluate_point(kernel, root.start.param(0)?)?;
+        let separation = point.distance(cc.evaluate_point(kernel, root.start.param(1)?)?);
+        if !separation.is_finite() || separation > tolerance {
+            return Ok(false);
+        }
+        let old = b.vertex(vertex)?.point;
+        if !self.trim_other_to_gap_end(
+            kernel,
+            original,
+            b,
+            face,
+            a,
+            (vertex, old),
+            point,
+            tol,
+            notifications,
+            closed_edges,
+        )? {
+            return Ok(false);
+        }
+        self.trim_other_to_gap_end(
+            kernel,
+            original,
+            b,
+            face,
+            c,
+            (vertex, old),
+            point,
+            tol,
+            notifications,
+            closed_edges,
+        )
     }
 
     /// `close_loop_gap`'s trim of the `other` edge use at the gap's vertex `v` (#21215): where

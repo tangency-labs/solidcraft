@@ -10,6 +10,7 @@
 //! | [`arrangement`]   | none (S3: cell complex arrangement of `∂B ∪ Σ` and coincident multiplicities) |
 //! | [`bernstein`]     | none     |
 //! | [`extract`]       | none (S5: boundary extraction of `∂M`, plane canonicalization, and exact analytic edges) |
+//! | [`folds`]        | none (single-face S3 seams, S4 distance certificates and S5 extraction) |
 //! | [`labels`]        | none (S4: winding-number cavity rule, sealed voids, and `NO_ROOM` / `WALLS_TOUCH`) |
 //! | [`mitres`]        | none (S2: per-edge mitres, per-vertex mitre graphs, `build_raw_offset_surface`) |
 //! | [`sheets`]        | none (S1; replaces `N_SrfOffset` and the fold check) |
@@ -18,7 +19,8 @@
 //! S5 ([`extract`]). Switching [`crate::offset::offset_executive::p1::OffsetExecutive`]
 //! over while deleting its legacy mitre/step-wall/vertex-cap code follows in this series.
 //! Until then, S1 runs inside today's executive. For every offset but the local operation, B-spline
-//! faces whose offset is not proved regular are refused, naming the largest wall that works
+//! faces whose offset is not proved regular are refused unless a merged inward offset can
+//! be split and its retained cells certified by [`folds`]. A refusal names the largest wall that works
 //! where a radius bounds it ([`crate::error::offset::OffsetFailure::Folds`],
 //! [`crate::error::offset::OffsetFailure::NotCertified`]). Where the shell and the thicken
 //! replace an implicit offset surface before their boolean or stitch, the replacement is its
@@ -29,6 +31,7 @@
 
 pub mod arrangement;
 pub mod extract;
+pub mod folds;
 pub mod labels;
 pub mod mitres;
 

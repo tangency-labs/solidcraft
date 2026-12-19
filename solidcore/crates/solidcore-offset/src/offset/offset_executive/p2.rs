@@ -517,8 +517,9 @@ fn collapse_short_shell_edges(
 /// (a round offset by its radius), so the offset is a line there, neither a face nor inside
 /// out, and building on lifts the faces beside it across it and grows their tolerances into
 /// an unsound body. Then (WR-718, #2350 S1) refuses it when it folds on that box
-/// ([`crate::offset::construction::sheets::certify_regular`]), naming the largest wall that
-/// works. Both rest on one search for the face's least radius on the displaced side
+/// ([`crate::offset::construction::sheets::certify_regular`]), naming a bound on the wall.
+/// The caller may discharge that fold refusal by certified single-face extraction for a
+/// merged inward offset; collapse and uncertain regularity still refuse. Both rest on one search for the face's least radius on the displaced side
 /// ([`crate::offset::construction::sheets::least_wall`]), made once. A base that is no NURB
 /// has nothing to prove.
 ///
@@ -4076,7 +4077,7 @@ impl OffsetExecutive {
                 return Ok(());
             }
         }
-        let (mut surface, ssi) = if self.local_faces.is_empty() {
+        let (mut surface, mut ssi) = if self.local_faces.is_empty() {
             let creator = crate::offset::offset_geometry_creation::OffsetGeometryCreation::new(
                 self.offset_distance(),
                 self.approximation_tol_3d(),
@@ -4093,17 +4094,67 @@ impl OffsetExecutive {
                 surface = Some(moved);
             }
         }
+        let mut fold_refusal = None;
+        // Validate the creator's output before adding the single-face fold
+        // arrangement. The new SSI data is consumed by certified extraction below.
+        if surface.is_some()
+            && self.skip_offset_face_geometry(id, extended, true, ssi.curves_3d.len())?
+        {
+            return Ok(());
+        }
         // Not upstream (#2350): a face whose offset provably collapses (a round offset by
         // its radius) is refused, never built into an unsound body; one whose offset folds
-        // (WR-718, S1) is refused, naming the largest wall that works
+        // (WR-718, S1) first tries certified single-face trimming on a merged inset.
         if self.local_faces.is_empty() && self.operation() != OffsetOperation::LocalOperation {
             if let Some(crate::surface::surface::SurfaceKind::OffsetSurface(offset)) =
                 surface.as_ref().map(crate::surface::surface::Surface::kind)
             {
-                if let Err(e) =
+                if let Err(refusal) =
                     refuse_singular_or_folding_offset(kernel, original, id, offset, operation)
                 {
-                    return Err(self.least_fold_of_faces(kernel, original, id, extended, e)?);
+                    // A refusal returned from here names the thinnest wall the whole
+                    // body allows (#33649); that search runs only when the fold is
+                    // not trimmed.
+                    let least =
+                        |refusal| self.least_fold_of_faces(kernel, original, id, extended, refusal);
+                    if refusal.kind() != crate::error::ErrorKind::OffsetFolds
+                        || !self.inset()
+                        || !self.merge_results()
+                    {
+                        return Err(least(refusal)?);
+                    }
+                    let domain = crate::topology::face::p2::uv_domain(original, id)?;
+                    let support = surface.as_ref().ok_or_else(|| {
+                        defect(operation, "folding face lost its offset surface", SM_ERR)
+                    })?;
+                    let seams = match crate::offset::construction::folds::trace_fold_seams(
+                        kernel,
+                        support,
+                        &domain,
+                        original.tolerance() * 0.25,
+                    ) {
+                        Ok(seams) if !seams.is_empty() => seams,
+                        Err(error) if error.is_cancelled() || error.is_defect() => {
+                            return Err(error)
+                        }
+                        Err(error) => {
+                            return Err(match least(refusal)? {
+                                SolidError::Failed(failure) => {
+                                    (*failure).caused_by(error).into_error()
+                                }
+                                other => other,
+                            })
+                        }
+                        _ => return Err(least(refusal)?),
+                    };
+                    for seam in seams {
+                        let [first, second] = seam.preimages;
+                        ssi.curves_3d.push(seam.curve);
+                        ssi.uv_curves1.push(Some(first));
+                        ssi.uv_curves2.push(Some(second));
+                        ssi.deviations.push(seam.deviation);
+                    }
+                    fold_refusal = Some(refusal);
                 }
             }
         }
@@ -4130,7 +4181,9 @@ impl OffsetExecutive {
             self.collapsed_displacements.push((id, displacement));
             return Ok(());
         }
-        if self.skip_offset_face_geometry(id, extended, surface.is_some(), ssi.curves_3d.len())? {
+        if surface.is_none()
+            && self.skip_offset_face_geometry(id, extended, false, ssi.curves_3d.len())?
+        {
             return Ok(());
         }
         let mut stores = NotificationStores {
@@ -4138,7 +4191,7 @@ impl OffsetExecutive {
             attributes: &mut *notifications.attributes,
             key_of: notifications.original_key_of,
         };
-        self.build_offset_of_faceuse_with_kernel_context(
+        let result = self.build_offset_of_faceuse_with_kernel_context(
             kernel,
             original,
             faceuse,
@@ -4147,7 +4200,21 @@ impl OffsetExecutive {
             &mut stores,
             notifications.result_key_of,
             notifications.result_curve_ref,
-        )
+        );
+        match result {
+            Err(error) if !error.is_cancelled() && !error.is_defect() => {
+                if let Some(refusal) = fold_refusal {
+                    return Err(
+                        match self.least_fold_of_faces(kernel, original, id, extended, refusal)? {
+                            SolidError::Failed(failure) => (*failure).caused_by(error).into_error(),
+                            other => other,
+                        },
+                    );
+                }
+                Err(error)
+            }
+            other => other,
+        }
     }
 
     /// Applies native null-surface and SSI policy using this executive's flags.
@@ -4606,7 +4673,12 @@ impl OffsetExecutive {
                 // (not upstream, #27064) a kept face of a local operation lies on its own
                 // surface within its own trims, its edges and vertices those of the input:
                 // nothing meets it past its rim, so it is not extended and keeps its trims.
-                if self.closing_faces().contains(&id) || self.is_kept_offset_face(id) {
+                // Certified fold supports already cover their final trims. Replacing
+                // them would discard the selected SSI preimages.
+                if self.closing_faces().contains(&id)
+                    || self.is_kept_offset_face(id)
+                    || self.certified_fold_faces.contains(&id)
+                {
                     continue;
                 }
                 record.mark(Some(&kernel.context), mark_type);
@@ -8289,6 +8361,33 @@ mod tests {
             exec.inverted_faces.insert(face);
         };
         assert_eq!(run(&inverted).0, unsure);
+    }
+
+    #[test]
+    fn certified_fold_face_keeps_its_support_through_extension() {
+        let mut kernel = Kernel::default();
+        let (mut result, face_id) = one_face(true);
+        result.face_mut(face_id).unwrap().rectangular_trim = 1;
+        let key = result_key(EntityRef::Face(face_id));
+        let original_domain = result.face(face_id).unwrap().uv_domain;
+        let mut fixture = NotificationFixture::new(&source_brep());
+        let mut exec = executive();
+        exec.certified_fold_faces.push(face_id);
+        exec.insert_extended_surface(
+            key.key.0,
+            Surface::from(Plane::from_normal(Vec3::Z, Vec3::Z)),
+        );
+        exec.set_offset_brep(result);
+        exec.extend_result_faces_prefix(&mut kernel, MarkType::Mark, &mut fixture.context())
+            .unwrap();
+        let face = exec.offset_brep().unwrap().face(face_id).unwrap();
+        assert_eq!(face.rectangular_trim, 1);
+        assert_eq!(face.uv_domain, original_domain);
+        assert!(!fixture
+            .records
+            .get(&key.key)
+            .unwrap()
+            .is_marked(&kernel.context, MarkType::Mark));
     }
 
     #[test]

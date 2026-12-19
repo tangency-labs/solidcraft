@@ -720,3 +720,91 @@ fn a_shell_over_a_cavity_saved_by_0_64_0_says_it_came_out_differently() {
     let rebuilt = volume(&opened);
     assert!(near(rebuilt, 9296.0), "{rebuilt}");
 }
+
+/// The quadratic Bezier (-.3,-.45), (0,.45), (.3,-.45) is z=-5x²:
+/// its apex radius .1 mm is below the .11 mm inward wall. Close it at
+/// z=-.8 with vertical sides x=+/-.3; its area is .6*.8-10*.3³/3=.39.
+///
+/// For d=.11 the retained right offset is X=x-10dx/w, Z=-5x²-d/w,
+/// w=sqrt(1+100x²). The seam foot is s=sqrt((10d)²-1)/10; the side foot
+/// b solves X(b)=.19 on the increasing branch (b=.29414604371369357).
+/// A primitive of Z X' is F=-5x³/3-d*asinh(10x)/20-dx/(2w)
+/// +d²*(atan(10x)+10x/(1+100x²))/2. Thus the cavity area is
+/// 2*(F(b)-F(s)+.69*.19)=.16588378598828568, and its depth is .4-.11.
+/// The shell volume is .39*.4-.16588378598828568*.29=.10789370206339718.
+#[test]
+fn shell_trims_a_convex_spline_tip_tighter_than_its_wall() -> Result<(), Box<dyn std::error::Error>> {
+    use solidcraft_geom::prelude::*;
+    let mut s = crate::session();
+    s.param_check = solidcraft_engine::schema::ParamCheck::Strict;
+    run(&mut s, "sketch.create", json!({"name":"Tight outline","plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]}}));
+    run(&mut s, "sketch.spline.control_point", json!({"degree":2,"periodic":false,"points":[[-0.3,-0.45],[0,0.45],[0.3,-0.45]]}));
+    run(&mut s, "sketch.line", json!({"points":[[0.3,-0.45],[0.3,-0.8],[-0.3,-0.8],[-0.3,-0.45]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Tight outline","distance":0.4,"operation":"new","body_name":"Tight"}));
+    sound(&s);
+    let outer = s.model.state().bodies.first().ok_or("missing original body")?.body.clone();
+    let tolerance = 1e-5;
+    let original_volume = outer.volume_at(1e-7).ok_or("missing original volume")?;
+    assert!((original_volume - 0.156).abs() <= 4.0 * tolerance);
+    assert!(outer.is_manifold_solid()?);
+    let opening = [0.0, -0.4, -0.5];
+    run(&mut s, "solid.shell", json!({"body":"Tight","faces":[opening],"thickness":0.11}));
+    sound(&s);
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies.first().ok_or("missing shelled body")?.body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    assert!(body.is_manifold_solid()?);
+    let volume = body.volume_at(1e-7).ok_or("missing shell volume")?;
+    assert!(volume > 0.0 && volume < original_volume);
+    // The boundaries have area <4 mm² and total edge length <20 mm. At tol=1e-5,
+    // the edge/corner terms are <1e-8 mm³, so 5*tol bounds the volume envelope.
+    assert!((volume - 0.107_893_702_063_397_18).abs() <= 5.0 * tolerance, "shell volume {volume}");
+    let outer_record = solidcraft_kernel::brep_record(&outer)?;
+    let outer_query = solidcraft_kernel::query::Query::of(&outer);
+    let removed = outer_query.faces_at(cad_values::Vec3::from(opening), tolerance);
+    assert_eq!(removed.len(), 1);
+    let removed_face = removed.first().ok_or("missing opening face")?.1;
+    let retained: Vec<_> = (0..outer_record.faces.len()).filter(|&f| f != removed_face).collect();
+    let record = solidcraft_kernel::brep_record(body)?;
+    let query = solidcraft_kernel::query::Query::of(body);
+    let mut samples = 0;
+    for (index, face) in record.faces.iter().enumerate() {
+        let surface = match &face.nurbs {
+            Some(surface) => surface,
+            None => &face.surface,
+        };
+        let [[u0, u1], [v0, v1]] = face.domain;
+        for i in 0..17 {
+            for j in 0..5 {
+                let uv = [u0 + (u1 - u0) * (f64::from(i) + 0.5) / 17.0, v0 + (v1 - v0) * (f64::from(j) + 0.5) / 5.0];
+                let p = solidcraft_kernel::evaluate::surface_at(surface, uv)?.ok_or("missing surface point")?;
+                if !query.face_contains(index, p, tolerance) || (p.y + 0.4).abs() <= tolerance {
+                    continue;
+                }
+                let distance = solidcraft_kernel::point_closest(p, &outer, solidcraft_kernel::Members::Faces(&retained))?
+                    .ok_or("missing exact wall distance")?;
+                assert!(distance.exact);
+                if distance.distance <= tolerance {
+                    let normal = query.face_normal(index, uv).ok_or("missing face normal")?;
+                    let unchanged = outer_query.faces_at(p, tolerance).into_iter().any(|(_, original)| {
+                        if !retained.contains(&original) {
+                            return false;
+                        }
+                        let Some(original_uv) = outer_query.face_uv(original, p, tolerance) else { return false };
+                        let Some(original_normal) = outer_query.face_normal(original, original_uv) else { return false };
+                        normal.dot(original_normal) > 0.0
+                    });
+                    if unchanged {
+                        continue;
+                    }
+                }
+                assert!(distance.distance >= 0.11 - tolerance, "wall at {p:?}: {}", distance.distance);
+                samples += 1;
+            }
+        }
+    }
+    assert!(samples >= 30, "only {samples} inner wall samples");
+    Ok(())
+}
