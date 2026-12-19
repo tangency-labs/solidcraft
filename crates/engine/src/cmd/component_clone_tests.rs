@@ -2632,6 +2632,78 @@ fn a_part_pasted_from_another_design_keeps_its_images_offset() {
     near(image_centre(&target, &copy).z, original.z);
 }
 
+/// A part's quantity and built part number keep reading the parameters they name when the part is
+/// pasted into another design: those parameters come along, renamed where the name is taken.
+#[test]
+fn a_part_pasted_from_another_design_keeps_the_parameters_its_quantity_and_part_number_name() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"span","expression":"500 mm"}));
+    run(&mut s, "parameters.add", json!({"name":"code","expression":"7 mm"}));
+    let unit = run(&mut s, "component.create", json!({"name":"Unit","grounded":false}));
+    let (unit_id, occurrence) = (unit["component"].as_u64().unwrap(), unit["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Cube"}));
+    let cable =
+        run(&mut s, "component.create", json!({"name":"Cable","parent":unit_id,"virtual":true,"bom_quantity":"2 * span + 50 mm"}))["component"]
+            .clone();
+    run(&mut s, "component.metadata.set", json!({"component":cable,"part_number_expression":"'CAB-' + number(code, 0)"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let mut target = Session::default();
+    run(&mut target, "parameters.add", json!({"name":"span","expression":"100 mm"}));
+    target.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occurrence]]).unwrap()));
+    run(&mut target, "component.paste_from_design", json!({}));
+    let row =
+        |t: &mut Session| run(t, "assembly.bom", json!({}))["rows"].as_array().unwrap().iter().find(|r| r["definition"] == "Cable").cloned().unwrap();
+    let cable = row(&mut target);
+    assert_eq!((&cable["quantity"], &cable["part_number"]), (&json!(1050.0), &json!("CAB-7")), "{cable}");
+    // The target's own `span` stays as it was, and the copy follows its own parameter.
+    assert!(target.doc.params.iter().any(|p| p.name == "span" && p.expr == "100 mm"));
+    run(&mut target, "parameters.change", json!({"name":"span_2","expression":"700 mm"}));
+    let cable = row(&mut target);
+    assert_eq!(cable["quantity"], json!(1450.0), "{cable}");
+}
+
+/// Parameters named like the stand-ins used while renaming do not take each other's place.
+#[test]
+fn a_pasted_part_number_keeps_parameters_named_like_the_renaming_stand_ins() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"a","expression":"3 mm"}));
+    run(&mut s, "parameters.add", json!({"name":"__clone_reference_1","expression":"5 mm"}));
+    let part = run(&mut s, "component.create", json!({"name":"Part","virtual":true}));
+    run(
+        &mut s,
+        "component.metadata.set",
+        json!({"component":part["component"],"part_number_expression":"number(a, 0) + number(__clone_reference_1, 0)"}),
+    );
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let occurrence = part["occurrence"].as_u64().unwrap();
+    let mut target = Session::default();
+    run(&mut target, "parameters.add", json!({"name":"a","expression":"100 mm"}));
+    target.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occurrence]]).unwrap()));
+    run(&mut target, "component.paste_from_design", json!({}));
+    let rows = run(&mut target, "assembly.bom", json!({}))["rows"].clone();
+    let row = rows.as_array().unwrap().iter().find(|r| r["definition"] == "Part").unwrap();
+    assert_eq!(row["part_number"], json!("35"), "{row}");
+}
+
+/// Pasting a component into another design refuses a feature whose `body_features` references
+/// a feature outside the copied component tree, instead of silently copying a broken feature id.
+#[test]
+fn paste_from_design_rejects_external_body_feature_reference() {
+    let mut s = Session::default();
+    let root_box = run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "RootBox"}))["feature"].as_u64().unwrap();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    let occurrence = part["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "body_name": "PartBox"}));
+    run(&mut s, "solid.move", json!({"body_features": [root_box], "translate": [0, 0, 15], "copy": true}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let mut target = Session {
+        foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occurrence]]).unwrap())),
+        ..Session::default()
+    };
+    let err = target.execute("component.paste_from_design", &json!({})).unwrap_err().to_string();
+    assert!(err.contains("feature reference"), "expected external feature reference refusal, got: {err}");
+}
+
 /// Copying a component occurrence whose frozen body has a stale named face appearance drops that
 /// stale face appearance and keeps the remaining valid face appearance instead of refusing.
 #[test]
