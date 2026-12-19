@@ -435,6 +435,8 @@ pub fn fit_cylindrical_spring(
     face_box: impl FnOnce() -> Result<Option<Extent3d>>,
     mut clear: impl FnMut(&SpringCurve, f64) -> Result<bool>,
 ) -> Result<Option<(SpringCurve, f64)>> {
+    const HALF_PEAK: f64 = 0.375;
+
     let chord = spring.chord_lift;
     let lifted = |lift| spring.clone().axially_lifted(axis, lift);
     if !chord.is_finite() {
@@ -445,7 +447,6 @@ pub fn fit_cylindrical_spring(
         return Ok(Some((preferred, chord)));
     }
 
-    const HALF_PEAK: f64 = 0.375;
     let min_w = spring
         .from_p
         .curve
