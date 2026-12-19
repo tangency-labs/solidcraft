@@ -1,1 +1,1 @@
-exchange: a closed surface body is written to STEP as a SHELL_BASED_SURFACE_MODEL of its CLOSED_SHELL, and a surface model of closed shells only is read as a closed surface (no material), not a solid (#35269)
+exchange: a closed surface body is written to STEP as a SHELL_BASED_SURFACE_MODEL of its CLOSED_SHELL, and in a file SolidCraft wrote such a model is read back as a closed surface, not a solid (#35269)

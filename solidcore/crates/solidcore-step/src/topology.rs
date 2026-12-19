@@ -664,6 +664,14 @@ fn model_shells(ex: &Exchange, shells: &[u64]) -> (Vec<u64>, Vec<u64>) {
     shells.iter().partition(|s| ex.get(**s).is_some_and(|e| matches!(e.name(), "CLOSED_SHELL" | "ORIENTED_CLOSED_SHELL")))
 }
 
+/// Whether SolidCraft wrote the file: its FILE_NAME preprocessor version is
+/// [`crate::write::product::PREPROCESSOR`]. Such a file writes a closed surface as a surface
+/// model of closed shells ([`crate::write::topology::Layout::closed_sheets`]) and every solid as
+/// a MANIFOLD_SOLID_BREP or BREP_WITH_VOIDS.
+fn own_file(ex: &Exchange) -> bool {
+    ex.preprocessor.trim() == crate::write::product::PREPROCESSOR
+}
+
 /// The items a solid item is read as, each one body: the item itself, but for a surface model
 /// with both closed and open shells (a part with a sheet beside a solid) each closed shell is a
 /// solid body of its own and each open shell a surface body of its own, so each sheet keeps its
@@ -710,12 +718,13 @@ fn item_shells(ex: &Exchange, item: u64) -> R<(Vec<u64>, Kind)> {
                 return Err(format!("a surface model with {} shells", ids.len()));
             }
             // Its closed shells, where it has open ones too, are items of their own ([`items`]).
-            // A model of closed shells only is a closed surface: what they enclose is empty, as
-            // the schema has it (a surface model holds no solid), so it reads back a surface.
+            // A model of closed shells only is the solid it encloses, as other systems read it,
+            // but in a file SolidCraft wrote ([`own_file`]) it is a closed surface: what its
+            // shells enclose is empty, so it reads back the surface it was (#35269).
             let (closed, open) = model_shells(ex, &ids);
             match (closed.is_empty(), open.is_empty()) {
-                (false, true) => Ok((ids, Kind::Surface)),
-                (true, _) => Ok((ids, Kind::Model)),
+                (false, true) if own_file(ex) => Ok((ids, Kind::Surface)),
+                (_, true) | (true, _) => Ok((ids, Kind::Model)),
                 (false, false) => Ok((open, Kind::Model)),
             }
         }

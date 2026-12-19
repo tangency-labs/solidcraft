@@ -106,6 +106,11 @@ pub struct Exported {
     pub vertex_ids: Vec<Vec<Vec<u64>>>,
 }
 
+/// The FILE_NAME preprocessor version SolidCraft's exports write. The reader knows its own files
+/// by it: a surface model of closed shells only, in such a file, is a closed surface
+/// (`crate::topology`), where in another system's file it is taken as the solid it encloses.
+pub const PREPROCESSOR: &str = "SolidCraft";
+
 /// Header fields. Each is written as given; an empty field is written as an empty string.
 #[derive(Clone, Debug, Default)]
 pub struct Header {
