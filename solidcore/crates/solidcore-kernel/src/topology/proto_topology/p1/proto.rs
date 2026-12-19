@@ -2770,6 +2770,329 @@ pub struct ProtoTopologyManager<O> {
     /// Derived `EntityRef`-keyed lookup cache for listed `EdgeDefinition`s and
     /// `VertexDefinition`s (pure cache; ignored by `PartialEq`).
     def_index: DefIndex,
+    /// Derived per-PV region adjacency ordered by `region_seq` matching `self.regions`
+    /// (pure cache; ignored by `PartialEq`).
+    pv_regions: PvRegionIndex,
+    /// Derived 3D spatial grid for listed `ProtoVertex` lookups once `pvs.len()` exceeds
+    /// [`PV_SPATIAL_THRESHOLD`] (pure cache; ignored by `PartialEq`).
+    pv_spatial: PvSpatialIndex,
+}
+
+/// Minimum listed proto-vertex count before activating the 3D spatial grid so tiny
+/// booleans (e.g. single-cylinder sequential cuts) pay zero grid allocation overhead.
+pub(crate) const PV_SPATIAL_THRESHOLD: usize = 24;
+
+/// Derived per-PV region index storing `(region_seq, DeclaredContact)` in exact
+/// chronological `self.regions` order. Ignored by `PartialEq`.
+#[derive(Debug, Clone, Default)]
+struct PvRegionIndex {
+    next_seq: u64,
+    by_pv: Vec<Vec<(u64, DeclaredContact)>>,
+}
+
+impl PartialEq for PvRegionIndex {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl PvRegionIndex {
+    fn clear(&mut self) {
+        self.next_seq = 0;
+        self.by_pv.clear();
+    }
+
+    fn push(&mut self, pv: ProtoVertexId, region: DeclaredContact) {
+        let idx = pv.0 as usize;
+        if self.by_pv.len() <= idx {
+            self.by_pv.resize_with(idx + 1, Vec::new);
+        }
+        let seq = self.next_seq;
+        self.next_seq = seq.wrapping_add(1);
+        if let Some(list) = self.by_pv.get_mut(idx) {
+            list.push((seq, region));
+        }
+    }
+
+    fn of(&self, pv: ProtoVertexId) -> &[(u64, DeclaredContact)] {
+        self.by_pv.get(pv.0 as usize).map_or(&[], Vec::as_slice)
+    }
+
+    fn clear_pv(&mut self, pv: ProtoVertexId) {
+        if let Some(list) = self.by_pv.get_mut(pv.0 as usize) {
+            list.clear();
+        }
+    }
+
+    fn merge_into(&mut self, target: ProtoVertexId, source: ProtoVertexId) {
+        if target == source {
+            return;
+        }
+        let Some(src) = self.by_pv.get_mut(source.0 as usize).map(core::mem::take) else {
+            return;
+        };
+        if src.is_empty() {
+            return;
+        }
+        let dst_idx = target.0 as usize;
+        if self.by_pv.len() <= dst_idx {
+            self.by_pv.resize_with(dst_idx + 1, Vec::new);
+        }
+        let Some(dst) = self.by_pv.get_mut(dst_idx) else {
+            return;
+        };
+        if dst.is_empty() {
+            *dst = src;
+            return;
+        }
+        let old_dst = core::mem::take(dst);
+        let mut merged = Vec::new();
+        let (mut i, mut j) = (0usize, 0usize);
+        while let (Some(&a), Some(&b)) = (old_dst.get(i), src.get(j)) {
+            if a.0 <= b.0 {
+                merged.push(a);
+                i += 1;
+            } else {
+                merged.push(b);
+                j += 1;
+            }
+        }
+        if let Some(rest) = old_dst.get(i..) {
+            merged.extend_from_slice(rest);
+        }
+        if let Some(rest) = src.get(j..) {
+            merged.extend_from_slice(rest);
+        }
+        *dst = merged;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PvGridSlot {
+    Cell((i64, i64, i64)),
+    Wide,
+}
+
+/// Computes the 3D uniform grid cell for `pos` when every coordinate is finite and within
+/// `1e12 * cell` (guarantees `|floor(a) - floor(b)| <= 1` whenever `|px - qx| <= 0.5 * cell`,
+/// with no `i64` overflow or precision loss).
+fn pv_point_cell(pos: Point3, cell: f64) -> Option<(i64, i64, i64)> {
+    let max_coord = 1e12 * cell;
+    if !max_coord.is_finite() {
+        return None;
+    }
+    let axis = |c: f64| -> Option<i64> {
+        if !(c.is_finite() && c.abs() <= max_coord) {
+            return None;
+        }
+        let q = (c / cell).floor();
+        if !(q.is_finite() && q.abs() <= 1e13) {
+            return None;
+        }
+        Some(q as i64)
+    };
+    Some((axis(pos.x)?, axis(pos.y)?, axis(pos.z)?))
+}
+
+fn pv_valid_cell_size(capture_distance: f64) -> Option<f64> {
+    if !(capture_distance.is_finite() && capture_distance > 0.0) {
+        return None;
+    }
+    let cell = 2.0 * capture_distance;
+    cell.is_finite().then_some(cell)
+}
+
+/// Derived 3D spatial grid (`cell = 2 * capture_distance`) for listed `ProtoVertex`
+/// queries (`find_proto_vertex`, `find_proto_vertex_within_if`,
+/// `proto_vertex_not_apart_from`). Ignored by `PartialEq`.
+#[derive(Debug, Clone, Default)]
+struct PvSpatialIndex {
+    /// Inactive while `pvs.len() <= PV_SPATIAL_THRESHOLD` (zero allocation on small cuts).
+    active: bool,
+    /// When `true`, `&self` queries fall back to scanning `self.pvs` directly.
+    dirty: bool,
+    capture_distance: f64,
+    cell_size: Option<f64>,
+    next_seq: u64,
+    pv_seq: Vec<Option<u64>>,
+    pv_slot: Vec<Option<PvGridSlot>>,
+    cells: BTreeMap<(i64, i64, i64), Vec<ProtoVertexId>>,
+    /// PVs whose `raw_tol` is non-finite / negative / `> capture_distance` or whose
+    /// position is non-finite / exceeds `1e12 * cell`; always checked on every query.
+    wide: Vec<ProtoVertexId>,
+}
+
+impl PartialEq for PvSpatialIndex {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl PvSpatialIndex {
+    fn clear(&mut self) {
+        self.active = false;
+        self.dirty = false;
+        self.capture_distance = 0.0;
+        self.cell_size = None;
+        self.next_seq = 0;
+        self.pv_seq.clear();
+        self.pv_slot.clear();
+        self.cells.clear();
+        self.wide.clear();
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.pv_seq.clear();
+        self.pv_slot.clear();
+        self.cells.clear();
+        self.wide.clear();
+    }
+
+    fn reset_for_rebuild(&mut self, capture_distance: f64) {
+        self.active = true;
+        self.dirty = false;
+        self.capture_distance = capture_distance;
+        self.cell_size = pv_valid_cell_size(capture_distance);
+        self.next_seq = 0;
+        self.pv_seq.clear();
+        self.pv_slot.clear();
+        self.cells.clear();
+        self.wide.clear();
+    }
+
+    fn seq(&self, pv: ProtoVertexId) -> Option<u64> {
+        self.pv_seq.get(pv.0 as usize).copied().flatten()
+    }
+
+    fn is_listed(&self, pv: ProtoVertexId) -> bool {
+        self.seq(pv).is_some()
+    }
+
+    fn classify_slot(&self, pos: Point3, raw_tol: f64) -> Option<PvGridSlot> {
+        let cell = self.cell_size?;
+        if !(raw_tol.is_finite() && raw_tol >= 0.0 && raw_tol <= self.capture_distance) {
+            return Some(PvGridSlot::Wide);
+        }
+        match pv_point_cell(pos, cell) {
+            Some(key) => Some(PvGridSlot::Cell(key)),
+            None => Some(PvGridSlot::Wide),
+        }
+    }
+
+    fn push_to_slot(&mut self, pv: ProtoVertexId, slot: PvGridSlot) {
+        match slot {
+            PvGridSlot::Cell(key) => {
+                self.cells.entry(key).or_default().push(pv);
+            }
+            PvGridSlot::Wide => {
+                self.wide.push(pv);
+            }
+        }
+    }
+
+    fn remove_from_slot(&mut self, pv: ProtoVertexId, slot: PvGridSlot) {
+        match slot {
+            PvGridSlot::Cell(key) => {
+                let empty = if let Some(bucket) = self.cells.get_mut(&key) {
+                    bucket.retain(|&x| x != pv);
+                    bucket.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    self.cells.remove(&key);
+                }
+            }
+            PvGridSlot::Wide => {
+                self.wide.retain(|&x| x != pv);
+            }
+        }
+    }
+
+    fn insert(&mut self, pv: ProtoVertexId, pos: Point3, raw_tol: f64) {
+        let idx = pv.0 as usize;
+        if self.pv_seq.len() <= idx {
+            self.pv_seq.resize(idx + 1, None);
+        }
+        if let Some(s) = self.pv_seq.get_mut(idx) {
+            *s = Some(self.next_seq);
+            self.next_seq = self.next_seq.wrapping_add(1);
+        }
+        if let Some(slot) = self.classify_slot(pos, raw_tol) {
+            if self.pv_slot.len() <= idx {
+                self.pv_slot.resize(idx + 1, None);
+            }
+            if let Some(s) = self.pv_slot.get_mut(idx) {
+                *s = Some(slot);
+            }
+            self.push_to_slot(pv, slot);
+        }
+    }
+
+    fn update(&mut self, pv: ProtoVertexId, pos: Point3, raw_tol: f64) {
+        let Some(new_slot) = self.classify_slot(pos, raw_tol) else {
+            return;
+        };
+        let idx = pv.0 as usize;
+        let old_slot = self.pv_slot.get(idx).copied().flatten();
+        if old_slot == Some(new_slot) {
+            return;
+        }
+        if let Some(old) = old_slot {
+            self.remove_from_slot(pv, old);
+        }
+        if self.pv_slot.len() <= idx {
+            self.pv_slot.resize(idx + 1, None);
+        }
+        if let Some(s) = self.pv_slot.get_mut(idx) {
+            *s = Some(new_slot);
+        }
+        self.push_to_slot(pv, new_slot);
+    }
+
+    fn remove(&mut self, pv: ProtoVertexId) {
+        let idx = pv.0 as usize;
+        if let Some(s) = self.pv_seq.get_mut(idx) {
+            *s = None;
+        }
+        if let Some(old) = self.pv_slot.get_mut(idx).and_then(Option::take) {
+            self.remove_from_slot(pv, old);
+        }
+    }
+
+    /// Returns candidate listed PVs in exact `self.pvs` order for `position`, or `None`
+    /// when the grid is inactive, dirty, has an invalid cell size, or `position` is
+    /// non-finite / outside the representable grid range.
+    fn query_candidates(&self, position: Point3) -> Option<Vec<ProtoVertexId>> {
+        if !self.active || self.dirty {
+            return None;
+        }
+        let cell = self.cell_size?;
+        let (qx, qy, qz) = pv_point_cell(position, cell)?;
+        let mut ranked: Vec<(u64, ProtoVertexId)> = Vec::new();
+        for dx in -1i64..=1 {
+            for dy in -1i64..=1 {
+                for dz in -1i64..=1 {
+                    if let Some(bucket) = self.cells.get(&(qx + dx, qy + dy, qz + dz)) {
+                        for &pv in bucket {
+                            if let Some(seq) = self.seq(pv) {
+                                ranked.push((seq, pv));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for &pv in &self.wide {
+            if let Some(seq) = self.seq(pv) {
+                ranked.push((seq, pv));
+            }
+        }
+        ranked.sort_unstable_by_key(|&(seq, _)| seq);
+        ranked.dedup_by_key(|&mut (seq, _)| seq);
+        Some(ranked.into_iter().map(|(_, pv)| pv).collect())
+    }
 }
 
 /// Resolves an optional handle through `ClassGeometry::topology_entity`.
@@ -3339,6 +3662,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             coincident_edges: Vec::new(),
             self_loop_refusal: None,
             def_index: DefIndex::default(),
+            pv_regions: PvRegionIndex::default(),
+            pv_spatial: PvSpatialIndex::default(),
         })
     }
 
@@ -3440,6 +3765,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         }
         self.skipped_speck_vertices.clear();
         self.def_index.clear();
+        self.pv_regions.clear();
+        self.pv_spatial.clear();
         deleted
     }
 
@@ -3479,6 +3806,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         if self.def_index.pv_order(pv).is_some() {
             self.def_index.vd_dirty = true;
         }
+        if self.pv_spatial.active && self.pv_spatial.is_listed(pv) {
+            self.pv_spatial.mark_dirty();
+        }
         let Some(vertex) = self.pv_store.get_mut(pv.0 as usize).and_then(Option::take) else {
             return;
         };
@@ -3504,6 +3834,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         self.pfs.clear();
         self.skipped_speck_vertices.clear();
         self.def_index.clear();
+        self.pv_regions.clear();
+        self.pv_spatial.clear();
     }
 
     /// Not upstream: notes that the proto vertex `straddle.pv` took in a point on one face of
@@ -3525,6 +3857,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// took in, so that later points are compared with it.
     pub fn note_region(&mut self, pv: ProtoVertexId, region: DeclaredContact) {
         self.regions.push((pv, region));
+        self.pv_regions.push(pv, region);
     }
 
     /// Not upstream: the contact points proved one point
@@ -3577,6 +3910,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// Sets the capture distance (`SetCaptureDistance`).
     pub fn set_capture_distance(&mut self, capture_distance: f64) {
         self.capture_distance = capture_distance;
+        if self.pv_spatial.active {
+            self.rebuild_pv_spatial();
+        }
     }
 
     /// The listed proto vertices (`GetProtoVertices`).
@@ -3626,6 +3962,19 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             }
         }
         self.pvs.push(pv);
+        if self.pv_spatial.active {
+            if !self.pv_spatial.dirty {
+                if self.pv_spatial.is_listed(pv) {
+                    self.pv_spatial.mark_dirty();
+                } else if let Some(v) = self.pv_store.get(pv.0 as usize).and_then(Option::as_ref) {
+                    self.pv_spatial.insert(pv, v.position, v.tol);
+                } else {
+                    self.pv_spatial.mark_dirty();
+                }
+            }
+        } else if self.pvs.len() > PV_SPATIAL_THRESHOLD {
+            self.rebuild_pv_spatial();
+        }
     }
 
     /// Lists `pe` (`AddProtoEdge`).
@@ -3725,6 +4074,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// Mutable access to the proto vertex `pv`.
     pub fn proto_vertex_mut(&mut self, pv: ProtoVertexId) -> Option<&mut ProtoVertex> {
         self.def_index.vd_dirty = true;
+        if self.pv_spatial.active {
+            self.pv_spatial.mark_dirty();
+        }
         self.pv_store
             .get_mut(pv.0 as usize)
             .and_then(Option::as_mut)
@@ -4338,6 +4690,115 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         ranked.sort_unstable();
         ranked.dedup();
         Ok(ranked.into_iter().map(|(_, _, vd)| vd).collect())
+    }
+
+    /// Rebuilds the 3D proto-vertex spatial grid from `self.pvs`. Leaves `dirty = true`
+    /// if any listed PV is deleted or duplicated so `&self` queries preserve exact
+    /// dangling-object errors.
+    fn rebuild_pv_spatial(&mut self) {
+        self.pv_spatial.reset_for_rebuild(self.capture_distance);
+        let mut all_valid = true;
+        for &pv in &self.pvs {
+            if self.pv_spatial.is_listed(pv) {
+                all_valid = false;
+                break;
+            }
+            let Some(v) = self.pv_store.get(pv.0 as usize).and_then(Option::as_ref) else {
+                all_valid = false;
+                break;
+            };
+            self.pv_spatial.insert(pv, v.position, v.tol);
+        }
+        if !all_valid {
+            self.pv_spatial.mark_dirty();
+        }
+    }
+
+    /// Ensures the 3D proto-vertex spatial grid is synchronized when `self.pvs.len()`
+    /// exceeds [`PV_SPATIAL_THRESHOLD`].
+    pub(crate) fn ensure_pv_spatial_synced(&mut self) {
+        if self.pvs.len() > PV_SPATIAL_THRESHOLD
+            && (!self.pv_spatial.active || self.pv_spatial.dirty)
+        {
+            self.rebuild_pv_spatial();
+        }
+    }
+
+    /// Updates `pv`'s grid cell after internal mutation of its `position` or `tol`.
+    pub(crate) fn pv_spatial_update(&mut self, pv: ProtoVertexId) {
+        if !self.pv_spatial.active || self.pv_spatial.dirty || !self.pv_spatial.is_listed(pv) {
+            return;
+        }
+        if let Some(v) = self.pv_store.get(pv.0 as usize).and_then(Option::as_ref) {
+            self.pv_spatial.update(pv, v.position, v.tol);
+        }
+    }
+
+    /// Whether `pv` is currently in `self.pvs` (O(1) when `pv_spatial` is active & clean).
+    fn is_listed_pv(&self, pv: ProtoVertexId) -> bool {
+        if self.pv_spatial.active && !self.pv_spatial.dirty {
+            self.pv_spatial.is_listed(pv)
+        } else {
+            self.pvs.contains(&pv)
+        }
+    }
+
+    /// Listed `ProtoVertexId`s that hold a `VertexDefinition` with
+    /// `(src_topo(1), src_topo(2)) == (topo1, topo2)`, keyed by `edge` on `edge_side`, in
+    /// exact `self.pvs` order. Returns `Ok(None)` below [`PV_SPATIAL_THRESHOLD`] or when
+    /// the index cannot resolve `edge` / is dirty (caller scans `self.pvs` directly).
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for a deleted listed proto vertex.
+    pub(crate) fn proto_vertices_matching_vds(
+        &mut self,
+        geometry: &impl ClassGeometry<O>,
+        edge_side: i32,
+        edge: O,
+        topo1: Option<O>,
+        topo2: Option<O>,
+    ) -> Result<Option<Vec<ProtoVertexId>>> {
+        if self.pvs.len() <= PV_SPATIAL_THRESHOLD {
+            return Ok(None);
+        }
+        self.sync_vertex_def_index(geometry)?;
+        if self.def_index.vd_dirty {
+            return Ok(None);
+        }
+        let Ok(Some(entity)) = resolve_opt_entity(geometry, Some(edge)) else {
+            return Ok(None);
+        };
+        let mut ranked: Vec<(u64, ProtoVertexId)> = Vec::new();
+        let mut collect = |vds: &[VertexDefId]| {
+            for &vd in vds {
+                let Some(v) = self.vertex_def(vd) else {
+                    continue;
+                };
+                if v.src_topo(1) != topo1 || v.src_topo(2) != topo2 {
+                    continue;
+                }
+                let Some(pv) = v.proto_vertex else {
+                    continue;
+                };
+                let Some(pv_ord) = self.def_index.pv_order(pv) else {
+                    continue;
+                };
+                if self
+                    .proto_vertex(pv)
+                    .is_some_and(|p| p.vertex_defs.contains(&vd))
+                {
+                    ranked.push((pv_ord, pv));
+                }
+            }
+        };
+        if let Some(bucket) = self.def_index.vd_side(edge_side).get(&entity) {
+            collect(bucket);
+        }
+        collect(self.def_index.vd_side_unres(edge_side));
+        ranked.sort_unstable();
+        ranked.dedup();
+        Ok(Some(ranked.into_iter().map(|(_, pv)| pv).collect()))
     }
 
     /// Compacts `ed_by_side` for `old_obj` after `update_edges`/`update_faces` moved
@@ -5034,6 +5495,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             // covering them)
             p.set_position(p.position + (new - old) / count);
             p.tol = max2(p.tol, vd_tol);
+            self.pv_spatial_update(pv);
         }
         Ok(())
     }
@@ -5167,6 +5629,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
         // the average of all VDs, starting with what is here already
         let mut ave_pos = (this.vertex_defs.len() as f64) * this.position;
+        self.pv_spatial_update(pv);
 
         for &vd in &o.vertex_defs {
             self.add_vertex_definition(pv, vd)?;
@@ -5175,6 +5638,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let this = self.pv_mut(pv)?;
         let num_vds = this.vertex_defs.len();
         this.set_position(ave_pos / num_vds as f64);
+        self.pv_spatial_update(pv);
 
         // Replace pOtherPV with 'this' in all of pOtherPV's ProtoEdges.
         for &pe in &o.proto_edges {
@@ -5187,10 +5651,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
         // Not upstream: `pv` now holds `other`'s points, so it keeps their uncertainty
         // regions ([`ProtoTopologyManager::find_proto_vertex_within`]).
-        for (of, _) in &mut self.regions {
-            if *of == other {
-                *of = pv;
+        if !self.pv_regions.of(other).is_empty() {
+            for (of, _) in &mut self.regions {
+                if *of == other {
+                    *of = pv;
+                }
             }
+            self.pv_regions.merge_into(pv, other);
         }
         for straddle in &mut self.seam_straddles {
             if straddle.pv == other {
@@ -5455,7 +5922,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
         // for every ProtoVertex - find the closest one to rPosition that's within
         // max(m_dTol, GetCaptureDistance())
-        for &id in &self.pvs {
+        let cands = self.pv_spatial.query_candidates(position);
+        let ids: &[ProtoVertexId] = cands.as_deref().unwrap_or(&self.pvs);
+        for &id in ids {
             let pv = self.pv(Some(id))?;
             if face_p2::proto_vertex_contains_point(self, pv, position) {
                 let this_dist = face_p2::proto_vertex_distance_to(pv, position);
@@ -5505,7 +5974,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let region = region.unwrap_or(&point);
         let mut ret_val = None;
         let mut min_dist = BIG_DOUBLE;
-        for &id in &self.pvs {
+        let cands = self.pv_spatial.query_candidates(position);
+        let ids: &[ProtoVertexId] = cands.as_deref().unwrap_or(&self.pvs);
+        for &id in ids {
             let pv = self.pv(Some(id))?;
             if !face_p2::proto_vertex_contains_point(self, pv, position) {
                 continue;
@@ -5524,9 +5995,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             let one_region = || {
                 region.overlaps(k, &own)
                     || self
-                        .regions
+                        .pv_regions
+                        .of(id)
                         .iter()
-                        .any(|(of, r)| *of == id && region.overlaps(k, r))
+                        .any(|(_, r)| region.overlaps(k, r))
             };
             if apart
                 && !one_region()
@@ -5595,6 +6067,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         k: &Kernel,
         compatible: impl Fn(&Self, ProtoVertexId, ProtoVertexId) -> Result<bool>,
     ) -> Result<()> {
+        self.ensure_pv_spatial_synced();
         // sweeps over the regions until one combines nothing (each combine removes a
         // listed proto vertex, so there are at most as many as proto vertices)
         let mut combined = true;
@@ -5602,7 +6075,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             combined = false;
             let mut i = 0;
             while let Some(&(of, region)) = self.regions.get(i) {
-                let other = if self.pvs.contains(&of) {
+                let other = if self.is_listed_pv(of) {
                     self.proto_vertex_not_apart_from(k, of, &region, |id| compatible(self, of, id))?
                 } else {
                     None
@@ -5617,7 +6090,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 self.remove_proto_vertex(gone)?;
                 self.delete_proto_vertex_object(gone);
                 // (a region whose proto vertex is gone without a combine reaches nothing)
-                self.regions.retain(|(at, _)| *at != gone);
+                if !self.pv_regions.of(gone).is_empty() {
+                    self.regions.retain(|(at, _)| *at != gone);
+                    self.pv_regions.clear_pv(gone);
+                }
                 combined = true;
             }
         }
@@ -5667,21 +6143,18 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 return Ok(true);
             }
         }
-        let mut regs = Vec::new();
-        for &(of, region) in &self.regions {
+        let pv_regs = self.pv_regions.of(pv);
+        for _ in pv_regs {
             k.check_cancelled(OP)?;
-            if of == pv {
-                regs.push(region);
-            }
         }
-        if regs.is_empty() {
+        if pv_regs.is_empty() {
             return Ok(false);
         }
         let b1 = DeclaredContact::of_point(p1, t1);
         let b2 = DeclaredContact::of_point(p2, t2);
-        let mut visited = vec![false; regs.len()];
+        let mut visited = vec![false; pv_regs.len()];
         let mut stack = Vec::new();
-        for (i, r) in regs.iter().enumerate() {
+        for (i, (_, r)) in pv_regs.iter().enumerate() {
             k.check_cancelled(OP)?;
             if r.overlaps(k, &b1) {
                 if r.overlaps(k, &b2) {
@@ -5694,7 +6167,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             }
         }
         while let Some(cur) = stack.pop() {
-            for (i, r) in regs.iter().enumerate() {
+            for (i, (_, r)) in pv_regs.iter().enumerate() {
                 k.check_cancelled(OP)?;
                 if visited.get(i).copied().unwrap_or(true) {
                     continue;
@@ -5725,7 +6198,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         compatible: impl Fn(ProtoVertexId) -> Result<bool>,
     ) -> Result<Option<ProtoVertexId>> {
         let centre = region.a + (region.b - region.a) * 0.5;
-        for &id in &self.pvs {
+        let cands = self.pv_spatial.query_candidates(centre);
+        let ids: &[ProtoVertexId] = cands.as_deref().unwrap_or(&self.pvs);
+        for &id in ids {
             if id == of {
                 continue;
             }
@@ -5736,9 +6211,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             let own = DeclaredContact::of_point(pv.position, pv.tolerance(k));
             if region.overlaps(k, &own)
                 || self
-                    .regions
+                    .pv_regions
+                    .of(id)
                     .iter()
-                    .any(|(at, r)| *at == id && region.overlaps(k, r))
+                    .any(|(_, r)| region.overlaps(k, r))
             {
                 if !compatible(id)? {
                     continue;
@@ -5811,6 +6287,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 self.pvs.remove(i);
                 if !self.def_index.vd_dirty {
                     self.def_index.clear_pv_order(pv);
+                }
+                if self.pv_spatial.active && !self.pv_spatial.dirty {
+                    self.pv_spatial.remove(pv);
                 }
                 Ok(())
             }
@@ -6775,5 +7254,182 @@ mod tests {
         // Deleting a still-listed proto edge preserves dangling-PE InvalidInput error.
         let _ = m.delete_proto_edge_object(pe1);
         assert!(m.edge_defs_on_src_topo(&geom, 1, e1).is_err());
+    }
+
+    #[test]
+    fn pv_spatial_index_handles_nan_wide_ties_mutations_and_dangling_errors() {
+        let k = Kernel::default();
+        let mut m = manager(&k);
+        m.set_capture_distance(0.01);
+
+        // Add enough spaced PVs to cross PV_SPATIAL_THRESHOLD and activate the 3D grid.
+        let mut pvs = Vec::new();
+        for i in 0..32usize {
+            let pv = m
+                .new_proto_vertex(Point3::new(i as f64 * 10.0, 0.0, 0.0), 1e-5)
+                .unwrap();
+            m.add_proto_vertex(pv);
+            pvs.push(pv);
+        }
+        assert!(m.pv_spatial.active && !m.pv_spatial.dirty);
+
+        // Two equidistant PVs around x = 500.0: earlier in `self.pvs` must win tie-breaking.
+        let tie_a = m
+            .new_proto_vertex(Point3::new(500.0 - 0.004, 0.0, 0.0), 1e-5)
+            .unwrap();
+        let tie_b = m
+            .new_proto_vertex(Point3::new(500.0 + 0.004, 0.0, 0.0), 1e-5)
+            .unwrap();
+        m.add_proto_vertex(tie_a);
+        m.add_proto_vertex(tie_b);
+        let (found, _) = m.find_proto_vertex(Point3::new(500.0, 0.0, 0.0)).unwrap();
+        assert_eq!(found, Some(tie_a));
+
+        // Wide PV (`raw_tol > capture_distance`) at x = 800.0 must be found from x = 800.5.
+        let wide_pv = m
+            .new_proto_vertex(Point3::new(800.0, 0.0, 0.0), 1.0)
+            .unwrap();
+        m.add_proto_vertex(wide_pv);
+        assert_eq!(
+            m.find_proto_vertex(Point3::new(800.5, 0.0, 0.0)).unwrap().0,
+            Some(wide_pv)
+        );
+
+        // NaN raw tolerance PV: `max2(NaN, capture_distance) == capture_distance`, and it is
+        // placed in `wide` so queries within `capture_distance` still find it safely.
+        let nan_tol_pv = m
+            .new_proto_vertex(Point3::new(900.0, 0.0, 0.0), f64::NAN)
+            .unwrap();
+        m.add_proto_vertex(nan_tol_pv);
+        assert_eq!(
+            m.find_proto_vertex(Point3::new(900.005, 0.0, 0.0))
+                .unwrap()
+                .0,
+            Some(nan_tol_pv)
+        );
+        assert_eq!(
+            m.find_proto_vertex(Point3::new(900.05, 0.0, 0.0))
+                .unwrap()
+                .0,
+            None
+        );
+
+        // Infinite raw tolerance PV goes in `wide` and matches from arbitrarily far away.
+        let inf_tol_pv = m
+            .new_proto_vertex(Point3::new(950.0, 0.0, 0.0), f64::INFINITY)
+            .unwrap();
+        m.add_proto_vertex(inf_tol_pv);
+        assert_eq!(
+            m.find_proto_vertex(Point3::new(950.5, 0.0, 0.0)).unwrap().0,
+            Some(inf_tol_pv)
+        );
+        // Remove `inf_tol_pv` so later distance-bounded checks are unaffected.
+        m.remove_proto_vertex(inf_tol_pv).unwrap();
+
+        // NaN query point falls back cleanly without panicking.
+        let nan_q = m
+            .find_proto_vertex(Point3::new(f64::NAN, 0.0, 0.0))
+            .unwrap();
+        assert_eq!(nan_q.0, None);
+
+        // Huge coordinate PV (> 1e12 * cell) goes to `wide` and still matches.
+        let huge_pv = m
+            .new_proto_vertex(Point3::new(1e15, 0.0, 0.0), 1e-5)
+            .unwrap();
+        m.add_proto_vertex(huge_pv);
+        assert_eq!(
+            m.find_proto_vertex(Point3::new(1e15, 0.0, 0.0)).unwrap().0,
+            Some(huge_pv)
+        );
+
+        // `set_capture_distance` rebuilds grid for the new radius.
+        m.set_capture_distance(0.2);
+        assert_eq!(
+            m.find_proto_vertex(Point3::new(10.15, 0.0, 0.0)).unwrap().0,
+            Some(pvs[1])
+        );
+
+        // `proto_vertex_mut` dirties the grid and preserves exact results; `PartialEq` ignores cache.
+        let before_mut = m.clone();
+        m.proto_vertex_mut(pvs[2])
+            .unwrap()
+            .set_position(Point3::new(777.0, 0.0, 0.0));
+        assert!(m.pv_spatial.dirty);
+        assert_eq!(
+            m.find_proto_vertex(Point3::new(777.05, 0.0, 0.0))
+                .unwrap()
+                .0,
+            Some(pvs[2])
+        );
+        m.ensure_pv_spatial_synced();
+        assert!(!m.pv_spatial.dirty);
+        assert_eq!(
+            m.find_proto_vertex(Point3::new(777.05, 0.0, 0.0))
+                .unwrap()
+                .0,
+            Some(pvs[2])
+        );
+        assert_ne!(m, before_mut);
+        // Remove the NaN-tol PV before checking `PartialEq` (IEEE `NaN != NaN` on `pv_store`).
+        m.remove_proto_vertex(nan_tol_pv).unwrap();
+        m.delete_proto_vertex_object(nan_tol_pv);
+        let mut same = m.clone();
+        same.pv_spatial.mark_dirty();
+        assert_eq!(m, same);
+
+        // Deleting a still-listed PV preserves `find_proto_vertex` dangling-PV error.
+        m.delete_proto_vertex_object(pvs[0]);
+        assert!(m.find_proto_vertex(Point3::new(500.0, 0.0, 0.0)).is_err());
+    }
+
+    #[test]
+    fn pv_regions_preserve_chronological_region_seq_order_across_combines() {
+        let k = Kernel::default();
+        let mut m = manager(&k);
+        let a = m
+            .new_proto_vertex(Point3::new(0.0, 0.0, 0.0), 1e-5)
+            .unwrap();
+        let b = m
+            .new_proto_vertex(Point3::new(0.0, 0.0, 0.0), 1e-5)
+            .unwrap();
+        let c = m
+            .new_proto_vertex(Point3::new(0.0, 0.0, 0.0), 1e-5)
+            .unwrap();
+        for pv in [a, b, c] {
+            m.add_proto_vertex(pv);
+        }
+        let r0 = DeclaredContact::of_point(Point3::new(0.0, 0.0, 0.0), 0.1);
+        let r1 = DeclaredContact::of_point(Point3::new(0.08, 0.0, 0.0), 0.1);
+        let r2 = DeclaredContact::of_point(Point3::new(0.16, 0.0, 0.0), 0.1);
+        let r3 = DeclaredContact::of_point(Point3::new(0.24, 0.0, 0.0), 0.1);
+        // Interleave region insertion across a, b, c, a.
+        m.note_region(a, r0);
+        m.note_region(b, r1);
+        m.note_region(c, r2);
+        m.note_region(a, r3);
+
+        m.combine_proto_vertex(a, c).unwrap();
+        m.combine_proto_vertex(a, b).unwrap();
+
+        let expected: Vec<DeclaredContact> = m
+            .regions
+            .iter()
+            .filter_map(|&(pv, reg)| (pv == a).then_some(reg))
+            .collect();
+        let actual: Vec<DeclaredContact> = m.pv_regions.of(a).iter().map(|&(_, reg)| reg).collect();
+        assert_eq!(actual, expected);
+        assert_eq!(actual, vec![r0, r1, r2, r3]);
+        assert!(m.pv_regions.of(b).is_empty());
+        assert!(m.pv_regions.of(c).is_empty());
+        assert!(m
+            .points_not_proved_apart_at(
+                &k,
+                a,
+                Point3::new(0.0, 0.0, 0.0),
+                1e-5,
+                Point3::new(0.24, 0.0, 0.0),
+                1e-5
+            )
+            .unwrap());
     }
 }

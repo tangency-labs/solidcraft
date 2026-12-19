@@ -543,6 +543,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let region = crossing_region(
             k, geometry, crossing, along, pc1, pc2, position, point_tol, limit,
         )?;
+        self.ensure_pv_spatial_synced();
         let within =
             self.find_proto_vertex_within_if(k, position, point_tol, Some(&region), |id| {
                 self.proto_vertex_incidence_conflicts(k, geometry, id, [pc1, pc2])
@@ -1381,11 +1382,17 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // for an edge of coincident faces, whose overlaps the proto faces resolve).
         let (s1, n1) = (e1.start_proto_vertex(), e1.end_proto_vertex());
         let (s2, n2) = (e2.start_proto_vertex(), e2.end_proto_vertex());
-        let shared: Vec<(bool, bool)> =
-            [(true, true), (true, false), (false, true), (false, false)]
-                .into_iter()
-                .filter(|&(a, b)| (if a { s1 } else { n1 }) == (if b { s2 } else { n2 }))
-                .collect();
+        let mut shared_buf = [(false, false); 4];
+        let mut shared_len = 0usize;
+        for (a, b) in [(true, true), (true, false), (false, true), (false, false)] {
+            if (if a { s1 } else { n1 }) == (if b { s2 } else { n2 }) {
+                if let Some(slot) = shared_buf.get_mut(shared_len) {
+                    *slot = (a, b);
+                    shared_len += 1;
+                }
+            }
+        }
+        let shared = shared_buf.get(..shared_len).unwrap_or_default();
         let fold = if shared.is_empty() {
             None
         } else {
@@ -1398,7 +1405,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             if coincident || unended {
                 return Ok(deleted);
             }
-            let Some(at) = self.leave_a_proto_vertex_together(k, &*geometry, pe1, pe2, &shared)?
+            let Some(at) = self.leave_a_proto_vertex_together(k, &*geometry, pe1, pe2, shared)?
             else {
                 return Ok(deleted);
             };
@@ -1614,6 +1621,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                             pv_mut.set_raw_tolerance(max2(pv_mut.raw_tolerance(), gap));
                             pv_mut.set_position(pv_mut.position());
                         }
+                        self.pv_spatial_update(spv);
                         self.remove_proto_edge(pe1)?;
                         self.forget_proto_edge(pe1);
                         deleted.extend(self.delete_proto_edge_object(pe1));
@@ -1629,6 +1637,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                             pv_mut.set_raw_tolerance(max2(pv_mut.raw_tolerance(), gap));
                             pv_mut.set_position(pv_mut.position());
                         }
+                        self.pv_spatial_update(spv);
                         self.remove_proto_edge(pe2)?;
                         self.forget_proto_edge(pe2);
                         deleted.extend(self.delete_proto_edge_object(pe2));
@@ -3104,7 +3113,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// Those of [`Self::is_same_edge_face_crossing`]; [`SolidError::InvalidInput`] for a
     /// deleted listed proto vertex.
     fn find_proto_vertex_holding(
-        &self,
+        &mut self,
         k: &Kernel,
         geometry: &impl ProtoBrep<O>,
         position: Point3,
@@ -3112,25 +3121,48 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         pc2: &PointClassification<O>,
         within: Option<ProtoVertexId>,
     ) -> Result<Option<ProtoVertexId>> {
-        let distance = |id: ProtoVertexId| -> Result<f64> {
-            let pv = self
-                .proto_vertex(id)
-                .ok_or(dangling("proto vertex is deleted"))?;
-            Ok(face_p2::proto_vertex_distance_to(pv, position))
-        };
         let mut held = within;
         let mut min_dist = match within {
-            Some(id) => distance(id)?,
+            Some(id) => {
+                let pv = self
+                    .proto_vertex(id)
+                    .ok_or(dangling("proto vertex is deleted"))?;
+                face_p2::proto_vertex_distance_to(pv, position)
+            }
             None => BIG_DOUBLE,
         };
-        for &id in self.proto_vertices() {
+        // Hoist `is_same_edge_face_crossing`'s query-only guard so non-(Edge, Face)
+        // crossings and unset-parameter queries skip scanning `self.proto_vertices()`.
+        let (on_edge, on_face, edge_side) = match (pc1.point_class(), pc2.point_class()) {
+            (PointClassType::Edge, PointClassType::Face) => (pc1, pc2, 1),
+            (PointClassType::Face, PointClassType::Edge) => (pc2, pc1, 2),
+            _ => return Ok(held),
+        };
+        let (Some(edge), Some(_face)) = (on_edge.object(), on_face.object()) else {
+            return Ok(held);
+        };
+        if !on_edge.are_parameters_set() || !on_face.are_parameters_set() {
+            return Ok(held);
+        }
+        let cands = self.proto_vertices_matching_vds(
+            geometry,
+            edge_side,
+            edge,
+            pc1.object(),
+            pc2.object(),
+        )?;
+        let ids: &[ProtoVertexId] = cands.as_deref().unwrap_or_else(|| self.proto_vertices());
+        for &id in ids {
             if Some(id) == within
                 || !self.is_same_edge_face_crossing(k, geometry, id, pc1, pc2)?
                 || self.proto_vertex_incidence_conflicts(k, geometry, id, [pc1, pc2])?
             {
                 continue;
             }
-            let dist = distance(id)?;
+            let pv = self
+                .proto_vertex(id)
+                .ok_or(dangling("proto vertex is deleted"))?;
+            let dist = face_p2::proto_vertex_distance_to(pv, position);
             if dist < min_dist {
                 held = Some(id);
                 min_dist = dist;

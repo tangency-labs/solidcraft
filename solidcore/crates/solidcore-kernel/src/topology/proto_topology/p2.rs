@@ -2359,6 +2359,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         *self
             .pv_meta_mut(pv)
             .ok_or(dangling("proto vertex is deleted"))? = grown;
+        self.pv_spatial_update(pv);
         Ok(())
     }
 
@@ -2737,6 +2738,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         this.set_position(position);
         let tol = max3(this.raw_tolerance(), tol1, tol2);
         this.set_raw_tolerance(tol);
+        self.pv_spatial_update(pv);
         Ok((vd, true))
     }
 

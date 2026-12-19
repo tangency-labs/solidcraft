@@ -145,7 +145,7 @@ use crate::error::{Failure, Result, SolidError};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::solution_array::{SolutionObject, SolutionType};
-use crate::geom::tol::xsect_tol_3d_from_zones;
+use crate::geom::tol::{xsect_tol3d, xsect_tol_3d_from_zones};
 use crate::intersect::curve_class::p1::CurveClassification;
 use crate::intersect::curve_class::p2::ResetOptions;
 use crate::intersect::point_class::{
@@ -162,7 +162,7 @@ use crate::surface::surface::p2::TsectCurveType;
 use crate::topology::brep::validation::spatial::SpatialIndex;
 use crate::topology::proto_topology::p3::Mates;
 use crate::topology::proto_topology::{
-    ProtoBrep, ProtoEdgeId, ProtoTopologyManager, ProtoVertexId,
+    ProtoBrep, ProtoEdge, ProtoEdgeId, ProtoTopologyManager, ProtoVertex, ProtoVertexId,
 };
 use crate::EntityRef;
 
@@ -2127,81 +2127,14 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
 
         // 1. for every ProtoEdge pair - split ProtoEdges at ProtoEdge/ProtoEdge XSects
         // (the list is re-read after each split: splitting appends proto edges).
-        // Cache each proto edge's certified bounding box keyed by its current interval bits
-        // so disjoint curved pairs reject in O(1) without recomputing boxes or setting up
-        // `global_curve_intersect`.
-        let mut pe_boxes: std::collections::HashMap<ProtoEdgeId, (u64, u64, Option<Extent3d>)> =
-            std::collections::HashMap::new();
-        let mut ii = 0usize;
-        while ii < mgr.proto_edges().len() {
-            k.check_cancelled(OP_INTERSECT_TOPOLOGY)?;
-            let pe1 = *mgr
-                .proto_edges()
-                .get(ii)
-                .ok_or(invalid(OP_INTERSECT_TOPOLOGY, "proto edge list"))?;
-            let mut jj = ii + 1;
-            while jj < mgr.proto_edges().len() {
-                if mgr.proto_edge(pe1).is_none() {
-                    break;
-                }
-                let pe2 = *mgr
-                    .proto_edges()
-                    .get(jj)
-                    .ok_or(invalid(OP_INTERSECT_TOPOLOGY, "proto edge list"))?;
-                let mut cached_box = |pe: ProtoEdgeId| -> Result<Option<Extent3d>> {
-                    let Some(edge) = mgr.proto_edge(pe) else {
-                        return Ok(None);
-                    };
-                    let dom = edge.xsect_interval();
-                    let (min_b, max_b) = (dom.min().to_bits(), dom.max().to_bits());
-                    if let Some(&(c_min, c_max, bbox)) = pe_boxes.get(&pe) {
-                        if c_min == min_b && c_max == max_b {
-                            return Ok(bbox);
-                        }
-                    }
-                    let bbox = mgr.proto_edge_bounding_box(k, &*brep, pe)?;
-                    pe_boxes.insert(pe, (min_b, max_b, bbox));
-                    Ok(bbox)
-                };
-                let b1 = cached_box(pe1)?;
-                let b2 = cached_box(pe2)?;
-                // (status unchecked upstream; passed on here, WR-658)
-                let d = mgr.split_intersecting_proto_edges_with_boxes(k, brep, pe1, pe2, b1, b2)?;
-                deleted.extend(d);
-                if mgr.proto_edge(pe1).is_none() {
-                    break;
-                }
-                if mgr.proto_edge(pe2).is_some() {
-                    jj += 1;
-                }
-            }
-            if mgr.proto_edge(pe1).is_some() {
-                ii += 1;
-            }
-        }
+        let (split_deleted, pe_boxes) = split_proto_edge_pairs(k, brep, mgr)?;
+        deleted.extend(split_deleted);
 
         // 2. for every ProtoEdge/ProtoVertex pair - remove edge-less proto vertices
         // coincident with a proto edge (count backward: they are removed from the list;
         // `remove_coincident_no_edge_proto_vertex` never edits `proto_edges`, so snapshot
         // the list once outside the loop).
-        let pes = mgr.proto_edges().to_vec();
-        let mut ii = mgr.proto_vertices().len();
-        while ii > 0 {
-            let pv = *mgr
-                .proto_vertices()
-                .get(ii - 1)
-                .ok_or(invalid(OP_INTERSECT_TOPOLOGY, "proto vertex list"))?;
-            for &pe in &pes {
-                // a failure is FALSE (the SmBoolean function's error return)
-                let removed =
-                    ignore_soft(mgr.remove_coincident_no_edge_proto_vertex(k, brep, pe, pv))?
-                        .unwrap_or(false);
-                if removed {
-                    break;
-                }
-            }
-            ii -= 1;
-        }
+        remove_coincident_proto_vertices(k, &*brep, mgr, &pe_boxes)?;
 
         Ok(deleted)
     }
@@ -3852,6 +3785,503 @@ fn spans_apart(
 /// How many pieces [`edge_piece_boxes`] cuts each edge's interval into.
 const EDGE_PIECES: usize = 16;
 
+/// Minimum proto-edge count before building a [`SpatialIndex`] in Step 1 (PE×PE) and
+/// Step 2 (PV×PE) so tiny cuts (e.g. single-cylinder sequential cuts) pay zero index cost.
+const PE_SPATIAL_THRESHOLD: usize = 16;
+
+/// Rebuild the Step 1 PE [`SpatialIndex`] once this many split children / box-grown PEs
+/// have accumulated outside the current index.
+const PE_SPATIAL_REBUILD_EXTRA: usize = 64;
+
+type PeBoxCache = std::collections::BTreeMap<ProtoEdgeId, (u64, u64, Option<Extent3d>)>;
+
+fn box_contains_box(outer: &Extent3d, inner: &Extent3d) -> bool {
+    (0..3).all(|axis| {
+        let (omin, omax) = (outer.min_at(axis), outer.max_at(axis));
+        let (imin, imax) = (inner.min_at(axis), inner.max_at(axis));
+        omin.is_finite()
+            && omax.is_finite()
+            && imin.is_finite()
+            && imax.is_finite()
+            && omin <= imin
+            && imax <= omax
+    })
+}
+
+fn pe_first_curve<O: ClassObject>(mgr: &ProtoTopologyManager<O>, pe: ProtoEdgeId) -> Option<O> {
+    let e = mgr.proto_edge(pe)?;
+    let &first = e.edge_definitions().first()?;
+    mgr.edge_def(first)?.xsect_curve_3d()
+}
+
+fn pe_state<O: ClassObject>(
+    mgr: &ProtoTopologyManager<O>,
+    pe: ProtoEdgeId,
+) -> Option<(Option<ProtoVertexId>, Option<ProtoVertexId>, u64, u64)> {
+    let e = mgr.proto_edge(pe)?;
+    let iv = e.xsect_interval();
+    Some((
+        e.start_proto_vertex(),
+        e.end_proto_vertex(),
+        iv.min().to_bits(),
+        iv.max().to_bits(),
+    ))
+}
+
+fn cached_pe_box<O: ClassObject + SolutionObject + Ord>(
+    k: &Kernel,
+    brep: &impl ProtoBrep<O>,
+    mgr: &ProtoTopologyManager<O>,
+    pe_boxes: &mut PeBoxCache,
+    pe: ProtoEdgeId,
+) -> Result<Option<Extent3d>> {
+    let Some(edge) = mgr.proto_edge(pe) else {
+        return Ok(None);
+    };
+    let dom = edge.xsect_interval();
+    let (min_b, max_b) = (dom.min().to_bits(), dom.max().to_bits());
+    if let Some(&(c_min, c_max, bbox)) = pe_boxes.get(&pe) {
+        if c_min == min_b && c_max == max_b {
+            return Ok(bbox);
+        }
+    }
+    let bbox = mgr.proto_edge_bounding_box(k, brep, pe)?;
+    pe_boxes.insert(pe, (min_b, max_b, bbox));
+    Ok(bbox)
+}
+
+/// Step 1 of [`TopologyIntersector::intersect_topology`]: splits every intersecting pair
+/// of proto edges in exact `(ii, jj)` listing order. Below [`PE_SPATIAL_THRESHOLD`] runs
+/// the direct loop with zero index allocation; above it accelerates disjoint pairs via
+/// [`SpatialIndex`] while preserving exact monotonic rank order, incident-PE fold checks,
+/// shared curve handles (`O: Ord`), and split-child / box-growth refreshes.
+fn split_proto_edge_pairs<O: ClassObject + SolutionObject + Ord, B: ProtoBrep<O>>(
+    k: &Kernel,
+    brep: &mut B,
+    mgr: &mut ProtoTopologyManager<O>,
+) -> Result<(Vec<O>, PeBoxCache)> {
+    let mut deleted = Vec::new();
+    let mut pe_boxes = PeBoxCache::new();
+
+    if mgr.proto_edges().len() <= PE_SPATIAL_THRESHOLD {
+        let mut ii = 0usize;
+        while ii < mgr.proto_edges().len() {
+            k.check_cancelled(OP_INTERSECT_TOPOLOGY)?;
+            let pe1 = *mgr
+                .proto_edges()
+                .get(ii)
+                .ok_or(invalid(OP_INTERSECT_TOPOLOGY, "proto edge list"))?;
+            let mut jj = ii + 1;
+            while jj < mgr.proto_edges().len() {
+                if mgr.proto_edge(pe1).is_none() {
+                    break;
+                }
+                let pe2 = *mgr
+                    .proto_edges()
+                    .get(jj)
+                    .ok_or(invalid(OP_INTERSECT_TOPOLOGY, "proto edge list"))?;
+                let b1 = cached_pe_box(k, &*brep, mgr, &mut pe_boxes, pe1)?;
+                let b2 = cached_pe_box(k, &*brep, mgr, &mut pe_boxes, pe2)?;
+                // (status unchecked upstream; passed on here, WR-658)
+                let d = mgr.split_intersecting_proto_edges_with_boxes(k, brep, pe1, pe2, b1, b2)?;
+                deleted.extend(d);
+                if mgr.proto_edge(pe1).is_none() {
+                    break;
+                }
+                if mgr.proto_edge(pe2).is_some() {
+                    jj += 1;
+                }
+            }
+            if mgr.proto_edge(pe1).is_some() {
+                ii += 1;
+            }
+        }
+        return Ok((deleted, pe_boxes));
+    }
+
+    // Assign a strictly increasing creation/listing rank to every PE so candidate sets
+    // sort back into exact `mgr.proto_edges()` order even after splits and deletions.
+    let mut pe_rank: std::collections::BTreeMap<ProtoEdgeId, usize> =
+        std::collections::BTreeMap::new();
+    let mut rank_to_pe: Vec<ProtoEdgeId> = Vec::new();
+    let mut same_curve_pes: std::collections::BTreeMap<O, Vec<ProtoEdgeId>> =
+        std::collections::BTreeMap::new();
+    for &pe in mgr.proto_edges() {
+        let r = rank_to_pe.len();
+        pe_rank.insert(pe, r);
+        rank_to_pe.push(pe);
+        if let Some(crv) = pe_first_curve(mgr, pe) {
+            same_curve_pes.entry(crv).or_default().push(pe);
+        }
+    }
+
+    let mut indexed_pes: Vec<ProtoEdgeId> = Vec::new();
+    let mut pe_indexed_box: std::collections::BTreeMap<ProtoEdgeId, Option<Extent3d>> =
+        std::collections::BTreeMap::new();
+    let mut extra_candidates: Vec<ProtoEdgeId> = Vec::new();
+    let mut spatial = SpatialIndex::new(core::iter::empty());
+
+    let rebuild_spatial =
+        |mgr: &ProtoTopologyManager<O>,
+         brep: &B,
+         pe_boxes: &mut PeBoxCache,
+         indexed_pes: &mut Vec<ProtoEdgeId>,
+         pe_indexed_box: &mut std::collections::BTreeMap<ProtoEdgeId, Option<Extent3d>>,
+         extra_candidates: &mut Vec<ProtoEdgeId>,
+         spatial: &mut SpatialIndex|
+         -> Result<()> {
+            indexed_pes.clear();
+            indexed_pes.extend_from_slice(mgr.proto_edges());
+            pe_indexed_box.clear();
+            let mut boxes: Vec<Option<Extent3d>> = Vec::new();
+            for &pe in indexed_pes.iter() {
+                let bbox = match cached_pe_box(k, brep, mgr, pe_boxes, pe) {
+                    Ok(b) => b,
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(_) => None,
+                };
+                pe_indexed_box.insert(pe, bbox);
+                boxes.push(bbox);
+            }
+            *spatial = SpatialIndex::new(boxes);
+            extra_candidates.clear();
+            Ok(())
+        };
+
+    rebuild_spatial(
+        mgr,
+        &*brep,
+        &mut pe_boxes,
+        &mut indexed_pes,
+        &mut pe_indexed_box,
+        &mut extra_candidates,
+        &mut spatial,
+    )?;
+
+    let collect_candidates = |mgr: &ProtoTopologyManager<O>,
+                              brep: &B,
+                              pe_boxes: &mut PeBoxCache,
+                              pe_rank: &std::collections::BTreeMap<ProtoEdgeId, usize>,
+                              same_curve_pes: &std::collections::BTreeMap<O, Vec<ProtoEdgeId>>,
+                              indexed_pes: &[ProtoEdgeId],
+                              extra_candidates: &[ProtoEdgeId],
+                              spatial: &SpatialIndex,
+                              pe1: ProtoEdgeId,
+                              after_rank: usize|
+     -> Result<Vec<usize>> {
+        let tol = mgr.raw_tolerance();
+        let box_tol = (tol.is_finite() && tol >= 0.0).then_some(2.0 * tol + crate::math::EFF_ZERO);
+        let b1 = match cached_pe_box(k, brep, mgr, pe_boxes, pe1) {
+            Ok(b) => b,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => None,
+        };
+        let (Some(b1), Some(bt)) = (b1, box_tol) else {
+            let mut all = Vec::new();
+            for &pe in mgr.proto_edges() {
+                if let Some(&r) = pe_rank.get(&pe) {
+                    if r > after_rank && mgr.proto_edge(pe).is_some() {
+                        all.push(r);
+                    }
+                }
+            }
+            return Ok(all);
+        };
+        let mut ranks: Vec<usize> = Vec::new();
+        let mut push_pe = |pe: ProtoEdgeId| {
+            if let Some(&r) = pe_rank.get(&pe) {
+                if r > after_rank && mgr.proto_edge(pe).is_some() {
+                    ranks.push(r);
+                }
+            }
+        };
+        for ord in spatial.boxes_in_box(&b1, bt) {
+            if let Some(&pe) = indexed_pes.get(ord) {
+                push_pe(pe);
+            }
+        }
+        for &pe in extra_candidates {
+            push_pe(pe);
+        }
+        // Always include PEs sharing a start/end proto vertex with `pe1` so
+        // `leave_a_proto_vertex_together` never misses a wide-tolerance PV fold.
+        if let Some(e1) = mgr.proto_edge(pe1) {
+            for pv in [e1.start_proto_vertex(), e1.end_proto_vertex()]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(v) = mgr.proto_vertex(pv) {
+                    for &pe in v.proto_edges() {
+                        push_pe(pe);
+                    }
+                }
+            }
+        }
+        // Always include PEs sharing `pe1`'s primary curve handle (`core::ptr::eq(c1, c2)`).
+        if let Some(crv1) = pe_first_curve(mgr, pe1) {
+            if let Some(bucket) = same_curve_pes.get(&crv1) {
+                if bucket.len() > 1 {
+                    for &pe in bucket {
+                        push_pe(pe);
+                    }
+                }
+            }
+        }
+        ranks.sort_unstable();
+        ranks.dedup();
+        Ok(ranks)
+    };
+
+    let mut ii = 0usize;
+    while ii < mgr.proto_edges().len() {
+        k.check_cancelled(OP_INTERSECT_TOPOLOGY)?;
+        if extra_candidates.len() >= PE_SPATIAL_REBUILD_EXTRA {
+            rebuild_spatial(
+                mgr,
+                &*brep,
+                &mut pe_boxes,
+                &mut indexed_pes,
+                &mut pe_indexed_box,
+                &mut extra_candidates,
+                &mut spatial,
+            )?;
+        }
+        let pe1 = *mgr
+            .proto_edges()
+            .get(ii)
+            .ok_or(invalid(OP_INTERSECT_TOPOLOGY, "proto edge list"))?;
+        let r1 = *pe_rank
+            .get(&pe1)
+            .ok_or(invalid(OP_INTERSECT_TOPOLOGY, "proto edge rank"))?;
+        let mut cands = collect_candidates(
+            mgr,
+            &*brep,
+            &mut pe_boxes,
+            &pe_rank,
+            &same_curve_pes,
+            &indexed_pes,
+            &extra_candidates,
+            &spatial,
+            pe1,
+            r1,
+        )?;
+        let mut ci = 0usize;
+        let mut last_done_rank = r1;
+        while let Some(&r2) = cands.get(ci) {
+            ci += 1;
+            if r2 <= last_done_rank {
+                continue;
+            }
+            if mgr.proto_edge(pe1).is_none() {
+                break;
+            }
+            let Some(&pe2) = rank_to_pe.get(r2) else {
+                continue;
+            };
+            if mgr.proto_edge(pe2).is_none() {
+                continue;
+            }
+            let state1_before = pe_state(mgr, pe1);
+            let state2_before = pe_state(mgr, pe2);
+            let pvs_len_before = mgr.proto_vertices().len();
+            let b1 = cached_pe_box(k, &*brep, mgr, &mut pe_boxes, pe1)?;
+            let b2 = cached_pe_box(k, &*brep, mgr, &mut pe_boxes, pe2)?;
+            // (status unchecked upstream; passed on here, WR-658)
+            let d = mgr.split_intersecting_proto_edges_with_boxes(k, brep, pe1, pe2, b1, b2)?;
+            deleted.extend(d);
+            last_done_rank = r2;
+
+            // Register any new split children appended to the tail of `mgr.proto_edges()`.
+            let mut new_tail: Vec<ProtoEdgeId> = Vec::new();
+            for &pe in mgr.proto_edges().iter().rev() {
+                if pe_rank.contains_key(&pe) {
+                    break;
+                }
+                new_tail.push(pe);
+            }
+            new_tail.reverse();
+            let added_any = !new_tail.is_empty();
+            for new_pe in new_tail {
+                let r = rank_to_pe.len();
+                pe_rank.insert(new_pe, r);
+                rank_to_pe.push(new_pe);
+                if let Some(crv) = pe_first_curve(mgr, new_pe) {
+                    same_curve_pes.entry(crv).or_default().push(new_pe);
+                }
+                extra_candidates.push(new_pe);
+            }
+
+            // If `pe2` survived and its box grew past what `spatial` indexed, force-check it.
+            if pe_state(mgr, pe2) != state2_before && mgr.proto_edge(pe2).is_some() {
+                if let Some(&Some(old_b)) = pe_indexed_box.get(&pe2) {
+                    let new_b = match cached_pe_box(k, &*brep, mgr, &mut pe_boxes, pe2) {
+                        Ok(b) => b,
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        Err(_) => None,
+                    };
+                    if !new_b.is_some_and(|nb| box_contains_box(&old_b, &nb)) {
+                        extra_candidates.push(pe2);
+                        pe_indexed_box.insert(pe2, None);
+                    }
+                }
+            }
+
+            if mgr.proto_edge(pe1).is_none() {
+                break;
+            }
+            if added_any
+                || pe_state(mgr, pe1) != state1_before
+                || mgr.proto_vertices().len() != pvs_len_before
+            {
+                cands = collect_candidates(
+                    mgr,
+                    &*brep,
+                    &mut pe_boxes,
+                    &pe_rank,
+                    &same_curve_pes,
+                    &indexed_pes,
+                    &extra_candidates,
+                    &spatial,
+                    pe1,
+                    last_done_rank,
+                )?;
+                ci = 0;
+            }
+        }
+        if mgr.proto_edge(pe1).is_some() {
+            ii += 1;
+        }
+    }
+    Ok((deleted, pe_boxes))
+}
+
+fn padded_pe_box_for_point_solve(
+    k: &Kernel,
+    edge: &ProtoEdge,
+    bbox: Option<Extent3d>,
+) -> Option<Extent3d> {
+    let mut b = bbox?;
+    let edge_zone_tol = edge.tolerance(k);
+    let xsect_tol = xsect_tol3d(k, edge_zone_tol + edge_zone_tol);
+    if !(xsect_tol.is_finite() && xsect_tol >= 0.0) {
+        return None;
+    }
+    let mut max_coord = 0.0_f64;
+    for axis in 0..3 {
+        let lo = b.min_at(axis);
+        let hi = b.max_at(axis);
+        if !(lo.is_finite() && hi.is_finite() && lo <= hi) {
+            return None;
+        }
+        max_coord = max_coord.max(lo.abs()).max(hi.abs());
+    }
+    let dim = b.max_dimension();
+    if !dim.is_finite() {
+        return None;
+    }
+    let pad = xsect_tol + 1e-6 * (1.0 + dim + max_coord + xsect_tol);
+    if !(pad.is_finite() && pad >= 0.0) {
+        return None;
+    }
+    b.expand_absolute(pad);
+    let still_finite = (0..3).all(|axis| {
+        b.min_at(axis).is_finite() && b.max_at(axis).is_finite() && b.min_at(axis) <= b.max_at(axis)
+    });
+    still_finite.then_some(b)
+}
+
+/// Step 2 of [`TopologyIntersector::intersect_topology`]: removes edge-less proto vertices
+/// coincident with a proto edge. Hoists the `!proto_edges().is_empty()` skip out of the PE
+/// loop when cancellation has not fired, and lazily builds a conservatively padded
+/// [`SpatialIndex`] over `pes` on the first edge-less PV when `pes.len() > PE_SPATIAL_THRESHOLD`.
+fn remove_coincident_proto_vertices<O: ClassObject + SolutionObject + Ord>(
+    k: &Kernel,
+    brep: &impl ProtoBrep<O>,
+    mgr: &mut ProtoTopologyManager<O>,
+    pe_boxes: &PeBoxCache,
+) -> Result<()> {
+    let pes = mgr.proto_edges().to_vec();
+    if pes.is_empty() {
+        return Ok(());
+    }
+    let mut step2_index: Option<SpatialIndex> = None;
+    let mut ii = mgr.proto_vertices().len();
+    while ii > 0 {
+        let pv = *mgr
+            .proto_vertices()
+            .get(ii - 1)
+            .ok_or(invalid(OP_INTERSECT_TOPOLOGY, "proto vertex list"))?;
+        if mgr
+            .proto_vertex(pv)
+            .is_some_and(|p| !p.proto_edges().is_empty())
+            && k.check_cancelled(OP_INTERSECT_TOPOLOGY).is_ok()
+        {
+            ii -= 1;
+            continue;
+        }
+        let edgeless_pos = if pes.len() > PE_SPATIAL_THRESHOLD
+            && k.check_cancelled(OP_INTERSECT_TOPOLOGY).is_ok()
+        {
+            mgr.proto_vertex(pv)
+                .filter(|p| p.proto_edges().is_empty())
+                .map(ProtoVertex::position)
+        } else {
+            None
+        };
+        if let Some(pos) = edgeless_pos {
+            let index = if let Some(idx) = step2_index.as_ref() {
+                idx
+            } else {
+                let mut boxes: Vec<Option<Extent3d>> = Vec::new();
+                for &pe in &pes {
+                    let padded = match mgr.proto_edge(pe) {
+                        Some(edge) => {
+                            let dom = edge.xsect_interval();
+                            let (min_b, max_b) = (dom.min().to_bits(), dom.max().to_bits());
+                            let bbox = match pe_boxes.get(&pe) {
+                                Some(&(c_min, c_max, b)) if c_min == min_b && c_max == max_b => b,
+                                _ => match mgr.proto_edge_bounding_box(k, brep, pe) {
+                                    Ok(b) => b,
+                                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                                    Err(_) => None,
+                                },
+                            };
+                            padded_pe_box_for_point_solve(k, edge, bbox)
+                        }
+                        None => None,
+                    };
+                    boxes.push(padded);
+                }
+                step2_index.insert(SpatialIndex::new(boxes))
+            };
+            for ord in index.near_point(pos, 0.0) {
+                let Some(&pe) = pes.get(ord) else {
+                    continue;
+                };
+                // a failure is FALSE (the SmBoolean function's error return)
+                let removed =
+                    ignore_soft(mgr.remove_coincident_no_edge_proto_vertex(k, brep, pe, pv))?
+                        .unwrap_or(false);
+                if removed {
+                    break;
+                }
+            }
+        } else {
+            for &pe in &pes {
+                // a failure is FALSE (the SmBoolean function's error return)
+                let removed =
+                    ignore_soft(mgr.remove_coincident_no_edge_proto_vertex(k, brep, pe, pv))?
+                        .unwrap_or(false);
+                if removed {
+                    break;
+                }
+            }
+        }
+        ii -= 1;
+    }
+    Ok(())
+}
+
 /// Not upstream: whether the whole of `edge` lies within `reach` of `at`, by a bounding
 /// box of its curve over its interval (false when there is no box; a NaN is not within).
 fn edge_within<O: ClassObject + SolutionObject + Ord>(
@@ -4327,5 +4757,544 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct TestHandle(usize, ClassObjectKind);
+
+    impl TestHandle {
+        const fn kind_rank(self) -> u8 {
+            match self.1 {
+                ClassObjectKind::Point => 0,
+                ClassObjectKind::Curve => 1,
+                ClassObjectKind::Surface => 2,
+                ClassObjectKind::Volume => 3,
+                ClassObjectKind::Vertex => 4,
+                ClassObjectKind::Edge => 5,
+                ClassObjectKind::Face => 6,
+                ClassObjectKind::Loop => 7,
+                ClassObjectKind::Region => 8,
+                ClassObjectKind::Vertexuse => 9,
+                ClassObjectKind::Edgeuse => 10,
+                ClassObjectKind::Faceuse => 11,
+                ClassObjectKind::Loopuse => 12,
+                ClassObjectKind::Other => 13,
+            }
+        }
+    }
+
+    impl Ord for TestHandle {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            (self.0, self.kind_rank()).cmp(&(other.0, other.kind_rank()))
+        }
+    }
+
+    impl PartialOrd for TestHandle {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    impl ClassObject for TestHandle {
+        fn class_kind(&self) -> ClassObjectKind {
+            self.1
+        }
+    }
+
+    impl SolutionObject for TestHandle {
+        fn kind(&self) -> ObjectKind {
+            match self.1 {
+                ClassObjectKind::Curve => ObjectKind::Curve,
+                ClassObjectKind::Edge => ObjectKind::Edge,
+                ClassObjectKind::Face => ObjectKind::Face,
+                _ => ObjectKind::Vertex,
+            }
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct MiniProtoBrep {
+        curves: Vec<Curve>,
+        points: Vec<Point3>,
+    }
+
+    impl ClassGeometry<TestHandle> for MiniProtoBrep {
+        fn curve(&self, o: TestHandle) -> Option<&Curve> {
+            (o.1 == ClassObjectKind::Curve)
+                .then(|| self.curves.get(o.0))
+                .flatten()
+        }
+        fn surface(&self, _o: TestHandle) -> Option<&crate::surface::surface::Surface> {
+            None
+        }
+        fn volume(&self, _o: TestHandle) -> Option<&crate::surface::volume::Volume> {
+            None
+        }
+        fn point(&self, o: TestHandle) -> Option<Point3> {
+            (o.1 == ClassObjectKind::Point)
+                .then(|| self.points.get(o.0))
+                .flatten()
+                .copied()
+        }
+        fn classification_vertex_point(&self, vertex: TestHandle) -> Option<Point3> {
+            (vertex.1 == ClassObjectKind::Vertex)
+                .then(|| self.points.get(vertex.0))
+                .flatten()
+                .copied()
+        }
+    }
+
+    impl crate::topology::proto_topology::ProtoGeometry<TestHandle> for MiniProtoBrep {
+        fn curve_mut(&mut self, o: TestHandle) -> Option<&mut Curve> {
+            (o.1 == ClassObjectKind::Curve)
+                .then(|| self.curves.get_mut(o.0))
+                .flatten()
+        }
+    }
+
+    impl crate::topology::proto_topology::p1::ProtoTopology<TestHandle> for MiniProtoBrep {
+        fn vertex_use_faces(&self, _v: TestHandle) -> Result<Vec<Option<TestHandle>>> {
+            Ok(Vec::new())
+        }
+        fn edge_use_faces(&self, _e: TestHandle) -> Result<Vec<Option<TestHandle>>> {
+            Ok(Vec::new())
+        }
+        fn edge_start_vertex(&self, _e: TestHandle) -> Result<Option<TestHandle>> {
+            Ok(None)
+        }
+        fn edge_other_vertex(
+            &self,
+            _e: TestHandle,
+            _v: Option<TestHandle>,
+        ) -> Result<Option<TestHandle>> {
+            Ok(None)
+        }
+        fn vertex_point(&self, v: TestHandle) -> Result<Point3> {
+            self.points
+                .get(v.0)
+                .copied()
+                .ok_or_else(|| SolidError::invalid_input("test", "no point"))
+        }
+        fn edge_brep(&self, _e: TestHandle) -> Result<Option<crate::geom::attribute::ObjectKey>> {
+            Ok(None)
+        }
+        fn edge_faces(&self, _e: TestHandle) -> Result<Vec<TestHandle>> {
+            Ok(Vec::new())
+        }
+    }
+
+    impl ProtoBrep<TestHandle> for MiniProtoBrep {
+        fn edge_interval(&self, _e: TestHandle) -> Option<crate::geom::extent1d::Extent1d> {
+            None
+        }
+        fn edge_curve(&self, _e: TestHandle) -> Option<Option<TestHandle>> {
+            None
+        }
+        fn topology_tolerance(&self, _t: TestHandle) -> Option<f64> {
+            Some(1e-6)
+        }
+        fn face_uv_domain(&self, _f: TestHandle) -> Option<crate::geom::extent2d::Extent2d> {
+            None
+        }
+        fn face_trim_uv_domain(
+            &mut self,
+            _k: &Kernel,
+            _f: TestHandle,
+        ) -> Result<crate::geom::extent2d::Extent2d> {
+            Err(SolidError::invalid_input("test", "no face"))
+        }
+        fn face_point_classify_uv(
+            &mut self,
+            _k: &Kernel,
+            _f: TestHandle,
+            _uv: crate::math::Point2,
+            _tol: f64,
+        ) -> Result<PointClassType> {
+            Err(SolidError::invalid_input("test", "no face"))
+        }
+        fn set_face_uv_domain(
+            &mut self,
+            _f: TestHandle,
+            _d: crate::geom::extent2d::Extent2d,
+        ) -> Option<()> {
+            None
+        }
+        fn face_surface(&self, _f: TestHandle) -> Option<Option<TestHandle>> {
+            None
+        }
+        fn edge_edgeuse_of_face(
+            &self,
+            _e: TestHandle,
+            _f: TestHandle,
+        ) -> Result<Option<TestHandle>> {
+            Ok(None)
+        }
+        fn edge_is_connected_to_face(&self, _e: TestHandle, _f: TestHandle) -> Result<bool> {
+            Ok(false)
+        }
+        fn insert_curve(&mut self, curve: Curve) -> Option<TestHandle> {
+            self.curves.push(curve);
+            Some(TestHandle(self.curves.len() - 1, ClassObjectKind::Curve))
+        }
+        fn vertex_common_edges(&self, _v1: TestHandle, _v2: TestHandle) -> Result<Vec<TestHandle>> {
+            Ok(Vec::new())
+        }
+        fn brep_squeeze_edge(
+            &mut self,
+            _k: &mut Kernel,
+            _b: TestHandle,
+            _e: TestHandle,
+            _s: TestHandle,
+        ) -> Result<()> {
+            Err(SolidError::invalid_input("test", "unimplemented"))
+        }
+        fn face_curve_on_classify(
+            &self,
+            _k: &Kernel,
+            _f: TestHandle,
+            _do_pt: bool,
+            _cc: &mut CurveClassification<TestHandle>,
+        ) -> Result<bool> {
+            Ok(false)
+        }
+        fn brep_point_3d_classify(
+            &mut self,
+            _k: &Kernel,
+            _b: TestHandle,
+            point: Point3,
+            tolerance: f64,
+            _boundary: bool,
+        ) -> Result<PointClassification<TestHandle>> {
+            let idx = self.points.len();
+            self.points.push(point);
+            let v = TestHandle(idx, ClassObjectKind::Vertex);
+            let mut pc = PointClassification::new(tolerance);
+            pc.set_class_object(PointClassType::Vertex, Some(v));
+            Ok(pc)
+        }
+        fn brep_make_edge_in_face(
+            &mut self,
+            _k: &Kernel,
+            _b: TestHandle,
+            _f: TestHandle,
+            _s: TestHandle,
+            _e: TestHandle,
+            _c: Curve,
+            _uv: Option<Curve>,
+            _ivl: crate::geom::extent1d::Extent1d,
+            _o: OrientType,
+            _tol: f64,
+        ) -> Result<(Option<TestHandle>, Option<TestHandle>, Option<TestHandle>)> {
+            Err(SolidError::invalid_input("test", "unimplemented"))
+        }
+        fn edgeuse_evaluate_binormal(
+            &mut self,
+            _k: &Kernel,
+            _eu: TestHandle,
+            _t: f64,
+        ) -> Result<crate::math::Vec3> {
+            Err(SolidError::invalid_input("test", "unimplemented"))
+        }
+    }
+
+    fn add_line_proto_edge(
+        k: &Kernel,
+        brep: &mut MiniProtoBrep,
+        mgr: &mut ProtoTopologyManager<TestHandle>,
+        p0: Point3,
+        p1: Point3,
+        start_pv: Option<ProtoVertexId>,
+        end_pv: Option<ProtoVertexId>,
+        face_idx: usize,
+    ) -> ProtoEdgeId {
+        let line = crate::curve::line::Line::create_line_segment(3, p0, p1, None).unwrap();
+        let curve = Curve::from(line);
+        let ivl = curve.natural_interval();
+        let ch = brep.insert_curve(curve).unwrap();
+        let sv = if let Some(v) = start_pv {
+            v
+        } else {
+            let v = mgr.new_proto_vertex(p0, 1e-5).unwrap();
+            mgr.add_proto_vertex(v);
+            v
+        };
+        let ev = if let Some(v) = end_pv {
+            v
+        } else {
+            let v = mgr.new_proto_vertex(p1, 1e-5).unwrap();
+            mgr.add_proto_vertex(v);
+            v
+        };
+        let pe = mgr.new_proto_edge(k, Some(sv), Some(ev), ivl).unwrap();
+        let ed = mgr
+            .insert_edge_definition(crate::topology::proto_topology::EdgeDefinition::new(
+                Some(ch),
+                ivl,
+                TestHandle(face_idx, ClassObjectKind::Face),
+                TestHandle(face_idx + 1000, ClassObjectKind::Face),
+                1e-5,
+                None,
+                None,
+                Some(pe),
+            ))
+            .unwrap();
+        mgr.add_edge_definition(k, brep, pe, ed).unwrap();
+        mgr.add_proto_edge(pe);
+        mgr.proto_vertex_mut(sv).unwrap().add_proto_edge(pe);
+        mgr.proto_vertex_mut(ev).unwrap().add_proto_edge(pe);
+        pe
+    }
+
+    #[test]
+    fn split_proto_edge_pairs_spatial_matches_naive_including_shared_pv_fold_and_splits() {
+        let k = Kernel::default();
+        let dummy = TestHandle(0, ClassObjectKind::Other);
+        let empty = crate::topology::Brep::new();
+        let mut mgr_spatial = ProtoTopologyManager::new(
+            &k,
+            (dummy, &empty),
+            (dummy, &empty),
+            dummy,
+            1e-5,
+            1e-3,
+            -1.0,
+        )
+        .unwrap();
+        let mut brep_spatial = MiniProtoBrep::default();
+
+        // 20 spaced horizontal lines (exceeding PE_SPATIAL_THRESHOLD = 16).
+        for i in 0..20usize {
+            let y = i as f64 * 10.0;
+            add_line_proto_edge(
+                &k,
+                &mut brep_spatial,
+                &mut mgr_spatial,
+                Point3::new(0.0, y, 0.0),
+                Point3::new(10.0, y, 0.0),
+                None,
+                None,
+                i,
+            );
+        }
+        // Two crossing vertical lines intersecting y = 0, 10, 20, 30 -> multiple splits & children.
+        add_line_proto_edge(
+            &k,
+            &mut brep_spatial,
+            &mut mgr_spatial,
+            Point3::new(3.0, -1.0, 0.0),
+            Point3::new(3.0, 35.0, 0.0),
+            None,
+            None,
+            100,
+        );
+        add_line_proto_edge(
+            &k,
+            &mut brep_spatial,
+            &mut mgr_spatial,
+            Point3::new(7.0, -1.0, 0.0),
+            Point3::new(7.0, 35.0, 0.0),
+            None,
+            None,
+            101,
+        );
+        // Shared-PV folded copy: two lines leaving `shared_pv` along +X (one a copy of half the other).
+        let shared_pv = mgr_spatial
+            .new_proto_vertex(Point3::new(300.0, 0.0, 0.0), 1e-5)
+            .unwrap();
+        mgr_spatial.add_proto_vertex(shared_pv);
+        add_line_proto_edge(
+            &k,
+            &mut brep_spatial,
+            &mut mgr_spatial,
+            Point3::new(300.0, 0.0, 0.0),
+            Point3::new(310.0, 0.0, 0.0),
+            Some(shared_pv),
+            None,
+            200,
+        );
+        add_line_proto_edge(
+            &k,
+            &mut brep_spatial,
+            &mut mgr_spatial,
+            Point3::new(300.0, 0.0, 0.0),
+            Point3::new(305.0, 0.0, 0.0),
+            Some(shared_pv),
+            None,
+            201,
+        );
+        assert!(mgr_spatial.proto_edges().len() > PE_SPATIAL_THRESHOLD);
+
+        let mut mgr_naive = mgr_spatial.clone();
+        let mut brep_naive = brep_spatial.clone();
+
+        k.work_counters.reset();
+        let (del_spatial, _) =
+            split_proto_edge_pairs(&k, &mut brep_spatial, &mut mgr_spatial).unwrap();
+        let xsects_spatial = k.work_counters.proto_edge_intersections();
+
+        // Naive O(N^2) reference loop.
+        k.work_counters.reset();
+        let mut del_naive = Vec::new();
+        let mut ii = 0usize;
+        while ii < mgr_naive.proto_edges().len() {
+            let pe1 = mgr_naive.proto_edges()[ii];
+            let mut jj = ii + 1;
+            while jj < mgr_naive.proto_edges().len() {
+                if mgr_naive.proto_edge(pe1).is_none() {
+                    break;
+                }
+                let pe2 = mgr_naive.proto_edges()[jj];
+                let d = mgr_naive
+                    .split_intersecting_proto_edges(&k, &mut brep_naive, pe1, pe2)
+                    .unwrap();
+                del_naive.extend(d);
+                if mgr_naive.proto_edge(pe1).is_none() {
+                    break;
+                }
+                if mgr_naive.proto_edge(pe2).is_some() {
+                    jj += 1;
+                }
+            }
+            if mgr_naive.proto_edge(pe1).is_some() {
+                ii += 1;
+            }
+        }
+        let xsects_naive = k.work_counters.proto_edge_intersections();
+
+        assert_eq!(xsects_spatial, xsects_naive);
+        assert_eq!(del_spatial.len(), del_naive.len());
+        assert_eq!(
+            mgr_spatial.proto_edges().len(),
+            mgr_naive.proto_edges().len()
+        );
+        assert_eq!(
+            mgr_spatial.proto_vertices().len(),
+            mgr_naive.proto_vertices().len()
+        );
+        let summary = |m: &ProtoTopologyManager<TestHandle>| -> Vec<_> {
+            m.proto_edges()
+                .iter()
+                .map(|&pe| {
+                    let e = m.proto_edge(pe).unwrap();
+                    let iv = e.xsect_interval();
+                    (
+                        pe,
+                        e.start_proto_vertex(),
+                        e.end_proto_vertex(),
+                        iv.min().to_bits(),
+                        iv.max().to_bits(),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(summary(&mgr_spatial), summary(&mgr_naive));
+    }
+
+    #[test]
+    fn remove_coincident_proto_vertices_hoists_edged_and_prunes_edgeless() {
+        let k = Kernel::default();
+        let dummy = TestHandle(0, ClassObjectKind::Other);
+        let empty = crate::topology::Brep::new();
+        let mut mgr_fast = ProtoTopologyManager::new(
+            &k,
+            (dummy, &empty),
+            (dummy, &empty),
+            dummy,
+            1e-5,
+            1e-3,
+            -1.0,
+        )
+        .unwrap();
+        let mut brep = MiniProtoBrep::default();
+
+        // 24 spaced PEs (exceeding PE_SPATIAL_THRESHOLD = 16) with 48 edged end PVs.
+        for i in 0..24usize {
+            let y = i as f64 * 10.0;
+            add_line_proto_edge(
+                &k,
+                &mut brep,
+                &mut mgr_fast,
+                Point3::new(0.0, y, 0.0),
+                Point3::new(10.0, y, 0.0),
+                None,
+                None,
+                i,
+            );
+        }
+        // Two edge-less PVs lying on PE 3 (y=30) and PE 19 (y=190): must be removed.
+        let on_pe3 = mgr_fast
+            .new_proto_vertex(Point3::new(5.0, 30.0, 0.0), 1e-5)
+            .unwrap();
+        let on_pe19 = mgr_fast
+            .new_proto_vertex(Point3::new(2.5, 190.0, 0.0), 1e-5)
+            .unwrap();
+        // Two distant finite edge-less PVs: must stay with 0 point solves.
+        let far_a = mgr_fast
+            .new_proto_vertex(Point3::new(500.0, 500.0, 0.0), 1e-5)
+            .unwrap();
+        let far_b = mgr_fast
+            .new_proto_vertex(Point3::new(-200.0, 50.0, 0.0), 1e-5)
+            .unwrap();
+        for pv in [on_pe3, on_pe19, far_a, far_b] {
+            mgr_fast.add_proto_vertex(pv);
+        }
+        let mut mgr_naive = mgr_fast.clone();
+
+        k.work_counters.reset();
+        remove_coincident_proto_vertices(&k, &brep, &mut mgr_fast, &PeBoxCache::new()).unwrap();
+        let fast_solves = k.work_counters.proto_vertex_point_solves();
+
+        // Naive O(V * E) reference.
+        let pes = mgr_naive.proto_edges().to_vec();
+        let mut ii = mgr_naive.proto_vertices().len();
+        while ii > 0 {
+            let pv = mgr_naive.proto_vertices()[ii - 1];
+            for &pe in &pes {
+                let removed = ignore_soft(
+                    mgr_naive.remove_coincident_no_edge_proto_vertex(&k, &brep, pe, pv),
+                )
+                .unwrap()
+                .unwrap_or(false);
+                if removed {
+                    break;
+                }
+            }
+            ii -= 1;
+        }
+
+        assert_eq!(mgr_fast.proto_vertices(), mgr_naive.proto_vertices());
+        assert!(!mgr_fast.proto_vertices().contains(&on_pe3));
+        assert!(!mgr_fast.proto_vertices().contains(&on_pe19));
+        assert!(mgr_fast.proto_vertices().contains(&far_a));
+        assert!(mgr_fast.proto_vertices().contains(&far_b));
+        // Only the 2 coincident edge-less PVs hit a candidate PE box (0 solves for all 48 edged
+        // PVs and 0 solves for both distant edge-less PVs).
+        assert_eq!(fast_solves, 2);
+
+        // Non-finite edge-less PV falls back to the full PE list and matches naive behavior
+        // identically without panicking.
+        let nan_pv_fast = mgr_fast
+            .new_proto_vertex(Point3::new(f64::NAN, 0.0, 0.0), 1e-5)
+            .unwrap();
+        mgr_fast.add_proto_vertex(nan_pv_fast);
+        let mut mgr_nan_naive = mgr_fast.clone();
+        remove_coincident_proto_vertices(&k, &brep, &mut mgr_fast, &PeBoxCache::new()).unwrap();
+        let pes_nan = mgr_nan_naive.proto_edges().to_vec();
+        let mut jj = mgr_nan_naive.proto_vertices().len();
+        while jj > 0 {
+            let pv = mgr_nan_naive.proto_vertices()[jj - 1];
+            for &pe in &pes_nan {
+                let removed = ignore_soft(
+                    mgr_nan_naive.remove_coincident_no_edge_proto_vertex(&k, &brep, pe, pv),
+                )
+                .unwrap()
+                .unwrap_or(false);
+                if removed {
+                    break;
+                }
+            }
+            jj -= 1;
+        }
+        assert_eq!(mgr_fast.proto_vertices(), mgr_nan_naive.proto_vertices());
     }
 }
