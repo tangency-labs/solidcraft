@@ -54,7 +54,7 @@ impl SurfaceSheet {
     /// as a fold decides it ([`Self::fold_side`]): the side `fixed` lies on, else the side with
     /// more of the sheet joined to it.
     pub(crate) fn jog_side(&self, a: Vec3, b: Vec3, step: JogStep<'_>, fixed: Option<Vec3>) -> Result<FoldSide> {
-        self.fold_side(a, b, step.angle, step.radius, "start", step.flip, fixed)
+        self.fold_side(a, b, step.angle, step.radius, "start", step.flip, fixed, false)
     }
 
     /// A jog along the line from `a` to `b` (the body's coordinates) on a face of one of the
@@ -151,7 +151,7 @@ impl SurfaceSheet {
         let (a2, b2) = (at.point(on(start)), at.point(on(start + along * length)));
         // The wall's side stays: a point on it decides, as a fold's fixed point does.
         let keep = at.point(on(from + into * (wall / 2.0)));
-        let wall_stays = self.fold_side(a2, b2, angle, radius, "start", !flip, Some(keep))?;
+        let wall_stays = self.fold_side(a2, b2, angle, radius, "start", !flip, Some(keep), false)?;
         let joints = self.sheet.joints.len();
         let before = self.clone();
         let second = self.add_fold(a2, b2, angle, radius, "start", !flip, wall_stays)?;
