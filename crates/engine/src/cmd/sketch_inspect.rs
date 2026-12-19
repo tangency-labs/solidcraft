@@ -393,8 +393,8 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
                     items.push((format!("{}:face{f}", b.name), found));
                 }
             } else {
-                for f in 0..b.body.face_count().min(100_000) {
-                    let found = crate::kernel::face_min_radius(&b.body, f)?;
+                let readings = (0..b.body.face_count().min(100_000)).map(|f| crate::kernel::face_min_radius(&b.body, f));
+                for (f, found) in listed_radii(readings).into_iter().enumerate() {
                     items.push((format!("{}:face{f}", b.name), found));
                 }
             }
@@ -403,6 +403,13 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
     let overall = items.iter().filter_map(|i| i.1).min_by(|a, b| a.0.total_cmp(&b.0));
     let items = items.into_iter().map(|(item, x)| RadiusItem { item, min_radius: x.map(|x| x.0), at: x.map(|x| x.1.into()) }).collect();
     reply(cmd, MinimumRadii { items, min_radius: overall.map(|o| o.0), at: overall.map(|o| o.1.into()), param_warnings: Vec::new() })
+}
+
+/// Each face's exact smallest radius for the listing, in face order. A face whose exact reading
+/// the kernel refuses (a surface it cannot read, trims it cannot rebuild) gets no radius, and the
+/// other faces are still listed: one face never fails the reply, and no radius is guessed.
+fn listed_radii<E>(readings: impl IntoIterator<Item = std::result::Result<Option<(f64, Vec3)>, E>>) -> Vec<Option<(f64, Vec3)>> {
+    readings.into_iter().map(|reading| reading.ok().flatten()).collect()
 }
 
 /// How far from a face a pick of it may be at least (mm), as far as the mesh pick reached.

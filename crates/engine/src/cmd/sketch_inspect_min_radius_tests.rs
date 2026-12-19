@@ -12,7 +12,7 @@ use serde_json::json;
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
 
-use super::{TRIANGLES_READ, face_min_radius};
+use super::{TRIANGLES_READ, face_min_radius, listed_radii};
 use crate::Session;
 
 thread_local! {
@@ -309,6 +309,15 @@ fn a_rounds_radius_is_its_definitions() {
     s.execute("solid.fillet", &json!({"edges": [[70, -8, 20]], "radius": 1})).unwrap();
     let r = s.execute("inspect.minimum_radius", &json!({})).unwrap();
     assert!(r["min_radius"].as_f64().is_some_and(|x| (x - 1.0).abs() < 1e-9), "{r}");
+}
+
+/// In the listing, a face whose exact reading is refused gets no radius and the faces after it
+/// are still listed, each with its own reading: one face never fails the reply.
+#[test]
+fn a_refused_face_in_the_listing_leaves_the_others_listed() {
+    let readings: [Result<Option<(f64, Vec3)>, &str>; 4] =
+        [Ok(Some((2.0, Vec3::ZERO))), Err("a surface the kernel cannot read"), Ok(None), Ok(Some((0.5, Vec3::new(1.0, 2.0, 3.0))))];
+    assert_eq!(listed_radii(readings), vec![Some((2.0, Vec3::ZERO)), None, None, Some((0.5, Vec3::new(1.0, 2.0, 3.0)))]);
 }
 
 /// A box cap is planar (both principal curvatures zero), hence has no finite radius.
