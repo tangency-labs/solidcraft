@@ -274,10 +274,10 @@ fn min_of(teeth: &[(Vec3, f64, Vec3)]) -> Option<(f64, Vec3)> {
     teeth.iter().filter(|t| t.1.abs() > 1e-9).max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).map(|t| (1.0 / t.1.abs(), t.0))
 }
 
-/// The facet nearest `at` of a mesh body `shown` takes, within 1 mm: (body index, facet). A mesh
+/// The facet nearest `at` of a mesh body `shown` takes, within 1 mm: (distance, body index, facet). A mesh
 /// body has no exact faces, so its facets answer ([`super::mesh::nearest_facet`]); a B-rep body is
 /// never taken here, its faces are found exactly.
-fn mesh_facet_at(st: &solidcraft_doc::ModelState, at: Vec3, shown: impl Fn(&solidcraft_doc::ModelBody) -> bool) -> Option<(usize, u32)> {
+fn mesh_facet_at(st: &solidcraft_doc::ModelState, at: Vec3, shown: impl Fn(&solidcraft_doc::ModelBody) -> bool) -> Option<(f64, usize, u32)> {
     let mut best: Option<(f64, usize, u32)> = None;
     for (bi, b) in st.bodies.iter().enumerate().filter(|(_, b)| shown(b)) {
         let Some((f, d)) = super::mesh::nearest_facet(b, at) else { continue };
@@ -285,7 +285,7 @@ fn mesh_facet_at(st: &solidcraft_doc::ModelState, at: Vec3, shown: impl Fn(&soli
             best = Some((d, bi, f));
         }
     }
-    best.filter(|b| b.0 < 1.0).map(|b| (b.1, b.2))
+    best.filter(|b| b.0 < PICK_REACH)
 }
 
 #[cfg(test)]
@@ -315,39 +315,19 @@ thread_local! {
     static TRIANGLES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Smallest radius of curvature over each of the `count` faces numbered from `first` of a mesh,
-/// from the turn of the vertex normals along each triangle side: (radius, where), one entry a face.
-///
-/// One pass over the triangles serves every face, instead of one pass a face (#28127). The result
-/// is the same as scanning the mesh once for each face: a face's entry is updated only by its own
-/// triangles (those whose `tri_face` is that face), still in triangle order and with the same sums,
-/// so each face keeps the same smallest radius, and the first of equal ones, bit for bit.
+/// Test adapter retains the scan-count checks while the maths lives in solidcore.
+#[cfg(test)]
 fn face_min_radius(m: &solidcraft_geom::Mesh, first: u32, count: u32) -> Vec<Option<(f64, Vec3)>> {
-    let mut found: Vec<Option<(f64, Vec3)>> = vec![None; count as usize];
-    // A triangle without a `tri_face` entry is on no face, as `zip` leaves it out.
-    for (t, face) in m.triangles.iter().zip(&m.tri_face) {
-        #[cfg(test)]
-        TRIANGLES_READ.with(|n| n.set(n.get() + 1));
-        let Some(best) = face.checked_sub(first).and_then(|i| found.get_mut(i as usize)) else {
-            continue;
-        };
-        for k in 0..3 {
-            let (i, j) = (t[k] as usize, t[(k + 1) % 3] as usize);
-            let (Some(pi), Some(pj), Some(ni), Some(nj)) = (m.positions.get(i), m.positions.get(j), m.normals.get(i), m.normals.get(j)) else {
-                continue;
-            };
-            let d = *pj - *pi;
-            let dd = d.dot(d);
-            if dd < 1e-18 {
-                continue;
-            }
-            let kappa = ((*nj - *ni).dot(d) / dd).abs();
-            if kappa > 1e-6 && best.is_none_or(|b| 1.0 / kappa < b.0) {
-                *best = Some((1.0 / kappa, (*pi + *pj) * 0.5));
-            }
-        }
+    let triangles = m.triangles.iter().zip(&m.tri_face).inspect(|_| TRIANGLES_READ.with(|n| n.set(n.get() + 1)));
+    cad_geom::mesh_radius::face_min_radius(&m.positions, &m.normals, triangles, first, count)
+}
+
+/// Normal-turn estimates for imported mesh bodies only. A B-rep must use its exact surfaces.
+fn mesh_body_minimum_radii(b: &solidcraft_doc::ModelBody, face: Option<u32>) -> Result<Vec<Option<(f64, cad_values::Vec3)>>> {
+    if !b.body.is_mesh() {
+        return Err(bad("inspect.minimum_radius", "select a mesh body"));
     }
-    found
+    Ok(cad_geom::mesh_radius::mesh_minimum_radii(&b.mesh(), face, 100_000))
 }
 
 fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
@@ -384,31 +364,37 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
         let item = format!("face@{},{},{}", at.x, at.y, at.z);
         // A B-rep face's from its exact surface (#32050); a mesh body has only its mesh. A pick
         // reaches as far as the mesh's did: 1 mm, or the body's pick tolerance where larger.
-        if let Some((body, f)) = face_within(s, &world, *at, PICK_REACH).filter(|(b, _)| !b.body.is_mesh()) {
-            items.push((item, exact_or_mesh(crate::kernel::face_min_radius(&body.body, f), || mesh_face_radius(&body.mesh(), f))));
-            continue;
+        let mut nearest = None;
+        for body in world.bodies.iter().filter(|b| s.body_visible(&b.name) && !b.body.is_mesh()) {
+            let reach = solidcraft_doc::appearance::pick_tolerance(body).max(PICK_REACH);
+            for (f, distance) in body.body.faces_within(*at, reach)? {
+                if nearest.is_none_or(|(d, _, _)| distance < d) {
+                    nearest = Some((distance, body, f));
+                }
+            }
         }
-        let (bi, f) = mesh_facet_at(&world, *at, |b| s.body_visible(&b.name) && b.body.is_mesh()).ok_or_else(|| bad(cmd, "no face there"))?;
-        let m = world.bodies.get(bi).map(|b| b.mesh()).ok_or_else(|| bad(cmd, "body"))?;
-        items.push((item, face_min_radius(&m, f, 1).into_iter().next().flatten()));
+        // Imported mesh facets compete on distance; B-rep distances and radii stay exact.
+        let mesh = mesh_facet_at(&world, *at, |b| s.body_visible(&b.name) && b.body.is_mesh());
+        if let Some((_, bi, f)) = mesh.filter(|(d, _, _)| nearest.is_none_or(|(bd, _, _)| *d < bd)) {
+            let body = world.bodies.get(bi).ok_or_else(|| bad(cmd, "body"))?;
+            items.push((item, mesh_body_minimum_radii(body, Some(f))?.into_iter().next().flatten()));
+        } else if let Some((_, body, f)) = nearest {
+            items.push((item, crate::kernel::face_min_radius(&body.body, f)?));
+        } else {
+            return Err(bad(cmd, "no face there"));
+        }
     }
     if items.is_empty() {
         // Every face of every body: a B-rep body's from each face's exact surface, a mesh body's
         // in one pass over its mesh.
         for b in world.bodies.iter().filter(|b| s.body_visible(&b.name)) {
             if b.body.is_mesh() {
-                let m = b.mesh();
-                let n = m.tri_face.iter().copied().max().map(|x| x + 1).unwrap_or(0);
-                for (f, found) in face_min_radius(&m, 0, n.min(100_000)).into_iter().enumerate() {
+                for (f, found) in mesh_body_minimum_radii(b, None)?.into_iter().enumerate() {
                     items.push((format!("{}:face{f}", b.name), found));
                 }
             } else {
-                // A face the exact reading refuses keeps its mesh reading, so one face never ends
-                // the listing; the mesh is read only for such a face, once per body.
-                let mut mesh = None;
                 for f in 0..b.body.face_count().min(100_000) {
-                    let found =
-                        exact_or_mesh(crate::kernel::face_min_radius(&b.body, f), || mesh_face_radius(mesh.get_or_insert_with(|| b.mesh()), f));
+                    let found = crate::kernel::face_min_radius(&b.body, f)?;
                     items.push((format!("{}:face{f}", b.name), found));
                 }
             }
@@ -421,18 +407,6 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// How far from a face a pick of it may be at least (mm), as far as the mesh pick reached.
 const PICK_REACH: f64 = 1.0;
-
-/// A face's exact smallest radius found, or its mesh reading where the exact reading is refused
-/// (a surface the kernel cannot read, trims it cannot rebuild): one face never fails the reply.
-fn exact_or_mesh<E>(exact: std::result::Result<Option<(f64, Vec3)>, E>, mesh: impl FnOnce() -> Option<(f64, Vec3)>) -> Option<(f64, Vec3)> {
-    exact.unwrap_or_else(|_| mesh())
-}
-
-/// Face `face`'s smallest radius on the mesh `m` (a face index past `u32` has none).
-fn mesh_face_radius(m: &solidcraft_geom::Mesh, face: usize) -> Option<(f64, Vec3)> {
-    let f = u32::try_from(face).ok()?;
-    face_min_radius(m, f, 1).into_iter().next().flatten()
-}
 
 /// Isocurves each way when the call does not say (`count`), and most faces one call may pick.
 const DEFAULT_ISO_COUNT: usize = 8;
