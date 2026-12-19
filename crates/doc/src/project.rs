@@ -1252,6 +1252,12 @@ fn resolve_uncached(
             }
             Vec::new()
         }
+        LinkSource::Helix { .. } => {
+            let (found, size, _, made) = helix_on_face(st, src)?;
+            source = found;
+            (wires, exact) = joined_wires(vec![(made.curve, made.interval)], size * 1e-6)?;
+            Vec::new()
+        }
         LinkSource::FaceOffset { .. } => {
             let (found, size, offset) = face_offset(st, src)?;
             source = found;
@@ -1729,6 +1735,77 @@ pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64
     let found =
         LinkSource::FaceOffset { body: target.name.clone(), at: q, from: Box::new(from), distance: *distance, tolerance: *tolerance, flip: *flip };
     Ok((found, size, offset))
+}
+
+/// A helix a [`LinkSource::Helix`] gives in `st`: the source as found again (the face's point
+/// moved onto it, the body named), the size of the face's body, the placement solved for the
+/// helix ([`cad_geom::helix::place_helix`]) and its exact curve on its interval. The face is
+/// picked exactly (the B-rep face nearest the point); its extent along its axis is that of its
+/// generator through the point (the face's isoparametric curve along its axis).
+///
+/// # Errors
+/// [`DocError::Invalid`] for a face that is gone or not a cylinder or a cone, a mesh body, the
+/// helix's refusals ([`cad_geom::helix::HelixRefusal`]) and the kernel's.
+pub fn helix_on_face(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64, cad_geom::helix::HelixPlacement, WireCurve)> {
+    use cad_geom::helix::{HelixAsk, HelixEnd as End, HelixInput as Input, RoundSurface};
+    use solidcraft_sketch::{HelixDirection, HelixEnd, HelixInput};
+    let LinkSource::Helix { body, at, helix } = src else {
+        return Err(DocError::Invalid("not a helix".into()));
+    };
+    let lost = |what: &str| DocError::Invalid(format!("{what} no longer exists"));
+    // The B-rep face nearest the point, of the named body or of any solid or surface body.
+    let mut best: Option<(f64, &crate::ModelBody, usize)> = None;
+    for b in st.bodies.iter().filter(|b| !b.body.is_mesh() && (body.is_empty() || b.name == *body)) {
+        if let Some((d, f)) = b.body.nearest_face(*at)
+            && best.is_none_or(|(bd, _, _)| d < bd)
+        {
+            best = Some((d, b, f));
+        }
+    }
+    let (d, target, face) = best.ok_or_else(|| {
+        if st.bodies.iter().any(|b| b.name == *body && b.body.is_mesh()) {
+            DocError::Invalid("a helix needs a face of a solid or surface body, not a mesh".into())
+        } else {
+            lost("the face")
+        }
+    })?;
+    let size = target.body.size().max(1e-9);
+    if d > size * 0.25 {
+        return Err(lost("the face"));
+    }
+    let surface = match crate::kernel::face_surface(&target.body, face) {
+        Some(crate::kernel::FaceSurface::Cylinder { origin, axis, radius }) => RoundSurface::cylinder(origin.into(), axis.vec().into(), radius),
+        Some(crate::kernel::FaceSurface::Cone { apex, axis, half_angle }) => RoundSurface::cone(apex.into(), axis.vec().into(), half_angle),
+        _ => return Err(DocError::Invalid("a helix is wound on a cylindrical or conical face: pick one".into())),
+    };
+    let q = crate::kernel::face_surface(&target.body, face).and_then(|f| f.nearest(*at)).unwrap_or(*at);
+    // The face's extent along its axis: where its generator through the point meets its edges.
+    let generator = crate::kernel::iso_curves(&target.body, face, q, false)?;
+    let (wires, _) = joined_wires(generator, size * 1e-6)?;
+    let points: Vec<[f64; 3]> = wires.iter().flatten().map(|p| (*p).into()).collect();
+    let extent = cad_geom::helix::axial_extent(surface.origin, surface.axis, &points).ok_or_else(|| lost("the face"))?;
+    let end = |e: HelixEnd| match e {
+        HelixEnd::Angle(a) => End::Angle(a),
+        HelixEnd::Point(p) => End::Point(p.into()),
+    };
+    let ask = HelixAsk {
+        surface,
+        extent,
+        input: match helix.input {
+            HelixInput::Turns => Input::Turns,
+            HelixInput::Pitch => Input::Pitch,
+            HelixInput::TurnsAndPitch => Input::TurnsAndPitch,
+        },
+        turns: helix.turns,
+        pitch: helix.pitch,
+        start: end(helix.start),
+        end: end(helix.end),
+        clockwise: helix.direction == HelixDirection::Clockwise,
+    };
+    let placement = cad_geom::helix::place_helix(&ask).map_err(|e| DocError::Invalid(e.to_string()))?;
+    let (curve, interval) = crate::kernel::helix_curve(&placement)?;
+    let found = LinkSource::Helix { body: target.name.clone(), at: q, helix: helix.clone() };
+    Ok((found, size, placement, WireCurve { curve, interval }))
 }
 
 /// Curve `ci` of the solved sketch `ss` as its exact pieces in space, in the order its polyline
@@ -3458,6 +3535,7 @@ pub(crate) fn refresh_sketch_links_with(
         // edge has the name any more no other edge is taken for it: the sketch fails.
         let mut named_edge = None;
         let mut recovered_rim = None;
+        let mut keep_numbered_pick = false;
         if let (Some(name), LinkSource::Edge { body, at }) = (&l.edge_name, &source) {
             let found = locate_named_edge(st, l.kind, body, name, *at);
             if l.kind == LinkKind::Project && relative.is_none() && !found.as_ref().is_some_and(|(_, hit)| hit.verified && hit.on_point) {
@@ -3480,6 +3558,14 @@ pub(crate) fn refresh_sketch_links_with(
                     lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
                     continue;
                 };
+                // Recovery depends on the exact saved point, not the display chord's
+                // nearest point. Keep the old name and its evidence through edits.
+                keep_numbered_pick = l.kind == LinkKind::Project
+                    && relative.is_none()
+                    && st
+                        .body(&body)
+                        .and_then(|b| crate::name_lookup::recover_numbered_projected_edge(b, name, *at))
+                        .is_some_and(|saved| saved.edge == hit.edge);
                 warn.extend(hit.note(name).map(|note| format!("projected {note}")));
                 named_edge = Some((body, hit.edge, *at, hit.verified && hit.on_point));
             }
@@ -3620,7 +3706,7 @@ pub(crate) fn refresh_sketch_links_with(
                 });
                 let read_into = |sk: &mut Sketch, r: &Resolved, warn: &mut Vec<String>, renew: bool| {
                     // Retain the arc's saved pick. The resolved point is on the display polyline.
-                    if saved_arc.is_none() {
+                    if saved_arc.is_none() && !keep_numbered_pick {
                         sk.set_link_source(&l.id, r.source.clone());
                     }
                     if let Err(e) = sk.set_link_wires(&l.id, &r.wires).and_then(|()| sk.set_link_wire_curves(&l.id, &r.exact)) {

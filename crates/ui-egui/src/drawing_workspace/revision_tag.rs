@@ -108,8 +108,10 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
     let rows = crate::drawing_revision_tag_tool_panel::Rows { note: &note, typed, lost, refused: refused.as_deref() };
     let answer = crate::drawing_revision_tag_tool_panel::card(app, ctx, tag.is_none(), rows);
     app.drawing_workspace.revision_tag = Some(draft);
-    // Finish, Cancel, Escape or the close button; OK saves what changed.
-    let (close, save) = (answer == Some(Action::Cancel), answer == Some(Action::Ok));
+    // Cancel, Escape or the close button; while placing, Finish too (Ok: each tag was made at its
+    // click). A placed tag's OK saves what changed.
+    let finished = tag.is_none() && answer == Some(Action::Ok);
+    let (close, save) = (answer == Some(Action::Cancel) || finished, answer == Some(Action::Ok));
     if close {
         close_panel(app);
         return;

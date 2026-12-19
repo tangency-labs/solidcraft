@@ -92,7 +92,7 @@ pub struct Row<'a> {
     pub tip: Option<&'a str>,
     /// Component rows: is it the active one?
     pub radio: Option<bool>,
-    /// Trailing badges: "lock", "pin".
+    /// Trailing badges: "lock", "pin", "free".
     pub badges: &'a [&'a str],
     /// A button right after the name: (icon, tooltip label), e.g. a feature's profile sketch.
     pub action: Option<(&'a str, &'a str)>,
@@ -604,7 +604,17 @@ pub(crate) fn tree_row_with_badges(
         }
         (Some(t), _) => resp.backing_on_hover_text(t),
         // It names the feature itself, so a name cut short is said there.
-        (None, _) if let Some(status) = row.status_tip => resp.backing_on_hover_status(status),
+        (None, _) if let Some(status) = row.status_tip => match row.eye_note {
+            Some(note) => {
+                let mut status = status.clone();
+                if !status.tail.is_empty() {
+                    status.tail.push('\n');
+                }
+                status.tail.push_str(note);
+                resp.backing_on_hover_status(&status)
+            }
+            None => resp.backing_on_hover_status(status),
+        },
         (None, Some(state)) if elided => resp.backing_on_hover_text(format!("{label_display}\n{state}")),
         (None, Some(state)) => resp.backing_on_hover_text(state),
         (None, None) if !row.secondary.is_empty() || !row.count.is_empty() => {

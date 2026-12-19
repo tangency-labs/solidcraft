@@ -1557,6 +1557,33 @@ pub fn perspective_fov(p: &Prefs) -> f64 {
     if accepted::perspective_fov(p) { p.perspective_fov } else { PERSPECTIVE_FOV }
 }
 
+/// Length unit for the viewport grid anchor at level `0` (one unit of that measure).
+pub fn grid_length_unit(p: &Prefs, doc_units: &str) -> &'static str {
+    let pick = |units: &str| {
+        let (_, name) = unit_scale(units);
+        UNITS.iter().copied().find(|u| *u == name).unwrap_or("mm")
+    };
+    if p.grid_match_design_unit { pick(doc_units) } else { pick(&p.grid_units) }
+}
+
+/// Level-`0` grid spacing in millimetres from Design grid preferences and the open design's units.
+pub fn grid_base_unit_mm(p: &Prefs, doc_units: &str) -> f64 {
+    let (per_mm, _) = unit_scale(grid_length_unit(p, doc_units));
+    if per_mm > 0.0 { 1.0 / per_mm } else { 1.0 }
+}
+
+/// The nested viewport grid ladder from Design preferences, with hostile values clamped.
+pub fn grid_ladder(p: &Prefs, doc_units: &str) -> solidcraft_viewport::grid::GridLadder {
+    let base = grid_base_unit_mm(p, doc_units);
+    let radix = if accepted::grid_subdivisions(p) { p.grid_subdivisions } else { 10 };
+    solidcraft_viewport::grid::GridLadder::sanitized(base, radix)
+}
+
+/// Draw and snap the viewport grid with the user's Design grid settings.
+pub fn grid_draw_context(p: &Prefs, doc_units: &str, viewport_height_px: f64) -> solidcraft_engine::view::GridDrawContext {
+    solidcraft_engine::view::GridDrawContext { ladder: grid_ladder(p, doc_units), viewport_height_px }
+}
+
 /// The factor a sketch dimension's text is scaled by: the preference, or 1 when a saved value is
 /// outside the accepted range (a hand edit). Applies in the open sketch and to Show Dimensions.
 pub fn dimension_text_scale(p: &Prefs) -> f32 {
@@ -1694,6 +1721,9 @@ macro_rules! preference_settings {
     (@control $app:ident, $ui:ident, $field:ident, check($label:literal $(, $help:literal)?)) => {
         ui_kit::checkbox($ui, solidcraft_ui_text::tr_label($label), &mut $app.preferences.$field)
             $(.backing_on_hover_text(solidcraft_ui_text::tr_label($help)))?
+    };
+    (@control $app:ident, $ui:ident, $field:ident, check_label_help($label:literal, $help:literal)) => {
+        ui_kit::checkbox($ui, solidcraft_ui_text::tr_label($label), &mut $app.preferences.$field).backing_on_hover_text(tr!($app, $help))
     };
     (@control $app:ident, $ui:ident, $field:ident, check_tr($label:literal)) => {
         ui_kit::checkbox($ui, tr!($label), &mut $app.preferences.$field)
@@ -2335,7 +2365,7 @@ fn follow_row(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui.horizontal_wrapped(|ui| {
         ui.add_enabled_ui(FOLLOW_AVAILABLE, |ui| {
             let mut on = !path.is_empty();
-            let check = ui_kit::checkbox(ui, tr!(app, "prefs.theme_follow"), &mut on);
+            let check = ui_kit::checkbox(ui, tr!(app, "prefs.theme_follow"), &mut on).backing_on_hover_text(tr!(app, "prefs.theme_follow_note"));
             crate::scenario::publish_target("prefs:theme_follow_toggle", check.rect);
             if check.changed() {
                 if on {
@@ -4995,6 +5025,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
         }
         usable
     });
+    if !UNITS.contains(&p.grid_units.as_str()) {
+        p.grid_units = Prefs::default().grid_units;
+    }
     p
 }
 
@@ -5378,6 +5411,14 @@ fn prepare_preferences(
     if p.get("mass_unit").is_some() && !mass_units().contains(&new.mass_unit.as_str()) {
         return Err(format!("`mass_unit` must be one of {}", mass_units().join(", ")));
     }
+    // `migrate` rewrites an unknown saved grid unit, and drawing falls back when the step is
+    // outside 2…1000. A unit or step asked for is refused before that rewrite.
+    if p.get("grid_units").is_some() && !UNITS.contains(&new.grid_units.as_str()) {
+        return Err(format!("`grid_units` must be one of {}", UNITS.join(", ")));
+    }
+    if p.get("grid_subdivisions").is_some() && !accepted::grid_subdivisions(&new) {
+        return Err("`grid_subdivisions` must be 2…1000".into());
+    }
     let new = migrate(new);
     crate::plugins::host_limits(&new)
         .validate()
@@ -5665,6 +5706,21 @@ pub(crate) fn reveal_preference(h: &mut crate::scenario::Harness, handle: &str) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_requested_grid_unit_or_subdivision_is_refused() {
+        let app = crate::SolveApp::new(Default::default(), Default::default());
+        let base = super::Prefs::default();
+        let units = super::prepare_preferences(&app, &base, None, &json!({"grid_units": "bogus"}));
+        assert!(units.as_ref().is_err_and(|e| e.contains("`grid_units` must be one of")), "{units:?}");
+        let fine = super::prepare_preferences(&app, &base, None, &json!({"grid_subdivisions": 1}));
+        assert!(fine.as_ref().is_err_and(|e| e.contains("`grid_subdivisions` must be 2…1000")), "{fine:?}");
+        let coarse = super::prepare_preferences(&app, &base, None, &json!({"grid_subdivisions": 1001}));
+        assert!(coarse.as_ref().is_err_and(|e| e.contains("`grid_subdivisions` must be 2…1000")), "{coarse:?}");
+        let ok = super::prepare_preferences(&app, &base, None, &json!({"grid_units": "cm", "grid_subdivisions": 2})).unwrap();
+        assert_eq!(ok.grid_units, "cm");
+        assert_eq!(ok.grid_subdivisions, 2);
+    }
+
     fn host_page(page: &prefs_window::Page<SolveApp>) -> &prefs_window::HostPage<SolveApp> {
         match page {
             prefs_window::Page::Host(page) => page,
@@ -8888,14 +8944,19 @@ mod tests {
     }
 
     #[test]
-    fn pen_card_says_the_desktop_reads_no_pens_until_one_is_heard() {
+    fn pen_card_asks_for_a_pen_until_one_is_heard() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.call("ui.prefs", json!({"language": "en"}));
         open_at(&mut h.app, PAGE_PEN);
         h.frames(4);
+        // A desktop build with no pen reader says so.
         assert!(h.widget("This build doesn't read pens yet. The web app does.").is_some());
-        assert!(h.widget("Touch the view with a pen to see what it can do.").is_none());
+        h.app.desktop_pen_reader = true;
+        h.frames(4);
+        assert!(h.widget("This build doesn't read pens yet. The web app does.").is_none());
+        let asks = "Touch the view with a pen to see what it can do. Some systems report a pen as a finger, and then it doesn't show up here.";
+        assert!(h.widget(asks).is_some());
         let mut frame = crate::input_sources::PointerFrame::default();
         frame.push(crate::input_sources::PointerEvent {
             buttons: 1,
@@ -8911,7 +8972,7 @@ mod tests {
         });
         h.app.pointers.begin_frame(frame, &[]);
         h.frames(4);
-        assert!(h.widget("This build doesn't read pens yet. The web app does.").is_none());
+        assert!(h.widget(asks).is_none());
         assert!(h.widget("In use").is_some());
     }
 
@@ -16737,6 +16798,139 @@ mod settings_search_tests {
                 let target = crate::scenario::rect_of(handle).unwrap();
                 assert!(page.contains_rect(target), "{query} reveals the real control: page={page:?}, target={target:?}");
             }
+        }
+    }
+
+    /// The settings of each Preferences page that have no help yet: `(page, row or control name)`.
+    /// A checkbox is never listed. The list only shrinks: give a row its help (`settings_row_help`,
+    /// or a tooltip on its control) and take it out (#32429).
+    const ROWS_WITHOUT_HELP: &[(usize, &str)] = &[
+        (0, "Interface language"),
+        (0, "On startup"),
+        (0, "Profile name"),
+        (1, "(no name)"),
+        (1, "Accent"),
+        (1, "Click to edit color"),
+        (1, "Font"),
+        (1, "Hover edge width"),
+        (1, "Interface scale"),
+        (3, "Field of view"),
+        (3, "Ground shadow style"),
+        (3, "Joint symbols"),
+        (3, "Visual style"),
+        (4, "Angle decimals"),
+        (4, "Length decimals"),
+        (4, "Mass decimals"),
+        (4, "Origin plane size"),
+        (4, "Sheet color"),
+        (4, "Sheets section"),
+        (4, "Template for new assembly drawings"),
+        (4, "Template for new part drawings"),
+        (4, "True size calibration"),
+        (4, "Weld symbol standard"),
+        (6, "Constraint glyph size"),
+        (6, "Dimension color"),
+        (6, "Dimension text size"),
+        (6, "Largest sketch"),
+        (7, "(no name)"),
+        (7, "Far-axis step"),
+        (8, "Animation speed"),
+        (8, "Arcball sensitivity"),
+        (8, "Home and Fit size"),
+        (8, "Left drag"),
+        (8, "Middle drag"),
+        (8, "Mouse wheel zoom speed"),
+        (8, "Right drag"),
+        (8, "Side button (back) drag"),
+        (8, "Side button (forward) drag"),
+        (9, "Axis 1"),
+        (9, "Axis 2"),
+        (9, "Axis 3"),
+        (9, "Axis 4"),
+        (9, "Axis 5"),
+        (9, "Axis 6"),
+        (9, "Overall speed"),
+        (9, "Port"),
+        (9, "Position"),
+        (10, "Slot 1"),
+        (10, "Slot 2"),
+        (10, "Slot 3"),
+        (10, "Slot 4"),
+        (10, "Slot 5"),
+        (10, "Slot 6"),
+        (10, "Slot 7"),
+        (11, "Ctrl + modifiers"),
+        (11, "Filter commands or keys"),
+        (11, "SolidCraft (default)"),
+        (12, "Changes per message"),
+        (12, "Speed"),
+        (13, "Max plugin fuel"),
+        (13, "Max plugin guest time (ms)"),
+        (13, "Max plugin host calls"),
+        (13, "Max plugin memory (MiB)"),
+        (13, "Search plugins"),
+    ];
+
+    /// Every setting on every Preferences page has help: a tooltip on its control, or the help
+    /// icon beside its row's label. Two Design checkboxes had none in v0.64.0, and a new setting
+    /// could be added without one (#32429).
+    #[test]
+    fn every_preferences_setting_has_a_tooltip() {
+        use egui::accesskit::Role;
+        let mut missing = std::collections::BTreeSet::new();
+        for page in crate::prefs::PAGE_GENERAL..=crate::prefs::PAGE_PRIVACY {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.call("ui.resize", serde_json::json!({"width":1600,"height":9000}));
+            h.app.preferences.language = "en".into();
+            // The plugin limits are folded away by default: unfolded, their fields are read too.
+            h.app.preferences.plugin_limits_expanded = true;
+            crate::prefs::open_at(&mut h.app, page);
+            h.frames(6);
+            let body = crate::scenario::rect_of("prefs:page_body").unwrap();
+            let helped: Vec<String> =
+                solidcraft_ui_registry::rects("dialog:row_help:").into_iter().map(|(name, _)| name["dialog:row_help:".len()..].to_owned()).collect();
+            let rows = solidcraft_ui_registry::rects("dialog:row:");
+            let tree = h.output.accesskit_update.as_ref().unwrap();
+            let mut settings = 0;
+            for (_, node) in &tree.nodes {
+                let role = node.role();
+                if !matches!(
+                    role,
+                    Role::CheckBox | Role::Slider | Role::ComboBox | Role::SpinButton | Role::TextInput | Role::RadioButton | Role::ColorWell
+                ) {
+                    continue;
+                }
+                let Some(bounds) = node.bounds() else { continue };
+                let centre = egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+                // The page's own controls: below the search field, inside the page's column.
+                if centre.y < body.top() || !body.x_range().contains(centre.x) {
+                    continue;
+                }
+                settings += 1;
+                let row =
+                    rows.iter().find(|(_, rect)| rect.contains(centre)).map(|(name, _)| &name["dialog:row:".len()..]).filter(|name| !name.is_empty());
+                if node.description().is_some() || row.is_some_and(|row| helped.iter().any(|name| name == row)) {
+                    continue;
+                }
+                let name = match (role, row) {
+                    (Role::CheckBox, _) | (_, None) => node.label().unwrap_or("(no name)"),
+                    (_, Some(row)) => row,
+                };
+                assert!(role != Role::CheckBox || node.label().is_none(), "page {page}: the checkbox \"{name}\" has no tooltip");
+                missing.insert((page, name.to_owned()));
+            }
+            // A build without usage statistics has only a note on the Privacy page.
+            let none_expected = page == crate::prefs::PAGE_PRIVACY && !cfg!(feature = "usage-stats");
+            assert!(settings > 0 || none_expected, "page {page} drew no settings");
+        }
+        let listed: std::collections::BTreeSet<(usize, String)> = ROWS_WITHOUT_HELP.iter().map(|(page, name)| (*page, (*name).to_owned())).collect();
+        let new: Vec<_> = missing.difference(&listed).collect();
+        assert!(new.is_empty(), "these settings have no tooltip and no help icon (page, name): {new:?}");
+        // What a page shows can differ between systems, so the list is held to the truth on one.
+        if cfg!(target_os = "linux") {
+            let stale: Vec<_> = listed.difference(&missing).collect();
+            assert!(stale.is_empty(), "these have help now; take them out of ROWS_WITHOUT_HELP: {stale:?}");
         }
     }
 

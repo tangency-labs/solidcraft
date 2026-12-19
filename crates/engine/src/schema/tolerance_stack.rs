@@ -1,6 +1,6 @@
 //! Contract and reply types for `inspect.tolerance_stack` in `cmd/tolerance_stack.rs` (#24699).
 
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 
 /// Statistical distribution assumed across a contributor's tolerance band.
@@ -107,8 +107,13 @@ pub struct StackContributorInput {
     /// Process sigma level spanning the tolerance half-width for `normal` contributors (e.g. `3.0`
     /// for `±3σ` / `C_p = 1.0`, `6.0` for Six Sigma; default `3.0`, range `(0, 12]`).
     #[serde(default)]
-    #[schemars(range(min = 0.0, max = 12.0))]
+    #[schemars(schema_with = "sigma_schema")]
     pub sigma_level: Option<f64>,
+}
+
+/// More than 0 and at most 12, as the command takes a sigma: `range` can only say "from 0".
+fn sigma_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": ["number", "null"], "exclusiveMinimum": 0, "maximum": 12})
 }
 
 /// `inspect.tolerance_stack`: 1D worst-case, RSS and Monte Carlo fit/clearance stackup analysis.
@@ -124,7 +129,7 @@ pub struct ToleranceStackParams {
     /// Sigma multiplier for the RSS interval `mean ± rss_sigma · std_dev` (default `3.0`, range
     /// `(0, 12]`).
     #[serde(default)]
-    #[schemars(range(min = 0.0, max = 12.0))]
+    #[schemars(schema_with = "sigma_schema")]
     pub rss_sigma: Option<f64>,
     /// Number of deterministic Monte Carlo trials (1 to 500000, default `10000`).
     #[serde(default)]

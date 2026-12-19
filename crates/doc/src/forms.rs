@@ -641,6 +641,14 @@ mod tests {
         }
         let q = curve.at(0.3).unwrap();
         assert!(q.dist(Vec3::new(0.7, 0.3, 0.0)) > 0.1, "the exact rational curve must not become its endpoint chord");
+        // A distance runs along the arc, over the joint of the two tiles and from either end: 30 and 60 degrees.
+        use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_6};
+        let (near, far) = (Vec3::new(0.75f64.sqrt(), 0.5, 0.0), Vec3::new(0.5, 0.75f64.sqrt(), 0.0));
+        for (distance, from_end, point) in [(FRAC_PI_6, false, near), (FRAC_PI_3, false, far), (FRAC_PI_6, true, far), (FRAC_PI_3, true, near)] {
+            let t = curve.fraction_at_distance(distance, from_end).unwrap().unwrap();
+            assert!(curve.at(t).unwrap().dist(point) < 1e-6, "{distance} from_end={from_end}: {t}");
+        }
+        assert_eq!(curve.fraction_at_distance(FRAC_PI_2 + 0.01, false).unwrap(), None, "the arc is a quarter circle");
         let bounds = curve.bounds();
         for i in 0..=100 {
             let p = curve.at(i as f64 / 100.0).unwrap();

@@ -840,12 +840,54 @@ pub fn create_taper_extrude_along(
     // Sweep copies of the inputs: CreateTaperExtrude consumes the curves.
     let curve_copies = copy_curves_for_consuming_sweep(k, curves)?;
 
+    // Not upstream (#30493): the taper extrusion makes a line's wall a plane and an arc's a
+    // cone only for a profile square to ±Z. Off it, even 1e-6 rad (within the snap below), it
+    // fits B-splines to the walls, whose seams can fail the check (a 2° draft of a rounded
+    // rectangle 1e-4 rad off XY: vertex gaps of 8.4e-5 against 2e-5) or stall a shell of the
+    // result. A drafted profile with any other given normal is moved rigidly to stand square to +Z on
+    // z = 0, extruded there, and the solid moved back: its walls stay the planes and cones
+    // they are on XY.
+    // Only a draft: without one the walls are those of a straight sweep on any plane, and
+    // main's results (a plain extrude on XZ, a blend's sliver and slab extrudes) stay as
+    // they were, to the bit.
+    let given = normal;
+    let off_z = draft_angle_deg != 0.0 && (normal.x != 0.0 || normal.y != 0.0);
     let mut normal = if normal != Vec3::ZERO
         && crate::math::det::hypot(normal.x, normal.y) <= crate::math::EFF_ZERO_RAD
     {
         Vec3::new(0.0, 0.0, normal.z.signum())
     } else {
         normal
+    };
+    let curve_copies = if off_z {
+        match square_to_z(k, curve_copies, given)? {
+            Squared::Moved(curves, frame) => {
+                let mut z = Vec3::new(0.0, 0.0, 1.0);
+                let (brep, refusal) = PrimitiveModel::build_new(k, |pc, model| {
+                    pc.create_taper_extrude_with_refusal(
+                        model,
+                        PrimitiveModel::MAIN,
+                        curves,
+                        height,
+                        draft_angle_deg,
+                        end_caps,
+                        &mut z,
+                        corner,
+                    )
+                })?;
+                if let Some(mut refusal) = refusal {
+                    refusal.corner = frame.transform_point(refusal.corner);
+                    return Ok(TaperExtrude::Refused(refusal));
+                }
+                let mut brep = brep;
+                crate::topology::brep::p5::transform(k, &mut brep, &frame, None, false)?;
+                brep.refresh_cached_topology();
+                return Ok(TaperExtrude::Solid(brep));
+            }
+            Squared::AsGiven(curves) => curves,
+        }
+    } else {
+        curve_copies
     };
     let (mut brep, refusal) = PrimitiveModel::build_new(k, |pc, model| {
         pc.create_taper_extrude_with_refusal(
@@ -865,6 +907,56 @@ pub fn create_taper_extrude_along(
     // (not upstream: the port's cached topology fields, true for the caller)
     brep.refresh_cached_topology();
     Ok(TaperExtrude::Solid(brep))
+}
+
+/// A profile for [`create_taper_extrude_along`], moved square to +Z or as it was given.
+enum Squared {
+    /// The curves moved rigidly so the normal is +Z and the first curve starts at the
+    /// origin, and the placement that moves them (and what is built from them) back.
+    Moved(Vec<Curve>, Axis2Placement),
+    /// Curves one of which has no rigid move of its own
+    /// ([`Curve::transforms_by_itself`]), as they were.
+    AsGiven(Vec<Curve>),
+}
+
+/// `curves` (a profile with the non-zero `normal`) moved rigidly onto z = 0 with `normal`
+/// along +Z, about the first curve's start (#30493). The frame is orthonormal and
+/// right-handed, made from the normal alone (Duff et al., "Building an Orthonormal Basis,
+/// Revisited", 2017: no branch but the sign of z, no transcendental), so the same normal
+/// gives the same frame on every platform.
+///
+/// # Errors
+///
+/// `InvalidInput` for a normal without a usable length; those of [`Curve::ends`] and
+/// [`Curve::transform`].
+fn square_to_z(k: &Kernel, mut curves: Vec<Curve>, normal: Vec3) -> Result<Squared> {
+    if !curves.iter().all(Curve::transforms_by_itself) {
+        return Ok(Squared::AsGiven(curves));
+    }
+    let length = normal.length();
+    if !(length.is_finite() && length > 0.0) {
+        return Err(SolidError::invalid_input(
+            OP_TAPER,
+            "a normal without a usable length",
+        ));
+    }
+    let n = normal / length;
+    let sign = 1f64.copysign(n.z);
+    let a = -1.0 / (sign + n.z);
+    let b = n.x * n.y * a;
+    let x = Vec3::new(1.0 + sign * n.x * n.x * a, sign * b, -sign * n.x);
+    let y = Vec3::new(b, sign + n.y * n.y * a, -n.y);
+    let Some(first) = curves.first() else {
+        return Err(SolidError::invalid_input(OP_TAPER, "no curves"));
+    };
+    let o = first.ends(k)?.start;
+    // Back: q ↦ o + x q.x + y q.y + (x × y) q.z, x × y being n; there: its inverse.
+    let back = Axis2Placement::from_stored(o, x, y);
+    let there = back.invert();
+    for c in &mut curves {
+        c.transform(k, &there, None)?;
+    }
+    Ok(Squared::Moved(curves, back))
 }
 
 /// The solid swept by `curves_to_sweep` along `sweep_dir` over `sweep_dist`,
@@ -1434,6 +1526,93 @@ mod tests {
 
     fn invalid<T>(r: &Result<T>) -> bool {
         matches!(r, Err(SolidError::InvalidInput { .. }))
+    }
+
+    /// #30493: a taper extrusion without a draft takes main's path on any plane, the frame
+    /// change only being for drafted ones: a 2 × 2 square tilted 1e-6 rad (within the snap
+    /// to ±Z), 0.3 rad about x and 0.7 rad about (1, 2, 3), extruded 5 along its normal with
+    /// a 0° draft, has the vertices, to the bit, of the same square built as main builds it
+    /// (the normal snapped to ±Z within `EFF_ZERO_RAD`, no move).
+    #[test]
+    fn an_undrafted_taper_off_xy_is_built_as_on_main_to_the_bit() {
+        let turned = |axis: Vec3, angle: f64| {
+            let n = axis / axis.length();
+            let (s, c) = (det::sin(angle), det::cos(angle));
+            let turn = |p: Vec3| p * c + n.cross(p) * s + n * (n.dot(p) * (1.0 - c));
+            (turn(Vec3::X), turn(Vec3::Y))
+        };
+        let points = |b: &Brep| -> Vec<[u64; 3]> {
+            let mut p: Vec<[u64; 3]> = crate::topology::brep::p1::vertices(b, None)
+                .unwrap()
+                .into_iter()
+                .map(|v| {
+                    let q = crate::topology::vertex::point(b, v).unwrap();
+                    [q.x.to_bits(), q.y.to_bits(), q.z.to_bits()]
+                })
+                .collect();
+            p.sort_unstable();
+            p
+        };
+        for (axis, angle) in [
+            (Vec3::X, 1e-6),
+            (Vec3::X, 0.3),
+            (Vec3::new(1.0, 2.0, 3.0), 0.7),
+        ] {
+            let (u, v) = turned(axis, angle);
+            let o = Point3::new(5.0, -3.0, 2.0);
+            let at = |x: f64, y: f64| o + u * x + v * y;
+            let corners = [at(0.0, 0.0), at(2.0, 0.0), at(2.0, 2.0), at(0.0, 2.0)];
+            let curves: Vec<Curve> = (0..4)
+                .map(|i| {
+                    Curve::from(
+                        api_curves::create_line_segment(corners[i], corners[(i + 1) % 4]).unwrap(),
+                    )
+                })
+                .collect();
+            let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+            let normal = u.cross(v);
+            let mut k = Kernel::default();
+            let TaperExtrude::Solid(got) = create_taper_extrude_along(
+                &mut k,
+                &refs,
+                normal,
+                5.0,
+                0.0,
+                3,
+                OffsetCornerType::LinearExtension,
+            )
+            .unwrap() else {
+                panic!("{angle}: refused")
+            };
+            // Main's path: copies, the snap, the build where the curves are.
+            let mut k_main = Kernel::default();
+            let copies = copy_curves_for_consuming_sweep(&k_main, &refs).unwrap();
+            let mut n = if det::hypot(normal.x, normal.y) <= crate::math::EFF_ZERO_RAD {
+                Vec3::new(0.0, 0.0, normal.z.signum())
+            } else {
+                normal
+            };
+            let (main, refusal) = PrimitiveModel::build_new(&mut k_main, |pc, model| {
+                pc.create_taper_extrude_with_refusal(
+                    model,
+                    PrimitiveModel::MAIN,
+                    copies,
+                    5.0,
+                    0.0,
+                    3,
+                    &mut n,
+                    OffsetCornerType::LinearExtension,
+                )
+            })
+            .unwrap();
+            assert!(refusal.is_none(), "{angle}");
+            assert_eq!(points(&got), points(&main), "{angle}");
+            assert_eq!(
+                (got.face_list().len(), got.edge_list().len()),
+                (main.face_list().len(), main.edge_list().len()),
+                "{angle}"
+            );
+        }
     }
 
     #[test]

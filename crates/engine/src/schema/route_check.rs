@@ -78,6 +78,13 @@ pub struct RouteAnchorParam {
     /// spans can slide. Read only for a route with `lengths`. Default: tied.
     #[serde(default)]
     pub slides: bool,
+    /// A flat cable's face normal at this anchor, as a world direction where the anchor's point
+    /// is read, any length above 0 and not along the route there. It turns with the part. Read
+    /// only on a saved route with a ribbon `section`: the ribbon's face looks this way here, and
+    /// twists evenly to the next anchor that holds it. Default: held elsewhere (a rounded corner
+    /// without one lies flat around its bend).
+    #[serde(default)]
+    pub normal: Option<[f64; 3]>,
 }
 
 /// A planar wall the cable leans on, anchored to a part.
@@ -423,9 +430,82 @@ pub struct RouteChecked {
     /// reported as not checked, never as clear.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub solved_interference: Option<RouteSolvedInterference>,
+    /// With a saved route whose `section` is a ribbon: how the flat cable lies along the route
+    /// as laid along its anchors at every pose the motion reached: each rounded corner's bend
+    /// (edgewise or over its face) and the twist between the anchors that hold its face.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ribbon: Option<RouteRibbon>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// A flat cable along its route over the motion. Its face is held at the anchors with a
+/// `normal`, and at each rounded corner along the whole bend (flat around it without a normal);
+/// between those it twists evenly, the shorter way round.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteRibbon {
+    /// The ribbon's width, mm.
+    pub width_mm: f64,
+    /// The ribbon's thickness, mm.
+    pub thickness_mm: f64,
+    /// Each rounded corner's bend, at the pose it leans most from a flat bend.
+    pub bends: Vec<RouteRibbonBend>,
+    /// The twist between each two neighbouring anchors that hold the face, at the pose it
+    /// twists fastest.
+    pub twists: Vec<RouteRibbonTwist>,
+    /// Whether any corner bends the ribbon edgewise at any pose laid.
+    pub edgewise: bool,
+    /// The fastest twist anywhere at any pose laid, degrees a mm, or `null`: no pose was laid.
+    pub max_deg_per_mm: Option<f64>,
+    /// The poses where the ribbon could not be laid, with why: not checked, never clear.
+    pub unlaid: Vec<RouteRibbonUnlaid>,
+}
+
+/// How one rounded corner bends a flat cable.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteRibbonBend {
+    /// The corner's anchor (0 first).
+    pub anchor: usize,
+    /// The bend's radius, mm.
+    pub radius_mm: f64,
+    /// How far the ribbon's face leans from a flat bend, degrees: 0 bends it over its face (about
+    /// its width), 90 wholly in its own plane.
+    pub edgewise_deg: f64,
+    /// Whether the bend is edgewise: the face leans more than 1 degree from a flat bend, which a
+    /// flat cable takes only by creasing.
+    pub edgewise: bool,
+    /// Whether the radius is under half the ribbon's thickness, which folds it.
+    pub folds: bool,
+    /// The pose where it leans most.
+    pub at_sample: usize,
+}
+
+/// A flat cable's twist between two anchors that hold its face.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteRibbonTwist {
+    /// The anchor it twists from (0 first).
+    pub from_anchor: usize,
+    /// The anchor it twists to.
+    pub to_anchor: usize,
+    /// The twist, degrees, right hand about the direction of travel (from the first anchor to the
+    /// last), in (-180, 180].
+    pub twist_deg: f64,
+    /// The ribbon's length between them, mm.
+    pub length_mm: f64,
+    /// The twist over that length, degrees a mm, unsigned.
+    pub deg_per_mm: f64,
+    /// The pose where it twists fastest.
+    pub at_sample: usize,
+}
+
+/// A pose where a flat cable could not be laid along its route.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteRibbonUnlaid {
+    /// The pose.
+    pub sample: usize,
+    /// Why.
+    pub reason: String,
 }
 
 /// The shape a cable of set lengths takes along the motion: the curve of least bending through

@@ -1544,13 +1544,24 @@ pub fn bezier_spans(knots: &[f64], ctrl: &[[f64; 4]], [a, b]: [f64; 2]) -> Optio
         .then_some(out)
 }
 
-/// A Bézier piece split at its middle (de Casteljau): its two halves.
-pub(crate) fn halves(c: &[Hom]) -> (Vec<Hom>, Vec<Hom>) {
+/// A Bézier piece split at its middle (de Casteljau): its two halves. Each of the degree's levels
+/// halves two coordinates and adds them. The sum rounds once; a half is exact but where it
+/// underflows ([`HALVING_UNDERFLOW`]). Halving before adding keeps the mean of finite
+/// coordinates finite.
+pub fn halves<const N: usize>(c: &[[f64; N]]) -> (Vec<[f64; N]>, Vec<[f64; N]>) {
     split_at(c, 0.5)
 }
 
-/// Split homogeneous Bernstein controls at a parameter on the unit interval.
-pub(crate) fn split_at(c: &[Hom], fraction: f64) -> (Vec<Hom>, Vec<Hom>) {
+/// What one level of [`halves`] can put a coordinate off by where halving underflows, beside
+/// its sum's rounding: each of the two halves loses at most half the smallest positive number,
+/// and a sum that small is exact. A bound on a halved piece adds this once a level.
+pub const HALVING_UNDERFLOW: f64 = f64::from_bits(1);
+
+/// Split Bernstein controls of `N` coordinates at a parameter on the unit interval.
+pub(crate) fn split_at<const N: usize>(
+    c: &[[f64; N]],
+    fraction: f64,
+) -> (Vec<[f64; N]>, Vec<[f64; N]>) {
     let mut q = c.to_vec();
     let (mut left, mut right) = (Vec::new(), Vec::new());
     while let (Some(&first), Some(&last)) = (q.first(), q.last()) {
@@ -1560,12 +1571,11 @@ pub(crate) fn split_at(c: &[Hom], fraction: f64) -> (Vec<Hom>, Vec<Hom>) {
             .iter()
             .zip(q.iter().skip(1))
             .map(|(a, b)| {
-                [
-                    a[0] * (1.0 - fraction) + b[0] * fraction,
-                    a[1] * (1.0 - fraction) + b[1] * fraction,
-                    a[2] * (1.0 - fraction) + b[2] * fraction,
-                    a[3] * (1.0 - fraction) + b[3] * fraction,
-                ]
+                let mut between = *a;
+                for (m, b) in between.iter_mut().zip(b) {
+                    *m = *m * (1.0 - fraction) + b * fraction;
+                }
+                between
             })
             .collect();
     }

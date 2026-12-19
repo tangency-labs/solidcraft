@@ -68,7 +68,8 @@ pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
                 &mut None,
                 false,
             )?;
-            Ok(tool_keys(st, src, &tools))
+            // A new feature that makes one body is one member, as its copies are.
+            Ok(tool_keys(st, src, &one_body_tools(src, tools)?))
         }
     }
 }

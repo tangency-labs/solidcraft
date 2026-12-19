@@ -116,7 +116,7 @@ fn envelope_embeds(cut: &Body, s: &Sorted, motion: &Motion) -> Result<bool> {
 }
 
 /// Whether the cut body is certified convex: one lump of one shell, every face bulging out
-/// ([`kernel::bulges_out`]), and every edge between two faces convex at its middle and turning
+/// ([`kernel::face_bulges_out`]), and every edge between two faces convex at its middle and turning
 /// the same all along ([`kernel::edge_turn_constant`], [`kernel::edge_convex`]). A closed,
 /// connected set that is locally convex everywhere is convex.
 fn convex(cut: &Body, s: &Sorted) -> Result<bool> {
@@ -126,7 +126,8 @@ fn convex(cut: &Body, s: &Sorted) -> Result<bool> {
     }
     for (face, &(p, n)) in record.faces.iter().zip(&s.inside) {
         let surface = surface_of(&face.surface)?;
-        if !kernel::bulges_out(&surface, p, n) {
+        let carrier = face.nurbs.as_ref().map(surface_of).transpose()?;
+        if !kernel::face_bulges_out(&surface, carrier.as_ref(), face.domain, p, n) {
             return Ok(false);
         }
     }

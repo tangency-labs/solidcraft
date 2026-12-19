@@ -314,3 +314,91 @@ fn stand_up_memory_controls_apply_and_forget_with_visible_evidence() {
     assert_eq!(solidcraft_engine::view::bounds(&h.app.session).unwrap(), stood);
     capture(&mut h, "reopened.png");
 }
+
+#[test]
+fn forms_tool_actions_stay_visible_while_settings_scroll() {
+    fn open_tool(h: &mut Harness, handle: &str) {
+        // In the expanded editor, the primitive and refinement controls precede Topology.
+        h.call("ui.resize", json!({"width":1280,"height":2200}));
+        for _ in 0..3 {
+            h.frames(10);
+            if scenario::handle_at(handle).is_some() {
+                break;
+            }
+            h.step(&json!({"click":{"handle":"forms.prototype.topology_section"}})).unwrap();
+        }
+        h.frames(5);
+        h.step(&json!({"click":{"handle":handle}})).unwrap();
+        assert!(h.app.session.forms_prototype.as_ref().unwrap().has_tool_preview(), "{handle}");
+    }
+
+    fn capture(h: &mut Harness, name: &str) {
+        let Some(dir) = std::env::var_os("SOLIDCRAFT_SCENARIO_SHOTS") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let original_context = std::mem::take(&mut h.ctx);
+        let size = original_context.viewport_rect().size();
+        h.ctx.memory_mut(|memory| *memory = original_context.memory(Clone::clone));
+        solidcraft_ui_egui::fonts::setup_fonts(&h.ctx);
+        solidcraft_theme::apply(&h.ctx);
+        let mut textures = HashMap::new();
+        for _ in 0..8 {
+            raster::paint_at(h, &mut textures, vec![], size);
+        }
+        let output = raster::paint_at(h, &mut textures, vec![], size);
+        raster::raster(h, &textures, output).save(dir.join(name)).unwrap();
+        h.ctx = original_context;
+        h.frames(3);
+    }
+
+    for compact in [true, false] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.forms_compact_editor = compact;
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":4,"body_name":"Support"})).unwrap();
+        h.app.run("form.prototype.create", json!({"primitive":"plane","dimensions":[12,12,1],"segments":[2,2,1],"levels":0})).unwrap();
+        let original = h.app.session.forms_prototype.as_ref().unwrap().definition();
+        open_tool(&mut h, "forms_topology_match");
+        for (width, height) in [(640, 480), (800, 600), (1280, 720)] {
+            h.call("ui.resize", json!({"width":width,"height":height}));
+            h.frames(5);
+            capture(&mut h, &format!("forms-match-{width}x{height}-compact-{compact}.png"));
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
+            let apply = scenario::handle_at("forms_tool_apply").unwrap();
+            let cancel = scenario::handle_at("forms_tool_cancel").unwrap();
+            assert!(screen.contains(apply) && screen.contains(cancel), "actions must be visible at {width}x{height}: {apply:?}, {cancel:?}");
+            let body = scenario::rect_of("forms_tool_body").unwrap();
+            for handle in ["forms_tool_apply", "forms_tool_cancel"] {
+                let button = scenario::rect_of(handle).unwrap();
+                assert!(screen.contains_rect(button) && body.bottom() <= button.top(), "{handle} at {button:?}, body {body:?}");
+            }
+            let first = scenario::handle_at("forms_match_body").unwrap();
+            h.call("ui.scroll", json!({"x":body.center().x,"y":body.center().y,"delta":-600}));
+            h.frames(20);
+            if height == 480 {
+                assert!(scenario::handle_at("forms_match_body").unwrap().y < first.y, "settings must scroll");
+            }
+            assert_eq!(scenario::handle_at("forms_tool_apply"), Some(apply));
+            assert_eq!(scenario::handle_at("forms_tool_cancel"), Some(cancel));
+        }
+        h.step(&json!({"click":{"handle":"forms_tool_cancel"}})).unwrap();
+        assert!(!h.app.session.forms_prototype.as_ref().unwrap().has_tool_preview());
+        assert_eq!(h.app.session.forms_prototype.as_ref().unwrap().definition(), original);
+        open_tool(&mut h, "forms_topology_thicken");
+        h.call("ui.resize", json!({"width":640,"height":480}));
+        let undo = h.app.session.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while h.app.session.forms_prototype.as_ref().unwrap().has_tool_preview() {
+            assert!(std::time::Instant::now() < deadline, "Thicken must produce an applicable preview");
+            h.frames(2);
+            h.step(&json!({"click":{"handle":"forms_tool_apply"}})).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let form = h.app.session.forms_prototype.as_ref().unwrap();
+        assert_ne!(form.definition(), original);
+        assert_eq!(form.inspect()["undo"].as_u64().unwrap(), undo + 1);
+        capture(&mut h, &format!("forms-thicken-applied-compact-{compact}.png"));
+        h.app.run("form.prototype.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.forms_prototype.as_ref().unwrap().definition(), original);
+    }
+}

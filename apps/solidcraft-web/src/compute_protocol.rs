@@ -22,6 +22,9 @@ pub enum Kind {
     Transformed,
     Mesh,
     Meshed,
+    /// History commands to evaluate ahead of the page ([`solidcraft_engine::browser_ahead`]).
+    Ahead,
+    Aheaded,
 }
 impl Kind {
     fn byte(self) -> u8 {
@@ -36,6 +39,8 @@ impl Kind {
             Self::Transformed => 7,
             Self::Mesh => 8,
             Self::Meshed => 9,
+            Self::Ahead => 10,
+            Self::Aheaded => 11,
         }
     }
 
@@ -43,6 +48,8 @@ impl Kind {
         match self {
             Self::Ready | Self::Failed => 0,
             Self::Mesh | Self::Meshed => mesh_wire::LIMIT,
+            Self::Ahead => solidcraft_engine::browser_ahead::MAX_REQUEST,
+            Self::Aheaded => solidcraft_engine::browser_ahead::MAX_REPLY,
             Self::Check | Self::Checked => BrowserCheck::MAX_PAYLOAD,
             Self::Transform => BrowserTransform::MAX_REQUEST,
             Self::Transformed => BrowserTransform::MAX_REPLY,
@@ -83,6 +90,8 @@ pub fn read(bytes: &[u8]) -> Result<(Kind, u64, &[u8]), &'static str> {
         (Some(7), 1.., false) => Kind::Transformed,
         (Some(8), 1.., false) => Kind::Mesh,
         (Some(9), 1.., false) => Kind::Meshed,
+        (Some(10), 1.., false) => Kind::Ahead,
+        (Some(11), 1.., false) => Kind::Aheaded,
         _ => return Err("invalid Form CAD worker frame"),
     };
     if payload.len() > kind.max_payload() {
@@ -99,7 +108,8 @@ pub fn frame_bytes(value: wasm_bindgen::JsValue) -> Result<Vec<u8>, &'static str
         .max(BrowserTransform::MAX_REQUEST)
         .max(BrowserTransform::MAX_REPLY)
         .max(BrowserCheck::MAX_PAYLOAD)
-        .max(mesh_wire::LIMIT);
+        .max(mesh_wire::LIMIT)
+        .max(solidcraft_engine::browser_ahead::MAX_REPLY);
     if bytes.length() as usize > HEADER + maximum {
         return Err("Form CAD worker frame exceeds its transfer limit");
     }

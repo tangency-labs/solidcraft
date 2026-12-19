@@ -1,0 +1,1 @@
+blend: a fillet or chamfer whose session cuts near-parallel cylinder walls, or a cylinder wall and a plane leaning a hair off its axis, within the zone tolerance, may touch them along a line or at a point where it cut a hairpin loop or failed (#31988)

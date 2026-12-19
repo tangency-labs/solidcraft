@@ -123,6 +123,47 @@ mod touching_rails;
 mod trace_reach;
 mod trim_at_creases;
 mod two_offsets;
+
+thread_local! {
+    /// [`with_open_chains_one_offset`] is running on this thread.
+    static OPEN_CHAINS_ONE_OFFSET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many open chains (or single edges) this thread has chamfered station by station
+    /// ([`open_chains_held_stationwise`]).
+    static OPEN_CHAINS_STATIONWISE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many open chains or single edges this thread has chamfered station by station (T-7073),
+/// a count that only grows. A caller whose blend failed with the count moved knows the station
+/// solve was in it, and may try the blend again with one offset for those chains
+/// ([`with_open_chains_one_offset`]).
+#[must_use]
+pub fn open_chains_held_stationwise() -> u64 {
+    OPEN_CHAINS_STATIONWISE.with(std::cell::Cell::get)
+}
+
+/// `f`, with the open chains and single edges whose wedge varies chamfered with one offset for
+/// the chain, as before T-7073, not station by station.
+pub fn with_open_chains_one_offset<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            OPEN_CHAINS_ONE_OFFSET.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(OPEN_CHAINS_ONE_OFFSET.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether [`with_open_chains_one_offset`] is running on this thread.
+fn open_chains_one_offset() -> bool {
+    OPEN_CHAINS_ONE_OFFSET.with(std::cell::Cell::get)
+}
+
+/// Count one open chain taken station by station ([`open_chains_held_stationwise`]).
+fn note_open_chain_stationwise() {
+    OPEN_CHAINS_STATIONWISE.with(|c| c.set(c.get().wrapping_add(1)));
+}
 pub use original_trim::{OriginalSurfaceDeletion, OriginalSurfaceSelection};
 
 const OP: &str = "blend::fillet_executive::session";
@@ -536,6 +577,10 @@ struct SessionObjects<'target> {
     /// distance. Their solvers keep no chamfer definition (there is no wedge), so
     /// [`FilletSession::chamfer_fit`] reads them here.
     knife_chamfers: Vec<EdgeId>,
+    /// (not upstream, T-7073) The edges of open chains `prepare_chamfers_along` holds station by
+    /// station, which main keeps on one offset: the held chamfer's room checks
+    /// (`check_station_room`) are theirs alone.
+    open_held_chamfers: Vec<EdgeId>,
     /// (not upstream) How knife edges take a chamfer's distances
     /// ([`FilletSession::set_chamfers_as_before`]).
     measure: ChamferMeasure,
@@ -2229,6 +2274,7 @@ impl<'target> FilletSession<'target> {
                 chamfer_corner: None,
                 band_cut_cache: None,
                 knife_chamfers: Vec::new(),
+                open_held_chamfers: Vec::new(),
                 measure: ChamferMeasure::Exact,
                 bands_crossing_past_ends: Vec::new(),
                 run_ons_along_rails: Vec::new(),
@@ -2856,6 +2902,52 @@ impl<'target> FilletSession<'target> {
                         _ => None,
                     })
                     .collect();
+                // Not upstream (T-7073): a chamfer held at every station meets its corner with
+                // the offsets of its station there, its wedge at the vertex, not with whatever
+                // station its solver's offsets were last set to by its trace: the corner's
+                // tests and its end's room (`blend_corner::end`) read the solver's offsets as
+                // the blend's reach
+                for &edgeuse in &edgeuses {
+                    let object =
+                        FilletObject::Topology(FilletBody::Target, EntityRef::Edgeuse(edgeuse));
+                    let Some(FilletObject::Solver(id)) = executive.fillet_solver_of_edgeuse(object)
+                    else {
+                        continue;
+                    };
+                    let Some(solver) = solvers.get_mut(id.0 as usize).and_then(Option::as_mut)
+                    else {
+                        continue;
+                    };
+                    let Some(setbacks) = solver.base().station_setbacks() else {
+                        continue;
+                    };
+                    let Some(edge) = crate::topology::edgeuse::p1::edge(target, edgeuse)? else {
+                        continue;
+                    };
+                    let Some(other) = crate::topology::edgeuse::p1::radial(target, edgeuse)? else {
+                        continue;
+                    };
+                    let ivl = target.edge(edge)?.interval;
+                    let t = if crate::topology::edge::vertex(target, edge)? == Some(vertex) {
+                        ivl.min()
+                    } else {
+                        ivl.max()
+                    };
+                    let Ok(wedge) = two_offsets::wedge_at(k, target, edgeuse, other, t) else {
+                        continue;
+                    };
+                    let p = -crate::math::det::cos(wedge);
+                    let Ok(([r0, r1], _)) =
+                        crate::surface::procedural_blend::chamfer::ChamferDefinition::station_offsets(
+                            setbacks, p,
+                        )
+                    else {
+                        continue;
+                    };
+                    let base = solver.base_mut();
+                    base.station_ratio = r1 / r0;
+                    crate::blend::fillet_standard_solver::p1::SolverRails::set_offsets(base, r0)?;
+                }
                 let noted_before = roll_overs.len();
                 let made = FilletCorner::create_noting_roll_overs(
                     k,
@@ -4151,6 +4243,13 @@ impl<'target> FilletSession<'target> {
                 .then_some(fit.size);
         };
         let [r1, _] = chamfer.offsets().ok()?;
+        // (T-7073) a chamfer held at every station: the end's checks size it by the setback
+        // its ball holds (`blend_corner::end::ball_touching_on`), its own setback's factor
+        if let (FitKind::Radius, Some([d, d2])) = (fit.kind, chamfer.station_setbacks()) {
+            let lambda = fit.size / d;
+            let [s1, _] = chamfer.scaled(lambda).setbacks();
+            return (d == d2 && lambda.is_finite() && lambda > 0.0).then_some(s1);
+        }
         let lambda = match fit.kind {
             // an equal chamfer's one offset: both offsets are r_1, to the conversion's rounding
             FitKind::Radius if chamfer.holds([r1, r1]) => fit.size / r1,
@@ -9791,7 +9890,7 @@ impl SessionObjects<'_> {
         );
         // As for the constant-radius solver: reserve the identity first.
         self.solvers.push(None);
-        let solver = VariableRadiusFs::from_edgeuse(
+        let mut solver = VariableRadiusFs::from_edgeuse(
             k,
             self.target,
             &mut self.pseudo,
@@ -9804,6 +9903,8 @@ impl SessionObjects<'_> {
             law,
             reverse,
         )?;
+        // not upstream: the trace runs on past the edge no further than the round can use
+        solver.cap_run_on(k)?;
         *self
             .solvers
             .get_mut(id.0 as usize)

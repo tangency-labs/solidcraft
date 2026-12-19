@@ -147,6 +147,68 @@ pub struct MeetRead {
     /// Every joint found, in the joints' order: its ends and its length, as
     /// [`MeetRead::ends`] and [`MeetRead::length`] give the first's.
     pub each: Vec<JointRead>,
+    /// The least and the greatest angle between the faces over all the joints: round a tube on
+    /// a tube (a saddle) it changes all the way round. A joint whose angle is not read at every
+    /// station adds nothing; the first joint's middle angle is always within it.
+    pub range: AngleRange,
+}
+
+/// The least and the greatest angle (radians) between a joint's two faces along it, each with
+/// the point it is read at (the kernel's `FootBlend::angle_range`: read at stations, not
+/// enclosed). (#24180 W20.)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AngleRange {
+    /// The least angle and where it is read.
+    pub least: (f64, [f64; 3]),
+    /// The greatest angle and where it is read.
+    pub most: (f64, [f64; 3]),
+}
+
+/// Why a fillet weld's bead stops short of its edge's end (#24180 W20).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopCause {
+    /// The faces open past the weld's limit (135 degrees round a tube on a tube).
+    Angle,
+    /// A toe at the weld's legs runs off its face, the faces still within the limit.
+    LegOffFace,
+}
+
+/// Where a bead's stretch stops short of its edge's end, and why (#24180 W20).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BeadStop {
+    /// The angle (radians) between the faces at the stop, read on the stretch's side of it
+    /// as solidcore's `pair_angle` reads it.
+    pub angle: f64,
+    /// Why the bead stops there.
+    pub cause: StopCause,
+}
+
+/// A stretch of an edge a bead may run on (solidcore's `bead_stretches`), and its stops
+/// (#24180 W20).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BeadStretch {
+    /// `[from, to]` fractions of the edge's length from the start of its interval, as a
+    /// solidcore `BeadSpan`'s.
+    pub span: [f64; 2],
+    /// The stop at each end; none at an end of the edge itself.
+    pub stops: [Option<BeadStop>; 2],
+}
+
+/// Where a bead of `solidcore-ops`' `weld_among_within` stops short on one of its joints
+/// (#24180 W20).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlacedStop {
+    /// The placed joint's index in the call's `joints`: one notice per placed joint, however many
+    /// joints of the kernel's a [`Meet`] gives.
+    pub placed: usize,
+    /// Where the bead stops, as a fraction of the length of the kernel's joint it stops on, from
+    /// its start: the weld's spans are fractions of each of a placed joint's joints alike, so a
+    /// span reaches the stop where `from <= at <= to`. `None` where the faces open past the limit
+    /// all along that joint, which is left out of the weld.
+    pub at: Option<f64>,
+    /// The angle there and why the bead stops (`solidcore-ops`' `run_stretches`); for a joint
+    /// left out, the limit and [`StopCause::Angle`].
+    pub stop: BeadStop,
 }
 
 /// A bead's face between the feet: one arc over the whole chord, or two that meet on the

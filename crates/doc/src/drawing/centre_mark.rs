@@ -25,6 +25,46 @@ pub struct CentreMark {
     pub edge: ModelEdge,
     /// Extension beyond the circle at each end, in millimetres on paper.
     pub overshoot_mm: f64,
+    /// Each arm's own extension beyond the circle, in millimetres on paper, in [`ARMS`] order. Saved
+    /// only when the arms differ; otherwise every arm runs `overshoot_mm` past the circle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_overshoot_mm: Option<[f64; 4]>,
+}
+
+/// A centre mark's arms, as [`CentreMark::end_overshoot_mm`] orders them: out from the centre along
+/// the sheet's +x, +y, -x and -y, as the mark is drawn. They are also the names the edit command takes.
+pub const ARMS: [&str; 4] = ["+x", "+y", "-x", "-y"];
+
+impl CentreMark {
+    /// How far each arm runs past the circle on paper, in [`ARMS`] order.
+    pub fn ends(&self) -> [f64; 4] {
+        self.end_overshoot_mm.unwrap_or([self.overshoot_mm; 4])
+    }
+
+    /// Arm `arm` (an index of [`ARMS`]) set to run `value` past the circle; the others keep theirs.
+    pub fn set_end(&mut self, arm: usize, value: f64) {
+        (self.overshoot_mm, self.end_overshoot_mm) = set_end(self.overshoot_mm, self.end_overshoot_mm, arm, value);
+    }
+}
+
+/// End `end` of `N` set to `value`, from a record's shared overshoot and its ends' own, as the
+/// record's two fields again. When every end then runs as far, that is the shared overshoot and the
+/// ends have none of their own: a record evened out again saves as before, and the last release
+/// reads it. An `end` past the last changes nothing.
+pub(super) fn set_end<const N: usize>(shared: f64, own: Option<[f64; N]>, end: usize, value: f64) -> (f64, Option<[f64; N]>) {
+    let mut ends = own.unwrap_or([shared; N]);
+    if let Some(slot) = ends.get_mut(end) {
+        *slot = value;
+    }
+    match ends.first() {
+        Some(&first) if ends.iter().all(|&each| each == first) => (first, None),
+        _ => (shared, Some(ends)),
+    }
+}
+
+/// Whether each of a record's end overshoots is finite and from 0 to [`MAX_SIDE_MM`].
+pub(super) fn ends_on_paper(ends: &[f64]) -> bool {
+    ends.iter().all(|end| end.is_finite() && (0.0..=MAX_SIDE_MM).contains(end))
 }
 
 impl Record for CentreMark {
@@ -85,7 +125,8 @@ impl Drawing {
         check_edge(&mark.edge)?;
         require(mark.overshoot_mm.is_finite() && (0.0..=MAX_SIDE_MM).contains(&mark.overshoot_mm), || {
             format!("its paper overshoot is 0 to {MAX_SIDE_MM} mm")
-        })
+        })?;
+        require(ends_on_paper(&mark.ends()), || format!("each of its arms' paper overshoots is 0 to {MAX_SIDE_MM} mm"))
     }
 }
 

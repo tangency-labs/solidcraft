@@ -175,7 +175,15 @@ fn a_saved_view_is_its_camera_and_a_standard_view_is_unchanged() {
     s.run_script(&serde_json::from_slice(&std::fs::read(&script).unwrap()).unwrap()).unwrap();
     let mut cam = solidcraft_engine::view::home_camera(&s).unwrap();
     cam.set_view(solidcraft_viewport::StandardView::Top);
-    let scene = solidcraft_engine::view::scene(&s, &cam).unwrap();
+    // `snapshot` fades minor grid lines by the picture height. The reference uses that height,
+    // so the comparison is the camera, not the fade.
+    let scene = solidcraft_engine::view::scene_with_guides(
+        &s,
+        &cam,
+        &s.section_cuts(),
+        solidcraft_engine::view::Guides { viewport_height_px: SIZE.1, ..Default::default() },
+    )
+    .unwrap();
     assert_same(&top, &solidcraft_engine::capture::png(&scene, &cam, SIZE.0, SIZE.1).unwrap().bytes, "the home camera turned to the top");
     assert_same(&top, &dir.mcp(&script, "mcp-top.png", json!({"view": "top"})), "the MCP top view");
     assert_differs(&top, &saved, "top and the saved view");
@@ -339,7 +347,14 @@ fn a_forced_cpu_snapshot_is_the_cpu_rasterizers_and_says_so() {
     s.run_script(&serde_json::from_slice(&std::fs::read(&script).unwrap()).unwrap()).unwrap();
     let mut cam = solidcraft_engine::view::home_camera(&s).unwrap();
     cam.set_view(solidcraft_viewport::StandardView::Top);
-    let scene = solidcraft_engine::view::scene(&s, &cam).unwrap();
+    // The same picture height `snapshot` passes, so the CPU rasterizer fades the grid the same way.
+    let scene = solidcraft_engine::view::scene_with_guides(
+        &s,
+        &cam,
+        &s.section_cuts(),
+        solidcraft_engine::view::Guides { viewport_height_px: SIZE.1, ..Default::default() },
+    )
+    .unwrap();
     let cpu = solidcraft_viewport::render_png(&scene, &cam, SIZE.0 as usize, SIZE.1 as usize).unwrap();
     assert_eq!(std::fs::read(dir.0.join("cpu.png")).unwrap(), cpu);
 }
@@ -440,7 +455,8 @@ fn a_transparent_snapshot_clears_the_background_and_keeps_the_model_opaque() {
     s.run_script(&serde_json::from_slice(&std::fs::read(&script).unwrap()).unwrap()).unwrap();
     s.execute("view.apply", &json!({"camera": side_camera()})).unwrap();
     let cam = s.camera.unwrap();
-    let guides = solidcraft_engine::view::Guides { grid: false, axes: false };
+    let guides =
+        solidcraft_engine::view::Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
     let scene = solidcraft_engine::view::scene_with_guides(&s, &cam, &s.section, guides).unwrap();
     let canvas = solidcraft_viewport::render_transparent(&scene, &cam, SIZE.0 as usize, SIZE.1 as usize);
     let expected = solidcraft_viewport::png(canvas.w, canvas.h, canvas.rgba).unwrap();

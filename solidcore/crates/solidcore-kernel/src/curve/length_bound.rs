@@ -43,9 +43,12 @@
 //! halving does not narrow, so the halving stops where the widest piece's narrowable part
 //! is no more than its rounding (measured: a bracket 4.9e-9 wide, 16384 pieces, on a
 //! rational arc of length 4 at the origin; 5.6e-9 on a cubic).
-//! For a quadratic piece with speed proved positive, Simpson's rule with an interval
-//! remainder also bounds its length. It narrows faster than the tangent cone, so many
-//! fewer pieces need to carry the rounding of their control points.
+//! For a piece of degree up to 16 (rational or not) with speed proved positive, Simpson's
+//! rule with an interval remainder also bounds its length (`length_bound/simpson.rs`). Its
+//! remainder falls with the fifth power of the piece length, the total with the fourth, so a
+//! halving narrows it about 16 times where the cone's narrows 4 times: a long, winding curve
+//! (a helix of many turns) reaches a narrow bracket within [`MAX_PIECES`], and many fewer
+//! pieces need to carry the rounding of their control points.
 //!
 //! **Rounding.** The points are taken in difference form, `w_s (P_s - P_0)` on a span (to
 //! `2u` relative by Kahan's products), so that their rounding scales with the span's size,
@@ -92,7 +95,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
 use crate::surface::side::Bracket;
 
-mod quadratic;
+mod simpson;
 
 const OP: &str = "curve::length_bound";
 
@@ -649,12 +652,12 @@ impl Span {
         Ok(self.cone_piece(a, b, &self.piece_controls(a, b)?))
     }
 
-    /// Also enclose the integral of a quadratic's speed when a caller needs a narrow bracket.
+    /// Also enclose the integral of the speed (Simpson's rule) when a caller needs a narrow
+    /// bracket.
     fn narrow_piece(&self, a: f64, b: f64) -> Result<Piece> {
         let pts = self.piece_controls(a, b)?;
         let cone = self.cone_piece(a, b, &pts);
-        let Some((length, remainder_width)) =
-            quadratic::length(&pts, self.rounding, self.rounding_w)
+        let Some((length, remainder_width)) = simpson::length(&pts, self.rounding, self.rounding_w)
         else {
             return Ok(cone);
         };

@@ -274,6 +274,37 @@ pub fn loft_to_point_with_rails(plane: &Plane, lp: &Loop2, apex: Vec3, rails: &[
     crate::smlib_sweeps::loft_to_point_with_rails(plane, &crate::smlib_sweeps::pieces([&base]), apex, rails, fit)
 }
 
+/// The most turns [`helix_curve`] makes: the kernel's helix constructor's bound.
+pub const HELIX_CURVE_MAX_TURNS: f64 = solidcore_ops::curve::HELIX_MAX_TURNS;
+
+/// The helix `placement` describes ([`cad_geom::helix::place_helix`] places one on a cylinder or
+/// cone face), as its exact record curve (a cubic B-spline within a millionth of its size of the
+/// true helix: [`solidcore_ops::curve::helix`]) on its knot interval.
+///
+/// # Errors
+/// [`KernelError::Invalid`] for turns past the kernel's bound ([`solidcore_ops::curve::HELIX_MAX_TURNS`])
+/// or a height, radius or frame the kernel refuses; [`KernelError::Failed`] otherwise.
+pub fn helix_curve(placement: &cad_geom::helix::HelixPlacement) -> Result<(solidcore_record::brep::Curve, [f64; 2])> {
+    let p = placement;
+    let curve = solidcore_ops::curve::helix(&p.matrix, p.height, p.radius_start, p.radius_end, p.turns, p.right_handed).map_err(|e| match e {
+        solidcore_ops::Error::Argument if p.turns > solidcore_ops::curve::HELIX_MAX_TURNS => {
+            KernelError::Invalid(format!("a helix takes at most {} turns", solidcore_ops::curve::HELIX_MAX_TURNS))
+        }
+        solidcore_ops::Error::Argument => KernelError::Invalid("the helix: a height, radius or turn count the kernel refuses".into()),
+        other => KernelError::Failed(format!("the helix: {other}")),
+    })?;
+    let interval = match &curve {
+        solidcore_record::brep::Curve::Spline { knots, .. } | solidcore_record::brep::Curve::RationalSpline { knots, .. } => {
+            match (knots.first(), knots.last()) {
+                (Some(a), Some(b)) => [*a, *b],
+                _ => return Err(KernelError::Failed("the helix has no knots".into())),
+            }
+        }
+        _ => return Err(KernelError::Failed("the helix is not a spline".into())),
+    };
+    Ok((curve, interval))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

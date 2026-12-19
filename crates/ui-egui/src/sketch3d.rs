@@ -232,6 +232,12 @@ fn chain() -> Vec<Vec3> {
     CHAIN.with(|c| c.borrow().1.clone())
 }
 
+/// Forget the points of a 3D curve being drawn. They belong to the design that was open, so
+/// switching designs drops them, and Undo in the next design cannot take one back.
+pub fn clear_chain() {
+    set_chain(None, Vec::new());
+}
+
 fn set_chain(cmd: Option<&'static str>, pts: Vec<Vec3>) {
     CHAIN.with(|c| *c.borrow_mut() = (cmd, pts));
 }
@@ -421,6 +427,31 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) -> 
             set_chain(Some(tool.cmd), c);
         }
     }
+    true
+}
+
+/// Take back the last point of a spline being placed in a 3D sketch (true: one was taken back).
+/// The 3D Spline tools and a planar spline tool that has left the plane keep their points here,
+/// not in the tool's own `pts`. A line or arc is not taken back here: each segment is drawn as it
+/// is clicked, so Undo removes the segment.
+pub fn undo_spline_point(app: &SolveApp) -> bool {
+    // The chain is the app's, not a design's: only a 3D sketch that is open now owns a pending point.
+    let Some(tool) = app.tool.as_ref().filter(|_| active(app)) else { return false };
+    if !matches!(
+        tool.cmd,
+        "sketch.spline3d"
+            | "sketch.spline3d.control_point"
+            | "sketch.spline.fit_point"
+            | "sketch.spline.control_point"
+            | "sketch.spline.control_point_5"
+    ) {
+        return false;
+    }
+    let (cmd, mut pts) = CHAIN.with(|c| c.borrow().clone());
+    if cmd != Some(tool.cmd) || pts.pop().is_none() {
+        return false;
+    }
+    set_chain(cmd, pts);
     true
 }
 

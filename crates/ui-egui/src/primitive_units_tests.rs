@@ -1714,3 +1714,26 @@ fn coil_start_angle_steps_by_ten_degrees() {
     h.step(&json!({"click":{"handle":"dialog:Start angle down"}})).unwrap();
     assert_eq!(extra(&h), json!("0 deg"));
 }
+
+/// Owner, 2026-12-17: a mode switch never relabels a value. A centre-line height is not an
+/// overall one (they differ by the section's size), so each measure keeps the height typed for
+/// it: Overall starts at the dialog's own 20 mm, and switching back finds the 30 mm typed.
+#[test]
+fn a_coil_height_measure_switch_keeps_each_measures_own_height() {
+    let mut h = design("mm");
+    h.app.dialog = Some(crate::dialogs::Dialog::for_command(&h.app, "solid.coil").unwrap());
+    h.frames(3);
+    choose(&mut h, "ui.coil_size_by", "ui.coil_by_height_pitch");
+    let height = |h: &Harness| h.app.dialog.as_ref().and_then(|d| d.extra.get("coil_height")).cloned();
+    h.app.dialog.as_mut().unwrap().extra.insert("coil_height".into(), json!("30 mm"));
+    h.frames(2);
+    choose(&mut h, "ui.coil_height_measure", "ui.coil_overall");
+    assert_eq!(height(&h), Some(json!("20 mm")), "Overall starts at its own height, not the centre line's 30");
+    h.app.dialog.as_mut().unwrap().extra.insert("coil_height".into(), json!("26 mm"));
+    h.frames(2);
+    choose(&mut h, "ui.coil_height_measure", "ui.coil_center_line");
+    assert_eq!(height(&h), Some(json!("30 mm")), "back on the centre line");
+    choose(&mut h, "ui.coil_height_measure", "ui.coil_overall");
+    assert_eq!(height(&h), Some(json!("26 mm")), "and Overall's own again");
+    assert_eq!(sent(&h)["height_measure"], "overall");
+}

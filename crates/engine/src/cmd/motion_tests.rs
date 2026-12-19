@@ -732,16 +732,10 @@ fn contact_check_names_the_bodies_it_could_not_check() {
     assert!(r.get("unchecked").is_none(), "{r}");
 }
 
-/// #29845: the check tests at most 200000 sample points (and edges) of a body against another.
-/// A pair whose bodies have more, where no collision turned up among the points tested, is not
-/// known to be clear, so the reply names the body cut short instead of saying nothing. Here the
-/// cap is set to 10 for the test: a block and a sphere in two parts, the sphere's box reaching
-/// 0.5 into the block's (so the pair is tested) but the sphere clear of it (its centre is
-/// (12, 12, 5), 2√2 > 2.5 from the block's nearest edge). With the cap, both are named as partly
-/// checked and no collision is claimed; without it, the pair is checked whole and nothing is
-/// named. Pushed into the block, a collision is still found with the cap.
+/// The sphere's box reaches 0.5 mm into the block's. Its centre is 2√2 mm from the
+/// nearest edge of the block, farther than its 2.5 mm radius.
 #[test]
-fn contact_check_names_a_body_it_only_partly_checked() {
+fn contact_check_resolves_a_sphere_near_a_box_corner() {
     let mut s = Session::default();
     run(&mut s, "component.create", json!({"name": "Solid", "parent": "root", "grounded": false}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Block"}));
@@ -752,18 +746,16 @@ fn contact_check_names_a_body_it_only_partly_checked() {
     let r = run(&mut s, "contact.check", json!({}));
     assert_eq!(r["collisions"].as_array().map(Vec::len), Some(0), "{r}");
     assert!(r.get("unchecked").is_none(), "checked whole: {r}");
-    super::SAMPLE_CAP_FOR_TESTS.with(|c| c.set(Some(10)));
-    let r = run(&mut s, "contact.check", json!({}));
     run(&mut s, "occurrence.move", json!({"occurrence": "Ball:1", "translate": [-3, -3, 0]}));
     let pushed = run(&mut s, "contact.check", json!({}));
-    super::SAMPLE_CAP_FOR_TESTS.with(|c| c.set(None));
-    assert_eq!(r["collisions"].as_array().map(Vec::len), Some(0), "{r}");
-    let unchecked = r["unchecked"].as_array().unwrap_or_else(|| panic!("the bodies cut short are named: {r}"));
-    let named: Vec<(&str, &str)> = unchecked.iter().map(|u| (u["occurrence"].as_str().unwrap_or(""), u["body"].as_str().unwrap_or(""))).collect();
-    assert_eq!(named, [("Solid:1", "Block"), ("Ball:1", "Sphere")], "{r}");
-    assert!(unchecked.iter().all(|u| u["reason"].as_str().is_some_and(|w| w.starts_with("only part of it was checked"))), "{r}");
-    assert!(unchecked.iter().all(|u| u["code"] == "partly"), "{r}");
-    assert_eq!(pushed["collisions"].as_array().map(Vec::len), Some(1), "pushed in, the collision is found with the cap too: {pushed}");
+    assert_eq!(pushed["collisions"].as_array().map(Vec::len), Some(1), "{pushed}");
+    assert!(pushed.get("unchecked").is_none(), "{pushed}");
+    // At z = 5, moving equally away from the adjacent x and y faces maximizes
+    // the sphere's clearance inside the block. The reverse depth is 2.5 - 1 mm.
+    let expected = 1.0 + 2.5 * std::f64::consts::FRAC_1_SQRT_2;
+    let tolerance = 1e-3 * cad_geom::det::sqrt(3.0);
+    let depth = pushed["collisions"][0]["depth_mm"].as_f64().unwrap_or_else(|| panic!("{pushed}"));
+    assert!((depth - expected).abs() <= tolerance, "expected {expected} mm: {pushed}");
 }
 
 /// #29845: Enable All Contact checks the bodies of every component against each other. A body
@@ -796,6 +788,161 @@ fn contact_all_names_a_body_in_no_component() {
     run(&mut s, "contact.create", json!({"occurrences": ["Part:1", "Other:1"]}));
     let r = run(&mut s, "contact.check", json!({}));
     assert!(r.get("unchecked").is_none(), "{r}");
+}
+
+#[test]
+fn contact_check_reports_a_solid_pair_with_an_open_sheet_as_unchecked() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Solid", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut s, "component.create", json!({"name": "Skin", "parent": "root", "grounded": false}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [8, 8]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "Outline", "body_name": "Sheet"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Skin:1", "translate": [0, 0, 5]}));
+    run(&mut s, "contact.create", json!({"occurrences": ["Solid:1", "Skin:1"]}));
+
+    let reply = run(&mut s, "contact.check", json!({}));
+    assert_eq!(reply["collisions"], json!([]), "{reply}");
+    let unchecked = reply["unchecked"].as_array().unwrap();
+    let expected = [("Solid:1", "Block"), ("Skin:1", "Sheet")];
+    assert_eq!(unchecked.len(), expected.len(), "{reply}");
+    for (occurrence, body) in expected {
+        assert!(unchecked.iter().any(|entry| entry["occurrence"] == occurrence && entry["body"] == body && entry["code"] == "overlap"), "{reply}");
+    }
+}
+
+#[test]
+fn contact_check_keeps_shallow_overlap_after_a_common_translation() {
+    let mut s = Session::default();
+    for (name, x) in [("Left", 0.0), ("Right", 9.99)] {
+        run(&mut s, "component.create", json!({"name": name, "parent": "root", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "contact.create", json!({"occurrences": ["Left:1", "Right:1"]}));
+    // Both faces round to the same world coordinate at 1e15 mm if the boxes are
+    // moved before subtracting their common translation.
+    for x in [0.0, 1e15] {
+        for occurrence in &mut s.doc_mut().occurrences {
+            occurrence.transform[3][0] = x;
+        }
+        let reply = run(&mut s, "contact.check", json!({}));
+        assert!(reply.get("unchecked").is_none(), "x={x}: {reply}");
+        let pairs = reply["collisions"].as_array().unwrap();
+        let [pair] = pairs.as_slice() else { panic!("x={x}: {reply}") };
+        let depth = pair["depth_mm"].as_f64().unwrap();
+        let tolerance = 1e-3 * cad_geom::det::sqrt(3.0);
+        assert!((depth - 0.01).abs() <= tolerance, "x={x}: {reply}");
+    }
+}
+
+/// A design file may give a placement's last row within 1e-9 of `0, 0, 0, 1` (`is_placement`
+/// accepts it). The kernel's depth query takes only an exact affine frame, so such a placement
+/// left its body unchecked against every other body, the distant one too.
+#[test]
+fn contact_check_measures_a_saved_placement_with_a_last_row_near_its_exact_value() {
+    let mut s = Session::default();
+    for (name, x) in [("Left", 0.0), ("Right", 9.99), ("Far", 40.0)] {
+        run(&mut s, "component.create", json!({"name": name, "parent": "root", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "contact.create", json!({"occurrences": ["Left:1", "Right:1", "Far:1"]}));
+    for occurrence in &mut s.doc_mut().occurrences {
+        match occurrence.name.as_str() {
+            "Right:1" => occurrence.transform[3][3] = 1.0 + 1e-12,
+            "Far:1" => occurrence.transform[0][3] = 1e-12,
+            _ => {}
+        }
+        assert!(solidcraft_doc::is_placement(&occurrence.transform), "{}", occurrence.name);
+    }
+    let reply = run(&mut s, "contact.check", json!({}));
+    assert!(reply.get("unchecked").is_none(), "{reply}");
+    let pairs = reply["collisions"].as_array().unwrap();
+    let [pair] = pairs.as_slice() else { panic!("{reply}") };
+    assert_eq!((&pair["a"], &pair["b"]), (&json!("Left:1"), &json!("Right:1")), "{reply}");
+    let depth = pair["depth_mm"].as_f64().unwrap();
+    let tolerance = 1e-3 * cad_geom::det::sqrt(3.0);
+    assert!((depth - 0.01).abs() <= tolerance, "{reply}");
+}
+
+/// A closed outline extruded 10 mm from z = 0 and shelled 1 mm has offset faces with a procedural
+/// definition, for which the kernel gives no depth bound. Check Contact decides such a pair by the
+/// exact volume both bodies share, as motion.interference does. The shell rests on a plate. A peg
+/// stands below the outline's left tip and inside the shell's box. Neither pair shares volume, so
+/// the check is clear and complete. A pin through the lower wall at x = 75 (outline at y = 9, the wall
+/// 1 mm thick inside it) shares volume with the shell. It is reported with depth 0, the certified
+/// lower bound, and both bodies are named as not measured to the tolerance.
+#[test]
+fn contact_check_decides_a_spline_shell_by_its_shared_volume() {
+    let mut s = Session::default();
+    let part = |s: &mut Session, name: &str, steps: &[(&str, Value)]| {
+        run(s, "component.activate", json!({"component": "root"}));
+        run(s, "component.create", json!({"name": name, "parent": "root", "grounded": false}));
+        for (id, p) in steps {
+            run(s, id, p.clone());
+        }
+    };
+    let block = |lo: [f64; 3], hi: [f64; 3]| {
+        ("solid.box", json!({"length": hi[0] - lo[0], "width": hi[1] - lo[1], "height": hi[2] - lo[2], "corner": lo, "operation": "new"}))
+    };
+    part(&mut s, "Plate", &[block([0.0, 0.0, -10.0], [150.0, 40.0, 0.0])]);
+    part(
+        &mut s,
+        "Shell",
+        &[
+            ("sketch.create", json!({"plane": "XY", "name": "Outline"})),
+            (
+                "sketch.spline.fit_point",
+                json!({"periodic": true, "points": [[125, 20], [112.9, 27.57], [75, 29], [37.1, 27.57], [25, 20], [42.1, 13.43], [75, 9], [107.9, 13.43]]}),
+            ),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "Outline", "distance": 10, "operation": "new", "body_name": "Wall"})),
+            ("solid.shell", json!({"faces": [], "thickness": 1, "body": "Wall"})),
+        ],
+    );
+    part(&mut s, "Peg", &[block([26.0, 9.5, 2.0], [30.0, 12.0, 8.0])]);
+    {
+        use solidcraft_kernel::api::record::brep::{Surface, blend::BlendDefinition};
+        let st = s.model.state();
+        let wall = st.bodies.iter().find(|b| b.name == "Wall").map(|b| &b.body).expect("the shelled body");
+        assert_eq!(wall.shell_count(), 2);
+        let offset =
+            |surface: &Surface| matches!(surface, Surface::Blend { definition } if matches!(definition.as_ref(), BlendDefinition::Offset(_)));
+        assert!(solidcraft_kernel::query::Query::of(wall).record().faces.iter().any(|face| offset(&face.surface)));
+    }
+    run(&mut s, "contact.create", json!({"occurrences": ["Plate:1", "Shell:1", "Peg:1"]}));
+    let clear = run(&mut s, "contact.check", json!({}));
+    assert_eq!(clear["collisions"], json!([]), "{clear}");
+    assert!(clear.get("unchecked").is_none(), "{clear}");
+
+    part(&mut s, "Pin", &[block([70.0, 4.0, 2.0], [80.0, 14.0, 8.0])]);
+    run(&mut s, "contact.create", json!({"occurrences": ["Shell:1", "Pin:1"]}));
+    let through = run(&mut s, "contact.check", json!({}));
+    let collisions = through["collisions"].as_array().unwrap_or_else(|| panic!("{through}"));
+    let [pair] = collisions.as_slice() else { panic!("{through}") };
+    let mut names = [pair["a"].as_str(), pair["b"].as_str()];
+    names.sort_unstable();
+    assert_eq!(names, [Some("Pin:1"), Some("Shell:1")], "{through}");
+    assert_eq!(pair["depth_mm"].as_f64(), Some(0.0), "{through}");
+    let unchecked = through["unchecked"].as_array().unwrap_or_else(|| panic!("{through}"));
+    let mut named: Vec<_> = unchecked.iter().map(|u| (u["occurrence"].as_str(), u["code"].as_str())).collect();
+    named.sort_unstable();
+    assert_eq!(named, [(Some("Pin:1"), Some("overlap")), (Some("Shell:1"), Some("overlap"))], "{through}");
+
+    // With no intersection left, the shell's pairs with the peg and the pin are not measured, and
+    // nothing is reported. The plate's box meets the shell's only in the plane z = 0, which the
+    // depth query answers from the boxes alone, with no depth search; the other pairs have boxes apart.
+    let st = s.model.state();
+    let placed = super::placed_named(&s, &st);
+    let tagged: Vec<_> = placed.iter().filter_map(|(path, _, body)| body.as_ref().ok().map(|(body, frame)| (path[0], *body, frame))).collect();
+    assert_eq!(tagged.len(), 4);
+    let (mut work_left, mut intersections_left) = (super::CONTACT_CHECK_DEPTH_WORK, 0);
+    let (pairs, unchecked) = super::collide_set(&tagged, &mut work_left, &mut intersections_left).unwrap();
+    assert!(pairs.is_empty(), "{pairs:?}");
+    let named: Vec<_> = unchecked.iter().map(|&(i, why)| (tagged[i].0, why)).collect();
+    let overlap = super::NotChecked::Overlap;
+    assert_eq!(named, [(occ(&s, "Shell"), overlap), (occ(&s, "Peg"), overlap), (occ(&s, "Pin"), overlap)], "{unchecked:?}");
 }
 
 #[test]
@@ -2392,298 +2539,18 @@ fn an_in_context_sketch_follows_only_the_parts_it_reads() {
     same_bodies(&s.model.state(), &rebuilt(&s));
 }
 
-/// `deepest` as it was before its triangles were indexed: every sample point and edge tested
-/// against every triangle of the other mesh. The reference the indexed one must equal.
-fn deepest_scanning(a: &solidcraft_geom::Mesh, b: &solidcraft_geom::Mesh, tol: f64) -> f64 {
-    let tb = super::tris(b);
-    let bx = b.bounds();
-    let mut pts: Vec<Vec3> = a.positions.clone();
-    let mut edges: Vec<(Vec3, Vec3)> = Vec::new();
-    for [p, q, r] in super::tris(a) {
-        pts.extend([(p + q) * 0.5, (q + r) * 0.5, (r + p) * 0.5, (p + q + r) * (1.0 / 3.0)]);
-        edges.extend([(p, q), (q, r), (r, p)]);
-    }
-    let outside = |p: Vec3| {
-        p.x < bx.min.x - tol || p.x > bx.max.x + tol || p.y < bx.min.y - tol || p.y > bx.max.y + tol || p.z < bx.min.z - tol || p.z > bx.max.z + tol
-    };
-    let nearest = |p: Vec3| tb.iter().map(|[a, b, c]| super::closest(p, *a, *b, *c).dist(p)).fold(f64::MAX, f64::min);
-    let mut best = 0.0f64;
-    for p in pts.into_iter().take(200_000) {
-        if outside(p) {
-            continue;
-        }
-        let d = nearest(p);
-        if d > tol.max(best) && super::inside(p, &tb) {
-            best = d;
-        }
-    }
-    for (p, q) in edges.into_iter().take(200_000) {
-        if p.x.max(q.x) < bx.min.x - tol
-            || p.x.min(q.x) > bx.max.x + tol
-            || p.y.max(q.y) < bx.min.y - tol
-            || p.y.min(q.y) > bx.max.y + tol
-            || p.z.max(q.z) < bx.min.z - tol
-            || p.z.min(q.z) > bx.max.z + tol
-        {
-            continue;
-        }
-        let d = q - p;
-        let len2 = d.dot(d);
-        if len2 <= 0.0 {
-            continue;
-        }
-        let mut hits: Vec<f64> =
-            tb.iter().filter_map(|t| super::contact_sweep::segment_hits_triangle(p, q, t)).map(|h| (h - p).dot(d) / len2).collect();
-        if hits.len() < 2 {
-            continue;
-        }
-        hits.sort_by(|x, y| x.total_cmp(y));
-        hits.dedup_by(|x, y| (*x - *y).abs() < 1e-6);
-        let mut deepest = 0.0f64;
-        for pair in hits.chunks(2) {
-            if pair.len() < 2 {
-                break;
-            }
-            let m = p + d * ((pair[0] + pair[1]) * 0.5);
-            let deep = nearest(m);
-            if deep > tol.max(deepest) && super::inside(m, &tb) {
-                deepest = deep;
-            }
-        }
-        best = best.max(deepest);
-    }
-    best
-}
-
-/// A fixed-seed generator for the meshes below (splitmix64).
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-    /// Uniform in [lo, hi).
-    fn range(&mut self, lo: f64, hi: f64) -> f64 {
-        lo + (hi - lo) * ((self.next() >> 11) as f64 / (1u64 << 53) as f64)
-    }
-    fn point(&mut self, centre: Vec3, r: f64) -> Vec3 {
-        centre + Vec3::new(self.range(-r, r), self.range(-r, r), self.range(-r, r))
-    }
-}
-
-fn mesh_of(positions: Vec<Vec3>, triangles: Vec<[u32; 3]>) -> solidcraft_geom::Mesh {
-    solidcraft_geom::Mesh { positions, triangles, ..Default::default() }
-}
-
-/// A closed lumpy sphere: `n` segments round, `n / 2` rings, each vertex's radius jittered.
-fn blob(rng: &mut Rng, centre: Vec3, r: f64, n: usize) -> solidcraft_geom::Mesh {
-    let rings = (n / 2).max(2);
-    let mut positions = vec![centre + Vec3::new(0.0, 0.0, r), centre - Vec3::new(0.0, 0.0, r)];
-    for i in 1..rings {
-        let phi = std::f64::consts::PI * i as f64 / rings as f64;
-        for j in 0..n {
-            let th = std::f64::consts::TAU * j as f64 / n as f64;
-            let rr = r * rng.range(0.8, 1.2);
-            positions.push(centre + Vec3::new(rr * phi.det_sin() * th.det_cos(), rr * phi.det_sin() * th.det_sin(), rr * phi.det_cos()));
-        }
-    }
-    let at = |i: usize, j: usize| (2 + (i - 1) * n + j % n) as u32;
-    let mut triangles = Vec::new();
-    for j in 0..n {
-        triangles.push([0, at(1, j), at(1, j + 1)]);
-        triangles.push([1, at(rings - 1, j + 1), at(rings - 1, j)]);
-        for i in 1..rings - 1 {
-            triangles.push([at(i, j), at(i + 1, j), at(i + 1, j + 1)]);
-            triangles.push([at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
-        }
-    }
-    mesh_of(positions, triangles)
-}
-
-/// A closed axis-aligned box (faces square to the axes), its sides split `n` ways.
-fn boxed(lo: Vec3, hi: Vec3, n: usize) -> solidcraft_geom::Mesh {
-    let mut positions = Vec::new();
-    let mut triangles = Vec::new();
-    let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
-    // Each face as (fixed axis, its value, whether it faces +).
-    for (axis, side) in [(0, false), (0, true), (1, false), (1, true), (2, false), (2, true)] {
-        let base = positions.len() as u32;
-        for i in 0..=n {
-            for j in 0..=n {
-                let (s, t) = (i as f64 / n as f64, j as f64 / n as f64);
-                let v = if side { 1.0 } else { 0.0 };
-                let c = match axis {
-                    0 => [v, s, t],
-                    1 => [t, v, s],
-                    _ => [s, t, v],
-                };
-                positions.push(Vec3::new(lerp(lo.x, hi.x, c[0]), lerp(lo.y, hi.y, c[1]), lerp(lo.z, hi.z, c[2])));
-            }
-        }
-        let at = |i: usize, j: usize| base + (i * (n + 1) + j) as u32;
-        for i in 0..n {
-            for j in 0..n {
-                let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
-                if side {
-                    triangles.extend([[a, b, c], [a, c, d]]);
-                } else {
-                    triangles.extend([[a, c, b], [a, d, c]]);
-                }
-            }
-        }
-    }
-    mesh_of(positions, triangles)
-}
-
-/// Loose triangles near `centre`: ordinary ones, slivers, repeated and collinear vertices, and
-/// ones lying all but along the parity ray or along an axis.
-fn soup(rng: &mut Rng, centre: Vec3, r: f64, n: usize) -> solidcraft_geom::Mesh {
-    let mut positions = Vec::new();
-    for k in 0..n {
-        let a = rng.point(centre, r);
-        let [b, c] = match k % 6 {
-            0 | 1 => [rng.point(centre, r), rng.point(centre, r)],
-            // A sliver: c a hair off the line ab.
-            2 => {
-                let b = rng.point(centre, r);
-                [b, (a + b) * 0.5 + Vec3::new(1.0, -1.0, 0.5) * (r * 1e-9 * rng.range(0.0, 1.0))]
-            }
-            // Repeated or collinear vertices.
-            3 => {
-                let b = rng.point(centre, r);
-                if rng.next().is_multiple_of(2) { [b, b] } else { [b, a + (b - a) * 2.0] }
-            }
-            // All but along the parity ray.
-            4 => {
-                let tilt = Vec3::new(1.0, -0.5, 0.3) * (r * rng.range(0.0, 1e-6));
-                let across = super::RAY.cross(Vec3::new(1.0, 0.0, 0.0));
-                [a + super::RAY * (r * rng.range(0.1, 1.0)) + tilt, a + across * (r * rng.range(0.1, 1.0))]
-            }
-            // Square to an axis.
-            _ => [a + Vec3::new(r * rng.range(0.1, 1.0), 0.0, 0.0), a + Vec3::new(0.0, r * rng.range(0.1, 1.0), 0.0)],
-        };
-        positions.extend([a, b, c]);
-    }
-    let triangles = (0..n as u32).map(|k| [3 * k, 3 * k + 1, 3 * k + 2]).collect();
-    mesh_of(positions, triangles)
-}
-
-/// Each query of the index answers as a scan of every triangle would: the nearest distance
-/// (bit for bit), ray parity and the multiset of segment hits.
-fn assert_queries_match(rng: &mut Rng, m: &solidcraft_geom::Mesh, label: &str) {
-    let tb = super::tris(m);
-    let surface = super::Surface::new(tb.clone());
-    let bx = m.bounds();
-    let (centre, r) = (bx.center(), bx.diagonal().max(1e-12));
-    for k in 0..60 {
-        // Points near the surface as well as anywhere around it.
-        let p = match (k % 3, tb.get(rng.next() as usize % tb.len().max(1))) {
-            (0, Some([a, b, c])) => {
-                (*a + *b + *c) * (1.0 / 3.0) + Vec3::new(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)) * (r * 1e-3)
-            }
-            _ => rng.point(centre, r * 0.7),
-        };
-        let scan = tb.iter().map(|[a, b, c]| super::closest(p, *a, *b, *c).dist(p)).fold(f64::MAX, f64::min);
-        assert_eq!(surface.distance(p, f64::NEG_INFINITY).to_bits(), scan.to_bits(), "{label}: distance from {p:?}");
-        let cut = rng.range(0.0, r);
-        let early = surface.distance(p, cut);
-        assert!(if scan > cut { early.to_bits() == scan.to_bits() } else { early <= cut }, "{label}: distance from {p:?} beyond {cut}");
-        assert_eq!(surface.inside(p), super::inside(p, &tb), "{label}: inside {p:?}");
-        let q = if k % 2 == 0 { rng.point(centre, r * 0.7) } else { p + super::RAY * rng.range(-r, r) + Vec3::new(1e-9, 0.0, 0.0) * r };
-        let mut want: Vec<[u64; 3]> = tb
-            .iter()
-            .filter_map(|t| super::contact_sweep::segment_hits_triangle(p, q, t))
-            .map(|h| [h.x.to_bits(), h.y.to_bits(), h.z.to_bits()])
-            .collect();
-        let mut got: Vec<[u64; 3]> = surface.segment_hits(p, q).into_iter().map(|h| [h.x.to_bits(), h.y.to_bits(), h.z.to_bits()]).collect();
-        want.sort_unstable();
-        got.sort_unstable();
-        assert_eq!(got, want, "{label}: hits of {p:?}→{q:?}");
-    }
-}
-
-/// The overlap check's deepest point, with the other mesh's triangles indexed, is the scan's to
-/// the bit, on fixed-seed random meshes: lumpy closed spheres, boxes and loose triangles
-/// (slivers, repeated vertices, triangles along the parity ray), from a thousandth of a
-/// millimetre to a metre, passing into each other or apart.
+/// Coaxial cylinders of radii 3 and 5 share their z range. At midheight the smaller
+/// cylinder's wall lies 2 mm inside the larger one for every rotation about their axis.
 #[test]
-fn the_overlap_depth_with_an_index_is_the_scan_of_every_triangle() {
-    let mut rng = Rng(0x5eed_1445_0001);
-    let mut deep = 0;
-    for case in 0..120 {
-        let scale = 10f64.det_powf(rng.range(-3.0, 3.0));
-        let centre = rng.point(Vec3::ZERO, 100.0 * scale);
-        let make = |rng: &mut Rng, c: Vec3| match rng.next() % 4 {
-            0 | 1 => {
-                let n = 6 + rng.next() as usize % 20;
-                let r = scale * rng.range(0.5, 2.0);
-                blob(rng, c, r, n)
-            }
-            2 => {
-                let half = Vec3::new(rng.range(0.3, 2.0), rng.range(0.3, 2.0), rng.range(0.3, 2.0)) * scale;
-                boxed(c - half, c + half, 1 + rng.next() as usize % 4)
-            }
-            _ => {
-                let n = 30 + rng.next() as usize % 60;
-                soup(rng, c, scale, n)
-            }
-        };
-        let a = make(&mut rng, centre);
-        let near = rng.point(centre, 1.5 * scale);
-        let b = make(&mut rng, near);
-        for tol in [1e-4 * scale.max(1.0), 0.0, 1e-2 * scale] {
-            let (want, got) = (deepest_scanning(&a, &b, tol), super::deepest(&a, &b, tol).0);
-            assert_eq!(got.to_bits(), want.to_bits(), "case {case}, tol {tol}: {got} vs {want}");
-            deep += usize::from(want > tol);
-        }
-        assert_queries_match(&mut rng, &b, &format!("case {case}"));
-    }
-    assert!(deep > 60, "the cases reach into each other often enough to test the depth: {deep}");
-}
-
-/// The slow case (#14450): an arm whose r3 pin sits inside a post's r5 pin, its plate meeting
-/// the post's stop block as it turns. The arm's bodies turned about the pin, through the angles
-/// where the plate meets the block's corners, give the depth the scan gives, bit for bit.
-#[test]
-fn the_overlap_depth_of_pins_in_each_other_is_the_scan_of_every_triangle() {
-    let mut s = Session::default();
-    for (name, corner, size, radius) in [("Post", [40.0, 10.0, 0.0], [10.0, 10.0, 20.0], 5), ("Arm", [10.0, -2.0, 0.0], [50.0, 4.0, 20.0], 3)] {
-        run(&mut s, "component.activate", json!({"component": "root"}));
-        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
-        run(&mut s, "solid.box", json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner}));
-        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": radius, "height": 20, "operation": "new"}));
-    }
-    let (post, arm) = (occ(&s, "Post"), occ(&s, "Arm"));
-    let mesh = |b: &solidcraft_kernel::Body| b.mesh(&solidcraft_kernel::MeshTolerance::chord((b.size() * 1e-3).max(1e-3))).unwrap();
-    let bodies = super::placed(&s);
-    let of = |o: u64| bodies.iter().filter(|(path, _)| path.contains(&o)).map(|(_, b)| (mesh(b), b.size())).collect::<Vec<_>>();
-    let (posts, arms) = (of(post), of(arm));
-    assert!(posts.len() == 2 && arms.len() == 2, "two bodies a part");
-    let mut overlapping = 0;
-    for deg in [0.0f64, 5.0, 10.92, 11.5, 20.0, 45.0, 180.0, 300.0, 332.6] {
-        let (sin, cos) = deg.to_radians().det_sin_cos();
-        for (ma, sa) in &arms {
-            let mut turned = ma.clone();
-            for p in &mut turned.positions {
-                *p = Vec3::new(p.x * cos - p.y * sin, p.x * sin + p.y * cos, p.z);
-            }
-            for (mb, sb) in &posts {
-                let tol = 1e-4 * sa.max(*sb).max(1.0);
-                for (x, y) in [(&turned, mb), (mb, &turned)] {
-                    let (want, got) = (deepest_scanning(x, y, tol), super::deepest(x, y, tol).0);
-                    assert_eq!(got.to_bits(), want.to_bits(), "{deg}°: {got} vs {want}");
-                    overlapping += usize::from(want > tol);
-                }
-            }
-        }
-    }
-    // The pins are in each other at every angle (seen at least one way round), and the plate
-    // meets the block at some.
-    assert!(overlapping > 9, "{overlapping}");
+fn check_contact_measures_overlapping_coaxial_cylinders() {
+    let a = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 20.0).unwrap();
+    let b = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 3.0, 20.0).unwrap();
+    let frame = &solidcraft_doc::IDENTITY;
+    let (mut work_left, mut intersections_left) = (super::CONTACT_CHECK_DEPTH_WORK, super::contact_sweep::MAX_INTERSECTIONS);
+    let (pairs, unchecked) = super::collide_set(&[(1, &a, frame), (2, &b, frame)], &mut work_left, &mut intersections_left).unwrap();
+    assert!(unchecked.is_empty(), "{unchecked:?}");
+    let &[(1, 2, depth)] = pairs.as_slice() else { panic!("{pairs:?}") };
+    assert!((depth - 2.0).abs() <= 1e-4 * a.size(), "{depth}");
 }
 
 #[test]
@@ -5947,8 +5814,8 @@ fn a_cable_body_needs_a_diameter_and_reports_a_cable_too_short_to_reach() {
     let failed: f64 = unbuilt["steps"].as_array().unwrap().iter().map(|r| r[1].as_f64().unwrap() - r[0].as_f64().unwrap() + 1.0).sum();
     assert!(failed >= 1.0, "{checked}");
     assert_eq!(checked["samples"].as_f64(), Some(5.0 - failed), "{checked}");
-    // A check its work budget stops at the last sample, where the cable fails, counts the
-    // samples it reached with the cable built, not the one it stopped at: the same as in full.
+    // At the last work-limited sample the cable already fails to build. The
+    // reported checked range ends at the last sample with the cable built.
     assert_eq!(unbuilt["steps"].as_array().and_then(|r| r.last()).map(|r| r[1].clone()), Some(json!(4.0)), "{checked}");
     let p = json!({"study": "Close"});
     let mut cut = |budget| super::analysis::interference_within(&mut s, &p, budget, None);
@@ -5960,7 +5827,8 @@ fn a_cable_body_needs_a_diameter_and_reports_a_cable_too_short_to_reach() {
     }
     let stopped = cut(short).unwrap();
     assert_eq!(stopped["truncated"], json!(true), "{stopped}");
-    assert_eq!(stopped["checked_to"], json!(3.0), "{stopped}");
+    let before_unbuilt = unbuilt["first_step"].as_f64().map(|step| step - 1.0);
+    assert_eq!(stopped["checked_to"].as_f64(), before_unbuilt, "{stopped}");
     assert_eq!(stopped["samples"], checked["samples"], "{stopped}");
 }
 
@@ -5989,6 +5857,170 @@ fn a_cable_body_without_lengths_rounds_its_corners_and_refuses_a_sharp_one() {
     let tube = std::f64::consts::PI * 1.5 * 1.5 * length;
     let (volume, _) = cable_measure(&s);
     assert!((volume - tube).abs() < 1e-3 * tube, "volume {volume} against {tube}");
+}
+
+/// A flat cable along the base plate's top: 30 mm in X, an R8 corner, 30 mm in Y. Its face
+/// looks along `first` at the first anchor and along `corner` round the corner (flat on the bend
+/// where that is `null`).
+fn ribbon_route(s: &mut Session, name: &str, first: Value, corner: Value) -> Value {
+    let anchors = json!([
+        {"occurrence": "Base", "point": [-20, -50, -6], "normal": first},
+        {"occurrence": "Base", "point": [10, -50, -6], "round": true, "radius": 8, "normal": corner},
+        {"occurrence": "Base", "point": [10, -20, -6]}
+    ]);
+    run(s, "route.create", json!({"name": name, "anchors": anchors, "section": {"kind": "ribbon", "width": 16, "thickness": 0.1}}))
+}
+
+#[test]
+fn a_ribbon_bends_flat_round_a_corner_and_the_same_bend_edgewise_is_reported() {
+    let mut s = lid();
+    // The corner turns in XY: a face looking along Y bends the ribbon over its face, its 16 mm
+    // width standing along Z.
+    ribbon_route(&mut s, "Flat", json!([0, 1, 0]), Value::Null);
+    let checked = run(&mut s, "route.check", json!({"route": "Flat", "joint": "Hinge", "from": 0, "to": 90, "samples": 3}));
+    let ribbon = &checked["ribbon"];
+    assert_eq!(ribbon["edgewise"], json!(false), "{checked}");
+    assert_eq!(ribbon["bends"][0]["anchor"], json!(1), "{checked}");
+    assert!(ribbon["bends"][0]["edgewise_deg"].as_f64().is_some_and(|d| d < 1e-6), "{checked}");
+    assert_eq!(ribbon["bends"][0]["folds"], json!(false), "{checked}");
+    assert!(ribbon["max_deg_per_mm"].as_f64().is_some_and(|d| d < 1e-9), "{checked}");
+    assert_eq!(ribbon["unlaid"], json!([]), "{checked}");
+    // Its body: 16 × 0.1 along two 22 mm straights and an R8 quarter circle.
+    run(&mut s, "route.body", json!({"route": "Flat", "body_name": "Cable"}));
+    let length = 44.0 + 4.0 * std::f64::consts::PI;
+    let (volume, _) = cable_measure(&s);
+    assert!((volume - 1.6 * length).abs() < 1e-3 * 1.6 * length, "volume {volume} against {}", 1.6 * length);
+    // Standing on its edge round the same corner, its face along Z: the bend is in its own plane.
+    ribbon_route(&mut s, "On edge", json!([0, 0, 1]), json!([0, 0, 1]));
+    let checked = run(&mut s, "route.check", json!({"route": "On edge", "joint": "Hinge", "from": 0, "to": 90, "samples": 3}));
+    let ribbon = &checked["ribbon"];
+    assert_eq!(ribbon["edgewise"], json!(true), "{checked}");
+    assert_eq!(ribbon["bends"][0]["edgewise"], json!(true), "{checked}");
+    assert!(ribbon["bends"][0]["edgewise_deg"].as_f64().is_some_and(|d| (d - 90.0).abs() < 1e-6), "{checked}");
+    // Face along Z at the start and flat round the corner: it twists a quarter turn over the
+    // 22 mm before the bend, and takes the bend flat.
+    ribbon_route(&mut s, "Twisted in", json!([0, 0, 1]), Value::Null);
+    let checked = run(&mut s, "route.check", json!({"route": "Twisted in", "joint": "Hinge", "from": 0, "to": 90, "samples": 3}));
+    let ribbon = &checked["ribbon"];
+    assert_eq!(ribbon["edgewise"], json!(false), "{checked}");
+    let twist = &ribbon["twists"][0];
+    assert_eq!((twist["from_anchor"].clone(), twist["to_anchor"].clone()), (json!(0), json!(1)), "{checked}");
+    assert!(twist["twist_deg"].as_f64().is_some_and(|d| (d.abs() - 90.0).abs() < 1e-6), "{checked}");
+    assert!(twist["length_mm"].as_f64().is_some_and(|l| (l - 22.0).abs() < 1e-6), "{checked}");
+    assert!(ribbon["max_deg_per_mm"].as_f64().is_some_and(|r| (r - 90.0 / 22.0).abs() < 1e-6), "{checked}");
+}
+
+#[test]
+fn a_ribbons_twist_between_two_held_faces_is_spread_evenly() {
+    let mut s = lid();
+    // 40 mm along X on the base, its face along Z at one end and along Y at the other.
+    let anchors = json!([
+        {"occurrence": "Base", "point": [-20, -50, -6], "normal": [0, 0, 1]},
+        {"occurrence": "Base", "point": [20, -50, -6], "normal": [0, 1, 0]}
+    ]);
+    let made =
+        run(&mut s, "route.create", json!({"name": "Ribbon", "anchors": anchors, "section": {"kind": "ribbon", "width": 16, "thickness": 0.1}}));
+    let id = made["route"].as_u64().unwrap();
+    let checked = run(&mut s, "route.check", json!({"route": id, "joint": "Hinge", "from": 0, "to": 90, "samples": 2}));
+    let twist = &checked["ribbon"]["twists"][0];
+    assert!(twist["twist_deg"].as_f64().is_some_and(|d| (d.abs() - 90.0).abs() < 1e-6), "{checked}");
+    assert!(twist["deg_per_mm"].as_f64().is_some_and(|r| (r - 2.25).abs() < 1e-9), "{checked}");
+    // Its body twists along the 40 mm: still 16 × 0.1 × 40 = 64 mm³, and halfway along (within
+    // 2.5 mm of x = 0, where the face has turned 45° ± 5.6°) its edges reach 8 cos 45° ≈ 5.7 mm
+    // out in Y and in Z, not 8 in one and none in the other.
+    run(&mut s, "route.body", json!({"route": id, "body_name": "Cable"}));
+    let m = crate::kernel::measure(&s.model.state().body("Cable").unwrap().body).unwrap();
+    assert!((m.volume - 64.0).abs() < 0.01 * 64.0, "volume {}", m.volume);
+    let mesh = s.model.state().body("Cable").unwrap().mesh();
+    let middle: Vec<Vec3> = mesh.positions.iter().copied().filter(|p| p.x.abs() < 2.5).collect();
+    let reach_y = middle.iter().map(|p| (p.y + 50.0).abs()).fold(0.0, f64::max);
+    let reach_z = middle.iter().map(|p| (p.z + 6.0).abs()).fold(0.0, f64::max);
+    assert!((5.0..6.5).contains(&reach_y) && (5.0..6.5).contains(&reach_z), "{reach_y} {reach_z} from {} points", middle.len());
+    // Saved and opened again, the section and the normals stay.
+    let listed = run(&mut s, "route.list", json!({}));
+    assert_eq!(listed["routes"][0]["section"], json!({"kind": "ribbon", "width": 16.0, "thickness": 0.1}), "{listed}");
+    assert_eq!(listed["routes"][0]["anchors"][1]["normal"], json!([0.0, 1.0, 0.0]), "{listed}");
+    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(reopened.cable_routes, s.doc.cable_routes);
+}
+
+#[test]
+fn a_ribbon_route_refuses_what_a_flat_cable_does_not_have() {
+    let mut s = lid();
+    let anchors = json!([
+        {"occurrence": "Base", "point": [-20, -50, -6], "normal": [0, 0, 1]},
+        {"occurrence": "Base", "point": [20, -50, -6]}
+    ]);
+    let ribbon = json!({"kind": "ribbon", "width": 16, "thickness": 0.1});
+    let refused = |s: &mut Session, cmd: &str, p: Value| s.execute(cmd, &p).unwrap_err().to_string();
+    let e = refused(&mut s, "route.create", json!({"anchors": anchors, "section": ribbon, "od": 1}));
+    assert!(e.contains("leave `od` out"), "{e}");
+    let e = refused(&mut s, "route.create", json!({"anchors": anchors, "section": ribbon, "cut_length": 50}));
+    assert!(e.contains("not solved yet"), "{e}");
+    let e = refused(&mut s, "route.create", json!({"anchors": anchors, "od": 1}));
+    assert!(e.contains("ribbon `section`"), "{e}");
+    let e = refused(&mut s, "route.create", json!({"anchors": anchors, "section": {"kind": "ribbon", "width": 0.1, "thickness": 16}}));
+    assert!(e.contains("at least its `thickness`"), "{e}");
+    let e = refused(&mut s, "route.check", json!({"anchors": anchors, "joint": "Hinge", "from": 0, "to": 90}));
+    assert!(e.contains("saved route with a ribbon"), "{e}");
+    // A normal along the route holds no face: the body says which anchor.
+    let along = json!([
+        {"occurrence": "Base", "point": [-20, -50, -6], "normal": [1, 0, 0]},
+        {"occurrence": "Base", "point": [20, -50, -6]}
+    ]);
+    run(&mut s, "route.create", json!({"name": "Along", "anchors": along, "section": ribbon}));
+    let error = match s.execute("route.body", &json!({"route": "Along", "body_name": "Along"})) {
+        Err(e) => e.to_string(),
+        Ok(_) => s.doc.features.last().and_then(|f| s.model.result(f.id)).and_then(|r| r.error.as_ref().map(ToString::to_string)).unwrap_or_default(),
+    };
+    assert!(error.contains("anchor 1") && error.contains("along the route"), "{error}");
+    // Clearing the section makes the route round again; its normals are then not read.
+    let made = run(&mut s, "route.create", json!({"name": "Was flat", "anchors": anchors, "section": ribbon}));
+    run(&mut s, "route.edit", json!({"route": made["route"], "section": null, "od": 2}));
+    let listed = run(&mut s, "route.list", json!({}));
+    assert_eq!(listed["routes"][1]["section"], Value::Null, "{listed}");
+    assert_eq!(listed["routes"][1]["od"], json!(2.0), "{listed}");
+    // ...and its listing gives no normal back, so the listed anchors make a round route again.
+    assert_eq!(listed["routes"][1]["anchors"][0]["normal"], Value::Null, "{listed}");
+    let again: Vec<Value> = listed["routes"][1]["anchors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| json!({"occurrence": a["path"], "point": a["at"], "normal": a["normal"]}))
+        .collect();
+    run(&mut s, "route.edit", json!({"route": made["route"], "anchors": again}));
+    // The clearance checks sweep a round cable: a ribbon's width would go unchecked.
+    for key in ["against", "solved_against"] {
+        let mut p = json!({"route": "Along", "od": 1, "joint": "Hinge", "from": 0, "to": 90});
+        p[key] = json!(["Lid"]);
+        let e = refused(&mut s, "route.check", p);
+        assert!(e.contains(&format!("`{key}` checks a round cable")), "{e}");
+    }
+}
+
+/// A ribbon held flat for 100 mm, turned 5° over the next 1 mm and held so for 100 mm more: its
+/// body lofts through sections, and the first stretch keeps its 4 × 1 section, not bent towards
+/// the twist beside it.
+#[test]
+fn a_ribbons_held_stretch_keeps_its_section_beside_a_short_twist() {
+    let mut s = lid();
+    let turned = [0.0, -(5f64.to_radians().det_sin()), 5f64.to_radians().det_cos()];
+    let anchors = json!([
+        {"occurrence": "root", "point": [0, 0, 0], "normal": [0, 0, 1]},
+        {"occurrence": "root", "point": [100, 0, 0], "normal": [0, 0, 1]},
+        {"occurrence": "root", "point": [101, 0, 0], "normal": turned},
+        {"occurrence": "root", "point": [201, 0, 0], "normal": turned}
+    ]);
+    run(&mut s, "route.create", json!({"name": "Held", "anchors": anchors, "section": {"kind": "ribbon", "width": 4, "thickness": 1}}));
+    run(&mut s, "route.body", json!({"route": "Held", "body_name": "Cable"}));
+    let m = crate::kernel::measure(&s.model.state().body("Cable").unwrap().body).unwrap();
+    assert!((m.volume - 804.0).abs() < 0.005 * 804.0, "volume {}", m.volume);
+    // Around x = 50 the section is 4 wide in Y and 1 thick in Z, centred on the axis.
+    let mesh = s.model.state().body("Cable").unwrap().mesh();
+    let middle: Vec<Vec3> = mesh.positions.iter().copied().filter(|p| (p.x - 50.0).abs() < 25.0).collect();
+    let reach_y = middle.iter().map(|p| p.y.abs()).fold(0.0, f64::max);
+    let reach_z = middle.iter().map(|p| p.z.abs()).fold(0.0, f64::max);
+    assert!(!middle.is_empty() && (reach_y - 2.0).abs() < 0.02 && (reach_z - 0.5).abs() < 0.02, "{reach_y} {reach_z}");
 }
 
 #[test]

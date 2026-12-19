@@ -2539,6 +2539,37 @@ impl FilletSession<'_> {
         let mut kept_rounds: BTreeSet<usize> = BTreeSet::new();
         // #18646: each kept piece of a round's face, with its round
         let mut piece_round: BTreeMap<FaceId, usize> = BTreeMap::new();
+        // #33398: for concave overflow trims, a cap or corner face of `sheet` adjacent to a
+        // round face with `continued_cliffs` inherits those continued walls so the cap is
+        // clipped flush to the same outer wall and its crease chains cleanly with the round's.
+        let mut adjacent_cliff_solvers: BTreeMap<FaceId, Vec<usize>> = BTreeMap::new();
+        if self.executive.took_concave_overflow_trim && !self.executive.roll_over_pass {
+            for s in crate::topology::brep::p1::faces(&sheet, None)? {
+                if round_of.contains_key(&s) {
+                    continue;
+                }
+                let mut adj = Vec::new();
+                for e in face::p4::edges(&sheet, s, None, false, None)? {
+                    for nb in edge::faces(&sheet, e, None)? {
+                        if nb == s {
+                            continue;
+                        }
+                        if let Some(&i) = round_of.get(&nb) {
+                            if solvers.get(i).is_some_and(|sol| {
+                                self.executive.continued_cliffs.contains_key(sol)
+                            }) && !adj.contains(&i)
+                            {
+                                adj.push(i);
+                            }
+                        }
+                    }
+                }
+                if !adj.is_empty() {
+                    adjacent_cliff_solvers.insert(s, adj);
+                }
+            }
+        }
+        let mut cap_cliff_walls: BTreeMap<FaceId, Vec<FaceId>> = BTreeMap::new();
 
         // each round's side of the body (the fork's ce748fa): a
         // convex blend's sheet lies in the material it takes off, a concave blend's (an open
@@ -2583,11 +2614,18 @@ impl FilletSession<'_> {
             sheet_box.expand_absolute(on_tol);
             let sheet_edges = face::p4::edges(&sheet, s, None, false, None)?;
             let mut cliffs: BTreeMap<FaceId, Option<ContinuedWall>> = BTreeMap::new();
-            if let Some(crossings) = round_of
-                .get(&s)
-                .and_then(|&i| solvers.get(i))
-                .and_then(|solver| self.executive.continued_cliffs.get(solver))
-            {
+            let cliff_solvers: Vec<usize> = if let Some(&i) = round_of.get(&s) {
+                vec![i]
+            } else {
+                adjacent_cliff_solvers.get(&s).cloned().unwrap_or_default()
+            };
+            for i in cliff_solvers {
+                let Some(crossings) = solvers
+                    .get(i)
+                    .and_then(|solver| self.executive.continued_cliffs.get(solver))
+                else {
+                    continue;
+                };
                 for &(rim, wall) in crossings {
                     continued_walls.entry(wall).or_default().insert(rim);
                     if let std::collections::btree_map::Entry::Vacant(entry) = cliffs.entry(wall) {
@@ -2917,6 +2955,8 @@ impl FilletSession<'_> {
                     kept_rounds.insert(i);
                     piece_round.insert(p, i);
                     kept_of_s.push((p, domain));
+                } else if !cliffs.is_empty() {
+                    cap_cliff_walls.insert(p, cliffs.keys().copied().collect());
                 }
             }
             if kept_of_s.len() > 1 {
@@ -3040,13 +3080,16 @@ impl FilletSession<'_> {
                     // A shared target face can carry an ordinary rail from a
                     // different span. Only this span's crease extends into void.
                     let fills_void = rim.is_some()
-                        && edge::faces(&sheet, e, None)?
-                            .iter()
-                            .filter_map(|face| piece_round.get(face))
-                            .filter_map(|&i| solvers.get(i))
-                            .filter_map(|solver| self.executive.continued_cliffs.get(solver))
-                            .flatten()
-                            .any(|&(_, wall)| wall == f);
+                        && edge::faces(&sheet, e, None)?.iter().any(|face| {
+                            piece_round
+                                .get(face)
+                                .and_then(|&i| solvers.get(i))
+                                .and_then(|solver| self.executive.continued_cliffs.get(solver))
+                                .is_some_and(|cs| cs.iter().any(|&(_, wall)| wall == f))
+                                || cap_cliff_walls
+                                    .get(face)
+                                    .is_some_and(|walls| walls.contains(&f))
+                        });
                     if fills_void {
                         cliff_rails.push(rail);
                     } else {

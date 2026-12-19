@@ -24,6 +24,16 @@
 //! [`extend_trim`] makes it: the edge moved outward by the distance, its neighbours carried
 //! along their tangents to meet it, its holes kept; every continuation is the plane itself.
 //!
+//! A curved face that is its surface's whole box, the edge all of one side of it, grows its
+//! surface past that side by one extension parameter, solved so the distance is met at the
+//! side's middle. Asked the distance all along the edge ([`Measure::AllAlong`], what
+//! [`extend_sheet`] asks), it does so only where that parameter makes one distance all along the
+//! side ([`Surface::distance_is_uniform`]: a cylinder, a cone along its lines, a B-spline whose
+//! rows are translates square to their translation); any other grows its trim within the
+//! surface as a trimmed face does (below), and where that cannot be built grows its surface as
+//! before, said so ([`ExtendNote::MiddleOnly`]). A caller that grows a sheet's faces one by one
+//! and sews them asks the middle ([`Measure::AtMiddle`]).
+//!
 //! A face on a curved surface that is not its surface's whole box, or whose edge is not all of
 //! one side of it (a trimmed edge), or that has holes, grows its trim within the surface the
 //! same way, the plane's straight lines the surface's geodesics, as the kernel's
@@ -72,6 +82,42 @@ pub enum Continuation {
     Tangent,
     /// Curvature continuous.
     Curvature,
+}
+
+/// Where an extension's distance is met along the edge it grows past.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Measure {
+    /// All along the edge: every point of the new edge lies the distance from the old one,
+    /// across the surface. A curved face that is its surface's whole box grows its surface past
+    /// the side only where one extension parameter makes the same length on every row
+    /// ([`Surface::distance_is_uniform`]); otherwise its trim grows within the surface
+    /// ([`extend_trim_on_surface`]: the edge's geodesic offset), and where that cannot be built
+    /// the surface grows past the side as [`Measure::AtMiddle`] has it, with
+    /// [`ExtendNote::MiddleOnly`].
+    AllAlong,
+    /// At the middle of the side of its surface's box the edge runs along, for a curved face
+    /// that is that whole box: one extension parameter for the whole side, solved there
+    /// ([`Surface::extended_by_distance`]). For a caller that grows the faces of a sheet one
+    /// by one and sews them again: their sides then run on as the surfaces' own parameter
+    /// lines, as it finds where they meet ([`extend_distances_at_corners`]).
+    AtMiddle,
+}
+
+/// What a caller may want to say about an extension that built ([`extend_sheet_measured`]).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum ExtendNote {
+    /// Asked [`Measure::AllAlong`], the distance is met at the middle of the side only: the
+    /// edge's offset across the surface could not be built at that distance (it folds over
+    /// itself, leaves the surface, or the surface cannot be continued under it), so the surface
+    /// grew past the side by one parameter, as [`Measure::AtMiddle`] has it.
+    MiddleOnly {
+        /// The longest distance the offset route names that it builds, where it names one.
+        uniform_up_to: Option<f64>,
+        /// Why the offset route did not build: its refusal or failure, typed as it was, so the
+        /// reason is kept although the extension builds.
+        why: Error,
+    },
 }
 
 /// Points sampled along a side to find whether an edge runs along all of it.
@@ -214,12 +260,12 @@ fn grown_side(
 const NOT_A_SIDE: &str = "a side of the box that is not a side of the face";
 /// [`grown_side`]'s refusal of an edge that runs along no side of the box.
 const NOT_ALL_OF_A_SIDE: &str = "an edge that is not all of one side of the box";
-/// [`surface_grown`]'s refusal of a face with holes.
+/// [`whole_box_side`]'s refusal of a face with holes.
 const HOLED: &str = "a face with holes";
-/// [`surface_grown`]'s refusal of a face that is not its surface's whole box.
+/// [`whole_box_side`]'s refusal of a face that is not its surface's whole box.
 const NOT_WHOLE_BOX: &str = "a face that is not its surface's whole box";
 
-/// Whether [`surface_grown`]'s refusal says the face is trimmed within its surface, the edge
+/// Whether [`whole_box_side`]'s refusal says the face is trimmed within its surface, the edge
 /// not a side of its box (holes, a box not the face's, an edge along no side of it): the face
 /// whose trim grows within the surface instead ([`extend_trim_on_surface`]).
 fn trimmed_within(e: &Error) -> bool {
@@ -285,7 +331,11 @@ fn extension(
 /// the attributes of the faces and sides they continue, each face facing the way it did.
 ///
 /// - A sheet of one face: the edge all of one side of the face, its surface's whole box; the
-///   face continued on its surface extended, given back its analytic kind where it has one. A
+///   face continued on its surface extended, given back its analytic kind where it has one,
+///   where one extension parameter makes the distance all along the side
+///   ([`Surface::distance_is_uniform`]); a curved face where it does not grows its trim within
+///   its surface as a trimmed one does (below), every point of the new edge the distance from
+///   the old, or where that cannot be built its surface as before ([`extend_sheet_measured`]). A
 ///   face on a surface that goes on past its trims (a plane) that is not its surface's whole box,
 ///   or has holes, is extended by growing its trim ([`extend_trim`]: the edge, on its outer loop,
 ///   moved `distance` outward, its neighbours carried along their tangents), the same for every
@@ -341,6 +391,25 @@ pub fn extend_sheet(
     distance: f64,
     how: Continuation,
 ) -> Result<Body> {
+    extend_sheet_measured(sheet, order, edge, distance, how, Measure::AllAlong).map(|(b, _)| b)
+}
+
+/// [`extend_sheet`] with the distance met where `measure` says, and what the caller may want to
+/// say about the extension ([`ExtendNote`]; none for most). [`extend_sheet`] is this
+/// [`Measure::AllAlong`], its note dropped.
+///
+/// # Errors
+/// Those of [`extend_sheet`]. [`Measure::AllAlong`] refuses nothing [`Measure::AtMiddle`]
+/// builds: where a curved face's offset route cannot be built, the face grows as
+/// [`Measure::AtMiddle`] has it (with [`ExtendNote::MiddleOnly`]), or is refused as that is.
+pub fn extend_sheet_measured(
+    sheet: &Body,
+    order: &Order,
+    edge: usize,
+    distance: f64,
+    how: Continuation,
+    measure: Measure,
+) -> Result<(Body, Option<ExtendNote>)> {
     if !(distance.is_finite() && distance > 0.0) {
         return Err(Error::Argument);
     }
@@ -355,11 +424,11 @@ pub fn extend_sheet(
         let faces = brep_p1::faces(b, None)?;
         match faces.as_slice() {
             [] => return Ok(Err(Error::Unsupported("a sheet with no faces"))),
-            [f] => return one_face(k, b, *f, picked, how, distance),
+            [f] => return one_face(k, b, *f, picked, how, distance, measure),
             _ => {}
         }
         if let Some(pieces) = one_surface(k, b)? {
-            return pieces_extended(k, b, &pieces, picked, how, distance);
+            return Ok(pieces_extended(k, b, &pieces, picked, how, distance)?.map(plain));
         }
         let mut planes = true;
         for &f in &faces {
@@ -368,13 +437,18 @@ pub fn extend_sheet(
         if planes {
             merged_extended(k, b, picked, how, distance)
         } else {
-            side_extended(k, b, &faces, picked, how, distance)
+            Ok(side_extended(k, b, &faces, picked, how, distance)?.map(plain))
         }
     })
-    .and_then(|r| r.map(Body::new))
+    .and_then(|r| r.map(|(b, note)| (Body::new(b), note)))
 }
 
-/// [`extend_sheet`] on a sheet of one face `f`.
+/// An extension with nothing to say about it.
+fn plain(b: Brep) -> (Brep, Option<ExtendNote>) {
+    (b, None)
+}
+
+/// [`extend_sheet`] on a sheet of one face `f`, the distance met where `measure` says.
 fn one_face(
     k: &mut Kernel,
     b: &Brep,
@@ -382,7 +456,8 @@ fn one_face(
     picked: EdgeId,
     how: Continuity,
     distance: f64,
-) -> solidcore::Result<Result<Brep>> {
+    measure: Measure,
+) -> solidcore::Result<Result<(Brep, Option<ExtendNote>)>> {
     let Some(surf) = face_p2::surface(b, f)?.cloned() else {
         return Ok(Err(Error::Unsupported("a face with no surface")));
     };
@@ -390,27 +465,77 @@ fn one_face(
     let dom = face_p2::uv_domain(b, f)?;
     if !surf.reaches_past_trims() {
         // a face that is its surface's whole box, the edge all of one side of it, grows its
-        // surface past that side; one trimmed within its surface (or with holes) grows its trim
+        // surface past that side where one parameter means one distance all along it (or the
+        // middle is asked); one trimmed within its surface (or with holes) grows its trim
         // within the surface, the surface continued past its box where the trim needs it
-        return match surface_grown(k, b, f, &surf, &dom, holed, picked, how, distance)? {
-            Err(e) if trimmed_within(&e) => curved_trim_grown(k, b, f, picked, how, distance),
-            r => Ok(r),
+        let grow = match whole_box_side(k, b, f, &surf, &dom, holed, picked)? {
+            Ok(s) => s,
+            Err(e) if trimmed_within(&e) => {
+                return Ok(curved_trim_grown(k, b, f, picked, how, distance)?.map(plain))
+            }
+            Err(e) => return Ok(Err(e)),
         };
+        if measure == Measure::AtMiddle || surf.distance_is_uniform(k, grow, how)? {
+            return Ok(surface_grown(k, b, f, &surf, &dom, grow, how, distance)?.map(plain));
+        }
+        return all_along(k, b, f, &surf, &dom, grow, picked, how, distance);
     }
     // a face on a surface that goes on past its trims (a plane) grows the surface as any face
     // does when it is the surface's whole box (the plane widened); otherwise, or where that is
     // refused, it grows its trim within the surface, the same for every continuation, its holes
     // kept
-    if !holed && surf.is_whole_box(k, &dom)? {
+    if let Ok(grow) = whole_box_side(k, b, f, &surf, &dom, holed, picked)? {
         // a distance below the side's resolution is the answer whatever the route: there is no
         // extension that short (the trim's route would only refuse it otherwise)
         if let r @ (Ok(_) | Err(Error::NoEffect)) =
-            surface_grown(k, b, f, &surf, &dom, holed, picked, how, distance)?
+            surface_grown(k, b, f, &surf, &dom, grow, how, distance)?
         {
-            return Ok(r);
+            return Ok(r.map(plain));
         }
     }
-    trim_grown(k, b, f, picked, distance)
+    Ok(trim_grown(k, b, f, picked, distance)?.map(plain))
+}
+
+/// [`one_face`] on a curved face that is its surface's whole box, side `grow` of which the
+/// picked edge is all of, where one extension parameter does not make one distance along it
+/// ([`Surface::distance_is_uniform`]): its trim grown within the surface by the edge's offset
+/// across it ([`curved_trim_grown`]), every point of the new edge the distance from the old.
+/// Where that is not built (its offset folds over itself or leaves the surface, the surface
+/// cannot be continued under it, any other refusal or failure of that route but a
+/// cancellation), the surface grows past the side as [`Measure::AtMiddle`] has it
+/// ([`surface_grown`]), with [`ExtendNote::MiddleOnly`] keeping that route's refusal, or is
+/// refused as that is: what builds measured at the middle builds here. A distance no farther
+/// than the body's tolerance is such a refusal too ([`Error::NoEffect`]): the edge's offset is
+/// not measured below it, while the step solved at the middle can move the side's ends much
+/// farther than the distance where the side is much faster there, so it is said, not silent.
+#[allow(clippy::too_many_arguments)]
+fn all_along(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    surf: &Surface,
+    dom: &Extent2d,
+    grow: BoxSide,
+    picked: EdgeId,
+    how: Continuity,
+    distance: f64,
+) -> solidcore::Result<Result<(Brep, Option<ExtendNote>)>> {
+    // The offset route is tried first and the box route kept where it does not build: a case
+    // that built on main (measured at the middle) must still build. Which route builds is not
+    // known before trying (a fold, a surface that cannot be continued under the trim, a
+    // geodesic that does not settle); its refusal is kept in the note, typed, not dropped.
+    let why = match curved_trim_grown(k, b, f, picked, how, distance) {
+        Ok(Ok(r)) => return Ok(Ok(plain(r))),
+        Err(e) if e.is_cancelled() => return Err(e),
+        Ok(Err(why)) => why,
+        Err(e) => refused(e),
+    };
+    let uniform_up_to = match why {
+        Error::TooFar { largest } => largest,
+        _ => None,
+    };
+    let note = Some(ExtendNote::MiddleOnly { uniform_up_to, why });
+    Ok(surface_grown(k, b, f, surf, dom, grow, how, distance)?.map(|r| (r, note)))
 }
 
 /// [`one_face`] on a plane face by its trim ([`extend_trim`]): the edge, on its outer loop,
@@ -484,8 +609,33 @@ fn curved_trim_grown(
     finish(k, r, Expect::FACES)
 }
 
-/// [`one_face`] by its surface `surf` (the face's box `dom`) extended past the side `picked`
-/// runs along: the face its surface's whole box, without holes; the extension given back its
+/// The side of the box `dom` of face `f`'s surface `surf` that `picked` runs along all of, the
+/// face that surface's whole box, without holes ([`surface_grown`]'s face).
+fn whole_box_side(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    surf: &Surface,
+    dom: &Extent2d,
+    holed: bool,
+    picked: EdgeId,
+) -> solidcore::Result<Result<BoxSide>> {
+    if holed {
+        return Ok(Err(Error::Unsupported(HOLED)));
+    }
+    let edges = face_p4::edges(b, f, None, false, None)?;
+    if !edges.contains(&picked) {
+        return Ok(Err(Error::Argument));
+    }
+    // the face is its surface's whole box, as the kernel's extension decides it
+    if !surf.is_whole_box(k, dom)? {
+        return Ok(Err(Error::Unsupported(NOT_WHOLE_BOX)));
+    }
+    grown_side(k, b, surf, dom, &edges, picked, near(b))
+}
+
+/// [`one_face`] by its surface `surf` (the face's box `dom`) extended past side `grow`
+/// ([`whole_box_side`]), the distance met at the side's middle; the extension given back its
 /// analytic kind where it has one ([`Surface::copy_and_add_analytics`]: a B-spline that is a
 /// plane, a plane).
 #[allow(clippy::too_many_arguments)]
@@ -495,27 +645,12 @@ fn surface_grown(
     f: FaceId,
     surf: &Surface,
     dom: &Extent2d,
-    holed: bool,
-    picked: EdgeId,
+    grow: BoxSide,
     how: Continuity,
     distance: f64,
 ) -> solidcore::Result<Result<Brep>> {
-    if holed {
-        return Ok(Err(Error::Unsupported(HOLED)));
-    }
     let edges = face_p4::edges(b, f, None, false, None)?;
-    if !edges.contains(&picked) {
-        return Ok(Err(Error::Argument));
-    }
     let on = near(b);
-    // the face is its surface's whole box, as the kernel's extension decides it
-    if !surf.is_whole_box(k, dom)? {
-        return Ok(Err(Error::Unsupported(NOT_WHOLE_BOX)));
-    }
-    let grow = match grown_side(k, b, surf, dom, &edges, picked, on)? {
-        Ok(s) => s,
-        Err(e) => return Ok(Err(e)),
-    };
     let (grown, mapped) = match extension(surf.extended_by_distance(k, dom, grow, how, distance))? {
         Ok(made) => made,
         Err(e) => return Ok(Err(e)),
@@ -630,7 +765,7 @@ fn merged_extended(
     picked: EdgeId,
     how: Continuity,
     distance: f64,
-) -> solidcore::Result<Result<Brep>> {
+) -> solidcore::Result<Result<(Brep, Option<ExtendNote>)>> {
     let merged = merged_faces(k, b)?;
     let faces = brep_p1::faces(&merged.brep, None)?;
     let [f] = faces.as_slice() else {
@@ -644,7 +779,8 @@ fn merged_extended(
         Some(&(_, None)) => return Ok(Err(Error::Unsupported("an edge between two faces"))),
         Some(&(_, Some(now))) => now,
     };
-    one_face(k, &merged.brep, *f, edge, how, distance)
+    // a plane: one route whatever the measure
+    one_face(k, &merged.brep, *f, edge, how, distance, Measure::AllAlong)
 }
 
 /// [`extend_sheet`] on any other sheet of `faces`: one side across a curved face and the plane
@@ -731,7 +867,7 @@ pub fn past_corner_ordered(
 /// loop) moves across its face, in order, when they are extended `distance` together as `how`
 /// says, so that faces whose picked edges meet at a side they share (a corner) end on one point
 /// of it: the kernel's [`corner_distances`]. Each face then grows alone by its distance, by
-/// [`extend_sheet`]'s route for it, and the caller sews them.
+/// [`extend_sheet_measured`]'s route for it at [`Measure::AtMiddle`], and the caller sews them.
 ///
 /// Ops tells the kernel which faces grow their trim within their surfaces (the faces
 /// [`extend_sheet`] routes to [`extend_trim`] or [`extend_trim_on_surface`]): only
@@ -797,9 +933,10 @@ pub fn extend_distances_at_corners(
     .and_then(|r| r)
 }
 
-/// Whether [`extend_sheet`] grows face `f` of `b` past its edge `picked` by its trim within its
-/// surface ([`trim_grown`], [`curved_trim_grown`]) rather than its surface past a side of its box
-/// ([`surface_grown`]), as [`one_face`] routes it: a face with holes or that is not its surface's
+/// Whether [`extend_sheet_measured`] grows face `f` of `b` past its edge `picked` by its trim
+/// within its surface ([`trim_grown`], [`curved_trim_grown`]) rather than its surface past a side
+/// of its box ([`surface_grown`]), as [`one_face`] routes it at [`Measure::AtMiddle`] (the faces
+/// of a sheet grown one by one and sewn, which this solve is for): a face with holes or that is not its surface's
 /// whole box; a plane that is its whole box whose edge is not all of one side of it, or whose
 /// widening by `distance` is refused (the plane's trim grows instead: a sloping top of a wall whose
 /// outline still fills its plane's box); a curved face whose edge is not all of one side of its

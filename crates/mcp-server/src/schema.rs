@@ -200,6 +200,7 @@ pub fn check_arguments(defs: &[Value], name: &str, args: &Value) -> Result<(), S
                 continue;
             }
             let valid: Vec<&str> = props.map(|p| p.keys().map(String::as_str).collect()).unwrap_or_default();
+            let hint = nearest(k, &valid).map(|s| format!(" (did you mean `{s}`?)")).unwrap_or_default();
             let valid = if valid.is_empty() { "none".to_string() } else { valid.join(", ") };
             let k_shown: String = k.chars().take(64).collect();
             if name == "measure" && k == "bodies" {
@@ -212,7 +213,7 @@ pub fn check_arguments(defs: &[Value], name: &str, args: &Value) -> Result<(), S
                     "inspect_design: unknown argument `include`; toggle sections with booleans (`bodies`, `timeline`, `sketches`, `joints`, `measure`); its arguments are: {valid}"
                 ));
             }
-            return Err(format!("{name}: unknown argument `{k_shown}`; its arguments are: {valid}"));
+            return Err(format!("{name}: unknown argument `{k_shown}`{hint}; its arguments are: {valid}"));
         };
         if v.is_null() {
             continue;
@@ -243,6 +244,23 @@ pub fn check_arguments(defs: &[Value], name: &str, args: &Value) -> Result<(), S
         }
     }
     Ok(())
+}
+
+/// The argument `key` was probably meant to be: the one of `names` a few letters away (`bodys`
+/// for `bodies`, `View` for `view`), when exactly one is nearest. A long key is not compared.
+fn nearest<'a>(key: &str, names: &[&'a str]) -> Option<&'a str> {
+    let key = key.to_ascii_lowercase();
+    if key.is_empty() || key.len() > 64 {
+        return None;
+    }
+    let near = (key.chars().count() / 4).max(2).min(key.chars().count() - 1);
+    let mut found: Vec<(usize, &str)> =
+        names.iter().map(|n| (edit_distance(&key, &n.to_ascii_lowercase()), *n)).filter(|(d, _)| *d <= near).collect();
+    found.sort_unstable();
+    match found.as_slice() {
+        [(d, n), rest @ ..] if rest.first().is_none_or(|(next, _)| next > d) => Some(n),
+        _ => None,
+    }
 }
 
 /// Check `args` against prompt `name` as `defs` list it (MCP `Prompt`): unknown prompt, missing

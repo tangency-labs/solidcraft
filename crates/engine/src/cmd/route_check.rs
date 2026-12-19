@@ -10,19 +10,22 @@
 
 use cad_geom::det::DetMath;
 use serde_json::{Value, json};
-use solidcraft_doc::routes::{CableRoute, RouteAnchor};
+use solidcraft_doc::routes::{CableRoute, RouteAnchor, RouteSection};
 use solidcraft_feature_route::shape::{
     Hold, SWEEP_ARC_TURN, Shape, ShapeAnchor, ShapeError, ShapeOptions, Wall, WallContact, WallError, shape, shape_with_wall,
 };
-use solidcraft_feature_route::{RoundedOutcome, RoundedSample, Unresolved, Unrounded, measure, rounded, tube, tube_chord_error};
+use solidcraft_feature_route::{
+    LaidError, RibbonLaidError, RoundedOutcome, RoundedSample, Unresolved, Unrounded, measure, rounded, tube, tube_chord_error,
+};
 use solidcraft_geom::mesh_distance::TriangleSet;
 
 use crate::params::bad;
 use crate::schema::motion_play::{ContactStop, LoopStop};
 use crate::schema::route_check::{
     MAX_ANCHORS, RouteAnchorParam, RouteBend, RouteCheckParams, RouteChecked, RouteClearance, RouteJointValues, RouteLength, RouteOverlap, RoutePose,
-    RouteRounded, RouteRoundedSample, RouteSelfContact, RouteShape, RouteShapeSample, RouteSlackLoop, RouteSolvedInterference, RouteSolvedSample,
-    RouteSolvedVerdict, RouteTurn, RouteUnresolved, RouteUnrounded, RouteWallSample,
+    RouteRibbon, RouteRibbonBend, RouteRibbonTwist, RouteRibbonUnlaid, RouteRounded, RouteRoundedSample, RouteSelfContact, RouteShape,
+    RouteShapeSample, RouteSlackLoop, RouteSolvedInterference, RouteSolvedSample, RouteSolvedVerdict, RouteTurn, RouteUnresolved, RouteUnrounded,
+    RouteWallSample,
 };
 use crate::{Result, Session, Vec3};
 
@@ -67,7 +70,11 @@ pub(crate) const DOC: &str = "route: a saved route, by id or name — or anchors
      od: {sample, distance_mm, at} or null)}, solved_interference? (with `solved_against`) {samples: [{sample, requested: [{joint, \
      values}], reached: [{joint, values}], unbuilt?: why no cable body stands at the pose, parts: [{part, body, result: overlap|no_overlap|\
      uncertain|unchecked, reason?, volume_mm3?}]}] (every pose the motion reached; past `stopped_at` none were visited), decided, \
-     undecided} (the design is not changed)";
+     undecided}, ribbon? (a saved route with a ribbon `section`, laid along its anchors) {width_mm, thickness_mm, bends: [{anchor, \
+     radius_mm, edgewise_deg: how far the face leans from a flat bend (0 over its face, 90 in its own plane), edgewise: over 1°, \
+     folds: radius under half the thickness, at_sample}], twists: [{from_anchor, to_anchor, twist_deg, length_mm, deg_per_mm, \
+     at_sample}] (between neighbouring anchors that hold the face; each at its fastest pose), edgewise, max_deg_per_mm, unlaid: \
+     [{sample, reason}]} (the design is not changed)";
 
 /// The sides of the tube's cross-section polygon; its chord comes off every clearance gap.
 const TUBE_SIDES: usize = 16;
@@ -181,6 +188,9 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     // on; ad-hoc ones are resolved below.
     let (saved, anchors, Bends { radii, corners }) = match (params.anchors, params.route) {
         (Some(anchors), None) => {
+            if anchors.iter().any(|anchor| anchor.normal.is_some()) {
+                return Err(bad(cmd, "an anchor's `normal` holds a flat cable's face: check a saved route with a ribbon `section`"));
+            }
             let bends = Bends::given(&anchors, default_radius, cmd)?;
             (None, anchors, bends)
         }
@@ -228,6 +238,13 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
         for (i, anchor) in route.anchors.iter().enumerate() {
             super::routes::saved_anchor_at(&t, route, i, anchor, cmd)?;
         }
+    }
+    // The clearance checks sweep a round tube or body of `od`: a flat cable's width would go
+    // unchecked, and a part it crosses could pass as clear.
+    if saved.is_some_and(|route| route.section.is_some())
+        && let Some(key) = ["against", "solved_against"].into_iter().find(|key| p.get(*key).is_some())
+    {
+        return Err(bad(cmd, format!("`{key}` checks a round cable: a flat (ribbon) route's clearance is not checked yet")));
     }
 
     let model_keys = params.motion.study.is_some()
@@ -395,6 +412,9 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let mut sampled_directions: Vec<Vec<Option<Vec3>>> = Vec::new();
+    // A flat cable's face normals at every pose, where its anchors' parts turn them.
+    let ribbon = saved.and_then(|route| route.section.map(|section| (route, section)));
+    let mut sampled_normals: Vec<Vec<Option<Vec3>>> = Vec::new();
     let count = saved.map_or(anchored.len(), |route| route.anchors.len());
     let (default, given, mut plan) = super::motion_plan(s, p, cmd)?;
     let n = super::sample_count(p, default.min(super::MAX_TRACE), super::MAX_TRACE, cmd)?;
@@ -474,6 +494,14 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
                 .map(|(path, d)| d.map(|d| super::path_world(&t, path, cmd).map(|m| super::routes::turned(&m, d))).transpose())
                 .collect::<Result<Vec<_>>>()?;
             sampled_directions.push(directions);
+        }
+        if let Some((route, _)) = ribbon {
+            let normals = route
+                .anchors
+                .iter()
+                .map(|a| a.normal.map(|n| super::path_world(&t, &a.occurrence, cmd).map(|m| super::routes::turned(&m, n))).transpose())
+                .collect::<Result<Vec<_>>>()?;
+            sampled_normals.push(normals);
         }
         sampled.push(at);
         if r["stopped_by_loop"].is_object() || r["stopped_by_contact"].is_object() {
@@ -586,6 +614,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             }),
             shape,
             solved_interference,
+            ribbon: ribbon.map(|(_, section)| ribbon_reply(section, &sampled, &sampled_normals, &corners)),
             param_warnings: Vec::new(),
         },
     )
@@ -936,6 +965,76 @@ fn solved_interference(
 fn world_point(t: &Session, path: &[u64], local: Vec3, cmd: &str) -> Result<Vec3> {
     let point = solidcraft_doc::apply_point(&super::path_world(t, path, cmd)?, local);
     point.is_finite().then_some(point).ok_or_else(|| bad(cmd, "an anchor's world point is not finite"))
+}
+
+/// A flat cable's face may lean this far from a corner's bend plane, degrees, before the bend is
+/// called edgewise: a ribbon takes that much by flexing, not creasing.
+const EDGEWISE_DEG: f64 = 1.0;
+
+/// How a flat cable lies along its route at every pose sampled: each rounded corner's bend at the
+/// pose it leans most from a flat one, each twist at the pose it is fastest, and the poses where
+/// it could not be laid.
+fn ribbon_reply(section: RouteSection, sampled: &[Vec<Vec3>], normals: &[Vec<Option<Vec3>>], corners: &[(usize, f64)]) -> RouteRibbon {
+    let RouteSection::Ribbon { width, thickness } = section;
+    let mut bends: Vec<RouteRibbonBend> = Vec::new();
+    let mut twists: Vec<RouteRibbonTwist> = Vec::new();
+    let mut unlaid = Vec::new();
+    for (sample, (pose, normals)) in sampled.iter().zip(normals).enumerate() {
+        let laid = match solidcraft_feature_route::laid_ribbon(pose, corners, normals) {
+            Ok(laid) => laid,
+            Err(e) => {
+                let reason = match e {
+                    RibbonLaidError::Laid(LaidError::Sharp { corner }) => format!("the route turns at anchor {corner} without rounding it"),
+                    RibbonLaidError::Laid(_) => "the route's rounded corners do not fit on its spans".to_string(),
+                    RibbonLaidError::Unheld => "nothing holds the ribbon's face: give an anchor its `normal`, or round a corner".to_string(),
+                    RibbonLaidError::AlongPath { anchor } => format!("anchor {anchor}'s `normal` runs along the route"),
+                    RibbonLaidError::Conflicting { anchor } => {
+                        format!("anchor {anchor}'s `normal` holds the face another way than the anchor at the same place before it")
+                    }
+                };
+                unlaid.push(RouteRibbonUnlaid { sample, reason });
+                continue;
+            }
+        };
+        for bend in &laid.lay.bends {
+            let Some(&(_, anchor)) = laid.arcs.iter().find(|&&(span, _)| span == bend.span) else { continue };
+            let edgewise_deg = bend.edgewise.to_degrees();
+            let at = RouteRibbonBend {
+                anchor,
+                radius_mm: bend.radius,
+                edgewise_deg,
+                edgewise: edgewise_deg > EDGEWISE_DEG,
+                folds: bend.radius < thickness / 2.0,
+                at_sample: sample,
+            };
+            match bends.iter_mut().find(|b| b.anchor == anchor) {
+                Some(worst) if worst.edgewise_deg >= edgewise_deg => {}
+                Some(worst) => *worst = at,
+                None => bends.push(at),
+            }
+        }
+        for twist in &laid.lay.twists {
+            let (Some(&from_anchor), Some(&to_anchor)) = (laid.holds.get(twist.from), laid.holds.get(twist.to)) else { continue };
+            let twist_deg = twist.angle.to_degrees();
+            let deg_per_mm = if twist.length > 0.0 { twist_deg.abs() / twist.length } else { 0.0 };
+            let at = RouteRibbonTwist { from_anchor, to_anchor, twist_deg, length_mm: twist.length, deg_per_mm, at_sample: sample };
+            match twists.iter_mut().find(|t| t.from_anchor == from_anchor && t.to_anchor == to_anchor) {
+                Some(worst) if worst.deg_per_mm >= deg_per_mm => {}
+                Some(worst) => *worst = at,
+                None => twists.push(at),
+            }
+        }
+    }
+    bends.sort_by_key(|b| b.anchor);
+    RouteRibbon {
+        width_mm: width,
+        thickness_mm: thickness,
+        edgewise: bends.iter().any(|b| b.edgewise),
+        max_deg_per_mm: (unlaid.len() < sampled.len()).then(|| twists.iter().map(|t| t.deg_per_mm).fold(0.0, f64::max)),
+        bends,
+        twists,
+        unlaid,
+    }
 }
 
 /// The reply's `rounded` block: the feature crate's per-pose outcomes in the schema's words,

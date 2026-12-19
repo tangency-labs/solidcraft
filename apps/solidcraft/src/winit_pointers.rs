@@ -133,6 +133,11 @@ impl WinitPointers {
         let _ = pixels_per_point;
     }
 
+    /// A device reader runs, so a pen comes as a pen.
+    pub fn reads_pens(&self) -> bool {
+        !self.winit_mouse()
+    }
+
     /// winit's mouse events go in the stream: no device reader has them.
     fn winit_mouse(&self) -> bool {
         #[cfg(all(unix, not(target_os = "macos")))]

@@ -215,7 +215,7 @@ macro_rules! layout_preferences {
             windows_smooth_window_drag: bool = false, PAGE_LAYOUT;
             /// Focused views choose the workspace; the switcher focuses a recent matching view.
             /// Off retains the workspace switcher's independent, legacy behaviour.
-            workspace_follows_view: bool = true, PAGE_LAYOUT => check_id("prefs.workspace_follows_view");
+            workspace_follows_view: bool = true, PAGE_LAYOUT => check_id_help("prefs.workspace_follows_view", "prefs.workspace_follows_view_tip");
         }
     };
 }

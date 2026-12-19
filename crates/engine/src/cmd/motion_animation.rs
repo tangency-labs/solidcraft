@@ -181,7 +181,8 @@ pub(super) fn export_with_budget(
         Some(Value::Bool(b)) => Ok(*b),
         Some(_) => Err(bad(cmd, format!("`{key}` must be true or false"))),
     };
-    let guides = crate::view::Guides { grid: flag("grid", true)?, axes: flag("axes", true)? };
+    let ladder = animation_ladder(p).map_err(|e| bad(cmd, e))?;
+    let guides = crate::view::Guides { grid: flag("grid", true)?, axes: flag("axes", true)?, viewport_height_px: height, ladder };
     let background = p.get("background").map(parse_background).transpose().map_err(|e| bad(cmd, e))?;
     if format == OutputFormat::Gif && background == Some(AnimationBackground::Transparent) {
         return Err(bad(cmd, "transparent background requires a PNG directory or .apng file"));
@@ -487,6 +488,19 @@ type ModelStateKey = (Option<String>, Vec<(String, String)>);
 
 fn model_state_key(t: &Session) -> ModelStateKey {
     (t.doc.configs.active.clone(), t.doc.params.iter().map(|p| (p.name.clone(), p.expr.clone())).collect())
+}
+
+/// `grid_base_mm` and `grid_factor`, or the default millimetre ladder when they are left out.
+fn animation_ladder(p: &Value) -> std::result::Result<crate::view::GridLadder, String> {
+    let base = match p.get("grid_base_mm") {
+        None => 1.0,
+        Some(v) => v.as_f64().filter(|n| n.is_finite() && *n > 0.0).ok_or("`grid_base_mm` must be a positive finite number")?,
+    };
+    let factor = match p.get("grid_factor") {
+        None => 10,
+        Some(v) => v.as_u64().filter(|n| (2..=10_000).contains(n)).map(|n| n as u32).ok_or("`grid_factor` must be 2…10000")?,
+    };
+    Ok(crate::view::GridLadder::sanitized(base, factor))
 }
 
 fn model_state_matches(t: &Session, key: &ModelStateKey) -> bool {

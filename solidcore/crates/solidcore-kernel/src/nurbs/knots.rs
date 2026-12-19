@@ -58,6 +58,9 @@ use crate::nurbs::math::{gamma, UNIT};
 /// Upstream `NL_MAXDEG`: the largest degree NLib supports.
 pub const MAX_DEGREE: usize = 17;
 
+/// Mask for debiting work and checking cancellation every 256 entries during extraction.
+pub(crate) const BEZIER_POLL_MASK: usize = 256 - 1;
+
 /// Absolute rounding error of each linear B-spline basis quotient on one span.
 /// [`KnotVector::basis_eval_into`] computes L=t-k0, R=k1-t, D=L+R, then L/D and R/D.
 /// For t in [k0,k1], nonnegative operands give
@@ -458,15 +461,26 @@ impl<'a> KnotVector<'a> {
     /// (upstream `N_BasisGetSpanCount`).
     #[must_use]
     pub fn span_count(&self, p: usize) -> usize {
+        self.span_count_with_poll(p, || Ok(())).unwrap_or(0)
+    }
+
+    pub(crate) fn span_count_with_poll(
+        &self,
+        p: usize,
+        poll: impl Fn() -> Result<()>,
+    ) -> Result<usize> {
         let m = self.last_index();
-        let Some(end) = m.checked_sub(p) else {
-            return 0;
+        let Some(knots) = m.checked_sub(p).and_then(|end| self.knots.get(p..=end)) else {
+            return Ok(0);
         };
-        self.knots.get(p..=end).map_or(0, |w| {
-            w.windows(2)
-                .filter(|pair| matches!(pair, [a, b] if a != b))
-                .count()
-        })
+        let mut count = 0;
+        for (i, pair) in knots.windows(2).enumerate() {
+            if i & BEZIER_POLL_MASK == 0 {
+                poll()?;
+            }
+            count += usize::from(matches!(pair, [a, b] if a != b));
+        }
+        Ok(count)
     }
 
     /// All non-vanishing basis functions of degree `p` at `u`

@@ -1204,7 +1204,7 @@ fn export_animation(app: &mut SolveApp, params: Value, name: &str) {
             sc.execute(
                 "motion.export_animation",
                 // At the rate the dialog plays it, so the animation lasts as long as playing does.
-                &json!({"study": r["study"], "path": path, "camera": camera, "grid": guides.grid, "axes": guides.axes, "fps": STEPS_PER_S, "background": bg}),
+                &json!({"study": r["study"], "path": path, "camera": camera, "grid": guides.grid, "axes": guides.axes, "grid_base_mm": guides.ladder.base_unit, "grid_factor": guides.ladder.uniform_factor(), "fps": STEPS_PER_S, "background": bg}),
             )
         });
         match made {

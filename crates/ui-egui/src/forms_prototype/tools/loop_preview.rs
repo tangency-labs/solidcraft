@@ -4,6 +4,9 @@ use super::*;
 type Curves = Vec<Vec<Vec3>>;
 type Command = Result<solidcraft_engine::ComputedCommands, String>;
 type Geometry = Result<Curves, String>;
+/// How long the position on a refined Form's edge holds still before its preview starts (seconds): one takes seconds.
+#[cfg(not(target_arch = "wasm32"))]
+const REST_SECONDS: f64 = 0.15;
 
 pub(super) fn unavailable(app: &SolveApp) -> Option<&'static str> {
     app.session.forms_prototype.as_ref()?.hierarchy.as_ref()?.has_trim_wall().then_some("forms.insert.whole_loop_trim_wall")
@@ -36,26 +39,22 @@ fn source(app: &SolveApp) -> Option<Source> {
         tolerance: controls::tolerance(app)?.to_bits(),
     })
 }
+/// Where the loop starts: the middle of a face along an axis, or a fraction of an edge from its lower ID.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Seed {
+    Face(usize, usize),
+    Edge([usize; 2], f64),
+}
 #[derive(Clone, PartialEq)]
 struct Key {
     source: Source,
     revision: u64,
-    face: usize,
-    axis: usize,
-    edge: Option<[usize; 2]>,
-}
-impl Key {
-    fn parameters(&self) -> serde_json::Value {
-        if let Some(edge) = self.edge {
-            json!({"edge":edge})
-        } else {
-            json!({"face":self.face,"axis":self.axis,"tolerance":f64::from_bits(self.source.tolerance)})
-        }
-    }
+    seed: Seed,
+    parameters: serde_json::Value,
 }
 struct Pending {
     key: Key,
-    geometry: std::sync::mpsc::Receiver<Geometry>,
+    geometry: std::sync::mpsc::Receiver<(Geometry, Option<[f64; 2]>)>,
     command: std::sync::mpsc::Receiver<Command>,
     finished: bool,
 }
@@ -63,8 +62,10 @@ struct Pending {
 pub(super) struct State {
     desired: Option<Key>,
     pending: Option<Pending>,
-    ready: Option<(Key, Geometry)>,
+    ready: Option<(Key, Geometry, Option<[f64; 2]>)>,
     waiting: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    since: f64,
     #[cfg(all(test, not(target_arch = "wasm32")))]
     worker_gate: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -75,23 +76,29 @@ fn worker_gate() -> Arc<std::sync::atomic::AtomicBool> {
     ACTIVE.get_or_init(Default::default).clone()
 }
 
-fn key(app: &SolveApp, face: usize, axis: usize) -> Option<Key> {
+fn key(app: &SolveApp, seed: Seed) -> Option<Key> {
     let form = app.session.forms_prototype.as_ref()?;
-    let polygon = form.logical.faces.get(face)?;
-    if axis > 1 || polygon.is_empty() {
-        return None;
-    }
-    // A refined face's polygon may contain T-controls. Its parameter side is
-    // resolved by the command, while a base quad names the seed edge directly.
-    let edge = if form.hierarchy.is_none() {
-        if polygon.len() != 4 {
-            return None;
+    let source = source(app)?;
+    let tolerance = f64::from_bits(source.tolerance);
+    let parameters = match seed {
+        Seed::Edge(edge, fraction) => json!({"edge":edge,"fraction":fraction,"tolerance":tolerance}),
+        Seed::Face(face, axis) => {
+            let polygon = form.logical.faces.get(face)?;
+            if axis > 1 || polygon.is_empty() {
+                return None;
+            }
+            // A refined face's polygon may contain T-controls. Its parameter side is
+            // resolved by the command, while a base quad names the seed edge directly.
+            if form.hierarchy.is_some() {
+                json!({"face":face,"axis":axis,"tolerance":tolerance})
+            } else if polygon.len() == 4 {
+                json!({"edge":[*polygon.get(axis)?, *polygon.get(axis + 1)?]})
+            } else {
+                return None;
+            }
         }
-        Some([*polygon.get(axis)?, *polygon.get(axis + 1)?])
-    } else {
-        None
     };
-    Some(Key { source: source(app)?, revision: form.revision, face, axis, edge })
+    Some(Key { source, revision: form.revision, seed, parameters })
 }
 fn current(app: &SolveApp, key: &Key) -> bool {
     source(app).as_ref() == Some(&key.source)
@@ -106,6 +113,7 @@ pub(super) fn cancel(app: &mut SolveApp) {
         app.forms_prototype.tools.loop_preview.pending = None;
     }
     app.forms_prototype.tools.preview = None;
+    app.forms_prototype.tools.loop_position.click = None;
 }
 pub(super) fn poll(app: &mut SolveApp) {
     let result = {
@@ -116,10 +124,10 @@ pub(super) fn poll(app: &mut SolveApp) {
         match pending.geometry.try_recv() {
             Ok(result) => Some(result),
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            Err(_) => Some(Err(tr!(app, "forms.prototype.preview_stopped").to_owned())),
+            Err(_) => Some((Err(tr!(app, "forms.prototype.preview_stopped").to_owned()), None)),
         }
     };
-    let Some(result) = result else { return };
+    let Some((result, landing)) = result else { return };
     let Some(pending) = &mut app.forms_prototype.tools.loop_preview.pending else { return };
     pending.finished = true;
     let key = pending.key.clone();
@@ -129,7 +137,7 @@ pub(super) fn poll(app: &mut SolveApp) {
         return;
     }
     if current(app, &key) {
-        app.forms_prototype.tools.loop_preview.ready = Some((key, result));
+        app.forms_prototype.tools.loop_preview.ready = Some((key, result, landing));
     }
 }
 pub(super) fn show_status(app: &SolveApp, ui: &mut egui::Ui) {
@@ -137,7 +145,7 @@ pub(super) fn show_status(app: &SolveApp, ui: &mut egui::Ui) {
     let Some(desired) = &state.desired else { return };
     if app.forms_prototype.tools.mode != Mode::Edge
         || !app.forms_prototype.tools.whole_loop
-        || app.forms_prototype.tools.axis != desired.axis
+        || matches!(desired.seed, Seed::Face(_, axis) if axis != app.forms_prototype.tools.axis)
         || !current(app, desired)
     {
         return;
@@ -148,44 +156,67 @@ pub(super) fn show_status(app: &SolveApp, ui: &mut egui::Ui) {
             ui.label(tr!(app, "forms.prototype.previewing"));
         });
     }
-    if let Some((given, Err(error))) = &state.ready
+    if let Some((given, Err(error), _)) = &state.ready
         && given == desired
     {
         ui.add(egui::Label::new(egui::RichText::new(error).color(Tokens::get().warning)).wrap());
     }
 }
-pub(super) fn hover(app: &mut SolveApp, ctx: &egui::Context, face: usize, axis: usize) {
+/// The command refused the hovered loop.
+pub(super) fn refused(app: &SolveApp) -> bool {
+    let state = &app.forms_prototype.tools.loop_preview;
+    state.ready.as_ref().is_some_and(|(key, result, _)| result.is_err() && state.desired.as_ref() == Some(key))
+}
+/// Where the hovered loop really cuts its edge on an unrefined Form, in mm from the edge's lower and higher end.
+pub(super) fn landing(app: &SolveApp) -> Option<[f64; 2]> {
+    let state = &app.forms_prototype.tools.loop_preview;
+    state.ready.as_ref().filter(|(key, ..)| state.desired.as_ref() == Some(key))?.2
+}
+pub(super) fn hover(app: &mut SolveApp, ctx: &egui::Context, seed: Seed) {
     poll(app);
-    let Some(desired) = key(app, face, axis) else {
+    let Some(desired) = key(app, seed) else {
         cancel(app);
         return;
     };
     let state = &mut app.forms_prototype.tools.loop_preview;
     let changed = state.desired.as_ref() != Some(&desired);
     state.desired = Some(desired.clone());
+    #[cfg(not(target_arch = "wasm32"))]
+    let now = ctx.input(|i| i.time);
+    #[cfg(not(target_arch = "wasm32"))]
+    if changed {
+        state.since = now;
+    }
     if state.pending.as_ref().is_some_and(|pending| pending.finished && pending.key != desired) {
         state.pending = None;
         state.ready = None;
     }
-    let display_key = (desired.revision, face, axis, true);
+    // A changed fraction of the same edge is a changed `desired`.
+    let (Seed::Face(a, b) | Seed::Edge([a, b], _)) = seed;
+    let display_key = (desired.revision, a, b, true);
     if changed || app.forms_prototype.tools.preview.as_ref().is_some_and(|p| (p.0, p.1, p.2, p.3) != display_key) {
         app.forms_prototype.tools.preview = None;
     }
-    if let Some((given, result)) = &app.forms_prototype.tools.loop_preview.ready
+    if let Some((given, result, _)) = &app.forms_prototype.tools.loop_preview.ready
         && given == &desired
     {
         if app.forms_prototype.tools.preview.is_none() {
             let geometry = result.as_ref().cloned().unwrap_or_default();
-            app.forms_prototype.tools.preview = Some((desired.revision, face, axis, true, geometry));
+            app.forms_prototype.tools.preview = Some((desired.revision, a, b, true, geometry));
         }
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]
     if app.forms_prototype.tools.loop_preview.pending.is_none() {
-        start(app, ctx, desired);
+        let rest = app.forms_prototype.tools.loop_preview.since + REST_SECONDS - now;
+        let refined = app.session.forms_prototype.as_ref().is_some_and(|form| form.hierarchy.is_some());
+        if refined && matches!(seed, Seed::Edge(..)) && rest > 0.0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(rest + 0.01));
+        } else {
+            start(app, ctx, desired);
+        }
     }
     // Until a browser worker host exists, fitting is explicit-click work there.
-    let _ = ctx;
     if app.forms_prototype.tools.loop_preview.pending.as_ref().is_some_and(|p| !p.finished) {
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
     }
@@ -223,6 +254,31 @@ fn compute(copy: solidcraft_engine::Session, parameters: serde_json::Value, stop
         }
     }
 }
+/// A plain split moves the surface, so measure the cut on the result. The kernel finds the cut on its cage edge and
+/// measures the chords.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn measure(command: &Command, seed: Seed) -> Option<[f64; 2]> {
+    use solidcraft_kernel::{api::record::brep::Curve, curves::arc_length, form_maths::segment_proximity};
+    let (Seed::Edge([low, high], fraction), Ok(prepared)) = (seed, command) else { return None };
+    let form = prepared.form_preview().filter(|form| form.hierarchy.is_none())?;
+    let cage = &form.cage;
+    let [start, end] = [*cage.points.get(low)?, *cage.points.get(high)?];
+    // Two cuts of one edge lie at least half a millionth of it apart.
+    let at = |fraction: f64| {
+        let there = |(along, off): (f64, f64)| off < 1e-9 && (along - fraction).abs() < 1e-9;
+        cage.points.iter().position(|&point| segment_proximity(point, start, end).is_some_and(there))
+    };
+    let cut = at(fraction)?;
+    // Fine chords, or on a large Form the displayed ones.
+    let paths = cage.surface(3).map_or_else(|_| form.surface.boundaries.clone(), |fine| fine.boundaries);
+    let length = |a, b| {
+        let (_, path) = paths.iter().find(|(edge, _)| *edge == [a, b] || *edge == [b, a])?;
+        arc_length(&Curve::Polyline { points: path.iter().map(|&point| point.into()).collect() }, None).ok()
+    };
+    // The mirrored loop may cut the same edge between this cut and the end.
+    let from = |end| length(end, cut).or_else(|| at(1.0 - fraction).and_then(|other| Some(length(end, other)? + length(other, cut)?)));
+    Some([from(low)?, from(high)?])
+}
 #[cfg(not(target_arch = "wasm32"))]
 fn start(app: &mut SolveApp, ctx: &egui::Context, key: Key) {
     #[cfg(test)]
@@ -237,19 +293,19 @@ fn start(app: &mut SolveApp, ctx: &egui::Context, key: Key) {
     app.forms_prototype.tools.loop_preview.waiting = false;
     let copy = app.session.scratch();
     let stopped = tr!(app, "forms.prototype.preview_stopped").to_owned();
-    let parameters = key.parameters();
+    let (parameters, seed) = (key.parameters.clone(), key.seed);
     let (geometry_tx, geometry) = std::sync::mpsc::channel();
     let (command_tx, command) = std::sync::mpsc::channel();
     let wake = ctx.clone();
     match std::thread::Builder::new().name("form-loop-preview".into()).spawn(move || {
         let _permit = permit;
         let (curves, prepared) = compute(copy, parameters, &stopped);
-        let _ = geometry_tx.send(curves);
+        let _ = geometry_tx.send((curves, measure(&prepared, seed)));
         let _ = command_tx.send(prepared);
         wake.request_repaint();
     }) {
         Ok(_) => app.forms_prototype.tools.loop_preview.pending = Some(Pending { key, geometry, command, finished: false }),
-        Err(error) => app.forms_prototype.tools.loop_preview.ready = Some((key, Err(error.to_string()))),
+        Err(error) => app.forms_prototype.tools.loop_preview.ready = Some((key, Err(error.to_string()), None)),
     }
 }
 
@@ -257,13 +313,13 @@ fn start(app: &mut SolveApp, ctx: &egui::Context, key: Key) {
 pub(super) fn occupy_worker_for_test(app: &SolveApp) -> Option<finish::WorkerPermit> {
     finish::WorkerPermit::acquire(app.forms_prototype.tools.loop_preview.worker_gate.clone())
 }
-pub(super) fn commit(app: &mut SolveApp, ctx: &egui::Context, face: usize, axis: usize) -> bool {
+pub(super) fn commit(app: &mut SolveApp, ctx: &egui::Context, seed: Seed) -> bool {
     if let Some(reason) = unavailable(app) {
         cancel(app);
         app.set_status(app.tr_by_id(reason).to_owned(), true);
         return true;
     }
-    let Some(desired) = key(app, face, axis) else { return false };
+    let Some(desired) = key(app, seed) else { return false };
     if app.forms_prototype.pending.is_some() {
         return true;
     }
@@ -274,21 +330,21 @@ pub(super) fn commit(app: &mut SolveApp, ctx: &egui::Context, face: usize, axis:
     } else {
         // A cold click on a new seed uses the existing command worker, while
         // at most one obsolete hover computation drains independently.
-        finish::command(app, ctx, "form.prototype.insert_loop", desired.parameters());
+        finish::command(app, ctx, "form.prototype.insert_loop", desired.parameters);
     }
     cancel(app);
     true
 }
 
 #[cfg(test)]
-pub(super) fn install_for_test(app: &mut SolveApp, face: usize, axis: usize) -> (Geometry, solidcraft_engine::doc::forms::Definition) {
-    let desired = key(app, face, axis).unwrap();
-    let result = compute(app.session.scratch(), desired.parameters(), "preview stopped");
+pub(super) fn install_for_test(app: &mut SolveApp, seed: Seed) -> (Geometry, solidcraft_engine::doc::forms::Definition) {
+    let desired = key(app, seed).unwrap();
+    let result = compute(app.session.scratch(), desired.parameters.clone(), "preview stopped");
     let (geometry_tx, geometry) = std::sync::mpsc::channel();
     let (command_tx, command) = std::sync::mpsc::channel();
     let expected = result.1.as_ref().unwrap().form_preview().unwrap().definition();
     let given_geometry = result.0.clone();
-    geometry_tx.send(result.0).unwrap();
+    geometry_tx.send((result.0, measure(&result.1, seed))).unwrap();
     command_tx.send(result.1).unwrap();
     app.forms_prototype.tools.loop_preview.desired = Some(desired.clone());
     app.forms_prototype.tools.loop_preview.pending = Some(Pending { key: desired, geometry, command, finished: false });
@@ -303,4 +359,17 @@ pub(super) fn has_ready_for_test(app: &SolveApp) -> bool {
 #[cfg(test)]
 pub(super) fn has_pending_for_test(app: &SolveApp) -> bool {
     app.forms_prototype.tools.loop_preview.pending.is_some()
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+/// Tests: wait for the loop's preview (see [`crate::forms_prototype::wait_for_workers`]).
+pub(in crate::forms_prototype) fn wait_for_worker(app: &mut SolveApp) {
+    if let Some(pending) = app.forms_prototype.tools.loop_preview.pending.as_mut().filter(|pending| !pending.finished) {
+        crate::forms_prototype::wait_for_answer(&mut pending.geometry);
+    }
+}
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(in crate::forms_prototype) fn in_flight(app: &SolveApp) -> bool {
+    let state = &app.forms_prototype.tools.loop_preview;
+    state.waiting || state.pending.as_ref().is_some_and(|pending| !pending.finished)
 }

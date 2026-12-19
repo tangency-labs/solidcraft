@@ -278,6 +278,94 @@ fn curve_is_arc(k: &Kernel, c: &SmCurve, num_samples: u64, tol: f64) -> Result<O
     }))
 }
 
+/// (not upstream) How far from the pole `pole` (on the sphere about `centre`) the side
+/// `far` of a three-arc sphere reaches, in degrees, where that is farther than the
+/// generator's other end `other` lies from the pole: `None` where the generator, revolved,
+/// reaches every point of `far` already.
+///
+/// `CreateSphereFromArcs` revolves the generator, a meridian from the pole, so the sphere
+/// it makes holds the points no farther from the pole than the generator's length. The
+/// side opposite the pole joins the two meridians' far ends, and on a small triangle (a
+/// fillet's corner) it lies nearer the pole than those ends. On a triangle whose sides
+/// pass a quarter turn it does not: on a regular tetrahedron's corner ball (each side
+/// `acos(-1/3)`, 109.47 degrees) its middle lies `acos(-1/sqrt 3)`, 125.26 degrees, from the
+/// opposite corner, so a sphere revolved from a 109.47 degree meridian misses it, and the
+/// side's trim drops onto the sphere about 0.28 of the radius off (the edge's tolerance
+/// grows to cover it).
+///
+/// On the side's circle (frame `x`, `y` at the centre, angles in degrees) the cosine of
+/// the angle from the pole is `a cos t + b sin t`, smallest at `t = atan2(b, a) + 180`
+/// where that lies on the side, else at an end.
+fn far_side_reach(
+    k: &Kernel,
+    centre: Point3,
+    pole: Point3,
+    other: Point3,
+    far: &SmCurve,
+    tol_3d: f64,
+) -> Result<Option<f64>> {
+    use crate::geom::vector3d::acos;
+    use crate::math::det;
+    let Some(side) = curve_is_arc(k, far, 5, tol_3d)? else {
+        return Ok(None);
+    };
+    let to_pole = pole - centre;
+    let r2 = to_pole.dot(to_pole);
+    if !r2.is_finite() || r2 <= 0.0 {
+        return Ok(None);
+    }
+    let unit = |cosine: f64| cosine / r2;
+    let generator = acos(unit(to_pole.dot(other - centre))).to_degrees();
+    let r = side.radius;
+    let (x, y) = (side.frame.x_axis(), side.frame.y_axis());
+    let (a, b) = (r * to_pole.dot(x), r * to_pole.dot(y));
+    let at = |t: f64| {
+        let t = t.to_radians();
+        unit(a * det::cos(t) + b * det::sin(t))
+    };
+    let mut least = at(side.start_deg).min(at(side.end_deg));
+    let lowest = det::atan2(b, a).to_degrees() + 180.0;
+    for turn in [-360.0, 0.0, 360.0] {
+        let t = lowest + turn;
+        if t > side.start_deg && t < side.end_deg {
+            least = least.min(at(t));
+        }
+    }
+    let reach = acos(least).to_degrees();
+    // (a hair past the generator's own end is the trim's own noise, not a side it misses)
+    let slack = (tol_3d / det::sqrt(r2)).to_degrees();
+    Ok((reach > generator + slack).then_some(reach))
+}
+
+/// (not upstream) The generator of a three-arc sphere run on along its great circle, from
+/// the pole `pole` past its other end `other` to `reach` degrees from the pole and 10% on
+/// (as the sweep's angle takes 10% on), short of the antipode, in the generator's own
+/// direction: from the pole where `from_pole`, else towards it ([`far_side_reach`]).
+fn run_on_generator(
+    centre: Point3,
+    radius: f64,
+    pole: Point3,
+    other: Point3,
+    from_pole: bool,
+    reach: f64,
+) -> Result<BSplineCurve> {
+    use crate::math::det;
+    let x = (pole - centre).unitize()?;
+    let along = other - centre;
+    let y = (along - x * along.dot(x)).unitize()?;
+    let run = (reach * 1.1).min(179.0).max(reach);
+    let mut frame = Axis2Placement::IDENTITY;
+    if from_pole {
+        frame.set_canonical(centre, x, y)?;
+    } else {
+        // from the far end back to the pole: the far end's direction, turning towards x
+        let t = run.to_radians();
+        let far = x * det::cos(t) + y * det::sin(t);
+        frame.set_canonical(centre, far, x)?;
+    }
+    BSplineCurve::create_circle_segment(3, &frame, radius, 0.0, run, NurbCircleParam::Quadratic)
+}
+
 /// `pOptSweepCurve->SmBSplineCurve::GetCanonical(..)` and `GetNaturalInterval()` of
 /// the `SmCircle` sweep curve.
 ///
@@ -846,6 +934,33 @@ impl BSplineSurface {
                     BSplineFailure::ArcKindUnsupported,
                 ))
             }
+        };
+        // not upstream: the generator runs on where the side opposite its pole reaches
+        // farther from the pole than the generator does ([`far_side_reach`])
+        let from_pole = non_common_pnt.distance(st1) < tol_3d;
+        let other_end = if from_pole { end1 } else { st1 };
+        let reach = far_side_reach(
+            k,
+            ref_frame.origin(),
+            non_common_pnt,
+            other_end,
+            arc(second_largest),
+            tol_3d,
+        )?;
+        let longer;
+        let gen_nurb = match reach {
+            Some(reach) => {
+                longer = run_on_generator(
+                    ref_frame.origin(),
+                    rad,
+                    non_common_pnt,
+                    other_end,
+                    from_pole,
+                    reach,
+                )?;
+                &longer
+            }
+            None => gen_nurb,
         };
         let sphere = Self::create_surf_of_revolution(
             k,

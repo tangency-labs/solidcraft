@@ -83,7 +83,8 @@ pub fn object_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
 }
 
 /// The Move Type row (below Selection, above the type's own picks). Switching keeps the picks and
-/// the move made so far (`chain`), and starts the new type's values at zero. Constrained
+/// the move made so far (`chain`), and starts the new type's values at zero, except the X, Y
+/// and Z Distance Translate and an unturned Free Move share, which stay as typed. Constrained
 /// components lock Move Type to Free Move so joint-frame handles stay active.
 pub fn type_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
     let move_constraint = constraint(app, d);
@@ -106,7 +107,14 @@ pub fn type_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
 fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
     // Free Move without a turn is a translation, as Translate is: its X, Y and Z go on as typed,
     // so a parameter they name still drives the move. Folded into `chain` they would be numbers.
-    let carried = if m == TRANSLATE { unturned_free_translation(app, d) } else { None };
+    // Translate to Free Move the same: Free Move's X, Y and Z Distance are the same offset, so
+    // they keep what was typed instead of going to zero (owner, 2026-12-17). A turn made after
+    // goes about the bodies as they stood, then the offset, as in Free Move from the start.
+    let carried = match (m, &d.kind) {
+        (TRANSLATE, _) => unturned_free_translation(app, d),
+        (FREE, Kind::Move { mode: TRANSLATE, x, y, z, .. }) => Some([x.clone(), y.clone(), z.clone()]),
+        _ => None,
+    };
     // A type whose picks are missing or whose values don't evaluate adds nothing.
     if carried.is_none()
         && let Ok(Step::Made(p)) = step(app, d)
@@ -1766,7 +1774,7 @@ pub fn handle_value_field(d: &Dialog, handle: crate::gizmo::Handle) -> Option<us
     fields(d).contains(&field).then_some(field)
 }
 
-pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
+pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag, grid_ctx: solidcraft_engine::view::GridDrawContext) {
     let move_constraint = constraint(app, d);
     if !move_constraint.allows_values() {
         return;
@@ -1805,7 +1813,7 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
             crate::canvas::format_len_triad_drag(
                 &app.session.doc,
                 mm,
-                crate::canvas::snap_step(app.cam.half_height()),
+                crate::canvas::snap_step(app.cam.half_height(), grid_ctx),
                 app.preferences.length_decimals,
             )
         }

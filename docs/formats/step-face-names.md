@@ -1,5 +1,23 @@
 # Name faces in a STEP export
 
+Select the exterior faces of an air box, right-click, choose **Save Named Selection** and name it
+`outer`. Under **File > Export > CAD & 2D > STEP options**, check **Export named selections as STEP face names**
+and save. Each exterior face now has the name `outer`. Interior faces stay unnamed unless they
+belong to another saved face selection. The current selection does not matter.
+
+The usual **STEP** command and its shortcut still go straight to Save. **STEP options** appears
+only for designs with at least one selection made entirely of faces. Its checkbox starts off
+for each export. Checking it uses SolidCraft's writer and flattens assemblies,
+keeping each body at its placed position. Mixed selections and groups of other items are ignored.
+Update a selection with missing faces or resolve conflicting names before exporting.
+
+For the same operation in a script, pass `"named_selections": true` to `file.export_step`.
+With `bodies`, only faces on those bodies participate. An explicit `face_names` entry for the
+same face must agree with the selection name. Face names require a flat export. Combining
+`"named_selections": true` with `"structure": "products"` fails before writing the file.
+
+## Name individual faces
+
 Read the persistent face names of a body with `model.faces`. Supply the faces you want to label in `file.export_step`. For example, if an extrusion reports `F2:top` and `F2:bottom`, the following command gives both faces the same boundary name.
 
 ```json

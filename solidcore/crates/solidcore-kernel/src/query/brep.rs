@@ -914,6 +914,61 @@ const CLASSIFY_RAYS: [(Vec3, Vec3); 3] = [
     (Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 0.0, -1.0)),
 ];
 
+/// The cylinders among `b`'s faces' surfaces, each as its axis's origin, its direction and its
+/// radius, read once for a query ([`BrepQuery::point_3d_classify`] keeps them).
+///
+/// # Errors
+///
+/// Those of reading `b`'s faces.
+fn body_cylinders(b: &Brep) -> Result<Vec<(Point3, Vec3, f64)>> {
+    let mut cylinders = Vec::new();
+    for f in bp1::faces(b, None)? {
+        let Some(SurfaceKind::Cone(cone)) = b.face(f)?.surface.as_ref().map(Surface::kind) else {
+            continue;
+        };
+        if !cone.is_cylinder() {
+            continue;
+        }
+        let position = *cone.rev().position();
+        let radius = cone.radius(0.0);
+        if radius.is_finite() && radius > 0.0 {
+            cylinders.push((position.origin(), position.z_axis(), radius));
+        }
+    }
+    Ok(cylinders)
+}
+
+/// [`CLASSIFY_RAYS`] in the order [`BrepQuery::point_3d_classify`] fires them from `point`
+/// (not upstream): upstream's order, but an axis whose line through `point` runs tangent to
+/// one of `cylinders` ([`body_cylinders`]), or along its wall, within ten times `tol` goes after the others.
+/// Models are drawn on the axes, so such a line is common (a hole's rim vertex at y = 20 and a
+/// boss of radius 30 about y = 50, read along x); the ray along it is solved, and right, but
+/// its graze costs 16 to 43 ms where a clean crossing costs under 0.2 ms. A point whose first
+/// axis grazes nothing fires exactly upstream's rays; where every axis grazes, the order is
+/// upstream's.
+fn classify_rays(cylinders: &[(Point3, Vec3, f64)], point: Point3, tol: f64) -> Vec<(Vec3, Vec3)> {
+    let band = 10.0 * tol;
+    let grazes = |d: Vec3| {
+        cylinders.iter().any(|&(origin, axis, radius)| {
+            let w = point - origin;
+            let n = d.cross(axis);
+            let length = n.length();
+            let distance = if length > 1e-9 {
+                // the distance between the ray's line and the axis
+                (w.dot(n) / length).abs()
+            } else {
+                // along the axis: the line's distance from it
+                (w - axis * w.dot(axis)).length()
+            };
+            (distance - radius).abs() <= band
+        })
+    };
+    let (clean, grazing): (Vec<_>, Vec<_>) = CLASSIFY_RAYS
+        .into_iter()
+        .partition(|&(forward, _)| !grazes(forward));
+    clean.into_iter().chain(grazing).collect()
+}
+
 /// A ray (not upstream): a finite origin and a unit direction, so a distance along it is its
 /// parameter. Made only by [`Ray::new`], which refuses what is no ray.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1524,6 +1579,9 @@ pub struct BrepQuery<'a> {
     /// as upstream keeps them on the surfaces (`smsurf_GetSurfaceCache`).
     face_caches: KeptFaceCaches,
     bbox: OnceCell<Extent3d>,
+    /// The body's cylinders ([`body_cylinders`]), read at the first classification that fires
+    /// rays and kept for the next (not upstream).
+    cylinders: OnceCell<Vec<(Point3, Vec3, f64)>>,
 }
 
 impl core::fmt::Debug for BrepQuery<'_> {
@@ -1573,6 +1631,7 @@ impl<'a> BrepQuery<'a> {
             cache: OnceCell::new(),
             face_caches: KeptFaceCaches::new(),
             bbox: OnceCell::new(),
+            cylinders: OnceCell::new(),
         }
     }
 
@@ -1592,6 +1651,7 @@ impl<'a> BrepQuery<'a> {
             cache: OnceCell::from(cache),
             face_caches: KeptFaceCaches::new(),
             bbox: OnceCell::new(),
+            cylinders: OnceCell::new(),
         }
     }
 
@@ -2011,6 +2071,14 @@ impl<'a> BrepQuery<'a> {
         // none), `None` on failure.
         // (the solve of each ray fire builds the cache when needed; the face caches its
         // solves make are kept for the next, `bp2::ray_fire` on them)
+        // the axes in firing order, those that graze a cylinder last
+        let cylinders = if let Some(c) = self.cylinders.get() {
+            c
+        } else {
+            let c = body_cylinders(target.shared())?;
+            self.cylinders.get_or_init(|| c)
+        };
+        let rays = classify_rays(cylinders, point, point_zone_tol_3d);
         let mut fire = |direction: Vec3| -> Result<Option<Option<RegionId>>> {
             let b = target.mutable()?;
             let fired = self.cache(k, b).and_then(|cache| {
@@ -2039,7 +2107,7 @@ impl<'a> BrepQuery<'a> {
             Ok(native_failure(fired)?.map(|r| r.region))
         };
         let mut region = None;
-        for (forward, backward) in CLASSIFY_RAYS {
+        for (forward, backward) in rays {
             region = match fire(forward)? {
                 Some(r) => r,
                 None => fire(backward)?.flatten(),

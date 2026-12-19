@@ -1,1 +1,0 @@
-make: swept volume reads a lofted body's straight spline edges as lines, so a convex lofted body slid takes the envelope (one shell) instead of the union of its face prisms; results move by rounding only (#34109)

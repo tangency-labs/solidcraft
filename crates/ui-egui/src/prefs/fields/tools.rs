@@ -16,7 +16,7 @@ macro_rules! tools_preferences {
             /// Work on the model directly in the viewport (pull a face to extrude or cut); off by default.
             direct_interaction: bool = false, PAGE_TOOLS;
             /// Drive Joints shows the moved parts' old place as a ghost (its Show ghost box, #5905).
-            drive_joints_ghost: bool = true, PAGE_TOOLS => check_tr("prefs.design_tools.ghost");
+            drive_joints_ghost: bool = true, PAGE_TOOLS => check_id_help("prefs.design_tools.ghost", "prefs.design_tools.ghost_tip");
             /// Dragging Extrude's distance arrow stops at flat faces parallel to the profile over it and
             /// outlines them (`extrude_face_snap`, #2398). Off: the drag moves in round steps only.
             extrude_arrow_face_stops: bool = true, PAGE_TOOLS => check_id("prefs.extrude_arrow_face_stops");
@@ -31,10 +31,10 @@ macro_rules! tools_preferences {
             extrude_start: ExtrudeStart = ExtrudeStart::default(), PAGE_TOOLS;
             /// Extrude turns the view to isometric each time it opens, so the depth can be seen (#9176).
             /// Off (the default): the view stays as it is.
-            extrude_view_isometric: bool = false, PAGE_TOOLS => check_id("prefs.extrude_view_isometric");
+            extrude_view_isometric: bool = false, PAGE_TOOLS => check_id_help("prefs.extrude_view_isometric", "prefs.extrude_view_isometric_tip");
             /// With `extrude_view_isometric`: when Extrude closes (OK or Cancel) the view goes back to
             /// where it was before it turned (#9176). Off (the default): it stays isometric.
-            extrude_view_return: bool = false, PAGE_TOOLS => check_id("prefs.extrude_view_return");
+            extrude_view_return: bool = false, PAGE_TOOLS => check_id_help("prefs.extrude_view_return", "prefs.extrude_view_return_tip");
             /// A new Solid Fillet opens at the radius the tool ships with, 2 mm, shown in the design's
             /// unit ("0.07874 in" in an inch design): a radius is bound by the faces beside its edges, and
             /// the number read in the design's unit ("2 in" = 50.8 mm) never fits the part (#12418). On: it
@@ -85,7 +85,7 @@ macro_rules! tools_preferences {
             /// Snap points (#5912): wherever a point is picked (Move, Align and Measure so far, #5881),
             /// hovering an edge, face or sketch curve shows its centre, middle and end points to snap to. On by default; off, a pick takes only
             /// what is under the pointer, as before.
-            snap_points: bool = true, PAGE_TOOLS => check_id("settings.snap_points");
+            snap_points: bool = true, PAGE_TOOLS => check_id_help("settings.snap_points", "settings.snap_points_tip");
         }
     };
 }

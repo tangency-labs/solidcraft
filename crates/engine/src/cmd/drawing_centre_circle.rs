@@ -149,13 +149,13 @@ fn add_through_holes(s: &mut Session, cmd: &str, request: &AddParams) -> Result<
     } else {
         for edge in holes {
             let id = probe.allocate_id(&mut s.ids).map_err(|e| bad(cmd, e.to_string()))?;
-            let mark = Arc::new(CentreMark { id, view, edge, overshoot_mm });
+            let mark = Arc::new(CentreMark { id, view, edge, overshoot_mm, end_overshoot_mm: None });
             probe.add_centre_marks([mark.clone()]);
             made.marks.push(mark);
         }
         if let Some((a, b)) = centres {
             let id = probe.allocate_id(&mut s.ids).map_err(|e| bad(cmd, e.to_string()))?;
-            made.lines.push(Arc::new(CentreLine { id, view, a, b, overshoot_mm }));
+            made.lines.push(Arc::new(CentreLine { id, view, a, b, overshoot_mm, end_overshoot_mm: None }));
             probe.add_centre_lines(made.lines.clone());
         }
     }

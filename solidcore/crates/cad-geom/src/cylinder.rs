@@ -44,6 +44,21 @@ pub fn wall_point(
     ))
 }
 
+/// The vector from `point` square towards the line through `origin` along unit `axis`.
+#[must_use]
+pub fn towards_axis(point: [f64; 3], origin: [f64; 3], axis: [f64; 3]) -> [f64; 3] {
+    let v = sub(origin, point);
+    sub(v, scaled(axis, dot(v, axis)))
+}
+
+/// Whether an outward normal at a cylinder wall point faces into its unit axis.
+#[must_use]
+pub fn inward_normal(point: [f64; 3], origin: [f64; 3], axis: [f64; 3], normal: [f64; 3]) -> bool {
+    let v = sub(point, origin);
+    let radial = sub(v, scaled(axis, dot(v, axis)));
+    dot(radial, normal) < 0.0
+}
+
 /// The y axis of the frame that, turned by the angle `u` about its normal, gives the unit frame
 /// `x`, `y`: `sin u x + cos u y`. A frame turned from the axes `a`, `b` is
 /// `x = cos u a + sin u b`, `y = -sin u a + cos u b`; turned back with the same `sin u` and

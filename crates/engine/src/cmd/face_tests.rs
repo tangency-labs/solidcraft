@@ -2040,3 +2040,25 @@ fn spherical_pocket_offset_and_press_pull_preserve_clearance_volume() {
         assert!((got - want).abs() < 1e-3, "{command}: {got} vs {want}");
     }
 }
+
+/// A face used as a profile is the face, holes and all, whether picked as `face` or in `faces`:
+/// the point the profile is chosen by lies inside the face's exact trims (the kernel's), however
+/// near its hole the pick was. A 20 × 20 × 10 block with a through hole of radius 5 at its centre
+/// has 4000 − 250π; its top extruded 5 up adds the ring, (400 − 25π) × 5, giving 6000 − 375π.
+#[test]
+fn a_face_with_a_hole_extrudes_as_a_ring_picked_beside_the_hole() {
+    for key in ["face", "faces"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "operation": "new", "body_name": "Block"}));
+        run(&mut s, "solid.cylinder", json!({"base": [10, 10, 0], "axis": [0, 0, 1], "radius": 5, "height": 10, "operation": "cut"}));
+        // 0.5 off the hole's rim, on the top.
+        let pick = json!([15.5, 10, 10]);
+        let face = if key == "face" { pick } else { json!([pick]) };
+        let mut params = json!({"distance": 5, "operation": "join"});
+        params[key] = face;
+        run(&mut s, "solid.extrude", params);
+        let want = 6000.0 - 375.0 * PI;
+        let got = body_volume(&mut s, "Block");
+        assert!((got - want).abs() < 1e-6, "{key}: {got} vs {want}");
+    }
+}

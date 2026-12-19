@@ -108,9 +108,27 @@ pub struct ArrangementPiece {
     /// Offset/step sheets of `Σ` coinciding with this piece and their signs relative to
     /// `+natural_normal`.
     pub sources_sigma: Vec<(SheetId, i8)>,
+    /// Each sheet of `sources_sigma` with its own winding at this piece: the faces of its outer
+    /// loop covering the piece less those of its holes. Only a planar sheet with holes is
+    /// emitted a loop at a time, each hole facing against the sheet; any other sheet is one
+    /// face, its winding `1` wherever it covers a piece. `1` inside the sheet's trimmed
+    /// region; `0` in a hole; `-1` in the part of a hole that lies past the outer loop (a hole
+    /// beside a mitre that trims the face short of it), which is no part of the sheet
+    /// (tangency-labs/solidcraft#32027).
+    pub sigma_winding: Vec<(SheetId, i8)>,
 }
 
 impl ArrangementPiece {
+    /// The winding of `sheet` at this piece ([`Self::sigma_winding`]); `0` for a sheet that
+    /// does not cover it.
+    #[must_use]
+    pub fn sheet_winding(&self, sheet: SheetId) -> i8 {
+        self.sigma_winding
+            .iter()
+            .find(|(s, _)| *s == sheet)
+            .map_or(0, |&(_, w)| w)
+    }
+
     /// Returns `(neighbor_cell, delta_w_b, delta_w_sigma)` when crossing this piece from
     /// `from` into the adjacent cell; returns `None` if `from` is neither side or both sides
     /// are the same cell.
@@ -897,6 +915,7 @@ pub fn build_arrangement(
         }
 
         let mut sources_sigma: Vec<(SheetId, i8)> = Vec::new();
+        let mut sigma_winding: Vec<(SheetId, i8)> = Vec::new();
         let mut mult_sigma: i32 = 0;
         for (ref_brep, metas) in &mut sigma_ref_groups {
             for meta in metas {
@@ -917,6 +936,17 @@ pub fn build_arrangement(
                 )? {
                     sources_sigma.push((sid, sign));
                     mult_sigma += i32::from(sign);
+                    // a face facing as its sheet is its outer loop's, one facing against it a
+                    // hole's (`raw_offset_surface_to_face_breps`)
+                    let own = raw
+                        .sheets
+                        .get(sid.0)
+                        .is_none_or(|sheet| sheet.outward_reversed == meta.outward_reversed);
+                    let step: i8 = if own { 1 } else { -1 };
+                    match sigma_winding.iter_mut().find(|(s, _)| *s == sid) {
+                        Some((_, w)) => *w = w.saturating_add(step),
+                        None => sigma_winding.push((sid, step)),
+                    }
                 }
             }
         }
@@ -931,6 +961,7 @@ pub fn build_arrangement(
             mult_sigma,
             sources_b,
             sources_sigma,
+            sigma_winding,
         });
         if let Some(cell) = cells.get_mut(pos_cell.0) {
             cell.boundary_pieces.push(pid);

@@ -573,6 +573,11 @@ pub struct EdgeCurve {
 impl Answer for EdgeCurve {}
 impl Answer for MembersClosest {}
 
+/// [`Body::closest_to_points`]' answer inside its kernel call: no refusal, whatever each point
+/// found.
+struct Measured(Vec<Option<MembersClosest>>);
+impl Answer for Measured {}
+
 /// The closest points of selected exact geometry ([`Body::closest_to_curve`],
 /// [`Body::closest_to_point`], [`Body::closest_faces`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1665,6 +1670,52 @@ impl Body {
     ) -> Result<Option<MembersClosest>> {
         let probe = q::Probe::Point(point(p)?);
         self.closest_to(order, faces, edges, probe, "closest_to_point")
+    }
+
+    /// [`Body::closest_to_point`] of each of `points`, in order, in one kernel call: the faces'
+    /// shape and the solve's search objects are made once for all the points, where a call a
+    /// point makes them again each time (`query::api_queries::closest_to_points`). `None` for a
+    /// point whose solve finds no closest points or fails on its own; the others are measured.
+    /// A stop is never a point's `None`: it is the call's error.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the faces or a coordinate that is not finite; the
+    /// kernel's error making the shape or the search objects; [`Error::Cancelled`] when the
+    /// token over the call stops it, before or while a point is measured.
+    pub fn closest_to_points(
+        &self,
+        order: &Order,
+        faces: &[usize],
+        points: &[[f64; 3]],
+    ) -> Result<Vec<Option<MembersClosest>>> {
+        let faces = faces
+            .iter()
+            .map(|f| order::face(order, *f))
+            .collect::<Result<Vec<_>>>()?;
+        let points = points
+            .iter()
+            .map(|p| point(*p))
+            .collect::<Result<Vec<_>>>()?;
+        with_body("closest_to_points", self, |k, b| {
+            let found = q::closest_to_points(k, b, BrepId::from_index(0), &faces, &points)?;
+            let mut measured = Vec::with_capacity(found.len());
+            for c in found {
+                measured.push(match c {
+                    Ok(c) => Some(MembersClosest {
+                        distance: c.distance,
+                        from: array(c.on_probe),
+                        to: array(c.on_members),
+                    }),
+                    // (the kernel ends its call on a stop, so no point brings one here today.
+                    // Kept on purpose: a point's error can be a stop by its type, and a stop is
+                    // never mapped to a point that could not be measured)
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Err(_) => None,
+                });
+            }
+            Ok(Measured(measured))
+        })
+        .map(|Measured(found)| found)
     }
 
     /// The closest points of the segment from `start` to `end` and the selected faces or edges.

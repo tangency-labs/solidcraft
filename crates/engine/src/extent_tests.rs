@@ -3698,3 +3698,82 @@ fn revolve_to_the_cut_face_of_a_split_turns_to_it() {
     let volume = volume_of(&mut s, "Arc");
     assert!((volume - expected).abs() < 1e-3 * expected, "volume {volume}, expected {expected}");
 }
+
+/// Three 1 × 0.5 × 0.2 mm pads have volume 0.3 mm³, whether named together or apart.
+#[test]
+fn new_profile_one_body_keeps_all_terminals_through_history_and_reload() {
+    for together in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pads"}));
+        for x in [0.0, 2.0, 4.0] {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 1.0, 0.5]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let mut params = json!({"distance": 0.2, "operation": "new", "body_name": "Terminals"});
+        if together {
+            params["touching"] = json!("one_body");
+        }
+        run(&mut s, "solid.extrude", params);
+        let check = |s: &Session| {
+            let bodies = &s.model.state().bodies;
+            assert_eq!(bodies.len(), if together { 1 } else { 3 });
+            assert_eq!(bodies[0].name, "Terminals");
+            assert!(bodies.iter().all(|b| b.is_closed()));
+            let volume: f64 = bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum();
+            assert!((volume - 0.3).abs() < 1e-9, "{volume}");
+            if together {
+                assert_eq!(bodies[0].body.lumps().unwrap().len(), 3);
+            } else {
+                assert_eq!(bodies[1].name, "Terminals (2)");
+                assert_eq!(bodies[2].name, "Terminals (3)");
+            }
+        };
+        check(&s);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.model.state().bodies.is_empty());
+        run(&mut s, "edit.redo", json!({}));
+        check(&s);
+        let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        check(&Session::new(doc));
+        run(&mut s, "appearance.assign", json!({"bodies": ["Terminals"], "color": "#c0c0c0"}));
+        check(&s);
+        if together {
+            let terminals = &s.model.state().bodies[0];
+            for face in 0..terminals.body.face_count() {
+                assert_eq!(s.doc.model_face_look(terminals, face).unwrap().hex(), "#c0c0c0");
+            }
+        }
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        check(&reopened);
+        assert_eq!(reopened.doc.appearances, s.doc.appearances);
+    }
+}
+
+/// Two 1 × 0.5 × 0.2 mm pads made as one body are copied as one body each time, 0.2 mm³, named
+/// after the source, by a rectangular pattern whose copies stay apart. Named apart, each pad is
+/// copied as a body of its own.
+#[test]
+fn a_pattern_copies_a_new_one_body_feature_as_one_body_each() {
+    for (touching, pieces) in [("one_body", 2), ("separate", 1)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pads"}));
+        for x in [0.0, 2.0] {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 1.0, 0.5]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 0.2, "operation": "new", "body_name": "Pad", "name": "Pads up", "touching": touching}));
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Pads up"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 5, "join": false}));
+        let check = |s: &Session| {
+            let bodies = &s.model.state().bodies;
+            assert_eq!(bodies.len(), 3 * 2 / pieces, "{touching}");
+            for b in bodies {
+                assert!(b.name.starts_with("Pad"), "{touching}: {}", b.name);
+                assert_eq!(b.body.lumps().unwrap().len(), pieces, "{touching}: {}", b.name);
+                let volume = solidcraft_kernel::measure(&b.body).unwrap().volume;
+                assert!((volume - 0.1 * pieces as f64).abs() < 1e-9, "{touching}: {} is {volume}", b.name);
+            }
+        };
+        check(&s);
+        check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+    }
+}

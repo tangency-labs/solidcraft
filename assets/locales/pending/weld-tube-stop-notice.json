@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.weld.notice.stops_past_fillet_angle": "The bead stops where the tubes' faces open past {degrees}°: beyond it a groove weld is needed ({source}).",
+    "ui.weld.notice.stops_where_leg_leaves_face": "The bead stops where a leg runs off its face, the faces meeting at {degrees}°."
+  },
+  "de": {
+    "ui.weld.notice.stops_past_fillet_angle": "Die Raupe endet, wo sich die Flächen der Rohre über {degrees}° öffnen: darüber hinaus ist eine Fugennaht nötig ({source}).",
+    "ui.weld.notice.stops_where_leg_leaves_face": "Die Raupe endet, wo ein Schenkel über seine Fläche hinausläuft; die Flächen treffen sich dort unter {degrees}°."
+  },
+  "es": {
+    "ui.weld.notice.stops_past_fillet_angle": "El cordón se detiene donde las caras de los tubos se abren más de {degrees}°: más allá hace falta una soldadura a tope ({source}).",
+    "ui.weld.notice.stops_where_leg_leaves_face": "El cordón se detiene donde un cateto se sale de su cara; las caras se encuentran allí a {degrees}°."
+  },
+  "ar": {
+    "ui.weld.notice.stops_past_fillet_angle": "تتوقف الدرزة حيث تنفتح أوجه الأنابيب بأكثر من {degrees}°: بعدها يلزم لحام أخدودي ({source}).",
+    "ui.weld.notice.stops_where_leg_leaves_face": "تتوقف الدرزة حيث يخرج أحد الساقين عن وجهه، وتلتقي الأوجه هناك بزاوية {degrees}°."
+  },
+  "he": {
+    "ui.weld.notice.stops_past_fillet_angle": "התפר נעצר היכן שפאות הצינורות נפתחות מעבר ל-{degrees}°: מעבר לכך נדרש ריתוך חריץ ({source}).",
+    "ui.weld.notice.stops_where_leg_leaves_face": "התפר נעצר היכן שרגל יוצאת מהפאה שלה, והפאות נפגשות שם בזווית {degrees}°."
+  },
+  "ja": {
+    "ui.weld.notice.stops_past_fillet_angle": "管の面が {degrees}° を超えて開く所でビードは止まります：その先は開先溶接が必要です（{source}）。",
+    "ui.weld.notice.stops_where_leg_leaves_face": "脚長が面からはみ出す所でビードは止まります。そこで面は {degrees}° で交わります。"
+  },
+  "vi": {
+    "ui.weld.notice.stops_past_fillet_angle": "Đường hàn dừng ở nơi các mặt của ống mở quá {degrees}°: phần sau đó cần mối hàn rãnh ({source}).",
+    "ui.weld.notice.stops_where_leg_leaves_face": "Đường hàn dừng ở nơi một cạnh hàn vượt ra ngoài mặt của nó, các mặt gặp nhau tại đó ở {degrees}°."
+  },
+  "zh": {
+    "ui.weld.notice.stops_past_fillet_angle": "焊道在管子各面张开超过 {degrees}° 处停止：此后需要坡口焊（{source}）。",
+    "ui.weld.notice.stops_where_leg_leaves_face": "焊道在焊脚超出其所在面处停止，该处各面相交成 {degrees}°。"
+  }
+}

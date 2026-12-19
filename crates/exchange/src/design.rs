@@ -179,6 +179,7 @@ impl Design {
                             tool_sheet: solidcraft_doc::SplitSheet::default(),
                             tool_faces: Vec::new(),
                             tool_bodies: Vec::new(),
+                            tool_body_features: Vec::new(),
                             sketch: None,
                             line: None,
                             curves: Vec::new(),

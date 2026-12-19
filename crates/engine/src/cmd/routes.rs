@@ -6,14 +6,14 @@
 //! index, and the route is never silently shortened or re-bound to another copy.
 
 use serde_json::Value;
-use solidcraft_doc::routes::{AcceptedInstallation, AcceptedSpan, CableRoute, RouteAnchor};
+use solidcraft_doc::routes::{AcceptedInstallation, AcceptedSpan, CableRoute, RouteAnchor, RouteSection};
 use solidcraft_geom::Vec3Geom;
 
 use crate::params::{bad, unique_reference, vec3};
 use crate::schema::route_check::RouteAnchorParam;
 use crate::schema::routes::{
     RouteAcceptParams, RouteAccepted, RouteAcceptedListed, RouteAnchorBroken, RouteAnchorShown, RouteBodyParams, RouteCreateParams, RouteCreated,
-    RouteDeleteParams, RouteDeleted, RouteEditParams, RouteEdited, RouteListed, RouteShown,
+    RouteDeleteParams, RouteDeleted, RouteEditParams, RouteEdited, RouteListed, RouteSectionParam, RouteShown,
 };
 use crate::{Result, Session, Vec3};
 
@@ -24,19 +24,24 @@ pub(super) const CREATE_DOC: &str = "anchors: [{occurrence: id|name or occurrenc
      first number no route has); od?: the cable's outside diameter (mm, above 0) → route (its id), name, anchors. Each anchor is \
      resolved to the part as shown and kept in that part's local coordinates. A component name must select one placement. If an \
      occurrence has several parent placements, give the full occurrence path. A rounded corner needs its own `radius`. A part under a linked source also keeps the source's \
-     fingerprint, so a re-sourced link breaks the anchor instead of silently moving the point. A cable of a set length:      lengths?: [mm, one a span] or cut_length?: mm (shared out over the spans as laid at the pose shown), with each anchor's      direction?: [x,y,z] (the cable's world direction there, which turns with the part) and slides?: true (a ring or guide,      not a tie; corners only); `route.check` then solves the shape the cable takes. A route with lengths passes through every      anchor: `round` is refused with them. One undo step";
+     fingerprint, so a re-sourced link breaks the anchor instead of silently moving the point. A cable of a set length: lengths?: [mm, one a span] or cut_length?: mm (shared out over the spans as laid at the pose shown), with each anchor's direction?: [x,y,z] (the cable's world direction there, which turns with the part) and slides?: true (a ring or guide, not a tie; corners only); `route.check` then solves the shape the cable takes. A route with lengths passes through every anchor: `round` is refused with them. A flat cable (ribbon): section?: {kind: ribbon, width, thickness} (mm; no `od`, no \
+     lengths), with each anchor's normal?: [x,y,z] (the ribbon's face normal there, world, turning with the part): its face is held \
+     at those anchors and along each rounded corner (flat around the bend without a normal), and twists evenly between them. \
+     One undo step";
 
-pub(super) const LIST_DOC: &str = "→ routes: [{route, name, od?, anchors: [{state: at, anchor, occurrence: name, path, at: [x,y,z] world, radius?, round, direction?, slides} | \
+pub(super) const LIST_DOC: &str = "→ routes: [{route, name, od?, section?, anchors: [{state: at, anchor, occurrence: name, path, at: [x,y,z] world, radius?, round, direction?, slides, normal?} | \
      {state: broken, anchor, reason: path|point|component|source}]}]: every saved route, each anchor where it sits now or why it \
      cannot be read. Use `path` as `occurrence` and `at` as `point` when reusing a listed anchor. Read-only";
 
 pub(super) const EDIT_DOC: &str = "route: id|name; anchors?: [{occurrence, point, radius?, round?}…] (replace them all, \
      `route.create`'s form); name?; od? (null clears the diameter; omit to keep it); lengths? (null clears them; omit to keep \
-     them) or cut_length? (shared out over the spans as laid at the pose shown) → route (unchanged), name. One undo step";
+     them) or cut_length? (shared out over the spans as laid at the pose shown); section? (null clears it; omit to keep it) → \
+     route (unchanged), name. One undo step";
 
-pub(super) const BODY_DOC: &str = "route: id|name (a route with its od); name?, body_name? → the Cable feature: the route's \
-cable swept where the parts are placed, rebuilt as joints move them. A route with lengths lays the shape route.check solves; \
-one without, its anchors with their rounded corners. Top assembly only";
+pub(super) const BODY_DOC: &str = "route: id|name (a route with its od, or a ribbon section); name?, body_name? → the Cable \
+feature: the route's cable swept where the parts are placed, rebuilt as joints move them. A route with lengths lays the shape \
+route.check solves; one without, its anchors with their rounded corners. A ribbon sweeps its rectangle, its face turned as \
+its anchors hold it. Top assembly only";
 pub(super) const DELETE_DOC: &str = "route: id|name → route (the deleted id). One undo step";
 pub(super) const ACCEPT_DOC: &str = "route: id|name (a route with its lengths) → route, name, spans, length_mm: the cable's \
 solved shape where the parts are placed now, kept on the route as the installation the user accepted. Route Check's pose chain \
@@ -188,8 +193,9 @@ fn make_anchor(s: &Session, given: &RouteAnchorParam, cmd: &str) -> Result<Route
     // Unlike the ad-hoc trace, authoring takes a point on the part as shown. Capturing or
     // discarding a pending move must carry the anchor with the part, not leave it offset.
     let direction = given.direction.map(|d| Vec3::new(d[0], d[1], d[2]));
-    let (component, local, direction) = if path.is_empty() {
-        (0, at, direction)
+    let normal = given.normal.map(|d| Vec3::new(d[0], d[1], d[2]));
+    let (component, local, direction, normal) = if path.is_empty() {
+        (0, at, direction, normal)
     } else {
         let placement = s.shown_occurrence_placement(&path).map_err(|e| bad(cmd, e.to_string()))?;
         let inverse = solidcraft_doc::mat_inverse(&placement.world)
@@ -197,12 +203,15 @@ fn make_anchor(s: &Session, given: &RouteAnchorParam, cmd: &str) -> Result<Route
         let local = Some(solidcraft_doc::apply_point(&inverse, at))
             .filter(|p| p.is_finite())
             .ok_or_else(|| bad(cmd, "cannot convert `point` into the occurrence's local coordinates"))?;
-        (placement.component, local, direction.map(|d| turned(&inverse, d)))
+        (placement.component, local, direction.map(|d| turned(&inverse, d)), normal.map(|d| turned(&inverse, d)))
     };
     let direction = direction
         .map(|d| {
             solidcraft_feature_route::shape::unit_direction(d).ok_or_else(|| bad(cmd, "an anchor's `direction` must be [x, y, z] of some length"))
         })
+        .transpose()?;
+    let normal = normal
+        .map(|d| solidcraft_feature_route::shape::unit_direction(d).ok_or_else(|| bad(cmd, "an anchor's `normal` must be [x, y, z] of some length")))
         .transpose()?;
     let sources = s.doc.route_sources(&path);
     if let Some(source) = sources.iter().find(|source| !source.is_known()) {
@@ -214,7 +223,17 @@ fn make_anchor(s: &Session, given: &RouteAnchorParam, cmd: &str) -> Result<Route
             ),
         ));
     }
-    Ok(RouteAnchor { occurrence: path, component, point: local, radius: given.radius, round: given.round, direction, slides: given.slides, sources })
+    Ok(RouteAnchor {
+        occurrence: path,
+        component,
+        point: local,
+        radius: given.radius,
+        round: given.round,
+        direction,
+        slides: given.slides,
+        normal,
+        sources,
+    })
 }
 
 /// A direction carried through a placement: the matrix's turn alone, without its move.
@@ -319,6 +338,53 @@ pub(super) fn shape_inputs(flags: &[(bool, bool)], lengths: Option<&[f64]>, cmd:
     Ok(())
 }
 
+/// A cross-section as the design saves it: a ribbon's width and thickness each a number of mm
+/// above 0 (below 1e6), the width at least the thickness.
+fn section_of(given: RouteSectionParam, cmd: &str) -> Result<RouteSection> {
+    match given {
+        RouteSectionParam::Ribbon { width, thickness } => {
+            let ok = |v: f64| v.is_finite() && v > 0.0 && v < 1e6;
+            if !ok(width) || !ok(thickness) {
+                return Err(bad(cmd, "a ribbon `section`'s `width` and `thickness` must be numbers of mm above 0"));
+            }
+            if width < thickness {
+                return Err(bad(cmd, "a ribbon `section`'s `width` is across its face: at least its `thickness`"));
+            }
+            Ok(RouteSection::Ribbon { width, thickness })
+        }
+    }
+}
+
+/// The section as a listing or a reply gives it back.
+fn section_param(section: RouteSection) -> RouteSectionParam {
+    match section {
+        RouteSection::Ribbon { width, thickness } => RouteSectionParam::Ribbon { width, thickness },
+    }
+}
+
+/// What a route's section asks of the rest: a ribbon's size is its section, not an `od`, and a
+/// flat cable of set lengths is not solved yet; an anchor's `normal` given here is a ribbon's.
+fn section_inputs(section: Option<&RouteSection>, od: Option<f64>, lengths: Option<&[f64]>, normals_given: bool, cmd: &str) -> Result<()> {
+    match section {
+        Some(RouteSection::Ribbon { .. }) => {
+            if od.is_some() {
+                return Err(bad(cmd, "a ribbon route's size is its `section`: leave `od` out (or clear it with `od: null`)"));
+            }
+            if lengths.is_some() {
+                return Err(bad(
+                    cmd,
+                    "a flat cable of set lengths is not solved yet: a ribbon route lays along its anchors, so leave `lengths` and `cut_length` out (or clear them with `lengths: null`)",
+                ));
+            }
+        }
+        None if normals_given => {
+            return Err(bad(cmd, "an anchor's `normal` holds a flat cable's face: give the route a ribbon `section`"));
+        }
+        None => {}
+    }
+    Ok(())
+}
+
 impl Session {
     /// The saved routes the view draws, at the pose the world shows: each healthy route's
     /// centreline — its marked corners' arcs where they construct and fit at that pose,
@@ -351,12 +417,16 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     Bends::given(&params.anchors, None, cmd)?;
     let od = radius(params.od, cmd, "`od`")?;
     let anchors = params.anchors.iter().map(|anchor| make_anchor(s, anchor, cmd)).collect::<Result<Vec<_>>>()?;
+    let section = params.section.map(|given| section_of(given, cmd)).transpose()?;
+    let normals_given = params.anchors.iter().any(|anchor| anchor.normal.is_some());
+    let given_lengths = (params.lengths.is_some() || params.cut_length.is_some()).then_some(&[][..]);
+    section_inputs(section.as_ref(), od, given_lengths, normals_given, cmd)?;
     let lengths = cable_lengths(s, &anchors, params.lengths, params.cut_length, cmd)?;
     shape_inputs(&flags(&anchors), lengths.as_deref(), cmd)?;
     let count = anchors.len();
     let id = s.doc_mut().allocate_id()?;
     let name = params.name.clone().unwrap_or_else(|| super::free_name("Route", s.doc.cable_routes.iter().map(|route| route.name.as_str())));
-    s.doc_mut().cable_routes.push(CableRoute { id, name: name.clone(), anchors, od, lengths, accepted: None });
+    s.doc_mut().cable_routes.push(CableRoute { id, name: name.clone(), anchors, od, lengths, section, accepted: None });
     super::typed_reply(cmd, RouteCreated { route: id, name, anchors: count, param_warnings: Vec::new() })
 }
 
@@ -390,11 +460,18 @@ pub(super) fn list(s: &mut Session, _p: &Value) -> Result<Value> {
                             round: anchor.round,
                             direction: anchor.direction.and_then(|d| shown_direction(s, anchor, d)).map(|d| [d.x, d.y, d.z]),
                             slides: anchor.slides,
+                            // A round route reads no normals: one kept from a ribbon it was stays saved, unlisted.
+                            normal: anchor
+                                .normal
+                                .filter(|_| route.section.is_some())
+                                .and_then(|d| shown_direction(s, anchor, d))
+                                .map(|d| [d.x, d.y, d.z]),
                         },
                         Err(broken) => RouteAnchorShown::Broken { anchor: i, reason: broken.reason() },
                     })
                     .collect(),
                 lengths: route.lengths.clone(),
+                section: route.section.map(section_param),
                 accepted: route.accepted.as_ref().map(|accepted| RouteAcceptedListed {
                     spans: accepted.spans.len(),
                     length_mm: accepted.spans.iter().map(|span| span.length_mm).sum(),
@@ -414,6 +491,8 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     // anchors and lengths as they were.
     let (re_anchored, re_lengthed) = (params.anchors.is_some(), params.lengths.is_some() || params.cut_length.is_some());
     let od = params.od.map(|od| radius(od, cmd, "`od`")).transpose()?;
+    let section = params.section.map(|given| given.map(|given| section_of(given, cmd)).transpose()).transpose()?;
+    let normals_given = params.anchors.as_ref().is_some_and(|anchors| anchors.iter().any(|anchor| anchor.normal.is_some()));
     let anchors = params
         .anchors
         .map(|anchors| {
@@ -450,6 +529,9 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         },
     };
     shape_inputs(&flags(&anchors), lengths.as_deref(), cmd)?;
+    let section = section.unwrap_or(route.section);
+    let od = od.unwrap_or(route.od);
+    section_inputs(section.as_ref(), od, lengths.as_deref(), normals_given, cmd)?;
     // An acceptance answers the route's anchors and lengths as they were: replacing either
     // clears it (a name or diameter edit keeps it, and so does an edit that changes nothing).
     let accepted = if re_anchored || re_lengthed { None } else { route.accepted.clone() };
@@ -457,8 +539,9 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         id: route.id,
         name: params.name.filter(|name| !name.trim().is_empty()).unwrap_or_else(|| route.name.clone()),
         anchors,
-        od: od.unwrap_or(route.od),
+        od,
         lengths,
+        section,
         accepted,
     };
     let reply = RouteEdited { route: updated.id, name: updated.name.clone(), param_warnings: Vec::new() };
@@ -511,7 +594,7 @@ pub(super) fn body(s: &mut Session, p: &Value) -> Result<Value> {
     if s.active_component != 0 {
         return Err(bad(cmd, "a cable's body is made in the top assembly: activate it first"));
     }
-    if !route.od.is_some_and(|d| d.is_finite() && d > 0.0) {
+    if route.section.is_none() && !route.od.is_some_and(|d| d.is_finite() && d > 0.0) {
         return Err(bad(cmd, format!("route `{}` has no outside diameter: give it one with route.edit od", route.name)));
     }
     let kind = solidcraft_doc::FeatureKind::CableBody { route: route.id };

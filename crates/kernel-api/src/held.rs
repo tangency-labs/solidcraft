@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use solidcore_record::brep::history::{EdgeOrigin, FaceProv};
 use solidcore_record::brep::{Curve, Surface};
 
+use crate::body_values::Penetration;
 use crate::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit};
 
 /// A held body's triangles ([`HeldBody::tessellate`]): what a viewport draws and picks. A
@@ -884,6 +885,13 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// `None` undecided. What an interference or clearance check asks of each pair of parts.
     /// `None` (the outer one): the router decides on the records, as for a body of another kernel.
     fn interiors_disjoint(&self, _other: &dyn HeldBody) -> Option<Result<Option<bool>, BackendError>> {
+        None
+    }
+
+    /// Greatest depth that either body's boundary reaches inside the other body.
+    /// Charge the search against `remaining` and name exhaustion in the answer.
+    /// The outer `None` leaves the budget to the router to read the records.
+    fn penetration(&self, _other: &dyn HeldBody, _tol: f64, _remaining: &mut usize) -> Option<Result<Penetration, BackendError>> {
         None
     }
 

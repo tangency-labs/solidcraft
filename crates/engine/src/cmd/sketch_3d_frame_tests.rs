@@ -3257,3 +3257,24 @@ fn arc_end_tangent(s: &Session, id: &str, at_end: bool) -> Vec3 {
     let pt = if at_end { arc.end } else { arc.start };
     arc.normal.cross(pt - arc.center).normalized().unwrap()
 }
+
+/// Measure gives a 3D spline's length along the curve, not along the polyline drawn for it,
+/// which runs inside it: the parabola's own length, 10 (2√5 + asinh 2).
+#[test]
+fn measure_gives_a_3d_splines_length_along_the_curve() {
+    let (mut s, sketch) = sketch_3d();
+    let wire = run(&mut s, CONTROL, json!({"points": PARABOLA}))["curves"][0].as_str().unwrap().to_string();
+    let drawn: f64 = stored_wire(&s, sketch, &wire).pts.windows(2).map(|w| w[0].dist(w[1])).sum();
+    let r = run(&mut s, "inspect.measure", json!({"items": [{"type": "sketch_curve", "id": wire, "sketch": sketch}]}));
+    let length = r["items"][0]["length_mm"].as_f64().unwrap();
+    assert!((length - parabola_length()).abs() < 1e-6, "{length} against {}: {r}", parabola_length());
+    assert!(drawn < length - 1e-9, "the drawn polyline {drawn} should run inside the curve");
+    // A spline through fit points the same: longer than its drawn polyline, and no longer than
+    // the control polygon of its Bézier spans lets it be (the spans' control points bound it).
+    let fit =
+        run(&mut s, "sketch.spline3d", json!({"points": [[0, 0, 0], [5, 2, 1], [10, 0, 3], [15, 4, 2]]}))["curves"][0].as_str().unwrap().to_string();
+    let drawn: f64 = stored_wire(&s, sketch, &fit).pts.windows(2).map(|w| w[0].dist(w[1])).sum();
+    let r = run(&mut s, "inspect.measure", json!({"items": [{"type": "sketch_curve", "id": fit, "sketch": sketch}]}));
+    let length = r["items"][0]["length_mm"].as_f64().unwrap();
+    assert!(length > drawn + 1e-9 && length < drawn * 1.01, "{length} against the drawn {drawn}: {r}");
+}

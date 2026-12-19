@@ -609,6 +609,28 @@ fn browser_sketch_rename_stays_inline() {
 }
 
 #[test]
+fn browser_edit_sketch_in_place_keeps_later_sketches_visible() {
+    let mut h = Harness::new();
+    for name in ["Earlier", "Guide"] {
+        h.app.run("sketch.create", json!({"plane":"XY", "name":name})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[10,5]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    h.app.tree.expanded.insert("c0/sketches".into());
+    h.settle();
+    h.step(&json!({"click":{"handle":"row:Earlier"}, "button":"right"})).unwrap();
+    h.step(&json!({"widget":"Edit Sketch in Place"})).unwrap();
+    h.settle();
+    let earlier = h.app.session.doc.find_feature("Earlier").unwrap().id;
+    let guide = h.app.session.doc.find_feature("Guide").unwrap().id;
+    assert_eq!(h.app.session.active_sketch, Some(earlier));
+    assert!(h.app.session.selection.is_empty());
+    assert!(handle_at("row:Guide").is_some());
+    assert!(sketch_visible(&h.app, guide));
+    assert!(h.app.session.model.state().sketch(guide).is_some());
+}
+
+#[test]
 fn browser_sketches_after_history_marker_are_not_listed() {
     let mut h = Harness::new();
     h.app.run("sketch.create", json!({"plane":"XY","name":"Earlier"})).unwrap();
@@ -1181,26 +1203,28 @@ fn alt_click_group_eye_shows_or_hides_everything_in_the_group() {
     assert!(!h.app.session.folder_hidden(&outer_key) && h.app.body_visible("One") && h.app.body_visible("Two"));
 }
 
+/// The texts painted while the pointer rests on a handle, its tooltip included.
+fn hovered_texts(h: &mut Harness, at: &str) -> Vec<String> {
+    let mut texts = Vec::new();
+    h.step(&json!({"move":[5,5]})).unwrap();
+    h.frames(3);
+    h.step(&json!({"move":{"handle":at}})).unwrap();
+    h.frames(6);
+    for clipped in &h.shapes {
+        crate::ui_kit::test_support::each_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Text(text) = shape {
+                texts.push(text.galley.job.text.clone());
+            }
+        });
+    }
+    texts
+}
+
 /// #31170: while the Bodies folder or a group is hidden, the rows of a body in it and of the
 /// feature that made it say so, on the eye and on the row, and leave the folder as it is. A row
 /// whose own eye is off only offers to show it.
 #[test]
 fn eyes_in_a_hidden_folder_name_the_folder() {
-    fn tooltip(h: &mut Harness, at: &str) -> Vec<String> {
-        let mut texts = Vec::new();
-        h.step(&json!({"move":[5,5]})).unwrap();
-        h.frames(3);
-        h.step(&json!({"move":{"handle":at}})).unwrap();
-        h.frames(6);
-        for clipped in &h.shapes {
-            crate::ui_kit::test_support::each_shape(&clipped.shape, &mut |shape| {
-                if let egui::Shape::Text(text) = shape {
-                    texts.push(text.galley.job.text.clone());
-                }
-            });
-        }
-        texts
-    }
     let mut h = Harness::new();
     h.ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
     three_bodies(&mut h);
@@ -1210,7 +1234,7 @@ fn eyes_in_a_hidden_folder_name_the_folder() {
     h.settle();
     let says = |texts: &[String], note: &str| texts.iter().any(|text| text.contains(note));
     for at in ["eye:One", "row:One", "eye:Box1"] {
-        let texts = tooltip(&mut h, at);
+        let texts = hovered_texts(&mut h, at);
         assert!(!says(&texts, "Hidden by the folder"), "{at}, all shown: {texts:?}");
     }
     for (key, name) in [("c0/bodies".to_string(), "Bodies"), (format!("c0/g{group}"), "Frame")] {
@@ -1218,22 +1242,53 @@ fn eyes_in_a_hidden_folder_name_the_folder() {
         h.settle();
         let note = format!("Hidden by the folder {name}. Show the folder to see it.");
         for at in ["eye:One", "row:One", "eye:Box1", "row:Box1"] {
-            let texts = tooltip(&mut h, at);
+            let texts = hovered_texts(&mut h, at);
             assert!(says(&texts, &note), "{at} in hidden {name}: {texts:?}");
         }
         // Off and on again by its own eye: the folder stays hidden, and the eye still says so.
         h.step(&json!({"click":{"handle":"eye:Box1"}})).unwrap();
         h.settle();
         assert!(body_hidden(&h, "One"));
-        let texts = tooltip(&mut h, "eye:Box1");
+        let texts = hovered_texts(&mut h, "eye:Box1");
         assert!(!says(&texts, &note), "its own eye is off: {texts:?}");
         h.step(&json!({"click":{"handle":"eye:Box1"}})).unwrap();
         h.settle();
         assert!(!body_hidden(&h, "One") && h.app.session.folder_hidden(&key) && !h.app.body_visible("One"));
-        let texts = tooltip(&mut h, "eye:Box1");
+        let texts = hovered_texts(&mut h, "eye:Box1");
         assert!(says(&texts, &note), "its own eye is on again: {texts:?}");
         h.app.run("browser.visibility", json!({"tree_folders":[key],"visible":true})).unwrap();
         h.settle();
+    }
+}
+
+/// #31170: the sketch being edited is drawn even in a hidden Sketches folder, so its row doesn't
+/// call it hidden; once the sketch is finished it does.
+#[test]
+fn the_open_sketch_in_a_hidden_folder_is_not_called_hidden() {
+    let mut h = Harness::new();
+    h.ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY","name":"Sk"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.point", json!({"point":[1,1]})).unwrap();
+    h.app.run("browser.visibility", json!({"tree_folders":["c0/sketches"],"visible":false})).unwrap();
+    h.app.tree.expanded.insert("c0/sketches".into());
+    h.settle();
+    let note = "Hidden by the folder Sketches";
+    let says = |texts: &[String]| texts.iter().any(|text| text.contains(note));
+    assert!(solidcraft_engine::view::sketch_shown(&h.app.session, sketch));
+    // The open sketch's row carries a mark that it is being edited, so its handles go by that name.
+    let row_name = || drawn_rows().into_iter().map(|row| row.0).find(|name| name == "Sk" || name.starts_with("Sk ")).unwrap();
+    let open = row_name();
+    for at in [format!("eye:{open}"), format!("row:{open}")] {
+        let texts = hovered_texts(&mut h, &at);
+        assert!(!says(&texts), "{at}, open: {texts:?}");
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.settle();
+    assert!(!solidcraft_engine::view::sketch_shown(&h.app.session, sketch));
+    let finished = row_name();
+    for at in [format!("eye:{finished}"), format!("row:{finished}")] {
+        let texts = hovered_texts(&mut h, &at);
+        assert!(says(&texts), "{at}, finished: {texts:?}");
     }
 }
 

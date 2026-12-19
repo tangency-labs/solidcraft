@@ -607,3 +607,133 @@ fn a_round_past_a_slab_over_a_hollow_builds_on_a_long_thin_plate() {
     within(v, want, 1e-9);
     assert_eq!(faces, 23);
 }
+
+/// #34666: a 40 x 30 x 20 box with its four upright edges rounded R5 and an internal spherical
+/// void of radius 1.9 at (20, 1.91, 18.09) (0.01 below z = 20 and 0.01 behind y = 0): rounding
+/// the top rim at r = 2 reaches 0.027 mm into the void over |x - 20| < 0.3208 mm, which sits
+/// strictly between the 32 uniform stations along the 30 mm y = 0 edge. The round must be refused
+/// as breaking through with fit radius just below the exact tangency limit
+/// r = (1.91 sqrt(2) - 1.9) / (sqrt(2) - 1) = 1.934144 mm.
+#[test]
+fn a_round_into_an_internal_void_sphere_is_refused_as_breaking_through() {
+    all_fixes();
+    let b = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 20.0]).unwrap();
+    let verticals = [
+        edge_at(&b, [0.0, 0.0, 10.0]),
+        edge_at(&b, [40.0, 0.0, 10.0]),
+        edge_at(&b, [40.0, 30.0, 10.0]),
+        edge_at(&b, [0.0, 30.0, 10.0]),
+    ];
+    blend(&b, Blend::Round, &verticals, &[5.0], &[], Corners::Filled).unwrap();
+    let void = make_sphere([20.0, 1.91, 18.09], 1.9).unwrap();
+    let b = boolean::boolean(b, void, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+
+    let top_edges: Vec<usize> = [
+        [20.0, 0.0, 20.0],
+        [40.0, 15.0, 20.0],
+        [20.0, 30.0, 20.0],
+        [0.0, 15.0, 20.0],
+        [
+            5.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2,
+            5.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2,
+            20.0,
+        ],
+        [
+            35.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2,
+            5.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2,
+            20.0,
+        ],
+        [
+            35.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2,
+            25.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2,
+            20.0,
+        ],
+        [
+            5.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2,
+            25.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2,
+            20.0,
+        ],
+    ]
+    .into_iter()
+    .map(|p| edge_at(&b, p))
+    .collect();
+
+    let s2 = std::f64::consts::SQRT_2;
+    let limit = (1.91 * s2 - 1.9) / (s2 - 1.0);
+    breaks_through(round(&b, &top_edges, &[2.0]), limit, [20.0, 0.0, 20.0]);
+
+    // Just below the exact tangency limit (1.934144 mm), the round stays strictly inside the solid
+    // and builds valid with the exact unvoided round volume removed.
+    let v_before = volume(&b);
+    let r_ok = 1.92;
+    let v_after = round(&b, &top_edges, &[r_ok]).unwrap();
+    let straight_len = 2.0 * (30.0 + 20.0);
+    let corner_torus_taken = 2.0
+        * std::f64::consts::PI
+        * r_ok
+        * r_ok
+        * (5.0 * QUARTER - (5.0 / 6.0 - std::f64::consts::FRAC_PI_4) * r_ok);
+    let want_taken = QUARTER * r_ok * r_ok * straight_len + corner_torus_taken;
+    assert!(
+        ((v_before - v_after) - want_taken).abs() < 1e-4,
+        "r={r_ok}: taken={} want={want_taken}",
+        v_before - v_after
+    );
+
+    // A narrow internal spherical void tucked behind one of the R5 curved corner arcs (at 45 deg
+    // on the (5, 5) corner, 0.01 inside the cylinder and 0.01 below z = 20): caught on the curved
+    // edge too, while r = 1.8 stays inside and builds cleanly.
+    let b_corner = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 20.0]).unwrap();
+    let verticals = [
+        edge_at(&b_corner, [0.0, 0.0, 10.0]),
+        edge_at(&b_corner, [40.0, 0.0, 10.0]),
+        edge_at(&b_corner, [40.0, 30.0, 10.0]),
+        edge_at(&b_corner, [0.0, 30.0, 10.0]),
+    ];
+    blend(
+        &b_corner,
+        Blend::Round,
+        &verticals,
+        &[5.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let rad_from_corner = 5.0 - 1.91;
+    let cx = 5.0 - rad_from_corner * std::f64::consts::FRAC_1_SQRT_2;
+    let void_corner = make_sphere([cx, cx, 18.09], 1.9).unwrap();
+    let b_corner = boolean::boolean(b_corner, void_corner, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let corner_edge = edge_at(
+        &b_corner,
+        [
+            5.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2,
+            5.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2,
+            20.0,
+        ],
+    );
+    // The corner edge inherits a ~4e-5 tolerance from the vertical fillet, so its fit margin
+    // (1000 * edge_tol) is ~0.04 below the exact tangency limit 1.934142 mm.
+    match round(&b_corner, &[corner_edge], &[2.0]) {
+        Err(Error::TooLarge {
+            size,
+            why: Some(RoomReason::BreaksThrough),
+            ..
+        }) => assert!(size < limit && limit - size < 0.05, "{size} vs {limit}"),
+        other => panic!("expected curved-edge BreaksThrough refusal, got {other:?}"),
+    }
+    let ok_corner = b_corner.copy().unwrap();
+    blend(
+        &ok_corner,
+        Blend::Round,
+        &[corner_edge],
+        &[1.8],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(ok_corner.check(CheckLevel::All).unwrap().is_valid());
+}

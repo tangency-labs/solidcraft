@@ -1,0 +1,34 @@
+{
+  "en": {
+    "sketch.edit_in_place": "Edit Sketch in Place",
+    "sketch.error.geometry_later_in_timeline": "This geometry comes after the sketch in the timeline. Choose earlier geometry or use a later sketch."
+  },
+  "ar": {
+    "sketch.edit_in_place": "تعديل الرسم في مكانه",
+    "sketch.error.geometry_later_in_timeline": "تأتي هذه الهندسة بعد الرسم في المخطط الزمني. اختر هندسة سابقة أو استخدم رسمًا لاحقًا."
+  },
+  "de": {
+    "sketch.edit_in_place": "Skizze an Ort und Stelle bearbeiten",
+    "sketch.error.geometry_later_in_timeline": "Diese Geometrie liegt im Verlauf nach der Skizze. Wählen Sie eine frühere Geometrie oder verwenden Sie eine spätere Skizze."
+  },
+  "he": {
+    "sketch.edit_in_place": "עריכת סקיצה במקום",
+    "sketch.error.geometry_later_in_timeline": "הגאומטריה הזו מופיעה אחרי הסקיצה בציר הזמן. יש לבחור גאומטריה קודמת או להשתמש בסקיצה מאוחרת יותר."
+  },
+  "ja": {
+    "sketch.edit_in_place": "スケッチをその場で編集",
+    "sketch.error.geometry_later_in_timeline": "このジオメトリはタイムライン上でスケッチより後にあります。前のジオメトリを選択するか、後のスケッチを使用してください。"
+  },
+  "ko": {
+    "sketch.edit_in_place": "현재 위치에서 스케치 편집",
+    "sketch.error.geometry_later_in_timeline": "이 형상은 타임라인에서 스케치 뒤에 있습니다. 앞에 있는 형상을 선택하거나 뒤에 있는 스케치를 사용하세요."
+  },
+  "vi": {
+    "sketch.edit_in_place": "Chỉnh sửa phác thảo tại chỗ",
+    "sketch.error.geometry_later_in_timeline": "Hình học này nằm sau phác thảo trên dòng thời gian. Hãy chọn hình học trước đó hoặc dùng phác thảo sau đó."
+  },
+  "zh": {
+    "sketch.edit_in_place": "就地编辑草图",
+    "sketch.error.geometry_later_in_timeline": "此几何体在时间线上位于草图之后。请选择更早的几何体或使用更晚的草图。"
+  }
+}

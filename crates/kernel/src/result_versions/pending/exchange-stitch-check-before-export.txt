@@ -1,0 +1,1 @@
+exchange: STEP import's stitch checks the sewn body as the stitch made it, before its export rewrites it, so a file whose sheets meet at a hair's kink that main refused since #28985 sews again (#32959)

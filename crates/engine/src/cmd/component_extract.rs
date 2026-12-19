@@ -2922,6 +2922,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The part the link is broken into keeps its own quantity and built part number, even where
+    /// they name a parameter the linked design also has; only the linked design's copy is renamed.
+    #[test]
+    fn break_link_leaves_the_hosts_own_quantity_and_part_number_expressions() {
+        let dir = folder("break-own-expressions");
+        let wheel = dir.join("wheel.sc");
+        let mut part = Session::default();
+        run(&mut part, "parameters.add", json!({"name": "diameter", "expression": "40 mm"}));
+        run(&mut part, "parameters.add", json!({"name": "code", "expression": "3 mm"}));
+        run(&mut part, "document.metadata.set", json!({"values": {"part_number_expression": "'R-' + number(code, 0)"}}));
+        run(&mut part, "solid.cylinder", json!({"diameter": "diameter", "height": 10, "name": "Rim", "body_name": "Wheel"}));
+        run(&mut part, "file.save", json!({"path": wheel.to_str().unwrap()}));
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "diameter", "expression": "7 mm"}));
+        let comp = run(&mut s, "component.insert_design", json!({"path": wheel.to_str().unwrap()}))["component"].as_u64().unwrap();
+        run(
+            &mut s,
+            "component.metadata.set",
+            json!({"component": comp, "part_number_expression": "'W-' + number(diameter, 0)", "bom_quantity": "diameter * 2"}),
+        );
+        let row = |s: &mut Session| run(s, "assembly.bom", json!({}))["rows"][0].clone();
+        let before = row(&mut s);
+        assert_eq!(before["part_number"], json!("W-7"), "{before}");
+        run(&mut s, "component.break_link", json!({"component": comp}));
+        let after = row(&mut s);
+        assert_eq!((&after["part_number"], &after["quantity"]), (&before["part_number"], &before["quantity"]), "{after}");
+        let own = &s.doc.components.iter().find(|c| c.id == comp).unwrap().metadata;
+        assert_eq!(own.text(solidcraft_doc::metadata::PART_NUMBER_EXPRESSION), Some("'W-' + number(diameter, 0)"));
+        assert_eq!(own.bom_quantity(), Some("diameter * 2"));
+        // Nothing comes along for the linked design's root, whose expressions are not copied.
+        assert!(s.doc.params.iter().all(|p| p.name != "code"), "{:?}", s.doc.params);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn break_link_of_a_missing_design_keeps_the_bodies_and_says_so() {
         let dir = folder("break-missing");

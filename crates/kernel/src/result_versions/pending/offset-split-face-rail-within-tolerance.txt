@@ -1,1 +1,0 @@
-offset: a rail on a face its blend splits goes to the piece it lies on when its point drops onto both pieces within their tolerance, which the Move/Offset Faces put-back reblend also runs (#25836)

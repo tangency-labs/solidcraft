@@ -55,7 +55,7 @@ const SPARSE_MIN_VARS: usize = 64;
 /// its geometry left alone.
 pub const MAX_COMPONENT_VARS: usize = 4_000;
 /// Converged when every residual is below this (mm).
-const TOL: f64 = 1e-9;
+pub const TOL: f64 = 1e-9;
 /// A solution is accepted when every residual is below this (mm).
 const ACCEPT: f64 = 1e-6;
 /// A solve that only asks whether it succeeds ([`Analysis::StatusOnly`], the held solves of a

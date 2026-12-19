@@ -1947,3 +1947,86 @@ fn fuselage_thickens_inward_by_its_exact_offset(nu: usize, nv: usize) {
 fn a_fuselage_loft_whose_offset_net_is_past_the_old_cap_thickens_inward_by_its_exact_offset() {
     fuselage_thickens_inward_by_its_exact_offset(300, 240);
 }
+
+/// A loft through five elliptical sections, as an imported fuselage skin is often held: one
+/// face of degree 12 round the section and 4 along the length, on 13 × 5 points (one span each
+/// way), the half ellipse from its keel to its crown, 1.2 m long, its sections swelling and
+/// rising mid-length; its file states a tolerance of 1e-7 mm. Its natural normal points out.
+fn elliptic_loft_sheet() -> Record {
+    // (station, half width, half height, rise)
+    let stations = [
+        (-100.0, 300.0, 355.0, 0.0),
+        (250.0, 330.0, 370.0, 20.0),
+        (600.0, 360.0, 400.0, 60.0),
+        (950.0, 320.0, 360.0, 10.0),
+        (1100.0, 290.0, 330.0, 0.0),
+    ];
+    let homogeneous: Vec<Vec<[f64; 4]>> = (0..13)
+        .map(|i| {
+            let th = -PI / 2.0 + PI * f64::from(i) / 12.0;
+            stations
+                .iter()
+                .map(|&(x, a, b, c)| [x, a * th.sin(), b * th.cos() + c, 1.0])
+                .collect()
+        })
+        .collect();
+    let bezier = |p: usize| {
+        let mut k = vec![0.0; p + 1];
+        k.extend(vec![1.0; p + 1]);
+        k
+    };
+    net_sheet(homogeneous, bezier(12), bezier(4))
+}
+
+/// The elliptical loft of [`elliptic_loft_sheet`] thickened 1.2 mm inward stays compact: its
+/// offset is fitted within a ten-thousandth of the wall, up to 250 of the body's tolerances
+/// (2.5e-5 mm here), not a quarter of the file's 1e-7 mm, so the inner skin's net has under a
+/// tenth of the 157,491 points (307 × 513) the finer fit took; an imported loft of this kind
+/// took ten minutes to an 869 × 515 net its pcurves refused. Every
+/// point of the inner skin, sampled 101 × 101, is 1.2 ± 1e-3 mm from the loft (its exact nearest
+/// point), the body is a valid solid, and each face states a tolerance covering its net's bound.
+#[test]
+fn an_elliptical_loft_of_degree_12_thickens_inward_with_a_compact_offset() {
+    use solidcore_ops::check::CheckLevel;
+    use solidcore_ops::offset::thicken;
+    all_fixes();
+    let t = 1.2;
+    let rec = elliptic_loft_sheet();
+    let sheet = Body::from_record(&rec, true).unwrap().0;
+    let report = sheet.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "the sheet: {}", report.text);
+    let started = std::time::Instant::now();
+    thicken(&sheet, -t, false).unwrap();
+    let took = started.elapsed();
+    let report = sheet.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let (made, _) = sheet.to_record().unwrap();
+    let points = |f: &Face| match f.parameters() {
+        Surface::Spline { points, .. } => points.len() * points[0].len(),
+        Surface::RationalSpline { homogeneous, .. } => homogeneous.len() * homogeneous[0].len(),
+        _ => 0,
+    };
+    let inner = made
+        .faces
+        .iter()
+        .max_by(|a, b| {
+            distances_from_base(&rec, a, 2)
+                .0
+                .total_cmp(&distances_from_base(&rec, b, 2).0)
+        })
+        .unwrap();
+    assert!(
+        points(inner) <= 157_491 / 10,
+        "the inner skin's net has {} points",
+        points(inner)
+    );
+    let (least, largest, mean) = distances_from_base(&rec, inner, 100);
+    eprintln!(
+        "elliptical loft: inner net {} points, thickness least {least:.9}, largest {largest:.9}, mean {mean:.9} mm, thickened in {took:?}",
+        points(inner)
+    );
+    assert!(
+        (least - t).abs() <= 1e-3 && (largest - t).abs() <= 1e-3,
+        "the inner skin lies {least} to {largest} from the loft, not {t} ± 1e-3"
+    );
+}

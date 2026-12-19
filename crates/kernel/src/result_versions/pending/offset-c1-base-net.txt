@@ -1,0 +1,1 @@
+offset: an offset face whose base has no knot of full multiplicity (every joint at least C1) is written by its certified net even where the net has a C0 knot (an imported degree-12 loft), when the net's joints are proved tangent continuous within the face's tolerance, instead of a sampled refit that failed

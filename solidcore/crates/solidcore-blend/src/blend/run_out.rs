@@ -20,6 +20,10 @@
 //! (tangency-labs/solidcraft#12316); where their pieces of it meet, the application finds the
 //! second's band already cut and refuses.
 //!
+//! [`plan_past_swallowed_edges`] plans a convex chain whose mitred bands swallow a short edge of
+//! it, the prisms cut together from the part as it was ([`RunOut::cut_together`]): the mitre of
+//! the chain's blends is the union of what their prisms take off.
+//!
 //! A concave edge's fill ends where the faces at the edge's ends, carried on, close it. Where
 //! those faces are extrusions along one of the edge's faces' normals (a section extruded, its
 //! coves split between a block and an upright on it among them), the part within a slab just
@@ -119,6 +123,11 @@ pub struct RunOut {
     pub reach: f64,
     /// The tolerance the points are found within: a billionth of the part's size.
     pub tolerance: f64,
+    /// Whether the edge is one of a convex chain whose mitred bands swallow an edge of it
+    /// ([`plan_past_swallowed_edges`]): the pieces of every edge's prism are found in the part
+    /// as it was before any of them is cut, and all are cut, so a piece a neighbour's cut took
+    /// part of is still the blend's.
+    pub cut_together: bool,
 }
 
 /// A slab of the part behind one of a concave edge's faces, square to that face's outward
@@ -280,6 +289,183 @@ pub fn plan_past_narrow_ends(
     each: &[f64],
 ) -> Result<Option<Vec<RunOut>>> {
     plan_ending(k, b, edges, kind, each, true)
+}
+
+/// The run-outs of convex `edges` whose mitred bands swallow one of them, cut together
+/// ([`RunOut::cut_together`]); `None` where that is not the case.
+///
+/// Where two rounds or chamfers meet at a sharp side edge, the Mitre runs each on until they
+/// cross: what each takes off is its wedge's prism, and the corner is where the prisms overlap.
+/// Along a chain of such edges a short edge between two others can have its band crossed whole
+/// by theirs: on a face it shares with both, the line its band ends on (`reach` in from the edge)
+/// meets the neighbours' lines in reverse order, the line from the one at its start crossing it
+/// past where the line from the one at its end does. Its band is then swallowed there and the
+/// neighbours' bands meet each other across it, which the corners of a chain do not build. As
+/// with any mitre, the blend is still what the prisms take off together: the part less the pieces
+/// of every edge's prism, found in the part as it was. That is decided here from the lines alone,
+/// before anything is built, in the frame of the shared face's plane.
+///
+/// A plan is made only where that construction is the Mitre's: every edge is straight between
+/// flat faces and convex, with only convex edges at its ends ([`straight_wedge`]); its band lies on
+/// its own two faces ([`band_on_its_faces`]); no vertex has all its edges picked (a corner the
+/// blend closes with a ball or a setback, not a mitre), and no face either (a polygon the bands
+/// can take whole, which the executives size); and two edges whose lines come within
+/// their sections' reaches of each other are joined through picked edges meeting at vertices
+/// (one chain), unless they carry one prism ([`one_prism`]).
+///
+/// # Errors
+/// The kernel's errors from the wedges, the topology walks and the bounding box.
+pub fn plan_past_swallowed_edges(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    kind: RunOutKind,
+    each: &[f64],
+) -> Result<Option<Vec<RunOut>>> {
+    if edges.len() < 3 || edges.len() != each.len() {
+        return Ok(None);
+    }
+    let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
+        .size()
+        .length();
+    if !(size > 0.0 && size.is_finite()) {
+        return Ok(None);
+    }
+    let tolerance = (size * 1e-9).max(1e-9);
+    let mut wedges = Vec::new();
+    for &e in edges {
+        match straight_wedge(k, b, e, tolerance)? {
+            Some(w) if !w.concave => wedges.push(w),
+            _ => return Ok(None),
+        }
+    }
+    let mut plans = Vec::new();
+    for (w, &d) in wedges.iter().zip(each) {
+        let Some(p) = one(w, kind, d, size, tolerance) else {
+            return Ok(None);
+        };
+        plans.push(p);
+    }
+    if !swallows(&wedges, &plans, tolerance) {
+        return Ok(None);
+    }
+    for (w, p) in wedges.iter().zip(&plans) {
+        if !band_on_its_faces(k, b, w, p.reach, tolerance)? {
+            return Ok(None);
+        }
+        for v in w.vertices {
+            let mut all_picked = true;
+            for other in vertex::edges(b, v, None)? {
+                all_picked = all_picked && edges.contains(&other);
+            }
+            if all_picked {
+                return Ok(None);
+            }
+        }
+        for f in w.faces {
+            let mut all_picked = true;
+            for other in face_edges(b, f)? {
+                all_picked = all_picked && edges.contains(&other);
+            }
+            if all_picked {
+                return Ok(None);
+            }
+        }
+    }
+    let chain = chains(&wedges);
+    for (i, ((a, pa), &da)) in wedges.iter().zip(&plans).zip(each).enumerate() {
+        for (j, ((c, pc), &dc)) in wedges.iter().zip(&plans).zip(each).enumerate().skip(i + 1) {
+            let apart = line_distance(a.start, a.along, c.start, c.along);
+            if apart <= pa.reach + pc.reach + tolerance
+                && !one_prism([a, c], [da, dc], apart, tolerance)
+                && chain.get(i) != chain.get(j)
+            {
+                return Ok(None);
+            }
+        }
+    }
+    for p in &mut plans {
+        p.cut_together = true;
+    }
+    Ok(Some(plans))
+}
+
+/// Whether the band of one of `wedges` (planned as `plans`) is swallowed by its neighbours'
+/// ([`plan_past_swallowed_edges`]): on a face it shares with a picked edge at each of its ends,
+/// its band's line crosses the start neighbour's later along it, by more than `tolerance`, than
+/// it crosses the end neighbour's. Lines that cross at one point (the band narrowed to nothing,
+/// a round exactly as large as that) are not swallowed: that limit is the executives'.
+fn swallows(wedges: &[StraightWedge], plans: &[RunOut], tolerance: f64) -> bool {
+    for (i, (w, p)) in wedges.iter().zip(plans).enumerate() {
+        for (&face, (&into, &normal)) in w.faces.iter().zip(w.into.iter().zip(&w.normals)) {
+            let from = w.start + into * p.reach;
+            let crossing = |v: VertexId| -> Option<f64> {
+                wedges
+                    .iter()
+                    .zip(plans)
+                    .enumerate()
+                    .filter(|&(j, (o, _))| j != i && o.vertices.contains(&v))
+                    .find_map(|(_, (o, q))| {
+                        let at = o.faces.iter().position(|&f| f == face)?;
+                        let o_into = *o.into.get(at)?;
+                        line_crossing(from, w.along, o.start + o_into * q.reach, o.along, normal)
+                    })
+            };
+            let [start, end] = w.vertices;
+            if let (Some(t0), Some(t1)) = (crossing(start), crossing(end)) {
+                if t0 > t1 + tolerance {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Where along the line through `p` along unit `u` it crosses the line through `q` along `v`,
+/// both in the plane of unit normal `n`: the distance from `p`, or `None` for lines too near
+/// parallel to cross.
+fn line_crossing(p: Point3, u: Vec3, q: Point3, v: Vec3, n: Vec3) -> Option<f64> {
+    let den = u.cross(v).dot(n);
+    if !(den.abs() > 1e-9 && den.is_finite()) {
+        return None;
+    }
+    let t = (q - p).cross(v).dot(n) / den;
+    t.is_finite().then_some(t)
+}
+
+/// The chain each of `wedges` is in: wedges sharing a vertex are in one chain, numbered by the
+/// first wedge of it.
+fn chains(wedges: &[StraightWedge]) -> Vec<usize> {
+    let mut chain: Vec<usize> = (0..wedges.len()).collect();
+    // relabel until stable: each pass joins every pair sharing a vertex to the lower label, and
+    // a chain of n wedges settles within n passes
+    for _ in 0..wedges.len() {
+        let mut moved = false;
+        for (i, a) in wedges.iter().enumerate() {
+            for (j, c) in wedges.iter().enumerate().skip(i + 1) {
+                if !a.vertices.iter().any(|v| c.vertices.contains(v)) {
+                    continue;
+                }
+                let (Some(&ci), Some(&cj)) = (chain.get(i), chain.get(j)) else {
+                    continue;
+                };
+                let low = ci.min(cj);
+                if ci != cj {
+                    for x in &mut chain {
+                        if *x == ci || *x == cj {
+                            *x = low;
+                        }
+                    }
+                    moved = true;
+                }
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    chain
 }
 
 /// [`plan`], or with `narrow_only` [`plan_past_narrow_ends`].
@@ -445,6 +631,7 @@ fn one(w: &StraightWedge, kind: RunOutKind, d: f64, size: f64, tolerance: f64) -
         backs: [mid + i0 * (reach * 0.01), mid + i1 * (reach * 0.01)],
         reach,
         tolerance,
+        cut_together: false,
     })
 }
 
@@ -460,6 +647,21 @@ fn one(w: &StraightWedge, kind: RunOutKind, d: f64, size: f64, tolerance: f64) -
 /// narrower than the band that turns into a curved face ([`narrow_end_into_curve`]): the band
 /// runs past that face onto the curved one, as it would at a curved end.
 fn fits(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    reach: f64,
+    tolerance: f64,
+    narrow_counts: bool,
+) -> Result<bool> {
+    Ok(ends_curved(k, b, w, reach, tolerance, narrow_counts)?
+        && band_on_its_faces(k, b, w, reach, tolerance)?)
+}
+
+/// [`fits`]' first test: a face at one of `w`'s ends that is not one of its two faces is curved,
+/// or with `narrow_counts` is a flat face narrower than the band of `reach` that turns into a
+/// curved one ([`narrow_end_into_curve`]).
+fn ends_curved(
     k: &Kernel,
     b: &mut Brep,
     w: &StraightWedge,
@@ -484,9 +686,19 @@ fn fits(
             }
         }
     }
-    if !curved_end {
-        return Ok(false);
-    }
+    Ok(curved_end)
+}
+
+/// [`fits`]' second test: no other edge goes on from `w` tangentially at its ends, and each of
+/// its two faces holds the blend's contact line `reach` in from the edge
+/// ([`holds_contact_line`]).
+fn band_on_its_faces(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    reach: f64,
+    tolerance: f64,
+) -> Result<bool> {
     // an edge another edge goes on from tangentially (the section of an earlier round running
     // out along a face of it) is not one a narrow round or cove cuts across: the prism would
     // cross that round in a crease, so it is the executives' to settle or refuse

@@ -1,6 +1,7 @@
 //! A point just inside a solid cylinder, near the top of its circle, classifies as inside.
-//! The classification fires a ray along +x first; from such a point the ray leaves through the
-//! side face at a shallow angle (a few degrees), and that crossing must be found.
+//! The classification fires a ray along +x first (another axis first where the x line grazes
+//! a cylinder); from such a point the ray leaves through the side face at a shallow angle (a
+//! few degrees), and that crossing must be found.
 //! SolidCraft #12539: an R1 fillet beside a 1 mm chamfer round an R30.475 outline was refused
 //! as cutting the part, because the middle of the round's section, 0.08 mm inside the wall,
 //! classified as outside.
@@ -81,4 +82,41 @@ fn points_beside_a_cylinder_wall_classify_by_their_distance_to_its_axis() {
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+/// Points whose rays along the axes run tangent to a cylinder, along its top or bottom plane, or
+/// through its axis: beside the wall on the lines y = ±R through its tangent points (the +x ray
+/// grazes it), at the height of its top face (the x and y rays run in that plane), and on the
+/// axis's own lines. Each classifies by its distance to the axis and its height, as any point
+/// does; a ray along a grazing axis only costs more there (16 to 43 ms a point).
+#[test]
+fn points_whose_axis_rays_graze_a_cylinder_classify_by_where_they_are() {
+    let cyl = built(|k| create_cylinder(k, Point3::new(AXIS[0], AXIS[1], 0.0), R, 45.0));
+    let mut wrong = Vec::new();
+    for (p, want) in [
+        // on the tangent lines y = +-R, outside the wall
+        ([AXIS[0] - R - 5.0, AXIS[1] + R, 10.0], PointClass::Outside),
+        ([AXIS[0] - R - 5.0, AXIS[1] - R, 10.0], PointClass::Outside),
+        ([AXIS[0] + 2.0 * R, AXIS[1] - R, 44.0], PointClass::Outside),
+        // the same lines, just inside the wall
+        ([AXIS[0], AXIS[1] + R - 0.075, 10.0], PointClass::Inside),
+        ([AXIS[0], AXIS[1] - R + 0.075, 44.0], PointClass::Inside),
+        // tangent lines x = +-R (the y rays graze)
+        ([AXIS[0] + R, AXIS[1] - R - 5.0, 20.0], PointClass::Outside),
+        ([AXIS[0] - R + 0.075, AXIS[1], 20.0], PointClass::Inside),
+        // a hair inside the top and bottom faces' planes, the x and y rays in them
+        (
+            [AXIS[0] + 3.0, AXIS[1] + 4.0, 45.0 - 0.075],
+            PointClass::Inside,
+        ),
+        ([AXIS[0] + 3.0, AXIS[1] + 4.0, 0.075], PointClass::Inside),
+        // above the top face over the axis, the z ray along the axis
+        ([AXIS[0], AXIS[1], 50.0], PointClass::Outside),
+    ] {
+        let got = cyl.classify_point(p).unwrap();
+        if got != want {
+            wrong.push(format!("{p:?}: {got:?}, want {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

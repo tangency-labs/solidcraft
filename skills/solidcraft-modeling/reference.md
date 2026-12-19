@@ -121,6 +121,18 @@ Distances are unsigned. Draw the geometry on the correct side first, and the dim
 - **Parameter changes:** for one change, call `call_command parameters.change {"name":"L","expression":"120 mm"}`. For several, use one `batch` of `parameters.change` steps instead of one call each.
 - **Primitive booleans:** a `solid.box` or `solid.cylinder` cut that touches curved faces of the target can fail with `the exact fallback ... takes planar faces only`. Use a sketch profile and an extrude cut instead, for example a slot sketch rather than a box plus 2 cylinders.
 
+## Forms: freeform shapes
+
+A Form is a control cage you sculpt into a smooth shape (a mouse, a bottle, a car body). Finish fits CAD surfaces to it and saves an editable Form feature. One Form is edited at a time, and the commands below act on it.
+
+- **Start:** `form.prototype.create {"primitive":"box","dimensions":[60,36,24],"segments":[3,2,1]}` (`box`, `cylinder`, `quadball`, `sphere`, `pipe`, `face`, `torus`, `tube`). To sculpt a face of a solid in place, use `form.surface {"body":"Body1","face":0,"segments":[4,3]}`: Finish replaces that face in the solid. `form.prototype.detach_surface {}` then makes that grid an independent Form: its rim is free, the topology tools work, and Finish makes a new body.
+- **Read:** `form.prototype.inspect {}` returns `points` (index to `[x,y,z]` mm) and `faces` (lists of point indices: quads on a plain cage; a deleted face is an empty list, and a refined face lists more than four points). Topology edits renumber points: inspect again and find points by their coordinates.
+- **Shape:** `form.prototype.set_vertices {"vertices":[0,1],"positions":[[x,y,z],[x,y,z]]}` moves control points; one call can move them all. The surface follows smoothly, inside the cage. With symmetry on, move one side only: the partners follow.
+- **Topology:** `form.prototype.topology {"tool":"extrude_faces","faces":[4],"displacement":[0,0,10]}`. Other tools: `extrude_edges` (free boundary `edges`), `delete_faces`, `fill_hole`, `bridge`, `crease` (`edges`, `distance` as sharpness 0 to 10), `thicken` (`distance`: an open sheet becomes a solid) and `subdivide`. `form.prototype.insert_loop {"edge":[2,3],"fraction":0.3}` adds a whole edge loop. `form.prototype.insert_edge {"face":4,"axis":0}` splits one face only and makes the Form a refined Form, which some tools refuse.
+- **Symmetry and freeze:** `form.prototype.make_symmetric {"axis":1,"keep":"positive"}` (0 YZ, 1 XZ, 2 XY). `form.prototype.freeze {"vertices":[20,21]}` keeps points where they are through later edits; a move of frozen points alone is refused.
+- **Check, then Finish:** `form.prototype.validate {}` reports `stage`, `shape` (`solid` or `surface`) and `fit.sampled_deviation_mm` and changes nothing. `form.prototype.commit {"name":"Mouse"}` finishes; `operation` (`join`, `cut`, `intersect`) with `targets:["Body1"]` combines it with bodies. Leave `tolerance` out: Finish then uses the tolerance staged with `form.prototype.finish_options`, else the one a reopened Form was saved with, else the default, as the Finish button does. Passing one replaces a reopened Form's saved tolerance. A refusal that says `Try a CAD fit tolerance of at least …` names the value to stage or pass. `name` names the feature, not the body: the body takes the next free `BodyN` name, so rename it with `body.rename`. A refused Finish keeps the Form being edited: change it and commit again, or discard it with `form.prototype.close {}`.
+- **Later:** `form.edit {"feature":2}` reopens a saved Form. `form.prototype.undo` and `form.prototype.redo` step through the edits made since it opened.
+
 ## Worked example: parametric plate with 4 counterbored holes (1 batch)
 
 ```json

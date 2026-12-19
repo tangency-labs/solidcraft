@@ -213,9 +213,14 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 app.edit_sketch(id);
             }
         }
+        "ui.editSketchInPlace" => {
+            if let Some(id) = id_of(p, "sketch") {
+                app.open_sketch(id, None, None, crate::SketchOpen::InPlace);
+            }
+        }
         "ui.enterBrush3d" => {
             if let Some(id) = id_of(p, "sketch") {
-                app.open_sketch(id, None, None, false);
+                app.open_sketch(id, None, None, crate::SketchOpen::KeepView);
                 if app.session.active_sketch == Some(id) {
                     app.start(crate::brush_3d::COMMAND);
                 }

@@ -1,0 +1,1 @@
+offset: a shell, offset or face move whose booleans meet near-parallel cylinder walls, or a cylinder wall and a plane leaning a hair off its axis, within the zone tolerance, may touch them where it cut a hairpin loop or failed (#31988)

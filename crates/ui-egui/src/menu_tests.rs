@@ -259,6 +259,50 @@ fn a_profile_menu_with_two_sketches_selected_follows_the_profile_under_the_point
 }
 
 #[test]
+fn edit_sketch_in_place_follows_edit_sketch_and_requires_one_built_sketch() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let mut sketches = Vec::new();
+    for name in ["Base", "Guide"] {
+        sketches.push(app.run("sketch.create", json!({"plane":"XY","name":name})).unwrap()["sketch"].as_u64().unwrap());
+        app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+    }
+    let id = sketches[0];
+    app.run("select.set", json!({"items":[{"type":"profile","sketch":id,"index":0}]})).unwrap();
+    for target in [Target::Sketch { id }, Target::Timeline { feature: id }, Target::Viewport] {
+        let items = context_menu::items(&app, &target);
+        let edit = items.iter().position(|item| item.label == "Edit Sketch").unwrap();
+        assert_eq!(items[edit + 1].label, "Edit Sketch in Place");
+        assert_eq!(items[edit + 1].params, Some(json!({"sketch":id})));
+        assert!(items[edit + 1].enabled);
+    }
+    app.run("select.set", json!({"items":[{"type":"feature","id":id},{"type":"feature","id":sketches[1]}]})).unwrap();
+    for target in [Target::Sketch { id }, Target::Timeline { feature: id }] {
+        assert!(!find(&context_menu::items(&app, &target), "Edit Sketch in Place").enabled);
+    }
+    app.run("select.clear", json!({})).unwrap();
+    app.run("solid.extrude", json!({"sketch":"Guide","distance":10})).unwrap();
+    app.edit_sketch(sketches[1]);
+    assert_eq!(app.session.doc.marker, Some(2));
+    for target in [Target::Sketch { id }, Target::Timeline { feature: id }] {
+        let items = context_menu::items(&app, &target);
+        assert!(!find(&items, "Edit Sketch in Place").enabled);
+        assert!(find(&items, "Edit Sketch").enabled);
+    }
+    // A stale menu action must not finish Guide and restore its marker either.
+    app.open_sketch(id, None, None, crate::SketchOpen::InPlace);
+    assert_eq!(app.session.active_sketch, Some(sketches[1]));
+    assert_eq!(app.session.doc.marker, Some(2));
+    app.finish_sketch();
+    assert_eq!(app.session.doc.marker, None);
+    assert!(find(&context_menu::items(&app, &Target::Sketch { id }), "Edit Sketch in Place").enabled);
+    app.run("timeline.roll_to", json!({"position":0})).unwrap();
+    let items = context_menu::items(&app, &Target::Timeline { feature: id });
+    assert!(!find(&items, "Edit Sketch in Place").enabled);
+    assert!(find(&items, "Edit Sketch").enabled);
+}
+
+#[test]
 fn brush_3d_from_the_context_menu_discards_an_untouched_empty_sketch() {
     let mut h = crate::scenario::Harness::new();
     let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();

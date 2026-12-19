@@ -3,6 +3,7 @@
 //! itself is `solidcore-sweep`'s.
 
 pub mod band;
+pub mod inset;
 pub mod measure;
 pub mod placement;
 pub mod profile;

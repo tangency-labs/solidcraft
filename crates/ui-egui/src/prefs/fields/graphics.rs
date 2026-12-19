@@ -102,12 +102,12 @@ macro_rules! graphics_preferences {
             /// Share shading and Continuity; false preserves their independent legacy behavior.
             single_surface_analysis: bool = true, PAGE_GRAPHICS => check_id("prefs.graphics_page.single_surface_analysis");
             /// Draw a wider rim under finished sketch curves to improve contrast on shaded faces.
-            sketch_halo: bool = false, PAGE_GRAPHICS => check("Halo under sketch curves");
+            sketch_halo: bool = false, PAGE_GRAPHICS => check_label_help("Halo under sketch curves", "prefs.sketch_halo_tip");
             /// Supersampling (#1288): the view drawn at this many times its pixels each way and filtered
             /// down (1, 1.5 or 2; 1 is off).
             supersampling: f32 = 1.0, PAGE_GRAPHICS;
             /// Supersample only while the view holds still (full speed while orbiting).
-            supersampling_adaptive: bool = true, PAGE_GRAPHICS => check_tr("prefs.graphics_page.supersampling_adaptive");
+            supersampling_adaptive: bool = true, PAGE_GRAPHICS => check_id_help("prefs.graphics_page.supersampling_adaptive", "prefs.graphics_page.supersampling_adaptive_tip");
             viewport_analysis_status: bool = true, PAGE_GRAPHICS;
             /// Opaque bodies are lit by a soft studio in the viewport: metal and glossy appearances (PBR)
             /// reflect it, other bodies get a satin finish. Off: shaded flat in their colour, as before.

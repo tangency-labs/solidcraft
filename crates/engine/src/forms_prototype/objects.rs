@@ -69,6 +69,23 @@ impl Form {
         let check = same && self.repair.is_none();
         self.adopt_definition(definition, true, check)
     }
+    /// Keep the authored guide positions, including any sculpt, as subdivision
+    /// controls. The new surface no longer interpolates the solid's fixed rim.
+    pub(crate) fn detach_surface(&mut self) -> Result<()> {
+        let mut definition = self.definition();
+        if definition.profile.take().is_none() {
+            return Err(error("select a Form Surface before detaching its guide grid"));
+        }
+        // The cage and its frozen points stay as they are; only the surface's rim stops being held.
+        self.adopt_definition(definition, true, false)?;
+        // Undo brings back the staged operation with the attached surface.
+        if let Some(attached) = self.undo.last_mut() {
+            Arc::make_mut(attached).finish_operation = Some(self.finish_options.operation.clone());
+        }
+        // A boolean staged before switching to Surface must not cut the support.
+        self.update_finish_options(crate::schema::forms_prototype::FinishOptions { operation: Some("new".into()), tolerance: None });
+        Ok(())
+    }
     pub fn consumed_features(&self) -> impl Iterator<Item = u64> + '_ {
         self.consumed.keys().copied()
     }
@@ -82,6 +99,7 @@ impl Form {
         let levels = definition.cage.preview_level(self.levels).map_err(error)?;
         definition.frozen = self.frozen_for(&definition, check)?;
         let mut candidate = Self::from_definition(definition, levels, self.editing_feature)?;
+        candidate.isolated = self.isolated;
         candidate.repair = self.repair.clone();
         if candidate.pipe.as_ref().zip(self.pipe.as_ref()).is_some_and(|(a, b)| a.source == b.source) {
             candidate.pipe_segments = self.pipe_segments.clone();

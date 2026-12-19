@@ -353,6 +353,7 @@ pub fn is_gone(session: &Session, entry: &Entry, names: &mut NameCache) -> bool 
     match sel {
         Sel::Body { name } => state.body(name).is_none(),
         Sel::Feature { id } => session.doc.feature(*id).is_none(),
+        Sel::JointOrigin { name } => !session.doc.assembly.origins.iter().any(|origin| &origin.name == name),
         Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => {
             let Some(model_body) = state.body(body) else { return true };
             if entry.names.is_empty() {

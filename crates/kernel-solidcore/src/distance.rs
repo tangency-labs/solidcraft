@@ -21,6 +21,8 @@ use solidcore_record::brep::Curve;
 use solidcraft_geom::mesh_distance::{MeshClosest, TriangleSet};
 use solidcraft_geom::{Aabb3, Mesh};
 
+use crate::api::BackendError;
+use crate::api::body_values::Penetration;
 use crate::body::{Body, PointClass};
 use crate::surface_kind::{FaceSurface, surface_of};
 use crate::{KernelError, Result, guard};
@@ -608,6 +610,68 @@ pub fn interiors_disjoint(a: &Body, b: &Body) -> Option<bool> {
     };
     let ((ops_a, _), (ops_b, _)) = (&*form_a, &*form_b);
     ops_a.interiors_disjoint(ops_b).ok().flatten()
+}
+
+/// Bound the penetration of two placed solids. The box check distinguishes
+/// separation from shallow overlap before moving either solid.
+pub fn penetration_at(a: &Body, a_frame: &[[f64; 4]; 4], b: &Body, b_frame: &[[f64; 4]; 4], tol: f64, remaining: &mut usize) -> Result<Penetration> {
+    if !(tol.is_finite() && tol > 0.0) {
+        return Err(KernelError::Invalid("contact tolerance must be finite and positive".into()));
+    }
+    // Cancel their common translation before moving the solids. At a distant
+    // placement the rounded world coordinates can lose a small clearance.
+    let ([a_frame, b_frame], rounding) =
+        cad_geom::affine::recenter_pair(a_frame, b_frame).map_err(|_| KernelError::Failed("measure: invalid argument".into()))?;
+    let bounds = |body: &Body, frame| -> Result<Aabb3> {
+        let b = body.exact_bounds()?;
+        let (lo, hi) = solidcore_ops::affine::transformed_box(frame, b.min.into(), b.max.into()).map_err(|e| failed(&e))?;
+        Ok(Aabb3 { min: Vec3::from(lo), max: Vec3::from(hi) }.inflated(2.0 * body.tolerance()))
+    };
+    let (aabb, bbb) = (bounds(a, &a_frame)?, bounds(b, &b_frame)?.inflated_outward(rounding));
+    if !aabb.meets(&bbb) {
+        return Ok(Penetration::Bracket([0.0, 0.0]));
+    }
+    if !aabb.may_penetrate(&bbb, tol) {
+        return Ok(Penetration::Bracket([0.0, tol]));
+    }
+    let a = crate::transform_matrix(a, a_frame)?;
+    let b = crate::transform_matrix(b, b_frame)?;
+    let depth = penetration(&a, &b, tol, remaining)?;
+    // Boundary depth changes by at most the unrepresented translation.
+    if let Penetration::Bracket([lo, hi]) = depth
+        && rounding > 0.0
+    {
+        use cad_geom::interval::Interval;
+        let bound = Interval { lo, hi }.add(Interval { lo: -rounding, hi: rounding });
+        return Ok(Penetration::Bracket([bound.lo.max(0.0), bound.hi]));
+    }
+    Ok(depth)
+}
+
+/// Deepest penetration of either boundary inside the other body, on the trimmed faces.
+/// The caller interprets the returned bracket at its tolerance. A mesh body returns an error.
+pub(crate) fn penetration(a: &Body, b: &Body, tol: f64, remaining: &mut usize) -> Result<Penetration> {
+    crate::guard("penetration", || {
+        if let (Some(ha), Some(hb)) = (a.held_body(), b.held_body())
+            && ha.backend() == hb.backend()
+            && let Some(answer) = ha.penetration(hb, tol, remaining).transpose().map_err(|e| match e {
+                BackendError::Cancelled(message) => KernelError::Stopped(message),
+                e => KernelError::from(e),
+            })?
+        {
+            return Ok(answer);
+        }
+        let (Some(a), Some(b)) = (exact_body(a)?, exact_body(b)?) else {
+            return Err(KernelError::Failed("penetration requires two B-rep bodies".into()));
+        };
+        match a.0.penetration(&b.0, tol, remaining) {
+            Ok(Some((lower, upper))) => Ok(Penetration::Bracket([lower, upper])),
+            Ok(None) => Ok(Penetration::Undecided),
+            Err(solidcore_ops::Error::OutOfFuel { .. }) => Ok(Penetration::WorkLimit),
+            Err(solidcore_ops::Error::Cancelled) => Err(KernelError::Stopped("penetration cancelled".into())),
+            Err(e) => Err(failed(&e)),
+        }
+    })
 }
 
 /// `body`'s exact B-rep for a measurement: `None` for a mesh body, whose triangles are its

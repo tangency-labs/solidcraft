@@ -11,9 +11,10 @@
 //! the cable alike.
 
 use super::*;
-use crate::routes::{AcceptedInstallation, CableRoute, RouteAnchor};
+use crate::routes::{AcceptedInstallation, CableRoute, RouteAnchor, RouteSection};
+use cad_geom::ribbon::{Lay, Station};
 use solidcraft_feature_route::shape::{Hold, SWEEP_ARC_TURN, Shape, ShapeAnchor, ShapeError, ShapeOptions, shape};
-use solidcraft_feature_route::{LaidError, RoundedOutcome, Unrounded, laid_arcs};
+use solidcraft_feature_route::{LaidError, RibbonLaidError, RoundedOutcome, Unrounded, laid_arcs};
 
 fn invalid(why: impl Into<String>) -> DocError {
     DocError::Invalid(why.into())
@@ -25,6 +26,9 @@ pub(super) fn tool(doc: &Document, f: &Feature, route: u64) -> Result<Traced> {
         return Err(invalid("a cable's body is made in the top assembly, where its route's anchors are placed"));
     }
     let route = doc.cable_routes.iter().find(|r| r.id == route).ok_or_else(|| invalid("the cable route this body follows was deleted"))?;
+    if let Some(RouteSection::Ribbon { width, thickness }) = route.section {
+        return ribbon_tool(doc, route, width, thickness);
+    }
     let radius = route
         .od
         .filter(|d| d.is_finite() && *d > 0.0)
@@ -51,6 +55,102 @@ pub fn swept_cable_body(radius: f64, segs: &[kernel::PathSeg]) -> Result<kernel:
     let plane = Plane::from_normal(first.start(), t).ok_or_else(|| invalid("the cable's section plane"))?;
     let region = Region2 { outer: Loop2::circle(Vec2::ZERO, radius), holes: Vec::new() };
     Ok(kernel::sweep(&plane, &region, segs)?)
+}
+
+/// The most a flat cable's face turns between two neighbouring sections of its body where it
+/// twists: 10°, so a straight between them is within 0.4 % of the ribbon's width of the twisted
+/// surface (1 − cos 5°).
+const RIBBON_SECTION_TURN: f64 = std::f64::consts::PI / 18.0;
+
+/// The most sections a twisting ribbon's body is lofted through (the kernel's loft along a
+/// centreline takes 50).
+const RIBBON_SECTIONS: usize = 50;
+
+/// The body of a flat cable along `route`: its rectangle swept along the route as laid along its
+/// anchors, its face turned as [`solidcraft_feature_route::laid_ribbon`] lays it.
+fn ribbon_tool(doc: &Document, route: &CableRoute, width: f64, thickness: f64) -> Result<Traced> {
+    let name = &route.name;
+    if !(width.is_finite() && thickness.is_finite() && width > 0.0 && thickness > 0.0) {
+        return Err(invalid(format!("cable route `{name}`'s ribbon needs a width and a thickness above 0")));
+    }
+    if route.lengths.is_some() {
+        return Err(invalid(format!(
+            "cable route `{name}` is a flat cable of set lengths, whose shape is not solved yet: clear its lengths to lay it along its anchors"
+        )));
+    }
+    let placed = route.anchors.iter().enumerate().map(|(i, a)| placed_anchor(doc, route, i, a)).collect::<Result<Vec<_>>>()?;
+    let normals = route.anchors.iter().map(|a| placed_normal(doc, a)).collect::<Vec<_>>();
+    let (path, lay) = laid_ribbon(route, &placed, &normals)?;
+    let body = swept_ribbon_body(&path, &lay, width, thickness).map_err(|e| invalid(format!("the flat cable of route `{name}`: {e}")))?;
+    Ok(crate::lineage::pipe_tool(body, 4))
+}
+
+/// A flat cable along `route` through its placed anchors, its face held by `normals` (world).
+/// The errors name the route and the anchor.
+fn laid_ribbon(route: &CableRoute, placed: &[(Vec3, Option<Vec3>)], normals: &[Option<Vec3>]) -> Result<(Vec<kernel::PathSeg>, Lay)> {
+    let pose: Vec<Vec3> = placed.iter().map(|&(p, _)| p).collect();
+    let corners: Vec<(usize, f64)> = route.anchors.iter().enumerate().filter_map(|(i, a)| a.round.then_some((i, a.radius?))).collect();
+    let name = &route.name;
+    match solidcraft_feature_route::laid_ribbon(&pose, &corners, normals) {
+        Ok(laid) => Ok((laid.path, laid.lay)),
+        Err(RibbonLaidError::Laid(e)) => Err(laid_error(name, e)),
+        Err(RibbonLaidError::Unheld) => Err(invalid(format!(
+            "the flat cable of route `{name}` has nothing holding its face: give an anchor its `normal`, or round a corner it lies flat around"
+        ))),
+        Err(RibbonLaidError::AlongPath { anchor }) => Err(invalid(format!(
+            "anchor {} of cable route `{name}` has a `normal` along the route there: a ribbon's face looks across it",
+            anchor + 1
+        ))),
+        Err(RibbonLaidError::Conflicting { anchor }) => Err(invalid(format!(
+            "anchor {} of cable route `{name}` sits where the anchor before it does, and its `normal` holds the ribbon's face another way",
+            anchor + 1
+        ))),
+    }
+}
+
+/// A flat cable's body: a `width` × `thickness` rectangle square to `path`, its face as `lay`
+/// turns it. Where it does not twist, one sweep (the kernel's sweep carries its section by the
+/// path's rotation-minimising frame, as the lay does); where it twists, a loft along the path
+/// through sections at most [`RIBBON_SECTION_TURN`] apart.
+pub fn swept_ribbon_body(path: &[kernel::PathSeg], lay: &Lay, width: f64, thickness: f64) -> Result<kernel::Body> {
+    let (w, t) = (width / 2.0, thickness / 2.0);
+    let rectangle = Loop2::polygon(&[Vec2::new(-w, -t), Vec2::new(w, -t), Vec2::new(w, t), Vec2::new(-w, t)]);
+    // The section's plane: its x across the ribbon's width, its y through its thickness, so its
+    // normal is the direction of travel.
+    let plane = |s: &Station| Plane { origin: s.point, x: s.width, y: s.normal };
+    if !lay.twisted() {
+        let first = lay.station(0, 0.0).ok_or_else(|| invalid("the cable has no length"))?;
+        return Ok(kernel::sweep(&plane(&first), &Region2 { outer: rectangle, holes: Vec::new() }, path)?);
+    }
+    // Sections evenly spaced along the whole ribbon, as closely as the loft takes them: the loft
+    // interpolates them as one smooth law, and a held stretch spanned by few sections would bend
+    // towards the twist beside it.
+    let length = lay.length();
+    let mut spacing = length / (RIBBON_SECTIONS - 10) as f64;
+    let stations = loop {
+        let stations = lay.stations(RIBBON_SECTION_TURN, spacing).ok_or_else(|| invalid("the ribbon's sections"))?;
+        if stations.len() <= RIBBON_SECTIONS || spacing >= length {
+            break stations;
+        }
+        spacing *= 1.25;
+    };
+    if stations.len() > RIBBON_SECTIONS {
+        return Err(invalid(format!(
+            "it twists through more than {RIBBON_SECTIONS} sections ({}): hold its face at fewer anchors, or with less twist between them",
+            stations.len()
+        )));
+    }
+    let sections: Vec<(Plane, Loop2)> = stations.iter().map(|s| (plane(s), rectangle.clone())).collect();
+    Ok(kernel::loft_along_centerline(&sections, path)?)
+}
+
+/// A flat cable's face normal at anchor `a` in the world, where its part is placed (of any
+/// length), or `None`: the anchor holds none, or its part is not placed (the anchor's point says
+/// so first).
+fn placed_normal(doc: &Document, a: &RouteAnchor) -> Option<Vec3> {
+    let n = a.normal?;
+    let m = anchor_frame(doc, a)?;
+    Some(crate::apply_point(&m, n) - crate::apply_point(&m, Vec3::ZERO))
 }
 
 /// Anchor `i` of `route` in the world, where its part is placed in the design: its point and,
@@ -137,8 +237,12 @@ pub fn installation_now(doc: &Document, route: &CableRoute) -> Result<(Shape, Ve
 fn laid(route: &CableRoute, placed: &[(Vec3, Option<Vec3>)]) -> Result<Vec<kernel::PathSeg>> {
     let pose: Vec<Vec3> = placed.iter().map(|&(p, _)| p).collect();
     let corners: Vec<(usize, f64)> = route.anchors.iter().enumerate().filter_map(|(i, a)| a.round.then_some((i, a.radius?))).collect();
-    let name = &route.name;
-    laid_arcs(&pose, &corners).map_err(|e| match e {
+    laid_arcs(&pose, &corners).map_err(|e| laid_error(&route.name, e))
+}
+
+/// Why route `name` cannot be laid along its anchors, naming the anchor.
+fn laid_error(name: &str, e: LaidError) -> DocError {
+    match e {
         LaidError::Invalid => invalid(format!("cable route `{name}` needs two anchors apart, and its rounded corners between them")),
         LaidError::Sharp { corner } => invalid(format!(
             "cable route `{name}` turns at anchor {} without rounding it, which a swept cable cannot follow: round that corner, or give the route its cable's lengths",
@@ -163,5 +267,5 @@ fn laid(route: &CableRoute, placed: &[(Vec3, Option<Vec3>)]) -> Result<Vec<kerne
             }
             RoundedOutcome::Fits(_) => format!("cable route `{name}`'s rounded corners"),
         }),
-    })
+    }
 }

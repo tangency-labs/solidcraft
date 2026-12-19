@@ -195,6 +195,26 @@ pub struct ExtendOptions<'a, B> {
     pub angle: f64,
 }
 
+/// What a caller may want to say about a surface extension that built (`extend_surface_noted`).
+/// A copy of solidcore's, which the adapter converts.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum ExtendNote {
+    /// The distance is met at the middle of the side the edge runs along only, not all along the
+    /// edge: the face is its surface's whole box, its rows across that side are not one row
+    /// moved, and the edge's offset across the surface could not be built at that distance (it
+    /// folds over itself, leaves the surface, or the surface cannot be continued under it), so the
+    /// surface grew past the side by one step, as before.
+    MiddleOnly {
+        /// The picked point of the edge.
+        at: Vec3,
+        /// The longest distance the offset is built to, where the kernel names one.
+        uniform_up_to: Option<f64>,
+        /// Why the offset across the surface was not built, in the kernel's words.
+        why: String,
+    },
+}
+
 // Copied as references are, whatever `B` is (a derive would ask `B: Copy`).
 impl<B> Clone for ExtendLimit<'_, B> {
     fn clone(&self) -> Self {

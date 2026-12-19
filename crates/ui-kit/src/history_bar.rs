@@ -197,7 +197,8 @@ pub fn strip(
         ui.style_mut().always_scroll_the_only_direction = true;
         // egui uses bar_width for the hit target even before hover. Keep it below the buttons.
         let scroll_style = &mut ui.spacing_mut().scroll;
-        scroll_style.bar_width = scroll_style.floating_width;
+        scroll_style.bar_width = Tokens::get().space_4;
+        scroll_style.dormant_handle_opacity = scroll_style.dormant_handle_opacity.max(0.35);
         let area = egui::ScrollArea::horizontal().id_salt(scroll).auto_shrink([false, false]);
         area.show(ui, |ui| out = lay_out(ui, *bar, bar_rect, contents));
     });

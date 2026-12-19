@@ -566,13 +566,14 @@ fn surface_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>) -> Result
     rtn &= r.report(SURFACE_TYPE, 1, 0, ok1, tol1, val1)?;
 
     /*  2 */
-    // Surface should not degenerate into a point
-    let degen_point = s.is_degenerate_point(k, EFF_ZERO_DEG, None)?;
-    rtn &= r.report(SURFACE_TYPE, 2, 0, !degen_point, EFF_ZERO_DEG, UNDEF)?;
+    // Point size measures the control net in model units, as in the B-spline check.
+    let tol_3d = ZONE_TOL_3D / 10.0;
+    let degen_point = s.is_degenerate_point(k, tol_3d, None)?;
+    rtn &= r.report(SURFACE_TYPE, 2, 0, !degen_point, tol_3d, UNDEF)?;
 
     /*  3 */
     // Surface should not degenerate into a curve
-    let degen_curve = s.is_degenerate_curve(k, EFF_ZERO_DEG, None, ZONE_TOL_3D / 10.0)?;
+    let degen_curve = s.is_degenerate_curve(k, EFF_ZERO_DEG, None, tol_3d)?;
     rtn &= r.report(SURFACE_TYPE, 3, 0, !degen_curve, EFF_ZERO_DEG, UNDEF)?;
 
     /*  4 */
@@ -3946,6 +3947,21 @@ mod tests {
                 line.rotate_left(1);
             }
         }
+    }
+
+    #[test]
+    fn small_square_planes_are_checked_for_point_size_in_model_units() {
+        let k = Kernel::default();
+        let square = |side| {
+            let domain = Extent2d::from_bounds(0.0, 0.0, side, side);
+            Surface::from(Plane::new(O, X, Y, Vec2::new(1.0, 1.0), &domain))
+        };
+        // The taper in #32257 leaves a square wider than the surface's positional tolerance.
+        let (valid, failed) = failed_tests(&k, &square(0.00005));
+        assert!(valid, "a square 0.00005 mm across failed {failed:?}");
+        // A patch whose entire control net fits within the point tolerance still fails test 2.
+        let (_, failed) = failed_tests(&k, &square(0.0000005));
+        assert!(failed.contains(&(SURFACE_TYPE, 2)), "{failed:?}");
     }
 
     #[test]

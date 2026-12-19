@@ -1,1 +1,0 @@
-blend: a rail on a face its blend splits goes to the piece it lies on when its point drops onto both pieces within their tolerance, so a round on a tangent chain ending on an earlier round builds (#25836)

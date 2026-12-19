@@ -17,7 +17,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::check::whole;
-use super::types::{Direction3, FaceRefs, FeatureCommon, PlaneParam, Point3, SketchRef, StringList, ToolFace, feature_common};
+use super::types::{Direction3, FaceRefs, FeatureCommon, FeatureRefList, PlaneParam, Point3, SketchRef, StringList, ToolFace, feature_common};
 
 /// Cut a body into pieces along a plane, a face of another body (its surface extended), or sketch
 /// curves (along the sketch's normal). Each piece becomes a body. A surface body split with
@@ -53,6 +53,10 @@ pub struct SplitBodyParams {
     /// each whole and exactly as it is. Each cuts the pieces it crosses through and must cut one.
     #[serde(default)]
     pub tool_bodies: Option<Vec<String>>,
+    /// With `tool_sheet` `body`: upstream features (by id or name) whose live surface bodies cut
+    /// alongside `tool` / `tool_bodies`, each whole and exactly as it is.
+    #[serde(default)]
+    pub tool_body_features: Option<FeatureRefList>,
     /// With `line` or `curves`: the sketch, by feature id (not its name), whose curves split the
     /// body.
     #[serde(default)]

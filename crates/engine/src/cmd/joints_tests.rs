@@ -3104,6 +3104,134 @@ fn joint(s: &Session, name: &str) -> u64 {
     s.doc.assembly.joints.iter().find(|j| j.name == name).map(|j| j.id).unwrap()
 }
 
+/// #32824: even with no joints, the Joints folder controls the named origins. Their own eyes
+/// survive saving and undo independently of the folder and of the construction geometry.
+#[test]
+fn joint_origin_visibility_is_saved_undone_and_cleared_on_delete() {
+    let (dir, path) = temp_design("origins", "json");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":20, "width":20, "height":10}));
+    let name = "Joint Origin1";
+    run(&mut s, "joint.origin", json!({"face":[0,0,10]}));
+    assert!(s.doc.assembly.joints.is_empty() && s.joint_origin_visible(name));
+
+    let show = "browser.visibility";
+    let undo = s.undo.len();
+    let hidden = run(&mut s, show, json!({"folder":"joints", "visible":false}));
+    assert_eq!(hidden["changed"], 1);
+    assert_eq!(hidden["visibility"]["hidden_joint_origins"], json!([name]));
+    assert!(!s.joint_origin_visible(name));
+    let again = run(&mut s, show, json!({"items":[name], "visible":false}));
+    assert_eq!(again["changed"], 0);
+    assert_eq!(s.undo.len(), undo + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.joint_origin_visible(name));
+    run(&mut s, "edit.redo", json!({}));
+    assert!(!s.joint_origin_visible(name));
+
+    run(&mut s, "file.save", json!({"path":path}));
+    run(&mut s, "file.new", json!({}));
+    run(&mut s, "doc.open", json!({"path":path}));
+    assert!(!s.joint_origin_visible(name));
+    assert_eq!(run(&mut s, show, json!({"joints":[name], "visible":true}))["changed"], 1);
+    run(&mut s, show, json!({"folder":"all", "visible":false}));
+    assert!(!s.joint_origin_visible(name));
+    run(&mut s, show, json!({"folder":"all", "visible":true}));
+    assert!(s.joint_origin_visible(name));
+
+    run(&mut s, show, json!({"items":[name], "visible":false}));
+    s.selection.push(crate::Sel::JointOrigin { name: name.into() });
+    run(&mut s, "joint.delete", json!({"origin":name}));
+    assert!(s.visibility.hidden_joint_origins.is_empty() && s.selection.is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    assert!(!s.joint_origin_visible(name));
+    run(&mut s, "edit.redo", json!({}));
+    run(&mut s, "joint.origin", json!({"face":[0,0,10]}));
+    assert!(s.joint_origin_visible(name));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn joint_origin_visibility_distinguishes_names_and_checks_the_whole_request() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"Part", "grounded":false}));
+    let joint = json!({"type":"revolute", "a":0, "b":"Part", "name":"Hinge"});
+    let id = run(&mut s, "joint.as_built", joint.clone())["joint"].as_u64().unwrap();
+    for name in ["Hinge", "XY"] {
+        run(&mut s, "joint.origin", json!({"occurrence":0, "point":[0,0,0], "name":name}));
+    }
+    let show = "browser.visibility";
+    run(&mut s, show, json!({"items":["Hinge", "XY"], "visible":false}));
+    assert!(!s.joint_visible(id) && s.visibility.hidden_origin == ["XY"]);
+    assert!(s.joint_origin_visible("Hinge") && s.joint_origin_visible("XY"));
+    run(&mut s, show, json!({"joints":["Hinge"], "visible":true}));
+    assert!(s.joint_visible(id));
+    let origins = json!([{"origin":"Hinge"}, {"origin":"XY"}, {"origin":"Hinge"}]);
+    s.param_check = crate::schema::ParamCheck::Strict;
+    assert_eq!(run(&mut s, show, json!({"joints":origins, "visible":false}))["changed"], 2);
+    assert!(!s.joint_origin_visible("Hinge") && !s.joint_origin_visible("XY") && s.joint_visible(id));
+    assert_eq!(run(&mut s, show, json!({"folder":"joints", "visible":true}))["changed"], 2);
+    assert_eq!(s.visibility.hidden_origin, ["XY"]);
+
+    run(&mut s, "joint.as_built", joint);
+    let before = s.visibility.clone();
+    for mode in crate::schema::ParamCheck::ALL {
+        s.param_check = mode;
+        for invalid in [json!("Hinge"), json!({"origin":"unknown"}), json!({"origin":0}), json!({"origin":"XY", "extra":true})] {
+            let p = json!({"joints":[{"origin":"XY"}, invalid], "visible":false});
+            assert!(s.execute(show, &p).is_err(), "{p}");
+            assert_eq!(s.visibility, before);
+        }
+    }
+}
+
+/// A part with a joint origin on it, the origin selected, and what `selection.get` says of it.
+fn selected_seat(s: &mut Session) -> u64 {
+    run(s, "component.create", json!({"name":"Part", "grounded":false}));
+    run(s, "solid.box", json!({"length":10, "width":10, "height":10}));
+    run(s, "component.activate", json!({"component":"root"}));
+    let part = occ(s, "Part");
+    run(s, "joint.origin", json!({"name":"Seat", "occurrence":part, "point":[1,2,3]}));
+    run(s, "select.set", json!({"items":[{"type":"joint_origin", "name":"Seat"}]}));
+    part
+}
+
+fn seat(s: &mut Session) -> Value {
+    run(s, "selection.get", json!({}))["items"][0].clone()
+}
+
+/// #32824: `selection.get` says a joint origin is shown only while its triad is drawn: its own
+/// eye, its part and the Joints folders of the design and of its placement can each hide it.
+#[test]
+fn a_selected_joint_origin_is_reported_shown_only_while_its_triad_is_drawn() {
+    let mut s = Session::default();
+    let part = selected_seat(&mut s);
+    assert_eq!(seat(&mut s)["visible"], true);
+    for hide in [json!({"joints":[{"origin":"Seat"}]}), json!({"paths":[[part]]}), json!({"tree_folders":["c0/joints"]})] {
+        let mut p = hide.clone();
+        p["visible"] = json!(false);
+        run(&mut s, "browser.visibility", p.clone());
+        assert_eq!(seat(&mut s)["visible"], false, "{hide}");
+        p["visible"] = json!(true);
+        run(&mut s, "browser.visibility", p);
+        assert_eq!(seat(&mut s)["visible"], true, "{hide}");
+    }
+    s.visibility.hidden_folders.push(format!("{}/joints", Session::folder_scope(&[part])));
+    assert_eq!(seat(&mut s)["visible"], false);
+}
+
+/// #32824: `selection.get` puts a joint origin where its triad is drawn, which is with its part
+/// while that has a move not captured yet.
+#[test]
+fn a_selected_joint_origin_is_reported_where_its_moved_part_shows_it() {
+    let mut s = Session::default();
+    let part = selected_seat(&mut s);
+    assert_eq!(seat(&mut s)["position"], json!([1.0, 2.0, 3.0]));
+    run(&mut s, "occurrence.move", json!({"occurrence":part, "translate":[10,0,0], "capture":false}));
+    assert_eq!(s.doc.occurrences[0].transform, solidcraft_doc::IDENTITY);
+    assert_eq!(seat(&mut s)["position"], json!([11.0, 2.0, 3.0]));
+}
+
 /// #1160: hiding a joint hides only its glyph. It is saved with the design and is an undo step
 /// of its own (#2219, like other visibility), the hinge still drives its leaf while hidden, and
 /// the folder hides and shows every joint at once.
@@ -4884,6 +5012,25 @@ fn removing_the_part_inside_a_joint_origin_removes_its_joints() {
     run(&mut s, "component.delete", json!({"component": "Header"}));
     assert!(s.doc.assembly.origins.is_empty(), "{:?}", s.doc.assembly.origins);
     assert!(s.doc.assembly.joints.is_empty(), "{:?}", s.doc.assembly.joints);
+}
+
+/// #32824: an origin that goes with its part takes its hide and its selection along, so a later
+/// origin of that name starts shown; undo brings the origin back hidden, as it was.
+#[test]
+fn a_hidden_joint_origin_removed_with_its_part_leaves_no_hide_or_selection_behind() {
+    let mut s = Session::default();
+    let (_, second, header) = board_twice(&mut s);
+    run(&mut s, "joint.origin", json!({"name": "Top", "occurrence": header, "path": [second, header], "face": [95, 25, 10]}));
+    run(&mut s, "browser.visibility", json!({"joints": [{"origin": "Top"}], "visible": false}));
+    run(&mut s, "select.set", json!({"items": [{"type": "joint_origin", "name": "Top"}]}));
+    assert!(!s.joint_origin_visible("Top") && s.selection.len() == 1);
+    run(&mut s, "component.delete", json!({"component": "Header"}));
+    assert!(s.doc.assembly.origins.is_empty(), "{:?}", s.doc.assembly.origins);
+    assert!(s.visibility.hidden_joint_origins.is_empty(), "{:?}", s.visibility.hidden_joint_origins);
+    assert!(s.selection.is_empty(), "{:?}", s.selection);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.assembly.origins.len(), 1);
+    assert!(!s.joint_origin_visible("Top"));
 }
 
 #[test]
