@@ -1143,13 +1143,15 @@ fn form_over(e: &Enclosure, form: &GnSectionForm, n: usize, t: Ivl, lk: usize) -
 ///
 /// # Errors
 ///
-/// A defect or a caller's stop from the float root.
+/// The caller's stop (checked first: the root's sums are the costly part), a defect or a
+/// caller's stop from the float root.
 pub(crate) fn equal_area_w(
     k: &Kernel,
     cells: &mut GnAreaCells,
     n: usize,
     x: &Tay<Ivl>,
 ) -> Result<Option<Tay<Ivl>>> {
+    k.check_cancelled(OP)?;
     let u = gn_half_angle(x);
     let u0 = u.at(0);
     if !u0.is_finite() {

@@ -2635,7 +2635,7 @@ fn vat(v: &VSer<Ivl>, q: usize, i: usize, k: usize) -> Ivl {
 /// interval Newton about the float root `guess` on intervals of w widened from it; `None`
 /// where no step proves it (from `sm_GnRowTermsOver`, shared with the volume enclosure,
 /// #13644).
-pub fn gn_w_root(k: &Kernel, cells: &mut GnAreaCells, guess: f64, tg0: Ivl) -> Option<Ivl> {
+pub(crate) fn gn_w_root(k: &Kernel, cells: &mut GnAreaCells, guess: f64, tg0: Ivl) -> Option<Ivl> {
     let phi = cells.at(k, guess) - tg0;
     let mut rho = 1.0e-12 * (1.0 + guess.abs());
     for _ in 0..40 {
@@ -2667,7 +2667,7 @@ pub fn gn_w_root(k: &Kernel, cells: &mut GnAreaCells, guess: f64, tg0: Ivl) -> O
 /// the middle, the feet and V keep the travel they share along the piece (from
 /// `sm_GnRowTermsOver`, shared with the volume enclosure, #13644).
 #[must_use]
-pub fn gn_wedge_cos_over(
+pub(crate) fn gn_wedge_cos_over(
     f: &[VSer<Ivl>; 2],
     centre: &VSer<Ivl>,
     fm: &[VSer<Ivl>; 2],
