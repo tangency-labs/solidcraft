@@ -1993,36 +1993,10 @@ fn shrink_geometry_notifying(
         max.y = surf_domain.max().y;
     }
 
-    // Not upstream (WR-702, the fork's tangency-labs/smlib@d80ea93): a bound within
-    // rounding of one of the surface's knots is that knot. A computed end parameter (a
-    // trim curve's end control point, from knot insertion and evaluation on the surface's
-    // parameters) lands a few roundings of those parameters either side of the knot it
-    // stands for, and TrimWithDomain would space a bound just past a knot off it by its
-    // snapping tolerance and keep a sliver span past the knot. The rounding is of the
-    // parameters' magnitude, the knot vector's largest |knot|, not the knot's own (a knot
-    // at 0 has none); 64 ulp of it is far above a few roundings and far below any span a
-    // surface means (a span that short is the sliver).
+    // Not upstream (WR-702): a bound within rounding of a knot is that knot
+    // ([`snap_bounds_to_knots`])
     let surface = fp2::surface(b, f)?.ok_or_else(|| null("face without surface"))?;
-    if surface.is_kind_of(B_SPLINE_SURFACE_TYPE)? {
-        for dir in [SurfParamType::U, SurfParamType::V] {
-            let (knots, _) = surface.knots_with_nurb(k, dir, None)?;
-            let (lo, hi) = if dir == SurfParamType::U {
-                (&mut min.x, &mut max.x)
-            } else {
-                (&mut min.y, &mut max.y)
-            };
-            let scale = knots.iter().fold(0.0_f64, |m, k| m.max(k.abs()));
-            let round = 64.0 * f64::EPSILON * scale;
-            for &knot in &knots {
-                if (*lo - knot).abs() <= round {
-                    *lo = knot;
-                }
-                if (*hi - knot).abs() <= round {
-                    *hi = knot;
-                }
-            }
-        }
-    }
+    snap_bounds_to_knots(k, surface, &mut min, &mut max)?;
 
     // set the (revised) face domain
     let mut new_domain = Extent2d::from_points(min, max);
@@ -2078,6 +2052,52 @@ fn shrink_geometry_notifying(
         // trim the curve to the used interval - status ignored
         if let Some(c) = b.edge_mut(e)?.curve.as_mut() {
             ignore_status(c.trim(k, &mut ivl, TrimMode::Notify))?;
+        }
+    }
+    Ok(())
+}
+
+/// Not upstream (WR-702, the fork's tangency-labs/smlib@d80ea93): each bound of the domain
+/// `min`..`max` within rounding of one of the knots of `surface` (a B-spline) becomes that
+/// knot. A computed end parameter (a trim curve's end control point, from knot insertion
+/// and evaluation on the surface's parameters) lands a few roundings of those parameters
+/// either side of the knot it stands for, and `TrimWithDomain` would space a bound just
+/// past a knot off it by its snapping tolerance and keep a sliver span past the knot. The
+/// rounding is of the parameters' magnitude, the knot vector's largest |knot|, not the
+/// knot's own (a knot at 0 has none); 64 ulp of it is far above a few roundings and far
+/// below any span a surface means (a span that short is the sliver). Both shrinks take it:
+/// a face's ([`shrink_geometry`]) and a B-rep's
+/// ([`crate::topology::brep::p4::shrink_geometry`], solidcore#3743). Any other kind of
+/// surface is left as it is.
+///
+/// # Errors
+///
+/// Those of the surface's kind test and knot vectors.
+pub(crate) fn snap_bounds_to_knots(
+    k: &Kernel,
+    surface: &Surface,
+    min: &mut Point2,
+    max: &mut Point2,
+) -> Result<()> {
+    if !surface.is_kind_of(B_SPLINE_SURFACE_TYPE)? {
+        return Ok(());
+    }
+    for dir in [SurfParamType::U, SurfParamType::V] {
+        let (knots, _) = surface.knots_with_nurb(k, dir, None)?;
+        let (lo, hi) = if dir == SurfParamType::U {
+            (&mut min.x, &mut max.x)
+        } else {
+            (&mut min.y, &mut max.y)
+        };
+        let scale = knots.iter().fold(0.0_f64, |m, k| m.max(k.abs()));
+        let round = 64.0 * f64::EPSILON * scale;
+        for &knot in &knots {
+            if (*lo - knot).abs() <= round {
+                *lo = knot;
+            }
+            if (*hi - knot).abs() <= round {
+                *hi = knot;
+            }
         }
     }
     Ok(())

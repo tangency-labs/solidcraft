@@ -1,0 +1,1 @@
+offset: a B-rep shrink ends a face bound that lies within rounding of a surface knot on that knot, so a slot whose top rim is rounded R2 moves with Offset Face, and some shells trim a few ulp differently (tangency-labs/solidcore#3743)

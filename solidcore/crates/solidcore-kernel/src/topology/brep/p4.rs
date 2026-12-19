@@ -2313,6 +2313,16 @@ pub fn shrink_geometry(k: &Kernel, b: &mut Brep) -> Result<()> {
         if surf_domain.max().y - max.y < tol {
             max.y = surf_domain.max().y;
         }
+        // (not upstream, solidcore#3743) a bound within rounding of a knot is that knot, as
+        // in a face's shrink (WR-702): a bound one rounding past a knot is no stray, and the
+        // trim below would space it off the knot by its snapping tolerance, a sliver span
+        // past the knot that no longer reads as the analytic surface it lies on
+        crate::topology::face::p1::snap_bounds_to_knots(
+            k,
+            deref(face2::surface(b, f)?, OP_SHRINK)?,
+            &mut min,
+            &mut max,
+        )?;
         // (not upstream) a face domain ending just past an interior knot of its surface
         // (within the snapping tolerance), where the surface trimmed to it would have an
         // internal pole (`SmBSplineSurface` test #2: the span left past the knot so thin that
@@ -2615,6 +2625,74 @@ mod tests {
             let kept = face2::surface(&b, face).unwrap().unwrap();
             assert!(!fails_internal_pole_test(&k, kept).unwrap(), "{hair}");
             assert_eq!(shrunk.min().y, 0.0);
+        }
+    }
+
+    /// (not upstream, solidcore#3743) A face whose domain ends one rounding past an interior
+    /// knot of its surface (a trim curve's end a few ulp off the knot it stands for) ends on
+    /// that knot when the B-rep is shrunk, as a face's own shrink does (WR-702): no span past
+    /// the knot, where the trim would have spaced the bound off it by its snapping tolerance.
+    /// The surface is the test above's, knots at u = 0.5 and v = 1.
+    #[test]
+    fn shrinking_one_rounding_past_a_knot_ends_on_the_knot() {
+        use crate::geom::tol::USE_DEFAULT;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        use crate::surface::surface::Surface;
+        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::brep::p3::new_brep;
+        use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
+        use crate::topology::brep_cache::{arena_identity, CacheObject};
+        use crate::topology::topology_traverser::Marks;
+
+        // one ulp, and four, past v = 1; and one ulp before u = 0.5's knot at the low end
+        for (v_end, u_start) in [
+            (1.0 + f64::EPSILON, 0.0),
+            (1.0 + 4.0 * f64::EPSILON, 0.5 - 0.5 * f64::EPSILON),
+        ] {
+            let net = (0..3)
+                .map(|i| {
+                    (0..3)
+                        .map(|j| CPoint::new(0.5 * f64::from(i), 0.1 * f64::from(j), 0.0, NOW))
+                        .collect()
+                })
+                .collect();
+            let nurb = NlSurface::new(
+                net,
+                1,
+                1,
+                vec![0.0, 0.0, 0.5, 1.0, 1.0],
+                vec![0.0, 0.0, 1.0, 2.0, 2.0],
+            )
+            .unwrap();
+            let surface = Surface::from(BSplineSurface::from_nurb(nurb, false));
+            let mut k = Kernel::default();
+            let mut b = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+            let domain = Extent2d::from_points(Point2::new(u_start, 0.0), Point2::new(1.0, v_end));
+            let face = {
+                let mut state = ArenaNotifyState::new(&b);
+                let mut env = state.env(None);
+                let mut marks = Marks::default();
+                let keys = |f| arena_identity(CacheObject::Face(f));
+                let mut fenv = FaceBuildEnv {
+                    env: &mut env,
+                    marks: &mut marks,
+                    this_face: &keys,
+                };
+                create_face_from_surface(&mut k, &mut b, Some(surface), &domain, &mut fenv).unwrap()
+            };
+            shrink_geometry(&k, &mut b).unwrap();
+            let shrunk = face2::surface(&b, face)
+                .unwrap()
+                .unwrap()
+                .natural_uv_domain_with_nurb(&k)
+                .unwrap();
+            assert_eq!(shrunk.max().y, 1.0, "{v_end}: {shrunk:?}");
+            assert_eq!(shrunk.min().y, 0.0, "{v_end}: {shrunk:?}");
+            let u0 = if u_start == 0.0 { 0.0 } else { 0.5 };
+            assert_eq!(shrunk.min().x, u0, "{u_start}: {shrunk:?}");
+            assert_eq!(face2::uv_domain(&b, face).unwrap(), shrunk);
         }
     }
 
