@@ -1732,6 +1732,7 @@ mod web {
         let drawn = app.set_wgpu_split(rs, DEPTH_BITS, 0, requested);
         // The scene's counts (with its depth buffer), less those WebGL would draw at 1x.
         app.msaa_supported = solidcraft_ui_egui::gpu::scene_sample_choices(backend, supported);
+        app.msaa_at_setup = Some(app.preferences.msaa);
         log::info!("SolidCraft graphics: {backend:?}, MSAA {drawn}x (saved {}x)", app.preferences.msaa);
     }
 
