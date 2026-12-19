@@ -18824,11 +18824,11 @@ fn local_events_names_a_frustum_top_that_closes_to_a_point() {
 /// Δy apart, and `certified_vertex_gaps` refused the imprint.
 ///
 /// Closed form (top opened, t < r):
-///   V_outer = 60*40*12 - (1 - pi/4) r^2 * 60 - 15*8*(12 - h)
-///   V_inner = (60 - 2t)(40 - 2t)(12 - t) - (1 - pi/4)(r - t)^2 (60 - 2t)
-///             - (15 + 2t) * (8 * (12 - (h - t)) - overlap(r - t, max(0, r - (h - t))))
-///   overlap(ri, dz) = ri * dz - (dz * sqrt(ri^2 - dz^2) + ri^2 * asin(dz / ri)) / 2
-///   V = V_outer - V_inner.
+///   `V_outer = 60*40*12 - (1 - pi/4) r^2 * 60 - 15*8*(12 - h)`
+///   `V_inner = (60 - 2t)(40 - 2t)(12 - t) - (1 - pi/4)(r - t)^2 (60 - 2t)`
+///             `- (15 + 2t) * (8 * (12 - (h - t)) - overlap(r - t, max(0, r - (h - t))))`
+///   `overlap(ri, dz) = ri * dz - (dz * sqrt(ri^2 - dz^2) + ri^2 * asin(dz / ri)) / 2`
+///   `V = V_outer - V_inner`.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_shell_slot_floor_just_past_an_exact_round_builds_in_every_face_order() {
