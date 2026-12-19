@@ -201,6 +201,67 @@ fn shared_destination_refuses_without_mutating_document_or_session() {
     assert_eq!(s.active_component, active);
 }
 
+/// #34651: the browser lists a body of a component placed twice under its second placement by
+/// that placement's name (`Block (Part:2)`), and Create Components from Bodies is given that
+/// name. The model knows the body by its own name alone, so the command refused it ("no body").
+/// It is that body, moved into its new component where the second placement shows it.
+#[test]
+fn from_bodies_takes_a_body_named_as_a_further_placement_shows_it() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name":"Part"}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Block"}));
+    run(&mut s, "occurrence.copy", json!({"component":part,"translate":[100,0,0]}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let state = s.model.state();
+    let shown: Vec<_> = s.doc.body_frames_with_source(&state).into_iter().map(|(world, own, _, path, _)| (world, own, path)).collect();
+    drop(state);
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    let first = s.doc.first_path(part);
+    let (copy, own, _) = shown.iter().find(|(_, _, path)| *path != first).unwrap().clone();
+    assert_eq!(own, "Block");
+    assert_ne!(copy, "Block", "the second placement shows the body under a name of its own");
+    // Both names of one body are refused together, naming both, and change nothing.
+    let document = s.doc.to_json();
+    let both = s.execute("component.from_bodies", &json!({"bodies":["Block", copy.clone()]})).unwrap_err().to_string();
+    assert!(both.contains(&copy) && both.contains("list it once"), "{both}");
+    assert_eq!(s.doc.to_json(), document);
+    // In either order, each name as it was given.
+    let reversed = s.execute("component.from_bodies", &json!({"bodies":[copy.clone(), "Block"]})).unwrap_err().to_string();
+    assert!(reversed.contains(&format!("`{copy}` and `Block`")), "{reversed}");
+    assert_eq!(s.doc.to_json(), document);
+    let made = run(&mut s, "component.from_bodies", json!({"bodies":[copy]}));
+    let component = made["components"][0]["component"].as_u64().unwrap();
+    assert_eq!(made["components"][0]["body"], json!("Block"));
+    // The body leaves Part (both of its placements) and stays where the second placement showed it.
+    let world = s.world_state().unwrap();
+    assert_eq!(world.bodies.len(), 1, "{:?}", world.bodies.iter().map(|b| &b.name).collect::<Vec<_>>());
+    let body = world.body("Block").unwrap();
+    assert_eq!(body.component, component);
+    let bounds = body.body.exact_bounds().unwrap();
+    assert!(bounds.min.dist(Vec3::new(100.0, 0.0, 0.0)) < 1e-6 && bounds.max.dist(Vec3::new(110.0, 10.0, 10.0)) < 1e-6, "{bounds:?}");
+}
+
+#[test]
+fn move_bodies_from_path_wins_over_the_placement_a_body_name_shows() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name":"Part"}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Block"}));
+    run(&mut s, "occurrence.copy", json!({"component":part,"translate":[100,0,0]}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let state = s.model.state();
+    let shown: Vec<_> = s.doc.body_frames_with_source(&state).into_iter().map(|(world, _, _, path, _)| (world, path)).collect();
+    drop(state);
+    let first = s.doc.first_path(part);
+    let (copy, _) = shown.iter().find(|(_, path)| *path != first).unwrap().clone();
+    // Named as the second placement shows it, but `from_path` names the first: it moves from there.
+    run(&mut s, "component.move_bodies", json!({"component":0,"bodies":[copy],"from_path":first}));
+    let world = s.world_state().unwrap();
+    let body = world.body("Block").unwrap();
+    assert_eq!(body.component, 0);
+    let bounds = body.body.exact_bounds().unwrap();
+    assert!(bounds.min.dist(Vec3::new(0.0, 0.0, 0.0)) < 1e-6 && bounds.max.dist(Vec3::new(10.0, 10.0, 10.0)) < 1e-6, "{bounds:?}");
+}
+
 #[test]
 fn historical_join_cut_and_new_destination_modeling_keep_material() {
     let mut s = Session::default();
