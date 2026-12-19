@@ -1,0 +1,1 @@
+blend: trim concave rib rounds against the end and rim of a narrow block when the contact line runs off the block near the end of the edge (#32426)

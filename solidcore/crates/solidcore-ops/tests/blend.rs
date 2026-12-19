@@ -465,6 +465,94 @@ fn a_lens_boss_keeps_its_setback_corners_and_its_refusal() {
 }
 
 #[test]
+fn concave_rib_rounds_clip_to_the_block_at_both_ends() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    fn round_rib(gap: f64, radius: f64, reverse: bool) -> solidcore_ops::Result<f64> {
+        let block = make_box([16.0, 9.0 + gap, 0.0], [20.0, 22.0 - gap, 18.0])?;
+        let poly = [
+            [0.0, 9.0 + gap, gap],
+            [0.0, 18.0, 9.0],
+            [0.0, 9.0 + gap, 18.0 - gap],
+        ];
+        let lines: Vec<_> = (0..poly.len())
+            .map(|i| Curve::Line {
+                start: poly[i],
+                end: poly[(i + 1) % poly.len()],
+            })
+            .collect();
+        let wedge = extrude(
+            &lines,
+            [1.0, 0.0, 0.0],
+            16.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )?;
+        let body = boolean(block, wedge, BooleanOp::Union)?.unwrap();
+        assert!(body.check(CheckLevel::All)?.is_valid());
+
+        let (record, order) = body.to_record()?;
+        let mut edges: Vec<usize> = record
+            .edges
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                let a = record.vertices[e.vertices[0] as usize].point;
+                let z = record.vertices[e.vertices[1] as usize].point;
+                ((a[0] - 16.0).abs() < 1e-8
+                    && (z[0] - 16.0).abs() < 1e-8
+                    && (a[1] - z[1]).abs() > 1.0
+                    && (a[2] - z[2]).abs() > 1.0)
+                    .then_some(i)
+            })
+            .collect();
+        assert_eq!(edges.len(), 2);
+        if reverse {
+            edges.reverse();
+        }
+
+        blend_ordered(
+            &body,
+            &order,
+            Blend::Round,
+            &edges,
+            &[radius; 2],
+            &[],
+            Corners::Filled,
+            BlendOptions {
+                turn: Turn::Mitre,
+                ..Default::default()
+            },
+        )?;
+        assert!(body.check(CheckLevel::All)?.is_valid());
+        body.volume(1e-9)
+    }
+
+    // #32426. At distance t into the rib from the block, each diagonal
+    // moves by d = sqrt(2) * (r - sqrt(r² - (r - t)²)) along y. With
+    // h = 9 - gap the added section is (h+d)² - h² - max(d-gap, 0)²:
+    // the two corners beyond the block each lose half that square.
+    // Integrate over 0..r and add 360*(22-gap) + 16*h² for the input.
+    for (gap, radius, expected) in [
+        (0.6, 1.4, 8843.365548),
+        (0.6, 0.6, 8834.836673),
+        (0.6, 0.4242, 8833.892121),
+        (0.2, 1.4, 9097.704505),
+        (2.0, 1.4, 7992.853980),
+        (3.0, 1.4, 7423.664288),
+        (0.0, 1.4, 9226.707227),
+    ] {
+        for reverse in [false, true] {
+            let volume = round_rib(gap, radius, reverse).unwrap();
+            assert!(
+                (volume - expected).abs() < 1e-6,
+                "gap {gap}, radius {radius}, reverse {reverse}: {volume} vs {expected}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_slotted_sphere_with_rounded_rims_can_round_its_floor_ring() {
     use solidcore::surface::procedural_blend::exact::ExactClass;
     use solidcore::topology::face::p2 as face;
