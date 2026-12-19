@@ -92,6 +92,7 @@ pub mod dialogs_frame_plate;
 pub mod dialogs_gear;
 pub mod dialogs_generator;
 pub mod dialogs_gusset;
+pub mod dialogs_helix;
 mod dialogs_hole;
 pub mod dialogs_insert_airfoil;
 pub mod dialogs_insert_design;
@@ -991,6 +992,10 @@ pub struct SolveApp {
     pub(crate) forms_prototype: Box<forms_prototype::State>,
     #[cfg(target_arch = "wasm32")]
     pub(crate) browser_form_check: Option<std::rc::Rc<dyn forms_prototype::BrowserCheckHost>>,
+    /// The web app's worker that evaluates history commands ahead of the page
+    /// ([`deferred::BrowserAheadHost`]); the desktop uses a thread.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) browser_ahead: Option<std::rc::Rc<dyn deferred::BrowserAheadHost>>,
     /// Compact browser embed: retain model panels and joint controls without application chrome.
     pub embedded: bool,
     /// Editing embed (#8517): the host page owns the files and the window's chrome. No
@@ -1593,6 +1598,8 @@ impl SolveApp {
             forms_prototype: Default::default(),
             #[cfg(target_arch = "wasm32")]
             browser_form_check: None,
+            #[cfg(target_arch = "wasm32")]
+            browser_ahead: None,
             session,
             ui: UiState::default(),
             shell: Default::default(),
@@ -2307,24 +2314,39 @@ impl SolveApp {
     /// they were, and one Undo takes the whole paste or fill back, however many steps it had: the
     /// undo history's length (`MAX_UNDO`) plays no part.
     pub(crate) fn run_as_one(&mut self, steps: &[(&str, Value)]) -> Result<(), String> {
-        let [(first, params), rest @ ..] = steps else { return Ok(()) };
+        self.run_as_one_with_replies(steps).map(drop)
+    }
+
+    /// [`Self::run_as_one`], answering each step's reply in order: what a tool that keeps the ids
+    /// it made needs.
+    pub(crate) fn run_as_one_with_replies(&mut self, steps: &[(&str, Value)]) -> Result<Vec<Value>, String> {
+        let [(first, params), rest @ ..] = steps else { return Ok(Vec::new()) };
         if rest.is_empty() {
-            return self.run(first, params.clone()).map(|_| ());
+            return self.run(first, params.clone()).map(|reply| vec![reply]);
         }
         // The steps go to one drawing or the model: the view that takes the first takes them all.
         workspace::command_receiver(self, first, params)?;
         let commands: Vec<(String, Value)> = steps.iter().map(|(id, params)| ((*id).to_string(), params.clone())).collect();
         let mut prepared = self.session.scratch().compute_commands(&commands, None).map_err(|e| e.to_string())?;
         prepared.coalesce_undo(solidcraft_engine::find_command(first).map_or(*first, |spec| spec.label));
+        let mut replies = Vec::with_capacity(steps.len());
         for (id, reply) in self.session.accept_commands(prepared).map_err(|e| e.to_string())? {
-            self.command_completed(&id, Ok(reply))?;
+            self.command_completed(&id, Ok(reply.clone()))?;
+            replies.push(reply);
         }
-        Ok(())
+        Ok(replies)
     }
 
     #[cfg(target_arch = "wasm32")]
     pub fn with_browser_form_check(mut self, host: std::rc::Rc<dyn forms_prototype::BrowserCheckHost>) -> Self {
         self.browser_form_check = Some(host);
+        self
+    }
+
+    /// The web app's worker for history commands ([`deferred::BrowserAheadHost`]).
+    #[cfg(target_arch = "wasm32")]
+    pub fn with_browser_ahead(mut self, host: std::rc::Rc<dyn deferred::BrowserAheadHost>) -> Self {
+        self.browser_ahead = Some(host);
         self
     }
 

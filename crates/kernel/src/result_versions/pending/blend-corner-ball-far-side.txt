@@ -1,1 +1,0 @@
-blend: a rolling-ball corner whose sphere is made from three arcs with a far side past a quarter turn is revolved far enough to hold that side
