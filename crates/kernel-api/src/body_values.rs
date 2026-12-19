@@ -4,12 +4,29 @@
 //! ([`FaceLabel`]), and the sides of a plane through a point that enter its material
 //! ([`MaterialSides`]), where a ray first meets it ([`RayPick`]), and a face or edge as the
 //! application sees it ([`FaceInfo`], [`EdgeInfo`]), and what kind of curve an edge runs on
-//! ([`EdgeCurveKind`]), and an edge that runs along one straight line ([`EdgeLine`]).
+//! ([`EdgeCurveKind`]), an edge that runs along one straight line ([`EdgeLine`]), and an edge of
+//! a face's boundary with the face across it ([`BoundaryEdge`]).
 //! Moved unchanged from solidcore's adapter, which re-exports them, so a build
 //! with no kernel names them too.
 
 use cad_values::Vec3;
 use serde::Serialize;
+
+/// The nearest points of two meshes, and the triangles they lie on: what a distance shape's mesh
+/// query answers before any exact one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshClosest {
+    /// How far apart the two points are (mm).
+    pub distance: f64,
+    /// The nearest point on the first mesh.
+    pub a: Vec3,
+    /// The nearest point on the second mesh.
+    pub b: Vec3,
+    /// The first mesh's triangle `a` lies on.
+    pub tri_a: u32,
+    /// The second mesh's triangle `b` lies on.
+    pub tri_b: u32,
+}
 
 /// The minimum distance between two bodies and the points where it is reached.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -22,6 +39,18 @@ pub struct BodyDistance {
     /// Measured on the exact faces and edges (false: on the meshes, for a mesh body or where the
     /// exact geometry gave no answer).
     pub exact: bool,
+}
+
+/// What a search for the deepest penetration of two bodies found.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Penetration {
+    /// The witnessed lower bound and the certified upper bound, in millimetres.
+    Bracket([f64; 2]),
+    /// An exact surface definition has no depth enclosure.
+    Undecided,
+    /// The search spent its work allowance before it reached an answer.
+    WorkLimit,
 }
 
 /// Faces or edges of a body, by their index in the body's face or edge order: what one item of a
@@ -81,6 +110,14 @@ pub struct MaterialSides {
     pub negative: bool,
     /// Material lies immediately on the `+normal` side.
     pub positive: bool,
+}
+
+/// An edge of a face's boundary loop (the kernel's `face_boundaries`): its index in the body's edge
+/// order and the one other face it bounds, if exactly one.
+#[derive(Clone, Debug)]
+pub struct BoundaryEdge {
+    pub edge: usize,
+    pub neighbor: Option<usize>,
 }
 
 /// A B-rep edge as seen by the rest of the application.
@@ -246,4 +283,74 @@ impl EdgeLines {
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, i)| i)
     }
+}
+
+/// A physical material as a STEP file states it (the CAx-IF practice for material identification
+/// and density): its name and its density in g/cm³.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhysicalMaterial {
+    pub name: String,
+    /// Density (g/cm³).
+    pub density: f64,
+}
+
+/// Why the kernel refuses a body, and the face it refuses on its own when one does: the kernel's
+/// import says only that it refuses the body, so each face is then sent on its own to find which.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Refusal {
+    /// The first face (in the body's face order) the kernel refuses on its own; `None` when it
+    /// takes each face alone (the faces do not fit together) or the body has too many to try.
+    pub face: Option<usize>,
+    /// That face's surface.
+    pub surface: Option<crate::op_values::SurfaceKind>,
+    /// The kernel's reason for the whole body, as the log words it.
+    pub why: String,
+    /// The reason is a panic the wrapper caught, not a refusal.
+    pub internal: bool,
+}
+
+/// Whether a face lies in a plane, for a sketch on it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SketchPlane {
+    /// The face lies in this plane.
+    Flat(cad_values::Plane),
+    /// The face is not flat.
+    NotFlat,
+    /// The kernel was stopped or re-entered before it decided: not an answer to keep.
+    Undecided,
+}
+
+/// One body's answer to one ray fired at several bodies.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BodyRayHit {
+    /// The body's index in the bodies given.
+    pub body: usize,
+    /// Where the ray first meets it, or the error firing at it failed with.
+    pub hit: crate::error::Result<RayPick>,
+}
+
+/// Fewest teeth along one curve of a curvature comb.
+pub const MIN_COMB_TEETH: usize = 2;
+/// Most teeth along one curve of a curvature comb.
+pub const MAX_COMB_TEETH: usize = 2000;
+
+/// One tooth of a curvature comb.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CombTooth {
+    /// Where the tooth stands, on the curve.
+    pub at: Vec3,
+    /// The curvature vector there, 1/mm: towards the centre of curvature, its length the
+    /// curvature (a face's: the normal curvature along the iso line, along the surface normal).
+    pub curvature: Vec3,
+}
+
+/// A circular edge with its axis out of the body.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RimCircle {
+    /// The circle's centre.
+    pub center: Vec3,
+    /// The circle's axis, pointing out of the body the edge bounds.
+    pub axis: cad_geom::UnitVec3,
+    /// The circle's radius (mm).
+    pub radius: f64,
 }

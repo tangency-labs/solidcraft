@@ -14,7 +14,7 @@
 use super::Body;
 use super::blend::refused;
 use super::call::{ops_as, ops_on};
-use crate::trim::Continuation;
+use crate::trim::{Continuation, ExtendNote, Measure};
 use crate::{Error, Result};
 
 /// `MAX_HOLE_POINTS`.
@@ -109,7 +109,18 @@ pub(crate) fn untrim_face(body: &Body, point: [f64; 3], tol: f64, holes: Option<
 /// is ops' rule for its route: a surface continued past its box measures `distance` across the
 /// side to within 1e-9, while a plane whose trim grows moves a line or arc edge out exactly and a
 /// spline edge to within a tenth of the body's tolerance (the kernel's offset gate).
-pub(crate) fn extend_sheet(sheet: &Body, point: [f64; 3], tol: f64, distance: f64, how: Continuation) -> Result<Body> {
+///
+/// The distance is met where `measure` says (all along the edge, what
+/// [`crate::Brep::extend_sheet`] asks, or at the middle of its side), with ops' note on the
+/// extension ([`solidcore_ops::extend::extend_sheet_measured`]).
+pub(crate) fn extend_sheet_measured(
+    sheet: &Body,
+    point: [f64; 3],
+    tol: f64,
+    distance: f64,
+    how: Continuation,
+    measure: Measure,
+) -> Result<(Body, Option<ExtendNote>)> {
     const CALL: &str = "smlib_extend_sheet";
     if !point.iter().all(|x| x.is_finite()) || !tol.is_finite() || !(tol > 0.0) || !distance.is_finite() || !(distance > 0.0) {
         return Err(Error::Argument);
@@ -134,7 +145,7 @@ pub(crate) fn extend_sheet(sheet: &Body, point: [f64; 3], tol: f64, distance: f6
         Continuation::Tangent => solidcore_ops::extend::Continuation::Tangent,
         Continuation::Curvature => solidcore_ops::extend::Continuation::Curvature,
     };
-    ops_as(CALL, &[("sheet", sheet)], extend_error, || solidcore_ops::extend::extend_sheet(sheet, &order, edge, distance, how))
+    ops_as(CALL, &[("sheet", sheet)], extend_error, || solidcore_ops::extend::extend_sheet_measured(sheet, &order, edge, distance, how, measure))
 }
 
 /// How far each edge of `sheet` nearest one of `points` (within `tol`, each the nearest by the

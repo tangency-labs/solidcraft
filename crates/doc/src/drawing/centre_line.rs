@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use solidcraft_geom::paper::MAX_SIDE_MM;
 
 use super::by_id::Record;
+use super::centre_mark::{ends_on_paper, set_end};
 use super::dimension::{Lookup, ModelPoint, Status, check_point};
 use super::{Drawing, require};
 use crate::{DocError, Document, Model, Result, ids};
@@ -25,6 +26,26 @@ pub struct CentreLine {
     pub a: ModelPoint,
     pub b: ModelPoint,
     pub overshoot_mm: f64,
+    /// Each end's own extension beyond its point, in millimetres on paper, in [`ENDS`] order. Saved
+    /// only when the two differ; otherwise both run `overshoot_mm` past their points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_overshoot_mm: Option<[f64; 2]>,
+}
+
+/// A centre line's ends, as [`CentreLine::end_overshoot_mm`] orders them: past `a`, then past `b`.
+/// They are also the names the edit command takes.
+pub const ENDS: [&str; 2] = ["a", "b"];
+
+impl CentreLine {
+    /// How far each end runs past its point on paper, in [`ENDS`] order.
+    pub fn ends(&self) -> [f64; 2] {
+        self.end_overshoot_mm.unwrap_or([self.overshoot_mm; 2])
+    }
+
+    /// End `end` (an index of [`ENDS`]) set to run `value` past its point; the other keeps its own.
+    pub fn set_end(&mut self, end: usize, value: f64) {
+        (self.overshoot_mm, self.end_overshoot_mm) = set_end(self.overshoot_mm, self.end_overshoot_mm, end, value);
+    }
 }
 
 impl Record for CentreLine {
@@ -50,8 +71,9 @@ impl Document {
             .map(|id| {
                 let line = drawing.centre_line(*id).ok_or_else(|| DocError::Unknown(format!("centre line {}", ids::encode(*id))))?;
                 let basis = drawing.resolve_view(line.view)?.basis;
-                let found = lookup.point(&line.a, Some(&basis)).and_then(|a| {
-                    lookup.point(&line.b, Some(&basis)).and_then(|b| {
+                // A centre line names no crossing ([`ModelPoint::Crossing`]): it reads no section's cut.
+                let found = lookup.point(&line.a, Some(&basis), None).and_then(|a| {
+                    lookup.point(&line.b, Some(&basis), None).and_then(|b| {
                         if !solidcraft_feature_drawing::ops::paper_gaps::projected_endpoints_are_distinct(basis, [a.at, b.at]) {
                             Err(Status::Unmeasurable("the centre-line endpoints coincide in the view".into()))
                         } else {
@@ -88,7 +110,8 @@ impl Drawing {
             check_point(&line.b)?;
             require(line.overshoot_mm.is_finite() && (0.0..=MAX_SIDE_MM).contains(&line.overshoot_mm), || {
                 format!("centre-line paper overshoot is 0 to {MAX_SIDE_MM} mm")
-            })
+            })?;
+            require(ends_on_paper(&line.ends()), || format!("each of its ends' paper overshoots is 0 to {MAX_SIDE_MM} mm"))
         })
     }
 }
