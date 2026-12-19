@@ -1127,7 +1127,18 @@ pub fn fix_boundary_curves(
                 ];
                 let flatten =
                     (c == interval.min() || c == interval.max() || runs_along(handles, axis))
-                        && !flattening_would_cusp(handles, axis, uv_domain, (uv_tol_x, uv_tol_y));
+                        && !flattening_would_cusp(
+                            [
+                                *ctrl_poly.get(prev - 1).ok_or_else(bad)?,
+                                handles[0],
+                                knot,
+                                handles[2],
+                                *ctrl_poly.get(next + 1).ok_or_else(bad)?,
+                            ],
+                            axis,
+                            uv_domain,
+                            (uv_tol_x, uv_tol_y),
+                        );
                 for i in [prev, next] {
                     let p = ctrl_poly.get_mut(i).ok_or_else(bad)?;
                     // A crossing keeps its tangent's direction: a handle outside is

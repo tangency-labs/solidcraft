@@ -1117,11 +1117,12 @@ fn polygon_bound(
 /// onto `k_pt`'s coordinate along `axis` would bend a strictly
 /// monotone in-domain crossing into a cusp-scale curve.
 ///
-/// Moving `a_pt` onto `k_pt` across `axis` adds `6 * |kc - a|` to the previous cubic span's
-/// second derivative at the knot, inducing a curvature radius of `3 * da_along^2 / (2 * |kc - a|)`
-/// (and symmetrically `3 * db_along^2 / (2 * |b - kc|)` on the next span). A crossing whose
-/// induced radius falls below `1e-4` of the along-axis domain extent (Test #13's cusp scale)
-/// is kept from flattening; gentle isolines and sub-tolerance numerical drift are not.
+/// Keep the displacement estimate `3 d² / (2 |kc - a|)` for a handle at `a` moved across
+/// to the knot at `kc`. Also check the bend left at the knot. In a cubic `[_, p, a, k]`
+/// after flattening, the tangent runs along the boundary at speed `3 d`, and the second
+/// derivative across it is `6 (p - kc)`. The radius there is `3 d² / (2 |p - kc|)`, half
+/// the estimate on a straight crossing. Here `d` is the handle's length along the boundary.
+/// Compare both radii with the same fraction of the domain extent as before.
 ///
 /// The neighbours are judged as they are kept where they are not flattened: brought into the
 /// domain in both coordinates along themselves ([`handle_into_domain`]). Judged as given, a
@@ -1145,12 +1146,12 @@ fn polygon_bound(
 /// where the span leaving the line takes the other side's tangent. Only the crossing side can
 /// then induce the radius.
 pub(super) fn flattening_would_cusp(
-    [a_pt, k_pt, b_pt]: [Point3; 3],
+    [prev, left, k_pt, right, next]: [Point3; 5],
     axis: Axis,
     dom: &Extent2d,
     (uv_tol_x, uv_tol_y): (f64, f64),
 ) -> bool {
-    let [a_pt, b_pt] = [a_pt, b_pt].map(|p| handle_into_domain(p, k_pt, dom));
+    let [a_pt, b_pt] = [left, right].map(|p| handle_into_domain(p, k_pt, dom));
     let (lo, hi) = (dom.min(), dom.max());
     let (l, h, along_axis, along_dom) = match axis {
         Axis::U => (lo.x, hi.x, Axis::V, hi.y - lo.y),
@@ -1178,12 +1179,13 @@ pub(super) fn flattening_would_cusp(
         return false;
     }
     let cusp_scale = along_dom * 1e-4 * widen.unwrap_or(1.0);
-    let da_along = (coord(k_pt, along_axis) - coord(a_pt, along_axis)).abs();
-    let db_along = (coord(b_pt, along_axis) - coord(k_pt, along_axis)).abs();
-    let a_move = (kc - a).abs();
-    let b_move = (b - kc).abs();
-    3.0 * da_along * da_along < 2.0 * a_move * cusp_scale
-        || 3.0 * db_along * db_along < 2.0 * b_move * cusp_scale
+    let along = |p| coord(k_pt, along_axis) - coord(p, along_axis);
+    let tight = |d: f64, c: f64| 3.0 * d * d < 2.0 * (kc - c).abs() * cusp_scale;
+    // The estimate compares with keeping the clipped handles. The proposed flat
+    // span uses the original along coordinate. Only judge ends that would move.
+    let bends =
+        |handle, other| coord(handle, axis) != kc && tight(along(handle), coord(other, axis));
+    tight(along(a_pt), a) || tight(along(b_pt), b) || bends(left, prev) || bends(right, next)
 }
 
 /// Least `uv_tol_along / uv_tol_across` at which the boundary fix-ups measure their cusp guard
@@ -1249,8 +1251,8 @@ fn fix_interior(
     let (Some(old_prev), Some(old_next)) = (span_of(traced, ii - 1), span_of(traced, ii)) else {
         return Err(bad());
     };
-    let [_, _, a_pt, k_pt] = prev_span;
-    let [_, b_pt, _, _] = next_span;
+    let [_, p_prev, a_pt, k_pt] = prev_span;
+    let [_, b_pt, p_next, _] = next_span;
     let (kc, a, b) = (coord(k_pt, axis), coord(a_pt, axis), coord(b_pt, axis));
     let set = |poly: &mut [Point3], i: usize, c: f64| -> Result<()> {
         let p = poly.get_mut(i).ok_or_else(bad)?;
@@ -1274,7 +1276,7 @@ fn fix_interior(
 
     // 2. upstream's move: both neighbours onto the knot's coordinate, except where doing so
     // would bend a strictly monotone in-domain crossing into a cusp-scale curve
-    let cusp = flattening_would_cusp([a_pt, k_pt, b_pt], axis, dom, uv_tol);
+    let cusp = flattening_would_cusp([p_prev, a_pt, k_pt, b_pt, p_next], axis, dom, uv_tol);
     if kc != l && kc != h && !runs_along([a_pt, k_pt, b_pt], axis) {
         return Ok(());
     }
@@ -2129,7 +2131,7 @@ mod tests {
                 if keeps {
                     // the guard holds the traced handles, A outside the domain, on each axis
                     for axis in [Axis::U, Axis::V] {
-                        let h = [traced[2], k_pt, traced[4]];
+                        let h = [traced[1], traced[2], k_pt, traced[4], traced[5]];
                         assert!(flattening_would_cusp(h, axis, &DOM, (0.01, 0.01)), "{case}");
                     }
                 }
@@ -2174,6 +2176,73 @@ mod tests {
                     "{case}"
                 );
                 assert!(small.refused(), "{case}");
+            }
+        }
+    }
+
+    // The handle displacement is identical on each side. Only the other inner
+    // control point changes the radius from 6.75e-5 to 1.35e-4.
+    #[test]
+    fn a_flattening_is_judged_by_the_radius_it_leaves_at_the_knot() {
+        for side in 0..4 {
+            let axis = if side < 2 { Axis::V } else { Axis::U };
+            let ends = |far: f64| {
+                [
+                    (0.499_994, 9e-7 - far),
+                    (0.499_997, 8e-7),
+                    (0.5, 9e-7),
+                    (0.500_003, 1e-6),
+                    (0.500_006, 9e-7 + far),
+                ]
+                .map(|(x, y)| map(side, x, y))
+            };
+            let tol = (TOL, TOL);
+            let bends = |far: f64| flattening_would_cusp(ends(far), axis, &DOM, tol);
+            assert!(bends(2e-7), "side {side}");
+            assert!(!bends(1e-7), "side {side}");
+        }
+    }
+
+    /// The bounded rule's own pass judges a crossing as upstream's fix-up does. A knot at
+    /// v = 1e-7 that turns back (its neighbours 9e-6 and `prev_v` above v = 0) is flattened by
+    /// upstream's fix-up by more than the budget, 1e-6, so the rule replaces it and leaves that
+    /// knot as it is. The crossing after it (as above, through K = (0.5, 9e-7)) has, as the
+    /// previous span's other inner control point, that knot's neighbour: at 9e-6 it is 8.1e-6
+    /// across from K, flattening would leave a radius of 1.7e-6 at K, and the crossing is kept (a
+    /// check of the rule's guard: that span is tight at K as traced). Control: with it and the
+    /// next span's point 1e-7 across from K, the radius left is 1.35e-4 and both neighbours are
+    /// flattened onto K's v.
+    #[test]
+    fn the_bounded_rule_keeps_a_crossing_its_flattening_would_bend() {
+        let polygon = |prev_v: f64, next_v: f64| -> Vec<Point3> {
+            [
+                (0.3, 0.2),
+                (0.3, 0.1),
+                (0.35, 9e-6),
+                (0.4, 1e-7),
+                (0.45, prev_v),
+                (0.499_997, 8e-7),
+                (0.5, 9e-7),
+                (0.500_003, 1e-6),
+                (0.500_006, next_v),
+                (0.500_009, 1.2e-6),
+            ]
+            .iter()
+            .map(|&(u, v)| Point3::new(u, v, 0.0))
+            .collect()
+        };
+        for (prev_v, next_v, kept) in [(9e-6, 1.1e-6, true), (8e-7, 1e-6, false)] {
+            let traced = polygon(prev_v, next_v);
+            let b = plane(1.0, 1.0, 1e-6);
+            let mut p = traced.clone();
+            assert!(fix(&mut p, &[0.0, 1.0, 2.0, 3.0], &b), "{kept}");
+            assert!(!b.refused(), "{kept}");
+            // the knot that turns back is left as traced
+            assert_eq!(p[..5], traced[..5], "{kept}");
+            for i in [5, 7] {
+                let v = if kept { traced[i].y } else { 9e-7 };
+                assert!((p[i].y - v).abs() <= 1e-15, "{kept} {i}: {:?}", p[i]);
+                assert_eq!(p[i].x, traced[i].x, "{kept} {i}");
             }
         }
     }

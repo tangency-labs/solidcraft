@@ -1,0 +1,1 @@
+offset: no put-back result moves; this file follows the blend family's coupling (a ball's bore rim chamfered down the bore its whole length builds its cone only through solidcore-ops' chamfer_sides, which solidcore-offset's put-back does not call)

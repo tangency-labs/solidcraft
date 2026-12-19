@@ -2153,6 +2153,141 @@ mod tests {
         }
     }
 
+    /// #35013's band inside a trim across the plane `(u, v, 0)` over `[0, 1]^2` (a bilinear
+    /// net), with UV tolerances 1e-6: a synthetic drop, not a traced one. Its UV curve comes
+    /// down at slope 1/15 from (0.000955, 0.0333) to Q0 = (0.499955, 1.2e-6), turns in one span
+    /// to P0 = (0.499991, 6e-7) (v quadratic, a radius of 3.6e-4 at least), runs at slope 1/30
+    /// through K = (0.5, 9e-7) in two spans of 9e-6 to (0.500009, 1.2e-6), and on to
+    /// (0.999, 0.0166): unit speed in u but in the last span, knots over [0, 1]. P0 and K are
+    /// within the tolerance of v = 0. The trace's tangent fix-up keeps every span (the two in
+    /// the band are monotone crossings), and the polygon the drop adds passes Test #13 as it is
+    /// (its mapped box's diagonal is 0.9986, a tolerance of 9.99e-5). The cusp estimate at P0
+    /// and at K is 1.35e-4, over the scale of 1e-4, so both were flattened: the span between
+    /// them became a step of 3e-7 over 9e-6, of radius 4.5e-5 at its ends, failing Test #13.
+    /// Each flattening would leave 6.75e-5 at its knot: both fix-ups keep the crossing, store
+    /// the polygon as traced, report no change and spend nothing.
+    #[test]
+    fn a_flush_keeps_a_crossing_whose_flattening_fails_test_13() {
+        use crate::geom::assert_array::{AssertArray, ObjectKey};
+        use crate::nurbs::b_spline_surface::p1::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        // `polygon` over `knots` flushed with `policy`: the stored curve and `fix_bc_change`
+        fn flush(
+            polygon: &[Point3],
+            knots: &[f64],
+            policy: BoundaryPolicy<'_>,
+        ) -> (BSplineCurve, bool) {
+            let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+            let (mut polygon, mut knots) = (polygon.to_vec(), knots.to_vec());
+            let (mut curves, mut changed) = (Vec::new(), false);
+            flush_curve_with_policy(
+                &domain,
+                &mut polygon,
+                &mut knots,
+                1e-6,
+                1e-6,
+                &mut curves,
+                &mut changed,
+                policy,
+            )
+            .unwrap();
+            assert!(knots.is_empty() && curves.len() == 1);
+            (curves.pop().unwrap(), changed)
+        }
+        let kernel = Kernel::default();
+        let w = |u: f64, v: f64| CPoint::new(u, v, 0.0, 1.0);
+        let net = vec![
+            vec![w(0.0, 0.0), w(0.0, 1.0)],
+            vec![w(1.0, 0.0), w(1.0, 1.0)],
+        ];
+        let kn = [0.0, 0.0, 1.0, 1.0];
+        let net = BSplineSurface::from_data(1, 1, 1, 1, 3, 3, &net, &kn, &kn).unwrap();
+        let surface = Surface::from(net);
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let on = Some(&surface);
+        // the real grade of a UV trim on its face's surface
+        let fails_13 = |c: &BSplineCurve| {
+            let mut list = AssertArray::new();
+            c.assert_valid_on(&kernel, Some(&mut list), true, ObjectKey(1), on)
+                .unwrap();
+            list.reports().iter().any(|r| r.test_index == 13)
+        };
+
+        // the knots and, at each, the UV point and tangent (d/dt) the drop gives
+        let t = [0.0, 0.499, 0.499_036, 0.499_045, 0.499_054, 1.0];
+        let (down, up) = (Vec2::new(1.0, -1.0 / 15.0), Vec2::new(1.0, 1.0 / 30.0));
+        let knot = Point2::new(0.5, 9e-7);
+        let p0 = knot - up * (t[3] - t[2]);
+        // u linear over the turn and v quadratic: from Q0 to P0 v falls by the mean of the
+        // two slopes, 1/60, per unit of u
+        let q0 = Point2::new(p0.x - (t[2] - t[1]), p0.y + (t[2] - t[1]) / 60.0);
+        let p6 = knot + up * (t[4] - t[3]);
+        let ends = [
+            (q0 - down * (t[1] - t[0]), down),
+            (q0, down),
+            (p0, up),
+            (knot, up),
+            (p6, up),
+            (p6 + up * (0.999 - p6.x), up),
+        ];
+        let pts: Vec<DropPt> = t
+            .iter()
+            .zip(ends)
+            .map(|(&ti, (p, d))| pt(ti, p, d))
+            .collect();
+        // the trace's tangent fix-up keeps every span as it is
+        for s in pts.windows(2) {
+            let (mut start, mut end) = (s[0], s[1]);
+            assert!(!start.fix_boundary_tangents(&domain, &mut end, 1e-6, 1e-6, 2e-6));
+        }
+        // the polygon the drop adds span by span (each the Hermite one of its ends)
+        let (mut polygon, mut knots, mut curves, mut changed) = (vec![], vec![], vec![], false);
+        for s in pts.windows(2) {
+            add_to_curve_with_policy(
+                &kernel,
+                &surface,
+                &domain,
+                &s[0],
+                &s[1],
+                &mut polygon,
+                &mut knots,
+                2e-6,
+                1e-6,
+                1e-6,
+                &mut curves,
+                &mut changed,
+                BoundaryPolicy::Preserve,
+            )
+            .unwrap();
+        }
+        assert!(curves.is_empty() && !changed && knots == t);
+
+        // as traced (stored unchanged, as the drop stores it on a procedural surface) it passes
+        let (traced, _) = flush(&polygon, &t, BoundaryPolicy::Preserve);
+        assert!(!fails_13(&traced));
+        // flattened at P0 and at K, as the estimate let both fix-ups do, it fails Test #13
+        let mut flat = polygon.clone();
+        for i in [6, 9] {
+            flat[i - 1].y = polygon[i].y;
+            flat[i + 1].y = polygon[i].y;
+        }
+        let (flattened, _) = flush(&flat, &t, BoundaryPolicy::Preserve);
+        assert!(fails_13(&flattened));
+        // both fix-ups keep the crossing as traced, report no change and spend nothing
+        let bound = MoveBound::of(&kernel, &surface, 1e-6).unwrap();
+        for policy in [
+            BoundaryPolicy::Unbounded,
+            BoundaryPolicy::Bounded(&kernel, &bound),
+        ] {
+            let (stored, changed) = flush(&polygon, &t, policy);
+            assert!(!fails_13(&stored), "Test #13 fails as stored");
+            assert!(!changed);
+            assert_eq!(stored.control_polygon().unwrap().0, polygon);
+        }
+        assert_eq!(bound.spent(), 0.0);
+        assert!(!bound.refused());
+    }
+
     #[test]
     fn next_point_early_returns() {
         let k = Kernel::default();

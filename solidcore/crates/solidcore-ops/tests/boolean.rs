@@ -15216,6 +15216,339 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
     );
 }
 
+/// #32800: inward Viviani cylinder cut from a sphere at scale 1000 (`R = 10_000`, `r = 5_000`,
+/// cylinder centred at `(r + g, 0, 0)` with `g = -0.00002`). Both sphere poles lie `|g|` inside
+/// the cylinder, and the intersection curve passes `|g|` from each pole on the `-x` side.
+/// Merging the curve's near-pole point into the sphere's pole vertex puts the vertex `2e-5` off
+/// the cylinder face and fails `SmBrep::Test #1` / `#3` (`Vertex/Face gap across Edgeuse`).
+///
+/// For `g <= 0`, the cylinder's cross-section lies inside `x^2 + y^2 <= R^2` (`d + r = R + g <= R`),
+/// so substituting `x = d + r sin(u)` (`u in [-pi/2, pi/2]`) gives `Y(u) = r cos(u)`,
+/// `A(u) = sqrt(R^2 - x^2)`, and exact cut volume
+/// `4/3 pi R^3 - integral_{-pi/2}^{pi/2} 2 (Y sqrt(A^2 - Y^2) + A^2 asin(Y / A)) r cos(u) du`.
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn issue_32800_viviani_cylinder_inward_near_sphere_pole() {
+    fn sphere_minus_cyl_inward(r_sph: f64, r_cyl: f64, g: f64) -> f64 {
+        let d = r_cyl + g;
+        let integrand = |u: f64| -> f64 {
+            let x = d + r_cyl * u.sin();
+            let y = r_cyl * u.cos();
+            let a2 = (r_sph * r_sph - x * x).max(0.0);
+            let y2 = y * y;
+            let a = a2.sqrt();
+            let ratio = if a > 0.0 { (y / a).min(1.0) } else { 0.0 };
+            let area = 2.0 * (y * (a2 - y2).max(0.0).sqrt() + a2 * ratio.asin());
+            area * y
+        };
+        let n = 4000_usize;
+        let h = PI / (n as f64);
+        let mut total = integrand(-0.5 * PI) + integrand(0.5 * PI);
+        for i in 1..n {
+            let weight = if i % 2 == 1 { 4.0 } else { 2.0 };
+            total += weight * integrand(-0.5 * PI + (i as f64) * h);
+        }
+        let v_inter = total * h / 3.0;
+        (4.0 / 3.0) * PI * r_sph * r_sph * r_sph - v_inter
+    }
+
+    enum Pose {
+        Origin,
+        Far,
+        Turned,
+        TurnedFar,
+        Skew,
+        SkewFar,
+    }
+
+    let apply_pose = |body: &Body, pose: &Pose, scale: f64| {
+        let shift = [100.0 * scale, -200.0 * scale, 50.0 * scale];
+        match pose {
+            Pose::Origin => {}
+            Pose::Far => {
+                body.transform(&solidcore_ops::affine::translation(shift).unwrap())
+                    .unwrap();
+            }
+            Pose::Turned | Pose::TurnedFar => {
+                body.transform(
+                    &solidcore_ops::affine::rotation([0.0; 3], [1.0, 2.0, 2.0], 0.7).unwrap(),
+                )
+                .unwrap();
+                if matches!(pose, Pose::TurnedFar) {
+                    body.transform(&solidcore_ops::affine::translation(shift).unwrap())
+                        .unwrap();
+                }
+            }
+            Pose::Skew | Pose::SkewFar => {
+                body.transform(
+                    &solidcore_ops::affine::rotation([0.0; 3], [2.0, -1.0, 3.0], 1.13).unwrap(),
+                )
+                .unwrap();
+                if matches!(pose, Pose::SkewFar) {
+                    body.transform(&solidcore_ops::affine::translation(shift).unwrap())
+                        .unwrap();
+                }
+            }
+        }
+    };
+
+    let cases: &[(&str, f64, f64, Pose)] = &[
+        // All five affected poses from #32800 plus `far` control at R = 10_000, g = -2e-5.
+        ("R10000 g=-2e-5 origin", 10_000.0, -0.00002, Pose::Origin),
+        ("R10000 g=-2e-5 far", 10_000.0, -0.00002, Pose::Far),
+        ("R10000 g=-2e-5 turned", 10_000.0, -0.00002, Pose::Turned),
+        (
+            "R10000 g=-2e-5 turned+far",
+            10_000.0,
+            -0.00002,
+            Pose::TurnedFar,
+        ),
+        ("R10000 g=-2e-5 skew", 10_000.0, -0.00002, Pose::Skew),
+        ("R10000 g=-2e-5 skew+far", 10_000.0, -0.00002, Pose::SkewFar),
+        // Sweep across the #32800 gap table at R = 10_000, R = 10, R = 0.1.
+        ("R10000 g=-1e-3 origin", 10_000.0, -0.001, Pose::Origin),
+        ("R10000 g=-3e-5 origin", 10_000.0, -0.00003, Pose::Origin),
+        ("R10000 g=-1.5e-5 origin", 10_000.0, -0.000015, Pose::Origin),
+        ("R10000 g=-1e-5 origin", 10_000.0, -0.00001, Pose::Origin),
+        ("R10000 g=0 origin", 10_000.0, 0.0, Pose::Origin),
+        ("R10 g=-2e-5 origin", 10.0, -0.00002, Pose::Origin),
+        ("R10 g=-2e-5 turned+far", 10.0, -0.00002, Pose::TurnedFar),
+        ("R0.1 g=-2e-5 origin", 0.1, -0.00002, Pose::Origin),
+    ];
+
+    let mut failures = Vec::new();
+    for all_on in [true, false] {
+        if all_on {
+            all_fixes();
+        } else {
+            session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names().iter().copied())
+                .unwrap();
+        }
+        for (label, r_sph, g, pose) in cases {
+            let r_sph = *r_sph;
+            let g = *g;
+            let r_cyl = r_sph * 0.5;
+            let want_vol = sphere_minus_cyl_inward(r_sph, r_cyl, g);
+            let a = make_sphere([0.0; 3], r_sph).unwrap();
+            // Match `solid.cylinder`: extrude a full circle starting at SEAM_ANGLE = 0.6131.
+            let seam = 0.6131_f64;
+            let circle = Curve::Arc {
+                center: [r_cyl + g, 0.0, -1.5 * r_sph],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r_cyl,
+                start: seam,
+                end: seam + TAU,
+            };
+            let b = extrude(
+                &[circle],
+                [0.0, 0.0, 1.0],
+                3.0 * r_sph,
+                0.0,
+                DraftCorner::Round,
+                true,
+            )
+            .unwrap();
+            apply_pose(&a, pose, r_sph / 10.0);
+            apply_pose(&b, pose, r_sph / 10.0);
+            let (ra, _) = a.to_record().unwrap();
+            let poles: Vec<[f64; 3]> = ra.vertices.iter().map(|v| v.point).collect();
+            match boolean(a, b, BooleanOp::Subtract) {
+                Ok(Some(res)) => {
+                    let (rrec, _) = res.to_record().unwrap();
+                    let (res_rt, _) = Body::from_record(&rrec, true).unwrap();
+                    let chk_raw = res.check(CheckLevel::All).unwrap();
+                    let chk = res_rt.check(CheckLevel::All).unwrap();
+                    let mut pole_on_cyl = false;
+                    if g.abs() > 1.2e-5 {
+                        for face in &rrec.faces {
+                            if !matches!(face.surface, Surface::Cylinder { .. }) {
+                                continue;
+                            }
+                            for lp in &face.loops {
+                                let check_vtx = |vi: u32, pole_on_cyl: &mut bool| {
+                                    let pt = rrec.vertices[vi as usize].point;
+                                    for &pole in &poles {
+                                        let d = ((pt[0] - pole[0]).powi(2)
+                                            + (pt[1] - pole[1]).powi(2)
+                                            + (pt[2] - pole[2]).powi(2))
+                                        .sqrt();
+                                        if d < 0.25 * g.abs() {
+                                            *pole_on_cyl = true;
+                                        }
+                                    }
+                                };
+                                match lp {
+                                    solidcore_record::brep::Loop::Edges { edges } => {
+                                        for oe in edges {
+                                            for vi in rrec.edges[oe.edge as usize].vertices {
+                                                check_vtx(vi, &mut pole_on_cyl);
+                                            }
+                                        }
+                                    }
+                                    solidcore_record::brep::Loop::Vertex { vertex } => {
+                                        check_vtx(*vertex, &mut pole_on_cyl);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !chk.is_valid() {
+                        failures.push(format!("{label} all_on={all_on}: invalid: {}", chk.text));
+                    } else if !chk_raw.is_valid() {
+                        failures.push(format!(
+                            "{label} all_on={all_on}: raw invalid: {}",
+                            chk_raw.text
+                        ));
+                    } else if pole_on_cyl {
+                        failures.push(format!(
+                            "{label} all_on={all_on}: cylinder face absorbed a sphere pole vertex"
+                        ));
+                    } else if res.solid_count().unwrap() != 1 {
+                        failures.push(format!(
+                            "{label} all_on={all_on}: expected 1 solid, got {}",
+                            res.solid_count().unwrap()
+                        ));
+                    } else {
+                        match res.volume(1e-7) {
+                            Ok(vol) => {
+                                let tol = want_vol * 1e-6;
+                                if !vol.is_finite() || (vol - want_vol).abs() > tol {
+                                    failures.push(format!(
+                                        "{label} all_on={all_on}: vol={vol:.6}, want={want_vol:.6}"
+                                    ));
+                                }
+                            }
+                            Err(e) => {
+                                failures.push(format!("{label} all_on={all_on}: volume err={e:?}"));
+                            }
+                        }
+                    }
+                }
+                Ok(None) => failures.push(format!("{label} all_on={all_on}: unexpectedly empty")),
+                Err(e) => failures.push(format!("{label} all_on={all_on}: err={e:?}")),
+            }
+        }
+    }
+    all_fixes();
+    assert!(
+        failures.is_empty(),
+        "issue #32800 failed {} case(s):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// A plate drilled by a tube leaning 30 degrees: the intersection edges lie on the tube's
+/// cylinder, where the merge carries the tube face's own trims (the intersector's UV curves)
+/// only where their gap from the edge at equal parameters is proved within the edge's
+/// tolerance. The result passes the full check, and its volume is the plate's less the leaning
+/// hole's: a cylinder of radius r cut by two parallel planes t apart at 30 degrees from its
+/// normal section is pi r^2 t / cos 30.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form's angle
+fn a_leaning_drill_keeps_its_carried_trims_within_tolerance() {
+    let (r, t, lean) = (3.0_f64, 10.0_f64, 30.0_f64.to_radians());
+    let plate = make_box([0.0, 0.0, 0.0], [60.0, 60.0, t]).unwrap();
+    let drill = solidcore_ops::make_cylinder([0.0, 0.0, -40.0], r, 80.0).unwrap();
+    drill
+        .transform(&solidcore_ops::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], lean).unwrap())
+        .unwrap();
+    drill
+        .transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [30.0, 30.0, 0.5 * t, 1.0],
+        ])
+        .unwrap();
+    let cut = boolean(plate, drill, BooleanOp::Subtract).unwrap().unwrap();
+    let chk = cut.check(CheckLevel::All).unwrap();
+    assert_eq!(chk.failures, 0, "{}", chk.text);
+    let v = cut.volume(1e-10).unwrap();
+    let want = 60.0 * 60.0 * t - PI * r * r * t / lean.cos();
+    assert!((v - want).abs() <= 1e-6 * want, "{v} against {want}");
+}
+
+/// The same leaning drill, cut on the kernel: the boolean carries the tube's own trims (the
+/// intersector's UV curves) onto at least one edge it made on the tube's cylinder, each only
+/// on a proved gap within the edge's tolerance (`intersection_trims_carried`; on main every
+/// made edge on a cylinder dropped its curve again, so none was carried). Every trim the
+/// cylinder's face holds then lies within its edge's tolerance of the edge's curve at equal
+/// parameters: `|C(t) - S(W(t))| <= tol` at 257 parameters along each edge.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form's angle and the test's samples
+fn a_leaning_drill_carries_its_cylinder_trims_within_the_edge_tolerance() {
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore::topology::edgeuse;
+    use solidcore::Point2;
+
+    let (r, t, lean) = (3.0_f64, 10.0_f64, 30.0_f64.to_radians());
+    let plate = make_box([0.0, 0.0, 0.0], [60.0, 60.0, t]).unwrap();
+    let drill = solidcore_ops::make_cylinder([0.0, 0.0, -40.0], r, 80.0).unwrap();
+    drill
+        .transform(&solidcore_ops::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], lean).unwrap())
+        .unwrap();
+    drill
+        .transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [30.0, 30.0, 0.5 * t, 1.0],
+        ])
+        .unwrap();
+    let mut k = solidcore::Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..solidcore::Kernel::default()
+    };
+    let mut held: Vec<_> = [plate, drill]
+        .iter()
+        .map(|b| {
+            let record = b.to_record().unwrap().0;
+            solidcore_convert::brep::to_kernel(&mut k, &record, true)
+                .unwrap()
+                .0
+        })
+        .collect();
+    let drill = held.pop().unwrap();
+    let plate = held.pop().unwrap();
+    k.work_counters.reset();
+    let cut = solidcore::boolean::api_brep::boolean_difference(&mut k, plate, drill).unwrap();
+    assert!(
+        k.work_counters.intersection_trims_carried() > 0,
+        "no made edge on the tube's cylinder carried its trim"
+    );
+    let mut checked = 0;
+    for &e in cut.edge_list() {
+        let rec = cut.edge(e).unwrap();
+        let (tol, ivl) = (rec.tolerance, rec.interval);
+        let curve = rec.curve.as_ref().unwrap();
+        for &eu in &rec.edgeuses {
+            let (Some(trim), Some(holder)) = edgeuse::p1::uv_trim_curve(&cut, eu).unwrap() else {
+                continue;
+            };
+            let f = edgeuse::p1::face(&cut, holder).unwrap().unwrap();
+            let surface = cut.face(f).unwrap().surface.as_ref().unwrap();
+            if !matches!(surface.kind(), SurfaceKind::Cone(_)) {
+                continue;
+            }
+            for i in 0..=256 {
+                let s = ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / 256.0;
+                let c = curve.evaluate_point(&k, s).unwrap();
+                let w = trim.evaluate_point(&k, s).unwrap();
+                let p = surface.evaluate_point(&k, Point2::new(w.x, w.y)).unwrap();
+                let gap = (c - p).length();
+                assert!(
+                    gap <= tol,
+                    "edge {e:?} at {s}: {gap:e} past its tolerance {tol:e}"
+                );
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked >= 2, "the cylinder's face held {checked} trims");
+}
+
 /// tangency-labs/solidcraft#33627: two pins of radius 0.07, 0.14 apart (tangent along a line),
 /// through the bottom of a 4 x 4 x 1 block, and a box 5e-6 off the side of one pin. Each pair
 /// unites into a valid body, but the union of all of them cuts the block's bottom face with
