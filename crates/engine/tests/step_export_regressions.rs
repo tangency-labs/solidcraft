@@ -1,9 +1,13 @@
 //! STEP export regressions found by round-tripping the robustness designs: a body the app built
 //! must export, and read back as the same solid.
+#![cfg(feature = "solidcore")]
 
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
 use solidcraft_kernel::{measure, step_export, step_import};
+
+// Sessions with every command family installed: `crate::session()` and the like.
+include!("support/session.rs");
 
 fn run(s: &mut Session, script: Value) {
     for c in script.as_array().into_iter().flatten() {
@@ -34,7 +38,7 @@ fn round_trips(s: &Session) {
 /// of volume pi * 10^2 * 100. A reader could not get the hole's diameter from the B-spline.
 #[test]
 fn a_mirrored_cylinder_exports_its_circles_as_circles() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(
         &mut s,
         json!([
@@ -55,7 +59,7 @@ fn a_mirrored_cylinder_exports_its_circles_as_circles() {
         .edges
         .iter()
         .filter_map(|e| match e.curve {
-            solidcore_record::brep::Curve::Circle { radius, .. } => Some(radius),
+            solidcraft_kernel::api::record::brep::Curve::Circle { radius, .. } => Some(radius),
             _ => None,
         })
         .collect();
@@ -71,7 +75,7 @@ fn a_mirrored_cylinder_exports_its_circles_as_circles() {
 /// refusal surfaced as a panic ("a Display implementation returned an error").
 #[test]
 fn shelled_revolve_with_a_sphere_cut_exports() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(
         &mut s,
         json!([
@@ -90,7 +94,7 @@ fn shelled_revolve_with_a_sphere_cut_exports() {
 /// 1.5 mm shell. The same refusal as seed 19's, reached through a chamfer.
 #[test]
 fn shelled_chamfered_revolve_exports() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(
         &mut s,
         json!([

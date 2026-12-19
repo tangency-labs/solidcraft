@@ -2,7 +2,7 @@
 //! CAD topology, selection, or any modeling decision.
 use std::collections::{BTreeMap, btree_map::Entry};
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_geom::{Mesh, prelude::*};
 
 /// A hard memory ceiling, in addition to the caller's scene-wide budget.

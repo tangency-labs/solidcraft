@@ -1,7 +1,7 @@
 //! Where MCP tool calls end up: a control-channel method call (`docs/control-protocol.md`).
 
 #[cfg(not(target_arch = "wasm32"))]
-mod remote;
+pub(crate) mod remote;
 
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
@@ -37,12 +37,63 @@ impl DesignState {
     }
 }
 
+/// Outcome error from calling `engine.batch`: distinguishes an explicit `{"ok": false}`
+/// reply (or pre-send unrun refusal) from a lost connection / bad reply where the app may have run.
+pub enum BatchCallError {
+    /// Explicit refusal from the app (`{"ok": false}`) or a pre-send unrun refusal.
+    AppRefused(String),
+    /// Transport failure or lost/malformed reply where the app may have run the call.
+    Transport(String),
+}
+
+/// External design-change event pushed by a backend subscription (`control.subscribe`).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub enum ChangeEvent {
+    /// The active design moved to `(document_id, revision)`.
+    Changed(DesignState),
+    /// Events were dropped on the wire; the caller should query `design_state()` once to resync.
+    Resync,
+    /// The subscription stream closed (for example because the desktop app quit or restarted).
+    Closed,
+}
+
+/// Result of attempting to open a push subscription for external design changes.
+#[cfg(not(target_arch = "wasm32"))]
+pub enum SubscribeOutcome {
+    /// Push subscription is active; `initial` holds the baseline reported by the handshake, and
+    /// dropping `guard` closes the stream cleanly.
+    Subscribed { initial: Option<DesignState>, guard: Box<dyn Send> },
+    /// The backend does not support push subscriptions; fall back to `design_state()` polling.
+    Unsupported,
+    /// The backend endpoint is temporarily unreachable or busy; back off before retrying.
+    Unavailable,
+}
+
 /// Something that answers control-channel methods: `engine.execute`, `engine.commands`,
 /// `document.inspect`, `ui.help` (build metadata), `ui.view`, `ui.render`, `ui.screenshot`, `control.running`, and
 /// `control.pending` (the result of a request that was still running when its call returned:
 /// `{pending: what | null, done?, reply?, lost?, running_s?}`).
 pub trait Backend {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String>;
+    fn call_batch(&mut self, params: Value) -> Result<Value, BatchCallError> {
+        self.call("engine.batch", params).map_err(|e| {
+            if e.starts_with(NOT_RUNNING)
+                || e.starts_with(STILL_RUNNING)
+                || e.contains(REFUSED_UNRUN)
+                || e.starts_with(solidcraft_control::NOT_RUN)
+                || e.starts_with("cancelled:")
+                || e.starts_with("stopped:")
+                || e.starts_with("unknown method")
+                || e.starts_with("engine.batch unavailable")
+                || solidcraft_engine::panels::commands::structured_error(&e).is_some()
+            {
+                BatchCallError::AppRefused(e)
+            } else {
+                BatchCallError::Transport(e)
+            }
+        })
+    }
     /// When this backend can switch between sessions, select one for the entire batch.
     fn batch_backend(&mut self) -> Option<&mut dyn Backend> {
         None
@@ -51,6 +102,11 @@ pub trait Backend {
     /// capabilities before sending this optional command; an older app gets no lookup.
     fn supports_plugin_tools(&mut self) -> bool {
         false
+    }
+    /// Whether model renders can include body labels. Bridged apps advertise this capability
+    /// so older renderers cannot silently write an unlabelled picture to the requested path.
+    fn supports_body_labels(&mut self) -> Result<bool, String> {
+        Ok(true)
     }
     /// True when a real window is attached (`ui.screenshot` can capture it).
     fn has_ui(&self) -> bool;
@@ -100,6 +156,20 @@ pub trait Backend {
     fn design_state(&mut self) -> Option<DesignState> {
         None
     }
+    /// The design as it is now, for a step's `delta`, worked out in the session itself
+    /// (`solidcraft_engine::step_delta`). `None`: the design is elsewhere (a bridged app), and
+    /// the delta reads it through the control channel instead.
+    fn step_state(&mut self) -> Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>> {
+        None
+    }
+    /// Open a push subscription stream that delivers [`ChangeEvent`]s to `on_event` whenever the
+    /// active design changes externally, avoiding periodic `document.revision` polling.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn subscribe_changes(&mut self, _on_event: Box<dyn FnMut(ChangeEvent) + Send>) -> SubscribeOutcome {
+        SubscribeOutcome::Unsupported
+    }
+    /// Close any open control connection held by this backend when the MCP session ends (#32652).
+    fn disconnect(&mut self) {}
 }
 
 /// How a tool error starts when a request is still running in the app after the wait: the
@@ -116,17 +186,25 @@ pub use remote::{Auto, Remote};
 /// `batch` uses it to tell "never sent" from "sent, reply lost".
 pub(crate) const NOT_RUNNING: &str = "no SolidCraft app is listening at";
 
+pub(crate) const BODY_LABELS_NOT_ADVERTISED: &str = "screenshot: the connected app does not advertise body labels; update it and try again";
+
 /// What a call refused at the app's connection limit says (#10967): the app ran nothing, so
 /// `batch` says that, not that the steps may have run.
 pub(crate) const REFUSED_UNRUN: &str = "refused this call without running it";
 
-/// An in-process headless session (no window); renders with the CPU rasterizer.
+/// An in-process headless session (no window). Its pictures of the model (`ui.render`, which the
+/// `screenshot` tool uses) are drawn by the renderer the host installs ([`solidcraft_engine::capture`]):
+/// `solidcraft-cli mcp` draws them on a GPU (a software GPU driver where there is no GPU), with the
+/// CPU rasterizer as the last resort.
 pub struct Headless {
     pub session: Session,
     /// Orientation for renders; the camera is refitted to the model every time.
     pub view: StandardView,
     /// Application layout persists across calls, outside Session/document undo.
     pub panels: solidcraft_engine::panels::PanelResult<solidcraft_engine::panels::commands::InMemoryPanelBackend>,
+    /// The design as the last step's `delta` left it ([`Backend::step_state`]): the next one
+    /// measures only the bodies that are not the very same as there.
+    last_step: Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>>,
 }
 
 impl Default for Headless {
@@ -145,7 +223,7 @@ impl Headless {
             }
             Err(e) => session.log.push(format!("image host unavailable: {e}")),
         }
-        Headless { session, view: StandardView::Iso, panels: solidcraft_engine::panels::commands::InMemoryPanelBackend::empty() }
+        Headless { session, view: StandardView::Iso, panels: solidcraft_engine::panels::commands::InMemoryPanelBackend::empty(), last_step: None }
     }
     pub fn with_panels(mut self, panels: solidcraft_engine::panels::commands::InMemoryPanelBackend) -> Self {
         self.panels = Ok(panels);
@@ -184,9 +262,7 @@ impl Headless {
         let failing_before = solidcraft_engine::batch_failing::Before::read(&self.session);
         let mut results = Vec::new();
         for (i, step) in steps.iter().enumerate() {
-            let empty = json!({});
-            let params = step.get("params").filter(|p| !p.is_null()).unwrap_or(&empty);
-            let result = step_command(step).ok_or_else(|| "missing command".to_string()).and_then(|id| self.execute_command(id, params));
+            let result = step_command(step).ok_or_else(|| "missing command".to_string()).and_then(|id| self.execute_command(id, &call_params(step)?));
             match result {
                 Ok(result) => results.push(result),
                 Err(error) if method == "engine.batch" => return Ok(commands::sequential_failure(i, step_command(step), error, results)),
@@ -205,6 +281,13 @@ fn step_command(step: &Value) -> Option<&str> {
     step.get("command").or_else(|| step.get("id")).and_then(Value::as_str)
 }
 
+/// A call's or step's `params` as its command takes them: none is an empty object, and text or a
+/// list is refused, as a script step's is.
+fn call_params(step: &Value) -> Result<Value, String> {
+    let params = solidcraft_engine::step_params(step).map_err(|e| e.to_string())?;
+    Ok(if params.is_null() { json!({}) } else { params })
+}
+
 fn dim(p: &Value, k: &str, default: f64) -> u32 {
     p.get(k).and_then(Value::as_f64).filter(|x| x.is_finite()).unwrap_or(default).clamp(16.0, 4096.0) as u32
 }
@@ -212,8 +295,7 @@ fn dim(p: &Value, k: &str, default: f64) -> u32 {
 impl Headless {
     fn call_at_current_level(&mut self, method: &str, p: Value) -> Result<Value, String> {
         if matches!(method, "engine.execute" | "command") && step_command(&p).is_some_and(solidcraft_engine::panels::commands::is_command) {
-            let empty = json!({});
-            return self.execute_command(step_command(&p).unwrap_or_default(), p.get("params").filter(|p| !p.is_null()).unwrap_or(&empty));
+            return self.execute_command(step_command(&p).unwrap_or_default(), &call_params(&p)?);
         }
         if matches!(method, "engine.script" | "engine.batch")
             && let Some(steps) = p
@@ -228,8 +310,7 @@ impl Headless {
         match method {
             "engine.execute" | "command" => {
                 let id = str_p("command").ok_or("missing `command`")?;
-                let params = p.get("params").cloned().filter(|v| !v.is_null()).unwrap_or(json!({}));
-                s.execute(id, &params).map_err(|e| e.to_string())
+                s.execute(id, &call_params(&p)?).map_err(|e| e.to_string())
             }
             "engine.script" => s.run_script(&p).map(Value::from).map_err(|e| e.to_string()),
             "engine.commands" => s.execute("engine.commands", &json!({})).map_err(|e| e.to_string()),
@@ -237,7 +318,7 @@ impl Headless {
             "document.revision" => s.execute("document.revision", &p).map_err(|e| e.to_string()),
             "document.selection" => Ok(json!({"selection": solidcraft_engine::selection_context::selection_reply(s)})),
             "ui.help" if p.get("item").is_none_or(Value::is_null) => {
-                Ok(json!({"version": env!("CARGO_PKG_VERSION"), "commit": solidcraft_engine::io::SOURCE_COMMIT}))
+                Ok(json!({"version": env!("CARGO_PKG_VERSION"), "commit": solidcraft_engine::io::source_commit()}))
             }
             "ui.view" => {
                 let v = str_p("view").unwrap_or("home");
@@ -257,6 +338,11 @@ impl Headless {
                 Ok(json!({"view": self.view}))
             }
             "ui.render" => {
+                let labels = match p.get("labels").filter(|v| !v.is_null()) {
+                    Some(v) if v.as_str() == Some("bodies") => true,
+                    Some(_) => return Err("ui.render: `labels` must be \"bodies\"".into()),
+                    None => false,
+                };
                 let (w, h) = (dim(&p, "width", 1280.0), dim(&p, "height", 800.0));
                 // The camera `view.apply` chose, else the standard view framing the model.
                 let cam = match s.camera {
@@ -273,18 +359,28 @@ impl Headless {
                 let path = str_p("path").ok_or("missing `path`")?;
                 // A path outside the agent's folders is refused before anything is drawn.
                 solidcraft_engine::io::vfs::check(path).map_err(|e| format!("{path}: {e}"))?;
-                let scene = solidcraft_engine::view::scene_with_guides(s, &cam, &s.section, guides).map_err(|e| e.to_string())?;
+                let mut scene = solidcraft_engine::view::scene_with_guides(s, &cam, &s.section, guides).map_err(|e| e.to_string())?;
                 // Drawn on the GPU by the renderer the host installed (`solidcraft-cli mcp`).
-                let png = solidcraft_engine::capture::png(&scene, &cam, w, h)?;
+                use solidcraft_engine::capture;
+                let (png, labels) = if labels {
+                    let (png, labels) = capture::png_with_body_labels(s, &mut scene, &cam, w, h, false)?;
+                    (png, Some(labels))
+                } else {
+                    (capture::png(&scene, &cam, w, h)?, None)
+                };
                 solidcraft_engine::io::vfs::write(path, &png.bytes).map_err(|e| format!("{path}: {e}"))?;
-                Ok(json!({
+                let mut reply = json!({
                     "path": path,
                     "bytes": png.bytes.len(),
                     "width": w,
                     "height": h,
                     "renderer": png.renderer,
-                    "warning": solidcraft_engine::capture::warning(png.renderer),
-                }))
+                    "warning": capture::warning(png.renderer),
+                });
+                if let Some(labels) = labels {
+                    labels.write_to(&mut reply);
+                }
+                Ok(reply)
             }
             "ui.screenshot" => Err("no window in headless mode; use ui.render".into()),
             // Calls run here one at a time: none is running while this one is asked, and nothing
@@ -296,11 +392,24 @@ impl Headless {
         }
     }
 }
-impl Backend for Headless {
-    fn supports_plugin_tools(&mut self) -> bool {
-        true
-    }
-    fn call(&mut self, method: &str, p: Value) -> Result<Value, String> {
+impl Headless {
+    fn call_headless(&mut self, method: &str, p: Value) -> Result<Value, String> {
+        if let Some(doc) = p.get("document").filter(|v| !v.is_null()) {
+            let matches_self = match doc {
+                Value::String(s) => {
+                    let s = s.trim();
+                    !s.is_empty()
+                        && (s == self.session.document_id
+                            || s == self.session.doc.name
+                            // The same file however its path is spelled, as the desktop app finds a tab.
+                            || self.session.path.as_deref().is_some_and(|p| solidcraft_engine::io::vfs::same_file(p, s)))
+                }
+                _ => false,
+            };
+            if !matches_self {
+                return Err("targeting another design via `document` requires the SolidCraft desktop app with open tabs".into());
+            }
+        }
         let own = self.session.param_check;
         if matches!(method, "engine.execute" | "command" | "engine.batch" | "engine.script")
             && let Some(value) = p.get("param_check")
@@ -310,6 +419,17 @@ impl Backend for Headless {
         let reply = self.call_at_current_level(method, p);
         self.session.param_check = own;
         reply
+    }
+}
+impl Backend for Headless {
+    fn supports_plugin_tools(&mut self) -> bool {
+        true
+    }
+    fn call(&mut self, method: &str, p: Value) -> Result<Value, String> {
+        self.call_headless(method, p)
+    }
+    fn call_batch(&mut self, params: Value) -> Result<Value, BatchCallError> {
+        self.call_headless("engine.batch", params).map_err(BatchCallError::AppRefused)
     }
     fn has_ui(&self) -> bool {
         false
@@ -322,6 +442,11 @@ impl Backend for Headless {
     }
     fn in_process(&self) -> bool {
         true
+    }
+    fn step_state(&mut self) -> Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>> {
+        let now = std::sync::Arc::new(solidcraft_engine::step_delta::StepState::take(&self.session, self.last_step.as_deref()));
+        self.last_step = Some(now.clone());
+        Some(now)
     }
     fn param_check(&self) -> ParamCheck {
         self.session.param_check

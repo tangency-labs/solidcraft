@@ -311,6 +311,7 @@ fn run_importer<R>(
             forms: Vec::new(),
             form_source: None,
             messages: Vec::new(),
+            usage: None,
             user_data: None,
         };
         // The guest's stack is on this thread's: run it on a thread with room for the stack the
@@ -338,7 +339,7 @@ fn run_importer<R>(
         // Keep settings staged while the caller validates the output. Any early return drops the
         // private host and its pending settings without publishing them.
         let (mut host, imported) = result?;
-        let imported = imported?;
+        let imported = imported.map_err(|error| super::messages::with_log(error, std::mem::take(&mut host.messages)))?;
         if solidcraft_doc::progress::cancelled() {
             return Err(HostError::Cancelled.into());
         }
@@ -526,6 +527,7 @@ pub fn import_dialog(
             forms: Vec::new(),
             form_source: None,
             messages: Vec::new(),
+            usage: None,
             user_data: None,
         };
         let request = craft_plugin_wasm::ImportRequest { path: PathBuf::from(path), input_folder: false };

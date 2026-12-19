@@ -7,8 +7,11 @@ use serde_json::Value;
 use solidcraft_theme::Tokens;
 use std::sync::Arc;
 
+#[path = "menu_grid.rs"]
+mod grid;
 #[path = "menu_popup.rs"]
 mod popup;
+pub use grid::GridPin;
 pub use popup::{MenuAnchor, MenuOutput, place};
 
 /// The picture on an [`Item`]: a name in the kit's icon set, or a host's own picture. An item
@@ -112,6 +115,22 @@ pub struct MenuNumber {
     pub suffix: String,
 }
 
+/// An action bound to the module instance that supplied the displayed menu row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuActivation {
+    pub node: solidcraft_ui_intent::NodeId,
+    pub instance: solidcraft_ui_intent::InstanceEpoch,
+}
+
+impl MenuActivation {
+    pub fn post(&self, sink: &solidcraft_ui_intent::IntentSink) {
+        use solidcraft_ui_intent::{Act, Intent, Phase};
+        if let Err(error) = sink.post(Intent { node: self.node.clone(), instance: self.instance.clone(), act: Act::Activate, phase: Phase::Commit }) {
+            log::warn!("Menu action {}: {error}", self.node);
+        }
+    }
+}
+
 /// One menu entry: a command id (run with `params` when given, else started like a toolbar
 /// click) or a `ui.*` action. `-` is a separator, `#…` a section heading.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -154,6 +173,8 @@ pub struct Item {
     pub detail: Option<Box<ItemDetail>>,
     #[serde(skip)]
     pub widget_id: Option<egui::Id>,
+    #[serde(skip)]
+    pub activation: Option<Arc<MenuActivation>>,
 }
 
 /// What makes an [`Item`] a large row, as the workspace menu draws its workspaces: the icon on a
@@ -198,6 +219,7 @@ impl Default for Item {
             lazy_children: false,
             detail: None,
             widget_id: None,
+            activation: None,
         }
     }
 }
@@ -510,6 +532,19 @@ impl Menu {
     pub fn heading(ui: &mut Ui, label: &str) {
         let t = Tokens::get();
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.space_24), Sense::hover());
+        let galley = ui.painter().layout_job(Self::heading_job(label));
+        ui.painter().galley(pos2(r.left() + t.space_8, r.center().y - galley.size().y / 2.0), galley, t.form_dim);
+    }
+
+    /// The width a [`Menu::heading`] of `label` takes, with its inset on both sides. A list under
+    /// such headings is made at least this wide, so that no heading runs past the list's edge.
+    pub fn heading_width(ui: &Ui, label: &str) -> f32 {
+        ui.painter().layout_job(Self::heading_job(label)).size().x + 2.0 * Tokens::get().space_8
+    }
+
+    /// A [`Menu::heading`]'s text: translated, in capitals, tracked as a section's.
+    pub(super) fn heading_job(label: &str) -> egui::text::LayoutJob {
+        let t = Tokens::get();
         let mut job = egui::text::LayoutJob::simple_singleline(
             solidcraft_ui_text::tr_label(label).to_uppercase(),
             crate::type_face::semibold(t.font_small),
@@ -518,8 +553,7 @@ impl Menu {
         for section in &mut job.sections {
             section.format.extra_letter_spacing = t.font_small * t.font_section_tracking;
         }
-        let galley = ui.painter().layout_job(job);
-        ui.painter().galley(pos2(r.left() + t.space_8, r.center().y - galley.size().y / 2.0), galley, t.form_dim);
+        job
     }
 
     /// Bounded keyboard navigation skips disabled entries and structural rows.

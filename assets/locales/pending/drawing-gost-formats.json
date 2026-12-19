@@ -1,0 +1,29 @@
+{
+  "ar": {
+    "ui.drawing_panel.gost_extended": "مقاسات ГОСТ الإضافية"
+  },
+  "de": {
+    "ui.drawing_panel.gost_extended": "Zusätzliche GOST-Formate"
+  },
+  "en": {
+    "ui.drawing_panel.gost_extended": "Additional GOST sizes"
+  },
+  "he": {
+    "ui.drawing_panel.gost_extended": "מידות GOST נוספות"
+  },
+  "ja": {
+    "ui.drawing_panel.gost_extended": "GOST 追加用紙サイズ"
+  },
+  "ko": {
+    "ui.drawing_panel.gost_extended": "추가 GOST 용지 크기"
+  },
+  "ru": {
+    "ui.drawing_panel.gost_extended": "Дополнительные форматы ГОСТ"
+  },
+  "vi": {
+    "ui.drawing_panel.gost_extended": "Khổ giấy GOST bổ sung"
+  },
+  "zh": {
+    "ui.drawing_panel.gost_extended": "GOST 附加纸张规格"
+  }
+}

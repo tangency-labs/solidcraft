@@ -1,6 +1,7 @@
 //! Components as frames (regression cases for user bug #4): picks, sketches and bodies on
 //! moved components and pasted instances.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use solidcraft_derive::json;
@@ -76,6 +77,51 @@ fn extrude_in_a_moved_component_from_a_root_sketch() {
     assert!(near(b.min.x, 0.0) && near(b.max.x, 40.0) && near(b.min.y, -5.0) && near(b.max.y, 7.0), "{b:?}");
     let v = run(&mut s, "inspect.measure", json!({"bodies": ["Jaw"]}))["total"]["volume_mm3"].as_f64().unwrap();
     assert!(rel(v, 4000.0 + 200.0) < 1e-6, "{v}");
+}
+
+/// A loft in a moved component through a section of another component (#26197): that section
+/// stays where its own component shows it, and only the loft's own section moves with the loft's
+/// component.
+#[test]
+fn loft_in_a_moved_component_keeps_a_section_of_another_component_in_place() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "A", "parent": "root", "grounded": false}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Circ"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.create", json!({"name": "B", "parent": "root"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "offset": 100, "name": "Rect"}));
+    run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [30, 25]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "B", "translate": [-25, 10, 0]}));
+    run(&mut s, "component.activate", json!({"component": "B"}));
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Rect"}, {"sketch": "Circ"}], "body_name": "Duct"}));
+    let b = s.world_state().unwrap().body("Duct").unwrap().mesh().bounds();
+    let near = |a: f64, e: f64| (a - e).abs() < 1e-6;
+    assert!(near(b.min.x, 0.0) && near(b.max.x, 75.0), "the circle stays at x 0, the rectangle moves to x 75: {b:?}");
+    // Moving A afterwards takes its section along.
+    run(&mut s, "occurrence.move", json!({"occurrence": "A", "translate": [0, 0, 10]}));
+    let b = s.world_state().unwrap().body("Duct").unwrap().mesh().bounds();
+    assert!(near(b.min.x, 0.0) && near(b.max.x, 75.0) && near(b.max.z, 30.0), "the circle follows A up: {b:?}");
+
+    // A loft to a point of another component: the apex is where that component shows it.
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "A", "parent": "root", "grounded": false}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 30, "name": "Top"}));
+    run(&mut s, "sketch.point", json!({"point": [0, 0], "id": "apex"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.create", json!({"name": "B", "parent": "root"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "B", "translate": [40, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "B"}));
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Base"}, {"sketch": "Top", "point": "apex"}], "body_name": "Spire"}));
+    let b = s.world_state().unwrap().body("Spire").unwrap().mesh().bounds();
+    assert!(near(b.min.x, 0.0) && near(b.max.x, 50.0) && near(b.max.z, 30.0), "the apex stays at the origin: {b:?}");
+    run(&mut s, "occurrence.move", json!({"occurrence": "A", "translate": [0, 0, 10]}));
+    let b = s.world_state().unwrap().body("Spire").unwrap().mesh().bounds();
+    assert!(near(b.max.z, 40.0), "the apex follows A up: {b:?}");
 }
 
 /// To Object in a moved component: the picked face is a world point, kept in the feature's own
@@ -215,7 +261,7 @@ fn revolve_to_a_cylinder_in_another_moved_component() {
     run(&mut s, "sketch.create", json!({"name": "Profile", "plane": "XZ"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 0], "p1": [15, 5]}));
     run(&mut s, "sketch.finish", json!({}));
-    let (c, sn) = ((PI / 4.0).cos(), (PI / 4.0).sin());
+    let (c, sn) = ((PI / 4.0).det_cos(), (PI / 4.0).det_sin());
     // The post's side nearest the profile: its axis plus 4 mm turned the same way.
     let to = [14.0 * sn + 4.0 * c, 14.0 * c - 4.0 * sn, 2.0];
     run(
@@ -229,7 +275,7 @@ fn revolve_to_a_cylinder_in_another_moved_component() {
     let overlap = solidcraft_kernel::boolean(arc, post, solidcraft_kernel::BoolOp::Intersect).unwrap();
     assert!(overlap.is_none_or(|b| solidcraft_kernel::measure(&b).unwrap().volume < 1e-3), "the arc runs into the post");
     // Past the picked point's angle (29°) on the inner side, where the post leaves room.
-    let at = |r: f64, deg: f64| Vec3::new(r * deg.to_radians().cos(), r * deg.to_radians().sin(), -2.5);
+    let at = |r: f64, deg: f64| Vec3::new(r * deg.to_radians().det_cos(), r * deg.to_radians().det_sin(), -2.5);
     assert_eq!(arc.classify_point(at(10.2, 35.0)).unwrap(), solidcraft_kernel::PointClass::Inside, "the arc is not cut back to the post's surface");
 }
 
@@ -338,6 +384,29 @@ fn sweep_from_root_sketches_keeps_the_captured_position_of_its_component() {
     let near = |a: f64, e: f64| (a - e).abs() < 1e-5;
     let b = s.world_state().unwrap().body("Tube").unwrap().mesh().bounds();
     assert!(near(b.min.x, 38.0) && near(b.max.x, 42.0), "the swept body must keep the captured position: {b:?}");
+}
+
+/// A pipe in a component, along a path of the root, is built where the path is shown. When the
+/// component is moved and the move is captured, the pipe moves with it, as a sweep along the same
+/// path does (#27764), also after the design is saved and reopened.
+#[test]
+fn pipe_from_a_root_path_moves_with_its_component() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, -40]], "ids": ["down"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let made = run(&mut s, "component.create", json!({"name": "Rail", "activate": true}));
+    let occurrence = made["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.pipe", json!({"path_sketch": "Path", "path": ["down"], "diameter": 4, "operation": "new"}));
+    let near = |a: f64, e: f64| (a - e).abs() < 1e-5;
+    let b = s.world_state().unwrap().body("Body1").unwrap().mesh().bounds();
+    assert!(near(b.min.x, -2.0) && near(b.max.x, 2.0), "the pipe is built on its path: {b:?}");
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [50, 0, 0], "capture": true, "move_grounded": true}));
+    let b = s.world_state().unwrap().body("Body1").unwrap().mesh().bounds();
+    assert!(near(b.min.x, 48.0) && near(b.max.x, 52.0), "the pipe must move with its component: {b:?}");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let b = reopened.world_state().unwrap().body("Body1").unwrap().mesh().bounds();
+    assert!(near(b.min.x, 48.0) && near(b.max.x, 52.0), "the reopened pipe stays with its component: {b:?}");
 }
 
 /// An extrude in a child component from a shared root sketch captures the relative sketch frame
@@ -598,4 +667,77 @@ fn primitive_axis_letter_and_vector_agree_in_turned_component() {
             && near(cone_letter.max.z, cone_vector.max.z),
         "cone letter axis {cone_letter:?} must match vector axis {cone_vector:?}"
     );
+}
+
+/// #31231: an Extrude From a face whose name two bodies share follows that face when an earlier
+/// height changes, rather than ask for it to be picked again.
+#[test]
+fn extrude_from_a_face_two_bodies_name_follows_it_when_its_height_changes() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "10"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.center", json!({"center": [-20, 0], "corner": [-10, 5]}));
+    run(&mut s, "sketch.rectangle.center", json!({"center": [20, 0], "corner": [30, 5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "h", "operation": "new"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [-20, 0], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "5", "operation": "join", "from": [-20, 0, 10]}));
+    let top = |s: &Session| s.model.state().bodies.iter().map(|b| b.mesh().bounds().max.z).fold(f64::MIN, f64::max);
+    assert!((top(&s) - 15.0).abs() < 1e-6);
+    for height in [14.0, 8.0] {
+        run(&mut s, "parameters.change", json!({"name": "h", "expression": height.to_string()}));
+        assert!((top(&s) - (height + 5.0)).abs() < 1e-6, "top {} at h {height}", top(&s));
+    }
+}
+
+/// A plane name the design does not have is refused as such on a moved part too, not as a plane
+/// that the part's placement keeps from being used.
+#[test]
+fn a_missing_plane_name_is_refused_as_missing_on_a_moved_part() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "B"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [100, 0, 0]}));
+    for (command, params) in [
+        ("solid.split_body", json!({"body": "B", "plane": "Nope"})),
+        ("solid.draft", json!({"faces": [[140, 15, 10]], "angle": 5, "neutral": "Nope"})),
+    ] {
+        let why = s.execute(command, &params).unwrap_err().to_string();
+        assert!(why.contains("no plane `Nope`"), "{command}: {why}");
+    }
+}
+
+/// Edit Feature as a command (an agent's `timeline.redefine`) with the pick where it is shown, on
+/// a part moved 100 mm along x with the root active. The feature has removed its own pick from
+/// the finished model (a shell's opened face, a hole's mouth), so it is read on the model the
+/// edit builds on: a 40 × 30 × 20 box shelled 2 then 3 mm, and drilled 5 mm wide, 5 then 6 deep.
+#[test]
+fn redefine_reads_a_pick_its_own_feature_removed() {
+    for (command, params, edited, want) in [
+        (
+            "solid.shell",
+            json!({"faces": [[120, 15, 20]], "thickness": 2}),
+            json!({"faces": [[120, 15, 20]], "thickness": 3}),
+            24000.0 - 34.0 * 24.0 * 17.0,
+        ),
+        (
+            "solid.hole",
+            json!({"position": [120, 15, 20], "diameter": 5, "depth": 5, "tip_angle": 180}),
+            json!({"position": [120, 15, 20], "diameter": 5, "depth": 6, "tip_angle": 180}),
+            24000.0 - PI * 2.5 * 2.5 * 6.0,
+        ),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "B"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [100, 0, 0]}));
+        let made = run(&mut s, command, params);
+        run(&mut s, "timeline.redefine", json!({"feature": made["feature"], "command": command, "params": edited}));
+        let got = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((got - want).abs() < 1e-3, "{command}: {got}, want {want}");
+    }
 }

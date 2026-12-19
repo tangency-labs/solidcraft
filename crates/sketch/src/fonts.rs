@@ -35,11 +35,11 @@ fn too_long(name: &str) -> bool {
     name.len() > if is_path(name) { MAX_FONT_PATH } else { MAX_FONT_NAME }
 }
 
-/// Asked before a font file named by its path is read. A design names such files, and an
+/// Asked before any font candidate is probed or read. A design names such files, and an
 /// agent's folders (`vfs::PathScope`) live above this crate; the first check set stays.
 static FILE_CHECK: OnceLock<fn(&Path) -> std::result::Result<(), String>> = OnceLock::new();
 
-/// Set the check [`font_data`] runs on a font file's path before reading it.
+/// Set the check run on font paths before probing or reading them.
 pub fn set_font_file_check(check: fn(&Path) -> std::result::Result<(), String>) {
     let _ = FILE_CHECK.set(check);
 }
@@ -126,7 +126,8 @@ pub fn font_data_styled(name: Option<&str>, bold: bool, italic: bool) -> Result<
 fn font_data_styled_in(name: Option<&str>, bold: bool, italic: bool, dirs: impl Fn() -> Vec<PathBuf>) -> Result<(FontData, bool)> {
     let trimmed = name.map(str::trim).unwrap_or("");
     // An explicit request for the built-in family's bold style can use the
-    // installed family. Keep unstyled and unnamed text on the embedded font.
+    // installed family. Keep unstyled and unnamed text on the embedded font, so
+    // a design builds the same on every machine.
     if bold
         && !trimmed.is_empty()
         && normalize(trimmed) == normalize(DEFAULT_FONT_FAMILY)
@@ -177,11 +178,31 @@ fn font_data_styled_in(name: Option<&str>, bold: bool, italic: bool, dirs: impl 
     Ok((data, italic && !face_italic))
 }
 
+/// Why a saved text's requested face could not be loaded and what would replace it.
+#[derive(Debug)]
+pub struct SavedFontNote {
+    pub(crate) reason: String,
+    pub(crate) substitution: String,
+}
+
+impl SavedFontNote {
+    /// The original lookup failure, independent of what happens to the outlines.
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+}
+
+impl std::fmt::Display for SavedFontNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.reason, self.substitution)
+    }
+}
+
 /// The face a saved text is set in (#19230). A saved design is not a choice of font: when this
 /// computer lacks the text's font, or its bold face, the text is not lost but set in what is here
 /// (the regular face of its font, else the built-in font in the text's slant) and the note says
 /// so. The text keeps the font it names, so it is set in it again where that font is installed.
-pub fn font_data_saved(name: Option<&str>, bold: bool, italic: bool) -> Result<((FontData, bool), Option<String>)> {
+pub fn font_data_saved(name: Option<&str>, bold: bool, italic: bool) -> Result<((FontData, bool), Option<SavedFontNote>)> {
     let first = match font_data_styled(name, bold, italic) {
         Ok(found) => return Ok((found, None)),
         Err(e) => e,
@@ -190,15 +211,17 @@ pub fn font_data_saved(name: Option<&str>, bold: bool, italic: bool) -> Result<(
     let builtin = trimmed.is_empty() || normalize(trimmed) == normalize(DEFAULT_FONT_FAMILY);
     let which = if builtin { "the built-in font".to_string() } else { format!("the font `{trimmed}`") };
     if bold && let Ok(regular) = font_data_styled(name, false, italic) {
-        return Ok((regular, Some(format!("{which} has no bold face here: the text is set in its regular face"))));
+        let note = SavedFontNote { reason: format!("{which} has no bold face here"), substitution: "the text is set in its regular face".into() };
+        return Ok((regular, Some(note)));
     }
     let fallback = font_data_styled(None, false, italic)?;
-    Ok((fallback, Some(format!("{first}; the text is set in the built-in font until {which} is installed"))))
+    let note = SavedFontNote { reason: first.to_string(), substitution: format!("the text is set in the built-in font until {which} is installed") };
+    Ok((fallback, Some(note)))
 }
 
 /// Bold on a variable face's weight axis: 700 (the weight fonts name Bold), within the axis, when
 /// the axis reaches past semibold from a lighter default. None for a face with no such axis.
-fn variable_bold(data: &FontData) -> Option<f32> {
+pub(crate) fn variable_bold(data: &FontData) -> Option<f32> {
     let face = ttf_parser::Face::parse(data.bytes(), data.index).ok()?;
     let axis = face.variation_axes().into_iter().find(|axis| axis.tag == ttf_parser::Tag::from_bytes(b"wght"))?;
     (axis.def_value < 600.0 && axis.max_value >= 600.0).then(|| 700_f32.clamp(axis.min_value, axis.max_value))
@@ -216,37 +239,211 @@ pub fn find_style_in(dirs: &[PathBuf], name: &str, bold: bool, italic: bool) -> 
     if want.is_empty() {
         return Ok(None);
     }
-    let files = font_files(dirs);
+    let key = lookup_key(dirs, &want, bold, italic);
+    let open = |(path, index, face_bold, face_italic): FoundFace, stamp: Option<FileStamp>| {
+        let bytes = read_font_stamped(&path, stamp).map_err(|e| SketchError::Invalid(format!("font file `{}`: {e}", path.display())))?;
+        Ok::<_, SketchError>((FontData { bytes: FontBytes::File(path, bytes), index, weight: None }, face_bold, face_italic))
+    };
+    if let Some((kept, stamp)) = kept_lookup(&key) {
+        let Some(face) = kept else { return Ok(None) };
+        if let Ok(opened) = open(face, stamp) {
+            return Ok(Some(opened));
+        }
+        // A kept file this thread may not read, or that went: searched again.
+        if let Ok(mut l) = lookups().lock() {
+            l.remove(&key);
+        }
+    }
+    let search = search_style(dirs, &want, bold, italic);
+    keep_lookup(key, &search);
+    search.found.map(|face| open(face, None)).transpose()
+}
+
+/// A face found by a search: its file, its index in the file, whether it is bold, whether italic.
+type FoundFace = (PathBuf, u32, bool, bool);
+
+/// The folders (hashed), the name and the style a search was made for.
+type LookupKey = (u64, String, bool, bool);
+
+fn lookup_key(dirs: &[PathBuf], want: &str, bold: bool, italic: bool) -> LookupKey {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    // The text of each path, not its components: there can be hundreds of registered files.
+    dirs.len().hash(&mut hasher);
+    for dir in dirs {
+        dir.as_os_str().hash(&mut hasher);
+    }
+    (hasher.finish(), want.to_string(), bold, italic)
+}
+
+/// A search answer and what it was found from: the stamps, then, of every folder the search walked,
+/// of the font file it chose and of each file it could not take names from.
+struct KeptLookup {
+    found: Option<FoundFace>,
+    seen: Vec<(PathBuf, Option<FileStamp>)>,
+    /// When `seen` was last compared with the disk.
+    checked: std::time::Instant,
+    /// An answer that found nothing is trusted only briefly: a font file replaced in place by
+    /// another changes no folder's stamp.
+    until: Option<std::time::Instant>,
+}
+
+/// Searches kept at most (a drawing names a few fonts); the table is emptied when it is full.
+const MAX_KEPT_LOOKUPS: usize = 256;
+
+/// How long after the stamps were last compared with the disk a kept answer is used without
+/// comparing them again: the hundreds of texts of one rebuild ask within a few milliseconds.
+#[cfg(not(test))]
+const RECHECK_MS: u64 = 100;
+
+#[cfg(test)]
+thread_local! {
+    /// [`RECHECK_MS`] in effect on this thread: none by default in tests (they change folders at
+    /// once and expect to see it).
+    static RECHECK_TEST_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Sets the window of this thread (tests only).
+#[cfg(test)]
+pub(crate) fn set_recheck_ms(ms: u64) {
+    RECHECK_TEST_MS.with(|c| c.set(ms));
+}
+
+fn recheck_window() -> std::time::Duration {
+    #[cfg(test)]
+    return std::time::Duration::from_millis(RECHECK_TEST_MS.with(|c| c.get()));
+    #[cfg(not(test))]
+    std::time::Duration::from_millis(RECHECK_MS)
+}
+
+/// How long a search that found nothing is trusted.
+const MISS_LIFETIME: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A stamp is not trusted until its file has stayed as it is for this long: a file changed twice
+/// within the clock's tick has the same stamp both times. (FAT, exFAT and some network shares
+/// keep modification times to 2 s; a change within that of the earlier one can go unseen there.)
+#[cfg(not(test))]
+const SETTLED: std::time::Duration = std::time::Duration::from_secs(1);
+#[cfg(test)]
+const SETTLED: std::time::Duration = std::time::Duration::from_millis(100);
+
+fn lookups() -> &'static Mutex<HashMap<LookupKey, KeptLookup>> {
+    static LOOKUPS: OnceLock<Mutex<HashMap<LookupKey, KeptLookup>>> = OnceLock::new();
+    LOOKUPS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The answer of an earlier search for `key` (`Some(None)`: it found nothing) while every folder it
+/// walked and the font file it chose are as they were: a font installed or removed changes its
+/// folder's stamp, one written again its own. Costs a stat per folder and per chosen file, not a
+/// walk of every font. The file check is asked by the read of the chosen file.
+fn kept_lookup(key: &LookupKey) -> Option<(Option<FoundFace>, Option<FileStamp>)> {
+    let (found, seen, until, checked) = {
+        let l = lookups().lock().ok()?;
+        let k = l.get(key)?;
+        (k.found.clone(), k.seen.clone(), k.until, k.checked)
+    };
+    let now = std::time::Instant::now();
+    let stamp_of = |seen: &[(PathBuf, Option<FileStamp>)]| {
+        let chosen = &found.as_ref()?.0;
+        seen.iter().find(|(p, _)| p == chosen).and_then(|(_, stamp)| *stamp)
+    };
+    if until.is_none_or(|u| now <= u) && now.duration_since(checked) < recheck_window() {
+        return Some((found.clone(), stamp_of(&seen)));
+    }
+    let now_seen: Vec<(PathBuf, Option<FileStamp>)> = seen.iter().map(|(path, _)| (path.clone(), file_stamp(path))).collect();
+    if until.is_some_and(|u| now > u) || now_seen != seen {
+        if let Ok(mut l) = lookups().lock() {
+            l.remove(key);
+        }
+        return None;
+    }
+    if let Ok(mut l) = lookups().lock()
+        && let Some(k) = l.get_mut(key)
+    {
+        k.checked = now;
+    }
+    Some((found.clone(), stamp_of(&now_seen)))
+}
+
+/// Keeps what `search` found, unless it can not be trusted later: the file check refused a file or a
+/// font could not be read (the answer depends on who asks, or on a file still being copied), or a
+/// stamp is too fresh to tell a later change from this one. The stamps are those taken before each
+/// folder was listed and each font read, so a change made during a long walk is seen by the next lookup.
+fn keep_lookup(key: LookupKey, search: &Search) {
+    if search.uncertain {
+        return;
+    }
+    let now = std::time::SystemTime::now();
+    for (_, stamp) in &search.stamped {
+        if let Some((_, modified)) = stamp
+            && !modified.is_some_and(|m| now.duration_since(m).is_ok_and(|age| age >= SETTLED))
+        {
+            return;
+        }
+    }
+    let until = search.found.is_none().then(|| std::time::Instant::now() + MISS_LIFETIME);
+    if let Ok(mut l) = lookups().lock() {
+        if l.len() >= MAX_KEPT_LOOKUPS && !l.contains_key(&key) {
+            l.clear();
+        }
+        l.insert(key, KeptLookup { found: search.found.clone(), seen: search.stamped.clone(), checked: search.started, until });
+    }
+}
+
+/// What a walk of the font folders found for a name.
+struct Search {
+    found: Option<FoundFace>,
+    /// When the walk began: the stamps date from then, not from its end.
+    started: std::time::Instant,
+    /// What the answer depends on, with each stamp as it was before the folder was listed or the
+    /// font read: the folders walked, the font chosen, and the files no name could be taken from
+    /// (not fonts, or still being written).
+    stamped: Vec<(PathBuf, Option<FileStamp>)>,
+    /// The file check refused a file, or a font could not be read.
+    uncertain: bool,
+}
+
+/// The installed face of `want` (a normalized name) nearest to the style, walking `dirs`.
+fn search_style(dirs: &[PathBuf], want: &str, bold: bool, italic: bool) -> Search {
+    let started = std::time::Instant::now();
+    let (mut stamped, mut refused) = (Vec::new(), false);
+    let files = font_files_scan(dirs, check_font_file, Path::is_file, &mut stamped, &mut refused);
     // Files whose name resembles the family come first (arial.ttf for Arial, times.ttf for
     // Times New Roman): most lookups end there without opening every installed font.
     let (likely, rest): (Vec<&PathBuf>, Vec<&PathBuf>) = files.iter().partition(|p| {
         let stem = p.file_stem().map(|s| normalize(&s.to_string_lossy())).unwrap_or_default();
-        stem.len() >= 3 && (stem.contains(&want) || want.contains(&stem))
+        stem.len() >= 3 && (stem.contains(want) || want.contains(&stem))
     });
-    let mut best: Option<(u32, PathBuf, u32, bool, bool)> = None;
+    let mut best: Option<(u32, PathBuf, u32, bool, bool, Option<FileStamp>)> = None;
     for group in [likely, rest] {
         for path in group {
-            for face in face_names(path).iter() {
-                let score = face.score(&want, bold, italic);
+            let Names { faces: names, readable, stamp } = face_names_read(path);
+            if !readable {
+                refused = true;
+            }
+            if names.is_empty() {
+                stamped.push((path.clone(), stamp));
+            }
+            for face in names.iter() {
+                let score = face.score(want, bold, italic);
                 if score > 0 && best.as_ref().is_none_or(|b| score > b.0) {
-                    best = Some((score, path.clone(), face.index, face.bold, face.italic));
+                    best = Some((score, path.clone(), face.index, face.bold, face.italic, stamp));
                 }
             }
             if best.as_ref().is_some_and(|b| b.0 >= FULL_NAME_SCORE) {
                 break;
             }
         }
-        // A regular match cannot satisfy a bold request. Search the other
-        // filenames before falling back to that face (which may be variable).
-        if best.as_ref().is_some_and(|b| !bold || b.3) {
+        // Search other filenames until every requested style is satisfied.
+        if best.as_ref().is_some_and(|b| (!bold || b.3) && (!italic || b.4)) {
             break;
         }
     }
-    if let Some((_, path, index, face_bold, face_italic)) = best {
-        let bytes = read_font(&path).map_err(|e| SketchError::Invalid(format!("font file `{}`: {e}", path.display())))?;
-        return Ok(Some((FontData { bytes: FontBytes::File(path, bytes), index, weight: None }, face_bold, face_italic)));
-    }
-    Ok(None)
+    let found = best.map(|(_, path, index, b, i, stamp)| {
+        stamped.push((path.clone(), stamp));
+        (path, index, b, i)
+    });
+    Search { found, started, stamped, uncertain: refused }
 }
 
 /// The family names of the installed fonts, for choosing one by name: sorted, without repeats
@@ -298,6 +495,9 @@ struct FaceTable {
 /// large font costs a few small reads, not its whole size.
 fn face_tables(path: &Path, tag: &[u8; 4], largest: u32) -> Vec<FaceTable> {
     use std::io::{Read, Seek, SeekFrom};
+    if check_font_file(path).is_err() {
+        return Vec::new();
+    }
     let Ok(mut file) = std::fs::File::open(path) else { return Vec::new() };
     let mut read_at = |offset: u64, len: usize| -> Option<Vec<u8>> {
         file.seek(SeekFrom::Start(offset)).ok()?;
@@ -398,18 +598,54 @@ impl FaceNames {
     }
 }
 
-/// The faces' names of a font file, read once per process (a lookup that finds nothing reads
-/// every installed font once, not on every try).
+/// What a font file read once is kept against: its length and when it last changed. A file
+/// written since (a copy that was still being written when it was read, a font replaced by
+/// another) no longer matches and is read again, as the HDR file cache keys its files.
+type FileStamp = (u64, Option<std::time::SystemTime>);
+
+/// The [`FileStamp`] of the file at `path`; `None` when the disk cannot say (nothing is kept then).
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+/// The faces' names of a font file, read once per process while the file stays the same (a
+/// lookup that finds nothing reads every installed font once, not on every try).
 fn face_names(path: &Path) -> Arc<Vec<FaceNames>> {
-    static NAMES: OnceLock<Mutex<HashMap<PathBuf, Arc<Vec<FaceNames>>>>> = OnceLock::new();
+    face_names_read(path).faces
+}
+
+/// What [`face_names_read`] found out about a file.
+struct Names {
+    faces: Arc<Vec<FaceNames>>,
+    /// The file could be asked about and read (not refused by the check, not unreadable).
+    readable: bool,
+    /// The file's stamp as it was before it was read.
+    stamp: Option<FileStamp>,
+}
+
+/// [`face_names`], and whether the file could be asked about and read: when not, the names are
+/// empty and nothing is kept.
+fn face_names_read(path: &Path) -> Names {
+    if check_font_file(path).is_err() {
+        return Names { faces: Arc::new(Vec::new()), readable: false, stamp: None };
+    }
+    static NAMES: OnceLock<Mutex<HashMap<PathBuf, (FileStamp, Arc<Vec<FaceNames>>)>>> = OnceLock::new();
     let cache = NAMES.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(c) = cache.lock()
-        && let Some(n) = c.get(path)
+    let stamp = file_stamp(path);
+    if let Some(stamp) = stamp
+        && let Ok(c) = cache.lock()
+        && let Some((kept, n)) = c.get(path)
+        && *kept == stamp
     {
-        return n.clone();
+        return Names { faces: n.clone(), readable: true, stamp: Some(stamp) };
     }
     let mut faces = Vec::new();
-    if let Ok(bytes) = read_file(path) {
+    let read = read_file(path);
+    // A file that can't be read now is not kept as nameless: its stamp may be the same when it
+    // can be read again (permission given back), so the next lookup must try it.
+    let readable = read.is_ok();
+    if let Ok(bytes) = read {
         let count = ttf_parser::fonts_in_collection(&bytes).unwrap_or(1).min(64);
         for index in 0..count {
             let Ok(face) = ttf_parser::Face::parse(&bytes, index) else { continue };
@@ -432,12 +668,14 @@ fn face_names(path: &Path) -> Arc<Vec<FaceNames>> {
         }
     }
     let faces = Arc::new(faces);
-    if let Ok(mut c) = cache.lock()
-        && c.len() < MAX_FONT_FILES
+    if readable
+        && let Some(stamp) = stamp
+        && let Ok(mut c) = cache.lock()
+        && (c.len() < MAX_FONT_FILES || c.contains_key(path))
     {
-        c.insert(path.to_path_buf(), faces.clone());
+        c.insert(path.to_path_buf(), (stamp, faces.clone()));
     }
-    faces
+    Names { faces, readable, stamp }
 }
 
 /// Lower-case letters and digits only: "DejaVu_Sans", "Dejavu Sans" and "dejavu-sans" are one name.
@@ -523,6 +761,16 @@ fn override_dirs(dirs: Option<std::ffi::OsString>, pack: Option<std::ffi::OsStri
 /// The folders and system-registered files searched for installed fonts, in order: none in the browser, which has only the
 /// font the web app fetches ([`fallback::provide_web_font`]).
 pub fn font_dirs() -> Vec<PathBuf> {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut dirs = font_folders();
+    #[cfg(windows)]
+    dirs.extend(registry_font_files().iter().cloned());
+    dirs
+}
+
+/// The places of [`font_dirs`] without the single files the system registers: what an agent's
+/// font reads may use, cheap to ask for on every read.
+pub fn font_folders() -> Vec<PathBuf> {
     if cfg!(target_arch = "wasm32") {
         return Vec::new();
     }
@@ -556,8 +804,6 @@ pub fn font_dirs() -> Vec<PathBuf> {
             dirs.push(fontconfig_source());
         }
     }
-    #[cfg(windows)]
-    dirs.extend(registry_font_files().iter().cloned());
     dirs
 }
 
@@ -686,9 +932,48 @@ fn read_registry_font_files() -> Vec<PathBuf> {
     files
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Folder walks this thread has made (tests: a repeated lookup walks none).
+    static DIR_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WALK_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `hook` once, right after the next folder this thread walks has been read to its end (tests: a change
+/// made while a long walk goes on).
+#[cfg(test)]
+pub(crate) fn on_walk(hook: impl FnOnce() + 'static) {
+    WALK_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// Folder walks this thread has made so far.
+#[cfg(test)]
+pub(crate) fn dir_walks() -> usize {
+    DIR_WALKS.with(|c| c.get())
+}
+
 /// TrueType/OpenType files under `dirs`, including explicitly named registry files (bounded in depth and count): in `dirs`' order, and sorted
 /// within each folder, so the result doesn't depend on how the system lists a folder.
 fn font_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    font_files_checked(dirs, check_font_file, Path::is_file)
+}
+
+fn font_files_checked(dirs: &[PathBuf], check: impl Fn(&Path) -> std::result::Result<(), String>, is_file: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    font_files_scan(dirs, check, is_file, &mut Vec::new(), &mut false)
+}
+
+/// [`font_files_checked`], also noting each folder walked in `visited` and whether
+/// the check refused any (`refused`: the list then depends on who asked). Only folders are
+/// noted: a single registered file is stamped when it is the one chosen.
+fn font_files_scan(
+    dirs: &[PathBuf],
+    check: impl Fn(&Path) -> std::result::Result<(), String>,
+    is_file: impl Fn(&Path) -> bool,
+    visited: &mut Vec<(PathBuf, Option<FileStamp>)>,
+    refused: &mut bool,
+) -> Vec<PathBuf> {
+    #[cfg(test)]
+    DIR_WALKS.with(|c| c.set(c.get() + 1));
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut todo: Vec<(PathBuf, usize)> = dirs.iter().rev().map(|d| (d.clone(), 0)).collect();
@@ -698,13 +983,27 @@ fn font_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
         #[cfg(target_os = "linux")]
         if depth == 0 && dir == config {
             let remaining = MAX_FONT_FILES - out.len();
-            out.extend(fontconfig_files().iter().filter(|p| seen.insert((*p).clone())).take(remaining).cloned());
+            out.extend(
+                fontconfig_files()
+                    .iter()
+                    .filter(|p| {
+                        let allowed = check(p).is_ok();
+                        *refused |= !allowed;
+                        allowed && seen.insert((*p).clone())
+                    })
+                    .take(remaining)
+                    .cloned(),
+            );
             if out.len() == MAX_FONT_FILES {
                 return out;
             }
             continue;
         }
-        if dir.is_file() {
+        if check(&dir).is_err() {
+            *refused = true;
+            continue;
+        }
+        if is_file(&dir) {
             if has_font_extension(&dir.to_string_lossy()) && seen.insert(dir.clone()) {
                 out.push(dir);
                 if out.len() >= MAX_FONT_FILES {
@@ -713,10 +1012,16 @@ fn font_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
             }
             continue;
         }
+        // Stamped before it is listed: a change made while the walk goes on shows at the next lookup.
+        visited.push((dir.clone(), file_stamp(&dir)));
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         let (mut files, mut sub) = (Vec::new(), Vec::new());
         for e in entries.flatten() {
             let path = e.path();
+            if check(&path).is_err() {
+                *refused = true;
+                continue;
+            }
             let Ok(kind) = e.file_type() else { continue };
             if kind.is_dir() {
                 if depth < MAX_DIR_DEPTH {
@@ -725,6 +1030,10 @@ fn font_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
             } else if has_font_extension(&path.to_string_lossy()) {
                 files.push(path);
             }
+        }
+        #[cfg(test)]
+        if let Some(hook) = WALK_HOOK.with(|h| h.borrow_mut().take()) {
+            hook();
         }
         files.sort();
         for path in files {
@@ -742,8 +1051,13 @@ fn font_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
+fn check_font_file(path: &Path) -> std::result::Result<(), String> {
+    FILE_CHECK.get().map_or(Ok(()), |check| check(path))
+}
+
 /// A font file's bytes (bounded in size).
 fn read_file(path: &Path) -> std::result::Result<Vec<u8>, String> {
+    check_font_file(path)?;
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err("not a file".into());
@@ -754,21 +1068,36 @@ fn read_file(path: &Path) -> std::result::Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| e.to_string())
 }
 
-/// A font file's bytes, from the cache when it was read before.
+/// A font file's bytes, from the cache when it was read before and has not changed since.
 fn read_font(path: &Path) -> std::result::Result<Arc<Vec<u8>>, String> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Vec<u8>>>>> = OnceLock::new();
+    read_font_stamped(path, None)
+}
+
+/// [`read_font`] for a file whose stamp the caller took a moment ago.
+fn read_font_stamped(path: &Path, known: Option<FileStamp>) -> std::result::Result<Arc<Vec<u8>>, String> {
+    check_font_file(path)?;
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (FileStamp, Arc<Vec<u8>>)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(c) = cache.lock()
-        && let Some(b) = c.get(path)
+    let stamp = known.or_else(|| file_stamp(path));
+    if let Some(stamp) = stamp
+        && let Ok(c) = cache.lock()
+        && let Some((kept, b)) = c.get(path)
+        && *kept == stamp
     {
         return Ok(b.clone());
     }
+    // Stamped again before the read when the caller's stamp is a moment old: the bytes are kept under
+    // a stamp that is not newer than what was read.
+    let stamp = if known.is_some() { file_stamp(path) } else { stamp };
     let bytes = Arc::new(read_file(path)?);
-    if let Ok(mut c) = cache.lock() {
-        if c.len() >= MAX_CACHED_FONTS || c.values().map(|b| b.len()).sum::<usize>() + bytes.len() > MAX_CACHED_BYTES {
+    if let Some(stamp) = stamp
+        && let Ok(mut c) = cache.lock()
+    {
+        c.remove(path);
+        if c.len() >= MAX_CACHED_FONTS || c.values().map(|(_, b)| b.len()).sum::<usize>() + bytes.len() > MAX_CACHED_BYTES {
             c.clear();
         }
-        c.insert(path.to_path_buf(), bytes.clone());
+        c.insert(path.to_path_buf(), (stamp, bytes.clone()));
     }
     Ok(bytes)
 }
@@ -855,6 +1184,28 @@ mod tests {
         FaceNames { index: 0, bold, italic, names: vec![(name_id::FAMILY, normalize("Arial")), (name_id::FULL_NAME, normalize(full))] }
     }
 
+    /// A font file that could not be read once is read again: giving permission back changes
+    /// neither its length nor its time, so an empty answer must not be kept under that stamp.
+    #[cfg(unix)]
+    #[test]
+    fn names_of_a_font_file_that_could_not_be_read_are_not_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("sc-font-unreadable-{}.ttf", std::process::id()));
+        std::fs::write(&path, DEFAULT_FONT).unwrap();
+        let mode = |m: u32| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o000);
+        // Root reads it all the same: there is nothing to fail then.
+        let unreadable = std::fs::read(&path).is_err();
+        let before = face_names(&path).len();
+        mode(0o644);
+        let after = face_names(&path).len();
+        let _ = std::fs::remove_file(&path);
+        if unreadable {
+            assert_eq!(before, 0);
+        }
+        assert_eq!(after, 1, "the file is read once it can be");
+    }
+
     #[test]
     fn a_font_file_path_is_expanded_and_a_family_name_is_none() {
         assert_eq!(font_file_path(" /fonts/Foo-Bold.ttf "), Some(PathBuf::from("/fonts/Foo-Bold.ttf")));
@@ -894,10 +1245,52 @@ mod tests {
         assert!(!slanted);
         assert!(ttf_parser::Face::parse(data.bytes(), data.index).unwrap().is_bold());
         assert!(font_data_styled_in(Some("Liberation Sans"), false, false, dirs).unwrap().0.path().is_none());
-        assert!(font_data_styled_in(None, true, false, dirs).is_err());
+        for name in [None, Some(""), Some("  ")] {
+            assert!(font_data_styled_in(name, true, false, dirs).is_err());
+        }
         let missing = font_data_styled_in(Some("Liberation Sans"), true, false, || vec![regular_dir.clone()]).err().unwrap();
         assert!(missing.to_string().contains("Liberation Sans Bold"));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn installed_bold_italic_searches_unrelated_filenames() {
+        let root = std::env::temp_dir().join(format!("solidcraft-bold-italic-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut bytes = DEFAULT_FONT.to_vec();
+        let table_count = usize::from(u16::from_be_bytes(bytes[4..6].try_into().unwrap()));
+        let os2 = (0..table_count).map(|i| 12 + 16 * i).find(|&i| bytes.get(i..i + 4) == Some(b"OS/2")).unwrap();
+        let selection = u32::from_be_bytes(bytes[os2 + 8..os2 + 12].try_into().unwrap()) as usize + 62;
+        let flags = (u16::from_be_bytes(bytes[selection..selection + 2].try_into().unwrap()) | (1 << 5)) & !(1 << 6);
+        bytes[selection..selection + 2].copy_from_slice(&flags.to_be_bytes());
+        std::fs::write(root.join("LiberationSans-Bold.ttf"), &bytes).unwrap();
+        bytes[selection..selection + 2].copy_from_slice(&(flags | 1).to_be_bytes());
+        let italic_file = root.join("Unrelated.ttf");
+        std::fs::write(&italic_file, &bytes).unwrap();
+        {
+            let (data, slanted) = font_data_styled_in(Some("Liberation Sans"), true, true, || vec![root.clone()]).unwrap();
+            assert_eq!(data.path(), Some(italic_file.as_path()));
+            assert!(!slanted);
+            let face = ttf_parser::Face::parse(data.bytes(), data.index).unwrap();
+            assert!(face.is_bold() && face.is_italic());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn installed_network_font_candidates_are_refused_before_probing() {
+        let candidates = [PathBuf::from(r"\\server\fonts\Face.ttf"), PathBuf::from("//server/fonts/Face.ttf")];
+        let checked = std::cell::RefCell::new(Vec::new());
+        let files = font_files_checked(
+            &candidates,
+            |path| {
+                checked.borrow_mut().push(path.to_path_buf());
+                Err("network access refused".into())
+            },
+            |_| panic!("a refused candidate must never be probed"),
+        );
+        assert!(files.is_empty());
+        assert_eq!(*checked.borrow(), candidates);
     }
 
     #[test]

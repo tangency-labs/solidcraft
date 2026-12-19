@@ -20,10 +20,14 @@
 
 use solidcore::boolean::api_brep::{boolean_2d, Boolean2d, Boolean2dOutcome};
 use solidcore::curve::curve::Curve;
+use solidcore::curve::line::Line;
 use solidcore::mass::integrator::properties::brep_area;
 use solidcore::math::Point3;
 use solidcore::primitive::api_curves::create_line_segment;
+use solidcore::primitive::api_primitives::create_box;
 use solidcore::primitive::api_trim_ops::create_planar_faces;
+use solidcore::topology::face::p3::{face_intersect_breps, FaceBreps, FaceIntersectOptions};
+use solidcore::topology::{EdgeId, FaceId};
 use solidcore::{Brep, Kernel};
 
 const SIDE: f64 = 4.0;
@@ -120,4 +124,96 @@ fn curves_classified(n: u32) -> u64 {
 #[test]
 fn coincident_faces_classify_only_the_edges_near_each_other() {
     assert_eq!((curves_classified(4), curves_classified(8)), (64, 256));
+}
+
+/// The face of `b` whose vertices all lie at height `z`.
+fn face_at(b: &Brep, z: f64) -> FaceId {
+    b.faces()
+        .ids()
+        .find(|&f| {
+            let vs = solidcore::topology::face::p4::vertices(b, f, None, false, None).unwrap();
+            !vs.is_empty()
+                && vs
+                    .iter()
+                    .all(|&v| (b.vertex(v).unwrap().point.z - z).abs() < 1e-9)
+        })
+        .unwrap()
+}
+
+/// The edge of `b` from (x, 0, z) to (x, 1, z).
+fn edge_at(b: &Brep, x: f64, z: f64) -> EdgeId {
+    b.edges()
+        .ids()
+        .find(|&e| {
+            b.edge(e).unwrap().vertices.iter().all(|&v| {
+                let p = b.vertex(v).unwrap().point;
+                (p.x - x).abs() < 1e-9 && (p.z - z).abs() < 1e-9
+            })
+        })
+        .unwrap()
+}
+
+/// #13645 (found through #11997): `FaceIntersect` of two coincident faces copies their
+/// edges as its curves. A tolerant edge (an imported body's) lies off the surfaces as far as
+/// its tolerance allows; classified on the other face at the faces' tolerance, its crossings
+/// with that face's edges are missed and the piece kept is wrong. Two boxes whose tops
+/// overlap (A over x 0..1, y 0..1; B over x 0.5..1.5, y 0.25..0.75); A's top edge at x = 1
+/// is written 5e-5 above the plane, edge and vertex tolerance 1e-3. Its piece inside B's
+/// top, y 0.25 to 0.75, is kept.
+#[test]
+fn coincident_faces_split_a_tolerant_edge_where_it_crosses_the_other_face() {
+    let mut k = Kernel::default();
+    let mut a = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 1.0, 1.0, 1.0).unwrap();
+    let mut b = create_box(&mut k, Point3::new(0.5, 0.25, 0.0), 1.0, 0.5, 1.0).unwrap();
+    let (fa, fb) = (face_at(&a, 1.0), face_at(&b, 1.0));
+
+    let dz = 5e-5;
+    let e = edge_at(&a, 1.0, 1.0);
+    let line: Curve = Line::from_points(
+        Point3::new(1.0, 0.0, 1.0 + dz),
+        Point3::new(1.0, 1.0, 1.0 + dz),
+        3,
+    )
+    .into();
+    for v in a.edge(e).unwrap().vertices {
+        let x = a.vertex_mut(v).unwrap();
+        x.point.z += dz;
+        x.tolerance = 1e-3;
+    }
+    let edge = a.edge_mut(e).unwrap();
+    edge.interval = line.natural_interval();
+    edge.curve = Some(line);
+    edge.tolerance = 1e-3;
+
+    let fi = face_intersect_breps(
+        &k,
+        FaceBreps::Two(&mut a, &mut b),
+        fa,
+        fb,
+        1e-6,
+        20.0,
+        &FaceIntersectOptions {
+            coincidence: Some(true),
+            ..FaceIntersectOptions::default()
+        },
+    )
+    .unwrap();
+
+    let mut kept = Vec::new();
+    for c in &fi.curves_3d {
+        let ivl = c.natural_interval();
+        let (p, q) = (
+            c.evaluate_point(&k, ivl.min()).unwrap(),
+            c.evaluate_point(&k, ivl.max()).unwrap(),
+        );
+        if (p.x - 1.0).abs() < 1e-3 && (q.x - 1.0).abs() < 1e-3 && p.z > 1.0 + dz / 2.0 {
+            kept.push((p.y.min(q.y), p.y.max(q.y)));
+        }
+    }
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    let (lo, hi) = kept[0];
+    assert!(
+        (lo - 0.25).abs() < 1e-3 && (hi - 0.75).abs() < 1e-3,
+        "{kept:?}"
+    );
 }

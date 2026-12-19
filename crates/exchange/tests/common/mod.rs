@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_doc::{Document, FeatureKind, Operation, dir_expr, point_expr};
 use solidcraft_exchange::{Body, Edit, Error, MeshVertex, Options, Point, Snapshot, Tolerance, open};
 

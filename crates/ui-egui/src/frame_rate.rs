@@ -430,11 +430,12 @@ mod tests {
             for _ in 0..frames {
                 time += dt;
                 let raw = egui::RawInput { time: Some(time), ..Default::default() };
-                let _ = ctx.run_ui(raw, |ui| {
+                ctx.run_ui(raw, |ui| {
                     let rect = ui.max_rect();
                     let painter = ui.painter().clone();
                     super::paint(app, ui, &painter, rect);
-                });
+                })
+                .drop_without_applying_deltas();
             }
             let label = app.frame_rate.label();
             (crate::scenario::rect_of("viewport:frame_rate").map(|r| r.width()), label)

@@ -20,7 +20,11 @@ pub fn open_with_default_app(path: &str) -> Result<(), String> {
             Ok(Some(_)) => return Err(solidcraft_ui_egui::tr!("ui.drawing_print.no_viewer").to_string()),
             Ok(None) if std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(20)),
             Ok(None) => {
-                std::thread::spawn(move || child.wait());
+                // Reaped on a thread only when the system gives one: the viewer is open by then, and
+                // a child nobody waits for costs less than an app that crashed on a busy machine.
+                let _ = std::thread::Builder::new().name("open with reaper".into()).spawn(move || {
+                    let _ = child.wait();
+                });
                 return Ok(());
             }
             Err(e) => return Err(e.to_string()),

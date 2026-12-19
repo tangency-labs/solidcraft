@@ -3,10 +3,10 @@ use crate::gpu::{Frame, GpuScene, SceneSlot};
 use crate::{SolveApp, viewport::Proj};
 use egui::{Pos2, Sense, Stroke};
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::forms_prototype::{FormTargetSpace, FormTransformStamp};
 use solidcraft_engine::geom::Mesh;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_kernel::api::Vec3;
 use solidcraft_theme::Tokens;
 use solidcraft_viewport::Camera;
 use solidcraft_viewport_egui::ViewportCallback;
@@ -34,6 +34,7 @@ mod soft_selection;
 mod surface;
 mod tool_panel;
 mod tools;
+pub(crate) use tools::{can_undo_insert_point, undo_insert_point};
 mod transform_feedback;
 mod transform_job;
 mod translation_snap;
@@ -140,6 +141,8 @@ pub struct State {
     feedback: Option<transform_feedback::Feedback>,
     other_preview: Option<u64>,
     matching_preview: bool,
+    /// Make Symmetric is picking its mirror face: an isolated Form shows the design meanwhile.
+    mirror_face_pick: bool,
     selected: BTreeSet<usize>,
     elements: BTreeSet<Element>,
     selection: selection::State,
@@ -162,6 +165,11 @@ pub struct State {
     setting_pivot: bool,
     controls: controls::Fields,
     pending: Option<finish::Pending>,
+    /// Finish pressed in the header: started on the next frame, which has the window context.
+    finish_requested: bool,
+    /// The timeline strip as last measured (before this frame's shell is drawn): the Form panel
+    /// ends above it.
+    history: Option<egui::Rect>,
     #[cfg(all(test, not(target_arch = "wasm32")))]
     finish_worker_gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
     interchange: Option<interchange::Pending>,
@@ -193,6 +201,7 @@ impl Default for State {
             feedback: None,
             other_preview: None,
             matching_preview: false,
+            mirror_face_pick: false,
             selected: BTreeSet::new(),
             elements: BTreeSet::new(),
             selection: Default::default(),
@@ -215,6 +224,8 @@ impl Default for State {
             setting_pivot: false,
             controls: Default::default(),
             pending: None,
+            finish_requested: false,
+            history: None,
             #[cfg(all(test, not(target_arch = "wasm32")))]
             finish_worker_gate: Default::default(),
             interchange: None,
@@ -230,13 +241,70 @@ impl Default for State {
     }
 }
 
-pub fn startup(app: &mut SolveApp) {
-    if solidcraft_engine::geom::env::var_os("FORMS_PROTOTYPE").is_some() {
-        match app.session.execute("form.prototype.create", &json!({})) {
-            Ok(_) => opened(app),
-            Err(e) => app.set_status(e.to_string(), true),
-        }
+/// Whether a Form is waiting on work it started (a preview, a fit, an exchange, a tool, a support
+/// to reattach): Finish waits for it.
+pub(super) fn finish_waits(app: &SolveApp) -> bool {
+    app.forms_prototype.pending.is_some()
+        || app.forms_prototype.interchange.is_some()
+        || tool_panel::active(app)
+        || extrusion::active(app)
+        || transform_job::active(app)
+        || app.session.forms_prototype.as_ref().is_some_and(|f| f.repair.is_some())
+}
+
+/// Cancel Form: the Form is dropped with whatever it was waiting on; the design is unchanged.
+pub(super) fn cancel_form(app: &mut SolveApp) {
+    app.forms_prototype.pending = None;
+    app.forms_prototype.interchange = None;
+    app.forms_prototype.tool_panel = None;
+    app.forms_prototype.finish_requested = false;
+    run(app, "form.prototype.close", json!({}));
+}
+
+/// A FORM tab button pressed while a Form is open (`environment::Form`): Finish and Cancel, and
+/// the cage tools, which are the Form panel's own. `false` for any other command.
+pub(crate) fn start_from_header(app: &mut SolveApp, id: &str) -> bool {
+    if app.session.forms_prototype.is_none() {
+        return false;
     }
+    match id {
+        "form.prototype.commit" => {
+            if !finish_waits(app) {
+                app.forms_prototype.finish_requested = true;
+            }
+        }
+        "form.prototype.close" => cancel_form(app),
+        "form.prototype.insert_edge" | "form.prototype.insert_points" => {
+            if !finish_waits(app) {
+                tools::toggle_insert(app, id == "form.prototype.insert_points");
+            }
+        }
+        "form.prototype.weld" => tool_panel::start(app, tool_panel::Mode::Weld),
+        "form.prototype.unweld" => tool_panel::start(app, tool_panel::Mode::Unweld),
+        "form.prototype.make_symmetric" => tool_panel::start(app, tool_panel::Mode::MakeSymmetric),
+        _ => return false,
+    }
+    true
+}
+
+/// A tool started while a Form is open that would change the design waits for the Form, with a
+/// status saying so: the design is in view and every tab is there, but the view's picks belong
+/// to the cage until Finish or Cancel. `false` when no Form is open or the tool changes nothing.
+pub(crate) fn waits_for_form(app: &mut SolveApp, id: &str) -> bool {
+    if app.session.forms_prototype.is_none() || !changes_the_design(id) {
+        return false;
+    }
+    app.set_status(tr!(app, "forms.prototype.finish_first").to_owned(), true);
+    true
+}
+
+/// Whether command `id`, started from the ribbon, a key or command search, changes the design:
+/// one outside the Form family that makes an undo step or begins an edit.
+fn changes_the_design(id: &str) -> bool {
+    !id.starts_with("form.")
+        && solidcraft_engine::find_command(id).is_some_and(|spec| {
+            (spec.undoable || !matches!(spec.edit_start, solidcraft_engine::EditStart::Preserve)) && spec.effect == craft_plugin::Effect::Edit
+        })
 }
 pub(crate) fn enter(app: &mut SolveApp, id: u64) {
     if app.session.active_sketch.is_some() {
@@ -272,6 +340,12 @@ pub(crate) fn start_source(app: &mut SolveApp, pipe: bool) {
         opened(app);
     }
     tool_panel::start(app, if pipe { tool_panel::Mode::Pipe } else { tool_panel::Mode::Surface });
+}
+/// Whether `body` holds a face feature `id` made: the trace from a face to its feature that a
+/// face's double-click follows, so it holds through a join, a cut, a split or a fillet.
+pub(crate) fn made_by(body: &solidcraft_engine::doc::ModelBody, id: u64) -> bool {
+    body.feature == id
+        || solidcraft_engine::doc::naming::face_names(body).iter().any(|name| solidcraft_engine::doc::persistent_name::made_by(name) == Some(id))
 }
 pub(crate) fn editing_feature(app: &SolveApp, id: u64) -> bool {
     app.session.forms_prototype.as_ref().is_some_and(|form| form.editing_feature == Some(id))
@@ -339,13 +413,22 @@ fn run(app: &mut SolveApp, id: &str, p: serde_json::Value) -> bool {
     }
 }
 pub(crate) fn command_completed(app: &mut SolveApp, id: &str) {
-    if id == "form.prototype.finish_options" {
+    if matches!(id, "form.prototype.finish_options" | "form.prototype.detach_surface") {
         controls::load(app);
+    }
+    if matches!(id, "form.prototype.undo" | "form.prototype.redo") {
+        // Undo and Redo of Make Independent Form bring back the Finish operation of that state.
+        controls::load_operation(app);
     }
     if matches!(id, "form.prototype.close" | "form.prototype.commit") {
         *app.forms_prototype = State::default();
+        app.viewport.invalidate_view_uploads();
     }
-    if matches!(id, "form.prototype.parameters" | "form.prototype.undo" | "form.prototype.redo") {
+    if matches!(id, "form.prototype.undo" | "form.prototype.redo") && app.session.forms_prototype.as_ref().is_some_and(|f| f.profile.is_some()) {
+        // An insertion tool selected on the free grid has no controls on the attached surface.
+        app.forms_prototype.tools = Default::default();
+    }
+    if matches!(id, "form.prototype.parameters" | "form.prototype.detach_surface" | "form.prototype.undo" | "form.prototype.redo") {
         controls::sync(app);
         panel::sync(app);
     }
@@ -361,6 +444,7 @@ pub(crate) fn command_completed(app: &mut SolveApp, id: &str) {
             | "form.prototype.undo"
             | "form.prototype.redo"
             | "form.prototype.parameters"
+            | "form.prototype.detach_surface"
             | "form.surface"
             | "form.pipe"
             | "form.blend.import"
@@ -408,7 +492,13 @@ pub(crate) fn resume_document(app: &mut SolveApp) {
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(GpuScene::default());
     }
 }
+/// Whether the Form's source curves are being prepared on their worker. Until they are, the
+/// panel's header shows "Updating preview…", and the rows below it move up when that line goes.
+pub(crate) fn source_curves_busy(app: &SolveApp) -> bool {
+    curves::busy(app)
+}
 pub(crate) fn background_tick(app: &mut SolveApp, ctx: &egui::Context) {
+    app.forms_prototype.history = app.shell.history;
     selection::drain_region(app);
     repair_entry_tick(app);
     interchange::tick(app, ctx);
@@ -521,10 +611,15 @@ fn repair_entry_error(app: &mut SolveApp, feature: u64, error: String) {
 }
 
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
+    if std::mem::take(&mut app.forms_prototype.finish_requested) && app.session.forms_prototype.is_some() && !finish_waits(app) {
+        finish::start(app, ui.ctx());
+    }
     finish::tick(app);
     if app.session.forms_prototype.is_none() {
         app.forms_prototype.tool_panel = None;
         app.forms_prototype.matching_preview = false;
+        app.forms_prototype.mirror_face_pick = false;
+        ui.ctx().request_repaint();
         return;
     }
     tool_panel::tick(app);
@@ -533,19 +628,27 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         curves::tick(app, ui.ctx());
         combine_preview::tick(app, ui.ctx());
     }
-    context::tick(app, ui.ctx());
-    panel::show(app, ui);
+    // The Form panel at the right, below the ribbon and above the timeline, as a sketch's panel;
+    // the view is the rest of the main view, the browser and timeline drawn over it as usual.
+    let domain = ui.available_rect_before_wrap();
+    let column = panel_column(app, domain);
+    let mut panel_ui = ui.new_child(egui::UiBuilder::new().id_salt("forms_panel_column").max_rect(column));
+    panel::show(app, &mut panel_ui);
+    let beside = panel_ui.available_rect_before_wrap();
+    crate::shell::register_panel(app, "forms:panel", Some(egui::Rect::from_min_max(egui::pos2(beside.right(), column.top()), column.max)));
     live_cad::restore_fixed_profile_handles(app);
     if app.session.forms_prototype.is_none() {
+        ui.ctx().request_repaint();
         return;
     }
+    context::tick(app, ui.ctx());
     let busy = app.forms_prototype.pending.is_some()
         || app.forms_prototype.interchange.is_some()
         || extrusion::released(app)
         || transform_job::released(app)
         || app.session.forms_prototype.as_ref().is_some_and(|f| f.repair.is_some());
     let token = Tokens::get();
-    let rect = ui.available_rect_before_wrap();
+    let rect = egui::Rect::from_min_max(domain.min, egui::pos2(beside.right().clamp(domain.left(), domain.right()), domain.bottom()));
     // Keep all viewport painting, including tool previews and the CPU renderer,
     // inside the space left by the panel without changing the panel's own clip.
     let mut viewport_ui = ui.new_child(egui::UiBuilder::new().id_salt("forms_viewport").max_rect(rect));
@@ -707,7 +810,16 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     if insertion_active && !busy {
         tools::pointer(app, ui, &proj, &input);
     }
-    crate::viewport::axis_view(app, ui, rect, true);
+    // The navigator and the view's controls are the main view's own (`viewport::show_host_controls`).
+}
+/// Where the Form panel goes in the main view: below the ribbon and above a timeline along the
+/// bottom, at the right.
+fn panel_column(app: &SolveApp, domain: egui::Rect) -> egui::Rect {
+    let mut column = crate::shell::panel_bounds(app, domain);
+    if let Some(history) = app.shell.history.or(app.forms_prototype.history).filter(|h| h.top() > column.center().y) {
+        column.max.y = history.top().clamp(column.top(), column.bottom());
+    }
+    column
 }
 fn cancel_transform_gesture(app: &mut SolveApp, ctx: &egui::Context, id: egui::Id) {
     transform_feedback::clear(app);
@@ -756,6 +868,14 @@ fn select_all(app: &mut SolveApp) {
     }
     selection::sync(app);
 }
+/// Remove a transient Insert Point pick for Backspace or the configured Undo binding.
+pub(crate) fn undo_insert_point_key(app: &mut SolveApp, key: egui::Key, mods: egui::Modifiers) -> bool {
+    can_undo_insert_point(app)
+        && ((mods.is_none() && key == egui::Key::Backspace)
+            || crate::keymap::commands_for(app, &crate::keymap::key_name(key, mods)).contains(&"edit.undo"))
+        && undo_insert_point(app)
+}
+
 /// Context shortcuts must never delete document bodies while a cage is being edited.
 pub(crate) fn shortcut(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, mods: egui::Modifiers) -> bool {
     if app.session.forms_prototype.is_none() {
@@ -869,17 +989,14 @@ fn begin_drag_hit(app: &mut SolveApp, proj: &Proj, pos: Pos2, mods: egui::Modifi
         }
     };
     let constraint_axes = constraint_axes(app, dirs);
-    let targets = match soft_selection::targets(app, extrude) {
-        Ok(targets) => targets,
-        Err(error) => {
-            app.set_status(error, true);
-            return;
-        }
-    };
-    let snap = match translation_snap::pointer(app, proj, app.forms_prototype.axis.vector(constraint_axes)) {
-        Ok(snap) => snap,
+    let ready = soft_selection::targets(app, extrude)
+        .and_then(|targets| Ok((targets, translation_snap::pointer(app, proj, app.forms_prototype.axis.vector(constraint_axes))?)));
+    let (targets, snap) = match ready {
+        Ok(ready) => ready,
         Err(error) => {
             app.forms_prototype.drag = None;
+            selection::pressed(app, hit, mods.shift);
+            selection::blocked_drag(app, toggle);
             app.set_status(error, true);
             return;
         }
@@ -1017,7 +1134,7 @@ fn show_gizmo(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, pr
         let pixels = proj
             .to_screen(t.center)
             .zip(proj.to_screen(t.center + right))
-            .map_or(1.0, |(a, b)| solidcraft_kernel::services::forms_view_queries::pixel_distance(a.into(), b.into()).max(1e-6));
+            .map_or(1.0, |(a, b)| solidcraft_kernel::form_maths::pixel_distance(a.into(), b.into()).max(1e-6));
         app.forms_prototype.gizmo_drag = Some(Drag {
             indices: targets.indices,
             points: targets.points,
@@ -1086,12 +1203,10 @@ fn show_gizmo(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, pr
             .zip(&d.weights)
             .map(|(&p, &weight)| {
                 let q = match readout {
-                    transform_feedback::Value::Scale(factors) => {
-                        solidcraft_kernel::services::form_transform::scale(p, d.anchor, d.basis, factors, weight)
-                    }
-                    transform_feedback::Value::Move(delta) => solidcraft_kernel::services::form_transform::translate(p, delta, weight),
+                    transform_feedback::Value::Scale(factors) => solidcraft_kernel::form_maths::scale(p, d.anchor, d.basis, factors, weight),
+                    transform_feedback::Value::Move(delta) => solidcraft_kernel::form_maths::translate(p, delta, weight),
                     transform_feedback::Value::Rotate { axis, angle } => {
-                        solidcraft_kernel::services::form_transform::rotate(p, d.anchor, d.basis[axis], angle, weight)?
+                        solidcraft_kernel::form_maths::rotate(p, d.anchor, d.basis[axis], angle, weight)?
                     }
                 };
                 Some([q.x, q.y, q.z])
@@ -1181,11 +1296,7 @@ fn displacement(d: &Drag, pos: Pos2) -> Option<Vec3> {
         if screen.length_sq() < 1.0 {
             return None;
         }
-        Some(
-            axis * f64::from(
-                solidcraft_kernel::services::forms_view_queries::pixel_component((pos - d.start).into(), screen.into()) / screen.length_sq(),
-            ) * 10.0,
-        )
+        Some(axis * f64::from(solidcraft_kernel::form_maths::pixel_component((pos - d.start).into(), screen.into()) / screen.length_sq()) * 10.0)
     } else {
         let hit = |at| crate::gizmo::on_plane(&d.proj, at, d.anchor, d.proj.cam.back());
         Some(hit(pos)? - hit(d.start)?)
@@ -1253,7 +1364,7 @@ fn pull_with_modifiers(app: &mut SolveApp, pos: Pos2, mods: egui::Modifiers) {
         .iter()
         .zip(&d.weights)
         .map(|(&p, &weight)| {
-            let q = solidcraft_kernel::services::form_transform::translate(p, delta, weight);
+            let q = solidcraft_kernel::form_maths::translate(p, delta, weight);
             [q.x, q.y, q.z]
         })
         .collect();
@@ -1305,6 +1416,7 @@ fn render(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
             fallback(ui, proj, ghost.map(|p| &p.mesh).or_else(|| live_cad::mesh(app)).unwrap_or(&form.surface.mesh), tokens.body);
             extrusion::scene_submitted(app, proj);
         }
+        crate::ref_images::show(app, ui, ui.painter(), proj);
         return;
     }
     let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -1398,6 +1510,10 @@ fn render(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
         *app.forms_prototype.overlay_slots[1].lock().unwrap_or_else(|e| e.into_inner()) = Some(highlight);
         app.forms_prototype.uploaded = key;
     }
+    // Forms draws through `ViewportCallback`, replacing the shared main-viewport
+    // GPU renderer's batches. Forget the Design viewport's cached upload keys so
+    // the next Design frame re-uploads its scenes even if the document is unchanged.
+    app.viewport.invalidate_view_uploads();
     let frame = viewport_frame(app, proj, ui.ctx().pixels_per_point(), key);
     ui.painter().add(egui_wgpu::Callback::new_paint_callback(proj.rect, ViewportCallback(frame)));
     if !combined {
@@ -1435,12 +1551,13 @@ fn viewport_frame(app: &SolveApp, proj: &Proj, ppp: f32, key: u64) -> Frame {
         clip: [[0.0; 4]; solidcraft_viewport_gpu::view::MAX_SECTION_PLANES],
         clip_hatch: [0; solidcraft_viewport_gpu::view::MAX_SECTION_PLANES],
         cap: [0.0; 4],
-        images: Vec::new(),
+        images: crate::ref_images::gpu_images(app),
         clouds: Vec::new(),
         analysis: [0.0; 8],
-        analysis_colors: [0.0; 36],
+        analysis_colors: [0.0; 44],
         access: None,
         outline: false,
+        coarse_lod_px: None,
         edge_px: solidcraft_viewport_gpu::view::EDGE_PX,
         eye: [eye.x as f32, eye.y as f32, eye.z as f32, if app.cam.fov > 0.0 { 1.0 } else { 0.0 }],
         ao_radius: 0.0,
@@ -1481,6 +1598,71 @@ fn fallback(ui: &egui::Ui, proj: &Proj, mesh: &Mesh, color: egui::Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
+
+    #[test]
+    fn forms_viewport_preserves_visible_canvas_guides_on_both_renderers() {
+        let mut h = crate::scenario::Harness::new();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(4, 2, image::Rgba([90, 180, 220, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = crate::scenario::image_file(png.get_ref());
+        for name in ["Guide", "Hidden"] {
+            h.app.run("canvas.insert", json!({"path":data,"name":name,"plane":"XY","width":16,"opacity":0.5})).unwrap();
+        }
+        h.app.run("canvas.edit", json!({"canvas":"Hidden","visible":false})).unwrap();
+        let guide = h.app.session.doc.canvases[0].id;
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[12,12,1],"segments":[2,2,1],"levels":0})).unwrap();
+        h.frames(3);
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let frame = viewport_frame(&h.app, &proj, 1.0, 0);
+        assert_eq!(frame.images.len(), 1);
+        assert_eq!(frame.images[0].id, crate::ref_images::gpu_key(guide));
+        assert_eq!(frame.images[0].opacity, 0.5);
+        assert_eq!(frame.images[0].corners[0], [-8.0, -4.0, 0.0]);
+
+        let textures = h.ctx.tex_manager();
+        let textures = textures.read();
+        let painted: Vec<_> = h
+            .shapes
+            .iter()
+            .filter_map(|s| {
+                let egui::Shape::Mesh(mesh) = &s.shape else { return None };
+                textures.meta(mesh.texture_id)?.name.strip_prefix("sc_canvas_")
+            })
+            .collect();
+        assert_eq!(painted, [guide.to_string()]);
+    }
+
+    #[test]
+    fn an_open_form_leaves_no_search_commands_box_over_its_panel() {
+        let mut h = crate::scenario::Harness::new();
+        let slot = egui::Id::unique("sc_ribbon_search");
+        h.ctx.data_mut(|d| d.insert_temp(slot, egui::Rect::from_min_size(egui::pos2(900.0, 4.0), egui::vec2(200.0, 24.0))));
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[12,12,1],"segments":[2,2,1],"levels":0})).unwrap();
+        h.frames(3);
+        // Form mode draws the ribbon (its FORM tab), which places the search box in its own row:
+        // the stale place is gone and the box is above the Form panel and view, never over them.
+        let panel = h.app.shell.workspace_panels.get("forms:panel").copied().unwrap();
+        let search = h.ctx.data(|d| d.get_temp::<egui::Rect>(slot));
+        assert!(search.is_none_or(|search| search != egui::Rect::from_min_size(egui::pos2(900.0, 4.0), egui::vec2(200.0, 24.0))), "stale slot");
+        assert!(search.is_none_or(|search| search.bottom() <= panel.top()), "the search box {search:?} is above the Form panel {panel:?}");
+    }
+
+    #[test]
+    fn forms_viewport_axis_click_switches_to_top() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.look_at_anim = false;
+        h.app.home.open = false;
+        h.frames(3);
+        assert!(!h.app.shell.cards.is_empty());
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[12,12,1],"segments":[2,2,1],"levels":0})).unwrap();
+        h.frames(3);
+        let p = crate::scenario::handle_at("axis_view:z").unwrap();
+        h.call("ui.move", json!({"x":p.x,"y":p.y}));
+        assert_eq!(crate::scenario::count_of("axis_view_highlights"), Some(1.0));
+        h.call("ui.click", json!({"x":p.x,"y":p.y}));
+        assert!(h.app.cam.back().dist(Vec3::Z) < 1e-6);
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn create_capped_form(app: &mut SolveApp) -> usize {
@@ -1501,6 +1683,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn desktop_cap_face_can_be_clicked_with_native_ownership_and_selection_axes() {
+        use solidcraft_kernel::api::eval::SurfaceEval as _;
         let mut h = crate::scenario::Harness::new();
         let cap = create_capped_form(&mut h.app);
         assert!(!h.app.preferences.forms_exact_face_picking);
@@ -1514,9 +1697,9 @@ mod tests {
         live_cad::install_for_test(&mut h.app);
         let exact = live_cad::selection_geometry(&h.app).unwrap();
         let native = exact.faces.iter().position(|owner| *owner == live_cad::ExactFaceOwner::Face(cap)).unwrap();
-        let face = &exact.body.record().faces[native];
+        let face = &exact.body.try_record().unwrap().faces[native];
         let [[a, b], [c, d]] = face.domain;
-        let chart = solidcraft_engine::geom::brep::eval::SurfaceEval::new(face.parameters()).unwrap();
+        let chart = solidcraft_kernel::record_surface(face.parameters()).unwrap();
         let point = chart.point([(a + b) * 0.5, (c + d) * 0.5]).unwrap();
         let projection = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
         let at = projection.to_screen(point).unwrap();
@@ -1970,7 +2153,7 @@ mod tests {
                     }
                     transform_feedback::Value::Rotate { angle, .. } => {
                         let p = original - drag.anchor;
-                        let (sin, cos) = angle.sin_cos();
+                        let (sin, cos) = angle.det_sin_cos();
                         drag.anchor + Vec3::new(p.x * cos - p.y * sin, p.x * sin + p.y * cos, p.z)
                     }
                     transform_feedback::Value::Move(_) => panic!("scale and rotation fixtures must not report a move request"),
@@ -2432,7 +2615,7 @@ mod tests {
                 .iter()
                 .zip(&targets.weights)
                 .map(|(&p, &w)| {
-                    let p = solidcraft_kernel::services::form_transform::translate(p, Vec3::Z * distance, w);
+                    let p = solidcraft_kernel::form_maths::translate(p, Vec3::Z * distance, w);
                     [p.x, p.y, p.z]
                 })
                 .collect();
@@ -2472,7 +2655,7 @@ mod tests {
             .iter()
             .zip(&targets.weights)
             .map(|(&p, &w)| {
-                let q = solidcraft_kernel::services::form_transform::translate(p, Vec3::Z * 0.1, w);
+                let q = solidcraft_kernel::form_maths::translate(p, Vec3::Z * 0.1, w);
                 [q.x, q.y, q.z]
             })
             .collect();
@@ -3112,6 +3295,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn exact_face_press_fixture_with_segments(segments: [usize; 3]) -> (crate::scenario::Harness, Vec3, Proj) {
+        use solidcraft_kernel::api::eval::SurfaceEval as _;
         let mut h = crate::scenario::Harness::new();
         assert!(!h.app.preferences.forms_exact_face_picking);
         h.app.preferences.forms_exact_face_picking = true;
@@ -3127,9 +3311,9 @@ mod tests {
         let projection = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
         let exact = live_cad::selection_geometry(&h.app).unwrap();
         let native = exact.faces.iter().position(|owner| matches!(owner, live_cad::ExactFaceOwner::Face(0))).unwrap();
-        let face = &exact.body.record().faces[native];
+        let face = &exact.body.try_record().unwrap().faces[native];
         let [[a, b], [c, d]] = face.domain;
-        let chart = solidcraft_engine::geom::brep::eval::SurfaceEval::new(face.parameters()).unwrap();
+        let chart = solidcraft_kernel::record_surface(face.parameters()).unwrap();
         let point = chart.point([a + 0.37 * (b - a), c + 0.63 * (d - c)]).unwrap();
         (h, point, projection)
     }
@@ -3191,18 +3375,22 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn delayed_native_face_clicks_apply_additive_selection_and_toggles_in_order() {
+        use solidcraft_kernel::api::eval::SurfaceEval as _;
         let (mut h, first, projection) = exact_face_press_fixture_with_segments([2, 1, 1]);
         let exact = live_cad::selection_geometry(&h.app).unwrap();
         let native = exact.faces.iter().position(|owner| matches!(owner, live_cad::ExactFaceOwner::Face(1))).unwrap();
-        let face = &exact.body.record().faces[native];
+        let face = &exact.body.try_record().unwrap().faces[native];
         let [[a, b], [c, d]] = face.domain;
-        let chart = solidcraft_engine::geom::brep::eval::SurfaceEval::new(face.parameters()).unwrap();
+        let chart = solidcraft_kernel::record_surface(face.parameters()).unwrap();
         let second = chart.point([a + 0.37 * (b - a), c + 0.63 * (d - c)]).unwrap();
         let points = [projection.to_screen(first).unwrap(), projection.to_screen(second).unwrap()];
         let before = h.app.session.forms_prototype.as_ref().unwrap().inspect();
         let _permit = face_press::hold_for_test(&h.app).unwrap();
-        let events = |at, pressed, ctrl| {
-            let mods = egui::Modifiers { ctrl, ..Default::default() };
+        // An additive click as the platform sends it: Command on macOS, where Control with a click
+        // is a secondary click (`control_click`), Control elsewhere.
+        let additive = if cfg!(target_os = "macos") { egui::Modifiers::MAC_CMD } else { egui::Modifiers::CTRL } | egui::Modifiers::COMMAND;
+        let events = |at, pressed, add| {
+            let mods = if add { additive } else { egui::Modifiers::NONE };
             crate::test_support::pointer(at, pressed)
                 .into_iter()
                 .map(|event| match event {
@@ -3538,6 +3726,34 @@ mod tests {
         assert!(h.widget("Selected: 1 surface").is_some());
     }
     #[test]
+    fn freeze_buttons_freeze_the_selection_and_soft_selection_holds_frozen_points() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "en".into();
+        h.app.run("form.prototype.create", json!({"primitive":"face","segments":[2,2,1],"levels":1})).unwrap();
+        let face = h.app.session.forms_prototype.as_ref().unwrap().logical.faces[0].clone();
+        h.app.forms_prototype.elements = BTreeSet::from([Element::Vertex(face[0]), Element::Vertex(face[1])]);
+        selection::sync(&mut h.app);
+        h.frames(3);
+        crate::test_support::click(&mut h, "forms_freeze");
+        let frozen = h.app.session.forms_prototype.as_ref().unwrap().frozen.clone();
+        assert_eq!(frozen, BTreeSet::from([face[0], face[1]]));
+        assert_eq!(panel::selection_summary(&h.app), "Selected: 2 points, 2 frozen");
+        // Soft selection around a free point neither drives nor drags the frozen ones.
+        h.app.forms_prototype.elements = BTreeSet::from([Element::Vertex(face[2])]);
+        selection::sync(&mut h.app);
+        h.app.forms_prototype.soft.enabled = true;
+        h.app.forms_prototype.soft.radius = "100 mm".into();
+        let targets = soft_selection::targets(&h.app, false).unwrap();
+        assert!(targets.indices.len() > 1, "the soft region reaches beyond the selected point");
+        assert!(targets.indices.iter().all(|id| !frozen.contains(id)));
+        assert!(frozen.iter().all(|id| targets.influence.get(id).is_none_or(|w| *w == 0.0)));
+        h.app.forms_prototype.soft.enabled = false;
+        h.frames(2);
+        crate::test_support::click(&mut h, "forms_unfreeze_all");
+        assert!(h.app.session.forms_prototype.as_ref().unwrap().frozen.is_empty());
+    }
+    #[test]
     fn shift_ranges_ctrl_toggling_and_live_greedy_preferences_use_logical_points() {
         let mut h = crate::scenario::Harness::new();
         h.app.run("form.prototype.create", json!({"primitive":"face","segments":[3,3,1]})).unwrap();
@@ -3630,6 +3846,102 @@ mod tests {
             "clear must upload an empty scene rather than retain a previous tint"
         );
         assert_eq!(cleared.slot.lock().unwrap().as_ref().unwrap().tris, body);
+    }
+    #[test]
+    fn cancelling_new_form_reuploads_empty_design_scene() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: Some(egui_wgpu::wgpu::TextureFormat::Depth32Float),
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        });
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0));
+        let ctx = egui::Context::default();
+        let draw_design = |app: &mut SolveApp| {
+            let _ = crate::test_support::frame(&ctx, egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+                crate::viewport::show(app, ui);
+            });
+        };
+        let consume_design_uploads = |app: &SolveApp| {
+            let [model, sketch, hl, _] = app.viewport.upload_slots_for_test();
+            (model.lock().unwrap().take(), sketch.lock().unwrap().take(), hl.lock().unwrap().take())
+        };
+
+        draw_design(&mut app);
+        let (initial_model, initial_sketch, initial_hl) = consume_design_uploads(&app);
+        assert!(initial_model.is_some() && initial_sketch.is_some() && initial_hl.is_some());
+        let initial_keys = app.viewport.upload_keys_for_test();
+        assert_ne!(initial_keys[0], 0);
+
+        app.run("form.prototype.create", json!({})).unwrap();
+        let proj = crate::viewport::projection(&app, rect);
+        let _ = crate::test_support::frame(&ctx, egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| render(&mut app, ui, &proj));
+        let form_scene = app.forms_prototype.slot.lock().unwrap().take().unwrap();
+        assert!(!form_scene.tris.is_empty(), "creating a form uploads form geometry to the shared GPU renderer");
+
+        app.run("form.prototype.close", json!({})).unwrap();
+        assert!(app.session.forms_prototype.is_none());
+
+        draw_design(&mut app);
+        let (reuploaded_model, reuploaded_sketch, reuploaded_hl) = consume_design_uploads(&app);
+        let restored = reuploaded_model.expect("cancelling a new form must re-upload the empty design scene to replace the form's GPU batches");
+        assert!(restored.tris.is_empty() && restored.instanced.is_empty(), "empty design scene has no form body geometry");
+        assert!(reuploaded_sketch.is_some(), "sketch scene must re-upload after cancelling a form");
+        assert!(reuploaded_hl.is_some(), "highlight scene must re-upload after cancelling a form");
+    }
+    #[test]
+    fn cancelling_edited_form_reuploads_original_design_scene() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: Some(egui_wgpu::wgpu::TextureFormat::Depth32Float),
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        });
+        app.run("form.prototype.create", json!({"primitive":"box","dimensions":[10,10,10],"segments":[1,1,1],"levels":0})).unwrap();
+        let feature = app.run("form.prototype.commit", json!({"name":"BoxForm","tolerance":0.05})).unwrap()["feature"].as_u64().unwrap();
+
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0));
+        let ctx = egui::Context::default();
+        let draw_design = |app: &mut SolveApp| {
+            let _ = crate::test_support::frame(&ctx, egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+                crate::viewport::show(app, ui);
+            });
+        };
+        let consume_design_uploads = |app: &SolveApp| {
+            let [model, sketch, hl, _] = app.viewport.upload_slots_for_test();
+            (model.lock().unwrap().take(), sketch.lock().unwrap().take(), hl.lock().unwrap().take())
+        };
+
+        draw_design(&mut app);
+        let (initial_model, _, _) = consume_design_uploads(&app);
+        assert!(initial_model.is_some());
+        let original_key = app.viewport.upload_keys_for_test()[0];
+        assert_ne!(original_key, 0);
+
+        app.run("form.edit", json!({"feature":feature})).unwrap();
+        app.run("form.prototype.parameters", json!({"dimensions":[25,25,25]})).unwrap();
+        let proj = crate::viewport::projection(&app, rect);
+        let _ = crate::test_support::frame(&ctx, egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| render(&mut app, ui, &proj));
+        assert!(app.forms_prototype.slot.lock().unwrap().take().is_some());
+
+        app.run("form.prototype.close", json!({})).unwrap();
+        assert!(app.session.forms_prototype.is_none());
+
+        draw_design(&mut app);
+        assert_eq!(app.viewport.upload_keys_for_test()[0], original_key, "document scene key is unchanged after cancelling form edit");
+        let (reuploaded_model, reuploaded_sketch, reuploaded_hl) = consume_design_uploads(&app);
+        assert!(
+            reuploaded_model.is_some(),
+            "cancelling an edited form must re-upload the original design scene even when the document scene key matches"
+        );
+        assert!(reuploaded_sketch.is_some());
+        assert!(reuploaded_hl.is_some());
     }
     #[test]
     fn all_filter_paints_unselected_surface_points_and_clicks_them() {
@@ -4022,6 +4334,27 @@ mod tests {
         assert_eq!(app.forms_prototype.elements, BTreeSet::from([Element::Vertex(id)]));
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), source);
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().inspect()["undo"], 0);
+    }
+
+    #[test]
+    fn ctrl_click_deselects_a_frozen_point_with_soft_selection_on() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("form.prototype.create", &json!({"primitive":"face","segments":[2,2,1],"levels":0})).unwrap();
+        fit(&mut app);
+        app.forms_prototype.pick = Pick::Vertex;
+        app.forms_prototype.soft.enabled = true;
+        app.forms_prototype.soft.radius = "1 mm".into();
+        let projection = crate::viewport::projection(&app, Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0)));
+        let f = app.session.forms_prototype.as_ref().unwrap();
+        let id = f.cage.points.iter().position(|&p| p == Vec3::ZERO).unwrap();
+        let point = projection.to_screen(f.surface.vertices[id]).unwrap();
+        app.session.execute("form.prototype.freeze", &json!({"vertices":[id]})).unwrap();
+        for selected in [true, false] {
+            begin_drag(&mut app, &projection, point, egui::Modifiers::COMMAND);
+            assert!(app.forms_prototype.drag.is_none());
+            selection::release_blocked_drag(&mut app);
+            assert_eq!(app.forms_prototype.elements.contains(&Element::Vertex(id)), selected);
+        }
     }
 
     #[test]

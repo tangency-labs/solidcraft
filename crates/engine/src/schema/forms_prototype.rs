@@ -1,5 +1,37 @@
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+use std::borrow::Cow;
+
+/// A Form continuity level, as Match's `order` and Surface's `continuity` take it: the word every
+/// other continuity takes, `g0`, `g1` or `g2` (any case), or the number the design keeps, 0, 1 or
+/// 2. The design keeps the number, so a design saved either way opens in any version.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Level(pub usize);
+
+impl<'de> Deserialize<'de> for Level {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let level = match Value::deserialize(d)? {
+            Value::Number(n) => n.as_u64().and_then(|n| usize::try_from(n).ok()),
+            Value::String(word) => solidcraft_kernel::Continuity::parse(&word).map(|g| g.order()),
+            _ => None,
+        };
+        level.map(Level).ok_or_else(|| D::Error::custom("must be a continuity: g0, g1 or g2 (or its number, 0, 1 or 2)"))
+    }
+}
+
+impl JsonSchema for Level {
+    fn schema_name() -> Cow<'static, str> {
+        "FormContinuity".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "A continuity: `g0`, `g1` or `g2`, or its number (0, 1 or 2).",
+            "anyOf": [{"type": "string", "pattern": "^\\s*[gG][0-4]\\s*$"}, {"type": "integer", "minimum": 0}]
+        })
+    }
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -123,6 +155,11 @@ pub struct Quality {
     pub levels: usize,
 }
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Isolate {
+    pub isolated: bool,
+}
+#[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectionTool {
     Flatten,
@@ -145,10 +182,88 @@ pub struct Project {
     pub direction: Option<[f64; 3]>,
     pub origin: Option<[f64; 3]>,
 }
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SmoothMode {
+    /// Toward the average of the neighbours along the cage edges.
+    #[default]
+    Smooth,
+    /// Only the part of that step along the cage.
+    EvenOut,
+}
+fn one() -> usize {
+    1
+}
+fn control_points() -> ProjectionPoints {
+    ProjectionPoints::Control
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Smooth {
+    /// The points to move; every point when empty.
+    #[serde(default)]
+    pub vertices: Vec<usize>,
+    /// One weight from 0 to 1 for each of `vertices`, which scales `strength` for that point.
+    pub weights: Option<Vec<f64>>,
+    #[serde(default)]
+    pub mode: SmoothMode,
+    /// The part of each step a point takes, above 0 and at most 1.
+    #[serde(default = "half")]
+    pub strength: f64,
+    /// 1 to 100.
+    #[serde(default = "one")]
+    pub iterations: usize,
+    /// Control points unless `surface` is given.
+    #[serde(default = "control_points")]
+    pub points: ProjectionPoints,
+}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Symmetry {
     pub axis: Option<usize>,
+}
+/// Points to freeze or unfreeze: given points, both ends of the given edges and the corners of
+/// the given logical faces, or with `all` every point.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Freeze {
+    #[serde(default)]
+    pub vertices: Vec<usize>,
+    #[serde(default)]
+    pub edges: Vec<[usize; 2]>,
+    #[serde(default)]
+    pub faces: Vec<usize>,
+    /// True freezes the points, false unfreezes them.
+    #[serde(default = "yes")]
+    pub freeze: bool,
+    /// Every point instead of the given ones; with `freeze: false` this unfreezes all.
+    #[serde(default)]
+    pub all: bool,
+}
+/// Which side of the mirror plane keeps its shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MirrorKeep {
+    /// The side the plane normal points to.
+    #[default]
+    Positive,
+    /// The side opposite the plane normal.
+    Negative,
+    /// Both sides meet halfway.
+    Average,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MakeSymmetric {
+    /// One of the Form's own mirror planes: 0 (YZ), 1 (XZ), 2 (XY). Give this or `plane`.
+    pub axis: Option<usize>,
+    /// Any other plane: an origin plane, a construction plane, {origin?, normal} or a picked
+    /// planar face {face, body?, index?}.
+    pub plane: Option<super::types::PlaneOrFace>,
+    #[serde(default)]
+    pub keep: MirrorKeep,
+    /// In mm (0.01): the report counts differences larger than this. It changes nothing else.
+    pub tolerance: Option<f64>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -158,6 +273,11 @@ pub struct Empty {}
 pub struct Commit {
     pub name: Option<String>,
     pub operation: Option<String>,
+    /// `true` makes the Form in its own component; `false` takes an edited Form out of the
+    /// component it started.
+    pub new_component: Option<bool>,
+    /// The name of the component `new_component` makes.
+    pub component_name: Option<String>,
     #[serde(default)]
     pub targets: Vec<String>,
     pub tolerance: Option<f64>,
@@ -252,6 +372,8 @@ pub struct ToolPreview {
     pub matching: Option<Match>,
     pub topology: Option<Topology>,
     pub project: Option<Project>,
+    pub smooth: Option<Smooth>,
+    pub make_symmetric: Option<MakeSymmetric>,
     pub unweld: Option<Unweld>,
     pub weld: Option<Weld>,
 }
@@ -266,7 +388,7 @@ pub struct Surface {
     #[serde(default = "two")]
     pub segments: [usize; 2],
     #[serde(default)]
-    pub continuity: usize,
+    pub continuity: Level,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -280,7 +402,7 @@ pub struct Match {
     pub edges: Option<Vec<usize>>,
     pub edge: [usize; 2],
     #[serde(default)]
-    pub order: usize,
+    pub order: Level,
     pub position_mm: Option<f64>,
     pub tangent_deg: Option<f64>,
     pub curvature_relative: Option<f64>,
@@ -370,6 +492,13 @@ pub struct ExtrudeDrag {
 }
 #[derive(Serialize, JsonSchema)]
 pub struct Reply {
+    /// Only the active Form is shown while sculpting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isolated: Option<bool>,
+    /// Retained authoring data whose external support needs explicit reattachment (null when
+    /// there is none).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repair: Option<String>,
     /// Logical seam edges created by base cage Insert Loop.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loop_seams: Option<Vec<[usize; 2]>>,
@@ -397,8 +526,21 @@ pub struct Reply {
     pub tool_preview: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hierarchy: Option<serde_json::Value>,
+    /// The Form's own mirror plane through its origin (0 YZ, 1 XZ, 2 XY); null with symmetry off,
+    /// but also with a mirror about another plane, an offset one included.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symmetry: Option<usize>,
+    /// The mirror plane whenever the Form is mirrored: {origin, normal} in mm in the editor's
+    /// frame.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symmetry_plane: Option<serde_json::Value>,
+    /// Frozen points: logical point IDs that edits leave where they are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frozen: Option<Vec<usize>>,
+    /// What Make Symmetric did: groups (mirrored pairs), fixed (points on the plane), moved,
+    /// largest_move, mismatched, deviation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub make_symmetric: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edge_creases: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
