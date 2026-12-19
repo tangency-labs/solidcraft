@@ -4114,7 +4114,7 @@ mod tests {
         token.cancel();
         let mut k = Kernel::default();
         k.set_cancel_token(token);
-        let section = BSplineCurve::create_line_segment(1, Vec3::ZERO, Vec3::X).unwrap();
+        let section = BSplineCurve::create_line_segment(3, Vec3::ZERO, Vec3::X).unwrap();
         assert!(matches!(
             smooth_two_arc_sections(&k, &mut [section]),
             Err(SolidError::Cancelled { .. })
