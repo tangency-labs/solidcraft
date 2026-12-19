@@ -846,7 +846,7 @@ fn issue_30027_shell_parts_at_scale_1000_with_a_round_a_hair_larger_than_the_wal
         Vec3::new(56_800.0, 1_600.0, 25_000.0),
         Vec3::new(56_800.0, 38_400.0, 25_000.0),
     ];
-    let rounded = fillet(&fillet(&block, &uprights, 8_000.0).unwrap(), &tops, 3_000.0001);
+    let rounded = fillet(&fillet(&block, &uprights, 8_000.0).unwrap(), &tops, 3000.0001);
     shell_30027("crown at scale 1000, d=1e-4", rounded, Vec3::new(30_000.0, 20_000.0, 0.0), 3_000.0, crown, &mut failures);
     assert!(failures.is_empty(), "#30027 at scale 1000, {} of 3 refused or wrong:\n{}", failures.len(), failures.join("\n"));
 }
