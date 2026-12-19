@@ -7036,6 +7036,10 @@ impl Session {
     ) -> Result<ComputedCommands> {
         let editor_original = original.as_ref().map(|session| session.doc.clone());
         let mut computed = self.scratch();
+        // Preserve an explicit path placed on the scratch source (e.g. off-thread
+        // `component.break_link` resolving relative links against the owning design's folder).
+        // Normal scratch callers leave `self.path` as `None`.
+        computed.path.clone_from(&self.path);
         computed.plugin_state.defer_user_settings();
         // UI consent travels to the worker invocation, never to the source identity that is
         // compared with the live session when accepting its result.
@@ -7678,6 +7682,7 @@ impl Session {
         self.design_state = computed.design_state;
         self.design_revision = computed.design_revision;
         self.ids = computed.ids;
+        self.issued_ids = self.issued_ids.max(computed.issued_ids).max(self.doc.next_id);
         self.model = computed.model;
         // A copy taken while the design was rebuilt beside the window, back after that rebuild
         // landed: its model is built on the other build's, so the design is rebuilt again.

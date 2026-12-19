@@ -418,8 +418,14 @@ pub fn intercept(app: &mut SolveApp, req: &crate::control::ControlRequest) -> bo
     let stops: VecDeque<_> = match method {
         "engine.execute" | "command" => {
             let Some(cmd) = params.get("command").or(params.get("id")).and_then(Value::as_str) else { return false };
-            // External code is handed to the dedicated transaction worker, never replayed by the cursor.
-            if cmd.eq_ignore_ascii_case("plugin.run") {
+            // External code and off-thread Break Link are handed to dedicated transaction workers,
+            // never replayed synchronously on the window thread by the cursor.
+            if cmd.eq_ignore_ascii_case("plugin.run")
+                || (cfg!(not(target_arch = "wasm32"))
+                    && app.apply_off_thread.is_some()
+                    && app.preferences.agent_off_thread
+                    && solidcraft_engine::find_command(cmd).is_some_and(|spec| spec.id == "component.break_link"))
+            {
                 return false;
             }
             let inner = params.get("params").cloned().unwrap_or(json!({}));
