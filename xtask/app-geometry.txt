@@ -2549,7 +2549,6 @@ crates/ui-kit/src/file_view.rs:FileView::action_tile components=1
 crates/ui-kit/src/file_view.rs:FileView::back_to components=1
 crates/ui-kit/src/file_view.rs:sample_height components=1
 crates/ui-kit/src/framing.rs:frame_guides distance=1
-crates/ui-kit/src/history.rs:HistoryChip::paint components=1
 crates/ui-kit/src/history.rs:StripHeading::paint components=1
 crates/ui-kit/src/history_group.rs:HistoryGroupChip::paint components=2
 crates/ui-kit/src/hole_figure.rs:dimension distance=1,normalized=1
