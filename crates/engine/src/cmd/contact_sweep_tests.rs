@@ -366,6 +366,47 @@ fn contact_meshes_are_made_once_per_body() {
     assert!(changed.iter().map(|m| m.bounds().max.z).fold(0.0, f64::max) > 11.0, "the joined box is in the contact mesh");
 }
 
+/// A linkage of four parts in one contact set: making its contact geometry reads each occurrence of
+/// the design once to find the parts placed in each component, not once for each placement the walk
+/// down the design passes.
+#[test]
+fn contact_geometry_reads_each_occurrence_of_the_design_once() {
+    let mut s = Session::default();
+    for (name, x) in [("Base", 0.0), ("Crank", 20.0), ("Coupler", 40.0), ("Rocker", 60.0)] {
+        part(&mut s, name, &[block([x, 0.0, 0.0], [x + 10.0, 10.0, 10.0], "new")]);
+    }
+    let base = occurrence(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    for (name, a, b, x) in
+        [("Crank pin", "Base", "Crank", 15.0), ("Coupler pin", "Crank", "Coupler", 35.0), ("Rocker pin", "Coupler", "Rocker", 55.0)]
+    {
+        let at = |o: &str| json!({"occurrence": o, "point": [x, 5, 5], "z": [0, 0, 1]});
+        run(&mut s, "joint.create", json!({"type": "revolute", "a": at(a), "b": at(b), "name": name}));
+    }
+    run(&mut s, "contact.create", json!({"occurrences": ["Base", "Crank", "Coupler", "Rocker"]}));
+    super::OCCURRENCES_READ.with(|c| c.set(0));
+    let g = super::ContactGeometry::new(&s).unwrap();
+    assert_eq!(g.bodies.len(), 4);
+    assert_eq!(s.doc.occurrences.len(), 4);
+    assert_eq!(super::OCCURRENCES_READ.with(Cell::get), 4, "each occurrence once");
+}
+
+/// A body added to a part between two drives is found under that part by the second: the slider,
+/// clear of it on the first drive, stops on it.
+#[test]
+fn a_body_added_to_a_part_between_two_drives_stops_the_next_one() {
+    let mut s = slider();
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 12}));
+    assert!((rail_value(&s) - 12.0).abs() < 1e-9);
+    run(&mut s, "component.activate", json!({"component": "A"}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 10, "height": 10, "corner": [14, 0, 0], "operation": "new"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    assert_eq!(super::ContactGeometry::new(&s).unwrap().bodies.len(), 3);
+    let result = run(&mut s, "joint.drive", json!({"joint": "Rail", "value": -30}));
+    assert!(result["stopped_by_contact"].is_object(), "{result}");
+    assert!((rail_value(&s) - 6.0).abs() < 2e-3, "stopped on the added body, not on the part's first: {}", rail_value(&s));
+}
+
 #[test]
 fn revolute_cannot_cross_a_blocker_between_clear_endpoints() {
     let mut s = Session::default();

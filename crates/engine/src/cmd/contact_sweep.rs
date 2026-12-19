@@ -471,9 +471,18 @@ fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: Bod
     // The budget counts only the placements walked: the members, everything under them and the
     // way down to them. Parts the design places elsewhere do not use it up (#27045).
     let toward = components_toward(&doc, members);
+    // The occurrences placed in each component and the bodies made in each, in the design's order,
+    // found once: the walk below asks for the occurrences at every placement it passes, and the
+    // design's lookup for all bodies at once searches its features once, not once per body.
+    let mut placed_in: HashMap<u64, Vec<&solidcraft_doc::Occurrence>> = HashMap::new();
+    for occurrence in &doc.occurrences {
+        placed_in.entry(occurrence.parent).or_default().push(occurrence);
+    }
+    #[cfg(test)]
+    OCCURRENCES_READ.with(|c| c.set(c.get() + doc.occurrences.len()));
     let mut bodies_by_component: HashMap<u64, Vec<&solidcraft_doc::ModelBody>> = HashMap::new();
-    for body in &state.bodies {
-        bodies_by_component.entry(s.doc.model_body_component(body)).or_default().push(body);
+    for (body, component) in state.bodies.iter().zip(s.doc.model_body_components(&state)) {
+        bodies_by_component.entry(component).or_default().push(body);
     }
     let mut kept_placements: Vec<(u64, Vec<u64>)> = Vec::new();
     let mut per_member: BTreeMap<u64, usize> = BTreeMap::new();
@@ -487,7 +496,7 @@ fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: Bod
         }
         let owner = path.iter().copied().find(|id| *id != 0 && members.contains(id));
         let kept = owner.is_some();
-        for occurrence in doc.occurrences.iter().filter(|o| o.parent == component) {
+        for occurrence in placed_in.get(&component).into_iter().flatten() {
             if !kept && !members.contains(&occurrence.id) && !toward.contains(&occurrence.component) {
                 continue;
             }
@@ -1783,6 +1792,12 @@ fn segment_closest(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3) {
         }
     };
     (p1 + d1 * s, p2 + d2 * t)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many occurrences [`bodies_under`] read to find those placed in each component (tests).
+    static OCCURRENCES_READ: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
