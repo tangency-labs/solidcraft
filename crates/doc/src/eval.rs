@@ -29839,10 +29839,14 @@ fn replay_planned(
                     let mut reach_of = Vec::with_capacity(count);
                     for (moved_spot, prefix) in moved.by_ref().take(count) {
                         let at = starts.next().unwrap_or_else(|| hole_on_surface_in(st, moved_spot, d, hole_scope(src), from_inside));
-                        // A copy over the mouth of a bore this hole already drilled (a mirror of the
-                        // hole and its earlier mirror across the same plane) starts where the hole
+                        // A copy over the open mouth of a bore this hole already drilled (a mirror of
+                        // the hole and its earlier mirror across the same plane) starts where the hole
                         // started, not on the floor of that bore, so it drills the same bore again.
-                        let at = if reprobe_own_bore && moved_spot.dist(at) > own_bore_eps && starts_on_own_bore(st, src, at, hole_scope(src)) {
+                        // Only a start found by going on along the drilling direction from the spot
+                        // counts: a copy whose spot lies in material below the bore's floor (a pattern
+                        // that continues the hole down its own axis) is found by going back, and
+                        // starts on that floor.
+                        let at = if reprobe_own_bore && (at - moved_spot).dot(d) > own_bore_eps && starts_on_own_bore(st, src, at, hole_scope(src)) {
                             inputs.before(sources, src).map_or(at, |before| hole_on_surface_in(before, moved_spot, d, hole_scope(src), from_inside))
                         } else {
                             at
