@@ -1222,7 +1222,7 @@ fn resolve_uncached(
                 }
                 // Square to a solid's face: SMLib's drop of the curve onto its surface.
                 (Some(target), None) => {
-                    (wires, exact) = dropped_wires(target, q, &path, size)?;
+                    (wires, exact) = dropped_wires(target, f, q, &path, size)?;
                 }
                 // A mesh body has only its triangles: the curve projected onto them.
                 (None, Some(along)) => {
@@ -1582,14 +1582,61 @@ fn projected_wires(
     joined_wires(first_hits(target, face, curves, toward, &source)?, size * 1e-6)
 }
 
-/// The curve `path` dropped onto the face of `target` at `at` along the face's own normal: each
-/// point to its foot on the face's surface (SMLib's surface drop), joined into wires as a
-/// projection's are. A point has one foot on the face, so there is no near or far side to keep.
-fn dropped_wires(target: &crate::ModelBody, at: Vec3, path: &[crate::kernel::PathSeg], size: f64) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
+/// The curve `path` dropped onto face `face` of `target` (the face at `at`) along the face's own
+/// normal: each point to its foot on the face's surface (SMLib's surface drop), joined into
+/// wires as a projection's are. A point has one foot on the face, so there is no near or far
+/// side to keep. The drop runs over the face's whole surface, its trims aside, so a piece that
+/// lands outside the face (in a hole of it, or past its edge) is left out, as a projection's
+/// pieces that miss the face are ([`on_face`]); none left is refused.
+fn dropped_wires(
+    target: &crate::ModelBody,
+    face: u32,
+    at: Vec3,
+    path: &[crate::kernel::PathSeg],
+    size: f64,
+) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
     let curves = crate::kernel::drop_path_onto_face(&target.body, at, path)?;
+    let curves = on_face(target, face, curves, size)?;
+    if curves.is_empty() {
+        return Err(DocError::Invalid("no curve on the face: the curve drops onto the face's surface only outside the face".into()));
+    }
     let tolerance = 1e-9 * size.max(1.0);
     let curves = curves.into_iter().map(|(c, interval)| (crate::project3d::without_smooth_joints(&c, tolerance), interval)).collect();
     joined_wires(curves, size * 1e-6)
+}
+
+/// Of the curves dropped onto the surface of face `face` of `target`, the ones on the face
+/// itself: each piece whose ends and middle lie on the face, decided exactly on its surface and
+/// trims (the kernel's `point_lies_on_face`), within a few millionths of the body's
+/// size `size`. A piece in a hole or past the face's edge is left out. A piece with its middle
+/// on the face and an end off it crosses the face's edge, which the drop does not cut at; it is
+/// refused rather than kept running off the face.
+fn on_face(
+    target: &crate::ModelBody,
+    face: u32,
+    curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>,
+    size: f64,
+) -> Result<Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>> {
+    let tolerance = 4e-6 * size;
+    let lies_on = |p: Vec3| -> Result<bool> {
+        Ok(target.body.point_lies_on_face(face as usize, p, tolerance).map_err(|e| DocError::Invalid(format!("dropped curve: {e}")))?.is_some())
+    };
+    let mut kept = Vec::with_capacity(curves.len());
+    for (curve, interval) in curves {
+        let eval = solidcraft_kernel::record_eval().curve(&curve).map_err(|e| DocError::Invalid(format!("dropped curve: {e}")))?;
+        let point = |t: f64| eval.point(t).ok_or_else(|| DocError::Invalid("dropped curve: a point it does not give".into()));
+        if !lies_on(point(0.5 * (interval[0] + interval[1]))?)? {
+            continue;
+        }
+        if !(lies_on(point(interval[0])?)? && lies_on(point(interval[1])?)?) {
+            return Err(DocError::Invalid(
+                "the curve dropped along the face's normal runs off the face's edge; project it along a direction, or pick a face it lies over"
+                    .into(),
+            ));
+        }
+        kept.push((curve, interval));
+    }
+    Ok(kept)
 }
 
 /// Of the curves a parallel projection along `toward` made on a face of `target`, the ones the

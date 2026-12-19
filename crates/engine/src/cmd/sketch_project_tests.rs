@@ -3004,6 +3004,45 @@ fn project_to_surface_along_the_face_normal_and_from_a_3d_curve() {
     }
 }
 
+/// Project to Surface along the face's normal keeps to the face itself, not its whole surface:
+/// on a 40 x 40 x 10 plate with a hole of diameter 10 in its top at (20, 20), a circle of radius 3
+/// at z = 15 over the hole drops onto the top's plane inside the hole, off the face, and is
+/// refused; a circle of radius 8 about the same centre drops onto the top around the hole, at
+/// z = 10, and is kept.
+#[test]
+fn project_to_surface_along_the_face_normal_keeps_to_the_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 10, "depth": 5}));
+    let source = run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 15, "name": "Over"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 20], "radius": 3, "id": "inside"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 20], "radius": 8, "id": "around"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create3d", json!({"name": "P"}));
+    let error = s
+        .execute(
+            "sketch.project_to_surface",
+            &json!({"curves": [{"sketch": source, "curve": "inside"}], "face": [5, 5, 10], "body": "Plate", "direction": "face_normal"}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no curve on the face"), "{error}");
+
+    let r = run(
+        &mut s,
+        "sketch.project_to_surface",
+        json!({"curves": [{"sketch": source, "curve": "around"}], "face": [5, 5, 10], "body": "Plate", "direction": "face_normal"}),
+    );
+    let link = r["links"][0]["link"].as_str().unwrap().to_string();
+    let st = s.model.state();
+    let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+    let pts: Vec<cad_values::Vec3> = sk.link_wires(&link).iter().filter_map(|w| sk.wires.get(*w)).flat_map(|w| w.pts.clone()).collect();
+    assert!(pts.len() > 8, "{r}");
+    for p in &pts {
+        assert!((p.z - 10.0).abs() < 1e-6 && ((p.x - 20.0).det_hypot(p.y - 20.0) - 8.0).abs() < 1e-4, "{p:?}");
+    }
+}
+
 /// Project to Surface from a sketch on a pocket's floor onto a bore below it: the floor is a face
 /// of the body the sketch lies on, not the picked face, so the projecting lines go on through it
 /// and the material under it to the top of the bore. The lines meet the bore twice; the curve is
