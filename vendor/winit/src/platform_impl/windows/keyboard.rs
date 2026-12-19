@@ -2,8 +2,9 @@ use std::char;
 use std::ffi::OsString;
 use std::mem::MaybeUninit;
 use std::os::windows::ffi::OsStringExt;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -65,10 +66,17 @@ pub struct MessageAsKeyEvent {
 pub struct KeyEventBuilder {
     event_info: Mutex<Option<PartialKeyEventInfo>>,
     pending: PendingEventQueue<MessageAsKeyEvent>,
+    // SolidCraft: set while an Alt+Numpad digit sequence is being typed (#35171). See
+    // `alt_numpad_char_events`.
+    alt_numpad_digits: AtomicBool,
 }
 impl Default for KeyEventBuilder {
     fn default() -> Self {
-        KeyEventBuilder { event_info: Mutex::new(None), pending: Default::default() }
+        KeyEventBuilder {
+            event_info: Mutex::new(None),
+            pending: Default::default(),
+            alt_numpad_digits: AtomicBool::new(false),
+        }
     }
 }
 impl KeyEventBuilder {
@@ -104,6 +112,15 @@ impl KeyEventBuilder {
                     MatchResult::MessagesToDispatch(self.pending.complete_multi(key_events))
                 },
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
+                    // SolidCraft: remember whether an Alt+Numpad digit sequence is being typed
+                    // (#35171): the digits only compose when Alt is held, and Alt is held is
+                    // exactly what a menu-level (WM_SYSKEYDOWN) numpad digit means. Any other
+                    // key press ends the sequence.
+                    self.alt_numpad_digits.store(
+                        msg_kind == WM_SYSKEYDOWN
+                            && (VK_NUMPAD0..=VK_NUMPAD9).contains(&(wparam as VIRTUAL_KEY)),
+                        Ordering::Relaxed,
+                    );
                     if msg_kind == WM_SYSKEYDOWN && wparam as VIRTUAL_KEY == VK_F4 {
                         // Don't dispatch Alt+F4 to the application.
                         // This is handled in `event_loop.rs`
@@ -168,6 +185,19 @@ impl KeyEventBuilder {
                 WM_CHAR | WM_SYSCHAR => {
                     let mut event_info = self.event_info.lock().unwrap();
                     if event_info.is_none() {
+                        // SolidCraft: Alt+Numpad character entry, e.g. Alt+0177 for `±`, posts the
+                        // composed character when Alt is released, with no preceding keydown to
+                        // hang the text on, so without this the character was silently dropped and
+                        // no text field ever saw it (#35171). When an Alt+Numpad digit sequence
+                        // was just typed, synthesise a balanced pressed/released key event from
+                        // the character itself; anything else that arrives without an outstanding
+                        // keydown - IME text, which the IME context answers through its own
+                        // messages - keeps being ignored.
+                        if self.alt_numpad_digits.swap(false, Ordering::Relaxed) {
+                            if let Some(events) = Self::alt_numpad_char_events(wparam) {
+                                return MatchResult::MessagesToDispatch(events);
+                            }
+                        }
                         trace!(
                             "Received a CHAR message but no `event_info` was available. The \
                              message is probably IME, returning."
@@ -411,6 +441,52 @@ impl KeyEventBuilder {
         }
 
         key_events
+    }
+
+    /// SolidCraft: a balanced pressed/released pair of key events for one Alt+Numpad composed
+    /// character, `None` if this WM_CHAR / WM_SYSCHAR is not one (a control character or an
+    /// unpaired surrogate). The pair keeps the key stream balanced: a synthesized press without
+    /// a release would leave the key logically held and swallow later input. See the
+    /// `WM_CHAR | WM_SYSCHAR` arm above.
+    fn alt_numpad_char_events(wparam: WPARAM) -> Option<Vec<MessageAsKeyEvent>> {
+        let ch = char::from_u32(wparam as u32)?;
+        if ch.is_control() {
+            return None;
+        }
+        let mut utf16parts = [0u16; 2];
+        let len = ch.encode_utf16(&mut utf16parts).len();
+        let utf16parts = utf16parts[..len].to_vec();
+        let mut utf8 = [0u8; 4];
+        let char_key = Key::Character(SmolStr::new(ch.encode_utf8(&mut utf8)));
+        let pressed = PartialKeyEventInfo {
+            vkey: VK_MENU,
+            key_state: ElementState::Pressed,
+            is_repeat: false,
+            physical_key: PhysicalKey::Unidentified(NativeKeyCode::Windows(VK_MENU)),
+            location: KeyLocation::Standard,
+            logical_key: PartialLogicalKey::TextOr(Key::Unidentified(NativeKey::Windows(VK_MENU))),
+            key_without_modifiers: char_key.clone(),
+            utf16parts: utf16parts.clone(),
+            text: PartialText::System(utf16parts),
+        };
+        // The release carries no text, like a real key release, but it must name the same
+        // character key as the press: egui tracks `keys_down` per logical key, and a release
+        // naming a different key (e.g. Alt) would never clear an ASCII composition's key.
+        let released = PartialKeyEventInfo {
+            vkey: VK_MENU,
+            key_state: ElementState::Released,
+            is_repeat: false,
+            physical_key: PhysicalKey::Unidentified(NativeKeyCode::Windows(VK_MENU)),
+            location: KeyLocation::Standard,
+            logical_key: PartialLogicalKey::This(char_key.clone()),
+            key_without_modifiers: char_key.clone(),
+            utf16parts: Vec::new(),
+            text: PartialText::Text(None),
+        };
+        Some(vec![
+            MessageAsKeyEvent { event: pressed.finalize(), is_synthetic: false },
+            MessageAsKeyEvent { event: released.finalize(), is_synthetic: false },
+        ])
     }
 
     fn create_synthetic(
@@ -1240,4 +1316,46 @@ pub(crate) fn scancode_to_physicalkey(scancode: u32) -> PhysicalKey {
         0xe030 => KeyCode::AudioVolumeUp,
         _ => return PhysicalKey::Unidentified(NativeKeyCode::Windows(scancode as u16)),
     })
+}
+
+/// SolidCraft: tests for the Alt+Numpad composed-character synthesis (#35171).
+#[cfg(test)]
+mod alt_numpad_tests {
+    use super::*;
+
+    #[test]
+    fn an_alt_numpad_char_becomes_a_balanced_press_and_release_carrying_its_text() {
+        let events = KeyEventBuilder::alt_numpad_char_events(0xB1).unwrap();
+        assert_eq!(events.len(), 2);
+        let pressed = &events[0].event;
+        assert_eq!(pressed.state, ElementState::Pressed);
+        assert_eq!(pressed.text.as_deref(), Some("\u{b1}"));
+        assert_eq!(pressed.logical_key, Key::Character("\u{b1}".into()));
+        let released = &events[1].event;
+        assert_eq!(released.state, ElementState::Released);
+        assert_eq!(released.text, None);
+        // The release must name the same key as the press, or egui never clears `keys_down`.
+        assert_eq!(released.logical_key, pressed.logical_key);
+    }
+
+    #[test]
+    fn an_ascii_composition_clears_its_egui_key_with_the_release() {
+        // Alt+0065 gives `A`: the press carries its text, the release names the same key with
+        // no text. egui-winit's `on_keyboard_input` only pushes a pressed `Event::Key` when the
+        // logical key maps to one, and pushes the released `Event::Key` likewise, so a release
+        // naming any other key would leave the press's key in egui's `keys_down` forever.
+        let events = KeyEventBuilder::alt_numpad_char_events('A' as usize).unwrap();
+        assert_eq!(events[0].event.text.as_deref(), Some("A"));
+        assert_eq!(events[0].event.logical_key, Key::Character("A".into()));
+        assert_eq!(events[1].event.state, ElementState::Released);
+        assert_eq!(events[1].event.text, None);
+        assert_eq!(events[1].event.logical_key, Key::Character("A".into()));
+    }
+
+    #[test]
+    fn control_characters_and_invalid_units_stay_unsynthesised() {
+        assert!(KeyEventBuilder::alt_numpad_char_events('\r' as usize).is_none());
+        // A lone high surrogate cannot name a character on its own.
+        assert!(KeyEventBuilder::alt_numpad_char_events(0xd800).is_none());
+    }
 }
