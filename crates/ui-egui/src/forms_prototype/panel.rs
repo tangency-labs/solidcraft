@@ -66,30 +66,36 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     ui.add_enabled_ui(!busy, |ui| {
                         selection(app, ui);
                         controls::transform_mode(app, ui);
+                        if let Some(form) = app.session.forms_prototype.as_ref()
+                            && (form.isolated || !app.session.model.state().bodies.is_empty() || !form.parts.is_empty())
+                        {
+                            let mut isolated = form.isolated;
+                            let r = ui_kit::checkbox(ui, tr!(app, "forms.prototype.isolate"), &mut isolated);
+                            crate::scenario::publish_handle("forms_isolate", r.rect.center());
+                            if r.changed() {
+                                run(app, "form.prototype.isolate", json!({"isolated":isolated}));
+                            }
+                        }
                         if compact && !profile {
                             tools::show_switches(app, ui, true);
                         }
                     });
                 }
                 header_status(app, ui);
-                if !compact || !modal {
+                if !modal {
                     diagnostics::show_status(app, ui);
                 }
-                if !compact {
+                if !compact && !modal {
                     diagnostics::show_legacy_details(app, ui);
                 }
                 ui.separator();
                 ui.add_enabled_ui(!busy, |ui| {
-                    let scroll = match (compact, modal) {
-                        (true, true) => "forms_active_tool_scroll",
-                        (true, false) => "forms_compact_panel_scroll",
-                        _ => "forms_panel_scroll",
-                    };
+                    if modal {
+                        tool_panel::show(app, ui);
+                        return;
+                    }
+                    let scroll = if compact { "forms_compact_panel_scroll" } else { "forms_panel_scroll" };
                     egui::ScrollArea::vertical().id_salt(scroll).auto_shrink([false, false]).show(ui, |ui| {
-                        if tool_panel::active(app) {
-                            tool_panel::show(app, ui);
-                            return;
-                        }
                         if app.session.forms_prototype.as_ref().is_some_and(|f| f.repair.is_some()) {
                             repair_settings(app, ui);
                             return;
@@ -448,6 +454,12 @@ fn surface_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::scenario::publish_handle("forms_surface_settings", r.rect.center());
     if r.clicked() {
         tool_panel::start(app, tool_panel::Mode::Surface);
+    }
+    let detach = ui_kit::button(ui, tr!(app, "forms.prototype.detach_surface"), ui_kit::Button::Normal);
+    crate::scenario::publish_handle("forms_detach_surface", detach.rect.center());
+    ui.add(egui::Label::new(tr!(app, "forms.prototype.detach_surface_help")).wrap());
+    if detach.clicked() {
+        run(app, "form.prototype.detach_surface", json!({}));
     }
 }
 fn display(app: &mut SolveApp, ui: &mut egui::Ui) {

@@ -148,6 +148,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             Sweep(crate::dialogs_sweep::SweepOpts),
             /// A curve at a distance along a face, into the sketch being edited (#22414).
             OffsetCurve(crate::dialogs_offset_curve::OffsetCurveOpts),
+            /// A helix wound on a cylindrical or conical face, into the sketch being edited.
+            Helix(crate::dialogs_helix::HelixOpts),
             /// The solid's proposed wall pairs, the limit and the options (#11439).
             Midsurface(crate::dialogs_midsurface::MidOpts),
             /// `rail_fit`: how the guide rails reshape the sections (an index into the sweep dialog's
@@ -224,6 +226,7 @@ impl Surf {
             Surf::Revolve { .. } => "SURFACE REVOLVE",
             Surf::Sweep(_) => "SURFACE SWEEP",
             Surf::OffsetCurve(_) => "OFFSET CURVE",
+            Surf::Helix(_) => "cmd.sketch.helix",
             Surf::Midsurface(_) => "MIDSURFACE",
             Surf::Loft { .. } => "SURFACE LOFT",
             Surf::Blend { .. } => "BLEND SURFACE",
@@ -562,6 +565,7 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
             vec![SelInput::new("Curves", CURVES | EDGES, true).chains(), SelInput::new("Cross curves", CURVES | EDGES, true).chains()]
         }
         Surf::OffsetCurve(_) => crate::dialogs_offset_curve::inputs(),
+        Surf::Helix(_) => crate::dialogs_helix::inputs(),
         Surf::Midsurface(_) => crate::dialogs_midsurface::inputs(),
         Surf::Patch { .. } => {
             vec![
@@ -619,6 +623,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "surface.offset_curve" => {
             Surf::OffsetCurve(crate::dialogs_offset_curve::OffsetCurveOpts::new(crate::dialogs::length_default(&app.session, "5")))
         }
+        "sketch.helix" => Surf::Helix(crate::dialogs_helix::HelixOpts::new(crate::dialogs::length_default(&app.session, "5"))),
         "surface.midsurface" => Surf::Midsurface(crate::dialogs_midsurface::MidOpts::default()),
         "surface.blend" => Surf::Blend { continuity: [Continuity::G1; 2], bulge: [0.0, 0.0], stitch: false },
         "surface.boundary" => Surf::Boundary { continuity: Continuity::G1, join: false, curves: Vec::new() },
@@ -874,6 +879,7 @@ pub(crate) fn rows(
         }
         Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(host, opts, "ss"),
         Surf::OffsetCurve(o) => enter |= crate::dialogs_offset_curve::rows(host, o),
+        Surf::Helix(o) => enter |= crate::dialogs_helix::rows(host, o, inputs, active, drafts),
         Surf::Loft { rail_fit, continuity } => {
             crate::dialogs_sweep::rail_fit_row(host, "sl", rail_fit);
             loft_continuity_rows(host, "sl", continuity);
@@ -1806,6 +1812,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             ("surface.untrim", p)
         }
         Surf::OffsetCurve(o) => crate::dialogs_offset_curve::command(app, o, inputs)?,
+        Surf::Helix(o) => crate::dialogs_helix::command(app, o, inputs)?,
         Surf::Midsurface(o) => crate::dialogs_midsurface::command(o, inputs)?,
         Surf::SplitFace { direction, keep_direction } => {
             if extra.contains_key(SPLIT_MISSING_TARGET) {
@@ -1919,6 +1926,13 @@ fn tool_sel(app: &SolveApp, plane: &PlaneRef, tool: Option<&FaceAt>) -> Option<S
         Some(t) => crate::dialogs::face_sel(&app.session, t.point.0),
         None => crate::dialogs::plane_sel(&app.session, plane),
     }
+}
+
+/// The frame body `name`'s own points are kept in, to where it is shown; `frame` (the feature's
+/// component's) when no body has that name.
+fn body_frame(s: &solidcraft_engine::Session, name: &str, frame: &Mat) -> Mat {
+    let st = s.model.state();
+    s.doc.body_frames(&st).into_iter().find(|(world, ..)| world == name).map_or(*frame, |(.., m)| m)
 }
 
 /// The dialog for editing a surface feature.
@@ -2293,10 +2307,13 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::SurfaceExtend { edges, up_to, neighbours, .. } => {
+        FeatureKind::SurfaceExtend { body, edges, up_to, neighbours, picks_on_bodies, .. } => {
             // The dialog edits the edges, the distance or the plane, face or body they go up to, the
             // continuity, and a law extension with its angle; the rest is kept as it was.
             let mut extra = Map::new();
+            // Where a stored point on `name` is shown: kept in that body's frame (#32918), or in
+            // the feature's component frame as designs saved before it keep them.
+            let saved = |name: &str| if *picks_on_bodies { body_frame(s, name, frame) } else { *frame };
             if !*neighbours {
                 extra.insert("neighbours".into(), json!(false));
             }
@@ -2321,12 +2338,13 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 }
                 _ if to_pick.is_some() => {}
                 Some(ExtendTo::Face(t)) => {
-                    extra.insert("up_to".into(), json!({"body": t.body, "point": shown(&t.point)}));
+                    let at = solidcraft_engine::doc::apply_point(&saved(t.body.as_ref()), t.point.0);
+                    extra.insert("up_to".into(), json!({"body": t.body, "point": pt(at)}));
                 }
                 Some(ExtendTo::Plane(PlaneRef::Custom { plane })) => {
-                    // `surface.extend` takes world coordinates as a new Extend does; its
-                    // constructor moves the kept plane into the component's frame.
-                    extra.insert("up_to".into(), crate::dialogs::fixed_plane_value(frame, plane));
+                    // `surface.extend` takes world coordinates as a new Extend does, and puts the
+                    // kept plane back into the sheet's frame.
+                    extra.insert("up_to".into(), crate::dialogs::fixed_plane_value(&saved(body.as_ref()), plane));
                 }
                 Some(ExtendTo::Plane(PlaneRef::Origin { name })) => {
                     extra.insert("up_to".into(), json!(name));
@@ -2340,7 +2358,13 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             let k = Surf::simple_restore(kind)?;
             let mut ins = inputs(&k);
             if let Some(inp) = ins.first_mut() {
-                inp.items = edges.iter().filter_map(edge).collect();
+                // Each edge on the sheet, in its frame: not an edge of another body that lies at
+                // that point in its own.
+                inp.items = if *picks_on_bodies {
+                    edges.iter().filter_map(|p| crate::dialogs::edge_sel_on(s, Some(body.as_ref()), p.0)).collect()
+                } else {
+                    edges.iter().filter_map(edge).collect()
+                };
             }
             if matches!(k, Surf::Extend { to_object: true, .. }) {
                 let mut active = 0;

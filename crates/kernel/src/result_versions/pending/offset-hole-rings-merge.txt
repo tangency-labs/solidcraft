@@ -1,0 +1,1 @@
+offset: Offset Face on several whole hole or boss walls whose rings reach each other (holes grown until they merge) cuts or adds the rings together instead of being refused
