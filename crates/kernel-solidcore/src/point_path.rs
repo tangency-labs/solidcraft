@@ -8,8 +8,10 @@
 //!
 //! Reading a body edge's path as one straight line is here too ([`edge_line`]), since it is the
 //! same segments: an app that selects the edges running parallel to one asks which edge is
-//! straight and which way it runs, and whether two directions run parallel ([`directions_parallel`]).
+//! straight and which way it runs, and whether two directions run parallel
+//! ([`cad_geom::affine::directions_parallel`]).
 
+use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel};
 use cad_geom::det::DetMath;
 use solidcore_record::brep;
 use solidcore_record::{MAX_BEZIER_DEGREE, Plane, Region2, Vec3};
@@ -18,71 +20,27 @@ use solidcraft_geom::catmull_rom;
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
-use crate::{KernelError, PathSeg, Result, SweepControl};
-
-/// The point `t` of the way along polyline `line` (0 its first point, 1 its last), by length; `None`
-/// for a line of no length. A drawing leader's end on an edge (#22195).
-pub fn polyline_point_at(line: &[Vec3], t: f64) -> Option<Vec3> {
-    let total: f64 = line.windows(2).map(|w| w[0].dist(w[1])).sum();
-    if !(total > 0.0 && t.is_finite()) {
-        return None;
-    }
-    let goal = total * t.clamp(0.0, 1.0);
-    let mut acc = 0.0;
-    for w in line.windows(2) {
-        let l = w[0].dist(w[1]);
-        if l > 0.0 && acc + l >= goal {
-            return Some(w[0] + (w[1] - w[0]) * ((goal - acc) / l));
-        }
-        acc += l;
-    }
-    line.last().copied()
-}
-
-/// How far along polyline `line` its point nearest `at` lies, as a part of its length (0 to 1);
-/// `None` when the polyline has no length. A drawing leader picked on an edge keeps this fraction
-/// so it follows the edge when the model changes (#22195).
-pub fn polyline_fraction_at(line: &[Vec3], at: Vec3) -> Option<f64> {
-    let total: f64 = line.windows(2).map(|w| w[0].dist(w[1])).sum();
-    if !(total > 0.0) {
-        return None;
-    }
-    let (mut acc, mut best) = (0.0, None::<(f64, f64)>);
-    for w in line.windows(2) {
-        let (a, d) = (w[0], w[1] - w[0]);
-        let l = a.dist(w[1]);
-        if l > 0.0 {
-            // How far along the segment the pick's foot is, by solidcore's projection.
-            let s = (solidcore_ops::affine::distance_along(a.into(), d.into(), at.into()) / (l * l)).clamp(0.0, 1.0);
-            let gap = (a + d * s).dist(at);
-            if best.is_none_or(|(g, _)| gap < g) {
-                best = Some((gap, (acc + s * l) / total));
-            }
-        }
-        acc += l;
-    }
-    best.map(|(_, f)| f.clamp(0.0, 1.0))
-}
+use crate::{KernelError, PathSeg, Result, SweepOptions};
 
 /// A sweep path through 3D sketch curves and its pieces: kernel-api's
 /// [`solidcraft_kernel_api::PointPath`] and [`solidcraft_kernel_api::PointPiece`] (a curve the
-/// kernel holds exactly is [`PathPiece::Spans`] of [`PathSeg`]s: a sketch curve,
+/// kernel holds exactly is [`PointPiece::Spans`] of [`PathSeg`]s: a sketch curve,
 /// [`PathSeg::of_sketch`], or a body edge, [`edge_path`]).
-pub use solidcraft_kernel_api::{PointPath, PointPiece as PathPiece};
+pub use solidcraft_kernel_api::{PointPath, PointPiece};
 
 /// The piece's points in its direction of travel: the polyline, or the spline's samples
 /// ([`catmull_rom::samples`]).
-pub fn piece_points(piece: &PathPiece) -> Vec<Vec3> {
+pub fn piece_points(piece: &PointPiece) -> Vec<Vec3> {
     match piece {
-        PathPiece::Polyline(pts) => pts.clone(),
-        PathPiece::Spline { fit, reversed } => {
+        PointPiece::Polyline(pts) => pts.clone(),
+        PointPiece::Spline { fit, reversed } => {
             let mut pts = catmull_rom::samples(fit);
             if *reversed {
                 pts.reverse();
             }
             pts
         }
-        PathPiece::Spans(segs) => {
+        PointPiece::Spans(segs) => {
             let mut pts: Vec<Vec3> = segs.first().map(PathSeg::start).into_iter().collect();
             for s in segs {
                 pts.extend(s.points_after_start(1e-2));
@@ -95,11 +53,11 @@ pub fn piece_points(piece: &PathPiece) -> Vec<Vec3> {
 /// The piece's exact segments in the direction of travel: a spline of three or more fit points
 /// as its spans ([`PathSeg::Bezier`]), a curve held exactly as its segments; `None` for a
 /// polyline (and a spline of one or two points, a point or a line).
-pub fn piece_spans(piece: &PathPiece) -> Result<Option<Vec<PathSeg>>> {
+pub fn piece_spans(piece: &PointPiece) -> Result<Option<Vec<PathSeg>>> {
     let (fit, reversed) = match piece {
-        PathPiece::Spline { fit, reversed } => (fit, reversed),
-        PathPiece::Spans(segs) => return Ok(Some(segs.clone())),
-        PathPiece::Polyline(_) => return Ok(None),
+        PointPiece::Spline { fit, reversed } => (fit, reversed),
+        PointPiece::Spans(segs) => return Ok(Some(segs.clone())),
+        PointPiece::Polyline(_) => return Ok(None),
     };
     let spans = catmull_rom::beziers(fit).ok_or_else(|| KernelError::Invalid("the 3D sketch spline is not finite".into()))?;
     if spans.is_empty() {
@@ -160,7 +118,7 @@ pub(crate) fn path_segs_by_piece(path: &PointPath) -> Result<Vec<(PathSeg, usize
 
 /// Sweep a planar region along a path through 3D sketch curves: its splines exactly, its
 /// polylines as lines (through SMLib).
-pub fn sweep_point_path_with(plane: &Plane, region: &Region2, path: &PointPath, ctl: &SweepControl) -> Result<Body> {
+pub fn sweep_point_path_with(plane: &Plane, region: &Region2, path: &PointPath, ctl: &SweepOptions) -> Result<Body> {
     ctl.check()?;
     crate::sweep_path::smlib_sweep_points(plane, region, path, ctl)
 }
@@ -194,6 +152,13 @@ pub fn along_path(path: &[PathSeg], t: f64) -> Result<(Vec3, Vec3)> {
 
 /// Most segments one edge's curve may give a path.
 const MAX_EDGE_SEGS: usize = 1000;
+
+/// Most spans one B-spline may give a path. The kernel refines a helix past 1000 spans to hold
+/// its tolerance: 10,451 spans for 1e-6 at radius 5 over 124.25 turns (`HELIX_SPAN_LIMIT` in
+/// solidcore's `b_spline_curve_n_lib.rs`). [`crate::helix_curve`] asks for a millionth of the
+/// size, 5 times looser there, and the count goes with the tolerance's fourth root: about 7,000
+/// at its most turns. This is twice that.
+const MAX_SPLINE_SPANS: usize = 1 << 14;
 
 /// Edge `edge` of `body` (its index in the body's edge order) as the path segments that are its
 /// curve exactly, from its start vertex to its end: a line, an arc, rational quadratic spans of
@@ -326,11 +291,7 @@ pub fn curve_path(c: &brep::Curve, [t0, t1]: [f64; 2]) -> Result<Vec<PathSeg>> {
     Ok(out)
 }
 
-/// Lines within this angle (radians) of each other, either way along, are one direction: a
-/// hundredth of a degree. An app comparing edges that run parallel passes it to
-/// [`directions_parallel`]; an edge's own pieces run along its line within it ([`edge_line`]).
-pub const PARALLEL_ANGLE: f64 = 0.01 * std::f64::consts::PI / 180.0;
-
+/// An edge that runs along one straight line: kernel-api's value, so every build names it.
 pub use solidcraft_kernel_api::body_values::EdgeLine;
 
 /// Edge `edge` of `record` when its curve is one straight line: a line label, or straight pieces
@@ -339,7 +300,7 @@ pub use solidcraft_kernel_api::body_values::EdgeLine;
 /// intersection curve). The direction is the kernel's unit direction ([`solidcore_ops::affine`]).
 ///
 /// An app that selects the edges running parallel to one asks this of every edge and compares the
-/// answers with [`directions_parallel`]; it keeps the selection, not the maths.
+/// answers with [`cad_geom::affine::directions_parallel`]; it keeps the selection, not the maths.
 #[must_use]
 pub fn edge_line(record: &brep::Brep, edge: usize) -> Option<EdgeLine> {
     record_edge_line(record.edges.get(edge)?)
@@ -361,19 +322,9 @@ pub(crate) fn record_edge_line(e: &brep::Edge) -> Option<EdgeLine> {
     // not finite, so a piece with no direction is one of no length, which says nothing about it.
     let on_line = |(a, b): (Vec3, Vec3)| match solidcore_ops::affine::directed_unit(arr(b - a)) {
         None => true,
-        Some(p) => directions_parallel(along, unit(p), PARALLEL_ANGLE),
+        Some(p) => directions_parallel(arr(along), p, PARALLEL_ANGLE),
     };
     path.iter().all(|seg| ends(seg).is_some_and(on_line)).then_some(EdgeLine { start, end, direction: along })
-}
-
-/// Whether the directions `a` and `b` run parallel, either way along, within `angle` radians: the
-/// kernel's cosine of the angle between them ([`solidcore_ops::affine::direction_cosine`]),
-/// against the cosine of `angle`. A direction of no length, or one with numbers that are not
-/// finite, is parallel to nothing.
-#[must_use]
-pub fn directions_parallel(a: Vec3, b: Vec3, angle: f64) -> bool {
-    let arr = |v: Vec3| [v.x, v.y, v.z];
-    solidcore_ops::affine::direction_cosine(arr(a), arr(b)).is_some_and(|c| c.abs() >= angle.det_cos())
 }
 
 /// A sketch segment on `plane` as the record curve that is it: kernel-api's, under the path its
@@ -392,8 +343,8 @@ fn spline_spans(knots: &[f64], ctrl: &[HPoint], t0: f64, t1: f64) -> Result<Vec<
     cuts.extend(knots.iter().copied().filter(|k| *k > t0 && *k < t1));
     cuts.push(t1);
     cuts.dedup();
-    if cuts.len() > MAX_EDGE_SEGS {
-        return Err(KernelError::Failed("not supported yet: a path along an edge of more than 1000 spans".into()));
+    if cuts.len() > MAX_SPLINE_SPANS + 1 {
+        return Err(KernelError::Failed(format!("not supported yet: a path along an edge of more than {MAX_SPLINE_SPANS} spans")));
     }
     cuts.windows(2)
         .map(|w| {
