@@ -37,6 +37,18 @@ pub fn point_on_circle(q: [f64; 3], axes: [[f64; 3]; 3], radius: f64, tol: f64) 
     solidcore::eval::sphere::point_on_circle(q, axes, radius, tol)
 }
 
+/// The orthonormal frame of a circle about `normal` through `centre`, normal last, its first
+/// axis toward `toward` with the part along `normal` taken out; `None` where either direction
+/// is too short to have one.
+#[must_use]
+pub fn circle_axes(
+    centre: [f64; 3],
+    toward: [f64; 3],
+    normal: [f64; 3],
+) -> Option<[[f64; 3]; 3]> {
+    solidcore::eval::sphere::circle_axes(centre, toward, normal)
+}
+
 /// Refine a circle fitted on one knot span with a wider fit certified over the trimmed arc.
 #[must_use]
 pub fn refine_circle(
