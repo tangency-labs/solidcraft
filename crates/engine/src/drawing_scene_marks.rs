@@ -8,6 +8,8 @@ use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::auto_marks::{
     CircularEdge, LineCandidate, MAX_GROUP_EDGES, MarkCandidate, axis_lines, bolt_circles, circular_edges, group_candidates, resolve_exclusions,
 };
+use solidcraft_doc::drawing::centre_line::ENDS;
+use solidcraft_doc::drawing::centre_mark::ARMS;
 use solidcraft_doc::drawing::view::ResolvedView;
 use solidcraft_feature_drawing::{detail_window, drawing_centre_mark};
 use solidcraft_geom::drawing_view::ViewFrame;
@@ -15,7 +17,7 @@ use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
 
-use super::{CMD, is_iso_a_sheet};
+use super::{CMD, CentreEnd, CentreState, is_iso_a_sheet};
 use crate::drawing_view::{self, ShownSet, Unmeasured};
 use crate::params::bad;
 use crate::{Result, Session};
@@ -124,7 +126,7 @@ pub(super) fn centre_groups(
                 (Some((frame, at)), Ok(found)) => match found.get(i) {
                     Some(found) => match (found.centre, found.radius_mm) {
                         (Some(centre), Some(radius)) => {
-                            group(mark.id, frame.to_paper(centre) + *at, radius * frame.scale().factor(), mark.overshoot_mm, line_group, iso)
+                            group_ends(mark.id, frame.to_paper(centre) + *at, radius * frame.scale().factor(), mark.ends(), line_group, iso)
                                 .map_err(|e| e.to_string())
                         }
                         _ => Err(missing(found.status.clone())),
@@ -150,7 +152,7 @@ pub(super) fn centre_groups(
                 (Some((frame, at)), Ok(found)) => match found.get(i) {
                     Some(found) => match found.points {
                         Some(points) => {
-                            drawing_centre_mark::centre_line(frame.to_paper(points[0]) + *at, frame.to_paper(points[1]) + *at, line.overshoot_mm)
+                            drawing_centre_mark::centre_line_ends(frame.to_paper(points[0]) + *at, frame.to_paper(points[1]) + *at, line.ends())
                                 .map(|segment| Group { object: line.id, kind: ObjectKind::CentreLine, items: vec![stroke(segment, line_group, iso)] })
                                 .map_err(|e| e.to_string())
                         }
@@ -437,9 +439,53 @@ fn scan(shown: &ShownSet, view: &ResolvedView) -> Result<(Vec<CircularEdge>, Vec
 
 /// The common paper construction for manual marks and later automatic marks.
 pub(super) fn group(id: u64, centre: Vec2, radius: f64, overshoot: f64, line_group: LineGroup, iso: bool) -> Result<Group> {
-    let lines = drawing_centre_mark::strokes(centre, radius, overshoot).map_err(|e| bad(CMD, e.to_string()))?;
+    group_ends(id, centre, radius, [overshoot; 4], line_group, iso)
+}
+
+/// [`group`] with each arm its own overshoot, in [`ARMS`] order: a manual mark's [`CentreMark::ends`].
+///
+/// [`CentreMark::ends`]: solidcraft_doc::drawing::centre_mark::CentreMark::ends
+fn group_ends(id: u64, centre: Vec2, radius: f64, overshoot: [f64; 4], line_group: LineGroup, iso: bool) -> Result<Group> {
+    let lines = drawing_centre_mark::strokes_ends(centre, radius, overshoot).map_err(|e| bad(CMD, e.to_string()))?;
     let items = lines.into_iter().map(|line| stroke(line, line_group, iso)).collect();
     Ok(Group { object: id, kind: ObjectKind::CentreMark, items })
+}
+
+/// The ends of a manual centre mark's arms, or of a centre line, where `mark`'s group draws them
+/// before gaps are cut, in its record's order: for the grips that drag them on the sheet. None for an
+/// automatic mark, a pitch circle or a GD&T frame, and for one not drawn whole (a detail window cut).
+pub(super) fn ends(mark: &Mark) -> Option<CentreState> {
+    use solidcraft_kernel::api::record::Seg2;
+    if mark.object == mark.view {
+        return None;
+    }
+    let lines: Vec<(Vec2, Vec2)> = mark
+        .group
+        .as_ref()?
+        .items
+        .iter()
+        .map(|item| match item {
+            Item::Stroke { path, .. } => match path.as_slice() {
+                [Seg2::Line { a, b }] => Some((*a, *b)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    let end = |key, end_mm, from_mm| CentreEnd { key, end_mm, from_mm };
+    let ends = match (mark.kind, lines.as_slice()) {
+        // The cross: from the -x end to the +x end, then from -y to +y ([`drawing_centre_mark::strokes_ends`]).
+        (ObjectKind::CentreMark, &[(nx, px), (ny, py)]) => {
+            let [plus_x, plus_y, minus_x, minus_y] = ARMS;
+            vec![end(plus_x, px, nx), end(plus_y, py, ny), end(minus_x, nx, px), end(minus_y, ny, py)]
+        }
+        (ObjectKind::CentreLine, &[(a, b)]) => {
+            let [past_a, past_b] = ENDS;
+            vec![end(past_a, a, b), end(past_b, b, a)]
+        }
+        _ => return None,
+    };
+    Some(CentreState { object: mark.object, kind: mark.kind, ends })
 }
 
 /// A pitch circle on paper ([`drawing_centre_mark::pitch_circle`]): its two halves chain-dashed as
