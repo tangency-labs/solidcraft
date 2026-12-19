@@ -44,23 +44,32 @@
 //! before the edge points of a remaining face. A face that is no such strip is classified as
 //! before.
 //!
-//! **A ball centred on a cone's axis** ([`band_witness`], #29896). A sphere centred on the axis
-//! of a cone or a cylinder, whose radius `R` is a hair `δ` more than its centre's distance from
-//! the wall, crosses the wall in two circles about the axis, and between them each surface lies
-//! within `δ` of the other along a band all round. Every point of a band's edges lies on the
-//! other operand's boundary, as a strip's does. The proof is of the whole bands: `f` and the
-//! other operand's face `g` must each have just the same two circles for edges, each closed, and
-//! at most a seam from one to the other. A face is connected and crosses no edge of its own, so
-//! each is all of its surface between the circles. In a plane through the axis the cone's band
-//! is the chord of the two circles' points and the sphere's the arc over it (the one that meets
-//! no pole), so the farthest the two lie apart is the arc's sagitta, `δ = R − √(R² − c²/4)` for
-//! a chord `c`, and neither lies nearer the sphere's centre than the chord's middle. `δ` must be
-//! within twice the intersection tolerance: the points the radial sector steps to at a crossing
-//! circle are read to the tolerance of both surfaces. The circles must be the same, and on
-//! both surfaces, to half of `δ`: a sphere's rim beside a bore's, 1.5e-5 from it, with the
-//! circle the two cross in 2e-5 above, bounds two such bands that share one circle and do not
-//! bulge past each other. The witness lies off the band's middle on the side away from `g`:
-//! towards the sphere's centre from the cone, away from it from the sphere.
+//! **Two coaxial surfaces of revolution** ([`band_witness`], #29896, #34750). Two surfaces
+//! about one axis whose meridians (their sections in a half plane through the axis) cross at
+//! two points a short chord `c` apart cross in two circles about the axis, and between them each
+//! surface lies within a hair of the other along a band all round: a sphere centred on the axis
+//! of a cone or a cylinder, whose radius is a hair more than its centre's distance from the
+//! wall; a torus about the axis of a cylinder, a cone or a sphere centred on it, or of a plane
+//! square to it, a hair past touching. Every point of a band's edges lies on the other
+//! operand's boundary, as a strip's does. The proof is of the whole bands: `f` and the other
+//! operand's face `g` must each have just the same two circles for edges, each closed, and at
+//! most a seam from one to the other. A face is connected and crosses no edge of its own, so
+//! each is all of its surface between the circles, and a torus's (whose tube the circles cut in
+//! two arcs, not three pieces) must hold the middle of the arc over the chord. In the half plane
+//! each meridian is a line (a cone's or a cylinder's side, a plane square to the axis) or a
+//! circle (a sphere's, a torus's), through both of the circles' points, so a circle's centre lies
+//! on the chord's bisector and, as `ρ(φ)` above, the distance from a point of the chord's
+//! bisector to the points of the circle grows away from it: the farthest the two arcs lie apart
+//! is on the bisector, the difference of their offsets off the chord's middle, each the arc's
+//! sagitta `s = ρ − √(ρ² − c²/4)` on the side away from its centre (a line's is zero): `s` for a
+//! line and a circle, `s₁ + s₂` for two circles bulging apart, `|s₁ − s₂|` for two bulging one
+//! way. That must be within twice the intersection tolerance (the points the radial sector steps
+//! to at a crossing circle are read to the tolerance of both surfaces), and the chord's middle
+//! more than half a circle's radius from its centre. The circles must be the same, and on both
+//! surfaces, to half of that: a sphere's rim beside a bore's, 1.5e-5 from it, with the circle the
+//! two cross in 2e-5 above, bounds two such bands that share one circle and do not bulge past
+//! each other. The witness lies off the middle of `f`'s arc on the bisector, on the side away
+//! from `g`'s arc.
 //!
 //! **A plane crossing a plane at a small angle** ([`plane_strip_witness`], #32349). A plane
 //! face that crosses a plane face of the other operand along a line, and on one side of the
@@ -103,9 +112,10 @@
 //! | [`strip_witness`] | where a face is such a strip or band of a wall of the other operand, the point whose class it takes |
 //!
 //! Deviations: not upstream. Two cylinders only from outside each other (two bosses, two holes
-//! or a boss and a hole crossing by a hair, not one cylinder inside another); a cone only with a
-//! sphere centred on its axis, and only bands all round (not one a plane cuts through); two
-//! planes only where every edge of the strip is a line.
+//! or a boss and a hole crossing by a hair, not one cylinder inside another); coaxial bands only
+//! between cones, cylinders, planes square to the axis, spheres centred on it and tori about it,
+//! and only bands all round, each one face (not one a plane cuts through, nor one split by
+//! another circle); two planes only where every edge of the strip is a line.
 
 use crate::boolean::merge::p4::points_in_face;
 use crate::curve::curve::{Curve, CurveKind};
@@ -437,7 +447,7 @@ fn plane_strip_witness(
 }
 
 /// A circle about a wall's axis, in the half plane of the axis: its distance from the axis and
-/// its height over the sphere's centre, and a point of it.
+/// its height over the axis's origin, and a point of it.
 #[derive(Clone, Copy)]
 struct Ring {
     radius: f64,
@@ -445,49 +455,185 @@ struct Ring {
     point: Point3,
 }
 
-/// Where face `f` of `source` and a face of `opposite` are the two bands between the circles a
-/// cone and a sphere centred on its axis cross in (the module's proof): the point whose class
-/// `f` takes, a hundred intersection tolerances off its middle, away from the other band;
-/// `None` where they are not proved to be.
+/// A surface of revolution's meridian, its section in a half plane through the axis, with `x`
+/// the distance from the axis and `z` the height over the axis's origin.
+#[derive(Clone, Copy)]
+enum Meridian {
+    /// A cone's or a cylinder's side, or a plane square to the axis: a point of the line and
+    /// its unit direction.
+    Line {
+        point: (f64, f64),
+        along: (f64, f64),
+    },
+    /// A sphere's (centred on the axis) or a torus's: the centre and the radius; `torus` where
+    /// the circle lies off the axis, so that a face between two of its circles may be either
+    /// arc of the tube between them.
+    Circle {
+        centre: (f64, f64),
+        radius: f64,
+        torus: bool,
+    },
+}
+
+impl Meridian {
+    /// The distance of the point `(x, z)` of the half plane from the meridian.
+    fn distance(&self, x: f64, z: f64) -> f64 {
+        match *self {
+            Self::Line { point, along } => {
+                ((x - point.0) * along.1 - (z - point.1) * along.0).abs()
+            }
+            Self::Circle { centre, radius, .. } => {
+                (det::hypot(x - centre.0, z - centre.1) - radius).abs()
+            }
+        }
+    }
+
+    /// How far the meridian's arc over the chord from `a` to `b` lies off the chord's middle,
+    /// along `normal` (the chord's unit normal): zero for a line, the arc's sagitta for a circle,
+    /// on the side away from its centre (the arc under a half turn); `None` where the chord is
+    /// no shorter than the diameter, or the chord's middle lies within half the radius of the
+    /// centre.
+    fn offset(&self, a: (f64, f64), b: (f64, f64), normal: (f64, f64)) -> Option<f64> {
+        let Self::Circle { centre, radius, .. } = *self else {
+            return Some(0.0);
+        };
+        let half = 0.5 * det::hypot(b.0 - a.0, b.1 - a.1);
+        let middle = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
+        let side = (middle.0 - centre.0) * normal.0 + (middle.1 - centre.1) * normal.1;
+        // half² / (ρ + √(ρ² − half²)), the sagitta (a NaN one is none)
+        let sagitta = half * half / (radius + (radius * radius - half * half).sqrt());
+        (sagitta.is_finite() && side.abs() > 0.5 * radius).then(|| sagitta.copysign(side))
+    }
+}
+
+/// Face `f`'s surface as a surface of revolution: the axis's origin and unit direction where
+/// the surface fixes one (a cone, a cylinder or a torus), and its meridian about `about` (an
+/// origin and a unit axis) where it is coaxial with it, read to the intersection tolerance
+/// `reach`; `None` for a surface of another kind or not about that axis. With `about` `None`
+/// the axis is the surface's own.
+///
+/// # Errors
+///
+/// Those of reading the face.
+fn meridian(
+    b: &Brep,
+    f: FaceId,
+    about: Option<(Point3, Vec3)>,
+    reach: f64,
+) -> Result<Option<(Point3, Vec3, Meridian)>> {
+    let Some(kind) = b.face(f)?.surface.as_ref().map(Surface::kind) else {
+        return Ok(None);
+    };
+    let own = match kind {
+        SurfaceKind::Cone(c) => Some(*c.rev().position()),
+        SurfaceKind::Torus(t) => Some(*t.base().position()),
+        _ => None,
+    };
+    let (origin, axis) = match (about, own) {
+        (Some(about), _) => about,
+        (None, Some(own)) => (own.origin(), own.z_axis()),
+        (None, None) => return Ok(None),
+    };
+    // the height of `p` over the axis's origin, where it lies on the axis
+    let on_axis = |p: Point3| {
+        let over = p - origin;
+        let up = over.dot(axis);
+        ((over - up * axis).length() <= reach).then_some(up)
+    };
+    let along_axis = |v: Vec3| axis.cross(v).length() <= PARALLEL;
+    let meridian = match kind {
+        SurfaceKind::Cone(c) => {
+            let position = c.rev().position();
+            let sense = position.z_axis().dot(axis).signum();
+            on_axis(position.origin())
+                .filter(|_| along_axis(position.z_axis()))
+                .map(|up| {
+                    let slope = sense * c.tan_semi_angle();
+                    let length = det::hypot(slope, 1.0);
+                    Meridian::Line {
+                        point: (c.radius(0.0), up),
+                        along: (slope / length, 1.0 / length),
+                    }
+                })
+        }
+        SurfaceKind::Plane(p) => {
+            let normal = p.evaluate_normal();
+            let length = normal.length();
+            (length > 0.0 && along_axis(normal / length)).then(|| Meridian::Line {
+                point: (0.0, (p.position().origin() - origin).dot(axis)),
+                along: (1.0, 0.0),
+            })
+        }
+        SurfaceKind::Sphere(s) => {
+            on_axis(s.base().position().origin()).map(|up| Meridian::Circle {
+                centre: (0.0, up),
+                radius: s.radius(),
+                torus: false,
+            })
+        }
+        SurfaceKind::Torus(t) => {
+            let position = t.base().position();
+            on_axis(position.origin())
+                .filter(|_| along_axis(position.z_axis()))
+                .map(|up| Meridian::Circle {
+                    centre: (t.major_radius(), up),
+                    radius: t.minor_radius(),
+                    torus: true,
+                })
+        }
+        _ => None,
+    };
+    Ok(meridian.map(|m| (origin, axis, m)))
+}
+
+/// Where face `f` of `source` and a face of `opposite` are the two bands between the circles
+/// two coaxial surfaces of revolution cross in (the module's proof): the point whose class `f`
+/// takes, a hundred intersection tolerances off its middle, away from the other band; `None`
+/// where they are not proved to be.
 ///
 /// # Errors
 ///
 /// Those of the queries of the faces, edges, vertices and curves.
 fn band_witness(k: &Kernel, source: &Brep, f: FaceId, opposite: &Brep) -> Result<Option<Point3>> {
     let reach = xsect_tol_3d(k, SmallTopoType::NormalSize);
-    let Some(own) = source.face(f)?.surface.as_ref().map(Surface::kind) else {
-        return Ok(None);
-    };
+    let contact = contact_tol_3d(k);
+    let own_axis = meridian(source, f, None, reach)?;
     for g in bp1::faces(opposite, None)? {
-        let wall = opposite.face(g)?.surface.as_ref().map(Surface::kind);
-        let (cone, sphere, towards) = match (own, wall) {
-            (SurfaceKind::Cone(c), Some(SurfaceKind::Sphere(s))) => (c, s, -1.0),
-            (SurfaceKind::Sphere(s), Some(SurfaceKind::Cone(c))) => (c, s, 1.0),
-            _ => continue,
+        // the axis is the first of the two faces' own (a cone's, a cylinder's or a torus's)
+        let pair = match own_axis {
+            Some((origin, axis, own)) => meridian(opposite, g, Some((origin, axis)), reach)?
+                .map(|(_, _, other)| (origin, axis, own, other)),
+            None => match meridian(opposite, g, None, reach)? {
+                Some((origin, axis, other)) => meridian(source, f, Some((origin, axis)), reach)?
+                    .map(|(_, _, own)| (origin, axis, own, other)),
+                None => None,
+            },
         };
-        let (position, radius) = (cone.rev().position(), sphere.radius());
-        let (axis, centre) = (position.z_axis(), sphere.base().position().origin());
-        let over = centre - position.origin();
-        let up = over.dot(axis);
-        if (over - up * axis).length() > reach {
+        let Some((origin, axis, own, other)) = pair else {
+            continue;
+        };
+        // two lines cross in one circle at most
+        if matches!((own, other), (Meridian::Line { .. }, Meridian::Line { .. })) {
             continue;
         }
-        let Some([low, high]) = rings(k, source, f, centre, axis)? else {
+        let Some([low, high]) = rings(k, source, f, origin, axis)? else {
             continue;
         };
-        let Some(others) = rings(k, opposite, g, centre, axis)? else {
+        let Some(others) = rings(k, opposite, g, origin, axis)? else {
             continue;
         };
-        let half = 0.5 * det::hypot(low.radius - high.radius, low.height - high.height);
-        let middle = (
-            0.5 * (low.radius + high.radius),
-            0.5 * (low.height + high.height),
-        );
-        let length = det::hypot(middle.0, middle.1);
-        // half² / (R + √(R² − half²)), the sagitta
-        let apart = half * half / (radius + (radius * radius - half * half).sqrt());
-        // (a NaN sagitta is none)
-        if apart.is_nan() || apart > 2.0 * reach || length <= 0.5 * radius {
+        let (a, b) = ((low.radius, low.height), (high.radius, high.height));
+        let chord = det::hypot(b.0 - a.0, b.1 - a.1);
+        if chord.is_nan() || chord <= 0.0 {
+            continue;
+        }
+        let normal = (-(b.1 - a.1) / chord, (b.0 - a.0) / chord);
+        let (Some(mine), Some(theirs)) = (own.offset(a, b, normal), other.offset(a, b, normal))
+        else {
+            continue;
+        };
+        let apart = (mine - theirs).abs();
+        if apart.is_nan() || apart <= 0.0 || apart > 2.0 * reach {
             continue;
         }
         // the same circles, each on both surfaces: closer than the bands are apart between
@@ -496,19 +642,47 @@ fn band_witness(k: &Kernel, source: &Brep, f: FaceId, opposite: &Brep) -> Result
             det::hypot(a.radius - b.radius, a.height - b.height) <= 0.5 * apart
         };
         let on_both = |r: &Ring| {
-            (det::hypot(r.radius, r.height) - radius).abs() <= 0.5 * apart
-                && (cone.radius(up + r.height) - r.radius).abs() <= 0.5 * apart
+            own.distance(r.radius, r.height) <= 0.5 * apart
+                && other.distance(r.radius, r.height) <= 0.5 * apart
         };
-        if !(same(&low, &others[0]) && same(&high, &others[1]) && on_both(&low) && on_both(&high)) {
+        let matched = (same(&low, &others[0]) && same(&high, &others[1]))
+            || (same(&low, &others[1]) && same(&high, &others[0]));
+        if !(matched && on_both(&low) && on_both(&high)) {
             continue;
         }
-        let from = if towards > 0.0 { radius } else { length };
-        let to = from + towards * (WITNESS_STEP * reach).min(0.5 * radius);
-        let out = low.point - centre;
+        let out = low.point - origin;
         let out = (out - out.dot(axis) * axis) / low.radius;
-        return Ok(Some(
-            centre + (to * middle.0 / length) * out + (to * middle.1 / length) * axis,
-        ));
+        let middle = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
+        let at = |off: f64| {
+            origin + (middle.0 + off * normal.0) * out + (middle.1 + off * normal.1) * axis
+        };
+        // a torus's face between two of its circles is either arc of the tube: each must be
+        // the one over the chord, through the arc's middle
+        let short = |m: &Meridian, off: f64, b: &Brep, face: FaceId| -> Result<bool> {
+            match m {
+                Meridian::Circle { torus: true, .. } => {
+                    points_in_face(k, b, face, &[at(off)], contact)
+                }
+                _ => Ok(true),
+            }
+        };
+        if !short(&own, mine, source, f)? || !short(&other, theirs, opposite, g)? {
+            continue;
+        }
+        let smallest = [own, other]
+            .iter()
+            .filter_map(|m| match m {
+                Meridian::Circle { radius, .. } => Some(*radius),
+                Meridian::Line { .. } => None,
+            })
+            .fold(f64::INFINITY, f64::min);
+        let step = (WITNESS_STEP * reach).min(0.5 * smallest);
+        let off = mine + step.copysign(mine - theirs);
+        // a band nearer the axis than the step has no witness on its own side of the axis
+        if middle.0 + off * normal.0 <= 0.0 {
+            continue;
+        }
+        return Ok(Some(at(off)));
     }
     Ok(None)
 }
