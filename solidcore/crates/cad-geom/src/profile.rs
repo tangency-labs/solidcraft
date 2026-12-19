@@ -1451,7 +1451,7 @@ pub(crate) fn polyline_bounds(seg: &Seg2, tol: f64) -> PolylineBounds {
     };
     let mut local = *p;
     for q in local.iter_mut().take(degree + 1) {
-        *q = *q - o;
+        *q -= o;
     }
     let r = local
         .iter()
