@@ -4835,6 +4835,22 @@ impl SurfaceSheet {
         curves: &[(String, Vec2, Vec2)],
         feature: u64,
     ) -> Result<(SurfaceSheet, Body)> {
+        Self::base_named(body, rule_name, rule, plane, region, curves, feature, |_| {})
+    }
+
+    /// [`SurfaceSheet::base`], with `name` run on the sheet before its body is built: it keeps what
+    /// names the walls `curves` don't (see [`SurfaceSheet::name_profile`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn base_named(
+        body: &str,
+        rule_name: &str,
+        rule: &ConvertRule,
+        plane: Plane,
+        region: Region2,
+        curves: &[(String, Vec2, Vec2)],
+        feature: u64,
+        name: impl FnOnce(&mut SurfaceSheet),
+    ) -> Result<(SurfaceSheet, Body)> {
         let top = plane.origin + plane.normal() * rule.thickness;
         let place = Rigid3::frame(top, plane.x, plane.y * -1.0).ok_or_else(|| DocError::Invalid("the sketch's plane has no frame".into()))?;
         // The top's chart runs y the other way: the same outline, mirrored in it (exactly; free-form
@@ -4857,7 +4873,7 @@ impl SurfaceSheet {
         // The panel's own sketch lines.
         let curves = curves.iter().map(|(id, a, b)| (panel.name.clone(), id.clone(), f(*a), f(*b))).collect();
         let recipes = vec![(panel.name.clone(), made)];
-        Self::made(body, rule_name, rule, vec![panel], vec![Some(place)], Vec::new(), curves, recipes)
+        Self::made(body, rule_name, rule, vec![panel], vec![Some(place)], Vec::new(), curves, recipes, name)
     }
 
     /// A sheet from an open profile pushed out along its plane's normal (a contour flange): `segs`
@@ -4982,7 +4998,7 @@ impl SurfaceSheet {
             panels.push(Panel { name, surface: piece.surface, region: piece.region });
             places.push(Some(piece.place));
         }
-        Self::made(body, rule_name, rule, panels, places, joints, Vec::new(), recipes)
+        Self::made(body, rule_name, rule, panels, places, joints, Vec::new(), recipes, |_| {})
     }
 
     /// A sheet of `panels`, each where `places` puts it, joined by `joints`, under the rule, and
@@ -4997,6 +5013,7 @@ impl SurfaceSheet {
         joints: Vec<Joint>,
         sketch_curves: Vec<(String, String, Vec2, Vec2)>,
         recipes: Vec<(String, PanelMade)>,
+        name: impl FnOnce(&mut SurfaceSheet),
     ) -> Result<(SurfaceSheet, Body)> {
         let model = Sheet { thickness: rule.thickness, k_factor: rule.k_factor, panels, joints, corners: Vec::new(), cuts: Vec::new() };
         // The flat lies where the maker placed its largest flat panel (see `made_flat`).
@@ -5042,6 +5059,7 @@ impl SurfaceSheet {
             holes: Vec::new(),
             beads: Vec::new(),
         };
+        name(&mut sheet);
         let solid = sheet.build()?;
         Ok((sheet, solid))
     }
