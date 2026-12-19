@@ -945,6 +945,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             tool_sheet: _,
             tool_faces: _,
             tool_bodies,
+            tool_body_features,
             sketch,
             line: _,
             curves: _,
@@ -964,6 +965,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             no_edge_attachments(f)
                 && face_names_owned_by(doc, components, before, f, f.component)
                 && body_owned_by(doc, components, before, &body.0, f.component)
+                && tool_body_features.is_empty()
                 && tool_ok
         }
         FeatureKind::Combine {
