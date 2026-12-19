@@ -18,7 +18,8 @@ use crate::weld_contact::{ContactEdge, Root, contact_roots};
 /// a weld record.
 #[derive(Clone)]
 pub struct WeldEdit {
-    /// Joints of several parts are built with curved beads ([`curved`]).
+    /// Every joint the curved builder can take is built with curved beads ([`curved`]), not only
+    /// the ones [`curved::chosen`] gives it (tests).
     pub(super) curved: bool,
     /// The last joint read for curved beads.
     pub(super) joint: Arc<Mutex<Option<Arc<curved::JointRead>>>>,
@@ -29,12 +30,13 @@ pub struct WeldEdit {
 
 impl Default for WeldEdit {
     fn default() -> Self {
-        Self::with_curved(curved::on())
+        Self::with_curved(false)
     }
 }
 
 impl WeldEdit {
-    /// An editor that builds joints of several parts with curved beads, or without them.
+    /// An editor that builds every joint the curved builder can take with curved beads, or (`false`,
+    /// as the app does) the ones chosen for it up front.
     pub fn with_curved(curved: bool) -> Self {
         Self { curved, joint: Default::default(), sewn: Default::default(), revision: Default::default() }
     }
@@ -62,7 +64,7 @@ impl WeldTask {
     /// What can be shown before the weld is built, and what to say about it: a joint's curved beads
     /// before their cuts (kept, so that the build cuts these). `None` for every other weld.
     pub fn draft_beads(&self, s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<(Vec<Body>, Vec<String>)> {
-        if !self.current() || !self.edit.curved {
+        if !self.current() || !(self.edit.curved || curved::chosen(s, parts)) {
             return None;
         }
         let joint = curved::joint(s, parts, Some(self))?;
@@ -91,7 +93,8 @@ impl WeldTask {
     }
 }
 
-/// [`super::build_weld`] with the curved bead builder on or off, whatever the environment says.
+/// [`super::build_weld`] with every joint the curved bead builder can take built by it, or (`false`)
+/// only the ones chosen for it up front.
 ///
 /// # Errors
 /// As [`super::build_weld`]'s.

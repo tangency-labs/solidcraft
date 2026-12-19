@@ -357,6 +357,29 @@ fn weld_size_up_to_clicked_on_screen_measures_and_lets_go() {
     }
 }
 
+/// W111: a fillet picked on a sheet-metal part opens at the sheet's thickness (throat = t over
+/// root 2), not at a3; a size typed in the panel stays when the picks change.
+#[test]
+fn a_fillet_on_sheet_metal_opens_at_the_sheet_thickness() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("sketch.create", &json!({"plane": "XY", "name": "Base"})).unwrap();
+    s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [100, 60]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    app.run("sheet.flange", json!({"sketch": "Base"})).unwrap();
+    let t = app.session.model.state().surface_sheets.iter().next().expect("the base flange is a sheet").sheet.thickness;
+    let world = app.session.world_state().unwrap();
+    let body = world.bodies.iter().find(|b| b.body.face_count() > 0).unwrap().name.clone();
+    let pick = |index: usize| Sel::Face { body: body.clone(), index, point: cad_values::Vec3::new(0.0, 0.0, 0.0) };
+    let mut state = WeldDialog::default();
+    sheet_fillet_size(&app, &mut state, &[pick(0)]);
+    let a: f64 = state.panel.size.a.parse().unwrap();
+    assert!((a - t / std::f64::consts::SQRT_2).abs() < 0.006, "a {a} on a {t} mm sheet");
+    state.panel.size.a = "2.5".into();
+    sheet_fillet_size(&app, &mut state, &[pick(1)]);
+    assert_eq!(state.panel.size.a, "2.5", "a typed size stays");
+}
+
 #[test]
 fn weld_clicks_choose_the_type_and_the_panel_previews_its_bead() {
     use crate::weld_panel::WeldType;

@@ -1,6 +1,6 @@
 //! Weld playground (local only, never a PR): a fillet along contact edges (cope cuts, round
 //! tubes, joints of several parts), built by the curved bead builder (`solidcraft-weld-curved`).
-//! It runs only where [`on`] says so. Each root of the joint is a bead of its own; the beads as sewn are
+//! It takes the joints [`chosen`] gives it. Each root of the joint is a bead of its own; the beads as sewn are
 //! shown at once, and then cut off at the other parts. A root the builder cannot do is left out
 //! and named with the reason, never built in triangles.
 
@@ -10,14 +10,14 @@ use std::sync::{Arc, PoisonError};
 use solidcraft_geom::Vec3Geom as _;
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::bead::End;
-use solidcraft_kernel::{Body, KernelError, PointClass, map_on_threads};
+use solidcraft_kernel::{Body, EdgeCurveKind, KernelError, map_on_threads};
 use solidcraft_weld_curved::{Cover, Ends, Finish, HOLLOW_LEFT, Joint, Refusal, Sewn, Size, fillet_sewn_ended};
 
 use super::contact::{JointRun, ModelSnapshot, WeldTask, contact_edges, joint_runs, snapshot};
-use super::{BuiltWeld, Result, TOUCH, WeldNotice, fillet_face, fillet_runs_closed, fillet_size, picked, wants_passes};
+use super::{BuiltWeld, Picked, Result, TOUCH, WeldNotice, fillet_face, fillet_runs_closed, fillet_size, picked, wants_passes};
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_contact::{ContactEdge, Root, fillet_legs};
-use crate::weld_fillet::{FilletFace, MAX_TUBE_FILLET_DEGREES};
+use crate::weld_fillet::FilletFace;
 
 /// The most reasons for a missing bead named one by one.
 const MOST_REASONS: usize = 4;
@@ -28,10 +28,30 @@ const MOST_REASONS: usize = 4;
 /// slow each other down is not known; it is not the parts they share.
 const CUT_AT_ONCE: usize = 8;
 
-/// Whether the app builds these joints with the curved builder first: `WELD_CURVED=1`. Otherwise
-/// it takes them where the current builder does not do the joint ([`instead_of`]).
-pub fn on() -> bool {
-    std::env::var_os("WELD_CURVED").is_some_and(|v| v == "1")
+/// Whether the picks of `s` name a curved joint, from the picks alone and at once: a fillet this
+/// builder can do ([`takes`]) picked by an edge that is neither straight nor round (a cope's foot on
+/// a tube), by round edges only, or by a face that is not flat (a round tube's skin). The Weld
+/// panel asks it before the build starts, to show the beads as drafted.
+pub fn by_picks(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    if !takes(s) {
+        return false;
+    }
+    let Ok(line) = picked(s, "line", parts) else { return false };
+    let kind = |p: &Picked| parts.get(p.part).map(|(_, body)| body.edge_curve_kind(p.index));
+    let edges: Vec<&Picked> = line.iter().filter(|p| p.edge).collect();
+    let curved_edge =
+        edges.iter().any(|&p| kind(p).is_some_and(|k| !matches!(k, EdgeCurveKind::Line | EdgeCurveKind::Polyline | EdgeCurveKind::Circle { .. })));
+    let arcs_only = !edges.is_empty() && edges.iter().all(|&p| kind(p).is_some_and(|k| matches!(k, EdgeCurveKind::Circle { .. })));
+    let curved_face = line.iter().any(|p| !p.edge && parts.get(p.part).is_some_and(|(_, body)| body.planar_face(p.index).is_none()));
+    curved_edge || arcs_only || curved_face
+}
+
+/// Whether this builder takes the weld of `s` (Alexander, 19 Dec night): chosen up front from its
+/// picks ([`by_picks`]), never by trying the current builder first. A ring round a rod or a tube
+/// on a flat face stays the current builder's, and so does every joint of straight edges and flat
+/// faces.
+pub(super) fn chosen(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    by_picks(s, parts) && !fillet_runs_closed(s, parts)
 }
 
 /// One root of a joint, and its bead before the cuts or why it has none.
@@ -508,196 +528,4 @@ fn refusals(roots: &[SewnRoot]) -> Vec<String> {
         out.push(format!("No bead on {rest} more roots, for other reasons."));
     }
     out
-}
-
-/// How near (mm) a bead lies to a point of its joint's root for the root to carry it there.
-const HOLDS: f64 = 0.5;
-
-/// Stretches each edge of a joint is read in, for how much of it carries a bead.
-const COVER_STEPS: u32 = 32;
-
-/// A fillet as the current builder made it, or as this builder made it instead.
-pub(super) enum Chosen {
-    Current(BuiltWeld, Option<WeldPick>),
-    Curved(BuiltWeld),
-}
-
-/// The current builder's fillet `current`, or this builder's where the current one does not do
-/// the joint (Alexander, 18 Dec): it refused, or its beads leave part of the edges picked bare
-/// (all around: part of the joint's whole loop), and this builder's beads cover more of it.
-/// Joints the current builder does whole stay with it. Where neither builds, the current
-/// builder's reason stands; beads that leave part of the joint bare say how much.
-pub(super) fn instead_of(
-    s: &WeldSettings,
-    parts: &[(&str, &Body)],
-    task: Option<&WeldTask>,
-    current: Result<(BuiltWeld, Option<WeldPick>)>,
-) -> Result<Chosen> {
-    if !takes(s) {
-        return current.map(|(built, start)| Chosen::Current(built, start));
-    }
-    let mut edges: Vec<(usize, usize)> =
-        picked(s, "line", parts).map_or(Vec::new(), |line| line.iter().filter(|p| p.edge).map(|p| (p.part, p.index)).collect());
-    edges.sort_unstable();
-    edges.dedup();
-    let picked_lines = stretches(parts, &edges);
-    let held_now = |lines: &[(Vec3, f64)]| current.as_ref().ok().map(|(built, _)| held(&built.bodies, lines));
-    let now = held_now(&picked_lines);
-    // the edges picked carry beads all along, and nothing more is asked
-    if !s.all_around
-        && let Some(now) = now
-        && !bare(length(&picked_lines), now)
-    {
-        return told_bare(current, &picked_lines, now);
-    }
-    let Some(joint) = joint(s, parts, task) else { return told_bare(current, &picked_lines, now.unwrap_or(0.0)) };
-    let lines = if s.all_around {
-        let mut roots: Vec<(usize, usize)> = joint.roots.iter().map(|r| (r.rest, r.edge)).collect();
-        roots.sort_unstable();
-        roots.dedup();
-        stretches(parts, &roots)
-    } else {
-        picked_lines
-    };
-    let now = if s.all_around { held_now(&lines) } else { now };
-    if let Some(now) = now
-        && !bare(length(&lines), now)
-    {
-        return told_bare(current, &lines, now);
-    }
-    match build(s, parts, &joint, task) {
-        Ok(curved) if now.is_none_or(|now| held(&curved.bodies, &lines) > now + 1.0) => Ok(Chosen::Curved(curved)),
-        Err(why) if stopped(task) => Err(why),
-        Ok(curved) => {
-            // why the curved beads leave it bare too, root by root
-            let why = curved.notices.into_iter().filter(|n| matches!(n, WeldNotice::Curved(text) if text.starts_with("No bead on")));
-            let mut chosen = told_bare(current, &lines, now.unwrap_or(0.0))?;
-            if let Chosen::Current(built, _) = &mut chosen
-                && bare(length(&lines), now.unwrap_or(0.0))
-            {
-                built.notices.extend(why);
-            }
-            Ok(chosen)
-        }
-        Err(_) => told_bare(current, &lines, now.unwrap_or(0.0)),
-    }
-}
-
-/// This builder's fillet before the current builder's, where a picked edge runs where a tube meets
-/// a tube and their outer faces open past [`MAX_TUBE_FILLET_DEGREES`] somewhere (item 25,
-/// Alexander 18 Dec): the current builder stops its bead there after some 30 s, then this one
-/// builds the same bead in 3 to 4. `None` for every other weld, and where this builder lays no
-/// bead: the current builder has its go then ([`instead_of`]).
-pub(super) fn first(s: &WeldSettings, parts: &[(&str, &Body)], task: Option<&WeldTask>) -> Result<Option<BuiltWeld>> {
-    if !takes(s) || !tube_past_fillet_stop(s, parts) {
-        return Ok(None);
-    }
-    let Some(joint) = joint(s, parts, task) else { return Ok(None) };
-    match build(s, parts, &joint, task) {
-        Ok(built) => Ok(Some(built)),
-        Err(why) if stopped(task) => Err(why),
-        Err(_) => Ok(None),
-    }
-}
-
-/// Whether a picked edge of `s` lies where the outer faces of two round tubes meet, opening past
-/// [`MAX_TUBE_FILLET_DEGREES`] at one of its [`COVER_STEPS`] stretches: the local dihedral angle
-/// Ψ is 180° less the angle between the two faces' outward normals there. Of the picked part's
-/// faces along the edge, the one opening widest is its outer face (a cope's face looks into the
-/// other tube).
-pub(super) fn tube_past_fillet_stop(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
-    let Ok(line) = picked(s, "line", parts) else { return false };
-    let boxes: Vec<_> = parts.iter().map(|p| p.1.exact_bounds().ok()).collect();
-    let near = |o: usize, p: Vec3| {
-        boxes[o].as_ref().is_some_and(|b| {
-            p.x >= b.min.x - TOUCH
-                && p.x <= b.max.x + TOUCH
-                && p.y >= b.min.y - TOUCH
-                && p.y <= b.max.y + TOUCH
-                && p.z >= b.min.z - TOUCH
-                && p.z <= b.max.z + TOUCH
-        })
-    };
-    let tube = |b: &Body, f: usize| solidcraft_kernel::exact_cylinder_face(b, f).is_some_and(|c| !c.internal);
-    let normal = |b: &Body, f: usize, p: Vec3| {
-        let v = b.face_normal_at(f, p).ok().flatten()?;
-        let l = v.len();
-        (l > 0.0).then(|| [v.x / l, v.y / l, v.z / l])
-    };
-    // Ψ past the stop: the normals less than 180° - stop apart
-    let least = cad_geom::det::DetMath::det_cos(std::f64::consts::PI - MAX_TUBE_FILLET_DEGREES.to_radians());
-    line.iter().filter(|p| p.edge).any(|pick| {
-        let Some(&(_, body)) = parts.get(pick.part) else { return false };
-        let Some(faces) = body.edge_faces_and_points().get(pick.index).map(|e| e.0.clone()) else { return false };
-        stretches(parts, &[(pick.part, pick.index)]).iter().any(|&(p, _)| {
-            parts.iter().enumerate().filter(|&(o, _)| o != pick.part && near(o, p)).any(|(_, &(_, other))| {
-                let Some(f) = other.face_within(p, TOUCH).ok().flatten().filter(|&f| tube(other, f)) else { return false };
-                let Some(m) = normal(other, f, p) else { return false };
-                faces
-                    .iter()
-                    .map(|&g| g as usize)
-                    .filter(|&g| tube(body, g))
-                    .filter_map(|g| normal(body, g, p))
-                    .any(|n| n[0] * m[0] + n[1] * m[1] + n[2] * m[2] > least)
-            })
-        })
-    })
-}
-
-/// The current builder's fillet, told how much of the joint's `lines` its beads leave bare where
-/// that is more than [`bare`] lets pass (`held`: how much they cover).
-fn told_bare(current: Result<(BuiltWeld, Option<WeldPick>)>, lines: &[(Vec3, f64)], held: f64) -> Result<Chosen> {
-    let (mut built, start) = current?;
-    let all = length(lines);
-    if !built.bodies.is_empty() && bare(all, held) {
-        built.notices.push(WeldNotice::Curved(format!("{:.0} mm of the {all:.0} mm of joint picked carries no bead.", all - held)));
-    }
-    Ok(Chosen::Current(built, start))
-}
-
-/// Whether beads along `held` mm of a joint `all` mm long leave too much of it bare: more than 1
-/// mm and 2 % of it (a bead cut back a little at a third part is not bare).
-pub(super) fn bare(all: f64, held: f64) -> bool {
-    all - held > (0.02 * all).max(1.0)
-}
-
-pub(super) fn length(lines: &[(Vec3, f64)]) -> f64 {
-    lines.iter().map(|l| l.1).sum()
-}
-
-/// Each of `edges` (part, edge) in [`COVER_STEPS`] stretches, as (its middle, its length).
-pub(super) fn stretches(parts: &[(&str, &Body)], edges: &[(usize, usize)]) -> Vec<(Vec3, f64)> {
-    let mut out = Vec::new();
-    for &(part, edge) in edges {
-        let Some(curve) = parts.get(part).and_then(|p| p.1.edge_curve(edge)) else { continue };
-        let [a, b] = curve.interval();
-        let at = |k: f64| curve.point(a + (b - a) * k / f64::from(COVER_STEPS));
-        for k in 0..COVER_STEPS {
-            let k = f64::from(k);
-            if let (Some(p), Some(middle), Some(q)) = (at(k), at(k + 0.5), at(k + 1.0)) {
-                out.push((middle, (q - p).len()));
-            }
-        }
-    }
-    out
-}
-
-/// How much (mm) of `stretches` the beads `bodies` lie along: a stretch whose middle is in a bead
-/// or within [`HOLDS`] of one.
-pub(super) fn held(bodies: &[Body], stretches: &[(Vec3, f64)]) -> f64 {
-    let boxes: Vec<_> = bodies.iter().map(|b| b.exact_bounds().ok()).collect();
-    let on = |p: Vec3| {
-        bodies.iter().zip(&boxes).any(|(body, bounds)| {
-            let near = bounds.as_ref().is_none_or(|b| {
-                p.x >= b.min.x - HOLDS
-                    && p.x <= b.max.x + HOLDS
-                    && p.y >= b.min.y - HOLDS
-                    && p.y <= b.max.y + HOLDS
-                    && p.z >= b.min.z - HOLDS
-                    && p.z <= b.max.z + HOLDS
-            });
-            near && (body.face_and_dist_at(p, HOLDS).is_some() || matches!(body.classify_point(p), Ok(PointClass::Inside)))
-        })
-    };
-    stretches.iter().filter(|(p, _)| on(*p)).map(|(_, l)| l).sum()
 }

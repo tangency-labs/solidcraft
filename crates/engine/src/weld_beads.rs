@@ -664,6 +664,14 @@ pub fn weld_runs_closed(settings: &WeldSettings, world: &ModelState) -> bool {
     solidcraft_doc::weld_build::fillet_runs_closed(settings, &parts)
 }
 
+/// Whether the picks of `settings` name a curved joint on the model `world`, one the curved bead
+/// builder takes ([`solidcraft_doc::weld_build::curved::by_picks`]): quick enough for the window
+/// thread.
+pub fn weld_goes_curved(settings: &WeldSettings, world: &ModelState) -> bool {
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_doc::weld_build::curved::by_picks(settings, &parts)
+}
+
 /// Why a weld of `settings` has no other side on the model `world`, for the Weld panel to grey
 /// Other side and Both with ([`solidcraft_doc::weld_build::no_other_side`]); `None` where it has
 /// one. For a thread of its own, like the preview.

@@ -23,6 +23,9 @@ pub struct WeldDialog {
     told_type: Option<WeldType>,
     /// The picks the type was last told from.
     told_from: String,
+    /// The fillet size the panel last set itself (its default, then the picked sheets'
+    /// thickness, W111) with the picks it was set for: a size the user typed differs, and stays.
+    auto_size: Option<(String, String)>,
     /// The request the preview was last built for.
     previewed: String,
     /// The bead the panel would place, drawn in the view while it is open.
@@ -537,6 +540,47 @@ fn read_closed(state: &mut WeldDialog, closed: bool) {
     }
 }
 
+/// A fillet on sheet metal opens at the sheet's thickness, not at a3 (W111, Alexander 19 Dec):
+/// the leg is the thinnest picked sheet's thickness, so the throat is that over root 2 (an equal-leg
+/// fillet on a square joint). Set only while the size is still the one the panel set itself (its
+/// default, or the last picks' sheet), each time the picks change; picks on no sheet keep it.
+fn sheet_fillet_size(app: &SolveApp, state: &mut WeldDialog, items: &[Sel]) {
+    let shown = |p: &WeldPanelState| if p.size_by_leg { p.size.z.clone() } else { p.size.a.clone() };
+    let key = format!("{items:?}");
+    let (last_key, last) = state.auto_size.get_or_insert_with(|| (String::new(), shown(&state.panel))).clone();
+    if key == last_key || shown(&state.panel) != last {
+        return;
+    }
+    let world = crate::open_meshing::session_world(&app.session);
+    let model = app.session.model.state();
+    let thickness = items
+        .iter()
+        .filter_map(|s| match s {
+            Sel::Face { body, .. } | Sel::Edge { body, .. } => Some(body),
+            _ => None,
+        })
+        .filter_map(|picked| {
+            let b = world.bodies.iter().find(|b| &b.name == picked)?;
+            let name = b.source_name.as_deref().unwrap_or(&b.name);
+            model.surface_sheets.iter().find(|s| s.body == name).map(|s| s.sheet.thickness)
+        })
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .reduce(f64::min);
+    let Some(t) = thickness else {
+        state.auto_size = Some((key, last));
+        return;
+    };
+    let leg = if state.panel.size_by_leg { t } else { t / std::f64::consts::SQRT_2 };
+    let places = if state.panel.unit.1 > 1.0 { 4 } else { 2 };
+    let text = format!("{:.places$}", leg / state.panel.unit.1).trim_end_matches('0').trim_end_matches('.').to_owned();
+    if state.panel.size_by_leg {
+        state.panel.size.z = text.clone();
+    } else {
+        state.panel.size.a = text.clone();
+    }
+    state.auto_size = Some((key, text));
+}
+
 /// As the picks change: the type they mean, unless one was chosen in the panel (before or after
 /// the clicks); then the bead the panel would place, drawn as its preview, or why it cannot be
 /// placed, shown in red. Both are worked out off the window thread; true while they still run.
@@ -588,6 +632,9 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             state.panel.pick_type(kind);
             state.told_type = Some(kind);
         }
+    }
+    if state.editing.is_none() && state.panel.weld_type == WeldType::Fillet {
+        sheet_fillet_size(app, state, &items);
     }
     if state.jobs.tell.is_some() || state.jobs.split.is_some() {
         // the preview waits for the type, and for the welds the picks make; OK waits with it
@@ -655,7 +702,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             Ok(Some((mut settings, world))) => {
                 let task = state.jobs.editor.0.next_task();
                 // curved beads take seconds: Done need not wait for them
-                let slow = solidcraft_engine::doc::weld_build::curved::on()
+                let slow = solidcraft_engine::weld_beads::weld_goes_curved(&settings, &world)
                     && settings.weld_type == "fillet"
                     && settings.path.is_none()
                     && settings.extent.is_none()
@@ -924,11 +971,10 @@ fn collect_for_type(d: &mut Dialog) {
     }
     let floating = input.items.iter().any(|sel| sketched(sel).is_some());
     let Kind::Weld(state) = &d.kind else { return };
-    // Tangent Chain, offered for a sketch's curves and on from the first one picked; with the
-    // curved bead builder for a fillet's edges too, off until ticked (the playground's own builder
-    // follows the edges by itself)
+    // Tangent Chain, offered for a sketch's curves and on from the first one picked; for a fillet's
+    // edges too, off until ticked (a cope's foot on a tube is many edges)
     let was_floating = state.panel.floating;
-    let on_edges = !floating && state.panel.weld_type == WeldType::Fillet && solidcraft_engine::doc::weld_build::curved::on();
+    let on_edges = !floating && state.panel.weld_type == WeldType::Fillet;
     if floating {
         if !was_floating || input.chain.is_none() {
             input.chain = Some(true);
