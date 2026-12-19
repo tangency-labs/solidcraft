@@ -183,6 +183,13 @@ pub const MAX_TRACE_ITERATIONS: usize = 100_000;
 /// also from the reverse trace, rather than returning the curves found so far.
 pub const MAX_START_LOOP_TRACE_STEPS: u64 = 50_000;
 
+/// The start points one [`MAX_START_LOOP_TRACE_STEPS`] is for (#32635): a start-point loop
+/// with more of them has the bound once more for each further group of this many, 1000 steps
+/// a start point. A coil of 120 turns cut from a cylinder has hundreds of start points whose
+/// traces are short and sound (at most 310 calls each), and the fixed bound refused it after
+/// the 169th. The loops the bound was measured on (40-odd start points) keep it as it was.
+pub const START_POINTS_PER_TRACE_BUDGET: u64 = 50;
+
 /// The points of a [`SurfaceIntersector::do_law_intersection`] subdivision.
 pub const MAX_LAW_POINTS: usize = 100_000;
 
@@ -475,6 +482,15 @@ struct Step {
     terminal_contact: bool,
 }
 
+/// The start-point loop's bound ran out ([`MAX_START_LOOP_TRACE_STEPS`]): nothing was
+/// non-finite, the curves of one pair of surfaces took more steps than the loop allows.
+fn out_of_steps(op: &'static str) -> SolidError {
+    SolidError::invalid_input(
+        op,
+        "the curves where two surfaces meet took more steps to follow than one intersection allows",
+    )
+}
+
 fn too_many(op: &'static str) -> SolidError {
     SolidError::invalid_input(op, "the iteration does not terminate (non-finite values)")
 }
@@ -486,7 +502,14 @@ impl SurfaceIntersector<'_> {
     /// `start_loop_trace_steps` field) of a start-point loop (`bounded`) or lifts it.
     pub(super) fn set_trace_budget(&mut self, bounded: bool) {
         self.trace_steps_left = if bounded {
-            self.start_loop_trace_steps
+            let starts = u64::try_from(self.start_points.len()).unwrap_or(u64::MAX);
+            // One budget for each started [`START_POINTS_PER_TRACE_BUDGET`] start points.
+            let budgets = starts
+                .saturating_add(START_POINTS_PER_TRACE_BUDGET.saturating_sub(1))
+                .checked_div(START_POINTS_PER_TRACE_BUDGET)
+                .unwrap_or(1)
+                .max(1);
+            self.start_loop_trace_steps.saturating_mul(budgets)
         } else {
             u64::MAX
         };
@@ -497,7 +520,7 @@ impl SurfaceIntersector<'_> {
     /// bound, which a caller that ignores the failed trace's status must not pass over.
     pub(super) fn check_trace_budget(&self) -> Result<()> {
         if self.trace_budget_refused {
-            return Err(too_many(OP_TRACE));
+            return Err(out_of_steps(OP_TRACE));
         }
         Ok(())
     }
@@ -1202,7 +1225,7 @@ fn trace_step<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     let base = v.intersector_mut();
     if base.trace_steps_left == 0 {
         base.trace_budget_refused = true;
-        return Err(too_many(OP_TRACE));
+        return Err(out_of_steps(OP_TRACE));
     }
     base.trace_steps_left -= 1;
     match v.compute_next_point(k, prev, step_size, next) {
@@ -2961,6 +2984,17 @@ mod tests {
         si.set_trace_budget(false);
         si.check_trace_budget().unwrap();
         assert!(trace_step(&mut si, k, prev, 0.1, next, &mut st).is_ok());
+
+        // The bound grows with the start points: once more for each further 50 (#32635).
+        for (starts, times) in [(50, 1), (51, 2), (480, 10)] {
+            si.start_points = vec![prev; starts];
+            si.set_trace_budget(true);
+            assert_eq!(
+                si.trace_steps_left,
+                MAX_START_LOOP_TRACE_STEPS * times,
+                "{starts}"
+            );
+        }
     }
 
     #[test]

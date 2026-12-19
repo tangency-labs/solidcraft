@@ -47,6 +47,9 @@ assembly.bom.renumber             the bill of materials: its tests in crates/eng
 assembly.constraint.create        assembly placement: tested in joints_relations_tests.rs
 assembly.constraint.edit          assembly placement: tested in joints_relations_tests.rs
 assembly.drag_scope               the window's choice of what a drag moves: no geometry, tested in crates/engine/src/cmd/drag_scope.rs and crates/ui-egui/src/joint_drag.rs
+assembly.intended_contact.add     saved intended contacts: no geometry, tested in crates/engine/src/cmd/interference_tests.rs
+assembly.intended_contact.list    saved intended contacts: no geometry, tested in crates/engine/src/cmd/interference_tests.rs
+assembly.intended_contact.remove  saved intended contacts: no geometry, tested in crates/engine/src/cmd/interference_tests.rs
 assembly.propagate                updates linked designs on disk, no geometry of its own: crates/engine/src/cmd/where_used_tests.rs
 assembly.stability                 read-only statics over the mass properties; closed-form chassis, payload and study cases in crates/engine/tests/unit/cmd/assembly_stability_tests.rs
 bend_note.delete                  bend notes: no geometry, tested in crates/engine/src/cmd/sheet_tests.rs
@@ -202,12 +205,14 @@ drawing.properties                a drawing: its tests in crates/engine/src/cmd/
 drawing.properties.remove         a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.properties.set            a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.revise                    a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.revision                  a drawing: Add Drawing Revision, tested in crates/ui-egui/src/revision_dialog_tests.rs
 drawing.revision.add              a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.revision.delete           a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.revision.edit             a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.revision.tag.add          a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.revision.tag.delete       a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.revision.tag.edit         a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.revision_table            a drawing: tested in crates/engine/src/cmd/drawing_table_tests.rs
 drawing.save_file                 a drawing file (.scdwg): tested in crates/engine/src/cmd/drawing_tests.rs (a_drawing_file_opens_*)
 drawing.scene                     a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.scene.hit                 a drawing: its tests in crates/engine/src/drawing_scene_tests.rs
@@ -298,21 +303,26 @@ form.pipe                          Forms construction: pipe_path_preview_saved_r
 form.prototype.close              Forms editing and history in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.commit             Forms finishing: matched_open_tools_cap_for_join_and_cut_and_reopen_without_changing_the_source_cage in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.create             Forms primitives and editing in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.detach_surface    Forms independent surface: independent_form_keeps_the_sculpt_and_unlocks_topology_without_replacing_the_support in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.extrude_drag       Forms extrusion: surface_extrusion_targets_evaluated_caps_absolutely_and_preserves_one_history_action in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.finish_options    Forms finishing and validation in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.freeze            Forms freezing: frozen_points_hold_through_drags_and_a_drag_of_frozen_points_only_is_refused in crates/engine/src/cmd/forms_prototype/freeze_tests.rs
 form.prototype.insert_edge       Forms topology: local_refinement_insertion_detail_and_drag_extrusion_are_atomic in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.insert_loop       Forms topology: insert_loop_contract_accepts_legacy_edges_and_requires_one_unambiguous_seed in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.insert_points     Forms topology: exact_insert_points_ignore_preview_quality_and_keep_reverse_parameter_undo_and_reopen in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.inspect           Forms state query in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.isolate           Forms independent surface: independent_form_keeps_the_sculpt_and_unlocks_topology_without_replacing_the_support in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.make_symmetric    Forms symmetry: make_symmetric_about_a_tilted_plane_holds_through_edits_scale_undo_and_reopen in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.match             Forms matching: associative_match_preview_cancel_history_and_upstream_recompute in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.parameters        Forms primitives: changing_a_primitive_preserves_the_previous_sculpt_in_undo in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.project           Forms shaping: projection_targets_the_surface_and_undoes_atomically in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.pull              Forms shaping: an_offset_holds_over_the_whole_evaluated_form in crates/engine/src/cmd/forms_prototype/pull.rs
 form.prototype.quality           Forms display density in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.redo              Forms history: history_availability_tracks_real_edit_undo_redo_and_cancelled_tool_preview in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.refine            Forms topology: local_refinement_insertion_detail_and_drag_extrusion_are_atomic in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.set_surface_vertices  Forms pulling: surface_pulling_uses_authored_work_budget_independently_of_cached_preview_density in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.set_vertices      Forms editing and history in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.smooth            Forms shaping: smooth_steps_points_toward_their_neighbours_in_one_undo_step in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.symmetry          Forms symmetry: mirrored_local_refinement_pulls_deletion_and_base_creases_preserve_symmetry in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.tool.apply        Forms tool lifecycle in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.tool.begin        Forms tool lifecycle in crates/engine/src/cmd/forms_prototype.rs
@@ -335,6 +345,8 @@ frame.end_plate.inspect           lists the free member ends an Endplate Connect
 frame.end_plate.split             moves ends of an Endplate Connector to a new type, no geometry of its own: crates/engine/src/cmd/frame_tests.rs
 frame.export_cope_dxf             a cope's 1:1 DXF wrap template: crates/engine/src/cmd/frame_tests.rs
 frame.gusset                      support contact, placement and editing in engine frame_tests.rs and UI dialogs_frame_tests.rs
+frame.joint_plate                 plates, packers and refusals tested in crates/engine/src/cmd/frame_tests.rs
+frame.joint_plate.check           a joint plate's checks; tested in crates/engine/src/cmd/frame_tests.rs
 frame.multi_trim                  sets one corner of a Frame Member; tested in crates/engine/src/cmd/frame_tests.rs
 frame.plate                       tested in crates/engine/src/cmd/frame_tests.rs and crates/ui-egui/src/dialogs_frame_tests.rs
 frame.profile.list                a listing of the profile library
@@ -471,6 +483,10 @@ parameters.delete                 parameter bookkeeping; a value change that reb
 parameters.export                 parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.favorite               parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.graph                  parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
+parameters.group.assign           parameter organization; parameter_groups_keep_values_and_geometry_through_history in engine tests
+parameters.group.create           parameter organization; parameter_groups_keep_values_and_geometry_through_history in engine tests
+parameters.group.delete           parameter organization; parameter_groups_keep_values_and_geometry_through_history in engine tests
+parameters.group.rename           parameter organization; parameter_groups_keep_values_and_geometry_through_history in engine tests
 parameters.import                 parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.list                   parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.move                   parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
@@ -742,6 +758,7 @@ solid.dogbone                     inside-corner reliefs; tested in crates/engine
 solid.finger_joint                finger-joint geometry and command behavior: crates/engine/tests/unit/cmd/finger_joint_tests.rs
 solid.living_hinge                crates/engine/tests/unit/cmd/living_hinge_tests.rs (volumes and slot counts against hand-derived values) and the planner tests in crates/feature-cell-grid/src/living_hinge/
 solid.loft.handles                read-only query of what the app draws to edit a loft's shape (crates/engine/src/cmd/features_more_tests.rs: the_square_to_circle_loft_shows_four_connectors_on_both_sections); builds no body
+solid.parting_draft               every wall drafted away from a parting plane: crates/engine/src/cmd/parting_draft_tests.rs (volumes integrated by hand from the cross-sections, face sorting and refusals)
 solid.tab_slot                    kernel cases in solidcore's corpus (booleans/17422-tab-slot-*), engine tests in crates/engine/tests/unit/cmd/tab_slot_tests.rs
 solid.transform_face              crates/engine/src/cmd/face_tests.rs and solidcore/crates/solidcore/tests/kernel_cases/shell/transform-face-tilt.json (tilted top, exact corner positions and volume)
 solid.vertex_chamfer              crates/kernel-solidcore/tests/vertex_chamfer.rs (closed-form volumes and areas) and crates/engine/tests/unit/cmd/vertex_chamfer_tests.rs
@@ -906,6 +923,7 @@ sketch.arc3d                      sketch: a curve kind no case profiles yet
 sketch.auto_project               sketch from the model: curves the kernel computes from bodies
 sketch.conic                      sketch: a curve kind no case profiles yet
 sketch.fit_curves_to_section      sketch from the model: curves the kernel computes from bodies
+sketch.helix                      sketch: tested in the engine: crates/engine/tests/unit/cmd/sketch_helix_tests.rs (the curve in cad-geom helix.rs)
 sketch.include_3d                 sketch from the model: curves the kernel computes from bodies
 sketch.intersect                  sketch from the model: curves the kernel computes from bodies
 sketch.intersection_curve         sketch from the model: curves the kernel computes from bodies
