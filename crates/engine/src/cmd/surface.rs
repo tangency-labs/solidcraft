@@ -6590,10 +6590,10 @@ mod tests {
     /// on, the far edge at (12.97, 6.09), 14.33 from the axis at 25.1°; 40 mm on, (22.24, 9.85),
     /// 24.32 from the axis at 23.9° (the 0.67.1 release CLI's numbers, as in the issue). Each
     /// ends outside the cylinder between 0° and 90° and holds the 26 mm extension as its first
-    /// 26 mm, so each has passed through the face too and is refused as 26 mm is. Not yet: the
-    /// 30 mm extension builds (a gap in the check, followed up apart).
+    /// 26 mm, so each has passed through the face too and is refused as 26 mm is. Not yet: both
+    /// build, with the issue's areas (914.159 and 1114.159), a gap in the check followed up apart.
     #[test]
-    #[ignore = "#34464: the 30 mm row builds, not refused yet"]
+    #[ignore = "#34464: the 30 and 40 mm rows build, not refused yet"]
     fn a_longer_tangent_extension_through_its_own_face_is_refused_too() {
         let mut built = Vec::new();
         for distance in [30.0, 40.0] {
