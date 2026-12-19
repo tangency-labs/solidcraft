@@ -477,6 +477,7 @@ panel.sash.reset                  application panel layout; no geometry (crates/
 panel.sash.right                  application panel layout; no geometry (crates/engine/tests/unit/panels/tests.rs and crates/ui-egui/src/panel_runtime/tests.rs)
 panel.sash.up                     application panel layout; no geometry (crates/engine/tests/unit/panels/tests.rs and crates/ui-egui/src/panel_runtime/tests.rs)
 panel.toggle                      application panel layout; no geometry (crates/engine/tests/unit/panels/tests.rs and crates/ui-egui/src/panel_runtime/tests.rs)
+parameters.break_link             linked parameters: another design's values, no geometry of its own; tested in crates/engine/src/cmd/parameters_link_tests.rs
 parameters.comment                parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.complete               parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.delete                 parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
@@ -488,10 +489,14 @@ parameters.group.create           parameter organization; parameter_groups_keep_
 parameters.group.delete           parameter organization; parameter_groups_keep_values_and_geometry_through_history in engine tests
 parameters.group.rename           parameter organization; parameter_groups_keep_values_and_geometry_through_history in engine tests
 parameters.import                 parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
+parameters.link_design            linked parameters: another design's values, no geometry of its own; tested in crates/engine/src/cmd/parameters_link_tests.rs
+parameters.links                  linked parameters: another design's values, no geometry of its own; tested in crates/engine/src/cmd/parameters_link_tests.rs
 parameters.list                   parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.move                   parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.name_driven            parameter bookkeeping: names a driven dimension; tested in crates/engine/src/cmd/parameters_tests.rs
+parameters.relink                 linked parameters: another design's values, no geometry of its own; tested in crates/engine/src/cmd/parameters_link_tests.rs
 parameters.rename                 parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
+parameters.update_links           linked parameters: another design's values, no geometry of its own; tested in crates/engine/src/cmd/parameters_link_tests.rs
 parameters.users                  parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parts.hole_size                   a read-only size for a hole in a family, tested in crates/engine/src/cmd/parts.rs
 parts.library                     a listing of the parts library

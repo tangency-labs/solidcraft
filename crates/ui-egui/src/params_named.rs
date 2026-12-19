@@ -257,7 +257,13 @@ fn header(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Ro
             ("parameters.link_button", "chain", "link"),
         ];
         let search_width = if narrow { t.space_24 * 5.0 + t.space_10 } else { t.space_24 * 8.0 + t.space_8 };
-        let labelled_width: f32 = actions.iter().map(|(label, icon, _)| ui_kit::icon_label_width(ui, tr(label), Some(icon), false)).sum();
+        // Link Design is always an icon with its tooltip: with a label it widens the row (and the
+        // window, which sizes to it) past the dialog width limit.
+        let icon_only = |ext: &str| ext == "link";
+        let labelled_width: f32 = actions
+            .iter()
+            .map(|(label, icon, ext)| if icon_only(ext) { t.control_height } else { ui_kit::icon_label_width(ui, tr(label), Some(icon), false) })
+            .sum();
         let gaps = t.space_6 * 6.0 + t.form_close_size;
         let natural_page_width = pages.width(ui);
         let header_width = natural_page_width + labelled_width + t.space_24 * 8.0 + t.space_8 + gaps;
@@ -295,6 +301,7 @@ fn header(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Ro
             });
             for (label, icon, ext) in actions {
                 let label = tr(label);
+                let icons_only = icons_only || icon_only(ext);
                 let response = if icons_only {
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(t.control_height, t.control_height), egui::Sense::hover());
                     ui_kit::icon_button_at(ui, rect, icon, label)

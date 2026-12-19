@@ -45,7 +45,8 @@ fn kit_table_limit(h: &Harness, id: egui::Id) -> Option<f32> {
         // button and 200-point search field. Bound the card by that intrinsic content plus its
         // six header gaps and card insets, rather than the old three-card cap or a larger constant.
         let search = t.space_24 * 8.0 + t.space_8;
-        let header = navigation + transfers + t.form_close_size + search + t.space_6 * 6.0;
+        // Link Design (linked parameters) is one icon button beside them.
+        let header = navigation + transfers + t.control_height + t.form_close_size + search + t.space_6 * 6.0;
         return Some((t.form_card_width * 3.0).max(header + t.space_12 * 2.0 + t.space_16));
     }
     [
@@ -68,6 +69,7 @@ fn assert_parameter_header_fits(h: &Harness) {
         "params:view:named",
         "params:view:dimensions",
         "params:header:actions",
+        "params:link",
         "params:import",
         "params:export_csv",
         "params:export_json",
