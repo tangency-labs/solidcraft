@@ -440,11 +440,10 @@ pub fn knots_fixup_would_move(knots: &[f64], tol2d: f64) -> Option<[f64; 2]> {
 /// The first of the two pairs a knot `t` inserted into `knots` makes with its neighbours
 /// (the lower first) that [`fixup_knot_vector`] at `tol2d` would change, each read as
 /// [`knots_fixup_would_move`] reads a pair, at the scale of the ends of `knots` (not
-/// upstream). Of the pairs of `knots` only the one `t` falls in is read: where the fix-up
-/// moves it already, it and any knot inserted into it are the caller's (`None`). A pair
-/// elsewhere decides nothing about `t` unless the fix-up, which spreads pairs from the
-/// lower end, pushes the lower knot of that pair into `t`: `t` then moves, and its lower
-/// pair is named. On knots the fix-up keeps, this names the pair [`knots_fixup_would_move`]
+/// upstream). If the split interval already needs repair it stays the caller's responsibility.
+/// A short interval elsewhere matters only if spreading it moves the proposed knot, either
+/// when building the surface or when copying it. Name the pair on the side that pushed it.
+/// On knots the fix-up keeps, this names the pair [`knots_fixup_would_move`]
 /// names on the knots with `t` inserted. A `t` bit for bit equal to a knot makes no new
 /// pair, and one outside the knots' range falls in none.
 #[must_use]
@@ -466,23 +465,23 @@ pub fn knot_insertion_fixup_would_move(knots: &[f64], t: f64, tol2d: f64) -> Opt
     if let Some(pair) = [[a, t], [t, b]].into_iter().find(moves) {
         return Some(pair);
     }
-    // Each pair is read with its lower knot where the pair below left it, so a short
-    // pair ending at `a` can spread `a` up to `t`: read where the fix-up leaves `t`.
-    // A `t` equal to `a` adds no pair (it moves only with `a`'s run, the caller's), and
-    // where every pair up to `a` is kept the fix-up writes nothing up to `t`.
-    let (below, above) = (knots.get(..at)?, knots.get(at..)?);
-    if a.to_bits() == t.to_bits() || knots_already_fixed(below, tol2d, zero) {
+    if a.to_bits() == t.to_bits() || knots_already_fixed(knots, tol2d, zero) {
         return None;
     }
-    let mut with: Vec<f64> = below
-        .iter()
-        .chain(core::iter::once(&t))
-        .chain(above)
-        .copied()
-        .collect();
-    fixup_knot_vector(&mut with, tol2d);
-    let kept = with.get(at).is_some_and(|u| u.to_bits() == t.to_bits());
-    (!kept).then_some([a, t])
+    // Construction and copy each fix up the knots from low to high. A short pair
+    // above the new knot can push its upper neighbour down on construction, too
+    // late to affect the new knot until the copy. Only simulate these passes
+    // when the original vector needs repair.
+    let mut with = knots.to_vec();
+    with.insert(at, t);
+    for _ in 0..2 {
+        fixup_knot_vector(&mut with, tol2d);
+        let moved = *with.get(at)?;
+        if moved.to_bits() != t.to_bits() {
+            return Some(if moved < t { [t, b] } else { [a, t] });
+        }
+    }
+    None
 }
 
 /// [`fixup_knot_vector`] on the knots of `c` (and, with `collect_source`, whether its
@@ -3010,6 +3009,27 @@ mod tests {
             assert_eq!(with[4].to_bits() != station.to_bits(), moved, "{short}");
             let named = moved.then_some([near, station]);
             assert_eq!(knot_insertion_fixup_would_move(&held, station, tol), named);
+        }
+    }
+
+    /// The upper pair spreads down on construction. Only the copy then
+    /// moves the proposed knot. A wider pair leaves the same station alone.
+    #[test]
+    fn knot_insertion_reads_the_upper_pair_through_a_copy() {
+        let tol = crate::math::EFF_ZERO_PARAM;
+        let (lo, hi) = (0.5, 0.500_000_03);
+        let mid = f64::midpoint(lo, hi);
+        for (next, moved) in [(0.500_000_031, true), (0.500_000_05, false)] {
+            let knots = [0., 0., lo, hi, next, 1., 1.];
+            let mut with = [0., 0., lo, mid, hi, next, 1., 1.];
+            fixup_knot_vector(&mut with, tol);
+            assert_eq!(with[3].to_bits(), mid.to_bits());
+            fixup_knot_vector(&mut with, tol);
+            assert_eq!(with[3] < mid, moved);
+            assert_eq!(
+                knot_insertion_fixup_would_move(&knots, mid, tol),
+                moved.then_some([mid, hi])
+            );
         }
     }
 

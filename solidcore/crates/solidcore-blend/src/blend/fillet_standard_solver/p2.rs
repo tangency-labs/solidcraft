@@ -2985,6 +2985,8 @@ fn span_turn(
     // toward the station, so the station is measured from the span's ends
     // where the fix-up leaves them. A short pair of the rail below the span
     // spreads `a` toward it too: the station must stay where that leaves it.
+    // A short pair above the span can push the other end down and move
+    // the station on a copy of the skin. Check both passes on both rails.
     // Check the normals even where the span cannot be subdivided: a share
     // of point width is exempt by itself, a wider one is not.
     let holds = |rail: &BSplineCurve| -> Result<bool> {
@@ -5137,6 +5139,51 @@ mod tests {
             };
             let n = knots.0.len();
             assert_eq!(&knots.0[n - tail.len()..], tail.as_slice(), "{short}");
+        }
+    }
+
+    /// A short pair above the span leaves its midpoint in place on the fitted
+    /// skin but moves it when the skin is copied. The wider pair is a control.
+    #[test]
+    fn a_refit_holds_its_station_when_the_skin_is_copied() {
+        use crate::nurbs::b_spline_surface::SurfParamType;
+        let (lo, hi) = (0.5, 0.500_000_03);
+        let mid = f64::midpoint(lo, hi);
+        for (next, kept) in [(0.500_000_031, false), (0.500_000_05, true)] {
+            let k = Kernel::default();
+            let mut a = line(p(0., 0., 0.), p(1e4, -320., 0.));
+            let mut b = line(p(0., 0., 0.), p(1e4, 320., 0.));
+            let mut c = line(p(0., 0., 1e8), p(1e4, 0., 1e8));
+            for curve in [&mut a, &mut b, &mut c] {
+                for t in [0.25, lo, hi, next, 0.75] {
+                    curve.insert_one_knot(t, 1).unwrap();
+                }
+            }
+            let form = crate::nurbs::b_spline_curve::ControlPointForm::EuclideanRational;
+            let z = 1e8 - (1e16_f64 - 1e10).sqrt();
+            a.set_control_point(form, 6, p(1e4, -1e5, z), 1.).unwrap();
+            b.set_control_point(form, 6, p(1e4, 1e5, z), 1.).unwrap();
+            let fsg = CircularCrossSectionFsg {
+                approximate_arcs: false,
+                ..Default::default()
+            };
+            let skin = fsg
+                .create_surface(
+                    &k,
+                    1e-5,
+                    FilletSolverType::ConstRadius,
+                    &mut c,
+                    &mut a,
+                    &mut b,
+                )
+                .unwrap();
+            let has_mid =
+                |s: &BSplineSurface| s.knots(SurfParamType::U, None).unwrap().0.contains(&mid);
+            assert_eq!(has_mid(&skin), has_mid(&skin.copy()));
+            assert_eq!(has_mid(&skin), kept);
+            for rail in [&a, &b] {
+                assert_eq!(rail.knots(None).unwrap().0.contains(&mid), kept);
+            }
         }
     }
 

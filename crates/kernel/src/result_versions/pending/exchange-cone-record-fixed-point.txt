@@ -1,0 +1,1 @@
+exchange: a cone read from a record keeps the written NURBS form as its NURB where the form-built cone differs only in its generator heights, so the record is a fixed point after one import
