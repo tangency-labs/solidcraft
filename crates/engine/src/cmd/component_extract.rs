@@ -226,13 +226,21 @@ fn prune_params(doc: &mut Document) {
         used.extend(doc.assembly.exprs().into_iter().flat_map(|(_, _, e)| references(e)));
         used.extend(doc.occurrences.iter().flat_map(|o| &o.expressed_moves).flat_map(|m| m.exprs()).flat_map(|(_, e)| references(e)));
         used.extend(doc.params.iter().flat_map(|p| references(&p.expr)));
+        used.extend(doc.text_params.iter().filter(|p| p.built).flat_map(|p| solidcraft_doc::text_params::references(&p.text)));
         let before = doc.params.len();
         doc.params.retain(|p| used.contains(&p.name));
         if doc.params.len() == before {
             break;
         }
     }
-    let names: BTreeSet<String> = doc.params.iter().map(|p| p.name.clone()).chain(doc.features.iter().flat_map(|f| f.param_names.clone())).collect();
+    let names: BTreeSet<String> = doc
+        .params
+        .iter()
+        .map(|p| p.name.clone())
+        .chain(doc.text_params.iter().map(|p| p.name.clone()))
+        .chain(doc.features.iter().flat_map(|f| f.param_names.clone()))
+        .collect();
+    doc.user_parameter_groups.retain_members(&names);
     doc.favorites.retain(|n| names.contains(n));
     doc.param_comments.retain(|n, _| names.contains(n));
 }
@@ -2437,6 +2445,35 @@ mod tests {
     }
 
     #[test]
+    fn extracted_parameters_keep_their_namespace_paths_when_reopened() {
+        let dir = folder("parameter-paths");
+        let (mut s, _, _) = assembly();
+        let root = run(&mut s, "parameters.group.create", json!({"name":"servo","namespace":true}))["group"]["id"].clone();
+        let child = run(&mut s, "parameters.group.create", json!({"name":"mounting","parent":root}))["group"]["id"].as_u64().unwrap();
+        run(&mut s, "parameters.group.create", json!({"name":"other","namespace":true}));
+        run(&mut s, "parameters.rename", json!({"name":"plate_h","new_name":"servo.mounting.height"}));
+        run(&mut s, "parameters.rename", json!({"name":"unused","new_name":"other.unused"}));
+        run(&mut s, "parameters.add", json!({"name":"servo.code","expression":"42"}));
+        run(&mut s, "parameters.add", json!({"name":"servo.label","unit":"text","expression":"'P-' + number(servo.code, 0)","favorite":true}));
+        run(&mut s, "file.save", json!({"path":dir.join("assembly.solidcraft")}));
+        let file = dir.join("plate.solidcraft");
+        run(&mut s, "component.extract", json!({"component":"Plate","path":file}));
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path":file}));
+        let groups = &part.doc.user_parameter_groups;
+        assert_eq!(groups.membership("servo.mounting.height"), Some(child));
+        assert_eq!(groups.membership("servo.label"), root.as_u64());
+        assert_eq!(groups.groups().len(), 2);
+        assert!(part.doc.param("other.unused").is_none());
+        assert!(part.doc.param("servo.code").is_some());
+        assert!(part.doc.favorites.contains("servo.label"));
+        let before = volumes(&part);
+        run(&mut part, "parameters.change", json!({"name":"servo.mounting.height","expression":"14 mm"}));
+        assert_ne!(volumes(&part), before);
+        assert!(part.model.results.iter().all(|r| r.error.is_none()));
+    }
+
+    #[test]
     fn extract_moves_the_history_to_its_own_design_and_links_it() {
         let dir = folder("basic");
         let (mut s, plate, other) = assembly();
@@ -2738,6 +2775,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #33452: a user parameter of the linked design that only places a sketch point (no feature
+    /// input and no dimension reads it) was not brought in, so the copied sketch could not place
+    /// its point and the component kept bare bodies. It comes in with the history, under a new
+    /// name where this design has one of its name, and the point follows it.
+    #[test]
+    fn break_link_brings_a_parameter_that_only_places_a_sketch_point() {
+        let dir = folder("break-point-parameter");
+        let file = dir.join("part.sc");
+        let mut part = Session::default();
+        run(&mut part, "parameters.add", json!({"name": "gap_x", "expression": "5 mm"}));
+        run(&mut part, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut part, "sketch.line", json!({"points": [["gap_x", 0], [20, 0], [20, 10], ["gap_x", 10]], "closed": true}));
+        run(&mut part, "sketch.finish", json!({}));
+        run(&mut part, "solid.extrude", json!({"sketch": "S", "distance": 10}));
+        run(&mut part, "file.save", json!({"path": file}));
+        let mut s = Session::default();
+        // This design has a `gap_x` of its own: the part's comes in as `gap_x_2`.
+        run(&mut s, "parameters.add", json!({"name": "gap_x", "expression": "1 mm"}));
+        let comp = run(&mut s, "component.insert_design", json!({"path": file, "name": "Linked"}))["component"].as_u64().unwrap();
+        assert!((total_volume(&s) - 1500.0).abs() < 1e-6, "{}", total_volume(&s));
+        let out = run(&mut s, "component.break_link", json!({"component": comp}));
+        assert_eq!((&out["history"], &out["warnings"]), (&json!(true), &json!([])), "{out}");
+        assert_eq!(out["parameters"], json!(["gap_x_2"]), "{out}");
+        assert_eq!(out["features"].as_array().map(Vec::len), Some(2), "{out}");
+        assert!((total_volume(&s) - 1500.0).abs() < 1e-6, "{}", total_volume(&s));
+        // The point follows the parameter that came in, not this design's own.
+        run(&mut s, "parameters.change", json!({"name": "gap_x", "expression": "3 mm"}));
+        assert!((total_volume(&s) - 1500.0).abs() < 1e-6, "{}", total_volume(&s));
+        run(&mut s, "parameters.change", json!({"name": "gap_x_2", "expression": "10 mm"}));
+        assert!((total_volume(&s) - 1000.0).abs() < 1e-6, "{}", total_volume(&s));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn break_link_keeps_the_part_number_of_a_part_in_a_subcomponent() {
         let dir = folder("break-number");
@@ -2848,6 +2919,40 @@ mod tests {
         assert_eq!(shapes(&s), linked);
         let d = s.doc.params.iter().find(|p| p.name == "diameter").unwrap();
         assert_eq!(d.expr, "50 mm");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The part the link is broken into keeps its own quantity and built part number, even where
+    /// they name a parameter the linked design also has; only the linked design's copy is renamed.
+    #[test]
+    fn break_link_leaves_the_hosts_own_quantity_and_part_number_expressions() {
+        let dir = folder("break-own-expressions");
+        let wheel = dir.join("wheel.sc");
+        let mut part = Session::default();
+        run(&mut part, "parameters.add", json!({"name": "diameter", "expression": "40 mm"}));
+        run(&mut part, "parameters.add", json!({"name": "code", "expression": "3 mm"}));
+        run(&mut part, "document.metadata.set", json!({"values": {"part_number_expression": "'R-' + number(code, 0)"}}));
+        run(&mut part, "solid.cylinder", json!({"diameter": "diameter", "height": 10, "name": "Rim", "body_name": "Wheel"}));
+        run(&mut part, "file.save", json!({"path": wheel.to_str().unwrap()}));
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "diameter", "expression": "7 mm"}));
+        let comp = run(&mut s, "component.insert_design", json!({"path": wheel.to_str().unwrap()}))["component"].as_u64().unwrap();
+        run(
+            &mut s,
+            "component.metadata.set",
+            json!({"component": comp, "part_number_expression": "'W-' + number(diameter, 0)", "bom_quantity": "diameter * 2"}),
+        );
+        let row = |s: &mut Session| run(s, "assembly.bom", json!({}))["rows"][0].clone();
+        let before = row(&mut s);
+        assert_eq!(before["part_number"], json!("W-7"), "{before}");
+        run(&mut s, "component.break_link", json!({"component": comp}));
+        let after = row(&mut s);
+        assert_eq!((&after["part_number"], &after["quantity"]), (&before["part_number"], &before["quantity"]), "{after}");
+        let own = &s.doc.components.iter().find(|c| c.id == comp).unwrap().metadata;
+        assert_eq!(own.text(solidcraft_doc::metadata::PART_NUMBER_EXPRESSION), Some("'W-' + number(diameter, 0)"));
+        assert_eq!(own.bom_quantity(), Some("diameter * 2"));
+        // Nothing comes along for the linked design's root, whose expressions are not copied.
+        assert!(s.doc.params.iter().all(|p| p.name != "code"), "{:?}", s.doc.params);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

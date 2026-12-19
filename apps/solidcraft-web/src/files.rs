@@ -619,6 +619,9 @@ pub fn rename(files: &Rc<Files>, from: &str, to: &str) -> Result<Receiver<SaveOu
     if let Some(why) = disk::stored_name_refusal(to, &reserved) {
         return Err(why);
     }
+    if let Some(why) = disk::rename_kind_refusal(from, to) {
+        return Err(why);
+    }
     if let Some(why) = disk::rename_waits(&files.renaming.borrow(), from, to) {
         return Err(why);
     }

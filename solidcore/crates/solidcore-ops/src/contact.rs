@@ -73,6 +73,61 @@ pub fn poisoned(bodies: &[&Body]) -> Result<()> {
 }
 
 impl Body {
+    /// Enclose the greatest boundary penetration of either body inside the other.
+    /// The kernel refines the bracket relative to `tol`. The caller decides how to
+    /// use both bounds if the geometric search reaches its work limit.
+    /// Returns `None` if an exact surface definition has no depth enclosure.
+    ///
+    /// # Errors
+    /// Invalid operands, cancellation or exhausted caller fuel, and failures of
+    /// the exact contact query.
+    pub fn penetration(
+        &self,
+        other: &Body,
+        tol: f64,
+        remaining: &mut usize,
+    ) -> Result<Option<(f64, f64)>> {
+        const CALL: &str = "contact::penetration";
+
+        poisoned(&[self, other])?;
+        // The kernel bounds its subdivisions. Charge each poll to the caller's
+        // budget, or just count it when the caller uses a deadline instead.
+        let token = if *remaining == usize::MAX {
+            crate::cancel::CancelToken::after_polls(u64::MAX)
+        } else {
+            crate::cancel::CancelToken::with_fuel(*remaining as u64)
+        };
+        let depth = crate::cancel::within(&token, || {
+            run_on(CALL, &[("a", self), ("b", other)], |k| {
+                let a = copy_of(k, self)?;
+                let b = copy_of(k, other)?;
+                match c::penetration(k, &a, &b, tol) {
+                    Err(solidcore::SolidError::Unsupported {
+                        operation: "query::contact::penetration",
+                        ..
+                    }) => Ok(None),
+                    depth => depth.map(Some),
+                }
+            })
+        });
+        *remaining = remaining
+            .saturating_sub(usize::try_from(token.polls().unwrap_or(0)).unwrap_or(usize::MAX));
+        if let Some((spent, limit)) = token.out_of_fuel() {
+            // `within` has restored the caller's token, without the local tank.
+            if matches!(depth, Err(Error::Cancelled))
+                && crate::cancel::current().is_some_and(|caller| caller.is_explicitly_cancelled())
+            {
+                return depth;
+            }
+            return Err(Error::OutOfFuel {
+                op: CALL,
+                spent,
+                limit,
+            });
+        }
+        depth
+    }
+
     /// Whether this body and `other` meet at `tol` (the caller's: ops invents none): share
     /// material, or have boundaries within `tol` of each other
     /// ([`solidcore::query::contact::meets`]). Neither body changes; `other` may be this body.
@@ -199,6 +254,30 @@ mod tests {
     use super::*;
     use crate::body::make_box;
 
+    #[test]
+    fn caller_cancellation_takes_precedence_over_the_depth_budget() {
+        let a = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+        let b = make_box([8.0, 2.0, 2.0], [10.0, 10.0, 10.0]).unwrap();
+        assert!(matches!(
+            a.penetration(&b, 0.001, &mut 0),
+            Err(Error::OutOfFuel { .. })
+        ));
+        let caller = crate::cancel::CancelToken::new();
+        caller.cancel();
+        let result = crate::cancel::within(&caller, || a.penetration(&b, 0.001, &mut 0));
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    }
+
+    #[test]
+    fn a_local_depth_budget_stop_does_not_spend_an_extra_caller_poll() {
+        let a = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+        let b = make_box([8.0, 2.0, 2.0], [10.0, 10.0, 10.0]).unwrap();
+        let caller = crate::cancel::CancelToken::with_fuel(1);
+        let result = crate::cancel::within(&caller, || a.penetration(&b, 0.001, &mut 0));
+        assert!(matches!(result, Err(Error::OutOfFuel { .. })), "{result:?}");
+        assert_eq!(caller.polls(), Some(1));
+    }
+
     /// Two 10 mm cubes that share the plane y = 10: the tool's bottom face is
     /// back-to-back on the target's top, and the contact is that face's centroid.
     #[test]
@@ -231,5 +310,113 @@ mod tests {
         let overlap = make_box([9.9, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
         assert_eq!(a.interiors_disjoint(&flush).unwrap(), Some(true));
         assert_eq!(a.interiors_disjoint(&overlap).unwrap(), Some(false));
+    }
+
+    /// solidcraft#33609: `flush_contact_points` must require positive-area in-plane overlap
+    /// between the facing coplanar faces, not merely opposite normals on the same infinite plane.
+    #[test]
+    fn issue_33609_flush_contact_requires_face_overlap() {
+        let target = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+
+        // Exact #33609 cases: coplanar on z = 10, 10 mm and 100 mm to the side -> no contact.
+        let side_10 = make_box([20.0, 0.0, 10.0], [10.0, 10.0, 10.0]).unwrap();
+        assert!(
+            flush_contact_points(&target, &side_10).unwrap().is_empty(),
+            "10 mm aside must have no flush contact"
+        );
+        let side_100 = make_box([100.0, 0.0, 10.0], [10.0, 10.0, 10.0]).unwrap();
+        assert!(
+            flush_contact_points(&target, &side_100).unwrap().is_empty(),
+            "100 mm aside must have no flush contact"
+        );
+
+        // Edge-touching only (x = 10, z = 10) and corner-touching only ((10, 10, 10)) -> no contact.
+        let edge_touch = make_box([10.0, 0.0, 10.0], [10.0, 10.0, 10.0]).unwrap();
+        assert!(
+            flush_contact_points(&target, &edge_touch)
+                .unwrap()
+                .is_empty(),
+            "edge-touching faces must have no flush contact"
+        );
+        let corner_touch = make_box([10.0, 10.0, 10.0], [10.0, 10.0, 10.0]).unwrap();
+        assert!(
+            flush_contact_points(&target, &corner_touch)
+                .unwrap()
+                .is_empty(),
+            "corner-touching faces must have no flush contact"
+        );
+
+        // Tool face sitting strictly inside a through-hole of the target face (overlapping AABBs,
+        // zero face overlap) -> no contact.
+        let hole = make_box([2.0, 2.0, -1.0], [6.0, 6.0, 12.0]).unwrap();
+        let ring = crate::boolean::boolean(
+            make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap(),
+            hole,
+            crate::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let in_hole = make_box([3.0, 3.0, 10.0], [4.0, 4.0, 10.0]).unwrap();
+        assert!(
+            flush_contact_points(&ring, &in_hole).unwrap().is_empty(),
+            "tool sitting inside target face hole must have no flush contact"
+        );
+
+        // Rotated 45-degree disjoint squares on z = 10 whose AABBs overlap -> no contact.
+        let rot = crate::affine::rotation(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            std::f64::consts::FRAC_PI_4,
+        )
+        .unwrap();
+        let rot_a = make_box([-2.0, -2.0, 0.0], [4.0, 4.0, 10.0]).unwrap();
+        rot_a.transform(&rot).unwrap();
+        let rot_b = make_box([2.2, -2.0, 10.0], [4.0, 4.0, 10.0]).unwrap();
+        rot_b.transform(&rot).unwrap();
+        assert!(
+            flush_contact_points(&rot_a, &rot_b).unwrap().is_empty(),
+            "disjoint rotated squares with overlapping AABBs must have no flush contact"
+        );
+
+        // Partial overlap where neither centroid lies inside the other face: [0,10]^2 vs [8,18]x[0,10].
+        let partial = make_box([8.0, 0.0, 10.0], [10.0, 10.0, 10.0]).unwrap();
+        let pts = flush_contact_points(&target, &partial).unwrap();
+        assert_eq!(pts.len(), 1, "partial overlap: {pts:?}");
+        let [x, y, z] = pts[0];
+        assert!(
+            (x - 13.0).abs() < 1e-6 && (y - 5.0).abs() < 1e-6 && (z - 10.0).abs() < 1e-6,
+            "partial overlap centroid: {pts:?}"
+        );
+
+        // Asymmetric cross overlap where neither centroid ((5, 2, 10) vs (2, 5, 10)) nor any
+        // vertex of either face lies inside the other: [0,10]x[1,3] vs [1,3]x[0,10] on z = 10
+        // (overlap [1,3]^2, area 4 mm^2), exercising the curve-crossing midpoint path directly.
+        let bar_x = make_box([0.0, 1.0, 0.0], [10.0, 2.0, 10.0]).unwrap();
+        let bar_y = make_box([1.0, 0.0, 10.0], [2.0, 10.0, 10.0]).unwrap();
+        let pts = flush_contact_points(&bar_x, &bar_y).unwrap();
+        assert_eq!(pts.len(), 1, "cross overlap: {pts:?}");
+        let [x, y, z] = pts[0];
+        assert!(
+            (x - 2.0).abs() < 1e-6 && (y - 5.0).abs() < 1e-6 && (z - 10.0).abs() < 1e-6,
+            "cross overlap centroid: {pts:?}"
+        );
+
+        // Curved circular face: overlapping cylinder sitting on target top vs disjoint cylinder
+        // grazing only at a tangent point (x = 12, R = 2 -> touches x = 10 at (10, 5, 10)).
+        let overlap_cyl = crate::make_cylinder([11.0, 5.0, 10.0], 2.0, 5.0).unwrap();
+        let pts = flush_contact_points(&target, &overlap_cyl).unwrap();
+        assert_eq!(pts.len(), 1, "overlapping cylinder: {pts:?}");
+        let [x, y, z] = pts[0];
+        assert!(
+            (x - 11.0).abs() < 1e-6 && (y - 5.0).abs() < 1e-6 && (z - 10.0).abs() < 1e-6,
+            "overlapping cylinder centroid: {pts:?}"
+        );
+        let tangent_cyl = crate::make_cylinder([12.0, 5.0, 10.0], 2.0, 5.0).unwrap();
+        assert!(
+            flush_contact_points(&target, &tangent_cyl)
+                .unwrap()
+                .is_empty(),
+            "tangent-only cylinder must have no flush contact"
+        );
     }
 }
