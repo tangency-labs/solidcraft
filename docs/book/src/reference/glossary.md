@@ -544,6 +544,23 @@ makes a cage to sculpt.
 - **Elsewhere:** revolve in a freeform or subdivision workspace.
 - **For translators:** not Revolve and not Surface Revolve.
 
+### Form Sweep
+
+A command that starts a Form from one profile by carrying the profile along a path.
+
+The profile stays where it is drawn and the path carries it from its start, turning it as the path
+bends; sharp corners of the path are mitred. The Form's cage follows the profile and the path until
+it is sculpted, as a Form Pipe follows its path. Compare Sweep, which makes an exact solid from a
+profile; a Form Sweep makes a cage to sculpt.
+
+- **In SolidCraft:** `form.sweep` with the profile (`sketch` and `curves`, or `body` and `edges`),
+  the path (`path_sketch` and `path_curves`, or `path_body` and `path_edges`), `segments`,
+  `along`, `corner_angle`, `twist`, `scale` and `caps`; a Form's saved `pipe` record carries
+  `generator: {sweep: {path, settings}}` beside its source.
+- **Don't use:** Form Pipe (which runs a round section along a path), cage sweep (for this command).
+- **Elsewhere:** sweep in a freeform or subdivision workspace.
+- **For translators:** not Sweep and not Form Pipe.
+
 ### frozen point
 
 A Form control point that edits of the Form's shape leave where it is.

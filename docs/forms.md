@@ -13,6 +13,7 @@ with other workbenches or of general downstream kernel robustness.
 In the **Surface** tab, choose **Forms** to create a primitive, **Form Pipe**
 for a sketch/edge path, **Form Extrude** for a closed sketch or edge profile,
 **Form Revolve** for a sketch or edge profile turned about an axis,
+**Form Sweep** for a sketch or edge profile carried along a path,
 or **Form Surface** for an existing CAD face. The
 primitive selector offers Box, Cylinder, Quadball, Sphere, Pipe, Plane, Torus
 and Tube.
@@ -510,6 +511,59 @@ least 3, and a full turn at least 3 around the axis. Closed ends are refused
 for a profile that meets the axis; make a full turn, or clear **Close ends**.
 The limits on the source and the cage's 1875 faces are Form Extrude's.
 
+Form Sweep starts a Form from one profile of sketch curves or CAD edges and
+carries it along a path of sketch curves or CAD edges. The profile is one
+chain of curves, open or closed; the path is one chain of curves without
+branches, open or closed, at most 128 curves like the profile. The profile
+stays where it is drawn, and the path carries it from its start: the end of an
+open path nearer the profile, or the point of a closed path nearest it. The
+profile need not touch the path: one beside a straight path makes the same
+cage as one on it. On its way the profile turns only as the path bends; about
+the path it turns no further, except that round a closed path that does not
+lie in one plane it turns as much as it needs to meet itself again, spread
+evenly along the way. So along a straight path the cage is a Form Extrude's of
+the same profile, and along the polygon of a circle's chords a Form Revolve's
+of it about the circle's centre: the same controls where the rings fall on the
+polygon's corners, and otherwise within 0.001 % of its volume in the cases
+checked. A corner of the path that turns by more than the **Corner angle** is
+a mitre: the ring there lies in the plane that halves the corner and stays a
+sharp edge, and the legs on either side stay straight. A profile drawn up the
+path from its start, or slanted across it, keeps where it is drawn at an open
+end, and its points run straight from there into the mitre. Where the point of
+a closed path nearest the profile is a corner, the profile is the section of
+the leg beside it that it lies across more squarely, and that leg runs into
+the mitre there as any other. A corner of the profile that turns by more than the
+corner angle stays a sharp edge along the path. **Around** sets the segments
+around the profile, as for Form Extrude, and **Along path** those along the
+path, set at equal lengths between the path's corners. **Twist** turns each
+ring right-handed about the direction of travel, in proportion to the length
+travelled, by the twist in degrees at the end, and **End scale** grows or
+shrinks each ring about the path in the same proportion, to the end scale at
+the end. A closed path makes a ring of the profile that closes on itself,
+which takes only whole turns of twist and an end scale of 1. **Close ends**
+fills both ends of a closed profile on an open path as Form Extrude does, so
+that the Form finishes to a solid; an open profile makes a sheet. Like a pipe,
+the cage follows its profile and its path, with the sketches and edges that
+give them, until it is sculpted, and regenerating replaces the sculpted cage.
+In the panel the **Path** is a sketch other than the profile's, all its curves;
+a path of CAD edges, or one drawn in the profile's sketch, is given by command
+(`path_body` and `path_edges`, or `path_sketch` with `path_curves`).
+
+Form Sweep refuses a profile as Form Extrude does, but for one that is open,
+and a path that branches, makes more than one run, does not join end to end or
+turns straight back on itself. It refuses a profile that lies along the path
+where the path starts, a profile and a path that share curves, and a profile
+that reaches further into a bend or corner of the path than the path is long
+there, since the Form would fold: the refusal says how far the profile reaches
+and how much room the path leaves, the length between its corners and ends or
+the radius of its bend. A twist other than whole turns, or an end scale other
+than 1, is refused on a closed path. A closed profile takes at least 3
+segments around it, a closed path at least 3 along it, and each leg between
+two corners of the path at least one; the point a closed path starts at cuts
+it too, unless that point is a corner. Twist is at most 1440 degrees
+either way, as for a Sweep, and the end scale 0.01 to 100. The cage's 1875
+faces are Form Extrude's.
+
 Preferences on the Design page control greedy selection, mesh feedback while
 dragging, the interactive fit tolerance, adjacent-face matching and the
 editable Surface face grid. Saved features retain their own source data.
@@ -540,7 +594,7 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.match` | Associate an opening with CAD support |
 | `form.prototype.symmetry`, `form.prototype.make_symmetric` | Mirror about the Form's planes, or make a cage symmetric about any plane |
 | `form.prototype.freeze` | Freeze or unfreeze points so that edits leave them where they are |
-| `form.surface`, `form.pipe`, `form.extrude`, `form.revolve` | Start source-driven Forms |
+| `form.surface`, `form.pipe`, `form.extrude`, `form.revolve`, `form.sweep` | Start source-driven Forms |
 | `form.prototype.commit`, `form.prototype.close` | Finish or discard editing |
 | `form.prototype.finish_options` | Stage the CAD tolerance and output operation |
 | `form.edit` | Reopen a saved Form feature |

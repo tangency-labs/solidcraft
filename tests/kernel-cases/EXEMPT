@@ -339,6 +339,7 @@ form.refined_weld.remove          Saved Forms topology: refined_weld_retains_bot
 form.repair                       Forms repair: retained_support_repair_is_explicit_cancelable_and_recoverable_without_document_mutation in crates/engine/src/cmd/forms_prototype.rs
 form.revolve                       Forms construction: form_revolve_of_a_sketch_half_disc_about_its_diameter_finishes_to_a_sphere_follows_the_sketch_and_reopens in crates/engine/src/cmd/forms_prototype/revolve.rs
 form.surface                      Forms construction: form_surface_guides_keep_the_rim_preview_cancel_and_saved_editing in crates/engine/src/cmd/forms_prototype.rs
+form.sweep                        Forms construction: form_sweep_of_a_square_around_a_right_angle_finishes_to_its_mitred_bar_follows_the_path_and_reopens in crates/engine/src/cmd/forms_prototype/sweep.rs
 frame.cope                        a retained round-tube cope: geometry in closed form in crates/engine/src/cmd/frame_tests.rs
 frame.end_cap                     plates on member ends; tested in crates/engine/src/cmd/frame_tests.rs
 frame.end_plate                   plates joining member ends to other members; tested in crates/engine/src/cmd/frame_tests.rs

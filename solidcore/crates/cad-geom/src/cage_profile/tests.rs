@@ -11,7 +11,7 @@ fn near(a: Vec3, b: Vec3) -> bool {
 }
 
 /// The sides of the polygon through `corners`, one path each.
-fn sides(corners: &[Vec3]) -> Vec<Vec<Vec3>> {
+pub(super) fn sides(corners: &[Vec3]) -> Vec<Vec<Vec3>> {
     Ring::new(corners.to_vec())
         .edges()
         .map(|(a, b)| vec![*a, *b])
@@ -29,7 +29,7 @@ fn polylines(paths: &[Vec<Vec3>], forward: bool) -> Vec<Path<'_>> {
     paths.iter().map(|path| polyline(path)).collect()
 }
 
-fn forward(paths: &[Vec<Vec3>]) -> Vec<Path<'_>> {
+pub(super) fn forward(paths: &[Vec<Vec3>]) -> Vec<Path<'_>> {
     polylines(paths, true)
 }
 

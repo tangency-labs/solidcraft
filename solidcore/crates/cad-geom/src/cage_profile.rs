@@ -17,7 +17,8 @@
 //! ends are flat.
 //!
 //! The same rings turned about an axis are the cage of a revolved profile ([`revolved`]), which
-//! may be open as well: [`revolve`].
+//! may be open as well: [`revolve`]. Carried along a path they are the cage of a swept profile
+//! ([`swept`]): [`sweep`].
 //!
 //! Plain maths on points, with no kernel.
 use crate::bezier::HPoint;
@@ -33,10 +34,14 @@ mod revolve;
 #[cfg(test)]
 mod revolve_tests;
 mod stack;
+mod sweep;
+#[cfg(test)]
+mod sweep_tests;
 #[cfg(test)]
 mod tests;
 
 pub use revolve::{MAX_AROUND, MIN_ANGLE, Revolved, Turn, on_axis, reach_from_axis, revolved};
+pub use sweep::{MAX_ALONG, MAX_SCALE, MAX_TWIST, MIN_SCALE, Sweep, swept};
 
 /// The most segments around a profile.
 pub const MAX_SEGMENTS: usize = 256;
@@ -345,7 +350,8 @@ impl Extrusion {
     }
 }
 
-/// The cage of a profile carried along a second direction: a distance, or a turn about an axis.
+/// The cage of a profile carried along a second direction: a distance, a turn about an axis, or
+/// a path.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProfileCage {
     /// The controls: the rings from the start of the second direction to its end, each in the
@@ -355,8 +361,8 @@ pub struct ProfileCage {
     /// Quads of controls, facing outward: the sides ring by ring, then the two caps or the
     /// grids at the axis.
     pub faces: Vec<Vec<usize>>,
-    /// The edges that stay sharp: the columns at the profile's corners and, with closed ends,
-    /// both rims.
+    /// The edges that stay sharp: the columns at the profile's corners, the rings at the sharp
+    /// corners of a path and, with closed ends, both rims.
     pub creases: Vec<[usize; 2]>,
     /// The controls that stay where they are: the corners of a revolved sheet and a pointed end
     /// of a profile on its axis. An extruded profile has none.
@@ -365,10 +371,11 @@ pub struct ProfileCage {
     pub around: usize,
 }
 
-/// Why a profile was not extruded or revolved.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Why a profile was not extruded, revolved or swept.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Refused {
-    /// The distance or the angle, a segment count or the corner angle is outside its range.
+    /// The distance or the angle, a segment count, the corner angle, the twist or the end scale
+    /// is outside its range.
     Settings,
     /// The source has no points, too many, or one that is not finite or lies too far out, or
     /// a curve's pieces do not match its samples.
@@ -413,8 +420,36 @@ pub enum Refused {
     PoleCaps,
     /// The controls near the axis did not settle.
     Settle,
-    /// The turn takes more quads than it may have: how many it takes.
+    /// The turn or the sweep takes more quads than it may have: how many it takes.
     Faces(usize),
+    /// The path has no points, too many, or one that is not finite or lies too far out, or a
+    /// curve's pieces do not match its samples.
+    PathSource,
+    /// Two curves of the path that follow one another do not join end to end.
+    PathGap,
+    /// The path's sharp corners, and the point a closed path starts at, divide it into more
+    /// parts than it has segments: the number of parts.
+    PathCorners(usize),
+    /// Two neighbouring stations of the path fall on one point.
+    PathCrowded,
+    /// The path turns straight back at a point, or closes over fewer than three points.
+    Reverses,
+    /// The profile lies along the path where the path starts: it has no extent across it.
+    AlongPath,
+    /// A point of the profile would travel backwards along the path: the profile reaches
+    /// further into a bend or a corner than the path is long there. How far the point reaches
+    /// into the path, and the room the path leaves it: between two corners, or a corner and an
+    /// end, how far it sets back from them and the length between them; in a bend, how far it
+    /// reaches toward the centre and the bend's radius.
+    TooWide {
+        /// How far the point reaches into the path; not a number where it was not measured.
+        reach: f64,
+        /// The room the path leaves it; not a number where it was not measured.
+        room: f64,
+    },
+    /// A closed path with a twist that is no whole number of turns, or an end scale other
+    /// than 1: the last ring would not meet the first.
+    ClosedTwist,
 }
 
 /// The cage of the closed chain `paths` extruded along the normal of its plane. One path ends
@@ -472,6 +507,7 @@ pub fn extruded(
     let mut cage = stack::stacked(stack::Stack {
         rings: (0..=layers).map(ring).collect(),
         sharp: &section.sharp,
+        creased: &[],
         columns: stack::Columns::Closed,
         closed: false,
         solve: false,
@@ -779,18 +815,37 @@ struct Section {
     controls: Vec<Vec3>,
 }
 
-impl Section {
+/// Points put on a chain at equal arc lengths between its sharp corners.
+struct Stations {
+    /// The points, in the order of the walk along the chain.
+    points: Vec<Vec3>,
+    /// How far along the chain each lies from the first.
+    lengths: Vec<f64>,
+    /// Those at sharp corners.
+    sharp: Vec<bool>,
+    /// The chord of the walk each lies on: the one that leaves the walk's point of that number.
+    /// The last point of an open chain lies past its last chord.
+    chords: Vec<usize>,
+    /// The length of the chain: once round a closed one.
+    total: f64,
+}
+
+impl Stations {
     /// Stations on the chain `source`, which turns by `turns` (radians) at its points: one to
     /// each of `segments` segments of a closed chain, and one more on an open chain, whose ends
     /// are stations. A point where the chain turns by more than `corner_angle` is a station of
-    /// its own and stays sharp; the first one starts a ring. From one corner or end to the next,
-    /// or once round a chain without any, the stations lie at equal arc lengths.
+    /// its own and stays sharp. From one corner or end to the next, or once round a chain
+    /// without any, the stations lie at equal arc lengths. The walk round a closed chain starts
+    /// at its first corner, or at its first point when it has none or is `anchored`: that
+    /// point is then a station whether it is a corner or not, and the stations before and
+    /// after it lie at equal arc lengths to the next corner each way.
     fn new(
         source: &[Vec3],
         turns: &[f64],
         closed: bool,
         corner_angle: f64,
         segments: usize,
+        anchored: bool,
     ) -> Result<Self, Refused> {
         let last = source.len().saturating_sub(1);
         // The ends of an open chain are no corners.
@@ -799,45 +854,91 @@ impl Section {
         let corners: Vec<bool> = turns
             .map(|(index, turn)| *turn > corner_angle && inner(index))
             .collect();
-        let smooth = closed && !corners.contains(&true);
-        // Once round a closed chain from its first corner and back onto it; an open chain from
-        // end to end.
+        // Once round a closed chain and back onto the point the walk starts at; an open chain
+        // from end to end.
         let (first, steps) = if closed {
-            let first = corners.iter().position(|corner| *corner).unwrap_or(0);
+            let corner = corners.iter().position(|corner| *corner);
+            let first = corner.filter(|_| !anchored).unwrap_or(0);
             (first, source.len() + 1)
         } else {
             (0, source.len())
         };
         let walk = source.iter().zip(&corners).cycle().skip(first);
+        // Each span of the walk, and whether it starts on a corner.
         let mut spans = Vec::<Vec<Vec3>>::new();
-        let mut span = Vec::new();
+        let mut starts = Vec::<bool>::new();
+        let (mut span, mut start) = (Vec::new(), false);
         for (index, (&vertex, &corner)) in walk.take(steps).enumerate() {
             span.push(vertex);
-            if index > 0 && (corner || index + 1 == steps) {
+            if index == 0 {
+                start = corner;
+            } else if corner || index + 1 == steps {
                 spans.push(std::mem::replace(&mut span, vec![vertex]));
+                starts.push(std::mem::replace(&mut start, corner));
             }
         }
         if spans.len() > segments {
             return Err(Refused::Corners(spans.len()));
         }
-        let mut stations = Vec::new();
-        let mut lengths = Vec::new();
-        let mut sharp = Vec::new();
-        let mut walked = 0.0;
-        for (span, count) in spans.iter().zip(shares(&spans, segments)) {
-            for (index, (station, along)) in divided(span, count).into_iter().enumerate() {
-                // A span starts on a corner, but for the one an open chain starts with.
-                sharp.push(index == 0 && !smooth && (closed || !stations.is_empty()));
-                stations.push(station);
-                lengths.push(walked + along);
+        let mut stations = Self {
+            points: Vec::new(),
+            lengths: Vec::new(),
+            sharp: Vec::new(),
+            chords: Vec::new(),
+            total: 0.0,
+        };
+        // The chords of the spans before this one.
+        let mut passed = 0;
+        let counts = shares(&spans, segments);
+        for ((span, &corner), count) in spans.iter().zip(&starts).zip(counts) {
+            let placed = divided(span, count);
+            for (index, (station, along, chord)) in placed.into_iter().enumerate() {
+                stations.sharp.push(index == 0 && corner);
+                stations.points.push(station);
+                stations.lengths.push(stations.total + along);
+                stations.chords.push(passed + chord);
             }
-            walked += length(span);
+            stations.total += length(span);
+            passed += span.len().saturating_sub(1);
         }
         if !closed {
-            stations.extend(source.last());
-            lengths.push(walked);
-            sharp.push(false);
+            stations.points.extend(source.last());
+            stations.lengths.push(stations.total);
+            stations.sharp.push(false);
+            stations.chords.push(passed);
         }
+        Ok(stations)
+    }
+}
+
+/// Whether two neighbouring ones of `points` fall together: of a `closed` ring, the last and
+/// the first too.
+fn crowded(points: &[Vec3], closed: bool) -> bool {
+    let close = |(a, b): (&Vec3, &Vec3)| {
+        let gap = a.dist(*b);
+        gap.is_nan() || gap <= JOIN_TOLERANCE
+    };
+    let wrap = points.first().filter(|_| closed);
+    let after = points.iter().skip(1).chain(wrap);
+    points.iter().zip(after).any(close)
+}
+
+impl Section {
+    /// The [`Stations`] on the chain `source`, the first corner of a closed chain starting the
+    /// ring, and the controls whose curve passes through them.
+    fn new(
+        source: &[Vec3],
+        turns: &[f64],
+        closed: bool,
+        corner_angle: f64,
+        segments: usize,
+    ) -> Result<Self, Refused> {
+        let Stations {
+            points: stations,
+            lengths,
+            sharp,
+            ..
+        } = Stations::new(source, turns, closed, corner_angle, segments, false)?;
         let controls = controls_through(&stations, &sharp, closed);
         let section = Self {
             stations,
@@ -858,16 +959,7 @@ impl Section {
 
     /// Whether two neighbouring stations, or two neighbouring controls, fall together.
     fn crowded(&self) -> bool {
-        let close = |(a, b): (&Vec3, &Vec3)| {
-            let gap = a.dist(*b);
-            gap.is_nan() || gap <= JOIN_TOLERANCE
-        };
-        let crowded = |points: &[Vec3]| {
-            let wrap = points.first().filter(|_| self.closed);
-            let after = points.iter().skip(1).chain(wrap);
-            points.iter().zip(after).any(close)
-        };
-        crowded(&self.stations) || crowded(&self.controls)
+        crowded(&self.stations, self.closed) || crowded(&self.controls, self.closed)
     }
 
     /// Puts the stations `new`, each with how far along the profile it lies, before station
@@ -1003,11 +1095,12 @@ fn shares(spans: &[Vec<Vec3>], segments: usize) -> Vec<usize> {
 }
 
 /// `count` points on a polyline at equal arc lengths, from its first point, each with its arc
-/// length from there; its last point is left to whatever follows.
-fn divided(points: &[Vec3], count: usize) -> Vec<(Vec3, f64)> {
+/// length from there and the number of the chord it lies on, the first chord being 0; its last
+/// point is left to whatever follows.
+fn divided(points: &[Vec3], count: usize) -> Vec<(Vec3, f64, usize)> {
     let total = length(points);
     let mut out = Vec::new();
-    let mut walked = 0.0;
+    let (mut walked, mut passed) = (0.0, 0);
     let mut pairs = points.windows(2).peekable();
     for step in 0..count {
         let target = total * step as f64 / count as f64;
@@ -1022,11 +1115,12 @@ fn divided(points: &[Vec3], count: usize) -> Vec<(Vec3, f64)> {
                 };
                 out.extend(
                     pair.first()
-                        .map(|&from| (from + chord(pair) * along, target)),
+                        .map(|&from| (from + chord(pair) * along, target, passed)),
                 );
                 break;
             }
             walked += long;
+            passed += 1;
             pairs.next();
         }
     }

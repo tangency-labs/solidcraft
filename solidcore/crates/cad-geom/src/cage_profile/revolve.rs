@@ -782,6 +782,7 @@ pub(super) fn settled(
             .map(|ring| carried(&controls, ring))
             .collect(),
         sharp: &sharp,
+        creased: &[],
         columns: if closed {
             stack::Columns::Closed
         } else {

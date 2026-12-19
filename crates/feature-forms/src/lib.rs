@@ -15,6 +15,7 @@ pub mod primitives;
 pub mod profile_cage;
 pub mod profile_extrusion;
 pub mod profile_revolution;
+pub mod profile_sweep;
 pub mod projection;
 pub mod smooth;
 pub mod stable_extrusion;

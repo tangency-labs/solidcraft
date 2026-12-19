@@ -91,6 +91,10 @@ impl Authoring {
     pub fn model<'a>(&'a self, s: &'a Session) -> SourceModel<'a> {
         SourceModel::new(&s.doc, self.component, &self.state)
     }
+    /// The source state and the open Form's source, as [`pick_source`] reads a source.
+    pub fn source(&self) -> (&crate::doc::ModelState, Option<&PipeSource>) {
+        (&self.state, self.old_source.as_ref())
+    }
 }
 pub(super) fn authoring(s: &Session, wording: &Wording) -> Result<Authoring> {
     if s.active_sketch.is_some() {
@@ -114,16 +118,17 @@ pub(super) fn authoring(s: &Session, wording: &Wording) -> Result<Authoring> {
     }
     Ok(Authoring { component, state, frame, old_source })
 }
-/// The sketch curves or body edges a request names, or the open Form's source when it names none.
+/// The sketch curves or body edges a request names in `state`, or `old_source`, what the open
+/// Form has in their place, when it names none. Curves or edges without their sketch or body
+/// are those of the old source's.
 pub(super) fn pick_source(
-    authoring: &Authoring,
+    (state, old_source): (&crate::doc::ModelState, Option<&PipeSource>),
     wording: &Wording,
     sketch: Option<u64>,
     curves: Option<Vec<String>>,
     body: Option<String>,
     edges: Option<Vec<usize>>,
 ) -> Result<PipeSource> {
-    let Authoring { state, old_source, .. } = authoring;
     if sketch.is_some() && body.is_some()
         || sketch.is_some() && edges.is_some()
         || body.is_some() && curves.is_some()
@@ -165,7 +170,7 @@ pub(super) fn pick_source(
     } else if curves.is_some() || edges.is_some() {
         Err(error(format!("select a {} source before its curves or edges", wording.noun)))
     } else {
-        old_source.clone().ok_or_else(|| error(format!("select a sketch or CAD edge {} for the {}", wording.source, wording.purpose)))
+        old_source.cloned().ok_or_else(|| error(format!("select a sketch or CAD edge {} for the {}", wording.source, wording.purpose)))
     }
 }
 /// Opens the generated cage as the editable Form. A Form that already follows a source keeps
@@ -213,6 +218,7 @@ pub(super) fn sculpted(pipe: &Pipe) -> EngineError {
     error(match pipe.generator {
         Some(Generator::Extrude(_)) => "changing a sculpted extrusion requires explicit regeneration from its profile",
         Some(Generator::Revolve(_)) => "changing a sculpted revolve requires explicit regeneration from its profile",
+        Some(Generator::Sweep(_)) => "changing a sculpted sweep requires explicit regeneration from its profile and path",
         None => "changing a sculpted pipe requires explicit regeneration from its path",
     })
 }
@@ -221,7 +227,7 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let authoring = authoring(s, &WORDING)?;
     let current = s.forms_prototype.as_ref();
     let existing = current.and_then(|f| f.pipe.as_deref());
-    let source = pick_source(&authoring, &WORDING, args.sketch, args.curves, args.body, args.edges)?;
+    let source = pick_source(authoring.source(), &WORDING, args.sketch, args.curves, args.body, args.edges)?;
     let mut settings = existing.map_or_else(PipeSettings::default, |p| p.settings.clone());
     if let Some(d) = args.diameter {
         settings.diameter = d;

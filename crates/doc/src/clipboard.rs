@@ -721,7 +721,9 @@ impl crate::Feature {
         match &mut self.kind {
             K::Form { definition, .. } => {
                 if let Some(pipe) = &mut definition.pipe {
-                    pipe.source.remap_names(ids, bodies);
+                    for source in pipe.sources_mut() {
+                        source.remap_names(ids, bodies);
+                    }
                     if let Some(crate::AxisRef::Model { geo }) = pipe.axis_mut() {
                         remap_geo(geo, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
                     }

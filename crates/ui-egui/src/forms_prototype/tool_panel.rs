@@ -25,6 +25,7 @@ pub(super) enum Mode {
     Smooth,
     Straighten,
     Surface,
+    Sweep,
     Thicken,
     Unweld,
     Weld,
@@ -45,6 +46,7 @@ impl Mode {
             Self::Smooth => "forms.smooth.smooth",
             Self::Straighten => "forms.prototype.straighten",
             Self::Surface => "forms.prototype.surface",
+            Self::Sweep => "cmd.form.sweep",
             Self::Thicken => "forms.prototype.thicken",
             Self::Unweld => "forms.prototype.unweld",
             Self::Weld => "forms.prototype.weld",
@@ -52,7 +54,7 @@ impl Mode {
     }
     /// The tools whose source is sketch curves or picked CAD edges.
     fn curve_source(self) -> bool {
-        matches!(self, Self::Pipe | Self::Extrude | Self::Revolve)
+        matches!(self, Self::Pipe | Self::Extrude | Self::Revolve | Self::Sweep)
     }
 }
 struct Pending {
@@ -519,6 +521,10 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         pipe_panel::select_source(app, &mut state, support_world.as_ref());
         if !pipe_panel::has_sources(&state) {
             app.set_status(tr!(app, "forms.prototype.pipe_source_required").to_owned(), true);
+            return;
+        }
+        if !pipe_panel::has_path(&state) {
+            app.set_status(tr!(app, "forms.sweep.path_required").to_owned(), true);
             return;
         }
     }
@@ -2010,6 +2016,91 @@ mod tests {
         cancel(&mut app);
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), original);
         assert!(!matching(&app));
+    }
+    #[test]
+    fn sweep_ribbon_offers_the_other_sketches_as_paths_and_previews_the_sweep_with_expression_fields() {
+        use solidcraft_engine::doc::forms::Generator;
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        // The square of side 10 about the origin of the XY plane. With no other sketch there is
+        // no path to offer, and nothing opens.
+        let section = app.session.execute("sketch.create", &json!({"plane":"XY","name":"Section"})).unwrap()["sketch"].as_u64().unwrap();
+        app.session.execute("sketch.rectangle.two_point", &json!({"p0":[-5,-5],"p1":[5,5]})).unwrap();
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+        app.start("form.sweep");
+        assert!(app.session.forms_prototype.is_none() && app.forms_prototype.tool_panel.is_none());
+        // With a Form open the ribbon goes straight to the panel, which finds no path either.
+        app.session.execute("form.prototype.create", &json!({"size":10,"segments":[1,1,1],"levels":1})).unwrap();
+        app.start("form.sweep");
+        assert!(app.forms_prototype.tool_panel.is_none());
+        let required = tr!(app, "forms.sweep.path_required").to_owned();
+        assert_eq!(app.status.as_ref().map(|(text, _, error)| (text.clone(), *error)), Some((required, true)));
+        app.session.execute("form.prototype.close", &json!({})).unwrap();
+        // On the XZ plane, whose vertical runs down the Z axis, the path from the origin 40 mm up
+        // and 30 mm along X. It is the only other sketch, and is taken at once.
+        let path = app.session.execute("sketch.create", &json!({"plane":"XZ","name":"Path"})).unwrap()["sketch"].as_u64().unwrap();
+        app.session.execute("sketch.line", &json!({"points":[[0,0],[0,-40],[30,-40]],"ids":["up","on"]})).unwrap();
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+        app.start("form.sweep");
+        assert!(app.dialog.is_none());
+        assert!(matching(&app));
+        let original = app.session.forms_prototype.as_ref().unwrap().definition();
+        let state = app.forms_prototype.tool_panel.take().unwrap();
+        assert!(state.mode == Mode::Sweep);
+        assert_eq!(pipe_panel::sweep_paths_for_test(&state), (vec!["Path".to_owned()], 0));
+        let given = params(&app, &state).unwrap();
+        let expected = json!({"sketch":section,"segments":16,"along":16,"corner_angle":30.0,"twist":0.0,"scale":1.0,"caps":true,
+            "regenerate":false,"path_sketch":path});
+        assert_eq!(given, json!({"sweep":expected}));
+        app.forms_prototype.tool_panel = Some(state);
+        // Typed expressions: four segments around the square, seven along the path, a quarter
+        // turn of twist and half the size at the end. Eight rings of four, and a quad at each end.
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        pipe_panel::set_sweep_field_for_test(&mut state, "segments", "2 * 2");
+        pipe_panel::set_sweep_field_for_test(&mut state, "along", "14 / 2");
+        pipe_panel::set_sweep_field_for_test(&mut state, "twist", "45 deg + 45 deg");
+        pipe_panel::set_sweep_field_for_test(&mut state, "scale", "1 / 2");
+        let given = params(&app, &state).unwrap();
+        assert_eq!((&given["sweep"]["segments"], &given["sweep"]["along"]), (&json!(4), &json!(7)));
+        assert_eq!((&given["sweep"]["twist"], &given["sweep"]["scale"]), (&json!(90.0), &json!(0.5)));
+        app.forms_prototype.tool_panel = Some(state);
+        let form = preview(&mut app, given);
+        assert!(matches!(form.pipe.as_ref().unwrap().generator, Some(Generator::Sweep(_))));
+        assert_eq!((form.cage.points.len(), form.cage.faces.len()), (8 * 4, 7 * 4 + 2));
+        assert!(form.pipe_segments.is_empty());
+        // A value out of the range of its field is refused before it is sent, and so is no path.
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        for (field, wrong, right) in [
+            ("along", "0", "7"),
+            ("segments", "257", "4"),
+            ("twist", "1441", "90"),
+            ("scale", "0", "0.5"),
+            ("scale", "101", "0.5"),
+            ("corner_angle", "0", "30"),
+        ] {
+            pipe_panel::set_sweep_field_for_test(&mut state, field, wrong);
+            assert_eq!(params(&app, &state).unwrap_err(), tr!(app, "forms.prototype.invalid_number"), "{field} {wrong}");
+            pipe_panel::set_sweep_field_for_test(&mut state, field, right);
+            assert!(params(&app, &state).is_ok(), "{field} {right}");
+        }
+        pipe_panel::choose_sweep_path_for_test(&mut state, 1);
+        assert_eq!(params(&app, &state).unwrap_err(), tr!(app, "forms.sweep.path_required"));
+        app.forms_prototype.tool_panel = Some(state);
+        cancel(&mut app);
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), original);
+        assert!(!matching(&app));
+        // Reopened on a sweep, the panel chooses the Form's path, and while it stays chosen the
+        // command keeps the path with the curves it was given: here the first leg alone.
+        app.session.execute("form.sweep", &json!({"sketch":section,"path_sketch":path,"path_curves":["up"],"segments":4,"along":4})).unwrap();
+        start(&mut app, Mode::Sweep);
+        let state = app.forms_prototype.tool_panel.take().unwrap();
+        assert_eq!(pipe_panel::sweep_paths_for_test(&state), (vec!["Path".to_owned()], 0));
+        let given = params(&app, &state).unwrap();
+        assert!(given["sweep"].get("path_sketch").is_none(), "{given}");
+        app.forms_prototype.tool_panel = Some(state);
+        let form = preview(&mut app, given);
+        let Some(Generator::Sweep(sweep)) = &form.pipe.as_ref().unwrap().generator else { panic!("a sweep") };
+        assert_eq!(serde_json::to_value(&sweep.path).unwrap(), json!({"kind":"sketch","sketch":path,"curves":["up"]}));
+        cancel(&mut app);
     }
     #[test]
     fn revolve_settings_reopened_choose_the_axis_of_the_form_or_keep_one_the_panel_does_not_offer() {

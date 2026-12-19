@@ -3,12 +3,16 @@
 use super::{ProfileCage, Refused, cap, controls_through};
 use cad_values::Vec3;
 
-/// Rings of a profile's controls along a second direction: a distance, a turn about an axis.
+/// Rings of a profile's controls along a second direction: a distance, a turn about an axis, a
+/// path.
 pub(super) struct Stack<'a> {
     /// For each ring, where the profile's controls are carried to, as many in each.
     pub(super) rings: Vec<Vec<Vec3>>,
     /// The profile's stations at sharp corners: the column of edges at each stays sharp.
     pub(super) sharp: &'a [bool],
+    /// The rings at sharp corners of the second direction, none where it has no entry: the
+    /// edges round each stay sharp, and the curve of a solved column has a corner there.
+    pub(super) creased: &'a [bool],
     /// How the profile ends.
     pub(super) columns: Columns,
     /// The last ring is followed by the first.
@@ -42,11 +46,13 @@ fn outward([a, b, c, d]: [usize; 4], keep: bool) -> Vec<usize> {
 }
 
 /// The cage of `stack`: its controls ring by ring, a quad between two neighbouring columns and
-/// rings, a sharp edge from ring to ring along each sharp column, and the corners of a sheet.
+/// rings, a sharp edge from ring to ring along each sharp column and from column to column
+/// round each creased ring, and the corners of a sheet.
 pub(super) fn stacked(stack: Stack) -> ProfileCage {
     let Stack {
         mut rings,
         sharp,
+        creased,
         columns: ends,
         closed,
         solve,
@@ -55,14 +61,14 @@ pub(super) fn stacked(stack: Stack) -> ProfileCage {
     let columns = rings.first().map_or(0, Vec::len);
     let count = rings.len();
     if solve {
-        // No ring is a corner of a column: its ends are, when the rings do not close.
-        let smooth = vec![false; count];
+        // A creased ring is a corner of every column, and so are a column's ends when the
+        // rings do not close.
         for column in 0..columns {
             let through: Vec<Vec3> = rings
                 .iter()
                 .filter_map(|ring| ring.get(column).copied())
                 .collect();
-            let controls = controls_through(&through, &smooth, closed);
+            let controls = controls_through(&through, creased, closed);
             for (ring, control) in rings.iter_mut().zip(controls) {
                 if let Some(slot) = ring.get_mut(column) {
                     *slot = control;
@@ -100,6 +106,10 @@ pub(super) fn stacked(stack: Stack) -> ProfileCage {
                 creases.push([low + index, high + index]);
             }
         }
+    }
+    for (ring, _) in creased.iter().enumerate().filter(|(_, creased)| **creased) {
+        let first = ring * columns;
+        creases.extend((0..sides).map(|index| [first + index, first + next(index)]));
     }
     let mut corners = Vec::new();
     if let (Columns::Open(free), false, true) = (ends, closed, columns > 0 && count > 0) {

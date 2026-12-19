@@ -27,7 +27,7 @@ pub use association::{MatchRequest, Matching, NamedEdge, SupportRef, match_openi
 pub(crate) use capping::cap;
 pub use collapse::{PreparedBoundaryCollapse, author_boundary_collapse, prepare_boundary_collapse};
 pub use edge_curve::{EdgeCurve, edge_curves};
-pub use pipe::{Generator, Pipe, PipeSource, Revolve, SourceModel};
+pub use pipe::{Generator, Pipe, PipeSource, Revolve, SourceModel, Sweep};
 pub use placement::Placement;
 pub(crate) use planar_wall::build as build_planar_wall;
 pub use planar_wall::can_build_planar_wall;
@@ -947,8 +947,8 @@ mod tests {
         // Settings out of range are refused before anything is built, and an unknown generator is not read.
         let wrong = Pipe { generator: Some(Generator::Extrude(ExtrudeSettings { segments: 2, ..settings })), ..pipe.clone() };
         assert!(wrong.validate().unwrap_err().to_string().contains("3 to 256 segments"));
-        let unknown = json!({"source": {"kind": "sketch", "sketch": 7, "curves": ["rim"]}, "follow_path": true, "generator": {"sweep": {}}});
-        assert!(serde_json::from_value::<Pipe>(unknown).is_err());
+        let unknown = json!({"source": {"kind": "sketch", "sketch": 7, "curves": ["rim"]}, "follow_path": true, "generator": {"twirl": {}}});
+        assert!(serde_json::from_value::<Pipe>(unknown).unwrap_err().to_string().contains("unknown variant `twirl`"));
     }
     #[test]
     fn a_revolve_generator_follows_its_profile_and_the_sketch_of_its_axis() {
@@ -1178,7 +1178,179 @@ mod tests {
             record(json!({"revolve": {"axis": axis, "settings": {"circular": true}}})).unwrap_err().to_string().contains("unknown field `circular`")
         );
         assert!(record(json!({"revolve": {"axis": {"point": [0, 0, 0]}, "settings": {}}})).is_err());
-        assert!(record(json!({"sweep": {}})).is_err());
+        assert!(record(json!({"twirl": {}})).unwrap_err().to_string().contains("unknown variant `twirl`"));
+    }
+    #[test]
+    fn a_sweep_generator_follows_its_profile_and_the_sketch_of_its_path() {
+        use crate::walk::{Ref, Walk};
+        use serde_json::json;
+        use solidcraft_feature_forms::{pipe_network::PipeSettings, profile_sweep::SweepSettings};
+        use solidcraft_kernel::api::{Plane, Vec2, Vec3};
+        let solved = |feature: u64, name: &str, plane: Plane, lines: &[(&str, [[f64; 2]; 2])]| {
+            let mut sketch = solidcraft_sketch::Sketch::new();
+            for (id, [from, to]) in lines {
+                sketch.add_line(Vec2::new(from[0], from[1]), Vec2::new(to[0], to[1]), None, None, Some(id)).unwrap();
+            }
+            let report = solidcraft_sketch::solve(&mut sketch);
+            crate::SolvedSketch {
+                feature,
+                name: name.into(),
+                plane,
+                sketch,
+                report,
+                profiles: Vec::new(),
+                profiles_3d: Vec::new(),
+                ends: Default::default(),
+            }
+        };
+        // The square of side 10 about the origin of the XY plane, and in a second sketch, on the
+        // XZ plane whose vertical runs down the Z axis, the line from the origin 30 mm up Z.
+        let corners = [[-5.0, -5.0], [5.0, -5.0], [5.0, 5.0], [-5.0, 5.0]];
+        let sides =
+            [("a", [corners[0], corners[1]]), ("b", [corners[1], corners[2]]), ("c", [corners[2], corners[3]]), ("d", [corners[3], corners[0]])];
+        let profile = solved(7, "Profile", Plane::XY, &sides);
+        let path = solved(8, "Path", Plane::XZ, &[("up", [[0.0, 0.0], [0.0, -30.0]])]);
+        let settings = SweepSettings { segments: 4, along: 3, ..Default::default() };
+        let pipe = Pipe {
+            source: PipeSource::from_sketch(&profile, &[]).unwrap(),
+            settings: PipeSettings::default(),
+            follow_path: true,
+            generator: Some(Generator::Sweep(Sweep { path: PipeSource::from_sketch(&path, &[]).unwrap(), settings: settings.clone() })),
+        };
+        let doc = crate::Document::default();
+        let mut state = crate::ModelState::default();
+        state.sketches.push(std::sync::Arc::new(profile));
+        state.sketches.push(std::sync::Arc::new(path));
+        let built = pipe.rebuild(&SourceModel::new(&doc, 0, &state)).unwrap();
+        // Four rings of the square's corners, 10 mm apart up Z, and a quad at each end; a
+        // generator has no pipe segments.
+        assert_eq!((built.cage.points.len(), built.cage.faces.len()), (4 * 4, 3 * 4 + 2));
+        assert!(built.segments.is_empty());
+        for (index, point) in built.cage.points.iter().enumerate() {
+            let height = 10.0 * (index / 4) as f64;
+            assert!((point.x.abs() - 5.0).abs() < 1e-9 && (point.y.abs() - 5.0).abs() < 1e-9 && (point.z - height).abs() < 1e-9, "{index} {point:?}");
+        }
+        // The cage follows the sketch of its path: with the line 40 mm long the rings stand
+        // 40 / 3 mm apart. A sculpted cage stays as it is.
+        let longer = std::sync::Arc::make_mut(&mut state.sketches[1]);
+        let solidcraft_sketch::CurveKind::Line { b, .. } = longer.sketch.curves[0].kind else { panic!("line") };
+        longer.sketch.points[b].pos.y = -40.0;
+        let model = SourceModel::new(&doc, 0, &state);
+        let along = pipe.recompute(&built.cage, &model).unwrap();
+        assert!(along.points.iter().enumerate().all(|(index, point)| (point.z - 40.0 / 3.0 * (index / 4) as f64).abs() < 1e-9));
+        let mut frozen = pipe.clone();
+        frozen.follow_path = false;
+        assert_eq!(frozen.recompute(&built.cage, &model).unwrap(), built.cage);
+        // Without the sketch of its path there is no sweep, and the refusal says which is missing.
+        let mut alone = state.clone();
+        alone.sketches.truncate(1);
+        let error = pipe.rebuild(&SourceModel::new(&doc, 0, &alone)).err().unwrap().to_string();
+        assert!(error.contains("the path's sketch is missing"), "{error}");
+        // A path of three lines from one point branches there.
+        let mut branched = state.clone();
+        let fork = [("up", [[0.0, 0.0], [0.0, -30.0]]), ("left", [[0.0, -30.0], [-10.0, -40.0]]), ("right", [[0.0, -30.0], [10.0, -40.0]])];
+        let forked = solved(8, "Path", Plane::XZ, &fork);
+        let on_fork = Pipe {
+            generator: Some(Generator::Sweep(Sweep { path: PipeSource::from_sketch(&forked, &[]).unwrap(), settings: settings.clone() })),
+            ..pipe.clone()
+        };
+        branched.sketches[1] = std::sync::Arc::new(forked);
+        let error = on_fork.rebuild(&SourceModel::new(&doc, 0, &branched)).err().unwrap().to_string();
+        assert!(
+            error.contains("a Form Sweep path is one chain of curves without branches, and 3 ends of these curves meet in one point: select the curves of one path"),
+            "{error}"
+        );
+        // Another path, or none, is another set of sources; the same two are the same.
+        let elsewhere = Pipe {
+            generator: Some(Generator::Sweep(Sweep {
+                path: PipeSource::from_sketch(&solved(9, "Other", Plane::XZ, &fork), &[]).unwrap(),
+                settings: settings.clone(),
+            })),
+            ..pipe.clone()
+        };
+        let extruded = Pipe { generator: None, ..pipe.clone() };
+        assert!(pipe.same_sources(&pipe.clone()));
+        assert!(!pipe.same_sources(&elsewhere) && !pipe.same_sources(&extruded) && !extruded.same_sources(&pipe));
+        // The Form names the sketches of its profile and of its path.
+        let definition = Definition {
+            imported: None,
+            pipe: Some(Box::new(pipe.clone())),
+            profile: None,
+            matching: None,
+            placement: Default::default(),
+            cage: built.cage.clone(),
+            parameters: Parameters::default(),
+            symmetry: None,
+            hierarchy: None,
+            frozen: Default::default(),
+        };
+        let mut named = Vec::new();
+        definition.walk_refs(&mut |item| {
+            if let Ref::Sketch(sketch) = item {
+                named.push(sketch.0);
+            }
+        });
+        assert_eq!(named, [7, 8]);
+        // The generator is saved beside the source, without the pipe settings it does not read.
+        let saved = serde_json::to_value(&pipe).unwrap();
+        let expected = json!({
+            "source": {"kind": "sketch", "sketch": 7, "curves": ["a", "b", "c", "d"]},
+            "follow_path": true,
+            "generator": {"sweep": {
+                "path": {"kind": "sketch", "sketch": 8, "curves": ["up"]},
+                "settings": {"segments": 4, "along": 3, "corner_angle": 30.0, "twist": 0.0, "scale": 1.0, "caps": true}
+            }}
+        });
+        assert_eq!(saved, expected);
+        assert_eq!(serde_json::from_value::<Pipe>(saved).unwrap(), pipe);
+        // The picks of an edit session are the world's, in the path's edges as in the profile's.
+        let edges = |at: Vec3| PipeSource::Edges { body: "Rail".into(), edges: vec![crate::forms::NamedEdge { name: "e1".into(), pick: at }] };
+        let mut picked = Pipe { generator: Some(Generator::Sweep(Sweep { path: edges(Vec3::X), settings: settings.clone() })), ..pipe.clone() };
+        let quarter = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 10.0, 1.0]];
+        picked.transform_picks(&quarter);
+        assert_eq!(picked.path(), Some(&edges(Vec3::new(0.0, 1.0, 10.0))));
+        // A renumbered sketch is renumbered in the path as in the source, and the picks of the
+        // path's edges move with the geometry.
+        let mut renumbered = pipe.clone();
+        renumbered.walk_refs_mut(&mut |item| {
+            if let Ref::Sketch(sketch) = item {
+                sketch.0 += 10;
+            }
+        });
+        let sketches: Vec<u64> = renumbered
+            .sources()
+            .filter_map(|source| match source {
+                PipeSource::Sketch { sketch, .. } => Some(sketch.0),
+                PipeSource::Edges { .. } => None,
+            })
+            .collect();
+        assert_eq!(sketches, [17, 18]);
+        picked.walk_geometry_mut(&mut |item| {
+            if let crate::walk::Geo::Pos(at) = item {
+                *at += Vec3::X;
+            }
+        });
+        assert_eq!(picked.path(), Some(&edges(Vec3::new(1.0, 1.0, 10.0))));
+        // Settings out of range are refused before anything is built; a sweep without its path
+        // or its settings, or with a key of its own it does not know, is not read.
+        let wrong = Pipe {
+            generator: Some(Generator::Sweep(Sweep { path: edges(Vec3::X), settings: SweepSettings { scale: 0.0, ..settings.clone() } })),
+            ..pipe.clone()
+        };
+        assert!(wrong.validate().unwrap_err().to_string().contains("an end scale of 0.01 to 100"));
+        // The path is a source as the profile is, of at most 128 curves.
+        let many = PipeSource::Sketch { sketch: crate::SketchId(8), curves: (0..129).map(|i| format!("c{i}")).collect() };
+        let long = Pipe { generator: Some(Generator::Sweep(Sweep { path: many, settings: settings.clone() })), ..pipe.clone() };
+        assert!(long.validate().unwrap_err().to_string().contains("a Form takes at most 128 sketch curves"));
+        let source = json!({"kind": "sketch", "sketch": 7, "curves": ["a"]});
+        let record =
+            |generator: serde_json::Value| serde_json::from_value::<Pipe>(json!({"source": source, "follow_path": true, "generator": generator}));
+        let line = json!({"kind": "sketch", "sketch": 8, "curves": ["up"]});
+        assert!(record(json!({"sweep": {"path": line, "settings": {}}})).is_ok());
+        assert!(record(json!({"sweep": {"settings": {}}})).unwrap_err().to_string().contains("missing field `path`"));
+        assert!(record(json!({"sweep": {"path": line}})).unwrap_err().to_string().contains("missing field `settings`"));
+        assert!(record(json!({"sweep": {"path": line, "settings": {}, "rail": 1}})).unwrap_err().to_string().contains("unknown field `rail`"));
+        assert!(record(json!({"sweep": {"path": line, "settings": {"rail": 1}}})).unwrap_err().to_string().contains("unknown field `rail`"));
     }
     #[test]
     fn network_pipe_build_covers_the_prepared_chains_once_in_requested_order() {

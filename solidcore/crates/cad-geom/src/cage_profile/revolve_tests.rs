@@ -63,7 +63,7 @@ fn turn(paths: &[Vec<Vec3>], turn: &Turn) -> Result<Revolved, Refused> {
 }
 
 /// The point on the surface of every vertex of `cage`.
-fn limit_points(cage: &ProfileCage) -> Vec<Vec3> {
+pub(super) fn limit_points(cage: &ProfileCage) -> Vec<Vec3> {
     let count = cage.points.len();
     let stencils = limit::stencils(count, &cage.faces, &cage.creases, &cage.corners);
     limit::limits(&cage.points, &stencils.unwrap())

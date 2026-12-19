@@ -6,6 +6,7 @@ use solidcraft_engine::doc::forms::{Generator, PipeSource};
 use solidcraft_feature_forms::pipe_network::PipeSettings;
 use solidcraft_feature_forms::profile_extrusion::ExtrudeSettings;
 use solidcraft_feature_forms::profile_revolution::RevolveSettings;
+use solidcraft_feature_forms::profile_sweep::SweepSettings;
 
 // An out-of-range selection leaves the kit dropdown blank until the user chooses a source.
 const UNRESOLVED: usize = usize::MAX;
@@ -45,6 +46,25 @@ struct Revolve {
     opened_corner: f64,
     caps: bool,
 }
+/// Form Sweep's fields. The source rows above them are the profile's.
+struct Sweep {
+    /// The sketch that is the path, by its feature: `None` until one is chosen.
+    path: Option<u64>,
+    /// The sketch of the open Form's path. While it stays chosen the command is not given a
+    /// path and keeps the Form's, with the curves it was given.
+    kept: Option<u64>,
+    /// Whether the open Form keeps a path the row does not offer, of CAD edges: the command
+    /// keeps it while no sketch is chosen.
+    keeps_edges: bool,
+    segments: String,
+    along: String,
+    corner_angle: String,
+    opened_corner: f64,
+    twist: String,
+    opened_twist: f64,
+    scale: String,
+    caps: bool,
+}
 /// An axis the panel offers for a Form Revolve.
 #[derive(Clone, Debug, PartialEq)]
 enum Axis {
@@ -58,6 +78,7 @@ const WORLD_AXES: [&str; 3] = ["forms.revolve.axis_x", "forms.revolve.axis_y", "
 enum Generated {
     Extrude(Extrude),
     Revolve(Revolve),
+    Sweep(Sweep),
 }
 pub(super) struct Inputs {
     generated: Option<Generated>,
@@ -146,6 +167,29 @@ impl Inputs {
                     caps: settings.caps,
                 }))
             }
+            Mode::Sweep => {
+                let (settings, kept) = match generator {
+                    Some(Generator::Sweep(sweep)) => (sweep.settings.clone(), Some(&sweep.path)),
+                    _ => (SweepSettings::default(), None),
+                };
+                let kept_sketch = match kept {
+                    Some(PipeSource::Sketch { sketch, .. }) => Some(sketch.0),
+                    _ => None,
+                };
+                Some(Generated::Sweep(Sweep {
+                    path: kept_sketch,
+                    kept: kept_sketch,
+                    keeps_edges: matches!(kept, Some(PipeSource::Edges { .. })),
+                    segments: settings.segments.to_string(),
+                    along: settings.along.to_string(),
+                    corner_angle: settings.corner_angle.to_string(),
+                    opened_corner: settings.corner_angle,
+                    twist: settings.twist.to_string(),
+                    opened_twist: settings.twist,
+                    scale: settings.scale.to_string(),
+                    caps: settings.caps,
+                }))
+            }
             _ => None,
         };
         let mut inputs = Self {
@@ -175,6 +219,7 @@ impl Inputs {
             _ => None,
         };
         inputs.list_axes(&before, kept);
+        inputs.settle_path();
         inputs
     }
     fn extrude(&self) -> Option<&Extrude> {
@@ -199,6 +244,41 @@ impl Inputs {
         match &mut self.generated {
             Some(Generated::Revolve(r)) => Some(r),
             _ => None,
+        }
+    }
+    fn sweep(&self) -> Option<&Sweep> {
+        match &self.generated {
+            Some(Generated::Sweep(s)) => Some(s),
+            _ => None,
+        }
+    }
+    fn sweep_mut(&mut self) -> Option<&mut Sweep> {
+        match &mut self.generated {
+            Some(Generated::Sweep(s)) => Some(s),
+            _ => None,
+        }
+    }
+    /// The sketch of the chosen profile, by its feature: none for a profile of CAD edges.
+    fn profile_sketch(&self) -> Option<u64> {
+        if self.source_kind == 0 { self.sketches.get(self.sketch).map(|(id, _)| *id) } else { None }
+    }
+    /// Form Sweep: the sketches the path row offers, all but the profile's own. A path in the
+    /// profile's sketch, or of CAD edges, is given by command.
+    fn path_sketches(&self) -> Vec<&(u64, String)> {
+        let profile = self.profile_sketch();
+        self.sketches.iter().filter(|(id, _)| Some(*id) != profile).collect()
+    }
+    /// Form Sweep: a path the row no longer offers, the profile's own sketch, is chosen no more,
+    /// unless it is the open Form's own; with none chosen, the only sketch the row offers is
+    /// taken, and one of several waits for a choice.
+    fn settle_path(&mut self) {
+        let offered: Vec<u64> = self.path_sketches().iter().map(|(id, _)| *id).collect();
+        let Some(Generated::Sweep(s)) = &mut self.generated else { return };
+        if s.path.is_some_and(|path| !offered.contains(&path) && s.kept != Some(path)) {
+            s.path = None;
+        }
+        if s.path.is_none() && !s.keeps_edges && offered.len() == 1 {
+            s.path = offered.first().copied();
         }
     }
     /// Form Revolve: lists the axes for the chosen source from `state` and chooses one. A sketch
@@ -306,6 +386,12 @@ pub(super) fn select_source(app: &SolveApp, state: &mut State, world: Option<&so
 pub(super) fn has_sources(state: &State) -> bool {
     state.pipe.as_ref().is_some_and(|p| !p.sketches.is_empty() || !state.supports.is_empty())
 }
+/// Form Sweep: whether the panel has a path to offer, for the profile chosen or for one of CAD
+/// edges, or the open Form keeps one. Another tool needs none.
+pub(super) fn has_path(state: &State) -> bool {
+    let edges = !state.supports.is_empty() && !state.pipe.as_ref().is_some_and(|p| p.sketches.is_empty());
+    state.pipe.as_ref().is_none_or(|p| p.sweep().is_none_or(|w| w.path.is_some() || w.keeps_edges || edges || !p.path_sketches().is_empty()))
+}
 pub(super) fn cad(state: &State) -> bool {
     state.pipe.as_ref().is_some_and(|p| p.source_kind == 1)
 }
@@ -377,6 +463,36 @@ pub(super) fn set_revolve_field_for_test(state: &mut State, field: &str, text: &
     };
     *target = text.into();
 }
+/// The sketches the path row offers, by name, and the index of the one chosen.
+#[cfg(test)]
+pub(super) fn sweep_paths_for_test(state: &State) -> (Vec<String>, usize) {
+    let p = state.pipe.as_ref().unwrap();
+    let offered = p.path_sketches();
+    let chosen = p.sweep().unwrap().path;
+    (offered.iter().map(|(_, name)| name.clone()).collect(), offered.iter().position(|(id, _)| Some(*id) == chosen).unwrap_or(UNRESOLVED))
+}
+/// Chooses the path `index` of those the path row offers, as the row does.
+#[cfg(test)]
+pub(super) fn choose_sweep_path_for_test(state: &mut State, index: usize) {
+    let p = state.pipe.as_mut().unwrap();
+    let path = p.path_sketches().get(index).map(|(id, _)| *id);
+    p.sweep_mut().unwrap().path = path;
+}
+/// Types `text` into the field `field` of Form Sweep: `segments`, `along`, `corner_angle`,
+/// `twist` or `scale`.
+#[cfg(test)]
+pub(super) fn set_sweep_field_for_test(state: &mut State, field: &str, text: &str) {
+    let s = state.pipe.as_mut().unwrap().sweep_mut().unwrap();
+    let target = match field {
+        "segments" => &mut s.segments,
+        "along" => &mut s.along,
+        "corner_angle" => &mut s.corner_angle,
+        "twist" => &mut s.twist,
+        "scale" => &mut s.scale,
+        other => panic!("no field {other}"),
+    };
+    *target = text.into();
+}
 /// The degrees an angle field reads. An angle field reads radians and the commands take degrees:
 /// rounded, so that 30 stays 30. A field left as it opened is the Form's own angle `opened`,
 /// which may have more digits.
@@ -399,6 +515,29 @@ fn integer(app: &SolveApp, text: &str, min: usize, max: usize) -> Result<usize, 
 pub(super) fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     use solidcraft_engine::doc::expr::Kind;
     let p = state.pipe.as_ref().ok_or_else(|| tr!(app, "forms.prototype.pipe_source_required").to_owned())?;
+    if let Some(w) = p.sweep() {
+        let settings = SweepSettings {
+            segments: integer(app, &w.segments, 1, 256)?,
+            along: integer(app, &w.along, 1, 256)?,
+            corner_angle: degrees(app, &w.corner_angle, w.opened_corner)?,
+            twist: degrees(app, &w.twist, w.opened_twist)?,
+            scale: number(app, &w.scale, Kind::Unitless)?,
+            caps: w.caps,
+        };
+        settings.validate().map_err(|_| tr!(app, "forms.prototype.invalid_number").to_owned())?;
+        let mut given = serde_json::to_value(&settings).map_err(|e| e.to_string())?;
+        given["regenerate"] = json!(p.regenerate);
+        source(app, state, p, &mut given)?;
+        // With the Form's own path still chosen, or a path of edges and none chosen, the command
+        // keeps the path the Form has.
+        match w.path {
+            Some(path) if Some(path) != w.kept => given["path_sketch"] = json!(path),
+            Some(_) => {}
+            None if w.keeps_edges => {}
+            None => return Err(tr!(app, "forms.sweep.path_required").to_owned()),
+        }
+        return Ok(json!({"sweep":given}));
+    }
     if let Some(r) = p.revolve() {
         let settings = RevolveSettings {
             angle: degrees(app, &r.angle, r.opened_angle)?,
@@ -489,6 +628,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
         let (label, help) = match &p.generated {
             Some(Generated::Extrude(_)) => (tr!(app, "forms.extrude.regenerate"), tr!(app, "forms.extrude.sculpted_help")),
             Some(Generated::Revolve(_)) => (tr!(app, "forms.revolve.regenerate"), tr!(app, "forms.revolve.sculpted_help")),
+            Some(Generated::Sweep(_)) => (tr!(app, "forms.sweep.regenerate"), tr!(app, "forms.sweep.sculpted_help")),
             None => (tr!(app, "forms.prototype.pipe_regenerate"), tr!(app, "forms.prototype.pipe_sculpted_help")),
         };
         let r = crate::ui_kit::checkbox(ui, label, &mut p.regenerate);
@@ -509,6 +649,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
             state.support_edges.clear();
             state.picking_support = false;
             p.list_axes(&source_state(app), None);
+            p.settle_path();
         }
         if p.source_kind == 0 {
             let labels: Vec<_> = p.sketches.iter().map(|(_, name)| name.as_str()).collect();
@@ -528,6 +669,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
                     p.branch = 0;
                     p.list_loops(&source_state(app));
                     p.list_axes(&source_state(app), None);
+                    p.settle_path();
                 }
                 if let Some(e) = p.extrude()
                     && asks_for_loop(e)
@@ -592,7 +734,26 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
                 }
             }
         }
-        if let Some(r) = p.revolve_mut() {
+        let offered: Vec<(u64, String)> = if p.sweep().is_some() { p.path_sketches().into_iter().cloned().collect() } else { Vec::new() };
+        if let Some(w) = p.sweep_mut() {
+            let mut chosen = offered.iter().position(|(id, _)| Some(*id) == w.path).unwrap_or(UNRESOLVED);
+            let labels: Vec<_> = offered.iter().map(|(_, name)| name.as_str()).collect();
+            let r = crate::ui_kit::choice_row(ui, tr!(app, "forms.sweep.path"), "forms_sweep_path", &mut chosen, &labels);
+            crate::scenario::publish_handle("forms_sweep_path", r.rect.center());
+            if let Some((id, _)) = offered.get(chosen) {
+                w.path = Some(*id);
+            } else if w.path.is_none() && !w.keeps_edges {
+                ui.label(tr!(app, "forms.sweep.path_required"));
+            }
+            ui.label(tr!(app, "forms.prototype.segments"));
+            crate::ui_kit::expr_row(ui, tr!(app, "forms.extrude.segments"), &mut w.segments);
+            crate::ui_kit::expr_row(ui, tr!(app, "forms.sweep.along"), &mut w.along);
+            crate::ui_kit::expr_row(ui, tr!(app, "forms.extrude.corner_angle"), &mut w.corner_angle);
+            crate::ui_kit::expr_row(ui, tr!(app, "ui.twist"), &mut w.twist);
+            crate::ui_kit::expr_row(ui, tr!(app, "forms.sweep.scale"), &mut w.scale);
+            let caps = crate::ui_kit::checkbox(ui, tr!(app, "forms.extrude.caps"), &mut w.caps);
+            crate::scenario::publish_handle("forms_sweep_caps", caps.rect.center());
+        } else if let Some(r) = p.revolve_mut() {
             let labels: Vec<_> = r
                 .axes
                 .iter()
@@ -658,6 +819,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     let help = match &p.generated {
         Some(Generated::Extrude(_)) => tr!(app, "forms.extrude.help"),
         Some(Generated::Revolve(_)) => tr!(app, "forms.revolve.help"),
+        Some(Generated::Sweep(_)) => tr!(app, "forms.sweep.help"),
         None => tr!(app, "forms.prototype.pipe_help"),
     };
     ui.add(egui::Label::new(help).wrap());
@@ -674,7 +836,7 @@ pub(super) fn overlay(app: &SolveApp, ui: &egui::Ui, proj: &Proj, state: &State)
             }
             return;
         }
-        Some(Generated::Revolve(_)) => return,
+        Some(Generated::Revolve(_) | Generated::Sweep(_)) => return,
         None => {}
     }
     let Some(form) = &app.session.forms_prototype else {

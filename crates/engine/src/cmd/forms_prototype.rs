@@ -15,6 +15,7 @@ mod freeze_tests;
 mod pipe;
 mod refined_weld;
 mod revolve;
+mod sweep;
 mod weld_references;
 
 const CREATE: TypedContract<params::Create> = TypedContract::new();
@@ -49,6 +50,7 @@ const SURFACE: TypedContract<params::Surface> = TypedContract::new();
 const PIPE: TypedContract<params::Pipe> = TypedContract::new();
 const EXTRUDE: TypedContract<params::Extrude> = TypedContract::new();
 const REVOLVE: TypedContract<params::Revolve> = TypedContract::new();
+const SWEEP: TypedContract<params::Sweep> = TypedContract::new();
 const BLEND_IMPORT: TypedContract<params::BlendImport> = TypedContract::new();
 const BLEND_EXPORT: TypedContract<params::BlendExport> = TypedContract::new();
 
@@ -78,6 +80,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("form.revolve","Form Revolve",crate::checked!("form.revolve",revolve::create)).begins_edit().icon("edit").at("SURFACE","FORMS")
         .noundo().doc_only().contract(&REVOLVE).output(output_schema_for::<params::Reply>)
         .params("sketch and optional curves, or body and optional edges: one open or closed profile of at most 128 curves in one half-plane beside the axis; axis: as solid.revolve takes it, a line of the profile's sketch (a construction line too), {sketch, curve}, x|y, X|Y|Z, a construction axis, {origin?, dir} or {edge|face: [x,y,z]}, in the sketch plane of a sketched profile, kept by the open Form when left out; angle?: degrees, 0.001..360 either way (360), positive towards the sketch normal's side as solid.revolve turns, right-handed about the axis for a profile of edges or 3D curves; symmetric?: false; segments?: 1..256 along the profile (16); around?: 1..256 around the axis (16), raised to a multiple of 8 where the profile meets the axis, at most 1875 cage faces in all; corner_angle?: degrees, 1..180 (30), a sharper turn of the profile stays a sharp edge and a profile that leaves the axis at more makes a pointed tip; caps?: true, close a partial turn of a closed profile. regenerate?: false, required to replace a sculpted cage."),
+    CommandSpec::new("form.sweep","Form Sweep",crate::checked!("form.sweep",sweep::create)).begins_edit().icon("edit").at("SURFACE","FORMS")
+        .noundo().doc_only().contract(&SWEEP).output(output_schema_for::<params::Reply>)
+        .params("sketch and optional curves, or body and optional edges: one open or closed profile of at most 128 curves; path_sketch and optional path_curves, or path_body and optional path_edges: one open or closed path of at most 128 curves without branches, kept by the open Form when left out; the profile stays where it is drawn and the path carries it from its start, the end of an open path nearer the profile; segments?: 1..256 around the profile (16); along?: 1..256 along the path (16), at most 1875 cage faces in all; corner_angle?: degrees, 1..180 (30), a sharper turn of the profile stays a sharp edge and of the path a sharp mitre; twist?: degrees, at most 1440 either way (0), right-handed about the direction of travel; scale?: 0.01..100 at the end of the path, across it (1); caps?: true, close a closed profile on an open path. regenerate?: false, required to replace a sculpted cage."),
     CommandSpec::new("form.surface","Form Surface",crate::checked!("form.surface",surface)).begins_edit().icon("edit").at("SURFACE","FORMS")
         .noundo().doc_only().contract(&SURFACE).output(output_schema_for::<params::Reply>)
         .params("body, face: existing CAD source; segments?: [U,V] (2,2); continuity?:0|1. Edit interior guide points while retaining the source rim; Finish replaces that face in its solid. A retained-repair tool preview requires reattach:{swap,reverse_u,reverse_v} and unchanged guide counts."),
@@ -267,9 +272,10 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
     let mut scratch = s.scratch();
     scratch.forms_prototype = Some(Box::new(source.as_ref().clone()));
     type Preview = (&'static str, bool, fn(&mut Session, &Value) -> Result<Value>);
-    let operations: [Preview; 11] = [
+    let operations: [Preview; 12] = [
         ("extrude", args.extrude.is_some(), extrude::create),
         ("revolve", args.revolve.is_some(), revolve::create),
+        ("sweep", args.sweep.is_some(), sweep::create),
         ("pipe", args.pipe.is_some(), pipe::create),
         ("surface", args.surface.is_some(), if repairing_surface { surface_repair } else { surface }),
         ("matching", args.matching.is_some(), if repairing_match { matching_repair } else { matching }),
@@ -4253,6 +4259,32 @@ mod tests {
         let source = s.forms_prototype.as_ref().unwrap().definition();
         for request in [json!({"sketch":sketch,"axis":"Y"}), json!({})] {
             let error = s.execute("form.revolve", &request).unwrap_err().to_string();
+            assert!(error.contains("remove the refined Weld before replacing its Form source"), "{request}: {error}");
+            let form = s.forms_prototype.as_ref().unwrap();
+            assert_eq!((form.definition(), form.editing_feature, form.inspect()["undo"].as_u64()), (source.clone(), Some(a), Some(0)));
+        }
+        assert_eq!(s.doc.to_json(), welded);
+    }
+
+    #[test]
+    fn form_sweep_refuses_to_replace_the_source_of_a_refined_weld_before_it_edits() {
+        let (mut s, [a, b]) = refined_weld_fixture(0.0);
+        // A profile and a path before both Forms on the timeline, where the edited Form may
+        // follow them: a square on XY and a line up Z.
+        let profile = s.execute("sketch.create", &json!({"plane":"XY","name":"Profile"})).unwrap()["sketch"].as_u64().unwrap();
+        s.execute("sketch.rectangle.two_point", &json!({"p0":[-5,-5],"p1":[5,5]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let path = s.execute("sketch.create", &json!({"plane":"XZ","name":"Path"})).unwrap()["sketch"].as_u64().unwrap();
+        s.execute("sketch.line", &json!({"points":[[0,0],[0,-30]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("timeline.reorder", &json!({"feature":profile,"position":0})).unwrap();
+        s.execute("timeline.reorder", &json!({"feature":path,"position":1})).unwrap();
+        s.execute("form.refined_weld", &json!({"features":[a,b]})).unwrap();
+        let welded = s.doc.to_json();
+        s.execute("form.edit", &json!({"feature":a})).unwrap();
+        let source = s.forms_prototype.as_ref().unwrap().definition();
+        for request in [json!({"sketch":profile,"path_sketch":path}), json!({})] {
+            let error = s.execute("form.sweep", &request).unwrap_err().to_string();
             assert!(error.contains("remove the refined Weld before replacing its Form source"), "{request}: {error}");
             let form = s.forms_prototype.as_ref().unwrap();
             assert_eq!((form.definition(), form.editing_feature, form.inspect()["undo"].as_u64()), (source.clone(), Some(a), Some(0)));
