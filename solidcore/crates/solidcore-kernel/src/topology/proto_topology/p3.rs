@@ -676,6 +676,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
         // DD3: Check for overlapping PEs (the status is ignored upstream; passed on as the
         // fork does, bcc6f01).
+        self.sync_edge_def_index(&*geometry)?;
         let overlapping: Vec<Option<ProtoEdgeId>> =
             self.check_overlapping_proto_edges(k, geometry, classification1, ci1, ci2)?;
 
@@ -832,11 +833,11 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 for o in &overlapping {
                     ids.push(o.ok_or(dangling("overlapping proto edge is null"))?);
                 }
-                self.proto_edge_mut(pe)
+                self.pe_meta_mut(pe)
                     .ok_or(dangling("proto edge is deleted"))?
                     .append_overlapping_pes(&ids);
                 for o in ids {
-                    self.proto_edge_mut(o)
+                    self.pe_meta_mut(o)
                         .ok_or(dangling("proto edge is deleted"))?
                         .add_overlapping_pe(pe);
                 }
@@ -944,7 +945,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             }
         };
         // The split's new EdgeDefinition starts unowned (tangency-labs/solidcore#518).
-        self.edge_def_mut(new_ed)
+        self.ed_meta_mut(new_ed)
             .ok_or(dangling("edge definition is deleted"))?
             .set_proto_edge(None);
 
@@ -1035,7 +1036,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
     /// Sets an edge definition's interval.
     fn set_ed_interval(&mut self, ed: EdgeDefId, ivl: Extent1d) -> Result<()> {
-        self.edge_def_mut(ed)
+        self.ed_meta_mut(ed)
             .ok_or(dangling("edge definition is deleted"))?
             .set_xsect_interval(ivl);
         Ok(())
@@ -1043,7 +1044,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
     /// Sets an edge definition's 3D curve.
     fn set_ed_curve_3d(&mut self, ed: EdgeDefId, curve: Option<O>) -> Result<()> {
-        self.edge_def_mut(ed)
+        self.ed_meta_mut(ed)
             .ok_or(dangling("edge definition is deleted"))?
             .set_xsect_curve_3d(curve);
         Ok(())
@@ -1084,7 +1085,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             if uv.is_some() {
                 let copy = curve_of(&*geometry, uv)?.copy(k)?;
                 let handle = geometry.insert_curve(copy).ok_or_else(full)?;
-                self.edge_def_mut(new_ed)
+                self.ed_meta_mut(new_ed)
                     .ok_or(dangling("edge definition is deleted"))?
                     .set_xsect_curve_uv(which, Some(handle));
             }
@@ -1226,7 +1227,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // this maximum after clamping it, giving the upper child `[dT, dT]`.
         let old_max = lower.max();
         lower.set_min_max(lower.min(), dt)?;
-        self.proto_edge_mut(pe)
+        self.pe_meta_mut(pe)
             .ok_or(dangling("proto edge is deleted"))?
             .set_xsect_interval(lower);
         let mut upper = self
@@ -1234,14 +1235,14 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             .ok_or(dangling("proto edge is deleted"))?
             .xsect_interval();
         upper.set_min_max(dt, old_max)?;
-        self.proto_edge_mut(new_pe)
+        self.pe_meta_mut(new_pe)
             .ok_or(dangling("proto edge is deleted"))?
             .set_xsect_interval(upper);
 
         // add split child ProtoEdges to pNewPV connected ProtoEdge list
         {
             let v = self
-                .proto_vertex_mut(new_pv)
+                .pv_meta_mut(new_pv)
                 .ok_or(dangling("proto vertex is deleted"))?;
             v.add_proto_edge(pe);
             v.add_proto_edge(new_pe);
@@ -1252,22 +1253,15 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             .proto_edge(pe)
             .ok_or(dangling("proto edge is deleted"))?
             .end_proto_vertex();
-        {
-            let n = self
-                .proto_edge_mut(new_pe)
-                .ok_or(dangling("proto edge is deleted"))?;
-            n.set_end_proto_vertex(old_end);
-            n.set_start_proto_vertex(Some(new_pv));
-        }
-        self.proto_edge_mut(pe)
-            .ok_or(dangling("proto edge is deleted"))?
-            .set_end_proto_vertex(Some(new_pv));
+        self.pe_set_end_pv(new_pe, old_end)?;
+        self.pe_set_start_pv(new_pe, Some(new_pv))?;
+        self.pe_set_end_pv(pe, Some(new_pv))?;
 
         // edit upper split child -> EndProtoVertex -> ProtoEdge list
         let end = old_end.ok_or(dangling("proto edge has no end proto vertex"))?;
         {
             let v = self
-                .proto_vertex_mut(end)
+                .pv_meta_mut(end)
                 .ok_or(dangling("proto vertex is deleted"))?;
             v.add_proto_edge(new_pe);
             v.remove_proto_edge(pe)?;
@@ -1284,9 +1278,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             .to_vec();
 
         // clear new UpperSplitChild->EdgeDefinitions
-        self.proto_edge_mut(new_pe)
-            .ok_or(dangling("proto edge is deleted"))?
-            .clear_edge_definitions();
+        self.pe_clear_edge_defs(new_pe)?;
 
         for ed in eds {
             self.edge_definition_split(k, geometry, ed, dt, Some(new_pv), Some(new_pe))?;
@@ -1617,7 +1609,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         let (npv, _npe) = self.proto_edge_split(k, geometry, pe2, t_mid)?;
                         let lpv = self.which_pv_to_combine(k, &*geometry, pe2, t_mid, npv)?;
                         self.combine_and_delete_pvs(Some(spv), lpv)?;
-                        if let Some(pv_mut) = self.proto_vertex_mut(spv) {
+                        if let Some(pv_mut) = self.pv_meta_mut(spv) {
                             pv_mut.absorb(&[p0, p1], true);
                             pv_mut.set_raw_tolerance(max2(pv_mut.raw_tolerance(), gap));
                             pv_mut.set_position(pv_mut.position());
@@ -1632,7 +1624,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         let (npv, _npe) = self.proto_edge_split(k, geometry, pe1, t_mid)?;
                         let lpv = self.which_pv_to_combine(k, &*geometry, pe1, t_mid, npv)?;
                         self.combine_and_delete_pvs(Some(spv), lpv)?;
-                        if let Some(pv_mut) = self.proto_vertex_mut(spv) {
+                        if let Some(pv_mut) = self.pv_meta_mut(spv) {
                             pv_mut.absorb(&[p0, p1], true);
                             pv_mut.set_raw_tolerance(max2(pv_mut.raw_tolerance(), gap));
                             pv_mut.set_position(pv_mut.position());
@@ -1960,7 +1952,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         if let (Some(a), Some(b)) = (pv1, pv2) {
             if a != b {
                 self.combine_proto_vertex(a, b)?;
-                self.proto_vertex_mut(b)
+                self.pv_meta_mut(b)
                     .ok_or(dangling("proto vertex is deleted"))?
                     .clear_vertex_definitions();
                 self.remove_proto_vertex(b)?;
@@ -2070,7 +2062,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 let mut was_deleted2 = false;
 
                 if in_deleted(&deleted_v1, b1v2) {
-                    self.vertex_def_mut(vd2)
+                    self.vd_meta_mut(vd2)
                         .ok_or(dangling("vertex definition is deleted"))?
                         .set_final_vertex(1, None);
                     was_deleted1 = true;
@@ -2079,7 +2071,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     xs1 = xsect_tol(brep, b1v1, b1v2)?;
                 }
                 if in_deleted(&deleted_v2, b2v2) {
-                    self.vertex_def_mut(vd2)
+                    self.vd_meta_mut(vd2)
                         .ok_or(dangling("vertex definition is deleted"))?
                         .set_final_vertex(2, None);
                     was_deleted2 = true;
@@ -2142,11 +2134,11 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     let merge_away = |s: &mut Self, deleted_v: &mut [Option<O>]| -> Result<()> {
                         set_slot(deleted_v, jj, gone);
                         if keep_second {
-                            s.vertex_def_mut(vd1)
+                            s.vd_meta_mut(vd1)
                                 .ok_or(dangling("vertex definition is deleted"))?
                                 .set_final_vertex(which, Some(keep));
                         }
-                        s.vertex_def_mut(vd2)
+                        s.vd_meta_mut(vd2)
                             .ok_or(dangling("vertex definition is deleted"))?
                             .set_final_vertex(which, None);
                         Ok(())
@@ -2217,7 +2209,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                                             self.find_edge_definition_from_edge(Some(edge), which)?;
                                         if let Some(ed) = found {
                                             let d = self
-                                                .edge_def_mut(ed)
+                                                .ed_meta_mut(ed)
                                                 .ok_or(dangling("edge definition is deleted"))?;
                                             if which == 1 {
                                                 // the curve may have been deleted [B673]
@@ -2233,7 +2225,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                                             // Don't remove the PE if empty.
                                             self.remove_edge_definition(ed, false)?;
                                             deleted_curves.extend(
-                                                self.edge_def_mut(ed)
+                                                self.ed_meta_mut(ed)
                                                     .ok_or(dangling("edge definition is deleted"))?
                                                     .destruct(),
                                             );
@@ -2266,9 +2258,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 }
 
                 if was_deleted1 || was_deleted2 {
-                    self.proto_vertex_mut(pv)
-                        .ok_or(dangling("proto vertex is deleted"))?
-                        .remove_vertex_definition(vd2)?;
+                    self.pv_remove_vertex_def(pv, vd2)?;
                     if let Some(slot) = vds.get_mut(jj) {
                         *slot = None;
                     }
@@ -2300,10 +2290,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                             keep.push(vd);
                         }
                     }
-                    *self
-                        .proto_vertex_mut(this_pv)
-                        .ok_or(dangling("proto vertex is deleted"))?
-                        .vertex_definitions_mut() = keep;
+                    self.pv_set_vertex_defs(this_pv, keep)?;
                 }
             }
 
@@ -2324,9 +2311,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         let hit = d.final_edge(1).is_some_and(|e| deleted_edges1.contains(&e))
                             || d.final_edge(2).is_some_and(|e| deleted_edges2.contains(&e));
                         if hit {
-                            self.proto_edge_mut(this_pe)
-                                .ok_or(dangling("proto edge is deleted"))?
-                                .remove_edge_definition(ed)?;
+                            self.pe_remove_edge_def(this_pe, ed)?;
                             // No Destruct(): this EdgeDefinition was imprinted, so its
                             // curves belong to the Breps' Edges (the deleted Edge took
                             // its own along). The destructor deletes only the curves no
@@ -2572,7 +2557,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             for ed in eds {
                 self.remove_edge_definition(ed, false)?;
                 deleted_curves.extend(
-                    self.edge_def_mut(ed)
+                    self.ed_meta_mut(ed)
                         .ok_or(dangling("edge definition is deleted"))?
                         .destruct(),
                 );
@@ -2580,17 +2565,17 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             }
 
             // remove PE from End and Start ProtoVertex->PE list
-            self.proto_vertex_mut(start)
+            self.pv_meta_mut(start)
                 .ok_or(dangling("proto vertex is deleted"))?
                 .remove_proto_edge(overlap)?;
-            self.proto_vertex_mut(end)
+            self.pv_meta_mut(end)
                 .ok_or(dangling("proto vertex is deleted"))?
                 .remove_proto_edge(overlap)?;
 
             // remove the OverlappingPEs from this PE; clear the end vertices
             {
                 let e = self
-                    .proto_edge_mut(overlap)
+                    .pe_meta_mut(overlap)
                     .ok_or(dangling("proto edge is deleted"))?;
                 e.clear_overlapping_pes();
                 e.set_start_proto_vertex(None);

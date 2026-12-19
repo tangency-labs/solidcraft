@@ -6,6 +6,8 @@
 //! Deviation: deleting a proto edge removes every incident entry at its endpoints
 //! (#374), including the two entries of a closed edge. Upstream removes only one.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::curve::curve::p2::Curve;
 use crate::error::{ignore_status, ignored, EntityRef, Result, SolidError};
 use crate::geom::attribute::ObjectKey;
@@ -2765,6 +2767,340 @@ pub struct ProtoTopologyManager<O> {
     /// Boolean returns it once every proto edge is resolved
     /// ([`ProtoTopologyManager::take_self_loop_refusal`]).
     self_loop_refusal: Option<SolidError>,
+    /// Derived `EntityRef`-keyed lookup cache for listed `EdgeDefinition`s and
+    /// `VertexDefinition`s (pure cache; ignored by `PartialEq`).
+    def_index: DefIndex,
+}
+
+/// Resolves an optional handle through `ClassGeometry::topology_entity`.
+/// `Ok(None)` = `None` handle, `Ok(Some(e))` = resolved `EntityRef`, `Err(())` = `Some`
+/// handle that `topology_entity` did not resolve (e.g. unit-test mock handles).
+fn resolve_opt_entity<O: Copy>(
+    geometry: &impl ClassGeometry<O>,
+    obj: Option<O>,
+) -> core::result::Result<Option<EntityRef>, ()> {
+    match obj {
+        None => Ok(None),
+        Some(o) => match geometry.topology_entity(o) {
+            Some((_, entity)) => Ok(Some(entity)),
+            None => Err(()),
+        },
+    }
+}
+
+/// Derived `EntityRef`-keyed lookup index for listed `EdgeDefinition`s and
+/// `VertexDefinition`s. Ignored by `PartialEq` so cache residency never changes logical
+/// equality of [`ProtoTopologyManager`].
+#[derive(Debug, Clone, Default)]
+struct DefIndex {
+    /// Monotonic insertion sequence for listed `ProtoEdgeId`s (`None` when unlisted).
+    pe_order: Vec<Option<u64>>,
+    next_pe_order: u64,
+    /// When `true`, edge-def maps must be rebuilt from `pes` (or callers fall back to
+    /// `all_edge_definitions()`).
+    ed_dirty: bool,
+    /// `(Option<EntityRef>, Option<EntityRef>)` -> candidate `EdgeDefId`s for
+    /// `check_overlapping_proto_edges`.
+    ed_by_pair: BTreeMap<(Option<EntityRef>, Option<EntityRef>), Vec<EdgeDefId>>,
+    /// Single-side `EntityRef` -> candidate `EdgeDefId`s (`0`: side 1, `1`: side 2).
+    ed_by_side: (
+        BTreeMap<EntityRef, Vec<EdgeDefId>>,
+        BTreeMap<EntityRef, Vec<EdgeDefId>>,
+    ),
+    /// Listed `ProtoEdgeId`s incident to a given `ProtoVertexId` (by `start_pv`/`end_pv`).
+    pe_by_pv: BTreeMap<ProtoVertexId, Vec<ProtoEdgeId>>,
+    /// Listed `EdgeDefId`s whose `Some(src_topo)` did not resolve for `ed_by_pair`.
+    ed_unresolvable: Vec<EdgeDefId>,
+    /// Listed `EdgeDefId`s whose `Some(src_topo(which))` did not resolve for `ed_by_side`.
+    ed_side_unresolvable: (Vec<EdgeDefId>, Vec<EdgeDefId>),
+    /// Newly attached / updated `EdgeDefId`s waiting to be resolved with `geometry`.
+    ed_pending: Vec<EdgeDefId>,
+
+    /// Monotonic insertion sequence for listed `ProtoVertexId`s (`None` when unlisted).
+    pv_order: Vec<Option<u64>>,
+    next_pv_order: u64,
+    /// When `true`, vertex-def maps must be rebuilt from `pvs`.
+    vd_dirty: bool,
+    /// Single-side `EntityRef` -> candidate `VertexDefId`s (`0`: side 1, `1`: side 2).
+    vd_by_side: (
+        BTreeMap<EntityRef, Vec<VertexDefId>>,
+        BTreeMap<EntityRef, Vec<VertexDefId>>,
+    ),
+    /// Listed `VertexDefId`s whose `Some(src_topo(which))` did not resolve.
+    vd_side_unresolvable: (Vec<VertexDefId>, Vec<VertexDefId>),
+    /// Newly attached / updated `VertexDefId`s waiting to be resolved with `geometry`.
+    vd_pending: Vec<VertexDefId>,
+}
+
+impl PartialEq for DefIndex {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl DefIndex {
+    fn clear(&mut self) {
+        self.clear_ed();
+        self.clear_vd();
+    }
+
+    fn ed_side(&self, which: i32) -> &BTreeMap<EntityRef, Vec<EdgeDefId>> {
+        if which == 1 {
+            &self.ed_by_side.0
+        } else {
+            &self.ed_by_side.1
+        }
+    }
+
+    fn ed_side_mut(&mut self, which: i32) -> &mut BTreeMap<EntityRef, Vec<EdgeDefId>> {
+        if which == 1 {
+            &mut self.ed_by_side.0
+        } else {
+            &mut self.ed_by_side.1
+        }
+    }
+
+    fn ed_side_unres(&self, which: i32) -> &[EdgeDefId] {
+        if which == 1 {
+            &self.ed_side_unresolvable.0
+        } else {
+            &self.ed_side_unresolvable.1
+        }
+    }
+
+    fn ed_side_unres_mut(&mut self, which: i32) -> &mut Vec<EdgeDefId> {
+        if which == 1 {
+            &mut self.ed_side_unresolvable.0
+        } else {
+            &mut self.ed_side_unresolvable.1
+        }
+    }
+
+    fn vd_side(&self, which: i32) -> &BTreeMap<EntityRef, Vec<VertexDefId>> {
+        if which == 1 {
+            &self.vd_by_side.0
+        } else {
+            &self.vd_by_side.1
+        }
+    }
+
+    fn vd_side_mut(&mut self, which: i32) -> &mut BTreeMap<EntityRef, Vec<VertexDefId>> {
+        if which == 1 {
+            &mut self.vd_by_side.0
+        } else {
+            &mut self.vd_by_side.1
+        }
+    }
+
+    fn vd_side_unres(&self, which: i32) -> &[VertexDefId] {
+        if which == 1 {
+            &self.vd_side_unresolvable.0
+        } else {
+            &self.vd_side_unresolvable.1
+        }
+    }
+
+    fn vd_side_unres_mut(&mut self, which: i32) -> &mut Vec<VertexDefId> {
+        if which == 1 {
+            &mut self.vd_side_unresolvable.0
+        } else {
+            &mut self.vd_side_unresolvable.1
+        }
+    }
+
+    fn clear_ed(&mut self) {
+        self.pe_order.clear();
+        self.next_pe_order = 0;
+        self.ed_dirty = false;
+        self.ed_by_pair.clear();
+        self.ed_by_side.0.clear();
+        self.ed_by_side.1.clear();
+        self.pe_by_pv.clear();
+        self.ed_unresolvable.clear();
+        self.ed_side_unresolvable.0.clear();
+        self.ed_side_unresolvable.1.clear();
+        self.ed_pending.clear();
+    }
+
+    fn clear_vd(&mut self) {
+        self.pv_order.clear();
+        self.next_pv_order = 0;
+        self.vd_dirty = false;
+        self.vd_by_side.0.clear();
+        self.vd_by_side.1.clear();
+        self.vd_side_unresolvable.0.clear();
+        self.vd_side_unresolvable.1.clear();
+        self.vd_pending.clear();
+    }
+
+    fn pe_order(&self, pe: ProtoEdgeId) -> Option<u64> {
+        self.pe_order.get(pe.0 as usize).copied().flatten()
+    }
+
+    fn set_pe_order(&mut self, pe: ProtoEdgeId) {
+        let idx = pe.0 as usize;
+        while self.pe_order.len() <= idx {
+            self.pe_order.push(None);
+        }
+        if let Some(slot) = self.pe_order.get_mut(idx) {
+            *slot = Some(self.next_pe_order);
+            self.next_pe_order = self.next_pe_order.wrapping_add(1);
+        }
+    }
+
+    fn clear_pe_order(&mut self, pe: ProtoEdgeId) {
+        if let Some(slot) = self.pe_order.get_mut(pe.0 as usize) {
+            *slot = None;
+        }
+    }
+
+    fn note_pe_endpoints(
+        &mut self,
+        pe: ProtoEdgeId,
+        start: Option<ProtoVertexId>,
+        end: Option<ProtoVertexId>,
+    ) {
+        if let Some(s) = start {
+            let list = self.pe_by_pv.entry(s).or_default();
+            if list.last() != Some(&pe) {
+                list.push(pe);
+            }
+        }
+        if let Some(e) = end {
+            if Some(e) != start {
+                let list = self.pe_by_pv.entry(e).or_default();
+                if list.last() != Some(&pe) {
+                    list.push(pe);
+                }
+            }
+        }
+    }
+
+    fn pv_order(&self, pv: ProtoVertexId) -> Option<u64> {
+        self.pv_order.get(pv.0 as usize).copied().flatten()
+    }
+
+    fn set_pv_order(&mut self, pv: ProtoVertexId) {
+        let idx = pv.0 as usize;
+        while self.pv_order.len() <= idx {
+            self.pv_order.push(None);
+        }
+        if let Some(slot) = self.pv_order.get_mut(idx) {
+            *slot = Some(self.next_pv_order);
+            self.next_pv_order = self.next_pv_order.wrapping_add(1);
+        }
+    }
+
+    fn clear_pv_order(&mut self, pv: ProtoVertexId) {
+        if let Some(slot) = self.pv_order.get_mut(pv.0 as usize) {
+            *slot = None;
+        }
+    }
+
+    fn index_edge_def_pair(
+        &mut self,
+        ed: EdgeDefId,
+        r1: std::result::Result<Option<EntityRef>, ()>,
+        r2: std::result::Result<Option<EntityRef>, ()>,
+    ) {
+        match (r1, r2) {
+            (Ok(k1), Ok(k2)) => {
+                let bucket = self.ed_by_pair.entry((k1, k2)).or_default();
+                if bucket.last() != Some(&ed) {
+                    bucket.push(ed);
+                }
+            }
+            _ => {
+                if self.ed_unresolvable.last() != Some(&ed) {
+                    self.ed_unresolvable.push(ed);
+                }
+            }
+        }
+    }
+
+    fn index_edge_def_side_only(
+        &mut self,
+        ed: EdgeDefId,
+        which: i32,
+        res: std::result::Result<Option<EntityRef>, ()>,
+    ) {
+        match res {
+            Ok(Some(entity)) => {
+                let bucket = self.ed_side_mut(which).entry(entity).or_default();
+                if bucket.last() != Some(&ed) {
+                    bucket.push(ed);
+                }
+            }
+            Ok(None) => {}
+            Err(()) => {
+                let unres = self.ed_side_unres_mut(which);
+                if unres.last() != Some(&ed) {
+                    unres.push(ed);
+                }
+            }
+        }
+    }
+
+    fn index_edge_def<O: ClassObject>(
+        &mut self,
+        ed: EdgeDefId,
+        d: &EdgeDefinition<O>,
+        geometry: &impl ClassGeometry<O>,
+    ) {
+        let r1 = resolve_opt_entity(geometry, d.src_topo(1));
+        let r2 = resolve_opt_entity(geometry, d.src_topo(2));
+        self.index_edge_def_pair(ed, r1, r2);
+        self.index_edge_def_side_only(ed, 1, r1);
+        self.index_edge_def_side_only(ed, 2, r2);
+    }
+
+    fn index_edge_def_side<O: ClassObject>(
+        &mut self,
+        ed: EdgeDefId,
+        which: i32,
+        d: &EdgeDefinition<O>,
+        geometry: &impl ClassGeometry<O>,
+    ) {
+        let r1 = resolve_opt_entity(geometry, d.src_topo(1));
+        let r2 = resolve_opt_entity(geometry, d.src_topo(2));
+        self.index_edge_def_pair(ed, r1, r2);
+        let res = if which == 1 { r1 } else { r2 };
+        self.index_edge_def_side_only(ed, which, res);
+    }
+
+    fn index_vertex_def_side<O: ClassObject>(
+        &mut self,
+        vd: VertexDefId,
+        which: i32,
+        src: Option<O>,
+        geometry: &impl ClassGeometry<O>,
+    ) {
+        match resolve_opt_entity(geometry, src) {
+            Ok(Some(entity)) => {
+                let bucket = self.vd_side_mut(which).entry(entity).or_default();
+                if bucket.last() != Some(&vd) {
+                    bucket.push(vd);
+                }
+            }
+            Ok(None) => {}
+            Err(()) => {
+                let unres = self.vd_side_unres_mut(which);
+                if unres.last() != Some(&vd) {
+                    unres.push(vd);
+                }
+            }
+        }
+    }
+
+    fn index_vertex_def<O: ClassObject>(
+        &mut self,
+        vd: VertexDefId,
+        v: &VertexDefinition<O>,
+        geometry: &impl ClassGeometry<O>,
+    ) {
+        self.index_vertex_def_side(vd, 1, v.src_topo(1), geometry);
+        self.index_vertex_def_side(vd, 2, v.src_topo(2), geometry);
+    }
 }
 
 /// Not upstream: a point a proto vertex took in on one face of a B-rep across that face's
@@ -3002,6 +3338,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             seam_straddles: Vec::new(),
             coincident_edges: Vec::new(),
             self_loop_refusal: None,
+            def_index: DefIndex::default(),
         })
     }
 
@@ -3102,6 +3439,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             self.delete_proto_vertex(pv);
         }
         self.skipped_speck_vertices.clear();
+        self.def_index.clear();
         deleted
     }
 
@@ -3110,6 +3448,11 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// deleted.
     fn delete_proto_edge(&mut self, pe: ProtoEdgeId) -> Vec<O> {
         let mut deleted = Vec::new();
+        if self.def_index.pe_order(pe).is_some() {
+            // Deleting a still-listed proto edge must preserve `all_edge_definitions`'s
+            // dangling-PE error on subsequent queries.
+            self.def_index.ed_dirty = true;
+        }
         let Some(edge) = self.pe_store.get_mut(pe.0 as usize).and_then(Option::take) else {
             return deleted;
         };
@@ -3133,6 +3476,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// `delete pPV` (`~SmProtoVertex`): deletes its vertex definitions and clears it
     /// from the ends of the proto edges it lists.
     fn delete_proto_vertex(&mut self, pv: ProtoVertexId) {
+        if self.def_index.pv_order(pv).is_some() {
+            self.def_index.vd_dirty = true;
+        }
         let Some(vertex) = self.pv_store.get_mut(pv.0 as usize).and_then(Option::take) else {
             return;
         };
@@ -3157,6 +3503,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         self.pes.clear();
         self.pfs.clear();
         self.skipped_speck_vertices.clear();
+        self.def_index.clear();
     }
 
     /// Not upstream: notes that the proto vertex `straddle.pv` took in a point on one face of
@@ -3252,11 +3599,65 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
     /// Lists `pv` (`AddProtoVertex`).
     pub fn add_proto_vertex(&mut self, pv: ProtoVertexId) {
+        if !self.def_index.vd_dirty {
+            if self.def_index.pv_order(pv).is_some() {
+                self.def_index.vd_dirty = true;
+            } else if let Some(v) = self.pv_store.get(pv.0 as usize).and_then(Option::as_ref) {
+                let mut valid = true;
+                for &vd in &v.vertex_defs {
+                    if self
+                        .vertex_def_store
+                        .get(vd.0 as usize)
+                        .and_then(Option::as_ref)
+                        .is_none_or(|d| d.proto_vertex != Some(pv))
+                    {
+                        valid = false;
+                        break;
+                    }
+                }
+                if valid {
+                    self.def_index.set_pv_order(pv);
+                    self.def_index.vd_pending.extend_from_slice(&v.vertex_defs);
+                } else {
+                    self.def_index.vd_dirty = true;
+                }
+            } else {
+                self.def_index.vd_dirty = true;
+            }
+        }
         self.pvs.push(pv);
     }
 
     /// Lists `pe` (`AddProtoEdge`).
     pub fn add_proto_edge(&mut self, pe: ProtoEdgeId) {
+        if !self.def_index.ed_dirty {
+            if self.def_index.pe_order(pe).is_some() {
+                self.def_index.ed_dirty = true;
+            } else if let Some(e) = self.pe_store.get(pe.0 as usize).and_then(Option::as_ref) {
+                let mut valid = true;
+                for &ed in &e.edge_defs {
+                    if self
+                        .edge_def_store
+                        .get(ed.0 as usize)
+                        .and_then(Option::as_ref)
+                        .is_none_or(|d| d.proto_edge != Some(pe))
+                    {
+                        valid = false;
+                        break;
+                    }
+                }
+                if valid {
+                    let (start_pv, end_pv) = (e.start_pv, e.end_pv);
+                    self.def_index.set_pe_order(pe);
+                    self.def_index.note_pe_endpoints(pe, start_pv, end_pv);
+                    self.def_index.ed_pending.extend_from_slice(&e.edge_defs);
+                } else {
+                    self.def_index.ed_dirty = true;
+                }
+            } else {
+                self.def_index.ed_dirty = true;
+            }
+        }
         self.pes.push(pe);
     }
 
@@ -3277,6 +3678,15 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
     /// Mutable access to the vertex definition `vd`.
     pub fn vertex_def_mut(&mut self, vd: VertexDefId) -> Option<&mut VertexDefinition<O>> {
+        self.def_index.vd_dirty = true;
+        self.vertex_def_store
+            .get_mut(vd.0 as usize)
+            .and_then(Option::as_mut)
+    }
+
+    /// Internal mutable access to `vd` for callers that do not change `src_topo` or
+    /// `proto_vertex`.
+    pub(crate) fn vd_meta_mut(&mut self, vd: VertexDefId) -> Option<&mut VertexDefinition<O>> {
         self.vertex_def_store
             .get_mut(vd.0 as usize)
             .and_then(Option::as_mut)
@@ -3292,6 +3702,15 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
     /// Mutable access to the edge definition `ed`.
     pub fn edge_def_mut(&mut self, ed: EdgeDefId) -> Option<&mut EdgeDefinition<O>> {
+        self.def_index.ed_dirty = true;
+        self.edge_def_store
+            .get_mut(ed.0 as usize)
+            .and_then(Option::as_mut)
+    }
+
+    /// Internal mutable access to `ed` for callers that do not change `src_topo` or
+    /// `proto_edge`.
+    pub(crate) fn ed_meta_mut(&mut self, ed: EdgeDefId) -> Option<&mut EdgeDefinition<O>> {
         self.edge_def_store
             .get_mut(ed.0 as usize)
             .and_then(Option::as_mut)
@@ -3305,6 +3724,14 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
     /// Mutable access to the proto vertex `pv`.
     pub fn proto_vertex_mut(&mut self, pv: ProtoVertexId) -> Option<&mut ProtoVertex> {
+        self.def_index.vd_dirty = true;
+        self.pv_store
+            .get_mut(pv.0 as usize)
+            .and_then(Option::as_mut)
+    }
+
+    /// Internal mutable access to `pv` for callers that do not change `vertex_defs`.
+    pub(crate) fn pv_meta_mut(&mut self, pv: ProtoVertexId) -> Option<&mut ProtoVertex> {
         self.pv_store
             .get_mut(pv.0 as usize)
             .and_then(Option::as_mut)
@@ -3318,6 +3745,15 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
     /// Mutable access to the proto edge `pe`.
     pub fn proto_edge_mut(&mut self, pe: ProtoEdgeId) -> Option<&mut ProtoEdge> {
+        self.def_index.ed_dirty = true;
+        self.pe_store
+            .get_mut(pe.0 as usize)
+            .and_then(Option::as_mut)
+    }
+
+    /// Internal mutable access to `pe` for callers that do not change `edge_defs`,
+    /// `start_pv`, or `end_pv`.
+    pub(crate) fn pe_meta_mut(&mut self, pe: ProtoEdgeId) -> Option<&mut ProtoEdge> {
         self.pe_store
             .get_mut(pe.0 as usize)
             .and_then(Option::as_mut)
@@ -3352,7 +3788,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     }
 
     fn pv_mut(&mut self, pv: ProtoVertexId) -> Result<&mut ProtoVertex> {
-        self.proto_vertex_mut(pv)
+        self.pv_meta_mut(pv)
             .ok_or(dangling("proto vertex is deleted"))
     }
 
@@ -3362,8 +3798,603 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     }
 
     fn pe_mut(&mut self, pe: ProtoEdgeId) -> Result<&mut ProtoEdge> {
-        self.proto_edge_mut(pe)
+        self.pe_meta_mut(pe)
             .ok_or(dangling("proto edge is deleted"))
+    }
+
+    /// Attaches `ed` to `pe` (`pe.edge_defs.push(ed)` and `ed.proto_edge = Some(pe)`)
+    /// while keeping [`DefIndex`] in sync.
+    pub(crate) fn pe_attach_edge_def(&mut self, pe: ProtoEdgeId, ed: EdgeDefId) -> Result<()> {
+        if self.proto_edge(pe).is_none() {
+            return Err(dangling("proto edge is deleted"));
+        }
+        if self.edge_def(ed).is_none() {
+            return Err(dangling("edge definition is deleted"));
+        }
+        if let Some(e) = self.pe_meta_mut(pe) {
+            e.edge_defs.push(ed);
+        }
+        if let Some(d) = self.ed_meta_mut(ed) {
+            d.proto_edge = Some(pe);
+        }
+        if !self.def_index.ed_dirty && self.def_index.pe_order(pe).is_some() {
+            self.def_index.ed_pending.push(ed);
+        }
+        Ok(())
+    }
+
+    /// Removes `ed` from `pe.edge_defs` without dirtying [`DefIndex`].
+    pub(crate) fn pe_remove_edge_def(&mut self, pe: ProtoEdgeId, ed: EdgeDefId) -> Result<()> {
+        self.pe_meta_mut(pe)
+            .ok_or(dangling("proto edge is deleted"))?
+            .remove_edge_definition(ed)
+    }
+
+    /// Clears `pe.edge_defs` without dirtying [`DefIndex`].
+    pub(crate) fn pe_clear_edge_defs(&mut self, pe: ProtoEdgeId) -> Result<()> {
+        self.pe_meta_mut(pe)
+            .ok_or(dangling("proto edge is deleted"))?
+            .clear_edge_definitions();
+        Ok(())
+    }
+
+    /// Sets `pe.start_pv` and records the endpoint in [`DefIndex`] when `pe` is listed.
+    pub(crate) fn pe_set_start_pv(
+        &mut self,
+        pe: ProtoEdgeId,
+        pv: Option<ProtoVertexId>,
+    ) -> Result<()> {
+        self.pe_meta_mut(pe)
+            .ok_or(dangling("proto edge is deleted"))?
+            .set_start_proto_vertex(pv);
+        if !self.def_index.ed_dirty && self.def_index.pe_order(pe).is_some() {
+            self.def_index.note_pe_endpoints(pe, pv, None);
+        }
+        Ok(())
+    }
+
+    /// Sets `pe.end_pv` and records the endpoint in [`DefIndex`] when `pe` is listed.
+    pub(crate) fn pe_set_end_pv(
+        &mut self,
+        pe: ProtoEdgeId,
+        pv: Option<ProtoVertexId>,
+    ) -> Result<()> {
+        self.pe_meta_mut(pe)
+            .ok_or(dangling("proto edge is deleted"))?
+            .set_end_proto_vertex(pv);
+        if !self.def_index.ed_dirty && self.def_index.pe_order(pe).is_some() {
+            self.def_index.note_pe_endpoints(pe, None, pv);
+        }
+        Ok(())
+    }
+
+    /// Replaces endpoint `from` with `to` on `pe` and records `to` in [`DefIndex`].
+    fn pe_replace_pv(
+        &mut self,
+        pe: ProtoEdgeId,
+        from: ProtoVertexId,
+        to: ProtoVertexId,
+    ) -> Result<()> {
+        let e = self
+            .pe_meta_mut(pe)
+            .ok_or(dangling("proto edge is deleted"))?;
+        e.replace_proto_vertex(Some(from), Some(to));
+        let (s, n) = (e.start_pv, e.end_pv);
+        if !self.def_index.ed_dirty && self.def_index.pe_order(pe).is_some() {
+            self.def_index.note_pe_endpoints(pe, s, n);
+        }
+        Ok(())
+    }
+
+    /// Updates `ed`'s source object on side `which` and indexes the updated entry in
+    /// [`DefIndex`] immediately.
+    pub(crate) fn set_edge_def_src_topo(
+        &mut self,
+        ed: EdgeDefId,
+        which: i32,
+        t: PointClassType,
+        topo: O,
+        geometry: &impl ClassGeometry<O>,
+    ) -> Result<()> {
+        self.ed_meta_mut(ed)
+            .ok_or(dangling("edge definition is deleted"))?
+            .set_src_topo(which, t, topo);
+        if !self.def_index.ed_dirty {
+            if let Some(d) = self
+                .edge_def_store
+                .get(ed.0 as usize)
+                .and_then(Option::as_ref)
+            {
+                if d.proto_edge
+                    .is_some_and(|pe| self.def_index.pe_order(pe).is_some())
+                {
+                    self.def_index.index_edge_def_side(ed, which, d, geometry);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Attaches `vd` to `pv` (`pv.vertex_defs.push(vd)` and `vd.proto_vertex = Some(pv)`)
+    /// while keeping [`DefIndex`] in sync.
+    pub(crate) fn pv_attach_vertex_def(
+        &mut self,
+        pv: ProtoVertexId,
+        vd: VertexDefId,
+    ) -> Result<()> {
+        self.pv_meta_mut(pv)
+            .ok_or(dangling("proto vertex is deleted"))?
+            .vertex_defs
+            .push(vd);
+        let Some(d) = self.vd_meta_mut(vd) else {
+            if self.def_index.pv_order(pv).is_some() {
+                self.def_index.vd_dirty = true;
+            }
+            return Err(dangling("vertex definition is deleted"));
+        };
+        d.proto_vertex = Some(pv);
+        if !self.def_index.vd_dirty && self.def_index.pv_order(pv).is_some() {
+            self.def_index.vd_pending.push(vd);
+        }
+        Ok(())
+    }
+
+    /// Removes `vd` from `pv.vertex_defs` without dirtying [`DefIndex`].
+    pub(crate) fn pv_remove_vertex_def(
+        &mut self,
+        pv: ProtoVertexId,
+        vd: VertexDefId,
+    ) -> Result<()> {
+        self.pv_meta_mut(pv)
+            .ok_or(dangling("proto vertex is deleted"))?
+            .remove_vertex_definition(vd)
+    }
+
+    /// Replaces `pv.vertex_defs` with `vds` while keeping [`DefIndex`] in sync.
+    pub(crate) fn pv_set_vertex_defs(
+        &mut self,
+        pv: ProtoVertexId,
+        vds: Vec<VertexDefId>,
+    ) -> Result<()> {
+        let v = self
+            .pv_meta_mut(pv)
+            .ok_or(dangling("proto vertex is deleted"))?;
+        v.vertex_defs = vds;
+        if !self.def_index.vd_dirty && self.def_index.pv_order(pv).is_some() {
+            if let Some(pv_ref) = self.pv_store.get(pv.0 as usize).and_then(Option::as_ref) {
+                let mut valid = true;
+                for &vd in &pv_ref.vertex_defs {
+                    if self
+                        .vertex_def_store
+                        .get(vd.0 as usize)
+                        .and_then(Option::as_ref)
+                        .is_none_or(|d| d.proto_vertex != Some(pv))
+                    {
+                        valid = false;
+                        break;
+                    }
+                }
+                if valid {
+                    self.def_index
+                        .vd_pending
+                        .extend_from_slice(&pv_ref.vertex_defs);
+                } else {
+                    self.def_index.vd_dirty = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Marks the vertex-definition side index dirty so the next query rebuilds it from
+    /// `self.pvs`.
+    pub(crate) fn mark_vd_index_dirty(&mut self) {
+        self.def_index.vd_dirty = true;
+    }
+
+    /// Updates `vd`'s source object on side `which` and indexes the updated entry in
+    /// [`DefIndex`] immediately.
+    pub(crate) fn set_vertex_def_src_topo(
+        &mut self,
+        vd: VertexDefId,
+        which: i32,
+        t: PointClassType,
+        topo: Option<O>,
+        geometry: &impl ClassGeometry<O>,
+    ) -> Result<()> {
+        self.vd_meta_mut(vd)
+            .ok_or(dangling("vertex definition is deleted"))?
+            .set_src_topo(which, t, topo)?;
+        if !self.def_index.vd_dirty {
+            if let Some(v) = self
+                .vertex_def_store
+                .get(vd.0 as usize)
+                .and_then(Option::as_ref)
+            {
+                if v.proto_vertex
+                    .is_some_and(|pv| self.def_index.pv_order(pv).is_some())
+                {
+                    self.def_index
+                        .index_vertex_def_side(vd, which, v.src_topo(which), geometry);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Ensures the edge-definition lookup index is synchronized with `self.pes`.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for a deleted listed proto edge (matching
+    /// [`Self::all_edge_definitions`]).
+    pub(crate) fn sync_edge_def_index(&mut self, geometry: &impl ClassGeometry<O>) -> Result<()> {
+        if self.def_index.ed_dirty {
+            self.def_index.clear_ed();
+            let mut seen_pes: BTreeSet<ProtoEdgeId> = BTreeSet::new();
+            let mut all_valid = true;
+            for &pe in &self.pes {
+                let e = self
+                    .pe_store
+                    .get(pe.0 as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or(dangling("proto edge is null or deleted"))?;
+                if !seen_pes.insert(pe) {
+                    all_valid = false;
+                    break;
+                }
+                let (start_pv, end_pv) = (e.start_pv, e.end_pv);
+                self.def_index.set_pe_order(pe);
+                self.def_index.note_pe_endpoints(pe, start_pv, end_pv);
+                for &ed in &e.edge_defs {
+                    match self
+                        .edge_def_store
+                        .get(ed.0 as usize)
+                        .and_then(Option::as_ref)
+                    {
+                        Some(d) if d.proto_edge == Some(pe) => {
+                            self.def_index.index_edge_def(ed, d, geometry);
+                        }
+                        _ => {
+                            all_valid = false;
+                            break;
+                        }
+                    }
+                }
+                if !all_valid {
+                    break;
+                }
+            }
+            if !all_valid {
+                self.def_index.clear_ed();
+                self.def_index.ed_dirty = true;
+            }
+            return Ok(());
+        }
+        if !self.def_index.ed_pending.is_empty() {
+            let pending = core::mem::take(&mut self.def_index.ed_pending);
+            for ed in pending {
+                let Some(d) = self
+                    .edge_def_store
+                    .get(ed.0 as usize)
+                    .and_then(Option::as_ref)
+                else {
+                    continue;
+                };
+                let Some(pe) = d.proto_edge else {
+                    continue;
+                };
+                if self.def_index.pe_order(pe).is_none() {
+                    continue;
+                }
+                self.def_index.index_edge_def(ed, d, geometry);
+            }
+        }
+        Ok(())
+    }
+
+    /// Ensures the vertex-definition lookup index is synchronized with `self.pvs`.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for a deleted listed proto vertex (matching
+    /// [`Self::all_vertex_definitions`]).
+    pub(crate) fn sync_vertex_def_index(&mut self, geometry: &impl ClassGeometry<O>) -> Result<()> {
+        if self.def_index.vd_dirty {
+            self.def_index.clear_vd();
+            let mut seen_pvs: BTreeSet<ProtoVertexId> = BTreeSet::new();
+            let mut all_valid = true;
+            for &pv in &self.pvs {
+                let v = self
+                    .pv_store
+                    .get(pv.0 as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or(dangling("proto vertex is null or deleted"))?;
+                if !seen_pvs.insert(pv) {
+                    all_valid = false;
+                    break;
+                }
+                self.def_index.set_pv_order(pv);
+                for &vd in &v.vertex_defs {
+                    match self
+                        .vertex_def_store
+                        .get(vd.0 as usize)
+                        .and_then(Option::as_ref)
+                    {
+                        Some(d) if d.proto_vertex == Some(pv) => {
+                            self.def_index.index_vertex_def(vd, d, geometry);
+                        }
+                        _ => {
+                            all_valid = false;
+                            break;
+                        }
+                    }
+                }
+                if !all_valid {
+                    break;
+                }
+            }
+            if !all_valid {
+                self.def_index.clear_vd();
+                self.def_index.vd_dirty = true;
+            }
+            return Ok(());
+        }
+        if !self.def_index.vd_pending.is_empty() {
+            let pending = core::mem::take(&mut self.def_index.vd_pending);
+            for vd in pending {
+                let Some(d) = self
+                    .vertex_def_store
+                    .get(vd.0 as usize)
+                    .and_then(Option::as_ref)
+                else {
+                    continue;
+                };
+                let Some(pv) = d.proto_vertex else {
+                    continue;
+                };
+                if self.def_index.pv_order(pv).is_none() {
+                    continue;
+                }
+                self.def_index.index_vertex_def(vd, d, geometry);
+            }
+        }
+        Ok(())
+    }
+
+    /// Ranks a live, listed `EdgeDefId` by `(pe_order[pe], ed_pos_in_pe)` so sorting
+    /// candidates preserves exact [`Self::all_edge_definitions`] order.
+    fn listed_edge_def_rank(&self, ed: EdgeDefId) -> Option<(u64, usize)> {
+        let d = self.edge_def(ed)?;
+        let pe = d.proto_edge?;
+        let pe_ord = self.def_index.pe_order(pe)?;
+        let e = self.proto_edge(pe)?;
+        let ed_pos = e.edge_defs.iter().position(|&x| x == ed)?;
+        Some((pe_ord, ed_pos))
+    }
+
+    /// Ranks a live, listed `VertexDefId` by `(pv_order[pv], vd_pos_in_pv)` so sorting
+    /// candidates preserves exact [`Self::all_vertex_definitions`] order.
+    fn listed_vertex_def_rank(&self, vd: VertexDefId) -> Option<(u64, usize)> {
+        let v = self.vertex_def(vd)?;
+        let pv = v.proto_vertex?;
+        let pv_ord = self.def_index.pv_order(pv)?;
+        let p = self.proto_vertex(pv)?;
+        let vd_pos = p.vertex_defs.iter().position(|&x| x == vd)?;
+        Some((pv_ord, vd_pos))
+    }
+
+    /// All listed `EdgeDefId`s whose `src_topo(which) == Some(target)`, in exact
+    /// [`Self::all_edge_definitions`] order.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::all_edge_definitions`] on fallback.
+    pub(crate) fn edge_defs_on_src_topo(
+        &mut self,
+        geometry: &impl ClassGeometry<O>,
+        which: i32,
+        target: O,
+    ) -> Result<Vec<EdgeDefId>> {
+        self.sync_edge_def_index(geometry)?;
+        if self.def_index.ed_dirty {
+            return self.all_edge_definitions();
+        }
+        let Ok(Some(entity)) = resolve_opt_entity(geometry, Some(target)) else {
+            return self.all_edge_definitions();
+        };
+        let mut ranked: Vec<(u64, usize, EdgeDefId)> = Vec::new();
+        if let Some(bucket) = self.def_index.ed_side(which).get(&entity) {
+            for &ed in bucket {
+                if let Some(d) = self.edge_def(ed) {
+                    if d.src_topo(which) == Some(target) {
+                        if let Some((pe_ord, ed_pos)) = self.listed_edge_def_rank(ed) {
+                            ranked.push((pe_ord, ed_pos, ed));
+                        }
+                    }
+                }
+            }
+        }
+        for &ed in self.def_index.ed_side_unres(which) {
+            if let Some(d) = self.edge_def(ed) {
+                if d.src_topo(which) == Some(target) {
+                    if let Some((pe_ord, ed_pos)) = self.listed_edge_def_rank(ed) {
+                        ranked.push((pe_ord, ed_pos, ed));
+                    }
+                }
+            }
+        }
+        ranked.sort_unstable();
+        ranked.dedup();
+        Ok(ranked.into_iter().map(|(_, _, ed)| ed).collect())
+    }
+
+    /// All listed `EdgeDefId`s that `update_edges` may act on: every definition of a
+    /// proto edge ending at `calling_pv`, union every definition with
+    /// `src_topo(which) == Some(old_edge)`, in exact [`Self::all_edge_definitions`] order.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::all_edge_definitions`] on fallback.
+    pub(crate) fn edge_defs_for_update_edges(
+        &mut self,
+        geometry: &impl ClassGeometry<O>,
+        which: i32,
+        old_edge: O,
+        calling_pv: Option<ProtoVertexId>,
+    ) -> Result<Vec<EdgeDefId>> {
+        self.sync_edge_def_index(geometry)?;
+        let Some(cpv) = calling_pv else {
+            return self.all_edge_definitions();
+        };
+        if self.def_index.ed_dirty {
+            return self.all_edge_definitions();
+        }
+        let Ok(Some(entity)) = resolve_opt_entity(geometry, Some(old_edge)) else {
+            return self.all_edge_definitions();
+        };
+        let mut ranked: Vec<(u64, usize, EdgeDefId)> = Vec::new();
+        if let Some(pes) = self.def_index.pe_by_pv.get(&cpv) {
+            for &pe in pes {
+                let Some(pe_ord) = self.def_index.pe_order(pe) else {
+                    continue;
+                };
+                let Some(e) = self.proto_edge(pe) else {
+                    continue;
+                };
+                if e.start_pv != Some(cpv) && e.end_pv != Some(cpv) {
+                    continue;
+                }
+                for (ed_pos, &ed) in e.edge_defs.iter().enumerate() {
+                    ranked.push((pe_ord, ed_pos, ed));
+                }
+            }
+        }
+        if let Some(bucket) = self.def_index.ed_side(which).get(&entity) {
+            for &ed in bucket {
+                if let Some(d) = self.edge_def(ed) {
+                    if d.src_topo(which) == Some(old_edge) {
+                        if let Some((pe_ord, ed_pos)) = self.listed_edge_def_rank(ed) {
+                            ranked.push((pe_ord, ed_pos, ed));
+                        }
+                    }
+                }
+            }
+        }
+        for &ed in self.def_index.ed_side_unres(which) {
+            if let Some(d) = self.edge_def(ed) {
+                if d.src_topo(which) == Some(old_edge) {
+                    if let Some((pe_ord, ed_pos)) = self.listed_edge_def_rank(ed) {
+                        ranked.push((pe_ord, ed_pos, ed));
+                    }
+                }
+            }
+        }
+        ranked.sort_unstable();
+        ranked.dedup();
+        Ok(ranked.into_iter().map(|(_, _, ed)| ed).collect())
+    }
+
+    /// All listed `VertexDefId`s whose `src_topo(which) == Some(target)`, in exact
+    /// [`Self::all_vertex_definitions`] order.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::all_vertex_definitions`] on fallback.
+    pub(crate) fn vertex_defs_on_src_topo(
+        &mut self,
+        geometry: &impl ClassGeometry<O>,
+        which: i32,
+        target: O,
+    ) -> Result<Vec<VertexDefId>> {
+        self.sync_vertex_def_index(geometry)?;
+        if self.def_index.vd_dirty {
+            return self.all_vertex_definitions();
+        }
+        let Ok(Some(entity)) = resolve_opt_entity(geometry, Some(target)) else {
+            return self.all_vertex_definitions();
+        };
+        let mut ranked: Vec<(u64, usize, VertexDefId)> = Vec::new();
+        if let Some(bucket) = self.def_index.vd_side(which).get(&entity) {
+            for &vd in bucket {
+                if let Some(v) = self.vertex_def(vd) {
+                    if v.src_topo(which) == Some(target) {
+                        if let Some((pv_ord, vd_pos)) = self.listed_vertex_def_rank(vd) {
+                            ranked.push((pv_ord, vd_pos, vd));
+                        }
+                    }
+                }
+            }
+        }
+        for &vd in self.def_index.vd_side_unres(which) {
+            if let Some(v) = self.vertex_def(vd) {
+                if v.src_topo(which) == Some(target) {
+                    if let Some((pv_ord, vd_pos)) = self.listed_vertex_def_rank(vd) {
+                        ranked.push((pv_ord, vd_pos, vd));
+                    }
+                }
+            }
+        }
+        ranked.sort_unstable();
+        ranked.dedup();
+        Ok(ranked.into_iter().map(|(_, _, vd)| vd).collect())
+    }
+
+    /// Compacts `ed_by_side` for `old_obj` after `update_edges`/`update_faces` moved
+    /// entries to a split child so repeated splits of one face do not accumulate stale ids.
+    pub(crate) fn compact_ed_side_bucket(
+        &mut self,
+        which: i32,
+        old_obj: O,
+        geometry: &impl ClassGeometry<O>,
+    ) {
+        if self.def_index.ed_dirty {
+            return;
+        }
+        let Ok(Some(entity)) = resolve_opt_entity(geometry, Some(old_obj)) else {
+            return;
+        };
+        let Some(mut bucket) = self.def_index.ed_side_mut(which).remove(&entity) else {
+            return;
+        };
+        bucket.retain(|&ed| {
+            self.edge_def(ed).is_some_and(|d| {
+                resolve_opt_entity(geometry, d.src_topo(which)) == Ok(Some(entity))
+                    && d.proto_edge
+                        .is_some_and(|pe| self.def_index.pe_order(pe).is_some())
+            })
+        });
+        if !bucket.is_empty() {
+            self.def_index.ed_side_mut(which).insert(entity, bucket);
+        }
+    }
+
+    /// Compacts `vd_by_side` for `old_obj` after `update_edges`/`update_faces`.
+    pub(crate) fn compact_vd_side_bucket(
+        &mut self,
+        which: i32,
+        old_obj: O,
+        geometry: &impl ClassGeometry<O>,
+    ) {
+        if self.def_index.vd_dirty {
+            return;
+        }
+        let Ok(Some(entity)) = resolve_opt_entity(geometry, Some(old_obj)) else {
+            return;
+        };
+        let Some(mut bucket) = self.def_index.vd_side_mut(which).remove(&entity) else {
+            return;
+        };
+        bucket.retain(|&vd| {
+            self.vertex_def(vd).is_some_and(|v| {
+                resolve_opt_entity(geometry, v.src_topo(which)) == Ok(Some(entity))
+                    && v.proto_vertex
+                        .is_some_and(|pv| self.def_index.pv_order(pv).is_some())
+            })
+        });
+        if !bucket.is_empty() {
+            self.def_index.vd_side_mut(which).insert(entity, bucket);
+        }
     }
 
     /// Stores a vertex definition (`new (pOwner) SmVertexDefinition(..)`).
@@ -3398,6 +4429,24 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// Deletes the vertex definition `vd` (`delete pVD`; `~SmVertexDefinition` does
     /// nothing else).
     pub fn delete_vertex_definition(&mut self, vd: VertexDefId) {
+        if !self.def_index.vd_dirty {
+            let still_listed = self
+                .vertex_def_store
+                .get(vd.0 as usize)
+                .and_then(Option::as_ref)
+                .and_then(|d| d.proto_vertex)
+                .is_some_and(|pv| {
+                    self.def_index.pv_order(pv).is_some()
+                        && self
+                            .pv_store
+                            .get(pv.0 as usize)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|v| v.vertex_defs.contains(&vd))
+                });
+            if still_listed {
+                self.def_index.vd_dirty = true;
+            }
+        }
         if let Some(slot) = self.vertex_def_store.get_mut(vd.0 as usize) {
             *slot = None;
         }
@@ -3405,6 +4454,24 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
     /// Deletes the edge definition `ed` (`delete pED`): the curves deleted.
     pub fn delete_edge_definition(&mut self, ed: EdgeDefId) -> Vec<O> {
+        if !self.def_index.ed_dirty {
+            let still_listed = self
+                .edge_def_store
+                .get(ed.0 as usize)
+                .and_then(Option::as_ref)
+                .and_then(|d| d.proto_edge)
+                .is_some_and(|pe| {
+                    self.def_index.pe_order(pe).is_some()
+                        && self
+                            .pe_store
+                            .get(pe.0 as usize)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|e| e.edge_defs.contains(&ed))
+                });
+            if still_listed {
+                self.def_index.ed_dirty = true;
+            }
+        }
         self.edge_def_store
             .get_mut(ed.0 as usize)
             .and_then(Option::take)
@@ -3427,14 +4494,18 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// calls it at those library deletes, so `remove_proto_edge` and
     /// `delete_proto_edge_object` stay upstream's on their own.
     pub fn forget_proto_edge(&mut self, pe: ProtoEdgeId) {
-        for pf in self.pfs.clone() {
-            if let Some(face) = self.proto_face_mut(pf) {
-                face.coinc_proto_edges_mut().retain(|&x| x != pe);
+        for i in 0..self.pfs.len() {
+            if let Some(&pf) = self.pfs.get(i) {
+                if let Some(Some(face)) = self.pf_store.get_mut(pf.0 as usize) {
+                    face.coinc_proto_edges_mut().retain(|&x| x != pe);
+                }
             }
         }
-        for other in self.pes.clone() {
-            if let Some(edge) = self.proto_edge_mut(other) {
-                edge.overlapping_pes.retain(|&x| x != pe);
+        for i in 0..self.pes.len() {
+            if let Some(&other) = self.pes.get(i) {
+                if let Some(Some(edge)) = self.pe_store.get_mut(other.0 as usize) {
+                    edge.overlapping_pes.retain(|&x| x != pe);
+                }
             }
         }
     }
@@ -3684,13 +4755,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     }
                 }
             }
-            if let Some(v) = self.vertex_def_mut(vd) {
+            if let Some(v) = self.vd_meta_mut(vd) {
                 v.set_position(k, position)?;
             }
         }
         if let Some(curve) = seam {
             let position = onto_seam(k, curve, self.vd(vd)?.position)?;
-            if let Some(v) = self.vertex_def_mut(vd) {
+            if let Some(v) = self.vd_meta_mut(vd) {
                 v.position = position;
             }
         }
@@ -3882,11 +4953,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     ///
     /// [`SolidError::InvalidInput`] for deleted objects.
     pub fn add_vertex_definition(&mut self, pv: ProtoVertexId, vd: VertexDefId) -> Result<()> {
-        self.pv_mut(pv)?.vertex_defs.push(vd);
-        self.vertex_def_mut(vd)
-            .ok_or(dangling("vertex definition is deleted"))?
-            .proto_vertex = Some(pv);
-        Ok(())
+        self.pv_attach_vertex_def(pv, vd)
     }
 
     /// The first vertex definition at `pv` with source objects `topo1`, `topo2`
@@ -3948,12 +5015,15 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // ProtoVertex, the average of its VertexDefinitions, with it.
         let old = self.vd(vd)?.position;
         let def = self
-            .vertex_def_mut(vd)
+            .vd_meta_mut(vd)
             .ok_or(dangling("vertex definition is deleted"))?;
         let crossed = def.place_by_crossing(k, geometry, pc1, pc2, crossing_sine, curve)?;
         // (#3062) and then on its three faces' common point, where it has one
         let moved = def.place_on_three_surfaces(k, geometry)? || crossed;
         if moved {
+            if !self.def_index.vd_dirty && self.def_index.pv_order(pv).is_some() {
+                self.def_index.vd_pending.push(vd);
+            }
             let (new, vd_tol) = {
                 let v = self.vd(vd)?;
                 (v.position, v.tolerance(k))
@@ -4108,7 +5178,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
         // Replace pOtherPV with 'this' in all of pOtherPV's ProtoEdges.
         for &pe in &o.proto_edges {
-            self.pe_mut(pe)?.replace_proto_vertex(Some(other), Some(pv));
+            self.pe_replace_pv(pe, other, pv)?;
         }
 
         self.pv_mut(pv)?
@@ -4739,6 +5809,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         match self.pvs.iter().position(|&x| x == pv) {
             Some(i) => {
                 self.pvs.remove(i);
+                if !self.def_index.vd_dirty {
+                    self.def_index.clear_pv_order(pv);
+                }
                 Ok(())
             }
             None => Err(SolidError::topology(OP, TopologyFailure::NotOnOwnerList)),
@@ -4757,6 +5830,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         match self.pes.iter().position(|&x| x == pe) {
             Some(i) => {
                 self.pes.remove(i);
+                if !self.def_index.ed_dirty {
+                    self.def_index.clear_pe_order(pe);
+                }
             }
             None => return Err(SolidError::topology(OP, TopologyFailure::NotOnOwnerList)),
         }
@@ -4779,11 +5855,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// combined away are bounded by the one it was combined into (SolidCraft change,
     /// tangency-labs/smlib 93efd6d, in `SplitIntersectingProtoEdges`).
     pub fn hand_over_coincident_proto_edge(&mut self, survivor: ProtoEdgeId, removed: ProtoEdgeId) {
-        for pf in self.pfs.clone() {
-            if let Some(face) = self.proto_face_mut(pf) {
-                let list = face.coinc_proto_edges_mut();
-                if list.contains(&removed) && !list.contains(&survivor) {
-                    list.push(survivor);
+        for i in 0..self.pfs.len() {
+            if let Some(&pf) = self.pfs.get(i) {
+                if let Some(Some(face)) = self.pf_store.get_mut(pf.0 as usize) {
+                    let list = face.coinc_proto_edges_mut();
+                    if list.contains(&removed) && !list.contains(&survivor) {
+                        list.push(survivor);
+                    }
                 }
             }
         }
@@ -4816,6 +5894,50 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
         let obj1 = as_topology(mid1.object());
         let obj2 = as_topology(mid2.object());
+        if !self.def_index.ed_dirty {
+            if let (Ok(k1), Ok(k2)) = (
+                resolve_opt_entity(geometry, obj1),
+                resolve_opt_entity(geometry, obj2),
+            ) {
+                let bucket = self.def_index.ed_by_pair.get(&(k1, k2));
+                if bucket.is_none()
+                    && self.def_index.ed_unresolvable.is_empty()
+                    && self.def_index.ed_pending.is_empty()
+                {
+                    return Ok(out);
+                }
+                let mut ranked: Vec<(u64, usize, EdgeDefId)> = Vec::new();
+                let mut push_if_match = |ed: EdgeDefId| {
+                    if let Some(d) = self.edge_def(ed) {
+                        if d.src_topo(1) == obj1 && d.src_topo(2) == obj2 {
+                            if let Some((pe_ord, ed_pos)) = self.listed_edge_def_rank(ed) {
+                                ranked.push((pe_ord, ed_pos, ed));
+                            }
+                        }
+                    }
+                };
+                if let Some(eds) = bucket {
+                    for &ed in eds {
+                        push_if_match(ed);
+                    }
+                }
+                for &ed in &self.def_index.ed_unresolvable {
+                    push_if_match(ed);
+                }
+                for &ed in &self.def_index.ed_pending {
+                    push_if_match(ed);
+                }
+                ranked.sort_unstable();
+                ranked.dedup();
+                for (_, _, ed) in ranked {
+                    let d = self.ed(ed)?;
+                    if are_overlapping(k, geometry, classification1, interval1, d)? {
+                        out.push(d.proto_edge);
+                    }
+                }
+                return Ok(out);
+            }
+        }
         for ed in self.all_edge_definitions()? {
             let d = self.ed(ed)?;
             if d.src_topo(1) != obj1 || d.src_topo(2) != obj2 {
@@ -5504,5 +6626,154 @@ mod tests {
             .unwrap()
             .absorb(&[Point3::new(f64::NAN, 0.0, 0.0)], true);
         assert_eq!(m.proto_vertex(pv_nan).unwrap().absorbed_reach(o), 0.0);
+    }
+
+    #[test]
+    fn def_index_preserves_order_mutations_partial_eq_and_dangling_errors() {
+        use crate::curve::line::Line;
+        use crate::topology::FaceId;
+
+        struct TestGeom {
+            brep: Brep,
+            curve: Curve,
+        }
+        impl ClassGeometry<H> for TestGeom {
+            fn curve(&self, o: H) -> Option<&Curve> {
+                (o.1 == ClassObjectKind::Curve).then_some(&self.curve)
+            }
+            fn surface(&self, _: H) -> Option<&Surface> {
+                None
+            }
+            fn volume(&self, _: H) -> Option<&crate::surface::volume::Volume> {
+                None
+            }
+            fn point(&self, _: H) -> Option<Point3> {
+                None
+            }
+            fn topology_entity(&self, o: H) -> Option<(&Brep, EntityRef)> {
+                let entity = match o.1 {
+                    ClassObjectKind::Edge => {
+                        EntityRef::Edge(EdgeId::from_index(u32::try_from(o.0).ok()?))
+                    }
+                    ClassObjectKind::Face => {
+                        EntityRef::Face(FaceId::from_index(u32::try_from(o.0).ok()?))
+                    }
+                    ClassObjectKind::Vertex => {
+                        EntityRef::Vertex(VertexId::from_index(u32::try_from(o.0).ok()?))
+                    }
+                    _ => return None,
+                };
+                Some((&self.brep, entity))
+            }
+        }
+
+        let k = Kernel::default();
+        let line = Line::from_points(Point3::new(0.0, 0.0, 0.0), Point3::new(10.0, 0.0, 0.0), 3);
+        let geom = TestGeom {
+            brep: Brep::new(),
+            curve: Curve::from(line),
+        };
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        let c_h = H(0, ClassObjectKind::Curve);
+        let e1 = H(1, ClassObjectKind::Edge);
+        let e2 = H(2, ClassObjectKind::Edge);
+        let f1 = H(10, ClassObjectKind::Face);
+        let f2 = H(11, ClassObjectKind::Face);
+
+        let mut m = manager(&k);
+        let pv0 = m
+            .new_proto_vertex(Point3::new(0.0, 0.0, 0.0), 1e-5)
+            .unwrap();
+        let pv1 = m
+            .new_proto_vertex(Point3::new(10.0, 0.0, 0.0), 1e-5)
+            .unwrap();
+        m.add_proto_vertex(pv0);
+        m.add_proto_vertex(pv1);
+
+        let pe0 = m.new_proto_edge(&k, Some(pv0), Some(pv1), ivl).unwrap();
+        let pe1 = m.new_proto_edge(&k, Some(pv0), Some(pv1), ivl).unwrap();
+        m.add_proto_edge(pe0);
+        m.add_proto_edge(pe1);
+
+        // Attach ed1 to pe1 first, then ed0 to earlier pe0 -> index must still return [ed0, ed1].
+        let ed1 = m
+            .insert_edge_definition(EdgeDefinition::new(
+                Some(c_h),
+                ivl,
+                e1,
+                f1,
+                1e-5,
+                None,
+                None,
+                None,
+            ))
+            .unwrap();
+        m.pe_attach_edge_def(pe1, ed1).unwrap();
+        let ed0 = m
+            .insert_edge_definition(EdgeDefinition::new(
+                Some(c_h),
+                ivl,
+                e1,
+                f1,
+                1e-5,
+                None,
+                None,
+                None,
+            ))
+            .unwrap();
+        m.pe_attach_edge_def(pe0, ed0).unwrap();
+
+        let unsynced = m.clone();
+        assert_eq!(
+            m.edge_defs_on_src_topo(&geom, 1, e1).unwrap(),
+            vec![ed0, ed1]
+        );
+        assert_eq!(
+            m.edge_defs_on_src_topo(&geom, 2, f1).unwrap(),
+            vec![ed0, ed1]
+        );
+        assert_eq!(
+            m.edge_defs_on_src_topo(&geom, 2, f2).unwrap(),
+            Vec::<EdgeDefId>::new()
+        );
+        // Cache sync must not affect logical PartialEq.
+        assert_eq!(m, unsynced);
+
+        // Move ed0 from f1 to f2 and compact old bucket.
+        m.set_edge_def_src_topo(ed0, 2, PointClassType::Face, f2, &geom)
+            .unwrap();
+        m.compact_ed_side_bucket(2, f1, &geom);
+        assert_eq!(m.edge_defs_on_src_topo(&geom, 2, f1).unwrap(), vec![ed1]);
+        assert_eq!(m.edge_defs_on_src_topo(&geom, 2, f2).unwrap(), vec![ed0]);
+
+        // VertexDef indexing & src_topo move.
+        let mut pc1 = PointClassification::new(1e-5);
+        pc1.set_class_object(PointClassType::Face, Some(f1));
+        let mut pc2 = PointClassification::new(1e-5);
+        pc2.set_class_object(PointClassType::Edge, Some(e2));
+        let vd0 = m
+            .insert_vertex_definition(
+                VertexDefinition::new(&k, &geom, &pc1, &pc2, Point3::ZERO, 1e-5, 0.0, None)
+                    .unwrap(),
+            )
+            .unwrap();
+        m.add_vertex_definition(pv0, vd0).unwrap();
+        assert_eq!(m.vertex_defs_on_src_topo(&geom, 1, f1).unwrap(), vec![vd0]);
+        m.set_vertex_def_src_topo(vd0, 1, PointClassType::Face, Some(f2), &geom)
+            .unwrap();
+        m.compact_vd_side_bucket(1, f1, &geom);
+        assert!(m.vertex_defs_on_src_topo(&geom, 1, f1).unwrap().is_empty());
+        assert_eq!(m.vertex_defs_on_src_topo(&geom, 1, f2).unwrap(), vec![vd0]);
+
+        // Raw `edge_def_mut` marks dirty; rebuild recovers exact updated state.
+        m.edge_def_mut(ed1)
+            .unwrap()
+            .set_src_topo(1, PointClassType::Edge, e2);
+        assert_eq!(m.edge_defs_on_src_topo(&geom, 1, e1).unwrap(), vec![ed0]);
+        assert_eq!(m.edge_defs_on_src_topo(&geom, 1, e2).unwrap(), vec![ed1]);
+
+        // Deleting a still-listed proto edge preserves dangling-PE InvalidInput error.
+        let _ = m.delete_proto_edge_object(pe1);
+        assert!(m.edge_defs_on_src_topo(&geom, 1, e1).is_err());
     }
 }

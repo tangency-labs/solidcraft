@@ -1845,14 +1845,20 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                                 span_boxes.insert(f, spans);
                             }
                         }
-                        let parts = |f, b: &Extent3d, plane: Option<(Point3, Point3)>| match plane {
-                            Some(_) => Some(vec![*b]),
-                            None => span_boxes.get(&f).cloned().flatten(),
+                        let single1 = [*box1];
+                        let single2 = [*box2];
+                        let p1: Option<&[Extent3d]> = if plane1.is_some() {
+                            Some(&single1)
+                        } else {
+                            span_boxes.get(&f1).and_then(Option::as_deref)
                         };
-                        if let (Some(p1), Some(p2)) =
-                            (parts(f1, box1, plane1), parts(f2, box2, plane2))
-                        {
-                            if spans_apart(&p1, &p2, box1, box2, [plane1, plane2], tol, margin) {
+                        let p2: Option<&[Extent3d]> = if plane2.is_some() {
+                            Some(&single2)
+                        } else {
+                            span_boxes.get(&f2).and_then(Option::as_deref)
+                        };
+                        if let (Some(p1), Some(p2)) = (p1, p2) {
+                            if spans_apart(p1, p2, box1, box2, [plane1, plane2], tol, margin) {
                                 continue;
                             }
                         }
@@ -2250,20 +2256,28 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         }
 
         // the proto vertices noted as taking in two points across a face's seam
-        let straddling: Vec<ProtoVertexId> = mgr.seam_straddles().iter().map(|s| s.pv).collect();
+        let straddling: std::collections::BTreeSet<ProtoVertexId> =
+            mgr.seam_straddles().iter().map(|s| s.pv).collect();
 
-        // the vertex pairs related here, with their proto vertex
-        let mut related: Vec<(O, O, ProtoVertexId)> = Vec::new();
-        let mut deleted_edges: Vec<O> = Vec::new();
-        let mut replaced_vertices: Vec<(O, O)> = Vec::new();
+        // the vertex pairs related here, indexed by each side's vertex in insertion order
+        let mut related_by_v1: std::collections::BTreeMap<O, Vec<(O, ProtoVertexId)>> =
+            std::collections::BTreeMap::new();
+        let mut related_by_v2: std::collections::BTreeMap<O, Vec<(O, ProtoVertexId)>> =
+            std::collections::BTreeMap::new();
+        let mut deleted_edges: std::collections::BTreeSet<O> = std::collections::BTreeSet::new();
+        let mut replaced_vertices: std::collections::BTreeMap<O, O> =
+            std::collections::BTreeMap::new();
         for (pv, t1, t2) in vertex_pairs {
             let (Some(mut v1), Some(mut v2)) = (t1, t2) else {
                 // WARN: Brep Topology not set.
                 continue;
             };
-            let resolve = |mut v: O, map: &[(O, O)]| -> O {
-                while let Some(&(_, to)) = map.iter().find(|&&(from, _)| from == v) {
-                    v = to;
+            let resolve = |mut v: O, map: &std::collections::BTreeMap<O, O>| -> O {
+                for _ in 0..=map.len() {
+                    match map.get(&v) {
+                        Some(&to) => v = to,
+                        None => break,
+                    }
                 }
                 v
             };
@@ -2277,7 +2291,8 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                     pv,
                     v1,
                     v2,
-                    &related,
+                    &related_by_v1,
+                    &related_by_v2,
                     on_seam,
                     &edge_pairs,
                     &mut deleted_edges,
@@ -2288,7 +2303,8 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             }
             let r = self.relate(k, brep, Some(v1), Some(v2));
             if let (Ok(()), Some(pv)) = (&r, pv) {
-                related.push((v1, v2, pv));
+                related_by_v1.entry(v1).or_default().push((v2, pv));
+                related_by_v2.entry(v2).or_default().push((v1, pv));
             }
             r?;
         }
@@ -2509,32 +2525,27 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         pv: ProtoVertexId,
         v1: O,
         v2: O,
-        related: &[(O, O, ProtoVertexId)],
+        related_by_v1: &std::collections::BTreeMap<O, Vec<(O, ProtoVertexId)>>,
+        related_by_v2: &std::collections::BTreeMap<O, Vec<(O, ProtoVertexId)>>,
         on_seam: bool,
         edge_pairs: &[(Option<O>, Option<O>)],
-        deleted_edges: &mut Vec<O>,
-        replaced_vertices: &mut Vec<(O, O)>,
+        deleted_edges: &mut std::collections::BTreeSet<O>,
+        replaced_vertices: &mut std::collections::BTreeMap<O, O>,
     ) -> Result<bool> {
-        let earlier_mate_of_v1 = related
-            .iter()
-            .find(|&&(a, b, p)| p == pv && a == v1 && b != v2)
-            .map(|&(_, b, p)| (b, p))
-            .or_else(|| {
-                related
-                    .iter()
-                    .find(|&&(a, b, _)| a == v1 && b != v2)
-                    .map(|&(_, b, p)| (b, p))
-            });
-        let earlier_mate_of_v2 = related
-            .iter()
-            .find(|&&(a, b, p)| p == pv && b == v2 && a != v1)
-            .map(|&(a, _, p)| (a, p))
-            .or_else(|| {
-                related
-                    .iter()
-                    .find(|&&(a, b, _)| b == v2 && a != v1)
-                    .map(|&(a, _, p)| (a, p))
-            });
+        let earlier_mate_of_v1 = related_by_v1.get(&v1).and_then(|entries| {
+            entries
+                .iter()
+                .find(|&&(b, p)| p == pv && b != v2)
+                .or_else(|| entries.iter().find(|&&(b, _)| b != v2))
+                .copied()
+        });
+        let earlier_mate_of_v2 = related_by_v2.get(&v2).and_then(|entries| {
+            entries
+                .iter()
+                .find(|&&(a, p)| p == pv && a != v1)
+                .or_else(|| entries.iter().find(|&&(a, _)| a != v1))
+                .copied()
+        });
         // (survivor, vertex to delete, their B-rep, the vertex both are images of, its B-rep,
         //  proto vertex of the earlier mate)
         let (survivor, deleted, body, shared, shared_body, earlier_pv) =
@@ -2685,9 +2696,9 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             }
         }
         let deleted_edge = brep.brep_combine_coincident_vertices(k, body, survivor, deleted)?;
-        replaced_vertices.push((deleted, survivor));
+        replaced_vertices.entry(deleted).or_insert(survivor);
         if let Some(e) = deleted_edge {
-            deleted_edges.push(e);
+            deleted_edges.insert(e);
             // (the squeezed edge has no other face of its own to keep: drop its mate)
             if let Some(m) = self.other_mate(Some(e)) {
                 self.remove_relationship(Some(e), Some(m))?;
@@ -2706,7 +2717,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                     self.remove_relationship(Some(m), Some(partner))?;
                 }
                 brep.brep_delete_edge(k, shared_body, partner)?;
-                deleted_edges.push(partner);
+                deleted_edges.insert(partner);
             }
         }
 
@@ -3402,22 +3413,23 @@ fn coincidence_unresolved(cause: SolidError) -> SolidError {
 /// manager's destructor would be a different use-after-free and is not flagged (no
 /// such path exists in source for these operations).
 fn teardown_reads_freed<O: ClassObject>(mgr: &ProtoTopologyManager<O>) -> bool {
-    let mut lists: Vec<(ProtoVertexId, Vec<ProtoEdgeId>)> = Vec::new();
+    let mut lists: std::collections::BTreeMap<ProtoVertexId, Vec<Option<ProtoEdgeId>>> =
+        std::collections::BTreeMap::new();
     for &pv in mgr.proto_vertices() {
-        if lists.iter().all(|(v, _)| *v != pv) {
+        if let std::collections::btree_map::Entry::Vacant(slot) = lists.entry(pv) {
             if let Some(v) = mgr.proto_vertex(pv) {
-                lists.push((pv, v.proto_edges().to_vec()));
+                slot.insert(v.proto_edges().iter().copied().map(Some).collect());
             }
         }
     }
     let mut unlist = |pv: Option<ProtoVertexId>, pe: ProtoEdgeId| {
-        if let Some((_, l)) = lists.iter_mut().find(|(v, _)| Some(*v) == pv) {
-            if let Some(i) = l.iter().position(|&e| e == pe) {
-                l.remove(i);
+        if let Some(l) = pv.and_then(|pv| lists.get_mut(&pv)) {
+            if let Some(slot) = l.iter_mut().find(|e| **e == Some(pe)) {
+                *slot = None;
             }
         }
     };
-    let mut freed: Vec<ProtoEdgeId> = Vec::new();
+    let mut freed: std::collections::BTreeSet<ProtoEdgeId> = std::collections::BTreeSet::new();
     for &pe in mgr.proto_edges() {
         // (a second listing is a second delete of the same edge, skipped as `destroy`)
         if freed.contains(&pe) {
@@ -3426,7 +3438,7 @@ fn teardown_reads_freed<O: ClassObject>(mgr: &ProtoTopologyManager<O>) -> bool {
         let Some(edge) = mgr.proto_edge(pe) else {
             continue;
         };
-        freed.push(pe);
+        freed.insert(pe);
         let (start, end) = (edge.start_proto_vertex(), edge.end_proto_vertex());
         unlist(start, pe);
         if end != start {
@@ -3434,8 +3446,8 @@ fn teardown_reads_freed<O: ClassObject>(mgr: &ProtoTopologyManager<O>) -> bool {
         }
     }
     lists
-        .iter()
-        .any(|(_, l)| l.iter().any(|e| freed.contains(e)))
+        .values()
+        .any(|l| l.iter().flatten().any(|e| freed.contains(e)))
 }
 
 /// Not upstream: splits each line edge of `edge_brep` at the drop of every vertex of
@@ -3464,34 +3476,95 @@ fn split_edges_at_vertices<O: ClassObject + SolutionObject + Ord>(
     vertex_brep: O,
     edge_brep: O,
 ) -> Result<Vec<(O, O)>> {
+    // Collect vertex_brep's vertices first so edges far outside their overall box skip
+    // SpatialIndex construction (preserving exact vertex error/cancel behavior if none).
+    let mut verts: Vec<(O, Point3, f64)> = Vec::new();
+    let mut verts_box: Option<Extent3d> = None;
+    let mut verts_box_valid = true;
+    let mut max_v_zone = 0.0_f64;
+    let mut max_v_zone_valid = true;
+    let mut max_v_coord = 0.0_f64;
+    for v in brep.brep_vertices(vertex_brep)? {
+        let point = brep.vertex_point(v)?;
+        let v_zone = object_zone_tol_3d(k, &*brep, Some(v))?;
+        if point.x.is_finite() && point.y.is_finite() && point.z.is_finite() {
+            verts_box = Some(match verts_box {
+                Some(mut b) => {
+                    b.add_point(point);
+                    b
+                }
+                None => Extent3d::from_point(point),
+            });
+            max_v_coord = max_v_coord.max(point.max_dimension());
+        } else {
+            verts_box_valid = false;
+        }
+        if v_zone.is_finite() && v_zone >= 0.0 {
+            max_v_zone = max_v_zone.max(v_zone);
+        } else {
+            max_v_zone_valid = false;
+        }
+        verts.push((v, point, v_zone));
+    }
+
     // the other operand's line edges (each with the pieces splits have made of it so far)
     // and their zone tolerances
     let mut pieces: Vec<(Vec<O>, f64)> = Vec::new();
     let mut boxes = Vec::new();
     let mut widest = 0.0_f64;
+    let mut all_edge_zones_finite = true;
+    let mut any_line_edge = false;
     for e in brep.brep_edges(edge_brep)? {
         let Some((curve, ivl)) = line_edge(&*brep, e) else {
             continue;
         };
+        any_line_edge = true;
         let ends = (
             curve.evaluate_point(k, ivl.min())?,
             curve.evaluate_point(k, ivl.max())?,
         );
         let zone = object_zone_tol_3d(k, &*brep, Some(e))?;
-        widest = widest.max(zone);
-        boxes.push(Some(Extent3d::from_points(ends.0, ends.1)));
+        let edge_box = Extent3d::from_points(ends.0, ends.1);
+        let finite_edge = ends.0.x.is_finite()
+            && ends.0.y.is_finite()
+            && ends.0.z.is_finite()
+            && ends.1.x.is_finite()
+            && ends.1.y.is_finite()
+            && ends.1.z.is_finite()
+            && zone.is_finite()
+            && zone >= 0.0;
+        if finite_edge {
+            if let Some(vbox) = verts_box.filter(|_| verts_box_valid && max_v_zone_valid) {
+                let reach = xsect_tol_3d_from_zones(k, max_v_zone, zone);
+                let pad = reach
+                    + gamma(32)
+                        * (1.0 + max_v_coord + ends.0.max_dimension() + ends.1.max_dimension());
+                if pad.is_finite() && pad >= 0.0 && edge_box.are_disjoint(&vbox, pad) {
+                    continue;
+                }
+            }
+            widest = widest.max(zone);
+        } else {
+            all_edge_zones_finite = false;
+        }
+        boxes.push(Some(edge_box));
         pieces.push((vec![e], zone));
     }
-    if pieces.is_empty() {
+    if pieces.is_empty() || verts.is_empty() {
+        if any_line_edge && !verts.is_empty() {
+            k.check_cancelled(OP_INSERT_RELATE)?;
+        }
         return Ok(Vec::new());
     }
     let search = SpatialIndex::new(boxes);
     let mut pairs = Vec::new();
-    for v in brep.brep_vertices(vertex_brep)? {
+    for (v, point, v_zone) in verts {
         k.check_cancelled(OP_INSERT_RELATE)?;
-        let point = brep.vertex_point(v)?;
-        let v_zone = object_zone_tol_3d(k, &*brep, Some(v))?;
-        let reach = xsect_tol_3d_from_zones(k, v_zone, widest);
+        let reach = if all_edge_zones_finite {
+            xsect_tol_3d_from_zones(k, v_zone, widest)
+        } else {
+            f64::NAN
+        };
         let mut found = None;
         'lines: for ii in search.boxes_in_box(&Extent3d::from_points(point, point), reach) {
             let Some((subs, zone)) = pieces.get(ii) else {
@@ -3833,6 +3906,43 @@ fn edge_piece_boxes<O: ClassObject + SolutionObject + Ord>(
         if !(lo.is_finite() && hi.is_finite() && lo <= hi) {
             return None;
         }
+        if let CurveKind::Line(line) = curve.kind() {
+            let start = line.evaluate_point(lo);
+            let end = line.evaluate_point(hi);
+            let (_, dir) = line.is_line();
+            let const_axes = usize::from(dir.x == 0.0 && start.x == end.x)
+                + usize::from(dir.y == 0.0 && start.y == end.y)
+                + usize::from(dir.z == 0.0 && start.z == end.z);
+            let finite_ends = start.x.is_finite()
+                && start.y.is_finite()
+                && start.z.is_finite()
+                && end.x.is_finite()
+                && end.y.is_finite()
+                && end.z.is_finite()
+                && tolerance.is_finite()
+                && tolerance >= 0.0;
+            if const_axes >= 2 && finite_ends {
+                // An axis-aligned segment expanded by `tolerance` is identical as a set to
+                // the union of its 16 equal sub-segment boxes, so a single box clips to any
+                // slab with the exact same hull while cutting work by 16x.
+                let mut b = Extent3d::from_point(start);
+                b.add_point(end);
+                b.expand_absolute(tolerance);
+                out.push(b);
+                continue;
+            }
+            let at = |j: usize| lo + (hi - lo) * j as f64 / EDGE_PIECES as f64;
+            let mut prev = line.evaluate_point(at(0));
+            for i in 0..EDGE_PIECES {
+                let next = line.evaluate_point(at(i + 1));
+                let mut b = Extent3d::from_point(prev);
+                b.add_point(next);
+                b.expand_absolute(tolerance);
+                out.push(b);
+                prev = next;
+            }
+            continue;
+        }
         for i in 0..EDGE_PIECES {
             let at = |j: usize| lo + (hi - lo) * j as f64 / EDGE_PIECES as f64;
             let piece = crate::geom::extent1d::Extent1d::from_min_max(at(i), at(i + 1));
@@ -3903,14 +4013,32 @@ fn clip_to_slab(b: &Extent3d, (origin, n): (Point3, Point3), margin: f64) -> Opt
         };
         Point3::new(at(0), at(1), at(2))
     };
-    let corners: Vec<(Point3, f64)> = (0..8)
-        .map(|c| (corner(c), (corner(c) - origin).dot(n)))
-        .collect();
-    if corners
-        .iter()
-        .any(|(p, d)| !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite() && d.is_finite()))
-    {
-        return Some(*b);
+    let corners: [(Point3, f64); 8] = core::array::from_fn(|c| {
+        let p = corner(c);
+        (p, (p - origin).dot(n))
+    });
+    let mut all_above = true;
+    let mut all_below = true;
+    let mut all_inside = true;
+    for &(p, d) in &corners {
+        if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite() && d.is_finite()) {
+            return Some(*b);
+        }
+        all_above &= d > margin;
+        all_below &= d < -margin;
+        all_inside &= d.abs() <= margin;
+    }
+    if margin >= 0.0 {
+        if all_above || all_below {
+            return None;
+        }
+        if all_inside
+            && b.min_at(0) <= b.max_at(0)
+            && b.min_at(1) <= b.max_at(1)
+            && b.min_at(2) <= b.max_at(2)
+        {
+            return Some(*b);
+        }
     }
     let mut out: Option<Extent3d> = None;
     let mut add = |p: Point3| match &mut out {
@@ -4086,5 +4214,118 @@ mod tests {
         assert!(stage.is_defect() && stage.is_status_answer());
         let port = coincidence_unresolved(SolidError::PreparationRequired { operation: "glue" });
         assert!(port.is_port_failure() && !port.is_status_answer());
+    }
+
+    /// Reference heap-based `clip_to_slab` matching the pre-optimization implementation for
+    /// bit-exact parity testing of the stack + fast-exit path across inside, outside,
+    /// straddling, degenerate, negative-margin, and non-finite cases.
+    fn clip_to_slab_reference(
+        b: &Extent3d,
+        (origin, n): (Point3, Point3),
+        margin: f64,
+    ) -> Option<Extent3d> {
+        let corner = |c: usize| {
+            let at = |axis: usize| {
+                if c >> axis & 1 == 0 {
+                    b.min_at(axis)
+                } else {
+                    b.max_at(axis)
+                }
+            };
+            Point3::new(at(0), at(1), at(2))
+        };
+        let corners: Vec<(Point3, f64)> = (0..8)
+            .map(|c| (corner(c), (corner(c) - origin).dot(n)))
+            .collect();
+        if corners
+            .iter()
+            .any(|(p, d)| !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite() && d.is_finite()))
+        {
+            return Some(*b);
+        }
+        let mut out: Option<Extent3d> = None;
+        let mut add = |p: Point3| match &mut out {
+            Some(o) => o.add_point(p),
+            None => out = Some(Extent3d::from_points(p, p)),
+        };
+        for &(p, d) in &corners {
+            if d.abs() <= margin {
+                add(p);
+            }
+        }
+        for (i, &(pi, di)) in corners.iter().enumerate() {
+            for axis in 0..3 {
+                if i >> axis & 1 == 1 {
+                    continue;
+                }
+                let Some(&(pj, dj)) = corners.get(i | 1 << axis) else {
+                    continue;
+                };
+                for side in [margin, -margin] {
+                    if (di - side) * (dj - side) < 0.0 {
+                        add(pi + (pj - pi) * ((side - di) / (dj - di)));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn clip_to_slab_stack_fast_path_matches_reference_bit_for_bit() {
+        let boxes = [
+            Extent3d::from_points(Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 2.0, 3.0)),
+            Extent3d::from_points(Point3::new(5.0, 5.0, 5.0), Point3::new(6.0, 7.0, 8.0)),
+            Extent3d::from_points(Point3::new(-10.0, -2.0, -3.0), Point3::new(-4.0, 1.0, 2.0)),
+            Extent3d::from_points(Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, 0.0, 0.0)),
+            Extent3d::from_points(
+                Point3::new(-1e-6, -1e-6, -1e-6),
+                Point3::new(1e-6, 1e-6, 1e-6),
+            ),
+            Extent3d::from_points(Point3::new(f64::NAN, 0.0, 0.0), Point3::new(1.0, 1.0, 1.0)),
+            Extent3d::from_points(
+                Point3::new(f64::NEG_INFINITY, 0.0, 0.0),
+                Point3::new(1.0, 1.0, 1.0),
+            ),
+        ];
+        let planes = [
+            (Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, 0.0, 1.0)),
+            (
+                Point3::new(0.5, 1.0, 1.5),
+                Point3::new(1.0, 1.0, 1.0)
+                    .unitize()
+                    .unwrap_or(Point3::new(1.0, 0.0, 0.0)),
+            ),
+            (Point3::new(0.0, 0.0, 10.0), Point3::new(0.0, 0.0, 1.0)),
+            (Point3::new(0.0, 0.0, -10.0), Point3::new(0.0, 0.0, 1.0)),
+        ];
+        let margins = [0.0, 1e-5, 0.5, 20.0, -1.0, f64::NAN, f64::INFINITY];
+        for b in &boxes {
+            for &plane in &planes {
+                for &margin in &margins {
+                    let got = clip_to_slab(b, plane, margin);
+                    let expected = clip_to_slab_reference(b, plane, margin);
+                    assert_eq!(
+                        got.is_some(),
+                        expected.is_some(),
+                        "{b:?} {plane:?} {margin}"
+                    );
+                    if let (Some(g), Some(e)) = (got, expected) {
+                        for axis in 0..3 {
+                            assert_eq!(
+                                g.min_at(axis).to_bits(),
+                                e.min_at(axis).to_bits(),
+                                "min axis {axis}: {b:?} {plane:?} {margin}"
+                            );
+                            assert_eq!(
+                                g.max_at(axis).to_bits(),
+                                e.max_at(axis).to_bits(),
+                                "max axis {axis}: {b:?} {plane:?} {margin}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
