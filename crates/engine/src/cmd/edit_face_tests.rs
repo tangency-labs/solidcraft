@@ -130,6 +130,59 @@ fn edit_points(s: &mut Session, body: &str, at: [f64; 3]) -> Vec<([usize; 2], [f
     rows.iter().enumerate().flat_map(|(i, row)| row.iter().enumerate().map(move |(j, p)| ([i, j], *p))).collect()
 }
 
+/// The panel's world net, read off the placed body (in a component, in the world's frame).
+fn world_net(s: &Session) -> Vec<[f64; 3]> {
+    let world = s.world_state().unwrap();
+    let panel = world.bodies.iter().find(|b| b.name == "Panel").expect("the panel");
+    crate::kernel::nets::face_net(&panel.body, 0, usize::MAX).unwrap().points
+}
+
+/// The panel and its Edit Face moved into a component turned a quarter turn about X keep their
+/// place in the world: the edited net is where it was, so the edit's displacements turned with
+/// the frame (moved unturned, (0, 4, 3) would be added along the component's own axes).
+#[test]
+fn an_edit_moved_into_a_turned_component_keeps_its_shape() {
+    let mut s = Session::default();
+    panel(&mut s);
+    run(&mut s, "surface.edit_face", json!({"face": ON_PANEL, "moves": [{"at": [1, 1], "by": [0.0, 4.0, 3.0]}]}));
+    let before = world_net(&s);
+    let features: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "activate": false}))["component"].as_u64().unwrap();
+    let placed = s.doc.occurrence_of(part).map(|o| o.id).unwrap();
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": placed, "translate": [0, 50, 0], "axis": [1, 0, 0], "angle": "90 deg", "capture": true, "move_grounded": true}),
+    );
+    run(&mut s, "component.move_features", json!({"features": features, "component": part}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "every feature still builds");
+    let after = world_net(&s);
+    assert_eq!(after.len(), before.len());
+    for (k, (a, b)) in after.iter().zip(&before).enumerate() {
+        assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-9), "net point {k}: {a:?}, was {b:?}");
+    }
+}
+
+/// Two placements of the panel, the copy 10 mm lower: both have a face through (0, 0, 5). Named,
+/// the copy is the one picked, so the edit is made at the copy's point in the panel's own frame
+/// (0, 0, 15), never at the first placement's (0, 0, 5).
+#[test]
+fn a_named_occurrence_keeps_the_pick_where_another_occurrence_coincides() {
+    let mut s = Session::default();
+    let first = run(&mut s, "component.create", json!({"name": "Part"}))["occurrence"].as_u64().unwrap();
+    panel(&mut s);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let second = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [0, 0, -10]}))["occurrence"].as_u64().unwrap();
+    let copy = s.occurrence_placement(&[second]).unwrap().bodies[0].world.clone();
+    run(&mut s, "surface.edit_face", json!({"face": [0, 0, 5], "body": copy, "moves": [{"at": [1, 1], "by": [0.0, 4.0, 3.0]}]}));
+    let pick = s.doc.features.iter().find_map(|f| match &f.kind {
+        solidcraft_doc::FeatureKind::EditFace { face, .. } => Some(face.0),
+        _ => None,
+    });
+    let pick = pick.expect("the Edit Face");
+    assert!(pick.x.abs() < 1e-9 && pick.y.abs() < 1e-9 && (pick.z - 15.0).abs() < 1e-9, "picked on the copy: {pick:?}");
+}
+
 fn volume(s: &Session, name: &str) -> f64 {
     solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().volume
 }

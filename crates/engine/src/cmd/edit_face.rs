@@ -255,7 +255,10 @@ pub(super) fn picked_face(
 ) -> Result<(String, Vec3, solidcraft_doc::ModelBody, usize)> {
     let world = s.world_state()?;
     let model = s.model.state();
-    let scoped = |b: &solidcraft_doc::ModelBody| body.is_none_or(|n| b.name == n || b.definition_name() == n);
+    // A body named as placed (an occurrence) is that one only: another occurrence of the same
+    // definition can have a face at the same point. A definition's name takes any of them.
+    let placed = body.is_some_and(|n| world.bodies.iter().any(|b| b.name == n));
+    let scoped = |b: &solidcraft_doc::ModelBody| body.is_none_or(|n| b.name == n || (!placed && b.definition_name() == n));
     if let Some(name) = body
         && !world.bodies.iter().any(&scoped)
     {
