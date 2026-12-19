@@ -1022,6 +1022,9 @@ impl Recovery<'_> {
             let mut adjacent = [None; 2];
             // a rail whose last interval meets no side edge: it ends on its face here
             let mut ends_on_face = false;
+            // the piece's type and own offsets before this segment sets them up (below),
+            // put back with the solver's (`saved`) where the segment is refused
+            let mut set_up_before = None;
             for (which, rail) in rails.iter_mut().enumerate() {
                 // Upstream resets side-edge slots each segment: pPrevSideEdge is
                 // therefore NULL, including on a final unclassified segment.
@@ -1058,6 +1061,10 @@ impl Recovery<'_> {
                     continue;
                 };
                 if cc.at(rail.index)?.mid.point_class() == PointClassType::Unknown {
+                    if set_up_before.is_none() {
+                        let geom = self.fillets.geom(current_geom)?;
+                        set_up_before = Some((geom.fillet_geom_type(), geom.off_surfs.clone()));
+                    }
                     let original_face = caller(
                         self.fillets.fillet_edge(rail.edge)?.original_face(),
                         Solver::RailWithoutFace { rail: rail.edge },
@@ -1142,6 +1149,32 @@ impl Recovery<'_> {
                 let final0 = r0.index == r0.count - 1;
                 let final1 = r1.index == r1.count - 1;
                 let close = (p0 - p1).abs() < 1.0e-3;
+                // Apart, the rail at the lower station advances (below). Where that rail is
+                // on its last interval and the other is not, the other crosses a side edge
+                // past this rail's end: the split there has its mate past this rail's end,
+                // and advancing this rail ends the walk with the piece after the split never
+                // built. Refused, with this segment's set-up put back.
+                let (lower, end, station, lower_final, other_final) = if p0 < p1 {
+                    (0, p0, p1, final0, final1)
+                } else {
+                    (1, p1, p0, final1, final0)
+                };
+                if !close && !last && lower_final && !other_final {
+                    if let Some((kind, offsets)) = set_up_before {
+                        let geom = self.fillets.geom_mut(current_geom)?;
+                        geom.set_fillet_geom_type(kind);
+                        geom.off_surfs = offsets;
+                    }
+                    self.solver.solver_mut().set_offsets_data(&saved)?;
+                    return Err(SolidError::blend_solver(
+                        OP,
+                        Solver::RolloverPastOtherRailEnd {
+                            side: lower,
+                            station,
+                            end,
+                        },
+                    ));
+                }
                 if close && final0 != final1 {
                     let i = usize::from(final0);
                     guess = *get(&params, i)?;
@@ -1362,6 +1395,13 @@ impl Recovery<'_> {
             // where the two offsets have the same normal. As for a piece that
             // keeps its round, its surface and centre line stay whole:
             // `TrimRailCurves` trims only the rails.
+            // The first segment after the split to get here takes the marker,
+            // last or not. One before the last met a side edge: it split the
+            // piece again, cliffed it, or split its rails where one leaves its
+            // face, for the next segment to cliff or roll over. The piece no
+            // longer runs on the round's trace to the far end and is finished
+            // as without a grid start: a marker kept to the last would put the
+            // round back over a cliffed piece.
             let grid_centre = grid_start.take();
             if grid_centre.is_some()
                 && last
