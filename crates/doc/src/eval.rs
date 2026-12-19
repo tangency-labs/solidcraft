@@ -16900,20 +16900,23 @@ type NearFace = (f64, usize, u32, Vec3);
 
 /// One face of [`faces_near`] as [`faces_through`] gives it: the distance, the outward normal
 /// (the surface's own normal for planes, cylinders, spheres, cones and tori, turned the way the
-/// face looks out of its body; the nearest mesh facet's otherwise) and, for a plane, how far `p`
-/// is from the plane itself. Classifying the surface is the costly part, so callers that stop at
-/// the first face that answers them ask for no more than that.
-fn face_through(st: &ModelState, p: Vec3, (d, body, f, facet): NearFace) -> (f64, Vec3, Option<f64>) {
+/// face looks out of its body; the nearest mesh facet's otherwise), how far `p` is from the
+/// surface itself (planes, cylinders, spheres and tori) and whether that surface is curved.
+/// Classifying the surface is the costly part, so callers that stop at the first face that answers
+/// them ask for no more than that.
+fn face_through(st: &ModelState, p: Vec3, (d, body, f, facet): NearFace) -> (f64, Vec3, Option<f64>, bool) {
     #[cfg(test)]
     cost_tests::count(|c| c.surfaces += 1);
     let exact = st.bodies.get(body).and_then(|b| kernel::face_surface(&b.body, f as usize));
+    let curved = !matches!(exact, Some(kernel::FaceSurface::Plane { .. }));
     let (exact, off) = match exact {
         Some(kernel::FaceSurface::Plane { normal, point }) => (Some(*normal), Some((p - point).dot(normal).abs())),
-        Some(kernel::FaceSurface::Cylinder { origin, axis, .. }) => {
+        Some(kernel::FaceSurface::Cylinder { origin, axis, radius }) => {
             let v = p - origin;
-            ((v - axis * v.dot(axis)).normalized(), None)
+            let radial = v - axis * v.dot(axis);
+            (radial.normalized(), Some((radial.len() - radius).abs()))
         }
-        Some(kernel::FaceSurface::Sphere { center, .. }) => ((p - center).normalized(), None),
+        Some(kernel::FaceSurface::Sphere { center, radius }) => ((p - center).normalized(), Some(((p - center).len() - radius).abs())),
         // Square to the line through the apex, not the nearest facet's normal (#10698).
         Some(kernel::FaceSurface::Cone { apex, axis, half_angle }) => {
             let v = p - apex;
@@ -16921,10 +16924,10 @@ fn face_through(st: &ModelState, p: Vec3, (d, body, f, facet): NearFace) -> (f64
             (out.and_then(|u| (u * half_angle.det_cos() - axis * half_angle.det_sin()).normalized()), None)
         }
         // Away from the nearest point of the ring the tube goes round.
-        Some(kernel::FaceSurface::Torus { center, axis, major, .. }) => {
+        Some(kernel::FaceSurface::Torus { center, axis, major, minor }) => {
             let v = p - center;
             let ring = (v - axis * v.dot(axis)).normalized().map(|u| center + u * major);
-            (ring.and_then(|q| (p - q).normalized()), None)
+            (ring.and_then(|q| (p - q).normalized()), ring.map(|q| ((p - q).len() - minor).abs()))
         }
         _ => (None, None),
     };
@@ -16933,7 +16936,7 @@ fn face_through(st: &ModelState, p: Vec3, (d, body, f, facet): NearFace) -> (f64
         Some(n) => n,
         None => facet,
     };
-    (d, n, off)
+    (d, n, off, curved)
 }
 
 /// The faces near `p` a hole placed there goes by (as [`faces_near`]): those of the bodies in
@@ -16964,16 +16967,22 @@ pub fn hole_direction_at(st: &ModelState, p: Vec3, scope: &[String]) -> Option<V
     let near = hole_faces_near(st, p, f64::INFINITY, size * 1e-4, scope);
     let mut faces = near.iter().map(|c| face_through(st, p, *c));
     let first = faces.next();
-    if let Some((d, n, _)) = first
+    if let Some((d, n, _, _)) = first
         && d <= size * 1e-4
     {
         return Some(-n);
     }
-    if let Some((_, n, _)) = first.into_iter().chain(faces).find(|(_, _, off)| off.is_some_and(|o| o <= size * 1e-4)) {
+    // A point on a plane's surface counts wherever it is on it. One on a curved surface counts
+    // where it is near that face's mesh: the mesh passes inside the surface, so a point on a
+    // round wall is a chord's depth from it, not on it, and must not give way to the plane of
+    // a face it happens to lie in (the end of a partial revolve at the wall's middle).
+    let reach = st.bodies.iter().map(crate::appearance::pick_tolerance).fold(CURVED_FACE_BAND, f64::max);
+    if let Some((_, n, _, _)) =
+        first.into_iter().chain(faces).find(|(d, _, off, curved)| off.is_some_and(|o| o <= size * 1e-4) && (!*curved || *d <= reach))
+    {
         return Some(-n);
     }
-    let reach = st.bodies.iter().map(crate::appearance::pick_tolerance).fold(CURVED_FACE_BAND, f64::max);
-    first.filter(|(d, _, _)| *d <= reach).map(|(_, n, _)| -n)
+    first.filter(|(d, _, _, _)| *d <= reach).map(|(_, n, _, _)| -n)
 }
 
 /// Whether a hole mirrors a direction that leaves its face: only a design saved before an
