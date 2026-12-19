@@ -2209,34 +2209,30 @@ impl Growth<'_> {
         solvers: &mut S,
         scale: f64,
     ) -> Result<bool> {
-        match self.place(pseudo, corner, solvers, scale)? {
-            Some(ends) => {
-                let fit = if (0..self.planes.planes.len())
-                    .any(|f| uses_cylindrical_chord(self.planes, f))
-                {
-                    match springs_on_faces(
-                        self.k,
-                        self.target,
-                        pseudo,
-                        corner,
-                        self.planes,
-                        self.tol,
-                    )? {
-                        Springs::Clear(fit) => fit,
-                        // Growth brackets the curvature limit on the supports. Its
-                        // upper trial can lie outside the trim, even when the least
-                        // certifying setback fits. The selected setback is checked
-                        // against the trims before its fill is built.
-                        Springs::Unmade | Springs::Leave | Springs::Holds => {
-                            FittedSprings::default()
-                        }
-                    }
-                } else {
-                    FittedSprings::default()
-                };
-                trial_certifies(self.k, &self.planes.planes, self.tol, &ends, &fit.lifts)
-            }
-            None => Ok(false),
+        let Some(ends) = self.place(pseudo, corner, solvers, scale)? else {
+            return Ok(false);
+        };
+        let Some(fit) = self.cylindrical_springs(pseudo, corner)? else {
+            return Ok(false);
+        };
+        trial_certifies(self.k, &self.planes.planes, self.tol, &ends, &fit.lifts)
+    }
+
+    fn adjusts_cylindrical_springs(&self) -> bool {
+        (0..self.planes.planes.len()).any(|f| uses_cylindrical_chord(self.planes, f))
+    }
+
+    fn cylindrical_springs(
+        &self,
+        pseudo: &FilletBrep,
+        corner: &FilletCorner,
+    ) -> Result<Option<FittedSprings>> {
+        if !self.adjusts_cylindrical_springs() {
+            return Ok(Some(FittedSprings::default()));
+        }
+        match springs_on_faces(self.k, self.target, pseudo, corner, self.planes, self.tol)? {
+            Springs::Clear(fit) => Ok(Some(fit)),
+            _ => Ok(None),
         }
     }
 }
@@ -2318,7 +2314,33 @@ fn grow_curved<S: SetbackSolvers>(
             Some(done) => done?,
             None => growth.trial(pseudo, corner, solvers, 1.001)?,
         };
-    if !next && !growth.trial(pseudo, corner, solvers, 2.0)? {
+    let top = (hi_scale * 1000.0) as i32;
+    let mut trim_top = top;
+    if growth.adjusts_cylindrical_springs() {
+        // Bracket the trim limit first so the upper curvature trial uses a
+        // proved spring too. The starting setback passed the trim check.
+        let mut off = |i| -> Result<bool> {
+            Ok(growth
+                .place(pseudo, corner, solvers, f64::from(i) / 1000.0)?
+                .is_none()
+                || growth.cylindrical_springs(pseudo, corner)?.is_none())
+        };
+        if off(top)? {
+            trim_top = bisect_thousandths(1000, top, &mut off)? - 1;
+        }
+    }
+    let trial_scale = if trim_top == top {
+        2.0
+    } else {
+        f64::from(trim_top) / 1000.0
+    };
+    if !next && (trim_top <= 1000 || !growth.trial(pseudo, corner, solvers, trial_scale)?) {
+        if trim_top < top {
+            return Ok(Err(SetbackRefusal::no_room(
+                "Fillet Error: no setback fill is certified within the spring curve's trim limit",
+                Some(0.0),
+            )));
+        }
         if let Some(reach) = growth.rail_bound {
             let why = if let Some(a) = asked {
                 format!(
@@ -2361,11 +2383,10 @@ fn grow_curved<S: SetbackSolvers>(
     // certifying scale on the grid of thousandths whose neighbour below fails, by bisection
     // from 1 (the fill at the setbacks themselves, refused) and 2. Each trial holds every
     // setback at its `most`, so a scale past the rails' reach tries the fill at that reach.
-    let top = (hi_scale * 1000.0) as i32;
     let hi = if next {
         1001
     } else {
-        bisect_thousandths(1000, top, |i| {
+        bisect_thousandths(1000, trim_top, |i| {
             growth.trial(pseudo, corner, solvers, f64::from(i) / 1000.0)
         })?
     };
