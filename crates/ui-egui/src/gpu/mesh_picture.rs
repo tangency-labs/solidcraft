@@ -374,7 +374,7 @@ mod tests {
         ];
         let clip = egui::Rect::EVERYTHING;
         let mut tessellator = egui::epaint::Tessellator::new(ppp, egui::epaint::TessellationOptions::default(), [1, 1], Vec::new());
-        let clipped = shapes.into_iter().map(|shape| egui::epaint::ClippedShape { clip_rect: clip, shape }).collect();
+        let clipped = shapes.into_iter().map(|shape| egui::epaint::ClippedShape::new(clip, shape)).collect();
         tessellator
             .tessellate_shapes(clipped)
             .into_iter()
