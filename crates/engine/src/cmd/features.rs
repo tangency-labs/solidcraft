@@ -3279,9 +3279,11 @@ fn prim_box_body(s: &mut Session, p: &Value) -> Result<Value> {
             (s.doc.eval_point(c), s.doc.eval_point(m), built_length(s, &l), built_length(s, &w), built_length(s, &h))
         && {
             let off = c + Vec3::new(l, w, h) * 0.5 - m;
-            // The middle may differ by 1e-4 of the box's size (the sketch's own point tolerance
-            // scaled by it), so a centre given to four decimals still places the same box.
-            off.x.abs().max(off.y.abs()).max(off.z.abs()) > 1e-4 * l.abs().max(w.abs()).max(h.abs()).max(1e-9)
+            // The middle may differ by 1e-4 of the box's size along each axis (the sketch's own
+            // point tolerance scaled by it), so a centre given to four decimals still places the
+            // same box, and a long side's tolerance does not hide a displacement across a thin one.
+            let beyond = |off: f64, side: f64| off.abs() > 1e-4 * side.abs().max(1e-9);
+            beyond(off.x, l) || beyond(off.y, w) || beyond(off.z, h)
         }
     {
         return Err(bad(
