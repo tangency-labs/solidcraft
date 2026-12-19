@@ -5160,7 +5160,9 @@ mod tests {
     /// the first frame of the same design, which builds them. `every_chip`: each feature has its
     /// own chip (no run folds), in the design's order.
     fn assert_a_warm_frame_matches_the_first(h: &mut Harness, every_chip: bool, what: &str) {
-        h.frames(2);
+        // Let the visible scrollbar finish animating before comparing the two frames.
+        let settle = (h.ctx.global_style().animation_time * 60.0).ceil() as usize + 2;
+        h.frames(settle.max(2));
         let bar = |h: &Harness| {
             let card = h.app.shell.history.expect("the History bar is shown");
             let shapes: Vec<egui::epaint::ClippedShape> =

@@ -1722,6 +1722,9 @@ macro_rules! preference_settings {
         ui_kit::checkbox($ui, solidcraft_ui_text::tr_label($label), &mut $app.preferences.$field)
             $(.backing_on_hover_text(solidcraft_ui_text::tr_label($help)))?
     };
+    (@control $app:ident, $ui:ident, $field:ident, check_label_help($label:literal, $help:literal)) => {
+        ui_kit::checkbox($ui, solidcraft_ui_text::tr_label($label), &mut $app.preferences.$field).backing_on_hover_text(tr!($app, $help))
+    };
     (@control $app:ident, $ui:ident, $field:ident, check_tr($label:literal)) => {
         ui_kit::checkbox($ui, tr!($label), &mut $app.preferences.$field)
     };
@@ -2362,7 +2365,7 @@ fn follow_row(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui.horizontal_wrapped(|ui| {
         ui.add_enabled_ui(FOLLOW_AVAILABLE, |ui| {
             let mut on = !path.is_empty();
-            let check = ui_kit::checkbox(ui, tr!(app, "prefs.theme_follow"), &mut on);
+            let check = ui_kit::checkbox(ui, tr!(app, "prefs.theme_follow"), &mut on).backing_on_hover_text(tr!(app, "prefs.theme_follow_note"));
             crate::scenario::publish_target("prefs:theme_follow_toggle", check.rect);
             if check.changed() {
                 if on {
@@ -16795,6 +16798,139 @@ mod settings_search_tests {
                 let target = crate::scenario::rect_of(handle).unwrap();
                 assert!(page.contains_rect(target), "{query} reveals the real control: page={page:?}, target={target:?}");
             }
+        }
+    }
+
+    /// The settings of each Preferences page that have no help yet: `(page, row or control name)`.
+    /// A checkbox is never listed. The list only shrinks: give a row its help (`settings_row_help`,
+    /// or a tooltip on its control) and take it out (#32429).
+    const ROWS_WITHOUT_HELP: &[(usize, &str)] = &[
+        (0, "Interface language"),
+        (0, "On startup"),
+        (0, "Profile name"),
+        (1, "(no name)"),
+        (1, "Accent"),
+        (1, "Click to edit color"),
+        (1, "Font"),
+        (1, "Hover edge width"),
+        (1, "Interface scale"),
+        (3, "Field of view"),
+        (3, "Ground shadow style"),
+        (3, "Joint symbols"),
+        (3, "Visual style"),
+        (4, "Angle decimals"),
+        (4, "Length decimals"),
+        (4, "Mass decimals"),
+        (4, "Origin plane size"),
+        (4, "Sheet color"),
+        (4, "Sheets section"),
+        (4, "Template for new assembly drawings"),
+        (4, "Template for new part drawings"),
+        (4, "True size calibration"),
+        (4, "Weld symbol standard"),
+        (6, "Constraint glyph size"),
+        (6, "Dimension color"),
+        (6, "Dimension text size"),
+        (6, "Largest sketch"),
+        (7, "(no name)"),
+        (7, "Far-axis step"),
+        (8, "Animation speed"),
+        (8, "Arcball sensitivity"),
+        (8, "Home and Fit size"),
+        (8, "Left drag"),
+        (8, "Middle drag"),
+        (8, "Mouse wheel zoom speed"),
+        (8, "Right drag"),
+        (8, "Side button (back) drag"),
+        (8, "Side button (forward) drag"),
+        (9, "Axis 1"),
+        (9, "Axis 2"),
+        (9, "Axis 3"),
+        (9, "Axis 4"),
+        (9, "Axis 5"),
+        (9, "Axis 6"),
+        (9, "Overall speed"),
+        (9, "Port"),
+        (9, "Position"),
+        (10, "Slot 1"),
+        (10, "Slot 2"),
+        (10, "Slot 3"),
+        (10, "Slot 4"),
+        (10, "Slot 5"),
+        (10, "Slot 6"),
+        (10, "Slot 7"),
+        (11, "Ctrl + modifiers"),
+        (11, "Filter commands or keys"),
+        (11, "SolidCraft (default)"),
+        (12, "Changes per message"),
+        (12, "Speed"),
+        (13, "Max plugin fuel"),
+        (13, "Max plugin guest time (ms)"),
+        (13, "Max plugin host calls"),
+        (13, "Max plugin memory (MiB)"),
+        (13, "Search plugins"),
+    ];
+
+    /// Every setting on every Preferences page has help: a tooltip on its control, or the help
+    /// icon beside its row's label. Two Design checkboxes had none in v0.64.0, and a new setting
+    /// could be added without one (#32429).
+    #[test]
+    fn every_preferences_setting_has_a_tooltip() {
+        use egui::accesskit::Role;
+        let mut missing = std::collections::BTreeSet::new();
+        for page in crate::prefs::PAGE_GENERAL..=crate::prefs::PAGE_PRIVACY {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.call("ui.resize", serde_json::json!({"width":1600,"height":9000}));
+            h.app.preferences.language = "en".into();
+            // The plugin limits are folded away by default: unfolded, their fields are read too.
+            h.app.preferences.plugin_limits_expanded = true;
+            crate::prefs::open_at(&mut h.app, page);
+            h.frames(6);
+            let body = crate::scenario::rect_of("prefs:page_body").unwrap();
+            let helped: Vec<String> =
+                solidcraft_ui_registry::rects("dialog:row_help:").into_iter().map(|(name, _)| name["dialog:row_help:".len()..].to_owned()).collect();
+            let rows = solidcraft_ui_registry::rects("dialog:row:");
+            let tree = h.output.accesskit_update.as_ref().unwrap();
+            let mut settings = 0;
+            for (_, node) in &tree.nodes {
+                let role = node.role();
+                if !matches!(
+                    role,
+                    Role::CheckBox | Role::Slider | Role::ComboBox | Role::SpinButton | Role::TextInput | Role::RadioButton | Role::ColorWell
+                ) {
+                    continue;
+                }
+                let Some(bounds) = node.bounds() else { continue };
+                let centre = egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+                // The page's own controls: below the search field, inside the page's column.
+                if centre.y < body.top() || !body.x_range().contains(centre.x) {
+                    continue;
+                }
+                settings += 1;
+                let row =
+                    rows.iter().find(|(_, rect)| rect.contains(centre)).map(|(name, _)| &name["dialog:row:".len()..]).filter(|name| !name.is_empty());
+                if node.description().is_some() || row.is_some_and(|row| helped.iter().any(|name| name == row)) {
+                    continue;
+                }
+                let name = match (role, row) {
+                    (Role::CheckBox, _) | (_, None) => node.label().unwrap_or("(no name)"),
+                    (_, Some(row)) => row,
+                };
+                assert!(role != Role::CheckBox || node.label().is_none(), "page {page}: the checkbox \"{name}\" has no tooltip");
+                missing.insert((page, name.to_owned()));
+            }
+            // A build without usage statistics has only a note on the Privacy page.
+            let none_expected = page == crate::prefs::PAGE_PRIVACY && !cfg!(feature = "usage-stats");
+            assert!(settings > 0 || none_expected, "page {page} drew no settings");
+        }
+        let listed: std::collections::BTreeSet<(usize, String)> = ROWS_WITHOUT_HELP.iter().map(|(page, name)| (*page, (*name).to_owned())).collect();
+        let new: Vec<_> = missing.difference(&listed).collect();
+        assert!(new.is_empty(), "these settings have no tooltip and no help icon (page, name): {new:?}");
+        // What a page shows can differ between systems, so the list is held to the truth on one.
+        if cfg!(target_os = "linux") {
+            let stale: Vec<_> = listed.difference(&missing).collect();
+            assert!(stale.is_empty(), "these have help now; take them out of ROWS_WITHOUT_HELP: {stale:?}");
         }
     }
 

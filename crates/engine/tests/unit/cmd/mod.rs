@@ -262,6 +262,11 @@ pub(crate) mod sketch_ends {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod sketch_helix {
+    #[path = "sketch_helix_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod sketch_links {
     #[path = "sketch_placed_link_tests.rs"]
     mod placed_tests;
