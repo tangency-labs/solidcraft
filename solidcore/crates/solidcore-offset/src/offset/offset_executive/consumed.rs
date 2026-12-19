@@ -387,9 +387,16 @@ fn candidates(k: &Kernel, b: &mut Brep, open: &[FaceId], t: f64) -> Result<Vec<C
         }
         let Some(a) = plane(b, seed)? else { continue };
         for &persistent in &faces {
-            if seed == persistent || open.contains(&persistent) {
+            if seed == persistent {
                 continue;
             }
+            // Not upstream (SCX catalogue 17, #34025): an open face can be the opposing wall.
+            // It does not move, so the seed's inset alone meets it: only where that inset
+            // lands on it, the gap the wall's thickness within the tolerance. There the
+            // offset leaves a cavity of no width, and the protrusion is consumed. A gap
+            // short of the wall (the inset passes the open plane) or past it is left to the
+            // ordinary offset, as before.
+            let opening = open.contains(&persistent);
             let Some(p) = plane(b, persistent)? else {
                 continue;
             };
@@ -406,7 +413,12 @@ fn candidates(k: &Kernel, b: &mut Brep, open: &[FaceId], t: f64) -> Result<Vec<C
             // Independently intersected planes can differ by rounding at the
             // collapse event. Resolve their separation at the B-rep's tolerance.
             let rounding = gamma(32) * (magnitude + 2.0 * t);
-            if !(gap > b.tolerance() && gap <= 2.0 * t + b.tolerance() + rounding) {
+            let meets = if opening {
+                (gap - t).abs() <= b.tolerance() + rounding
+            } else {
+                gap > b.tolerance() && gap <= 2.0 * t + b.tolerance() + rounding
+            };
+            if !meets {
                 continue;
             }
             if !in_slab(k, b, seed, p, gap)? {
@@ -619,8 +631,11 @@ pub(super) fn regularize(
         for &f in &consumed {
             for e in face4::edges(&source, f, None, false, None)? {
                 for next in edge::faces(&source, e, None)? {
+                    // an opening that is the opposing wall itself is cut at the shoulder
+                    // with the protrusion and found again by its plane (SCX catalogue 17)
+                    let other_opening = openings.contains(&next) && !persistent.contains(&next);
                     if !consumed.contains(&next)
-                        && (openings.contains(&next) || plane(&source, next)?.is_none())
+                        && (other_opening || plane(&source, next)?.is_none())
                     {
                         planar_boundary = false;
                     }
