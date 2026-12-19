@@ -472,7 +472,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::SurfaceExtend { body, edges, distance, mode, angle, up_to, neighbours, stays_surface, extend_target } => {
+        FeatureKind::SurfaceExtend { body, edges, distance, mode, angle, up_to, neighbours, stays_surface, extend_target, picks_on_bodies } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let mode = match mode {
@@ -490,56 +490,92 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if *extend_target && !matches!(up_to, Some(crate::ExtendTo::Body(_))) {
                 return Err(DocError::Invalid("only an extension up to a whole body grows the body it extends up to".into()));
             }
-            // A body or face to stop at is used where it is shown, as Trim's cutting body is: the
-            // model as seen from this feature's component (a body is kept in its own frame). The
-            // sheet is read in that frame too, and the extended sheet put back in its own.
-            let placed_target = matches!(up_to, Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Face(_)));
-            let tst = if placed_target { crate::eval::state_in_frame(doc, st, f.component)? } else { std::borrow::Cow::Borrowed(&*st) };
-            // The matrix that takes a body from where it is shown (in this feature's component
-            // frame) back to its own frame; none where the two are the same.
-            let back_into_own = |b: &ModelBody| -> Result<Option<_>> {
+            // The sheet is extended in its own frame, where its edges are picked (#32918), so the
+            // picks follow it when its part moves and the source keeps its net bit for bit. A body
+            // or face it extends up to is read where it is shown from the sheet: moved into the
+            // sheet's frame, as a mutual trim's other surface is (`shown_from`), its face picked on
+            // it there. A plane given by its place is already in the sheet's frame, as Trim's
+            // cutting plane is; one the design names is found in the feature's component and taken
+            // into the sheet's frame.
+            let sheet = &mb.body;
+            // What is kept in the frame of the feature's component is taken from there into the
+            // frame of body `b`, so the design reads it where it was given. The matrix that does
+            // it; none where the two frames are one.
+            let from_feature = |b: &ModelBody| -> Result<Option<crate::Mat>> {
                 let frame = doc.component_transform(f.component);
                 let inverse =
                     crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
-                let moved = crate::eval::body_frame_in(doc, f.component, &frame, &inverse, &[], b);
-                Ok(crate::mat_inverse(&moved).filter(|_| !crate::is_identity(&moved)))
+                let placed = crate::eval::body_frame_in(doc, f.component, &frame, &inverse, &[], b);
+                if crate::is_identity(&placed) {
+                    return Ok(None);
+                }
+                crate::mat_inverse(&placed).map(Some).ok_or_else(|| DocError::Invalid(format!("body `{}`'s placement cannot be inverted", b.name)))
             };
-            let (sheet, back) = match tst.body(body).filter(|_| placed_target) {
-                Some(shown) => (shown.body.clone(), back_into_own(&mb)?),
-                None => (mb.body.clone(), None),
+            // Saved before #32918, every point is kept in the frame of the feature's component.
+            let saved_in = |b: &ModelBody| -> Result<Option<crate::Mat>> { if *picks_on_bodies { Ok(None) } else { from_feature(b) } };
+            let into_sheet = saved_in(&mb)?;
+            let edges: Vec<Vec3> = match into_sheet {
+                Some(m) => edges.iter().map(|p| crate::apply_point(&m, p.0)).collect(),
+                None => crate::plain(edges),
+            };
+            let target = |name: &str| -> Result<(ModelBody, ModelBody, Option<crate::Mat>)> {
+                let own = st.body(name).cloned().ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
+                let placed = shown_from(doc, &mb, &own, false)?;
+                let shown = match &placed {
+                    Some(m) => st.body_in_frame(&own, m)?,
+                    None => own.clone(),
+                };
+                Ok((own, shown, placed))
             };
             let out = match up_to {
                 None => {
                     let d = val(vals, distance, Kind::Length)?;
-                    let (out, notes) = kernel::extend_surface_noted(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::Distance(d)))?;
+                    let (out, notes) = kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::Distance(d)))?;
                     // Never silent: an edge whose distance is met at its side's middle only.
                     for said in notes.iter().filter_map(|n| middle_only(n, d)) {
                         super::append_warning(warning, said);
                     }
                     out
                 }
-                Some(crate::ExtendTo::Bounds) => kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::Bounds))?,
-                Some(crate::ExtendTo::EachOther) => kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::EachOther))?,
+                Some(crate::ExtendTo::Bounds) => kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::Bounds))?,
+                Some(crate::ExtendTo::EachOther) => kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::EachOther))?,
                 Some(crate::ExtendTo::Plane(plane)) => {
-                    let tool = kernel::SplitTool::Plane(doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?);
-                    kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::UpTo(&tool)))?
+                    // A plane given by its place is kept in the sheet's frame; one the design
+                    // names (a construction plane, an origin plane, a datum: [`crate::PlaneRef::found_in_component`])
+                    // is found again in the feature's component, so it follows its edits, and
+                    // taken from there into the sheet's frame.
+                    let into_sheet = if plane.found_in_component() { from_feature(&mb)? } else { into_sheet };
+                    // A construction plane of another component is resolved where its own
+                    // component places it, then read in the feature's (the saved name kept).
+                    let named = crate::eval::construction_planes_in_frame(doc, st, f.component, plane)?;
+                    let plane = doc.resolve_plane_in(vals, &named, 0, f.component, Some(st))?;
+                    let plane = match into_sheet {
+                        Some(m) => crate::map_plane(&m, &plane)
+                            .ok_or_else(|| DocError::Invalid("the plane cannot be taken into the sheet's frame".into()))?,
+                        None => plane,
+                    };
+                    let tool = kernel::SplitTool::Plane(plane);
+                    kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::UpTo(&tool)))?
                 }
-                Some(crate::ExtendTo::Body(target)) => {
-                    if target == body {
+                Some(crate::ExtendTo::Body(name)) => {
+                    if name == body {
                         return Err(DocError::Invalid("a surface can't extend up to itself".into()));
                     }
-                    let tb = tst.body(target).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
+                    let (own, shown, placed) = target(name)?;
                     if *extend_target {
                         // The target's faces the extension stops on grow to meet it (#31077): the
-                        // target is changed in place, under its name. It is read where it is shown
-                        // and the grown body goes back into its own frame.
-                        let j = st.bodies.iter().position(|b| &b.name == target).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
-                        let Some(own) = st.bodies.get(j).cloned() else { return Err(DocError::Invalid("body".into())) };
-                        let limit = at(kernel::ExtendLimit::UpToBody(&tb.body));
-                        let (out, grown) = kernel::extend_surface_growing_target(&sheet, &crate::plain(edges), &limit)?;
+                        // target is changed in place, under its name, and the grown body goes back
+                        // into its own frame.
+                        let j = st.bodies.iter().position(|b| &b.name == name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
+                        let limit = at(kernel::ExtendLimit::UpToBody(&shown.body));
+                        let (out, grown) = kernel::extend_surface_growing_target(sheet, &edges, &limit)?;
                         if let Some(grown) = grown {
-                            let grown = match back_into_own(&own)? {
-                                Some(back) => kernel::transform_matrix(&grown, back)?,
+                            let grown = match placed {
+                                Some(m) => {
+                                    let back = crate::mat_inverse(&m)
+                                        .ok_or_else(|| DocError::Invalid(format!("body `{name}`'s placement cannot be inverted")))?;
+                                    kernel::transform_matrix(&grown, back)?
+                                }
                                 None => grown,
                             };
                             if let Some(slot) = st.bodies.get_mut(j) {
@@ -548,20 +584,28 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         }
                         out
                     } else {
-                        kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::UpToBody(&tb.body)))?
+                        kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::UpToBody(&shown.body)))?
                     }
                 }
                 Some(crate::ExtendTo::Face(t)) => {
-                    let tb = tst.body(&t.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", t.body)))?;
-                    let face = crate::appearance::face_index_at(tb, t.point.0)
+                    let (own, shown, placed) = target(&t.body)?;
+                    // The face is picked on the target as it is cut with, moved into the sheet's
+                    // frame, at its point taken there from the target's own frame: a move that
+                    // builds the body again (a blend's or sweep's surface turned) may number its
+                    // faces differently.
+                    let point = match saved_in(&own)? {
+                        Some(m) => crate::apply_point(&m, t.point.0),
+                        None => t.point.0,
+                    };
+                    let point = match placed {
+                        Some(m) => crate::apply_point(&m, point),
+                        None => point,
+                    };
+                    let face = crate::appearance::face_index_at(&shown, point)
                         .ok_or_else(|| DocError::Invalid(format!("no face of `{}` at the target point", t.body)))?;
-                    let tool = kernel::SplitTool::Face { body: &tb.body, face };
-                    kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::UpTo(&tool)))?
+                    let tool = kernel::SplitTool::Face { body: &shown.body, face };
+                    kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::UpTo(&tool)))?
                 }
-            };
-            let out = match back {
-                Some(back) => kernel::transform_matrix(&out, back)?,
-                None => out,
             };
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = ModelBody { sheet: mb.sheet || *stays_surface, ..ModelBody::new(mb.name, out, mb.feature) };

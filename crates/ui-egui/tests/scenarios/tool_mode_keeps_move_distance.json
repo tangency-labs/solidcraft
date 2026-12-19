@@ -1,0 +1,18 @@
+[
+ {"note": "Owner, 2026-12-17: changing a tool's mode keeps the value typed. Move: an X Distance typed at Translate stays in Free Move's X Distance row instead of going to 0, and OK moves the box by it."},
+ {"call": "engine.execute", "params": {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "body_name": "Block"}}},
+ {"call": "ui.view", "params": {"view": "iso"}},
+ {"start": "solid.move"},
+ {"click": {"world": [5, 5, 10]}},
+ {"expect": {"dialog": "Move"}},
+ {"click": {"handle": "dialog:Move Type"}},
+ {"click": {"handle": "dialog:Move Type:Translate"}},
+ {"click": {"handle": "dialog:X Distance"}},
+ {"key": "A", "cmd": true},
+ {"text": "12"},
+ {"click": {"handle": "dialog:Move Type"}},
+ {"click": {"handle": "dialog:Move Type:Free Move"}},
+ {"expect": {"dialog": "x: \"12\""}},
+ {"click": {"handle": "dialog:OK"}},
+ {"expect": {"dialog": null, "errors": 0, "bbox": {"body": "Block", "min": [12, 0, 0], "max": [22, 10, 10]}}}
+]
