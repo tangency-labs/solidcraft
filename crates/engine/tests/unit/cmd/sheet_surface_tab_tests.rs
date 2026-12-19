@@ -464,3 +464,61 @@ fn a_tab_in_the_hollow_of_a_bend_builds_and_one_into_its_metal_is_refused() {
     assert!(contains(&s, [99.2, 5.5, 5.5]));
     assert_eq!(flat(&mut s)["outline"].as_array().map(Vec::len), Some(1));
 }
+
+/// Regression for #34870: a 45-degree edge flange and a 90-degree edge flange meet at a closed
+/// corner (`JointKind::Rip`). A tab on the flat of the 45-degree flange (20 mm clear of its bend)
+/// carrying the flange out to x = 0 across the closed-corner rip edge must build instead of being
+/// refused as reaching into a bend (`TAB_IN_BEND`), while a tab that extends into the 90-degree
+/// flange's metal must still be refused as overlapping (`TAB_OVERLAPS`).
+#[test]
+fn a_tab_extending_a_flange_across_a_closed_corner_rip_builds() {
+    let mut s = crate::session();
+    run(
+        &mut s,
+        "sheet.manage_rules",
+        json!({"name": "S25", "thickness": "2.5 mm", "bend_radius": "2.5 mm", "k_factor": 0.44, "gap": "0.2 mm", "corner_relief_shape": "round", "corner_relief": "8 mm", "active": true}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [200, 100]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "flip": true}));
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type": "edge", "edges": [[100, 0, 0]], "height": "42.43 mm", "angle": "45 deg", "position": "inside", "flip": true, "name": "Diagonal"}),
+    );
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type": "edge", "edges": [[0, 50, 0]], "height": "30 mm", "angle": "90 deg", "position": "inside", "flip": true, "name": "End"}),
+    );
+    let before = volume(&mut s);
+    let diag_plane =
+        json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, -std::f64::consts::FRAC_1_SQRT_2, -std::f64::consts::FRAC_1_SQRT_2]});
+
+    // Control 1: a tab that actually reaches into the 45-degree flange's bend is still refused.
+    run(&mut s, "sketch.create", json!({"plane": diag_plane, "name": "IntoBend"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, -2], "p1": [30, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    refused(&mut s, json!({"sketch": "IntoBend"}), solidcraft_doc::sheet::TAB_IN_BEND);
+
+    // Control 2: a rectangle wholly inside the existing 45-degree flange adds no material.
+    run(&mut s, "sketch.create", json!({"plane": diag_plane, "name": "Inside"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [2.7, 20], "p1": [4, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    refused(&mut s, json!({"sketch": "Inside"}), solidcraft_doc::sheet::TAB_ADDS_NOTHING);
+
+    // Main case (#34870): carrying the 45-degree flange across the closed-corner rip edge to x = 0
+    // at y = 20..30 (20 mm clear of the bend) builds and adds `width * 10 * 2.5` mm^3, where
+    // `width = 2.5 + 0.2 / sqrt(2)` is the exact rip setback from x = 0.
+    run(&mut s, "sketch.create", json!({"plane": diag_plane, "name": "T"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 20], "p1": [3, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let r = run(&mut s, "sheet.tab", json!({"sketch": "T"}));
+    assert_eq!(r["changed_bodies"], json!(["Body1"]));
+    let expected_added = (2.5 + 0.2 * std::f64::consts::FRAC_1_SQRT_2) * 10.0 * 2.5;
+    let delta = volume(&mut s) - before;
+    assert!((delta - expected_added).abs() < 1e-2, "delta={delta:.6}, expected={expected_added:.6}");
+    solidcraft_kernel::check_kept(&s.model.state().body("Body1").unwrap().body).unwrap();
+    assert_eq!(flat(&mut s)["outline"].as_array().map(Vec::len), Some(1));
+}
