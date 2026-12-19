@@ -2229,6 +2229,59 @@ fn a_loft_between_holed_squares_keeps_a_straight_bore_wherever_its_circles_start
     }
 }
 
+/// A ruled loft between two circles of radius R = 5 about the z axis, at z = -5 and z = 5, the
+/// upper drawn from +y (a quarter turn on from the lower, drawn from +x). With
+/// `align_circle_seams` false each circle keeps its start, so the point P at angle θ below is
+/// joined straight to Q at θ + 90° above: a hyperboloid of one sheet. P and Q are square to each
+/// other and both R from the axis, so at height fraction t the ruling's point is R√((1-t)² + t²)
+/// from it, and the volume is ∫ π R² ((1-t)² + t²) · 10 dt over [0, 1] = 10 π R² · 2/3 =
+/// 500π/3, its waist R/√2 at z = 0. The default, which starts the upper circle where the lower
+/// one starts (tangency-labs/solidcraft#33724), gives the cylinder, 10 π R² = 250π.
+#[test]
+fn a_ruled_loft_between_circles_a_quarter_turn_apart_keeps_its_twist_when_asked() {
+    use solidcore_ops::sweep::{loft_with, LoftOptions};
+    rig_fixes();
+    let lower = || {
+        vec![circle(
+            [0.0, 0.0, -5.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            5.0,
+        )]
+    };
+    let upper = || {
+        vec![circle(
+            [0.0, 0.0, 5.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0],
+            5.0,
+        )]
+    };
+    let as_drawn = LoftOptions {
+        align_circle_seams: false,
+    };
+    let hyperboloid = 500.0 * PI / 3.0;
+    let b = loft_with(&[lower(), upper()], 1, true, as_drawn).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let v = b.volume(1e-9).unwrap();
+    assert!(
+        (v - hyperboloid).abs() <= 1e-6 * hyperboloid,
+        "the hyperboloid: {v} against {hyperboloid}"
+    );
+    let cylinder = 250.0 * PI;
+    for b in [
+        loft(&[lower(), upper()], 1, true).unwrap(),
+        loft_with(&[lower(), upper()], 1, true, LoftOptions::default()).unwrap(),
+    ] {
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let v = b.volume(1e-9).unwrap();
+        assert!(
+            (v - cylinder).abs() <= 1e-6 * cylinder,
+            "the default lines the circles up: {v} against {cylinder}"
+        );
+    }
+}
+
 /// An L chain, (-1, 0) to (0, 0) to (0, -1) on the plane through the origin with x = X and
 /// y = (0, `off`, 1) normalised, swept open along the straight spline through (0, 0, 0),
 /// (0, 0, 5) and (0, 0, 10). The first leg, square to the path, sweeps a band of area 10; the
@@ -2278,6 +2331,75 @@ fn a_sheet_sweep_with_a_leg_along_its_path_is_refused() {
     assert!(band.check(CheckLevel::All).unwrap().is_valid());
     let area = band.area(1e-9).unwrap();
     assert!((area - 10.0).abs() <= 1e-6, "{area}");
+}
+
+/// The path up the y axis 10, a half turn of radius 5 about (5, 10), down x = 10 to y = 5 - d,
+/// a quarter turn of radius 5 back to y = -d and along y = -d to x = -10: it comes back past its
+/// start, `d` below it. Its length is `30 + d + 7.5 pi`.
+fn back_loop(d: f64) -> Vec<Curve> {
+    vec![
+        line([0.0; 3], [0.0, 10.0, 0.0]),
+        Curve::Arc {
+            center: [5.0, 10.0, 0.0],
+            axis: [0.0, 0.0, -1.0],
+            reference: [-1.0, 0.0, 0.0],
+            radius: 5.0,
+            start: 0.0,
+            end: PI,
+        },
+        line([10.0, 10.0, 0.0], [10.0, 5.0 - d, 0.0]),
+        Curve::Arc {
+            center: [5.0, 5.0 - d, 0.0],
+            axis: [0.0, 0.0, -1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 5.0,
+            start: 0.0,
+            end: FRAC_PI_2,
+        },
+        line([5.0, -d, 0.0], [-10.0, -d, 0.0]),
+    ]
+}
+
+/// A disc of radius `r` at the origin swept along [`back_loop`] `d = 1.1 r`, capped. Square to
+/// the path the disc stays at y = 0, `d - r` clear of the returning tube, and the solid is the
+/// tube, `pi r^2 L`. Leaning 60 degrees (its normal (sin 60, cos 60, 0)) its point
+/// `r (cos 60, -sin 60, 0)` lies at y = -0.866 r, within `r` of the returning tube's axis: the
+/// start cap lies inside the tube and the walls cross, though the solid built passed its check
+/// (found by SCX's truth catalogue). Both sweeps refuse it now.
+#[test]
+fn a_leaning_disc_swept_into_its_own_return_is_refused() {
+    rig_fixes();
+    for r in [0.5, 1.0] {
+        let d = 1.1 * r;
+        let path = back_loop(d);
+        let square = vec![circle([0.0; 3], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], r)];
+        let (tube, _) =
+            curve_sweep(&square, &path, SweepFrame::Follow, true, Contract::Closed).unwrap();
+        let truth = PI * r * r * (30.0 + d + 7.5 * PI);
+        let v = tube.volume(1e-9).unwrap();
+        assert!(
+            (v - truth).abs() <= 1e-6 * truth,
+            "r {r}: {v} against {truth}"
+        );
+        // sin 60 and cos 60
+        let (s, c) = (0.866_025_403_784_438_6, 0.5);
+        let leaning = vec![circle([0.0; 3], [s, c, 0.0], [0.0, 0.0, 1.0], r)];
+        let refused = |got: Result<(), Error>, how: &str| match got {
+            Err(Error::Refused { operation, reason }) => {
+                assert_eq!(operation, "sweep", "{how} r {r}");
+                assert!(reason.contains("runs into itself"), "{how} r {r}: {reason}");
+            }
+            other => panic!("{how} r {r}: the crossing sweep must be refused, got {other:?}"),
+        };
+        refused(
+            curve_sweep(&leaning, &path, SweepFrame::Follow, true, Contract::Closed).map(|_| ()),
+            "curve_sweep",
+        );
+        refused(
+            sweep_placed(&leaning, &path, SweepFrame::Follow, true).map(|_| ()),
+            "sweep_placed",
+        );
+    }
 }
 
 /// A loft sheet needs two sections or more, of one count of curves, and a degree of 1 to 3.
@@ -5975,4 +6097,94 @@ fn loft_strip_without_area_finds_curves_on_one_line() {
     );
     let arc = || vec![arc5([1.0, 0.0, 0.0], 0.0, PI)];
     assert_eq!(loft_strip_without_area(&[arc(), arc()], 1, 1e-6), None);
+}
+
+use solidcore_ops::sweep::join_loft_piece_parts;
+
+/// Bézier pieces of different degrees, end to end, are one B-spline of the highest degree: a
+/// line from the origin to (10, 0, 0), then a quarter of the circle of radius 10 about
+/// (10, 10, 0) as a rational quadratic, give one quadratic through the line's middle and the
+/// quarter's end, its weights met at the joint.
+#[test]
+fn loft_piece_parts_of_different_degrees_join_into_one_curve() {
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let line = vec![[0.0, 0.0, 0.0, 1.0], [10.0, 0.0, 0.0, 1.0]];
+    // Homogeneous: the corner (20, 0, 0) of weight 1/√2.
+    let quarter = vec![
+        [10.0, 0.0, 0.0, 1.0],
+        [20.0 * w, 0.0, 0.0, w],
+        [20.0, 10.0, 0.0, 1.0],
+    ];
+    let Curve::Nurbs {
+        degree,
+        points,
+        knots,
+    } = join_loft_piece_parts(&[line, quarter]).unwrap()
+    else {
+        panic!("a NURBS curve")
+    };
+    assert_eq!(degree, 2);
+    assert_eq!(points.len(), 5);
+    assert_eq!(knots.len(), points.len() + degree + 1);
+    let at = |i: usize| [points[i][0], points[i][1], points[i][2]];
+    assert_eq!(at(0), [0.0, 0.0, 0.0]);
+    assert!(
+        (at(1)[0] - 5.0).abs() < 1e-12 && (points[1][3] - 1.0).abs() < 1e-12,
+        "{:?}",
+        points[1]
+    );
+    assert_eq!(at(2), [10.0, 0.0, 0.0]);
+    assert!(
+        (at(3)[0] - 20.0).abs() < 1e-12 && (points[3][3] - w).abs() < 1e-12,
+        "{:?}",
+        points[3]
+    );
+    assert_eq!(at(4), [20.0, 10.0, 0.0]);
+    assert!(join_loft_piece_parts(&[]).is_err());
+    assert!(join_loft_piece_parts(&[vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, -1.0]]]).is_err());
+    // A coordinate that is not a number, or infinite.
+    assert!(
+        join_loft_piece_parts(&[vec![[f64::NAN, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]]]).is_err()
+    );
+    assert!(
+        join_loft_piece_parts(&[vec![[0.0, f64::INFINITY, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]]])
+            .is_err()
+    );
+    // Weights that meet only when the second piece's are scaled past the range of the numbers.
+    let heavy = vec![[0.0, 0.0, 0.0, 1e200], [1e200, 0.0, 0.0, 1e200]];
+    let light = vec![[1.0, 0.0, 0.0, 1.0], [2e200, 0.0, 0.0, 1e200]];
+    assert!(join_loft_piece_parts(&[heavy, light]).is_err());
+    // A finite line alone comes back as it was.
+    let Curve::Nurbs { points, .. } =
+        join_loft_piece_parts(&[vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]]]).unwrap()
+    else {
+        panic!("a NURBS curve")
+    };
+    assert_eq!(points, vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]]);
+    // Three lines through (0,0,0), (1,0,0), (L,0,0), (L,1,0): the last spans a width of 1
+    // after the knot at L. At L = 1e17 that width is lost in rounding (L + 1 is L), leaving
+    // the last line no knot span, and the join is refused; at L = 1e9 every knot stands apart.
+    let lines = |l: f64| {
+        let p = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [l, 0.0, 0.0],
+            [l, 1.0, 0.0],
+        ];
+        (0..3)
+            .map(|i| {
+                vec![
+                    [p[i][0], p[i][1], p[i][2], 1.0],
+                    [p[i + 1][0], p[i + 1][1], p[i + 1][2], 1.0],
+                ]
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(join_loft_piece_parts(&lines(1e17)).is_err());
+    let Curve::Nurbs { knots, .. } = join_loft_piece_parts(&lines(1e9)).unwrap() else {
+        panic!("a NURBS curve")
+    };
+    let mut breaks = knots.clone();
+    breaks.dedup();
+    assert_eq!(breaks.len(), 4, "{knots:?}");
 }
