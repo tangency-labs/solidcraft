@@ -477,6 +477,23 @@ and a direction there). The build places the tool at its anchor in the folded bo
 same chart point on the same face in the flat body, and cuts it from both. It is stored once and
 placed twice, and neither placement is copied from the other.
 
+**Every tool cuts the same way, and finishing comes after Secondary Operations.** On a live
+sheet, whatever cuts into the body is shadowed through, whichever tool made the cut: a Fillet or
+Chamfer on a panel's top or bottom edge, a Split at a slant, a bevel left by any boolean. There is
+no per-tool refusal and no per-tool exception beyond the deliberate seats above. Shops unfold 3D
+models on the assumption that every wall is a normal cut with nothing interrupting the faces, and
+their unfolding software refuses a part that breaks it, or picks the wrong line and cuts in the
+wrong place. The shadow shows that in the viewport instead. Edge breaks, weld-prep bevels,
+tapping and other work done after the blank is cut and formed are still worth modelling. To keep
+them, the user adds Secondary Operations first: an explicit feature that ends the sheet model of
+that body. After it, those features stay on the body as on any solid, and the flat is the one from
+before it, which never carries them. The name says what comes after it, not that the part is
+done: a feature read as "done" gets added everywhere, and cuts placed after it go missing from the
+blank. So it warns twice. A cut after it that goes through the blank says it isn't in the flat
+pattern, because it is done after forming, and that it is cut in the blank if moved before
+Secondary Operations. And Secondary Operations that nothing after it needs says so. It replaces
+`altered_by`, which today ends a sheet without being asked when a fillet or a join reaches a bend.
+
 Main does it the other way round. Its cut routine reads no roles. It keeps a recess from any cut
 that stops inside the thickness on a floor parallel to the panel, and a countersink from any cone
 square to a flat panel (`sheet_surface_cuts.rs`), whatever feature made them. Each build copies
@@ -718,6 +735,18 @@ family's own panel building.
     across that rip, with its lap, whichever features made them. This replaces the cross-body
     corner path in #27890: no combined sheet, no side list, no outline written back from a build.
     Sheets of different gauges are different masters, with no rip between them. Needs 22 and 33.
+36. **Secondary Operations.** An explicit feature ends a body's sheet model. Features after it
+    stay on the body, and the flat is taken from before it. It warns when a cut after it goes
+    through the blank (not in the flat pattern) and when nothing after it needs it. `altered_by`
+    goes: a cut by any tool into a live sheet is shadowed through, and anything else that would
+    change a live sheet's body outside a sheet feature is refused with "add Secondary Operations
+    first". Needs 2.
+37. **The shadow's refusals go.** The shadow is already the whole region of fibers that meet
+    what a cut took, from both faces and every fold inside the thickness. It still refuses a
+    leaning cut that reaches the sheet's outline (a formed tube coped into a plate's edge), walls
+    that don't run from face to face (a rounded or chamfered face edge, a drill point), and walls
+    whose shapes overlap in the flat. Each is shadowed through instead, tested on a tube at a
+    slant, a ball and a torus. Needs 4.
 
 Each step leaves every sheet that builds today building the same, except where the step says
 otherwise and tests it.
