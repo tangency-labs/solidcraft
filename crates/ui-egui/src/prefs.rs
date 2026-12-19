@@ -930,6 +930,30 @@ pub enum OriginPlaneNames {
     Facing([FacingView; 3]),
 }
 
+/// How the view draws the design's origin planes (Preferences › Design › Origin, #31554).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginPlaneLayout {
+    /// A small square on one side of the origin for each plane, the same size on screen at any
+    /// zoom. Also what a layout this version doesn't know reads as (`lenient`).
+    #[default]
+    Corner,
+    /// Squares centred on the origin that cross there, a little larger than the model.
+    Crossing,
+}
+
+impl OriginPlaneLayout {
+    pub const ALL: [Self; 2] = [Self::Corner, Self::Crossing];
+
+    /// Its name in the Preferences (a message id).
+    pub fn label_id(self) -> &'static str {
+        match self {
+            Self::Corner => "prefs.origin_plane_layout_corner",
+            Self::Crossing => "prefs.origin_plane_layout_crossing",
+        }
+    }
+}
+
 /// The standard view that looks straight at an origin plane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FacingView {
@@ -8770,6 +8794,7 @@ mod tests {
             ("browser_history_without_folder", json!(true), PAGE_LAYOUT),
             ("quick_measure", json!(true), PAGE_GRAPHICS),
             ("origin_plane_names", json!("top_front_right"), PAGE_DESIGN),
+            ("origin_plane_layout", json!("crossing"), PAGE_DESIGN),
             ("origin_plane_scale", json!(2.0), PAGE_DESIGN),
             ("direct_interaction", json!(true), PAGE_TOOLS),
             ("hole_snaps", json!(true), PAGE_TOOLS),
@@ -9853,6 +9878,54 @@ mod tests {
             assert_eq!(lenient(&json!({"origin_plane_scale":bad})).origin_plane_scale, 1.0, "{bad}");
         }
         assert_eq!(h.app.preferences.origin_plane_scale, 2.0, "a refused size leaves the last one");
+    }
+
+    /// #31554: Origin planes is Corner squares unless chosen, and the planes and axes are then as they
+    /// were. Crossing planes centres them on the origin: a share of the view in an empty design, a
+    /// little past the model in one with a part, at any zoom. Origin plane size scales them.
+    #[test]
+    fn crossing_origin_planes_follow_the_model_and_corner_squares_stay_the_default() {
+        use crate::selection::{crossing_origin_quads, origin_quads};
+        use crate::viewport::{crossing_reach, highlight_key, origin_plane_size, origin_planes};
+        use serde_json::json;
+        assert_eq!(Prefs::default().origin_plane_layout, OriginPlaneLayout::Corner);
+        assert_eq!(lenient(&json!({"zoom_reverse":true})).origin_plane_layout, OriginPlaneLayout::Corner, "never saved");
+        assert_eq!(lenient(&json!({"origin_plane_layout":"hologram","zoom_reverse":true})).origin_plane_layout, OriginPlaneLayout::Corner);
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"hide_origin":false}));
+        assert_eq!(origin_planes(&h.app), origin_quads(origin_plane_size(&h.app)), "the corner squares by default");
+        let corner = highlight_key(&h.app);
+
+        let out = h.call("ui.prefs", json!({"origin_plane_layout":"crossing"}));
+        assert!(out["error"].is_null(), "{out}");
+        assert_ne!(highlight_key(&h.app), corner, "the view draws the new planes at once");
+        let reach = |app: &SolveApp| crossing_reach(app).expect("crossing planes");
+        let empty = reach(&h.app);
+        assert_eq!(origin_planes(&h.app), crossing_origin_quads(empty));
+        assert!((empty / (2.0 * h.app.cam.half_height()) - 0.225).abs() < 1e-9, "an empty design: a share of the view");
+        h.app.cam.distance *= 3.0;
+        assert!((reach(&h.app) / empty - 3.0).abs() < 1e-9, "which a zoom keeps");
+
+        // A part to one side of the origin: as far as its farthest coordinate, and 5 % more.
+        h.app.run("solid.box", json!({"corner":[100,20,0],"length":50,"width":30,"height":10})).unwrap();
+        assert!((reach(&h.app) - 150.0 * 1.05).abs() < 1e-6, "{}", reach(&h.app));
+        h.app.cam.distance *= 0.1;
+        assert!((reach(&h.app) - 150.0 * 1.05).abs() < 1e-6, "a zoom leaves them beside the part");
+        h.call("ui.prefs", json!({"origin_plane_scale":2.0}));
+        assert!((reach(&h.app) - 300.0 * 1.05).abs() < 1e-6, "Origin plane size scales them");
+        let (seen, proj) = (highlight_key(&h.app), crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap()));
+        assert!(proj.bounds.is_some_and(|b| b.min.x <= -300.0 && b.max.z >= 300.0), "the depth range holds the planes");
+        h.app.cam.yaw += 0.5;
+        assert_ne!(highlight_key(&h.app), seen, "a turned view hides other parts of the edges");
+
+        assert!(control(&mut h.app, &json!({"origin_plane_layout":"sideways"})).is_err());
+        assert_eq!(h.app.preferences.origin_plane_layout, OriginPlaneLayout::Crossing, "a refused layout leaves the last one");
+        h.call("ui.prefs", json!({"open":"Design"}));
+        super::reveal_preference(&mut h, "prefs:origin_plane_layout:corner");
+        h.step(&json!({"click":{"handle":"prefs:origin_plane_layout:corner"}})).unwrap();
+        h.call("ui.prefs", json!({"button":"ok"}));
+        assert_eq!(h.app.preferences.origin_plane_layout, OriginPlaneLayout::Corner, "the row switches back");
+        assert_eq!(origin_planes(&h.app), origin_quads(origin_plane_size(&h.app)));
     }
 
     /// The theme strip's Import… reads the theme file through `vfs`, like the other imports: in the

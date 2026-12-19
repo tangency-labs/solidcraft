@@ -40,6 +40,7 @@ profile" tag. Source today: Design page (`prefs/design.rs`).
 |---|---|---|---|---|---|---|
 | Origin plane names | Segmented: "XY . XZ . YZ" / "Top . Front . Right" | `Prefs.origin_plane_names` (`OriginPlaneNames`: Xyz, TopFrontRight) | Xyz | none | none | Moves from Interface. |
 | Origin visibility | Segmented: Shown, Automatic, Hidden | `Prefs.hide_origin` (`OriginDisplay`) | Automatic: hides as the first sketch starts or the first body is made | none | none | |
+| Origin planes | Segmented: Corner squares, Crossing planes | `Prefs.origin_plane_layout` (`OriginPlaneLayout`) | Corner | "Corner squares: small squares on one side of the origin, the same size at any zoom. Crossing planes: larger squares centred on the origin, a little larger than the model." | none | Corner squares draws the origin as before. |
 | Origin axes across the whole view | Checkbox | `Prefs.origin_axes_across_view` | `false` | "Draw the X, Y and Z origin axes through the origin to the edges of the view, in both directions. Off: short axes at the origin." | none | Off by default: short solid-then-dashed axes. Also available in the bottom bar's Display menu. |
 
 ## Linked designs

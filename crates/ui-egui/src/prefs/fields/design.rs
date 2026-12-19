@@ -121,6 +121,9 @@ macro_rules! design_preferences {
             /// they stay in sight as references wherever the view is (#11123). Off by default: short axes
             /// from the origin, solid then dashed, as before.
             origin_axes_across_view: bool = false, PAGE_DESIGN => check_id("prefs.origin_axes_across_view");
+            /// How the design's origin planes are drawn: small squares on one side of the origin, as
+            /// before, or larger ones that cross at it and follow the model's size (#31554).
+            origin_plane_layout: OriginPlaneLayout = OriginPlaneLayout::default(), PAGE_DESIGN;
             /// The names the browser, dialogs and lists show for the origin planes (#6491).
             origin_plane_names: OriginPlaneNames = OriginPlaneNames::default(), PAGE_DESIGN;
             /// The size of the origin planes' squares in the view, as a factor of the size they take on
