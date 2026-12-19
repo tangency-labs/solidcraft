@@ -155,7 +155,7 @@ fn a_cylinder_widened_at_its_top_is_a_frustum_with_its_cap_following() {
     assert!(moves.len() >= 3, "{moves:?}");
     let before = volume(&s, "Can");
     assert!((before - PI * 100.0 * 20.0).abs() < 1e-6 * before);
-    run(&mut s, "surface.edit_face", json!({"face": side, "body": "Can", "moves": moves}));
+    run(&mut s, "surface.edit_face", json!({"face": side, "body": "Can", "moves": moves, "freeform": true}));
     let frustum = PI * 20.0 * (100.0 + 150.0 + 225.0) / 3.0;
     let v = volume(&s, "Can");
     assert!((v - frustum).abs() <= 1e-6 * frustum, "{v} {frustum}");
@@ -173,7 +173,10 @@ fn a_box_top_raised_takes_its_walls_along_and_a_lifted_rim_is_refused() {
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
     let top = [5.0, 5.0, 10.0];
     let moves: Vec<Value> = edit_points(&mut s, "Box", top).into_iter().map(|(at, _)| json!({"at": at, "by": [0, 0, 2]})).collect();
-    run(&mut s, "surface.edit_face", json!({"face": top, "body": "Box", "moves": moves}));
+    // Never converted behind the user's back: without Convert to freeform the plane is refused.
+    let asked = refused(&mut s, json!({"face": top, "body": "Box", "moves": moves.clone()}));
+    assert!(asked.contains("Convert to freeform") && asked.contains("not_spline"), "{asked}");
+    run(&mut s, "surface.edit_face", json!({"face": top, "body": "Box", "moves": moves, "freeform": true}));
     let v = volume(&s, "Box");
     assert!((v - 1200.0).abs() <= 1e-6 * 1200.0, "{v}");
 
@@ -185,7 +188,7 @@ fn a_box_top_raised_takes_its_walls_along_and_a_lifted_rim_is_refused() {
         .filter(|(_, p)| (p[2] - 20.0).abs() < 1e-9 && p[1] > 5.0)
         .map(|(at, _)| json!({"at": at, "by": [0, 0, 3]}))
         .collect();
-    let lifted = refused(&mut can, json!({"face": side, "body": "Can", "moves": moves}));
+    let lifted = refused(&mut can, json!({"face": side, "body": "Can", "moves": moves, "freeform": true}));
     assert!(lifted.contains("plane"), "{lifted}");
 }
 
@@ -227,7 +230,9 @@ fn form_mode_opens_a_face_s_net_and_finish_adds_the_edit() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
     let top = [5.0, 5.0, 10.0];
-    let opened = run(&mut s, "form.edit_face", json!({"face": top, "body": "Box"}));
+    let asked = s.execute("form.edit_face", &json!({"face": top, "body": "Box"}));
+    assert!(asked.is_err_and(|e| e.to_string().contains("Convert to freeform")), "a plane opens only through Convert to freeform");
+    let opened = run(&mut s, "form.edit_face", json!({"face": top, "body": "Box", "freeform": true}));
     let points: Vec<[f64; 3]> = serde_json::from_value(opened["points"].clone()).unwrap();
     assert!(points.len() >= 4 && points.iter().all(|p| (p[2] - 10.0).abs() < 1e-9), "{points:?}");
     let refused_tool = s.execute("form.prototype.topology", &json!({"tool": "subdivide", "faces": [0]}));
@@ -243,7 +248,7 @@ fn form_mode_opens_a_face_s_net_and_finish_adds_the_edit() {
 
     let mut c = Session::default();
     run(&mut c, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
-    run(&mut c, "form.edit_face", json!({"face": top, "body": "Box"}));
+    run(&mut c, "form.edit_face", json!({"face": top, "body": "Box", "freeform": true}));
     run(&mut c, "form.prototype.close", json!({}));
     assert_eq!(c.doc.features.len(), 1, "Cancel adds nothing");
     assert!((volume(&c, "Box") - 1000.0).abs() < 1e-9);
@@ -258,7 +263,7 @@ fn form_mode_widens_a_cylinder_s_top_into_a_frustum() {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "Z", "body_name": "Can"}));
     let net_points = edit_points(&mut s, "Can", [10.0, 0.0, 10.0]).len();
-    let opened = run(&mut s, "form.edit_face", json!({"face": [10, 0, 10], "body": "Can"}));
+    let opened = run(&mut s, "form.edit_face", json!({"face": [10, 0, 10], "body": "Can", "freeform": true}));
     let points: Vec<[f64; 3]> = serde_json::from_value(opened["points"].clone()).unwrap();
     assert!(points.len() < net_points, "the seam twins are one point: {} of {net_points}", points.len());
     let (ids, out): (Vec<usize>, Vec<[f64; 3]>) =

@@ -195,6 +195,10 @@ pub struct EditFaceParams {
     pub moves: EditMoves,
     #[serde(default)]
     pub locks: Option<EditLocks>,
+    /// Convert to freeform: edit an analytic face (plane, cylinder, cone, sphere, torus) on its
+    /// exact NURBS form, which the face then keeps. Without it such a face is refused.
+    #[serde(default)]
+    pub freeform: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -211,6 +215,9 @@ pub struct EditFaceInFormParams {
     pub face: EditFacePick,
     #[serde(default)]
     pub locks: Option<EditLocks>,
+    /// Convert to freeform: an analytic face opens on its exact NURBS form.
+    #[serde(default)]
+    pub freeform: Option<bool>,
 }
 
 /// What `surface.edit_face` returns: [`FeatureResult`]'s fields, plus the face edited and the

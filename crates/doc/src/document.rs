@@ -4293,6 +4293,10 @@ pub enum FeatureKind {
         face: FacePick,
         field: EditField,
         made_on: EditFaceBase,
+        /// Convert to freeform was picked: an analytic face is edited on its exact NURBS form.
+        /// Without it an analytic face is refused, never converted behind the user's back.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        freeform: bool,
     },
     /// Morph a solid or sheet body (or selected `faces` of it) by mapping a base reference surface
     /// (`base`, optional `base_face` pick) onto a target reference surface (`control`, optional

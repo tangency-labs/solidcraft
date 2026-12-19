@@ -42,8 +42,9 @@ pub static COMMANDS: &[CommandSpec] = &[
          Keeps the moves as an offset field over the face, added again whenever the design is evaluated, so the edit \
          follows the face through upstream changes, and fails naming what changed where it cannot (the face gone, \
          split, merged, reversed, trimmed, or its net changed under a moved side: net_changed). An analytic face \
-         (plane, cylinder, cone, sphere, torus) is edited on its exact NURBS form (model.control_net with edit: true \
-         reads its points), which the face keeps. A neighbour follows a moved \
+         (plane, cylinder, cone, sphere, torus) needs freeform: true (Convert to freeform, the user's choice; else \
+         refused not_spline) and is then edited on its exact NURBS form (model.control_net with edit: true reads its \
+         points), which the face keeps. A neighbour follows a moved \
          edge where it can (a spline on the edge's row, a plane the edge stays in); else refused naming it. Refuses a \
          face with no net (not_spline: a blend by its definition), a trimmed spline face (trimmed), a move outside the \
          net or held by a lock. → the feature's result, plus body, face, face_name, degree {u,v}, count {u,v} \
@@ -58,7 +59,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&IN_FORM_CONTRACT)
         .output(output_schema_for::<crate::schema::forms_prototype::Reply>)
         .params(
-            "face: [x,y,z] a point on the face | {\"name\": face name}; body?: name; locks?: as surface.edit_face's. Opens Form mode \
+            "face: [x,y,z] a point on the face | {\"name\": face name}; body?: name; locks?: as surface.edit_face's; freeform?: true \
+             (Convert to freeform: needed for an analytic face, else refused not_spline). Opens Form mode \
              with the face's control net as the cage (an analytic face on its exact NURBS form; a closed face's seam points \
              one point): drag, Smooth and Freeze its points; the cage's topology stays the net's. Finish Form adds the Edit \
              Face (surface.edit_face) with each point's move, the neighbours following; Cancel Form changes nothing",
@@ -79,6 +81,8 @@ pub(super) fn edit_face(s: &mut Session, p: &Value) -> Result<Value> {
     let moves = point_moves(p.get("moves")).ok_or_else(|| bad(cmd, MOVES))?;
     let locks = field_locks(p.get("locks")).ok_or_else(|| bad(cmd, LOCKS))?;
     let (model_name, at, mb, fi) = picked_face(s, cmd, body, &face)?;
+    let freeform = p.get("freeform").and_then(Value::as_bool).unwrap_or(false);
+    needs_freeform(cmd, &mb, fi, freeform)?;
     // The face's net now (refused for an analytic, trimmed or rational face in its own words), and
     // the field the moves make on it.
     let refusal = |why: &dyn std::fmt::Display, code: &str| bad(cmd, format!("{why} ({code})"));
@@ -98,6 +102,7 @@ pub(super) fn edit_face(s: &mut Session, p: &Value) -> Result<Value> {
             vectors: field.vectors.clone(),
         },
         made_on: EditFaceBase { degree: net_counts(net.degree), count: net_counts(net.count), same_sense: net.same_sense },
+        freeform,
     };
     let mut out = add_feature(s, p, kind)?;
     let after = s.model.state();
@@ -130,7 +135,9 @@ fn open_in_form(s: &mut Session, p: &Value) -> Result<Value> {
     let face = edit_face_pick(p.get("face")).ok_or_else(|| bad(cmd, FACE))?;
     let locks = p.get("locks").cloned().unwrap_or(Value::Null);
     field_locks(Some(&locks).filter(|l| !l.is_null())).ok_or_else(|| bad(cmd, LOCKS))?;
+    let freeform = p.get("freeform").and_then(Value::as_bool).unwrap_or(false);
     let (model_name, at, mb, fi) = picked_face(s, cmd, body, &face)?;
+    needs_freeform(cmd, &mb, fi, freeform)?;
     let refusal = |why: &dyn std::fmt::Display, code: &str| bad(cmd, format!("{why} ({code})"));
     let net = crate::kernel::nets::edit_net(&mb.body, fi, usize::MAX).map_err(|why| refusal(&why, why.code()))?;
     if let Err(why) = &net.editable {
@@ -195,6 +202,7 @@ fn open_in_form(s: &mut Session, p: &Value) -> Result<Value> {
         point_of,
         start,
         locks,
+        freeform,
     }));
     let reply = form.inspect();
     s.forms_prototype = Some(Box::new(form));
@@ -220,7 +228,7 @@ pub(super) fn finish_in_form(s: &mut Session, name: Option<&Value>) -> Result<Va
     if moves.is_empty() {
         return Err(bad("form.prototype.commit", "no point of the face was moved: move one, or Cancel"));
     }
-    let mut params = serde_json::json!({"face": source.face, "body": source.body, "moves": moves});
+    let mut params = serde_json::json!({"face": source.face, "body": source.body, "moves": moves, "freeform": source.freeform});
     if let Some(map) = params.as_object_mut() {
         if !source.locks.is_null() {
             map.insert("locks".into(), source.locks.clone());
@@ -274,6 +282,16 @@ pub(super) fn picked_face(
     let fi = solidcraft_doc::appearance::one_face_at(&mb, at)
         .map_err(|held| bad(cmd, solidcraft_doc::appearance::one_face_problem(&model_name, at, &held)))?;
     Ok((model_name, at, mb, fi))
+/// An analytic face (plane, cylinder, cone, sphere, torus) is edited only after Convert to
+/// freeform (`freeform: true`), never converted behind the user's back.
+fn needs_freeform(cmd: &str, mb: &solidcraft_doc::ModelBody, face: usize, freeform: bool) -> Result<()> {
+    match crate::kernel::nets::face_net(&mb.body, face, usize::MAX) {
+        Err(crate::kernel::nets::NetRefused::NotSpline { kind }) if !freeform => Err(bad(
+            cmd,
+            format!("the face is a {kind}, not a spline: pick Convert to freeform (freeform: true) to edit it on its exact NURBS form (not_spline)"),
+        )),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]

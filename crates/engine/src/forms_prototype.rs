@@ -89,6 +89,8 @@ pub struct EditFaceSource {
     pub start: Vec<Vec3>,
     /// What each side of the face keeps (`surface.edit_face`'s locks), as given.
     pub locks: Value,
+    /// Convert to freeform was picked: an analytic face is edited on its exact NURBS form.
+    pub freeform: bool,
 }
 
 #[derive(Clone)]
