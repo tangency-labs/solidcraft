@@ -10458,14 +10458,28 @@ impl Document {
         Ok(())
     }
 
-    /// Give the texts of a sketch the numbers and words their expressions come to (in place): a
-    /// text's height, place, angle and spacing that were typed as expressions, and its words built from
-    /// text parameters. A text's outlines are rebuilt from them when the sketch's links are
-    /// refreshed, so this comes before that. What was typed as such is left as it is.
+    /// Evaluate the numbers, words and font families of sketch texts before the link refresh
+    /// rebuilds their outlines. Literal values stay as typed.
     pub fn apply_text_values(&self, vals: &std::collections::BTreeMap<String, expr::Value>, sk: &mut Sketch) -> Result<()> {
         use crate::eval::val;
+        // The sketch editor uses the valid results even when model evaluation reports an error.
+        let mut font_error = None;
         for link in &mut sk.links {
-            let solidcraft_sketch::LinkSource::Text { text, at, height, angle, style, exprs, .. } = &mut link.source else { continue };
+            let solidcraft_sketch::LinkSource::Text { text, at, height, angle, font, style, exprs } = &mut link.source else { continue };
+            // Validate before changing any of this label's values. A missing family or face
+            // keeps the last good source without blocking the remaining labels.
+            let family = exprs.font.as_deref().map(|name| {
+                let family = self.text_font(name, vals)?;
+                solidcraft_sketch::font_data_styled(Some(&family), style.bold, style.italic)?;
+                Ok(family)
+            });
+            let family = match family.transpose() {
+                Ok(family) => family,
+                Err(error) => {
+                    font_error.get_or_insert(error);
+                    continue;
+                }
+            };
             let number = |e: &Option<String>, kind: Kind, what: &str| -> Result<Option<f64>> {
                 match e {
                     None => Ok(None),
@@ -10508,8 +10522,11 @@ impl Document {
                 }
                 *text = words;
             }
+            if let Some(family) = family {
+                *font = Some(family);
+            }
         }
-        Ok(())
+        font_error.map_or(Ok(()), Err)
     }
 
     /// Apply parameter values to a sketch's dimensions and solve it. `stored` are the values
