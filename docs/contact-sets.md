@@ -64,8 +64,9 @@ When a motion or assembly exceeds the sampling, geometry or collision-work budge
 returns an error and restores the document. Use smaller drive increments or a smaller contact set.
 `joint.drive` with `stop_at_budget`, and every drive of a drag (`joint.reach`), stop instead at the
 last position checked clear and say so in `stopped_by_budget` {budget, fraction}; the next reach
-goes on from there. A drag in the app also limits each frame to 32 checked positions
-(`joint.reach`'s `frame_checks`): a pointer far ahead of the part brings it on over several frames,
+goes on from there. A drag in the app also limits each frame to 32 positions sampled along the
+way (`joint.reach`'s `frame_checks`; the check where each drive starts and closing in on a contact
+found come on top): a pointer far ahead of the part brings it on over several frames,
 with the pointer still, instead of one long frame. Mesh bodies in contact sets are currently
 rejected for swept driving. An assembly already overlapping at the start retains the recovery
 behaviour that allows it to move out of that invalid placement. Disable contact to move freely.
