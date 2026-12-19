@@ -1667,9 +1667,10 @@ pub(crate) mod tests {
 
     /// Pieces of degree 3 to 9 with controls in ±100 and weights anywhere in 1e-12…1e12 (200 of
     /// them, drawn by a fixed linear congruential sequence) each settle their length and area
-    /// term within a sixteenth of the budget, and the length matches the polyline's at 1e-6 of
-    /// the reach to 1e-6 of the reach. With a budget of 8 rules a piece that needs more is not
-    /// trusted: `None`, not a sum.
+    /// term within a sixteenth of the budget, and the length is at least that of the polyline at
+    /// 1e-6 of the reach (inscribed in the curve, so no longer) and at most 1e-5 of the reach
+    /// more (each chord within 1e-6 of the reach of its arc). With a budget of 8 rules a piece
+    /// that needs more is not trusted: `None`, not a sum.
     #[test]
     fn the_piece_integral_converges_across_the_weight_range() {
         let mut state = 0x2545_f491_4f6c_dd1d_u64;
@@ -1702,7 +1703,7 @@ pub(crate) mod tests {
                 .map(|x| x[0].dist(x[1]))
                 .sum();
             assert!(
-                (length - chordal).abs() < 1e-6 * r,
+                (-1e-9 * r..1e-5 * r).contains(&(length - chordal)),
                 "case {case}: {length} {chordal} {s:?}"
             );
         }

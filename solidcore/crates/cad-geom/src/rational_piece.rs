@@ -851,11 +851,19 @@ mod tests {
         let (left, right) = halves(&s).unwrap();
         assert!(left.end().dist(right.start()) < 1e-12);
         assert!(left.end().dist(point_at(4, &p, &w, 0.5)) < 1e-12);
-        for half in [left, right] {
+        let Some((Seg2::Rational { w: lw, .. }, Seg2::Rational { w: rw, .. })) =
+            split_at(4, &p, &w, 0.5)
+        else {
+            panic!("no split");
+        };
+        // Each half before balancing runs over t/2 or ½ + t/2; balanced, over the Möbius map of it.
+        for (half, unbalanced, from) in [(left, lw, 0.0), (right, rw, 0.5)] {
+            let r = crate::det::powf(unbalanced[0] / unbalanced[4], 0.25);
             for i in 0..=20 {
-                let q = half.point_at(f64::from(i) / 20.0);
-                let t = s.closest_param(q);
-                assert!(s.point_at(t).dist(q) < 1e-7, "{q:?}");
+                let u = f64::from(i) / 20.0;
+                let t = from + 0.5 * (r * u / ((1.0 - u) + r * u));
+                let (got, want) = (half.point_at(u), point_at(4, &p, &w, t));
+                assert!(got.dist(want) < 1e-9, "{u}: {got:?} {want:?}");
             }
         }
     }
