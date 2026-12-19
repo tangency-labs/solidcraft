@@ -339,3 +339,44 @@ fn offset_curve_refusals() {
     assert!(msg(offset_on_face(&body, 0, OffsetFrom::Curves(&[]), 5.0, inside, TOL)).contains("no curve"));
     assert!(offset_on_face(&body, 7, edge, 5.0, inside, TOL).is_err());
 }
+
+/// Two curves on a 20 mm square, an L from (18, 4) up to (18, 8) and on to (8, 8), offset 5
+/// toward (19, 14): the upright piece's offset (x = 23) runs off the square everywhere, the other
+/// is the line y = 13 from x = 18 to 8. A piece with no run left is still a cut: `clipped`.
+#[test]
+fn a_piece_whose_offset_leaves_everywhere_still_says_clipped() {
+    let outer = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(0.0, 20.0)]);
+    let body = patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap();
+    let up = (brep::Curve::Line { start: [18.0, 4.0, 0.0], end: [18.0, 8.0, 0.0] }, [0.0, 1.0]);
+    let across = (brep::Curve::Line { start: [18.0, 8.0, 0.0], end: [8.0, 8.0, 0.0] }, [0.0, 1.0]);
+    let r = offset_on_face(&body, 0, OffsetFrom::Curves(&[up, across]), 5.0, Vec3::new(19.0, 14.0, 0.0), TOL).unwrap();
+    assert!(r.clipped, "{r:?}");
+    let total: f64 = r.curves.iter().map(length).sum();
+    assert!((total - 10.0).abs() < 1e-6, "{total} {r:?}");
+    assert!(r.curves.iter().all(|c| points(c, 16).iter().all(|p| (p.y - 13.0).abs() < 1e-9)), "{r:?}");
+}
+
+/// Where an edge chain stops ([`crate::offset_curve::run_ends`]): pieces end to end stop at their
+/// two far ends, a closed ring nowhere, and a piece left out of the middle makes two runs that
+/// stop on both sides of the gap (its two ends), not at the chain's far end alone.
+#[test]
+fn a_chain_stops_at_the_ends_of_the_pieces_that_built() {
+    let v = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+    let (a, b, c, d) = (v(0.0, 0.0), v(10.0, 0.0), v(20.0, 0.0), v(30.0, 0.0));
+    let has = |got: &[Vec3], want: &[Vec3]| got.len() == want.len() && want.iter().all(|w| got.iter().any(|g| g.dist(*w) < 1e-12));
+    // the whole chain a-b-c-d (one piece reversed)
+    let all = crate::offset_curve::run_ends(&[[a, b], [c, b], [c, d]], 1e-9);
+    assert!(has(&all, &[a, d]), "{all:?}");
+    // b-c left out
+    let gap = crate::offset_curve::run_ends(&[[a, b], [c, d]], 1e-9);
+    assert!(has(&gap, &[a, b, c, d]), "{gap:?}");
+    // c-d left out: the run a-b-c stops at c
+    let end = crate::offset_curve::run_ends(&[[a, b], [b, c]], 1e-9);
+    assert!(has(&end, &[a, c]), "{end:?}");
+    // a closed ring
+    let ring = crate::offset_curve::run_ends(&[[a, b], [b, c], [c, a]], 1e-9);
+    assert!(ring.is_empty(), "{ring:?}");
+    // ends within the tolerance meet
+    let near = crate::offset_curve::run_ends(&[[a, b], [v(10.0, 1e-10), c]], 1e-9);
+    assert!(has(&near, &[a, c]), "{near:?}");
+}

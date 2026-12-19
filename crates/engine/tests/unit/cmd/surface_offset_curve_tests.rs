@@ -579,3 +579,38 @@ fn offset_curve_runs_over_a_chain_of_three_faces() {
     let total: f64 = wire_points(&s, &r, 400).iter().map(|p| length(p)).sum();
     assert!((total - (40.0 + 5.0 * std::f64::consts::PI)).abs() < 3e-3, "{total} {r}");
 }
+
+/// A hole in the plane: the issue's sheet trimmed by the cylinder R2 about the line x = 16,
+/// z = 5 (along y). The plane's left edge offset 25 crosses onto the cylinder 5 along it (the
+/// vertical line through (20 + 10 sin 0.5, 10 − 10 cos 0.5)) only where its geodesic, the line
+/// at the station's height, misses the hole: z outside (3, 7). The stations that run over the
+/// hole leave, so the offset is cut there instead of crossing through it.
+#[test]
+fn offset_curve_does_not_cross_a_smooth_edge_through_a_hole() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+    let a = arc();
+    run(&mut s, a["command"].as_str().unwrap(), a["params"].clone());
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "a1"], "distance": 10, "body_name": "W"}));
+    // the XZ sketch's second axis is −z: the circle about (16, 5), the tube from y = −10 to 10
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "H", "offset": -10}));
+    run(&mut s, "sketch.circle.center", json!({"center": [16, -5], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "H", "curves": ["c1"], "distance": 20, "body_name": "T"}));
+    run(&mut s, "surface.trim", json!({"body": "W", "with": "T", "keep": [5, 0, 2], "keep_with": [16, -5, 7]}));
+    run(&mut s, "sketch.create3d", json!({"name": "C"}));
+    let r =
+        run(&mut s, "surface.offset_curve", json!({"face": [5, 0, 2], "body": "W", "from": {"edge": [0, 0, 5]}, "distance": 25, "tolerance": 1e-4}));
+    assert_eq!(r["clipped"], true, "{r}");
+    let (x, y) = (20.0 + 10.0 * 0.5f64.det_sin(), 10.0 - 10.0 * 0.5f64.det_cos());
+    let pts = wire_points(&s, &r, 32);
+    for p in pts.iter().flatten() {
+        assert!((p.x - x).abs() < 1e-3 && (p.y - y).abs() < 1e-3, "{p:?} {r}");
+        // nothing behind the hole; its run ends found to within a sample of a leg (20 / 32)
+        assert!(!(3.7..=6.3).contains(&p.z), "{p:?} {r}");
+    }
+    let total: f64 = pts.iter().map(|p| length(p)).sum();
+    assert!((4.6..=6.0 + 1e-3).contains(&total), "{total} {r}");
+}

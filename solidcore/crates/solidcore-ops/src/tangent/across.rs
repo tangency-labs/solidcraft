@@ -16,9 +16,11 @@
 //! where the single-face offset puts it); where it leaves the box, in legs ([`geodesic_from`],
 //! which stops at the box's side): at the side, the face of the region across a smooth edge whose
 //! surface holds that point within the tolerance takes it on, from that point, along the leg's
-//! direction there, for the length left. A side with no such face (a crease, the sheet's edge, a
-//! trim inside the box) ends the station: it is refused as leaving the surface, the word the
-//! single-face offset uses, so a caller that keeps the runs of the curve whose geodesics stay
+//! direction there, for the length left. Each leg is read against the trims of its face (the
+//! caller's `on_face`, at [`LEG_SAMPLES`] points along it, as the caller's outline cut reads the
+//! offset), and the crossing point against the next face's: a leg that runs over a trim (a hole,
+//! a trim inside the box) or a side with no such face (a crease, the sheet's edge) ends the
+//! station: it is refused as leaving the surface, the word the single-face offset uses, so a caller that keeps the runs of the curve whose geodesics stay
 //! keeps them here too. The curve's direction is carried along each leg as the single-face offset
 //! carries it (at a fixed angle to the geodesic's direction, in the tangent plane), its sign kept
 //! across each crossing where the next face's own normal may face the other way. The stations'
@@ -68,15 +70,28 @@ const OP: &str = "tangent::offset_across_faces";
 /// The stations the fit starts from: the single-face offset's.
 const FIRST_STATIONS: usize = 17;
 
-/// The most faces one geodesic runs over: past it the station is refused as leaving (a geodesic
-/// that crosses more smooth edges than any sheet a curve is offset on has in a row).
+/// The most faces one geodesic runs over: past it the station is refused as running over too
+/// many faces, not as leaving (a geodesic that crosses more smooth edges than any sheet a curve
+/// is offset on has in a row).
 pub const MAX_LEGS: usize = 64;
+
+/// The points along each leg (its end among them) read against its face's trims.
+pub const LEG_SAMPLES: usize = 32;
 
 /// The refusal of a station whose geodesic leaves the region: the single-face offset's word.
 fn leaves() -> SolidError {
     SolidError::invalid_input(
         OP,
         "the offset leaves the surface: a geodesic reaches a crease or the edge of the faces joined smoothly",
+    )
+}
+
+/// The refusal of a station whose geodesic runs over more faces than the legs allowed: not the
+/// outline, so a caller does not cut the offset as if it had left.
+fn too_many_legs() -> SolidError {
+    SolidError::invalid_input(
+        OP,
+        "a geodesic of the offset runs over more faces than allowed (MAX_LEGS)",
     )
 }
 
@@ -248,6 +263,12 @@ struct Across<'a> {
     curve: &'a KCurve,
     /// The region's faces' surfaces and parameter boxes, the curve's own face first.
     faces: Vec<(FaceId, &'a Surface, Extent2d)>,
+    /// Each of `faces`' record index, for `on_face`.
+    records: Vec<usize>,
+    /// Whether a point lies on a face (record index) within its trims: the caller's reading.
+    on_face: &'a dyn Fn(usize, [f64; 3]) -> bool,
+    /// The most legs a geodesic runs ([`MAX_LEGS`]).
+    max_legs: usize,
     /// Which faces of the region each one is joined to smoothly, by index into `faces`.
     joined: Vec<Vec<usize>>,
     distance: f64,
@@ -256,6 +277,13 @@ struct Across<'a> {
 }
 
 impl Across<'_> {
+    /// Whether `p` lies on face `i` (into `faces`) within its trims.
+    fn on(&self, i: usize, p: Point3) -> bool {
+        self.records
+            .get(i)
+            .is_some_and(|&r| (self.on_face)(r, [p.x, p.y, p.z]))
+    }
+
     /// The surface's own unit normal (`S_u x S_v`) at its point nearest `p` and that point's
     /// distance from `p`, on face `i`.
     fn normal(&self, i: usize, p: Point3) -> solidcore::Result<Option<(Vec3, f64)>> {
@@ -325,7 +353,7 @@ impl Across<'_> {
         let (mut face, mut p, mut w, mut carried) = (0usize, p, w, carried);
         let mut left = self.distance;
         let settle = 0.1 * self.tolerance;
-        for _ in 0..MAX_LEGS {
+        for _ in 0..self.max_legs {
             let (_, surface, domain) = self.faces.get(face).ok_or_else(leaves)?;
             let (n0, _) = self.normal(face, p)?.ok_or_else(leaves)?;
             // the carried direction keeps its angle to the geodesic's: its sign against `w x n`
@@ -338,7 +366,18 @@ impl Across<'_> {
             let (ran, q, along) =
                 match geodesic_from(k, surface, domain, p, w, left, self.tolerance) {
                     Ok(leg) => {
-                        let ran = leg.curve.natural_interval().max();
+                        // a leg running over its face's trims has left the faces
+                        let ivl = leg.curve.natural_interval();
+                        for i in 1..=LEG_SAMPLES {
+                            #[allow(clippy::cast_precision_loss)] // LEG_SAMPLES is small
+                            let t = ivl.min()
+                                + (ivl.max() - ivl.min()) * (i as f64 / LEG_SAMPLES as f64);
+                            let d = leg.curve.evaluate(k, t, 0, false, true)?;
+                            if !d.first().is_some_and(|&x| self.on(face, x)) {
+                                return Err(leaves());
+                            }
+                        }
+                        let ran = ivl.max();
                         let d = leg.curve.evaluate(k, ran, 1, false, true)?;
                         let (Some(&q), Some(&dq)) = (d.first(), d.get(1)) else {
                             return Err(invalid("a geodesic's derivatives"));
@@ -363,12 +402,14 @@ impl Across<'_> {
                         .map_err(|_| invalid("a surface singular on the offset's way"))?,
                 ));
             }
-            // at the box's side: the joined face whose surface holds the point goes on
+            // at the box's side: the joined face whose surface holds the point, within its trims,
+            // goes on
             let mut next = None;
             for &g in self.joined.get(face).into_iter().flatten() {
                 if self
                     .normal(g, q)?
                     .is_some_and(|(_, gap)| gap <= self.tolerance)
+                    && self.on(g, q)
                 {
                     next = Some(g);
                     break;
@@ -379,14 +420,16 @@ impl Across<'_> {
             left -= ran;
             (face, p, w, carried) = (g, q, along, out);
         }
-        Err(leaves())
+        Err(too_many_legs())
     }
 }
 
 /// `curve` over `range` of its record parameter, lying on face `face` of `body` (record indices
 /// through `order`), offset `distance` along the surface to `side` (about the face's surface's
 /// own normal, as [`crate::curve::offset_on_surface_over`]) and on across the edges where the
-/// faces meet within `angle` radians (module notes), within `tolerance`.
+/// faces meet within `angle` radians (module notes), within `tolerance`. `on_face(f, p)` says
+/// whether the point `p` lies on face `f` (record index) within its trims: each leg is read
+/// against it, so a geodesic that runs over a trim (a hole) leaves.
 ///
 /// # Errors
 /// [`Error::Argument`] for a distance or a tolerance not finite and positive, a distance past the
@@ -395,7 +438,8 @@ impl Across<'_> {
 /// the order or with no surface; [`Error::OffsetPastTolerance`] for a fit still past `tolerance`
 /// at the most stations; [`Error::Record`] for an offset the record cannot hold; the kernel's
 /// refusals otherwise (a geodesic leaving the region, a station off the face, a singular
-/// surface, an offset folding over itself).
+/// surface, an offset folding over itself, a geodesic running over more than [`MAX_LEGS`]
+/// faces).
 #[allow(clippy::too_many_arguments)]
 pub fn offset_across_faces(
     body: &Body,
@@ -407,6 +451,27 @@ pub fn offset_across_faces(
     side: OffsetSide,
     tolerance: f64,
     angle: f64,
+    on_face: &dyn Fn(usize, [f64; 3]) -> bool,
+) -> Result<AcrossOffset> {
+    offset_across_faces_legs(
+        body, order, face, curve, range, distance, side, tolerance, angle, on_face, MAX_LEGS,
+    )
+}
+
+/// [`offset_across_faces`] with at most `max_legs` legs to a geodesic.
+#[allow(clippy::too_many_arguments)]
+fn offset_across_faces_legs(
+    body: &Body,
+    order: &Order,
+    face: usize,
+    curve: &Curve,
+    range: [f64; 2],
+    distance: f64,
+    side: OffsetSide,
+    tolerance: f64,
+    angle: f64,
+    on_face: &dyn Fn(usize, [f64; 3]) -> bool,
+    max_legs: usize,
 ) -> Result<AcrossOffset> {
     let positive = |x: f64| x.is_finite() && x > 0.0;
     if !positive(distance) || !coord_ok(&[distance]) || !positive(tolerance) || !angle_ok(angle) {
@@ -460,17 +525,23 @@ pub fn offset_across_faces(
         };
         let b: &Brep = b;
         let mut faces = Vec::with_capacity(ids.len());
+        let mut records = Vec::with_capacity(ids.len());
         for &f in &ids {
             let data = b.face(f)?;
-            let Some(surface) = data.surface.as_ref() else {
+            let (Some(surface), Some(r)) = (data.surface.as_ref(), index_of(&mapped.faces, f))
+            else {
                 return Ok(Err(Error::Argument));
             };
             faces.push((f, surface, data.uv_domain));
+            records.push(r);
         }
         let across = Across {
             k,
             curve: &made.curve,
             faces,
+            records,
+            on_face,
+            max_legs,
             joined,
             distance,
             side,

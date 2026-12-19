@@ -33,6 +33,7 @@ use solidcore_ops::curve::OffsetSide;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::Vec3;
 use solidcore_record::brep;
+use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
 use crate::iso::FaceTrims;
@@ -67,6 +68,8 @@ struct Source {
 struct Region<'a> {
     body: &'a Body,
     faces: Vec<usize>,
+    /// Each of `faces`' trims, read for points on it.
+    on: &'a [OnFace<'a>],
     /// The SMLib form the offset across the joined faces reads; none where the face is alone.
     ops: Option<crate::body::OpsForm>,
 }
@@ -95,6 +98,9 @@ impl Region<'_> {
     ) -> std::result::Result<(brep::Curve, f64), solidcore_ops::Error> {
         let Some(form) = &self.ops else { return self.alone(s, range, distance, probe.unwrap_or(tolerance)) };
         let (ops, order) = &**form;
+        // a geodesic over a face's trims (a hole) leaves it
+        let on_face =
+            |f: usize, p: [f64; 3]| self.faces.iter().position(|&g| g == f).and_then(|i| self.on.get(i)).is_some_and(|o| o.inside(Vec3::from(p)));
         match solidcore_ops::tangent::across::offset_across_faces(
             ops,
             order,
@@ -105,6 +111,7 @@ impl Region<'_> {
             s.side,
             tolerance,
             crate::smooth_edges::ANGLE,
+            &on_face,
         ) {
             Ok(o) => Ok((o.curve, o.deviation)),
             Err(e) if leaves_surface(&e) || crate::body::ops_stopped(&e) => Err(e),
@@ -176,13 +183,15 @@ pub fn offset_on_face_to(
     if trims.is_empty() {
         trims.push(FaceTrims::new(body, face)?);
     }
-    let region = Region { body, ops: if alone { None } else { form.clone() }, faces: if alone { vec![face] } else { faces } };
     let ons: Vec<OnFace<'_>> = trims.iter().map(|t| OnFace { trims: t, accept, eps: t.widths(size * 1e-6 + 1e-7) }).collect();
+    let region = Region { body, ops: if alone { None } else { form.clone() }, faces: if alone { vec![face] } else { faces }, on: &ons };
     let on_face = |f: usize| region.faces.iter().position(|&g| g == f).and_then(|i| ons.get(i));
     let on = on_face(face).ok_or_else(|| KernelError::Failed("offset curve: the face's trims".into()))?;
     let sheet = crate::surfaces::face_sheet(body, face)?;
     let mut edge_at = None;
     let mut stopped_at = Vec::new();
+    // the ends of the edge pieces that made a curve: where the chain built stops
+    let mut built_ends: Vec<[Vec3; 2]> = Vec::new();
     let sources = match from {
         OffsetFrom::Edge(at) => {
             let (first, on_edge, index) = edge_source(body, face, at, size)?;
@@ -192,10 +201,7 @@ pub fn offset_on_face_to(
                 Some(form) => {
                     let (ops, order) = &**form;
                     match solidcore_ops::tangent::across::boundary_chain(ops, order, face, index, crate::smooth_edges::ANGLE) {
-                        Ok(chain) => {
-                            stopped_at.extend(chain.stops.iter().map(|&p| Vec3::from(p)));
-                            chain.pieces.iter().map(|p| (p.edge, p.face)).collect()
-                        }
+                        Ok(chain) => chain.pieces.iter().map(|p| (p.edge, p.face)).collect(),
                         Err(e) if crate::body::ops_stopped(&e) => return Err(KernelError::Stopped(format!("offset curve: {e}"))),
                         Err(_) => vec![(index, face)],
                     }
@@ -250,10 +256,16 @@ pub fn offset_on_face_to(
     for s in sources {
         let made = match region.offset(&s, s.range, distance, tolerance, None) {
             Ok(o) => Ok(vec![(o, s.range)]),
-            // Some geodesics leave the faces: the runs of the source whose geodesics stay.
-            Err(e) if leaves_surface(&e) => staying_runs(&s, &region, distance, tolerance).and_then(|runs| {
-                runs.into_iter().map(|r| region.offset(&s, r, distance, tolerance, None).map(|o| (o, r)).map_err(refused)).collect::<Result<Vec<_>>>()
-            }),
+            // Some geodesics leave the faces: the runs of the source whose geodesics stay (cut,
+            // even where none does).
+            Err(e) if leaves_surface(&e) => {
+                out.clipped = true;
+                staying_runs(&s, &region, distance, tolerance).and_then(|runs| {
+                    runs.into_iter()
+                        .map(|r| region.offset(&s, r, distance, tolerance, None).map(|o| (o, r)).map_err(refused))
+                        .collect::<Result<Vec<_>>>()
+                })
+            }
             Err(e) => Err(refused(e)),
         };
         let offsets = match made {
@@ -262,6 +274,8 @@ pub fn offset_on_face_to(
             Err(_) if s.chained => continue,
             Err(e) => return Err(e),
         };
+        let before = out.curves.len();
+        let ends = matches!(from, OffsetFrom::Edge(_)).then(|| source_ends(&s)).flatten();
         for ((curve, deviation), run) in offsets {
             if run != s.range {
                 out.clipped = true;
@@ -285,12 +299,30 @@ pub fn offset_on_face_to(
             }
             out.curves.extend(pieces.into_iter().map(|r| (curve.clone(), r)));
         }
+        if out.curves.len() > before {
+            built_ends.extend(ends);
+        }
     }
+    stopped_at.extend(run_ends(&built_ends, accept));
     if out.curves.is_empty() {
         return Err(KernelError::Invalid(format!("offset curve: at {distance} mm the offset runs off the face everywhere; use a smaller distance")));
     }
     out.stopped_at = stopped_at;
     Ok(out)
+}
+
+/// The points of a source's two ends, its range's ends on its curve.
+fn source_ends(s: &Source) -> Option<[Vec3; 2]> {
+    let c = ExactCurve::read(&s.curve).ok()?;
+    Some([c.point(s.range[0])?, c.point(s.range[1])?])
+}
+
+/// Where a chain of pieces (each its two end points, in any order) stops: the ends that no other
+/// end meets within `tol`. A run of pieces end to end stops at its two far ends, a closed run
+/// nowhere, and a run with a piece left out stops on both sides of the gap.
+pub(crate) fn run_ends(pieces: &[[Vec3; 2]], tol: f64) -> Vec<Vec3> {
+    let all: Vec<Vec3> = pieces.iter().flatten().copied().collect();
+    all.iter().filter(|&&p| all.iter().filter(|&&q| p.dist(q) <= tol).count() == 1).copied().collect()
 }
 
 /// The kernel's refusal of a geodesic that runs out of the surface's parameter box.

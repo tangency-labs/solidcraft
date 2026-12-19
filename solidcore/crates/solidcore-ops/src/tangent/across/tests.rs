@@ -6,7 +6,7 @@ use solidcore::math::det;
 use solidcore_record::brep::Brep;
 use solidcore_record::Vec3;
 
-use super::{boundary_chain, offset_across_faces, AcrossOffset};
+use super::{boundary_chain, offset_across_faces, offset_across_faces_legs, AcrossOffset};
 use crate::curve::{arc_length, OffsetSide};
 use crate::query::Query;
 use crate::sweep::{extrude, Curve, DraftCorner};
@@ -15,6 +15,11 @@ use crate::{Body, Error, Order};
 /// SolidCraft's smooth-edge angle: half a degree.
 const ANGLE: f64 = 0.008_726_646_259_971_648;
 const TOL: f64 = 1e-4;
+
+/// Every point on its face: an untrimmed sheet's faces are their parameter boxes.
+fn anywhere(_: usize, _: [f64; 3]) -> bool {
+    true
+}
 
 fn line(a: [f64; 2], b: [f64; 2]) -> Curve {
     Curve::Line {
@@ -86,6 +91,7 @@ fn offset(
             side,
             TOL,
             ANGLE,
+            &anywhere,
         )
     };
     try_side(OffsetSide::Left).or_else(|_| try_side(OffsetSide::Right))
@@ -259,6 +265,7 @@ fn bad_input_is_refused() {
             OffsetSide::Left,
             tol,
             angle,
+            &anywhere,
         )
     };
     for r in [
@@ -278,4 +285,102 @@ fn bad_input_is_refused() {
         boundary_chain(&body, &order, face, edge, 0.0),
         Err(Error::Argument)
     ));
+}
+
+/// The left edge's offset 25 of [`a_geodesic_runs_on_across_the_smooth_edge`] with a hole in the
+/// plane: the disc R2 about (16, 0, 5), which the caller's `on_face` says is off the plane. Each
+/// geodesic runs along z = its station's height, so the stations with z in (3, 7) run over the
+/// hole before the smooth edge: the offset leaves (the caller keeps the runs that stay), and the
+/// stations from z = 0 to 2 still cross, to the same line as without the hole.
+#[test]
+fn a_geodesic_over_a_hole_leaves_before_the_smooth_edge() {
+    let (body, record, order) = sheet(&[line([0.0, 0.0], [20.0, 0.0]), quarter()]);
+    let (face, edge) = pick(&record, [10.0, 0.0, 2.0], [0.0, 0.0, 5.0]);
+    let plane = face;
+    let holed = |f: usize, p: [f64; 3]| f != plane || (p[0] - 16.0).hypot(p[2] - 5.0) > 2.0;
+    let e = &record.edges[edge];
+    let at_z = |z: f64| {
+        // the left edge runs along z: its parameter at height z
+        let (_, s) =
+            crate::curve::samples_at_fractions(e.parameters(), Some(e.interval), &[0.0, 1.0])
+                .unwrap();
+        let [z0, z1] = [s[0].point[2], s[1].point[2]];
+        e.interval[0] + (e.interval[1] - e.interval[0]) * (z - z0) / (z1 - z0)
+    };
+    let go = |range: [f64; 2], side| {
+        offset_across_faces(
+            &body,
+            &order,
+            face,
+            e.parameters(),
+            range,
+            25.0,
+            side,
+            TOL,
+            ANGLE,
+            &holed,
+        )
+    };
+    let whole = go(e.interval, OffsetSide::Left).or_else(|_| go(e.interval, OffsetSide::Right));
+    assert!(
+        whole
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.to_string().contains("leaves the surface")),
+        "{whole:?}"
+    );
+    let mut low = [at_z(0.0), at_z(2.0)];
+    low.sort_by(f64::total_cmp);
+    let o = go(low, OffsetSide::Left)
+        .or_else(|_| go(low, OffsetSide::Right))
+        .unwrap();
+    assert!(o.crossed, "{o:?}");
+    let (x, y) = (20.0 + 10.0 * det::sin(0.5), 10.0 - 10.0 * det::cos(0.5));
+    for end in ends(&o) {
+        assert!(
+            (end[0] - x).abs() < 1e-3 && (end[1] - y).abs() < 1e-3,
+            "{end:?} against ({x}, {y})"
+        );
+    }
+    assert!((length(&o) - 2.0).abs() < 1e-3, "{}", length(&o));
+}
+
+/// The crossing of [`a_geodesic_runs_on_across_the_smooth_edge`] with one leg allowed: the
+/// geodesic needs two (the plane, then the cylinder), so it is refused as running over too many
+/// faces, not as leaving: a caller does not cut the offset there as if at the outline.
+#[test]
+fn a_geodesic_past_its_legs_is_not_read_as_leaving() {
+    let (body, record, order) = sheet(&[line([0.0, 0.0], [20.0, 0.0]), quarter()]);
+    let (face, edge) = pick(&record, [10.0, 0.0, 2.0], [0.0, 0.0, 5.0]);
+    let e = &record.edges[edge];
+    let go = |legs: usize, side| {
+        offset_across_faces_legs(
+            &body,
+            &order,
+            face,
+            e.parameters(),
+            e.interval,
+            25.0,
+            side,
+            TOL,
+            ANGLE,
+            &anywhere,
+            legs,
+        )
+    };
+    // the side into the plane: the one that builds with the legs it needs
+    let side = if go(2, OffsetSide::Left).is_ok() {
+        OffsetSide::Left
+    } else {
+        OffsetSide::Right
+    };
+    assert!(go(2, side).is_ok());
+    let r = go(1, side);
+    let says = r
+        .as_ref()
+        .err()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    assert!(r.is_err() && !says.contains("leaves the surface"), "{r:?}");
+    assert!(says.contains("more faces"), "{says}");
 }
