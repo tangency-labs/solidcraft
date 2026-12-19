@@ -557,6 +557,38 @@ fn analytic_trim_and_break_use_freeform_cutters() {
     assert!(shape.dist(Vec2::new(4.8296, 1.2941)) > 0.5);
 }
 
+/// #34203: Trim on a spline in a large sketch was refused with "intersection work limit
+/// exceeded": every short line of the sketch was tested against each span of the spline along its
+/// whole infinite line, so lines that never meet the spline used up the limit. Those lines are
+/// passed over now, and the trim cuts where it does with no other lines in the sketch.
+#[test]
+fn trim_on_a_spline_in_a_large_sketch_passes_over_lines_far_from_it() {
+    let trimmed = |band: usize, above: usize| {
+        let mut s = new_sketch();
+        let points: Vec<[f64; 2]> = (0..40).map(|i| [10.0 * i as f64, if i % 2 == 0 { -10.0 } else { 10.0 }]).collect();
+        let spline = ids(&run(&mut s, "sketch.spline.control_point", json!({"points": points, "connect": false}))["curves"])[0].clone();
+        run(&mut s, "sketch.line", json!({"points": [[105, -30], [105, 30]], "connect": false}));
+        // Short lines that do not touch the spline: `band` inside its height, `above` over it.
+        for (n, low) in [(band, -4.0), (above, 96.0)] {
+            for i in 0..n {
+                let (x, y) = (1000.0 + 5.0 * (i % 20) as f64, low + 8.0 * i as f64 / n as f64);
+                run(&mut s, "sketch.line", json!({"points": [[x, y], [x + 2.0, y]], "connect": false}));
+            }
+        }
+        match s.execute("sketch.trim", &json!({"curve": spline, "at": [52, 3]})) {
+            Ok(_) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        let sk = sketch(&s);
+        Ok((0..sk.curves.len()).filter(|&ci| sk.curves[ci].kind.is_freeform()).map(|ci| format!("{:?}", sk.exact_segs(ci))).collect::<Vec<_>>())
+    };
+    let alone = trimmed(0, 0).unwrap();
+    assert_eq!(alone.len(), 1, "one spline piece is left: {alone:?}");
+    for (band, above) in [(400, 0), (0, 1000), (400, 1000)] {
+        assert_eq!(trimmed(band, above).as_ref(), Ok(&alone), "{band} lines in the band, {above} above it");
+    }
+}
+
 /// #15619: two crossing lines trimmed back to a corner hold it with one Coincident. The first
 /// trim pins its new end on the other line; the second joins the ends, and that pin goes.
 #[test]
