@@ -17,7 +17,8 @@
 //! - Dragging the leader's arrowhead slides it along the joint (`weld.symbol.place {along}`), its
 //!   ends the run's ends (#28080).
 //! - The Annotations folder's Weld Symbols kind (its menu, and the group's eye) shows or hides
-//!   them all; they stay out of the way while a sketch is edited.
+//!   them all, and each weld's row has its own eye (W18, the design's
+//!   `visibility.hidden_weld_symbols`); they stay out of the way while a sketch is edited.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -417,9 +418,11 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         }),
         _ => None,
     };
+    // hidden from its row's eye (W18): the ids into a set once per frame, so the check stays flat
+    let hidden: std::collections::HashSet<u64> = app.session.visibility.hidden_weld_symbols.iter().copied().collect();
     for w in worked(app).iter() {
-        // a suppressed weld's symbol, and one hidden from its row (W87), is not drawn
-        if w.suppressed || app.session.folder_hidden(&hide_key(w.id)) {
+        // a suppressed weld's symbol, and one hidden from its row (W18) or the tree (W87), is not drawn
+        if w.suppressed || hidden.contains(&w.id) || app.session.folder_hidden(&hide_key(w.id)) {
             continue;
         }
         let (symbol, convention, look) = match &live {

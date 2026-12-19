@@ -100,7 +100,14 @@ fn faults(body: &Body, parts: &[(&str, &Body)]) -> Vec<String> {
         if let Some(&first) = deep.first() {
             // (The nearest face costs the kernel milliseconds a point: the first few say how deep.)
             let depth = deep.iter().take(4).filter_map(|p| part.nearest_face(*p)).map(|(d, _)| d).fold(0.0, f64::max);
-            out.push(format!("enters {name} at {} of {} points, {depth:.3} mm deep near [{:.2}, {:.2}, {:.2}]", deep.len(), points.len(), first.x, first.y, first.z));
+            out.push(format!(
+                "enters {name} at {} of {} points, {depth:.3} mm deep near [{:.2}, {:.2}, {:.2}]",
+                deep.len(),
+                points.len(),
+                first.x,
+                first.y,
+                first.z
+            ));
         }
     }
     out
@@ -146,7 +153,14 @@ fn write_scene(out: &std::path::Path, name: &str, parts: &[(&str, &Body)], beads
 /// way about `centre`, as `<name>.smb` with `.hl` and `.st`, and `<name>.beads` with a line to
 /// each bead left in the box (its root, its faces' first number, how many), so a picture can
 /// draw one bead blue and the others pale. Gives how many beads are in the box.
-fn write_corner(out: &std::path::Path, name: &str, parts: &[(&str, &Body)], beads: &[(usize, &Body)], centre: [f64; 3], half: f64) -> Result<usize, String> {
+fn write_corner(
+    out: &std::path::Path,
+    name: &str,
+    parts: &[(&str, &Body)],
+    beads: &[(usize, &Body)],
+    centre: [f64; 3],
+    half: f64,
+) -> Result<usize, String> {
     use solidcraft_kernel::{BoolOp, boolean, box_solid, ops::join_pieces};
     let (lo, hi) = (centre.map(|x| x - half), centre.map(|x| x + half));
     let window = box_solid(lo.into(), hi.into()).map_err(|e| e.to_string())?;
@@ -164,7 +178,9 @@ fn write_corner(out: &std::path::Path, name: &str, parts: &[(&str, &Body)], bead
         first += bead.face_count();
     }
     let numbers = |from: usize, count: usize| (from..from + count).map(|f| f.to_string()).collect::<Vec<_>>().join(",");
-    let scene = join_pieces(cut_parts.iter().cloned().chain(cut_beads.iter().map(|(_, bead)| bead.clone())).collect()).map_err(|e| e.to_string())?.ok_or("nothing to draw")?;
+    let scene = join_pieces(cut_parts.iter().cloned().chain(cut_beads.iter().map(|(_, bead)| bead.clone())).collect())
+        .map_err(|e| e.to_string())?
+        .ok_or("nothing to draw")?;
     scene.smlib().map_err(|e| e.to_string())?.write(&out.join(format!("{name}.smb")), false).map_err(|e| e.to_string())?;
     std::fs::write(out.join(format!("{name}.hl")), numbers(part_faces, first - part_faces)).map_err(|e| e.to_string())?;
     std::fs::write(out.join(format!("{name}.st")), numbers(0, part_faces)).map_err(|e| e.to_string())?;
@@ -185,10 +201,16 @@ fn frame_upper_roots_each_on_its_own() {
     let model = file.model.or(file.stale).expect("the model has geometry");
     let names = body_names(&model.records, model.bodies.len());
     // brace 17, post 12, rails 9 and 10, then the members crossing the brace's bead
-    let parts: Vec<(&str, &Body)> = [17, 12, 9, 10, 15, 16, 18].iter().map(|&n| member(&names, &model.bodies, n).expect("a Test_Frame member")).collect();
+    let parts: Vec<(&str, &Body)> =
+        [17, 12, 9, 10, 15, 16, 18].iter().map(|&n| member(&names, &model.bodies, n).expect("a Test_Frame member")).collect();
     let reading = Instant::now();
     let roots = solidcraft_doc::weld_build::fillet_joint_roots(&parts, [80.5, -137.18, 420.0], 85.0);
-    println!("CURVED upper joint: {} members, {} roots, read in {:.2} s (the joint read is not the builder's)", parts.len(), roots.len(), reading.elapsed().as_secs_f64());
+    println!(
+        "CURVED upper joint: {} members, {} roots, read in {:.2} s (the joint read is not the builder's)",
+        parts.len(),
+        roots.len(),
+        reading.elapsed().as_secs_f64()
+    );
     assert!(!roots.is_empty(), "no roots at the upper joint");
 
     // What each root is.
@@ -230,7 +252,10 @@ fn frame_upper_roots_each_on_its_own() {
     }
 
     let leg = |throat: f64| throat * SQRT_2;
-    let sizes = [("flat a3", Size { legs: [leg(3.0); 2], finish: Finish::Flat }), ("concave a3 h1", Size { legs: [leg(4.0); 2], finish: Finish::Concave { depth: 1.0 } })];
+    let sizes = [
+        ("flat a3", Size { legs: [leg(3.0); 2], finish: Finish::Flat }),
+        ("concave a3 h1", Size { legs: [leg(4.0); 2], finish: Finish::Concave { depth: 1.0 } }),
+    ];
     let mut list: Vec<String> = Vec::new();
     let mut failed = 0usize;
     // Each part as what cuts a bead off: its hollow is closed the first time a bead comes near
@@ -318,7 +343,13 @@ fn frame_upper_roots_each_on_its_own() {
                     for w in &wrong {
                         println!("CURVED     wrong: {w}");
                     }
-                    list.push(format!("{verdict:8} {label} root {i:02} {} edge {} on {}{}", owner.0, r.edge, below.0, if wrong.is_empty() { String::new() } else { format!(": {}", wrong.join("; ")) }));
+                    list.push(format!(
+                        "{verdict:8} {label} root {i:02} {} edge {} on {}{}",
+                        owner.0,
+                        r.edge,
+                        below.0,
+                        if wrong.is_empty() { String::new() } else { format!(": {}", wrong.join("; ")) }
+                    ));
                 }
                 Err(refusal) => {
                     let verdict = if by_rule(&refusal) {
@@ -340,11 +371,18 @@ fn frame_upper_roots_each_on_its_own() {
             "CURVED {label}: {} roots: {built} built and sound, {unsound} built but unsound, {hidden} wholly under another part, {refused} refused by rule, {short} the builder could not do; {covered:.1} of {length:.1} mm of the built roots carry bead, {faces} faces in all",
             roots.len()
         );
-        println!("CURVED {label}: of the time, reading and fitting {:.1} ms, sewing {:.1} ms, cutting at other parts {:.1} ms", spent[0] * 1e3, spent[1] * 1e3, spent[2] * 1e3);
+        println!(
+            "CURVED {label}: of the time, reading and fitting {:.1} ms, sewing {:.1} ms, cutting at other parts {:.1} ms",
+            spent[0] * 1e3,
+            spent[1] * 1e3,
+            spent[2] * 1e3
+        );
         if let Ok(dir) = std::env::var("CURVED_OUT") {
             let name = label.replace(' ', "-");
             match write_scene(std::path::Path::new(&dir), &name, &parts, &sound, &[]) {
-                Ok(bead_faces) => println!("CURVED {label}: {} sound solids ({bead_faces} faces) written for the pictures as {name}.smb", sound.len()),
+                Ok(bead_faces) => {
+                    println!("CURVED {label}: {} sound solids ({bead_faces} faces) written for the pictures as {name}.smb", sound.len())
+                }
                 Err(why) => println!("CURVED {label}: the pictures' scene was NOT written: {why}"),
             }
             // The place Alexander marked in rounds 3 to 8's concave pictures, close up: tube 16
@@ -354,14 +392,18 @@ fn frame_upper_roots_each_on_its_own() {
             // its own.
             let near: Vec<(usize, &Body)> = sound_roots.iter().copied().zip(&sound).collect();
             match write_corner(std::path::Path::new(&dir), &format!("{name}-corner"), &parts, &near, [58.8, -155.9, 422.3], 12.0) {
-                Ok(count) => println!("CURVED {label}: the marked place (tube 16 over rail 10's corner) written close up with {count} beads as {name}-corner.smb"),
+                Ok(count) => println!(
+                    "CURVED {label}: the marked place (tube 16 over rail 10's corner) written close up with {count} beads as {name}-corner.smb"
+                ),
                 Err(why) => println!("CURVED {label}: the close-up of the marked place was NOT written: {why}"),
             }
             // A second scene with the solids the check refuses in it too, for pictures with
             // no hole where a bead was built: the first stays, should this one not draw.
             if !refused_solids.is_empty() {
                 match write_scene(std::path::Path::new(&dir), &format!("{name}-all"), &parts, &sound, &refused_solids) {
-                    Ok(_) => println!("CURVED {label}: and with the {} solids the check refuses, drawn pale, as {name}-all.smb", refused_solids.len()),
+                    Ok(_) => {
+                        println!("CURVED {label}: and with the {} solids the check refuses, drawn pale, as {name}-all.smb", refused_solids.len())
+                    }
                     Err(why) => println!("CURVED {label}: the scene with the refused solids was NOT written: {why}"),
                 }
             }

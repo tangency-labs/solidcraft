@@ -1216,16 +1216,15 @@ pub fn meet_read(parts: &[(&Body, &Order)], meet: &Meet) -> Result<Option<MeetRe
                 most: (r.0, r.1),
             };
             // (the first joint's range read off its angle's blend)
-            let range = r
-                .4
-                .into_iter()
-                .chain(
-                    found
-                        .iter()
-                        .skip(1)
-                        .filter_map(|(joint, _)| range_of(k, &refs, joint).ok()),
-                )
-                .fold(at_middle, joined_range);
+            let range =
+                r.4.into_iter()
+                    .chain(
+                        found
+                            .iter()
+                            .skip(1)
+                            .filter_map(|(joint, _)| range_of(k, &refs, joint).ok()),
+                    )
+                    .fold(at_middle, joined_range);
             // a read cut short by a cancel is not a joint that is not read
             k.check_cancelled("meet_read")?;
             Ok((r, range))

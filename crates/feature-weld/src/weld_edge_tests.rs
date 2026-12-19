@@ -47,13 +47,7 @@ fn end(b: &Body, x: f64, y: f64) -> usize {
 }
 
 fn straight(across: [f64; 2], face: EdgeFace) -> EdgeWeld {
-    EdgeWeld {
-        start: [3.0, 0.0, 0.0],
-        path: vec![SeamPiece::Line { to: [3.0, 30.0, 0.0] }],
-        normal: [0.0, 0.0, 1.0],
-        across: vec![across],
-        face,
-    }
+    EdgeWeld { start: [3.0, 0.0, 0.0], path: vec![SeamPiece::Line { to: [3.0, 30.0, 0.0] }], normal: [0.0, 0.0, 1.0], across: vec![across], face }
 }
 
 #[test]
@@ -303,15 +297,7 @@ fn three_plates_take_one_cap() {
         EdgePlate { body: &b, end: end(&b, 1.5, 15.0) },
         EdgePlate { body: &c, end: end(&c, 2.5, 15.0) },
     ];
-    let e = edge_weld_on(
-        &plates,
-        [0.0, 0.0, 0.0],
-        &[SeamPiece::Line { to: [0.0, 30.0, 0.0] }],
-        None,
-        &WeldSettings::default(),
-        Level::C,
-    )
-    .unwrap();
+    let e = edge_weld_on(&plates, [0.0, 0.0, 0.0], &[SeamPiece::Line { to: [0.0, 30.0, 0.0] }], None, &WeldSettings::default(), Level::C).unwrap();
     close(volume(&e.body), segment(3.0, 0.75) * 30.0, 1e-9, "three plates");
 }
 
@@ -349,15 +335,7 @@ fn a_gap_within_a_tenth_of_the_thinner_plate_is_silent() {
 fn plates_reaching_into_each_other_give_a_notice() {
     let (a, b) = (plate(0.0, 3.0, 0.0), plate(2.7, 5.7, 0.0));
     let plates = [EdgePlate { body: &a, end: end(&a, 1.0, 15.0) }, EdgePlate { body: &b, end: end(&b, 5.0, 15.0) }];
-    let e = edge_weld_on(
-        &plates,
-        [3.0, 0.0, 0.0],
-        &[SeamPiece::Line { to: [3.0, 30.0, 0.0] }],
-        None,
-        &WeldSettings::default(),
-        Level::C,
-    )
-    .unwrap();
+    let e = edge_weld_on(&plates, [3.0, 0.0, 0.0], &[SeamPiece::Line { to: [3.0, 30.0, 0.0] }], None, &WeldSettings::default(), Level::C).unwrap();
     check(&e.body, "overlap");
     assert!(matches!(e.notices[..], [EdgeNotice::Overlap { by }] if (by - 0.3).abs() < 1e-9), "{:?}", e.notices);
 }
@@ -371,15 +349,7 @@ fn a_leaning_end_gives_a_notice() {
     let turn = [[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [4.5 - 4.5 * c, 0.0, 4.5 * s, 1.0]];
     let b = solidcraft_kernel::transform_matrix(&b, turn).unwrap();
     let plates = [EdgePlate { body: &a, end: end(&a, 1.5, 15.0) }, EdgePlate { body: &b, end: end(&b, 4.5, 15.0) }];
-    let e = edge_weld_on(
-        &plates,
-        [3.0, 0.0, 0.0],
-        &[SeamPiece::Line { to: [3.0, 30.0, 0.0] }],
-        None,
-        &WeldSettings::default(),
-        Level::C,
-    )
-    .unwrap();
+    let e = edge_weld_on(&plates, [3.0, 0.0, 0.0], &[SeamPiece::Line { to: [3.0, 30.0, 0.0] }], None, &WeldSettings::default(), Level::C).unwrap();
     check(&e.body, "leaning end");
     assert!(e.notices.iter().any(|n| matches!(n, EdgeNotice::Tilt { degrees } if (degrees - 2.0).abs() < 1e-6)), "{:?}", e.notices);
 }
@@ -462,14 +432,7 @@ fn one_plate_is_refused() {
     let a = plate(0.0, 3.0, 0.0);
     let plates = [EdgePlate { body: &a, end: end(&a, 1.5, 15.0) }];
     assert!(matches!(
-        edge_weld_on(
-            &plates,
-            [0.0, 0.0, 0.0],
-            &[SeamPiece::Line { to: [0.0, 30.0, 0.0] }],
-            None,
-            &WeldSettings::default(),
-            Level::C
-        ),
+        edge_weld_on(&plates, [0.0, 0.0, 0.0], &[SeamPiece::Line { to: [0.0, 30.0, 0.0] }], None, &WeldSettings::default(), Level::C),
         Err(EdgeRefusal::OnePlate)
     ));
 }
@@ -652,7 +615,11 @@ fn an_edge_weld_bendcap_follows_a_flush_joint_round_a_bend() {
         .iter()
         // on top only: the bottom ends and the legs' far ends are flush joints too
         .filter(|j| j.kind == JointKind::Flush && j.air[2] > 0.5)
-        .map(|j| EdgeRun { edge: edge_weld_found(parts, j, None, [End::Square; 2], &WeldSettings::default(), Level::C).unwrap(), path: j.path, normal: j.air })
+        .map(|j| EdgeRun {
+            edge: edge_weld_found(parts, j, None, [End::Square; 2], &WeldSettings::default(), Level::C).unwrap(),
+            path: j.path,
+            normal: j.air,
+        })
         .collect();
     assert_eq!(runs.len(), 3, "two legs and the bend");
     let got = edge_welds_joined(runs, EdgeCorner::Wrap).unwrap();

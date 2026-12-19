@@ -452,7 +452,8 @@ fn into_face(part: &Body, face: usize, p: [f64; 3], joint: &FoundJoint) -> [f64;
     };
     let (x, y): ([f64; 3], [f64; 3]) = (plane.x.into(), plane.y.into());
     let [a, b] = joint.path;
-    let (Some(n), Some(e)) = (unit([x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]]), unit([0, 1, 2].map(|k| b[k] - a[k])))
+    let (Some(n), Some(e)) =
+        (unit([x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]]), unit([0, 1, 2].map(|k| b[k] - a[k])))
     else {
         return p;
     };
@@ -473,11 +474,7 @@ fn in_a_part(picked: &PickedJoint, parts: &[&Body], middle: [f64; 3], leg: Optio
     // buried edges between 1 mm and a wall deep turn up
     let depth = leg.map_or(1.0, |leg| leg * std::f64::consts::SQRT_2 / 3.0);
     let at = [0, 1, 2].map(|k| middle[k] + depth * picked.joint.air[k]);
-    picked
-        .parts
-        .iter()
-        .filter_map(|&p| parts.get(p))
-        .any(|part| matches!(part.classify_point(at.into()), Ok(solidcraft_kernel::PointClass::Inside)))
+    picked.parts.iter().filter_map(|&p| parts.get(p)).any(|part| matches!(part.classify_point(at.into()), Ok(solidcraft_kernel::PointClass::Inside)))
 }
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {

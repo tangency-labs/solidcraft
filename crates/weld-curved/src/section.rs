@@ -11,8 +11,8 @@ use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::bead::End;
 
 use crate::stock::{Face, Part, Rim};
-use crate::{Cover, Ends, Finish};
 use crate::surf::Surf;
+use crate::{Cover, Ends, Finish};
 
 /// Thinner than this (mm) no bead is laid: the weld tolerance (0.1 mm, half the tightest fillet
 /// size limit of ISO 5817:2023 Table 1, No. 1.20 level C, 0.2 mm).
@@ -171,7 +171,10 @@ impl std::fmt::Display for Flaw {
             Flaw::Cut(which, long) => write!(f, "a sharp edge of its part cuts the {which} leg to {long:.3} mm (under {THIN} mm)"),
             Flaw::Thin(size) => write!(f, "the bead would be {size:.3} mm thin (under {THIN} mm)"),
             Flaw::FaceInStock => write!(f, "the bead's face would cut into a part"),
-            Flaw::Step([wall, seat, face]) => write!(f, "the bead steps where the faces under the legs change: its wall toe moves {wall:.3} mm, its seat toe {seat:.3} mm, its face {face:.3} mm"),
+            Flaw::Step([wall, seat, face]) => write!(
+                f,
+                "the bead steps where the faces under the legs change: its wall toe moves {wall:.3} mm, its seat toe {seat:.3} mm, its face {face:.3} mm"
+            ),
         }
     }
 }
@@ -522,7 +525,8 @@ impl<'a> Tracer<'a> {
     fn seat_leg(&self, t: f64, r: Vec3, tan: Vec3, toward: Vec3, z: f64) -> Result<(usize, Leg), Flaw> {
         let mut best: Option<(usize, Leg, Surf)> = None;
         if !self.over.is_empty() {
-            let seats = std::iter::once((&self.seat, self.seat_face, &self.on_seat)).chain(self.over.iter().map(|over| (&over.part, over.face, &over.on)));
+            let seats =
+                std::iter::once((&self.seat, self.seat_face, &self.on_seat)).chain(self.over.iter().map(|over| (&over.part, over.face, &over.on)));
             for (k, (part, face, on)) in seats.enumerate() {
                 let lies = on.iter().any(|[from, to]| t >= *from && t <= *to);
                 let Some(leg) = self.leg_from_beside(part, face, lies, r, tan, toward, z) else { continue };
@@ -595,7 +599,13 @@ impl<'a> Tracer<'a> {
         for (which, (limit, out)) in limits.iter_mut().zip(flush).enumerate() {
             if out {
                 let near = |t: &f64| if which == 0 { *t - a } else { b - *t };
-                let other = if flush == [true; 2] || shared { half } else if which == 0 { b } else { a };
+                let other = if flush == [true; 2] || shared {
+                    half
+                } else if which == 0 {
+                    b
+                } else {
+                    a
+                };
                 *limit = met.iter().copied().min_by(|s, t| near(s).total_cmp(&near(t))).filter(|t| near(t) < near(&other)).unwrap_or(other);
             }
         }
@@ -614,9 +624,7 @@ impl<'a> Tracer<'a> {
                 continue;
             }
             if end == End::Square {
-                if out
-                    && let (Some(stop), Some(slot)) = (self.stop(which, limit), stretch.get_mut(which))
-                {
+                if out && let (Some(stop), Some(slot)) = (self.stop(which, limit), stretch.get_mut(which)) {
                     *slot = stop;
                 }
                 continue;
@@ -829,11 +837,18 @@ impl<'a> Tracer<'a> {
             return Err(Flaw::Flat(open.to_degrees()));
         }
         let (wall, (on, seat)) = if beyond {
-            (self.open_leg(&self.wall, self.wall_face, "wall", r, tan, dw, on_wall)?, (0, self.open_leg(&self.seat, self.seat_face, "seat", r, tan, ds, on_seat)?))
+            (
+                self.open_leg(&self.wall, self.wall_face, "wall", r, tan, dw, on_wall)?,
+                (0, self.open_leg(&self.seat, self.seat_face, "seat", r, tan, ds, on_seat)?),
+            )
         } else {
             (self.leg(&self.wall, self.wall_face, Some(self.edge), "wall", r, tan, dw, on_wall)?, self.seat_leg(t, r, tan, ds, on_seat)?)
         };
-        let evened = self.prouder.borrow().as_ref().map_or(0.0, |([from, to], values)| through(values, (t - from) / (to - from) * values.len().saturating_sub(1) as f64));
+        let evened = self
+            .prouder
+            .borrow()
+            .as_ref()
+            .map_or(0.0, |([from, to], values)| through(values, (t - from) / (to - from) * values.len().saturating_sub(1) as f64));
         let (face, prouder) = self.face(r, tan, &wall, (self.seat_of(on), &seat), [share, share * dome], evened)?;
         Ok(Section { t, r, tan, wall, seat, face, open, beyond, shaped, on, prouder })
     }
@@ -841,7 +856,17 @@ impl<'a> Tracer<'a> {
     /// One leg from the root `r` along `toward`, of size `z`, on the faces of `part` from `first`.
     /// `root_edge` is the root's own edge on the wall's part (it is no rim to cross); the seat's
     /// leg has none, and may start on its face's rim.
-    fn leg(&self, part: &Part<'_>, first: usize, root_edge: Option<usize>, which: &'static str, r: Vec3, tan: Vec3, toward: Vec3, z: f64) -> Result<Leg, Flaw> {
+    fn leg(
+        &self,
+        part: &Part<'_>,
+        first: usize,
+        root_edge: Option<usize>,
+        which: &'static str,
+        r: Vec3,
+        tan: Vec3,
+        toward: Vec3,
+        z: f64,
+    ) -> Result<Leg, Flaw> {
         let mut leg = Leg { pts: vec![r], faces: Vec::new(), exits: Vec::new() };
         let (mut face, mut from, mut heading, mut skip) = (first, r, toward, root_edge);
         let mut hits = Vec::new();
@@ -879,8 +904,13 @@ impl<'a> Tracer<'a> {
                 // edge (its answer costs a quarter of a millisecond, and a root that runs along
                 // a rim asks at every section); after that the side says it.
                 let set_off = cut.rate(0.0);
-                let side = surf.normal(from).zip(rim.along(from)).map(|(n, along)| set_off.dot(n.cross(along)) / set_off.len().max(1e-12)).filter(|side| side.abs() > 1e-3);
-                let known = side.and_then(|side| data.starts.borrow().get(&rim.edge).map(|&(was, stayed)| if (side > 0.0) == was { stayed } else { !stayed }));
+                let side = surf
+                    .normal(from)
+                    .zip(rim.along(from))
+                    .map(|(n, along)| set_off.dot(n.cross(along)) / set_off.len().max(1e-12))
+                    .filter(|side| side.abs() > 1e-3);
+                let known = side
+                    .and_then(|side| data.starts.borrow().get(&rim.edge).map(|&(was, stayed)| if (side > 0.0) == was { stayed } else { !stayed }));
                 let stays = known.unwrap_or_else(|| {
                     let stays = part.body.point_lies_on_face(face, cut.at(cut.step(PROBE)), ON_FACE).ok().flatten().is_some();
                     if let Some(side) = side {
@@ -963,7 +993,15 @@ impl<'a> Tracer<'a> {
     /// asked and `evened` (mm) prouder, or as near it as stays out of the parts; and how much
     /// prouder than asked that is. `dips`, `stands`: what
     /// the face keeps here of the depth it dips by or the height it stands proud.
-    fn face(&self, r: Vec3, tan: Vec3, wall: &Leg, (seat_part, seat): (&Part<'_>, &Leg), [dips, stands]: [f64; 2], evened: f64) -> Result<(Vec<Vec3>, f64), Flaw> {
+    fn face(
+        &self,
+        r: Vec3,
+        tan: Vec3,
+        wall: &Leg,
+        (seat_part, seat): (&Part<'_>, &Leg),
+        [dips, stands]: [f64; 2],
+        evened: f64,
+    ) -> Result<(Vec<Vec3>, f64), Flaw> {
         let (w, s) = (wall.toe(), seat.toe());
         for (leg, which, toe) in [(wall, "wall", w), (seat, "seat", s)] {
             let long = (toe - r).len();
@@ -985,7 +1023,8 @@ impl<'a> Tracer<'a> {
         // own ways out at the root. Not the way from the root to that line: where a leg runs
         // round a corner its toe drops behind the root, the line between the toes passes under
         // the root, and that way points into the parts.
-        let out = wall_surfs.first().and_then(|x| x.normal(r)).zip(seat_surfs.first().and_then(|x| x.normal(r))).and_then(|(a, b)| way_out(a + b, tan, c));
+        let out =
+            wall_surfs.first().and_then(|x| x.normal(r)).zip(seat_surfs.first().and_then(|x| x.normal(r))).and_then(|(a, b)| way_out(a + b, tan, c));
         let Some(m) = out.or_else(|| rise.normalized()) else { return Err(Flaw::Thin(0.0)) };
         // How far the line between the toes stands out of the root: nothing, or less, where
         // the toes have dropped behind it. There no flat or concave face is to be had, and the
@@ -1002,12 +1041,15 @@ impl<'a> Tracer<'a> {
             Finish::Concave { depth } => -(depth * dips).max(0.0).min(0.9 * throat.max(0.0)).min((throat - THIN).max(0.0)).min(0.45 * long),
             Finish::Convex { height } => (height * stands).max(0.0).min(0.45 * long),
         };
-        let (Some(nw), Some(ns)) = (wall_surfs.last().and_then(|x| x.normal(w)), seat_surfs.last().and_then(|x| x.normal(s))) else { return Err(Flaw::NoPoint) };
+        let (Some(nw), Some(ns)) = (wall_surfs.last().and_then(|x| x.normal(w)), seat_surfs.last().and_then(|x| x.normal(s))) else {
+            return Err(Flaw::NoPoint);
+        };
         // Whether `p` lies in a leg's part, or less than `need` over it: by the surface of the
         // leg's piece nearest it. (A part's other faces say nothing here: beside a tube's
         // rounded corner a point is below the level of the flat and still in the air.)
         let under = |leg: &Leg, surfs: &[Surf], p: Vec3, need: f64| -> bool {
-            let nearest = leg.pts.windows(2).zip(surfs).min_by(|(a, _), (b, _)| p.dist_to_segment(a[0], a[1]).total_cmp(&p.dist_to_segment(b[0], b[1])));
+            let nearest =
+                leg.pts.windows(2).zip(surfs).min_by(|(a, _), (b, _)| p.dist_to_segment(a[0], a[1]).total_cmp(&p.dist_to_segment(b[0], b[1])));
             nearest.is_some_and(|(_, surf)| surf.off(p) < need)
         };
         // The face must leave each part at its toe, and stand the weld tolerance off both parts

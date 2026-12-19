@@ -125,9 +125,10 @@ pub fn mesh(body: &mut Body, edges: &[EdgeInfo], chord: Option<f64>) -> Result<M
     let size = diagonal(edges.iter().flat_map(|e| e.points.iter().copied()));
     let (record, order) = solidcore_convert::brep::to_record(&mut body.kernel, &mut body.brep)
         .map_err(|e| format!("converting to the record: {e}"))?;
-    let tolerance = chord
-        .filter(|c| c.is_finite() && *c > 0.0)
-        .map_or_else(|| solidcore_tess::MeshTolerance::display_of(size), solidcore_tess::MeshTolerance::display);
+    let tolerance = chord.filter(|c| c.is_finite() && *c > 0.0).map_or_else(
+        || solidcore_tess::MeshTolerance::display_of(size),
+        solidcore_tess::MeshTolerance::display,
+    );
     let (plan, _) =
         solidcore_tess::plan(&record, &tolerance, size).map_err(|e| format!("meshing: {e}"))?;
     let (mesh, refused) = plan.evaluate();

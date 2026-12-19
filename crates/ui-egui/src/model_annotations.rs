@@ -619,7 +619,10 @@ fn weld_rows(
         let Some(w) = welds.iter().find(|w| w.id == id) else { return };
         let row_key = symbol_row_key(id);
         let hide = crate::model_weld_symbols::hide_key(id);
-        let visible = !app.session.folder_hidden(&hide);
+        // hidden from its row's eye (`weld.symbol.visibility`, W18) or from the tree's menu (W87)
+        let listed = app.session.visibility.hidden_weld_symbols.contains(&id);
+        let tree_hidden = app.session.folder_hidden(&hide);
+        let visible = !listed && !tree_hidden;
         let label = crate::model_weld_symbols::caption(w, |s| ctx.fonts_mut(|f| f.has_glyphs(&font, s)));
         let r = crate::browser::weld_item_row(
             app,
@@ -645,7 +648,16 @@ fn weld_rows(
             crate::browser::hover_weld(app, id);
         }
         if r.eye {
-            let _ = app.run("browser.visibility", serde_json::json!({"tree_folders": [hide], "visible": !visible}));
+            if visible {
+                let _ = app.run("weld.symbol.visibility", serde_json::json!({"ids": [id], "visible": false}));
+            } else {
+                if listed {
+                    let _ = app.run("weld.symbol.visibility", serde_json::json!({"ids": [id], "visible": true}));
+                }
+                if tree_hidden {
+                    let _ = app.run("browser.visibility", serde_json::json!({"tree_folders": [hide], "visible": true}));
+                }
+            }
         } else if r.clicked {
             crate::browser::pick_weld_row(app, id, r.how.as_ref(), symbol_row_key);
         }

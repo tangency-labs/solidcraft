@@ -604,8 +604,18 @@ impl WeldPanelState {
         }
         self.unit = unit;
         let s = &mut self.size;
-        for text in [&mut s.a, &mut s.z, &mut s.h, &mut s.d, &mut s.t, &mut s.w, &mut self.span_pitch, &mut self.span_length, &mut self.span_gap, &mut self.extent_length]
-        {
+        for text in [
+            &mut s.a,
+            &mut s.z,
+            &mut s.h,
+            &mut s.d,
+            &mut s.t,
+            &mut s.w,
+            &mut self.span_pitch,
+            &mut self.span_length,
+            &mut self.span_gap,
+            &mut self.extent_length,
+        ] {
             if !text.trim().is_empty() {
                 *text = round(text);
             }
@@ -826,7 +836,11 @@ impl WeldPanelState {
     /// The intermittent lengths' pitch as saved (an expression): typed, or the length plus the
     /// gap (6b), each bare number with the panel's unit written, as `pitch_mm` reads it.
     pub fn span_pitch_text(&self) -> String {
-        if self.span_by_gap == 1 { format!("({}) + ({})", self.sent(self.span_length.trim()), self.sent(self.span_gap.trim())) } else { self.sent(&self.span_pitch) }
+        if self.span_by_gap == 1 {
+            format!("({}) + ({})", self.sent(self.span_length.trim()), self.sent(self.span_gap.trim()))
+        } else {
+            self.sent(&self.span_pitch)
+        }
     }
 
     /// The intermittent lengths' pitch in mm, where the boxes hold numbers.

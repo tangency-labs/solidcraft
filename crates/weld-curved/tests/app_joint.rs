@@ -55,7 +55,8 @@ fn straight(parts: &[(&str, &Body)], roots: &[Root], size: Size, s: &WeldSetting
     let joined: Vec<(&Root, Ends)> = roots.iter().zip(curved_joint_ends(s, parts, roots)).collect();
     let made = solidcraft_kernel::map_on_threads(&joined, usize::MAX, |(r, ends)| {
         let others: Vec<&Cover> = covers.iter().enumerate().filter(|(k, _)| *k != r.rest && *k != r.below).map(|(_, c)| c).collect();
-        let joint = Joint { wall: parts[r.rest].1, wall_face: r.wall, edge: r.edge, seat: parts[r.below].1, seat_face: r.support_face, others: &others };
+        let joint =
+            Joint { wall: parts[r.rest].1, wall_face: r.wall, edge: r.edge, seat: parts[r.below].1, seat_face: r.support_face, others: &others };
         let sewn = fillet_sewn_ended(&joint, size, ends).ok()?;
         let cut = sewn.trimmed(&others).bodies;
         Some((sewn.bead.bodies, cut))
@@ -222,12 +223,18 @@ fn frame_slow_cuts_saved() {
     let size = Size { legs: [3.0 * std::f64::consts::SQRT_2; 2], finish: Finish::Flat };
     for r in &roots {
         let others: Vec<&Cover> = covers.iter().enumerate().filter(|(k, _)| *k != r.rest && *k != r.below).map(|(_, c)| c).collect();
-        let joint = Joint { wall: parts[r.rest].1, wall_face: r.wall, edge: r.edge, seat: parts[r.below].1, seat_face: r.support_face, others: &others };
+        let joint =
+            Joint { wall: parts[r.rest].1, wall_face: r.wall, edge: r.edge, seat: parts[r.below].1, seat_face: r.support_face, others: &others };
         if let Ok(sewn) = fillet_sewn(&joint, size) {
             let _ = sewn.trimmed(&others);
         }
     }
-    let mut saved: Vec<String> = std::fs::read_dir(&dir).expect("the folder reads").flatten().map(|f| f.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with("-bead.smb")).collect();
+    let mut saved: Vec<String> = std::fs::read_dir(&dir)
+        .expect("the folder reads")
+        .flatten()
+        .map(|f| f.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with("-bead.smb"))
+        .collect();
     saved.sort();
     println!("APP {} slow cuts saved; the slowest: {:?}", saved.len(), saved.iter().rev().take(4).collect::<Vec<_>>());
     assert!(!saved.is_empty(), "no cut took over 100 ms");
@@ -266,9 +273,17 @@ fn frame_upper_joint_wait() {
         let show = seconds(started);
         let built = task.build(&s, &parts).expect("the weld builds");
         let all = seconds(started);
-        println!("WAIT {what}: {} solids shown after {show:.3} s; {} solids cut and checked after {all:.3} s in all", shown.len(), built.bodies.len());
+        println!(
+            "WAIT {what}: {} solids shown after {show:.3} s; {} solids cut and checked after {all:.3} s in all",
+            shown.len(),
+            built.bodies.len()
+        );
         if s.face == "concave" {
-            println!("WAIT against the triangle builder's {RUN_27:.0} s for this joint in this size (Run 27): shown {:.0} times sooner, cut and all {:.0} times sooner", RUN_27 / show, RUN_27 / all);
+            println!(
+                "WAIT against the triangle builder's {RUN_27:.0} s for this joint in this size (Run 27): shown {:.0} times sooner, cut and all {:.0} times sooner",
+                RUN_27 / show,
+                RUN_27 / all
+            );
         }
         if resized {
             let (fresh, _) = WeldEdit::with_curved(true).next_task().draft_beads(&s, &parts).expect("beads to show");
@@ -284,18 +299,32 @@ fn frame_upper_joint_wait() {
     }
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let leg = |throat: f64| [throat * std::f64::consts::SQRT_2; 2];
-    for (what, size) in [("flat a3", Size { legs: leg(3.0), finish: Finish::Flat }), ("concave a3 h1", Size { legs: leg(4.0), finish: Finish::Concave { depth: 1.0 } })] {
+    for (what, size) in [
+        ("flat a3", Size { legs: leg(3.0), finish: Finish::Flat }),
+        ("concave a3 h1", Size { legs: leg(4.0), finish: Finish::Concave { depth: 1.0 } }),
+    ] {
         // each root: its name, then the ms to show it, the kernel's sewing in that, and its cuts
         let alone: Vec<(String, [f64; 3])> = roots
             .iter()
             .filter_map(|r| {
                 let others: Vec<&Cover> = covers.iter().enumerate().filter(|(k, _)| *k != r.rest && *k != r.below).map(|(_, c)| c).collect();
-                let joint = Joint { wall: parts[r.rest].1, wall_face: r.wall, edge: r.edge, seat: parts[r.below].1, seat_face: r.support_face, others: &others };
+                let joint = Joint {
+                    wall: parts[r.rest].1,
+                    wall_face: r.wall,
+                    edge: r.edge,
+                    seat: parts[r.below].1,
+                    seat_face: r.support_face,
+                    others: &others,
+                };
                 // (twice, the better one kept: the first may have to read a part)
                 let sewn = [fillet_sewn(&joint, size).ok()?, fillet_sewn(&joint, size).ok()?];
-                let sewn = sewn.into_iter().min_by(|a, b| (a.bead.stats.trace + a.bead.stats.sew).total_cmp(&(b.bead.stats.trace + b.bead.stats.sew)))?;
+                let sewn =
+                    sewn.into_iter().min_by(|a, b| (a.bead.stats.trace + a.bead.stats.sew).total_cmp(&(b.bead.stats.trace + b.bead.stats.sew)))?;
                 let st = sewn.bead.stats;
-                Some((format!("{} edge {}", parts[r.rest].0, r.edge), [(st.trace + st.sew) * 1e3, st.sew * 1e3, sewn.trimmed(&others).stats.trim * 1e3]))
+                Some((
+                    format!("{} edge {}", parts[r.rest].0, r.edge),
+                    [(st.trace + st.sew) * 1e3, st.sew * 1e3, sewn.trimmed(&others).stats.trim * 1e3],
+                ))
             })
             .collect();
         for (stage, k) in [("to show", 0), ("the cuts", 2)] {
@@ -314,7 +343,8 @@ fn frame_upper_joint_wait() {
         // The same work on more and fewer threads, the longest roots first as the app takes them.
         let joint = |r: &Root, covers: &[Cover]| {
             let others: Vec<&Cover> = covers.iter().enumerate().filter(|(k, _)| *k != r.rest && *k != r.below).map(|(_, c)| c).collect();
-            let joint = Joint { wall: parts[r.rest].1, wall_face: r.wall, edge: r.edge, seat: parts[r.below].1, seat_face: r.support_face, others: &others };
+            let joint =
+                Joint { wall: parts[r.rest].1, wall_face: r.wall, edge: r.edge, seat: parts[r.below].1, seat_face: r.support_face, others: &others };
             fillet_sewn(&joint, size).ok()
         };
         let mut queue: Vec<_> = roots.iter().filter_map(|r| Some((r, joint(r, &covers)?))).collect();
@@ -403,10 +433,18 @@ fn frame_edges_picked_one_by_one_take_curved_beads() {
         }
         match task.build(&s, &parts) {
             Ok(built) => {
-                if let Some(note) = built.notices.iter().filter_map(solidcraft_doc::weld_build::WeldNotice::text).find(|note| note.starts_with("No bead on")) {
+                if let Some(note) =
+                    built.notices.iter().filter_map(solidcraft_doc::weld_build::WeldNotice::text).find(|note| note.starts_with("No bead on"))
+                {
                     wrong.push(format!("{what}: {note}"));
                 }
-                println!("APP {what}: {} picks, {} roots; {shown} solids shown after {waited:.2} s, {} solids cut after {:.2} s in all", picks.len(), roots.len(), built.bodies.len(), started.elapsed().as_secs_f64());
+                println!(
+                    "APP {what}: {} picks, {} roots; {shown} solids shown after {waited:.2} s, {} solids cut after {:.2} s in all",
+                    picks.len(),
+                    roots.len(),
+                    built.bodies.len(),
+                    started.elapsed().as_secs_f64()
+                );
                 for note in built.notices.iter().filter_map(solidcraft_doc::weld_build::WeldNotice::text) {
                     println!("APP {what}, told: {note}");
                 }
@@ -479,7 +517,11 @@ fn frame_holes_in_a_beam_take_beads_all_round() {
         ("the oval", &oval[..], false),
     ] {
         let sizes = ["square", "tapered", "rounded"].map(|ends| {
-            let s = WeldSettings { ends: ends.into(), all_around: false, ..fillet_around(&[("a", 3.0)], "flat", edges.iter().map(|&e| pick(e)).collect()) };
+            let s = WeldSettings {
+                ends: ends.into(),
+                all_around: false,
+                ..fillet_around(&[("a", 3.0)], "flat", edges.iter().map(|&e| pick(e)).collect())
+            };
             WeldEdit::with_curved(true).next_task().build(&s, &parts).map_or(f64::NAN, |built| volumes(&built.bodies).iter().sum::<f64>())
         });
         let [square, tapered, rounded] = sizes;
@@ -497,7 +539,9 @@ fn frame_holes_in_a_beam_take_beads_all_round() {
     let [a, b] = curve.interval();
     let pick = vec![edge_pick("Rect Tube 40x40x3 (18)", 2, curve.point(0.5 * (a + b)).expect("a middle").into())];
     let mut plain: Option<(usize, f64)> = None;
-    for (face, ends) in [("standard", "square"), ("standard", "rounded"), ("standard", "tapered"), ("concave", "square"), ("concave", "rounded"), ("flat", "rounded")] {
+    for (face, ends) in
+        [("standard", "square"), ("standard", "rounded"), ("standard", "tapered"), ("concave", "square"), ("concave", "rounded"), ("flat", "rounded")]
+    {
         let s = WeldSettings { ends: ends.into(), all_around: true, ..fillet_around(&[("a", 3.0), ("h", 1.0)], face, pick.clone()) };
         let what = format!("the diagonal all around, {face} {ends}");
         let task = WeldEdit::with_curved(true).next_task();
@@ -528,7 +572,9 @@ fn frame_holes_in_a_beam_take_beads_all_round() {
     // His pictures of 16 Dec, 10:10: a mitred rail corner, whose weld runs out to flush at both ends,
     // and the diagonal tube's long edge on a rail's rounded corner. Every choice of ends is another
     // bead, and each is built whole.
-    for (what, member, edges) in [("a mitred corner", "Rect Tube 40x40x3 (9)", &[24, 25, 26][..]), ("the diagonal on the rail", "Rect Tube 40x40x3 (18)", &[2][..])] {
+    for (what, member, edges) in
+        [("a mitred corner", "Rect Tube 40x40x3 (9)", &[24, 25, 26][..]), ("the diagonal on the rail", "Rect Tube 40x40x3 (18)", &[2][..])]
+    {
         let (_, body) = *parts.iter().find(|p| p.0 == member).expect("the member");
         let picks: Vec<WeldPick> = edges
             .iter()
@@ -604,7 +650,11 @@ fn frame_post_on_two_tubes_is_one_weld() {
     let (post, body) = *parts.iter().find(|p| p.0 == "Round Tube 38x1").expect("the post");
     let edges = [0, 11, 10, 9, 12, 1];
     let curves = edges.map(|e| body.edge_curve(e).expect("a curve"));
-    let picks = edges.iter().zip(&curves).map(|(&e, c)| edge_pick(post, e, c.point(0.5 * (c.interval()[0] + c.interval()[1])).expect("a middle").into())).collect();
+    let picks = edges
+        .iter()
+        .zip(&curves)
+        .map(|(&e, c)| edge_pick(post, e, c.point(0.5 * (c.interval()[0] + c.interval()[1])).expect("a middle").into()))
+        .collect();
     let s = WeldSettings { all_around: false, ..fillet_around(&[("a", 3.0)], "standard", picks) };
     let axis = Vec3::new(80.5, 162.8243, 0.0);
     let out = |p: Vec3| Vec3::new(p.x - axis.x, p.y - axis.y, 0.0);
@@ -631,7 +681,12 @@ fn frame_post_on_two_tubes_is_one_weld() {
         let toes: Vec<Vec3> = corners
             .iter()
             .filter(|c| c.iter().any(|q| (*q - p).len() < 1e-3))
-            .filter_map(|c| c.iter().copied().filter(|q| (*q - p).len() < 7.0 && (*q - p).dot(round).abs() < 1e-3).max_by(|a, b| out(*a).len().total_cmp(&out(*b).len())))
+            .filter_map(|c| {
+                c.iter()
+                    .copied()
+                    .filter(|q| (*q - p).len() < 7.0 && (*q - p).dot(round).abs() < 1e-3)
+                    .max_by(|a, b| out(*a).len().total_cmp(&out(*b).len()))
+            })
             .collect();
         let apart = toes.iter().flat_map(|a| toes.iter().map(move |b| (*a - *b).len())).fold(0.0, f64::max);
         println!("APP post, at [{:.2}, {:.2}]: {} beads meet, their toes {apart:.6} mm apart", p.x, p.y, toes.len());
@@ -662,7 +717,10 @@ fn frame_post_on_two_tubes_is_one_weld() {
         let asked = started.elapsed().as_secs_f64();
         let started = Instant::now();
         let beads = WeldEdit::with_curved(true).next_task().draft_beads(&some, &parts).map_or(0, |(beads, _)| beads.len());
-        println!("APP post, {picks} edges picked: whether it is a ring ({closed}) told in {asked:.2} s; {beads} solids shown after {:.2} s", started.elapsed().as_secs_f64());
+        println!(
+            "APP post, {picks} edges picked: whether it is a ring ({closed}) told in {asked:.2} s; {beads} solids shown after {:.2} s",
+            started.elapsed().as_secs_f64()
+        );
     }
     let mut inside = 0;
     for (k, b) in shown.iter().enumerate() {
@@ -684,7 +742,12 @@ fn frame_post_on_two_tubes_is_one_weld() {
             })
             .collect();
         let sections: Vec<&Vec<Vec3>> = within.iter().filter(|&&e| drawn.shaded_edge_visible(e)).map(|&e| &drawn.edges[e]).collect();
-        println!("APP post, bead {k}: {visible} of {} lines drawn; {} lines lie within its face, {} of them drawn", drawn.edges.len(), within.len(), sections.len());
+        println!(
+            "APP post, bead {k}: {visible} of {} lines drawn; {} lines lie within its face, {} of them drawn",
+            drawn.edges.len(),
+            within.len(),
+            sections.len()
+        );
         inside += sections.len();
         for line in sections {
             let (Some(&p), Some(&q)) = (line.first(), line.last()) else { continue };
@@ -727,7 +790,8 @@ fn frame_post_foot_beads_told() {
     for (r, ends) in roots.iter().zip(curved_joint_ends(&s, &parts, &roots)) {
         let others: Vec<(usize, &Cover)> = covers.iter().enumerate().filter(|(k, _)| *k != r.rest && *k != r.below).collect();
         let cutters: Vec<&Cover> = others.iter().map(|(_, c)| *c).collect();
-        let joint = Joint { wall: parts[r.rest].1, wall_face: r.wall, edge: r.edge, seat: parts[r.below].1, seat_face: r.support_face, others: &cutters };
+        let joint =
+            Joint { wall: parts[r.rest].1, wall_face: r.wall, edge: r.edge, seat: parts[r.below].1, seat_face: r.support_face, others: &cutters };
         let what = format!("FOOT edge {} on {} face {}, ends {:?} seats {:?}", r.edge, parts[r.below].0, r.support_face, ends.shapes, ends.seats);
         let sewn = match fillet_sewn_ended(&joint, size, &ends) {
             Ok(sewn) => sewn,
@@ -748,7 +812,13 @@ fn frame_post_foot_beads_told() {
             println!("{what}, {stage}: {solids:?}");
         }
         for note in &cut.notices {
-            let part = note.split("part ").nth(1).and_then(|n| n.split(|c: char| !c.is_ascii_digit()).next()).and_then(|n| n.parse::<usize>().ok()).and_then(|n| others.get(n)).map_or("", |(n, _)| parts[*n].0);
+            let part = note
+                .split("part ")
+                .nth(1)
+                .and_then(|n| n.split(|c: char| !c.is_ascii_digit()).next())
+                .and_then(|n| n.parse::<usize>().ok())
+                .and_then(|n| others.get(n))
+                .map_or("", |(n, _)| parts[*n].0);
             println!("{what}, told: {note} {part}");
         }
     }
@@ -787,7 +857,14 @@ fn frame_corner_picked_edge_by_edge_keeps_its_beads() {
             for (k, (r, shape)) in roots.iter().zip(curved_joint_ends(&s, &parts, &roots)).enumerate() {
                 let others: Vec<(usize, &Cover)> = covers.iter().enumerate().filter(|(k, _)| *k != r.rest && *k != r.below).collect();
                 let cutters: Vec<&Cover> = others.iter().map(|(_, c)| *c).collect();
-                let joint = Joint { wall: parts[r.rest].1, wall_face: r.wall, edge: r.edge, seat: parts[r.below].1, seat_face: r.support_face, others: &cutters };
+                let joint = Joint {
+                    wall: parts[r.rest].1,
+                    wall_face: r.wall,
+                    edge: r.edge,
+                    seat: parts[r.below].1,
+                    seat_face: r.support_face,
+                    others: &cutters,
+                };
                 let what = format!("corner, {face} {ends}, {} edge {} on {}", parts[r.rest].0, r.edge, parts[r.below].0);
                 let sewn = match fillet_sewn_ended(&joint, size, &shape) {
                     Ok(sewn) => sewn,
@@ -800,9 +877,22 @@ fn frame_corner_picked_edge_by_edge_keeps_its_beads() {
                 };
                 let cut = sewn.trimmed(&cutters);
                 let (before, after): (f64, f64) = (volumes(&sewn.bead.bodies).iter().sum(), volumes(&cut.bodies).iter().sum());
-                println!("APP {what}: ends {:?}, {:.1} mm long, {before:.1} mm3 sewn in {}, {after:.1} left in {} after the cuts ({:.2} s)", shape.shapes, sewn.bead.stats.length, sewn.bead.bodies.len(), cut.bodies.len(), cut.stats.trim);
+                println!(
+                    "APP {what}: ends {:?}, {:.1} mm long, {before:.1} mm3 sewn in {}, {after:.1} left in {} after the cuts ({:.2} s)",
+                    shape.shapes,
+                    sewn.bead.stats.length,
+                    sewn.bead.bodies.len(),
+                    cut.bodies.len(),
+                    cut.stats.trim
+                );
                 for note in &cut.notices {
-                    let part = note.split("part ").nth(1).and_then(|n| n.split(|c: char| !c.is_ascii_digit()).next()).and_then(|n| n.parse::<usize>().ok()).and_then(|n| others.get(n)).map_or("", |(n, _)| parts[*n].0);
+                    let part = note
+                        .split("part ")
+                        .nth(1)
+                        .and_then(|n| n.split(|c: char| !c.is_ascii_digit()).next())
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .and_then(|n| others.get(n))
+                        .map_or("", |(n, _)| parts[*n].0);
                     println!("APP   told: {} {part}", note.chars().take(170).collect::<String>());
                 }
                 if let Some(&whole) = square.get(k)
@@ -885,13 +975,23 @@ fn frame_upper_joint_as_the_app_builds_it() {
         let hidden: usize = (0..meshes.len())
             .map(|i| lines_in_others(&meshes[i], &meshes.iter().enumerate().filter(|(k, _)| *k != i).map(|(_, m)| m).collect::<Vec<_>>()))
             .sum();
-        println!("APP {what}, drawn: {} beads meshed in {meshed:.2} s; made ready to draw in {now:.2} s ({drawn} lines); run 9 also looked for lines inside other beads, {:.2} s more ({hidden} found)", meshes.len(), started.elapsed().as_secs_f64());
+        println!(
+            "APP {what}, drawn: {} beads meshed in {meshed:.2} s; made ready to draw in {now:.2} s ({drawn} lines); run 9 also looked for lines inside other beads, {:.2} s more ({hidden} found)",
+            meshes.len(),
+            started.elapsed().as_secs_f64()
+        );
         let (sewn, cut) = straight(&parts, &roots, size, &s);
         for (stage, app, own) in [("shown", volumes(&shown), volumes(&sewn)), ("cut", volumes(&built.bodies), volumes(&cut))] {
             if same(&app, &own) {
                 println!("APP {what}, {stage}: the builder's own {} solids, {:.1} mm3 in all", own.len(), own.iter().sum::<f64>());
             } else {
-                wrong.push(format!("{what}, {stage}: {} solids of {:.3} mm3 from the app, {} of {:.3} from the builder", app.len(), app.iter().sum::<f64>(), own.len(), own.iter().sum::<f64>()));
+                wrong.push(format!(
+                    "{what}, {stage}: {} solids of {:.3} mm3 from the app, {} of {:.3} from the builder",
+                    app.len(),
+                    app.iter().sum::<f64>(),
+                    own.len(),
+                    own.iter().sum::<f64>()
+                ));
             }
         }
     }

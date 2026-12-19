@@ -156,7 +156,8 @@ impl Cover {
             let part = Part::new(&self.body);
             let faces = 0..self.body.face_count();
             let surfs: Vec<Option<Surf>> = faces.clone().map(|f| part.face(f).surf).collect();
-            let points: Vec<Vec3> = faces.flat_map(|f| part.face(f).rims.iter().flat_map(|rim| rim.points().iter().copied()).collect::<Vec<Vec3>>()).collect();
+            let points: Vec<Vec3> =
+                faces.flat_map(|f| part.face(f).rims.iter().flat_map(|rim| rim.points().iter().copied()).collect::<Vec<Vec3>>()).collect();
             Place { hull: hull_of(&surfs, &points), bounds: bounds_of(&surfs, &points), surfs }
         })
     }
@@ -342,9 +343,13 @@ fn closed(part: &Part<'_>, surfs: &[Option<Surf>]) -> Result<Body, String> {
 pub enum Finish {
     Flat,
     /// Dipping `depth` towards the root at its middle.
-    Concave { depth: f64 },
+    Concave {
+        depth: f64,
+    },
     /// Standing `height` proud at its middle.
-    Convex { height: f64 },
+    Convex {
+        height: f64,
+    },
 }
 
 /// A fillet's size: its leg up the wall and its leg along the seat, each as a leg gauge reads
@@ -656,7 +661,8 @@ pub fn fillet_sewn_ended(joint: &Joint<'_>, size: Size, ends: &Ends) -> Result<S
     }
 
     // The largest coordinate: the sewing folds an edge onto a cylinder within 1e-7 of it.
-    let reach = spans.iter().flatten().flat_map(|s| [s.r, s.wall.toe(), s.seat.toe()]).fold(1.0_f64, |m, p| m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs()));
+    let reach =
+        spans.iter().flatten().flat_map(|s| [s.r, s.wall.toe(), s.seat.toe()]).fold(1.0_f64, |m, p| m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs()));
     let eps = RATE_STEP * (b - a) / length;
     let whole = closed && spans.len() == 1 && gaps.is_empty();
     let mut bodies = Vec::new();
@@ -790,7 +796,13 @@ fn edge_of(tracer: &Tracer<'_>, mut good: Section, mut bad: f64) -> Section {
 /// first after it are put in (a hair apart: the two sides of one place). Where the bead stops
 /// between them (a leg cut off by an edge of its part, say), the stretch so far goes to `done`,
 /// the hole to `gaps`, and `span` starts again after the hole.
-fn carry(tracer: &Tracer<'_>, span: &mut Vec<Section>, to: Section, done: &mut Vec<Vec<Section>>, gaps: &mut Vec<(Flaw, Vec3)>) -> Result<(), Refusal> {
+fn carry(
+    tracer: &Tracer<'_>,
+    span: &mut Vec<Section>,
+    to: Section,
+    done: &mut Vec<Vec<Section>>,
+    gaps: &mut Vec<(Flaw, Vec3)>,
+) -> Result<(), Refusal> {
     for _ in 0..MOST_CHANGES {
         let Some(from) = span.last().cloned() else {
             span.push(to);
@@ -956,7 +968,8 @@ fn build(tracer: &Tracer<'_>, span: Vec<Section>, ring: bool, eps: f64, tol: f64
             collapse(&mut hi);
             let apart = (lo.r - hi.r).len();
             if !snap(&mut lo, &hi) {
-                let why = format!("the sections either side of a change of the faces under the legs do not meet (their roots are {apart:.2e} mm apart)");
+                let why =
+                    format!("the sections either side of a change of the faces under the legs do not meet (their roots are {apart:.2e} mm apart)");
                 return Err(Refusal::Unsteady { at: hi.r.into(), why });
             }
             // Both legs changing faces at one place (two like tubes mitred corner to corner)
@@ -968,7 +981,8 @@ fn build(tracer: &Tracer<'_>, span: Vec<Section>, ring: bool, eps: f64, tol: f64
                 if let Some(before) = segments.last_mut()
                     && !snap(&mut before.last, &hi)
                 {
-                    let why = format!("the segments either side of two changes of the faces under the legs {:.1e} mm apart do not meet", mm(first.t, lo.t));
+                    let why =
+                        format!("the segments either side of two changes of the faces under the legs {:.1e} mm apart do not meet", mm(first.t, lo.t));
                     return Err(Refusal::Unsteady { at: hi.r.into(), why });
                 }
             } else if lo.t > first.t {
@@ -988,7 +1002,8 @@ fn build(tracer: &Tracer<'_>, span: Vec<Section>, ring: bool, eps: f64, tol: f64
             }
             _ => 0.0,
         };
-        turned += here.tan.dot(next.tan).clamp(-1.0, 1.0).acos().max(swing(&tracer.wall, tracer.wall_face)).max(swing(&tracer.seat, tracer.seat_face));
+        turned +=
+            here.tan.dot(next.tan).clamp(-1.0, 1.0).acos().max(swing(&tracer.wall, tracer.wall_face)).max(swing(&tracer.seat, tracer.seat_face));
         if turned > MOST_TURN {
             segments.push(Segment { first, last: next.clone(), turn: turned });
             (first, turned) = (next.clone(), 0.0);
@@ -1023,7 +1038,9 @@ fn build(tracer: &Tracer<'_>, span: Vec<Section>, ring: bool, eps: f64, tol: f64
     }
     if ring {
         // The bead closes: its last section is its first.
-        let (Some(start), Some(end)) = (segments.first().map(|s| s.first.clone()), segments.last_mut()) else { return Err(Refusal::Layout("no segment")) };
+        let (Some(start), Some(end)) = (segments.first().map(|s| s.first.clone()), segments.last_mut()) else {
+            return Err(Refusal::Layout("no segment"));
+        };
         if !snap(&mut end.last, &start) {
             return Err(Refusal::Layout("a closed root that does not close"));
         }
@@ -1053,32 +1070,43 @@ fn build(tracer: &Tracer<'_>, span: Vec<Section>, ring: bool, eps: f64, tol: f64
             let (at_first, at_mid, at_last) = (leg(&f.first), leg(&f.mid), leg(&f.last));
             for (k, &face) in at_mid.faces.iter().enumerate() {
                 let rail = |k: usize| if wall { f.mid.wall_rail(k) } else { f.mid.seat_rail(k) };
-                let (Some(inner), Some(outer)) = (f.chains.get(rail(k)), f.chains.get(rail(k + 1))) else { return Err(Refusal::Layout("a leg's curve is missing")) };
+                let (Some(inner), Some(outer)) = (f.chains.get(rail(k)), f.chains.get(rail(k + 1))) else {
+                    return Err(Refusal::Layout("a leg's curve is missing"));
+                };
                 // A piece of no length all along (a root that runs on the edge between two of
                 // its seat's faces) has no face: its two curves are one edge.
                 if inner == outer {
                     continue;
                 }
                 let across = |ring: &Ring, leg: &Leg| -> Result<Option<EdgeSpec>, Refusal> {
-                    let (Some(&from), Some(&to)) = (leg.pts.get(k), leg.pts.get(k + 1)) else { return Err(Refusal::Layout("a leg's point is missing")) };
+                    let (Some(&from), Some(&to)) = (leg.pts.get(k), leg.pts.get(k + 1)) else {
+                        return Err(Refusal::Layout("a leg's point is missing"));
+                    };
                     if from == to {
                         return Ok(None);
                     }
-                    ring.iter().find(|(a, b, _)| *a == from && *b == to).map(|(.., edge)| Some(edge.clone())).ok_or(Refusal::Layout("the segments either side of a change of faces do not share an edge"))
+                    ring.iter()
+                        .find(|(a, b, _)| *a == from && *b == to)
+                        .map(|(.., edge)| Some(edge.clone()))
+                        .ok_or(Refusal::Layout("the segments either side of a change of faces do not share an edge"))
                 };
                 let mut edges = vec![inner.clone()];
                 edges.extend(across(end, &at_last)?);
                 edges.push(outer.reversed());
                 edges.extend(across(start, &at_first)?.map(|e| e.reversed()));
                 let surf = part.face(face).surf.ok_or(Refusal::Layout("a leg's face has no surface"))?;
-                let (Some(&p), Some(&q)) = (at_mid.pts.get(k), at_mid.pts.get(k + 1)) else { return Err(Refusal::Layout("a leg's point is missing")) };
+                let (Some(&p), Some(&q)) = (at_mid.pts.get(k), at_mid.pts.get(k + 1)) else {
+                    return Err(Refusal::Layout("a leg's point is missing"));
+                };
                 faces.push(shell::stock_face(&surf, edges, (p + q) * 0.5).ok_or(Refusal::Layout("a leg's face has no area"))?);
             }
         }
         // The bead's face, in strips.
         for q in 0..f.mid.face.len().saturating_sub(1) {
             let (ra, rb) = (f.mid.face_rail(q), f.mid.face_rail(q + 1));
-            let (Some(a), Some(b), Some(&da), Some(&db), Some(&pa), Some(&pb)) = (f.chains.get(ra), f.chains.get(rb), f.mid_rates.get(ra), f.mid_rates.get(rb), f.mid.face.get(q), f.mid.face.get(q + 1)) else {
+            let (Some(a), Some(b), Some(&da), Some(&db), Some(&pa), Some(&pb)) =
+                (f.chains.get(ra), f.chains.get(rb), f.mid_rates.get(ra), f.mid_rates.get(rb), f.mid.face.get(q), f.mid.face.get(q + 1))
+            else {
                 return Err(Refusal::Layout("a strip's curve is missing"));
             };
             let probe = (pa + pb) * 0.5;
@@ -1088,7 +1116,9 @@ fn build(tracer: &Tracer<'_>, span: Vec<Section>, ring: bool, eps: f64, tol: f64
         }
     }
     if !ring {
-        let (Some(start), Some(end), Some(first), Some(last)) = (rings.first(), rings.last(), fitted.first(), fitted.last()) else { return Err(Refusal::Layout("no segment")) };
+        let (Some(start), Some(end), Some(first), Some(last)) = (rings.first(), rings.last(), fitted.first(), fitted.last()) else {
+            return Err(Refusal::Layout("no segment"));
+        };
         faces.push(end_face(start, &first.first, -first.first.tan)?);
         faces.push(end_face(end, &last.last, last.last.tan)?);
     }
@@ -1179,7 +1209,10 @@ fn fit_segment(tracer: &Tracer<'_>, segment: &Segment, eps: f64, tol: f64) -> Re
             } else if j == n {
                 last.clone()
             } else {
-                let section = tracer.section(at).map_err(|flaw| Refusal::Unsteady { at: first.r.into(), why: format!("no section inside a segment, between two that carry a bead less than {COARSE} mm apart: {flaw}") })?;
+                let section = tracer.section(at).map_err(|flaw| Refusal::Unsteady {
+                    at: first.r.into(),
+                    why: format!("no section inside a segment, between two that carry a bead less than {COARSE} mm apart: {flaw}"),
+                })?;
                 if section.sig() != sig {
                     let why = format!("the faces under the legs change and change back between two sections less than {COARSE} mm apart");
                     return Err(Refusal::Unsteady { at: section.r.into(), why });
@@ -1189,7 +1222,13 @@ fn fit_segment(tracer: &Tracer<'_>, segment: &Segment, eps: f64, tol: f64) -> Re
         }
         let mut rates: Vec<Vec<Vec3>> = Vec::with_capacity(n + 1);
         for (j, section) in sections.iter().enumerate() {
-            let side = if j == 0 { 1 } else if j == n { -1 } else { 0 };
+            let side = if j == 0 {
+                1
+            } else if j == n {
+                -1
+            } else {
+                0
+            };
             let why = || format!("a section {RATE_STEP} mm along from one in a segment has other faces under its legs, or none");
             rates.push(rates_at(tracer, section.t, &sig, eps, side).ok_or_else(|| Refusal::Unsteady { at: section.r.into(), why: why() })?);
         }
@@ -1217,7 +1256,9 @@ fn fit_segment(tracer: &Tracer<'_>, segment: &Segment, eps: f64, tol: f64) -> Re
         }
         if worst <= tol {
             let mid = n / 2;
-            let (Some(at_mid), Some(mid_rates)) = (sections.get(mid).cloned(), rates.get(mid).cloned()) else { return Err(Refusal::Layout("no middle section")) };
+            let (Some(at_mid), Some(mid_rates)) = (sections.get(mid).cloned(), rates.get(mid).cloned()) else {
+                return Err(Refusal::Layout("no middle section"));
+            };
             // A curve that turns back on itself from one section to the next, or hardly moves
             // along a whole segment, is one the kernel's check may refuse: the notices say which
             // curve and where, for the next round.
@@ -1228,7 +1269,8 @@ fn fit_segment(tracer: &Tracer<'_>, segment: &Segment, eps: f64, tol: f64) -> Re
                 let back = along.windows(3).enumerate().find_map(|(j, w)| {
                     let &[a, b, c] = w else { return None };
                     let (u, v) = (b - a, c - b);
-                    (u.len() > 1e-9 && v.len() > 1e-9 && u.dot(v) < 0.0).then(|| (j, b, u.len(), v.len(), (u.dot(v) / (u.len() * v.len())).clamp(-1.0, 1.0).acos().to_degrees()))
+                    (u.len() > 1e-9 && v.len() > 1e-9 && u.dot(v) < 0.0)
+                        .then(|| (j, b, u.len(), v.len(), (u.dot(v) / (u.len() * v.len())).clamp(-1.0, 1.0).acos().to_degrees()))
                 });
                 if let Some((j, at, before, after, turn)) = back
                     && notes.len() < MOST_NOTES
@@ -1257,7 +1299,13 @@ fn fit_segment(tracer: &Tracer<'_>, segment: &Segment, eps: f64, tol: f64) -> Re
                 }
                 let roams = along.iter().map(|p| (*p - start).len()).fold(0.0, f64::max);
                 if q > 0 && roams > 0.0 && roams < 1e-3 && long > 100.0 * roams && notes.len() < MOST_NOTES {
-                    notes.push(format!("{} stays within {roams:.1e} mm of [{:.2}, {:.2}, {:.2}] along {long:.2} mm of the root", first.rail_name(q), start.x, start.y, start.z));
+                    notes.push(format!(
+                        "{} stays within {roams:.1e} mm of [{:.2}, {:.2}, {:.2}] along {long:.2} mm of the root",
+                        first.rail_name(q),
+                        start.x,
+                        start.y,
+                        start.z
+                    ));
                 }
             }
             return Ok(Fitted { first: first.clone(), last: last.clone(), mid: at_mid, mid_rates, chains });
@@ -1287,7 +1335,8 @@ fn rates_at(tracer: &Tracer<'_>, t: f64, sig: &Sig, eps: f64, side: i32) -> Opti
     };
     let inward = |way: f64| -> Option<Vec<Vec3>> {
         let (f0, f1, f2) = (at(t)?, at(t + way * eps)?, at(t + 2.0 * way * eps)?);
-        (f0.len() == f1.len() && f1.len() == f2.len()).then(|| f0.iter().zip(&f1).zip(&f2).map(|((p0, p1), p2)| (*p1 * 4.0 - *p0 * 3.0 - *p2) * (way / (2.0 * eps))).collect())
+        (f0.len() == f1.len() && f1.len() == f2.len())
+            .then(|| f0.iter().zip(&f1).zip(&f2).map(|((p0, p1), p2)| (*p1 * 4.0 - *p0 * 3.0 - *p2) * (way / (2.0 * eps))).collect())
     };
     match side {
         0 => central().or_else(|| inward(1.0)).or_else(|| inward(-1.0)),
@@ -1338,7 +1387,13 @@ fn trimmed(mut bodies: Vec<Body>, others: &[&Cover], samples: &[Vec3], roots: &[
         // Whether each of `points` lies under the skin, deeper than on it.
         let deep = |points: &[Vec3]| -> Option<Vec<bool>> {
             let classes = skin.classify_points(points).ok()?;
-            let inside: Vec<(usize, Vec3)> = points.iter().copied().enumerate().zip(classes).filter_map(|((k, p), class)| (class == PointClass::Inside).then_some((k, p))).collect();
+            let inside: Vec<(usize, Vec3)> = points
+                .iter()
+                .copied()
+                .enumerate()
+                .zip(classes)
+                .filter_map(|((k, p), class)| (class == PointClass::Inside).then_some((k, p)))
+                .collect();
             let on_skin = skin.points_within_faces(&inside.iter().map(|(_, p)| *p).collect::<Vec<Vec3>>(), UNDER).ok()?;
             let mut out = vec![false; points.len()];
             for ((k, _), on) in inside.iter().zip(on_skin) {
@@ -1388,7 +1443,9 @@ fn trimmed(mut bodies: Vec<Body>, others: &[&Cover], samples: &[Vec3], roots: &[
                     cut_any = true;
                     match cut.lumps() {
                         // (Where no piece is told to be the bead's, every piece stays.)
-                        Ok(lumps) if lumps.len() > 1 && !roots.is_empty() && lumps.iter().any(of_bead) => kept.extend(lumps.into_iter().filter(of_bead)),
+                        Ok(lumps) if lumps.len() > 1 && !roots.is_empty() && lumps.iter().any(of_bead) => {
+                            kept.extend(lumps.into_iter().filter(of_bead))
+                        }
                         Ok(lumps) if lumps.len() > 1 => kept.extend(lumps),
                         _ => kept.push(cut),
                     }

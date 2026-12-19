@@ -37,7 +37,8 @@ pub(super) fn size(ui: &mut Ui, section: SizeSection<'_>) {
     let width = ui.available_width().max(0.0);
     let figure_width = if sketched { width.min(t.form_card_width - t.space_24).max(0.0) } else { 0.0 };
     let figure_height = figure_width * 120.0 / 176.0;
-    let units: Vec<_> = rows.iter().map(|row| ui.painter().layout_no_wrap(row.unit.to_owned(), FontId::proportional(t.font_body), t.form_dim)).collect();
+    let units: Vec<_> =
+        rows.iter().map(|row| ui.painter().layout_no_wrap(row.unit.to_owned(), FontId::proportional(t.font_body), t.form_dim)).collect();
     let unit_width = units.iter().map(|unit| unit.size().x).fold(0.0, f32::max);
     let box_width = (t.form_label_width + t.space_24).min(width * 0.4);
     let label_width = (width - box_width - unit_width - 2.0 * t.space_6).max(0.0);

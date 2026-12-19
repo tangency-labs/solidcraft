@@ -22,8 +22,8 @@ use solidcraft_geom::Vec3Geom;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::bead::End;
 use solidcraft_kernel::{
-    Body, BoolOp, ChamferSide, EdgeCurve, EdgeCurveKind, EdgeSpec, FaceSpec, LoftPoint, LoftShape, PointClass, SurfSpec, boolean, box_solid, chamfer_sides,
-    check_kept, loft_regions, loft_regions_shaped, sew_touching_traced,
+    Body, BoolOp, ChamferSide, EdgeCurve, EdgeCurveKind, EdgeSpec, FaceSpec, LoftPoint, LoftShape, PointClass, SurfSpec, boolean, box_solid,
+    chamfer_sides, check_kept, loft_regions, loft_regions_shaped, sew_touching_traced,
 };
 
 use crate::weld_build::faced_section;
@@ -279,8 +279,8 @@ fn stations(curve: &EdgeCurve) -> Option<Vec<([f64; 3], [f64; 3])>> {
             // miss the chord substantially. Bound the circular sagitta
             // estimate as well as turn and span, even on concave stock
             // where the inside-only refinement sees no penetration.
-            Some(&(q, u)) if i < steps && turn(u, t) <= TURN && length(sub(p, q)) < MAX_GAP
-                && 0.5 * length(sub(p, q)) * (0.25 * turn(u, t)).tan() <= DIP => {}
+            Some(&(q, u))
+                if i < steps && turn(u, t) <= TURN && length(sub(p, q)) < MAX_GAP && 0.5 * length(sub(p, q)) * (0.25 * turn(u, t)).tan() <= DIP => {}
             _ => kept.push((p, t)),
         }
     }
@@ -328,20 +328,29 @@ fn resolve(parts: &[&Body], touches: &[crate::weld_touch::Touch<'_>], e: Contact
     // A transfer between two seats has no rising wall. A third part
     // sitting across the middle of a real wall only obstructs a length
     // of the weld. Keep that rim intact until the crossing is trimmed.
-    let covered = |body: &crate::weld_touch::Touch<'_>, p: [f64;3]| body.near(p.into(),TOUCH).is_some();
-    if also.iter().any(|&o| o != e.on && o != e.part && touches.get(o).is_some_and(|body| {
-        covered(body,at_wall) && covered_along(rest, &curve, wall as usize, in_wall, |p| covered(body,arr(p)))
-    })) {
+    let covered = |body: &crate::weld_touch::Touch<'_>, p: [f64; 3]| body.near(p.into(), TOUCH).is_some();
+    if also.iter().any(|&o| {
+        o != e.on
+            && o != e.part
+            && touches
+                .get(o)
+                .is_some_and(|body| covered(body, at_wall) && covered_along(rest, &curve, wall as usize, in_wall, |p| covered(body, arr(p))))
+    }) {
         return Ok(None);
     }
     // At a mitre the buried cut face and the exposed wall are both at zero
     // distance. The cut face also contains the point inside the seat. Prefer
     // the exposed face, independent of the kernel's ordering of tied hits.
     let inside = if on_f { at_f } else { at_g };
-    let (support_face, nb, _) = below.faces_within(mid.into(), TOUCH).map_err(|e| e.to_string())?
-        .into_iter().filter_map(|(face, distance)| {
+    let (support_face, nb, _) = below
+        .faces_within(mid.into(), TOUCH)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter_map(|(face, distance)| {
             let n = normal(below, face, mid)?;
-            if dot(n, t).abs() > SAME_FACE { return None; }
+            if dot(n, t).abs() > SAME_FACE {
+                return None;
+            }
             let buried = below.point_lies_on_face(face, inside.into(), TOUCH).ok().flatten().is_some();
             Some((face, n, (buried, distance)))
         })
@@ -390,9 +399,9 @@ fn covered_along(body: &Body, curve: &EdgeCurve, face: usize, inward: [f64; 3], 
 pub(crate) fn inside_contact(body: &Body, edge: usize, covered: impl Fn(Vec3) -> bool) -> bool {
     let (Some([f, g]), Some(curve)) = (body.topology().edge_face_pair(edge), body.edge_curve(edge)) else { return false };
     f == g
-        || [f, g].into_iter().all(|face| {
-            body.edge_inward(edge, face as usize).is_ok_and(|inward| covered_along(body, &curve, face as usize, inward, &covered))
-        })
+        || [f, g]
+            .into_iter()
+            .all(|face| body.edge_inward(edge, face as usize).is_ok_and(|inward| covered_along(body, &curve, face as usize, inward, &covered)))
 }
 
 /// Whether the bead of `line` lies in a hollow of its own part: up the wall from the root the part
@@ -449,27 +458,30 @@ fn bores(lines: &[Line]) -> Vec<bool> {
 // A concave saddle alone is not evidence of a bore.
 fn exterior_bores(parts: &[&Body], lines: &[Line]) -> Vec<bool> {
     // Round a slanted hole the beads of the far side lie towards the footprint's middle too.
-    let mut hidden: Vec<bool> = bores(lines).into_iter().zip(lines)
+    let mut hidden: Vec<bool> = bores(lines)
+        .into_iter()
+        .zip(lines)
         .map(|(towards, line)| towards && parts.get(line.rest).is_some_and(|body| in_own_hollow(body, line)))
         .collect();
-    let walls: Vec<_> = lines.iter().map(|line| {
-        let body = *parts.get(line.rest)?;
-        let wall = BraceWall::at_face(body, line.wall)?;
-        let p = line.out.0;
-        let radial = wall.radial(p.into());
-        if (radial.len() - wall.radius).abs() > ON_FACE { return None; }
-        let facing = radial.dot(Vec3::from(normal(body, line.wall, p)?));
-        Some((line.rest, wall, facing))
-    }).collect();
+    let walls: Vec<_> = lines
+        .iter()
+        .map(|line| {
+            let body = *parts.get(line.rest)?;
+            let wall = BraceWall::at_face(body, line.wall)?;
+            let p = line.out.0;
+            let radial = wall.radial(p.into());
+            if (radial.len() - wall.radius).abs() > ON_FACE {
+                return None;
+            }
+            let facing = radial.dot(Vec3::from(normal(body, line.wall, p)?));
+            Some((line.rest, wall, facing))
+        })
+        .collect();
     for (flag, skin) in hidden.iter_mut().zip(&walls) {
         let Some((owner, wall, facing)) = *skin else { continue };
-        if facing > 0.0 && walls.iter().flatten().any(|&(other, inner, sign)| {
-            owner == other && sign < 0.0 && wall.encloses(inner)
-        }) {
+        if facing > 0.0 && walls.iter().flatten().any(|&(other, inner, sign)| owner == other && sign < 0.0 && wall.encloses(inner)) {
             *flag = false;
-        } else if facing < 0.0 && walls.iter().flatten().any(|&(other, outer, sign)| {
-            owner == other && sign > 0.0 && outer.encloses(wall)
-        }) {
+        } else if facing < 0.0 && walls.iter().flatten().any(|&(other, outer, sign)| owner == other && sign > 0.0 && outer.encloses(wall)) {
             *flag = true;
         }
     }
@@ -483,17 +495,28 @@ fn runs(mut lines: Vec<Line>) -> Vec<(Vec<Line>, bool)> {
     while !lines.is_empty() {
         // Prefer a through edge over a dangling branch, even when the branch
         // was selected last. A closed single edge already has both ends.
-        let start = lines.iter().enumerate().rposition(|(i, line)| {
-            line.ends().is_some_and(|[a, b]| close(a, b) || [a, b].into_iter().all(|p| {
-                lines.iter().enumerate().any(|(j, other)| i != j
-                    && other.ends().is_some_and(|ends| ends.into_iter().any(|q| close(p, q))))
-            }))
-        }).unwrap_or(lines.len() - 1);
+        let start = lines
+            .iter()
+            .enumerate()
+            .rposition(|(i, line)| {
+                line.ends().is_some_and(|[a, b]| {
+                    close(a, b)
+                        || [a, b].into_iter().all(|p| {
+                            lines
+                                .iter()
+                                .enumerate()
+                                .any(|(j, other)| i != j && other.ends().is_some_and(|ends| ends.into_iter().any(|q| close(p, q))))
+                        })
+                })
+            })
+            .unwrap_or(lines.len() - 1);
         let first = lines.swap_remove(start);
         let mut run = vec![first];
         while let (Some([head, _]), Some([_, tail])) = (run.first().and_then(Line::ends), run.last().and_then(Line::ends)) {
             // A branch touching a completed rim must not reopen it.
-            if close(head, tail) { break; }
+            if close(head, tail) {
+                break;
+            }
             // Follow the same wall owner through support changes first. At a fork
             // continue along the smoothest tangent, independent of edge order.
             let continuation = |l: &Line| {
@@ -508,11 +531,17 @@ fn runs(mut lines: Vec<Line>) -> Vec<(Vec<Line>, bool)> {
                     (run.first()?.rest, dot(outgoing, l.at.last()?.1))
                 } else if close(a, head) {
                     (run.first()?.rest, -dot(outgoing, l.at.first()?.1))
-                } else { return None };
+                } else {
+                    return None;
+                };
                 Some((owner == l.rest, turn))
             };
-            let Some((i, _)) = lines.iter().enumerate().filter_map(|(i, l)| Some((i, continuation(l)?)))
-                .max_by(|(_, a), (_, b)| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1))) else {
+            let Some((i, _)) = lines
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| Some((i, continuation(l)?)))
+                .max_by(|(_, a), (_, b)| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)))
+            else {
                 break;
             };
             let next = lines.swap_remove(i);
@@ -528,7 +557,8 @@ fn runs(mut lines: Vec<Line>) -> Vec<(Vec<Line>, bool)> {
             }
         }
         let points: usize = run.iter().map(|l| l.at.len()).sum();
-        let closed = points > 3 && matches!((run.first().and_then(Line::ends), run.last().and_then(Line::ends)), (Some([head, _]), Some([_, tail])) if close(head, tail));
+        let closed = points > 3
+            && matches!((run.first().and_then(Line::ends), run.last().and_then(Line::ends)), (Some([head, _]), Some([_, tail])) if close(head, tail));
         out.push((run, closed));
     }
     out
@@ -587,7 +617,14 @@ fn node(parts: &[&Body], line: &Line, also: &[usize], p: [f64; 3], t: [f64; 3], 
     node_on_seat(parts, line, p, t, seat(parts, line, also, p, t, inset), wrap)
 }
 
-fn node_on_seat(parts: &[&Body], line: &Line, p: [f64; 3], t: [f64; 3], found: Option<(usize, usize, [f64; 3])>, wrap: Option<&std::cell::Cell<f64>>) -> Node {
+fn node_on_seat(
+    parts: &[&Body],
+    line: &Line,
+    p: [f64; 3],
+    t: [f64; 3],
+    found: Option<(usize, usize, [f64; 3])>,
+    wrap: Option<&std::cell::Cell<f64>>,
+) -> Node {
     let legs = || -> Result<[[f64; 3]; 2], Why> {
         let Some(&rest) = parts.get(line.rest) else {
             return Err(format!("no part {}", line.rest));
@@ -609,7 +646,18 @@ fn node_on_seat(parts: &[&Body], line: &Line, p: [f64; 3], t: [f64; 3], found: O
         Ok([d1, d2])
     };
     let legs = legs();
-    Node { p, t, line: 0, rest: line.rest, below: found.map_or(line.below, |f| f.0), walls: [line.wall; 2], under: found.map(|f| f.1), legs, joint: false, stop: false }
+    Node {
+        p,
+        t,
+        line: 0,
+        rest: line.rest,
+        below: found.map_or(line.below, |f| f.0),
+        walls: [line.wall; 2],
+        under: found.map(|f| f.1),
+        legs,
+        joint: false,
+        stop: false,
+    }
 }
 
 /// The one station where edge `a` ends and edge `b` starts: each leg to the point where its toe
@@ -639,15 +687,21 @@ fn joined_section(a: &Node, b: &Node, wrap: bool) -> Option<Node> {
         // close by each other, and the toe is between them
         legs[k] = scale(add(cut(la[k], a.t, lb[k], b.t), cut(lb[k], b.t, la[k], a.t)), 0.5);
         if length(legs[k]) * MITRE_FLOOR > 1.0 {
-            if !wrap { return None; }
+            if !wrap {
+                return None;
+            }
             // Nearly parallel tangent planes on different members can
             // intersect far outside the joint. Intersect each toe path
             // with the bisector instead and let fitted() verify support.
             let left = sub(la[k], scale(a.t, dot(la[k], t) / ca));
             let right = sub(lb[k], scale(b.t, dot(lb[k], t) / cb));
-            if dot(left, right) <= 0.0 { return None; }
+            if dot(left, right) <= 0.0 {
+                return None;
+            }
             legs[k] = scale(add(left, right), 0.5);
-            if length(legs[k]) * MITRE_FLOOR > 1.0 { return None; }
+            if length(legs[k]) * MITRE_FLOOR > 1.0 {
+                return None;
+            }
         }
     }
     // the part below and its face from the same side: the root may run on onto another part here
@@ -931,12 +985,18 @@ fn section(parts: &[&Body], at: &Node, z: [f64; 2], also: &[usize]) -> Result<(T
     // shorter leg after trimming, can put it back under the stock. Alternate
     // the two projections, staying on the smooth faces the toe actually used.
     for (points, (body, foot)) in legs.iter_mut().zip([(below, &on_below), (rest, &on_wall)]) {
-        if foot.straight || foot.faces.is_empty() { continue; }
+        if foot.straight || foot.faces.is_empty() {
+            continue;
+        }
         for q in points {
-            if length(sub(lift(*q), foot.at)) <= ON_FACE { continue; }
+            if length(sub(lift(*q), foot.at)) <= ON_FACE {
+                continue;
+            }
             for _ in 0..TOE_STEPS {
                 let Some(hit) = body.closest_to_point(&foot.faces, &[], lift(*q)).ok().flatten() else { break };
-                if hit.distance < ON_FACE { break; }
+                if hit.distance < ON_FACE {
+                    break;
+                }
                 *q = flat(hit.to);
             }
         }
@@ -949,9 +1009,9 @@ fn section(parts: &[&Body], at: &Node, z: [f64; 2], also: &[usize]) -> Result<(T
     let (mut crown, across_face) = if turn { (face_turn(&legs[0], &legs[1]), [tb, tw]) } else { (face_turn(&legs[1], &legs[0]), [tw, tb]) };
     // A flat chord between two straight legs stays clear even when
     // the rail is much shorter than the wall leg. Avoid a local bulge.
-    if rail_limited && legs.iter().zip([tb, tw]).all(|(path, toe)| {
-        path.iter().all(|&q| (q.x * toe.y - q.y * toe.x).abs() <= ON_FACE * toe.x.hypot(toe.y))
-    }) {
+    if rail_limited
+        && legs.iter().zip([tb, tw]).all(|(path, toe)| path.iter().all(|&q| (q.x * toe.y - q.y * toe.x).abs() <= ON_FACE * toe.x.hypot(toe.y)))
+    {
         crown = 0.0;
     }
     // the angle between the legs cannot tell a corner from an outside edge: a section whose
@@ -1031,7 +1091,9 @@ fn fitted_wrap_profile(tri: &Tri, face: FilletFace, crowned: bool, limited: &std
         FilletFace::Convex { height } => height,
         FilletFace::Flat => return Err(original),
     };
-    if !requested.is_finite() || requested <= 0.0 { return Err(original); }
+    if !requested.is_finite() || requested <= 0.0 {
+        return Err(original);
+    }
     let fit = |h| {
         let shape = match face {
             FilletFace::Concave { .. } => FilletFace::Concave { depth: h },
@@ -1042,9 +1104,15 @@ fn fitted_wrap_profile(tri: &Tri, face: FilletFace, crowned: bool, limited: &std
     let (mut lo, mut hi) = (0.0, requested);
     for _ in 0..16 {
         let mid = 0.5 * (lo + hi);
-        if fit(mid).is_ok() { lo = mid; } else { hi = mid; }
+        if fit(mid).is_ok() {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
     }
-    if lo <= ON_FACE { return Err(original); }
+    if lo <= ON_FACE {
+        return Err(original);
+    }
     // Leave clearance to the wall at tangency. Never substitute a flat
     // section: the next station needs the same arc and column ordering.
     let section = fit(lo * 0.98)?;
@@ -1080,7 +1148,8 @@ fn stays(body: &Body, tris: &[Tri], reach: f64) -> bool {
     let Ok(bounds) = body.exact_bounds() else { return false };
     let (lo, hi) = (arr(bounds.min), arr(bounds.max));
     (0..3).all(|k| {
-        let (min, max) = tris.iter().flat_map(|t| [t.p, t.toes[0], t.toes[1]]).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p[k]), b.max(p[k])));
+        let (min, max) =
+            tris.iter().flat_map(|t| [t.p, t.toes[0], t.toes[1]]).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p[k]), b.max(p[k])));
         lo[k] >= min - reach && hi[k] <= max + reach
     })
 }
@@ -1096,7 +1165,10 @@ fn loft_pinned(sections: &[(Plane, Region2)]) -> solidcraft_kernel::Result<Body>
     if !polygons {
         return loft_regions(sections);
     }
-    let shape = LoftShape { connectors: (0..corners).map(|piece| vec![LoftPoint { piece, fraction: 0.0 }; sections.len()]).collect(), ..LoftShape::default() };
+    let shape = LoftShape {
+        connectors: (0..corners).map(|piece| vec![LoftPoint { piece, fraction: 0.0 }; sections.len()]).collect(),
+        ..LoftShape::default()
+    };
     loft_regions_shaped(sections, &vec![false; corners * sections.len()], &shape)
 }
 
@@ -1157,7 +1229,8 @@ fn between(a: &(Plane, Region2), b: &(Plane, Region2), s: f64) -> (Plane, Region
     let x = unit(mix(arr(a.0.x), arr(b.0.x))).unwrap_or(arr(a.0.x));
     let y = unit(across(mix(arr(a.0.y), arr(b.0.y)), x)).unwrap_or(arr(a.0.y));
     let plane = Plane { origin: Vec3::from(mix(arr(a.0.origin), arr(b.0.origin))), x: Vec3::from(x), y: Vec3::from(y) };
-    let corners = |r: &Region2| -> Option<Vec<Vec2>> { r.outer.segs.iter().map(|g| if let Seg2::Line { a, .. } = g { Some(*a) } else { None }).collect() };
+    let corners =
+        |r: &Region2| -> Option<Vec<Vec2>> { r.outer.segs.iter().map(|g| if let Seg2::Line { a, .. } = g { Some(*a) } else { None }).collect() };
     let region = match (corners(&a.1), corners(&b.1)) {
         (Some(p), Some(q)) if p.len() == q.len() => {
             let mixed: Vec<Vec2> = p.iter().zip(&q).map(|(p, q)| Vec2::new(p.x + s * (q.x - p.x), p.y + s * (q.y - p.y))).collect();
@@ -1176,7 +1249,9 @@ fn between(a: &(Plane, Region2), b: &(Plane, Region2), s: f64) -> (Plane, Region
 fn shrunk(r: &Region2, k: f64) -> Region2 {
     let corners: Option<Vec<Vec2>> = r.outer.segs.iter().map(|g| if let Seg2::Line { a, .. } = g { Some(*a) } else { None }).collect();
     // with or without the points of a crowned face between the two legs
-    if let Some(c) = corners.filter(|c| (c.len() == 1 + 2 * LEG_PIECES || c.len() == 2 * LEG_PIECES + FACE_PIECES) && r.holes.is_empty() && c[0].x.hypot(c[0].y) < 1e-9) {
+    if let Some(c) = corners
+        .filter(|c| (c.len() == 1 + 2 * LEG_PIECES || c.len() == 2 * LEG_PIECES + FACE_PIECES) && r.holes.is_empty() && c[0].x.hypot(c[0].y) < 1e-9)
+    {
         let (root, n) = (c[0], c.len());
         let (a, b) = (c[LEG_PIECES], c[n - LEG_PIECES]);
         let out: Vec<Vec2> = std::iter::once(root).chain(c[1..=LEG_PIECES].iter().copied()).collect();
@@ -1231,8 +1306,13 @@ fn shape_start(lofted: &mut Lofted, end: End, zone: f64, put_in: &PutIn<'_>, ref
         }
         d
     };
-    let steps: &[f64] = if radial { &[0.08, 0.2, 0.4, 0.6, 0.8, 1.0] }
-        else if matches!(end, End::Round) { &[0.25, 0.5, 0.75, 1.0] } else { &[1.0] };
+    let steps: &[f64] = if radial {
+        &[0.08, 0.2, 0.4, 0.6, 0.8, 1.0]
+    } else if matches!(end, End::Round) {
+        &[0.25, 0.5, 0.75, 1.0]
+    } else {
+        &[1.0]
+    };
     for &f in steps {
         let d = f * zone;
         let at = along(planes);
@@ -1256,7 +1336,9 @@ fn shape_start(lofted: &mut Lofted, end: End, zone: f64, put_in: &PutIn<'_>, ref
             let share = if radial && matches!(end, End::Taper) {
                 // Ease into full size with zero first and second derivatives.
                 END_FLOOR + (1.0 - END_FLOOR) * (2.0 * u - 2.0 * u.powi(3) + u.powi(4))
-            } else { end_share(end, u) };
+            } else {
+                end_share(end, u)
+            };
             if let Some((plane, tri)) = refit(&tris[k], share) {
                 planes[k] = plane;
                 tris[k] = tri;
@@ -1317,19 +1399,19 @@ fn shape_supported_ends(s: &mut Stretch, end: End, reach: f64, put_in: &PutIn<'_
 fn upright(parts: &[&Body], run: &[Line]) -> Option<Vec3> {
     let first = run.first()?;
     let wall = *parts.get(first.rest)?;
-    let solidcraft_kernel::FaceSurface::Cylinder { origin, axis, radius } =
-        solidcraft_kernel::face_surface(wall, first.wall)? else { return None };
+    let solidcraft_kernel::FaceSurface::Cylinder { origin, axis, radius } = solidcraft_kernel::face_surface(wall, first.wall)? else { return None };
     let axis = axis.vec();
     let mut up = None;
     for line in run {
-        if line.rest != first.rest || line.at.iter().any(|&(p, _)| {
-            ((Vec3::from(p) - origin).cross(axis).len() - radius).abs() > ON_FACE
-        }) { return None; }
-        if let Some(solidcraft_kernel::FaceSurface::Plane { normal, .. }) =
-            solidcraft_kernel::face_surface(parts.get(line.below)?, line.support_face)
+        if line.rest != first.rest || line.at.iter().any(|&(p, _)| ((Vec3::from(p) - origin).cross(axis).len() - radius).abs() > ON_FACE) {
+            return None;
+        }
+        if let Some(solidcraft_kernel::FaceSurface::Plane { normal, .. }) = solidcraft_kernel::face_surface(parts.get(line.below)?, line.support_face)
         {
             let d = normal.vec().dot(axis);
-            if d.abs() < 0.999999 { return None; }
+            if d.abs() < 0.999999 {
+                return None;
+            }
             up = Some(axis * d.signum());
         }
     }
@@ -1345,18 +1427,22 @@ fn post_section(parts: &[&Body], at: &Node, z: [f64; 2], also: &[usize], up: Vec
     let n = Vec3::from(normal(wall, at.walls[0], at.p).ok_or("missing post normal")?);
     let x = (n - up * n.dot(up)).normalized().ok_or("missing post radius")?;
     let top = p + up * z[1];
-    if x.dot(legs[0]) <= 0.0 || up.dot(legs[1]) <= 0.0 ||
-        wall.point_lies_on_face(at.walls[0], top, ON_FACE).ok().flatten().is_none()
-    { return Err("unsupported post wall toe".into()); }
+    if x.dot(legs[0]) <= 0.0 || up.dot(legs[1]) <= 0.0 || wall.point_lies_on_face(at.walls[0], top, ON_FACE).ok().flatten().is_none() {
+        return Err("unsupported post wall toe".into());
+    }
     let turn = x.cross(up).dot(at.t) > 0.0;
     let sign = if turn { 1.0 } else { -1.0 };
     let mut seats = vec![at.below];
     for &i in also {
-        if i != at.rest && !seats.contains(&i) { seats.push(i); }
+        if i != at.rest && !seats.contains(&i) {
+            seats.push(i);
+        }
     }
     let hit = |u: f64| {
         let from = top + x * u;
-        seats.iter().filter_map(|&i| parts[i].fire_ray(from, -up).ok().flatten())
+        seats
+            .iter()
+            .filter_map(|&i| parts[i].fire_ray(from, -up).ok().flatten())
             .filter(|h| h.normal.dot(up) > 0.0)
             .min_by(|a, b| a.depth.total_cmp(&b.depth))
     };
@@ -1367,9 +1453,10 @@ fn post_section(parts: &[&Body], at: &Node, z: [f64; 2], also: &[usize], up: Vec
         let chord = top - h.point;
         // Trim at the supporting face, not with a plane through the solid.
         // On a steep roll the toe must stay close to the actual root.
-        if trim && (p - h.point).dot(up) > 0.13 * z[0] { return None; }
-        (h.point.dist(p) <= z[0] + 1e-8 && h.normal.dot(chord) >= 0.12 * chord.len())
-            .then_some((h.point - p).dot(up))
+        if trim && (p - h.point).dot(up) > 0.13 * z[0] {
+            return None;
+        }
+        (h.point.dist(p) <= z[0] + 1e-8 && h.normal.dot(chord) >= 0.12 * chord.len()).then_some((h.point - p).dot(up))
     };
     let mut u = z[0].min(max_radius);
     if fit(u).is_none() {
@@ -1377,7 +1464,11 @@ fn post_section(parts: &[&Body], at: &Node, z: [f64; 2], also: &[usize], up: Vec
         u = 0.0;
         for _ in 0..17 {
             let mid = (u + hi) * 0.5;
-            if fit(mid).is_some() { u = mid; } else { hi = mid; }
+            if fit(mid).is_some() {
+                u = mid;
+            } else {
+                hi = mid;
+            }
         }
     }
     let mut foot = Vec::new();
@@ -1388,7 +1479,9 @@ fn post_section(parts: &[&Body], at: &Node, z: [f64; 2], also: &[usize], up: Vec
     }
     let toe = p + x * u + up * (foot[7].y * sign);
     let share = (toe.dist(p) / z[0]).min(1.0);
-    if share < MIN_SHARE { return Err("post toe too short".into()); }
+    if share < MIN_SHARE {
+        return Err("post toe too short".into());
+    }
     let plane = Plane { origin: p, x, y: up * sign };
     let legs = [foot, vec![Vec2::new(0.0, sign * z[1])]];
     Ok((Tri { p: at.p, toes: [arr(toe), arr(top)], plane, legs, node: 0, turn, crown: 0.0 }, share, false))
@@ -1403,7 +1496,9 @@ fn post_profile(tri: &Tri, face: FilletFace, limited: &std::cell::Cell<bool>) ->
         FilletFace::Convex { height } => height,
         FilletFace::Concave { depth } => -depth,
     };
-    if requested == 0.0 { return region(tri, FilletFace::Flat, false); }
+    if requested == 0.0 {
+        return region(tri, FilletFace::Flat, false);
+    }
     let [foot, wall] = &tri.legs;
     let (b, w) = (*foot.last().ok_or("missing foot")?, *wall.last().ok_or("missing wall")?);
     let sign = if tri.turn { 1.0 } else { -1.0 };
@@ -1412,10 +1507,14 @@ fn post_profile(tri: &Tri, face: FilletFace, limited: &std::cell::Cell<bool>) ->
     let prev = foot[foot.len() - 2];
     let roll = ((prev.y - b.y) * sign).atan2(b.x - prev.x);
     let clearance = b.x.atan2(rise).min(rise.atan2(b.x) - roll);
-    if clearance <= 0.0 { return Err("post profile would cross the support".into()); }
+    if clearance <= 0.0 {
+        return Err("post profile would cross the support".into());
+    }
     let limit = 0.45 * chord * (0.5 * clearance).tan();
     let h = requested.signum() * smooth_bound(requested.abs(), limit, limit * 0.3);
-    if h != requested { limited.set(true); }
+    if h != requested {
+        limited.set(true);
+    }
     let (out, back, a, end) = if tri.turn { (foot, wall, b, w) } else { (wall, foot, w, b) };
     let root = Vec2::new(0.0, 0.0);
     let mut segs = Vec::new();
@@ -1451,7 +1550,9 @@ fn smooth_bound(a: f64, b: f64, band: f64) -> f64 {
 fn fair_widths(samples: &[(Vec3, f64)], ring: bool, reach: f64) -> Vec<f64> {
     let n = samples.len();
     let mut widths: Vec<_> = samples.iter().map(|s| s.1).collect();
-    if n < 3 || reach <= 0.0 { return widths; }
+    if n < 3 || reach <= 0.0 {
+        return widths;
+    }
     let radius = reach * 1.35;
     for _ in 0..2 {
         let old = widths.clone();
@@ -1463,14 +1564,22 @@ fn fair_widths(samples: &[(Vec3, f64)], ring: bool, reach: f64) -> Vec<f64> {
                 for k in 1..=16 {
                     let t = radius * f64::from(k) / 16.0;
                     let v = loop {
-                        if !ring && ((!forward && j == 0) || (forward && j + 1 == n)) { break old[j]; }
+                        if !ring && ((!forward && j == 0) || (forward && j + 1 == n)) {
+                            break old[j];
+                        }
                         let next = if forward { (j + 1) % n } else { (j + n - 1) % n };
                         let step = samples[j].0.dist(samples[next].0);
-                        if step < 1e-8 { break old[j]; }
-                        if d + step >= t { break old[j] + (old[next] - old[j]) * ((t - d) / step); }
+                        if step < 1e-8 {
+                            break old[j];
+                        }
+                        if d + step >= t {
+                            break old[j] + (old[next] - old[j]) * ((t - d) / step);
+                        }
                         d += step;
                         j = next;
-                        if j == i { break old[j]; }
+                        if j == i {
+                            break old[j];
+                        }
                     };
                     total += (v - old[i]) * (1.0 + (std::f64::consts::PI * t / radius).cos());
                 }
@@ -1488,17 +1597,24 @@ fn fair_widths(samples: &[(Vec3, f64)], ring: bool, reach: f64) -> Vec<f64> {
 fn rail_transfers(parts: &[&Body], run: &[Line], closed: bool, up: Vec3, leg: f64) -> Vec<(Vec3, f64)> {
     let mut limits = Vec::new();
     for (i, line) in run.iter().enumerate() {
-        if !closed && i + 1 == run.len() { break; }
+        if !closed && i + 1 == run.len() {
+            break;
+        }
         let next = &run[(i + 1) % run.len()];
-        if line.below == next.below { continue; }
+        if line.below == next.below {
+            continue;
+        }
         let Some([_, end]) = line.ends() else { continue };
         let Some([start, _]) = next.ends() else { continue };
         let p = Vec3::from(end);
-        if p.dist(Vec3::from(start)) > ON_FACE { continue; }
+        if p.dist(Vec3::from(start)) > ON_FACE {
+            continue;
+        }
         let Some(n) = normal(parts[line.rest], line.wall, end).map(Vec3::from) else { continue };
         let Some(x) = (n - up * n.dot(up)).normalized() else { continue };
-        let Some(solidcraft_kernel::FaceSurface::Cylinder { radius, .. }) =
-            solidcraft_kernel::face_surface(parts[line.rest], line.wall) else { continue };
+        let Some(solidcraft_kernel::FaceSurface::Cylinder { radius, .. }) = solidcraft_kernel::face_surface(parts[line.rest], line.wall) else {
+            continue;
+        };
         let centre = p - x * radius;
         let radial = |angle: f64| x * angle.cos() + up.cross(x) * angle.sin();
         let height = |angle: f64, r: f64| {
@@ -1506,7 +1622,8 @@ fn rail_transfers(parts: &[&Body], run: &[Line], closed: bool, up: Vec3, leg: f6
             // Rays exactly on a shared trim can miss both faces. Sample
             // either side within the contact tolerance.
             let lateral = up.cross(x) * (0.25 * ON_FACE);
-            [line.below, next.below].into_iter()
+            [line.below, next.below]
+                .into_iter()
                 .flat_map(|j| [from - lateral, from + lateral].map(|o| parts[j].fire_ray(o, -up).ok().flatten()))
                 .flatten()
                 .filter(|h| h.normal.dot(up) > 0.0)
@@ -1517,9 +1634,10 @@ fn rail_transfers(parts: &[&Body], run: &[Line], closed: bool, up: Vec3, leg: f6
         // groove between the two rails. Bracket it on the actual cylinder.
         let step = (leg / radius).min(0.35) / 8.0;
         let depth_at = |angle| height(angle, leg).unwrap_or(f64::INFINITY);
-        let Some((k, depth)) = (-8..=8).map(|k| (k, depth_at(f64::from(k) * step)))
-            .min_by(|a, b| a.1.total_cmp(&b.1)) else { continue };
-        if depth >= -DIP || k == -8 || k == 8 { continue; }
+        let Some((k, depth)) = (-8..=8).map(|k| (k, depth_at(f64::from(k) * step))).min_by(|a, b| a.1.total_cmp(&b.1)) else { continue };
+        if depth >= -DIP || k == -8 || k == 8 {
+            continue;
+        }
         let mut angle = f64::from(k) * step;
         let mut delta = step;
         for _ in 0..8 {
@@ -1532,10 +1650,16 @@ fn rail_transfers(parts: &[&Body], run: &[Line], closed: bool, up: Vec3, leg: f6
         }
         let (mut lo, mut hi) = (leg * MIN_SHARE, leg);
         let flat = |r| height(angle, r).is_some_and(|h| h.abs() < 1e-5);
-        if !flat(lo) { continue; }
+        if !flat(lo) {
+            continue;
+        }
         for _ in 0..16 {
             let mid = 0.5 * (lo + hi);
-            if flat(mid) { lo = mid; } else { hi = mid; }
+            if flat(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
         }
         limits.push((centre + radial(angle) * radius, lo));
     }
@@ -1573,9 +1697,11 @@ fn taut_width(p: Vec3, supported: f64, radius: f64, limits: &[(Vec3, f64)]) -> f
 // longer by the full fall of the root. Standard eases towards a low
 // reinforcing cap instead. The contact curve and stock are unchanged.
 fn shoulder_cap(leg: f64, fall: f64, standard: bool) -> (f64, f64) {
-    if !standard { return (leg + fall, 1.0); }
+    if !standard {
+        return (leg + fall, 1.0);
+    }
     let u = (fall / (0.6 * leg)).clamp(0.0, 1.0);
-    let blend = u*u*u * (10.0 + u * (6.0*u - 15.0));
+    let blend = u * u * u * (10.0 + u * (6.0 * u - 15.0));
     let fraction = 1.0 - 0.65 * blend;
     (leg * fraction, fraction)
 }
@@ -1586,7 +1712,9 @@ fn shoulder_cap(leg: f64, fall: f64, standard: bool) -> (f64, f64) {
 fn wrap_reach(tri: &Tri, neighbour: &Tri) -> f64 {
     let normal = arr(neighbour.plane.x.cross(neighbour.plane.y));
     let gap = dot(sub(neighbour.p, tri.p), normal);
-    if gap.abs() <= ON_FACE { return 1.0; }
+    if gap.abs() <= ON_FACE {
+        return 1.0;
+    }
     let advance = tri.toes.iter().map(|&toe| dot(sub(toe, tri.p), normal) / gap).fold(0.0, f64::max);
     if advance > 0.85 { 0.85 / advance } else { 1.0 }
 }
@@ -1594,7 +1722,16 @@ fn wrap_reach(tri: &Tri, neighbour: &Tri) -> f64 {
 /// The stretches along one run whose stations all lay a section, one loft from corner to corner,
 /// each with its ends shaped as `end` ([`shape_ends`]), and the gaps' reasons into `made`. A closed run starts
 /// at its first gap, so no stretch is cut at the run's start.
-fn lay(parts: &[&Body], also: &[usize], (run, closed, wraps, post, transfers, datum): (&[Line], bool, bool, Option<Vec3>, &[(Vec3, f64)], Option<f64>), z: [f64; 2], face: FilletFace, standard: bool, end: End, made: &mut ContactBeads) -> Vec<Stretch> {
+fn lay(
+    parts: &[&Body],
+    also: &[usize],
+    (run, closed, wraps, post, transfers, datum): (&[Line], bool, bool, Option<Vec3>, &[(Vec3, f64)], Option<f64>),
+    z: [f64; 2],
+    face: FilletFace,
+    standard: bool,
+    end: End,
+    made: &mut ContactBeads,
+) -> Vec<Stretch> {
     let brace = wraps && closed && post.is_none();
     let solve = |at: &Node, size: [f64; 2]| match post {
         Some(up) => post_section(parts, at, size, also, up, size[0], datum.is_some()),
@@ -1615,7 +1752,9 @@ fn lay(parts: &[&Body], also: &[usize], (run, closed, wraps, post, transfers, da
         }
         None => fitted(parts, at, size, also),
     };
-    if post.is_some() { made.log.push("radial post sections".into()); }
+    if post.is_some() {
+        made.log.push("radial post sections".into());
+    }
     // Intermediate sections and shaped ends must use the same opening
     // policy as the original stations, even after splitting a row.
     let peak = std::cell::Cell::new(0.0_f64);
@@ -1623,7 +1762,13 @@ fn lay(parts: &[&Body], also: &[usize], (run, closed, wraps, post, transfers, da
     let mut nodes: Vec<Node> = Vec::new();
     for (k, line) in run.iter().enumerate() {
         for (i, &(p, t)) in line.at.iter().enumerate() {
-            let inset = if i == 0 { END_INSET } else if i + 1 == line.at.len() { -END_INSET } else { 0.0 };
+            let inset = if i == 0 {
+                END_INSET
+            } else if i + 1 == line.at.len() {
+                -END_INSET
+            } else {
+                0.0
+            };
             let next = Node { line: k, ..node(parts, line, also, p, t, inset, wrap) };
             // a joint of two edges: one station for both, or the run ends on the first's
             let both = if i == 0 { nodes.last().map(|last| joined_section(last, &next, brace)) } else { None };
@@ -1666,10 +1811,12 @@ fn lay(parts: &[&Body], also: &[usize], (run, closed, wraps, post, transfers, da
     let workers = contact_workers();
     let mut laid: Vec<_> = if wraps && m >= 16 && workers > 1 {
         solidcraft_kernel::map_on_threads(&nodes, workers, |n| solve(n, z))
-            .into_iter().zip(&nodes)
-            .map(|(result,n)| result.unwrap_or_else(|| solve(n,z))).collect()
+            .into_iter()
+            .zip(&nodes)
+            .map(|(result, n)| result.unwrap_or_else(|| solve(n, z)))
+            .collect()
     } else {
-        nodes.iter().map(|n| solve(n,z)).collect()
+        nodes.iter().map(|n| solve(n, z)).collect()
     };
     if brace {
         for (i, station) in nodes.iter().enumerate() {
@@ -1683,31 +1830,43 @@ fn lay(parts: &[&Body], also: &[usize], (run, closed, wraps, post, transfers, da
             let mut changes = Vec::new();
             for (i, section) in laid.iter().enumerate() {
                 let Ok((tri, share, false)) = section else { continue };
-                let factor = [(i + m - 1) % m, (i + 1) % m].into_iter()
+                let factor = [(i + m - 1) % m, (i + 1) % m]
+                    .into_iter()
                     .filter_map(|j| laid[j].as_ref().ok().map(|other| wrap_reach(tri, &other.0)))
                     .fold(1.0, f64::min);
-                if factor >= 1.0 { continue; }
+                if factor >= 1.0 {
+                    continue;
+                }
                 let target = (factor * *share).max(MIN_SHARE);
                 if let Ok((next, k, false)) = solve(&nodes[i], z.map(|leg| leg * target))
-                    && target * k >= MIN_SHARE && target * k < *share
+                    && target * k >= MIN_SHARE
+                    && target * k < *share
                 {
                     changes.push((i, (next, target * k, false)));
                 }
             }
-            if changes.is_empty() { break; }
+            if changes.is_empty() {
+                break;
+            }
             made.log.push(format!("refitted {} inside bend sections", changes.len()));
-            for (i, section) in changes { laid[i] = Ok(section); }
+            for (i, section) in changes {
+                laid[i] = Ok(section);
+            }
         }
     }
     made.share = laid.iter().filter_map(|s| s.as_ref().ok()).filter(|s| !s.2).map(|s| s.1).fold(made.share, f64::min);
     // one layout for all the run's sections: with a crowned face's points where any needs them
     let crowned = laid.iter().any(|s| matches!(s, Ok((tri, _, _)) if tri.crown > 1e-6));
     let limited = std::cell::Cell::new(false);
-    let profile_at = |tri: &Tri, shape| if post.is_some() {
-        post_profile(tri, shape, &limited)
-    } else if wraps {
-        fitted_wrap_profile(tri, shape, crowned, &limited)
-    } else { region(tri, shape, crowned) };
+    let profile_at = |tri: &Tri, shape| {
+        if post.is_some() {
+            post_profile(tri, shape, &limited)
+        } else if wraps {
+            fitted_wrap_profile(tri, shape, crowned, &limited)
+        } else {
+            region(tri, shape, crowned)
+        }
+    };
     // a toe put on its part's corner: the section there lies past the end of the part (a post's
     // side running out under a sloping root), so the bead stops square at the station before
     // (Q6), with no notice: nothing was left out that the part carries
@@ -1715,37 +1874,48 @@ fn lay(parts: &[&Body], also: &[usize], (run, closed, wraps, post, transfers, da
     // On the inside of a roll the straight toe chord itself can cross
     // a leg. Reducing the sagitta alone can never solve that section.
     // Refit both toes on real stock before splitting a continuous run.
-    let fit_section = |at: &Node, original: Result<(Tri,f64,bool),Why>| {
-        let check = |(tri,k,slid): (Tri,f64,bool)| {
-            if slid { return Err("past the end of its part".to_string()); }
-            let profile = profile_at(&tri,face)?;
-            Ok((tri,profile,k))
+    let fit_section = |at: &Node, original: Result<(Tri, f64, bool), Why>| {
+        let check = |(tri, k, slid): (Tri, f64, bool)| {
+            if slid {
+                return Err("past the end of its part".to_string());
+            }
+            let profile = profile_at(&tri, face)?;
+            Ok((tri, profile, k))
         };
         let first = original.and_then(check);
-        if first.is_ok() || !wraps || post.is_some() { return first; }
+        if first.is_ok() || !wraps || post.is_some() {
+            return first;
+        }
         for i in (1..10).rev() {
-            let fraction = f64::from(i)/10.0;
-            if let Ok((tri,profile,k)) = solve(at,z.map(|v| v*fraction)).and_then(check)
-                && k*fraction >= MIN_SHARE {
+            let fraction = f64::from(i) / 10.0;
+            if let Ok((tri, profile, k)) = solve(at, z.map(|v| v * fraction)).and_then(check)
+                && k * fraction >= MIN_SHARE
+            {
                 limited.set(true);
-                return Ok((tri,profile,k*fraction));
+                return Ok((tri, profile, k * fraction));
             }
         }
         first
     };
-    let sections: Vec<Result<(Tri, (Plane, Region2)), Why>> = laid.into_iter().zip(&nodes)
+    let sections: Vec<Result<(Tri, (Plane, Region2)), Why>> = laid
+        .into_iter()
+        .zip(&nodes)
         .enumerate()
         .map(|(i, (s, n))| {
-            fit_section(n,s).map(|(tri,profile,share)| {
+            fit_section(n, s)
+                .map(|(tri, profile, share)| {
                     made.share = made.share.min(share);
-                    (Tri { node:i, ..tri },profile)
+                    (Tri { node: i, ..tri }, profile)
                 })
                 .map_err(|e| format!("station {i} of {m} at {:.2?}: {e}", n.p))
         })
         .collect();
     // a closed run from where a stretch without a section starts, round to it again
     let order: Vec<usize> = if closed {
-        let start = (0..m).find(|&i| sections[i].is_err() && sections[(i + m - 1) % m].is_ok()).or_else(|| sections.iter().position(Result::is_err)).unwrap_or(0);
+        let start = (0..m)
+            .find(|&i| sections[i].is_err() && sections[(i + m - 1) % m].is_ok())
+            .or_else(|| sections.iter().position(Result::is_err))
+            .unwrap_or(0);
         (0..=m).map(|k| (start + k) % m).collect()
     } else {
         (0..m).collect()
@@ -1753,7 +1923,8 @@ fn lay(parts: &[&Body], also: &[usize], (run, closed, wraps, post, transfers, da
     let flush = |stretch: &mut Vec<usize>, lofts: &mut Vec<Lofted>| {
         // a stretch back at its own start (a closed edge): two lofts, not one closed on itself
         let middle = stretch.len() / 2;
-        let halves: Vec<&[usize]> = if stretch.len() > 2 && stretch.first() == stretch.last() { vec![&stretch[..=middle], &stretch[middle..]] } else { vec![&stretch[..]] };
+        let halves: Vec<&[usize]> =
+            if stretch.len() > 2 && stretch.first() == stretch.last() { vec![&stretch[..=middle], &stretch[middle..]] } else { vec![&stretch[..]] };
         for half in halves {
             let (tris, planes): (Vec<Tri>, Vec<(Plane, Region2)>) = half.iter().filter_map(|&i| sections[i].as_ref().ok().cloned()).unzip();
             lofts.push((planes, tris));
@@ -1796,14 +1967,12 @@ fn lay(parts: &[&Body], also: &[usize], (run, closed, wraps, post, transfers, da
         let straight = |index: usize| {
             let Some(line) = run.get(index) else { return false };
             let Some([a, b]) = line.ends() else { return false };
-            length(sub(b, a)) > MAX_GAP && parts.get(line.rest).and_then(|p| p.edge_curve(line.edge))
-                .is_some_and(|curve| matches!(curve.kind(), EdgeCurveKind::Line))
+            length(sub(b, a)) > MAX_GAP
+                && parts.get(line.rest).and_then(|p| p.edge_curve(line.edge)).is_some_and(|curve| matches!(curve.kind(), EdgeCurveKind::Line))
         };
         for (k, &i) in s.iter().enumerate() {
             stretch.push(i);
-            let boundary = s.get(k + 1).is_some_and(|&j| {
-                nodes[i].line != nodes[j].line && (straight(nodes[i].line) || straight(nodes[j].line))
-            });
+            let boundary = s.get(k + 1).is_some_and(|&j| nodes[i].line != nodes[j].line && (straight(nodes[i].line) || straight(nodes[j].line)));
             if (nodes[i].joint || boundary) && stretch.len() >= 2 {
                 flush(&mut stretch, &mut lofts);
                 stretch.push(i);
@@ -1814,8 +1983,14 @@ fn lay(parts: &[&Body], also: &[usize], (run, closed, wraps, post, transfers, da
         // bead, and it kept the stretch's ends from being shaped (round 54: tube corner)
         lofts.retain(|l| l.0.len() >= 2);
         let ring = closed && s.len() > 2 && s.first() == s.last();
-        out.push(Stretch { long, ends: [nodes[s[0]].p, nodes[s[s.len() - 1]].p], lofts, closed: ring, post,
-            arc_pieces: if post.is_some() { 32 } else { 24 } });
+        out.push(Stretch {
+            long,
+            ends: [nodes[s[0]].p, nodes[s[s.len() - 1]].p],
+            lofts,
+            closed: ring,
+            post,
+            arc_pieces: if post.is_some() { 32 } else { 24 },
+        });
     }
     // a section a shaped end puts in between two stations, laid afresh on the root as the
     // stations are: one mixed from its neighbours lies on their chord, in a part that curves
@@ -1838,29 +2013,35 @@ fn lay(parts: &[&Body], also: &[usize], (run, closed, wraps, post, transfers, da
             let mut h = hi;
             let distance = |u| curve.point(u).map(|q| length(sub(arr(q), p)));
             for _ in 0..32 {
-                let u = (2.0*l+h)/3.0;
-                let v = (l+2.0*h)/3.0;
-                if distance(u)? <= distance(v)? { h = v; } else { l = u; }
+                let u = (2.0 * l + h) / 3.0;
+                let v = (l + 2.0 * h) / 3.0;
+                if distance(u)? <= distance(v)? {
+                    h = v;
+                } else {
+                    l = u;
+                }
             }
-            let u = 0.5*(l+h);
+            let u = 0.5 * (l + h);
             if distance(u)? <= ON_FACE {
                 let tangent = unit(arr(curve.tangent(u)?))?;
                 t = if dot(tangent, sub(b.p, a.p)) < 0.0 { scale(tangent, -1.0) } else { tangent };
             }
         }
         let station = node(parts, line, also, p, t, 0.0, wrap);
-        let (mut tri, mut profile, _) = fit_section(&station,solve(&station,z)).ok()?;
+        let (mut tri, mut profile, _) = fit_section(&station, solve(&station, z)).ok()?;
         if brace {
             let factor = wrap_reach(&tri, a).min(wrap_reach(&tri, b));
             if factor < 1.0 {
                 let (smaller, k, slid) = solve(&station, z.map(|leg| leg * factor)).ok()?;
-                if slid || factor * k < MIN_SHARE { return None; }
+                if slid || factor * k < MIN_SHARE {
+                    return None;
+                }
                 tri = smaller;
-                profile = profile_at(&tri,face).ok()?;
+                profile = profile_at(&tri, face).ok()?;
             }
         }
         let tri = Tri { node: later, ..tri };
-        Some((profile,tri))
+        Some((profile, tri))
     };
     // how deep the bead between two sections dips into a part: the middle of the chord from one's
     // root to the next's (on both parts), and of each toe's (on its own part)
@@ -1881,10 +2062,15 @@ fn lay(parts: &[&Body], also: &[usize], (run, closed, wraps, post, transfers, da
         let deviation = if brace {
             // Measure in both directions. An outside chord can float above
             // the stock and pass every penetration-only check.
-            run.get(n.line).and_then(|line| parts[line.rest].closest_to_point(&[], &[line.edge], root).ok().flatten())
+            run.get(n.line)
+                .and_then(|line| parts[line.rest].closest_to_point(&[], &[line.edge], root).ok().flatten())
                 .map_or(f64::INFINITY, |hit| hit.distance)
-        } else { 0.0 };
-        [depth(n.rest, root), depth(n.below, root), depth(n.below, mid(a.toes[0], b.toes[0])), depth(n.rest, mid(a.toes[1], b.toes[1]))].into_iter().fold(deviation, f64::max)
+        } else {
+            0.0
+        };
+        [depth(n.rest, root), depth(n.below, root), depth(n.below, mid(a.toes[0], b.toes[0])), depth(n.rest, mid(a.toes[1], b.toes[1]))]
+            .into_iter()
+            .fold(deviation, f64::max)
     };
     // A point scaled along a chord of a convex wall goes inside the
     // wall. Solve the shorter legs on the trimmed faces, then rebuild
@@ -1904,10 +2090,14 @@ fn lay(parts: &[&Body], also: &[usize], (run, closed, wraps, post, transfers, da
         let mut target = [0.0; 2];
         for i in 0..2 {
             target[i] = length(sub(tri.toes[i], tri.p)) * share / length(directions[i]);
-            if !target[i].is_finite() || target[i] <= 0.0 { return None; }
+            if !target[i].is_finite() || target[i] <= 0.0 {
+                return None;
+            }
         }
         let (mut smaller, _, slid) = solve(at, target).ok()?;
-        if slid { return None; }
+        if slid {
+            return None;
+        }
         smaller.node = tri.node;
         let profile = match face {
             FilletFace::Flat => FilletFace::Flat,
@@ -1921,8 +2111,11 @@ fn lay(parts: &[&Body], also: &[usize], (run, closed, wraps, post, transfers, da
             densified(lofted, &put_in, &dip);
         }
         shape_supported_ends(s, end, reach, &put_in, &refit);
-        if wraps && post.is_none() && (s.closed || !closed)
-            && let Err(why) = fit_wrap_path(s, &refit, made) {
+        if wraps
+            && post.is_none()
+            && (s.closed || !closed)
+            && let Err(why) = fit_wrap_path(s, &refit, made)
+        {
             made.left_out.push(why);
             return Vec::new();
         }
@@ -1942,10 +2135,12 @@ fn lay(parts: &[&Body], also: &[usize], (run, closed, wraps, post, transfers, da
                     indices.push((samples.len() - 1, ratio));
                 }
             }
-            if s.closed && samples.len() > 1 && samples[0].0 == samples[samples.len()-1].0 {
+            if s.closed && samples.len() > 1 && samples[0].0 == samples[samples.len() - 1].0 {
                 samples.pop();
             }
-            if !transfers.is_empty() { made.log.push(format!("rail transfer flat limits {transfers:.4?}")); }
+            if !transfers.is_empty() {
+                made.log.push(format!("rail transfer flat limits {transfers:.4?}"));
+            }
             let mut envelope = samples.clone();
             if let Some(first) = run.first()
                 && let Some(solidcraft_kernel::FaceSurface::Cylinder { origin, radius, .. }) =
@@ -1954,8 +2149,7 @@ fn lay(parts: &[&Body], also: &[usize], (run, closed, wraps, post, transfers, da
                 // Project to the cylinder's transverse plane. A change in
                 // root elevation must not change the outline's curvature.
                 let project = |p: Vec3| p - up * (p - origin).dot(up);
-                let constraints: Vec<_> = samples.iter().chain(transfers.iter())
-                    .map(|&(p, w)| (project(p), w)).collect();
+                let constraints: Vec<_> = samples.iter().chain(transfers.iter()).map(|&(p, w)| (project(p), w)).collect();
                 for (p, w) in &mut envelope {
                     *w = transfer_width(project(*p), *w, radius, &constraints);
                     if datum.is_some() {
@@ -2017,7 +2211,9 @@ fn lay(parts: &[&Body], also: &[usize], (run, closed, wraps, post, transfers, da
                 // neighbours. A turn opposite the cylinder is an inward dent.
                 let mut row: Vec<_> = s.lofts.iter().flat_map(|l| &l.1).collect();
                 row.dedup_by(|a, b| a.p == b.p);
-                if row.len() > 1 && row[0].p == row[row.len()-1].p { row.pop(); }
+                if row.len() > 1 && row[0].p == row[row.len() - 1].p {
+                    row.pop();
+                }
                 let mut worst = 0.0_f64;
                 let mut count = 0;
                 for i in 0..row.len() {
@@ -2025,10 +2221,14 @@ fn lay(parts: &[&Body], also: &[usize], (run, closed, wraps, post, transfers, da
                     let b = row[(i + 1) % row.len()];
                     let c = Vec3::from(row[(i + 2) % row.len()].toes[0]);
                     let Some(mut out) = (c - a).cross(up).normalized() else { continue };
-                    if out.dot(b.plane.x) < 0.0 { out = -out; }
+                    if out.dot(b.plane.x) < 0.0 {
+                        out = -out;
+                    }
                     let dent = (a - Vec3::from(b.toes[0])).dot(out);
                     worst = worst.max(dent);
-                    if dent > DIP { count += 1; }
+                    if dent > DIP {
+                        count += 1;
+                    }
                 }
                 made.log.push(format!("toe inward chords over {DIP} mm: {count}, max {worst:.5} mm"));
             }
@@ -2103,8 +2303,16 @@ fn planned(
 }
 
 fn supported_stretches(
-    parts: &[&Body], all: &[(Vec<Line>, bool)], rested_on: &[usize], z: [f64; 2],
-    face: FilletFace, standard: bool, end: End, all_around: bool, display: bool, made: &mut ContactBeads,
+    parts: &[&Body],
+    all: &[(Vec<Line>, bool)],
+    rested_on: &[usize],
+    z: [f64; 2],
+    face: FilletFace,
+    standard: bool,
+    end: End,
+    all_around: bool,
+    display: bool,
+    made: &mut ContactBeads,
 ) -> Vec<(usize, Stretch)> {
     let mut stretches = Vec::new();
     for (k, (run, closed)) in all.iter().enumerate() {
@@ -2114,10 +2322,12 @@ fn supported_stretches(
         // Permit a wide transition on a supported open branch only when
         // it actually continues a sized fillet. Never start one on a
         // wholly over-limit edge or change the sizing path.
-        let wraps = all_around && (*closed || (display && run.iter().any(|line| {
-            line.at.iter().any(|&(p, t)| node(parts, line, rested_on, p, t, 0.0, None).legs.is_ok())
-        })));
-        stretches.extend(lay(parts, rested_on, (&run[..], *closed, wraps, post, &limits, datum), z, face, standard, end, made).into_iter().map(|s| (k, s)));
+        let wraps = all_around
+            && (*closed
+                || (display && run.iter().any(|line| line.at.iter().any(|&(p, t)| node(parts, line, rested_on, p, t, 0.0, None).legs.is_ok()))));
+        stretches.extend(
+            lay(parts, rested_on, (&run[..], *closed, wraps, post, &limits, datum), z, face, standard, end, made).into_iter().map(|s| (k, s)),
+        );
     }
     // a piece shorter than four legs beside a longer bead of the same weld (between the gaps of
     // its run, or a run of its own): a lump, not a weld
@@ -2138,7 +2348,14 @@ fn supported_stretches(
 /// ([`planned`]). Each bead's ends are shaped as `end` ([`shape_ends`]); a run round to its own
 /// start has none. `Err` with the first reason only when nothing is made, for the other builders
 /// to try.
-pub fn contact_fillets(parts: &[&Body], edges: &[ContactEdge], size: FilletSize, face: FilletFace, outside_only: bool, end: End) -> Result<ContactBeads, Why> {
+pub fn contact_fillets(
+    parts: &[&Body],
+    edges: &[ContactEdge],
+    size: FilletSize,
+    face: FilletFace,
+    outside_only: bool,
+    end: End,
+) -> Result<ContactBeads, Why> {
     let _span = solidcraft_profile::span("weld", "contact_fillets");
     let mut made = ContactBeads { share: 1.0, ..ContactBeads::default() };
     let (_, stretches, z) = planned(parts, edges, size, face, outside_only, end, &mut made);
@@ -2166,28 +2383,30 @@ struct BraceWall {
 
 impl BraceWall {
     fn at_face(body: &Body, face: usize) -> Option<Self> {
-        let solidcraft_kernel::FaceSurface::Cylinder { origin, axis, radius } =
-            solidcraft_kernel::face_surface(body, face)? else { return None };
+        let solidcraft_kernel::FaceSurface::Cylinder { origin, axis, radius } = solidcraft_kernel::face_surface(body, face)? else { return None };
         Some(Self { origin, axis: axis.vec(), radius })
     }
 
     fn encloses(self, other: Self) -> bool {
-        self.radius > other.radius + ON_FACE && self.axis.cross(other.axis).len() < 1e-8
-            && self.radial(other.origin).len() <= ON_FACE
+        self.radius > other.radius + ON_FACE && self.axis.cross(other.axis).len() < 1e-8 && self.radial(other.origin).len() <= ON_FACE
     }
 
     fn radial(self, p: Vec3) -> Vec3 {
-        let v = p-self.origin;
-        v-self.axis*v.dot(self.axis)
+        let v = p - self.origin;
+        v - self.axis * v.dot(self.axis)
     }
 
     #[cfg(test)]
     fn outside(self, p: Vec3) -> Result<Vec3, Why> {
         let v = self.radial(p);
         let r = v.len();
-        if r >= self.radius { return Ok(p); }
-        if r <= ON_FACE { return Err("brace section crosses the tube axis".into()); }
-        Ok(p+v*((self.radius-r)/r))
+        if r >= self.radius {
+            return Ok(p);
+        }
+        if r <= ON_FACE {
+            return Err("brace section crosses the tube axis".into());
+        }
+        Ok(p + v * ((self.radius - r) / r))
     }
 
     // Minimize squared radial distance over the entire edge. Looking
@@ -2195,11 +2414,10 @@ impl BraceWall {
     #[cfg(test)]
     fn penetration(self, a: Vec3, b: Vec3) -> f64 {
         let p = self.radial(a);
-        let d = self.radial(b)-p;
-        let t = if d.dot(d) > 0.0 { (-p.dot(d)/d.dot(d)).clamp(0.0,1.0) } else { 0.0 };
-        self.radius-(p+d*t).len()
+        let d = self.radial(b) - p;
+        let t = if d.dot(d) > 0.0 { (-p.dot(d) / d.dot(d)).clamp(0.0, 1.0) } else { 0.0 };
+        self.radius - (p + d * t).len()
     }
-
 }
 
 // A planar wrap and the inscribed bore prism can be intersected without
@@ -2227,61 +2445,61 @@ impl BoreFace {
     fn encloses(&self, points: &[Vec3], ring: &[usize], p: Vec3) -> bool {
         let n = self.normal;
         let project = |q: Vec3| {
-            let d = q-p;
+            let d = q - p;
             if n.x.abs() >= n.y.abs() && n.x.abs() >= n.z.abs() {
-                (d.y,d.z)
+                (d.y, d.z)
             } else if n.y.abs() >= n.z.abs() {
-                (d.z,d.x)
+                (d.z, d.x)
             } else {
-                (d.x,d.y)
+                (d.x, d.y)
             }
         };
         let mut inside = false;
-        let (mut x,mut y) = project(points[ring[ring.len()-1]]);
+        let (mut x, mut y) = project(points[ring[ring.len() - 1]]);
         for &id in ring {
-            let (u,v) = project(points[id]);
-            if (y>0.0) != (v>0.0) && x-y*(u-x)/(v-y)>0.0 {
+            let (u, v) = project(points[id]);
+            if (y > 0.0) != (v > 0.0) && x - y * (u - x) / (v - y) > 0.0 {
                 inside = !inside;
             }
-            (x,y) = (u,v);
+            (x, y) = (u, v);
         }
         inside
     }
 
-    fn append_faces(&self, points: &[Vec3], faces: &mut Vec<FaceSpec>) -> Result<(),Why> {
+    fn append_faces(&self, points: &[Vec3], faces: &mut Vec<FaceSpec>) -> Result<(), Why> {
         let edges = |ring: &[usize]| {
-            ring.iter().zip(ring.iter().cycle().skip(1)).map(|(&a,&b)| {
-                EdgeSpec::Line { a:points[a], b:points[b] }
-            }).collect::<Vec<_>>()
+            ring.iter().zip(ring.iter().cycle().skip(1)).map(|(&a, &b)| EdgeSpec::Line { a: points[a], b: points[b] }).collect::<Vec<_>>()
         };
-        if self.loops.len()==1 {
+        if self.loops.len() == 1 {
             let ring = &self.loops[0];
-            if BoreClip::area(points,ring).dot(self.normal)<=0.0 {
-                return Err(format!("invalid single bore outline near {:.6?}, {} edges",points[ring[0]],ring.len()));
+            if BoreClip::area(points, ring).dot(self.normal) <= 0.0 {
+                return Err(format!("invalid single bore outline near {:.6?}, {} edges", points[ring[0]], ring.len()));
             }
-            faces.push(FaceSpec { loops:vec![edges(ring)], surface:SurfSpec::Plane, probe:None });
+            faces.push(FaceSpec { loops: vec![edges(ring)], surface: SurfSpec::Plane, probe: None });
             return Ok(());
         }
         // The immediate enclosing ring must have opposite orientation.
         // An island within a hole gets its own face.
-        let areas: Vec<_> = self.loops.iter().map(|r| BoreClip::area(points,r).dot(self.normal)).collect();
+        let areas: Vec<_> = self.loops.iter().map(|r| BoreClip::area(points, r).dot(self.normal)).collect();
         let mut holes = vec![Vec::new(); self.loops.len()];
-        for (i,ring) in self.loops.iter().enumerate() {
+        for (i, ring) in self.loops.iter().enumerate() {
             let p = points[ring[0]];
-            let parent = (0..self.loops.len()).filter(|&j| {
-                areas[j].abs()>areas[i].abs() && self.encloses(points,&self.loops[j],p)
-            }).min_by(|&a,&b| areas[a].abs().total_cmp(&areas[b].abs()));
+            let parent = (0..self.loops.len())
+                .filter(|&j| areas[j].abs() > areas[i].abs() && self.encloses(points, &self.loops[j], p))
+                .min_by(|&a, &b| areas[a].abs().total_cmp(&areas[b].abs()));
             match parent {
-                Some(j) if areas[i]<0.0 && areas[j]>0.0 => holes[j].push(i),
-                _ if areas[i]>0.0 && parent.is_none_or(|j| areas[j]<0.0) => {}
+                Some(j) if areas[i] < 0.0 && areas[j] > 0.0 => holes[j].push(i),
+                _ if areas[i] > 0.0 && parent.is_none_or(|j| areas[j] < 0.0) => {}
                 _ => return Err(format!("invalid bore nesting at {p:.6?}, loop {i}, parent {parent:?}, signed double areas {areas:?}")),
             }
         }
-        for (i,ring) in self.loops.iter().enumerate() {
-            if areas[i]<0.0 { continue; }
+        for (i, ring) in self.loops.iter().enumerate() {
+            if areas[i] < 0.0 {
+                continue;
+            }
             let mut loops = vec![edges(ring)];
             loops.extend(holes[i].iter().map(|&j| edges(&self.loops[j])));
-            faces.push(FaceSpec { loops, surface:SurfSpec::Plane, probe:None });
+            faces.push(FaceSpec { loops, surface: SurfSpec::Plane, probe: None });
         }
         Ok(())
     }
@@ -2291,130 +2509,167 @@ impl BoreFace {
 impl BoreClip {
     fn area(points: &[Vec3], ring: &[usize]) -> Vec3 {
         let origin = points[ring[0]];
-        ring.windows(2).fold(Vec3::ZERO, |sum, edge| {
-            sum + (points[edge[0]]-origin).cross(points[edge[1]]-origin)
-        })
+        ring.windows(2).fold(Vec3::ZERO, |sum, edge| sum + (points[edge[0]] - origin).cross(points[edge[1]] - origin))
     }
 
     fn read(body: &Body) -> Result<Self, Why> {
         let top = body.topology();
-        let points = (0..top.vertex_count()).map(|i| body.vertex_point(i).ok_or("missing wrap vertex"))
-            .collect::<Result<Vec<_>,_>>()?;
-        if !(0..body.edge_count()).all(|i| body.edge_curve(i).is_some_and(|c| matches!(c.kind(),EdgeCurveKind::Line))) {
+        let points = (0..top.vertex_count()).map(|i| body.vertex_point(i).ok_or("missing wrap vertex")).collect::<Result<Vec<_>, _>>()?;
+        if !(0..body.edge_count()).all(|i| body.edge_curve(i).is_some_and(|c| matches!(c.kind(), EdgeCurveKind::Line))) {
             return Err("bore clip requires straight edges".into());
         }
         let mut faces = Vec::new();
         for i in 0..body.face_count() {
-            let Some(solidcraft_kernel::FaceSurface::Plane { normal,.. }) = solidcraft_kernel::face_surface(body,i)
-                else { return Err("bore clip requires planar faces".into()) };
+            let Some(solidcraft_kernel::FaceSurface::Plane { normal, .. }) = solidcraft_kernel::face_surface(body, i) else {
+                return Err("bore clip requires planar faces".into());
+            };
             let normal = normal.vec();
             let mut loops = Vec::new();
             let mut largest = 0.0_f64;
             for edges in top.face_edge_loops(i).ok_or("missing wrap boundary")? {
                 let mut ring = Vec::new();
-                for (edge,forward) in edges {
-                    let [a,b] = top.edge_vertices(edge as usize).ok_or("missing wrap edge")?;
+                for (edge, forward) in edges {
+                    let [a, b] = top.edge_vertices(edge as usize).ok_or("missing wrap edge")?;
                     ring.push((if forward { a } else { b }) as usize);
                 }
-                if ring.len()<3 { return Err("short wrap boundary".into()); }
-                let area = Self::area(&points,&ring).dot(normal);
-                if area.abs() > largest.abs() { largest = area; }
+                if ring.len() < 3 {
+                    return Err("short wrap boundary".into());
+                }
+                let area = Self::area(&points, &ring).dot(normal);
+                if area.abs() > largest.abs() {
+                    largest = area;
+                }
                 loops.push(ring);
             }
-            if largest == 0.0 { return Err("empty wrap face".into()); }
+            if largest == 0.0 {
+                return Err("empty wrap face".into());
+            }
             if largest < 0.0 {
-                for ring in &mut loops { ring.reverse(); }
+                for ring in &mut loops {
+                    ring.reverse();
+                }
             }
             faces.push(BoreFace { normal, loops });
         }
         Ok(Self { points, faces })
     }
 
-    fn rings(edges: Vec<(usize,usize)>) -> Result<Vec<Vec<usize>>,Why> {
+    fn rings(edges: Vec<(usize, usize)>) -> Result<Vec<Vec<usize>>, Why> {
         let mut next = std::collections::BTreeMap::new();
-        for (a,b) in edges {
-            if a!=b && next.insert(a,b).is_some() { return Err("branched bore section".into()); }
+        for (a, b) in edges {
+            if a != b && next.insert(a, b).is_some() {
+                return Err("branched bore section".into());
+            }
         }
         let mut rings = Vec::new();
-        while let Some((&start,_)) = next.first_key_value() {
+        while let Some((&start, _)) = next.first_key_value() {
             let mut ring = Vec::new();
             let mut v = start;
             loop {
                 ring.push(v);
                 v = next.remove(&v).ok_or("open bore section")?;
-                if v == start { break; }
+                if v == start {
+                    break;
+                }
             }
-            if ring.len()<3 { return Err("collapsed bore section".into()); }
+            if ring.len() < 3 {
+                return Err("collapsed bore section".into());
+            }
             rings.push(ring);
         }
         Ok(rings)
     }
 
-    fn clip(&mut self, origin: Vec3, normal: Vec3) -> Result<(),Why> {
-        let distance: Vec<_> = self.points.iter().map(|&p| (p-origin).dot(normal)).collect();
+    fn clip(&mut self, origin: Vec3, normal: Vec3) -> Result<(), Why> {
+        let distance: Vec<_> = self.points.iter().map(|&p| (p - origin).dot(normal)).collect();
         let mut splits = std::collections::HashMap::new();
         let mut kept = Vec::new();
         let mut cap = Vec::new();
         for face in self.faces.drain(..) {
-            if face.loops.iter().flatten().all(|&i| distance[i]<=0.0) { kept.push(face); continue; }
-            if face.loops.iter().flatten().all(|&i| distance[i]>=0.0) { continue; }
+            if face.loops.iter().flatten().all(|&i| distance[i] <= 0.0) {
+                kept.push(face);
+                continue;
+            }
+            if face.loops.iter().flatten().all(|&i| distance[i] >= 0.0) {
+                continue;
+            }
             let mut edges = Vec::new();
             let mut cuts = Vec::new();
-            for (&a,&b) in face.loops.iter().flat_map(|ring| ring.iter().zip(ring.iter().cycle().skip(1))) {
-                let (da,db) = (distance[a],distance[b]);
-                if da<=0.0 && db<=0.0 { edges.push((a,b)); continue; }
-                if da>0.0 && db>0.0 { continue; }
-                let v = *splits.entry((a.min(b),a.max(b))).or_insert_with(|| {
-                    if da==0.0 { return a; }
-                    if db==0.0 { return b; }
-                    let p = self.points[a]+(self.points[b]-self.points[a])*(da/(da-db));
+            for (&a, &b) in face.loops.iter().flat_map(|ring| ring.iter().zip(ring.iter().cycle().skip(1))) {
+                let (da, db) = (distance[a], distance[b]);
+                if da <= 0.0 && db <= 0.0 {
+                    edges.push((a, b));
+                    continue;
+                }
+                if da > 0.0 && db > 0.0 {
+                    continue;
+                }
+                let v = *splits.entry((a.min(b), a.max(b))).or_insert_with(|| {
+                    if da == 0.0 {
+                        return a;
+                    }
+                    if db == 0.0 {
+                        return b;
+                    }
+                    let p = self.points[a] + (self.points[b] - self.points[a]) * (da / (da - db));
                     self.points.push(p);
-                    self.points.len()-1
+                    self.points.len() - 1
                 });
-                let exiting = da<=0.0;
-                edges.push(if exiting { (a,v) } else { (v,b) });
-                cuts.push((v,exiting));
+                let exiting = da <= 0.0;
+                edges.push(if exiting { (a, v) } else { (v, b) });
+                cuts.push((v, exiting));
             }
             // Pair hits across ALL loops, so no edge bridges a void.
             let line = face.normal.cross(normal);
-            let position = |id: usize| (self.points[id]-origin).dot(line);
-            cuts.sort_by(|a,b| position(a.0).total_cmp(&position(b.0)));
-            if cuts.len()%2!=0 { return Err("unpaired bore intersection".into()); }
+            let position = |id: usize| (self.points[id] - origin).dot(line);
+            cuts.sort_by(|a, b| position(a.0).total_cmp(&position(b.0)));
+            if cuts.len() % 2 != 0 {
+                return Err("unpaired bore intersection".into());
+            }
             for pair in cuts.chunks_exact(2) {
-                let [(a,out),(b,other)] = [pair[0],pair[1]];
-                if a==b { continue; }
-                if out==other { return Err("inconsistent bore crossing".into()); }
-                let (from,to) = if out { (a,b) } else { (b,a) };
-                edges.push((from,to));
-                cap.push((to,from));
+                let [(a, out), (b, other)] = [pair[0], pair[1]];
+                if a == b {
+                    continue;
+                }
+                if out == other {
+                    return Err("inconsistent bore crossing".into());
+                }
+                let (from, to) = if out { (a, b) } else { (b, a) };
+                edges.push((from, to));
+                cap.push((to, from));
             }
             let loops = Self::rings(edges)?;
-            if !loops.is_empty() { kept.push(BoreFace { normal:face.normal, loops }); }
+            if !loops.is_empty() {
+                kept.push(BoreFace { normal: face.normal, loops });
+            }
         }
         if !cap.is_empty() {
-            kept.push(BoreFace { normal, loops:Self::rings(cap)? });
+            kept.push(BoreFace { normal, loops: Self::rings(cap)? });
         }
         self.faces = kept;
         Ok(())
     }
 
-    fn intersect(bead: &Body, prism: &Body) -> Result<Option<Body>,Why> {
+    fn intersect(bead: &Body, prism: &Body) -> Result<Option<Body>, Why> {
         let mut clip = Self::read(bead)?;
         for i in 0..prism.face_count() {
-            let Some(solidcraft_kernel::FaceSurface::Plane { point,normal }) = solidcraft_kernel::face_surface(prism,i)
-                else { return Err("expected planar bore tool".into()) };
-            clip.clip(point,normal.vec()).map_err(|why| format!("prism face {i} at {point:.5?}: {why}"))?;
-            if clip.faces.is_empty() { return Ok(None); }
+            let Some(solidcraft_kernel::FaceSurface::Plane { point, normal }) = solidcraft_kernel::face_surface(prism, i) else {
+                return Err("expected planar bore tool".into());
+            };
+            clip.clip(point, normal.vec()).map_err(|why| format!("prism face {i} at {point:.5?}: {why}"))?;
+            if clip.faces.is_empty() {
+                return Ok(None);
+            }
         }
         let mut faces = Vec::new();
         for face in &clip.faces {
             face.append_faces(&clip.points, &mut faces)?;
         }
         if std::env::var_os("PG_FRAME_TRACE").is_some() {
-            let holes: usize = faces.iter().map(|f| f.loops.len()-1).sum();
-            eprintln!("FRAME bore sewing {} faces with {holes} holes",faces.len());
+            let holes: usize = faces.iter().map(|f| f.loops.len() - 1).sum();
+            eprintln!("FRAME bore sewing {} faces with {holes} holes", faces.len());
         }
-        let (body,_) = sew_touching_traced(&faces).map_err(|e| format!("sewing bore: {e}"))?;
+        let (body, _) = sew_touching_traced(&faces).map_err(|e| format!("sewing bore: {e}"))?;
         check_kept(&body).map_err(|e| format!("checking bore: {e}"))?;
         Ok(Some(body))
     }
@@ -2439,37 +2694,47 @@ impl CrossingTube {
         let mut turn = 0.0;
         for root in rim {
             let p = root.out.0;
-            let n = Vec3::from(normal(stock,root.wall,p)?);
-            if outer.radial(p.into()).dot(n) < outer.radius - ON_FACE { return None; }
+            let n = Vec3::from(normal(stock, root.wall, p)?);
+            if outer.radial(p.into()).dot(n) < outer.radius - ON_FACE {
+                return None;
+            }
             let curve = stock.edge_curve(root.edge)?;
             let mut path = stations(&curve)?;
-            if !close(path.first()?.0, root.start) { path.reverse(); }
+            if !close(path.first()?.0, root.start) {
+                path.reverse();
+            }
             for pair in path.windows(2) {
-                let [a,b] = [0,1].map(|i| outer.radial(pair[i].0.into()));
-                if (a.len()-outer.radius).abs() > ON_FACE || (b.len()-outer.radius).abs() > ON_FACE {
+                let [a, b] = [0, 1].map(|i| outer.radial(pair[i].0.into()));
+                if (a.len() - outer.radius).abs() > ON_FACE || (b.len() - outer.radius).abs() > ON_FACE {
                     return None;
                 }
                 turn += a.cross(b).dot(outer.axis).atan2(a.dot(b));
             }
         }
-        if (turn.abs()-std::f64::consts::TAU).abs() > TOUCH / outer.radius { return None; }
-        let inner = (0..stock.face_count()).filter_map(|face| {
-            let wall = BraceWall::at_face(stock,face)?;
-            if !outer.encloses(wall) { return None; }
-            let inward = stock.topology().face_edge_loops(face).into_iter().flatten().flatten().any(|(e,_)| {
-                let Some(curve) = stock.edge_curve(e as usize) else { return false };
-                let [a,b] = curve.interval();
-                let Some(p) = curve.point((a+b)*0.5) else { return false };
-                normal(stock,face,arr(p)).is_some_and(|n| wall.radial(p).dot(Vec3::from(n)) < 0.0)
-            });
-            inward.then_some(wall.radius)
-        }).max_by(f64::total_cmp)?;
+        if (turn.abs() - std::f64::consts::TAU).abs() > TOUCH / outer.radius {
+            return None;
+        }
+        let inner = (0..stock.face_count())
+            .filter_map(|face| {
+                let wall = BraceWall::at_face(stock, face)?;
+                if !outer.encloses(wall) {
+                    return None;
+                }
+                let inward = stock.topology().face_edge_loops(face).into_iter().flatten().flatten().any(|(e, _)| {
+                    let Some(curve) = stock.edge_curve(e as usize) else { return false };
+                    let [a, b] = curve.interval();
+                    let Some(p) = curve.point((a + b) * 0.5) else { return false };
+                    normal(stock, face, arr(p)).is_some_and(|n| wall.radial(p).dot(Vec3::from(n)) < 0.0)
+                });
+                inward.then_some(wall.radius)
+            })
+            .max_by(f64::total_cmp)?;
         Some(Self { outer, inner })
     }
 
     fn depth(self, p: Vec3) -> f64 {
         let r = self.outer.radial(p).len();
-        (self.outer.radius-r).min(r-self.inner)
+        (self.outer.radius - r).min(r - self.inner)
     }
 
     // Keep the entire cylinder wall inside a prismatic cutting tool.
@@ -2478,32 +2743,40 @@ impl CrossingTube {
     // This is a closed B-rep fallback for a failed curved intersection.
     fn faceted_tool(self, origin: Vec3, half: f64, skin: Option<BoolOp>) -> Result<Body, Why> {
         let axis = self.outer.axis;
-        let seed = if axis.x.abs()<0.8 { Vec3::new(1.0,0.0,0.0) } else { Vec3::new(0.0,1.0,0.0) };
+        let seed = if axis.x.abs() < 0.8 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
         let x = axis.cross(seed).normalized().ok_or("missing tube frame")?;
-        let plane = Plane { origin, x, y:axis.cross(x) };
+        let plane = Plane { origin, x, y: axis.cross(x) };
         let mut count = 16;
         let radius = self.outer.radius;
         let outer = loop {
-            let r = radius/(std::f64::consts::PI/f64::from(count)).cos();
-            if r-radius <= DIP*0.5 { break r; }
-            if count >= 1024 { return Err("tube exceeds polygon error budget".into()); }
+            let r = radius / (std::f64::consts::PI / f64::from(count)).cos();
+            if r - radius <= DIP * 0.5 {
+                break r;
+            }
+            if count >= 1024 {
+                return Err("tube exceeds polygon error budget".into());
+            }
             count *= 2;
         };
-        let ring = |r:f64, sign:f64| {
-            let points: Vec<_> = (0..count).map(|k| {
-                let angle = sign*std::f64::consts::TAU*(f64::from(k)+0.5)/f64::from(count);
-                Vec2::new(r*angle.cos(),r*angle.sin())
-            }).collect();
+        let ring = |r: f64, sign: f64| {
+            let points: Vec<_> = (0..count)
+                .map(|k| {
+                    let angle = sign * std::f64::consts::TAU * (f64::from(k) + 0.5) / f64::from(count);
+                    Vec2::new(r * angle.cos(), r * angle.sin())
+                })
+                .collect();
             Loop2::polygon(&points)
         };
         let region = match skin {
-            Some(BoolOp::Cut) => Region2 { outer:ring(outer,1.0), holes:vec![] },
-            Some(BoolOp::Intersect) => Region2 { outer:ring(self.inner,1.0), holes:vec![] },
+            Some(BoolOp::Cut) => Region2 { outer: ring(outer, 1.0), holes: vec![] },
+            Some(BoolOp::Intersect) => Region2 { outer: ring(self.inner, 1.0), holes: vec![] },
             Some(_) => return Err("unsupported tube trim".into()),
-            None => Region2 { outer:ring(outer,1.0), holes:vec![ring(self.inner,-1.0)] },
+            None => Region2 { outer: ring(outer, 1.0), holes: vec![ring(self.inner, -1.0)] },
         };
-        let mut bodies = solidcraft_kernel::extrude(&plane,&[region],-half,half).map_err(|e| e.to_string())?;
-        if bodies.len()!=1 { return Err("invalid prismatic tube tool".into()); }
+        let mut bodies = solidcraft_kernel::extrude(&plane, &[region], -half, half).map_err(|e| e.to_string())?;
+        if bodies.len() != 1 {
+            return Err("invalid prismatic tube tool".into());
+        }
         bodies.pop().ok_or_else(|| "empty tube tool".into())
     }
 
@@ -2511,23 +2784,22 @@ impl CrossingTube {
     // bead outside the outer cylinder, and bead inside the bore. Both
     // operations read the original bead. An empty result on either side
     // is legitimate only when that side has no surviving material.
-    fn separate_skins(self, bead: &Body, origin: Vec3, half: f64,
-        outer: &Body, bore: &Body) -> Result<(Option<Body>,Vec<Body>), Why> {
-        let trim = |tool: &Body, op: BoolOp, label: &str| -> Result<(Option<Body>,Body), Why> {
-            match boolean(bead,tool,op) {
-                Ok(body) => Ok((body,tool.clone())),
+    fn separate_skins(self, bead: &Body, origin: Vec3, half: f64, outer: &Body, bore: &Body) -> Result<(Option<Body>, Vec<Body>), Why> {
+        let trim = |tool: &Body, op: BoolOp, label: &str| -> Result<(Option<Body>, Body), Why> {
+            match boolean(bead, tool, op) {
+                Ok(body) => Ok((body, tool.clone())),
                 Err(error) => {
                     if std::env::var_os("PG_FRAME_TRACE").is_some() {
                         eprintln!("FRAME {label} failed, trying planar faces: {error}");
                     }
-                    let prism = self.faceted_tool(origin,half,Some(op))?;
+                    let prism = self.faceted_tool(origin, half, Some(op))?;
                     if op == BoolOp::Intersect {
-                        match BoreClip::intersect(bead,&prism) {
+                        match BoreClip::intersect(bead, &prism) {
                             Ok(body) => {
                                 if std::env::var_os("PG_FRAME_TRACE").is_some() {
                                     eprintln!("FRAME bore clipped by shared edges");
                                 }
-                                return Ok((body,prism));
+                                return Ok((body, prism));
                             }
                             Err(e) if std::env::var_os("PG_FRAME_TRACE").is_some() => {
                                 eprintln!("FRAME bore clip rejected: {e}");
@@ -2535,45 +2807,43 @@ impl CrossingTube {
                             Err(_) => {}
                         }
                     }
-                    let body = boolean(bead,&prism,op).map_err(|e| format!("{label}: {e}"))?;
-                    Ok((body,prism))
+                    let body = boolean(bead, &prism, op).map_err(|e| format!("{label}: {e}"))?;
+                    Ok((body, prism))
                 }
             }
         };
-        let (outside,outer_tool) = trim(outer,BoolOp::Cut,"outer tube cut")?;
-        let (inside,bore_tool) = trim(bore,BoolOp::Intersect,"tube bore intersection")?;
+        let (outside, outer_tool) = trim(outer, BoolOp::Cut, "outer tube cut")?;
+        let (inside, bore_tool) = trim(bore, BoolOp::Intersect, "tube bore intersection")?;
         if outside.is_none() || inside.is_none() {
             for p in crate::weld_build::boundary_points(bead) {
                 let r = self.outer.radial(p).len();
-                if (outside.is_none() && r > self.outer.radius+DIP)
-                    || (inside.is_none() && r < self.inner-DIP) {
+                if (outside.is_none() && r > self.outer.radius + DIP) || (inside.is_none() && r < self.inner - DIP) {
                     return Err(format!("tube trim lost material at {p:.5?}"));
                 }
             }
         }
-        let kept = match (outside,inside) {
-            (Some(a),Some(b)) => {
-                let joined = solidcraft_kernel::join_apart(&[a,b]).map_err(|e| e.to_string())?;
+        let kept = match (outside, inside) {
+            (Some(a), Some(b)) => {
+                let joined = solidcraft_kernel::join_apart(&[a, b]).map_err(|e| e.to_string())?;
                 Some(joined.ok_or("could not assemble separated tube regions")?)
             }
-            (a,b) => a.or(b),
+            (a, b) => a.or(b),
         };
-        Ok((kept,vec![outer_tool,bore_tool]))
+        Ok((kept, vec![outer_tool, bore_tool]))
     }
 
     // The error budget around an ideal cylinder also contains original
     // bead vertices and edge midpoints. A disputed sample only belongs to
     // a cut if it lies on a tool actually used, including the planar bore.
-    fn check_cut_points(self, points: &[Vec3], stock: &Body, tools: &[Body]) -> Result<(),Why> {
-        let seated = stock.points_within_faces(points,DIP).map_err(|e| e.to_string())?;
-        let disputed: Vec<_> = points.iter().copied().zip(seated)
-            .filter_map(|(p,near)| (!near).then_some(p)).collect();
+    fn check_cut_points(self, points: &[Vec3], stock: &Body, tools: &[Body]) -> Result<(), Why> {
+        let seated = stock.points_within_faces(points, DIP).map_err(|e| e.to_string())?;
+        let disputed: Vec<_> = points.iter().copied().zip(seated).filter_map(|(p, near)| (!near).then_some(p)).collect();
         for tool in tools {
-            let on_tool = tool.points_within_faces(&disputed,ON_FACE).map_err(|e| e.to_string())?;
+            let on_tool = tool.points_within_faces(&disputed, ON_FACE).map_err(|e| e.to_string())?;
             if let Some(i) = on_tool.iter().position(|&near| near) {
                 let p = disputed[i];
-                let gap = stock.nearest_face(p).map(|(d,_)| d);
-                return Err(format!("cut edge misses actual tube at {p:.6?}, stock gap {gap:.6?}, wall depth {:.6}",self.depth(p)));
+                let gap = stock.nearest_face(p).map(|(d, _)| d);
+                return Err(format!("cut edge misses actual tube at {p:.6?}, stock gap {gap:.6?}, wall depth {:.6}", self.depth(p)));
             }
         }
         Ok(())
@@ -2582,26 +2852,24 @@ impl CrossingTube {
     pub(crate) fn cut(self, bead: &Body, stock: &Body, seats: &[Self]) -> Result<Body, Why> {
         let wall = self.outer;
         let bounds = bead.exact_bounds().map_err(|e| e.to_string())?;
-        let centre = (bounds.min+bounds.max)*0.5;
-        let origin = centre-wall.radial(centre);
+        let centre = (bounds.min + bounds.max) * 0.5;
+        let origin = centre - wall.radial(centre);
         // Both caps lie strictly beyond the bounding sphere. The bore
         // tool runs past both caps to avoid a second coincident cut.
-        let half = (bounds.max-bounds.min).len()*0.5 + wall.radius;
-        let cylinder = |r: f64, h: f64| solidcraft_kernel::cylinder(origin-wall.axis*h,wall.axis,r,2.0*h)
-            .map_err(|e| e.to_string());
+        let half = (bounds.max - bounds.min).len() * 0.5 + wall.radius;
+        let cylinder = |r: f64, h: f64| solidcraft_kernel::cylinder(origin - wall.axis * h, wall.axis, r, 2.0 * h).map_err(|e| e.to_string());
         // Check the removal against the real cope before the Boolean.
         // A bead left inside a previous tube's bore is on the other
         // side of that cope. Only protect it for a proven seating tube.
         let mut guards = Vec::new();
-        let removed: Vec<_> = crate::weld_build::boundary_points(bead).filter(|&p| self.depth(p)>DIP).collect();
+        let removed: Vec<_> = crate::weld_build::boundary_points(bead).filter(|&p| self.depth(p) > DIP).collect();
         for batch in removed.chunks(2048) {
             let classes = stock.classify_points(batch).map_err(|e| e.to_string())?;
-            let outside: Vec<_> = batch.iter().copied().zip(classes)
-                .filter_map(|(p,class)| (class != PointClass::Inside).then_some(p)).collect();
-            let seated = stock.points_within_faces(&outside,DIP).map_err(|e| e.to_string())?;
-            for (p,near) in outside.into_iter().zip(seated) {
+            let outside: Vec<_> = batch.iter().copied().zip(classes).filter_map(|(p, class)| (class != PointClass::Inside).then_some(p)).collect();
+            let seated = stock.points_within_faces(&outside, DIP).map_err(|e| e.to_string())?;
+            for (p, near) in outside.into_iter().zip(seated) {
                 if !near {
-                    let Some(&seat) = seats.iter().find(|s| s.outer.radial(p).len() <= s.inner+DIP) else {
+                    let Some(&seat) = seats.iter().find(|s| s.outer.radial(p).len() <= s.inner + DIP) else {
                         return Err(format!("extension runs beyond stock at {p:.5?}"));
                     };
                     if !guards.contains(&seat) {
@@ -2615,50 +2883,49 @@ impl CrossingTube {
         }
         // Terminate the tool in the middle of the already cleared wall.
         // Neither the inner nor the outer skin can coincide with this cut.
-        let mid = |seat: &Self| 0.5*(seat.outer.radius+seat.inner);
-        let apply = |mut sleeve: Body| -> Result<(Option<Body>,Vec<Body>),Why> {
+        let mid = |seat: &Self| 0.5 * (seat.outer.radius + seat.inner);
+        let apply = |mut sleeve: Body| -> Result<(Option<Body>, Vec<Body>), Why> {
             for seat in &guards {
-                let seat_origin = centre-seat.outer.radial(centre);
+                let seat_origin = centre - seat.outer.radial(centre);
                 let axis = seat.outer.axis;
                 // Clear the whole tool as well as the bead, even for
                 // nearly parallel axes with offset centres.
-                let span = half+(origin-seat_origin).len()+2.0*wall.radius;
-                let shield = solidcraft_kernel::cylinder(seat_origin-axis*span,axis,mid(seat),2.0*span)
-                    .map_err(|e| e.to_string())?;
-                sleeve = boolean(&sleeve,&shield,BoolOp::Cut)
-                    .map_err(|e| e.to_string())?.ok_or("cope consumes tube tool")?;
+                let span = half + (origin - seat_origin).len() + 2.0 * wall.radius;
+                let shield = solidcraft_kernel::cylinder(seat_origin - axis * span, axis, mid(seat), 2.0 * span).map_err(|e| e.to_string())?;
+                sleeve = boolean(&sleeve, &shield, BoolOp::Cut).map_err(|e| e.to_string())?.ok_or("cope consumes tube tool")?;
             }
-            let body = boolean(bead,&sleeve,BoolOp::Cut).map_err(|e| e.to_string())?;
-            Ok((body,vec![sleeve]))
+            let body = boolean(bead, &sleeve, BoolOp::Cut).map_err(|e| e.to_string())?;
+            Ok((body, vec![sleeve]))
         };
-        let outer = cylinder(wall.radius,half)?;
-        let bore = cylinder(self.inner,half+wall.radius)?;
-        let sleeve = boolean(&outer,&bore,BoolOp::Cut)
-            .map_err(|e| e.to_string())?.ok_or("empty tube wall")?;
-        let (trimmed,tools) = match apply(sleeve) {
+        let outer = cylinder(wall.radius, half)?;
+        let bore = cylinder(self.inner, half + wall.radius)?;
+        let sleeve = boolean(&outer, &bore, BoolOp::Cut).map_err(|e| e.to_string())?.ok_or("empty tube wall")?;
+        let (trimmed, tools) = match apply(sleeve) {
             Ok(result) => result,
             Err(error) if guards.is_empty() => {
                 if std::env::var_os("PG_FRAME_TRACE").is_some() {
                     eprintln!("FRAME separating outer and bore cuts: {error}");
                 }
-                self.separate_skins(bead,origin,half,&outer,&bore)?
+                self.separate_skins(bead, origin, half, &outer, &bore)?
             }
             Err(error) => {
                 if std::env::var_os("PG_FRAME_TRACE").is_some() {
                     eprintln!("FRAME tube intersection failed, trying bounded planar faces: {error}");
                 }
-                apply(self.faceted_tool(origin,half,None)?)?
+                apply(self.faceted_tool(origin, half, None)?)?
             }
         };
         let trimmed = trimmed.ok_or("tube wall consumes branch")?;
         // Check both the new sleeve edges and any unexpected contact
         // with a guard against the original, trimmed member.
-        let rim: Vec<_> = crate::weld_build::boundary_points(&trimmed).filter(|&p| {
-            let d = self.depth(p);
-            let on_wall = d.abs() <= DIP || (d > DIP && guards.iter().any(|s| (s.outer.radial(p).len()-mid(s)).abs() <= ON_FACE));
-            on_wall && !guards.iter().any(|s| s.outer.radial(p).len() < mid(s)-ON_FACE)
-        }).collect();
-        self.check_cut_points(&rim,stock,&tools)?;
+        let rim: Vec<_> = crate::weld_build::boundary_points(&trimmed)
+            .filter(|&p| {
+                let d = self.depth(p);
+                let on_wall = d.abs() <= DIP || (d > DIP && guards.iter().any(|s| (s.outer.radial(p).len() - mid(s)).abs() <= ON_FACE));
+                on_wall && !guards.iter().any(|s| s.outer.radial(p).len() < mid(s) - ON_FACE)
+            })
+            .collect();
+        self.check_cut_points(&rim, stock, &tools)?;
         Ok(trimmed)
     }
 }
@@ -2683,20 +2950,22 @@ impl<'a> FlatSeat<'a> {
     }
 
     fn depth(&self, p: Vec3) -> f64 {
-        (self.point-p).dot(self.normal)
+        (self.point - p).dot(self.normal)
     }
 
     fn correction(&self, p: Vec3) -> Result<Option<Vec3>, Why> {
         let d = self.depth(p);
         let [lo, hi] = self.bounds;
-        if d <= ON_FACE || p.x < lo.x || p.y < lo.y || p.z < lo.z
-            || p.x > hi.x || p.y > hi.y || p.z > hi.z { return Ok(None); }
-        let foot = p+self.normal*d;
+        if d <= ON_FACE || p.x < lo.x || p.y < lo.y || p.z < lo.z || p.x > hi.x || p.y > hi.y || p.z > hi.z {
+            return Ok(None);
+        }
+        let foot = p + self.normal * d;
         // The infinite plane extends across the roll and past the mitre.
         // Only move the point when the actual trimmed face carries it
         // and no other skin (including the bore) lies closer.
-        if self.body.point_lies_on_face(self.face,foot,ON_FACE).map_err(|e| e.to_string())?.is_none()
-            || self.body.face_within(p,d-ON_FACE).map_err(|e| e.to_string())?.is_some() {
+        if self.body.point_lies_on_face(self.face, foot, ON_FACE).map_err(|e| e.to_string())?.is_none()
+            || self.body.face_within(p, d - ON_FACE).map_err(|e| e.to_string())?.is_some()
+        {
             return Ok(None);
         }
         Ok(Some(foot))
@@ -2706,21 +2975,23 @@ impl<'a> FlatSeat<'a> {
 // A joint already runs up to two branches in parallel. Split the core
 // budget between them and cap the number of simultaneous kernel copies.
 pub(crate) fn contact_workers() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| (n.get()/2).clamp(1, 8))
+    std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 8))
 }
 
 #[cfg(test)]
 #[derive(Default)]
 struct Refinement {
-    gaps: std::collections::HashMap<[[u64;3];2], f64>,
-    midpoints: std::collections::HashMap<[[u64;3];2], Vec3>,
+    gaps: std::collections::HashMap<[[u64; 3]; 2], f64>,
+    midpoints: std::collections::HashMap<[[u64; 3]; 2], Vec3>,
 }
 
 #[cfg(test)]
 impl Refinement {
-    fn key(a: Vec3, b: Vec3) -> [[u64;3];2] {
+    fn key(a: Vec3, b: Vec3) -> [[u64; 3]; 2] {
         let mut key = [arr(a).map(f64::to_bits), arr(b).map(f64::to_bits)];
-        if key[0] > key[1] { key.swap(0,1); }
+        if key[0] > key[1] {
+            key.swap(0, 1);
+        }
         key
     }
 }
@@ -2736,85 +3007,111 @@ struct WrapStock<'a> {
 impl<'a> WrapStock<'a> {
     fn active(wall: BraceWall, body: &Body, face: usize, p: Vec3) -> Result<bool, Why> {
         let v = wall.radial(p);
-        if v.len() <= ON_FACE || v.len() >= wall.radius { return Ok(false); }
+        if v.len() <= ON_FACE || v.len() >= wall.radius {
+            return Ok(false);
+        }
         let q = wall.outside(p)?;
-        Ok(body.point_lies_on_face(face,q,ON_FACE).map_err(|e| e.to_string())?.is_some())
+        Ok(body.point_lies_on_face(face, q, ON_FACE).map_err(|e| e.to_string())?.is_some())
     }
 
     fn outside(&self, mut p: Vec3) -> Result<Vec3, Why> {
         // Recheck the brace after moving a shared root on a support.
         for _ in 0..32 {
             let start = p;
-            if let Some(wall) = self.brace { p = wall.outside(p)?; }
+            if let Some(wall) = self.brace {
+                p = wall.outside(p)?;
+            }
             for &(wall, body, face) in &self.supports {
-                if Self::active(wall,body,face,p)? { p = wall.outside(p)?; }
+                if Self::active(wall, body, face, p)? {
+                    p = wall.outside(p)?;
+                }
             }
             for flat in &self.flats {
-                if let Some(foot) = flat.correction(p)? { p = foot; }
+                if let Some(foot) = flat.correction(p)? {
+                    p = foot;
+                }
             }
-            if (start-p).len() < ON_FACE && self.brace.is_none_or(|wall| wall.penetration(p,p)<ON_FACE) { return Ok(p); }
+            if (start - p).len() < ON_FACE && self.brace.is_none_or(|wall| wall.penetration(p, p) < ON_FACE) {
+                return Ok(p);
+            }
         }
         Err(format!("incompatible stock constraints near {p:.5?}"))
     }
 
     fn gap(&self, a: Vec3, b: Vec3) -> Result<f64, Why> {
-        let mut gap = self.brace.map_or(0.0,|wall| wall.penetration(a,b));
+        let mut gap = self.brace.map_or(0.0, |wall| wall.penetration(a, b));
         // A chord between two corrected points on a flat stays on it.
         // Across a trim, though, one end may lie beyond that face.
         for flat in &self.flats {
-            let m = (a+b)*0.5;
+            let m = (a + b) * 0.5;
             let depth = flat.depth(m);
-            if depth > gap.max(DIP*0.5) && flat.correction(m)?.is_some() { gap = depth; }
+            if depth > gap.max(DIP * 0.5) && flat.correction(m)?.is_some() {
+                gap = depth;
+            }
         }
         for &(wall, body, face) in &self.supports {
-            let depth = wall.penetration(a,b);
-            if depth <= gap.max(DIP*0.5) { continue; }
+            let depth = wall.penetration(a, b);
+            if depth <= gap.max(DIP * 0.5) {
+                continue;
+            }
             let p = wall.radial(a);
-            let d = wall.radial(b)-p;
-            let t = if d.dot(d) > 0.0 { (-p.dot(d)/d.dot(d)).clamp(0.0,1.0) } else { 0.5 };
-            if Self::active(wall,body,face,a+(b-a)*t)? {
+            let d = wall.radial(b) - p;
+            let t = if d.dot(d) > 0.0 { (-p.dot(d) / d.dot(d)).clamp(0.0, 1.0) } else { 0.5 };
+            if Self::active(wall, body, face, a + (b - a) * t)? {
                 gap = depth;
             } else {
                 // The deepest point on the *infinite* cylinder can be
                 // beyond the trim while the edge midpoint is on the roll.
-                let m = (a+b)*0.5;
-                let dip = wall.radius-wall.radial(m).len();
-                if dip > gap.max(DIP*0.5) && Self::active(wall,body,face,m)? { gap = dip; }
+                let m = (a + b) * 0.5;
+                let dip = wall.radius - wall.radial(m).len();
+                if dip > gap.max(DIP * 0.5) && Self::active(wall, body, face, m)? {
+                    gap = dip;
+                }
             }
         }
         Ok(gap)
     }
 
-    fn refine(&self, tri: [Vec3;3], depth: usize, out: &mut Vec<FaceSpec>,
-        cache: &mut Refinement) -> Result<(), Why> {
-        let [a,b,c] = tri;
-        let mut measure = |a,b| -> Result<f64,Why> {
-            let key = Refinement::key(a,b);
-            if let Some(&v) = cache.gaps.get(&key) { return Ok(v); }
-            let v = self.gap(a,b)?;
-            cache.gaps.insert(key,v);
+    fn refine(&self, tri: [Vec3; 3], depth: usize, out: &mut Vec<FaceSpec>, cache: &mut Refinement) -> Result<(), Why> {
+        let [a, b, c] = tri;
+        let mut measure = |a, b| -> Result<f64, Why> {
+            let key = Refinement::key(a, b);
+            if let Some(&v) = cache.gaps.get(&key) {
+                return Ok(v);
+            }
+            let v = self.gap(a, b)?;
+            cache.gaps.insert(key, v);
             Ok(v)
         };
-        let gaps = [measure(a,b)?,measure(b,c)?,measure(c,a)?];
+        let gaps = [measure(a, b)?, measure(b, c)?, measure(c, a)?];
         let mut i = 0;
-        for j in 1..3 { if gaps[j] > gaps[i] { i = j; } }
+        for j in 1..3 {
+            if gaps[j] > gaps[i] {
+                i = j;
+            }
+        }
         if gaps[i] > DIP * 0.5 {
-            if depth >= 20 { return Err(format!("brace contact did not converge near {:.5?}", tri[i])); }
-            let (a,b,c) = (tri[i],tri[(i+1)%3],tri[(i+2)%3]);
+            if depth >= 20 {
+                return Err(format!("brace contact did not converge near {:.5?}", tri[i]));
+            }
+            let (a, b, c) = (tri[i], tri[(i + 1) % 3], tri[(i + 2) % 3]);
             // Same split in either direction on the two incident faces.
-            let key = Refinement::key(a,b);
-            let m = if let Some(&m) = cache.midpoints.get(&key) { m } else {
-                let m = self.outside((a+b)*0.5)?;
-                cache.midpoints.insert(key,m);
+            let key = Refinement::key(a, b);
+            let m = if let Some(&m) = cache.midpoints.get(&key) {
+                m
+            } else {
+                let m = self.outside((a + b) * 0.5)?;
+                cache.midpoints.insert(key, m);
                 m
             };
-            self.refine([a,m,c],depth+1,out,cache)?;
-            return self.refine([m,b,c],depth+1,out,cache);
+            self.refine([a, m, c], depth + 1, out, cache)?;
+            return self.refine([m, b, c], depth + 1, out, cache);
         }
-        let [a,b,c] = tri;
+        let [a, b, c] = tri;
         out.push(FaceSpec {
-            loops: vec![vec![EdgeSpec::Line { a,b }, EdgeSpec::Line { a:b,b:c }, EdgeSpec::Line { a:c,b:a }]],
-            surface: SurfSpec::Plane, probe: None,
+            loops: vec![vec![EdgeSpec::Line { a, b }, EdgeSpec::Line { a: b, b: c }, EdgeSpec::Line { a: c, b: a }]],
+            surface: SurfSpec::Plane,
+            probe: None,
         });
         Ok(())
     }
@@ -2828,22 +3125,23 @@ impl<'a> WrapStock<'a> {
         let mut points = Vec::new();
         let mut triangles = Vec::with_capacity(faces.len());
         for face in faces {
-            let [EdgeSpec::Line { a, b }, EdgeSpec::Line { b:c, .. }, EdgeSpec::Line { .. }] =
-                face.loops[0].as_slice() else { return Err("expected triangular brace patches".into()) };
-            triangles.push([*a,*b,*c].map(|p| {
+            let [EdgeSpec::Line { a, b }, EdgeSpec::Line { b: c, .. }, EdgeSpec::Line { .. }] = face.loops[0].as_slice() else {
+                return Err("expected triangular brace patches".into());
+            };
+            triangles.push([*a, *b, *c].map(|p| {
                 *vertices.entry(arr(p).map(f64::to_bits)).or_insert_with(|| {
                     points.push(p);
-                    points.len()-1
+                    points.len() - 1
                 })
             }));
         }
-        let workers = if points.len()>=128 { contact_workers() } else { 1 };
+        let workers = if points.len() >= 128 { contact_workers() } else { 1 };
         let projected = solidcraft_kernel::map_on_threads(&points, workers, |&p| self.outside(p));
-        for (point,result) in points.iter_mut().zip(projected) {
+        for (point, result) in points.iter_mut().zip(projected) {
             *point = result.ok_or("stock projection worker failed")??;
         }
         for indices in triangles {
-            self.refine(indices.map(|i| points[i]),0,&mut out,&mut cache)?;
+            self.refine(indices.map(|i| points[i]), 0, &mut out, &mut cache)?;
         }
         Ok(out)
     }
@@ -2865,19 +3163,24 @@ fn chord_guides(rails: &mut [EdgeSpec]) -> Result<(), Why> {
         return Err("incompatible guide intervals".into());
     }
     let mut samples: Vec<Vec<Vec3>> = rows.iter().map(|r| vec![r[0]]).collect();
-    for i in (0..n-1).step_by(3) {
-        let bound = rows.iter().map(|r| {
-            let a = r[i + 2] - r[i + 1] * 2.0 + r[i];
-            let b = r[i + 3] - r[i + 2] * 2.0 + r[i + 1];
-            6.0 * a.len().max(b.len())
-        }).fold(0.0, f64::max);
+    for i in (0..n - 1).step_by(3) {
+        let bound = rows
+            .iter()
+            .map(|r| {
+                let a = r[i + 2] - r[i + 1] * 2.0 + r[i];
+                let b = r[i + 3] - r[i + 2] * 2.0 + r[i + 1];
+                6.0 * a.len().max(b.len())
+            })
+            .fold(0.0, f64::max);
         let count = (bound / (8.0 * DIP * 0.5)).sqrt().ceil().max(1.0);
-        if !count.is_finite() || count > 256.0 { return Err("unbounded guide curvature".into()); }
+        if !count.is_finite() || count > 256.0 {
+            return Err("unbounded guide curvature".into());
+        }
         for (r, output) in rows.iter().zip(&mut samples) {
             for k in 1..=count as usize {
                 let t = k as f64 / count;
                 let u = 1.0 - t;
-                output.push(r[i] * (u*u*u) + r[i+1] * (3.0*u*u*t) + r[i+2] * (3.0*u*t*t) + r[i+3] * (t*t*t));
+                output.push(r[i] * (u * u * u) + r[i + 1] * (3.0 * u * u * t) + r[i + 2] * (3.0 * u * t * t) + r[i + 3] * (t * t * t));
             }
         }
     }
@@ -2892,15 +3195,16 @@ fn chord_guides(rails: &mut [EdgeSpec]) -> Result<(), Why> {
 // no interior ruling can reverse or collapse. The diagonal cross product
 // is proportional to the area vector at the centre.
 fn strip_forward(p: Vec3, q: Vec3, r: Vec3, s: Vec3) -> bool {
-    let axis = (r-p).cross(s-q);
-    [(q-p).cross(s-p), (q-p).cross(r-q), (r-s).cross(r-q), (r-s).cross(s-p)]
-        .iter().all(|n| n.dot(axis) > 0.0)
+    let axis = (r - p).cross(s - q);
+    [(q - p).cross(s - p), (q - p).cross(r - q), (r - s).cross(r - q), (r - s).cross(s - p)].iter().all(|n| n.dot(axis) > 0.0)
 }
 
 fn folded_strip(a: &[Vec3], b: &[Vec3]) -> Option<usize> {
-    if a.len() != b.len() || a.len() < 3 { return Some(0); }
+    if a.len() != b.len() || a.len() < 3 {
+        return Some(0);
+    }
     (0..a.len()).find(|&i| {
-        let j = (i+1) % a.len();
+        let j = (i + 1) % a.len();
         !strip_forward(a[i], a[j], b[j], b[i])
     })
 }
@@ -2917,52 +3221,58 @@ struct WrapFit {
 // toes. Rotate to a station with few choices to bound the outer loop.
 fn wrap_path(options: &[Vec<WrapFit>], closed: bool) -> Result<Vec<usize>, usize> {
     let n = options.len();
-    if n < 2 { return Err(0); }
+    if n < 2 {
+        return Err(0);
+    }
     let start = if closed { (0..n).min_by_key(|&i| options[i].len()).ok_or(0_usize)? } else { 0 };
-    let steps = if closed { n } else { n-1 };
+    let steps = if closed { n } else { n - 1 };
     let mut best = f64::INFINITY;
     let mut answer = Vec::new();
     let mut furthest = 0;
     for seed in 0..options[start].len() {
         let mut cost = vec![f64::INFINITY; options[start].len()];
-        cost[seed] = if closed { 0.0 } else { (1.0-options[start][seed].share).powi(2) };
+        cost[seed] = if closed { 0.0 } else { (1.0 - options[start][seed].share).powi(2) };
         let mut back = Vec::new();
         for step in 1..=steps {
-            let i = (start+step-1)%n;
-            let j = (i+1)%n;
+            let i = (start + step - 1) % n;
+            let j = (i + 1) % n;
             let mut next = vec![f64::INFINITY; options[j].len()];
             let mut prev = vec![0; next.len()];
             for (to, b) in options[j].iter().enumerate() {
-                if j == start && to != seed { continue; }
+                if j == start && to != seed {
+                    continue;
+                }
                 for (from, a) in options[i].iter().enumerate() {
-                    let loss = cost[from] + (1.0-b.share).powi(2) + (a.share-b.share).powi(2);
+                    let loss = cost[from] + (1.0 - b.share).powi(2) + (a.share - b.share).powi(2);
                     if loss < next[to] && folded_strip(&a.row, &b.row).is_none() {
                         next[to] = loss;
                         prev[to] = from;
                     }
                 }
             }
-            if next.iter().all(|v| !v.is_finite()) { break; }
+            if next.iter().all(|v| !v.is_finite()) {
+                break;
+            }
             back.push(prev);
             cost = next;
         }
         furthest = furthest.max(back.len());
-        if back.len() != steps { continue; }
-        let last = if closed { seed } else {
-            (0..cost.len()).min_by(|&a,&b| cost[a].total_cmp(&cost[b])).ok_or(n-2)?
-        };
+        if back.len() != steps {
+            continue;
+        }
+        let last = if closed { seed } else { (0..cost.len()).min_by(|&a, &b| cost[a].total_cmp(&cost[b])).ok_or(n - 2)? };
         if cost[last] < best {
             best = cost[last];
             answer = vec![0; n];
             let mut choice = last;
-            answer[(start+steps)%n] = last;
+            answer[(start + steps) % n] = last;
             for step in (0..steps).rev() {
                 choice = back[step][choice];
-                answer[(start+step)%n] = choice;
+                answer[(start + step) % n] = choice;
             }
         }
     }
-    if answer.is_empty() { Err((start+furthest)%n) } else { Ok(answer) }
+    if answer.is_empty() { Err((start + furthest) % n) } else { Ok(answer) }
 }
 
 fn fit_wrap_path(stretch: &mut Stretch, refit: &RefitEnd<'_>, made: &mut ContactBeads) -> Result<(), Why> {
@@ -2970,12 +3280,12 @@ fn fit_wrap_path(stretch: &mut Stretch, refit: &RefitEnd<'_>, made: &mut Contact
     // crowns need fewer strips. Keep the same columns during refitting
     // and sewing, reserving half the error budget for the guide.
     let mut pieces = 4;
-    for (sections,_) in &stretch.lofts {
-        for (_,region) in sections {
+    for (sections, _) in &stretch.lofts {
+        for (_, region) in sections {
             for segment in &region.outer.segs {
-                if let Seg2::Arc { radius,sweep,.. } = *segment {
-                    while pieces<24 && radius*(1.0-(0.5*sweep/f64::from(pieces)).cos())>DIP*0.5 {
-                        pieces+=2;
+                if let Seg2::Arc { radius, sweep, .. } = *segment {
+                    while pieces < 24 && radius * (1.0 - (0.5 * sweep / f64::from(pieces)).cos()) > DIP * 0.5 {
+                        pieces += 2;
                     }
                 }
             }
@@ -2985,65 +3295,80 @@ fn fit_wrap_path(stretch: &mut Stretch, refit: &RefitEnd<'_>, made: &mut Contact
     let mut options: Vec<Vec<WrapFit>> = Vec::new();
     let mut slots = Vec::new();
     for (sections, tris) in &stretch.lofts {
-        if sections.len() != tris.len() { return Err("unpaired contact sections".into()); }
+        if sections.len() != tris.len() {
+            return Err("unpaired contact sections".into());
+        }
         for (section, tri) in sections.iter().zip(tris) {
             if options.last().is_none_or(|o| o[0].tri.p != tri.p) {
-                let row = contact_row(&section.0, &section.1, false,pieces)?;
+                let row = contact_row(&section.0, &section.1, false, pieces)?;
                 options.push(vec![WrapFit { tri: tri.clone(), section: section.clone(), row, share: 1.0 }]);
             }
-            slots.push(options.len()-1);
+            slots.push(options.len() - 1);
         }
     }
     if stretch.closed {
-        if options.len() < 4 || options[0][0].tri.p != options[options.len()-1][0].tri.p {
+        if options.len() < 4 || options[0][0].tri.p != options[options.len() - 1][0].tri.p {
             return Err("missing closing section on brace".into());
         }
         options.pop();
     }
     let n = options.len();
-    if n<2 { return Err("missing contact sections".into()); }
+    if n < 2 {
+        return Err("missing contact sections".into());
+    }
     let mut expanded = vec![false; n];
     let mut pending = Vec::new();
-    let steps = if stretch.closed { n } else { n-1 };
+    let steps = if stretch.closed { n } else { n - 1 };
     for i in 0..steps {
-        let j = (i+1)%n;
+        let j = (i + 1) % n;
         if let Some(strip) = folded_strip(&options[i][0].row, &options[j][0].row) {
             if pending.is_empty() && std::env::var_os("PG_FRAME_TRACE").is_some() {
                 eprintln!("FRAME fold before guides strip {strip}, root {:.4?} to {:.4?}", options[i][0].tri.p, options[j][0].tri.p);
             }
-            pending.extend([i,j]);
+            pending.extend([i, j]);
         }
     }
-    if pending.is_empty() { return Ok(()); }
+    if pending.is_empty() {
+        return Ok(());
+    }
     let chosen = loop {
         for i in pending.drain(..) {
-            if std::mem::replace(&mut expanded[i], true) { continue; }
+            if std::mem::replace(&mut expanded[i], true) {
+                continue;
+            }
             let original = options[i][0].tri.clone();
             for step in (1..10).rev() {
-                let share = f64::from(step)/10.0;
+                let share = f64::from(step) / 10.0;
                 if let Some((section, tri)) = refit(&original, share)
-                    && tri.p == original.p && tri.turn == original.turn
-                    && let Ok(row) = contact_row(&section.0, &section.1, false,pieces)
+                    && tri.p == original.p
+                    && tri.turn == original.turn
+                    && let Ok(row) = contact_row(&section.0, &section.1, false, pieces)
                     && row.len() == options[i][0].row.len()
                 {
                     options[i].push(WrapFit { tri, section, row, share });
                 }
             }
         }
-        match wrap_path(&options,stretch.closed) {
+        match wrap_path(&options, stretch.closed) {
             Ok(path) => break path,
             Err(i) => {
-                let j = (i+1)%n;
-                pending.extend([i,j].into_iter().filter(|&k| !expanded[k]));
+                let j = (i + 1) % n;
+                pending.extend([i, j].into_iter().filter(|&k| !expanded[k]));
                 if pending.is_empty() && !options[i].iter().any(|a| options[j].iter().any(|b| folded_strip(&a.row, &b.row).is_none())) {
-                    return Err(format!("no compatible sections at {:.4?} to {:.4?}, first strip {:?}",
-                        options[i][0].tri.p, options[j][0].tri.p, folded_strip(&options[i][0].row, &options[j][0].row)));
+                    return Err(format!(
+                        "no compatible sections at {:.4?} to {:.4?}, first strip {:?}",
+                        options[i][0].tri.p,
+                        options[j][0].tri.p,
+                        folded_strip(&options[i][0].row, &options[j][0].row)
+                    ));
                 }
                 if pending.is_empty() {
                     // A fixed section farther up the run may have constrained
                     // the incoming choices. Expand the connected neighbourhood.
                     for k in 0..n {
-                        if !expanded[k] && (expanded[(k+n-1)%n] || expanded[(k+1)%n]) { pending.push(k); }
+                        if !expanded[k] && (expanded[(k + n - 1) % n] || expanded[(k + 1) % n]) {
+                            pending.push(k);
+                        }
                     }
                 }
                 if pending.is_empty() {
@@ -3053,7 +3378,7 @@ fn fit_wrap_path(stretch: &mut Stretch, refit: &RefitEnd<'_>, made: &mut Contact
         }
     };
     for ((section, tri), index) in stretch.lofts.iter_mut().flat_map(|l| l.0.iter_mut().zip(&mut l.1)).zip(slots) {
-        let i = index%n;
+        let i = index % n;
         let fit = &options[i][chosen[i]];
         *section = fit.section.clone();
         *tri = fit.tri.clone();
@@ -3066,10 +3391,12 @@ fn fit_wrap_path(stretch: &mut Stretch, refit: &RefitEnd<'_>, made: &mut Contact
 #[cfg(test)]
 fn planar_strip([p, q, r, s]: [Vec3; 4], axis: Vec3) -> Option<[[Vec3; 3]; 2]> {
     let split = |a: Vec3, b: Vec3, c: Vec3, d: Vec3| {
-        let u = (b-a).cross(c-a);
-        let v = (c-a).cross(d-a);
+        let u = (b - a).cross(c - a);
+        let v = (c - a).cross(d - a);
         let (h, k) = (u.dot(axis), v.dot(axis));
-        if h <= 0.0 || k <= 0.0 { return None; }
+        if h <= 0.0 || k <= 0.0 {
+            return None;
+        }
         // For a bilinear patch the deviation from linear interpolation on
         // either parameter triangle is at most 1/4 of its mixed difference.
         // A planar trapezoid can have a large *in-plane* difference. For
@@ -3077,16 +3404,17 @@ fn planar_strip([p, q, r, s]: [Vec3; 4], axis: Vec3) -> Option<[[Vec3; 3]; 2]> {
         // The two plane errors are the opposite heights times (1-x)y
         // and x(1-y). The nearer plane is the one over the projected
         // triangle, and the smaller weight is at most 1/4.
-        let mut error = ((a-b) + (c-d)).len() * 0.25;
-        if (c-b).cross(d-b).dot(axis) >= 0.0 && (d-b).cross(a-b).dot(axis) >= 0.0 {
-            error = error.min(0.25 * u.dot(d-a).abs() / h.min(k));
+        let mut error = ((a - b) + (c - d)).len() * 0.25;
+        if (c - b).cross(d - b).dot(axis) >= 0.0 && (d - b).cross(a - b).dot(axis) >= 0.0 {
+            error = error.min(0.25 * u.dot(d - a).abs() / h.min(k));
         }
-        if error > DIP * 0.5 { return None; }
-        let score = h.min(k) / (c-a).len();
-        Some((score, [[a,b,c], [a,c,d]]))
+        if error > DIP * 0.5 {
+            return None;
+        }
+        let score = h.min(k) / (c - a).len();
+        Some((score, [[a, b, c], [a, c, d]]))
     };
-    [split(p,q,r,s), split(q,r,s,p)].into_iter().flatten()
-        .max_by(|a,b| a.0.total_cmp(&b.0)).map(|(_, pair)| pair)
+    [split(p, q, r, s), split(q, r, s, p)].into_iter().flatten().max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, pair)| pair)
 }
 
 // Bisect a complete interval together. Neighbouring strips must use
@@ -3097,10 +3425,12 @@ fn planar_interval(start: &[Vec3], end: &[Vec3], depth: usize, faces: &mut Vec<F
     // Keep the projection that certified this strip. A child's own centre
     // normal can reject its other end even for a regular parent surface.
     // The original projected Jacobian stays positive on every subinterval.
-    let axes = (0..start.len()).map(|i| {
-        let j = (i+1)%start.len();
-        (end[j]-start[i]).cross(end[i]-start[j]).normalized().ok_or("collapsed wrap strip")
-    }).collect::<Result<Vec<_>, _>>()?;
+    let axes = (0..start.len())
+        .map(|i| {
+            let j = (i + 1) % start.len();
+            (end[j] - start[i]).cross(end[i] - start[j]).normalized().ok_or("collapsed wrap strip")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     split_interval(start, end, &axes, depth, faces)
 }
 
@@ -3116,12 +3446,12 @@ fn split_interval(start: &[Vec3], end: &[Vec3], axes: &[Vec3], depth: usize, fac
             if depth >= 10 {
                 return Err(format!("unresolved wrap strip {i} near {:.5?}, corners {quad:.5?}", start[0]));
             }
-            let mid: Vec<_> = start.iter().zip(end).map(|(&a, &b)| (a+b)*0.5).collect();
-            split_interval(start, &mid, axes, depth+1, faces)?;
-            return split_interval(&mid, end, axes, depth+1, faces);
+            let mid: Vec<_> = start.iter().zip(end).map(|(&a, &b)| (a + b) * 0.5).collect();
+            split_interval(start, &mid, axes, depth + 1, faces)?;
+            return split_interval(&mid, end, axes, depth + 1, faces);
         }
     }
-    for [a,b,c] in pairs.into_iter().flatten() {
+    for [a, b, c] in pairs.into_iter().flatten() {
         faces.push(FaceSpec {
             loops: vec![vec![EdgeSpec::Line { a, b }, EdgeSpec::Line { a: b, b: c }, EdgeSpec::Line { a: c, b: a }]],
             surface: SurfSpec::Plane,
@@ -3134,19 +3464,20 @@ fn split_interval(start: &[Vec3], end: &[Vec3], axes: &[Vec3], depth: usize, fac
 #[cfg(test)]
 fn regular_chords(rails: &[EdgeSpec]) -> bool {
     (0..rails.len()).all(|i| {
-        let (EdgeSpec::Chain { ctrl: a, .. }, EdgeSpec::Chain { ctrl: b, .. }) =
-            (&rails[i], &rails[(i+1)%rails.len()]) else { return false };
-        a.len() == b.len() && a.windows(2).zip(b.windows(2))
-            .all(|(u,v)| strip_forward(u[0], v[0], v[1], u[1]))
+        let (EdgeSpec::Chain { ctrl: a, .. }, EdgeSpec::Chain { ctrl: b, .. }) = (&rails[i], &rails[(i + 1) % rails.len()]) else { return false };
+        a.len() == b.len() && a.windows(2).zip(b.windows(2)).all(|(u, v)| strip_forward(u[0], v[0], v[1], u[1]))
     })
 }
 
 #[cfg(test)]
 fn chord_patches(rails: &[EdgeSpec], faces: &mut Vec<FaceSpec>) -> Result<(), Why> {
-    let columns = rails.iter().map(|rail| match rail {
-        EdgeSpec::Chain { degree: 1, ctrl } => Ok(ctrl.as_ref()),
-        _ => Err("expected linear contact guides".to_string()),
-    }).collect::<Result<Vec<&[Vec3]>, Why>>()?;
+    let columns = rails
+        .iter()
+        .map(|rail| match rail {
+            EdgeSpec::Chain { degree: 1, ctrl } => Ok(ctrl.as_ref()),
+            _ => Err("expected linear contact guides".to_string()),
+        })
+        .collect::<Result<Vec<&[Vec3]>, Why>>()?;
     let n = columns.first().ok_or("missing contact guides")?.len();
     if n < 2 || columns.len() < 3 || columns.iter().any(|column| column.len() != n) {
         return Err("incompatible contact samples".into());
@@ -3168,20 +3499,25 @@ fn chord_patches(rails: &[EdgeSpec], faces: &mut Vec<FaceSpec>) -> Result<(), Wh
 #[cfg(test)]
 fn regular_guides(rails: &[EdgeSpec]) -> bool {
     (0..rails.len()).all(|i| {
-        let (EdgeSpec::Chain { degree: 3, ctrl: a }, EdgeSpec::Chain { degree: 3, ctrl: b }) =
-            (&rails[i], &rails[(i+1)%rails.len()]) else { return false };
-        if a.len() != 4 || b.len() != 4 { return false; }
-        let axis = (b[3]-a[0]).cross(a[3]-b[0]);
+        let (EdgeSpec::Chain { degree: 3, ctrl: a }, EdgeSpec::Chain { degree: 3, ctrl: b }) = (&rails[i], &rails[(i + 1) % rails.len()]) else {
+            return false;
+        };
+        if a.len() != 4 || b.len() != 4 {
+            return false;
+        }
+        let axis = (b[3] - a[0]).cross(a[3] - b[0]);
         (0..4).all(|k| {
-            let across = b[k]-a[k];
-            a.windows(2).chain(b.windows(2)).all(|w| across.cross(w[1]-w[0]).dot(axis) > 0.0)
+            let across = b[k] - a[k];
+            a.windows(2).chain(b.windows(2)).all(|w| across.cross(w[1] - w[0]).dot(axis) > 0.0)
         })
     })
 }
 
 #[cfg(test)]
 fn post_slope(a: f64, b: f64, left: f64, right: f64) -> f64 {
-    if a * b <= 0.0 { return 0.0; }
+    if a * b <= 0.0 {
+        return 0.0;
+    }
     // Differentiate the local parabola even when neighbouring spans
     // have unequal lengths. Limit both handles near a turning point.
     let d = (right * a + left * b) / (left + right);
@@ -3193,7 +3529,9 @@ fn post_slope(a: f64, b: f64, left: f64, right: f64) -> f64 {
 #[cfg(test)]
 fn post_guide(points: &[Vec3], planes: &[(Plane, Region2)], up: Vec3, closed: bool, k: usize) -> Result<EdgeSpec, Why> {
     let n = points.len() - usize::from(closed);
-    if n < 2 { return Err("short radial guide".into()); }
+    if n < 2 {
+        return Err("short radial guide".into());
+    }
     let angle = |i: usize, j: usize| {
         let (a, b) = (planes[i].0.x, planes[j].0.x);
         up.dot(a.cross(b)).atan2(a.dot(b))
@@ -3201,7 +3539,9 @@ fn post_guide(points: &[Vec3], planes: &[(Plane, Region2)], up: Vec3, closed: bo
     let offset = |i: usize| (points[i] - planes[i].0.origin).dot(planes[i].0.x);
     let (a, b) = (k % n, (k + 1) % n);
     let h = angle(a, b);
-    if !h.is_finite() || h.abs() < 1e-8 { return Err("duplicate radial station".into()); }
+    if !h.is_finite() || h.abs() < 1e-8 {
+        return Err("duplicate radial station".into());
+    }
     let delta = planes[b].0.origin - planes[a].0.origin;
     let radius = delta.cross(up).len() / (2.0 * (0.5 * h).sin().abs());
     let derivative = |i: usize| {
@@ -3209,20 +3549,21 @@ fn post_guide(points: &[Vec3], planes: &[(Plane, Region2)], up: Vec3, closed: bo
             let step = angle(i, j);
             ((offset(j) - offset(i)) / step, (points[j] - points[i]).dot(up) / step)
         };
-        let (dr, dh) = if !closed && i == 0 { slope(1) }
-            else if !closed && i + 1 == n { slope(i - 1) }
-            else {
-                let prev = slope((i + n - 1) % n);
-                let next = slope((i + 1) % n);
-                let left = angle(i, (i + n - 1) % n).abs();
-                let right = angle(i, (i + 1) % n).abs();
-                (post_slope(prev.0, next.0, left, right), post_slope(prev.1, next.1, left, right))
-            };
+        let (dr, dh) = if !closed && i == 0 {
+            slope(1)
+        } else if !closed && i + 1 == n {
+            slope(i - 1)
+        } else {
+            let prev = slope((i + n - 1) % n);
+            let next = slope((i + 1) % n);
+            let left = angle(i, (i + n - 1) % n).abs();
+            let right = angle(i, (i + 1) % n).abs();
+            (post_slope(prev.0, next.0, left, right), post_slope(prev.1, next.1, left, right))
+        };
         let x = planes[i].0.x;
         up.cross(x) * (radius + offset(i)) + x * dr + up * dh
     };
-    let ctrl = vec![points[a], points[a] + derivative(a) * (h / 3.0),
-        points[b] - derivative(b) * (h / 3.0), points[b]];
+    let ctrl = vec![points[a], points[a] + derivative(a) * (h / 3.0), points[b] - derivative(b) * (h / 3.0), points[b]];
     // The projected derivative is a quadratic Bezier. Positive control
     // differences on every guide keep every intervening ruling advancing
     // in the span's circumferential direction, even between stations.
@@ -3235,7 +3576,7 @@ fn post_guide(points: &[Vec3], planes: &[(Plane, Region2)], up: Vec3, closed: bo
 
 // Keep correspondence by physical landmark, independent of which wall
 // the channel builder puts first in the loop.
-fn contact_row(plane: &Plane, section: &Region2, post: bool, pieces:i32) -> Result<Vec<Vec3>, Why> {
+fn contact_row(plane: &Plane, section: &Region2, post: bool, pieces: i32) -> Result<Vec<Vec3>, Why> {
     let mut row = Vec::new();
     let mut push = |p: Vec2| row.push(plane.origin + plane.x * p.x + plane.y * p.y);
     for seg in &section.outer.segs {
@@ -3245,7 +3586,9 @@ fn contact_row(plane: &Plane, section: &Region2, post: bool, pieces:i32) -> Resu
                 // Keep the same column count as the arc changes along
                 // a saddle. Refuse a chord error over the fit budget.
                 let step = sweep / f64::from(pieces);
-                if radius * (1.0 - (step * 0.5).cos()) > DIP { return Err("profile needs finer arcs".into()); }
+                if radius * (1.0 - (step * 0.5).cos()) > DIP {
+                    return Err("profile needs finer arcs".into());
+                }
                 for i in 0..pieces {
                     let (s, c) = (start + step * f64::from(i)).sin_cos();
                     push(Vec2::new(center.x + radius * c, center.y + radius * s));
@@ -3255,8 +3598,7 @@ fn contact_row(plane: &Plane, section: &Region2, post: bool, pieces:i32) -> Resu
         }
     }
     if !post {
-        let start = row.iter().position(|&q| (q-plane.origin).len() < 1e-7)
-            .ok_or("contact section does not contain its root")?;
+        let start = row.iter().position(|&q| (q - plane.origin).len() < 1e-7).ok_or("contact section does not contain its root")?;
         row.rotate_left(start);
     }
     Ok(row)
@@ -3266,34 +3608,42 @@ fn contact_row(plane: &Plane, section: &Region2, post: bool, pieces:i32) -> Resu
 // collinear leg vertices and can cross a concave face. Clip ears on
 // the original section plane, keeping every shared boundary edge.
 #[cfg(test)]
-fn contact_cap(row: &[Vec3], reverse: bool, faces: &mut Vec<FaceSpec>) -> Result<(),Why> {
+fn contact_cap(row: &[Vec3], reverse: bool, faces: &mut Vec<FaceSpec>) -> Result<(), Why> {
     let mut ring = row.to_vec();
-    if reverse { ring.reverse(); }
-    if ring.len()<3 { return Err("missing cap boundary".into()); }
+    if reverse {
+        ring.reverse();
+    }
+    if ring.len() < 3 {
+        return Err("missing cap boundary".into());
+    }
     let p = ring[0];
-    let n = ring.windows(2).fold(Vec3::ZERO,|sum,w| sum+(w[0]-p).cross(w[1]-p))
-        .normalized().ok_or("collapsed cap")?;
-    let side = |a:Vec3,b:Vec3,c:Vec3| (b-a).cross(c-a).dot(n);
-    while ring.len()>=3 {
+    let n = ring.windows(2).fold(Vec3::ZERO, |sum, w| sum + (w[0] - p).cross(w[1] - p)).normalized().ok_or("collapsed cap")?;
+    let side = |a: Vec3, b: Vec3, c: Vec3| (b - a).cross(c - a).dot(n);
+    while ring.len() >= 3 {
         let count = ring.len();
         let mut ear = None;
         let mut largest = 0.0;
         for i in 0..count {
-            let prev = (i+count-1)%count;
-            let next = (i+1)%count;
-            let [a,b,c] = [ring[prev],ring[i],ring[next]];
-            let area = side(a,b,c);
-            if area<=largest || ring.iter().enumerate().any(|(j,&q)| {
-                ![prev,i,next].contains(&j) && side(a,b,q)>=-1e-12
-                    && side(b,c,q)>=-1e-12 && side(c,a,q)>=-1e-12
-            }) { continue; }
-            ear = Some((i,a,b,c));
+            let prev = (i + count - 1) % count;
+            let next = (i + 1) % count;
+            let [a, b, c] = [ring[prev], ring[i], ring[next]];
+            let area = side(a, b, c);
+            if area <= largest
+                || ring
+                    .iter()
+                    .enumerate()
+                    .any(|(j, &q)| ![prev, i, next].contains(&j) && side(a, b, q) >= -1e-12 && side(b, c, q) >= -1e-12 && side(c, a, q) >= -1e-12)
+            {
+                continue;
+            }
+            ear = Some((i, a, b, c));
             largest = area;
         }
-        let (i,a,b,c) = ear.ok_or("no simple triangulation of contact cap")?;
+        let (i, a, b, c) = ear.ok_or("no simple triangulation of contact cap")?;
         faces.push(FaceSpec {
-            loops:vec![vec![EdgeSpec::Line { a,b },EdgeSpec::Line { a:b,b:c },EdgeSpec::Line { a:c,b:a }]],
-            surface:SurfSpec::Plane, probe:None,
+            loops: vec![vec![EdgeSpec::Line { a, b }, EdgeSpec::Line { a: b, b: c }, EdgeSpec::Line { a: c, b: a }]],
+            surface: SurfSpec::Plane,
+            probe: None,
         });
         ring.remove(i);
     }
@@ -3310,7 +3660,9 @@ fn deposit_with_guides(stretch: &Stretch, chords: bool, wall: Option<WrapStock<'
     let mut joined: Vec<(Plane, Region2)> = Vec::new();
     let groups: Vec<_> = if stretch.post.is_some() {
         for (planes, _) in &stretch.lofts {
-            if planes.len() < 2 { continue; }
+            if planes.len() < 2 {
+                continue;
+            }
             if joined.last().is_some_and(|p| p.0.origin != planes[0].0.origin) {
                 return Err("gap in post path".into());
             }
@@ -3321,9 +3673,11 @@ fn deposit_with_guides(stretch: &Stretch, chords: bool, wall: Option<WrapStock<'
         stretch.lofts.iter().map(|(planes, _)| planes).collect()
     };
     for planes in groups {
-        if planes.len() < 2 { continue; }
-        let rows: Vec<_> = planes.iter().map(|(p, region)| contact_row(p, region, stretch.post.is_some(),stretch.arc_pieces))
-            .collect::<Result<_, Why>>()?;
+        if planes.len() < 2 {
+            continue;
+        }
+        let rows: Vec<_> =
+            planes.iter().map(|(p, region)| contact_row(p, region, stretch.post.is_some(), stretch.arc_pieces)).collect::<Result<_, Why>>()?;
         let start = rows.first().ok_or("missing start section")?;
         let end = rows.last().ok_or("missing end section")?;
         let sides = start.len();
@@ -3344,14 +3698,19 @@ fn deposit_with_guides(stretch: &Stretch, chords: bool, wall: Option<WrapStock<'
         let curved_profile = planes.iter().any(|(_, r)| r.outer.segs.iter().any(|s| matches!(s, Seg2::Arc { .. })));
         let brace = (stretch.closed || wall.is_some()) && stretch.post.is_none();
         let stride = if curved_profile || chords || brace || stretch.post.is_some() { 1 } else { rows.len() - 1 };
-        for i in (0..rows.len()-1).step_by(stride) {
+        for i in (0..rows.len() - 1).step_by(stride) {
             let j = i + stride;
-            let mut rails: Vec<_> = columns.iter().map(|points| match stretch.post {
-                Some(up) => post_guide(points, planes, up, stretch.closed, i),
-                None => Ok(guide(points, |_| false, i, j, false)),
-            }).collect::<Result<_, Why>>()?;
+            let mut rails: Vec<_> = columns
+                .iter()
+                .map(|points| match stretch.post {
+                    Some(up) => post_guide(points, planes, up, stretch.closed, i),
+                    None => Ok(guide(points, |_| false, i, j, false)),
+                })
+                .collect::<Result<_, Why>>()?;
             let regular = !brace || regular_guides(&rails);
-            if chords && regular { chord_guides(&mut rails)?; }
+            if chords && regular {
+                chord_guides(&mut rails)?;
+            }
             if !regular || (brace && chords && !regular_chords(&rails)) {
                 if !chords {
                     return Err(format!("uncertified guide interval at {:.4?}", planes[i].0.origin));
@@ -3388,7 +3747,7 @@ fn deposit_with_guides(stretch: &Stretch, chords: bool, wall: Option<WrapStock<'
     } else {
         for (row, reverse) in [(&first, true), (&last, false)] {
             if wall.is_some() {
-                contact_cap(row,reverse,&mut faces)?;
+                contact_cap(row, reverse, &mut faces)?;
                 continue;
             }
             let mut edges: Vec<_> = (0..row.len()).map(|i| line(row[i], row[(i + 1) % row.len()])).collect();
@@ -3398,7 +3757,9 @@ fn deposit_with_guides(stretch: &Stretch, chords: bool, wall: Option<WrapStock<'
             faces.push(FaceSpec { loops: vec![edges], surface: SurfSpec::Plane, probe: None });
         }
     }
-    if let Some(wall) = wall { faces = wall.conform(&faces)?; }
+    if let Some(wall) = wall {
+        faces = wall.conform(&faces)?;
+    }
     checked_deposit(&faces)
 }
 
@@ -3428,21 +3789,31 @@ pub fn shaded_bead_edges(mesh: &solidcraft_geom::Mesh) -> Vec<bool> {
         }
     }
     let cosine = 6.0_f64.to_radians().cos();
-    mesh.edges.iter().enumerate().map(|(i, line)| {
-        if !mesh.shaded_edge_visible(i) { return false; }
-        // (a line across a bead, as `bead_mesh` marks it)
-        if mesh.sharp_edges.get(i) == Some(&true) { return true; }
-        let Some(&[a, b]) = mesh.edge_faces.get(i).map(Vec::as_slice) else { return true };
-        let mut measured = false;
-        for &p in line {
-            let k = key(p);
-            if let (Some(&na), Some(&nb)) = (normals.get(&(a, k)), normals.get(&(b, k))) {
-                if na.dot(nb) < cosine { return true; }
-                measured = true;
+    mesh.edges
+        .iter()
+        .enumerate()
+        .map(|(i, line)| {
+            if !mesh.shaded_edge_visible(i) {
+                return false;
             }
-        }
-        !measured
-    }).collect()
+            // (a line across a bead, as `bead_mesh` marks it)
+            if mesh.sharp_edges.get(i) == Some(&true) {
+                return true;
+            }
+            let Some(&[a, b]) = mesh.edge_faces.get(i).map(Vec::as_slice) else { return true };
+            let mut measured = false;
+            for &p in line {
+                let k = key(p);
+                if let (Some(&na), Some(&nb)) = (normals.get(&(a, k)), normals.get(&(b, k))) {
+                    if na.dot(nb) < cosine {
+                        return true;
+                    }
+                    measured = true;
+                }
+            }
+            !measured
+        })
+        .collect()
 }
 
 /// `mesh` as a weld's bead is shown: one smooth skin with lines round it, at its toes and ends, and
@@ -3505,7 +3876,13 @@ pub fn bead_mesh(mesh: &solidcraft_geom::Mesh, sections: bool) -> solidcraft_geo
         while let Some(&f) = skin.get(next) {
             next += 1;
             for &[a, b] in joined {
-                let other = if a == f { b } else if b == f { a } else { continue };
+                let other = if a == f {
+                    b
+                } else if b == f {
+                    a
+                } else {
+                    continue;
+                };
                 if !skin.contains(&other) {
                     skin.push(other);
                 }
@@ -3565,15 +3942,15 @@ fn lines_across(mesh: &solidcraft_geom::Mesh, smooth: &[bool]) -> Vec<bool> {
 // mitre. The sections are translations and uniform scalings of one
 // polygon, so their corresponding sides bound planar trapezoids.
 #[cfg(test)]
-fn rolled_profile(x: Vec3, y: Vec3, axis: Vec3, legs: [f64;2], face: FilletFace) -> Option<Vec<Vec3>> {
+fn rolled_profile(x: Vec3, y: Vec3, axis: Vec3, legs: [f64; 2], face: FilletFace) -> Option<Vec<Vec3>> {
     let c = x.dot(y);
-    let u = (x-y*c).normalized()?;
-    let v = (y-x*c).normalized()?;
-    let across = (v-u*u.dot(v)).normalized()?;
-    let a = Vec2::new(legs[0],0.0);
-    let b = Vec2::new(legs[1]*u.dot(v),legs[1]*across.dot(v));
-    let chord = (a.x-b.x).hypot(b.y);
-    let mut offsets = vec![Vec3::ZERO, u*legs[0]];
+    let u = (x - y * c).normalized()?;
+    let v = (y - x * c).normalized()?;
+    let across = (v - u * u.dot(v)).normalized()?;
+    let a = Vec2::new(legs[0], 0.0);
+    let b = Vec2::new(legs[1] * u.dot(v), legs[1] * across.dot(v));
+    let chord = (a.x - b.x).hypot(b.y);
+    let mut offsets = vec![Vec3::ZERO, u * legs[0]];
     let h = match face {
         FilletFace::Flat => 0.0,
         FilletFace::Convex { height } => height,
@@ -3582,25 +3959,29 @@ fn rolled_profile(x: Vec3, y: Vec3, axis: Vec3, legs: [f64;2], face: FilletFace)
     if h.abs() > 0.0 {
         // Keep the arc inside both toe tangents. Use one column count
         // over the run, including through the straight and both tips.
-        let limit = if h < 0.0 {
-            b.y.atan2(a.x-b.x).min((a.x*b.y).atan2(legs[1]*legs[1]-a.x*b.x))
-        } else { std::f64::consts::FRAC_PI_2 };
-        let turn = (2.0*(2.0*h.abs()/chord).atan()).min(0.9*limit);
-        if !turn.is_finite() || turn <= 0.0 { return None; }
-        let radius = chord/(2.0*turn.sin());
+        let limit = if h < 0.0 { b.y.atan2(a.x - b.x).min((a.x * b.y).atan2(legs[1] * legs[1] - a.x * b.x)) } else { std::f64::consts::FRAC_PI_2 };
+        let turn = (2.0 * (2.0 * h.abs() / chord).atan()).min(0.9 * limit);
+        if !turn.is_finite() || turn <= 0.0 {
+            return None;
+        }
+        let radius = chord / (2.0 * turn.sin());
         let mut pieces = 4;
-        while radius*(1.0-(turn/f64::from(pieces)).cos()) > DIP*0.5 {
-            if pieces >= 256 { return None; }
+        while radius * (1.0 - (turn / f64::from(pieces)).cos()) > DIP * 0.5 {
+            if pieces >= 256 {
+                return None;
+            }
             pieces *= 2;
         }
         for i in 1..pieces {
-            let t = f64::from(i)/f64::from(pieces);
-            let q = if h > 0.0 { face_at([a,b],turn,t) } else { face_at([b,a],turn,1.0-t) };
-            offsets.push(u*q.x+across*q.y);
+            let t = f64::from(i) / f64::from(pieces);
+            let q = if h > 0.0 { face_at([a, b], turn, t) } else { face_at([b, a], turn, 1.0 - t) };
+            offsets.push(u * q.x + across * q.y);
         }
     }
-    offsets.push(v*legs[1]);
-    if u.cross(v).dot(axis) < 0.0 { offsets[1..].reverse(); }
+    offsets.push(v * legs[1]);
+    if u.cross(v).dot(axis) < 0.0 {
+        offsets[1..].reverse();
+    }
     Some(offsets)
 }
 
@@ -3610,16 +3991,18 @@ fn rolled_profile(x: Vec3, y: Vec3, axis: Vec3, legs: [f64;2], face: FilletFace)
 // polygon needs sec(d/2), while sec(d) would flatten the tip. Split
 // the radial rise between the unit circle and that limiting value.
 #[cfg(test)]
-fn roll_sampling(bound: f64) -> Option<(i32,f64)> {
+fn roll_sampling(bound: f64) -> Option<(i32, f64)> {
     let mut count = 16;
     loop {
-        let d = std::f64::consts::FRAC_PI_2/f64::from(count);
-        let rise = 0.5*(1.0/d.cos()-1.0);
+        let d = std::f64::consts::FRAC_PI_2 / f64::from(count);
+        let rise = 0.5 * (1.0 / d.cos() - 1.0);
         // Budget both the lift and the interpolation error.
-        if bound*(rise+1.0-(0.5*d).cos()) <= DIP {
-            return Some((count,rise));
+        if bound * (rise + 1.0 - (0.5 * d).cos()) <= DIP {
+            return Some((count, rise));
         }
-        if count >= 512 { return None; }
+        if count >= 512 {
+            return None;
+        }
         count *= 2;
     }
 }
@@ -3638,15 +4021,16 @@ fn mitre_profile(legs: [f64; 2], face: FilletFace) -> Result<Vec<Vec2>, Why> {
     if h.abs() > 1e-8 {
         let chord = legs[0].hypot(legs[1]);
         let turn = 2.0 * (2.0 * h.abs() / chord).atan();
-        let available = if h < 0.0 { legs[0].min(legs[1]).atan2(legs[0].max(legs[1])) }
-            else { std::f64::consts::FRAC_PI_2 };
+        let available = if h < 0.0 { legs[0].min(legs[1]).atan2(legs[0].max(legs[1])) } else { std::f64::consts::FRAC_PI_2 };
         if !turn.is_finite() || turn >= available {
             return Err("mitre contour exceeds the angle available at the toe".into());
         }
         let radius = chord / (2.0 * turn.sin());
         let mut pieces = 24;
         while radius * (1.0 - (turn / f64::from(pieces)).cos()) > DIP * 0.5 {
-            if pieces >= 256 { return Err("mitre profile exceeds fit budget".into()); }
+            if pieces >= 256 {
+                return Err("mitre profile exceeds fit budget".into());
+            }
             pieces *= 2;
         }
         for i in 1..pieces {
@@ -3661,7 +4045,14 @@ fn mitre_profile(legs: [f64; 2], face: FilletFace) -> Result<Vec<Vec2>, Why> {
 /// The plain-profile construction uses one closed tool along an entire supported stretch. The
 /// exposed side is the ruled surface between the two toe curves, extended into each parent
 /// body. The other three sides are construction faces. After trimming, none may bound the weld.
-pub fn weld_solids(parts: &[&Body], edges: &[ContactEdge], size: FilletSize, face: FilletFace, outside_only: bool, end: End) -> Result<ContactBeads, Why> {
+pub fn weld_solids(
+    parts: &[&Body],
+    edges: &[ContactEdge],
+    size: FilletSize,
+    face: FilletFace,
+    outside_only: bool,
+    end: End,
+) -> Result<ContactBeads, Why> {
     let _span = solidcraft_profile::span("weld", "weld_solids");
     if !matches!((face, end), (FilletFace::Flat, End::Square)) {
         return contact_fillets(parts, edges, size, face, outside_only, end);
@@ -3683,7 +4074,8 @@ pub fn weld_solids(parts: &[&Body], edges: &[ContactEdge], size: FilletSize, fac
             }
             Err(why) => made.log.push(format!("kernel chamfer refused after {:.3}s: {why}", started.elapsed().as_secs_f64())),
         }
-        let stretches = weld_stretches(parts, &run, &supports, closed, legs, &mut made.left_out).map_err(|why| format!("{why}; made so far: {}", made.log.join("; ")))?;
+        let stretches = weld_stretches(parts, &run, &supports, closed, legs, &mut made.left_out)
+            .map_err(|why| format!("{why}; made so far: {}", made.log.join("; ")))?;
         for stretch in stretches {
             let first = stretch.sections.first().ok_or("the weld has no first section")?.root;
             let last = stretch.sections.last().ok_or("the weld has no last section")?.root;
@@ -3692,7 +4084,10 @@ pub fn weld_solids(parts: &[&Body], edges: &[ContactEdge], size: FilletSize, fac
                 .map_err(|why| format!("curved weld from {:.2?} to {:.2?}: {why}; made so far: {}", arr(first), arr(last), made.log.join("; ")))?;
             made.log.push(format!(
                 "curved weld from {:.2?} to {:.2?}, {} sections, {tool}, construction and trim {:.3}s",
-                arr(first), arr(last), stretch.sections.len(), started.elapsed().as_secs_f64()
+                arr(first),
+                arr(last),
+                stretch.sections.len(),
+                started.elapsed().as_secs_f64()
             ));
             made.share = fitted.iter().map(|s| s.share).fold(made.share, f64::min);
             made.laid.push(fitted.iter().map(|s| [arr(s.root), arr(s.plate_toe), arr(s.wall_toe)]).collect());
@@ -3869,7 +4264,14 @@ fn weld_station(parts: &[&Body], line: &Line, supports: &[usize], current: &Node
 /// Read the seam at actual points on the input edge; even a straight edge may cross a support
 /// transition. Keep the end of a supported interval wherever it occurs along that edge.
 /// An outside corner is left out with a notice in `left_out`, once per gap.
-fn weld_stretches(parts: &[&Body], run: &[Line], supports: &[usize], closed: bool, legs: [f64; 2], left_out: &mut Vec<Why>) -> Result<Vec<WeldStretch>, Why> {
+fn weld_stretches(
+    parts: &[&Body],
+    run: &[Line],
+    supports: &[usize],
+    closed: bool,
+    legs: [f64; 2],
+    left_out: &mut Vec<Why>,
+) -> Result<Vec<WeldStretch>, Why> {
     let mut sections = Vec::new();
     let mut pending = Vec::new();
     let mut loop_roots = Vec::new();
@@ -3899,7 +4301,13 @@ fn weld_stretches(parts: &[&Body], run: &[Line], supports: &[usize], closed: boo
             let before = curve.point(start + (end - start) * (u - 0.001).max(0.0)).ok_or("the root curve does not evaluate before its station")?;
             let after = curve.point(start + (end - start) * (u + 0.001).min(1.0)).ok_or("the root curve does not evaluate after its station")?;
             let direction = if dot(direction, arr(after - before)) >= 0.0 { direction } else { scale(direction, -1.0) };
-            let inset = if u <= 0.0 { END_INSET } else if u >= 1.0 { -END_INSET } else { 0.0 };
+            let inset = if u <= 0.0 {
+                END_INSET
+            } else if u >= 1.0 {
+                -END_INSET
+            } else {
+                0.0
+            };
             Ok((node(parts, line, supports, if u == 0.0 { head } else { point }, direction, inset, None), inset))
         };
         let sample = |u| at(u).and_then(|(n, inset)| weld_station(parts, line, supports, &n, inset, legs));
@@ -3907,12 +4315,15 @@ fn weld_stretches(parts: &[&Body], run: &[Line], supports: &[usize], closed: boo
         for i in 0..=count {
             let u = i as f64 / count as f64;
             let (current, inset) = at(u)?;
-            if closed { loop_roots.push(Vec3::from(current.p)); }
+            if closed {
+                loop_roots.push(Vec3::from(current.p));
+            }
             let mitre = if i == 0 {
                 if first_start.is_none() {
                     first_start = Some(current.clone());
                 }
-                previous_end.as_ref()
+                previous_end
+                    .as_ref()
                     .filter(|last| close(last.p, current.p))
                     .and_then(|last| joined(last, &current))
                     .filter(|join| join.joint)
@@ -3924,18 +4335,30 @@ fn weld_stretches(parts: &[&Body], run: &[Line], supports: &[usize], closed: boo
                 previous_end = Some(current.clone());
             }
             let here = mitre.map_or_else(|| weld_station(parts, line, supports, &current, inset, legs), Ok);
-            if let Err(why) = &here && why == OUTSIDE_CORNER && last.is_none_or(|(_, had)| had) {
+            if let Err(why) = &here
+                && why == OUTSIDE_CORNER
+                && last.is_none_or(|(_, had)| had)
+            {
                 left_out.push(format!("the bead at {:.2?}: {why}", current.p));
             }
-            if let Some((prev, had_toes)) = last && had_toes != here.is_ok() && !closed {
+            if let Some((prev, had_toes)) = last
+                && had_toes != here.is_ok()
+                && !closed
+            {
                 // Refine from the supported side. The cap uses this section, not the next vertex.
                 let (mut inside, mut outside) = if had_toes { (prev, u) } else { (u, prev) };
                 for _ in 0..8 {
                     let mid = 0.5 * (inside + outside);
-                    if sample(mid).is_ok() { inside = mid; } else { outside = mid; }
+                    if sample(mid).is_ok() {
+                        inside = mid;
+                    } else {
+                        outside = mid;
+                    }
                 }
                 if had_toes && inside > prev + 1e-6 {
-                    if let Ok(end) = sample(inside) { put_section(&mut pending, end); }
+                    if let Ok(end) = sample(inside) {
+                        put_section(&mut pending, end);
+                    }
                 } else if !had_toes && inside < u - 1e-6 {
                     if let Ok(start) = sample(inside) {
                         if prev == 0.0 && start.root.dist(Vec3::from(head)) > TOUCH {
@@ -3957,7 +4380,8 @@ fn weld_stretches(parts: &[&Body], run: &[Line], supports: &[usize], closed: boo
     }
     if closed {
         if let (Some(a), Some(b), Some(start)) = (&previous_end, &first_start, pending.first_mut())
-            && close(a.p, b.p) && close(arr(start.root), b.p)
+            && close(a.p, b.p)
+            && close(arr(start.root), b.p)
             && let Some(mut join) = joined(a, b).filter(|join| join.joint)
         {
             join.p = b.p;
@@ -3980,12 +4404,18 @@ fn weld_stretches(parts: &[&Body], run: &[Line], supports: &[usize], closed: boo
 
 fn finish_weld_stretch(stretches: &mut Vec<WeldStretch>, pending: &mut Vec<WeldSection>) {
     let sections = std::mem::take(pending);
-    if sections.len() >= 2 { stretches.push(WeldStretch::open(sections)); }
+    if sections.len() >= 2 {
+        stretches.push(WeldStretch::open(sections));
+    }
 }
 
 fn put_section(sections: &mut Vec<WeldSection>, section: WeldSection) {
-    if let Some(last) = sections.last_mut() && (last.root.dist(section.root) < 1e-5 || (section.joint && close(arr(last.root), arr(section.root)))) {
-        if section.joint || section.share > last.share { *last = section; }
+    if let Some(last) = sections.last_mut()
+        && (last.root.dist(section.root) < 1e-5 || (section.joint && close(arr(last.root), arr(section.root))))
+    {
+        if section.joint || section.share > last.share {
+            *last = section;
+        }
     } else {
         sections.push(section);
     }
@@ -3997,7 +4427,10 @@ enum WeldFace {
     End,
     /// A construction face, by its side of the section row (1 = the side after the exposed chord).
     Tool(u8),
-    Part { body: usize, face: usize },
+    Part {
+        body: usize,
+        face: usize,
+    },
     Unknown,
 }
 
@@ -4011,7 +4444,9 @@ fn guide(points: &[Vec3], sharp_at: impl Fn(usize) -> bool, start: usize, end: u
         let before = i.checked_sub(1).or_else(|| closed.then_some(n - 1)).filter(|_| !sharp || !outgoing).map(|k| p - points[k]);
         let after = (i + 1 < n).then_some(i + 1).or_else(|| closed.then_some(0)).filter(|_| !sharp || outgoing).map(|k| points[k] - p);
         match (before, after) {
-            (Some(a), Some(b)) => (a.normalized().zip(b.normalized()).and_then(|(a, b)| (a + b).normalized()).unwrap_or(Vec3::ZERO), a.len().min(b.len())),
+            (Some(a), Some(b)) => {
+                (a.normalized().zip(b.normalized()).and_then(|(a, b)| (a + b).normalized()).unwrap_or(Vec3::ZERO), a.len().min(b.len()))
+            }
             (Some(a), None) | (None, Some(a)) => (a.normalized().unwrap_or(Vec3::ZERO), a.len()),
             (None, None) => (Vec3::ZERO, 0.0),
         }
@@ -4042,9 +4477,13 @@ fn backed_row(parts: &[&Body], s: &WeldSection, past: [Vec3; 2]) -> Result<[Vec3
     let reach = (span.len() * 0.1).min(0.65);
     let material = |p: Vec3, owners: &[usize]| {
         let classes: Vec<_> = owners.iter().filter_map(|&i| parts.get(i)?.classify_point(p).ok()).collect();
-        if classes.contains(&PointClass::Inside) { PointClass::Inside }
-        else if classes.contains(&PointClass::OnBoundary) { PointClass::OnBoundary }
-        else { PointClass::Outside }
+        if classes.contains(&PointClass::Inside) {
+            PointClass::Inside
+        } else if classes.contains(&PointClass::OnBoundary) {
+            PointClass::OnBoundary
+        } else {
+            PointClass::Outside
+        }
     };
     // Test a short contiguous interval next to the requested point. This avoids jumping
     // across a thin cavity to a remote face of the same stock body. The first steps may still
@@ -4092,8 +4531,12 @@ fn backed_weld_section(parts: &[&Body], s: &WeldSection) -> Result<([Vec3; 4], W
     let wall_dir = unit(arr(wall_leg)).ok_or("the wall leg has no direction")?;
     for scale in [0.995, 0.98, 0.95, 0.9] {
         let share = s.share * scale;
-        let Some(p) = toe(plate, &plate_hints, arr(s.root), plate_dir, plate_leg.len() * scale, arr(s.tangent)).filter(|toe| !toe.slid) else { continue };
-        let Some(w) = toe(wall, &[s.wall_face], arr(s.root), wall_dir, wall_leg.len() * scale, arr(s.tangent)).filter(|toe| !toe.slid) else { continue };
+        let Some(p) = toe(plate, &plate_hints, arr(s.root), plate_dir, plate_leg.len() * scale, arr(s.tangent)).filter(|toe| !toe.slid) else {
+            continue;
+        };
+        let Some(w) = toe(wall, &[s.wall_face], arr(s.root), wall_dir, wall_leg.len() * scale, arr(s.tangent)).filter(|toe| !toe.slid) else {
+            continue;
+        };
         if p.trim_share < 1.0 || w.trim_share < 1.0 {
             continue;
         }
@@ -4145,7 +4588,11 @@ fn folded_weld_row(parts: &[&Body], s: &WeldSection, shared_back: bool, supports
     let along = (s.wall_toe - s.plate_toe).normalized().ok_or("the toes have no separation")?;
     let past = |toe: Vec3, direction: Vec3, owners: &[usize]| {
         let inside = |p| owners.iter().any(|&i| parts.get(i).is_some_and(|body| matches!(body.classify_point(p), Ok(PointClass::Inside))));
-        [0.5, 0.25, 0.1].into_iter().map(|k| reach * k).find(|&e| inside(toe + direction * (e * 0.5)) && inside(toe + direction * e)).map_or(toe, |e| toe + direction * e)
+        [0.5, 0.25, 0.1]
+            .into_iter()
+            .map(|k| reach * k)
+            .find(|&e| inside(toe + direction * (e * 0.5)) && inside(toe + direction * e))
+            .map_or(toe, |e| toe + direction * e)
     };
     let plate_end = past(s.plate_toe, along * -1.0, &seat);
     let wall_end = past(s.wall_toe, along, &wall);
@@ -4163,9 +4610,10 @@ fn folded_weld_row(parts: &[&Body], s: &WeldSection, shared_back: bool, supports
         // Any support of the stretch can hold the rail: at a handoff the stock behind the root
         // may belong to the next tube rather than to this section's own pair.
         let center = |p| {
-            [s.root_support, s.plate, s.wall].into_iter().chain(supports.iter().copied()).any(|i| parts.get(i).is_some_and(|body| {
-                matches!(body.classify_point(p), Ok(PointClass::Inside))
-            }))
+            [s.root_support, s.plate, s.wall]
+                .into_iter()
+                .chain(supports.iter().copied())
+                .any(|i| parts.get(i).is_some_and(|body| matches!(body.classify_point(p), Ok(PointClass::Inside))))
         };
         let (mut in_air, mut open) = (0, 0);
         for k in std::iter::once(0).chain((1..12).flat_map(|k| [k, -k])).chain(std::iter::once(12)) {
@@ -4183,7 +4631,9 @@ fn folded_weld_row(parts: &[&Body], s: &WeldSection, shared_back: bool, supports
                 }
             }
         }
-        return Err(format!("no material-backed common rail encloses the root ({in_air} rear points outside the stock, {open} sections not enclosing the root)"));
+        return Err(format!(
+            "no material-backed common rail encloses the root ({in_air} rear points outside the stock, {open} sections not enclosing the root)"
+        ));
     }
     // At the root, use the normal of the face a little out along the leg. The root itself
     // belongs to multiple faces and their normals can point into the wrong side of the joint.
@@ -4206,11 +4656,15 @@ fn section_crown(parts: &[&Body], s: &WeldSection) -> f64 {
     // so a toe on a sharp edge reads its own face and not the part's end
     let leaves = |part: usize, toe: Vec3, way: Vec3| {
         let body = *parts.get(part)?;
-        body.faces_within(toe, TOUCH).ok()?.into_iter().filter_map(|(face, _)| {
-            let n = body.face_normal_at(face, toe).ok().flatten()?;
-            let n = (n - plane * n.dot(plane)).normalized()?;
-            Some(way.dot(n).clamp(-1.0, 1.0).asin())
-        }).max_by(f64::total_cmp)
+        body.faces_within(toe, TOUCH)
+            .ok()?
+            .into_iter()
+            .filter_map(|(face, _)| {
+                let n = body.face_normal_at(face, toe).ok().flatten()?;
+                let n = (n - plane * n.dot(plane)).normalized()?;
+                Some(way.dot(n).clamp(-1.0, 1.0).asin())
+            })
+            .max_by(f64::total_cmp)
     };
     match (leaves(s.plate, s.plate_toe, along), leaves(s.wall, s.wall_toe, along * -1.0)) {
         (Some(a), Some(b)) => (MIN_TOE - a.min(b)).clamp(0.0, MAX_CROWN),
@@ -4274,55 +4728,70 @@ fn section_encloses_root(row: &[Vec3], s: &WeldSection) -> bool {
 }
 
 #[derive(Clone, Copy)]
-enum WeldToolProfile { SharedBack, Folded, Backed, Wide }
+enum WeldToolProfile {
+    SharedBack,
+    Folded,
+    Backed,
+    Wide,
+}
 
 /// `crowns`: each section's [`section_crown`], for a tool whose face is laid crowned in
 /// [`FACE_PIECES`] (every row then has that many face sides, flat where its crown is 0); `None`
 /// for the flat face on its one chord.
-fn weld_tool(parts: &[&Body], stretch: &WeldStretch, profile: WeldToolProfile, crowns: Option<&[f64]>) -> Result<(Body, Vec<Vec<WeldFace>>, Vec<WeldSection>), Why> {
+fn weld_tool(
+    parts: &[&Body],
+    stretch: &WeldStretch,
+    profile: WeldToolProfile,
+    crowns: Option<&[f64]>,
+) -> Result<(Body, Vec<Vec<WeldFace>>, Vec<WeldSection>), Why> {
     let supports: Vec<_> = stretch.sections.iter().flat_map(|s| [s.plate, s.wall, s.root_support]).collect();
-    let fitted = stretch.sections.iter().enumerate().map(|(i, s)| {
-        // The crowned face runs on past each toe along its own end piece, so it crosses the part
-        // there at an angle (17° or more) instead of lying in the part's face.
-        let crowned = |turn: f64| -> Result<(Vec<Vec3>, WeldSection), Why> {
-            let face = crown_face(s, turn).ok_or("the toes and root do not span a crowned face")?;
-            let (ends, back) = match profile {
-                WeldToolProfile::Wide => {
-                    let reach = s.plate_toe.dist(s.wall_toe) * 0.65;
-                    let inward = (s.root - face.apex) * 2.5;
-                    let a = s.plate_toe - face.from[0] * reach;
-                    let b = s.wall_toe - face.from[1] * reach;
-                    ([a, b], vec![b + inward, a + inward])
-                }
-                WeldToolProfile::Backed => {
-                    let [a, b, c, d] = backed_row(parts, s, [face.from[0] * -1.0, face.from[1] * -1.0])?;
-                    ([a, b], vec![c, d])
-                }
-                _ => return Err("this tool has no crowned face".into()),
+    let fitted = stretch
+        .sections
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            // The crowned face runs on past each toe along its own end piece, so it crosses the part
+            // there at an angle (17° or more) instead of lying in the part's face.
+            let crowned = |turn: f64| -> Result<(Vec<Vec3>, WeldSection), Why> {
+                let face = crown_face(s, turn).ok_or("the toes and root do not span a crowned face")?;
+                let (ends, back) = match profile {
+                    WeldToolProfile::Wide => {
+                        let reach = s.plate_toe.dist(s.wall_toe) * 0.65;
+                        let inward = (s.root - face.apex) * 2.5;
+                        let a = s.plate_toe - face.from[0] * reach;
+                        let b = s.wall_toe - face.from[1] * reach;
+                        ([a, b], vec![b + inward, a + inward])
+                    }
+                    WeldToolProfile::Backed => {
+                        let [a, b, c, d] = backed_row(parts, s, [face.from[0] * -1.0, face.from[1] * -1.0])?;
+                        ([a, b], vec![c, d])
+                    }
+                    _ => return Err("this tool has no crowned face".into()),
+                };
+                let mut row = vec![ends[0]];
+                row.extend(face.inner);
+                row.push(ends[1]);
+                row.extend(back);
+                Ok((row, *s))
             };
-            let mut row = vec![ends[0]];
-            row.extend(face.inner);
-            row.push(ends[1]);
-            row.extend(back);
-            Ok((row, *s))
-        };
-        let row = match (crowns, profile) {
-            (Some(turns), _) => crowned(turns.get(i).copied().unwrap_or(0.0)),
-            (None, profile) => match profile {
-            WeldToolProfile::SharedBack => folded_weld_row(parts, s, true, &supports).map(|row| (row, *s)),
-            WeldToolProfile::Folded => folded_weld_row(parts, s, false, &supports).map(|row| (row, *s)),
-            WeldToolProfile::Backed => backed_weld_section(parts, s).map(|(row, section)| (row.to_vec(), section)),
-            WeldToolProfile::Wide => {
-                let span = s.wall_toe - s.plate_toe;
-                let inward = (s.root - (s.plate_toe + s.wall_toe) * 0.5) * 2.5;
-                let a = s.plate_toe - span * 0.65;
-                let b = s.wall_toe + span * 0.65;
-                Ok((vec![a, b, b + inward, a + inward], *s))
-            }
-            },
-        };
-        row.map_err(|why| format!("tool profile at {:.2?}: {why}", arr(s.root)))
-    }).collect::<Result<Vec<_>, Why>>()?;
+            let row = match (crowns, profile) {
+                (Some(turns), _) => crowned(turns.get(i).copied().unwrap_or(0.0)),
+                (None, profile) => match profile {
+                    WeldToolProfile::SharedBack => folded_weld_row(parts, s, true, &supports).map(|row| (row, *s)),
+                    WeldToolProfile::Folded => folded_weld_row(parts, s, false, &supports).map(|row| (row, *s)),
+                    WeldToolProfile::Backed => backed_weld_section(parts, s).map(|(row, section)| (row.to_vec(), section)),
+                    WeldToolProfile::Wide => {
+                        let span = s.wall_toe - s.plate_toe;
+                        let inward = (s.root - (s.plate_toe + s.wall_toe) * 0.5) * 2.5;
+                        let a = s.plate_toe - span * 0.65;
+                        let b = s.wall_toe + span * 0.65;
+                        Ok((vec![a, b, b + inward, a + inward], *s))
+                    }
+                },
+            };
+            row.map_err(|why| format!("tool profile at {:.2?}: {why}", arr(s.root)))
+        })
+        .collect::<Result<Vec<_>, Why>>()?;
     let (rows, sections): (Vec<_>, Vec<_>) = fitted.into_iter().unzip();
     let first = rows.first().ok_or("the weld has no section")?;
     let n = rows.len();
@@ -4345,7 +4814,9 @@ fn weld_tool(parts: &[&Body], stretch: &WeldStretch, profile: WeldToolProfile, c
     let mut roles = Vec::new();
     let line = |a, b| EdgeSpec::Line { a, b };
     let orient_loop = |mut edges: Vec<EdgeSpec>, sign: f64| {
-        if sign < 0.0 { edges = edges.iter().rev().map(EdgeSpec::reversed).collect(); }
+        if sign < 0.0 {
+            edges = edges.iter().rev().map(EdgeSpec::reversed).collect();
+        }
         vec![edges]
     };
     for span in breaks.windows(2) {
@@ -4357,7 +4828,10 @@ fn weld_tool(parts: &[&Body], stretch: &WeldStretch, profile: WeldToolProfile, c
             let middle = &rows[u % n];
             let normal = (middle[b] - middle[a]).cross(stretch.sections[u % n].tangent) * orient;
             faces.push(FaceSpec {
-                loops: orient_loop(vec![line(rows[i][a], rows[i][b]), guides[b].clone(), line(rows[j % n][b], rows[j % n][a]), guides[a].reversed()], orient),
+                loops: orient_loop(
+                    vec![line(rows[i][a], rows[i][b]), guides[b].clone(), line(rows[j % n][b], rows[j % n][a]), guides[a].reversed()],
+                    orient,
+                ),
                 surface: SurfSpec::Ruled { a: guides[a].clone(), b: guides[b].clone() },
                 probe: Some(((middle[a] + middle[b]) * 0.5, normal)),
             });
@@ -4380,27 +4854,36 @@ fn weld_tool(parts: &[&Body], stretch: &WeldStretch, profile: WeldToolProfile, c
 fn weld_face_history(body: &Body, previous: &[Vec<WeldFace>], stock: &[Vec<WeldFace>]) -> Result<Vec<Vec<WeldFace>>, Why> {
     use solidcraft_kernel::history::FaceOrigin;
     let history = body.history().ok_or("the trimmed solid has no face history")?;
-    Ok(history.faces.iter().map(|f| {
-        let mut roles = Vec::new();
-        for origin in &f.origins {
-            let source = match *origin {
-                FaceOrigin::Face { operand: 0, face } => previous.get(face),
-                FaceOrigin::Face { operand: 1, face } => stock.get(face),
-                _ => None,
-            };
-            if let Some(source) = source {
-                roles.extend(source.iter().copied());
-            } else {
+    Ok(history
+        .faces
+        .iter()
+        .map(|f| {
+            let mut roles = Vec::new();
+            for origin in &f.origins {
+                let source = match *origin {
+                    FaceOrigin::Face { operand: 0, face } => previous.get(face),
+                    FaceOrigin::Face { operand: 1, face } => stock.get(face),
+                    _ => None,
+                };
+                if let Some(source) = source {
+                    roles.extend(source.iter().copied());
+                } else {
+                    roles.push(WeldFace::Unknown);
+                }
+            }
+            if roles.is_empty() {
                 roles.push(WeldFace::Unknown);
             }
-        }
-        if roles.is_empty() { roles.push(WeldFace::Unknown); }
-        roles
-    }).collect())
+            roles
+        })
+        .collect())
 }
 
 fn cut_weld_tool(
-    parts: &[&Body], mut body: Body, mut faces: Vec<Vec<WeldFace>>, order: impl IntoIterator<Item = usize>,
+    parts: &[&Body],
+    mut body: Body,
+    mut faces: Vec<Vec<WeldFace>>,
+    order: impl IntoIterator<Item = usize>,
     window: Option<(&Body, [Vec3; 2])>,
 ) -> Result<(Body, Vec<Vec<WeldFace>>), Why> {
     let mut localized = false;
@@ -4411,7 +4894,8 @@ fn cut_weld_tool(
         let stock = if let Some((clip, [lo, hi])) = window {
             let bounds = stock.exact_bounds().map_err(|e| format!("support {part} bounds: {e}"))?;
             if bounds.min.min(lo) != lo || bounds.max.max(hi) != hi {
-                clipped = boolean(stock, clip, BoolOp::Intersect).map_err(|e| format!("localize support {part}: {e}"))?
+                clipped = boolean(stock, clip, BoolOp::Intersect)
+                    .map_err(|e| format!("localize support {part}: {e}"))?
                     .ok_or_else(|| format!("support {part} is outside the weld window"))?;
                 // Window caps have no stock role and cannot be accepted as attachment faces.
                 stock_roles = weld_face_history(&clipped, &stock_roles, &[])?;
@@ -4423,7 +4907,9 @@ fn cut_weld_tool(
         } else {
             stock
         };
-        let cut = boolean(&body, stock, BoolOp::Cut).map_err(|e| format!("cut by support {part}: {e}"))?.ok_or_else(|| format!("support {part} consumed the entire weld"))?;
+        let cut = boolean(&body, stock, BoolOp::Cut)
+            .map_err(|e| format!("cut by support {part}: {e}"))?
+            .ok_or_else(|| format!("support {part} consumed the entire weld"))?;
         faces = weld_face_history(&cut, &faces, &stock_roles)?;
         body = cut;
     }
@@ -4479,7 +4965,9 @@ fn trim_weld(parts: &[&Body], stretch: &WeldStretch) -> Result<(Body, Vec<WeldSe
     ]);
     let mut failures = Vec::new();
     for (name, profile, crown) in tools {
-        match weld_tool(parts, stretch, profile, crown.then_some(&turns[..])).and_then(|(tool, sources, sections)| cuts(tool, sources).map(|body| (body, sections, name))) {
+        match weld_tool(parts, stretch, profile, crown.then_some(&turns[..]))
+            .and_then(|(tool, sources, sections)| cuts(tool, sources).map(|body| (body, sections, name)))
+        {
             Ok(bead) => return Ok(bead),
             Err(why) => failures.push(format!("{name}: {why}")),
         }
@@ -4489,18 +4977,26 @@ fn trim_weld(parts: &[&Body], stretch: &WeldStretch) -> Result<(Body, Vec<WeldSe
 
 fn select_weld_solid(body: Body, faces: Vec<Vec<WeldFace>>, stretch: &WeldStretch, support_ids: &[usize]) -> Result<Body, Why> {
     let lumps = body.lumps().map_err(|e| format!("weld components: {e}"))?;
-    let candidates = if lumps.len() == 1 { vec![(body, faces)] } else {
+    let candidates = if lumps.len() == 1 {
+        vec![(body, faces)]
+    } else {
         lumps.into_iter().map(|lump| weld_face_history(&lump, &faces, &[]).map(|f| (lump, f))).collect::<Result<Vec<_>, _>>()?
     };
     let mut accepted = None;
     let mut rejected = Vec::new();
     for (i, (candidate, faces)) in candidates.into_iter().enumerate() {
         let attaches = |body, face| faces.iter().flatten().any(|f| *f == WeldFace::Part { body, face });
-        let missing: Vec<_> = support_ids.iter().copied().filter(|&part| !stretch.sections.iter().any(|s| {
-                (s.wall == part && attaches(part, s.wall_face))
-                    || (s.plate == part && s.plate_face.is_some_and(|face| attaches(part, face)))
-                    || (s.root_support == part && s.root_face.is_some_and(|face| attaches(part, face)))
-        })).collect();
+        let missing: Vec<_> = support_ids
+            .iter()
+            .copied()
+            .filter(|&part| {
+                !stretch.sections.iter().any(|s| {
+                    (s.wall == part && attaches(part, s.wall_face))
+                        || (s.plate == part && s.plate_face.is_some_and(|face| attaches(part, face)))
+                        || (s.root_support == part && s.root_face.is_some_and(|face| attaches(part, face)))
+                })
+            })
+            .collect();
         let no_face = !faces.iter().flatten().any(|f| *f == WeldFace::Exposed);
         let tool_faces = faces.iter().filter(|f| f.iter().any(|r| matches!(r, WeldFace::Tool(_)))).count();
         let unknown_faces = faces.iter().filter(|f| f.contains(&WeldFace::Unknown)).count();
@@ -4510,17 +5006,29 @@ fn select_weld_solid(body: Body, faces: Vec<Vec<WeldFace>>, stretch: &WeldStretc
             let first_miss = missed_root.map_or_else(|| "none".into(), |(j, &p)| format!("{} at {:.2?}", j + 1, arr(p)));
             // Where each leftover construction face lies, and which side of the section row it
             // came from, so a surviving face can be traced to the rail that left the stock.
-            let leftovers: Vec<String> = faces.iter().enumerate().filter_map(|(face, roles)| {
-                let side = roles.iter().find_map(|r| if let WeldFace::Tool(k) = r { Some(*k) } else { None })?;
-                let points: Vec<Vec3> = candidate.face_edge_polylines(face).into_iter().flatten().collect();
-                let first = *points.first()?;
-                let (lo, hi) = points.iter().fold((first, first), |(lo, hi), &p| (lo.min(p), hi.max(p)));
-                let area = candidate.face_area(face).ok().flatten().unwrap_or(f64::NAN);
-                // Probe only (local branch): the witness for sorting a sliver as crossing,
-                // contact or unresolved: its plane, its exact z span and how many faces it merged.
-                let n = candidate.face_normal_at(face, first).ok().flatten().map_or([f64::NAN; 3], arr);
-                Some(format!("side {side} area {area:.4} from {:.2?} to {:.2?} z {:.4}..{:.4} normal {n:.3?} origins {}", arr(lo), arr(hi), lo.z, hi.z, roles.len()))
-            }).take(6).collect();
+            let leftovers: Vec<String> = faces
+                .iter()
+                .enumerate()
+                .filter_map(|(face, roles)| {
+                    let side = roles.iter().find_map(|r| if let WeldFace::Tool(k) = r { Some(*k) } else { None })?;
+                    let points: Vec<Vec3> = candidate.face_edge_polylines(face).into_iter().flatten().collect();
+                    let first = *points.first()?;
+                    let (lo, hi) = points.iter().fold((first, first), |(lo, hi), &p| (lo.min(p), hi.max(p)));
+                    let area = candidate.face_area(face).ok().flatten().unwrap_or(f64::NAN);
+                    // Probe only (local branch): the witness for sorting a sliver as crossing,
+                    // contact or unresolved: its plane, its exact z span and how many faces it merged.
+                    let n = candidate.face_normal_at(face, first).ok().flatten().map_or([f64::NAN; 3], arr);
+                    Some(format!(
+                        "side {side} area {area:.4} from {:.2?} to {:.2?} z {:.4}..{:.4} normal {n:.3?} origins {}",
+                        arr(lo),
+                        arr(hi),
+                        lo.z,
+                        hi.z,
+                        roles.len()
+                    ))
+                })
+                .take(6)
+                .collect();
             let volume = candidate.volume_at(1e-6).unwrap_or(f64::NAN);
             rejected.push(format!(
                 "piece {}: exposed face {}, {tool_faces} construction faces, {unknown_faces} untracked faces, unattached supports {missing:?}, first missed root {first_miss}, roots on it {}/{}, volume {volume:.4}, construction [{}]",
@@ -4557,7 +5065,9 @@ pub struct Root {
 // builder (pg-test-frame 6) replaces the lofts
 pub fn contact_roots(parts: &[&Body], edges: &[ContactEdge], outside_only: bool) -> (Vec<(Vec<Root>, bool)>, Vec<Why>) {
     let (all, _, left_out) = root_runs(parts, edges, outside_only);
-    let root = |l: &Line| Some(Root { rest: l.rest, below: l.below, support_face: l.support_face, wall: l.wall, edge: l.edge, start: l.at.first()?.0, out: l.out });
+    let root = |l: &Line| {
+        Some(Root { rest: l.rest, below: l.below, support_face: l.support_face, wall: l.wall, edge: l.edge, start: l.at.first()?.0, out: l.out })
+    };
     (all.into_iter().map(|(run, closed)| (run.iter().filter_map(root).collect(), closed)).collect(), left_out)
 }
 
@@ -4575,7 +5085,10 @@ fn root_runs(parts: &[&Body], edges: &[ContactEdge], outside_only: bool) -> (Vec
             if touches.get(e.on).is_some_and(|body| body.near(q, TOUCH).is_some()) {
                 continue;
             }
-            if let Some((_, id)) = touches.iter().enumerate().filter(|(id, _)| *id != e.part)
+            if let Some((_, id)) = touches
+                .iter()
+                .enumerate()
+                .filter(|(id, _)| *id != e.part)
                 .filter_map(|(id, p)| p.near(q, TOUCH).map(|(d, _)| (d, id)))
                 .min_by(|x, y| x.0.total_cmp(&y.0))
             {
@@ -4619,13 +5132,15 @@ mod tests {
 
     #[test]
     fn mitre_contours_keep_the_toes_and_requested_midpoint() {
-        for (face, h) in [(FilletFace::Flat, 0.0), (FilletFace::Convex { height: 0.5 }, 0.5),
-            (FilletFace::Concave { depth: 0.5 }, -0.5)] {
+        for (face, h) in [(FilletFace::Flat, 0.0), (FilletFace::Convex { height: 0.5 }, 0.5), (FilletFace::Concave { depth: 0.5 }, -0.5)] {
             let p = mitre_profile([4.0, 4.0], face).unwrap();
             assert_eq!(p[1], Vec2::new(4.0, 0.0));
             assert_eq!(p.last(), Some(&Vec2::new(0.0, 4.0)));
-            if h == 0.0 { assert_eq!(p.len(), 3); continue; }
-            let mid = p[p.len()/2];
+            if h == 0.0 {
+                assert_eq!(p.len(), 3);
+                continue;
+            }
+            let mid = p[p.len() / 2];
             assert!(((mid.x + mid.y - 4.0) / std::f64::consts::SQRT_2 - h).abs() < 1e-9);
         }
     }
@@ -4691,16 +5206,20 @@ mod tests {
 
     #[test]
     fn radial_post_fairing_preserves_the_ledge_and_wraps_across_the_seam() {
-        let samples: Vec<_> = (0..96).map(|i| {
-            let a = f64::from(i) * std::f64::consts::TAU / 96.0;
-            (Vec3::new(a.cos() * 19.0, a.sin() * 19.0, 0.0), if i == 0 { 1.0 } else { 4.0 })
-        }).collect();
+        let samples: Vec<_> = (0..96)
+            .map(|i| {
+                let a = f64::from(i) * std::f64::consts::TAU / 96.0;
+                (Vec3::new(a.cos() * 19.0, a.sin() * 19.0, 0.0), if i == 0 { 1.0 } else { 4.0 })
+            })
+            .collect();
         let fair = fair_widths(&samples, true, 4.0);
         assert_eq!(fair[0], 1.0);
         assert!(fair[1] > 1.0 && fair[1] < fair[2] && fair[2] < 4.0);
         assert!((fair[1] - fair[95]).abs() < 1e-10);
         assert_eq!(fair[48], 4.0);
-        for (v, s) in fair.iter().zip(samples) { assert!(*v <= s.1); }
+        for (v, s) in fair.iter().zip(samples) {
+            assert!(*v <= s.1);
+        }
     }
 
     #[test]
@@ -4735,297 +5254,288 @@ mod tests {
             radius: 19.0,
         };
         let hit = Vec3::new(57.49367, -116.92293, 441.81290);
-        assert!((wall.penetration(hit,hit)-0.05203546).abs() < 1e-6);
+        assert!((wall.penetration(hit, hit) - 0.05203546).abs() < 1e-6);
         let a = wall.outside(hit).unwrap();
-        assert!(wall.penetration(a,a).abs() < 1e-9);
+        assert!(wall.penetration(a, a).abs() < 1e-9);
         let tangent = wall.axis.cross(wall.radial(a)).normalized().unwrap();
-        let b = wall.outside(a + tangent*3.0 - wall.radial(a)*0.02).unwrap();
+        let b = wall.outside(a + tangent * 3.0 - wall.radial(a) * 0.02).unwrap();
         let c = a + wall.axis * 2.0;
-        assert!(wall.penetration(a,b) > DIP);
+        assert!(wall.penetration(a, b) > DIP);
         let mut faces = Vec::new();
-        WrapStock { brace: Some(wall), supports: vec![], flats: vec![] }
-            .refine([a,b,c], 0, &mut faces, &mut Default::default()).unwrap();
+        WrapStock { brace: Some(wall), supports: vec![], flats: vec![] }.refine([a, b, c], 0, &mut faces, &mut Default::default()).unwrap();
         assert!(faces.len() > 1);
         for edge in faces.iter().flat_map(|f| &f.loops[0]) {
-            let EdgeSpec::Line { a,b } = edge else { panic!("expected chord") };
-            assert!(wall.penetration(*a,*b) <= DIP * 0.5);
+            let EdgeSpec::Line { a, b } = edge else { panic!("expected chord") };
+            assert!(wall.penetration(*a, *b) <= DIP * 0.5);
         }
     }
 
     #[test]
     fn contact_wrap_child_keeps_its_parent_projection() {
         let p = Vec3::ZERO;
-        let q = Vec3::new(1.0,0.0,0.0);
-        let r = Vec3::new(1.0,2.0,-2.0);
-        let s = Vec3::new(1.0,0.0,-1.0);
-        let axis = (r-p).cross(s-q).normalized().unwrap();
-        assert!(strip_forward(p,q,r,s));
-        assert!(!strip_forward(p,q,(q+r)*0.5,(p+s)*0.5));
+        let q = Vec3::new(1.0, 0.0, 0.0);
+        let r = Vec3::new(1.0, 2.0, -2.0);
+        let s = Vec3::new(1.0, 0.0, -1.0);
+        let axis = (r - p).cross(s - q).normalized().unwrap();
+        assert!(strip_forward(p, q, r, s));
+        assert!(!strip_forward(p, q, (q + r) * 0.5, (p + s) * 0.5));
         let mut a = s;
         let mut b = r;
         for _ in 0..10 {
-            a = (a+p)*0.5;
-            b = (b+q)*0.5;
+            a = (a + p) * 0.5;
+            b = (b + q) * 0.5;
         }
-        assert!(planar_strip([p,q,b,a],axis).is_some());
+        assert!(planar_strip([p, q, b, a], axis).is_some());
     }
 
     #[test]
     fn contact_wrap_separates_a_bore_across_two_seats() {
-        let axis = Vec3::new(0.0,0.0,1.0);
-        let outer = solidcraft_kernel::cylinder(Vec3::ZERO,axis,19.0,10.0).unwrap();
-        let hole = solidcraft_kernel::cylinder(axis * -1.0,axis,15.8,12.0).unwrap();
-        let tube = boolean(&outer,&hole,BoolOp::Cut).unwrap().unwrap();
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let outer = solidcraft_kernel::cylinder(Vec3::ZERO, axis, 19.0, 10.0).unwrap();
+        let hole = solidcraft_kernel::cylinder(axis * -1.0, axis, 15.8, 12.0).unwrap();
+        let tube = boolean(&outer, &hole, BoolOp::Cut).unwrap().unwrap();
         // Each support sees only one short arc. Even when both
         // footprints are inconclusive the inside wall faces the axis.
         let skin = |r: f64, below| {
-            let p = [0.0,r,5.0];
-            let wall = tube.face_within(p.into(),ON_FACE).unwrap().unwrap();
-            let t = [1.0,0.0,0.0];
-            Line { rest:0, below, wall, edge:0, support_face:0, sign:[1.0,1.0],
-                at:vec![(p,t)], out:(p,[0.0,1.0,0.0]) }
+            let p = [0.0, r, 5.0];
+            let wall = tube.face_within(p.into(), ON_FACE).unwrap().unwrap();
+            let t = [1.0, 0.0, 0.0];
+            Line { rest: 0, below, wall, edge: 0, support_face: 0, sign: [1.0, 1.0], at: vec![(p, t)], out: (p, [0.0, 1.0, 0.0]) }
         };
-        let lines = [skin(19.0,1),skin(15.8,2)];
-        assert_eq!(bores(&lines),[false,false]);
-        assert_eq!(exterior_bores(&[&tube],&lines),[false,true]);
-        assert_eq!(exterior_bores(&[&tube],&lines[1..]),[false]);
+        let lines = [skin(19.0, 1), skin(15.8, 2)];
+        assert_eq!(bores(&lines), [false, false]);
+        assert_eq!(exterior_bores(&[&tube], &lines), [false, true]);
+        assert_eq!(exterior_bores(&[&tube], &lines[1..]), [false]);
     }
 
     #[test]
     fn contact_wrap_crossing_wall_keeps_every_clear_piece() {
-        let axis = Vec3::new(0.0,0.0,1.0);
-        let outside = solidcraft_kernel::cylinder(Vec3::ZERO,axis,19.0,10.0).unwrap();
-        let inside = solidcraft_kernel::cylinder(axis * -1.0,axis,15.8,12.0).unwrap();
-        let tube = boolean(&outside,&inside,BoolOp::Cut).unwrap().unwrap();
-        let plate = box_solid([-30.0,-30.0,-2.0].into(),[30.0,30.0,0.0].into()).unwrap();
-        let contacts: Vec<_> = (0..tube.edge_count()).map(|edge| ContactEdge { part:0,edge,on:1 }).collect();
-        let (runs,_) = contact_roots(&[&tube,&plate],&contacts,true);
-        let wall = runs.iter().find_map(|(rim,closed)| if *closed {
-            CrossingTube::at_rim(&tube,rim)
-        } else { None }).expect("complete outer rim with an opposed bore");
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let outside = solidcraft_kernel::cylinder(Vec3::ZERO, axis, 19.0, 10.0).unwrap();
+        let inside = solidcraft_kernel::cylinder(axis * -1.0, axis, 15.8, 12.0).unwrap();
+        let tube = boolean(&outside, &inside, BoolOp::Cut).unwrap().unwrap();
+        let plate = box_solid([-30.0, -30.0, -2.0].into(), [30.0, 30.0, 0.0].into()).unwrap();
+        let contacts: Vec<_> = (0..tube.edge_count()).map(|edge| ContactEdge { part: 0, edge, on: 1 }).collect();
+        let (runs, _) = contact_roots(&[&tube, &plate], &contacts, true);
+        let wall = runs
+            .iter()
+            .find_map(|(rim, closed)| if *closed { CrossingTube::at_rim(&tube, rim) } else { None })
+            .expect("complete outer rim with an opposed bore");
         // No endpoint or midpoint inside the tube wall, but the
         // through seam crosses it twice. Keep both ends and the centre.
-        let bead = box_solid([-25.0,2.0,0.0].into(),[25.0,3.0,1.0].into()).unwrap();
-        let cut = wall.cut(&bead,&tube,&[]).unwrap();
+        let bead = box_solid([-25.0, 2.0, 0.0].into(), [25.0, 3.0, 1.0].into()).unwrap();
+        let cut = wall.cut(&bead, &tube, &[]).unwrap();
         check_kept(&cut).unwrap();
-        assert_eq!(cut.lumps().unwrap().len(),3);
-        for x in [-22.0,-17.0,0.0,17.0,22.0] {
-            let p = Vec3::new(x,2.5,0.5);
+        assert_eq!(cut.lumps().unwrap().len(), 3);
+        for x in [-22.0, -17.0, 0.0, 17.0, 22.0] {
+            let p = Vec3::new(x, 2.5, 0.5);
             assert_eq!(cut.classify_point(p).unwrap() == PointClass::Inside, wall.depth(p) < 0.0);
         }
-        let beyond = box_solid([-25.0,2.0,12.0].into(),[25.0,3.0,13.0].into()).unwrap();
-        assert!(wall.cut(&beyond,&tube,&[]).is_err());
+        let beyond = box_solid([-25.0, 2.0, 12.0].into(), [25.0, 3.0, 13.0].into()).unwrap();
+        assert!(wall.cut(&beyond, &tube, &[]).is_err());
     }
 
     #[test]
     fn crossing_tube_preserves_a_previous_bore_and_cuts_the_exposed_span() {
-        let axis = Vec3::new(0.0,0.0,1.0);
-        let wall = CrossingTube { outer:BraceWall { origin:Vec3::ZERO,axis,radius:19.0 },inner:15.8 };
-        let outer = solidcraft_kernel::cylinder(Vec3::ZERO,axis,19.0,10.0).unwrap();
-        let inner = solidcraft_kernel::cylinder(-axis,axis,15.8,12.0).unwrap();
-        let tube = boolean(&outer,&inner,BoolOp::Cut).unwrap().unwrap();
-        let x = Vec3::new(1.0,0.0,0.0);
-        let seat = CrossingTube { outer:BraceWall { origin:axis*5.0,axis:x,radius:3.0 },inner:2.0 };
-        let cope = solidcraft_kernel::cylinder(axis*5.0,x,3.0,25.0).unwrap();
-        let stock = boolean(&tube,&cope,BoolOp::Cut).unwrap().unwrap();
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let wall = CrossingTube { outer: BraceWall { origin: Vec3::ZERO, axis, radius: 19.0 }, inner: 15.8 };
+        let outer = solidcraft_kernel::cylinder(Vec3::ZERO, axis, 19.0, 10.0).unwrap();
+        let inner = solidcraft_kernel::cylinder(-axis, axis, 15.8, 12.0).unwrap();
+        let tube = boolean(&outer, &inner, BoolOp::Cut).unwrap().unwrap();
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let seat = CrossingTube { outer: BraceWall { origin: axis * 5.0, axis: x, radius: 3.0 }, inner: 2.0 };
+        let cope = solidcraft_kernel::cylinder(axis * 5.0, x, 3.0, 25.0).unwrap();
+        let stock = boolean(&tube, &cope, BoolOp::Cut).unwrap().unwrap();
         // After the first wall cut one piece lives entirely inside its
         // bore. A second piece still crosses the actual upright tube.
-        let protected = box_solid([16.5,0.5,4.5].into(),[17.5,1.0,5.5].into()).unwrap();
-        let exposed = box_solid([14.0,0.5,9.0].into(),[21.0,1.0,9.5].into()).unwrap();
-        let bead = solidcraft_kernel::join_apart(&[protected,exposed]).unwrap().unwrap();
-        assert!(wall.cut(&bead,&stock,&[]).is_err());
-        let trimmed = wall.cut(&bead,&stock,&[seat]).unwrap();
+        let protected = box_solid([16.5, 0.5, 4.5].into(), [17.5, 1.0, 5.5].into()).unwrap();
+        let exposed = box_solid([14.0, 0.5, 9.0].into(), [21.0, 1.0, 9.5].into()).unwrap();
+        let bead = solidcraft_kernel::join_apart(&[protected, exposed]).unwrap().unwrap();
+        assert!(wall.cut(&bead, &stock, &[]).is_err());
+        let trimmed = wall.cut(&bead, &stock, &[seat]).unwrap();
         check_kept(&trimmed).unwrap();
-        assert_eq!(trimmed.lumps().unwrap().len(),3);
-        for (x,z,inside) in [(17.0,5.0,true),(17.0,9.25,false),(15.0,9.25,true),(20.0,9.25,true)] {
-            assert_eq!(trimmed.classify_point(Vec3::new(x,0.75,z)).unwrap()==PointClass::Inside,inside);
+        assert_eq!(trimmed.lumps().unwrap().len(), 3);
+        for (x, z, inside) in [(17.0, 5.0, true), (17.0, 9.25, false), (15.0, 9.25, true), (20.0, 9.25, true)] {
+            assert_eq!(trimmed.classify_point(Vec3::new(x, 0.75, z)).unwrap() == PointClass::Inside, inside);
         }
     }
 
     #[test]
     fn crossing_tube_bore_clip_keeps_a_hole_until_it_opens_into_a_notch() {
-        let block = box_solid([-2.0,-2.0,-2.0].into(), [2.0,2.0,2.0].into()).unwrap();
-        let hole = box_solid([-1.0,-1.0,-3.0].into(), [1.0,1.0,3.0].into()).unwrap();
+        let block = box_solid([-2.0, -2.0, -2.0].into(), [2.0, 2.0, 2.0].into()).unwrap();
+        let hole = box_solid([-1.0, -1.0, -3.0].into(), [1.0, 1.0, 3.0].into()).unwrap();
         let tube = boolean(&block, &hole, BoolOp::Cut).unwrap().unwrap();
-        let slab = box_solid([-3.0,-3.0,-1.0].into(), [3.0,3.0,1.0].into()).unwrap();
+        let slab = box_solid([-3.0, -3.0, -1.0].into(), [3.0, 3.0, 1.0].into()).unwrap();
         let ring = BoreClip::intersect(&tube, &slab).unwrap().unwrap();
-        assert!((ring.volume_at(1e-6).unwrap()-24.0).abs()<1e-6);
+        assert!((ring.volume_at(1e-6).unwrap() - 24.0).abs() < 1e-6);
         assert_eq!(ring.classify_point(Vec3::ZERO).unwrap(), PointClass::Outside);
-        assert_eq!(ring.classify_point(Vec3::new(1.5,0.0,0.0)).unwrap(), PointClass::Inside);
+        assert_eq!(ring.classify_point(Vec3::new(1.5, 0.0, 0.0)).unwrap(), PointClass::Inside);
 
         // This plane cuts the inner and outer loops of both new caps.
         // Four hits must give two edges, leaving the central slot open.
-        let side = box_solid([-3.0,-3.0,-3.0].into(), [0.5,3.0,3.0].into()).unwrap();
+        let side = box_solid([-3.0, -3.0, -3.0].into(), [0.5, 3.0, 3.0].into()).unwrap();
         let notch = BoreClip::intersect(&ring, &side).unwrap().unwrap();
-        assert!((notch.volume_at(1e-6).unwrap()-14.0).abs()<1e-6);
+        assert!((notch.volume_at(1e-6).unwrap() - 14.0).abs() < 1e-6);
         assert_eq!(notch.classify_point(Vec3::ZERO).unwrap(), PointClass::Outside);
-        for y in [-1.5,1.5] {
-            assert_eq!(notch.classify_point(Vec3::new(0.25,y,0.0)).unwrap(), PointClass::Inside);
+        for y in [-1.5, 1.5] {
+            assert_eq!(notch.classify_point(Vec3::new(0.25, y, 0.0)).unwrap(), PointClass::Inside);
         }
     }
 
     #[test]
     fn crossing_tube_bore_clip_rejects_an_unenclosed_reverse_loop() {
-        let points = [
-            (0.0,0.0),(2.0,0.0),(2.0,2.0),(0.0,2.0),
-            (3.0,0.0),(3.0,1.0),(4.0,1.0),(4.0,0.0),
-        ].map(|(x,y)| Vec3::new(x,y,0.0));
-        let face = BoreFace {
-            normal: Vec3::new(0.0,0.0,1.0),
-            loops: vec![vec![0,1,2,3], vec![4,5,6,7]],
-        };
+        let points =
+            [(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0), (3.0, 0.0), (3.0, 1.0), (4.0, 1.0), (4.0, 0.0)].map(|(x, y)| Vec3::new(x, y, 0.0));
+        let face = BoreFace { normal: Vec3::new(0.0, 0.0, 1.0), loops: vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]] };
         assert!(face.append_faces(&points, &mut Vec::new()).is_err());
     }
 
     #[test]
     fn crossing_tube_bore_clip_preserves_disconnected_arms() {
-        let axis = Vec3::new(0.0,0.0,1.0);
-        let wall = CrossingTube { outer:BraceWall { origin:Vec3::ZERO,axis,radius:19.0 },inner:15.8 };
-        let prism = wall.faceted_tool(Vec3::ZERO,10.0,Some(BoolOp::Intersect)).unwrap();
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let wall = CrossingTube { outer: BraceWall { origin: Vec3::ZERO, axis, radius: 19.0 }, inner: 15.8 };
+        let prism = wall.faceted_tool(Vec3::ZERO, 10.0, Some(BoolOp::Intersect)).unwrap();
         // The connecting web of this U lies entirely outside the bore.
-        let points = [
-            (-4.0,0.0),(-2.0,0.0),(-2.0,18.0),(2.0,18.0),
-            (2.0,0.0),(4.0,0.0),(4.0,20.0),(-4.0,20.0),
-        ].map(|(x,y)| Vec2::new(x,y));
-        let region = Region2 { outer:Loop2::polygon(&points),holes:vec![] };
-        let plane = Plane { origin:Vec3::ZERO,x:Vec3::new(1.0,0.0,0.0),y:Vec3::new(0.0,1.0,0.0) };
-        let bead = solidcraft_kernel::extrude(&plane,&[region],0.0,1.0).unwrap().pop().unwrap();
-        let clipped = BoreClip::intersect(&bead,&prism).unwrap().unwrap();
-        assert_eq!(clipped.lumps().unwrap().len(),2);
-        for x in [-3.0,3.0] {
-            assert_eq!(clipped.classify_point(Vec3::new(x,15.0,0.5)).unwrap(),PointClass::Inside);
-            assert_ne!(clipped.classify_point(Vec3::new(x,16.0,0.5)).unwrap(),PointClass::Inside);
+        let points =
+            [(-4.0, 0.0), (-2.0, 0.0), (-2.0, 18.0), (2.0, 18.0), (2.0, 0.0), (4.0, 0.0), (4.0, 20.0), (-4.0, 20.0)].map(|(x, y)| Vec2::new(x, y));
+        let region = Region2 { outer: Loop2::polygon(&points), holes: vec![] };
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0) };
+        let bead = solidcraft_kernel::extrude(&plane, &[region], 0.0, 1.0).unwrap().pop().unwrap();
+        let clipped = BoreClip::intersect(&bead, &prism).unwrap().unwrap();
+        assert_eq!(clipped.lumps().unwrap().len(), 2);
+        for x in [-3.0, 3.0] {
+            assert_eq!(clipped.classify_point(Vec3::new(x, 15.0, 0.5)).unwrap(), PointClass::Inside);
+            assert_ne!(clipped.classify_point(Vec3::new(x, 16.0, 0.5)).unwrap(), PointClass::Inside);
         }
-        assert_ne!(clipped.classify_point(Vec3::new(0.0,10.0,0.5)).unwrap(),PointClass::Inside);
+        assert_ne!(clipped.classify_point(Vec3::new(0.0, 10.0, 0.5)).unwrap(), PointClass::Inside);
         for p in crate::weld_build::boundary_points(&clipped) {
-            assert!(wall.outer.radial(p).len()<=wall.inner+1e-8);
+            assert!(wall.outer.radial(p).len() <= wall.inner + 1e-8);
         }
     }
 
     #[test]
     fn crossing_tube_distinguishes_existing_bore_points_from_cut_edges() {
-        let axis = Vec3::new(0.0,0.0,1.0);
-        let wall = CrossingTube { outer:BraceWall { origin:Vec3::ZERO,axis,radius:19.0 },inner:15.8 };
-        let outside = solidcraft_kernel::cylinder(Vec3::ZERO,axis,19.0,10.0).unwrap();
-        let hole = solidcraft_kernel::cylinder(-axis,axis,15.8,12.0).unwrap();
-        let stock = boolean(&outside,&hole,BoolOp::Cut).unwrap().unwrap();
-        let prism = wall.faceted_tool(Vec3::ZERO,20.0,Some(BoolOp::Intersect)).unwrap();
-        let outer = solidcraft_kernel::cylinder(axis * -20.0,axis,19.0,40.0).unwrap();
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let wall = CrossingTube { outer: BraceWall { origin: Vec3::ZERO, axis, radius: 19.0 }, inner: 15.8 };
+        let outside = solidcraft_kernel::cylinder(Vec3::ZERO, axis, 19.0, 10.0).unwrap();
+        let hole = solidcraft_kernel::cylinder(-axis, axis, 15.8, 12.0).unwrap();
+        let stock = boolean(&outside, &hole, BoolOp::Cut).unwrap().unwrap();
+        let prism = wall.faceted_tool(Vec3::ZERO, 20.0, Some(BoolOp::Intersect)).unwrap();
+        let outer = solidcraft_kernel::cylinder(axis * -20.0, axis, 19.0, 40.0).unwrap();
 
         // A midpoint of a bore facet differs from the ideal cylinder.
         // It must still be checked where the tool extends past the tube.
-        let facet = crate::weld_build::boundary_points(&prism)
-            .map(|p| wall.outer.radial(p))
-            .min_by(|a,b| a.len().total_cmp(&b.len())).unwrap();
-        let tools = [outer,prism];
+        let facet = crate::weld_build::boundary_points(&prism).map(|p| wall.outer.radial(p)).min_by(|a, b| a.len().total_cmp(&b.len())).unwrap();
+        let tools = [outer, prism];
         let past_end = axis * -0.1;
         // Run 26 reported a point at r=15.79103 in a 15.8 mm bore.
         // It is inside the old search band but clear of both tools' skins.
-        let inherited = Vec3::new(15.79103,0.0,0.0)+past_end;
-        assert!(wall.depth(inherited).abs()<DIP);
-        assert!(stock.face_within(inherited,DIP).unwrap().is_none());
-        wall.check_cut_points(&[inherited],&stock,&tools).unwrap();
-        for edge in [facet,Vec3::new(19.0,0.0,0.0)] {
-            wall.check_cut_points(&[inherited,edge+axis],&stock,&tools).unwrap();
-            let error = wall.check_cut_points(&[inherited,edge+axis,edge+past_end],&stock,&tools).unwrap_err();
-            assert!(error.contains("cut edge misses actual tube"),"{error}");
+        let inherited = Vec3::new(15.79103, 0.0, 0.0) + past_end;
+        assert!(wall.depth(inherited).abs() < DIP);
+        assert!(stock.face_within(inherited, DIP).unwrap().is_none());
+        wall.check_cut_points(&[inherited], &stock, &tools).unwrap();
+        for edge in [facet, Vec3::new(19.0, 0.0, 0.0)] {
+            wall.check_cut_points(&[inherited, edge + axis], &stock, &tools).unwrap();
+            let error = wall.check_cut_points(&[inherited, edge + axis, edge + past_end], &stock, &tools).unwrap_err();
+            assert!(error.contains("cut edge misses actual tube"), "{error}");
         }
     }
 
     #[test]
     fn crossing_tube_separate_skins_keep_both_ends_and_the_bore() {
-        let axis = Vec3::new(0.0,0.0,1.0);
-        let wall = CrossingTube { outer:BraceWall { origin:Vec3::ZERO,axis,radius:19.0 },inner:15.8 };
-        let span = box_solid([-24.0,2.0,0.0].into(),[24.0,3.0,1.0].into()).unwrap();
-        let cylinder = |r| solidcraft_kernel::cylinder(axis * -10.0,axis,r,20.0).unwrap();
-        for (outer,bore) in [
-            (cylinder(19.0),cylinder(15.8)),
-            (wall.faceted_tool(Vec3::ZERO,10.0,Some(BoolOp::Cut)).unwrap(),
-             wall.faceted_tool(Vec3::ZERO,10.0,Some(BoolOp::Intersect)).unwrap()),
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let wall = CrossingTube { outer: BraceWall { origin: Vec3::ZERO, axis, radius: 19.0 }, inner: 15.8 };
+        let span = box_solid([-24.0, 2.0, 0.0].into(), [24.0, 3.0, 1.0].into()).unwrap();
+        let cylinder = |r| solidcraft_kernel::cylinder(axis * -10.0, axis, r, 20.0).unwrap();
+        for (outer, bore) in [
+            (cylinder(19.0), cylinder(15.8)),
+            (wall.faceted_tool(Vec3::ZERO, 10.0, Some(BoolOp::Cut)).unwrap(), wall.faceted_tool(Vec3::ZERO, 10.0, Some(BoolOp::Intersect)).unwrap()),
         ] {
-            let (result,_) = wall.separate_skins(&span,Vec3::ZERO,10.0,&outer,&bore).unwrap();
+            let (result, _) = wall.separate_skins(&span, Vec3::ZERO, 10.0, &outer, &bore).unwrap();
             let body = result.unwrap();
             check_kept(&body).unwrap();
-            assert_eq!(body.lumps().unwrap().len(),3);
-            for x in [-22.0,-17.0,0.0,17.0,22.0] {
-                let p = Vec3::new(x,2.5,0.5);
-                assert_eq!(body.classify_point(p).unwrap()==PointClass::Inside,wall.depth(p)<0.0);
+            assert_eq!(body.lumps().unwrap().len(), 3);
+            for x in [-22.0, -17.0, 0.0, 17.0, 22.0] {
+                let p = Vec3::new(x, 2.5, 0.5);
+                assert_eq!(body.classify_point(p).unwrap() == PointClass::Inside, wall.depth(p) < 0.0);
             }
         }
     }
 
     #[test]
     fn crossing_tube_planar_tool_respects_both_cylinder_radii() {
-        let axis = Vec3::new(0.0,0.0,1.0);
-        let wall = CrossingTube { outer:BraceWall { origin:Vec3::ZERO,axis,radius:19.0 },inner:15.8 };
-        let tool = wall.faceted_tool(Vec3::ZERO,10.0,None).unwrap();
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let wall = CrossingTube { outer: BraceWall { origin: Vec3::ZERO, axis, radius: 19.0 }, inner: 15.8 };
+        let tool = wall.faceted_tool(Vec3::ZERO, 10.0, None).unwrap();
         check_kept(&tool).unwrap();
         for p in crate::weld_build::boundary_points(&tool) {
             let d = wall.depth(p);
-            assert!(d <= 1e-8 && d >= -DIP*0.5-1e-8,"depth {d} at {p:?}");
+            assert!(d <= 1e-8 && d >= -DIP * 0.5 - 1e-8, "depth {d} at {p:?}");
         }
-        let span = box_solid([-24.0,2.0,0.0].into(),[24.0,3.0,1.0].into()).unwrap();
-        let trimmed = boolean(&span,&tool,BoolOp::Cut).unwrap().unwrap();
+        let span = box_solid([-24.0, 2.0, 0.0].into(), [24.0, 3.0, 1.0].into()).unwrap();
+        let trimmed = boolean(&span, &tool, BoolOp::Cut).unwrap().unwrap();
         check_kept(&trimmed).unwrap();
-        assert_eq!(trimmed.lumps().unwrap().len(),3);
-        assert!(trimmed.classify_point(Vec3::new(0.0,2.5,0.5)).unwrap()==PointClass::Inside);
+        assert_eq!(trimmed.lumps().unwrap().len(), 3);
+        assert!(trimmed.classify_point(Vec3::new(0.0, 2.5, 0.5)).unwrap() == PointClass::Inside);
     }
 
     #[test]
     fn contact_wrap_checks_the_roll_beyond_the_flat() {
-        let carrier = BraceWall { origin:Vec3::new(0.0,-151.17568444635,426.0),
-            axis:Vec3::new(1.0,0.0,0.0), radius:6.0 };
-        let hit = Vec3::new(59.27921,-151.20436,420.01017);
-        let body = solidcraft_kernel::cylinder(carrier.origin,carrier.axis,carrier.radius,80.0).unwrap();
+        let carrier = BraceWall { origin: Vec3::new(0.0, -151.17568444635, 426.0), axis: Vec3::new(1.0, 0.0, 0.0), radius: 6.0 };
+        let hit = Vec3::new(59.27921, -151.20436, 420.01017);
+        let body = solidcraft_kernel::cylinder(carrier.origin, carrier.axis, carrier.radius, 80.0).unwrap();
         let foot = carrier.outside(hit).unwrap();
-        let face = body.face_within(foot,ON_FACE).unwrap().unwrap();
-        let brace = BraceWall { origin:Vec3::new(-583.392593234796,161.650689102572,1.72131879490865),
-            axis:Vec3::new(0.781245429600387,-0.351648355444813,0.515750921319065),radius:19.0 };
-        let stock = WrapStock { brace:Some(brace), supports:vec![(carrier,&body,face)], flats:vec![] };
-        assert!(carrier.penetration(hit,hit) > DIP);
-        assert!((stock.outside(hit).unwrap()-foot).len() < ON_FACE);
+        let face = body.face_within(foot, ON_FACE).unwrap().unwrap();
+        let brace = BraceWall {
+            origin: Vec3::new(-583.392593234796, 161.650689102572, 1.72131879490865),
+            axis: Vec3::new(0.781245429600387, -0.351648355444813, 0.515750921319065),
+            radius: 19.0,
+        };
+        let stock = WrapStock { brace: Some(brace), supports: vec![(carrier, &body, face)], flats: vec![] };
+        assert!(carrier.penetration(hit, hit) > DIP);
+        assert!((stock.outside(hit).unwrap() - foot).len() < ON_FACE);
     }
 
     #[test]
     fn contact_wrap_corrects_four_rail_hits_without_extending_a_flat() {
         let y = 142.82431555365;
-        for (p,foot,n) in [
-            ([66.55575,-109.68019,420.01207],[66.55575,-109.68019,420.0],[0.0,0.0,-1.0]),
-            ([-508.29550,142.83968,426.03105],[-508.29550,y,426.03105],[0.0,-1.0,0.0]),
-            ([-530.87329,-151.16559,19.98536],[-530.87329,-151.16559,20.0],[0.0,0.0,1.0]),
-            ([-529.13577,142.83765,13.94259],[-529.13577,y,13.94259],[0.0,-1.0,0.0]),
+        for (p, foot, n) in [
+            ([66.55575, -109.68019, 420.01207], [66.55575, -109.68019, 420.0], [0.0, 0.0, -1.0]),
+            ([-508.29550, 142.83968, 426.03105], [-508.29550, y, 426.03105], [0.0, -1.0, 0.0]),
+            ([-530.87329, -151.16559, 19.98536], [-530.87329, -151.16559, 20.0], [0.0, 0.0, 1.0]),
+            ([-529.13577, 142.83765, 13.94259], [-529.13577, y, 13.94259], [0.0, -1.0, 0.0]),
         ] {
-            let (p,foot,n) = (Vec3::from(p), Vec3::from(foot), Vec3::from(n));
-            let centre = foot-n*1.5;
-            let half = Vec3::new(1.5,1.5,1.5);
-            let body = box_solid(centre-half,centre+half).unwrap();
+            let (p, foot, n) = (Vec3::from(p), Vec3::from(foot), Vec3::from(n));
+            let centre = foot - n * 1.5;
+            let half = Vec3::new(1.5, 1.5, 1.5);
+            let body = box_solid(centre - half, centre + half).unwrap();
             let face = body.face_within(foot, ON_FACE).unwrap().unwrap();
             let flat = FlatSeat::new(&body, face, foot, n).unwrap();
             assert!(flat.depth(p) > DIP);
-            assert!((flat.correction(p).unwrap().unwrap()-foot).len() < ON_FACE);
-            assert!(flat.correction(foot+n).unwrap().is_none());
-            assert!(flat.correction(p+Vec3::new(2.0,0.0,0.0)).unwrap().is_none());
-            assert!(flat.correction(foot-n*2.9).unwrap().is_none());
+            assert!((flat.correction(p).unwrap().unwrap() - foot).len() < ON_FACE);
+            assert!(flat.correction(foot + n).unwrap().is_none());
+            assert!(flat.correction(p + Vec3::new(2.0, 0.0, 0.0)).unwrap().is_none());
+            assert!(flat.correction(foot - n * 2.9).unwrap().is_none());
         }
     }
 
     #[test]
     fn contact_wrap_honours_the_end_of_a_second_cylinder() {
-        let axis = Vec3::new(0.0,0.0,1.0);
-        let post = BraceWall { origin: Vec3::new(-586.0,162.82431555365,20.0), axis, radius: 19.0 };
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let post = BraceWall { origin: Vec3::new(-586.0, 162.82431555365, 20.0), axis, radius: 19.0 };
         let brace = BraceWall {
-            origin: Vec3::new(-583.392593234796,161.650689102572,1.72131879490865),
-            axis: Vec3::new(0.781245429600387,-0.351648355444813,0.515750921319065),
+            origin: Vec3::new(-583.392593234796, 161.650689102572, 1.72131879490865),
+            axis: Vec3::new(0.781245429600387, -0.351648355444813, 0.515750921319065),
             radius: 19.0,
         };
         let body = solidcraft_kernel::cylinder(post.origin, axis, post.radius, 400.0).unwrap();
-        let hit = Vec3::new(-583.57115,144.00775,23.65123);
+        let hit = Vec3::new(-583.57115, 144.00775, 23.65123);
         let foot = post.outside(hit).unwrap();
         let face = body.face_within(foot, ON_FACE).unwrap().unwrap();
-        let stock = WrapStock { brace:Some(brace), supports: vec![(post,&body,face)], flats: vec![] };
-        assert!(post.penetration(hit,hit) > 0.027);
-        assert!((stock.outside(hit).unwrap()-foot).len() < ON_FACE);
-        assert!(!WrapStock::active(post,&body,face,hit-axis*5.0).unwrap());
+        let stock = WrapStock { brace: Some(brace), supports: vec![(post, &body, face)], flats: vec![] };
+        assert!(post.penetration(hit, hit) > 0.027);
+        assert!((stock.outside(hit).unwrap() - foot).len() < ON_FACE);
+        assert!(!WrapStock::active(post, &body, face, hit - axis * 5.0).unwrap());
     }
 
     #[test]
@@ -5036,49 +5546,50 @@ mod tests {
         let q = Vec3::new(60.5, -112.94434, 445.89189);
         let r = Vec3::new(60.5, -112.94446, 445.89176);
         let s = Vec3::new(60.5, -114.12187, 444.68167);
-        assert!(!strip_forward(p,q,r,s));
-        assert!(!strip_forward(s,r,q,p));
+        assert!(!strip_forward(p, q, r, s));
+        assert!(!strip_forward(s, r, q, p));
         // Identical end sections can hide a guide that doubles back.
-        let rail = |x, y, z| EdgeSpec::Chain { degree: 3, ctrl: vec![
-            Vec3::new(x,y,0.0), Vec3::new(x,y,1.0), Vec3::new(x,y,z), Vec3::new(x,y,3.0),
-        ].into() };
-        let mut rails = [rail(0.0,0.0,2.0), rail(1.0,0.0,2.0), rail(0.0,1.0,2.0)];
+        let rail = |x, y, z| EdgeSpec::Chain {
+            degree: 3,
+            ctrl: vec![Vec3::new(x, y, 0.0), Vec3::new(x, y, 1.0), Vec3::new(x, y, z), Vec3::new(x, y, 3.0)].into(),
+        };
+        let mut rails = [rail(0.0, 0.0, 2.0), rail(1.0, 0.0, 2.0), rail(0.0, 1.0, 2.0)];
         assert!(regular_guides(&rails));
-        rails[1] = rail(1.0,0.0,-2.0);
+        rails[1] = rail(1.0, 0.0, -2.0);
         assert!(!regular_guides(&rails));
     }
 
     #[test]
     fn contact_wrap_rolled_chords_clear_the_seated_member() {
-        for bound in [18.75,22.0,33.0] {
-            let (n,rise) = roll_sampling(bound).unwrap();
-            let d = std::f64::consts::FRAC_PI_2/f64::from(n);
-            assert!((1.0+rise)*(0.5*d).cos()>1.0);
-            assert!((1.0+rise)*d.cos()<1.0);
-            assert!(bound*(rise+1.0-(0.5*d).cos())<=DIP);
+        for bound in [18.75, 22.0, 33.0] {
+            let (n, rise) = roll_sampling(bound).unwrap();
+            let d = std::f64::consts::FRAC_PI_2 / f64::from(n);
+            assert!((1.0 + rise) * (0.5 * d).cos() > 1.0);
+            assert!((1.0 + rise) * d.cos() < 1.0);
+            assert!(bound * (rise + 1.0 - (0.5 * d).cos()) <= DIP);
         }
     }
 
     #[test]
     fn contact_wrap_rolled_sections_follow_both_rail_axes() {
-        let axis = Vec3::new(0.0,0.0,1.0);
-        let x = Vec3::new(1.0,0.0,0.0);
-        for angle in [32.74_f64,57.26,90.0] {
-            let (s,c) = angle.to_radians().sin_cos();
-            let y = Vec3::new(-c,s,0.0);
-            for face in [FilletFace::Flat,FilletFace::Concave { depth:1.0 },FilletFace::Convex { height:1.0 }] {
-                let row = rolled_profile(x,y,axis,[4.0,4.0],face).unwrap();
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        for angle in [32.74_f64, 57.26, 90.0] {
+            let (s, c) = angle.to_radians().sin_cos();
+            let y = Vec3::new(-c, s, 0.0);
+            for face in [FilletFace::Flat, FilletFace::Concave { depth: 1.0 }, FilletFace::Convex { height: 1.0 }] {
+                let row = rolled_profile(x, y, axis, [4.0, 4.0], face).unwrap();
                 let a = row[1];
                 let b = *row.last().unwrap();
-                assert!(a.cross(b).dot(axis)>0.0);
-                assert!((a.len()-4.0).abs()<1e-9 && (b.len()-4.0).abs()<1e-9);
-                assert!(a.dot(x).abs().min(a.dot(y).abs())<1e-9);
-                assert!(b.dot(x).abs().min(b.dot(y).abs())<1e-9);
+                assert!(a.cross(b).dot(axis) > 0.0);
+                assert!((a.len() - 4.0).abs() < 1e-9 && (b.len() - 4.0).abs() < 1e-9);
+                assert!(a.dot(x).abs().min(a.dot(y).abs()) < 1e-9);
+                assert!(b.dot(x).abs().min(b.dot(y).abs()) < 1e-9);
                 for p in &row[1..] {
-                    assert!(p.dot(x)>=-1e-9 && p.dot(y)>=-1e-9);
+                    assert!(p.dot(x) >= -1e-9 && p.dot(y) >= -1e-9);
                 }
                 for pair in row[1..].windows(2) {
-                    assert!(pair[0].cross(pair[1]).dot(axis)>0.0);
+                    assert!(pair[0].cross(pair[1]).dot(axis) > 0.0);
                 }
             }
         }
@@ -5086,47 +5597,47 @@ mod tests {
 
     #[test]
     fn contact_wrap_open_cap_preserves_concavity_and_leg_vertices() {
-        let ring = [[0.0,0.0],[1.0,0.0],[2.0,0.0],[0.6,0.6],[0.0,2.0],[0.0,1.0]]
-            .map(|[x,y]| Vec3::new(x,y,0.0));
-        for reverse in [true,false] {
+        let ring = [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [0.6, 0.6], [0.0, 2.0], [0.0, 1.0]].map(|[x, y]| Vec3::new(x, y, 0.0));
+        for reverse in [true, false] {
             let mut faces = Vec::new();
-            contact_cap(&ring,reverse,&mut faces).unwrap();
-            assert_eq!(faces.len(),ring.len()-2);
+            contact_cap(&ring, reverse, &mut faces).unwrap();
+            assert_eq!(faces.len(), ring.len() - 2);
             let mut area = 0.0;
             for f in faces {
-                let [EdgeSpec::Line { a,b }, EdgeSpec::Line { b:c,.. }, _] = f.loops[0].as_slice()
-                    else { panic!("expected triangular cap") };
-                let z = (*b-*a).cross(*c-*a).z;
-                assert!(if reverse { z<0.0 } else { z>0.0 });
-                area += z.abs()*0.5;
+                let [EdgeSpec::Line { a, b }, EdgeSpec::Line { b: c, .. }, _] = f.loops[0].as_slice() else { panic!("expected triangular cap") };
+                let z = (*b - *a).cross(*c - *a).z;
+                assert!(if reverse { z < 0.0 } else { z > 0.0 });
+                area += z.abs() * 0.5;
             }
-            assert!((area-1.2).abs()<1e-9);
+            assert!((area - 1.2).abs() < 1e-9);
         }
     }
 
     #[test]
     fn contact_wrap_keeps_the_same_fit_on_both_sides_of_the_seam() {
-        let prism = prism_stretch(1.0, &[0.0,1.0]);
+        let prism = prism_stretch(1.0, &[0.0, 1.0]);
         let candidate = |x: f64, y: f64, share: f64| {
-            let p = Vec3::new(x,y,0.0);
-            let row = vec![p, p * (1.0-1.2*share), p+Vec3::new(0.0,0.0,share)];
+            let p = Vec3::new(x, y, 0.0);
+            let row = vec![p, p * (1.0 - 1.2 * share), p + Vec3::new(0.0, 0.0, share)];
             WrapFit { row, share, tri: prism.lofts[0].1[0].clone(), section: prism.lofts[0].0[0].clone() }
         };
         let mut choices = vec![
-            vec![candidate(1.0,0.0,1.0), candidate(1.0,0.0,0.5)],
-            vec![candidate(0.0,1.0,0.5)], vec![candidate(-1.0,0.0,0.5)], vec![candidate(0.0,-1.0,0.5)],
+            vec![candidate(1.0, 0.0, 1.0), candidate(1.0, 0.0, 0.5)],
+            vec![candidate(0.0, 1.0, 0.5)],
+            vec![candidate(-1.0, 0.0, 0.5)],
+            vec![candidate(0.0, -1.0, 0.5)],
         ];
-        assert_eq!(wrap_path(&choices,true).unwrap(), [1,0,0,0]);
+        assert_eq!(wrap_path(&choices, true).unwrap(), [1, 0, 0, 0]);
         choices.rotate_left(1);
-        assert_eq!(wrap_path(&choices,true).unwrap(), [0,0,0,1]);
+        assert_eq!(wrap_path(&choices, true).unwrap(), [0, 0, 0, 1]);
         choices[3].pop();
-        assert!(wrap_path(&choices,true).is_err());
+        assert!(wrap_path(&choices, true).is_err());
         // A straight run is not required to turn back to its start.
-        let mut path = vec![vec![candidate(1.0,0.0,0.5)],vec![candidate(0.0,1.0,0.5)],vec![candidate(-1.0,0.0,0.5)]];
-        assert_eq!(wrap_path(&path,false).unwrap(),[0,0,0]);
-        assert!(wrap_path(&path,true).is_err());
+        let mut path = vec![vec![candidate(1.0, 0.0, 0.5)], vec![candidate(0.0, 1.0, 0.5)], vec![candidate(-1.0, 0.0, 0.5)]];
+        assert_eq!(wrap_path(&path, false).unwrap(), [0, 0, 0]);
+        assert!(wrap_path(&path, true).is_err());
         path.reverse();
-        assert_eq!(wrap_path(&path,false).unwrap(),[0,0,0]);
+        assert_eq!(wrap_path(&path, false).unwrap(), [0, 0, 0]);
     }
 
     #[test]
@@ -5148,20 +5659,23 @@ mod tests {
         let q = Vec3::new(1.0, 0.0, 0.0);
         let r = Vec3::new(2.0, 0.0, 0.0);
         let s = Vec3::new(0.0, 1.0, 0.0);
-        let axis = Vec3::new(0.0,0.0,1.0);
-        let pair = planar_strip([p,q,r,s], axis).unwrap();
-        assert_eq!(pair, [[q,r,s], [q,s,p]]);
-        assert!(planar_strip([p,q,Vec3::new(1.0, 1.0, 0.25),s], axis).is_none());
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let pair = planar_strip([p, q, r, s], axis).unwrap();
+        assert_eq!(pair, [[q, r, s], [q, s, p]]);
+        assert!(planar_strip([p, q, Vec3::new(1.0, 1.0, 0.25), s], axis).is_none());
         let start = [p, Vec3::new(0.0, 0.0, 1.0), q];
         let end = [s, Vec3::new(0.0, 1.0, 1.0), Vec3::new(1.0, 1.0, 0.25)];
         let mut faces = Vec::new();
         planar_interval(&start, &end, 0, &mut faces).expect("adaptive split");
         assert!(faces.len() > 6 && faces.len() % 6 == 0);
-        assert!(faces.iter().all(|face| matches!(face.surface, SurfSpec::Plane)
-            && face.loops[0].iter().all(|edge| matches!(edge, EdgeSpec::Line { .. }))));
+        assert!(
+            faces
+                .iter()
+                .all(|face| matches!(face.surface, SurfSpec::Plane) && face.loops[0].iter().all(|edge| matches!(edge, EdgeSpec::Line { .. })))
+        );
         // The three rails run in +Y. Cap the two triangles and check
         // that refinement left no unmatched edges along the shared rails.
-        for [a,b,c] in [[start[2],start[1],start[0]], end] {
+        for [a, b, c] in [[start[2], start[1], start[0]], end] {
             faces.push(FaceSpec {
                 loops: vec![vec![EdgeSpec::Line { a, b }, EdgeSpec::Line { a: b, b: c }, EdgeSpec::Line { a: c, b: a }]],
                 surface: SurfSpec::Plane,
@@ -5204,10 +5718,7 @@ mod tests {
     fn contact_chord_fit_preserves_common_rulings_and_error_budget() {
         let rail = |height: f64| EdgeSpec::Chain {
             degree: 3,
-            ctrl: vec![
-                Vec3::ZERO, Vec3::new(1.0, height, 0.0),
-                Vec3::new(2.0, height, 0.0), Vec3::new(3.0, 0.0, 0.0),
-            ].into(),
+            ctrl: vec![Vec3::ZERO, Vec3::new(1.0, height, 0.0), Vec3::new(2.0, height, 0.0), Vec3::new(3.0, 0.0, 0.0)].into(),
         };
         let mut rails = [rail(0.0), rail(2.0)];
         chord_guides(&mut rails).unwrap();
@@ -5347,7 +5858,9 @@ mod tests {
     #[test]
     fn a_face_that_would_lie_down_on_a_part_is_crowned_to_leave_it_at_22_5_degrees() {
         let v = |x: f64, y: f64| Vec2::new(x, y);
-        let straight = |to: Vec2| -> Vec<Vec2> { (1..=LEG_PIECES).map(|i| v(to.x * i as f64 / LEG_PIECES as f64, to.y * i as f64 / LEG_PIECES as f64)).collect() };
+        let straight = |to: Vec2| -> Vec<Vec2> {
+            (1..=LEG_PIECES).map(|i| v(to.x * i as f64 / LEG_PIECES as f64, to.y * i as f64 / LEG_PIECES as f64)).collect()
+        };
         // a square corner: the flat face leaves each part at 45°, and stays flat
         assert!(face_turn(&straight(v(4.0, 0.0)), &straight(v(0.0, 4.0))).abs() < 1e-12);
         // a corner of 170°: the flat face would leave each part at 5°, so it turns out by 17.5°
@@ -5378,7 +5891,10 @@ mod tests {
         let got: Vec<Vec2> = small.outer.segs.iter().filter_map(|g| if let Seg2::Line { a, .. } = g { Some(*a) } else { None }).collect();
         assert_eq!(got.len(), corners.len());
         assert!((got[LEG_PIECES].x - 2.0).abs() < 1e-9, "{got:?}");
-        let (mid, top) = (v(0.5 * (got[LEG_PIECES].x + got[LEG_PIECES + FACE_PIECES].x), 0.5 * (got[LEG_PIECES].y + got[LEG_PIECES + FACE_PIECES].y)), got[LEG_PIECES + FACE_PIECES / 2]);
+        let (mid, top) = (
+            v(0.5 * (got[LEG_PIECES].x + got[LEG_PIECES + FACE_PIECES].x), 0.5 * (got[LEG_PIECES].y + got[LEG_PIECES + FACE_PIECES].y)),
+            got[LEG_PIECES + FACE_PIECES / 2],
+        );
         assert!(((top.x - mid.x).hypot(top.y - mid.y) - 0.5 * rise).abs() < 1e-9, "{top:?} over {mid:?}");
     }
 
@@ -5403,10 +5919,25 @@ mod tests {
         let corners = [Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0), Vec2::new(0.0, 4.0)];
         let section = |z: f64| {
             let plane = Plane { origin: Vec3::new(0.0, 0.0, z), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0) };
-            let tri = Tri { p: [0.0, 0.0, z], toes: [[4.0, 0.0, z], [0.0, 4.0, z]], plane, legs: [vec![corners[1]], vec![corners[2]]], node: 0, turn: true, crown: 0.0 };
+            let tri = Tri {
+                p: [0.0, 0.0, z],
+                toes: [[4.0, 0.0, z], [0.0, 4.0, z]],
+                plane,
+                legs: [vec![corners[1]], vec![corners[2]]],
+                node: 0,
+                turn: true,
+                crown: 0.0,
+            };
             ((plane, Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() }), tri)
         };
-        Stretch { long, ends: [[0.0, 0.0, 0.0], [0.0, 0.0, long]], lofts: vec![at.iter().map(|&z| section(z)).unzip()], closed: false, post: None, arc_pieces:24 }
+        Stretch {
+            long,
+            ends: [[0.0, 0.0, 0.0], [0.0, 0.0, long]],
+            lofts: vec![at.iter().map(|&z| section(z)).unzip()],
+            closed: false,
+            post: None,
+            arc_pieces: 24,
+        }
     }
 
     /// Each section's z and how far its toe below lies from the root (4 at full size), along all
@@ -5414,7 +5945,12 @@ mod tests {
     fn sizes(s: &Stretch) -> Vec<(f64, f64)> {
         let mut out: Vec<(f64, f64)> = Vec::new();
         for (plane, r) in s.lofts.iter().flat_map(|l| &l.0) {
-            let toe = r.outer.segs.iter().filter_map(|g| if let Seg2::Line { a, .. } = g { Some(a.x.abs().max(a.y.abs())) } else { None }).fold(0.0, f64::max);
+            let toe = r
+                .outer
+                .segs
+                .iter()
+                .filter_map(|g| if let Seg2::Line { a, .. } = g { Some(a.x.abs().max(a.y.abs())) } else { None })
+                .fold(0.0, f64::max);
             if out.last().is_none_or(|last| (last.0 - plane.origin.z).abs() > 1e-9) {
                 out.push((plane.origin.z, toe));
             }
@@ -5466,7 +6002,19 @@ mod tests {
         let mut s = prism_stretch(10.0, &[0.0, 5.0, 10.0]);
         shape_ends(&mut s, End::Round, 2.0, &|_, _, _| None);
         let k = |u: f64| 4.0 * (1.0 - (1.0 - u).powi(2)).sqrt();
-        let want = [(0.0, 4.0 * END_FLOOR), (0.5, k(0.25)), (1.0, k(0.5)), (1.5, k(0.75)), (2.0, 4.0), (5.0, 4.0), (8.0, 4.0), (8.5, k(0.75)), (9.0, k(0.5)), (9.5, k(0.25)), (10.0, 4.0 * END_FLOOR)];
+        let want = [
+            (0.0, 4.0 * END_FLOOR),
+            (0.5, k(0.25)),
+            (1.0, k(0.5)),
+            (1.5, k(0.75)),
+            (2.0, 4.0),
+            (5.0, 4.0),
+            (8.0, 4.0),
+            (8.5, k(0.75)),
+            (9.0, k(0.5)),
+            (9.5, k(0.25)),
+            (10.0, 4.0 * END_FLOOR),
+        ];
         assert!(near(&sizes(&s), &want), "{:?}", sizes(&s));
         // never past the square bead's size (8 · 10) beside the rounded ends
         let got = volume(&s);
@@ -5492,7 +6040,15 @@ mod tests {
             let z = a.p[2] + s * (b.p[2] - a.p[2]);
             let plane = Plane { origin: Vec3::new(0.0, 0.0, z), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0) };
             let corners = [Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0), Vec2::new(0.0, 5.0)];
-            let tri = Tri { p: [0.0, 0.0, z], toes: [[5.0, 0.0, z], [0.0, 5.0, z]], plane, legs: [vec![corners[1]], vec![corners[2]]], node: a.node.max(b.node), turn: true, crown: 0.0 };
+            let tri = Tri {
+                p: [0.0, 0.0, z],
+                toes: [[5.0, 0.0, z], [0.0, 5.0, z]],
+                plane,
+                legs: [vec![corners[1]], vec![corners[2]]],
+                node: a.node.max(b.node),
+                turn: true,
+                crown: 0.0,
+            };
             Some(((plane, Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() }), tri))
         };
         let mut s = prism_stretch(10.0, &[0.0, 10.0]);
@@ -5559,7 +6115,8 @@ mod tests {
         // one leg round a part of radius 6 about (0, -6) that curves away under the bead, the
         // other straight up; scaled to a half, the round leg's toe would dip 0.36 into the part
         let r = 6.0;
-        let round: Vec<Vec2> = (1..=LEG_PIECES).map(|i| (i as f64 / LEG_PIECES as f64) * 0.7).map(|a| Vec2::new(r * f64::sin(a), r * f64::cos(a) - r)).collect();
+        let round: Vec<Vec2> =
+            (1..=LEG_PIECES).map(|i| (i as f64 / LEG_PIECES as f64) * 0.7).map(|a| Vec2::new(r * f64::sin(a), r * f64::cos(a) - r)).collect();
         let up: Vec<Vec2> = (1..=LEG_PIECES).map(|i| Vec2::new(0.0, 4.0 * i as f64 / LEG_PIECES as f64)).collect();
         let corners: Vec<Vec2> = std::iter::once(Vec2::new(0.0, 0.0)).chain(round.iter().copied()).chain(up.iter().rev().copied()).collect();
         let small = shrunk(&Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() }, 0.5);

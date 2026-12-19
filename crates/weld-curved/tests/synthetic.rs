@@ -127,7 +127,8 @@ fn a_tube_across_the_ring_cuts_it_at_its_outer_skin() {
     let size = Size { legs: [4.0, 4.0], finish: Finish::Flat };
     let mut bodies = Vec::new();
     for (edge, wall_face, seat_face) in roots(&post, 19.0, &plate) {
-        let bead = fillet(&Joint { wall: &post, wall_face, edge, seat: &plate, seat_face, others: &[&cover] }, size).unwrap_or_else(|e| panic!("{e}"));
+        let bead =
+            fillet(&Joint { wall: &post, wall_face, edge, seat: &plate, seat_face, others: &[&cover] }, size).unwrap_or_else(|e| panic!("{e}"));
         println!("CURVED   ring under a tube, edge {edge}: {} solids, cut {:.2} ms | {:?}", bead.bodies.len(), bead.stats.trim * 1e3, bead.notices);
         bodies.extend(bead.bodies);
     }
@@ -189,12 +190,15 @@ fn free_ends_are_tapered_and_rounded() {
     let web = solidcraft_kernel::box_solid(AT + Vec3::new(-20.0, -4.0, 0.0), AT + Vec3::new(20.0, 4.0, 30.0)).expect("a web");
     let toe = AT + Vec3::new(0.0, -4.0, 0.0);
     let edge = (0..web.edge_count())
-        .find(|&e| web.edge_curve(e).is_some_and(|c| {
-            let [a, b] = c.interval();
-            c.point(0.5 * (a + b)).is_some_and(|p| (p - toe).len() < 1e-6)
-        }))
+        .find(|&e| {
+            web.edge_curve(e).is_some_and(|c| {
+                let [a, b] = c.interval();
+                c.point(0.5 * (a + b)).is_some_and(|p| (p - toe).len() < 1e-6)
+            })
+        })
         .expect("the web's lower edge");
-    let upright = |f: &usize| matches!(solidcraft_kernel::face_surface(&web, *f), Some(FaceSurface::Plane { normal, .. }) if normal.vec().z.abs() < 0.5);
+    let upright =
+        |f: &usize| matches!(solidcraft_kernel::face_surface(&web, *f), Some(FaceSurface::Plane { normal, .. }) if normal.vec().z.abs() < 0.5);
     let wall_face = web.topology().edge_faces(edge).into_iter().find(upright).expect("the web's side");
     let (_, seat_face) = plate.face_and_dist_at(toe, 1e-3).expect("the plate's top");
     let floor = 0.3 / 4.0;
@@ -206,7 +210,8 @@ fn free_ends_are_tapered_and_rounded() {
         (End::Round, 28.8 + 11.2 * (1.0 - (1.0 - floor * floor) / 3.0)),
     ] {
         let joint = Joint { wall: &web, wall_face, edge, seat: &plate, seat_face, others: &[] };
-        let sewn = fillet_sewn_ended(&joint, Size { legs: [4.0, 4.0], finish: Finish::Flat }, &Ends::both(end)).unwrap_or_else(|e| panic!("{end:?}: {e}"));
+        let sewn =
+            fillet_sewn_ended(&joint, Size { legs: [4.0, 4.0], finish: Finish::Flat }, &Ends::both(end)).unwrap_or_else(|e| panic!("{end:?}: {e}"));
         let total = sound(&format!("web with {end:?} ends"), &[Ok(sewn.bead)]);
         assert!((total - 8.0 * length).abs() < 1.0, "{end:?}: {total} mm3, not {}", 8.0 * length);
     }
@@ -215,7 +220,11 @@ fn free_ends_are_tapered_and_rounded() {
 /// A 40 mm tube with 6 mm corners along x, its top at z = 0: two blocks and four rods joined.
 fn rounded_tube() -> Body {
     let block = |lo: [f64; 3], hi: [f64; 3]| solidcraft_kernel::box_solid(AT + Vec3::from(lo), AT + Vec3::from(hi)).expect("a block");
-    let mut tube = made(solidcraft_kernel::boolean(&block([-80.0, -20.0, -34.0], [80.0, 20.0, -6.0]), &block([-80.0, -14.0, -40.0], [80.0, 14.0, 0.0]), BoolOp::Union));
+    let mut tube = made(solidcraft_kernel::boolean(
+        &block([-80.0, -20.0, -34.0], [80.0, 20.0, -6.0]),
+        &block([-80.0, -14.0, -40.0], [80.0, 14.0, 0.0]),
+        BoolOp::Union,
+    ));
     for (y, z) in [(14.0, -6.0), (-14.0, -6.0), (14.0, -34.0), (-14.0, -34.0)] {
         let rod = solidcraft_kernel::cylinder(AT + Vec3::new(-80.0, y, z), Vec3::X, 6.0, 160.0).expect("a corner");
         tube = made(solidcraft_kernel::boolean(&tube, &rod, BoolOp::Union));
@@ -240,6 +249,12 @@ fn a_post_coped_over_a_rounded_tube_gets_its_beads() {
     // The foot is as long as the post is round, to within its dips over the corners.
     assert!(length > 2.0 * PI * 19.0 && length < 2.0 * PI * 19.0 + 12.0, "{length}");
     assert!(covered > 0.98 * length, "{covered} of {length}");
-    let concave = weld("post over a rounded tube, concave", &post, 19.0, &tube, Size { legs: [4.0 * SQRT_2, 4.0 * SQRT_2], finish: Finish::Concave { depth: 1.0 } });
+    let concave = weld(
+        "post over a rounded tube, concave",
+        &post,
+        19.0,
+        &tube,
+        Size { legs: [4.0 * SQRT_2, 4.0 * SQRT_2], finish: Finish::Concave { depth: 1.0 } },
+    );
     sound("post over a rounded tube, concave", &concave);
 }

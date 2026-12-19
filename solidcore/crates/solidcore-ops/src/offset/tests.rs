@@ -1515,6 +1515,51 @@ fn a_block_with_a_tall_pointed_cone_on_it_shells_to_its_closed_form() {
     }
 }
 
+/// solidcraft#32439: a 40 x 40 x 20 plate with a small cone boss on it, 3 high, shelled 3 with
+/// the plate's top open. The boss is as high as the wall is thick, so its top's inset lies on
+/// the open top's plane and the boss stays solid: the cavity is the plate's alone,
+/// 34 x 34 x 17. The inset and the open face's copy both close the cavity there, but they read
+/// as opposite sheets and their common ring was cancelled, so only the tip of the cone's inset
+/// above the plane was removed. Whether the two normals are exactly opposite is rounding, so
+/// the plate was hollowed or not by where the boss's seam lies: with the profile in the xz
+/// plane it was, in the yz plane it was not for five of these seven sizes.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_plate_with_a_cone_boss_as_high_as_the_wall_is_hollowed() {
+    use crate::sweep::{revolve, Curve};
+    all_fixes();
+    let (wall, h) = (3.0_f64, 3.0_f64);
+    for (x, y) in [(1.0, 0.0), (0.0, 1.0)] {
+        for foot in [3.2_f64, 3.3, 3.4, 3.5, 3.6, 3.7, 3.8] {
+            let top = foot - 1.0;
+            let at = |r: f64, z: f64| [r * x, r * y, z];
+            let corners = [
+                at(0.0, 20.0),
+                at(foot, 20.0),
+                at(top, 20.0 + h),
+                at(0.0, 20.0 + h),
+            ];
+            let profile: Vec<Curve> = corners
+                .iter()
+                .zip(corners.iter().cycle().skip(1))
+                .map(|(&start, &end)| Curve::Line { start, end })
+                .collect();
+            let boss = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
+            let plate = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap();
+            let b = crate::boolean::boolean(plate, boss, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+            let open = face(&b, &order(&b), |x| {
+                (x.min.z - 20.0).abs() < 1e-6 && (x.max.z - 20.0).abs() < 1e-6
+            });
+            let cone = PI * h / 3.0 * (foot * foot + foot * top + top * top);
+            let want = 40.0 * 40.0 * 20.0 + cone - 34.0 * 34.0 * 17.0;
+            let what = format!("boss {foot} at the foot, its seam along ({x}, {y})");
+            shells_to(&b, &[open], wall, want, &what);
+        }
+    }
+}
+
 /// solidcraft#31827: the pointed cone grown by t, its rim kept sharp, ends at its apex on the
 /// sphere of radius t about it. From 100 high the body was built without that rounding and
 /// too small by its volume (6.95 on the 50 x 110 cone). Closed form: the sharp cone with its
@@ -7356,6 +7401,32 @@ fn a_plate_with_round_corners_thickens_to_its_prism() {
             }
         }
     }
+}
+
+/// tangency-labs/solidcraft#32027: [`super::sheet_turns_sharply`] pairs an edge's uses as the
+/// construction does (a manifold edge has four uses: two faces, two sides each). What is left of
+/// the block: its top and a side meet at a right angle; the top alone, or the top and the bottom
+/// (no shared edge), turn nowhere.
+#[test]
+fn a_sheet_turns_sharply_where_two_faces_meet_at_an_angle() {
+    all_fixes();
+    let b = block();
+    let o = order(&b);
+    let at = |pick: fn(&Extent3d) -> bool| face(&b, &o, pick);
+    let top = top(&b, &o);
+    let bottom = at(|bx| bx.max().z.abs() < 1e-9);
+    let side = at(|bx| (bx.min().x - 30.0).abs() < 1e-9);
+    let all: Vec<usize> = (0..o.faces.len()).collect();
+    let keeping = |kept: &[usize]| {
+        let drop: Vec<usize> = all.iter().copied().filter(|i| !kept.contains(i)).collect();
+        crate::trim::remove_faces(&b, &o, &drop).unwrap()
+    };
+    assert!(super::sheet_turns_sharply(&keeping(&[top, side]), 1.0).unwrap());
+    assert!(!super::sheet_turns_sharply(&keeping(&[top]), 1.0).unwrap());
+    assert!(!super::sheet_turns_sharply(&keeping(&[top, bottom]), 1.0).unwrap());
+    // The closed block turns at every edge.
+    assert!(super::sheet_turns_sharply(&b, 1.0).unwrap());
+    assert_eq!(super::sheet_turns_sharply(&b, 0.0), Err(Error::Argument));
 }
 
 #[test]
@@ -18608,6 +18679,160 @@ fn issue_34111_g2_rounded_block_shell_past_curvature_builds_at_1_5() {
             );
         }
     }
+}
+
+/// The dumbbell plate of solidcore#3762: two 10 x 10 squares joined by a neck 4 long and 2
+/// wide, (0, 0) to (24, 10) in plan, 6 tall.
+fn dumbbell_plate() -> Body {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    let pts = [
+        [0.0, 0.0],
+        [10.0, 0.0],
+        [10.0, 4.0],
+        [14.0, 4.0],
+        [14.0, 0.0],
+        [24.0, 0.0],
+        [24.0, 10.0],
+        [14.0, 10.0],
+        [14.0, 6.0],
+        [10.0, 6.0],
+        [10.0, 10.0],
+        [0.0, 10.0],
+    ];
+    let curves: Vec<Curve> = (0..pts.len())
+        .map(|i| {
+            let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+            Curve::Line {
+                start: [a[0], a[1], 0.0],
+                end: [b[0], b[1], 0.0],
+            }
+        })
+        .collect();
+    extrude(
+        &curves,
+        [0.0, 0.0, 1.0],
+        6.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap()
+}
+
+/// solidcore#3762: [`dumbbell_plate`] shelled 1.5 inward, sharp, open at its top. The neck,
+/// 2 wide, is narrower than two walls: every point of it is within 1.5 of its sides, so it
+/// is left solid, and each head's pocket is its square moved in by 1.5, from 1.5 to 8.5 (and
+/// 15.5 to 22.5) across and from z = 1.5 up: the walls at the neck's mouth are the heads'
+/// faces x = 10 and x = 14 moved in, as if the neck were not there. V = 6 * 208 - 2 * 4.5 *
+/// 49 = 807. It was refused ("not a manifold solid"): the bottom's inset loop ran up
+/// x = 8.5 twice and the merge dropped the face.
+#[test]
+fn a_dumbbell_shelled_thicker_than_its_neck_fills_the_neck() {
+    all_fixes();
+    let b = dumbbell_plate();
+    let o = order(&b);
+    let top = face(&b, &o, |bx| {
+        (bx.min().z - 6.0).abs() < 1e-9 && (bx.max().z - 6.0).abs() < 1e-9
+    });
+    shell(&b, &o, &[top], -1.5).unwrap_or_else(|e| panic!("{e:?}"));
+    let v = 6.0 * 208.0 - 2.0 * 4.5 * 49.0;
+    assert!(rel(volume(&b), v) < 1e-9, "{} against {v}", volume(&b));
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+}
+
+/// solidcore#3762: [`dumbbell_plate`] shrunk 1.5, sharp. Its neck, 2 wide, holds no point 1.5
+/// from its sides, and each head shrinks to its square moved in by 1.5, the faces at the
+/// neck's mouth moved in with the rest of their heads' faces: two boxes 7 x 7 x 3, 294 in all.
+/// It was refused ("not a manifold solid"). Rounded, it still builds as before, the heads'
+/// insets bulging toward the neck past its mouth's corners.
+#[test]
+fn a_dumbbell_shrunk_past_its_neck_is_its_heads_shrunk() {
+    all_fixes();
+    let b = dumbbell_plate();
+    offset_solid(&b, -1.5, false).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(rel(volume(&b), 294.0) < 1e-9, "{} against 294", volume(&b));
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let rounded = dumbbell_plate();
+    offset_solid(&rounded, -1.5, true).unwrap();
+    assert!(volume(&rounded) > 294.0, "{}", volume(&rounded));
+}
+
+/// solidcore#3762 (review): [`dumbbell_plate`] with a hole of radius 1 through the first head
+/// at (5, 5), its top rim rounded 2, shrunk 1.5 sharp past its neck. The neck is cut out before
+/// the inset, and the copy cut keeps the faces' definitions, so the round is offset by its own
+/// definition, as a plain inset offsets it: it stays a round, of radius 2 - 1.5 = 0.5 on the
+/// hole grown to 2.5, not an offset of its net. The heads shrink as in
+/// [`a_dumbbell_shrunk_past_its_neck_is_its_heads_shrunk`] (294), less the hole, pi 2.5² 3,
+/// less the rim's round, by Pappus 2 pi (2.5 + c) 0.5² (1 - pi/4), the region's centroid c =
+/// 0.5 (10 - 3 pi) / (12 - 3 pi) out from the hole's wall.
+#[test]
+fn a_dumbbell_with_a_rounded_hole_shrunk_past_its_neck_keeps_the_round() {
+    use solidcore_record::brep::blend::{BlendDefinition, RadiusRecord};
+    all_fixes();
+    let plate = dumbbell_plate();
+    let hole = make_cylinder([5.0, 5.0, -1.0], 1.0, 8.0).unwrap();
+    let b = crate::boolean::boolean(plate, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let rim = edge_at(&b, [5.0, 6.0, 6.0]);
+    blend(&b, Blend::Round, &[rim], &[2.0], &[], Corners::Filled).unwrap();
+    offset_solid(&b, -1.5, false).unwrap_or_else(|e| panic!("{e:?}"));
+    let (a, rho) = (2.5, 0.5);
+    let c = rho * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+    let v = 294.0 - PI * a * a * 3.0 - 2.0 * PI * (a + c) * rho * rho * (1.0 - PI / 4.0);
+    assert!(rel(volume(&b), v) < 1e-9, "{} against {v}", volume(&b));
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let (record, _) = b.to_record().unwrap();
+    let mut radii = Vec::new();
+    for f in &record.faces {
+        let solidcore_record::brep::Surface::Blend { definition } = &f.surface else {
+            continue;
+        };
+        radii.push(match definition.as_ref() {
+            BlendDefinition::Procedural(d) => match &d.radius {
+                RadiusRecord::Constant { offsets } => offsets[0].abs(),
+                _ => continue,
+            },
+            BlendDefinition::ExactRound(d) => d.radius,
+            BlendDefinition::Offset(_) | BlendDefinition::BlendOffset(_) => continue,
+        });
+    }
+    assert_eq!(radii.len(), 1, "rounds kept as blends: {radii:?}");
+    assert!(
+        (radii[0] - 0.5).abs() < 1e-9,
+        "the round's radius {}",
+        radii[0]
+    );
+}
+
+/// solidcore#3762 (review): two 10 x 10 x 6 blocks 4 apart joined by a bar 2 x 2 across, a
+/// neck narrower than two walls of 1.5, shelled sharp and open at the first block's face the
+/// bar stands on (x = 10). That face's plane is a shoulder plane of the neck: cutting the bar
+/// out of the cavity's source would leave its mouth on that plane and open it too, so the neck
+/// is not cut out there (`consumed::regularize_with` keeps the openings from gaining area) and
+/// the shell is refused as it was, not built with the bar's mouth opened.
+#[test]
+fn a_bar_between_blocks_shelled_open_at_the_face_it_stands_on_keeps_its_refusal() {
+    all_fixes();
+    let a = make_box([0.0; 3], [10.0, 10.0, 6.0]).unwrap();
+    let b = make_box([14.0, 0.0, 0.0], [10.0, 10.0, 6.0]).unwrap();
+    let bar = make_box([10.0, 4.0, 2.0], [4.0, 2.0, 2.0]).unwrap();
+    let ab = crate::boolean::boolean(a, bar, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let body = crate::boolean::boolean(ab, b, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let o = order(&body);
+    let shoulder = face(&body, &o, |bx| {
+        (bx.min().x - 10.0).abs() < 1e-9 && (bx.max().x - 10.0).abs() < 1e-9
+    });
+    let before = body.to_smb(false).unwrap();
+    assert!(shell(&body, &o, &[shoulder], -1.5).is_err());
+    assert_eq!(body.to_smb(false).unwrap(), before);
 }
 
 /// The record indices of the 10 x 10 x 15 box's four vertical edges, in order.

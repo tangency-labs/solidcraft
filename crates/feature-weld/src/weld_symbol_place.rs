@@ -248,7 +248,8 @@ fn joint_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Option<
                 return Ok(None);
             };
             // (a pick its builder cannot read: the saved point, as for no plate found)
-            let other = crate::weld_build::groove_other_plate(settings, parts).ok().flatten().and_then(|(i, to)| parts.get(i).map(|&(_, pb)| (pb, to)));
+            let other =
+                crate::weld_build::groove_other_plate(settings, parts).ok().flatten().and_then(|(i, to)| parts.get(i).map(|&(_, pb)| (pb, to)));
             let Some((pb, to)) = other else {
                 return Ok(saved());
             };

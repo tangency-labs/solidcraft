@@ -98,7 +98,8 @@ fn frame_upper_times() {
     let model = file.model.or(file.stale).expect("the model has geometry");
     let names = body_names(&model.records, model.bodies.len());
     // brace 17, post 12, rails 9 and 10, then the members crossing the brace's bead
-    let parts: Vec<(&str, &Body)> = [17, 12, 9, 10, 15, 16, 18].iter().map(|&n| member(&names, &model.bodies, n).expect("a Test_Frame member")).collect();
+    let parts: Vec<(&str, &Body)> =
+        [17, 12, 9, 10, 15, 16, 18].iter().map(|&n| member(&names, &model.bodies, n).expect("a Test_Frame member")).collect();
     let roots = solidcraft_doc::weld_build::fillet_joint_roots(&parts, [80.5, -137.18, 420.0], 85.0);
     assert!(!roots.is_empty(), "no roots at the upper joint");
     let covers: Vec<Cover> = parts.iter().map(|p| Cover::new(p.1)).collect();
@@ -106,16 +107,30 @@ fn frame_upper_times() {
         // (A hollow that will not close is named by the other probe: here it only costs time.)
         let _ = cover.prepare();
     }
-    let others: Vec<Vec<&Cover>> = roots.iter().map(|r| covers.iter().enumerate().filter(|(k, _)| *k != r.rest && *k != r.below).map(|(_, c)| c).collect()).collect();
-    let joints: Vec<Joint> =
-        roots.iter().zip(&others).map(|(r, others)| Joint { wall: parts[r.rest].1, wall_face: r.wall, edge: r.edge, seat: parts[r.below].1, seat_face: r.support_face, others }).collect();
+    let others: Vec<Vec<&Cover>> =
+        roots.iter().map(|r| covers.iter().enumerate().filter(|(k, _)| *k != r.rest && *k != r.below).map(|(_, c)| c).collect()).collect();
+    let joints: Vec<Joint> = roots
+        .iter()
+        .zip(&others)
+        .map(|(r, others)| Joint {
+            wall: parts[r.rest].1,
+            wall_face: r.wall,
+            edge: r.edge,
+            seat: parts[r.below].1,
+            seat_face: r.support_face,
+            others,
+        })
+        .collect();
     let here = std::thread::available_parallelism().map_or(1, usize::from);
     let threads = here.min(THREADS);
     println!("TIME upper joint: {} roots on {} members; {here} threads here, {threads} used at once", roots.len(), parts.len());
     solidcraft_profile::set_enabled(true);
 
     let leg = |throat: f64| throat * SQRT_2;
-    let sizes = [("flat a3", Size { legs: [leg(3.0); 2], finish: Finish::Flat }), ("concave a3 h1", Size { legs: [leg(4.0); 2], finish: Finish::Concave { depth: 1.0 } })];
+    let sizes = [
+        ("flat a3", Size { legs: [leg(3.0); 2], finish: Finish::Flat }),
+        ("concave a3 h1", Size { legs: [leg(4.0); 2], finish: Finish::Concave { depth: 1.0 } }),
+    ];
     // What the kernel's sewing took for each bead, against its faces and its curves' pieces, and
     // each root's cuts: the kernel's price list.
     let (mut priced, mut sews): (Vec<[f64; 3]>, Vec<f64>) = (Vec::new(), Vec::new());
@@ -193,7 +208,8 @@ fn frame_upper_times() {
             let started = Instant::now();
             let sewn_at_once = solidcraft_kernel::map_on_threads(&queue, threads, |(_, j)| fillet_sewn(j, size));
             let shown_at_once = started.elapsed().as_secs_f64() * 1e3;
-            let waiting: Vec<(usize, &Sewn, &Joint<'_>)> = queue.iter().zip(&sewn_at_once).filter_map(|((i, j), s)| Some((*i, s.as_ref()?.as_ref().ok()?, *j))).collect();
+            let waiting: Vec<(usize, &Sewn, &Joint<'_>)> =
+                queue.iter().zip(&sewn_at_once).filter_map(|((i, j), s)| Some((*i, s.as_ref()?.as_ref().ok()?, *j))).collect();
             let started = Instant::now();
             let cut_at_once = solidcraft_kernel::map_on_threads(&waiting, threads, |(_, s, j)| s.trimmed(j.others));
             let cutting_at_once = started.elapsed().as_secs_f64() * 1e3;
@@ -225,7 +241,9 @@ fn frame_upper_times() {
             );
         }
         for (what, report) in [("sewing", &while_sewing), ("cutting", &while_cutting)] {
-            println!("TIME {label}, where the time went while {what}, one at a time (the kernel's own timers; self ms is a row's own time, less what it called):");
+            println!(
+                "TIME {label}, where the time went while {what}, one at a time (the kernel's own timers; self ms is a row's own time, less what it called):"
+            );
             for line in report.table(16).lines() {
                 println!("TIME     {line}");
             }

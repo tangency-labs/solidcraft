@@ -2720,8 +2720,7 @@ impl Body {
         let batch = (65_536 / self.face_count().max(1)).clamp(1, 2048);
         for (samples, flags) in points.chunks(batch).zip(found.chunks_mut(batch)) {
             let xyz: Vec<_> = samples.iter().map(|p| [p.x, p.y, p.z]).collect();
-            let distances = ops.face_distances_within(order, &xyz, reach)
-                .map_err(|e| KernelError::Failed(format!("faces near points: {e}")))?;
+            let distances = ops.face_distances_within(order, &xyz, reach).map_err(|e| KernelError::Failed(format!("faces near points: {e}")))?;
             for row in distances {
                 for (flag, distance) in flags.iter_mut().zip(row) {
                     *flag |= distance.is_some_and(|d| d <= reach);
