@@ -3,7 +3,7 @@
 //!
 //! - The box shows the bodies OK stores, as soon as they are known ([`sync`]): for a Join, the
 //!   body the profiles come from, and for an Extrude's Join To Object the bodies its sides run
-//!   to. A Cut or Intersect starts at All.
+//!   to. A new Extrude Cut or Join that would start at All leaves hidden bodies out.
 //! - A body picked or taken out by hand, or an edited feature's stored targets, are kept as
 //!   chosen. Cleared, the box says All: every body the feature meets, hidden or not, at each
 //!   rebuild (`all_bodies_touched`).
@@ -135,23 +135,26 @@ fn to_pick_body(s: &Session, d: &Dialog, pick: &Sel, second: bool) -> Option<Str
     }
 }
 
-/// The body the profiles come from: the body of the face picked, or of the face the profiles'
-/// sketch is on, while it is shown. None for a sketch on no body, and for a window whose feature
-/// is not made from profiles. A Loft's sections come from several sketches: the first that is on
-/// a body's face says which, as for `solid.loft`.
-fn profile_body(s: &Session, d: &Dialog) -> Option<String> {
+/// The body the profiles come from, even when hidden, and whether it came from a sketch.
+/// A Loft uses the first section on a body's face, as for `solid.loft`.
+fn profile_host(s: &Session, d: &Dialog) -> Option<(String, bool)> {
     if !from_profiles(&d.kind) {
         return None;
     }
     let items = &d.inputs.first()?.items;
     let picks = if matches!(d.kind, Kind::Loft { .. }) { items.as_slice() } else { items.get(..1)? };
-    let (body, from_sketch) = picks.iter().find_map(|pick| match pick {
+    picks.iter().find_map(|pick| match pick {
         Sel::Face { body, .. } => Some((body.clone(), false)),
         Sel::Profile { sketch, .. } | Sel::SketchCurve { sketch: Some(sketch), .. } => {
             solidcraft_engine::sketch_join_target(s, *sketch).map(|body| (body, true))
         }
         _ => None,
-    })?;
+    })
+}
+
+/// The profile's host while it can be joined.
+fn profile_body(s: &Session, d: &Dialog) -> Option<String> {
+    let (body, from_sketch) = profile_host(s, d)?;
     // A sketch's body may be in a component inside the active one, moved or turned: the command
     // joins it there (#32041), and [`solidcraft_engine::sketch_join_target`] has checked that.
     let inside = from_sketch && s.body_visible(&body) && s.model.state().body(&body).is_some_and(|b| !b.is_surface());
@@ -163,17 +166,28 @@ pub(crate) fn inside_body(s: &Session, d: &Dialog) -> Option<String> {
     profile_body(s, d).filter(|body| !solidcraft_engine::joinable_body(s, body))
 }
 
+fn visible_default(d: &Dialog) -> bool {
+    d.editing.is_none() && matches!(d.kind, Kind::Extrude { operation: crate::op_auto::CUT | crate::op_auto::JOIN, .. })
+}
+
+/// A Cut from a face can be confined to a nested part. Find the face even when hidden.
+fn shown_scope(s: &Session, d: &Dialog) -> Option<Vec<String>> {
+    if visible_default(d) && operation(&d.kind) == Some(crate::op_auto::CUT) {
+        let face = profile_host(s, d).map(|(body, _)| body);
+        return s.shown_extrude_cut_targets(face.as_deref());
+    }
+    solidcraft_engine::shown_scope(s)
+}
+
 /// The bodies Target Bodies fill in with ([`sync`]), and among them each side's To body
 /// ([`TO_PICKS`]).
 /// - Nothing picked to make the material from yet: none (All), until a face or profile says
 ///   which body.
 /// - A Join from a face or a sketch on a shown body's face: that body; an Extrude's Join To
 ///   Object adds the bodies its sides run to (#6424, #24929), each once.
-/// - Otherwise none: All, every body the feature meets, hidden or not. A Cut or Intersect from
-///   a sketch on a body's face goes through every body it meets, as it always did (T-6296): the
-///   face only says where the sketch is, not which bodies to cut. Hidden bodies get no rule of
-///   their own: visibility is no part of the design.
-fn default_targets(s: &Session, d: &Dialog, operation: usize) -> (Vec<String>, [Option<String>; 2]) {
+/// - A new Extrude Cut or Join otherwise starts with the visible bodies if any are hidden.
+///   OK stores the names, so showing a body later cannot add it to the feature.
+fn default_targets(s: &Session, d: &Dialog, key: &TargetsKey) -> (Vec<String>, [Option<String>; 2]) {
     if d.inputs.first().is_none_or(|i| i.items.is_empty()) {
         return (Vec::new(), [None, None]);
     }
@@ -182,7 +196,7 @@ fn default_targets(s: &Session, d: &Dialog, operation: usize) -> (Vec<String>, [
     if edited.is_some_and(|f| !f.participants.is_empty()) || d.extra.get("participants").and_then(Value::as_array).is_some_and(|p| !p.is_empty()) {
         return (Vec::new(), [None, None]);
     }
-    if operation == crate::op_auto::JOIN
+    if key.operation == crate::op_auto::JOIN
         && let Some(body) = profile_body(s, d)
     {
         let mut wanted = vec![body];
@@ -197,6 +211,11 @@ fn default_targets(s: &Session, d: &Dialog, operation: usize) -> (Vec<String>, [
             }
         }
         return (wanted, to);
+    }
+    if visible_default(d)
+        && let Some(shown) = &key.shown
+    {
+        return (shown.clone(), [None, None]);
     }
     (Vec::new(), [None, None])
 }
@@ -220,7 +239,8 @@ pub(crate) fn sync(s: &Session, d: &mut Dialog) {
     let picks = to_picks(d);
     let join = operation == crate::op_auto::JOIN;
     let auto = &mut d.auto_targets;
-    if items.is_empty() {
+    let has_features = d.inputs.get(at).is_some_and(|input| input.items.iter().any(|pick| matches!(pick, Sel::Feature { .. })));
+    if items.is_empty() && !has_features {
         // Cleared (or stored empty): All, and the window puts nothing back in.
         if auto.by_hand || !auto.added.is_empty() {
             auto.cleared = true;
@@ -232,7 +252,7 @@ pub(crate) fn sync(s: &Session, d: &mut Dialog) {
             auto.key = None;
             return;
         }
-    } else if !auto.by_hand && items != auto.added {
+    } else if !auto.by_hand && (has_features || items != auto.added) {
         auto.by_hand = true;
         auto.cleared = false;
         auto.to_key = picks.clone().map(|pick| Some((pick, join)));
@@ -242,13 +262,13 @@ pub(crate) fn sync(s: &Session, d: &mut Dialog) {
             operation,
             profiles: d.inputs.first().map(|i| i.items.clone()).unwrap_or_default(),
             to: join_to_picks(d),
-            shown: solidcraft_engine::shown_scope(s),
+            shown: shown_scope(s, d),
             revision: s.revision,
         };
         if d.auto_targets.key.as_ref() == Some(&key) && items == d.auto_targets.added {
             return;
         }
-        let (wanted, to) = default_targets(s, d, operation);
+        let (wanted, to) = default_targets(s, d, &key);
         if let Some(input) = d.inputs.get_mut(at) {
             input.items = wanted.iter().map(|name| Sel::Body { name: name.clone() }).collect();
         }
@@ -315,10 +335,31 @@ pub(crate) fn sync(s: &Session, d: &mut Dialog) {
     }
 }
 
-/// What an empty Target Bodies says instead of Select: All, every body the feature meets, at
-/// each rebuild. `None` for any other input.
+/// An empty automatic selection must never turn into All when the last visible body is hidden.
+fn no_visible_target(d: &Dialog) -> bool {
+    visible_default(d)
+        && input(d).is_some_and(|i| i.items.is_empty())
+        && d.auto_targets.key.as_ref().and_then(|k| k.shown.as_ref()).is_some_and(Vec::is_empty)
+}
+
+/// Preview and OK may run in the same frame as an operation change, before the next sync.
+/// Reuse the window's selection when it has already been filled for this operation.
+pub(crate) fn prepare_extrude(s: &Session, d: &mut Dialog) -> Result<(), String> {
+    if visible_default(d) {
+        if !d.auto_targets.by_hand && !d.auto_targets.cleared && d.auto_targets.key.as_ref().map(|k| k.operation) != operation(&d.kind) {
+            sync(s, d);
+        }
+        if no_visible_target(d) {
+            return Err(tr!("dialog.no_shown_body_show_one").to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// What an empty Target Bodies says instead of Select. `None` for any other input.
 pub(crate) fn empty_prompt(d: &Dialog, inp: &SelInput) -> Option<&'static str> {
-    (inp.label == TARGETS && operation(&d.kind).is_some()).then(|| tr!("dialog.targets_all"))
+    (inp.label == TARGETS && operation(&d.kind).is_some())
+        .then(|| if no_visible_target(d) { tr!("dialog.no_shown_body_show_one") } else { tr!("dialog.targets_all") })
 }
 
 /// Whether Target Bodies hold bodies chosen by hand, not what the window put there by itself
