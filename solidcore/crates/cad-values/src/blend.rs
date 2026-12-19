@@ -350,6 +350,11 @@ pub struct BlendDefinitionRecord {
     /// A chamfer's sizes (order 0): what its offsets were asked as.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chamfer: Option<ChamferRecord>,
+    /// With a law: the section is the circle about the ball's centre in the plane square to
+    /// the leader (a round square to its edge), not the circle the balls' envelope touches the
+    /// ball along. Absent: the rolling ball's (a reader from before reads it so).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub square_to_edge: bool,
 }
 
 /// A procedural blend: its definition S and its certified net B. A face's blend keeps its net as

@@ -981,6 +981,7 @@ mod native_ray {
                 bound: 0.2,
                 map: ParameterMapRecord { a: [0.0; 2], b: [1.0; 2], swapped: false },
                 chamfer: None,
+                square_to_edge: false,
             }))),
         };
         context.faces[0].nurbs = Some(Surface::Spline {

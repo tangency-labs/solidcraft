@@ -649,7 +649,8 @@ fn recertify_in_frame(
         n,
         thumbweight: d.thumbweight,
         equal_area,
-        law: d.law.is_some(),
+        // (a round square to its edge: the circle about the ball's centre, no touch circle)
+        law: d.law.is_some() && !d.square_to_edge,
     };
     let ld = net_form.width();
     let [s0, s1] = pb.supports();
@@ -658,7 +659,7 @@ fn recertify_in_frame(
     let any_defs = defs.faces.iter().any(Option::is_some);
     let face_n = [&n0, &n1];
     let leader_n = NurbsCurve::of(&d.leader)?;
-    let law = section_law(d.law.as_ref(), d.chamfer, d.shared)?;
+    let law = section_law(d.law.as_ref(), d.chamfer, d.shared, !d.square_to_edge)?;
 
     // the stations: the seeds' knots
     let [seed0, seed1] = &d.seeds;
@@ -1166,14 +1167,15 @@ fn spans_of_definition(
         n,
         thumbweight: d.thumbweight,
         equal_area,
-        law: d.law.is_some(),
+        // (a round square to its edge: the circle about the ball's centre, no touch circle)
+        law: d.law.is_some() && !d.square_to_edge,
     };
     let ld = net_form.width();
     let faces = pb.supports();
     let ([n0, n1], mut defs) = certificate_faces(k, faces, n, d.law.is_some())?;
     let any_defs = defs.faces.iter().any(Option::is_some);
     let leader_n = NurbsCurve::of(&d.leader)?;
-    let law = section_law(d.law.as_ref(), d.chamfer, d.shared)?;
+    let law = section_law(d.law.as_ref(), d.chamfer, d.shared, !d.square_to_edge)?;
     let [seed0, seed1] = &d.seeds;
     let sigma = seed0.knots(None)?.0;
     if seed1.knots(None)?.0 != sigma || sigma.len() < 2 {

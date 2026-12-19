@@ -34,7 +34,9 @@ use common::*;
 
 use std::f64::consts::PI;
 
+use solidcore::kernel::Kernel;
 use solidcore::math::det;
+use solidcore::surface::surface::SurfaceKind;
 use solidcore::Vec3;
 use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
 use solidcore_ops::{
@@ -56,6 +58,8 @@ struct Case {
     base: f64,
     concave: bool,
     bench: f64,
+    /// The two faces' outward unit normals at the edge.
+    normals: [[f64; 3]; 2],
 }
 
 fn cube() -> Body {
@@ -124,6 +128,7 @@ fn cases() -> [Case; 4] {
             base: 1000.0,
             concave: false,
             bench: 994.992_623_812_6,
+            normals: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
         },
         Case {
             name: "variable-radius-to-a-point",
@@ -136,6 +141,7 @@ fn cases() -> [Case; 4] {
             base: 1000.0,
             concave: false,
             bench: 997.138_642_178_6,
+            normals: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
         },
         Case {
             name: "variable-radius-concave-edge",
@@ -148,6 +154,7 @@ fn cases() -> [Case; 4] {
             base: 1280.0,
             concave: true,
             bench: 1_289.299_412_919_4,
+            normals: [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0]],
         },
         Case {
             name: "variable-radius-obtuse-edge",
@@ -160,6 +167,10 @@ fn cases() -> [Case; 4] {
             base: 540.0 * 1.732_050_807_568_877_2,
             concave: false,
             bench: 931.544_831_535_8,
+            normals: [
+                [0.866_025_403_784_438_6, 0.5, 0.0],
+                [0.866_025_403_784_438_6, -0.5, 0.0],
+            ],
         },
     ]
 }
@@ -393,4 +404,206 @@ fn both_rounds_build_every_time_timed() {
             c.name, times[0][3], times[1][3]
         );
     }
+}
+
+/// The blend faces of `b` read back through `read` (its `.smb` bytes, or its record), each
+/// as whether its definition is square to its edge and the bound its net is proved within
+/// afresh ([`ProceduralBlend::recertify`]).
+fn definitions(k: &Kernel, brep: &solidcore::Brep) -> Vec<(bool, f64)> {
+    brep.face_list()
+        .iter()
+        .filter_map(|&f| {
+            let surface = brep.face(f).unwrap().surface.as_ref()?;
+            let SurfaceKind::ProceduralBlend(pb) = surface.kind() else {
+                return None;
+            };
+            Some((pb.is_square_to_edge(), pb.recertify(k).unwrap()))
+        })
+        .collect()
+}
+
+/// The faces of `brep` that are neither planes nor its blends by their definitions: a round's
+/// closed form (or a skin).
+fn other_faces(brep: &solidcore::Brep) -> Vec<solidcore::FaceId> {
+    brep.face_list()
+        .iter()
+        .copied()
+        .filter(|&f| {
+            brep.face(f).unwrap().surface.as_ref().is_some_and(|s| {
+                !matches!(
+                    s.kind(),
+                    SurfaceKind::Plane(_) | SurfaceKind::ProceduralBlend(_)
+                )
+            })
+        })
+        .collect()
+}
+
+/// A round square to its edge is proved: each of its faces is a blend by its definition (the
+/// circle about the ball's centre square to the edge), whose net is proved within its bound
+/// afresh after the body is read back from its `.smb` bytes and from its record, both of
+/// which keep that it is square to its edge; or, between two planes along a straight edge
+/// where no definition is made (the round to a point, whose rails meet at its end), its
+/// closed form, which is exact: every point of the face's surface over its whole domain is
+/// on the circle of the law's radius `r(s)` about `E(s) + r K` in the plane square to the
+/// edge at `s` (`K` the centre's offset at radius 1, as far from both planes; `|r|`, the law
+/// continued past the edge's ends), to 1e-8 (a thousandth of the edge's tolerance). The rolling ball's blends keep the touch circle's
+/// definition.
+#[test]
+fn a_round_square_to_its_edge_is_its_definition_or_its_closed_form() {
+    all_fixes();
+    for c in cases() {
+        for section in [RoundSection::SquareToEdge, RoundSection::RollingBall] {
+            let (b, _) = rounded(&c, section);
+            let square = section == RoundSection::SquareToEdge;
+            let (k, brep) = kernel_copy(&b);
+            let smb = definitions(&k, &brep);
+            for (is_square, bound) in &smb {
+                assert_eq!(*is_square, square, "{} {section:?}", c.name);
+                assert!(
+                    *bound > 0.0 && bound.is_finite(),
+                    "{} {section:?}: {bound}",
+                    c.name
+                );
+            }
+            let (record, _) = b.to_record().unwrap();
+            let mut k2 = Kernel {
+                fixes: solidcore::kernel::UpstreamFixes::all(),
+                ..Kernel::default()
+            };
+            let (made, _) = solidcore_convert::brep::to_kernel(&mut k2, &record, true).unwrap();
+            let read = definitions(&k2, &made);
+            assert_eq!(read.len(), smb.len(), "{} {section:?}", c.name);
+            assert!(
+                read.iter().all(|(s, _)| *s == square),
+                "{} {section:?}",
+                c.name
+            );
+            let others = other_faces(&brep);
+            eprintln!(
+                "{} {section:?}: {} by definition, {} other",
+                c.name,
+                smb.len(),
+                others.len()
+            );
+            if !square {
+                continue;
+            }
+            assert!(
+                !smb.is_empty() || !others.is_empty(),
+                "{}: no round face",
+                c.name
+            );
+            let [r0, r1] = c.r;
+            let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+            let along = (v(c.at) - v(c.start)) / (v(c.at) - v(c.start)).length();
+            let start = v(c.start);
+            let [n0, n1] = c.normals.map(v);
+            // the centre at radius 1 from the edge: as far from both planes, inside the
+            // material (a concave edge: beyond both faces)
+            let k_dir = (n0 + n1) * ((if c.concave { 1.0 } else { -1.0 }) / (1.0 + n0.dot(n1)));
+            for f in others {
+                let surface = brep.face(f).unwrap().surface.clone().unwrap();
+                let dom = surface.natural_uv_domain_with_nurb(&k).unwrap();
+                let mut worst: f64 = 0.0;
+                for i in 0..=10 {
+                    for j in 0..=10 {
+                        let uv = solidcore::Point2::new(
+                            dom.min().x + (dom.max().x - dom.min().x) * f64::from(i) / 10.0,
+                            dom.min().y + (dom.max().y - dom.min().y) * f64::from(j) / 10.0,
+                        );
+                        let p = surface.evaluate_point(&k, uv).unwrap();
+                        let s = (p - start).dot(along);
+                        let r = r0 + (r1 - r0) * s / c.length;
+                        let centre = start + along * s + k_dir * r;
+                        let off = ((p - centre).length() - r.abs()).abs();
+                        worst = worst.max(off);
+                    }
+                }
+                assert!(
+                    worst < 1e-8,
+                    "{}: closed form {worst} off its circles",
+                    c.name
+                );
+            }
+        }
+    }
+}
+
+/// The radius at `u` of the clamped B-spline law of degree `p` with `knots` and `radii`
+/// (de Boor).
+fn law_at(p: usize, knots: &[f64], radii: &[f64], u: f64) -> f64 {
+    let n = radii.len();
+    let span = (p..n)
+        .rev()
+        .find(|&i| knots[i] <= u)
+        .unwrap_or(p)
+        .min(n - 1);
+    let mut d: Vec<f64> = (0..=p).map(|j| radii[span - p + j]).collect();
+    for r in 1..=p {
+        for j in (r..=p).rev() {
+            let i = span - p + j;
+            let a = (u - knots[i]) / (knots[i + p + 1 - r] - knots[i]);
+            d[j] = (1.0 - a) * d[j - 1] + a * d[j];
+        }
+    }
+    d[p]
+}
+
+/// A law that climbs from 1 to 4 within a millimetre along the 30 mm top front edge of a
+/// 30 x 20 x 10 block: its rolling balls fold over one another, so the rolling ball is refused
+/// (as `blend_tests.rs`' union-of-balls test has it). Square to the edge the round's sections
+/// lie in parallel planes, which never fold whatever the law does: it builds, one valid solid
+/// whose removed volume is `(1 - pi / 4) * integral of r^2 dx` (each section the corner's
+/// circle of radius r), the integral by 64-point composite Gauss-Legendre over each of the
+/// law's spans (exact for the cubic's square to rounding), within 1e-7 relative.
+#[test]
+fn a_round_square_to_its_edge_takes_a_law_the_balls_fold_on() {
+    all_fixes();
+    let block = || make_box([0.0; 3], [30.0, 20.0, 10.0]).unwrap();
+    let (at, start) = ([15.0, 0.0, 10.0], [0.0, 0.0, 10.0]);
+    let knots = [0.0, 0.0, 0.0, 0.0, 0.02, 0.04, 1.0, 1.0, 1.0, 1.0];
+    let radii = [1.0, 1.0, 4.0, 4.0, 4.0, 4.0];
+    let b = block();
+    let e = edge_at(&b, at);
+    let rolling =
+        fillet_variable_from_section(&b, e, start, 3, &knots, &radii, RoundSection::RollingBall);
+    assert!(
+        rolling.is_err(),
+        "the rolling ball's balls fold: {rolling:?}"
+    );
+    let b = block();
+    let e = edge_at(&b, at);
+    fillet_variable_from_section(&b, e, start, 3, &knots, &radii, RoundSection::SquareToEdge)
+        .unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    // Gauss-Legendre, 8 points on [-1, 1], over 8 pieces of each span
+    let gl: [(f64, f64); 8] = [
+        (-0.960_289_856_497_536_3, 0.101_228_536_290_376_3),
+        (-0.796_666_477_413_626_7, 0.222_381_034_453_374_5),
+        (-0.525_532_409_916_329, 0.313_706_645_877_887_3),
+        (-0.183_434_642_495_649_8, 0.362_683_783_378_362),
+        (0.183_434_642_495_649_8, 0.362_683_783_378_362),
+        (0.525_532_409_916_329, 0.313_706_645_877_887_3),
+        (0.796_666_477_413_626_7, 0.222_381_034_453_374_5),
+        (0.960_289_856_497_536_3, 0.101_228_536_290_376_3),
+    ];
+    let mut integral = 0.0;
+    for span in [(0.0, 0.02), (0.02, 0.04), (0.04, 1.0)] {
+        for piece in 0..8 {
+            let (a, b) = (
+                span.0 + (span.1 - span.0) * f64::from(piece) / 8.0,
+                span.0 + (span.1 - span.0) * f64::from(piece + 1) / 8.0,
+            );
+            for (x, w) in gl {
+                let u = 0.5 * (a + b) + 0.5 * (b - a) * x;
+                let r = law_at(3, &knots, &radii, u);
+                integral += w * 0.5 * (b - a) * 30.0 * r * r;
+            }
+        }
+    }
+    let want = 6000.0 - (1.0 - PI / 4.0) * integral;
+    let v = volume(&b);
+    eprintln!("steep law square to edge: {v:.10} against {want:.10}");
+    assert!(rel(v, want) < 1e-7, "{v} against {want}");
 }

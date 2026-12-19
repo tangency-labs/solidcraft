@@ -3176,18 +3176,20 @@ impl CircularCrossSectionFsg {
     ) -> Result<(BSplineSurface, Option<LawCornerPieces>)> {
         use crate::nurbs::b_spline_curve_n_lib::TrimMode;
         use crate::nurbs::b_spline_surface::SurfParamType;
-        // (a round square to its edge: its sections are the circles in the stations' planes)
-        let ball_radius_varies = matches!(
+        // the solvers whose ball's radius varies: each piece by its definition where it is one
+        // (a round square to its edge, not the fork's, must be: below)
+        let defines = matches!(
             solver_type,
             FilletSolverType::VariableRadius | FilletSolverType::ConstDist
-        ) && !definition.as_ref().is_some_and(|d| d.ball.square_to_edge());
+        );
+        let square = definition.as_ref().is_some_and(|d| d.ball.square_to_edge());
         let ivl = rail1.natural_interval();
         let mut ends = vec![ivl.min()];
         ends.extend_from_slice(corners);
         ends.push(ivl.max());
         let mut definition = definition;
         let defined = match definition.as_mut() {
-            Some(d) if ball_radius_varies => self.piece_definitions(
+            Some(d) if defines => self.piece_definitions(
                 k,
                 approx_tol_3d,
                 solver_type,
@@ -3218,6 +3220,13 @@ impl CircularCrossSectionFsg {
                         scale_to_joint(j, &mut net)?;
                     }
                     (net, surface.clone())
+                } else if square {
+                    // (not the fork's: a round square to its edge holds its definition piece
+                    // by piece; a piece without one would be an unproved skin, so refused)
+                    return Err(SolidError::surface(
+                        OP_PIECEWISE,
+                        crate::error::surface::SurfaceFailure::NetNotCertified,
+                    ));
                 } else {
                     let mut trimmed = [center_line.copy(), rail1.copy(), rail2.copy()];
                     for curve in &mut trimmed {
@@ -3228,7 +3237,7 @@ impl CircularCrossSectionFsg {
                     let skin = self.create_surface_of_sections(
                         k,
                         approx_tol_3d,
-                        ball_radius_varies,
+                        defines,
                         &mut cl,
                         &mut r1,
                         &mut r2,
@@ -3236,7 +3245,7 @@ impl CircularCrossSectionFsg {
                     let piece = Surface::from(skin.copy());
                     (skin, piece)
                 };
-            if ball_radius_varies {
+            if defines {
                 pieces.push(piece);
             }
             // join the piece on at its u-min side; no knot removal there, the surface turns
@@ -3244,13 +3253,13 @@ impl CircularCrossSectionFsg {
                 None => net,
                 Some(j) => j.join_surface(&mut net, SurfParamType::U, 0.0)?,
             };
-            if ball_radius_varies {
+            if defines {
                 joined_ends.push(next.natural_uv_domain().max().x);
             }
             joined = Some(next);
         }
         let joined = joined.ok_or_else(|| defect(OP_PIECEWISE, PIECES_JOINED))?;
-        let kept = if ball_radius_varies {
+        let kept = if defines {
             Some(LawCornerPieces::classify(
                 k,
                 center_line,
@@ -3619,11 +3628,6 @@ impl CircularCrossSectionFsg {
             corner_angle, fillet_curve_corners,
         };
         use crate::surface::surface::SurfaceKind;
-        // (not upstream: the definition is the rolling ball's; a round square to its edge
-        // is the skin of its stations' circles)
-        if ball.square_to_edge() {
-            return Ok(None);
-        }
         let [rail1, rail2] = rails;
         let corners =
             fillet_curve_corners(center_line, rail1, rail2, corner_angle(ball.ang_tol_rad))?;
@@ -3946,6 +3950,9 @@ impl CircularCrossSectionFsg {
                 law,
                 points: kept,
                 range: *range,
+                // (not the fork's: a round square to its edge is the circle about the ball's
+                // centre square to the edge, not the touch circle)
+                touch: !ball.square_to_edge(),
             });
         gn.build_given_ball(
             k,

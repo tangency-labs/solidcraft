@@ -428,6 +428,10 @@ pub enum GnLaw<'a> {
         curve: &'a BSplineCurve,
         /// The curve's NURBS data.
         n: NurbsCurve,
+        /// The section is the circle along which the balls' envelope touches the ball (the
+        /// fork's); `false` (not the fork's): the circle about the ball's centre square to the
+        /// leader, a round square to its edge.
+        touch: bool,
     },
     /// The setbacks along faces 0 and 1 (equal, or two that differ: T-7073) measured at the
     /// wedge of the two current feet.
@@ -444,9 +448,20 @@ impl<'a> GnLaw<'a> {
     ///
     /// Those of [`NurbsCurve::of`].
     pub fn of(curve: &'a BSplineCurve) -> Result<Self> {
+        Self::of_section(curve, true)
+    }
+
+    /// [`GnLaw::of`] with its section: the touch circle (`touch`, the fork's), or the circle
+    /// about the ball's centre square to the leader (a round square to its edge).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`NurbsCurve::of`].
+    pub fn of_section(curve: &'a BSplineCurve, touch: bool) -> Result<Self> {
         Ok(Self::Curve {
             curve,
             n: NurbsCurve::of(curve)?,
+            touch,
         })
     }
 
@@ -4683,7 +4698,7 @@ pub fn gn_certify_span_reusing(
             *oq = a.v.a.get(q).map_or(f64::NAN, |c| c.at(0, 0));
         }
     }
-    let touch = matches!(law, Some(GnLaw::Curve { .. }));
+    let touch = matches!(law, Some(GnLaw::Curve { touch: true, .. }));
     let ctx = LevelCtx {
         h,
         l_jets,
