@@ -2032,6 +2032,27 @@ impl Local {
         } else {
             1.0
         };
+        // How far that rho is from the rows' largest ratio itself (module docs): one division's
+        // rounding, read off the fused remainder `w_(n-1) - rho w_n` (exact, a division's
+        // residual) of each row whose ratio rounds to it, the largest ratio among them; 0
+        // where those divide exactly (and on polynomial rows). Each leg coordinate is off its
+        // construction's by this times `|H_n|` besides its own rounding.
+        #[allow(clippy::float_cmp)] // the same division as rho's, not a tolerance
+        let rho_off = if self.rational {
+            ends.iter()
+                .filter(|(pn, pn1)| pn1[3] / pn[3] == rho)
+                .map(|(pn, pn1)| {
+                    let off = ((-rho).mul_add(pn[3], pn1[3]) / pn[3]).abs() * (1.0 + gamma(1));
+                    if off.is_finite() {
+                        off
+                    } else {
+                        gamma(1) * rho.abs()
+                    }
+                })
+                .fold(0.0_f64, f64::max)
+        } else {
+            0.0
+        };
         let (mut err, mut err_w, mut ext) = (0.0_f64, 0.0_f64, Vec::new());
         for (pn, pn1) in ends {
             let leg = lin(rho, pn, -1.0, pn1);
@@ -2057,12 +2078,15 @@ impl Local {
             // a short rational arc far from the origin (a 1e-4 round at 17000, ruled 2970:
             // `p e / h` about 4e7) to `gamma_6` of the part's size times that, a bound of
             // 4.9e-3 against the distance's 3e-3 allowance; its own rounding bounds it by
-            // 2.4e-4 (#30027)
+            // 2.4e-4 (#30027). The rounding of rho itself (`rho_off`) is carried out the same
+            // way; the terms' bound holds it already (`rho_off <= gamma_1 rho`).
             let coordinate = |((pj, p1j), lj): ((&f64, &f64), &f64)| {
                 let terms = gamma(6) * (pj.abs() + c * pf * (rho.abs() * pj.abs() + p1j.abs()));
                 leg_rounding(rho, *pj, *p1j, *lj).map_or(terms, |r| {
+                    let leg = r + rho_off * pj.abs();
                     terms.min(
-                        c * pf * r * (1.0 + gamma(3)) + gamma(6) * (pj.abs() + c * pf * lj.abs()),
+                        c * pf * leg * (1.0 + gamma(3))
+                            + gamma(6) * (pj.abs() + c * pf * lj.abs()),
                     )
                 })
             };
