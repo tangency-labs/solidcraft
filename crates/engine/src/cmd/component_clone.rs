@@ -1740,6 +1740,7 @@ fn build_to(
                     | L::Body { body }
                     | L::Vertex { body, .. }
                     | L::Iso { body, .. }
+                    | L::Helix { body, .. }
                     | L::Spun { body, .. } => {
                         if !bodies.contains_key(body) {
                             notices.push(format!("{} retains external linked body {body}", feature.name));

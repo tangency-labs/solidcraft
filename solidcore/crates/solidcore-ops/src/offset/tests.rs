@@ -8,6 +8,7 @@ use solidcore::geom::vector3d::Point3;
 use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::{edge_closest_point, face_bounding_box};
 
+use super::{local_events, Decided, EventKind, LocalEvents, Unclassified};
 use super::{
     offset_faces, offset_faces_with, offset_sheet, offset_sheet_with, offset_solid, shell,
     shell_with, thicken, thicken_closed, transform_face, transform_face_with, Motion,
@@ -1511,6 +1512,51 @@ fn a_block_with_a_tall_pointed_cone_on_it_shells_to_its_closed_form() {
         let cavity = (400.0 - 2.0 * t).powi(2) * (160.0 - 2.0 * t) + cone(height);
         let want = 400.0 * 400.0 * 160.0 + cone(h) - cavity;
         shells_to(&b, &[], t, want, "cone on a block");
+    }
+}
+
+/// solidcraft#32439: a 40 x 40 x 20 plate with a small cone boss on it, 3 high, shelled 3 with
+/// the plate's top open. The boss is as high as the wall is thick, so its top's inset lies on
+/// the open top's plane and the boss stays solid: the cavity is the plate's alone,
+/// 34 x 34 x 17. The inset and the open face's copy both close the cavity there, but they read
+/// as opposite sheets and their common ring was cancelled, so only the tip of the cone's inset
+/// above the plane was removed. Whether the two normals are exactly opposite is rounding, so
+/// the plate was hollowed or not by where the boss's seam lies: with the profile in the xz
+/// plane it was, in the yz plane it was not for five of these seven sizes.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_plate_with_a_cone_boss_as_high_as_the_wall_is_hollowed() {
+    use crate::sweep::{revolve, Curve};
+    all_fixes();
+    let (wall, h) = (3.0_f64, 3.0_f64);
+    for (x, y) in [(1.0, 0.0), (0.0, 1.0)] {
+        for foot in [3.2_f64, 3.3, 3.4, 3.5, 3.6, 3.7, 3.8] {
+            let top = foot - 1.0;
+            let at = |r: f64, z: f64| [r * x, r * y, z];
+            let corners = [
+                at(0.0, 20.0),
+                at(foot, 20.0),
+                at(top, 20.0 + h),
+                at(0.0, 20.0 + h),
+            ];
+            let profile: Vec<Curve> = corners
+                .iter()
+                .zip(corners.iter().cycle().skip(1))
+                .map(|(&start, &end)| Curve::Line { start, end })
+                .collect();
+            let boss = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
+            let plate = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap();
+            let b = crate::boolean::boolean(plate, boss, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+            let open = face(&b, &order(&b), |x| {
+                (x.min.z - 20.0).abs() < 1e-6 && (x.max.z - 20.0).abs() < 1e-6
+            });
+            let cone = PI * h / 3.0 * (foot * foot + foot * top + top * top);
+            let want = 40.0 * 40.0 * 20.0 + cone - 34.0 * 34.0 * 17.0;
+            let what = format!("boss {foot} at the foot, its seam along ({x}, {y})");
+            shells_to(&b, &[open], wall, want, &what);
+        }
     }
 }
 
@@ -7355,6 +7401,32 @@ fn a_plate_with_round_corners_thickens_to_its_prism() {
             }
         }
     }
+}
+
+/// tangency-labs/solidcraft#32027: [`super::sheet_turns_sharply`] pairs an edge's uses as the
+/// construction does (a manifold edge has four uses: two faces, two sides each). What is left of
+/// the block: its top and a side meet at a right angle; the top alone, or the top and the bottom
+/// (no shared edge), turn nowhere.
+#[test]
+fn a_sheet_turns_sharply_where_two_faces_meet_at_an_angle() {
+    all_fixes();
+    let b = block();
+    let o = order(&b);
+    let at = |pick: fn(&Extent3d) -> bool| face(&b, &o, pick);
+    let top = top(&b, &o);
+    let bottom = at(|bx| bx.max().z.abs() < 1e-9);
+    let side = at(|bx| (bx.min().x - 30.0).abs() < 1e-9);
+    let all: Vec<usize> = (0..o.faces.len()).collect();
+    let keeping = |kept: &[usize]| {
+        let drop: Vec<usize> = all.iter().copied().filter(|i| !kept.contains(i)).collect();
+        crate::trim::remove_faces(&b, &o, &drop).unwrap()
+    };
+    assert!(super::sheet_turns_sharply(&keeping(&[top, side]), 1.0).unwrap());
+    assert!(!super::sheet_turns_sharply(&keeping(&[top]), 1.0).unwrap());
+    assert!(!super::sheet_turns_sharply(&keeping(&[top, bottom]), 1.0).unwrap());
+    // The closed block turns at every edge.
+    assert!(super::sheet_turns_sharply(&b, 1.0).unwrap());
+    assert_eq!(super::sheet_turns_sharply(&b, 0.0), Err(Error::Argument));
 }
 
 #[test]
@@ -18607,4 +18679,208 @@ fn issue_34111_g2_rounded_block_shell_past_curvature_builds_at_1_5() {
             );
         }
     }
+}
+
+/// The record indices of the 10 x 10 x 15 box's four vertical edges, in order.
+fn vertical_edges(b: &Body, o: &Order) -> Vec<usize> {
+    use solidcore::topology::{edge, vertex};
+    let brep = b.lock();
+    (0..o.edges.len())
+        .filter(|&i| {
+            let ends = edge::vertices(&brep, o.edges[i], None).unwrap();
+            let [Some(v), Some(w)] = ends[..] else {
+                return false;
+            };
+            let (p, q) = (
+                vertex::point(&brep, v).unwrap(),
+                vertex::point(&brep, w).unwrap(),
+            );
+            p.x == q.x && p.y == q.y
+        })
+        .collect()
+}
+
+fn tall_box() -> Body {
+    make_box([0.0; 3], [10.0, 10.0, 15.0]).unwrap()
+}
+
+/// The tall box's top, `z = 15`, by its record index.
+fn tall_top(b: &Body, order: &Order) -> usize {
+    face(b, order, |bx| bx.min().z == 15.0 && bx.max().z == 15.0)
+}
+
+fn lift(dz: f64) -> Motion {
+    Motion {
+        translate: [0.0, 0.0, dz],
+        origin: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        angle: 0.0,
+    }
+}
+
+/// The top of the 15 mm box moved down 20 mm passes its bottom three quarters of the way: the
+/// four vertical edges shrink to points there, named by their record indices.
+#[test]
+fn local_events_names_the_box_side_edges_by_record_index() {
+    let b = tall_box();
+    let o = order(&b);
+    let roof = tall_top(&b, &o);
+    let found = local_events(&b, &o, &[roof], lift(-20.0)).unwrap();
+    let mut edges: Vec<usize> = found
+        .events
+        .iter()
+        .filter_map(|e| match e.kind {
+            EventKind::EdgeVanishes { edge } => Some(edge),
+            _ => None,
+        })
+        .collect();
+    edges.sort_unstable();
+    assert_eq!(edges, vertical_edges(&b, &o));
+    // each side loses both its vertical edges there: its top and bottom edges meet
+    let mut sides: Vec<usize> = found
+        .events
+        .iter()
+        .filter_map(|e| match e.kind {
+            EventKind::FaceToEdge { face } => Some(face),
+            _ => None,
+        })
+        .collect();
+    sides.sort_unstable();
+    let mut want: Vec<usize> = (0..o.faces.len())
+        .filter(|&f| f != roof && f != face(&b, &o, |bx| bx.max().z == 0.0))
+        .collect();
+    want.sort_unstable();
+    assert_eq!(sides, want, "{found:?}");
+    assert_eq!(found.events.len(), 8, "{found:?}");
+    for e in &found.events {
+        assert!(
+            e.t[0] <= 0.75 && 0.75 <= e.t[1] && e.t[1] - e.t[0] <= 1e-12,
+            "{e:?}"
+        );
+        assert_eq!(e.decided, Decided::Exact);
+    }
+    assert!(found.unclassified.is_empty(), "{found:?}");
+    // the query only reads
+    assert_eq!(b.counts().unwrap(), [6, 12, 8]);
+}
+
+/// A motion that is not finite, a turn with no axis, or a face past the record is refused; a
+/// huge but finite move is answered (the top reaches the bottom 15 / 1e308 of the way; the
+/// enclosure's floor near zero is wider than that, and still holds it).
+#[test]
+fn local_events_refuses_hostile_motion() {
+    let b = tall_box();
+    let o = order(&b);
+    let roof = tall_top(&b, &o);
+    let refused = |faces: &[usize], m: Motion| {
+        assert!(
+            matches!(local_events(&b, &o, faces, m), Err(Error::Argument)),
+            "{m:?}"
+        );
+    };
+    refused(&[roof], lift(f64::NAN));
+    refused(
+        &[roof],
+        Motion {
+            translate: [0.0; 3],
+            origin: [0.0; 3],
+            axis: [0.0; 3],
+            angle: 1.0,
+        },
+    );
+    refused(
+        &[roof],
+        Motion {
+            angle: f64::INFINITY,
+            ..lift(0.0)
+        },
+    );
+    refused(&[o.faces.len()], lift(-20.0));
+
+    let sideways = Motion {
+        translate: [1e308, 0.0, 0.0],
+        ..lift(0.0)
+    };
+    let found = local_events(&b, &o, &[roof], sideways).unwrap();
+    assert!(
+        found.events.is_empty() && found.unclassified.is_empty(),
+        "{found:?}"
+    );
+    let found = local_events(&b, &o, &[roof], lift(-1e308)).unwrap();
+    // the four side edges, and the four sides that close to an edge with them: the proof
+    // that a side's two edges vanish together multiplies two coefficients near 1e308, which
+    // leaves the doubles, so the sides are undecided
+    assert_eq!(found.events.len(), 8, "{found:?}");
+    for e in &found.events {
+        let decided = match e.kind {
+            EventKind::EdgeVanishes { .. } => Decided::Exact,
+            _ => Decided::Ambiguous,
+        };
+        assert!(
+            e.t[0] >= 0.0
+                && e.t[0] <= 1.5e-307
+                && 1.5e-307 <= e.t[1]
+                && e.t[1] < 1e-290
+                && e.decided == decided,
+            "{e:?}"
+        );
+    }
+    assert_eq!(
+        local_events(&b, &o, &[], lift(-20.0)).unwrap(),
+        LocalEvents::default()
+    );
+}
+
+/// A cylinder's wall meets its caps at vertices of two faces: no closed-form path, named and
+/// not guessed at.
+#[test]
+fn local_events_names_what_it_cannot_follow() {
+    let b = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+    let o = order(&b);
+    let wall = face(&b, &o, |e| {
+        e.max().z - e.min().z > 9.0 && e.max().x - e.min().x > 9.0
+    });
+    let found = local_events(&b, &o, &[wall], lift(1.0)).unwrap();
+    assert!(found.events.is_empty(), "{found:?}");
+    assert!(!found.unclassified.is_empty(), "{found:?}");
+    assert!(
+        found
+            .unclassified
+            .iter()
+            .all(|u| matches!(u, Unclassified::VertexDegree { degree: 2, .. })),
+        "{found:?}"
+    );
+}
+
+/// The frustum with base x and z in [0, 10] at y = 0 and top x and z in [4, 6] at y = 4 has
+/// sides at 45 degrees: the top moved up 2 closes to a point half way, named by its record
+/// index, and its four edges vanish there.
+#[test]
+fn local_events_names_a_frustum_top_that_closes_to_a_point() {
+    let b = crate::make_wedge([0.0; 3], [10.0, 4.0, 10.0], [4.0, 6.0], [4.0, 6.0]).unwrap();
+    let o = order(&b);
+    let top = face(&b, &o, |bx| bx.min().y == 4.0 && bx.max().y == 4.0);
+    let up = Motion {
+        translate: [0.0, 2.0, 0.0],
+        ..lift(0.0)
+    };
+    let found = local_events(&b, &o, &[top], up).unwrap();
+    let closes: Vec<usize> = found
+        .events
+        .iter()
+        .filter_map(|e| match e.kind {
+            EventKind::FaceToPoint { face } => Some(face),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(closes, vec![top], "{found:?}");
+    assert_eq!(found.events.len(), 5, "{found:?}");
+    for e in &found.events {
+        assert!(
+            e.t[0] <= 0.5 && 0.5 <= e.t[1] && e.t[1] - e.t[0] <= 1e-12,
+            "{e:?}"
+        );
+        assert_eq!(e.decided, Decided::Exact);
+    }
+    assert!(found.unclassified.is_empty(), "{found:?}");
 }

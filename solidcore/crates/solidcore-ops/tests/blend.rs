@@ -30494,6 +30494,149 @@ fn a_cavity_walls_foot_rounded_past_a_pocket_touching_it_runs_on_across_the_pock
     }
 }
 
+/// A variable round of the top rim of a half cylinder (radius 5 about the z axis, 6 high, its
+/// flat side the plane x = 0; brep-bench's `fillet/variable-radius-semicircular-rim`), its
+/// radius running linearly along the rim from 1 at (0, -5, 6) to 2 at (0, 5, 6) and the other
+/// way, and from 0.5 to 3, builds a valid body. It failed with "Fillet Surface Computation
+/// Failure": the trace's run-on past the rim's ends, a quarter turn each, met behind the
+/// cylinder, where the law read two radii (`VariableRadiusFs::cap_run_on`).
+///
+/// The law is linear in the rim's arc length (its angle phi from -pi/2 to pi/2), not in its
+/// rational parameter (T-5031). The volumes are the rolling ball's, computed apart from the
+/// kernel (varrad-measure-b's `varrad_rim.py`, numpy and scipy): 75 pi less, over the half
+/// planes through the axis (Gauss-Legendre in phi), the area of each half plane's corner
+/// triangle between the rim's two rails left outside the union of the balls, the balls'
+/// centres ((5 - r) cos phi, (5 - r) sin phi, 6 - r) at r the law's at phi, the boundary found
+/// along rays from the edge by minimising |p - c(phi')| - r(phi') over phi'. Both faces' normals
+/// lie in the half plane, so the rails are the constant round's at each phi and only the tilt
+/// of the balls' circles of contact sets the gap to the section round. With 24 x 24 points:
+/// 228.334125350053 for 1 to 2 (and 2 to 1), 224.941128206371 for 0.5 to 3; the 1-to-2 value
+/// is the brep-bench case's rolling-ball volume (its section-round volume is
+/// 228.318603813644). The round is built as its definition (the balls' envelope, its law the
+/// arc-length law as a B-spline within 1e-12 of it) and measures these to 1e-13; they are held
+/// to 1e-9 of the whole. Each lies between the constant rounds' of its least and largest
+/// radius, 75 pi less pi (5 (1 - pi / 4) r^2 - (5 / 6 - pi / 4) r^3) (Pappus).
+///
+/// The round of 0.5 to 3 also needs its run-on held where its law falls: run on a quarter
+/// turn past its 0.5 end the law reaches 0.025 and the trace fails there; it runs on as far
+/// as a tenth of the end's radius (`VariableRadiusFs::cap_run_on`).
+#[test]
+fn a_variable_round_of_a_semicircular_rim_builds() {
+    all_fixes();
+    let profile = [
+        Curve::Arc {
+            center: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 5.0,
+            start: -PI / 2.0,
+            end: PI / 2.0,
+        },
+        Curve::Line {
+            start: [0.0, 5.0, 0.0],
+            end: [0.0, -5.0, 0.0],
+        },
+    ];
+    let half_cylinder = || {
+        extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            6.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let constant = |r: f64| {
+        75.0 * PI - PI * (5.0 * (1.0 - PI / 4.0) * r * r - (5.0 / 6.0 - PI / 4.0) * r * r * r)
+    };
+    let mut volumes = Vec::new();
+    for (radii, expected) in [
+        ([1.0, 2.0], 228.334_125_350_053),
+        ([2.0, 1.0], 228.334_125_350_053),
+        ([0.5, 3.0], 224.941_128_206_371),
+    ] {
+        let b = half_cylinder();
+        let e = edge_at(&b, [5.0, 0.0, 6.0]);
+        fillet_variable_from(&b, e, [0.0, -5.0, 6.0], 1, &[0.0, 0.0, 1.0, 1.0], &radii)
+            .unwrap_or_else(|e| panic!("{radii:?}: {e}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{radii:?}");
+        let v = volume(&b);
+        let (least, most) = (radii[0].min(radii[1]), radii[0].max(radii[1]));
+        assert!(constant(most) < v && v < constant(least), "{radii:?}: {v}");
+        assert!(
+            ((v - expected) / expected).abs() < 1e-9,
+            "{radii:?}: {v} against {expected}"
+        );
+        volumes.push(v);
+    }
+    // the half cylinder is its own mirror image in y = 0, which takes 1 to 2 from the rim's
+    // start to 2 to 1
+    assert!(
+        (volumes[0] - volumes[1]).abs() < 1e-9 * volumes[0],
+        "{volumes:?}"
+    );
+}
+
+/// A variable round of a straight edge reads the same in any direction: the top edge of a
+/// 10 x 10 x 10 prism rounded 1 to 2, the prism square to the axes and turned 45 degrees about
+/// z, takes the same volume to 1e-9. (The turned edge's tangent is a rounding off one unit
+/// vector at every sample; the run-on's turn test once read that as the edge turning,
+/// `VariableRadiusFs::cap_run_on`, and capped the turned edge's run-on alone.)
+#[test]
+fn a_variable_round_of_a_straight_edge_reads_the_same_turned_45_degrees() {
+    all_fixes();
+    let (c, s) = (
+        std::f64::consts::FRAC_1_SQRT_2,
+        std::f64::consts::FRAC_1_SQRT_2,
+    );
+    let prism = |turn: bool| {
+        let at = |x: f64, y: f64| {
+            if turn {
+                [c * x - s * y, s * x + c * y, 0.0]
+            } else {
+                [x, y, 0.0]
+            }
+        };
+        let p = [at(0.0, 0.0), at(10.0, 0.0), at(10.0, 10.0), at(0.0, 10.0)];
+        let profile: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            })
+            .collect();
+        let b = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            10.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let mid = at(5.0, 0.0);
+        let e = edge_at(&b, [mid[0], mid[1], 10.0]);
+        let start = at(0.0, 0.0);
+        fillet_variable_from(
+            &b,
+            e,
+            [start[0], start[1], 10.0],
+            1,
+            &[0.0, 0.0, 1.0, 1.0],
+            &[1.0, 2.0],
+        )
+        .unwrap();
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "turned {turn}"
+        );
+        volume(&b)
+    };
+    let (square, turned) = (prism(false), prism(true));
+    assert!(rel(square, turned) < 1e-9, "{square} vs {turned}");
+}
+
 /// brep-bench `chamfer/bored-ball-rim-chamfered-through-its-bore` (MIT OR Apache-2.0): a ball of
 /// radius 5 bored 2 through along z, its upper rim `(2, sqrt 21)` chamfered 1 on the ball (a
 /// chord of its meridian) and `2 sqrt 21` down the bore, the bore's whole length. The bore is

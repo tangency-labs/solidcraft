@@ -8331,7 +8331,9 @@ fn law_pinches(degree: usize, knots: &[f64], radii: &[f64]) -> bool {
 
 /// The edge of `body` at native edge-list index `edge` rounded with the radius law of `degree`, `knots`
 /// and control radii `radii` (a clamped B-spline from 0 to 1), running from the edge's end at
-/// its vertex of native vertex-list index `start`. A closed manifold body gives one. A law with a corner gives the
+/// its vertex of native vertex-list index `start`. The law's 0 to 1 runs along the edge's arc
+/// length, whatever the edge curve's parametrisation: a law of degree 1 is linear in the
+/// distance along the edge. A closed manifold body gives one. A law with a corner gives the
 /// union of its balls, the round's faces split there (the kernel's law corners).
 ///
 /// # Errors
