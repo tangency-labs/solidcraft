@@ -36,16 +36,16 @@
 
 use crate::blend::fillet_section::interval::Ivl;
 use crate::math::det;
-use cad_geom::interval::{Interval, round_down, round_up};
+use cad_geom::interval::{round_down, round_up, Interval};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::query::QueryFailure;
 use crate::geom::axis2_placement::Axis2Placement;
-use crate::geom::certified::{Verdict, gamma};
+use crate::geom::certified::{gamma, Verdict};
 use crate::geom::extent1d::Extent1d;
-use crate::geom::tol::{SmallTopoType, brep_zone_tol_3d};
+use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use crate::geom::vector2d::Point2;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
@@ -55,17 +55,17 @@ use crate::query::api_queries::{
     edge_closest_point, face_bounding_box, face_classify_uv, surface_closest_point,
 };
 use crate::query::brep::{BrepClassifier, BrepQuery};
-use crate::query::distance_bound::{BezierPatches, Piece, plane_distance_lower_bound};
+use crate::query::distance_bound::{plane_distance_lower_bound, BezierPatches, Piece};
 use crate::query::planar_disjoint::planar_interiors_disjoint;
 use crate::surface::implicit::AnalyticSupport;
 use crate::surface::plane::Plane;
 use crate::surface::procedural_blend::NetScope;
 use crate::surface::surface::{Surface, SurfaceKind};
-use crate::topology::brep::p2::{ArenaNotifyState, is_manifold_solid};
+use crate::topology::brep::p2::{is_manifold_solid, ArenaNotifyState};
 use crate::topology::brep::p3::brep_copy;
 use crate::topology::brep::p5::transform_with_notifications;
 use crate::topology::face::p2::faceuses;
-use crate::topology::{Brep, EdgeuseId, FaceId, ShellId, edge, edgeuse::p1 as eu1, loopuse};
+use crate::topology::{edge, edgeuse::p1 as eu1, loopuse, Brep, EdgeuseId, FaceId, ShellId};
 use crate::{EntityRef, Result, SolidError};
 
 const OP: &str = "query::contact::meets";
@@ -2303,7 +2303,7 @@ impl CylSpec {
 
 /// Enclose the singular values of the matrix with columns `a` and `b`.
 fn ellipse_2d_radius_bounds([ax, ay]: [f64; 2], [bx, by]: [f64; 2]) -> (f64, f64) {
-    use cad_geom::interval::{Interval, norm3_upper, round_down};
+    use cad_geom::interval::{norm3_upper, round_down, Interval};
     let (ax, ay, bx, by) = (
         Interval::point(ax),
         Interval::point(ay),
