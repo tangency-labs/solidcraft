@@ -1,0 +1,784 @@
+# One kind of sheet
+
+Status: proposal, 2026-12-17, written against upstream main at `080669c391`. Nothing here is built.
+It lists the fifteen sheet metal feature kinds main has and what each one does to a sheet. It then
+shows where they repeat each other, let an index decide what something is, store things for an
+export, or build one body out of many parts. Last, it proposes one kind in their place, and the
+small changes that get there. Read it with [`sheet-metal-naming.md`](sheet-metal-naming.md) (names
+come from history, never from an index) and
+[`persistent-naming-proposal.md`](persistent-naming-proposal.md) (#7990).
+
+## Why
+
+A sheet metal part should come out the same however it was made: whichever tool made each panel,
+and whatever order the features ran in. Main can't promise that, because each route repeats the
+sheet's work in its own way, so a fix made in one route misses the others. A channel's web that
+loses 1.707 mm when returns are added (#19758) is fixed by #34134 only where a sketch drew the web;
+#34161 is the same corner built two other ways, still wrong. A separate corner path for flanges on
+two sheets (#27890) would be one more copy to keep in step.
+
+The aim is exactly one set of sheet master functions that everything builds on: panels, edges with
+their attributes, the rule, and one update. A tool only turns its inputs into surfaces and
+attributes. A fix to a corner, a cut or a name then lands once and reaches every route, and a new
+tool is only its inputs.
+
+## The rule
+
+Sheet metal is surfaces, edges with attributes, and rules (#6748).
+
+- A **panel** is a surface with an outline drawn in its **chart** (the panel's own flat
+  coordinates).
+- An **edge** where two panels meet carries an attribute: a **bend** (angle, radius, K-factor,
+  reliefs at its ends), a **seam** (the panels run on into each other) or a **rip** (cut open, with
+  a lap or a gap).
+- The **rule** gives the thickness, bend radius, K-factor, reliefs and gaps.
+
+Panels and edges are the **masters**. The builder lays them out flat and folds them into the body.
+Every operation edits the masters and builds again. Nothing reads the built body back as state.
+
+The masters already exist in that shape, in `crates/feature-sheet-metal/src/data.rs`:
+
+- `Sheet`: thickness, K-factor, `panels`, `joints`, `corners`, `cuts`.
+- `Panel`: a key (`name`), a `Surface` (plane, cylinder or cone) and a `Region2` outline in its
+  chart.
+- `Joint`: the two panels' anchors and a `JointKind`: `Bend` (angle, radius, side,
+  `Datum::Sharp` or `Datum::Tangent`, zone ends, reliefs, its own K-factor if it has one), `Seam`
+  or `Rip` (with its lap).
+
+There is one builder, too. Every sheet feature ends in `rebuild_surface_sheet`
+(`crates/doc/src/eval_more.rs`), which calls `SurfaceSheet::build`: develop the masters, lay out
+the flat, fold the solid. The one exception is a converted sheet's first body, built by
+`SurfaceSheet::converted` from the conversion's own development. Both end in the same fold
+(`sheet_surface_fold::solid`).
+
+What is not one is everything in front of the builder.
+
+## What main has
+
+`FeatureKind` (`crates/doc/src/document.rs`) has fifteen sheet kinds; `FeatureKind::is_sheet`
+lists them. Each has its own branch in `sheet_eval` (`crates/doc/src/eval_more.rs`), and most have
+their own file of `SurfaceSheet` methods (`sheet_surface_features.rs`, `sheet_surface_fold.rs`,
+`sheet_surface_jog.rs`, `sheet_surface_tab.rs`, `sheet_surface_bead.rs`,
+`sheet_surface_perforation.rs`, `sheet_surface_profile.rs`).
+
+| Kind | Command | Fields | What it does |
+|---|---|---|---|
+| `SheetBase` | `sheet.flange` (no `type`, or `type: base`) | 4 | new sheet: one plane panel per closed profile |
+| `SheetContour` | `sheet.flange` with `curves` | 9 | new sheet: an open chain pushed out, one panel per piece |
+| `SheetConvert` | `sheet.convert` with faces picked | 8 | new sheet: the picked faces and the faces bends join to them |
+| `SheetSurfaceConvert` | `sheet.convert` with no faces picked | 7 | new sheet: every face of a body but the skipped ones |
+| `SheetRecognize` | `sheet.recognize` | 5 | new sheet: one side of a thin solid |
+| `SheetFlange` | `sheet.flange` with `edges` | 20 | plane panels on edges, joined by bends |
+| `SheetPath` | `sheet.path_flange` | 5 | a chain of plane panels on one edge |
+| `SheetHem` | `sheet.hem` | 5 | a plane panel on an edge, bent back 180° |
+| `SheetFold` | `sheet.fold` | 11 | a panel split along a line, one side bent |
+| `SheetJog` | `sheet.jog` | 13 | a panel split along two lines, bent and bent back |
+| `SheetTab` | `sheet.tab` | 3 | material added to a panel's outline |
+| `SheetPerforate` | `sheet.perforate` | 8 | a grid of holes, kept beside the masters |
+| `SheetBead` | `sheet.bead` | 13 | formed ribs, kept beside the masters |
+| `SheetCornerJoin` | `sheet.corner_join` | 1 + the corner's | how two bends meet at a corner |
+| `SheetUnfold` | `sheet.unfold`, `sheet.refold` | 3 | the sheet laid flat, or folded again |
+
+## Each route
+
+### Routes that make a sheet
+
+**`SheetBase`** takes the chosen closed profiles of a sketch and merges them. Each region becomes
+one sheet (`SurfaceSheet::base`): one `Surface::Plane` panel keyed `F<feature>`, its surface the
+sketch plane moved one thickness along its normal, the material below it. The sketch's lines are
+kept in `sketch_curves`, so the panel's rims are named after them. `flip` mirrors the plane, so the
+thickness grows the other way. It then goes through `SurfaceSheet::made`, then `build`.
+
+**`SheetContour`** takes an open chain of sketch lines and arcs, puts it in chain order and reads
+it exactly (`contour_profile`). `SurfaceSheet::contour` refuses a closed or self-crossing chain. It
+pushes each piece out along the sketch normal by `distance` (both ways with `symmetric`). A line
+becomes a plane panel, an arc a roll that keeps its radius, and any other curve is refused. Where
+two pieces meet tangent, the sheet runs on across a seam. Anywhere else it bends at the rule's
+radius (or `radius`), the corner being the bend's virtual sharp. `orientation` (`side1`, `center`,
+`side2`) says how deep in the material the drawn chain lies (0, half the thickness, the thickness),
+and the surfaces move off it by that much. `reverse` mirrors the sketch, putting the width on the
+other side. It then goes through `SurfaceSheet::made`, then `build`, as `SheetBase` does.
+
+**`SheetConvert`, `SheetSurfaceConvert` and `SheetRecognize`** are one routine,
+`convert_to_sheet`, with a different `SheetFaces` mode:
+
+- `Picked` (`SheetConvert`): the picked faces, and every face a picked bend joins to them.
+- `AllBut` (`SheetSurfaceConvert`): every face of the body, a solid's or a surface body's, but
+  the skipped ones.
+- `Sheet { face, skip }` (`SheetRecognize`): one side of a body that is sheet metal already, the
+  side of the picked face or of the largest face. Every face of that side has its other side one
+  thickness behind it. A body of more than one thickness is refused.
+
+All three share the rest. Picked sharp edges become bends, other sharp edges are ripped, and
+cylinders and cones become rolls. Convert reads a cylinder between two planes whose inside radius
+is under about five thicknesses as a bend of the rule's radius (`ROLL_FROM`). Convert also takes
+engravings from faces picked for them, a material `direction` and `keep_body`. The thickness is
+always the rule's. One command writes two of these kinds: `sheet.convert` writes `SheetConvert`
+when faces are picked and `SheetSurfaceConvert` when they are not.
+
+### Routes that add panels on an edge
+
+**`SheetFlange`** is the largest route: about 350 lines of `sheet_eval`, plus `flanges_on` (about
+350 more) and its helpers in `sheet_surface_features.rs`. In order:
+
+1. It finds the sheet with a free edge at the first pick (`surface_sheet_at`). Failing that, it
+   takes one with a curved edge there (`surface_flange_sheet`), only so it can refuse segments on
+   a curved edge by name.
+2. With a `profile` sketch, one closed profile on the flange's plane gives the flange's outline,
+   height and stretch of the edge (`profile_flange_on`). `corners`, `offset`, set-backs,
+   extensions and `height_from` are refused with it.
+3. It refuses a sheet that is laid flat.
+4. It reads a height and angle for each edge (each `FlangeEdge` may carry its own), the radius,
+   `height_from` (`outer`, `inner`, `tangent`), `offset`, a set-back and an extension at each end
+   (dropped at an end where two of the feature's edges meet), and `segments`, which tile an edge
+   in runs with their own height, angle and side.
+5. It keeps its own corner relief in `corner_reliefs` with the feature's place in the timeline
+   (where two features' reliefs meet, the later one is cut), its own bend relief shape in
+   `bend_reliefs`, and its own K-factor or bend allowance on each new bend.
+6. It slits inside corners first (`slit_inside_corners`), so flanges on two edges of an inside
+   corner don't run into each other when laid flat.
+7. On each edge, `flanges_on` calls `add_panel` once per run. That makes a rectangular plane panel
+   `height` past the bend, joined to the edge's panel by a `Bend` placed by `position`
+   (`inside`, `outside`, `middle`, `material_outside`, `tangent`).
+8. When every edge has its panel, it closes the corners (`close_flange_corners`, warning of
+   outside corners left open). Then it slants open sides (`slant_open_sides`), keeps the new panels
+   clear of their neighbours (`clear_of_neighbours`), keys them (`tag_panels`) and names the
+   profile's holes.
+9. With `corners`, it builds the body halfway through the feature so it can look the corners'
+   source edges up by name, then applies each `CornerJoinParams`. That is what `SheetCornerJoin`
+   does as a feature of its own.
+10. It builds.
+
+**`SheetPath`** takes sketch lines (arcs are refused) drawn across an edge, in chain order. It
+refuses a sheet laid flat and reads a radius. `add_path_flange` calls `add_flange_on` once per
+line, each on the far edge of the one before: the line's length is the flange's height, and the
+turn between two lines is the next bend. Panels past the first are keyed by their line
+(`PanelMade::Chain`).
+
+**`SheetHem`** refuses a sheet laid flat and takes the rule's hem gap (or `gap`). On each edge, it
+first takes off what `Sheet.cuts` took of the edge (`edge_left_by_cuts`, a reader of that side
+list), and stops short of a bend across the edge (#29606). `add_hem_on` then calls the same
+`add_panel` that `SheetFlange` uses, with a `Bend` of 180°, `Datum::Tangent` and an inside radius
+of half the gap.
+
+### Routes that split a panel
+
+**`SheetFold`** takes a line on a flat panel: a sketch line, or two points (`surface_fold_sheet`).
+It refuses a sheet laid flat and reads the angle and radius. `stays` is the side that stays put,
+decided once when the fold is made. `position` (`centerline`, `start`, `end`, `mould`) places the
+bend zone relative to the line. `add_fold` cuts the panel in two along the line and takes the zone
+from the panel's own material, so the flat stays as drawn. It then bends the other side, and every
+panel joined beyond it, by `angle`. Planning the fold's outline (`plan_fold_outline`) is the
+longest function in `sheet_surface_features.rs`, about 810 lines. The fold also records where it ran
+(`fold_runs`), so Pattern and Mirror can replay it (#25429). Its panels are keyed `PanelMade::Fold { from, place }`.
+
+**`SheetJog`** takes its line the same way and refuses a sheet laid flat. It carries a `JogStep`:
+`offset`, `measure` (`outside`, `inside`, `faces`), angle, radius, `position` (`start`, `middle`,
+`end`) and `flip`. `add_jog` is `add_fold` twice: bend, run straight for a short wall, bend back,
+so the far side lies `offset` from where it was.
+
+### Routes that change material or attributes
+
+**`SheetTab`** takes the closed profiles of a sketch on a flat face of a sheet, or in a plane level
+with one. `add_tab` unites them with that panel's outline (`planar_regions_boolean`), through the
+thickness. Exactly one sheet must take the tab. It does not check whether the sheet is laid flat.
+
+**`SheetPerforate`** does not edit the masters. It pushes a `SheetPerforation` into
+`perforations`: diameter, pitch, margin, square or staggered, and an outline (sketch profiles
+mapped onto the panels). `annotate` (the default) puts the holes in the flat, its DXF and the
+measured mass only. It doesn't build again. `model` cuts them into the solid and builds.
+`perforation_joints` stores how many joints the sheet had when the field was made. The field keeps
+clear of bends whose joint index is lower than that count, and later bends run through it. With no
+`body` named, the field goes on the newest sheet. It does not check whether the sheet is laid flat.
+
+**`SheetBead`** takes straight sketch lines on planar panels (trapezoid beads only). It refuses a
+sheet laid flat and finds the one sheet the first line lies on. For each line it pushes a
+`SurfaceBead` (panel, ends in the chart, side, depth, width, flank angle or crown width, base and
+crown radii, end ramp) into `beads`, after checking it against the margins. The build presses the
+beads in.
+
+**`SheetCornerJoin`** finds the one sheet whose bends match the corner's source edges, by name.
+`CornerJoinParams::apply` then sets how the two bends meet (kind, overlap, gap). These are the same
+parameters as `SheetFlange`'s `corners`. It does not check whether the sheet is laid flat.
+
+### A route that changes state
+
+**`SheetUnfold`** flips `unfolded` and, given a point, sets `flat` to the panel there. The build
+then makes the flat body. Six later routes refuse a sheet laid flat (Flange, Path, Hem, Fold, Jog,
+Bead). Three don't (Tab, Perforate, CornerJoin), and nothing says why.
+
+### Features that are not sheet kinds but write into a sheet
+
+Each of these writes into a list of its own on `SurfaceSheet`:
+
+- Cuts by any body through a sheet (`sheet_surface_cuts.rs`, `onto_panels`) write panel outlines,
+  `Sheet.cuts`, `recesses`, `countersinks`, `loose` and `holes`. #20684, and the change after it,
+  move more of this into the panels.
+- Holes with press-in hardware write `hardware`.
+- Bores drilled along a panel (#560) write `bores`.
+- Text cut through a sheet writes `labels`.
+- A scale the sheet can't follow writes `scaled`.
+- A fillet or a join into a bend writes `altered_by`. Flat exports are then refused until a sheet
+  feature builds the body again.
+- Pattern, Mirror and Move copy a sheet onto a new body (`copy_sheet`).
+
+So more than fifteen routes write into a sheet.
+
+## Why it is overcomplicated
+
+### 1. The same edit under different names
+
+| One edit | Kinds that make it | Where they meet |
+|---|---|---|
+| A plane panel on an edge, joined by a bend | Flange, Path, Hem | `add_panel` |
+| A panel split on a line, one side bent | Fold, Jog | `add_fold` (Jog calls it twice) |
+| A new sheet from a sketch | Base, Contour | `SurfaceSheet::made` |
+| A new sheet from a body's faces | Convert, SurfaceConvert, Recognize | `convert_to_sheet` |
+| How two bends meet at a corner | CornerJoin, Flange's `corners` | `CornerJoinParams::apply` |
+
+Fifteen kinds make five edits, plus Tab, Perforate, Bead and Unfold.
+
+### 2. Every route repeats the same steps, each its own way
+
+Each branch of `sheet_eval` does the same five things:
+
+1. **Find the sheet.** There are six ways: `surface_sheet_at`, `surface_flange_sheet`,
+   `surface_fold_sheet`, `surface_sheet_for`, a loop over every sheet (Tab, Bead, CornerJoin), or
+   the newest sheet (Perforate). The last depends on order.
+2. **Read the rule and a radius of its own.** Contour, Flange, Path, Fold, Jog and Bead (base and
+   crown) each read a radius override in their own code. Hem takes a gap and halves it.
+3. **Refuse a sheet laid flat.** Six do; three don't.
+4. **Key the new panels.** `tag_panels` has two `PanelsBy` modes; the constructors and
+   `tag_panels` between them write six `PanelMade` recipes.
+5. **Build.** Ten branches call `rebuild_surface_sheet`. The five that make a sheet build in
+   their constructors, and Perforate's `annotate` mode doesn't build.
+
+### 3. One question, six vocabularies
+
+Where does the bend sit relative to what you drew?
+
+| Kind | Field | Words |
+|---|---|---|
+| Flange | `position` | `inside`, `outside`, `middle`, `material_outside`, `tangent` |
+| Flange | `height_from` | `outer` (none), `inner`, `tangent` |
+| Fold | `position` | `centerline`, `start`, `end`, `mould` |
+| Jog | `position` | `start`, `middle`, `end` |
+| Jog | `measure` | `outside`, `inside`, `faces` |
+| Contour | `orientation` | `side1`, `center`, `side2` |
+
+That is 21 words in six fields, for three questions:
+
+- Which face of the material is the drawn geometry?
+- Which line of the bend lies on it?
+- Where is a length measured from?
+
+The masters answer with the surface itself and one `Datum` (`Sharp` or `Tangent`).
+
+### 4. A wrapper six times the size of the masters
+
+`Sheet` has six fields. `SurfaceSheet` (`sheet_surface_convert.rs`) wraps it in 39:
+
+- **9 are the sheet:** `body`, `rule`, `sheet`, `places`, `flat`, `unfolded`, `thickness`,
+  `k_factor`, `reliefs`.
+- **10 are build output kept as state:** `regions`, `bends`, `rolls`, `roll_lines`, `slits`,
+  `torn`, `notes`, `pockets`, `frames`, `parts`.
+- **18 are side lists** that features append to and the build reads one by one:
+  `corner_reliefs`, `bend_reliefs`, `junctions`, `kept_ends`, `recesses`, `countersinks`,
+  `loose`, `bores`, `labels`, `perforations`, `perforation_joints`, `hardware`, `holes`, `beads`,
+  `sketch_curves`, `converted_boundaries`, `converted_rips`, `recipes`. `Sheet.cuts` and
+  `Sheet.corners` sit inside the masters, too.
+- **2 are escape hatches:** `altered_by`, `scaled`.
+
+Each side list is a feature writing next to the masters instead of into them, and the build reading
+it back. Some of them (`recipes`, `sketch_curves`, `converted_*`) are history that names need, but
+they belong on the panel or edge they describe, not in lists beside them.
+
+### 5. Indexes and order decide what things are
+
+The plan for names says an index or an order never decides a name or which piece keeps an identity.
+Most panel keys follow it: `tag_panels` keys a flange's panel by the rim it stands on
+(`F15/F12/side.l2`), never by its place. These don't:
+
+- **A converted sheet's panels are keyed by face index.** `SurfaceSheet::converted` keys each
+  panel `F<feature>/face<n>`, where `n` is the face's place in the body's face list
+  (`read_surfaces` walks "each piece from its first face in the body's order", which also picks
+  the flat's frame). An edit before the Convert that changes the body's face order renames every
+  panel. It also renames every panel later features keyed from their rims. Every Convert and
+  Recognize sheet's names start here.
+- **Corner reliefs go by timeline order.** Where two features' corner reliefs meet, the later
+  feature's is cut (`corner_reliefs` stores the feature's place in the timeline). Reorder the two
+  features and the other relief is cut.
+- **A perforation field counts joints.** It keeps clear of bends whose joint index is below the
+  joint count when it was made (`perforation_joints`). That is right only while joints are
+  numbered in timeline order.
+- **Perforate with no body named takes the newest sheet.**
+- **Side lists hold panels and joints by index:** `corner_reliefs`, `bend_reliefs`, `junctions`,
+  `kept_ends`, `torn`, `converted_rips`, `Sheet.cuts`, `Sheet.corners`. These are pointers, not
+  names. They hold only because nothing removes a panel or a joint once a sheet exists: a panel a
+  cut takes away keeps its record, its joints and its place (`Left::Apart` in
+  `sheet_surface_cuts.rs`).
+
+### 6. Commands pick a kind from their parameters
+
+`sheet.flange` writes `SheetBase`, `SheetContour` or `SheetFlange` depending on whether `edges` or
+`curves` is given. `sheet.convert` writes `SheetConvert` or `SheetSurfaceConvert` depending on
+whether faces are picked. The kind is not something the user chose.
+
+### 7. Size
+
+- `sheet_eval`: about 890 lines, of which the Flange branch is about 350.
+- `sheet_surface_features.rs`: 7,370 lines. `flanges_on` is about 350, `plan_fold_outline` about
+  810.
+- `sheet_surface.rs` and the ten `sheet_surface_*.rs` files beside it (the separate test file
+  aside): about 23,200 lines, inline tests included.
+
+### 8. State kept for an export
+
+Exports should only read the masters and the views built from them. On main, five things are
+stored, anchored or decided for the DXF instead:
+
+- **Perforation lives in the flat, not in the model.** `SheetPerforate`'s doc says it is "stored
+  like a cosmetic thread: the holes go to the flat pattern, the DXF and the measured volume, not
+  into the B-rep". Its outline is kept in flat coordinates, and its grid starts from the flat's
+  lower-left corner, or from the corner of its outline's box (`perforation_grid`, `sheet.rs`). The
+  flat places the holes, not the panel they sit on. A mirrored copy needs a flag of its own
+  (`from_right`) to run the grid from the other edge. `model` mode cuts only holes "on a flat
+  panel clear of every bend's zone"; the rest stay in the flat pattern and the mass. No mode puts a
+  hole in a bend in the 3D body.
+- **Hardware is a diff of the flat.** `sheet_hardware::marks` compares the flat's holes before and
+  after the Hole feature and stores each new circle, in flat coordinates, as
+  "what the flat pattern lists and the DXF notes beside each hole". It is not an attribute of the
+  hole on its panel.
+- **Letters are kept for a layer.** `labels` holds the letters of text cut through the sheet, in
+  the flat, "so its DXF can put them on their own layer".
+- **Pockets are recesses copied into the flat.** `pockets` keeps each recess as a flat region and
+  depth range, which `FlatDrawing::dxf` (`crates/engine/src/cmd/sheet.rs`) writes to its
+  `POCKET_TOP`, `POCKET_BOTTOM` and `POCKET_INTERNAL` layers.
+- **The rule carries a DXF setting.** `angle_display` in `SheetRule` says "how the bend angles of
+  its parts read in the DXF bend notes". It is a drawing choice inside the material rule.
+
+Each of these makes the export the place where the geometry is true, and the 3D body a view that
+may lack it.
+
+### 9. One body for many parts
+
+A sheet comes out as one body however many parts it makes. `SurfaceSheet` names one `body`, and the
+fold (`sheet_surface_fold::solid`) builds every piece of the flat into that one body. The
+development already knows the parts: `Development::pieces` are "the panels that bends and seams
+hold together", and a rip holds nothing together. A converted enclosure ripped at every edge is a
+dozen plates on the laser and one body in the model, and its flat lays the plates out side by
+side, left to right. That is a composite, not the parts the process makes.
+
+A cut that splits the sheet gives the same composite. `left` (`sheet_surface_cuts.rs`) keeps one
+piece as the panel: the piece that holds its joints, or the largest where none does (#31750 breaks
+a tie by the lowest left edge in the chart). The other pieces go into `loose`. They are drawn in
+the body, the flat and the DXF, but they have no edges a later feature can build on. Where the
+pieces each hold joints, the panel stays whole and the cut goes into `Sheet.cuts`
+(`Left::Apart`). The module says it outright: "A cut that leaves the sheet in several pieces says
+nothing of it." All of this came in with #9245. A panel's place in a list decides which piece keeps
+its identity, which 5 rules out.
+
+Solid bodies already work this way. Since #11658, a cut that leaves a body in pieces makes each
+piece its own body ("Body1", "Body1 (1)"), named from its faces' history (`order_lumps` in
+`lineage.rs`).
+
+## One kind of sheet
+
+### The sheet
+
+A sheet is its masters and its rule, and nothing else:
+
+- **Panels:** a surface, an outline in its chart, and what made it (its recipe, for names).
+- **Edges:** where panels meet, each with its attribute: a bend (angle, radius, datum, K-factor,
+  the reliefs at its ends, and a bend style), a seam or a rip (lap or gap). **Corners:** where
+  bends meet, and how they meet. A closed corner is a rip with its lap. By default the lap is a
+  mitre that runs only as far as both panels reach: nothing past the end of the shorter flange
+  changes (#34161). A panel that covers the other at full height is another lap on the same rip,
+  never a corner without a rip.
+- **Material:** holes and cut-outs in the outline (every cut, shadowed through), countersinks and
+  counterbores made on purpose (tool bodies anchored to panel faces), perforation patterns, forms.
+  "Material" below says what each is.
+
+Build output is never state. Each side list moves onto what it describes. Reliefs go onto their
+bend, cuts and holes into the outline (#20684 and the change after it do this now), perforation
+onto its panel or bend and beads onto their panel. Countersinks and counterbores from features
+made for them become tool bodies. Recesses and countersinks read from a cut's shape go. Hardware and
+letters go onto their hole. Recipes and sketch lines go onto their panel, and
+converted boundaries and rips onto their edges.
+
+Folded or flat is not state either. See "Two views, and exports that only read".
+
+**One body per part.** The masters are one sheet. The build makes one body for each part: a set of
+panels that bends and seams hold together. A rip stays an edge between two of the sheet's panels,
+with its lap or gap, but it joins no material. The panels on either side of a rip are in different
+bodies unless bends or seams join them some other way. Rip a bend and one body becomes two; turn a
+rip into a bend and two become one. A cut that splits a panel leaves two panels, each named from
+history (the panel it came from, and the cut). Neither keeps the old panel's place. If the two
+pieces are no longer joined, they are two bodies. Bodies get their names the way the pieces of any
+cut do (#11658), and a later feature that picked what was split gets every piece (#7990).
+`loose`, `Left::Apart` and the tie #31750 breaks all go.
+
+Sheets on one rule whose surfaces share an edge are one sheet with a rip on that edge. They stay
+separate bodies, and a flange on each meets the other at an ordinary corner across the rip, so no
+corner needs a path of its own (step 35). Sheets of different gauges are different masters. There
+is no rip between them, because a rip is a cut through one sheet's material, so no corner is
+closed across them.
+
+### The feature
+
+There is one `FeatureKind::Sheet`, with three parts, each optional:
+
+1. **Surfaces:** new panels, from one of three sources, each made by the app's own surface
+   functions and stitched into the masters (see "Where the surfaces come from").
+   - A **sketch**. A closed region gives a plane. An open chain gives each piece pushed out
+     along a straight run: a line a plane, an arc a roll, and free-form curves once developables
+     land (#15743).
+   - An **edge** of the sheet, with a profile pushed along it: one line at an angle and length,
+     or a sketch chain.
+   - A **body**: its faces as they are (Convert, picked or all but the skipped ones), or one side
+     of a thin solid (Recognize).
+2. **Edges:** attributes to set. The edges new surfaces make take the rule's defaults: a sharp
+   corner bends, a tangent join is a seam, and every other edge is free or ripped. Any edge can be
+   given another attribute. A line drawn across a panel splits the panel there first, and that is
+   a fold.
+3. **Material:** edits on panels and bends. Add material (a tab), remove it (a cut, shadowed
+   through, or a perforation pattern) or press it (a bead). A countersink or counterbore comes only
+   from a feature made for it.
+
+One branch does what fifteen do now. It finds the sheet one way, reads the rule once, keys new
+panels by recipe and builds once. Laid flat is only a view, so no route has to refuse a sheet laid
+flat.
+
+### Material
+
+All of it is real geometry in the folded 3D body, the body the user sees and measures, and in the
+flat view built beside it. Nothing waits for an export to exist.
+
+**Cuts are shadowed through.** Every cut by a body is read against the sheet in its 3D folded
+state and shadowed: everything whose fiber through the thickness meets what the cut takes comes
+out, through the sheet and square to the panel (`sheet_surface_shadow` on main). Whatever would
+interfere with the sheet in 3D is removed. A sheet is cut on a laser, a punch or a waterjet, through
+and square, so a hole at a slant, a blind pocket or a cone becomes a through cut in the outline.
+Holes and cut-outs go anywhere on a panel, inside a bend's zone too. A hole in a bend is drawn on
+the master under the bend, in that panel's chart, and the bend's map carries it into the bend,
+folded and flat. #20684 does this for a cut made through a bend; the change after it moves the rest
+of `Sheet.cuts` into the panels. A tab adds to the outline the same way.
+
+**A cut that is not through and square is only ever a deliberate feature.** Countersinks and
+counterbores are done after the laser, at a drill or a press, never by the laser. They come only
+from a feature made for them, such as a Hole whose type is countersunk or counterbored, never from
+the shape of a general cut. A hole drilled into a panel's rim (#560) is the same. Main's Hole
+already says which faces are its seat: it builds the countersink and counterbore tools with
+`lineage::part_tool(tool, "csink")` and `"cbore"`, so their faces reach the central naming engine
+with those roles. The sheet keeps a seat only where the faces a cut made carry such a role, and
+shadows every other face. Each seat is kept as Onshape does: the sheet stores the feature's tool
+body, anchored to a panel face (the panel's key, which side, a point in the panel's developed chart
+and a direction there). The build places the tool at its anchor in the folded body, and at the
+same chart point on the same face in the flat body, and cuts it from both. It is stored once and
+placed twice, and neither placement is copied from the other.
+
+**Every tool cuts the same way, and finishing comes after Secondary Operations.** On a live
+sheet, whatever cuts into the body is shadowed through, whichever tool made the cut: a Fillet or
+Chamfer on a panel's top or bottom edge, a Split at a slant, a bevel left by any boolean. There is
+no per-tool refusal and no per-tool exception beyond the deliberate seats above. Shops unfold 3D
+models on the assumption that every wall is a normal cut with nothing interrupting the faces, and
+their unfolding software refuses a part that breaks it, or picks the wrong line and cuts in the
+wrong place. The shadow shows that in the viewport instead. Edge breaks, weld-prep bevels,
+tapping and other work done after the blank is cut and formed are still worth modelling. To keep
+them, the user adds Secondary Operations first: an explicit feature that ends the sheet model of
+that body. After it, those features stay on the body as on any solid, and the flat is the one from
+before it, which never carries them. The name says what comes after it, not that the part is
+done: a feature read as "done" gets added everywhere, and cuts placed after it go missing from the
+blank. So it warns twice. A cut after it that goes through the blank says it isn't in the flat
+pattern, because it is done after forming, and that it is cut in the blank if moved before
+Secondary Operations. And Secondary Operations that nothing after it needs says so. It replaces
+`altered_by`, which today ends a sheet without being asked when a fillet or a join reaches a bend.
+
+Main does it the other way round. Its cut routine reads no roles. It keeps a recess from any cut
+that stops inside the thickness on a floor parallel to the panel, and a countersink from any cone
+square to a flat panel (`sheet_surface_cuts.rs`), whatever feature made them. Each build copies
+the recesses into the flat as `pockets`, and the DXF writes those to its pocket layers. No laser or
+waterjet cuts a pocket. The recess came in with our own surface-first change (`057ef5f822`,
+landed in #9245), the countersink with #22051's fix (`42b868e298`). Under this rule those cuts are
+shadowed through, and `recesses`, `countersinks`, `bores` and `pockets` go. The one blind cut a
+laser makes is an engraving or etched mark. Where one is wanted it is a deliberate feature too, as
+Convert's engravings already are: the user picks those faces (`engrave`).
+
+**Perforation.** A pattern of holes, cut into the folded body, through bends too, so it shows in
+3D and is measured, and cut into the flat view the same way. The pattern is laid out on the
+developed surface. It runs on unbroken across bends on the flat. Its origin is anchored to a panel
+face in 3D (panel key, side, a chart point and a direction), never to the flat's corner. One pattern
+record covers three uses:
+
+- **Stock:** the whole sheet, bought perforated, with no laser work. The pattern runs straight
+  through every bend, as a press brake bends perforated stock. The holes are in the body and the
+  flat. The pattern says it is stock, so an export knows these holes are not cut.
+- **Field:** holes inside a region, on one panel or across several, lasered. Whether a field keeps
+  clear of bend zones is a setting on the field (a margin from bends, or none), not the order the
+  bends were made in. That replaces `perforation_joints`.
+- **Perforated bend style:** an attribute of a bend. Holes or slots in its zone, laid out by that
+  bend's radius, thickness, K-factor and angle, so they move with the bend. This is the lasered
+  bend style, and RFC #19721's stitch, wave and slot bends belong here. A living hinge is the same
+  idea on a roll, through the development module.
+
+There is no annotate mode. A panel with tens of thousands of holes is a speed problem, and speed
+work goes into the real build, not into leaving the holes out of the model.
+
+**Forms.** Beads and other pressed forms are in the folded body only. The flat view leaves the
+blank flat where a form sits, as main does today. Forms are not developed until a much later
+change, if ever. An export that marks a form reads it from its panel.
+
+**Attributes of holes.** Press-in hardware is an attribute of its hole, keyed by the feature that
+cut the hole, as the plan for names keys anything a feature makes. It follows the hole through
+later edits and copies, and goes only with the hole. Text cut through the sheet is holes with a
+letter attribute. Flat lists and exports read these attributes. Nothing is found by comparing
+flats, or copied into flat coordinates.
+
+### Two views, and exports that only read
+
+Every build makes two bodies for each part: the **folded** body and, beside it, the **flat**
+body (Onshape's simultaneous flat). Both come from one development. The build lays each panel out
+in its developed chart and folds that layout, so the flat layout already exists inside every build.
+The flat body is that layout given its thickness, with the same holes, perforation, countersinks
+and counterbores cut into it. Both are real bodies from the one build, not a second geometry, and
+neither is read back as state.
+
+- A feature can be drawn in either view. A sketch on the flat body maps back onto the masters
+  through the development (a flat point to a panel and a point in its chart). The masters change
+  and both views build again.
+- People unfold to edit the flat directly. With the flat view always there, they can edit it at
+  any time without unfolding. Unfold and refold stay for anyone who wants to work that way, but
+  only as a choice of view: between them, the part shows the flat view, and new features are drawn
+  on it. Those features still edit the masters, so every route works between them, and no route
+  has to ask whether a sheet is laid flat. Which panel the flat keeps in place is a setting of the
+  flat view. Designs saved with an unfold open as they are.
+
+Exports read the views and the masters, and store nothing:
+
+- The DXF reads the flat view: outline, holes, perforation (stock holes marked as not cut),
+  countersinks and counterbores, bend lines, forms, and the hardware and letter attributes of
+  holes. Export settings decide its layers, notes and labels from those.
+- So `labels`, `pockets` and the flat circles in `hardware` are deleted, not moved. The export
+  finds letters, hardware holes, countersinks and counterbores on the flat view, by their
+  attributes and the features that made them.
+- `angle_display` moves out of the rule into the drawing and export settings. The rule is the
+  material.
+
+### The fifteen, as one
+
+| Today | Surfaces | Edges | Material |
+|---|---|---|---|
+| Base | sketch, closed region | | |
+| Contour | sketch, open chain, run = `distance` | the rule's defaults | |
+| Convert | body, picked faces and those bends join | picked sharp edges bend | engravings |
+| SurfaceConvert | body, all faces but skipped ones | picked sharp edges bend | engravings |
+| Recognize | body, one side of a thin solid | modelled bends, picked sharp edges | |
+| Flange | edge, a line at `angle`, `height` long; set-backs and extensions are its run along the edge | bend at the edge (radius, K-factor, reliefs) | the profile's holes |
+| Path | edge, a sketch chain | bends at its corners | |
+| Hem | edge, a line back at 180°, `length` long | bend at the edge, `Datum::Tangent`, radius half the hem gap | |
+| Fold | | a line across a panel: bend by `angle` | |
+| Jog | | two lines across a panel: bend, bend back | |
+| Tab | | | add |
+| Perforate | | a perforated bend style | remove, in a pattern: stock or a field, through bends, in the 3D body |
+| Bead | | | press, along lines, in the folded body only |
+| CornerJoin | | how two bends meet | |
+| Unfold | none: kept only as a choice of which view later features are drawn in | | |
+
+The six placement vocabularies become three shared answers, one word list each:
+
+- which side the material lies on;
+- which line of the bend lies on what you drew: its sharp, either tangent line, or its middle;
+- where a length is measured from.
+
+### Names
+
+This fits the plan of record. Panels keep recipe keys, never indexes. The six `PanelMade` recipes
+become four, one per source:
+
+- a sketch curve (today's `Sketch`, `Contour` and `Chain`);
+- a rim (`Bend`);
+- a split line (`Fold`);
+- a face of a body (`Converted`), keyed by the face's name from the central engine, not its
+  index.
+
+Side lists that point at panels and joints by index go away with the lists. What they say moves
+onto the panel or edge.
+
+### Where the surfaces come from
+
+The tools keep their inputs. Contour takes a sketch, Flange and Hem an edge, Path an edge and a
+sketch chain, Convert a body. What changes is what runs behind them, the same for every tool:
+
+1. The tool turns its inputs into surfaces with the app's own surface functions: Patch for a
+   closed region, Extrude for an open chain or a profile on an edge. These are the functions
+   `surface.patch` and `surface.extrude` run. The sheet has no sweep of its own.
+2. The surfaces are stitched into the masters as panels. Each edge where a new panel meets the
+   sheet takes its attribute from the rule (a sharp corner bends, a tangent join is a seam, any
+   other edge is free), unless the tool sets another.
+3. The one sheet update builds the sheet.
+
+Convert is step 2 alone: a body's faces stitched in. Every other tool is step 1, then step 2. A tool
+that places its surface by the rule (where a flange stands against its edge) works out where its
+profile goes before step 1; the surface functions don't need to know the rule.
+
+On main, none of the sheet tools calls the app's surface functions. `SurfaceSheet::contour` builds
+its panels from the profile's segments itself, and Flange, Path and Hem build theirs through
+`add_panel` and its helpers. That duplication goes. Step 2 also lets a surface join a sheet that
+already exists, which main's Convert can't do: it always makes a new sheet.
+
+## Order of work
+
+This is a series of small changes, not one. Most of it is open for anyone to take.
+
+### Rules for every change
+
+- **One behavior.** Either nothing changes result (a refactor: the tests pass as they are, and no
+  salt is needed), or one thing users can see changes. A visible change comes with a test that
+  fails before it, and a saved-design test with a salt; #20684 shows the pattern.
+- **Small.** About the size of #20684 (under 500 lines added, tests included).
+- **No flags and no aliases.** A format change upgrades saved designs on open, in the same change.
+- **A plain description.** Start with what the user sees and a number before and after, then name
+  the step below.
+- **No stacks.** Land one change before opening the next that touches the same files.
+- **The rules above.** Nothing is kept for an export. No index or order decides what something is.
+  No sheet-only copy of a routine the app already has.
+
+### Taking a step
+
+A step marked **taken** has an owner. Every other step has an issue, linked at its number. Take
+one the way `CONTRIBUTING.md` says: open a draft PR titled `<summary> (#N)` with the issue's
+number, or comment `/claim` on the issue first. The claim bot records it, and a claim lapses if no
+draft PR follows. Within a track, take the steps in order unless one says what it needs. Tracks
+touch different files and can go side by side.
+
+### Cuts (`sheet_surface_cuts.rs`)
+
+1. **Taken, open as #20684.** A hole or notch drawn under a bend is cut on through the bend.
+2. **Taken, open as #34206.** The rest of `Sheet.cuts` moves into the panels' outlines.
+3. **Taken.** A countersink is kept only where its faces carry a countersunk Hole's `csink` or
+   `far_csink` role. Any other cone is shadowed through.
+4. **Taken.** A cut that stops inside the thickness is shadowed through. A recess comes only from
+   Convert's picked engravings. Saved designs whose cuts made a recess rebuild with the shadow and
+   say so.
+
+### Perforation (`sheet_surface_perforation.rs`, `sheet.rs`)
+
+5. [#34177][34177] Holes in bend zones, in the 3D body, carried by the bend's map. Needs 2.
+6. [#34178][34178] Speed only: a large field built into the body fast enough to always be there, with a
+   timing test. Nothing changes result.
+7. [#34179][34179] The annotate mode goes; every field is in the body. Saved annotate fields
+   upgrade. Needs 5 and 6.
+8. [#34180][34180] The pattern anchored on a panel face instead of the flat's corner; `from_right`
+   goes. The upgrade sets each saved field's anchor where the old corner put it, so no saved hole
+   moves.
+9. [#34181][34181] Clearance from bends is a setting on the field, not the order the bends were made
+   in; `perforation_joints` goes. The upgrade lists the bends each saved field kept clear of.
+10. [#34182][34182] Stock perforation: the whole sheet, marked as not cut for exports.
+11. [#34183][34183] The perforated bend style, once RFC #19721 settles.
+
+### Exports read only (`bend_notes.rs`, `crates/engine/src/cmd/sheet.rs`)
+
+12. [#34184][34184] `angle_display` moves out of the rule into the drawing and export settings, with a
+    format upgrade.
+13. [#34185][34185] Each hole in a panel's outline remembers the feature and role that cut it. Nothing
+    changes result.
+14. [#34186][34186] Press-in hardware is read from its hole; the comparison of flats in
+    `sheet_hardware::marks` goes. Needs 13.
+15. [#34187][34187] Letters are read from their holes; `labels` goes. Needs 13.
+16. [#34188][34188] The DXF's pocket layers are read from engravings and countersinks; `pockets` goes.
+    Needs 4.
+
+### One front and names (`eval_more.rs`)
+
+17. [#34189][34189] One front that every `sheet_eval` branch calls: find the sheet, read the rule, key
+    new panels, build. Nothing changes result; two or three changes, by group of branches. Where
+    routes disagree today (Tab, Perforate and CornerJoin on a sheet laid flat, Perforate taking the
+    newest sheet), each fix is a change of its own.
+18. **Taken, open as #34323.** Converted panels keyed by face name, not index, with an upgrade
+    tested from a saved file. Stands alone.
+19. [#34190][34190] Reliefs onto their bends. Nothing changes result.
+20. [#34191][34191] Beads onto their panels. Nothing changes result.
+21. [#34192][34192] The naming history (`recipes`, `sketch_curves`, `converted_boundaries`,
+    `converted_rips`) onto the panels and edges it describes. Nothing changes result.
+
+### One kind (`document.rs`, `eval_more.rs`)
+
+22. **Taken, the example.** `FeatureKind::Sheet`, the stitch into the masters, and Contour moved
+    onto them, making its surfaces with the app's Extrude. Every other family follows this change's
+    shape. Needs 18.
+23. [#34193][34193] Base, on the app's Patch.
+24. [#34194][34194] The edge tools: Flange, Path, Hem.
+25. [#34195][34195] The split lines: Fold, Jog.
+26. [#34196][34196] Material: Tab, Perforate, Bead.
+27. [#34197][34197] Corner joins.
+28. [#34198][34198] The body sources: Convert, SurfaceConvert, Recognize.
+29. [#34199][34199] The six placement vocabularies into three questions.
+
+Steps 23 to 28 each need 22, move one family into `Sheet` with an upgrade on open, and delete that
+family's own panel building.
+
+### The flat view (later)
+
+30. [#34200][34200] The flat body built beside the folded one, to look at.
+31. [#34201][34201] Drawing on the flat maps back onto the masters.
+32. [#34202][34202] Unfold becomes a choice of view; no route refuses a sheet laid flat.
+
+### Parts (`sheet_surface.rs`, `sheet_surface_fold.rs`, `sheet_surface_cuts.rs`)
+
+33. [#34204][34204] One body per part. The build makes a body for each piece of the development,
+    each with its own flat, so panels joined only by rips are separate bodies. A saved sheet of
+    several parts opens as several bodies and says so.
+34. [#34205][34205] A cut that splits a panel leaves two panels named from history. `loose` and
+    `Left::Apart` go, and a sheet that a cut leaves in pieces is several bodies. Needs 2 and 33.
+35. [#34667][34667] Flanges on two sheets that share an edge. The stitch makes the shared edge a
+    rip, the sheets stay two bodies, and a flange on each meets the other at an ordinary corner
+    across that rip, with its lap, whichever features made them. This replaces the cross-body
+    corner path in #27890: no combined sheet, no side list, no outline written back from a build.
+    Sheets of different gauges are different masters, with no rip between them. Needs 22 and 33.
+36. [#35112][35112] Secondary Operations: an explicit feature ends a body's sheet model.
+    Features after it stay on the body, and the flat is taken from before it. It warns when a cut
+    after it goes through the blank (not in the flat pattern) and when nothing after it needs it.
+    `altered_by` goes: a cut by any tool into a live sheet is shadowed through, and anything else
+    that would change a live sheet's body outside a sheet feature is refused with "add Secondary
+    Operations first". Needs 2.
+37. [#35113][35113] The shadow's refusals go. The shadow is already the whole region of fibers that
+    meet what a cut took, from both faces and every fold inside the thickness. It still refuses a
+    leaning cut that reaches the sheet's outline (a formed tube coped into a plate's edge), walls
+    that don't run from face to face (a rounded or chamfered face edge, a drill point), and walls
+    whose shapes overlap in the flat. Each is shadowed through instead, tested on a tube at a slant,
+    a ball and a torus. Needs 4.
+
+Each step leaves every sheet that builds today building the same, except where the step says
+otherwise and tests it.
+
+[34177]: https://github.com/tangency-labs/solidcraft/issues/34177
+[34178]: https://github.com/tangency-labs/solidcraft/issues/34178
+[34179]: https://github.com/tangency-labs/solidcraft/issues/34179
+[34180]: https://github.com/tangency-labs/solidcraft/issues/34180
+[34181]: https://github.com/tangency-labs/solidcraft/issues/34181
+[34182]: https://github.com/tangency-labs/solidcraft/issues/34182
+[34183]: https://github.com/tangency-labs/solidcraft/issues/34183
+[34184]: https://github.com/tangency-labs/solidcraft/issues/34184
+[34185]: https://github.com/tangency-labs/solidcraft/issues/34185
+[34186]: https://github.com/tangency-labs/solidcraft/issues/34186
+[34187]: https://github.com/tangency-labs/solidcraft/issues/34187
+[34188]: https://github.com/tangency-labs/solidcraft/issues/34188
+[34189]: https://github.com/tangency-labs/solidcraft/issues/34189
+[34190]: https://github.com/tangency-labs/solidcraft/issues/34190
+[34191]: https://github.com/tangency-labs/solidcraft/issues/34191
+[34192]: https://github.com/tangency-labs/solidcraft/issues/34192
+[34193]: https://github.com/tangency-labs/solidcraft/issues/34193
+[34194]: https://github.com/tangency-labs/solidcraft/issues/34194
+[34195]: https://github.com/tangency-labs/solidcraft/issues/34195
+[34196]: https://github.com/tangency-labs/solidcraft/issues/34196
+[34197]: https://github.com/tangency-labs/solidcraft/issues/34197
+[34198]: https://github.com/tangency-labs/solidcraft/issues/34198
+[34199]: https://github.com/tangency-labs/solidcraft/issues/34199
+[34200]: https://github.com/tangency-labs/solidcraft/issues/34200
+[34201]: https://github.com/tangency-labs/solidcraft/issues/34201
+[34202]: https://github.com/tangency-labs/solidcraft/issues/34202
+[34204]: https://github.com/tangency-labs/solidcraft/issues/34204
+[34205]: https://github.com/tangency-labs/solidcraft/issues/34205
+[34667]: https://github.com/tangency-labs/solidcraft/issues/34667
+[35112]: https://github.com/tangency-labs/solidcraft/issues/35112
+[35113]: https://github.com/tangency-labs/solidcraft/issues/35113
