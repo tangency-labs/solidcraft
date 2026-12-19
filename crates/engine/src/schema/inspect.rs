@@ -1034,6 +1034,9 @@ pub struct TimelineEntry {
     /// An informational message when a hole's start moved to the first face.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// A notice when a join kept touching bodies separate, with the edit to make one body.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<super::features::FeatureNotice>,
     /// How long it took to evaluate (ms); `null` when it has no result.
     pub ms: Option<f64>,
 }
@@ -1066,6 +1069,9 @@ pub struct TimelineSummary {
     /// An informational message when a hole's start moved to the first face.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// A notice when a join kept touching bodies separate, with the edit to make one body.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<super::features::FeatureNotice>,
     /// Present, and true, only when it is suppressed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suppressed: Option<bool>,
