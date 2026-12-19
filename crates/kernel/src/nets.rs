@@ -26,6 +26,18 @@ pub fn face_net(body: &crate::Body, face: usize, max_points: usize) -> Result<Fa
     }
 }
 
+/// The control net an Edit Face moves on face `face` of `body`: a B-spline face's own, or an
+/// analytic face's exact NURBS form over it, which the edit keeps
+/// ([`solidcraft_kernel_api::ControlNets::edit_net`]).
+///
+/// # Errors
+/// As [`face_net`]; an analytic face with no exact NURBS form over it, by its kind.
+pub fn edit_net(body: &crate::Body, face: usize, max_points: usize) -> Result<FaceNet, NetRefused> {
+    match which(OpKind::ControlNets) {
+        Which::Solidcore => Solidcore.edit_net(body, face, max_points),
+    }
+}
+
 /// The findings on the control net of the B-spline surface face `face` of `body` lies on: nearly
 /// coincident control points, uneven crease runs, and the knots that can be removed within
 /// `tolerance` with the kernel's certified bound.

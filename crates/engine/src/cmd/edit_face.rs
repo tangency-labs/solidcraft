@@ -1,8 +1,11 @@
-//! Edit Face (`surface.edit_face`): control points of one B-spline face of a body moved in place,
-//! kept as an offset field over the face (`kernel::nets::face_field`) that the feature adds again
-//! on every evaluation (`kernel::nets::field_face`). The body keeps its name, its faces, edges and
-//! their names; the edit is one feature and one undo step. An analytic face is refused, never
-//! converted to a spline.
+//! Edit Face (`surface.edit_face`): control points of one face of a body moved in place, kept as
+//! an offset field over the face (`kernel::nets::face_field`) that the feature adds again on every
+//! evaluation (`kernel::nets::field_face`). The body keeps its name, its faces, edges and their
+//! names; the edit is one feature and one undo step. A B-spline face is edited on its own net; an
+//! analytic face (plane, cylinder, cone, sphere, torus) on its exact NURBS form
+//! (`kernel::nets::edit_net`), which the edited face keeps: the user asked for the conversion.
+//! A neighbour follows a moved edge where it can (a spline sharing the edge's row, a plane the
+//! edge stays in), and the edit is refused naming the one that can't.
 //!
 //! The pick goes into the frame of the body under it as Rebuild Surface's do (`frames`), and the
 //! moves are displacements in that body's frame.
@@ -34,9 +37,13 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("surface.edit_face", "E
          (the side's edge stays) | g1 (and the tangent across it) | g2 (and the curvature)}, u_min being net row 0; name?. \
          Keeps the moves as an offset field over the face, added again whenever the design is evaluated, so the edit \
          follows the face through upstream changes, and fails naming what changed where it cannot (the face gone, \
-         split, merged, reversed, trimmed, no longer a spline, or its net changed under a moved side: net_changed). \
-         Refuses an analytic face (not_spline; never converted), a trimmed or rational face (trimmed, rational), a move \
-         outside the net or held by a lock. → the feature's result, plus body, face, face_name, degree {u,v}, count {u,v} \
+         split, merged, reversed, trimmed, or its net changed under a moved side: net_changed). An analytic face \
+         (plane, cylinder, cone, sphere, torus) needs freeform: true (Convert to freeform, the user's choice; else \
+         refused not_spline) and is then edited on its exact NURBS form (model.control_net with edit: true reads its \
+         points), which the face keeps. A neighbour follows a moved \
+         edge where it can (a spline on the edge's row, a plane the edge stays in); else refused naming it. Refuses a \
+         face with no net (not_spline: a blend by its definition), a trimmed spline face (trimmed), a move outside the \
+         net or held by a lock. → the feature's result, plus body, face, face_name, degree {u,v}, count {u,v} \
          and largest_move_mm",
     )];
 
@@ -83,10 +90,12 @@ fn edit_face(s: &mut Session, p: &Value) -> Result<Value> {
     let mb = model.body(&model_name).ok_or_else(|| bad(cmd, format!("no body `{model_name}`")))?.clone();
     let fi = solidcraft_doc::appearance::one_face_at(&mb, at)
         .map_err(|held| bad(cmd, solidcraft_doc::appearance::one_face_problem(&model_name, at, &held)))?;
+    let freeform = p.get("freeform").and_then(Value::as_bool).unwrap_or(false);
+    needs_freeform(cmd, &mb, fi, freeform)?;
     // The face's net now (refused for an analytic, trimmed or rational face in its own words), and
     // the field the moves make on it.
     let refusal = |why: &dyn std::fmt::Display, code: &str| bad(cmd, format!("{why} ({code})"));
-    let net = crate::kernel::nets::face_net(&mb.body, fi, usize::MAX).map_err(|why| refusal(&why, why.code()))?;
+    let net = crate::kernel::nets::edit_net(&mb.body, fi, usize::MAX).map_err(|why| refusal(&why, why.code()))?;
     let field = crate::kernel::nets::face_field(&mb.body, fi, &moves, locks).map_err(|why| refusal(&why, why.code()))?;
     if field.is_zero() {
         return Err(bad(cmd, "the moves move nothing"));
@@ -102,6 +111,7 @@ fn edit_face(s: &mut Session, p: &Value) -> Result<Value> {
             vectors: field.vectors.clone(),
         },
         made_on: EditFaceBase { degree: net_counts(net.degree), count: net_counts(net.count), same_sense: net.same_sense },
+        freeform,
     };
     let mut out = add_feature(s, p, kind)?;
     let after = s.model.state();
@@ -117,6 +127,18 @@ fn edit_face(s: &mut Session, p: &Value) -> Result<Value> {
         o.insert("largest_move_mm".into(), json(serde_json::to_value(largest_move_mm))?);
     }
     Ok(out)
+}
+
+/// An analytic face (plane, cylinder, cone, sphere, torus) is edited only after Convert to
+/// freeform (`freeform: true`), never converted behind the user's back.
+fn needs_freeform(cmd: &str, mb: &solidcraft_doc::ModelBody, face: usize, freeform: bool) -> Result<()> {
+    match crate::kernel::nets::face_net(&mb.body, face, usize::MAX) {
+        Err(crate::kernel::nets::NetRefused::NotSpline { kind }) if !freeform => Err(bad(
+            cmd,
+            format!("the face is a {kind}, not a spline: pick Convert to freeform (freeform: true) to edit it on its exact NURBS form (not_spline)"),
+        )),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
