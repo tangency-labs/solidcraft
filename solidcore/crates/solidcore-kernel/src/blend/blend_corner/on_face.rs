@@ -482,7 +482,10 @@ pub fn fit_cylindrical_spring(
             lo = lo.min(bound.lo);
             hi = hi.max(bound.hi);
         }
-        near = chord.clamp(lo, hi);
+        if !(lo < hi) {
+            return Ok(None);
+        }
+        near = chord.max(lo).min(hi);
         let mut cells = VecDeque::from([(near, hi), (lo, near)]);
         let mut seed = None;
         // Two cells at the root and up to six rounds of binary subdivision.
