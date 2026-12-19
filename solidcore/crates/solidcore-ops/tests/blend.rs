@@ -3441,6 +3441,83 @@ fn chamfers_by_sides_turn_over_where_a_rim_runs_into_a_post_foot() {
     }
 }
 
+/// #24060's chamfers are built in two turns on a copy of the slot. A finish judge moves the
+/// slot 100 mm in x on the first result with fewer faces than the whole chamfer's 11: a turn's,
+/// built while only the copy is open. The turns' result, built on the slot before the move,
+/// must not replace the moved slot, and the moved slot still chamfers to the case's volume
+/// (measured moved back, where the case derives it).
+#[test]
+fn turned_over_chamfers_keep_a_concurrent_move() {
+    use solidcore_ops::body::FinishJudge;
+    use solidcore_ops::PointClass;
+    use std::sync::OnceLock;
+    const V: f64 = 16_230.653_924_441;
+    const SHIFT: [[f64; 4]; 4] = [
+        [1., 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., 1., 0.],
+        [100., 0., 0., 1.],
+    ];
+    const BACK: [[f64; 4]; 4] = [
+        [1., 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., 1., 0.],
+        [-100., 0., 0., 1.],
+    ];
+    static SUBJECT: OnceLock<Body> = OnceLock::new();
+    static MOVED: OnceLock<()> = OnceLock::new();
+    // (the judge's signature; a panic in it is swallowed, so the test asserts what it stored)
+    #[allow(clippy::needless_pass_by_value)]
+    fn moves(result: Body) -> Option<bool> {
+        if MOVED.get().is_none() && result.counts().unwrap()[0] < 11 {
+            SUBJECT.get().unwrap().transform(&SHIFT).unwrap();
+            MOVED.set(()).unwrap();
+        }
+        None
+    }
+
+    all_fixes();
+    let (slot, edges) = slot_and_post();
+    let counts = slot.counts().unwrap();
+    SUBJECT.set(slot).unwrap();
+    let body = SUBJECT.get().unwrap();
+    let got = blend_with(
+        body,
+        Blend::Chamfer,
+        &edges,
+        &[1.0],
+        &[],
+        Corners::Filled,
+        BlendOptions {
+            judge: Some(FinishJudge(moves)),
+            ..BlendOptions::default()
+        },
+    );
+    assert!(MOVED.get().is_some(), "no turn was judged: {got:?}");
+    assert!(matches!(got, Err(Error::ChangedMeanwhile)), "{got:?}");
+    // the slot as the move left it
+    assert_eq!(body.counts().unwrap(), counts);
+    assert_eq!(
+        body.classify_point([70., 0., 5.]).unwrap(),
+        PointClass::Inside
+    );
+    assert_eq!(
+        body.classify_point([-30., 0., 5.]).unwrap(),
+        PointClass::Outside
+    );
+    let moved = [
+        [100., 10., 10.],
+        [65., 0., 10.],
+        [100., -10., 10.],
+        [115., 0., 10.],
+    ]
+    .map(|p| nearest_edge(body, p));
+    blend(body, Blend::Chamfer, &moved, &[1.0], &[], Corners::Filled).unwrap();
+    assert_eq!(body.counts().unwrap(), [11, 25, 16]);
+    body.transform(&BACK).unwrap();
+    assert!(rel(volume(body), V) < 1e-9, "{}", volume(body));
+}
+
 /// The Ø40 x 60 cylinder of #24995, its top rim rounded R2, a Ø4.8 notch 20 deep cut into the
 /// rim at +y (90 degrees from the seam), and the tangent chain of the notch's edge in the top
 /// face: that edge, the two on the round and the two down the side, all on the notch's wall.
@@ -13681,6 +13758,80 @@ fn a_plate_s_twelve_edges_at_half_its_thickness_are_a_full_round() {
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
 }
 
+/// #23551's two turns are built on a copy of the 40 x 30 x 6 plate. A finish judge moves the
+/// plate 100 mm in x on the first turn's result, the plate with its four upright edges rounded
+/// (10 faces; no blend of all twelve edges has so few, so the plate itself is never open then).
+/// The turns' result, built before the move, must not replace the moved plate, and the moved
+/// plate is still the full round, 4896 + 558 pi (measured moved back).
+#[test]
+fn a_plate_s_full_round_in_turns_keeps_a_concurrent_move() {
+    use solidcore_ops::body::FinishJudge;
+    use solidcore_ops::PointClass;
+    use std::sync::OnceLock;
+    const SHIFT: [[f64; 4]; 4] = [
+        [1., 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., 1., 0.],
+        [100., 0., 0., 1.],
+    ];
+    const BACK: [[f64; 4]; 4] = [
+        [1., 0., 0., 0.],
+        [0., 1., 0., 0.],
+        [0., 0., 1., 0.],
+        [-100., 0., 0., 1.],
+    ];
+    static SUBJECT: OnceLock<Body> = OnceLock::new();
+    static MOVED: OnceLock<()> = OnceLock::new();
+    // (the judge's signature; a panic in it is swallowed, so the test asserts what it stored)
+    #[allow(clippy::needless_pass_by_value)]
+    fn moves(result: Body) -> Option<bool> {
+        if MOVED.get().is_none() && result.counts().unwrap()[0] == 10 {
+            SUBJECT.get().unwrap().transform(&SHIFT).unwrap();
+            MOVED.set(()).unwrap();
+        }
+        None
+    }
+
+    solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let size = [40.0, 30.0, 6.0];
+    let plate = make_box([0.0; 3], size).unwrap();
+    let edges = box_edges(&plate, size);
+    SUBJECT.set(plate).unwrap();
+    let body = SUBJECT.get().unwrap();
+    let got = blend_with(
+        body,
+        Blend::Round,
+        &edges,
+        &[3.0],
+        &[],
+        Corners::Filled,
+        BlendOptions {
+            judge: Some(FinishJudge(moves)),
+            ..BlendOptions::default()
+        },
+    );
+    assert!(MOVED.get().is_some(), "no turn was judged: {got:?}");
+    assert!(matches!(got, Err(Error::ChangedMeanwhile)), "{got:?}");
+    // the plate as the move left it
+    assert_eq!(body.counts().unwrap(), [6, 12, 8]);
+    assert_eq!(
+        body.classify_point([120., 15., 3.]).unwrap(),
+        PointClass::Inside
+    );
+    assert_eq!(
+        body.classify_point([20., 15., 3.]).unwrap(),
+        PointClass::Outside
+    );
+    // all twelve edges of the moved box, whatever their order
+    let all: Vec<usize> = (0..12).collect();
+    let made = blend(body, Blend::Round, &all, &[3.0], &[], Corners::Filled).unwrap();
+    assert!(made.dropped.iter().all(|d| !d), "{made:?}");
+    assert_eq!(body.counts().unwrap(), [18, 32, 16]);
+    body.transform(&BACK).unwrap();
+    let want = 4896.0 + 558.0 * PI;
+    assert!(rel(volume(body), want) < 1e-9, "{} vs {want}", volume(body));
+}
+
 /// solidcore#3577: a plate whose upright faces meet at any angle, all its edges rounded at half
 /// its thickness, is a full round too. Rounding all edges of a convex solid at one radius r is
 /// its opening (shrink by r, then swell by r), whatever its corners' angles, so the solid is the
@@ -23314,6 +23465,48 @@ fn a_flat_touching_a_cone_s_rim_is_refused_where_the_cut_would_take_other_materi
     assert!((volume(&body) - before).abs() < 1e-9);
 }
 
+/// The straight cut of [`cone_with_a_flat_touching_its_rim`] at radius 5 spans x = -91.6 to
+/// 91.6, between the flat y = 50, the top z = 100 and the round about y = 45, z = 95. A 0.1 mm
+/// cube from (20, 49.5, 99.5) is a solid of its own wholly inside that sliver (6.36 from the
+/// round's axis, rho 53.4 against the cone's 50.25): the cut takes it whole and leaves no face
+/// of the sliver, so the fillet is refused and the body kept. The same cube at x = 150 is
+/// clear: the chain rounds to its derived volume, the cube kept.
+#[test]
+fn a_flat_touching_a_cone_s_rim_keeps_an_unselected_solid() {
+    use solidcore_ops::{boolean::union_all_with, Contract, PointClass};
+    all_fixes();
+    for (corner, clear) in [([20.0, 49.5, 99.5], false), ([150.0, 0.0, 0.0], true)] {
+        let (cone, _) = cone_with_a_flat_touching_its_rim();
+        let cube = make_box(corner, [0.1; 3]).unwrap();
+        let body = union_all_with(vec![cone, cube], Contract::Proved).unwrap();
+        let centre = corner.map(|c| c + 0.05);
+        assert_eq!(body.solid_count().unwrap(), 2);
+        assert_eq!(body.classify_point(centre).unwrap(), PointClass::Inside);
+        let pick = edge_at(&body, [3125.0_f64.sqrt(), 50.0, 50.0]);
+        let chain = tangent_chain(&body, None, &[pick], &[], PI / 360.0)
+            .unwrap()
+            .members;
+        let before = body.to_record().unwrap().0;
+        let result = blend(&body, Blend::Round, &chain, &[5.0], &[], Corners::Filled);
+        assert_eq!(body.solid_count().unwrap(), 2);
+        assert_eq!(body.classify_point(centre).unwrap(), PointClass::Inside);
+        if clear {
+            assert_eq!(result.unwrap().dropped, vec![false; chain.len()]);
+            let want = TOUCHING_FLAT_ROUNDED[4] + 1e-3;
+            assert!((volume(&body) - want).abs() < 2e-3, "{}", volume(&body));
+        } else {
+            match result {
+                Err(Error::CornerUnsupported { at: Some(at), .. }) => {
+                    let off = (Vec3::from(at) - Vec3::new(0.0, 50.0, 100.0)).length();
+                    assert!(off < 1e-6, "{at:?}");
+                }
+                other => panic!("expected the corner refused, got {other:?}"),
+            }
+            assert_eq!(body.to_record().unwrap().0, before);
+        }
+    }
+}
+
 /// A round's rail on its own round takes its edge/face gap from the net's certificate
 /// (`blend_rail_gap`), with no drop onto the exact definition: the rail is the net's row of its
 /// foot on the net's own parameter, so the gap is the net's certified bound plus rounding. It is
@@ -29419,4 +29612,58 @@ fn a_touching_bore_round_keeps_a_concurrent_move() {
         &face.surface,
         Surface::Torus { frame, .. } if (Vec3::from(frame.origin) - bridge).length() < 1e-8
     )));
+}
+
+/// The kernel's touching-faces plan as a crate outside solidcore calls it: `plan` and
+/// `round_face` take the kernel, and each round says how its section is swept (`Travel`). On
+/// the bevel's touching bore the section turns about the bore's axis, which the top meets at
+/// (0, 0, 15); on #26813's cone it runs straight along the line the flat and the top cross in,
+/// past the flat's outline (x = 86.6 either way) by the radius. Before the cut neither body has
+/// the round's face.
+#[test]
+fn the_touching_faces_plan_reads_its_travel_downstream() {
+    use solidcore::blend::touching_faces::{plan, round_face, TouchingRound, Travel};
+    use solidcore::{Brep, Result as Out};
+    // the calling convention, fixed at compile time
+    type Plan = fn(&Kernel, &mut Brep, &[EdgeId], &[f64], f64) -> Out<Vec<TouchingRound>>;
+    type RoundFace = fn(&Kernel, &Brep, &TouchingRound) -> Out<Option<(FaceId, [EdgeId; 2])>>;
+    let _: Plan = plan;
+    let _: RoundFace = round_face;
+
+    all_fixes();
+    let planned = |body: &Body, chain: &[usize], r: f64| {
+        let (k, mut brep) = kernel_copy(body);
+        let picked: Vec<EdgeId> = chain.iter().map(|&i| brep.edge_list()[i]).collect();
+        let rounds = plan(&k, &mut brep, &picked, &[r], PI / 90.0).unwrap();
+        assert_eq!(rounds.len(), 1, "{rounds:?}");
+        let round = rounds.into_iter().next().unwrap();
+        assert_eq!(round.radius.to_bits(), r.to_bits());
+        assert_eq!(round_face(&k, &brep, &round).unwrap(), None);
+        round
+    };
+    let bore = bevel_with_a_touching_bore(1.);
+    let pick = edge_at(&bore, [2.4, 3.2, 14.2]);
+    let chain = tangent_chain(&bore, None, &[pick], &[], PI / 360.).unwrap();
+    match planned(&bore, &chain.members, 0.2).travel {
+        Travel::Circular { origin } => {
+            assert!(
+                (origin - Vec3::new(0., 0., 15.)).length() < 1e-6,
+                "{origin:?}"
+            );
+        }
+        Travel::Straight { length } => panic!("the bore's round runs straight, {length}"),
+    }
+    let (cone, chain) = cone_with_a_flat_touching_its_rim();
+    let round = planned(&cone, &chain, 5.0);
+    assert!(
+        (round.at - Vec3::new(0., 50., 100.)).length() < 1e-6,
+        "{:?}",
+        round.at
+    );
+    match round.travel {
+        Travel::Straight { length } => {
+            assert!(length >= 2.0 * (7500.0_f64.sqrt() + 5.0) - 1e-5, "{length}");
+        }
+        Travel::Circular { origin } => panic!("the flat's round turns about {origin:?}"),
+    }
 }

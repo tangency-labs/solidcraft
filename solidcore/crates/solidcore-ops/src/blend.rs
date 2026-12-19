@@ -3768,7 +3768,9 @@ fn blend_impl_in(
                     crossing_in_turns(body, asked, kind, options, &crossing)
                 }) {
                     Ok(Some(made)) => return Ok(made),
-                    Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
                     Ok(None) | Err(_) => {}
                 }
             }
@@ -3836,7 +3838,9 @@ fn blend_impl_in(
                     full_round_in_turns(body, asked, options)
                 }) {
                     Ok(Some(made)) => return Ok(made),
-                    Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
                     Ok(None) | Err(_) => {}
                 }
             }
@@ -3883,12 +3887,15 @@ impl AttributeHandlers for TurnMade {}
 /// carries its asked edge's tag ([`Picked`]) through the turns, and a turn rounds the edges
 /// carrying its asked edges' tags, each at its radius; the faces each turn made are marked
 /// ([`TurnMade`]) and returned, as [`Blended::made`], by index in the result's face list.
-/// `body` takes the result. `None`, `body` untouched, where an asked edge is not found again,
-/// fewer than two turns are needed, or a turn is refused in both orders
+/// `body` takes the result only if nothing has opened it to change since the turns' copy was
+/// taken ([`Body::take_from_unchanged`]). `None`, `body` untouched, where an asked edge is not
+/// found again, fewer than two turns are needed, or a turn is refused in both orders
 /// of the turns (the body's, then the other way round: [`in_turns`]).
 ///
 /// # Errors
-/// The kernel's errors from tagging and reading the copies; a turn's cancellation.
+/// The kernel's errors from tagging and reading the copies; a turn's cancellation;
+/// [`Error::ChangedMeanwhile`], `body` as the other call left it, where another call changed
+/// `body` while the turns were built.
 fn crossing_in_turns(
     body: &Body,
     asked: Asked<'_>,
@@ -3977,8 +3984,10 @@ fn crossing_in_turns(
             caps: None,
             whole: kind == Blend::Chamfer,
         };
-        if let Some((out, made, _)) = in_turns(body, turned, &sequence)? {
-            body.take_from(&out);
+        if let Some((out, made, seen)) = in_turns(body, turned, &sequence)? {
+            if !body.take_from_unchanged(&out, seen) {
+                return Err(Error::ChangedMeanwhile);
+            }
             return Ok(Some(Blended {
                 dropped: vec![false; edges.len()],
                 holes: Vec::new(),
@@ -4474,14 +4483,17 @@ const TURN_OVER_FOLDED: f64 = 3.106_686_068_549_906_5;
 /// turned-over concave ones (and the concave edges that run on from them), the second those, each
 /// at its own distance, as [`in_turns`] builds them (the edges found again by their tags,
 /// `options` the options of both turns). The order is decided from the geometry before
-/// anything is built. `body` takes the result.
+/// anything is built. `body` takes the result only if nothing has opened it to change since
+/// the turns' copy was taken ([`Body::take_from_unchanged`]).
 ///
 /// `None`, `body` untouched, where no asked edge turns over, an asked edge is not found again
 /// or a turn is refused (the chamfers are then built together, as before), or where the
 /// measures that decide it are refused (a pcurve the kernel cannot build).
 ///
 /// # Errors
-/// A turn's cancellation, and the session running out of fuel.
+/// A turn's cancellation, and the session running out of fuel; [`Error::ChangedMeanwhile`],
+/// `body` as the other call left it, where another call changed `body` while the turns were
+/// built.
 fn turned_over_in_turns(
     body: &Body,
     asked: Asked<'_>,
@@ -4515,8 +4527,10 @@ fn turned_over_in_turns(
         whole: false,
     };
     match in_turns(body, turned, &[0, 1]) {
-        Ok(Some((out, made, _))) => {
-            body.take_from(&out);
+        Ok(Some((out, made, seen))) => {
+            if !body.take_from_unchanged(&out, seen) {
+                return Err(Error::ChangedMeanwhile);
+            }
             Ok(Some(Blended {
                 dropped: vec![false; edges.len()],
                 holes: Vec::new(),
@@ -4571,14 +4585,17 @@ fn turned_over_second(
 /// same edges go second, each chamfered with `distance` along its first face and `second` on
 /// the other, the first face found again in each turn by its tag ([`AlongOf`]). A chamfer by
 /// sides whose sizes match an equal-distance chamfer is that chamfer, so it gets its shape.
-/// `body` takes the result.
+/// `body` takes the result only if nothing has opened it to change since the turns' copy was
+/// taken ([`Body::take_from_unchanged`]).
 ///
 /// `false`, `body`'s B-rep untouched, where no asked edge turns over, an asked edge or its first face
 /// is not found again or a turn is refused (the chamfers are then built together, as before),
 /// or where the measures that decide it are refused.
 ///
 /// # Errors
-/// A turn's cancellation, and the session running out of fuel.
+/// A turn's cancellation, and the session running out of fuel; [`Error::ChangedMeanwhile`],
+/// `body` as the other call left it, where another call changed `body` while the turns were
+/// built.
 fn sides_turned_over_in_turns(
     body: &Body,
     order: Option<&crate::Order>,
@@ -4631,8 +4648,10 @@ fn sides_turned_over_in_turns(
         whole: false,
     };
     match in_turns(body, turned, &[0, 1]) {
-        Ok(Some((out, ..))) => {
-            body.take_from(&out);
+        Ok(Some((out, _, seen))) => {
+            if !body.take_from_unchanged(&out, seen) {
+                return Err(Error::ChangedMeanwhile);
+            }
             Ok(true)
         }
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
@@ -4964,11 +4983,15 @@ fn sharp_edge_of_made(k: &Kernel, b: &mut Brep, e: EdgeId) -> solidcore::Result<
 /// edges square to the planes they end on, corners whose balls coincide) either order takes the
 /// same solid, whatever angle the short edges' own faces make (solidcore#3577). One fillet session
 /// merges once, and the arcs the second turn rounds do not exist until the first is merged, so
-/// this is two turns, not one kernel form. `body` takes the result. `None`, `body` untouched,
-/// where the rounds are not such, an asked edge is not found again or a turn is refused.
+/// this is two turns, not one kernel form. `body` takes the result only if nothing has opened
+/// it to change since the turns' copy was taken ([`Body::take_from_unchanged`]). `None`, `body`
+/// untouched, where the rounds are not such, an asked edge is not found again or a turn is
+/// refused.
 ///
 /// # Errors
-/// A turn's cancellation, and the session running out of fuel.
+/// A turn's cancellation, and the session running out of fuel; [`Error::ChangedMeanwhile`],
+/// `body` as the other call left it, where another call changed `body` while the turns were
+/// built.
 fn full_round_in_turns(
     body: &Body,
     asked: Asked<'_>,
@@ -5024,8 +5047,10 @@ fn full_round_in_turns(
         whole: false,
     };
     match in_turns(body, turned, &[0, 1]) {
-        Ok(Some((out, made, _))) => {
-            body.take_from(&out);
+        Ok(Some((out, made, seen))) => {
+            if !body.take_from_unchanged(&out, seen) {
+                return Err(Error::ChangedMeanwhile);
+            }
             Ok(Some(Blended {
                 dropped: vec![false; edges.len()],
                 holes: Vec::new(),

@@ -70,7 +70,7 @@ pub(crate) struct Held {
     /// it drops the proof ([`BodyGuard`]).
     rays: Option<RayCache>,
     /// How many times the B-rep has been open to change: every mutable access counts, whether
-    /// or not it changed anything ([`BodyGuard`], [`Body::take_from`]). An operation that
+    /// or not it changed anything ([`BodyGuard`], [`Body::take_held`]). An operation that
     /// builds its result on a copy reads it with the copy and installs the result only while it
     /// is the same ([`Body::copy_counted`], [`Body::take_from_unchanged`]).
     edits: u64,
@@ -550,22 +550,12 @@ impl Body {
         (std::mem::replace(&mut held.brep, Brep::new()), proof)
     }
 
-    /// `other`'s B-rep, proof and template put in this body's place (its own dropped), under
-    /// one lock: for an operation whose result was built as another body.
-    pub(crate) fn take_from(&self, other: &Body) {
-        let (brep, proof) = other.take_held();
-        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        held.brep = brep;
-        held.outward = proof.outward;
-        held.primitive = proof.primitive;
-        held.rays = None;
-        held.edits = held.edits.wrapping_add(1);
-    }
-
-    /// [`Body::take_from`] only while this body is as [`Body::copy_counted`] found it: nothing
-    /// has opened its B-rep to change since `seen`. Checked and installed under one lock, so no
-    /// edit can come between. False, both bodies untouched, where something did: the newer
-    /// body stays and the result built on the older one is not installed.
+    /// `other`'s B-rep, proof and template put in this body's place (its own dropped), for an
+    /// operation whose result was built as another body, only while this body is as
+    /// [`Body::copy_counted`] found it: nothing has opened its B-rep to change since `seen`.
+    /// Checked and installed under one lock, so no edit can come between. False, both bodies
+    /// untouched, where something did: the newer body stays and the result built on the older
+    /// one is not installed.
     pub(crate) fn take_from_unchanged(&self, other: &Body, seen: u64) -> bool {
         let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if held.edits != seen {
