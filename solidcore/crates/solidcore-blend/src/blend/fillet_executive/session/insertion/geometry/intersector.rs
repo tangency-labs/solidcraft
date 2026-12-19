@@ -5,6 +5,7 @@ use crate::boolean::topology_intersector::{
     p1 as ti, p2::IntersectorBrepP2, p3::IntersectorBrepP3,
 };
 use crate::geom::{extent2d::Extent2d, extent3d::Extent3d};
+use crate::intersect::curve_class::CurveClassification;
 use crate::intersect::point_class::PointClassification;
 use crate::intersect::topology_solver::p1::TopologyObjects;
 use crate::math::{Point2, Point3};
@@ -778,5 +779,12 @@ impl IntersectorBrepP3<FilletObject> for InsertionGeometry<'_> {
             .into_iter()
             .map(|lu| Self::handle(r, EntityRef::Loopuse(lu)))
             .collect())
+    }
+    fn fixup_curve_classification(
+        &self,
+        k: &Kernel,
+        cc: &mut CurveClassification<FilletObject>,
+    ) -> Result<()> {
+        super::query::fixup(self, k, cc)
     }
 }
