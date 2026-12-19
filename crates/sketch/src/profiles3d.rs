@@ -38,6 +38,18 @@ pub struct Profile3D {
     pub centroid: Vec3,
 }
 
+impl Profile3D {
+    /// The ids of the curves of its outline, each once, sorted: what finds the loop again among a
+    /// sketch's planar 3D loops however they come to be numbered (a solid loft's section, #32026).
+    #[must_use]
+    pub fn outline_ids(&self) -> Vec<String> {
+        let mut ids = self.outer_curves.clone();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+}
+
 /// End points within this (mm) are one node; plane coincidence is tested to it too.
 const MERGE_TOL: f64 = 1e-5;
 /// Total lifted segments allowed: the most the 2D tracing run on each plane's edges takes, so a

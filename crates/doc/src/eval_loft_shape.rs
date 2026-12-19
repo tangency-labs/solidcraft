@@ -679,6 +679,9 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             if centerline.is_some() {
                 return Err(DocError::Invalid("not supported yet: connectors and end arrows on a loft along a centerline".into()));
             }
+            if sections.iter().any(|s| !s.loop_3d.is_empty()) {
+                return Err(DocError::Invalid("not supported yet: connectors and end arrows on a loft through a 3D sketch loop".into()));
+            }
             let mut found = Vec::with_capacity(sections.len());
             let mut holes = false;
             for sec in sections {

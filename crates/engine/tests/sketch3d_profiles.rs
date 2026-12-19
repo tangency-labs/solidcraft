@@ -107,3 +107,227 @@ fn a_missing_3d_profile_index_is_refused() {
     let err = s.execute("surface.patch", &json!({ "sketch": "S", "profiles_3d": [9] })).unwrap_err();
     assert!(err.to_string().contains("profile"), "{err}");
 }
+
+/// A 3D sketch `name` holding the closed loops `loops`, each a ring of corners drawn as 3D lines,
+/// and the circles `circles` (centre, radius, in z = centre's z), each as two 3D arcs.
+fn loops_sketch(s: &mut Session, name: &str, loops: &[&[[f64; 3]]], circles: &[([f64; 3], f64)]) {
+    run(s, "sketch.create3d", json!({ "name": name }));
+    for ring in loops {
+        for k in 0..ring.len() {
+            run(s, "sketch.line3d", json!({ "points": [ring[k], ring[(k + 1) % ring.len()]] }));
+        }
+    }
+    for ([x, y, z], r) in circles {
+        run(s, "sketch.arc3d", json!({ "start": [x + r, *y, *z], "through": [*x, y + r, *z], "end": [x - r, *y, *z] }));
+        run(s, "sketch.arc3d", json!({ "start": [x - r, *y, *z], "through": [*x, y - r, *z], "end": [x + r, *y, *z] }));
+    }
+    run(s, "sketch.finish", json!({}));
+}
+
+/// The 20×20 square about the z axis at height `z`, its corners raised by `tilt`·x.
+fn square_at(z: f64, tilt: f64) -> Vec<[f64; 3]> {
+    [[-10.0, -10.0], [10.0, -10.0], [10.0, 10.0], [-10.0, 10.0]].iter().map(|[x, y]| [*x, *y, z + tilt * x]).collect()
+}
+
+fn body_volume(s: &mut Session, name: &str) -> f64 {
+    let m = run(s, "inspect.measure", json!({ "bodies": [name] }));
+    m["bodies"][0]["volume_mm3"].as_f64().unwrap_or_else(|| panic!("{m}"))
+}
+
+/// The faces of body `name`, and how many of them are planes.
+fn body_faces(s: &mut Session, name: &str) -> (u64, u64) {
+    let m = run(s, "inspect.measure", json!({ "bodies": [name] }));
+    let b = &m["bodies"][0];
+    (b["faces"].as_u64().unwrap(), b["face_types"]["plane"].as_u64().unwrap_or(0))
+}
+
+fn near(got: f64, want: f64, what: &str) {
+    near_to(got, want, 1e-9, what);
+}
+
+/// Within `rel` of `want`: a curved face's volume is measured to about 1e-6.
+fn near_to(got: f64, want: f64, rel: f64, what: &str) {
+    assert!((got - want).abs() <= want.abs() * rel, "{what}: {got} vs {want}");
+}
+
+/// A solid loft through flat 3D sketch loops (#32026) runs through each loop's own curves in the
+/// loop's own plane: squares 20×20 at z = 0 and 30 make the 12000 mm³ box with six planes,
+/// as the planar loft of the same squares does; a square tilted by 8 mm across its width, raised
+/// 30, the slanted prism of 400 × 30 = 12000 mm³ (Cavalieri); circles of radius 10 the cylinder
+/// 3000π; a planar profile to a 3D loop the box; a square round a circle of radius 5 the box with
+/// a round hole, 30·(400 − 25π). Undone, redone and reopened, the same.
+#[test]
+fn a_solid_loft_runs_through_flat_3d_sketch_loops_exactly() {
+    use std::f64::consts::PI;
+    let mut s = crate::session();
+    let loft =
+        |s: &mut Session, a: Value, b: Value, name: &str| run(s, "solid.loft", json!({ "sections": [a, b], "operation": "new", "body_name": name }));
+    let sketch = |name: &str| json!({ "sketch": name });
+
+    // Each sketch has no profile in its own plane and one flat 3D loop: the section takes it.
+    loops_sketch(&mut s, "Lo", &[&square_at(0.0, 0.0)], &[]);
+    loops_sketch(&mut s, "Hi", &[&square_at(30.0, 0.0)], &[]);
+    let si = run(&mut s, "sketch.inspect", json!({ "sketch": "Hi" }));
+    assert_eq!((si["profiles"].as_array().unwrap().len(), si["profiles_3d"].as_array().unwrap().len()), (0, 1), "{si}");
+    loft(&mut s, sketch("Lo"), sketch("Hi"), "Box");
+    near(body_volume(&mut s, "Box"), 12_000.0, "box");
+    assert_eq!(body_faces(&mut s, "Box"), (6, 6));
+    // Picked by index, the same.
+    loft(&mut s, json!({ "sketch": "Lo", "profiles_3d": [0] }), json!({ "sketch": "Hi", "profiles_3d": [0] }), "Picked");
+    near(body_volume(&mut s, "Picked"), 12_000.0, "picked");
+
+    loops_sketch(&mut s, "TiltLo", &[&square_at(0.0, 0.4)], &[]);
+    loops_sketch(&mut s, "TiltHi", &[&square_at(30.0, 0.4)], &[]);
+    loft(&mut s, sketch("TiltLo"), sketch("TiltHi"), "Tilted");
+    near(body_volume(&mut s, "Tilted"), 12_000.0, "tilted");
+    assert_eq!(body_faces(&mut s, "Tilted"), (6, 6));
+
+    loops_sketch(&mut s, "C0", &[], &[([0.0, 0.0, 0.0], 10.0)]);
+    loops_sketch(&mut s, "C1", &[], &[([0.0, 0.0, 30.0], 10.0)]);
+    loft(&mut s, sketch("C0"), sketch("C1"), "Cylinder");
+    near_to(body_volume(&mut s, "Cylinder"), 3000.0 * PI, 1e-6, "cylinder");
+
+    run(&mut s, "sketch.create", json!({ "plane": "XY", "name": "Flat" }));
+    run(&mut s, "sketch.rectangle.two_point", json!({ "p0": [-10.0, -10.0], "p1": [10.0, 10.0] }));
+    run(&mut s, "sketch.finish", json!({}));
+    loft(&mut s, sketch("Flat"), sketch("Hi"), "Mixed");
+    near(body_volume(&mut s, "Mixed"), 12_000.0, "planar profile to a 3D loop");
+    assert_eq!(body_faces(&mut s, "Mixed"), (6, 6));
+
+    // The square round a circle: the loop with the hole is the section.
+    loops_sketch(&mut s, "H0", &[&square_at(0.0, 0.0)], &[([0.0, 0.0, 0.0], 5.0)]);
+    loops_sketch(&mut s, "H1", &[&square_at(30.0, 0.0)], &[([0.0, 0.0, 30.0], 5.0)]);
+    let holed = |s: &mut Session, name: &str| -> usize {
+        let si = run(s, "sketch.inspect", json!({ "sketch": name }));
+        let loops = si["profiles_3d"].as_array().unwrap();
+        loops.iter().position(|p| p["holes"].as_array().is_some_and(|h| !h.is_empty())).unwrap_or_else(|| panic!("{si}"))
+    };
+    let (h0, h1) = (holed(&mut s, "H0"), holed(&mut s, "H1"));
+    loft(&mut s, json!({ "sketch": "H0", "profiles_3d": [h0] }), json!({ "sketch": "H1", "profiles_3d": [h1] }), "Holed");
+    near_to(body_volume(&mut s, "Holed"), 30.0 * (400.0 - 25.0 * PI), 1e-6, "square with a round hole");
+
+    let names = ["Box", "Picked", "Tilted", "Cylinder", "Mixed", "Holed"];
+    let volumes: Vec<f64> = names.iter().map(|n| body_volume(&mut s, n)).collect();
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
+    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let mut again = crate::session_new(reopened);
+    for (n, v) in names.iter().zip(&volumes) {
+        near(body_volume(&mut s, n), *v, &format!("{n} after undo and redo"));
+        near(body_volume(&mut again, n), *v, &format!("{n} reopened"));
+    }
+}
+
+/// What a solid loft through 3D sketch loops refuses, changing nothing: a sketch with no profile
+/// in its plane and two flat 3D loops (pick one), a loop it does not have, two loops in one
+/// section, `profiles`, `point` or `face` with `profiles_3d`, and a loop that is not flat. A
+/// sketch with a profile in its own plane keeps it: the pyramid's square, not one of its
+/// triangles.
+#[test]
+fn a_solid_loft_through_3d_sketch_loops_refuses_what_it_cannot_build() {
+    let mut s = crate::session();
+    loops_sketch(&mut s, "Hi", &[&square_at(30.0, 0.0)], &[]);
+    // Two squares side by side, apart.
+    let right: Vec<[f64; 3]> = square_at(0.0, 0.0).iter().map(|[x, y, z]| [x + 40.0, *y, *z]).collect();
+    loops_sketch(&mut s, "Two", &[&square_at(0.0, 0.0), &right], &[]);
+    let refused = |s: &mut Session, first: Value, want: &str| {
+        let saved = s.doc.to_json();
+        let err = s.execute("solid.loft", &json!({ "sections": [first, { "sketch": "Hi" }], "operation": "new" })).unwrap_err().to_string();
+        assert!(err.contains(want), "{err}");
+        assert_eq!(s.doc.to_json(), saved, "{want}: nothing changed");
+    };
+    refused(&mut s, json!({ "sketch": "Two" }), "pick one with `profiles_3d");
+    refused(&mut s, json!({ "sketch": "Two", "profiles_3d": [9] }), "has no 3D loop 9");
+    refused(&mut s, json!({ "sketch": "Two", "profiles_3d": [0, 1] }), "one 3D loop");
+    refused(&mut s, json!({ "sketch": "Two", "profiles": [0], "profiles_3d": [0] }), "not both");
+    // An apex point or a body face beside a 3D loop would drop the loop: refused, before the
+    // point or the face is looked for (neither is there).
+    refused(&mut s, json!({ "sketch": "Two", "point": "p1", "profiles_3d": [9] }), "`point` or `profiles_3d`, not both");
+    refused(&mut s, json!({ "face": [0.0, 0.0, 0.0], "profiles_3d": [0] }), "`face` or `profiles_3d`, not both");
+    // A quad with one corner 0.5 mm off the plane of the other three is no flat loop at all.
+    let bent = [[-10.0, -10.0, 0.0], [10.0, -10.0, 0.0], [10.0, 10.0, 0.5], [-10.0, 10.0, 0.0]];
+    loops_sketch(&mut s, "Bent", &[&bent], &[]);
+    let si = run(&mut s, "sketch.inspect", json!({ "sketch": "Bent" }));
+    assert_eq!(si["profiles_3d"].as_array().unwrap().len(), 0, "{si}");
+    refused(&mut s, json!({ "sketch": "Bent" }), "no closed profiles");
+
+    // The pyramid's sketch has its square in its own plane: the section is the square, as before.
+    let legs = legs_to_apex();
+    let mut s = pyramid(&legs);
+    loops_sketch(&mut s, "Hi", &[&square_at(30.0, 0.0)], &[]);
+    run(&mut s, "solid.loft", json!({ "sections": [{ "sketch": "S" }, { "sketch": "Hi" }], "operation": "new", "body_name": "Box" }));
+    near(body_volume(&mut s, "Box"), 12_000.0, "the pyramid's square");
+}
+
+/// A solid loft section on a 3D sketch loop keeps its loop by the loop's curves: one more flat
+/// loop drawn in the sketch afterwards, in another plane, may take the loop's place in the
+/// sketch's list, and the loft still runs through it. A hole drawn with the sketch's own lines
+/// in a loop of 3D lines is the section's hole. With a guide rail down a corner, g1 at both
+/// ends, or a centerline up the middle, the box is the box.
+#[test]
+fn a_solid_loft_keeps_its_3d_loop_and_takes_rails_holes_and_g1_ends() {
+    let mut s = crate::session();
+    let loft = |s: &mut Session, p: Value| run(s, "solid.loft", p);
+    loops_sketch(&mut s, "Lo", &[&square_at(0.0, 0.0)], &[]);
+    loops_sketch(&mut s, "Hi", &[&square_at(30.0, 0.0)], &[]);
+    loft(&mut s, json!({ "sections": [{ "sketch": "Lo" }, { "sketch": "Hi" }], "operation": "new", "body_name": "Box" }));
+    near(body_volume(&mut s, "Box"), 12_000.0, "box");
+    // A triangle leaning off the square's plane, its normal (−1, 0, 1)/√2: a second flat loop,
+    // listed before the square (the loops go by their planes' normals), which moves to 1.
+    run(&mut s, "sketch.edit", json!({ "sketch": "Lo" }));
+    let tri = [[-40.0, 0.0, 0.0], [-40.0, 10.0, 0.0], [-30.0, 0.0, 10.0]];
+    for k in 0..3 {
+        run(&mut s, "sketch.line3d", json!({ "points": [tri[k], tri[(k + 1) % 3]] }));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "timeline.rollback", json!({}));
+    let si = run(&mut s, "sketch.inspect", json!({ "sketch": "Lo" }));
+    let loops = si["profiles_3d"].as_array().unwrap();
+    assert_eq!(loops.len(), 2, "{si}");
+    // The triangle's area is 50√2; the square's 400.
+    near_to(loops[0]["area_mm2"].as_f64().unwrap(), 50.0 * std::f64::consts::SQRT_2, 1e-6, "the triangle first");
+    near_to(loops[1]["area_mm2"].as_f64().unwrap(), 400.0, 1e-6, "the square moved on");
+    near(body_volume(&mut s, "Box"), 12_000.0, "the box, through the square still");
+
+    // A guide rail down one corner, and g1 at both ends: straight walls either way.
+    loops_sketch(&mut s, "Lo2", &[&square_at(0.0, 0.0)], &[]);
+    run(&mut s, "sketch.create3d", json!({ "name": "Rail" }));
+    let rail = run(&mut s, "sketch.line3d", json!({ "points": [[-10.0, -10.0, 0.0], [-10.0, -10.0, 30.0]] }))["curves"].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    let sections = json!([{ "sketch": "Lo2" }, { "sketch": "Hi" }]);
+    loft(&mut s, json!({ "sections": sections, "rails": [{ "sketch": "Rail", "curves": rail }], "operation": "new", "body_name": "Railed" }));
+    near(body_volume(&mut s, "Railed"), 12_000.0, "with a rail");
+    loft(&mut s, json!({ "sections": sections, "continuity": ["g1", "g1"], "operation": "new", "body_name": "Smooth" }));
+    near_to(body_volume(&mut s, "Smooth"), 12_000.0, 1e-6, "g1 ends");
+    // Along a centerline up the middle (XZ: its v is −z), as along any planar profile's.
+    run(&mut s, "sketch.create", json!({ "plane": "XZ", "name": "Axis" }));
+    run(&mut s, "sketch.line", json!({ "points": [[0.0, 0.0], [0.0, -30.0]], "ids": ["axis"] }));
+    run(&mut s, "sketch.finish", json!({}));
+    let centerline = json!({ "sketch": "Axis", "curves": ["axis"] });
+    loft(&mut s, json!({ "sections": sections, "centerline": centerline, "operation": "new", "body_name": "Along" }));
+    near_to(body_volume(&mut s, "Along"), 12_000.0, 1e-6, "along a centerline");
+
+    // A square of 3D lines round a rectangle of the sketch's own lines, at z = 0 and 30.
+    for (name, z) in [("H0", 0.0), ("H1", 30.0)] {
+        run(&mut s, "sketch.create", json!({ "plane": "XY", "offset": z, "name": name }));
+        run(&mut s, "sketch.rectangle.two_point", json!({ "p0": [-4.0, -4.0], "p1": [4.0, 4.0] }));
+        run(&mut s, "sketch.options", json!({ "sketch": name, "sketch_3d": true }));
+        let sq = square_at(z, 0.0);
+        for k in 0..4 {
+            run(&mut s, "sketch.line3d", json!({ "points": [sq[k], sq[(k + 1) % 4]] }));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let holed = |s: &mut Session, name: &str| -> usize {
+        let si = run(s, "sketch.inspect", json!({ "sketch": name }));
+        let loops = si["profiles_3d"].as_array().unwrap();
+        loops.iter().position(|p| p["holes"].as_array().is_some_and(|h| !h.is_empty())).unwrap_or_else(|| panic!("{si}"))
+    };
+    let (h0, h1) = (holed(&mut s, "H0"), holed(&mut s, "H1"));
+    loft(
+        &mut s,
+        json!({ "sections": [{ "sketch": "H0", "profiles_3d": [h0] }, { "sketch": "H1", "profiles_3d": [h1], "profiles": null }], "operation": "new", "body_name": "Framed" }),
+    );
+    near(body_volume(&mut s, "Framed"), 30.0 * (400.0 - 64.0), "a square round a square hole");
+    assert_eq!(body_faces(&mut s, "Framed"), (10, 10));
+}
