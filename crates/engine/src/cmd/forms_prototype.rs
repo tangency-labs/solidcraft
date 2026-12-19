@@ -2923,7 +2923,7 @@ mod tests {
     fn an_independent_form_with_a_free_rim_is_not_matched_and_one_undo_restores_the_surface() {
         let free = sculpted_independent_form(json!({"keep_rim":false}), 12.0);
         assert!(free.forms_prototype.as_ref().unwrap().matching.is_none());
-        let mut kept = sculpted_independent_form(json!({}), 0.0);
+        let mut kept = sculpted_independent_form(json!({}), 5.0);
         // The point move, then Make Independent Form with its Match: one Undo each.
         kept.execute("form.prototype.undo", &json!({})).unwrap();
         assert!(kept.forms_prototype.as_ref().unwrap().matching.is_some());
