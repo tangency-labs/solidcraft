@@ -8323,10 +8323,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     crate::sheet_rule_library::run_request(app, &mut d);
     // The prompt of a dialog in its own window is drawn in the window that shows it (the main
     // window or a design view's): the system's keyboard moves there once as it opens, or the name
-    // typed and its Escape would reach the dialog's window instead (#34244 review).
-    let prompt_open = crate::hole_presets::name_prompt_open(Some(&d)) || crate::personal_sheet_rules::name_prompt_open(Some(&d));
+    // typed and its Escape would reach the dialog's window instead (#34244 review). The Custom
+    // Opacity card, drawn in the root window, takes the keyboard the same way.
+    let prompt_open = crate::hole_presets::name_prompt_open(Some(&d)) || crate::personal_sheet_rules::name_prompt_open(Some(&d)) || opacity_card;
     if own_window && prompt_open && !app.dialog_window.prompt_focused {
-        ctx.send_viewport_cmd_to(ctx.viewport_id(), egui::ViewportCommand::Focus);
+        // The card is always drawn in the root window; a name prompt in the one that shows it.
+        let to = if opacity_card { egui::ViewportId::ROOT } else { ctx.viewport_id() };
+        ctx.send_viewport_cmd_to(to, egui::ViewportCommand::Focus);
     }
     app.dialog_window.prompt_focused = own_window && prompt_open;
     if preset_prompt {
