@@ -464,9 +464,9 @@ pub struct PaperLines {
     /// The distance between two lines' baselines (mm).
     pub pitch: f64,
     /// Each run with its line's start along and down from the first line's (mm, before turning).
-    runs: Vec<((f64, f64), TextRun)>,
+    pub(crate) runs: Vec<((f64, f64), TextRun)>,
     /// Each font once, in order of id, holding the glyphs its runs place.
-    fonts: Vec<Font>,
+    pub(crate) fonts: Vec<Font>,
     /// Original bytes and each run's source spans, before placement changes its fingerprint.
     source: String,
     source_spans: Vec<Vec<std::ops::Range<u32>>>,
@@ -619,7 +619,7 @@ impl<T> From<Result<T>> for Outcome<T> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn measure(
+pub(crate) fn measure(
     dirs: &[PathBuf],
     text: &str,
     family: Option<&str>,
