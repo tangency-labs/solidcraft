@@ -1171,6 +1171,47 @@ fn picked_corner(s: &Session, picks: [Vec3; 2]) -> solidcraft_doc::Result<[solid
     Ok([sheet.bend_source_edge(first, body)?, sheet.bend_source_edge(second, body)?])
 }
 
+/// Miter is a diagonal cut in the flat pattern, not a bevel through the blank's thickness.
+/// A command-built flange therefore keeps square end walls, while the rip's flat cut stays the
+/// existing distance for the same turn and gap.
+#[test]
+fn a_flanged_miter_keeps_square_end_walls_and_the_flat_cut() {
+    let t = TEST.thickness;
+    let gap = 0.1;
+    let mut s = thickened_plate(t);
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, t], [100, 30, t]], "height": 20}));
+    let [covering, covered] = picked_corner(&s, [Vec3::new(50.0, 0.0, 12.0), Vec3::new(100.0, 30.0, 12.0)]).unwrap();
+    run(&mut s, "sheet.corner_join", json!({"covering": covering, "covered": covered, "kind": "miter", "gap": gap}));
+
+    let state = s.model.state();
+    let (sheet, body) = (state.surface_sheets.first().unwrap(), state.body("Plate").unwrap());
+    let diagonal_faces = (0..body.body.face_count())
+        .filter_map(|face| body.body.planar_face(face))
+        .filter(|plane| {
+            let n = plane.normal();
+            (n.x.abs() - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6
+                && (n.y.abs() - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6
+                && n.z.abs() < 1e-6
+        })
+        .count();
+    assert_eq!(diagonal_faces, 0, "the blank's Miter end walls stay square to their flanges");
+
+    let rips = sheet
+        .sheet
+        .joints
+        .iter()
+        .filter_map(|joint| match &joint.kind {
+            solidcraft_feature_sheet_metal::JointKind::Rip(rip) if matches!(rip.lap, solidcraft_feature_sheet_metal::Lap::Miter { .. }) => Some(rip),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [rip] = rips.as_slice() else { panic!("one miter rip: {rips:?}") };
+    let turn = *rip.turns.first().unwrap();
+    let cuts = rip.lap.cuts(turn, t);
+    let want = if turn > 0.0 { t + gap / SQRT_2 } else { gap / SQRT_2 };
+    assert!((cuts.0 - want).abs() < 1e-9 && (cuts.1 - want).abs() < 1e-9, "flat Miter cut {cuts:?}, not {want}");
+}
+
 /// Corner Join joins a corner of a box made sheet metal by Convert as it joins the same corner
 /// made by two edge flanges (#25526). The box 100 x 60 x 20 converted from its floor, front and
 /// right side is the same metal as the plate flanged up its front and right edges (see
