@@ -3533,7 +3533,42 @@ fn blend_impl_in(
                 &each,
                 options.contract,
                 options.judge,
-                true,
+                RunOutPlan::PastNarrowEnds,
+            )
+        }) {
+            Ok(Some(made)) => {
+                return Ok(Blended {
+                    dropped: vec![false; edges.len()],
+                    holes: Vec::new(),
+                    made,
+                });
+            }
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e)
+            }
+            Ok(None) | Err(_) => {}
+        }
+    }
+    // (not upstream) a convex chain of straight edges between flat faces whose mitred bands
+    // swallow a short edge of it: the corners of a chain do not build the neighbours' bands
+    // meeting across it, so the chain's prisms are cut together first ([`blend_running_out`])
+    // (a swept turn is not a mitre: those rounds are the executives' to build or refuse)
+    if matches!(kind, Blend::Chamfer | Blend::Round)
+        && in_turn == InTurn::No
+        && setbacks.is_empty()
+        && corners == Corners::Filled
+        && !any_swept(turn, edge_turns)
+    {
+        match crate::attempts::run_opt("ops.blend.running_out_swallowed", || {
+            blend_running_out(
+                body,
+                order,
+                kind,
+                edges,
+                &each,
+                options.contract,
+                options.judge,
+                RunOutPlan::PastSwallowedEdges,
             )
         }) {
             Ok(Some(made)) => {
@@ -3817,7 +3852,7 @@ fn blend_impl_in(
                     &each,
                     options.contract,
                     options.judge,
-                    false,
+                    RunOutPlan::Refused,
                 )
             }) {
                 Ok(Some(made)) => {
@@ -7151,12 +7186,15 @@ pub fn rolled_off_other_face(
 /// inside the blend are cut away, any other piece the prism meets further
 /// along its line kept ([`cut_running_out`]); on a concave edge the like pieces of the air
 /// within it are added, as far as one of the edge's faces, moved out, stands behind them
-/// ([`fill_running_out`]). The plan, the build and the result's checks all read one copy of
-/// `body`, taken once: under `contract` the result is held to what the blend's own passes hold
-/// theirs to ([`Contract::Proved`]: no blend face crosses its own boundary, `rounds_cross`, and
-/// the result proved a solid as `body` is; [`Contract::Closed`]: the topology test). `body`
-/// takes the result only if nothing has opened it to change since the copy
-/// ([`Body::take_from_unchanged`]), and the faces the blends made (those holding the middle of
+/// ([`fill_running_out`]). `which` names the plan: after the kernel refused, or before the
+/// executives where an edge ends on a narrow flat face turning into a curved one, or where a
+/// convex chain's mitred bands swallow a short edge of it; that chain's pieces are all found in
+/// the part as it was, before any is cut ([`cut_pieces_of`]). The plan, the build and the
+/// result's checks all read one copy of `body`, taken once: under `contract` the result is held
+/// to what the blend's own passes hold theirs to ([`Contract::Proved`]: no blend face crosses
+/// its own boundary, `rounds_cross`, and the result proved a solid as `body` is;
+/// [`Contract::Closed`]: the topology test). `body` takes the result only if nothing has opened
+/// it to change since the copy ([`Body::take_from_unchanged`]), and the faces the blends made (those holding the middle of
 /// each blend's face at its edge's middle) are returned by index in its native face list.
 /// `None`, `body` untouched, where there is no plan or a step gives nothing.
 ///
@@ -7172,9 +7210,11 @@ fn blend_running_out(
     each: &[f64],
     contract: Contract,
     judge: Option<FinishJudge>,
-    narrow_only: bool,
+    which: RunOutPlan,
 ) -> Result<Option<Vec<usize>>> {
-    use solidcore::blend::run_out::{plan, plan_past_narrow_ends, RunOutKind};
+    use solidcore::blend::run_out::{
+        plan, plan_past_narrow_ends, plan_past_swallowed_edges, RunOutKind,
+    };
     let kind = match kind {
         Blend::Chamfer => RunOutKind::Chamfer,
         Blend::Round => RunOutKind::Round,
@@ -7201,10 +7241,10 @@ fn blend_running_out(
                 _ => return Ok(Ok(None)),
             }
         }
-        let planned = if narrow_only {
-            plan_past_narrow_ends(k, b, &picked, kind, each)?
-        } else {
-            plan(k, b, &picked, kind, each)?
+        let planned = match which {
+            RunOutPlan::PastNarrowEnds => plan_past_narrow_ends(k, b, &picked, kind, each)?,
+            RunOutPlan::PastSwallowedEdges => plan_past_swallowed_edges(k, b, &picked, kind, each)?,
+            RunOutPlan::Refused => plan(k, b, &picked, kind, each)?,
         };
         let Some(plans) = planned else {
             return Ok(Ok(None));
@@ -7215,9 +7255,22 @@ fn blend_running_out(
     let Some((plans, expect)) = planned else {
         return Ok(None);
     };
+    // a chain cut together finds its pieces in the part as it was, before any is cut
+    let before = if plans.iter().any(|p| p.cut_together) {
+        Some(snapshot.copy()?)
+    } else {
+        None
+    };
     let mut out = snapshot;
     for p in &plans {
         let prism = Prism::of(p);
+        if let Some(before) = before.as_ref().filter(|_| p.cut_together) {
+            let Some(cut) = cut_pieces_of(&out, before, &prism, p)? else {
+                return Ok(None);
+            };
+            out = cut;
+            continue;
+        }
         let blended = if p.concave {
             fill_running_out(&out, &prism, p)?
         } else {
@@ -7271,6 +7324,20 @@ fn blend_running_out(
         return Err(Error::ChangedMeanwhile);
     }
     Ok(Some(made))
+}
+
+/// Which plan [`blend_running_out`] asks the kernel for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunOutPlan {
+    /// Before the executives: edges ending on a flat face narrower than the band that turns
+    /// into a curved one ([`solidcore::blend::run_out::plan_past_narrow_ends`]).
+    PastNarrowEnds,
+    /// Before the executives: a convex chain whose mitred bands swallow one of its edges
+    /// ([`solidcore::blend::run_out::plan_past_swallowed_edges`]).
+    PastSwallowedEdges,
+    /// After the executives refused: edges ending on a narrow curved face
+    /// ([`solidcore::blend::run_out::plan`]).
+    Refused,
 }
 
 /// A run-out's section carried along its edge's line, as the record's planar region.
@@ -7383,7 +7450,25 @@ fn cut_running_out(
     prism: &Prism,
     p: &solidcore::blend::run_out::RunOut,
 ) -> Result<Option<Body>> {
-    let within = crate::boolean::boolean(out.copy()?, prism.body()?, crate::BooleanOp::Intersect)?;
+    cut_pieces_of(out, out, prism, p)
+}
+
+/// `out` less the pieces of `of`'s material within `prism` that hold the run-out `p`'s inside
+/// point: [`cut_running_out`] with the pieces found in `of`, for a chain cut together
+/// ([`solidcore::blend::run_out::RunOut::cut_together`]: `of` is the part before any of the
+/// chain's cuts, so a piece a neighbour's cut already took part of is found whole, and cutting
+/// it again takes only what is left of it). `None` where there is no such piece or a boolean
+/// gives nothing.
+///
+/// # Errors
+/// The kernel's errors from the prism, the booleans and the classification.
+fn cut_pieces_of(
+    out: &Body,
+    of: &Body,
+    prism: &Prism,
+    p: &solidcore::blend::run_out::RunOut,
+) -> Result<Option<Body>> {
+    let within = crate::boolean::boolean(of.copy()?, prism.body()?, crate::BooleanOp::Intersect)?;
     let Some(within) = within else {
         return Ok(None);
     };
