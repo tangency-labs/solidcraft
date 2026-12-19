@@ -9816,6 +9816,42 @@ fn an_edge_flange_too_short_for_its_height_datum_or_with_an_unknown_one_is_refus
 }
 
 #[test]
+fn an_edge_flange_on_a_base_shallower_than_its_bends_setback_is_refused() {
+    // #34690. T = 2, R = 3, K = 0.5; a 100 × L base and a 90° flange 20 high from the outer
+    // sharp, inside position, on the edge y = L. The bend starts (R + T)·tan 45° = 5 in from the
+    // edge, at y = L − 5: a base under 5 deep has no flat for it to start on.
+    // Where it fits, the volume is the flat base 2·100·(L − 5), the bend 100·π/4·(5² − 3²) = 400π
+    // and the flange's leg 100·2·(20 − 5) = 3000.
+    let build = |l: f64| {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "R3", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "3 mm", "active": true}));
+        base(&mut s, 100.0, l);
+        let (features, v) = (s.doc.features.len(), volume(&mut s));
+        let p = json!({"edges": [[50.0, l, 2.0]], "height": 20, "angle": "90 deg", "position": "inside", "height_from": "outer"});
+        let got = s.execute("sheet.flange", &p).map(|_| ()).map_err(|e| e.to_string());
+        (s, features, v, got)
+    };
+    for l in [2.0, 4.0, 4.9] {
+        let (mut s, features, v, got) = build(l);
+        let e = match got {
+            Ok(()) => panic!("a flange on a base {l} deep was accepted: {}", volume(&mut s)),
+            Err(e) => e,
+        };
+        assert!(e.contains("must reach at least 5.000 mm in from the edge"), "{l}: {e}");
+        assert_eq!(s.doc.features.len(), features, "{l}");
+        assert!(rel(volume(&mut s), v) < 1e-12, "{l}");
+    }
+    for l in [5.0, 6.0] {
+        let (mut s, features, _, got) = build(l);
+        assert_eq!(got, Ok(()), "{l}");
+        assert_eq!(s.doc.features.len(), features + 1, "{l}");
+        let want = 200.0 * (l - 5.0) + 400.0 * PI + 3000.0;
+        let v = volume(&mut s);
+        assert!(rel(v, want) < 1e-9, "{l}: {v} vs {want}");
+    }
+}
+
+#[test]
 fn an_edge_flange_measured_from_the_tangent_does_not_jump_as_its_angle_passes_90_degrees() {
     // T = 2, R = 2, K = 0.4, height 20 from the tangent, inside position. Before the leg:
     // (R + T)·tan(θ/2) up to 90° (the outer sharp), R + T past it; at 90° both are 4, so the leg,
