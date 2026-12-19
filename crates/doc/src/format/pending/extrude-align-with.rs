@@ -1,0 +1,1 @@
+//! Extrusions save whether each From Object and To Object end aligns with its picked target or stays parallel to the source profile plane. Older designs default to Target, preserving their existing result; a release before this change warns about the newer format number and keeps fields it cannot read.
