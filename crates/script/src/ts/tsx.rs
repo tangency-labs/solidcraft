@@ -13,7 +13,7 @@ use super::{TsLimits, TsProfile, TsRuntime, strip};
 use crate::Run;
 
 /// Keep parser work bounded even before QuickJS can enforce its own budget.
-pub const MAX_BYTES: usize = super::TS_CEILING.source_bytes;
+pub const MAX_BYTES: usize = super::compact_guard::MAX_BYTES;
 
 /// Return { parameters, nodes, sourceIds, commands }. No commands run here.
 /// Run on a worker with a 16 MiB stack, as for Code Mode.
@@ -23,9 +23,7 @@ pub fn compile(source: &str, overrides: &Value, run: &Run) -> Result<Value, Stri
 
 /// Bind named native designs selected by the host. Source cannot supply paths.
 pub fn compile_with_assets(source: &str, overrides: &Value, assets: &BTreeMap<String, String>, run: &Run) -> Result<Value, String> {
-    if source.len() > MAX_BYTES {
-        return Err(format!("TSX exceeds the {MAX_BYTES} byte source budget"));
-    }
+    super::compact_guard::check(source, Some(run))?;
     if assets.iter().any(|(k, v)| {
         k.len() > 128
             || !k.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -43,7 +41,6 @@ pub fn compile_with_assets(source: &str, overrides: &Value, assets: &BTreeMap<St
     if asset_bytes.saturating_add(override_bytes) > MAX_BYTES {
         return Err("TSX asset bindings and overrides exceed the input budget".into());
     }
-    preflight(source, run)?;
     let alloc = Allocator::default();
     let parsed = Parser::new(&alloc, source, SourceType::tsx()).parse();
     if let Some(e) = parsed.diagnostics.errors().next() {
@@ -80,109 +77,6 @@ fn client() -> String {
     .map(|line| line.strip_prefix("export ").unwrap_or(line))
     .collect::<Vec<_>>()
     .join("\n")
-}
-
-/// The parser recurses on nested expressions, tags and unary operators. Charge depth,
-/// not siblings. In particular, flat native sequences and arrays of points can be
-/// long. Oxc still parses the grammar, and only Document emits the trusted script.
-fn preflight(source: &str, run: &Run) -> Result<(), String> {
-    let mut chars = source.char_indices().peekable();
-    let mut delimiters: Vec<(char, usize, bool)> = Vec::new();
-    let mut cost = 0usize;
-    let mut inherited = 0usize;
-    let mut in_word = false;
-    let mut element_body = false;
-    let mut check_at = 0;
-    while let Some((offset, ch)) = chars.next() {
-        if offset >= check_at {
-            if run.stop.as_ref().is_some_and(|stop| stop()) {
-                return Err("TSX compilation cancelled".into());
-            }
-            check_at = offset + 4096;
-        }
-        let problem = |reason: &str| {
-            let (l, c) = strip::line_col(source, offset);
-            format!("{l}:{c}: {reason}")
-        };
-        if element_body && !ch.is_whitespace() && !matches!(ch, '<' | '{') {
-            return Err(problem("expected a child element or JSX comment"));
-        }
-        if ch.is_alphanumeric() || matches!(ch, '_' | '$') {
-            if !in_word {
-                if delimiters.is_empty() && source.get(offset..).is_some_and(|s| s.starts_with("const ")) {
-                    cost = 0;
-                }
-                cost += 1;
-            }
-            in_word = true;
-        } else {
-            in_word = false;
-            match ch {
-                '"' | '\'' => loop {
-                    match chars.next() {
-                        Some((_, q)) if q == ch => break,
-                        Some((_, '\\')) => {
-                            if matches!(delimiters.last(), Some(('<', ..))) {
-                                return Err(problem("use braces around escaped strings in JSX attributes"));
-                            }
-                            chars.next();
-                        }
-                        Some(_) => (),
-                        None => return Err(problem("unterminated string")),
-                    }
-                },
-                '/' if chars.next_if(|&(_, c)| c == '/').is_some() => {
-                    chars.find(|&(_, c)| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}'));
-                }
-                '/' if chars.next_if(|&(_, c)| c == '*').is_some() => {
-                    while let Some((_, c)) = chars.next() {
-                        if c == '*' && chars.next_if(|&(_, t)| t == '/').is_some() {
-                            break;
-                        }
-                    }
-                }
-                '<' if chars.next_if(|&(_, c)| c == '/').is_some() => {
-                    let Some(('<', previous, _)) = delimiters.pop() else { return Err(problem("unexpected closing tag")) };
-                    inherited -= previous;
-                    element_body = false;
-                    cost = 0;
-                }
-                '/' if chars.next_if(|&(_, c)| c == '>').is_some() => {
-                    let Some(('<', previous, body)) = delimiters.pop() else { return Err(problem("unexpected end of tag")) };
-                    inherited -= previous;
-                    element_body = body;
-                    cost = previous;
-                }
-                '>' if matches!(delimiters.last(), Some(('<', ..))) => {
-                    element_body = true;
-                    cost = 0;
-                }
-                '(' | '[' | '{' | '<' => {
-                    inherited += cost;
-                    delimiters.push((ch, cost, element_body));
-                    element_body = false;
-                    cost = 0;
-                }
-                ')' | ']' | '}' => {
-                    let Some((open, previous, body)) = delimiters.pop() else { return Err(problem("unexpected closing delimiter")) };
-                    inherited -= previous;
-                    element_body = body;
-                    if !matches!((open, ch), ('(', ')') | ('[', ']') | ('{', '}')) {
-                        return Err(problem("mismatched delimiters"));
-                    }
-                    cost = previous;
-                }
-                ',' | ';' => cost = 0,
-                '/' | '`' | '!' | '~' | '?' | '|' | '&' | '^' | '%' | '\\' => return Err(problem("unsupported TSX operator")),
-                c if c.is_whitespace() => (),
-                _ => cost += 1,
-            }
-        }
-        if delimiters.len() > 64 || inherited + cost > 128 {
-            return Err(problem("TSX expression or tag nesting too deep"));
-        }
-    }
-    Ok(())
 }
 
 #[derive(Default)]

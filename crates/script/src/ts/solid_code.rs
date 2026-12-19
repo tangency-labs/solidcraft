@@ -126,10 +126,7 @@ fn object<'a>(e: &'a Expression<'a>) -> Option<Vec<(&'a str, &'a Expression<'a>)
 impl Form {
     /// Run on the source worker with a larger stack, only on open or revision changes.
     pub fn parse(source: &str) -> Option<Self> {
-        if source.len() > 16 * 1024 || source.matches(['(', '<', '{', '[', '!', '+', '-', '?', '=']).count() > 256 {
-            return None;
-        }
-        super::strip::nesting(source).ok()?;
+        super::compact_guard::check(source, None).ok()?;
         let allocator = Allocator::default();
         let result = Parser::new(&allocator, source, SourceType::tsx()).parse();
         if result.diagnostics.errors().next().is_some() || !result.program.directives.is_empty() || result.program.hashbang.is_some() {
@@ -303,6 +300,18 @@ export default design(params, ({spacing,count}) => (
         assert_eq!(text, original.replace("*/ 24", "*/ 8.125").replace("\"int\", default: 24", "\"int\", default: 3"));
         text.insert_str(0, "// edited by hand\n");
         assert!(!form.set(&mut text, "pitch", 11.0));
+    }
+
+    #[test]
+    fn long_comments_preserve_plate_source_and_spans() {
+        let note = "! ~ ? ( [ { < = + - ".repeat(4096);
+        let mut text = format!("/*{note}*/\n{PLATE}");
+        let expected = text.replace("*/ 24", "*/ 37");
+        let mut form = Form::parse(&text).unwrap();
+        assert!(form.set(&mut text, "pitch", 37.0));
+        assert_eq!(text, expected);
+        let (range, _) = form.plate.unwrap().diameter.unwrap();
+        assert_eq!(&text[range], "4");
     }
 
     #[test]

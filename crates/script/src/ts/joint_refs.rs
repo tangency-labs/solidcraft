@@ -210,10 +210,7 @@ fn literal_descriptor(call: &CallExpression<'_>) -> Option<Descriptor> {
 
 impl Index {
     pub fn parse(text: &str) -> Option<Self> {
-        if text.len() > 3800 || text.matches(['(', '<', '{', '[', '!', '+', '-', '?', '=', '~']).count() > 180 {
-            return None;
-        }
-        super::strip::nesting(text).ok()?;
+        super::compact_guard::check(text, None).ok()?;
         let alloc = Allocator::default();
         let parsed = Parser::new(&alloc, text, SourceType::tsx()).parse();
         let p = &parsed.program;
@@ -500,6 +497,18 @@ export default design(params, ({tilt}) => (
         assert_eq!(both.matches("ref as bind").count(), 1);
         assert!(idx.edit(&both, 0, "rightMount", false).is_none());
         assert!(idx.edit(&aliased, 0, "body", false).is_none());
+    }
+
+    #[test]
+    fn long_comments_keep_both_joint_reference_styles_editable() {
+        let note = "// ! < ( { = + - ? ~\r\n".repeat(2048);
+        let source = format!("{note}{DIRECT}");
+        let idx = Index::parse(&source).unwrap();
+        assert_eq!(idx.angle_edit(&source, 45.0).unwrap(), source.replace("default:30", "default:45"));
+        let promoted = idx.edit(&source, 0, "rightMount", true).unwrap();
+        assert!(promoted.starts_with(&note));
+        let next = Index::parse(&promoted).unwrap();
+        assert_eq!(next.edit(&promoted, 0, "leftMount", false).unwrap(), promoted.replace(".rightMount}", ".leftMount}"));
     }
 
     #[test]
