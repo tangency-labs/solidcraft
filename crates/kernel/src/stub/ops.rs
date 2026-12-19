@@ -797,6 +797,17 @@ pub fn iso_curves(_body: &Body, _face: usize, _at: Vec3, _along_u: bool) -> Resu
     refused("iso curves")
 }
 
+/// The most turns [`helix_curve`] makes, as in the solidcore build.
+pub const HELIX_CURVE_MAX_TURNS: f64 = 124.0;
+
+/// The helix `placement` describes, as its exact record curve on its knot interval.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn helix_curve(_placement: &cad_geom::helix::HelixPlacement) -> Result<(solidcraft_kernel_api::record::brep::Curve, [f64; 2])> {
+    refused("helix curve")
+}
+
 /// A loft through `sections` (2…50 closed loops, in order) that follows `centerline`, a chain
 /// of lines and arcs meeting tangent that crosses the plane of every section once, in the
 /// sections' order.
