@@ -428,6 +428,8 @@ fn a_drawing_or_inspect_parameter_the_command_bounds_publishes_the_bounds() {
     for value in [json!(24), json!(2401)] {
         let e = s.execute("drawing.sheet.set", &json!({"sheet": "Sheet 1", "dpi": value})).unwrap_err().to_string();
         assert!(e.contains("its pictures are 25 to 2400 dpi"), "dpi {value}: {e}");
+    }
+}
 
 /// A number that a mode of its command never reads has no bound in the schema, so a client that
 /// checks a call against the schema does not refuse a call the command takes. A helix wound by
