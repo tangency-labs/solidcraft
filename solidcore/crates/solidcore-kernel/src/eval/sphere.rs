@@ -693,9 +693,8 @@ mod tests {
             assert!((dot(a, a) - 1.0).abs() <= 1e-15, "{a:?}");
         }
         assert!((x[2] - 1.0).abs() <= 1e-12 && x[0].abs() <= 1e-7, "{x:?}");
-        assert!(
-            circle_axes(centre, [56_999.999_9, 9_000.0, 21_999.999_9], [0.0, 1.0, 0.0]).is_none()
-        );
+        let on_axis = [56_999.999_9, 9_000.0, 21_999.999_9];
+        assert!(circle_axes(centre, on_axis, [0.0, 1.0, 0.0]).is_none());
     }
 
     /// A quarter of the unit circle about `o` in the plane z = o.z, rational quadratic.
