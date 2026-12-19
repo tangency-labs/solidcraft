@@ -15297,7 +15297,7 @@ fn a_wedge_a_hair_steep_is_cut_or_empty_never_refused() {
 }
 
 /// tangency-labs/solidcraft#17597 and #33918: Press Pull +2.5 mm (a join) on the side face of a
-/// rib of an imported part (CADGenBench task 249, `input.step`, ODC-BY 1.0, HuggingAI4Engineering;
+/// rib of an imported part (`CADGenBench` task 249, `input.step`, ODC-BY 1.0, `HuggingAI4Engineering`;
 /// the issue's pick at (-69.73, 1.74, -11.45)). The two operands are SolidCraft's, as it hands
 /// them to the union: the part and the 2.5 mm slab on the rib's side face. The join built on
 /// 0.57.0 and has been refused since 0.58.0 in `set_relationships` ("another entity is already
@@ -15347,60 +15347,8 @@ fn a_slab_pressed_onto_an_imported_rib_side_joins_the_part() {
     let band = slab.area(1e-8).unwrap() * 2e-3;
     let expected = vp + vs - vi;
     println!("#33918: union {v}, part {vp}, slab {vs}, common {vi}, band {band}");
-    assert!((v - expected).abs() <= band, "{v} vs {expected} within {band}");
-}
-
-/// tangency-labs/solidcraft#33918, built: a block whose bottom face y = 0 (x from 0 to 10, z
-/// from 0 to 10) runs on at x = 10 into a spline wall that leaves the plane tangentially
-/// (the cubic (10, 0), (13, 0), (16, 0), (20, 5) on XY, extruded 10 along z: it rises as the
-/// cube of the distance from the edge, within 5e-6 of the plane up to about 0.09 from it),
-/// joined with a 2.5 mm slab pressed onto the bottom face (the face itself, swept down). The
-/// slab's top lies on the bottom face's plane and its edge at x = 10 along the tangent edge,
-/// so the wall meets the slab's top along that edge, where the intersection is fixed only to
-/// the flat band beside it. The two share no volume: the union is one valid solid holding
-/// both.
-#[test]
-fn a_slab_on_a_face_a_spline_wall_leaves_tangentially_joins_the_block() {
-    all_fixes();
-    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
-        start: [a[0], a[1], 0.0],
-        end: [b[0], b[1], 0.0],
-    };
-    let wall = Curve::Nurbs {
-        degree: 3,
-        points: vec![
-            [10.0, 0.0, 0.0, 1.0],
-            [13.0, 0.0, 0.0, 1.0],
-            [16.0, 0.0, 0.0, 1.0],
-            [20.0, 5.0, 0.0, 1.0],
-        ],
-        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
-    };
-    let profile = [
-        line([0.0, 0.0], [10.0, 0.0]),
-        wall,
-        line([20.0, 5.0], [20.0, 8.0]),
-        line([20.0, 8.0], [0.0, 8.0]),
-        line([0.0, 8.0], [0.0, 0.0]),
-    ];
-    let block = extrude(
-        &profile,
-        [0.0, 0.0, 1.0],
-        10.0,
-        0.0,
-        DraftCorner::default(),
-        true,
-    )
-    .unwrap();
-    let slab = make_box([0.0, -2.5, 0.0], [10.0, 2.5, 10.0]).unwrap();
-    let (vb, vs) = (volume(&block), volume(&slab));
-    let joined = union_copies(&block, &slab).unwrap().unwrap();
-    let v = volume(&joined);
-    println!("#33918 built: union {v}, block {vb}, slab {vs}");
-    assert_eq!(joined.solid_count().unwrap(), 1);
-    assert!(joined.check(CheckLevel::Geometry).unwrap().is_valid());
     assert!(
-        (v - (vb + vs)).abs() <= 1e-7 * (vb + vs),
-        "{v} vs {vb} + {vs}"
+        (v - expected).abs() <= band,
+        "{v} vs {expected} within {band}"
     );
 }

@@ -96,8 +96,8 @@ use crate::EntityRef;
 
 use super::coincident_strip::FacePairIntersection;
 use super::curved_strip::detour_within;
-use super::p2::IntersectorBrepP2;
 use super::duplicate_edge_run::{edge_ends, end_on_edge, is_whole_edge, point_of};
+use super::p2::IntersectorBrepP2;
 
 const OP: &str =
     "boolean::topology_intersector::coincident_copy_run::drop_runs_along_coincident_copies";
@@ -580,7 +580,6 @@ pub(super) fn drop_runs_along_coincident_copies<O: ClassObject + SolutionObject 
                     }
                     let chain = [first, next - 1];
                     if detours > 0
-                        && std::env::var_os("SC33918_OFF").is_none() // PROBE33918
                         && tangent_chain_copied(
                             k,
                             brep,

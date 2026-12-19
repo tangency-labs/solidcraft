@@ -938,13 +938,15 @@ pub(super) fn detour_within<O: ClassObject + SolutionObject + Ord>(
             PointClassType::Edge => (edge_at(end) == Some(e)).then(|| end.t_param()),
             PointClassType::Vertex => {
                 let v = end.object().and_then(|o| vertex_of(brep, b, o))?;
-                end_at(e_start, e_end, v).map(|at_start| {
-                    if at_start {
-                        e_ivl.min()
-                    } else {
-                        e_ivl.max()
-                    }
-                })
+                end_at(e_start, e_end, v).map(
+                    |at_start| {
+                        if at_start {
+                            e_ivl.min()
+                        } else {
+                            e_ivl.max()
+                        }
+                    },
+                )
             }
             _ => None,
         }
