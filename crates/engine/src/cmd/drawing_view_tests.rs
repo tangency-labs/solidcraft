@@ -7042,6 +7042,44 @@ fn a_full_section_through_a_stepped_bore_hatches_both_walls() {
     assert_eq!(sides, BTreeSet::from([false, true]), "both walls carry strokes: {bore:?}");
 }
 
+/// A tube 60 outside, 30 inside and 40 long, with a 5 x 45 degree chamfer on its bore, cut through
+/// its axis from a top view at 1:1 (#33116). One hatch line runs along the chamfer of one wall,
+/// within the rounding of its corners. Both walls are hatched whichever way the arrows point.
+///
+/// By hand, with the part's middle at the origin and `d = 1.5 sqrt(2) k` for the line x + y = d (or
+/// its mirror image): the wall whose chamfer lies across the lines holds k = -2 to 23, from the bore,
+/// the chamfer (where x = y) or the end to the outside or the other end. The other wall holds
+/// k = 1 to 23, as k = 0 runs along its chamfer. That line may show along the chamfer itself.
+#[test]
+fn a_full_section_through_a_chamfered_bore_is_hatched_whichever_way_its_arrows_point() {
+    let d = |k: i32| 1.5 * 2.0_f64.sqrt() * f64::from(k);
+    let across = (-2..=23).map(d).map(|d| (20.0 + d).min(30.0) - 15.0_f64.max(d / 2.0).max(d - 20.0));
+    let along = (1..=23).map(d).map(|d| (20.0 + d).min(30.0) - (d.max(35.0) - 20.0));
+    let wanted = 2.0_f64.sqrt() * across.chain(along).sum::<f64>();
+    // The chamfered end is at the top of the view with the arrows to the left, else at the bottom.
+    for (arrows, up) in [("left", 1.0), ("right", -1.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"diameter": 60, "height": 40}));
+        run(&mut s, "solid.cylinder", json!({"diameter": 30, "height": 40, "operation": "cut"}));
+        run(&mut s, "solid.chamfer", json!({"edges": [[-15, 0, 40]], "distance": 5}));
+        run(&mut s, "drawing.create", json!({}));
+        let base = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [100, 120]}));
+        let line = json!({"kind": "full", "points": [[-40, 0], [40, 0]], "arrows": arrows});
+        let made = run(&mut s, "drawing.view.section", json!({"parent": base["view"], "line": line}));
+        let cut = ids::decode(made["view"].as_str().unwrap()).unwrap();
+        let (set, hatches) = drawn_hatches(&s, cut);
+        let tube = hatch_of(&set, &hatches, "Body1");
+        assert_eq!((tube.angle, tube.spacing_mm), (3.0 * std::f64::consts::FRAC_PI_4, 1.5), "the hatch worked out by hand");
+        assert_eq!(tube.regions.len(), 2, "{arrows}: two walls");
+        assert_hatching_inside(tube);
+        let on_chamfer = |p: Vec2| (p.x.abs() - p.y * up).abs() < EPS && p.x.abs() > 15.0 - EPS && p.x.abs() < 20.0 + EPS;
+        let strokes: Vec<_> = tube.strokes.iter().map(stroke_ends).filter(|(p, q)| !(on_chamfer(*p) && on_chamfer(*q))).collect();
+        assert_eq!(strokes.len(), 26 + 23, "{arrows}");
+        let length: f64 = strokes.iter().map(|(p, q)| p.dist(*q)).sum();
+        assert!((length - wanted).abs() < EPS * 100.0, "{arrows}: {length} of {wanted} mm");
+    }
+}
+
 /// A 100 x 60 x 10 plate cut through a centred 10 mm bore and a 30 x 20 x 5 pocket.
 /// The bore removes -30 < x < -20 throughout the centred section; the pocket removes
 /// 5 < x < 35 above y = 0. Every complete stroke must stay out of both open rectangles.
