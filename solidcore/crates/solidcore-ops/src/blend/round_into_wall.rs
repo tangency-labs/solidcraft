@@ -12,19 +12,78 @@
 //! within each whole column joined back on. Inside a column the result is the part as it was;
 //! outside, the blend on the part without the walls: the blend keeps its size and stops on the
 //! walls carried on.
+//!
+//! (tangency-labs/solidcraft#18424) A wall's foot left open, ending at both ends on the picked
+//! edge where the face narrows to a point between them (a pocket's wall crossing a ledge's rim
+//! a few degrees off tangent), is planned too: its column is the wall's own cylinder carried
+//! on whole (a wall standing outside its circle only, the picked edges within it: the kernel
+//! plans no post's). The picked edges past the foot's ends lie between other faces than the
+//! part without the walls has there, so they are no edges of the first blend: they are blended
+//! next, on what the first blend left with the walls given back, and each ends at the foot's
+//! end as a blend ends alone (the kernel's End there: cut square to the edge at the vertex, or
+//! run on until it runs out on the wall). The result is a step at each end of the foot: the
+//! blend of the narrowing face stops on the wall carried on and dies out at the foot's end,
+//! and the blend past it ends there. A size at which the step is not built (the first blend
+//! too large on the part without the walls, or none of it left, all of it under the walls) is
+//! refused as too large, no size named ([`IntoWalls::TooLarge`]): smaller sizes build, so a
+//! search for the largest that fits has its answer.
+//!
+//! (T-7242) An open run of planar walls with one leaning over the face (an overhang) is
+//! planned too, each wall carried on through the face along its own slope: its column is the
+//! slab below the face cut to the walls' half-spaces, their common part or their union.
+//!
+//! Both are columns of feet that close no loop ([`WallColumn::open`]), and two things hold
+//! for both. A blend refused as having no room on its face is built here only beside a wall
+//! that leaves none at any size ([`WallColumn::leaves_no_room`]: a wall leaning over the
+//! face, a wall whose foot ends on the picked edge). And where the build with such columns
+//! gives nothing, the blend is built again with the columns of the faces whose every foot
+//! closes into a loop, alone: the plan as it was before feet that close no loop were planned,
+//! so a blend that built then is not refused because of them.
 
-use solidcore::blend::round_into_wall::{plan, WallColumn, WallPiece};
+use solidcore::blend::round_into_wall::{plan, second_turn, WallColumn, WallPiece};
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::{EntityRef, Vec3};
 
 use super::{blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn};
+use crate::body::Expect;
 use crate::session::with_body;
 use crate::sweep::Curve;
-use crate::{Body, BooleanOp, Error, Result};
+use crate::{Body, BooleanOp, Error, Result, RoomReason};
 
 /// The attribute id of the faces the blend on the part without its walls made, carried
 /// through the join that gives the walls back; below [`super::past_opening`]'s.
 const INTO_WALL_MADE_ID: u64 = ids::USER_1 - 9;
+
+/// What [`blend_into_walls`] made of a blend the kernel plans.
+pub(super) enum IntoWalls {
+    /// Built: the faces the blend made, by index in the result's face list.
+    Made(Vec<usize>),
+    /// (tangency-labs/solidcraft#18424) Not built at this size, where a wall's foot is left
+    /// open, and a smaller size is the answer (the step is built from the blend of the
+    /// narrowing face on the part without its walls, which builds below some size): that
+    /// blend is refused as too large there (the kernel's reason, where it gives one), the
+    /// walls carried on take back all it made, so none of it is left
+    /// ([`RoomReason::RunsIntoMaterial`]), or a step of the construction gives nothing,
+    /// fails, or gives a result its check refuses (no reason). No size is named: none was
+    /// built.
+    TooLarge {
+        /// The middle of one of the edges of the blend of the narrowing face.
+        at: [f64; 3],
+        /// Why there is no room.
+        why: Option<RoomReason>,
+    },
+}
+
+/// What [`blend_through`] made of a blend.
+enum Through {
+    /// Built.
+    Made,
+    /// Refused as too large for the faces beside its edges: the kernel's reason, where it
+    /// gives one.
+    TooLarge(Option<RoomReason>),
+    /// No edge through one of the points, or refused for another reason.
+    Refused,
+}
 
 /// The mark of [`INTO_WALL_MADE_ID`].
 #[derive(Debug, Clone, PartialEq)]
@@ -81,14 +140,93 @@ fn swept(profile: &[Curve], up: Vec3, distance: f64) -> Result<Body> {
     )
 }
 
+/// The blend `kind` of `size` on the edges of `on` through the points `mids` (within
+/// `tolerance`), built in place, the faces it made marked ([`IntoWallMade`]): whether it was
+/// built. Not [`Through::Made`], `on` is as it was.
+///
+/// # Errors
+/// The blend's cancellation and the session running out of fuel.
+fn blend_through(
+    on: &Body,
+    mids: &[[f64; 3]],
+    tolerance: f64,
+    kind: Blend,
+    size: f64,
+    options: BlendOptions,
+) -> Result<Through> {
+    let found = with_body("blend_into_walls", on, |k, b| {
+        let native = b.edge_list().to_vec();
+        let mut at = Vec::new();
+        for m in mids {
+            let through = solidcore::blend::past_opening::edges_through(
+                k,
+                b,
+                Vec3::new(m[0], m[1], m[2]),
+                tolerance,
+            )?;
+            if through.is_empty() {
+                return Ok(Ok::<_, Error>(None));
+            }
+            for e in through {
+                if let Some(i) = native.iter().position(|&n| n == e) {
+                    if !at.contains(&i) {
+                        at.push(i);
+                    }
+                }
+            }
+        }
+        Ok(Ok(Some(at)))
+    })??;
+    let Some(at) = found else {
+        return Ok(Through::Refused);
+    };
+    let sizes = vec![size; at.len()];
+    let blended = match blend_impl_in(
+        on,
+        None,
+        kind,
+        &at,
+        &sizes,
+        &[],
+        &[],
+        Corners::Filled,
+        options,
+        InTurn::Yes,
+    ) {
+        Ok(made) => made.made,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(Error::TooLarge { why, .. }) => return Ok(Through::TooLarge(why)),
+        Err(Error::NoRoom) => return Ok(Through::TooLarge(None)),
+        Err(_) => return Ok(Through::Refused),
+    };
+    with_body("blend_into_walls", on, |_, b| {
+        let faces = b.face_list().to_vec();
+        for i in &blended {
+            if let Some(&f) = faces.get(*i) {
+                b.add_attribute(
+                    EntityRef::Face(f),
+                    Attribute::application(INTO_WALL_MADE_ID, Behavior::Copy, IntoWallMade),
+                )?;
+            }
+        }
+        Ok(Ok::<_, Error>(()))
+    })??;
+    Ok(Through::Made)
+}
+
 /// The convex blend `kind` of `each` (one size) on the edges at `edges` of `body` (through
 /// `order`), refused as running into a wall standing on a face beside it, built as the module
-/// says. `body` takes the result; the faces the blend made, by index in its face list. `None`,
-/// `body` untouched, where the kernel plans no wall, a sweep or a boolean gives nothing, the
-/// edges are not found again without the walls, or the blend there is refused.
+/// says. `body` takes the result ([`IntoWalls::Made`]). [`IntoWalls::TooLarge`], `body`
+/// untouched, where a wall's foot is left open on its cylinder and the step is not built at
+/// this size. `None`, `body` untouched, where the kernel plans no wall, or, no foot left open
+/// on a cylinder, a sweep or a boolean gives nothing, the edges are not found again without
+/// the walls, or the blend there is refused.
 ///
-/// `leaning_only`: build only where a planned wall leans over its face (T-7242), for a blend
-/// refused for no room.
+/// `no_room`: the blend was refused as having no room on its face. It is built only where a
+/// planned wall leaves none at any size ([`WallColumn::leaves_no_room`]: one leaning over its
+/// face, T-7242, or one whose foot is left open, ending on the picked edge,
+/// tangency-labs/solidcraft#18424), and not with the loops' columns alone: a refusal beside
+/// walls square to the face on feet that close into loops stands.
 ///
 /// # Errors
 /// The blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
@@ -100,8 +238,8 @@ pub(super) fn blend_into_walls(
     edges: &[usize],
     each: &[f64],
     options: BlendOptions,
-    leaning_only: bool,
-) -> Result<Option<Vec<usize>>> {
+    no_room: bool,
+) -> Result<Option<IntoWalls>> {
     let Some(&size) = each.first() else {
         return Ok(None);
     };
@@ -136,11 +274,17 @@ pub(super) fn blend_into_walls(
         if columns.is_empty() {
             return Ok(Ok(None));
         }
-        // (T-7242) a blend refused for no room on its face is built here only where a wall
-        // leans over that face: a refusal beside walls square to it stands
-        if leaning_only && !columns.iter().any(WallColumn::leans) {
+        // a blend refused for no room on its face is built here only where a planned wall
+        // leaves none at any size: one leaning over that face (T-7242), or one whose foot is
+        // left open, ending on the picked edge where the face narrows to a point (SolidCraft
+        // #18424). A refusal beside walls square to the face on closed loops stands
+        if no_room && !columns.iter().any(WallColumn::leaves_no_room) {
             return Ok(Ok(None));
         }
+        // (SolidCraft #18424) the picked edges past the end of a wall's foot left open: they
+        // lie between other faces than the part without the walls has there, and are blended
+        // next, on what the first blend left. `None` where no order builds them all
+        let later = second_turn(b, &picked, &columns)?;
         let mut mids = Vec::with_capacity(picked.len());
         for &e in &picked {
             match edge_point(k, b, e)? {
@@ -149,46 +293,85 @@ pub(super) fn blend_into_walls(
             }
         }
         let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
-        Ok(Ok::<_, Error>(Some((columns, mids, expect))))
+        Ok(Ok::<_, Error>(Some((columns, mids, later, expect))))
     })??;
-    let Some((columns, mids, expect)) = planned else {
+    let Some((columns, mids, later, expect)) = planned else {
         return Ok(None);
     };
-    let built = match build(&snapshot, &columns, &mids, expect, kind, size, options) {
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-        Ok(Some(built)) => Some(built),
-        Ok(None) | Err(_) => None,
+    let take = |out: &Body, made: Vec<usize>| {
+        if body.take_from_unchanged(out, seen) {
+            Ok(Some(IntoWalls::Made(made)))
+        } else {
+            Err(Error::ChangedMeanwhile)
+        }
     };
-    // (T-7242) the open runs' columns are new: where they fail (a boolean or the blend on the
-    // part without them), the closed loops' columns alone, as before them; the refusal stands
-    // only where those refuse too
-    let built = match built {
-        Some(built) => Some(built),
-        None if columns.iter().any(|c| !c.half_spaces.is_empty()) => {
-            let closed: Vec<WallColumn> = columns
-                .iter()
-                .filter(|c| c.half_spaces.is_empty())
-                .cloned()
-                .collect();
-            if closed.is_empty() || leaning_only {
-                None
-            } else {
-                build(&snapshot, &closed, &mids, expect, kind, size, options)?
+    // (SolidCraft #18424) whether a wall's foot is left open on its cylinder: the step is
+    // built from the blend of the narrowing face on the part without its walls, which builds
+    // below some size, so a size at which it is not built is too large
+    let stepped = columns.iter().any(|c| c.open_ends.is_some());
+    // what stands where nothing is built: the kernel's refusal (`None`), or too large
+    let mut refusal = None;
+    // the picked edges again, through their middles: those of the first blend, and those past
+    // a foot's end
+    let turn_of = |later: &[bool], second: bool| -> Vec<[f64; 3]> {
+        mids.iter()
+            .zip(later)
+            .filter(|&(_, &l)| l == second)
+            .map(|(m, _)| *m)
+            .collect()
+    };
+    let turns = later.map(|later| (turn_of(&later, false), turn_of(&later, true)));
+    if let Some((first, second)) = &turns {
+        if let Some(&at) = first.first() {
+            match build(
+                &snapshot, &columns, first, second, expect, kind, size, options,
+            ) {
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                Ok(Some(Built::Made(out, made))) => return take(&out, made),
+                // too large without the walls, or none of the blend left with them
+                Ok(Some(Built::TooLarge(why))) => refusal = Some(IntoWalls::TooLarge { at, why }),
+                // (SolidCraft #18424) a foot left open, and the step is not built at this
+                // size (a step of it gives nothing, fails, or its result is refused): too
+                // large, as smaller sizes build there. A foot closing into a loop and an
+                // open run of planes keep the kernel's refusal
+                Ok(None) | Err(_) if stepped => {
+                    refusal = Some(IntoWalls::TooLarge { at, why: None });
+                }
+                Ok(None) | Err(_) => {}
             }
         }
-        None => None,
-    };
-    let Some((out, made)) = built else {
-        return Ok(None);
-    };
-    if !body.take_from_unchanged(&out, seen) {
-        return Err(Error::ChangedMeanwhile);
     }
-    Ok(Some(made))
+    // the columns of feet that close no loop are new (T-7242's open runs of planes, SolidCraft
+    // #18424's cylinders carried on): where the build with them gives nothing (a boolean, the
+    // blend on the part without the walls, no order for the two turns), the plan as it was
+    // before them, alone: the loops' columns on the faces whose every foot closes into a loop
+    // (a face with a foot left open on a cylinder had no plan), every picked edge in the one
+    // blend. The refusal stands only where those refuse too. A blend refused for no room was
+    // not built before them, and is built with them only
+    if !no_room && columns.iter().any(WallColumn::open) {
+        let closed: Vec<WallColumn> = columns
+            .iter()
+            .filter(|c| {
+                !c.open()
+                    && !columns
+                        .iter()
+                        .any(|o| o.open_ends.is_some() && o.face == c.face)
+            })
+            .cloned()
+            .collect();
+        if !closed.is_empty() {
+            match build(&snapshot, &closed, &mids, &[], expect, kind, size, options) {
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                Ok(Some(Built::Made(out, made))) => return take(&out, made),
+                Ok(Some(Built::TooLarge(_)) | None) | Err(_) => {}
+            }
+        }
+    }
+    Ok(refusal)
 }
 
-// whether the tests force the build with open runs' columns to fail, to check the fallback to
-// the closed loops' columns
+// whether the tests force the build with the columns of feet that close no loop to fail, to
+// check the fallback to the closed loops' columns
 #[cfg(test)]
 thread_local! {
     static FAIL_OPEN_RUNS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -196,27 +379,40 @@ thread_local! {
     static FAILED_OPEN_RUNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+/// What [`build`] made of the planned columns.
+enum Built {
+    /// The body built, and the faces the blend made, by index in its face list.
+    Made(Box<Body>, Vec<usize>),
+    /// (tangency-labs/solidcraft#18424) Not built, a wall's foot left open on its cylinder:
+    /// the blend of the narrowing face is refused as too large on the part without the walls
+    /// (the kernel's reason, where it gives one), or the walls carried on take back all it
+    /// made ([`RoomReason::RunsIntoMaterial`]).
+    TooLarge(Option<RoomReason>),
+}
+
 /// [`blend_into_walls`]'s steps for the planned `columns` on a copy of `snapshot`: the part
-/// without the walls, the blend there through the edges at `mids`, the walls given back. The
-/// body built and the faces the blend made, by index in its face list; `None` where a sweep
-/// or a boolean gives nothing, the edges are not found again or the blend there is refused.
+/// without the walls, the blend there through the edges at `first`, the walls given back, and
+/// (tangency-labs/solidcraft#18424) the blend through the edges at `second`, past a foot's
+/// open end, on that. `None` where a sweep or a boolean gives nothing, the edges are not
+/// found again or a blend is refused.
 #[allow(clippy::too_many_arguments)]
 fn build(
     snapshot: &Body,
     columns: &[WallColumn],
-    mids: &[[f64; 3]],
-    expect: crate::body::Expect,
+    first: &[[f64; 3]],
+    second: &[[f64; 3]],
+    expect: Expect,
     kind: Blend,
     size: f64,
     options: BlendOptions,
-) -> Result<Option<(Body, Vec<usize>)>> {
+) -> Result<Option<Built>> {
     #[cfg(test)]
-    if FAIL_OPEN_RUNS.with(std::cell::Cell::get)
-        && columns.iter().any(|c| !c.half_spaces.is_empty())
-    {
+    if FAIL_OPEN_RUNS.with(std::cell::Cell::get) && columns.iter().any(WallColumn::open) {
         FAILED_OPEN_RUNS.with(|n| n.set(n.get() + 1));
         return Ok(None);
     }
+    // (SolidCraft #18424) whether a wall's foot is left open on its cylinder
+    let open = columns.iter().any(|c| c.open_ends.is_some());
     // the part without the walls' solids: each column's box below the face cut away (all of
     // the part on that side within it, the walls' solids and anything else, given back whole at
     // the end: no side of the box lies on a wall, so the cut meets no wall along a face); and
@@ -338,68 +534,19 @@ fn build(
             }
         }
     }
-    // the picked edges again, through their middles
     let tolerance = columns.iter().map(|c| c.tolerance).fold(0.0_f64, f64::max);
-    let found = with_body("blend_into_walls", &without, |k, b| {
-        let native = b.edge_list().to_vec();
-        let mut at = Vec::new();
-        for m in mids {
-            let through = solidcore::blend::past_opening::edges_through(
-                k,
-                b,
-                Vec3::new(m[0], m[1], m[2]),
-                tolerance,
-            )?;
-            if through.is_empty() {
-                return Ok(Ok::<_, Error>(None));
-            }
-            for e in through {
-                if let Some(i) = native.iter().position(|&n| n == e) {
-                    if !at.contains(&i) {
-                        at.push(i);
-                    }
-                }
-            }
-        }
-        Ok(Ok(Some(at)))
-    })??;
-    let Some(at) = found else {
-        return Ok(None);
-    };
-    let sizes = vec![size; at.len()];
     // the caller's judge is asked of the body it keeps, the walls given back ([`done`] below)
     let inner = BlendOptions {
         judge: None,
         ..options
     };
-    let blended = match blend_impl_in(
-        &without,
-        None,
-        kind,
-        &at,
-        &sizes,
-        &[],
-        &[],
-        Corners::Filled,
-        inner,
-        InTurn::Yes,
-    ) {
-        Ok(made) => made.made,
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-        Err(_) => return Ok(None),
-    };
-    with_body("blend_into_walls", &without, |_, b| {
-        let faces = b.face_list().to_vec();
-        for i in &blended {
-            if let Some(&f) = faces.get(*i) {
-                b.add_attribute(
-                    EntityRef::Face(f),
-                    Attribute::application(INTO_WALL_MADE_ID, Behavior::Copy, IntoWallMade),
-                )?;
-            }
-        }
-        Ok(Ok::<_, Error>(()))
-    })??;
+    match blend_through(&without, first, tolerance, kind, size, inner)? {
+        Through::Made => {}
+        // (SolidCraft #18424) too large without the walls, so too large with them: the
+        // kernel's reason kept
+        Through::TooLarge(why) if open => return Ok(Some(Built::TooLarge(why))),
+        Through::TooLarge(_) | Through::Refused => return Ok(None),
+    }
     // the part's material within each column given back
     let mut out = without;
     for kept in back.into_iter().chain(leaning) {
@@ -407,6 +554,31 @@ fn build(
             return Ok(None);
         };
         out = joined;
+    }
+    // (SolidCraft #18424) a foot left open, and the walls carried on have taken back all the
+    // first blend made (its whole face lay under them): too large for the narrowing face
+    if open {
+        let left = with_body("blend_into_walls", &out, |_, b| {
+            let any = b.face_list().iter().any(|&f| {
+                b.entity_attributes(EntityRef::Face(f))
+                    .iter()
+                    .any(|(_, a)| a.attribute_id() == INTO_WALL_MADE_ID)
+            });
+            Ok(Ok::<_, Error>(any))
+        })??;
+        if !left {
+            return Ok(Some(Built::TooLarge(Some(RoomReason::RunsIntoMaterial))));
+        }
+    }
+    // (SolidCraft #18424) the picked edges past a foot's end, on what the first blend left,
+    // the walls given back: each ends at the foot's end as a blend ends alone
+    if !second.is_empty()
+        && !matches!(
+            blend_through(&out, second, tolerance, kind, size, inner)?,
+            Through::Made
+        )
+    {
+        return Ok(None);
     }
     let made = with_body("blend_into_walls", &out, |k, b| {
         if let Err(e) = done(k, b, expect, options.contract)? {
@@ -432,7 +604,7 @@ fn build(
         }
         Ok(Ok(Some(made)))
     })??;
-    Ok(made.map(|made| (out, made)))
+    Ok(made.map(|made| Built::Made(Box::new(out), made)))
 }
 
 #[cfg(test)]
@@ -557,6 +729,111 @@ mod tests {
                     "no open run planned"
                 );
             }
+            made.unwrap_or_else(|err| panic!("fail {fail}: {err:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "fail {fail}");
+            assert_eq!(b.solid_count().unwrap(), 1, "fail {fail}");
+            let got = before - b.volume(1e-10).unwrap();
+            assert!(
+                ((got - expect) / expect).abs() < 1e-7,
+                "fail {fail}: took {got}, expected {expect}"
+            );
+        }
+    }
+
+    /// The post's radius, and how far along x its axis stands, of [`boss_and_post`].
+    const POST: f64 = 6.0;
+    const POST_AT: f64 = 7.0;
+
+    /// The disc and boss, and on the disc a post 3 tall whose wall crosses the disc's top rim
+    /// 43 degrees off tangent, reaching out past it: the wall stands on the disc's top along
+    /// an arc that ends on the top rim at both ends, a foot left open
+    /// (tangency-labs/solidcraft#18424) of a wall standing within its circle.
+    fn boss_and_post() -> Body {
+        let disc = make_cylinder([0.0, 0.0, 0.0], DISC, 5.0).unwrap();
+        let boss = make_cylinder([BOSS, 0.0, -3.0], BOSS, 3.0).unwrap();
+        let post = make_cylinder([POST_AT, 0.0, 5.0], POST, 3.0).unwrap();
+        let part = crate::boolean::boolean(disc, boss, BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        crate::boolean::boolean(part, post, BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The volume a round `r` of a rim of the disc takes off outside the cylinder of radius
+    /// `radius` about an axis `at` from the disc's ([`taken`]'s section and rule): outside it
+    /// over the angle where `rho^2 - 2 at rho cos(phi) + at^2 > radius^2`.
+    fn taken_outside(r: f64, at: f64, radius: f64) -> f64 {
+        let angle = |rho: f64| {
+            let c = (rho * rho + at * at - radius * radius) / (2.0 * at * rho);
+            if c >= 1.0 {
+                std::f64::consts::TAU
+            } else {
+                std::f64::consts::TAU - 2.0 * det_acos(c)
+            }
+        };
+        let n = 400_000_u32;
+        let mut sum = 0.0;
+        for i in 0..n {
+            let theta = (f64::from(i) + 0.5) / f64::from(n) * std::f64::consts::FRAC_PI_2;
+            let (sin, cos) = (
+                solidcore::math::det::sin(theta),
+                solidcore::math::det::cos(theta),
+            );
+            let rho = DISC - r * (1.0 - sin);
+            let drho = r * cos * std::f64::consts::FRAC_PI_2;
+            sum += rho * angle(rho) * r * (1.0 - cos) * drho;
+        }
+        sum / f64::from(n)
+    }
+
+    /// The index of the edge of `b` through `q` in its edge list.
+    fn edge_through(b: &Body, q: [f64; 3]) -> usize {
+        with_body("edge_through", b, |k, brep| {
+            let q = Vec3::new(q[0], q[1], q[2]);
+            for (i, &e) in brep.edge_list().to_vec().iter().enumerate() {
+                let d = solidcore::query::api_queries::edge_closest_point(k, brep, e, q)?
+                    .closest
+                    .distance;
+                if d < 1e-9 {
+                    return Ok(Ok::<_, Error>(Some(i)));
+                }
+            }
+            Ok(Ok(None))
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    }
+
+    /// A post standing across the rim is no wall carried on as its cylinder
+    /// (tangency-labs/solidcraft#18424): its foot is left open with both ends on the top rim,
+    /// but the rim runs on outside the post's circle, so the box round the circle would cross
+    /// it, and the round built on the part without the post stopped at the box's side, 8
+    /// degrees of the rim short of the post (it took 22.57135 here where 22.82621 is right).
+    /// The plan leaves the post alone: the bottom rim's round into the boss is built through
+    /// the boss's closed loop, and the kernel ends the top rim's round on the post's wall. No
+    /// column of a foot that closes no loop is planned (forcing those to fail changes
+    /// nothing), and the bottom round is cut off by the boss's cylinder, the top round by the
+    /// post's.
+    #[test]
+    fn a_post_standing_across_the_rim_is_not_carried_on_as_its_cylinder() {
+        session::set_thread_fixes(UpstreamFixes::NAMES.iter().copied()).unwrap();
+        let expect = taken(1.0) + taken_outside(1.0, POST_AT, POST);
+        for fail in [false, true] {
+            let b = boss_and_post();
+            let before = b.volume(1e-10).unwrap();
+            let picks = [rim(&b), edge_through(&b, [-DISC, 0.0, 5.0])];
+            FAIL_OPEN_RUNS.with(|f| f.set(fail));
+            FAILED_OPEN_RUNS.with(|n| n.set(0));
+            let made =
+                crate::blend::blend(&b, Blend::Round, &picks, &[1.0, 1.0], &[], Corners::Filled);
+            FAIL_OPEN_RUNS.with(|f| f.set(false));
+            assert_eq!(
+                FAILED_OPEN_RUNS.with(std::cell::Cell::get),
+                0,
+                "fail {fail}: the post's foot was planned"
+            );
             made.unwrap_or_else(|err| panic!("fail {fail}: {err:?}"));
             assert!(b.check(CheckLevel::All).unwrap().is_valid(), "fail {fail}");
             assert_eq!(b.solid_count().unwrap(), 1, "fail {fail}");
