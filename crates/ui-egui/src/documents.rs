@@ -855,8 +855,13 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
     app.session.crash_journal = out.session.crash_journal;
     out.session.crash_journal = false;
     put_view(app, slot.view);
-    // Components picked in the browser are the outgoing design's: Copy must not copy them here.
+    // What is picked in the browser is the outgoing design's, named by numbers every design
+    // reuses: Copy must not copy it here, and Delete must not delete this design's part, canvas
+    // or joint, or ungroup its folder, with the same number (#6990).
     app.tree.picked_components.clear();
+    app.tree.picked_canvases.clear();
+    app.tree.picked_joints.clear();
+    app.tree.picked_timeline_groups.clear();
     // Preferences the session holds go with the user, not the tab (#680).
     app.session.auto_project = out.session.auto_project;
     app.session.project_construction = out.session.project_construction;
@@ -9626,6 +9631,37 @@ mod tests {
         a.run("sketch.finish", json!({})).unwrap();
         assert!(a.session.active_sheet_sketch.is_none());
         a.run("solid.sphere", json!({"diameter":4})).unwrap();
+    }
+
+    /// #6990, case 2: what is picked in the browser (parts, canvases, joints, timeline folders)
+    /// is named by numbers every design reuses. A tab switch drops all of it, so Delete in the
+    /// design switched to acts on nothing of the other one's. Only the parts were dropped before.
+    #[test]
+    fn a_tab_switch_drops_the_browser_picks_of_the_other_design() {
+        use solidcraft_engine::doc::ids::ObjectId;
+        let mut a = app();
+        a.run("component.create", json!({"name": "Bracket A"})).unwrap();
+        a.run("solid.box", json!({"length": 30, "width": 20, "height": 10})).unwrap();
+        new_design(&mut a);
+        a.run("component.create", json!({"name": "Bracket B"})).unwrap();
+        a.run("solid.box", json!({"length": 20, "width": 20, "height": 40})).unwrap();
+        switch(&mut a, 0);
+        a.tree.picked_components = vec![1];
+        a.tree.picked_canvases = vec![ObjectId::numbered(3)];
+        a.tree.picked_joints = vec![4];
+        a.tree.picked_timeline_groups = vec![ObjectId::numbered(5)];
+        switch(&mut a, 1);
+        let t = &a.tree;
+        assert!(
+            t.picked_components.is_empty() && t.picked_canvases.is_empty() && t.picked_joints.is_empty() && t.picked_timeline_groups.is_empty(),
+            "picks carried over: components {:?}, canvases {:?}, joints {:?}, folders {:?}",
+            t.picked_components,
+            t.picked_canvases,
+            t.picked_joints,
+            t.picked_timeline_groups
+        );
+        crate::delete::delete_selection(&mut a);
+        assert!(a.menu.confirm.is_none(), "Delete in tab 2 asks about: {:?}", a.menu.confirm.as_ref().map(|c| (&c.params, &c.report)));
     }
 
     /// K10 (#3890): without "Keep dialogs and tools open when switching designs", a tab switch
