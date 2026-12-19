@@ -3561,7 +3561,7 @@ impl CircularCrossSectionFsg {
                 "the approximation tolerance is not finite",
             ));
         }
-        let knots = rail1.knots(None)?.0;
+        let mut knots = rail1.knots(None)?.0;
         let knots2 = rail2.knots(None)?.0;
 
         // make sure all 3 curves have compatible knot vectors
@@ -3581,6 +3581,7 @@ impl CircularCrossSectionFsg {
             *rail2 = b;
             *cl = c;
             sync?;
+            knots = rail1.knots(None)?.0;
         }
 
         // local array for cross section curves and parameters
@@ -4147,6 +4148,28 @@ pub struct RailSurface<'a> {
 mod tests {
     use super::*;
     use crate::math::det;
+
+    #[test]
+    fn point_span_uses_the_synchronized_first_interval() {
+        let k = Kernel::default();
+        let mut a = line(p(0., 0., 0.), p(1., 0., 0.));
+        let mut b = line(p(0., 0., 0.), p(1., 0.2, 0.));
+        let mut center = Curve::from(line(p(0., 0., 1.), p(1., 0., 1.)));
+        for t in [0.25, 0.5, 0.75] {
+            a.insert_one_knot(t, 1).unwrap();
+            b.insert_one_knot(t, 1).unwrap();
+        }
+        b.insert_one_knot(0.125, 1).unwrap();
+        CircularCrossSectionFsg {
+            approximate_arcs: false,
+            ..Default::default()
+        }
+        .create_surface_from_curves(&k, &mut center, &mut a, &mut b, 1e-4, false)
+        .unwrap();
+        let knots = a.knots(None).unwrap().0;
+        assert_eq!(knots, b.knots(None).unwrap().0);
+        assert!(knots[1] < 0.125);
+    }
 
     #[test]
     fn point_span_keeps_the_last_constructible_arc() {

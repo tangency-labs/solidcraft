@@ -3021,14 +3021,21 @@ impl CircularCrossSectionFsg {
                 };
                 let mid = f64::midpoint(a, b);
                 // A second point section cannot supply a tangent.
-                if rail1
-                    .evaluate_point(mid)?
-                    .distance(rail2.evaluate_point(mid)?)
-                    < approx_tol_3d
-                {
+                let left = rail1.evaluate_point(mid)?;
+                let right = rail2.evaluate_point(mid)?;
+                if left.distance(right) < approx_tol_3d {
                     continue;
                 }
-                splits.push(mid);
+                // A refit must not reinsert a section that the point-span
+                // refinement stopped short of. Still check the normals
+                // here even if this span cannot be subdivided.
+                let center = center_line.evaluate_point(mid)?;
+                let angle = (left - center)
+                    .unitize()?
+                    .angle_between((right - center).unitize()?)?;
+                if (EFF_ZERO_SQRT..=PI - EFF_ZERO_SQRT).contains(&angle) {
+                    splits.push(mid);
+                }
                 for share in SKIN_SHARES {
                     if share > 0. && share < 1. {
                         let t = a + (b - a) * share;
@@ -3045,7 +3052,7 @@ impl CircularCrossSectionFsg {
             if worst < ANG_TOL_RAD {
                 return Ok(skin);
             }
-            if rounds == SKIN_ROUNDS {
+            if rounds == SKIN_ROUNDS || splits.is_empty() {
                 return Err(SolidError::blend(
                     OP,
                     BlendFailure::SkinNormalPastStationCap {
@@ -4668,6 +4675,53 @@ pub struct SurfaceSurfaceStart {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refit_preserves_the_last_constructible_section() {
+        // At t = 1/4 the sweep is 1.6e-6. Refining the last
+        // span must not split that first span below the angular limit.
+        for (half_width, fits) in [(320., true), (1e7, false)] {
+            let k = Kernel::default();
+            let mut a = line(p(0., 0., 0.), p(1e4, -320., 0.));
+            let mut b = line(p(0., 0., 0.), p(1e4, 320., 0.));
+            let mut c = line(p(0., 0., 1e8), p(1e4, 0., 1e8));
+            for t in [0.25, 0.5, 0.75] {
+                a.insert_one_knot(t, 1).unwrap();
+                b.insert_one_knot(t, 1).unwrap();
+                c.insert_one_knot(t, 1).unwrap();
+            }
+            let form = crate::nurbs::b_spline_curve::ControlPointForm::EuclideanRational;
+            let z = 1e8 - (1e16_f64 - half_width * half_width).sqrt();
+            a.set_control_point(form, 4, p(1e4, -half_width, z), 1.)
+                .unwrap();
+            b.set_control_point(form, 4, p(1e4, half_width, z), 1.)
+                .unwrap();
+            let fsg = CircularCrossSectionFsg {
+                approximate_arcs: false,
+                ..Default::default()
+            };
+            let result = fsg.create_surface(
+                &k,
+                1e-5,
+                FilletSolverType::ConstRadius,
+                &mut c,
+                &mut a,
+                &mut b,
+            );
+            if fits {
+                result.unwrap();
+            } else {
+                // The normals still miss after all permitted refinements.
+                assert_eq!(
+                    result.unwrap_err().kind(),
+                    crate::error::ErrorKind::NotWithinTolerance
+                );
+            }
+            let knots = a.knots(None).unwrap().0;
+            assert_eq!(knots[1], 0.25);
+            assert_eq!(knots, b.knots(None).unwrap().0);
+        }
+    }
 
     #[test]
     fn normal_turn_is_independent_of_tangent_speeds() {
