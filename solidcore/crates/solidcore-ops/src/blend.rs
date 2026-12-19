@@ -2452,9 +2452,14 @@ fn overflow_first(
         )?;
         if let Err(refused) = one {
             if let (true, Some(intact)) = (stopped.apart, intact.as_ref()) {
-                if let Some((apart, _)) =
+                if let Some((apart, gone)) =
                     build_apart(k, intact, kind, &again, &sizes, options, trim)?
                 {
+                    // one flag per pick, as `dropped` is here: the caller puts them at the
+                    // asked edges' places
+                    for (flag, &d) in dropped.iter_mut().zip(&gone) {
+                        *flag |= d;
+                    }
                     fresh = apart;
                     untagged(&mut fresh)?;
                     return Ok(Ok(fresh));
@@ -5898,18 +5903,21 @@ fn blend_on_body_inner(
             // a closed face's seam that touches the chain, or cuts off a piece of it no longer
             // than the chamfer reaches: moved off the chain first, on a copy, the pieces joined,
             // as for the rounds below (#19691, solidcore#3474)
-            let (picked, each) = match off_short_seam_pieces(k, b, &picked, &picked, each)? {
-                Some(off) => {
-                    *b = off.body;
-                    let each: Vec<f64> = off
-                        .kept
-                        .iter()
-                        .filter_map(|&(i, _)| each.get(i).copied())
-                        .collect();
-                    (off.kept.iter().map(|&(_, e)| e).collect(), each)
-                }
-                None => (picked.clone(), each.to_vec()),
-            };
+            let (picked, each, places): (Vec<EdgeId>, Vec<f64>, Vec<usize>) =
+                match off_short_seam_pieces(k, b, &picked, &picked, each)? {
+                    Some(off) => {
+                        *b = off.body;
+                        let each = off
+                            .kept
+                            .iter()
+                            .filter_map(|&(i, _)| each.get(i).copied())
+                            .collect();
+                        // each pick's place among the asked edges, for `dropped`
+                        let places = off.kept.iter().map(|&(i, _)| i).collect();
+                        (off.kept.iter().map(|&(_, e)| e).collect(), each, places)
+                    }
+                    None => (picked.clone(), each.to_vec(), (0..picked.len()).collect()),
+                };
             let sizes: Vec<ChamferSize> = each
                 .iter()
                 .map(|&d| ChamferSize::Distances([d, d]))
@@ -5955,8 +5963,9 @@ fn blend_on_body_inner(
                         build_apart(k, intact, kind, &picked, &each, options, trim)?
                     {
                         *b = apart;
+                        spread_dropped(&gone, &places, &mut dropped);
                         return Ok(done(k, b, expect, contract)?.map(|()| Blended {
-                            dropped: gone,
+                            dropped,
                             holes: Vec::new(),
                             made: Vec::new(),
                         }));
@@ -6118,7 +6127,9 @@ fn blend_on_body_inner(
             }
         }
     }
-    // a swallowed edge joins the picks it lies between into one chain: the event is not asked then
+    // a swallowed edge joins the picks it lies between into one chain. The event is not asked as
+    // soon as one edge is swallowed, anywhere in the call, even where other groups stay apart:
+    // a limit, under which the refusal stands as it did.
     let mut stopped = Stopped {
         ask_apart: pass_edges.len() == picked.len()
             && asks_apart(b, &picked, &back, corners, turn, options)?,
@@ -6170,8 +6181,9 @@ fn blend_on_body_inner(
             build_apart(k, intact, kind, &picked, each, options, trim)
         })? {
             *b = apart;
+            spread_dropped(&gone, &places, &mut dropped);
             return Ok(done(k, b, expect, contract)?.map(|()| Blended {
-                dropped: gone,
+                dropped,
                 holes: Vec::new(),
                 made: Vec::new(),
             }));

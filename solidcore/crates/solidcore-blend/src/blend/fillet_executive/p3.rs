@@ -2471,7 +2471,7 @@ pub trait BrepCreationAccess<O: ClassObject + SolutionObject + Ord>:
 
     /// Not upstream (#2784): whether the last [`SolverGeometryAccess::geometry_faces_outlast`]
     /// found a blend's band reaching another blended edge of a curved face (its band covers that
-    /// face up to the other edge or past it). `false` where the context does not judge it.
+    /// face up to the other edge or straight past it). `false` where the context does not judge it.
     fn creation_bands_reached_curved_face(&self) -> bool {
         false
     }

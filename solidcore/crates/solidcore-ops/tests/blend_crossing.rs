@@ -975,6 +975,7 @@ fn both_rims_of_a_disc_past_half_its_height_build_what_each_takes_alone() {
                     disc.check(CheckLevel::All).unwrap().is_valid(),
                     "{turn:?} {kind:?} {d}"
                 );
+                assert_eq!(disc.solid_count().unwrap(), 1, "{turn:?} {kind:?} {d}");
                 let want = disc_rims(d, kind);
                 let v = disc.volume(1e-9).unwrap();
                 assert!(
@@ -983,6 +984,56 @@ fn both_rims_of_a_disc_past_half_its_height_build_what_each_takes_alone() {
                 );
             }
         }
+    }
+}
+
+/// #2784: the disc above with an R1.5 notch down its side, whose nearer edge is 0.4 from the
+/// disc's seam, both rims blended 0.75. The seam cuts each rim in two, four asked edges; the 0.4
+/// pieces are shorter than the blend, so the seam is moved off them and each is joined into the
+/// rest of its rim before the blends (#19691): two edges left. `dropped` is still one flag per
+/// asked edge, in the asked order: none, as nothing overflows. The body is that of the same
+/// notch 3 radians round the disc, where the seam is far from it.
+#[test]
+fn seam_pieces_of_a_disc_s_rims_past_half_its_height_flag_every_asked_edge() {
+    all_fixes();
+    let (rad, notch, gap) = (5.0, 1.5, 0.4);
+    // the rim's point `a` radians round, at height `z`
+    let on_rim = |a: f64, z: f64| [rad * det::cos(a), rad * det::sin(a), z];
+    let notched = |turn: f64| {
+        let to_centre = gap / rad + 2.0 * det::asin(notch / (2.0 * rad));
+        let at = on_rim(turn - to_centre, -1.0);
+        let disc = built(|k| {
+            let disc = create_cylinder(k, Vec3::new(0.0, 0.0, 0.0), rad, 1.0)?;
+            let tool = create_cylinder(k, Vec3::new(at[0], at[1], at[2]), notch, 3.0)?;
+            boolean_difference(k, disc, tool)
+        });
+        let mut picks = Vec::new();
+        for z in [0.0, 1.0] {
+            // the middle of the piece between the notch and `turn`, and two points past it, one
+            // either side of the seam of the disc turned away
+            for a in [turn - gap / rad / 2.0, turn + 1.0, turn + 3.5] {
+                let e = edge_at(&disc, on_rim(a, z));
+                if !picks.contains(&e) {
+                    picks.push(e);
+                }
+            }
+        }
+        assert_eq!(picks.len(), 4, "turn {turn}: each rim in two pieces");
+        (disc, picks)
+    };
+    for kind in [Blend::Round, Blend::Chamfer] {
+        let mut volumes = Vec::new();
+        for turn in [0.0, 3.0] {
+            let at = format!("{kind:?}, turn {turn}");
+            let (disc, picks) = notched(turn);
+            let made = blend(&disc, kind, &picks, &[0.75], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+            assert_eq!(made.dropped, [false; 4], "{at}");
+            assert!(disc.check(CheckLevel::All).unwrap().is_valid(), "{at}");
+            assert_eq!(disc.solid_count().unwrap(), 1, "{at}");
+            volumes.push(disc.volume(1e-9).unwrap());
+        }
+        assert!(rel(volumes[0], volumes[1]) < 1e-8, "{kind:?}: {volumes:?}");
     }
 }
 

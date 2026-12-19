@@ -1,0 +1,1 @@
+blend: rounds and chamfers on edges that share no vertex, whose bands meet only across curved faces and add no material (both rims of a disc past half its height), build what is left once each has taken off its own, where they were refused or failed (#2784)

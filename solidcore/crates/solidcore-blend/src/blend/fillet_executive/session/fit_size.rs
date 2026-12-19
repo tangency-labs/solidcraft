@@ -1662,8 +1662,8 @@ fn rolls_through(
 /// and the radius at which the two rails, run on past an end of either edge, meet on the
 /// face's boundary there, which the stations along the edge do not reach, on an edge that none
 /// of the call's `blended` edges is. Not the fork's (#2784): on a curved face, a rail on the
-/// other blended edge or past it is in that edge's band at any radius ([`reaches_edge`]); no ball
-/// of the other blend touches the face there.
+/// other blended edge, or off the face straight past it, is in that edge's band at any radius
+/// ([`reaches_edge`]); no ball of the other blend touches the face there.
 ///
 /// # Errors
 ///
@@ -1714,9 +1714,9 @@ pub fn bands_meet_at(
         SrfIndex::Second
     };
     // Not the fork's (#2784): the other blended edge, on a curved face the two share. A rail on
-    // that edge (the face's surface ends there, so a rail past it is read at it) or past it is
-    // inside the other band, but the ball through it has no radius: it starts on the other
-    // face, where the sign of `ball_touching`'s `h` at zero is a rounding's.
+    // that edge (the face's surface ends there, so a rail past it is read at it), or straight
+    // past it, is inside the other band, but the ball through it has no radius: it starts on the
+    // other face, where the sign of `ball_touching`'s `h` at zero is a rounding's.
     let tol = this.base().approx_tol_3d;
     let planar = this
         .base()

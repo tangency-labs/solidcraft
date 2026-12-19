@@ -447,7 +447,8 @@ fn rims_taking_a_cone_s_or_a_bore_s_whole_side_are_refused_with_a_size() {
         let mut k = kernel();
         let mut cone = create_cone(&mut k, Point3::new(0.0, 0.0, 0.1), 5.0, 4.0, 1.0).unwrap();
         let rims = [Point3::new(-5.0, 0.0, 0.1), Point3::new(-4.0, 0.0, 1.1)];
-        let (_, fit, kind) = refusal(blend(&mut k, &mut cone, &rims, d, 1));
+        let (reason, fit, kind) = refusal(blend(&mut k, &mut cone, &rims, d, 1));
+        assert_eq!(reason, Some(NoRoomReason::BandsOverlap), "cone, d {d}");
         assert_eq!(kind, FitKind::Radius, "cone, d {d}");
         assert!((fit - 0.5).abs() <= 1e-9, "cone, d {d}: fit {fit}");
 
@@ -456,7 +457,8 @@ fn rims_taking_a_cone_s_or_a_bore_s_whole_side_are_refused_with_a_size() {
         let tool = create_cylinder(&mut k, Point3::new(0.0, 0.0, -1.0), 3.0, 4.0).unwrap();
         let mut bored = boolean_difference(&mut k, plate, tool).unwrap();
         let rims = [Point3::new(-3.0, 0.0, 0.1), Point3::new(-3.0, 0.0, 1.1)];
-        let (_, fit, kind) = refusal(blend(&mut k, &mut bored, &rims, d, 1));
+        let (reason, fit, kind) = refusal(blend(&mut k, &mut bored, &rims, d, 1));
+        assert_eq!(reason, Some(NoRoomReason::BandsOverlap), "bore, d {d}");
         assert_eq!(kind, FitKind::Radius, "bore, d {d}");
         assert!((fit - 0.5).abs() <= 1e-9, "bore, d {d}: fit {fit}");
     }

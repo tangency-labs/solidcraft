@@ -8940,7 +8940,7 @@ impl SessionObjects<'_> {
     /// sample of a rail that lies off the face, so a rail on the far edge or past it, with
     /// each band taking the whole face, went on to a build that failed. The middle of the
     /// rail's kept part is judged: it takes the face whole where it lies on the other edge,
-    /// or off the face past the other edge, seen from its own. Edges are paired as the
+    /// or off the face straight past it, seen from its own ([`reaches_edge`]). Edges are paired as the
     /// bands' contact size pairs them (`creation_bands_meet`): two closed edges without
     /// vertices (a washer's rims) are judged too.
     ///
@@ -9010,8 +9010,10 @@ impl SessionObjects<'_> {
 
 /// Not the fork's (#2784): whether a band of `face` from the point `from` of its own edge to the
 /// point `to` of its rail reaches the face's other edge on `curve` over `interval`: `to` lies on
-/// that edge, or off the face past it, seen from `from` (the other edge's closest point on the
-/// way), both within `tol`.
+/// that edge, or off the face straight past it, seen from `from` (the other edge's closest point
+/// on the segment between the two), both within `tol`. The segment is straight, not along the
+/// face: a rail past the edge round an arc of the face, whose edge point lies off that segment by
+/// more than `tol` allows, is not seen.
 ///
 /// # Errors
 /// Those of the drop, the evaluation and the face's classification.
