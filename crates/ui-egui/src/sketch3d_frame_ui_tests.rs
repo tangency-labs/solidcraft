@@ -1387,3 +1387,75 @@ fn perpendicular_takes_a_preselected_3d_line_and_a_planar_face() {
     let d = wire_direction(&h, sketch, &line);
     assert!(d.x.abs() < 1e-6 && d.y.abs() < 1e-6 && d.z.abs() > 0.999, "line perpendicular to top face: {d:?}");
 }
+
+#[test]
+fn included_3d_wire_from_another_sketch_works_in_constraint_tools() {
+    let mut h = crate::scenario::Harness::new();
+    let s1 = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    let l1 = h.app.run("sketch.line", json!({"points":[[0, 10], [20, 10]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.app.run("sketch.finish", json!({})).unwrap();
+
+    let s2 = h.app.run("sketch.create", json!({"plane":"XZ"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+    h.app.set_origin_shown(false);
+
+    let inc_link =
+        h.app.run("sketch.include_3d", json!({"refs":[{"sketch": s1, "curve": l1}]})).unwrap()["links"][0]["link"].as_str().unwrap().to_string();
+    let inc = h.app.session.doc.sketch(s2).unwrap().wires.iter().find(|w| w.link.as_deref() == Some(inc_link.as_str())).unwrap().id.clone();
+    let w = h.app.run("sketch.line3d", json!({"points":[[0, 5, 5], [10, 5, 12]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.call("ui.view", json!({"view":"home"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.frames(3);
+
+    for (cmd, kept) in [
+        ("sketch.constraint.concentric", false),
+        ("sketch.constraint.tangent", true),
+        ("sketch.constraint.coincident", true),
+        ("sketch.constraint.parallel", true),
+        ("sketch.constraint.perpendicular", true),
+        ("sketch.constraint.collinear", true),
+    ] {
+        h.app.start(cmd);
+        h.frames(2);
+        let Some(tool) = h.app.tool.as_mut() else { panic!("{cmd} did not start: {:?}", h.app.status) };
+        tool.picks.push(inc.clone());
+        h.frames(3);
+        let Some(tool) = h.app.tool.as_ref() else { panic!("{cmd} ended: {:?}", h.app.status) };
+        assert_eq!(tool.picks.contains(&inc), kept, "{cmd}: picks {:?}", tool.picks);
+        h.step(&json!({"key":"Escape"})).unwrap();
+    }
+
+    let ext = json!({"sketch": s1, "curve": l1});
+    assert_eq!(crate::tools::held_include(&h.app, s2, &ext, "sketch.constraint.perpendicular"), Some((inc.clone(), true)));
+    assert_eq!(crate::tools::held_include(&h.app, s2, &ext, "sketch.constraint.equal"), None);
+
+    // Included foreign points must not reuse their Include wire in Coincident (#30282 Project path).
+    let ext_pt = json!({"sketch": s1, "point": format!("{l1}.end")});
+    h.app.run("sketch.include_3d", json!({"refs": [ext_pt.clone()]})).unwrap();
+    assert_eq!(crate::tools::held_include(&h.app, s2, &ext_pt, "sketch.constraint.coincident"), None);
+
+    // Preselection of an external sketch curve seeds the Parallel tool.
+    h.app.session.selection = vec![solidcraft_engine::Sel::ExternalSketchCurve { sketch: s1, id: l1.clone() }];
+    h.app.start("sketch.constraint.parallel");
+    h.frames(2);
+    assert_eq!(h.app.tool.as_ref().map(|t| t.picks.clone()), Some(vec![json!({"sketch": s1, "curve": l1}).to_string()]), "{:?}", h.app.status);
+    h.step(&json!({"key":"Escape"})).unwrap();
+
+    // Preselecting the included wire first and clicking the 3D line constrains them Perpendicular.
+    h.app.session.selection = vec![solidcraft_engine::Sel::SketchCurve { id: inc.clone(), sketch: None }];
+    h.app.start("sketch.constraint.perpendicular");
+    h.frames(2);
+    assert_eq!(h.app.tool.as_ref().map(|t| t.picks.clone()), Some(vec![inc]), "{:?}", h.app.status);
+    h.step(&json!({"click":{"world":[5.0, 5.0, 8.5]}})).unwrap();
+    h.frames(2);
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let sk = &state.sketch(s2).unwrap().sketch;
+    assert!(
+        sk.wire_constraints.iter().any(|c| matches!(&c.kind, solidcraft_engine::sketch::WireConstraintKind::Perpendicular { .. })),
+        "expected WireConstraintKind::Perpendicular: {:?} / {:?}",
+        sk.wire_constraints,
+        h.app.status
+    );
+    let d = wire_direction(&h, s2, &w);
+    assert!(d.x.abs() < 1e-6, "3D line perpendicular to included Sketch 1 X-line: {d:?}");
+}
