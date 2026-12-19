@@ -15834,6 +15834,82 @@ fn a_wedge_a_hair_steep_is_cut_or_empty_never_refused() {
     }
 }
 
+/// tangency-labs/solidcraft#35000: a 10 × (1 + d) × 52 box cutting a groove `d` deep into the
+/// -Y face of a 50 mm cube at corner `(o, o, 0)` must cut the groove consistently at both the
+/// origin (`o = 0`) and 1 km away (`o = 1_000_000`), including at `d = 0.000015` and `0.00002`
+/// mm (acid-10 stage 4, #19188), matching the exact removed volume `500 * d` and 10 faces; a
+/// `0.00001` mm overlap within the coincidence tolerance behaves identically at both places.
+#[test]
+fn issue_35000_shallow_groove_cut_matches_at_origin_and_far() {
+    all_fixes();
+    for o in [0.0_f64, 1_000_000.0_f64] {
+        for d in [1.5e-5_f64, 2e-5, 3e-5, 1e-4] {
+            let block = make_box([o, o, 0.0], [50.0, 50.0, 50.0]).unwrap();
+            let tool = make_box([o + 20.0, o - 1.0, -1.0], [10.0, 1.0 + d, 52.0]).unwrap();
+            let res = boolean(block, tool, BooleanOp::Subtract)
+                .unwrap_or_else(|e| panic!("o={o} d={d:e} refused: {e:?}"))
+                .unwrap_or_else(|| panic!("o={o} d={d:e} returned empty"));
+            let report = res.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "o={o} d={d:e} invalid: {}", report.text);
+            let [faces, _, _] = res.counts().unwrap();
+            assert_eq!(faces, 10, "o={o} d={d:e}: expected 10 faces, got {faces}");
+            let vol = res.volume(1e-9).unwrap();
+            let removed = 125_000.0 - vol;
+            let want_removed = 500.0 * d;
+            assert!(
+                (removed - want_removed).abs() <= 1e-3 * want_removed,
+                "o={o} d={d:e}: removed {removed:e} vs expected {want_removed:e} (vol={vol})"
+            );
+        }
+
+        // Within the coincidence reach (`1e-5`): unchanged 6-face block at both placements.
+        let block = make_box([o, o, 0.0], [50.0, 50.0, 50.0]).unwrap();
+        let tool = make_box([o + 20.0, o - 1.0, -1.0], [10.0, 1.0 + 1e-5, 52.0]).unwrap();
+        let res = boolean(block, tool, BooleanOp::Subtract).unwrap().unwrap();
+        assert_eq!(res.counts().unwrap()[0], 6, "o={o} d=1e-5");
+    }
+
+    // Union and intersect at o = 0, d = 2e-5 agree with the cut.
+    let d = 2e-5_f64;
+    {
+        let block = make_box([0.0, 0.0, 0.0], [50.0, 50.0, 50.0]).unwrap();
+        let tool = make_box([20.0, -1.0, -1.0], [10.0, 1.0 + d, 52.0]).unwrap();
+        let joined = boolean(block, tool, BooleanOp::Union).unwrap().unwrap();
+        assert!(joined.check(CheckLevel::All).unwrap().is_valid());
+        assert_eq!(joined.solid_count().unwrap(), 1);
+        let want = 125_000.0 + 10.0 * (1.0 + d) * 52.0 - 500.0 * d;
+        assert!((joined.volume(1e-9).unwrap() - want).abs() <= 1e-6);
+
+        let block = make_box([0.0, 0.0, 0.0], [50.0, 50.0, 50.0]).unwrap();
+        let tool = make_box([20.0, -1.0, -1.0], [10.0, 1.0 + d, 52.0]).unwrap();
+        let common = boolean(block, tool, BooleanOp::Intersect).unwrap().unwrap();
+        assert!(common.check(CheckLevel::All).unwrap().is_valid());
+        assert_eq!(common.counts().unwrap()[0], 6);
+        let want_common = 500.0 * d;
+        assert!((common.volume(1e-9).unwrap() - want_common).abs() <= 1e-3 * want_common);
+    }
+
+    // Rotated by a 3-4-5 turn about Z at d = 2e-5 cuts cleanly with 10 faces and exact removed volume.
+    {
+        let (sn, cs) = (0.6_f64, 0.8_f64);
+        let rot = [
+            [cs, -sn, 0.0, 0.0],
+            [sn, cs, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let block = make_box([0.0, 0.0, 0.0], [50.0, 50.0, 50.0]).unwrap();
+        let tool = make_box([20.0, -1.0, -1.0], [10.0, 1.0 + d, 52.0]).unwrap();
+        block.transform(&rot).unwrap();
+        tool.transform(&rot).unwrap();
+        let res = boolean(block, tool, BooleanOp::Subtract).unwrap().unwrap();
+        assert!(res.check(CheckLevel::All).unwrap().is_valid());
+        assert_eq!(res.counts().unwrap()[0], 10);
+        let removed = 125_000.0 - res.volume(1e-9).unwrap();
+        assert!((removed - 500.0 * d).abs() <= 1e-3 * (500.0 * d));
+    }
+}
+
 /// Forms QA's join: a thickened Form surfaced on a box's top face (box 60 x 40 x 20 about
 /// z = 10, the Form's cage raised 10-18 mm inside, thickened 3 mm) united with the box, both as
 /// SolidCraft hands them over (records). The Form's rim is the limit curve of its cage's edge:
