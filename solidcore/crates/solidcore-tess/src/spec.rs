@@ -335,9 +335,11 @@ impl TessPlan {
     }
 }
 
-/// The height over the longest side of a triangle [`cancel_twins`] may take out: three nodes on
-/// one line to within rounding (the crescent's tip, #33085) are far flatter; a patch two faces
-/// share on purpose is not that flat.
+/// The height over the shortest side of a triangle [`cancel_twins`] may take out: three nodes on
+/// one line to within rounding (the crescent's tip, #33085), whose middle node lies on the
+/// longest side, are far flatter. A thin patch two faces share on purpose is not: each of its
+/// triangles has a corner of about a right angle, so its height is about its shortest side
+/// however thin the patch is (#34285 review).
 const TWIN_FLAT: f64 = 1e-3;
 
 /// Takes out each pair of triangles of two faces on the same three vertices run opposite ways.
@@ -351,21 +353,22 @@ const TWIN_FLAT: f64 = 1e-3;
 /// A pair is taken out only where each of its two faces keeps another triangle: a face whose
 /// only triangle is one of the pair stays as it is, so no face the plan evaluated leaves the
 /// mesh without a refusal naming it (#34285 review). And only a flat one, whose height is at most
-/// [`TWIN_FLAT`] of its longest side: two faces that really share a patch the other way round
-/// (a plan given two-sided, through [`TessPlan::from_data`]) keep both copies (#34285 review).
+/// [`TWIN_FLAT`] of its shortest side, so it bounds no area: two faces that really share a patch
+/// the other way round (a plan given two-sided, through [`TessPlan::from_data`]), however thin,
+/// keep both copies (#34285 review).
 pub(crate) fn cancel_twins(out: &mut WeldedMesh, rims: &[usize]) {
-    // flat: twice its area at most TWIN_FLAT times its longest side squared (height over side)
+    // flat: its height over the longest side at most TWIN_FLAT times its shortest side, in
+    // squares: (twice its area)^2 = longest^2 height^2 <= TWIN_FLAT^2 longest^2 shortest^2
     let flat = |t: [u32; 3]| {
         let at = |i: u32| out.positions.get(i as usize).copied();
         let (Some(a), Some(b), Some(c)) = (at(t[0]), at(t[1]), at(t[2])) else {
             return false;
         };
-        let longest = (b - a)
-            .dot(b - a)
-            .max((c - b).dot(c - b))
-            .max((a - c).dot(a - c));
+        let sides = [(b - a).dot(b - a), (c - b).dot(c - b), (a - c).dot(a - c)];
+        let longest = sides.iter().copied().fold(0.0, f64::max);
+        let shortest = sides.iter().copied().fold(f64::INFINITY, f64::min);
         let n = (b - a).cross(c - a);
-        n.dot(n) <= TWIN_FLAT * TWIN_FLAT * longest * longest
+        n.dot(n) <= TWIN_FLAT * TWIN_FLAT * longest * shortest
     };
     // A triangle by its corners from the smallest, in its own turn.
     let turned = |t: [u32; 3]| {
