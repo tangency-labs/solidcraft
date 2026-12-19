@@ -37,6 +37,7 @@ pub mod forms;
 pub mod frame;
 pub mod hash;
 pub mod interval;
+pub mod label_place;
 pub mod lean_geom;
 pub mod loop_corner;
 pub mod loop_flatten;
