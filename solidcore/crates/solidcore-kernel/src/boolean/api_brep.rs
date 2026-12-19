@@ -1515,62 +1515,75 @@ struct PeerPlane {
     bbox: crate::geom::extent3d::Extent3d,
 }
 
+fn clip_segment_to_box(
+    p0: crate::math::Point3,
+    p1: crate::math::Point3,
+    bbox: &crate::geom::extent3d::Extent3d,
+    margin: f64,
+) -> Option<(f64, f64)> {
+    let mut t_lo = 0.0_f64;
+    let mut t_hi = 1.0_f64;
+    for (a, b, lo, hi) in [
+        (p0.x, p1.x, bbox.min.x - margin, bbox.max.x + margin),
+        (p0.y, p1.y, bbox.min.y - margin, bbox.max.y + margin),
+        (p0.z, p1.z, bbox.min.z - margin, bbox.max.z + margin),
+    ] {
+        let d = b - a;
+        if d.abs() <= crate::math::EFF_ZERO {
+            if a < lo || a > hi {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let (t0, t1) = ((lo - a) * inv, (hi - a) * inv);
+            t_lo = t_lo.max(t0.min(t1));
+            t_hi = t_hi.min(t0.max(t1));
+            if t_lo > t_hi {
+                return None;
+            }
+        }
+    }
+    Some((t_lo, t_hi))
+}
+
 fn segment_grazes_plane(
     p0: crate::math::Point3,
     p1: crate::math::Point3,
     dir: crate::math::Vec3,
-    surf_normal: Option<crate::math::Vec3>,
+    surface_check: Option<(crate::math::Vec3, f64)>,
     tol: f64,
     plane: &PeerPlane,
 ) -> bool {
     const MAX_SIN_ANGLE: f64 = 1e-2;
-    const MAX_TANGENT_COS: f64 = 0.95;
     let margin = (tol * 10.0).max(1e-4);
     let box_margin = margin.max(1e-2);
 
-    let seg_min = crate::math::Point3::new(p0.x.min(p1.x), p0.y.min(p1.y), p0.z.min(p1.z));
-    let seg_max = crate::math::Point3::new(p0.x.max(p1.x), p0.y.max(p1.y), p0.z.max(p1.z));
-    if seg_max.x < plane.bbox.min.x - box_margin
-        || seg_min.x > plane.bbox.max.x + box_margin
-        || seg_max.y < plane.bbox.min.y - box_margin
-        || seg_min.y > plane.bbox.max.y + box_margin
-        || seg_max.z < plane.bbox.min.z - box_margin
-        || seg_min.z > plane.bbox.max.z + box_margin
-    {
+    let Some((t_lo, t_hi)) = clip_segment_to_box(p0, p1, &plane.bbox, box_margin) else {
         return false;
-    }
+    };
     if plane.normal.dot(dir).abs() >= MAX_SIN_ANGLE {
         return false;
     }
-    if let Some(n) = surf_normal {
-        if n.dot(plane.normal).abs() >= MAX_TANGENT_COS {
+    if let Some((surf_normal, radius)) = surface_check {
+        // Analytic tangency test: a plane tangent to the cylinder/cone along this generator
+        // has `surf_normal` parallel to `±plane.normal`, so the circular cross-section's
+        // sagitta relative to the plane `radius * (1 - |surf_normal · plane.normal|)` stays
+        // within contact tolerance `tol`. Any transverse cut (even a shallow one) penetrates
+        // well past `tol`.
+        let sagitta = radius * (1.0 - surf_normal.dot(plane.normal).abs());
+        if sagitta <= tol {
             return false;
         }
     }
-    let s0 = (p0 - plane.origin).dot(plane.normal);
-    let s1 = (p1 - plane.origin).dot(plane.normal);
-    if surf_normal.is_some() && s0.abs().max(s1.abs()) <= crate::math::EFF_ZERO * 1000.0 {
-        // Exact coincidence along the whole seam (within `has_near_misses`'s 1e-9 threshold)
-        // puts the intersection line directly on the seam with no near-miss or sliver.
+    let seg = p1 - p0;
+    let s_lo = (p0 + seg * t_lo - plane.origin).dot(plane.normal);
+    let s_hi = (p0 + seg * t_hi - plane.origin).dot(plane.normal);
+    if surface_check.is_some() && s_lo.abs().max(s_hi.abs()) <= crate::math::EFF_ZERO * 1000.0 {
+        // Exact coincidence over the overlapping span (within `has_near_misses`'s 1e-9
+        // threshold) puts the intersection line directly on the seam with no sliver.
         return false;
     }
-    let near_or_crosses = (s0 * s1 <= 0.0) || s0.abs().min(s1.abs()) <= margin;
-    if !near_or_crosses {
-        return false;
-    }
-    // Check that the point along the segment closest to the plane lies within the plane's face box.
-    let t = if (s0 - s1).abs() > crate::math::EFF_ZERO {
-        (s0 / (s0 - s1)).clamp(0.0, 1.0)
-    } else {
-        0.5
-    };
-    let closest = p0 + (p1 - p0) * t;
-    closest.x >= plane.bbox.min.x - box_margin
-        && closest.x <= plane.bbox.max.x + box_margin
-        && closest.y >= plane.bbox.min.y - box_margin
-        && closest.y <= plane.bbox.max.y + box_margin
-        && closest.z >= plane.bbox.min.z - box_margin
-        && closest.z <= plane.bbox.max.z + box_margin
+    (s_lo * s_hi <= 0.0) || s_lo.abs().min(s_hi.abs()) <= margin
 }
 
 fn relocate_grazing_seams_against(k: &mut Kernel, a: &mut Brep, b: &Brep) -> Result<()> {
@@ -1731,7 +1744,7 @@ fn relocate_grazing_seams_against(k: &mut Kernel, a: &mut Brep, b: &Brep) -> Res
                 cand.p0,
                 cand.p1,
                 cand.dir,
-                Some(cand.surf_normal),
+                Some((cand.surf_normal, cand.r0.max(cand.r1))),
                 cand.tol,
                 pl,
             )
