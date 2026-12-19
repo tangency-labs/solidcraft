@@ -51,11 +51,23 @@
 //!   grid needs more stations than it has, the sampling doubles.
 //! - **A crown** fills the middle out along the surface's own normals, on control points clear of
 //!   the loop, so it moves neither the loop nor the conditions across it.
+//!
+//! Moved here from solidcraft-geom (`solidcraft_geom::fill_general`, which re-exports it)
+//! unchanged, with the loop fill it builds on (`crate::fill`).
+// geom's text, moved as it is, keeps the lint level it was written to (the app workspace's).
+#![allow(
+    missing_docs,
+    clippy::pedantic,
+    clippy::indexing_slicing,
+    clippy::neg_cmp_op_on_partial_ord,
+    clippy::type_complexity,
+    clippy::too_many_arguments
+)]
 
-use crate::bspline::{HPoint, NurbsSurface, SplineError, SplineResult, invalid};
+use crate::spline::{HPoint, NurbsSurface, SplineError, SplineResult, invalid};
 use crate::fill::{Grid, MAX_LOOP_POINTS, SMOOTHNESS, inside_loop, segments_meet};
-use crate::fill_solve::Band;
-use crate::prelude::*;
+use crate::ordered_solve::Band;
+use cad_geom::vec_geom::Vec3Geom as _;
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
 
@@ -95,9 +107,9 @@ pub struct Across {
     /// G2: the neighbour's curvature vector along `leave` (unit speed).
     pub bend: Option<Vec3>,
     /// G2 and up: the neighbour as a height over its tangent plane to the order asked
-    /// ([`crate::linkage::Jet`], on the frame `normal × leave`, `leave`), which the conditions of
+    /// ([`crate::form_fill::linkage::Jet`], on the frame `normal × leave`, `leave`), which the conditions of
     /// [`crate::fill_iso`] read. `None` where only `bend` is known.
-    pub jet: Option<crate::linkage::Jet>,
+    pub jet: Option<crate::form_fill::linkage::Jet>,
 }
 
 /// One sample of the loop.
@@ -1143,9 +1155,9 @@ fn check_folds(net: &Net, d: &[[f64; 2]], lo: [f64; 2], hi: [f64; 2]) -> SplineR
         for i in 0..=n {
             let Some((a, _)) = at(i, j) else { continue };
             for (x, y) in [(i + 1, j), (i, j + 1)] {
-                if let Some((b, _)) = at(x, y)
-                    && a.dot(b) <= 0.0
-                {
+                // (a let-else plus an if: solidcore's edition, 2021, has no let chains; same test)
+                let Some((b, _)) = at(x, y) else { continue };
+                if a.dot(b) <= 0.0 {
                     return Err(SplineError::Unsupported("filling this loop: the surface folds over inside it".into()));
                 }
             }

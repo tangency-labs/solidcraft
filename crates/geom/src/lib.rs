@@ -30,7 +30,11 @@ pub mod env;
 pub mod fill {
     pub use solidcore_nurbs::fill::*;
 }
-pub mod fill_general;
+/// The fill of a general loop: `solidcore_nurbs::fill_general`, moved there from here, under its
+/// old path while callers move.
+pub mod fill_general {
+    pub use solidcore_nurbs::fill_general::*;
+}
 pub mod fill_iso;
 pub mod fill_matched;
 mod fill_solve;
