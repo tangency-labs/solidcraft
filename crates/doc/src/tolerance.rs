@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::display_units::{MAX_DECIMALS, NumberFormat, Shown, format_number, format_value, grouped_digits};
 use crate::{DocError, Result, expr};
+use solidcraft_sketch::drawing_symbols::{DIAMETER, PLUS_MINUS, RADIUS, SPHERICAL_DIAMETER, SPHERICAL_RADIUS, SQUARE, TIMES};
 
 /// The largest deviation a tolerance or a general tolerance may give, in internal units.
 const MAX_DEVIATION: f64 = 1e6;
@@ -262,7 +263,7 @@ pub fn format_dimension(value: &DimensionValue, style: &DimensionStyle) -> Resul
         }
         Tolerance::Symmetric { deviation } => {
             let d = dimension_deviation(*deviation, value.kind, style)?;
-            ToleranceText::Symmetric(format!("±{}", d.text))
+            ToleranceText::Symmetric(format!("{PLUS_MINUS}{}", d.text))
         }
         Tolerance::Deviations { upper, lower } => {
             let (upper, lower) = dimension_pair(*upper, *lower, value.kind, style)?;
@@ -287,8 +288,8 @@ pub fn format_dimension(value: &DimensionValue, style: &DimensionStyle) -> Resul
     }
     let count = if value.count > 1 {
         let repeat = match style.repeat {
-            Repeat::Times => '×',
-            Repeat::X => 'X',
+            Repeat::Times => TIMES,
+            Repeat::X => "X",
         };
         Some(format!("{}{repeat} ", format_number(f64::from(value.count), 0, &style.number)?.text))
     } else {
@@ -298,11 +299,11 @@ pub fn format_dimension(value: &DimensionValue, style: &DimensionStyle) -> Resul
         count,
         indicator: value.indicator.map(|i| {
             match i {
-                Indicator::Diameter => "Ø",
-                Indicator::Radius => "R",
-                Indicator::Square => "□",
-                Indicator::SphericalDiameter => "SØ",
-                Indicator::SphericalRadius => "SR",
+                Indicator::Diameter => DIAMETER,
+                Indicator::Radius => RADIUS,
+                Indicator::Square => SQUARE,
+                Indicator::SphericalDiameter => SPHERICAL_DIAMETER,
+                Indicator::SphericalRadius => SPHERICAL_RADIUS,
             }
             .into()
         }),

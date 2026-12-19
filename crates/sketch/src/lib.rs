@@ -21,6 +21,7 @@ mod construct;
 mod curves;
 mod decompose;
 mod dims;
+pub mod drawing_symbols;
 mod ends;
 mod equation;
 mod fonts;
