@@ -2682,9 +2682,12 @@ fn namespace_dimensions_define_qualified_users_and_reserve_roots_for_driven_name
 /// height is `reads` when it is given.
 fn joint_value_design(reads: Option<&str>) -> Session {
     let mut s = Session::default();
-    super::tests::part(&mut s, "Base", [-1.0, -1.0, -1.0]);
-    super::tests::part(&mut s, "Carriage", [30.0, -1.0, -1.0]);
-    let base = super::tests::occ(&s, "Base");
+    for (name, corner) in [("Base", [-1.0, -1.0, -1.0]), ("Carriage", [30.0, -1.0, -1.0])] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": corner}));
+    }
+    let base = s.doc.find_component("Base").and_then(|c| s.doc.occurrence_of(c)).map_or(0, |o| o.id);
     run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
     let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [1, 0, 0]});
     run(&mut s, "joint.create", json!({"type": "slider", "a": at("Base"), "b": at("Carriage"), "flip": true, "name": "Slider Joint1", "values": [3]}));
