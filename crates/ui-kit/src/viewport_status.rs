@@ -9,6 +9,8 @@ use solidcraft_theme::Tokens;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatusKind {
     Mode,
+    /// A mode whose eye can hide and restore its effect.
+    Visibility(bool),
     Result,
     Attention,
 }
@@ -16,7 +18,8 @@ pub enum StatusKind {
 impl StatusKind {
     pub fn icon(self) -> &'static str {
         match self {
-            Self::Mode => "eye",
+            Self::Mode | Self::Visibility(true) => "eye",
+            Self::Visibility(false) => "suppress",
             Self::Result => "status_pin",
             Self::Attention => "warning",
         }
@@ -160,6 +163,7 @@ impl StatusPresentation {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum StatusAction {
+    ToggleVisibility(String),
     Clear(String),
     ClearAll,
     Edit(String),
@@ -205,11 +209,15 @@ fn icon_action(ui: &mut Ui, item: &StatusItem, part: &str, icon: &str, label: &s
     response.backing_on_hover_text(hint)
 }
 
+fn visibility_label(visible: bool) -> String {
+    solidcraft_ui_text::tr_by_id(if visible { "ui.hide" } else { "ui.show" }).to_owned()
+}
+
 /// One pill, with native keyboard controls and no engine or camera input.
 pub fn viewport_status_item(ui: &mut Ui, item: &StatusItem, state: &mut StatusPresentation) -> (Rect, Option<StatusAction>) {
     let t = Tokens::get();
     let (outline, disc) = match item.kind {
-        StatusKind::Mode => (t.accent, t.accent_soft),
+        StatusKind::Mode | StatusKind::Visibility(_) => (t.accent, t.accent_soft),
         StatusKind::Result => (t.border, t.text_dim.gamma_multiply(0.1)),
         StatusKind::Attention => (t.warning, t.warning.gamma_multiply(0.12)),
     };
@@ -232,7 +240,20 @@ pub fn viewport_status_item(ui: &mut Ui, item: &StatusItem, state: &mut StatusPr
                 ui.spacing_mut().item_spacing.x = t.space_6;
                 ui.spacing_mut().interact_size.y = height;
                 let disc_size = t.space_24 - t.space_4;
-                let (disc_rect, _) = ui.allocate_exact_size(vec2(disc_size, disc_size), egui::Sense::hover());
+                let sense = if matches!(item.kind, StatusKind::Visibility(_)) { egui::Sense::click() } else { egui::Sense::hover() };
+                let (disc_rect, eye) = ui.allocate_exact_size(vec2(disc_size, disc_size), sense);
+                if let StatusKind::Visibility(visible) = item.kind {
+                    let label = visibility_label(visible);
+                    state.focus_ids.push(eye.id);
+                    eye.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
+                    if eye.has_focus() {
+                        ui.painter().circle_stroke(disc_rect.center(), disc_rect.width() / 2.0 + t.space_2, ui.visuals().selection.stroke);
+                    }
+                    if eye.clicked() {
+                        action = Some(StatusAction::ToggleVisibility(item.id.clone()));
+                    }
+                    eye.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(label);
+                }
                 ui.painter().circle_filled(disc_rect.center(), disc_rect.width() / 2.0, disc);
                 crate::icons::paint_icon(ui.painter(), disc_rect.shrink(t.space_3), item.kind.icon(), 1.0);
                 solidcraft_ui_registry::publish_target(&target(item, "icon"), disc_rect);
@@ -373,7 +394,7 @@ pub fn viewport_status_summary(
         .fixed_pos(egui::pos2(free.center().x, free.top() + t.space_8))
         .show(ctx, |ui| {
             let (outline, disc) = match latest.kind {
-                StatusKind::Mode => (t.accent, t.accent_soft),
+                StatusKind::Mode | StatusKind::Visibility(_) => (t.accent, t.accent_soft),
                 StatusKind::Result => (t.border, t.text_dim.gamma_multiply(0.1)),
                 StatusKind::Attention => (t.warning, t.warning.gamma_multiply(0.12)),
             };
@@ -439,6 +460,11 @@ pub fn viewport_status_summary(
                     let mut entries = vec![super::Item::heading(solidcraft_ui_text::tr_by_id("ui.viewport_status_summary_heading"))];
                     for item in items {
                         let mut children = Vec::new();
+                        if let StatusKind::Visibility(visible) = item.kind {
+                            let mut toggle = super::Item::action(&target(item, "visibility"), &visibility_label(visible), item.kind.icon());
+                            toggle.params = Some(serde_json::json!({"status":item.id,"kind":"visibility"}));
+                            children.push(toggle);
+                        }
                         if item.editable {
                             let mut edit = super::Item::action(&target(item, "setting"), &item.setting, "");
                             edit.params = Some(serde_json::json!({"status":item.id,"kind":"edit"}));
@@ -478,6 +504,7 @@ pub fn viewport_status_summary(
                     let params = picked.params.unwrap_or_default();
                     let id = params.get("status").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
                     match params.get("kind").and_then(serde_json::Value::as_str) {
+                        Some("visibility") => actions.push(StatusAction::ToggleVisibility(id)),
                         Some("edit") => actions.push(StatusAction::Edit(id)),
                         Some("key") => state.open_key = Some(id),
                         Some("clear") => actions.push(StatusAction::Clear(id)),

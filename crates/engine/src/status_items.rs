@@ -128,6 +128,16 @@ pub struct StatusItems {
 }
 
 impl StatusItem {
+    /// The cut shown in the viewport, or the one its eye would bring back.
+    pub fn section(plane: &crate::SectionPlane, hatch: bool) -> Self {
+        item(
+            StatusId::Section,
+            "inspect.section",
+            StatusSetting::Section { origin_mm: plane.origin.into(), normal: plane.normal.into(), hatch },
+            false,
+        )
+    }
+
     /// Capability independent of a window's presentation preferences. `has_key` retains
     /// the existing read-only legend contract; live details also include settings/findings.
     pub fn has_details(&self) -> bool {
@@ -255,14 +265,7 @@ impl Session {
         let analysis = analysis.map(|(command, setting, has_key)| item(StatusId::SurfaceAnalysis, command, setting, has_key));
         let continuity = (!self.single_surface_analysis && !self.continuity.is_empty())
             .then(|| item(StatusId::Continuity, "inspect.continuity", StatusSetting::Continuity { edge_count: self.continuity.len() }, false));
-        let section = self.section.first().map(|plane| {
-            item(
-                StatusId::Section,
-                "inspect.section",
-                StatusSetting::Section { origin_mm: plane.origin.into(), normal: plane.normal.into(), hatch: self.section_hatch },
-                false,
-            )
-        });
+        let section = self.section.first().map(|plane| StatusItem::section(plane, self.section_hatch));
         // Ended by browser.isolate {clear: true}, as the analyses end by their own command (#8120).
         let isolate = self.visibility.before_isolate.as_ref().map(|_| {
             let hidden = self.visibility.hidden_bodies.len() + self.visibility.hidden_occurrences.len();
