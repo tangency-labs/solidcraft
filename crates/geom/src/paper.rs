@@ -157,6 +157,8 @@ pub enum ObjectKind {
     ViewLabel,
     /// A balloon's circle and number, with its leader to the part it numbers.
     Balloon,
+    /// A weld symbol on a view, with its leader to its weld's joint (W50, #24180).
+    WeldSymbol,
     /// A revision tag's triangle and the revision in it, on the sheet.
     RevisionTag,
     /// A sheet-owned sketch's printable curves.
@@ -192,6 +194,7 @@ impl ObjectKind {
             ObjectKind::CentreLine => "CENTRE_LINE",
             ObjectKind::ViewLabel => "VIEW_LABEL",
             ObjectKind::Balloon => "BALLOON",
+            ObjectKind::WeldSymbol => "WELD_SYMBOL",
             ObjectKind::RevisionTag => "REVISION_TAG",
             ObjectKind::Sketch => "SKETCH",
             ObjectKind::Fill => "FILL",
@@ -217,6 +220,7 @@ impl ObjectKind {
             | ObjectKind::CentreLine
             | ObjectKind::ViewLabel
             | ObjectKind::Balloon
+            | ObjectKind::WeldSymbol
             | ObjectKind::FeatureFrame
             | ObjectKind::DatumFeature => 3,
             ObjectKind::Note => match of {

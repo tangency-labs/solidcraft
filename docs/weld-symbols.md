@@ -70,7 +70,10 @@ reject; they are not silently converted. An unsupported rendering still has sema
 
 `Drawing` contains `paper::Item` strokes/fills and semantic `Text` runs with measured widths,
 lettering heights and left-aligned baselines. Coordinates are local paper mm, x right/y up.
-The elbow is `(0,0)` and the tail junction is `(reference_length_mm,0)`. No arrow is drawn.
+The elbow is `(0,0)` and the tail junction is `(reference_length_mm,0)`, or
+`(-reference_length_mm,0)` when drawn with `draw_running(Runs::Left, ..)`: the line, symbols and
+text then sit left of the elbow as they would sit right of it, upright, and the fork opens left.
+No arrow is drawn.
 The all-round circle and filled field flag are at the elbow; the fork and tail are opposite.
 A later leader must use these junctions, terminating at the all-round circle boundary to keep
 its interior hollow. A fragment alone is not a complete welding symbol on a sheet.
@@ -91,8 +94,8 @@ positive and at most 1000 mm. Lettering height is `1..=20 mm`, line width `0.01.
 These caps bound work and coordinates even with hostile metrics; view scale never alters them.
 The identification line uses one paper-scene patterned stroke: 12 line widths per dash and
 3 per gap, with the phase chosen for equal end dashes. These proportions remain provisional.
-The paper-scene tests use `ObjectKind::TitleBlock`; real sheet placement needs an annotation
-object kind so the symbol is assigned to the correct output layer.
+The paper-scene tests use `ObjectKind::TitleBlock`; on a sheet a symbol is its own
+`ObjectKind::WeldSymbol`, on the `WELD_SYMBOL` layer.
 
 Geometry is constructed independently from lines, circular arcs and a triangular region.
 Fillet outlines are closed independently of gaps in ISO A's dashed identification line.
@@ -106,6 +109,34 @@ Contours follow the fillet face or span the butt opening and keep ink clear at m
 Text clearance and reference length grow from actual metrics instead of fixed character counts.
 No source artwork, fonts, paths, text or file assets are copied or redistributed; no dependency
 is added.
+
+## On drawing views (W50, #24180)
+
+`drawing.weld.add {view, weld, at, along?}` shows a model weld's own symbol on a drawing view
+(`solidcraft_doc::drawing::weld_symbol::WeldSymbol`). The drawing saves only the placement: the
+view, the weld's id, the elbow `at` on paper from the view's centre and where along the joint the
+arrow lands (`along`, 0 to 1, default the middle). What the symbol says is read from the weld each
+time the sheet is drawn, and its joint is found the one way the 3D symbol finds it (`weld_tie`).
+
+- **Standard:** the drawing's drafting profile picks it (RFC 0025 4.6): `asme_y14_5` draws
+  `AwsA2_4_2020`; the ISO profiles draw `Iso2553_2019B` for a weld saved as system B and
+  `Iso2553_2019A` for any other, its identification line below when the view reads the weld as
+  on the other side only. A weld saved to another standard is drawn anyway, and
+  `drawing.weld.inspect` warns of it.
+- **Arrow and other side:** worked out for each view by one function
+  (`feature-weld` `symbol_place::across`): the side the weld is on, as the view sees it, against the
+  way the leader leaves the joint. A one-sided weld seen from the far side reads as the other side
+  (ISO 2553:2019 4.7.2.1).
+- **Hidden joints:** the arrow must point at the joint as drawn (ISO 2553:2019 4.6.1). Adding a
+  symbol, or moving its arrow along the joint, where the view shows the joint only dashed or not
+  at all is refused. A section view is allowed wherever the joint is seen, cut or behind the cut.
+  A joint that is hidden or lost later keeps its symbol with no leader, and inspect says why.
+- **Leader:** from the arrow on the joint to the elbow, ending in a dimension's arrowhead; for an
+  all-round weld it stops at the circle. The reference line runs from the elbow away from the
+  arrow, left when the arrow is right of the elbow. Text is set in the drawing's lettering at 3.5 mm.
+- **Seen:** a joint seen side-on is shown by a solid line running along it at the arrow; a line
+  that only crosses it there, such as a plate's edge at the joint's end, doesn't show it. A joint
+  seen end-on is shown by any solid line through it.
 
 ## Standards references and limits
 

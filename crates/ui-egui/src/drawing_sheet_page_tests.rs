@@ -2676,6 +2676,83 @@ fn balloon_tool_points_a_balloon_at_the_part_clicked_and_stays_in_hand() {
     finish_leaves(&mut h, crate::drawing_workspace::placing_balloon);
 }
 
+/// A web standing on a base plate with a 3 mm (throat) fillet weld along the web's +X foot, its joint along Y
+/// at x 4, z 8, in a 1:1 front view at (140, 180) on A3 that sees the joint end-on, in the Drawing
+/// workspace: the harness, the weld's id and the joint's place on paper.
+fn welded_tee() -> (Harness, u64, Vec2) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.box", json!({"length":42,"width":40,"height":8,"corner":[-30,-20,0],"operation":"new","body_name":"Base"})).unwrap();
+    h.app.run("solid.box", json!({"length":8,"width":40,"height":32,"corner":[-4,-20,8],"operation":"new","body_name":"Web"})).unwrap();
+    let state = h.app.session.model.state();
+    let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
+    let side = web.face_hits_by_ray([20.0, 0.0, 20.0], [-1.0, 0.0, 0.0]).unwrap().into_iter().find(|hit| (hit.point[0] - 4.0).abs() < 1e-6).unwrap();
+    let top = base.face_hits_by_ray([8.0, 0.0, 50.0], [0.0, 0.0, -1.0]).unwrap().into_iter().find(|hit| (hit.point[2] - 8.0).abs() < 1e-6).unwrap();
+    let picks = json!({"line": [{"face": side.point, "body": "Web", "index": side.face}, {"face": top.point, "body": "Base", "index": top.face}]});
+    let weld =
+        h.app.run("weld.create", json!({"weld_type": "fillet", "size": {"a": 3}, "process": "135", "picks": picks})).unwrap()["id"].as_u64().unwrap();
+    h.app.run("drawing.create", json!({"first_sheet_paper": {"size": {"standard": "a3"}, "orientation": "landscape", "dpi": 300}})).unwrap();
+    h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [140, 180]})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
+    // The view is centred on the parts' box, x -30 to 12 and z 0 to 40.
+    let joint = drawing.view_centre(drawing.views[0].id).unwrap() + Vec2::new(4.0 + 9.0, 8.0 - 20.0);
+    (h, weld, joint)
+}
+
+/// The Weld tool shows the model weld whose joint is clicked (W50, #24180): the first click on the
+/// joint picks the weld, the next places the symbol's elbow there in one undo step, its arrow on the
+/// joint. A click on a line with no weld's joint picks nothing and says so. The tool stays in hand;
+/// Esc drops a pick first, then leaves the tool.
+#[test]
+fn weld_tool_shows_the_weld_whose_joint_is_clicked_and_stays_in_hand() {
+    let (mut h, weld, joint) = welded_tee();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.weld"));
+    h.frames(4);
+    assert_eq!(crate::drawing_workspace::inspector_title(&h.app), "Weld Symbol");
+    let undo = h.app.session.undo.len();
+    click_paper(&mut h, joint.x as f32, joint.y as f32);
+    assert!(h.app.session.drawing("drawing.inspect").unwrap().weld_symbols.is_empty(), "the first click picks the weld and places nothing");
+    assert!(crate::drawing_workspace::weld::has_pick(&h.app));
+    click_paper(&mut h, (joint.x + 25.0) as f32, (joint.y + 20.0) as f32);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
+    assert_eq!(drawing.weld_symbols.len(), 1, "the second click places one");
+    let symbol = drawing.weld_symbols[0].clone();
+    assert_eq!((symbol.weld, symbol.view), (weld, drawing.views[0].id));
+    let centre = drawing.view_centre(symbol.view).unwrap();
+    let [x, y] = symbol.at;
+    assert!(
+        (x - (joint.x + 25.0 - centre.x)).abs() < 1.0 && (y - (joint.y + 20.0 - centre.y)).abs() < 1.0,
+        "its elbow is where the click was: {:?}",
+        symbol.at
+    );
+    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    let read = h.app.run("drawing.weld.inspect", json!({"symbol": solidcraft_engine::doc::ids::encode(symbol.id)})).unwrap();
+    assert_eq!(read["status"], "ok", "{read}");
+    assert!(!crate::drawing_workspace::weld::has_pick(&h.app), "the tool starts again");
+    assert!(crate::drawing_workspace::placing_weld(&h.app), "and stays in hand for the next symbol");
+
+    // The web's top edge, x -4 to 4 at z 40, has no weld's joint.
+    click_paper(&mut h, (centre.x + 9.0) as f32, (centre.y + 20.0) as f32);
+    assert!(!crate::drawing_workspace::weld::has_pick(&h.app), "a line with no joint picks nothing");
+    let said = h.app.status.clone().map(|(text, _, error)| (text, error));
+    assert_eq!(said, Some(("No weld's joint is there. Click where a weld's joint shows in the view.".into(), true)));
+
+    click_paper(&mut h, joint.x as f32, joint.y as f32);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(!crate::drawing_workspace::weld::has_pick(&h.app), "the first Esc drops the pick");
+    assert!(crate::drawing_workspace::placing_weld(&h.app), "and keeps the tool");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(!crate::drawing_workspace::placing_weld(&h.app), "the next Esc leaves the tool");
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.weld"));
+    h.frames(4);
+    finish_leaves(&mut h, crate::drawing_workspace::placing_weld);
+}
+
 /// In a drawing of a plain part, with no components, the Balloon tool refuses the edge at the first
 /// click, in plain words, and keeps no pick (#25430's hands-on check): before, it took the click and
 /// the engine refused at the second click in its own words. Nothing changes, so undo still takes the

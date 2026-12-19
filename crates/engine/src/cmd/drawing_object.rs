@@ -36,7 +36,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(MOVE, "Move on Sheet", 
     .output(output_schema_for::<MoveResult>)
     .params(
         "objects: ids of things on the open drawing's sheets: views, dimensions, notes (hole and hardware callouts are notes), balloons, \
-         feature control frames, datum features, tables, revision tags, placed symbols, images; labels?: ids of views whose label moves \
+         weld symbols, feature control frames, datum features, tables, revision tags, placed symbols, images; labels?: ids of views whose label moves \
          (the view stays); by_mm: [x, y] on paper → {moved: [ids], not_moved?: [{object, why}]}. Each moves its own place by by_mm: a \
          view its centre (a view lined up with its parent moves along the line only, and the views lined up with it follow); what sits on \
          a view asked for goes with it, once, and a thing asked for on a view that only followed still ends by_mm from where it was; a dimension its text, as drawing.dimension.edit's text_to_mm drags it; an anchored table \
@@ -131,6 +131,8 @@ fn move_objects(s: &mut Session, p: &Value) -> Result<Value> {
             way(note.anchor.view()).is_none_or(|way| nudge(&mut d.notes, original.notes.index_of(id), |n| n.at = shifted(n.at, way)))
         } else if let Some(balloon) = original.balloons.by_id(id) {
             way(Some(balloon.view)).is_none_or(|way| nudge(&mut d.balloons, original.balloons.index_of(id), |b| b.at = shifted(b.at, way)))
+        } else if let Some(symbol) = original.weld_symbols.by_id(id) {
+            way(Some(symbol.view)).is_none_or(|way| nudge(&mut d.weld_symbols, original.weld_symbols.index_of(id), |w| w.at = shifted(w.at, way)))
         } else if let Some(frame) = original.feature_frame(id) {
             way(Some(frame.view)).is_none_or(|way| nudge(&mut d.feature_frames, original.feature_frames.index_of(id), |f| f.at = shifted(f.at, way)))
         } else if let Some(datum) = original.datum_feature(id) {

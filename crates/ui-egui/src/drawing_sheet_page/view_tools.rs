@@ -144,6 +144,7 @@ pub(super) fn placed(kind: ObjectKind) -> bool {
         ObjectKind::Dimension
             | ObjectKind::Note
             | ObjectKind::Balloon
+            | ObjectKind::WeldSymbol
             | ObjectKind::FeatureFrame
             | ObjectKind::DatumFeature
             | ObjectKind::PartsList

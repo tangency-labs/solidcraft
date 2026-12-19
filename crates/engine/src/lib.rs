@@ -33,6 +33,7 @@ pub mod drawing_revision_paper;
 pub mod drawing_scene;
 mod drawing_table_paper;
 pub mod drawing_view;
+pub mod drawing_weld_paper;
 pub mod easyprint;
 mod edit_start;
 mod failure_codes;

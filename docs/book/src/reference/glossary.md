@@ -1431,11 +1431,13 @@ A mark identifying the type of weld required at a joint.
 A drawing annotation giving the location and requirements for joining parts by welding.
 
 The arrow side and other side describe joint requirements; the selected convention controls
-their placement. The backend record needs no modelled weld bead. A leader and sheet/view
-placement complete the annotation later.
+their placement. The backend record needs no modelled weld bead.
 
 - **In SolidCraft:** `solidcraft_geom::weld::Weld` backend records; see the
-  [supported subset and limits](../../../weld-symbols.md).
+  [supported subset and limits](../../../weld-symbols.md). On a drawing, `drawing.weld.add` shows
+  a model weld's own symbol on a view, its leader to the weld's joint
+  (`solidcraft_doc::drawing::weld_symbol::WeldSymbol`); the drawing's drafting profile picks the
+  standard, and the view decides which side is the arrow side.
 - **For translators:** the whole annotation, including its reference line and any elementary marks.
 
 ## Words with more than one meaning

@@ -58,6 +58,37 @@ pub fn elbow(run: [[f64; 3]; 2], side: [f64; 3], arrow: [f64; 3], offset: [f64; 
     (Vec3::from(arrow) + u * offset[0] + s * offset[1] + w * offset[2]).into()
 }
 
+/// How much of the leader's side must lie across a view, as a part of its length, for the way the
+/// leader comes in to decide which side of the joint the arrow is on ([`across`]).
+pub const SIDE_ACROSS_VIEW: f64 = 0.2;
+
+/// How square to the leader's side a leader may come in and still decide it, as the cosine of the
+/// angle between them on the view: a leader along the joint reaches neither side.
+pub const LEADER_DECIDES: f64 = 0.05;
+
+/// Whether an arrow that reaches a joint whose leader comes from unit `side` is on the joint's
+/// other side, as a view sees it (ISO 2553:2019 4.7.2.1: the arrow side is the side of the joint
+/// the arrow is on). `leader` is the way from the arrow to the elbow, in the design's frame and in
+/// the view's plane; `toward_viewer` the way the view faces, toward whoever looks at it.
+///
+/// Where `side` lies across the view, the leader decides: from `side`'s half, the arrow side; from
+/// the other half, across. Where the view looks along `side`, or the leader comes in along the
+/// joint, the way the view faces decides: a view facing `side` is on its side.
+pub fn across(side: [f64; 3], leader: [f64; 3], toward_viewer: [f64; 3]) -> bool {
+    let s = Vec3::from(side);
+    let Some(n) = Vec3::from(toward_viewer).normalized() else { return false };
+    let in_view = s - n * s.dot(n);
+    let leader = Vec3::from(leader);
+    let leader = leader - n * leader.dot(n);
+    if let (Some(on), Some(l)) = (in_view.normalized().filter(|_| in_view.len() > SIDE_ACROSS_VIEW), leader.normalized()) {
+        let cos = on.dot(l);
+        if cos.abs() > LEADER_DECIDES {
+            return cos < 0.0;
+        }
+    }
+    s.dot(n) < 0.0
+}
+
 #[cfg(test)]
 #[path = "symbol_place_tests.rs"]
 mod tests;

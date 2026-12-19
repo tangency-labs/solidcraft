@@ -322,6 +322,7 @@ mod drawing_parts_list_tool_panel;
 mod drawing_revision_tag_tool_panel;
 pub mod drawing_sheet_page;
 mod drawing_tool_panel;
+mod drawing_weld_tool_panel;
 pub mod drawing_workspace;
 pub(crate) mod edge_detail;
 #[cfg(test)]
