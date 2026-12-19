@@ -1,4 +1,4 @@
-use crate::tests::{w23_add_parts_list, w23_assert_table_on_paper};
+use crate::tests::{id_of, sheet_of, w23_add_parts_list, w23_assert_table_on_paper};
 use cad_values::Vec2;
 use solidcraft_derive::json;
 
@@ -32,14 +32,6 @@ fn assembly() -> Session {
     s.execute("occurrence.copy", &json!({"component": "Bolt", "translate": [0, 50, 0]})).unwrap();
     s.execute("drawing.create", &json!({})).unwrap();
     s
-}
-
-fn sheet_of(s: &Session) -> String {
-    ids::encode(s.drawing("test").unwrap().sheets[0].id)
-}
-
-fn id_of(reply: &Value) -> u64 {
-    ids::decode(reply["table"].as_str().unwrap()).unwrap()
 }
 
 fn inspected(s: &mut Session, id: u64) -> Value {
@@ -1063,8 +1055,10 @@ fn the_open_assembly_sheet_follows_a_deleted_holder() {
     assert_eq!(inspect(&mut s, &balloons[1])["record"], before, "the lost balloon keeps its original reference");
 }
 
+/// Unlike the explicit refresh above, this covers automatic refresh without
+/// `drawing.update`, a stale deferred view until refreshed, and dimension state.
 #[test]
-fn w23_open_sheet_tables_balloons_and_dimensions() {
+fn the_open_assembly_sheet_tracks_dimensions_in_both_update_modes() {
     for deferred in [false, true] {
         let (mut s, named) = crate::tests::w23_assembly_sheet();
         let first = named["first_holder"];
@@ -1226,4 +1220,36 @@ fn default_placed_parts_list_shifts_left_when_right_column_hits_title_block() {
     assert!(shared.x <= 1e-6 || shared.y <= 1e-6, "tables must not overlap: {b1:?} vs {b2:?}");
     assert!((b1.min.x - b2.max.x - TABLE_GAP_MM).abs() < 1e-6, "second shifted left by {TABLE_GAP_MM} mm: {b1:?} vs {b2:?}");
     assert!((b1.max.y - b2.max.y).abs() < 1e-6, "second stays aligned with the top margin: {b1:?} vs {b2:?}");
+}
+
+/// The ribbon's Revision Table puts the drawing's revision table on the sheet it names, at its
+/// bottom left, as `drawing.table.add` with kind `revision` does, in one undo step; a sheet the
+/// drawing hasn't got is refused and changes nothing.
+#[test]
+fn revision_table_puts_the_revision_table_on_the_sheet() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let steps = s.undo.len();
+    let added = run(&mut s, REVISION_TABLE, json!({"sheet": sheet}));
+    assert_eq!(added["record"]["kind"], json!("revision"), "{added}");
+    assert_eq!(added["record"]["place"]["anchor"]["corner"], json!("bottom_left"), "{added}");
+    assert_eq!((s.undo.len(), s.drawing("test").unwrap().tables.len()), (steps + 1, 1));
+    let before = s.drawing("test").unwrap().clone();
+    assert!(refused(&mut s, REVISION_TABLE, json!({"sheet": "Nowhere"})).contains("Nowhere"));
+    assert!(s.execute(REVISION_TABLE, &json!({"sheet": sheet, "kind": "revision"})).is_err(), "it takes only the sheet");
+    assert_eq!(*s.drawing("test").unwrap().clone(), *before);
+}
+
+/// The ribbon's Revision Table (`drawing.revision_table`) puts a revision table on the sheet named,
+/// at the bottom left, as one undo step.
+#[test]
+fn the_ribbons_revision_table_goes_on_the_sheet() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let steps = s.undo.len();
+    let placed = run(&mut s, "drawing.revision_table", json!({"sheet": sheet}));
+    assert_eq!(placed["record"]["kind"], json!("revision"), "{placed}");
+    assert_eq!(placed["record"]["place"]["anchor"]["corner"], json!("bottom_left"), "{placed}");
+    assert_eq!(s.undo.len(), steps + 1);
+    assert_eq!(s.drawing("test").unwrap().tables.len(), 1);
 }

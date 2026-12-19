@@ -222,5 +222,28 @@
     "ui.pen_report_touching": "터치 중",
     "ui.pen_report_unknown": "알 수 없음",
     "ui.pen_side_button": "사이드 버튼"
+  },
+  "uk": {
+    "prefs.pen.reports_hint": "Як це читає застосунок. Кнопки — це біти: 1 кінчик, 2 бічна кнопка, 4 друга бічна кнопка, 32 гумка.",
+    "prefs.pen.touch": "Дотик",
+    "prefs.structure.pen": "Перо та дотик",
+    "prefs.structure.pen_note": "Пера, стилуси та сенсорні екрани.",
+    "ui.pen": "Перо",
+    "ui.pen_eraser": "Гумка (кінець або кнопка)",
+    "ui.pen_in_use": "Використовується",
+    "ui.pen_none": "Торкніться виду пером, щоб побачити його можливості.",
+    "ui.pen_not_read_here": "Ця збірка ще не читає пера. Вебзастосунок читає.",
+    "ui.pen_report_away": "Поза діапазоном",
+    "ui.pen_report_contact": "Контакт",
+    "ui.pen_report_fingers": "Торкання пальцями",
+    "ui.pen_report_hovering": "Наведення",
+    "ui.pen_report_last_sample": "Останній зразок пера",
+    "ui.pen_report_maybe_default": "рівно 0.5: можливо, заповнювач, а не виміряне значення",
+    "ui.pen_report_mouse": "Миша",
+    "ui.pen_report_pointer": "Останній вказівник",
+    "ui.pen_report_pressure": "Тиск",
+    "ui.pen_report_tilt": "Нахил",
+    "ui.pen_report_touching": "Дотик",
+    "ui.pen_report_unknown": "Невідомо"
   }
 }

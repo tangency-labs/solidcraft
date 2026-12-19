@@ -24,10 +24,10 @@ pub use http::HttpConfig;
 #[cfg(not(target_arch = "wasm32"))]
 pub use http::HttpStop;
 pub use schema::Effect;
-pub use schema::check_arguments;
 pub use schema::object;
 pub use schema::string;
 pub use schema::tool;
+pub use schema::{check_arguments, has_quoted_boolean, quoted_boolean, read_quoted_booleans};
 pub use server::Cancelled;
 pub use server::Incoming;
 pub use server::Info;

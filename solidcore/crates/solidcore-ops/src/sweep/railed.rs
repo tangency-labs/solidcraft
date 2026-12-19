@@ -628,6 +628,74 @@ pub fn point_frames(
     }
 }
 
+/// The frames of a cross-section held by position alone (an interior section, or an end at G0):
+/// the chain of edges `edges` of `body` at the stations [`section_frames`] puts on it, one frame
+/// at each, leaving along `leave` made a unit vector, with no bend
+/// ([`solidcore::sweep::section_blend::section_positions`]). No face is read.
+///
+/// # Errors
+/// [`Error::Argument`] for an edge index off the body; the kernel's refusals ([`Error::Refused`]
+/// in its words: stations out of range, `leave` not finite or of no length, a chain that is
+/// empty or does not join).
+pub fn section_positions(
+    body: &Body,
+    edges: &[usize],
+    leave: [f64; 3],
+    stations: usize,
+) -> Result<Vec<BlendFrame>> {
+    section_positions_ordered(body, None, edges, leave, stations)
+}
+
+/// [`section_positions`] with `edges` as indices into the body's record through `order` (its
+/// record's [`crate::Order`]), or into the body's own edge list without one.
+///
+/// # Errors
+/// As [`section_positions`].
+pub fn section_positions_ordered(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    leave: [f64; 3],
+    stations: usize,
+) -> Result<Vec<BlendFrame>> {
+    use solidcore::sweep::section_blend::section_positions as kernel_positions;
+    let arr = |v: Vec3| [v.x, v.y, v.z];
+    crate::session::read_body("section_positions", body, |k, b| {
+        let list = b.edge_list();
+        let mut chain = Vec::with_capacity(edges.len());
+        for &i in edges {
+            let e = match order {
+                Some(order) => crate::order::edge(order, i).ok(),
+                None => list.get(i).copied(),
+            };
+            let Some(e) = e else {
+                return Ok(Err(Error::Argument));
+            };
+            chain.push(e);
+        }
+        Ok(
+            match kernel_positions(
+                k,
+                b,
+                &chain,
+                Vec3::new(leave[0], leave[1], leave[2]),
+                stations,
+            ) {
+                Ok(frames) => Ok(frames
+                    .into_iter()
+                    .map(|f| BlendFrame {
+                        p: arr(f.p),
+                        leave: arr(f.leave),
+                        bend: arr(f.bend),
+                        bend_change: arr(f.bend_change),
+                    })
+                    .collect()),
+                Err(e) => Err(status(e)),
+            },
+        )
+    })?
+}
+
 /// Which open cross-sections of a blend to turn round so that each runs the way the one before
 /// it does, given each one's first and last point in the blend's order
 /// ([`solidcore::sweep::section_blend::open_section_turns`]): `true` for a section whose frames
