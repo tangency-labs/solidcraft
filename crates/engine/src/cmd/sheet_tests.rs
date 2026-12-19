@@ -1076,6 +1076,44 @@ fn a_bend_value_that_is_no_number_is_refused_naming_it() {
     run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 1.2]], "height": 20, "angle": "", "radius": " "}));
 }
 
+/// A rule value given as no number or expression (a number past 1e9, `true`, a list) is refused
+/// naming it, never left out. Before, `thickness: 1e12` made a rule of the default thickness and
+/// `bend_radius: true` kept the rule's old radius, both reported as done. Each refusal leaves the
+/// design as it was; left out or blank, the value is still kept.
+#[test]
+fn a_rule_value_that_is_no_number_is_refused_naming_it() {
+    let mut s = Session::default();
+    let rule = json!({"name": "R", "thickness": 3, "k_factor": 0.3, "bend_radius": 2, "active": true});
+    let before = s.doc.to_json();
+    let mut wrong = Vec::new();
+    for key in ["thickness", "k_factor", "bend_radius", "gap", "relief_width", "relief_depth", "corner_relief", "hem_gap"] {
+        for (given, want) in [
+            (json!(1e12), format!("`{key}` must be a number between -1e9 and 1e9")),
+            (json!(true), format!("`{key}` must be a number or an expression")),
+            (json!([]), format!("`{key}` must be a number or an expression")),
+        ] {
+            let mut q = rule.clone();
+            q[key] = given.clone();
+            match s.execute("sheet.manage_rules", &q) {
+                Ok(_) => wrong.push(format!("new rule {key}={given}: accepted")),
+                Err(e) if !e.to_string().contains(&want) => wrong.push(format!("new rule {key}={given}: {e}")),
+                Err(_) => {}
+            }
+            assert_eq!(s.doc.to_json(), before, "{key}={given}");
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // On a rule that exists, the same: the old value is no answer.
+    run(&mut s, "sheet.manage_rules", rule);
+    let kept = s.doc.to_json();
+    let e = s.execute("sheet.manage_rules", &json!({"name": "R", "bend_radius": true})).unwrap_err().to_string();
+    assert!(e.contains("`bend_radius` must be a number or an expression"), "{e}");
+    assert_eq!(s.doc.to_json(), kept);
+    // Blank, as a dialog's empty field, keeps the value.
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "bend_radius": " ", "k_factor": ""}));
+    assert_eq!(s.doc.to_json(), kept);
+}
+
 /// #9623: `Thickness` in a rule's expressions is the rule's thickness, also when the design has a
 /// parameter of that name; the rule's own `thickness` may still use that parameter.
 #[test]

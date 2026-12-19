@@ -1795,6 +1795,9 @@ fn rules(s: &mut Session, p: &Value) -> Result<Value> {
     for ((k, slot), kind) in rule.fields_mut().into_iter().zip(kinds) {
         if let Some(e) = expr(p, k) {
             *slot = s.doc.with_design_unit(&e, kind);
+        } else if let Some(given) = p.get(k).filter(|v| !v.is_null() && !v.as_str().is_some_and(|t| t.trim().is_empty())) {
+            // No number or expression (past 1e9, `true`, a list): refused naming it, never left as it was.
+            return Err(bad(cmd, format!("`{k}` {}", expr_problem(Some(given)))));
         }
     }
     let unfold_given = p.get("unfold_method").filter(|v| !v.is_null());
