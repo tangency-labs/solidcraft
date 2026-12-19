@@ -31,8 +31,8 @@ use super::agents;
 use super::backend::ToolStatus;
 use super::context::Context as Chips;
 use super::{
-    AgentChat, Item, MAX_PENDING, MAX_PROMPT, Pending, State, cancel, cancel_on, configured_allow_paths, decline_all, decline_all_on, end_turn,
-    end_turn_on, shown, start_turn_with_on,
+    AgentChat, Item, MAX_PENDING, MAX_PROMPT, Pending, SavedPrompt, State, cancel, cancel_on, configured_allow_paths, decline_all, decline_all_on,
+    end_turn, end_turn_on, shown, start_turn_with_on,
 };
 use crate::SolveApp;
 use crate::control::{ControlRequest, ControlResponse};
@@ -514,7 +514,15 @@ fn plan(chat: &AgentChat) -> Result<Plan, String> {
 /// nothing of the message box: no picks, no selection, no files. The place of its item.
 fn place(chat: &mut AgentChat, session: &Session, target_tab: Option<u64>, plan: &Plan, text: String) -> Option<usize> {
     if matches!(plan, Plan::Pending) {
-        chat.pending.push(Pending { text, image: false, context: Chips::default(), files: Vec::new(), quotes: Vec::new() });
+        chat.pending.push(Pending {
+            text,
+            image: false,
+            view_png: None,
+            target_tab,
+            context: Chips::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+        });
         return None;
     }
     chat.push(Item::User {
@@ -530,7 +538,7 @@ fn place(chat: &mut AgentChat, session: &Session, target_tab: Option<u64>, plan:
     if matches!(plan, Plan::Start) {
         start_turn_with_on(chat, session, target_tab, text, false, at, Vec::new(), None, None);
     } else {
-        chat.queued = Some((text, false, at, Vec::new()));
+        chat.queued = Some(SavedPrompt { text, image: false, at, files: Vec::new(), target_tab });
     }
     at
 }
@@ -646,7 +654,7 @@ pub(crate) fn stop(app: &mut SolveApp, q: AssistantStop) -> Result<Value, String
     let (stopping, dropped) = with_chat(app, tab, shared, |chat, _| match chat.state() {
         State::Busy => (true, false),
         State::Starting if chat.queued.is_some() => {
-            let at = chat.queued.take().and_then(|(_, _, at, _)| at);
+            let at = chat.queued.take().and_then(|s| s.at);
             drop_message(chat, at);
             (false, true)
         }
@@ -1158,6 +1166,8 @@ mod tests {
         behind(&mut app).pending.push(Pending {
             text: "later".into(),
             image: false,
+            view_png: None,
+            target_tab: None,
             context: Chips::default(),
             files: Vec::new(),
             quotes: Vec::new(),
@@ -1307,7 +1317,7 @@ mod tests {
         let held = send_to(&mut app, &ctx, None, "when ready").expect("held");
         assert_eq!(held["status"], "waiting_for_agent", "{held}");
         assert!(probe.calls().is_empty());
-        assert!(matches!(&app.agent_chat.queued, Some((text, ..)) if text == "when ready"));
+        assert!(matches!(&app.agent_chat.queued, Some(SavedPrompt { text, .. }) if text == "when ready"));
         let error = send_to(&mut app, &ctx, None, "another").expect_err("one message waits already");
         assert!(error.contains("already waits"), "{error}");
         // Stop takes the waiting prompt back: nothing runs when the agent is ready.
@@ -1326,7 +1336,15 @@ mod tests {
     #[test]
     fn send_does_not_mix_with_the_persons_waiting_messages_or_a_sign_in() {
         let (mut app, probe, ctx) = fixture();
-        app.agent_chat.pending.push(Pending { text: "mine".into(), image: false, context: Chips::default(), files: Vec::new(), quotes: Vec::new() });
+        app.agent_chat.pending.push(Pending {
+            text: "mine".into(),
+            image: false,
+            view_png: None,
+            target_tab: None,
+            context: Chips::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+        });
         let error = send_to(&mut app, &ctx, None, "harness").expect_err("refused");
         assert!(error.contains("left messages waiting"), "{error}");
         assert_eq!(app.agent_chat.pending.len(), 1);
@@ -2030,6 +2048,8 @@ mod tests {
         app.agent_chat.pending.push(Pending {
             text: "queued".into(),
             image: false,
+            view_png: None,
+            target_tab: None,
             context: Chips::default(),
             files: Vec::new(),
             quotes: Vec::new(),
