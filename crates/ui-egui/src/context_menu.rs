@@ -3063,9 +3063,9 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     let geometry: Vec<Sel> = app.session.selection.iter().filter(|s| !matches!(s, Sel::SketchConstraint { .. })).cloned().collect();
     let n = ents.len();
     let (l, p) = (lines.len(), points.len());
-    // Two points, or a point and a line, align horizontally or vertically: one row for each.
+    // Points, or a point and a line, align horizontally or vertically: one row for each.
     let mut align = Vec::new();
-    if p == 2 && n == 2 {
+    if p >= 2 && p == n {
         align.extend(alignment_items(&geometry));
     }
     if p == 1
@@ -3085,7 +3085,7 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     let mut c: Vec<Item> = solidcraft_engine::command_specs()
         .into_iter()
         .filter(|spec| spec.tab == "SKETCH" && spec.panel == "CONSTRAINTS" && spec.id != "sketch.constraint.fix")
-        // Two points, or a point and a line, have their own Horizontal and Vertical rows (`align`).
+        // Points, or a point and a line, have their own Horizontal and Vertical rows (`align`).
         .filter(|spec| {
             align.is_empty()
                 || !matches!(spec.id, "sketch.constraint.horizontal_vertical" | "sketch.constraint.horizontal" | "sketch.constraint.vertical")
