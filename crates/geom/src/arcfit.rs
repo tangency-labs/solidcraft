@@ -347,10 +347,7 @@ fn homogeneous(s: &Seg2) -> Option<Few<H>> {
         Seg2::Cubic { p0, p1, p2, p3 } => Some(Few::of([one(p0), one(p1), one(p2), one(p3)])),
         Seg2::Conic { a, apex, b, w } => Some(Few::of([one(a), [apex.x * w, apex.y * w, w], one(b)])),
         Seg2::Bezier { n, ref p } => Some(Few::of(p[..usize::from(n).clamp(1, MAX_BEZIER_DEGREE) + 1].iter().map(|q| one(*q)))),
-        Seg2::Rational { n, ref p, ref w } => {
-            let k = usize::from(n).clamp(1, MAX_BEZIER_DEGREE) + 1;
-            Some(Few::of(p[..k].iter().zip(&w[..k]).map(|(q, w)| [q.x * w, q.y * w, *w])))
-        }
+        Seg2::Rational { n, ref p, ref w } => Some(Few::of(cad_geom::rational_piece::homogeneous(n, p, w))),
         Seg2::Line { .. } | Seg2::Arc { .. } => None,
     }
 }
