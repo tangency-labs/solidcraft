@@ -3302,6 +3302,20 @@ mod tests {
         );
     }
 
+    /// The curved-strip and tangent-detour certificates take a blend's net only with a
+    /// proved bound: a blend built with "Certify geometry" off states a sampled one.
+    #[test]
+    fn an_uncertified_blend_has_no_net_for_the_strip_certificates() {
+        use crate::boolean::topology_intersector::curved_strip::net_of;
+        let k = Kernel::default();
+        let mut pb = blend(&k, 1, [1.0, -1.0], [2.0, 2.0], 1e-6).unwrap();
+        let bound = pb.bound();
+        let certified = net_of(&Surface::from(pb.clone()));
+        assert_eq!(certified.map(|(_, b)| b.to_bits()), Some(bound.to_bits()));
+        pb.mark_uncertified();
+        assert!(net_of(&Surface::from(pb)).is_none());
+    }
+
     #[test]
     fn the_crease_threshold_is_a_lower_bound_on_the_g1_sine() {
         let library = det::sin(crate::geom::tol::ANG_TOL_DEG * (std::f64::consts::PI / 180.0));
