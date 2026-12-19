@@ -23,11 +23,7 @@ use crate::solidcore_paths::Site;
 pub const KERNEL_MODULES: &[(&str, &str)] = &[("solidcore_nurbs::tspline", "solidcraft_kernel::tspline (kernel-api's TSplines family)")];
 
 /// Old uses of a kernel module that stay for now: `(file, path)`, each with why.
-pub const ALLOWED: &[(&str, &str, &str)] = &[(
-    "crates/geom/src/bspline.rs",
-    "solidcore_nurbs::tspline::weighted_points",
-    "a NURBS helper (homogeneous points from points and weights) that only lives in the T-spline module",
-)];
+pub const ALLOWED: &[(&str, &str, &str)] = &[];
 
 /// The crate names [`KERNEL_MODULES`] are in, as code spells them (`solidcore_nurbs`).
 pub fn idents() -> Vec<String> {
@@ -45,15 +41,20 @@ fn module_of(path: &str) -> Option<&'static (&'static str, &'static str)> {
 /// path into a kernel module from an app crate that [`ALLOWED`] does not list, and each
 /// [`ALLOWED`] line no longer used.
 pub fn check(sites: &BTreeMap<String, Vec<Site>>) -> Vec<String> {
+    check_with(sites, ALLOWED)
+}
+
+/// [`check`] against the old uses in `allowed`.
+fn check_with(sites: &BTreeMap<String, Vec<Site>>, allowed: &[(&str, &str, &str)]) -> Vec<String> {
     let mut out = Vec::new();
-    let mut used = vec![false; ALLOWED.len()];
+    let mut used = vec![false; allowed.len()];
     for (krate, list) in sites {
         if !crate::kernel_coupling::is_app_crate(krate) {
             continue;
         }
         for s in list {
             let Some((module, route)) = module_of(&s.path) else { continue };
-            if let Some(k) = ALLOWED.iter().position(|(f, p, _)| *f == s.file && *p == s.path) {
+            if let Some(k) = allowed.iter().position(|(f, p, _)| *f == s.file && *p == s.path) {
                 used[k] = true;
                 continue;
             }
@@ -63,7 +64,7 @@ pub fn check(sites: &BTreeMap<String, Vec<Site>>) -> Vec<String> {
             ));
         }
     }
-    for (k, (f, p, _)) in ALLOWED.iter().enumerate() {
+    for (k, (f, p, _)) in allowed.iter().enumerate() {
         if !used[k] {
             out.push(format!("{f} no longer names `{p}`: remove its line from ALLOWED in xtask/src/kernel_modules.rs"));
         }
@@ -92,7 +93,9 @@ mod tests {
     /// other modules of the open crate pass; the allowed use passes, and a missing one is reported.
     #[test]
     fn app_crates_reach_kernel_modules_only_through_the_router() {
-        let allowed = ("crates/geom", "crates/geom/src/bspline.rs", "solidcore_nurbs::tspline::weighted_points");
+        let old = ("crates/geom/src/bspline.rs", "solidcore_nurbs::tspline::weighted_points", "a test's old use");
+        let check = |s: &BTreeMap<String, Vec<Site>>| check_with(s, &[old]);
+        let allowed = ("crates/geom", old.0, old.1);
         assert!(check(&sites(&[allowed])).is_empty());
         let bad = check(&sites(&[allowed, ("crates/doc", "crates/doc/src/tspline_surface.rs", "solidcore_nurbs::tspline::TSpline")]));
         assert_eq!(bad.len(), 1, "{bad:?}");
