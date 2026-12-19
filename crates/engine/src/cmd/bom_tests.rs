@@ -615,6 +615,58 @@ fn a_linked_assembly_counts_only_the_parts_its_configuration_leaves_on() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #33720: suppressing a linked subassembly takes it and every part in it out of each list and the
+/// weight, by hand or by a configuration row; a part this design put into it still counts.
+#[test]
+fn a_suppressed_linked_subassembly_leaves_the_bill_of_materials_with_its_parts() {
+    let dir = scratch("suppressed-link");
+    let (unit, part, parent) = (dir.join("unit.sc"), dir.join("part.sc"), dir.join("parent.sc"));
+    run(&mut assembly(), "file.save", json!({"path": unit}));
+    let mut single = Session::default();
+    run(&mut single, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut single, "file.save", json!({"path": part}));
+
+    let mut host = Session::default();
+    let sub = run(&mut host, "component.insert_design", json!({"path": unit, "structure": true, "name": "SUB"}));
+    run(&mut host, "component.insert_design", json!({"path": part, "name": "PB", "translate": [300, 0, 0]}));
+    let list = |s: &mut Session, levels: &str, show: bool| summary(&run(s, "assembly.bom", json!({"levels": levels, "show_suppressed_parts": show})));
+    let every = ["top", "flat", "all"];
+    let before = every.map(|levels| list(&mut host, levels, false));
+    let pb = vec![(String::new(), "PB".to_string(), 1)];
+    assert_eq!(before[0], [pb[0].clone(), (String::new(), "SUB".into(), 1)]);
+    assert_eq!(before[1], [("PL-100".into(), "Plate".into(), 3), ("PN-040".into(), "Pin".into(), 2), pb[0].clone()]);
+
+    run(&mut host, "timeline.suppress", json!({"features": ["SUB"], "suppressed": true}));
+    assert_eq!(every.map(|levels| list(&mut host, levels, false)), [pb.clone(), pb.clone(), pb.clone()]);
+    assert_eq!(every.map(|levels| list(&mut host, levels, true)), before, "shown as placed");
+    let weighed = run(&mut host, "assembly.bom", json!({"levels": "top", "mass": true}));
+    assert_eq!(weighed["rows"][0]["mass_g"], weighed["total_mass_g"], "{weighed}");
+
+    // Saved and opened again, and switched back on.
+    run(&mut host, "file.save", json!({"path": parent}));
+    let mut back = Session::default();
+    run(&mut back, "doc.open", json!({"path": parent}));
+    assert_eq!(list(&mut back, "flat", false), pb);
+    run(&mut back, "timeline.suppress", json!({"features": ["SUB"], "suppressed": false}));
+    assert_eq!(every.map(|levels| list(&mut back, levels, false)), before);
+
+    // A configuration row that suppresses both inserts leaves nothing.
+    run(&mut back, "config.configure", json!({"features": ["SUB", "PB"]}));
+    run(&mut back, "config.row", json!({"name": "Bare", "values": {"suppress:SUB": true, "suppress:PB": true}}));
+    run(&mut back, "config.activate", json!({"row": "Bare"}));
+    assert_eq!(every.map(|levels| list(&mut back, levels, false)), [vec![], vec![], vec![]]);
+    run(&mut back, "config.activate", json!({"row": "Default"}));
+    assert_eq!(every.map(|levels| list(&mut back, levels, false)), before);
+
+    // A part of this design's own inside the suppressed subassembly is still there.
+    run(&mut host, "component.create", json!({"name": "Extra", "parent": sub["component"]}));
+    run(&mut host, "solid.box", json!({"length": 5, "width": 5, "height": 5, "component": "Extra"}));
+    let extra = (String::new(), "Extra".to_string(), 1);
+    assert_eq!(list(&mut host, "flat", false), [extra.clone(), pb[0].clone()]);
+    assert_eq!(list(&mut host, "top", false), [pb[0].clone(), (String::new(), "SUB".into(), 1)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #32620: a parent saved before links recorded suppressions has the placements but cannot
 /// tell which parts the source switched off until Update Links reads it, even with no file change.
 #[test]
