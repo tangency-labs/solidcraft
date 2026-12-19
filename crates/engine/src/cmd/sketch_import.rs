@@ -123,7 +123,8 @@ pub(super) fn add_geometry(sk: &mut Sketch, geom: &[Geom2], f: &dyn Fn(Vec2) -> 
         let key = ((p.x / q).floor() as i64, (p.y / q).floor() as i64);
         for dx in -1..=1 {
             for dy in -1..=1 {
-                if let Some(v) = map.get(&(key.0 + dx, key.1 + dy))
+                // A coordinate far out saturates its bucket: its neighbours must not wrap round.
+                if let Some(v) = map.get(&(key.0.saturating_add(dx), key.1.saturating_add(dy)))
                     && let Some((_, i)) = v.iter().find(|(o, _)| o.dist(p) <= q)
                 {
                     return Ok(*i);
@@ -2248,6 +2249,19 @@ EOF
         let b = Session::default().execute("sketch.drawing_bounds", &json!({"text": dxf, "format": "dxf"})).unwrap();
         near(b["width"].as_f64().unwrap(), 20.0, "ellipse width");
         near(b["height"].as_f64().unwrap(), 4.0, "ellipse height");
+    }
+
+    /// A drawing whose curve starts far out (a DXF accepts the coordinate) is measured, not a panic
+    /// in the sketch's welding: the curve is measured by its control points when the sketch takes
+    /// no part of it, and by its drawn points where it does.
+    #[test]
+    fn a_curve_starting_very_far_out_is_measured_without_a_panic() {
+        for x in [-1e10, 1e10, -1e300] {
+            let spline = Geom2::Spline { pts: vec![Vec2::new(x, 0.0), Vec2::new(0.0, 5.0), Vec2::new(5.0, 5.0), Vec2::new(10.0, 0.0)], control: true, degree: 3 };
+            let (lo, hi) = bounds_of(std::slice::from_ref(&spline)).unwrap_or_else(|| panic!("no bounds for x = {x}"));
+            assert!(lo.x <= hi.x && lo.y <= hi.y, "{lo:?} {hi:?}");
+            assert!(hi.x - lo.x >= 10.0, "{lo:?} {hi:?}");
+        }
     }
 
     /// Bounds count source geometry records, including text and edges collapsed by welding.
