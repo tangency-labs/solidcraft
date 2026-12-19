@@ -162,6 +162,17 @@ fn listing_key(protocol: Protocol, base_url: &str, with_key: bool, allow_insecur
     Some((protocol, url, with_key, allow_insecure_http))
 }
 
+/// Models already listed for an added API endpoint, if any.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(super) fn cached_endpoint_models<'a>(app: &'a SolveApp, entry: &agents::Entry) -> Option<&'a [acp::ModelInfo]> {
+    let protocol = entry.kind.protocol()?;
+    let key = listing_key(protocol, &entry.base_url, entry.key, entry.allow_insecure_http)?;
+    match app.agent_chat.settings.endpoint_models.get(&key) {
+        Some(Ok(models)) if !models.is_empty() => Some(models.as_slice()),
+        _ => None,
+    }
+}
+
 /// The models listed for `key`, and the note for under them: still listing, or why it could not.
 fn listed_for<'a>(
     listings: &'a std::collections::HashMap<ListingKey, Result<Vec<acp::ModelInfo>, String>>,
@@ -1519,6 +1530,7 @@ pub(super) fn remove_agent(app: &mut SolveApp, id: &str) {
     super::disconnect_endpoint(app, id);
     app.agent_chat.login_results.remove(id);
     app.agent_chat.settings.tests.remove(id);
+    app.agent_chat.forget_model_probe(id);
     if entry.found {
         app.preferences.agent_hidden_discovered.insert(id.to_owned());
     } else {
@@ -1535,6 +1547,7 @@ pub(super) fn remove_agent(app: &mut SolveApp, id: &str) {
     }
     if app.agent_chat.agent_id.as_deref() == Some(id) {
         app.agent_chat.agent_id = None;
+        app.agent_chat.pending_model = None;
     }
     if app.preferences.agent_default == id {
         app.preferences.agent_default.clear();
@@ -1858,7 +1871,7 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
 }
 
 /// Add what the dialog holds, or save it over the agent being edited; its key goes to the keychain.
-fn add_agent(app: &mut SolveApp) -> Result<(), String> {
+pub(super) fn add_agent(app: &mut SolveApp) -> Result<(), String> {
     let Some(s) = app.agent_chat.settings.add.as_ref() else { return Ok(()) };
     // The agent being edited must still be there (it may have been removed meanwhile).
     let editing = match &s.editing {
@@ -1923,6 +1936,7 @@ fn add_agent(app: &mut SolveApp) -> Result<(), String> {
         Some(old) => {
             let revoked = old.allow_insecure_http && !c.allow_insecure_http;
             let changed_protocol = old.openai_responses != c.openai_responses;
+            let drop_caches = old.kind != c.kind || old.command != c.command || old.base_url != c.base_url || changed_protocol;
             // An endpoint edited into a program (or one whose key was dropped) leaves no key behind.
             if old.key
                 && !c.key
@@ -1934,6 +1948,14 @@ fn add_agent(app: &mut SolveApp) -> Result<(), String> {
             let id = old.id.clone();
             let secs = old.request_timeout_s;
             let effort = old.reasoning_effort.clone();
+            if drop_caches {
+                app.agent_chat.forget_model_probe(&id);
+                app.preferences.agent_model_cache.remove(&id);
+                app.preferences.agent_config_cache.remove(&id);
+                if app.agent_chat.agent_id.as_deref() == Some(id.as_str()) {
+                    app.agent_chat.pending_model = None;
+                }
+            }
             // A new command, endpoint or key has not been tested or signed in yet.
             app.agent_chat.settings.tests.remove(&id);
             app.agent_chat.login_results.remove(&id);
@@ -3275,5 +3297,36 @@ mod card_tests {
         let test = crate::worker::refused(|| super::start_test(&app, &entry, None));
         let Test::Done(Err(error)) = test else { panic!("still running, or passed, with no thread to test on") };
         assert!(error.message().contains("failed to spawn thread"), "{}", error.message());
+    }
+
+    #[test]
+    fn editing_agent_target_clears_cached_models_and_configs() {
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        app.preferences.agents.push(AgentConfig {
+            id: "custom-1".into(),
+            name: "Custom".into(),
+            kind: Kind::Acp,
+            command: "old-agent --acp".into(),
+            ..Default::default()
+        });
+        app.preferences
+            .agent_model_cache
+            .insert("custom-1".into(), vec![agents::CachedAgentModel { id: "m1".into(), name: "M1".into(), description: String::new() }]);
+        app.preferences.agent_config_cache.insert(
+            "custom-1".into(),
+            vec![acp::ConfigOption {
+                id: "mode".into(),
+                name: "Mode".into(),
+                description: String::new(),
+                category: "mode".into(),
+                current_value: "auto".into(),
+                options: vec![acp::ConfigChoice { value: "auto".into(), name: "Auto".into(), description: String::new(), group: None }],
+            }],
+        );
+        assert!(super::open_edit(&mut app, "custom-1"));
+        app.agent_chat.settings.add.as_mut().unwrap().command = "new-agent --acp".into();
+        super::add_agent(&mut app).unwrap();
+        assert!(!app.preferences.agent_model_cache.contains_key("custom-1"));
+        assert!(!app.preferences.agent_config_cache.contains_key("custom-1"));
     }
 }
