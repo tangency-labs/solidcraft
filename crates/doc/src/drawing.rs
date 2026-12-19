@@ -97,6 +97,7 @@ pub mod measure;
 mod newer;
 pub mod note;
 pub mod projection_symbol;
+pub mod sheet_object;
 pub mod sheet_set;
 mod sketch;
 pub mod symbol;
@@ -924,19 +925,7 @@ impl Drawing {
 
     /// Whether `id` names an object a sheet shows.
     pub fn has_object(&self, id: u64) -> bool {
-        self.view(id).is_some()
-            || self.dimension(id).is_some()
-            || self.balloons.by_id(id).is_some()
-            || self.centre_mark(id).is_some()
-            || self.centre_line(id).is_some()
-            || self.centre_circle(id).is_some()
-            || self.notes.by_id(id).is_some()
-            || self.placed_symbols.by_id(id).is_some()
-            || self.sheet_images.by_id(id).is_some()
-            || self.revision_tag(id).is_some()
-            || self.feature_frames.by_id(id).is_some()
-            || self.datum_features.by_id(id).is_some()
-            || self.tables.by_id(id).is_some()
+        self.kind_of(id).is_some()
     }
 
     /// Revision tag `id`. The drawing's record keeps its tags in the order they were added.
