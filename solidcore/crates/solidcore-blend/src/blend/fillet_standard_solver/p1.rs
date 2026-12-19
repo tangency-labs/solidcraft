@@ -2467,10 +2467,12 @@ fn nurb_part_mut(c: &mut Curve) -> Result<Option<&mut BSplineCurve>> {
     })
 }
 
-/// Puts the rails and the centre line's NURB on one degree and knot vector, each curve
-/// keeping its shape: degree elevation, an affine map to `[0, 1]` where their domains
-/// differ, and the exact union of their knots ([`make_compatible_exact`]: no knot removed
-/// or moved). Not upstream's `SyncronizeKnotsOfCurves` (`N_CrvsMakeCompatibleAdjKnots` at
+/// Synchronize the rails by degree elevation and an exact knot union
+/// ([`make_compatible_exact`]). When their domains differ the curves are
+/// mapped to `[0, 1]` together. When the rails already share a domain,
+/// a centre on a different interval keeps its parameters. It must cover
+/// both rails or explicitly support evaluation beyond its ends.
+/// Not upstream's `SyncronizeKnotsOfCurves` (`N_CrvsMakeCompatibleAdjKnots` at
 /// `SM_EFF_ZERO_SQRT`), which removes a last interior knot within that tolerance of the end
 /// and moves knots within it, with no bound on the change (a rail's corner there is cut
 /// off). A union with knots the B-spline knot fix-up would merge or spread
@@ -2490,14 +2492,20 @@ fn synchronize_section_curves(
     let axis = bspline_part(centre)?.ok_or_else(not_kind)?;
     let domain = rail1.natural_interval();
     let span = axis.natural_interval();
-    // A longer centre can already be evaluated at the rails' parameters.
-    // Including it in an affine reparameterisation would move the centres
-    // of the sections even though the rails agree on their domain.
-    let covers = domain == rail2.natural_interval()
-        && span != domain
-        && span.min() <= domain.min()
-        && span.max() >= domain.max();
-    if !covers {
+    // Rails already sharing a domain use the centre at their parameters.
+    // Reparameterising a longer or shorter centre changes even sections
+    // inside the common interval. Keep its original evaluation law.
+    let keep_centre = domain == rail2.natural_interval() && span != domain;
+    if keep_centre
+        && (span.min() > domain.min() || span.max() < domain.max())
+        && !axis.is_out_of_bounds_enabled()
+    {
+        return Err(SolidError::invalid_input(
+            OP_CIRC,
+            "the centre does not cover the rail parameters",
+        ));
+    }
+    if !keep_centre {
         nurbs.push(axis.nurb_ref()?.clone());
     }
     make_compatible_exact(&mut nurbs)?;
@@ -2507,7 +2515,7 @@ fn synchronize_section_curves(
             return Err(SolidError::blend_trace(OP_CIRC, cause));
         }
     }
-    let cl = if covers {
+    let cl = if keep_centre {
         None
     } else {
         Some(nurb_part_mut(centre)?.ok_or_else(not_kind)?)
@@ -4668,6 +4676,34 @@ mod tests {
             .unwrap();
         assert_eq!(a.knots(None).unwrap(), b.knots(None).unwrap());
         for t in [0., 0.25, 0.75, 1.] {
+            assert_eq!(centre.evaluate_point(&k, t).unwrap(), p(t, 0., 0.));
+        }
+    }
+
+    #[test]
+    fn section_sync_keeps_the_parameter_on_a_shorter_centre() {
+        let k = Kernel::default();
+        let mut a = line(p(0., 1., 0.), p(1., 1., 0.));
+        let mut b = line(p(0., 0., 1.), p(1., 0., 1.));
+        a.insert_one_knot(0.25, 1).unwrap();
+        b.insert_one_knot(0.75, 1).unwrap();
+        let net = vec![CPoint::new(0., 0., 0., NOW), CPoint::new(0.5, 0., 0., NOW)];
+        let nurb = NurbCurve::new(net, 1, vec![0., 0., 0.5, 0.5]).unwrap();
+        let mut axis = BSplineCurve::from_nurb(nurb, 3, false);
+        let mut limited = Curve::from(axis.clone_exact());
+        let original = [a.knots(None).unwrap(), b.knots(None).unwrap()];
+        assert!(synchronize_section_curves(&mut a, &mut b, &mut limited).is_err());
+        assert_eq!([a.knots(None).unwrap(), b.knots(None).unwrap()], original);
+        axis.set_out_of_bounds_enabled(true);
+        let mut centre = Curve::from(axis);
+        let fsg = CircularCrossSectionFsg {
+            approximate_arcs: false,
+            ..Default::default()
+        };
+        fsg.create_surface_from_curves(&k, &mut centre, &mut a, &mut b, 1e-5, false)
+            .unwrap();
+        assert_eq!(a.knots(None).unwrap(), b.knots(None).unwrap());
+        for t in [0., 0.25, 0.5, 0.75, 1.] {
             assert_eq!(centre.evaluate_point(&k, t).unwrap(), p(t, 0., 0.));
         }
     }

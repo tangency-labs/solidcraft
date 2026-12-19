@@ -3174,7 +3174,15 @@ fn station_check(
             let [lo, near, far, hi] = own;
             knots_fixup_would_move(&[lo, near, mid, far, hi], EFF_ZERO_PARAM).is_none()
         });
-        Ok(span_kept && moved(mid, poll)?.is_none())
+        if !span_kept {
+            return Ok(false);
+        }
+        // An unresolved cluster blocks this proposal only. Other spans
+        // may still refine the fit. Propagate cancellation and budget errors.
+        match moved(mid, poll) {
+            Err(SolidError::NotConverged { .. }) => Ok(false),
+            result => result.map(|collision| collision.is_none()),
+        }
     })
 }
 
@@ -3250,8 +3258,8 @@ impl CircularCrossSectionFsg {
         )
     }
 
-    /// Keep the first fit meeting the normal requirement if further
-    /// refinement cannot also certify the radius over the full domain.
+    /// At a collapsed end, require both the normal check and the radius
+    /// bound over the full fitting domain before returning a circular skin.
     pub(crate) fn create_radius_checked_skin(
         &self,
         k: &Kernel,
@@ -3260,14 +3268,22 @@ impl CircularCrossSectionFsg {
         centre: &mut BSplineCurve,
         rails: [&mut BSplineCurve; 2],
     ) -> Result<BSplineSurface> {
-        self.fit_circular_skin(
+        let [left, right] = rails;
+        let (mut c, mut a, mut b) = (
+            centre.clone_exact(),
+            left.clone_exact(),
+            right.clone_exact(),
+        );
+        let skin = self.fit_circular_skin(
             k,
             tolerance,
             FilletSolverType::ConstRadius,
-            centre,
-            rails,
+            &mut c,
+            [&mut a, &mut b],
             Some(radius),
-        )
+        )?;
+        (*centre, *left, *right) = (c, a, b);
+        Ok(skin)
     }
 
     fn fit_circular_skin(
@@ -3322,108 +3338,90 @@ impl CircularCrossSectionFsg {
             .saturating_mul(crate::blend::fillet_intersector::SKIN_STATION_FACTOR);
         // A single sequence of fits serves both checks. Do not start a
         // new sequence for every subdivision of the original rails.
-        let mut fallback = None;
-        let result = (|| {
-            let mut rounds = 0;
-            loop {
-                let knots = rail1.knots(None)?.0;
-                let mut candidates = Vec::new();
-                let mut worst: f64 = 0.;
-                for pair in knots.windows(2) {
-                    k.check_cancelled(OP)?;
-                    let [a, b] = *pair else {
-                        return Err(defect(OP, "a span has two knots"));
-                    };
-                    let (split, turn) = checked_span_turn(
-                        &skin,
-                        center_line,
-                        [rail1, rail2],
-                        [a, b],
-                        approx_tol_3d,
-                    )?;
-                    if let Some(mid) = split {
-                        candidates.push([a, mid, b]);
-                    }
-                    worst = worst.max(turn);
+        let mut radius_unproved = false;
+        let mut rounds = 0;
+        loop {
+            let knots = rail1.knots(None)?.0;
+            let mut candidates = Vec::new();
+            let mut worst: f64 = 0.;
+            for pair in knots.windows(2) {
+                k.check_cancelled(OP)?;
+                let [a, b] = *pair else {
+                    return Err(defect(OP, "a span has two knots"));
+                };
+                let (split, turn) =
+                    checked_span_turn(&skin, center_line, [rail1, rail2], [a, b], approx_tol_3d)?;
+                if let Some(mid) = split {
+                    candidates.push([a, mid, b]);
                 }
-                if worst < ANG_TOL_RAD {
-                    let Some(r) = radius else {
-                        return Ok(skin);
-                    };
-                    match round_within_radius(k, &skin, center_line, r, approx_tol_3d) {
-                        Ok(true) => return Ok(skin),
-                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                        _ => {}
-                    }
-                    fallback.get_or_insert_with(|| {
-                        (
-                            skin.clone_exact(),
-                            center_line.clone_exact(),
-                            rail1.clone_exact(),
-                            rail2.clone_exact(),
+                worst = worst.max(turn);
+            }
+            if worst < ANG_TOL_RAD {
+                let Some(r) = radius else {
+                    return Ok(skin);
+                };
+                if round_within_radius(k, &skin, center_line, r, approx_tol_3d)? {
+                    return Ok(skin);
+                }
+                radius_unproved = true;
+            }
+            // Only a failed fit needs to test proposed knots.
+            let mut splits = Vec::new();
+            if rounds < SKIN_ROUNDS {
+                k.check_cancelled(OP)?;
+                let mut left = station_check(rail1)?;
+                let mut right = station_check(rail2)?;
+                let mut repair = || {
+                    k.check_cancelled(OP)?;
+                    passes = passes.checked_sub(1).ok_or_else(|| {
+                        SolidError::blend(
+                            OP,
+                            BlendFailure::NotCertified {
+                                halvings: rounds,
+                                stations: knots.len(),
+                            },
                         )
-                    });
-                }
-                // Only a failed fit needs to test proposed knots.
-                let mut splits = Vec::new();
-                if rounds < SKIN_ROUNDS {
-                    k.check_cancelled(OP)?;
-                    let mut left = station_check(rail1)?;
-                    let mut right = station_check(rail2)?;
-                    // Exhaustion must reach the caller even when we kept a
-                    // normal-passing fit for a failed radius check.
-                    let mut repair = || {
-                        k.check_cancelled(OP)?;
-                        passes = passes.checked_sub(1).ok_or_else(|| {
-                            SolidError::blend(
-                                OP,
-                                BlendFailure::NotCertified {
-                                    halvings: rounds,
-                                    stations: knots.len(),
-                                },
-                            )
-                        })?;
-                        Ok(())
-                    };
-                    for span @ [_, mid, _] in candidates {
-                        if left(span, &mut repair)? && right(span, &mut repair)? {
-                            splits.push(mid);
-                        }
+                    })?;
+                    Ok(())
+                };
+                for span @ [_, mid, _] in candidates {
+                    if left(span, &mut repair)? && right(span, &mut repair)? {
+                        splits.push(mid);
                     }
                 }
-                if splits.is_empty() {
+            }
+            if splits.is_empty() {
+                if radius_unproved {
                     return Err(SolidError::blend(
                         OP,
-                        BlendFailure::SkinNormalPastStationCap {
-                            asked: ANG_TOL_RAD,
-                            reached: worst,
+                        BlendFailure::NotCertified {
+                            halvings: rounds,
                             stations: knots.len(),
-                            rounds,
                         },
                     ));
                 }
-                // Publish all three curves together only after a successful fit.
-                k.check_cancelled(OP)?;
-                let (mut center, mut left, mut right) = (
-                    center_line.clone_exact(),
-                    rail1.clone_exact(),
-                    rail2.clone_exact(),
-                );
-                left.insert_knots(&splits)?;
-                right.insert_knots(&splits)?;
-                skin = fit(&mut center, &mut left, &mut right)?;
-                (*center_line, *rail1, *rail2) = (center, left, right);
-                rounds += 1;
+                return Err(SolidError::blend(
+                    OP,
+                    BlendFailure::SkinNormalPastStationCap {
+                        asked: ANG_TOL_RAD,
+                        reached: worst,
+                        stations: knots.len(),
+                        rounds,
+                    },
+                ));
             }
-        })();
-        match (result, fallback) {
-            (Err(e), _) if e.is_unported_or_cancelled() => Err(e),
-            (Err(_), Some((original, c, a, b))) => {
-                k.check_cancelled(OP)?;
-                (*center_line, *rail1, *rail2) = (c, a, b);
-                Ok(original)
-            }
-            (other, _) => other,
+            // Publish all three curves together only after a successful fit.
+            k.check_cancelled(OP)?;
+            let (mut center, mut left, mut right) = (
+                center_line.clone_exact(),
+                rail1.clone_exact(),
+                rail2.clone_exact(),
+            );
+            left.insert_knots(&splits)?;
+            right.insert_knots(&splits)?;
+            skin = fit(&mut center, &mut left, &mut right)?;
+            (*center_line, *rail1, *rail2) = (center, left, right);
+            rounds += 1;
         }
     }
 
@@ -5016,8 +5014,8 @@ mod tests {
         .unwrap());
     }
 
-    /// A radius check must not suppress a failed normal check. The
-    /// last constructible section of the first span must survive.
+    /// The checked entry preserves both the normal refusal and the caller's
+    /// curves. The following test checks the stations inside the refit.
     #[test]
     fn subdivision_keeps_the_normal_refusal_when_no_trial_fits() {
         let k = Kernel::default();
@@ -5026,6 +5024,7 @@ mod tests {
             approximate_arcs: false,
             ..Default::default()
         };
+        let before = [&c, &a, &b].map(|r| r.nurb_ref().unwrap().clone());
         let err = fsg
             .create_radius_checked_skin(&k, 1e-5, REFIT_RADIUS, &mut c, [&mut a, &mut b])
             .unwrap_err();
@@ -5036,6 +5035,7 @@ mod tests {
             ),
             "{err:?}"
         );
+        assert_eq!([&c, &a, &b].map(|r| r.nurb_ref().unwrap().clone()), before);
         assert_eq!(a.knots(None).unwrap(), b.knots(None).unwrap());
         assert_eq!(a.knots(None).unwrap().0[1], 0.25);
     }
@@ -5698,13 +5698,9 @@ mod tests {
         }
     }
 
-    /// The rails of `a_refit_preserves_the_last_constructible_section` at
-    /// half width 2.5e6 refit after their first fit. Its polls are the first
-    /// fit's, then one per span. A stop at the poll after the scan is seen
-    /// before any station goes in, directly and through
-    /// `create_radius_checked_skin`: the caller's rails keep the first fit's
-    /// knots. Controls: a stop at the last span's poll leaves the same rails;
-    /// uncancelled, both rails gain the same stations.
+    /// Stop during the scan, before trial insertion and when the trial
+    /// starts fitting. Neither call exposes unvalidated trial knots. The
+    /// radius-checked caller also keeps its inputs on a failed refit.
     #[test]
     fn a_refit_stopped_after_its_scan_inserts_no_station() {
         use crate::kernel::CancelToken;
@@ -5726,11 +5722,13 @@ mod tests {
         let (mut c, mut a, mut b) = curves();
         fsg.create_surface_of_sections(&k, 1e-5, false, &mut c, &mut a, &mut b)
             .unwrap();
+        let original = curves().1.knots(None).unwrap();
         let fitted = a.knots(None).unwrap();
         assert_eq!(fitted, b.knots(None).unwrap());
         let spans = u64::try_from(fitted.0.len() - 1).unwrap();
         let scanned = counter.polls().unwrap() + spans;
         for through_caller in [false, true] {
+            let expected = if through_caller { &original } else { &fitted };
             let run = |token: CancelToken| {
                 let k = kernel(token);
                 let (mut c, mut a, mut b) = curves();
@@ -5743,22 +5741,26 @@ mod tests {
                 let knots = [a, b].map(|r| r.knots(None).unwrap());
                 (result.unwrap_err(), knots)
             };
-            for polls in [scanned, scanned + 1] {
+            for polls in [scanned, scanned + 1, scanned + 2] {
                 let (e, [a, b]) = run(CancelToken::after_polls(polls));
                 assert!(
                     matches!(e, SolidError::Cancelled { operation: OP }),
                     "{through_caller} {polls}: {e:?}"
                 );
-                assert_eq!([&a, &b], [&fitted, &fitted], "{through_caller} {polls}");
+                assert_eq!([&a, &b], [expected, expected], "{through_caller} {polls}");
             }
             // The first poll inside the next fit occurs after inserting the trial stations.
-            let (e, [a, b]) = run(CancelToken::after_polls(scanned + 2));
-            assert!(matches!(e, SolidError::Cancelled { .. }), "{e:?}");
-            assert_eq!([&a, &b], [&fitted, &fitted]);
+            let (e, [a, b]) = run(CancelToken::after_polls(scanned + 3));
+            assert!(matches!(e, SolidError::Cancelled { operation: "blend::fillet_standard_solver::p1::CircularCrossSectionFsg::create_surface_from_curves" }), "{e:?}");
+            assert_eq!([&a, &b], [expected, expected]);
             let (e, [a, b]) = run(CancelToken::new());
             assert_eq!(e.kind(), crate::error::ErrorKind::NotWithinTolerance);
             assert_eq!(a, b);
-            assert!(a.0.len() > fitted.0.len(), "{through_caller}: {:?}", a.0);
+            if through_caller {
+                assert_eq!(a, original);
+            } else {
+                assert!(a.0.len() > fitted.0.len());
+            }
         }
     }
 
@@ -6022,7 +6024,7 @@ mod tests {
     }
 
     #[test]
-    fn a_collapsed_round_keeps_the_original_fit_when_no_radius_bound_passes() {
+    fn a_collapsed_round_refuses_an_uncertified_radius() {
         let k = Kernel::default();
         let fsg = CircularCrossSectionFsg {
             approximate_arcs: false,
@@ -6053,10 +6055,17 @@ mod tests {
         )
         .unwrap());
 
-        let result = fsg
-            .create_radius_checked_skin(&k, tolerance, radius, &mut centre, [&mut left, &mut right])
-            .unwrap();
-        assert_eq!(result.gw_nurb().unwrap(), original.gw_nurb().unwrap());
+        let snapshot = |curves: [&BSplineCurve; 3]| curves.map(|c| c.nurb_ref().unwrap().clone());
+        let before = snapshot([&centre, &left, &right]);
+        let result = fsg.create_radius_checked_skin(
+            &k,
+            tolerance,
+            radius,
+            &mut centre,
+            [&mut left, &mut right],
+        );
+        assert!(result.is_err_and(|e| e.is_not_certified()));
+        assert_eq!(snapshot([&centre, &left, &right]), before);
     }
 
     /// A rolling-ball corner: z = 0 (normal +z, offset up) and y = 0 (normal -y,

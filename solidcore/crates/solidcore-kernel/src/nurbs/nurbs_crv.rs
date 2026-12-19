@@ -444,6 +444,10 @@ pub fn knots_fixup_would_move(knots: &[f64], tol2d: f64) -> Option<[f64; 2]> {
 /// needs just the original neighbours and no allocation.
 ///
 /// Poll before each whole-vector pass. A cancelled check caches nothing.
+///
+/// # Errors
+/// A polling error or a repair that has not settled close enough to
+/// decide whether inserting this station would affect the rail.
 pub fn knot_insertion_check(
     knots: &[f64],
     tol2d: f64,
@@ -489,7 +493,7 @@ pub fn knot_insertion_check(
                     *hi = hi.max(u);
                 }
             }
-            repaired = Some((bounds, knots_fixup_would_move(&work, tol2d)));
+            repaired = Some((bounds, knots_fixup_would_move(&work, tol2d).is_some()));
         }
         let Some((bounds, unsettled)) = &repaired else {
             return Ok(Some([a, b]));
@@ -503,7 +507,23 @@ pub fn knot_insertion_check(
         if hi <= t {
             return Ok(Some([t, hi]));
         }
-        Ok(cause(lo, hi).or(*unsettled))
+        let actual = cause(lo, hi);
+        if *unsettled && actual.is_none() {
+            // A spread pushes the right knot at most one increment past
+            // the left one (and symmetrically on the other side). Thus
+            // even a chain spanning every knot on a side cannot reach a
+            // proposal beyond that many increments plus its own gap.
+            // Include the merge distance and rounding at every step.
+            let step = tol2d * 1.01 + zero;
+            let reach = |n: usize| (n as f64 + 1.) * step;
+            if !(t - lo > reach(at) && hi - t > reach(knots.len() - at)) {
+                return Err(SolidError::NotConverged {
+                    operation: "knot_insertion_check",
+                    iterations: u32::try_from(knots.len()).unwrap_or(u32::MAX),
+                });
+            }
+        }
+        Ok(actual)
     }
 }
 
@@ -2976,6 +2996,36 @@ mod tests {
             assert!(pair.is_none_or(|p| p.contains(&t)));
         }
         assert_eq!(passes, 2);
+    }
+
+    #[test]
+    fn knot_insertion_clear_of_an_unsettled_cluster() {
+        let tol = crate::math::EFF_ZERO_PARAM;
+        let mut knots = vec![0.];
+        knots.extend((0..=7).map(|i| f64::from(i) * 0.99 * tol));
+        knots.extend([1., 1.]);
+        for near in [10. * tol, 1. - 10. * tol] {
+            let mut passes = 0;
+            let mut check = knot_insertion_check(&knots, tol);
+            assert_eq!(
+                check(0.5, &mut || {
+                    passes += 1;
+                    Ok(())
+                })
+                .unwrap(),
+                None
+            );
+            assert_eq!(passes, knots.len());
+            assert!(matches!(
+                check(near, &mut || panic!("repair already cached")),
+                Err(SolidError::NotConverged { .. })
+            ));
+            drop(check);
+            knots.reverse();
+            for u in &mut knots {
+                *u = 1. - *u;
+            }
+        }
     }
 
     #[test]
