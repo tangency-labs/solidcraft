@@ -1,0 +1,1 @@
+blend: a variable round's law runs along its edge's arc length, not the edge curve's parameter, and its run-on past the edge's ends stops before the law falls to half its end radius or the edge's continuations meet (T-5031)
