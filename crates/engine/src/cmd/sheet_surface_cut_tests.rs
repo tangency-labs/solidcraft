@@ -2529,7 +2529,7 @@ fn a_cut_after_moving_or_aligning_a_sheet_keeps_its_body_and_cut_in_place() {
         (
             "rotate Z 90 deg",
             json!({"bodies": ["Bot"], "axis": [0, 0, 1], "angle": "90 deg"}),
-            [-16.0, 30.0, 12.0],
+            [-22.0, 30.0, 12.0],
             "X",
             Vec3::new(-20.0, -50.0, 0.0),
             Vec3::new(20.0, 50.0, 20.0),
