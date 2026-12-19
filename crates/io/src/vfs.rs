@@ -766,7 +766,10 @@ impl PathScope {
             return Ok(());
         }
         match resolve_new(std::path::Path::new(path)) {
-            Ok(resolved) if self.contains(&resolved) && !self.writes_reach(&resolved) => Err(self.read_only_refusal(path, &resolved)),
+            Ok(resolved) if self.contains(&resolved) && !self.writes_reach(&resolved) => {
+                note_refused_path();
+                Err(self.read_only_refusal(path, &resolved))
+            }
             _ => Ok(()),
         }
     }
@@ -1055,9 +1058,10 @@ thread_local! {
     static REFUSED_PATHS: std::cell::RefCell<Arc<AtomicUsize>> = std::cell::RefCell::new(Arc::default());
 }
 
-/// How many paths an agent's scope ([`PathScope`], and [`check_design_path`] while a scope is
-/// active) has refused on this thread so far, and on the worker threads it started. A caller
-/// compares the count before and after a call to tell a refused path from the call's own error.
+/// How many paths an agent's scope ([`PathScope`], and [`check_design_path`] or
+/// [`check_new_design_path`] while a scope is active) has refused on this thread so far, and on
+/// the worker threads it started. A caller compares the count before and after a call to tell a
+/// refused path from the call's own error.
 pub fn refused_paths() -> usize {
     REFUSED_PATHS.with(|c| c.borrow().load(Ordering::Relaxed))
 }
@@ -1173,6 +1177,10 @@ pub fn check_design_path(path: &str, design: Option<&str>) -> Result<()> {
 /// way, then the agent's scope as a new destination ([`check_new`]), whose folders need not exist.
 pub fn check_new_design_path(path: &str, design: Option<&str>) -> Result<()> {
     if let Some(why) = design_path_refusal(path, design) {
+        // Counted while a scope is active, as [`check_design_path`] counts it.
+        if SCOPE.with(|s| s.borrow().is_some()) {
+            note_refused_path();
+        }
         return Err(design_path_error(path, &why));
     }
     check_new(path)
