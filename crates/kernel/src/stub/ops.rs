@@ -4,6 +4,7 @@
 //! builds. An operation refuses with the words "this build has no geometry kernel"; a read that
 //! cannot refuse answers a value no caller takes for an answer ([`super::unanswered`]).
 
+use solidcraft_kernel_api::body_values::Penetration;
 use solidcraft_kernel_api::history::History;
 use solidcraft_kernel_api::op_values::{Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftSection, Taper};
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -896,6 +897,18 @@ pub fn reduce_mesh_with_cleanup(_body: &Body, _target: usize) -> Result<(Body, u
 /// Always, in the stub build.
 pub fn apart(_a: &Body, _b: &Body) -> Result<bool> {
     refused("apart")
+}
+
+/// Depth of overlap of two placed B-reps. The stub kernel refuses the measurement.
+pub fn penetration_at(
+    _a: &Body,
+    _a_frame: &[[f64; 4]; 4],
+    _b: &Body,
+    _b_frame: &[[f64; 4]; 4],
+    _tol: f64,
+    _remaining: &mut usize,
+) -> Result<Penetration> {
+    refused("penetration")
 }
 
 /// `body` cut by every one of `planes` at once, keeping what lies on the side each normal points away from (the
