@@ -1,1 +1,0 @@
-offset: a weld bead's strip proof clears pairs on its own joint edge by the tangent's turn where the edge's pad stays inside the band; offset shares the blend code under solidcore-kernel blend/ and its nets can move at rounding

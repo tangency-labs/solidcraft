@@ -20,6 +20,7 @@
 //! | `rails_wholly_past`, `sides_wholly_off`, `carried` (private) | none (the tangent case `ProcessFullRollOver` refuses as "Unimplemented Tangent Rollover Case") |
 //! | `is_ball_at`, `contact_at`, `offset_proved_regular`, `nurb_offset_unfolded` (private) | none |
 //! | `SessionObjects::rolled_rails_on_their_faces`, `rail_within_face`, `rail_clear_of` (private) | none |
+//! | `grid_departure`, `departs_line`, `SeamPlane`, `support_behind_seam`, `trim_hull_points`, `plane_hull_behind_seam` (private) | none |
 //!
 //! The sections only propose such a rollover: it is accepted after the trace, once each rolled
 //! rail, as trimmed, is proved on the face beyond (`rail_within_face`: a point of it on the
@@ -27,7 +28,9 @@
 //! largest edge tolerance (each at least the body's tolerance) from every other face across an
 //! edge of the face, by the certified distance bounds of [`crate::query::distance_bound`] on
 //! the rail's Bézier pieces). At a tangent grid a separating plane through the straight
-//! shared edge can instead prove departure from that edge, including a contact at the grid.
+//! shared edge can instead prove departure from that edge, including a contact at the grid,
+//! where the original face lies on the plane's other side: proved for a face on a plane by
+//! the hull of its trims, never for a curved one, which can bow onto the rail's side.
 //! Without a proof the blend is refused. The proposal's "the face beyond's offset
 //! by the ball does not fold" is a bound too (`nurb_offset_unfolded`: `I - d II` positive
 //! definite at every point of the face's parameter box, by rounded interval arithmetic).
@@ -37,11 +40,12 @@
 //! bound's boxes likewise, at most `FOLD_BOXES`, each halved at most `FOLD_DEPTH` times).
 
 use super::ball_regular::{ball_section_at, set_ball_radius};
-use super::{FilletObject, FilletSession, SessionObjects, SolverObject};
+use super::{FilletBody, FilletObject, FilletSession, SessionObjects, SolverObject};
 use crate::blend::edge_support::{
     edge_support, EdgeSupport, FanParameter, CURVE_TOL, LINE_SAMPLES,
 };
 use crate::blend::fillet_custom_solver::{OffsetSurface, SurfaceId};
+use crate::blend::fillet_executive::p3::{FilletExecutive, VertexEntry};
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletSolverId};
 use crate::blend::fillet_solver::p1::{
     test_manifold_tangent_rollover, FilletSolver, FilletSurfaceGenerator,
@@ -50,7 +54,7 @@ use crate::blend::fillet_solver::p1::{
 use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
 use crate::blend::fillet_tangent_rollover::{tangent_rollover_supports, Rollover};
 use crate::curve::curve::Curve;
-use crate::error::blend::BlendFailure;
+use crate::error::blend::{BlendFailure, SolverFailure};
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::tol::ANG_TOL_RAD;
@@ -218,24 +222,194 @@ fn borders_grid(k: &Kernel, target: &mut Brep, input: &Inputs) -> Result<bool> {
 }
 
 /// A short rail shares its endpoints only with rounds in the same
-/// connected selection. A separate pick keeps its own fit.
-fn connected_rounds<V: Copy + Ord>(ends: &[Vec<V>], at: V) -> Vec<usize> {
-    let mut reached = std::collections::BTreeSet::from([at]);
-    loop {
-        let before = reached.len();
-        for pair in ends {
-            if pair.iter().any(|v| reached.contains(v)) {
-                reached.extend(pair.iter().copied());
-            }
-        }
-        if reached.len() == before {
-            break;
+/// connected selection. A separate pick keeps its own fit. The picks
+/// come back in selection order. Each pick's vertices are read twice,
+/// once for the index and once in the walk, so a chain picked
+/// farthest first costs no more than one picked in order.
+fn connected_rounds<V: Copy + Ord, P: AsRef<[V]>>(ends: &[P], at: V) -> Vec<usize> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut picks = BTreeMap::<V, Vec<(usize, &P)>>::new();
+    for (i, pair) in ends.iter().enumerate() {
+        for &v in pair.as_ref() {
+            picks.entry(v).or_default().push((i, pair));
         }
     }
-    ends.iter()
-        .enumerate()
-        .filter_map(|(i, pair)| pair.iter().any(|v| reached.contains(v)).then_some(i))
-        .collect()
+    let mut members = BTreeSet::new();
+    let mut reached = BTreeSet::from([at]);
+    let mut open = vec![at];
+    while let Some(v) = open.pop() {
+        for &(i, pair) in picks.get(&v).into_iter().flatten() {
+            if !members.insert(i) {
+                continue;
+            }
+            for &w in pair.as_ref() {
+                if reached.insert(w) {
+                    open.push(w);
+                }
+            }
+        }
+    }
+    members.into_iter().collect()
+}
+
+/// A chain member's place in the trace order: its chain's two ends, its
+/// depth from the nearer end (the deepest first) and its edge.
+type ChainRank = (VertexId, VertexId, std::cmp::Reverse<usize>, EdgeId);
+
+/// Rank the members of each uniform open round chain that passes a
+/// tangent grid, from the chain's interior out. Every pick's edge counts
+/// at its vertices (`ends`), whatever its section, and a closed edge
+/// counts twice at its one vertex. So a pick that cannot join a chain
+/// (no `inputs`, a chamfer, another radius) still ends any chain it
+/// meets, as a branch, and a disjoint pick is a path of its own. A path
+/// is ranked only when every member is a circular round of one radius
+/// and an interior member borders a grid (`grid`).
+///
+/// # Errors
+/// A walk that revisits an edge, and those of `grid`.
+fn chain_ranks(
+    ids: &[FilletSolverId],
+    ends: &[Vec<VertexId>],
+    inputs: &[Option<Inputs>],
+    mut grid: impl FnMut(&Inputs) -> Result<bool>,
+) -> Result<std::collections::BTreeMap<FilletObject, ChainRank>> {
+    let mut links = std::collections::BTreeMap::<VertexId, Vec<_>>::new();
+    for ((&id, pair), input) in ids.iter().zip(ends).zip(inputs) {
+        let (a, b) = match *pair.as_slice() {
+            [a, b] => (a, b),
+            [a] => (a, a),
+            _ => continue,
+        };
+        let (solver, input) = (FilletObject::Solver(id), input.as_ref());
+        links.entry(a).or_default().push((b, solver, input));
+        links.entry(b).or_default().push((a, solver, input));
+    }
+    let mut ranks = std::collections::BTreeMap::new();
+    // A chain ends at a free end or a branch. Follow only degree-two
+    // vertices, so an unrelated rim meeting the chain is never traced
+    // as part of it. Ignore closed loops and visit each path just once.
+    for (&start, choices) in links.iter().filter(|(_, l)| l.len() != 2) {
+        'paths: for &(mut at, solver, first) in choices {
+            let mut path = vec![(solver, first)];
+            let mut prev = start;
+            while let Some([a, b]) = links.get(&at).map(Vec::as_slice) {
+                let &(to, next, input) = if a.0 == prev { b } else { a };
+                if path.len() >= ids.len() {
+                    return Err(defect("open round traversal revisited an edge", SM_ERR));
+                }
+                path.push((next, input));
+                prev = at;
+                at = to;
+            }
+            if start >= at || path.len() < 3 {
+                continue;
+            }
+            // The sign of an offset follows the orientation of its
+            // supporting face. Only its magnitude is the ball radius.
+            let Some(radius) = first.map(|f| f.offsets.map(f64::abs)) else {
+                continue;
+            };
+            let uniform = |i: &&Inputs| !i.chamfer && i.offsets.map(f64::abs) == radius;
+            let mut members = Vec::new();
+            for (solver, input) in path {
+                let Some(input) = input.filter(uniform) else {
+                    continue 'paths;
+                };
+                members.push((solver, input));
+            }
+            // Identify the grid by the support topology even when a
+            // small round has yet to roll past the triangular face.
+            let [_, interior @ .., _] = members.as_slice() else {
+                continue;
+            };
+            let mut borders = false;
+            for &(_, input) in interior {
+                if grid(input)? {
+                    borders = true;
+                    break;
+                }
+            }
+            if !borders {
+                continue;
+            }
+            let indices = 0..members.len();
+            for ((solver, input), (left, right)) in
+                members.into_iter().zip(indices.clone().zip(indices.rev()))
+            {
+                // Depth is independent of which end we walked from.
+                ranks.insert(
+                    solver,
+                    (start, at, std::cmp::Reverse(left.min(right)), input.edge),
+                );
+            }
+        }
+    }
+    Ok(ranks)
+}
+
+/// Put the ranked members in their chains' trace order, in the slots
+/// the members held, so every other pick keeps its slot. At a corner of
+/// two members the deeper goes first. The corners of a connected
+/// selection made only of ranked members are visited in vertex order,
+/// within the slots their vertices held. A disjoint pick therefore keeps
+/// its corners where they were, and a selection that meets an unranked
+/// pick (a branch) keeps its own corner order.
+fn order_executive(
+    exec: &mut FilletExecutive<FilletObject>,
+    ids: &[FilletSolverId],
+    ends: &[Vec<VertexId>],
+    ranks: &std::collections::BTreeMap<FilletObject, ChainRank>,
+) {
+    use std::collections::BTreeSet;
+    if ranks.is_empty() {
+        return;
+    }
+    let mut ordered: Vec<_> = ranks.keys().copied().collect();
+    ordered.sort_by_key(|s| ranks.get(s));
+    let slots = exec.solvers.iter_mut().filter(|s| ranks.contains_key(s));
+    for (slot, solver) in slots.zip(ordered) {
+        *slot = solver;
+    }
+    for entry in exec.vertex_corner_map.values_mut() {
+        if let VertexEntry::SolverEdgeuses(pending) = entry {
+            if pending.len() == 2 {
+                pending
+                    .sort_by_key(|eu| exec.edgeuse_solver_map.get(eu).and_then(|s| ranks.get(s)));
+            }
+        }
+    }
+    let ranked = |i: usize| {
+        let solver = ids.get(i).copied().map(FilletObject::Solver);
+        solver.is_some_and(|s| ranks.contains_key(&s))
+    };
+    let mut seen = BTreeSet::new();
+    let mut corners = BTreeSet::new();
+    for (i, pair) in ends.iter().enumerate() {
+        let Some(&v) = pair.first() else { continue };
+        if !ranked(i) || seen.contains(&i) {
+            continue;
+        }
+        let members = connected_rounds(ends, v);
+        seen.extend(members.iter().copied());
+        if members.iter().all(|&j| ranked(j)) {
+            for j in members {
+                corners.extend(ends.get(j).into_iter().flatten().copied());
+            }
+        }
+    }
+    let canonical = |v: &Option<FilletObject>| {
+        matches!(
+            v,
+            Some(FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(x)))
+                if corners.contains(x)
+        )
+    };
+    let order = &mut exec.filleted_vertices;
+    let mut sorted: Vec<_> = order.iter().copied().filter(|&v| canonical(&v)).collect();
+    sorted.sort();
+    for (slot, vertex) in order.iter_mut().filter(|v| canonical(v)).zip(sorted) {
+        *slot = vertex;
+    }
 }
 
 impl FilletSession<'_> {
@@ -251,97 +425,108 @@ impl FilletSession<'_> {
         ends: &[Vec<VertexId>],
         inputs: &[Option<Inputs>],
     ) -> Result<()> {
-        use crate::blend::fillet_executive::p3::VertexEntry;
-        use std::collections::BTreeMap;
-        let mut links = BTreeMap::<VertexId, Vec<_>>::new();
-        for ((&id, pair), input) in ids.iter().zip(ends).zip(inputs) {
-            let (Some(input), &[a, b]) = (input, pair.as_slice()) else {
-                continue;
+        let ranks = chain_ranks(ids, ends, inputs, |input| {
+            borders_grid(k, self.objects.target, input)
+        })?;
+        order_executive(&mut self.executive, ids, ends, &ranks);
+        Ok(())
+    }
+
+    /// Mark the rounds at each grid, and fit each near grid's connected
+    /// selection at the part tolerance with the grid's zones refined.
+    /// Only rounds sharing the near grid's contacts are fitted; a
+    /// separate pick keeps its own fit. A selection with a pick that
+    /// cannot take that fit (a chamfer, or one without inputs) keeps its
+    /// own fits, its grid its zones, and its neighbour its own trace
+    /// budget: the quarter budget splits a fit the grid did not get, and
+    /// zones refined below the fit of the rails that meet there would
+    /// leave their ends apart. The selection's fit is read back after the
+    /// fit, as it stands: the fit declines a round of circular section
+    /// that carries a chamfer's definition, and answers `false` for a
+    /// selection already at the part tolerance too. Each round's grid is
+    /// the one [`grid_end_of`] finds; it and each round's solver are read
+    /// for every round before any fit or mark is set.
+    ///
+    /// # Errors
+    /// Those of [`grid_end_of`], of the solver lookups and of the zone
+    /// refinement.
+    fn settle_grids(
+        &mut self,
+        k: &Kernel,
+        ids: &[FilletSolverId],
+        ends: &[Vec<VertexId>],
+        inputs: &[Option<Inputs>],
+        grids: &[GridEnd],
+    ) -> Result<()> {
+        let grid_ends = ends
+            .iter()
+            .map(|pair| grid_end_of(pair, grids))
+            .collect::<Result<Vec<_>>>()?;
+        // the fit skips a solver the session does not hold, whose read-back
+        // would fail only once the rounds beside it are fitted
+        for &id in ids.iter().take(ends.len()) {
+            self.objects.solver(id)?;
+        }
+        let part = self.objects.target.tolerance();
+        let mut fitted = Vec::new();
+        for g in grids {
+            let fine = 'fit: {
+                if !g.near {
+                    break 'fit false;
+                }
+                let members = connected_rounds(ends, g.at);
+                let rounds = members.iter().all(|&i| {
+                    inputs
+                        .get(i)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|input| !input.chamfer)
+                });
+                if !rounds {
+                    break 'fit false;
+                }
+                let selected: Vec<FilletSolverId> = members
+                    .iter()
+                    .filter_map(|&i| ids.get(i).copied())
+                    .collect();
+                let slots: std::collections::BTreeSet<_> =
+                    selected.iter().map(|id| id.0 as usize).collect();
+                self.objects.fit_rounds(|i| slots.contains(&i));
+                let mut at_part = true;
+                for &id in &selected {
+                    at_part &= self.objects.solver(id)?.base().approx_tol_3d <= part;
+                }
+                at_part
             };
-            if a == b {
-                continue;
-            }
-            let solver = FilletObject::Solver(id);
-            links.entry(a).or_default().push((b, solver, input));
-            links.entry(b).or_default().push((a, solver, input));
+            fitted.push(fine);
         }
-        let mut ranks = BTreeMap::new();
-        // A chain ends at a free end or a branch. Follow only degree-two
-        // vertices, so an unrelated rim meeting the chain is never traced
-        // as part of it. Ignore closed loops and visit each path just once.
-        for (&start, choices) in links.iter().filter(|(_, l)| l.len() != 2) {
-            for &(mut at, solver, first) in choices {
-                let mut path = vec![(solver, first)];
-                let mut prev = start;
-                while let Some([a, b]) = links.get(&at).map(Vec::as_slice) {
-                    let &(to, next, input) = if a.0 == prev { b } else { a };
-                    if path.len() >= ids.len() {
-                        return Err(defect("open round traversal revisited an edge", SM_ERR));
-                    }
-                    path.push((next, input));
-                    prev = at;
-                    at = to;
-                }
-                // The sign of an offset follows the orientation of its
-                // supporting face. Only its magnitude is the ball radius.
-                if start >= at
-                    || path.len() < 3
-                    || path.iter().any(|(_, input)| {
-                        input.chamfer || input.offsets.map(f64::abs) != first.offsets.map(f64::abs)
-                    })
-                {
-                    continue;
-                }
-                // Identify the grid by the support topology even when a
-                // small round has yet to roll past the triangular face.
-                let [_, interior @ .., _] = path.as_slice() else {
-                    continue;
-                };
-                let mut grid = false;
-                for &(_, input) in interior {
-                    if borders_grid(k, self.objects.target, input)? {
-                        grid = true;
-                        break;
-                    }
-                }
-                if !grid {
-                    continue;
-                }
-                let indices = 0..path.len();
-                for ((solver, input), (left, right)) in
-                    path.into_iter().zip(indices.clone().zip(indices.rev()))
-                {
-                    // Depth is independent of which end we walked from.
-                    ranks.insert(
-                        solver,
-                        (start, at, std::cmp::Reverse(left.min(right)), input.edge),
-                    );
-                }
-            }
+        for ((&id, pair), (grid_end, _)) in ids.iter().zip(ends).zip(grid_ends) {
+            let base = self.objects.solver_mut(id)?.base_mut();
+            base.grid_end = grid_end;
+            // `grid_end_of`'s crossing, only where the grid's fit was taken
+            base.trace_across_grid = grids.iter().zip(&fitted).any(|(g, &fine)| {
+                pair.contains(&g.at) && !pair.contains(&g.far) && (!g.near || fine)
+            });
         }
-        if ranks.is_empty() {
-            return Ok(());
-        }
-        let exec = &mut self.executive;
-        // Reorder only the chain slots. Keep every solver handle and
-        // leave branch corner incidences and other picks in place.
-        let mut ordered: Vec<_> = ranks.keys().copied().collect();
-        ordered.sort_by_key(|s| ranks.get(s));
-        let slots = exec.solvers.iter_mut().filter(|s| ranks.contains_key(s));
-        for (slot, solver) in slots.zip(ordered) {
-            *slot = solver;
-        }
-        for entry in exec.vertex_corner_map.values_mut() {
-            if let VertexEntry::SolverEdgeuses(pending) = entry {
-                if pending.len() == 2 {
-                    pending.sort_by_key(|eu| {
-                        exec.edgeuse_solver_map.get(eu).and_then(|s| ranks.get(s))
-                    });
-                }
-            }
-        }
-        if ranks.len() == exec.solvers.len() {
-            exec.filleted_vertices.sort();
+        let settled = grids.iter().zip(&fitted).filter(|(_, fine)| **fine);
+        self.refine_grid_zones(k, settled.map(|(g, _)| g))
+    }
+
+    /// The zones of each near grid of `grids` refined to the part tolerance
+    /// ([`GridZones::refine`]). A grid whose zones cannot be refined keeps
+    /// them; an error is the query's own. No solver's fit changes here: the
+    /// caller fits the rounds sharing each grid's contacts
+    /// ([`Self::settle_grids`]), and no other.
+    ///
+    /// # Errors
+    /// Those of the zone refinement.
+    fn refine_grid_zones<'a>(
+        &mut self,
+        k: &Kernel,
+        grids: impl IntoIterator<Item = &'a GridEnd>,
+    ) -> Result<()> {
+        for g in grids.into_iter().filter(|g| g.near) {
+            self.grid_zones
+                .refine(k, self.objects.target, g.grid, g.shared)?;
         }
         Ok(())
     }
@@ -534,41 +719,26 @@ impl FilletSession<'_> {
         // Adjacent solvers share the contacts. A coarser fit on either
         // side would let insertion identify the two ends of the short rail.
         if let Some(ends) = ends {
+            // Refuse before any solver order, grid end or zone changes.
+            for pair in &ends {
+                grid_end_of(pair, &grids)?;
+            }
             if ids.len() >= 3 {
                 self.order_grid_chains(k, &ids, &ends, &all_inputs)?;
             }
-            for (&id, pair) in ids.iter().zip(&ends) {
-                let base = self.objects.solver_mut(id)?.base_mut();
-                base.grid_end = None;
-                base.trace_across_grid = false;
-                for g in &grids {
-                    if pair.contains(&g.at) {
-                        base.grid_end = Some(g.grid);
-                        base.trace_across_grid |= !pair.contains(&g.far);
-                    }
-                }
-            }
-            for g in grids.iter().filter(|g| g.near) {
-                let members = connected_rounds(&ends, g.at);
-                if members.iter().any(|&i| {
-                    all_inputs
-                        .get(i)
-                        .and_then(Option::as_ref)
-                        .is_none_or(|input| input.chamfer)
-                }) {
-                    continue;
-                }
-                let selected: std::collections::BTreeSet<_> = members
-                    .iter()
-                    .filter_map(|&i| ids.get(i))
-                    .map(|id| id.0 as usize)
-                    .collect();
-                self.objects.fit_rounds(|i| selected.contains(&i));
-                self.grid_zones
-                    .refine(k, self.objects.target, g.grid, g.shared)?;
-            }
+            self.settle_grids(k, &ids, &ends, &all_inputs, &grids)?;
         }
         Ok(())
+    }
+
+    /// `result`, a stage's: where it failed, the zones the grid step refined are given
+    /// back at once ([`GridZones::restore`]), so the caller's body has the zones it had
+    /// before the call whether or not the session is dropped yet.
+    pub(super) fn grid_zones_back_on_error<T>(&mut self, result: Result<T>) -> Result<T> {
+        if result.is_err() {
+            self.grid_zones.restore(self.objects.target);
+        }
+        result
     }
 
     /// Whether the round `i` of a blend of several, of `ends` (each round's edge's vertices,
@@ -1305,11 +1475,12 @@ const LIMIT_BISECTIONS: usize = 40;
 /// over, the ball rolled on both faces beyond together must be carried too, or neither side
 /// rolls. The ball is solved only while a side with a tangent edge may still roll over (none
 /// where neither face has one), a probe that fails finds no rollover ([`probe`]), and the solver
-/// is as before after.
+/// is as before after. A round at a tangent grid takes the construction the grid's geometry
+/// names ([`grid_sides`], [`rollovers_of`]), never the grid's after a failed trial.
 ///
 /// # Errors
 /// [`SolidError::Unported`] and a cancellation from the probes; those of restoring the solver
-/// after a trial.
+/// after a trial; those of [`grid_sides`].
 fn rails_wholly_past(
     k: &Kernel,
     target: &mut Brep,
@@ -1328,6 +1499,54 @@ fn rails_wholly_past(
     let Some(Some(sides)) = probed? else {
         return Ok(none);
     };
+    let at_grid = match ends {
+        Some(ends) if !inputs.chamfer && !onto_edge_only => {
+            grid_sides(k, target, solver, inputs, &sides, ends)?
+        }
+        _ => Vec::new(),
+    };
+    rollovers_of(k, target, solver, inputs, &sides, &at_grid, grids)
+}
+
+/// The rollovers of a round whose sides lie wholly off its faces (`sides`), by the
+/// construction its geometry names before any trial: the grid's ([`grid_rollover`])
+/// where a side at a tangent grid (`at_grid`, [`grid_sides`]) has its Join moved onto the
+/// continuation, with no ordinary trial; otherwise the ordinary trials
+/// ([`ordinary_rollovers`]), after the grids whose Join stays are recorded. A trial that
+/// fails rolls nothing; it never selects the other construction.
+///
+/// # Errors
+/// Those of the constructions' trials.
+fn rollovers_of(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    inputs: &Inputs,
+    sides: &Sides,
+    at_grid: &[GridSide],
+    grids: &mut Vec<GridEnd>,
+) -> Result<[Option<Rollover>; 2]> {
+    if at_grid.iter().any(|g| g.moves) {
+        return grid_rollover(k, target, solver, inputs, sides, at_grid, grids);
+    }
+    grids.extend(at_grid.iter().map(|g| g.end));
+    ordinary_rollovers(k, target, solver, inputs, sides)
+}
+
+/// [`rails_wholly_past`]'s ordinary trials: on each side wholly off its face, the first
+/// candidate whose face beyond carries the ball at every section ([`carried`]); where both
+/// sides roll, the two together, or neither.
+///
+/// # Errors
+/// Those of [`carried`] and of the copies.
+fn ordinary_rollovers(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    inputs: &Inputs,
+    sides: &Sides,
+) -> Result<[Option<Rollover>; 2]> {
+    let none = [None, None];
     // a trial rolling onto an edge runs on a copy: its classifications build edge uses' UV trims
     let mut copy: Option<Brep> = None;
     let mut out = none;
@@ -1345,7 +1564,7 @@ fn rails_wholly_past(
             } else {
                 &mut *target
             };
-            if carried(k, on, solver, inputs, &sides, None, trial)? {
+            if carried(k, on, solver, inputs, sides, None, trial)? {
                 *slot = Some(rollover);
                 break;
             }
@@ -1357,18 +1576,8 @@ fn rails_wholly_past(
         } else {
             &mut *target
         };
-        if !carried(k, on, solver, inputs, &sides, None, out)? {
+        if !carried(k, on, solver, inputs, sides, None, out)? {
             return Ok(none);
-        }
-    }
-    if out.iter().all(Option::is_none) && !inputs.chamfer && !onto_edge_only {
-        if let Some(ends) = ends {
-            if let Some((trial, join)) =
-                grid_rollover(k, target, solver, inputs, &sides, ends, grids)?
-            {
-                solver.base_mut().grid_join = Some(join);
-                return Ok(trial);
-            }
         }
     }
     Ok(out)
@@ -1376,6 +1585,7 @@ fn rails_wholly_past(
 
 /// A round on the triangle runs from `at` to `far`. The round
 /// attached at `at` crosses the other seam.
+#[derive(Clone, Copy)]
 struct GridEnd {
     grid: VertexId,
     at: VertexId,
@@ -1384,30 +1594,72 @@ struct GridEnd {
     shared: bool,
 }
 
+/// The grid at an end of a round's edge `pair`, of `grids`, and whether
+/// the round is the neighbour whose rail crosses that grid's other seam
+/// inside its trace. A solver holds one grid. With a distinct grid at
+/// each end the last one found would win, and the other end would lose
+/// its crossing repair and terminal exemption by pick order. That round
+/// is not built.
+///
+/// # Errors
+/// [`SolverFailure::TangentRolloverUnhandled`] for two distinct grids.
+fn grid_end_of(pair: &[VertexId], grids: &[GridEnd]) -> Result<(Option<VertexId>, bool)> {
+    let mut grid = None;
+    let mut across = false;
+    for g in grids.iter().filter(|g| pair.contains(&g.at)) {
+        if grid.is_some_and(|kept| kept != g.grid) {
+            return Err(SolidError::blend_solver(
+                OP,
+                SolverFailure::TangentRolloverUnhandled,
+            ));
+        }
+        grid = Some(g.grid);
+        across |= !pair.contains(&g.far);
+    }
+    Ok((grid, across))
+}
+
 /// Temporary query zones belong to this session. A failed operation
 /// or preview must give the borrowed body back with its original zones.
+/// Each zone is recorded with the entity it was measured on: a vertex's
+/// point, an edge's ends and interval ([`EdgeIdentity`]).
 #[derive(Debug, Default)]
 pub(super) struct GridZones {
     applied: f64,
-    vertices: Vec<(VertexId, f64)>,
-    edges: Vec<(EdgeId, f64)>,
+    vertices: Vec<(VertexId, Point3, f64)>,
+    edges: Vec<(EdgeId, EdgeIdentity, f64)>,
+}
+
+/// An edge as its zone was measured: its ends, read through its uses, and
+/// its interval. An edit that keeps the id (a split, a rejoin) makes
+/// another edge, which keeps the zone that edit gave it.
+type EdgeIdentity = ((Option<VertexId>, Option<VertexId>), [f64; 2]);
+
+/// The [`EdgeIdentity`] of `e` as it stands.
+fn edge_identity(b: &Brep, e: EdgeId) -> Result<EdgeIdentity> {
+    let ivl = edge::interval(b, e)?;
+    Ok((edge::start_end_vertices(b, e)?, [ivl.min(), ivl.max()]))
 }
 
 impl GridZones {
+    /// Puts each recorded zone back on the entity it was measured on, never
+    /// below a zone a later step raised it to. An entity that is gone or no
+    /// longer the one measured keeps its current zone: an old zone could
+    /// be longer than a piece split off under the same id.
     pub(super) fn restore(&mut self, b: &mut Brep) {
-        let tol = self.applied;
-        for (v, old) in self.vertices.drain(..) {
+        for (v, at, old) in self.vertices.drain(..) {
             if let Ok(rec) = b.vertex_mut(v) {
-                if rec.tolerance == tol {
-                    rec.tolerance = old;
+                if rec.point == at {
+                    rec.tolerance = rec.tolerance.max(old);
                 }
             }
         }
-        for (e, old) in self.edges.drain(..) {
+        for (e, measured, old) in self.edges.drain(..) {
+            if !edge_identity(b, e).is_ok_and(|now| now == measured) {
+                continue;
+            }
             if let Ok(rec) = b.edge_mut(e) {
-                if rec.tolerance == tol {
-                    rec.tolerance = old;
-                }
+                rec.tolerance = rec.tolerance.max(old);
             }
         }
     }
@@ -1420,7 +1672,7 @@ impl GridZones {
             return Ok(());
         }
         self.applied = tol;
-        if vertex::max_gap_3d(k, b, grid, None, Some(tol / 2.))?
+        if vertex::max_gap_3d(k, b, grid, Some(&mut Vec::new()), Some(tol / 2.))?
             .is_none_or(|m| !m.gap.length().is_finite() || m.gap.length() > tol / 2.)
         {
             return Ok(());
@@ -1459,13 +1711,14 @@ impl GridZones {
             }
         }
         if !shared && grid_tol > tol {
-            self.vertices.push((grid, grid_tol));
+            self.vertices
+                .push((grid, vertex::point(b, grid)?, grid_tol));
             vertex::set_tolerance(b, grid, tol, false, false)?;
         }
         for e in edges {
             let old = edge::tolerance(b, e)?;
             if old > tol {
-                self.edges.push((e, old));
+                self.edges.push((e, edge_identity(b, e)?, old));
                 edge::set_tolerance(b, e, tol, false, false)?;
             }
         }
@@ -1567,35 +1820,52 @@ fn grid_contact(
     Ok(Some((d, slope, speed * slope.abs())))
 }
 
+/// A side of a short round at a four-edge tangent grid ([`grid_sides`]): rolled over
+/// `rollover`, its grid's record and its Join on the continuation.
+#[derive(Clone, Copy)]
+struct GridSide {
+    rail: usize,
+    rollover: Rollover,
+    end: GridEnd,
+    join: GridJoin,
+    /// Whether the section at the old Join is the last of the round's (else the first).
+    old_join_last: bool,
+    /// Whether the direction test at the grid ([`grid_contact`]) moves the Join onto the
+    /// continuation.
+    moves: bool,
+}
+
 /// A short round can lose its triangular support entirely. Its side edge
 /// ends at a four-edge grid. On the other side of that grid the adjacent
 /// round changes support partway along its rail. The Join moves to the
 /// continuation of the side edge. The original end section then belongs
 /// to the adjacent round, not to this one.
 ///
-/// Only propose the change when the original rail was wholly off, both
-/// ends are joined and the new face carries a connected span through
-/// the middle from the retained end. The new end must solve on the continuation.
-/// As for every sampled proposal,
-/// the complete trimmed rail is checked by `rolled_rails_on_their_faces`.
-fn grid_rollover(
+/// The sides of the round at such a grid, from the geometry alone: the
+/// original rail wholly off, both ends joined, and the direction test at
+/// the grid saying whether the Join moves. No section is solved here.
+///
+/// # Errors
+/// Those of the topology queries and [`grid_contact`]; a non-finite
+/// offset at the grid.
+fn grid_sides(
     k: &Kernel,
     target: &mut Brep,
-    solver: &mut SolverObject,
+    solver: &SolverObject,
     inputs: &Inputs,
     sides: &Sides,
     ends: &[Vec<VertexId>],
-    grids: &mut Vec<GridEnd>,
-) -> Result<Option<([Option<Rollover>; 2], GridJoin)>> {
+) -> Result<Vec<GridSide>> {
+    let mut out = Vec::new();
     let (Some(a), Some(b)) = edge::start_end_vertices(target, inputs.edge)? else {
-        return Ok(None);
+        return Ok(out);
     };
     if a == b
         || [a, b]
             .iter()
             .any(|v| ends.iter().filter(|pair| pair.contains(v)).count() != 2)
     {
-        return Ok(None);
+        return Ok(out);
     }
     for (rail, (&face, candidates)) in inputs.faces.iter().zip(&sides.candidates).enumerate() {
         if sides.wholly_off.get(rail) != Some(&true)
@@ -1688,48 +1958,75 @@ fn grid_rollover(
                     && distance.abs()
                         <= crate::topology::vertex::tolerance(target, grid)?
                             * slope.abs().min(across.abs()));
-            let end = GridEnd {
-                grid,
-                at,
-                far,
-                near,
-                shared,
-            };
-            if !shared {
-                // On either side of the crossing the rail and seam can be
-                // closer than their combined fit. Resolve the short section
-                // at the part tolerance before tracing the joined rounds.
-                if distance * slope >= 0. {
-                    grids.push(end);
-                    continue;
-                }
-            }
-            let mut trial = [None, None];
-            let Some(slot) = trial.get_mut(rail) else {
-                continue;
-            };
-            *slot = Some(*r);
-            // The moving Join can pass several of the old sections.
-            let span = GridSpan {
+            out.push(GridSide {
                 rail,
-                face: r.face,
-                join_at_start: ![u, v].contains(&a),
-            };
-            if carried(k, target, solver, inputs, sides, Some(span), trial)? {
-                grids.push(end);
-                return Ok(Some((
-                    trial,
-                    GridJoin {
-                        grid,
-                        shared,
-                        from,
-                        to,
-                    },
-                )));
-            }
+                rollover: *r,
+                end: GridEnd {
+                    grid,
+                    at,
+                    far,
+                    near,
+                    shared,
+                },
+                join: GridJoin {
+                    grid,
+                    shared,
+                    from,
+                    to,
+                },
+                old_join_last: [u, v].contains(&a),
+                moves: shared || distance * slope < 0.,
+            });
         }
     }
-    Ok(None)
+    Ok(out)
+}
+
+/// The grid's construction for a round [`grid_sides`] finds with a Join
+/// that moves: proposed on the first such side whose new face carries a
+/// connected span through the middle from the retained end ([`GridSpan`]).
+/// The new end must solve on the continuation. As for every sampled
+/// proposal, the complete trimmed rail is checked by
+/// `rolled_rails_on_their_faces`.
+///
+/// # Errors
+/// Those of [`carried`].
+fn grid_rollover(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    inputs: &Inputs,
+    sides: &Sides,
+    at_grid: &[GridSide],
+    grids: &mut Vec<GridEnd>,
+) -> Result<[Option<Rollover>; 2]> {
+    let none = [None, None];
+    for g in at_grid {
+        if !g.moves {
+            // On either side of the crossing the rail and seam can be
+            // closer than their combined fit. Resolve the short section
+            // at the part tolerance before tracing the joined rounds.
+            grids.push(g.end);
+            continue;
+        }
+        let mut trial = none;
+        let Some(slot) = trial.get_mut(g.rail) else {
+            continue;
+        };
+        *slot = Some(g.rollover);
+        // The moving Join can pass several of the old sections.
+        let span = GridSpan {
+            rail: g.rail,
+            face: g.rollover.face,
+            join_at_start: !g.old_join_last,
+        };
+        if carried(k, target, solver, inputs, sides, Some(span), trial)? {
+            grids.push(g.end);
+            solver.base_mut().grid_join = Some(g.join);
+            return Ok(trial);
+        }
+    }
+    Ok(none)
 }
 
 /// The sides of a round whose ball's contact lies off its face at every section, with each
@@ -2826,8 +3123,17 @@ fn rail_within_face(
 /// At the end of a grid Join the original face can come right up to
 /// the contact. Its shared boundary must be one straight seam ending
 /// at the grid. Separate the entire rail from that line on the side
-/// containing its classified midpoint. All the other boundaries still
-/// take the usual clearance checks.
+/// containing its classified midpoint ([`departs_line`]), and the
+/// original face, as trimmed, from that side of the same plane
+/// ([`support_behind_seam`]): departure from the line says nothing of
+/// a face that bows onto the rail's side. Only a terminal piece may come
+/// within the margin of the plane, from its terminal pole, which
+/// [`departs_line`] holds at the grid: the allowed contact. Every other
+/// pole lies more than the margin on the middle's side and the face
+/// within the seam's zone of the other, and the margin is at least that
+/// zone (the fit is at least the body's tolerance), so no piece without
+/// that contact reaches the face. All the other boundaries still take
+/// the usual clearance checks.
 fn grid_departure(
     target: &Brep,
     ctx: &RailEndCheck<'_>,
@@ -2860,8 +3166,9 @@ fn grid_departure(
     // Relative to the boundary curve itself the rail and boundary
     // contribute one fit error each. No projection onto the other
     // face is involved.
-    let margin = ctx.surface_tol + edge::tolerance(target, seam)?;
-    Ok(departs_line(
+    let seam_tol = edge::tolerance(target, seam)?;
+    let margin = ctx.surface_tol + seam_tol;
+    let departs = departs_line(
         pieces,
         line.line_point(),
         line.line_vector(),
@@ -2873,7 +3180,181 @@ fn grid_departure(
         } else {
             EFF_ZERO
         },
-    ))
+    );
+    if !departs {
+        return Ok(false);
+    }
+    let Some(plane) = SeamPlane::new(line.line_point(), line.line_vector(), middle) else {
+        return Ok(false);
+    };
+    // the face's boundary along the seam lies within the seam's zone of
+    // the line (its tolerance, at least the body's, as `rail_within_face`
+    // takes an edge's zone), which the margin leaves room for
+    support_behind_seam(target, orig, &plane, ctx.tolerance.max(seam_tol))
+}
+
+/// The plane [`departs_line`] separates a rail by: through the seam's line (`origin`, unit
+/// `axis`), square to the middle's offset from it. `side` is the unit normal of the plane
+/// through the line and the middle, so `axis x (p - origin) . side` is a point's signed
+/// distance from the separating plane, positive on the middle's side.
+#[derive(Debug, Clone, Copy)]
+struct SeamPlane {
+    origin: Point3,
+    axis: Vec3,
+    side: Vec3,
+}
+
+impl SeamPlane {
+    /// The separating plane of the line `origin + t direction` and `middle`; `None` where the
+    /// direction, or the middle's offset from the line, is not proved non-zero.
+    fn new(origin: Point3, direction: Vec3, middle: Point3) -> Option<Self> {
+        let axis = crate::geom::certified::unit(direction)?;
+        let side = crate::geom::certified::unit(axis.cross(middle - origin))?;
+        Some(Self { origin, axis, side })
+    }
+
+    /// The signed distance of `p`, as computed (its rounding is the caller's to count).
+    fn distance(&self, p: Point3) -> f64 {
+        self.axis.cross(p - self.origin).dot(self.side)
+    }
+}
+
+/// Whether the original face `face`, as trimmed, lies within `zone` of the far side of
+/// `seam` (its every point at a signed distance at most `zone`). Proved on a plane only
+/// ([`plane_hull_behind_seam`]): the face's parameters lie in the hull of its loops (a region
+/// of a plane lies in the hull of its boundary), each loop in the hull of its trims' points
+/// ([`trim_hull_points`]), and the plane is affine in them. A curved face can bow onto the
+/// rail's side between its trims, and its edges' hull does not hold it: no bound is taken
+/// for it here. A face without a surface or a loop, or with a trim missing or without
+/// certified points, is not proved.
+///
+/// # Errors
+/// Those of the topology lookups.
+fn support_behind_seam(target: &Brep, face: FaceId, seam: &SeamPlane, zone: f64) -> Result<bool> {
+    let Some(surface) = crate::topology::face::p2::surface(target, face)? else {
+        return Ok(false);
+    };
+    let SurfaceKind::Plane(plane) = surface.kind() else {
+        return Ok(false);
+    };
+    let mut uv = Vec::new();
+    for lu in face_p4::upward_loopuses(target, face, false, None)? {
+        for eu in eu1::loopuse_edgeuses(target, lu)? {
+            let Some(points) = eu1::uv_trim_curve(target, eu)?.0.and_then(trim_hull_points) else {
+                return Ok(false);
+            };
+            uv.extend(points);
+        }
+    }
+    Ok(plane_hull_behind_seam(plane, &uv, seam, zone))
+}
+
+/// Points whose convex hull holds the UV trim `trim` over its natural interval (as
+/// [`crate::topology::face::p1::certified_uv_trim_domain`] takes each trim), each with the
+/// error bound of its coordinates: a line's ends
+/// ([`crate::curve::line::Line::segment_over`]), or every control point of the NURB of a
+/// B-spline or of the B-spline a conic evaluates, each weight positive (a rational point
+/// divided by its weight, within `gamma_1` of its larger coordinate). `None` for any other
+/// kind, a conic without its NURB, or a value not finite.
+fn trim_hull_points(trim: &Curve) -> Option<Vec<(Point2, f64)>> {
+    use crate::curve::curve::CurveKind;
+    use crate::nurbs::math::{gamma, NOW};
+    match trim.kind() {
+        CurveKind::Line(line) => {
+            let ends = line.segment_over(&trim.natural_interval())?;
+            return Some(ends.map(|(p, e)| (Point2::new(p.x, p.y), e)).to_vec());
+        }
+        CurveKind::BSpline(_)
+        | CurveKind::Ellipse(_)
+        | CurveKind::Hyperbola(_)
+        | CurveKind::Parabola(_) => {}
+        _ => return None,
+    }
+    let nurb = trim.b_spline_base()?.nurb.as_ref()?;
+    let mut out = Vec::new();
+    for c in nurb.cpts() {
+        let (x, y, e) = if c.w == NOW {
+            (c.x, c.y, 0.0)
+        } else if c.w.is_finite() && c.w > 0.0 {
+            let (x, y) = (c.x / c.w, c.y / c.w);
+            (x, y, gamma(1) * x.abs().max(y.abs()))
+        } else {
+            return None;
+        };
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        out.push((Point2::new(x, y), e));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Whether the image on `plane` (`O + u su X + v sv Y`, as it evaluates) of the hull of `uv`
+/// (each point with the error bound of its coordinates) lies at a signed distance from `seam`
+/// at most `zone`. The distance is affine on the plane, so it is largest at an image of a hull
+/// point. Each image's own rounding and the distance's cost less than `gamma_64` at the scale
+/// of the terms (as [`departs_line`] counts the distance's), and a point's error moves its
+/// image at most that error times the plane's speeds. Where the plane clamps its parameters to
+/// its analytic domain, a point of the hull outside it is evaluated clamped: it moves at most
+/// its distance outside along each parameter, times the speed along it, and that distance is
+/// largest at a hull point. The sum is rounded up. Not proved where a value is not finite or
+/// `uv` is empty.
+fn plane_hull_behind_seam(
+    plane: &crate::surface::plane::Plane,
+    uv: &[(Point2, f64)],
+    seam: &SeamPlane,
+    zone: f64,
+) -> bool {
+    use crate::nurbs::math::gamma;
+    if uv.is_empty() || !zone.is_finite() || zone < 0.0 {
+        return false;
+    }
+    let position = plane.position();
+    let scale = plane.uv_scale();
+    let (o, su, sv) = (
+        position.origin(),
+        position.x_axis() * scale.x,
+        position.y_axis() * scale.y,
+    );
+    let (base, speed_u, speed_v) = (o.length(), su.length(), sv.length());
+    let clamp = plane.evaluation_domain();
+    if !base.is_finite() || !speed_u.is_finite() || !speed_v.is_finite() {
+        return false;
+    }
+    if let Some(domain) = clamp.as_ref() {
+        let (lo, hi) = (domain.min(), domain.max());
+        // the folds below drop a NaN
+        if [lo.x, lo.y, hi.x, hi.y].iter().any(|v| v.is_nan()) {
+            return false;
+        }
+    }
+    let (mut far, mut out_u, mut out_v) = (f64::NEG_INFINITY, 0.0_f64, 0.0_f64);
+    for &(h, err) in uv {
+        if !h.x.is_finite() || !h.y.is_finite() || !err.is_finite() || err < 0.0 {
+            return false;
+        }
+        let p = o + su * h.x + sv * h.y;
+        let terms = 1.0
+            + p.length()
+            + seam.origin.length()
+            + base
+            + speed_u * h.x.abs()
+            + speed_v * h.y.abs();
+        let bound =
+            seam.distance(p) + gamma(64) * terms + err * (speed_u + speed_v) * (1.0 + gamma(64));
+        if !bound.is_finite() {
+            return false;
+        }
+        far = far.max(bound);
+        if let Some(domain) = clamp.as_ref() {
+            let (lo, hi) = (domain.min(), domain.max());
+            out_u = out_u.max((h.x - hi.x).max(lo.x - h.x).max(0.0) + err);
+            out_v = out_v.max((h.y - hi.y).max(lo.y - h.y).max(0.0) + err);
+        }
+    }
+    let moved = (out_u * speed_u + out_v * speed_v) * (1.0 + gamma(64));
+    let reach = crate::geom::certified::next_up(far + moved);
+    reach.is_finite() && reach <= zone
 }
 
 /// A rational Bezier piece with positive weights is in the convex
@@ -2881,6 +3362,14 @@ fn grid_departure(
 /// The test direction comes from the middle, but only the signs of
 /// the whole hull decide. A pole on the grid is allowed only at a
 /// terminal point, never inside a span or between two pieces.
+/// The rail's points within the margin are then at most one arc, ending
+/// at the contact: no other pole is within it, and a piece's distance
+/// less the margin changes sign no more often than its poles' do (the
+/// Bernstein basis diminishes variation). That arc is the contact's own
+/// approach, about the margin over the sine of its angle to the seam
+/// long, so no length bounds it; its points behind the plane lie within
+/// `end_zone` of the grid. Each pole is read once, so the proof costs no
+/// more than making the pieces, whatever their count, and needs no budget.
 fn departs_line(
     pieces: &[RailPiece],
     origin: Point3,
@@ -2890,12 +3379,8 @@ fn departs_line(
     margin: f64,
     end_zone: f64,
 ) -> bool {
-    use crate::geom::certified::unit;
     use crate::nurbs::math::gamma;
-    let Some(axis) = unit(direction) else {
-        return false;
-    };
-    let Some(side) = unit(axis.cross(middle - origin)) else {
+    let Some(seam) = SeamPlane::new(origin, direction, middle) else {
         return false;
     };
     if pieces.is_empty() || !margin.is_finite() || margin < 0. {
@@ -2918,7 +3403,7 @@ fn departs_line(
             // two unit vectors, subtraction, cross and dot products
             // cost less than gamma(64) at the coordinates' scale.
             let error = 2. * piece.err * (1. + p.length()) / (w - piece.err) + gamma(64) * scale;
-            let d = axis.cross(p - origin).dot(side);
+            let d = seam.distance(p);
             if !error.is_finite() || !d.is_finite() {
                 return false;
             }
@@ -3731,6 +4216,8 @@ fn coaxial_ellipse_distance_lower_bound(a: &Curve, b: &Curve) -> Option<f64> {
 mod tests {
     use super::*;
     use crate::surface::surface::SurfaceKind;
+    use std::cmp::Reverse;
+    use std::collections::BTreeMap;
 
     #[test]
     fn a_grid_join_can_move_past_sections_but_cannot_hide_a_hole() {
@@ -3967,6 +4454,48 @@ mod tests {
         assert!(first(1.0).distance(first(-1.0)) < 1e-9);
     }
 
+    /// Rounds 0-1 and 2-3 lie on triangles with grids 10 and 11 and
+    /// move their Joins at 1 and 2. The middle round 1-2 would need both
+    /// grids. It is refused in either pick order, and the rounds on the
+    /// triangles keep their own grid. One grid found from both seams of
+    /// its triangle is still kept, as before.
+    #[test]
+    fn a_round_between_two_grids_is_refused_in_either_order() {
+        let v = VertexId::from_index;
+        let end = |grid, at, far| GridEnd {
+            grid: v(grid),
+            at: v(at),
+            far: v(far),
+            near: false,
+            shared: false,
+        };
+        let middle = [v(1), v(2)];
+        let refused = Some(&BlendFailure::Solver(
+            SolverFailure::TangentRolloverUnhandled,
+        ));
+        let mut grids = vec![end(10, 1, 0), end(11, 2, 3)];
+        for _ in 0..2 {
+            let err = grid_end_of(&middle, &grids).unwrap_err();
+            assert_eq!(err.blend_failure(), refused);
+            assert_eq!(
+                grid_end_of(&[v(0), v(1)], &grids).unwrap(),
+                (Some(v(10)), false)
+            );
+            assert_eq!(
+                grid_end_of(&[v(2), v(3)], &grids).unwrap(),
+                (Some(v(11)), false)
+            );
+            grids.reverse();
+        }
+        let one = [end(10, 1, 0), end(10, 0, 1)];
+        assert_eq!(grid_end_of(&middle, &one).unwrap(), (Some(v(10)), true));
+        assert_eq!(
+            grid_end_of(&[v(0), v(1)], &one).unwrap(),
+            (Some(v(10)), false)
+        );
+        assert_eq!(grid_end_of(&[v(5), v(6)], &one).unwrap(), (None, false));
+    }
+
     #[test]
     fn a_disjoint_pick_does_not_change_the_grid_component() {
         let ends = [vec![2, 3], vec![7, 8], vec![1, 2], vec![3, 4]];
@@ -3975,11 +4504,518 @@ mod tests {
         assert_eq!(connected_rounds(&ends, 7), [1]);
     }
 
+    /// #46: a chain picked farthest first was rescanned once per member
+    /// (about 1,001,000 pair reads for 1000 edges). Each pick is now read
+    /// at most twice, and the members come back in selection order.
+    #[test]
+    fn connected_rounds_reads_each_pick_at_most_twice() {
+        use std::cell::Cell;
+        struct Counted<'a>([usize; 2], &'a Cell<usize>);
+        impl AsRef<[usize]> for Counted<'_> {
+            fn as_ref(&self) -> &[usize] {
+                self.1.set(self.1.get() + 1);
+                &self.0
+            }
+        }
+        let n = 1000;
+        let reads = Cell::new(0);
+        let forward: Vec<_> = (0..n).map(|i| Counted([i, i + 1], &reads)).collect();
+        let mut reverse: Vec<_> = (0..n).rev().map(|i| Counted([i, i + 1], &reads)).collect();
+        reverse.push(Counted([2 * n, 2 * n + 1], &reads));
+        let chain: Vec<usize> = (0..n).collect();
+        for at in [0, n] {
+            for picks in [&reverse, &forward] {
+                reads.set(0);
+                assert_eq!(connected_rounds(picks, at), chain);
+                assert!(reads.get() <= 4 * picks.len(), "{} reads", reads.get());
+            }
+        }
+        assert_eq!(connected_rounds(&reverse, 2 * n), [n]);
+    }
+
+    /// A synthetic pick: its solver and edge number, its section, and its
+    /// edge's vertices.
+    type Pick = (u32, Option<bool>, &'static [u32]);
+    const ROUND: Option<bool> = Some(false);
+    const CHAMFER: Option<bool> = Some(true);
+    /// A variable round: it has no roll-over inputs.
+    const VARIABLE: Option<bool> = None;
+
+    /// The chain ranks of `picks` (rounds of radius 1), the edges in `grid`
+    /// bordering a tangent grid.
+    #[allow(clippy::type_complexity)]
+    fn rank_picks(
+        picks: &[Pick],
+        grid: &[u32],
+    ) -> (
+        Vec<FilletSolverId>,
+        Vec<Vec<VertexId>>,
+        BTreeMap<FilletObject, ChainRank>,
+    ) {
+        let ids: Vec<_> = picks.iter().map(|&(id, ..)| FilletSolverId(id)).collect();
+        let ends: Vec<Vec<_>> = picks
+            .iter()
+            .map(|&(.., at)| at.iter().map(|&v| VertexId::from_index(v)).collect())
+            .collect();
+        let inputs: Vec<_> = picks
+            .iter()
+            .map(|&(id, section, _)| {
+                section.map(|chamfer| Inputs {
+                    edge: EdgeId::from_index(id),
+                    faces: [FaceId::from_index(0), FaceId::from_index(1)],
+                    offsets: [1., -1.],
+                    tangency: 1e-3,
+                    chamfer,
+                })
+            })
+            .collect();
+        let borders = |i: &Inputs| Ok(grid.contains(&i.edge.index()));
+        let ranks = chain_ranks(&ids, &ends, &inputs, borders).unwrap();
+        (ids, ends, ranks)
+    }
+
+    /// `picks` loaded as `LoadFilletSolver` loads them (a vertex's corner
+    /// where it is first met), then put in trace order: the solver slots,
+    /// and each corner's vertex with the solvers of its pending edge uses.
+    #[allow(clippy::type_complexity)]
+    fn trace_order(
+        picks: &[Pick],
+        grid: &[u32],
+    ) -> (
+        Vec<FilletObject>,
+        Vec<(Option<FilletObject>, Vec<FilletObject>)>,
+    ) {
+        let (ids, ends, ranks) = rank_picks(picks, grid);
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 1., 1., 1.).unwrap();
+        let mut session = FilletSession::new(&mut k, &mut b).unwrap();
+        let exec = &mut session.executive;
+        let vertex = |v| {
+            Some(FilletObject::Topology(
+                FilletBody::Target,
+                EntityRef::Vertex(v),
+            ))
+        };
+        for (&id, pair) in ids.iter().zip(&ends) {
+            let solver = FilletObject::Solver(id);
+            exec.solvers.push(solver);
+            for (rail, &v) in (0..).zip(pair) {
+                let eu = crate::topology::EdgeuseId::from_index(2 * id.0 + rail);
+                let eu = FilletObject::Topology(FilletBody::Target, EntityRef::Edgeuse(eu));
+                exec.edgeuse_solver_map.insert(eu, solver);
+                let corner = vertex(v);
+                if !exec.filleted_vertices.contains(&corner) {
+                    exec.filleted_vertices.push(corner);
+                }
+                let fresh = VertexEntry::SolverEdgeuses(Vec::new());
+                if let VertexEntry::SolverEdgeuses(pending) =
+                    exec.vertex_corner_map.entry(corner).or_insert(fresh)
+                {
+                    pending.push(eu);
+                }
+            }
+        }
+        order_executive(exec, &ids, &ends, &ranks);
+        let owner = |eu: &FilletObject| exec.edgeuse_solver_map[eu];
+        let mut corners = Vec::new();
+        for &at in &exec.filleted_vertices {
+            let Some(VertexEntry::SolverEdgeuses(pending)) = exec.vertex_corner_map.get(&at) else {
+                panic!("no pending corner at {at:?}");
+            };
+            corners.push((at, pending.iter().map(owner).collect()));
+        }
+        (exec.solvers.clone(), corners)
+    }
+
+    /// #42: a disjoint chamfer in the selection leaves a grid chain in the
+    /// trace order it has without the chamfer. The middle round goes first,
+    /// the chain's corners keep their order and edge-use order, and the
+    /// chamfer keeps its slot and its corners' slots. Control: a chamfer
+    /// that meets the chain is a branch there, and nothing is ranked.
+    #[test]
+    fn a_disjoint_chamfer_leaves_a_grid_chain_in_trace_order() {
+        let s = |i| FilletObject::Solver(FilletSolverId(i));
+        let v = |i| {
+            let at = EntityRef::Vertex(VertexId::from_index(i));
+            Some(FilletObject::Topology(FilletBody::Target, at))
+        };
+        // A terminal round first; round 2 is the middle one.
+        let chain: [Pick; 3] = [
+            (0, ROUND, &[3, 4]),
+            (1, ROUND, &[1, 2]),
+            (2, ROUND, &[2, 3]),
+        ];
+        let [a, b, c] = chain;
+        let disjoint: Pick = (9, CHAMFER, &[7, 8]);
+        let meeting: Pick = (9, CHAMFER, &[2, 9]);
+        let (alone, corners) = trace_order(&chain, &[2]);
+        assert_eq!(alone, [s(2), s(0), s(1)]);
+        let (with, with_corners) = trace_order(&[a, disjoint, b, c], &[2]);
+        assert_eq!(with, [s(2), s(9), s(0), s(1)]);
+        let order: Vec<_> = with_corners.iter().map(|&(at, _)| at).collect();
+        assert_eq!(order, [v(1), v(2), v(7), v(8), v(3), v(4)]);
+        let chain_corners: Vec<_> = with_corners
+            .into_iter()
+            .filter(|(_, pending)| !pending.contains(&s(9)))
+            .collect();
+        assert_eq!(chain_corners, corners);
+        let (branched, _) = trace_order(&[a, meeting, b, c], &[2]);
+        assert_eq!(branched, [s(0), s(9), s(1), s(2)]);
+    }
+
+    /// #43: a variable round (no inputs) meeting a chain's middle vertex
+    /// is a branch there, as a constant round or a chamfer is, and so is a
+    /// closed rim through that vertex: the walk stops at it and each side
+    /// is ranked on its own. Control: the circular chain alone is one walk,
+    /// ranked from its interior out.
+    #[test]
+    fn a_variable_rim_ends_a_grid_chain_walk() {
+        let chain: [Pick; 6] = [
+            (0, ROUND, &[1, 2]),
+            (1, ROUND, &[2, 3]),
+            (2, ROUND, &[3, 4]),
+            (3, ROUND, &[4, 5]),
+            (4, ROUND, &[5, 6]),
+            (5, ROUND, &[6, 7]),
+        ];
+        let ranks = |rim: Option<Pick>| {
+            let picks: Vec<_> = chain.iter().copied().chain(rim).collect();
+            rank_picks(&picks, &[1, 4])
+                .2
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        let s = |i| FilletObject::Solver(FilletSolverId(i));
+        let r = |from, to, depth, i| {
+            let rank = (VertexId::from_index(from), VertexId::from_index(to));
+            (
+                s(i),
+                (rank.0, rank.1, Reverse(depth), EdgeId::from_index(i)),
+            )
+        };
+        let whole = [r(1, 7, 0, 0), r(1, 7, 1, 1), r(1, 7, 2, 2)];
+        let whole = [whole, [r(1, 7, 2, 3), r(1, 7, 1, 4), r(1, 7, 0, 5)]].concat();
+        assert_eq!(ranks(None), whole);
+        let split = [r(1, 4, 0, 0), r(1, 4, 1, 1), r(1, 4, 0, 2)];
+        let split = [split, [r(4, 7, 0, 3), r(4, 7, 1, 4), r(4, 7, 0, 5)]].concat();
+        let rims: [Pick; 4] = [
+            (6, VARIABLE, &[4, 9]),
+            (6, ROUND, &[4, 9]),
+            (6, CHAMFER, &[4, 9]),
+            (6, VARIABLE, &[4]),
+        ];
+        for rim in rims {
+            assert_eq!(ranks(Some(rim)), split, "{rim:?}");
+        }
+    }
+
+    /// The origin of the 10 mm box of [`settled`].
+    const ORIGIN: [f64; 3] = [0.; 3];
+
+    /// The edges `picks` of a 10 mm box (each by its end points, with its
+    /// section) blended at 1 in one session, every solver fitted at ten
+    /// times the part tolerance, and a near grid settled whose round is
+    /// the first pick, which runs from the origin. The part tolerance, and
+    /// each pick's fit, trace budget and grid mark.
+    fn settled(
+        picks: &[([f64; 3], [f64; 3], FilletSurfaceGeneratorType)],
+    ) -> (f64, Vec<(f64, f64, bool)>) {
+        let (tol, states, _) = settled_zone(picks);
+        (tol, states)
+    }
+
+    /// [`settled`], the grid's zone raised to twice the part tolerance
+    /// before the session, and that zone after the grid is settled.
+    fn settled_zone(
+        picks: &[([f64; 3], [f64; 3], FilletSurfaceGeneratorType)],
+    ) -> (f64, Vec<(f64, f64, bool)>, f64) {
+        settled_with(picks, |_, _| {})
+    }
+
+    /// [`settled_zone`], `edit` given the session's solvers and each
+    /// pick's solver, in pick order, once every fit is ten times the
+    /// part tolerance and before the grid is settled.
+    fn settled_with(
+        picks: &[([f64; 3], [f64; 3], FilletSurfaceGeneratorType)],
+        edit: impl FnOnce(&mut SessionObjects<'_>, &[FilletSolverId]),
+    ) -> (f64, Vec<(f64, f64, bool)>, f64) {
+        use crate::topology::vertex;
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 10., 10., 10.)
+            .unwrap();
+        let tol = b.tolerance();
+        let at = |b: &Brep, p: [f64; 3]| {
+            let p = Vec3::new(p[0], p[1], p[2]);
+            for e in b.edges().ids() {
+                for v in edge::vertices(b, e, None).unwrap().into_iter().flatten() {
+                    if vertex::point(b, v).unwrap().distance(p) < 1e-9 {
+                        return v;
+                    }
+                }
+            }
+            panic!("no vertex at {p:?}");
+        };
+        let edge_of = |b: &Brep, p: [f64; 3], q: [f64; 3]| {
+            let ends = [Some(at(b, p)), Some(at(b, q))];
+            let joins = |e: &EdgeId| {
+                let on = edge::vertices(b, *e, None).unwrap();
+                ends.iter().all(|v| on.contains(v))
+            };
+            b.edges().ids().find(joins).unwrap()
+        };
+        let edges: Vec<_> = picks.iter().map(|&(p, q, _)| edge_of(&b, p, q)).collect();
+        let grid = at(&b, [10., 10., 0.]);
+        vertex::set_tolerance(&mut b, grid, 2. * tol, false, false).unwrap();
+        let near = GridEnd {
+            grid,
+            at: at(&b, ORIGIN),
+            far: at(&b, picks[0].1),
+            near: true,
+            shared: false,
+        };
+        let sections: Vec<_> = picks.iter().map(|p| p.2).collect();
+        let sizes = vec![1.; picks.len()];
+        let mut session = FilletSession::new(&mut k, &mut b).unwrap();
+        session
+            .prepare_per_edge_constant_radius(&mut k, &edges, &sizes, &sections, 1, 1.)
+            .unwrap();
+        let ids: Vec<_> = session
+            .executive
+            .solvers
+            .iter()
+            .map(|s| match *s {
+                FilletObject::Solver(id) => id,
+                _ => panic!("{s:?} is not a solver"),
+            })
+            .collect();
+        let inputs: Vec<_> = ids
+            .iter()
+            .map(|&id| session.rollover_inputs(id).unwrap())
+            .collect();
+        let ends = session.rounds_ends(&ids).unwrap().unwrap();
+        for &id in &ids {
+            let base = session.objects.solver_mut(id).unwrap().base_mut();
+            base.approx_tol_3d = 10. * tol;
+        }
+        let solver_of = |e: &EdgeId| {
+            let on = |i: &Option<Inputs>| i.as_ref().is_some_and(|i| i.edge == *e);
+            ids[inputs.iter().position(on).unwrap()]
+        };
+        let picked: Vec<_> = edges.iter().map(solver_of).collect();
+        edit(&mut session.objects, &picked);
+        let result = session.settle_grids(&k, &ids, &ends, &inputs, &[near]);
+        result.unwrap();
+        let state = |e: &EdgeId| {
+            let id = solver_of(e);
+            let base = session.objects.solver(id).unwrap().base();
+            (
+                base.approx_tol_3d,
+                base.trace_tol(),
+                base.grid_end.is_some(),
+            )
+        };
+        let states = edges.iter().map(state).collect();
+        (
+            tol,
+            states,
+            vertex::tolerance(session.target(), grid).unwrap(),
+        )
+    }
+
+    /// #44: a near grid fits at the part tolerance exactly the rounds that
+    /// share its contacts, those connected to it. A disjoint chamfer does
+    /// not stop that fit, and a disjoint round keeps its own fit. Control:
+    /// without a disjoint pick the connected rounds settle the same way.
+    #[test]
+    fn a_near_grid_fits_only_the_rounds_sharing_its_contacts() {
+        use FilletSurfaceGeneratorType::{Circular, Linear};
+        // A and B meet at the origin; C and D meet neither them nor each other.
+        let a = (ORIGIN, [10., 0., 0.], Circular);
+        let b = (ORIGIN, [0., 10., 0.], Circular);
+        let c = ([0., 0., 10.], [10., 0., 10.], Linear);
+        let d = ([0., 10., 10.], [10., 10., 10.], Circular);
+        let (tol, alone) = settled(&[a, b]);
+        let fits = |states: &[(f64, f64, bool)]| states.iter().map(|s| s.0).collect::<Vec<_>>();
+        assert_eq!(fits(&alone), [tol, tol]);
+        for other in [c, d] {
+            let (_, with) = settled(&[a, b, other]);
+            assert_eq!(fits(&with), [tol, tol, 10. * tol], "{:?}", other.2);
+            assert_eq!(with[..2], alone[..]);
+        }
+    }
+
+    /// #45: a near grid whose connected selection holds a chamfer is not
+    /// fitted, and the chamfer meeting the grid round keeps its trace
+    /// budget (`c3_trace_start` reads `trace_tol`) at its own fit, though
+    /// it keeps its grid mark. Control: a round there is fitted at the part
+    /// tolerance and traces at a quarter of it.
+    #[test]
+    fn an_unfitted_near_grid_leaves_its_neighbour_s_trace_budget() {
+        use FilletSurfaceGeneratorType::{Circular, Linear};
+        let a = (ORIGIN, [10., 0., 0.], Circular);
+        let (tol, mixed) = settled(&[a, (ORIGIN, [0., 10., 0.], Linear)]);
+        let coarse = 10. * tol;
+        assert_eq!(mixed, [(coarse, coarse, true), (coarse, coarse, true)]);
+        let (_, rounds) = settled(&[a, (ORIGIN, [0., 10., 0.], Circular)]);
+        let quarter = FilletSolver::grid_contact_tol(tol);
+        assert_eq!(rounds, [(tol, tol, true), (tol, quarter, true)]);
+    }
+
+    /// A near grid's zones are refined together with the fit of the rounds
+    /// sharing its contacts, never alone: zones refined below the fit of
+    /// the rails that meet there leave their ends apart. A disjoint
+    /// chamfer, which keeps the whole blend's fit
+    /// (`creation_fit_at_part_tolerance`) from every solver, stops
+    /// neither. Control: a chamfer meeting the grid's round stops both.
+    #[test]
+    fn a_near_grid_refines_its_zones_only_with_its_fit() {
+        use FilletSurfaceGeneratorType::{Circular, Linear};
+        let a = (ORIGIN, [10., 0., 0.], Circular);
+        let b = (ORIGIN, [0., 10., 0.], Circular);
+        let disjoint = ([0., 0., 10.], [10., 0., 10.], Linear);
+        let (tol, rounds, zone) = settled_zone(&[a, b]);
+        assert_eq!((rounds[0].0, rounds[1].0, zone), (tol, tol, tol));
+        let (_, with, zone) = settled_zone(&[a, b, disjoint]);
+        let fits = (with[0].0, with[1].0, with[2].0);
+        assert_eq!((fits, zone), ((tol, tol, 10. * tol), tol));
+        let (_, mixed, zone) = settled_zone(&[a, (ORIGIN, [0., 10., 0.], Linear)]);
+        let coarse = 10. * tol;
+        assert_eq!((mixed[0].0, mixed[1].0, zone), (coarse, coarse, 2. * tol));
+    }
+
+    /// A near grid's zones are refined, and its neighbour traces at a
+    /// quarter of its fit, only once every round sharing its contacts is
+    /// at the part tolerance, whatever the fit answers. The fit declines a
+    /// circular round carrying a chamfer's definition (a chamfer given a
+    /// circular generator by `set_solver_generator`), whose inputs are a
+    /// round's; it answers `true` with a round's fit left unset (NaN).
+    /// Both keep the zone and the budget. Control: a selection already at
+    /// the part tolerance, which the fit answers `false`, is refined, and
+    /// a disjoint chamfer left coarse stops neither.
+    #[test]
+    fn a_declined_near_grid_fit_keeps_its_zones_and_its_neighbour_s_budget() {
+        use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
+        use FilletSurfaceGeneratorType::{Circular, Linear};
+        let a = (ORIGIN, [10., 0., 0.], Circular);
+        let b = (ORIGIN, [0., 10., 0.], Circular);
+        let disjoint = ([0., 0., 10.], [10., 0., 10.], Linear);
+        let size = ChamferSize::Distances([1.; 2]);
+        let chamfer = ChamferDefinition::new(size, std::f64::consts::FRAC_PI_2).unwrap();
+        let (tol, declined, zone) = settled_with(&[a, b, disjoint], |objects, picked| {
+            objects.solver_mut(picked[1]).unwrap().base_mut().chamfer = Some(chamfer);
+        });
+        let (coarse, apart) = ((10. * tol, 10. * tol, true), (10. * tol, 10. * tol, false));
+        assert_eq!((declined, zone), (vec![coarse, coarse, apart], 2. * tol));
+        let (_, unset, zone) = settled_with(&[a, b], |objects, picked| {
+            objects
+                .solver_mut(picked[1])
+                .unwrap()
+                .base_mut()
+                .approx_tol_3d = f64::NAN;
+        });
+        assert_eq!(
+            (unset[0], unset[1].2, zone),
+            ((tol, tol, true), true, 2. * tol)
+        );
+        assert!(unset[1].0.is_nan() && unset[1].1.is_nan());
+        let (_, fine, zone) = settled_with(&[a, b, disjoint], |objects, picked| {
+            for &id in &picked[..2] {
+                objects.solver_mut(id).unwrap().base_mut().approx_tol_3d = tol;
+            }
+        });
+        let quarter = FilletSolver::grid_contact_tol(tol);
+        let fitted = vec![(tol, tol, true), (tol, quarter, true), apart];
+        assert_eq!((fine, zone), (fitted, tol));
+    }
+
+    /// A grid step that fails changes no round's fit, grid mark or trace
+    /// budget, and no zone: a round between two grids is refused
+    /// ([`grid_end_of`]), and so is a neighbour of the near grid's round
+    /// whose solver the session no longer holds, which the fit skips and
+    /// whose read-back would fail only after the round beside it is
+    /// fitted. Control: with that solver back, the grid fits and marks
+    /// both rounds and refines its zone.
+    #[test]
+    fn a_failed_grid_step_changes_no_fit_mark_or_zone() {
+        use crate::topology::vertex;
+        let mut k = Kernel::default();
+        let (mut b, e, grid, far, tol) = loose_grid(&mut k, 0.);
+        let at_grid = vertex::edges(&b, grid, None).unwrap();
+        let beside = at_grid.into_iter().find(|&x| x != e).unwrap();
+        let mut session = FilletSession::new(&mut k, &mut b).unwrap();
+        let circular = [FilletSurfaceGeneratorType::Circular; 2];
+        session
+            .prepare_per_edge_constant_radius(&mut k, &[e, beside], &[1.; 2], &circular, 1, 1.)
+            .unwrap();
+        let ids: Vec<_> = session
+            .executive
+            .solvers
+            .iter()
+            .map(|s| match *s {
+                FilletObject::Solver(id) => id,
+                _ => panic!("{s:?} is not a solver"),
+            })
+            .collect();
+        let inputs: Vec<_> = ids
+            .iter()
+            .map(|&id| session.rollover_inputs(id).unwrap())
+            .collect();
+        let ends = session.rounds_ends(&ids).unwrap().unwrap();
+        for &id in &ids {
+            let base = session.objects.solver_mut(id).unwrap().base_mut();
+            base.approx_tol_3d = 10. * tol;
+        }
+        let solver_of = |e: EdgeId| {
+            let on = |i: &Option<Inputs>| i.as_ref().is_some_and(|i| i.edge == e);
+            ids[inputs.iter().position(on).unwrap()]
+        };
+        let (round, lost) = (solver_of(e), solver_of(beside));
+        let state = |s: &FilletSession<'_>, id: FilletSolverId| {
+            let base = s.objects.solver(id).unwrap().base();
+            (base.approx_tol_3d, base.grid_end, base.trace_across_grid)
+        };
+        let before = (state(&session, round), state(&session, lost));
+        let zones_before = zones(session.target());
+        let near = near_grid(grid, far);
+        let other = GridEnd {
+            grid: far,
+            at: far,
+            far: grid,
+            near: false,
+            shared: false,
+        };
+        let err = session
+            .settle_grids(&k, &ids, &ends, &inputs, &[near, other])
+            .unwrap_err();
+        let refused = BlendFailure::Solver(SolverFailure::TangentRolloverUnhandled);
+        assert_eq!(err.blend_failure(), Some(&refused));
+        assert_eq!((state(&session, round), state(&session, lost)), before);
+        assert_eq!(zones(session.target()), zones_before);
+        let slot = session.objects.solvers[lost.0 as usize].take();
+        let err = session
+            .settle_grids(&k, &ids, &ends, &inputs, &[near])
+            .unwrap_err();
+        let SolidError::InvalidInput { reason, .. } = &err else {
+            panic!("{err:?}");
+        };
+        assert!(reason.contains("not live"), "{reason}");
+        assert_eq!(state(&session, round), before.0);
+        assert_eq!(zones(session.target()), zones_before);
+        session.objects.solvers[lost.0 as usize] = slot;
+        session
+            .settle_grids(&k, &ids, &ends, &inputs, &[near])
+            .unwrap();
+        let fitted = ((tol, Some(grid), false), (tol, Some(grid), true));
+        assert_eq!((state(&session, round), state(&session, lost)), fitted);
+        assert_eq!(vertex::tolerance(session.target(), grid).unwrap(), tol);
+    }
+
     #[test]
     fn grid_refinement_checks_the_far_end_before_changing_any_zone() {
         use crate::topology::vertex;
         let mut k = Kernel::default();
-        for move_far in [false, true] {
+        for (move_far, move_grid) in [(false, false), (true, false), (false, true)] {
             let mut b =
                 crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 10., 10., 10.)
                     .unwrap();
@@ -3990,6 +5026,10 @@ mod tests {
             let tol = b.tolerance();
             edge::set_tolerance(&mut b, e, 2. * tol, false, false).unwrap();
             vertex::set_tolerance(&mut b, far, 2. * tol, false, false).unwrap();
+            if move_grid {
+                // A gap can fit the old zones yet rule out refinement.
+                b.vertex_mut(grid).unwrap().point += Vec3::X * (0.75 * tol);
+            }
             if move_far {
                 // Both old zones cover this gap together. After a
                 // reduction to part tolerance they would leave a gap.
@@ -4002,10 +5042,513 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 edge::tolerance(session.target(), e).unwrap(),
-                if move_far { 2. * tol } else { tol }
+                if move_far || move_grid { 2. * tol } else { tol }
             );
             drop(session);
             assert_eq!(edge::tolerance(&b, e).unwrap(), 2. * tol);
+        }
+    }
+
+    /// Every edge's zone, then every vertex's zone, of a body.
+    type Zones = (Vec<(EdgeId, f64)>, Vec<(VertexId, f64)>);
+
+    /// Every edge's and every vertex's zone of `b`.
+    fn zones(b: &Brep) -> Zones {
+        use crate::topology::vertex;
+        (
+            b.edges()
+                .ids()
+                .map(|e| (e, edge::tolerance(b, e).unwrap()))
+                .collect(),
+            b.vertices()
+                .ids()
+                .map(|v| (v, vertex::tolerance(b, v).unwrap()))
+                .collect(),
+        )
+    }
+
+    /// A 10 mm box, its first edge `e` from `grid` to `far`, with `e` and `grid` at
+    /// twice the part tolerance `T` and `grid` moved `grid_gap` times `T` along x.
+    fn loose_grid(k: &mut Kernel, grid_gap: f64) -> (Brep, EdgeId, VertexId, VertexId, f64) {
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::vertex;
+        let mut b = create_box(k, Vec3::ZERO, 10., 10., 10.).unwrap();
+        let e = b.edges().ids().next().unwrap();
+        let (Some(grid), Some(far)) = edge::start_end_vertices(&b, e).unwrap() else {
+            panic!("box edge without ends");
+        };
+        let tol = b.tolerance();
+        edge::set_tolerance(&mut b, e, 2. * tol, false, false).unwrap();
+        vertex::set_tolerance(&mut b, grid, 2. * tol, false, false).unwrap();
+        b.vertex_mut(grid).unwrap().point += Vec3::X * (grid_gap * tol);
+        (b, e, grid, far, tol)
+    }
+
+    /// The near grid at `grid`, not shared, of a round from `grid` to `far`.
+    fn near_grid(grid: VertexId, far: VertexId) -> GridEnd {
+        GridEnd {
+            grid,
+            at: grid,
+            far,
+            near: true,
+            shared: false,
+        }
+    }
+
+    /// `e`'s line replaced by ten C0 cubic spans on the same ends and interval, all on
+    /// the line but the second, whose inner poles are moved `d` and `-d` square to `e`:
+    /// it leaves the line by `3 d s (1 - s)(1 - 2 s)`, at most `d sqrt(3) / 6 = peak`,
+    /// and meets it at its ends and middle, where a B-spline edge's gap is sampled.
+    fn bump(k: &Kernel, b: &mut Brep, e: EdgeId, peak: f64) {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        const SPANS: u32 = 10;
+        let ivl = edge::interval(b, e).unwrap();
+        let line = edge::curve(b, e).unwrap().unwrap();
+        let p0 = line.evaluate_point(k, ivl.min()).unwrap();
+        let along = line.evaluate_point(k, ivl.max()).unwrap() - p0;
+        let side = if along.x == 0. { Vec3::X } else { Vec3::Y };
+        let d = 2. * 3_f64.sqrt() * peak;
+        let pw = (0..=3 * SPANS)
+            .map(|i| {
+                let mut p = p0 + along * (f64::from(i) / f64::from(3 * SPANS));
+                if i == 4 {
+                    p += side * d;
+                } else if i == 5 {
+                    p += side * -d;
+                }
+                CPoint::new(p.x, p.y, p.z, NOW)
+            })
+            .collect();
+        let mut knots = vec![ivl.min(); 4];
+        for j in 1..SPANS {
+            knots.extend([ivl.evaluate(f64::from(j) / f64::from(SPANS)); 3]);
+        }
+        knots.extend([ivl.max(); 4]);
+        let nurb = NlCurve::new(pw, 3, knots).unwrap();
+        let spline = BSplineCurve::from_nurb(nurb, 3, false);
+        b.edge_mut(e).unwrap().curve = Some(Curve::from(spline));
+    }
+
+    /// A grid gap of 0.75 T fits the grid's 2 T zone but rules out refining it. The
+    /// grid step of `create_corners` returns `Ok` with both zones as they were and none
+    /// recorded, so the corners go on.
+    #[test]
+    fn a_grid_gap_above_half_the_part_tolerance_keeps_both_zones() {
+        use crate::topology::vertex;
+        let mut k = Kernel::default();
+        let (mut b, e, grid, far, tol) = loose_grid(&mut k, 0.75);
+        let before = zones(&b);
+        let grids = [near_grid(grid, far)];
+        let mut session = FilletSession::new(&mut k, &mut b).unwrap();
+        session.refine_grid_zones(&k, &grids).unwrap();
+        assert_eq!(zones(session.target()), before);
+        assert!(session.grid_zones.vertices.is_empty());
+        assert!(session.grid_zones.edges.is_empty());
+        drop(session);
+        assert_eq!(zones(&b), before);
+        assert_eq!(edge::tolerance(&b, e).unwrap(), 2. * tol);
+        assert_eq!(vertex::tolerance(&b, grid).unwrap(), 2. * tol);
+    }
+
+    /// A grid gap of 0.4 T passes the gap check and reaches the incident edges: the
+    /// zones of the grid and of its edges above the part tolerance are refined, and no
+    /// other zone. The session's drop gives them back.
+    #[test]
+    fn a_grid_gap_within_half_the_part_tolerance_refines_only_the_grid_s_zones() {
+        use crate::topology::vertex;
+        let mut k = Kernel::default();
+        let (mut b, _, grid, far, tol) = loose_grid(&mut k, 0.4);
+        let before = zones(&b);
+        let at_grid = vertex::edges(&b, grid, None).unwrap();
+        let mut refined = before.clone();
+        for (e, t) in &mut refined.0 {
+            if at_grid.contains(e) {
+                *t = t.min(tol);
+            }
+        }
+        for (v, t) in &mut refined.1 {
+            if *v == grid {
+                *t = tol;
+            }
+        }
+        assert_ne!(refined, before);
+        let grids = [near_grid(grid, far)];
+        let mut session = FilletSession::new(&mut k, &mut b).unwrap();
+        session.refine_grid_zones(&k, &grids).unwrap();
+        assert_eq!(zones(session.target()), refined);
+        drop(session);
+        assert_eq!(zones(&b), before);
+    }
+
+    /// An error of the grid step (here a grid that is gone) is returned, not taken for a
+    /// grid it cannot refine, and the zones refined before it come back on drop.
+    #[test]
+    fn a_failed_grid_step_returns_its_error_and_gives_every_zone_back() {
+        let mut k = Kernel::default();
+        let (mut b, _, grid, far, _) = loose_grid(&mut k, 0.);
+        let before = zones(&b);
+        let gone = VertexId::from_index(u32::MAX);
+        let grids = [near_grid(grid, far), near_grid(gone, far)];
+        let mut session = FilletSession::new(&mut k, &mut b).unwrap();
+        let error = session.refine_grid_zones(&k, &grids).unwrap_err();
+        assert!(matches!(error, SolidError::NotFound { .. }), "{error:?}");
+        assert_ne!(zones(session.target()), before);
+        drop(session);
+        assert_eq!(zones(&b), before);
+    }
+
+    /// A spline edge that meets the grid exactly and lies on its faces at each point the
+    /// edge/face gap is sampled at, but leaves them by 1.5 T between two: the sampled gap
+    /// fits the part tolerance and the enclosed one does not, so the edge and the grid
+    /// keep their zones. The same edge leaving them by 0.5 T is refined.
+    #[test]
+    fn a_gap_between_the_gap_samples_keeps_the_edge_s_zone() {
+        use crate::topology::vertex;
+        for (peak, refined) in [(1.5, false), (0.5, true)] {
+            let mut k = Kernel::default();
+            let (mut b, e, grid, far, tol) = loose_grid(&mut k, 0.);
+            bump(&k, &mut b, e, peak * tol);
+            let gaps = edge::max_up_dim_gap_3d(&k, &mut b, e, false, None).unwrap();
+            let sampled = gaps.max.unwrap().length();
+            assert!(sampled <= tol, "{peak}: sampled {sampled:e}");
+            let grids = [near_grid(grid, far)];
+            let mut session = FilletSession::new(&mut k, &mut b).unwrap();
+            session.refine_grid_zones(&k, &grids).unwrap();
+            let zone = if refined { tol } else { 2. * tol };
+            let target = session.target();
+            assert_eq!(edge::tolerance(target, e).unwrap(), zone, "{peak}");
+            assert_eq!(vertex::tolerance(target, grid).unwrap(), zone, "{peak}");
+        }
+    }
+
+    /// The far end 0.5 T from the far vertex fits the part tolerance plus that vertex's
+    /// 2 T zone, so the edge is refined (at 3.5 T it is not:
+    /// `grid_refinement_checks_the_far_end_before_changing_any_zone`).
+    #[test]
+    fn a_far_end_within_the_refined_sum_lets_the_edge_be_refined() {
+        use crate::topology::vertex;
+        let mut k = Kernel::default();
+        let (mut b, e, grid, far, tol) = loose_grid(&mut k, 0.);
+        vertex::set_tolerance(&mut b, far, 2. * tol, false, false).unwrap();
+        b.vertex_mut(far).unwrap().point += Vec3::X * (0.5 * tol);
+        let grids = [near_grid(grid, far)];
+        let mut session = FilletSession::new(&mut k, &mut b).unwrap();
+        session.refine_grid_zones(&k, &grids).unwrap();
+        assert_eq!(edge::tolerance(session.target(), e).unwrap(), tol);
+        assert_eq!(vertex::tolerance(session.target(), far).unwrap(), 2. * tol);
+    }
+
+    /// A session that fails after the refinement gives back the zones from before it
+    /// over a later raise below them (an edge refined from 4 T to T, then raised to 2 T
+    /// as insertion raises an edge it fits, is 4 T again), and keeps a raise above them.
+    #[test]
+    fn a_failed_session_gives_the_old_zones_back_over_later_raises() {
+        use crate::topology::vertex;
+        let mut k = Kernel::default();
+        let (mut b, e, grid, far, tol) = loose_grid(&mut k, 0.);
+        edge::set_tolerance(&mut b, e, 4. * tol, false, false).unwrap();
+        let grids = [near_grid(grid, far)];
+        let mut session = FilletSession::new(&mut k, &mut b).unwrap();
+        session.refine_grid_zones(&k, &grids).unwrap();
+        assert_eq!(edge::tolerance(session.target(), e).unwrap(), tol);
+        assert_eq!(vertex::tolerance(session.target(), grid).unwrap(), tol);
+        edge::set_tolerance(session.objects.target, e, 2. * tol, true, false).unwrap();
+        vertex::set_tolerance(session.objects.target, grid, 3. * tol, true, false).unwrap();
+        drop(session);
+        assert_eq!(edge::tolerance(&b, e).unwrap(), 4. * tol);
+        assert_eq!(vertex::tolerance(&b, grid).unwrap(), 3. * tol);
+    }
+
+    /// An edge split under its recorded id is another edge: the 6 mm zone it had before
+    /// the refinement is longer than the 5 mm piece, which keeps the zone the split gave
+    /// it. A grid vertex moved under its id keeps its zone too.
+    #[test]
+    fn a_failed_session_gives_no_old_zone_to_an_entity_replaced_under_its_id() {
+        use crate::heal::stitch::p1::make_vertex_split_edge;
+        use crate::topology::vertex;
+        let mut k = Kernel::default();
+        let (mut b, e, grid, far, tol) = loose_grid(&mut k, 0.);
+        edge::set_tolerance(&mut b, e, 6., false, false).unwrap();
+        let grids = [near_grid(grid, far)];
+        let mut session = FilletSession::new(&mut k, &mut b).unwrap();
+        session.refine_grid_zones(&k, &grids).unwrap();
+        let middle = edge::interval(session.target(), e).unwrap().evaluate(0.5);
+        session.objects.target.set_editing_enabled(true);
+        make_vertex_split_edge(&mut k, session.objects.target, e, middle).unwrap();
+        session.objects.target.vertex_mut(grid).unwrap().point += Vec3::X * (0.25 * tol);
+        drop(session);
+        assert_eq!(edge::tolerance(&b, e).unwrap(), tol);
+        assert_eq!(vertex::tolerance(&b, grid).unwrap(), tol);
+    }
+
+    /// The edge of box `b` with no vertex on a face of `e`: a round there leaves `e`,
+    /// its ends and the edges at them as they are.
+    fn across(b: &Brep, e: EdgeId) -> EdgeId {
+        let near: Vec<VertexId> = edge::faces(b, e, None)
+            .unwrap()
+            .into_iter()
+            .flat_map(|f| face_vertices(b, f).unwrap())
+            .collect();
+        b.edges()
+            .ids()
+            .find(|&o| {
+                edge::vertices(b, o, None)
+                    .unwrap()
+                    .into_iter()
+                    .flatten()
+                    .all(|v| !near.contains(&v))
+            })
+            .unwrap()
+    }
+
+    /// A session on `b` with a round of radius 1 prepared on `e`, and its solver.
+    fn round_on<'b>(
+        k: &mut Kernel,
+        b: &'b mut Brep,
+        e: EdgeId,
+    ) -> (FilletSession<'b>, FilletSolverId) {
+        let mut session = FilletSession::new(k, b).unwrap();
+        session
+            .prepare_constant_radius_edges(k, &[e], 1., 1, 1, 1.)
+            .unwrap();
+        let id = session
+            .executive
+            .solvers
+            .iter()
+            .find_map(|o| match o {
+                FilletObject::Solver(id) => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        (session, id)
+    }
+
+    /// A filleting cancelled after the corners and the grid step gives the zones that
+    /// step refined back at once: every edge's and vertex's zone is the one from before
+    /// the session after the error, and after the drop. Control: not cancelled, the
+    /// build keeps the refined zones.
+    #[test]
+    fn a_failed_filleting_gives_the_refined_zones_back_before_the_drop() {
+        use crate::kernel::CancelToken;
+        use crate::topology::vertex;
+        for cancel in [true, false] {
+            let mut k = Kernel::default();
+            let (mut b, e, grid, _, tol) = loose_grid(&mut k, 0.);
+            let before = zones(&b);
+            let round = across(&b, e);
+            let (mut session, _) = round_on(&mut k, &mut b, round);
+            session.create_corners(&k, None).unwrap();
+            session
+                .grid_zones
+                .refine(&k, session.objects.target, grid, false)
+                .unwrap();
+            assert_eq!(edge::tolerance(session.target(), e).unwrap(), tol);
+            let token = CancelToken::new();
+            if cancel {
+                token.cancel();
+            }
+            k.cancel = Some(token);
+            let built = session.do_filleting(&mut k, None);
+            if cancel {
+                let error = built.unwrap_err();
+                assert!(error.is_cancelled(), "{error:?}");
+                assert_eq!(zones(session.target()), before);
+            } else {
+                built.unwrap();
+            }
+            drop(session);
+            if cancel {
+                assert_eq!(zones(&b), before);
+            } else {
+                assert_eq!(edge::tolerance(&b, e).unwrap(), tol);
+                assert_eq!(vertex::tolerance(&b, grid).unwrap(), tol);
+            }
+        }
+    }
+
+    /// A preview on a session, cancelled, gives the refined zones back before the drop.
+    #[test]
+    fn a_failed_preview_gives_the_refined_zones_back_before_the_drop() {
+        use crate::kernel::CancelToken;
+        let mut k = Kernel::default();
+        let (mut b, e, grid, _, _) = loose_grid(&mut k, 0.);
+        let before = zones(&b);
+        let round = across(&b, e);
+        let (mut session, _) = round_on(&mut k, &mut b, round);
+        session
+            .grid_zones
+            .refine(&k, session.objects.target, grid, false)
+            .unwrap();
+        assert_ne!(zones(session.target()), before);
+        let token = CancelToken::new();
+        token.cancel();
+        k.cancel = Some(token);
+        let error = session.preview_fillet_surfaces(&mut k).unwrap_err();
+        assert!(error.is_cancelled(), "{error:?}");
+        assert_eq!(zones(session.target()), before);
+        drop(session);
+        assert_eq!(zones(&b), before);
+    }
+
+    /// An edge of the round's first face other than its own, and the face across it.
+    fn far_edge(target: &Brep, inputs: &Inputs) -> (EdgeId, FaceId) {
+        let face = inputs.faces[0];
+        let e = face_p4::edges(target, face, None, false, None)
+            .unwrap()
+            .into_iter()
+            .find(|&e| e != inputs.edge)
+            .unwrap();
+        let beyond = edge::faces(target, e, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| f != face)
+            .unwrap();
+        (e, beyond)
+    }
+
+    /// The round's first side wholly off its face at its edge's ends and middle, with
+    /// `candidate` its one way to roll.
+    fn first_side_off(target: &Brep, inputs: &Inputs, candidate: Rollover) -> Sides {
+        let curve = edge::evaluation_curve(target, inputs.edge)
+            .unwrap()
+            .unwrap();
+        let ivl = edge::interval(target, inputs.edge).unwrap();
+        Sides {
+            curve,
+            ts: vec![ivl.min(), ivl.evaluate(0.5), ivl.max()],
+            candidates: [vec![candidate], Vec::new()],
+            wholly_off: [true, false],
+            onto_edge_only: false,
+            onto: [false, false],
+        }
+    }
+
+    /// No side at a tangent grid, and the one ordinary trial errs (its face beyond is
+    /// gone): nothing rolls, no grid is recorded and the solver gets no Join, so the
+    /// round is left unrolled for the refusal after its trace. Control: with its face
+    /// beyond there the trial is made (its sections poll the kernel), and still no grid.
+    #[test]
+    fn a_failed_ordinary_trial_does_not_select_the_grid_construction() {
+        use crate::kernel::CancelToken;
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 10., 10., 10.)
+            .unwrap();
+        let e = b.edges().ids().next().unwrap();
+        let (mut session, id) = round_on(&mut k, &mut b, e);
+        let inputs = session.rollover_inputs(id).unwrap().unwrap();
+        let objects = &mut session.objects;
+        let target = &mut *objects.target;
+        let (far, beyond) = far_edge(target, &inputs);
+        let solver = objects
+            .solvers
+            .get_mut(id.0 as usize)
+            .and_then(Option::as_mut)
+            .unwrap();
+        let rolled_before = solver.base().rolled_faces;
+        for (face, errs) in [(FaceId::from_index(u32::MAX), true), (beyond, false)] {
+            let token = CancelToken::after_polls(u64::MAX);
+            k.cancel = Some(token.clone());
+            let candidate = Rollover {
+                edge: far,
+                face,
+                opposite_normals: false,
+                prismatic_beyond: false,
+                onto_edge: false,
+            };
+            let sides = first_side_off(target, &inputs, candidate);
+            let mut grids = Vec::new();
+            let rolled = rollovers_of(&k, target, solver, &inputs, &sides, &[], &mut grids);
+            if errs {
+                assert_eq!(rolled.unwrap(), [None, None]);
+            } else {
+                assert!(
+                    token.polls().unwrap() > 0,
+                    "the ordinary trial was not made"
+                );
+                rolled.unwrap();
+            }
+            assert!(grids.is_empty());
+            assert!(solver.base().grid_join.is_none());
+            assert_eq!(solver.base().rolled_faces, rolled_before);
+        }
+    }
+
+    /// A side at a tangent grid whose Join moves selects the grid's construction alone:
+    /// the ordinary candidate, whose trial solves sections (the control above), is not
+    /// tried (the kernel is never polled), the grid's trial (its face beyond gone)
+    /// fails, and nothing is rolled, recorded or joined. Control: a grid whose Join
+    /// stays is recorded and the ordinary trial is made.
+    #[test]
+    fn a_grid_whose_join_moves_selects_the_grid_construction_without_ordinary_trials() {
+        use crate::kernel::CancelToken;
+        use crate::topology::EdgeuseId;
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 10., 10., 10.)
+            .unwrap();
+        let e = b.edges().ids().next().unwrap();
+        let (mut session, id) = round_on(&mut k, &mut b, e);
+        let inputs = session.rollover_inputs(id).unwrap().unwrap();
+        let objects = &mut session.objects;
+        let target = &mut *objects.target;
+        let (far, beyond) = far_edge(target, &inputs);
+        let (Some(at), Some(grid)) = edge::start_end_vertices(target, inputs.edge).unwrap() else {
+            panic!("round edge without ends");
+        };
+        let solver = objects
+            .solvers
+            .get_mut(id.0 as usize)
+            .and_then(Option::as_mut)
+            .unwrap();
+        let candidate = Rollover {
+            edge: far,
+            face: beyond,
+            opposite_normals: false,
+            prismatic_beyond: false,
+            onto_edge: false,
+        };
+        let sides = first_side_off(target, &inputs, candidate);
+        for moves in [true, false] {
+            let token = CancelToken::after_polls(u64::MAX);
+            k.cancel = Some(token.clone());
+            let side = GridSide {
+                rail: 0,
+                rollover: Rollover {
+                    face: FaceId::from_index(u32::MAX),
+                    ..candidate
+                },
+                end: GridEnd {
+                    grid,
+                    at,
+                    far: grid,
+                    near: true,
+                    shared: false,
+                },
+                join: GridJoin {
+                    grid,
+                    shared: false,
+                    from: EdgeuseId::from_index(0),
+                    to: EdgeuseId::from_index(1),
+                },
+                old_join_last: true,
+                moves,
+            };
+            let mut grids = Vec::new();
+            let rolled = rollovers_of(&k, target, solver, &inputs, &sides, &[side], &mut grids);
+            assert!(solver.base().grid_join.is_none());
+            if moves {
+                assert_eq!(rolled.unwrap(), [None, None]);
+                assert_eq!(token.polls(), Some(0), "an ordinary trial was made");
+                assert!(grids.is_empty());
+            } else {
+                rolled.unwrap();
+                assert!(
+                    token.polls().unwrap() > 0,
+                    "the ordinary trial was not made"
+                );
+                assert_eq!(grids.len(), 1);
+            }
         }
     }
 
@@ -4167,5 +5710,405 @@ mod tests {
             coaxial_ellipse_distance_lower_bound(&shifted, &seam).unwrap(),
             0.0
         );
+    }
+
+    /// The plane z = 0, unit scales, over [-10, 10]^2.
+    fn floor_plane() -> crate::surface::plane::Plane {
+        crate::surface::plane::Plane::new(
+            Point3::new(0., 0., 0.),
+            Vec3::X,
+            Vec3::Y,
+            crate::math::Vec2::new(1., 1.),
+            &Extent2d::from_bounds(-10., -10., 10., 10.),
+        )
+    }
+
+    /// The exact straight rail piece from `a` to `b`.
+    fn segment(a: Point3, b: Point3) -> RailPiece {
+        RailPiece {
+            h: vec![[a.x, a.y, a.z, 1.], [b.x, b.y, b.z, 1.]],
+            err: 0.,
+            depth: 0,
+        }
+    }
+
+    /// The triangular wall (0, 0), (1, 0), (0, 1) on z = 0, its seam along x from the origin.
+    /// A rail standing through the wall at (0.3, 0.6) departs the seam (0.6 across it), which
+    /// alone was accepted, but the wall lies on the rail's side of the separating plane y = 0:
+    /// refused. The control, a rail on the wall's continuation across the seam, has the wall
+    /// behind the plane with only the seam on it: proved.
+    #[test]
+    fn a_rail_departing_the_seam_through_the_original_wall_is_refused() {
+        let wall = floor_plane();
+        let tri = [(0., 0.), (1., 0.), (0., 1.)].map(|(u, v)| (Point2::new(u, v), 0.));
+        let origin = Point3::new(0., 0., 0.);
+        let check = |a: Point3, b: Point3| {
+            let middle = (a + b) * 0.5;
+            let departs = departs_line(
+                &[segment(a, b)],
+                origin,
+                Vec3::X,
+                middle,
+                origin,
+                0.01,
+                EFF_ZERO,
+            );
+            let seam = SeamPlane::new(origin, Vec3::X, middle).unwrap();
+            (departs, plane_hull_behind_seam(&wall, &tri, &seam, 1e-6))
+        };
+        let through = check(Point3::new(0.3, 0.6, 0.05), Point3::new(0.3, 0.6, -0.05));
+        assert_eq!(through, (true, false));
+        let beyond = check(Point3::new(0.2, -0.5, 0.), Point3::new(0.8, -0.3, 0.));
+        assert_eq!(beyond, (true, true));
+    }
+
+    /// The hull of the wall's trims bounds it, not their box: a triangle whose seam is its
+    /// hypotenuse, diagonal in its parameters, is proved behind the seam, while its box's far
+    /// corner lies a whole leg's height past it. A wall in the separating plane itself (the
+    /// middle straight above the seam) lies on it: within a zone above the rounding, not
+    /// within none. No point, a NaN or a zone not finite proves nothing.
+    #[test]
+    fn the_original_wall_is_bounded_by_the_hull_of_its_trims() {
+        let wall = floor_plane();
+        let at = |pts: &[(f64, f64)]| -> Vec<(Point2, f64)> {
+            pts.iter().map(|&(u, v)| (Point2::new(u, v), 0.)).collect()
+        };
+        let (corner, along) = (Point3::new(2., 0., 0.), Vec3::new(-1., 1., 0.));
+        let hypotenuse = SeamPlane::new(corner, along, Point3::new(2., 2., 0.)).unwrap();
+        let tri = at(&[(2., 0.), (0., 2.), (0., 0.)]);
+        assert!(plane_hull_behind_seam(&wall, &tri, &hypotenuse, 1e-6));
+        let boxed = at(&[(0., 0.), (2., 0.), (2., 2.), (0., 2.)]);
+        assert!(!plane_hull_behind_seam(&wall, &boxed, &hypotenuse, 1e-6));
+        let (origin, up) = (Point3::new(0., 0., 0.), Point3::new(0.5, 0., 1.));
+        let above = SeamPlane::new(origin, Vec3::X, up).unwrap();
+        let tri = at(&[(0., 0.), (1., 0.), (0., 1.)]);
+        assert!(plane_hull_behind_seam(&wall, &tri, &above, 1e-6));
+        assert!(!plane_hull_behind_seam(&wall, &tri, &above, 0.));
+        assert!(!plane_hull_behind_seam(&wall, &[], &above, 1e-6));
+        let nan = at(&[(0., 0.), (f64::NAN, 0.)]);
+        assert!(!plane_hull_behind_seam(&wall, &nan, &above, 1e-6));
+        assert!(!plane_hull_behind_seam(&wall, &tri, &above, f64::NAN));
+    }
+
+    /// The face of `b` all of whose vertices have coordinate `axis` (0 x, 1 y, 2 z) at `value`.
+    fn face_at(b: &Brep, axis: usize, value: f64) -> FaceId {
+        b.faces()
+            .ids()
+            .find(|&f| {
+                face_vertices(b, f).unwrap().iter().all(|&v| {
+                    let p = crate::topology::vertex::point(b, v).unwrap();
+                    ([p.x, p.y, p.z][axis] - value).abs() <= 1e-9
+                })
+            })
+            .unwrap()
+    }
+
+    /// A box's top T as the face rolled onto and its front F as the original face, their edge
+    /// the seam and the grid at its start, F's trims made as `rail_within_face` makes them
+    /// before the grid's proof (`trimmed_box`). A rail on T departs the seam with F in the
+    /// separating plane (its middle on T), and one above T with F behind it: both proved. A
+    /// rail standing through F halfway down departs the seam as well (`departs_line` alone
+    /// accepted it), but F lies on its side: refused, so F takes the usual clearance checks
+    /// in `rail_within_face`, which refuse the original face. A curved support, a cylinder's
+    /// side bowing onto the rail's side of the plane through its seam line, is never proved.
+    #[test]
+    fn a_grid_departure_holds_the_original_face_behind_the_seam() {
+        use crate::primitive::api_primitives::{create_box, create_cylinder};
+        use crate::topology::face::p2 as fp2;
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Vec3::ZERO, 10., 10., 10.).unwrap();
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for f in b.faces().ids().collect::<Vec<_>>() {
+            for v in face_vertices(&b, f).unwrap() {
+                let p = crate::topology::vertex::point(&b, v).unwrap();
+                for (i, c) in [p.x, p.y, p.z].into_iter().enumerate() {
+                    lo[i] = lo[i].min(c);
+                    hi[i] = hi[i].max(c);
+                }
+            }
+        }
+        let (top, front) = (face_at(&b, 2, hi[2]), face_at(&b, 1, lo[1]));
+        let seam = face_p4::edges(&b, top, None, false, None)
+            .unwrap()
+            .into_iter()
+            .find(|&e| edge::faces(&b, e, None).unwrap().contains(&front))
+            .unwrap();
+        let grid = edge::start_end_vertices(&b, seam).unwrap().0.unwrap();
+        let uses = edge::edgeuses(&b, seam, None, None).unwrap();
+        trimmed_box(&k, &mut b, front).unwrap();
+        let tol = b.tolerance();
+        let margin = tol + edge::tolerance(&b, seam).unwrap();
+        let surface = fp2::surface(&b, top).unwrap().unwrap();
+        let domain = fp2::uv_domain(&b, top).unwrap();
+        let curve = edge::curve(&b, seam).unwrap().unwrap();
+        let crate::curve::curve::CurveKind::Line(line) = curve.kind() else {
+            panic!("a box's edge is a line");
+        };
+        let ctx = RailEndCheck {
+            rail: seam,
+            face: top,
+            orig_face: Some(front),
+            surface,
+            face_domain: &domain,
+            domain: &domain,
+            curve,
+            lo: 0.,
+            hi: 1.,
+            surface_tol: tol,
+            tolerance: tol,
+            gap: 3. * tol,
+        };
+        let join = GridJoin {
+            grid,
+            shared: false,
+            from: uses[0],
+            to: uses[1],
+        };
+        let corner = crate::topology::vertex::point(&b, grid).unwrap();
+        let (x, y, z) = (lo[0], lo[1], hi[2]);
+        let (w, d, h) = (hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
+        // (whether `departs_line` alone accepts the rail, whether the grid's proof does)
+        let proofs = |a: Point3, c: Point3| {
+            let middle = (a + c) * 0.5;
+            let pieces = [segment(a, c)];
+            let alone = departs_line(
+                &pieces,
+                line.line_point(),
+                line.line_vector(),
+                middle,
+                corner,
+                margin,
+                EFF_ZERO,
+            );
+            let proved = grid_departure(&b, &ctx, join, middle, &pieces).unwrap();
+            (alone, proved)
+        };
+        let on_top = proofs(
+            Point3::new(x + 0.2 * w, y + 0.1 * d, z),
+            Point3::new(x + 0.8 * w, y + 0.4 * d, z),
+        );
+        assert_eq!(on_top, (true, true));
+        let above = proofs(
+            Point3::new(x + 0.2 * w, y + 0.1 * d, z + 0.1 * h),
+            Point3::new(x + 0.8 * w, y + 0.4 * d, z + 0.1 * h),
+        );
+        assert_eq!(above, (true, true));
+        let through = proofs(
+            Point3::new(x + 0.5 * w, y + 0.1 * d, z - 0.5 * h),
+            Point3::new(x + 0.5 * w, y - 0.1 * d, z - 0.5 * h),
+        );
+        assert_eq!(through, (true, false));
+        let cylinder = create_cylinder(&mut k, Point3::new(0., 0., 0.), 5., 10.).unwrap();
+        let side = cylinder
+            .faces()
+            .ids()
+            .find(|&f| {
+                matches!(
+                    fp2::surface(&cylinder, f).unwrap().unwrap().kind(),
+                    SurfaceKind::Cone(_)
+                )
+            })
+            .unwrap();
+        let (on_seam, off_seam) = (Point3::new(5., 0., 0.), Point3::new(5., 1., 5.));
+        let bowing = SeamPlane::new(on_seam, Vec3::Z, off_seam).unwrap();
+        assert!(!support_behind_seam(&cylinder, side, &bowing, cylinder.tolerance()).unwrap());
+    }
+
+    /// The exact unit-weight rail through `points`, a segment between each two.
+    fn polyline(points: &[Point3]) -> Vec<RailPiece> {
+        points.windows(2).map(|p| segment(p[0], p[1])).collect()
+    }
+
+    /// The box of `a_grid_departure_holds_the_original_face_behind_the_seam`, F's trims made:
+    /// its top T the face rolled onto, its front F the original face, their edge the seam with
+    /// the grid at its start. `along` runs down the seam from the grid, `inward` into T square
+    /// to it; `margin` is the fit (the part's tolerance) and the seam's tolerance.
+    struct TopSeam {
+        b: Brep,
+        top: FaceId,
+        front: FaceId,
+        seam: EdgeId,
+        grid: VertexId,
+        corner: Point3,
+        along: Vec3,
+        inward: Vec3,
+        margin: f64,
+    }
+
+    fn top_seam() -> TopSeam {
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::vertex;
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Vec3::ZERO, 10., 10., 10.).unwrap();
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for v in b.vertices().ids() {
+            let p = vertex::point(&b, v).unwrap();
+            for (i, c) in [p.x, p.y, p.z].into_iter().enumerate() {
+                lo[i] = lo[i].min(c);
+                hi[i] = hi[i].max(c);
+            }
+        }
+        let (top, front) = (face_at(&b, 2, hi[2]), face_at(&b, 1, lo[1]));
+        let seam = face_p4::edges(&b, top, None, false, None)
+            .unwrap()
+            .into_iter()
+            .find(|&e| edge::faces(&b, e, None).unwrap().contains(&front))
+            .unwrap();
+        let (Some(grid), Some(far)) = edge::start_end_vertices(&b, seam).unwrap() else {
+            panic!("a box's edge has two ends");
+        };
+        trimmed_box(&k, &mut b, front).unwrap();
+        let corner = vertex::point(&b, grid).unwrap();
+        let run = vertex::point(&b, far).unwrap() - corner;
+        let margin = b.tolerance() + edge::tolerance(&b, seam).unwrap();
+        TopSeam {
+            b,
+            top,
+            front,
+            seam,
+            grid,
+            corner,
+            along: run * (1. / run.length()),
+            inward: Vec3::Y,
+            margin,
+        }
+    }
+
+    /// (whether [`departs_line`] alone accepts the rail through `rail`, whether
+    /// [`grid_departure`] does) on `s`, the plane through `middle`, the join `shared` or not.
+    fn top_departs(s: &TopSeam, shared: bool, rail: &[Point3], middle: Point3) -> (bool, bool) {
+        use crate::topology::face::p2 as fp2;
+        let tol = s.b.tolerance();
+        let surface = fp2::surface(&s.b, s.top).unwrap().unwrap();
+        let domain = fp2::uv_domain(&s.b, s.top).unwrap();
+        let curve = edge::curve(&s.b, s.seam).unwrap().unwrap();
+        let crate::curve::curve::CurveKind::Line(line) = curve.kind() else {
+            panic!("a box's edge is a line");
+        };
+        let ctx = RailEndCheck {
+            rail: s.seam,
+            face: s.top,
+            orig_face: Some(s.front),
+            surface,
+            face_domain: &domain,
+            domain: &domain,
+            curve,
+            lo: 0.,
+            hi: 1.,
+            surface_tol: tol,
+            tolerance: tol,
+            gap: 3. * tol,
+        };
+        let uses = edge::edgeuses(&s.b, s.seam, None, None).unwrap();
+        let join = GridJoin {
+            grid: s.grid,
+            shared,
+            from: uses[0],
+            to: uses[1],
+        };
+        let pieces = polyline(rail);
+        let zone = if shared { tol } else { EFF_ZERO };
+        let (origin, axis) = (line.line_point(), line.line_vector());
+        let alone = departs_line(&pieces, origin, axis, middle, s.corner, s.margin, zone);
+        let proved = grid_departure(&s.b, &ctx, join, middle, &pieces).unwrap();
+        (alone, proved)
+    }
+
+    /// Review item 19, control (the near miss is not a defect): the only one the proof admits
+    /// is the contact's own approach. A leg on T from the grid, 8 mm down the seam and out to
+    /// four margins, is within the margin of the plane for its first 2 mm, as any contact
+    /// approaching at that angle is. It departs, F in the plane, from a contact on the grid (a
+    /// shared join) or half a margin inside T (either join), run either way. A bound on that
+    /// arc, such as the margin and the zone, would refuse every sharper approach.
+    #[test]
+    fn a_sharp_contact_s_approach_within_the_margin_departs() {
+        let s = top_seam();
+        let at = |run: f64, off: f64| s.corner + s.along * run + s.inward * off;
+        let far = at(8., 4. * s.margin);
+        let check = |shared: bool, points: [Point3; 2]| {
+            top_departs(&s, shared, &points, (points[0] + points[1]) * 0.5)
+        };
+        // 1 mm from the grid the leg is half a margin from the plane
+        let plane = SeamPlane::new(s.corner, s.along, at(4., 2. * s.margin)).unwrap();
+        let near = at(1., 0.5 * s.margin);
+        assert!(plane.distance(near) < s.margin);
+        assert!(near.distance(s.corner) > s.margin + s.b.tolerance());
+        assert_eq!(check(true, [s.corner, far]), (true, true));
+        assert_eq!(check(true, [far, s.corner]), (true, true));
+        let inside = at(0., 0.5 * s.margin);
+        for shared in [false, true] {
+            assert_eq!(check(shared, [inside, far]), (true, true));
+            assert_eq!(check(shared, [far, inside]), (true, true));
+        }
+    }
+
+    /// Review item 19, failure side: a near miss that is not the contact's approach is
+    /// refused, by the proof alone and through the caller, for either join: the rail back
+    /// within the margin at its far end 8 mm down the seam (a second contact), a pole within
+    /// it between two pieces 4 mm down, and a far end within it with no contact at the grid.
+    /// The control leaves the same contact square to the seam. [`rail_within_face`] then takes
+    /// F's usual clearance, which never passes the original face.
+    #[test]
+    fn a_near_miss_away_from_the_contact_s_approach_is_refused() {
+        let s = top_seam();
+        let at = |run: f64, off: f64| s.corner + s.along * run + s.inward * off;
+        let (contact, middle, close) = (at(0., 0.5 * s.margin), at(4., 2.), 0.5 * s.margin);
+        let check =
+            |points: &[Point3]| [false, true].map(|shared| top_departs(&s, shared, points, middle));
+        assert_eq!(check(&[contact, at(4., 2.), at(8., 2.)]), [(true, true); 2]);
+        let refused = [(false, false); 2];
+        assert_eq!(check(&[contact, at(4., 2.), at(8., close)]), refused);
+        assert_eq!(check(&[contact, at(4., close), at(8., 2.)]), refused);
+        assert_eq!(check(&[at(0., 2.), at(4., 2.), at(8., close)]), refused);
+    }
+
+    /// Review item 19 against an original wall tilted toward the terminal leg: a sharp leg on
+    /// the floor beyond the seam (along x), within the margin 0.01 of the plane for its first
+    /// 0.2, departs. The wall upright over the seam lies in the plane and is held, and so is
+    /// one leaning away; one leaning 1e-3 toward the leg is refused, wherever the leg runs.
+    #[test]
+    fn a_wall_tilted_toward_the_terminal_leg_is_refused() {
+        let origin = Point3::new(0., 0., 0.);
+        let (end, middle) = (Point3::new(0.8, 0.04, 0.), Point3::new(0.4, 0.02, 0.));
+        let leg = [segment(origin, end)];
+        let departs = departs_line(&leg, origin, Vec3::X, middle, origin, 0.01, EFF_ZERO);
+        assert!(departs);
+        let seam = SeamPlane::new(origin, Vec3::X, middle).unwrap();
+        let tri = [(0., 0.), (1., 0.), (0., 1.)].map(|(u, v)| (Point2::new(u, v), 0.));
+        let held = |lean: f64| {
+            let wall = crate::surface::plane::Plane::new(
+                origin,
+                Vec3::X,
+                Vec3::new(0., crate::math::det::sin(lean), crate::math::det::cos(lean)),
+                crate::math::Vec2::new(1., 1.),
+                &Extent2d::from_bounds(-10., -10., 10., 10.),
+            );
+            plane_hull_behind_seam(&wall, &tri, &seam, 1e-6)
+        };
+        assert!(held(0.));
+        assert!(held(-0.5));
+        assert!(!held(1e-3));
+    }
+
+    /// Review item 21, control: [`departs_line`] reads each pole once, after the caller has
+    /// made the pieces, so no budget bounds it, and one would refuse an exact proof by count
+    /// alone. A rail of [`RAIL_PIECES`] + 1 unit pieces leaving the grid square to the seam
+    /// departs; one more piece back within the margin is still read, and refused.
+    #[test]
+    fn the_departure_does_not_depend_on_the_piece_count() {
+        let mut points = vec![Point3::new(0., 0., 0.)];
+        let mut y = 0.;
+        for _ in 0..=RAIL_PIECES {
+            y += 1.;
+            points.push(Point3::new(0., y, 0.));
+        }
+        let departs = |points: &[Point3]| {
+            let (pieces, o, middle) = (polyline(points), Vec3::ZERO, Point3::new(0., 1., 0.));
+            departs_line(&pieces, o, Vec3::Z, middle, o, 0.1, EFF_ZERO)
+        };
+        assert_eq!(points.len(), RAIL_PIECES + 2);
+        assert!(departs(&points));
+        points.push(Point3::new(0., 0.05, y));
+        assert!(!departs(&points));
     }
 }

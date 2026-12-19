@@ -7,6 +7,7 @@ use crate::blend::fillet_solver::p1::FilletSolver;
 use crate::curve::curve::p2::OwnerChange;
 use crate::curve::line::Line;
 use crate::geom::attribute::ObjectKey;
+use crate::geom::extent1d::Extent1d;
 use crate::geom::object::ObjectRef;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::surface::plane::Plane;
@@ -211,6 +212,24 @@ impl Fixture {
     }
 }
 
+/// Where `Script` records a `cross_sections` call: always in `sections`, and also in
+/// `calls` only for the tests whose exact log names it
+#[derive(Default)]
+enum SectionLog {
+    #[default]
+    Apart,
+    Calls,
+}
+
+/// What each piece `Script` makes in a split ends on: an ordinary end, or a grid Join still
+/// waiting for its rollover (kept in `far_ends`)
+#[derive(Default)]
+enum FarEnd {
+    #[default]
+    Ordinary,
+    PendingJoin,
+}
+
 #[derive(Default)]
 struct Script {
     calls: Vec<String>,
@@ -222,10 +241,26 @@ struct Script {
     find_count: usize,
     /// The status `corner_vertex` leaves the end in (`Processed` where `None`)
     corner_status: Option<FilStatus>,
+    /// The start of the effective UV curve each side search was given
+    uv_seen: Vec<Point3>,
+    /// The geometries `cross_sections` was asked for, kept apart from `calls`
+    sections: Vec<FilletGeomId>,
+    /// Whether `cross_sections` is also logged in `calls`
+    section_log: SectionLog,
+    /// What each piece a split makes ends on
+    far_end: FarEnd,
+    far_ends: Vec<VertexId>,
+    /// The side search that meets `side` (the first where `None`)
+    hit_on: Option<usize>,
+    /// The guesses `rail_x_edge` was given, in order
+    guesses: Vec<Point3>,
 }
 impl Script {
     fn call(&mut self, name: &'static str) -> Result<()> {
         self.calls.push(name.into());
+        self.outcome(name)
+    }
+    fn outcome(&self, name: &'static str) -> Result<()> {
         if self.fail == Some(name) {
             Err(SolidError::sm_err("regression"))
         } else {
@@ -254,8 +289,11 @@ impl RecoveryOps for Script {
         self.call("convex")?;
         Ok(true)
     }
-    fn find_side(&mut self, _: &mut Recovery<'_>, s: SideSearch<'_>) -> Result<SideHit> {
+    fn find_side(&mut self, c: &mut Recovery<'_>, s: SideSearch<'_>) -> Result<SideHit> {
         self.calls.push(format!("find{}", *s.index));
+        let uv = s.original_uv_curve;
+        self.uv_seen
+            .push(uv.evaluate_point(c.k, uv.natural_interval().min())?);
         assert_eq!(s.tangency_tolerance, 0.017);
         assert_eq!(s.classification.size(), 2);
         self.find_count += 1;
@@ -263,7 +301,7 @@ impl RecoveryOps for Script {
             *s.corner_edgeuse = Some(EdgeuseId::from_index(0));
             return Ok(SideHit::default());
         }
-        if self.find_count == 1 {
+        if self.find_count == self.hit_on.unwrap_or(1) {
             if self.corner {
                 *s.corner_edgeuse = Some(EdgeuseId::from_index(0));
                 *s.corner_vertex = Some(VertexId::from_index(1));
@@ -284,6 +322,8 @@ impl RecoveryOps for Script {
     fn topology_split(&mut self, c: &mut Recovery<'_>, g: FilletGeomId) -> Result<FilletGeomId> {
         self.call("split_geom")?;
         let mut geom = c.fillets.geom(g)?.clone();
+        // as the real split's new geometry (`new_solver_fillet_geom`)
+        geom.center_line_curve = None;
         for which in 0..2 {
             let original = c.fillets.geom(g)?.rail(which).unwrap();
             let split = c.end(original)?;
@@ -299,6 +339,11 @@ impl RecoveryOps for Script {
             c.fillets.brep_mut().vertex_mut(split)?.vertexuses.push(vu);
             c.fillets.brep_mut().vertexuse_mut(vu)?.vertex = Some(split);
             c.fillets.brep_mut().edge_mut(new)?.vertices[0] = split;
+            if matches!(self.far_end, FarEnd::PendingJoin) {
+                let far = c.end(new)?;
+                c.fillets.fillet_vertex_mut(far)?.awaits_grid_rollover = true;
+                self.far_ends.push(far);
+            }
             geom.set_rail(which, Some(new));
         }
         let id = c.fillets.add_geom(geom);
@@ -325,6 +370,7 @@ impl RecoveryOps for Script {
         guess: Option<Point3>,
     ) -> Result<()> {
         assert!(guess.is_some());
+        self.guesses.extend(guess);
         self.call("rail_x_edge")
     }
     fn copy_offset(
@@ -419,6 +465,13 @@ impl RecoveryOps for Script {
     }
     fn trim_rails(&mut self, _: &mut Recovery<'_>, _: FilletGeomId) -> Result<()> {
         self.call("trim")
+    }
+    fn cross_sections(&mut self, _: &mut Recovery<'_>, g: FilletGeomId) -> Result<()> {
+        self.sections.push(g);
+        match self.section_log {
+            SectionLog::Calls => self.call("cross_sections"),
+            SectionLog::Apart => self.outcome("cross_sections"),
+        }
     }
     fn tangent(&mut self, _: &mut Recovery<'_>, _: EdgeId, _: Point3) -> Result<bool> {
         self.call("tangent")?;
@@ -568,6 +621,273 @@ fn tangent_split_solves_a_mated_rail_end_once() {
         ]
     );
 }
+/// The round's centre line in the grid start tests: an analytic line along x, made as the
+/// round's solve stores it (`p2::line_segment`): `Line::create_line_segment`, which makes its
+/// NURB, over the round's u range. Not `Line::from_points`: that constructor makes no NURB,
+/// so the B-spline base the exact mitre reads (`center_line_curve`) would have none, a
+/// centre line no solve stores.
+fn centre() -> Curve {
+    let mut line = Line::create_line_segment(
+        3,
+        Point3::new(0.0, 0.5, 0.5),
+        Point3::new(1.0, 0.5, 0.5),
+        None,
+    )
+    .unwrap();
+    line.edit_parameterization(&Extent1d::from_min_max(2.0, 5.0))
+        .unwrap();
+    line.into()
+}
+
+/// The tangent split walk of `tangent_split_rebuilds_both_segments_and_restores_offset_identity_and_orientation`
+/// on a round whose centre line is `centre`, the start of its first rail a Join waiting for
+/// the grid rollover where `grid`, which the corner solve leaves in `status` (`Processed`
+/// where `None`). The fixture, the calls, the adjusted corners and the piece after the split.
+fn grid_start_walk(
+    centre: Option<Curve>,
+    grid: bool,
+    status: Option<FilStatus>,
+) -> (Fixture, Script, Vec<FilletCornerId>, FilletGeomId) {
+    let mut f = Fixture::new([&[0.4, 1.0], &[1.0]], true);
+    let id = f.geom;
+    f.fb.geom_mut(id).unwrap().center_line_curve = centre;
+    let rail = f.fb.geom(id).unwrap().rail(0).unwrap();
+    let start = f.fb.brep().edge(rail).unwrap().vertices[0];
+    f.fb.fillet_vertex_mut(start).unwrap().awaits_grid_rollover = grid;
+    let after = FilletGeomId(f.fb.geoms().len() as u32);
+    let mut script = Script {
+        side: Some(f.side),
+        tangent: true,
+        corner_status: status,
+        ..Script::default()
+    };
+    let mut adjusted = vec![FilletCornerId(41), FilletCornerId(41)];
+    f.context().process(id, &mut adjusted, &mut script).unwrap();
+    (f, script, adjusted, after)
+}
+
+/// The calls of a walk whose piece after the split keeps the round's trace: no trace again.
+const GRID_START_CALLS: [&str; 13] = [
+    "convex",
+    "find0",
+    "split_geom",
+    "copy_offset",
+    "rail_x_edge",
+    "corner",
+    "corner",
+    "recalc",
+    "trim",
+    "find1",
+    "tangent",
+    "rail_x_edge",
+    "trim",
+];
+
+/// A grid crossing at the start: the piece after the split keeps the round's trace and its
+/// centre line, still the analytic line, over its whole interval (only the rails are trimmed),
+/// where the exact mitre at its far corner reads it. Its far corner is not adjusted. The piece
+/// before keeps its own centre line for its trace to replace; the Join waits no longer.
+#[test]
+fn the_piece_after_a_grid_start_keeps_the_rounds_centre_line() {
+    let (f, script, adjusted, after) = grid_start_walk(Some(centre()), true, None);
+    assert_eq!(script.calls, GRID_START_CALLS);
+    assert_eq!(adjusted, [FilletCornerId(41), FilletCornerId(41)]);
+    let kept = f.fb.geom(after).unwrap();
+    let got = kept
+        .center_line_geometry()
+        .expect("the round's centre line");
+    assert!(matches!(
+        got.kind(),
+        crate::curve::curve::CurveKind::Line(_)
+    ));
+    let want = centre();
+    let (ivl, whole) = (got.natural_interval(), want.natural_interval());
+    assert_eq!((ivl.min(), ivl.max()), (whole.min(), whole.max()));
+    for s in [0.0, 0.5, 1.0] {
+        let t = whole.evaluate(s);
+        assert_eq!(
+            got.evaluate_point(&f.k, t).unwrap(),
+            want.evaluate_point(&f.k, t).unwrap()
+        );
+    }
+    // the exact mitre's read (`mitre_round`): its B-spline base, a line along x
+    let (_, dir) = kept
+        .center_line_curve()
+        .unwrap()
+        .is_line(10, 1e-9)
+        .unwrap()
+        .unwrap();
+    assert!(dir.cross(Vec3::X).length() <= 1e-12 * dir.length());
+    assert!(kept.fillet_surface(None).unwrap().is_some());
+    assert!(f.fb.geom(f.geom).unwrap().center_line_geometry().is_some());
+    let rail = f.fb.geom(f.geom).unwrap().rail(0).unwrap();
+    let start = f.fb.brep().edge(rail).unwrap().vertices[0];
+    assert!(!f.fb.fillet_vertex(start).unwrap().awaits_grid_rollover);
+}
+
+/// A round without a centre line: the piece after a grid start keeps its trace all the same,
+/// and has none either.
+#[test]
+fn the_piece_after_a_grid_start_has_no_centre_line_where_the_round_had_none() {
+    let (f, script, _, after) = grid_start_walk(None, true, None);
+    assert_eq!(script.calls, GRID_START_CALLS);
+    let kept = f.fb.geom(after).unwrap();
+    assert!(kept.center_line_geometry().is_none());
+    assert!(kept.fillet_surface(None).unwrap().is_some());
+}
+
+/// Controls: without a grid Join at the start, or with one whose solve found no side edge (it
+/// still waits for the rollover), the piece after the split is traced again, its far corner
+/// adjusted, and it gets no copy of the round's centre line.
+#[test]
+fn the_piece_after_an_ordinary_or_unsolved_grid_start_is_traced_again() {
+    for (grid, status) in [(false, None), (true, Some(FilStatus::NoIntRailEu))] {
+        let (f, script, adjusted, after) = grid_start_walk(Some(centre()), grid, status);
+        let tail: Vec<&str> = script
+            .calls
+            .iter()
+            .rev()
+            .take(2)
+            .map(String::as_str)
+            .collect();
+        assert_eq!(tail, ["trim", "recalc"], "{grid}: {:?}", script.calls);
+        assert_eq!(adjusted.last(), Some(&FilletCornerId(42)));
+        assert!(f.fb.geom(after).unwrap().center_line_geometry().is_none());
+        let rail = f.fb.geom(f.geom).unwrap().rail(0).unwrap();
+        let start = f.fb.brep().edge(rail).unwrap().vertices[0];
+        assert_eq!(
+            f.fb.fillet_vertex(start).unwrap().awaits_grid_rollover,
+            grid
+        );
+    }
+}
+
+/// The grid start walks' cross sections, kept apart from their exact call log: the kept piece
+/// after the split has them computed; a piece traced again (controls) has them from `recalc`,
+/// so none are asked for. Their failure is returned before the kept piece's rails are trimmed.
+#[test]
+fn a_kept_grid_start_piece_has_its_cross_sections_apart_from_the_call_log() {
+    let (_, script, _, after) = grid_start_walk(Some(centre()), true, None);
+    assert_eq!(script.sections, [after]);
+    for (grid, status) in [(false, None), (true, Some(FilStatus::NoIntRailEu))] {
+        let (_, script, _, _) = grid_start_walk(Some(centre()), grid, status);
+        assert!(script.sections.is_empty(), "{grid}: {:?}", script.calls);
+    }
+    let mut f = Fixture::new([&[0.4, 1.0], &[1.0]], true);
+    let id = f.geom;
+    f.fb.geom_mut(id).unwrap().center_line_curve = Some(centre());
+    let rail = f.fb.geom(id).unwrap().rail(0).unwrap();
+    let start = f.fb.brep().edge(rail).unwrap().vertices[0];
+    f.fb.fillet_vertex_mut(start).unwrap().awaits_grid_rollover = true;
+    let after = FilletGeomId(f.fb.geoms().len() as u32);
+    let mut script = Script {
+        side: Some(f.side),
+        tangent: true,
+        fail: Some("cross_sections"),
+        ..Script::default()
+    };
+    assert_eq!(
+        f.context().process(id, &mut vec![], &mut script),
+        Err(SolidError::sm_err("regression"))
+    );
+    assert_eq!(script.sections, [after]);
+    // no final trim; the kept piece already holds the round's centre line
+    assert_eq!(script.calls, GRID_START_CALLS[..GRID_START_CALLS.len() - 1]);
+    assert!(f.fb.geom(after).unwrap().center_line_geometry().is_some());
+    assert!(!f.fb.fillet_vertex(start).unwrap().awaits_grid_rollover);
+}
+
+/// A rail whose last interval meets no side edge (it ends on its face) does not make the
+/// segment the last while the other rail meets a tangent side edge before its own last
+/// interval, at 0.9995, within the pairing tolerance of the first rail's end. The walk
+/// splits at that rail's station, solves the split vertex on the side edge with its mate
+/// on the other rail, then builds the last piece. The current code ended the walk there
+/// without a split. Rails in either order.
+#[test]
+fn an_interior_rollover_splits_before_the_other_rail_ends_on_its_face() {
+    for hit_first in [true, false] {
+        let (interior, terminal): (&[f64], &[f64]) = (&[0.9995, 1.0], &[0.5, 1.0]);
+        let ends = if hit_first {
+            [interior, terminal]
+        } else {
+            [terminal, interior]
+        };
+        let hit = usize::from(!hit_first);
+        let mut f = Fixture::new(ends, true);
+        let id = f.geom;
+        let expected_new_geom = FilletGeomId(f.fb.geoms().len() as u32);
+        let original: Vec<EdgeId> = (0..2)
+            .map(|which| f.fb.geom(id).unwrap().rail(which).unwrap())
+            .collect();
+        let mut script = Script {
+            side: Some(f.side),
+            tangent: true,
+            hit_on: Some(1 + hit),
+            ..Script::default()
+        };
+        let mut adjusted = Vec::new();
+        f.context().process(id, &mut adjusted, &mut script).unwrap();
+        assert_eq!(
+            script.calls,
+            [
+                "convex",
+                "find0",
+                "find0",
+                "split_geom",
+                "copy_offset",
+                "rail_x_edge",
+                "corner",
+                "corner",
+                "recalc",
+                "trim",
+                "find1",
+                "find1",
+                "tangent",
+                "rail_x_edge",
+                "recalc",
+                "trim"
+            ],
+            "hit_first {hit_first}"
+        );
+        // split at the rolling rail's own station, not at the other rail's end
+        assert!(script.guesses[0].distance(Vec3::new(0.9995, 0.0, 0.0)) < 1e-12);
+        assert_eq!(f.solver.fillet_geoms.last(), Some(&expected_new_geom));
+        assert_eq!(
+            f.fb.geom(id).unwrap().geom_type,
+            FilletGeomType::TangentRollover
+        );
+        let split = |which: usize| f.fb.brep().edge(original[which]).unwrap().vertices[1];
+        let rolled = f.fb.fillet_vertex(split(hit)).unwrap();
+        assert_eq!(rolled.fillet_vertex_type(), FilletVertexType::RailXEdgeuse);
+        assert_eq!(rolled.point_class_object(), Some(EntityRef::Edge(f.side)));
+        assert_eq!(rolled.mate(0), Some(split(1 - hit)));
+        assert_eq!(
+            f.fb.fillet_vertex(split(1 - hit))
+                .unwrap()
+                .fillet_vertex_type(),
+            FilletVertexType::Mate
+        );
+        // the first piece's corner, then the last piece's
+        assert_eq!(adjusted, [FilletCornerId(41), FilletCornerId(42)]);
+    }
+}
+
+/// Control: a rail that ends on its face, with no side edge met on the other rail, still
+/// makes the segment the last: the walk ends there with nothing to split.
+#[test]
+fn a_rail_ending_on_its_face_ends_the_walk_without_an_interior_rollover() {
+    let mut f = Fixture::new([&[0.9995, 1.0], &[0.5, 1.0]], true);
+    let id = f.geom;
+    let geoms = f.solver.fillet_geoms.clone();
+    let mut script = Script::default();
+    let mut adjusted = Vec::new();
+    f.context().process(id, &mut adjusted, &mut script).unwrap();
+    assert_eq!(script.calls, ["convex", "find0", "find0"]);
+    assert_eq!(f.solver.fillet_geoms, geoms);
+    assert!(adjusted.is_empty());
+    assert_eq!(f.fb.geom(id).unwrap().geom_type, FilletGeomType::Default);
+}
+
 #[test]
 fn failure_before_trim_keeps_partial_surface_removal_corner_and_changed_offsets() {
     let mut f = Fixture::new([&[0.4, 1.0], &[1.0]], true);
@@ -814,6 +1134,282 @@ fn a_saved_rail_preserves_an_empty_mate_curve_slot() {
     assert!(f.context().rail_copy(id, 0).unwrap().mate_curve.is_none());
 }
 
+/// The start of `curve`, by which the tests tell UV curves apart.
+fn curve_start(k: &Kernel, curve: &Curve) -> Point3 {
+    curve
+        .evaluate_point(k, curve.natural_interval().min())
+        .unwrap()
+}
+
+/// A UV line at height `y`.
+fn uv_line(y: f64) -> Curve {
+    Line::from_points(Point3::new(0.0, y, 0.0), Point3::new(1.0, y, 0.0), 2).into()
+}
+
+/// The primary edge use of `rail` and its mate.
+fn rail_uses(fb: &FilletBrep, rail: EdgeId) -> (EdgeuseId, EdgeuseId) {
+    let primary = eu::primary_edgeuse(fb.brep(), rail).unwrap().unwrap();
+    (primary, eu::mate(fb.brep(), primary).unwrap().unwrap())
+}
+
+/// The start of the curve each use of `rail` owns (`None` for an empty slot).
+fn owned_uv(f: &Fixture, rail: EdgeId) -> [Option<Point3>; 2] {
+    let (primary, mate) = rail_uses(&f.fb, rail);
+    [primary, mate].map(|edgeuse| {
+        eu::uv_trim_curve_pointer(f.fb.brep(), edgeuse)
+            .unwrap()
+            .map(|curve| curve_start(&f.k, curve))
+    })
+}
+
+/// A rollover whose first rail end was a deferred grid Join keeps its last piece's original
+/// trace and restores each use's UV slot as it was stored. Rail 0's primary use owns the only
+/// UV curve: the mate's slot stays empty, while the side search still sees the effective
+/// curve. Rail 1's uses own one each, and both come back exactly.
+#[test]
+fn grid_start_restore_puts_back_only_the_uv_slots_each_use_owned() {
+    let mut f = Fixture::new([&[0.4, 1.0], &[1.0]], true);
+    let id = f.geom;
+    let rails: Vec<EdgeId> = (0..2)
+        .map(|which| f.fb.geom(id).unwrap().rail(which).unwrap())
+        .collect();
+    let (primary0, mate0) = rail_uses(&f.fb, rails[0]);
+    f.fb.set_edgeuse_uv_curve(primary0, Some(uv_line(0.25)), true, true)
+        .unwrap();
+    f.fb.set_edgeuse_uv_curve(mate0, None, true, true).unwrap();
+    let (primary1, mate1) = rail_uses(&f.fb, rails[1]);
+    f.fb.set_edgeuse_uv_curve(primary1, Some(uv_line(0.5)), true, true)
+        .unwrap();
+    f.fb.set_edgeuse_uv_curve(mate1, Some(uv_line(0.75)), true, true)
+        .unwrap();
+    let grid_end = f.fb.brep().edge(rails[0]).unwrap().vertices[0];
+    f.fb.fillet_vertex_mut(grid_end)
+        .unwrap()
+        .awaits_grid_rollover = true;
+    let last_piece = FilletGeomId(f.fb.geoms().len() as u32);
+    let mut script = Script {
+        side: Some(f.side),
+        tangent: true,
+        section_log: SectionLog::Calls,
+        ..Script::default()
+    };
+    f.context().process(id, &mut vec![], &mut script).unwrap();
+    assert_eq!(
+        script.calls,
+        [
+            "convex",
+            "find0",
+            "split_geom",
+            "copy_offset",
+            "rail_x_edge",
+            "corner",
+            "corner",
+            "recalc",
+            "trim",
+            "find1",
+            "tangent",
+            "rail_x_edge",
+            // the grid start's last piece keeps its original trace
+            "cross_sections",
+            "trim"
+        ]
+    );
+    assert!(!f.fb.fillet_vertex(grid_end).unwrap().awaits_grid_rollover);
+    let at = |y: f64| Some(curve_start(&f.k, &uv_line(y)));
+    // both side searches of rail 0 had the effective curve, its primary's
+    assert_eq!(script.uv_seen.len(), 2);
+    for seen in &script.uv_seen {
+        assert_eq!(Some(*seen), at(0.25));
+    }
+    let restored: Vec<EdgeId> = (0..2)
+        .map(|which| f.fb.geom(last_piece).unwrap().rail(which).unwrap())
+        .collect();
+    assert_eq!(owned_uv(&f, restored[0]), [at(0.25), None]);
+    assert_eq!(owned_uv(&f, restored[1]), [at(0.5), at(0.75)]);
+}
+
+/// The end pass of a rollover visits both rails' ends when the second is a deferred grid
+/// Join, even after the first end, which has a mate, ends the pass. Both Joins are solved
+/// and released before the piece is traced again, so neither is still deferred at the
+/// adjusted pass.
+#[test]
+fn a_mated_rail_end_does_not_end_the_pass_before_a_pending_grid_join() {
+    let mut f = Fixture::new([&[0.4, 1.0], &[1.0]], true);
+    let id = f.geom;
+    let ends: Vec<VertexId> = (0..2)
+        .map(|which| {
+            let rail = f.fb.geom(id).unwrap().rail(which).unwrap();
+            f.fb.brep().edge(rail).unwrap().vertices[0]
+        })
+        .collect();
+    let mate =
+        f.fb.brep_mut()
+            .add_vertex(Point3::new(0.0, 1.0, 0.0))
+            .unwrap();
+    f.fb.insert_fillet_vertex(mate, FilletVertex::new(&f.k, Some(FilletCornerId(41))));
+    f.fb.fillet_vertex_mut(ends[0])
+        .unwrap()
+        .set_mate(0, Some(mate));
+    for &end in &ends {
+        f.fb.fillet_vertex_mut(end).unwrap().awaits_grid_rollover = true;
+    }
+    let mut script = Script {
+        side: Some(f.side),
+        tangent: true,
+        section_log: SectionLog::Calls,
+        ..Script::default()
+    };
+    let mut adjusted = Vec::new();
+    f.context().process(id, &mut adjusted, &mut script).unwrap();
+    assert_eq!(
+        script.calls,
+        [
+            "convex",
+            "find0",
+            "split_geom",
+            "copy_offset",
+            "rail_x_edge",
+            // the mated end, then the pending Join at the other rail's end
+            "corner",
+            "corner",
+            "recalc",
+            "trim",
+            "find1",
+            "tangent",
+            "rail_x_edge",
+            "cross_sections",
+            "trim"
+        ]
+    );
+    for &end in &ends {
+        let record = f.fb.fillet_vertex(end).unwrap();
+        assert!(!record.awaits_grid_rollover);
+        assert_eq!(record.status(), FilStatus::Processed);
+    }
+    assert_eq!(adjusted, [FilletCornerId(41)]);
+}
+
+/// Control: a mated rail end that is the only deferred grid Join is solved and released
+/// once, and ends the pass as before.
+#[test]
+fn a_mated_pending_grid_join_alone_is_solved_once() {
+    let mut f = Fixture::new([&[0.4, 1.0], &[1.0]], true);
+    let id = f.geom;
+    let ends: Vec<VertexId> = (0..2)
+        .map(|which| {
+            let rail = f.fb.geom(id).unwrap().rail(which).unwrap();
+            f.fb.brep().edge(rail).unwrap().vertices[0]
+        })
+        .collect();
+    f.fb.fillet_vertex_mut(ends[0])
+        .unwrap()
+        .set_mate(0, Some(ends[1]));
+    f.fb.fillet_vertex_mut(ends[0])
+        .unwrap()
+        .awaits_grid_rollover = true;
+    let mut script = Script {
+        side: Some(f.side),
+        tangent: true,
+        ..Script::default()
+    };
+    f.context().process(id, &mut vec![], &mut script).unwrap();
+    assert_eq!(
+        script.calls.iter().filter(|c| *c == "corner").count(),
+        1,
+        "{:?}",
+        script.calls
+    );
+    assert!(!f.fb.fillet_vertex(ends[0]).unwrap().awaits_grid_rollover);
+    assert!(!f.fb.fillet_vertex(ends[1]).unwrap().awaits_grid_rollover);
+}
+
+/// A rollover that never reaches a pending grid Join leaves it pending, for the executive to
+/// refuse once every rollover has run: rails each one classified interval on their faces
+/// (no rollover at all), and a walk that finds no side edge. Neither solves the Join nor
+/// clears its flag, and neither adjusts its corner.
+#[test]
+fn a_rollover_that_never_reaches_a_pending_grid_join_leaves_it_pending() {
+    for (ends, calls) in [
+        ([&[1.0][..], &[1.0][..]], &[][..]),
+        (
+            [&[0.4, 1.0][..], &[1.0][..]],
+            &["convex", "find0", "find1"][..],
+        ),
+    ] {
+        let mut f = Fixture::new(ends, ends[0].len() > 1);
+        let id = f.geom;
+        let pending: Vec<VertexId> = (0..2)
+            .map(|which| {
+                let rail = f.fb.geom(id).unwrap().rail(which).unwrap();
+                f.fb.brep().edge(rail).unwrap().vertices[0]
+            })
+            .collect();
+        for &end in &pending {
+            f.fb.fillet_vertex_mut(end).unwrap().awaits_grid_rollover = true;
+        }
+        let mut script = Script::default();
+        let mut adjusted = Vec::new();
+        f.context().process(id, &mut adjusted, &mut script).unwrap();
+        assert_eq!(script.calls, calls);
+        assert!(adjusted.is_empty());
+        for &end in &pending {
+            let record = f.fb.fillet_vertex(end).unwrap();
+            assert!(record.awaits_grid_rollover);
+            assert!(!record.is_processed());
+        }
+    }
+}
+
+/// A rollover whose first piece released a grid Join at its start keeps its last piece's
+/// original trace and stops there. A grid Join pending at that piece's far end waits for a
+/// rollover this one does not make (the piece rolls over nothing): it is neither solved nor
+/// released here, nor is its corner adjusted. It stays pending for another solver's rollover
+/// or the executive's refusal.
+#[test]
+fn a_grid_start_restore_leaves_a_pending_far_end_pending() {
+    let mut f = Fixture::new([&[0.4, 1.0], &[1.0]], true);
+    let id = f.geom;
+    let rail = f.fb.geom(id).unwrap().rail(0).unwrap();
+    let grid_start = f.fb.brep().edge(rail).unwrap().vertices[0];
+    f.fb.fillet_vertex_mut(grid_start)
+        .unwrap()
+        .awaits_grid_rollover = true;
+    let mut script = Script {
+        side: Some(f.side),
+        tangent: true,
+        section_log: SectionLog::Calls,
+        far_end: FarEnd::PendingJoin,
+        ..Script::default()
+    };
+    let mut adjusted = Vec::new();
+    f.context().process(id, &mut adjusted, &mut script).unwrap();
+    assert_eq!(
+        script.calls,
+        [
+            "convex",
+            "find0",
+            "split_geom",
+            "copy_offset",
+            "rail_x_edge",
+            "corner",
+            "corner",
+            "recalc",
+            "trim",
+            "find1",
+            "tangent",
+            "rail_x_edge",
+            "cross_sections",
+            "trim"
+        ]
+    );
+    assert!(!f.fb.fillet_vertex(grid_start).unwrap().awaits_grid_rollover);
+    assert_eq!(script.far_ends.len(), 2);
+    for &far in &script.far_ends {
+        assert!(f.fb.fillet_vertex(far).unwrap().awaits_grid_rollover);
+    }
+    assert_eq!(adjusted, [FilletCornerId(41)]);
+}
+
 #[test]
 fn typed_split_adapter_keeps_vertex_backlinks_cached_ends_and_copied_rail_data() {
     let mut f = Fixture::new([&[1.0], &[1.0]], false);
@@ -1054,6 +1650,190 @@ fn end_squeezing_uses_the_real_connect_intervals_port() {
     assert_eq!(cc.size(), 1);
     assert_eq!(cc.sub_interval(0).unwrap().min(), 0.01);
     assert_eq!(cc.sub_interval(0).unwrap().max(), 0.99);
+}
+
+fn on_target(v: VertexId) -> FilletClassObject {
+    use crate::blend::fillet_classification::FilletBody;
+    FilletClassObject::Topology(FilletBody::Target, EntityRef::Vertex(v))
+}
+
+/// A rail classified as unit intervals with middles `mids` (an `Edge` middle on seam S, a
+/// `Face` one on face 0: a class set with no object reads as `Unknown`). Each boundary
+/// between two is a crossing of seam S, but boundary `touch` (interval `touch - 1`'s end),
+/// classified to `vertex`. Its start (`Some(false)`) or end (`Some(true)`) awaits a grid
+/// rollover.
+fn grid_rail(
+    k: &Kernel,
+    mids: &[PointClassType],
+    touch: usize,
+    vertex: FilletClassObject,
+    awaits: Option<bool>,
+) -> (FilletBrep, EdgeId) {
+    use crate::blend::fillet_classification::FilletBody;
+    let seam =
+        FilletClassObject::Topology(FilletBody::Target, EntityRef::Edge(EdgeId::from_index(3)));
+    let face =
+        FilletClassObject::Topology(FilletBody::Target, EntityRef::Face(FaceId::from_index(0)));
+    let mut fb = FilletBrep::new();
+    let e = rail(k, &mut fb, &[1.0], false);
+    let n = mids.len();
+    let mut cc = CurveClassification::new(k);
+    cc.set_size(k, n).unwrap();
+    let mut at = 0.0;
+    for (i, &mid) in mids.iter().enumerate() {
+        let ivl = cc.at_mut(i).unwrap();
+        ivl.interval.set_min_max(at, at + 1.0).unwrap();
+        at += 1.0;
+        let object = match mid {
+            PointClassType::Edge => Some(seam),
+            PointClassType::Face => Some(face),
+            _ => None,
+        };
+        ivl.mid.set_class_object(mid, object);
+        for (boundary, point) in [(i, &mut ivl.start), (i + 1, &mut ivl.end)] {
+            if boundary == touch {
+                point.set_class_object(PointClassType::Vertex, Some(vertex));
+            } else if boundary > 0 && boundary < n {
+                point.set_class_object(PointClassType::Edge, Some(seam));
+            }
+        }
+    }
+    fb.fillet_edge_mut(e).unwrap().curve_class = Some(cc);
+    if let Some(at_end) = awaits {
+        let [start, end] = fb.brep().edge(e).unwrap().vertices;
+        let v = if at_end { end } else { start };
+        fb.fillet_vertex_mut(v).unwrap().awaits_grid_rollover = true;
+    }
+    (fb, e)
+}
+
+/// A rail's interval middles, the classes of each interval's end but the last's (where
+/// `find_rollover_side_edge` reads the side edge) and their parameters.
+fn shape(fb: &FilletBrep, e: EdgeId) -> (Vec<PointClassType>, Vec<PointClassType>, Vec<f64>) {
+    let ivls = fb
+        .fillet_edge(e)
+        .unwrap()
+        .curve_class()
+        .unwrap()
+        .intervals();
+    let inner = &ivls[..ivls.len() - 1];
+    (
+        ivls.iter().map(|i| i.mid.point_class()).collect(),
+        inner.iter().map(|i| i.end.point_class()).collect(),
+        inner.iter().map(|i| i.interval.max()).collect(),
+    )
+}
+
+/// A grid crossing at the pending Join's end (a touch of the grid vertex, a stretch in the
+/// seam's zone, the crossing, then the face) is normalised also where the rail leaves its
+/// face again toward its far end, at either end of the rail. Before, only a classification
+/// of exactly three intervals was: the touch stayed the Join interval's end, which
+/// `find_rollover_side_edge` refuses (`RolloverIntervalNotAtEdge`).
+#[test]
+fn a_grid_crossing_is_kept_where_the_rail_leaves_its_face_again_at_its_far_end() {
+    use super::super::{join_intervals_on_face, resolve_grid_crossing};
+    use PointClassType as P;
+    let k = Kernel::default();
+    let grid = VertexId::from_index(7);
+    for (mids, touch, at_end, crossings) in [
+        (
+            [P::Unknown, P::Edge, P::Face, P::Unknown],
+            1,
+            false,
+            [2.0, 3.0],
+        ),
+        (
+            [P::Unknown, P::Face, P::Edge, P::Unknown],
+            3,
+            true,
+            [1.0, 2.0],
+        ),
+    ] {
+        let (mut fb, e) = grid_rail(&k, &mids, touch, on_target(grid), Some(at_end));
+        resolve_grid_crossing(&mut fb, e, grid).unwrap();
+        join_intervals_on_face(&mut fb, e).unwrap();
+        let (kinds, ends, at) = shape(&fb, e);
+        assert_eq!(kinds, [P::Unknown, P::Face, P::Unknown], "at_end {at_end}");
+        // every interval but the last ends on an edge, the crossing not the touch
+        assert_eq!(ends, [P::Edge, P::Edge], "at_end {at_end}");
+        assert_eq!(at, crossings, "at_end {at_end}");
+        let cc = fb.fillet_edge(e).unwrap().curve_class().unwrap();
+        let last = cc.intervals().last().unwrap();
+        assert_eq!(last.start.point_class(), P::Edge, "at_end {at_end}");
+        let [start, end] = fb.brep().edge(e).unwrap().vertices;
+        let join = if at_end { end } else { start };
+        assert!(fb.fillet_vertex(join).unwrap().awaits_grid_rollover);
+    }
+}
+
+/// Control: the shallow crossing of three intervals, which passes through the grid
+/// vertex's zone and crosses its seam later, keeps the crossing as before, in either order.
+#[test]
+fn a_three_interval_grid_crossing_keeps_its_crossing_in_either_order() {
+    use super::super::{join_intervals_on_face, resolve_grid_crossing};
+    use PointClassType as P;
+    let k = Kernel::default();
+    let grid = VertexId::from_index(7);
+    for (mids, touch, at_end, kinds, crossing) in [
+        (
+            [P::Unknown, P::Edge, P::Face],
+            1,
+            false,
+            [P::Unknown, P::Face],
+            2.0,
+        ),
+        (
+            [P::Face, P::Edge, P::Unknown],
+            2,
+            true,
+            [P::Face, P::Unknown],
+            1.0,
+        ),
+    ] {
+        let (mut fb, e) = grid_rail(&k, &mids, touch, on_target(grid), Some(at_end));
+        resolve_grid_crossing(&mut fb, e, grid).unwrap();
+        join_intervals_on_face(&mut fb, e).unwrap();
+        assert_eq!(
+            shape(&fb, e),
+            (kinds.to_vec(), vec![P::Edge], vec![crossing]),
+            "at_end {at_end}"
+        );
+    }
+}
+
+/// False matches are left as classified: a touch in another vertex's zone, a rail with no
+/// pending Join or one at its other end, and an independent interior stretch that starts at
+/// the grid vertex and crosses out of the face later, at either end of the rail.
+#[test]
+fn a_vertex_touch_that_is_not_the_joins_crossing_is_left_as_classified() {
+    use super::super::resolve_grid_crossing;
+    use PointClassType as P;
+    let k = Kernel::default();
+    let grid = VertexId::from_index(7);
+    let other = VertexId::from_index(8);
+    let crossing = [P::Unknown, P::Edge, P::Face, P::Unknown];
+    for (mids, touch, vertex, awaits) in [
+        (&crossing[..], 1, other, Some(false)),
+        (&crossing[..], 1, grid, None),
+        (&crossing[..], 1, grid, Some(true)),
+        (
+            &[P::Unknown, P::Face, P::Edge, P::Unknown, P::Face][..],
+            2,
+            grid,
+            Some(false),
+        ),
+        (
+            &[P::Face, P::Unknown, P::Edge, P::Face, P::Unknown][..],
+            3,
+            grid,
+            Some(true),
+        ),
+    ] {
+        let (mut fb, e) = grid_rail(&k, mids, touch, on_target(vertex), awaits);
+        let before = shape(&fb, e);
+        resolve_grid_crossing(&mut fb, e, grid).unwrap();
+        assert_eq!(shape(&fb, e), before, "{mids:?} touching at {touch}");
+    }
 }
 
 #[test]
