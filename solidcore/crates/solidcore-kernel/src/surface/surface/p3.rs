@@ -1677,7 +1677,8 @@ impl Surface {
         // Since we created the new domain just by dropping points, as opposed to dropping
         // boundary curves, we should expand it a bit. A pole the drops reached bounds the
         // domain in v exactly: it joins after the expansion.
-        let dropped = with_pole_v(new_domain, &pole_v);
+        let raw_dropped = new_domain;
+        let dropped = with_pole_v(raw_dropped, &pole_v);
         new_domain.expand_relative(0.02);
 
         // But make sure that we didn't expand it to spill outside of sBigDomain.  This
@@ -1729,10 +1730,77 @@ impl Surface {
             && !update_domain.is_contained_by(&orig_domain, 0.0)
         {
             if let Some(fold) = self.continuation_fold(k, &update_domain)? {
-                return Ok(CoverCoincident {
-                    fold: Some(fold),
-                    ..failure
-                });
+                // Only reject when the actual dropped points require a folding continuation;
+                // do not refuse solely because the 2% sample-boundary pad pushed a side past
+                // `orig_domain` into a folding end-span continuation (e.g. stacked extrusions
+                // sharing a B-spline generator whose end control leg is short).
+                let mut dropped_in_window = with_pole_v(raw_dropped.intersect(&window)?, &pole_v);
+                if crossed_u {
+                    dropped_in_window = Extent2d::from_points(
+                        Point2::new(orig_domain.min().x, dropped_in_window.min().y),
+                        Point2::new(orig_domain.max().x, dropped_in_window.max().y),
+                    );
+                }
+                if crossed_v {
+                    dropped_in_window = Extent2d::from_points(
+                        Point2::new(dropped_in_window.min().x, orig_domain.min().y),
+                        Point2::new(dropped_in_window.max().x, orig_domain.max().y),
+                    );
+                }
+                let tight = orig_domain.union(&dropped_in_window);
+                if tight == update_domain {
+                    return Ok(CoverCoincident {
+                        fold: Some(fold),
+                        ..failure
+                    });
+                }
+                if !tight.is_contained_by(&orig_domain, 0.0) {
+                    if let Some(tight_fold) = self.continuation_fold(k, &tight)? {
+                        return Ok(CoverCoincident {
+                            fold: Some(tight_fold),
+                            ..failure
+                        });
+                    }
+                }
+                // `tight` is fold-free. Keep the 2% pad on each side whose widening stays
+                // fold-free, dropping it only on sides that push into a fold.
+                let mut chosen = tight;
+                for side in 0..4_u8 {
+                    let candidate = match side {
+                        0 => Extent2d::from_bounds(
+                            update_domain.min().x,
+                            chosen.min().y,
+                            chosen.max().x,
+                            chosen.max().y,
+                        ),
+                        1 => Extent2d::from_bounds(
+                            chosen.min().x,
+                            chosen.min().y,
+                            update_domain.max().x,
+                            chosen.max().y,
+                        ),
+                        2 => Extent2d::from_bounds(
+                            chosen.min().x,
+                            update_domain.min().y,
+                            chosen.max().x,
+                            chosen.max().y,
+                        ),
+                        _ => Extent2d::from_bounds(
+                            chosen.min().x,
+                            chosen.min().y,
+                            chosen.max().x,
+                            update_domain.max().y,
+                        ),
+                    };
+                    if candidate != chosen
+                        && (candidate.is_contained_by(&orig_domain, 0.0)
+                            || self.continuation_fold(k, &candidate)?.is_none())
+                    {
+                        chosen = candidate;
+                    }
+                }
+                update_domain = chosen;
+                new_domain = new_domain.intersect(&update_domain)?;
             }
         }
 
@@ -3537,6 +3605,82 @@ mod tests {
             matches!(refused, FoldCertificate::NotProved { uv, .. } if uv.x < -0.4),
             "{refused:?}"
         );
+        Ok(())
+    }
+
+    /// Two stacked `SurfOfExtrusion` faces sharing the same cubic B-spline generator with a short
+    /// end control leg: the 2% sample-boundary pad pushes `u` past `1.0` into a folding
+    /// continuation (`continuation_fold` is `Some`), even though the dropped points stay inside
+    /// `orig_domain`'s `u` interval. `cover_coincident_surface_deferring_trims` drops the 2% pad
+    /// on the folding side while keeping the non-folding `v` extension, and still refuses a peer
+    /// whose actual dropped points cross into a fold.
+    #[test]
+    fn cover_drops_spurious_two_percent_pad_fold_without_masking_real_fold() -> Result<()> {
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::p1::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::CPoint;
+        use crate::surface::surf_of_extrusion::p1::SurfOfExtrusion;
+
+        let k = Kernel::default();
+        let make_extrusion = |z0: f64, height: f64, pts: &[Vec3]| -> Result<Surface> {
+            let pw: Vec<CPoint> = pts
+                .iter()
+                .map(|p| CPoint::from_point(Vec3::new(p.x, p.y, 0.0)))
+                .collect();
+            let c = BSplineCurve::from_nurb(
+                NlCurve::new(pw, 3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])?,
+                3,
+                false,
+            );
+            let mut x =
+                SurfOfExtrusion::create_canonical(&k, Curve::from(c), Vec3::new(0.0, 0.0, 1.0))?;
+            x.adjust_step_uv_domain(&k, &Extent2d::from_bounds(0.0, z0, 1.0, z0 + height))?;
+            Ok(Surface::from(x))
+        };
+
+        // Short end control leg (0.01 vs 1.0): C'(u) vanishes near u = 1.005, well inside the
+        // 2% widened domain [-0.02, 1.02], while u in [0, 1] is strictly regular.
+        let pts = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.8, 0.0),
+            Vec3::new(2.0, 1.0, 0.0),
+            Vec3::new(2.01, 1.001, 0.0),
+        ];
+        let mut lower = make_extrusion(0.0, 21.0, &pts)?;
+        let upper = make_extrusion(21.0, 40.0, &pts)?;
+
+        // Confirm the 2%-padded domain genuinely folds on the continuation.
+        let padded = Extent2d::from_bounds(-0.02, 0.0, 1.02, 61.8);
+        let mut probe = lower.clone();
+        set_out_of_bounds_enabled(&mut probe, true);
+        assert!(
+            probe.continuation_fold(&k, &padded)?.is_some(),
+            "expected 2%-padded domain to fold past u = 1"
+        );
+
+        let covered = lower.cover_coincident_surface_deferring_trims(&k, &upper, 1e-6, None)?;
+        assert!(covered.success, "expected cover to succeed: {covered:?}");
+        assert_eq!(covered.fold, None);
+        let dom = lower.step_uv_domain();
+        assert!(
+            dom.u_max() <= 1.0 + 1e-9,
+            "u_max should not extrapolate past folding end: {dom:?}"
+        );
+        assert!(
+            dom.v_min() <= 1e-9 && dom.v_max() >= 61.0 - 1e-9,
+            "v domain should cover stacked extrusion [0, 61]: {dom:?}"
+        );
+
+        // Negative control: when the peer's dropped points themselves cross a real fold, cover
+        // still refuses with a ContinuationFold witness and leaves `u_max` untouched.
+        let (refused, u_max) = issue_434_cover_across_a_fold(&k)?;
+        assert!(!refused.success, "real fold must still be refused");
+        assert!(
+            refused.fold.is_some(),
+            "expected ContinuationFold witness for real fold: {refused:?}"
+        );
+        assert_eq!(u_max, 1.0);
         Ok(())
     }
 
