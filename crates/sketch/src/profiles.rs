@@ -1058,7 +1058,7 @@ fn curvature(s: &Seg2) -> f64 {
     match *s {
         Seg2::Line { .. } => 0.0,
         Seg2::Arc { radius, sweep, .. } => sweep.signum() / radius.max(1e-12),
-        Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => {
+        Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. } => {
             let (d1, h) = (s.derivative(0.0), 1e-5);
             let d2 = (s.derivative(h) - d1) / h;
             d1.cross(d2) / d1.len().det_powi(3).max(1e-300)
@@ -1969,6 +1969,12 @@ pub(crate) fn hash_seg(s: &Seg2, x: &mut impl std::hash::Hasher) {
             4u8.hash(x);
             n.hash(x);
             p.iter().for_each(|q| v(x, *q));
+        }
+        Seg2::Rational { n, ref p, ref w } => {
+            5u8.hash(x);
+            n.hash(x);
+            p.iter().for_each(|q| v(x, *q));
+            w.iter().for_each(|k| x.write_u64(k.to_bits()));
         }
     }
 }
@@ -3553,6 +3559,16 @@ fn hull_box(l: &Loop2) -> Option<Aabb2> {
                     put(*q)?;
                 }
             }
+            // Positive weights keep the curve inside its control points, as a Bézier.
+            Seg2::Rational { n, p, w } => {
+                let used = usize::from(*n).clamp(1, MAX_BEZIER_DEGREE) + 1;
+                if !w.iter().take(used).all(|k| k.is_finite() && *k > 0.0) {
+                    return None;
+                }
+                for q in p.iter().take(used) {
+                    put(*q)?;
+                }
+            }
         }
     }
     (!out.is_empty()).then_some(out)
@@ -3837,6 +3853,12 @@ fn started_at(s: Seg2, p: Vec2) -> Seg2 {
                 *c = p;
             }
             Seg2::Bezier { n, p: ctrl }
+        }
+        Seg2::Rational { n, p: mut ctrl, w } => {
+            if let Some(c) = ctrl.first_mut() {
+                *c = p;
+            }
+            Seg2::Rational { n, p: ctrl, w }
         }
     }
 }
