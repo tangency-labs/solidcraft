@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.press_pull_flat_face": "Flat face",
+    "ui.press_pull_flat_face_tip": "Move: the whole face moves and the faces beside it follow, as Offset Face does. Extrude: straight walls stand on the face's outline. Kept for the next time."
+  },
+  "ar": {
+    "ui.press_pull_flat_face": "وجه مستوٍ",
+    "ui.press_pull_flat_face_tip": "تحريك: يتحرك الوجه كله وتتبعه الأوجه المجاورة، كما في «إزاحة وجه». بثق: تقوم جدران مستقيمة على محيط الوجه. يُحفظ الاختيار للمرة القادمة."
+  },
+  "de": {
+    "ui.press_pull_flat_face": "Ebene Fläche",
+    "ui.press_pull_flat_face_tip": "Verschieben: Die ganze Fläche wandert, die Flächen daneben folgen, wie bei „Fläche versetzen“. Extrudieren: Gerade Wände stehen auf dem Umriss der Fläche. Bleibt für das nächste Mal gemerkt."
+  },
+  "he": {
+    "ui.press_pull_flat_face": "פאה מישורית",
+    "ui.press_pull_flat_face_tip": "הזזה: הפאה כולה זזה והפאות שלצדה נמשכות אחריה, כמו בהיסט פאה. שליפה: דפנות ישרות ניצבות על קו המתאר של הפאה. הבחירה נשמרת לפעם הבאה."
+  },
+  "ja": {
+    "ui.press_pull_flat_face": "平らな面",
+    "ui.press_pull_flat_face_tip": "移動: 「面をオフセット」と同じく、面全体が動き、隣の面がそれに追従します。押し出し: 面の輪郭にまっすぐな壁を立てます。次回も同じ設定を使います。"
+  },
+  "ko": {
+    "ui.press_pull_flat_face": "평평한 면",
+    "ui.press_pull_flat_face_tip": "이동: 면 오프셋처럼 면 전체가 움직이고 옆의 면이 따라갑니다. 돌출: 면의 윤곽 위에 곧은 벽을 세웁니다. 다음에도 이 선택이 유지됩니다."
+  },
+  "vi": {
+    "ui.press_pull_flat_face": "Mặt phẳng của khối",
+    "ui.press_pull_flat_face_tip": "Di chuyển: cả mặt di chuyển và các mặt bên cạnh đi theo, như lệnh dời bề mặt. Đùn khối: các vách thẳng dựng trên đường viền của mặt. Lựa chọn được giữ cho lần sau."
+  },
+  "zh": {
+    "ui.press_pull_flat_face": "平面",
+    "ui.press_pull_flat_face_tip": "移动：整个面移动，相邻的面随之延伸，与“偏移面”相同。拉伸：沿面的轮廓立起直壁。下次沿用此选择。"
+  }
+}
