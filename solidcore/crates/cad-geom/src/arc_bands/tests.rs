@@ -234,3 +234,52 @@ fn curves_lie_between_their_bounds() {
     }
     assert!(checked > 400, "{checked}");
 }
+
+/// Both arcs of a band pass through its two ends, so it holds each.
+#[test]
+fn a_band_holds_its_own_ends() {
+    let bounds = ArcBand::of(&SPIRAL, 0.0).unwrap();
+    assert!(
+        bounds.holds(bounds.a) && bounds.holds(bounds.b),
+        "{bounds:?}"
+    );
+    let flat = ArcBand {
+        a: v(0.0, 0.0),
+        b: v(1.0, 0.0),
+        outer: 0.1,
+        inner: -0.1,
+    };
+    assert!(flat.holds(flat.a) && flat.holds(flat.b));
+    assert!(flat.holds(v(0.5, 0.0)) && !flat.holds(v(0.5, 1.0)));
+}
+
+/// A piece so short that the margin for rounding would turn its arcs a whole turn or more is not held
+/// at all: no arc turns that far, and the width worked out for such sweeps is no bound.
+#[test]
+fn a_piece_too_short_for_its_margin_is_refused() {
+    let long = 1.930_007_7e-8;
+    let c = [v(0.0, 0.0), v(0.5 * long, 0.0), v(long, 0.0)];
+    let rounding = 64.0 * ROUND * WIDEST;
+    let mut out = Vec::new();
+    let held = hold(&c, 1e-3, rounding, 0, &mut out);
+    assert!(held.is_none(), "{out:?}");
+}
+
+/// The second derivative's coefficients are within their rounding of the exact ones where the first
+/// derivative's are rounded and nearly cancel: here the exact first is 6 units of 2^-50 (the points'
+/// second difference of one unit, times 3 and 2), worked out as 4.
+#[test]
+fn the_second_derivative_carries_the_rounding_of_the_first() {
+    let u = 1.0 / (1u64 << 50) as f64;
+    let c = [
+        v(-(4.0 + u), 0.0),
+        v(0.0, 0.0),
+        v(4.0 + 2.0 * u, 0.0),
+        v(8.0 + 4.0 * u, 0.0),
+    ];
+    let [_, _, x2, _] = derivatives(&c);
+    assert_eq!(x2.c, [4.0 * u, 0.0]);
+    for ((x, e), exact) in x2.c.iter().zip(&x2.e).zip([6.0 * u, 0.0]) {
+        assert!((x - exact).abs() <= *e, "{x} for {exact}, within {e}");
+    }
+}

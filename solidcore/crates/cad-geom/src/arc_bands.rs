@@ -148,11 +148,13 @@ impl WallCurve {
 
     /// The span at parameter `t`, and `t` in it (0 to 1).
     fn span(&self, t: f64) -> Option<(&[Vec2], f64)> {
-        let i = self
-            .spans
-            .iter()
-            .position(|(_, hi, _)| t <= *hi)
-            .unwrap_or(self.spans.len().checked_sub(1)?);
+        // The first span that ends at or after `t`, by halving: their ends only rise.
+        let i = self.spans.partition_point(|(_, hi, _)| *hi < t);
+        let i = if i < self.spans.len() && !t.is_nan() {
+            i
+        } else {
+            self.spans.len().checked_sub(1)?
+        };
         let (lo, hi, c) = self.spans.get(i)?;
         Some((c, ((t - lo) / (hi - lo)).clamp(0.0, 1.0)))
     }
@@ -375,7 +377,7 @@ fn choose(n: usize, k: usize) -> f64 {
 }
 
 impl Bernstein {
-    /// The coordinate `pick` takes of control points that are exact.
+    /// The coordinate `pick` takes of the hodograph of control points that are exact.
     fn of(points: &[Vec2], pick: fn(Vec2) -> f64) -> Self {
         let c: Vec<f64> = points.iter().map(|p| pick(*p)).collect();
         // (A difference of two doubles, scaled by the degree: rounded once each.)
@@ -450,21 +452,25 @@ impl Bernstein {
     }
 }
 
+/// Of the Bézier piece over `c`, the coordinates of its first and second derivatives, each coefficient
+/// with its rounding.
+fn derivatives(c: &[Vec2]) -> [Bernstein; 4] {
+    let d1 = hodograph(c);
+    let (x1, y1) = (Bernstein::of(&d1, |p| p.x), Bernstein::of(&d1, |p| p.y));
+    // The second from the first, which is rounded already: each difference carries the rounding of
+    // both its terms, and where they nearly cancel that is far more than its own.
+    let (x2, y2) = (x1.derivative(), y1.derivative());
+    [x1, y1, x2, y2]
+}
+
 /// Of the Bézier piece over `c`, the signs of its curvature and of the curvature's derivative, where
 /// each is the same all along it: the numerators `x'y'' - y'x''` and `K'S - 3KD` (`S = x'² + y'²`,
 /// `D = x'x'' + y'y''`), which the curvature `K / S^1.5` and its derivative share signs with.
 fn spiral(c: &[Vec2]) -> Option<(f64, f64)> {
-    let d1 = hodograph(c);
-    if d1.len() < 2 {
+    if c.len() < 3 {
         return None;
     }
-    let d2 = hodograph(&d1);
-    let (x1, y1, x2, y2) = (
-        Bernstein::of(&d1, |p| p.x),
-        Bernstein::of(&d1, |p| p.y),
-        Bernstein::of(&d2, |p| p.x),
-        Bernstein::of(&d2, |p| p.y),
-    );
+    let [x1, y1, x2, y2] = derivatives(c);
     let k = x1.times(&y2).less(1.0, &y1.times(&x2));
     let s = x1.times(&x1).plus(&y1.times(&y1));
     let d = x1.times(&x2).plus(&y1.times(&y2));
@@ -595,12 +601,23 @@ impl ArcBand {
                 s
             }
         };
-        Some(Self {
+        let bounds = Self {
             a,
             b,
             outer: widen(outer + push, 1.0),
             inner: widen(inner - push, -1.0),
-        })
+        };
+        // No arc turns a whole turn: where the margin takes one that far, as on a piece too short for
+        // it, there is no bound. Short of that the width is finite and, the outer to the right of the
+        // inner, not negative.
+        let turn = 2.0 * PI;
+        let width = bounds.band();
+        (-turn < bounds.inner
+            && bounds.inner <= bounds.outer
+            && bounds.outer < turn
+            && width.is_finite()
+            && width >= 0.0)
+            .then_some(bounds)
     }
 
     /// How far apart the two arcs are, in the middle, where they are furthest apart.
@@ -625,6 +642,10 @@ impl ArcBand {
     /// Whether `q` is between the two arcs, or on one: the sweep of the arc through it is.
     #[must_use]
     pub fn holds(&self, q: Vec2) -> bool {
+        // (Both arcs pass through the two ends, where the sweep through a point is not defined.)
+        if q == self.a || q == self.b {
+            return true;
+        }
         let s = sweep_through(self.a, self.b, q);
         self.inner <= s && s <= self.outer
     }
