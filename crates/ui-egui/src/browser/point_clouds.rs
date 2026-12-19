@@ -7,6 +7,7 @@
 //! one opening are one undo step.
 
 use serde_json::{Value, json};
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::point_cloud::{COORDINATES, ColorBy, Filter, Keep, MAX_FILTERS, Names, PLAIN, PointCloud, UNITS, Up, byte, label_color};
 use solidcraft_engine::view::POINT_CLOUDS_FOLDER;
 
@@ -31,7 +32,7 @@ pub const DRAWN_FILTERS: usize = solidcraft_viewport_gpu::view::FILTERS;
 /// a filter playing.
 #[derive(Clone, Debug)]
 pub struct CloudPanel {
-    pub cloud: u64,
+    pub cloud: ObjectId,
     pub(crate) depth: usize,
     auto: Option<(usize, [u64; 16], Option<[f64; 2]>)>,
     dots: Option<([usize; 3], usize)>,
@@ -60,10 +61,10 @@ pub struct Play {
 const PLAY_SECONDS: f64 = 20.0;
 
 /// The names of a cloud's tracks.
-fn filter_key(cloud: u64, k: usize) -> String {
+fn filter_key(cloud: ObjectId, k: usize) -> String {
     format!("point_cloud_{cloud}_filter_{k}")
 }
-fn colour_key(cloud: u64) -> String {
+fn colour_key(cloud: ObjectId) -> String {
     format!("point_cloud_{cloud}_colour")
 }
 
@@ -99,7 +100,7 @@ impl Play {
 }
 
 impl CloudPanel {
-    pub fn new(app: &SolveApp, cloud: u64) -> Self {
+    pub fn new(app: &SolveApp, cloud: ObjectId) -> Self {
         CloudPanel { cloud, depth: app.session.undo.len(), auto: None, dots: None, tracks: Tracks::default(), play: None }
     }
     /// The cloud's automatic height range, worked out again only when its points or placement
@@ -132,7 +133,7 @@ impl CloudPanel {
         }
     }
     /// The range filter `k` of this card's cloud shows now, while it plays.
-    pub fn playing(&self, cloud: u64, k: usize) -> Option<[f64; 2]> {
+    pub fn playing(&self, cloud: ObjectId, k: usize) -> Option<[f64; 2]> {
         self.play.as_ref().filter(|p| self.cloud == cloud && p.filter == k).map(|p| p.now)
     }
 }
@@ -206,7 +207,7 @@ fn legend(ui: &mut egui::Ui, c: &PointCloud, names: &Names) -> Option<i32> {
 }
 
 pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
-    let clouds: Vec<(u64, String, bool)> = app.session.doc.point_clouds.iter().map(|c| (c.id, c.name.clone(), c.visible)).collect();
+    let clouds: Vec<(ObjectId, String, bool)> = app.session.doc.point_clouds.iter().map(|c| (c.id, c.name.clone(), c.visible)).collect();
     if clouds.is_empty() {
         return;
     }
@@ -250,7 +251,7 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: 
 }
 
 /// The menu of a point cloud.
-pub fn items(app: &SolveApp, id: u64) -> Vec<Item> {
+pub fn items(app: &SolveApp, id: ObjectId) -> Vec<Item> {
     let visible = app.session.doc.point_clouds.iter().find(|c| c.id == id).is_some_and(|c| c.visible);
     vec![
         Item::action("ui.editPointCloud", "Edit Point Cloud", "edit").with(json!({ "cloud": id })),
@@ -605,7 +606,7 @@ mod tests {
 ",
         )
         .unwrap();
-        let id = h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"].as_u64().unwrap();
+        let id = super::ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"]).unwrap();
         let items = super::items(&h.app, id);
         assert!(items.iter().any(|i| i.id == "pointcloud.delete"));
         h.app.tree.cloud_panel = Some(super::CloudPanel::new(&h.app, id));
@@ -653,7 +654,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-browser-play-gone-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = layered_segments(&dir);
-        let id = h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"].as_u64().unwrap();
+        let id = super::ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"]).unwrap();
         let layer = json!({"property": "layer", "range": [0.0, 2.0]});
         h.app.run("pointcloud.edit", json!({"cloud": id, "filters": [{"property": "t", "range": [2.0, 5.0]}, layer]})).unwrap();
         let mut card = super::CloudPanel::new(&h.app, id);
@@ -677,7 +678,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-browser-track-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = layered_segments(&dir);
-        let id = h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"].as_u64().unwrap();
+        let id = super::ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"]).unwrap();
         h.app.run("pointcloud.edit", json!({"cloud": id, "color_by": "layer", "filters": [{"property": "t", "range": [2.0, 5.0]}]})).unwrap();
         h.app.tree.cloud_panel = Some(super::CloudPanel::new(&h.app, id));
         let key = super::filter_key(id, 0);
