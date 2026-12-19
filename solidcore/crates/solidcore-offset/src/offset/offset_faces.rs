@@ -3137,6 +3137,42 @@ enum Move<'s> {
 
 // ---- step 3 and OffsetFaces ------------------------------------------------------------
 
+/// (not in the fork, C32) `onto`, the plane moved face `f` goes onto, continued over the extent
+/// `f`'s own plane has now: taking a blend off grows the face over the blend's place, and its
+/// plane with it ([`FilletRemoval`] continues a plane past its domain, which is the same plane),
+/// but `onto` was made from the face before (a draft turns a copy of the face's plane), so it
+/// ends where the face ended. A plane is made only as far as its face where the face was made
+/// at that size (an extruded profile's side ends where the profile's arc begins), and the local
+/// operation works within each surface's natural domain: a wall moved onto a plane that stops
+/// short of the corner it grew to was refused (its offset's loops cross, or the body built is no
+/// manifold solid). The draft's plane is the face's plane turned, so the two share their
+/// parameters, and a plane continued is the same plane: any other surface, or a face on another
+/// kind of surface, is left as it is.
+///
+/// # Errors
+///
+/// Those of the domains and the copy.
+fn continued_as_far(k: &Kernel, b: &Brep, f: FaceId, onto: Surface) -> Result<Surface> {
+    let Some(own) = crate::topology::face::p2::surface(b, f)? else {
+        return Ok(onto);
+    };
+    let planes = |s: &Surface| matches!(s.kind(), SurfaceKind::Plane(_));
+    if !planes(own) || !planes(&onto) {
+        return Ok(onto);
+    }
+    let grown = own.natural_uv_domain_with_nurb(k)?;
+    let had = onto.natural_uv_domain_with_nurb(k)?;
+    let wanted = had.union(&grown);
+    if wanted == had {
+        return Ok(onto);
+    }
+    let mut continued = onto.copy(k)?;
+    if let SurfaceKind::Plane(p) = continued.kind_mut() {
+        p.update_analytical_domain(&wanted);
+    }
+    Ok(continued)
+}
+
 /// Whether a face on `s` can grow to wherever a group of blends beside it comes off without
 /// its surface being continued inexactly: a plane (continued, the same plane), or a sphere
 /// whose definition is the whole sphere, all round and from pole to pole (#22811). Such a
@@ -3873,6 +3909,7 @@ impl OffsetFacesExecutive {
                 .find(|(i, _)| FollowedBlendMark::has(b, e, onto_code(*i)))
                 .map(|(_, s)| s.clone())
                 .ok_or_else(|| defect(MOVED_FACE_WITHOUT_SURFACE, SM_ERR))?;
+            let surface = continued_as_far(k, b, f, surface)?;
             faces.push(f);
             onto.push(surface);
         }
