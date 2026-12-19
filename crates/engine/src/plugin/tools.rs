@@ -222,7 +222,7 @@ fn explain(error: HostError, manifest: &Manifest, grants: &Grants, entry: &str) 
                     if let Some(scope) = solidcraft_io::vfs::current_scope()
                         && scope.check(&grant.folder.to_string_lossy()).is_err()
                     {
-                        return EngineError::Other(format!(
+                        return refused(format!(
                             "plugin `{id}` has approval for `{permission}`, but this session cannot access the approved folder"
                         ));
                     }

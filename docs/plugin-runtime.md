@@ -44,10 +44,10 @@ supplies an owned scratch session and adopts its edits only after a successful c
    Explicit paths and implicit reads during feature evaluation cannot inherit the caller's broader
    file access. Results are bounded JSON. Refused calls poison the transaction, even if guest code
    catches the error and returns success: a command not granted, a missing permission (also one
-   refused to a plugin it runs by name with `plugin.run`), a limit, a cancel, and a command that fails because a path outside the granted folders was refused (a
-   command that gets past such a refusal and succeeds does not end the run). A command's own error is not a
-   refusal: `command_failed` (a body that is not there, a shell too thick for its part, a mesh over
-   the transfer budget) comes back to the plugin as it does to a script, the design stays as it
+   refused to a plugin it runs with `plugin.run`), a limit, a cancel, and a command that fails
+   because a path outside the granted folders was refused (a command that gets past such a refusal
+   and succeeds does not end the run). A command's own error is not a refusal: `command_failed`
+   (a body that is not there, a shell too thick for its part, a mesh over the transfer budget) comes back to the plugin as it does to a script, the design stays as it
    was before that command, and the run goes on. A feature that fails to compute is not a refusal
    either: the command's reply carries the feature and its `error`, and the run goes on. The plugin
    can delete the feature or change it until it computes.
