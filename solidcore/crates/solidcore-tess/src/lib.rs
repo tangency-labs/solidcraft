@@ -32,6 +32,8 @@
 mod curve;
 pub mod eval;
 #[cfg(test)]
+mod feature_simplify_tests;
+#[cfg(test)]
 mod fixtures;
 // The mesher's map hasher, cad-geom's (it came from `simplify`'s welding index, which is cad-geom's).
 use cad_geom::hash;

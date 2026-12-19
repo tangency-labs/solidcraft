@@ -8,7 +8,7 @@
 pub use solidcore_blend::blend;
 pub use solidcore_deform::deform;
 pub use solidcore_develop::develop;
-pub use solidcore_faceted::{faceted_exchange, mesh_reduce};
+pub use solidcore_faceted::{faceted_exchange, feature_simplify, mesh_reduce};
 pub use solidcore_forms::{
     form_cage, form_clearance, form_curves, form_limit, form_match, form_pipe, form_subdivision,
     form_symmetry,

@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod faceted_exchange;
+pub mod feature_simplify;
 pub mod mesh_reduce;
 
 pub(crate) use solidcore_kernel::{
