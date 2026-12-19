@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value, json};
 use solidcraft_doc::config::Column;
 use solidcraft_doc::expr::Kind;
+use solidcraft_doc::text_params::{self, TextParam};
 use solidcraft_doc::{Document, Feature, FeatureKind, Param, expr};
 
 use super::CommandSpec;
@@ -707,7 +708,12 @@ fn timeline_steps(
     // has to let each one evaluate).
     let mut known: BTreeSet<String> = BTreeSet::new();
     let mut pending: Vec<&Param> = doc.params.iter().filter(|p| !p.model).collect();
-    let flush = |pending: &mut Vec<&Param>, known: &mut BTreeSet<String>, namespace_ids: &BTreeMap<u64, u64>, out: &mut Vec<Value>| {
+    let mut texts: Vec<&TextParam> = doc.text_params.iter().collect();
+    let flush = |pending: &mut Vec<&Param>,
+                 texts: &mut Vec<&TextParam>,
+                 known: &mut BTreeSet<String>,
+                 namespace_ids: &BTreeMap<u64, u64>,
+                 out: &mut Vec<Value>| {
         while let Some(i) = pending.iter().position(|p| {
             let ns_ready = doc
                 .user_parameter_groups
@@ -718,6 +724,21 @@ fn timeline_steps(
         }) {
             let p = pending.remove(i);
             let mut params = json!({"name": p.name, "expression": p.expr, "unit": p.unit});
+            if let Some(o) = params.as_object_mut() {
+                if !p.comment.is_empty() {
+                    o.insert("comment".into(), json!(p.comment));
+                }
+                if doc.favorites.contains(&p.name) {
+                    o.insert("favorite".into(), json!(true));
+                }
+            }
+            out.push(step("parameters.add", params));
+            known.insert(p.name.clone());
+        }
+        // Text parameters read numbers and each other, never the other way round.
+        while let Some(i) = texts.iter().position(|p| !p.built || text_params::references(&p.text).iter().all(|r| known.contains(r))) {
+            let p = texts.remove(i);
+            let mut params = json!({"name": p.name, "expression": text_params::exported(&p.text, p.built), "unit": text_params::TEXT_UNIT});
             if let Some(o) = params.as_object_mut() {
                 if !p.comment.is_empty() {
                     o.insert("comment".into(), json!(p.comment));
@@ -797,7 +818,7 @@ fn timeline_steps(
         match event {
             Event::Feature(f) => {
                 sim_next = sim_next.max(f.id.saturating_add(1));
-                flush(&mut pending, &mut known, &namespace_ids, &mut out);
+                flush(&mut pending, &mut texts, &mut known, &namespace_ids, &mut out);
                 // The feature keeps its id; its references follow the items to
                 // the ids the replay gives them.
                 let mut feature = serde_json::to_value(f).map_err(|e| EngineError::Other(e.to_string()))?;
@@ -969,12 +990,17 @@ fn timeline_steps(
     for g in &req_tree {
         emit_namespace(g, &mut sim_next, &mut namespace_ids, &mut used_ns_ids, &mut out);
     }
-    flush(&mut pending, &mut known, &namespace_ids, &mut out);
+    flush(&mut pending, &mut texts, &mut known, &namespace_ids, &mut out);
     if let Some(p) = pending.first() {
         return Err(EngineError::Other(format!(
             "parameter `{}` refers to a parameter this design does not define (or to itself): fix it before exporting a script",
             p.name
         )));
+    }
+
+    if !texts.is_empty() {
+        let names: Vec<&str> = texts.iter().map(|p| p.name.as_str()).collect();
+        omitted.push(format!("text parameters built from a parameter the script does not create ({})", names.join(", ")));
     }
 
     // ---- assembly: named origins, joints, motion links ----
@@ -1155,7 +1181,8 @@ fn timeline_steps(
     for (name, comment) in &doc.param_comments {
         out.push(step("parameters.comment", json!({"name": name, "comment": comment})));
     }
-    let users: BTreeSet<&str> = doc.params.iter().filter(|p| !p.model).map(|p| p.name.as_str()).collect();
+    let users: BTreeSet<&str> =
+        doc.params.iter().filter(|p| !p.model).map(|p| p.name.as_str()).chain(doc.text_params.iter().map(|p| p.name.as_str())).collect();
     for name in doc.favorites.iter().filter(|n| !users.contains(n.as_str())) {
         out.push(step("parameters.favorite", json!({"name": name, "favorite": true})));
     }
@@ -1183,7 +1210,10 @@ fn timeline_steps(
 
     // The configuration table, once the features, parameters and bodies its columns name exist.
     if !doc.configs.is_empty() {
-        match config_steps(doc, has_body, &mut omitted) {
+        // A text parameter the script left out (it reads a parameter the script does not create)
+        // is no column for a replay to configure.
+        let left_out: Vec<&str> = texts.iter().map(|p| p.name.as_str()).collect();
+        match config_steps(doc, has_body, &left_out, &mut omitted) {
             Ok(steps) => out.extend(steps),
             Err(why) => omitted.push(format!("configurations ({why})")),
         }
@@ -1199,16 +1229,22 @@ fn timeline_steps(
 /// active row. Row ids are not kept (a row is found by its name). `Err` says why the table
 /// can't be written, and then none of it is: a replay that stops at one of its steps is worse
 /// than a table listed as left out.
-fn config_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, omitted: &mut Vec<String>) -> std::result::Result<Vec<Value>, String> {
+fn config_steps(
+    doc: &Document,
+    has_body: &dyn Fn(&str) -> bool,
+    left_out_texts: &[&str],
+    omitted: &mut Vec<String>,
+) -> std::result::Result<Vec<Value>, String> {
     let table = &doc.configs;
     let mut out = Vec::new();
-    // The parameters the script creates: the design's own and the inputs the features name. Text
-    // parameters are not among them.
+    // The parameters the script creates: the design's own, the inputs the features name, and the
+    // text parameters.
     let known = doc.all_param_exprs();
     for column in &table.columns {
         let params = match column {
             Column::Param(name) => {
-                if !known.iter().any(|(known, _, _)| known == name) {
+                let text = doc.text_param(name).is_some() && !left_out_texts.contains(&name.as_str());
+                if !known.iter().any(|(known, _, _)| known == name) && !text {
                     return Err(format!("a column for parameter `{name}`, which the script does not create"));
                 }
                 json!({"param": name})
