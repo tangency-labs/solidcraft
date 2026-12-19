@@ -40,6 +40,16 @@ use solidcraft_math::prelude::*;
 fn fail(s: &str) -> KernelError {
     KernelError::Invalid(format!("cylinder emboss: {s}"))
 }
+/// Why a profile clear of a partial wall's endcaps is refused: it runs past a side edge of the
+/// wall (#34336). `wall` is the width round the wall between its side edges, the planes tangent
+/// to it included when `flats`; the profile's width round the wall is its box's
+/// ([`cad_geom::profile::Region2Geom::bounds`]), which follows its curves, not their control points.
+fn past_side_edge(region: &Region2, wall: f64, flats: bool, tol: f64) -> KernelError {
+    let width = region.bounds().size().x;
+    let on = if flats { "the wall with the planes tangent to it" } else { "the wall" };
+    let fix = if width >= wall - 2.0 * tol { "make the profile narrower" } else { "move the profile round onto the wall" };
+    fail(&format!("profile runs past a side edge of the cylindrical wall: it is {width:.2} mm wide round the wall, and {on} {wall:.2} mm; {fix}"))
+}
 /// Why an emboss onto a picked face is refused when a profile lies off it, and what to do.
 const NOT_ON_FACE: &str = "a profile does not lie on the cylindrical face it is tangent to (it is off the face, or in a cut or hole of it)";
 /// Why a wall whose boundary has a curve the wrap cannot follow is refused: its outline is read
@@ -861,6 +871,17 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                             }
                             if bx1 - bx0 >= std::f64::consts::TAU * r - close_tol {
                                 return Err(fail("profile wraps a full turn without closing cleanly around the cylinder"));
+                            }
+                        }
+                        // On a partial wall, profiles clear of both endcaps can only have run
+                        // past a side edge of the wall (or of the planes tangent to it): say so,
+                        // with the two widths, so the profile can be made narrower or moved (#34336).
+                        if whole.is_none() && outline.is_none() && !full_turn {
+                            let (ylo, yhi) = (Vec2::new(f64::NEG_INFINITY, lo + tol), Vec2::new(f64::INFINITY, hi - tol));
+                            let clear_of_endcaps =
+                                unoriented.iter().flat_map(|g| g.loops()).flat_map(|l| &l.segs).all(|t| clear_within(*t, ylo, yhi, tol, &mut 256));
+                            if clear_of_endcaps {
+                                return Err(past_side_edge(region, strip_hi - strip_lo, !flats.is_empty(), tol));
                             }
                         }
                         return Err(fail(if outline.is_some() {
@@ -3408,6 +3429,31 @@ mod tests {
         assert!(e.to_string().contains("an edge of a plane tangent"), "{e}");
     }
 
+    /// #34336: past a side edge, a profile is told to get narrower once its width round the wall
+    /// reaches the wall's less the two clearances, and to move otherwise. A curved side's width
+    /// is its curve's own: the cubic (2,5), (14,5), (14,15), (2,15) turns at x = 11, so the
+    /// profile is 9 wide, where a polyline within a thousandth reads about 8.99924 and would send
+    /// a profile exactly as wide as a 9 wall to be moved, which cannot fit it.
+    #[test]
+    fn a_curved_profile_as_wide_as_the_wall_is_told_to_get_narrower() {
+        let v = Vec2::new;
+        let region = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    Seg2::Cubic { p0: v(2., 5.), p1: v(14., 5.), p2: v(14., 15.), p3: v(2., 15.) },
+                    Seg2::Line { a: v(2., 15.), b: v(2., 5.) },
+                ],
+            },
+            holes: vec![],
+        };
+        let tol = 1e-6;
+        let e = past_side_edge(&region, 9., false, tol).to_string();
+        assert!(e.contains("it is 9.00 mm wide round the wall, and the wall 9.00 mm; make the profile narrower"), "{e}");
+        // A tenth of a micron wider than the profile and its clearances: it fits once moved.
+        let e = past_side_edge(&region, 9. + 2. * tol + 1e-4, false, tol).to_string();
+        assert!(e.contains("move the profile round onto the wall"), "{e}");
+    }
+
     #[test]
     fn the_wrap_onto_a_plane_stops_at_its_end_and_takes_a_chamfered_edge() {
         let seam = 5. * std::f64::consts::PI;
@@ -3417,8 +3463,9 @@ mod tests {
         };
         // Past the plane's far end, 5 on from the seam.
         let short = round_ended(5.);
-        let e = emboss_cylinder(&short, &on_round_end(), &[rect(12., seam + 6.)], 0.5).map(|_| ()).unwrap_err();
-        assert!(e.to_string().contains("seam or endcap"), "{e}");
+        let e = emboss_cylinder(&short, &on_round_end(), &[rect(12., seam + 6.)], 0.5).map(|_| ()).unwrap_err().to_string();
+        // A side edge, not an endcap (#34336): the profile, 6 high about mid-height, is clear of both.
+        assert!(e.contains("runs past a side edge") && e.contains("planes tangent to it") && e.contains("move the profile"), "{e}");
         // A corner on the seam itself.
         let e = emboss_cylinder(&short, &on_round_end(), &[rect(12., seam)], 0.5).map(|_| ()).unwrap_err();
         assert!(e.to_string().contains("touches the seam"), "{e}");
