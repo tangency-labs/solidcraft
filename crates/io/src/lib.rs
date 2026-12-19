@@ -254,6 +254,7 @@ pub use step_pmi::PmiReport;
 pub use svg::CurveWarning;
 pub use svg::SVG_DEFAULT_DPI;
 pub use svg::SvgDrawing;
+pub use svg::SvgLeftOut;
 pub use svg::decode_svg;
 pub use svg::read_svg;
 pub use svg::read_svg_drawing;

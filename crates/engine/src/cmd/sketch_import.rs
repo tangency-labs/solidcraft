@@ -342,7 +342,8 @@ fn read_drawing(p: &Value, cmd: &str, svg: bool) -> Result<Drawing> {
     let text = source_text(p, cmd, svg)?;
     let dpi = dpi_of(p, cmd, svg)?;
     let (geom, warnings) = if svg {
-        solidcraft_io::read_svg_drawing_at(&text, dpi).map(|d| (d.geometry, d.warnings.iter().map(ToString::to_string).collect()))
+        solidcraft_io::read_svg_drawing_at(&text, dpi)
+            .map(|d| (d.geometry, d.warnings.iter().map(ToString::to_string).chain(d.left_out.warnings()).collect()))
     } else {
         solidcraft_io::read_dxf(&text).map(|g| (g, Vec::new()))
     }
@@ -2598,6 +2599,33 @@ EOF
         let r = s.execute("sketch.insert_svg", &json!({"text": only, "group": true})).unwrap();
         assert!(r.get("group").is_none(), "{r}");
         assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("no curves to make a group")), "{r}");
+    }
+
+    /// What an SVG holds that is not outlines is named in the reply, with a count, instead of
+    /// vanishing: pictures, `use` of another file, `use` of an id the file lacks. Pictures in
+    /// `defs` are not drawn where they are defined, so only the one a `use` draws is counted: two
+    /// drawn in place and one by `use` make three.
+    #[test]
+    fn an_svg_says_which_pictures_and_references_it_left_out() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="40mm" height="40mm" viewBox="0 0 40 40">
+            <defs><image id="d" width="4" height="4" xlink:href="data:image/png;base64,iVBORw0KGgo="/></defs>
+            <path d="M0 0 H40 V40 H0 Z"/>
+            <image x="1" y="1" width="4" height="4" xlink:href="logo.png"/>
+            <image x="9" y="1" width="4" height="4" xlink:href="data:image/png;base64,iVBORw0KGgo="/>
+            <use xlink:href="parts.svg#bolt"/><use href="#nothing"/><use href="#d"/></svg>"##;
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let r = s.execute("sketch.insert_svg", &json!({"text": svg})).unwrap();
+        assert_eq!(r["curves"], 4, "{r}");
+        let words: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
+        assert!(words.iter().any(|w| w.starts_with("3 <image> picture(s)")), "{words:?}");
+        assert!(words.iter().any(|w| w.starts_with("1 <use> element(s) point into another file")), "{words:?}");
+        assert!(words.iter().any(|w| w.starts_with("1 <use> element(s) point at an id the file does not hold")), "{words:?}");
+        // A file of outlines alone says nothing.
+        let plain = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="40mm" viewBox="0 0 40 40"><path d="M0 0 H40 V40 H0 Z"/></svg>"#;
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let r = s.execute("sketch.insert_svg", &json!({"text": plain})).unwrap();
+        assert!(r.get("warnings").is_none(), "{r}");
     }
 
     /// `group` must be true or false: anything else is refused before the drawing is read, and
