@@ -100,6 +100,15 @@ pub fn draft(_b: &Body, _faces: &[Vec3], _neutral: &Plane, _pull: Vec3, _angle: 
     refused("draft")
 }
 
+/// Tilt the faces of `b` at indices `faces` by `angle` about their line on the neutral plane, as
+/// [`draft`] tilts the faces near points.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn draft_faces(_b: &Body, _faces: &[usize], _neutral: &Plane, _pull: Vec3, _angle: f64) -> Result<Body> {
+    refused("draft faces")
+}
+
 /// `region` extruded `length` along `dir_sign` × the plane's normal with its sides sloping by
 /// `taper` (radians), sharp corners closed as `corner` says.
 ///
@@ -1313,6 +1322,15 @@ pub fn loft_section_closed(_chain: &[Seg2]) -> bool {
     unanswered("loft_section_closed", false)
 }
 
+/// Whether a section of a loft through 3D sketch curves is closed: a planar one whose ends
+/// meet at the sketch chain's join tolerance, a 3D one whose path ends where it starts.
+///
+/// Unanswered in the stub build (`super::unanswered`).
+#[must_use]
+pub fn space_loft_section_closed(_section: &SpaceLoftSection) -> bool {
+    unanswered("space_loft_section_closed", false)
+}
+
 /// Whether a planar sketch chain spans a plane of its own (solidcore's
 /// `loft_section_spans_plane`): a section `loft_sheet_square_ends` can be square to.
 ///
@@ -1470,6 +1488,14 @@ pub type ExtendOptions<'a> = solidcraft_kernel_api::op_values::ExtendOptions<'a,
 /// # Errors
 /// Always, in the stub build.
 pub fn extend_surface(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -> Result<Body> {
+    refused("extend surface")
+}
+
+/// [`extend_surface`], with what the caller may want to say about the extension.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extend_surface_noted(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -> Result<(Body, Vec<crate::ExtendNote>)> {
     refused("extend surface")
 }
 

@@ -1067,6 +1067,35 @@ impl Document {
         self.occurrences.iter().filter(move |o| !inactive.contains(&o.id))
     }
 
+    /// The active occurrences another one places, each with the one it follows and how: a mirror
+    /// image kept following its source (`component.mirror`), and a component-pattern copy, placed
+    /// from its seed. Neither moves on its own, whatever its own joints leave it.
+    pub fn followed_occurrences(&self) -> std::collections::HashMap<u64, (u64, &'static str)> {
+        let present: std::collections::HashSet<u64> = self.active_occurrences().map(|o| o.id).collect();
+        let mut follows = std::collections::HashMap::new();
+        for m in &self.assembly.mirrors {
+            if m.occurrence != m.source && present.contains(&m.occurrence) && present.contains(&m.source) {
+                follows.entry(m.occurrence).or_insert((m.source, "mirror"));
+            }
+        }
+        for (copy, seed) in self.pattern_occurrence_seeds() {
+            follows.entry(copy).or_insert((seed, "pattern"));
+        }
+        follows
+    }
+
+    /// The active top-level occurrences that are not grounded and that the joints leave free, in
+    /// document order, with how many degrees of freedom `dof` (a joint solve's) gives each. One
+    /// no joint reaches is missing from `dof` and has all 6. Mirror images and pattern copies are
+    /// in it too: [`Self::followed_occurrences`] tells them apart.
+    pub fn loose_occurrences(&self, dof: &std::collections::BTreeMap<u64, usize>) -> Vec<(u64, usize)> {
+        self.active_occurrences()
+            .filter(|o| o.parent == 0 && !o.grounded)
+            .map(|o| (o.id, dof.get(&o.id).copied().unwrap_or(6)))
+            .filter(|(_, left)| *left > 0)
+            .collect()
+    }
+
     /// The first occurrence of a component (its placement for authoring).
     pub fn occurrence_of(&self, component: u64) -> Option<&crate::Occurrence> {
         self.occurrences.iter().find(|o| o.component == component)
