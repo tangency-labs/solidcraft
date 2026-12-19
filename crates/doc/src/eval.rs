@@ -17314,15 +17314,44 @@ fn edge_within_reach(b: &ModelBody, p: Vec3) -> Option<f64> {
 fn resolve_edges(b: &Body, pts: &[Vec3], refs: &[Option<&EdgeRef>], allow_nearest: bool, warning: &mut Option<String>) -> Result<Vec<(usize, Vec3)>> {
     let now = b.exact_bounds()?;
     let size = now.diagonal();
-    let edges = 0..b.edge_count();
     let tight = (size * 2e-3).max(1e-3);
     let reach = blend_edge_reach(size);
-    let dist = |p, e| kernel::edge_distance(b, e, p).map(|d| d.unwrap_or(f64::INFINITY));
+    // Each edge's box from a coarse tessellation, grown by the tessellation's sag: an edge whose
+    // box is out of range of a point is not measured exactly. Where no tessellation is made,
+    // every edge is a candidate, as the exact answer is the same.
+    let sag = (size * 1e-3).max(1e-3);
+    let boxes: Option<Vec<(Vec3, Vec3)>> = b.edge_polylines(sag).ok().map(|lines| {
+        lines
+            .iter()
+            .map(|pts| {
+                let mut lo = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+                let mut hi = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for v in pts {
+                    lo = Vec3::new(lo.x.min(v.x), lo.y.min(v.y), lo.z.min(v.z));
+                    hi = Vec3::new(hi.x.max(v.x), hi.y.max(v.y), hi.z.max(v.z));
+                }
+                (lo, hi)
+            })
+            .collect()
+    });
+    let edge_count = b.edge_count();
+    // The edges whose box lies within `range` of `p` (all of them where no boxes were made).
+    let candidates = |p: Vec3, range: f64| -> Vec<usize> {
+        let Some(boxes) = &boxes else { return (0..edge_count).collect() };
+        let r = range + 4.0 * sag;
+        boxes
+            .iter()
+            .take(edge_count)
+            .enumerate()
+            .filter(|(_, (lo, hi))| !(p.x < lo.x - r || p.x > hi.x + r || p.y < lo.y - r || p.y > hi.y + r || p.z < lo.z - r || p.z > hi.z + r))
+            .map(|(e, _)| e)
+            .collect()
+    };
+    // An edge whose distance cannot be measured is not near.
+    let dist = |p, e| kernel::edge_distance(b, e, p).ok().flatten().unwrap_or(f64::INFINITY);
     let (mut out, mut moved, mut lost) = (Vec::new(), 0usize, 0usize);
     for (k, &p) in pts.iter().enumerate() {
-        let distances = edges.clone().map(|e| dist(p, e)).collect::<kernel::Result<Vec<_>>>()?;
-        let on = distances.iter().any(|&d| d <= tight);
-        if on {
+        if candidates(p, tight).into_iter().any(|e| dist(p, e) <= tight) {
             out.push((k, p));
             continue;
         }
@@ -17339,23 +17368,26 @@ fn resolve_edges(b: &Body, pts: &[Vec3], refs: &[Option<&EdgeRef>], allow_neares
                 map(p.y, r.min.y, r.max.y, now.min.y, now.max.y),
                 map(p.z, r.min.z, r.max.z, now.min.z, now.max.z),
             );
-            let mut fits = false;
-            for e in edges.clone() {
+            let fits = candidates(q, tight).into_iter().any(|e| {
                 let d = b.edge_line(e).map_or(Vec3::ZERO, |line| line.direction);
-                if dist(q, e)? <= tight && (r.dir.len() < 0.5 || d.cross(r.dir).len() < 1e-3) {
-                    fits = true;
-                    break;
-                }
-            }
+                (r.dir.len() < 0.5 || d.cross(r.dir).len() < 1e-3) && dist(q, e) <= tight
+            });
             if fits {
                 out.push((k, q));
                 continue;
             }
         }
+        // The nearest edge: only edges within the farthest a pick may follow are measured. An
+        // edge beyond that is farther than any accepted nearest edge and its margin over it.
+        let range = if allow_nearest { (size * 0.25).max(reach) + tight } else { reach };
         let mut best: Option<(f64, Vec3)> = None;
         let mut second = f64::INFINITY;
-        for (e, d) in distances.into_iter().enumerate() {
-            let Some(mid) = kernel::edge_middle(b, e)? else { continue };
+        for e in candidates(p, range) {
+            let d = dist(p, e);
+            if !d.is_finite() {
+                continue;
+            }
+            let Some(mid) = kernel::edge_middle(b, e).ok().flatten() else { continue };
             if best.is_none_or(|(bd, _)| d < bd) {
                 if let Some((bd, _)) = best {
                     second = second.min(bd);
@@ -40142,6 +40174,48 @@ mod blend_reference_hardening_tests {
         let mut warning = None;
         assert_eq!(resolve_edges(&solid, &[pick], &[], false, &mut warning).unwrap(), vec![(0, pick)]);
         assert_eq!(warning, None);
+    }
+
+    /// A plate with 32 x 32 round holes (about 3,100 edges) and 24 picks on hole rims, as a fillet
+    /// re-evaluation resolves them: every pick on an edge stays where it is, and the time taken is printed beside the same picks resolved against a
+    /// tessellation of every edge as before the exact measure.
+    #[test]
+    fn resolve_edges_on_a_many_edge_body_keeps_picks_and_prints_its_time() {
+        let (n, pitch, radius) = (32usize, 10.0, 2.0);
+        let plate = kernel::box_solid(Vec3::ZERO, Vec3::new(n as f64 * pitch, n as f64 * pitch, 5.0)).unwrap();
+        let tools: Vec<Body> = (0..n * n)
+            .map(|i| {
+                let c = Vec3::new(((i % n) as f64 + 0.5) * pitch, ((i / n) as f64 + 0.5) * pitch, -1.0);
+                kernel::cylinder(c, Vec3::Z, radius, 7.0).unwrap()
+            })
+            .collect();
+        let refs: Vec<&Body> = tools.iter().collect();
+        let tool = kernel::union_all(&refs).unwrap();
+        let solid = kernel::boolean(&plate, &tool, BoolOp::Cut).unwrap().unwrap();
+        let edge_count = solid.edge_count();
+        assert!(edge_count >= 3000, "{edge_count}");
+        let picks: Vec<Vec3> = (0..24)
+            .map(|k| {
+                let (i, j) = ((k * 7) % n, (k * 13) % n);
+                Vec3::new((i as f64 + 0.5) * pitch + radius, (j as f64 + 0.5) * pitch, 5.0)
+            })
+            .collect();
+        let mut warning = None;
+        let began = std::time::Instant::now();
+        let got = resolve_edges(&solid, &picks, &[], false, &mut warning).unwrap();
+        let exact = began.elapsed();
+        assert_eq!(got.len(), 24, "{warning:?}");
+        assert!(got.iter().all(|&(k, p)| p == picks[k]));
+        // Before: every edge tessellated once, each pick tested against every segment.
+        let size = solid.size();
+        let tight = (size * 2e-3).max(1e-3);
+        let began = std::time::Instant::now();
+        let edges = solid.edges((size * 1e-3).max(1e-3)).unwrap();
+        let dist = |p: Vec3, e: &kernel::EdgeInfo| e.points.windows(2).map(|w| p.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
+        let kept = picks.iter().filter(|&&p| edges.iter().any(|e| dist(p, e) <= tight)).count();
+        let tessellated = began.elapsed();
+        assert_eq!(kept, 24);
+        eprintln!("RESOLVE_EDGES_TIMING edges={edge_count} picks={} this_branch={exact:?} tessellated_before={tessellated:?}", picks.len());
     }
 
     /// #4341: `edge_maker_ids` extracts direct face makers (base, nested blend/inner, and copies)
