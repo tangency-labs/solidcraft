@@ -50,6 +50,14 @@ impl PlanarTensor {
         })
     }
 
+    /// The plane's unit normal, `u × v`: the side of the net's natural normal `∂S/∂u × ∂S/∂v`
+    /// at the middle of the domain [`PlanarTensor::of`] was given (`v` is the normal turned
+    /// from `u`, so this is that normal again), the side the patch's offsets go.
+    #[must_use]
+    pub fn normal(&self) -> Option<Vec3> {
+        self.u.cross(self.v).normalized()
+    }
+
     /// Project all the controls of a spline into the plane in their native parameter.
     pub fn parameter_curve(self, curve: Curve) -> Option<Curve2> {
         let point = |x, y, z, w| {

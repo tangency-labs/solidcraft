@@ -1,6 +1,6 @@
 //! IGES 5.3 import, written from the published specification. The file's manifold solid B-reps
 //! (186), shells (514) that no solid holds (open bodies, or solids when they close) and trimmed
-//! or bounded surfaces (144, 143) and bare B-spline (128) and ruled (118) surfaces (sewn into
+//! or bounded surfaces (144, 143) and bare B-spline (128), ruled (118) and offset (140) surfaces (sewn into
 //! shells by their shared edges) are
 //! restated as an equivalent STEP exchange and read by the STEP reader, so both formats share
 //! one geometry and topology path.
@@ -585,6 +585,18 @@ impl Net {
         let column = (0..n).map(|j| self.row(j)?.eval_h(u)).collect::<Option<Vec<_>>>()?;
         Nurbs { deg: self.m2, knots: self.t_knots.clone(), pts: column }.eval(v)
     }
+    /// The net as solidcore's record surface.
+    fn record(&self) -> solidcore_record::brep::Surface {
+        use solidcore_record::brep::Surface;
+        let (u_knots, v_knots) = (self.s_knots.clone(), self.t_knots.clone());
+        if self.weights.iter().flatten().all(|w| (w - 1.0).abs() <= 1e-12) {
+            Surface::Spline { u_knots, v_knots, points: self.pts.clone() }
+        } else {
+            let homogeneous = self.pts.iter().enumerate().map(|(i, row)| (0..row.len()).filter_map(|j| self.h(i, j)).collect()).collect();
+            Surface::RationalSpline { u_knots, v_knots, homogeneous }
+        }
+    }
+
     /// A record's B-spline surface (solidcore's), when it is one with a consistent net.
     fn of_record(s: &solidcore_record::brep::Surface) -> Option<Net> {
         use solidcore_record::brep::Surface;
@@ -1095,7 +1107,15 @@ impl<'a> Tr<'a> {
                 let vec = self.o.add(format!("VECTOR('',#{dd},{})", r(norm(v))));
                 Ok(self.o.add(format!("SURFACE_OF_LINEAR_EXTRUSION('',#{},#{vec})", seg.curve)))
             }
-            140 => Err(format!("entity {seq}: offset surfaces are not read")),
+            140 => {
+                // O(u, v) = S(u, v) + D N(u, v), N the unit natural normal of S (IGES 5.3
+                // §4.30); STEP's OFFSET_SURFACE is the same along its basis's normal. The offset
+                // indicator (parameters 1 to 3) takes no part in the evaluation.
+                let base = self.i(seq, 5)?;
+                let d = self.offset_distance(seq, base, &x)?;
+                let b = self.surface(base, &x)?;
+                Ok(self.o.add(format!("OFFSET_SURFACE('',#{b},{},.F.)", r(d))))
+            }
             t => Err(format!("surface type {t} is not read")),
         }
     }
@@ -1301,14 +1321,60 @@ impl<'a> Tr<'a> {
         *s
     }
 
-    /// The natural boundary of a B-spline (128) or ruled (118) surface (its four edge curves),
-    /// for trimmed surfaces with no outer curve and for untrimmed ones.
+    /// The offset distance of an offset surface (140) along the natural normal of its base as
+    /// the base is written, in millimetres. A base whose own net is placed (128, 118) by a
+    /// transform that mirrors has its natural normal turned with the mirror, so the distance
+    /// changes sign to keep the offset on the side the file puts it.
+    fn offset_distance(&self, seq: i64, base: i64, x: &Xf) -> R<f64> {
+        let typ = self.de(base)?.typ;
+        if typ == 140 {
+            return Err(format!("entity {seq}: an offset of an offset surface is not read"));
+        }
+        let d = self.n(seq, 4)? * self.f.unit * x.scale();
+        if !d.is_finite() {
+            return Err(format!("entity {seq}: offset distance not finite"));
+        }
+        let mirrored = (typ == 128 || typ == 118) && x.then(&self.own_xf(base, 0)?).det() < 0.0;
+        Ok(if mirrored { -d } else { d })
+    }
+
+    /// The natural boundary of an offset surface (140) over a planar B-spline or ruled base: the
+    /// base's boundary moved by the offset distance along the base's natural normal, exact since
+    /// the offset of a plane is the plane moved. Over a curved base the boundary edges are
+    /// offset curves, which are not read: refused.
+    fn offset_boundary(&mut self, seq: i64, xf: &Xf) -> R<Vec<Seg>> {
+        let x = xf.then(&self.own_xf(seq, 0)?);
+        let base = self.i(seq, 5)?;
+        let d = self.offset_distance(seq, base, &x)?;
+        let mut net = self.net(base, &x)?;
+        let normal = solidcore_ops::face_surface::planar_spline_normal(&net.record())
+            .map_err(|e| format!("entity {seq}: offset surface not read: {e}"))?
+            .ok_or_else(|| format!("entity {seq}: an untrimmed offset surface is read over a planar base only"))?;
+        let shift = Xf([[1.0, 0.0, 0.0, d * normal[0]], [0.0, 1.0, 0.0, d * normal[1]], [0.0, 0.0, 1.0, d * normal[2]]]);
+        for row in &mut net.pts {
+            for p in row.iter_mut() {
+                *p = shift.point(*p);
+            }
+        }
+        self.net_boundary(&net)
+    }
+
+    /// The natural boundary of a B-spline (128), ruled (118) or offset (140) surface (its four
+    /// edge curves), for trimmed surfaces with no outer curve and for untrimmed ones.
     fn natural_boundary(&mut self, seq: i64, xf: &Xf) -> R<Vec<Seg>> {
         let typ = self.de(seq)?.typ;
+        if typ == 140 {
+            return self.offset_boundary(seq, xf);
+        }
         if typ != 128 && typ != 118 {
             return Err(format!("entity {seq}: an untrimmed {typ} surface has no boundary"));
         }
         let net = self.net(seq, xf)?;
+        self.net_boundary(&net)
+    }
+
+    /// The four edge curves of a control net, as [`Tr::natural_boundary`] gives them.
+    fn net_boundary(&mut self, net: &Net) -> R<Vec<Seg>> {
         let (k1, k2) = (net.pts.len().saturating_sub(1), net.pts.first().map_or(0, |r| r.len().saturating_sub(1)));
         // Clamped knot vectors: the boundary rows are the boundary curves.
         let row = |j: usize| -> R<Nurbs> { net.row(j).ok_or_else(|| "boundary cannot be evaluated".into()) };
@@ -1861,7 +1927,7 @@ fn sew(t: &mut Tr, sw: &mut Sewer, faces: Vec<Draft>) -> Vec<FaceB> {
         .collect()
 }
 
-/// A trimmed (144) or bounded (143) surface, or a bare B-spline (128) or ruled (118) surface, as a face.
+/// A trimmed (144) or bounded (143) surface, or a bare B-spline (128), ruled (118) or offset (140) surface, as a face.
 fn trimmed(t: &mut Tr, tol: f64, seq: i64) -> R<Draft> {
     let de = t.de(seq)?;
     let xf = t.own_xf(seq, 0)?;

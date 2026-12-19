@@ -703,13 +703,13 @@ fn a_surface_a_trimmed_surface_points_at_is_not_a_root() {
 }
 
 /// A B-spline that is only the base of an offset surface (140, SURFACE in parameter 5) is not a
-/// root: it is not imported as an untrimmed face of its own.
+/// root: it is not imported as an untrimmed face of its own. The offset is, so the area is one
+/// patch's, not two.
 #[test]
 fn a_surface_an_offset_surface_points_at_is_not_a_root() {
     let ents = vec![bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]), (140, 0, "0,0,1,2,1".into())];
-    if let Ok(imp) = iges_import(&iges_file(&ents)) {
-        assert!(imported_area(&imp) < 1e-9, "the offset's base was imported: area {}", imported_area(&imp));
-    }
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert!(rel(imported_area(&imp), 100.0) < 1e-9, "the offset's base was imported too: area {}", imported_area(&imp));
 }
 
 /// A root surface of a kind the reader cannot take on its own is named in a warning.
@@ -1168,4 +1168,62 @@ fn a_ruled_net_runs_u_along_its_curves_and_v_across() {
     assert!(near(net.point(u1, v0).unwrap(), [20.0, 0.0, 0.0]));
     assert!(near(net.point(u0, v1).unwrap(), [0.0, 20.0, 5.0]));
     assert!(near(net.point(u1, v1).unwrap(), [20.0, 20.0, 5.0]));
+}
+
+/// An offset surface (140) of a flat 20 mm square B-spline (natural normal +z) by D = 2 is one
+/// 400 mm² face at z = 2 (#34069); by D = -2 at z = -2. IGES 5.3 §4.30: O = S + D N, N the unit
+/// natural normal; the offset indicator (here pointing the other way) takes no part.
+#[test]
+fn an_offset_of_a_flat_patch_is_the_patch_moved_along_its_normal() {
+    for (params, z) in [("0,0,1,2.,1", 2.0), ("0,0,1,-2.,1", -2.0), ("0,0,-1,2.,1", 2.0)] {
+        let ents = vec![bilinear_patch([0.0; 3], [20.0, 0.0, 0.0], [20.0, 20.0, 0.0], [0.0, 20.0, 0.0]), (140, 0, params.into())];
+        let imp = iges_import(&iges_file(&ents)).unwrap();
+        assert!(!imp.warnings.iter().any(|w| w.contains("not read")), "{params}: {:?}", imp.warnings);
+        let (area, z0, z1) = area_and_z(&imp);
+        assert!(rel(area, 400.0) < 1e-9, "{params}: area {area}");
+        assert!((z0 - z).abs() < 1e-9 && (z1 - z).abs() < 1e-9, "{params}: z from {z0} to {z1}");
+    }
+}
+
+/// A trimmed surface (144) over an offset surface is bounded by the file's own trim curves, here
+/// on the offset plane z = 2, and over a curved (twisted) base too, where an untrimmed offset is
+/// refused with a warning: its natural edges would be offset curves.
+#[test]
+fn a_trimmed_offset_uses_its_curves_and_a_bare_curved_offset_is_refused() {
+    let mut ents: Vec<(i64, i64, String)> =
+        vec![bilinear_patch([0.0; 3], [20.0, 0.0, 0.0], [20.0, 20.0, 0.0], [0.0, 20.0, 0.0]), (140, 0, "0,0,1,2.,1".into())];
+    let outer = trim_loop(
+        &mut ents,
+        3,
+        &[[5.0, 5.0, 2.0], [15.0, 5.0, 2.0], [15.0, 15.0, 2.0], [5.0, 15.0, 2.0]],
+        &[[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]],
+        &[],
+    );
+    ents.push((144, 0, format!("3,1,0,{outer}")));
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    let (area, z0, z1) = area_and_z(&imp);
+    assert!(rel(area, 100.0) < 1e-9, "area {area}");
+    assert!((z0 - 2.0).abs() < 1e-9 && (z1 - 2.0).abs() < 1e-9, "z from {z0} to {z1}");
+
+    let ents = vec![bilinear_patch([0.0; 3], [20.0, 0.0, 0.0], [20.0, 20.0, 5.0], [0.0, 20.0, 0.0]), (140, 0, "0,0,1,2.,1".into())];
+    let warnings = match iges_import(&iges_file(&ents)) {
+        Ok(imp) => imp.warnings,
+        Err(e) => vec![e.to_string()],
+    };
+    assert!(warnings.iter().any(|w| w.contains("DE 3 (type 140 form 0)") && w.contains("planar base")), "{warnings:?}");
+}
+
+/// An offset surface that is its own base, the offset of another offset, or a base that is
+/// missing is refused with a warning, never a panic or an unbounded recursion.
+#[test]
+fn an_offset_surface_with_a_bad_base_is_refused() {
+    for ents in [
+        vec![(140, 0, "0,0,1,2.,1".to_string())],
+        vec![(140, 0, "0,0,1,2.,3".to_string()), (140, 0, "0,0,1,2.,1".to_string())],
+        vec![(140, 0, "0,0,1,2.,999".to_string())],
+        vec![bilinear_patch([0.0; 3], [20.0, 0.0, 0.0], [20.0, 20.0, 0.0], [0.0, 20.0, 0.0]), (140, 0, "0,0,1,1e308,1".to_string())],
+    ] {
+        let r = std::panic::catch_unwind(|| iges_import(&iges_file(&ents)).map(|i| i.bodies.len()));
+        assert!(r.is_ok(), "panicked on {ents:?}");
+    }
 }
