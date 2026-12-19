@@ -192,6 +192,49 @@ pub struct SharpEdgesParams {
     /// Add to the current selection instead of replacing it. Default: false.
     #[serde(default)]
     pub add: Option<bool>,
+    /// Which of the sharp edges: `convex` (an outward corner, the edges to break or round),
+    /// `concave` (an inward corner, where faces meet in a valley) or `any`. Sharp edges that
+    /// cannot be classified are in neither and are listed as `unclassified`. Default: any.
+    #[serde(default)]
+    pub convexity: Option<EdgeConvexity>,
+}
+
+/// What `select.sharp_edges` returns: what `select.set` returns, and with a `convexity` the sharp
+/// edges it could not classify.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SharpEdgesResult {
+    /// How many items are selected now.
+    pub selected: usize,
+    /// With `convexity` `convex` or `concave`: the sharp edges that bound no two distinct faces (a
+    /// seam of one face, or an edge of three or more), which the kernel cannot call outward or
+    /// inward. They are in neither selection. Left out when there are none. (An edge the kernel
+    /// fails to evaluate along its whole length is not detected and counts as inward.)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unclassified: Vec<UnclassifiedEdge>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// A sharp edge `convexity` could not classify.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UnclassifiedEdge {
+    /// The body it belongs to.
+    pub body: String,
+    /// Its index, as `model.edges` lists it.
+    pub edge: usize,
+}
+
+/// Which side of a sharp edge the material is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeConvexity {
+    /// An outward corner: the faces' material is on the inside of the turn.
+    Convex,
+    /// An inward corner, where the faces meet in a valley.
+    Concave,
+    /// Both (the default).
+    Any,
 }
 
 /// Select the closed loop of edges around a face that holds one edge (#18094): the edges of that

@@ -2298,6 +2298,69 @@ fn select_sharp_edges_takes_creases_over_the_angle_and_never_a_rounds_tangent_ed
     assert_eq!(history, (s.undo.len(), s.redo.len()));
 }
 
+/// `convexity` picks the outward corners (the edges to break) or the inward ones: a 40 x 20 x 10
+/// slab with a 20 x 20 x 10 step on it is an L-shaped prism with 18 edges at 90°, 17 turning
+/// outward and the one where the step meets the slab turning inward. Without it all 18 are taken,
+/// as before; a refused value leaves the selection as it was.
+#[test]
+fn select_sharp_edges_takes_the_outward_corners_or_the_inward_ones() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":40,"width":20,"height":10,"body_name":"Block"}));
+    run(&mut s, "solid.box", json!({"corner":[0,0,10],"length":20,"width":20,"height":10,"operation":"join","targets":["Block"]}));
+    assert_eq!(run(&mut s, "select.sharp_edges", json!({}))["selected"], 18);
+    assert_eq!(run(&mut s, "select.sharp_edges", json!({"convexity": "any"}))["selected"], 18);
+    assert_eq!(run(&mut s, "select.sharp_edges", json!({"convexity": "convex"}))["selected"], 17);
+    for sel in &s.selection {
+        let Sel::Edge { point, .. } = sel else { panic!("not an edge: {sel:?}") };
+        // The inward edge runs along y where the step (x up to 20) meets the slab's top (z = 10).
+        assert!(!((point.x - 20.0).abs() < 1e-6 && (point.z - 10.0).abs() < 1e-6), "the inward edge is taken: {point:?}");
+    }
+    assert!(run(&mut s, "select.sharp_edges", json!({"convexity": "convex"})).get("unclassified").is_none(), "every edge is between two faces");
+    assert_eq!(run(&mut s, "select.sharp_edges", json!({"convexity": "concave"}))["selected"], 1);
+    let Some(Sel::Edge { point, .. }) = s.selection.first().cloned() else { panic!("no edge: {:?}", s.selection) };
+    assert!((point.x - 20.0).abs() < 1e-6 && (point.z - 10.0).abs() < 1e-6, "{point:?}");
+    // Every edge turns 90°: above that angle none is taken, either way.
+    assert_eq!(run(&mut s, "select.sharp_edges", json!({"convexity": "convex", "angle_deg": 91}))["selected"], 0);
+    let selected = s.selection.clone();
+    for params in [json!({"convexity": "round"}), json!({"convexity": 1})] {
+        assert!(s.execute("select.sharp_edges", &params).is_err(), "{params}");
+        assert_eq!(s.selection, selected);
+    }
+}
+
+/// The same on curved edges: a 20 mm round slug with a bore and a boss on top. The rims of the bore
+/// and the top of the boss turn outward; the circle where the boss meets the slug turns inward.
+#[test]
+fn select_sharp_edges_tells_the_rim_of_a_bore_from_the_foot_of_a_boss() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 10, "base": [0, 0, 0], "axis": "Z", "body_name": "Slug"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 10, "base": [5, 0, 0], "axis": "Z", "operation": "cut", "targets": ["Slug"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 5, "base": [-4, 0, 10], "axis": "Z", "operation": "join", "targets": ["Slug"]}));
+    let picked = |s: &Session| -> Vec<(f64, f64, f64)> {
+        s.selection
+            .iter()
+            .map(|sel| {
+                let Sel::Edge { point, .. } = sel else { panic!("not an edge: {sel:?}") };
+                (point.x, point.y, point.z)
+            })
+            .collect()
+    };
+    // Where an edge's point lies: about the bore's axis, or about the boss's, at which height.
+    let on = |p: &(f64, f64, f64), cx: f64, r: f64, z: f64| ((p.0 - cx).det_hypot(p.1) - r).abs() < 1e-6 && (p.2 - z).abs() < 1e-6;
+    let all = run(&mut s, "select.sharp_edges", json!({}))["selected"].as_u64().unwrap();
+    let convex = run(&mut s, "select.sharp_edges", json!({"convexity": "convex"}))["selected"].as_u64().unwrap();
+    let outward = picked(&s);
+    assert!(outward.iter().any(|p| on(p, 5.0, 2.0, 10.0)), "the bore's top rim: {outward:?}");
+    assert!(outward.iter().any(|p| on(p, 5.0, 2.0, 0.0)), "the bore's bottom rim: {outward:?}");
+    assert!(outward.iter().any(|p| on(p, -4.0, 3.0, 15.0)), "the boss's top rim: {outward:?}");
+    assert!(!outward.iter().any(|p| on(p, -4.0, 3.0, 10.0)), "the boss's foot is inward: {outward:?}");
+    let reply = run(&mut s, "select.sharp_edges", json!({"convexity": "concave"}));
+    let inward = picked(&s);
+    assert!(!inward.is_empty() && inward.iter().all(|p| on(p, -4.0, 3.0, 10.0)), "only the boss's foot: {inward:?}");
+    assert!(reply.get("unclassified").is_none(), "{reply}");
+    assert_eq!(convex + reply["selected"].as_u64().unwrap(), all, "every sharp edge is one or the other");
+}
+
 /// #18096: Select Parallel Edges takes the straight edges parallel to one, by their exact lines:
 /// the four edges of a box that run along the picked one (two of them shortened by the round). With no parameters (command search, a
 /// key, the menu) it takes the selected edge. A curved edge is refused.
