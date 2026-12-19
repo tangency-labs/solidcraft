@@ -11,8 +11,13 @@ impl Form {
         if self.hierarchy.is_some() {
             return Err(error("whole edge-loop insertion requires a base cage"));
         }
-        let (cage, seams) = self.cage.insert_edge_ring(edge, fraction).map_err(error)?;
-        self.replace_cage(cage)?;
+        let (cage, seams) = match &self.symmetry {
+            Some(symmetry) => self.cage.insert_mirrored_edge_ring(edge, fraction, symmetry),
+            None => self.cage.insert_edge_ring(edge, fraction),
+        }
+        .map_err(error)?;
+        // An edge ring only adds points, so the others keep their numbers.
+        self.replace_cage(cage, None)?;
         Ok(seams)
     }
     pub(crate) fn restore_logical_holes(&mut self, edges: &[[usize; 2]], vertices: &[usize], single: bool, tolerance: f64) -> Result<()> {
@@ -38,6 +43,8 @@ impl Form {
         let mut definition = self.definition();
         definition.cage = hierarchy.evaluate().map_err(error)?;
         definition.hierarchy = Some(hierarchy);
+        // Refuse an edit of frozen points before the CAD check names them less precisely.
+        self.check_frozen(&definition.cage, definition.hierarchy.as_ref(), None)?;
         // Qualify the exact CAD result before authoring one Undo checkpoint.
         crate::doc::forms::convert(&definition, tolerance)?;
         let hierarchy = definition.hierarchy.take().ok_or_else(|| error("missing fitted hierarchy"))?;
@@ -91,7 +98,8 @@ impl Form {
         }
         let a = *seeds.first().ok_or_else(|| error("missing first boundary"))?;
         let b = *seeds.get(1).ok_or_else(|| error("missing second boundary"))?;
-        self.adopt_base(cage.bridge_transition([a, b], local).map_err(error)?)
+        // The bridge only adds faces between kept points, so the materialized numbers stay.
+        self.adopt_base(cage.bridge_transition([a, b], local).map_err(error)?, Some(&remap))
     }
 }
 
@@ -158,7 +166,13 @@ impl Form {
         state: Option<&crate::doc::ModelState>,
         tolerance: f64,
     ) -> Result<()> {
-        match self.trace_hierarchical_loop(edge, fraction)? {
+        let records = self.trace_hierarchical_loop(edge, fraction)?;
+        // The mirrored loop would cut this edge, and every face along it, a second time.
+        let crosses = self.symmetry.as_ref().is_some_and(|symmetry| symmetry.partners.get(edge[0]) == Some(&edge[1]));
+        if crosses && (fraction - 0.5).abs() > 4.0 * f64::EPSILON {
+            return Err(error("this edge crosses the mirror plane, so on a refined Form a loop can only cut it in the middle"));
+        }
+        match records {
             Some(records) => self.insert_regular_loop(&records, state, tolerance),
             None => self.insert_aligned_loop(AlignedSeed::Edge(edge, fraction), state, tolerance),
         }
@@ -327,11 +341,7 @@ impl Form {
             symmetry.validate_reflection(&candidate.cage).map_err(error)?;
             candidate.validate_logical_symmetry(symmetry)?;
         }
-        self.checkpoint();
-        candidate.undo = std::mem::take(&mut self.undo);
-        candidate.redo.clear();
-        *self = candidate;
-        Ok(())
+        self.adopt_candidate(candidate, true)
     }
     /// Preserve the complete subdivision continuation, independently of the
     /// new seam targets and the GUI fit tolerance. Match also retains the
