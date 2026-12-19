@@ -114,6 +114,36 @@ pub const THREAD_CLEARANCE_NEGATIVE: &str = "a thread's clearance is 0 or more: 
 pub const THREAD_CLEARANCE_COSMETIC: &str = "a clearance moves a modelled thread's profile: set `modeled: true`, or leave the clearance out";
 /// A clearance on a taper pipe thread, whose fit is made by its taper, not a clearance.
 pub const THREAD_CLEARANCE_TAPER: &str = "a taper pipe thread takes no clearance: it seals along its taper, which a clearance would open";
+
+/// A thread's clearance as it evaluates (#4087): 0 or more, and 0 on a thread that is only listed.
+/// A Thread's and a tapped hole's (#32585) alike.
+pub(super) fn clearance_of(vals: &BTreeMap<String, Value>, clearance: Option<&str>, modeled: bool) -> Result<f64> {
+    let clearance = clearance.map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
+    if !(clearance >= 0.0 && clearance.is_finite()) {
+        return Err(DocError::Invalid(THREAD_CLEARANCE_NEGATIVE.into()));
+    }
+    if clearance > 0.0 && !modeled {
+        return Err(DocError::Invalid(THREAD_CLEARANCE_COSMETIC.into()));
+    }
+    Ok(clearance)
+}
+
+/// Refuses a clearance above 0 that `thread`, cut with `groove`, cannot take: a taper pipe
+/// thread's, or one as deep as the teeth.
+pub(super) fn check_clearance(thread: &crate::ScrewThread, groove: &ThreadGroove, clearance: f64) -> Result<()> {
+    if thread.taper.is_some() {
+        return Err(DocError::Invalid(THREAD_CLEARANCE_TAPER.into()));
+    }
+    if clearance >= groove.basic_depth {
+        return Err(DocError::Invalid(format!(
+            "a clearance of {} mm is as deep as this thread's teeth ({} mm): nothing would be left to engage; give less than {} mm",
+            show_mm(clearance),
+            show_mm(groove.basic_depth),
+            show_mm(groove.basic_depth)
+        )));
+    }
+    Ok(())
+}
 /// Why a Thread's `offset` is refused with a chamfered tip at its start, by the command and by evaluation.
 pub const THREAD_OFFSET_WITH_TIP: &str = "a chamfered tip at the start needs the thread to start at a free end, and with an offset it starts inside the face: leave out the offset, or chamfer only the far end with `tip: both`";
 
@@ -527,17 +557,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
     let shift = if cyl.internal { ask.clearance } else { -ask.clearance };
     let groove = match groove {
         Some(g) if ask.modeled && ask.clearance > 0.0 => {
-            if thread.taper.is_some() {
-                return Err(DocError::Invalid(THREAD_CLEARANCE_TAPER.into()));
-            }
-            if ask.clearance >= g.basic_depth {
-                return Err(DocError::Invalid(format!(
-                    "a clearance of {} mm is as deep as this thread's teeth ({} mm): nothing would be left to engage; give less than {} mm",
-                    show_mm(ask.clearance),
-                    show_mm(g.basic_depth),
-                    show_mm(g.basic_depth)
-                )));
-            }
+            check_clearance(&thread, &g, ask.clearance)?;
             Some(kernel::threads::groove_at_major(&g, 2.0 * (kernel::threads::groove_major_r(&g) + shift)))
         }
         g => g,
@@ -1446,13 +1466,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         return Err(DocError::Invalid("a thread runs to the bottom only when it is modelled and its end does not fade out".into()));
     }
     let offset = offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
-    let clearance = clearance.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
-    if !(clearance >= 0.0 && clearance.is_finite()) {
-        return Err(DocError::Invalid(THREAD_CLEARANCE_NEGATIVE.into()));
-    }
-    if clearance > 0.0 && !*modeled {
-        return Err(DocError::Invalid(THREAD_CLEARANCE_COSMETIC.into()));
-    }
+    let clearance = clearance_of(vals, clearance.as_deref(), *modeled)?;
     if !(offset >= 0.0 && offset.is_finite()) {
         return Err(DocError::Invalid(THREAD_OFFSET_NEGATIVE.into()));
     }
