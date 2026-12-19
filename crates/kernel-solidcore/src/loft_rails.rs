@@ -310,21 +310,6 @@ fn railed_ending(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: R
     // Three or more rails warp each station, which moves its curves' control points: each curve
     // is given the spans the warp needs first, as solidcore gives its own loft's.
     let sections = &if many { refined_for_rails(sections, rails.len())? } else { sections.clone() };
-    let lead = sections.first().map(|s| &s.curves).ok_or_else(|| fail("sections"))?;
-    // Each section's control points in space with their weights (`pctrl`: x, y, z, w) and alone
-    // (`ctrl`).
-    let pctrl: Vec<Vec<Vec<[f64; 4]>>> = sections
-        .iter()
-        .map(|s| {
-            s.curves
-                .iter()
-                .map(|c| {
-                    let (pts, ws) = points(c);
-                    pts.iter().zip(ws).map(|(p, w)| [p.x, p.y, p.z, w]).collect()
-                })
-                .collect()
-        })
-        .collect();
     let ctrl: Vec<Vec<Vec<Vec3>>> = sections.iter().map(|s| s.curves.iter().map(|c| points(c).0).collect()).collect();
     let mut bounds = solidcraft_geom::Aabb3::EMPTY;
     for p in ctrl.iter().flatten().flatten() {
@@ -338,8 +323,7 @@ fn railed_ending(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: R
     // The points the sections' parameters along the loft are measured at: the starts of the
     // matched pieces, on the planes the sections were drawn on. Where several pieces of one drawn
     // curve are joined into one run (#24886), a closed section is one curve, and its start alone
-    // would set its parameter by how far that one point moves; the plain loft between the
-    // sections can then overshoot a section where the rest of it moves less (#25934). Measured
+    // would set its parameter by how far that one point moves. Measured
     // at the pieces, the parameters are those of the loft of the pieces, however they are
     // joined. The pieces pair one to one where every section's curves join as many pieces
     // each, in the same order, and the section carries them; where they do not (open sections
@@ -367,46 +351,20 @@ fn railed_ending(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: R
         return Err(KernelError::Invalid("two loft sections sit on top of each other".into()));
     }
     along.iter_mut().for_each(|u| *u /= total);
-    // The plain loft between the sections: each control point (and its weight) straight between
-    // two sections, the curve (quadratic, or cubic from four) through them across more.
-    let degree = (count - 1).min(3);
-    let across: Vec<Vec<CurveN<4>>> = if count == 2 {
-        Vec::new()
-    } else {
-        (0..n)
-            .map(|k| {
-                (0..lead.get(k).map_or(0, |c| c.ctrl.len()))
-                    .map(|j| {
-                        let pts: Vec<[f64; 4]> = pctrl.iter().filter_map(|s| s.get(k)?.get(j).copied()).collect();
-                        CurveN::interpolate(&along, &pts, degree).map_err(|e| fail(&e.to_string()))
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })
-            .collect::<Result<_>>()?
-    };
-    let plain = |v: f64| -> Result<Vec<Vec<[f64; 4]>>> {
-        let (Some(a), Some(b)) = (pctrl.first(), pctrl.last()) else { return Err(fail("sections")) };
-        if count == 2 {
-            let lerp = |p: &[f64; 4], q: &[f64; 4]| [0, 1, 2, 3].map(|i| p[i] + (q[i] - p[i]) * v);
-            return Ok(a.iter().zip(b).map(|(ea, eb)| ea.iter().zip(eb).map(|(p, q)| lerp(p, q)).collect()).collect());
-        }
-        across.iter().map(|cs| cs.iter().map(|c| c.eval(v).map(|(h, _)| h).ok_or_else(|| fail("the plain loft"))).collect()).collect()
-    };
-    // The station curves: the lead's degree and knots, the plain loft's points and weights.
-    let curves_of = |h: &[Vec<[f64; 4]>]| -> Result<Vec<CurveN<4>>> {
-        lead.iter()
-            .zip(h)
-            .map(|(c, pts)| {
-                if pts.iter().any(|q| !(q[3] > 0.0) || !q.iter().all(|x| x.is_finite())) {
-                    return Err(fail("the plain loft"));
-                }
-                let ctrl = pts.iter().map(|q| [q[0] * q[3], q[1] * q[3], q[2] * q[3], q[3]]).collect();
-                Ok(CurveN { degree: c.degree, knots: c.knots.clone(), ctrl })
-            })
-            .collect()
+    // The kernel interpolates each station only between its adjacent sections. A global
+    // interpolant can overshoot both size and middle, which a single rail then amplifies.
+    let rows: Vec<Vec<_>> = sections.iter().map(|s| s.curves.iter().map(loft_curve).collect()).collect();
+    let plain = |v: f64| -> Result<Vec<CurveN<4>>> {
+        let i = along.partition_point(|u| *u <= v).saturating_sub(1).min(count - 2);
+        let (Some(a), Some(b), Some(&lo), Some(&hi)) = (rows.get(i), rows.get(i + 1), along.get(i), along.get(i + 1)) else {
+            return Err(fail("sections"));
+        };
+        solidcore_ops::sweep::railed::interpolate_rail_station(a, b, ((v - lo) / (hi - lo)).clamp(0.0, 1.0))
+            .map(|cs| cs.into_iter().map(curve_n).collect())
+            .map_err(|e| fail(&e.to_string()))
     };
     // The plain loft's middle and its direction there.
-    let middle_at = |v: f64| -> Result<Vec3> { centroid(&curves_of(&plain(v)?)?).ok_or_else(|| fail("the plain loft")) };
+    let middle_at = |v: f64| -> Result<Vec3> { centroid(&plain(v)?).ok_or_else(|| fail("the plain loft")) };
     let middle = |v: f64| -> Result<(Vec3, Vec3)> {
         let h = 1e-4;
         let d = middle_at((v + h).min(1.0))? - middle_at((v - h).max(0.0))?;
@@ -453,7 +411,7 @@ fn railed_ending(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: R
         // its rail's point and its wire parameter, and the station's plane's normal, walking each
         // rail on from `cursors`.
         let guided = |f: f64, cursors: &mut [(usize, f64)]| -> Result<Guided> {
-            let station = curves_of(&plain(v0 + f * (v1 - v0))?)?;
+            let station = plain(v0 + f * (v1 - v0))?;
             // The station's plane turns from one section's to the next's.
             let normal = n0.lerp(n1, f).normalized().ok_or_else(|| fail("section planes"))?;
             let mut pairs = Vec::with_capacity(rails.len());

@@ -21,9 +21,9 @@
 //!
 //! **The stations (SolidCraft's construction, carried over).** The sections are at loft
 //! parameters in proportion to the mean distance between their curves' starts. The plain loft
-//! at a parameter `v` moves each control point of each section curve along the curve through
-//! its counterparts in every section (a line between two sections; the kernel's interpolation
-//! of degree `min(3, sections - 1)` at the sections' parameters across more). A rail meets each
+//! at a parameter `v` interpolates each control point between its counterparts in the two
+//! adjacent sections. This local, convex interpolation prevents a later section from
+//! overshooting the earlier spans before the rail map sizes them. A rail meets each
 //! section where it crosses the section's plane, at a point of the section's curves within the
 //! loft's tolerance ([`RailLoftOptions::tolerance`]); that point, as a wire parameter
 //! (the curve's index plus the fraction of its parameter range), is the point the rail guides.
@@ -673,6 +673,8 @@ fn size_of(sections: &[Vec<(Plain, NurbCurve)>]) -> Result<f64> {
     Ok(lo.distance(hi))
 }
 
+// The centreline loft retains its global interpolation in the transported frame.
+// Guide-rail lofts use the span-local interpolate_rail_station below.
 /// The plain loft across more than two sections at the parameters `along`: per (curve, control
 /// point), the curve through its counterparts in every section (the kernel's interpolation of
 /// degree `min(3, sections - 1)`). None for two sections: [`blend`] goes straight between them.
@@ -741,6 +743,55 @@ fn blend(
         out.push((plain, nurb));
     }
     Ok(out)
+}
+
+/// A station between adjacent, paired sections. Interpolation is local to the span:
+/// a later section cannot displace the middle or change the size of an earlier span.
+/// Euclidean control points and positive weights are interpolated separately, as in
+/// the two-section loft. Convex weights keep every control point between its partners.
+///
+/// # Errors
+/// Invalid input for a non-finite fraction, invalid curves or unpaired sections.
+pub fn interpolate_rail_station(
+    a: &[SectionCurve],
+    b: &[SectionCurve],
+    f: f64,
+) -> Result<Vec<SectionCurve>> {
+    if !f.is_finite() || !(0.0..=1.0).contains(&f) || a.is_empty() || a.len() != b.len() {
+        return Err(invalid(
+            "a rail station needs paired sections and a fraction in [0, 1]",
+        ));
+    }
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| {
+            let a = plain_of(a)?;
+            let b = plain_of(b)?;
+            // Keep the existing pairing contract (Plain::pairs), including its knot
+            // roundoff allowance. Weights may differ: their convex blend stays positive.
+            let knots_pair = a.knots.len() == b.knots.len()
+                && a.knots
+                    .iter()
+                    .zip(&b.knots)
+                    .all(|(x, y)| (x - y).abs() <= 1e-9 * (1.0 + x.abs()));
+            if a.degree != b.degree || !knots_pair || a.points.len() != b.points.len() {
+                return Err(invalid("a rail station's section curves do not pair"));
+            }
+            let mut p = a.with(
+                a.points
+                    .iter()
+                    .zip(&b.points)
+                    .map(|(p, q)| *p + (*q - *p) * f)
+                    .collect(),
+            );
+            p.weights = a
+                .weights
+                .as_ref()
+                .zip(b.weights.as_ref())
+                .map(|(a, b)| a.iter().zip(b).map(|(a, b)| a + (b - a) * f).collect());
+            Ok(section_curve(&p))
+        })
+        .collect()
 }
 
 /// A rail through `points` in order, as a guide rail takes it: a degree-1 curve through them,
@@ -1267,8 +1318,6 @@ struct Loft<'a> {
     rails: &'a [&'a Curve],
     opts: &'a RailLoftOptions,
     along: Vec<f64>,
-    /// Per (curve, control point), its curve across the sections (none for two sections).
-    across: Vec<Vec<NurbCurve>>,
     normals: Vec<Vec3>,
     anchors: Vec<Vec<Anchor>>,
     /// The planes its stations keep ([`side_planes()`]).
@@ -1414,7 +1463,6 @@ impl<'a> Loft<'a> {
         for u in &mut along {
             *u /= total;
         }
-        let across = across_curves(&sections, &along)?;
         let planes = if rails.len() <= 2 {
             let columns: Vec<Vec<Vec<Point3>>> = (0..n)
                 .map(|k| {
@@ -1442,7 +1490,6 @@ impl<'a> Loft<'a> {
             rails,
             opts,
             along,
-            across,
             normals: Vec::new(),
             anchors: Vec::new(),
             planes,
@@ -1568,7 +1615,29 @@ impl<'a> Loft<'a> {
 
     /// The plain loft's control points at `v`.
     fn plain(&self, v: f64) -> Result<Vec<(Plain, NurbCurve)>> {
-        blend(&self.sections, &self.across, v)
+        let i = self
+            .along
+            .partition_point(|u| *u <= v)
+            .saturating_sub(1)
+            .min(self.sections.len().saturating_sub(2));
+        let (Some(a), Some(b), Some(&lo), Some(&hi)) = (
+            self.sections.get(i),
+            self.sections.get(i + 1),
+            self.along.get(i),
+            self.along.get(i + 1),
+        ) else {
+            return Err(invalid("sections"));
+        };
+        let a: Vec<_> = a.iter().map(|(p, _)| section_curve(p)).collect();
+        let b: Vec<_> = b.iter().map(|(p, _)| section_curve(p)).collect();
+        interpolate_rail_station(&a, &b, ((v - lo) / (hi - lo)).clamp(0.0, 1.0))?
+            .iter()
+            .map(|c| {
+                let p = plain_of(c)?;
+                let n = p.nurb()?;
+                Ok((p, n))
+            })
+            .collect()
     }
 
     /// The plain loft's middle at `v` and its unit direction there (SolidCraft's central
@@ -2424,6 +2493,83 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    /// Refinement must not insert a second interior knot into a degree-one follower
+    /// whose existing knot differs from the leader's within the pairing tolerance.
+    #[test]
+    fn refined_near_knots_remain_valid_for_rail_stations() {
+        let section = |knot, z| SectionCurve {
+            degree: 1,
+            knots: vec![0.0, 0.0, knot, 1.0, 1.0],
+            points: vec![
+                [10.0, 0.0, z, 1.0],
+                [0.0, 10.0, z, 1.0],
+                [-10.0, 0.0, z, 1.0],
+            ],
+        };
+        // Exercise both column orders: the decision must consider the follower too.
+        for knots in [[0.5 + 1e-10, 0.5], [0.5, 0.5 + 1e-10]] {
+            let columns = vec![vec![section(knots[0], 0.0), section(knots[1], 20.0)]];
+            let refined = refine_for_rails(&columns, 3).unwrap();
+            let column = &refined[0];
+            for c in column {
+                // Three original points plus six new knots; 0.5 is skipped together.
+                assert_eq!(c.points.len(), 9);
+                crate::sweep::loft_sections::runs::check(c).unwrap();
+            }
+            let station = interpolate_rail_station(&column[..1], &column[1..], 0.5).unwrap();
+            assert!(station[0]
+                .points
+                .iter()
+                .all(|p| (p[2] - 10.0).abs() < 1e-12));
+        }
+    }
+
+    #[test]
+    fn rail_stations_keep_equal_sections_equal_before_a_taper() {
+        let root = square_lines();
+        let middle: Vec<_> = root
+            .iter()
+            .cloned()
+            .map(|mut c| {
+                for p in &mut c.points {
+                    p[2] = 100.0;
+                }
+                c
+            })
+            .collect();
+        let tip: Vec<_> = middle
+            .iter()
+            .cloned()
+            .map(|mut c| {
+                for p in &mut c.points {
+                    p[0] = 20.0 + 0.8 * p[0];
+                    p[1] *= 0.8;
+                    p[2] = 120.0;
+                }
+                c
+            })
+            .collect();
+        for step in 0..=8 {
+            let f = f64::from(step) / 8.0;
+            let straight = interpolate_rail_station(&root, &middle, f).unwrap();
+            let taper = interpolate_rail_station(&middle, &tip, f).unwrap();
+            for ((r, s), t) in root.iter().zip(&straight).zip(&taper) {
+                for ((r, s), t) in r.points.iter().zip(&s.points).zip(&t.points) {
+                    // The first span is a translation. Only the following span
+                    // shrinks, with side length 20 * (1 - 0.2 f).
+                    assert_eq!(s[0], r[0]);
+                    assert_eq!(s[1], r[1]);
+                    assert_eq!(s[2], 100.0 * f);
+                    assert!((t[0] - (20.0 * f + (1.0 - 0.2 * f) * r[0])).abs() < 1e-12);
+                    assert!((t[1] - (1.0 - 0.2 * f) * r[1]).abs() < 1e-12);
+                    assert_eq!(t[2], 100.0 + 20.0 * f);
+                    assert_eq!(s[3], 1.0);
+                    assert_eq!(t[3], 1.0);
+                }
+            }
+        }
     }
 
     fn wire_at(curves: &[SectionCurve], g: f64) -> Point3 {
