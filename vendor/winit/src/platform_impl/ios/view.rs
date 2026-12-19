@@ -548,7 +548,7 @@ impl WinitView {
         app_state::handle_nonuser_events(
             mtm,
             text.to_string().chars().flat_map(|c| {
-                let text = smol_str::SmolStr::from_iter([c]);
+                let (logical_key, text) = crate::keyboard::ios_software_key(c);
                 // Emit both press and release events
                 [ElementState::Pressed, ElementState::Released].map(|state| {
                     EventWrapper::StaticEvent(Event::WindowEvent {
@@ -556,14 +556,14 @@ impl WinitView {
                         event: WindowEvent::KeyboardInput {
                             event: KeyEvent {
                                 text: if state == ElementState::Pressed {
-                                    Some(text.clone())
+                                    text.clone()
                                 } else {
                                     None
                                 },
                                 state,
                                 location: KeyLocation::Standard,
                                 repeat: false,
-                                logical_key: Key::Character(text.clone()),
+                                logical_key: logical_key.clone(),
                                 physical_key: PhysicalKey::Unidentified(
                                     NativeKeyCode::Unidentified,
                                 ),
