@@ -1,0 +1,38 @@
+{
+  "en": {
+    "browser.hidden_pattern_copies_one": "1 pattern or mirror copy collapsed under this row.",
+    "browser.hidden_pattern_copies_other": "{count} pattern or mirror copies collapsed under this row.",
+    "prefs.browser_hide_pattern_copies": "Hide pattern and mirror copies",
+    "prefs.browser_hide_pattern_copies_note": "Collapse component occurrences made by a pattern or mirror under their source placement in the Browser, showing the total count on that row. Turn off to list every copy row."
+  },
+  "ar": {
+    "browser.hidden_pattern_copies_one": "تم طي نسخة نمط أو انعكاس واحدة تحت هذا الصف.",
+    "browser.hidden_pattern_copies_other": "تم طي {count} من نسخ النمط أو الانعكاس تحت هذا الصف.",
+    "prefs.browser_hide_pattern_copies": "إخفاء نسخ النمط والانعكاس",
+    "prefs.browser_hide_pattern_copies_note": "طي مواضع المكونات الناتجة عن نمط أو انعكاس تحت موضع المصدر في المستعرض، مع إظهار العدد الإجمالي في ذلك الصف. أوقف الخيار لإدراج كل صف نسخة."
+  },
+  "he": {
+    "browser.hidden_pattern_copies_one": "עותק דפוס או שיקוף אחד מקופל תחת שורה זו.",
+    "browser.hidden_pattern_copies_other": "{count} עותקי דפוס או שיקוף מקופלים תחת שורה זו.",
+    "prefs.browser_hide_pattern_copies": "הסתר עותקי דפוס ושיקוף",
+    "prefs.browser_hide_pattern_copies_note": "קפל מופעי רכיבים שנוצרו מדפוס או משיקוף תחת מופע המקור בדפדפן, והצג את הספירה הכוללת בשורה זו. כבה כדי להציג כל שורת עותק."
+  },
+  "ja": {
+    "browser.hidden_pattern_copies_one": "パターンまたはミラーのコピー1件がこの行に折りたたまれています。",
+    "browser.hidden_pattern_copies_other": "パターンまたはミラーのコピー{count}件がこの行に折りたたまれています。",
+    "prefs.browser_hide_pattern_copies": "パターンとミラーのコピーを非表示",
+    "prefs.browser_hide_pattern_copies_note": "パターンやミラーで作成されたコンポーネントの配置をブラウザーで元の配置行にまとめ、合計数を表示します。オフにすると各コピー行をすべて表示します。"
+  },
+  "vi": {
+    "browser.hidden_pattern_copies_one": "Đã thu gọn 1 bản sao mẫu hoặc đối xứng dưới hàng này.",
+    "browser.hidden_pattern_copies_other": "Đã thu gọn {count} bản sao mẫu hoặc đối xứng dưới hàng này.",
+    "prefs.browser_hide_pattern_copies": "Ẩn bản sao mẫu và đối xứng",
+    "prefs.browser_hide_pattern_copies_note": "Thu gọn các bản đặt thành phần tạo bởi mẫu hoặc đối xứng vào dưới hàng nguồn trong Trình duyệt, hiển thị tổng số lượng trên hàng đó. Tắt để liệt kê mọi hàng bản sao."
+  },
+  "zh": {
+    "browser.hidden_pattern_copies_one": "此行下已折叠 1 个阵列或镜像副本。",
+    "browser.hidden_pattern_copies_other": "此行下已折叠 {count} 个阵列或镜像副本。",
+    "prefs.browser_hide_pattern_copies": "隐藏阵列和镜像副本",
+    "prefs.browser_hide_pattern_copies_note": "在浏览器中将阵列或镜像创建的组件实例折叠到源实例行下，并在该行显示总数量。关闭以列出每个副本行。"
+  }
+}
