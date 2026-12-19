@@ -2519,6 +2519,15 @@ pub struct Slider {
     pub off_endpoint: bool,
 }
 
+/// A plain code buffer. A fresh ID for each file keeps keyboard undo local to it.
+pub fn source_field(ui: &mut Ui, id: egui::Id, value: &mut String) -> Response {
+    let edit = egui::TextEdit::multiline(value).id(id).code_editor().desired_width(ui.available_width()).desired_rows(16);
+    let mut response = scroll_text_edit(ui, row_height() * 16.0, true, edit);
+    super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINES);
+    publish(ui, &response, egui::Role::TextInput);
+    response
+}
+
 /// Bounded read-only code box for diagnostic payloads. Native selection and copying
 /// remain available; the caller's source cannot be edited. Uses shared form styling.
 pub fn read_only_text(ui: &mut Ui, text: &str) -> Response {

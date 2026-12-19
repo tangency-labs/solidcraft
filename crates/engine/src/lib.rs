@@ -68,6 +68,8 @@ pub mod slicer_files;
 mod slicer_icon;
 pub mod slicers;
 pub mod snap;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod solid_code;
 pub mod status_details;
 pub mod status_items;
 pub mod step_delta;
@@ -5932,6 +5934,30 @@ impl Session {
             Ok(r) => Ok(r),
             Err(EngineError::BadParams { cmd, msg }) if cmd.is_empty() => Err(EngineError::BadParams { cmd: spec.id.to_string(), msg }),
             Err(e) => Err(e),
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let r = match r {
+            Ok(done)
+                if outermost
+                    && spec.undoable
+                    && self.replacements == replacements
+                    && !Arc::ptr_eq(&self.doc, &before.doc)
+                    && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
+                    && solid_code::source(&before.doc).is_some()
+                    && std::env::var_os("SOLIDCRAFT_TSX_PANEL").as_deref() == Some(std::ffi::OsStr::new("1")) =>
+            {
+                match solid_code::reflect(&before.doc, &self.doc, spec.id) {
+                    Ok(metadata) => {
+                        self.doc_mut().container_generator = Some(metadata);
+                        Ok(done)
+                    }
+                    Err(msg) => {
+                        (self.active_component, self.active_occurrence_path) = active_before.clone();
+                        Err(EngineError::BadParams { cmd: spec.id.to_string(), msg })
+                    }
+                }
+            }
+            other => other,
         };
         // What a link keeps for its linked design's own is that design's to change. A command
         // that put something of this design into it is refused, whichever command it was: the

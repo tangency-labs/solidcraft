@@ -1,0 +1,208 @@
+//! Solid Code on seeded plates, two-profile spline lofts and circular flanges.
+//! Keep source in the document's existing generator metadata. Native snapshots then
+//! own both sides. Never execute or import code found in a design's metadata.
+use crate::doc::Document;
+pub use craft_script::ts::solid_code::Form;
+use craft_script::ts::solid_code::Shape;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+pub mod hinge;
+
+const TAG: &str = "solidcraft-solid-code/2";
+const UNSUPPORTED: &str = "Solid Code can reflect numeric parameter defaults and the literal diameter of the seeded plate hole. Undo or build a separate design for other changes.";
+
+pub fn source(doc: &Document) -> Option<&str> {
+    let g = doc.container_generator.as_ref()?;
+    (g.get("format")? == TAG).then_some(())?;
+    g.get("source")?.as_str()
+}
+
+fn model(doc: &Document) -> Result<Value, String> {
+    let mut v = serde_json::to_value(doc).map_err(|e| e.to_string())?;
+    // Save As can change the file-derived design title. It is not a modeling input.
+    v.as_object_mut().ok_or(UNSUPPORTED)?.remove("name");
+    Ok(v)
+}
+
+fn signature(model: &Value, text: &str) -> Result<String, String> {
+    let bytes = serde_json::to_vec(&(model, text)).map_err(|e| e.to_string())?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+fn checked(doc: &Document) -> Result<(&str, Value), String> {
+    let text = source(doc).ok_or(UNSUPPORTED)?;
+    let value = model(doc)?;
+    if doc.container_generator.as_ref().and_then(|g| g.get("sha256")).and_then(Value::as_str) != Some(signature(&value, text)?.as_str()) {
+        return Err("Solid Code source and native document differ. Reopen a verified pair or build a separate design.".into());
+    }
+    Ok((text, value))
+}
+
+pub fn verified(doc: &Document) -> Result<&str, String> {
+    checked(doc).map(|r| r.0)
+}
+
+fn metadata(value: &Value, text: &str) -> Result<Value, String> {
+    let result = json!({"format":TAG,"source":text,"sha256":signature(value,text)?});
+    if serde_json::to_vec(&result).map_err(|e| e.to_string())?.len() > 3800 {
+        return Err("Source exceeds the Solid Code container header budget".into());
+    }
+    Ok(result)
+}
+
+fn scalar(expr: &str, unit: &str) -> Result<f64, String> {
+    let raw = expr.trim();
+    let n = raw.strip_suffix(unit).unwrap_or(raw).trim().parse::<f64>().map_err(|_| UNSUPPORTED)?;
+    if !(0.0..=1e9).contains(&n) {
+        return Err(UNSUPPORTED.into());
+    }
+    Ok(n)
+}
+
+fn match_form(value: &Value, text: &str) -> Result<Form, String> {
+    let form = Form::parse(text).ok_or(UNSUPPORTED)?;
+    let plate = form.plate.as_ref().ok_or(UNSUPPORTED)?;
+    let features = value["features"].as_array().ok_or(UNSUPPORTED)?;
+    let matches = match (plate.shape, features.as_slice()) {
+        (Shape::Plate, [base, hole, row]) => {
+            if let Some((_, d)) = &plate.diameter
+                && scalar(hole["diameter"].as_str().ok_or(UNSUPPORTED)?, "mm")? != *d
+            {
+                return Err(UNSUPPORTED.into());
+            }
+            base["type"] == "box"
+                && hole["type"] == "hole"
+                && row["type"] == "pattern"
+                && row["features"] == json!([hole["id"]])
+                && row["pattern"]["type"] == "rectangular"
+        }
+        (Shape::Grip, [foot, rim, loft]) => {
+            foot["type"] == "sketch"
+                && rim["type"] == "sketch"
+                && loft["type"] == "loft"
+                && loft["sections"][0]["sketch"] == foot["id"]
+                && loft["sections"][1]["sketch"] == rim["id"]
+        }
+        (Shape::Flange, [stock, bore, bolt, circle]) => {
+            stock["type"] == "cylinder"
+                && bore["type"] == "hole"
+                && bolt["type"] == "hole"
+                && circle["type"] == "pattern"
+                && circle["features"] == json!([bolt["id"]])
+                && circle["pattern"]["type"] == "circular"
+        }
+        _ => false,
+    };
+    if !matches || value["units"] != "mm" {
+        return Err(UNSUPPORTED.into());
+    }
+    let params = value["params"].as_array().ok_or(UNSUPPORTED)?;
+    if params.len() != form.fields.len() {
+        return Err(UNSUPPORTED.into());
+    }
+    for (p, f) in params.iter().zip(&form.fields) {
+        let unit = p["unit"].as_str().ok_or(UNSUPPORTED)?;
+        if p["name"] != f.key
+            || !matches!(unit, "mm" | "")
+            || (unit != f.unit && !(unit == "mm" && f.unit.is_empty() && !f.integer))
+            || scalar(p["expr"].as_str().ok_or(UNSUPPORTED)?, unit)? != f.value
+        {
+            return Err(UNSUPPORTED.into());
+        }
+    }
+    Ok(form)
+}
+
+/// Only for a freshly compiled output and the immutable input used to produce it.
+pub fn initial(doc: &Document, text: &str) -> Result<Value, String> {
+    if doc.container_generator.is_some() {
+        return Err("Preserve the existing generator metadata".into());
+    }
+    let native = model(doc)?;
+    if let Some(index) = hinge::Index::parse(text) {
+        hinge::validate(&native, &index)?
+    } else {
+        match_form(&native, text)?;
+    }
+    metadata(&native, text)
+}
+
+/// Called at the engine's pre-commit validation point. A refusal takes the ordinary
+/// rollback route. Undo and redo already carry the appropriate metadata in the snapshot.
+pub(crate) fn reflect(before: &Document, after: &Document, cmd: &str) -> Result<Value, String> {
+    let (text, mut expected) = checked(before)?;
+    if let Some(index) = hinge::Index::parse(text) {
+        hinge::validate(&expected, &index)?;
+        if cmd == hinge::PROMOTE {
+            return hinge::promoted(after, &expected);
+        }
+        return hinge::reflect(text, &index, expected, &model(after)?, cmd);
+    }
+    let mut form = match_form(&expected, text)?;
+    let next = model(after)?;
+    let mut draft = text.to_owned();
+    for (i, (old, new)) in before.params.iter().zip(&after.params).enumerate() {
+        if old.expr != new.expr {
+            let value = scalar(&new.expr, &new.unit)?;
+            let id = form.fields.get(i).ok_or(UNSUPPORTED)?.id.clone();
+            if !form.set(&mut draft, &id, value) {
+                return Err(UNSUPPORTED.into());
+            }
+            expected["params"][i]["expr"] = json!(new.expr);
+        }
+    }
+    let diameter = &next["features"][1]["diameter"];
+    if expected["features"][1]["diameter"] != *diameter {
+        let (span, _) = form.plate.and_then(|p| p.diameter).ok_or(UNSUPPORTED)?;
+        let d = scalar(diameter.as_str().ok_or(UNSUPPORTED)?, "mm")?;
+        if d <= 0.0 {
+            return Err(UNSUPPORTED.into());
+        }
+        draft.replace_range(span, &d.to_string());
+        expected["features"][1]["diameter"] = diameter.clone();
+    }
+    if expected != next {
+        return Err(UNSUPPORTED.into());
+    }
+    match_form(&next, &draft)?;
+    metadata(&next, &draft)
+}
+
+/// Translate a draft into one real native undo step. A non-literal edit, including
+/// a changed comment, is retained in the editor and must go through a separate build.
+pub fn command(doc: &Document, draft: &str) -> Result<(&'static str, Value), String> {
+    let (text, native) = checked(doc)?;
+    if let Some(index) = hinge::Index::parse(text) {
+        return hinge::command(text, &index, &native, draft);
+    }
+    let mut original = match_form(&native, text)?;
+    let proposed = Form::parse(draft).ok_or(UNSUPPORTED)?;
+    let mut trial = text.to_owned();
+    let mut changes = serde_json::Map::new();
+    for (i, f) in proposed.fields.iter().enumerate() {
+        let old = original.fields.get(i).ok_or(UNSUPPORTED)?;
+        if old.id != f.id || old.key != f.key {
+            return Err(UNSUPPORTED.into());
+        }
+        if old.value != f.value {
+            if !original.set(&mut trial, &f.id, f.value) {
+                return Err(UNSUPPORTED.into());
+            }
+            let unit = &doc.params.get(i).ok_or(UNSUPPORTED)?.unit;
+            changes.insert(f.key.clone(), json!(format!("{} {}", f.value, unit).trim()));
+        }
+    }
+    if !changes.is_empty() && trial == draft {
+        return Ok(("parameters.change", json!({"changes":changes})));
+    }
+    if changes.is_empty()
+        && let (Some((span, old)), Some((_, d))) = (original.plate.and_then(|p| p.diameter), proposed.plate.and_then(|p| p.diameter))
+    {
+        trial.replace_range(span, &d.to_string());
+        if d != old && trial == draft {
+            return Ok(("timeline.edit", json!({"feature":native["features"][1]["id"],"set":{"diameter":d.to_string()}})));
+        }
+    }
+    Err("Apply either numeric defaults or the hole diameter in one step. Keep other edits with Save As and Build.".into())
+}

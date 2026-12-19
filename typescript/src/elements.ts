@@ -1,16 +1,30 @@
 // The intrinsic elements' props, for the editor. Numbers are mm and degrees.
 import type { Child } from "./element.ts";
+import type { Lin } from "./params.ts";
+import type { NativeOperation } from "./native.ts";
+import type { ComponentProps, RevoluteProps } from "./refs.ts";
 import type { Sel } from "./select.ts";
 
 type Vec2 = [number, number];
-type Vec3 = [number, number, number];
+type Scalar = number | Lin;
+
+/** Ordered profile operations. References name earlier sketch IDs in this part. */
+export type ProfileOperation = { id: string } & (
+  | { command: "sketch.create"; name?: string; z?: Scalar }
+  | { command: "sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.line"; points: [number, number][] }
+  | { command: "sketch.finish" }
+  | { command: "solid.loft"; name?: string; sections: string[] }
+  | { command: "solid.extrude"; name?: string; sketch: string; distance: Scalar }
+);
+type Vec3 = [Scalar, Scalar, Scalar];
 type Children = { children?: Child };
 
 /** Moves an element by x, y, z (added to `at`). */
 interface Placement {
-  x?: number;
-  y?: number;
-  z?: number;
+  id?: string;
+  x?: Scalar;
+  y?: Scalar;
+  z?: Scalar;
   at?: Vec3;
   /** Feature name in SolidCraft's timeline (default: the element and its line). */
   name?: string;
@@ -28,15 +42,17 @@ export interface PartProps extends Placement, Children {
   material?: string;
 }
 export interface BoxProps extends Placement {
-  size?: number | Vec3;
-  w?: number;
-  d?: number;
-  h?: number;
-  width?: number;
-  depth?: number;
-  height?: number;
+  size?: Scalar | Vec3;
+  w?: Scalar;
+  d?: Scalar;
+  h?: Scalar;
+  width?: Scalar;
+  depth?: Scalar;
+  height?: Scalar;
   /** Centre on the placement (per axis with [x, y, z]); default: lower corner there. */
   center?: boolean | [boolean, boolean, boolean];
+  /** Store the placement as a native lower corner, so a timeline edit keeps it fixed. */
+  keepCorner?: boolean;
 }
 interface Round {
   r?: number;
@@ -122,15 +138,15 @@ export interface ChamferProps extends Placement, Children {
 }
 /** A hole drilled into the body's face at its position (x, y, z on the face). */
 export interface HoleProps extends Placement {
-  d?: number;
-  diameter?: number;
+  d?: Scalar;
+  diameter?: Scalar;
   /** A clearance hole for this screw ("M3"), ISO 273. */
   size?: string;
   fit?: "close" | "normal" | "loose";
   /** Default: through all. */
-  depth?: number;
-  counterbore?: { d: number; depth: number };
-  countersink?: { d: number; angle?: number };
+  depth?: Scalar;
+  counterbore?: { d: Scalar; depth: Scalar };
+  countersink?: { d: Scalar; angle?: Scalar };
   /** With size: the screw head's recess, "ISO 4762" (socket head), "ISO 7380-1", "ISO 10642". */
   head?: string;
   direction?: Vec3;
@@ -143,11 +159,16 @@ export interface PolarPatternProps extends Placement, Children {
   radius?: number;
 }
 export interface LinearPatternProps extends Placement, Children {
-  count: number;
+  /** ID of an earlier hole on this body. Omit when nesting the seed. */
+  seed?: string;
+  /** Optional second direction of the same rectangular pattern with a named seed. */
+  count2?: Scalar;
+  step2?: Vec3;
+  count: Scalar;
   step?: Vec3;
-  dx?: number;
-  dy?: number;
-  dz?: number;
+  dx?: Scalar;
+  dy?: Scalar;
+  dz?: Scalar;
 }
 export interface RotateProps extends Children {
   /** Degrees about X, then Y, then Z. */
@@ -164,7 +185,12 @@ export interface TranslateProps extends Placement, Children {
 export interface GroupProps extends Placement, Children {}
 
 export interface IntrinsicElements {
-  assembly: Children;
+  component: ComponentProps;
+  revolute: RevoluteProps;
+  native: NativeOperation;
+  op: ProfileOperation;
+  assembly: Children & { id?: string };
+  linkedDesign: { id: string; asset: string; name: string; translate?: [number, number, number] };
   part: PartProps;
   group: GroupProps;
   union: GroupProps;

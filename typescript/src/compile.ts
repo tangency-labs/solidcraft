@@ -8,9 +8,24 @@
 // solid.pattern.*. Numbers that follow a parameter are written as expressions naming it. An
 // element with no equivalent is an error that names its line; nothing is dropped.
 import { type Node, where } from "./element.ts";
-import { Lin, type Kind, type ParamSchema, paramKind } from "./params.ts";
+import { Lin, type Expression, type Kind, type ParamSchema, parameterEntries, paramKind } from "./params.ts";
 import { resolveEdges, Sel, type ModelEdge } from "./select.ts";
 import type { Session } from "./session.ts";
+import type { CommandId, CommandParams } from "./generated/commands.ts";
+import type { ProfileOperation } from "./elements.ts";
+import { nativeFields, type NativeId } from "./native.ts";
+import { assemblySteps } from "./refs.ts";
+
+// Every source field is opt-in. Never forward a source props bag to the engine.
+export const profileFields = {
+  "sketch.create": ["name", "z"],
+  "sketch.spline.fit_point": ["points"],
+  "sketch.spline.control_point": ["points"],
+  "sketch.line": ["points"],
+  "sketch.finish": [],
+  "solid.loft": ["name", "sections"],
+  "solid.extrude": ["name", "sketch", "distance"],
+} as const satisfies Record<ProfileOperation["command"] & CommandId, readonly string[]>;
 
 type V3 = [Lin, Lin, Lin];
 const ZERO: V3 = [Lin.of(0), Lin.of(0), Lin.of(0)];
@@ -39,18 +54,42 @@ const SHAPES2D = new Set(["rect", "roundedRect", "circle", "polygon", "slot"]);
 export class Compiler {
   private bodies = 0;
   private names = new Set<string>();
+  private holes = new Map<string, { target: string; name: string }>();
+  private inputs = new Map<string, string>();
   readonly report: CompileReport = { expanded: [], fixed: [], parts: [] };
 
-  constructor(
-    private s: Session,
-    private schema: ParamSchema,
-  ) {}
+  // Explicit fields keep the constructor erasable by embedded Code Mode.
+  private s: Session;
+  private schema: ParamSchema;
+  constructor(s: Session, schema: ParamSchema) {
+    this.s = s;
+    this.schema = schema;
+    for (const { name, id } of parameterEntries(schema)) this.inputs.set(id, name);
+  }
 
   // -- numbers ---------------------------------------------------------------------------
+
+  /** Lower explicit expressions by identity, irrespective of the current parameter values. */
+  private expression(e: Expression | number, kind: Kind, what: string): string {
+    if (typeof e === "number") return String(e) + (kind === "length" ? " mm" : kind === "angle" ? " deg" : "");
+    if (e.op === "param") {
+      const name = this.inputs.get(e.id);
+      if (!name) throw new CompileError(`${what}: unknown parameter id "${e.id}"`);
+      if (paramKind(this.schema[name]!) !== kind) throw new CompileError(`${what}: expected a ${kind}, got parameter "${name}"`);
+      return name;
+    }
+    const operand = (x: Expression | number) => {
+      const text = this.expression(x, kind, what);
+      return typeof x !== "number" && x.op !== "param" ? `(${text})` : text;
+    };
+    if (e.op === "mul") return `${operand(e.value)} * ${e.factor}`;
+    return `${operand(e.left)} + ${operand(e.right)}`;
+  }
 
   /** A number (or Lin) for a field of this kind: a plain number, or an expression naming parameters. */
   ex(x: unknown, kind: Kind, what: string): number | string {
     const l = lin(x, what);
+    if (l.expr) return this.expression(l.expr, kind, what);
     if (!l.linked) return tidy(l.v);
     const terms: string[] = [];
     let c = l.v;
@@ -98,6 +137,8 @@ export class Compiler {
   }
 
   paramValues: Record<string, unknown> = {};
+  /** Only the host supplies paths. Documents can request these names. */
+  assets: ReadonlyMap<string, string> = new Map();
   private paramValue(name: string): unknown {
     return this.paramValues[name];
   }
@@ -123,7 +164,7 @@ export class Compiler {
   private featureName(n: Node, label: string): string {
     const given = typeof n.props.name === "string" && n.tag !== "part" ? n.props.name : undefined;
     const file = n.source?.fileName?.split(/[\\/]/).pop();
-    let base = given ?? `${label}${n.source?.lineNumber ? ` ${file}:${n.source.lineNumber}` : ""}`;
+    const base = given ?? (n.tag === "op" ? label : `${label}${n.source?.lineNumber ? ` ${file}:${n.source.lineNumber}` : ""}`);
     let name = base;
     for (let i = 2; this.names.has(name); i++) name = `${base} (${i})`;
     this.names.add(name);
@@ -146,6 +187,16 @@ export class Compiler {
 
   /** Every part of the document: a root that is not a part is one part named "part". */
   async document(nodes: Node[]): Promise<void> {
+    if (nodes.length === 1 && nodes[0]!.tag === "assembly" &&
+        nodes[0]!.children.some(c => c.tag === "component" || c.tag === "revolute")) {
+      const steps = assemblySteps(nodes[0]!, (v,at) => this.ex(v, "angle", at));
+      for (const step of steps) await this.run(step.command, step.params, step.node);
+      return;
+    }
+    if (nodes.length === 1 && nodes[0]!.tag === "assembly" &&
+        nodes[0]!.children.some(c => c.tag === "native" || c.tag === "linkedDesign")) {
+      return this.nativePart(nodes[0]!);
+    }
     const parts = nodes.length === 1 && nodes[0]!.tag === "assembly" ? nodes[0]!.children : nodes;
     if (parts.every((p) => p.tag === "part")) {
       for (const p of parts) await this.part(p, p.props.name as string | undefined);
@@ -155,6 +206,15 @@ export class Compiler {
   }
 
   private async part(n: Node, name = "part"): Promise<void> {
+    if (n.children.some((c) => c.tag === "native")) {
+      await this.nativePart(n);
+      return;
+    }
+    if (n.children.some((c) => c.tag === "op")) {
+      await this.profilePart(n, name);
+      this.report.parts.push({ name, body: name });
+      return;
+    }
     const body = await this.union(n.children, this.place(n, { off: ZERO }), n);
     await this.run("body.rename", { body, name }, n);
     const material = typeof n.props.material === "string" ? n.props.material : undefined;
@@ -163,6 +223,145 @@ export class Compiler {
   }
 
   private made = new Set<string>();
+
+  private nativeValue(value: unknown, field: string, depth = 0): unknown {
+    if (depth > 16) throw new CompileError(`${field}: nested too deeply`);
+    if (value instanceof Lin) {
+      // Native schemas accept expressions in dimensional fields. Keep declared
+      // units and let the engine decide whether this field accepts the quantity.
+      const first = (e: Expression | number): string | undefined => typeof e === "number" ? undefined
+        : e.op === "param" ? this.inputs.get(e.id) : e.op === "mul" ? first(e.value) : first(e.left) ?? first(e.right);
+      const name = value.expr && first(value.expr);
+      if (!name) throw new CompileError(`${field}: use explicit model parameters`);
+      return this.ex(value, paramKind(this.schema[name]!)!, field);
+    }
+    if (typeof value === "string" || typeof value === "boolean" || Number.isFinite(value)) return value;
+    if (Array.isArray(value) && value.length <= 500)
+      return value.map((v, i) => this.nativeValue(v, `${field}[${i}]`, depth + 1));
+    if (value && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype) {
+      return Object.fromEntries(Object.entries(value).map(([key, v]) => {
+        if (["__proto__", "prototype", "constructor"].includes(key)) throw new CompileError(`${field}: forbidden key`);
+        return [key, this.nativeValue(v, `${field}.${key}`, depth + 1)];
+      }));
+    }
+    throw new CompileError(`${field}: expected finite data, at most 500 array entries`);
+  }
+
+  private async nativePart(part: Node): Promise<void> {
+    if (Object.keys(part.props).some(k => k !== "id") || part.children.length > 64)
+      throw new CompileError("a native sequence takes only a root id and up to 64 commands");
+    const steps = part.children.map(node => {
+      const { id, command, params } = node.props;
+      if (node.tag === "linkedDesign") {
+        const { asset, name, translate } = node.props;
+        const at = `<linkedDesign>${where(node.source)} ${String(id)}`;
+        if (part.tag !== "assembly" || node.children.length || typeof id !== "string" || !id.trim() ||
+            Object.keys(node.props).some(k => !["id","asset","name","translate"].includes(k)) ||
+            typeof asset !== "string" || !/^[A-Za-z][A-Za-z0-9_-]*$/.test(asset) ||
+            typeof name !== "string" || !name.trim() ||
+            (translate !== undefined && !(Array.isArray(translate) && translate.length === 3 && translate.every(Number.isFinite))))
+          throw new CompileError(`${at}: expected an assembly asset name, component name and optional numeric translation`);
+        const path = this.assets.get(asset);
+        if (!path) throw new CompileError(`${at}: unbound design asset "${asset}"`);
+        return { command: "component.insert_design", params: { path, name, reuse: true, structure: true,
+          ...(translate ? { translate } : {}) }, node };
+      }
+      const at = `<native>${where(node.source)} ${String(id)}`;
+      if (node.tag !== "native" || node.children.length || typeof id !== "string" || !id.trim() ||
+          Object.keys(node.props).some(k => !["id","command","params"].includes(k)))
+        throw new CompileError(`${at}: expected only id, command and params`);
+      if (typeof command !== "string" || !Object.hasOwn(nativeFields, command))
+        throw new CompileError(`${at}: command is outside the modeling allowlist`);
+      if (!params || typeof params !== "object" || Object.getPrototypeOf(params) !== Object.prototype)
+        throw new CompileError(`${at}: expected an object of parameters`);
+      const fields = nativeFields[command as NativeId].split(" ");
+      for (const k of Object.keys(params))
+        if (!fields.includes(k) && !fields.includes("!" + k)) throw new CompileError(`${at}: unknown field ${k}`);
+      for (const k of fields)
+        if (k.startsWith("!") && !Object.hasOwn(params, k.slice(1))) throw new CompileError(`${at}: missing ${k.slice(1)}`);
+      return { command, params: this.nativeValue(params, at) as Record<string,unknown>, node };
+    });
+    for (const step of steps) await this.run(step.command, step.params, step.node);
+  }
+
+  /** Validate the complete sequence before sending any sketch or solid command. */
+  private async profilePart(part: Node, body: string): Promise<void> {
+    if (typeof body !== "string" || !body.trim() || Object.keys(part.props).some(k => k !== "name" && k !== "id"))
+      throw new CompileError("a profile part accepts only id and name");
+    const steps: (() => Promise<unknown>)[] = [];
+    const sketches = new Map<string, string>();
+    const ids = new Set<string>();
+    let open = false, drawn = false, solid = false;
+    for (const n of part.children) {
+      const p = n.props;
+      const { id, command } = p;
+      const error = (why: string) => new CompileError(`<op>${where(n.source)} ${String(id)}: ${why}`);
+      if (n.tag !== "op" || n.children.length || solid) throw error("expected only leaf operations ending in one solid");
+      if (typeof id !== "string" || !id.trim() || ids.has(id)) throw error("missing or duplicate operation id");
+      ids.add(id);
+      if (typeof command !== "string" || !Object.hasOwn(profileFields, command)) throw error("unsupported profile command");
+      const fields: readonly string[] = profileFields[command as keyof typeof profileFields];
+      for (const key of Object.keys(p)) {
+        if (key !== "id" && key !== "command" && !fields.includes(key)) throw error(`unsupported field ${key}`);
+      }
+      if (p.name !== undefined && (typeof p.name !== "string" || !p.name.trim())) throw error("expected a feature name");
+      const record = <K extends keyof typeof profileFields>(key: K, params: CommandParams[K]) =>
+        steps.push(() => this.run(key, params as Record<string, unknown>, n));
+      const ref = (key: unknown) => {
+        const name = typeof key === "string" && sketches.get(key);
+        if (!name) throw error(`unknown or forward sketch id ${String(key)}`);
+        return name;
+      };
+      const length = (v: unknown) => this.ex(v, "length", `op ${id}`);
+      switch (command) {
+        case "sketch.create": {
+          if (open || sketches.size >= 16) throw error("finish the previous sketch first, up to 16 sections");
+          const name = this.featureName(n, id);
+          sketches.set(id, name);
+          record(command, { name, plane: { origin: [0, 0, length(p.z ?? 0)], x_dir: [1, 0, 0], y_dir: [0, 1, 0] } });
+          open = true;
+          drawn = false;
+          break;
+        }
+        case "sketch.line":
+        case "sketch.spline.fit_point":
+        case "sketch.spline.control_point": {
+          if (!open || drawn) throw error("expected one closed curve per sketch");
+          const points = p.points;
+          const min = command === "sketch.line" ? 3 : 4;
+          if (!Array.isArray(points) || points.length < min || points.length > 128 ||
+              points.some(pt => !Array.isArray(pt) || pt.length !== 2 || !pt.every(Number.isFinite)))
+            throw error(`expected ${min} to 128 literal XY points`);
+          if (command === "sketch.line") record(command, { points, closed: true });
+          else record(command, { points, periodic: true });
+          drawn = true;
+          break;
+        }
+        case "sketch.finish":
+          if (!open || !drawn) throw error("expected a sketch with a curve");
+          record(command, {});
+          open = false;
+          break;
+        case "solid.loft":
+        case "solid.extrude": {
+          if (open) throw error("finish the sketch before creating a solid");
+          const common = { name: this.featureName(n, id), operation: "new" as const, body_name: body };
+          if (command === "solid.loft") {
+            if (!Array.isArray(p.sections) || p.sections.length < 2 || p.sections.length > 16 || new Set(p.sections).size !== p.sections.length)
+              throw error("loft needs 2 to 16 distinct section IDs");
+            record(command, { ...common, sections: p.sections.map(key => ({ sketch: ref(key) })) });
+          } else {
+            record(command, { ...common, sketch: ref(p.sketch), distance: length(p.distance) });
+          }
+          solid = true;
+          break;
+        }
+        default: throw error("unsupported profile command");
+      }
+    }
+    if (!solid) throw new CompileError("profile sequence must end with a loft or extrusion");
+    for (const send of steps) await send();
+  }
   private async material(body: string, key: string, n: Node): Promise<void> {
     const builtIn = BUILT_IN[key.toLowerCase()];
     const extra = EXTRA[key.toLowerCase()];
@@ -276,10 +475,12 @@ export class Compiler {
       case "box": {
         const [w, d, h] = boxSize(p, n);
         const c = centerSpec(p.center);
+        if (p.keepCorner && c.some(Boolean)) throw new CompileError("<box> keepCorner conflicts with center");
         // tscad's box: lower corner at the placement unless centred (per axis)
         const ctr: V3 = [o[0].add(c[0] ? 0 : w.scale(0.5)), o[1].add(c[1] ? 0 : d.scale(0.5)), o[2].add(c[2] ? 0 : h.scale(0.5))];
         const name = this.featureName(n, "Box");
-        await this.run("solid.box", { length: L(w, "width"), width: L(d, "depth"), height: L(h, "height"), center: this.pt(ctr, "box.center"), name, ...common }, n);
+        const placement = p.keepCorner ? { corner: this.pt(o, "box.corner") } : { center: this.pt(ctr, "box.center") };
+        await this.run("solid.box", { length: L(w, "width"), width: L(d, "depth"), height: L(h, "height"), ...placement, name, ...common }, n);
         return name;
       }
       case "cylinder":
@@ -455,6 +656,7 @@ export class Compiler {
     if (p.direction !== undefined) params.direction = this.v3(p.direction, "hole.direction").map((c, i) => this.unitless(c, `hole.direction[${i}]`));
     params.name = this.featureName(n, cb ? "Counterbore hole" : cs ? "Countersink hole" : "Hole");
     await this.run("solid.hole", params, n);
+    if (typeof p.id === "string") this.holes.set(p.id, { target, name: params.name as string });
     return params.name as string;
   }
 
@@ -467,13 +669,26 @@ export class Compiler {
       throw new CompileError(`<polarPattern>${where(n.source)}: startAngle is not supported yet; place the first copy with x/y`);
     // a linear pattern of one linear pattern is one feature with two directions
     const grid = n.tag === "linearPattern" && n.children.length === 1 && n.children[0]!.tag === "linearPattern" ? n.children[0]! : undefined;
+    const second = p.count2 !== undefined || p.step2 !== undefined;
+    if (second && (n.tag !== "linearPattern" || !p.seed || p.count2 === undefined || p.step2 === undefined))
+      throw new CompileError(`<${n.tag}>${where(n.source)}: a second direction requires seed, count2 and step2`);
     if (grid) inner = this.place(grid, inner);
     const features: string[] = [];
+    for (const m of grid ? [n, grid] : [n]) {
+      if (m.props.seed === undefined) continue;
+      const at = `<${m.tag}>${where(m.source)}`;
+      if (m.children.length) throw new CompileError(`${at}: use either seed or nested features`);
+      const id = m.props.seed;
+      const hole = typeof id === "string" && this.holes.get(id);
+      if (!hole || hole.target !== target) throw new CompileError(`${at}: seed "${id}" must identify an earlier hole on this body`);
+      features.push(hole.name);
+    }
     for (const c of grid ? grid.children : n.children) {
       if (c.tag === "polarPattern" || c.tag === "linearPattern")
         throw new CompileError(`<${c.tag}>${where(c.source)}: SolidCraft does not pattern a pattern; put the copies in one <linearPattern> of a <linearPattern>, or pattern the feature itself`);
       features.push(...(await this.apply(target, c, inner, op)));
     }
+    if (!features.length) throw new CompileError(`<${n.tag}>${where(n.source)} needs a seed`);
     const name = this.featureName(n, n.tag === "polarPattern" ? "Circular pattern" : "Pattern");
     if (n.tag === "polarPattern") {
       const axis = ((p.axis as string) ?? "z").toLowerCase();
@@ -487,11 +702,14 @@ export class Compiler {
         const q = m.props;
         const step: V3 = q.step !== undefined ? this.v3(q.step, "step") : [lin(q.dx ?? 0, "dx"), lin(q.dy ?? 0, "dy"), lin(q.dz ?? 0, "dz")];
         if (q.center) throw new CompileError(`<linearPattern>${where(m.source)}: center is not supported yet; place the first copy instead`);
-        const lenv = Math.hypot(step[0].v, step[1].v, step[2].v);
+        const axes = step.filter((s) => s.v !== 0);
+        const lenv = axes.length === 1 ? Math.abs(axes[0]!.v) : axes.length === 0 ? 0 : Math.hypot(step[0].v, step[1].v, step[2].v);
         if (lenv === 0) throw new CompileError(`<linearPattern>${where(m.source)} needs a step`);
         // the direction from the values; the spacing (the step's length) follows a parameter
         // when the step lies along one axis
-        const axisOnly = step.filter((s) => s.v !== 0).length === 1;
+        const axisOnly = axes.length === 1;
+        if (step.some((s) => s.expr && (!axisOnly || s.v === 0)))
+          throw new CompileError(`<linearPattern>${where(m.source)}: symbolic step must lie along one axis`);
         const spacing = axisOnly ? step.find((s) => s.v !== 0)! : Lin.of(lenv);
         params[`dir${k}`] = step.map((s) => tidy(s.v / lenv));
         params[`count${k}`] = this.ex(q.count, "count", "linearPattern.count");
@@ -499,6 +717,7 @@ export class Compiler {
       };
       dir(n, 1);
       if (grid) dir(grid, 2);
+      if (second) dir({ ...n, props: { count: p.count2, step: p.step2 } }, 2);
       await this.run("solid.pattern.rectangular", params, n);
     }
     return name;
@@ -534,12 +753,12 @@ export class Compiler {
 // -- helpers -----------------------------------------------------------------------------------
 
 function lin(x: unknown, what: string): Lin {
-  if (x instanceof Lin) return x;
+  if (x instanceof Lin && Number.isFinite(x.v)) return x;
   if (typeof x === "number" && Number.isFinite(x)) return Lin.of(x);
   throw new CompileError(`${what} must be a number, got ${JSON.stringify(x)}`);
 }
 
-function tidy(v: number): number {
+export function tidy(v: number): number {
   const r = Math.round(v * 1e9) / 1e9;
   return Object.is(r, -0) ? 0 : r;
 }

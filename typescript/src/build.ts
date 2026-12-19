@@ -1,7 +1,7 @@
 // Building a TSX module into a SolidCraft design: parameters first, then the compiled features,
 // then a save; and checking the saved file the way a user opens it.
 import { spawnSync } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, realpathSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { locateCli, SolidCraftError } from "./cli.ts";
 import { Compiler, type CompileReport } from "./compile.ts";
@@ -13,6 +13,8 @@ export interface BuildOptions {
   out: string;
   /** Parameter values instead of the defaults. */
   params?: Record<string, unknown>;
+  /** Named local .sc designs selected by the host for linkedDesign elements. */
+  assets?: Record<string, string>;
   cli?: string;
   /** Reopen the saved file and check it rebuilds to the same bodies (default true). */
   verify?: boolean;
@@ -40,9 +42,16 @@ export async function build(mod: Module, opts: BuildOptions): Promise<BuildResul
   const linked = link(mod, opts.params);
   const out = resolve(opts.out);
   mkdirSync(dirname(out), { recursive: true });
-  const s = await Session.open({ cli, allowPaths: [resolve(out, "..")] });
+  const assets = new Map(Object.entries(opts.assets ?? {}).map(([key, file]) => {
+    const path = realpathSync(file);
+    if (!/^[A-Za-z][A-Za-z0-9_-]{0,127}$/.test(key) || !path.endsWith(".sc") || !statSync(path).isFile() ||
+        path.toLowerCase() === out.toLowerCase()) throw new Error(`invalid design asset ${key}`);
+    return [key, path] as const;
+  }));
+  const s = await Session.open({ cli, allowPaths: [resolve(out, ".."), ...assets.values()] });
   try {
     const c = new Compiler(s, mod.params ?? {});
+    c.assets = assets;
     c.paramValues = linked.values;
     for (const [name, spec] of Object.entries(mod.params ?? {})) {
       if (spec.type !== "number" && spec.type !== "int") continue;

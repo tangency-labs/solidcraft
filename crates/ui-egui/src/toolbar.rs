@@ -1494,6 +1494,14 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
     } else {
         Vec::new()
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    let jobs = {
+        let mut jobs = jobs;
+        if app.tsx.is_some() {
+            jobs.push(("tsx.source", "</>", Ok(())));
+        }
+        jobs
+    };
     let add_tip = tr!(app, "prefs.toolbar_tabs").to_string();
     let out = {
         let row_data = ribbon::Tabs {
@@ -1549,6 +1557,12 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
             ribbon::TabAction::Menu { at } => crate::context_menu::open_for(app, at, crate::context_menu::Target::Toolbar),
             ribbon::TabAction::Add { rect } => {
                 crate::context_menu::toggle_for(app, rect, rect.left_bottom(), crate::context_menu::Target::Toolbar);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            ribbon::TabAction::Run { id } if id == "tsx.source" => {
+                if let Some(panel) = app.tsx.as_mut() {
+                    panel.visible = !panel.visible;
+                }
             }
             ribbon::TabAction::Run { id } => app.start(&id),
         }

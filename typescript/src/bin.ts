@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { build } from "./build.ts";
 import type { Module } from "./params.ts";
 
-const USAGE = "usage: solidcraft-ts build <part.tsx> -o <part.sc> [--param NAME=VALUE]... [--script replay.json] [--no-verify]";
+const USAGE = "usage: solidcraft-ts build <part.tsx> -o <part.sc> [--param NAME=VALUE]... [--asset NAME=design.sc]... [--script replay.json] [--no-verify]";
 
 async function main(argv: string[]): Promise<number> {
   if (argv[0] !== "build" || !argv[1]) {
@@ -16,12 +16,19 @@ async function main(argv: string[]): Promise<number> {
   let script = "";
   let verify = true;
   const params: Record<string, unknown> = {};
+  const assets: Record<string, string> = Object.create(null);
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === "-o" || a === "--out") out = argv[++i] ?? "";
     else if (a === "--script") script = argv[++i] ?? "";
     else if (a === "--no-verify") verify = false;
-    else if (a === "--param") {
+    else if (a === "--asset") {
+      const value = argv[++i] ?? "";
+      const separator = value.indexOf("=");
+      const key = value.slice(0, separator);
+      if (separator < 1 || Object.hasOwn(assets, key)) throw new Error("--asset takes a unique NAME=design.sc");
+      assets[key] = value.slice(separator+1);
+    } else if (a === "--param") {
       const [k, v] = (argv[++i] ?? "").split("=", 2);
       if (!k || v === undefined) throw new Error(`--param takes NAME=VALUE`);
       params[k] = v === "true" ? true : v === "false" ? false : Number.isFinite(Number(v)) ? Number(v) : v;
@@ -35,7 +42,7 @@ async function main(argv: string[]): Promise<number> {
     return 2;
   }
   const mod = (await import(file)) as Module;
-  const r = await build(mod, { out, params, verify });
+  const r = await build(mod, { out, params, assets, verify });
   if (script) await Bun.write(script, JSON.stringify(r.script, null, 1) + "\n");
   for (const b of r.bodies) console.log(`${b.name}: ${b.volume.toFixed(3)} mm³, ${b.faces} faces`);
   for (const line of r.report.expanded) console.log(`expanded: ${line}`);

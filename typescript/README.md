@@ -1,5 +1,30 @@
 # solidcraft (TypeScript)
 
+## Solid Code profile example
+
+[parity-grip.tsx](examples/parity-grip.tsx) builds a grip through two periodic
+fit-point splines. Run `bun src/bin.ts build examples/parity-grip.tsx -o grip.sc`.
+The same source works in the opt-in embedded Solid Code runtime. The functional
+equivalent of an `<op>` is `op({ id: "foot", command: "sketch.create", z: 0 })`.
+
+Inside a named part, use a flat sequence of operations with unique IDs. Create
+a horizontal sketch with `sketch.create` and an optional symbolic Z height.
+Draw one closed `sketch.line`, `sketch.spline.fit_point` or
+`sketch.spline.control_point` with literal XY points, then `sketch.finish`.
+End with `solid.loft` referencing 2–16 sketch IDs in section order, or
+`solid.extrude` referencing one sketch ID and a distance. Use symbolic inputs
+for height and distance. Arbitrary command names and unrecognized fields fail.
+For trusted standalone scripts the typed `Session.run` API remains available.
+
+For direct native modeling parameters see [parity-flange.tsx](examples/parity-flange.tsx).
+Use a part with only an ID, then a list of `<native id command params />` elements
+or `native({ id, command, params })` calls. `nativeFields` lists the 242 admitted
+commands and their fields for CLI 0.67.1. A leading ! denotes a required field.
+These commands use engine names for references and body naming. The client checks
+command IDs, required and unknown fields, and data shape. The engine validates
+the command parameters and geometry. A valid sequence must still form a closed
+body for the embedded executable to save it.
+
 Parametric parts written as TSX that build real [SolidCraft](https://solidcraft.io) designs: a `.sc`
 file with the whole history (sketches, extrudes, fillets, holes, patterns) and the parameters, so
 the part stays editable in the app. It drives `solidcraft-cli mcp` the way the Python client does
@@ -43,6 +68,158 @@ one 2 × 2 pattern. Change `size` in the app and the plate, the fillet and the h
 
 Set `"jsx": "react-jsx"` and `"jsxImportSource": "solidcraft"` in `tsconfig.json`. Bun runs the
 files as they are.
+
+## Try the Solid Code desktop prototype
+
+From the repository root, build the trusted native tools for your platform.
+
+```sh
+cargo build --locked -p solidcraft-cli --bin solidcraft-cli
+cargo build --locked -p craft-script --features tsx --example solidcraft-tsx
+```
+
+Set `SOLIDCRAFT_CLI` and `SOLIDCRAFT_TSX_RUNTIME` to the absolute paths of
+`target/debug/solidcraft-cli` and `target/debug/examples/solidcraft-tsx`,
+including the `.exe` suffix on Windows. Set `SOLIDCRAFT_TSX_PANEL=1` and
+`SOLIDCRAFT_TSX_SHOW=1` for this process. Start the desktop with
+`cargo run --locked -p solidcraft --bin solidcraft -- --new-instance`.
+Use a scratch copy of [the two-component example](examples/refs-contract.tsx)
+in a writable folder. Open the TSX in the panel and build it. Change the
+parent joint frame to `rightMount`, apply the edit, undo it, and redo it.
+The moving component should shift 28 mm along X. Save as a native `.sc`
+and reopen it to check that the source and placement stay together.
+For the headless check, pass the absolute path to a fresh copy of that example
+to `cargo run --locked -p solidcraft --example solid-code-check -- <path>`.
+
+Desktop edits cover selected numeric defaults, a plate hole diameter and one
+revolute joint on a pair of box components with declared frames. Other designs
+may only support preview. The panel rejects stale or ambiguous edits. Embedded
+source and its verification data must fit in 3,800 bytes of generator metadata.
+Keep the original TSX. The desktop reader has no grant for linked files.
+
+## Optional typed joint references
+
+See the same assembly with [typed ports](examples/refs-contract.tsx) and
+[direct strings](examples/refs-strings.tsx). The component id is the occurrence
+key in source. A ref is an optional local handle. Rename a handle and its uses
+together without changing the occurrence id. Only declared frame ports are
+valid for joint endpoints. Invalid direct strings fail during compilation.
+
+[A hinged lid](examples/refs-lid.tsx) declares unrelated components from literal
+box dimensions and named local port frames. The frame axes x and z are orthogonal
+unit vectors. Angles are in degrees. Use one grounded parent per moving child.
+Keep component and revolute elements in their own assembly. The host-approved
+grammar allows no model file reads or imperative callbacks. The npm client runs
+trusted application code. For untrusted documents use the restricted reader.
+
+## Native assemblies and trusted links
+
+[parity-assembly.tsx](examples/parity-assembly.tsx) creates one sketched Leg inside
+a Mount, patterns its occurrence and places the Mount twice. The names in native
+parameters refer to definitions in the design. Keep them unique. The element IDs
+belong to the source and do not replace the engine's component names or IDs.
+
+[parity-linked.tsx](examples/parity-linked.tsx) uses the first design as a structured
+subassembly twice. Supply the local file explicitly with
+`--asset mounts=mount.sc` or `build(module, { out, assets: { mounts: file } })`.
+The host chooses the path. Only bind trusted native designs. A linkedDesign always
+requests structure and reuse. Only literal numeric translations are accepted.
+The functional equivalents are `assembly`, `native` and `linkedDesign`.
+
+## Export a plate as editable TSX (experimental)
+
+`documentToTsx` takes a parsed SolidCraft JSON design and returns source. Save a copy
+of the design as plain `.json` first. To create a new file without overwriting edits,
+run this in a Bun project that uses `solidcraft`.
+
+```ts
+import { writeFile } from "node:fs/promises";
+import { documentToTsx } from "solidcraft";
+
+const design = await Bun.file("plate.json").json();
+await writeFile("plate.tsx", documentToTsx(design), { flag: "wx" });
+```
+
+Edit the defaults in `plate.tsx` and run `bunx solidcraft-ts build plate.tsx -o edited.sc`.
+Keep the source alongside the design. Rebuilding creates a new document. The original
+feature IDs stay in `sourceIds` for reference. The pattern uses the rebuilt hole as
+its seed. SolidCraft assigns fresh IDs, file names and bookkeeping such as reserved
+body names. A box with `keepCorner` keeps its lower corner fixed during timeline edits.
+
+This first exporter accepts millimetre designs (formats 95 and 96) with three root
+features in order. It needs a single new box, a simple hole drilled along −Z from
+the top, and a rectangular pattern of that hole along X, Y or both.
+Dimensions may be decimal literals or direct references to numeric user parameters
+in mm or unitless counts. Unsupported fields, formulas, renamed model dimensions,
+suppression and ambiguous seeds raise `CompileError`. The exporter does not read
+`.sc` containers, merge edits into existing source or change native saving.
+
+### Edit by ID in this checkout
+
+Import `defineParams` and `model` as named values from `"solidcraft"`. Local aliases
+such as `import { defineParams as dimensions, model as design } from "solidcraft"`
+work too. Export one `const params` object through the imported parameter helper.
+Each key is independently editable. Lowercase JSX tags use the package's JSX runtime.
+
+The development tool uses the TypeScript parser without running the model. It accepts
+flat TSX with one box followed by holes and patterns. A grid uses `count2` and `step2`
+on the same pattern. Inspect `indexSource(source)` for the actual IDs. In this example
+the pitch is a parameter and the seed has a literal diameter.
+
+```ts
+import { editSource, indexSource } from "./src/edit-source.ts";
+
+const source = await Bun.file("plate.tsx").text();
+console.log(indexSource(source));
+const spaced = editSource(source, { op: "setNumber", id: "pitch", field: "default", value: 24 });
+const drilled = editSource(spaced, { op: "setNumber", id: "drill", field: "d", value: 5.5 });
+```
+
+Each edit returns new source and preserves text outside the changed ranges. To edit a
+linked diameter, change the parameter default. The editor rejects replacing a reference
+with a literal or deleting an input still in use. Review the source before building.
+Building executes the module, including any code outside the model.
+
+## Functional calls and TSX with explicit parameters
+
+[plate.tsx](examples/plate.tsx) uses `model` to render once with symbolic inputs.
+Here is the same plate written with calls and a nested seed.
+
+```ts
+import { box, defineParams, hole, linearPattern, model, part } from "solidcraft";
+
+export const params = defineParams({
+  pitch: { type: "number", default: 20, unit: "mm", label: "Hole spacing" },
+  diameter: { type: "number", default: 4, unit: "mm" },
+  count: { type: "int", default: 3 },
+});
+
+export default model(params, ({ pitch, diameter, count }) =>
+  part({ id: "plate", name: "Plate" },
+    box({ id: "blank", name: "Blank", size: [pitch.mul(2).add(20), 20, 5] }),
+    linearPattern({ id: "row", name: "Row", count, dx: pitch },
+      hole({ id: "drill", name: "Drill", at: [10, 10, 5], d: diameter }),
+    ),
+  ),
+);
+```
+
+Calls and TSX can be mixed. Both use the same `Operation` tree from `link(module).nodes`.
+Use `.mul(number)`, `.add(...)` and `.sub(...)` for arithmetic. The native box length above
+is `(pitch * 2) + 20 mm`. The native pattern keeps `pitch` and `count` editable.
+Run `bun src/bin.ts build examples/plate.tsx -o plate.sc --param pitch=28` from this folder.
+
+An editor can enumerate declarations with `parameterEntries(params)` in source order.
+The key is the default ID. Changing a label or moving a declaration preserves it. To rename
+`pitch` to `spacing`, keep `id: "pitch"` on the new declaration and update the uses in code.
+Each operation requires a unique ID in the same namespace. These IDs belong to the source.
+Native files keep their usual feature IDs.
+
+Use `seed="drill"` to reference an earlier hole on the same body, or nest the hole as above.
+Both create one hole and one pattern. Removing the referenced hole or moving it after the
+pattern raises an error. The first `model` subset supports numeric and integer inputs,
+`part`, `box`, `hole` and `linearPattern` with axis-aligned symbolic steps. Plain component
+exports keep the existing numeric parameter inference.
 
 ## How it maps to SolidCraft
 

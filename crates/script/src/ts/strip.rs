@@ -375,7 +375,7 @@ pub const MAX_NESTING: usize = 256;
 
 /// Refuse sources nested deeper than [`MAX_NESTING`] before parsing. Brackets in strings and
 /// comments count too, so this can only refuse early, never let a deeper one through.
-fn nesting(source: &str) -> Result<(), StripError> {
+pub(super) fn nesting(source: &str) -> Result<(), StripError> {
     let mut depth = 0usize;
     for (i, b) in source.bytes().enumerate() {
         match b {
@@ -399,7 +399,7 @@ fn nesting(source: &str) -> Result<(), StripError> {
 
 /// Line and column (from 1) of byte `at`: LF, CR, CRLF, U+2028 and U+2029 end a line, as in
 /// ECMAScript; the column counts bytes from the line's start.
-fn line_col(source: &str, at: usize) -> (usize, usize) {
+pub(super) fn line_col(source: &str, at: usize) -> (usize, usize) {
     let at = at.min(source.len());
     let (mut line, mut start) = (1, 0);
     let mut chars = source[..at].char_indices().peekable();

@@ -142,14 +142,18 @@ impl TsRuntime {
     /// Run `source` (TypeScript) from the top. Its value is its last expression statement's, as
     /// JSON (`undefined` and functions become `null`).
     pub fn run(&self, source: &str, run: &Run) -> Result<Outcome, ScriptError> {
+        self.evaluate(source, run, false)
+    }
+
+    pub(super) fn evaluate(&self, source: &str, run: &Run, await_model: bool) -> Result<Outcome, ScriptError> {
         if source.len() > self.limits.source_bytes {
             return Err(ScriptError::Limit { limit: Limit::SourceSize, value: self.limits.source_bytes as u64, call: None });
         }
         let js = strip(source).map_err(|e| ScriptError::Compile { line: Some(e.line), column: Some(e.column), message: e.message })?;
-        guarded(|| self.run_js(&js, run))
+        guarded(|| self.run_js(&js, run, await_model))
     }
 
-    fn run_js(&self, js: &str, run: &Run) -> Result<Outcome, ScriptError> {
+    fn run_js(&self, js: &str, run: &Run, await_model: bool) -> Result<Outcome, ScriptError> {
         let clock = run.clock.clone().or_else(default_clock);
         let deadline = clock.as_ref().map(|c| (c().saturating_add(self.limits.wall_ms), self.limits.wall_ms));
         let state = Arc::new(State {
@@ -182,6 +186,14 @@ impl TsRuntime {
                 eval(file, code)?;
             }
             let v = eval(SCRIPT_FILE, js)?;
+            // Only the embedded model compiler returns a promise. Its session records
+            // commands in memory, so completion never needs external I/O or a job loop.
+            let v = if await_model {
+                let p = v.as_promise().ok_or_else(|| internal("expected a model promise".into()))?;
+                p.finish::<rquickjs::Value>().catch(&ctx).map_err(|e| self.failure(&ctx, &state, e, SCRIPT_FILE))?
+            } else {
+                v
+            };
             if let Some(f) = lock(&state.fatal).take() {
                 return Err(f.into_error());
             }

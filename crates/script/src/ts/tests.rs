@@ -11,6 +11,216 @@ use serde_json::{Value as Json, json};
 use super::*;
 use crate::{CancelReason, HostError, Limit, Run, ScriptError};
 
+#[cfg(feature = "tsx")]
+mod models {
+    use super::*;
+
+    const PLATE: &str = r#"
+        import { defineParams as dimensions, model as design } from "solidcraft";
+        export const sourceIds = { box: 1, hole: 2, pattern: 3, seed: 2 } as const;
+        export const params = dimensions({
+            t: {type:"number",default:8,unit:"mm"},
+            spacing:{id:"pitch",type:"number",default:20,unit:"mm"},
+            cols:{type:"int",default:3}
+        });
+        export default design(params, ({t,spacing,cols}) => (
+            <part id="base" name="plate">
+                <box id="blank" name="Plate" keepCorner size={[spacing.mul(2).add(20),50,t]}/>
+                <hole id="drill" name="Bore" at={[10,10,t]} d={5.5} direction={[0,0,-1]}/>
+                <linearPattern id="grid" seed="drill" count={cols} dx={spacing} count2={2} step2={[0,spacing,0]}/>
+            </part>
+        ));"#;
+
+    fn compile(source: &str) -> Result<Json, String> {
+        let src = source.to_owned();
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(move || tsx::compile(&src, &json!({"spacing":24}), &Run::new()))
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    #[test]
+    fn frame_references_preserve_occurrences_and_report_source_ranges() {
+        const ROBOT: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/typescript/examples/refs-contract.tsx"));
+        const DIRECT: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/typescript/examples/refs-strings.tsx"));
+        const LID: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/typescript/examples/refs-lid.tsx"));
+        let build = |source: String| {
+            std::thread::Builder::new().stack_size(16 << 20).spawn(move || tsx::compile(&source, &json!({}), &Run::new())).unwrap().join().unwrap()
+        };
+        let robot = build(ROBOT.into()).unwrap();
+        let commands = &robot["commands"];
+        assert_eq!(commands, &build(DIRECT.into()).unwrap()["commands"]);
+        let renamed = ROBOT.replace("const pelvis", "const base").replace("{pelvis", "{base").replace("ref,", "useRef as ref,");
+        assert_eq!(commands, &build(renamed).unwrap()["commands"]);
+        assert_eq!(robot["references"]["joints"][0]["parent"], "pelvis.leftMount");
+        assert_eq!(robot["references"]["occurrences"][0]["ports"], json!({"leftMount":"frame","rightMount":"frame","body":"body","top":"face"}));
+        assert_eq!(build(DIRECT.into()).unwrap()["references"]["occurrences"][1]["ports"]["hip"], "frame");
+        assert_eq!(commands[6]["params"]["value"], "bend");
+        assert_eq!(build(LID.into()).unwrap()["commands"][6]["params"]["a"]["z"], json!([1, 0, 0]));
+        for (source, message) in [
+            (ROBOT.replace("pelvis.leftMount", "missing.leftMount"), "15:28-"),
+            (DIRECT.replace("pelvis.leftMount", "pelvis.hip"), "12:28-"),
+            (ROBOT.replace("pelvis.leftMount", "pelvis.top"), "expected a joint frame"),
+            (ROBOT.replace("pelvis.leftMount", "pelvis.constructor"), "unknown component member"),
+            (ROBOT.replace("ref={leftLeg}", "ref={pelvis}"), "duplicate ref binding"),
+            (ROBOT.replace("ref={leftLeg}", ""), "unbound ref"),
+            (ROBOT.replace("source={Leg}", "source={Pelvis}"), "ref and source differ"),
+            (ROBOT.replace("pelvis.leftMount", "pelvis['leftMount']"), "ref.member"),
+            (ROBOT.replace("ref(Leg)", "ref(globalThis)"), "unknown component source"),
+            (ROBOT.replace("ref(Leg)", "import('fs')"), "expected const"),
+            (ROBOT.replace("unit: \"deg\"", "unit: \"mm\""), "angle, got parameter"),
+            (LID.replace("width:40", "width:40,path:'test.sc'"), "invalid component descriptor"),
+            (LID.replace("z:[1,0,0]", "z:[0,1,0]"), "orthonormal"),
+            (LID.replace("width:40", "width:fetch('test')"), "literal"),
+        ] {
+            let err = build(source).unwrap_err();
+            assert!(err.contains(message), "{message} missing from {err}");
+        }
+    }
+
+    #[test]
+    fn assembly_placements_and_imports_use_only_host_assets() {
+        const ASSEMBLY: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/typescript/examples/parity-assembly.tsx"));
+        const LINKED: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/typescript/examples/parity-linked.tsx"));
+        let build = |source: String| {
+            std::thread::Builder::new()
+                .stack_size(16 << 20)
+                .spawn(move || {
+                    let assets = std::collections::BTreeMap::from([("mounts".into(), "approved.sc".into())]);
+                    tsx::compile_with_assets(&source, &json!({}), &assets, &Run::new())
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        };
+        let a = build(ASSEMBLY.into()).unwrap();
+        assert_eq!(a["commands"][9]["params"]["spacing1"], "pitch");
+        assert_eq!(a["commands"][11]["command"], "occurrence.copy");
+        let linked = build(LINKED.into()).unwrap();
+        assert_eq!(linked["commands"][1]["params"], json!({"path":"approved.sc","name":"Rails","structure":true,"reuse":true,"translate":[100,0,0]}));
+        for source in [
+            LINKED.replace("mounts", "unknown"),
+            LINKED.replace("mounts", "../snoop.sc"),
+            LINKED.replace("name=", "path='bad.sc' name="),
+            ASSEMBLY.replace("component.create", "component.insert_design"),
+            ASSEMBLY.replace("component.create", "component.relink"),
+            ASSEMBLY.replace("secondMount", "leg"),
+        ] {
+            assert!(build(source).is_err());
+        }
+    }
+
+    #[test]
+    fn native_sequences_are_data_and_reject_commands_outside_the_allowlist() {
+        const FLANGE: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/typescript/examples/parity-flange.tsx"));
+        let build = |source: String| {
+            std::thread::Builder::new().stack_size(16 << 20).spawn(move || tsx::compile(&source, &json!({}), &Run::new())).unwrap().join().unwrap()
+        };
+        let r = build(FLANGE.into()).unwrap();
+        assert_eq!(r["commands"][2]["params"]["height"], "thickness");
+        assert_eq!(r["commands"][5]["params"]["count"], "qty");
+        assert_eq!(r["commands"][5]["params"]["axis"]["dir"], json!([0, 0, 1]));
+        for forbidden in [
+            "file.save",
+            "plugin.install",
+            "plugin.run",
+            "doc.open",
+            "sketch.replace",
+            "sketch.draw.dimensioned",
+            "sketch.insert_svg",
+            "sheet.export_dxf",
+            "edit.undo",
+            "__proto__",
+        ] {
+            let err = build(FLANGE.replace("solid.cylinder", forbidden)).unwrap_err();
+            assert!(err.contains("allowlist"), "{err}");
+        }
+        for bad in ["path: 'bad'", "radius: 1, radius: 2", "constructor: 1", "...args", "[expr]: 1", "radius: eval('30')"] {
+            assert!(build(FLANGE.replace("radius: 30", bad)).is_err(), "accepted {bad}");
+        }
+        assert!(build(FLANGE.replace("height: thickness,", "")).unwrap_err().contains("missing height"));
+    }
+
+    #[test]
+    fn only_closed_profile_operations_reach_the_native_session() {
+        const GRIP: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/typescript/examples/parity-grip.tsx"));
+        let build = |source: String| {
+            std::thread::Builder::new()
+                .stack_size(16 << 20)
+                .spawn(move || tsx::compile(&source, &json!({"rise":45}), &Run::new()))
+                .unwrap()
+                .join()
+                .unwrap()
+        };
+        let recipe = build(GRIP.into()).unwrap();
+        let commands = &recipe["commands"];
+        assert_eq!(commands[1]["command"], "sketch.create");
+        assert_eq!(commands[2]["params"]["periodic"], true);
+        assert_eq!(commands[4]["params"]["plane"]["origin"][2], "rise");
+        assert_eq!(commands[7]["params"]["sections"], json!([{"sketch":"Foot"},{"sketch":"Rim"}]));
+        for (from, to) in [
+            ("solid.loft", "file.save"),
+            ("solid.loft", "plugin.run"),
+            ("solid.loft", "__proto__"),
+            ("sketch.create", "file.import"),
+            ("sketch.create", "sketch.finish"),
+            ("z={rise}", "z={rise} path=\"bad\""),
+            ("[24,0]", "[rise,0]"),
+            ("[\"foot\",\"rim\"]", "[\"foot\",\"missing\"]"),
+            ("id=\"footCurve\"", "id=\"foot\""),
+        ] {
+            assert!(build(GRIP.replace(from, to)).is_err(), "accepted {to}");
+        }
+    }
+
+    #[test]
+    fn aliased_model_keeps_named_dimensions_and_two_directions() {
+        let r = compile(PLATE).unwrap();
+        assert_eq!(r["sourceIds"]["seed"], 2);
+        assert_eq!(r["parameters"][1]["id"], "pitch");
+        assert_eq!(r["commands"][1]["params"]["expression"], "24 mm");
+        assert_eq!(r["commands"][3]["params"]["length"], "(spacing * 2) + 20 mm");
+        assert_eq!(r["commands"][4]["params"]["position"], json!([10, 10, "t"]));
+        let grid = &r["commands"][5]["params"];
+        assert_eq!(grid["count1"], "cols");
+        assert_eq!(grid["features"], json!(["Bore"]));
+        assert_eq!(grid["spacing1"], "spacing");
+        assert_eq!(grid["spacing2"], "spacing");
+        assert_eq!(r["nodes"][0]["children"][2]["props"]["dx"]["expr"]["id"], "pitch");
+        let product = compile(&PLATE.replace("spacing.mul(2).add(20)", "spacing * 2")).unwrap();
+        assert_eq!(product["commands"][3]["params"]["length"], "spacing * 2");
+    }
+
+    #[test]
+    fn reject_unrepresentable_edits_and_external_code() {
+        for (from, to) in [
+            ("solidcraft", "./local.js"),
+            ("import {", "import type {"),
+            ("model as design", "load as design"),
+            ("export const params", "while(true){}; export const params"),
+            ("spacing.mul(2)", "import('fs')"),
+            ("spacing.mul(2)", "require('fs').readFileSync('x')"),
+            ("spacing.mul(2)", "(() => {while(true){} })()"),
+            ("spacing.mul(2)", "spacing.v"),
+            ("spacing.mul(2)", "spacing * t"),
+            ("keepCorner", "unsupported"),
+            ("seed=\"drill\"", "seed=\"Bore\""),
+            ("id=\"grid\"", "id=\"drill\""),
+            ("dx={spacing}", "dx={spacing} dy={1}"),
+            ("count2={2}", ""),
+            ("<box", "<cylinder"),
+            ("<hole", "<hole {...props}"),
+            ("dx={spacing}", "dx={other}"),
+            ("cols:{", "cols:{id:'pitch',"),
+        ] {
+            assert!(compile(&PLATE.replace(from, to)).is_err(), "accepted {to}");
+        }
+        assert!(compile(&"x".repeat(tsx::MAX_BYTES + 1)).is_err());
+    }
+}
+
 fn limits() -> TsLimits {
     TsLimits { operations: 50_000_000, memory_bytes: 32 << 20, stack_bytes: 256 << 10, wall_ms: 30_000, ..TsLimits::agent() }
 }

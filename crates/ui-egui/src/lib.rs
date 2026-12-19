@@ -495,6 +495,8 @@ pub mod smart_extrude;
 #[cfg(test)]
 mod smart_extrude_ui_tests;
 pub mod snap_wake;
+#[cfg(not(target_arch = "wasm32"))]
+mod solid_code;
 pub mod space_mouse;
 pub mod space_mouse_calibration;
 pub mod space_mouse_model;
@@ -534,6 +536,17 @@ pub mod toolbar;
 pub mod toolbar_custom;
 pub mod tools;
 mod touch_keyboard;
+#[cfg(not(target_arch = "wasm32"))]
+mod tsx_panel;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod tsx_source;
+#[cfg(not(target_arch = "wasm32"))]
+pub fn build_solid_code(source: std::path::PathBuf, reader: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let job = tsx_source::Revision::open(source)?
+        .build(solidcraft_engine::io::safe_write::create_atomic, |input, output| tsx_source::run_reader(reader, input, output))?;
+    job.design().map(std::path::Path::to_owned).ok_or_else(|| std::io::Error::other("Missing built design"))
+}
 use solidcraft_ui_intent as ui_intent;
 pub use solidcraft_ui_kit as ui_kit;
 #[cfg(test)]
@@ -976,6 +989,8 @@ pub struct GraphicsRecovery {
 }
 
 pub struct SolveApp {
+    #[cfg(not(target_arch = "wasm32"))]
+    tsx: Option<tsx_panel::Panel>,
     notice_frame: notice_host::NoticeFrame,
     ui_runtime: ui_intent::Runtime<SolveApp>,
     module_presentation: module_host::DesktopState,
@@ -1580,6 +1595,8 @@ impl SolveApp {
         solidcraft_engine::slicer_files::clean_old();
         let tree = browser::TreeState::for_session(session.uid);
         let mut app = SolveApp {
+            #[cfg(not(target_arch = "wasm32"))]
+            tsx: tsx_panel::configured(),
             panel_runtime: None,
             notice_frame: Default::default(),
             ui_runtime: modules::runtime(),
@@ -6641,6 +6658,8 @@ impl SolveApp {
         new_linked::show(self, ui.ctx());
         sketch_report::show(self, ui.ctx());
         design_report::show(self, ui.ctx());
+        #[cfg(not(target_arch = "wasm32"))]
+        tsx_panel::show(self, ui.ctx());
         material_card_review::show(self, ui.ctx());
         recovery_ui::show(self, ui.ctx());
         mesh_units::show(self, ui.ctx());
