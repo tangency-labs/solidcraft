@@ -12,7 +12,7 @@
 use cad_geom::Aabb3;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 
-use super::{CarriedFace, FillPastRim, RimBound};
+use super::{CarriedFace, FillPastRim, RimBound, WallTop};
 
 /// A boolean of [`CarryOnOps::boolean`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -358,6 +358,116 @@ pub fn carry_on<O: CarryOnOps>(
         }
     }
     first.map_or(Ok(None), Err)
+}
+
+/// A round of one straight concave edge whose contact line runs past the far edge of `wall`, a
+/// flat face of the edge lower than that line, with a flat face, the wall's top, past that edge:
+/// the round tangent to both faces, as if the wall went on. `top` is the plane the wall's top
+/// grows in to meet the round. `blend` of the edge on `body` with
+/// the wall carried on past its `top` as a slab (between the slab's ends, above the top's plane
+/// from half way up the wall to `reach` past the far edge, and `reach` deep behind the wall's
+/// plane), and of that, what lies between the slab's ends, within `reach` of the edge's line and
+/// of the wall's plane and below the top's plane: `body` there and what the round adds. The slab
+/// lies above the top's plane, so none of it is kept. `reach` is past the round's contact lines,
+/// so what the round adds lies within it; `body` is any part of the body the application asked
+/// for that holds all the round reaches (or all of it): joined to that body, this adds the round,
+/// as far as the wall's top. `Ok(None)` where the blend fails on the body with the wall carried
+/// on, or rolls off the other face.
+///
+/// # Errors
+/// A `top` whose far edge is not finite or not on the wall's side of the edge's line, a `reach`
+/// not finite and positive; the step that failed after the blend built.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "region bounds `reach` past the top and the edge: bounds ops chooses, not geometry"
+)]
+pub fn carried_wall_fill<O: CarryOnOps>(
+    ops: &O,
+    body: &O::Body,
+    wall: &CarriedFace,
+    top: &WallTop,
+    reach: f64,
+    blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
+) -> Result<Option<O::Body>, StepFailure<O::Error>> {
+    let far_edge = top.across;
+    let on_the_wall =
+        (far_edge < 0.0 && wall.other_side > 0.0) || (far_edge > 0.0 && wall.other_side < 0.0);
+    if !(far_edge.is_finite() && on_the_wall && reach.is_finite() && reach > 0.0) {
+        return Err(StepFailure {
+            what: "measuring the wall's top",
+            cause: StepCause::Kernel(crate::Error::Argument),
+        });
+    }
+    let plane = Plane {
+        origin: v(wall.origin),
+        x: v(wall.along),
+        y: v(wall.across),
+    };
+    let prism = |what: &'static str,
+                 plane: &Plane,
+                 outline: &[[f64; 2]; 4],
+                 [from, to]: [f64; 2]|
+     -> Result<O::Body, StepFailure<O::Error>> {
+        let region = Region2 {
+            outer: polygon(outline),
+            holes: vec![],
+        };
+        ops.extrude(plane, &[region], from, to)
+            .map_err(failed(what))?
+            .into_iter()
+            .next()
+            .ok_or_else(nothing(what))
+    };
+    let top_frame = Plane {
+        origin: plane.origin + plane.y * far_edge,
+        x: v(top.x),
+        y: v(top.y),
+    };
+    let far = 4.0 * reach;
+    let below = [[-far, -far], [far, -far], [far, 0.0], [-far, 0.0]];
+    let what = "building the region below the wall's top";
+    let below_top = prism(what, &top_frame, &below, [-far, wall.length + far])?;
+    let what = "building the slab that carries the wall on";
+    let half_way = 0.5 * far_edge;
+    let past_top = far_edge - wall.other_side * reach;
+    let outline = wall.band(half_way.min(past_top), half_way.max(past_top));
+    let slab = ops
+        .boolean(
+            &prism(what, &plane, &outline, [-reach, 0.0])?,
+            &below_top,
+            CarryOnBool::Cut,
+        )
+        .map_err(failed(what))?
+        .ok_or_else(nothing(what))?;
+    let what = "joining the slab to the body";
+    let carried = ops
+        .boolean(body, &slab, CarryOnBool::Union)
+        .map_err(failed(what))?
+        .ok_or_else(nothing(what))?;
+    let Ok(rounded) = blend(&carried) else {
+        return Ok(None);
+    };
+    if ops
+        .rolled_off_other_face(wall, &carried, &rounded)
+        .map_err(failed("checking the rolled face"))?
+    {
+        return Ok(None);
+    }
+    let what = "building the region below the wall's top";
+    let outline = wall.band(-reach, reach);
+    let keep = ops
+        .boolean(
+            &prism(what, &plane, &outline, [-reach, reach])?,
+            &below_top,
+            CarryOnBool::Intersect,
+        )
+        .map_err(failed(what))?
+        .ok_or_else(nothing(what))?;
+    let what = "keeping the blended body below the wall's top";
+    ops.boolean(&rounded, &keep, CarryOnBool::Intersect)
+        .map_err(failed(what))?
+        .ok_or_else(nothing(what))
+        .map(Some)
 }
 
 /// A concave blend of a closed loop of edges round a boss's foot whose contact line runs off the

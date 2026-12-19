@@ -1,0 +1,1 @@
+blend: a round rolling past a wall lower than its contact line (roll_past) carries the wall on and grows its top in the top's plane to meet the round, or square to the wall where that plane misses the round, where it ended on the wall's top edge; a fillet saved before reads roll_past_keep_wall_edges, the blends' default, and keeps that edge (#27370)

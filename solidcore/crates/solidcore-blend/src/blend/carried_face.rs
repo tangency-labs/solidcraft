@@ -18,18 +18,29 @@
 //! edge whose normal its plane holds, and the outline's end follows its trace
 //! ([`slab_outline`]). The directions are evaluated at the edge's middle ([`outward`]); the
 //! squareness is compared at [`SQUARE`].
+//!
+//! [`short_wall`] finds, before any round is built, a face of the edge lower than the round's
+//! contact line (a wall the round would roll off onto its far edge), whether the wall can be
+//! carried on, and a box about the edge that holds all the round reaches; on a part of the body
+//! cut to that box, [`wall_carried_face`] gives the wall's slab and its top. The wall's top, at
+//! any angle to the wall, grows in its own plane to meet the round, or, where that plane misses
+//! the round (a chamfered top), in the plane square to the wall, a ledge. Where each end of
+//! the edge is square to it, [`wall_fill`] gives what the round adds below the wall's top as
+//! the prism of its section, with no round built. [`edge_along`] tells a round rolled onto the
+//! wall's top edge from one carried on past it.
 
 use crate::blend::chamfer_side::outward;
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side as KnotSide;
+use crate::query::api_queries::edge_bounding_box;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::topology::edgeuse::p1 as eu1;
-use crate::topology::face::p2::outer_faceuse;
+use crate::topology::face::p2::{loops, outer_faceuse};
 use crate::topology::face::p4 as face_p4;
-use crate::topology::{edge, vertex, EdgeId, FaceId};
+use crate::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use crate::{Brep, Kernel, Point3, Result, SolidError, Vec3};
 
 const OP: &str = "blend::carried_face::carried_faces";
@@ -96,7 +107,7 @@ pub(crate) fn plane_normal(k: &Kernel, b: &Brep, face: FaceId, tol: f64) -> Resu
 /// (`along`, `across`) from the edge's start: the start's corner at `from`, the end's, the
 /// end's at `to`, the start's. The start follows the trace `along = start · across` and the
 /// end `along = length + end · across`.
-fn band(length: f64, [start, end]: [f64; 2], from: f64, to: f64) -> [[f64; 2]; 4] {
+pub fn band(length: f64, [start, end]: [f64; 2], from: f64, to: f64) -> [[f64; 2]; 4] {
     // between square ends (both traces 0) these are exactly 0 and `length`
     let first = |across: f64| 0.0 + start * across;
     let last = |across: f64| length + end * across;
@@ -255,7 +266,7 @@ impl CarriedFace {
 fn end_trace(
     k: &Kernel,
     b: &Brep,
-    v: crate::topology::VertexId,
+    v: VertexId,
     own: [FaceId; 2],
     frame: [Vec3; 3],
     tol: f64,
@@ -304,45 +315,19 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
             "the radius is finite and positive",
         ));
     }
-    let (Some(start), Some(end)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
+    let Some(StraightConcave {
+        start,
+        end,
+        origin,
+        along,
+        length,
+        sides,
+        size,
+        tol,
+    }) = straight_concave(k, b, e)?
+    else {
         return Ok(Vec::new());
     };
-    if start == end {
-        return Ok(Vec::new());
-    }
-    let (origin, tip) = (vertex::point(b, start)?, vertex::point(b, end)?);
-    let span = tip - origin;
-    let length = span.length();
-    if !(length > 0.0 && length.is_finite()) {
-        return Ok(Vec::new());
-    }
-    let along = span * (1.0 / length);
-    let Some(u0) = edge::blend_edgeuse(k, b, e)? else {
-        return Ok(Vec::new());
-    };
-    let Some(u1) = eu1::radial(b, u0)? else {
-        return Ok(Vec::new());
-    };
-    if !is_concave_edge(k, b, e)? {
-        return Ok(Vec::new());
-    }
-    let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
-        .size()
-        .length();
-    if !(size > 0.0 && size.is_finite()) {
-        return Ok(Vec::new());
-    }
-    let tol = (size * 1e-9).max(1e-9);
-    // a straight line, whatever curve it is kept as (a prism's upright edge is a B-spline)
-    let straight = match edge::curve(b, e)? {
-        Some(c) => c.is_linear(k, tol, false)?.linear,
-        None => false,
-    };
-    if !straight {
-        return Ok(Vec::new());
-    }
-    let t = b.edge(e)?.interval.evaluate(0.5);
-    let sides = [outward(k, b, u0, t)?, outward(k, b, u1, t)?];
     let own = [sides[0].0, sides[1].0];
     let reach = 4.0 * (size + radius);
     let mut out = Vec::new();
@@ -383,6 +368,680 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
         });
     }
     Ok(out)
+}
+
+/// What [`carried_faces`] and [`short_wall`] read off a straight concave edge between two
+/// faces.
+struct StraightConcave {
+    start: VertexId,
+    end: VertexId,
+    /// The start vertex's point.
+    origin: Point3,
+    /// The unit direction from the start to the end.
+    along: Vec3,
+    length: f64,
+    /// Each face of the edge with its outward unit normal at the edge's middle: the face of
+    /// the edge's blend edge use first.
+    sides: [(FaceId, Vec3); 2],
+    /// The body's diagonal.
+    size: f64,
+    /// The body's length tolerance: a billionth of its size, at least 1e-9.
+    tol: f64,
+}
+
+/// The edge `e` as [`StraightConcave`] reads it: `None` for an edge that is not a straight
+/// line between two vertices, not between two faces, or not concave.
+fn straight_concave(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<Option<StraightConcave>> {
+    let (Some(start), Some(end)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
+        return Ok(None);
+    };
+    if start == end {
+        return Ok(None);
+    }
+    let (origin, tip) = (vertex::point(b, start)?, vertex::point(b, end)?);
+    let span = tip - origin;
+    let length = span.length();
+    if !(length > 0.0 && length.is_finite()) {
+        return Ok(None);
+    }
+    let along = span * (1.0 / length);
+    let Some(u0) = edge::blend_edgeuse(k, b, e)? else {
+        return Ok(None);
+    };
+    let Some(u1) = eu1::radial(b, u0)? else {
+        return Ok(None);
+    };
+    if !is_concave_edge(k, b, e)? {
+        return Ok(None);
+    }
+    let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
+        .size()
+        .length();
+    if !(size > 0.0 && size.is_finite()) {
+        return Ok(None);
+    }
+    let tol = (size * 1e-9).max(1e-9);
+    if !straight(k, b, e, tol)? {
+        return Ok(None);
+    }
+    let t = b.edge(e)?.interval.evaluate(0.5);
+    let sides = [outward(k, b, u0, t)?, outward(k, b, u1, t)?];
+    Ok(Some(StraightConcave {
+        start,
+        end,
+        origin,
+        along,
+        length,
+        sides,
+        size,
+        tol,
+    }))
+}
+
+/// Whether `e` is a straight line within `tol`, whatever curve it is kept as (a prism's upright
+/// edge is a B-spline).
+fn straight(k: &Kernel, b: &Brep, e: EdgeId, tol: f64) -> Result<bool> {
+    Ok(match edge::curve(b, e)? {
+        Some(c) => c.is_linear(k, tol, false)?.linear,
+        None => false,
+    })
+}
+
+/// A flat face of a straight concave edge lower than the contact line of a round of the edge
+/// on it ([`short_wall`]): the round rolls onto the face's far edge, or is carried on past it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShortWall {
+    /// The wall.
+    pub wall: FaceId,
+    /// The wall's outward unit normal.
+    pub normal: Vec3,
+    /// The ends of the wall's far edge.
+    pub far: [Point3; 2],
+    /// How far from the edge the round's contact lines lie: the radius times the tangent of
+    /// half the angle between the faces' normals.
+    pub contact: f64,
+    /// Where the round can be carried on past the wall, the unit direction its top grows in to
+    /// meet the round: square to the edge, out past the wall, in the plane of the face past the
+    /// far edge, or `normal` where that plane misses the round.
+    pub carry: Option<Vec3>,
+    /// The body's length tolerance.
+    pub tol: f64,
+    /// The box that holds all the round reaches.
+    pub near: NearBox,
+}
+
+/// A box about a short wall's edge that holds the round of the edge and all it touches
+/// ([`ShortWall::near`]): the prism of `outline` in the frame (`origin`, `x`, `y`) from
+/// `depth[0]` to `depth[1]` along `x` × `y`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NearBox {
+    /// The edge's start.
+    pub origin: Point3,
+    /// The edge's unit direction.
+    pub x: Vec3,
+    /// The unit direction into the wall, square to the edge.
+    pub y: Vec3,
+    /// The edge from `reach` √3 before its start to `reach` √3 past its end (past ends leaning
+    /// up to [`LEAN`]), `reach` to either side of it.
+    pub outline: [[f64; 2]; 4],
+    /// `reach` to either side of the frame's plane.
+    pub depth: [f64; 2],
+    /// A quarter more than the contact lines' distance, and a millionth of the body's size.
+    pub reach: f64,
+    /// Twice `reach`: how far a fill carried on within the box reaches
+    /// (`solidcore_ops::carried_wall_fill`).
+    pub fill_reach: f64,
+}
+
+/// The wall that a round of radius `radius` of the edge `e` would roll off onto its far edge,
+/// decided from the exact faces before any round is built: the edge is straight and concave
+/// between two flat faces ([`straight_concave`]), and one face, the wall, has one loop of four
+/// edges: `e`, a straight far edge parallel to it sharing no vertex with it, nearer the edge's
+/// line than the round's contact line and further than the tolerance, and one at each end
+/// ([`far_edge`]). A face whose far edge is concave (a slot's floor) is no wall. It can be
+/// carried on where the face past the far edge is flat ([`top_direction`]), its plane or else the
+/// plane through the far edge square to the wall meets the round between the contact lines
+/// ([`top_meets_round`]) and every edge of the other face that does not touch `e` lies at least
+/// the contact line's distance from `e`'s line into that face, or behind the line
+/// ([`clear_up_to`]). `None` where there is no such wall.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a radius that is not finite and positive; the
+/// evaluators' and the topology queries' errors.
+pub fn short_wall(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result<Option<ShortWall>> {
+    if !(radius.is_finite() && radius > 0.0) {
+        return Err(SolidError::invalid_input(
+            "blend::carried_face::short_wall",
+            "the radius is finite and positive",
+        ));
+    }
+    let Some(edge_of) = straight_concave(k, b, e)? else {
+        return Ok(None);
+    };
+    let StraightConcave {
+        start,
+        end,
+        origin,
+        along,
+        length,
+        sides,
+        size,
+        tol,
+    } = edge_of;
+    let [first, second] = sides;
+    if first.0 == second.0 {
+        return Ok(None);
+    }
+    for ((wall, normal), (floor, floor_normal)) in [(first, second), (second, first)] {
+        if plane_normal(k, b, wall, tol)?.is_none() || plane_normal(k, b, floor, tol)?.is_none() {
+            continue;
+        }
+        // into each face from the edge, square to it: towards the other face's outside
+        let (Some(into), Some(floor_into)) = (
+            into_face(normal, along, floor_normal),
+            into_face(floor_normal, along, normal),
+        ) else {
+            continue;
+        };
+        let Some(section) = round_section(into, floor_into, radius) else {
+            continue;
+        };
+        let [contact, _] = section.center;
+        let Some(far) = far_edge(k, b, wall, e, [start, end], along, tol)? else {
+            continue;
+        };
+        if is_concave_edge(k, b, far)? {
+            continue;
+        }
+        let (Some(p), Some(q)) = (edge::start_vertex(b, far)?, edge::end_vertex(b, far)?) else {
+            continue;
+        };
+        let far_ends = [vertex::point(b, p)?, vertex::point(b, q)?];
+        let height = (far_ends[0] - origin).dot(into);
+        if !(height > tol && height < contact - tol) {
+            continue;
+        }
+        let meets = |out: &Vec3| {
+            top_meets_round(&section, height, section.in_frame(into, *out), tol).is_some()
+        };
+        let grows = top_direction(k, b, wall, far, (along, normal), tol)?
+            .and_then(|own| [own, normal].into_iter().find(meets));
+        let carry = match grows {
+            Some(out)
+                if clear_up_to(
+                    k,
+                    b,
+                    floor,
+                    e,
+                    [start, end],
+                    (origin, floor_into),
+                    contact - tol,
+                    tol,
+                )? =>
+            {
+                Some(out)
+            }
+            _ => None,
+        };
+        let reach = 1.25 * contact + size * 1e-6;
+        let past = reach * 3f64.sqrt();
+        let near = NearBox {
+            origin,
+            x: along,
+            y: into,
+            outline: [
+                [-past, -reach],
+                [length + past, -reach],
+                [length + past, reach],
+                [-past, reach],
+            ],
+            depth: [-reach, reach],
+            reach,
+            fill_reach: 2.0 * reach,
+        };
+        return Ok(Some(ShortWall {
+            wall,
+            normal,
+            far: far_ends,
+            contact,
+            carry,
+            tol,
+            near,
+        }));
+    }
+    Ok(None)
+}
+
+/// The unit direction in the plane of normal `normal` square to `along`, towards the side
+/// `other` (the other face's outward normal) points to. `None` where the two faces' planes
+/// are one.
+fn into_face(normal: Vec3, along: Vec3, other: Vec3) -> Option<Vec3> {
+    let side = normal.cross(along);
+    let lean = side.dot(other);
+    if lean.abs() <= SQUARE {
+        return None;
+    }
+    Some(if lean > 0.0 { side } else { side * -1.0 })
+}
+
+/// The far edge of `wall`, a face of one loop of four edges: `e` (between the vertices
+/// `ends`), a straight edge parallel to it sharing no vertex with it, and two more. `None`
+/// otherwise.
+fn far_edge(
+    k: &Kernel,
+    b: &Brep,
+    wall: FaceId,
+    e: EdgeId,
+    ends: [VertexId; 2],
+    along: Vec3,
+    tol: f64,
+) -> Result<Option<EdgeId>> {
+    if loops(b, wall, false, None)?.len() != 1 {
+        return Ok(None);
+    }
+    let edges = face_p4::edges(b, wall, None, false, None)?;
+    if edges.len() != 4 || !edges.contains(&e) {
+        return Ok(None);
+    }
+    let mut far = None;
+    for &x in edges.iter().filter(|&&x| x != e) {
+        if parallel(k, b, x, along, tol)? {
+            if far.is_some() {
+                return Ok(None);
+            }
+            far = Some(x);
+        }
+    }
+    let Some(far) = far else {
+        return Ok(None);
+    };
+    let vertices = [edge::start_vertex(b, far)?, edge::end_vertex(b, far)?];
+    if vertices.iter().any(|v| v.is_none_or(|v| ends.contains(&v))) {
+        return Ok(None);
+    }
+    Ok(Some(far))
+}
+
+/// Whether `x` is a straight edge between two distinct vertices running along `along`, either
+/// way, within [`SQUARE`].
+fn parallel(k: &Kernel, b: &Brep, x: EdgeId, along: Vec3, tol: f64) -> Result<bool> {
+    let (Some(p), Some(q)) = (edge::start_vertex(b, x)?, edge::end_vertex(b, x)?) else {
+        return Ok(false);
+    };
+    let span = vertex::point(b, q)? - vertex::point(b, p)?;
+    let length = span.length();
+    if !(length > tol && length.is_finite() && straight(k, b, x, tol)?) {
+        return Ok(false);
+    }
+    Ok((span.dot(along) / length).abs() > 1.0 - SQUARE)
+}
+
+/// The unit direction in which a wall's top, the face past the far edge `far` of `wall`, grows
+/// to meet a round carried on past the wall: in that face's plane, square to the edge's direction
+/// `along`, to the side of the wall its outward normal `normal` points to. `None` where `far` has
+/// not one such face, or that face is not flat or lies in the wall's plane ([`SQUARE`]).
+fn top_direction(
+    k: &Kernel,
+    b: &Brep,
+    wall: FaceId,
+    far: EdgeId,
+    (along, normal): (Vec3, Vec3),
+    tol: f64,
+) -> Result<Option<Vec3>> {
+    let mut past = edge::faces(b, far, None)?
+        .into_iter()
+        .filter(|&f| f != wall);
+    let (Some(top), None) = (past.next(), past.next()) else {
+        return Ok(None);
+    };
+    let Some(m) = plane_normal(k, b, top, tol)? else {
+        return Ok(None);
+    };
+    let line = along.cross(m);
+    let out_of_wall = line.dot(normal);
+    if out_of_wall.abs() <= SQUARE {
+        return Ok(None);
+    }
+    Ok(Some(line * (out_of_wall.signum() / line.length())))
+}
+
+/// A round's section square to its edge, beside a wall: in the frame of the direction up the wall
+/// from the edge and `y`, from the edge.
+struct RoundSection {
+    /// The unit direction square to the wall and to the edge, on the other face's side.
+    y: Vec3,
+    /// The round's centre: its contact point with the wall's plane, then its radius.
+    center: [f64; 2],
+    /// Its contact point on the other face.
+    on_floor: [f64; 2],
+}
+
+impl RoundSection {
+    /// `v` in the section's frame, `up` the wall.
+    fn in_frame(&self, up: Vec3, v: Vec3) -> [f64; 2] {
+        [v.dot(up), v.dot(self.y)]
+    }
+}
+
+/// The section of a round of radius `radius` between a wall running `up` from the edge and
+/// another face running `out` from it (unit directions square to the edge). `None` where the two
+/// are one plane.
+fn round_section(up: Vec3, out: Vec3, radius: f64) -> Option<RoundSection> {
+    let cos_turn = out.dot(up).clamp(-1.0, 1.0);
+    let off_wall = out - up * cos_turn;
+    let sin_turn = off_wall.length();
+    if !(sin_turn > SQUARE && sin_turn.is_finite()) {
+        return None;
+    }
+    let contact = radius * (1.0 + cos_turn) / sin_turn;
+    Some(RoundSection {
+        y: off_wall * (1.0 / sin_turn),
+        center: [contact, radius],
+        on_floor: [contact * cos_turn, contact * sin_turn],
+    })
+}
+
+/// Where a wall's top, grown from `top` up the wall along the unit direction `grows` (in the
+/// section's frame, its `y` positive), meets the round: between the two contact points, once, as
+/// the one on the wall's plane lies above the top's plane and the one on the other face below it.
+/// `None` where either does not, by more than `tol`.
+fn top_meets_round(
+    section: &RoundSection,
+    top: f64,
+    grows: [f64; 2],
+    tol: f64,
+) -> Option<[f64; 2]> {
+    let [x, y] = grows;
+    let [contact, radius] = section.center;
+    let [floor_x, floor_y] = section.on_floor;
+    let past_top = contact - top;
+    let floor_above = (floor_x - top) * y - floor_y * x;
+    if !(past_top > tol && floor_above < -tol) {
+        return None;
+    }
+    // the line's distances to the round solve s² - 2 towards s + past_top² = 0
+    let towards = past_top * x + radius * y;
+    let half_chord = (towards * towards - past_top * past_top).sqrt();
+    let first = past_top * past_top / (towards + half_chord);
+    (first > 0.0 && first.is_finite()).then_some([top + first * x, first * y])
+}
+
+/// Whether every edge of `face` but `e` and those at its vertices `ends` lies at least `reach`
+/// from `e`'s line through `line.0` along `line.1` (the direction into the face square to
+/// `e`), or behind that line (within `tol`): nothing of the face's outline, an opening or
+/// another wall, stands where a round touching the face up to `reach` from the edge would
+/// meet it. A straight edge is bounded by its ends, any other by its box, which holds it.
+fn clear_up_to(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    e: EdgeId,
+    ends: [VertexId; 2],
+    (origin, into): (Point3, Vec3),
+    reach: f64,
+    tol: f64,
+) -> Result<bool> {
+    let off = |p: Point3| (p - origin).dot(into);
+    for x in face_p4::edges(b, face, None, false, None)? {
+        if x == e {
+            continue;
+        }
+        let vertices = [edge::start_vertex(b, x)?, edge::end_vertex(b, x)?];
+        if vertices.iter().flatten().any(|v| ends.contains(v)) {
+            continue;
+        }
+        let (lo, hi) = match vertices {
+            [Some(p), Some(q)] if p != q && straight(k, b, x, tol)? => {
+                let (a, c) = (off(vertex::point(b, p)?), off(vertex::point(b, q)?));
+                (a.min(c), a.max(c))
+            }
+            _ => {
+                let bounds = edge_bounding_box(k, b, x, false)?;
+                let corner = |pick: [bool; 3]| {
+                    let [px, py, pz] = pick;
+                    Point3::new(
+                        if px { bounds.max.x } else { bounds.min.x },
+                        if py { bounds.max.y } else { bounds.min.y },
+                        if pz { bounds.max.z } else { bounds.min.z },
+                    )
+                };
+                let low = corner([into.x < 0.0, into.y < 0.0, into.z < 0.0]);
+                let high = corner([into.x >= 0.0, into.y >= 0.0, into.z >= 0.0]);
+                (off(low), off(high))
+            }
+        };
+        if !(lo.is_finite() && hi.is_finite() && (lo >= reach || hi <= tol)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The top of a short wall as it is carried on ([`wall_carried_face`], [`ShortWall::carry`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WallTop {
+    /// How far along [`CarriedFace::across`] the wall's far edge lies, on the side away from
+    /// [`CarriedFace::other_side`].
+    pub across: f64,
+    /// The unit direction in the top's plane square to the edge, with `x` × `y` along the edge.
+    pub x: Vec3,
+    /// The top's unit normal on the side away from the edge.
+    pub y: Vec3,
+}
+
+/// The carried face of the straight concave edge `e` ([`carried_faces`]) whose outward normal
+/// is `normal` (within [`SQUARE`]): a short wall's ([`short_wall`]) on a part of the body that
+/// holds it whole, its far edge's ends `far` each on the trace of a face that ends the slab
+/// (within `tol`); with the wall's top, which grows in the direction `carry`. `None` where there
+/// is none.
+///
+/// # Errors
+/// As [`carried_faces`].
+pub fn wall_carried_face(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    radius: f64,
+    (normal, far, carry, tol): (Vec3, [Point3; 2], Vec3, f64),
+) -> Result<Option<(CarriedFace, WallTop)>> {
+    let found = carried_faces(k, b, e, radius)?;
+    let Some(c) = found
+        .into_iter()
+        .find(|c| c.along.cross(c.across).dot(normal) > 1.0 - SQUARE)
+    else {
+        return Ok(None);
+    };
+    let on_an_end = |p: Point3| {
+        let (s, t) = ((p - c.origin).dot(c.along), (p - c.origin).dot(c.across));
+        (s - c.ends[0] * t).abs() <= tol || (s - c.length - c.ends[1] * t).abs() <= tol
+    };
+    if !far.iter().all(|p| on_an_end(*p)) {
+        return Ok(None);
+    }
+    let up = far[0] - c.origin;
+    let y = c.along.cross(carry);
+    let y = if y.dot(up) < 0.0 { y * -1.0 } else { y };
+    let top = WallTop {
+        across: up.dot(c.across),
+        x: y.cross(c.along),
+        y,
+    };
+    Ok(Some((c, top)))
+}
+
+/// What a round carried on past a short wall adds below the wall's top, where each end of the
+/// edge is square to it ([`wall_fill`]): the prism of a section square to the edge, in the
+/// frame (`origin`, `x`, `y`), from `extent[0]` to `extent[1]` along `x` × `y`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WallFill {
+    /// The edge's start.
+    pub origin: Point3,
+    /// The unit direction up the wall from the edge, square to it.
+    pub x: Vec3,
+    /// The unit direction square to `x` and to the edge, on the other face's side.
+    pub y: Vec3,
+    /// The section's corners, counter-clockwise in (`x`, `y`): the edge, the wall's top, where
+    /// the round meets the top's plane, the round's contact line on the other face. The round
+    /// runs from the third to the fourth.
+    pub corners: [[f64; 2]; 4],
+    /// The round's centre in (`x`, `y`).
+    pub center: [f64; 2],
+    /// The round's radius.
+    pub radius: f64,
+    /// The angle from `x` about `center` at which the round leaves the top's plane.
+    pub start: f64,
+    /// The angle the round turns through to its contact line (negative: clockwise).
+    pub sweep: f64,
+    /// From the edge's start to its end along `x` × `y`.
+    pub extent: [f64; 2],
+}
+
+/// What a round of radius `radius` of the edge `e` adds below the top of the short wall
+/// `wall` ([`short_wall`]: its far edge's ends `far`, the direction its top grows in `carry`,
+/// within `tol`), carried on past it: the material between the two faces, outside the round and
+/// below the top's plane, between the planes square to the edge through its ends ([`WallFill`]).
+/// At each end a face square to the edge ends the round, and the edges of the wall and of the
+/// other face there lie in its plane, so the round runs to it and stops there. `None` where that
+/// does not hold, or where the top's plane does not meet the round between its contact lines
+/// ([`top_meets_round`]).
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a radius that is not finite and positive; the
+/// evaluators' and the topology queries' errors.
+pub fn wall_fill(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    radius: f64,
+    (wall, far, carry, tol): (FaceId, [Point3; 2], Vec3, f64),
+) -> Result<Option<WallFill>> {
+    if !(radius.is_finite() && radius > 0.0) {
+        return Err(SolidError::invalid_input(
+            "blend::carried_face::wall_fill",
+            "the radius is finite and positive",
+        ));
+    }
+    let Some(StraightConcave {
+        start,
+        end,
+        origin,
+        along,
+        length,
+        sides,
+        ..
+    }) = straight_concave(k, b, e)?
+    else {
+        return Ok(None);
+    };
+    let [first, second] = sides;
+    let ((_, normal), (floor, floor_normal)) = if first.0 == wall {
+        (first, second)
+    } else if second.0 == wall {
+        (second, first)
+    } else {
+        return Ok(None);
+    };
+    let (Some(up), Some(out)) = (
+        into_face(normal, along, floor_normal),
+        into_face(floor_normal, along, normal),
+    ) else {
+        return Ok(None);
+    };
+    let across = normal.cross(along);
+    for (v, at) in [(start, 0.0), (end, length)] {
+        if end_trace(k, b, v, [wall, floor], [along, across, normal], tol)? != Some(0.0) {
+            return Ok(None);
+        }
+        let in_end = |p: Point3| ((p - origin).dot(along) - at).abs() <= tol;
+        for face in [wall, floor] {
+            for x in face_p4::edges(b, face, None, false, None)? {
+                let ends = [edge::start_vertex(b, x)?, edge::end_vertex(b, x)?];
+                if x == e || !ends.contains(&Some(v)) {
+                    continue;
+                }
+                let [Some(p), Some(q)] = ends else {
+                    return Ok(None);
+                };
+                if !(straight(k, b, x, tol)?
+                    && in_end(vertex::point(b, p)?)
+                    && in_end(vertex::point(b, q)?))
+                {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    let Some(section) = round_section(up, out, radius) else {
+        return Ok(None);
+    };
+    let top = (far[0] - origin).dot(up);
+    let grows = section.in_frame(up, carry);
+    let Some(meets_top) = top_meets_round(&section, top, grows, tol).filter(|_| top > tol) else {
+        return Ok(None);
+    };
+    let RoundSection {
+        y,
+        center,
+        on_floor,
+    } = section;
+    let angle = |p: [f64; 2]| crate::math::det::atan2(p[1] - center[1], p[0] - center[0]);
+    let start_angle = angle(meets_top);
+    let mut sweep = angle(on_floor) - start_angle;
+    if sweep > 0.0 {
+        sweep -= 2.0 * std::f64::consts::PI;
+    }
+    if !(sweep < 0.0 && sweep > -std::f64::consts::PI) {
+        return Ok(None);
+    }
+    let extent = if up.cross(y).dot(along) > 0.0 {
+        [0.0, length]
+    } else {
+        [-length, 0.0]
+    };
+    Ok(Some(WallFill {
+        origin,
+        x: up,
+        y,
+        corners: [[0.0, 0.0], [top, 0.0], meets_top, on_floor],
+        center,
+        radius,
+        start: start_angle,
+        sweep,
+        extent,
+    }))
+}
+
+/// Whether a straight edge of `b` lies along the segment `[p, q]` (within the body's length
+/// tolerance): a round rolled onto a short wall's top edge keeps one there, where carrying the
+/// wall on grows the top past it.
+///
+/// # Errors
+/// The evaluators' and the topology queries' errors.
+pub fn edge_along(k: &Kernel, b: &mut Brep, [p, q]: [Point3; 2]) -> Result<bool> {
+    let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
+        .size()
+        .length();
+    let tol = (size * 1e-9).max(1e-9);
+    let span = q - p;
+    let length = span.length();
+    if !(length > tol && length.is_finite()) {
+        return Ok(false);
+    }
+    let along = span * (1.0 / length);
+    let on = |a: Point3| {
+        let s = (a - p).dot(along);
+        s >= -tol && s <= length + tol && ((a - p) - along * s).length() <= tol
+    };
+    for &x in b.edge_list() {
+        let (Some(v), Some(w)) = (edge::start_vertex(b, x)?, edge::end_vertex(b, x)?) else {
+            continue;
+        };
+        let (a, c) = (vertex::point(b, v)?, vertex::point(b, w)?);
+        if (c - a).length() > tol && on(a) && on(c) && straight(k, b, x, tol)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A closed loop of concave edges round a boss's foot on a flat face, and the slab that carries
@@ -482,7 +1141,7 @@ pub fn carried_loop(
         return Ok(None);
     };
     // A loop: each vertex at two of the edges (an edge closed on itself has none).
-    let mut at_vertex: std::collections::BTreeMap<crate::topology::VertexId, usize> =
+    let mut at_vertex: std::collections::BTreeMap<VertexId, usize> =
         std::collections::BTreeMap::new();
     for &e in &edges {
         let (Some(v0), Some(v1)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {

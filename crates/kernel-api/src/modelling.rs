@@ -50,8 +50,12 @@ pub enum FilletOverflow {
     #[default]
     KeepEdges,
     /// The round rolls past the far edge on the face continued and is trimmed where it meets
-    /// the face beyond, swallowing the edge (how fillets were built before #30466).
+    /// the face beyond, swallowing the edge (how fillets were built before #30466). A concave
+    /// round past a wall lower than its contact line carries the wall on (#27370).
     RollPast,
+    /// [`Self::RollPast`], but a concave round past a wall lower than its contact line ends on
+    /// the wall's top edge, tangent to the floor only: how fillets were built before #27370.
+    RollPastKeepWallEdges,
 }
 
 /// The second side of an unequal chamfer: a distance along the other face, or the angle the
