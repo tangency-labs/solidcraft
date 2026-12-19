@@ -4261,6 +4261,30 @@ mod tests {
     use super::*;
     use solidcore_record::profile::Seg2;
 
+    #[test]
+    fn a_polynomial_centerline_keeps_its_polynomial_derivative() {
+        use solidcore::sweep::stations::Piece as KernelPiece;
+
+        let piece = controlled::Piece::Spline {
+            degree: 3,
+            points: vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 0.0, 1.0],
+                [2.0, 1.0, 0.0, 1.0],
+                [3.0, 0.0, 0.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        };
+        let KernelPiece::Spline(curve) = controlled::kernel_piece(&piece).unwrap() else {
+            panic!("a spline must remain a spline");
+        };
+        assert!(!curve.is_rational());
+        let derivative = curve.rat_first_deriv().unwrap();
+        // Differentiating a polynomial cubic gives a polynomial quadratic.
+        assert!(!derivative.is_rational());
+        assert_eq!(derivative.degree(), 2);
+    }
+
     /// The end clearance test refuses only a crossing it finds. A disc of radius 1 leaning 60
     /// degrees, swept open along a path that comes back past its start 1.1 below it (up 10, a
     /// half turn of radius 5, down 6.1, a quarter turn of radius 5, back 15): its start rim
