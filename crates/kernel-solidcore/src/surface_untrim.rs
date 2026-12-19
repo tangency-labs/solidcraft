@@ -429,7 +429,8 @@ mod tests {
         solid
     }
 
-    /// The angle of each edge of `b` along the whole cylinder's height (length 30, z 0…30).
+    /// The angle of each edge of `b` along the whole cylinder's height (length 30, z 0…30): its
+    /// seam on a face all the way round, the sides of a piece.
     fn seams(b: &Body) -> Vec<f64> {
         let edges = b.edges(1e-3).unwrap();
         let along = edges.iter().filter(|e| (e.length - 30.0).abs() < 1e-6 && (e.mid.z - 15.0).abs() < 1e-6);
@@ -466,7 +467,9 @@ mod tests {
         let bore_side = face_at(&bore, at(hole, 12.0, 17.0));
         let piece = crate::trim(&piece, &crate::SplitTool::Face { body: &bore, face: bore_side }, on).unwrap();
         assert_eq!((piece.face_count(), inner_loops(&piece)), (1, 1));
-        assert!(seams(&piece).is_empty());
+        // its sides are the cut lines at 30° and 150°; no seam edge at 0° splits it
+        let sides = seams(&piece);
+        assert!(sides.len() == 2 && sides.iter().all(|&a| same_angle(a, deg(30.0)) || same_angle(a, deg(150.0))), "{sides:?}");
         let span = untrim(&piece, 0, UntrimHoles::All, true, false).unwrap();
         let span_area = measure(&span).unwrap().area;
         assert!(rel(span_area, 200.0 * PI) < 1e-3, "{span_area}"); // (measured on meshes)
