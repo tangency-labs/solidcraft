@@ -8694,6 +8694,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Update Links as the window runs it: on a copy of the session, taken in with
+    /// `accept_computed`. A vanished body's hidden, locked and see-through settings go on that
+    /// path too, so a body that comes in later under its name starts shown.
+    #[test]
+    fn update_links_on_a_copy_forgets_how_a_vanished_linked_body_was_shown() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-vanished-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("part.sc");
+        let save = |bodies: &[(&str, f64, f64)]| {
+            let mut p = Session::default();
+            for (name, height, x) in bodies {
+                run(&mut p, "solid.box", json!({"length": 10, "width": 20, "height": height, "x": x, "body_name": name}));
+            }
+            run(&mut p, "file.save", json!({"path": part}));
+        };
+        let update_on_a_copy = |s: &mut Session| {
+            let mut copy = s.scratch();
+            assert_eq!(run(&mut copy, "component.update_links", json!({}))["updated"], json!(["part"]));
+            s.accept_computed(copy).unwrap();
+        };
+        save(&[("Plate", 5.0, 0.0), ("Helper", 4.0, 30.0), ("Tall", 9.0, 60.0)]);
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": part}));
+        run(&mut s, "browser.visibility", json!({"items": ["Helper"], "visible": false}));
+        run(&mut s, "browser.opacity", json!({"percent": 40, "bodies": ["Tall"]}));
+        s.visibility.locked_bodies.extend(["Plate".to_string(), "Tall".to_string()]);
+        // The design drops Helper and Tall: their settings go, Plate's stay.
+        save(&[("Plate", 8.0, 0.0)]);
+        update_on_a_copy(&mut s);
+        assert!(s.visibility.hidden_bodies.is_empty(), "{:?}", s.visibility.hidden_bodies);
+        assert_eq!(s.visibility.locked_bodies, ["Plate"]);
+        assert!(s.visibility.opacity.bodies().is_empty(), "{:?}", s.visibility.opacity.bodies());
+        // Bodies of those names that come in later start shown, whole and unlocked.
+        save(&[("Plate", 8.0, 0.0), ("Helper", 4.0, 30.0), ("Tall", 9.0, 60.0)]);
+        update_on_a_copy(&mut s);
+        assert!(s.body_visible("Helper") && s.body_visible("Tall"), "{:?}", s.visibility.hidden_bodies);
+        assert_eq!(s.visibility.locked_bodies, ["Plate"]);
+        assert!(s.visibility.opacity.bodies().is_empty(), "{:?}", s.visibility.opacity.bodies());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// #25107: a design inserted as a component keeps the bodies it saved hidden hidden, as
     /// opening it does, and so does a copy of that component pasted from it.
     #[test]
