@@ -1,0 +1,1 @@
+blend: blends following swept cuts and joins retain circular picked-edge paths (#32362)

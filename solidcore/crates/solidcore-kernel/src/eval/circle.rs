@@ -4,7 +4,7 @@
 
 use super::vec::VecExt;
 use super::{Curve, CurveEval};
-use crate::math::{Vec3, det};
+use crate::math::{det, Vec3};
 use crate::nurbs::math::gamma;
 use std::f64::consts::{PI, TAU};
 fn p3(p: Vec3) -> [f64; 3] {
@@ -20,6 +20,7 @@ pub fn spline_circle(
     t0: f64,
     t1: f64,
 ) -> Option<(Vec3, Vec3, Vec3, f64)> {
+    const CIRCLE_SAMPLES: usize = 64;
     if !(t0.is_finite() && t1.is_finite() && t0 < t1) {
         return None;
     }
@@ -40,7 +41,6 @@ pub fn spline_circle(
     };
     let eval = CurveEval::new(&curve).ok()?;
     let at = |s: f64| eval.point(t0 + (t1 - t0) * s);
-    const CIRCLE_SAMPLES: usize = 64;
     let samples: Vec<Vec3> = (0..=CIRCLE_SAMPLES)
         .map(|k| at(k as f64 / CIRCLE_SAMPLES as f64))
         .collect::<Option<_>>()?;

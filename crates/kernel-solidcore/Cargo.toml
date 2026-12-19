@@ -10,6 +10,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+solidcore = { workspace = true }
 solidcraft-kernel-services = { workspace = true }
 solidcore-record = { workspace = true }
 solidcore-ops = { workspace = true }
