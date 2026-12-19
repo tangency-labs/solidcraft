@@ -2706,7 +2706,7 @@ fn joint_value_param_list_row_has_its_source_feature_and_input() {
     let r = row(&l, "x");
     assert_eq!((&r["source"], &r["read_only"], &r["feature"], &r["input"]), (&json!("joint"), &json!(true), &json!("Slider Joint1"), &json!("distance")), "{r}");
     assert!((r["value"].as_f64().unwrap_or(f64::NAN) - 3.0).abs() < 1e-9, "{r}");
-    let only = run(&mut s, "parameters.list", json!({"source": "joint"}));
+    let only = run(&mut s, "parameters.list", json!({"filter": "joint"}));
     assert_eq!(only["parameters"].as_array().map(Vec::len), Some(1), "{only}");
 }
 

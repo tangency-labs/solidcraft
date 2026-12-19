@@ -1274,6 +1274,8 @@ fn joint_value_preview_frames_leave_evaluations_unchanged_and_the_release_evalua
 #[test]
 fn joint_value_continuous_frames_on_the_design_do_not_rebuild_readers() {
     let mut s = rail_and_reader();
+    // Placed and built once for where the drag starts.
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 1}));
     let (evaluations, volume) = (s.evaluations, joint_value_volume(&mut s));
     for v in [2.0, 5.0, 8.0] {
         run(&mut s, "joint.drive", json!({"joint": "Rail", "value": v, "continuous": true, "quiet": true}));
@@ -1284,5 +1286,5 @@ fn joint_value_continuous_frames_on_the_design_do_not_rebuild_readers() {
     // The first command that is not a frame builds the readers for where the drag ended.
     run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 8}));
     assert!(s.evaluations > evaluations, "the end of the drag builds them");
-    assert!((joint_value_volume(&mut s) - volume - 16.0 * 8.0).abs() < 1e-6);
+    assert!((joint_value_volume(&mut s) - volume - 16.0 * 7.0).abs() < 1e-6);
 }

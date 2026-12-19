@@ -3968,7 +3968,11 @@ impl Session {
     /// what a motion study needs after each drive to rebuild the features that read where a part
     /// is placed (a cable's), where a solve would move floating chains the drive kept in place.
     pub(crate) fn evaluate_in_place(&mut self) {
-        if self.model.evaluate_shared(&self.doc) {
+        let evaluated = match self.held_design() {
+            Some(held) => self.model.evaluate_shared(&held),
+            None => self.model.evaluate_shared(&self.doc),
+        };
+        if evaluated {
             self.evaluations = self.evaluations.saturating_add(1);
         }
     }

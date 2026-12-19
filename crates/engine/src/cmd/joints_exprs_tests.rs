@@ -428,11 +428,21 @@ fn joint_value_param_follower_expression_and_a_three_joint_chain_settle_in_one_c
 
 #[test]
 fn joint_value_own_value_in_own_expression_is_refused() {
-    let mut s = slider_and_reader("slide");
+    let mut s = Session::default();
+    super::tests::part(&mut s, "Base", [-1.0, -1.0, -1.0]);
+    super::tests::part(&mut s, "Carriage", [30.0, -1.0, -1.0]);
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "2 mm"}));
+    // The joint's value comes from `gap`; the joint's value is then named.
+    slider(&mut s, "Rail", "Base", "Carriage", json!(["gap"]));
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "Rail", "name": "own"}));
     let before = serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default();
-    let e = failure(&mut s, "joint.edit", json!({"joint": "Rail", "values": ["slide + 1 mm"]}));
-    assert!(e.contains("circular") && e.contains("slide"), "{e}");
+    // `gap` reading the joint's own value would close the circle.
+    let e = failure(&mut s, "parameters.change", json!({"name": "gap", "expression": "own + 1 mm"}));
+    assert!(e.contains("circular") && e.contains("own"), "{e}");
     assert_eq!(serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default(), before);
+    assert_eq!(s.doc.params.iter().find(|p| p.name == "gap").map(|p| p.expr.as_str()), Some("2 mm"));
 }
 
 #[test]
@@ -459,7 +469,7 @@ fn joint_value_loop_origin_on_the_readers_moved_face_is_refused() {
     // A pier in the ground part whose length follows the rocker's angle, its top face the
     // rocker's pivot: the pivot moves with the angle it sets.
     run(&mut s, "component.activate", json!({"component": "Ground"}));
-    run(&mut s, "solid.box", json!({"length": "10 mm + 10 mm * cos(rk)", "width": 10, "height": 5, "corner": [35, -5, -5], "body_name": "Pier"}));
+    run(&mut s, "solid.box", json!({"length": "400 mm + 300 mm * cos(rk)", "width": 10, "height": 5, "corner": [35, -5, -5], "body_name": "Pier"}));
     let before = serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default();
     let e = failure(&mut s, "joint.edit", json!({"joint": "Rocker", "a": {"occurrence": "Ground", "face": [40, 0, 0]}}));
     assert!(e.contains("`rk`") && e.contains("circular") && e.contains("Rocker"), "{e}");

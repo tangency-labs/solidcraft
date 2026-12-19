@@ -2914,6 +2914,11 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
         };
         // That solve placed every occurrence for this model: the refresh after the command keeps it.
         s.joints_placed();
+        // Unless an expression or a link reads a named joint value: the value just changed, so
+        // the refresh places the followers again (`place` settles them).
+        if s.doc.has_joint_value_params() {
+            s.joints_settled = None;
+        }
         (r, Some(sol))
     };
     if !hold {
