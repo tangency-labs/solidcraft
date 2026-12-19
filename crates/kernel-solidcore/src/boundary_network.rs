@@ -1941,6 +1941,32 @@ mod tests {
         assert!(widest(&body) <= 20.0 * FIT_TOLERANCE, "{}", widest(&body));
     }
 
+    /// A seam a hair from the rings' starts: the first line at 1e-4° (1.7e-5 mm round the rings
+    /// from their start at 0°, a parameter of 2.8e-7 of the circle), the others at 90°, 180° and
+    /// 270°. The seam vertex on each ring is closer to the ring's start than the margin within
+    /// which a corner is not cut ([`cuts_on`]: a millionth of the interval), so the ring is
+    /// proved as one piece that crosses the seam within that hair. It is the cylinder r = 10,
+    /// h = 20 to the fit, three edges on two vertices, the kernel's check passes it, and its
+    /// edges' tolerance stays below twice ten times the fit, as above (#35147 review).
+    #[test]
+    fn a_seam_a_hair_from_the_ring_starts_is_the_cylinder() {
+        use std::f64::consts::PI;
+        let circle = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: 2.0 * PI };
+        let at = |deg: f64, z: f64| Vec3::new(10.0 * deg.to_radians().det_cos(), 10.0 * deg.to_radians().det_sin(), z);
+        let lines: Vec<BoundaryCurve> =
+            [1e-4, 90.0, 180.0, 270.0].iter().enumerate().map(|(k, d)| line3(&format!("w{}", k + 1), at(*d, 0.0), at(*d, 20.0))).collect();
+        let rings = [0.0, 20.0].map(|z| sketch(&format!("R{z}"), Plane::XY.offset(z), vec![circle]));
+        let body = boundary_surface(&rings, &lines).unwrap();
+        let check = body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{check}");
+        let (points, edges, vertices) = tube_points(&body, 48);
+        assert_eq!((edges, vertices), (3, 2), "two rings and a seam");
+        for p in points {
+            assert!((p.x.det_hypot(p.y) - 10.0).abs() < FIT_TOLERANCE, "{p:?}");
+        }
+        assert!(widest(&body) <= 20.0 * FIT_TOLERANCE, "{}", widest(&body));
+    }
+
     /// A chain of edges whose ends are distinct vertices closer than the crossing tolerance is a
     /// ring here exactly where the kernel takes it as one: whether a curve is a ring is the
     /// kernel's word ([`ops_net::NetworkSides`]), not read again from the chain's topology. The

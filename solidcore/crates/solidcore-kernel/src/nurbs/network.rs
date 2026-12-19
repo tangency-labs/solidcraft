@@ -2529,8 +2529,10 @@ pub struct NetworkSides {
     pub u_ends: [CurveId; 2],
     /// The first and last v-curve (along the u-curves): the sides at the first and last u. On a
     /// closed surface both are the seam curve, the first v-curve (the other v-curves lie
-    /// inside); `None` where there are no v-curves (a loft: its sides there are the curves'
-    /// ends, or, round rings, the seam through their starts).
+    /// inside). With one v-curve on an open surface, both are that curve where it crosses the
+    /// u-curves at their ends. `None` where no v-curve is a side: there are none (a loft: its
+    /// sides there are the curves' ends, or, round rings, the seam through their starts), or
+    /// the one v-curve crosses the u-curves partway.
     pub v_ends: Option<[CurveId; 2]>,
 }
 
@@ -2919,7 +2921,13 @@ fn build(
     let Some(u_ends) = ends(&us) else {
         return refuse(NetworkSurfaceRefusal::TooFewCurves);
     };
-    let v_ends = ends(&vs).map(|[first, last]| [first, if closed { first } else { last }]);
+    // One open v-curve is a side only where it crosses the u-curves at their ends (its network
+    // parameter is then that end exactly, [`network_params`]); crossing them partway, it lies
+    // inside the surface.
+    let inside = !closed && nv == 1 && ubar.first().is_some_and(|x| *x > 0.0 && *x < 1.0);
+    let v_ends = ends(&vs)
+        .filter(|_| !inside)
+        .map(|[first, last]| [first, if closed { first } else { last }]);
     let sides = NetworkSides {
         closed,
         u_ends,
@@ -5715,7 +5723,8 @@ mod tests {
     /// at z = 10), its seam the first line. The same lines given as the u-curves, with the rings
     /// across: the rings are put in u, so the ends are the same rings, named in their own
     /// family. An open Coons patch keeps its order: its sides are its four curves. A loft of
-    /// rings names no curve across.
+    /// rings names no curve across. Two lines with one line across: across their ends (x = 0),
+    /// it is a side; partway (x = 4), it lies inside, and no curve across is a side.
     #[test]
     fn the_sides_are_the_curves_placed_there() {
         let sides = |u: Vec<NetworkCurve>, vs: Vec<NetworkCurve>| {
@@ -5766,6 +5775,24 @@ mod tests {
                 v_ends: Some([v_id(0), v_id(1)]),
             }
         );
+        for (x, v_ends) in [(0.0, Some([v_id(0), v_id(0)])), (4.0, None)] {
+            let one = sides(
+                vec![
+                    line(v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0)),
+                    line(v(0.0, 10.0, 0.0), v(10.0, 10.0, 0.0)),
+                ],
+                vec![line(v(x, 0.0, 0.0), v(x, 10.0, 0.0))],
+            );
+            assert_eq!(
+                one,
+                NetworkSides {
+                    closed: false,
+                    u_ends: [u_id(0), u_id(1)],
+                    v_ends,
+                },
+                "across at x = {x}"
+            );
+        }
         let loft = sides(
             vec![ring(10.0, 0.0, 0.0, 1.0), ring(10.0, 20.0, 0.0, 1.0)],
             vec![],
