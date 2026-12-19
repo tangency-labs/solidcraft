@@ -692,7 +692,14 @@ const INSIDE_ROUNDS_30027: [f64; 11] = [1e-6, 2e-6, 5e-6, 1e-5, 1.5e-5, 2e-5, 3e
 /// round kept or closed to the sharp corner, which differ by at most (1 - π/4)·d²·54 (1.2e-7 mm³
 /// at d = 1e-4); SMLib's volume at relative accuracy 1e-8 (2e-4 mm³ here) with a bound of 1e-7 of
 /// the volume (2e-3 mm³) takes both. The block's topology and radii are checked separately.
-fn shell_30027<E: std::fmt::Display>(tag: &str, rounded: std::result::Result<Body, E>, open: Vec3, wall: f64, want: f64, failures: &mut Vec<String>) -> Option<Body> {
+fn shell_30027<E: std::fmt::Display>(
+    tag: &str,
+    rounded: std::result::Result<Body, E>,
+    open: Vec3,
+    wall: f64,
+    want: f64,
+    failures: &mut Vec<String>,
+) -> Option<Body> {
     let body = match rounded {
         Ok(body) => body,
         Err(e) => {
