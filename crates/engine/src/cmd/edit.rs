@@ -1482,7 +1482,7 @@ fn unsuppressed_but_lost(s: &Session, back: &[u64]) -> Option<(String, String)> 
     if back.is_empty() || !s.doc.features.iter().any(|f| !f.suppressed && f.kind.is_sheet()) {
         return None;
     }
-    let mut doc = s.doc.clone();
+    let mut doc = (*s.doc).clone();
     doc.marker = None;
     let mut model = s.model.clone();
     model.keep(s.model.kept());
