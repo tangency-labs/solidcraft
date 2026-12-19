@@ -224,6 +224,7 @@ pub use gears::gear_diameters;
 pub use inspect::color_param;
 pub use join_pieces::Addition;
 pub use join_pieces::addition;
+pub use joints::FRAME_BUDGET;
 pub use joints::MAX_REACH_JOINTS;
 pub use joints::drive_preview;
 pub use joints::posed_joints;
