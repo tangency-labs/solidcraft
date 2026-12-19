@@ -761,4 +761,56 @@ mod tests {
         let (surface, _) = extruded_circle(&knots, &[0.0, 0.0, 1.0, 1.0], &net, [[0.0, 1.0]; 2], 1e-7).unwrap();
         assert!(matches!(surface, b::Surface::Cylinder { radius, .. } if (radius - 100.0).abs() < 1e-10));
     }
+
+    /// #30027: the crown at scale 1000 shelled 3000 with its top loop rounded 3000.0001 leaves an
+    /// inside round of radius 1e-4 along its top edge, 57000 from the origin and 24000 long. Its
+    /// face, as the shell leaves it (the arc with the ends of its extension clipped to the face),
+    /// is that cylinder, its frame square to the axis, and the cylinder agrees with the face
+    /// within the body's tolerance over the face's whole range. A frame whose first axis is the
+    /// start's direction from the centre as read leans 9e-9 off square (the start an ulp of 8000
+    /// off the centre along the axis), and 12000 along the axis that puts the cylinder 9.1e-5
+    /// off the face, past the tolerance.
+    #[test]
+    fn a_small_extruded_arc_far_from_the_origin_is_a_cylinder_square_to_its_axis() {
+        let e = -1.000_000_051_448_789_4e-5;
+        let f = 1.000_020_000_000_257_3;
+        let u_knots = vec![e, e, e, 0.0, 0.0, 1.0, 1.0, f, f, f];
+        let v_knots = vec![6.191_343_344_056_227e-17, 6.191_343_344_056_227e-17, 1.0, 1.0];
+        let net = vec![
+            vec![
+                [57_000.333_801_612_98, 8_000.046_863_384_561, 22_000.128_874_307_527, 1.000_005_857_923_069_5],
+                [57_000.333_801_612_97, 32_000.187_453_538_227, 22_000.128_874_307_527, 1.000_005_857_923_069_5],
+            ],
+            vec![
+                [57_000.166_849_136_99, 8_000.023_431_457_967, 22_000.064_436_509_398, 1.000_002_928_932_245_4],
+                [57_000.166_849_136_986, 32_000.093_725_831_85, 22_000.064_436_509_398, 1.000_002_928_932_245_4],
+            ],
+            vec![[56_999.9999, 8_000.000_000_000_002, 22_000.0, 1.0], [56_999.999_899_999_995, 32_000.0, 22_000.0, 1.0]],
+            vec![
+                [40_305.086_527_633_21, 5_656.854_249_492_383, 15_556.349_186_104_05, 0.707_106_781_186_547_6],
+                [40_305.086_527_633_204, 22_627.416_997_969_525, 15_556.349_186_104_05, 0.707_106_781_186_547_6],
+            ],
+            vec![[57_000.0, 8_000.000_000_000_002, 21_999.999_900_000_006, 1.0], [56_999.999_999_999_99, 32_000.0, 21_999.999_900_000_006, 1.0]],
+            vec![
+                [57_000.333_898_248_48, 8_000.046_862_912_070_5, 22_000.128_773_006_192, 1.000_005_857_864_008_3],
+                [57_000.333_898_248_47, 32_000.187_451_648_268, 22_000.128_773_006_192, 1.000_005_857_864_008_3],
+            ],
+            vec![
+                [57_000.667_809_852_89, 8_000.093_727_698_653, 22_000.257_651_167_3, 1.000_011_715_962_331_4],
+                [57_000.667_809_852_88, 32_000.374_910_794_606, 22_000.257_651_167_3, 1.000_011_715_962_331_4],
+            ],
+        ];
+        let domain = [[e, f], [6.191_343_344_056_227e-17, 1.0]];
+        // the body's tolerance: 1e-9 of its extent
+        let tol = 7.632_168_761_236_874e-5;
+        let (mut surface, mut range) = extruded_circle(&u_knots, &v_knots, &net, domain, tol).unwrap();
+        turn_frame(&mut surface, range[0][0]);
+        range[0] = [0.0, range[0][1] - range[0][0]];
+        let b::Surface::Cylinder { frame, radius } = &surface else { panic!("{surface:?}") };
+        assert!((radius - 1e-4).abs() < 1e-9, "{radius}");
+        let axis = v3(frame.x_axis).cross(v3(frame.y_axis));
+        assert!(axis.x.abs() <= 1e-12 && axis.z.abs() <= 1e-12, "{frame:?}");
+        let record = b::Surface::RationalSpline { u_knots, v_knots, homogeneous: net };
+        assert!(agree(18, (&record, domain), (&surface, range), tol).is_ok(), "{surface:?} {range:?}");
+    }
 }
