@@ -1334,6 +1334,27 @@ pub(super) fn tighten_wide_edges(
     Ok((tightened_edges, tightened_vertices))
 }
 
+/// Whether the trims checked by [`crate::query::api_queries::edge_trim_gap_bound`]
+/// cover every incident face. Count only the uses that store a trim. A mate
+/// can supply a trim to a loop without that loop storing one itself.
+fn trims_cover_faces(b: &Brep, e: EdgeId) -> Result<bool> {
+    let mut uncovered = edge::faces(b, e, None)?;
+    if uncovered.is_empty() {
+        return Ok(false);
+    }
+    for &eu in &b.edge(e)?.edgeuses {
+        if b.edgeuse(eu)?.uv_trim_curve.is_some() {
+            if let Some(face) = eu1::face(b, eu)? {
+                uncovered.retain(|&f| f != face);
+                if uncovered.is_empty() {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// The proved width edge `e`'s geometry needs, below `limit`: its trims' gap, twice its
 /// vertices' gaps and its curve's gap to its faces, each enclosed ([`other_needs`] without the
 /// body's and faces' tolerances, and the edge/face gap of [`tighten_wide_tolerances`]). `None`
@@ -1354,6 +1375,12 @@ pub(super) fn certified_edge_width(
     let Some((needed, _)) = geometric_needs(k, b, e, limit)? else {
         return Ok(None);
     };
+    // geometric_needs enclosed |C(t) - S(trim(t))| over the whole edge.
+    // Each lifted trim point witnesses dist(C(t), S) <= that distance.
+    // Only a face without such a witness needs a separate projection.
+    if trims_cover_faces(b, e)? {
+        return Ok(Some(needed));
+    }
     let Some(gap) =
         super::heal_data::p2::certified_edge_face_gap_capped(k, b, e, limit / 100.0, Some(needed))?
     else {
@@ -2545,6 +2572,41 @@ mod tests {
     use super::*;
     use crate::topology::brep::p3::edit_brep;
     use crate::topology::brep::validation::{check_brep, CheckLevel};
+
+    #[test]
+    fn edge_width_reuses_the_proved_trim_bound_on_both_box_faces() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)
+                .unwrap();
+        for e in b.edge_list().to_vec() {
+            assert_eq!(edge::faces(&b, e, None).unwrap().len(), 2);
+            assert!(trims_cover_faces(&b, e).unwrap());
+            let limit = 0.01;
+            let (needed, _) = geometric_needs(&k, &mut b, e, limit).unwrap().unwrap();
+            assert_eq!(
+                certified_edge_width(&k, &mut b, e, limit).unwrap(),
+                Some(needed)
+            );
+        }
+    }
+
+    #[test]
+    fn trims_on_one_face_cannot_certify_the_other_face() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)
+                .unwrap();
+        let e = b.edge_list()[0];
+        let f = edge::faces(&b, e, None).unwrap()[0];
+        for eu in b.edge(e).unwrap().edgeuses.clone() {
+            if eu1::face(&b, eu).unwrap() == Some(f) {
+                b.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+            }
+        }
+        assert!(!trims_cover_faces(&b, e).unwrap());
+        assert_eq!(certified_edge_width(&k, &mut b, e, 0.01).unwrap(), None);
+    }
 
     #[test]
     fn heals_lifted_edge_and_displaced_vertex_on_box() {
