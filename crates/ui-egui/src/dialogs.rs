@@ -1399,7 +1399,7 @@ pub(crate) fn fits(a: Accept, s: &Sel) -> bool {
         Sel::ExternalSketchPoint { .. } => a & selection::EXTERNAL_POINTS != 0,
         // A point on another copy of a part: a joint's origin there.
         Sel::PlacedSketchPoint { .. } => a & selection::SNAP_POINTS != 0,
-        Sel::Drawing { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } | Sel::Occurrence { .. } => false,
+        Sel::Drawing { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } | Sel::Occurrence { .. } | Sel::JointOrigin { .. } => false,
     }
 }
 
@@ -2647,8 +2647,6 @@ impl Dialog {
                     "Distance"
                 } else if self.extra.get("type").and_then(Value::as_str) == Some("chord") {
                     "Chord length"
-                } else if matches!(self.extra.get("type").and_then(Value::as_str), Some("curvature" | "g2")) {
-                    "Equivalent Radius"
                 } else {
                     "Radius"
                 };
@@ -5426,6 +5424,33 @@ fn switch_pattern_type(d: &mut Dialog, session: &Session, cur: usize, ty: usize)
     if let (Some(slot), Some(objects)) = (next.inputs.first_mut(), objects) {
         *slot = objects;
     }
+    // The Quantity typed, and the pitch a rectangular and a path pattern share, stay as typed
+    // when the pattern type changes (owner, 2026-12-17). A path pattern's `spacing` is its pitch
+    // only at Spacing: at Distance (`distance` in its options) it is the first-to-last extent,
+    // which is not a pitch, so it neither goes nor is overwritten.
+    let (typed_count, typed_spacing) = match &d.kind {
+        Kind::PatternRect { count, spacing, .. } => (Some(count.clone()), Some(spacing.clone())),
+        Kind::PathPattern { count, spacing, .. } => (Some(count.clone()), (!d.extra.contains_key("distance")).then(|| spacing.clone())),
+        Kind::PatternCirc { count, .. } => (Some(count.clone()), None),
+        _ => (None, None),
+    };
+    let next_is_pitch = !next.extra.contains_key("distance");
+    match &mut next.kind {
+        Kind::PatternRect { count, spacing, .. } | Kind::PathPattern { count, spacing, .. } => {
+            if let Some(typed) = typed_count {
+                *count = typed;
+            }
+            if let Some(typed) = typed_spacing.filter(|_| next_is_pitch) {
+                *spacing = typed;
+            }
+        }
+        Kind::PatternCirc { count, .. } => {
+            if let Some(typed) = typed_count {
+                *count = typed;
+            }
+        }
+        _ => {}
+    }
     let last = PatternDraft {
         kind: std::mem::replace(&mut d.kind, next.kind),
         inputs: std::mem::replace(&mut d.inputs, next.inputs),
@@ -5697,7 +5722,7 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
             tr!("dialog.selection_profile", sketch = &sketch_name(*sketch), number = &index.saturating_add(1).to_string())
         }
         Sel::Plane { name, .. } => names.label(name).to_string(),
-        Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. } | Sel::Body { name } => name.clone(),
+        Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. } | Sel::Body { name } | Sel::JointOrigin { name } => name.clone(),
         Sel::Face { body, index, .. } if axis => format!("{body} · face {index} axis"),
         // Points picked on one face are told apart by where they are (#24384).
         Sel::Face { body, index, point } if inp.places => format!("{body} · face {index} · {}", crate::snap_wake::label(*point)),
@@ -8968,7 +8993,12 @@ pub(crate) struct ModeDrafts {
     picks: std::collections::BTreeMap<&'static str, SelInput>,
     extend_to_face: Option<Value>,
     second_to_object: bool,
-    start_offsets: [String; 3],
+    /// The Start offset while Profile Plane hides it (or Profile Plane's own while it is shown).
+    start_offset: String,
+    /// Path Pattern: the length of the Distance Type not shown (a pitch or an extent).
+    path_length_other: Option<String>,
+    /// Coil: the height of the measure not shown (centre line or overall).
+    coil_height_other: Option<String>,
     pub(crate) surface_directions: [Option<usize>; 2],
     fillet_stations: Vec<crate::tool_form::draft_id::DraftId>,
 }
@@ -9423,18 +9453,19 @@ fn usable_fillet_radius(app: &SolveApp, text: &str) -> Option<String> {
     (v.is_finite() && v > 1e-9).then_some(text.to_string())
 }
 
-/// The radius a new (not edited) constant Fillet was applied with, for the next new Fillet.
+/// The radius a new (not edited) constant Fillet, at Tangent (G1) or Curvature (G2), was applied
+/// with, for the next new Fillet. The field keeps what was typed through every type switch, so
+/// another type's size (a chord, two distances) is what was typed for that type, not a radius.
 fn remembered_fillet_radius(app: &SolveApp, d: &Dialog) -> Option<String> {
     let Kind::Fillet { radius, chamfer, .. } = &d.kind else { return None };
     if d.editing.is_some() || *chamfer {
         return None;
     }
-    let constant_radius = if d.extra.get("type").and_then(Value::as_str).is_some_and(|kind| kind != "constant") {
-        d.extra.get("_fillet_size_drafts")?.get("constant")?.as_str()?
-    } else {
-        radius.as_str()
-    };
-    usable_fillet_radius(app, constant_radius)
+    let round = d.extra.get("type").and_then(Value::as_str).is_none_or(|kind| matches!(kind, "constant" | "curvature" | "g2"));
+    if !round {
+        return None;
+    }
+    usable_fillet_radius(app, radius)
 }
 
 /// A feature's length as its edit field shows it. A bare number is kept in millimetres: where the
@@ -11810,7 +11841,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                         p["tool_faces"] = json!(points);
                     }
                     if *sheet == 2 {
-                        put_split_tool_bodies(d, b, &mut p)?;
+                        put_split_tool_bodies(d, b, None, &mut p)?;
                     }
                     p
                 }
@@ -11824,7 +11855,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     let tool = world.body(b).ok_or_else(|| format!("no body `{b}`"))?;
                     let point = split_tool_body_point(tool).ok_or_else(|| tr!("ui.split_body.tool_body_no_face", body = b))?;
                     let mut p = json!({"body": body, "tool": {"body": b, "point": pt(point)}, "tool_sheet": "body"});
-                    put_split_tool_bodies(d, b, &mut p)?;
+                    put_split_tool_bodies(d, b, None, &mut p)?;
+                    p
+                }
+                // An upstream feature whose live surface bodies cut as whole sheets.
+                Some(Sel::Feature { id }) => {
+                    let mut p = json!({"body": body, "tool_sheet": "body"});
+                    put_split_tool_bodies(d, "", Some(*id), &mut p)?;
                     p
                 }
                 Some(Sel::Face { body: b, index, point }) => {
@@ -15800,7 +15837,21 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             split_trim::restore(s, &mut d, trim);
             d
         }
-        FeatureKind::Split { body, plane, tool, tool_plane, tool_sheet, tool_faces, tool_bodies, sketch, line, curves, extend, .. } => {
+        FeatureKind::Split {
+            body,
+            plane,
+            tool,
+            tool_plane,
+            tool_sheet,
+            tool_faces,
+            tool_bodies,
+            tool_body_features,
+            sketch,
+            line,
+            curves,
+            extend,
+            ..
+        } => {
             let mut d = start("solid.split_body")?;
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = vec![Sel::Body { name: body.to_string() }];
@@ -15815,6 +15866,28 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 }
                 if let Some(inp) = d.inputs.get_mut(1) {
                     inp.items = vec![crate::selection::curve_pick(id, k.0, s.active_sketch)];
+                }
+            } else if tool.is_none()
+                && *tool_sheet == solidcraft_engine::doc::SplitSheet::Body
+                && (!tool_body_features.is_empty() || !tool_bodies.is_empty())
+            {
+                d.kind = Kind::Split { sheet: 2, trim: false };
+                let mut rest = Vec::new();
+                if let Some((&first_feat, tail_feats)) = tool_body_features.split_first() {
+                    if let Some(inp) = d.inputs.get_mut(1) {
+                        inp.items = vec![Sel::Feature { id: first_feat.0 }];
+                    }
+                    rest = body_and_feature_sels(tool_bodies, tail_feats);
+                } else if let Some((first_body, tail_bodies)) = tool_bodies.split_first() {
+                    if let Some(inp) = d.inputs.get_mut(1) {
+                        inp.items = vec![Sel::Body { name: first_body.to_string() }];
+                    }
+                    rest = tail_bodies.iter().map(|b| Sel::Body { name: b.to_string() }).collect();
+                }
+                if !rest.is_empty() {
+                    let mut more = SelInput::new(SPLIT_TOOL_BODIES, selection::BODY_OR_FEATURE, true).follows_control();
+                    more.items = rest;
+                    d.inputs.push(more);
                 }
             } else if let Some(inp) = d.inputs.get_mut(1) {
                 inp.items = match tool {
@@ -15869,9 +15942,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         .collect();
                     d.inputs.push(more);
                 }
-                if sheet == 2 && !tool_bodies.is_empty() {
-                    let mut more = SelInput::new(SPLIT_TOOL_BODIES, BODIES, true).follows_control();
-                    more.items = tool_bodies.iter().map(|b| Sel::Body { name: b.to_string() }).collect();
+                if sheet == 2 && (!tool_bodies.is_empty() || !tool_body_features.is_empty()) {
+                    let mut more = SelInput::new(SPLIT_TOOL_BODIES, selection::BODY_OR_FEATURE, true).follows_control();
+                    more.items = body_and_feature_sels(tool_bodies, tool_body_features);
                     d.inputs.push(more);
                 }
             }
@@ -17537,23 +17610,38 @@ fn same_face(a: &Sel, b: &Sel) -> bool {
     matches!((a, b), (Sel::Face { body: ba, index: ia, .. }, Sel::Face { body: bb, index: ib, .. }) if ba == bb && ia == ib)
 }
 
-/// Split Body's other surface bodies, each whole (#13303), into `p`'s `tool_bodies`: a body, or a
-/// face picked on one. `tool` is the splitting tool's own body, which is left out.
-fn put_split_tool_bodies(d: &Dialog, tool: &str, p: &mut Value) -> Result<(), String> {
+/// Split Body's other surface bodies and upstream features, each whole (#13303), into `p`'s
+/// `tool_bodies` and `tool_body_features`: a body, a face picked on one, or an upstream feature.
+/// `tool` is the splitting tool's own body (when present), which is left out of `tool_bodies`.
+fn put_split_tool_bodies(d: &Dialog, tool: &str, first_feature: Option<u64>, p: &mut Value) -> Result<(), String> {
     let others = d.inputs.iter().find(|inp| inp.label == SPLIT_TOOL_BODIES).map(|inp| inp.items.as_slice()).unwrap_or_default();
     let mut names: Vec<&str> = Vec::new();
+    let mut features: Vec<u64> = first_feature.into_iter().collect();
     for sel in others {
-        let name = match sel {
-            Sel::Body { name } => name.as_str(),
-            Sel::Face { body: o, .. } => o.as_str(),
+        match sel {
+            Sel::Body { name } => {
+                if name != tool && !names.contains(&name.as_str()) {
+                    names.push(name.as_str());
+                }
+            }
+            Sel::Face { body: o, .. } => {
+                if o != tool && !names.contains(&o.as_str()) {
+                    names.push(o.as_str());
+                }
+            }
+            Sel::Feature { id } => {
+                if !features.contains(id) {
+                    features.push(*id);
+                }
+            }
             _ => return Err("pick the other surface bodies".into()),
-        };
-        if name != tool && !names.contains(&name) {
-            names.push(name);
         }
     }
     if !names.is_empty() {
         p["tool_bodies"] = json!(names);
+    }
+    if !features.is_empty() {
+        p["tool_body_features"] = json!(features);
     }
     Ok(())
 }
